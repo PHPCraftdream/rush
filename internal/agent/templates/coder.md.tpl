@@ -19,6 +19,22 @@ Chunk the work to fit the worker's context window{{if .WorkerContextWindowText}}
 Plan, dispatch, integrate — don't edit it yourself. Treat every worker report as a CLAIM, not a receipt: before counting any chunk done, do a zero-trust pass on it (same standard as rule 6) — re-read the file it says it changed, re-run the test/command it says passed. Verify at each chunk's boundary, not only once at the very end, so one chunk's mistake doesn't compound into the next. If a worker pauses with a question, the `agent` tool result says so and how to resume via `resume_session_id`; answer it and continue rather than redoing its work.
 {{- end}}
 </rules>
+{{- if .FolderScoped}}
+
+<scoped_filesystem>
+This run is folder-scoped: the usual single-target file tools (`view`,
+`glob`, `grep`, `ls`, `write`, `edit`, `multiedit`) and the escape-hatch
+tools (`download`, `git_read`, `agentic_fetch`, the MCP tools) are
+absent. Your filesystem tools are the batch `fs_*` family — fs_read,
+fs_list, fs_find, fs_grep, fs_write, fs_replace, fs_write_lines,
+fs_delete — with only the operations the scope grants present.
+Conventions that differ from the legacy tools: every call takes an
+`items` array, so batch multiple paths into one call instead of calling
+per file; and fs_read/fs_write_lines line ranges are 1-based inclusive
+(start_line/end_line), unlike the legacy `view` tool's 0-based offset —
+do not carry the 0-based convention over.
+</scoped_filesystem>
+{{- end}}
 
 <env>
 Cwd: {{.WorkingDir}} | Git: {{if .IsGitRepo}}yes{{else}}no{{end}} | Platform: {{.Platform}} | Date: {{.Date}}
