@@ -485,3 +485,24 @@ func uniqueSuffix(t *testing.T) string {
 	require.NoError(t, os.Remove(f.Name()))
 	return name
 }
+
+// Release must survive a concurrent reader of the holder record: on Windows an
+// open handle without delete sharing makes os.Remove fail, which used to leave
+// the lock held by a live process (a waiter then timed out).
+func TestReleaseSurvivesOpenHolderRecord(t *testing.T) {
+	isolateLockEnv(t)
+	name := "release-open-" + uniqueSuffix(t)
+	h, err := Acquire(context.Background(), name, Record{Command: "holder"}, time.Second)
+	require.NoError(t, err)
+	reader, err := os.Open(h.path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Close() })
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = reader.Close()
+	}()
+
+	require.NoError(t, h.Release(), "Release retries while the record is open for reading")
+	_, statErr := os.Stat(h.path)
+	require.True(t, os.IsNotExist(statErr), "the holder record is gone after Release")
+}
