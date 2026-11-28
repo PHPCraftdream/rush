@@ -387,7 +387,7 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 	var quietStarted time.Time
 	ticker := time.NewTicker(watchdogPollInterval)
 	defer ticker.Stop()
-	var ticks <-chan time.Time = ticker.C
+	ticks := ticker.C
 	if m.tickSource != nil {
 		var stop func()
 		ticks, stop = m.tickSource()
