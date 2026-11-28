@@ -9,7 +9,9 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy/providers/openai"
+	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
@@ -634,4 +636,127 @@ func TestAllToolNames_CoversUnconditionallyBuiltTools(t *testing.T) {
 		assert.Contains(t, coderCfg.AllowedTools, name,
 			"tool %q is unconditionally constructed by buildTools but missing from allToolNames(); it will be silently dropped by the AllowedTools filter for every agent", name)
 	}
+}
+
+// TestFolderScope_PlainSubAgentGetsGrantedReadSideFsTools confirms the
+// context propagation empirically: buildAgent registers its tool build on
+// readyWg with the CALL's context, so the sub-agent behind the agent tool
+// inside a scoped call is built through buildTools with that same scoped
+// context -- its toolset is the scoped one, not the legacy read-only
+// default.
+func TestFolderScope_PlainSubAgentGetsGrantedReadSideFsTools(t *testing.T) {
+	env := testEnv(t)
+	coord := newToolPinningCoordinator(t, env, false)
+	taskCfg, ok := coord.cfg.Config().Agents[config.AgentTask]
+	require.True(t, ok, "task agent must be configured")
+
+	scope := newFolderScope(t, env.workingDir,
+		permission.FileOpList, permission.FileOpFind, permission.FileOpGrep, permission.FileOpRead)
+	ctxScoped := WithCallOptions(t.Context(), &CallOptions{FolderScope: &scope})
+
+	tp, err := taskPrompt(prompt.WithWorkingDir(env.workingDir))
+	require.NoError(t, err)
+
+	subAgent, err := coord.buildAgent(ctxScoped, tp, taskCfg, true)
+	require.NoError(t, err)
+	require.NoError(t, coord.readyWg.Wait(), "the sub-agent's async build must succeed")
+
+	sa, ok := subAgent.(*sessionAgent)
+	require.True(t, ok, "buildAgent must return a *sessionAgent")
+	names := pinnedToolNames(sa.tools.Copy())
+
+	assertToolsContain(t, names, "fs_list", "fs_find", "fs_grep", "fs_read")
+	assertToolsOmit(t, names,
+		"view", "glob", "grep", "ls", "git_read", "bash",
+		"fs_write", "fs_replace", "fs_write_lines", "fs_delete")
+
+	// Control: the SAME sub-agent build on an unscoped context keeps the
+	// legacy read-only toolset, so the difference above is attributable
+	// to the scoped context, not the task agent's defaults.
+	subAgentUnscoped, err := coord.buildAgent(WithCallOptions(t.Context(), &CallOptions{}), tp, taskCfg, true)
+	require.NoError(t, err)
+	require.NoError(t, coord.readyWg.Wait())
+	namesUnscoped := pinnedToolNames(subAgentUnscoped.(*sessionAgent).tools.Copy())
+	assertToolsContain(t, namesUnscoped, "view", "grep", "ls", "git_read")
+}
+
+// TestFolderScope_CommandToolsFollowKeepsCommandTools proves the command
+// tools stay only by an explicit KeepsCommandTools grant (what the run
+// plumbing will set from the restricted-run bash allowlist; the raw
+// CallOptions here stubs that decision).
+func TestFolderScope_CommandToolsFollowKeepsCommandTools(t *testing.T) {
+	env := testEnv(t)
+	coord := newToolPinningCoordinator(t, env, false)
+	coderCfg, ok := coord.cfg.Config().Agents[config.AgentCoder]
+	require.True(t, ok, "coder agent must be configured")
+	cfgSnap, _ := coord.cfg.Snapshot()
+
+	commandTools := []string{"bash", "run_command"}
+
+	keptScope, err := permission.BuildFolderScope(permission.FolderScopeSpec{
+		WorkingDir:       env.workingDir,
+		Entries:          []permission.FolderScopeEntry{{Dir: ".", Ops: []permission.FileOp{permission.FileOpRead}}},
+		KeepCommandTools: true,
+	})
+	require.NoError(t, err)
+
+	ctxKept := WithCallOptions(t.Context(), &CallOptions{FolderScope: &keptScope})
+	namesKept := pinnedToolNames(mustBuildTools(t, coord, ctxKept, cfgSnap, coderCfg, false))
+	assertToolsContain(t, namesKept, commandTools...)
+	assertToolsOmit(t, namesKept, "view", "write")
+
+	strippedScope := newFolderScope(t, env.workingDir, permission.FileOpRead)
+	ctxStripped := WithCallOptions(t.Context(), &CallOptions{FolderScope: &strippedScope})
+	namesStripped := pinnedToolNames(mustBuildTools(t, coord, ctxStripped, cfgSnap, coderCfg, false))
+	assertToolsOmit(t, namesStripped, commandTools...)
+	assert.Contains(t, namesStripped, "fs_read")
+}
+
+func TestScopedEmptyToolsetDoesNotFallBackToSharedTools(t *testing.T) {
+	env := testEnv(t)
+	coord := newToolPinningCoordinator(t, env, false)
+	cfg, _ := coord.cfg.Snapshot()
+	coderCfg, ok := cfg.Agents[config.AgentCoder]
+	require.True(t, ok)
+	coderCfg.AllowedTools = []string{}
+	scope := permission.FolderScope{}
+	ctx := WithCallOptions(t.Context(), &CallOptions{FolderScope: &scope})
+
+	_, err := coord.pinCallTools(ctx, cfgWithCoder(cfg, coderCfg))
+	require.ErrorIs(t, err, ErrScopedCallToolsUnavailable)
+}
+
+func cfgWithCoder(cfg *config.Config, coder config.Agent) *config.Config {
+	copy := *cfg
+	copy.Agents = make(map[string]config.Agent, len(cfg.Agents))
+	for name, agent := range cfg.Agents {
+		copy.Agents[name] = agent
+	}
+	copy.Agents[config.AgentCoder] = coder
+	return &copy
+}
+
+// TestFolderScope_StripsAgenticFetchEvenWhenSubAgentsAllowed proves the
+// escape-hatch strip is the scope filter's own decision: with
+// DisableSubAgents explicitly false, applyCallDisableSubAgents keeps
+// agentic_fetch, and applyCallFolderScope still removes it (and download)
+// from the scoped toolset.
+func TestFolderScope_StripsAgenticFetchEvenWhenSubAgentsAllowed(t *testing.T) {
+	env := testEnv(t)
+	coord := newToolPinningCoordinator(t, env, false)
+	coderCfg, ok := coord.cfg.Config().Agents[config.AgentCoder]
+	require.True(t, ok, "coder agent must be configured")
+	cfgSnap, _ := coord.cfg.Snapshot()
+
+	scope := newFolderScope(t, env.workingDir, permission.FileOpRead)
+	ctx := WithCallOptions(t.Context(), &CallOptions{
+		DisableSubAgents: false,
+		FolderScope:      &scope,
+	})
+	names := pinnedToolNames(mustBuildTools(t, coord, ctx, cfgSnap, coderCfg, false))
+	assert.NotContains(t, names, "agentic_fetch",
+		"the scope filter must strip agentic_fetch even when the sub-agent ban does not")
+	assert.NotContains(t, names, "download")
+	assert.Contains(t, names, modelkit.AgentToolName, "the agent delegation tool stays: the sub-agent inherits the same scoped context")
+	assert.Contains(t, names, "fs_read")
 }
