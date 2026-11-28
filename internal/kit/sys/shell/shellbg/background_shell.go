@@ -383,6 +383,7 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 	}
 	lastBytes := bs.TotalWrittenBytes()
 	lastCPU := make(map[int]uint64)
+	lastTreePIDs := make(map[int]map[int]struct{})
 	var quietStarted time.Time
 	ticker := time.NewTicker(watchdogPollInterval)
 	defer ticker.Stop()
@@ -404,9 +405,6 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 		}
 		terminate := false
 		func() {
-			if m.tickProcessed != nil {
-				defer m.tickProcessed()
-			}
 			now := nowFn()
 			bytesNow := bs.TotalWrittenBytes()
 			var pids []int
@@ -430,12 +428,14 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 				}
 				if !found {
 					delete(lastCPU, pid)
+					delete(lastTreePIDs, pid)
 				}
 			}
 			cpuGrowth := false
+			descendantActivity := false
 			for _, pid := range pids {
-				cpuNow, valid := m.cpuSampler(pid)
-				if !valid {
+				cpuNow, treePIDs, valid := m.cpuSampler(pid)
+				if !valid || len(treePIDs) == 0 {
 					sampleValid = false
 					if m.processAlive != nil && !m.processAlive(pid) {
 						bs.processPIDs.remove(pid)
@@ -445,12 +445,23 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 				if previous, ok := lastCPU[pid]; ok && cpuNow > previous {
 					cpuGrowth = true
 				}
+				currentTreePIDs := make(map[int]struct{}, len(treePIDs))
+				for _, treePID := range treePIDs {
+					currentTreePIDs[treePID] = struct{}{}
+					if previousTreePIDs, seen := lastTreePIDs[pid]; seen {
+						if _, existed := previousTreePIDs[treePID]; !existed {
+							descendantActivity = true
+						}
+					}
+				}
+				lastTreePIDs[pid] = currentTreePIDs
 				lastCPU[pid] = cpuNow
 			}
-			activity := bytesNow != lastBytes || cpuGrowth || newRegistration
+			activity := bytesNow != lastBytes || cpuGrowth || newRegistration || descendantActivity
 			lastBytes = bytesNow
 			if !sampleValid {
 				clear(lastCPU)
+				clear(lastTreePIDs)
 				quietStarted = time.Time{}
 				return
 			}
@@ -467,7 +478,13 @@ func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done
 		}()
 		if terminate {
 			bs.cancel()
+			if m.tickProcessed != nil {
+				m.tickProcessed()
+			}
 			return
+		}
+		if m.tickProcessed != nil {
+			m.tickProcessed()
 		}
 	}
 }

@@ -382,7 +382,7 @@ type BackgroundShellManager struct {
 	bufferRetention        time.Duration
 	SilentStallQuietPeriod time.Duration
 	now                    func() time.Time
-	cpuSampler             func(int) (uint64, bool)
+	cpuSampler             func(int) (uint64, []int, bool)
 	processAlive           func(int) bool
 	processRegistered      func(int)
 	outputWritten          func()
