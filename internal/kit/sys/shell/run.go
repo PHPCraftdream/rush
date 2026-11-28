@@ -49,16 +49,11 @@ type RunOptions struct {
 	// BlockFuncs is an optional list of deny-list matchers applied before
 	// each command reaches the exec layer. nil disables blocking entirely.
 	BlockFuncs []BlockFunc
-	// RegisterProcess, when non-nil, is called with the pid of every
-	// child process the interpreter's exec layer starts, immediately
-	// after a successful Start and before Wait. It lets a caller that
-	// has given up waiting on a wedged execution (see internal/hooks'
-	// abandon path) hard-kill exactly the processes involved.
-	// Implementations must be safe for concurrent use: a script may
-	// background several commands at once. Processes started via the
-	// shebang-dispatch path (./script.sh with a #! line) are NOT
-	// registered; their teardown relies on the ctx-driven kill of
-	// platform.Command.
+	// RegisterProcess, when non-nil, is called with the pid of every direct
+	// child process the interpreter starts, immediately after successful Start
+	// and before Wait. This includes shebang-dispatched scripts and children
+	// launched from in-process shell-source scripts. Implementations must be
+	// safe for concurrent use because a script may background several commands.
 	RegisterProcess func(pid int)
 }
 
@@ -132,7 +127,7 @@ func newRunner(cwd string, env []string, stdin io.Reader, stdout, stderr io.Writ
 func execHandlerOption(blockFuncs []BlockFunc, registerProcess func(int)) interp.RunnerOption {
 	base := shexec.ProcessGroupExecHandler(shexec.DefaultKillTimeout, registerProcess)
 	handler := base
-	for _, mw := range slices.Backward(standardHandlers(blockFuncs)) {
+	for _, mw := range slices.Backward(standardHandlers(blockFuncs, registerProcess)) {
 		handler = mw(handler)
 	}
 	return interp.ExecHandler(handler)
@@ -202,12 +197,12 @@ var testInnermostHandler interp.ExecHandlerFunc
 //  6. when the Go coreutils are on: the xargs argument normaliser
 //     immediately before the coreutils handler, then the optional Go
 //     coreutils themselves.
-func standardHandlers(blockFuncs []BlockFunc) []execMiddleware {
+func standardHandlers(blockFuncs []BlockFunc, registerProcess func(int)) []execMiddleware {
 	handlers := []execMiddleware{
 		shpolicy.PanicGuardHandler(),
 		ciOnlyPolicyHandler(),
 		builtinHandler(),
-		scriptDispatchHandler(blockFuncs),
+		scriptDispatchHandler(blockFuncs, registerProcess),
 		blockHandler(blockFuncs),
 	}
 	if shexec.UseGoCoreUtils && shexec.CoreUtilsExecHandler != nil {

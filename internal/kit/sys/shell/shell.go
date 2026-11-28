@@ -92,19 +92,21 @@ var (
 
 // Shell provides cross-platform shell execution with optional state persistence
 type Shell struct {
-	env        []string
-	cwd        string
-	mu         sync.Mutex
-	logger     Logger
-	blockFuncs []BlockFunc
+	env             []string
+	cwd             string
+	mu              sync.Mutex
+	logger          Logger
+	blockFuncs      []BlockFunc
+	registerProcess func(int)
 }
 
 // Options for creating a new shell
 type Options struct {
-	WorkingDir string
-	Env        []string
-	Logger     Logger
-	BlockFuncs []BlockFunc
+	WorkingDir      string
+	Env             []string
+	Logger          Logger
+	BlockFuncs      []BlockFunc
+	RegisterProcess func(int)
 }
 
 // NewShell creates a new shell instance with the given options
@@ -141,10 +143,11 @@ func NewShell(opts *Options) *Shell {
 	}
 
 	return &Shell{
-		cwd:        cwd,
-		env:        env,
-		logger:     logger,
-		blockFuncs: opts.BlockFuncs,
+		cwd:             cwd,
+		env:             env,
+		logger:          logger,
+		blockFuncs:      opts.BlockFuncs,
+		registerProcess: opts.RegisterProcess,
 	}
 }
 
@@ -218,12 +221,9 @@ func (s *Shell) SetBlockFuncs(blockFuncs []BlockFunc) {
 	s.blockFuncs = blockFuncs
 }
 
-// newInterp creates a new interpreter with the current shell state. A nil
-// stdin is equivalent to an empty input stream.
+// newInterp creates a new interpreter with the current shell state.
 func (s *Shell) newInterp(stdin io.Reader, stdout, stderr io.Writer) (*interp.Runner, error) {
-	// Stateful Shell sessions have no abandon-time hard-kill consumer,
-	// so there is no pid registration here.
-	return newRunner(s.cwd, s.env, stdin, stdout, stderr, s.blockFuncs, nil)
+	return newRunner(s.cwd, s.env, stdin, stdout, stderr, s.blockFuncs, s.registerProcess)
 }
 
 // updateShellFromRunner updates the shell from the interpreter after execution.

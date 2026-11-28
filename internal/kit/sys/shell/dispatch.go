@@ -46,7 +46,7 @@ const probeWindow = 128
 // blockFuncs is the block list used when building the nested runner for the
 // shell-source case, so deny rules apply recursively to commands invoked
 // from in-process scripts.
-func scriptDispatchHandler(blockFuncs []BlockFunc) func(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
+func scriptDispatchHandler(blockFuncs []BlockFunc, registerProcess func(int)) func(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 	return func(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 		return func(ctx context.Context, args []string) error {
 			if len(args) == 0 || !isPathPrefixed(args[0]) {
@@ -69,14 +69,13 @@ func scriptDispatchHandler(blockFuncs []BlockFunc) func(next interp.ExecHandlerF
 			if err != nil {
 				return err
 			}
-
 			switch {
 			case hasShebang(probe):
-				return dispatchShebang(ctx, scriptPath, probe, args)
+				return dispatchShebang(ctx, scriptPath, probe, args, registerProcess)
 			case isBinary(probe):
 				return next(ctx, args)
 			default:
-				return runShellSource(ctx, scriptPath, args, blockFuncs)
+				return runShellSource(ctx, scriptPath, args, blockFuncs, registerProcess)
 			}
 		}
 	}
@@ -180,7 +179,7 @@ func isBinary(probe []byte) bool {
 // interpreter via os/exec, inheriting the parent runner's cwd, env, and
 // stdio. Returns interp.ExitStatus on non-zero interpreter exit so the
 // parent interpreter sees it as a normal non-zero status.
-func dispatchShebang(ctx context.Context, scriptPath string, probe []byte, args []string) error {
+func dispatchShebang(ctx context.Context, scriptPath string, probe []byte, args []string, registerProcess func(int)) error {
 	sb, err := parseShebang(probe)
 	if err != nil {
 		hc := interp.HandlerCtx(ctx)
@@ -215,10 +214,16 @@ func dispatchShebang(ctx context.Context, scriptPath string, probe []byte, args 
 	shexec.IsolateProcess(cmd)
 
 	if retained {
-		_, err := launcher.Launch(ctx, cmd, func() error { return shexec.KillRetainedProcess(cmd.Process.Pid) }, nil, nil)
+		_, err := launcher.Launch(ctx, cmd, func() error { return shexec.KillRetainedProcess(cmd.Process.Pid) }, registerProcess, nil)
 		return shexec.RetainedCommandResult(ctx, hc.Stderr, err)
 	}
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if registerProcess != nil {
+		registerProcess(cmd.Process.Pid)
+	}
+	if err := cmd.Wait(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			code := exitErr.ExitCode()
@@ -587,7 +592,7 @@ func parseEnvShebang(rest string) (*shebang, error) {
 // This is the only branch that reads the full file; probeFile keeps its
 // read to probeWindow bytes so the binary/shebang paths never touch more
 // than 128 bytes of I/O.
-func runShellSource(ctx context.Context, path string, args []string, blockFuncs []BlockFunc) error {
+func runShellSource(ctx context.Context, path string, args []string, blockFuncs []BlockFunc, registerProcess func(int)) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -606,9 +611,8 @@ func runShellSource(ctx context.Context, path string, args []string, blockFuncs 
 		interp.Env(hc.Env),
 		interp.Dir(hc.Dir),
 		// Nested in-process runner: its children share the parent's
-		// ctx-driven kill, and the parent Run's pid registration
-		// already covers what the hooks abandon path needs.
-		execHandlerOption(blockFuncs, nil),
+		// ctx-driven kill, and register with the same process observer.
+		execHandlerOption(blockFuncs, registerProcess),
 	}
 	if len(args) > 1 {
 		// Params with a leading "--" avoids any of args[1:] being

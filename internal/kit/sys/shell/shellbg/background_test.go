@@ -4,6 +4,8 @@ import (
 	"context"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,4 +360,335 @@ func TestBackgroundShellManager_KillAll_Timeout(t *testing.T) {
 
 	// Must return promptly after timeout, not hang for 60 seconds.
 	require.Less(t, elapsed, 2*time.Second)
+}
+
+type manualWatchdogClock struct {
+	nanos   atomic.Int64
+	ticks   chan time.Time
+	started chan struct{}
+	acks    chan chan struct{}
+	once    sync.Once
+}
+
+func newManualWatchdogClock() *manualWatchdogClock {
+	return &manualWatchdogClock{ticks: make(chan time.Time), started: make(chan struct{}), acks: make(chan chan struct{})}
+}
+
+func (c *manualWatchdogClock) now() time.Time { return time.Unix(0, c.nanos.Load()) }
+func (c *manualWatchdogClock) advance(d time.Duration) bool {
+	c.nanos.Add(int64(d))
+	processed := make(chan struct{})
+	select {
+	case c.acks <- processed:
+	case <-time.After(3 * time.Second):
+		return false
+	}
+	select {
+	case c.ticks <- c.now():
+	case <-time.After(3 * time.Second):
+		return false
+	}
+	select {
+	case <-processed:
+		return true
+	case <-time.After(3 * time.Second):
+		return false
+	}
+}
+
+func (c *manualWatchdogClock) source() (<-chan time.Time, func()) {
+	c.once.Do(func() { close(c.started) })
+	return c.ticks, func() {}
+}
+
+func configureManualWatchdog(manager *BackgroundShellManager, clock *manualWatchdogClock, cpu func(int) (uint64, bool)) {
+	manager.SilentStallQuietPeriod = 5 * time.Second
+	manager.now = clock.now
+	manager.tickSource = clock.source
+	manager.tickProcessed = func() {
+		processed := <-clock.acks
+		close(processed)
+	}
+	manager.processAlive = func(int) bool { return true }
+}
+
+func TestSilentStallWatchdogSamplesMultipleRegisteredPIDs(t *testing.T) {
+	manager := NewBackgroundShellManager()
+	clock := newManualWatchdogClock()
+	counts := map[int]int{}
+	var countsMu sync.Mutex
+	configureManualWatchdog(manager, clock, func(pid int) (uint64, bool) {
+		countsMu.Lock()
+		defer countsMu.Unlock()
+		counts[pid]++
+		if pid == 22 {
+			return uint64(counts[pid]), true
+		}
+		return 0, true
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	job := &BackgroundShell{ctx: ctx, cancel: cancel, done: done, stdout: newBoundedBuffer(maxStreamBufferBytes), stderr: newBoundedBuffer(maxStreamBufferBytes), processPIDs: &registeredProcessIDs{set: map[int]struct{}{11: {}, 22: {}}}}
+	joined := startWatchdog(t, manager, clock, job, done)
+	advanceWatchdog(t, clock, time.Second)
+	advanceWatchdog(t, clock, 6*time.Second)
+	advanceWatchdog(t, clock, 6*time.Second)
+	countsMu.Lock()
+	count11, count22 := counts[11], counts[22]
+	countsMu.Unlock()
+	if count11 != 3 || count22 != 3 {
+		t.Fatalf("sampler calls: pid 11 = %d, pid 22 = %d; want both sampled on all three ticks", count11, count22)
+	}
+	if job.IsDone() {
+		t.Fatal("job canceled despite increasing CPU activity in PID 22")
+	}
+	cancel()
+	joinWatchdog(t, joined)
+}
+
+func TestSilentStallWatchdogResetsWholeWindowAfterInvalidSamples(t *testing.T) {
+	manager := NewBackgroundShellManager()
+	clock := newManualWatchdogClock()
+	var mu sync.Mutex
+	samples := []bool{true, false, true, false, true, true, true}
+	i := 0
+	configureManualWatchdog(manager, clock, func(int) (uint64, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		valid := samples[i]
+		i++
+		return 0, valid
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	job := syntheticWatchdogJob(ctx, cancel, done, 11)
+	joined := startWatchdog(t, manager, clock, job, done)
+	advanceWatchdog(t, clock, time.Second)
+	advanceWatchdog(t, clock, time.Second) // invalid, clears sample baseline and window
+	advanceWatchdog(t, clock, time.Second) // first valid sample starts a new window
+	advanceWatchdog(t, clock, time.Second) // invalid again
+	advanceWatchdog(t, clock, 1000*time.Hour) // first valid after error must not kill
+	if job.IsDone() {
+		t.Fatal("was killed after one valid sample")
+	}
+	advanceWatchdog(t, clock, 4*time.Second)
+	if job.IsDone() {
+		t.Fatal("was killed before a full valid quiet interval")
+	}
+	advanceWatchdog(t, clock, time.Second)
+	if !job.IsDone() {
+		t.Fatal("not killed after a full valid quiet interval")
+	}
+	joinWatchdog(t, joined)
+}
+
+func TestSilentStallWatchdogNewRegistrationRestartsWindow(t *testing.T) {
+	manager := NewBackgroundShellManager()
+	clock := newManualWatchdogClock()
+	configureManualWatchdog(manager, clock, func(int) (uint64, bool) { return 0, true })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	job := syntheticWatchdogJob(ctx, cancel, done, 11)
+	joined := startWatchdog(t, manager, clock, job, done)
+	advanceWatchdog(t, clock, time.Second)
+	advanceWatchdog(t, clock, 4*time.Second)
+	job.processPIDs.add(22)
+	advanceWatchdog(t, clock, 2*time.Second)
+	if job.IsDone() {
+		t.Fatal("new PID did not reset the quiet window")
+	}
+	advanceWatchdog(t, clock, 4*time.Second)
+	if job.IsDone() {
+		t.Fatal("new PID was killed before a full fresh quiet interval")
+	}
+	advanceWatchdog(t, clock, time.Second)
+	if !job.IsDone() {
+		t.Fatal("new PID was not killed after a full fresh quiet interval")
+	}
+	joinWatchdog(t, joined)
+}
+
+func syntheticWatchdogJob(ctx context.Context, cancel context.CancelFunc, done chan struct{}, pids ...int) *BackgroundShell {
+	set := make(map[int]struct{}, len(pids))
+	for _, pid := range pids {
+		set[pid] = struct{}{}
+	}
+	return &BackgroundShell{ctx: ctx, cancel: cancel, done: done, stdout: newBoundedBuffer(maxStreamBufferBytes), stderr: newBoundedBuffer(maxStreamBufferBytes), processPIDs: &registeredProcessIDs{set: set}}
+}
+
+func startWatchdog(t *testing.T, manager *BackgroundShellManager, clock *manualWatchdogClock, job *BackgroundShell, done <-chan struct{}) <-chan struct{} {
+	t.Helper()
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		manager.watchSilentStallClock(job, done, clock.now)
+	}()
+	select {
+	case <-clock.started:
+	case <-time.After(3 * time.Second):
+		job.cancel()
+		t.Fatal("watchdog did not start")
+	}
+	return joined
+}
+
+func joinWatchdog(t *testing.T, joined <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-joined:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchdog did not exit")
+	}
+}
+
+func TestSilentStallWatchdogTerminatesAndNotifies(t *testing.T) {
+	manager := NewBackgroundShellManager()
+	clock := newManualWatchdogClock()
+	registered := make(chan int, 4)
+	manager.processRegistered = func(pid int) { registered <- pid }
+	configureManualWatchdog(manager, clock, func(int) (uint64, bool) { return 0, true })
+	job, err := manager.Start(t.Context(), t.TempDir(), nil, silentChildCommand(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupWatchdogJob(t, manager, job)
+	fired := make(chan struct{})
+	var callbackCalls atomic.Int64
+	job.OnDone(func() { callbackCalls.Add(1); close(fired) })
+	select {
+	case <-clock.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchdog did not start")
+	}
+	select {
+	case <-registered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("child registration callback did not fire")
+	}
+	if !clock.advance(time.Second) {
+		t.Fatal("watchdog did not process first tick")
+	}
+	if !clock.advance(5 * time.Second) {
+		t.Fatal("watchdog did not process quiet-period tick")
+	}
+	select {
+	case <-job.done:
+	case <-time.After(6 * time.Second):
+		t.Fatal("silent child did not terminate")
+	}
+	stdout, stderr, done, err := job.GetOutput()
+	if !done || stdout != "" || !strings.Contains(stderr, silentStallReason(5*time.Second)) {
+		t.Fatalf("GetOutput = stdout %q stderr %q done %v", stdout, stderr, done)
+	}
+	if err == nil || !strings.Contains(err.Error(), silentStallReason(5*time.Second)) {
+		t.Fatalf("result error = %v, want watchdog reason", err)
+	}
+	select {
+	case <-fired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("completion callback did not fire")
+	}
+	if got := callbackCalls.Load(); got != 1 {
+		t.Fatalf("completion callback calls = %d, want 1", got)
+	}
+}
+
+func TestSilentStallWatchdogAllowsActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name, command string
+		cpu           func() func(int) (uint64, bool)
+		output        bool
+	}{
+		{name: "printing", command: printingChildCommand(), cpu: func() func(int) (uint64, bool) {
+			return func(int) (uint64, bool) { return 0, true }
+		}, output: true},
+		{name: "CPU consuming", command: cpuChildCommand(), cpu: func() func(int) (uint64, bool) {
+			var value atomic.Uint64
+			return func(int) (uint64, bool) { return value.Add(1), true }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewBackgroundShellManager()
+			clock := newManualWatchdogClock()
+			registered := make(chan int, 4)
+			manager.processRegistered = func(pid int) { registered <- pid }
+			var outputReady chan struct{}
+			if tc.output {
+				outputReady = make(chan struct{}, 1)
+				manager.testOutputWriter = &signalWriter{written: outputReady}
+			}
+			configureManualWatchdog(manager, clock, tc.cpu())
+			job, err := manager.Start(t.Context(), t.TempDir(), nil, tc.command, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanupWatchdogJob(t, manager, job)
+			select {
+			case <-registered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("child registration callback did not fire")
+			}
+			if !clock.advance(time.Second) {
+				t.Fatal("watchdog did not process baseline tick")
+			}
+			if tc.output {
+				select {
+				case <-outputReady:
+				case <-time.After(3 * time.Second):
+					t.Fatal("printing child produced no output")
+				}
+			}
+			if !clock.advance(6 * time.Second) {
+				t.Fatal("watchdog did not process activity tick")
+			}
+			if job.IsDone() {
+				t.Fatalf("%s child was terminated", tc.name)
+			}
+		})
+	}
+}
+
+func silentChildCommand() string {
+	if runtime.GOOS == "windows" {
+		return `powershell -NoProfile -Command "Start-Sleep -Seconds 60"`
+	}
+	return "sleep 60"
+}
+
+func printingChildCommand() string {
+	if runtime.GOOS == "windows" {
+		return `powershell -NoProfile -Command "while ($true) { Write-Output x }"`
+	}
+	return "sh -c 'while true; do echo x; done'"
+}
+
+func cpuChildCommand() string {
+	if runtime.GOOS == "windows" {
+		return `powershell -NoProfile -Command "while ($true) { }"`
+	}
+	return "yes > /dev/null"
+}
+
+type signalWriter struct {
+	written chan struct{}
+	once    sync.Once
+}
+
+func (w *signalWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.once.Do(func() { w.written <- struct{}{} })
+	}
+	return len(p), nil
+}
+
+func cleanupWatchdogJob(t *testing.T, manager *BackgroundShellManager, job *BackgroundShell) {
+	t.Helper()
+	if job.IsDone() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := manager.Kill(ctx, job.ID); err != nil {
+		t.Errorf("kill child: %v", err)
+	}
 }
