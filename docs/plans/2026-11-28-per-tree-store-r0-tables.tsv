@@ -1,0 +1,27 @@
+table	decision	FKs_and_delete_actions	reason
+sessions	tree.db	parent_session_id is not declared FK	Authoritative root and child session rows remain with each tree; registry uses a separate session_index mapping.
+files	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Session-owned content.
+messages	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Session history and usage.
+read_files	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Session-local reads.
+session_permissions	registry	no declared FK; session_id may be empty	One canonical placement preserves ListAll and MatchSessionPermission semantics, including global empty-session rules; do not duplicate rules in tree and registry.
+queue_tasks	registry	none declared	Project queue/workspace-root scope.
+pending_injects	tree.db	session_id -> sessions(id) ON DELETE CASCADE; message_id -> messages(id) ON DELETE CASCADE	Durable session injection.
+session_run_queue	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Per-session run queue.
+orphan_call_outbox	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Per-session recovery outbox.
+async_hosts	registry	none declared	Project host display records; deletion guarded by live batch_nodes existence, OS lock remains liveness authority.
+session_drivers	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Shares sealing/finalization transaction and live-work recovery facts.
+session_notices	tree.db	owner -> sessions(id) ON DELETE CASCADE	Owner-scoped durable notices.
+wake_schedules	tree.db	owner_session_id -> sessions(id) ON DELETE CASCADE	Schedule ownership and lease mutations remain with owner tree; registry wake_due is only a derived candidate index.
+batch_nodes	tree.db	owner_session_id -> sessions(id) ON DELETE CASCADE; composite root/parent self-FKs ON DELETE CASCADE	Batch root transaction stays within owner tree.
+batch_control_requests	tree.db	owner_session_id -> sessions(id) ON DELETE CASCADE; composite batch_nodes FK ON DELETE CASCADE	Pending controls are tree-local and included in recovery candidate discovery.
+batch_runner_checkpoints	registry	none declared	Checkpoint host/runner key has no owner and all checkpoint updates stay registry-only. `BatchStore.Project` constructs checkpoint unconditionally (`internal/session/batch/sessionbatch/batch_commit.go:328-353`) and runs it inside a transaction before roots (`internal/session/batch/sessionbatch/batch_store.go:247-283`); transitions may group multiple roots (`batch_commit.go:283-353`). Safe protocol: transactionally write durable `prepared` intent plus checkpoint in registry, idempotently project to each tree, recover prepared intents, and record projection completion before exposing/advancing checkpoint. Until strict atomic visibility is preserved, keep layout off and reject every per-tree Project, including rootless and single-tree calls; plain multi-DB writes lose atomicity.
+batch_timeout_checkins	tree.db	owner_session_id -> sessions(id) ON DELETE CASCADE; composite batch_nodes FK ON DELETE CASCADE	Timeout state is root-tree state.
+session_agent_depth	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Session agent metadata.
+session_agent_model_role	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Session agent metadata.
+session_agent_finalizations	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Finalization state and transaction.
+session_agent_finalization_tickets	tree.db	FOREIGN KEY(session_id,logical_call_id,generation) REFERENCES session_agent_finalizations(session_id,logical_call_id,generation) ON DELETE CASCADE	Ticket lifecycle is indirectly owned by tree finalization.
+session_role_contracts	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Session role contract.
+session_root_role_contracts	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Root-scoped contract.
+session_agent_finalization_continuations	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Continuation tied to session lifecycle.
+mcp_outputs	tree.db	session_id -> sessions(id) ON DELETE CASCADE	Session-owned MCP output.
+mcp_output_chunks	tree.db	output_id -> mcp_outputs(id) ON DELETE CASCADE	Indirectly owned by tree output.
