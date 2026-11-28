@@ -1,20 +1,38 @@
-// SessionAgent and tool-slice construction, including worker sub-agent
-// toolset layering. Extracted from coordinator.go — pure code move,
-// bodies unchanged.
-
 package agent
 
 import (
 	"context"
+	"slices"
 	"sync"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/hooks"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 )
+
+// finishToolAssembly is the final construction boundary. Flag OFF (no batch
+// binding): the historical branch, byte-for-byte — async wrappers, then
+// hooks/restrictions, then the stall-detach wrapper. Flag ON: hooks and
+// restrictions run once here, then every batch-admissible work tool is
+// re-armed through the ONE authority (batchRuntime.Invoke) and the old
+// async/stall wrappers are NOT installed. allowed is the build's control
+// grant list: batchinst.ControlAvailability over the final filtered tools and
+// AllowedTools, computed once in buildPolicyTools.
+func (c *coordinator) finishToolAssembly(ctx context.Context, filteredTools []fantasy.AgentTool, hookRunner *hooks.Runner, isSubAgent bool, allowed []string, configs ...*config.Config) (toolwrap.PolicyToolBuild, error) {
+	return newToolsComponent(c).finishToolAssembly(ctx, filteredTools, hookRunner, isSubAgent, allowed, configs...)
+}
+
+// SessionAgent and tool-slice construction, including worker sub-agent
+// toolset layering. Extracted from coordinator.go — pure code move,
+// bodies unchanged.
 
 func (c *coordinator) buildAgent(ctx context.Context, prompt *prompt.Prompt, agent config.Agent, isSubAgent bool) (SessionAgent, error) {
 	return newToolsComponent(c).buildAgent(ctx, prompt, agent, isSubAgent)
@@ -287,3 +305,202 @@ func (c *coordinator) buildPolicyTools(ctx context.Context, cfg *config.Config, 
 func (c *coordinator) sharedBuildScopeFor() *buildResourceScope {
 	return newToolsComponent(c).sharedBuildScopeFor()
 }
+
+// Reviewer-role tool gating: the read-only filter for a call whose
+// CallOptions.ModelRole is the reviewer slot. Extracted next to
+// coordinator_tools.go's other per-call filters (DisableSubAgents, folder
+// scope) so the ordering between them is visible at the buildTools call site.
+
+// reviewerReadOnlyToolNames: the only tools a reviewer-role top-level call may hold.
+var reviewerReadOnlyToolNames = []string{
+	tools.ViewToolName, tools.GrepToolName, tools.GlobToolName, tools.LSToolName,
+	tools.GitReadToolName, tools.ReadDelegationTranscriptToolName,
+	tools.FSReadToolName, tools.FSListToolName, tools.FSFindToolName, tools.FSGrepToolName,
+}
+
+// ReviewerReadOnlyToolNames returns a copy of the read-only tool names a
+// reviewer-role call may hold; external intake uses it as the read-only class.
+func ReviewerReadOnlyToolNames() []string { return slices.Clone(reviewerReadOnlyToolNames) }
+
+// applyCallReviewerReadOnly narrows a reviewer-role top-level call to the
+// read-only tool names in reviewerReadOnlyToolNames. The gate is the per-call
+// CallOptions role, exactly like applyCallDisableSubAgents: a context without
+// CallOptions, a non-reviewer role, or a sub-agent changes nothing.
+//
+// It MUST run after applyCallFolderScope: a scoped call's grants re-add fs_*
+// tools to the list, and the read-only filter has to see that final list to
+// drop fs_write again. MCP is dropped wholesale -- an external filesystem MCP
+// server would read whatever the scope denied.
+func applyCallReviewerReadOnly(ctx context.Context, agent config.Agent, isSubAgent bool) config.Agent {
+	opts := callOptionsFrom(ctx)
+	if opts == nil || opts.ModelRole != config.SelectedModelTypeReviewer || isSubAgent {
+		return agent
+	}
+	allowed := make([]string, 0, len(reviewerReadOnlyToolNames))
+	for _, name := range agent.AllowedTools {
+		if slices.Contains(reviewerReadOnlyToolNames, name) {
+			allowed = append(allowed, name)
+		}
+	}
+	agent.AllowedTools = allowed
+	agent.AllowedMCP = map[string][]string{}
+	return agent
+}
+
+// Coordinator-side implementation of tools.WakeControl — the
+// wakein/wakeon/loop/wake_list/wake_cancel tool family (stage 4c of
+// docs/plans/2026-09-24-agent-wakes-and-async-job-control.md; contract:
+// docs/plans/2026-09-27-wake-tools-contract.md §1/§5/§6). Validation follows
+// §1's exact error texts; persistence goes through the stage-4a
+// WakeScheduleStore (SCHED-01..05) and every successful mutation recomputes
+// the stage-4b worker's timer via Notify (SCHED-06). A coordinator without a
+// running worker (SDK/test coordinators) answers with an honest "scheduler
+// unavailable" error instead of silently accepting a schedule nobody will
+// ever fire.
+
+var _ tools.WakeControl = (*coordinator)(nil)
+
+func (c *coordinator) ScheduleWakeOnceDelay(ctx context.Context, sessionID string, delaySeconds int64, message string) (tools.WakeScheduleView, error) {
+	return c.wakeWorker().ScheduleWakeOnceDelay(ctx, sessionID, delaySeconds, message)
+}
+
+func (c *coordinator) ScheduleWakeOnceAt(ctx context.Context, sessionID, at, message string) (tools.WakeScheduleView, error) {
+	return c.wakeWorker().ScheduleWakeOnceAt(ctx, sessionID, at, message)
+}
+
+func (c *coordinator) ScheduleWakeLoop(ctx context.Context, sessionID string, everySeconds int64, message string, maxRuns *int64, until *string) (tools.WakeScheduleView, error) {
+	return c.wakeWorker().ScheduleWakeLoop(ctx, sessionID, everySeconds, message, maxRuns, until)
+}
+
+func (c *coordinator) ListWakeSchedules(ctx context.Context, sessionID string) ([]tools.WakeScheduleView, error) {
+	return c.wakeWorker().ListWakeSchedules(ctx, sessionID)
+}
+
+func (c *coordinator) CancelWakeSchedule(ctx context.Context, sessionID, scheduleID string) (string, error) {
+	return c.wakeWorker().CancelWakeSchedule(ctx, sessionID, scheduleID)
+}
+
+func coordinatorPortFrom(c *coordinator) agentcall.CoordinatorPort {
+	if c == nil {
+		return nil
+	}
+	return c
+}
+
+func (c *coordinator) ArbiterVerdict(ctx context.Context, id string, site uint8) (agentcall.CoordinatorVerdict, agentcall.CoordinatorTurnFacts, error) {
+	v, f, err := c.arbiterVerdict(ctx, id, drainctl.LaunchSite(site))
+	return coordinatorVerdictAdapter{v}, coordinatorTurnFactsAdapter{f}, err
+}
+
+func (c *coordinator) Arb() agentcall.CoordinatorArbiter { return coordinatorArbiterAdapter{c} }
+func (c *coordinator) DriverHints() agentcall.CoordinatorDriverHints {
+	return coordinatorDriverHintsAdapter{c.driverHints}
+}
+
+func (c *coordinator) Background() agentcall.CoordinatorBackground {
+	if c.background == nil {
+		return nil
+	}
+	return coordinatorBackgroundAdapter{c.background}
+}
+
+func (c *coordinator) SubAgentDrivers() agentcall.CoordinatorSubAgentDrivers {
+	return coordinatorSubAgentDriversAdapter{c.subAgentDrivers}
+}
+
+func (c *coordinator) Finalization() agentcall.CoordinatorFinalization {
+	if c.finalization == nil {
+		return nil
+	}
+	return coordinatorFinalizationAdapter{c.finalization}
+}
+
+func (c *coordinator) RecordProgress(sessionID string)        { c.recordProgress(sessionID) }
+func (c *coordinator) PushDeadlineOnTurnEnd(sessionID string) { c.pushDeadlineOnTurnEnd(sessionID) }
+func (c *coordinator) ReactionChainHasClaim(sessionID, claim string) bool {
+	return c.reactionChainHasClaim(sessionID, claim)
+}
+
+type coordinatorArbiterAdapter struct{ c *coordinator }
+
+func (a coordinatorArbiterAdapter) ArbiterVerdict(ctx context.Context, id string, site uint8) (agentcall.CoordinatorVerdict, agentcall.CoordinatorTurnFacts, error) {
+	v, f, e := a.c.arbiterVerdict(ctx, id, drainctl.LaunchSite(site))
+	return coordinatorVerdictAdapter{v}, coordinatorTurnFactsAdapter{f}, e
+}
+
+func (a coordinatorArbiterAdapter) ChainLastLaunch(id, cmd string) bool {
+	return a.c.arb.chainLastLaunch(id, cmd)
+}
+
+type coordinatorVerdictAdapter struct{ v drainctl.Verdict }
+
+func (a coordinatorVerdictAdapter) Kind() uint8          { return uint8(a.v.Kind) }
+func (a coordinatorVerdictAdapter) Reason() string       { return a.v.Reason }
+func (a coordinatorVerdictAdapter) RecheckAt() time.Time { return a.v.RecheckAt }
+
+type coordinatorTurnFactsAdapter struct{ f drainctl.TurnFacts }
+
+func (a coordinatorTurnFactsAdapter) Debt() agentcall.CoordinatorDebtFacts {
+	return coordinatorDebtFactsAdapter{a.f.Debt}
+}
+
+func (a coordinatorTurnFactsAdapter) Session() agentcall.CoordinatorSessionFacts {
+	return coordinatorSessionFactsAdapter{a.f.Session}
+}
+
+type coordinatorDebtFactsAdapter struct{ f drainctl.DebtFacts }
+
+func (a coordinatorDebtFactsAdapter) SetPendingInclusive(v bool) { a.f.PendingIncl = v }
+
+type coordinatorSessionFactsAdapter struct{ f drainctl.SessionFacts }
+
+func (a coordinatorSessionFactsAdapter) ChainNoticed() bool         { return a.f.ChainNoticed }
+func (a coordinatorSessionFactsAdapter) ExternallyDrivenSelf() bool { return a.f.ExternallyDrivenSelf }
+
+type coordinatorDriverHintsAdapter struct{ h *batchDriverHints }
+
+func (a coordinatorDriverHintsAdapter) HintSeqOf(id string) uint64 {
+	if a.h == nil {
+		return 0
+	}
+	return a.h.hintSeqOf(id)
+}
+
+func (a coordinatorDriverHintsAdapter) IsExternalDriver(id string) bool {
+	return a.h != nil && a.h.isExternalDriver(id)
+}
+
+type coordinatorBackgroundAdapter struct {
+	b *shellbg.BackgroundShellManager
+}
+
+func (a coordinatorBackgroundAdapter) ActiveOwned(id string) int {
+	if a.b == nil {
+		return 0
+	}
+	return a.b.ActiveOwned(id)
+}
+
+func (a coordinatorBackgroundAdapter) PendingCompletionsOwned(id string) int {
+	if a.b == nil {
+		return 0
+	}
+	return a.b.PendingCompletionsOwned(id)
+}
+
+type coordinatorSubAgentDriversAdapter struct{ r *toolwrap.Registry }
+
+func (a coordinatorSubAgentDriversAdapter) BindFinalizationIdentity(agent agentcall.SessionAgent, call agentcall.SessionAgentCall) error {
+	return a.r.BindFinalizationIdentity(agent, call)
+}
+
+type coordinatorFinalizationAdapter struct{ f *finalizationWiring }
+
+func (a coordinatorFinalizationAdapter) Enabled() bool { return a.f != nil }
+func (a coordinatorFinalizationAdapter) FinalizeTurn(ctx context.Context, ts *turnStream) error {
+	return a.f.finalizeTurn(ctx, ts)
+}
+
+var _ agentcall.CoordinatorPort = (*coordinator)(nil)
+
+func (c *coordinator) Cfg() *config.ConfigStore { return c.cfg }
