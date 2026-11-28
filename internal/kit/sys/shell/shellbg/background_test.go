@@ -363,33 +363,27 @@ func TestBackgroundShellManager_KillAll_Timeout(t *testing.T) {
 }
 
 type manualWatchdogClock struct {
-	nanos   atomic.Int64
-	ticks   chan time.Time
-	started chan struct{}
-	acks    chan chan struct{}
-	once    sync.Once
+	nanos     atomic.Int64
+	ticks     chan time.Time
+	started   chan struct{}
+	processed chan struct{}
+	once      sync.Once
 }
 
 func newManualWatchdogClock() *manualWatchdogClock {
-	return &manualWatchdogClock{ticks: make(chan time.Time), started: make(chan struct{}), acks: make(chan chan struct{})}
+	return &manualWatchdogClock{ticks: make(chan time.Time, 1), started: make(chan struct{}), processed: make(chan struct{}, 1)}
 }
 
 func (c *manualWatchdogClock) now() time.Time { return time.Unix(0, c.nanos.Load()) }
 func (c *manualWatchdogClock) advance(d time.Duration) bool {
 	c.nanos.Add(int64(d))
-	processed := make(chan struct{})
-	select {
-	case c.acks <- processed:
-	case <-time.After(3 * time.Second):
-		return false
-	}
 	select {
 	case c.ticks <- c.now():
 	case <-time.After(3 * time.Second):
 		return false
 	}
 	select {
-	case <-processed:
+	case <-c.processed:
 		return true
 	case <-time.After(3 * time.Second):
 		return false
@@ -401,15 +395,20 @@ func (c *manualWatchdogClock) source() (<-chan time.Time, func()) {
 	return c.ticks, func() {}
 }
 
-func configureManualWatchdog(manager *BackgroundShellManager, clock *manualWatchdogClock, cpu func(int) (uint64, bool)) {
+func advanceWatchdog(t *testing.T, clock *manualWatchdogClock, d time.Duration) {
+	t.Helper()
+	if !clock.advance(d) {
+		t.Fatal("watchdog did not process manual tick")
+	}
+}
+
+func configureManualWatchdog(manager *BackgroundShellManager, clock *manualWatchdogClock, cpu func(int) (uint64, []int, bool)) {
 	manager.SilentStallQuietPeriod = 5 * time.Second
 	manager.now = clock.now
 	manager.tickSource = clock.source
-	manager.tickProcessed = func() {
-		processed := <-clock.acks
-		close(processed)
-	}
+	manager.tickProcessed = func() { clock.processed <- struct{}{} }
 	manager.processAlive = func(int) bool { return true }
+	manager.cpuSampler = cpu
 }
 
 func TestSilentStallWatchdogSamplesMultipleRegisteredPIDs(t *testing.T) {
@@ -417,14 +416,14 @@ func TestSilentStallWatchdogSamplesMultipleRegisteredPIDs(t *testing.T) {
 	clock := newManualWatchdogClock()
 	counts := map[int]int{}
 	var countsMu sync.Mutex
-	configureManualWatchdog(manager, clock, func(pid int) (uint64, bool) {
+	configureManualWatchdog(manager, clock, func(pid int) (uint64, []int, bool) {
 		countsMu.Lock()
 		defer countsMu.Unlock()
 		counts[pid]++
 		if pid == 22 {
-			return uint64(counts[pid]), true
+			return uint64(counts[pid]), []int{pid}, true
 		}
-		return 0, true
+		return 0, []int{pid}, true
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -452,21 +451,21 @@ func TestSilentStallWatchdogResetsWholeWindowAfterInvalidSamples(t *testing.T) {
 	var mu sync.Mutex
 	samples := []bool{true, false, true, false, true, true, true}
 	i := 0
-	configureManualWatchdog(manager, clock, func(int) (uint64, bool) {
+	configureManualWatchdog(manager, clock, func(int) (uint64, []int, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		valid := samples[i]
 		i++
-		return 0, valid
+		return 0, []int{11}, valid
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	job := syntheticWatchdogJob(ctx, cancel, done, 11)
 	joined := startWatchdog(t, manager, clock, job, done)
 	advanceWatchdog(t, clock, time.Second)
-	advanceWatchdog(t, clock, time.Second) // invalid, clears sample baseline and window
-	advanceWatchdog(t, clock, time.Second) // first valid sample starts a new window
-	advanceWatchdog(t, clock, time.Second) // invalid again
+	advanceWatchdog(t, clock, time.Second)    // invalid, clears sample baseline and window
+	advanceWatchdog(t, clock, time.Second)    // first valid sample starts a new window
+	advanceWatchdog(t, clock, time.Second)    // invalid again
 	advanceWatchdog(t, clock, 1000*time.Hour) // first valid after error must not kill
 	if job.IsDone() {
 		t.Fatal("was killed after one valid sample")
@@ -476,7 +475,9 @@ func TestSilentStallWatchdogResetsWholeWindowAfterInvalidSamples(t *testing.T) {
 		t.Fatal("was killed before a full valid quiet interval")
 	}
 	advanceWatchdog(t, clock, time.Second)
-	if !job.IsDone() {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
 		t.Fatal("not killed after a full valid quiet interval")
 	}
 	joinWatchdog(t, joined)
@@ -485,7 +486,7 @@ func TestSilentStallWatchdogResetsWholeWindowAfterInvalidSamples(t *testing.T) {
 func TestSilentStallWatchdogNewRegistrationRestartsWindow(t *testing.T) {
 	manager := NewBackgroundShellManager()
 	clock := newManualWatchdogClock()
-	configureManualWatchdog(manager, clock, func(int) (uint64, bool) { return 0, true })
+	configureManualWatchdog(manager, clock, func(int) (uint64, []int, bool) { return 0, []int{11}, true })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	job := syntheticWatchdogJob(ctx, cancel, done, 11)
@@ -502,8 +503,49 @@ func TestSilentStallWatchdogNewRegistrationRestartsWindow(t *testing.T) {
 		t.Fatal("new PID was killed before a full fresh quiet interval")
 	}
 	advanceWatchdog(t, clock, time.Second)
-	if !job.IsDone() {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
 		t.Fatal("new PID was not killed after a full fresh quiet interval")
+	}
+	joinWatchdog(t, joined)
+}
+
+func TestSilentStallWatchdogDescendantActivityResetsQuietWindow(t *testing.T) {
+	manager := NewBackgroundShellManager()
+	clock := newManualWatchdogClock()
+	var mu sync.Mutex
+	samples := [][]int{{11}, {11, 22}, {11}, {11}}
+	i := 0
+	configureManualWatchdog(manager, clock, func(int) (uint64, []int, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		pids := samples[i]
+		i++
+		return 7, pids, true
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	job := syntheticWatchdogJob(ctx, cancel, done, 11)
+	joined := startWatchdog(t, manager, clock, job, done)
+	advanceWatchdog(t, clock, time.Second)
+	advanceWatchdog(t, clock, 4*time.Second) // new sampled descendant at unchanged total CPU
+	select {
+	case <-ctx.Done():
+		t.Fatal("descendant activity resets quiet window: terminated at prior window deadline")
+	default:
+	}
+	advanceWatchdog(t, clock, 4*time.Second)
+	select {
+	case <-ctx.Done():
+		t.Fatal("descendant activity resets quiet window: job terminated before a full subsequent quiet duration")
+	default:
+	}
+	advanceWatchdog(t, clock, time.Second)
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("descendant activity resets quiet window: job not terminated after a full subsequent quiet duration")
 	}
 	joinWatchdog(t, joined)
 }
@@ -546,7 +588,7 @@ func TestSilentStallWatchdogTerminatesAndNotifies(t *testing.T) {
 	clock := newManualWatchdogClock()
 	registered := make(chan int, 4)
 	manager.processRegistered = func(pid int) { registered <- pid }
-	configureManualWatchdog(manager, clock, func(int) (uint64, bool) { return 0, true })
+	configureManualWatchdog(manager, clock, func(int) (uint64, []int, bool) { return 0, []int{11}, true })
 	job, err := manager.Start(t.Context(), t.TempDir(), nil, silentChildCommand(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -596,15 +638,15 @@ func TestSilentStallWatchdogTerminatesAndNotifies(t *testing.T) {
 func TestSilentStallWatchdogAllowsActivity(t *testing.T) {
 	for _, tc := range []struct {
 		name, command string
-		cpu           func() func(int) (uint64, bool)
+		cpuSampler    func() func(int) (uint64, []int, bool)
 		output        bool
 	}{
-		{name: "printing", command: printingChildCommand(), cpu: func() func(int) (uint64, bool) {
-			return func(int) (uint64, bool) { return 0, true }
+		{name: "printing", command: printingChildCommand(), cpuSampler: func() func(int) (uint64, []int, bool) {
+			return func(int) (uint64, []int, bool) { return 0, []int{11}, true }
 		}, output: true},
-		{name: "CPU consuming", command: cpuChildCommand(), cpu: func() func(int) (uint64, bool) {
+		{name: "CPU consuming", command: cpuChildCommand(), cpuSampler: func() func(int) (uint64, []int, bool) {
 			var value atomic.Uint64
-			return func(int) (uint64, bool) { return value.Add(1), true }
+			return func(int) (uint64, []int, bool) { return value.Add(1), []int{11}, true }
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -617,7 +659,7 @@ func TestSilentStallWatchdogAllowsActivity(t *testing.T) {
 				outputReady = make(chan struct{}, 1)
 				manager.testOutputWriter = &signalWriter{written: outputReady}
 			}
-			configureManualWatchdog(manager, clock, tc.cpu())
+			configureManualWatchdog(manager, clock, tc.cpuSampler())
 			job, err := manager.Start(t.Context(), t.TempDir(), nil, tc.command, "")
 			if err != nil {
 				t.Fatal(err)
@@ -634,7 +676,7 @@ func TestSilentStallWatchdogAllowsActivity(t *testing.T) {
 			if tc.output {
 				select {
 				case <-outputReady:
-				case <-time.After(3 * time.Second):
+				case <-time.After(time.Second):
 					t.Fatal("printing child produced no output")
 				}
 			}
@@ -657,7 +699,7 @@ func silentChildCommand() string {
 
 func printingChildCommand() string {
 	if runtime.GOOS == "windows" {
-		return `powershell -NoProfile -Command "while ($true) { Write-Output x }"`
+		return `powershell -NoProfile -Command "Write-Output x; Start-Sleep -Seconds 60"`
 	}
 	return "sh -c 'while true; do echo x; done'"
 }

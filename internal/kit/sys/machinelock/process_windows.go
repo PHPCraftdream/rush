@@ -163,15 +163,15 @@ func processTreePIDs(root int) ([]int, bool) {
 
 func ProcessAlive(pid int) bool { return processAlive(pid) }
 
-func ProcessTreeCPU(pid int) uint64 { value, _ := ProcessTreeCPUSample(pid); return value }
+func ProcessTreeCPU(pid int) uint64 { value, _, _ := ProcessTreeCPUSample(pid); return value }
 
-func ProcessTreeCPUSample(pid int) (uint64, bool) {
+func ProcessTreeCPUSample(pid int) (uint64, []int, bool) {
 	if !processAlive(pid) {
-		return 0, false
+		return 0, nil, false
 	}
 	pids, ok := processTreePIDs(pid)
 	if !ok {
-		return rootCounterValue(pid), false
+		return rootCounterValue(pid), nil, false
 	}
 	windowsTreeStates.Lock()
 	defer windowsTreeStates.Unlock()
@@ -204,7 +204,7 @@ func ProcessTreeCPUSample(pid int) (uint64, bool) {
 	for _, value := range state.last {
 		total += value.cpu
 	}
-	return total, true
+	return total, pids, true
 }
 
 func ForgetProcessTree(pids []int) {
