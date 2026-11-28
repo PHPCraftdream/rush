@@ -31,6 +31,14 @@ func configureProcess(cmd *exec.Cmd) {
 
 func processCounters(pid int) uint64 { return treeCounter(pid) }
 
+func ProcessTreeCPU(pid int) uint64 { value, _ := ProcessTreeCPUSample(pid); return value }
+
+func ProcessTreeCPUSample(pid int) (uint64, bool) { return treeCounterSample(pid) }
+
+func ProcessAlive(pid int) bool { return processAlive(pid) }
+
+func ForgetProcessTree(pids []int) {}
+
 func rootCounterValue(pid int) uint64 { return treeCounter(pid) }
 
 func processSnapshot(pid int, record Record, started time.Time) string {
@@ -53,10 +61,15 @@ func processSnapshot(pid int, record Record, started time.Time) string {
 	return fmt.Sprintf("Tree (exit codes are lost once anything is killed; portable ps cannot recover exited-child codes):\n%s\nHolder command=%q checkout=%q; CPU/I/O counters unavailable, using conservative wall-clock fallback.", strings.Join(lines, "\n"), record.Command, record.Checkout)
 }
 
-func treeCounter(pid int) uint64 {
+func treeCounter(pid int) uint64 { value, _ := treeCounterSample(pid); return value }
+
+func treeCounterSample(pid int) (uint64, bool) {
+	if !processAlive(pid) {
+		return 0, false
+	}
 	out, err := platform.Command(context.Background(), "ps", "-eo", "pid=,ppid=,time=").Output()
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	selected := descendantPIDs(pid, out)
 	var total uint64
@@ -70,7 +83,7 @@ func treeCounter(pid int) uint64 {
 			total += cpuSeconds(fields[2])
 		}
 	}
-	return total
+	return total, true
 }
 
 func descendantPIDs(root int, out []byte) map[int]bool {

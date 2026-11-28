@@ -4,10 +4,23 @@ package shellbg
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"sync"
 	"time"
 )
+
+func (bs *BackgroundShell) resultError() error {
+	if reason, ok := bs.stallReason.Load().(string); ok && reason != "" {
+		if bs.exitErr == nil {
+			return errors.New(reason)
+		}
+		return fmt.Errorf("%s: %w", reason, bs.exitErr)
+	}
+	return bs.exitErr
+}
 
 // GetOutput returns the current output of a background shell. The returned
 // strings are bounded snapshots (see boundedBuffer) — for a job that has
@@ -19,12 +32,22 @@ import (
 // doesn't look like the command produced no output.
 func (bs *BackgroundShell) GetOutput() (stdout string, stderr string, done bool, err error) {
 	stdout, stderr = bs.snapshotOutput()
+	if reason, ok := bs.stallReason.Load().(string); ok && reason != "" {
+		stderr = appendStallReason(stderr, reason)
+	}
 	select {
 	case <-bs.done:
-		return stdout, stderr, true, bs.exitErr
+		return stdout, stderr, true, bs.resultError()
 	default:
 		return stdout, stderr, false, nil
 	}
+}
+
+func appendStallReason(stderr, reason string) string {
+	if stderr == "" {
+		return reason
+	}
+	return stderr + "\n" + reason
 }
 
 func (bs *BackgroundShell) snapshotOutput() (stdout string, stderr string) {
@@ -306,5 +329,145 @@ func (bs *BackgroundShell) WaitForChange(ctx context.Context, sinceLen int) {
 	}
 }
 
-// SetMaxJobs overrides this manager's concurrency cap. Intended for tests:
-// exercising the limit's behaviour does not require paying the production
+const watchdogPollInterval = time.Second
+
+type registeredProcessIDs struct {
+	mu  sync.Mutex
+	set map[int]struct{}
+}
+
+func (p *registeredProcessIDs) add(pid int) {
+	if pid <= 0 {
+		return
+	}
+	p.mu.Lock()
+	if p.set == nil {
+		p.set = make(map[int]struct{})
+	}
+	p.set[pid] = struct{}{}
+	p.mu.Unlock()
+}
+
+func (p *registeredProcessIDs) remove(pid int) {
+	p.mu.Lock()
+	delete(p.set, pid)
+	p.mu.Unlock()
+}
+
+func (p *registeredProcessIDs) snapshot() []int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pids := make([]int, 0, len(p.set))
+	for pid := range p.set {
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+func silentStallReason(quiet time.Duration) string {
+	return fmt.Sprintf("terminated: no output and no CPU for %s; the command may be waiting for input on stdin", quiet)
+}
+
+func (m *BackgroundShellManager) watchSilentStall(bs *BackgroundShell, done <-chan struct{}) {
+	quiet := m.SilentStallQuietPeriod
+	if quiet <= 0 || m.cpuSampler == nil || m.now == nil {
+		return
+	}
+	m.watchSilentStallClock(bs, done, m.now)
+}
+
+func (m *BackgroundShellManager) watchSilentStallClock(bs *BackgroundShell, done <-chan struct{}, nowFn func() time.Time) {
+	quiet := m.SilentStallQuietPeriod
+	if quiet <= 0 || m.cpuSampler == nil || nowFn == nil {
+		return
+	}
+	lastBytes := bs.TotalWrittenBytes()
+	lastCPU := make(map[int]uint64)
+	var quietStarted time.Time
+	ticker := time.NewTicker(watchdogPollInterval)
+	defer ticker.Stop()
+	var ticks <-chan time.Time = ticker.C
+	if m.tickSource != nil {
+		var stop func()
+		ticks, stop = m.tickSource()
+		if stop != nil {
+			defer stop()
+		}
+	}
+	for {
+		select {
+		case <-done:
+			return
+		case <-bs.ctx.Done():
+			return
+		case <-ticks:
+		}
+		terminate := false
+		func() {
+			if m.tickProcessed != nil {
+				defer m.tickProcessed()
+			}
+			now := nowFn()
+			bytesNow := bs.TotalWrittenBytes()
+			var pids []int
+			if bs.processPIDs != nil {
+				pids = bs.processPIDs.snapshot()
+			}
+			sampleValid := len(pids) > 0
+			newRegistration := false
+			for _, pid := range pids {
+				if _, ok := lastCPU[pid]; !ok {
+					newRegistration = true
+				}
+			}
+			for pid := range lastCPU {
+				found := false
+				for _, current := range pids {
+					if current == pid {
+						found = true
+						break
+					}
+				}
+				if !found {
+					delete(lastCPU, pid)
+				}
+			}
+			cpuGrowth := false
+			for _, pid := range pids {
+				cpuNow, valid := m.cpuSampler(pid)
+				if !valid {
+					sampleValid = false
+					if m.processAlive != nil && !m.processAlive(pid) {
+						bs.processPIDs.remove(pid)
+					}
+					continue
+				}
+				if previous, ok := lastCPU[pid]; ok && cpuNow > previous {
+					cpuGrowth = true
+				}
+				lastCPU[pid] = cpuNow
+			}
+			activity := bytesNow != lastBytes || cpuGrowth || newRegistration
+			lastBytes = bytesNow
+			if !sampleValid {
+				clear(lastCPU)
+				quietStarted = time.Time{}
+				return
+			}
+			if activity {
+				quietStarted = time.Time{}
+			}
+			if quietStarted.IsZero() {
+				quietStarted = now
+			}
+			if now.Sub(quietStarted) >= quiet {
+				bs.stallReason.Store(silentStallReason(quiet))
+				terminate = true
+			}
+		}()
+		if terminate {
+			bs.cancel()
+			return
+		}
+	}
+}
