@@ -1,6 +1,7 @@
 package sessionlock
 
 import (
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -188,4 +189,79 @@ func TestReacquireWaitsForOwnHandoffUnlock(t *testing.T) {
 	lk2, err := TryAcquireSessionLock(dir, "handoff-reacquire")
 	require.NoError(t, err, "same-process re-acquire must wait for its own pending handoff unlock, not bounce off it")
 	require.NoError(t, lk2.Release())
+}
+
+func TestReleaseHandsCloseToHeartbeatWhenTouchHangs(t *testing.T) {
+	dir := t.TempDir()
+
+	entered := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	touchErr := make(chan error, 1)
+	original := touchLockFileFn
+	touchLockFileFn = func(f *os.File, now time.Time) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-unblock
+		err := original(f, now)
+		touchErr <- err
+		return err
+	}
+	defer func() { touchLockFileFn = original }()
+
+	lk, err := TryAcquireSessionLockWithOptions(dir, "handoff", WithHeartbeatInterval(1*time.Millisecond))
+	require.NoError(t, err)
+
+	lk.RecordActivity()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat never entered the blocked touch")
+	}
+
+	released := make(chan error, 1)
+	go func() { released <- lk.Release() }()
+	select {
+	case err := <-released:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Release blocked on the hung touch; bounded handoff not taken")
+	}
+	require.Equal(t, closeStateHeartbeatCloses, lk.closeState.Load(), "Release must hand unlock+close to the heartbeat finalizer when the touch is stuck")
+
+	close(unblock)
+	select {
+	case err := <-touchErr:
+		require.NoError(t, err, "the in-flight touch must complete against the still-open handle (no stale-handle close)")
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked touch never completed after unblock")
+	}
+
+	require.Eventually(t, func() bool {
+		lk2, err := TryAcquireSessionLock(dir, "handoff")
+		if err != nil {
+			return false
+		}
+		return lk2.Release() == nil
+	}, 5*time.Second, 20*time.Millisecond, "OS lock must become reacquirable after the heartbeat-finalizer handoff unlock+close")
+}
+
+func TestReleaseConcurrentWithHeartbeatStress(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 30; i++ {
+		lk, err := TryAcquireSessionLockWithOptions(dir, fmt.Sprintf("stress-%d", i), WithHeartbeatInterval(1*time.Millisecond))
+		require.NoError(t, err)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				lk.RecordActivity()
+			}
+		}()
+		lk.RecordActivity()
+		wg.Wait()
+		require.NoError(t, lk.Release())
+	}
 }
