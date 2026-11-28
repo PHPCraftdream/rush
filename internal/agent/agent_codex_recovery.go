@@ -9,6 +9,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -80,10 +81,10 @@ func comparableError(err error) (comparable bool) {
 }
 
 func (a *sessionAgent) snapshotCodexRecovery(call SessionAgentCall, sess session.Session) *codexRecoveryState {
-	if a.coord == nil || a.coord.cfg == nil {
+	if a.coord == nil || a.coord.Cfg() == nil {
 		return nil
 	}
-	cfg, _ := a.coord.cfg.Snapshot()
+	cfg, _ := a.coord.Cfg().Snapshot()
 	creds := call.Credentials
 	if creds != nil {
 		copy := creds.Clone()
@@ -96,7 +97,7 @@ func (a *sessionAgent) snapshotCodexRecovery(call SessionAgentCall, sess session
 }
 
 func (a *sessionAgent) recoveryWorker(ctx context.Context, state *codexRecoveryState) (*SummarizeSnapshot, error) {
-	if state == nil || state.Cfg == nil || a.coord == nil || a.coord.cfg == nil {
+	if state == nil || state.Cfg == nil || a.coord == nil || a.coord.Cfg() == nil {
 		return nil, errors.New("automatic context recovery has no pinned worker configuration")
 	}
 	var model Model
@@ -105,7 +106,7 @@ func (a *sessionAgent) recoveryWorker(ctx context.Context, state *codexRecoveryS
 		choice, covered := state.Creds.Models[RoleWorker]
 		if covered {
 			var err error
-			model, providerCfg, err = a.coord.buildCredentialModel(ctx, state.Cfg, state.Creds, choice)
+			model, providerCfg, err = a.coord.BuildCredentialModel(ctx, state.Cfg, state.Creds, choice)
 			if err != nil {
 				return nil, fmt.Errorf("pinned credential worker is unavailable: %w", err)
 			}
@@ -124,13 +125,13 @@ func (a *sessionAgent) recoveryWorker(ctx context.Context, state *codexRecoveryS
 			if providerCfg.Type == cliprovider.ProviderType {
 				return nil, fmt.Errorf("automatic context recovery cannot use CLI worker provider %q", selected.Provider)
 			}
-			model, _, err = a.coord.buildModelsFromCfg(ctx, state.Cfg, selected, selected, false)
+			model, _, err = a.coord.BuildModelsFromCfg(ctx, state.Cfg, selected, selected, false)
 			if err != nil {
 				return nil, fmt.Errorf("pinned worker model is unavailable: %w", err)
 			}
 		}
 	} else {
-		if a.coord.drainCredentialBoundary(ctx, state.Session.ID) {
+		if a.coord.DrainCredentialBoundary(ctx, state.Session.ID) {
 			return nil, diskport.ErrCredentialBindingUnavailable
 		}
 		selected, _, err := requestedRoleSlot(state.Cfg, state.Session, RequestedModelRole(config.SelectedModelTypeWorker))
@@ -145,7 +146,7 @@ func (a *sessionAgent) recoveryWorker(ctx context.Context, state *codexRecoveryS
 		if providerCfg.Type == cliprovider.ProviderType {
 			return nil, fmt.Errorf("automatic context recovery cannot use CLI worker provider %q", selected.Provider)
 		}
-		model, _, err = a.coord.buildModelsFromCfg(ctx, state.Cfg, selected, selected, false)
+		model, _, err = a.coord.BuildModelsFromCfg(ctx, state.Cfg, selected, selected, false)
 		if err != nil {
 			return nil, fmt.Errorf("pinned worker model is unavailable: %w", err)
 		}
@@ -262,4 +263,60 @@ func retainHistoryBoundary(msgs []message.Message, userID string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// cleanupUncommittedSummary, recoveryInputCapacity and
+// recoverySummarySystemMessages moved to provauth (recovery.go /
+// summary_budget.go) as CleanupUncommittedSummary, RecoveryInputCapacity and
+// RecoverySummarySystemMessages (DM3 chunk E).
+
+func (a *sessionAgent) checkRecoverySummaryInput(ctx context.Context, sessionID string, summary message.Message, tail, pinned []message.Message, todos []session.Todo, state *codexRecoveryState) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := a.sessions.Get(ctx, sessionID); err != nil {
+		return errors.New("automatic context recovery cannot reload target session")
+	}
+	candidate := make([]message.Message, 0, 1+len(tail)+len(pinned))
+	candidate = append(candidate, pinned...)
+	visibleSummary := summary.Clone()
+	visibleSummary.Role = message.User
+	candidate = append(candidate, visibleSummary)
+	candidate = append(candidate, tail...)
+	prepared, files := a.preparePrompt(candidate, todos, state.TargetModel.Model.Provider(), state.TargetAttachments...)
+	prepared = a.workaroundProviderMediaLimitations(prepared, state.TargetModel)
+	prepared = append(prepared, fantasy.NewUserMessage(codexRecoveryNudge))
+	prepared = append([]fantasy.Message{fantasy.NewSystemMessage(state.TargetSystem)}, prepared...)
+	return provauth.RecoveryInputCapacity(state.TargetModel, state.TargetMaxOutput, state.TargetPrefix, prepared, files, state.TargetTools)
+}
+
+func (a *sessionAgent) accountRecoverySummary(ctx context.Context, sessionID, messageID string, model Model, usage fantasy.Usage, cost float64, snapshot session.Session) error {
+	var errs []error
+	if cost != 0 {
+		if _, err := a.sessions.IncrementCost(ctx, sessionID, cost); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if snapshot.ID != "" {
+		if err := a.sessions.SetUsage(ctx, sessionID, snapshot.PromptTokens, snapshot.CompletionTokens); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usage, cost)
+	a.recordMessageUsage(ctx, messageID, model, usage, cost, false)
+	return errors.Join(errs...)
+}
+
+func (a *sessionAgent) checkRecoverySummaryCost(ctx context.Context, sessionID string, maxCost, delta float64) error {
+	if maxCost <= 0 {
+		return nil
+	}
+	spent, err := a.sessions.SubtreeBudget(ctx, sessionID)
+	if err != nil {
+		return errors.New("automatic context recovery cannot verify the call cost cap")
+	}
+	if spent+delta > maxCost {
+		return errors.New("automatic context recovery summary would exceed the call cost cap")
+	}
+	return nil
 }
