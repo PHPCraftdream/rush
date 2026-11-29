@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shexec"
 )
@@ -51,6 +52,9 @@ const (
 	warnBackgroundJobsThreshold = 0.8
 	// CompletedJobRetentionMinutes is how long to keep completed jobs before auto-cleanup (8 hours)
 	CompletedJobRetentionMinutes = 8 * 60
+	// DefaultSilentStallQuietPeriod is how long a job must have no output and
+	// no process-tree CPU activity before it is terminated.
+	DefaultSilentStallQuietPeriod = 30 * time.Minute
 
 	// BufferRetentionMinutes is how long a completed job keeps its buffered
 	// stdout/stderr bytes resident before Cleanup releases them (frees the
@@ -299,7 +303,9 @@ type BackgroundShell struct {
 	done        chan struct{}
 	exitErr     error
 	completedAt atomic.Int64 // Unix timestamp when job completed (0 if still running)
-	bufReleased atomic.Bool  // true once the stdout/stderr buffers have been released post-completion
+	processPIDs *registeredProcessIDs
+	stallReason atomic.Value
+	bufReleased atomic.Bool // true once the stdout/stderr buffers have been released post-completion
 	releaseOnce sync.Once
 	onDoneCount atomic.Int64            // callbacks registered but not yet delivered
 	mgr         *BackgroundShellManager // set by start; nil for a hand-built shell (no completion hold)
@@ -373,7 +379,16 @@ type BackgroundShellManager struct {
 
 	// bufferRetention is per manager so tests can shorten the completion
 	// window without racing jobs owned by parallel managers.
-	bufferRetention time.Duration
+	bufferRetention        time.Duration
+	SilentStallQuietPeriod time.Duration
+	now                    func() time.Time
+	cpuSampler             func(int) (uint64, []int, bool)
+	processAlive           func(int) bool
+	processRegistered      func(int)
+	outputWritten          func()
+	testOutputWriter       io.Writer
+	tickSource             func() (<-chan time.Time, func())
+	tickProcessed          func()
 
 	// closed prevents a Start racing with App shutdown from creating a job
 	// after shutdown has detached the manager's registry snapshot.
@@ -391,9 +406,13 @@ var (
 // newBackgroundShellManager creates a new BackgroundShellManager instance.
 func newBackgroundShellManager() *BackgroundShellManager {
 	return &BackgroundShellManager{
-		shells:          csync.NewMap[string, *BackgroundShell](),
-		maxJobs:         maxJobsFromEnv(),
-		bufferRetention: time.Duration(BufferRetentionMinutes) * time.Minute,
+		shells:                 csync.NewMap[string, *BackgroundShell](),
+		maxJobs:                maxJobsFromEnv(),
+		bufferRetention:        time.Duration(BufferRetentionMinutes) * time.Minute,
+		SilentStallQuietPeriod: DefaultSilentStallQuietPeriod,
+		now:                    time.Now,
+		cpuSampler:             machinelock.ProcessTreeCPUSample,
+		processAlive:           machinelock.ProcessAlive,
 	}
 }
 
@@ -467,9 +486,17 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 
 	id := fmt.Sprintf("%03X", m.idCounter.Add(1))
 
+	processPIDs := &registeredProcessIDs{}
+	registerProcess := func(pid int) {
+		processPIDs.add(pid)
+		if m.processRegistered != nil {
+			m.processRegistered(pid)
+		}
+	}
 	shell := shell.NewShell(&shell.Options{
-		WorkingDir: workingDir,
-		BlockFuncs: blockFuncs,
+		WorkingDir:      workingDir,
+		BlockFuncs:      blockFuncs,
+		RegisterProcess: registerProcess,
 	})
 
 	shellCtx, cancel := context.WithCancel(ctx)
@@ -484,9 +511,10 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 		Command:     command,
 		Description: description,
 		SessionID:   sessionID,
+		Shell:       shell,
 		WorkingDir:  workingDir,
 		StartTime:   time.Now(),
-		Shell:       shell,
+		processPIDs: processPIDs,
 		mgr:         m,
 		ctx:         shellCtx,
 		cancel:      cancel,
@@ -503,6 +531,7 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 	// and KillAll, since all three reach "done" via this goroutine returning.
 	m.activeJobs.Add(1)
 
+	go m.watchSilentStall(bgShell, bgShell.done)
 	go func() {
 		completionSignaled := false
 		defer func() {
@@ -512,8 +541,14 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 				close(bgShell.done)
 			}
 		}()
+		defer func() {
+			machinelock.ForgetProcessTree(bgShell.processPIDs.snapshot())
+		}()
 
 		var stdout, stderr io.Writer = bgShell.stdout, bgShell.stderr
+		if m.testOutputWriter != nil {
+			stdout = io.MultiWriter(stdout, m.testOutputWriter)
+		}
 		if retained {
 			if stops, ok := shexec.RetainedLauncherFrom(shellCtx).(*retainedStops); ok {
 				stdout = retainedWriter{bgShell.stdout, stops.output}
@@ -792,7 +827,9 @@ func (m *BackgroundShellManager) cancelShells(ctx context.Context, shells []*Bac
 	wg.Wait()
 }
 
-// limit's cost in real processes. A value <= 0 restores the default.
+// SetMaxJobs overrides this manager's concurrency cap. Intended for tests:
+// exercising the limit's behaviour does not require paying the production
+// cost in real processes. A value <= 0 restores the default.
 func (m *BackgroundShellManager) SetMaxJobs(n int) {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()

@@ -1,0 +1,9 @@
+go test ./internal/agent -run 'Test(RebuildLegacyChildCallRestoresNoQuestionRoute|RunLegacyChildCallWithoutRebuildCannotMintQuestionRoute|RunRebuiltQuestionPolicyReadFailureDoesNotDispatch)$'
+go test ./internal/agent/runtime/batch/batchflow -run TestBatchQuestionPolicy
+go test ./internal/agent -run 'Test(.*Arbiter.*|.*Drain.*|.*AwaitTasks.*|.*BatchChain.*|.*CoordinatorCLI.*)$'
+go test ./internal/agent/runtime/exec/drainctl
+go test ./internal/agent -run 'Prompt|InitializePrompt|ToolNameSuggestion'
+go test ./internal/agent/prompt
+go test ./internal/agent
+
+Commands are intended to be run one package per invocation, separately, through the required local wrapper with explicit timeout and same-line exit-code record. None was run in this design pass. Run the layer guard after integrated changes.
