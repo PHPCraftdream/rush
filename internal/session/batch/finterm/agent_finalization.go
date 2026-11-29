@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 )
 
 var (
@@ -123,49 +125,70 @@ func (s *AgentFinalizationStore) Snapshot(ctx context.Context, id AgentFinalizat
 // Admit persists a hold and revision before the producer may perform any work.
 // Retrying an open ticket is idempotent; a released ticket cannot be reopened.
 func (s *AgentFinalizationStore) Admit(ctx context.Context, id AgentFinalizationIdentity, ticket string) (AgentFinalizationRecord, error) {
+	return s.AdmitWithBegin(ctx, id, ticket, nil)
+}
+
+func (s *AgentFinalizationStore) AdmitWithBegin(ctx context.Context, id AgentFinalizationIdentity, ticket string, begin func(context.Context, *sql.DB) (*sql.Tx, error)) (AgentFinalizationRecord, error) {
+	return s.AdmitWithBeginAndPolicy(ctx, id, ticket, begin, defaultRetryPolicy())
+}
+
+func (s *AgentFinalizationStore) AdmitWithBeginAndPolicy(ctx context.Context, id AgentFinalizationIdentity, ticket string, begin func(context.Context, *sql.DB) (*sql.Tx, error), policy migrater.SQLiteBusyRetryPolicy) (AgentFinalizationRecord, error) {
 	if ticket == "" {
 		return AgentFinalizationRecord{}, ErrAgentFinalizationChanged
 	}
-	tx, err := s.conn.BeginTx(ctx, nil)
-	if err != nil {
-		return AgentFinalizationRecord{}, err
-	}
-	defer tx.Rollback()
-	r, err := ReadAgentFinalization(ctx, tx, id)
-	if err != nil {
-		return AgentFinalizationRecord{}, err
-	}
-	if r.Cancelled {
-		return AgentFinalizationRecord{}, context.Canceled
-	}
-	if !r.Active() {
-		return AgentFinalizationRecord{}, ErrAgentFinalizationChanged
-	}
-	var released int
-	err = tx.QueryRowContext(ctx, `SELECT released FROM session_agent_finalization_tickets
-		WHERE session_id=? AND logical_call_id=? AND generation=? AND ticket_id=?`,
-		id.SessionID, id.LogicalCallID, id.Generation, ticket).Scan(&released)
-	if err == nil {
-		if released != 0 {
-			return AgentFinalizationRecord{}, ErrAgentFinalizationChanged
+	var record AgentFinalizationRecord
+	err := runAgentFinalizationTx(ctx, s.conn, begin, policy, func(tx *sql.Tx) error {
+		r, err := ReadAgentFinalization(ctx, tx, id)
+		if err != nil {
+			return err
 		}
-		return r, tx.Commit()
+		if r.Cancelled {
+			return context.Canceled
+		}
+		if !r.Active() {
+			return ErrAgentFinalizationChanged
+		}
+		var released int
+		err = tx.QueryRowContext(ctx, `SELECT released FROM session_agent_finalization_tickets
+			WHERE session_id=? AND logical_call_id=? AND generation=? AND ticket_id=?`, id.SessionID, id.LogicalCallID, id.Generation, ticket).Scan(&released)
+		if err == nil {
+			if released != 0 {
+				return ErrAgentFinalizationChanged
+			}
+			record = r
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO session_agent_finalization_tickets
+			(session_id, logical_call_id, generation, ticket_id) VALUES (?, ?, ?, ?)`, id.SessionID, id.LogicalCallID, id.Generation, ticket); err != nil {
+			return err
+		}
+		if err := advanceAgentFinalization(ctx, tx, id); err != nil {
+			return err
+		}
+		r.Revision++
+		r.OpenTickets++
+		record = r
+		return nil
+	})
+	return record, err
+}
+
+func defaultRetryPolicy() migrater.SQLiteBusyRetryPolicy {
+	return migrater.SQLiteBusyRetryPolicy{Attempts: migrater.SQLiteBusyRetryAttempts, Waits: migrater.SQLiteBusyRetryWaits()}
+}
+
+func runAgentFinalizationTx(ctx context.Context, conn *sql.DB, begin func(context.Context, *sql.DB) (*sql.Tx, error), policy migrater.SQLiteBusyRetryPolicy, body func(*sql.Tx) error) error {
+	if policy.Attempts <= 0 {
+		policy = defaultRetryPolicy()
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return AgentFinalizationRecord{}, err
+	if begin == nil {
+		begin = func(ctx context.Context, db *sql.DB) (*sql.Tx, error) { return db.BeginTx(ctx, nil) }
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO session_agent_finalization_tickets
-		(session_id, logical_call_id, generation, ticket_id) VALUES (?, ?, ?, ?)`,
-		id.SessionID, id.LogicalCallID, id.Generation, ticket)
-	if err != nil {
-		return AgentFinalizationRecord{}, err
-	}
-	if err := advanceAgentFinalization(ctx, tx, id); err != nil {
-		return AgentFinalizationRecord{}, err
-	}
-	r.Revision++
-	r.OpenTickets++
-	return r, tx.Commit()
+	_, err := migrater.RetrySQLiteBusyTransaction(ctx, policy, func() (*sql.Tx, error) { return begin(ctx, conn) }, body)
+	return err
 }
 
 func advanceAgentFinalization(ctx context.Context, tx *sql.Tx, id AgentFinalizationIdentity) error {
@@ -187,33 +210,32 @@ func advanceAgentFinalization(ctx context.Context, tx *sql.Tx, id AgentFinalizat
 
 // Release keeps a durable receipt so duplicate completion cannot lower the hold twice.
 func (s *AgentFinalizationStore) Release(ctx context.Context, id AgentFinalizationIdentity, ticket string) error {
-	tx, err := s.conn.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := ReadAgentFinalization(ctx, tx, id); err != nil {
-		return err
-	}
-	var released int
-	if err := tx.QueryRowContext(ctx, `SELECT released FROM session_agent_finalization_tickets
-		WHERE session_id=? AND logical_call_id=? AND generation=? AND ticket_id=?`,
-		id.SessionID, id.LogicalCallID, id.Generation, ticket).Scan(&released); err != nil {
-		return err
-	}
-	if released != 0 {
-		return tx.Commit()
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE session_agent_finalization_tickets SET released=1
-		WHERE session_id=? AND logical_call_id=? AND generation=? AND ticket_id=? AND released=0`,
-		id.SessionID, id.LogicalCallID, id.Generation, ticket)
-	if err != nil {
-		return err
-	}
-	if err := advanceAgentFinalization(ctx, tx, id); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.ReleaseWithBegin(ctx, id, ticket, nil)
+}
+
+func (s *AgentFinalizationStore) ReleaseWithBegin(ctx context.Context, id AgentFinalizationIdentity, ticket string, begin func(context.Context, *sql.DB) (*sql.Tx, error)) error {
+	return s.ReleaseWithBeginAndPolicy(ctx, id, ticket, begin, defaultRetryPolicy())
+}
+
+func (s *AgentFinalizationStore) ReleaseWithBeginAndPolicy(ctx context.Context, id AgentFinalizationIdentity, ticket string, begin func(context.Context, *sql.DB) (*sql.Tx, error), policy migrater.SQLiteBusyRetryPolicy) error {
+	return runAgentFinalizationTx(ctx, s.conn, begin, policy, func(tx *sql.Tx) error {
+		if _, err := ReadAgentFinalization(ctx, tx, id); err != nil {
+			return err
+		}
+		var released int
+		if err := tx.QueryRowContext(ctx, `SELECT released FROM session_agent_finalization_tickets
+			WHERE session_id=? AND logical_call_id=? AND generation=? AND ticket_id=?`, id.SessionID, id.LogicalCallID, id.Generation, ticket).Scan(&released); err != nil {
+			return err
+		}
+		if released != 0 {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE session_agent_finalization_tickets SET released=1
+			WHERE session_id=? AND logical_call_id=? AND generation=? AND ticket_id=? AND released=0`, id.SessionID, id.LogicalCallID, id.Generation, ticket); err != nil {
+			return err
+		}
+		return advanceAgentFinalization(ctx, tx, id)
+	})
 }
 
 // SealTx shares the candidate publication's writer transaction. It does not read

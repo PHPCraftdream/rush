@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/service/components/finqueue"
 	"github.com/PHPCraftdream/rush/internal/session/service/components/sessguard"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -174,6 +175,14 @@ func componentIdentity(id BatchCommitIdentity) sessguard.BatchCommitIdentity {
 
 func serviceIdentity(public BatchCommitIdentity, id sessguard.BatchCommitIdentity) BatchCommitIdentity {
 	return BatchCommitIdentity{Host: id.Host, Runner: id.Runner, Owner: id.Owner, OwnerFor: id.OwnerFor, AuthorityFor: public.AuthorityFor, AdmitOwners: id.AdmitOwners, inner: id}
+}
+
+func AdmitBatchCommitOwnersWithBeginAndPolicy(writer *sql.DB, ctx context.Context, id BatchCommitIdentity, transition jobbatch.Transition, owners []string, begin func(context.Context, *sql.DB) (*sql.Tx, error), policy migrater.SQLiteBusyRetryPolicy) (func() error, *BatchFinalizationAdmission, error) {
+	return sessguard.AdmitBatchCommitOwnersWithBeginAndPolicy(writer, nil, ctx, componentIdentity(id), transition, owners, begin, policy)
+}
+
+func AdmitBatchCommitOwnersWithBegin(writer *sql.DB, ctx context.Context, id BatchCommitIdentity, transition jobbatch.Transition, owners []string, begin func(context.Context, *sql.DB) (*sql.Tx, error)) (func() error, *BatchFinalizationAdmission, error) {
+	return sessguard.AdmitBatchCommitOwnersWithBegin(writer, nil, ctx, componentIdentity(id), transition, owners, begin)
 }
 
 func AdmitBatchCommitOwners(writer *sql.DB, ctx context.Context, id BatchCommitIdentity, transition jobbatch.Transition, owners []string) (func() error, *BatchFinalizationAdmission, error) {
