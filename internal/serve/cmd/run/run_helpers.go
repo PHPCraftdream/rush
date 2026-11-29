@@ -1,11 +1,171 @@
 package run
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/config"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	"github.com/spf13/cobra"
 )
+
+// CheckNewWork refuses new work before commands initialize providers or sessions.
+func CheckNewWork(cmd *cobra.Command) error {
+	stopped, ok, err := stopctl.Check("")
+	if err != nil {
+		return err
+	}
+	if ok {
+		return refuseNewWork(cmd, stopped)
+	}
+	if flag := cmd.Flags().Lookup("worktree"); flag != nil && flag.Value.String() != "" {
+		return nil
+	}
+
+	cwd, err := absoluteCwd(cmd)
+	if err != nil {
+		return err
+	}
+	return CheckLocalStop(cmd, cwd, dataFlag(cmd))
+}
+
+// CheckNewWorkForLock uses the configured workspace data directory and is checked before queueing.
+func CheckNewWorkForLock(cmd *cobra.Command) error {
+	stopped, ok, err := stopctl.Check("")
+	if err != nil {
+		return err
+	}
+	if ok {
+		return refuseNewWork(cmd, stopped)
+	}
+	cwd, err := absoluteCwd(cmd)
+	if err != nil {
+		return err
+	}
+	dataDir, err := config.ResolveDataDirectory(cwd, dataFlag(cmd))
+	if err != nil {
+		// A malformed config has historically not stopped lock admission.
+		return nil
+	}
+	return CheckStopAtDataDir(cmd, dataDir)
+}
+
+// CheckLocalStop checks the stop marker for the effective workspace data
+// directory without changing process state. Call again after selecting a
+// worktree-specific data directory.
+func CheckLocalStop(cmd *cobra.Command, cwd, dataDirFlag string) error {
+	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
+	if err != nil {
+		return err
+	}
+	return CheckStopAtDataDir(cmd, dataDir)
+}
+
+// CheckWorktreeStop rechecks admission after changing into a run worktree.
+// Explicit data-dir paths are resolved relative to that active worktree; an
+// implicit worktree store follows the same configuration resolution as run setup.
+func CheckWorktreeStop(cmd *cobra.Command, cwd, dataDirFlag string) error {
+	if dataDirFlag != "" {
+		dataDir := dataDirFlag
+		if !filepath.IsAbs(dataDir) {
+			dataDir = filepath.Join(cwd, dataDir)
+		}
+		return CheckStopAtDataDir(cmd, dataDir)
+	}
+	return CheckLocalStop(cmd, cwd, "")
+}
+
+// CheckStopAtDataDir is the final admission gate for an already-resolved
+// data directory (including worktree isolated stores).
+func CheckStopAtDataDir(cmd *cobra.Command, dataDir string) error {
+	stopped, ok, err := stopctl.Check(dataDir)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	return refuseNewWork(cmd, stopped)
+}
+
+// lateStopSeam runs between the early admission check and the final one in
+// RunE; tests set it to stop the workspace in that window. Production leaves it nil.
+var lateStopSeam func()
+
+// runWithFinalStopCheck keeps the final admission check immediately before
+// entering the provider call. The before hook is a test seam for the late-stop
+// race; remove neither this recheck nor its placement without revisiting it.
+func runWithFinalStopCheck(cmd *cobra.Command, dataDir string, before func(), call func() (*app.RunResult, error)) (*app.RunResult, error) {
+	if before != nil {
+		before()
+	}
+	if err := CheckStopAtDataDir(cmd, dataDir); err != nil {
+		return nil, err
+	}
+	return call()
+}
+
+func dataFlag(cmd *cobra.Command) string {
+	if flag := cmd.Flags().Lookup("data-dir"); flag != nil {
+		return flag.Value.String()
+	}
+	return ""
+}
+
+func absoluteCwd(cmd *cobra.Command) (string, error) {
+	cwdFlag := ""
+	if flag := cmd.Flags().Lookup("cwd"); flag != nil {
+		cwdFlag = flag.Value.String()
+	}
+	if cwdFlag == "" {
+		var err error
+		cwdFlag, err = os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve current directory: %w", err)
+		}
+	}
+	cwd, err := filepath.Abs(cwdFlag)
+	if err != nil {
+		return "", fmt.Errorf("resolve current directory: %w", err)
+	}
+	return cwd, nil
+}
+
+func refuseNewWork(cmd *cobra.Command, stopped stopctl.Stop) error {
+	message := fmt.Sprintf("rush is stopped until %s: %s", stopped.End.Local().Format(time.RFC3339), stopped.Reason)
+	jsonMode, _ := cmd.Flags().GetBool("json")
+	if jsonMode {
+		return writeStoppedEnvelope(cmd, message)
+	}
+	return StopError{Message: message}
+}
+
+func writeStoppedEnvelope(cmd *cobra.Command, message string) error {
+	result := app.RunResult{ExitReason: "stopped", Error: message, ToolCalls: []app.ToolCallStat{}, Usage: app.UsageInfo{}}
+	b, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+	if err != nil {
+		return err
+	}
+	return StopError{Message: message, JSON: true}
+}
+
+type StopError struct {
+	Message string
+	JSON    bool
+}
+
+func (e StopError) Error() string { return e.Message }
+func (e StopError) ExitCode() int { return 75 }
 
 // parseDurationFlexible parses a duration string that can be a plain integer
 // (interpreted as seconds) or a Go duration string (e.g. "30s", "5m", "1h").
