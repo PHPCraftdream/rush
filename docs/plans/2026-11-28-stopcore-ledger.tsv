@@ -1,43 +1,13 @@
-check	command	result	notes
-format	gofumpt -w (changed Go files)	PASS (exit 0)	Final formatter completed successfully.
-imports	cap-wrapped goimports -l (changed Go files)	PASS (exit 0; empty output)	Final listing check printed no paths.
-compile-stopcontrol	cap-wrapped go test -c -o NUL ./internal/kit/fs/stopcontrol	PASS (exit 0)	Compile-only command run separately.
-compile-machinelock	cap-wrapped go test -c -o NUL ./internal/kit/sys/machinelock	PASS (exit 0)	Compile-only command run separately.
-compile-reports	cap-wrapped go test -c -o NUL ./internal/serve/cmd/admin/reports	PASS (exit 0)	Compile-only command run separately.
-compile-run	cap-wrapped go test -c -o NUL ./internal/serve/cmd/run	PASS (exit 0)	Compile-only command run separately.
-compile-cli	cap-wrapped go test -c -o NUL ./internal/serve/cmd/cli	PASS (exit 0)	Compile-only command run separately.
-compile-sessions	cap-wrapped go test -c -o NUL ./internal/serve/cmd/sessions	PASS (exit 0)	Compile-only command run separately.
-compile-clie2etest	cap-wrapped go test -c -o NUL ./internal/serve/cmd/cli/clie2etest	PASS (exit 0)	Compile-only command run separately.
-compile-batchclitest	cap-wrapped go test -c -o NUL ./internal/serve/cmd/cli/batchclitest	PASS (exit 0)	Compile-only command run separately.
-compile-serverctl-serve	cap-wrapped go test -c -o NUL ./internal/serve/cmd/admin/serverctl/serve	PASS (exit 0)	Compile-only command run separately.
-compile-root	cap-wrapped go test -c -o NUL .	PASS (exit 0)	Compile-only command run separately.
-compile-lockwrap	cap-wrapped go test -c ./internal/agent/safety/lockwrap	PASS (exit 0)	Explicitly run compile command; exit 0.
-vet-stopcontrol	cap-wrapped go vet ./internal/kit/fs/stopcontrol (GOOS=linux,darwin,windows)	PASS (exit 0) for all three targets	Linux, Darwin, and Windows.
-vet-machinelock	cap-wrapped go vet ./internal/kit/sys/machinelock (GOOS=linux,darwin,windows)	PASS (exit 0) for all three targets	Linux, Darwin, and Windows.
-vet-reports	cap-wrapped go vet ./internal/serve/cmd/admin/reports (GOOS=linux,darwin,windows)	PASS (exit 0) for all three targets	Linux, Darwin, and Windows.
-vet-run	cap-wrapped go vet ./internal/serve/cmd/run (GOOS=linux,darwin,windows)	PASS (exit 0) for all three targets	Linux, Darwin, and Windows.
-vet-cli	cap-wrapped go vet ./internal/serve/cmd/cli (GOOS=linux,darwin,windows)	PASS (exit 0) for all three targets	Linux, Darwin, and Windows.
-test-stopcontrol	cap-wrapped go test -p 1 -parallel 1 -count=1 -timeout=30m ./internal/kit/fs/stopcontrol	PASS (exit 0; 2.072s)	Final test; serial and run one at a time.
-test-machinelock	cap-wrapped go test -p 1 -parallel 1 -count=1 -timeout=30m ./internal/kit/sys/machinelock	PASS (exit 0; 61.630s)	Final test; serial and run one at a time.
-test-reports	cap-wrapped go test -p 1 -parallel 1 -count=1 -timeout=30m ./internal/serve/cmd/admin/reports	PASS (exit 0; 16.246s)	Final test; serial and run one at a time; includes command authorization tests.
-test-run	cap-wrapped go test -p 1 -parallel 1 -count=1 -timeout=30m ./internal/serve/cmd/run	PASS (exit 0; 2.404s)	Final test; serial and run one at a time; includes late-stop JSON call-count seam and linked config resolution unit test.
-test-cli	cap-wrapped go test -p 1 -parallel 1 -count=1 -timeout=30m ./internal/serve/cmd/cli	PASS (exit 0; 56.749s)	Final test; serial and run one at a time; includes actual queued lock-run after-acquire waiter, linked worktree real CLI commands, malformed-config git test, and child exit75 diagnostic.
-guard-check_dir_entries	cap-wrapped check_dir_entries	PASS (exit 0; entries 362)	Final guard run.
-guard-check_dir_files	cap-wrapped check_dir_files	PASS (exit 0; files 315)	Final guard run.
-guard-check_file_size_900	cap-wrapped check_file_size_900	PASS (exit 0; size 3861)	Final guard run.
-guard-check_pkg_names	cap-wrapped check_pkg_names	PASS (exit 0; package names 222)	Final guard run.
-guard-check_layers	cap-wrapped check_layers	PASS (exit 0; 230 packages; 224 internal packages)	Final guard run.
-layout-kit	Final ls measurement	RECORDED	internal/kit has 7 child directories.
-layout-kit-fs	Final ls measurement	RECORDED	internal/kit/fs has 5 child directories.
-layout-stopcontrol	Final ls measurement	RECORDED	2 Go files.
-layout-machinelock	Final ls measurement	RECORDED	4 Go files; 3 production code elements excluding test.
-layout-admin	Final ls measurement	RECORDED	internal/serve/cmd/admin has 7 child directories.
-layout-reports	Final ls measurement	RECORDED	11 Go files: 6 production and 5 test.
-layout-run	Final ls measurement	RECORDED	13 Go files: 5 production .go source files plus finish and wtree, 7 code elements total.
-layout-cli	Final ls measurement	RECORDED	21 Go files.
-safety-disable-restore	Production disable/revert execution	NOT RUN	No actual production-disable or revert execution this round per orchestrator request. Tests assert fail-closed behavior, password-auth lift, configured data dir, and AfterAcquire; toggling omitted and is UNVERIFIED.
-linked-worktree-cli	Linked-worktree real CLI test	PASS	Final CLI tests exercised real commands in a linked worktree.
-pbkdf2-toggle	PBKDF2 toggle check	UNVERIFIED this round	Earlier round only; not re-run this round.
-full-tree-tests	Full repository test suite	NOT RUN	No full-tree suite was run.
-lock-file-layout	Run lock file placement	SATISFIED	User requirement for a run lock file in the same directory is met by a persistent adjacent hashed sidecar; OS filelock does not need a stale-steal mechanism.
-cli-version-command	CLI version command	RECORDED	The CLI file list uses git --version; no bare go version command.
+item	decision	evidence	exit_code
+design	Stop record per data directory (global and local); fail closed on an unreadable record; missing record creates nothing; per-record sidecar file lock in the record directory; stdlib PBKDF2 password lock	docs/plans/2026-11-28-stopcore-plan.md	n/a
+lock run admission	No trampoline; machinelock.Options.AfterAcquire hook rechecks the stop after the lock is acquired; error releases the lock and starts no child	machinelock lock.go hook; TestRunWithOptionsAfterAcquireErrorReleasesLock; TestLockRunQueuedWaiterRechecksStopAfterAcquire (real root command, queued waiter, marker file absent)	0
+run late gate	lateStopSeam between the early check and the final check in RunE; refusal before the first provider request	TestRunCmdRunELateStopRefusesBeforeProviderRequest (control run reaches the fake provider; stop run sends zero requests)	0
+no side effects	Check without a record does not create the data directory or a sidecar	TestCheckWithoutRecordCreatesNothing	0
+revert checks	Nine production-only mutations, each fails its covering test on an assertion and was restored: check creates files, global fail-open, local fail-open, lift without password, verify always true, lock run data directory, run data directory, mutate without lock, AfterAcquire skipped; plus RunE without the final gate and lock run without AfterAcquire	orchestrator run	0
+guards	entries, files, size 900, package names, layers (run without the go shim)	guards_all.sh	0
+go file counts	stopcontrol 2, machinelock 4, reports 11, run 13, cli 21	ls of each directory	0
+build	go build ./...	capm-wrapped	0
+vet	stopcontrol, machinelock, reports, run, cli on linux, darwin, windows	capm-wrapped	0
+tests	stopcontrol, machinelock, reports, run, cli; importers lockwrap, shellbg, sessions, serverctl/serve, batchclitest, clie2etest, cmdkit/out; root package test compile	capm-wrapped; serverctl/serve failed two timing-sensitive tests once under load (TestAPICLIEventsReplayExitsAfterIdleAndResumesFromAfter, TestExecuteServeAPIRealProcess), passed on rerun alone and as a whole package; recorded in the backlog	0
+lint	pinned golangci-lint on linux, darwin, windows over the five changed packages after fixing 4 findings (noctx x2, S1023, S1030)	0 issues x3	0
+not covered	Running agents are not interrupted by a stop (part 2); a malformed record needs a manual delete	docs/stop.md	n/a
