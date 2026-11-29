@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
@@ -215,7 +217,7 @@ func fsWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, file
 
 	if !exists {
 		if err := disk.MkdirAll(ctx, filepath.Dir(group.Path), 0o755); err != nil {
-			if osFailureIsFatal(err) {
+			if regularopen.IsFatalOSFailure(err) {
 				return nil, &FSBatchAbortError{Err: fmt.Errorf("error creating directory: %w", err)}
 			}
 			return nil, fmt.Errorf("cannot create the parent directory for %s: %v", group.Path, err)
@@ -233,7 +235,7 @@ func fsWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, file
 	if exists {
 		oldBytes, err := disk.ReadFile(ctx, group.Path)
 		if err != nil {
-			if osFailureIsFatal(err) {
+			if regularopen.IsFatalOSFailure(err) {
 				return nil, &FSBatchAbortError{Err: fmt.Errorf("error reading existing content of %s: %w", group.Path, err)}
 			}
 			return nil, fmt.Errorf("cannot read existing content of %s: %v", group.Path, err)
@@ -467,7 +469,7 @@ func fsWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 		}
 		return outcomes, nil
 	case statErr != nil:
-		if osFailureIsFatal(statErr) {
+		if regularopen.IsFatalOSFailure(statErr) {
 			return nil, &FSBatchAbortError{Err: fmt.Errorf("failed to access file: %w", statErr)}
 		}
 		for i := range outcomes {
@@ -510,7 +512,7 @@ func fsWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 
 	content, readErr := disk.ReadFile(ctx, group.Path)
 	if readErr != nil {
-		if osFailureIsFatal(readErr) {
+		if regularopen.IsFatalOSFailure(readErr) {
 			return nil, &FSBatchAbortError{Err: fmt.Errorf("failed to read file: %w", readErr)}
 		}
 		for i := range outcomes {

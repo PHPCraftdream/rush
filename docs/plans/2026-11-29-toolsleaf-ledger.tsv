@@ -1,0 +1,76 @@
+section	item	value
+moved_file	HEAD path	new path
+moved_file	internal/agent/tools/regular_open_other.go	internal/agent/tools/regularopen/regular_open_other.go
+moved_file	internal/agent/tools/regular_open_unix.go	internal/agent/tools/regularopen/regular_open_unix.go
+moved_file	internal/agent/tools/regular_open_windows.go	internal/agent/tools/regularopen/regular_open_windows.go
+moved_file	internal/agent/tools/regular_open_special_test_unix.go	internal/agent/tools/regularopen/regular_open_special_test_unix.go
+moved_file	internal/agent/tools/regular_open_special_test_windows.go	internal/agent/tools/regularopen/regular_open_special_test_windows.go
+moved_file	internal/agent/tools/os_failure_unix.go	internal/agent/tools/regularopen/os_failure_unix.go
+moved_file	internal/agent/tools/os_failure_windows.go	internal/agent/tools/regularopen/os_failure_windows.go
+moved_file	internal/agent/tools/os_failure_unix_test.go	internal/agent/tools/regularopen/os_failure_unix_test.go
+moved_file	internal/agent/tools/os_failure_windows_test.go	internal/agent/tools/regularopen/os_failure_windows_test.go
+moved_file	internal/agent/tools/fs_library_virtual_root_path_unix.go	internal/agent/tools/libraryroot/fs_library_virtual_root_path_unix.go
+moved_file	internal/agent/tools/fs_library_virtual_root_path_windows.go	internal/agent/tools/libraryroot/fs_library_virtual_root_path_windows.go
+export	OpenRegularOSFile	renamed from openRegularOSFile; context and path interface unchanged
+export	OpenRegularAnchorFile	renamed from openRegularAnchorFile; anchor signature changed from *readAnchor to *os.Root, rootPath string
+export	IsFatalOSFailure	renamed from osFailureIsFatal
+export	ConfigureRunCommandProcess	renamed from configureRunCommandProcess
+export	IsUnderLibraryVirtualRoot	renamed from pathIsUnderLibraryVirtualRoot
+proof	pure-move	Platform/build tags and filename suffixes retained; Windows normalize helper retained; no delegation wrappers observed.
+accounting	declaration comparison against HEAD, all 11 moved files	Sorted declaration sets match true after normalizing exact renames openRegularOSFile→OpenRegularOSFile, openRegularAnchorFile→OpenRegularAnchorFile, osFailureIsFatal→IsFatalOSFailure, configureRunCommandProcess→ConfigureRunCommandProcess, pathIsUnderLibraryVirtualRoot→IsUnderLibraryVirtualRoot; 20 declaration rows before and 20 after; no missing/new rows. Package clause changes tools→regularopen/libraryroot; anchor signature changes from *readAnchor to *os.Root, rootPath string.
+accounting	moved and kept test functions	Moved test funcs 4 before and 4 after. Kept affected funcs: read_authorization 10, virtual-root test 1, unix test 1, Windows tests 2. Combined total 18 before and 18 after.
+accounting	independent element/file counts	Root: 102 *.go files total; 20 counted direct non-_test.go entries plus 4 direct Go-code dirs hooks,mcp,regularopen,libraryroot = 24. regularopen: 9 *.go files total, 7 counted entries (two _test.go excluded; _test_unix.go and _test_windows.go count). libraryroot: 2 *.go files and 2 counted entries.
+accounting	Go file counts and size scope	ls/counts: root 102 direct *.go files; regularopen 9; libraryroot 2. All new child files max 132 lines. Whole tools tree has pre-existing mcp files over the 880-line target: addreplace.go 906, lease.go 902, state_regression_mutation_test.go 911.
+accounting	large pre-existing files	ls/wc showed internal/agent/tools/mcp/addreplace.go 906 lines, lease.go 902 lines, state_regression_mutation_test.go 911 lines; pre-existing and untouched, reported only.
+external_search	unexported names	External old unexported-name search outside tools root had no matches.
+verification_section	commands	Verification records follow; historical early formatting failures are retained below and successful formatting/final current checks are recorded later.
+verification	baseline declaration comparison	Previous worker: Python git show HEAD plus sorted declaration extraction; completed. Independently observed final comparison is recorded in accounting above.
+verification	external importer search	Previous worker: rg -n over repository *.go for old names; no matches outside internal/agent/tools.
+verification	formatting_attempt_history	Historical early formatting attempts were blocked by Go wrapper guard; no files were formatted by those attempts.
+verification	phase_status_history	Previous worker recorded no Go commands/tests/build/vet in its initial phase; later successful formatting and verification are recorded below. No git writes.
+verification	formatting_current_phase	Command: capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB gofumpt -w [23 touched Go files listed in preceding ledger row]; output: no output; exit 0. Restricted to touched Go files only; excluded bash.go, bash_test.go, toolwrap, unrelated files. Formatter does not report which files had content changes.
+verification	imports_current_phase	Command: capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB goimports -l [same 23 files]; output: internal/agent/tools/fs_library_virtual_root_path_test.go; exit 0. Command: capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB goimports -w internal/agent/tools/fs_library_virtual_root_path_test.go; output: no output; exit 0. Repeated goimports -l [same 23 files]; output: no output; exit 0.
+verification	matrix_current_phase	Each invocation used capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB GOOS=<os> GOARCH=amd64 go <verb> <one package>, with no output and exit 0. Serialized invocation results: linux build ./internal/agent/tools; linux vet ./internal/agent/tools; darwin build ./internal/agent/tools; darwin vet ./internal/agent/tools; windows build ./internal/agent/tools; windows vet ./internal/agent/tools; linux build ./internal/agent/tools/regularopen; linux vet ./internal/agent/tools/regularopen; darwin build ./internal/agent/tools/regularopen; darwin vet ./internal/agent/tools/regularopen; windows build ./internal/agent/tools/regularopen; windows vet ./internal/agent/tools/regularopen; linux build ./internal/agent/tools/libraryroot; linux vet ./internal/agent/tools/libraryroot; darwin build ./internal/agent/tools/libraryroot; darwin vet ./internal/agent/tools/libraryroot; windows build ./internal/agent/tools/libraryroot; windows vet ./internal/agent/tools/libraryroot. 18 invocations complete; no tests run.
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/tools; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchcore/modelcontrol; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchexec; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchexec/batchdispatch; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchexec/childagent; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchinst; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchinst/diskport; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchinst/installwire; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchlife; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchmeta; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/contract/agentcall; exit 0; output: ?    github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall [no test files]
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/exec/turnstep; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/modelkit; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/policy/clibridge; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/policy/toolwrap; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/wakectl; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/app; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/app/itest; exit 0; no output
+verification	test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/serve/client/proto; exit 0; no output
+verification	test_focused	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -timeout 30m -run 'Test(AnchoredReadConsumesOpenedHandleAfterPathReplacement|OpenRegularFileRejectsUnixFIFOWithoutBlocking|RejectRealDiskUnderLibraryVirtualRootBoundaries|LibraryVirtualRootContainment.*)' ./internal/agent/tools; exit 0; output: ok github.com/PHPCraftdream/rush/internal/agent/tools 0.039s
+verification	test_child	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -timeout 30m ./internal/agent/tools/regularopen; exit 0; output: ok github.com/PHPCraftdream/rush/internal/agent/tools/regularopen 0.019s
+verification	test_child	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -timeout 30m ./internal/agent/tools/libraryroot; exit 0; output: ?    github.com/PHPCraftdream/rush/internal/agent/tools/libraryroot [no test files]
+verification	test_full	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -timeout 30m ./internal/agent/tools; exit 0; output: ok github.com/PHPCraftdream/rush/internal/agent/tools 40.797s
+verification	compilation_repeat_note	Several importer compilations were repeated later in the serial session (batchdispatch, childagent, diskport, installwire, batchlife, batchmeta, agentcall, turnstep, modelkit, clibridge, toolwrap, wakectl, app, app/itest, proto); each completed without errors; agentcall printed its no-test-files line. These duplicate invocations are not separately itemized above.
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchexec/batchdispatch; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchexec/childagent; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchinst/diskport; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchinst/installwire; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchlife; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/batch/batchmeta; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/contract/agentcall; exit 0; output: ?    github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall [no test files]
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/exec/turnstep; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/modelkit; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/policy/clibridge; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/agent/runtime/policy/toolwrap; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/app; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/app/itest; exit 0; no output
+verification	test_compile_repeat	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./internal/serve/client/proto; exit 0; no output
+verification	sdk_test_compile	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go test -c -o NUL -timeout 30m ./sdk; UNVERIFIED: async completion had no stdout and no exit code surfaced; command was launched/completed but status cannot be asserted
+verification	sdk_test_compile_artifact_cleanup	Command: go test -c -o sdk-test.exe -timeout 30m ./sdk; stdout: none observed; sdk-test.exe artifact existed, evidence the test binary was emitted; async runner exposed no exit code, so exit-code status UNVERIFIED (do not claim exit 0). Earlier exact `go test -c -o NUL -timeout 30m ./sdk` attempt likewise had no surfaced exit code.
+
+
