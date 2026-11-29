@@ -94,6 +94,10 @@ func CheckStopAtDataDir(cmd *cobra.Command, dataDir string) error {
 	return refuseNewWork(cmd, stopped)
 }
 
+// lateStopSeam runs between the early admission check and the final one in
+// RunE; tests set it to stop the workspace in that window. Production leaves it nil.
+var lateStopSeam func()
+
 // runWithFinalStopCheck keeps the final admission check immediately before
 // entering the provider call. The before hook is a test seam for the late-stop
 // race; remove neither this recheck nor its placement without revisiting it.

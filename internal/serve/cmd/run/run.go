@@ -401,7 +401,7 @@ var runCmd = &cobra.Command{
 		res, runErr := runfinish.RunGatedNonInteractive(ctx, a.Config().Options.AgentFinalizationEnabled(),
 			a.FinalizationTerminalGate, sessionID, os.Stdout,
 			func(out io.Writer) (*app.RunResult, error) {
-				return runWithFinalStopCheck(cmd, a.Config().Options.DataDirectory, nil, func() (*app.RunResult, error) {
+				return runWithFinalStopCheck(cmd, a.Config().Options.DataDirectory, lateStopSeam, func() (*app.RunResult, error) {
 					return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
 				})
 			})

@@ -4,17 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
+	rushlog "github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -202,6 +211,74 @@ func TestRunCmdRunERefusesBeforeRunSetup(t *testing.T) {
 	require.NotNil(t, envelope.ToolCalls)
 	require.Contains(t, envelope.Usage, "delta_tokens")
 	require.Contains(t, envelope.Usage, "delta_cost_usd")
+}
+
+// runWithFakeProvider drives the real RunE against a workspace whose only
+// provider is a local server that counts requests, and returns the request
+// count with RunE's error. seam is installed as lateStopSeam for the call.
+func runWithFakeProvider(t *testing.T, seam func(dataDir string)) (int32, error) {
+	t.Helper()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, `{"error":{"message":"fake provider"}}`, http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	workspace, global, globalConfig := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	dataDir := filepath.Join(workspace, ".rush")
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	fixture := fmt.Sprintf(`{"options":{"disable_default_providers":true},"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[{"id":"m","name":"M","context_window":200000,"default_max_tokens":128}]}},"models":{"smart":{"provider":"local","model":"m"},"fast":{"provider":"local","model":"m"}}}`, server.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), []byte(fixture), 0o600))
+	old, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workspace))
+	t.Cleanup(func() { _ = os.Chdir(old) })
+	// Pre-initialise the once-only logger so setup does not open rush.log
+	// inside the temp directory (the handle would block its cleanup on Windows).
+	rushlog.Setup("", false)
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if !cmdkit.LoadOptionsInstalled() {
+		cmdkit.UseCommandLoadOptions(func(*cobra.Command) []config.LoadOption { return nil })
+		t.Cleanup(func() { cmdkit.UseCommandLoadOptions(nil) })
+	}
+	lateStopSeam = func() { seam(dataDir) }
+	t.Cleanup(func() { lateStopSeam = nil })
+
+	cmd := NewRunCmd()
+	cmd.Flags().String("cwd", workspace, "")
+	cmd.Flags().String("data-dir", dataDir, "")
+	require.NoError(t, cmd.Flags().Set("json", "true"))
+	require.NoError(t, cmd.Flags().Set("role", "fast"))
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetContext(t.Context())
+	runErr := cmd.RunE(cmd, []string{"hello"})
+	return requests.Load(), runErr
+}
+
+func TestRunCmdRunELateStopRefusesBeforeProviderRequest(t *testing.T) {
+	// Control: without a stop the same RunE reaches the provider, so a zero
+	// request count below cannot come from a fixture that never gets that far.
+	sent, err := runWithFakeProvider(t, func(string) {})
+	var refusal StopError
+	require.False(t, errors.As(err, &refusal), "control run must not be refused: %v", err)
+	require.Positive(t, sent, "control run must reach the provider: %v", err)
+
+	// Production-only revert check: calling the model without
+	// runWithFinalStopCheck in RunE sends a request and returns no StopError.
+	sent, err = runWithFakeProvider(t, func(dataDir string) {
+		require.NoError(t, stopctl.Write(dataDir, stopctl.Stop{
+			End: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Reason: "late maintenance",
+			CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+		}))
+	})
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Contains(t, refusal.Error(), ": late maintenance")
+	require.Zero(t, sent, "a stop set after the early check must prevent every provider request")
 }
 
 func TestCheckNewWorkGlobalStopPrecedesMalformedWorkspaceConfig(t *testing.T) {
