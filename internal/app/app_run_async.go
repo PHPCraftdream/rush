@@ -665,13 +665,6 @@ func (l *cliLoop) drainPhase() cliStepResult {
 		final, exitErr := l.turnCanceled(result, buffered, err, usageBefore)
 		return cliStepResult{ev: evDrainCanceled, final: final, err: exitErr}
 	}
-	// Stop can arrive after the step admission check while the provider call is
-	// in flight. Re-read before classifying a failed turn as retryable.
-	if stopErr := l.stopError(); stopErr != nil {
-		l.tot.add(result)
-		final, exitErr := l.exitPrecheck(stopErr)
-		return cliStepResult{ev: evScopeStop, final: final, err: exitErr}
-	}
 	// A Drain that crossed the run's budget ends the run: its result is not the
 	// answer, and no further paid turn follows.
 	if !agent.IsDrainNotAttempted(err) && !errors.Is(err, ErrRunQueued) {
