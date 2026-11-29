@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -40,11 +41,10 @@ var sessionsCompactCmd = &cobra.Command{
 	Long: `Rebuild the session store with SQLite VACUUM to return freed pages to the
 filesystem.
 
-Deleting sessions ("sessions gc", "sessions purge", "sessions delete")
-moves their pages to the database's freelist; the store file itself does
-not shrink. This command rebuilds the file in place so its size matches
-the live data. It never runs automatically: not on startup, not on a
-timer, and not as a side effect of gc/purge.
+Deleting sessions moves pages to the freelist. INCREMENTAL stores reclaim large
+free lists after purge/gc when they exceed 20% of file size or 256 MiB; use
+--no-reclaim to skip the reclaim and legacy NONE-store hint. Older NONE stores
+are left untouched until this explicit command converts them and runs VACUUM.
 
 While it runs the database is locked for writes for the duration of the
 operation (typically seconds for a database whose live data is tens of
@@ -53,15 +53,16 @@ MB). A migrate.lock is held for the whole run, so new rush processes
 startup until the compaction finishes. Refusals:
 
   - live rush hosts (hosts/*.lock probes) or live session locks
-    (locks/session-*.lock inspected like "sessions locks") refuse the run
-    and list the offenders; --force skips ONLY these two checks;
+    (locks/session-*.lock inspected like "sessions locks") refuse conversion
+    of a legacy NONE store; --force cannot bypass that conversion safety gate;
+  - for an already-INCREMENTAL store, --force skips ONLY these two checks
+    (host and session locks); live/unknown batch work always refuses;
   - the startup migrate.lock and a busy WAL checkpoint (another
-    connection with an open transaction) are NEVER bypassed, not even
-    with --force — at either of them a VACUUM is guaranteed to collide
-    with someone else's writes;
+    connection with an open transaction) are NEVER bypassed, even with --force;
   - free disk space is checked in advance on both the data volume and the
     temp volume: roughly 2x the live data plus the current WAL plus a
-    64 MB reserve is needed.
+    64 MB reserve is needed; a refusal reports the required and available
+    space.
 
 Known blind spot: a rush process that holds an open database pool but
 registers no host lock and no session lock is invisible to the liveness
@@ -73,11 +74,11 @@ the 30s busy timeout), and the checkpoint gate catches an open transaction,
 but a wedged idle server may leave the compaction unable to truncate the WAL.
 Stop other rush processes on this data directory for a clean run.
 
-Use --dry-run to print the current size, freelist, estimated result and
-the liveness-gate verdicts without compacting (the only side effect is a
-WAL checkpoint truncation). Use --json for a single machine-readable
-summary object. Use --force to compact despite live hosts/session locks
-(documented above: their writers may fail with SQLITE_BUSY).
+Use --dry-run to print the current size, freelist, estimated result and the
+liveness-gate verdicts without compacting (the only side effect is a WAL
+checkpoint truncation). Use --json for one machine-readable summary. The
+--force flag bypasses host/session-lock checks only on already-INCREMENTAL
+stores; it cannot bypass the live-work checks needed for legacy conversion.
 
 With a session ID, compact its conversation history instead. The default
 role is worker; --role also accepts smart, fast, or reviewer. Each requested
@@ -118,14 +119,14 @@ func NewSessionsCompactCmd() *cobra.Command {
 	return cmdkit.DeepFreshCmd(sessionsCompactCmd)
 }
 
-// Test seams (package vars, per the task's instruction): thresholds are
-// substitutable so tests exercise the real refusal paths on multi-MB test
-// databases instead of gigabyte ones.
+// compactDiskFreeBytes is injectable so refusal tests can exercise the real
+// insufficient-space command gate.
+var compactDiskFreeBytes = dbconn.DiskFreeBytes
+
 var (
 	// compactMinReclaimBytes: below this much freelist the command prints
 	// "nothing to reclaim" and exits 0 without running VACUUM.
 	compactMinReclaimBytes = int64(1 << 20)
-
 	// compactReserveBytes computes the free disk space a compaction needs:
 	// a temp copy of the live pages (VACUUM's temp store) plus the current
 	// WAL plus a fixed reserve.
@@ -225,7 +226,7 @@ func sessionsCompactCmdRun(cmd *cobra.Command, args []string) error {
 		fmt.Printf("database: %s\n", dbPath)
 	}
 
-	if before.FreeBytes < compactMinReclaimBytes {
+	if before.AutoVacuum == "INCREMENTAL" && before.FreeBytes < compactMinReclaimBytes {
 		if asJSON {
 			return json.NewEncoder(os.Stdout).Encode(result)
 		}
@@ -233,10 +234,10 @@ func sessionsCompactCmdRun(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Gates 3-4: live hosts and live session locks. Computed once; in a
-	// real run they refuse (unless --force), in a dry run they are only
-	// reported.
-	hostOffenders, hostErr := compactLiveHosts(dataDir)
+	// Gates 3-4: live hosts and live session locks. A legacy NONE-to-INCREMENTAL
+	// conversion refuses these unconditionally; --force remains limited to the
+	// existing already-INCREMENTAL VACUUM path.
+	hostOffenders, hostErr := compactLiveHosts(dataDir, compactOwnHostID(a))
 	sessionOffenders, sessionErr := compactLiveSessionLocks(dataDir)
 	// Flag ON (R12-B part 2): sessions owning live or unknown batch work are
 	// a gate of their own. It is NEVER bypassed -- not by --force (whose
@@ -247,11 +248,11 @@ func sessionsCompactCmdRun(cmd *cobra.Command, args []string) error {
 		return batchGateErr
 	}
 	if !dryRun && len(batchOffenders) > 0 {
-		return fmt.Errorf("refusing to compact: %d session(s) own live or unknown batch work: %s; resolve the batch work first (e.g. `rush sessions jobs <id>` / `rush batch stop`)",
+		return fmt.Errorf("refusing to compact: %d session(s) own live or unknown batch work: %s; resolve the batch work first (e.g. rush sessions jobs <id> / rush batch stop)",
 			len(batchOffenders), strings.Join(batchOffenders, ", "))
 	}
-	if !dryRun && !force {
-		if err := compactGateRefusal(hostErr, hostOffenders, sessionErr, sessionOffenders); err != nil {
+	if !dryRun {
+		if err := compactLiveWorkRefusal(before.AutoVacuum == "NONE", force, hostErr, hostOffenders, sessionErr, sessionOffenders); err != nil {
 			return err
 		}
 	}
@@ -264,12 +265,12 @@ func sessionsCompactCmdRun(cmd *cobra.Command, args []string) error {
 
 	live := before.LiveBytes()
 	need := compactReserveBytes(live, before.WALBytes)
-	freeData, totalData, dfErr := dbconn.DiskFreeBytes(dataDir)
+	freeData, totalData, dfErr := compactDiskFreeBytes(dataDir)
 	if dfErr == nil {
 		// The VACUUM's temp store lives in the temp directory (temp_store
 		// is switched to FILE for the run), so that volume needs room too.
 		var freeTemp, totalTemp uint64
-		freeTemp, totalTemp, dfErr = dbconn.DiskFreeBytes(os.TempDir())
+		freeTemp, totalTemp, dfErr = compactDiskFreeBytes(os.TempDir())
 		if freeTemp < freeData {
 			freeData = freeTemp
 		}
@@ -351,9 +352,22 @@ func sessionsCompactCmdRun(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// compactGateRefusal turns gate 3-4 findings into the documented refusal
-// error. hostErr/sessionErr are the scan errors themselves (a scan that
-// could not run is also a refusal — an unverifiable gate is not a pass).
+// compactLiveWorkRefusal refuses unverified or active host/session locks for
+// legacy conversion; force only relaxes these gates on already-incremental stores.
+func compactLiveWorkRefusal(convertingLegacy, force bool, hostErr error, hosts []string, sessionErr error, sessions []string) error {
+	if !force || convertingLegacy {
+		if err := compactGateRefusal(hostErr, hosts, sessionErr, sessions); err != nil {
+			if convertingLegacy && force {
+				return fmt.Errorf("refusing legacy store conversion: --force cannot bypass live-work checks: %w", err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// compactGateRefusal turns host/session-lock findings into the documented refusal.
+// Probe errors refuse as well: an unverifiable liveness check is not a pass.
 func compactGateRefusal(hostErr error, hosts []string, sessionErr error, sessions []string) error {
 	var parts []string
 	if hostErr != nil {
@@ -399,7 +413,18 @@ func compactSpaceRefusal(probeErr error, need int64, free uint64, total uint64) 
 // compactLiveHosts probes every hosts/*.lock under dataDir with the
 // shared, non-acquiring probe: Alive and Unknown both refuse — an
 // unverifiable host could be mid-write.
-func compactLiveHosts(dataDir string) ([]string, error) {
+func compactOwnHostID(a *app.App) string {
+	if a == nil || a.BatchHostStore() == nil {
+		return ""
+	}
+	return a.BatchHostStore().HostID()
+}
+
+func compactLiveHosts(dataDir string, ownHostID ...string) ([]string, error) {
+	self := ""
+	if len(ownHostID) > 0 {
+		self = ownHostID[0]
+	}
 	entries, err := os.ReadDir(sessionhosts.HostsDir(dataDir))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -413,6 +438,12 @@ func compactLiveHosts(dataDir string) ([]string, error) {
 			continue
 		}
 		path := filepath.Join(sessionhosts.HostsDir(dataDir), entry.Name())
+		hostID := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		// The compact command's own App may hold this process-local host lock;
+		// it cannot be a concurrent writer. Never exempt foreign live hosts.
+		if self != "" && hostID == self {
+			continue
+		}
 		status, err := sessionhosts.ProbeHostLockShared(path)
 		if err != nil {
 			offenders = append(offenders, fmt.Sprintf("%s (probe error: %v)", entry.Name(), err))
@@ -464,18 +495,10 @@ func trimAffixes(name, prefix, suffix string) string {
 	return name[len(prefix) : len(name)-len(suffix)]
 }
 
-// CompactHint prints the one-line pointer to `rush sessions compact` when
-// a gc/purge run left enough free pages behind to be worth rebuilding for.
-// Called from gc/purge only when they actually deleted something and are
-// not in --dry-run/--json mode. Thresholds are package vars so tests can
-// exercise the hint on multi-MB databases.
-var (
-	compactHintMinBytes    = int64(64 << 20)
-	compactHintMinFraction = 0.5
-)
-
+// CompactHint prints the exact compact command and estimate for a legacy
+// NONE-mode database whose freelist exceeds either reclaim threshold.
 func CompactHint(ctx context.Context, conn *sql.DB) {
-	sesskit.CompactHint(ctx, conn, func() int64 { return compactHintMinBytes }, func() float64 { return compactHintMinFraction })
+	sesskit.CompactHint(ctx, conn)
 }
 
 func humanBytes(v int64) string {
