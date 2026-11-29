@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,13 +22,11 @@ import (
 )
 
 // BusyTimeout is how long a statement waits on a locked database before
-// SQLITE_BUSY. Callers bounding a write with their own deadline must allow
-// at least this long, or a legitimate lock wait reads as a failure.
+// SQLITE_BUSY. Callers bounding a write on the DB must account for this duration.
 const BusyTimeout = 30 * time.Second
 
-// pragmaList is applied to every new connection IN THIS ORDER. busy_timeout must come
-// first: journal_mode(WAL) and the later pragmas can need a lock, and with the timeout
-// not yet set a concurrent opener fails at once with SQLITE_BUSY instead of waiting.
+// pragmaList is applied to every new connection in this order. busy_timeout must
+// come first, before journal_mode and other settings that may need a lock.
 var pragmaList = []struct{ name, value string }{
 	{"busy_timeout", strconv.FormatInt(BusyTimeout.Milliseconds(), 10)},
 	{"foreign_keys", "ON"},
@@ -36,6 +36,32 @@ var pragmaList = []struct{ name, value string }{
 	{"cache_size", "-8000"},
 	{"synchronous", "NORMAL"},
 	{"secure_delete", "ON"},
+}
+
+func writerPragmas(dbPath string) []struct{ name, value string } {
+	// A pre-existing database keeps its file-wide auto_vacuum mode. Only
+	// request INCREMENTAL when SQLite is about to create a new/empty file;
+	// existing files (including FULL) must never be converted during open.
+	newStore := false
+	if st, err := os.Stat(dbPath); err != nil {
+		newStore = os.IsNotExist(err)
+	} else {
+		newStore = st.Size() == 0
+	}
+	return writerPragmasForStore(newStore)
+}
+
+func writerPragmasForStore(newStore bool) []struct{ name, value string } {
+	pragmas := make([]struct{ name, value string }, 0, len(pragmaList)+1)
+	inserted := false
+	for _, p := range pragmaList {
+		if newStore && !inserted && p.name == "journal_mode" {
+			pragmas = append(pragmas, struct{ name, value string }{"auto_vacuum", "INCREMENTAL"})
+			inserted = true
+		}
+		pragmas = append(pragmas, p)
+	}
+	return pragmas
 }
 
 // IsTypedSQLiteBusy reports only a typed SQLite primary SQLITE_BUSY code.
@@ -156,20 +182,25 @@ func IsBusy(err error) bool {
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy")
 }
 
-// OpenWriter opens the single-connection writer for dbPath and proves it usable. The first
-// connection runs journal_mode(WAL), which can fail with SQLITE_BUSY without consulting
-// busy_timeout when another process is converting or opening the same file at that moment
-// (two `rush run` starting together on a fresh data directory), so a busy open is retried
-// with a short jittered backoff for up to BusyTimeout instead of failing the run.
+// OpenWriter opens and proves the single-connection writer usable, retrying
+// transient busy failures for up to BusyTimeout.
 func OpenWriter(ctx context.Context, dbPath string) (*sql.DB, error) {
+	// SQL drivers defer opening the SQLite handle until Ping. Hold a separate
+	// cross-process lock across both the stat-based pragma decision (inside
+	// OpenDB) and Ping, which forces the driver to apply those pragmas. Do not
+	// reuse migrate.lock: Connect acquires that only after OpenWriter returns.
+	initLock, err := filelock.AcquireFileLock(filepath.Join(filepath.Dir(dbPath), "writer-init.lock"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire writer initialization lock: %w", err)
+	}
+	defer func() { _ = initLock.Release() }()
+
 	deadline := time.Now().Add(BusyTimeout)
 	for attempt := 0; ; attempt++ {
 		conn, err := OpenDB(dbPath)
 		if err != nil {
 			return nil, err
 		}
-		// Serialized through one connection: interleaved pooled writes/checkpoints have
-		// caused WAL/header desync (SQLITE_NOTADB) on the next open.
 		conn.SetMaxOpenConns(1)
 		err = conn.PingContext(ctx)
 		if err == nil {
@@ -191,39 +222,21 @@ func OpenWriter(ctx context.Context, dbPath string) (*sql.DB, error) {
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// SchemaDivergedError reports a database that this binary cannot open safely
-// in either direction: it carries applied versions that no longer exist in
-// the binary AND embedded versions that were never applied. That combination
-// means the file was written by a different lineage of the binary, so neither
-// migrating forward nor leaving it alone preserves the schema the code
-// expects. Recovery is manual: restore the binary that applied the unknown
-// versions, or repair the database by hand.
+// SchemaDivergedError reports applied unknown versions combined with pending versions.
 type SchemaDivergedError struct {
 	Unknown []int64
 	Pending []int64
 }
 
 func (e *SchemaDivergedError) Error() string {
-	return fmt.Sprintf(
-		"schema diverged: unknown versions %s are not in this binary and pending versions %s are not applied; "+
-			"restore the binary that applied the unknown versions or fix the database manually "+
-			"(see docs/plans/2026-10-01-shared-data-dir.md)",
-		formatVersions(e.Unknown), formatVersions(e.Pending),
-	)
+	return fmt.Sprintf("schema diverged: unknown versions %s are not in this binary and pending versions %s are not applied; restore the binary that applied the unknown versions or fix the database manually (see docs/plans/2026-10-01-shared-data-dir.md)", formatVersions(e.Unknown), formatVersions(e.Pending))
 }
 
-// SchemaMigrationNotAllowedError reports embedded migrations that were left
-// unapplied because the caller asked not to migrate (WithMayMigrate(false)).
-// It is the dev-build path: a disposable data directory is required instead.
-type SchemaMigrationNotAllowedError struct {
-	Pending []int64
-}
+// SchemaMigrationNotAllowedError reports unapplied migrations when migration is forbidden.
+type SchemaMigrationNotAllowedError struct{ Pending []int64 }
 
 func (e *SchemaMigrationNotAllowedError) Error() string {
-	return fmt.Sprintf(
-		"migration not allowed: pending versions %s; point --data-dir at a disposable directory",
-		formatVersions(e.Pending),
-	)
+	return fmt.Sprintf("migration not allowed: pending versions %s; point --data-dir at a disposable directory", formatVersions(e.Pending))
 }
 
 func formatVersions(versions []int64) string {
@@ -237,48 +250,22 @@ func formatVersions(versions []int64) string {
 	return "[" + strings.Join(parts, ", ") + "]"
 }
 
-// MigrateOptions controls how migrate reconciles a database with the
-// migrations embedded in this binary.
 type MigrateOptions struct {
-	// MayMigrate reports whether pending migrations may be applied.
-	MayMigrate bool
-	// MigrationLockPath names the cross-process OS lock that must be held
-	// for the whole "read versions, decide, apply" sequence. Empty means no
-	// lock is taken, which is the correct default for a caller that already
-	// serializes access (an in-memory database) or has no data directory.
-	MigrationLockPath string
-	// dbPath is the database file the option set was built for. It is only
-	// used to describe the migration to the test seam.
-	dbPath string
-	// PreMigrationChecks run, in order and fail-fast, inside the
-	// "pending && MayMigrate" branch while the decision lock is still held,
-	// immediately before anything is applied. Empty/nil keeps behavior
-	// byte-identical for existing callers. R12-H will register the
-	// live-host gate (CheckLiveHosts) here for the destructive async_jobs
-	// cutover migration.
+	MayMigrate         bool
+	MigrationLockPath  string
+	dbPath             string
 	PreMigrationChecks []PreMigrationCheck
 }
+type (
+	PreMigrationCheck func(ctx context.Context, conn *sql.DB, dbPath string) error
+	MigrateOption     func(*MigrateOptions)
+)
 
-// PreMigrationCheck is a gate run before pending migrations are applied.
-// Returning an error aborts the migration with nothing applied.
-type PreMigrationCheck func(ctx context.Context, conn *sql.DB, dbPath string) error
-
-// MigrateOption customizes MigrateOptions.
-type MigrateOption func(*MigrateOptions)
-
-// WithMayMigrate sets whether pending migrations may be applied.
-func WithMayMigrate(v bool) MigrateOption {
-	return func(o *MigrateOptions) { o.MayMigrate = v }
-}
-
-// WithPreMigrationChecks appends gates that run before any pending
-// migration is applied (while the decision lock is still held).
+func WithMayMigrate(v bool) MigrateOption { return func(o *MigrateOptions) { o.MayMigrate = v } }
 func WithPreMigrationChecks(checks ...PreMigrationCheck) MigrateOption {
 	return func(o *MigrateOptions) { o.PreMigrationChecks = append(o.PreMigrationChecks, checks...) }
 }
 
-// WithMigrationLockPath sets the cross-process lock guarding the migration
-// decision. Pass an empty path to opt out of locking entirely.
 func WithMigrationLockPath(p string) MigrateOption {
 	return func(o *MigrateOptions) { o.MigrationLockPath = p }
 }
@@ -291,36 +278,15 @@ func NewMigrateOptions(opts []MigrateOption, dbPath string) MigrateOptions {
 	return o
 }
 
-// onVersionsRead, if set, runs after the applied and embedded versions have
-// been read but before any decision is taken or migration applied, while the
-// migrate.lock (if any) is still held. Test seam only; nil outside tests.
 var onVersionsRead func(dbPath string)
 
-// ActiveFS returns the embedded schema migrations rooted at their own
-// directory, so callers see the bare migration filenames.
-func ActiveFS() (fs.FS, error) {
-	return fs.Sub(migrationsFS, "migrations")
-}
+func ActiveFS() (fs.FS, error) { return fs.Sub(migrationsFS, "migrations") }
 
-// migrate reads the applied and embedded migration versions, decides what to
-// do about the difference, and applies pending migrations when allowed.
-//
-// The decision matrix (docs/plans/2026-10-01-shared-data-dir.md §2) is:
-//
-//	unknown and pending -> SchemaDivergedError, nothing is touched
-//	unknown only        -> warn once and open without migrating
-//	pending, !MayMigrate-> SchemaMigrationNotAllowedError, nothing is touched
-//	pending, MayMigrate -> apply with out-of-order migrations enabled
-//	neither             -> no-op
-//
-// Callers that need the decision to be atomic across processes must pass
-// opts.MigrationLockPath and hold that lock for this call.
 func migrate(ctx context.Context, conn *sql.DB, dbPath string, fsys fs.FS, opts MigrateOptions) error {
 	provider, err := newMigrationProvider(conn, fsys, providerOptions()...)
 	if err != nil {
 		return fmt.Errorf("failed to initialize goose provider: %w", err)
 	}
-
 	applied, err := appliedVersions(ctx, conn, provider)
 	if err != nil {
 		return err
@@ -332,37 +298,21 @@ func migrate(ctx context.Context, conn *sql.DB, dbPath string, fsys fs.FS, opts 
 	if onVersionsRead != nil {
 		onVersionsRead(dbPath)
 	}
-
-	unknown := subtractVersions(applied, embedded)
-	pending := subtractVersions(embedded, applied)
-
+	unknown, pending := subtractVersions(applied, embedded), subtractVersions(embedded, applied)
 	switch {
 	case len(unknown) > 0 && len(pending) > 0:
 		return &SchemaDivergedError{Unknown: unknown, Pending: pending}
 	case len(unknown) > 0:
-		// The database is ahead of this binary. Goose itself would ignore
-		// those rows (it only raises dbMax), so the writer may continue opening and
-		// writing without applying migrations. This warn-only
-		// "open without migrating" policy is NOT an old-binary fence: an
-		// older binary treats this binary's versions the same way, so a
-		// rolling upgrade is made safe by operational quiescence, not by
-		// this policy.
-		slog.Warn("Database contains unknown migration versions, opening without migrating",
-			"unknown", formatVersions(unknown))
+		slog.Warn("Database contains unknown migration versions, opening without migrating", "unknown", formatVersions(unknown))
 		return nil
 	case len(pending) > 0 && !opts.MayMigrate:
 		return &SchemaMigrationNotAllowedError{Pending: pending}
 	case len(pending) > 0:
-		// Gates run here, before anything is applied, while the decision
-		// lock is still held.
 		for i, check := range opts.PreMigrationChecks {
 			if err := check(ctx, conn, dbPath); err != nil {
 				return fmt.Errorf("pre-migration check %d failed: %w", i+1, err)
 			}
 		}
-		// A second provider is deliberately built for the apply: the one
-		// above exists to answer questions, and out-of-order applies need
-		// the relaxed version check that may only be enabled here.
 		upProvider, err := newMigrationProvider(conn, fsys, goose.WithAllowOutofOrder(true))
 		if err != nil {
 			return fmt.Errorf("failed to initialize goose provider: %w", err)
@@ -376,12 +326,6 @@ func migrate(ctx context.Context, conn *sql.DB, dbPath string, fsys fs.FS, opts 
 	}
 }
 
-// ApplyLocked runs migrate while holding the cross-process OS lock named by
-// opts.MigrationLockPath, so the whole "read versions, decide, apply" sequence
-// is atomic with respect to other processes. The lock is taken even when no
-// migration turns out to be needed, because the version read that produces
-// that decision is part of the sequence. An empty lock path means the caller
-// already serializes access, and no lock is taken.
 func ApplyLocked(ctx context.Context, conn *sql.DB, dbPath string, fsys fs.FS, opts MigrateOptions) error {
 	if opts.MigrationLockPath == "" {
 		return migrate(ctx, conn, dbPath, fsys, opts)
@@ -394,17 +338,6 @@ func ApplyLocked(ctx context.Context, conn *sql.DB, dbPath string, fsys fs.FS, o
 	return migrate(ctx, conn, dbPath, fsys, opts)
 }
 
-// Migrate applies the embedded schema migrations to conn.
-//
-// It is the un-pooled, un-locked entry point for callers that hand us a
-// connection they already own and serialize (the SDK's in-memory database).
-// Paths that own a data directory go through Connect, which wraps the whole
-// read-versions/decide/apply sequence in a cross-process lock.
-//
-// Goose's legacy package-level API stores the selected dialect in a mutable
-// global. That API is not safe when independent clients initialize databases
-// concurrently. A Provider owns its dialect, filesystem, and migration
-// operations, so each database gets an isolated migration boundary.
 func Migrate(ctx context.Context, conn *sql.DB) error {
 	fsys, err := ActiveFS()
 	if err != nil {
@@ -413,9 +346,6 @@ func Migrate(ctx context.Context, conn *sql.DB) error {
 	return migrate(ctx, conn, "", fsys, MigrateOptions{MayMigrate: true})
 }
 
-// providerOptions returns the goose provider options shared by every provider
-// this package builds. The logger is silenced under `go test` because goose's
-// default logger writes to stderr for every migration file.
 func providerOptions() []goose.ProviderOption {
 	if testing.Testing() {
 		return []goose.ProviderOption{goose.WithLogger(goose.NopLogger())}
@@ -428,17 +358,7 @@ func newMigrationProvider(conn *sql.DB, fsys fs.FS, extra ...goose.ProviderOptio
 	return goose.NewProvider(goose.DialectSQLite3, conn, fsys, opts...)
 }
 
-// appliedVersions returns every migration version recorded as applied in the
-// database.
-//
-// goose's Provider.Status is not enough on its own: it only iterates the
-// migrations it found on the embedded filesystem, so a version that exists
-// only in the database is reported as neither applied nor pending — it is
-// invisible. The version table is therefore read directly as well, which is
-// what makes unknown-version detection possible.
 func appliedVersions(ctx context.Context, conn *sql.DB, provider *goose.Provider) ([]int64, error) {
-	// Status also (re)creates the version table on a fresh database, so it
-	// must run before the direct read below.
 	status, err := provider.Status(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read migration status: %w", err)
@@ -446,9 +366,6 @@ func appliedVersions(ctx context.Context, conn *sql.DB, provider *goose.Provider
 	seen := make(map[int64]struct{}, len(status)+8)
 	versions := make([]int64, 0, len(status)+8)
 	add := func(v int64) {
-		// goose writes a version-0 row as the "table exists, nothing applied
-		// yet" sentinel the moment it initializes the version table, so it
-		// is never a real migration and must not read as unknown.
 		if v <= 0 {
 			return
 		}
@@ -463,9 +380,7 @@ func appliedVersions(ctx context.Context, conn *sql.DB, provider *goose.Provider
 			add(s.Source.Version)
 		}
 	}
-
-	rows, err := conn.QueryContext(ctx,
-		"SELECT version_id FROM goose_db_version WHERE is_applied = 1")
+	rows, err := conn.QueryContext(ctx, "SELECT version_id FROM goose_db_version WHERE is_applied = 1")
 	if err != nil {
 		return nil, fmt.Errorf("failed to read applied migration versions: %w", err)
 	}
@@ -484,9 +399,6 @@ func appliedVersions(ctx context.Context, conn *sql.DB, provider *goose.Provider
 	return versions, nil
 }
 
-// embeddedVersions returns the versions of the *.sql migrations found at the
-// root of fsys. Non-migration files are ignored, matching how goose itself
-// collects sources.
 func embeddedVersions(fsys fs.FS) ([]int64, error) {
 	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
@@ -511,9 +423,6 @@ func embeddedVersions(fsys fs.FS) ([]int64, error) {
 	return versions, nil
 }
 
-// PendingVersions returns the versions of the embedded active-chain
-// migrations, read from ActiveFS. Callers outside the package use this
-// instead of the private embeddedVersions.
 func PendingVersions() ([]int64, error) {
 	fsys, err := ActiveFS()
 	if err != nil {
@@ -522,7 +431,6 @@ func PendingVersions() ([]int64, error) {
 	return embeddedVersions(fsys)
 }
 
-// subtractVersions returns from minus minus, sorted ascending.
 func subtractVersions(from, minus []int64) []int64 {
 	skip := make(map[int64]struct{}, len(minus))
 	for _, v := range minus {

@@ -17,9 +17,10 @@ import (
 // and `sessions purge` hand back to the freelist without shrinking the
 // file; only VACUUM (Compact) returns it to the filesystem.
 type DBStats struct {
-	PageSize      int64 `json:"page_size"`
-	PageCount     int64 `json:"page_count"`
-	FreelistCount int64 `json:"freelist_count"`
+	PageSize      int64  `json:"page_size"`
+	PageCount     int64  `json:"page_count"`
+	FreelistCount int64  `json:"freelist_count"`
+	AutoVacuum    string `json:"auto_vacuum"`
 	// Bytes is PageCount * PageSize: the size of the main database file.
 	Bytes int64 `json:"bytes"`
 	// FreeBytes is FreelistCount * PageSize: bytes held by the file but
@@ -48,6 +49,14 @@ func Stats(ctx context.Context, conn *sql.DB) (DBStats, error) {
 	if err := conn.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&stats.FreelistCount); err != nil {
 		return stats, fmt.Errorf("pragma freelist_count: %w", err)
 	}
+	var autoVacuum int
+	if err := conn.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
+		return stats, fmt.Errorf("pragma auto_vacuum: %w", err)
+	}
+	if autoVacuum < 0 || autoVacuum >= len([]string{"NONE", "FULL", "INCREMENTAL"}) {
+		return stats, fmt.Errorf("unexpected pragma auto_vacuum value %d", autoVacuum)
+	}
+	stats.AutoVacuum = [...]string{"NONE", "FULL", "INCREMENTAL"}[autoVacuum]
 	stats.Bytes = stats.PageSize * stats.PageCount
 	stats.FreeBytes = stats.PageSize * stats.FreelistCount
 
@@ -92,18 +101,107 @@ func mainDatabasePath(ctx context.Context, conn *sql.DB) (string, error) {
 // immediately following VACUUM fail or leave the file unshrunk, so the
 // caller must refuse before touching anything.
 func CheckpointTruncate(ctx context.Context, conn *sql.DB) error {
-	var busy, logPages, checkpointed int64
-	if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
+	// busy_timeout is connection-local. Scope a short timeout to this operation
+	// so checkpoint contention never inherits the normal 30-second writer wait.
+	c, err := conn.Conn(ctx)
+	if err != nil {
 		return fmt.Errorf("wal_checkpoint(TRUNCATE): %w", err)
 	}
+	defer c.Close()
+	var oldTimeout int64
+	if err := c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&oldTimeout); err != nil {
+		return fmt.Errorf("read busy_timeout: %w", err)
+	}
+	if _, err := c.ExecContext(ctx, "PRAGMA busy_timeout=100"); err != nil {
+		return fmt.Errorf("set checkpoint busy_timeout: %w", err)
+	}
+	timeoutChanged := true
+	defer func() {
+		if timeoutChanged {
+			_, _ = c.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("PRAGMA busy_timeout=%d", oldTimeout))
+		}
+	}()
+	var busy, logPages, checkpointed int64
+	if err := c.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
+		return fmt.Errorf("wal_checkpoint(TRUNCATE): %w", err)
+	}
+	if _, err := c.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("PRAGMA busy_timeout=%d", oldTimeout)); err != nil {
+		return fmt.Errorf("restore busy_timeout: %w", err)
+	}
+	timeoutChanged = false
 	if busy != 0 {
-		return fmt.Errorf("wal_checkpoint(TRUNCATE): busy: another connection holds an open transaction; retry when no rush process is using this database")
+		return ErrCheckpointBusy
 	}
 	return nil
 }
 
-// Compact reclaims the database's freelist pages with an in-place VACUUM
-// and returns the post-compaction stats. The order matters:
+var ErrCheckpointBusy = fmt.Errorf("wal_checkpoint(TRUNCATE): busy: another connection holds an open transaction; retry when no rush process is using this database")
+
+// IncrementalVacuum executes one bounded reclaim transaction. Separate calls
+// deliberately release the connection's writer lock between batches.
+func IncrementalVacuum(ctx context.Context, conn *sql.DB, pages int64) error {
+	if pages <= 0 {
+		pages = 128
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", pages)); err != nil {
+		return fmt.Errorf("incremental_vacuum: %w", err)
+	}
+	return nil
+}
+
+// ReclaimThreshold is crossed when either 20 percent of the file or 256 MiB
+// is free. Values are constants so CLI output and behavior remain consistent.
+const (
+	ReclaimFraction   = 0.20
+	ReclaimBytes      = int64(256 << 20)
+	ReclaimBatchPages = int64(128)
+)
+
+// ShouldReclaim reports whether an incremental store crossed either automatic
+// reclaim threshold.
+func ShouldReclaim(stats DBStats) bool {
+	return stats.AutoVacuum == "INCREMENTAL" && ReclaimThresholdExceeded(stats)
+}
+
+// ReclaimThresholdExceeded is shared by incremental reclaim and legacy-store
+// compact hints. Either threshold is sufficient.
+func ReclaimThresholdExceeded(stats DBStats) bool {
+	return stats.FreeBytes > ReclaimBytes ||
+		(stats.Bytes > 0 && float64(stats.FreeBytes)/float64(stats.Bytes) > ReclaimFraction)
+}
+
+// Reclaim drains eligible freelist pages in short operations, yielding the
+// writer lock after each batch, then truncates the WAL.
+func Reclaim(ctx context.Context, conn *sql.DB, progress func(pages int64)) (DBStats, error) {
+	before, err := Stats(ctx, conn)
+	if err != nil {
+		return before, err
+	}
+	if before.AutoVacuum != "INCREMENTAL" {
+		return before, fmt.Errorf("incremental reclaim requires auto_vacuum=INCREMENTAL, got %s", before.AutoVacuum)
+	}
+	remaining := before.FreelistCount
+	for remaining > 0 {
+		batch := min(remaining, ReclaimBatchPages)
+		if batch <= 0 {
+			return before, fmt.Errorf("incremental reclaim batch size must be positive")
+		}
+		if err := IncrementalVacuum(ctx, conn, batch); err != nil {
+			return before, err
+		}
+		remaining -= batch
+		if progress != nil {
+			progress(batch)
+		}
+	}
+	if err := CheckpointTruncate(ctx, conn); err != nil {
+		return before, err
+	}
+	return Stats(ctx, conn)
+}
+
+// Compact reclaims the database's freelist pages with an in-place VACUUM and
+// converts a legacy NONE database to INCREMENTAL.
 //
 //  1. wal_checkpoint(TRUNCATE) with a busy check — refuse when any
 //     connection holds an open read transaction (the caller surfaces this
@@ -127,6 +225,9 @@ func Compact(ctx context.Context, conn *sql.DB) (DBStats, error) {
 	var stats DBStats
 	if err := CheckpointTruncate(ctx, conn); err != nil {
 		return stats, err
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+		return stats, fmt.Errorf("pragma auto_vacuum=INCREMENTAL: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA temp_store=FILE"); err != nil {
 		return stats, fmt.Errorf("pragma temp_store=FILE: %w", err)
