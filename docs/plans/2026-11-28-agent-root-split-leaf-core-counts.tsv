@@ -1,0 +1,2 @@
+graph_scope	nodes	edges	in_degree_zero	out_degree_zero	isolated	orientation	limitations
+internal/agent production top-level declarations, typed Uses edges only	2002	4329	684	495	77	from declaration containing use -> referenced declaration	Partial: selections/Defs/Implicits/interface/import/test/external edges not joined. Outdegree-zero means no typed Uses to another root declaration, not movable leaf. Indegree-zero means no in-scope typed caller, not dead code.
