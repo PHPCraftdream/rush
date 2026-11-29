@@ -311,17 +311,8 @@ func TestReclaimBatchYieldsWriterLockAndUsesProductionBatchSize(t *testing.T) {
 	require.NoError(t, err)
 	defer writer.Close()
 	writer.SetMaxOpenConns(1)
-	writerDone := make(chan error, 1)
-	writerStarted := make(chan struct{})
-	attemptStart := make(chan struct{})
-	go func() {
-		<-attemptStart
-		close(writerStarted)
-		_, writeErr := writer.ExecContext(ctx, "CREATE TABLE concurrent_probe(id INTEGER)")
-		writerDone <- writeErr
-	}()
-	close(attemptStart)
-	<-writerStarted
+	// The writer has no busy timeout, so it fails at once if Reclaim still
+	// holds the write lock when the progress callback runs between batches.
 	writerFinishedBetweenBatches := false
 	batches := int64(0)
 	after, err := Reclaim(ctx, conn, func(pages int64) {
@@ -329,13 +320,9 @@ func TestReclaimBatchYieldsWriterLockAndUsesProductionBatchSize(t *testing.T) {
 		require.Positive(t, pages)
 		batches++
 		if batches == 1 {
-			select {
-			case writeErr := <-writerDone:
-				require.NoError(t, writeErr, "concurrent writer must finish before the next reclaim batch")
-				writerFinishedBetweenBatches = true
-			case <-time.After(time.Second):
-				t.Fatal("concurrent writer did not finish between reclaim batches")
-			}
+			_, writeErr := writer.ExecContext(ctx, "CREATE TABLE concurrent_probe(id INTEGER)")
+			require.NoError(t, writeErr, "concurrent writer must get the write lock between reclaim batches")
+			writerFinishedBetweenBatches = true
 		}
 	})
 	require.NoError(t, err)
