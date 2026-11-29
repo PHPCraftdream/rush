@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
 func TestParseDuration(t *testing.T) {
@@ -285,7 +287,7 @@ func TestCrossProcessFileLockSerializesWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFileLockSubprocessHelper$")
+	cmd := platform.Command(t.Context(), os.Args[0], "-test.run=^TestFileLockSubprocessHelper$")
 	cmd.Env = append(os.Environ(), "STOPCONTROL_LOCK_HELPER=1", "STOPCONTROL_LOCK_DIR="+dir, "STOPCONTROL_LOCK_PATH="+path)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -346,7 +348,7 @@ func TestDifferentTempRootsShareRecordSidecarAcrossProcesses(t *testing.T) {
 	}
 	start := func(role, root string, withInput bool) (*exec.Cmd, *bufio.Reader, *os.File) {
 		t.Helper()
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFileLockSubprocessHelper$")
+		cmd := platform.Command(t.Context(), os.Args[0], "-test.run=^TestFileLockSubprocessHelper$")
 		cmd.Env = append(os.Environ(), "STOPCONTROL_LOCK_HELPER=1", "STOPCONTROL_LOCK_ROLE="+role,
 			"STOPCONTROL_LOCK_PATH="+path, "TMPDIR="+root, "TMP="+root, "TEMP="+root)
 		stdout, err := cmd.StdoutPipe()
