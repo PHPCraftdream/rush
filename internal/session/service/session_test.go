@@ -13,6 +13,26 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
 )
 
+func TestDeleteTreeRollbackOnFailure(t *testing.T) {
+	dbConn, q := newTestDB(t)
+	svc := NewService(q, dbConn)
+	ctx := context.Background()
+	_, err := dbConn.ExecContext(ctx, "INSERT INTO sessions(id,title,updated_at,created_at) VALUES('tree-root','root',1,1),('tree-child','child',1,1)")
+	require.NoError(t, err)
+	_, err = dbConn.ExecContext(ctx, "CREATE TRIGGER reject_child_delete BEFORE DELETE ON sessions WHEN OLD.id='tree-child' BEGIN SELECT RAISE(ABORT,'injected failure'); END")
+	require.NoError(t, err)
+	treeDeleter, ok := svc.(interface {
+		DeleteTree(context.Context, []string) error
+	})
+	require.True(t, ok)
+	if err := treeDeleter.DeleteTree(ctx, []string{"tree-root", "tree-child"}); err == nil {
+		t.Fatal("expected injected failure")
+	}
+	var count int
+	require.NoError(t, dbConn.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id IN ('tree-root','tree-child')").Scan(&count))
+	require.Equal(t, 2, count)
+}
+
 func newTestDB(t *testing.T) (*sql.DB, *db.Queries) {
 	t.Helper()
 	// Use file-based database in temp dir to avoid connection pool issues with :memory:

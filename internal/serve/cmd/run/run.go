@@ -18,12 +18,18 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	clijournal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	cliproc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
 	runfinish "github.com/PHPCraftdream/rush/internal/serve/cmd/run/finish"
+	sesslocks "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live/locks"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
+
+func parseAutoPurgeAge(value string) (time.Duration, error) {
+	return config.ParseAutoPurgeDuration(value)
+}
 
 var runCmd = &cobra.Command{
 	Aliases: []string{"r"},
@@ -286,7 +292,6 @@ var runCmd = &cobra.Command{
 			return err
 		}
 		defer a.Shutdown()
-
 		// resolveSessionID handles the lookup path (exact id / hash prefix).
 		// If it fails to find anything we fall through with the raw value:
 		// resolveSession's get-or-create branch will create a session
@@ -294,6 +299,22 @@ var runCmd = &cobra.Command{
 		if sessionID != "" {
 			if sess, err := cmdkit.ResolveSessionID(ctx, a.Sessions, sessionID); err == nil {
 				sessionID = sess.ID
+			}
+		}
+		isolatedStore, _ := cmd.Flags().GetBool("isolated-store")
+		if a.Config().Options.AutoPurgeEnabled && !isolatedStore && !asJSON && len(args) > 0 && datadir.WorkspaceHome() && a.Config().Options.DataDirectory != "" {
+			if age, parseErr := parseAutoPurgeAge(a.Config().Options.AutoPurgeMaxAge); parseErr == nil {
+				go func(caller string, retention time.Duration) {
+					defer func() { _ = recover() }()
+					backgroundCmd := &cobra.Command{Use: cmd.CommandPath()}
+					backgroundCmd.SetContext(context.Background())
+					maintenanceApp, openErr := setupRunApp(backgroundCmd, false, caller)
+					if openErr != nil {
+						return
+					}
+					defer maintenanceApp.Shutdown()
+					_ = sesslocks.AutoExpireFromRun(context.Background(), maintenanceApp, caller, retention, time.Now())
+				}(sessionID, age)
 			}
 		}
 		if !a.Config().IsConfigured() {

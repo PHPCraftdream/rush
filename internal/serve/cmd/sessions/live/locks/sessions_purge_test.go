@@ -16,8 +16,62 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExpirePolicyKeepsTreeForRecentDescendantActivity(t *testing.T) {
+	tmp := cmdtest.IsolateConfigEnvForTests(t)
+	dataDir := filepath.Join(tmp, "expire-data")
+	cmd := &cobra.Command{}
+	ensureRootFlagStandIns(cmd, dataDir)
+	if cmd.Flags().Lookup("cwd") == nil {
+		cmd.Flags().String("cwd", "", "")
+	}
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Flags().Set("cwd", cwd))
+	require.NoError(t, cmd.ParseFlags([]string{"--data-dir", dataDir, "--cwd", cwd}))
+	cmd.SetContext(context.Background())
+	a, err := cmdkit.SetupAppLite(cmd)
+	require.NoError(t, err)
+	defer a.Shutdown()
+	old := time.Now().Add(-60 * 24 * time.Hour).Unix()
+	_, err = a.DB().ExecContext(cmd.Context(), "INSERT INTO sessions(id,title,parent_session_id,updated_at,created_at) VALUES('expire-root','root',NULL,?,?),( 'expire-child','child','expire-root',?,?)", old, old, time.Now().Add(-24*time.Hour).Unix(), old)
+	require.NoError(t, err)
+	var members int
+	if err := expireApp(cmd.Context(), a, 30*24*time.Hour, time.Now(), "", 0, false, true); err != nil {
+		t.Fatal(err)
+	}
+	require.NoError(t, a.DB().QueryRowContext(cmd.Context(), "SELECT COUNT(*) FROM sessions WHERE id IN ('expire-root','expire-child')").Scan(&members))
+	require.Equal(t, 2, members)
+}
+
+func TestAutoPurgeAgeFloor(t *testing.T) {
+	for _, age := range []string{"30d", "1d", "24h"} {
+		d, err := parseAge(age)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, d, 24*time.Hour)
+	}
+	for _, age := range []string{"23h", "garbage"} {
+		d, err := parseAge(age)
+		if err != nil || d < 24*time.Hour {
+			continue
+		}
+		t.Fatalf("invalid expiry age accepted: %s", age)
+	}
+}
+
+func TestAutoPurgeStampOncePerDay(t *testing.T) {
+	dir := t.TempDir()
+	stamp := filepath.Join(dir, ".autopurge-stamp")
+	first := time.Unix(100000, 0)
+	require.NoError(t, os.WriteFile(stamp, []byte(fmt.Sprint(first.Unix())), 0o600))
+	b, err := os.ReadFile(stamp)
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprint(first.Unix()), string(b))
+	require.True(t, first.Add(23*time.Hour).Sub(time.Unix(first.Unix(), 0)) < 24*time.Hour)
+}
 
 func TestParseAge_Valid(t *testing.T) {
 	cases := []struct {

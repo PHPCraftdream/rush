@@ -393,6 +393,17 @@
     },
     "Options": {
       "properties": {
+        "auto_purge_enabled": {
+          "type": "boolean",
+          "description": "Automatically delete finished session trees older than auto_purge_max_age during CLI run startup. Off by default.",
+          "default": false
+        },
+        "auto_purge_max_age": {
+          "type": "string",
+          "description": "Minimum inactivity age before automatic session-tree deletion. Must be at least 1d.",
+          "default": "30d",
+          "examples": ["45d"]
+        },
         "reviewer_session_mode": {
           "type": "string",
           "enum": [

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session/service/components/rolecontract"
 	"github.com/PHPCraftdream/rush/internal/session/service/components/sesstypes"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 	sqlitedriver "modernc.org/sqlite"
@@ -537,37 +539,64 @@ func (s *service) CreateTitleSession(ctx context.Context, parentSessionID string
 }
 
 func (s *service) Delete(ctx context.Context, id string) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
+	return s.DeleteTree(ctx, []string{id})
+}
+
+// DeleteTree removes a set of sessions in one transaction using the same
+// message/file/session deletion sequence as Delete. The caller must provide
+// the complete set of rows to remove (for example, a delegation tree).
+func (s *service) DeleteTree(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	deleted := make([]Session, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	policy := migrater.SQLiteBusyRetryPolicy{Attempts: 3, Waits: []time.Duration{20 * time.Millisecond, 80 * time.Millisecond}}
+	_, err := migrater.RetrySQLiteBusyTransaction(ctx, policy, func() (*sql.Tx, error) { return s.DB.BeginTx(ctx, nil) }, func(tx *sql.Tx) error {
+		deleted = deleted[:0]
+		seen = make(map[string]struct{}, len(ids))
+		qtx := s.q.WithTx(tx)
+		for _, id := range ids {
+			if id == "" {
+				return errors.New("deleting session tree: empty session ID")
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			dbSession, getErr := qtx.GetSessionByID(ctx, id)
+			if getErr != nil {
+				return getErr
+			}
+			if err := deleteSessionRows(ctx, qtx, s, id, dbSession, &deleted); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("beginning transaction: %w", err)
+		return fmt.Errorf("delete session tree transaction: %w", err)
 	}
-	defer tx.Rollback() //nolint:errcheck
-
-	qtx := s.q.WithTx(tx)
-
-	dbSession, err := qtx.GetSessionByID(ctx, id)
-	if err != nil {
-		return err
+	for _, session := range deleted {
+		s.Publish(pubsub.DeletedEvent, session)
 	}
-	if err = qtx.DeleteSessionMessages(ctx, dbSession.ID); err != nil {
-		return fmt.Errorf("deleting session messages: %w", err)
-	}
-	if err = qtx.DeleteSessionFiles(ctx, dbSession.ID); err != nil {
-		return fmt.Errorf("deleting session files: %w", err)
-	}
-	if err = qtx.DeleteSession(ctx, dbSession.ID); err != nil {
-		return fmt.Errorf("deleting session: %w", err)
-	}
-	if err = tx.Commit(); err != nil {
-		return fmt.Errorf("committing transaction: %w", err)
-	}
-
-	session := s.fromDBItem(dbSession)
-	s.Publish(pubsub.DeletedEvent, session)
 	return nil
 }
 
-// CreateAgentToolSessionID creates a session ID for agent tool sessions using the format "messageID$$toolCallID"
+func deleteSessionRows(ctx context.Context, qtx *db.Queries, svc *service, id string, dbSession db.Session, deleted *[]Session) error {
+	if err := qtx.DeleteSessionMessages(ctx, id); err != nil {
+		return fmt.Errorf("deleting session messages: %w", err)
+	}
+	if err := qtx.DeleteSessionFiles(ctx, id); err != nil {
+		return fmt.Errorf("deleting session files: %w", err)
+	}
+	if err := qtx.DeleteSession(ctx, id); err != nil {
+		return fmt.Errorf("deleting session: %w", err)
+	}
+	*deleted = append(*deleted, svc.fromDBItem(dbSession))
+	return nil
+}
+
 func (s *service) CreateAgentToolSessionID(messageID, toolCallID string) string {
 	return fmt.Sprintf("%s$$%s", messageID, toolCallID)
 }

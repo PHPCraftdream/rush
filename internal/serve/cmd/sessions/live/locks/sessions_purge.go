@@ -1,9 +1,11 @@
 package sesslocks
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	"github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
 	"github.com/spf13/cobra"
@@ -26,6 +29,232 @@ func reclaimOwnHostID(a *app.App) string {
 		return ""
 	}
 	return a.BatchHostStore().HostID()
+}
+
+func NewSessionsExpireCmd() *cobra.Command { return newExpireSessionsCmd() }
+
+// AutoExpireFromRun applies a bounded expiry sweep from normal CLI run startup.
+// A durable stamp caps attempts to once per 24 hours per data directory.
+func AutoExpireFromRun(ctx context.Context, a *app.App, caller string, age time.Duration, now time.Time) error {
+	return autoExpireFromRun(ctx, a, caller, age, now)
+}
+
+func autoExpireFromRun(ctx context.Context, a *app.App, caller string, age time.Duration, now time.Time) error {
+	if a == nil || age < 24*time.Hour {
+		return nil
+	}
+	stamp := filepath.Join(a.Config().Options.DataDirectory, ".autopurge-stamp")
+	guard, err := sessionlock.TryAcquireSessionLock(a.Config().Options.DataDirectory, "autopurge-maintenance")
+	if err != nil {
+		return nil
+	}
+	defer guard.Release()
+	if b, err := os.ReadFile(stamp); err == nil {
+		if unix, parseErr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); parseErr == nil && now.Sub(time.Unix(unix, 0)) < 24*time.Hour {
+			return nil
+		}
+	}
+	tmp := stamp + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(now.Unix(), 10)), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, stamp); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return expireApp(ctx, a, age, now, caller, 5, false, true)
+}
+
+func newExpireSessionsCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "expire", Short: "Delete old inactive session trees", Args: cobra.NoArgs}
+	cmd.Flags().Bool("dry-run", false, "Show eligible trees without deleting")
+	cmd.Flags().String("age", "30d", "Minimum inactive age (at least 1d)")
+	cmd.Flags().Bool("yes", false, "Confirm deletion")
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		ageText, _ := cmd.Flags().GetString("age")
+		age, err := parseAge(ageText)
+		if err != nil || age < 24*time.Hour {
+			return fmt.Errorf("--age must be at least 1d: %q", ageText)
+		}
+		dryRun, _ := cmd.Flags().GetBool("dry-run")
+		yes, _ := cmd.Flags().GetBool("yes")
+		if !dryRun && !yes {
+			return fmt.Errorf("refusing to expire session trees without --yes")
+		}
+		return expireSessions(cmd, age, dryRun, yes, cmdkit.SetupApp)
+	}
+	return cmd
+}
+
+func expireSessions(cmd *cobra.Command, age time.Duration, dryRun, yes bool, setup func(*cobra.Command) (*app.App, error)) error {
+	return expireSessionsAt(cmd, age, dryRun, yes, time.Now, setup)
+}
+
+func expireSessionsAt(cmd *cobra.Command, age time.Duration, dryRun, yes bool, clock func() time.Time, setup func(*cobra.Command) (*app.App, error)) error {
+	a, err := setup(cmd)
+	if err != nil {
+		return err
+	}
+	defer a.Shutdown()
+	return expireApp(cmd.Context(), a, age, clock(), "", 0, dryRun, yes)
+}
+
+func expireApp(ctx context.Context, a *app.App, age time.Duration, now time.Time, caller string, maxTrees int, dryRun, yes bool) error {
+	started := time.Now()
+	all, err := a.Sessions.ListAll(ctx)
+	if err != nil {
+		return err
+	}
+	children := make(map[string][]string)
+	ids := make(map[string]session.Session, len(all))
+	for _, s := range all {
+		if s.ParentSessionID != "" {
+			children[s.ParentSessionID] = append(children[s.ParentSessionID], s.ID)
+		}
+	}
+	for _, s := range all {
+		ids[s.ID] = s
+	}
+	visited := make(map[string]bool)
+	removed := 0
+	for _, root := range all {
+		if maxTrees > 0 && time.Since(started) > 5*time.Second {
+			break
+		}
+		if visited[root.ID] || root.ParentSessionID != "" {
+			continue
+		}
+		tree := []string{}
+		stack := []string{root.ID}
+		fresh := false
+		newest := int64(0)
+		for len(stack) > 0 {
+			id := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if visited[id] {
+				continue
+			}
+			visited[id] = true
+			s, ok := ids[id]
+			if !ok {
+				continue
+			}
+			tree = append(tree, id)
+			if s.UpdatedAt > newest {
+				newest = s.UpdatedAt
+			}
+			for _, child := range children[id] {
+				stack = append(stack, child)
+			}
+		}
+		for _, id := range tree {
+			if maxTrees > 0 && time.Since(started) > 5*time.Second {
+				fresh = true
+				break
+			}
+			var messageAt, batchAt int64
+			if err := a.DB().QueryRowContext(ctx, "SELECT COALESCE(MAX(updated_at),0) FROM messages WHERE session_id=?", id).Scan(&messageAt); err != nil {
+				return err
+			}
+			if err := a.DB().QueryRowContext(ctx, "SELECT COALESCE(MAX(updated_at),0) FROM batch_nodes WHERE owner_session_id=?", id).Scan(&batchAt); err != nil {
+				return err
+			}
+			if messageAt > newest {
+				newest = messageAt
+			}
+			if batchAt > newest {
+				newest = batchAt
+			}
+			state := sessionlock.InspectSessionLock(a.Config().Options.DataDirectory, id, 20*time.Second)
+			if state.StatErr != nil || state.Live {
+				fresh = true
+			}
+			lockInfo, lockErr := os.Stat(sessionlock.SessionLockPath(a.Config().Options.DataDirectory, id))
+			if lockErr != nil && !os.IsNotExist(lockErr) {
+				fresh = true
+			}
+			if lockErr == nil && lockInfo.ModTime().Unix() > newest {
+				newest = lockInfo.ModTime().Unix()
+			}
+			activity, activityErr := a.SessionActivity(ctx, id)
+			if activityErr != nil || sesskit.KindIsLive(activity.Verdict.Kind) || len(activity.Facts.Unreadable) > 0 || LiveOwnerProtection(ctx, a, id) != "" {
+				fresh = true
+			}
+			var pending int
+			if err := a.DB().QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM batch_nodes WHERE owner_session_id=? AND state IN ('pending','starting','running','cancelling')) + (SELECT COUNT(*) FROM session_run_queue WHERE session_id=? AND status IN ('pending','leased')) + (SELECT COUNT(*) FROM wake_schedules WHERE owner_session_id=? AND state='active') + (SELECT COUNT(*) FROM session_notices WHERE owner=? AND delivery='pending')", id, id, id, id).Scan(&pending); err != nil {
+				return err
+			}
+			if pending > 0 {
+				fresh = true
+			}
+			var held int
+			if err := a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM session_notices WHERE owner=? AND kind='child_question' AND delivery='pending'", id).Scan(&held); err != nil {
+				return err
+			}
+			if held > 0 {
+				fresh = true
+			}
+		}
+		for i, j := 0, len(tree)-1; i < j; i, j = i+1, j-1 {
+			tree[i], tree[j] = tree[j], tree[i]
+		}
+		if maxTrees > 0 && time.Since(started) > 5*time.Second {
+			break
+		}
+		if caller != "" {
+			for _, id := range tree {
+				if id == caller {
+					fresh = true
+				}
+			}
+		}
+		if maxTrees > 0 && time.Since(started) > 5*time.Second {
+			break
+		}
+		if fresh || newest == 0 || now.Sub(time.Unix(newest, 0)) < age {
+			continue
+		}
+		var size int64
+		for _, id := range tree {
+			var part int64
+			if err := a.DB().QueryRowContext(ctx, "SELECT COALESCE(SUM(length(parts)),0) FROM messages WHERE session_id=?", id).Scan(&part); err != nil {
+				return err
+			}
+			size += part
+		}
+		if maxTrees > 0 && time.Since(started) > 5*time.Second {
+			break
+		}
+		fmt.Fprintf(os.Stderr, "%s tree %s members=%d age=%s size~%s\n", map[bool]string{true: "would expire", false: "expire"}[dryRun], cliout.Short(session.HashID(root.ID)), len(tree), now.Sub(time.Unix(newest, 0)).Round(time.Hour), sesskit.HumanBytes(size))
+		if dryRun {
+			continue
+		}
+		if !yes {
+			return fmt.Errorf("refusing to delete without --yes")
+		}
+		if maxTrees > 0 && removed >= maxTrees {
+			break
+		}
+		if maxTrees > 0 && time.Since(started) > 5*time.Second {
+			break
+		}
+		deleter, ok := a.Sessions.(interface {
+			DeleteTree(context.Context, []string) error
+		})
+		if !ok {
+			return fmt.Errorf("session store does not support atomic tree deletion")
+		}
+		if err := deleter.DeleteTree(ctx, tree); err != nil {
+			return err
+		}
+		removed++
+	}
+	if removed > 0 {
+		if !dryRun {
+			return sesskit.ReclaimStore(ctx, a.DB(), false, nil)
+		}
+	}
+	return nil
 }
 
 var sessionsPurgeCmd = &cobra.Command{
@@ -151,7 +380,14 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 				fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(s.ID)), cliout.Truncate(s.Title, 40), reason)
 				continue
 			}
-			if err := a.Sessions.Delete(cmd.Context(), s.ID); err != nil {
+			deleter, ok := a.Sessions.(interface {
+				DeleteTree(context.Context, []string) error
+			})
+			if !ok {
+				fmt.Fprintf(os.Stderr, "warning: session store cannot delete atomically: %s\n", s.ID)
+				continue
+			}
+			if err := deleter.DeleteTree(cmd.Context(), []string{s.ID}); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: failed to delete %s: %v\n", s.ID, err)
 				continue
 			}
