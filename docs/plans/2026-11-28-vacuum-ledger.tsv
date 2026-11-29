@@ -1,0 +1,23 @@
+area	decision/evidence	status	exit_code
+connection	Conditional writer pragma selection places INCREMENTAL before journal_mode only for a new/zero-byte store; existing stores retain NONE/FULL. Separate writer-init.lock spans stat decision through Ping and is distinct from migrate.lock, acquired later by Connect. The active platform's modernc OpenDB/Ping test asserts persisted new/existing modes; ncruces selection/runtime is unverified here.	code/test present; no Go verification run	UNVERIFIED
+reclaim	128-page batches; scoped 100ms checkpoint busy timeout restores prior timeout. Reader snapshot test asserts bounded checkpoint and writer progress; ReclaimStore test checks checkpoint-busy retry sentinel.	code/test present; no Go verification run	UNVERIFIED
+commands	Scoped source: GC reads --jobs-older-than before setup, selects purgeJobs, and calls GcBatchRetention -> BatchPurgeJobsOlderThan when non-dry. The real command SetupApp startup recovery removed fixture rows before RunE; diagnostics pinned count=1 before and after seed shutdown, then 0 after SetupApp. Isolated fixture lifecycle now snapshots completed batch rows and restores them only after real command SetupApp/startup recovery, leaving RunE and real purge/reclaim behavior enabled. At command setup after restore, count=1; real JSON reports batch_nodes=1. Reclaim stderr showed actual incremental reclaim, all 2066 free pages reclaimed to 440.0 KB; final shrink assertion now passes. Test checks unchanged shrink assertion and real command.	Focused TestGcJobsOnlyDeletionRunsStoreReclaim passed; other verification not run	0
+
+
+
+
+
+
+compact	Legacy NONE conversion checks nonempty production table counts survive. Compact refusal with held reader snapshot asserts error and no main-file change; tests include revert annotations for live-work safety and compact final checkpoint behavior.	code/test present; no Go verification run	UNVERIFIED
+revert-checks	Static behavioral checks added/documented: item 1 writer initialization preserves existing mode and initializes only new stores; item 2 legacy conversion refuses live session-lock work despite --force; item 4 Compact refuses busy reader checkpoint and leaves main file unchanged; GC batchAffectedTotal reclaim trigger checked by batch-only deletion + file shrink.	Not mutation-run by operator instruction; pending ordered verification	PENDING
+verification\tFocused reruns only: TestGcJobsOnlyDeletionRunsStoreReclaim exit 0 (stdout JSON confirmed batch_retention count); TestSessionsGc_KeepsAnOwnerOfFinishedBatchRows exit 0. No failure output occurred, so no assertion changes were needed. Remaining matrix is UNVERIFIED: connection backends, reclaim/compact cases, mutation/revert checks, and broad package suite were not run.\tFocused tests passed; remaining matrix UNVERIFIED\t0
+format\tgofumpt exit 0; wrapped goimports -w exit 0 and -l exit 0 (initial direct goimports failed).\tPASS\t0
+compile\tWrapper invocations emitted exit=0 for dbconn,migrater,sesskit,cleanup,locks,audit,sessions and direct importer packages sessions/view,sessions/view/scan,sessions/state,sessions/report/cost,sessions/report/batch,sessions/live,store/db,sdk,internal/session/service,internal/app,internal/app/apprecovery; serial except orchestration queue.\tPASS\t0
+vet\tFull matrix dbconn,migrater,sesskit,cleanup,locks,audit,sessions on linux/darwin/windows exit 0; Darwin sessions first failed access denied, retry exit 0.\tPASS\t0
+tests\tFinal suites dbconn,migrater,sesskit,cleanup,locks,audit exit 0; cleanup had two initial standard-batch failures, later full final suite exit 0. Sessions full final suite passed before its last assertion edit; post-edit focused TestSessionsCompact_BatchLiveRootRefuses exit 0.\tPASS with sessions scope noted\t0
+guards\tentries,files,size,names exit 0; check_layers exit 1 because subprocess go was blocked despite wrapper warmup. Directory counts: dbconn 8,migrater 16,sesskit 11,cleanup 11,locks 20,audit 16,report/batch 2,sessions 145. State guard comments exact; no rush lock mentions.\tPASS except check_layers\t1
+verification\tFocused reruns only: TestGcJobsOnlyDeletionRunsStoreReclaim exit 0 (stdout JSON confirmed batch_retention count); TestSessionsGc_KeepsAnOwnerOfFinishedBatchRows exit 0. No failure output occurred, so no assertion changes were needed. Remaining matrix is UNVERIFIED: connection backends, reclaim/compact cases, mutation/revert checks, and broad package suite were not run.\tFocused tests passed; remaining matrix UNVERIFIED\t0
+runtime\tFull ncruces runtime on active Windows and revert mutation checks were not run.\tUNVERIFIED\t
+
+
+

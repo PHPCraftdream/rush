@@ -1,5 +1,3 @@
-//go:build (darwin && (amd64 || arm64)) || (freebsd && (amd64 || arm64)) || (linux && (386 || amd64 || arm || arm64 || loong64 || ppc64le || riscv64 || s390x)) || (windows && (386 || amd64 || arm64))
-
 package migrater
 
 import (
@@ -7,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,10 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A second process opening a not-yet-WAL database while another connection holds the write
-// lock must wait for it, not fail with SQLITE_BUSY: journal_mode(WAL) can return BUSY at once
-// (busy_timeout does not cover it, and before the pragma order was fixed it could even run
-// before busy_timeout was set), so OpenWriter retries.
 func TestOpenDBWaitsOnBusyTimeoutWhileAnotherConnectionWrites(t *testing.T) {
 	for i := 0; i < 24; i++ {
 		path := filepath.Join(t.TempDir(), "rush.db")
@@ -30,7 +25,6 @@ func TestOpenDBWaitsOnBusyTimeoutWhileAnotherConnectionWrites(t *testing.T) {
 		require.NoError(t, err)
 		_, err = tx.ExecContext(t.Context(), "INSERT INTO t VALUES (1)")
 		require.NoError(t, err)
-
 		release := time.AfterFunc(300*time.Millisecond, func() { _ = tx.Commit() })
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		db, openErr := OpenWriter(ctx, path)
@@ -41,12 +35,10 @@ func TestOpenDBWaitsOnBusyTimeoutWhileAnotherConnectionWrites(t *testing.T) {
 		if db != nil {
 			_ = db.Close()
 		}
-		require.NoError(t, openErr, "iteration %d: open must wait for the lock, not fail with SQLITE_BUSY", i)
+		require.NoError(t, openErr)
 	}
 }
 
-// Several openers (OpenWriter, as Connect uses) racing on a brand-new database file (two `rush run` processes starting
-// together) must all get a usable connection: none may fail with SQLITE_BUSY.
 func TestConcurrentOpenDBOnFreshFileNeverBusy(t *testing.T) {
 	for round := 0; round < 8; round++ {
 		path := filepath.Join(t.TempDir(), "rush.db")
@@ -80,7 +72,95 @@ func TestConcurrentOpenDBOnFreshFileNeverBusy(t *testing.T) {
 }
 
 func TestPragmaListStartsWithBusyTimeout(t *testing.T) {
-	require.Equal(t, "busy_timeout", pragmaList[0].name, "busy_timeout must be applied before any pragma that can need a lock")
+	require.Equal(t, "busy_timeout", pragmaList[0].name)
+	for _, p := range pragmaList {
+		require.NotEqual(t, "auto_vacuum", p.name)
+	}
+}
+
+func TestWriterPragmasForStoreModeDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		newStore bool
+		wantAuto bool
+	}{
+		{name: "new store", newStore: true, wantAuto: true},
+		{name: "legacy existing store", newStore: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pragmas := writerPragmasForStore(tc.newStore)
+			auto, wal := -1, -1
+			for i, p := range pragmas {
+				if p.name == "auto_vacuum" {
+					auto = i
+				}
+				if p.name == "journal_mode" {
+					wal = i
+				}
+			}
+			if tc.wantAuto {
+				require.True(t, auto >= 0 && auto < wal, "new-store initialization precedes WAL")
+			} else {
+				require.Equal(t, -1, auto, "legacy conversion mode is selected only by explicit compact")
+			}
+		})
+	}
+}
+
+func TestWriterPragmaOrderAndConditionalModes(t *testing.T) {
+	// REVERT CHECK (requirement 1): removing new-file INCREMENTAL initialization
+	// or applying it to existing files breaks the active driver's persisted-mode assertions below.
+	for _, tc := range []struct {
+		name, seed string
+		want       int
+	}{
+		{name: "new", want: 2},
+		{name: "existing none", seed: "CREATE TABLE t(id INTEGER)", want: 0},
+		{name: "existing full", seed: "PRAGMA auto_vacuum=FULL; CREATE TABLE t(id INTEGER)", want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.db")
+			if tc.seed != "" {
+				seed, err := sql.Open("sqlite", path)
+				require.NoError(t, err)
+				for _, stmt := range strings.Split(tc.seed, ";") {
+					if strings.TrimSpace(stmt) != "" {
+						_, err = seed.Exec(stmt)
+						require.NoError(t, err)
+					}
+				}
+				require.NoError(t, seed.Close())
+			}
+			order := writerPragmas(path)
+			auto, wal := -1, -1
+			for i, p := range order {
+				if p.name == "auto_vacuum" {
+					auto = i
+				}
+				if p.name == "journal_mode" {
+					wal = i
+				}
+			}
+			if tc.want == 2 {
+				require.True(t, auto >= 0 && auto < wal, "new-file initialization must precede WAL")
+			} else {
+				require.Equal(t, -1, auto, "existing file mode is never modified")
+			}
+			db, err := OpenDB(path)
+			require.NoError(t, err)
+			require.NoError(t, db.Ping())
+			var mode int
+			require.NoError(t, db.QueryRow("PRAGMA auto_vacuum").Scan(&mode))
+			require.Equal(t, tc.want, mode)
+			require.NoError(t, db.Close())
+			reopened, err := OpenDB(path)
+			require.NoError(t, err)
+			defer reopened.Close()
+			require.NoError(t, reopened.Ping())
+			require.NoError(t, reopened.QueryRow("PRAGMA auto_vacuum").Scan(&mode))
+			require.Equal(t, tc.want, mode, "mode persists after close/reopen")
+		})
+	}
 }
 
 func TestIsBusyRecognisesBothDrivers(t *testing.T) {

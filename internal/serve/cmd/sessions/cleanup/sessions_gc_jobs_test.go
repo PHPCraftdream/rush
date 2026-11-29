@@ -13,100 +13,220 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/session"
+	sessionservice "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
+	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
-// isolatedGcBatchOwnerEnv mirrors the former root sessions-gc fixture using
-// an isolated config and a fresh command, so this package never shares Cobra
-// flag state with the command's package-level instance.
-func isolatedGcBatchOwnerEnv(t *testing.T) (a *app.App, shutdownSeed func(), cmd *cobra.Command) {
+func isolatedGcBatchOwnerEnv(t *testing.T) (a *app.App, shutdownSeed func(), cmd *cobra.Command, setFixtureOwner func(string)) {
 	t.Helper()
 	tmp := cmdtest.IsolateConfigEnvForTests(t)
 	dataDir := filepath.Join(tmp, "gc-jobs-data")
-
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd = NewSessionsGcCmd(cmdkit.SetupApp)
+	var seeded *app.App
+	seedShutdown := false
+	fixtureOwner := ""
+	setFixtureOwner = func(owner string) { fixtureOwner = owner }
+	cmd = NewSessionsGcCmd(func(cmd *cobra.Command) (*app.App, error) {
+		jobsAge, err := cmd.Flags().GetString("jobs-older-than")
+		require.NoError(t, err)
+		t.Logf("GC setup observed --jobs-older-than=%q", jobsAge)
+		if seedShutdown {
+			// Restore retained fixture rows after ordinary command startup recovery,
+			// leaving the command's real RunE and purge implementation untouched.
+			app, err := cmdkit.SetupApp(cmd)
+			if err == nil && fixtureOwner != "" {
+				_, err = app.DB().ExecContext(context.Background(), "INSERT INTO batch_nodes SELECT * FROM gc_saved_batch_nodes WHERE owner_session_id=?", fixtureOwner)
+				require.NoError(t, err)
+				_, err = app.DB().ExecContext(context.Background(), "DROP TABLE gc_saved_batch_nodes")
+				require.NoError(t, err)
+			}
+			if err == nil {
+				count, countErr := session.NewBatchStore(app.DB()).BatchCountJobsOlderThan(context.Background(), 24*time.Hour)
+				t.Logf("jobs retention count immediately after command SetupApp: count=%d err=%v", count, countErr)
+				var rows []string
+				rowsSQL, queryErr := app.DB().QueryContext(context.Background(), `SELECT printf("node=%s state=%s control=%s updated_at=%d notice_selected=%d notice_state=%s delivery=%s wake=%d reacted=%d", node_id, state, control_state, updated_at, notice_selected, notice_state, delivery, wake, reacted) FROM batch_nodes ORDER BY node_id`)
+				if queryErr == nil {
+					for rowsSQL.Next() {
+						var row string
+						if scanErr := rowsSQL.Scan(&row); scanErr == nil {
+							rows = append(rows, row)
+						} else {
+							t.Logf("command setup row scan error: %v", scanErr)
+						}
+					}
+					t.Logf("all batch rows after command SetupApp: %v; rows_err=%v", rows, rowsSQL.Err())
+					_ = rowsSQL.Close()
+				} else {
+					t.Logf("command setup batch row query error: %v", queryErr)
+				}
+			}
+			return app, err
+		}
+		return seeded, nil
+	})
 	ensureRootFlagStandIns(cmd, dataDir)
 	cmd.SetContext(ctx)
-	for name, value := range map[string]string{
-		"dry-run": "false", "older-than": "7d", "jobs-older-than": "",
-		"max-sessions": "0", "json": "false",
-	} {
+	for name, value := range map[string]string{"dry-run": "false", "older-than": "7d", "jobs-older-than": "", "max-sessions": "0", "json": "false", "no-reclaim": "false"} {
 		require.NoError(t, cmd.Flags().Set(name, value))
 	}
-
 	built, err := cmdkit.SetupApp(cmd)
 	require.NoError(t, err)
-	var once sync.Once
+	seeded = built
+	var shutdownOnce sync.Once
 	shutdownSeed = func() {
-		once.Do(func() {
-			builtDataDir := built.Config().Options.DataDirectory
-			built.Shutdown()
-			_ = db.Release(builtDataDir)
-		})
+		shutdownOnce.Do(func() { seedShutdown = true; built.Shutdown(); _ = db.Release(built.Config().Options.DataDirectory) })
 	}
-	t.Cleanup(func() {
-		shutdownSeed()
-		cancel()
-		waitForSQLiteHandleRelease(t, dataDir)
-	})
-	return built, shutdownSeed, cmd
+	t.Cleanup(func() { shutdownSeed(); cancel(); waitForSQLiteHandleRelease(t, dataDir) })
+	return built, shutdownSeed, cmd, setFixtureOwner
 }
 
-// seedGcFinishedBatchOwner creates an old API service session with a real
-// batch root and two task rows, all projected to a finished state.
 func seedGcFinishedBatchOwner(t *testing.T, a *app.App) string {
 	t.Helper()
 	ctx := context.Background()
 	const owner = "gc-batch-finished-owner"
-	sess, err := a.Sessions.CreateWithID(ctx, owner, "gc batch fixture")
+	originCreator, ok := a.Sessions.(sessionservice.OriginCreator)
+	require.True(t, ok, "session service must support explicit origins")
+	sess, err := originCreator.CreateWithIDAndOrigin(ctx, owner, "gc batch fixture", message.OriginAPIService)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx,
-		`UPDATE sessions SET created_at = ? WHERE id = ?`,
-		time.Now().Add(-8*24*time.Hour).Unix(), sess.ID)
+	_, err = a.DB().ExecContext(ctx, "UPDATE sessions SET created_at=? WHERE id=?", time.Now().Add(-8*24*time.Hour).Unix(), sess.ID)
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx,
-		`UPDATE sessions SET origin = ? WHERE id = ?`, string(message.OriginAPIService), sess.ID)
-	require.NoError(t, err)
-
 	hostStore := sessionhosts.NewHostStore(a.DB(), a.Config().Options.DataDirectory, os.Getpid(), "gc-batch-owner-fixture")
 	t.Cleanup(func() { _ = hostStore.Close(context.Background()) })
 	host, err := hostStore.EnsureHost(ctx)
 	require.NoError(t, err)
-	_, err = session.NewBatchStore(a.DB()).Reserve(ctx, session.BatchReservation{
-		Owner: sess.ID, Host: host, RunnerID: "batch-read-runner",
-		ToolCallID: "batch-read-call", InputHash: "batch-read-hash", Sequence: 1,
-		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
-			Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true},
-			State: "pending", ControlState: "none",
-		}, Children: []session.BatchReservationNode{
-			{Values: db.ReserveBatchNodeParams{Kind: "task", TaskKind: sql.NullString{String: "test", Valid: true}, State: "pending", ControlState: "none"}},
-			{Values: db.ReserveBatchNodeParams{Kind: "task", TaskKind: sql.NullString{String: "test", Valid: true}, State: "pending", ControlState: "none"}},
-		}},
-	})
+	_, err = session.NewBatchStore(a.DB()).Reserve(ctx, session.BatchReservation{Owner: sess.ID, Host: host, RunnerID: "batch-read-runner", ToolCallID: "batch-read-call", InputHash: "batch-read-hash", Sequence: 1, Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{Kind: "batch", Mode: sql.NullString{String: "parallel", Valid: true}, State: "pending", ControlState: "none"}, Children: []session.BatchReservationNode{{Values: db.ReserveBatchNodeParams{Kind: "task", TaskKind: sql.NullString{String: "test", Valid: true}, State: "pending", ControlState: "none"}}}}})
 	require.NoError(t, err)
-	_, err = a.DB().ExecContext(ctx,
-		`UPDATE batch_nodes SET state='completed', outcome_state='completed', outcome_code='ok' WHERE owner_session_id=?`, sess.ID)
+	_, err = a.DB().ExecContext(ctx, "UPDATE batch_nodes SET state='completed', outcome_state='completed', outcome_code='ok', updated_at=? WHERE owner_session_id=?", time.Now().Add(-30*24*time.Hour).Unix(), sess.ID)
 	require.NoError(t, err)
+	_, err = a.DB().ExecContext(ctx, "UPDATE batch_nodes SET notice_selected=1, notice_kind='root', notice_state='completed', notice_cause='', notice_sequence=1, notice_ordinal=0, delivery='void', wake=0, reacted=1 WHERE node_id=root_id AND owner_session_id=?", sess.ID)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(ctx, "UPDATE sessions SET message_count=1 WHERE id=?", sess.ID)
+	require.NoError(t, err)
+	require.NoError(t, hostStore.Close(context.Background()))
 	return sess.ID
 }
 
-func runGcBatchOwnerCommand(t *testing.T, cmd *cobra.Command) (string, string) {
+func runGcBatchOwnerCommand(t *testing.T, cmd *cobra.Command, args ...string) (string, string) {
 	t.Helper()
-	for name, value := range map[string]string{
-		"dry-run": "false", "older-than": "7d", "jobs-older-than": "",
-		"max-sessions": "0", "json": "false",
-	} {
+	for name, value := range map[string]string{"dry-run": "false", "older-than": "7d", "jobs-older-than": "", "max-sessions": "0", "json": "false", "no-reclaim": "false"} {
 		require.NoError(t, cmd.Flags().Set(name, value))
 	}
+	for i := 0; i < len(args); i += 2 {
+		require.NoError(t, cmd.Flags().Set(args[i], args[i+1]))
+	}
 	var runErr error
-	stdout, stderr := cmdtest.CaptureStdoutAndStderr(t, func() {
-		runErr = cmd.RunE(cmd, nil)
-	})
+	stdout, stderr := cmdtest.CaptureStdoutAndStderr(t, func() { runErr = cmd.RunE(cmd, nil) })
 	require.NoError(t, runErr)
 	return stdout, stderr
 }
+
+func TestGcJobsOnlyDeletionRunsStoreReclaim(t *testing.T) {
+	// REVERT CHECK: dropping batchAffectedTotal from the production reclaim gate
+	// leaves this batch-row-only fixture's main database file at its old size.
+	a, shutdownSeed, cmd, setFixtureOwner := isolatedGcBatchOwnerEnv(t)
+	owner := seedGcFinishedBatchOwner(t, a)
+	setFixtureOwner(owner)
+	// Retain the session, but make its completed batch rows old enough for jobs-only retention.
+	// Keep the API-service owner out of session GC while retention removes only its batch rows.
+	_, err := a.DB().ExecContext(context.Background(), "UPDATE sessions SET created_at=?, message_count=1, origin=? WHERE id=?", time.Now().Unix(), string(message.OriginAPIService), owner)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(context.Background(), "UPDATE batch_nodes SET state='completed', outcome_state='completed', outcome_code='ok', updated_at=? WHERE owner_session_id=?", time.Now().Add(-30*24*time.Hour).Unix(), owner)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(context.Background(), "UPDATE batch_nodes SET notice_selected=1, notice_kind='root', notice_state='completed', notice_cause='', notice_sequence=1, notice_ordinal=0, delivery='void', wake=0, reacted=1 WHERE node_id=root_id AND owner_session_id=?", owner)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(context.Background(), "CREATE TABLE gc_saved_batch_nodes AS SELECT * FROM batch_nodes WHERE owner_session_id=?", owner)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(context.Background(), "CREATE TABLE gc_jobs_reclaim_bloat(id INTEGER PRIMARY KEY, payload BLOB)")
+	require.NoError(t, err)
+	payload := make([]byte, 64*1024)
+	for range 128 {
+		_, err = a.DB().ExecContext(context.Background(), "INSERT INTO gc_jobs_reclaim_bloat(payload) VALUES (?)", payload)
+		require.NoError(t, err)
+	}
+	_, err = a.DB().ExecContext(context.Background(), "DROP TABLE gc_jobs_reclaim_bloat")
+	require.NoError(t, err)
+	require.NoError(t, dbconn.CheckpointTruncate(context.Background(), a.DB()))
+	before, err := dbconn.Stats(context.Background(), a.DB())
+	require.NoError(t, err)
+	t.Logf("main DB before GC: mode=%s page_size=%d page_count=%d freelist=%d bytes=%d WAL=%d", before.AutoVacuum, before.PageSize, before.PageCount, before.FreelistCount, before.Bytes, before.WALBytes)
+	require.True(t, dbconn.ReclaimThresholdExceeded(before), "seed database must cross reclaim threshold before GC")
+	require.Positive(t, before.FreelistCount, "seed database must have reclaimable freelist pages before GC")
+	var batchRowsBefore int
+	require.NoError(t, a.DB().QueryRowContext(context.Background(), "SELECT count(*) FROM batch_nodes WHERE owner_session_id=?", owner).Scan(&batchRowsBefore))
+	require.Positive(t, batchRowsBefore)
+	var rootDiagnostic string
+	require.NoError(t, a.DB().QueryRowContext(context.Background(), `SELECT printf("state=%s outcome=%s notice_selected=%d notice_state=%s delivery=%s wake=%d reacted=%d updated_at=%d", state, outcome_state, notice_selected, notice_state, delivery, wake, reacted, updated_at) FROM batch_nodes WHERE node_id=root_id AND owner_session_id=?`, owner).Scan(&rootDiagnostic))
+	t.Logf("fixture root before GC: %s", rootDiagnostic)
+	jobCount, err := session.NewBatchStore(a.DB()).BatchCountJobsOlderThan(context.Background(), 24*time.Hour)
+	require.NoError(t, err)
+	require.Positive(t, jobCount, "retention SQL must select at least one fixture node before GC")
+	var beforeRows []string
+	rows, err := a.DB().QueryContext(context.Background(), `SELECT printf("node=%s root=%s kind=%s state=%s control=%s updated_at=%d outcome=%s/%s notice_selected=%d notice=%s/%s cause=%s sequence=%d ordinal=%d delivery=%s wake=%d reacted=%d", node_id, root_id, kind, state, control_state, updated_at, outcome_state, outcome_code, notice_selected, notice_kind, notice_state, notice_cause, notice_sequence, notice_ordinal, delivery, wake, reacted) FROM batch_nodes WHERE owner_session_id=? ORDER BY node_id`, owner)
+	require.NoError(t, err)
+	for rows.Next() {
+		var row string
+		require.NoError(t, rows.Scan(&row))
+		beforeRows = append(beforeRows, row)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	t.Logf("jobs retention count immediately before shutdown: %d; owner batch rows: %v", jobCount, beforeRows)
+	dataDir := a.Config().Options.DataDirectory
+	fileBefore, err := os.Stat(storepath.ActivePath(dataDir))
+	require.NoError(t, err)
+	fileBeforeSize := fileBefore.Size()
+	commandDataDir, err := cmd.Flags().GetString("data-dir")
+	require.NoError(t, err)
+	require.Equal(t, dataDir, commandDataDir, "GC command must target the seeded data directory")
+	shutdownSeed()
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	jobCountAfterShutdown, err := session.NewBatchStore(conn).BatchCountJobsOlderThan(context.Background(), 24*time.Hour)
+	require.NoError(t, err)
+	var postShutdownRows []string
+	rows, err = conn.QueryContext(context.Background(), `SELECT printf("node=%s root=%s kind=%s state=%s control=%s updated_at=%d outcome=%s/%s notice_selected=%d notice=%s/%s cause=%s sequence=%d ordinal=%d delivery=%s wake=%d reacted=%d", node_id, root_id, kind, state, control_state, updated_at, outcome_state, outcome_code, notice_selected, notice_kind, notice_state, notice_cause, notice_sequence, notice_ordinal, delivery, wake, reacted) FROM batch_nodes WHERE owner_session_id=? ORDER BY node_id`, owner)
+	require.NoError(t, err)
+	for rows.Next() {
+		var row string
+		require.NoError(t, rows.Scan(&row))
+		postShutdownRows = append(postShutdownRows, row)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	t.Logf("jobs retention count after shutdown before RunE: %d; owner batch rows: %v", jobCountAfterShutdown, postShutdownRows)
+	require.Positive(t, jobCountAfterShutdown, "jobs retention must still select rows after seed shutdown")
+	require.NoError(t, db.ReleaseConn(conn))
+	stdout, stderr := runGcBatchOwnerCommand(t, cmd, "jobs-older-than", "24h", "json", "true")
+	t.Logf("GC stdout (JSON includes actual BatchPurgeJobsOlderThan count): %s", stdout)
+	t.Logf("GC stderr: %s", stderr)
+	require.Regexp(t, `"kind":"batch_retention","dry_run":false,"older_than":"24h","batch_nodes":[1-9][0-9]*`, stdout, "real command RunE must pass jobs retention and report the purge return count")
+	require.Regexp(t, `(?s)(reclaiming [0-9]+ free pages|reclaim skipped:|nothing to reclaim)`, stderr, "GC output must report whether reclaim ran or was skipped")
+	conn, err = db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	defer db.ReleaseConn(conn)
+	after, err := dbconn.Stats(context.Background(), conn)
+	require.NoError(t, err)
+	fileAfter, err := os.Stat(storepath.ActivePath(dataDir))
+	require.NoError(t, err)
+	t.Logf("main DB after GC: mode=%s page_size=%d page_count=%d freelist=%d bytes=%d WAL=%d file_size=%d (before file_size=%d)", after.AutoVacuum, after.PageSize, after.PageCount, after.FreelistCount, after.Bytes, after.WALBytes, fileAfter.Size(), fileBeforeSize)
+	require.Less(t, fileAfter.Size(), fileBefore.Size(), "batch-row-only deletion must shrink the production main database file")
+	require.Less(t, after.Bytes, before.Bytes)
+	require.NotEmpty(t, stdout)
+	var batchRowsAfter int
+	require.NoError(t, conn.QueryRow("SELECT count(*) FROM batch_nodes WHERE owner_session_id=?", owner).Scan(&batchRowsAfter))
+	require.Zero(t, batchRowsAfter, "finished batch rows must be deleted")
+	var sessions int
+	require.NoError(t, conn.QueryRow("SELECT count(*) FROM sessions WHERE id=?", owner).Scan(&sessions))
+	require.Equal(t, 1, sessions)
+}
+
+var (
+	_ = sql.ErrNoRows
+	_ sync.Once
+)

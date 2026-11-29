@@ -117,20 +117,12 @@ func GcBatchRetention(ctx context.Context, a *app.App, dryRun bool, age time.Dur
 // CompactBatchLiveSessions lists the sessions whose batch facts show live or
 // unknown work (or debt), as "id (reason)" offender strings.
 func CompactBatchLiveSessions(ctx context.Context, a *app.App, dataDir string) ([]string, error) {
-	sessions, err := a.Sessions.ListAll(ctx)
+	offenders, err := sesskit.ReclaimBatchLiveSessions(ctx, a, dataDir)
 	if err != nil {
-		return nil, fmt.Errorf("batch gate: list sessions: %w", err)
+		return nil, err
 	}
-	ids := make([]string, len(sessions))
-	for i, s := range sessions {
-		ids[i] = s.ID
-	}
-	facts := batchRuntimeFacts(ctx, a, dataDir, ids)
-	var offenders []string
-	for _, s := range sessions {
-		if reason := batchSessionGuardReason(facts[s.ID]); reason != "" {
-			offenders = append(offenders, fmt.Sprintf("%s (%s)", cliout.Short(coresession.HashID(s.ID)), reason))
-		}
+	for i := range offenders {
+		offenders[i] = fmt.Sprintf("%s (live or unknown batch work)", cliout.Short(coresession.HashID(offenders[i])))
 	}
 	return offenders, nil
 }

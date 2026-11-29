@@ -48,6 +48,7 @@ type auditDBHealth struct {
 	PageCount     int64   `json:"page_count"`
 	FreelistPages int64   `json:"freelist_pages"`
 	FreePercent   float64 `json:"free_percent"`
+	AutoVacuum    string  `json:"auto_vacuum"`
 	WALBytes      int64   `json:"wal_bytes,omitempty"`
 	SHMBytes      int64   `json:"shm_bytes,omitempty"`
 }
@@ -245,6 +246,14 @@ func auditCollectHealth(ctx context.Context, db *sql.DB, dbPath string) (auditDB
 		}
 	}
 
+	var autoVacuum int
+	if err := db.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
+		return health, fmt.Errorf("PRAGMA auto_vacuum: %w", err)
+	}
+	if autoVacuum < 0 || autoVacuum >= 3 {
+		return health, fmt.Errorf("unexpected PRAGMA auto_vacuum value %d", autoVacuum)
+	}
+	health.AutoVacuum = [...]string{"NONE", "FULL", "INCREMENTAL"}[autoVacuum]
 	if health.PageCount > 0 {
 		health.FreePercent = float64(health.FreelistPages) / float64(health.PageCount) * 100
 	}

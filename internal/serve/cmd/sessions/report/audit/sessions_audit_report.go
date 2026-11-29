@@ -144,6 +144,7 @@ func auditPrintHealth(w io.Writer, health auditDBHealth) {
 		fmt.Fprintf(tw, "  pages\t%d x %d B\n", health.PageCount, health.PageSize)
 	}
 	fmt.Fprintf(tw, "  freelist\t%d pages (%.1f%% of the file is free space)\n", health.FreelistPages, health.FreePercent)
+	fmt.Fprintf(tw, "  auto_vacuum\t%s\n", health.AutoVacuum)
 	if health.WALBytes > 0 {
 		fmt.Fprintf(tw, "  wal\t%s\n", auditFormatBytes(health.WALBytes))
 	}
