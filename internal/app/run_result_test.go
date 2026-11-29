@@ -9,11 +9,21 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBuildRunResult_StoppedTypedCause(t *testing.T) {
+	stop := stopctl.Stop{End: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC), Reason: "maintenance", Scope: "global"}
+	r := buildRunResult("s", "partial answer", "", "error", &stopctl.ErrStopped{Stop: stop}, false, nil, 0, 0, time.Second, "", "", 0, "", "", nil, "")
+	require.Equal(t, "stopped", r.ExitReason)
+	require.Contains(t, r.Error, "rush is stopped until")
+	require.Contains(t, r.Error, "maintenance")
+	require.Equal(t, "partial answer", r.FinalText)
+}
 
 func TestBuildRunResult_HappyPath(t *testing.T) {
 	r := buildRunResult(

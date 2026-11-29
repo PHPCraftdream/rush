@@ -15,6 +15,7 @@ import (
 )
 
 type SessionAgentOptions struct {
+	StopToolGrace        time.Duration
 	SmartModel           Model
 	FastModel            Model
 	SystemPromptPrefix   string
@@ -132,9 +133,16 @@ type SessionAgentOptions struct {
 	RestrictedRuns permission.RestrictedRunAuthorizer
 }
 
-// Effective timeout and duration resolution: these helpers fold the agent's
-// configured overrides (SessionAgentOptions fields, SetTimeoutOptions) onto
-// the package-level defaults, one resolved value per Run()/runTurn() call.
+const stopToolGraceDefault = 5 * time.Second
+
+func (a *sessionAgent) effectiveStopToolGrace() time.Duration {
+	if a.stopToolGrace > 0 {
+		return a.stopToolGrace
+	}
+	return stopToolGraceDefault
+}
+
+// Effective timeout and duration resolution folds configured overrides onto defaults.
 // SetTimeoutOptions configures the stream watchdog deadline extension.
 // Fork patch: batch 8.
 func (a *sessionAgent) SetTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {

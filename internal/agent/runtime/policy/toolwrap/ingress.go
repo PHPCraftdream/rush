@@ -238,6 +238,11 @@ func (t *BatchIngressTool) holdPinned(id string) (string, func(), error) {
 }
 
 func (t *BatchIngressTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	if checker := StopCheckerFrom(ctx); checker != nil {
+		if stopped, ok := checker.Check(); ok {
+			return fantasy.ToolResponse{}, &ErrStopped{Stop: stopped}
+		}
+	}
 	// Install the payload's captured ceiling before ANY side effect (including
 	// pinning/attaching a batch root). The invocation-time cap and payload cap
 	// are both enforced; neither can replace the other.

@@ -26,14 +26,13 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// prepareStep, onStepFinish and stopConditions are runTurn's remaining
-// step-lifecycle callbacks, moved onto turnStream mechanically (task
-// #933/#937): identifiers renamed to ts.* fields, no behavioral change.
-// onStepFinish is still the single ~230-line body it always was — splitting
-// it into named phases is task #940's job, kept separate so this move's
-// oracle stays a plain "identical modulo rename" comparison.
+// prepareStep and related callbacks implement turn step lifecycle.
 func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
-	// PrepareStep runs before the first token of the step and can
+	if checker := toolwrap.StopCheckerFrom(callContext); checker != nil {
+		if stopped, ok := checker.Check(); ok {
+			return callContext, prepared, &toolwrap.ErrStopped{Stop: stopped}
+		}
+	}
 	// take non-trivial time (sliding-window trim, background
 	// summarise kickoff, cache-control wiring). Bump first so a
 	// slow prepare doesn't trip the watchdog before the stream
@@ -63,6 +62,9 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 		pinnedStepTools = toolwrap.FilterRoleContractTools(callContext, pinnedStepTools)
 	}
 	prepared.Tools = toolwrap.WithProviderOptionsOnLast(pinnedStepTools, ts.a.getCacheControlOptions())
+	if checker := toolwrap.StopCheckerFrom(callContext); checker != nil {
+		prepared.Tools = toolwrap.WithStopGate(prepared.Tools, checker, ts.a.effectiveStopToolGrace())
+	}
 
 	// stepSplices collects every message THIS step's boundary inserts mid-
 	// turn (mailbox injects, cross-process injects, phase-4 notice pulls) --
@@ -179,15 +181,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 
 	prepared.Messages = ts.a.workaroundProviderMediaLimitations(prepared.Messages, ts.smartModel)
 
-	// In-turn progress guard (§2.2 of the in-turn plan). This runs AFTER both
-	// coverage resets above — the snapshot must reflect the coverage the
-	// model will actually see in this step's prompt — and AFTER
-	// toolwrap.WithProviderOptionsOnLast, whose per-step cache-control wrapper the
-	// guard wrapper sits around (it delegates ProviderOptions, so the marker
-	// still reaches the provider). The snapshot is taken BEFORE the assistant
-	// message is created so the refusal decision belongs to the step it was
-	// computed for, never to the next one. The pinned slice itself is only
-	// read, never mutated (R3-1); the wrapper slice is per-step.
+	// Progress guard runs after prompt coverage resets and before assistant creation.
 	ts.armProgressGuard(callContext, pinnedStepTools, &prepared.Tools)
 
 	lastSystemRoleInx := 0
@@ -264,19 +258,6 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 // ~230-line body. Each phase is verified by a targeted revert-check (break
 // the invariant, confirm the specific existing test fails with the specific
 // expected symptom, restore) rather than a diff — a behavioral split has no
-// diff oracle. The phase order below IS the invariant in four places:
-// stopStepTicker must run before recordStepFinish touches currentAssistant
-// (else the checkpoint ticker races the final write); recordStepHistory
-// must run before recordStepFinish reads loopDetected (fantasy calls
-// OnStepFinish before StopWhen for the same step, so a stale flag here
-// never gets fixed by a later step) — and, for the same reason, before it
-// reads the in-turn progress guard's stopped flag, which recordStepHistory
-// sets for this very step; and enforceRunawayCaps
-// must call activeRequests' cancelFn(), not just return an error, because
-// returning an error from OnStepFinish alone does not break fantasy's loop
-// (BUG-4, pinned by TestActiveRequests_HoldsLiveCancelDuringTurn).
-// persistStepFinish runs before both abort checks: the step that crossed a
-// cap is still a recorded reaction.
 func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 	ts.bumpActivity()
 	ts.stall.MarkProgress()

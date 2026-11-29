@@ -17,7 +17,6 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
@@ -84,52 +84,6 @@ func parseReviewVerdict(text string) string {
 	}
 }
 
-// reviewerToolCalls counts the tool calls the REVIEW turn made itself: the
-// ToolCall parts of assistant rows that come after the LAST user row
-// carrying reviewerPassMarker (the review prompt). Whatever the
-// orchestrator's earlier turns called is deliberately excluded — a pass has
-// to be earned by this turn's own reads, and the transcript is the only
-// witness that can say it happened (§1.1, §5).
-//
-// msgs are read in list order: message.Service.List is a deterministic
-// oldest-first total order ((created_at ASC, rowid ASC) in
-// internal/db/sql/messages.sql). A copy is sorted by CreatedAt anyway, so a
-// caller handing over rows from any other source still gets the
-// chronologically LAST marker row, with the caller's own order breaking
-// ties (SliceStable) instead of a second, arbitrary reordering.
-func reviewerToolCalls(msgs []message.Message) int {
-	ordered := make([]message.Message, len(msgs))
-	copy(ordered, msgs)
-	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].CreatedAt < ordered[j].CreatedAt })
-
-	markerAt := -1
-	for i := range ordered {
-		if ordered[i].Role != message.User {
-			continue
-		}
-		if strings.Contains(messageText(ordered[i]), reviewerPassMarker) {
-			markerAt = i
-		}
-	}
-	if markerAt < 0 {
-		// No review turn in this transcript: nothing the reviewer itself
-		// did, which is exactly the "unverified" answer.
-		return 0
-	}
-	calls := 0
-	for i := markerAt + 1; i < len(ordered); i++ {
-		if ordered[i].Role != message.Assistant {
-			continue
-		}
-		for _, p := range ordered[i].Parts {
-			if _, ok := p.(message.ToolCall); ok {
-				calls++
-			}
-		}
-	}
-	return calls
-}
-
 func reviewerTurnPrompt(env RunEnv, ctx context.Context, sessionID string, basis *reviewBasis) string {
 	if basis == nil {
 		return reviewerPassPrompt
@@ -175,6 +129,12 @@ func runFreshReviewerTurn(env RunEnv, ctx context.Context, parentID string, basi
 		result.ReviewerSessionID = childID
 	}
 	if resultErr != nil {
+		var stoppedErr *toolwrap.ErrStopped
+		if errors.As(resultErr, &stoppedErr) {
+			result.ExitReason = "stopped"
+			result.Error = stoppedErr.Error()
+			return result, resultErr
+		}
 		if errors.Is(resultErr, ErrRunQueued) || errors.Is(resultErr, agent.ErrSessionBusy) || turnRefusedByOwner(resultErr) {
 			return result, resultErr
 		}
