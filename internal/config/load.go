@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
@@ -145,6 +147,9 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 	}
 	dataDirResolved, dataDirSource := resolveDataDirectory(workingDir, dataDir, configuredDataDir)
 	setDefaults(cfg, workingDir, dataDirResolved)
+	if err := validateAutoPurgeOptions(cfg.Options); err != nil {
+		return nil, err
+	}
 	sharedDataDir := dataDirIsSharedOfLinkedWorktree(workingDir, dataDirResolved, dataDirSource)
 	datadir.SetWorkspaceHome(!sharedDataDir)
 
@@ -437,11 +442,44 @@ func configureProviders(ctx context.Context, cfg *Config, baseEnv env.Env, resol
 	return provresolve.ConfigureProvidersWithScope(ctx, cfg, baseEnv, resolver, knownProviders, dropField, cliModels, nil)
 }
 
+func validateAutoPurgeOptions(options *Options) error {
+	if options == nil {
+		return nil
+	}
+	value := strings.TrimSpace(options.AutoPurgeMaxAge)
+	if value == "" {
+		return nil
+	}
+	age, err := parseAutoPurgeDuration(value)
+	if err != nil || age < 24*time.Hour {
+		return fmt.Errorf("options.auto_purge_max_age: invalid duration %q; must be a valid duration of at least 1d (for example 30d)", value)
+	}
+	return nil
+}
+
+func ParseAutoPurgeDuration(value string) (time.Duration, error) {
+	return parseAutoPurgeDuration(value)
+}
+
+func parseAutoPurgeDuration(value string) (time.Duration, error) {
+	if strings.HasSuffix(value, "d") {
+		days, err := strconv.ParseFloat(strings.TrimSuffix(value, "d"), 64)
+		if err != nil || days <= 0 {
+			return 0, fmt.Errorf("invalid day duration")
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	return time.ParseDuration(value)
+}
+
 // Default-value application: setDefaults fills in every option, path, and
 // model-map field that the merged config files left unset.
 func setDefaults(c *Config, workingDir, dataDir string) {
 	if c.Options == nil {
 		c.Options = &Options{}
+	}
+	if c.Options.AutoPurgeMaxAge == "" {
+		c.Options.AutoPurgeMaxAge = "30d"
 	}
 	if c.Options.TUI == nil {
 		c.Options.TUI = &TUIOptions{}

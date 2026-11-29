@@ -427,6 +427,10 @@ sessions delete|delete <id>
 sessions diff|--json||bool|false
 sessions diff|--stat||bool|false
 sessions diff|diff <session-id>
+sessions expire|--age||string|30d
+sessions expire|--dry-run||bool|false
+sessions expire|--yes||bool|false
+sessions expire|expire
 sessions fork|--at||int|0
 sessions fork|--child||bool|false
 sessions fork|--session||string|

@@ -17,6 +17,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAutoPurgeMaxAgeValidation(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		valid bool
+	}{{"30d", true}, {"1d", true}, {"24h", true}, {"23h", false}, {"nonsense", false}, {"0d", false}} {
+		err := validateAutoPurgeOptions(&Options{AutoPurgeMaxAge: tc.value})
+		if tc.valid && err != nil {
+			t.Errorf("%q: %v", tc.value, err)
+		}
+		if !tc.valid && err == nil {
+			t.Errorf("%q unexpectedly accepted", tc.value)
+		}
+	}
+}
+
 func TestConfig_LoadFromBytes(t *testing.T) {
 	data1 := []byte(`{"providers": {"openai": {"api_key": "key1", "base_url": "https://api.openai.com/v1"}}}`)
 	data2 := []byte(`{"providers": {"openai": {"api_key": "key2", "base_url": "https://api.openai.com/v2"}}}`)
