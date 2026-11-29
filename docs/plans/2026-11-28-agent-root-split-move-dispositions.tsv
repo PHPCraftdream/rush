@@ -1,0 +1,4 @@
+source	declared_source_LF_lines	declarations	proposed_disposition
+batch_question_rebuild.go	28	4	vacated by Slice 1 after component body moves and coordinator receiver wrapper relocates
+arbiter_component.go	214	64	vacated by Slice 2 after arbiter field/callers migrate to existing drainctl.Arbiter and readTurnFacts adapter moves to existing drain_component.go
+prompts.go	167	12	vacated by Slice 3 after free factories/embed vars/assets move to existing prompt package; receiver methods and MCP helper relocate/remain root
