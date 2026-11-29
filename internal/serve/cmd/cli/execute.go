@@ -88,7 +88,6 @@ func commandErrorHandler(w io.Writer, styles fang.Styles, err error) {
 		return
 	}
 	fang.DefaultErrorHandler(w, styles, err)
-	return
 }
 
 func Execute() {

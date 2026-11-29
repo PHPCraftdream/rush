@@ -203,7 +203,7 @@ func TestRunCmdRunERefusesBeforeRunSetup(t *testing.T) {
 		Usage      map[string]any `json:"usage"`
 		DurationMS int64          `json:"duration_ms"`
 	}
-	require.NoError(t, json.Unmarshal([]byte(stdout.String()), &envelope))
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &envelope))
 	require.Equal(t, "stopped", envelope.ExitReason)
 	require.Equal(t, wantMessage, envelope.Error)
 	require.Empty(t, envelope.SessionID)
