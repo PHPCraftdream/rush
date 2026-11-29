@@ -13,9 +13,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,14 +27,18 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/fang/v2"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/audit"
 	"github.com/PHPCraftdream/rush/internal/kit/diag/log"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	journal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -153,6 +159,142 @@ func TestJournalExecuteEndToEnd(t *testing.T) {
 
 // Lock/unlock journal and password-consistency tests exercise the true CLI
 // root tree after the command moved to admin/settings.
+
+func TestLockRunMalformedWorkspaceConfigDoesNotBlockChild(t *testing.T) {
+	global, workspace, _ := isolateLockEnv(t)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "rush.json"), []byte("{malformed"), 0o600))
+	t.Setenv(executeHelperEnv, "1")
+	t.Setenv(executeHelperEnv+"_ARGS", "[]")
+	root := NewRootCmd()
+	root.SetArgs([]string{"--cwd", workspace, "lock", "run", fmt.Sprintf("malformed-config-test-%d", os.Getpid()), "--wait", "1s", "--", "git", "--version"})
+	var executeErr error
+	stdout, stderr := cmdtest.CaptureStdoutAndStderr(t, func() {
+		executeErr = root.ExecuteContext(t.Context())
+	})
+	require.NoError(t, executeErr, "global data: %s stdout=%q stderr=%q", global, stdout, stderr)
+	require.Contains(t, stdout, "git version", stderr)
+}
+
+func TestLinkedWorktreeStopRefusesRunAndLockRun(t *testing.T) {
+	restoreRedirection := datadir.SetDataDirRedirectionOverride(1)
+	t.Cleanup(restoreRedirection)
+	restoreExecutable := datadir.SetOSExecutablePathForTest("C:/Program Files/Rush/rush.exe")
+	t.Cleanup(restoreExecutable)
+	base := t.TempDir()
+	main := filepath.Join(base, "main")
+	linked := filepath.Join(base, "linked")
+	global, globalConfig, globalDir := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", globalDir)
+
+	require.NoError(t, os.MkdirAll(main, 0o755))
+	gitRun := func(dir string, args ...string) {
+		t.Helper()
+		cmd := platform.Command(context.Background(), "git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "git %v failed: %s", args, out)
+	}
+	gitRun(main, "init", "-q")
+	gitRun(main, "config", "user.email", "test@example.com")
+	gitRun(main, "config", "user.name", "test")
+	require.NoError(t, os.WriteFile(filepath.Join(main, "README.md"), []byte("test\n"), 0o644))
+	gitRun(main, "add", ".")
+	gitRun(main, "commit", "-q", "-m", "init")
+	gitRun(main, "worktree", "add", "-q", linked, "-b", "feature")
+
+	mainDataDir := filepath.Join(main, ".rush")
+	marker := filepath.Join(mainDataDir, "global-marker")
+	require.NoError(t, os.MkdirAll(mainDataDir, 0o700))
+	require.NoError(t, os.WriteFile(marker, []byte("shared data directory\n"), 0o600))
+
+	old, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(linked))
+	t.Cleanup(func() { _ = os.Chdir(old) })
+	execute := func(args ...string) error {
+		t.Helper()
+		require.NoError(t, os.Chdir(linked))
+		root := NewRootCmd()
+		root.SetArgs(args)
+		return root.ExecuteContext(t.Context())
+	}
+	require.NoError(t, execute("stop", "--local", "--reason", "linked integration stop", "1h"))
+	require.FileExists(t, marker)
+	require.FileExists(t, filepath.Join(mainDataDir, stopctl.FileName))
+	require.NoFileExists(t, filepath.Join(linked, ".rush"))
+
+	var runErr, lockErr error
+	_, _ = cmdtest.CaptureStdoutAndStderr(t, func() { runErr = execute("run", "--role", "fast") })
+	lockStdout, _ := cmdtest.CaptureStdoutAndStderr(t, func() {
+		lockErr = execute("lock", "run", "linked-worktree-stop", "--", "git", "--version")
+	})
+	var runRefusal, lockRefusal run.StopError
+	require.ErrorAs(t, runErr, &runRefusal)
+	require.ErrorAs(t, lockErr, &lockRefusal)
+	require.Equal(t, 75, runRefusal.ExitCode())
+	require.Equal(t, 75, lockRefusal.ExitCode())
+	require.Equal(t, runRefusal.Error(), lockRefusal.Error())
+	require.Contains(t, runRefusal.Error(), ": linked integration stop")
+	require.NotContains(t, lockStdout, "git version")
+	require.FileExists(t, marker)
+}
+
+func TestLockRunUsesConfiguredWorkspaceDataDirectory(t *testing.T) {
+	global, workspace, _ := isolateLockEnv(t)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	configured := filepath.Join(workspace, "custom-state")
+	configBytes := []byte(`{"options":{"data_directory":"custom-state"}}`)
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "rush.json"), configBytes, 0o600))
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(configured, stopctl.Stop{End: end, CreatedAt: time.Now().UTC().Truncate(time.Second), Reason: "configured stop", Scope: "local"}))
+	root := NewRootCmd()
+	root.SetArgs([]string{"--cwd", workspace, "lock", "run", "configured-dir-test", "--", "git", "--version"})
+	got := root.ExecuteContext(t.Context())
+	var refusal run.StopError
+	require.ErrorAs(t, got, &refusal, "global=%s", global)
+	require.Equal(t, 75, refusal.ExitCode())
+}
+
+func TestCommandErrorHandlerReportsChildExit75(t *testing.T) {
+	var handled bytes.Buffer
+	commandErrorHandler(&handled, fang.Styles{}, lockExitError{code: 75})
+	require.Contains(t, handled.String(), "command exited with status 75")
+}
+
+func TestLockRunStopRefusalIsHandledOnce(t *testing.T) {
+	workspace := t.TempDir()
+	global := t.TempDir()
+	globalConfig := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	old, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workspace))
+	t.Cleanup(func() { _ = os.Chdir(old) })
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(filepath.Join(workspace, ".rush"), stopctl.Stop{
+		End: end, Reason: "maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+	}))
+	want := "rush is stopped until " + end.Local().Format(time.RFC3339) + ": maintenance\n"
+	cmd := NewRootCmd()
+	cmd.SetArgs([]string{"lock", "run", "test", "--", "should-not-run"})
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	err = cmd.Execute()
+	var refusal run.StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Empty(t, stdout.String())
+	var handled bytes.Buffer
+	commandErrorHandler(&handled, fang.Styles{}, err)
+	require.Equal(t, want, handled.String())
+	require.False(t, errors.Is(err, os.ErrNotExist))
+}
 
 func journalTestEnv(t *testing.T) string {
 	t.Helper()

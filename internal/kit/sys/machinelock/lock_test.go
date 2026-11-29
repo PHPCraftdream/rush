@@ -127,6 +127,27 @@ func TestFIFOConcurrentAcquire(t *testing.T) {
 	require.Equal(t, []string{"second", "third"}, order)
 }
 
+func TestRunWithOptionsAfterAcquireErrorReleasesLock(t *testing.T) {
+	isolateLockEnv(t)
+	name := "after-acquire-error-" + uniqueSuffix(t)
+	hookErr := fmt.Errorf("stop requested")
+	called := false
+	code, err := RunWithOptions(context.Background(), name, Record{Command: "must not run"}, Options{
+		Wait: time.Second,
+		AfterAcquire: func() error {
+			called = true
+			return hookErr
+		},
+	}, testSleepCommand(""), os.Stdout, os.Stderr)
+	require.True(t, called)
+	require.Equal(t, 1, code)
+	require.ErrorIs(t, err, hookErr)
+
+	h, err := Acquire(context.Background(), name, Record{Command: "next holder"}, time.Second)
+	require.NoError(t, err, "hook error must release the acquired lock")
+	require.NoError(t, h.Release())
+}
+
 func TestRunExitCode(t *testing.T) {
 	isolateLockEnv(t)
 	var argv []string
