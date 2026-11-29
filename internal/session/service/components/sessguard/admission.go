@@ -14,6 +14,8 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/finterm"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/google/uuid"
 )
 
@@ -56,6 +58,14 @@ func (a *BatchFinalizationAdmission) AncestryHash() string {
 }
 
 func AdmitBatchCommitOwners(writer, reader *sql.DB, ctx context.Context, id BatchCommitIdentity, transition jobbatch.Transition, owners []string) (func() error, *BatchFinalizationAdmission, error) {
+	return AdmitBatchCommitOwnersWithBegin(writer, reader, ctx, id, transition, owners, nil)
+}
+
+func AdmitBatchCommitOwnersWithBegin(writer, reader *sql.DB, ctx context.Context, id BatchCommitIdentity, transition jobbatch.Transition, owners []string, begin func(context.Context, *sql.DB) (*sql.Tx, error)) (func() error, *BatchFinalizationAdmission, error) {
+	return AdmitBatchCommitOwnersWithBeginAndPolicy(writer, reader, ctx, id, transition, owners, begin, migrater.SQLiteBusyRetryPolicy{})
+}
+
+func AdmitBatchCommitOwnersWithBeginAndPolicy(writer, reader *sql.DB, ctx context.Context, id BatchCommitIdentity, transition jobbatch.Transition, owners []string, begin func(context.Context, *sql.DB) (*sql.Tx, error), policy migrater.SQLiteBusyRetryPolicy) (func() error, *BatchFinalizationAdmission, error) {
 	if len(owners) == 0 {
 		return nil, nil, nil
 	}
@@ -104,7 +114,7 @@ func AdmitBatchCommitOwners(writer, reader *sql.DB, ctx context.Context, id Batc
 	tickets := make([]batchFinalizationTicket, 0, len(owners))
 	defer func() {
 		if value := recover(); value != nil {
-			if release := finalizationTicketRelease(ctx, boundDB, tickets); release != nil {
+			if release := finalizationTicketRelease(ctx, boundDB, tickets, begin, policy); release != nil {
 				_ = release()
 			}
 			panic(value)
@@ -115,26 +125,26 @@ func AdmitBatchCommitOwners(writer, reader *sql.DB, ctx context.Context, id Batc
 		if authority == nil && id.AuthorityFor != nil {
 			authority = id.AuthorityFor(owner)
 			if authority != nil && (authority.DB != boundDB || authority.ServiceIdentity() != id.FinalizationService() || !authority.Identity.Valid()) {
-				return finalizationTicketRelease(ctx, boundDB, tickets), nil, errors.New("batch commit admission: conflicting authority binding")
+				return finalizationTicketRelease(ctx, boundDB, tickets, begin, policy), nil, errors.New("batch commit admission: conflicting authority binding")
 			}
 		}
 		if authority == nil {
 			exists, err := NewGuard(boundDB, reader).HasFinalizationScope(ctx, owner)
 			if err != nil {
-				return finalizationTicketRelease(ctx, boundDB, tickets), nil, fmt.Errorf("batch commit admission: inspect owner %q: %w", owner, err)
+				return finalizationTicketRelease(ctx, boundDB, tickets, begin, policy), nil, fmt.Errorf("batch commit admission: inspect owner %q: %w", owner, err)
 			}
 			if exists {
-				return finalizationTicketRelease(ctx, boundDB, tickets), nil, fmt.Errorf("batch commit admission: explicit authority required for owner %q", owner)
+				return finalizationTicketRelease(ctx, boundDB, tickets, begin, policy), nil, fmt.Errorf("batch commit admission: explicit authority required for owner %q", owner)
 			}
 			continue
 		}
 		if err := authority.Revalidate(ctx); err != nil {
-			return finalizationTicketRelease(ctx, boundDB, tickets), nil, fmt.Errorf("batch commit admission: authority for owner %q: %w", owner, err)
+			return finalizationTicketRelease(ctx, boundDB, tickets, begin, policy), nil, fmt.Errorf("batch commit admission: authority for owner %q: %w", owner, err)
 		}
 		ticket := uuid.NewString()
 		store := finterm.NewAgentFinalizationStore(boundDB)
-		if _, err := store.Admit(ctx, authority.Identity, ticket); err != nil {
-			return finalizationTicketRelease(ctx, boundDB, tickets), nil, fmt.Errorf("batch commit admission: admit owner %q: %w", owner, err)
+		if _, err := store.AdmitWithBeginAndPolicy(ctx, authority.Identity, ticket, begin, policy); err != nil {
+			return finalizationTicketRelease(ctx, boundDB, tickets, begin, policy), nil, fmt.Errorf("batch commit admission: admit owner %q: %w", owner, err)
 		}
 		tickets = append(tickets, batchFinalizationTicket{identity: authority.Identity, ticket: ticket})
 	}
@@ -143,21 +153,21 @@ func AdmitBatchCommitOwners(writer, reader *sql.DB, ctx context.Context, id Batc
 		var err error
 		callbackRelease, err = id.AdmitOwners(ctx, transition, owners)
 		if err != nil {
-			callbackReleases := combineTicketReleases(callbackRelease, finalizationTicketRelease(ctx, boundDB, tickets))
+			callbackReleases := combineTicketReleases(callbackRelease, finalizationTicketRelease(ctx, boundDB, tickets, begin, policy))
 			if callbackRelease == nil {
 				return callbackReleases, nil, errors.Join(err, errors.New("batch commit admission: callback error without release"))
 			}
 			return callbackReleases, nil, err
 		}
 		if callbackRelease == nil {
-			return finalizationTicketRelease(ctx, boundDB, tickets), nil, errors.New("batch commit admission: missing release")
+			return finalizationTicketRelease(ctx, boundDB, tickets, begin, policy), nil, errors.New("batch commit admission: missing release")
 		}
 	}
 	admission := &BatchFinalizationAdmission{ancestry: ancestry, tickets: slices.Clone(tickets)}
-	return combineTicketReleases(callbackRelease, finalizationTicketRelease(ctx, boundDB, tickets)), admission, nil
+	return combineTicketReleases(callbackRelease, finalizationTicketRelease(ctx, boundDB, tickets, begin, policy)), admission, nil
 }
 
-func finalizationTicketRelease(ctx context.Context, writer *sql.DB, tickets []batchFinalizationTicket) func() error {
+func finalizationTicketRelease(ctx context.Context, writer *sql.DB, tickets []batchFinalizationTicket, begin func(context.Context, *sql.DB) (*sql.Tx, error), policy migrater.SQLiteBusyRetryPolicy) func() error {
 	if len(tickets) == 0 {
 		return nil
 	}
@@ -165,10 +175,10 @@ func finalizationTicketRelease(ctx context.Context, writer *sql.DB, tickets []ba
 	var releaseErr error
 	return func() error {
 		once.Do(func() {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*db.BusyTimeout+20*time.Second)
 			defer cancel()
 			for _, ticket := range tickets {
-				if err := finterm.NewAgentFinalizationStore(writer).Release(cleanupCtx, ticket.identity, ticket.ticket); err != nil {
+				if err := finterm.NewAgentFinalizationStore(writer).ReleaseWithBeginAndPolicy(cleanupCtx, ticket.identity, ticket.ticket, begin, policy); err != nil {
 					releaseErr = errors.Join(releaseErr, fmt.Errorf("batch commit admission: release owner %q: %w", ticket.identity.SessionID, err))
 				}
 			}
