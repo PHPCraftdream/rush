@@ -47,16 +47,15 @@ func TestBatchRuntimeFactoryFailsClosedWithoutResources(t *testing.T) {
 	require.Error(t, err, "no message service")
 }
 
-// A commit timeout faults the runner and exits the process (exit 70), so the
-// default budget must cover a full SQLite lock wait: a 5s budget killed a run
-// during a ~15s stall the database itself would have ridden out.
+// Ordinary hooks retain the 45s default; only this retrying batch factory
+// gets the acquisition budget for four full busy waits plus backoff.
 func TestBatchRuntimeFactoryCommitBudgetOutlastsLockWait(t *testing.T) {
 	t.Parallel()
 	a := batchFactoryApp(t)
 	factory, err := appbatch.NewBatchRuntimeFactory(a.batchInstallParams(), batchFactoryDeps())
 	require.NoError(t, err)
 	require.Greater(t, factory.Deps.CommitTimeout, db.BusyTimeout)
-	require.Equal(t, 45*time.Second, factory.Deps.CommitTimeout)
+	require.Equal(t, 4*db.BusyTimeout+20*time.Second, factory.Deps.CommitTimeout)
 	explicit := batchFactoryDeps()
 	explicit.CommitTimeout = time.Second
 	factory, err = appbatch.NewBatchRuntimeFactory(a.batchInstallParams(), explicit)

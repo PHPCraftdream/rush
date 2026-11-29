@@ -105,7 +105,7 @@ func batchCommitSubmit(ctx context.Context, store *BatchStore, id session.BatchC
 		}
 		notices[i] = p
 	}
-	release, admission, err := session.AdmitBatchCommitOwners(store.writer, ctx, id, t, []string{owner})
+	release, admission, err := session.AdmitBatchCommitOwnersWithBeginAndPolicy(store.writer, ctx, id, t, []string{owner}, store.beginAuthorityTx, store.busyRetry.sqlitePolicy())
 	if release != nil {
 		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()
 	}
@@ -342,7 +342,7 @@ func batchCommitProject(ctx context.Context, store *BatchStore, id session.Batch
 		owners = append(owners, owner)
 		p.Roots = append(p.Roots, *g)
 	}
-	release, admission, err := session.AdmitBatchCommitOwners(store.writer, ctx, id, t, owners)
+	release, admission, err := session.AdmitBatchCommitOwnersWithBeginAndPolicy(store.writer, ctx, id, t, owners, store.beginAuthorityTx, store.busyRetry.sqlitePolicy())
 	if release != nil {
 		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()
 	}
@@ -584,12 +584,14 @@ func (s *BatchStore) BatchBindChildSession(ctx context.Context, owner, host, run
 		return err
 	}
 	tok := int64(token)
-	tx, err := s.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhaseAcquire)
+	return s.busyRetry.run(ctx, s.writer, func(tx *sql.Tx) error {
+		return s.batchBindChildSessionTx(ctx, tx, owner, host, runner, root, node, tok, child, admission)
+	})
+}
 
+func (s *BatchStore) batchBindChildSessionTx(ctx context.Context, tx *sql.Tx, owner, host, runner, root, node string, tok int64, child string, admission *session.BatchFinalizationAdmission) error {
+	var err error
 	var kind, rowHost, rowRunner, rowState string
 	var rowToken int64
 	var rowChild sql.NullString
@@ -684,5 +686,5 @@ WHERE owner_session_id = ? AND host_id = ? AND runner_id = ?
 	if n != 1 {
 		return ErrBatchBindLostUpdate
 	}
-	return tx.Commit()
+	return nil
 }
