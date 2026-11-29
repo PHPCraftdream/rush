@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"time"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
@@ -567,4 +568,67 @@ func (c *coordinator) freshenDrainClient(ctx context.Context, call *SessionAgent
 		return
 	}
 	call.SmartModel = &fresh
+}
+
+// runPreReservedOwnership is Run's body for a call whose ownership era was
+// already claimed by the caller and published on ctx via
+// WithReservedOwnership. It mirrors the rebind/handoff tail of
+// RunWithReservedOwnership exactly (that function could not be reused
+// directly because it re-runs admission and takes the reservation's cancel
+// as a parameter): rebind the mailbox's dispatcherCancel onto THIS turn
+// loop's runCancel, release the placeholder context, transfer release
+// responsibility, and enter runOwned.
+//
+// THE SINGLE HANDOFF POINT: token.onHandoff + `return a.runOwned(...)`.
+// If rebindDispatcher fails, the era is NOT ours to release and
+// onHandoff does NOT fire — the caller's own bail-out release (an
+// epoch-matched ReleaseExclusive/abandonOwnership, or a no-op when the era
+// already ended) stays armed, exactly like RunWithReservedOwnership's
+// rebind-failure branch leaves the release to its caller's defer. The
+// reservation cancel IS invoked, mirroring that branch: the placeholder
+// context is unconditionally ours to clean up regardless of mailbox state.
+func (a *sessionAgent) runPreReservedOwnership(ctx context.Context, runCtx context.Context, runCancel context.CancelFunc, call SessionAgentCall, token *reservedOwnership) (*fantasy.AgentResult, error) {
+	mb := a.getMailbox(call.SessionID)
+	if !mb.RebindDispatcher(token.epoch, runCancel) {
+		token.cancel()
+		return nil, fmt.Errorf("agent.Run: pre-reserved ownership for session %q is no longer valid (epoch mismatch or stopped mailbox); the reservation's owner still holds and will release it", call.SessionID)
+	}
+	// The placeholder context the reservation was created with is
+	// superseded by runCtx (rebindDispatcher already repointed the mailbox
+	// at runCancel) — release it so it does not leak, then transfer release
+	// responsibility for the era itself to runOwned's defer.
+	token.cancel()
+	if token.onHandoff != nil {
+		token.onHandoff()
+	}
+	return a.runOwned(ctx, runCtx, call, token.epoch, runCancel)
+}
+
+// processWorkspace is this process's WS-1 workspace pair (#1142 step C): the
+// canonical checkout root of the agent's working directory, derived exactly
+// as app.New derives the workspace of the session service this coordinator
+// shares with it, and the SEPARATE home flag from the single source
+// config.WorkspaceHome() -- never derived from the root. A checkout inside
+// git has a non-empty root and is still a home process (a process owns its data
+// directory unless it is a linked worktree on the shared one, SD-D #1143), so it must keep driving the
+// legacy unbound (”) rows; deriving home from the root would refuse the
+// whole pre-WS-1 history. An agent with no config (bare test fixtures) or
+// with an undetermined working directory keeps the empty root; wsHomeOverride
+// lets a test model the shared-from-linked future (home=false) explicitly.
+func (a *sessionAgent) processWorkspace() (workspaceRoot string, home bool) {
+	if a == nil {
+		return "", config.WorkspaceHome()
+	}
+	home = config.WorkspaceHome()
+	if a.wsHomeOverride != nil {
+		home = *a.wsHomeOverride
+	}
+	if a.config == nil || a.config.WorkingDir() == "" {
+		// An explicitly empty working directory must NOT fall through to the
+		// process's cwd: under `go test` that is the package directory inside
+		// the rush checkout, which would silently give every fixture a linked
+		// worktree's workspace rather than the empty one it has always had.
+		return "", home
+	}
+	return config.WorkspaceRoot(a.config.WorkingDir()), home
 }

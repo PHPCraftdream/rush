@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -35,6 +36,115 @@ var pragmaList = []struct{ name, value string }{
 	{"cache_size", "-8000"},
 	{"synchronous", "NORMAL"},
 	{"secure_delete", "ON"},
+}
+
+// IsTypedSQLiteBusy reports only a typed SQLite primary SQLITE_BUSY code.
+// The retry path uses this instead of IsBusy's intentionally broader text classifier.
+func IsTypedSQLiteBusy(err error) bool {
+	var coded interface{ Code() int }
+	return errors.As(err, &coded) && coded.Code()&0xff == 5
+}
+
+// SQLiteBusyRetryPolicy controls bounded transaction acquisition retries.
+const SQLiteBusyRetryAttempts = 4
+
+var sqliteBusyRetryWaits = [...]time.Duration{200 * time.Millisecond, time.Second, 3 * time.Second}
+
+func SQLiteBusyRetryWaits() []time.Duration {
+	return append([]time.Duration(nil), sqliteBusyRetryWaits[:]...)
+}
+
+type SQLiteBusyRetryPolicy struct {
+	Attempts   int
+	Waits      []time.Duration
+	Pause      func(context.Context, time.Duration) error
+	Jitter     func(time.Duration) time.Duration
+	OnBegin    func(int)
+	OnRetry    func(int, string, time.Duration)
+	AfterBegin func(*sql.Tx) error
+}
+
+func RetrySQLiteBusyTransaction(ctx context.Context, policy SQLiteBusyRetryPolicy, begin func() (*sql.Tx, error), body func(*sql.Tx) error) (int, error) {
+	if policy.Attempts <= 0 || begin == nil || body == nil {
+		return 0, errors.New("invalid SQLite transaction retry configuration")
+	}
+	for attempt := 1; attempt <= policy.Attempts; attempt++ {
+		if policy.OnBegin != nil {
+			policy.OnBegin(attempt)
+		}
+		tx, err := begin()
+		if err != nil {
+			if IsTypedSQLiteBusy(err) && attempt < policy.Attempts && ctx.Err() == nil {
+				if pauseErr := pauseSQLiteBusyRetry(ctx, policy, attempt); pauseErr != nil {
+					return attempt, pauseErr
+				}
+				continue
+			}
+			slog.Info("SQLite transaction retry result", "outcome", "failed", "attempt", attempt, "attempt_count", policy.Attempts)
+			return attempt, err
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+		if policy.AfterBegin != nil {
+			if err := policy.AfterBegin(tx); err != nil {
+				_ = tx.Rollback()
+				slog.Info("SQLite transaction retry result", "outcome", "failed", "attempt", attempt, "attempt_count", policy.Attempts)
+				return attempt, err
+			}
+		}
+		if err := body(tx); err != nil {
+			_ = tx.Rollback()
+			slog.Info("SQLite transaction retry result", "outcome", "failed", "attempt", attempt, "attempt_count", policy.Attempts)
+			return attempt, err
+		}
+		err = tx.Commit()
+		committed = true
+		outcome := "succeeded"
+		if err != nil {
+			outcome = "failed"
+		}
+		slog.Info("SQLite transaction retry result", "outcome", outcome, "attempt", attempt, "attempt_count", policy.Attempts)
+		return attempt, err
+	}
+	return policy.Attempts, errors.New("SQLite transaction retry exhausted")
+}
+
+func pauseSQLiteBusyRetry(ctx context.Context, policy SQLiteBusyRetryPolicy, attempt int) error {
+	wait := time.Duration(0)
+	waitKind := "immediate"
+	if len(policy.Waits) > 0 {
+		wait = policy.Waits[min(attempt-1, len(policy.Waits)-1)]
+		waitKind = []string{"200ms", "1s", "3s"}[min(attempt-1, 2)]
+	}
+	jitter := policy.Jitter
+	if jitter == nil {
+		jitter = func(base time.Duration) time.Duration {
+			if base <= 0 {
+				return 0
+			}
+			return time.Duration(rand.Int64N(int64(base/5) + 1))
+		}
+	}
+	wait += jitter(wait)
+	slog.Warn("retrying SQLite transaction begin after typed busy", "attempt", attempt, "attempt_count", policy.Attempts, "wait_kind", waitKind, "wait", wait)
+	if policy.OnRetry != nil {
+		policy.OnRetry(attempt, waitKind, wait)
+	}
+	if policy.Pause == nil {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	return policy.Pause(ctx, wait)
 }
 
 // IsBusy reports a SQLITE_BUSY / "database is locked" failure from either SQLite driver.

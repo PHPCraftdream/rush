@@ -1,0 +1,20 @@
+source_file	declaration	declaration_lines	target_file	target_lines_after	reason
+internal/agent/agent_run.go	runPreReservedOwnership	887-919	internal/agent/agent_control.go	634	Moved intact to existing sessionAgent control-method file; same receiver and package.
+internal/agent/agent_run.go	processWorkspace	354-381	internal/agent/agent_control.go	634	Moved intact to existing sessionAgent control-method file; same receiver and package.
+internal/agent/coordinator_interrupt.go	recreatePendingInjectRow, restorePendingInjectRow, reconcileInterruptInjectEnqueue, InjectMessage	875-958	internal/agent/coordinator_await_tasks.go	573	Interrupt recovery and injection functions are grouped in coordinator await/dispatch implementation; single core service alias.
+internal/agent/coordinator_test.go	TestRunSubAgentDepthChargesOneChildEdge	223-303	internal/agent/coordinator_subagent_drivers_test.go	221	Sub-agent depth test is cohesive with driver tests; same package clause.
+internal/agent/coordinator_tool_pinning_test.go	TestFolderScope_PlainSubAgentGetsGrantedReadSideFsTools, TestFolderScope_CommandToolsFollowKeepsCommandTools, TestScopedEmptyToolsetDoesNotFallBackToSharedTools, cfgWithCoder, TestFolderScope_StripsAgenticFetchEvenWhenSubAgentsAllowed	874-995	internal/agent/coordinator_tools_test.go	762	Folder scope tests/helper fit coordinator tools tests; same package clause.
+internal/app/app_run_reviewer.go	resetForReviewerPass, buildReviewerPassTurn, reviewerCallOptions	818-978	internal/app/app_run_setup.go	814	Reviewer pass setup functions are cohesive with app run setup.
+internal/session/proc/sessionlock/lock_test.go	TestInspectSessionLock_StatErrorDistinctFromAbsent	828-863	internal/session/proc/sessionlock/lock_helper_test.go	247	Lock inspection test fits helper test file; same package.
+internal/session/proc/sessionlock/lock_test.go	TestReleaseHandsCloseToHeartbeatWhenTouchHangs	865-919	internal/session/proc/sessionlock/lock_handoff_race_test.go	267	Heartbeat handoff test is cohesive with lock handoff race tests.
+internal/session/proc/sessionlock/lock_test.go	TestReleaseConcurrentWithHeartbeatStress	969-986	internal/session/proc/sessionlock/lock_handoff_race_test.go	267	Release stress test is cohesive with lock handoff race tests.
+CHECK	(a) init/initializers	No func init declarations in moved ranges; no package-level var/const initializers moved. interruptInjectTick and interruptTickOperationTimeout stayed in coordinator_interrupt.go; sessionlock constants stayed.
+CHECK	(b) constraints/suffix	All moved files are ordinary platform-neutral files in same directories; no build constraints or GOOS/GOARCH suffixes differ.
+CHECK	(c) directives	No //go:embed, //go:generate, or //go:linkname directives moved.
+CHECK	(d) helper users	cfgWithCoder moved with associated folder-scope tests; no helper was separated from its package users.
+CHECK	(e) test names/count	Moved test names preserved; package counts checked below.
+CHECK	aliases	PASS: coordinator_wake.go has one session/service import (`coresession`); coordinator_await_tasks.go has one (`core`). No target imports the same package twice.
+CHECK	init order	Only functions/methods moved; no package initialization order changed.
+ORACLE	(a) nonblank lines	PASS; exact sorted multiset 7707/7707	-	-	13 final changed Go files vs git show HEAD
+ORACLE	(b) declarations	PASS; exact sorted declarations 236/236	-	-	13 final changed Go files vs git show HEAD
+ORACLE	(c) Test/Benchmark/Fuzz	PASS; 68/68; agent 28/28, app 0/0, sessionlock 40/40	-	-	Sorted test-name multiset and per-package counts vs git show HEAD

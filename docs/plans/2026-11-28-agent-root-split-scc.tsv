@@ -1,0 +1,2 @@
+scc_id	size	members	basis	limitations
+SCC001	2	coordinator.go#type:coordinator;finalization_wiring.go#type:finalizationWiring	Uses graph Tarjan	Partial: selectors/imports/Defs/Implicits/interfaces/tests/external packages omitted

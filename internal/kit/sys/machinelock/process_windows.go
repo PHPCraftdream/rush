@@ -161,6 +161,60 @@ func processTreePIDs(root int) ([]int, bool) {
 	return pids, true
 }
 
+func ProcessAlive(pid int) bool { return processAlive(pid) }
+
+func ProcessTreeCPU(pid int) uint64 { value, _, _ := ProcessTreeCPUSample(pid); return value }
+
+func ProcessTreeCPUSample(pid int) (uint64, []int, bool) {
+	if !processAlive(pid) {
+		return 0, nil, false
+	}
+	pids, ok := processTreePIDs(pid)
+	if !ok {
+		return rootCounterValue(pid), nil, false
+	}
+	windowsTreeStates.Lock()
+	defer windowsTreeStates.Unlock()
+	state := windowsTreeStates.roots[pid]
+	if state == nil {
+		state = &windowsTreeState{last: make(map[int]windowsProcessValue)}
+		windowsTreeStates.roots[pid] = state
+	}
+	current := make(map[int]bool, len(pids))
+	for _, processID := range pids {
+		current[processID] = true
+		value := processCurrentValue(processID)
+		previous := state.last[processID]
+		if value.cpu < previous.cpu {
+			value.cpu = previous.cpu
+		}
+		if value.io < previous.io {
+			value.io = previous.io
+		}
+		state.last[processID] = value
+	}
+	for processID, value := range state.last {
+		if !current[processID] {
+			state.gone.cpu += value.cpu
+			state.gone.io += value.io
+			delete(state.last, processID)
+		}
+	}
+	total := state.gone.cpu
+	for _, value := range state.last {
+		total += value.cpu
+	}
+	return total, pids, true
+}
+
+func ForgetProcessTree(pids []int) {
+	windowsTreeStates.Lock()
+	defer windowsTreeStates.Unlock()
+	for _, pid := range pids {
+		delete(windowsTreeStates.roots, pid)
+	}
+}
+
 func processCounters(pid int) uint64 {
 	pids, ok := processTreePIDs(pid)
 	if !ok {

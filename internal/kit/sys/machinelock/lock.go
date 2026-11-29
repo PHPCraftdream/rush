@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -17,7 +18,11 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
 
-const pollInterval = 150 * time.Millisecond
+const (
+	pollInterval      = 150 * time.Millisecond
+	removeRetryWindow = 2 * time.Second
+	removeRetryStep   = 10 * time.Millisecond
+)
 
 // StuckAction controls what a waiter does when a holder is diagnosed as stuck.
 type StuckAction string
@@ -140,7 +145,24 @@ func (h *Handle) Release() error {
 	if r.Stuck && (r.Quarantined || processAlive(r.PID)) {
 		return nil
 	}
-	return os.Remove(h.path)
+	return removeRetry(h.path)
+}
+
+// removeRetry deletes path. On Windows a concurrent reader of the file (a
+// waiter checking the holder record) makes the delete fail with a sharing
+// violation, which would leave the lock held by a live process; retry briefly.
+func removeRetry(path string) error {
+	deadline := time.Now().Add(removeRetryWindow)
+	for {
+		err := os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if runtime.GOOS != "windows" || !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(removeRetryStep)
+	}
 }
 
 // List returns current machine-wide locks and their waiters.
