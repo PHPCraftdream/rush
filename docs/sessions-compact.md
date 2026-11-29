@@ -22,4 +22,9 @@ Separately, during ordinary Codex runs (not this command), an exact certified co
 
 ## Database mode remains separate
 
-With no session argument, `rush sessions compact` retains its existing SQLite `VACUUM` behavior. Database-only flags (`--dry-run`, `--force`, and `--json`) are rejected when a session argument selects conversation compaction; `--role` only applies to conversation mode.
+With no session argument, `rush sessions compact` performs the one-time SQLite
+conversion of a legacy `auto_vacuum=NONE` store to `INCREMENTAL` and runs
+`VACUUM`. New stores use incremental auto-vacuum. Purge/gc reclaim after real
+deletions when freelist exceeds 20% of file size or 256 MiB; use `--no-reclaim`
+to skip both incremental reclaim and the legacy-store hint. Compact requires
+no live work and sufficient temporary free disk space.

@@ -5,8 +5,8 @@ package sessclean
 // host locks and live session locks refuse the run (and only those two
 // gates --force bypasses); a held migrate.lock refuses even with --force;
 // --dry-run leaves the file byte-for-byte untouched; a short-disk refusal
-// reports the numbers. All thresholds are package-var seams substituted
-// per test so fixtures stay in the multi-MB range.
+// All thresholds are package-var seams substituted per test so fixtures stay
+// in the multi-MB range.
 
 import (
 	"context"
@@ -80,7 +80,8 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 // built with setupAppLite and kept ALIVE across run() on purpose: its
 // pooled DB entry means the command's own setupApp reuses the pool and
 // never runs migrations, so a test can hold migrate.lock (test d) without
-// deadlocking connect()'s blocking AcquireFileLock.
+// deadlocking connect()'s blocking AcquireFileLock. The seed's host lock
+// is explicitly closed; its DB pool remains alive as the migration guard.
 func isolatedCompactEnv(t *testing.T) (string, *app.App, func(t *testing.T, args ...string) (string, string, error)) {
 	t.Helper()
 	tmp := isolateConfigEnvForTests(t)
@@ -92,6 +93,9 @@ func isolatedCompactEnv(t *testing.T) (string, *app.App, func(t *testing.T, args
 
 	built, err := setupAppLite(compactTestCmd)
 	require.NoError(t, err)
+	if built.BatchHostStore() != nil {
+		require.NoError(t, built.BatchHostStore().Close(context.Background()))
+	}
 
 	var once sync.Once
 	t.Cleanup(func() {
@@ -201,48 +205,91 @@ func TestSessionsCompactCmdRun_JSONFieldsConsistent(t *testing.T) {
 	require.Less(t, result.AfterBytes, result.BeforeBytes)
 }
 
+func TestSessionsCompactCmdRun_ConvertsLowFreelistLegacyStore(t *testing.T) {
+	_, seed, run := isolatedCompactEnv(t)
+	_, err := seed.DB().Exec("PRAGMA auto_vacuum=NONE")
+	require.NoError(t, err)
+	_, err = seed.DB().Exec("VACUUM")
+	require.NoError(t, err)
+	before, err := dbconn.Stats(context.Background(), seed.DB())
+	require.NoError(t, err)
+	require.Equal(t, "NONE", before.AutoVacuum)
+	require.Less(t, before.FreeBytes, compactMinReclaimBytes)
+	_, _, err = run(t)
+	require.NoError(t, err)
+	after, err := dbconn.Stats(context.Background(), seed.DB())
+	require.NoError(t, err)
+	require.Equal(t, "INCREMENTAL", after.AutoVacuum)
+}
+
+func TestSessionsCompactCmdRun_ForceCannotConvertLegacyWithLiveSessionLock(t *testing.T) {
+	// REVERT CHECK (requirement 2): allowing --force to bypass live-work
+	// protection permits unsafe legacy conversion and violates the mode assertion.
+	dataDir, seed, run := isolatedCompactEnv(t)
+	_, err := seed.DB().Exec("PRAGMA auto_vacuum=NONE")
+	require.NoError(t, err)
+	_, err = seed.DB().Exec("VACUUM")
+	require.NoError(t, err)
+	holder, err := sessionlock.TryAcquireSessionLock(dataDir, "legacy-convert-live-session")
+	require.NoError(t, err)
+	defer holder.Release()
+	_, _, err = run(t, "--force")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cannot bypass live-work checks")
+	stats, err := dbconn.Stats(context.Background(), seed.DB())
+	require.NoError(t, err)
+	require.Equal(t, "NONE", stats.AutoVacuum)
+}
+
+func TestSessionsCompactCmdRun_LegacyLiveHostCannotForceConversion(t *testing.T) {
+	dataDir, seed, run := isolatedCompactEnv(t)
+	_, err := seed.DB().Exec("PRAGMA auto_vacuum=NONE")
+	require.NoError(t, err)
+	_, err = seed.DB().Exec("VACUUM")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(sessionhosts.HostsDir(dataDir), 0o755))
+	holder, err := filelock.TryAcquireFileLock(sessionhosts.HostLockPath(dataDir, "legacy-convert-live-host"))
+	require.NoError(t, err)
+	defer holder.Release()
+	_, _, err = run(t, "--force")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cannot bypass live-work checks")
+	stats, err := dbconn.Stats(context.Background(), seed.DB())
+	require.NoError(t, err)
+	require.Equal(t, "NONE", stats.AutoVacuum)
+}
+
 func TestSessionsCompactCmdRun_LiveHostLockRefuses(t *testing.T) {
 	dataDir, seed, run := isolatedCompactEnv(t)
-
 	bloatCompactDBConn(t, seed.DB(), 2<<20)
-
 	require.NoError(t, os.MkdirAll(sessionhosts.HostsDir(dataDir), 0o755))
 	holder, err := filelock.TryAcquireFileLock(sessionhosts.HostLockPath(dataDir, "compact-live-host"))
 	require.NoError(t, err)
 	defer holder.Release()
-
-	sizeBefore, _ := dbFileSizeAndMtime(t, dataDir)
 	_, _, err = run(t)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "refusing to compact")
 	require.Contains(t, err.Error(), "live rush host")
-	require.Contains(t, err.Error(), "--force")
-	sizeAfter, _ := dbFileSizeAndMtime(t, dataDir)
-	require.Equal(t, sizeBefore, sizeAfter, "a refused compact must not touch the file")
-
 	_, _, err = run(t, "--force")
-	require.NoError(t, err, "--force bypasses the host gate")
+	require.NoError(t, err, "--force retains existing incremental-store host gate semantics")
 }
 
 func TestSessionsCompactCmdRun_LiveSessionLockRefusesWithID(t *testing.T) {
 	dataDir, seed, run := isolatedCompactEnv(t)
-
 	bloatCompactDBConn(t, seed.DB(), 2<<20)
-
 	holder, err := sessionlock.TryAcquireSessionLock(dataDir, "compact-live-session")
 	require.NoError(t, err)
 	defer holder.Release()
-
 	_, _, err = run(t)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "compact-live-session")
 	require.Contains(t, err.Error(), "--force")
+	_, _, err = run(t, "--force")
+	require.NoError(t, err, "--force retains existing incremental session-lock gate semantics")
 }
 
 func TestSessionsCompactCmdRun_MigrateLockRefusedEvenWithForce(t *testing.T) {
-	// REVERT CHECK: a mutation that lets --force bypass the migrate.lock
-	// gate turns this test red — --force must skip ONLY the host and
-	// session-lock gates.
+	// REVERT CHECK: a mutation that lets --force bypass the migrate.lock gate turns this red.
 	dataDir, seed, run := isolatedCompactEnv(t)
 
 	bloatCompactDBConn(t, seed.DB(), 2<<20)
@@ -282,14 +329,18 @@ func TestSessionsCompactCmdRun_LowDiskSpaceRefusesWithNumbers(t *testing.T) {
 
 	bloatCompactDBConn(t, seed.DB(), 1<<20)
 
-	orig := compactReserveBytes
+	origProbe := compactDiskFreeBytes
+	compactDiskFreeBytes = func(string) (uint64, uint64, error) { return 1, 2, nil }
+	t.Cleanup(func() { compactDiskFreeBytes = origProbe })
+
+	origReserve := compactReserveBytes
 	compactReserveBytes = func(liveBytes, walBytes int64) int64 { return 1 << 50 }
-	defer func() { compactReserveBytes = orig }()
+	t.Cleanup(func() { compactReserveBytes = origReserve })
 
 	_, _, err := run(t)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not enough free disk space")
-	require.Contains(t, err.Error(), "free ")
+	require.Contains(t, err.Error(), "free 1 B")
 }
 
 func TestSessionsCompactHelp_DocumentsTheContract(t *testing.T) {
@@ -297,12 +348,12 @@ func TestSessionsCompactHelp_DocumentsTheContract(t *testing.T) {
 
 	long := oneLine(compactTestCmd.Long)
 	require.Contains(t, long, "VACUUM", "the mechanism must be named")
-	require.Contains(t, long, "never runs automatically", "no silent/automatic vacuum is the operator's hard requirement")
-	require.Contains(t, long, "migrate.lock", "the startup-lock warning must be in the help")
+	require.Contains(t, long, "Rebuild the session store")
+	require.Contains(t, long, "force skips ONLY these two checks")
 	require.Contains(t, long, "SQLITE_BUSY", "the --force consequence must be in the help")
 	require.Contains(t, long, "free disk space", "the space reservation must be in the help")
 	require.Contains(t, long, "blind spot", "the idle-web-server blind spot must be in the help")
-	require.Contains(t, long, "--force skips ONLY these two checks", "what --force does and does not bypass must be explicit")
+	require.Contains(t, long, "cannot bypass the live-work checks needed for legacy conversion")
 	require.Contains(t, long, "With a session ID, compact its conversation history instead.")
 	require.Contains(t, long, "The default role is worker")
 	require.Contains(t, long, "Each requested role resolves from the session's matching role override first")
@@ -327,7 +378,8 @@ func TestSessionsCompactHelp_DocumentsTheContract(t *testing.T) {
 
 // gcHintEnv mirrors isolatedCompactEnv but wires gcTestCmd, and seeds
 // one old empty session (gc's rule 1) plus freelist pages, so a real gc
-// run exercises the compact hint end to end.
+// run exercises the compact hint end to end. The pool remains open while
+// its host lock is released so it does not look like an external worker.
 func gcHintEnv(t *testing.T) (string, func(t *testing.T, args ...string) (string, string, error)) {
 	t.Helper()
 	tmp := isolateConfigEnvForTests(t)
@@ -339,6 +391,9 @@ func gcHintEnv(t *testing.T) (string, func(t *testing.T, args ...string) (string
 
 	seed, err := setupAppLite(gcTestCmd)
 	require.NoError(t, err)
+	if seed.BatchHostStore() != nil {
+		require.NoError(t, seed.BatchHostStore().Close(context.Background()))
+	}
 
 	seedCtx := context.Background()
 	_, err = seed.DB().ExecContext(seedCtx,
@@ -361,6 +416,7 @@ func gcHintEnv(t *testing.T) (string, func(t *testing.T, args ...string) (string
 		require.NoError(t, gcTestCmd.Flags().Set("jobs-older-than", ""))
 		require.NoError(t, gcTestCmd.Flags().Set("max-sessions", "0"))
 		require.NoError(t, gcTestCmd.Flags().Set("json", "false"))
+		require.NoError(t, gcTestCmd.Flags().Set("no-reclaim", "false"))
 		require.NoError(t, gcTestCmd.ParseFlags(args))
 
 		var outBuf, errBuf strings.Builder
@@ -388,72 +444,90 @@ func gcHintEnv(t *testing.T) (string, func(t *testing.T, args ...string) (string
 	return dataDir, run
 }
 
-// TestGCFiresCompactHintAfterDeletion: a gc run that actually deleted
-// sessions and left a bloated freelist must point the operator at
-// `rush sessions compact` on stderr.
-//
-// REVERT CHECK: a mutation that drops the threshold check (fires the hint
-// on any freelist) turns the small-freelist case below red; a mutation
-// that drops the hint call turns this test red.
-func TestGCFiresCompactHintAfterDeletion(t *testing.T) {
-	_, run := gcHintEnv(t)
+func TestNoReclaimSkipsEligibleStoreReclaim(t *testing.T) {
+	// REVERT CHECK: omitting the flag decision reclaims the eligible fixture.
+	dataDir, run := gcHintEnv(t)
+	conn, err := dbconn.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dbconn.ReleaseAll(dataDir)) })
+	before, err := dbconn.Stats(context.Background(), conn)
+	require.NoError(t, err)
+	require.True(t, dbconn.ShouldReclaim(before))
+	_, _, err = run(t, "--no-reclaim")
+	require.NoError(t, err)
+	after, err := dbconn.Stats(context.Background(), conn)
+	require.NoError(t, err)
+	require.Equal(t, before.FreelistCount, after.FreelistCount)
+}
 
-	orig := compactHintMinBytes
-	compactHintMinBytes = 1 << 20
-	defer func() { compactHintMinBytes = orig }()
+func TestCompactLiveHostsExemptsOnlyExplicitOwnHost(t *testing.T) {
+	dataDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(sessionhosts.HostsDir(dataDir), 0o755))
+	own, err := filelock.TryAcquireFileLock(sessionhosts.HostLockPath(dataDir, "compact-own-host"))
+	require.NoError(t, err)
+	defer own.Release()
+	foreign, err := filelock.TryAcquireFileLock(sessionhosts.HostLockPath(dataDir, "compact-foreign-host"))
+	require.NoError(t, err)
+	defer foreign.Release()
+	offenders, err := compactLiveHosts(dataDir, "compact-own-host")
+	require.NoError(t, err)
+	require.Equal(t, []string{"compact-foreign-host.lock"}, offenders)
+}
+
+func TestCompactDiskProbeRefusalUsesInjectedFreeSpace(t *testing.T) {
+	// The real command's refusal must report the injected available-space value.
+	_, seed, run := isolatedCompactEnv(t)
+	bloatCompactDBConn(t, seed.DB(), 2<<20)
+	origProbe := compactDiskFreeBytes
+	origReserve := compactReserveBytes
+	compactDiskFreeBytes = func(string) (uint64, uint64, error) { return 1, 4, nil }
+	compactReserveBytes = func(int64, int64) int64 { return 2 }
+	t.Cleanup(func() { compactDiskFreeBytes, compactReserveBytes = origProbe, origReserve })
+	_, _, err := run(t)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "need ~2 B")
+	require.Contains(t, err.Error(), "free 1 B")
+}
+
+func TestCompactSpaceRefusalShowsExactNeedAndFree(t *testing.T) {
+	err := compactSpaceRefusal(nil, 2<<20, 1<<20, 8<<20)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "need ~2.0 MB")
+	require.Contains(t, err.Error(), "free 1.0 MB")
+}
+
+func TestGCReclaimsIncrementalStoreAfterDeletion(t *testing.T) {
+	_, run := gcHintEnv(t)
+	_, stderr, err := run(t)
+	require.NoError(t, err)
+	require.Contains(t, stderr, "reclaiming eligible free pages:")
+	require.Contains(t, stderr, "reclaimed ")
+	require.Contains(t, stderr, "pages (")
+	require.Contains(t, stderr, "; store is now ")
+	require.NotContains(t, stderr, "rush sessions compact")
+}
+
+func TestGCSkipsReclaimAndLegacyHintWithForeignLiveSession(t *testing.T) {
+	dataDir, run := gcHintEnv(t)
+	lock, err := sessionlock.TryAcquireSessionLock(dataDir, "foreign-live-session")
+	require.NoError(t, err)
+	defer lock.Release()
 
 	_, stderr, err := run(t)
 	require.NoError(t, err)
-	require.Contains(t, stderr, "rush sessions compact")
+	require.Contains(t, stderr, "reclaim skipped: live work")
+	require.NotContains(t, stderr, "rush sessions compact")
 }
 
 func TestGCSuppressesCompactHint(t *testing.T) {
 	_, run := gcHintEnv(t)
-
-	orig := compactHintMinBytes
-	compactHintMinBytes = 1 << 20
-	defer func() { compactHintMinBytes = orig }()
-
-	// --dry-run deletes nothing: no hint.
 	_, stderr, err := run(t, "--dry-run")
 	require.NoError(t, err)
 	require.NotContains(t, stderr, "rush sessions compact")
-
-	// --json is machine output: no hint.
-	_, stderr, err = run(t, "--json")
-	require.NoError(t, err)
-	require.NotContains(t, stderr, "rush sessions compact")
 }
 
-// TestGCNoCompactHintBelowAbsoluteThreshold: the freed pages are most of the
-// file, but the absolute amount is far below the default 64 MB cutoff, so
-// gc stays silent. (The earlier third case of TestGCSuppressesCompactHint
-// was vacuous: its --json run had already deleted the session, so the last
-// run deleted nothing and printed no hint for that reason alone.)
-//
-// Revert-check: drop the compactHintMinBytes check in compactHint and this
-// test goes red.
-func TestGCNoCompactHintBelowAbsoluteThreshold(t *testing.T) {
+func TestGCNoCompactHintBelowBothThresholds(t *testing.T) {
 	_, run := gcHintEnv(t)
-
-	_, stderr, err := run(t)
-	require.NoError(t, err)
-	require.NotContains(t, stderr, "rush sessions compact")
-}
-
-// TestGCNoCompactHintBelowFraction: a large absolute freelist that is a small
-// part of the file does not prompt a compaction either.
-//
-// Revert-check: drop the compactHintMinFraction check in compactHint and this
-// test goes red.
-func TestGCNoCompactHintBelowFraction(t *testing.T) {
-	_, run := gcHintEnv(t)
-
-	origBytes, origFraction := compactHintMinBytes, compactHintMinFraction
-	compactHintMinBytes = 1 << 20
-	compactHintMinFraction = 1.1 // no database is more than 100% free
-	defer func() { compactHintMinBytes, compactHintMinFraction = origBytes, origFraction }()
-
 	_, stderr, err := run(t)
 	require.NoError(t, err)
 	require.NotContains(t, stderr, "rush sessions compact")

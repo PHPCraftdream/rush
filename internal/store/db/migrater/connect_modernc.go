@@ -14,7 +14,7 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 	// Set pragmas for better performance via _pragma query params.
 	// Format: _pragma=name(value)
 	params := url.Values{}
-	for _, p := range pragmaList {
+	for _, p := range writerPragmas(dbPath) {
 		params.Add("_pragma", fmt.Sprintf("%s(%s)", p.name, p.value))
 	}
 	// Use BEGIN IMMEDIATE so writers acquire the reserved lock up front,
@@ -41,11 +41,9 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 func OpenReadDB(dbPath string) (*sql.DB, error) {
 	params := url.Values{}
 	for _, p := range pragmaList {
-		if p.name == "journal_mode" {
-			// journal_mode is a file-wide property already set by the
-			// writer; modernc's sqlite driver rejects _pragma=journal_mode
-			// on a mode=ro connection (it would require a write), so skip
-			// it here rather than fail every read-only connection open.
+		if p.name == "journal_mode" || p.name == "auto_vacuum" {
+			// journal_mode and auto_vacuum are file properties and cannot be
+			// set from a read-only connection; both were configured by the writer.
 			continue
 		}
 		params.Add("_pragma", fmt.Sprintf("%s(%s)", p.name, p.value))
