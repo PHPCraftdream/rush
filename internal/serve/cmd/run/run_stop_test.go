@@ -89,7 +89,9 @@ func TestLocalStopUsesLinkedWorktreeDataDirectory(t *testing.T) {
 	// from either root must choose that same directory.
 	mainDataDir, err = config.ResolveDataDirectory(main, "")
 	require.NoError(t, err)
-	require.Equal(t, mainDataDir, resolved)
+	mainInfo, err := os.Stat(mainDataDir)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(mainInfo, gotInfo), "resolving from the main checkout must give the same data directory (%s vs %s)", mainDataDir, resolved)
 }
 
 func TestCheckNewWorkRelativeCwdDoesNotChangeProcessDirectory(t *testing.T) {
