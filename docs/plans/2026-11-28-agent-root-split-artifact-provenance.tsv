@@ -1,0 +1,6 @@
+source	outputs	provenance	limits
+Appendix A 21-line Go helper	declarations.tsv; references.tsv; reverse-references.tsv; inventory.tsv; dependency-counts.tsv; selections.tsv; imports.tsv; host-members.tsv; scc.tsv; leaf-core-counts.tsv	Directly emitted by successful helper. Tarjan DFS follows outgoing `g[v]`; starts are sorted nodes. In/out degree counts derive directly from emitted Uses graph in same helper.	Production root package only, Tests=false; selectors/Implements/imports remain separate ledgers, SCC only Uses edges; no complete package/type transfer graph.
+component-closures.tsv	component host/receiver/caller/test/target verdicts	Source-reviewed from Go files, rg references and target package inventories.	No test-package type load; some broad component test groupings explicitly labeled unenumerated.
+slice-evidence.tsv	Three candidate file-vacating reductions and commands	Source-reviewed design.	Commands not run; all candidates conditional, not accepted.
+root-after-slice3.tsv	51 remaining root source files	Generated from inventory minus three candidate deletion paths.	Conditional end state only.
+root-arithmetic.tsv	60→57 stage arithmetic	Computed from 54 files+6 direct directories minus three candidate files.	Not implementation result.
