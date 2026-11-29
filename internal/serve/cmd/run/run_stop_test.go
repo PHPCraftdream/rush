@@ -1,0 +1,390 @@
+package run
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
+	rushlog "github.com/PHPCraftdream/rush/internal/kit/diag/log"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/require"
+)
+
+func TestLocalStopUsesLinkedWorktreeDataDirectory(t *testing.T) {
+	restore := datadir.SetDataDirRedirectionOverride(1)
+	t.Cleanup(restore)
+	base := t.TempDir()
+	main := filepath.Join(base, "main")
+	linked := filepath.Join(base, "linked")
+	restoreExecutable := datadir.SetOSExecutablePathForTest("C:/Program Files/Rush/rush.exe")
+	t.Cleanup(restoreExecutable)
+	global, globalConfig := t.TempDir(), t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+
+	require.NoError(t, os.MkdirAll(main, 0o755))
+	gitRun := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := platform.Command(context.Background(), "git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "git %v failed: %s", args, out)
+		return strings.TrimSpace(string(out))
+	}
+	gitRun(main, "init", "-q")
+	gitRun(main, "config", "user.email", "test@example.com")
+	gitRun(main, "config", "user.name", "test")
+	require.NoError(t, os.WriteFile(filepath.Join(main, "README.md"), []byte("test\n"), 0o644))
+	gitRun(main, "add", ".")
+	gitRun(main, "commit", "-q", "-m", "init")
+	gitRun(main, "worktree", "add", "-q", linked, "-b", "feature")
+
+	mainDataDir := filepath.Join(main, ".rush")
+	globalMarker := filepath.Join(mainDataDir, "global-marker")
+	require.NoError(t, os.MkdirAll(mainDataDir, 0o700))
+	require.NoError(t, os.WriteFile(globalMarker, []byte("shared data directory\n"), 0o600))
+
+	resolved, err := config.ResolveDataDirectory(linked, "")
+	require.NoError(t, err)
+	wantDataDir := filepath.Join(main, ".rush")
+	// Identity, not string equality: a Windows temp path may use an 8.3 short name.
+	wantInfo, err := os.Stat(wantDataDir)
+	require.NoError(t, err)
+	gotInfo, err := os.Stat(resolved)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(wantInfo, gotInfo), "resolved data directory %s must be the main checkout data directory %s", resolved, wantDataDir)
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(resolved, stopctl.Stop{
+		End: end, Reason: "linked worktree maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+	}))
+
+	cmd := &cobra.Command{SilenceErrors: true}
+	cmd.Flags().Bool("json", false, "")
+	err = CheckLocalStop(cmd, linked, "")
+	var refusal StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Contains(t, refusal.Error(), ": linked worktree maintenance")
+
+	// The linked worktree shares the main checkout's data directory; resolving
+	// from either root must choose that same directory.
+	mainDataDir, err = config.ResolveDataDirectory(main, "")
+	require.NoError(t, err)
+	mainInfo, err := os.Stat(mainDataDir)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(mainInfo, gotInfo), "resolving from the main checkout must give the same data directory (%s vs %s)", mainDataDir, resolved)
+}
+
+func TestCheckNewWorkRelativeCwdDoesNotChangeProcessDirectory(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	require.NoError(t, os.Mkdir(workspace, 0o700))
+	global, globalConfig := t.TempDir(), t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	old, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(base))
+	t.Cleanup(func() { _ = os.Chdir(old) })
+	before, err := os.Getwd()
+	require.NoError(t, err)
+
+	cmd := &cobra.Command{SilenceErrors: true}
+	cmd.Flags().Bool("json", false, "")
+	cmd.Flags().String("cwd", "workspace", "")
+	cmd.Flags().String("data-dir", "", "")
+	require.NoError(t, CheckNewWork(cmd))
+	after, err := os.Getwd()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
+func TestCheckLocalStopAtFinalWorktreeDataDir(t *testing.T) {
+	global, globalConfig := t.TempDir(), t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	dataDir := t.TempDir()
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(dataDir, stopctl.Stop{
+		End: end, Reason: "worktree maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+	}))
+	cmd := &cobra.Command{SilenceErrors: true}
+	cmd.Flags().Bool("json", false, "")
+	err := CheckStopAtDataDir(cmd, dataDir)
+	var refusal StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Contains(t, refusal.Error(), ": worktree maintenance")
+}
+
+func TestRunWithFinalStopCheckRefusesLateStopBeforeModelCall(t *testing.T) {
+	dataDir := t.TempDir()
+	cmd := &cobra.Command{SilenceErrors: true}
+	cmd.Flags().Bool("json", true, "")
+	var stdout bytes.Buffer
+	cmd.SetOut(&stdout)
+	calls := 0
+
+	_, err := runWithFinalStopCheck(cmd, dataDir, func() {
+		end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+		require.NoError(t, stopctl.Write(dataDir, stopctl.Stop{
+			End: end, Reason: "late maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+		}))
+	}, func() (*app.RunResult, error) {
+		calls++
+		return nil, nil
+	})
+
+	var refusal StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.True(t, refusal.JSON)
+	require.Equal(t, 0, calls)
+	var envelope struct {
+		ExitReason string `json:"exit_reason"`
+		Error      string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &envelope))
+	require.Equal(t, "stopped", envelope.ExitReason)
+	require.Equal(t, refusal.Error(), envelope.Error)
+}
+
+func TestRunCmdRunERefusesBeforeRunSetup(t *testing.T) {
+	// Production-only revert check: removing CheckNewWork from NewRunCmd's
+	// RunE reaches setup/provider initialization instead of returning this refusal.
+	workspace := t.TempDir()
+	global := t.TempDir()
+	globalConfig := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	old, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workspace))
+	t.Cleanup(func() { _ = os.Chdir(old) })
+
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(filepath.Join(workspace, ".rush"), stopctl.Stop{
+		End: end, Reason: "maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+	}))
+	wantMessage := "rush is stopped until " + end.Local().Format(time.RFC3339) + ": maintenance"
+
+	cmd := NewRunCmd()
+	require.NoError(t, cmd.Flags().Set("json", "true"))
+	var stdout bytes.Buffer
+	cmd.SetOut(&stdout)
+	err = cmd.RunE(cmd, nil)
+	var refusal StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, wantMessage, refusal.Error())
+	require.Equal(t, 75, refusal.ExitCode())
+	require.True(t, refusal.JSON)
+
+	var envelope struct {
+		SessionID  string         `json:"session_id"`
+		ExitReason string         `json:"exit_reason"`
+		FinalText  string         `json:"final_text"`
+		Error      string         `json:"error"`
+		ToolCalls  []any          `json:"tool_calls"`
+		Usage      map[string]any `json:"usage"`
+		DurationMS int64          `json:"duration_ms"`
+	}
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &envelope))
+	require.Equal(t, "stopped", envelope.ExitReason)
+	require.Equal(t, wantMessage, envelope.Error)
+	require.Empty(t, envelope.SessionID)
+	require.Empty(t, envelope.FinalText)
+	require.NotNil(t, envelope.ToolCalls)
+	require.Contains(t, envelope.Usage, "delta_tokens")
+	require.Contains(t, envelope.Usage, "delta_cost_usd")
+}
+
+// runWithFakeProvider drives the real RunE against a workspace whose only
+// provider is a local server that counts requests, and returns the request
+// count with RunE's error. seam is installed as lateStopSeam for the call.
+func runWithFakeProvider(t *testing.T, seam func(dataDir string)) (int32, error) {
+	t.Helper()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, `{"error":{"message":"fake provider"}}`, http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	workspace, global, globalConfig := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	dataDir := filepath.Join(workspace, ".rush")
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	fixture := fmt.Sprintf(`{"options":{"disable_default_providers":true},"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[{"id":"m","name":"M","context_window":200000,"default_max_tokens":128}]}},"models":{"smart":{"provider":"local","model":"m"},"fast":{"provider":"local","model":"m"}}}`, server.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), []byte(fixture), 0o600))
+	old, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workspace))
+	t.Cleanup(func() { _ = os.Chdir(old) })
+	// Pre-initialise the once-only logger so setup does not open rush.log
+	// inside the temp directory (the handle would block its cleanup on Windows).
+	rushlog.Setup("", false)
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if !cmdkit.LoadOptionsInstalled() {
+		cmdkit.UseCommandLoadOptions(func(*cobra.Command) []config.LoadOption { return nil })
+		t.Cleanup(func() { cmdkit.UseCommandLoadOptions(nil) })
+	}
+	lateStopSeam = func() { seam(dataDir) }
+	t.Cleanup(func() { lateStopSeam = nil })
+
+	cmd := NewRunCmd()
+	cmd.Flags().String("cwd", workspace, "")
+	cmd.Flags().String("data-dir", dataDir, "")
+	require.NoError(t, cmd.Flags().Set("json", "true"))
+	require.NoError(t, cmd.Flags().Set("role", "fast"))
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetContext(t.Context())
+	runErr := cmd.RunE(cmd, []string{"hello"})
+	return requests.Load(), runErr
+}
+
+func TestRunCmdRunELateStopRefusesBeforeProviderRequest(t *testing.T) {
+	// Control: without a stop the same RunE reaches the provider, so a zero
+	// request count below cannot come from a fixture that never gets that far.
+	sent, err := runWithFakeProvider(t, func(string) {})
+	var refusal StopError
+	require.False(t, errors.As(err, &refusal), "control run must not be refused: %v", err)
+	require.Positive(t, sent, "control run must reach the provider: %v", err)
+
+	// Production-only revert check: calling the model without
+	// runWithFinalStopCheck in RunE sends a request and returns no StopError.
+	sent, err = runWithFakeProvider(t, func(dataDir string) {
+		require.NoError(t, stopctl.Write(dataDir, stopctl.Stop{
+			End: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Reason: "late maintenance",
+			CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+		}))
+	})
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Contains(t, refusal.Error(), ": late maintenance")
+	require.Zero(t, sent, "a stop set after the early check must prevent every provider request")
+}
+
+func TestCheckNewWorkGlobalStopPrecedesMalformedWorkspaceConfig(t *testing.T) {
+	workspace := t.TempDir()
+	global := t.TempDir()
+	globalConfig := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "rush.json"), []byte("{malformed"), 0o600))
+
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(global, stopctl.Stop{
+		End: end, Reason: "global maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "global",
+	}))
+
+	cmd := &cobra.Command{SilenceErrors: true}
+	cmd.Flags().Bool("json", false, "")
+	cmd.Flags().String("cwd", workspace, "")
+	cmd.Flags().String("data-dir", "", "")
+	err := CheckNewWork(cmd)
+	require.Error(t, err)
+	var refusal StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Equal(t, "rush is stopped until "+end.Local().Format(time.RFC3339)+": global maintenance", refusal.Error())
+}
+
+func TestCheckNewWorkMalformedGlobalStopIsUnreadable(t *testing.T) {
+	global := t.TempDir()
+	globalConfig := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	require.NoError(t, os.WriteFile(filepath.Join(global, stopctl.FileName), []byte("{malformed"), 0o600))
+
+	cmd := &cobra.Command{SilenceErrors: true}
+	cmd.Flags().Bool("json", false, "")
+	cmd.Flags().String("cwd", t.TempDir(), "")
+	cmd.Flags().String("data-dir", "", "")
+	err := CheckNewWork(cmd)
+	require.Error(t, err)
+	var refusal StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Contains(t, refusal.Error(), ": unreadable")
+}
+
+func TestCheckNewWorkWorktreeSkipsMainLocalStopButChecksGlobal(t *testing.T) {
+	workspace := t.TempDir()
+	global := t.TempDir()
+	globalConfig := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(filepath.Join(workspace, ".rush"), stopctl.Stop{
+		End: end, Reason: "main checkout maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+	}))
+
+	cmd := &cobra.Command{SilenceErrors: true}
+	cmd.Flags().Bool("json", false, "")
+	cmd.Flags().String("cwd", workspace, "")
+	cmd.Flags().String("data-dir", "", "")
+	cmd.Flags().String("worktree", "target", "")
+	require.NoError(t, CheckNewWork(cmd))
+
+	globalEnd := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(global, stopctl.Stop{
+		End: globalEnd, Reason: "global maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "global",
+	}))
+	err := CheckNewWork(cmd)
+	var refusal StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Contains(t, refusal.Error(), ": global maintenance")
+}
+
+func TestCheckNewWorkHonorsCwdAndDataDir(t *testing.T) {
+	old, err := os.Getwd()
+	require.NoError(t, err)
+	base := t.TempDir()
+	defer func() { _ = os.Chdir(old) }()
+	global := t.TempDir()
+	globalConfig := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DATA", global)
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfig)
+	t.Setenv("RUSH_GLOBAL_DIR", "")
+	cwd := filepath.Join(base, "workspace")
+	require.NoError(t, os.MkdirAll(cwd, 0o700))
+	data := filepath.Join(base, "custom")
+	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	require.NoError(t, stopctl.Write(data, stopctl.Stop{
+		End: end, Reason: "custom", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+	}))
+	cmd := &cobra.Command{SilenceErrors: true}
+	cmd.Flags().Bool("json", false, "")
+	cmd.Flags().String("cwd", cwd, "")
+	cmd.Flags().String("data-dir", data, "")
+	checkErr := CheckNewWork(cmd)
+	require.Error(t, checkErr)
+	require.Contains(t, checkErr.Error(), ": custom")
+}

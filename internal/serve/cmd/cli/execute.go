@@ -27,6 +27,7 @@ import (
 	journal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	out "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	proc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run"
 	"github.com/spf13/cobra"
 )
 
@@ -75,17 +76,20 @@ func commandErrorHandler(w io.Writer, styles fang.Styles, err error) {
 		return
 	}
 	var timeoutErr *app.RunTimeoutError
-	if !errors.As(err, &timeoutErr) {
-		fang.DefaultErrorHandler(w, styles, err)
+	if errors.As(err, &timeoutErr) {
+		fmt.Fprintf(w, "rush: %s; resume: %s; stored work remains in the session (rush sessions show/last)\n", timeoutErr.Error(), timeoutErr.ResumeCommand)
 		return
 	}
-	fmt.Fprintf(w, "rush: %s; resume: %s; stored work remains in the session (rush sessions show/last)\n", timeoutErr.Error(), timeoutErr.ResumeCommand)
+	var stopped run.StopError
+	if errors.As(err, &stopped) {
+		if !stopped.JSON {
+			fmt.Fprintln(w, stopped.Error())
+		}
+		return
+	}
+	fang.DefaultErrorHandler(w, styles, err)
 }
 
-// Execute runs the Rush CLI. It builds a fresh root via NewRootCmd() (the
-// former package-level rootCmd and its init-time construction are gone) and
-// hands it to fang. Behavior — arg handling, exit codes, journaling — is
-// unchanged.
 func Execute() {
 	defer recoverAndLogPanic()
 	// Apply --global-dir first, before fang.Execute and hence before any
@@ -131,6 +135,10 @@ func Execute() {
 	code, tokenCommand := out.TokensExitCode(os.Args[1:], err)
 	if err != nil && !tokenCommand {
 		code = 1
+		var stopped run.StopError
+		if errors.As(err, &stopped) {
+			code = stopped.ExitCode()
+		}
 	}
 	journal.FinalizeCommandJournalWithCode(os.Args[1:], err, code)
 	if err != nil {
@@ -354,6 +362,9 @@ func newLockRunCmd() *cobra.Command {
 		Long:    "`rush lock run` serializes expensive commands across checkouts/worktrees. Examples: `rush lock run go-build -- go build ./...`, `rush lock run go-test -- go test ./...`, `rush lock run go-vet -- go vet ./...`, `rush lock run golangci-lint -- golangci-lint run`. Do not write wrapper scripts. Waiters queue FIFO; holder PID, command line, start time, and checkout are recorded. Stuck is diagnosed from no CPU/I/O progress (default 10m idle), not wall-clock time alone. Progress is sampled across the holder's whole process tree with tree-wide CPU/I/O counters (child exit codes and thread wait reasons are not implemented). A diagnostic snapshot is saved to the lock record and printed to waiter stderr before action. Default `--on-stuck=wait` marks stuck, warns about every minute, never kills, and keeps the queue waiting. `release` quarantines the holder and advances the queue while leaving its tree running. `stop` is graceful-first; force termination requires `--force-safe`. `--timeout` is an upper bound triggering this same stuck handling, not a kill deadline. A gone holder tree is taken over without a kill; exit codes pass through. `rush lock list` shows holders/waiters with ages and snapshots. Bare numeric durations are minutes (90 means 90m); defaults: --timeout disabled, --wait 120m, --idle 10m. See `rush lock run --help` for options.",
 		Args:    cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := run.CheckNewWorkForLock(cmd); err != nil {
+				return err
+			}
 			name, argv := args[0], args[1:]
 			if len(argv) > 0 && argv[0] == "--" {
 				argv = argv[1:]
@@ -361,7 +372,7 @@ func newLockRunCmd() *cobra.Command {
 			if len(argv) == 0 {
 				return fmt.Errorf("command is required")
 			}
-			code, err := machinelock.RunWithOptions(cmd.Context(), name, machinelock.Record{Command: strings.Join(argv, " ")}, machinelock.Options{Wait: wait, Timeout: timeout, Idle: idle, OnStuck: machinelock.StuckAction(onStuck), ForceSafe: forceSafe}, argv, os.Stdout, os.Stderr)
+			code, err := machinelock.RunWithOptions(cmd.Context(), name, machinelock.Record{Command: strings.Join(argv, " ")}, machinelock.Options{Wait: wait, Timeout: timeout, Idle: idle, OnStuck: machinelock.StuckAction(onStuck), ForceSafe: forceSafe, AfterAcquire: func() error { return run.CheckNewWorkForLock(cmd) }}, argv, os.Stdout, os.Stderr)
 			if err != nil {
 				return err
 			}

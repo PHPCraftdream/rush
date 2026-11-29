@@ -1,0 +1,13 @@
+item	decision	evidence	exit_code
+design	Stop record per data directory (global and local); fail closed on an unreadable record; missing record creates nothing; per-record sidecar file lock in the record directory; stdlib PBKDF2 password lock	docs/plans/2026-11-28-stopcore-plan.md	n/a
+lock run admission	No trampoline; machinelock.Options.AfterAcquire hook rechecks the stop after the lock is acquired; error releases the lock and starts no child	machinelock lock.go hook; TestRunWithOptionsAfterAcquireErrorReleasesLock; TestLockRunQueuedWaiterRechecksStopAfterAcquire (real root command, queued waiter, marker file absent)	0
+run late gate	lateStopSeam between the early check and the final check in RunE; refusal before the first provider request	TestRunCmdRunELateStopRefusesBeforeProviderRequest (control run reaches the fake provider; stop run sends zero requests)	0
+no side effects	Check without a record does not create the data directory or a sidecar	TestCheckWithoutRecordCreatesNothing	0
+revert checks	Nine production-only mutations, each fails its covering test on an assertion and was restored: check creates files, global fail-open, local fail-open, lift without password, verify always true, lock run data directory, run data directory, mutate without lock, AfterAcquire skipped; plus RunE without the final gate and lock run without AfterAcquire	orchestrator run	0
+guards	entries, files, size 900, package names, layers (run without the go shim)	guards_all.sh	0
+go file counts	stopcontrol 2, machinelock 4, reports 11, run 13, cli 21	ls of each directory	0
+build	go build ./...	capm-wrapped	0
+vet	stopcontrol, machinelock, reports, run, cli on linux, darwin, windows	capm-wrapped	0
+tests	stopcontrol, machinelock, reports, run, cli; importers lockwrap, shellbg, sessions, serverctl/serve, batchclitest, clie2etest, cmdkit/out; root package test compile	capm-wrapped; serverctl/serve failed two timing-sensitive tests once under load (TestAPICLIEventsReplayExitsAfterIdleAndResumesFromAfter, TestExecuteServeAPIRealProcess), passed on rerun alone and as a whole package; recorded in the backlog	0
+lint	pinned golangci-lint on linux, darwin, windows over the five changed packages after fixing 4 findings (noctx x2, S1023, S1030)	0 issues x3	0
+not covered	Running agents are not interrupted by a stop (part 2); a malformed record needs a manual delete	docs/stop.md	n/a
