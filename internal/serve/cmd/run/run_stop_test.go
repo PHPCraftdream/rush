@@ -221,20 +221,30 @@ func TestRunCmdRunERefusesBeforeRunSetup(t *testing.T) {
 	require.Contains(t, envelope.Usage, "delta_cost_usd")
 }
 
+// fakeProviderRun is the outcome of one RunE call against the fake provider.
+type fakeProviderRun struct {
+	requests int32
+	output   string
+	dataDir  string
+	global   string
+	rerun    func() fakeProviderRun
+	err      error
+}
+
 // runWithFakeProvider drives the real RunE against a workspace whose only
 // provider is a local server that counts requests, and returns the request
 // count with RunE's error. seam is installed as lateStopSeam for the call.
-func runWithFakeProvider(t *testing.T, seam func(dataDir string)) (int32, error, string, string, string, func() (int32, error, string)) {
+func runWithFakeProvider(t *testing.T, seam func(dataDir string)) fakeProviderRun {
 	return runWithFakeProviderHandler(t, "", seam, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, `{"error":{"message":"fake provider"}}`, http.StatusBadRequest)
 	}))
 }
 
-func runWithFakeProviderHandler(t *testing.T, sessionID string, seam func(dataDir string), handler http.Handler) (int32, error, string, string, string, func() (int32, error, string)) {
+func runWithFakeProviderHandler(t *testing.T, sessionID string, seam func(dataDir string), handler http.Handler) fakeProviderRun {
 	return runWithFakeProviderHandlerRole(t, sessionID, "fast", seam, handler)
 }
 
-func runWithFakeProviderHandlerRole(t *testing.T, sessionID, role string, seam func(dataDir string), handler http.Handler) (int32, error, string, string, string, func() (int32, error, string)) {
+func runWithFakeProviderHandlerRole(t *testing.T, sessionID, role string, seam func(dataDir string), handler http.Handler) fakeProviderRun {
 	t.Helper()
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +275,7 @@ func runWithFakeProviderHandlerRole(t *testing.T, sessionID, role string, seam f
 	lateStopSeam = func() { seam(dataDir) }
 	t.Cleanup(func() { lateStopSeam = nil })
 
-	run := func() (int32, error, string) {
+	run := func() fakeProviderRun {
 		cmd := NewRunCmd()
 		cmd.Flags().String("cwd", workspace, "")
 		cmd.Flags().String("data-dir", dataDir, "")
@@ -284,31 +294,35 @@ func runWithFakeProviderHandlerRole(t *testing.T, sessionID, role string, seam f
 		cmd.SetErr(&bytes.Buffer{})
 		cmd.SetContext(t.Context())
 		runErr := cmd.RunE(cmd, []string{"hello"})
-		return requests.Load(), runErr, stdout.String()
+		return fakeProviderRun{requests: requests.Load(), output: stdout.String(), err: runErr}
 	}
-	count, runErr, captured := run()
-	return count, runErr, captured, dataDir, global, func() (int32, error, string) {
+	first := run()
+	first.dataDir, first.global = dataDir, global
+	first.rerun = func() fakeProviderRun {
 		lateStopSeam = nil
 		return run()
 	}
+	return first
 }
 
 func TestRunCmdRunELateStopRefusesBeforeProviderRequest(t *testing.T) {
 	// Control: without a stop the same RunE reaches the provider, so a zero
 	// request count below cannot come from a fixture that never gets that far.
-	sent, err, _, _, _, _ := runWithFakeProvider(t, func(string) {})
+	control := runWithFakeProvider(t, func(string) {})
+	sent, err := control.requests, control.err
 	var refusal StopError
 	require.False(t, errors.As(err, &refusal), "control run must not be refused: %v", err)
 	require.Positive(t, sent, "control run must reach the provider: %v", err)
 
 	// Production-only revert check: calling the model without
 	// runWithFinalStopCheck in RunE sends a request and returns no StopError.
-	sent, err, _, _, _, _ = runWithFakeProvider(t, func(dataDir string) {
+	late := runWithFakeProvider(t, func(dataDir string) {
 		require.NoError(t, stopctl.Write(dataDir, stopctl.Stop{
 			End: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Reason: "late maintenance",
 			CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
 		}))
 	})
+	sent, err = late.requests, late.err
 	require.ErrorAs(t, err, &refusal)
 	require.Equal(t, 75, refusal.ExitCode())
 	require.Contains(t, refusal.Error(), ": late maintenance")
@@ -368,9 +382,10 @@ func TestRunCmdRunELateStopDuringProviderStream(t *testing.T) {
 			return
 		}
 		_, _ = io.WriteString(w, "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"resumed\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
-		return
 	})
-	sent, err, output, dataDir, _, _ := runWithFakeProviderHandlerRole(t, "", "smart", func(path string) { dataDir = path }, provider)
+	streamed := runWithFakeProviderHandlerRole(t, "", "smart", func(path string) { dataDir = path }, provider)
+	sent, err, output := streamed.requests, streamed.err, streamed.output
+	dataDir = streamed.dataDir
 	var refusal StopError
 	require.ErrorAs(t, err, &refusal)
 	require.Equal(t, 75, refusal.ExitCode())

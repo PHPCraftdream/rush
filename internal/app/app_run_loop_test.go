@@ -176,8 +176,7 @@ func TestRunNonInteractive_StopDuringProviderStreamPreservesPartialText(t *testi
 	t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(globalRoot, "data"))
 	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(globalRoot, "config"))
 	streamStarted := make(chan struct{})
-	var h *loopHarness
-	h = newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, err := w.Write([]byte("data: " + admissionSSEText("partial", "partial answer") + "\n\n"))
 		require.NoError(t, err)
