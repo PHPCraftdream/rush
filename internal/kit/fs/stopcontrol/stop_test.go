@@ -120,6 +120,24 @@ func TestGlobalPrecedence(t *testing.T) {
 	}
 }
 
+func TestCheckWithoutRecordCreatesNothing(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DIR", filepath.Join(root, "global"))
+	t.Setenv("RUSH_GLOBAL_DATA", "")
+	t.Setenv("RUSH_GLOBAL_CONFIG", t.TempDir())
+	local := filepath.Join(root, "workspace", ".rush")
+	if s, active, err := Check(local); err != nil || active {
+		t.Fatalf("Check without records=(%+v,%v,%v)", s, active, err)
+	}
+	// Production-only revert check: taking the record lock before the existence
+	// test creates both directories and a sidecar, which fails this assertion.
+	for _, dir := range []string{local, filepath.Join(root, "global")} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("Check created %s (stat err %v)", filepath.Base(dir), err)
+		}
+	}
+}
+
 func TestMalformedCheckFailsClosed(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("RUSH_GLOBAL_DIR", root)
@@ -140,6 +158,26 @@ func TestMalformedCheckFailsClosed(t *testing.T) {
 	}
 	if _, _, err := ReadTarget(data, "global"); err == nil {
 		t.Fatal("ReadTarget must preserve malformed-record error")
+	}
+}
+
+func TestMalformedLocalCheckFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DIR", filepath.Join(root, "global"))
+	t.Setenv("RUSH_GLOBAL_DATA", "")
+	t.Setenv("RUSH_GLOBAL_CONFIG", t.TempDir())
+	local := filepath.Join(root, "workspace", ".rush")
+	if err := os.MkdirAll(local, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, FileName), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Production-only revert check: returning an absent stop for a local
+	// read error makes this assertion fail.
+	s, active, err := Check(local)
+	if err != nil || !active || s.Reason != "unreadable" || s.Scope != "local" {
+		t.Fatalf("Check must fail closed for a malformed local record: (%+v,%v,%v)", s, active, err)
 	}
 }
 

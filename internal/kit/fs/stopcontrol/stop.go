@@ -253,6 +253,12 @@ func invalidateCache(path string) {
 }
 
 func read(path, scope string) (Stop, bool, error) {
+	// A missing record needs no lock: a check must not create the data
+	// directory or a sidecar file just to learn that nothing is stopped.
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		invalidateCache(path)
+		return Stop{}, false, nil
+	}
 	unlock, err := lockPath(path)
 	if err != nil {
 		return Stop{}, false, err

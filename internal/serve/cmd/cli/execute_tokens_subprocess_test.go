@@ -20,8 +20,12 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run"
+	"github.com/stretchr/testify/require"
 )
 
 const executeHelperEnv = "RUSH_TEST_EXECUTE_HELPER"
@@ -773,4 +777,100 @@ func TestTokensInvocationIsCommandScoped(t *testing.T) {
 			t.Errorf("isTokensInvocation(%q) = %v, want %v (root %p)", tc.args, got, tc.want, root)
 		}
 	}
+}
+
+const lockMarkerEnv = "RUSH_TEST_LOCK_MARKER"
+
+// TestLockMarkerHelperProcess is the supervised child of the queued-waiter
+// test: it leaves a file behind only when it is actually started.
+func TestLockMarkerHelperProcess(t *testing.T) {
+	marker := os.Getenv(lockMarkerEnv)
+	if marker == "" {
+		return
+	}
+	if err := os.WriteFile(marker, []byte("ran"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLockRunQueuedWaiterRechecksStopAfterAcquire runs the real `rush lock run`
+// as a queued waiter: a stop set while it waits must refuse it with exit 75
+// once it acquires the lock, without starting the child. Production-only
+// revert check: dropping AfterAcquire from newLockRunCmd starts the child.
+func TestLockRunQueuedWaiterRechecksStopAfterAcquire(t *testing.T) {
+	_, workspace, _ := isolateLockEnv(t)
+	t.Setenv("RUSH_GLOBAL_DIR", t.TempDir())
+	lockRoot := t.TempDir() // machinelock keeps its queue under the temp directory
+	t.Setenv("TMPDIR", lockRoot)
+	t.Setenv("TMP", lockRoot)
+	t.Setenv("TEMP", lockRoot)
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	child := []string{exe, "-test.run=^TestLockMarkerHelperProcess$"}
+	lockArgs := func(name string) []string {
+		return append([]string{"--cwd", workspace, "lock", "run", name, "--wait", "60s", "--"}, child...)
+	}
+
+	// Control: with no stop the same command starts its child, so the absent
+	// marker below cannot come from a child that never works in this setup.
+	control := filepath.Join(workspace, "control-marker")
+	t.Setenv(lockMarkerEnv, control)
+	root := NewRootCmd()
+	root.SetArgs(lockArgs("queued-stop-control"))
+	require.NoError(t, root.ExecuteContext(t.Context()))
+	require.FileExists(t, control)
+
+	name := "queued-stop-recheck"
+	holder, err := machinelock.Acquire(t.Context(), name, machinelock.Record{Command: "test holder"}, 5*time.Second)
+	require.NoError(t, err)
+	held := true
+	t.Cleanup(func() {
+		if held {
+			_ = holder.Release()
+		}
+	})
+	marker := filepath.Join(workspace, "waiter-marker")
+	t.Setenv(lockMarkerEnv, marker)
+	done := make(chan error, 1)
+	go func() {
+		waiter := NewRootCmd()
+		waiter.SetArgs(lockArgs(name))
+		done <- waiter.ExecuteContext(t.Context())
+	}()
+	queued := false
+	for deadline := time.Now().Add(30 * time.Second); !queued && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		select {
+		case early := <-done:
+			t.Fatalf("the waiter finished before it queued: %v", early)
+		default:
+		}
+		entries, listErr := machinelock.List()
+		require.NoError(t, listErr)
+		for _, entry := range entries {
+			queued = queued || len(entry.Waiters) == 1
+		}
+	}
+	require.True(t, queued, "the waiter never queued behind the holder")
+
+	require.NoError(t, stopctl.Write(filepath.Join(workspace, ".rush"), stopctl.Stop{
+		End: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Reason: "stop while queued",
+		CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+	}))
+	require.NoError(t, holder.Release())
+	held = false
+
+	var waiterErr error
+	select {
+	case waiterErr = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the queued waiter did not finish after the holder released the lock")
+	}
+	var refusal run.StopError
+	require.ErrorAs(t, waiterErr, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Contains(t, refusal.Error(), ": stop while queued")
+	require.NoFileExists(t, marker, "the child must not start after a stop set while queued")
+	next, err := machinelock.Acquire(t.Context(), name, machinelock.Record{Command: "next"}, time.Second)
+	require.NoError(t, err, "the refused waiter must have released the lock")
+	require.NoError(t, next.Release())
 }
