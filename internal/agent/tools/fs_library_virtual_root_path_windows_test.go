@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/libraryroot"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -16,14 +18,14 @@ func TestLibraryVirtualRootContainmentIsCaseInsensitiveOnWindows(t *testing.T) {
 	if mixed == root {
 		mixed = strings.ToUpper(root)
 	}
-	require.True(t, pathIsUnderLibraryVirtualRoot(mixed, root))
-	require.True(t, pathIsUnderLibraryVirtualRoot(filepath.Join(mixed, "Child"), root))
+	require.True(t, libraryroot.IsUnderLibraryVirtualRoot(mixed, root))
+	require.True(t, libraryroot.IsUnderLibraryVirtualRoot(filepath.Join(mixed, "Child"), root))
 }
 
 func TestLibraryVirtualRootContainmentRecognizesExtendedDrivePath(t *testing.T) {
 	root := LibraryVirtualRoot
 	extended := `\\?\` + root
-	require.True(t, pathIsUnderLibraryVirtualRoot(extended, root))
-	require.True(t, pathIsUnderLibraryVirtualRoot(extended+`\child`, root))
-	require.False(t, pathIsUnderLibraryVirtualRoot(extended+"-sibling", root))
+	require.True(t, libraryroot.IsUnderLibraryVirtualRoot(extended, root))
+	require.True(t, libraryroot.IsUnderLibraryVirtualRoot(extended+`\child`, root))
+	require.False(t, libraryroot.IsUnderLibraryVirtualRoot(extended+"-sibling", root))
 }

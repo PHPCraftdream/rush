@@ -1,15 +1,16 @@
-//go:build !windows && !plan9 && !js && !wasip1
+//go:build windows
 
-package tools
+package regularopen
+
+// Package regularopen provides regular-file opening helpers.
 
 import (
 	"context"
 	"fmt"
 	"os"
-	"syscall"
 )
 
-func openRegularOSFile(ctx context.Context, path string) (*os.File, error) {
+func OpenRegularOSFile(ctx context.Context, path string) (*os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -20,7 +21,7 @@ func openRegularOSFile(ctx context.Context, path string) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("path is not a regular file")
 	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -35,18 +36,18 @@ func openRegularOSFile(ctx context.Context, path string) (*os.File, error) {
 	return file, nil
 }
 
-func openRegularAnchorFile(ctx context.Context, anchor *readAnchor) (*os.File, error) {
+func OpenRegularAnchorFile(ctx context.Context, root *os.Root, rootPath string) (*os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	info, err := anchor.root.Stat(anchor.rootPath())
+	info, err := root.Stat(rootPath)
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("path is not a regular file")
 	}
-	file, err := anchor.root.OpenFile(anchor.rootPath(), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := root.Open(rootPath)
 	if err != nil {
 		return nil, err
 	}

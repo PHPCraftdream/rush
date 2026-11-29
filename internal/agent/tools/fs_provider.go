@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/libraryroot"
+
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 )
 
@@ -79,7 +81,7 @@ func rejectRealDiskUnderLibraryVirtualRoot(disk DiskProvider, resolved string) e
 	if !IsOSDisk(disk) {
 		return nil
 	}
-	if !pathIsUnderLibraryVirtualRoot(resolved, LibraryVirtualRoot) {
+	if !libraryroot.IsUnderLibraryVirtualRoot(resolved, LibraryVirtualRoot) {
 		return nil
 	}
 	return fmt.Errorf(
