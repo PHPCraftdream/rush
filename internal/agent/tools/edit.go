@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
@@ -151,7 +153,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("file already exists: %s", filePath)), nil
 	} else if !os.IsNotExist(err) {
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to access file: %w", err)
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -205,7 +207,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 	if err = os.MkdirAll(dir, 0o755); err != nil {
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to create parent directories: %w", err)
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -218,7 +220,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 	}
 	err = fsext.AtomicWriteFile(filePath, []byte(content), 0o644)
 	if err != nil {
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -281,7 +283,7 @@ func findAndReplace(content, old, new string, replaceAll bool) (string, error) {
 // and records the read in the file tracker. Callers must convert line
 // endings before calling this function. It returns a Go error only for
 // contract-level-3 failures — media/resource write errors per
-// osFailureIsFatal, or a history-service failure; any other write or
+// regularopen.IsFatalOSFailure, or a history-service failure; any other write or
 // rename refusal comes back as a level-1 text-error response with a nil
 // error, so the model can correct the path and retry. Callers must check
 // both returns and hand an error response straight back to the model.
@@ -294,7 +296,7 @@ func commitFileChange(edit editContext, sessionID, filePath, oldContent, newCont
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 	if err := diskOrOS(edit.disk).WriteFile(edit.ctx, filePath, []byte(newContent), 0o644); err != nil {
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -341,7 +343,7 @@ func loadExistingFileWithReadRefresh(edit editContext, filePath, sessionError st
 		if os.IsNotExist(err) {
 			return "", "", false, false, fantasy.NewTextErrorResponse(fmt.Sprintf("file not found: %s", filePath)), nil
 		}
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return "", "", false, false, fantasy.ToolResponse{}, fmt.Errorf("failed to access file: %w", err)
 		}
 		return "", "", false, false, fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -380,7 +382,7 @@ func loadExistingFileWithReadRefresh(edit editContext, filePath, sessionError st
 
 	content, err := os.ReadFile(filePath)
 	if err != nil {
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return "", "", false, false, fantasy.ToolResponse{}, fmt.Errorf("failed to read file: %w", err)
 		}
 		return "", "", false, false, fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -703,7 +705,7 @@ func fsReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 		}
 		return outcomes, nil
 	case statErr != nil:
-		if osFailureIsFatal(statErr) {
+		if regularopen.IsFatalOSFailure(statErr) {
 			return nil, &FSBatchAbortError{Err: fmt.Errorf("failed to access file: %w", statErr)}
 		}
 		for i := range outcomes {
@@ -746,7 +748,7 @@ func fsReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 
 	content, readErr := disk.ReadFile(ctx, group.Path)
 	if readErr != nil {
-		if osFailureIsFatal(readErr) {
+		if regularopen.IsFatalOSFailure(readErr) {
 			return nil, &FSBatchAbortError{Err: fmt.Errorf("failed to read file: %w", readErr)}
 		}
 		for i := range outcomes {

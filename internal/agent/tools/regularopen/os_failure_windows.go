@@ -1,6 +1,6 @@
 //go:build windows
 
-package tools
+package regularopen
 
 import (
 	"errors"
@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// osFailureIsFatal is the Windows half of the errno split of the stat/read
+// IsFatalOSFailure is the Windows half of the errno split of the stat/read
 // sites in this package (view.go, edit.go, write.go, multiedit.go),
 // applying the retry-invariance criterion of the tool error contract in
 // tools.go: fatal if and only if no resent input and no passage of time
@@ -45,7 +45,7 @@ import (
 // ERROR_PATH_NOT_FOUND(3) — none of those land in the fatal set, which is
 // intentional: only measured native media/resource codes may end a run.
 // The Unix twin of this split lives in os_failure_unix.go.
-func osFailureIsFatal(err error) bool {
+func IsFatalOSFailure(err error) bool {
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
 		switch errno {
@@ -67,13 +67,13 @@ func osFailureIsFatal(err error) bool {
 	return false
 }
 
-// configureRunCommandProcess makes ctx cancellation (job_kill and the
+// ConfigureRunCommandProcess makes ctx cancellation (job_kill and the
 // terminate_and_wake timeout, task #1023 §3) tree-kill a run_command child
 // on Windows via taskkill /F /T instead of just the direct process. Mirrors
 // internal/agent/tools/mcp/process_other.go's configureStdioProcess (its
 // Windows build) -- same orphan-leak shape (a build tool or installer
 // spawning a detached helper), same fix.
-func configureRunCommandProcess(cmd *exec.Cmd) {
+func ConfigureRunCommandProcess(cmd *exec.Cmd) {
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil

@@ -16,6 +16,8 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
@@ -789,7 +791,7 @@ func (r *ownedReadCloser) Close() error {
 }
 
 func openOwnedRegularOSFile(ctx context.Context, path string) (io.ReadCloser, error) {
-	file, err := openRegularOSFile(ctx, path)
+	file, err := regularopen.OpenRegularOSFile(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -797,7 +799,7 @@ func openOwnedRegularOSFile(ctx context.Context, path string) (io.ReadCloser, er
 }
 
 func openOwnedRegularAnchorFile(ctx context.Context, anchor *readAnchor) (io.ReadCloser, error) {
-	file, err := openRegularAnchorFile(ctx, anchor)
+	file, err := regularopen.OpenRegularAnchorFile(ctx, anchor.root, anchor.rootPath())
 	if err != nil {
 		return nil, err
 	}

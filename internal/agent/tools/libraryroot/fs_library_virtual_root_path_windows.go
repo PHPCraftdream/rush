@@ -1,13 +1,13 @@
 //go:build windows
 
-package tools
+package libraryroot
 
 import (
 	"path/filepath"
 	"strings"
 )
 
-func pathIsUnderLibraryVirtualRoot(path, root string) bool {
+func IsUnderLibraryVirtualRoot(path, root string) bool {
 	path = normalizeWindowsLibraryPath(path)
 	root = normalizeWindowsLibraryPath(root)
 	return path == root || strings.HasPrefix(path, root+`\`)
