@@ -18,7 +18,7 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 	db, err := driver.Open(dsn, func(c *sqlite3.Conn) error {
 		// Set pragmas for better performance via _pragma query params.
 		// Format: PRAGMA name = value;
-		for _, p := range pragmaList {
+		for _, p := range writerPragmas(dbPath) {
 			if err := c.Exec(fmt.Sprintf("PRAGMA %s = %s;", p.name, p.value)); err != nil {
 				return fmt.Errorf("failed to set pragma %q: %w", p.name, err)
 			}
@@ -44,10 +44,8 @@ func OpenReadDB(dbPath string) (*sql.DB, error) {
 	dsn := fmt.Sprintf("file:%s?_txlock=deferred&mode=ro", dbPath)
 	db, err := driver.Open(dsn, func(c *sqlite3.Conn) error {
 		for _, p := range pragmaList {
-			if p.name == "journal_mode" {
-				// journal_mode is a file-wide property already set by the
-				// writer; setting it again on a read-only connection would
-				// require a write the mode=ro connection can't perform.
+			if p.name == "journal_mode" || p.name == "auto_vacuum" {
+				// Both are file properties set by the writer and cannot be changed on a read-only handle.
 				continue
 			}
 			if err := c.Exec(fmt.Sprintf("PRAGMA %s = %s;", p.name, p.value)); err != nil {

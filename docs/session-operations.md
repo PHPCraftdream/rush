@@ -53,7 +53,7 @@ Every report ends with the same total line — `scanned N sessions: M with findi
 
 ## The two compaction boundaries
 
-Model-context compaction summarizes an existing session's conversation history; SQLite `VACUUM` reclaims free database pages. They are different operations. With no session argument, `rush sessions compact` retains its database-only `VACUUM` behavior. Database `--dry-run` can checkpoint the WAL, so it is not side-effect-free.
+Model-context compaction summarizes an existing session's conversation history; SQLite `VACUUM` reclaims free database pages. They are different operations. With no session argument, `rush sessions compact` converts old `NONE` stores to `INCREMENTAL` and performs explicit `VACUUM`. New stores reclaim eligible free pages automatically after purge/gc; those commands accept `--no-reclaim`. Database `--dry-run` can checkpoint the WAL, so it is not side-effect-free.
 
 For model-history compaction, target an existing session explicitly:
 

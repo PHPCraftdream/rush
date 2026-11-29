@@ -13,7 +13,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	sessbatch "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/batch"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
 	"github.com/spf13/cobra"
 )
 
@@ -43,6 +45,7 @@ used through neither wait for one of those. This flag is a separate, opt-in, one
 not a replacement for either.
 
 Use --dry-run to print what would be deleted (or purged) without deleting.
+Use --no-reclaim to skip both incremental reclamation and the legacy NONE-store compact hint.
 Use --max-sessions to cap the number of SESSION deletions per run (does not
 bound --jobs-older-than's purge).
 Use --json to emit one JSON object per deleted (or would-be-deleted) session;
@@ -78,6 +81,7 @@ func NewSessionsGcCmd(setup func(*cobra.Command) (*app.App, error)) *cobra.Comma
 		sessionsGcCmd.Flags().String("jobs-older-than", "", "Also purge finished, debt-free batch work older than this (e.g. 3d, 12h); empty = only the fixed 7-day retention (web server every 60s, each rush run at start and every 60s while it runs)")
 		sessionsGcCmd.Flags().Int("max-sessions", 0, "Maximum number of sessions to delete (0 = unlimited)")
 		sessionsGcCmd.Flags().Bool("json", false, "Emit one JSON object per deleted session (plus a job-count summary line with --jobs-older-than)")
+		sessionsGcCmd.Flags().Bool("no-reclaim", false, "Skip reclaim and the legacy NONE-store compact hint")
 	})
 	cmd := cmdkit.DeepFreshCmd(sessionsGcCmd)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
@@ -101,6 +105,7 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 	jobsOlderThanStr, _ := cmd.Flags().GetString("jobs-older-than")
 	maxSessions, _ := cmd.Flags().GetInt("max-sessions")
 	asJSON, _ := cmd.Flags().GetBool("json")
+	noReclaim, _ := cmd.Flags().GetBool("no-reclaim")
 
 	olderThan, err := parseDurationDays(olderThanStr)
 	if err != nil {
@@ -182,11 +187,13 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 	// --jobs-older-than` with nothing to collect on the session side still
 	// performs job retention. The batch retention API (R10c) owns the
 	// cutoff policy; no legacy ledger table is queried.
+	var batchAffectedTotal int64
 	if purgeJobs {
 		batchAffected, batchErr := sessbatch.GcBatchRetention(cmd.Context(), a, dryRun, jobsOlderThan)
 		if batchErr != nil {
 			return fmt.Errorf("--jobs-older-than (batch retention): %w", batchErr)
 		}
+		batchAffectedTotal = batchAffected
 		if asJSON {
 			if err := json.NewEncoder(os.Stdout).Encode(gcBatchRetentionSummary{
 				Kind: "batch_retention", DryRun: dryRun, OlderThan: jobsOlderThanStr, BatchNodes: batchAffected,
@@ -207,7 +214,9 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 		if !asJSON {
 			fmt.Println("(nothing to collect)")
 		}
-		return nil
+		if batchAffectedTotal == 0 {
+			return nil
+		}
 	}
 
 	// Rule 1's classification is exactly MessageCount == 0 (classifyForGC)
@@ -216,6 +225,7 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 	// so a session holding only system messages has MessageCount > 0 and
 	// is kept.
 
+	deletedSessions := 0
 	for _, item := range toDelete {
 		if dryRun {
 			if asJSON {
@@ -236,6 +246,7 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 			fmt.Fprintf(os.Stderr, "warning: failed to delete session %s: %v\n", item.ID, err)
 			continue
 		}
+		deletedSessions++
 		if asJSON {
 			if err := json.NewEncoder(os.Stdout).Encode(item); err != nil {
 				return err
@@ -250,17 +261,70 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 		if !dryRun {
 			prefix = "deleted"
 		}
-		fmt.Fprintf(os.Stderr, "%s %d session(s)\n", prefix, len(toDelete))
+		fmt.Fprintf(os.Stderr, "%s %d session(s)\n", prefix, map[bool]int{true: len(toDelete), false: deletedSessions}[dryRun])
 	}
 
-	// Point at `rush sessions compact` when this run left enough free
-	// pages behind: gc moves rows to the freelist but never shrinks the
-	// file (#1161).
-	if !dryRun && !asJSON && len(toDelete) > 0 {
-		CompactHint(cmd.Context(), a.DB())
+	// Reclaim only after actual deletions. Liveness is a fail-closed skip, not
+	// a failure of the already-completed deletion command.
+	if !dryRun && !noReclaim && (deletedSessions > 0 || batchAffectedTotal > 0) {
+		stats, err := dbconn.Stats(cmd.Context(), a.DB())
+		if err != nil {
+			return fmt.Errorf("read session store mode: %w", err)
+		}
+		shouldReclaim := dbconn.ShouldReclaim(stats) ||
+			(stats.AutoVacuum == "NONE" && dbconn.ReclaimThresholdExceeded(stats))
+		if !shouldReclaim {
+			return nil
+		}
+		batchOffenders, batchErr := sessbatch.CompactBatchLiveSessions(cmd.Context(), a, a.Config().Options.DataDirectory)
+		if batchErr != nil {
+			if !asJSON {
+				fmt.Fprintf(os.Stderr, "reclaim skipped: live work could not be verified (%v)\n", batchErr)
+			}
+			return nil
+		}
+		if len(batchOffenders) > 0 {
+			if !asJSON {
+				fmt.Fprintf(os.Stderr, "reclaim skipped: live work (%s)\n", strings.Join(batchOffenders, ", "))
+			}
+			return nil
+		}
+		if liveErr := sesskit.ReclaimLiveWorkRefusal(a.Config().Options.DataDirectory, reclaimOwnHostID(a)); liveErr != nil {
+			if !asJSON {
+				fmt.Fprintf(os.Stderr, "reclaim skipped: live work (%v)\n", liveErr)
+			}
+			return nil
+		}
+		if stats.AutoVacuum == "NONE" {
+			if !asJSON {
+				// Setup resolved --cwd to an absolute path and changed into it; the working directory is the right target for a copied command.
+				cwd, _ := os.Getwd()
+				fmt.Fprintf(os.Stderr, "session store: %d free pages; estimated reclaim %s; run 'rush sessions compact --data-dir %q --cwd %q'\n", stats.FreelistCount, sesskit.HumanBytes(stats.FreeBytes), a.Config().Options.DataDirectory, cwd)
+			}
+			return nil
+		}
+		if !asJSON {
+			fmt.Fprintf(os.Stderr, "reclaiming eligible free pages: %d (%s)\n", stats.FreelistCount, sesskit.HumanBytes(stats.FreeBytes))
+		}
+		if err := sesskit.ReclaimStore(cmd.Context(), a.DB(), false, func(format string, args ...any) { fmt.Fprintf(os.Stderr, format, args...) }); err != nil {
+			if sesskit.IsCheckpointBusy(err) {
+				if !asJSON {
+					fmt.Fprintln(os.Stderr, "free pages were released; the file shrinks at the next WAL checkpoint (a reader holds the WAL now)")
+				}
+				return nil
+			}
+			return fmt.Errorf("reclaim session store: %w", err)
+		}
 	}
 
 	return nil
+}
+
+func reclaimOwnHostID(a *app.App) string {
+	if a == nil || a.BatchHostStore() == nil {
+		return ""
+	}
+	return a.BatchHostStore().HostID()
 }
 
 // classifyForGC returns a human-readable reason if the session should be
