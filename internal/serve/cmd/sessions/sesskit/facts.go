@@ -5,6 +5,7 @@ package sesskit
 import (
 	"context"
 	"database/sql"
+	"fmt"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -260,7 +261,31 @@ func BatchRuntimeFacts(ctx context.Context, a *app.App, dataDir string, ids []st
 	return ReduceBatchSessionFacts(ctx, reader, session.NewBatchStore(conn), db.New(conn), ids)
 }
 
-// FillBatchQuestionFromPending parses the owner's pending unbound
+// ReclaimBatchLiveSessions is the shared store-wide reclaim gate. Any held,
+// unknown, or delivery-debt-bearing batch state fails closed.
+func ReclaimBatchLiveSessions(ctx context.Context, a *app.App, dataDir string) ([]string, error) {
+	if a == nil || a.Sessions == nil {
+		return nil, fmt.Errorf("batch gate: session store unavailable")
+	}
+	sessions, err := a.Sessions.ListAll(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("batch gate: list sessions: %w", err)
+	}
+	ids := make([]string, 0, len(sessions))
+	for _, s := range sessions {
+		ids = append(ids, s.ID)
+	}
+	facts := BatchRuntimeFacts(ctx, a, dataDir, ids)
+	var offenders []string
+	for _, s := range sessions {
+		f := facts[s.ID]
+		if f.Live || f.Unknown || f.GuardDebt {
+			offenders = append(offenders, s.ID)
+		}
+	}
+	return offenders, nil
+}
+
 // child_question notices with the batch frame parser and records the first
 // parsable one on the session-level facts. A read error or an unparsable
 // frame leaves the generic note, never a guess.

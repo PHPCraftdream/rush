@@ -36,9 +36,9 @@ Search:      grep <pattern> (message text), diff <id> (files touched),
 Orchestrate: cancel <id> (graceful DB-flag stop), fork <id> [--at N],
              inject <id> (message into a session from another process),
              tree (parent-child hierarchy), gc (garbage-collect stale)
-Cleanup:     purge <age> [--matching <glob>], kill <id> (force-unlock),
-             reap (remove all orphan locks),
-             compact (rebuild the session store: VACUUM the freelist #1161)`,
+Cleanup:     purge <age> [--matching <glob>] [--no-reclaim], kill <id> (force-unlock),
+             reap (remove all orphan locks), gc [--no-reclaim],
+             compact (convert legacy store and VACUUM; reclaim threshold: >20% or >256 MiB)`,
 }
 
 var (
@@ -68,7 +68,7 @@ func NewSessionsCmd() *cobra.Command {
 		sessionsDeleteCmd := sessclean.NewSessionsDeleteCmd(cmdkit.SetupApp)
 		sessionsTailCmd := sessscan.NewSessionsTailCmd(cmdkit.SetupApp)
 		sessionsLastCmd := sessscan.NewSessionsLastCmd()
-		sessionsPurgeCmd := sesslocks.NewSessionsPurgeCmd(sessclean.CompactHint)
+		sessionsPurgeCmd := sesslocks.NewSessionsPurgeCmd()
 		sessionsWatchCmd := sesslive.NewSessionsWatchCmd()
 		sessionsPickCmd := sesslive.NewSessionsPickCmd()
 		sessionsCacheCmd := sessstate.NewSessionsCacheCmd(cmdkit.SetupApp)

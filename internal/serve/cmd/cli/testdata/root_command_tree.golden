@@ -436,6 +436,7 @@ sessions gc|--dry-run||bool|false
 sessions gc|--jobs-older-than||string|
 sessions gc|--json||bool|false
 sessions gc|--max-sessions||int|0
+sessions gc|--no-reclaim||bool|false
 sessions gc|--older-than||string|7d
 sessions gc|gc
 sessions grep|--json||bool|false
@@ -468,6 +469,7 @@ sessions pick|--tail||bool|false
 sessions pick|pick
 sessions purge|--dry-run||bool|false
 sessions purge|--matching||string|
+sessions purge|--no-reclaim||bool|false
 sessions purge|--yes||bool|false
 sessions purge|purge <age>
 sessions reap|--all||bool|false
