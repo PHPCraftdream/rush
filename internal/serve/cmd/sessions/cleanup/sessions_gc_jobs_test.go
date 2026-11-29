@@ -52,6 +52,7 @@ func isolatedGcBatchOwnerEnv(t *testing.T) (a *app.App, shutdownSeed func(), cmd
 				var rows []string
 				rowsSQL, queryErr := app.DB().QueryContext(context.Background(), `SELECT printf("node=%s state=%s control=%s updated_at=%d notice_selected=%d notice_state=%s delivery=%s wake=%d reacted=%d", node_id, state, control_state, updated_at, notice_selected, notice_state, delivery, wake, reacted) FROM batch_nodes ORDER BY node_id`)
 				if queryErr == nil {
+					defer rowsSQL.Close()
 					for rowsSQL.Next() {
 						var row string
 						if scanErr := rowsSQL.Scan(&row); scanErr == nil {
@@ -61,7 +62,6 @@ func isolatedGcBatchOwnerEnv(t *testing.T) (a *app.App, shutdownSeed func(), cmd
 						}
 					}
 					t.Logf("all batch rows after command SetupApp: %v; rows_err=%v", rows, rowsSQL.Err())
-					_ = rowsSQL.Close()
 				} else {
 					t.Logf("command setup batch row query error: %v", queryErr)
 				}
@@ -169,13 +169,13 @@ func TestGcJobsOnlyDeletionRunsStoreReclaim(t *testing.T) {
 	var beforeRows []string
 	rows, err := a.DB().QueryContext(context.Background(), `SELECT printf("node=%s root=%s kind=%s state=%s control=%s updated_at=%d outcome=%s/%s notice_selected=%d notice=%s/%s cause=%s sequence=%d ordinal=%d delivery=%s wake=%d reacted=%d", node_id, root_id, kind, state, control_state, updated_at, outcome_state, outcome_code, notice_selected, notice_kind, notice_state, notice_cause, notice_sequence, notice_ordinal, delivery, wake, reacted) FROM batch_nodes WHERE owner_session_id=? ORDER BY node_id`, owner)
 	require.NoError(t, err)
+	defer rows.Close()
 	for rows.Next() {
 		var row string
 		require.NoError(t, rows.Scan(&row))
 		beforeRows = append(beforeRows, row)
 	}
 	require.NoError(t, rows.Err())
-	require.NoError(t, rows.Close())
 	t.Logf("jobs retention count immediately before shutdown: %d; owner batch rows: %v", jobCount, beforeRows)
 	dataDir := a.Config().Options.DataDirectory
 	fileBefore, err := os.Stat(storepath.ActivePath(dataDir))
@@ -192,13 +192,13 @@ func TestGcJobsOnlyDeletionRunsStoreReclaim(t *testing.T) {
 	var postShutdownRows []string
 	rows, err = conn.QueryContext(context.Background(), `SELECT printf("node=%s root=%s kind=%s state=%s control=%s updated_at=%d outcome=%s/%s notice_selected=%d notice=%s/%s cause=%s sequence=%d ordinal=%d delivery=%s wake=%d reacted=%d", node_id, root_id, kind, state, control_state, updated_at, outcome_state, outcome_code, notice_selected, notice_kind, notice_state, notice_cause, notice_sequence, notice_ordinal, delivery, wake, reacted) FROM batch_nodes WHERE owner_session_id=? ORDER BY node_id`, owner)
 	require.NoError(t, err)
+	defer rows.Close()
 	for rows.Next() {
 		var row string
 		require.NoError(t, rows.Scan(&row))
 		postShutdownRows = append(postShutdownRows, row)
 	}
 	require.NoError(t, rows.Err())
-	require.NoError(t, rows.Close())
 	t.Logf("jobs retention count after shutdown before RunE: %d; owner batch rows: %v", jobCountAfterShutdown, postShutdownRows)
 	require.Positive(t, jobCountAfterShutdown, "jobs retention must still select rows after seed shutdown")
 	require.NoError(t, db.ReleaseConn(conn))
@@ -219,10 +219,10 @@ func TestGcJobsOnlyDeletionRunsStoreReclaim(t *testing.T) {
 	require.Less(t, after.Bytes, before.Bytes)
 	require.NotEmpty(t, stdout)
 	var batchRowsAfter int
-	require.NoError(t, conn.QueryRow("SELECT count(*) FROM batch_nodes WHERE owner_session_id=?", owner).Scan(&batchRowsAfter))
+	require.NoError(t, conn.QueryRowContext(t.Context(), "SELECT count(*) FROM batch_nodes WHERE owner_session_id=?", owner).Scan(&batchRowsAfter))
 	require.Zero(t, batchRowsAfter, "finished batch rows must be deleted")
 	var sessions int
-	require.NoError(t, conn.QueryRow("SELECT count(*) FROM sessions WHERE id=?", owner).Scan(&sessions))
+	require.NoError(t, conn.QueryRowContext(t.Context(), "SELECT count(*) FROM sessions WHERE id=?", owner).Scan(&sessions))
 	require.Equal(t, 1, sessions)
 }
 
