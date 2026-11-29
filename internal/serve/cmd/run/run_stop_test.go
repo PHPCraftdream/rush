@@ -66,7 +66,12 @@ func TestLocalStopUsesLinkedWorktreeDataDirectory(t *testing.T) {
 	resolved, err := config.ResolveDataDirectory(linked, "")
 	require.NoError(t, err)
 	wantDataDir := filepath.Join(main, ".rush")
-	require.Equal(t, wantDataDir, resolved)
+	// Identity, not string equality: a Windows temp path may use an 8.3 short name.
+	wantInfo, err := os.Stat(wantDataDir)
+	require.NoError(t, err)
+	gotInfo, err := os.Stat(resolved)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(wantInfo, gotInfo), "resolved data directory %s must be the main checkout data directory %s", resolved, wantDataDir)
 	end := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
 	require.NoError(t, stopctl.Write(resolved, stopctl.Stop{
 		End: end, Reason: "linked worktree maintenance", CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
