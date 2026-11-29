@@ -125,7 +125,7 @@ func TestWriterPragmaOrderAndConditionalModes(t *testing.T) {
 				require.NoError(t, err)
 				for _, stmt := range strings.Split(tc.seed, ";") {
 					if strings.TrimSpace(stmt) != "" {
-						_, err = seed.Exec(stmt)
+						_, err = seed.ExecContext(t.Context(), stmt)
 						require.NoError(t, err)
 					}
 				}
@@ -148,16 +148,16 @@ func TestWriterPragmaOrderAndConditionalModes(t *testing.T) {
 			}
 			db, err := OpenDB(path)
 			require.NoError(t, err)
-			require.NoError(t, db.Ping())
+			require.NoError(t, db.PingContext(t.Context()))
 			var mode int
-			require.NoError(t, db.QueryRow("PRAGMA auto_vacuum").Scan(&mode))
+			require.NoError(t, db.QueryRowContext(t.Context(), "PRAGMA auto_vacuum").Scan(&mode))
 			require.Equal(t, tc.want, mode)
 			require.NoError(t, db.Close())
 			reopened, err := OpenDB(path)
 			require.NoError(t, err)
 			defer reopened.Close()
-			require.NoError(t, reopened.Ping())
-			require.NoError(t, reopened.QueryRow("PRAGMA auto_vacuum").Scan(&mode))
+			require.NoError(t, reopened.PingContext(t.Context()))
+			require.NoError(t, reopened.QueryRowContext(t.Context(), "PRAGMA auto_vacuum").Scan(&mode))
 			require.Equal(t, tc.want, mode, "mode persists after close/reopen")
 		})
 	}

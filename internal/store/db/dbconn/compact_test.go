@@ -35,9 +35,9 @@ func compactLegacyFixtureDB(t *testing.T, dataDir string) (*sql.DB, map[string]i
 	t.Helper()
 	conn, err := sql.Open("sqlite", storepath.ActivePath(dataDir))
 	require.NoError(t, err)
-	_, err = conn.Exec("CREATE TABLE legacy_rows(id INTEGER PRIMARY KEY, value TEXT)")
+	_, err = conn.ExecContext(t.Context(), "CREATE TABLE legacy_rows(id INTEGER PRIMARY KEY, value TEXT)")
 	require.NoError(t, err)
-	_, err = conn.Exec("INSERT INTO legacy_rows VALUES (1, 'preserve')")
+	_, err = conn.ExecContext(t.Context(), "INSERT INTO legacy_rows VALUES (1, 'preserve')")
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 	conn, err = Connect(context.Background(), dataDir)
@@ -73,19 +73,20 @@ func bloatTable(t *testing.T, conn *sql.DB, wantBytes int) {
 
 func mainTableCounts(t *testing.T, conn *sql.DB) map[string]int64 {
 	t.Helper()
-	rows, err := conn.Query("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+	rows, err := conn.QueryContext(t.Context(), "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")
 	require.NoError(t, err)
+	defer rows.Close()
 	var names []string
 	for rows.Next() {
 		var name string
 		require.NoError(t, rows.Scan(&name))
 		names = append(names, name)
 	}
-	require.NoError(t, rows.Close())
+	require.NoError(t, rows.Err())
 	counts := make(map[string]int64)
 	for _, name := range names {
 		var count int64
-		require.NoError(t, conn.QueryRow("SELECT count(*) FROM \""+strings.ReplaceAll(name, "\"", "\"\"")+"\"").Scan(&count))
+		require.NoError(t, conn.QueryRowContext(t.Context(), "SELECT count(*) FROM \""+strings.ReplaceAll(name, "\"", "\"\"")+"\"").Scan(&count))
 		if count > 0 {
 			counts[name] = count
 		}
@@ -349,9 +350,9 @@ func TestExistingNoneDatabaseKeepsModeUntilCompact(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ReleaseAll(dataDir)) })
 	// Build a production-shaped main schema before switching the file to NONE.
-	_, err = conn.Exec("INSERT INTO sessions(id,title,created_at,updated_at) VALUES('conversion-session','keep',1,1)")
+	_, err = conn.ExecContext(t.Context(), "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('conversion-session','keep',1,1)")
 	require.NoError(t, err)
-	_, err = conn.Exec("INSERT INTO messages(session_id,role,parts,created_at,updated_at) VALUES('conversion-session','user','[]',1,1)")
+	_, err = conn.ExecContext(t.Context(), "INSERT INTO messages(session_id,role,parts,created_at,updated_at) VALUES('conversion-session','user','[]',1,1)")
 	require.NoError(t, err)
 	if _, err := Stats(context.Background(), conn); err != nil {
 		t.Fatal(err)
@@ -359,9 +360,9 @@ func TestExistingNoneDatabaseKeepsModeUntilCompact(t *testing.T) {
 	require.NoError(t, ReleaseAll(dataDir))
 	legacy, err := sql.Open("sqlite", storepath.ActivePath(dataDir))
 	require.NoError(t, err)
-	_, err = legacy.Exec("PRAGMA auto_vacuum=NONE")
+	_, err = legacy.ExecContext(t.Context(), "PRAGMA auto_vacuum=NONE")
 	require.NoError(t, err)
-	_, err = legacy.Exec("VACUUM")
+	_, err = legacy.ExecContext(t.Context(), "VACUUM")
 	require.NoError(t, err)
 	require.NoError(t, legacy.Close())
 	conn, err = Connect(context.Background(), dataDir)

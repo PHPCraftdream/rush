@@ -207,9 +207,9 @@ func TestSessionsCompactCmdRun_JSONFieldsConsistent(t *testing.T) {
 
 func TestSessionsCompactCmdRun_ConvertsLowFreelistLegacyStore(t *testing.T) {
 	_, seed, run := isolatedCompactEnv(t)
-	_, err := seed.DB().Exec("PRAGMA auto_vacuum=NONE")
+	_, err := seed.DB().ExecContext(t.Context(), "PRAGMA auto_vacuum=NONE")
 	require.NoError(t, err)
-	_, err = seed.DB().Exec("VACUUM")
+	_, err = seed.DB().ExecContext(t.Context(), "VACUUM")
 	require.NoError(t, err)
 	before, err := dbconn.Stats(context.Background(), seed.DB())
 	require.NoError(t, err)
@@ -226,9 +226,9 @@ func TestSessionsCompactCmdRun_ForceCannotConvertLegacyWithLiveSessionLock(t *te
 	// REVERT CHECK (requirement 2): allowing --force to bypass live-work
 	// protection permits unsafe legacy conversion and violates the mode assertion.
 	dataDir, seed, run := isolatedCompactEnv(t)
-	_, err := seed.DB().Exec("PRAGMA auto_vacuum=NONE")
+	_, err := seed.DB().ExecContext(t.Context(), "PRAGMA auto_vacuum=NONE")
 	require.NoError(t, err)
-	_, err = seed.DB().Exec("VACUUM")
+	_, err = seed.DB().ExecContext(t.Context(), "VACUUM")
 	require.NoError(t, err)
 	holder, err := sessionlock.TryAcquireSessionLock(dataDir, "legacy-convert-live-session")
 	require.NoError(t, err)
@@ -243,9 +243,9 @@ func TestSessionsCompactCmdRun_ForceCannotConvertLegacyWithLiveSessionLock(t *te
 
 func TestSessionsCompactCmdRun_LegacyLiveHostCannotForceConversion(t *testing.T) {
 	dataDir, seed, run := isolatedCompactEnv(t)
-	_, err := seed.DB().Exec("PRAGMA auto_vacuum=NONE")
+	_, err := seed.DB().ExecContext(t.Context(), "PRAGMA auto_vacuum=NONE")
 	require.NoError(t, err)
-	_, err = seed.DB().Exec("VACUUM")
+	_, err = seed.DB().ExecContext(t.Context(), "VACUUM")
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(sessionhosts.HostsDir(dataDir), 0o755))
 	holder, err := filelock.TryAcquireFileLock(sessionhosts.HostLockPath(dataDir, "legacy-convert-live-host"))

@@ -21,18 +21,18 @@ func TestReclaimStoreCheckpointBusyReportsRetrySentinel(t *testing.T) {
 	path := storepath.ActivePath(dataDir)
 	writer, err := sql.Open("sqlite", path)
 	require.NoError(t, err)
-	_, err = writer.Exec("PRAGMA auto_vacuum=INCREMENTAL")
+	_, err = writer.ExecContext(t.Context(), "PRAGMA auto_vacuum=INCREMENTAL")
 	require.NoError(t, err)
-	_, err = writer.Exec("PRAGMA journal_mode=WAL")
+	_, err = writer.ExecContext(t.Context(), "PRAGMA journal_mode=WAL")
 	require.NoError(t, err)
-	_, err = writer.Exec("CREATE TABLE reclaim_probe(id INTEGER PRIMARY KEY, payload BLOB)")
+	_, err = writer.ExecContext(t.Context(), "CREATE TABLE reclaim_probe(id INTEGER PRIMARY KEY, payload BLOB)")
 	require.NoError(t, err)
 	payload := make([]byte, 64*1024)
 	for range 64 {
-		_, err = writer.Exec("INSERT INTO reclaim_probe(payload) VALUES (?)", payload)
+		_, err = writer.ExecContext(t.Context(), "INSERT INTO reclaim_probe(payload) VALUES (?)", payload)
 		require.NoError(t, err)
 	}
-	_, err = writer.Exec("DELETE FROM reclaim_probe")
+	_, err = writer.ExecContext(t.Context(), "DELETE FROM reclaim_probe")
 	require.NoError(t, err)
 	require.NoError(t, dbconn.CheckpointTruncate(context.Background(), writer))
 
@@ -43,11 +43,11 @@ func TestReclaimStoreCheckpointBusyReportsRetrySentinel(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 	var count int
-	require.NoError(t, tx.QueryRow("SELECT count(*) FROM reclaim_probe").Scan(&count))
+	require.NoError(t, tx.QueryRowContext(t.Context(), "SELECT count(*) FROM reclaim_probe").Scan(&count))
 
 	var output strings.Builder
 	err = ReclaimStore(context.Background(), writer, false, func(format string, args ...any) {
-		output.WriteString(fmt.Sprintf(format, args...))
+		fmt.Fprintf(&output, format, args...)
 	})
 	require.NoError(t, err)
 	require.Contains(t, output.String(), "the file shrinks at the next WAL checkpoint (a reader holds the WAL now)")
