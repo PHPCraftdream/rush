@@ -1,6 +1,6 @@
 //go:build windows
 
-package tools
+package regularopen
 
 import (
 	"fmt"
@@ -71,7 +71,7 @@ func TestOSFailureIsFatal_Windows(t *testing.T) {
 		},
 	}
 	for _, tc := range fatal {
-		require.True(t, osFailureIsFatal(tc.err),
+		require.True(t, IsFatalOSFailure(tc.err),
 			"expected fatal: %s", tc.desc)
 	}
 
@@ -126,7 +126,7 @@ func TestOSFailureIsFatal_Windows(t *testing.T) {
 		},
 	}
 	for _, tc := range recoverable {
-		require.False(t, osFailureIsFatal(tc.err),
+		require.False(t, IsFatalOSFailure(tc.err),
 			"expected recoverable: %s", tc.desc)
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -244,7 +246,7 @@ func TestAnchoredReadConsumesOpenedHandleAfterPathReplacement(t *testing.T) {
 	require.NoError(t, err)
 	defer root.Close()
 
-	file, err := openRegularAnchorFile(t.Context(), &readAnchor{root: root, rel: "file.txt", path: path})
+	file, err := regularopen.OpenRegularAnchorFile(t.Context(), root, "file.txt")
 	require.NoError(t, err)
 	defer file.Close()
 
