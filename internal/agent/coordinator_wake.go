@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -459,6 +460,18 @@ func (c *coordinator) automaticTurnsHeld(sessionID string) bool {
 // (drain_attempt.go).
 
 func (c *coordinator) wakeSession(ctx context.Context, sessionID string, fact bool) error {
+	// Check global and then the data directory of the owner that would receive
+	// this wake. Keep the durable notice pending; recheck is the existing retry.
+	if _, stopped, _ := stopctl.Check(""); stopped {
+		c.addToRecheckSet(sessionID)
+		return nil
+	}
+	if owner, ok := c.agentFor(sessionID).(*sessionAgent); ok && owner.dataDir != "" {
+		if _, stopped, _ := stopctl.Check(owner.dataDir); stopped {
+			c.addToRecheckSet(sessionID)
+			return nil
+		}
+	}
 	return wakectl.WakeSession(c.wakeLaunchPorts(), ctx, sessionID, fact)
 }
 

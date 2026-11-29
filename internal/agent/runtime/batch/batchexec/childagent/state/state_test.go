@@ -3,10 +3,24 @@ package state
 import (
 	"context"
 	"testing"
+	"time"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
+
+func TestScopeResultPreservesTypedStop(t *testing.T) {
+	stop := stopctl.Stop{End: time.Now().Add(time.Hour), Reason: "maintenance", Scope: "local"}
+	err := &stopctl.ErrStopped{Stop: stop}
+	result := ScopeResult(fantasy.ToolResponse{}, jobbatch.Outcome{}, err, true)
+	require.Equal(t, jobbatch.StateFailed, result.State)
+	require.Equal(t, "stopped", result.Code)
+	require.Contains(t, result.Summary, "maintenance")
+	require.Contains(t, result.Summary, "rush is stopped until")
+}
 
 func TestContextIdentityAndValueSnapshots(t *testing.T) {
 	inv := BridgeInvocation{RegistryID: "pinned", MessageID: "m", AgentDepthSet: true}

@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -28,20 +29,12 @@ var (
 	// cliDBRetryPause bounds how fast the loop re-polls after a transient
 	// scope-read failure (doc sec.3.5: "a DB read error is a retry with a
 	// pause, never a silent skip").
-	cliDBRetryPause = 500 * time.Millisecond
-	// cliLockBusyRetryOverallLimit bounds how long a run of consecutive Drain
-	// REFUSALS (session lock held by another process, an unwritable lock dir,
-	// a provider that is not configured, peak hours, ...) or setup failures is
-	// retried before the run gives up with that error. A refusal is paced by
-	// the launch gate (drainRefusalPauseLoop), a setup failure by
-	// cliSetupRetryPause; neither by anything else in this loop.
+	cliDBRetryPause              = 500 * time.Millisecond
 	cliLockBusyRetryOverallLimit = 30 * time.Second
 	// cliQueuedDrainPause is the wait after a Drain that queued behind another
 	// owner (it ran no turn of its own and cannot be accounted here).
 	cliQueuedDrainPause = 500 * time.Millisecond
-	// cliSetupRetryPause paces the retry of a Drain that failed in setup before
-	// any turn (no launch gate stands behind such a failure; the streak is
-	// bounded by cliLockBusyRetryOverallLimit).
+	// cliSetupRetryPause paces a Drain that failed before launch.
 	cliSetupRetryPause = 500 * time.Millisecond
 )
 
@@ -65,18 +58,6 @@ func flushLoopExit(output io.Writer, mode RunMode, final *RunResult, lastBuffere
 		}
 	}
 	return nil
-}
-
-// sleepOrCtxDone sleeps for d, or returns false early if ctx is done first.
-func sleepOrCtxDone(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }
 
 // loopTotals accumulates what EVERY real turn of one invocation did, so any
@@ -596,6 +577,11 @@ func (l *cliLoop) firstTurnPhase() cliStepResult {
 	if result != nil && result.SessionID != "" {
 		l.sessionID = result.SessionID
 	}
+	var stopped *toolwrap.ErrStopped
+	if errors.As(err, &stopped) {
+		final, exitErr := l.exit(err, "stopped")
+		return cliStepResult{ev: evFirstDead, final: final, err: exitErr}
+	}
 	// Every later turn is a Drain: empty prompt, on the resolved session.
 	l.prompt, l.continueSessionID, l.useLast = "", l.sessionID, false
 	// Doc sec.3.8: a "session lock busy" refusal of the user's own turn fails
@@ -665,6 +651,13 @@ func (l *cliLoop) drainPhase() cliStepResult {
 		final, exitErr := l.turnCanceled(result, buffered, err, usageBefore)
 		return cliStepResult{ev: evDrainCanceled, final: final, err: exitErr}
 	}
+	// Stop can arrive after the step admission check while the provider call is
+	// in flight. Re-read before classifying a failed turn as retryable.
+	if stopErr := l.stopError(); stopErr != nil {
+		l.tot.add(result)
+		final, exitErr := l.exitPrecheck(stopErr)
+		return cliStepResult{ev: evScopeStop, final: final, err: exitErr}
+	}
 	// A Drain that crossed the run's budget ends the run: its result is not the
 	// answer, and no further paid turn follows.
 	if !agent.IsDrainNotAttempted(err) && !errors.Is(err, ErrRunQueued) {
@@ -684,6 +677,10 @@ func (l *cliLoop) drainPhase() cliStepResult {
 // afterDrain classifies one finished Drain iteration. done reports that the
 // loop must end now (the refusal budget ran out) with exitErr.
 func (l *cliLoop) afterDrain(result *RunResult, err error, buffered *bytes.Buffer, usageBefore usageMark) (done bool, exitErr error) {
+	var stopped *toolwrap.ErrStopped
+	if errors.As(err, &stopped) {
+		return true, err
+	}
 	switch verdict := classifyDrainOutcome(result, err); verdict {
 	case drainQueued:
 		// It queued behind another owner (or the Drain found nothing visible to
@@ -873,16 +870,4 @@ func (l *cliLoop) nextStep() (step cliStep, why string, err error) {
 			return stepExit, "", nil
 		}
 	}
-}
-
-// noticePaced prints one stderr line per failed attempt, naming the error and
-// when the retry comes (R3C-8): the wait can last up to two minutes. A refusal
-// has its own line (afterDrain) and clears failedAttempt.
-func (l *cliLoop) noticePaced(state agent.CLIScopeState) {
-	if l.streak.failed == nil || state.RetryAt.IsZero() || state.RetryAt.Equal(l.streak.pacedNoticeAt) {
-		return
-	}
-	l.streak.pacedNoticeAt = state.RetryAt
-	fmt.Fprintf(l.errOut(), "rush run: session %q: the reaction turn failed (%v); retrying at %s\n",
-		l.sessionID, l.streak.failed, state.RetryAt.Format(time.RFC3339))
 }
