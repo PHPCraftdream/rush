@@ -270,6 +270,7 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 	if isStopped {
 		reason = "stopped"
 	}
+	// Fork patch (orchestrator UX): the ask_question tool force-finishes
 	// the turn with message.FinishReasonError (see AddFinish in agent.go's
 	// awaitingErr branch) — there is no separate FinishReason for it, so
 	// finalReason/reason land on the generic "error" above just like a

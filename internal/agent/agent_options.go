@@ -142,7 +142,9 @@ func (a *sessionAgent) effectiveStopToolGrace() time.Duration {
 	return stopToolGraceDefault
 }
 
-// Effective timeout and duration resolution folds configured overrides onto defaults.
+// Effective timeout and duration resolution: these helpers fold the agent's
+// configured overrides (SessionAgentOptions fields, SetTimeoutOptions) onto
+// the package-level defaults, one resolved value per Run()/runTurn() call.
 // SetTimeoutOptions configures the stream watchdog deadline extension.
 // Fork patch: batch 8.
 func (a *sessionAgent) SetTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {

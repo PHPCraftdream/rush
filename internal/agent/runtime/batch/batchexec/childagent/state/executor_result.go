@@ -26,6 +26,9 @@ func ScopeResult(response fantasy.ToolResponse, declared jobbatch.Outcome, turnE
 	case isStopped(turnErr):
 		r.State, r.Code = jobbatch.StateFailed, "stopped"
 		r.Summary = turnErr.Error()
+		// The envelope below must carry the reason: delivery prefers it, and an
+		// empty response would reach the parent as a non-error result.
+		response = fantasy.NewTextErrorResponse(turnErr.Error())
 	case stopped && (errors.Is(turnErr, context.Canceled) || errors.Is(turnErr, context.DeadlineExceeded)):
 		r.State = jobbatch.StateCancelled
 	case turnErr != nil:

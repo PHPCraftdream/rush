@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
 )
@@ -457,4 +459,60 @@ func TestWriteEndedReasonWithRetry_FreshBudgetPerAttempt(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.EqualValues(t, endedReasonWriteAttempts, attempts.Load())
+}
+
+// stoppedReviewerHost answers the reviewer turn the way a stop that landed
+// during the review does: a result already marked "error" and the typed stop.
+type stoppedReviewerHost struct {
+	LoopHost
+	sessionID string
+	stop      *toolwrap.ErrStopped
+}
+
+func (h *stoppedReviewerHost) executeRun(_ context.Context, req RunRequest) (*RunResult, error) {
+	if req.onSessionResolved != nil {
+		if err := req.onSessionResolved(h.sessionID); err != nil {
+			return nil, err
+		}
+	}
+	return &RunResult{SessionID: h.sessionID, ReviewVerdict: "error", ExitReason: "stopped", Error: h.stop.Error()}, h.stop
+}
+
+// A stop that interrupts the reviewer pass ends the run stopped with the
+// reason: the primary answer stays, no review verdict is attached and the run
+// does not exit clean.
+//
+// Revert-check: removing closePhase's typed-stop case sends the result into
+// closeReviewerError, which exits nil with ReviewVerdict="error".
+func TestClosePhaseReviewerStopEndsRunStopped(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, _ http.ResponseWriter, _ []byte, _ bool, _ int) {
+		t.Fatal("LoopHost owns all requests in this host-only regression")
+	})
+	stop := &toolwrap.ErrStopped{Stop: stopctl.Stop{End: time.Now().Add(time.Hour), Reason: "maintenance", Scope: "global"}}
+	host := &stoppedReviewerHost{LoopHost: h.app.loopHost(), sessionID: h.sessionID, stop: stop}
+	h.app.config.SetSelectedModelRuntime(config.SelectedModelTypeReviewer, config.SelectedModel{Provider: "openaicompat", Model: "reviewer-probe"})
+	var output bytes.Buffer
+	l := &cliLoop{
+		env: h.app.runEnv(), host: host, source: driverSource(t, h.app), ctx: t.Context(),
+		sessionID: h.sessionID, output: &output, mode: RunModeJSON,
+		overrides: RunOverrides{ModelRole: config.SelectedModelTypeSmart},
+		final:     &RunResult{SessionID: h.sessionID, FinalText: "primary answer"},
+	}
+
+	step := l.closePhase()
+	require.Equal(t, evCloseEnded, step.ev)
+	var stopped *toolwrap.ErrStopped
+	require.ErrorAs(t, step.err, &stopped)
+	require.Equal(t, "stopped", step.final.ExitReason)
+	require.Contains(t, step.final.Error, "maintenance")
+	require.Equal(t, "primary answer", step.final.FinalText)
+	require.Empty(t, step.final.ReviewVerdict)
+}
+
+// Revert-check: dropping the typed-stop guard from reviewFailureKeepsPrimary
+// makes ExecuteRun keep the primary answer and exit clean after a stop.
+func TestReviewFailureKeepsPrimaryExcludesStop(t *testing.T) {
+	stop := &toolwrap.ErrStopped{Stop: stopctl.Stop{End: time.Now().Add(time.Hour), Reason: "maintenance", Scope: "global"}}
+	require.False(t, reviewFailureKeepsPrimary(t.Context(), stop))
+	require.True(t, reviewFailureKeepsPrimary(t.Context(), errors.New("provider failed")))
 }
