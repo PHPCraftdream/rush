@@ -1,6 +1,6 @@
 //go:build windows
 
-package tools
+package regularopen
 
 import (
 	"context"
@@ -14,10 +14,10 @@ func TestOpenRegularFileRejectsWindowsNonregularPath(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	_, err := openRegularOSFile(context.Background(), filepath.Join(dir, "missing-parent", "file"))
+	_, err := OpenRegularOSFile(context.Background(), filepath.Join(dir, "missing-parent", "file"))
 	require.Error(t, err)
-	_, err = openRegularOSFile(context.Background(), dir)
+	_, err = OpenRegularOSFile(context.Background(), dir)
 	require.Error(t, err)
-	_, err = openRegularOSFile(context.Background(), "NUL")
+	_, err = OpenRegularOSFile(context.Background(), "NUL")
 	require.Error(t, err, "reserved device paths must fail closed before any read")
 }

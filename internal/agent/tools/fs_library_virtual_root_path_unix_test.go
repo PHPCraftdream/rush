@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/libraryroot"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,5 +17,5 @@ func TestLibraryVirtualRootContainmentIsCaseSensitiveOnUnix(t *testing.T) {
 	if upper == root {
 		t.Skip("sentinel has no letters to vary in case")
 	}
-	require.False(t, pathIsUnderLibraryVirtualRoot(upper, root))
+	require.False(t, libraryroot.IsUnderLibraryVirtualRoot(upper, root))
 }

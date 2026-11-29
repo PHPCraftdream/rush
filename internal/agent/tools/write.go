@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
@@ -159,7 +161,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	if _, err := os.Stat(params.FilePath); err == nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("file already exists: %s", params.FilePath)), nil
 	} else if !os.IsNotExist(err) {
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to access file: %w", err)
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -170,7 +172,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	// Create parent directories
 	dir := filepath.Dir(params.FilePath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to create parent directories: %w", err)
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -233,7 +235,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	}
 	err = fsext.AtomicWriteFile(params.FilePath, []byte(currentContent), 0o644)
 	if err != nil {
-		if osFailureIsFatal(err) {
+		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -467,7 +469,7 @@ func NewWriteTool(
 					return fantasy.NewTextErrorResponse(writeShrinkRefusal(WriteToolName, "edit or multiedit", filePath, len(oldContent), len(params.Content))), nil
 				}
 			} else if !os.IsNotExist(err) {
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error checking file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -521,7 +523,7 @@ func NewWriteTool(
 			}
 
 			if err = os.MkdirAll(dir, 0o755); err != nil {
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error creating directory: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -534,7 +536,7 @@ func NewWriteTool(
 			}
 			err = fsext.AtomicWriteFile(filePath, []byte(params.Content), 0o644)
 			if err != nil {
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error writing file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(

@@ -19,6 +19,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+
 	"charm.land/fantasy"
 	md "github.com/JohannesKaufmann/html-to-markdown"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -172,7 +174,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 
 			// Create parent directories if they don't exist
 			if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("failed to create parent directories: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -189,7 +191,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			// enough that buffering the whole body first would be wasteful.
 			tmpFile, err := os.CreateTemp(filepath.Dir(filePath), filepath.Base(filePath)+".*.tmp")
 			if err != nil {
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("failed to create output file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -207,7 +209,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			if err != nil {
 				tmpFile.Close()
 				cleanupTmp()
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -227,7 +229,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			if err := tmpFile.Chmod(0o644); err != nil {
 				tmpFile.Close()
 				cleanupTmp()
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("failed to set output file permissions: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -237,7 +239,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			if err := tmpFile.Sync(); err != nil {
 				tmpFile.Close()
 				cleanupTmp()
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("failed to flush output file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -246,7 +248,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			}
 			if err := tmpFile.Close(); err != nil {
 				cleanupTmp()
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("failed to close output file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -259,7 +261,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			}
 			if err := os.Rename(tmpPath, filePath); err != nil {
 				cleanupTmp()
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("failed to finalize downloaded file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(

@@ -1,6 +1,6 @@
 //go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly || solaris
 
-package tools
+package regularopen
 
 import (
 	"context"
@@ -19,7 +19,7 @@ func TestOpenRegularFileRejectsUnixFIFOWithoutBlocking(t *testing.T) {
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Skipf("FIFO unavailable: %v", err)
 	}
-	_, err := openRegularOSFile(context.Background(), path)
+	_, err := OpenRegularOSFile(context.Background(), path)
 	require.Error(t, err)
 	require.False(t, os.IsNotExist(err), "FIFO should be rejected as nonregular")
 }
