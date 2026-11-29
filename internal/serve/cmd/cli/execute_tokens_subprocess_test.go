@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -37,7 +38,7 @@ func TestExecuteHelperProcess(t *testing.T) {
 	if err := json.Unmarshal([]byte(os.Getenv(executeHelperEnv+"_ARGS")), &args); err != nil {
 		t.Fatal(err)
 	}
-	os.Args = append([]string{"rush"}, args...)
+	os.Args = append([]string{os.Args[0]}, args...)
 	Execute()
 	os.Exit(0)
 }
@@ -56,7 +57,7 @@ func TestExecuteTokenExitAndJournal(t *testing.T) {
 		{"usage error", []string{"tokens", "create", "--name", "x", "--scope", "bogus"}, 2},
 		{"success", []string{"tokens", "list"}, 0},
 		{"verify broken input", []string{"verify", "guards", "", "--json"}, 3},
-		{"lock run child status passes through", []string{"lock", "run", "verify-exit-test", "--", "git", "--definitely-invalid-option"}, 129},
+		{"lock-run command status passes through", []string{"lock", "run", "verify-exit-test", "--", "git", "--definitely-invalid-option"}, 129},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := t.TempDir()
@@ -71,6 +72,9 @@ func TestExecuteTokenExitAndJournal(t *testing.T) {
 				}
 			}
 			args := append([]string(nil), tc.args...)
+			if tc.name == "lock-run command status passes through" {
+				args[2] = fmt.Sprintf("verify-exit-test-%d", os.Getpid())
+			}
 			if tc.name == "verify broken input" {
 				args[2] = filepath.Join(base, "nonexistent-repo")
 			}

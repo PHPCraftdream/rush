@@ -30,7 +30,7 @@ var runCmd = &cobra.Command{
 	Use:     "run [prompt...]",
 	Args:    cobra.ArbitraryArgs,
 	Short:   "Run a single non-interactive prompt",
-	Long:    runLongHelp,
+	Long:    runLongHelp + "\n\nA stop refusal exits with code 75.",
 	Example: runExample,
 	RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 		// FIRST, before any slow boot work (config load, MCP init): if all
@@ -39,6 +39,9 @@ var runCmd = &cobra.Command{
 		// via CTRL_CLOSE_EVENT. See console_detach_windows.go — this kill
 		// is unavoidable from a ctrl handler and has hit runs mid-boot.
 		cliproc.MaybeDetachConsole()
+		if err := CheckNewWork(cmd); err != nil {
+			return err
+		}
 		var (
 			quiet, _            = cmd.Flags().GetBool("quiet")
 			verbose, _          = cmd.Flags().GetBool("verbose")
@@ -279,6 +282,13 @@ var runCmd = &cobra.Command{
 			if err := applyRunWorktreeDataDir(cmd, wt.mainRoot, sessionID); err != nil {
 				return err
 			}
+			cwd, err := os.Getwd()
+			if err != nil {
+				return fmt.Errorf("resolve worktree directory: %w", err)
+			}
+			if err := CheckWorktreeStop(cmd, cwd, dataFlag(cmd)); err != nil {
+				return err
+			}
 		}
 
 		a, err := setupRunApp(cmd, asJSON, sessionID)
@@ -391,7 +401,9 @@ var runCmd = &cobra.Command{
 		res, runErr := runfinish.RunGatedNonInteractive(ctx, a.Config().Options.AgentFinalizationEnabled(),
 			a.FinalizationTerminalGate, sessionID, os.Stdout,
 			func(out io.Writer) (*app.RunResult, error) {
-				return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
+				return runWithFinalStopCheck(cmd, a.Config().Options.DataDirectory, nil, func() (*app.RunResult, error) {
+					return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
+				})
 			})
 		// Fork patch: --fail-on-review maps a "fail" reviewer verdict
 		// to a dedicated exit code. Guarded by runErr == nil so a run
