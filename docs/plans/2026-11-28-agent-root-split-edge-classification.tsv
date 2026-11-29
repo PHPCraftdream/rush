@@ -1,0 +1,11 @@
+scope	status	count/evidence	limitation
+Declarations	COMPLETE BOUNDED SCOPE	2,002 unique package-level declaration rows; stable offsets disambiguate blank identifiers.	Root production package only.
+Uses edges	COMPLETE BOUNDED SCOPE	4,329 typed object-identity edges; orientation caller/use declaration -> referenced declaration.	No UNKNOWN endpoints within emitted Uses edges; omitted edge classes are separately stated.
+Selections	SEPARATE	9,595 FieldVal/MethodVal/MethodExpr rows in selections.tsv.	Not joined to Uses edges; fields not top-level declarations.
+Defs	NOT LEDGERED	Info.Defs used to locate package declarations only.	Local Defs omitted.
+Implicits	NOT LEDGERED	Info.Implicits omitted.	No implicit nodes.
+Interface satisfaction	PARTIAL	Implements scanned for root Hosts and imported CoordinatorPort against root scope candidates.	Not external implementers and not joined to Uses graph.
+Imports	PARTIAL	103 root package imports.	No full module graph; SCC excludes imports.
+SCC	USES-ONLY PARTIAL	Tarjan yields one 2-node SCC: coordinator.go#type:coordinator;finalization_wiring.go#type:finalizationWiring.	No selectors/Defs/Implicits/interfaces/imports/tests/external nodes joined.
+Degree counts	USES-ONLY	outdegree 0: 495; indegree 0: 684; isolated 77. Direction caller -> dependency.	Not dead-code or movable-leaf classifications.
+Tests/external callers	NOT LOADED	packages.Load Tests=false; pattern ./internal/agent only.	No test variants or external package clients.

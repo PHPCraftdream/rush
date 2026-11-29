@@ -1,0 +1,5 @@
+condition	root_source_files	root_child_dirs	direct_elements	lf_lines	remaining_files_reference
+current	54	6	60	32291	inventory.tsv
+slice1 accepted	53	6	59	32263	inventory.tsv minus batch_question_rebuild.go
+slice2 accepted after 1	52	6	58	32049	inventory.tsv minus batch_question_rebuild.go and arbiter_component.go
+slice3 accepted after 1 and 2	51	6	57	31882	inventory.tsv minus batch_question_rebuild.go, arbiter_component.go, prompts.go

@@ -13,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/google/uuid"
 )
 
@@ -44,7 +45,8 @@ func init() {
 // BatchStore is inert persistence. It neither executes work nor chooses outcomes.
 // The supplied DB is the single-connection writer; no store locks span I/O.
 type BatchStore struct {
-	writer *sql.DB
+	writer    *sql.DB
+	busyRetry batchBeginRetry
 	// reader is the optional read pool for pure read snapshots. nil (or
 	// equal to writer, the degraded mode where the read pool failed to
 	// open) keeps the pre-PD11B behaviour exactly: read txs on the writer.
@@ -64,6 +66,80 @@ func NewBatchStoreWithReader(writer, reader *sql.DB) *BatchStore {
 		return &BatchStore{writer: writer}
 	}
 	return &BatchStore{writer: writer, reader: reader}
+}
+
+func (s *BatchStore) beginCommitTx(ctx context.Context) (*sql.Tx, error) {
+	return s.writer.BeginTx(ctx, nil)
+}
+
+func (s *BatchStore) beginAuthorityTx(ctx context.Context, writer *sql.DB) (*sql.Tx, error) {
+	return writer.BeginTx(ctx, nil)
+}
+
+const batchBeginRetryAttempts = migrater.SQLiteBusyRetryAttempts
+
+var batchBeginRetryWaits = migrater.SQLiteBusyRetryWaits()
+
+type batchBeginRetry struct {
+	attempts     int
+	waits        []time.Duration
+	sleep        func(context.Context, time.Duration) error
+	onBegin      func(int)
+	jitter       func(time.Duration) time.Duration
+	afterBegin   func(*sql.Tx) error
+	beforeCommit func(*sql.Tx) error
+}
+
+func (r batchBeginRetry) policy() batchBeginRetry {
+	if r.attempts <= 0 {
+		r.attempts = batchBeginRetryAttempts
+	}
+	if r.waits == nil {
+		r.waits = batchBeginRetryWaits[:]
+	}
+	if r.sleep == nil {
+		r.sleep = func(ctx context.Context, d time.Duration) error {
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+				return nil
+			}
+		}
+	}
+	return r
+}
+
+func (r batchBeginRetry) sqlitePolicy() migrater.SQLiteBusyRetryPolicy {
+	p := r.policy()
+	return migrater.SQLiteBusyRetryPolicy{
+		Attempts:   p.attempts,
+		Waits:      p.waits,
+		Pause:      p.sleep,
+		Jitter:     p.jitter,
+		OnBegin:    p.onBegin,
+		AfterBegin: p.afterBegin,
+	}
+}
+
+func shouldRetryBusy(phase jobbatch.CommitPhase, err error) bool {
+	return phase == jobbatch.CommitPhaseAcquire && migrater.IsTypedSQLiteBusy(err)
+}
+
+func (r batchBeginRetry) run(ctx context.Context, w *sql.DB, body func(*sql.Tx) error) error {
+	p := r.policy()
+	_, err := migrater.RetrySQLiteBusyTransaction(ctx, r.sqlitePolicy(), func() (*sql.Tx, error) { return w.BeginTx(ctx, nil) }, func(tx *sql.Tx) error {
+		if err := body(tx); err != nil {
+			return err
+		}
+		if p.beforeCommit != nil {
+			return p.beforeCommit(tx)
+		}
+		return nil
+	})
+	return err
 }
 
 // beginReadTx opens the read-only transaction used by pure read paths: on
@@ -139,11 +215,16 @@ func (s *BatchStore) ReserveIdentity(ctx context.Context, p BatchReservation) (B
 		return BatchReservationResult{}, err
 	}
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhaseAcquire)
-	tx, err := s.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return BatchReservationResult{}, err
-	}
-	defer tx.Rollback()
+	var result BatchReservationResult
+	err := s.busyRetry.run(ctx, s.writer, func(tx *sql.Tx) error {
+		var bodyErr error
+		result, bodyErr = s.reserveIdentityTx(ctx, p, tx)
+		return bodyErr
+	})
+	return result, err
+}
+
+func (s *BatchStore) reserveIdentityTx(ctx context.Context, p BatchReservation, tx *sql.Tx) (BatchReservationResult, error) {
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhaseStatements)
 	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{p.Owner}, p.finalizationAdmission); err != nil {
 		return BatchReservationResult{}, err
@@ -188,9 +269,6 @@ func (s *BatchStore) ReserveIdentity(ctx context.Context, p BatchReservation) (B
 		return BatchReservationResult{}, err
 	}
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhaseCommit)
-	if err = tx.Commit(); err != nil {
-		return BatchReservationResult{}, err
-	}
 	return BatchReservationResult{Snapshot: snapshot, Attached: attached}, nil
 }
 
@@ -254,11 +332,11 @@ func (s *BatchStore) Project(ctx context.Context, p BatchProjection) error {
 		return err
 	}
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhaseAcquire)
-	tx, err := s.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return s.busyRetry.run(ctx, s.writer, func(tx *sql.Tx) error { return s.projectTx(ctx, p, tx) })
+}
+
+func (s *BatchStore) projectTx(ctx context.Context, p BatchProjection, tx *sql.Tx) error {
+	var err error
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhaseStatements)
 	owners := make([]string, 0, len(p.Roots))
 	for _, root := range p.Roots {
@@ -279,7 +357,7 @@ func (s *BatchStore) Project(ctx context.Context, p BatchProjection) error {
 		}
 	}
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhaseCommit)
-	return tx.Commit()
+	return nil
 }
 
 func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p BatchRootProjection, sequence int64, advance bool) error {
