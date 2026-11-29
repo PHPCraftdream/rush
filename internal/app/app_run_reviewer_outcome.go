@@ -301,7 +301,9 @@ func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, bas
 		if res == nil {
 			res = &RunResult{SessionID: parentID}
 		}
-		if !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) && ctx.Err() == nil {
+		if errors.As(runErr, new(*toolwrap.ErrStopped)) {
+			// A stop is not a review failure: no verdict, no warning.
+		} else if !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) && ctx.Err() == nil {
 			recordReviewFailure(res, stderr, runErr)
 		} else {
 			res.ReviewVerdict = "error"
@@ -608,6 +610,7 @@ func reviewerToolCallCount(env RunEnv, ctx context.Context, sessionID string) (c
 // branch before the failure fallback.
 func reviewFailureKeepsPrimary(runCtx context.Context, err error) bool {
 	return err != nil && runCtx.Err() == nil &&
+		!errors.As(err, new(*toolwrap.ErrStopped)) &&
 		!errors.Is(err, ErrRunQueued) &&
 		!errors.Is(err, agent.ErrSessionBusy) &&
 		!turnRefusedByOwner(err)

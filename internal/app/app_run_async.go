@@ -29,12 +29,20 @@ var (
 	// cliDBRetryPause bounds how fast the loop re-polls after a transient
 	// scope-read failure (doc sec.3.5: "a DB read error is a retry with a
 	// pause, never a silent skip").
-	cliDBRetryPause              = 500 * time.Millisecond
+	cliDBRetryPause = 500 * time.Millisecond
+	// cliLockBusyRetryOverallLimit bounds how long a run of consecutive Drain
+	// REFUSALS (session lock held by another process, an unwritable lock dir,
+	// a provider that is not configured, peak hours, ...) or setup failures is
+	// retried before the run gives up with that error. A refusal is paced by
+	// the launch gate (drainRefusalPauseLoop), a setup failure by
+	// cliSetupRetryPause; neither by anything else in this loop.
 	cliLockBusyRetryOverallLimit = 30 * time.Second
 	// cliQueuedDrainPause is the wait after a Drain that queued behind another
 	// owner (it ran no turn of its own and cannot be accounted here).
 	cliQueuedDrainPause = 500 * time.Millisecond
-	// cliSetupRetryPause paces a Drain that failed before launch.
+	// cliSetupRetryPause paces the retry of a Drain that failed in setup before
+	// any turn (no launch gate stands behind such a failure; the streak is
+	// bounded by cliLockBusyRetryOverallLimit).
 	cliSetupRetryPause = 500 * time.Millisecond
 )
 
@@ -435,6 +443,12 @@ func (l *cliLoop) closePhase() cliStepResult {
 			}
 		}
 		final, err := l.exitCanceled()
+		return cliStepResult{ev: evCloseEnded, final: final, err: err}
+	case errors.As(turnErr, new(*toolwrap.ErrStopped)):
+		// A stop interrupted the review: the run ends stopped with the reason,
+		// never with a review verdict or a kept answer.
+		l.tot.add(result)
+		final, err := l.exit(turnErr, "stopped")
 		return cliStepResult{ev: evCloseEnded, final: final, err: err}
 	case errors.Is(turnErr, ErrRunQueued):
 		fmt.Fprintf(l.errOut(), "rush run: session %q: the reviewer pass queued behind another owner and did not run\n", l.sessionID)

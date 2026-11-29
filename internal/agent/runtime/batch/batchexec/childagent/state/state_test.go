@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -20,6 +21,12 @@ func TestScopeResultPreservesTypedStop(t *testing.T) {
 	require.Equal(t, "stopped", result.Code)
 	require.Contains(t, result.Summary, "maintenance")
 	require.Contains(t, result.Summary, "rush is stopped until")
+	// Delivery prefers the envelope: it must carry the reason as an error
+	// response, not the empty response of the interrupted child.
+	var delivered fantasy.ToolResponse
+	require.NoError(t, json.Unmarshal(result.Details, &delivered))
+	require.True(t, delivered.IsError)
+	require.Contains(t, delivered.Content, "maintenance")
 }
 
 func TestContextIdentityAndValueSnapshots(t *testing.T) {
