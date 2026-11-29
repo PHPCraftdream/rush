@@ -17,7 +17,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	core "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
+	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/google/uuid"
 )
 
 // Coordinator-side implementation of tools.AwaitControl — the await_tasks
@@ -482,4 +485,89 @@ func (c *coordinator) PollExternalInterrupt(ctx context.Context, sessionID strin
 		c.driverHints.bumpHint(sessionID)
 	}
 	return messageID, err
+}
+
+// recreatePendingInjectRow recreates a pending_injects row for future retry
+// (helper for startDetachedRun error path, P0-2 fix). Uses a bounded context
+// (WithoutCancel + timeout) to ensure recovery writes have a chance even if
+// the calling context is being canceled.
+//
+// Returns the error from recreation (or nil on success) so the caller can surface it.
+func (c *coordinator) recreatePendingInjectRow(originalCtx context.Context, call SessionAgentCall) error {
+	// Bounded context: disconnect from caller cancellation but enforce a timeout
+	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(originalCtx), 10*time.Second)
+	defer cancel()
+
+	slog.Debug("coordinator: attempting to recreate pending_injects row",
+		"inject_id", call.InjectID, "session_id", call.SessionID, "message_id", call.ExistingMessageID)
+	// Get the message content to recreate the row.
+	msg, getErr := c.messages.Get(recoveryCtx, call.ExistingMessageID)
+	if getErr != nil {
+		slog.Error("coordinator: failed to recreate pending_injects row (could not get message)",
+			"inject_id", call.InjectID, "message_id", call.ExistingMessageID, "err", getErr)
+		return fmt.Errorf("could not get message for recreation: %w", getErr)
+	}
+	inject := core.PendingInject{
+		ID:        uuid.New().String(), // Generate new ID to avoid UNIQUE constraint
+		SessionID: call.SessionID,
+		MessageID: call.ExistingMessageID,
+		Content:   msg.FullText(),
+		Interrupt: true,
+	}
+	createErr := c.sessions.CreatePendingInject(recoveryCtx, inject)
+	if createErr != nil {
+		slog.Error("coordinator: failed to recreate pending_injects row",
+			"inject_id", call.InjectID, "err", createErr)
+		return fmt.Errorf("failed to recreate pending_injects row: %w", createErr)
+	}
+	slog.Info("coordinator: successfully recreated pending_injects row for future retry",
+		"new_inject_id", inject.ID, "old_inject_id", call.InjectID)
+	return nil
+}
+
+// restorePendingInjectRow puts back the exact row consumed before a stale
+// snapshot was rejected. Retaining its ID and creation time makes a retry
+// idempotent and preserves FIFO ordering; a competing consumer is detected by
+// DeleteInterruptInject returning sql.ErrNoRows before this function runs.
+func (c *coordinator) restorePendingInjectRow(originalCtx context.Context, pi *core.PendingInject) error {
+	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(originalCtx), 10*time.Second)
+	defer cancel()
+	if err := c.sessions.CreatePendingInject(recoveryCtx, *pi); err != nil {
+		return fmt.Errorf("failed to restore pending_injects row %q: %w", pi.ID, err)
+	}
+	return nil
+}
+
+// reconcileInterruptInjectEnqueue uses a bounded recovery context because the
+// ticker's context can be canceled immediately after a generation loses the
+// delivery race. The candidate and source row must still be reconciled then.
+func (c *coordinator) reconcileInterruptInjectEnqueue(originalCtx context.Context, pi core.PendingInject, idempotencyKey string) error {
+	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(originalCtx), 10*time.Second)
+	defer cancel()
+	if err := c.sessions.ReconcileInterruptInjectEnqueue(recoveryCtx, pi, idempotencyKey); err != nil {
+		return err
+	}
+	return nil
+}
+
+// InjectMessage — see Coordinator interface.
+func (c *coordinator) InjectMessage(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) (message.Message, error) {
+	if err := c.readyWg.Wait(); err != nil {
+		return message.Message{}, err
+	}
+
+	// Resolve the session's model configuration before building the call.
+	pinned, err := c.resolveSessionModels(ctx, sessionID)
+	if err != nil {
+		return message.Message{}, fmt.Errorf("failed to resolve session models for inject: %w", err)
+	}
+
+	call, err := c.buildCall(ctx, sessionID, prompt, pinned, attachments)
+	if err != nil {
+		return message.Message{}, err
+	}
+	// Task #1054: see Cancel's identical reasoning above -- a delegated
+	// child session's injectIfBusy merge must land on the mailbox its own
+	// driver actually owns.
+	return c.agentFor(sessionID).InjectMessage(ctx, call)
 }
