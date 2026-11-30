@@ -25,15 +25,12 @@ var update = flag.Bool("update", false, "update golden files")
 // WithWorkingDir value.
 func newDeterministicCoderPrompt(t *testing.T, store *config.ConfigStore) *Prompt {
 	t.Helper()
-	tplPath := filepath.Join("..", "templates", "coder.md.tpl")
-	tpl, err := os.ReadFile(tplPath)
-	require.NoError(t, err)
 	fixedTime := func() time.Time {
 		parsed, err := time.Parse("1/2/2006", "1/2/2026")
 		require.NoError(t, err)
 		return parsed
 	}
-	p, err := NewPrompt("coder", string(tpl),
+	p, err := CoderPrompt(
 		WithTimeFunc(fixedTime),
 		WithPlatform("linux"),
 		WithWorkingDir("/fixed/workdir"),

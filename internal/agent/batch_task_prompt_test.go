@@ -17,7 +17,7 @@ func TestTaskPromptRendersBatchLifecycleGuidance(t *testing.T) {
 	store, err := config.Init(workingDir, "", false)
 	require.NoError(t, err)
 
-	task, err := taskPrompt(
+	task, err := prompt.TaskPrompt(
 		prompt.WithPlatform("linux"),
 		prompt.WithWorkingDir(workingDir),
 	)

@@ -115,15 +115,10 @@ func TestFlattenContextFiles_PreservesMultipleFilesPerPathKey(t *testing.T) {
 // coder prompt, not about promptData in isolation.
 
 // newTestCoderPrompt builds a *Prompt using the real embedded coder.md.tpl
-// via a minimal copy of coordinator.coderPrompt's construction (that
-// function lives in package agent, which cannot be imported here without an
-// import cycle, so the template is embedded directly).
+// through the exported constructor in this package.
 func newTestCoderPrompt(t *testing.T, workingDir string) *Prompt {
 	t.Helper()
-	tplPath := filepath.Join("..", "templates", "coder.md.tpl")
-	tpl, err := os.ReadFile(tplPath)
-	require.NoError(t, err)
-	p, err := NewPrompt("coder", string(tpl), WithWorkingDir(workingDir))
+	p, err := CoderPrompt(WithWorkingDir(workingDir))
 	require.NoError(t, err)
 	return p
 }
