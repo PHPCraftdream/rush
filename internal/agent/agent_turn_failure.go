@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
@@ -303,7 +304,9 @@ func (ts *turnStream) handleStreamFailure(
 	userMessageCreated bool,
 ) (*fantasy.AgentResult, SessionAgentCall, bool, error) {
 	isHyper := ts.smartModel.ModelCfg.Provider == hyper.Name
-	isCancelErr := errors.Is(err, context.Canceled)
+	var stoppedErr *toolwrap.ErrStopped
+	isStopped := errors.As(err, &stoppedErr)
+	isCancelErr := !isStopped && errors.Is(err, context.Canceled)
 	isWatchdogStall := isCancelErr && ts.wd.Stalled.Load()
 	// Turn-stall abort (watchdog.CauseStall): join ErrTurnStalled BEFORE the
 	// ErrCallAlreadyAttempted wrap so the CLI's exit mapping can classify
@@ -427,6 +430,8 @@ func (ts *turnStream) handleStreamFailure(
 				stallTimeout,
 				ts.smartModel.ModelCfg.Provider,
 			)
+		} else if isStopped {
+			content = stoppedErr.Error()
 		} else if isCancelErr {
 			content = "Error: user cancelled assistant tool calling"
 		}
@@ -483,6 +488,8 @@ func (ts *turnStream) handleStreamFailure(
 	} else if isRunTimeout {
 		title, details := watchdog.RunTimeoutFinishText(context.Cause(ts.genCtx), ts.call.SessionID)
 		ts.currentAssistant.AddFinish(message.FinishReasonError, title, details)
+	} else if isStopped {
+		ts.currentAssistant.AddFinish(message.FinishReasonError, "Rush stopped", stoppedErr.Error())
 	} else if isHyper && errors.As(err, &providerErr) && providerErr.StatusCode == http.StatusUnauthorized {
 		ts.currentAssistant.AddFinish(message.FinishReasonError, "Unauthorized", `Please re-authenticate with Hyper. You can also run "rush auth" to re-authenticate.`)
 	} else if isHyper && errors.As(err, &providerErr) && providerErr.StatusCode == http.StatusPaymentRequired {

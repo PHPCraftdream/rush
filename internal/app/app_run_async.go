@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -65,18 +66,6 @@ func flushLoopExit(output io.Writer, mode RunMode, final *RunResult, lastBuffere
 		}
 	}
 	return nil
-}
-
-// sleepOrCtxDone sleeps for d, or returns false early if ctx is done first.
-func sleepOrCtxDone(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }
 
 // loopTotals accumulates what EVERY real turn of one invocation did, so any
@@ -455,6 +444,12 @@ func (l *cliLoop) closePhase() cliStepResult {
 		}
 		final, err := l.exitCanceled()
 		return cliStepResult{ev: evCloseEnded, final: final, err: err}
+	case errors.As(turnErr, new(*toolwrap.ErrStopped)):
+		// A stop interrupted the review: the run ends stopped with the reason,
+		// never with a review verdict or a kept answer.
+		l.tot.add(result)
+		final, err := l.exit(turnErr, "stopped")
+		return cliStepResult{ev: evCloseEnded, final: final, err: err}
 	case errors.Is(turnErr, ErrRunQueued):
 		fmt.Fprintf(l.errOut(), "rush run: session %q: the reviewer pass queued behind another owner and did not run\n", l.sessionID)
 		l.queuedMark = &usageBefore
@@ -596,6 +591,11 @@ func (l *cliLoop) firstTurnPhase() cliStepResult {
 	if result != nil && result.SessionID != "" {
 		l.sessionID = result.SessionID
 	}
+	var stopped *toolwrap.ErrStopped
+	if errors.As(err, &stopped) {
+		final, exitErr := l.exit(err, "stopped")
+		return cliStepResult{ev: evFirstDead, final: final, err: exitErr}
+	}
 	// Every later turn is a Drain: empty prompt, on the resolved session.
 	l.prompt, l.continueSessionID, l.useLast = "", l.sessionID, false
 	// Doc sec.3.8: a "session lock busy" refusal of the user's own turn fails
@@ -684,6 +684,10 @@ func (l *cliLoop) drainPhase() cliStepResult {
 // afterDrain classifies one finished Drain iteration. done reports that the
 // loop must end now (the refusal budget ran out) with exitErr.
 func (l *cliLoop) afterDrain(result *RunResult, err error, buffered *bytes.Buffer, usageBefore usageMark) (done bool, exitErr error) {
+	var stopped *toolwrap.ErrStopped
+	if errors.As(err, &stopped) {
+		return true, err
+	}
 	switch verdict := classifyDrainOutcome(result, err); verdict {
 	case drainQueued:
 		// It queued behind another owner (or the Drain found nothing visible to
@@ -873,16 +877,4 @@ func (l *cliLoop) nextStep() (step cliStep, why string, err error) {
 			return stepExit, "", nil
 		}
 	}
-}
-
-// noticePaced prints one stderr line per failed attempt, naming the error and
-// when the retry comes (R3C-8): the wait can last up to two minutes. A refusal
-// has its own line (afterDrain) and clears failedAttempt.
-func (l *cliLoop) noticePaced(state agent.CLIScopeState) {
-	if l.streak.failed == nil || state.RetryAt.IsZero() || state.RetryAt.Equal(l.streak.pacedNoticeAt) {
-		return
-	}
-	l.streak.pacedNoticeAt = state.RetryAt
-	fmt.Fprintf(l.errOut(), "rush run: session %q: the reaction turn failed (%v); retrying at %s\n",
-		l.sessionID, l.streak.failed, state.RetryAt.Format(time.RFC3339))
 }

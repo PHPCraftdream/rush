@@ -38,6 +38,39 @@ type Stop struct {
 	Iterations int       `json:"iterations,omitempty"`
 }
 
+// Format preserves the refusal wording and local-time timestamp used by the CLI.
+func Format(s Stop) string {
+	return fmt.Sprintf("rush is stopped until %s: %s", s.End.Local().Format(time.RFC3339), s.Reason)
+}
+
+type ErrStopped struct{ Stop Stop }
+
+func (e *ErrStopped) Error() string { return Format(e.Stop) }
+
+type Checker struct{ DataDirectory string }
+
+func (c *Checker) Check() (Stop, bool) {
+	if c == nil {
+		return Stop{}, false
+	}
+	s, active, _ := Check(c.DataDirectory)
+	return s, active
+}
+
+type contextKey struct{}
+
+func WithChecker(ctx context.Context, checker *Checker) context.Context {
+	return context.WithValue(ctx, contextKey{}, checker)
+}
+
+func CheckerFrom(ctx context.Context) *Checker {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(contextKey{}).(*Checker)
+	return c
+}
+
 type cached struct {
 	mod     time.Time
 	size    int64

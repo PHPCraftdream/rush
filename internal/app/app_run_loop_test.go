@@ -10,6 +10,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/config"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -31,10 +33,11 @@ const loopNoticeMarker = "LOOP-OWED-NOTICE"
 // requests (a Drain request is one whose newest user message is the seeded
 // notice) and lets each test script the replies.
 type loopHarness struct {
-	t         *testing.T
-	app       *App
-	sessionID string
-	dataDir   string
+	t          *testing.T
+	app        *App
+	sessionID  string
+	dataDir    string
+	requestCtx context.Context
 
 	requests atomic.Int32
 	drains   atomic.Int32
@@ -49,6 +52,7 @@ func newLoopHarness(t *testing.T, reply loopReply) *loopHarness {
 	h := &loopHarness{t: t}
 	h.app, h.sessionID, h.dataDir = newLockBusyCLITestApp(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		h.requestCtx = r.Context()
 		drain := strings.Contains(string(body), loopNoticeMarker)
 		n := int(h.requests.Add(1))
 		if drain {
@@ -117,6 +121,108 @@ func loopText(w http.ResponseWriter, id, text string, prompt, completion int) {
 		`{"id":"` + id + `","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":` +
 			strconv.Itoa(prompt) + `,"completion_tokens":` + strconv.Itoa(completion) + `,"total_tokens":` + strconv.Itoa(prompt+completion) + `}}`,
 	})
+}
+
+func TestRunNonInteractive_StopAtStepBoundaryPreservesWakeDebt(t *testing.T) {
+	for _, scope := range []string{"local", "global"} {
+		t.Run(scope, func(t *testing.T) {
+			globalRoot := t.TempDir()
+			t.Setenv("RUSH_GLOBAL_DIR", globalRoot)
+			t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(globalRoot, "data"))
+			t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(globalRoot, "config"))
+			defer agent.SetDrainPacingForTest(time.Millisecond, time.Millisecond, time.Millisecond)()
+
+			h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+				loopText(w, "a", "first answer", 11, 3)
+			})
+			oldRetryLimit := cliLockBusyRetryOverallLimit
+			cliLockBusyRetryOverallLimit = 250 * time.Millisecond
+			t.Cleanup(func() { cliLockBusyRetryOverallLimit = oldRetryLimit })
+			stop := stopctl.Stop{
+				End:       time.Now().UTC().Add(time.Hour),
+				Reason:    "maintenance window",
+				CreatedAt: time.Now().UTC(),
+				Scope:     scope,
+			}
+			stopDataDir := h.dataDir
+			if scope == "global" {
+				stopDataDir = filepath.Join(globalRoot, "data")
+			}
+			h.afterFirstTurn(func() {
+				h.seedDebt()
+				require.NoError(t, stopctl.Write(stopDataDir, stop))
+			})
+
+			res, _, err := h.run(loopCtx(t), RunOverrides{})
+
+			var stopped *stopctl.ErrStopped
+			require.ErrorAs(t, err, &stopped)
+			require.EqualValues(t, 1, h.requests.Load(), "the stop boundary rejects the reaction request before provider dispatch")
+			require.NotNil(t, res)
+			require.Equal(t, "stopped", res.ExitReason)
+			require.Equal(t, stopctl.Format(stop), stopped.Error())
+			require.True(t, h.debtOpen(), "a stopped step must leave its durable wake debt owed")
+			msgs, listErr := h.app.Messages.List(context.Background(), h.sessionID)
+			require.NoError(t, listErr)
+			require.NotEmpty(t, msgs, "the successful first turn remains durable")
+			require.Equal(t, "first answer", res.FinalText)
+		})
+	}
+}
+
+func TestRunNonInteractive_StopDuringProviderStreamPreservesPartialText(t *testing.T) {
+	globalRoot := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DIR", globalRoot)
+	t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(globalRoot, "data"))
+	t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(globalRoot, "config"))
+	streamStarted := make(chan struct{})
+	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, err := w.Write([]byte("data: " + admissionSSEText("partial", "partial answer") + "\n\n"))
+		require.NoError(t, err)
+		w.(http.Flusher).Flush()
+		close(streamStarted)
+		<-h.requestCtx.Done()
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	runDone := make(chan struct {
+		result *RunResult
+		err    error
+	}, 1)
+	go func() {
+		result, _, err := h.run(ctx, RunOverrides{})
+		runDone <- struct {
+			result *RunResult
+			err    error
+		}{result: result, err: err}
+	}()
+	select {
+	case <-streamStarted:
+	case <-ctx.Done():
+		t.Fatal("provider stream did not start before deadline")
+	}
+	stop := stopctl.Stop{End: time.Now().UTC().Add(time.Hour), Reason: "stream maintenance", CreatedAt: time.Now().UTC(), Scope: "local"}
+	require.NoError(t, stopctl.Write(h.dataDir, stop))
+
+	select {
+	case got := <-runDone:
+		var stopped *stopctl.ErrStopped
+		require.ErrorAs(t, got.err, &stopped)
+		require.NotNil(t, got.result)
+		require.Equal(t, "stopped", got.result.ExitReason)
+		require.EqualValues(t, 1, h.requests.Load())
+		msgs, err := h.app.Messages.List(context.Background(), h.sessionID)
+		require.NoError(t, err)
+		var partial string
+		for _, msg := range msgs {
+			partial += msg.Content().Text
+		}
+		require.Contains(t, partial, "partial answer")
+	case <-ctx.Done():
+		t.Fatal("run did not stop before deadline")
+	}
 }
 
 // B1: --max-tokens: the Drain's step crosses the cap and is aborted, but the

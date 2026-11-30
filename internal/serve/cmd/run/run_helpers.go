@@ -138,7 +138,7 @@ func absoluteCwd(cmd *cobra.Command) (string, error) {
 }
 
 func refuseNewWork(cmd *cobra.Command, stopped stopctl.Stop) error {
-	message := fmt.Sprintf("rush is stopped until %s: %s", stopped.End.Local().Format(time.RFC3339), stopped.Reason)
+	message := stopctl.Format(stopped)
 	jsonMode, _ := cmd.Flags().GetBool("json")
 	if jsonMode {
 		return writeStoppedEnvelope(cmd, message)
