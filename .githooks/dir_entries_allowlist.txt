@@ -1,91 +1,24 @@
 # dir-entries ratchet -- see .githooks/check_dir_entries.sh.
 #
-# One line per known violation of the "at most 7 elements per code
-# directory" rule, seeded 2026-11-15 with the exact current counts. A
-# listed directory may stay over the limit but the guard fails the
-# moment it GROWS, and fails with a "remove it from" message once it
-# is at or under 7. Test files do not count by default.
+# Rule (operator, relaxed 2026-11-30 from "at most 7 elements"): at most 10
+# source files AND at most 10 child code directories per code directory.
+# One line per known violation: "<directory> <excess>", where excess =
+# max(0, files - 10) + max(0, child directories - 10). Test files do not
+# count by default. A listed directory may stay over the limits but the
+# guard fails the moment its excess GROWS, and fails with a "remove it
+# from" message once the directory is within both limits. The Sprint 0
+# metric is the sum of the excess values below.
 #
-# When you split a directory: delete its line here. An element count
-# may never go up.
-# 251 -> 252: +1 EX-0A adds wake_component.go (wakeComponent retarget, D1 §3.5).
-# 252 -> 253: +1 providers_component.go (EX-0B pass B1, providerComponent retarget, D1 §3.5).
-# 253 -> 255: +2 EX-0B pass B2 adds models_component.go, tools_component.go (models/tools retarget).
-# The count falls when the DM coordination phase consolidates (D1 §2.4, entries deleted at consolidation). Only down from here.
-# 221 -> 217: -4 DM5c batchflow extraction moves out of the agent root
-# (batch_await.go, batch_await_doc.go, batch_question_global_context.go,
-# finalization_batch_root_owner_reader.go now live under
-# internal/agent/runtime/batch/batchflow); the batchinst/gate move changes
-# no root count and is recorded by its own rows.
-# 208 -> 207: lane L2 (DM0b mailbox) moved queued_call_resolution.go whole
-# into internal/agent/runtime/exec/mailbox; the other seven mailbox files stay
-# because their state machine is read white-box by root tests.
-# 207 -> 206: lane L4 (DM0b turnstep) moved turn_effort.go (TurnSmartServiceTier) into
-# internal/agent/runtime/exec/turnstep.
-# 206 -> 200: lane L3 (DM0b batch families) retired 157 root compatibility aliases for
-# declarations that already lived under internal/agent/runtime/batch and deleted the six
-# declaration-free files batch_delivery_drain.go, batch_exec_binding.go,
-# batch_managed_call.go, batch_rehome_drain_pace.go, batch_rehome_tool_metadata.go and
-# batch_timeout_parse.go; the count is 194 production files + 6 code subdirectories
-# (after merging the L4 move).
-# See docs/plans/2026-11-22-dm0b-l3-ledger.tsv. Only down from here.
-internal/agent 60
-# internal/agent/tools 80 -> 81: +1 for internal/agent/tools/hooks moved in (stage C).
-# The count falls with the package split (stage D2).
-internal/agent/tools 24
-# 19 -> 18: lane D2-tools+mcp M1 moved the stateless transport out to
-# internal/agent/tools/mcp/mcpdial (transport.go, process_unix.go,
-# process_other.go: -3 files, +1 code directory) and M2 split mutation.go
-# (+1 file); the design's figure of 17 counted only the `internal`
-# subdirectory, the real tree has two (`internal` and `mcpdial`). The 13
-# package globals do not migrate (CLAUDE.md, "The MCP Subsystem"), so this
-# row stays until that decision is revisited.
-internal/agent/tools/mcp 18
-# internal/app 61 -> 63: +1 internal/app/itest (cross-module scenario tests, sprint 0 wave 1);
-# +1 internal/app/projects moved in (stage C).
-# The count falls with the package split (stage D2).
-# 63 -> 64: +1 internal/app/app_bridge.go, the temporary bridge of the 0b-5 lane 0b-a (RunEnv, LoopHost, batch
-# params); lane D2-4 deletes it (deliberate, temporary; only down from here).
-# 52 -> 46: lane D2-3 bottom plane moves 7 non-test Go files out to
-# internal/app/apprun/review (app_run_result, app_run_errors, strip_json,
-# app_run_turn, app_run_reviewer_stall/prompt/timeout) and adds the code
-# subdirectory internal/app/apprun: -7 files +1 dir.
-# 46 -> 45: move run_on_finish.go to internal/app/apprun (app2, -1 root Go file).
-# 45 -> 44: app2 merges app_session_drivers.go into app_session_activity.go.
-# 44 -> 42: same-package consolidation merges provider.go and app_config_sync.go into app_accessors.go.
-# 42 -> 37: Task #14 finalization consolidation merges finalization_gate.go, app_finalization_queue.go, app_finalization_authority.go, app_turn_stall_option.go and app_ephemeral_disk_binding.go into app_finalization_wiring.go (-5 root entries).
-# 37 -> 36: move app_new_error_release.go declarations into app.go (-1 root production file).
-# 36 -> 34: merge app_run_role.go and app_run_timeout.go into app_run.go (-2 root entries).
-# 34 -> 32: merge app_run_session.go and app_run_drain_pending.go into app_run_gates.go.
-# 32 -> 30: stage B merges app_run_async_ended.go and app_run_async_exit.go into app_run_async_fsm.go.
-# 30 -> 26: stage C merges app_run_async_stop.go, app_run_async_nudge.go, app_run_wake_hold.go, and app_run_wait_interrupt.go into app_run_async_wait.go.
-# 26 -> 25: Task #14 third pass merges app_run_reviewer_drain_identity.go into app_run_reviewer_outcome.go.
-# 25 -> 23: Task #14 third pass removes sub_agents.go and app_run_quota.go; together with app_run_reviewer_drain_identity.go, three root production files are removed.
-internal/app 20
-# internal/config 120 -> 123: +1 internal/config/catalog (provider reference data, sprint 0 wave 1);
-# +2 internal/config/discover and internal/config/oauth moved in (stage C).
-# The count falls with the package split (stage D2).
-# 123 -> 124: +1 internal/config/models_integrity.go, split off the store methods by the
-# 0b-3.1 seam lane (design split-config section 5.4: a deliberate, temporary rise; only down from here).
-# 124 -> 129: +7 files candidates, stabledocs, fingerprints, normalize, mcpdocs, oauthjournal and
-# config_file_identity, -2 files mcp_json and mcp_revisions, from the 0b-3.2 seam lane (S2; deliberate,
-# temporary; only down from here).
-# D2-4: 5 non-test Go files leave the root (apitoken 2, apiremote 1, listeners 1, copilot 1),
-# reducing its dir-entry count by 5. Root Go total falls 244 -> 233 (-11): 12 files moved/deleted,
-# offset by the new root api_remotes_integration_test.go (+1).
-# D2-3: internal/config/catalog moved under the new code subdirectory internal/config/providers (43 -> 42 elements: one code directory removed, one added).
-# D2-3 catalogsrc: provider.go, catwalk.go, hyper.go and catalog_supplement.go leave the root for internal/config/providers/catalogsrc (42 -> 38 elements; the root keeps its 5 code subdirectories).
-# D2-3 catalogsrc-confirmed: model_catalog_cache.go and model_verify.go leave the root for
-# internal/config/providers/catalogsrc (38 -> 36 elements; test files do not count here).
-# D2-3 provresolve: load_providers.go, load_providers_merge.go, load_providers_apply.go and
-# env_overlay.go leave the root for internal/config/providers/provresolve (36 -> 32 elements;
-# the root keeps its 5 code subdirectories and test files do not count here).
-internal/config 9
-# 62 -> 52: X2 mcpstore extraction (S6.2) moved 6 MCP store files into the new store/mcpstore package and merged the forwarders into store_api.go (net -6 files; recount 52).
-# internal/config/discover 13 -> 5: the D2-3 tail merged probe/enricher files in-package (the planned discover+local subpackage split is blocked: the local probe files call the parent package's unexported doRequest/Config plumbing, which a sub-package may not import); row retired.
-internal/session 8
-# EX4: 22 direct production Go sources plus the components directory = 23 direct elements; service remains over max-7; EX4 is not complete (later EX2/EX3/EX5 own remaining service files).
-# internal/config/domains/datadir 9 -> 7: the D2-6 tail merged export.go into datadir.go and global_testguard.go into global_dir.go; row retired.
-# born over the limit (MV3, plan D3); falls at EX lanes
-# internal/session/run/sessionrun is born with 12 elements: all 12 run-queue production files move together (lane MV4,
-# amended plan D3: the temporary sessiondrain owner is dropped). It falls to <= 7 when EX7 splits them into the run components.
+# When you split a directory: lower or delete its line here. An excess may
+# never go up.
+#
+# History: 2026-11-30 the rule changed from the 7-element sum (agent root
+# 53, tools 24 -> 17 after the regularopen/libraryroot split, mcp 11,
+# app 13, config 2, session 1 = 97) to separate limits; config and session
+# fell within the new limits, and the first entries below were reseeded
+# from the real tree (agent root 54 files, tools 20 files, mcp 16 files,
+# app 15 files; total 65).
+internal/agent 44
+internal/agent/tools 10
+internal/agent/tools/mcp 6
+internal/app 5
