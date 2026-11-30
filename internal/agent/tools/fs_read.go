@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -64,7 +65,7 @@ func NewFSDeleteTool(scope permission.FolderScope, permissions permission.Servic
 					"too many items: %d (maximum %d per call)", len(params.Items), FSBatchMaxItems)), nil
 			}
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session_id is required")
 			}
@@ -84,7 +85,7 @@ func NewFSDeleteTool(scope permission.FolderScope, permissions permission.Servic
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 
 			resp, err := RunFSBatch(ctx, FSBatch[FSDeleteItem]{
@@ -203,7 +204,7 @@ type fsReadDescriptionData struct {
 }
 
 func fsReadDescription() string {
-	return renderTemplate(fsReadDescriptionTpl, fsReadDescriptionData{
+	return toolcore.RenderTemplate(fsReadDescriptionTpl, fsReadDescriptionData{
 		MaxViewSizeKB: MaxViewSize / 1024,
 	})
 }
@@ -341,7 +342,7 @@ func fsReadExecute(disk DiskProvider, tracker filetracker.Service) FSExecuteFunc
 			anyOK = true
 		}
 		if anyOK {
-			if sessionID := GetSessionFromContext(ctx); sessionID != "" {
+			if sessionID := toolcore.GetSessionFromContext(ctx); sessionID != "" {
 				tracker.RecordRead(ctx, sessionID, group.Path)
 			}
 		}
@@ -412,7 +413,7 @@ func NewListMCPResourcesTool(cfg *config.ConfigStore, permissions permission.Ser
 				return fantasy.NewTextErrorResponse("mcp_name parameter is required"), nil
 			}
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for listing MCP resources")
 			}
@@ -434,7 +435,7 @@ func NewListMCPResourcesTool(cfg *config.ConfigStore, permissions permission.Ser
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 
 			resources, err := owner.ListResources(ctx, cfg, params.MCPName)
@@ -480,7 +481,7 @@ func readTextFile(filePath string, offset, limit, maxContentSize int) (string, b
 	return readTextFileFrom(context.Background(), OSDisk(), filePath, offset, limit, maxContentSize)
 }
 
-func readTextFileFromAnchor(ctx context.Context, anchor *readAnchor, offset, limit, maxContentSize int) (string, bool, error) {
+func readTextFileFromAnchor(ctx context.Context, anchor *toolcore.ReadAnchor, offset, limit, maxContentSize int) (string, bool, error) {
 	window, err := readTextFileWindowFromAnchor(ctx, anchor, offset, limit, maxContentSize)
 	if err != nil {
 		return "", false, err
@@ -488,7 +489,7 @@ func readTextFileFromAnchor(ctx context.Context, anchor *readAnchor, offset, lim
 	return window.content, window.hasMore, nil
 }
 
-func readFileFromAnchor(anchor *readAnchor) ([]byte, error) {
+func readFileFromAnchor(anchor *toolcore.ReadAnchor) ([]byte, error) {
 	file, err := openOwnedRegularAnchorFile(context.Background(), anchor)
 	if err != nil {
 		return nil, err
@@ -541,7 +542,7 @@ func readTextFileWindow(ctx context.Context, disk DiskProvider, filePath string,
 	return readTextFileWindowFromReader(ctx, file, offset, limit, maxContentSize)
 }
 
-func readTextFileWindowFromAnchor(ctx context.Context, anchor *readAnchor, offset, limit, maxContentSize int) (textReadWindow, error) {
+func readTextFileWindowFromAnchor(ctx context.Context, anchor *toolcore.ReadAnchor, offset, limit, maxContentSize int) (textReadWindow, error) {
 	if err := validateReadWindow(offset, limit, maxContentSize); err != nil {
 		return textReadWindow{}, err
 	}
@@ -798,8 +799,8 @@ func openOwnedRegularOSFile(ctx context.Context, path string) (io.ReadCloser, er
 	return ownReadCloser(ctx, file), nil
 }
 
-func openOwnedRegularAnchorFile(ctx context.Context, anchor *readAnchor) (io.ReadCloser, error) {
-	file, err := regularopen.OpenRegularAnchorFile(ctx, anchor.root, anchor.rootPath())
+func openOwnedRegularAnchorFile(ctx context.Context, anchor *toolcore.ReadAnchor) (io.ReadCloser, error) {
+	file, err := regularopen.OpenRegularAnchorFile(ctx, anchor.Root(), anchor.RootPath())
 	if err != nil {
 		return nil, err
 	}

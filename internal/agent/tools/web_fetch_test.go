@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"charm.land/fantasy"
 	"github.com/stretchr/testify/require"
 )
@@ -58,7 +60,7 @@ func TestWebFetchTool_HappyPathWithAllowPrivate(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	tool := NewWebFetchTool(t.TempDir(), NewSSRFGuardedClient(5*time.Second, true))
+	tool := NewWebFetchTool(t.TempDir(), toolcore.NewSSRFGuardedClient(5*time.Second, true))
 
 	input, err := json.Marshal(WebFetchParams{URL: srv.URL})
 	require.NoError(t, err)

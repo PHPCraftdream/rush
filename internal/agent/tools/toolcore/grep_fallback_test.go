@@ -2,7 +2,7 @@
 // callbacks, oversized-line truncation, cancellation, phantom-line edges,
 // and the scan-then-drain-then-Wait pipe contract with a real rg process.
 
-package tools
+package toolcore
 
 import (
 	"bufio"
@@ -95,7 +95,7 @@ func TestFileMatchesCallbackCollectsAll(t *testing.T) {
 // SAME oversized-line scenario.
 //
 // This test does NOT call searchWithRipgrep directly: getRgSearchCmd goes
-// through getRg(), which is a sync.OnceValue that unconditionally returns
+// through GetRg(), which is a sync.OnceValue that unconditionally returns
 // "" whenever testing.Testing() is true (see rg.go) — a pre-existing,
 // deliberate test-time guard that means searchWithRipgrep can never
 // actually invoke a real rg process under `go test`, by design. Bypassing
@@ -170,7 +170,7 @@ func TestScanThenWaitPattern_DrainsOnScanErrorInsteadOfHanging(t *testing.T) {
 }
 
 // TestSearchFilesCancelledContextSkipsFallback verifies that when the context
-// is already cancelled before searchFiles is called, the regex fallback walk is
+// is already cancelled before SearchFiles is called, the regex fallback walk is
 // NOT launched: the ripgrep "not found" error is returned as-is rather than the
 // walk running and surfacing context.Canceled.
 func TestSearchFilesCancelledContextSkipsFallback(t *testing.T) {
@@ -187,7 +187,7 @@ func TestSearchFilesCancelledContextSkipsFallback(t *testing.T) {
 	cancel() // cancelled before the call
 
 	start := time.Now()
-	matches, truncated, err := searchFiles(ctx, "needle", tempDir, "", 100)
+	matches, truncated, err := SearchFiles(ctx, "needle", tempDir, "", 100)
 	elapsed := time.Since(start)
 
 	require.Error(t, err)
@@ -198,7 +198,7 @@ func TestSearchFilesCancelledContextSkipsFallback(t *testing.T) {
 	require.Contains(t, err.Error(), "ripgrep", "the ripgrep error must be returned directly, proving the fallback was skipped")
 	require.Empty(t, matches)
 	require.False(t, truncated)
-	t.Logf("cancelled searchFiles returned in %s (err=%v)", elapsed, err)
+	t.Logf("cancelled SearchFiles returned in %s (err=%v)", elapsed, err)
 }
 
 // TestFileMatchesBoundedLineTruncatesHugeLine verifies that a single line with
@@ -464,7 +464,7 @@ func TestReadBoundedLineHonoursContextCancellation(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := readBoundedLine(ctx, br, &buf, maxFallbackLineBytes)
+		_, err := ReadBoundedLine(ctx, br, &buf, maxFallbackLineBytes)
 		done <- err
 	}()
 

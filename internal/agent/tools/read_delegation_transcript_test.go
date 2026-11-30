@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"charm.land/fantasy"
 	_ "modernc.org/sqlite"
 
@@ -106,9 +108,9 @@ func newTranscriptTestDB(t *testing.T) (session.Service, message.Service) {
 
 func runTranscriptTool(t *testing.T, s session.Service, m message.Service, callerID, targetID string) fantasy.ToolResponse {
 	t.Helper()
-	tool := NewReadDelegationTranscriptTool(s, m)
+	tool := toolcore.NewReadDelegationTranscriptTool(s, m)
 	require.Equal(t, ReadDelegationTranscriptToolName, tool.Info().Name)
-	input, err := json.Marshal(ReadDelegationTranscriptParams{SessionID: targetID})
+	input, err := json.Marshal(toolcore.ReadDelegationTranscriptParams{SessionID: targetID})
 	require.NoError(t, err)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, callerID)
 	resp, runErr := tool.Run(ctx, fantasy.ToolCall{ID: "c1", Name: ReadDelegationTranscriptToolName, Input: string(input)})
@@ -218,8 +220,8 @@ func TestReadDelegationTranscript_TreeWalkErrorIsSurfaced(t *testing.T) {
 	// descendant" refusal instead of surfacing the failure.
 	flaky := &flakySubSessionsService{Service: s, failAt: child.ID}
 
-	tool := NewReadDelegationTranscriptTool(flaky, m)
-	input, err := json.Marshal(ReadDelegationTranscriptParams{SessionID: grandchild.ID})
+	tool := toolcore.NewReadDelegationTranscriptTool(flaky, m)
+	input, err := json.Marshal(toolcore.ReadDelegationTranscriptParams{SessionID: grandchild.ID})
 	require.NoError(t, err)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, parent.ID)
 	resp, runErr := tool.Run(ctx, fantasy.ToolCall{ID: "c1", Name: ReadDelegationTranscriptToolName, Input: string(input)})
@@ -272,7 +274,7 @@ func TestRenderDelegationTranscript_MaxMessages(t *testing.T) {
 		})
 	}
 
-	out := renderDelegationTranscript("sess", msgs[50:], 60, ReadDelegationTranscriptParams{MaxMessages: 10, MaxBytes: 500_000})
+	out := toolcore.RenderDelegationTranscript("sess", msgs[50:], 60, toolcore.ReadDelegationTranscriptParams{MaxMessages: 10, MaxBytes: 500_000})
 
 	// Must contain the last 10 messages (50-59).
 	require.Contains(t, out, "message 59")
@@ -296,7 +298,7 @@ func TestRenderDelegationTranscript_MaxBytes(t *testing.T) {
 	}
 
 	maxBytes := 500
-	out := renderDelegationTranscript("sess", msgs, 1, ReadDelegationTranscriptParams{MaxMessages: 50, MaxBytes: maxBytes})
+	out := toolcore.RenderDelegationTranscript("sess", msgs, 1, toolcore.ReadDelegationTranscriptParams{MaxMessages: 50, MaxBytes: maxBytes})
 
 	require.Less(t, len(out), maxBytes+300,
 		"output must be approximately within the byte budget (plus marker)")
@@ -320,7 +322,7 @@ func TestRenderDelegationTranscript_Offset(t *testing.T) {
 	}
 
 	// offset=10, max_messages=10: should show messages 10-19 (0-indexed).
-	out := renderDelegationTranscript("sess", msgs[10:20], 30, ReadDelegationTranscriptParams{MaxMessages: 10, Offset: 10, MaxBytes: 500_000})
+	out := toolcore.RenderDelegationTranscript("sess", msgs[10:20], 30, toolcore.ReadDelegationTranscriptParams{MaxMessages: 10, Offset: 10, MaxBytes: 500_000})
 
 	require.Contains(t, out, "msg 19")
 	require.Contains(t, out, "msg 10")
@@ -338,7 +340,7 @@ func TestRenderDelegationTranscript_Defaults(t *testing.T) {
 		{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "hello"}}},
 	}
 
-	out := renderDelegationTranscript("sess", msgs, 1, ReadDelegationTranscriptParams{})
+	out := toolcore.RenderDelegationTranscript("sess", msgs, 1, toolcore.ReadDelegationTranscriptParams{})
 
 	require.Contains(t, out, "hello")
 	require.NotContains(t, out, "truncated")
@@ -393,8 +395,8 @@ func TestReadDelegationTranscript_PaginationReadsBoundedWindow(t *testing.T) {
 	}
 
 	spy := &spyMessageService{Service: m}
-	tool := NewReadDelegationTranscriptTool(s, spy)
-	input, err := json.Marshal(ReadDelegationTranscriptParams{SessionID: child.ID, MaxMessages: 10, MaxBytes: 1_500_000})
+	tool := toolcore.NewReadDelegationTranscriptTool(s, spy)
+	input, err := json.Marshal(toolcore.ReadDelegationTranscriptParams{SessionID: child.ID, MaxMessages: 10, MaxBytes: 1_500_000})
 	require.NoError(t, err)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, parent.ID)
 	resp, runErr := tool.Run(ctx, fantasy.ToolCall{ID: "c1", Name: ReadDelegationTranscriptToolName, Input: string(input)})
@@ -424,9 +426,9 @@ func TestRenderDelegationTranscript_HardMaxBytesClamp(t *testing.T) {
 		{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: huge}}},
 	}
 
-	out := renderDelegationTranscript("sess", msgs, 1, ReadDelegationTranscriptParams{MaxBytes: 1_000_000_000})
+	out := toolcore.RenderDelegationTranscript("sess", msgs, 1, toolcore.ReadDelegationTranscriptParams{MaxBytes: 1_000_000_000})
 
-	require.Less(t, len(out), hardMaxTranscriptBytes+1024,
+	require.Less(t, len(out), 1_500_000+1024,
 		"absurd max_bytes must be clamped to hardMaxTranscriptBytes, not pass through")
 	require.Contains(t, out, "truncated")
 }
@@ -444,7 +446,7 @@ func TestRenderDelegationTranscript_HugeMessageBounded(t *testing.T) {
 		{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: huge}}},
 	}
 
-	out := renderDelegationTranscript("sess", msgs, 1, ReadDelegationTranscriptParams{MaxBytes: 50_000})
+	out := toolcore.RenderDelegationTranscript("sess", msgs, 1, toolcore.ReadDelegationTranscriptParams{MaxBytes: 50_000})
 
 	require.Less(t, len(out), 50_000+1024,
 		"a huge single-part message must not blow past the byte budget")
@@ -459,7 +461,7 @@ func TestRenderDelegationTranscript_HugeMessageBounded(t *testing.T) {
 // write/edit/multiedit tool's own "<result>\n...\n</result>" wrapper around a
 // single-line success message. Every successful write/edit/multiedit call
 // produced this exact same "(+2 lines)" tag regardless of what actually
-// changed on disk, because summariseTranscriptResult counted the wrapper's
+// changed on disk, because toolcore.SummariseTranscriptResult counted the wrapper's
 // own line breaks instead of the underlying message. Unwrapping the envelope
 // before summarising restores the true (single-line, in this case) shape of
 // the message.
@@ -491,7 +493,7 @@ func TestSummariseTranscriptResult_UnwrapsResultEnvelope(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := summariseTranscriptResult(tc.content)
+			got := toolcore.SummariseTranscriptResult(tc.content)
 			require.Equal(t, tc.want, got,
 				"unwrapped single-line message must render as-is, with no phantom (+N lines) suffix")
 			require.NotContains(t, got, "(+2 lines)",
@@ -508,21 +510,21 @@ func TestSummariseTranscriptResult_UnwrapsResultEnvelope(t *testing.T) {
 func TestSummariseTranscriptResult_PreservesGenuineMultilineContent(t *testing.T) {
 	t.Parallel()
 
-	got := summariseTranscriptResult("line one\nline two\nline three")
+	got := toolcore.SummariseTranscriptResult("line one\nline two\nline three")
 	require.Equal(t, "line one (+2 lines)", got,
 		"genuinely multi-line content must still summarise with an accurate (+N lines) count")
 
 	// Content that only starts with "<result>" but isn't actually closed by
 	// "</result>" must not be unwrapped -- stripResultEnvelope must require
 	// both the prefix AND the suffix to match before treating it as wrapped.
-	got2 := summariseTranscriptResult("<result> this is not really wrapped\nsecond line")
+	got2 := toolcore.SummariseTranscriptResult("<result> this is not really wrapped\nsecond line")
 	require.Contains(t, got2, "(+1 lines)",
 		"content that isn't a genuine <result>...</result> envelope must not be silently unwrapped")
 }
 
 // TestSummariseTranscriptResult_WriteToolEndToEnd runs the real write tool
 // against a temp file and feeds its actual response content through
-// summariseTranscriptResult, proving the fix holds for the real tool output
+// toolcore.SummariseTranscriptResult, proving the fix holds for the real tool output
 // shape (not just a hand-constructed string).
 func TestSummariseTranscriptResult_WriteToolEndToEnd(t *testing.T) {
 	t.Parallel()
@@ -538,7 +540,7 @@ func TestSummariseTranscriptResult_WriteToolEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, resp.IsError)
 
-	summary := summariseTranscriptResult(resp.Content)
+	summary := toolcore.SummariseTranscriptResult(resp.Content)
 	require.NotContains(t, summary, "(+2 lines)",
 		"the real write-tool success response must not be summarised with a phantom diff-shaped suffix")
 	require.Contains(t, summary, "File successfully written",

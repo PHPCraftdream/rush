@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"charm.land/fantasy"
 )
 
@@ -33,7 +35,7 @@ type rushLogsDescriptionData struct {
 }
 
 func rushLogsDescription() string {
-	return renderTemplate(rushLogsDescriptionTpl, rushLogsDescriptionData{
+	return toolcore.RenderTemplate(rushLogsDescriptionTpl, rushLogsDescriptionData{
 		DefaultLines: defaultLogLines,
 		MaxLines:     maxLogLines,
 	})
