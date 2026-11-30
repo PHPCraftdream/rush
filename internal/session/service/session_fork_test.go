@@ -250,7 +250,26 @@ func TestForkSessionTx_PreservesPinnedMessage(t *testing.T) {
 	require.EqualValues(t, 1, pinned)
 }
 
-// TestForkSession_MidwayFailureRollsBack arms a trigger that aborts the
+func TestForkSessionTx_DeletedParentDoesNotCreateOrphan(t *testing.T) {
+	t.Parallel()
+	sessiontest.LimitParallel(t)
+	sqlDB, q := newTestDB(t)
+	svc := NewService(q, sqlDB).(*service)
+	ctx := t.Context()
+	parent, err := svc.Create(ctx, "parent")
+	require.NoError(t, err)
+	source, err := svc.Create(ctx, "source")
+	require.NoError(t, err)
+	require.NoError(t, svc.Delete(ctx, parent.ID))
+	before := countAllSessions(t, ctx, sqlDB)
+	_, _, err = svc.ForkSessionTx(ctx, source.ID, ForkOptions{ParentID: parent.ID, NewID: "orphan-fork"})
+	require.ErrorContains(t, err, "parent session")
+	require.Equal(t, before, countAllSessions(t, ctx, sqlDB))
+	var orphans int
+	require.NoError(t, sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id='orphan-fork'`).Scan(&orphans))
+	require.Zero(t, orphans)
+}
+
 // copy of a sentinel-role message placed AFTER two normal messages, then
 // asserts the ENTIRE fork (new session row + every copied message) is rolled
 // back and the caller receives the error — no partial fork survives.

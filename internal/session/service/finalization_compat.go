@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session/batch/finterm"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/service/components/finqueue"
@@ -16,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	sqlitedriver "modernc.org/sqlite"
 )
 
 type AgentFinalizationRequirement = finqueue.Requirement
@@ -702,4 +705,142 @@ func (g pollingFinalizationTerminalGate) AwaitSealed(ctx context.Context, ownerS
 		case <-ticker.C:
 		}
 	}
+}
+
+func (s *service) CreateTaskSession(ctx context.Context, toolCallID, parentSessionID, title string) (Session, error) {
+	return s.createTaskSession(ctx, toolCallID, parentSessionID, title)
+}
+
+// isSessionsIDUniqueConstraintError reports whether err is a SQLite PRIMARY
+// KEY/UNIQUE constraint violation on sessions.id -- the shape
+// CreateTaskSession's idempotent-retry path (task #1038) needs to
+// distinguish from any other insert failure. Same two-layer approach as
+// internal/app's isSessionsIDConstraintError (typed Code()&0xff==19 fast
+// path, plus a textual "constraint failed"+"sessions.id" check for drivers
+// without a typed error) -- duplicated here rather than imported because
+// internal/app depends on internal/session, not the other way around.
+func isSessionsIDUniqueConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	const sqliteConstraintCode = 19
+	var sqliteErr *sqlitedriver.Error
+	isTypedConstraint := errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqliteConstraintCode
+	msg := err.Error()
+	isTextualConstraint := strings.Contains(msg, "constraint failed")
+	if !isTypedConstraint && !isTextualConstraint {
+		return false
+	}
+	return strings.Contains(msg, "sessions.id")
+}
+
+func (s *service) CreateTitleSession(ctx context.Context, parentSessionID string) (Session, error) {
+	return s.createTitleSession(ctx, parentSessionID)
+}
+
+func (s *service) createTitleSession(ctx context.Context, parentSessionID string) (Session, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Session{}, fmt.Errorf("begin title session creation: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	qtx := s.q.WithTx(tx)
+	var parentExists int
+	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE id = ?", parentSessionID).Scan(&parentExists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Session{}, fmt.Errorf("create title session: parent session %s does not exist", parentSessionID)
+		}
+		return Session{}, fmt.Errorf("check title session parent: %w", err)
+	}
+	dbSession, err := qtx.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{ID: "title-" + parentSessionID, ParentSessionID: sql.NullString{String: parentSessionID, Valid: true}, Title: "Generate a title"}))
+	if err != nil {
+		return Session{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Session{}, fmt.Errorf("commit title session creation: %w", err)
+	}
+	result := s.fromDBItem(dbSession)
+	s.Publish(pubsub.CreatedEvent, result)
+	return result, nil
+}
+
+func (s *service) createTaskSession(ctx context.Context, toolCallID, parentSessionID, title string) (Session, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Session{}, fmt.Errorf("begin task session creation: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	qtx := s.q.WithTx(tx)
+	var parentExists int
+	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE id = ?", parentSessionID).Scan(&parentExists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Session{}, fmt.Errorf("create task session: parent session %s does not exist", parentSessionID)
+		}
+		return Session{}, fmt.Errorf("check task session parent: %w", err)
+	}
+	created, err := qtx.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{ID: toolCallID, ParentSessionID: sql.NullString{String: parentSessionID, Valid: true}, Title: title, CostParentID: parentSessionID}))
+	if err != nil {
+		if !isSessionsIDUniqueConstraintError(err) {
+			return Session{}, err
+		}
+		created, err = qtx.GetSessionByID(ctx, toolCallID)
+		if err != nil {
+			return Session{}, fmt.Errorf("create task session: id %s already exists but re-read failed: %w", toolCallID, err)
+		}
+		if !created.ParentSessionID.Valid || created.ParentSessionID.String != parentSessionID {
+			return Session{}, fmt.Errorf("create task session: id %s already exists under a different parent", toolCallID)
+		}
+	} else {
+		if err := tx.Commit(); err != nil {
+			return Session{}, fmt.Errorf("commit task session creation: %w", err)
+		}
+		result := s.fromDBItem(created)
+		s.Publish(pubsub.CreatedEvent, result)
+		return result, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return Session{}, fmt.Errorf("commit task session retry: %w", err)
+	}
+	return s.fromDBItem(created), nil
+}
+
+func (s *service) CreateTaskSessionWithAgentDepth(ctx context.Context, callID, parentID, title string, remaining int) (Session, error) {
+	if remaining < 0 || remaining > maxAgentDepth {
+		return Session{}, fmt.Errorf("agent depth must be between 0 and %d", maxAgentDepth)
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Session{}, fmt.Errorf("begin agent child creation: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	qtx := s.q.WithTx(tx)
+	var parentExists int
+	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE id = ?", parentID).Scan(&parentExists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Session{}, fmt.Errorf("create task session: parent session %s does not exist", parentID)
+		}
+		return Session{}, fmt.Errorf("check task session parent: %w", err)
+	}
+	created, err := qtx.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{ID: callID, ParentSessionID: sql.NullString{String: parentID, Valid: true}, Title: title, CostParentID: parentID}))
+	if err != nil {
+		if !isSessionsIDUniqueConstraintError(err) {
+			return Session{}, err
+		}
+		created, err = qtx.GetSessionByID(ctx, callID)
+		if err != nil {
+			return Session{}, fmt.Errorf("re-read agent child session: %w", err)
+		}
+		if !created.ParentSessionID.Valid || created.ParentSessionID.String != parentID {
+			return Session{}, errors.New("agent child session exists under another parent")
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO session_agent_depth(session_id, remaining_depth) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET remaining_depth = MIN(remaining_depth, excluded.remaining_depth)`, callID, remaining); err != nil {
+		return Session{}, fmt.Errorf("persist agent child depth: %w", err)
+	}
+	if err = tx.Commit(); err != nil {
+		return Session{}, fmt.Errorf("commit agent child creation: %w", err)
+	}
+	result := s.fromDBItem(created)
+	s.Publish(pubsub.CreatedEvent, result)
+	return result, nil
 }

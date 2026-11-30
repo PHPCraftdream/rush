@@ -129,7 +129,7 @@ and [session operations](docs/session-operations.md).
 
 Agent finalization is an opt-in brake for batch runs: with `options.finalization.enabled: true` a batch agent's final answer is held as a draft until its children finish, reaction debts settle and there is no cancellation or open mutation; the default (flag absent or false) is the exact pre-feature behavior. See [agent finalization](docs/agent-finalization.md).
 
-Automatic session-tree cleanup is opt-in: set `options.auto_purge_enabled: true` to remove fully inactive finished trees after `options.auto_purge_max_age` (default `30d`, minimum `1d`). Preview or run the same policy explicitly with `rush sessions expire --dry-run` and `rush sessions expire --yes`.
+Session-tree cleanup is currently explicit only: preview with `rush sessions expire --dry-run` and delete with `rush sessions expire --yes`. `options.auto_purge_enabled` is reserved; automatic cleanup is not included until eligibility and bounded transactional deletion are race-safe.
 
 ## Running an experimental build side by side
 

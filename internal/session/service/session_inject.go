@@ -592,6 +592,13 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 		// points at a parent for history.
 	})
 	if o.ParentID != "" {
+		var parentExists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, o.ParentID).Scan(&parentExists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return Session{}, 0, fmt.Errorf("create forked session: parent session %s does not exist", o.ParentID)
+			}
+			return Session{}, 0, fmt.Errorf("check fork parent: %w", err)
+		}
 		createParams.ParentSessionID = sql.NullString{String: o.ParentID, Valid: true}
 	}
 	if _, err := qtx.CreateSession(ctx, createParams); err != nil {

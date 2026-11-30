@@ -140,6 +140,55 @@ func TryHoldSessionLockShared(dataDir, sessionID string) (*SharedLockProbe, erro
 	return &SharedLockProbe{f: f}, nil
 }
 
+// TryHoldExistingSessionLockShared takes a non-creating, read-only SHARED OS
+// lock on an existing session lock file. If the file does not exist, no lock
+// holder can exist yet and (nil, nil) is returned. Unlike
+// TryHoldSessionLockShared, this probe never creates a directory or file and
+// never writes lock metadata, making it suitable for read-only expiry previews.
+// A returned probe must be released by the caller. Errors, including
+// contention, must be treated conservatively by callers.
+func TryHoldExistingSessionLockShared(dataDir, sessionID string) (*SharedLockProbe, error) {
+	if dataDir == "" {
+		return nil, fmt.Errorf("TryHoldExistingSessionLockShared: dataDir is empty")
+	}
+	if sessionID == "" {
+		return nil, fmt.Errorf("TryHoldExistingSessionLockShared: sessionID is empty")
+	}
+	path := SessionLockPath(dataDir, sessionID)
+	f, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		if isLockContentionError(err) {
+			return nil, &SessionLockBusyError{Path: path, HolderPID: readLockHolderPID(path)}
+		}
+		return nil, fmt.Errorf("TryHoldExistingSessionLockShared: open lock file: %w", err)
+	}
+	if err := tryLockFileShared(f); err != nil {
+		holderPID := readLockHolderPID(path)
+		_ = f.Close()
+		if isLockContentionError(err) {
+			return nil, &SessionLockBusyError{Path: path, HolderPID: holderPID}
+		}
+		return nil, fmt.Errorf("TryHoldExistingSessionLockShared: lock file %s: %w", path, err)
+	}
+	return &SharedLockProbe{f: f}, nil
+}
+
+// ModTime returns the current modification time of the file held by this
+// shared probe. It performs metadata-only I/O and does not modify the file.
+func (p *SharedLockProbe) ModTime() (time.Time, error) {
+	if p == nil || p.f == nil {
+		return time.Time{}, nil
+	}
+	info, err := p.f.Stat()
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
+}
+
 // Release drops the shared lock and closes the handle. Nil-safe and
 // idempotent-enough (a second call closes an already-closed file, which
 // returns an error that is deliberately ignored — callers use it once).

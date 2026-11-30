@@ -15,7 +15,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
-	sqlitedriver "modernc.org/sqlite"
 )
 
 // Column-scoped session state updates: cost accrual, usage and summary
@@ -465,79 +464,6 @@ func (s *service) CreateWithID(ctx context.Context, id, title string) (Session, 
 	return s.createWithOrigin(ctx, id, title, message.OriginUnspecified)
 }
 
-// CreateTaskSession creates the durable per-delegation session row keyed by
-// toolCallID (deterministic: the batch delegation binds the child session
-// under the SAME id, doc sec.3.8). Idempotent for a repeated
-// call naming the SAME (toolCallID, parentSessionID) pair -- closes task
-// #1038: a delegation whose claim already committed the row (e.g. a retried
-// tool call, or an ASYNC-01 dead-host recovery that reused the id) must get
-// the EXISTING session back, not a UNIQUE-constraint error. A toolCallID
-// that already exists under a DIFFERENT parent stays an error -- id reuse
-// across unrelated parents is never silently accepted.
-func (s *service) CreateTaskSession(ctx context.Context, toolCallID, parentSessionID, title string) (Session, error) {
-	dbSession, err := s.q.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{
-		ID:              toolCallID,
-		ParentSessionID: sql.NullString{String: parentSessionID, Valid: true},
-		Title:           title,
-		// The delegation edge IS the cost-tree edge (#1130): set once at
-		// creation, never re-pointed.
-		CostParentID: parentSessionID,
-	}))
-	if err != nil {
-		if isSessionsIDUniqueConstraintError(err) {
-			existing, getErr := s.q.GetSessionByID(ctx, toolCallID)
-			if getErr != nil {
-				return Session{}, fmt.Errorf("create task session: id %s already exists but re-read failed: %w", toolCallID, getErr)
-			}
-			if !existing.ParentSessionID.Valid || existing.ParentSessionID.String != parentSessionID {
-				return Session{}, fmt.Errorf("create task session: id %s already exists under a different parent", toolCallID)
-			}
-			return s.fromDBItem(existing), nil
-		}
-		return Session{}, err
-	}
-	session := s.fromDBItem(dbSession)
-	s.Publish(pubsub.CreatedEvent, session)
-	return session, nil
-}
-
-// isSessionsIDUniqueConstraintError reports whether err is a SQLite PRIMARY
-// KEY/UNIQUE constraint violation on sessions.id -- the shape
-// CreateTaskSession's idempotent-retry path (task #1038) needs to
-// distinguish from any other insert failure. Same two-layer approach as
-// internal/app's isSessionsIDConstraintError (typed Code()&0xff==19 fast
-// path, plus a textual "constraint failed"+"sessions.id" check for drivers
-// without a typed error) -- duplicated here rather than imported because
-// internal/app depends on internal/session, not the other way around.
-func isSessionsIDUniqueConstraintError(err error) bool {
-	if err == nil {
-		return false
-	}
-	const sqliteConstraintCode = 19
-	var sqliteErr *sqlitedriver.Error
-	isTypedConstraint := errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqliteConstraintCode
-	msg := err.Error()
-	isTextualConstraint := strings.Contains(msg, "constraint failed")
-	if !isTypedConstraint && !isTextualConstraint {
-		return false
-	}
-	return strings.Contains(msg, "sessions.id")
-}
-
-func (s *service) CreateTitleSession(ctx context.Context, parentSessionID string) (Session, error) {
-	dbSession, err := s.q.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{
-		ID:              "title-" + parentSessionID,
-		ParentSessionID: sql.NullString{String: parentSessionID, Valid: true},
-		Title:           "Generate a title",
-	}))
-	if err != nil {
-		return Session{}, err
-	}
-	session := s.fromDBItem(dbSession)
-	s.Publish(pubsub.CreatedEvent, session)
-	return session, nil
-}
-
 func (s *service) Delete(ctx context.Context, id string) error {
 	return s.DeleteTree(ctx, []string{id})
 }
@@ -546,6 +472,11 @@ func (s *service) Delete(ctx context.Context, id string) error {
 // message/file/session deletion sequence as Delete. The caller must provide
 // the complete set of rows to remove (for example, a delegation tree).
 func (s *service) DeleteTree(ctx context.Context, ids []string) error {
+	return s.DeleteTreeGuarded(ctx, ids, nil)
+}
+
+// DeleteTreeGuarded runs the guard and row deletion in one write transaction.
+func (s *service) DeleteTreeGuarded(ctx context.Context, ids []string, guard func(context.Context, *sql.Tx) error) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -555,6 +486,11 @@ func (s *service) DeleteTree(ctx context.Context, ids []string) error {
 	_, err := migrater.RetrySQLiteBusyTransaction(ctx, policy, func() (*sql.Tx, error) { return s.DB.BeginTx(ctx, nil) }, func(tx *sql.Tx) error {
 		deleted = deleted[:0]
 		seen = make(map[string]struct{}, len(ids))
+		if guard != nil {
+			if err := guard(ctx, tx); err != nil {
+				return err
+			}
+		}
 		qtx := s.q.WithTx(tx)
 		for _, id := range ids {
 			if id == "" {
@@ -568,7 +504,7 @@ func (s *service) DeleteTree(ctx context.Context, ids []string) error {
 			if getErr != nil {
 				return getErr
 			}
-			if err := deleteSessionRows(ctx, qtx, s, id, dbSession, &deleted); err != nil {
+			if err := deleteSessionRows(ctx, tx, qtx, s, id, dbSession, &deleted); err != nil {
 				return err
 			}
 		}
@@ -583,7 +519,12 @@ func (s *service) DeleteTree(ctx context.Context, ids []string) error {
 	return nil
 }
 
-func deleteSessionRows(ctx context.Context, qtx *db.Queries, svc *service, id string, dbSession db.Session, deleted *[]Session) error {
+func deleteSessionRows(ctx context.Context, tx *sql.Tx, qtx *db.Queries, svc *service, id string, dbSession db.Session, deleted *[]Session) error {
+	for _, table := range []string{"session_permissions", "queue_tasks"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE session_id = ?", id); err != nil {
+			return fmt.Errorf("deleting session %s rows: %w", table, err)
+		}
+	}
 	if err := qtx.DeleteSessionMessages(ctx, id); err != nil {
 		return fmt.Errorf("deleting session messages: %w", err)
 	}
@@ -654,43 +595,6 @@ type AgentDepthStore interface {
 	ResolveAgentDepth(context.Context, string, int) (int, error)
 	ResolveSavedAgentDepth(context.Context, string) (int, error)
 	LowerAgentDepth(context.Context, string, int) error
-}
-
-func (s *service) CreateTaskSessionWithAgentDepth(ctx context.Context, callID, parentID, title string, remaining int) (Session, error) {
-	if remaining < 0 || remaining > maxAgentDepth {
-		return Session{}, fmt.Errorf("agent depth must be between 0 and %d", maxAgentDepth)
-	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return Session{}, fmt.Errorf("begin agent child creation: %w", err)
-	}
-	defer tx.Rollback()
-	qtx := s.q.WithTx(tx)
-	created, err := qtx.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{
-		ID: callID, ParentSessionID: sql.NullString{String: parentID, Valid: true},
-		Title: title, CostParentID: parentID,
-	}))
-	if err != nil {
-		if !isSessionsIDUniqueConstraintError(err) {
-			return Session{}, err
-		}
-		created, err = qtx.GetSessionByID(ctx, callID)
-		if err != nil {
-			return Session{}, fmt.Errorf("re-read agent child session: %w", err)
-		}
-		if !created.ParentSessionID.Valid || created.ParentSessionID.String != parentID {
-			return Session{}, errors.New("agent child session exists under another parent")
-		}
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO session_agent_depth(session_id, remaining_depth) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET remaining_depth = MIN(remaining_depth, excluded.remaining_depth)`, callID, remaining); err != nil {
-		return Session{}, fmt.Errorf("persist agent child depth: %w", err)
-	}
-	if err = tx.Commit(); err != nil {
-		return Session{}, fmt.Errorf("commit agent child creation: %w", err)
-	}
-	result := s.fromDBItem(created)
-	s.Publish(pubsub.CreatedEvent, result)
-	return result, nil
 }
 
 // ResolveAgentDepth fails closed on missing or cyclic ancestry.
@@ -805,10 +709,6 @@ func (s *service) LowerAgentDepth(ctx context.Context, sessionID string, remaini
 }
 
 var _ AgentDepthStore = (*service)(nil)
-
-// Durable queued-work purge for stopped sessions (task #1153): removes every
-// row that could make the next process's RunQueuePump resurrect a session
-// the operator stopped via kill / cancel / reset --force.
 
 // PurgedQueuedWork reports how many durable queued-work rows of one session
 // were removed by PurgeQueuedWorkForSession, per table.
