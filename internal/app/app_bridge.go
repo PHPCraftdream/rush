@@ -91,7 +91,7 @@ func (app *App) disableToolsInConfig(toolNames []string) {
 }
 
 func (app *App) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
-	return review.CaptureReviewBasis(ctx, app.runEnv().Config.WorkingDir(), shouldRunReviewerPass(role, app.runEnv().Config.Config()), prompt, start)
+	return captureReviewBasis(app.runEnv(), ctx, role, prompt, start)
 }
 
 func (app *App) reviewerTurnPrompt(ctx context.Context, sessionID string, basis *review.ReviewBasis) string {
@@ -497,7 +497,7 @@ func (h *loopHost) waitLocalOwnerReleased(ctx context.Context, sessionID string)
 }
 
 func (h *loopHost) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
-	return review.CaptureReviewBasis(ctx, h.env.Config.WorkingDir(), shouldRunReviewerPass(role, h.env.Config.Config()), prompt, start)
+	return captureReviewBasis(h.env, ctx, role, prompt, start)
 }
 
 func (h *loopHost) attachReview(ctx context.Context, final *RunResult, sessionID, reviewText string, stderr io.Writer) {

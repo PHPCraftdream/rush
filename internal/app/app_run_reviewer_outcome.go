@@ -85,6 +85,10 @@ func parseReviewVerdict(text string) string {
 	}
 }
 
+// reviewerTurnPrompt is the user prompt of the review turn: the fixed reviewer
+// prompt, plus the deterministic evidence block when a basis was captured.
+// A nil basis (no reviewer configured, or a call that is not the first turn of
+// a `rush run` loop) returns the prompt alone, byte-identical to before.
 func reviewerTurnPrompt(env RunEnv, ctx context.Context, sessionID string, basis *review.ReviewBasis) string {
 	if basis == nil {
 		return reviewerPassPrompt

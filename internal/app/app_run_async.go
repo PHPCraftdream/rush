@@ -242,7 +242,7 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		prompt: prompt, continueSessionID: continueSessionID, useLast: useLast,
 		started: started, sessionID: continueSessionID, lastBuffered: &bytes.Buffer{},
 		reportRetryRemaining: max(overrides.ReportRetries, 0),
-		reviewBasis:          review.CaptureReviewBasis(ctx, env.Config.WorkingDir(), shouldRunReviewerPass(overrides.ModelRole, env.Config.Config()), prompt, started),
+		reviewBasis:          captureReviewBasis(env, ctx, overrides.ModelRole, prompt, started),
 	}
 	// Doc sec.3.4: this loop IS the external driver for its session -- claimed
 	// (durably, so no other process starts a reaction turn for it) as soon as

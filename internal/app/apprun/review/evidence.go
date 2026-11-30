@@ -355,7 +355,9 @@ func numstatColumns(before, after GitSnapshot, path string) string {
 	return "0\t0"
 }
 
-// ChangedDuringRun returns paths whose status or numstat changed between snapshots.
+// ChangedDuringRun is the set of paths whose status line OR numstat line moved
+// between the two snapshots, plus paths that appear only after the run. Sorted
+// so the block is reproducible.
 func ChangedDuringRun(before, after GitSnapshot) []string {
 	seen := make(map[string]struct{})
 	var out []string
