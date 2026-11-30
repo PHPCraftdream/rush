@@ -90,11 +90,11 @@ func (app *App) disableToolsInConfig(toolNames []string) {
 	disableToolsInConfig(app.runEnv(), toolNames)
 }
 
-func (app *App) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *reviewBasis {
-	return captureReviewBasis(app.runEnv(), ctx, role, prompt, start)
+func (app *App) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
+	return review.CaptureReviewBasis(ctx, app.runEnv().Config.WorkingDir(), shouldRunReviewerPass(role, app.runEnv().Config.Config()), prompt, start)
 }
 
-func (app *App) reviewerTurnPrompt(ctx context.Context, sessionID string, basis *reviewBasis) string {
+func (app *App) reviewerTurnPrompt(ctx context.Context, sessionID string, basis *review.ReviewBasis) string {
 	return reviewerTurnPrompt(app.runEnv(), ctx, sessionID, basis)
 }
 
@@ -458,7 +458,7 @@ type LoopHost interface {
 	executeRun(ctx context.Context, req RunRequest) (*RunResult, error)
 	drainPendingBeforeRun(ctx context.Context, sessionID string) error
 	waitLocalOwnerReleased(ctx context.Context, sessionID string) error
-	captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *reviewBasis
+	captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis
 	attachReview(ctx context.Context, final *RunResult, sessionID, reviewText string, stderr io.Writer)
 	reconcileTerminalMessage(ctx context.Context, sessionID string, baselineIDs map[string]struct{}, baselineKnown bool, runStart time.Time, ownID string, ownIDs map[string]struct{}) (terminalReconciliation, error)
 	collectSubAgentOutputs(ctx context.Context, parentSessionID string) []SubAgentOutput
@@ -496,8 +496,8 @@ func (h *loopHost) waitLocalOwnerReleased(ctx context.Context, sessionID string)
 	return waitLocalOwnerReleased(h.env, ctx, sessionID)
 }
 
-func (h *loopHost) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *reviewBasis {
-	return captureReviewBasis(h.env, ctx, role, prompt, start)
+func (h *loopHost) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
+	return review.CaptureReviewBasis(ctx, h.env.Config.WorkingDir(), shouldRunReviewerPass(role, h.env.Config.Config()), prompt, start)
 }
 
 func (h *loopHost) attachReview(ctx context.Context, final *RunResult, sessionID, reviewText string, stderr io.Writer) {

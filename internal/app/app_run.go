@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/charmbracelet/x/ansi"
@@ -537,7 +538,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// unchanged.
 	basis := req.reviewBasis
 	if basis == nil && !req.reviewerTurn && !req.drainTurn && !req.deferReviewer {
-		basis = captureReviewBasis(env, ctx, overrides.ModelRole, prompt, runStart)
+		basis = review.CaptureReviewBasis(ctx, env.Config.WorkingDir(), shouldRunReviewerPass(overrides.ModelRole, env.Config.Config()), prompt, runStart)
 	}
 	loop := &executeRunLoop{
 		env:             env,

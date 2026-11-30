@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
@@ -55,6 +56,6 @@ func TestReviewerPass_NoReviewerNoEvidenceBasis(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotContains(t, h.recordedBodies(), "computed changes (before/after snapshots and diff)")
-	basis := h.app.captureReviewBasis(context.Background(), config.SelectedModelTypeSmart, "x", time.Now())
+	basis := review.CaptureReviewBasis(context.Background(), h.store.WorkingDir(), false, "x", time.Now())
 	require.Nil(t, basis, "no reviewer slot: no basis")
 }

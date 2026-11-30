@@ -25,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
@@ -84,7 +85,7 @@ func parseReviewVerdict(text string) string {
 	}
 }
 
-func reviewerTurnPrompt(env RunEnv, ctx context.Context, sessionID string, basis *reviewBasis) string {
+func reviewerTurnPrompt(env RunEnv, ctx context.Context, sessionID string, basis *review.ReviewBasis) string {
 	if basis == nil {
 		return reviewerPassPrompt
 	}
@@ -100,8 +101,8 @@ func reviewerTurnPrompt(env RunEnv, ctx context.Context, sessionID string, basis
 			"session", sessionID, "err", err)
 		return reviewerPassPrompt
 	}
-	after := readGitSnapshot(ctx, basis.WorkingDir)
-	return reviewerPassPrompt + "\n\n" + buildReviewEvidence(basis, after, msgs, sess.Todos)
+	after := review.ReadGitSnapshot(ctx, basis.WorkingDir)
+	return reviewerPassPrompt + "\n\n" + review.BuildReviewEvidence(basis, after, msgs, sess.Todos)
 }
 
 func reviewerSessionMode(cfg *config.Config) string {
@@ -118,7 +119,7 @@ func reviewerSessionMode(cfg *config.Config) string {
 	}
 }
 
-func runFreshReviewerTurn(env RunEnv, ctx context.Context, parentID string, basis *reviewBasis, report string, overrides RunOverrides, failIfBusy bool, stderr io.Writer) (*RunResult, error) {
+func runFreshReviewerTurn(env RunEnv, ctx context.Context, parentID string, basis *review.ReviewBasis, report string, overrides RunOverrides, failIfBusy bool, stderr io.Writer) (*RunResult, error) {
 	childID, result, resultErr := runFreshReviewerPhase(env, ctx, parentID, basis, report, 1, overrides, failIfBusy, stderr)
 	setReviewerResumeSession(result, resultErr, parentID, runRoleName(overrides))
 	if result == nil {
@@ -165,7 +166,7 @@ func reviewResultSessionID(r *RunResult, parentID string) string {
 	return parentID
 }
 
-func runFreshReviewerAttempt(env RunEnv, ctx context.Context, parentID string, basis *reviewBasis, report string, attempt int, overrides RunOverrides, failIfBusy bool, stderr io.Writer) (*RunResult, error) {
+func runFreshReviewerAttempt(env RunEnv, ctx context.Context, parentID string, basis *review.ReviewBasis, report string, attempt int, overrides RunOverrides, failIfBusy bool, stderr io.Writer) (*RunResult, error) {
 	childID, result, err := runFreshReviewerPhase(env, ctx, parentID, basis, report, attempt, overrides, failIfBusy, stderr)
 	if result == nil {
 		result = &RunResult{SessionID: parentID}
@@ -191,7 +192,7 @@ func runFreshReviewerAttempt(env RunEnv, ctx context.Context, parentID string, b
 const reviewerPackageTokenTarget int64 = 30000
 
 // runFreshReviewerPhase executes the automatic review in a clean child session.
-func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, basis *reviewBasis, report string, attempt int, overrides RunOverrides, failIfBusy bool, stderr io.Writer) (string, *RunResult, error) {
+func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, basis *review.ReviewBasis, report string, attempt int, overrides RunOverrides, failIfBusy bool, stderr io.Writer) (string, *RunResult, error) {
 	if reviewerSessionMode(env.Config.Config()) == "legacy" {
 		return "", &RunResult{SessionID: parentID, Warnings: []string{"fresh reviewer phase disabled by legacy mode"}}, nil
 	}
@@ -216,7 +217,7 @@ func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, bas
 		return "", &RunResult{SessionID: parentID}, err
 	}
 	if basis == nil {
-		basis = &reviewBasis{Prompt: "(original prompt unavailable)", WorkingDir: env.Config.WorkingDir()}
+		basis = &review.ReviewBasis{Prompt: "(original prompt unavailable)", WorkingDir: env.Config.WorkingDir()}
 	}
 	parent, err := env.Sessions().Get(ctx, parentID)
 	if err != nil {
@@ -326,9 +327,9 @@ type reviewerPackageParts struct {
 	cuts                                                      []string
 }
 
-func boundedReviewerPackage(basis *reviewBasis, report string, msgs []message.Message, todos []session.Todo) (string, []string) {
+func boundedReviewerPackage(basis *review.ReviewBasis, report string, msgs []message.Message, todos []session.Todo) (string, []string) {
 	if basis == nil {
-		basis = &reviewBasis{Prompt: "(original prompt unavailable)"}
+		basis = &review.ReviewBasis{Prompt: "(original prompt unavailable)"}
 	}
 	diff := reviewerDiffEvidence(basis)
 	parts := reviewerPackageParts{instructions: reviewerInstructions(), originalPrompt: basis.Prompt, ledger: renderReviewerTodos(todos), report: report, diff: diff, facts: reviewerRunFacts(basis, msgs, todos)}
@@ -387,13 +388,13 @@ func reviewerInstructions() string {
 	return reviewerPassMarker + ".\nROLE SWITCH: independently review this fresh-session package; no prior conversation or parent transcript is available. The labeled final report below is the orchestrator's claims, not verified facts.\nUse read-only view, grep, glob, ls, git_read, and read_delegation_transcript only. Do not edit, run commands/tests, delegate, or ask questions. Check request and acceptance/todo ledger against changed-file evidence and run facts; return the required first-line verdict."
 }
 
-func reviewerRunFacts(basis *reviewBasis, msgs []message.Message, todos []session.Todo) string {
+func reviewerRunFacts(basis *review.ReviewBasis, msgs []message.Message, todos []session.Todo) string {
 	var b strings.Builder
 	// Only summarize command exit states. Tool arguments/results and assistant
 	// final text can quote the user prompt or transcript; the dedicated package
 	// fields already include the original request and final report explicitly.
-	writeEvidenceCommandSection(&b, msgs, basis.Start.Unix())
-	writeEvidenceTodoSection(&b, todos)
+	review.EvidenceCommandSection(&b, msgs, basis.Start.Unix())
+	review.EvidenceTodoSection(&b, todos)
 	return b.String()
 }
 
@@ -403,11 +404,11 @@ const (
 	reviewerDiffFallbackCut = "base commit no longer an ancestor; status-based change selection used"
 )
 
-func reviewerDiffEvidence(basis *reviewBasis) string {
+func reviewerDiffEvidence(basis *review.ReviewBasis) string {
 	if basis == nil || basis.WorkingDir == "" {
 		return "changed-file/diff evidence unavailable: captured working directory unavailable"
 	}
-	after := readGitSnapshot(context.Background(), basis.WorkingDir)
+	after := review.ReadGitSnapshot(context.Background(), basis.WorkingDir)
 	if !basis.Before.OK || !after.OK {
 		return "changed-file/diff evidence unavailable: before/after snapshot unavailable"
 	}
@@ -416,10 +417,10 @@ func reviewerDiffEvidence(basis *reviewBasis) string {
 	var diff string
 	var err error
 	if useBase {
-		diff, err = evidenceGit(context.Background(), basis.WorkingDir, "-c", "core.quotepath=off", "-c", "diff.renames=true", "diff", basis.BaseHead)
+		diff, err = review.EvidenceGit(context.Background(), basis.WorkingDir, "-c", "core.quotepath=off", "-c", "diff.renames=true", "diff", basis.BaseHead)
 	} else {
 		args := append([]string{"-c", "core.quotepath=off", "diff", "HEAD", "--"}, paths...)
-		diff, err = evidenceGit(context.Background(), basis.WorkingDir, args...)
+		diff, err = review.EvidenceGit(context.Background(), basis.WorkingDir, args...)
 	}
 	shown, omitted := boundedReviewerDiffPaths(paths)
 	var b strings.Builder
@@ -442,18 +443,18 @@ func reviewerDiffEvidence(basis *reviewBasis) string {
 	return b.String()
 }
 
-func reviewerDiffPaths(basis *reviewBasis, after gitSnapshot) ([]string, bool) {
-	fallback := changedDuringRun(basis.Before, after)
+func reviewerDiffPaths(basis *review.ReviewBasis, after review.GitSnapshot) ([]string, bool) {
+	fallback := review.ChangedDuringRun(basis.Before, after)
 	if basis.BaseHead == "" {
 		return fallback, false
 	}
-	if _, err := evidenceGit(context.Background(), basis.WorkingDir, "rev-parse", "HEAD"); err != nil {
+	if _, err := review.EvidenceGit(context.Background(), basis.WorkingDir, "rev-parse", "HEAD"); err != nil {
 		return fallback, false
 	}
-	if _, err := evidenceGit(context.Background(), basis.WorkingDir, "merge-base", "--is-ancestor", basis.BaseHead, "HEAD"); err != nil {
+	if _, err := review.EvidenceGit(context.Background(), basis.WorkingDir, "merge-base", "--is-ancestor", basis.BaseHead, "HEAD"); err != nil {
 		return fallback, false
 	}
-	diff, err := evidenceGit(context.Background(), basis.WorkingDir, "-c", "core.quotepath=off", "-c", "diff.renames=true", "diff", basis.BaseHead)
+	diff, err := review.EvidenceGit(context.Background(), basis.WorkingDir, "-c", "core.quotepath=off", "-c", "diff.renames=true", "diff", basis.BaseHead)
 	if err != nil {
 		return fallback, false
 	}
@@ -498,11 +499,11 @@ func truncateReviewerDiff(diff string) (string, bool) {
 	return string(runes[:reviewerDiffRuneLimit]), true
 }
 
-func reviewerChangedPathSummary(basis *reviewBasis) string {
+func reviewerChangedPathSummary(basis *review.ReviewBasis) string {
 	if basis == nil || !basis.Before.OK {
 		return "changed paths unavailable: before snapshot unavailable"
 	}
-	after := readGitSnapshot(context.Background(), basis.WorkingDir)
+	after := review.ReadGitSnapshot(context.Background(), basis.WorkingDir)
 	if !after.OK {
 		return "changed paths unavailable: after snapshot unavailable"
 	}
@@ -538,7 +539,7 @@ func renderReviewerTodos(todos []session.Todo) string {
 	return b.String()
 }
 
-func reviewerPackagePrompt(basis *reviewBasis, report string, msgs []message.Message, todos []session.Todo) string {
+func reviewerPackagePrompt(basis *review.ReviewBasis, report string, msgs []message.Message, todos []session.Todo) string {
 	return strings.Join([]string{reviewerInstructions(), "original_prompt:\n" + basis.Prompt, "current_todos_and_acceptance:\n" + renderReviewerTodos(todos), "Orchestrator final report (claims, not verified facts):\n" + report, "computed changes (before/after snapshots and diff):\n" + reviewerDiffEvidence(basis), "run facts:\n" + reviewerRunFacts(basis, msgs, todos)}, "\n\n")
 }
 
