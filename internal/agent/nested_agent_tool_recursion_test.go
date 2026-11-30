@@ -45,7 +45,7 @@ func TestBuildTools_TaskAgentNeverGetsAgentTool(t *testing.T) {
 	allowed = append(allowed, modelkit.AgentToolName)
 	taskCfg.AllowedTools = allowed
 
-	tp, err := taskPrompt(prompt.WithWorkingDir(env.workingDir))
+	tp, err := prompt.TaskPrompt(prompt.WithWorkingDir(env.workingDir))
 	require.NoError(t, err)
 
 	type buildResult struct {
