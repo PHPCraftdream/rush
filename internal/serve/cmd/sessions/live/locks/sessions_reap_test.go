@@ -3,11 +3,16 @@ package sesslocks
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/spf13/cobra"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 
@@ -287,4 +292,230 @@ func TestSessionsReap_ReleasedLockIsKeptCrashLockIsReaped(t *testing.T) {
 	require.True(t, before.ModTime().Equal(after.ModTime()), "not probed: the probe freshens the mtime")
 	_, err = os.Stat(crashPath)
 	require.True(t, os.IsNotExist(err), "the crash-orphan is reclaimed as before")
+}
+
+func TestExpirePolicyKeepsTreeForRecentMessageActivity(t *testing.T) {
+	a, ctx := expireTestApp(t, "expire-recent-message")
+	old := time.Now().Add(-60 * 24 * time.Hour).Unix()
+	recent := time.Now().Add(-time.Hour).Unix()
+	_, err := a.DB().ExecContext(ctx, "DROP TRIGGER update_sessions_updated_at")
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(ctx, "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('recent-message-root','old',?,?)", old, old)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(ctx, `INSERT INTO messages(id,session_id,role,parts,created_at,updated_at,finished_at) VALUES('recent-message','recent-message-root','user','[]',?,?,?)`, recent, recent, recent)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(ctx, "UPDATE sessions SET updated_at=? WHERE id='recent-message-root'", old)
+	require.NoError(t, err)
+	candidates, err := discoverExpireCandidates(ctx, a.DB(), a.Config().Options.DataDirectory, 30*24*time.Hour, time.Now())
+	require.NoError(t, err)
+	require.Empty(t, candidates, "recent message activity must prevent candidate discovery")
+	var count int
+	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='recent-message-root'").Scan(&count))
+	require.Equal(t, 1, count, "recent message activity must preserve an otherwise-expired session")
+}
+
+func TestExpireWorkReferenceActivePredicates(t *testing.T) {
+	a, ctx := expireTestApp(t, "expire-work-predicates")
+	_, err := a.DB().ExecContext(ctx, "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('classification-active','old',1,1)")
+	require.NoError(t, err)
+	for table, active := range map[string]string{
+		"session_run_queue":      "status IN ('pending','leased')",
+		"queue_tasks":            "status IN ('pending','running')",
+		"orphan_call_outbox":     "status IN ('pending','processing')",
+		"session_notices":        "delivery='pending' OR (wake=1 AND reacted=0 AND delivery!='void') OR reacted_failed=1",
+		"batch_nodes":            "state IN ('pending','starting','running','cancelling') OR notice_pending>0 OR notice_active>0 OR (notice_selected=1 AND delivery='pending') OR (notice_selected=1 AND wake=1 AND reacted=0 AND delivery!='void') OR reacted_failed=1 OR control_state='pending' OR control_pending=1",
+		"batch_control_requests": "status='pending'",
+	} {
+		classification, err := classifySessionRefTable(table)
+		require.NoError(t, err)
+		require.Equal(t, "WORK", classification.class, table)
+		require.Equal(t, active, classification.active, table)
+	}
+	assertWork := func(want bool) {
+		t.Helper()
+		count, err := countSessionWorkReferences(ctx, a.DB(), "classification-active")
+		require.NoError(t, err)
+		require.Equal(t, want, count > 0)
+	}
+	for _, fixture := range []struct {
+		name, insert, settle string
+	}{
+		{"run queue", `INSERT INTO session_run_queue(id,session_id,call_data,status,created_at,updated_at) VALUES('ref-run-queue','classification-active','{}','leased',1,1)`, `UPDATE session_run_queue SET status='acked' WHERE id='ref-run-queue'`},
+		{"queue task", `INSERT INTO queue_tasks(id,session_id,prompt,status,created_at) VALUES('ref-queue-task','classification-active','work','running',1)`, `UPDATE queue_tasks SET status='done' WHERE id='ref-queue-task'`},
+		{"outbox", `INSERT INTO orphan_call_outbox(id,session_id,call_data,status,created_at,updated_at) VALUES('ref-outbox','classification-active','{}','processing',1,1)`, `UPDATE orphan_call_outbox SET status='done' WHERE id='ref-outbox'`},
+		{"notice", `INSERT INTO session_notices(owner,kind,text,delivery,created_at,updated_at) VALUES('classification-active','test','notice','pending',1,1)`, `UPDATE session_notices SET delivery='done' WHERE owner='classification-active'`},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			_, err := a.DB().ExecContext(ctx, fixture.insert)
+			require.NoError(t, err)
+			assertWork(true)
+			_, err = a.DB().ExecContext(ctx, fixture.settle)
+			require.NoError(t, err)
+			assertWork(false)
+		})
+	}
+	_, err = a.DB().ExecContext(ctx, `INSERT INTO batch_nodes(node_id,root_id,owner_session_id,host_id,ordinal,kind,tool_call_id,input_hash,mode,state,created_at,updated_at) VALUES('ref-batch','ref-batch','classification-active','test-host',0,'batch','call','hash','parallel','running',1,1)`)
+	require.NoError(t, err)
+	assertWork(true)
+	_, err = a.DB().ExecContext(ctx, `UPDATE batch_nodes SET state='completed' WHERE node_id='ref-batch'`)
+	require.NoError(t, err)
+	assertWork(false)
+	_, err = a.DB().ExecContext(ctx, `INSERT INTO batch_control_requests(request_id,owner_session_id,root_id,node_id,host_id,created_at) VALUES('ref-control','classification-active','ref-batch','ref-batch','test-host',1)`)
+	require.NoError(t, err)
+	assertWork(true)
+	_, err = a.DB().ExecContext(ctx, `UPDATE batch_control_requests SET status='answered',answer_code='ok',answer_sequence=1,answered_at=2 WHERE request_id='ref-control'`)
+	require.NoError(t, err)
+	assertWork(false)
+}
+
+func TestExpireAppPastDeadlinePreservesEligibleRow(t *testing.T) {
+	a, ctx := expireTestApp(t, "expire-past-deadline")
+	old := time.Now().Add(-60 * 24 * time.Hour).Unix()
+	_, err := a.DB().ExecContext(ctx, "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('deadline-expire','old',?,?)", old, old)
+	require.NoError(t, err)
+	past, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	require.Error(t, expireApp(past, a, 30*24*time.Hour, time.Now(), "", 0, false, true))
+	var count int
+	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='deadline-expire'").Scan(&count))
+	require.Equal(t, 1, count, "expired deadline must not delete eligible row")
+}
+
+func TestExpireCommandRunEDeletionAndDryRun(t *testing.T) {
+	a, ctx := expireTestApp(t, "expire-command-rune")
+	old := time.Now().Add(-60 * 24 * time.Hour).Unix()
+	_, err := a.DB().ExecContext(ctx, "INSERT INTO sessions(id,title,updated_at,created_at) VALUES('command-root','old',?,?)", old, old)
+	require.NoError(t, err)
+	dataDir := a.Config().Options.DataDirectory
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	buildCmd := func(dryRun, yes bool) *cobra.Command {
+		cmd := NewSessionsExpireCmd()
+		ensureRootFlagStandIns(cmd, dataDir)
+		if cmd.Flags().Lookup("cwd") == nil {
+			cmd.Flags().String("cwd", "", "")
+		}
+		_ = cmd.Flags().Set("cwd", cwd)
+		if dryRun {
+			_ = cmd.Flags().Set("dry-run", "true")
+		}
+		if yes {
+			_ = cmd.Flags().Set("yes", "true")
+		}
+		cmd.SetArgs([]string{"--age", "30d"})
+		cmd.SetContext(ctx)
+		return cmd
+	}
+	preview := buildCmd(true, false)
+	preview.SetErr(io.Discard)
+	require.NoError(t, preview.Execute())
+	var count int
+	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='command-root'").Scan(&count))
+	require.Equal(t, 1, count)
+	deletion := buildCmd(false, true)
+	deletion.SetErr(io.Discard)
+	require.NoError(t, deletion.Execute())
+	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='command-root'").Scan(&count))
+	require.Zero(t, count)
+}
+
+func TestExpireDryRunUsesConfiguredAgeJSONAndKTAV(t *testing.T) {
+	tmp := cmdtest.IsolateConfigEnvForTests(t)
+	cmdtest.RestoreWorkingDir(t)
+	for _, format := range []string{"json", "ktav"} {
+		t.Run(format, func(t *testing.T) {
+			project := filepath.Join(tmp, "project-"+format)
+			dataDir := filepath.Join(tmp, "data-"+format)
+			require.NoError(t, os.MkdirAll(project, 0o755))
+			path := filepath.Join(project, "rush.json")
+			if format == "ktav" {
+				path = filepath.Join(project, "rush.ktav")
+			}
+			writeAgeConfig := func(age string) {
+				body := []byte(`{"options":{"auto_purge_max_age":"` + age + `"}}`)
+				if format == "ktav" {
+					encoded, err := ktavcodec.ConvertJSONToKtav(body)
+					require.NoError(t, err)
+					body = encoded
+				}
+				require.NoError(t, os.WriteFile(path, body, 0o600))
+			}
+			writeAgeConfig("45d")
+
+			setupCmd := &cobra.Command{}
+			ensureRootFlagStandIns(setupCmd, dataDir)
+			setupCmd.Flags().String("cwd", "", "")
+			require.NoError(t, setupCmd.Flags().Set("cwd", project))
+			setupCmd.SetContext(context.Background())
+			appInstance, err := cmdkit.SetupAppLite(setupCmd)
+			require.NoError(t, err)
+			old := time.Now().Add(-40 * 24 * time.Hour).Unix()
+			_, err = appInstance.DB().ExecContext(setupCmd.Context(), "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('configured-dry-run','old',?,?)", old, old)
+			require.NoError(t, err)
+			appInstance.Shutdown()
+
+			preview := NewSessionsExpireCmd()
+			ensureRootFlagStandIns(preview, dataDir)
+			preview.Flags().String("cwd", "", "")
+			require.NoError(t, preview.Flags().Set("cwd", project))
+			require.NoError(t, preview.Flags().Set("dry-run", "true"))
+			preview.SetContext(context.Background())
+			output := cmdtest.CaptureStderr(t, func() { require.NoError(t, preview.Execute()) })
+			require.NotContains(t, output, "would expire", "40-day-old session must be kept by configured age 45d loaded from %s", format)
+			writeAgeConfig("30d")
+			preview30 := NewSessionsExpireCmd()
+			ensureRootFlagStandIns(preview30, dataDir)
+			preview30.Flags().String("cwd", "", "")
+			require.NoError(t, preview30.Flags().Set("cwd", project))
+			require.NoError(t, preview30.Flags().Set("dry-run", "true"))
+			preview30.SetContext(context.Background())
+			output = cmdtest.CaptureStderr(t, func() { require.NoError(t, preview30.Execute()) })
+			require.Contains(t, output, "would expire", "40-day-old session must be selected by configured age 30d loaded from %s", format)
+
+			deletion := NewSessionsExpireCmd()
+			ensureRootFlagStandIns(deletion, dataDir)
+			deletion.Flags().String("cwd", "", "")
+			require.NoError(t, deletion.Flags().Set("cwd", project))
+			require.NoError(t, deletion.Flags().Set("yes", "true"))
+			deletion.SetContext(context.Background())
+			cmdtest.CaptureStderr(t, func() { require.NoError(t, deletion.Execute()) })
+			checkCmd := &cobra.Command{}
+			ensureRootFlagStandIns(checkCmd, dataDir)
+			checkCmd.Flags().String("cwd", "", "")
+			require.NoError(t, checkCmd.Flags().Set("cwd", project))
+			checkCmd.SetContext(context.Background())
+			verify, err := cmdkit.SetupAppLite(checkCmd)
+			require.NoError(t, err)
+			defer verify.Shutdown()
+			var remaining int
+			require.NoError(t, verify.DB().QueryRowContext(checkCmd.Context(), "SELECT COUNT(*) FROM sessions WHERE id='configured-dry-run'").Scan(&remaining))
+			require.Zero(t, remaining, "actual --yes command must delete the selected 40-day session using configured 30d age from %s", format)
+		})
+	}
+}
+
+func TestExpireAgeTrimAndWhitespaceValidation(t *testing.T) {
+	age, err := parseAge(" 45d ")
+	require.NoError(t, err)
+	require.Equal(t, 45*24*time.Hour, age)
+	_, err = parseAge("   ")
+	require.Error(t, err)
+	age, err = parseAge("1h30m")
+	require.NoError(t, err)
+	require.Equal(t, 90*time.Minute, age)
+}
+
+func TestAutoPurgeAgeFloor(t *testing.T) {
+	for _, age := range []string{"30d", "1d", "24h"} {
+		d, err := parseAge(age)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, d, 24*time.Hour)
+	}
+	for _, age := range []string{"23h", "garbage"} {
+		d, err := parseAge(age)
+		if err != nil || d < 24*time.Hour {
+			continue
+		}
+		t.Fatalf("invalid expiry age accepted: %s", age)
+	}
 }

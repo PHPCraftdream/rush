@@ -21,6 +21,47 @@ import (
 // test FAILED with a raw "UNIQUE constraint failed: sessions.id" error.
 // Restored the step-6 version; re-ran, passed. Diffed session_lifecycle.go
 // against git HEAD after restoring: matches the committed step-6 code.
+func TestCreateTaskSessionAfterParentDeletionLeavesNoOrphan(t *testing.T) {
+	t.Parallel()
+	conn, q := newTestDB(t)
+	s := NewService(q, conn)
+	ctx := context.Background()
+	parent, err := s.Create(ctx, "parent")
+	require.NoError(t, err)
+	deleter, ok := s.(interface {
+		DeleteTree(context.Context, []string) error
+	})
+	require.True(t, ok)
+	require.NoError(t, deleter.DeleteTree(ctx, []string{parent.ID}))
+	_, err = s.CreateTaskSession(ctx, "after-parent-delete", parent.ID, "task")
+	require.ErrorContains(t, err, "parent session "+parent.ID+" does not exist")
+	var count int
+	require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id LIKE 'after-parent-delete%' OR parent_session_id=?", parent.ID).Scan(&count))
+	require.Zero(t, count, "a task created after parent deletion must not leave an orphan")
+}
+
+func TestCreateChildSessionsRequireExistingParent(t *testing.T) {
+	t.Parallel()
+	conn, q := newTestDB(t)
+	s := NewService(q, conn)
+	ctx := context.Background()
+
+	_, err := s.CreateTaskSession(ctx, "missing-task", "missing-parent", "task")
+	require.ErrorContains(t, err, "parent session missing-parent does not exist")
+	_, err = s.CreateTitleSession(ctx, "missing-parent")
+	require.ErrorContains(t, err, "parent session missing-parent does not exist")
+	depthCreator, ok := s.(interface {
+		CreateTaskSessionWithAgentDepth(context.Context, string, string, string, int) (Session, error)
+	})
+	require.True(t, ok)
+	_, err = depthCreator.CreateTaskSessionWithAgentDepth(ctx, "missing-depth", "missing-parent", "task", 1)
+	require.ErrorContains(t, err, "parent session missing-parent does not exist")
+
+	var count int
+	require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id IN ('missing-task','title-missing-parent','missing-depth')").Scan(&count))
+	require.Zero(t, count, "failed parent validation must not leave child rows")
+}
+
 func TestCreateTaskSession_IdempotentForSameParent(t *testing.T) {
 	t.Parallel()
 	conn, q := newTestDB(t)

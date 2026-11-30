@@ -672,6 +672,9 @@ func setDefaults(c *cfgmodel.Config, workingDir, dataDir string) {
 	if c.Options == nil {
 		c.Options = &cfgmodel.Options{}
 	}
+	if c.Options.AutoPurgeMaxAge == "" {
+		c.Options.AutoPurgeMaxAge = "30d"
+	}
 	if c.Options.TUI == nil {
 		c.Options.TUI = &cfgmodel.TUIOptions{}
 	}
