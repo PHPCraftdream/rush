@@ -169,7 +169,7 @@ func newRound2LiveHarness(t *testing.T, smartSrv, fastSrv *httptest.Server) *rou
 	cfg.Config().Models[config.SelectedModelTypeFast] = register("round2-fast", fastSrv.URL)
 	cfg.SetupAgents()
 
-	p, err := coderPrompt(prompt.WithWorkingDir(env.workingDir))
+	p, err := prompt.CoderPrompt(prompt.WithWorkingDir(env.workingDir))
 	require.NoError(t, err)
 
 	coord := &coordinator{
