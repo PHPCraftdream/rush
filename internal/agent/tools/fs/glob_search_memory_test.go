@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"context"
@@ -31,7 +31,7 @@ func TestGlobRipgrepProcessHelper(t *testing.T) {
 	case "incomplete":
 		_, _ = os.Stdout.Write([]byte("missing-nul.txt"))
 	case "diagnostic":
-		_, _ = os.Stderr.Write([]byte(strings.Repeat("d", maxRipgrepDiagnosticBytes+4096)))
+		_, _ = os.Stderr.Write([]byte(strings.Repeat("d", MaxRipgrepDiagnosticBytes+4096)))
 		os.Exit(2)
 	case "cancel":
 		_, _ = os.Stdout.Write([]byte("started.txt\x00"))
@@ -101,7 +101,7 @@ func TestRunRipgrepBoundedCapsDiagnostics(t *testing.T) {
 	cmd := globTestCommand(t.Context(), "diagnostic")
 	_, _, err := runRipgrepBounded(t.Context(), cmd, t.TempDir(), 10)
 	require.Error(t, err)
-	require.LessOrEqual(t, strings.Count(err.Error(), "d"), maxRipgrepDiagnosticBytes)
+	require.LessOrEqual(t, strings.Count(err.Error(), "d"), MaxRipgrepDiagnosticBytes)
 }
 
 func TestRunRipgrepBoundedCancellationReapsProcess(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
@@ -225,7 +226,7 @@ func TestAnchoredReadRootSurvivesWorkspacePathRetarget(t *testing.T) {
 	if retargeted {
 		displayRoot = moved
 	}
-	data, err := readFileFromAnchor(toolcore.NewReadAnchor(root, "inside.txt", filepath.Join(displayRoot, "inside.txt")))
+	data, err := fs.ReadFileFromAnchor(toolcore.NewReadAnchor(root, "inside.txt", filepath.Join(displayRoot, "inside.txt")))
 	require.NoError(t, err)
 	require.Equal(t, "inside-bytes", string(data))
 
@@ -256,7 +257,7 @@ func TestAnchoredReadConsumesOpenedHandleAfterPathReplacement(t *testing.T) {
 		t.Skipf("path replacement is not supported while a file is open: %v", err)
 	}
 	require.NoError(t, os.WriteFile(path, []byte("new-content"), 0o600))
-	data, err := readBoundedBytes(t.Context(), file, MaxViewSize)
+	data, err := fs.ReadBoundedBytes(t.Context(), file, MaxViewSize)
 	require.NoError(t, err)
 	require.Equal(t, "old-content", string(data))
 }
@@ -272,9 +273,9 @@ func TestOpenedHandleIdentityIsStructural(t *testing.T) {
 	logical := &source{content: "opened-A"}
 	opened := open(logical)
 	logical.content = "replacement-B"
-	window, err := readTextFileWindowFromReader(t.Context(), opened, 0, 1, MaxViewSize)
+	window, err := fs.ReadTextFileWindowFromReader(t.Context(), opened, 0, 1, MaxViewSize)
 	require.NoError(t, err)
-	require.Equal(t, "opened-A", window.content)
+	require.Equal(t, "opened-A", window.Content)
 }
 
 func TestAnchoredGrepKeepsNewestMatchesAfterEarlyWalk(t *testing.T) {
@@ -338,7 +339,7 @@ func TestViewMissingSuggestionUsesAnchoredRootAfterRetarget(t *testing.T) {
 			}
 		}
 	}
-	ctx := withViewAfterAnchorSeam(context.WithValue(t.Context(), SessionIDContextKey, "read-auth-session"), seam)
+	ctx := ViewAfterAnchorSeam(context.WithValue(t.Context(), SessionIDContextKey, "read-auth-session"), seam)
 	resp := runReadAuthToolWithContext(t, NewViewTool(newReadAuthPermissionService(false), mockFileTracker{}, nil, workspace), ctx, ViewToolName, `{"file_path":"needl"}`)
 	require.Contains(t, resp.Content, "needle.txt")
 	require.NotContains(t, resp.Content, "external-name.txt")
@@ -366,7 +367,7 @@ func TestLegacyReadToolsAcceptCanonicalWorkingDirectoryAlias(t *testing.T) {
 		defer root.Close()
 		anchor, anchorErr := toolcore.AnchorWithinRoot(root, canonicalRoot, canonicalFile)
 		require.NoError(t, anchorErr)
-		data, readErr := readFileFromAnchor(anchor)
+		data, readErr := fs.ReadFileFromAnchor(anchor)
 		require.NoError(t, readErr)
 		require.Equal(t, content, string(data))
 		return

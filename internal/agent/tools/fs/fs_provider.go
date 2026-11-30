@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"context"
@@ -39,7 +39,7 @@ import (
 // conventional ones (C, D) reserved for a real system/data volume, but
 // no single-letter choice can be guaranteed collision-free against every
 // possible real mapped drive on every machine. That no longer matters
-// for safety: rejectRealDiskUnderLibraryVirtualRoot below refuses every
+// for safety: RejectRealDiskUnderLibraryVirtualRoot below refuses every
 // REAL OSDisk operation resolving under this sentinel unconditionally,
 // so even a machine where this exact drive letter happens to be a real,
 // live volume never has it touched through this path -- the sentinel
@@ -48,6 +48,30 @@ import (
 // do.
 var LibraryVirtualRoot = libraryVirtualRootForOS()
 
+// SetLibraryVirtualRoot updates the compatibility-configurable virtual root.
+func SetLibraryVirtualRoot(root string) { LibraryVirtualRoot = root }
+
+// libraryVirtualRootSource, when non-nil, is the live value getter injected
+// by the root tools package (its init calls SetLibraryVirtualRootSource with
+// a closure over tools.LibraryVirtualRoot). The root variable is the value
+// external callers and the SDK read and may assign directly; without this
+// indirection the guard below would consult its own package copy and miss
+// such assignments (fs cannot import the parent tools package).
+var libraryVirtualRootSource func() string
+
+// SetLibraryVirtualRootSource installs the live getter consulted by
+// currentLibraryVirtualRoot. Nil restores this package's own variable.
+func SetLibraryVirtualRootSource(get func() string) { libraryVirtualRootSource = get }
+
+// currentLibraryVirtualRoot returns the live virtual root value the guard
+// must compare against.
+func currentLibraryVirtualRoot() string {
+	if libraryVirtualRootSource != nil {
+		return libraryVirtualRootSource()
+	}
+	return LibraryVirtualRoot
+}
+
 func libraryVirtualRootForOS() string {
 	if runtime.GOOS == "windows" {
 		return `K:\rush-library-mode-root`
@@ -55,7 +79,7 @@ func libraryVirtualRootForOS() string {
 	return "/rush-library-mode-root"
 }
 
-// rejectRealDiskUnderLibraryVirtualRoot fails closed (returns an error,
+// RejectRealDiskUnderLibraryVirtualRoot fails closed (returns an error,
 // never a silently-substituted path) when a REAL OSDisk operation would
 // resolve inside the ephemeral library-mode sentinel namespace.
 // LibraryVirtualRoot is a synthesized ConfigStore.WorkingDir() placeholder
@@ -63,31 +87,31 @@ func libraryVirtualRootForOS() string {
 // Options.WorkingDir) -- not an actual sandboxed root -- so the real
 // filesystem has no business ever being consulted under it.
 //
-// This only ever fires when disk is the real filesystem (diskOrOS's nil
+// This only ever fires when disk is the real filesystem (DiskOrOS's nil
 // fallback, or a caller explicitly handing back OSDisk()); a caller's own
 // custom DiskProvider is untouched here, exactly like every other
 // real-disk-specific behaviour in this package (see DiskProvider's "not a
 // security boundary" doc comment) -- a custom provider's own paths, in
 // whatever namespace the caller chose, are the caller's business.
 //
-// resolved must already be produced by resolveScopedPath's join+clean
+// resolved must already be produced by ResolveScopedPath's join+clean
 // step (native separators, not yet symlink-walked) so the comparison
 // happens BEFORE the first real disk.Stat call this function's caller is
 // about to make -- the point of failing closed here is that zero real
 // syscalls are issued for a sentinel-rooted path, not merely that the
 // eventual result is denied.
-func rejectRealDiskUnderLibraryVirtualRoot(disk DiskProvider, resolved string) error {
+func RejectRealDiskUnderLibraryVirtualRoot(disk DiskProvider, resolved string) error {
 	if !IsOSDisk(disk) {
 		return nil
 	}
-	if !libraryroot.IsUnderLibraryVirtualRoot(resolved, LibraryVirtualRoot) {
+	if !libraryroot.IsUnderLibraryVirtualRoot(resolved, currentLibraryVirtualRoot()) {
 		return nil
 	}
 	return fmt.Errorf(
 		"fs: refusing real-disk access under the ephemeral library-mode sentinel root %q: "+
 			"this session has no real working directory (sdk.ModeLibrary with no WorkingDir) -- "+
 			"supply your own DiskProvider (with a FolderScope) to enable file tools for it",
-		LibraryVirtualRoot)
+		currentLibraryVirtualRoot())
 }
 
 // ErrNotExist documents-by-symbol the error DiskProvider.Stat MUST satisfy
@@ -100,7 +124,7 @@ var ErrNotExist = fs.ErrNotExist
 
 // DiskProvider is the filesystem ONE fs_* tool call runs against. The zero
 // interface value (nil) is not a provider: every constructor that accepts
-// a DiskProvider normalises nil to OSDisk() (see diskOrOS), the real
+// a DiskProvider normalises nil to OSDisk() (see DiskOrOS), the real
 // filesystem, so an unset provider is exactly today's behaviour. This is a
 // deliberate inversion of permission.FolderScope, whose zero value denies
 // everything — there is no "deny everything" disk, only "the real one" or
@@ -111,7 +135,7 @@ var ErrNotExist = fs.ErrNotExist
 // Implementations that cannot block may ignore it.
 //
 // Paths handed to every method are ABSOLUTE and already resolved by
-// resolveScopedPath (symlink-resolved existing prefix + literal tail), and
+// ResolveScopedPath (symlink-resolved existing prefix + literal tail), and
 // have already passed the call's permission.FolderScope check. A provider
 // is NOT a security boundary and must not be treated as one: it is the
 // caller's own in-process Go code.
@@ -200,10 +224,10 @@ type ListResult struct {
 	// EXCLUDING Dir itself. Two spelling rules the renderer depends on:
 	//
 	//  1. every DIRECTORY entry ends with a native path separator —
-	//     createFileTree decides file-vs-directory from that suffix
+	//     CreateFileTree decides file-vs-directory from that suffix
 	//     (internal/fsext/ls.go:206);
 	//  2. every entry must start with the Dir string as spelled in the
-	//     request, because createFileTree does a literal
+	//     request, because CreateFileTree does a literal
 	//     strings.TrimPrefix(path, rootPath) (internal/fsext/ls.go:176).
 	//
 	// Forward-slashed entries are accepted: fs_list runs each through
@@ -214,7 +238,7 @@ type ListResult struct {
 	Truncated bool
 }
 
-// FindRequest mirrors globFiles' parameters.
+// FindRequest mirrors GlobFiles' parameters.
 type FindRequest struct {
 	// Pattern is a doublestar-style glob ("**/*.go", "cmd/*.md").
 	Pattern string
@@ -286,11 +310,11 @@ type DiskSearchResult struct {
 	Lines []SearchLine
 }
 
-// diskOrOS normalises a possibly-nil DiskProvider to the real filesystem.
+// DiskOrOS normalises a possibly-nil DiskProvider to the real filesystem.
 // nil is NOT a valid stored provider value — it means "use the real
 // disk", so every fs_* constructor calls this once and captures the
 // result, and no per-call nil check is needed anywhere below.
-func diskOrOS(d DiskProvider) DiskProvider {
+func DiskOrOS(d DiskProvider) DiskProvider {
 	if d == nil {
 		return OSDisk()
 	}
@@ -390,7 +414,7 @@ func (osDisk) List(_ context.Context, req ListRequest) (ListResult, error) {
 }
 
 func (osDisk) Find(ctx context.Context, req FindRequest) (FindResult, error) {
-	paths, truncated, err := globFiles(ctx, req.Pattern, req.Dir, req.Limit)
+	paths, truncated, err := GlobFiles(ctx, req.Pattern, req.Dir, req.Limit)
 	if err != nil {
 		return FindResult{}, err
 	}
@@ -423,22 +447,22 @@ func (osDisk) Search(ctx context.Context, req SearchRequest) (DiskSearchResult, 
 	if remaining <= 0 {
 		remaining = math.MaxInt
 	}
-	budget := fsGrepBudget{remaining: remaining}
+	budget := FSGrepBudget{Remaining: remaining}
 
-	files := make(map[string]*fsGrepFileHits)
-	if err := fsGrepSearchContext(ctx, req.Pattern, req.Dir, req.Include,
+	files := make(map[string]*FSGrepFileHits)
+	if err := FSGrepSearchContext(ctx, req.Pattern, req.Dir, req.Include,
 		req.ContextLines, files, &budget); err != nil {
 		return DiskSearchResult{}, err
 	}
 
 	var lines []SearchLine
 	for path, collector := range files {
-		for lineNum, line := range collector.lines {
+		for lineNum, line := range collector.Lines {
 			lines = append(lines, SearchLine{
 				Path: path,
 				Line: lineNum,
-				Text: line.text,
-				Hit:  line.hit,
+				Text: line.Text,
+				Hit:  line.Hit,
 			})
 		}
 	}
