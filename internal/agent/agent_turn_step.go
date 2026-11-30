@@ -33,6 +33,11 @@ import (
 // it into named phases is task #940's job, kept separate so this move's
 // oracle stays a plain "identical modulo rename" comparison.
 func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
+	if checker := toolwrap.StopCheckerFrom(callContext); checker != nil {
+		if stopped, ok := checker.Check(); ok {
+			return callContext, prepared, &toolwrap.ErrStopped{Stop: stopped}
+		}
+	}
 	// PrepareStep runs before the first token of the step and can
 	// take non-trivial time (sliding-window trim, background
 	// summarise kickoff, cache-control wiring). Bump first so a
@@ -63,6 +68,9 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 		pinnedStepTools = toolwrap.FilterRoleContractTools(callContext, pinnedStepTools)
 	}
 	prepared.Tools = toolwrap.WithProviderOptionsOnLast(pinnedStepTools, ts.a.getCacheControlOptions())
+	if checker := toolwrap.StopCheckerFrom(callContext); checker != nil {
+		prepared.Tools = toolwrap.WithStopGate(prepared.Tools, checker, ts.a.effectiveStopToolGrace())
+	}
 
 	// stepSplices collects every message THIS step's boundary inserts mid-
 	// turn (mailbox injects, cross-process injects, phase-4 notice pulls) --

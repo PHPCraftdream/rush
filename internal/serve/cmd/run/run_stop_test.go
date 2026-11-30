@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -220,15 +221,35 @@ func TestRunCmdRunERefusesBeforeRunSetup(t *testing.T) {
 	require.Contains(t, envelope.Usage, "delta_cost_usd")
 }
 
+// fakeProviderRun is the outcome of one RunE call against the fake provider.
+type fakeProviderRun struct {
+	requests int32
+	output   string
+	dataDir  string
+	global   string
+	rerun    func() fakeProviderRun
+	err      error
+}
+
 // runWithFakeProvider drives the real RunE against a workspace whose only
 // provider is a local server that counts requests, and returns the request
 // count with RunE's error. seam is installed as lateStopSeam for the call.
-func runWithFakeProvider(t *testing.T, seam func(dataDir string)) (int32, error) {
+func runWithFakeProvider(t *testing.T, seam func(dataDir string)) fakeProviderRun {
+	return runWithFakeProviderHandler(t, "", seam, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":{"message":"fake provider"}}`, http.StatusBadRequest)
+	}))
+}
+
+func runWithFakeProviderHandler(t *testing.T, sessionID string, seam func(dataDir string), handler http.Handler) fakeProviderRun {
+	return runWithFakeProviderHandlerRole(t, sessionID, "fast", seam, handler)
+}
+
+func runWithFakeProviderHandlerRole(t *testing.T, sessionID, role string, seam func(dataDir string), handler http.Handler) fakeProviderRun {
 	t.Helper()
 	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		http.Error(w, `{"error":{"message":"fake provider"}}`, http.StatusBadRequest)
+		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
 	workspace, global, globalConfig := t.TempDir(), t.TempDir(), t.TempDir()
@@ -254,38 +275,148 @@ func runWithFakeProvider(t *testing.T, seam func(dataDir string)) (int32, error)
 	lateStopSeam = func() { seam(dataDir) }
 	t.Cleanup(func() { lateStopSeam = nil })
 
-	cmd := NewRunCmd()
-	cmd.Flags().String("cwd", workspace, "")
-	cmd.Flags().String("data-dir", dataDir, "")
-	require.NoError(t, cmd.Flags().Set("json", "true"))
-	require.NoError(t, cmd.Flags().Set("role", "fast"))
-	cmd.SetOut(&bytes.Buffer{})
-	cmd.SetErr(&bytes.Buffer{})
-	cmd.SetContext(t.Context())
-	runErr := cmd.RunE(cmd, []string{"hello"})
-	return requests.Load(), runErr
+	run := func() fakeProviderRun {
+		cmd := NewRunCmd()
+		cmd.Flags().String("cwd", workspace, "")
+		cmd.Flags().String("data-dir", dataDir, "")
+		if role == "smart" {
+			require.NoError(t, cmd.Flags().Set("stream", "true"))
+		} else {
+			require.NoError(t, cmd.Flags().Set("json", "true"))
+		}
+		if sessionID != "" {
+			require.NoError(t, cmd.Flags().Set("session", sessionID))
+		}
+		require.NoError(t, cmd.Flags().Set("role", role))
+		require.NoError(t, cmd.Flags().Set("agents", "agent-allow"))
+		var stdout bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetContext(t.Context())
+		runErr := cmd.RunE(cmd, []string{"hello"})
+		return fakeProviderRun{requests: requests.Load(), output: stdout.String(), err: runErr}
+	}
+	first := run()
+	first.dataDir, first.global = dataDir, global
+	first.rerun = func() fakeProviderRun {
+		lateStopSeam = nil
+		return run()
+	}
+	return first
 }
 
 func TestRunCmdRunELateStopRefusesBeforeProviderRequest(t *testing.T) {
 	// Control: without a stop the same RunE reaches the provider, so a zero
 	// request count below cannot come from a fixture that never gets that far.
-	sent, err := runWithFakeProvider(t, func(string) {})
+	control := runWithFakeProvider(t, func(string) {})
+	sent, err := control.requests, control.err
 	var refusal StopError
 	require.False(t, errors.As(err, &refusal), "control run must not be refused: %v", err)
 	require.Positive(t, sent, "control run must reach the provider: %v", err)
 
 	// Production-only revert check: calling the model without
 	// runWithFinalStopCheck in RunE sends a request and returns no StopError.
-	sent, err = runWithFakeProvider(t, func(dataDir string) {
+	late := runWithFakeProvider(t, func(dataDir string) {
 		require.NoError(t, stopctl.Write(dataDir, stopctl.Stop{
 			End: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Reason: "late maintenance",
 			CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
 		}))
 	})
+	sent, err = late.requests, late.err
 	require.ErrorAs(t, err, &refusal)
 	require.Equal(t, 75, refusal.ExitCode())
 	require.Contains(t, refusal.Error(), ": late maintenance")
 	require.Zero(t, sent, "a stop set after the early check must prevent every provider request")
+}
+
+func TestRunCmdRunELateStopDuringProviderStream(t *testing.T) {
+	// The provider yields a partial text response, then holds the stream open
+	// until RunE's stop watcher cancels the request.
+	var dataDir string
+	var providerRequests atomic.Int32
+	var requestBodies []string
+	var requestMu sync.Mutex
+	canceled := make(chan struct{}, 1)
+	provider := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Errorf("read provider request: %v", readErr)
+		}
+		var payload struct {
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Errorf("decode provider request: %v", err)
+		}
+		if len(payload.Tools) == 0 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"id\":\"title\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"title\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"title\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		requestNo := providerRequests.Add(1)
+		requestMu.Lock()
+		requestBodies = append(requestBodies, string(body))
+		requestMu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requestNo == 1 {
+			_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial response\"},\"finish_reason\":null}]}\n\n")
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			if err := stopctl.Write(dataDir, stopctl.Stop{
+				End: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Reason: "between steps",
+				CreatedAt: time.Now().UTC().Truncate(time.Second), Scope: "local",
+			}); err != nil {
+				t.Errorf("write provider-response stop: %v", err)
+			}
+			select {
+			case <-r.Context().Done():
+				canceled <- struct{}{}
+			case <-time.After(5 * time.Second):
+				t.Error("provider stream was not canceled after the stop was written")
+			}
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"resumed\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	})
+	streamed := runWithFakeProviderHandlerRole(t, "", "smart", func(path string) { dataDir = path }, provider)
+	sent, err, output := streamed.requests, streamed.err, streamed.output
+	dataDir = streamed.dataDir
+	var refusal StopError
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, 75, refusal.ExitCode())
+	require.Equal(t, int32(1), providerRequests.Load(), "only one model request is allowed before stop refusal; bodies: %q", requestBodies)
+	require.Equal(t, int32(2), sent, "the fake provider receives one title request and one model request")
+	require.Len(t, requestBodies, 1, "the stopped run must not retry the provider")
+	var firstRequest struct {
+		Tools []struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(requestBodies[0]), &firstRequest))
+	var toolNames []string
+	for _, tool := range firstRequest.Tools {
+		toolNames = append(toolNames, tool.Function.Name)
+	}
+	require.Contains(t, toolNames, "rush_info", "scripted built-in tool must be present in actual request")
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("provider request was not canceled")
+	}
+	require.Contains(t, output, "partial response")
+	stop, active, checkErr := stopctl.Check(dataDir)
+	require.NoError(t, checkErr)
+	require.True(t, active)
+	wantStopText := stopctl.Format(stop)
+	require.Equal(t, "run did not complete cleanly (stopped): "+wantStopText, refusal.Error())
+	require.FileExists(t, filepath.Join(dataDir, "rush.json"))
 }
 
 func TestCheckNewWorkGlobalStopPrecedesMalformedWorkspaceConfig(t *testing.T) {

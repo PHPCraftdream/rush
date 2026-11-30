@@ -8,8 +8,14 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 )
+
+func isStopped(err error) bool {
+	var stopped *stopctl.ErrStopped
+	return errors.As(err, &stopped)
+}
 
 // ScopeResult classifies the confirmed closure. A stop
 // acknowledgement alone is never a settlement: cancellation is reported only
@@ -17,6 +23,12 @@ import (
 func ScopeResult(response fantasy.ToolResponse, declared jobbatch.Outcome, turnErr error, stopped bool) jobbatch.Result {
 	r := jobbatch.Result{}
 	switch {
+	case isStopped(turnErr):
+		r.State, r.Code = jobbatch.StateFailed, "stopped"
+		r.Summary = turnErr.Error()
+		// The envelope below must carry the reason: delivery prefers it, and an
+		// empty response would reach the parent as a non-error result.
+		response = fantasy.NewTextErrorResponse(turnErr.Error())
 	case stopped && (errors.Is(turnErr, context.Canceled) || errors.Is(turnErr, context.DeadlineExceeded)):
 		r.State = jobbatch.StateCancelled
 	case turnErr != nil:

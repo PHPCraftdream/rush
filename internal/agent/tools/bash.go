@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
@@ -129,6 +130,11 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 			if params.Command == "" {
 				return fantasy.NewTextErrorResponse("missing command"), nil
 			}
+			if checker := stopctl.CheckerFrom(ctx); checker != nil {
+				if stopped, ok := checker.Check(); ok {
+					return fantasy.ToolResponse{}, &stopctl.ErrStopped{Stop: stopped}
+				}
+			}
 			if guardErr := agentguard.CheckCommandPolicy(params.Command); guardErr != nil {
 				return fantasy.NewTextErrorResponse(guardErr.Error()), nil
 			}
@@ -195,6 +201,11 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				}
 			}
 			if !isSafeReadOnly {
+				if checker := stopctl.CheckerFrom(ctx); checker != nil {
+					if stopped, ok := checker.Check(); ok {
+						return fantasy.ToolResponse{}, &stopctl.ErrStopped{Stop: stopped}
+					}
+				}
 				p, err := permissions.Request(ctx, permissionRequest)
 				if err != nil {
 					return fantasy.ToolResponse{}, err
@@ -240,6 +251,11 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 
 			// If explicitly requested as background, start immediately with detached context
 			if params.RunInBackground {
+				if checker := stopctl.CheckerFrom(ctx); checker != nil {
+					if stopped, ok := checker.Check(); ok {
+						return fantasy.ToolResponse{}, &stopctl.ErrStopped{Stop: stopped}
+					}
+				}
 				startTime := time.Now()
 				bgManager.Cleanup()
 				// Use background context so it continues after tool returns
@@ -315,6 +331,11 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 			startTime := time.Now()
 
 			// Start with detached context so it can survive if moved to background
+			if checker := stopctl.CheckerFrom(ctx); checker != nil {
+				if stopped, ok := checker.Check(); ok {
+					return fantasy.ToolResponse{}, &stopctl.ErrStopped{Stop: stopped}
+				}
+			}
 			bgManager.Cleanup()
 			bgShell, err := startBashShell(bgManager, sessionID, execWorkingDir, params)
 			if err != nil {

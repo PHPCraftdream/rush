@@ -23,6 +23,18 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
+// sleepOrCtxDone sleeps for d, or returns false early if ctx is done first.
+func sleepOrCtxDone(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // cliOpenWorkNamed bounds how many running rows one heartbeat line names.
 const cliOpenWorkNamed = 3
 
@@ -787,6 +799,19 @@ func (l *cliLoop) quotaTerminalState(state string) bool {
 	return quotaRowTerminal(state)
 }
 
+// resumeRole returns the active role used to reproduce this run.
 func (l *cliLoop) resumeRole() string {
 	return runResumeRole(runRoleName(l.overrides))
+}
+
+// noticePaced prints one stderr line per failed attempt, naming the error and
+// when the retry comes (R3C-8): the wait can last up to two minutes. A refusal
+// has its own line (afterDrain) and clears failedAttempt.
+func (l *cliLoop) noticePaced(state agent.CLIScopeState) {
+	if l.streak.failed == nil || state.RetryAt.IsZero() || state.RetryAt.Equal(l.streak.pacedNoticeAt) {
+		return
+	}
+	l.streak.pacedNoticeAt = state.RetryAt
+	fmt.Fprintf(l.errOut(), "rush run: session %q: the reaction turn failed (%v); retrying at %s\n",
+		l.sessionID, l.streak.failed, state.RetryAt.Format(time.RFC3339))
 }

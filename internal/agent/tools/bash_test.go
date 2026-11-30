@@ -15,6 +15,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -63,6 +64,43 @@ func (m *mockBashPermissionService) UpdatePermissionEnabled(context.Context, str
 
 func (m *mockBashPermissionService) DeletePermission(context.Context, string) error {
 	return nil
+}
+
+func TestBashTool_StopRefusesBackgroundAdmissionUntilLifted(t *testing.T) {
+	global := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DIR", global)
+	t.Setenv("RUSH_GLOBAL_DATA", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	workingDir := t.TempDir()
+	permissions := &recordingPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest](), allow: true}
+	manager := shellbg.NewBackgroundShellManager()
+	tool := NewBashTool(permissions, workingDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, manager)
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "stop-session")
+	ctx = stopctl.WithChecker(ctx, &stopctl.Checker{DataDirectory: workingDir})
+	command := "echo stop-admission-sentinel"
+	writeStop := func() {
+		t.Helper()
+		require.NoError(t, stopctl.Write(workingDir, stopctl.Stop{
+			End: time.Now().Add(time.Hour).UTC(), CreatedAt: time.Now().UTC(), Reason: "maintenance", Scope: "local",
+		}))
+	}
+	writeStop()
+	blockedInput, err := json.Marshal(BashParams{Command: command, RunInBackground: true})
+	require.NoError(t, err)
+	_, err = tool.Run(ctx, fantasy.ToolCall{Name: BashToolName, ID: "blocked", Input: string(blockedInput)})
+	var stopped *stopctl.ErrStopped
+	require.ErrorAs(t, err, &stopped)
+	require.Zero(t, permissions.requestCount, "active stop must refuse before permission admission")
+	require.Empty(t, manager.List(), "active stop must not start a background shell")
+
+	require.NoError(t, stopctl.Remove(workingDir))
+	allowedInput, err := json.Marshal(BashParams{Command: command, RunInBackground: true})
+	require.NoError(t, err)
+	response, err := tool.Run(ctx, fantasy.ToolCall{Name: BashToolName, ID: "allowed", Input: string(allowedInput)})
+	require.NoError(t, err)
+	require.False(t, response.IsError)
+	require.Eventually(t, func() bool { return len(manager.List()) == 0 }, 3*time.Second, 10*time.Millisecond,
+		"lifted stop should permit the background command to complete")
 }
 
 func TestBashTool_DefaultAutoBackgroundThreshold(t *testing.T) {

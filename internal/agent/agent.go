@@ -353,7 +353,8 @@ type sessionAgent struct {
 	// dataDir is the absolute path to .rush/, used for the per-session
 	// inter-process file lock. Empty means locking is disabled (legacy
 	// callers / tests). Plumbed from SessionAgentOptions.DataDirectory.
-	dataDir string
+	dataDir       string
+	stopToolGrace time.Duration
 	// lockOptions holds session.LockOption values passed from
 	// SessionAgentOptions. Used when the agent acquires inter-process locks
 	// via session.TryAcquireSessionLockWithOptions. Primarily for tests.
@@ -515,6 +516,7 @@ func NewSessionAgent(
 		titleJoinGrace:             opts.TitleJoinGrace,
 		cancelAllGrace:             opts.CancelAllGrace,
 		dataDir:                    opts.DataDirectory,
+		stopToolGrace:              opts.StopToolGrace,
 		lockOptions:                opts.LockOptions,
 		checkpointInterval:         opts.CheckpointInterval,
 		timeoutExtendsOnProgress:   opts.TimeoutExtendsOnProgress,
