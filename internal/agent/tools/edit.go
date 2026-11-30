@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -115,7 +116,7 @@ func NewEditTool(
 
 			params.FilePath = filepathext.SmartJoin(workingDir, params.FilePath)
 
-			if err := CheckForbiddenWrite(params.FilePath); err != nil {
+			if err := toolcore.CheckForbiddenWrite(params.FilePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
 
@@ -163,7 +164,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 
 	dir := filepath.Dir(filePath)
 
-	sessionID := GetSessionFromContext(edit.ctx)
+	sessionID := toolcore.GetSessionFromContext(edit.ctx)
 	if sessionID == "" {
 		return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for creating a new file")
 	}
@@ -193,7 +194,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		return fantasy.ToolResponse{}, err
 	}
 	if !p {
-		resp := NewPermissionDeniedResponse()
+		resp := toolcore.NewPermissionDeniedResponse()
 		resp = fantasy.WithResponseMetadata(resp, EditResponseMetadata{
 			OldContent: "",
 			NewContent: content,
@@ -203,7 +204,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		return resp, nil
 	}
 
-	if err := CheckForbiddenWriteResolved(filePath); err != nil {
+	if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 	if err = os.MkdirAll(dir, 0o755); err != nil {
@@ -215,7 +216,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 			filePath, err)), nil
 	}
 
-	if err := CheckForbiddenWriteResolved(filePath); err != nil {
+	if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 	err = fsext.AtomicWriteFile(filePath, []byte(content), 0o644)
@@ -292,7 +293,7 @@ func findAndReplace(content, old, new string, replaceAll bool) (string, error) {
 // rename) instead of os.WriteFile so a kill -9 / OOM mid-write cannot leave
 // the user's file half-truncated. See CHANGELOG.fork.md (Section 4.I).
 func commitFileChange(edit editContext, sessionID, filePath, oldContent, newContent string) (fantasy.ToolResponse, error) {
-	if err := CheckForbiddenWriteResolved(filePath); err != nil {
+	if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 	if err := diskOrOS(edit.disk).WriteFile(edit.ctx, filePath, []byte(newContent), 0o644); err != nil {
@@ -363,7 +364,7 @@ func loadExistingFileWithReadRefresh(edit editContext, filePath, sessionError st
 		return "", "", false, false, resp, nil
 	}
 
-	sessionID = GetSessionFromContext(edit.ctx)
+	sessionID = toolcore.GetSessionFromContext(edit.ctx)
 	if sessionID == "" {
 		return "", "", false, false, fantasy.ToolResponse{}, fmt.Errorf("%s", sessionError)
 	}
@@ -434,7 +435,7 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 		return fantasy.ToolResponse{}, err
 	}
 	if !p {
-		resp := NewPermissionDeniedResponse()
+		resp := toolcore.NewPermissionDeniedResponse()
 		resp = fantasy.WithResponseMetadata(resp, EditResponseMetadata{
 			OldContent: oldContent,
 			NewContent: newContent,
@@ -513,7 +514,7 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 		return fantasy.ToolResponse{}, err
 	}
 	if !p {
-		resp := NewPermissionDeniedResponse()
+		resp := toolcore.NewPermissionDeniedResponse()
 		resp = fantasy.WithResponseMetadata(resp, EditResponseMetadata{
 			OldContent: oldContent,
 			NewContent: result,
@@ -619,7 +620,7 @@ func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Servi
 					"too many items: %d (maximum %d per call)", len(params.Items), FSBatchMaxItems)), nil
 			}
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session_id is required")
 			}
@@ -630,7 +631,7 @@ func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Servi
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("items[%d]: path is required", i)), nil
 				}
 				joined := filepathext.SmartJoin(workingDir, item.Path)
-				if err := CheckForbiddenWrite(joined); err != nil {
+				if err := toolcore.CheckForbiddenWrite(joined); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 				joinedPaths[i] = joined
@@ -643,7 +644,7 @@ func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Servi
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 
 			resp, err := RunFSBatch(ctx, FSBatch[FSReplaceItem]{
@@ -678,7 +679,7 @@ func fsReplacePreflight(_ context.Context, item FSReplaceItem, _ int, _ string) 
 // write and one history version regardless of item count.
 func fsReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSReplaceItem]) ([]FSItemOutcome, error) {
 	disk = diskOrOS(disk)
-	sessionID := GetSessionFromContext(ctx)
+	sessionID := toolcore.GetSessionFromContext(ctx)
 	if sessionID == "" {
 		return nil, &FSBatchAbortError{Err: errors.New("session_id is required")}
 	}

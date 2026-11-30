@@ -1,4 +1,4 @@
-package tools
+package toolcore
 
 import (
 	"bufio"
@@ -30,11 +30,11 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
 )
 
-const regexCacheCapacity = 128
+const RegexCacheCapacity = 128
 
-// regexCache is a bounded LRU of compiled patterns. Invalid patterns are not
+// RegexCache is a bounded LRU of compiled patterns. Invalid patterns are not
 // retained; concurrent callers share one in-flight compilation instead.
-type regexCache struct {
+type RegexCache struct {
 	mu         sync.Mutex
 	capacity   int
 	entries    map[string]*list.Element
@@ -43,7 +43,7 @@ type regexCache struct {
 	generation uint64
 }
 
-type regexCacheEntry struct {
+type RegexCacheEntry struct {
 	key string
 	re  *regexp.Regexp
 }
@@ -54,14 +54,14 @@ type regexCompile struct {
 	err  error
 }
 
-// newRegexCache creates a cache using regexCacheCapacity, or a requested
+// newRegexCache creates a cache using RegexCacheCapacity, or a requested
 // capacity for deterministic tests. Capacity zero disables retention.
-func newRegexCache(capacities ...int) *regexCache {
-	capacity := regexCacheCapacity
+func newRegexCache(capacities ...int) *RegexCache {
+	capacity := RegexCacheCapacity
 	if len(capacities) > 0 {
 		capacity = max(0, capacities[0])
 	}
-	return &regexCache{
+	return &RegexCache{
 		capacity: capacity,
 		entries:  make(map[string]*list.Element),
 		lru:      list.New(),
@@ -70,11 +70,11 @@ func newRegexCache(capacities ...int) *regexCache {
 }
 
 // get retrieves a compiled regex from the cache or compiles and caches it.
-func (rc *regexCache) get(pattern string) (*regexp.Regexp, error) {
+func (rc *RegexCache) Get(pattern string) (*regexp.Regexp, error) {
 	rc.mu.Lock()
 	if element := rc.entries[pattern]; element != nil {
 		rc.lru.MoveToFront(element)
-		re := element.Value.(regexCacheEntry).re
+		re := element.Value.(RegexCacheEntry).re
 		rc.mu.Unlock()
 		return re, nil
 	}
@@ -94,11 +94,11 @@ func (rc *regexCache) get(pattern string) (*regexp.Regexp, error) {
 	pending.re, pending.err = re, err
 	delete(rc.pending, pattern)
 	if err == nil && rc.capacity > 0 && generation == rc.generation {
-		element := rc.lru.PushFront(regexCacheEntry{key: pattern, re: re})
+		element := rc.lru.PushFront(RegexCacheEntry{key: pattern, re: re})
 		rc.entries[pattern] = element
 		for rc.lru.Len() > rc.capacity {
 			element := rc.lru.Back()
-			delete(rc.entries, element.Value.(regexCacheEntry).key)
+			delete(rc.entries, element.Value.(RegexCacheEntry).key)
 			rc.lru.Remove(element)
 		}
 	}
@@ -107,14 +107,19 @@ func (rc *regexCache) get(pattern string) (*regexp.Regexp, error) {
 	return re, err
 }
 
-// ResetCache clears compiled regex caches. In-flight compilations complete for
-// their current callers but are not inserted into a cache reset meanwhile.
+// SearchRegex returns a compiled regular expression for pattern from the bounded cache.
+func SearchRegex(pattern string) (*regexp.Regexp, error) { return searchRegexCache.Get(pattern) }
+
+// GlobRegex returns a compiled include regular expression from the bounded cache.
+func GlobRegex(pattern string) (*regexp.Regexp, error) { return globRegexCache.Get(pattern) }
+
+// ResetCache clears both bounded regex caches.
 func ResetCache() {
 	searchRegexCache.reset()
 	globRegexCache.reset()
 }
 
-func (rc *regexCache) reset() {
+func (rc *RegexCache) reset() {
 	rc.mu.Lock()
 	rc.entries = make(map[string]*list.Element)
 	rc.lru.Init()
@@ -137,13 +142,26 @@ type GrepParams struct {
 	LiteralText bool   `json:"literal_text,omitempty" description:"If true, the pattern will be treated as literal text with special regex characters escaped. Default is false."`
 }
 
+type GrepMatch struct {
+	Path     string
+	ModTime  time.Time
+	LineNum  int
+	CharNum  int
+	LineText string
+	Seq      int64
+}
+
 type grepMatch struct {
 	path     string
 	modTime  time.Time
 	lineNum  int
 	charNum  int
 	lineText string
-	seq      int64 // insertion order, for stable sort tie-breaking
+	seq      int64
+}
+
+func newGrepMatch(path string, modTime time.Time, lineNum, charNum int, lineText string, seq int64) grepMatch {
+	return grepMatch{path: path, modTime: modTime, lineNum: lineNum, charNum: charNum, lineText: lineText, seq: seq}
 }
 
 const ripgrepStatCacheCapacity = 128
@@ -231,8 +249,9 @@ type GrepResponseMetadata struct {
 
 const (
 	GrepToolName            = "grep"
-	maxGrepContentWidth     = 500
+	MaxGrepContentWidth     = 500
 	maxRipgrepJSONLineBytes = 4 * 1024 * 1024
+	MaxRipgrepJSONLineBytes = maxRipgrepJSONLineBytes
 	// maxFallbackLineBytes bounds the bytes accumulated for a single source
 	// line in the regex fallback scanner (fileMatches). A single pathological
 	// line with no newline — a minified bundle, a base64 blob — would
@@ -240,8 +259,10 @@ const (
 	// unbounded allocation. Lines longer than this are truncated and flagged.
 	// Mirrors the 4 MiB cap already used by the ripgrep branch's scanner.
 	maxFallbackLineBytes = 4 * 1024 * 1024
+	MaxFallbackLineBytes = maxFallbackLineBytes
 	// fallbackTruncateSuffix marks a line that exceeded maxFallbackLineBytes.
 	fallbackTruncateSuffix = "...[truncated]"
+	FallbackTruncateSuffix = fallbackTruncateSuffix
 )
 
 //go:embed grep.md.tpl
@@ -257,13 +278,13 @@ type grepDescriptionData struct {
 }
 
 func grepDescription() string {
-	return renderTemplate(grepDescriptionTpl, grepDescriptionData{
+	return RenderTemplate(grepDescriptionTpl, grepDescriptionData{
 		MaxResults: 100,
 	})
 }
 
-// escapeRegexPattern escapes special regex characters so they're treated as literal characters
-func escapeRegexPattern(pattern string) string {
+// EscapeRegexPattern escapes special regex characters so they're treated as literal characters
+func EscapeRegexPattern(pattern string) string {
 	specialChars := []string{"\\", ".", "+", "*", "?", "(", ")", "[", "]", "{", "}", "^", "$", "|"}
 	escaped := pattern
 
@@ -289,11 +310,11 @@ func NewGrepTool(workingDir string, config config.ToolGrep, permissionServices .
 
 			searchPattern := params.Pattern
 			if params.LiteralText {
-				searchPattern = escapeRegexPattern(params.Pattern)
+				searchPattern = EscapeRegexPattern(params.Pattern)
 			}
 
 			searchPath := filepathext.SmartJoin(workingDir, cmp.Or(params.Path, workingDir))
-			anchor, allowed, err := authorizeWorkspaceRead(
+			anchor, allowed, err := AuthorizeWorkspaceRead(
 				ctx,
 				permissions,
 				workingDir,
@@ -314,7 +335,7 @@ func NewGrepTool(workingDir string, config config.ToolGrep, permissionServices .
 			searchCtx, cancel := context.WithTimeout(ctx, config.GetTimeout())
 			defer cancel()
 
-			matches, truncated, note, err := searchFilesFS(searchCtx, searchPattern, anchor.FS(), anchor.rootPath(), anchor.displayRoot(), anchor.path, params.Include, 100)
+			matches, truncated, note, err := SearchFilesFS(searchCtx, searchPattern, anchor.FS(), anchor.RootPath(), anchor.Path(), anchor.Path(), params.Include, 100)
 			if err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error searching files: %v", err)), nil
 			}
@@ -327,25 +348,25 @@ func NewGrepTool(workingDir string, config config.ToolGrep, permissionServices .
 
 				currentFile := ""
 				for _, match := range matches {
-					if currentFile != match.path {
+					if currentFile != match.Path {
 						if currentFile != "" {
 							output.WriteString("\n")
 						}
-						currentFile = match.path
-						fmt.Fprintf(&output, "%s:\n", filepath.ToSlash(match.path))
+						currentFile = match.Path
+						fmt.Fprintf(&output, "%s:\n", filepath.ToSlash(match.Path))
 					}
-					if match.lineNum > 0 {
-						lineText := match.lineText
-						if len(lineText) > maxGrepContentWidth {
-							lineText = stringext.Truncate(lineText, maxGrepContentWidth) + "..."
+					if match.LineNum > 0 {
+						lineText := match.LineText
+						if len(lineText) > MaxGrepContentWidth {
+							lineText = stringext.Truncate(lineText, MaxGrepContentWidth) + "..."
 						}
-						if match.charNum > 0 {
-							fmt.Fprintf(&output, "  Line %d, Char %d: %s\n", match.lineNum, match.charNum, lineText)
+						if match.CharNum > 0 {
+							fmt.Fprintf(&output, "  Line %d, Char %d: %s\n", match.LineNum, match.CharNum, lineText)
 						} else {
-							fmt.Fprintf(&output, "  Line %d: %s\n", match.lineNum, lineText)
+							fmt.Fprintf(&output, "  Line %d: %s\n", match.LineNum, lineText)
 						}
 					} else {
-						fmt.Fprintf(&output, "  %s\n", match.path)
+						fmt.Fprintf(&output, "  %s\n", match.Path)
 					}
 				}
 
@@ -368,18 +389,13 @@ func NewGrepTool(workingDir string, config config.ToolGrep, permissionServices .
 	)
 }
 
-func searchFiles(ctx context.Context, pattern, rootPath, include string, limit int) ([]grepMatch, bool, error) {
+func SearchFiles(ctx context.Context, pattern, rootPath, include string, limit int) ([]GrepMatch, bool, error) {
 	matches, truncated, err := searchWithRipgrep(ctx, pattern, rootPath, include, limit)
 	if err != nil {
 		var outputErr *RipgrepJSONError
 		if errors.As(err, &outputErr) {
 			return nil, false, err
 		}
-		// If the operation was cancelled or the deadline expired — either the
-		// ripgrep error says so, or the context is already done for any other
-		// reason — do NOT fall back to the much heavier regex tree walk. The
-		// caller has given up, and a full walk would just burn CPU/IO for a
-		// result nobody wants.
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, false, err
 		}
@@ -387,7 +403,6 @@ func searchFiles(ctx context.Context, pattern, rootPath, include string, limit i
 		if err != nil {
 			return nil, false, err
 		}
-		// Regex fallback path: sort + truncate as before.
 		sort.SliceStable(matches, func(i, j int) bool {
 			return matches[i].modTime.After(matches[j].modTime)
 		})
@@ -396,20 +411,32 @@ func searchFiles(ctx context.Context, pattern, rootPath, include string, limit i
 			matches = matches[:limit]
 		}
 	}
-	return matches, truncated, nil
+	return exportGrepMatches(matches), truncated, nil
 }
 
-// searchFilesFS performs the bounded fallback search through an anchored FS.
+func exportGrepMatches(matches []grepMatch) []GrepMatch {
+	out := make([]GrepMatch, len(matches))
+	for i, match := range matches {
+		out[i] = GrepMatch{Path: match.path, ModTime: match.modTime, LineNum: match.lineNum, CharNum: match.charNum, LineText: match.lineText, Seq: match.seq}
+	}
+	return out
+}
+
 // Ripgrep cannot consume fs.FS, so rooted searches deliberately use this
 // equivalent bounded walker instead of reopening a path by name.
+func SearchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displayRoot, anchorPath string, include string, limit int) ([]GrepMatch, bool, string, error) {
+	internalMatches, truncated, note, err := searchFilesFS(ctx, pattern, root, start, displayRoot, anchorPath, include, limit)
+	return exportGrepMatches(internalMatches), truncated, note, err
+}
+
 func searchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displayRoot, anchorPath string, include string, limit int) ([]grepMatch, bool, string, error) {
-	regex, err := searchRegexCache.get(pattern)
+	regex, err := searchRegexCache.Get(pattern)
 	if err != nil {
 		return nil, false, "", fmt.Errorf("invalid regex pattern: %w", err)
 	}
 	var includePattern *regexp.Regexp
 	if include != "" {
-		includePattern, err = globRegexCache.get(globToRegex(include))
+		includePattern, err = globRegexCache.Get(GlobToRegex(include))
 		if err != nil {
 			return nil, false, "", fmt.Errorf("invalid include pattern: %w", err)
 		}
@@ -466,7 +493,7 @@ func searchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displ
 		matchErr := fileMatchesFS(ctx, root, path, regex, func(lm lineMatch) bool {
 			seq++
 			totalMatches++
-			candidate := grepMatch{path: displayPath, modTime: info.ModTime(), lineNum: lm.lineNum, charNum: lm.charNum, lineText: lm.lineText, seq: seq}
+			candidate := newGrepMatch(displayPath, info.ModTime(), lm.lineNum, lm.charNum, lm.lineText, seq)
 			if h.Len() < capacity {
 				heap.Push(h, candidate)
 			} else if !evictFirst(candidate, (*h)[0]) {
@@ -511,15 +538,15 @@ func searchFilesWithRegex(ctx context.Context, pattern, rootPath, include string
 	matches := []grepMatch{}
 
 	// Use cached regex compilation
-	regex, err := searchRegexCache.get(pattern)
+	regex, err := searchRegexCache.Get(pattern)
 	if err != nil {
 		return nil, fmt.Errorf("invalid regex pattern: %w", err)
 	}
 
 	var includePattern *regexp.Regexp
 	if include != "" {
-		regexPattern := globToRegex(include)
-		includePattern, err = globRegexCache.get(regexPattern)
+		regexPattern := GlobToRegex(include)
+		includePattern, err = globRegexCache.Get(regexPattern)
 		if err != nil {
 			return nil, fmt.Errorf("invalid include pattern: %w", err)
 		}
@@ -572,13 +599,7 @@ func searchFilesWithRegex(ctx context.Context, pattern, rootPath, include string
 
 		stopWalk := false
 		walkErr := fileMatches(ctx, path, regex, func(lm lineMatch) bool {
-			matches = append(matches, grepMatch{
-				path:     path,
-				modTime:  info.ModTime(),
-				lineNum:  lm.lineNum,
-				charNum:  lm.charNum,
-				lineText: lm.lineText,
-			})
+			matches = append(matches, newGrepMatch(path, info.ModTime(), lm.lineNum, lm.charNum, lm.lineText, int64(len(matches)+1)))
 			if len(matches) >= 200 {
 				stopWalk = true
 				return false
@@ -630,7 +651,7 @@ func fileMatches(ctx context.Context, filePath string, pattern *regexp.Regexp, o
 		return nil
 	}
 	// Only search text files.
-	if !isTextFile(filePath) {
+	if !IsTextFile(filePath) {
 		return nil
 	}
 
@@ -644,7 +665,7 @@ func fileMatches(ctx context.Context, filePath string, pattern *regexp.Regexp, o
 	var lineBuf bytes.Buffer
 	lineNum := 0
 	for {
-		truncated, rerr := readBoundedLine(ctx, reader, &lineBuf, maxFallbackLineBytes)
+		truncated, rerr := ReadBoundedLine(ctx, reader, &lineBuf, maxFallbackLineBytes)
 		lineNum++
 
 		// A non-EOF error (e.g. context cancellation surfaced mid-line by
@@ -735,7 +756,7 @@ func fileMatchesReader(ctx context.Context, source io.Reader, pattern *regexp.Re
 	var lineBuf bytes.Buffer
 	lineNum := 0
 	for {
-		truncated, rerr := readBoundedLine(ctx, reader, &lineBuf, maxFallbackLineBytes)
+		truncated, rerr := ReadBoundedLine(ctx, reader, &lineBuf, maxFallbackLineBytes)
 		lineNum++
 		if rerr != nil && rerr != io.EOF {
 			return rerr
@@ -778,7 +799,7 @@ func fileMatchesReader(ctx context.Context, source io.Reader, pattern *regexp.Re
 // single line means that check never runs, so without this in-line cadence a
 // huge line would keep this byte loop (and the caller) alive long past the
 // deadline. The maxLen cap bounds memory; this cadence bounds latency.
-func readBoundedLine(ctx context.Context, r *bufio.Reader, buf *bytes.Buffer, maxLen int) (truncated bool, err error) {
+func ReadBoundedLine(ctx context.Context, r *bufio.Reader, buf *bytes.Buffer, maxLen int) (truncated bool, err error) {
 	buf.Reset()
 	const cancellationCheckBytes = 64 * 1024
 	var read int64
@@ -803,7 +824,7 @@ func readBoundedLine(ctx context.Context, r *bufio.Reader, buf *bytes.Buffer, ma
 }
 
 // isTextFile checks if a file is a text file by examining its MIME type.
-func isTextFile(filePath string) bool {
+func IsTextFile(filePath string) bool {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return false
@@ -828,7 +849,7 @@ func isTextFile(filePath string) bool {
 		contentType == "application/x-sh"
 }
 
-func globToRegex(glob string) string {
+func GlobToRegex(glob string) string {
 	regexPattern := strings.ReplaceAll(glob, ".", "\\.")
 	regexPattern = strings.ReplaceAll(regexPattern, "*", ".*")
 	regexPattern = strings.ReplaceAll(regexPattern, "?", ".")

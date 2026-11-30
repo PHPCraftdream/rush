@@ -21,6 +21,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
@@ -45,7 +46,7 @@ type fsFindDescriptionData struct {
 }
 
 func fsFindDescription() string {
-	return renderTemplate(fsFindDescriptionTpl, fsFindDescriptionData{
+	return toolcore.RenderTemplate(fsFindDescriptionTpl, fsFindDescriptionData{
 		MaxResults: FSFindMaxResults,
 	})
 }
@@ -198,7 +199,7 @@ func fsFindOne(ctx context.Context, disk DiskProvider, scope permission.FolderSc
 //     collected (one parser, shared below) and windows are rebuilt from
 //     the hit line numbers at render time.
 //   - a regex fallback tree walk, used when ripgrep is unavailable
-//     (getRg returns "" under testing.Testing, so `go test` always runs
+//     (toolcore.GetRg returns "" under testing.Testing, so `go test` always runs
 //     this path). The per-file scanner keeps a ring buffer of the last
 //     ContextLines lines for before-context and a read-ahead counter
 //     that records the ContextLines lines following each hit.
@@ -284,7 +285,7 @@ func fsGrepPreflight(_ context.Context, item FSGrepItem, _ int, _ string) (permi
 func fsGrepRunItem(ctx context.Context, disk DiskProvider, grepConfig config.ToolGrep, workingDir string, scope permission.FolderScope, rootPath string, item FSGrepItem) FSItemOutcome {
 	pattern := item.Pattern
 	if item.LiteralText {
-		pattern = escapeRegexPattern(pattern)
+		pattern = toolcore.EscapeRegexPattern(pattern)
 	}
 
 	searchCtx, cancel := context.WithTimeout(ctx, grepConfig.GetTimeout())
@@ -376,7 +377,7 @@ func newFSGrepFileHits() *fsGrepFileHits {
 
 // add records one line and returns false when the item's line budget is
 // spent, telling the scanners to stop. A line longer than
-// maxGrepContentWidth is truncated the same way the legacy grep tool
+// toolcore.MaxGrepContentWidth is truncated the same way the legacy grep tool
 // truncates its match lines.
 func (f *fsGrepFileHits) add(lineNum int, text string, hit bool, budget *fsGrepBudget) bool {
 	prev := f.lines[lineNum]
@@ -402,15 +403,15 @@ func (f *fsGrepFileHits) add(lineNum int, text string, hit bool, budget *fsGrepB
 // truncateFSGrepContent bounds retained and rendered content while keeping a
 // fallback overflow marker visible when one is already present.
 func truncateFSGrepContent(text string) string {
-	if len(text) <= maxGrepContentWidth {
+	if len(text) <= toolcore.MaxGrepContentWidth {
 		return text
 	}
-	if strings.HasSuffix(text, fallbackTruncateSuffix) {
-		contentWidth := maxGrepContentWidth - len(fallbackTruncateSuffix)
-		return stringext.Truncate(text[:len(text)-len(fallbackTruncateSuffix)], contentWidth) + fallbackTruncateSuffix
+	if strings.HasSuffix(text, toolcore.FallbackTruncateSuffix) {
+		contentWidth := toolcore.MaxGrepContentWidth - len(toolcore.FallbackTruncateSuffix)
+		return stringext.Truncate(text[:len(text)-len(toolcore.FallbackTruncateSuffix)], contentWidth) + toolcore.FallbackTruncateSuffix
 	}
 	const marker = "..."
-	return stringext.Truncate(text, maxGrepContentWidth-len(marker)) + marker
+	return stringext.Truncate(text, toolcore.MaxGrepContentWidth-len(marker)) + marker
 }
 
 // fsGrepBudget is the per-item output cap: FSBatchMaxGrepMatchesPerItem
@@ -448,7 +449,7 @@ func fsGrepSearchContext(ctx context.Context, pattern, rootPath, include string,
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	var outputErr *RipgrepJSONError
+	var outputErr *toolcore.RipgrepJSONError
 	if errors.As(err, &outputErr) {
 		return err
 	}
@@ -484,18 +485,18 @@ func fsGrepFallbackSearch(ctx context.Context, pattern, rootPath, include string
 // "ripgrep not found" error as the legacy search when rg is absent, so
 // the dispatcher falls back identically.
 func searchWithRipgrepContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-	cmd := getRgSearchCmd(ctx, pattern, rootPath, include, contextLines)
+	cmd := toolcore.GetRgSearchCmd(ctx, pattern, rootPath, include, contextLines)
 	if cmd == nil {
 		return errors.New("ripgrep not found in $PATH")
 	}
-	appendRgIgnoreFiles(cmd, rootPath)
+	toolcore.AppendRgIgnoreFiles(cmd, rootPath)
 	return runRipgrepContextSearch(ctx, cmd, files, budget)
 }
 
 // runRipgrepContextSearch starts cmd and streams its rg --json output
 // into the collectors. It is split from searchWithRipgrepContext so
 // tests can run a real rg binary (resolved via exec.LookPath, bypassing
-// the getRg testing guard) through the identical start/parse/drain/wait
+// the toolcore.GetRg testing guard) through the identical start/parse/drain/wait
 // sequence. Early stops — budget spent or a scan error — drain the pipe
 // before Wait, per os/exec's contract (see searchWithRipgrep in
 // grep.go for the deadlock this prevents).
@@ -584,15 +585,15 @@ func parseRipgrepContextStream(r io.Reader, files map[string]*fsGrepFileHits, bu
 		if len(line) == 0 {
 			continue
 		}
-		var msg ripgrepMatch
+		var msg toolcore.RipgrepMatch
 		if err := json.Unmarshal(line, &msg); err != nil {
-			return newRipgrepJSONError(fmt.Errorf("invalid JSON at stream line %d: %w", lineNum, err))
+			return toolcore.NewRipgrepJSONError(fmt.Errorf("invalid JSON at stream line %d: %w", lineNum, err))
 		}
 		if msg.Type != "match" && msg.Type != "context" {
 			continue
 		}
 		if msg.Data.Path.Text == "" || msg.Data.LineNumber <= 0 || msg.Data.Lines.Text == "" {
-			return newRipgrepJSONError(fmt.Errorf("incomplete %s event at stream line %d", msg.Type, lineNum))
+			return toolcore.NewRipgrepJSONError(fmt.Errorf("incomplete %s event at stream line %d", msg.Type, lineNum))
 		}
 		file := files[msg.Data.Path.Text]
 		if file == nil {
@@ -605,7 +606,7 @@ func parseRipgrepContextStream(r io.Reader, files map[string]*fsGrepFileHits, bu
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return newRipgrepJSONError(err)
+		return toolcore.NewRipgrepJSONError(err)
 	}
 	return nil
 }
@@ -615,13 +616,13 @@ func parseRipgrepContextStream(r io.Reader, files map[string]*fsGrepFileHits, bu
 // glob, text-file detection) and scans every file with the radius-aware
 // scanner, filling the shared collectors until the budget is spent.
 func searchFilesWithRegexContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-	regex, err := searchRegexCache.get(pattern)
+	regex, err := toolcore.SearchRegex(pattern)
 	if err != nil {
 		return fmt.Errorf("invalid regex pattern: %w", err)
 	}
 	var includePattern *regexp.Regexp
 	if include != "" {
-		includePattern, err = globRegexCache.get(globToRegex(include))
+		includePattern, err = toolcore.GlobRegex(toolcore.GlobToRegex(include))
 		if err != nil {
 			return fmt.Errorf("invalid include pattern: %w", err)
 		}
@@ -682,7 +683,7 @@ func searchFilesWithRegexContext(ctx context.Context, pattern, rootPath, include
 // hit numbers. Budget exhaustion stops the scan mid-file; the caller
 // reports the truncation.
 func scanFileWithContext(ctx context.Context, filePath string, regex *regexp.Regexp, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-	if regex == nil || !isTextFile(filePath) {
+	if regex == nil || !toolcore.IsTextFile(filePath) {
 		return nil
 	}
 	file, err := os.Open(filePath)
@@ -707,7 +708,7 @@ func scanFSGrepReader(ctx context.Context, source io.Reader, regex *regexp.Regex
 	var lineBuf bytes.Buffer
 	lineNum := 0
 	for {
-		truncated, rerr := readBoundedLine(ctx, reader, &lineBuf, maxFallbackLineBytes)
+		truncated, rerr := toolcore.ReadBoundedLine(ctx, reader, &lineBuf, toolcore.MaxFallbackLineBytes)
 		lineNum++
 		// A non-EOF error means lineBuf holds a partial line that must
 		// not be matched (see fileMatches in grep.go); EOF with an empty
@@ -719,7 +720,7 @@ func scanFSGrepReader(ctx context.Context, source io.Reader, regex *regexp.Regex
 			break
 		}
 		if truncated {
-			return &FSGrepLineTooLongError{line: lineNum, limit: maxFallbackLineBytes}
+			return &FSGrepLineTooLongError{line: lineNum, limit: toolcore.MaxFallbackLineBytes}
 		}
 
 		text := strings.TrimSuffix(lineBuf.String(), "\r")

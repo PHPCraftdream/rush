@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
 
 	"charm.land/fantasy"
@@ -111,7 +113,7 @@ type runCommandDescriptionData struct {
 }
 
 func runCommandDescription() string {
-	return renderTemplate(runCommandDescriptionTpl, runCommandDescriptionData{
+	return toolcore.RenderTemplate(runCommandDescriptionTpl, runCommandDescriptionData{
 		BannedCommands:  strings.Join(shell.BannedCommands(), ", "),
 		MaxOutputLength: MaxOutputLength,
 		DefaultTimeout:  runCommandDefaultTimeoutSeconds,
@@ -190,7 +192,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			}
 			defer cancel()
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for executing commands")
 			}
@@ -211,7 +213,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 
 			if spawn := commandSpawnFromContext(ctx); spawn != nil {

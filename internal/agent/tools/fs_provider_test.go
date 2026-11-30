@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/stretchr/testify/require"
 )
@@ -334,15 +336,15 @@ func TestOSDisk_SearchWithRealRipgrepAgreesWithFallback(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "code.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644))
 
 	// Run the real rg binary directly (bypassing the testing.Testing()
-	// guard in getRg), mirroring fs_grep_test.go's own precedent.
-	cmd := buildRgSearchCmd(t.Context(), rgPath, "needle", dir, "", 2)
+	// guard in toolcore.GetRg), mirroring fs_grep_test.go's own precedent.
+	cmd := toolcore.BuildRgSearchCmd(t.Context(), rgPath, "needle", dir, "", 2)
 	rgFiles := map[string]*fsGrepFileHits{}
 	rgBudget := newFSGrepBudget()
 	require.NoError(t, runRipgrepContextSearch(t.Context(), cmd, rgFiles, &rgBudget))
 	want := flattenFileHits(rgFiles)
 	require.NotEmpty(t, want)
 
-	// OSDisk.Search runs under go test, where getRg() always returns ""
+	// OSDisk.Search runs under go test, where toolcore.GetRg() always returns ""
 	// (testing.Testing() guard), so this exercises the fallback engine.
 	got, err := OSDisk().Search(t.Context(), SearchRequest{Pattern: "needle", Dir: dir, ContextLines: 2})
 	require.NoError(t, err)

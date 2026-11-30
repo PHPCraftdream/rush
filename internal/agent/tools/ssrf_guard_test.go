@@ -3,9 +3,9 @@ package tools
 // ssrf_guard_test.go covers the SSRF defense-in-depth gate shared by the
 // download and fetch tools (see ssrf_guard.go). It checks three layers:
 //
-//  1. The pure range classifier (isForbiddenSSRFAddress) over IPv4 and
+//  1. The pure range classifier (toolcore.IsForbiddenSSRFAddress) over IPv4 and
 //     IPv6, including the cloud-metadata endpoints.
-//  2. The wired client (NewSSRFGuardedClient): a guarded client must
+//  2. The wired client (toolcore.NewSSRFGuardedClient): a guarded client must
 //     refuse a dial to a 127.0.0.1 httptest.Server, while the same
 //     client built with allowPrivate=true must succeed.
 //  3. The tools themselves: download/fetch built with the default
@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,14 +156,14 @@ func TestIsForbiddenSSRFAddress(t *testing.T) {
 			t.Parallel()
 			ip := net.ParseIP(tc.ip)
 			require.NotNil(t, ip, "test fixture %q must parse as an IP", tc.ip)
-			require.Equal(t, tc.forbidden, isForbiddenSSRFAddress(ip),
-				"isForbiddenSSRFAddress(%s) want forbidden=%v", tc.ip, tc.forbidden)
+			require.Equal(t, tc.forbidden, toolcore.IsForbiddenSSRFAddress(ip),
+				"toolcore.IsForbiddenSSRFAddress(%s) want forbidden=%v", tc.ip, tc.forbidden)
 		})
 	}
 
 	t.Run("nil ip is forbidden", func(t *testing.T) {
 		t.Parallel()
-		require.True(t, isForbiddenSSRFAddress(nil))
+		require.True(t, toolcore.IsForbiddenSSRFAddress(nil))
 	})
 }
 
@@ -178,14 +179,14 @@ func TestIsForbiddenSSRFAddress(t *testing.T) {
 func TestSSRFGuardedClient_DisablesProxy(t *testing.T) {
 	t.Parallel()
 
-	guarded := NewSSRFGuardedClient(5*time.Second, false)
+	guarded := toolcore.NewSSRFGuardedClient(5*time.Second, false)
 	guardedTransport, ok := guarded.Transport.(*http.Transport)
 	require.True(t, ok, "guarded client must use *http.Transport")
 	require.Nil(t, guardedTransport.Proxy,
 		"a guarded (allowPrivate=false) transport must not honor any proxy — "+
 			"otherwise Control only ever validates the proxy's address, not the real target")
 
-	allowed := NewSSRFGuardedClient(5*time.Second, true)
+	allowed := toolcore.NewSSRFGuardedClient(5*time.Second, true)
 	allowedTransport, ok := allowed.Transport.(*http.Transport)
 	require.True(t, ok, "allow-private client must use *http.Transport")
 	require.NotNil(t, allowedTransport.Proxy,
@@ -195,7 +196,7 @@ func TestSSRFGuardedClient_DisablesProxy(t *testing.T) {
 
 // TestSSRFGuardedClient_BlocksLoopback proves the dial-time guard fires
 // against a real httptest.Server (which binds 127.0.0.1): a guarded
-// client's request fails and the error chain contains errSSRFBlocked.
+// client's request fails and the error chain contains toolcore.ErrSSRFBlocked.
 func TestSSRFGuardedClient_BlocksLoopback(t *testing.T) {
 	t.Parallel()
 
@@ -204,7 +205,7 @@ func TestSSRFGuardedClient_BlocksLoopback(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := NewSSRFGuardedClient(5*time.Second, false)
+	client := toolcore.NewSSRFGuardedClient(5*time.Second, false)
 	req, err := http.NewRequestWithContext(context.Background(), "GET", srv.URL, nil)
 	require.NoError(t, err)
 
@@ -213,8 +214,8 @@ func TestSSRFGuardedClient_BlocksLoopback(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 	require.Error(t, err, "guarded client must refuse a 127.0.0.1 dial")
-	require.True(t, errors.Is(err, errSSRFBlocked),
-		"error must wrap errSSRFBlocked, got: %v", err)
+	require.True(t, errors.Is(err, toolcore.ErrSSRFBlocked),
+		"error must wrap toolcore.ErrSSRFBlocked, got: %v", err)
 }
 
 // TestSSRFGuardedClient_AllowPrivateReachesLoopback is the companion:
@@ -230,7 +231,7 @@ func TestSSRFGuardedClient_AllowPrivateReachesLoopback(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := NewSSRFGuardedClient(5*time.Second, true)
+	client := toolcore.NewSSRFGuardedClient(5*time.Second, true)
 	req, err := http.NewRequestWithContext(context.Background(), "GET", srv.URL, nil)
 	require.NoError(t, err)
 
@@ -336,7 +337,7 @@ func TestFetchTool_HappyPathWithAllowPrivate(t *testing.T) {
 
 	workingDir := t.TempDir()
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
-	tool := NewFetchTool(&mockPermissionService{}, workingDir, NewSSRFGuardedClient(5*time.Second, true))
+	tool := NewFetchTool(&mockPermissionService{}, workingDir, toolcore.NewSSRFGuardedClient(5*time.Second, true))
 
 	input, err := json.Marshal(FetchParams{URL: srv.URL, Format: "text"})
 	require.NoError(t, err)
