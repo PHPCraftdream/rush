@@ -1,25 +1,31 @@
 #!/usr/bin/env bash
-# check_dir_entries.sh: guard enforcing the operator's Sprint 0 rule "at
-# most 7 elements per code directory" (docs/plans/2026-11-15-sprint0-plan.md,
-# stage A1).
+# check_dir_entries.sh: guard enforcing the operator's Sprint 0 structure
+# rule: at most 10 source files AND at most 10 child code directories per
+# code directory (two separate limits). Originally (docs/plans/
+# 2026-11-15-sprint0-plan.md, stage A1) the rule was "at most 7 elements"
+# (files plus child directories in one sum); the operator relaxed it on
+# 2026-11-30.
 #
 # A CODE DIRECTORY is any tracked directory that is an ancestor of at
-# least one tracked *.go, *.ts or *.tsx file. Its ELEMENTS are its
-# direct child code directories plus the non-generated, non-test
-# source files sitting directly inside it. The repository root is
-# excluded from the rule entirely, as is every path under a segment
+# least one tracked *.go, *.ts or *.tsx file. Its FILES are the
+# non-generated, non-test source files sitting directly inside it; its
+# DIRECTORIES are its direct child code directories. The repository root
+# is excluded from the rule entirely, as is every path under a segment
 # named testdata, node_modules or dist.
 #
 # Test files (*_test.go, *.test.ts(x), *.spec.ts(x)) do not count as
 # elements unless DIR_ENTRIES_COUNT_TESTS=1 is set or --count-tests is
 # passed (they still mark their ancestors as code directories).
 #
+# EXCESS of a directory = max(0, files - 10) + max(0, directories - 10).
+#
 # RATCHET: .githooks/dir_entries_allowlist.txt lists known violations
-# as "<directory> <count>", one per line (repo-root relative, forward
+# as "<directory> <excess>", one per line (repo-root relative, forward
 # slashes; blank lines and # comments allowed). A listed directory may
-# stay over the limit but fails the moment it GROWS; a directory at or
-# under the limit must be removed from the list -- the list must hold
-# only live debt, or it silently becomes an exemption list.
+# stay over the limits but fails the moment its excess GROWS; a
+# directory within both limits must be removed from the list -- the list
+# must hold only live debt, or it silently becomes an exemption list.
+# The Sprint 0 metric is the sum of the excess values in the list.
 #
 # Implementation: ONE awk process reads the filename list on stdin and
 # the first 10 lines of candidate element files (getline, stopping
@@ -28,7 +34,8 @@
 # check_stale_model_slots.sh for why.
 set -uo pipefail
 
-MAX_ENTRIES=7
+MAX_FILES=10
+MAX_DIRS=10
 
 count_tests=0
 if [ "${DIR_ENTRIES_COUNT_TESTS:-0}" = "1" ]; then
@@ -55,7 +62,7 @@ cd "$toplevel" || exit 1
 
 allowlist=".githooks/dir_entries_allowlist.txt"
 if [ ! -f "$allowlist" ]; then
-	printf 'check_dir_entries.sh: missing %s (the ratchet list; an empty file means "no directory may exceed %d elements")\n' "$allowlist" "$MAX_ENTRIES" >&2
+	printf 'check_dir_entries.sh: missing %s (the ratchet list; an empty file means "no directory may exceed %d files or %d child directories")\n' "$allowlist" "$MAX_FILES" "$MAX_DIRS" >&2
 	exit 1
 fi
 
@@ -65,13 +72,14 @@ fi
 # (git ls-files, caught via pipefail). Every non-zero is fatal: this
 # guard must fail closed.
 report="$(git -c core.quotepath=off ls-files -- '*.go' '*.ts' '*.tsx' \
-	| awk -v max_entries="$MAX_ENTRIES" -v count_tests="$count_tests" -v allowlist="$allowlist" '
+	| awk -v max_files="$MAX_FILES" -v max_dirs="$MAX_DIRS" -v count_tests="$count_tests" -v allowlist="$allowlist" '
 	BEGIN {
 		fatal = 0
 		dirs = 0
 		counted = 0
 		genskip = 0
 		kept = 0
+		debt = 0
 		vn = 0
 		while ((getline line < allowlist) > 0) {
 			sub(/\r$/, "", line)
@@ -83,7 +91,7 @@ report="$(git -c core.quotepath=off ls-files -- '*.go' '*.ts' '*.tsx' \
 				sub(/^[ \t]+/, "", count)
 				path = substr(line, 1, RSTART - 1)
 			} else {
-				printf "check_dir_entries.sh: malformed allowlist line (expected \"<directory> <count>\"): %s\n", line > "/dev/stderr"
+				printf "check_dir_entries.sh: malformed allowlist line (expected \"<directory> <excess>\"): %s\n", line > "/dev/stderr"
 				fatal = 1
 				continue
 			}
@@ -162,26 +170,28 @@ report="$(git -c core.quotepath=off ls-files -- '*.go' '*.ts' '*.tsx' \
 			exit 3
 		}
 		for (d in codedir) {
-			total = ((d in childdirs) ? childdirs[d] : 0) \
-				+ ((d in countedfiles) ? countedfiles[d] : 0)
-			if (total > max_entries) {
+			nfiles = (d in countedfiles) ? countedfiles[d] : 0
+			ndirs = (d in childdirs) ? childdirs[d] : 0
+			excess = ((nfiles > max_files) ? nfiles - max_files : 0) + ((ndirs > max_dirs) ? ndirs - max_dirs : 0)
+			if (excess > 0) {
 				if (d in allowed) {
-					if (total > allowed[d]) {
+					if (excess > allowed[d]) {
 						vn++
 						vdir[vn] = d
-						vmsg[d] = sprintf("RATCHET VIOLATION: %s grew to %d elements (allowlist records %d); shrink it back under its recorded count", d, total, allowed[d])
+						vmsg[d] = sprintf("RATCHET VIOLATION: %s grew to an excess of %d (%d files, %d child directories; limits %d and %d; allowlist records %d); shrink it back under its recorded excess", d, excess, nfiles, ndirs, max_files, max_dirs, allowed[d])
 					} else {
 						kept++
+						debt += excess
 					}
 				} else {
 					vn++
 					vdir[vn] = d
-					vmsg[d] = sprintf("TOO MANY ENTRIES: %s has %d elements (max %d) and is not in %s; split it into subdirectories, or record its CURRENT count as \"%s %d\" in the allowlist", d, total, max_entries, allowlist, d, total)
+					vmsg[d] = sprintf("TOO MANY ENTRIES: %s has %d files (max %d) and %d child directories (max %d), an excess of %d, and is not in %s; split it into subdirectories, or record its CURRENT excess as \"%s %d\" in the allowlist", d, nfiles, max_files, ndirs, max_dirs, excess, allowlist, d, excess)
 				}
 			} else if (d in allowed) {
 				vn++
 				vdir[vn] = d
-				vmsg[d] = sprintf("RATCHET CLEANUP: %s is now %d elements (max %d) -- remove it from %s. Thanks!", d, total, max_entries, allowlist)
+				vmsg[d] = sprintf("RATCHET CLEANUP: %s is now within the limits (%d files, %d child directories; max %d and %d) -- remove it from %s. Thanks!", d, nfiles, ndirs, max_files, max_dirs, allowlist)
 			}
 		}
 		# Insertion sort by directory so the report is deterministic.
@@ -209,10 +219,10 @@ report="$(git -c core.quotepath=off ls-files -- '*.go' '*.ts' '*.tsx' \
 		}
 		suffix = count_tests ? " (test files counted)" : ""
 		if (vn > 0) {
-			printf "\033[31mdir-entries guard: %d violation(s) (%d code dir(s) checked, %d element file(s) counted, %d generated skipped, %d allowlisted over %d, max %d)%s\033[0m\n", vn, dirs, counted, genskip, kept, max_entries, max_entries, suffix
+			printf "\033[31mdir-entries guard: %d violation(s) (%d code dir(s) checked, %d source file(s) counted, %d generated skipped, %d allowlisted over the limits, limits %d files and %d child directories)%s\033[0m\n", vn, dirs, counted, genskip, kept, max_files, max_dirs, suffix
 			exit 1
 		}
-		printf "\033[32mdir-entries guard: %d code dir(s) checked, %d element file(s) counted, %d generated skipped, %d allowlisted over %d, max %d%s\033[0m\n", dirs, counted, genskip, kept, max_entries, max_entries, suffix
+		printf "\033[32mdir-entries guard: %d code dir(s) checked, %d source file(s) counted, %d generated skipped, %d allowlisted over the limits (total excess %d), limits %d files and %d child directories%s\033[0m\n", dirs, counted, genskip, kept, debt, max_files, max_dirs, suffix
 	}')"
 status=$?
 
