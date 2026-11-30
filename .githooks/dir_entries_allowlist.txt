@@ -20,5 +20,5 @@
 # app 15 files; total 65).
 internal/agent 44
 internal/agent/tools 10
-internal/agent/tools/mcp 6
+internal/agent/tools/mcp 5
 internal/app 5
