@@ -1,4 +1,4 @@
-package mcp
+package textadmission
 
 import (
 	"context"
@@ -6,6 +6,15 @@ import (
 
 	modelmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// ToolResult represents the result of running an MCP tool.
+type ToolResult struct {
+	IsError   bool
+	Type      string
+	Content   string
+	Data      []byte
+	MediaType string
+}
 
 // TextAdmission streams decoded text into the caller's pre-persistence owner.
 // This bounds additional renderer capture, NOT the SDK's already allocated
@@ -19,7 +28,8 @@ func WithTextAdmission(ctx context.Context, admission TextAdmission) context.Con
 	return context.WithValue(ctx, textAdmissionKey{}, admission)
 }
 
-func admitToolText(ctx context.Context, result *modelmcp.CallToolResult) (ToolResult, bool, error) {
+// AdmitToolText applies the context's admission callback to entirely textual results.
+func AdmitToolText(ctx context.Context, result *modelmcp.CallToolResult) (ToolResult, bool, error) {
 	admit, _ := ctx.Value(textAdmissionKey{}).(TextAdmission)
 	if admit == nil || result.StructuredContent != nil {
 		return ToolResult{}, false, nil

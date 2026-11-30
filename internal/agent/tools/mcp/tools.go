@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp/textadmission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
@@ -19,12 +20,17 @@ import (
 type Tool = mcp.Tool
 
 // ToolResult represents the result of running an MCP tool.
-type ToolResult struct {
-	IsError   bool
-	Type      string
-	Content   string
-	Data      []byte
-	MediaType string
+type ToolResult = textadmission.ToolResult
+
+// TextAdmission streams decoded text into the caller's pre-persistence owner.
+// This bounds additional renderer capture, NOT the SDK's already allocated
+// CallToolResult or transport JSON. It runs only for entirely text results;
+// media and structured content retain their existing conversion semantics.
+type TextAdmission = textadmission.TextAdmission
+
+// WithTextAdmission attaches text admission to ctx.
+func WithTextAdmission(ctx context.Context, admission TextAdmission) context.Context {
+	return textadmission.WithTextAdmission(ctx, admission)
 }
 
 var allTools = csync.NewMap[string, []*Tool]()
@@ -94,7 +100,7 @@ func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string
 		return ToolResult{}, err
 	}
 
-	if admitted, handled, err := admitToolText(ctx, result); handled {
+	if admitted, handled, err := textadmission.AdmitToolText(ctx, result); handled {
 		return admitted, err
 	}
 	if len(result.Content) == 0 {
@@ -183,7 +189,7 @@ func (o *Owner) RunTool(ctx context.Context, cfg *config.ConfigStore, name, tool
 		return ToolResult{}, err
 	}
 
-	if admitted, handled, err := admitToolText(ctx, result); handled {
+	if admitted, handled, err := textadmission.AdmitToolText(ctx, result); handled {
 		return admitted, err
 	}
 	if len(result.Content) == 0 {

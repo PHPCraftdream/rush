@@ -1,4 +1,4 @@
-package mcp
+package textadmission
 
 import (
 	"context"
@@ -21,23 +21,23 @@ func TestMCPTextAdmissionStreamsFragmentsAndPreservesNonText(t *testing.T) {
 		return "bounded retained preview", nil
 	})
 	result := &modelmcp.CallToolResult{IsError: true, Content: []modelmcp.Content{&modelmcp.TextContent{Text: "first"}, &modelmcp.TextContent{Text: "second"}}}
-	admitted, handled, err := admitToolText(ctx, result)
+	admitted, handled, err := AdmitToolText(ctx, result)
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.True(t, admitted.IsError)
 	require.Equal(t, "bounded retained preview", admitted.Content)
 	require.Equal(t, 1, calls)
 	result.StructuredContent = map[string]any{"control": "keep unchanged"}
-	_, handled, err = admitToolText(ctx, result)
+	_, handled, err = AdmitToolText(ctx, result)
 	require.NoError(t, err)
 	require.False(t, handled)
 	result.StructuredContent = nil
 	result.Content = append(result.Content, &modelmcp.ImageContent{Data: []byte{1}, MIMEType: "image/png"})
-	_, handled, err = admitToolText(ctx, result)
+	_, handled, err = AdmitToolText(ctx, result)
 	require.NoError(t, err)
 	require.False(t, handled)
 	require.Equal(t, 1, calls, "media and structured results must not enter text retention")
-	_, handled, err = admitToolText(t.Context(), &modelmcp.CallToolResult{})
+	_, handled, err = AdmitToolText(t.Context(), &modelmcp.CallToolResult{})
 	require.NoError(t, err)
 	require.False(t, handled, "legacy calls must never truncate without an admitted store")
 }
