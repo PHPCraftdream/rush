@@ -1,0 +1,31 @@
+section	item	value
+move	grep.go	internal/agent/tools/grep.go removed; implementation now at internal/agent/tools/toolcore/grep.go
+move	safe.go	internal/agent/tools/safe.go removed; implementation now at internal/agent/tools/toolcore/safe.go
+move	read_authorization.go	internal/agent/tools/read_authorization.go removed; implementation now at internal/agent/tools/toolcore/read_authorization.go
+move	tools.go	Retained at root; imports toolcore and owns MCPOutputAccess plus ghAvailable-bound template rendering
+move	embedded files	grep.md.tpl, read_mcp_resource.md, read_delegation_transcript.md, and testdata/grep.txt are in toolcore
+move	compatibility file	toolcore_compat.go is absent; root wrappers and aliases are in tools.go
+export	root context aliases	tools.go aliases the context key types and typed constants from toolcore
+export	root stable wrappers	tools.go retains NewGrepTool, NewReadDelegationTranscriptTool, NewSSRFGuardedClient, NewPermissionDeniedResponse, GetSessionFromContext, GetMessageFromContext, GetSupportsImagesFromContext, and GetModelNameFromContext
+export	MCP resource wrapper	tools.go NewReadMCPResourceTool keeps exact output ...*MCPOutputAccess signature and adapts each output to toolcore.MCPArtifactReader
+export	MCP output adapter	MCPOutputAccess.ReadMCPArtifact implements toolcore.MCPArtifactReader by adapting to root readArtifact
+export	root tools.go declarations	whitelistDockerTools and renderToolDescription remain in tools.go; renderer uses root ghAvailable state
+export	root read resource type	tools.go aliases ReadMCPResourceParams to toolcore.ReadMCPResourceParams
+export	child grep types	GrepMatch and SearchFiles/SearchFilesFS are child APIs; they were not root exported APIs at HEAD and no root aliases are added
+export	child moved-source additions	toolcore exports EscapeRegexPattern, MaxGrepContentWidth, MaxRipgrepJSONLineBytes, ReadAnchor.DisplayRoot, RenderDelegationTranscript, SummariseTranscriptResult, MaxFallbackLineBytes, FallbackTruncateSuffix, GetRg, IsSafeReadOnlyCommand, IsForbiddenSSRFAddress, and ErrSSRFBlocked
+export	child retained private implementations	The corresponding prior private helpers remain in toolcore where applicable: escapeRegexPattern, maxGrepContentWidth, maxRipgrepJSONLineBytes, renderDelegationTranscript, summariseTranscriptResult, getRg, isSafeReadOnlyCommand, isForbiddenSSRFAddress, and errSSRFBlocked
+export	root private callsites and tests	Root implementation callsites and affected tests use toolcore APIs rather than toolcore_compat.go wrappers
+accounting	root source files	17 root non-test .go files; counted from root *.go excluding *_test.go
+accounting	child files	toolcore has 4 non-test Go source files and 12 total .go files
+accounting	tools.go lines	590 lines at previously reported wc; a fresh wc during this update returned 611
+accounting	child source lines	Previously reported wc: grep.go 863, safe.go 720, read_authorization.go 874, helpers.go 240; fresh wc during this update: 864, 720, 888, 240 respectively
+accounting	declaration counts at HEAD	Top-level declaration-line counts from HEAD sources: grep.go 42, safe.go 35, read_authorization.go 39
+accounting	current child declaration counts	Top-level declaration-line counts: grep.go 48, safe.go 38, read_authorization.go 45, helpers.go 20; counts include grouped declarations
+proof	pure move status	UNVERIFIED: declaration counts do not establish function-body equivalence; no complete AST/body-equivalence proof was performed, and the split adds/promotes exports and adapts callsites
+proof	child package boundary	Exactly one child package directory is internal/agent/tools/toolcore; root tools imports the child
+proof	intentionally root-owned dependencies	MCPOutputAccess and its permission/store implementation stay root-owned and are exposed through MCPArtifactReader; bounded readFileFromAnchor remains root-owned
+verification	root build	Latest reported root build exit status 0
+verification	child build	Latest reported child build exit status 0
+verification	root vet	Latest reported root vet exit status 0; an earlier vet failed before relevant fixes
+verification	child vet	Latest reported child vet exit status 0; an earlier vet failed before relevant fixes
+verification	tests and platform checks	No test commands, test-c compilation, OS matrix, or revert checks have been run

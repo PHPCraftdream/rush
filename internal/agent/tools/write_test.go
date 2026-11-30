@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +37,7 @@ func TestWriteToolForbiddenTargetThroughSymlinkedParent(t *testing.T) {
 	require.NoError(t, os.Mkdir(realDir, 0o755))
 	require.NoError(t, os.Symlink(realDir, aliasDir))
 	blocked := filepath.Join(realDir, "blocked.txt")
-	t.Setenv(ForbiddenWritesEnv, blocked)
+	t.Setenv(toolcore.ForbiddenWritesEnv, blocked)
 
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
 	tool := NewWriteTool(&mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, root)
@@ -45,7 +46,7 @@ func TestWriteToolForbiddenTargetThroughSymlinkedParent(t *testing.T) {
 	resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "test-call", Name: WriteToolName, Input: string(input)})
 	require.NoError(t, err)
 	require.True(t, resp.IsError)
-	require.Contains(t, resp.Content, ForbiddenWritesEnv)
+	require.Contains(t, resp.Content, toolcore.ForbiddenWritesEnv)
 	require.NoFileExists(t, blocked)
 }
 

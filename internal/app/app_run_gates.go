@@ -19,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
@@ -116,6 +117,13 @@ func shouldBypassSubAgentBan(role config.SelectedModelType, cfg *config.Config) 
 	}
 	workerModelCfg, ok := cfg.Models[config.SelectedModelTypeWorker]
 	return ok && workerModelCfg.Model != ""
+}
+
+// captureReviewBasis snapshots the run's git state before its first turn. It
+// returns nil unless the run is a candidate for the reviewer pass at all, so
+// every run that will not be reviewed pays nothing and stays byte-identical.
+func captureReviewBasis(env RunEnv, ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
+	return review.CaptureReviewBasis(ctx, env.Config.WorkingDir(), shouldRunReviewerPass(role, env.Config.Config()), prompt, start)
 }
 
 // shouldRunReviewerPass decides whether a finished `rush run` invocation
