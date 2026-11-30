@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -429,7 +430,7 @@ func TestExecuteRunReviewerTurnUsesChildForEarlyPath(t *testing.T) {
 	h := newReviewerPassApp(t, true)
 	sess := createModelOverrideSession(t, h.app, "reviewer-early")
 	require.NoError(t, h.store.SetConfigFields(config.ScopeWorkspace, map[string]any{"options.reviewer_session_mode": "fresh"}))
-	basis := &reviewBasis{Prompt: strings.Repeat("acceptance criteria ", 8000), WorkingDir: h.store.WorkingDir()}
+	basis := &review.ReviewBasis{Prompt: strings.Repeat("acceptance criteria ", 8000), WorkingDir: h.store.WorkingDir()}
 	_, err := h.app.Messages.Create(context.Background(), sess.ID, message.CreateMessageParams{
 		Role:  message.Assistant,
 		Parts: []message.ContentPart{message.TextContent{Text: "PRIMARY REPORT"}},
@@ -497,7 +498,7 @@ func TestExecuteRunFreshReviewerRefusedWhenOwnerHoldsSession(t *testing.T) {
 				Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "PRIMARY ANSWER: untouched"}},
 			})
 			require.NoError(t, err)
-			basis := &reviewBasis{Prompt: "do the thing", WorkingDir: h.store.WorkingDir()}
+			basis := &review.ReviewBasis{Prompt: "do the thing", WorkingDir: h.store.WorkingDir()}
 
 			holdCtx, epoch, release, admitted := h.app.AgentCoordinator.ReserveExclusive(context.Background(), sess.ID)
 			require.True(t, admitted)

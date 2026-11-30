@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
-	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// T7: `finalTextFlags` is pure, so the whole table runs without a database, a
+// T7: `review.FinalTextFlags` is pure, so the whole table runs without a database, a
 // provider or a repository. Every case asserts the exact slice, and each
 // branch is reachable on its own — replacing any one of them with a bare
 // `return nil` breaks its case, because the case then falls through to the
@@ -69,7 +69,7 @@ func TestFinalTextFlags(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tt.want, finalTextFlags(tt.text),
+			require.Equal(t, tt.want, review.FinalTextFlags(tt.text),
 				"the exact flag slice is what the reviewer prompt makes it address")
 		})
 	}
@@ -79,12 +79,12 @@ func TestFinalTextFlags(t *testing.T) {
 	// 6-word shingle, ends in a period. No flag at all.
 	const control = "Отчёт по прогону. Внёс правки в internal/agent/agent_turn_step.go и закрыл M6/M7: " +
 		"тесты зелёные, сборка проходит, ревьюер отметил пункты P2. Всё проверено по файлам."
-	require.Nil(t, finalTextFlags(control), "a healthy report must raise no flag")
+	require.Nil(t, review.FinalTextFlags(control), "a healthy report must raise no flag")
 
 	// The control's mirror: the SAME text without its final period now raises
 	// exactly the truncation flag and nothing else — the chain is exclusive,
 	// so it cannot also be labelled unexpected_script or repeated_*.
-	require.Equal(t, []string{"possibly_truncated"}, finalTextFlags(strings.TrimSuffix(control, ".")))
+	require.Equal(t, []string{"possibly_truncated"}, review.FinalTextFlags(strings.TrimSuffix(control, ".")))
 
 	// Revert-checks, one per branch: each case below stops at the branch under
 	// test, so a branch that stopped returning its label would hand back the
@@ -105,13 +105,13 @@ func TestFinalTextFlags(t *testing.T) {
 	for _, rc := range revert {
 		t.Run("revert "+rc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, []string{rc.want}, finalTextFlags(rc.text),
+			require.Equal(t, []string{rc.want}, review.FinalTextFlags(rc.text),
 				"replacing this branch with `return nil` would fall through to a weaker flag")
 		})
 	}
 }
 
-// T8: `finalTextSource` reads which user row the final assistant turn was
+// T8: `review.FinalTextSource` reads which user row the final assistant turn was
 // answering. The fixture mirrors the observed r3 degeneracy: the orchestrator's
 // real report, then a background-job notice, then a one-line reaction that
 // became the session's final_text.
@@ -142,7 +142,7 @@ func TestFinalTextSource(t *testing.T) {
 			// r3's a7f0dbc6: the short reaction that became final_text.
 			assistantRow("a2", "finalmente"),
 		}
-		require.Equal(t, "reaction_to_background_notice", finalTextSource(msgs))
+		require.Equal(t, "reaction_to_background_notice", review.FinalTextSource(msgs))
 	})
 
 	t.Run("answer turn", func(t *testing.T) {
@@ -154,7 +154,7 @@ func TestFinalTextSource(t *testing.T) {
 			userRow("u2", "and also check the tests", false),
 			assistantRow("a2", "checked them, all green."),
 		}
-		require.Equal(t, "answer_turn", finalTextSource(msgs))
+		require.Equal(t, "answer_turn", review.FinalTextSource(msgs))
 	})
 
 	t.Run("notice after a completed assistant turn still counts", func(t *testing.T) {
@@ -168,7 +168,7 @@ func TestFinalTextSource(t *testing.T) {
 			assistantRow("a2", "finalmente"),
 			assistantRow("a3", "finalmente"),
 		}
-		require.Equal(t, "reaction_to_background_notice", finalTextSource(msgs))
+		require.Equal(t, "reaction_to_background_notice", review.FinalTextSource(msgs))
 	})
 
 	t.Run("the reviewer prompt row is never the source", func(t *testing.T) {
@@ -178,11 +178,11 @@ func TestFinalTextSource(t *testing.T) {
 			assistantRow("a1", "the report of the work"),
 			userRow("u2", reviewerPassPrompt, false),
 		}
-		require.Equal(t, "answer_turn", finalTextSource(msgs))
+		require.Equal(t, "answer_turn", review.FinalTextSource(msgs))
 	})
 }
 
-// T9: `commandResults` recovers what actually ran and its exit code. The
+// T9: `review.CommandResults` recovers what actually ran and its exit code. The
 // messages are in-memory literals (cheaper than the DB-embedded fixtures the
 // loop tests use) and carry CreatedAt values above `since`, so the run window
 // is exercised too.
@@ -212,7 +212,7 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 				Content: "--- FAIL: TestX (0.00s)\nExit code 1",
 			}),
 		}
-		got := commandResults(msgs, since)
+		got := review.CommandResults(msgs, since)
 		require.Len(t, got, 1)
 		require.Equal(t, "go test ./x", got[0].Cmd)
 		require.Equal(t, 1, got[0].Exit)
@@ -226,7 +226,7 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 			bashCall("c1", "go build ./...", 1002),
 			toolRow("c1", message.ToolResult{ToolCallID: "c1", Content: "ok"}),
 		}
-		got := commandResults(msgs, since)
+		got := review.CommandResults(msgs, since)
 		require.Len(t, got, 1)
 		require.Equal(t, 0, got[0].Exit)
 		require.True(t, got[0].Known)
@@ -245,7 +245,7 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 				Parts: []message.ContentPart{message.TextContent{Text: "Background job j1 (`go build`) finished: exit 0, ran 1s."}},
 			},
 		}
-		got := commandResults(msgs, since)
+		got := review.CommandResults(msgs, since)
 		require.Len(t, got, 1)
 		require.True(t, got[0].Async)
 		require.Equal(t, 0, got[0].Exit)
@@ -265,7 +265,7 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 				Parts: []message.ContentPart{message.TextContent{Text: "Background job j2 (`go test ./internal/app`) finished: exit 2, ran 4s."}},
 			},
 		}
-		got := commandResults(msgs, since)
+		got := review.CommandResults(msgs, since)
 		require.Len(t, got, 1)
 		require.Equal(t, 2, got[0].Exit)
 		require.True(t, got[0].Known)
@@ -280,7 +280,7 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 				Metadata: `{"async":true,"job_id":"j3","status":"running"}`,
 			}),
 		}
-		got := commandResults(msgs, since)
+		got := review.CommandResults(msgs, since)
 		require.Len(t, got, 1)
 		require.True(t, got[0].Async)
 		require.False(t, got[0].Known, "no notice: the job may still be running")
@@ -299,7 +299,7 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 				Parts: []message.ContentPart{message.TextContent{Text: "Async job j4 (bash) timed out after 600s and was stopped. Partial output:\n\nx"}},
 			},
 		}
-		got := commandResults(msgs, since)
+		got := review.CommandResults(msgs, since)
 		require.Len(t, got, 1)
 		require.True(t, got[0].Async)
 		require.False(t, got[0].Known, "a timed-out job has no exit code to report")
@@ -321,7 +321,7 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 				Parts: []message.ContentPart{message.ToolCall{ID: "c4", Name: "bash", Input: `{"command":"cat foo.txt"}`}},
 			},
 		}
-		got := commandResults(msgs, since)
+		got := review.CommandResults(msgs, since)
 		require.Len(t, got, 2, "only the two test/build commands survive the filter")
 		require.Equal(t, "go build ./...", got[0].Cmd, "run_command renders program + args")
 		require.Equal(t, "go vet ./internal/app", got[1].Cmd)
@@ -342,7 +342,7 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 				Parts: []message.ContentPart{message.ToolResult{ToolCallID: "new", Content: "Exit code 1"}},
 			},
 		}
-		got := commandResults(msgs, since)
+		got := review.CommandResults(msgs, since)
 		require.Len(t, got, 1)
 		require.Equal(t, "go test ./new", got[0].Cmd)
 	})
@@ -354,32 +354,32 @@ func TestCommandResultsFromTranscript(t *testing.T) {
 			id := fmt.Sprintf("c%02d", i)
 			msgs = append(msgs, bashCall(id, fmt.Sprintf("go test ./pkg%02d", i), 2000+int64(i)))
 		}
-		got := commandResults(msgs, since)
-		require.Len(t, got, reviewEvidenceCommandCount)
+		got := review.CommandResults(msgs, since)
+		require.Len(t, got, review.ReviewEvidenceCommandCount)
 		require.Equal(t, "go test ./pkg10", got[len(got)-1].Cmd, "the NEWEST command is the last row")
 	})
 }
 
-// T11: `buildReviewEvidence` is pure, so the size cap is tested by handing it
+// T11: `review.BuildReviewEvidence` is pure, so the size cap is tested by handing it
 // an oversized prompt, changed files, transcript and todos — all built as
 // in-memory structs, no repository and no database.
 //
 // The inputs below are deliberately far bigger than the block can ever be, and
 // they must stay that way: every per-section cap is in RUNES
-// (reviewEvidenceRequestRunes, reviewEvidenceChangedLines, ...) while the
-// overall cap reviewEvidenceMaxChars is compared in RUNES too. A smaller input can
+// (review.ReviewEvidenceRequestRunes, reviewEvidenceChangedLines, ...) while the
+// overall cap review.ReviewEvidenceMaxChars is compared in RUNES too. A smaller input can
 // leave the whole block under 6000 runes, in which case no truncation happens
 // at all and the assertions below would be vacuous. Only an input this large
 // exercises the truncation path.
 func TestReviewEvidence_SizeCapped(t *testing.T) {
 	t.Parallel()
 
-	before := gitSnapshot{
+	before := review.GitSnapshot{
 		OK: true, Head: "aaaaaaa", Branch: "feature/x",
 		Status:  map[string]string{},
 		Numstat: map[string]string{},
 	}
-	after := gitSnapshot{
+	after := review.GitSnapshot{
 		OK: true, Head: "bbbbbbb", Branch: "feature/x",
 		Status:  map[string]string{},
 		Numstat: map[string]string{},
@@ -391,17 +391,17 @@ func TestReviewEvidence_SizeCapped(t *testing.T) {
 	// The status pair is IDENTICAL in both snapshots, so a path only counts as
 	// changed because its numstat moved — that is what
 	// `before.Numstat[path]="0\t1"` vs `after.Numstat[path]="0\t34"` encode.
-	// Every OTHER dimension is capped: the prompt at reviewEvidenceRequestRunes,
+	// Every OTHER dimension is capped: the prompt at review.ReviewEvidenceRequestRunes,
 	// the changed list at reviewEvidenceChangedLines rows, the dirty list at
-	// reviewEvidenceDirtyLines rows, the commands at reviewEvidenceCommandCount
+	// reviewEvidenceDirtyLines rows, the commands at review.ReviewEvidenceCommandCount
 	// and the todos at reviewEvidenceTodoCount. The ONE input dimension that is
 	// NOT capped anywhere is the LENGTH OF EACH PATH, because a printed row is
 	// `  <status columns> <path> <numstat columns>` and the path itself is never
 	// truncated. Long paths are therefore the only lever that can push the block
-	// past reviewEvidenceMaxChars.
+	// past review.ReviewEvidenceMaxChars.
 	// DO NOT "tidy" these paths back to short ones: with short paths the sections
 	// only sum to ~4600 runes, under the 6000-rune cap, so
-	// `buildReviewEvidence` takes the "it fits" early return and never appends
+	// `review.BuildReviewEvidence` takes the "it fits" early return and never appends
 	// the truncation marker — the assertions below would go vacuous and this
 	// test would silently stop testing anything.
 	for i := range 200 {
@@ -441,8 +441,8 @@ func TestReviewEvidence_SizeCapped(t *testing.T) {
 		})
 	}
 
-	basis := &reviewBasis{
-		// Far more than reviewEvidenceRequestRunes runes, so the request
+	basis := &review.ReviewBasis{
+		// Far more than review.ReviewEvidenceRequestRunes runes, so the request
 		// section is capped at its rune limit rather than printing the prompt
 		// in full.
 		Prompt:     strings.Repeat("the original request text goes on and on. ", 400),
@@ -451,10 +451,10 @@ func TestReviewEvidence_SizeCapped(t *testing.T) {
 		Before:     before,
 	}
 
-	out := buildReviewEvidence(basis, after, msgs, todos)
+	out := review.BuildReviewEvidence(basis, after, msgs, todos)
 
-	require.LessOrEqual(t, len(out), reviewEvidenceMaxChars,
-		"the whole block is hard-capped at reviewEvidenceMaxChars")
+	require.LessOrEqual(t, len(out), review.ReviewEvidenceMaxChars,
+		"the whole block is hard-capped at review.ReviewEvidenceMaxChars")
 	require.True(t, strings.HasSuffix(out, "(evidence truncated)\n</review_evidence>"),
 		"a capped block ends with the truncation marker, not mid-sentence")
 	require.Contains(t, out, `<review_evidence trust="computed by rush, not by the orchestrator">`)
@@ -468,10 +468,10 @@ func TestReviewEvidence_SizeCapped(t *testing.T) {
 	// A block whose sections ALL fit carries every heading and no marker at
 	// all — that is the other half of the cap's contract, and it needs its own
 	// (smaller) input: hand the same empty snapshots to a short prompt.
-	fits := buildReviewEvidence(&reviewBasis{
+	fits := review.BuildReviewEvidence(&review.ReviewBasis{
 		Start: time.Unix(5000, 0), Prompt: "implement the reviewer pass per the design doc",
-		WorkingDir: t.TempDir(), Before: gitSnapshot{OK: true, Status: map[string]string{}},
-	}, gitSnapshot{OK: true, Status: map[string]string{}}, msgs, todos)
+		WorkingDir: t.TempDir(), Before: review.GitSnapshot{OK: true, Status: map[string]string{}},
+	}, review.GitSnapshot{OK: true, Status: map[string]string{}}, msgs, todos)
 	for _, section := range []string{
 		"changed_during_run:", "dirty_before_run:", "open_todos:",
 		"tool_calls_this_run:", "final_text_checks:", "test_or_build_commands:",
@@ -482,10 +482,10 @@ func TestReviewEvidence_SizeCapped(t *testing.T) {
 	require.NotContains(t, fits, "(evidence truncated)")
 
 	// A block that fits needs no marker at all.
-	small := buildReviewEvidence(&reviewBasis{
+	small := review.BuildReviewEvidence(&review.ReviewBasis{
 		Start: time.Unix(5000, 0), Prompt: "small request", WorkingDir: t.TempDir(),
-		Before: gitSnapshot{OK: false},
-	}, gitSnapshot{OK: false}, nil, nil)
+		Before: review.GitSnapshot{OK: false},
+	}, review.GitSnapshot{OK: false}, nil, nil)
 	require.NotContains(t, small, "(evidence truncated)")
 	require.Contains(t, small, "git: not a repository")
 	require.Contains(t, small, "no_test_or_build_command_seen: true")
@@ -512,7 +512,8 @@ func TestBoundedReviewerPackageWarningOrderAndSize(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("before\n"), 0o644))
 	git("add", "evidence.txt")
 	git("commit", "-m", "initial")
-	basis := &reviewBasis{Prompt: strings.Repeat("prompt-tail ", 12000), Start: time.Unix(1, 0), WorkingDir: dir, Before: readGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
+	basis := &review.ReviewBasis{Prompt: strings.Repeat("prompt-tail ", 12000), Start: time.Unix(1, 0), WorkingDir: dir, Before: review.ReadGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
+
 	require.True(t, basis.Before.OK)
 	require.NoError(t, os.WriteFile(target, []byte("before\na real reviewer diff hunk\n"), 0o644))
 	msgs := []message.Message{{ID: "m", Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: strings.Repeat("run facts ", 12000)}}}}
@@ -549,7 +550,7 @@ func TestBoundedReviewerPackageWarningOrderAndSize(t *testing.T) {
 }
 
 func TestBoundedReviewerPackageCutsInDesignOrder(t *testing.T) {
-	basis := &reviewBasis{Prompt: strings.Repeat("prompt-tail ", 12000), Start: time.Unix(1, 0)}
+	basis := &review.ReviewBasis{Prompt: strings.Repeat("prompt-tail ", 12000), Start: time.Unix(1, 0)}
 	msgs := []message.Message{{ID: "m", Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: strings.Repeat("run facts ", 12000)}}}}
 	report := strings.Repeat("report claim ", 12000)
 	todos := []session.Todo{{Content: strings.Repeat("acceptance ", 1000), Status: session.TodoStatusPending}}
@@ -610,11 +611,11 @@ func TestReviewerPass_PromptCarriesEvidence(t *testing.T) {
 
 	// The BEFORE snapshot: the .gitkeep is already dirty, the target is clean
 	// (tracked and unmodified, so it is absent from status entirely).
-	basis := &reviewBasis{
+	basis := &review.ReviewBasis{
 		Start:      time.Now().Add(-time.Minute),
 		Prompt:     "implement the reviewer pass verification per the design doc",
 		WorkingDir: dir,
-		Before:     readGitSnapshot(context.Background(), dir),
+		Before:     review.ReadGitSnapshot(context.Background(), dir),
 	}
 	require.True(t, basis.Before.OK, "the temp dir is a real repository")
 	require.Contains(t, basis.Before.Status, "web-dist-.gitkeep",
@@ -625,12 +626,12 @@ func TestReviewerPass_PromptCarriesEvidence(t *testing.T) {
 	// The run's edit.
 	require.NoError(t, os.WriteFile(target, []byte("package agent\n\n// changed during the run\n"), 0o644))
 
-	after := readGitSnapshot(context.Background(), dir)
+	after := review.ReadGitSnapshot(context.Background(), dir)
 	require.True(t, after.OK)
 	require.Contains(t, after.Status, "internal/agent_turn_step.go",
 		"the edit must show up in the after snapshot")
 
-	out := buildReviewEvidence(basis, after, nil, nil)
+	out := review.BuildReviewEvidence(basis, after, nil, nil)
 
 	assert.Contains(t, out, `<review_evidence trust="computed by rush, not by the orchestrator">`)
 	assert.Contains(t, out, "</review_evidence>")
@@ -651,7 +652,7 @@ func TestReviewerPass_PromptCarriesEvidence(t *testing.T) {
 	h := newReviewerPassApp(t, true)
 	sess := createModelOverrideSession(t, h.app, "evidence-prompt")
 	prompt := h.app.reviewerTurnPrompt(context.Background(), sess.ID, basis)
-	assert.Contains(t, prompt, reviewerPassMarker, "the reviewer marker leads the prompt")
+	assert.Contains(t, prompt, review.ReviewerPassMarker, "the reviewer marker leads the prompt")
 	assert.Contains(t, prompt, "original_request:")
 	assert.Contains(t, prompt, `<review_evidence trust="computed by rush, not by the orchestrator">`,
 		"and the computed evidence block follows it")
@@ -718,22 +719,20 @@ func TestReviewerDiffEvidenceUsesBaseCommit(t *testing.T) {
 	}
 	t.Run("clean start commit clean end", func(t *testing.T) {
 		dir, git := newRepo(t)
-		basis := &reviewBasis{WorkingDir: dir, Before: readGitSnapshot(context.Background(), dir)}
-		basis.BaseHead = strings.TrimSpace(git("rev-parse", "HEAD"))
+		basis := &review.ReviewBasis{WorkingDir: dir, Before: review.ReadGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
 		full := filepath.Join(dir, "tracked.txt")
 		require.NoError(t, os.WriteFile(full, []byte("base\nhunk content\n"), 0o644))
 		git("add", "tracked.txt")
 		git("commit", "-m", "mid-run commit")
-		after := readGitSnapshot(context.Background(), dir)
-		require.Empty(t, changedDuringRun(basis.Before, after), "status-only selection cannot see a clean commit")
+		after := review.ReadGitSnapshot(context.Background(), dir)
+		require.Empty(t, review.ChangedDuringRun(basis.Before, after), "status-only selection cannot see a clean commit")
 		evidence := reviewerDiffEvidence(basis)
 		assert.Contains(t, evidence, "tracked.txt")
 		assert.Contains(t, evidence, "hunk content")
 	})
 	t.Run("commit plus further edit is one net path", func(t *testing.T) {
 		dir, git := newRepo(t)
-		basis := &reviewBasis{WorkingDir: dir, Before: readGitSnapshot(context.Background(), dir)}
-		basis.BaseHead = strings.TrimSpace(git("rev-parse", "HEAD"))
+		basis := &review.ReviewBasis{WorkingDir: dir, Before: review.ReadGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
 		full := filepath.Join(dir, "tracked.txt")
 		require.NoError(t, os.WriteFile(full, []byte("committed line\n"), 0o644))
 		git("add", "tracked.txt")
@@ -753,7 +752,7 @@ func TestReviewerDiffEvidenceUsesBaseCommit(t *testing.T) {
 		write("move.txt")
 		git("add", ".")
 		git("commit", "-m", "add sources")
-		basis := &reviewBasis{WorkingDir: dir, Before: readGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
+		basis := &review.ReviewBasis{WorkingDir: dir, Before: review.ReadGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
 		git("rm", "delete.txt")
 		git("mv", "move.txt", "renamed.txt")
 		evidence := reviewerDiffEvidence(basis)
@@ -763,7 +762,7 @@ func TestReviewerDiffEvidenceUsesBaseCommit(t *testing.T) {
 	})
 	t.Run("non ancestor uses status fallback", func(t *testing.T) {
 		dir, git := newRepo(t)
-		basis := &reviewBasis{WorkingDir: dir, Before: readGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
+		basis := &review.ReviewBasis{WorkingDir: dir, Before: review.ReadGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
 		git("checkout", "--orphan", "elsewhere")
 		git("rm", "-rf", ".")
 		full := filepath.Join(dir, "fallback.txt")
@@ -778,7 +777,7 @@ func TestReviewerDiffEvidenceUsesBaseCommit(t *testing.T) {
 	})
 	t.Run("sixty paths are bounded", func(t *testing.T) {
 		dir, git := newRepo(t)
-		basis := &reviewBasis{WorkingDir: dir, Before: readGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
+		basis := &review.ReviewBasis{WorkingDir: dir, Before: review.ReadGitSnapshot(context.Background(), dir), BaseHead: strings.TrimSpace(git("rev-parse", "HEAD"))}
 		for i := 0; i < 60; i++ {
 			full := filepath.Join(dir, fmt.Sprintf("change-%02d.txt", i))
 			require.NoError(t, os.WriteFile(full, []byte("content\n"), 0o644))
@@ -790,6 +789,3 @@ func TestReviewerDiffEvidenceUsesBaseCommit(t *testing.T) {
 		assert.LessOrEqual(t, strings.Count(strings.SplitN(evidence, "\n", 2)[0], ",")+1, reviewerDiffPathLimit)
 	})
 }
-
-// ensure the config import stays used by the harness reuse above.
-var _ = config.SelectedModelTypeSmart

@@ -180,7 +180,7 @@ func coderAgent(r *vcr.Recorder, env fakeEnv, smart, fast fantasy.LanguageModel)
 		t, _ := time.Parse("1/2/2006", "1/1/2025")
 		return t
 	}
-	prompt, err := coderPrompt(
+	prompt, err := prompt.CoderPrompt(
 		prompt.WithTimeFunc(fixedTime),
 		prompt.WithPlatform("linux"),
 		prompt.WithWorkingDir(filepath.ToSlash(env.workingDir)),
