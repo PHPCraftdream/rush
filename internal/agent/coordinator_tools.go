@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools/hooks"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
+	mcpoutput "github.com/PHPCraftdream/rush/internal/session/state/mcpoutput"
 )
 
 // finishToolAssembly is the final construction boundary. Flag OFF (no batch
@@ -501,6 +502,36 @@ func (a coordinatorFinalizationAdapter) FinalizeTurn(ctx context.Context, ts *tu
 	return a.f.finalizeTurn(ctx, ts)
 }
 
-var _ agentcall.CoordinatorPort = (*coordinator)(nil)
+// Activation requires the finalization-aware session service adapter. The base
+// service intentionally has no MCPOutputStore method: nil means legacy output,
+// never truncation without durable retention or an unrestricted write fallback.
+func (c *coordinator) mcpOutputAccess() *tools.MCPOutputAccess {
+	access := &tools.MCPOutputAccess{
+		Allowed: make(map[string]bool), Permissions: c.permissions, WorkingDir: c.cfg.WorkingDir(),
+	}
+	if provider, ok := c.sessions.(interface {
+		MCPOutputStore() *mcpoutput.MCPOutputStore
+	}); ok {
+		if store := provider.MCPOutputStore(); store != nil {
+			access.Store = store
+		}
+	}
+	return access
+}
+
+func admitMCPOutputSources(access *tools.MCPOutputAccess, final []fantasy.AgentTool) {
+	for _, tool := range final {
+		if source, ok := tool.(*tools.Tool); ok {
+			access.Allowed[source.Name()] = true
+		}
+	}
+}
 
 func (c *coordinator) Cfg() *config.ConfigStore { return c.cfg }
+
+// InitializePrompt preserves the root-package API used by the web server.
+func InitializePrompt(cfg *config.ConfigStore) (string, error) {
+	return prompt.InitializePrompt(cfg)
+}
+
+var _ agentcall.CoordinatorPort = (*coordinator)(nil)

@@ -9,7 +9,7 @@
 // configured, or a call that is not a `rush run` loop's first turn) the prompt
 // goes out byte-identical to what it was before this block existed.
 
-package app
+package review
 
 import (
 	"context"
@@ -25,25 +25,24 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// reviewEvidenceMaxChars is the hard cap on the whole block, suffix included.
+// ReviewEvidenceMaxChars is the hard cap on the whole block, suffix included.
 // Counted in runes, like the per-section caps. Beyond it the block is cut and
 // closed with the truncation marker so the reviewer can tell an incomplete
 // listing from a complete one.
-const reviewEvidenceMaxChars = 6000
+const ReviewEvidenceMaxChars = 6000
 
 // Per-section caps. Each section is trimmed on its own so one runaway section
 // (a 5000-rune prompt, a 60-file diff) cannot silently eat the others.
 const (
-	reviewEvidenceRequestRunes = 1500
+	ReviewEvidenceRequestRunes = 1500
 	reviewEvidenceChangedLines = 40
 	reviewEvidenceDirtyLines   = 20
-	reviewEvidenceCommandCount = 8
+	ReviewEvidenceCommandCount = 8
 	reviewEvidenceCommandRunes = 160
 	reviewEvidenceTodoCount    = 10
 	reviewEvidenceTodoRunes    = 120
@@ -51,7 +50,7 @@ const (
 	// 10s is 30s worst case, against a review turn that may run for an hour.
 	reviewEvidenceGitTimeout = 10 * time.Second
 	// reviewEvidenceVeryShortRunes is the "very_short" floor. It is the
-	// weakest of the flags: see finalTextFlags for the exclusive chain.
+	// weakest of the flags: see FinalTextFlags for the exclusive chain.
 	reviewEvidenceVeryShortRunes = 80
 	// reviewEvidenceTruncationMinRunes is the shortest answer for which
 	// "possibly_truncated" says anything. Below it there is no report to
@@ -60,10 +59,10 @@ const (
 	reviewEvidenceTruncationMinRunes = 20
 )
 
-// gitSnapshot is one read of the working tree: the branch/HEAD plus the
+// GitSnapshot is one read of the working tree: the branch/HEAD plus the
 // porcelain-status XY columns and the diff --numstat add/delete columns, both
 // keyed by path so before/after can be diffed file by file.
-type gitSnapshot struct {
+type GitSnapshot struct {
 	OK      bool
 	Head    string
 	Branch  string
@@ -71,21 +70,21 @@ type gitSnapshot struct {
 	Numstat map[string]string // path -> "<added>\t<deleted>"
 }
 
-// reviewBasis is what the first turn records for the reviewer pass: when the
+// ReviewBasis is what the first turn records for the reviewer pass: when the
 // run started, what was asked, where the tree lives, and the tree's state
 // before the run touched it (so a file that was already dirty is not blamed on
 // this run — the shared-tree guard, e.g. web/dist/.gitkeep).
-type reviewBasis struct {
+type ReviewBasis struct {
 	Start      time.Time
 	Prompt     string
 	WorkingDir string
 	BaseHead   string // full commit captured before the run; empty for unborn/unavailable HEAD
-	Before     gitSnapshot
+	Before     GitSnapshot
 }
 
-// commandResult is one test/build command the transcript shows actually ran,
+// CommandResult is one test/build command the transcript shows actually ran,
 // with the exit code rush could recover for it.
-type commandResult struct {
+type CommandResult struct {
 	Cmd   string
 	Exit  int
 	Async bool
@@ -95,38 +94,36 @@ type commandResult struct {
 	Known bool
 }
 
-// captureReviewBasis snapshots the run's git state before its first turn. It
+// CaptureReviewBasis snapshots the run's git state before its first turn. It
 // returns nil unless the run is a candidate for the reviewer pass at all, so
 // every run that will not be reviewed pays nothing and stays byte-identical.
-func captureReviewBasis(env RunEnv, ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *reviewBasis {
-	cfg := env.Config.Config()
-	if !shouldRunReviewerPass(role, cfg) {
+func CaptureReviewBasis(ctx context.Context, dir string, eligible bool, prompt string, start time.Time) *ReviewBasis {
+	if !eligible {
 		return nil
 	}
-	dir := env.Config.WorkingDir()
-	baseHead, _ := evidenceGit(ctx, dir, "rev-parse", "HEAD")
-	return &reviewBasis{
+	baseHead, _ := EvidenceGit(ctx, dir, "rev-parse", "HEAD")
+	return &ReviewBasis{
 		Start:      start,
 		Prompt:     prompt,
 		WorkingDir: dir,
 		BaseHead:   strings.TrimSpace(baseHead),
-		Before:     readGitSnapshot(ctx, dir),
+		Before:     ReadGitSnapshot(ctx, dir),
 	}
 }
 
-// readGitSnapshot reads the working tree at dir. A missing git binary, a
+// ReadGitSnapshot reads the working tree at dir. A missing git binary, a
 // directory that is not inside a work tree, or any failure of the status
-// command yields gitSnapshot{OK: false} — the evidence then says plainly that
+// command yields GitSnapshot{OK: false} — the evidence then says plainly that
 // there is no repository instead of guessing.
-func readGitSnapshot(ctx context.Context, dir string) gitSnapshot {
+func ReadGitSnapshot(ctx context.Context, dir string) GitSnapshot {
 	if strings.TrimSpace(dir) == "" {
-		return gitSnapshot{}
+		return GitSnapshot{}
 	}
-	out, err := evidenceGit(ctx, dir, "-c", "core.quotepath=off", "status", "--porcelain=v1", "--branch")
+	out, err := EvidenceGit(ctx, dir, "-c", "core.quotepath=off", "status", "--porcelain=v1", "--branch")
 	if err != nil {
-		return gitSnapshot{}
+		return GitSnapshot{}
 	}
-	snap := gitSnapshot{
+	snap := GitSnapshot{
 		OK:      true,
 		Status:  make(map[string]string),
 		Numstat: make(map[string]string),
@@ -143,9 +140,9 @@ func readGitSnapshot(ctx context.Context, dir string) gitSnapshot {
 	}
 	// An empty repository has no HEAD, and `git diff HEAD` fails there; the
 	// plain working-tree diff is the best available answer for it.
-	numstat, numErr := evidenceGit(ctx, dir, "-c", "core.quotepath=off", "diff", "--numstat", "HEAD")
+	numstat, numErr := EvidenceGit(ctx, dir, "-c", "core.quotepath=off", "diff", "--numstat", "HEAD")
 	if numErr != nil {
-		if numstat, numErr = evidenceGit(ctx, dir, "-c", "core.quotepath=off", "diff", "--numstat"); numErr != nil {
+		if numstat, numErr = EvidenceGit(ctx, dir, "-c", "core.quotepath=off", "diff", "--numstat"); numErr != nil {
 			numstat = ""
 		}
 	}
@@ -154,14 +151,14 @@ func readGitSnapshot(ctx context.Context, dir string) gitSnapshot {
 			snap.Numstat[path] = entry
 		}
 	}
-	if head, headErr := evidenceGit(ctx, dir, "rev-parse", "--short", "HEAD"); headErr == nil {
+	if head, headErr := EvidenceGit(ctx, dir, "rev-parse", "--short", "HEAD"); headErr == nil {
 		snap.Head = strings.TrimSpace(head)
 	}
 	return snap
 }
 
-// evidenceGit runs one bounded, non-locking git command in dir.
-func evidenceGit(ctx context.Context, dir string, args ...string) (string, error) {
+// EvidenceGit runs one bounded, non-locking git command in dir.
+func EvidenceGit(ctx context.Context, dir string, args ...string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, reviewEvidenceGitTimeout)
 	defer cancel()
 	cmd := platform.Command(runCtx, "git", args...)
@@ -245,39 +242,35 @@ func evidenceNumstatEntry(line string) (path, entry string, ok bool) {
 	return path, parts[0] + "\t" + parts[1], true
 }
 
-// reviewerTurnPrompt is the user prompt of the review turn: the fixed reviewer
-// prompt, plus the deterministic evidence block when a basis was captured.
-// A nil basis (no reviewer configured, or a call that is not the first turn of
-// a `rush run` loop) returns the prompt alone, byte-identical to before.
-// buildReviewEvidence renders the block. Pure: every input is passed in, so
+// BuildReviewEvidence renders the evidence block. Pure: every input is passed in, so
 // the size-cap behaviour is testable without a repository or a database.
-func buildReviewEvidence(basis *reviewBasis, after gitSnapshot, msgs []message.Message, todos []session.Todo) string {
+func BuildReviewEvidence(basis *ReviewBasis, after GitSnapshot, msgs []message.Message, todos []session.Todo) string {
 	var b strings.Builder
 	b.WriteString(`<review_evidence trust="computed by rush, not by the orchestrator">` + "\n")
 	writeEvidenceGitSection(&b, after)
 	writeEvidenceRequestSection(&b, basis)
 	writeEvidenceChangesSection(&b, basis, after)
-	writeEvidenceCommandSection(&b, msgs, basis.Start.Unix())
-	writeEvidenceTodoSection(&b, todos)
+	EvidenceCommandSection(&b, msgs, basis.Start.Unix())
+	EvidenceTodoSection(&b, todos)
 	writeEvidenceToolCallSection(&b, msgs, basis.Start.Unix())
 	writeEvidenceFinalTextSection(&b, msgs)
 	b.WriteString("note: worker sub-sessions are not scanned; check worker claims in files or with read_delegation_transcript\n")
 	b.WriteString("</review_evidence>")
 
 	out := b.String()
-	if utf8.RuneCountInString(out) <= reviewEvidenceMaxChars {
+	if utf8.RuneCountInString(out) <= ReviewEvidenceMaxChars {
 		return out
 	}
 	suffix := "\n(evidence truncated)\n</review_evidence>"
-	if utf8.RuneCountInString(suffix) >= reviewEvidenceMaxChars {
+	if utf8.RuneCountInString(suffix) >= ReviewEvidenceMaxChars {
 		return suffix
 	}
-	cut := reviewEvidenceMaxChars - utf8.RuneCountInString(suffix)
+	cut := ReviewEvidenceMaxChars - utf8.RuneCountInString(suffix)
 	// The cap is in runes, so a rune index can never split a sequence.
 	return string([]rune(out)[:cut]) + suffix
 }
 
-func writeEvidenceGitSection(b *strings.Builder, after gitSnapshot) {
+func writeEvidenceGitSection(b *strings.Builder, after GitSnapshot) {
 	if !after.OK {
 		b.WriteString("git: not a repository\n")
 		return
@@ -293,9 +286,9 @@ func writeEvidenceGitSection(b *strings.Builder, after gitSnapshot) {
 	fmt.Fprintf(b, "git: branch %s @ %s\n", branch, head)
 }
 
-func writeEvidenceRequestSection(b *strings.Builder, basis *reviewBasis) {
+func writeEvidenceRequestSection(b *strings.Builder, basis *ReviewBasis) {
 	b.WriteString("original_request:\n")
-	b.WriteString(truncateRunes(basis.Prompt, reviewEvidenceRequestRunes))
+	b.WriteString(truncateRunes(basis.Prompt, ReviewEvidenceRequestRunes))
 	b.WriteString("\n")
 }
 
@@ -303,12 +296,12 @@ func writeEvidenceRequestSection(b *strings.Builder, basis *reviewBasis) {
 // already dirty before it started. Both come from the two snapshots, so a
 // file the run inherited dirty is named separately and the reviewer is told
 // not to attribute it to this run.
-func writeEvidenceChangesSection(b *strings.Builder, basis *reviewBasis, after gitSnapshot) {
+func writeEvidenceChangesSection(b *strings.Builder, basis *ReviewBasis, after GitSnapshot) {
 	b.WriteString("changed_during_run:\n")
 	if !after.OK {
 		b.WriteString("  (no repository)\n")
 	} else {
-		changed := changedDuringRun(basis.Before, after)
+		changed := ChangedDuringRun(basis.Before, after)
 		if len(changed) == 0 {
 			b.WriteString("  (none)\n")
 		}
@@ -342,7 +335,7 @@ func writeEvidenceChangesSection(b *strings.Builder, basis *reviewBasis, after g
 // statusColumns is the after-snapshot XY pair. A path that carried a status
 // line before and has none now was cleaned up by the run; one that never had
 // one is an untracked arrival.
-func statusColumns(before, after gitSnapshot, path string) string {
+func statusColumns(before, after GitSnapshot, path string) string {
 	if xy, ok := after.Status[path]; ok {
 		return xy
 	}
@@ -352,7 +345,7 @@ func statusColumns(before, after gitSnapshot, path string) string {
 	return "??"
 }
 
-func numstatColumns(before, after gitSnapshot, path string) string {
+func numstatColumns(before, after GitSnapshot, path string) string {
 	if ns, ok := after.Numstat[path]; ok {
 		return ns
 	}
@@ -362,10 +355,10 @@ func numstatColumns(before, after gitSnapshot, path string) string {
 	return "0\t0"
 }
 
-// changedDuringRun is the set of paths whose status line OR numstat line moved
+// ChangedDuringRun is the set of paths whose status line OR numstat line moved
 // between the two snapshots, plus paths that appear only after the run. Sorted
 // so the block is reproducible.
-func changedDuringRun(before, after gitSnapshot) []string {
+func ChangedDuringRun(before, after GitSnapshot) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(path string) {
@@ -401,7 +394,7 @@ func changedDuringRun(before, after gitSnapshot) []string {
 	return out
 }
 
-func snapshotPaths(snap gitSnapshot) []string {
+func snapshotPaths(snap GitSnapshot) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	for path := range snap.Status {
@@ -438,10 +431,10 @@ func isReviewCommand(cmd string) bool {
 	return false
 }
 
-// commandResults recovers the test/build commands that actually ran in the
+// CommandResults recovers the test/build commands that actually ran in the
 // window, with their exit codes. An async command's code comes from its
 // background-job completion notice; a synchronous one from its tool result.
-func commandResults(msgs []message.Message, since int64) []commandResult {
+func CommandResults(msgs []message.Message, since int64) []CommandResult {
 	results := make(map[string]message.ToolResult)
 	notices := make(map[string]message.Message)
 	for _, msg := range msgs {
@@ -462,7 +455,7 @@ func commandResults(msgs []message.Message, since int64) []commandResult {
 		}
 	}
 
-	var out []commandResult
+	var out []CommandResult
 	for _, msg := range msgs {
 		if msg.CreatedAt < since {
 			continue
@@ -479,8 +472,8 @@ func commandResults(msgs []message.Message, since int64) []commandResult {
 			out = append(out, evidenceCommandResult(cmd, results[tc.ID], notices))
 		}
 	}
-	if len(out) > reviewEvidenceCommandCount {
-		out = out[len(out)-reviewEvidenceCommandCount:]
+	if len(out) > ReviewEvidenceCommandCount {
+		out = out[len(out)-ReviewEvidenceCommandCount:]
 	}
 	return out
 }
@@ -517,8 +510,8 @@ func evidenceCommandString(tc message.ToolCall) (string, bool) {
 }
 
 // evidenceCommandResult turns one tool call and whatever the transcript holds
-// about it into a commandResult.
-func evidenceCommandResult(cmd string, result message.ToolResult, notices map[string]message.Message) commandResult {
+// about it into a CommandResult.
+func evidenceCommandResult(cmd string, result message.ToolResult, notices map[string]message.Message) CommandResult {
 	async, jobID := evidenceAsyncTag(result)
 	if !async {
 		// A synchronous result: "Exit code N" in the content means a non-zero
@@ -529,18 +522,18 @@ func evidenceCommandResult(cmd string, result message.ToolResult, notices map[st
 				exit = n
 			}
 		}
-		return commandResult{Cmd: cmd, Exit: exit, Known: true}
+		return CommandResult{Cmd: cmd, Exit: exit, Known: true}
 	}
 	if jobID != "" {
 		if notice, ok := notices[jobID]; ok {
 			if exit, known := evidenceNoticeExit(notice.FullText()); known {
-				return commandResult{Cmd: cmd, Exit: exit, Async: true, Known: true}
+				return CommandResult{Cmd: cmd, Exit: exit, Async: true, Known: true}
 			}
 		}
 	}
 	// No notice (the job may still be running) or a notice without an exit
 	// code (it timed out / was stopped / failed): "unknown", never a false 0.
-	return commandResult{Cmd: cmd, Async: true}
+	return CommandResult{Cmd: cmd, Async: true}
 }
 
 // evidenceAsyncTag reports whether a tool result is an async started-ack
@@ -625,8 +618,8 @@ var reviewNoticeIDRes = []*regexp.Regexp{
 	regexp.MustCompile(`Async job ([^\s(` + "`" + `]+)`),
 }
 
-func writeEvidenceCommandSection(b *strings.Builder, msgs []message.Message, since int64) {
-	results := commandResults(msgs, since)
+func EvidenceCommandSection(b *strings.Builder, msgs []message.Message, since int64) {
+	results := CommandResults(msgs, since)
 	if len(results) == 0 {
 		b.WriteString("no_test_or_build_command_seen: true\n")
 		return
@@ -637,14 +630,14 @@ func writeEvidenceCommandSection(b *strings.Builder, msgs []message.Message, sin
 	}
 }
 
-func formatCommandExit(res commandResult) string {
+func formatCommandExit(res CommandResult) string {
 	if !res.Known {
 		return "exit=unknown (still running?)"
 	}
 	return "exit " + strconv.Itoa(res.Exit)
 }
 
-func writeEvidenceTodoSection(b *strings.Builder, todos []session.Todo) {
+func EvidenceTodoSection(b *strings.Builder, todos []session.Todo) {
 	b.WriteString("open_todos:\n")
 	open := make([]session.Todo, 0, len(todos))
 	for _, todo := range todos {
@@ -706,13 +699,13 @@ func writeEvidenceFinalTextSection(b *strings.Builder, msgs []message.Message) {
 	text := finalAssistantText(msgs)
 	b.WriteString("final_text_checks:\n")
 	fmt.Fprintf(b, "  chars=%d\n", utf8.RuneCountInString(text))
-	flags := finalTextFlags(text)
+	flags := FinalTextFlags(text)
 	if len(flags) == 0 {
 		b.WriteString("  flags=none\n")
 	} else {
 		b.WriteString("  flags=[" + strings.Join(flags, ", ") + "]\n")
 	}
-	b.WriteString("  source=" + finalTextSource(msgs) + "\n")
+	b.WriteString("  source=" + FinalTextSource(msgs) + "\n")
 }
 
 // finalAssistantText is the text of the last completed assistant row, or ""
@@ -726,7 +719,7 @@ func finalAssistantText(msgs []message.Message) string {
 	return ""
 }
 
-// finalTextFlags is the pure, ML-free quality check of a final answer.
+// FinalTextFlags is the pure, ML-free quality check of a final answer.
 //
 // The predicates are NOT independent: a short fragment that also carries
 // mojibake is "garbage_chars", not two overlapping labels, so the reviewer
@@ -737,7 +730,7 @@ func finalAssistantText(msgs []message.Message) string {
 // reachable on its own: replacing any one of them with a bare `return nil`
 // breaks its table case, because the case then falls through to the next
 // (weaker) diagnosis.
-func finalTextFlags(text string) []string {
+func FinalTextFlags(text string) []string {
 	if strings.TrimSpace(text) == "" {
 		return []string{"empty"}
 	}
@@ -850,11 +843,11 @@ func possiblyTruncated(text string) bool {
 	return !slices.Contains(reviewEvidenceTerminalRunes, last)
 }
 
-// finalTextSource says which user row the final assistant turn was answering:
+// FinalTextSource says which user row the final assistant turn was answering:
 // a background-job notice (the r3 degeneracy, where a one-line reaction buried
 // the real report) or an ordinary answer turn. The reviewer's own prompt row
 // is never a source.
-func finalTextSource(msgs []message.Message) string {
+func FinalTextSource(msgs []message.Message) string {
 	lastAssistant := -1
 	for i, msg := range msgs {
 		if msg.Role == message.Assistant && msg.IsFinished() {
@@ -869,7 +862,7 @@ func finalTextSource(msgs []message.Message) string {
 		if msg.Role != message.User {
 			continue
 		}
-		if strings.Contains(msg.FullText(), reviewerPassMarker) {
+		if strings.Contains(msg.FullText(), ReviewerPassMarker) {
 			continue
 		}
 		if msg.BackgroundJobNotice {
