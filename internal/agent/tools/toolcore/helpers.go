@@ -33,12 +33,17 @@ const (
 	ModelNameContextKey ModelNameContextKeyType = "model_name"
 )
 
-func getContextValue[T any](ctx context.Context, key any, fallback T) T {
+// getContextValue is a generic helper that retrieves a typed value from context.
+// If the value is not found or has the wrong type, it returns the default value.
+func getContextValue[T any](ctx context.Context, key any, defaultValue T) T {
 	value := ctx.Value(key)
+	if value == nil {
+		return defaultValue
+	}
 	if typedValue, ok := value.(T); ok {
 		return typedValue
 	}
-	return fallback
+	return defaultValue
 }
 
 // GetSessionFromContext retrieves the session ID from the context.

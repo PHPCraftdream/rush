@@ -113,7 +113,8 @@ func SearchRegex(pattern string) (*regexp.Regexp, error) { return searchRegexCac
 // GlobRegex returns a compiled include regular expression from the bounded cache.
 func GlobRegex(pattern string) (*regexp.Regexp, error) { return globRegexCache.Get(pattern) }
 
-// ResetCache clears both bounded regex caches.
+// ResetCache clears compiled regex caches. In-flight compilations complete for
+// their current callers but are not inserted into a cache reset meanwhile.
 func ResetCache() {
 	searchRegexCache.reset()
 	globRegexCache.reset()
@@ -396,6 +397,11 @@ func SearchFiles(ctx context.Context, pattern, rootPath, include string, limit i
 		if errors.As(err, &outputErr) {
 			return nil, false, err
 		}
+		// If the operation was cancelled or the deadline expired — either the
+		// ripgrep error says so, or the context is already done for any other
+		// reason — do NOT fall back to the much heavier regex tree walk. The
+		// caller has given up, and a full walk would just burn CPU/IO for a
+		// result nobody wants.
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, false, err
 		}
@@ -403,6 +409,7 @@ func SearchFiles(ctx context.Context, pattern, rootPath, include string, limit i
 		if err != nil {
 			return nil, false, err
 		}
+		// Regex fallback path: sort + truncate as before.
 		sort.SliceStable(matches, func(i, j int) bool {
 			return matches[i].modTime.After(matches[j].modTime)
 		})
@@ -422,6 +429,7 @@ func exportGrepMatches(matches []grepMatch) []GrepMatch {
 	return out
 }
 
+// SearchFilesFS performs the bounded fallback search through an anchored FS.
 // Ripgrep cannot consume fs.FS, so rooted searches deliberately use this
 // equivalent bounded walker instead of reopening a path by name.
 func SearchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displayRoot, anchorPath string, include string, limit int) ([]GrepMatch, bool, string, error) {
