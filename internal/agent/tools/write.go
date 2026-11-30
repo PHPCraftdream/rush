@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
 
 	"charm.land/fantasy"
@@ -84,7 +86,7 @@ func NewMultiEditTool(
 
 			params.FilePath = filepathext.SmartJoin(workingDir, params.FilePath)
 
-			if err := CheckForbiddenWrite(params.FilePath); err != nil {
+			if err := toolcore.CheckForbiddenWrite(params.FilePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
 
@@ -185,7 +187,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	currentContent, failedEdits := applyEditsToContent(firstEdit.NewString, params.Edits[1:], 1)
 
 	// Get session and message IDs
-	sessionID := GetSessionFromContext(edit.ctx)
+	sessionID := toolcore.GetSessionFromContext(edit.ctx)
 	if sessionID == "" {
 		return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for creating a new file")
 	}
@@ -217,7 +219,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 		return fantasy.ToolResponse{}, err
 	}
 	if !p {
-		resp := NewPermissionDeniedResponse()
+		resp := toolcore.NewPermissionDeniedResponse()
 		resp = fantasy.WithResponseMetadata(resp, MultiEditResponseMetadata{
 			OldContent:   "",
 			NewContent:   currentContent,
@@ -230,7 +232,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	}
 
 	// Write the file
-	if err := CheckForbiddenWriteResolved(params.FilePath); err != nil {
+	if err := toolcore.CheckForbiddenWriteResolved(params.FilePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 	err = fsext.AtomicWriteFile(params.FilePath, []byte(currentContent), 0o644)
@@ -336,7 +338,7 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 		return fantasy.ToolResponse{}, err
 	}
 	if !p {
-		resp := NewPermissionDeniedResponse()
+		resp := toolcore.NewPermissionDeniedResponse()
 		resp = fantasy.WithResponseMetadata(resp, MultiEditResponseMetadata{
 			OldContent:   oldContent,
 			NewContent:   currentContent,
@@ -433,14 +435,14 @@ func NewWriteTool(
 				return fantasy.NewTextErrorResponse("file_path is required"), nil
 			}
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session_id is required")
 			}
 
 			filePath := filepathext.SmartJoin(workingDir, params.FilePath)
 
-			if err := CheckForbiddenWrite(filePath); err != nil {
+			if err := toolcore.CheckForbiddenWrite(filePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
 
@@ -513,7 +515,7 @@ func NewWriteTool(
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				resp := NewPermissionDeniedResponse()
+				resp := toolcore.NewPermissionDeniedResponse()
 				resp = fantasy.WithResponseMetadata(resp, WriteResponseMetadata{
 					Diff:      diff,
 					Additions: additions,
@@ -531,7 +533,7 @@ func NewWriteTool(
 					filePath, err)), nil
 			}
 
-			if err = CheckForbiddenWriteResolved(filePath); err != nil {
+			if err = toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
 			err = fsext.AtomicWriteFile(filePath, []byte(params.Content), 0o644)

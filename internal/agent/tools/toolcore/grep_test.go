@@ -2,7 +2,7 @@
 // implementations (regex fallback and ripgrep), covering ignore-file
 // handling and cross-implementation agreement.
 
-package tools
+package toolcore
 
 import (
 	"os"
@@ -52,7 +52,7 @@ func TestGrepWithIgnoreFiles(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if name == "rg" && getRg() == "" {
+			if name == "rg" && GetRg() == "" {
 				t.Skip("rg is not in $PATH")
 			}
 
@@ -115,7 +115,7 @@ func TestSearchImplementations(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if name == "rg" && getRg() == "" {
+			if name == "rg" && GetRg() == "" {
 				t.Skip("rg is not in $PATH")
 			}
 

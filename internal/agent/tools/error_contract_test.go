@@ -86,6 +86,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
@@ -461,9 +462,9 @@ func TestErrorContract_BadModelInputIsAResponseNotAnError(t *testing.T) {
 			tool: "grep",
 			desc: `malformed regex "("`,
 			run: func() (fantasy.ToolResponse, error) {
-				return run(NewGrepTool(workingDir, config.ToolGrep{}),
-					GrepToolName,
-					GrepParams{Pattern: "(", Path: workingDir})
+				return run(toolcore.NewGrepTool(workingDir, config.ToolGrep{}),
+					toolcore.GrepToolName,
+					toolcore.GrepParams{Pattern: "(", Path: workingDir})
 			},
 		},
 		{

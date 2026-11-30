@@ -7,12 +7,9 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"io/fs"
+	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,8 +20,11 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // whitelistDockerTools contains Docker MCP tools that don't require permission.
@@ -34,6 +34,79 @@ var whitelistDockerTools = []string{
 	"mcp_docker_mcp-remove",
 	"mcp_docker_mcp-config-set",
 	"mcp_docker_code-mode",
+}
+
+type (
+	ReadMCPResourceParams = toolcore.ReadMCPResourceParams
+
+	sessionIDContextKey = toolcore.SessionIDContextKeyType
+	messageIDContextKey = toolcore.MessageIDContextKeyType
+	supportsImagesKey   = toolcore.SupportsImagesContextKeyType
+	modelNameKey        = toolcore.ModelNameContextKeyType
+)
+
+const (
+	GrepToolName                     = toolcore.GrepToolName
+	ReadMCPResourceToolName          = toolcore.ReadMCPResourceToolName
+	ReadDelegationTranscriptToolName = toolcore.ReadDelegationTranscriptToolName
+
+	// SessionIDContextKey is the key for the session ID in context values.
+	SessionIDContextKey = toolcore.SessionIDContextKey
+	// MessageIDContextKey is the key for the message ID in context values.
+	MessageIDContextKey = toolcore.MessageIDContextKey
+	// SupportsImagesContextKey is the key for image support in context values.
+	SupportsImagesContextKey = toolcore.SupportsImagesContextKey
+	// ModelNameContextKey is the key for the model name in context values.
+	ModelNameContextKey = toolcore.ModelNameContextKey
+)
+
+// NewGrepTool preserves the tools package API while the implementation lives in toolcore.
+func NewGrepTool(workingDir string, cfg config.ToolGrep, permissionServices ...permission.Service) fantasy.AgentTool {
+	return toolcore.NewGrepTool(workingDir, cfg, permissionServices...)
+}
+
+// NewReadMCPResourceTool preserves the tools package API while the implementation lives in toolcore.
+func NewReadMCPResourceTool(cfg *config.ConfigStore, permissions permission.Service, owner *mcp.Owner, output ...*MCPOutputAccess) fantasy.AgentTool {
+	artifacts := make([]toolcore.MCPArtifactReader, len(output))
+	for i, access := range output {
+		artifacts[i] = access
+	}
+	return toolcore.NewReadMCPResourceTool(cfg, permissions, owner, artifacts...)
+}
+
+// NewReadDelegationTranscriptTool preserves the tools package API while the implementation lives in toolcore.
+func NewReadDelegationTranscriptTool(sessions session.Service, messages message.Service) fantasy.AgentTool {
+	return toolcore.NewReadDelegationTranscriptTool(sessions, messages)
+}
+
+// NewSSRFGuardedClient preserves the tools package API while the implementation lives in toolcore.
+func NewSSRFGuardedClient(timeout time.Duration, allowPrivate bool) *http.Client {
+	return toolcore.NewSSRFGuardedClient(timeout, allowPrivate)
+}
+
+// NewPermissionDeniedResponse preserves the tools package API while the implementation lives in toolcore.
+func NewPermissionDeniedResponse() fantasy.ToolResponse {
+	return toolcore.NewPermissionDeniedResponse()
+}
+
+// GetSessionFromContext retrieves the session ID from the context.
+func GetSessionFromContext(ctx context.Context) string {
+	return toolcore.GetSessionFromContext(ctx)
+}
+
+// GetMessageFromContext retrieves the message ID from the context.
+func GetMessageFromContext(ctx context.Context) string {
+	return toolcore.GetMessageFromContext(ctx)
+}
+
+// GetSupportsImagesFromContext retrieves whether the model supports images from the context.
+func GetSupportsImagesFromContext(ctx context.Context) bool {
+	return toolcore.GetSupportsImagesFromContext(ctx)
+}
+
+// GetModelNameFromContext retrieves the model name from the context.
+func GetModelNameFromContext(ctx context.Context) string {
+	return toolcore.GetModelNameFromContext(ctx)
 }
 
 // GetMCPTools gets all the currently available MCP tools owned by cfg.
@@ -165,7 +238,7 @@ func (m *Tool) Info() fantasy.ToolInfo {
 }
 
 func (m *Tool) Run(ctx context.Context, params fantasy.ToolCall) (fantasy.ToolResponse, error) {
-	sessionID := GetSessionFromContext(ctx)
+	sessionID := toolcore.GetSessionFromContext(ctx)
 	if sessionID == "" {
 		return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for creating a new file")
 	}
@@ -189,7 +262,7 @@ func (m *Tool) Run(ctx context.Context, params fantasy.ToolCall) (fantasy.ToolRe
 			return fantasy.ToolResponse{}, err
 		}
 		if !p {
-			return NewPermissionDeniedResponse(), nil
+			return toolcore.NewPermissionDeniedResponse(), nil
 		}
 	}
 
@@ -221,8 +294,8 @@ func (m *Tool) Run(ctx context.Context, params fantasy.ToolCall) (fantasy.ToolRe
 
 	switch result.Type {
 	case "image", "media":
-		if !GetSupportsImagesFromContext(ctx) {
-			modelName := GetModelNameFromContext(ctx)
+		if !toolcore.GetSupportsImagesFromContext(ctx) {
+			modelName := toolcore.GetModelNameFromContext(ctx)
 			return fantasy.NewTextErrorResponse(fmt.Sprintf("This model (%s) does not support image data.", modelName)), nil
 		}
 
@@ -337,7 +410,7 @@ func (a *MCPOutputAccess) admit(ctx context.Context, server, tool, callID string
 	if preview.bytes <= MaxOutputLength {
 		return preview.text(), nil
 	}
-	owner := GetSessionFromContext(ctx)
+	owner := toolcore.GetSessionFromContext(ctx)
 	if a == nil || a.Store == nil || !a.Allowed[tool] {
 		return "", errors.New("RETENTION FAILED after MCP tool ran: output was not admitted; do not automatically retry the original side effect")
 	}
@@ -347,6 +420,11 @@ func (a *MCPOutputAccess) admit(ctx context.Context, server, tool, callID string
 	}
 	uri := (&url.URL{Scheme: mcpOutputScheme, Host: ref}).String()
 	return preview.text() + fmt.Sprintf("\n\n[Full MCP output retained: %d bytes. If read_mcp_resource is granted, read mcp_name=%q uri=%q; follow next_uri for byte pages. Retention does not grant tool access.]", preview.bytes, server, uri), nil
+}
+
+// ReadMCPArtifact adapts the root MCP output accessor to the dependency-light toolcore interface.
+func (a *MCPOutputAccess) ReadMCPArtifact(ctx context.Context, server, uri, callID string) (fantasy.ToolResponse, bool) {
+	return a.readArtifact(ctx, server, uri, callID)
 }
 
 // readArtifact is a reserved LOCAL URI dispatch. It never forwards malformed,
@@ -379,7 +457,7 @@ func (a *MCPOutputAccess) readArtifact(ctx context.Context, server, rawURI, call
 			return fail("invalid local MCP output byte offset")
 		}
 	}
-	tool, sourceError, total, page, err := a.Store.ReadMCPOutput(ctx, GetSessionFromContext(ctx), u.Host, offset, MaxOutputLength)
+	tool, sourceError, total, page, err := a.Store.ReadMCPOutput(ctx, toolcore.GetSessionFromContext(ctx), u.Host, offset, MaxOutputLength)
 	if err != nil {
 		return fail("local MCP output is unavailable for this session")
 	}
@@ -392,23 +470,23 @@ func (a *MCPOutputAccess) readArtifact(ctx context.Context, server, rawURI, call
 	// Approval of the resource read is not approval of a different source tool.
 	sourceCtx := permission.WithHookApproval(ctx, "")
 	request := permission.CreatePermissionRequest{
-		SessionID: GetSessionFromContext(ctx), ToolCallID: callID,
+		SessionID: toolcore.GetSessionFromContext(ctx), ToolCallID: callID,
 		ToolName: tool, Action: "execute", Path: a.WorkingDir,
 		Description: "Read retained output of the admitted MCP source tool",
 		Params:      map[string]string{"retained_output": u.Host},
 	}
 	if gate, ok := a.Permissions.(permission.RestrictedRunDispatchAuthorizer); ok {
 		if restricted, allowed := gate.AuthorizeRestrictedDispatch(sourceCtx, request); restricted && !allowed {
-			return NewPermissionDeniedResponse(), true
+			return toolcore.NewPermissionDeniedResponse(), true
 		}
 	} else if gate, ok := a.Permissions.(permission.RestrictedRunToolAuthorizer); ok {
 		if restricted, allowed := gate.AuthorizeRestrictedTool(request); restricted && !allowed {
-			return NewPermissionDeniedResponse(), true
+			return toolcore.NewPermissionDeniedResponse(), true
 		}
 	}
 	allowed, err := a.Permissions.Request(sourceCtx, request)
 	if err != nil || !allowed {
-		return NewPermissionDeniedResponse(), true
+		return toolcore.NewPermissionDeniedResponse(), true
 	}
 	if len(page) > 0 && !utf8.RuneStart(page[0]) {
 		return fail("local MCP output offset is not a UTF-8 boundary")
@@ -432,164 +510,6 @@ func (a *MCPOutputAccess) readArtifact(ctx context.Context, server, rawURI, call
 		"output_ref": u.Host, "offset": offset, "next_offset": next,
 		"total_bytes": total, "eof": next == total, "next_uri": nextURI, "source_is_error": sourceError,
 	}), true
-}
-
-// ForbiddenWritesEnv is the env var orchestrators set to blacklist
-// specific paths from the write / edit / multiedit tools. Comma-separated
-// list of absolute or working-dir-relative paths. Designed to be set by
-// a parent process before exec'ing `rush run`, so a wrapper like
-// `rush run --json > /tmp/out.json` can guarantee the model can't
-// collide with its own stdout-redirect target — the failure mode where
-// the JSON envelope ended up on line 1 and write-tool content on lines
-// 2+ in the same file, observed in the shamir-db .tmp-audit-D.json case.
-const ForbiddenWritesEnv = "RUSH_FORBID_WRITES"
-
-// CheckForbiddenWrite returns an error if path is on the comma-separated
-// RUSH_FORBID_WRITES env-var blacklist. Comparison uses absolute, cleaned
-// paths; case-insensitive on Windows. Empty env var means no
-// restrictions.
-func CheckForbiddenWrite(path string) error {
-	return checkForbiddenWrite(path, normalizeForbiddenPath)
-}
-
-// CheckForbiddenWriteResolved checks the target and blacklist entries after
-// resolving their longest existing path prefix through symlinks. Call this
-// immediately before the filesystem mutation.
-func CheckForbiddenWriteResolved(path string) error {
-	raw := os.Getenv(ForbiddenWritesEnv)
-	if raw == "" {
-		return nil
-	}
-	target, err := normalizeResolvedForbiddenPath(path)
-	if err != nil {
-		return err
-	}
-	for _, entry := range strings.Split(raw, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		forbidden, err := normalizeResolvedForbiddenPath(entry)
-		if err != nil {
-			return fmt.Errorf("cannot resolve forbidden write path %q: %w", entry, err)
-		}
-		if forbidden == target {
-			return forbiddenWriteError(path)
-		}
-	}
-	return nil
-}
-
-func checkForbiddenWrite(path string, normalize func(string) string) error {
-	raw := os.Getenv(ForbiddenWritesEnv)
-	if raw == "" {
-		return nil
-	}
-	target := normalize(path)
-	for _, entry := range strings.Split(raw, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry != "" && normalize(entry) == target {
-			return forbiddenWriteError(path)
-		}
-	}
-	return nil
-}
-
-func forbiddenWriteError(path string) error {
-	return fmt.Errorf(
-		"write to %q forbidden by %s (this path is on the orchestrator's blacklist — typically a shell stdout-redirect target). Return the content as your tool output or in final_text, or write to a different path",
-		path, ForbiddenWritesEnv,
-	)
-}
-
-func normalizeResolvedForbiddenPath(p string) (string, error) {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	abs = filepath.Clean(abs)
-	prefix := abs
-	for {
-		resolved, resolveErr := filepath.EvalSymlinks(prefix)
-		if resolveErr == nil {
-			tail, relErr := filepath.Rel(prefix, abs)
-			if relErr != nil {
-				return "", relErr
-			}
-			return normalizeForbiddenPath(filepath.Join(resolved, tail)), nil
-		}
-		if !os.IsNotExist(resolveErr) {
-			return "", resolveErr
-		}
-		parent := filepath.Dir(prefix)
-		if parent == prefix {
-			return "", resolveErr
-		}
-		prefix = parent
-	}
-}
-
-func normalizeForbiddenPath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		abs = p
-	}
-	abs = filepath.Clean(abs)
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(abs)
-	}
-	return abs
-}
-
-type (
-	sessionIDContextKey string
-	messageIDContextKey string
-	supportsImagesKey   string
-	modelNameKey        string
-)
-
-const (
-	// SessionIDContextKey is the key for the session ID in the context.
-	SessionIDContextKey sessionIDContextKey = "session_id"
-	// MessageIDContextKey is the key for the message ID in the context.
-	MessageIDContextKey messageIDContextKey = "message_id"
-	// SupportsImagesContextKey is the key for the model's image support capability.
-	SupportsImagesContextKey supportsImagesKey = "supports_images"
-	// ModelNameContextKey is the key for the model name in the context.
-	ModelNameContextKey modelNameKey = "model_name"
-)
-
-// getContextValue is a generic helper that retrieves a typed value from context.
-// If the value is not found or has the wrong type, it returns the default value.
-func getContextValue[T any](ctx context.Context, key any, defaultValue T) T {
-	value := ctx.Value(key)
-	if value == nil {
-		return defaultValue
-	}
-	if typedValue, ok := value.(T); ok {
-		return typedValue
-	}
-	return defaultValue
-}
-
-// GetSessionFromContext retrieves the session ID from the context.
-func GetSessionFromContext(ctx context.Context) string {
-	return getContextValue(ctx, SessionIDContextKey, "")
-}
-
-// GetMessageFromContext retrieves the message ID from the context.
-func GetMessageFromContext(ctx context.Context) string {
-	return getContextValue(ctx, MessageIDContextKey, "")
-}
-
-// GetSupportsImagesFromContext retrieves whether the model supports images from the context.
-func GetSupportsImagesFromContext(ctx context.Context) bool {
-	return getContextValue(ctx, SupportsImagesContextKey, false)
-}
-
-// GetModelNameFromContext retrieves the model name from the context.
-func GetModelNameFromContext(ctx context.Context) string {
-	return getContextValue(ctx, ModelNameContextKey, "")
 }
 
 // Tool error contract: the three ways a tool can fail, and when to use
@@ -664,14 +584,6 @@ func GetModelNameFromContext(ctx context.Context) string {
 // It names every tool that still returns a level-3 error for model input,
 // so its failure output doubles as the outstanding work list.
 
-// NewPermissionDeniedResponse returns a tool response indicating the user
-// denied permission, with StopTurn set so the agent loop does not retry.
-func NewPermissionDeniedResponse() fantasy.ToolResponse {
-	resp := fantasy.NewTextErrorResponse("User denied permission")
-	resp.StopTurn = true
-	return resp
-}
-
 // ghAvailable indicates whether the `gh` CLI is available on PATH.
 var ghAvailable = func() bool {
 	if testing.Testing() {
@@ -696,65 +608,4 @@ func renderToolDescription(tmpl *template.Template) string {
 		panic("failed to execute tool description template: " + err.Error())
 	}
 	return out.String()
-}
-
-// renderTemplate renders a Go template with the given data.
-func renderTemplate(tmpl *template.Template, data any) string {
-	var out bytes.Buffer
-	if err := tmpl.Execute(&out, data); err != nil {
-		panic("failed to execute tool description template: " + err.Error())
-	}
-	return out.String()
-}
-
-// anchoredSuggestionMaxEntries caps how many directory entries are inspected
-// when offering "did you mean" suggestions for a missing file.
-const anchoredSuggestionMaxEntries = 2000
-
-type suggestionClockContextKey struct{}
-
-// boundedReadDirNames reads up to maxEntries entries from dir in batches,
-// checking ctx between batches. It returns nil if the directory cannot be
-// opened or is not readable as a directory. Entries are NOT sorted; callers
-// only scan them for fuzzy name matches.
-func boundedReadDirNames(ctx context.Context, fsys fs.FS, dir string, maxEntries int) []fs.DirEntry {
-	now := time.Now
-	if override, ok := ctx.Value(suggestionClockContextKey{}).(func() time.Time); ok {
-		now = override
-	}
-	return boundedReadDirNamesWithClock(ctx, fsys, dir, maxEntries, now)
-}
-
-func boundedReadDirNamesWithClock(ctx context.Context, fsys fs.FS, dir string, maxEntries int, now func() time.Time) []fs.DirEntry {
-	deadline := now().Add(100 * time.Millisecond)
-	f, err := fsys.Open(dir)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	rdf, ok := f.(fs.ReadDirFile)
-	if !ok {
-		return nil
-	}
-	var entries []fs.DirEntry
-	for len(entries) < maxEntries {
-		if ctx.Err() != nil || now().After(deadline) {
-			return entries
-		}
-		n := 256
-		if remaining := maxEntries - len(entries); remaining < n {
-			n = remaining
-		}
-		batch, err := rdf.ReadDir(n)
-		entries = append(entries, batch...)
-		if err != nil {
-			// io.EOF is the normal end of the directory; any other error is
-			// still best-effort for suggestions, so return what we have.
-			return entries
-		}
-		if len(batch) == 0 {
-			return entries
-		}
-	}
-	return entries
 }

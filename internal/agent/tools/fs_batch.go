@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
@@ -493,7 +495,7 @@ func renderFSItemResult(result FSItemResult) string {
 func logFSItemProblem(ctx context.Context, tool string, result FSItemResult) {
 	slog.Warn("Filesystem batch item "+result.Status,
 		"tool", tool,
-		"session_id", GetSessionFromContext(ctx),
+		"session_id", toolcore.GetSessionFromContext(ctx),
 		"path", result.Path,
 		"op", result.Op,
 		"error", result.Error,

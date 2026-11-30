@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"golang.org/x/net/html"
@@ -72,7 +74,7 @@ type gitReadDescriptionData struct {
 }
 
 func gitReadDescription() string {
-	return renderTemplate(gitReadDescriptionTpl, gitReadDescriptionData{
+	return toolcore.RenderTemplate(gitReadDescriptionTpl, gitReadDescriptionData{
 		TimeoutSeconds: int(gitReadTimeout.Seconds()),
 		MaxLogCommits:  gitLogHardCap,
 		MaxOutputLen:   MaxOutputLength,
@@ -566,7 +568,7 @@ type sourcegraphDescriptionData struct {
 }
 
 func sourcegraphDescription() string {
-	return renderTemplate(sourcegraphDescriptionTpl, sourcegraphDescriptionData{
+	return toolcore.RenderTemplate(sourcegraphDescriptionTpl, sourcegraphDescriptionData{
 		MaxResults: 20,
 	})
 }
@@ -577,7 +579,7 @@ func NewSourcegraphTool(client *http.Client) fantasy.AgentTool {
 		// tools — see ssrf_guard.go. The Sourcegraph endpoint itself is
 		// fixed, not model-controlled, so this is defense-in-depth rather
 		// than closing a direct exfiltration path.
-		client = NewSSRFGuardedClient(30*time.Second, false)
+		client = toolcore.NewSSRFGuardedClient(30*time.Second, false)
 	}
 	return fantasy.NewParallelAgentTool(
 		SourcegraphToolName,

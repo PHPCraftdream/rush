@@ -1,4 +1,4 @@
-// File-filtering tests for the grep tool: isTextFile's text-vs-binary
+// File-filtering tests for the grep tool: toolcore.IsTextFile's text-vs-binary
 // detection decides which files the search implementations may open.
 
 package tools
@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"github.com/stretchr/testify/require"
 )
@@ -197,8 +199,8 @@ func TestIsTextFile(t *testing.T) {
 			filePath := filepath.Join(tempDir, tt.filename)
 			require.NoError(t, os.WriteFile(filePath, tt.content, 0o644))
 
-			got := isTextFile(filePath)
-			require.Equal(t, tt.wantText, got, "isTextFile(%s) = %v, want %v", tt.filename, got, tt.wantText)
+			got := toolcore.IsTextFile(filePath)
+			require.Equal(t, tt.wantText, got, "toolcore.IsTextFile(%s) = %v, want %v", tt.filename, got, tt.wantText)
 		})
 	}
 }

@@ -1,7 +1,7 @@
 // Output-shaping tests for the grep tool: multiple matches per file, column
 // (charNum) reporting, and the bounded heap that keeps the newest K matches.
 
-package tools
+package toolcore
 
 import (
 	"container/heap"
@@ -36,7 +36,7 @@ func TestMultipleMatchesPerFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if name == "rg" && getRg() == "" {
+			if name == "rg" && GetRg() == "" {
 				t.Skip("rg is not in $PATH")
 			}
 
@@ -71,7 +71,7 @@ func TestColumnMatch(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if name == "rg" && getRg() == "" {
+			if name == "rg" && GetRg() == "" {
 				t.Skip("rg is not in $PATH")
 			}
 

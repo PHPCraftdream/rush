@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/lockwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
@@ -104,7 +105,7 @@ func bashDescription(attribution *config.Attribution, modelID string) string {
 		MaxOutputLength: MaxOutputLength,
 		Attribution:     *attribution,
 		ModelID:         modelID,
-		RgAvailable:     getRg() != "",
+		RgAvailable:     toolcore.GetRg() != "",
 	}); err != nil {
 		// this should never happen.
 		panic("failed to execute bash description template: " + err.Error())
@@ -174,9 +175,9 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				}
 			}
 
-			isSafeReadOnly := isSafeReadOnlyCommand(params.Command)
+			isSafeReadOnly := toolcore.IsSafeReadOnlyCommand(params.Command)
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for executing shell command")
 			}
@@ -192,12 +193,12 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 			if authorizer, ok := permissions.(permission.RestrictedRunContextAuthorizer); ok {
 				restricted, allowed := authorizer.AuthorizeRestrictedRunContext(ctx, permissionRequest)
 				if restricted && !allowed {
-					return NewPermissionDeniedResponse(), nil
+					return toolcore.NewPermissionDeniedResponse(), nil
 				}
 			} else if authorizer, ok := permissions.(permission.RestrictedRunAuthorizer); ok {
 				restricted, allowed := authorizer.AuthorizeRestrictedRun(permissionRequest)
 				if restricted && !allowed {
-					return NewPermissionDeniedResponse(), nil
+					return toolcore.NewPermissionDeniedResponse(), nil
 				}
 			}
 			if !isSafeReadOnly {
@@ -211,7 +212,7 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 					return fantasy.ToolResponse{}, err
 				}
 				if !p {
-					return NewPermissionDeniedResponse(), nil
+					return toolcore.NewPermissionDeniedResponse(), nil
 				}
 			}
 
