@@ -40,9 +40,9 @@ for required in "$guard" "$prodlist" "$testlist"; do
 	fi
 done
 
-tmp_base="${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/check_layers_selftest.$$"
-if ! mkdir -p "$tmp_base"; then
-	printf 'check_layers_selftest.sh: cannot create %s\n' "$tmp_base" >&2
+tmp_base="$(mktemp -d "${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/check_layers_selftest.XXXXXX")" || tmp_base=
+if [ -z "$tmp_base" ]; then
+	printf 'check_layers_selftest.sh: cannot create a scratch directory\n' >&2
 	exit 1
 fi
 cleanup() {
