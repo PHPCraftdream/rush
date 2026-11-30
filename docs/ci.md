@@ -20,7 +20,7 @@
 
 All of these run in pre-push (fast and full) and in the `checks` job; the layer guard additionally requires the Go toolchain, so its CI steps are gated on heavy authorization.
 
-- `check_dir_entries.sh`: at most 7 elements per code directory, tests excluded by default; ratchet `.githooks/dir_entries_allowlist.txt`.
+- `check_dir_entries.sh`: at most 10 source files AND at most 10 child code directories per code directory (relaxed from "7 elements" on 2026-11-30), tests excluded by default; ratchet `.githooks/dir_entries_allowlist.txt` records each directory's excess `max(0, files-10) + max(0, directories-10)`; the Sprint 0 metric is the sum of those excess values.
 - `check_dir_files.sh`: at most 21 hand-written code files per directory INCLUDING tests; generated files skipped by marker, testdata/node_modules/dist invisible; ratchet `.githooks/dir_files_allowlist.txt`.
 - `check_file_size.sh`: no hand-written file over 1000 lines; ratchet mirrored with `.golangci.yml`.
 - `check_file_size_900.sh`: blocking ratchet freezing the 901-1000 band — files over 900 lines must be in `.githooks/file_size_900_allowlist.txt` and may only shrink.
