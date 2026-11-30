@@ -347,7 +347,7 @@ fi
 out="$(bash "$guard" 2>&1)"
 status=$?
 expect_status "case 12: unmocked guard run on the real repository exits 0" 0 "$status"
-expect_output_contains "case 12: summary reports the seeded allowlist size" "$out" "4 allowlisted over the limits"
+expect_output_contains "case 12: summary reports the seeded allowlist size" "$out" "3 allowlisted over the limits"
 
 if [ "$failures" -gt 0 ]; then
 	printf 'check_dir_entries_selftest: %d failure(s)\n' "$failures"
