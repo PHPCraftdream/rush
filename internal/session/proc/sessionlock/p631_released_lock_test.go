@@ -25,6 +25,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTryHoldExistingSessionLockSharedReadOnly(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	probe, err := TryHoldExistingSessionLockShared(dataDir, "s-absent-read-only")
+	require.NoError(t, err)
+	require.Nil(t, probe, "absent lock should prove no holder without creating a file")
+	_, err = os.Stat(filepath.Join(dataDir, "locks"))
+	require.ErrorIs(t, err, os.ErrNotExist, "probe must not create a locks directory")
+
+	lock, err := TryAcquireSessionLock(dataDir, "s-existing-read-only")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, lock.Release()) }()
+	probe, err = TryHoldExistingSessionLockShared(dataDir, "s-existing-read-only")
+	require.Error(t, err)
+	var busy *SessionLockBusyError
+	require.ErrorAs(t, err, &busy)
+	require.Nil(t, probe)
+
+	require.NoError(t, lock.Release())
+	probe, err = TryHoldExistingSessionLockShared(dataDir, "s-existing-read-only")
+	require.NoError(t, err)
+	require.NotNil(t, probe)
+	require.NoError(t, probe.Release())
+}
+
 // TestTryHoldSessionLockShared_ExclusiveHeldReportsBusy is the core
 // primitive proof: with a REAL exclusive lock held on the session's lock
 // file (acquired exactly as production acquires it,

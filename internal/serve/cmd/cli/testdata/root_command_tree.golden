@@ -427,7 +427,7 @@ sessions delete|delete <id>
 sessions diff|--json||bool|false
 sessions diff|--stat||bool|false
 sessions diff|diff <session-id>
-sessions expire|--age||string|30d
+sessions expire|--age||string|
 sessions expire|--dry-run||bool|false
 sessions expire|--yes||bool|false
 sessions expire|expire

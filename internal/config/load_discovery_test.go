@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
@@ -21,7 +22,7 @@ func TestAutoPurgeMaxAgeValidation(t *testing.T) {
 	for _, tc := range []struct {
 		value string
 		valid bool
-	}{{"30d", true}, {"1d", true}, {"24h", true}, {"23h", false}, {"nonsense", false}, {"0d", false}} {
+	}{{"", true}, {"30d", true}, {"1d", true}, {"24h", true}, {"23h", false}, {"nonsense", false}, {"0d", false}, {"   ", false}} {
 		err := validateAutoPurgeOptions(&Options{AutoPurgeMaxAge: tc.value})
 		if tc.valid && err != nil {
 			t.Errorf("%q: %v", tc.value, err)
@@ -29,6 +30,73 @@ func TestAutoPurgeMaxAgeValidation(t *testing.T) {
 		if !tc.valid && err == nil {
 			t.Errorf("%q unexpectedly accepted", tc.value)
 		}
+	}
+}
+
+func TestAutoPurgeDurationParserSharedSemantics(t *testing.T) {
+	for _, test := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"30s", 30 * time.Second},
+		{"30sec", 30 * time.Second},
+		{"15min", 15 * time.Minute},
+		{"3h", 3 * time.Hour},
+		{"3d", 3 * 24 * time.Hour},
+		{"2w", 14 * 24 * time.Hour},
+		{"1m", 30 * 24 * time.Hour},
+		{"1mo", 30 * 24 * time.Hour},
+		{"1mon", 30 * 24 * time.Hour},
+		{"1y", 365 * 24 * time.Hour},
+		{"0.5h", 30 * time.Minute},
+		{"1h30m", 90 * time.Minute},
+		{" 24H ", 24 * time.Hour},
+	} {
+		got, err := ParseAutoPurgeDuration(test.value)
+		require.NoError(t, err, test.value)
+		require.Equal(t, test.want, got, test.value)
+	}
+}
+
+func TestLoadRejectsWhitespaceOnlyProjectAutoPurgeMaxAge(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	project := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	path := filepath.Join(project, "rush.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"options":{"auto_purge_max_age":"   "}}`), 0o600))
+	_, err := Load(project, dataDir, false, WithDiscoveryProviders())
+	require.ErrorContains(t, err, "auto_purge_max_age")
+}
+
+func TestLoadRejectsWhitespaceOnlyWorkspaceAutoPurgeMaxAge(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	workingDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	workspacePath := filepath.Join(dataDir, "rush.json")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	require.NoError(t, os.WriteFile(workspacePath, []byte(`{"options":{"auto_purge_max_age":"   "}}`), 0o600))
+	_, err := Load(workingDir, dataDir, false, WithDiscoveryProviders())
+	require.ErrorContains(t, err, "auto_purge_max_age")
+}
+
+func TestLoadProjectAutoPurgeMaxAgeFromJSONAndKTAV(t *testing.T) {
+	for _, format := range []string{"json", "ktav"} {
+		t.Run(format, func(t *testing.T) {
+			isolateAllGlobalConfigPaths(t)
+			project := t.TempDir()
+			dataDir := filepath.Join(t.TempDir(), "data")
+			body := `{"options":{"auto_purge_max_age":"45d"}}`
+			path := filepath.Join(project, "rush.json")
+			contents := []byte(body)
+			if format == "ktav" {
+				path = filepath.Join(project, "rush.ktav")
+				contents = testKtavBytes(t, body)
+			}
+			require.NoError(t, os.WriteFile(path, contents, 0o600))
+			store, err := Load(project, dataDir, false, WithDiscoveryProviders())
+			require.NoError(t, err)
+			require.Equal(t, "45d", store.Config().Options.AutoPurgeMaxAge)
+		})
 	}
 }
 

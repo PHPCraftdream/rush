@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -225,6 +226,9 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			dataDir := cfg.Options.DataDirectory
 			*cfg = *merged
 			setDefaults(cfg, workingDir, dataDir)
+			if err := validateAutoPurgeOptions(cfg.Options); err != nil {
+				return nil, err
+			}
 			loadedPaths = append(loadedPaths, docread.NormalizeReloadPath(workspacePath))
 		}
 	}
@@ -448,6 +452,9 @@ func validateAutoPurgeOptions(options *Options) error {
 	}
 	value := strings.TrimSpace(options.AutoPurgeMaxAge)
 	if value == "" {
+		if options.AutoPurgeMaxAge != "" {
+			return fmt.Errorf("options.auto_purge_max_age: value must not be whitespace-only")
+		}
 		return nil
 	}
 	age, err := parseAutoPurgeDuration(value)
@@ -462,14 +469,54 @@ func ParseAutoPurgeDuration(value string) (time.Duration, error) {
 }
 
 func parseAutoPurgeDuration(value string) (time.Duration, error) {
-	if strings.HasSuffix(value, "d") {
-		days, err := strconv.ParseFloat(strings.TrimSuffix(value, "d"), 64)
-		if err != nil || days <= 0 {
-			return 0, fmt.Errorf("invalid day duration")
-		}
-		return time.Duration(days * float64(24*time.Hour)), nil
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, fmt.Errorf("empty duration")
 	}
-	return time.ParseDuration(value)
+	lower := strings.ToLower(value)
+	index := 0
+	for index < len(lower) && (lower[index] >= '0' && lower[index] <= '9' || lower[index] == '.') {
+		index++
+	}
+	if index > 0 {
+		number, err := strconv.ParseFloat(lower[:index], 64)
+		if err != nil || number <= 0 || math.IsInf(number, 0) || math.IsNaN(number) {
+			return 0, fmt.Errorf("invalid positive duration %q", value)
+		}
+		var unit time.Duration
+		switch lower[index:] {
+		case "s", "sec":
+			unit = time.Second
+		case "min":
+			unit = time.Minute
+		case "h":
+			unit = time.Hour
+		case "d":
+			unit = 24 * time.Hour
+		case "w":
+			unit = 7 * 24 * time.Hour
+		case "m", "mo", "mon":
+			unit = 30 * 24 * time.Hour
+		case "y":
+			unit = 365 * 24 * time.Hour
+		default:
+			unit = 0
+		}
+		if unit > 0 {
+			nanos := number * float64(unit)
+			if nanos < 1 || nanos > float64(math.MaxInt64) {
+				return 0, fmt.Errorf("duration out of range %q", value)
+			}
+			return time.Duration(nanos), nil
+		}
+	}
+	// Preserve compound and sub-second time.ParseDuration forms, while
+	// keeping the established session-age meanings for d/w/month/year.
+	duration, err := time.ParseDuration(lower)
+	if err != nil || duration <= 0 {
+		return 0, fmt.Errorf("invalid positive duration %q", value)
+	}
+	return duration, nil
 }
 
 // Default-value application: setDefaults fills in every option, path, and

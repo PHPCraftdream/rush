@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -12,6 +13,33 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
 )
+
+func TestDeleteTreeGuardRollbackBeforeDelete(t *testing.T) {
+	dbConn, q := newTestDB(t)
+	svc := NewService(q, dbConn)
+	ctx := context.Background()
+	_, err := dbConn.ExecContext(ctx, "INSERT INTO sessions(id,title,updated_at,created_at) VALUES('guard-root','root',1,1)")
+	require.NoError(t, err)
+	guarded, ok := svc.(interface {
+		DeleteTreeGuarded(context.Context, []string, func(context.Context, *sql.Tx) error) error
+	})
+	require.True(t, ok)
+	called := false
+	sentinel := errors.New("reject guarded deletion")
+	err = guarded.DeleteTreeGuarded(ctx, []string{"guard-root"}, func(_ context.Context, tx *sql.Tx) error {
+		called = true
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='guard-root'").Scan(&count); err != nil {
+			return err
+		}
+		return sentinel
+	})
+	require.ErrorIs(t, err, sentinel)
+	require.True(t, called)
+	var count int
+	require.NoError(t, dbConn.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='guard-root'").Scan(&count))
+	require.Equal(t, 1, count)
+}
 
 func TestDeleteTreeRollbackOnFailure(t *testing.T) {
 	dbConn, q := newTestDB(t)
@@ -25,12 +53,11 @@ func TestDeleteTreeRollbackOnFailure(t *testing.T) {
 		DeleteTree(context.Context, []string) error
 	})
 	require.True(t, ok)
-	if err := treeDeleter.DeleteTree(ctx, []string{"tree-root", "tree-child"}); err == nil {
-		t.Fatal("expected injected failure")
-	}
+	deleteErr := treeDeleter.DeleteTree(ctx, []string{"tree-root", "tree-child"})
 	var count int
 	require.NoError(t, dbConn.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id IN ('tree-root','tree-child')").Scan(&count))
 	require.Equal(t, 2, count)
+	require.Error(t, deleteErr, "injected child-delete failure must roll back the complete tree")
 }
 
 func newTestDB(t *testing.T) (*sql.DB, *db.Queries) {
@@ -115,6 +142,12 @@ func newTestDB(t *testing.T) (*sql.DB, *db.Queries) {
 			path TEXT NOT NULL,
 			enabled INTEGER NOT NULL DEFAULT 1,
 			created_at INTEGER NOT NULL
+		);
+
+		CREATE TABLE queue_tasks (
+			id TEXT PRIMARY KEY,
+			session_id TEXT,
+			status TEXT NOT NULL
 		);
 
 		CREATE TABLE messages (

@@ -252,8 +252,8 @@ func (Attribution) JSONSchemaExtend(schema *jsonschema.Schema) {
 }
 
 type Options struct {
-	AutoPurgeEnabled bool   `json:"auto_purge_enabled,omitempty" jsonschema:"description=Automatically delete finished session trees older than auto_purge_max_age during CLI run startup. Off by default.,default=false"`
-	AutoPurgeMaxAge  string `json:"auto_purge_max_age,omitempty" jsonschema:"description=Minimum inactivity age before automatic session-tree deletion. Must be at least 1d.,default=30d,example=45d"`
+	AutoPurgeEnabled bool   `json:"auto_purge_enabled,omitempty" jsonschema:"description=Reserved; automatic session-tree cleanup is not currently triggered. Off by default.,default=false"`
+	AutoPurgeMaxAge  string `json:"auto_purge_max_age,omitempty" jsonschema:"Reserved for future automatic cleanup; minimum 1d.,default=30d,example=45d"`
 	// ReviewerSessionMode isolates automatic reviews in a child session by default; "legacy" restores in-session review.
 	ReviewerSessionMode string `json:"reviewer_session_mode,omitempty" jsonschema:"description=Automatic reviewer session isolation mode,enum=fresh,enum=legacy,default=fresh"`
 

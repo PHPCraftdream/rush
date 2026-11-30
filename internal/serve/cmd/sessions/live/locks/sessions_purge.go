@@ -2,28 +2,26 @@ package sesslocks
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
-	"unicode"
 
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
-	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
+	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/spf13/cobra"
+	_ "modernc.org/sqlite"
 )
 
-// Ownership note: sessions purge is implemented with other lock-family
-// commands; setup and maintenance helpers are qualified through cmdkit and
-// sesskit, and output uses cliout.
 func reclaimOwnHostID(a *app.App) string {
 	if a == nil || a.BatchHostStore() == nil {
 		return ""
@@ -31,103 +29,450 @@ func reclaimOwnHostID(a *app.App) string {
 	return a.BatchHostStore().HostID()
 }
 
-func NewSessionsExpireCmd() *cobra.Command { return newExpireSessionsCmd() }
-
-// AutoExpireFromRun applies a bounded expiry sweep from normal CLI run startup.
-// A durable stamp caps attempts to once per 24 hours per data directory.
-func AutoExpireFromRun(ctx context.Context, a *app.App, caller string, age time.Duration, now time.Time) error {
-	return autoExpireFromRun(ctx, a, caller, age, now)
-}
-
-func autoExpireFromRun(ctx context.Context, a *app.App, caller string, age time.Duration, now time.Time) error {
-	if a == nil || age < 24*time.Hour {
-		return nil
-	}
-	stamp := filepath.Join(a.Config().Options.DataDirectory, ".autopurge-stamp")
-	guard, err := sessionlock.TryAcquireSessionLock(a.Config().Options.DataDirectory, "autopurge-maintenance")
+func expireTreeMembers(ctx context.Context, tx *sql.Tx, root string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT id, COALESCE(parent_session_id,'') FROM sessions")
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	defer guard.Release()
-	if b, err := os.ReadFile(stamp); err == nil {
-		if unix, parseErr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); parseErr == nil && now.Sub(time.Unix(unix, 0)) < 24*time.Hour {
-			return nil
+	defer rows.Close()
+	parents := make(map[string]string)
+	for rows.Next() {
+		var id, parent string
+		if err := rows.Scan(&id, &parent); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		parents[id] = parent
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	links := make(map[string][]string)
+	for id, parent := range parents {
+		if parent != "" {
+			links[parent] = append(links[parent], id)
 		}
 	}
-	tmp := stamp + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(now.Unix(), 10)), 0o600); err != nil {
-		return err
+	rows, err = tx.QueryContext(ctx, "SELECT owner_session_id, child_session_id FROM batch_nodes WHERE child_session_id IS NOT NULL AND child_session_id != ''")
+	if err != nil {
+		return nil, err
 	}
-	if err := os.Rename(tmp, stamp); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	defer rows.Close()
+	for rows.Next() {
+		var owner, child string
+		if err := rows.Scan(&owner, &child); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if _, ok := parents[owner]; ok {
+			if _, ok := parents[child]; ok {
+				links[owner] = append(links[owner], child)
+			}
+		}
 	}
-	return expireApp(ctx, a, age, now, caller, 5, false, true)
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	stack := []string{root}
+	members := make([]string, 0)
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if _, ok := parents[id]; !ok {
+			return nil, fmt.Errorf("session tree root/member missing: %q", id)
+		}
+		members = append(members, id)
+		stack = append(stack, links[id]...)
+	}
+	return members, nil
 }
+
+func sameSessionIDs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]bool, len(a))
+	for _, id := range a {
+		if seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	for _, id := range b {
+		if !seen[id] {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	expireGuardTestHook         func(context.Context, *sql.Tx) error
+	expireBeforeProbeTestHook   func() error
+	expireReadOnlyProbeTestHook func(dataDir, sessionID string) error
+)
+
+const (
+	expireDeleteBudget = 2 * time.Minute  // Generous bound for guarded deletion and reclaim.
+	expireSweepBudget  = 10 * time.Minute // Bounds discovery, lock probes, deletion, and reclaim.
+)
+
+func NewSessionsExpireCmd() *cobra.Command { return newExpireSessionsCmd() }
 
 func newExpireSessionsCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "expire", Short: "Delete old inactive session trees", Args: cobra.NoArgs}
 	cmd.Flags().Bool("dry-run", false, "Show eligible trees without deleting")
-	cmd.Flags().String("age", "30d", "Minimum inactive age (at least 1d)")
+	cmd.Flags().String("age", "", "Minimum inactive age (at least 1d; defaults to configured auto_purge_max_age)")
 	cmd.Flags().Bool("yes", false, "Confirm deletion")
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		ageText, _ := cmd.Flags().GetString("age")
-		age, err := parseAge(ageText)
-		if err != nil || age < 24*time.Hour {
-			return fmt.Errorf("--age must be at least 1d: %q", ageText)
+		var age time.Duration
+		if cmd.Flags().Changed("age") {
+			var err error
+			age, err = config.ParseAutoPurgeDuration(ageText)
+			if err != nil || age < 24*time.Hour {
+				return fmt.Errorf("--age must be at least 1d: %q", ageText)
+			}
 		}
 		dryRun, _ := cmd.Flags().GetBool("dry-run")
 		yes, _ := cmd.Flags().GetBool("yes")
 		if !dryRun && !yes {
 			return fmt.Errorf("refusing to expire session trees without --yes")
 		}
-		return expireSessions(cmd, age, dryRun, yes, cmdkit.SetupApp)
+		if !dryRun {
+			return expireSessions(cmd, age, false, yes, cmdkit.SetupAppLite)
+		}
+		return expireDryRunReadOnly(cmd, age)
 	}
 	return cmd
 }
 
-func expireSessions(cmd *cobra.Command, age time.Duration, dryRun, yes bool, setup func(*cobra.Command) (*app.App, error)) error {
-	return expireSessionsAt(cmd, age, dryRun, yes, time.Now, setup)
-}
-
-func expireSessionsAt(cmd *cobra.Command, age time.Duration, dryRun, yes bool, clock func() time.Time, setup func(*cobra.Command) (*app.App, error)) error {
-	a, err := setup(cmd)
+func expireDryRunReadOnly(cmd *cobra.Command, age time.Duration) error {
+	ctx, cancel := context.WithTimeout(cmd.Context(), expireSweepBudget)
+	defer cancel()
+	cwd, err := cmdkit.ResolveCwd(cmd)
 	if err != nil {
 		return err
 	}
-	defer a.Shutdown()
-	return expireApp(cmd.Context(), a, age, clock(), "", 0, dryRun, yes)
-}
-
-func expireApp(ctx context.Context, a *app.App, age time.Duration, now time.Time, caller string, maxTrees int, dryRun, yes bool) error {
-	started := time.Now()
-	all, err := a.Sessions.ListAll(ctx)
+	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
+	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
 	if err != nil {
+		return fmt.Errorf("failed to resolve data directory: %w", err)
+	}
+	if age == 0 {
+		store, err := config.Load(cwd, dataDir, false, config.WithDiscoveryProviders())
+		if err != nil {
+			return fmt.Errorf("load expiry config: %w", err)
+		}
+		ageText := strings.TrimSpace(store.Config().Options.AutoPurgeMaxAge)
+		if ageText == "" {
+			ageText = "30d"
+		}
+		age, err = config.ParseAutoPurgeDuration(ageText)
+		if err != nil || age < 24*time.Hour {
+			return fmt.Errorf("configured auto_purge_max_age must be at least 1d: %q", ageText)
+		}
+	}
+	dbPath := storepath.ActivePath(dataDir)
+	dsn := "file:" + (&url.URL{Path: filepath.ToSlash(dbPath)}).EscapedPath() + "?mode=ro"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("open session store read-only: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
 		return err
 	}
-	children := make(map[string][]string)
-	ids := make(map[string]session.Session, len(all))
-	for _, s := range all {
-		if s.ParentSessionID != "" {
-			children[s.ParentSessionID] = append(children[s.ParentSessionID], s.ID)
+	if err := db.PingContext(ctx); err != nil {
+		return fmt.Errorf("read session store: %w", err)
+	}
+	return evaluateExpireDryRun(ctx, db, dataDir, age, time.Now())
+}
+
+type expireQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+type expireCandidate struct {
+	Root    string
+	Members []string
+	Newest  int64
+	Size    int64
+}
+
+type sessionRefClass struct {
+	class  string
+	active string
+}
+
+var sessionRefClasses = map[string]sessionRefClass{
+	"mcp_outputs": {"HISTORY", ""}, "mcp_output_chunks": {"HISTORY", ""},
+	"session_role_contracts": {"HISTORY", ""}, "session_root_role_contracts": {"HISTORY", ""},
+	"session_agent_finalization_continuations": {"WORK", "consumed=0"},
+	"session_agent_finalization_tickets":       {"WORK", "released=0"},
+	"session_agent_finalizations":              {"WORK", "phase IN ('executing','waiting_work','composing')"},
+	"session_agent_model_role":                 {"HISTORY", ""}, "session_agent_depth": {"HISTORY", ""},
+	"batch_timeout_checkins": {"HISTORY", ""}, "batch_runner_checkpoints": {"HISTORY", ""},
+	"pending_injects": {"WORK", "1=1"}, "session_permissions": {"HISTORY", ""},
+	"messages": {"HISTORY", ""}, "sessions": {"HISTORY", ""},
+	"files": {"HISTORY", ""}, "read_files": {"HISTORY", ""},
+	"orphan_call_outbox":     {"WORK", "status IN ('pending','processing')"},
+	"session_run_queue":      {"WORK", "status IN ('pending','leased')"},
+	"queue_tasks":            {"WORK", "status IN ('pending','running')"},
+	"batch_control_requests": {"WORK", "status='pending'"},
+	"wake_schedules":         {"WORK", "state='active'"},
+	"session_notices":        {"WORK", "delivery='pending' OR (wake=1 AND reacted=0 AND delivery!='void') OR reacted_failed=1"},
+	"batch_nodes":            {"WORK", "state IN ('pending','starting','running','cancelling') OR notice_pending>0 OR notice_active>0 OR (notice_selected=1 AND delivery='pending') OR (notice_selected=1 AND wake=1 AND reacted=0 AND delivery!='void') OR reacted_failed=1 OR control_state='pending' OR control_pending=1"},
+	"session_drivers":        {"WORK", "1=1"},
+}
+
+var sessionReferenceColumns = map[string]bool{"session_id": true, "owner_session_id": true, "child_session_id": true, "parent_session_id": true, "owner": true}
+
+func classifySessionRefTable(table string) (sessionRefClass, error) {
+	class, ok := sessionRefClasses[table]
+	if !ok {
+		return sessionRefClass{}, fmt.Errorf("session-reference table %q has no expiry classification", table)
+	}
+	return class, nil
+}
+
+func DiscoverSessionReferenceTables(ctx context.Context, db *sql.DB) (map[string][]string, error) {
+	return discoverSessionReferenceTables(ctx, db)
+}
+
+func discoverSessionReferenceTables(ctx context.Context, q expireQuerier) (map[string][]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	discovered := make(map[string][]string)
+	for _, table := range tables {
+		refs, err := discoverTableSessionReferences(ctx, q, table)
+		if err != nil {
+			return nil, err
+		}
+		if len(refs) > 0 {
+			discovered[table] = refs
 		}
 	}
-	for _, s := range all {
-		ids[s.ID] = s
+	return discovered, nil
+}
+
+func discoverTableSessionReferences(ctx context.Context, q expireQuerier, table string) ([]string, error) {
+	columns, err := q.QueryContext(ctx, `PRAGMA table_info(`+quoteSQLiteIdentifier(table)+`)`)
+	if err != nil {
+		return nil, err
 	}
-	visited := make(map[string]bool)
-	removed := 0
-	for _, root := range all {
-		if maxTrees > 0 && time.Since(started) > 5*time.Second {
-			break
+	defer columns.Close()
+	var refs []string
+	for columns.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var def any
+		if err := columns.Scan(&cid, &name, &typ, &notnull, &def, &pk); err != nil {
+			_ = columns.Close()
+			return nil, err
 		}
-		if visited[root.ID] || root.ParentSessionID != "" {
+		if sessionReferenceColumns[name] {
+			refs = append(refs, name)
+		}
+	}
+	if err := columns.Err(); err != nil {
+		_ = columns.Close()
+		return nil, err
+	}
+	if err := columns.Close(); err != nil {
+		return nil, err
+	}
+
+	foreignKeys, err := q.QueryContext(ctx, `PRAGMA foreign_key_list(`+quoteSQLiteIdentifier(table)+`)`)
+	if err != nil {
+		return nil, err
+	}
+	defer foreignKeys.Close()
+	for foreignKeys.Next() {
+		var id, seq int
+		var refTable, from, to, onUpdate, onDelete, match string
+		if err := foreignKeys.Scan(&id, &seq, &refTable, &from, &to, &onUpdate, &onDelete, &match); err != nil {
+			_ = foreignKeys.Close()
+			return nil, err
+		}
+		if strings.EqualFold(refTable, "sessions") || sessionReferenceColumns[from] {
+			found := false
+			for _, ref := range refs {
+				if ref == from {
+					found = true
+					break
+				}
+			}
+			if !found {
+				refs = append(refs, from)
+			}
+		}
+	}
+	if err := foreignKeys.Err(); err != nil {
+		_ = foreignKeys.Close()
+		return nil, err
+	}
+	if err := foreignKeys.Close(); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
+func validateSessionReferenceClassifications(ctx context.Context, q expireQuerier) (map[string][]string, error) {
+	references, err := discoverSessionReferenceTables(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	for table := range references {
+		if _, err := classifySessionRefTable(table); err != nil {
+			return nil, err
+		}
+	}
+	return references, nil
+}
+
+func countSessionWorkReferences(ctx context.Context, q expireQuerier, id string) (int64, error) {
+	references, err := validateSessionReferenceClassifications(ctx, q)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for table, refs := range references {
+		classification, err := classifySessionRefTable(table)
+		if err != nil {
+			return 0, err
+		}
+		if classification.class != "WORK" {
 			continue
 		}
-		tree := []string{}
-		stack := []string{root.ID}
-		fresh := false
-		newest := int64(0)
+		parts := make([]string, 0, len(refs))
+		for _, column := range refs {
+			parts = append(parts, quoteSQLiteIdentifier(column)+"=?")
+		}
+		query := `SELECT COUNT(*) FROM ` + quoteSQLiteIdentifier(table) + ` WHERE (` + strings.Join(parts, " OR ") + `) AND (` + classification.active + `)`
+		args := make([]any, len(refs))
+		for i := range args {
+			args[i] = id
+		}
+		var count int64
+		if err := q.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
+			return 0, fmt.Errorf("classify session work %s: %w", table, err)
+		}
+		total += count
+	}
+	return total, nil
+}
+
+func quoteSQLiteIdentifier(value string) string {
+	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
+}
+
+func discoverExpireCandidates(ctx context.Context, q expireQuerier, dataDir string, age time.Duration, now time.Time) ([]expireCandidate, error) {
+	if _, err := validateSessionReferenceClassifications(ctx, q); err != nil {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, "SELECT id, COALESCE(parent_session_id,''), updated_at FROM sessions")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	all := map[string]struct {
+		parent  string
+		updated int64
+	}{}
+	for rows.Next() {
+		var id string
+		var v struct {
+			parent  string
+			updated int64
+		}
+		if err := rows.Scan(&id, &v.parent, &v.updated); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		all[id] = v
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	children, batchChild := map[string][]string{}, map[string]bool{}
+	for id, v := range all {
+		if v.parent != "" {
+			children[v.parent] = append(children[v.parent], id)
+		}
+	}
+	br, err := q.QueryContext(ctx, "SELECT owner_session_id,child_session_id FROM batch_nodes WHERE child_session_id IS NOT NULL AND child_session_id!=''")
+	if err != nil {
+		return nil, err
+	}
+	defer br.Close()
+	for br.Next() {
+		var owner, child string
+		if err := br.Scan(&owner, &child); err != nil {
+			br.Close()
+			return nil, err
+		}
+		if _, ok := all[owner]; ok {
+			if _, ok := all[child]; ok {
+				children[owner] = append(children[owner], child)
+				batchChild[child] = true
+			}
+		}
+	}
+	if err := br.Err(); err != nil {
+		br.Close()
+		return nil, err
+	}
+	if err := br.Close(); err != nil {
+		return nil, err
+	}
+	visited := map[string]bool{}
+	var candidates []expireCandidate
+	for root, rootRow := range all {
+		if visited[root] || rootRow.parent != "" || batchChild[root] {
+			continue
+		}
+		c := expireCandidate{Root: root}
+		stack := []string{root}
 		for len(stack) > 0 {
 			id := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
@@ -135,97 +480,167 @@ func expireApp(ctx context.Context, a *app.App, age time.Duration, now time.Time
 				continue
 			}
 			visited[id] = true
-			s, ok := ids[id]
+			v, ok := all[id]
 			if !ok {
 				continue
 			}
-			tree = append(tree, id)
-			if s.UpdatedAt > newest {
-				newest = s.UpdatedAt
+			c.Members = append(c.Members, id)
+			if v.updated > c.Newest {
+				c.Newest = v.updated
 			}
-			for _, child := range children[id] {
-				stack = append(stack, child)
-			}
+			stack = append(stack, children[id]...)
 		}
-		for _, id := range tree {
-			if maxTrees > 0 && time.Since(started) > 5*time.Second {
+		fresh := false
+		for _, id := range c.Members {
+			probe, probeErr := tryExpirePreviewLockProbe(dataDir, id)
+			if probeErr != nil {
+				fmt.Fprintf(os.Stderr, "keep tree %s: session lock probe unavailable for %s: %v\n", cliout.Short(session.HashID(root)), cliout.Short(session.HashID(id)), probeErr)
 				fresh = true
-				break
+				continue
 			}
-			var messageAt, batchAt int64
-			if err := a.DB().QueryRowContext(ctx, "SELECT COALESCE(MAX(updated_at),0) FROM messages WHERE session_id=?", id).Scan(&messageAt); err != nil {
-				return err
+			if probe == nil {
+				continue
 			}
-			if err := a.DB().QueryRowContext(ctx, "SELECT COALESCE(MAX(updated_at),0) FROM batch_nodes WHERE owner_session_id=?", id).Scan(&batchAt); err != nil {
-				return err
-			}
-			if messageAt > newest {
-				newest = messageAt
-			}
-			if batchAt > newest {
-				newest = batchAt
-			}
-			state := sessionlock.InspectSessionLock(a.Config().Options.DataDirectory, id, 20*time.Second)
-			if state.StatErr != nil || state.Live {
+			lockMtime, statErr := probe.ModTime()
+			if statErr != nil {
+				fmt.Fprintf(os.Stderr, "keep tree %s: session lock mtime unavailable for %s: %v\n", cliout.Short(session.HashID(root)), cliout.Short(session.HashID(id)), statErr)
 				fresh = true
+			} else if lockMtime.Unix() > c.Newest {
+				c.Newest = lockMtime.Unix()
 			}
-			lockInfo, lockErr := os.Stat(sessionlock.SessionLockPath(a.Config().Options.DataDirectory, id))
-			if lockErr != nil && !os.IsNotExist(lockErr) {
-				fresh = true
-			}
-			if lockErr == nil && lockInfo.ModTime().Unix() > newest {
-				newest = lockInfo.ModTime().Unix()
-			}
-			activity, activityErr := a.SessionActivity(ctx, id)
-			if activityErr != nil || sesskit.KindIsLive(activity.Verdict.Kind) || len(activity.Facts.Unreadable) > 0 || LiveOwnerProtection(ctx, a, id) != "" {
-				fresh = true
-			}
-			var pending int
-			if err := a.DB().QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM batch_nodes WHERE owner_session_id=? AND state IN ('pending','starting','running','cancelling')) + (SELECT COUNT(*) FROM session_run_queue WHERE session_id=? AND status IN ('pending','leased')) + (SELECT COUNT(*) FROM wake_schedules WHERE owner_session_id=? AND state='active') + (SELECT COUNT(*) FROM session_notices WHERE owner=? AND delivery='pending')", id, id, id, id).Scan(&pending); err != nil {
-				return err
-			}
-			if pending > 0 {
-				fresh = true
-			}
-			var held int
-			if err := a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM session_notices WHERE owner=? AND kind='child_question' AND delivery='pending'", id).Scan(&held); err != nil {
-				return err
-			}
-			if held > 0 {
+			if releaseErr := probe.Release(); releaseErr != nil {
+				fmt.Fprintf(os.Stderr, "keep tree %s: session lock probe release failed for %s: %v\n", cliout.Short(session.HashID(root)), cliout.Short(session.HashID(id)), releaseErr)
 				fresh = true
 			}
 		}
-		for i, j := 0, len(tree)-1; i < j; i, j = i+1, j-1 {
-			tree[i], tree[j] = tree[j], tree[i]
-		}
-		if maxTrees > 0 && time.Since(started) > 5*time.Second {
-			break
-		}
-		if caller != "" {
-			for _, id := range tree {
-				if id == caller {
-					fresh = true
+		for _, id := range c.Members {
+			var msg, batch, size int64
+			for _, x := range []struct {
+				query  string
+				target *int64
+			}{
+				{"SELECT COALESCE(MAX(updated_at),0) FROM messages WHERE session_id=?", &msg},
+				{"SELECT COALESCE(MAX(updated_at),0) FROM batch_nodes WHERE owner_session_id=?", &batch},
+				{"SELECT COALESCE(SUM(length(parts)),0) FROM messages WHERE session_id=?", &size},
+			} {
+				if err := q.QueryRowContext(ctx, x.query, id).Scan(x.target); err != nil {
+					return nil, err
 				}
 			}
+			work, workErr := countSessionWorkReferences(ctx, q, id)
+			if workErr != nil {
+				return nil, workErr
+			}
+			for _, at := range []int64{msg, batch} {
+				if at > c.Newest {
+					c.Newest = at
+				}
+			}
+			c.Size += size
+			if work > 0 {
+				fresh = true
+			}
 		}
-		if maxTrees > 0 && time.Since(started) > 5*time.Second {
-			break
-		}
-		if fresh || newest == 0 || now.Sub(time.Unix(newest, 0)) < age {
+		if fresh || c.Newest == 0 || now.Sub(time.Unix(c.Newest, 0)) < age {
 			continue
 		}
-		var size int64
-		for _, id := range tree {
-			var part int64
-			if err := a.DB().QueryRowContext(ctx, "SELECT COALESCE(SUM(length(parts)),0) FROM messages WHERE session_id=?", id).Scan(&part); err != nil {
-				return err
-			}
-			size += part
+		candidates = append(candidates, c)
+	}
+	return candidates, nil
+}
+
+func tryExpirePreviewLockProbe(dataDir, sessionID string) (*sessionlock.SharedLockProbe, error) {
+	if expireReadOnlyProbeTestHook != nil {
+		if err := expireReadOnlyProbeTestHook(dataDir, sessionID); err != nil {
+			return nil, err
 		}
-		if maxTrees > 0 && time.Since(started) > 5*time.Second {
+	}
+	return sessionlock.TryHoldExistingSessionLockShared(dataDir, sessionID)
+}
+
+func findExpireCandidate(candidates []expireCandidate, root string) (expireCandidate, bool) {
+	for _, candidate := range candidates {
+		if candidate.Root == root {
+			return candidate, true
+		}
+	}
+	return expireCandidate{}, false
+}
+
+func evaluateExpireDryRun(ctx context.Context, db *sql.DB, dataDir string, age time.Duration, now time.Time) error {
+	candidates, err := discoverExpireCandidates(ctx, db, dataDir, age, now)
+	if err != nil {
+		return err
+	}
+	for _, c := range candidates {
+		fmt.Fprintf(os.Stderr, "would expire tree %s members=%d age=%s size~%s\n", cliout.Short(session.HashID(c.Root)), len(c.Members), now.Sub(time.Unix(c.Newest, 0)).Round(time.Hour), sesskit.HumanBytes(c.Size))
+	}
+	return nil
+}
+
+func expireSessions(cmd *cobra.Command, age time.Duration, dryRun, yes bool, setup func(*cobra.Command) (*app.App, error)) error {
+	return expireSessionsAt(cmd, age, dryRun, yes, time.Now, setup)
+}
+
+func expireSessionsAt(cmd *cobra.Command, age time.Duration, dryRun, yes bool, clock func() time.Time, setup func(*cobra.Command) (*app.App, error)) error {
+	ctx, cancel := context.WithTimeout(cmd.Context(), expireSweepBudget)
+	defer cancel()
+	a, err := setup(cmd)
+	if err != nil {
+		return err
+	}
+	defer a.Shutdown()
+	if age == 0 {
+		ageText := strings.TrimSpace(a.Config().Options.AutoPurgeMaxAge)
+		if ageText == "" {
+			ageText = "30d"
+		}
+		var err error
+		age, err = config.ParseAutoPurgeDuration(ageText)
+		if err != nil || age < 24*time.Hour {
+			return fmt.Errorf("configured auto_purge_max_age must be at least 1d: %q", ageText)
+		}
+	}
+	return expireApp(ctx, a, age, clock(), "", 0, dryRun, yes)
+}
+
+func withExpireCandidateProbes(dataDir, rootID string, members []string, deleteTree func() error) error {
+	probes := make([]*sessionlock.SharedLockProbe, 0, len(members))
+	defer func() {
+		for _, probe := range probes {
+			if err := probe.Release(); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: release shared session lock probe for %s: %v\n", cliout.Short(session.HashID(rootID)), err)
+			}
+		}
+	}()
+	for _, id := range members {
+		probe, err := sessionlock.TryHoldSessionLockShared(dataDir, id)
+		if err != nil {
+			return fmt.Errorf("skip tree %s: session lock unavailable for %s: %w", cliout.Short(session.HashID(rootID)), cliout.Short(session.HashID(id)), err)
+		}
+		probes = append(probes, probe)
+	}
+	return deleteTree()
+}
+
+func expireApp(ctx context.Context, a *app.App, age time.Duration, now time.Time, caller string, maxTrees int, dryRun, yes bool) error {
+	const expireDiscoveryBudget = 5 * time.Second // Keep the expiry scan bounded.
+	started := time.Now()
+	candidates, err := discoverExpireCandidates(ctx, a.DB(), a.Config().Options.DataDirectory, age, now)
+	if err != nil {
+		return err
+	}
+	removed := 0
+	for _, candidate := range candidates {
+		rootID := candidate.Root
+		if maxTrees > 0 && time.Since(started) > expireDiscoveryBudget {
 			break
 		}
-		fmt.Fprintf(os.Stderr, "%s tree %s members=%d age=%s size~%s\n", map[bool]string{true: "would expire", false: "expire"}[dryRun], cliout.Short(session.HashID(root.ID)), len(tree), now.Sub(time.Unix(newest, 0)).Round(time.Hour), sesskit.HumanBytes(size))
+		tree, newest, size := candidate.Members, candidate.Newest, candidate.Size
+		if maxTrees > 0 && time.Since(started) > expireDiscoveryBudget {
+			break
+		}
+		fmt.Fprintf(os.Stderr, "%s tree %s members=%d age=%s size~%s\n", map[bool]string{true: "would expire", false: "expire"}[dryRun], cliout.Short(session.HashID(rootID)), len(tree), now.Sub(time.Unix(newest, 0)).Round(time.Hour), sesskit.HumanBytes(size))
 		if dryRun {
 			continue
 		}
@@ -235,262 +650,88 @@ func expireApp(ctx context.Context, a *app.App, age time.Duration, now time.Time
 		if maxTrees > 0 && removed >= maxTrees {
 			break
 		}
-		if maxTrees > 0 && time.Since(started) > 5*time.Second {
+		if maxTrees > 0 && time.Since(started) > expireDiscoveryBudget {
 			break
 		}
-		deleter, ok := a.Sessions.(interface {
-			DeleteTree(context.Context, []string) error
-		})
-		if !ok {
-			return fmt.Errorf("session store does not support atomic tree deletion")
+		if expireBeforeProbeTestHook != nil {
+			if err := expireBeforeProbeTestHook(); err != nil {
+				return err
+			}
 		}
-		if err := deleter.DeleteTree(ctx, tree); err != nil {
+		err = withExpireCandidateProbes(a.Config().Options.DataDirectory, rootID, tree, func() error {
+			deleteCtx, cancelDelete := context.WithTimeout(ctx, expireDeleteBudget)
+			defer cancelDelete()
+			deleter, ok := a.Sessions.(interface {
+				DeleteTreeGuarded(context.Context, []string, func(context.Context, *sql.Tx) error) error
+			})
+			if !ok {
+				return fmt.Errorf("session store does not support guarded atomic tree deletion")
+			}
+			return deleter.DeleteTreeGuarded(deleteCtx, tree, func(txCtx context.Context, tx *sql.Tx) error {
+				if expireGuardTestHook != nil {
+					if err := expireGuardTestHook(txCtx, tx); err != nil {
+						return err
+					}
+				}
+				members, err := expireTreeMembers(txCtx, tx, rootID)
+				if err != nil {
+					return err
+				}
+				if !sameSessionIDs(tree, members) {
+					return fmt.Errorf("session tree changed while expiring %q", rootID)
+				}
+				var newest int64
+				for _, id := range members {
+					var updated, messageAt, batchAt int64
+					if err := tx.QueryRowContext(txCtx, "SELECT updated_at FROM sessions WHERE id=?", id).Scan(&updated); err != nil {
+						return err
+					}
+					if err := tx.QueryRowContext(txCtx, "SELECT COALESCE(MAX(updated_at),0) FROM messages WHERE session_id=?", id).Scan(&messageAt); err != nil {
+						return err
+					}
+					if err := tx.QueryRowContext(txCtx, "SELECT COALESCE(MAX(updated_at),0) FROM batch_nodes WHERE owner_session_id=?", id).Scan(&batchAt); err != nil {
+						return err
+					}
+					for _, at := range []int64{updated, messageAt, batchAt} {
+						if at > newest {
+							newest = at
+						}
+					}
+					work, err := countSessionWorkReferences(txCtx, tx, id)
+					if err != nil {
+						return err
+					}
+					if work > 0 {
+						return fmt.Errorf("session tree has pending work: %q", id)
+					}
+				}
+				if newest == 0 || now.Sub(time.Unix(newest, 0)) < age {
+					return fmt.Errorf("session tree is no longer expired: %q", rootID)
+				}
+				if caller != "" {
+					for _, id := range members {
+						if id == caller {
+							return fmt.Errorf("caller is in session tree: %q", id)
+						}
+					}
+				}
+				// Session lock probes are held from before the transaction through commit.
+				return nil
+			})
+		})
+		if err != nil {
+			if strings.HasPrefix(err.Error(), "skip tree ") {
+				fmt.Fprintln(os.Stderr, err)
+				continue
+			}
 			return err
 		}
 		removed++
 	}
-	if removed > 0 {
-		if !dryRun {
-			return sesskit.ReclaimStore(ctx, a.DB(), false, nil)
-		}
+	if removed > 0 && !dryRun {
+		reclaimCtx, cancelReclaim := context.WithTimeout(ctx, expireDeleteBudget)
+		defer cancelReclaim()
+		return sesskit.ReclaimStore(reclaimCtx, a.DB(), false, nil)
 	}
 	return nil
-}
-
-var sessionsPurgeCmd = &cobra.Command{
-	Use:   "purge <age>",
-	Short: "Delete ALL sessions older than the given age",
-	Long: `Delete every session whose CreatedAt is older than <age>.
-
-Unlike "sessions gc" (which only removes empty/orphaned sessions), purge is
-unconditional — use with care. Pair with --dry-run first. After deletion,
-incremental stores reclaim large free lists automatically; use --no-reclaim to
-skip incremental reclamation and the legacy NONE-store hint. Existing NONE
-stores are not changed; unless --no-reclaim is used they report a qualifying
-estimate and exact rush sessions compact command.
-
-Supported age suffixes:
-  s, sec       seconds        e.g. 30s
-  min          minutes        e.g. 15min
-  h            hours          e.g. 3h
-  d            days           e.g. 3d
-  w            weeks          e.g. 2w
-  m, mo, mon   months (30d)   e.g. 1m
-  y           years (365d)    e.g. 1y`,
-	Example: `
-rush sessions purge 1m --dry-run
-rush sessions purge 3d
-rush sessions purge 15min --yes
-rush sessions purge 7d --matching 'garnet-sql-*' --yes
-rush sessions purge 7d --yes --no-reclaim
-  `,
-	Args: cobra.ExactArgs(1),
-}
-
-// sessionsPurgeFlagsOnce registers the purge flags exactly once (moved from
-// the root sessions.go once-block).
-var sessionsPurgeFlagsOnce sync.Once
-
-// NewSessionsPurgeCmd returns a fresh sessions purge command.
-func NewSessionsPurgeCmd() *cobra.Command {
-	sessionsPurgeFlagsOnce.Do(func() {
-		sessionsPurgeCmd.Flags().Bool("dry-run", false, "Print what would be deleted without deleting")
-		sessionsPurgeCmd.Flags().Bool("yes", false, "Skip the confirmation prompt")
-		sessionsPurgeCmd.Flags().Bool("no-reclaim", false, "Skip incremental reclaim and legacy NONE-store hint")
-		sessionsPurgeCmd.Flags().String("matching", "", "Only delete sessions whose ID matches this glob (e.g. 'garnet-sql-*')")
-	})
-	fresh := cmdkit.DeepFreshCmd(sessionsPurgeCmd)
-	fresh.RunE = func(cmd *cobra.Command, args []string) error {
-		return sessionsPurgeCmdRun(cmd, args, cmdkit.SetupApp)
-	}
-	return fresh
-}
-
-func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Command) (*app.App, error)) error {
-	dryRun, _ := cmd.Flags().GetBool("dry-run")
-	yes, _ := cmd.Flags().GetBool("yes")
-	matching, _ := cmd.Flags().GetString("matching")
-	noReclaim, _ := cmd.Flags().GetBool("no-reclaim")
-
-	age, err := parseAge(args[0])
-	if err != nil {
-		return err
-	}
-
-	// Validate the glob early so a typo doesn't cost a whole pass.
-	if matching != "" {
-		if _, err := filepath.Match(matching, "probe"); err != nil {
-			return fmt.Errorf("--matching: invalid glob %q: %w", matching, err)
-		}
-	}
-
-	a, err := setup(cmd)
-	if err != nil {
-		return err
-	}
-	defer a.Shutdown()
-
-	sessions, err := a.Sessions.ListAll(cmd.Context())
-	if err != nil {
-		return fmt.Errorf("failed to list sessions: %w", err)
-	}
-
-	cutoff := time.Now().Add(-age)
-	var victims []session.Session
-	for _, s := range sessions {
-		if !time.Unix(s.CreatedAt, 0).Before(cutoff) {
-			continue
-		}
-		if matching != "" {
-			ok, _ := filepath.Match(matching, s.ID)
-			if !ok {
-				continue
-			}
-		}
-		victims = append(victims, s)
-	}
-
-	if len(victims) == 0 {
-		fmt.Fprintln(os.Stderr, "(no sessions older than", args[0]+")")
-		return nil
-	}
-
-	if !dryRun && !yes {
-		fmt.Fprintf(os.Stderr, "About to delete %d session(s) older than %s. Re-run with --yes to confirm or --dry-run to preview.\n", len(victims), args[0])
-		return nil
-	}
-
-	deleted := 0
-	for _, s := range victims {
-		action := "would delete"
-		if !dryRun {
-			action = "deleted"
-		}
-		fmt.Fprintf(os.Stderr, "%s session %s (%s) created %s\n",
-			action, cliout.Short(session.HashID(s.ID)), cliout.Truncate(s.Title, 40),
-			time.Unix(s.CreatedAt, 0).Format(time.RFC3339))
-
-		if !dryRun {
-			activity, activityErr := a.SessionActivity(cmd.Context(), s.ID)
-			if activityErr != nil || sesskit.KindIsLive(activity.Verdict.Kind) || len(activity.Facts.Unreadable) > 0 {
-				fmt.Fprintf(os.Stderr, "kept session %s: live-work state could not be verified\n", cliout.Short(session.HashID(s.ID)))
-				continue
-			}
-			if reason := LiveOwnerProtection(cmd.Context(), a, s.ID); reason != "" {
-				fmt.Fprintf(os.Stderr, "kept session %s (%s): %s\n", cliout.Short(session.HashID(s.ID)), cliout.Truncate(s.Title, 40), reason)
-				continue
-			}
-			deleter, ok := a.Sessions.(interface {
-				DeleteTree(context.Context, []string) error
-			})
-			if !ok {
-				fmt.Fprintf(os.Stderr, "warning: session store cannot delete atomically: %s\n", s.ID)
-				continue
-			}
-			if err := deleter.DeleteTree(cmd.Context(), []string{s.ID}); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: failed to delete %s: %v\n", s.ID, err)
-				continue
-			}
-			deleted++
-		}
-	}
-
-	prefix := "would delete"
-	if !dryRun {
-		prefix = "deleted"
-	}
-	fmt.Fprintf(os.Stderr, "%s %d session(s)\n", prefix, map[bool]int{true: len(victims), false: deleted}[dryRun])
-
-	if !dryRun && deleted > 0 && !noReclaim {
-		stats, err := dbconn.Stats(cmd.Context(), a.DB())
-		if err != nil {
-			return fmt.Errorf("read session store mode: %w", err)
-		}
-		shouldReclaim := dbconn.ShouldReclaim(stats) ||
-			(stats.AutoVacuum == "NONE" && dbconn.ReclaimThresholdExceeded(stats))
-		if !shouldReclaim {
-			return nil
-		}
-		batchOffenders, batchErr := sesskit.ReclaimBatchLiveSessions(cmd.Context(), a, a.Config().Options.DataDirectory)
-		if batchErr != nil {
-			fmt.Fprintf(os.Stderr, "reclaim skipped: live or unknown batch work could not be verified (%v)\n", batchErr)
-			return nil
-		}
-		if len(batchOffenders) > 0 {
-			fmt.Fprintf(os.Stderr, "reclaim skipped: live or unknown batch work (%s)\n", strings.Join(batchOffenders, ", "))
-			return nil
-		}
-		if err := sesskit.ReclaimLiveWorkRefusal(a.Config().Options.DataDirectory, reclaimOwnHostID(a)); err != nil {
-			fmt.Fprintf(os.Stderr, "reclaim skipped: live work (%v)\n", err)
-			return nil
-		}
-		if stats.AutoVacuum == "NONE" {
-			// Setup resolved --cwd to an absolute path and changed into it; the working directory is the right target for a copied command.
-			cwd, _ := os.Getwd()
-			fmt.Fprintf(os.Stderr, "session store: %d free pages; estimated reclaim %s; run 'rush sessions compact --data-dir %q --cwd %q'\n", stats.FreelistCount, sesskit.HumanBytes(stats.FreeBytes), a.Config().Options.DataDirectory, cwd)
-			return nil
-		}
-		if err := sesskit.ReclaimStore(cmd.Context(), a.DB(), false, func(format string, args ...any) { fmt.Fprintf(os.Stderr, format, args...) }); err != nil {
-			if sesskit.IsCheckpointBusy(err) {
-				fmt.Fprintln(os.Stderr, "free pages were released; the file shrinks at the next WAL checkpoint (a reader holds the WAL now)")
-				return nil
-			}
-			return fmt.Errorf("reclaim session store: %w", err)
-		}
-	}
-
-	return nil
-}
-
-// parseAge parses durations with extended suffixes: s/sec, min, h, d, w,
-// m/mo/mon (=30d), y (=365d). Pure-Go time.ParseDuration treats "m" as
-// minutes; we intentionally override that here because "1m" almost always
-// means "1 month" in the session-lifetime context.
-func parseAge(s string) (time.Duration, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("empty duration")
-	}
-
-	i := 0
-	for i < len(s) && (unicode.IsDigit(rune(s[i])) || s[i] == '.') {
-		i++
-	}
-	if i == 0 {
-		return 0, fmt.Errorf("invalid duration %q: missing number", s)
-	}
-	numStr, unit := s[:i], strings.ToLower(s[i:])
-
-	var n float64
-	if _, err := fmt.Sscanf(numStr, "%f", &n); err != nil {
-		return 0, fmt.Errorf("invalid number in %q: %w", s, err)
-	}
-
-	var mult time.Duration
-	switch unit {
-	case "s", "sec":
-		mult = time.Second
-	case "min":
-		mult = time.Minute
-	case "h":
-		mult = time.Hour
-	case "d":
-		mult = 24 * time.Hour
-	case "w":
-		mult = 7 * 24 * time.Hour
-	case "m", "mo", "mon":
-		mult = 30 * 24 * time.Hour
-	case "y":
-		mult = 365 * 24 * time.Hour
-	case "":
-		return 0, fmt.Errorf("invalid duration %q: missing unit (expected s/min/h/d/w/m/y)", s)
-	default:
-		return 0, fmt.Errorf("invalid duration %q: unknown unit %q", s, unit)
-	}
-
-	d := time.Duration(n * float64(mult))
-	if d <= 0 {
-		return 0, fmt.Errorf("duration must be positive, got %q", s)
-	}
-	return d, nil
 }
