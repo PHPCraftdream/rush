@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/store/history"
@@ -49,12 +51,12 @@ func TestFSWriteForbiddenResolvedTargetIsDenied(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "sess-forbidden")
 	target := filepath.Join(dir, "blocked.txt")
-	t.Setenv(ForbiddenWritesEnv, target)
+	t.Setenv(toolcore.ForbiddenWritesEnv, target)
 	tool := NewFSWriteTool(fsWriteTestScope(t, dir), &mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, dir, nil)
 	resp, err := fsWriteRun(t, ctx, tool, FSWriteParams{Items: []FSWriteItem{{Path: "blocked.txt", Content: "must not write"}}})
 	require.NoError(t, err)
 	require.True(t, resp.IsError)
-	require.Contains(t, resp.Content, ForbiddenWritesEnv)
+	require.Contains(t, resp.Content, toolcore.ForbiddenWritesEnv)
 	_, statErr := os.Stat(target)
 	require.ErrorIs(t, statErr, os.ErrNotExist)
 }
@@ -69,19 +71,19 @@ func TestFSWriteForbiddenAliasTargetIsDenied(t *testing.T) {
 	require.NoError(t, os.Mkdir(realDir, 0o755))
 	require.NoError(t, os.Symlink(realDir, aliasDir))
 	blocked := filepath.Join(realDir, "blocked.txt")
-	t.Setenv(ForbiddenWritesEnv, blocked)
+	t.Setenv(toolcore.ForbiddenWritesEnv, blocked)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "sess-forbidden")
 	tool := NewFSWriteTool(fsWriteTestScope(t, dir), &mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, dir, nil)
 	resp, err := fsWriteRun(t, ctx, tool, FSWriteParams{Items: []FSWriteItem{{Path: filepath.Join("alias", "blocked.txt"), Content: "must not write"}}})
 	require.NoError(t, err)
 	require.True(t, resp.IsError)
-	require.Contains(t, resp.Content, ForbiddenWritesEnv)
+	require.Contains(t, resp.Content, toolcore.ForbiddenWritesEnv)
 	var meta FSBatchResponseMetadata
 	require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &meta))
 	require.Equal(t, 0, meta.Succeeded)
 	require.Equal(t, 1, meta.Failed)
 	require.Equal(t, FSStatusFailed, meta.Items[0].Status)
-	require.Contains(t, meta.Items[0].Error, ForbiddenWritesEnv)
+	require.Contains(t, meta.Items[0].Error, toolcore.ForbiddenWritesEnv)
 	_, statErr := os.Stat(blocked)
 	require.ErrorIs(t, statErr, os.ErrNotExist)
 }

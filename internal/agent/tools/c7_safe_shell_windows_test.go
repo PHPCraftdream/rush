@@ -5,6 +5,8 @@ package tools
 import (
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -14,6 +16,6 @@ func TestWindowsMutatingUtilitiesAreNotSafe(t *testing.T) {
 		"ipconfig /renew",
 		"ipconfig /flushdns",
 	} {
-		require.False(t, isSafeReadOnlyCommand(command), command)
+		require.False(t, toolcore.IsSafeReadOnlyCommand(command), command)
 	}
 }

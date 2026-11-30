@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 )
 
 // AgentControl is the coordinator-side half of the sub-agent control tools.
@@ -123,7 +124,7 @@ func OwnRunningJobsFromContext(ctx context.Context) (running int, ok bool) {
 	if r == nil {
 		return 0, false
 	}
-	return r(ctx, GetSessionFromContext(ctx))
+	return r(ctx, toolcore.GetSessionFromContext(ctx))
 }
 
 // AskQuestionError is the error the ask_question tool's Run returns to force
@@ -181,7 +182,7 @@ func NewAskQuestionTool() fantasy.AgentTool {
 				return fantasy.NewTextErrorResponse("question must not be empty"), nil
 			}
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 
 			if running, ok := OwnRunningJobsFromContext(ctx); ok && running > 0 {
 				// The agent has live work in flight (its own background jobs
@@ -218,7 +219,7 @@ func NewInjectAgentTool(control AgentControl) fantasy.AgentTool {
 		InjectAgentToolName,
 		injectAgentDescription,
 		func(ctx context.Context, params InjectAgentParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.NewTextErrorResponse("session ID is required to inject into a sub-agent"), nil
 			}
@@ -254,7 +255,7 @@ func NewInspectAgentTool(control AgentControl) fantasy.AgentTool {
 		InspectAgentToolName,
 		inspectAgentDescription,
 		func(ctx context.Context, params InspectAgentParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.NewTextErrorResponse("session ID is required to inspect a sub-agent"), nil
 			}
@@ -317,7 +318,7 @@ func NewStopAgentTool(control AgentControl) fantasy.AgentTool {
 		StopAgentToolName,
 		stopAgentDescription,
 		func(ctx context.Context, params StopAgentParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.NewTextErrorResponse("session ID is required to stop a sub-agent"), nil
 			}
@@ -427,7 +428,7 @@ func newAwaitTasksTool(control AwaitControl, description string, showBatchIDs bo
 		if params.MaxWaitSeconds < 0 || params.MaxWaitSeconds > 21600 {
 			return fantasy.NewTextErrorResponse("max_wait_seconds must be between 60 and 21600 (6 hours), or omitted"), nil
 		}
-		res, err := control.AwaitTasks(ctx, GetSessionFromContext(ctx), mode, params.MaxWaitSeconds)
+		res, err := control.AwaitTasks(ctx, toolcore.GetSessionFromContext(ctx), mode, params.MaxWaitSeconds)
 		if err != nil {
 			return fantasy.NewTextErrorResponse(err.Error()), nil
 		}
@@ -520,7 +521,7 @@ func NewWakeCancelTool(control WakeControl) fantasy.AgentTool {
 		WakeCancelToolName,
 		wakeCancelDescription,
 		func(ctx context.Context, params WakeCancelParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.NewTextErrorResponse("session ID is required to cancel a wake schedule"), nil
 			}
@@ -612,7 +613,7 @@ func NewWakeListTool(control WakeControl) fantasy.AgentTool {
 		WakeListToolName,
 		wakeListDescription,
 		func(ctx context.Context, params WakeListParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.NewTextErrorResponse("session ID is required to list wake schedules"), nil
 			}
@@ -646,7 +647,7 @@ func NewWakeLoopTool(control WakeControl) fantasy.AgentTool {
 		WakeLoopToolName,
 		wakeLoopDescription,
 		func(ctx context.Context, params WakeLoopParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.NewTextErrorResponse("session ID is required to schedule a loop"), nil
 			}
@@ -674,7 +675,7 @@ func NewWakeinTool(control WakeControl) fantasy.AgentTool {
 		WakeinToolName,
 		wakeinDescription,
 		func(ctx context.Context, params WakeinParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.NewTextErrorResponse("session ID is required to schedule a wake"), nil
 			}
@@ -704,7 +705,7 @@ func NewWakeonTool(control WakeControl) fantasy.AgentTool {
 		WakeonToolName,
 		wakeonDescription,
 		func(ctx context.Context, params WakeonParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.NewTextErrorResponse("session ID is required to schedule a wake"), nil
 			}

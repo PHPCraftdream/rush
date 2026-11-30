@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"charm.land/fantasy"
 	"github.com/stretchr/testify/require"
 )
@@ -60,7 +62,7 @@ func TestDownloadTool_NoTruncatedFileOnMidCopyFailure(t *testing.T) {
 	// guard, so they use a client that explicitly allows loopback
 	// (httptest.Server listens on 127.0.0.1). The SSRF behaviour itself
 	// is covered in ssrf_guard_test.go.
-	tool := NewDownloadTool(&mockPermissionService{}, workingDir, NewSSRFGuardedClient(5*time.Second, true))
+	tool := NewDownloadTool(&mockPermissionService{}, workingDir, toolcore.NewSSRFGuardedClient(5*time.Second, true))
 
 	input, err := json.Marshal(DownloadParams{URL: srv.URL, FilePath: "downloaded.bin"})
 	require.NoError(t, err)
@@ -100,7 +102,7 @@ func TestDownloadTool_SuccessfulDownloadWritesCompleteFile(t *testing.T) {
 	workingDir := t.TempDir()
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
 
-	tool := NewDownloadTool(&mockPermissionService{}, workingDir, NewSSRFGuardedClient(5*time.Second, true))
+	tool := NewDownloadTool(&mockPermissionService{}, workingDir, toolcore.NewSSRFGuardedClient(5*time.Second, true))
 
 	input, err := json.Marshal(DownloadParams{URL: srv.URL, FilePath: "ok.txt"})
 	require.NoError(t, err)
@@ -130,19 +132,19 @@ func TestDownloadTool_ForbiddenSymlinkTargetNotReplaced(t *testing.T) {
 	target := filepath.Join(realDir, "blocked.txt")
 	require.NoError(t, os.WriteFile(target, []byte(original), 0o644))
 	require.NoError(t, os.Symlink(realDir, aliasDir))
-	t.Setenv(ForbiddenWritesEnv, target)
+	t.Setenv(toolcore.ForbiddenWritesEnv, target)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("replacement"))
 	}))
 	t.Cleanup(server.Close)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
-	tool := NewDownloadTool(&mockPermissionService{}, workingDir, NewSSRFGuardedClient(5*time.Second, true))
+	tool := NewDownloadTool(&mockPermissionService{}, workingDir, toolcore.NewSSRFGuardedClient(5*time.Second, true))
 	input, err := json.Marshal(DownloadParams{URL: server.URL, FilePath: filepath.Join("alias", "blocked.txt")})
 	require.NoError(t, err)
 	resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "call", Name: DownloadToolName, Input: string(input)})
 	require.NoError(t, err)
 	require.True(t, resp.IsError)
-	require.Contains(t, resp.Content, ForbiddenWritesEnv)
+	require.Contains(t, resp.Content, toolcore.ForbiddenWritesEnv)
 	got, err := os.ReadFile(target)
 	require.NoError(t, err)
 	require.Equal(t, original, string(got))
@@ -170,7 +172,7 @@ func TestDownloadTool_WritesFileWithReadablePermissions(t *testing.T) {
 	workingDir := t.TempDir()
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
 
-	tool := NewDownloadTool(&mockPermissionService{}, workingDir, NewSSRFGuardedClient(5*time.Second, true))
+	tool := NewDownloadTool(&mockPermissionService{}, workingDir, toolcore.NewSSRFGuardedClient(5*time.Second, true))
 
 	input, err := json.Marshal(DownloadParams{URL: srv.URL, FilePath: "readable.txt"})
 	require.NoError(t, err)

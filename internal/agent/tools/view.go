@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
 
 	"charm.land/fantasy"
@@ -37,7 +39,7 @@ type viewDescriptionData struct {
 }
 
 func viewDescription() string {
-	return renderTemplate(viewDescriptionTpl, viewDescriptionData{
+	return toolcore.RenderTemplate(viewDescriptionTpl, viewDescriptionData{
 		DefaultReadLimit: DefaultReadLimit,
 		MaxViewSizeKB:    MaxViewSize / 1024,
 	})
@@ -64,7 +66,7 @@ const (
 
 type viewAfterAnchorSeamKey struct{}
 
-func withViewAfterAnchorSeam(ctx context.Context, seam func(*readAnchor)) context.Context {
+func withViewAfterAnchorSeam(ctx context.Context, seam func(*toolcore.ReadAnchor)) context.Context {
 	return context.WithValue(ctx, viewAfterAnchorSeamKey{}, seam)
 }
 
@@ -159,7 +161,7 @@ func NewViewTool(
 
 			isSkillFile := isInSkillsPath(absFilePath, skillsPaths)
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				// Deliberately unconditional, unlike ls.go where the check
 				// lives inside the outside-workdir branch: a successful read
@@ -172,11 +174,11 @@ func NewViewTool(
 			}
 
 			// Resolve symlink aliases before any Stat/read operation follows them.
-			var anchor *readAnchor
+			var anchor *toolcore.ReadAnchor
 			if !isSkillFile {
 				var allowed bool
 				var authErr error
-				anchor, allowed, authErr = authorizeWorkspaceRead(
+				anchor, allowed, authErr = toolcore.AuthorizeWorkspaceRead(
 					ctx,
 					permissions,
 					workingDir,
@@ -190,16 +192,16 @@ func NewViewTool(
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Cannot access %s: %v", absFilePath, authErr)), nil
 				}
 				if !allowed {
-					return NewPermissionDeniedResponse(), nil
+					return toolcore.NewPermissionDeniedResponse(), nil
 				}
 			} else {
-				anchor, err = anchorExternalPath(absFilePath)
+				anchor, err = toolcore.AnchorExternalPath(absFilePath)
 				if err != nil {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Cannot access %s: %v", absFilePath, err)), nil
 				}
 			}
 			defer anchor.Close()
-			if seam, ok := ctx.Value(viewAfterAnchorSeamKey{}).(func(*readAnchor)); ok {
+			if seam, ok := ctx.Value(viewAfterAnchorSeamKey{}).(func(*toolcore.ReadAnchor)); ok {
 				seam(anchor)
 			}
 			if err := ctx.Err(); err != nil {
@@ -207,14 +209,14 @@ func NewViewTool(
 			}
 
 			// Check if file exists through the anchored root.
-			fileInfo, err := anchor.root.Stat(anchor.rootPath())
+			fileInfo, err := anchor.Root().Stat(anchor.RootPath())
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return fantasy.ToolResponse{}, ctxErr
 			}
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					// Try to offer suggestions for similarly named files
-					suggestions := anchoredSuggestions(ctx, anchor.FS(), anchor.rootPath(), filePath)
+					suggestions := anchoredSuggestions(ctx, anchor.FS(), anchor.RootPath(), filePath)
 					if len(suggestions) > 0 {
 						return fantasy.NewTextErrorResponse(fmt.Sprintf("File not found: %s\n\nDid you mean one of these?\n%s",
 							filePath, strings.Join(suggestions, "\n"))), nil
@@ -250,7 +252,7 @@ func NewViewTool(
 				}
 			}
 
-			isSupportedImage, mimeType := getImageMimeType(anchor.rootPath())
+			isSupportedImage, mimeType := getImageMimeType(anchor.RootPath())
 			file, openErr := openOwnedRegularAnchorFile(ctx, anchor)
 			if openErr != nil {
 				if regularopen.IsFatalOSFailure(openErr) {
@@ -262,8 +264,8 @@ func NewViewTool(
 			}
 			defer file.Close()
 			if isSupportedImage {
-				if !GetSupportsImagesFromContext(ctx) {
-					modelName := GetModelNameFromContext(ctx)
+				if !toolcore.GetSupportsImagesFromContext(ctx) {
+					modelName := toolcore.GetModelNameFromContext(ctx)
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("This model (%s) does not support image data.", modelName)), nil
 				}
 
@@ -356,7 +358,7 @@ func anchoredSuggestions(ctx context.Context, fsys fs.FS, rootPath string, reque
 	if parent == "" {
 		parent = "."
 	}
-	entries := boundedReadDirNames(ctx, fsys, parent, anchoredSuggestionMaxEntries)
+	entries := toolcore.BoundedReadDirNames(ctx, fsys, parent, toolcore.AnchoredSuggestionMaxEntries)
 	if entries == nil {
 		return nil
 	}

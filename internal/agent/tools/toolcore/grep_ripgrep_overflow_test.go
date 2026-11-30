@@ -1,4 +1,4 @@
-package tools
+package toolcore
 
 import (
 	"bufio"
@@ -15,6 +15,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
+
+const maxRipgrepDiagnosticBytes = 64 * 1024
 
 func TestRipgrepSearchProcessHelper(t *testing.T) {
 	if os.Getenv("RUSH_RIPGREP_TEST_HELPER") != "1" {
@@ -160,7 +162,7 @@ func TestSearchWithRipgrepBoundsStatCacheAndPreservesTopK(t *testing.T) {
 		return syntheticFileInfo{name: filepath.Base(path)}, nil
 	}
 
-	matches, truncated, err := searchWithRipgrepCommand(cmd, 9, maxRipgrepJSONLineBytes, stat)
+	matches, truncated, err := RegexWithRipgrepCommand(cmd, 9, maxRipgrepJSONLineBytes, stat)
 	require.NoError(t, err)
 	require.True(t, truncated)
 	require.Len(t, matches, 9)
@@ -180,14 +182,14 @@ func TestSearchWithRipgrepZeroLimitMatchesRegexFallbackSemantics(t *testing.T) {
 		return syntheticFileInfo{name: "synthetic"}, nil
 	}
 
-	matches, truncated, err := searchWithRipgrepCommand(
+	matches, truncated, err := RegexWithRipgrepCommand(
 		testRipgrepCommand(t.Context(), "stat-many", root), 0, maxRipgrepJSONLineBytes, stat,
 	)
 	require.NoError(t, err)
 	require.Empty(t, matches)
 	require.True(t, truncated)
 
-	matches, truncated, err = searchWithRipgrepCommand(
+	matches, truncated, err = RegexWithRipgrepCommand(
 		testRipgrepCommand(t.Context(), "no-match", root), 0, maxRipgrepJSONLineBytes, stat,
 	)
 	require.NoError(t, err)
@@ -201,14 +203,14 @@ func TestSearchWithRipgrepLimitBoundaries(t *testing.T) {
 		return syntheticFileInfo{name: "synthetic"}, nil
 	}
 
-	matches, truncated, err := searchWithRipgrepCommand(
+	matches, truncated, err := RegexWithRipgrepCommand(
 		testRipgrepCommand(t.Context(), "stat-nine", root), 1, maxRipgrepJSONLineBytes, stat,
 	)
 	require.NoError(t, err)
 	require.Len(t, matches, 1)
 	require.True(t, truncated)
 
-	matches, truncated, err = searchWithRipgrepCommand(
+	matches, truncated, err = RegexWithRipgrepCommand(
 		testRipgrepCommand(t.Context(), "stat-nine", root), 9, maxRipgrepJSONLineBytes, stat,
 	)
 	require.NoError(t, err)
