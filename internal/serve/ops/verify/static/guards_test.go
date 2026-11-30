@@ -9,58 +9,102 @@ import (
 )
 
 func TestDirectoryGuardRatchetGrowthAndCleanup(t *testing.T) {
+	// 15 files: an excess of 5 under the 10-file limit.
 	all := map[string]sourceFile{}
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 15; i++ {
 		all[fmt.Sprintf("big/%c.go", 'a'+i)] = sourceFile{}
 	}
-	if r := directoryGuard("dir-entries", all, map[string]int{"big": 9}, 7, false); r.Status != "fail" {
+	if r := entriesGuard(all, map[string]int{"big": 4}, 10, 10, false); r.Status != "fail" {
 		t.Fatalf("growth passed: %+v", r)
 	}
-	if r := directoryGuard("dir-entries", all, map[string]int{"big": 10}, 7, false); r.Status != "pass" {
+	if r := entriesGuard(all, map[string]int{"big": 5}, 10, 10, false); r.Status != "pass" {
 		t.Fatalf("unchanged debt failed: %+v", r)
 	}
+	if r := entriesGuard(all, map[string]int{"big": 9}, 10, 10, false); r.Status != "pass" {
+		t.Fatalf("debt below the recorded excess failed: %+v", r)
+	}
+	if r := entriesGuard(all, map[string]int{}, 10, 10, false); r.Status != "fail" || !strings.Contains(r.Excerpt, "TOO MANY ENTRIES: big has 15 files (max 10)") {
+		t.Fatalf("unlisted excess passed or lost its message: %+v", r)
+	}
 	clean := map[string]sourceFile{}
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 10; i++ {
 		clean[fmt.Sprintf("big/%c.go", 'a'+i)] = sourceFile{}
 	}
-	if r := directoryGuard("dir-entries", clean, map[string]int{"big": 7}, 7, false); r.Status != "fail" {
-		t.Fatal("allowlisted drop-to-limit passed")
+	if r := entriesGuard(clean, map[string]int{"big": 5}, 10, 10, false); r.Status != "fail" || !strings.Contains(r.Excerpt, "RATCHET CLEANUP: big is now within the limits") {
+		t.Fatalf("allowlisted drop-to-limit passed: %+v", r)
+	}
+}
+
+func TestDirectoryEntriesFilesAndDirectoriesAreSeparateLimits(t *testing.T) {
+	// 10 files and 10 child directories: exactly at both limits.
+	at := map[string]sourceFile{}
+	for i := 0; i < 10; i++ {
+		at[fmt.Sprintf("parent/f%d.go", i)] = sourceFile{}
+		at[fmt.Sprintf("parent/d%d/x.go", i)] = sourceFile{}
+	}
+	if r := entriesGuard(at, map[string]int{}, 10, 10, false); r.Status != "pass" {
+		t.Fatalf("10 files and 10 child directories must pass: %+v", r)
+	}
+	// An 11th child directory alone is an excess of 1; files do not offset it.
+	at["parent/d10/x.go"] = sourceFile{}
+	r := entriesGuard(at, map[string]int{}, 10, 10, false)
+	if r.Status != "fail" || !strings.Contains(r.Excerpt, "parent has 10 files (max 10) and 11 child directories (max 10), an excess of 1") {
+		t.Fatalf("11 child directories must fail with an excess of 1: %+v", r)
+	}
+	// Both limits exceeded: the excess is the sum, and the ratchet records it.
+	for i := 10; i < 13; i++ {
+		at[fmt.Sprintf("parent/f%d.go", i)] = sourceFile{}
+	}
+	if r := entriesGuard(at, map[string]int{"parent": 4}, 10, 10, false); r.Status != "pass" {
+		t.Fatalf("recorded excess 3 files + 1 directory should pass: %+v", r)
+	}
+	if r := entriesGuard(at, map[string]int{"parent": 3}, 10, 10, false); r.Status != "fail" {
+		t.Fatalf("excess 4 over a record of 3 must fail: %+v", r)
 	}
 }
 
 func TestDirectoryEntriesSelftestSemantics(t *testing.T) {
 	all := map[string]sourceFile{}
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 10; i++ {
 		all[fmt.Sprintf("src/f%d.go", i)] = sourceFile{}
 	}
 	for i := 0; i < 12; i++ {
 		all[fmt.Sprintf("src/f%d_test.go", i)] = sourceFile{}
 	}
-	if r := directoryGuard("dir-entries", all, map[string]int{}, 7, false); r.Status != "pass" {
+	if r := entriesGuard(all, map[string]int{}, 10, 10, false); r.Status != "pass" {
 		t.Fatalf("tests counted by default: %+v", r)
 	}
-	if r := directoryGuard("dir-entries", all, map[string]int{}, 7, true); r.Status != "fail" {
+	if r := entriesGuard(all, map[string]int{}, 10, 10, true); r.Status != "fail" {
 		t.Fatal("DIR_ENTRIES_COUNT_TESTS equivalent failed to count tests")
 	}
-	if r := directoryGuard("dir-entries", all, map[string]int{}, 7, true); r.Files != 19 {
+	if r := entriesGuard(all, map[string]int{}, 10, 10, true); r.Files != 22 {
 		t.Fatalf("wrong test-inclusive count %d", r.Files)
 	}
 }
 
 func TestNestedDirectoryAndExtensions(t *testing.T) {
 	all := map[string]sourceFile{}
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 9; i++ {
 		all[fmt.Sprintf("parent/%d.go", i)] = sourceFile{}
 	}
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 12; i++ {
 		all[fmt.Sprintf("parent/child/%d.tsx", i)] = sourceFile{}
 	}
-	if r := directoryGuard("dir-entries", all, map[string]int{}, 7, false); r.Status != "pass" {
-		t.Fatalf("six files plus child directory should pass: %+v", r)
+	if r := entriesGuard(all, map[string]int{}, 10, 10, false); r.Status != "fail" || !strings.Contains(r.Excerpt, "parent/child has 12 files") {
+		t.Fatalf("the child's own 12 files must fail, the parent's nine files plus a child directory must not: %+v", r)
+	}
+	delete(all, "parent/child/10.tsx")
+	delete(all, "parent/child/11.tsx")
+	if r := entriesGuard(all, map[string]int{}, 10, 10, false); r.Status != "pass" {
+		t.Fatalf("nine files plus a child directory with ten files should pass: %+v", r)
 	}
 	all["parent/extra.ts"] = sourceFile{}
-	if r := directoryGuard("dir-entries", all, map[string]int{}, 7, false); r.Status != "fail" {
-		t.Fatal("eight parent entries passed")
+	if r := entriesGuard(all, map[string]int{}, 10, 10, false); r.Status != "pass" {
+		t.Fatalf("ten parent files plus a child directory should pass: %+v", r)
+	}
+	all["parent/extra2.ts"] = sourceFile{}
+	if r := entriesGuard(all, map[string]int{}, 10, 10, false); r.Status != "fail" {
+		t.Fatal("eleven parent files passed")
 	}
 	if r := directoryGuard("dir-files", all, map[string]int{}, 21, true); r.Status != "pass" {
 		t.Fatal("non-Go source counted incorrectly")
@@ -136,14 +180,14 @@ func TestStrictAllowlistCounts(t *testing.T) {
 
 func TestDirectoryGuardEmptyInputAndRootOnlyCounts(t *testing.T) {
 	rootOnly := map[string]sourceFile{"root.go": {}}
-	if r := directoryGuard("dir-entries", rootOnly, map[string]int{}, 7, false); r.Directories != 0 || r.Files != 0 {
+	if r := entriesGuard(rootOnly, map[string]int{}, 10, 10, false); r.Directories != 0 || r.Files != 0 {
 		t.Fatalf("root entries must remain exempt for anti-vacuous classification: %+v", r)
 	}
 	if r := directoryGuard("dir-files", rootOnly, map[string]int{}, 21, true); r.Directories != 0 || r.Files != 0 {
 		t.Fatalf("root files must remain exempt for anti-vacuous classification: %+v", r)
 	}
 	filesOnly := map[string]sourceFile{"src/testdata/x.go": {}, "src/dist/y.ts": {}, "src/node_modules/z.tsx": {}}
-	if r := directoryGuard("dir-entries", filesOnly, map[string]int{}, 7, false); r.Directories != 0 || r.Files != 0 {
+	if r := entriesGuard(filesOnly, map[string]int{}, 10, 10, false); r.Directories != 0 || r.Files != 0 {
 		t.Fatalf("ignored-only inputs should examine zero applicable paths: %+v", r)
 	}
 	if r := directoryGuard("dir-files", filesOnly, map[string]int{}, 21, true); r.Directories != 0 || r.Files != 0 {
@@ -153,23 +197,21 @@ func TestDirectoryGuardEmptyInputAndRootOnlyCounts(t *testing.T) {
 
 func TestTestdataAndGeneratedWindowAndDirectoryCounts(t *testing.T) {
 	all := map[string]sourceFile{"src/a.go": {}, "src/b.go": {}, "src/testdata/x.go": {}, "src/node_modules/y.ts": {}, "src/dist/z.tsx": {}, "src/gen.go": {generated: true}, "root.go": {}}
-	entries := directoryGuard("dir-entries", all, map[string]int{}, 7, false)
+	entries := entriesGuard(all, map[string]int{}, 10, 10, false)
 	if entries.Status != "pass" || entries.Files != 2 || entries.Directories != 1 {
 		t.Fatalf("ignored paths/root/generated semantics: %+v", entries)
 	}
 	child := map[string]sourceFile{}
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 10; i++ {
 		child[fmt.Sprintf("parent/f%d.go", i)] = sourceFile{}
 	}
 	child["parent/child/x.go"] = sourceFile{}
-	if r := directoryGuard("dir-entries", child, map[string]int{}, 7, false); r.Status != "pass" || r.Files != 7 {
-		t.Fatalf("six files + one child dir must pass: %+v", r)
+	if r := entriesGuard(child, map[string]int{}, 10, 10, false); r.Status != "pass" || r.Files != 11 {
+		t.Fatalf("ten files + one child dir must pass: %+v", r)
 	}
-	for i := 0; i < 7; i++ {
-		child[fmt.Sprintf("parent/g%d.go", i)] = sourceFile{}
-	}
-	if r := directoryGuard("dir-entries", child, map[string]int{}, 7, false); r.Status != "fail" {
-		t.Fatalf("seven files + child directory must fail: %+v", r)
+	child["parent/g0.go"] = sourceFile{}
+	if r := entriesGuard(child, map[string]int{}, 10, 10, false); r.Status != "fail" {
+		t.Fatalf("eleven files + child directory must fail: %+v", r)
 	}
 	if r := directoryGuard("dir-files", map[string]sourceFile{"src/a.go": {}, "src/a_test.go": {}, "src/b.ts": {}, "src/c.tsx": {}}, map[string]int{}, 21, true); r.Files != 4 || r.Status != "pass" {
 		t.Fatalf("dir-files must count tests and mixed TS/TSX files: %+v", r)

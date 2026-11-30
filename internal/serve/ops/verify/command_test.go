@@ -208,11 +208,11 @@ func TestCobraGuardViolationCasesAndGoldens(t *testing.T) {
 		guard   string
 		exit    int
 		excerpt string
-	}{{"pass", goFiles(3), nil, "", 0, ""}, {"entries", goFiles(8), nil, "dir-entries", 1, "TOO MANY ENTRIES: src has 8 elements"}, {"files", goFiles(22), nil, "dir-files", 1, "TOO MANY FILES: src has 22 code files"}, {"size1000", map[string][]byte{"src/big.go": []byte("package fixture\n" + strings.Repeat("x\n", 1000))}, nil, "file-size", 1, "TOO LONG: src/big.go is 1001 lines"}, {"size900", map[string][]byte{"src/big.ts": []byte(strings.Repeat("x\n", 901)), "src/big.go": []byte("package fixture\n")}, nil, "file-size-900", 1, "OVER 900: src/big.ts is 901 lines"}, {"entriesNested", func() map[string][]byte {
-		m := goFiles(7)
+	}{{"pass", goFiles(3), nil, "", 0, ""}, {"entries", goFiles(11), nil, "dir-entries", 1, "TOO MANY ENTRIES: src has 11 files (max 10)"}, {"files", goFiles(22), nil, "dir-files", 1, "TOO MANY FILES: src has 22 code files"}, {"size1000", map[string][]byte{"src/big.go": []byte("package fixture\n" + strings.Repeat("x\n", 1000))}, nil, "file-size", 1, "TOO LONG: src/big.go is 1001 lines"}, {"size900", map[string][]byte{"src/big.ts": []byte(strings.Repeat("x\n", 901)), "src/big.go": []byte("package fixture\n")}, nil, "file-size-900", 1, "OVER 900: src/big.ts is 901 lines"}, {"entriesNested", func() map[string][]byte {
+		m := goFiles(11)
 		m["src/nested/a.go"] = []byte("package fixture\n")
 		return m
-	}(), nil, "dir-entries", 1, "TOO MANY ENTRIES: src has 8 elements"}}
+	}(), nil, "dir-entries", 1, "TOO MANY ENTRIES: src has 11 files (max 10)"}}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := initFixture(t, tc.files, tc.lists)
@@ -283,7 +283,7 @@ func TestCobraRatchetGrowthBothEqualAndGrowth(t *testing.T) {
 		guard       string
 		growthValue int
 	}{
-		{"dir-entries", goFiles(10), map[string]string{"dir_entries_allowlist.txt": "src %d\n"}, "src", 10, "dir-entries", 9},
+		{"dir-entries", goFiles(15), map[string]string{"dir_entries_allowlist.txt": "src %d\n"}, "src", 5, "dir-entries", 4},
 		{"dir-files", filesWithCount(22, true), map[string]string{"dir_files_allowlist.txt": "src %d\n"}, "src", 22, "dir-files", 21},
 		{"size1000", map[string][]byte{"src/big.go": []byte("package fixture\n" + strings.Repeat("x\n", 1099))}, map[string]string{"file_size_allowlist.txt": "src/big.go %d\n", "file_size_900_allowlist.txt": "src/big.go 1300\n"}, "src/big.go", 1100, "file-size", 100},
 		{"size900", map[string][]byte{"src/big.ts": []byte(strings.Repeat("x\n", 950)), "src/big.go": []byte("package fixture\n")}, map[string]string{"file_size_900_allowlist.txt": "src/big.ts %d\n"}, "src/big.ts", 950, "file-size-900", 25},
@@ -330,7 +330,7 @@ func TestCobraRatchetDropToLimitCleanup(t *testing.T) {
 		guard   string
 		excerpt string
 	}{
-		{"dir-entries", goFiles(7), map[string]string{"dir_entries_allowlist.txt": "src 8\n"}, "dir-entries", "RATCHET CLEANUP: src is now 7 elements"},
+		{"dir-entries", goFiles(10), map[string]string{"dir_entries_allowlist.txt": "src 5\n"}, "dir-entries", "RATCHET CLEANUP: src is now within the limits"},
 		{"dir-files", filesWithCount(21, true), map[string]string{"dir_files_allowlist.txt": "src 22\n"}, "dir-files", "RATCHET CLEANUP: src is now 21 code files"},
 		{"file-size-1000", map[string][]byte{"src/big.go": []byte("package fixture\n" + strings.Repeat("x\n", 999))}, map[string]string{"file_size_allowlist.txt": "src/big.go 1100\n", "file_size_900_allowlist.txt": "src/big.go 1200\n"}, "file-size", "RATCHET CLEANUP: src/big.go is now 1000 lines"},
 		{"file-size-900", map[string][]byte{"src/big.ts": []byte(strings.Repeat("x\n", 900)), "src/big.go": []byte("package fixture\n")}, map[string]string{"file_size_900_allowlist.txt": "src/big.ts 950\n"}, "file-size-900", "RATCHET CLEANUP: src/big.ts is now 900 lines"},
@@ -512,7 +512,7 @@ func TestCobraExitThreeBrokenTargets(t *testing.T) {
 
 func TestCobraIncludesTestsAndDefaultSubdirectory(t *testing.T) {
 	t.Run("count-tests", func(t *testing.T) {
-		m := goFiles(7)
+		m := goFiles(10)
 		for i := 0; i < 12; i++ {
 			m[fmt.Sprintf("src/t%d_test.go", i)] = []byte("package fixture\n")
 		}
