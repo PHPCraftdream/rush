@@ -112,7 +112,7 @@ step "test files pair db.Connect/db.ConnectRead with db.Release (ref-counted poo
 bash "$HOOK_DIR/check_db_release_pairing.sh" || fail "unpaired db.Connect/db.ConnectRead in a test file -- see output above"
 step "no hand-written source file over 1000 lines (ratcheted allowlist)"
 bash "$HOOK_DIR/check_file_size.sh" || fail "file-size ratchet violated -- see output above"
-step "no code directory over 7 entries (ratcheted allowlist)"
+step "no code directory over 10 files or 10 child directories (ratcheted allowlist)"
 bash "$HOOK_DIR/check_dir_entries.sh" || fail "directory-entries ratchet violated -- see output above"
 step "package names are unique across the repository (ratcheted allowlist)"
 bash "$HOOK_DIR/check_pkg_names.sh" || fail "duplicate package names found -- see output above"
