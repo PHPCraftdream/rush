@@ -425,3 +425,17 @@ func TestOrchestratorRuleMarker_TracksWorkerAvailable(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, plain, OrchestratorRuleMarker, "no worker: no rule 7, no marker")
 }
+
+// TestInitializePrompt_UsesInitializeTemplate pins the template choice of the
+// one-shot initialization prompt (the constructors moved here from the agent
+// root together with their three embedded templates).
+//
+// Revert-check: building InitializePrompt from another embedded template turns
+// this red.
+func TestInitializePrompt_UsesInitializeTemplate(t *testing.T) {
+	store := testConfigStore(t)
+
+	got, err := InitializePrompt(store)
+	require.NoError(t, err)
+	require.Contains(t, got, "Analyze this codebase and create/update **"+store.Config().Options.InitializeAs+"**")
+}
