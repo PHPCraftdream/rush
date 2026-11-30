@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -30,7 +32,7 @@ var runCmd = &cobra.Command{
 	Use:     "run [prompt...]",
 	Args:    cobra.ArbitraryArgs,
 	Short:   "Run a single non-interactive prompt",
-	Long:    runLongHelp,
+	Long:    runLongHelp + "\n\nA stop refusal exits with code 75.",
 	Example: runExample,
 	RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 		// FIRST, before any slow boot work (config load, MCP init): if all
@@ -39,6 +41,9 @@ var runCmd = &cobra.Command{
 		// via CTRL_CLOSE_EVENT. See console_detach_windows.go — this kill
 		// is unavoidable from a ctrl handler and has hit runs mid-boot.
 		cliproc.MaybeDetachConsole()
+		if err := CheckNewWork(cmd); err != nil {
+			return err
+		}
 		var (
 			quiet, _            = cmd.Flags().GetBool("quiet")
 			verbose, _          = cmd.Flags().GetBool("verbose")
@@ -279,6 +284,13 @@ var runCmd = &cobra.Command{
 			if err := applyRunWorktreeDataDir(cmd, wt.mainRoot, sessionID); err != nil {
 				return err
 			}
+			cwd, err := os.Getwd()
+			if err != nil {
+				return fmt.Errorf("resolve worktree directory: %w", err)
+			}
+			if err := CheckWorktreeStop(cmd, cwd, dataFlag(cmd)); err != nil {
+				return err
+			}
 		}
 
 		a, err := setupRunApp(cmd, asJSON, sessionID)
@@ -388,10 +400,19 @@ var runCmd = &cobra.Command{
 		// the terminal stdout is buffered and flushed once after the owner's
 		// finalization record seals; flag off keeps the legacy path.
 		res, runErr := runfinish.RunGatedNonInteractive(ctx, a.Config().Options.AgentFinalizationEnabled(),
-			a.FinalizationTerminalGate, sessionID, os.Stdout,
+			a.FinalizationTerminalGate, sessionID, cmd.OutOrStdout(),
 			func(out io.Writer) (*app.RunResult, error) {
-				return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
+				return runWithFinalStopCheck(cmd, a.Config().Options.DataDirectory, lateStopSeam, func() (*app.RunResult, error) {
+					return a.RunNonInteractiveWithResult(ctx, out, prompt, overrides, hideSpinner, mode, sessionID, useLast)
+				})
 			})
+		if res != nil && res.ExitReason == "stopped" && res.Error != "" {
+			return StopError{Message: res.Error}
+		}
+		var stoppedErr *toolwrap.ErrStopped
+		if errors.As(runErr, &stoppedErr) {
+			return StopError{Message: stoppedErr.Error()}
+		}
 		// Fork patch: --fail-on-review maps a "fail" reviewer verdict
 		// to a dedicated exit code. Guarded by runErr == nil so a run
 		// that itself failed keeps its own error exit code, and by

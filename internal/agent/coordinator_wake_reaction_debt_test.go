@@ -18,6 +18,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -67,6 +68,70 @@ func (f *wakeDebtFixture) debtVisible(t *testing.T, ctx context.Context) bool {
 	visible, err := session.NewBatchStore(f.env.conn).BatchReactionVisibleDebtExists(ctx, f.sessID)
 	require.NoError(t, err)
 	return visible
+}
+
+func TestWakeSessionLocalStopQueuesRecheckWithoutLaunching(t *testing.T) {
+	t.Setenv("RUSH_GLOBAL_DIR", t.TempDir())
+	t.Setenv("RUSH_GLOBAL_DATA", t.TempDir())
+	t.Setenv("RUSH_GLOBAL_CONFIG", t.TempDir())
+	f := newWakeDebtFixtureNoIdleHook(t, "local-stop-wake")
+	f.claimAndFinish(t, context.Background(), "pending-wake")
+	stop := stopctl.Stop{End: time.Now().Add(time.Hour).UTC(), CreatedAt: time.Now().UTC(), Reason: "local maintenance", Scope: "local"}
+	require.NoError(t, stopctl.Write(f.env.workingDir, stop))
+	f.sa.dataDir = f.env.workingDir
+	require.NoError(t, f.coord.wakeSession(context.Background(), f.sessID, true))
+	require.Zero(t, f.requests.Load(), "local stop must hold this owner's wake")
+	f.coord.recheckMu.Lock()
+	_, queued := f.coord.recheckSet[f.sessID]
+	f.coord.recheckMu.Unlock()
+	require.True(t, queued, "wake must use the existing recheck retry")
+	row := readFixtureJobDebt(t, f.env.conn, f.sessID, "pending-wake")
+	require.Equal(t, "pending", row.Delivery, "stop admission must leave durable wake notice pending")
+
+	// Recheck is the retry mechanism: once the local record is lifted, one
+	// pass must launch the deferred wake, and a subsequent pass must not
+	// duplicate it.
+	require.NoError(t, stopctl.Remove(f.env.workingDir))
+	f.coord.RecheckPass(context.Background())
+	require.Eventually(t, func() bool { return f.requests.Load() == 1 }, 3*time.Second, 10*time.Millisecond,
+		"lifting stop should admit exactly one deferred provider turn")
+	f.coord.RecheckPass(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	require.EqualValues(t, 1, f.requests.Load(), "recheck passes must not replay an admitted wake")
+	require.Eventually(t, func() bool {
+		row := readFixtureJobDebt(t, f.env.conn, f.sessID, "pending-wake")
+		return row.Delivery == "done"
+	}, 3*time.Second, 10*time.Millisecond, "admitted Drain should consume the pending notice once")
+}
+
+func TestWakeSessionGlobalStopQueuesRecheckWithoutLaunching(t *testing.T) {
+	globalRoot := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_DIR", globalRoot)
+	t.Setenv("RUSH_GLOBAL_DATA", globalRoot+"/data")
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalRoot+"/config")
+	f := newWakeDebtFixtureNoIdleHook(t, "global-stop-wake")
+	f.claimAndFinish(t, context.Background(), "pending-global-wake")
+	stop := stopctl.Stop{End: time.Now().Add(time.Hour).UTC(), CreatedAt: time.Now().UTC(), Reason: "global maintenance", Scope: "global"}
+	globalData := globalRoot + "/data"
+	require.NoError(t, stopctl.Write(globalData, stop))
+	f.sa.dataDir = f.env.workingDir
+	require.NoError(t, f.coord.wakeSession(context.Background(), f.sessID, true))
+	require.Zero(t, f.requests.Load(), "global stop must hold this owner's wake")
+	f.coord.recheckMu.Lock()
+	_, queued := f.coord.recheckSet[f.sessID]
+	f.coord.recheckMu.Unlock()
+	require.True(t, queued)
+	row := readFixtureJobDebt(t, f.env.conn, f.sessID, "pending-global-wake")
+	require.Equal(t, "pending", row.Delivery)
+
+	require.NoError(t, stopctl.Remove(globalData))
+	f.coord.RecheckPass(context.Background())
+	require.Eventually(t, func() bool { return f.requests.Load() == 1 }, 3*time.Second, 10*time.Millisecond,
+		"lifting global stop should admit exactly one deferred provider turn")
+	require.Eventually(t, func() bool {
+		row := readFixtureJobDebt(t, f.env.conn, f.sessID, "pending-global-wake")
+		return row.Delivery == "done"
+	}, 3*time.Second, 10*time.Millisecond, "admitted Drain should consume the pending notice once")
 }
 
 func newWakeDebtFixture(t *testing.T, title string) *wakeDebtFixture {

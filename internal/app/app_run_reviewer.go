@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,52 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/charmbracelet/x/ansi"
 )
+
+// reviewerToolCalls counts the tool calls the REVIEW turn made itself: the
+// ToolCall parts of assistant rows that come after the LAST user row
+// carrying reviewerPassMarker (the review prompt). Whatever the
+// orchestrator's earlier turns called is deliberately excluded — a pass has
+// to be earned by this turn's own reads, and the transcript is the only
+// witness that can say it happened (§1.1, §5).
+//
+// msgs are read in list order: message.Service.List is a deterministic
+// oldest-first total order ((created_at ASC, rowid ASC) in
+// internal/db/sql/messages.sql). A copy is sorted by CreatedAt anyway, so a
+// caller handing over rows from any other source still gets the
+// chronologically LAST marker row, with the caller's own order breaking
+// ties (SliceStable) instead of a second, arbitrary reordering.
+func reviewerToolCalls(msgs []message.Message) int {
+	ordered := make([]message.Message, len(msgs))
+	copy(ordered, msgs)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].CreatedAt < ordered[j].CreatedAt })
+
+	markerAt := -1
+	for i := range ordered {
+		if ordered[i].Role != message.User {
+			continue
+		}
+		if strings.Contains(messageText(ordered[i]), reviewerPassMarker) {
+			markerAt = i
+		}
+	}
+	if markerAt < 0 {
+		// No review turn in this transcript: nothing the reviewer itself
+		// did, which is exactly the "unverified" answer.
+		return 0
+	}
+	calls := 0
+	for i := markerAt + 1; i < len(ordered); i++ {
+		if ordered[i].Role != message.Assistant {
+			continue
+		}
+		for _, p := range ordered[i].Parts {
+			if _, ok := p.(message.ToolCall); ok {
+				calls++
+			}
+		}
+	}
+	return calls
+}
 
 // executeRunLoop carries the state ExecuteRun's event loop reads, split
 // into per-invocation fields (identical across both phases) and

@@ -76,6 +76,7 @@ Companion CLI subcommands for scripting and CI:
                           also defers tests to the orchestrator's phase 2.
   - ` + "`rush system-prompt`" + `   print the system prompt that would be sent.
   - ` + "`rush ping`" + `            health-check (verify API connectivity).
+  - ` + "`rush stop`" + `            temporarily refuse new run/lock-run work.
   - ` + "`rush lock`" + ` / ` + "`rush unlock`" + ` protect or restore settings.
 
 See the FLAGS section below for every top-level flag (--color-scheme,
@@ -241,6 +242,7 @@ authenticate — it is never transmitted as part of the URL.
 	addMachineLockCommands(lock)
 	root.AddCommand(
 		lock,
+		reports.NewStopCommand(),
 		settingsctl.NewLockCmd(),
 		settingsctl.NewUnlockCmd(),
 		run.NewRunCmd(),

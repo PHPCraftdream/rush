@@ -1,6 +1,6 @@
 //go:build !windows
 
-package tools
+package regularopen
 
 import (
 	"errors"
@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-// osFailureIsFatal splits the residual OS errors of the stat/read sites in
+// IsFatalOSFailure splits the residual OS errors of the stat/read sites in
 // this package (view.go, edit.go, write.go, multiedit.go) by the
 // retry-invariance criterion of the tool error contract in tools.go: fatal
 // if and only if no resent input and no passage of time would make the
@@ -26,7 +26,7 @@ import (
 // proof of retry-invariance before a failure may end the run, and an
 // unclassified errno proves nothing. The Windows twin of this split, over
 // native Win32 codes, lives in os_failure_windows.go.
-func osFailureIsFatal(err error) bool {
+func IsFatalOSFailure(err error) bool {
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
 		switch errno {
@@ -37,14 +37,14 @@ func osFailureIsFatal(err error) bool {
 	return false
 }
 
-// configureRunCommandProcess makes a run_command child a process-group
+// ConfigureRunCommandProcess makes a run_command child a process-group
 // leader and replaces os/exec's default ctx-cancellation kill (which only
 // signals the direct child) with a whole-group SIGKILL, so job_kill and the
 // terminate_and_wake timeout (task #1023 §3) take down every descendant the
 // program spawns, not just itself. Mirrors
 // internal/agent/tools/mcp/process_unix.go's configureStdioProcess -- same
 // orphan-leak shape, same fix.
-func configureRunCommandProcess(cmd *exec.Cmd) {
+func ConfigureRunCommandProcess(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}

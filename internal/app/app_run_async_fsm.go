@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 )
 
 // The `rush run` loop as an explicit state machine
@@ -777,6 +778,10 @@ func (l *cliLoop) exitPrecheck(err error) (*RunResult, error) {
 // classification wins when it carries one (a peak-hours refusal carries
 // "peak_hours"); everything else stays "error".
 func incompleteExitReason(err error) string {
+	var stopped *toolwrap.ErrStopped
+	if errors.As(err, &stopped) {
+		return "stopped"
+	}
 	var inc *runIncompleteError
 	if errors.As(err, &inc) && inc.Reason != "" {
 		return inc.Reason

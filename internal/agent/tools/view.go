@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -222,7 +224,7 @@ func NewViewTool(
 				if isSharingViolation(err) {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Cannot read %s: %v", filePath, err)), nil
 				}
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error accessing file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -251,7 +253,7 @@ func NewViewTool(
 			isSupportedImage, mimeType := getImageMimeType(anchor.rootPath())
 			file, openErr := openOwnedRegularAnchorFile(ctx, anchor)
 			if openErr != nil {
-				if osFailureIsFatal(openErr) {
+				if regularopen.IsFatalOSFailure(openErr) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error opening file: %w", openErr)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -272,7 +274,7 @@ func NewViewTool(
 						return fantasy.NewTextErrorResponse(fmt.Sprintf("Image file is too large (%d bytes). Maximum size is %d bytes",
 							tooLarge.Size, tooLarge.Max)), nil
 					}
-					if osFailureIsFatal(readErr) {
+					if regularopen.IsFatalOSFailure(readErr) {
 						return fantasy.ToolResponse{}, fmt.Errorf("error reading image file: %w", readErr)
 					}
 					return fantasy.NewTextErrorResponse(fmt.Sprintf(
@@ -302,7 +304,7 @@ func NewViewTool(
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Content section is too large (%d bytes). Maximum size is %d bytes",
 						tooLarge.Size, tooLarge.Max)), nil
 				}
-				if osFailureIsFatal(err) {
+				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error reading file: %w", err)
 				}
 				return fantasy.NewTextErrorResponse(fmt.Sprintf(

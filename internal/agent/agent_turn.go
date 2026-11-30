@@ -62,7 +62,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if authorityErr != nil {
 		return nil, SessionAgentCall{}, false, authorityErr
 	}
-	ctx = restoredCtx
+	// Stop records are checked at each provider/tool boundary; this checker
+	// is immutable and shared with descendants through the call context.
+	stopChecker := &toolwrap.StopChecker{DataDirectory: a.dataDir}
+	ctx = toolwrap.WithStopChecker(restoredCtx, stopChecker)
 	// A real turn is starting: any stale keep-alive scheduled for this
 	// session's prior idle state is moot and must not race this turn's own
 	// request.
@@ -146,6 +149,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// turns marking "their" last tool wrote the same field (a real -race
 	// finding). See toolwrap.WithProviderOptionsOnLast.
 	recoveryTools := append([]fantasy.AgentTool{}, agentTools...)
+	agentTools = toolwrap.WithStopGate(agentTools, stopChecker, a.effectiveStopToolGrace())
 	agentTools = toolwrap.WithProviderOptionsOnLast(agentTools, a.getCacheControlOptions())
 	fatalTools := &toolwrap.FatalToolCollector{}
 	agentTools = toolwrap.WithFatalToolErrors(agentTools, fatalTools)
@@ -386,6 +390,33 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	ctx = withActivityNotify(ctx, lk)
 
 	genCtx, cancel := context.WithCancel(ctx)
+	watchCtx := genCtx // Capture the immutable generation context before later local reassignment.
+	var toolFlights turnstep.ToolFlightCount
+	stopObserved := make(chan error, 1)
+	stopWatchDone := make(chan struct{})
+	go func() {
+		defer close(stopWatchDone)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				if stopped, ok := stopChecker.Check(); ok {
+					select {
+					case stopObserved <- &toolwrap.ErrStopped{Stop: stopped}:
+					default:
+					}
+					if toolFlights.LatchStop() {
+						cancel()
+					}
+					return
+				}
+			}
+		}
+	}()
+	defer func() { cancel(); <-stopWatchDone }()
 	// Overwrite the placeholder no-op CancelFunc that tryReserveSession
 	// stored in Run() with the real one for this turn. The reservation
 	// itself (i.e. the map entry existing at all under call.SessionID) is
@@ -467,8 +498,14 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	genCtx = withWatchdogBump(genCtx, wd.Bump)
 	// toolStarted/toolFinished bracket tool execution so the watchdog pauses
 	// its idle timer while a (possibly long) tool runs — see watchdog.StreamWatchdog.
-	toolStarted := wd.ToolStarted
-	toolFinished := wd.ToolFinished
+	toolStarted := func() {
+		toolFlights.Started()
+		wd.ToolStarted()
+	}
+	toolFinished := func() {
+		wd.ToolFinished()
+		toolFlights.Finished(cancel)
+	}
 	// Defer order matters: <-wd.Done is deferred FIRST so it runs LAST
 	// (LIFO), AFTER cancel() has signalled the goroutine to exit.
 	// Without this the wait would deadlock the function return.
@@ -648,6 +685,11 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		stall.ArmAttemptCancel(attemptCancel)
 		var streamErr error
 		result, streamErr = agent.Stream(attemptCtx, ts.streamCall(attemptHistory, attemptFiles, maxOutputTokens))
+		select {
+		case stoppedErr := <-stopObserved:
+			streamErr = stoppedErr
+		default:
+		}
 		attemptCancel()
 		// A tool's Go error ends the turn and is the turn's error.
 		if fatal := fatalTools.Take(); fatal != nil {
@@ -691,6 +733,11 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// so subsequent calls hit the nil guard and return immediately (no
 	// second wait, no double-close).
 	ts.stopCheckpoint()
+	select {
+	case stoppedErr := <-stopObserved:
+		err = stoppedErr
+	default:
+	}
 	err = normalizeTurnError(err)
 	if err != nil {
 		return ts.handleStreamFailure(result, err, userMessageCreated)
