@@ -10,6 +10,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -252,7 +253,7 @@ type RunRequest struct {
 	// reviewer turn, because ExecuteRun's mutation-free follow-up calls
 	// (reviewerTurn/Drain) do not re-run the first turn's setup. Nil for every
 	// call that is not a `rush run` loop's first turn.
-	reviewBasis *reviewBasis
+	reviewBasis *review.ReviewBasis
 	// onTurnSubmitted runs right before the turn is launched: every setup step
 	// that can fail has passed. It lets the loop tell a first turn that never
 	// reached the model from one that ran and failed.

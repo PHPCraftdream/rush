@@ -1,4 +1,4 @@
-package app
+package review
 
 import (
 	"strings"
@@ -106,7 +106,7 @@ func TestCommandResultsFromTranscriptBatchCompletion(t *testing.T) {
 	t.Run("finished notice is exit zero, known", func(t *testing.T) {
 		t.Parallel()
 		notice := batchNotice("finished.", "ok")
-		got := commandResults(msgs("Async bash job j1 started.", notice), since)
+		got := CommandResults(msgs("Async bash job j1 started.", notice), since)
 		require.Len(t, got, 1)
 		require.True(t, got[0].Async)
 		require.Equal(t, 0, got[0].Exit)
@@ -116,7 +116,7 @@ func TestCommandResultsFromTranscriptBatchCompletion(t *testing.T) {
 	t.Run("failed notice with exit tail carries the code", func(t *testing.T) {
 		t.Parallel()
 		notice := batchNotice("failed.", "boom\nExit code 5")
-		got := commandResults(msgs("Async bash job j1 started.", notice), since)
+		got := CommandResults(msgs("Async bash job j1 started.", notice), since)
 		require.Len(t, got, 1)
 		require.Equal(t, 5, got[0].Exit)
 		require.True(t, got[0].Known)
@@ -189,7 +189,7 @@ func TestEvidenceCommandSectionAsyncNotices(t *testing.T) {
 				},
 			}
 			var b strings.Builder
-			writeEvidenceCommandSection(&b, msgs, 1000)
+			EvidenceCommandSection(&b, msgs, 1000)
 			require.Contains(t, b.String(), "$ go test ./... "+tc.want)
 		})
 	}
