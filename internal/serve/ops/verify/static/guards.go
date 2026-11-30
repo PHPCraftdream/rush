@@ -80,7 +80,7 @@ func Run(root string, paths []string, countTests bool, invoke InvokeFunc) ([]Res
 		return nil, fmt.Errorf("no tracked source inputs")
 	}
 	results := []Result{
-		directoryGuard("dir-entries", all, entry, 7, countTests),
+		entriesGuard(all, entry, 10, 10, countTests),
 		directoryGuard("dir-files", all, dirFiles, 21, true),
 		sizeGuard("file-size", all, size1000, 1000),
 		sizeGuard("file-size-900", all, size900, 900),
@@ -114,6 +114,8 @@ func isTest(p string) bool {
 	return strings.HasSuffix(p, "_test.go") || strings.HasSuffix(p, ".test.ts") || strings.HasSuffix(p, ".test.tsx") || strings.HasSuffix(p, ".spec.ts") || strings.HasSuffix(p, ".spec.tsx")
 }
 
+// directoryGuard is the dir-files guard: at most limit code files per
+// directory (tests counted), ratcheted by file count.
 func directoryGuard(name string, all map[string]sourceFile, allow map[string]int, limit int, countTests bool) Result {
 	started := time.Now()
 	r := Result{Name: name, Status: "pass"}
@@ -131,25 +133,7 @@ func directoryGuard(name string, all map[string]sourceFile, allow map[string]int
 		if parent == "" {
 			continue
 		}
-		if name == "dir-entries" {
-			for i := 1; i < len(parts); i++ {
-				d := strings.Join(parts[:i], "/")
-				if !dirs[d] {
-					dirs[d] = true
-					if i > 1 {
-						counts[strings.Join(parts[:i-1], "/")]++
-					}
-				}
-			}
-		} else {
-			dirs[parent] = true
-		}
-		if name == "dir-entries" && !countTests && isTest(p) {
-			continue
-		}
-		if name == "dir-entries" && isTest(p) {
-			dirs[parent] = true
-		}
+		dirs[parent] = true
 		if f.generated {
 			generated++
 			continue
@@ -168,30 +152,82 @@ func directoryGuard(name string, all map[string]sourceFile, allow map[string]int
 	for _, d := range keys {
 		n := counts[d]
 		if n > limit {
-			if name == "dir-entries" {
-				if previous, ok := allow[d]; !ok {
-					r.add(fmt.Sprintf("TOO MANY ENTRIES: %s has %d elements (max %d)", d, n, limit))
-				} else if n > previous {
-					r.add(fmt.Sprintf("RATCHET VIOLATION: %s grew to %d elements (allowlist records %d)", d, n, previous))
-				}
-			} else if previous, ok := allow[d]; !ok {
+			if previous, ok := allow[d]; !ok {
 				r.add(fmt.Sprintf("TOO MANY FILES: %s has %d code files (max %d)", d, n, limit))
 			} else if n > previous {
 				r.add(fmt.Sprintf("RATCHET VIOLATION: %s grew to %d code files (allowlist records %d)", d, n, previous))
 			}
 		} else if _, ok := allow[d]; ok {
-			if name == "dir-entries" {
-				r.add(fmt.Sprintf("RATCHET CLEANUP: %s is now %d elements (max %d); remove it from allowlist", d, n, limit))
-			} else {
-				r.add(fmt.Sprintf("RATCHET CLEANUP: %s is now %d code files (max %d); remove it from allowlist", d, n, limit))
-			}
+			r.add(fmt.Sprintf("RATCHET CLEANUP: %s is now %d code files (max %d); remove it from allowlist", d, n, limit))
 		}
 	}
 	r.Files = fileCount
-	if name == "dir-entries" && countTests {
-		r.Summary = fmt.Sprintf("%d code directories checked, %d element file(s) counted, %d generated skipped (test files counted)", r.Directories, r.Files, generated)
-	} else {
-		r.Summary = fmt.Sprintf("%d code directories checked, %d element file(s) counted, %d generated skipped", r.Directories, r.Files, generated)
+	r.Summary = fmt.Sprintf("%d code directories checked, %d element file(s) counted, %d generated skipped", r.Directories, r.Files, generated)
+	r.DurationMS = time.Since(started).Milliseconds()
+	return r
+}
+
+// entriesGuard is the dir-entries guard, the native mirror of
+// .githooks/check_dir_entries.sh: a code directory may hold at most maxFiles
+// source files and at most maxDirs child code directories (two separate
+// limits). Its excess is max(0, files-maxFiles) + max(0, dirs-maxDirs); the
+// allowlist records each directory's excess and is a ratchet over it.
+func entriesGuard(all map[string]sourceFile, allow map[string]int, maxFiles, maxDirs int, countTests bool) Result {
+	started := time.Now()
+	r := Result{Name: "dir-entries", Status: "pass"}
+	dirs := map[string]bool{}
+	childDirs := map[string]int{}
+	files := map[string]int{}
+	generated := 0
+	for _, p := range sorted(all) {
+		if ignored(p) {
+			continue
+		}
+		parts := strings.Split(p, "/")
+		if len(parts) < 2 {
+			continue
+		}
+		for i := 1; i < len(parts); i++ {
+			d := strings.Join(parts[:i], "/")
+			if !dirs[d] {
+				dirs[d] = true
+				if i > 1 {
+					childDirs[strings.Join(parts[:i-1], "/")]++
+				}
+			}
+		}
+		if !countTests && isTest(p) {
+			continue
+		}
+		if all[p].generated {
+			generated++
+			continue
+		}
+		files[strings.Join(parts[:len(parts)-1], "/")]++
+		r.Files++
+	}
+	keys := make([]string, 0, len(dirs))
+	for d := range dirs {
+		keys = append(keys, d)
+	}
+	sort.Strings(keys)
+	r.Directories = len(keys)
+	for _, d := range keys {
+		nFiles, nDirs := files[d], childDirs[d]
+		excess := max(0, nFiles-maxFiles) + max(0, nDirs-maxDirs)
+		previous, listed := allow[d]
+		switch {
+		case excess > 0 && !listed:
+			r.add(fmt.Sprintf("TOO MANY ENTRIES: %s has %d files (max %d) and %d child directories (max %d), an excess of %d, and is not in the allowlist; split it into subdirectories, or record its CURRENT excess as \"%s %d\" in the allowlist", d, nFiles, maxFiles, nDirs, maxDirs, excess, d, excess))
+		case excess > previous && listed:
+			r.add(fmt.Sprintf("RATCHET VIOLATION: %s grew to an excess of %d (%d files, %d child directories; limits %d and %d; allowlist records %d); shrink it back under its recorded excess", d, excess, nFiles, nDirs, maxFiles, maxDirs, previous))
+		case excess == 0 && listed:
+			r.add(fmt.Sprintf("RATCHET CLEANUP: %s is now within the limits (%d files, %d child directories; max %d and %d) -- remove it from the allowlist", d, nFiles, nDirs, maxFiles, maxDirs))
+		}
+	}
+	r.Summary = fmt.Sprintf("%d code directories checked, %d element file(s) counted, %d generated skipped", r.Directories, r.Files, generated)
+	if countTests {
+		r.Summary += " (test files counted)"
 	}
 	r.DurationMS = time.Since(started).Milliseconds()
 	return r
