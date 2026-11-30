@@ -184,7 +184,7 @@ jobs:
       - name: self-test file-size guard
         if: runner.os == 'Linux'
         run: bash .githooks/check_file_size_selftest.sh
-      - name: no code directory over 7 entries (ratchet allowlist)
+      - name: no code directory over 10 files or 10 child directories (ratchet allowlist)
         if: runner.os == 'Linux'
         run: bash .githooks/check_dir_entries.sh
       - name: self-test dir-entries guard
