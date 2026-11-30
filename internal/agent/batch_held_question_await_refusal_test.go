@@ -540,7 +540,7 @@ func TestWorkerAwaitBreaksOnRealPublicationMidWait(t *testing.T) {
 	// marker-child id is the worker session itself).
 	commitMarkerNotice(t, env.conn, worker, nodeID, worker, 77)
 	tl.addf("real question published mid-wait: node=%s token=77 child=%s", nodeID, worker)
-	c.driverHints.bumpHint(worker)
+	c.driverHints.BumpHint(worker)
 	select {
 	case r := <-done:
 		tl.addf("hint evaluation: err=%v blocked=%v timed_out=%v", r.err, r.res.Blocked, r.res.TimedOut)

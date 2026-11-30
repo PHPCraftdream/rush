@@ -315,11 +315,11 @@ func (g drainAccountGovernor) ResetGate(sid string)       { g.host.arbiter().res
 func (g drainAccountGovernor) AddToRecheckSet(sid string) { g.host.addToRecheckSet(sid) }
 
 func (g drainAccountGovernor) IsExternalDriver(sid string) bool {
-	return g.host.driverHints().isExternalDriver(sid)
+	return g.host.driverHints().IsExternalDriver(sid)
 }
 
 func (g drainAccountGovernor) HintSeqOf(sid string) uint64 {
-	return g.host.driverHints().hintSeqOf(sid)
+	return g.host.driverHints().HintSeqOf(sid)
 }
 
 func (g drainAccountGovernor) IsUnauthorized(err error) bool { return g.host.isUnauthorized(err) }
