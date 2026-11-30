@@ -503,3 +503,17 @@ func ReadBatchScopeFacts(ctx context.Context, deps BatchScopeDeps) BatchScopeFac
 	f.Complete = true
 	return f
 }
+
+// RebuiltChildQuestionState reports whether a rebuilt session is a durable
+// delegation child. A rebuilt delegation has no live answer binding.
+func RebuiltChildQuestionState(
+	ctx context.Context,
+	sessionID string,
+	isDurableChild func(context.Context, string) (bool, error),
+) (bool, error) {
+	delegated, err := isDurableChild(ctx, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("resolve rebuilt question policy: %w", err)
+	}
+	return delegated, nil
+}

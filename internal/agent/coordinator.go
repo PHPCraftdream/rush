@@ -315,7 +315,7 @@ func NewCoordinator(
 	execCaps SessionExecutionCapabilities,
 	backgroundManagers ...*shellbg.BackgroundShellManager,
 ) (Coordinator, error) {
-	p, err := coderPrompt(prompt.WithWorkingDir(cfg.WorkingDir()))
+	p, err := prompt.CoderPrompt(prompt.WithWorkingDir(cfg.WorkingDir()))
 	if err != nil {
 		return nil, err
 	}

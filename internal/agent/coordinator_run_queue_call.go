@@ -9,6 +9,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
@@ -24,6 +25,18 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 )
+
+// A rebuilt delegation has no live answer binding.
+func (c *coordinator) rebuiltChildQuestionState(ctx context.Context, sessionID string) (*batchChildQuestionState, error) {
+	delegated, err := batchflow.RebuiltChildQuestionState(ctx, sessionID, c.isDurableDelegationChild)
+	if err != nil {
+		return nil, err
+	}
+	if !delegated {
+		return nil, nil
+	}
+	return &batchChildQuestionState{Route: false}, nil
+}
 
 // Durable run-queue call rebuild and execution for the RunQueuePump.
 // Extracted from coordinator_interrupt.go — pure code move, bodies unchanged.

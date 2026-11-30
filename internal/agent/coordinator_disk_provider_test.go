@@ -374,7 +374,7 @@ func TestBuildTools_SubAgentInheritsCallerDiskProvider(t *testing.T) {
 
 	ctxProvider := WithCallOptions(t.Context(), &CallOptions{FolderScope: &scope, DiskProvider: fake})
 
-	tp, err := taskPrompt(prompt.WithWorkingDir(env.workingDir))
+	tp, err := prompt.TaskPrompt(prompt.WithWorkingDir(env.workingDir))
 	require.NoError(t, err)
 
 	subAgent, err := coord.buildAgent(ctxProvider, tp, taskCfg, true)
