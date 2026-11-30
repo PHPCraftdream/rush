@@ -3,7 +3,7 @@
 //     command, so a git warning became a branch name or a status entry;
 //   - C9-19: the whole-block cap was compared in BYTES while the
 //     per-section caps are in runes, halving the real cap for Cyrillic.
-package app
+package review
 
 import (
 	"context"
@@ -32,9 +32,9 @@ func cyrPath(i, wantRunes int) string {
 // cyrillicSnapshots builds two snapshots whose n rows print Cyrillic paths of
 // pathRunes runes each: identical status columns but moved numstat, so every
 // path counts both as changed during the run and as dirty before it.
-func cyrillicSnapshots(n, pathRunes int) (before, after gitSnapshot) {
-	before = gitSnapshot{OK: true, Head: "aaaaaaa", Branch: "main", Status: map[string]string{}, Numstat: map[string]string{}}
-	after = gitSnapshot{OK: true, Head: "bbbbbbb", Branch: "main", Status: map[string]string{}, Numstat: map[string]string{}}
+func cyrillicSnapshots(n, pathRunes int) (before, after GitSnapshot) {
+	before = GitSnapshot{OK: true, Head: "aaaaaaa", Branch: "main", Status: map[string]string{}, Numstat: map[string]string{}}
+	after = GitSnapshot{OK: true, Head: "bbbbbbb", Branch: "main", Status: map[string]string{}, Numstat: map[string]string{}}
 	for i := range n {
 		path := cyrPath(i, pathRunes)
 		before.Status[path] = " M"
@@ -46,27 +46,27 @@ func cyrillicSnapshots(n, pathRunes int) (before, after gitSnapshot) {
 }
 
 // cyrillicBasis carries a Cyrillic request above the 1500-rune request cap,
-// so the request section prints exactly reviewEvidenceRequestRunes runes.
-func cyrillicBasis(before gitSnapshot) *reviewBasis {
-	return &reviewBasis{
+// so the request section prints exactly ReviewEvidenceRequestRunes runes.
+func cyrillicBasis(before GitSnapshot) *ReviewBasis {
+	return &ReviewBasis{
 		Start:      time.Unix(5000, 0),
 		Prompt:     strings.Repeat("Проверить отчёт и исправления. ", 50),
-		WorkingDir: "unused: buildReviewEvidence is pure",
+		WorkingDir: "unused: BuildReviewEvidence is pure",
 		Before:     before,
 	}
 }
 
 // C9-19, fitting half: a block of ~4600 runes but ~8800 bytes must NOT be
-// truncated — the cap is reviewEvidenceMaxChars RUNES, matching the
+// truncated — the cap is ReviewEvidenceMaxChars RUNES, matching the
 // per-section caps. The old byte comparison cut it and dropped the note.
 func TestReviewEvidence_CyrillicBlockFitsUnderRuneCap(t *testing.T) {
 	before, after := cyrillicSnapshots(20, 60)
 
-	out := buildReviewEvidence(cyrillicBasis(before), after, nil, nil)
+	out := BuildReviewEvidence(cyrillicBasis(before), after, nil, nil)
 
-	require.Greater(t, len(out), reviewEvidenceMaxChars,
+	require.Greater(t, len(out), ReviewEvidenceMaxChars,
 		"the fixture must exceed the cap in BYTES for this test to say anything")
-	require.LessOrEqual(t, utf8.RuneCountInString(out), reviewEvidenceMaxChars,
+	require.LessOrEqual(t, utf8.RuneCountInString(out), ReviewEvidenceMaxChars,
 		"the fixture must stay within the cap in RUNES for this test to say anything")
 	require.NotContains(t, out, "(evidence truncated)")
 	require.True(t, strings.HasSuffix(out,
@@ -74,16 +74,16 @@ func TestReviewEvidence_CyrillicBlockFitsUnderRuneCap(t *testing.T) {
 		"the closing note survives when the block fits its rune cap")
 }
 
-// C9-19, cutting half: past reviewEvidenceMaxChars RUNES the block is cut at
-// a rune boundary and closed with the marker, exactly reviewEvidenceMaxChars
+// C9-19, cutting half: past ReviewEvidenceMaxChars RUNES the block is cut at
+// a rune boundary and closed with the marker, exactly ReviewEvidenceMaxChars
 // runes long.
 func TestReviewEvidence_RuneCapTruncatesAtRuneBoundary(t *testing.T) {
 	before, after := cyrillicSnapshots(40, 95)
 
-	out := buildReviewEvidence(cyrillicBasis(before), after, nil, nil)
+	out := BuildReviewEvidence(cyrillicBasis(before), after, nil, nil)
 
-	require.Equal(t, reviewEvidenceMaxChars, utf8.RuneCountInString(out),
-		"a capped block is exactly reviewEvidenceMaxChars runes")
+	require.Equal(t, ReviewEvidenceMaxChars, utf8.RuneCountInString(out),
+		"a capped block is exactly ReviewEvidenceMaxChars runes")
 	require.True(t, utf8.ValidString(out), "the cut must never split a UTF-8 sequence")
 	require.True(t, strings.HasSuffix(out, "(evidence truncated)\n</review_evidence>"),
 		"a capped block ends with the truncation marker")
@@ -122,7 +122,7 @@ func TestReviewEvidence_GitStderrIsNotParsedAsPorcelain(t *testing.T) {
 	}
 	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	snap := readGitSnapshot(context.Background(), dir)
+	snap := ReadGitSnapshot(context.Background(), dir)
 
 	require.True(t, snap.OK, "the fake git exits zero, so the snapshot must be OK")
 	require.Equal(t, "main", snap.Branch, "the branch header, not a stderr warning")
