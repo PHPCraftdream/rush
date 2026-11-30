@@ -538,6 +538,7 @@ func deleteSessionRows(ctx context.Context, tx *sql.Tx, qtx *db.Queries, svc *se
 	return nil
 }
 
+// CreateAgentToolSessionID creates a session ID for agent tool sessions using the format "messageID$$toolCallID"
 func (s *service) CreateAgentToolSessionID(messageID, toolCallID string) string {
 	return fmt.Sprintf("%s$$%s", messageID, toolCallID)
 }
@@ -709,6 +710,10 @@ func (s *service) LowerAgentDepth(ctx context.Context, sessionID string, remaini
 }
 
 var _ AgentDepthStore = (*service)(nil)
+
+// Durable queued-work purge for stopped sessions (task #1153): removes every
+// row that could make the next process's RunQueuePump resurrect a session
+// the operator stopped via kill / cancel / reset --force.
 
 // PurgedQueuedWork reports how many durable queued-work rows of one session
 // were removed by PurgeQueuedWorkForSession, per table.

@@ -524,7 +524,8 @@ rush sessions purge 7d --yes --no-reclaim
 	Args: cobra.ExactArgs(1),
 }
 
-// sessionsPurgeFlagsOnce registers flags once.
+// sessionsPurgeFlagsOnce registers the purge flags exactly once (moved from
+// the root sessions.go once-block).
 var sessionsPurgeFlagsOnce sync.Once
 
 // NewSessionsPurgeCmd returns a fresh purge command.
@@ -555,6 +556,7 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 
 	// Parse the glob before opening the store.
 	if matching != "" {
+		// Validate the glob early so a typo doesn't cost a whole pass.
 		if _, err := filepath.Match(matching, "probe"); err != nil {
 			return fmt.Errorf("--matching: invalid glob %q: %w", matching, err)
 		}
@@ -679,7 +681,10 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 }
 
 // parseAge preserves the historical command helper while sharing the one
-// duration grammar with config validation.
+// duration grammar with config validation: s/sec, min, h, d, w, m/mo/mon
+// (=30d), y (=365d). Pure-Go time.ParseDuration treats "m" as minutes; the
+// override is intentional because "1m" almost always means "1 month" in the
+// session-lifetime context.
 func parseAge(s string) (time.Duration, error) {
 	return config.ParseAutoPurgeDuration(s)
 }

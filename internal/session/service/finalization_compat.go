@@ -707,6 +707,17 @@ func (g pollingFinalizationTerminalGate) AwaitSealed(ctx context.Context, ownerS
 	}
 }
 
+// CreateTaskSession creates the durable per-delegation session row keyed by
+// toolCallID (deterministic: the batch delegation binds the child session
+// under the SAME id, doc sec.3.8). Idempotent for a repeated
+// call naming the SAME (toolCallID, parentSessionID) pair -- closes task
+// #1038: a delegation whose claim already committed the row (e.g. a retried
+// tool call, or an ASYNC-01 dead-host recovery that reused the id) must get
+// the EXISTING session back, not a UNIQUE-constraint error. A toolCallID
+// that already exists under a DIFFERENT parent stays an error -- id reuse
+// across unrelated parents is never silently accepted. The parent must exist:
+// the row is inserted in the same transaction that checks it, so a parent
+// deleted by session expiry cannot be left with an orphan child.
 func (s *service) CreateTaskSession(ctx context.Context, toolCallID, parentSessionID, title string) (Session, error) {
 	return s.createTaskSession(ctx, toolCallID, parentSessionID, title)
 }
@@ -778,7 +789,7 @@ func (s *service) createTaskSession(ctx context.Context, toolCallID, parentSessi
 		}
 		return Session{}, fmt.Errorf("check task session parent: %w", err)
 	}
-	created, err := qtx.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{ID: toolCallID, ParentSessionID: sql.NullString{String: parentSessionID, Valid: true}, Title: title, CostParentID: parentSessionID}))
+	created, err := qtx.CreateSession(ctx, s.bindWorkspace(db.CreateSessionParams{ID: toolCallID, ParentSessionID: sql.NullString{String: parentSessionID, Valid: true}, Title: title, CostParentID: parentSessionID})) // the delegation edge IS the cost-tree edge (#1130): set once, never re-pointed
 	if err != nil {
 		if !isSessionsIDUniqueConstraintError(err) {
 			return Session{}, err

@@ -22,6 +22,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// Ownership note: sessions purge and expire are implemented with other
+// lock-family commands; setup and maintenance helpers are qualified through
+// cmdkit and sesskit, and output uses cliout.
 func reclaimOwnHostID(a *app.App) string {
 	if a == nil || a.BatchHostStore() == nil {
 		return ""
