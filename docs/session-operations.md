@@ -2,7 +2,9 @@
 
 Rush records separate facts for a model turn, the session that owns it, and any batch/task execution. A message finish, session status, batch state, and physical process exit are not interchangeable completion signals.
 
-## Session lifecycle and completion
+## Automatic expiry
+
+`options.auto_purge_enabled` is reserved and currently has no automatic trigger (default off). `options.auto_purge_max_age` defaults to `30d` and must be at least `1d`. The explicit `rush sessions expire` command applies the expiry policy. Preview first with `rush sessions expire --dry-run`; deletion requires `--yes`. The whole delegation tree is treated as one candidate and any recent activity, live/unknown lock or unfinished work keeps it. Automatic startup expiry is intentionally not included until activity checks and bounded transactional deletion can be made race-safe.
 
 A session lock is held during a turn, then released between turns. A released or missing lock by itself does not prove the session ended: a live `rush run` driver, a running own job, a live delegation, or an open one-shot wake schedule can keep the session active. Use `sessions why` to inspect combined session and batch evidence, `sessions watch` to follow activity while a lock or live work remains, and `sessions locks` to inspect lock files; no single one is a physical-process or batch-completion oracle.
 

@@ -298,7 +298,6 @@ var runCmd = &cobra.Command{
 			return err
 		}
 		defer a.Shutdown()
-
 		// resolveSessionID handles the lookup path (exact id / hash prefix).
 		// If it fails to find anything we fall through with the raw value:
 		// resolveSession's get-or-create branch will create a session

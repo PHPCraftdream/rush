@@ -393,6 +393,17 @@
     },
     "Options": {
       "properties": {
+        "auto_purge_enabled": {
+          "type": "boolean",
+          "description": "Reserved; automatic session-tree cleanup is not currently triggered. Off by default.",
+          "default": false
+        },
+        "auto_purge_max_age": {
+          "type": "string",
+          "description": "Reserved for future automatic cleanup; minimum 1d.",
+          "default": "30d",
+          "examples": ["45d"]
+        },
         "reviewer_session_mode": {
           "type": "string",
           "enum": [
