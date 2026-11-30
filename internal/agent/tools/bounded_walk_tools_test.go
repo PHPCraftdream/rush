@@ -17,11 +17,11 @@ package tools
 // TestListDirectoryFSBoundedInfinite catches: the entry-budget stop and
 // PartialNote in ListDirectoryFSBounded (list_bounded.go).
 // TestSearchFilesFSInfiniteBounded catches: the time-budget PartialNote in
-// searchFilesFS (grep.go).
+// toolcore.SearchFilesFS (grep.go).
 // TestAnchoredSuggestionsInfiniteParentBounded catches: the batched, capped
-// boundedReadDirNames in view_suggest.go.
+// toolcore.BoundedReadDirNames in view_suggest.go.
 // TestSearchFilesFSRegularTreeStillWorks catches: regressions of the fn body
-// passed to fsext.WalkDirBounded in searchFilesFS (grep.go).
+// passed to fsext.WalkDirBounded in toolcore.SearchFilesFS (grep.go).
 
 import (
 	"context"
@@ -31,6 +31,8 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/stretchr/testify/require"
@@ -212,7 +214,7 @@ func TestListDirectoryFSBoundedInfinite(t *testing.T) {
 
 func TestSearchFilesFSInfiniteBounded(t *testing.T) {
 	setBudgets(t, 0, 200*time.Millisecond)
-	_, truncated, note, err := searchFilesFS(t.Context(), "needle", infiniteFS{}, ".", ".", ".", "", 100)
+	_, truncated, note, err := toolcore.SearchFilesFS(t.Context(), "needle", infiniteFS{}, ".", ".", ".", "", 100)
 	require.NoError(t, err)
 	require.False(t, truncated)
 	require.Contains(t, note, "results are incomplete")
@@ -229,7 +231,7 @@ func TestSearchFilesFSRegularTreeStillWorks(t *testing.T) {
 	testFS := fstest.MapFS{
 		"a.txt": &fstest.MapFile{Data: []byte("needle\n")},
 	}
-	matches, _, note, err := searchFilesFS(t.Context(), "needle", testFS, ".", ".", ".", "", 100)
+	matches, _, note, err := toolcore.SearchFilesFS(t.Context(), "needle", testFS, ".", ".", ".", "", 100)
 	require.NoError(t, err)
 	require.Empty(t, note)
 	require.GreaterOrEqual(t, len(matches), 1)

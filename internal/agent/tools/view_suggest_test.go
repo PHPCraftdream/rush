@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,7 +58,7 @@ func TestBoundedReadDirNamesHonorsEntryLimit(t *testing.T) {
 	for i := range fsys.entries {
 		fsys.entries[i] = bwalkDirEntry{name: "entry"}
 	}
-	entries := boundedReadDirNamesWithClock(t.Context(), fsys, ".", 513, func() time.Time { return time.Unix(1, 0) })
+	entries := toolcore.BoundedReadDirNamesWithClock(t.Context(), fsys, ".", 513, func() time.Time { return time.Unix(1, 0) })
 	require.Len(t, entries, 513)
 	require.Equal(t, []int{256, 256, 1}, fsys.requests)
 	require.Equal(t, 3, fsys.reads)
@@ -71,7 +73,7 @@ func TestBoundedReadDirNamesHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	f := &cancelAfterReadFS{suggestionReadDirFS: fsys, cancel: cancel}
-	entries := boundedReadDirNamesWithClock(ctx, f, ".", 10000, func() time.Time { return time.Unix(1, 0) })
+	entries := toolcore.BoundedReadDirNamesWithClock(ctx, f, ".", 10000, func() time.Time { return time.Unix(1, 0) })
 	require.Len(t, entries, 256)
 	require.Equal(t, 1, fsys.reads)
 }
@@ -118,7 +120,7 @@ func (unsupportedSuggestionFile) Close() error             { return nil }
 func TestBoundedReadDirNamesSkipsUnsupportedUnboundedEnumeration(t *testing.T) {
 	t.Parallel()
 	fsys := &unsupportedSuggestionFS{}
-	require.Nil(t, boundedReadDirNames(t.Context(), fsys, ".", 100))
+	require.Nil(t, toolcore.BoundedReadDirNames(t.Context(), fsys, ".", 100))
 	require.Zero(t, fsys.reads)
 }
 
@@ -150,18 +152,18 @@ func TestBoundedReadDirNamesHonorsDeadline(t *testing.T) {
 		fsys.entries[i] = bwalkDirEntry{name: "entry"}
 	}
 	clock := &suggestionClock{now: time.Unix(1, 0), fsys: fsys}
-	entries := boundedReadDirNamesWithClock(t.Context(), clock, ".", 1024, clock.Now)
+	entries := toolcore.BoundedReadDirNamesWithClock(t.Context(), clock, ".", 1024, clock.Now)
 	require.Len(t, entries, 256)
 	require.Equal(t, 1, fsys.reads)
 }
 
 func TestAnchoredSuggestionsParentReadCountBounded(t *testing.T) {
 	t.Parallel()
-	fsys := &suggestionReadDirFS{entries: make([]fs.DirEntry, anchoredSuggestionMaxEntries+256)}
+	fsys := &suggestionReadDirFS{entries: make([]fs.DirEntry, toolcore.AnchoredSuggestionMaxEntries+256)}
 	for i := range fsys.entries {
 		fsys.entries[i] = bwalkDirEntry{name: "nonmatch"}
 	}
-	ctx := context.WithValue(t.Context(), suggestionClockContextKey{}, func() time.Time { return time.Unix(1, 0) })
+	ctx := context.WithValue(t.Context(), toolcore.SuggestionClockContextKey{}, func() time.Time { return time.Unix(1, 0) })
 	suggestions := anchoredSuggestions(ctx, fsys, ".", "nope/missing.txt")
 	require.Empty(t, suggestions)
 	require.Equal(t, 8, fsys.reads)

@@ -1,4 +1,4 @@
-package tools
+package toolcore
 
 // Wrapper commands are excluded because they can execute arbitrary subcommands.
 
@@ -16,8 +16,8 @@ func TestSafeCommands_WrapperUtilitiesAreNotSafe(t *testing.T) {
 		"time rm -rf /",
 	}
 	for _, cmd := range dangerous {
-		if isSafeReadOnlyCommand(cmd) {
-			t.Errorf("isSafeReadOnlyCommand(%q) = true, want false — a command-wrapper utility must never bypass the permission prompt for its wrapped subcommand", cmd)
+		if IsSafeReadOnlyCommand(cmd) {
+			t.Errorf("IsSafeReadOnlyCommand(%q) = true, want false — a command-wrapper utility must never bypass the permission prompt for its wrapped subcommand", cmd)
 		}
 	}
 }
@@ -33,8 +33,8 @@ func TestSafeCommands_GenuinelySafeCommandsStillFast(t *testing.T) {
 		"whoami",
 	}
 	for _, cmd := range safe {
-		if !isSafeReadOnlyCommand(cmd) {
-			t.Errorf("isSafeReadOnlyCommand(%q) = false, want true — this is a genuinely read-only command that should skip the permission prompt", cmd)
+		if !IsSafeReadOnlyCommand(cmd) {
+			t.Errorf("IsSafeReadOnlyCommand(%q) = false, want true — this is a genuinely read-only command that should skip the permission prompt", cmd)
 		}
 	}
 }
@@ -47,8 +47,8 @@ func TestSafeCommands_CompoundCommandsNeverSafe(t *testing.T) {
 		"git status\nrm -rf /",
 	}
 	for _, cmd := range compound {
-		if isSafeReadOnlyCommand(cmd) {
-			t.Errorf("isSafeReadOnlyCommand(%q) = true, want false — a compound command must always require the permission prompt", cmd)
+		if IsSafeReadOnlyCommand(cmd) {
+			t.Errorf("IsSafeReadOnlyCommand(%q) = true, want false — a compound command must always require the permission prompt", cmd)
 		}
 	}
 }
@@ -61,8 +61,8 @@ func TestSafeCommands_GitTransportFormsAreNotSafe(t *testing.T) {
 		"git remote show origin -n",
 		"git remote -n show origin",
 	} {
-		if isSafeReadOnlyCommand(command) {
-			t.Errorf("isSafeReadOnlyCommand(%q) = true, want false", command)
+		if IsSafeReadOnlyCommand(command) {
+			t.Errorf("IsSafeReadOnlyCommand(%q) = true, want false", command)
 		}
 	}
 
@@ -72,8 +72,8 @@ func TestSafeCommands_GitTransportFormsAreNotSafe(t *testing.T) {
 		"git remote get-url origin",
 		"git remote show -n origin",
 	} {
-		if !isSafeReadOnlyCommand(command) {
-			t.Errorf("isSafeReadOnlyCommand(%q) = false, want true", command)
+		if !IsSafeReadOnlyCommand(command) {
+			t.Errorf("IsSafeReadOnlyCommand(%q) = false, want true", command)
 		}
 	}
 }

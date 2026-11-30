@@ -19,6 +19,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
 	mcpoutput "github.com/PHPCraftdream/rush/internal/session/state/mcpoutput"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -197,13 +198,13 @@ func TestMCPOutputActualToolAdmissionDurableReplayAndPermissionFloors(t *testing
 		require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT id FROM mcp_outputs WHERE tool_call_id = ?`, callID).Scan(&ref))
 		require.Contains(t, response.Content, "rush-mcp-output://"+ref, "unexpected MCP source Run artifact response content: %q", response.Content)
 		// Reserved artifact dispatch must work with NO MCP resource transport.
-		reader := NewReadMCPResourceTool(cfg, permissions, nil, access)
+		reader := toolcore.NewReadMCPResourceTool(cfg, permissions, nil, access)
 		uri := "rush-mcp-output://" + ref
 		var replay strings.Builder
 		for uri != "" {
-			input, err := json.Marshal(ReadMCPResourceParams{MCPName: "output", URI: uri})
+			input, err := json.Marshal(toolcore.ReadMCPResourceParams{MCPName: "output", URI: uri})
 			require.NoError(t, err)
-			page, err := reader.Run(ctx, fantasy.ToolCall{ID: "read-output", Name: ReadMCPResourceToolName, Input: string(input)})
+			page, err := reader.Run(ctx, fantasy.ToolCall{ID: "read-output", Name: toolcore.ReadMCPResourceToolName, Input: string(input)})
 			traceResponse("read-output", page.Content)
 			require.NoError(t, err, "MCP output page Run response content: %q", page.Content)
 			require.False(t, page.IsError, "unexpected MCP output page Run status; response content: %q", page.Content)
@@ -244,21 +245,21 @@ func TestMCPOutputActualToolAdmissionDurableReplayAndPermissionFloors(t *testing
 	require.NotContains(t, failure.Content, "rush-mcp-output://", "unexpected retention-failure Run content: %q", failure.Content)
 	require.EqualValues(t, 4, executions.Load(), "retention failure must not rerun the original side effect")
 	access.Store = store
-	reader := NewReadMCPResourceTool(cfg, permissions, nil, access)
+	reader := toolcore.NewReadMCPResourceTool(cfg, permissions, nil, access)
 	read := func(ctx context.Context, uri string) fantasy.ToolResponse {
-		input, err := json.Marshal(ReadMCPResourceParams{MCPName: "output", URI: uri})
+		input, err := json.Marshal(toolcore.ReadMCPResourceParams{MCPName: "output", URI: uri})
 		require.NoError(t, err)
-		page, err := reader.Run(ctx, fantasy.ToolCall{ID: "read", Name: ReadMCPResourceToolName, Input: string(input)})
+		page, err := reader.Run(ctx, fantasy.ToolCall{ID: "read", Name: toolcore.ReadMCPResourceToolName, Input: string(input)})
 		traceResponse("read", page.Content)
 		require.NoError(t, err, "MCP output page Run response content: %q", page.Content)
 		return page
 	}
 	uri := "rush-mcp-output://" + ref
-	permissions.deny = ReadMCPResourceToolName
+	permissions.deny = toolcore.ReadMCPResourceToolName
 	permissions.asks = nil
 	deniedResource := read(ctx, uri)
 	require.True(t, deniedResource.IsError, "unexpected resource permission response content: %q", deniedResource.Content)
-	require.Equal(t, []string{ReadMCPResourceToolName}, permissions.asks)
+	require.Equal(t, []string{toolcore.ReadMCPResourceToolName}, permissions.asks)
 	permissions.deny = tool.Name()
 	deniedSource := read(ctx, uri)
 	require.True(t, deniedSource.IsError, "source permission is independent of resource permission; response content: %q", deniedSource.Content)

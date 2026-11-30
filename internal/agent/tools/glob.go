@@ -20,6 +20,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
@@ -40,7 +41,7 @@ type fsListDescriptionData struct {
 }
 
 func fsListDescription() string {
-	return renderTemplate(fsListDescriptionTpl, fsListDescriptionData{
+	return toolcore.RenderTemplate(fsListDescriptionTpl, fsListDescriptionData{
 		MaxFiles: maxLSFiles,
 	})
 }
@@ -294,7 +295,7 @@ type globDescriptionData struct {
 }
 
 func globDescription() string {
-	return renderTemplate(globDescriptionTpl, globDescriptionData{
+	return toolcore.RenderTemplate(globDescriptionTpl, globDescriptionData{
 		MaxResults: 100,
 	})
 }
@@ -323,7 +324,7 @@ func NewGlobTool(workingDir string, permissionServices ...permission.Service) fa
 			}
 
 			searchPath := filepathext.SmartJoin(workingDir, cmp.Or(params.Path, workingDir))
-			anchor, allowed, err := authorizeWorkspaceRead(
+			anchor, allowed, err := toolcore.AuthorizeWorkspaceRead(
 				ctx,
 				permissions,
 				workingDir,
@@ -337,11 +338,11 @@ func NewGlobTool(workingDir string, permissionServices ...permission.Service) fa
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error authorizing search path: %v", err)), nil
 			}
 			if !allowed {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 			defer anchor.Close()
 
-			files, truncated, note, err := globFilesFS(ctx, params.Pattern, anchor.FS(), anchor.rootPath(), anchor.displayRoot(), 100)
+			files, truncated, note, err := globFilesFS(ctx, params.Pattern, anchor.FS(), anchor.RootPath(), anchor.DisplayRoot(), 100)
 			if err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error finding files: %v", err)), nil
 			}
@@ -374,7 +375,7 @@ func NewGlobTool(workingDir string, permissionServices ...permission.Service) fa
 // globFiles searches with the non-FS ripgrep path when available; that path
 // is ctx-bounded but NOT entry-budgeted.
 func globFiles(ctx context.Context, pattern, searchPath string, limit int) ([]string, bool, error) {
-	cmdRg := getRgCmd(ctx, pattern)
+	cmdRg := toolcore.GetRgCmd(ctx, pattern)
 	if cmdRg != nil {
 		cmdRg.Dir = searchPath
 		matches, truncated, err := runRipgrepBounded(ctx, cmdRg, searchPath, limit)
@@ -585,7 +586,7 @@ type lsDescriptionData struct {
 }
 
 func lsDescription() string {
-	return renderTemplate(lsDescriptionTpl, lsDescriptionData{
+	return toolcore.RenderTemplate(lsDescriptionTpl, lsDescriptionData{
 		MaxFiles: maxLSFiles,
 	})
 }
@@ -602,7 +603,7 @@ func NewLsTool(permissions permission.Service, workingDir string, lsConfig confi
 
 			searchPath = filepathext.SmartJoin(workingDir, searchPath)
 
-			anchor, allowed, authErr := authorizeWorkspaceRead(
+			anchor, allowed, authErr := toolcore.AuthorizeWorkspaceRead(
 				ctx,
 				permissions,
 				workingDir,
@@ -616,11 +617,11 @@ func NewLsTool(permissions permission.Service, workingDir string, lsConfig confi
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error authorizing search path: %v", authErr)), nil
 			}
 			if !allowed {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 			defer anchor.Close()
 
-			output, metadata, err := listDirectoryTreeFS(ctx, anchor.FS(), anchor.displayRoot(), anchor.rootPath(), params, lsConfig)
+			output, metadata, err := listDirectoryTreeFS(ctx, anchor.FS(), anchor.DisplayRoot(), anchor.RootPath(), params, lsConfig)
 			if err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}

@@ -19,6 +19,6 @@
 # from the real tree (agent root 54 files, tools 20 files, mcp 16 files,
 # app 15 files; total 65).
 internal/agent 44
-internal/agent/tools 10
+internal/agent/tools 7
 internal/agent/tools/mcp 5
-internal/app 5
+internal/app 4
