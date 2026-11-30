@@ -654,7 +654,7 @@ func TestFolderScope_PlainSubAgentGetsGrantedReadSideFsTools(t *testing.T) {
 		permission.FileOpList, permission.FileOpFind, permission.FileOpGrep, permission.FileOpRead)
 	ctxScoped := WithCallOptions(t.Context(), &CallOptions{FolderScope: &scope})
 
-	tp, err := taskPrompt(prompt.WithWorkingDir(env.workingDir))
+	tp, err := prompt.TaskPrompt(prompt.WithWorkingDir(env.workingDir))
 	require.NoError(t, err)
 
 	subAgent, err := coord.buildAgent(ctxScoped, tp, taskCfg, true)
