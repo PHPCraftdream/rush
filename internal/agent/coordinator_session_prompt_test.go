@@ -42,7 +42,7 @@ func newSessionPromptCoordinator(t *testing.T, env fakeEnv) *coordinator {
 	cfg.Config().Models[config.SelectedModelTypeFast] = register("fast-provider", "fast-model")
 	cfg.SetupAgents()
 
-	p, err := coderPrompt(prompt.WithWorkingDir(env.workingDir))
+	p, err := prompt.CoderPrompt(prompt.WithWorkingDir(env.workingDir))
 	require.NoError(t, err)
 	return &coordinator{
 		cfg: cfg, sessions: env.sessions, messages: env.messages,

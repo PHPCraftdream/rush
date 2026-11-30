@@ -58,7 +58,7 @@ func newToolPinningCoordinator(t *testing.T, env fakeEnv, includeWorker bool) *c
 	}
 	cfg.SetupAgents()
 
-	p, err := coderPrompt(prompt.WithWorkingDir(env.workingDir))
+	p, err := prompt.CoderPrompt(prompt.WithWorkingDir(env.workingDir))
 	require.NoError(t, err)
 
 	return &coordinator{
