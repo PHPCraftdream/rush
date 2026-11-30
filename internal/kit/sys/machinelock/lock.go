@@ -62,12 +62,13 @@ type Entry struct {
 
 // Options configures command supervision while a lock is held.
 type Options struct {
-	Wait      time.Duration
-	Timeout   time.Duration // Explicit upper bound; invokes stuck handling, never implicit killing.
-	Idle      time.Duration
-	OnStuck   StuckAction
-	ForceSafe bool
-	Grace     time.Duration
+	Wait         time.Duration
+	Timeout      time.Duration // Explicit upper bound; invokes stuck handling, never implicit killing.
+	Idle         time.Duration
+	OnStuck      StuckAction
+	ForceSafe    bool
+	Grace        time.Duration
+	AfterAcquire func() error
 }
 
 // Handle owns an acquired lock until Release is called.
@@ -232,6 +233,11 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 		return 1, err
 	}
 	defer h.Release()
+	if options.AfterAcquire != nil {
+		if err := options.AfterAcquire(); err != nil {
+			return 1, err
+		}
+	}
 	// The lock owns termination (graceful, diagnosed, opt-in force), so the command must not die with ctx.
 	cmd := platform.Command(context.WithoutCancel(ctx), argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = stdout, stderr, os.Stdin

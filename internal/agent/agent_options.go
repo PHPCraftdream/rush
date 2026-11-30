@@ -15,6 +15,7 @@ import (
 )
 
 type SessionAgentOptions struct {
+	StopToolGrace        time.Duration
 	SmartModel           Model
 	FastModel            Model
 	SystemPromptPrefix   string
@@ -130,6 +131,15 @@ type SessionAgentOptions struct {
 	RunAllowlists permission.SessionRunAllowlistManager
 	// RestrictedRuns is the final dispatch gate for per-call tool allowlists.
 	RestrictedRuns permission.RestrictedRunAuthorizer
+}
+
+const stopToolGraceDefault = 5 * time.Second
+
+func (a *sessionAgent) effectiveStopToolGrace() time.Duration {
+	if a.stopToolGrace > 0 {
+		return a.stopToolGrace
+	}
+	return stopToolGraceDefault
 }
 
 // Effective timeout and duration resolution: these helpers fold the agent's

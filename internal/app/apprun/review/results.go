@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -264,6 +265,11 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 			reason = "unknown"
 		}
 	}
+	var stoppedErr *toolwrap.ErrStopped
+	isStopped := errors.As(err, &stoppedErr)
+	if isStopped {
+		reason = "stopped"
+	}
 	// Fork patch (orchestrator UX): the ask_question tool force-finishes
 	// the turn with message.FinishReasonError (see AddFinish in agent.go's
 	// awaitingErr branch) — there is no separate FinishReason for it, so
@@ -392,6 +398,9 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 		case finalErrDetails != "":
 			errMsg = finalErrDetails
 		}
+	}
+	if isStopped {
+		errMsg = stoppedErr.Error()
 	}
 	// Fork patch (orchestrator UX): bug 4 from the 2026-05-17 audit
 	// feedback — when reason=="error" but the model's Finish part

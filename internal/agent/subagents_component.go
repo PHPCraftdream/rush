@@ -730,6 +730,10 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 			c.host.childQuestionPreamble(session.ID), subAgentQuestionText(session.ID, awaitingAnswer))), nil
 	}
 	if err != nil {
+		var stoppedErr *toolwrap.ErrStopped
+		if errors.As(err, &stoppedErr) {
+			return fantasy.ToolResponse{}, stoppedErr
+		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to generate response: %s", err)), nil
 	}
 

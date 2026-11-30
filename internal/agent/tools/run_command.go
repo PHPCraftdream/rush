@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/lockwrap"
@@ -259,7 +261,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			cmd.Stderr = buf
 			// Tree-kill on ctx cancellation (batch_stop, terminate_and_wake
 			// timeout -- task #1023 §3), not just the direct process.
-			configureRunCommandProcess(cmd)
+			regularopen.ConfigureRunCommandProcess(cmd)
 			execErr := cmd.Start()
 			if execErr == nil {
 				if leaf == nil {

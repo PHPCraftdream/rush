@@ -502,6 +502,15 @@ sessions watch|watch [session-id]
 sessions why|why <id>
 sessions|sessions
 stats|stats
+stop|--global||bool|false
+stop|--json||bool|false
+stop|--lift||bool|false
+stop|--local||bool|false
+stop|--lock||bool|false
+stop|--password-stdin||bool|false
+stop|--reason||string|
+stop|--status||bool|false
+stop|stop <duration>
 system-prompt|--session|s|string|
 system-prompt|system-prompt
 tokens create|--batch||bool|false

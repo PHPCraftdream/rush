@@ -218,6 +218,8 @@ keep the redirect target intact.
 == Limits and timeouts ==
 Flags: --timeout, --timeout-extends-on-progress, --timeout-hard-cap, --idle-timeout, --stall-timeout, --max-cost, --max-tokens, --job-timeout, RUSH_RUN_DEFAULT_HARD_TIMEOUT
 
+A stop refusal exits with code 75 before run setup; exit 124 is used when the process is force-killed after the timeout grace period.
+
 Runaway protection:
   --max-cost 0.50     abort when session cost (USD) crosses the threshold
   --max-tokens 100k   abort when prompt+completion tokens cross the limit

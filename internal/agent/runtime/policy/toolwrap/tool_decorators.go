@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 	"unicode/utf8"
 
 	"charm.land/fantasy"
@@ -13,8 +14,93 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/hooks"
+	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/tidwall/sjson"
 )
+
+// ErrStopped and checker APIs are aliases to the lower-level stopcontrol package.
+type (
+	ErrStopped  = stopctl.ErrStopped
+	StopChecker = stopctl.Checker
+)
+
+func FormatStop(s stopctl.Stop) string { return stopctl.Format(s) }
+func WithStopChecker(ctx context.Context, checker *StopChecker) context.Context {
+	return stopctl.WithChecker(ctx, checker)
+}
+func StopCheckerFrom(ctx context.Context) *StopChecker { return stopctl.CheckerFrom(ctx) }
+
+func WithStopGate(list []fantasy.AgentTool, checker *StopChecker, grace time.Duration) []fantasy.AgentTool {
+	out := make([]fantasy.AgentTool, len(list))
+	for i, inner := range list {
+		out[i] = stopGatedTool{inner: inner, checker: checker, grace: grace}
+	}
+	return out
+}
+
+type stopGatedTool struct {
+	inner   fantasy.AgentTool
+	checker *StopChecker
+	grace   time.Duration
+}
+
+func (t stopGatedTool) Info() fantasy.ToolInfo                   { return t.inner.Info() }
+func (t stopGatedTool) ProviderOptions() fantasy.ProviderOptions { return t.inner.ProviderOptions() }
+
+func (t stopGatedTool) SetProviderOptions(p fantasy.ProviderOptions) { t.inner.SetProviderOptions(p) }
+
+func (t stopGatedTool) RestrictedRunAction() string {
+	p, ok := t.inner.(interface{ RestrictedRunAction() string })
+	if ok {
+		return p.RestrictedRunAction()
+	}
+	return ""
+}
+
+func (t stopGatedTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	if s, active := t.checker.Check(); active {
+		return fantasy.ToolResponse{}, &ErrStopped{Stop: s}
+	}
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done, stopped := make(chan struct{}), make(chan error, 1)
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-child.Done():
+				return
+			case <-ticker.C:
+				if s, active := t.checker.Check(); active {
+					select {
+					case stopped <- &ErrStopped{Stop: s}:
+					default:
+					}
+					timer := time.NewTimer(t.grace)
+					defer timer.Stop()
+					select {
+					case <-child.Done():
+						return
+					case <-timer.C:
+						cancel()
+						return
+					}
+				}
+			}
+		}
+	}()
+	response, err := t.inner.Run(child, call)
+	cancel()
+	<-done
+	select {
+	case stopErr := <-stopped:
+		return fantasy.ToolResponse{}, stopErr
+	default:
+	}
+	return response, err
+}
 
 // Every tool failure reaches the log, whichever way it fails.
 //
