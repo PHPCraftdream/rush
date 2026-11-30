@@ -132,7 +132,7 @@ func TestSessionDrainPolicy_OwnLoopNotBlocked(t *testing.T) {
 	ctx := context.Background()
 	f := newForeignDriverFx(t, "own-loop")
 	require.NoError(t, f.coordStore.ClaimSessionDriver(ctx, f.sessID)) // durable row, own host
-	require.False(t, f.coord.driverHints.isExternalDriver(f.sessID), "precondition: in-memory marker not set")
+	require.False(t, f.coord.driverHints.IsExternalDriver(f.sessID), "precondition: in-memory marker not set")
 
 	allowed, err := policyAllowed(f.coord, ctx, f.sessID)
 	require.NoError(t, err)
@@ -188,11 +188,11 @@ func TestClaimExternalDriver_DurableClaimAndRefusal(t *testing.T) {
 	err := f.coord.ClaimExternalDriver(ctx, f.sessID)
 	var elsewhere *sessionhosts.ErrSessionDrivenElsewhere
 	require.ErrorAs(t, err, &elsewhere)
-	require.False(t, f.coord.driverHints.isExternalDriver(f.sessID), "a refused claim must not set the in-memory marker")
+	require.False(t, f.coord.driverHints.IsExternalDriver(f.sessID), "a refused claim must not set the in-memory marker")
 
 	require.NoError(t, f.cli.ReleaseSessionDriver(ctx, f.sessID))
 	require.NoError(t, f.coord.ClaimExternalDriver(ctx, f.sessID))
-	require.True(t, f.coord.driverHints.isExternalDriver(f.sessID))
+	require.True(t, f.coord.driverHints.IsExternalDriver(f.sessID))
 	_, foreign, err := f.cli.ForeignLiveDriver(ctx, f.sessID)
 	require.NoError(t, err)
 	require.True(t, foreign, "the durable marker now names the coordinator's own host")
@@ -210,7 +210,7 @@ func TestClaimExternalDriver_MarkerUnavailableFallsBackToMemory(t *testing.T) {
 	require.NoError(t, os.WriteFile(sessionhosts.HostsDir(f.env.workingDir), []byte("x"), 0o644))
 
 	require.NoError(t, f.coord.ClaimExternalDriver(ctx, f.sessID))
-	require.True(t, f.coord.driverHints.isExternalDriver(f.sessID), "the in-memory marker must still be set")
+	require.True(t, f.coord.driverHints.IsExternalDriver(f.sessID), "the in-memory marker must still be set")
 }
 
 // TestReleaseExternalDriver_DurableReleasedEvenWhenNonPersistent: C4 keeps a
@@ -230,7 +230,7 @@ func TestReleaseExternalDriver_DurableReleasedEvenWhenNonPersistent(t *testing.T
 	_, foreign, err := f.cli.ForeignLiveDriver(ctx, f.sessID)
 	require.NoError(t, err)
 	require.False(t, foreign, "the durable marker must be gone")
-	require.True(t, f.coord.driverHints.isExternalDriver(f.sessID), "C4: the in-memory marker of a non-persistent coordinator stays")
+	require.True(t, f.coord.driverHints.IsExternalDriver(f.sessID), "C4: the in-memory marker of a non-persistent coordinator stays")
 }
 
 // TestClaimExternalDriver_StartsRecheckTicker: a `rush run` claims its session

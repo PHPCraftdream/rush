@@ -1,15 +1,11 @@
-package agent
+package batchlife
 
 import (
 	"context"
 	"database/sql"
 	"errors"
-	"sync"
 	"time"
 
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -17,156 +13,104 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// BatchCutoverFacts is the R12-E single fact-source seam for the job-batches
-// cutover: the terminal/debt/scope/reaction/wake questions the pre-cutover
-// consumers direct at the async_jobs ledger. The node-backed implementation
-// is the only source: it reads batch_nodes/batch outbox/session_notices only
-// and never touches async_jobs (the legacy adapter is gone). Wake schedules
-// and session driver markers are retained host infrastructure and stay on
-// their existing readers.
-// BatchCutoverFacts is retained as a root-package alias for its anchored
-// coordinator, supervision, drain, adapter, and test callers.
-type BatchCutoverFacts = agentcall.BatchCutoverFacts
+// ErrBatchFactsUnavailable marks a missing node source dependency. It is a
+// terminal condition: callers must surface it as an error, never retry it.
+var ErrBatchFactsUnavailable = errors.New("batch facts: node source unavailable")
 
-// ErrBatchFactsSourceUnavailable marks a permanently unavailable batch
-// facts node source (missing binding or missing node-source dependency).
-// It is a terminal condition: callers must surface it as an error, never
-// retry it.
-var ErrBatchFactsSourceUnavailable = errBatchFactsUnavailable
-
-// unknownBatchCutoverFacts is the flag-ON fail-safe: no node source could be
+// UnknownBatchCutoverFacts is the flag-ON fail-safe: no node source could be
 // constructed (no binding, no live reader). It never touches the ledger and
 // answers every question conservatively: debt true, live true.
-type unknownBatchCutoverFacts struct{}
+type UnknownBatchCutoverFacts struct{}
 
-func (unknownBatchCutoverFacts) SelectedDebtExists(context.Context, string) (bool, error) {
+func (UnknownBatchCutoverFacts) SelectedDebtExists(context.Context, string) (bool, error) {
 	return true, nil
 }
 
-func (unknownBatchCutoverFacts) CaptureVisibleDebt(context.Context, string) (session.BatchDebtSnapshot, error) {
-	return session.BatchDebtSnapshot{}, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) CaptureVisibleDebt(context.Context, string) (session.BatchDebtSnapshot, error) {
+	return session.BatchDebtSnapshot{}, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) PendingInclusiveDebt(context.Context, string) (session.BatchPendingDebt, error) {
-	return session.BatchPendingDebt{}, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) PendingInclusiveDebt(context.Context, string) (session.BatchPendingDebt, error) {
+	return session.BatchPendingDebt{}, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) PendingInclusiveDebtSummary(context.Context, string) (bool, []string, error) {
-	return true, nil, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) PendingInclusiveDebtSummary(context.Context, string) (bool, []string, error) {
+	return true, nil, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) ReactedFailedTexts(context.Context, string) ([]session.BatchReactedFailedText, error) {
-	return nil, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) ReactedFailedTexts(context.Context, string) ([]session.BatchReactedFailedText, error) {
+	return nil, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) LiveWorkSummary(context.Context, string) (int, int, error) {
-	return 1, 1, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) LiveWorkSummary(context.Context, string) (int, int, error) {
+	return 1, 1, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) LiveScopeForOwners(_ context.Context, owners []string) ([]agentcall.BatchLiveScopeEntry, error) {
+func (UnknownBatchCutoverFacts) LiveScopeForOwners(_ context.Context, owners []string) ([]agentcall.BatchLiveScopeEntry, error) {
 	out := make([]agentcall.BatchLiveScopeEntry, 0, len(owners))
 	for _, o := range owners {
 		out = append(out, agentcall.BatchLiveScopeEntry{Owner: o, Live: true})
 	}
-	return out, errBatchFactsUnavailable
+	return out, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) LiveDelegationChildOf(context.Context, string, string) (bool, error) {
+func (UnknownBatchCutoverFacts) LiveDelegationChildOf(context.Context, string, string) (bool, error) {
 	return true, nil
 }
 
-func (unknownBatchCutoverFacts) DelegationChildEver(context.Context, string, string) (bool, error) {
+func (UnknownBatchCutoverFacts) DelegationChildEver(context.Context, string, string) (bool, error) {
 	return true, nil
 }
 
-func (unknownBatchCutoverFacts) LiveNodes(context.Context, string) ([]session.BatchLiveNode, error) {
-	return nil, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) LiveNodes(context.Context, string) ([]session.BatchLiveNode, error) {
+	return nil, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) LiveDelegationNodes(context.Context, string) ([]session.BatchLiveNode, error) {
-	return nil, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) LiveDelegationNodes(context.Context, string) ([]session.BatchLiveNode, error) {
+	return nil, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) AttemptRows(context.Context, string, session.BatchDebtSnapshot, int) (agentcall.BatchAttemptRows, error) {
-	return agentcall.BatchAttemptRows{}, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) AttemptRows(context.Context, string, session.BatchDebtSnapshot, int) (agentcall.BatchAttemptRows, error) {
+	return agentcall.BatchAttemptRows{}, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) IncrementWakeAttempts(context.Context, string, session.BatchDebtSnapshot) error {
-	return errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) IncrementWakeAttempts(context.Context, string, session.BatchDebtSnapshot) error {
+	return ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) SettleReactedFailedWithMarker(context.Context, string, session.BatchDebtSnapshot, string) (int64, error) {
-	return 0, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) SettleReactedFailedWithMarker(context.Context, string, session.BatchDebtSnapshot, string) (int64, error) {
+	return 0, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) DebtToolCallIDs(context.Context, session.BatchDebtSnapshot) []string {
+func (UnknownBatchCutoverFacts) DebtToolCallIDs(context.Context, session.BatchDebtSnapshot) []string {
 	return nil
 }
 
-func (unknownBatchCutoverFacts) PullBatchNotices(context.Context, message.Service, string) ([]sessionnotice.PulledNotice, error) {
+func (UnknownBatchCutoverFacts) PullBatchNotices(context.Context, message.Service, string) ([]sessionnotice.PulledNotice, error) {
 	return nil, nil
 }
 
-func (unknownBatchCutoverFacts) PullPendingSessionNotices(context.Context, message.Service, string, func(sessionnotice.SessionNoticeRow) message.CreateMessageParams) ([]sessionnotice.PulledNotice, error) {
+func (UnknownBatchCutoverFacts) PullPendingSessionNotices(context.Context, message.Service, string, func(sessionnotice.SessionNoticeRow) message.CreateMessageParams) ([]sessionnotice.PulledNotice, error) {
 	return nil, nil
 }
 
-func (unknownBatchCutoverFacts) HeldQuestions(context.Context, string) ([]sessionnotice.PendingNoticeDebt, error) {
-	return nil, errBatchFactsUnavailable
+func (UnknownBatchCutoverFacts) HeldQuestions(context.Context, string) ([]sessionnotice.PendingNoticeDebt, error) {
+	return nil, ErrBatchFactsUnavailable
 }
 
-func (unknownBatchCutoverFacts) LiveHeldQuestions(context.Context, string) ([]sessionnotice.PendingNoticeDebt, error) {
-	return []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, errBatchFactsUnavailable
-}
-
-// coordinatorBatchCutoverFactsBindings maps a *coordinator onto its
-// explicitly bound fact source (R12-H wiring at install time).
-var coordinatorBatchCutoverFactsBindings sync.Map
-
-// BindCoordinatorBatchCutoverFacts binds one coordinator to the node-backed
-// fact source. R12-H calls this beside BindCoordinatorBatchRuntime, e.g.
-// BindCoordinatorBatchCutoverFacts(c, NewBatchCutoverNodeFacts(store, live,
-// writer)). nil facts is ignored.
-func BindCoordinatorBatchCutoverFacts(c Coordinator, facts BatchCutoverFacts) {
-	if c == nil || facts == nil {
-		return
-	}
-	coordinatorBatchCutoverFactsBindings.Store(c, facts)
-}
-
-// coordinatorBatchCutoverFacts returns the fact source for c: the bound node
-// source, else the conservative unknown source (unwired coordinator: never
-// idle, never "no debt"). There is no flag selector and no ledger adapter:
-// batch node facts are the ONLY fact source.
-func (c *coordinator) BatchFactsBindingKey() any { return c }
-
-func coordinatorBatchCutoverFacts(c agentcall.CoordinatorBatchFacts) BatchCutoverFacts {
-	if c != nil {
-		if v, ok := coordinatorBatchCutoverFactsBindings.Load(c.BatchFactsBindingKey()); ok {
-			return v.(BatchCutoverFacts)
-		}
-	}
-	return unknownBatchCutoverFacts{}
-}
-
-// readTurnFactsBatch is readTurnFacts' only implementation: the same
-// TurnFacts shape, with the DB half sourced from batch node reads and the
-// in-process half (arbiter state, hint counter, external driver, gate) on
-// the rehomed coordinator runtime state. Order is law: the debt rows
-// first, then the memory half.
-func (c *coordinator) readTurnFactsBatch(ctx context.Context, facts BatchCutoverFacts, sessionID string, f TurnFacts) (TurnFacts, error) {
-	return newBatchCutoverGlueComponent(c).readTurnFactsBatch(ctx, facts, sessionID, f)
+func (UnknownBatchCutoverFacts) LiveHeldQuestions(context.Context, string) ([]sessionnotice.PendingNoticeDebt, error) {
+	return []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, ErrBatchFactsUnavailable
 }
 
 // Node-backed BatchCutoverFacts: every answer comes from batch_nodes, the
 // batch outbox and session_notices reads (plus the retained host probe).
 // async_jobs is never read and terminal state is never mirrored back. Every
 // failed or incomplete read answers conservatively: debt true, live true.
-// nodeBatchCutoverFacts is constructed by the installer over one BatchStore,
+// NodeBatchCutoverFacts is constructed by the installer over one BatchStore,
 // its live reader and the same writer conn the store wraps
 // (NewBatchCutoverNodeFacts) and bound to a coordinator with
 // BindCoordinatorBatchCutoverFacts.
-type nodeBatchCutoverFacts struct {
+type NodeBatchCutoverFacts struct {
 	store  *session.BatchStore
 	live   *session.BatchLiveReader
 	writer *sql.DB
@@ -179,13 +123,21 @@ type nodeBatchCutoverFacts struct {
 // "live" (never idle); a nil store fails every debt answer; a nil writer
 // only degrades DebtToolCallIDs (the settle marker falls back to the
 // provider-error wording).
-func NewBatchCutoverNodeFacts(store *session.BatchStore, live *session.BatchLiveReader, writer *sql.DB) BatchCutoverFacts {
-	return nodeBatchCutoverFacts{store: store, live: live, writer: writer}
+func NewBatchCutoverNodeFacts(store *session.BatchStore, live *session.BatchLiveReader, writer *sql.DB) agentcall.BatchCutoverFacts {
+	return NodeBatchCutoverFacts{store: store, live: live, writer: writer}
 }
 
-func (n nodeBatchCutoverFacts) SelectedDebtExists(ctx context.Context, owner string) (bool, error) {
+// Store returns the bound batch store (nil when unbound); the retained
+// root scope-recovery and reaction-store shims read it after asserting the
+// concrete node source.
+func (n NodeBatchCutoverFacts) Store() *session.BatchStore { return n.store }
+
+// Live returns the bound live reader (nil when degraded-conservative).
+func (n NodeBatchCutoverFacts) Live() *session.BatchLiveReader { return n.live }
+
+func (n NodeBatchCutoverFacts) SelectedDebtExists(ctx context.Context, owner string) (bool, error) {
 	if n.store == nil {
-		return true, errBatchFactsUnavailable
+		return true, ErrBatchFactsUnavailable
 	}
 	debt, err := n.store.BatchReactionDebtExists(ctx, owner)
 	if err != nil {
@@ -195,9 +147,9 @@ func (n nodeBatchCutoverFacts) SelectedDebtExists(ctx context.Context, owner str
 	return debt, nil
 }
 
-func (n nodeBatchCutoverFacts) CaptureVisibleDebt(ctx context.Context, owner string) (session.BatchDebtSnapshot, error) {
+func (n NodeBatchCutoverFacts) CaptureVisibleDebt(ctx context.Context, owner string) (session.BatchDebtSnapshot, error) {
 	if n.store == nil {
-		return session.BatchDebtSnapshot{Owner: owner}, errBatchFactsUnavailable
+		return session.BatchDebtSnapshot{Owner: owner}, ErrBatchFactsUnavailable
 	}
 	snap, err := n.store.BatchReactionCaptureDebtSnapshot(ctx, owner)
 	if err != nil {
@@ -206,9 +158,9 @@ func (n nodeBatchCutoverFacts) CaptureVisibleDebt(ctx context.Context, owner str
 	return snap, nil
 }
 
-func (n nodeBatchCutoverFacts) PendingInclusiveDebt(ctx context.Context, owner string) (session.BatchPendingDebt, error) {
+func (n NodeBatchCutoverFacts) PendingInclusiveDebt(ctx context.Context, owner string) (session.BatchPendingDebt, error) {
 	if n.store == nil {
-		return session.BatchPendingDebt{}, errBatchFactsUnavailable
+		return session.BatchPendingDebt{}, ErrBatchFactsUnavailable
 	}
 	rows, err := n.store.BatchReactionPendingInclusiveDebtRows(ctx, owner)
 	if err != nil {
@@ -217,9 +169,9 @@ func (n nodeBatchCutoverFacts) PendingInclusiveDebt(ctx context.Context, owner s
 	return rows, nil
 }
 
-func (n nodeBatchCutoverFacts) PendingInclusiveDebtSummary(ctx context.Context, owner string) (bool, []string, error) {
+func (n NodeBatchCutoverFacts) PendingInclusiveDebtSummary(ctx context.Context, owner string) (bool, []string, error) {
 	if n.store == nil {
-		return true, nil, errBatchFactsUnavailable
+		return true, nil, ErrBatchFactsUnavailable
 	}
 	hasDebt, kinds, err := n.store.BatchReactionPendingInclusiveDebtSummary(ctx, owner)
 	if err != nil {
@@ -229,14 +181,14 @@ func (n nodeBatchCutoverFacts) PendingInclusiveDebtSummary(ctx context.Context, 
 	return hasDebt, kinds, nil
 }
 
-func (n nodeBatchCutoverFacts) ReactedFailedTexts(ctx context.Context, owner string) ([]session.BatchReactedFailedText, error) {
+func (n NodeBatchCutoverFacts) ReactedFailedTexts(ctx context.Context, owner string) ([]session.BatchReactedFailedText, error) {
 	if n.store == nil {
 		return nil, nil
 	}
 	return n.store.BatchReactionListReactedFailedText(ctx, owner)
 }
 
-func (n nodeBatchCutoverFacts) liveResult(ctx context.Context, owner string) session.BatchLiveResult {
+func (n NodeBatchCutoverFacts) liveResult(ctx context.Context, owner string) session.BatchLiveResult {
 	if n.live == nil {
 		// No reader: conservatively live.
 		return session.BatchLiveResult{}
@@ -246,7 +198,7 @@ func (n nodeBatchCutoverFacts) liveResult(ctx context.Context, owner string) ses
 	return n.live.BatchLiveForOwner(ctx, owner)
 }
 
-func (n nodeBatchCutoverFacts) LiveWorkSummary(ctx context.Context, owner string) (int, int, error) {
+func (n NodeBatchCutoverFacts) LiveWorkSummary(ctx context.Context, owner string) (int, int, error) {
 	res := n.liveResult(ctx, owner)
 	if !res.Complete || res.Err != nil {
 		// Incomplete read: conservatively live on both halves.
@@ -255,10 +207,10 @@ func (n nodeBatchCutoverFacts) LiveWorkSummary(ctx context.Context, owner string
 	return len(res.Own), len(res.Descendants), nil
 }
 
-func (n nodeBatchCutoverFacts) LiveScopeForOwners(ctx context.Context, owners []string) ([]agentcall.BatchLiveScopeEntry, error) {
+func (n NodeBatchCutoverFacts) LiveScopeForOwners(ctx context.Context, owners []string) ([]agentcall.BatchLiveScopeEntry, error) {
 	var firstErr error
 	if n.live == nil {
-		firstErr = errBatchFactsUnavailable
+		firstErr = ErrBatchFactsUnavailable
 	}
 	var results map[string]session.BatchLiveResult
 	if n.live != nil {
@@ -275,7 +227,7 @@ func (n nodeBatchCutoverFacts) LiveScopeForOwners(ctx context.Context, owners []
 	return out, firstErr
 }
 
-func (n nodeBatchCutoverFacts) LiveDelegationChildOf(ctx context.Context, parent, child string) (bool, error) {
+func (n NodeBatchCutoverFacts) LiveDelegationChildOf(ctx context.Context, parent, child string) (bool, error) {
 	res := n.liveResult(ctx, parent)
 	if !res.Complete || res.Err != nil {
 		// Unknown identity keeps the child delegated (drainPolicy fails closed).
@@ -286,12 +238,12 @@ func (n nodeBatchCutoverFacts) LiveDelegationChildOf(ctx context.Context, parent
 	// never on roots). The live scan includes terminal children of live
 	// roots, so only a LIVE-state delegation counts as running.
 	for _, node := range res.Descendants {
-		if node.ChildSessionID == child && batchmeta.BatchNodeStateLive(node.State) {
+		if node.ChildSessionID == child && BatchNodeStateLive(node.State) {
 			return true, nil
 		}
 	}
 	for _, node := range res.Tree {
-		if node.ChildSessionID == child && batchmeta.BatchNodeStateLive(node.State) {
+		if node.ChildSessionID == child && BatchNodeStateLive(node.State) {
 			return true, nil
 		}
 	}
@@ -305,13 +257,13 @@ func (n nodeBatchCutoverFacts) LiveDelegationChildOf(ctx context.Context, parent
 // completes (rule 7). Root-incarnation views are NOT sufficient here: root
 // rows carry no child_session_id, only their descendants do. An unreadable
 // read fails closed as delegated (true).
-func (n nodeBatchCutoverFacts) DelegationChildEver(ctx context.Context, parent, child string) (bool, error) {
+func (n NodeBatchCutoverFacts) DelegationChildEver(ctx context.Context, parent, child string) (bool, error) {
 	live, err := n.LiveDelegationChildOf(ctx, parent, child)
 	if live || err != nil {
 		return true, err
 	}
 	if n.writer == nil {
-		return false, errBatchFactsUnavailable
+		return false, ErrBatchFactsUnavailable
 	}
 	var one int
 	herr := n.writer.QueryRowContext(ctx,
@@ -326,7 +278,7 @@ func (n nodeBatchCutoverFacts) DelegationChildEver(ctx context.Context, parent, 
 	return true, nil
 }
 
-func (n nodeBatchCutoverFacts) LiveNodes(ctx context.Context, owner string) ([]session.BatchLiveNode, error) {
+func (n NodeBatchCutoverFacts) LiveNodes(ctx context.Context, owner string) ([]session.BatchLiveNode, error) {
 	res := n.liveResult(ctx, owner)
 	if !res.Complete || res.Err != nil {
 		// Conservative non-empty: the summary must not claim a quiet scope.
@@ -340,7 +292,7 @@ func (n nodeBatchCutoverFacts) LiveNodes(ctx context.Context, owner string) ([]s
 // Descendants) for the supervision summary's delegation half. The
 // conservative rule mirrors LiveNodes: an incomplete or failed read returns
 // what it saw plus the error.
-func (n nodeBatchCutoverFacts) LiveDelegationNodes(ctx context.Context, owner string) ([]session.BatchLiveNode, error) {
+func (n NodeBatchCutoverFacts) LiveDelegationNodes(ctx context.Context, owner string) ([]session.BatchLiveNode, error) {
 	res := n.liveResult(ctx, owner)
 	if !res.Complete || res.Err != nil {
 		return res.Descendants, res.Err
@@ -348,12 +300,9 @@ func (n nodeBatchCutoverFacts) LiveDelegationNodes(ctx context.Context, owner st
 	return res.Descendants, nil
 }
 
-// errBatchFactsUnavailable marks a missing node source dependency.
-var errBatchFactsUnavailable = errors.New("batch facts: node source unavailable")
-
-func (n nodeBatchCutoverFacts) AttemptRows(ctx context.Context, owner string, snap session.BatchDebtSnapshot, atK int) (agentcall.BatchAttemptRows, error) {
+func (n NodeBatchCutoverFacts) AttemptRows(ctx context.Context, owner string, snap session.BatchDebtSnapshot, atK int) (agentcall.BatchAttemptRows, error) {
 	if n.store == nil {
-		return agentcall.BatchAttemptRows{}, errBatchFactsUnavailable
+		return agentcall.BatchAttemptRows{}, ErrBatchFactsUnavailable
 	}
 	// The GIVEN acted-on set only: rows another settlement closed since the
 	// snapshot was taken are never re-captured into this accounting.
@@ -389,9 +338,9 @@ func (n nodeBatchCutoverFacts) AttemptRows(ctx context.Context, owner string, sn
 	return out, nil
 }
 
-func (n nodeBatchCutoverFacts) IncrementWakeAttempts(ctx context.Context, owner string, snap session.BatchDebtSnapshot) error {
+func (n NodeBatchCutoverFacts) IncrementWakeAttempts(ctx context.Context, owner string, snap session.BatchDebtSnapshot) error {
 	if n.store == nil {
-		return errBatchFactsUnavailable
+		return ErrBatchFactsUnavailable
 	}
 	if snap.Empty() {
 		return nil
@@ -399,9 +348,9 @@ func (n nodeBatchCutoverFacts) IncrementWakeAttempts(ctx context.Context, owner 
 	return n.store.BatchReactionIncrementWakeAttempts(ctx, owner, snap)
 }
 
-func (n nodeBatchCutoverFacts) SettleReactedFailedWithMarker(ctx context.Context, owner string, snap session.BatchDebtSnapshot, text string) (int64, error) {
+func (n NodeBatchCutoverFacts) SettleReactedFailedWithMarker(ctx context.Context, owner string, snap session.BatchDebtSnapshot, text string) (int64, error) {
 	if n.store == nil {
-		return 0, errBatchFactsUnavailable
+		return 0, ErrBatchFactsUnavailable
 	}
 	if snap.Empty() {
 		return 0, nil
@@ -413,7 +362,7 @@ func (n nodeBatchCutoverFacts) SettleReactedFailedWithMarker(ctx context.Context
 // settle marker (deduped per RootID, NULLs skipped). A nil writer or a
 // failed read returns nil: the marker falls back to the provider-error
 // wording.
-func (n nodeBatchCutoverFacts) DebtToolCallIDs(ctx context.Context, snap session.BatchDebtSnapshot) []string {
+func (n NodeBatchCutoverFacts) DebtToolCallIDs(ctx context.Context, snap session.BatchDebtSnapshot) []string {
 	if n.writer == nil {
 		return nil
 	}
@@ -437,9 +386,9 @@ func (n nodeBatchCutoverFacts) DebtToolCallIDs(ctx context.Context, snap session
 	return ids
 }
 
-func (n nodeBatchCutoverFacts) HeldQuestions(ctx context.Context, owner string) ([]sessionnotice.PendingNoticeDebt, error) {
+func (n NodeBatchCutoverFacts) HeldQuestions(ctx context.Context, owner string) ([]sessionnotice.PendingNoticeDebt, error) {
 	if n.store == nil {
-		return []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, errBatchFactsUnavailable
+		return []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, ErrBatchFactsUnavailable
 	}
 	rows, err := n.store.BatchReactionPendingInclusiveDebtRows(ctx, owner)
 	if err != nil {
@@ -462,9 +411,9 @@ func (n nodeBatchCutoverFacts) HeldQuestions(ctx context.Context, owner string) 
 // carry the production marker header, and the named batch_nodes row must
 // exist for this owner with a live state and the marker's exact token
 // (incarnation fence). Notices without a parseable marker are NOT counted.
-func (n nodeBatchCutoverFacts) LiveHeldQuestions(ctx context.Context, owner string) ([]sessionnotice.PendingNoticeDebt, error) {
+func (n NodeBatchCutoverFacts) LiveHeldQuestions(ctx context.Context, owner string) ([]sessionnotice.PendingNoticeDebt, error) {
 	if n.writer == nil {
-		return []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, errBatchFactsUnavailable
+		return []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, ErrBatchFactsUnavailable
 	}
 	rows, err := n.writer.QueryContext(ctx,
 		// The retained-debt predicate (BatchOutboxDebtNotices, batch_outbox.sql):
@@ -493,7 +442,7 @@ func (n nodeBatchCutoverFacts) LiveHeldQuestions(ctx context.Context, owner stri
 	}
 	var out []sessionnotice.PendingNoticeDebt
 	for _, r := range pending {
-		node, token, ok := batchmeta.ParseBatchQuestionMarker(r.text)
+		node, token, ok := ParseBatchQuestionMarker(r.text)
 		if !ok {
 			continue
 		}
@@ -502,10 +451,10 @@ func (n nodeBatchCutoverFacts) LiveHeldQuestions(ctx context.Context, owner stri
 		err := n.writer.QueryRowContext(ctx,
 			`SELECT token, state FROM batch_nodes WHERE node_id = ?1 AND owner_session_id = ?2`,
 			node, owner).Scan(&rowToken, &state)
-		if err != nil || !batchmeta.BatchNodeStateLive(state) || rowToken != token {
+		if err != nil || !BatchNodeStateLive(state) || rowToken != token {
 			continue
 		}
-		out = append(out, sessionnotice.PendingNoticeDebt{ID: r.id, Kind: session.NoticeKindChildQuestion, NodeID: node, ChildSessionID: batchmeta.BatchQuestionMarkerChild(r.text)})
+		out = append(out, sessionnotice.PendingNoticeDebt{ID: r.id, Kind: session.NoticeKindChildQuestion, NodeID: node, ChildSessionID: BatchQuestionMarkerChild(r.text)})
 	}
 	return out, nil
 }
@@ -514,15 +463,20 @@ func (n nodeBatchCutoverFacts) LiveHeldQuestions(ctx context.Context, owner stri
 // an ACCEPTED answer, independent of `reacted` (the owner's reaction flow
 // marks every notice reacted without answering the child). The sink lookup
 // and the await refusal share this fence. A nil writer is conservative:
-// one unknown route plus errBatchFactsUnavailable, mirroring
+// one unknown route plus ErrBatchFactsUnavailable, mirroring
 // LiveHeldQuestions.
-func (n nodeBatchCutoverFacts) ActionableHeldQuestions(ctx context.Context, owner string) ([]batchlife.BatchHeldQuestionRoute, error) {
-	return batchActionableHeldQuestionRoutes(ctx, n.writer, owner)
+func (n NodeBatchCutoverFacts) ActionableHeldQuestions(ctx context.Context, owner string) ([]BatchHeldQuestionRoute, error) {
+	return ActionableHeldQuestionRoutes(ctx, n.writer, owner, HeldQuestionRouteDeps{
+		ParseMarker:      ParseBatchQuestionMarker,
+		MarkerChild:      BatchQuestionMarkerChild,
+		NodeStateLive:    BatchNodeStateLive,
+		FactsUnavailable: ErrBatchFactsUnavailable,
+	})
 }
 
-func (n nodeBatchCutoverFacts) PullBatchNotices(ctx context.Context, messages message.Service, owner string) ([]sessionnotice.PulledNotice, error) {
+func (n NodeBatchCutoverFacts) PullBatchNotices(ctx context.Context, messages message.Service, owner string) ([]sessionnotice.PulledNotice, error) {
 	if n.store == nil {
-		return nil, errBatchFactsUnavailable
+		return nil, ErrBatchFactsUnavailable
 	}
 	pulled, err := n.store.BatchPullNotices(ctx, messages, owner, drainctl.BuildBatchNoticeMessageParams)
 	if err != nil {
@@ -545,9 +499,9 @@ func (n nodeBatchCutoverFacts) PullBatchNotices(ctx context.Context, messages me
 // shape mirrors AsyncJobStore.pullOneSessionNotice. The live-scope read runs
 // only when a pending supervision row is present; a pull with nothing
 // pending never reads batch_nodes.
-func (n nodeBatchCutoverFacts) PullPendingSessionNotices(ctx context.Context, messages message.Service, owner string, build func(sessionnotice.SessionNoticeRow) message.CreateMessageParams) ([]sessionnotice.PulledNotice, error) {
+func (n NodeBatchCutoverFacts) PullPendingSessionNotices(ctx context.Context, messages message.Service, owner string, build func(sessionnotice.SessionNoticeRow) message.CreateMessageParams) ([]sessionnotice.PulledNotice, error) {
 	if n.writer == nil {
-		return nil, errBatchFactsUnavailable
+		return nil, ErrBatchFactsUnavailable
 	}
 	// Pending rows first (idx_session_notices_owner_pending), the live-scope
 	// read second and ONLY when a supervision row needs it: openScope is
@@ -609,7 +563,7 @@ func (n nodeBatchCutoverFacts) PullPendingSessionNotices(ctx context.Context, me
 }
 
 // pullOneSessionNotice is one row's CAS/void/deliver transaction.
-func (n nodeBatchCutoverFacts) pullOneSessionNotice(ctx context.Context, messages message.Service, owner string, id int64, row sessionnotice.SessionNoticeRow, build func(sessionnotice.SessionNoticeRow) message.CreateMessageParams, openScope bool) (message.Message, bool, error) {
+func (n NodeBatchCutoverFacts) pullOneSessionNotice(ctx context.Context, messages message.Service, owner string, id int64, row sessionnotice.SessionNoticeRow, build func(sessionnotice.SessionNoticeRow) message.CreateMessageParams, openScope bool) (message.Message, bool, error) {
 	tx, err := n.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return message.Message{}, false, err
@@ -652,85 +606,4 @@ func (n nodeBatchCutoverFacts) pullOneSessionNotice(ctx context.Context, message
 	// Publish AFTER commit, exactly like message.Service's own path.
 	messages.PublishCreated(msg)
 	return msg, true, nil
-}
-
-func batchNodeStateLive(state string) bool { return batchmeta.BatchNodeStateLive(state) }
-
-func parseBatchQuestionMarker(text string) (string, int64, bool) {
-	return batchmeta.ParseBatchQuestionMarker(text)
-}
-
-func batchQuestionMarkerChild(text string) string { return batchmeta.BatchQuestionMarkerChild(text) }
-
-// Exact-incarnation rerun stop routing (R12-F, cutover acceptance 3): the
-// batch-only post-commit executor stop (the retained rerun contract).
-// The durable reconciliation is session.BatchStore.BatchRerunReconcile's
-// single transaction (R10c); retirement is DURABLE and written THERE, in the
-// truncation transaction (R12-F round 4: the live-root void runs in-tx, so
-// it survives restarts and needs no in-memory registry). This goroutine runs
-// only AFTER that transaction committed, from the Voided set it returned,
-// and only stops executors: it never writes delivery state. Every entry
-// carries its exact root_id, so stops are keyed by (owner, root_id) — never
-// widened to a tool_call_id: a provider-reused call id can never cancel a
-// NEW incarnation, and a late completion of a stopped old incarnation can
-// only commit against its own (void-delivery or retired) root rows, never
-// into the new one (I5).
-// Rerun stop routing is batch-only: the post-commit executor stop is
-// Coordinator.BatchRerunStopVoided (batch_cutover_rerun.go), the retained
-// implementation of the optional BatchRerunStopper surface. The legacy
-// StopRerunJobs / []session.VoidedAsyncJob contract is gone — the durable
-// reconciliation (session.BatchStore.BatchRerunReconcile) returns the
-// exact-incarnation Voided node set the batch stop consumes.
-// BatchRerunStopper is the rerun stop surface (the only one; the legacy
-// StopRerunJobs / session.VoidedAsyncJob contract is gone). It is an
-// OPTIONAL interface so coordinator fakes can stay narrow: the rerun
-// handler type-asserts it.
-type BatchRerunStopper interface {
-	BatchRerunStopVoided(ctx context.Context, sessionID string, voided []session.BatchRerunVoidedNode)
-}
-
-// batchRerunStopWorthy reports whether a voided incarnation's executor can
-// still be stopped: the live states. A terminal incarnation is already
-// settled; a stop would only chase dead rows.
-func batchRerunStopWorthy(state string) bool {
-	switch state {
-	case "pending", "starting", "running", "cancelling":
-		return true
-	}
-	return false
-}
-
-// batchRerunRuntime unwraps the coordinator's bound batch runtime into the
-// engine handle, owning host and batch store the stop needs. The binding is
-// per-coordinator (BindCoordinatorBatchRuntime, batch_install_ingress.go);
-// nil means not bound — the caller and its log treat that as "retire by
-// delivery fencing only".
-func batchRerunRuntime(c *coordinator) (runner batchcore.RunnerHandle, host string, store *session.BatchStore) {
-	bind := coordinatorBatchBindingFor(c)
-	if bind == nil {
-		return nil, "", nil
-	}
-	wi, ok := bind.ingress.(*batchWorkIngress)
-	if !ok || wi == nil || wi.rt == nil {
-		return nil, "", nil
-	}
-	if attach, ok := wi.rt.cfg.Attach.(batchAttachAdapter); ok {
-		store = attach.store
-	}
-	return wi.rt.cfg.Runner, wi.rt.cfg.Host, store
-}
-
-// BatchRerunStopVoided implements the post-commit stop: stop exactly
-// the local live engine roots the committed reconciliation voided, and stop
-// every voided delegation's child tree (the retained transitive-stop shape). The durable void marks were already written by
-// BatchRerunReconcile in its truncation transaction; nothing here touches
-// delivery state.
-// Best effort and idempotent: the rows are already void-delivery, and the
-// re-read below is the repeated-stop suppression — after the first pass the
-// stopped root settles terminal, so a second pass over the same Voided set
-// is a no-op. A stop that misses (foreign host, engine gone, already
-// retired) only means the executor's completion commits void instead of
-// being stopped early.
-func (c *coordinator) BatchRerunStopVoided(ctx context.Context, sessionID string, voided []session.BatchRerunVoidedNode) {
-	newBatchCutoverGlueComponent(c).batchRerunStopVoided(ctx, sessionID, voided)
 }

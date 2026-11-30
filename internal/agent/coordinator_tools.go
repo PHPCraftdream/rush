@@ -463,11 +463,11 @@ func (a coordinatorDriverHintsAdapter) HintSeqOf(id string) uint64 {
 	if a.h == nil {
 		return 0
 	}
-	return a.h.hintSeqOf(id)
+	return a.h.HintSeqOf(id)
 }
 
 func (a coordinatorDriverHintsAdapter) IsExternalDriver(id string) bool {
-	return a.h != nil && a.h.isExternalDriver(id)
+	return a.h != nil && a.h.IsExternalDriver(id)
 }
 
 type coordinatorBackgroundAdapter struct {
