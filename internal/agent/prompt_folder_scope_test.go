@@ -17,7 +17,7 @@ import (
 // drives applyCallFolderScope's toolset — true for FolderScope != nil,
 // false for an unscoped CallOptions — and withoutCallOptions (the global
 // refresh path) must clear a stale hint. Rendered with the real embedded
-// coder.md.tpl via coderPrompt.
+// coder.md.tpl via prompt.CoderPrompt.
 func TestFolderScope_PromptHintFollowsCallOptions(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
 	workingDir := t.TempDir()
@@ -29,7 +29,7 @@ func TestFolderScope_PromptHintFollowsCallOptions(t *testing.T) {
 		require.NoError(t, err)
 		return parsed
 	}
-	p, err := coderPrompt(
+	p, err := prompt.CoderPrompt(
 		prompt.WithTimeFunc(fixedTime),
 		prompt.WithPlatform("linux"),
 		prompt.WithWorkingDir("/fixed/workdir"),

@@ -1,0 +1,28 @@
+record_type	item	result	details
+attempt	Task #14	incomplete	No source changes retained; boundary attempts were rolled back after child package compiler failures. User-requested implementation target was not met.
+status	initial	verified	Initial git status showed only untracked docs/plans/2026-11-30-appmove-ledger.tsv and branch s0-w122-appmove-20261130 behind origin/main by 5.
+source_file	internal/app/app_run_gates.go	unmoved	Attempted to move low-coupling helpers; direct App/cliLoop/executeRunLoop methods and RunEnv required crossing boundary. Restored.
+source_file	internal/app/app_run_request.go	unmoved	Attempted to move RunMode, RunOverrides, RunRequest; private request controls and external public identity aliases require wider migration. Restored.
+source_file	internal/app/app_run_setup.go	unmoved	RunEnv, App setup closures, runExecSetup and execute loop coupling prevent a mechanical move without interface conversion. Restored.
+source_file	internal/app/app_run_reviewer_evidence.go	unmoved	Moved experimentally; requires root review eligibility and DTO boundaries. Restored.
+source_file	internal/app/app_run_reviewer_outcome.go	unmoved	Moved experimentally; receiver and root-private types (RunEnv, RunOverrides, executeRunLoop) cross package boundary. Restored.
+move_count	whole source files	0	All files returned to their original paths; no implementation moves remain.
+root_file_count	internal/app non-test .go	15	Baseline count observed before experiments; move objective <=10 not met.
+child_file_count	existing children	within limits	Existing appbatch has 7 non-test .go; apprun had 1; apprun/review had 4 before experiments.
+test_count	root test functions before	not counted	No test command was run and no test functions were changed in the restored final state; exact function count was not captured.
+test_count	root test functions after	unchanged by restoration	No tests were run. Test function count comparison unavailable, so preservation is unverified.
+public_export	RunMode	unchanged	Root declaration restored; external importers include sdk and numerous internal/serve packages, so identity must remain app-facing.
+public_export	RunOverrides	unchanged	Root declaration restored; external importers include sdk and numerous internal/serve packages.
+public_export	RunRequest	unchanged	Root declaration restored; external importers include sdk and numerous internal/serve packages.
+conversion	methods	none retained	No App method conversions retained.
+declaration_proof	all candidates	not established	No whole-file pure-move comparison was completed.
+importers	internal/app	checked by search	Search found 176 Go source files importing github.com/PHPCraftdream/rush/internal/app (includes tests and fixtures); complete package importer list not retained due go list ./... exit 97.
+command	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go build ./internal/app	exit 0	Final restored baseline app build produced no output and exited successfully.
+command	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go build ./internal/app/apprun	exit 1	Intermediate request/gate experiments failed with undefined RunEnv and child boundary identifiers; no package state retained.
+command	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go build ./internal/app/apprun/review	exit 1	Intermediate pass experiment failed on undefined RunEnv, reviewBasis, and RunOverrides; no package state retained.
+command	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go build ./internal/app/apprun/review	exit 0	Intermediate isolated evidence child compile succeeded after evidence data-type and reviewer marker renaming; that child file was subsequently removed during rollback.
+command	capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go build ./internal/app/apprun	exit 0	Intermediate pure helper package compiled; package file removed during rollback.
+command	go test	not run	Prohibited by user in this phase.
+command	go vet	not run	Move phase stopped before required host vet could be run.
+format	gofumpt/goimports	not run	No retained touched Go files; requested formatter checks not performed.
+remaining_doubts	boundary	unresolved	The requested five-file migration requires splitting root-private RunEnv, runExecSetup, request control fields, reviewer evidence identities, and executeRunLoop state across packages. This attempt did not make a feasible subset reach five physical files or reduce the root source count.
