@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -102,6 +104,6 @@ func TestSafeReadOnlyCommandRejectsDynamicShellSyntax(t *testing.T) {
 		"echo hi;",
 		"echo hi 2>&1",
 	} {
-		require.False(t, isSafeReadOnlyCommand(command), command)
+		require.False(t, toolcore.IsSafeReadOnlyCommand(command), command)
 	}
 }

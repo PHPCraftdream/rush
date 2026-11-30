@@ -1,4 +1,4 @@
-package tools
+package toolcore
 
 import (
 	"bufio"
@@ -31,11 +31,11 @@ import (
 // The ripgrep backend: process invocation, its JSON stream decoding and the typed errors that wrap a malformed or oversized stream. Split out of grep.go when the 1000-line file limit landed.
 
 func searchWithRipgrep(ctx context.Context, pattern, path, include string, limit int) ([]grepMatch, bool, error) {
-	cmd := getRgSearchCmd(ctx, pattern, path, include, 0)
+	cmd := GetRgSearchCmd(ctx, pattern, path, include, 0)
 	if cmd == nil {
 		return nil, false, fmt.Errorf("ripgrep not found in $PATH")
 	}
-	appendRgIgnoreFiles(cmd, path)
+	AppendRgIgnoreFiles(cmd, path)
 	return searchWithRipgrepCommand(cmd, limit, maxRipgrepJSONLineBytes)
 }
 
@@ -70,11 +70,17 @@ func (e *RipgrepJSONError) Is(target error) bool {
 	return e.tooLong && target == ErrRipgrepJSONOutputTooLong
 }
 
-func newRipgrepJSONError(err error) *RipgrepJSONError {
+func NewRipgrepJSONError(err error) *RipgrepJSONError {
 	return &RipgrepJSONError{
 		err:     err,
 		tooLong: errors.Is(err, bufio.ErrTooLong),
 	}
+}
+
+// RegexWithRipgrepCommand runs the streaming ripgrep parser with an explicit command, primarily for tests.
+func RegexWithRipgrepCommand(cmd *exec.Cmd, limit, scannerMaxBytes int, statFns ...func(string) (os.FileInfo, error)) ([]GrepMatch, bool, error) {
+	matches, truncated, err := searchWithRipgrepCommand(cmd, limit, scannerMaxBytes, statFns...)
+	return exportGrepMatches(matches), truncated, err
 }
 
 func searchWithRipgrepCommand(cmd *exec.Cmd, limit, scannerMaxBytes int, statFns ...func(string) (os.FileInfo, error)) ([]grepMatch, bool, error) {
@@ -110,7 +116,7 @@ func searchWithRipgrepCommand(cmd *exec.Cmd, limit, scannerMaxBytes int, statFns
 		if len(line) == 0 {
 			continue
 		}
-		var match ripgrepMatch
+		var match RipgrepMatch
 		if err := json.Unmarshal(line, &match); err != nil {
 			continue
 		}
@@ -169,7 +175,7 @@ func searchWithRipgrepCommand(cmd *exec.Cmd, limit, scannerMaxBytes int, statFns
 		}
 	}
 	if scanErr != nil {
-		return nil, false, newRipgrepJSONError(scanErr)
+		return nil, false, NewRipgrepJSONError(scanErr)
 	}
 
 	// Extract and sort the bounded heap: newest modTime first, ties by seq asc
@@ -185,7 +191,7 @@ func searchWithRipgrepCommand(cmd *exec.Cmd, limit, scannerMaxBytes int, statFns
 	return matches, (limit <= 0 && seq > 0) || (limit > 0 && seq > int64(limit)), nil
 }
 
-type ripgrepMatch struct {
+type RipgrepMatch struct {
 	Type string `json:"type"`
 	Data struct {
 		Path struct {
@@ -201,7 +207,7 @@ type ripgrepMatch struct {
 	} `json:"data"`
 }
 
-var getRg = sync.OnceValue(func() string {
+var GetRg = sync.OnceValue(func() string {
 	if testing.Testing() {
 		return ""
 	}
@@ -215,8 +221,8 @@ var getRg = sync.OnceValue(func() string {
 	return path
 })
 
-func getRgCmd(ctx context.Context, globPattern string) *exec.Cmd {
-	name := getRg()
+func GetRgCmd(ctx context.Context, globPattern string) *exec.Cmd {
+	name := GetRg()
 	if name == "" {
 		return nil
 	}
@@ -231,12 +237,12 @@ func getRgCmd(ctx context.Context, globPattern string) *exec.Cmd {
 	return cmd
 }
 
-func getRgSearchCmd(ctx context.Context, pattern, path, include string, contextLines int) *exec.Cmd {
-	name := getRg()
+func GetRgSearchCmd(ctx context.Context, pattern, path, include string, contextLines int) *exec.Cmd {
+	name := GetRg()
 	if name == "" {
 		return nil
 	}
-	return buildRgSearchCmd(ctx, name, pattern, path, include, contextLines)
+	return BuildRgSearchCmd(ctx, name, pattern, path, include, contextLines)
 }
 
 // buildRgSearchCmd assembles one rg content-search invocation. The
@@ -245,7 +251,7 @@ func getRgSearchCmd(ctx context.Context, pattern, path, include string, contextL
 // tests (getRg returns "" under testing.Testing, see rg.go above).
 // contextLines > 0 adds -C N: rg --json then emits "type":"context"
 // messages alongside "match" messages.
-func buildRgSearchCmd(ctx context.Context, rgPath, pattern, path, include string, contextLines int) *exec.Cmd {
+func BuildRgSearchCmd(ctx context.Context, rgPath, pattern, path, include string, contextLines int) *exec.Cmd {
 	// Use -n to show line numbers, -0 for null separation to handle Windows paths
 	args := []string{"--json", "-H", "-n", "-0", "-e", pattern}
 	if contextLines > 0 {
@@ -262,7 +268,7 @@ func buildRgSearchCmd(ctx context.Context, rgPath, pattern, path, include string
 // appendRgIgnoreFiles adds the working directory's .gitignore/.rushignore
 // files to an rg invocation when they exist. Shared by every rg
 // content-search caller so ignore handling cannot drift between them.
-func appendRgIgnoreFiles(cmd *exec.Cmd, rootPath string) {
+func AppendRgIgnoreFiles(cmd *exec.Cmd, rootPath string) {
 	// Only add ignore files if they exist.
 	var ignoreArgs []string
 	for _, ignoreFile := range []string{".gitignore", ".rushignore"} {
@@ -288,7 +294,7 @@ var safeNoArgCommands = map[string]struct{}{
 // isSafeReadOnlyCommand accepts one parsed command with literal argv. Every
 // command and option is explicitly classified; unknown forms require a
 // permission request.
-func isSafeReadOnlyCommand(command string) bool {
+func IsSafeReadOnlyCommand(command string) bool {
 	args, ok := shell.ParseSimpleCommand(command)
 	if !ok {
 		return false
@@ -592,6 +598,15 @@ func isReservedSpecialPurposeAddress(ip net.IP) bool {
 // wrapped into the tool's error path; tests assert on it via
 // errors.Is instead of string-matching.
 var errSSRFBlocked = errors.New("blocked by SSRF guard: destination resolves to a loopback/private/link-local/metadata range")
+
+// ErrSSRFBlocked is the sentinel returned when the SSRF guard rejects a dial.
+var ErrSSRFBlocked = errSSRFBlocked
+
+// IsForbiddenSSRFAddress reports whether ip is in a range the guard rejects.
+// A nil IP is treated as forbidden.
+func IsForbiddenSSRFAddress(ip net.IP) bool {
+	return isForbiddenSSRFAddress(ip)
+}
 
 // isForbiddenSSRFAddress reports whether ip is in a range the guard
 // rejects. The checks deliberately overlap with the well-known cloud

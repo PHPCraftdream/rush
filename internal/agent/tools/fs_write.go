@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
 
 	"charm.land/fantasy"
@@ -64,7 +66,7 @@ func NewFSWriteTool(scope permission.FolderScope, permissions permission.Service
 					"too many items: %d (maximum %d per call)", len(params.Items), FSBatchMaxItems)), nil
 			}
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session_id is required")
 			}
@@ -75,7 +77,7 @@ func NewFSWriteTool(scope permission.FolderScope, permissions permission.Service
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("items[%d]: path is required", i)), nil
 				}
 				joined := filepathext.SmartJoin(workingDir, item.Path)
-				if err := CheckForbiddenWrite(joined); err != nil {
+				if err := toolcore.CheckForbiddenWrite(joined); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 				joinedPaths[i] = joined
@@ -89,7 +91,7 @@ func NewFSWriteTool(scope permission.FolderScope, permissions permission.Service
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 
 			resp, err := RunFSBatch(ctx, FSBatch[FSWriteItem]{
@@ -139,7 +141,7 @@ func fsWritePreflight(disk DiskProvider) FSPreflightFunc[FSWriteItem] {
 // atomic write and one history version regardless of item count.
 func fsWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSWriteItem]) ([]FSItemOutcome, error) {
 	disk = diskOrOS(disk)
-	sessionID := GetSessionFromContext(ctx)
+	sessionID := toolcore.GetSessionFromContext(ctx)
 	if sessionID == "" {
 		return nil, &FSBatchAbortError{Err: errors.New("session_id is required")}
 	}
@@ -377,7 +379,7 @@ func NewFSWriteLinesTool(scope permission.FolderScope, permissions permission.Se
 					"too many items: %d (maximum %d per call)", len(params.Items), FSBatchMaxItems)), nil
 			}
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session_id is required")
 			}
@@ -388,7 +390,7 @@ func NewFSWriteLinesTool(scope permission.FolderScope, permissions permission.Se
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("items[%d]: path is required", i)), nil
 				}
 				joined := filepathext.SmartJoin(workingDir, item.Path)
-				if err := CheckForbiddenWrite(joined); err != nil {
+				if err := toolcore.CheckForbiddenWrite(joined); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 				joinedPaths[i] = joined
@@ -401,7 +403,7 @@ func NewFSWriteLinesTool(scope permission.FolderScope, permissions permission.Se
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 
 			resp, err := RunFSBatch(ctx, FSBatch[FSWriteLinesItem]{
@@ -442,7 +444,7 @@ func fsWriteLinesPreflight(_ context.Context, item FSWriteLinesItem, _ int, _ st
 // atomic write and one history version regardless of item count.
 func fsWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSWriteLinesItem]) ([]FSItemOutcome, error) {
 	disk = diskOrOS(disk)
-	sessionID := GetSessionFromContext(ctx)
+	sessionID := toolcore.GetSessionFromContext(ctx)
 	if sessionID == "" {
 		return nil, &FSBatchAbortError{Err: errors.New("session_id is required")}
 	}
