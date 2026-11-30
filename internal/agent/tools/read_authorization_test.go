@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -66,7 +67,7 @@ func TestLegacyReadToolsAuthorizeOutsideRootsAndRejectSymlinks(t *testing.T) {
 
 	deny := newReadAuthPermissionService(false)
 	view := NewViewTool(deny, mockFileTracker{}, nil, workspace)
-	grep := NewGrepTool(workspace, config.ToolGrep{}, deny)
+	grep := toolcore.NewGrepTool(workspace, config.ToolGrep{}, deny)
 	glob := NewGlobTool(workspace, deny)
 	ls := NewLsTool(deny, workspace, config.ToolLs{})
 
@@ -76,7 +77,7 @@ func TestLegacyReadToolsAuthorizeOutsideRootsAndRejectSymlinks(t *testing.T) {
 		params any
 	}{
 		{"view", view, ViewParams{FilePath: outsideFile}},
-		{"grep", grep, GrepParams{Pattern: secret, Path: outside}},
+		{"grep", grep, toolcore.GrepParams{Pattern: secret, Path: outside}},
 		{"glob", glob, GlobParams{Pattern: "*", Path: outside}},
 		{"ls", ls, LSParams{Path: outside}},
 	} {
@@ -109,7 +110,7 @@ func TestLegacyReadToolsAuthorizeOutsideRootsAndRejectSymlinks(t *testing.T) {
 	allow := newReadAuthPermissionService(true)
 	resp := runReadAuthTool(t, NewViewTool(allow, mockFileTracker{}, nil, workspace), ViewToolName, ViewParams{FilePath: outsideFile})
 	require.Contains(t, resp.Content, secret)
-	resp = runReadAuthTool(t, NewGrepTool(workspace, config.ToolGrep{}, allow), GrepToolName, GrepParams{Pattern: secret, Path: outside})
+	resp = runReadAuthTool(t, toolcore.NewGrepTool(workspace, config.ToolGrep{}, allow), GrepToolName, toolcore.GrepParams{Pattern: secret, Path: outside})
 	require.Contains(t, resp.Content, secret)
 	resp = runReadAuthTool(t, NewGlobTool(workspace, allow), GlobToolName, GlobParams{Pattern: "*", Path: outside})
 	require.Contains(t, resp.Content, "secret.txt")
@@ -120,7 +121,7 @@ func TestLegacyReadToolsAuthorizeOutsideRootsAndRejectSymlinks(t *testing.T) {
 	if err := os.Symlink(outsideFile, linkFile); err != nil {
 		t.Logf("file symlinks unavailable: %v", err)
 		fallbackPermissions := newReadAuthPermissionService(false)
-		_, allowed, authErr := authorizeWorkspaceRead(
+		_, allowed, authErr := toolcore.AuthorizeWorkspaceRead(
 			context.WithValue(t.Context(), SessionIDContextKey, "read-auth-session"),
 			fallbackPermissions, workspace, outsideFile, ViewToolName, "read", "fallback", ViewParams{FilePath: outsideFile},
 		)
@@ -134,7 +135,7 @@ func TestLegacyReadToolsAuthorizeOutsideRootsAndRejectSymlinks(t *testing.T) {
 	if err := os.Symlink(outside, linkDir); err != nil {
 		t.Logf("directory symlinks unavailable: %v", err)
 		fallbackPermissions := newReadAuthPermissionService(false)
-		_, allowed, authErr := authorizeWorkspaceRead(
+		_, allowed, authErr := toolcore.AuthorizeWorkspaceRead(
 			context.WithValue(t.Context(), SessionIDContextKey, "read-auth-session"),
 			fallbackPermissions, workspace, outside, LSToolName, "list", "fallback", LSParams{Path: outside},
 		)
@@ -152,7 +153,7 @@ func TestLegacyReadToolsAuthorizeOutsideRootsAndRejectSymlinks(t *testing.T) {
 		params any
 	}{
 		{"view-symlink", NewViewTool(denySymlink, mockFileTracker{}, nil, workspace), ViewParams{FilePath: linkFile}},
-		{"grep-symlink", NewGrepTool(workspace, config.ToolGrep{}, denySymlink), GrepParams{Pattern: secret, Path: linkDir}},
+		{"grep-symlink", toolcore.NewGrepTool(workspace, config.ToolGrep{}, denySymlink), toolcore.GrepParams{Pattern: secret, Path: linkDir}},
 		{"glob-symlink", NewGlobTool(workspace, denySymlink), GlobParams{Pattern: "*", Path: linkDir}},
 		{"ls-symlink", NewLsTool(denySymlink, workspace, config.ToolLs{}), LSParams{Path: linkDir}},
 	} {
@@ -185,7 +186,7 @@ func TestLegacyReadToolsAuthorizeOutsideRootsAndRejectSymlinks(t *testing.T) {
 		want   string
 	}{
 		{"view-authorized-symlink", NewViewTool(allow, mockFileTracker{}, nil, workspace), ViewParams{FilePath: linkFile}, secret},
-		{"grep-authorized-symlink", NewGrepTool(workspace, config.ToolGrep{}, allow), GrepParams{Pattern: secret, Path: linkDir}, secret},
+		{"grep-authorized-symlink", toolcore.NewGrepTool(workspace, config.ToolGrep{}, allow), toolcore.GrepParams{Pattern: secret, Path: linkDir}, secret},
 		{"glob-authorized-symlink", NewGlobTool(workspace, allow), GlobParams{Pattern: "*", Path: linkDir}, "secret.txt"},
 		{"ls-authorized-symlink", NewLsTool(allow, workspace, config.ToolLs{}), LSParams{Path: linkDir}, "secret.txt"},
 	} {
@@ -224,7 +225,7 @@ func TestAnchoredReadRootSurvivesWorkspacePathRetarget(t *testing.T) {
 	if retargeted {
 		displayRoot = moved
 	}
-	data, err := readFileFromAnchor(&readAnchor{root: root, rel: "inside.txt", path: filepath.Join(displayRoot, "inside.txt")})
+	data, err := readFileFromAnchor(toolcore.NewReadAnchor(root, "inside.txt", filepath.Join(displayRoot, "inside.txt")))
 	require.NoError(t, err)
 	require.Equal(t, "inside-bytes", string(data))
 
@@ -293,14 +294,14 @@ func TestAnchoredGrepKeepsNewestMatchesAfterEarlyWalk(t *testing.T) {
 	root, err := os.OpenRoot(workspace)
 	require.NoError(t, err)
 	defer root.Close()
-	anchor := &readAnchor{root: root, rel: ".", path: workspace}
-	matches, truncated, note, err := searchFilesFS(t.Context(), "needle", anchor.FS(), anchor.rootPath(), anchor.displayRoot(), anchor.path, "", 100)
+	anchor := toolcore.NewReadAnchor(root, ".", workspace)
+	matches, truncated, note, err := toolcore.SearchFilesFS(t.Context(), "needle", anchor.FS(), anchor.RootPath(), anchor.Path(), anchor.Path(), "", 100)
 	require.NoError(t, err)
 	require.Empty(t, note)
 	require.True(t, truncated)
 	require.Len(t, matches, 100)
 	for _, match := range matches {
-		require.Contains(t, filepath.Base(match.path), "z-")
+		require.Contains(t, filepath.Base(match.Path), "z-")
 	}
 }
 
@@ -327,7 +328,7 @@ func TestViewMissingSuggestionUsesAnchoredRootAfterRetarget(t *testing.T) {
 	workspace := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, "needle.txt"), []byte("inside"), 0o600))
 	oldRoot := workspace + "-moved"
-	seam := func(_ *readAnchor) {
+	seam := func(_ *toolcore.ReadAnchor) {
 		if err := os.Rename(workspace, oldRoot); err == nil {
 			if err := os.Mkdir(workspace, 0o700); err != nil {
 				t.Fatalf("replacement mkdir: %v", err)
@@ -355,15 +356,15 @@ func TestLegacyReadToolsAcceptCanonicalWorkingDirectoryAlias(t *testing.T) {
 	if err := os.Symlink(realWorkspace, alias); err != nil {
 		// Mandatory non-symlink fallback: exercise the same canonical
 		// containment and anchored-open branch without skipping the oracle.
-		canonicalRoot, canonicalErr := canonicalizePath(realWorkspace)
+		canonicalRoot, canonicalErr := toolcore.CanonicalizePath(realWorkspace)
 		require.NoError(t, canonicalErr)
-		canonicalFile, canonicalErr := canonicalizePath(filepath.Join(realWorkspace, "inside.txt"))
+		canonicalFile, canonicalErr := toolcore.CanonicalizePath(filepath.Join(realWorkspace, "inside.txt"))
 		require.NoError(t, canonicalErr)
-		require.True(t, pathWithin(canonicalRoot, canonicalFile))
+		require.True(t, toolcore.PathWithin(canonicalRoot, canonicalFile))
 		root, rootErr := os.OpenRoot(realWorkspace)
 		require.NoError(t, rootErr)
 		defer root.Close()
-		anchor, anchorErr := anchorWithinRoot(root, canonicalRoot, canonicalFile)
+		anchor, anchorErr := toolcore.AnchorWithinRoot(root, canonicalRoot, canonicalFile)
 		require.NoError(t, anchorErr)
 		data, readErr := readFileFromAnchor(anchor)
 		require.NoError(t, readErr)
@@ -373,12 +374,12 @@ func TestLegacyReadToolsAcceptCanonicalWorkingDirectoryAlias(t *testing.T) {
 
 	permissions := newReadAuthPermissionService(false)
 	view := NewViewTool(permissions, mockFileTracker{}, nil, alias)
-	grep := NewGrepTool(alias, config.ToolGrep{}, permissions)
+	grep := toolcore.NewGrepTool(alias, config.ToolGrep{}, permissions)
 	glob := NewGlobTool(alias, permissions)
 	ls := NewLsTool(permissions, alias, config.ToolLs{})
 	resp := runReadAuthTool(t, view, ViewToolName, ViewParams{FilePath: "inside.txt"})
 	require.Contains(t, resp.Content, content)
-	resp = runReadAuthTool(t, grep, GrepToolName, GrepParams{Pattern: content})
+	resp = runReadAuthTool(t, grep, GrepToolName, toolcore.GrepParams{Pattern: content})
 	require.Contains(t, resp.Content, content)
 	resp = runReadAuthTool(t, glob, GlobToolName, GlobParams{Pattern: "*"})
 	require.Contains(t, resp.Content, "inside.txt")
@@ -398,7 +399,7 @@ func TestSyntheticCanonicalAliasOutsideRoutesToPermission(t *testing.T) {
 	require.NoError(t, err)
 	lexicalAlias := filepath.Join(workspace, "alias", "outside.txt")
 	permissions := newReadAuthPermissionService(false)
-	ctx := withReadCanonicalizer(
+	ctx := toolcore.WithReadCanonicalizer(
 		context.WithValue(t.Context(), SessionIDContextKey, "synthetic-session"),
 		func(path string) (string, error) {
 			if filepath.Clean(path) == filepath.Clean(workingAbs) {
@@ -407,7 +408,7 @@ func TestSyntheticCanonicalAliasOutsideRoutesToPermission(t *testing.T) {
 			return outsideFile, nil
 		},
 	)
-	_, allowed, err := authorizeWorkspaceRead(ctx, permissions, workspace, lexicalAlias, ViewToolName, "read", "synthetic-call", ViewParams{FilePath: lexicalAlias})
+	_, allowed, err := toolcore.AuthorizeWorkspaceRead(ctx, permissions, workspace, lexicalAlias, ViewToolName, "read", "synthetic-call", ViewParams{FilePath: lexicalAlias})
 	require.NoError(t, err)
 	require.False(t, allowed)
 	require.Len(t, permissions.requests, 1)
@@ -425,10 +426,10 @@ func TestWorkspaceRootIdentityBindingRejectsWrongOpenedRoot(t *testing.T) {
 	require.NoError(t, os.Mkdir(filepath.Join(workspaceA, "dir"), 0o700))
 	for _, path := range []string{filepath.Join(workspaceA, "file.txt"), filepath.Join(workspaceA, "dir")} {
 		permissions := newReadAuthPermissionService(false)
-		ctx := withReadRootOpener(t.Context(), func(string) (*os.Root, error) {
+		ctx := toolcore.WithReadRootOpener(t.Context(), func(string) (*os.Root, error) {
 			return os.OpenRoot(workspaceB)
 		})
-		anchor, allowed, err := authorizeWorkspaceRead(ctx, permissions, workspaceA, path, ViewToolName, "read", "identity-mismatch", ViewParams{FilePath: path})
+		anchor, allowed, err := toolcore.AuthorizeWorkspaceRead(ctx, permissions, workspaceA, path, ViewToolName, "read", "identity-mismatch", ViewParams{FilePath: path})
 		require.Error(t, err, "root B must never be used for canonical root A")
 		require.False(t, allowed)
 		require.Nil(t, anchor)

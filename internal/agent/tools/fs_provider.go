@@ -11,7 +11,6 @@ import (
 	"runtime"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/libraryroot"
-
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 )
 

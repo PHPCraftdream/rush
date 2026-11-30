@@ -1,7 +1,7 @@
 // Pattern-handling tests for the grep tool: the compiled-regex cache,
 // glob-to-regex conversion, and the cache-vs-compile benchmark.
 
-package tools
+package toolcore
 
 import (
 	"regexp"
@@ -16,12 +16,12 @@ func TestRegexCache(t *testing.T) {
 
 	// Test basic caching
 	pattern := "test.*pattern"
-	regex1, err := cache.get(pattern)
+	regex1, err := cache.Get(pattern)
 	if err != nil {
 		t.Fatalf("Failed to compile regex: %v", err)
 	}
 
-	regex2, err := cache.get(pattern)
+	regex2, err := cache.Get(pattern)
 	if err != nil {
 		t.Fatalf("Failed to get cached regex: %v", err)
 	}
@@ -39,14 +39,14 @@ func TestRegexCache(t *testing.T) {
 
 func TestRegexCacheCapacityAndEviction(t *testing.T) {
 	cache := newRegexCache(2)
-	first, err := cache.get("a")
+	first, err := cache.Get("a")
 	require.NoError(t, err)
-	_, err = cache.get("b")
+	_, err = cache.Get("b")
 	require.NoError(t, err)
-	_, err = cache.get("c")
+	_, err = cache.Get("c")
 	require.NoError(t, err)
 	require.Len(t, cache.entries, 2)
-	secondA, err := cache.get("a")
+	secondA, err := cache.Get("a")
 	require.NoError(t, err)
 	require.NotSame(t, first, secondA, "the least-recently-used entry must be evicted")
 }
@@ -63,7 +63,7 @@ func TestRegexCacheConcurrentSameKeyAndInvalidPattern(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			results[i], errs[i] = cache.get("same")
+			results[i], errs[i] = cache.Get("same")
 		}(i)
 	}
 	close(start)
@@ -72,14 +72,14 @@ func TestRegexCacheConcurrentSameKeyAndInvalidPattern(t *testing.T) {
 		require.NoError(t, errs[i])
 		require.Same(t, results[0], results[i])
 	}
-	_, err := cache.get("[")
+	_, err := cache.Get("[")
 	require.Error(t, err)
 	require.NotContains(t, cache.entries, "[")
 }
 
 func TestGlobToRegexCaching(t *testing.T) {
-	// Test that globToRegex uses pre-compiled regex
-	pattern1 := globToRegex("*.{js,ts}")
+	// Test that GlobToRegex uses pre-compiled regex
+	pattern1 := GlobToRegex("*.{js,ts}")
 
 	// Should not panic and should work correctly
 	regex1, err := regexp.Compile(pattern1)
@@ -105,7 +105,7 @@ func BenchmarkRegexCacheVsCompile(b *testing.B) {
 
 	b.Run("WithCache", func(b *testing.B) {
 		for b.Loop() {
-			_, err := cache.get(pattern)
+			_, err := cache.Get(pattern)
 			if err != nil {
 				b.Fatal(err)
 			}

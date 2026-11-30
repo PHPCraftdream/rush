@@ -1,4 +1,4 @@
-package tools
+package toolcore
 
 import (
 	"cmp"
@@ -21,7 +21,12 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-type readAnchor struct {
+type MCPArtifactReader interface {
+	ReadMCPArtifact(context.Context, string, string, string) (fantasy.ToolResponse, bool)
+}
+
+// ReadAnchor pins reads to an opened root and carries the path used for display.
+type ReadAnchor struct {
 	root *os.Root
 	rel  string
 	path string
@@ -31,7 +36,7 @@ type readCanonicalizerKey struct{}
 
 type readRootOpenerKey struct{}
 
-func withReadCanonicalizer(ctx context.Context, canonicalizer func(string) (string, error)) context.Context {
+func WithReadCanonicalizer(ctx context.Context, canonicalizer func(string) (string, error)) context.Context {
 	return context.WithValue(ctx, readCanonicalizerKey{}, canonicalizer)
 }
 
@@ -39,10 +44,10 @@ func canonicalizeReadPath(ctx context.Context, path string) (string, error) {
 	if canonicalizer, ok := ctx.Value(readCanonicalizerKey{}).(func(string) (string, error)); ok {
 		return canonicalizer(path)
 	}
-	return canonicalizePath(path)
+	return CanonicalizePath(path)
 }
 
-func withReadRootOpener(ctx context.Context, opener func(string) (*os.Root, error)) context.Context {
+func WithReadRootOpener(ctx context.Context, opener func(string) (*os.Root, error)) context.Context {
 	return context.WithValue(ctx, readRootOpenerKey{}, opener)
 }
 
@@ -69,50 +74,59 @@ func openBoundedWorkspaceRoot(ctx context.Context, canonicalPath string) (*os.Ro
 	return nil, fmt.Errorf("workspace root changed while opening: %s", canonicalPath)
 }
 
-func (a *readAnchor) Close() error { return a.root.Close() }
+func (a *ReadAnchor) Close() error { return a.root.Close() }
 
-func (a *readAnchor) FS() fs.FS { return a.root.FS() }
+func (a *ReadAnchor) FS() fs.FS { return a.root.FS() }
 
-func (a *readAnchor) rootPath() string {
+func (a *ReadAnchor) RootPath() string {
 	if a.rel == "." {
 		return "."
 	}
 	return filepath.ToSlash(a.rel)
 }
 
-func (a *readAnchor) displayRoot() string {
-	return a.path
+func (a *ReadAnchor) Path() string { return a.path }
+
+// DisplayRoot returns the display path associated with the anchor.
+func (a *ReadAnchor) DisplayRoot() string { return a.path }
+
+// Root returns the opened root handle for operations that must preserve identity.
+func (a *ReadAnchor) Root() *os.Root { return a.root }
+
+// NewReadAnchor constructs an anchor for an existing root handle.
+func NewReadAnchor(root *os.Root, rel, displayPath string) *ReadAnchor {
+	return &ReadAnchor{root: root, rel: rel, path: displayPath}
 }
 
-func anchorWithinRoot(root *os.Root, rootPath, path string) (*readAnchor, error) {
+func AnchorWithinRoot(root *os.Root, rootPath, path string) (*ReadAnchor, error) {
 	rel, err := filepath.Rel(rootPath, path)
 	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("path %q is outside anchored root %q", path, rootPath)
 	}
-	return &readAnchor{root: root, rel: rel, path: path}, nil
+	return &ReadAnchor{root: root, rel: rel, path: path}, nil
 }
 
-func anchorExternalPath(path string) (*readAnchor, error) {
+func AnchorExternalPath(path string) (*ReadAnchor, error) {
 	info, err := os.Stat(path)
 	if err == nil && info.IsDir() {
 		root, err := os.OpenRoot(path)
 		if err != nil {
 			return nil, err
 		}
-		return &readAnchor{root: root, rel: ".", path: path}, nil
+		return &ReadAnchor{root: root, rel: ".", path: path}, nil
 	}
 	parent := filepath.Dir(path)
 	root, err := os.OpenRoot(parent)
 	if err != nil {
 		return nil, err
 	}
-	return &readAnchor{root: root, rel: filepath.Base(path), path: path}, nil
+	return &ReadAnchor{root: root, rel: filepath.Base(path), path: path}, nil
 }
 
-// authorizeWorkspaceRead applies the legacy tools' common read boundary.
+// AuthorizeWorkspaceRead applies the legacy tools' common read boundary.
 // Symlink aliases are resolved before use; a target outside the workspace
 // still requires the normal outside-workspace permission.
-func authorizeWorkspaceRead(
+func AuthorizeWorkspaceRead(
 	ctx context.Context,
 	permissions permission.Service,
 	workingDir string,
@@ -121,7 +135,7 @@ func authorizeWorkspaceRead(
 	action string,
 	callID string,
 	params any,
-) (*readAnchor, bool, error) {
+) (*ReadAnchor, bool, error) {
 	absWorkingDir, err := filepath.Abs(workingDir)
 	if err != nil {
 		return nil, false, fmt.Errorf("error resolving working directory: %w", err)
@@ -152,8 +166,8 @@ func authorizeWorkspaceRead(
 
 	readPath := canonicalPath
 
-	if pathWithin(canonicalWorkingDir, readPath) {
-		anchor, err := anchorWithinRoot(workspaceRoot, canonicalWorkingDir, readPath)
+	if PathWithin(canonicalWorkingDir, readPath) {
+		anchor, err := AnchorWithinRoot(workspaceRoot, canonicalWorkingDir, readPath)
 		if err != nil {
 			return nil, false, err
 		}
@@ -169,7 +183,7 @@ func authorizeWorkspaceRead(
 		return nil, false, fmt.Errorf("session ID is required for accessing paths outside working directory")
 	}
 	permissionPath := readPath
-	if pathWithin(canonicalWorkingDir, readPath) {
+	if PathWithin(canonicalWorkingDir, readPath) {
 		permissionPath = absPath
 	}
 	granted, err := permissions.Request(ctx, permission.CreatePermissionRequest{
@@ -187,14 +201,14 @@ func authorizeWorkspaceRead(
 	if !granted {
 		return nil, false, nil
 	}
-	anchor, err := anchorExternalPath(readPath)
+	anchor, err := AnchorExternalPath(readPath)
 	if err != nil {
 		return nil, false, fmt.Errorf("error opening authorized read root: %w", err)
 	}
 	return anchor, true, nil
 }
 
-func canonicalizePath(path string) (string, error) {
+func CanonicalizePath(path string) (string, error) {
 	path = filepath.Clean(path)
 	var suffix []string
 	for {
@@ -221,7 +235,7 @@ func canonicalizePath(path string) (string, error) {
 	}
 }
 
-func pathWithin(root, path string) bool {
+func PathWithin(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
 		return false
@@ -244,8 +258,8 @@ const ReadMCPResourceToolName = "read_mcp_resource"
 //go:embed read_mcp_resource.md
 var readMCPResourceDescription string
 
-func NewReadMCPResourceTool(cfg *config.ConfigStore, permissions permission.Service, owner *mcp.Owner, output ...*MCPOutputAccess) fantasy.AgentTool {
-	var access *MCPOutputAccess
+func NewReadMCPResourceTool(cfg *config.ConfigStore, permissions permission.Service, owner *mcp.Owner, output ...MCPArtifactReader) fantasy.AgentTool {
+	var access MCPArtifactReader
 	if len(output) > 0 {
 		access = output[0]
 	}
@@ -287,8 +301,10 @@ func NewReadMCPResourceTool(cfg *config.ConfigStore, permissions permission.Serv
 				return NewPermissionDeniedResponse(), nil
 			}
 
-			if response, local := access.readArtifact(ctx, params.MCPName, params.URI, call.ID); local {
-				return response, nil
+			if access != nil {
+				if response, local := access.ReadMCPArtifact(ctx, params.MCPName, params.URI, call.ID); local {
+					return response, nil
+				}
 			}
 
 			contents, err := owner.ReadResource(ctx, cfg, params.MCPName, params.URI)
@@ -694,6 +710,11 @@ func renderMessageInto(tb *transcriptBuffer, num, total int, msg message.Message
 	return wroteHeader
 }
 
+// RenderDelegationTranscript formats a paginated child-session transcript.
+func RenderDelegationTranscript(sessionID string, msgs []message.Message, total int, params ReadDelegationTranscriptParams) string {
+	return renderDelegationTranscript(sessionID, msgs, total, params)
+}
+
 // renderDelegationTranscript formats a child session's messages into a compact,
 // human/agent-readable transcript with bounded output. msgs MUST be the
 // already-paginated window in chronological (ASC) order; total is the true
@@ -783,6 +804,12 @@ func renderDelegationTranscript(sessionID string, msgs []message.Message, total 
 	return b.String()
 }
 
+// SummariseTranscriptResult exposes transcript-result summarisation to callers
+// outside toolcore while keeping the implementation private.
+func SummariseTranscriptResult(content string) string {
+	return summariseTranscriptResult(content)
+}
+
 // summariseTranscriptResult collapses a tool result's content into a bounded
 // preview: single line as-is (capped), multiline as "first line (+N lines)".
 // Keeps the transcript readable without dumping a whole file a `view` returned.
@@ -824,38 +851,4 @@ func stripResultEnvelope(content string) string {
 	inner := strings.TrimPrefix(trimmed, open)
 	inner = strings.TrimSuffix(inner, closeTag)
 	return inner
-}
-
-// collapseWhitespace flattens runs of whitespace (including newlines) into
-// single spaces so a multiline tool input renders on one preview line.
-func collapseWhitespace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
-}
-
-// firstLine returns the first non-empty, trimmed line of s, or "" when s is
-// blank. Used to collapse a multi-line thinking block into a one-line preview.
-func firstLine(s string) string {
-	for _, line := range strings.Split(strings.TrimSpace(s), "\n") {
-		if l := strings.TrimSpace(line); l != "" {
-			return l
-		}
-	}
-	return ""
-}
-
-// truncatePreview shortens s to max runes, appending an ellipsis when
-// truncation actually happened. Counts runes (not bytes) so multibyte
-// characters are never cut mid-encoding.
-func truncatePreview(s string, max int) string {
-	if max <= 0 {
-		return ""
-	}
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
-	}
-	if max == 1 {
-		return string(runes[:1])
-	}
-	return string(runes[:max-1]) + "…"
 }

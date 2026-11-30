@@ -19,11 +19,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
-
 	"charm.land/fantasy"
 	md "github.com/JohannesKaufmann/html-to-markdown"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
 	"github.com/PuerkitoBio/goquery"
@@ -66,7 +66,7 @@ type downloadDescriptionData struct {
 }
 
 func downloadDescription() string {
-	return renderTemplate(downloadDescriptionTpl, downloadDescriptionData{
+	return toolcore.RenderTemplate(downloadDescriptionTpl, downloadDescriptionData{
 		MaxDownloadTimeout: 600,
 	})
 }
@@ -78,8 +78,8 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 		// prompt-injected or malicious model can't exfiltrate cloud
 		// metadata (169.254.169.254 et al.) through a download. A
 		// caller that legitimately needs loopback passes its own
-		// client built with NewSSRFGuardedClient(timeout, true).
-		client = NewSSRFGuardedClient(5*time.Minute, false)
+		// client built with toolcore.NewSSRFGuardedClient(timeout, true).
+		client = toolcore.NewSSRFGuardedClient(5*time.Minute, false)
 	}
 	return fantasy.NewParallelAgentTool(
 		DownloadToolName,
@@ -98,13 +98,13 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			}
 
 			filePath := filepathext.SmartJoin(workingDir, params.FilePath)
-			if err := CheckForbiddenWriteResolved(filePath); err != nil {
+			if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
 			relPath, _ := filepath.Rel(workingDir, filePath)
 			relPath = filepath.ToSlash(cmp.Or(relPath, filePath))
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for downloading files")
 			}
@@ -124,7 +124,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 
 			// Handle timeout with context
@@ -255,7 +255,7 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 					"Could not close the temporary file for %s: %v. The temporary file was cleaned up and nothing was saved. Retry the download or use a different path.",
 					filePath, err)), nil
 			}
-			if err := CheckForbiddenWriteResolved(filePath); err != nil {
+			if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 				cleanupTmp()
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
@@ -299,7 +299,7 @@ type fetchDescriptionData struct {
 }
 
 func fetchDescription() string {
-	return renderTemplate(fetchDescriptionTpl, fetchDescriptionData{
+	return toolcore.RenderTemplate(fetchDescriptionTpl, fetchDescriptionData{
 		GhAvailable:    ghAvailable,
 		MaxFetchSizeKB: MaxFetchSize / 1024,
 	})
@@ -312,8 +312,8 @@ func NewFetchTool(permissions permission.Service, workingDir string, client *htt
 		// prompt-injected or malicious model can't exfiltrate cloud
 		// metadata (169.254.169.254 et al.) via a fetch. A caller that
 		// legitimately needs loopback passes its own client built with
-		// NewSSRFGuardedClient(timeout, true).
-		client = NewSSRFGuardedClient(30*time.Second, false)
+		// toolcore.NewSSRFGuardedClient(timeout, true).
+		client = toolcore.NewSSRFGuardedClient(30*time.Second, false)
 	}
 
 	return fantasy.NewParallelAgentTool(
@@ -333,7 +333,7 @@ func NewFetchTool(permissions permission.Service, workingDir string, client *htt
 				return fantasy.NewTextErrorResponse("URL must start with http:// or https://"), nil
 			}
 
-			sessionID := GetSessionFromContext(ctx)
+			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for creating a new file")
 			}
@@ -354,7 +354,7 @@ func NewFetchTool(permissions permission.Service, workingDir string, client *htt
 				return fantasy.ToolResponse{}, err
 			}
 			if !p {
-				return NewPermissionDeniedResponse(), nil
+				return toolcore.NewPermissionDeniedResponse(), nil
 			}
 
 			// maxFetchTimeoutSeconds is the maximum allowed timeout for fetch requests (2 minutes)
@@ -710,7 +710,7 @@ func NewWebFetchTool(workingDir string, client *http.Client) fantasy.AgentTool {
 		// permissions needed" above), so the dial-time guard is the only
 		// thing standing between a prompt-injected URL and the cloud
 		// metadata endpoint.
-		client = NewSSRFGuardedClient(30*time.Second, false)
+		client = toolcore.NewSSRFGuardedClient(30*time.Second, false)
 	}
 
 	return fantasy.NewParallelAgentTool(
@@ -772,7 +772,7 @@ func NewWebSearchTool(client *http.Client) fantasy.AgentTool {
 		// tools — see ssrf_guard.go. The search endpoint itself is fixed,
 		// not model-controlled, so this is defense-in-depth rather than
 		// closing a direct exfiltration path.
-		client = NewSSRFGuardedClient(30*time.Second, false)
+		client = toolcore.NewSSRFGuardedClient(30*time.Second, false)
 	}
 
 	return fantasy.NewParallelAgentTool(

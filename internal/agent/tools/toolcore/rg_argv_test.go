@@ -1,4 +1,4 @@
-package tools
+package toolcore
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 func TestBuildRgSearchCmdSeparatesPatternAndPathFromOptions(t *testing.T) {
 	for _, pattern := range []string{"--pre=./x.sh", "-e", "--files", "-n", "--", "needle"} {
 		t.Run(pattern, func(t *testing.T) {
-			cmd := buildRgSearchCmd(context.Background(), "rg", pattern, "-n", "*.go", 3)
+			cmd := BuildRgSearchCmd(context.Background(), "rg", pattern, "-n", "*.go", 3)
 			want := []string{"rg", "--json", "-H", "-n", "-0", "-e", pattern, "-C", "3", "--glob", "*.go", "--", "-n"}
 			if !reflect.DeepEqual(cmd.Args, want) {
 				t.Fatalf("argv = %#v, want %#v", cmd.Args, want)
@@ -39,8 +39,8 @@ func TestAppendRgIgnoreFilesKeepsOptionsBeforePathSeparator(t *testing.T) {
 		{name: "include separator", pattern: "needle", include: "--"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cmd := buildRgSearchCmd(context.Background(), "rg", test.pattern, "-n", test.include, 2)
-			appendRgIgnoreFiles(cmd, dir)
+			cmd := BuildRgSearchCmd(context.Background(), "rg", test.pattern, "-n", test.include, 2)
+			AppendRgIgnoreFiles(cmd, dir)
 			want := []string{"rg", "--json", "-H", "-n", "-0", "-e", test.pattern, "-C", "2", "--glob", test.include, "--ignore-file", a, "--ignore-file", b, "--", "-n"}
 			if !reflect.DeepEqual(cmd.Args, want) {
 				t.Fatalf("argv = %#v, want %#v", cmd.Args, want)
