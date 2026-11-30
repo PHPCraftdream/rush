@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"context"
@@ -25,7 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
 )
 
-//go:embed view.md.tpl
+//go:embed templates/view.md.tpl
 var viewDescriptionTmpl []byte
 
 var viewDescriptionTpl = template.Must(
@@ -70,9 +70,14 @@ func withViewAfterAnchorSeam(ctx context.Context, seam func(*toolcore.ReadAnchor
 	return context.WithValue(ctx, viewAfterAnchorSeamKey{}, seam)
 }
 
+// ViewAfterAnchorSeam exposes the anchor seam to retained root-package tests.
+func ViewAfterAnchorSeam(ctx context.Context, seam func(*toolcore.ReadAnchor)) context.Context {
+	return withViewAfterAnchorSeam(ctx, seam)
+}
+
 type viewSkillParserKey struct{}
 
-func withViewSkillParser(ctx context.Context, parser func([]byte) (*skills.Skill, error)) context.Context {
+func WithViewSkillParser(ctx context.Context, parser func([]byte) (*skills.Skill, error)) context.Context {
 	return context.WithValue(ctx, viewSkillParserKey{}, parser)
 }
 
@@ -96,16 +101,17 @@ const (
 	// round-trip for every read.
 	DefaultReadLimit = 500
 	MaxLineLength    = 2000
-	viewReaderBuffer = 4096
-	maxReadLines     = 1_000_000
+	ViewReaderBuffer = 4096
+	MaxReadLines     = 1_000_000
 )
 
-type contentTooLargeError struct {
+// ContentTooLargeError reports a content window exceeding its configured byte cap.
+type ContentTooLargeError struct {
 	Size int
 	Max  int
 }
 
-func (e contentTooLargeError) Error() string {
+func (e ContentTooLargeError) Error() string {
 	return fmt.Sprintf("content section is too large (%d bytes). Maximum size is %d bytes", e.Size, e.Max)
 }
 
@@ -123,13 +129,13 @@ func NewViewTool(
 			if params.FilePath == "" {
 				return fantasy.NewTextErrorResponse("file_path is required"), nil
 			}
-			if err := validateViewParams(params); err != nil {
+			if err := ValidateViewParams(params); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
 
 			// Handle builtin skill files (rush: prefix).
 			if strings.HasPrefix(params.FilePath, skills.BuiltinPrefix) {
-				resp, err := readBuiltinFile(params, skillTracker)
+				resp, err := ReadBuiltinFile(params, skillTracker)
 				return resp, err
 			}
 
@@ -216,14 +222,14 @@ func NewViewTool(
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					// Try to offer suggestions for similarly named files
-					suggestions := anchoredSuggestions(ctx, anchor.FS(), anchor.RootPath(), filePath)
+					suggestions := AnchoredSuggestions(ctx, anchor.FS(), anchor.RootPath(), filePath)
 					if len(suggestions) > 0 {
 						return fantasy.NewTextErrorResponse(fmt.Sprintf("File not found: %s\n\nDid you mean one of these?\n%s",
 							filePath, strings.Join(suggestions, "\n"))), nil
 					}
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("File not found: %s", filePath)), nil
 				}
-				if isSharingViolation(err) {
+				if IsSharingViolation(err) {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Cannot read %s: %v", filePath, err)), nil
 				}
 				if regularopen.IsFatalOSFailure(err) {
@@ -246,14 +252,14 @@ func NewViewTool(
 			// Set the default line window. External skill files remain byte-bounded.
 			if params.Limit <= 0 {
 				if isSkillFile {
-					params.Limit = maxReadLines
+					params.Limit = MaxReadLines
 				} else {
 					params.Limit = DefaultReadLimit
 				}
 			}
 
 			isSupportedImage, mimeType := getImageMimeType(anchor.RootPath())
-			file, openErr := openOwnedRegularAnchorFile(ctx, anchor)
+			file, openErr := OpenOwnedRegularAnchorFile(ctx, anchor)
 			if openErr != nil {
 				if regularopen.IsFatalOSFailure(openErr) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error opening file: %w", openErr)
@@ -269,9 +275,9 @@ func NewViewTool(
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("This model (%s) does not support image data.", modelName)), nil
 				}
 
-				imageData, readErr := readBoundedBytes(ctx, file, MaxViewSize)
+				imageData, readErr := ReadBoundedBytes(ctx, file, MaxViewSize)
 				if readErr != nil {
-					var tooLarge contentTooLargeError
+					var tooLarge ContentTooLargeError
 					if errors.As(readErr, &tooLarge) {
 						return fantasy.NewTextErrorResponse(fmt.Sprintf("Image file is too large (%d bytes). Maximum size is %d bytes",
 							tooLarge.Size, tooLarge.Max)), nil
@@ -290,7 +296,7 @@ func NewViewTool(
 				// media type against the base64 magic bytes and 400
 				// on mismatch, so prefer the sniffed type whenever
 				// it identifies a supported image format.
-				mimeType = sniffImageMimeType(imageData, mimeType)
+				mimeType = SniffImageMimeType(imageData, mimeType)
 
 				return fantasy.NewImageResponse(imageData, mimeType), nil
 			}
@@ -299,9 +305,9 @@ func NewViewTool(
 			// finite byte cap as ordinary files. Embedded builtin skills are
 			// handled separately above.
 			maxContentSize := MaxViewSize
-			window, err := readTextFileWindowFromReader(ctx, file, params.Offset, params.Limit, maxContentSize)
+			window, err := ReadTextFileWindowFromReader(ctx, file, params.Offset, params.Limit, maxContentSize)
 			if err != nil {
-				var tooLarge contentTooLargeError
+				var tooLarge ContentTooLargeError
 				if errors.As(err, &tooLarge) {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Content section is too large (%d bytes). Maximum size is %d bytes",
 						tooLarge.Size, tooLarge.Max)), nil
@@ -313,17 +319,17 @@ func NewViewTool(
 					"Cannot read %s: %v. The file was found but could not be read — it may have been deleted or locked by another process since it was found, or the path lacks read permission. No file content was returned. Try viewing it again or use a different path.",
 					filePath, err)), nil
 			}
-			content := window.content
+			content := window.Content
 			if !utf8.ValidString(content) {
 				return fantasy.NewTextErrorResponse("File content is not valid UTF-8"), nil
 			}
 
 			output := "<file>\n"
-			output += addLineNumbersForCount(content, params.Offset+1, window.lineCount)
+			output += addLineNumbersForCount(content, params.Offset+1, window.LineCount)
 
-			if window.hasMore {
+			if window.HasMore {
 				output += fmt.Sprintf("\n\n(File has more lines. Use 'offset' parameter to read beyond line %d)",
-					params.Offset+window.lineCount)
+					params.Offset+window.LineCount)
 			}
 			output += "\n</file>\n"
 			filetracker.RecordRead(ctx, sessionID, filePath)
@@ -353,7 +359,7 @@ func NewViewTool(
 	)
 }
 
-func anchoredSuggestions(ctx context.Context, fsys fs.FS, rootPath string, requestedPath string) []string {
+func AnchoredSuggestions(ctx context.Context, fsys fs.FS, rootPath string, requestedPath string) []string {
 	parent := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rootPath)))
 	if parent == "" {
 		parent = "."
@@ -377,7 +383,7 @@ func anchoredSuggestions(ctx context.Context, fsys fs.FS, rootPath string, reque
 	return suggestions
 }
 
-func isSharingViolation(err error) bool {
+func IsSharingViolation(err error) bool {
 	if runtime.GOOS != "windows" {
 		return false
 	}
@@ -417,18 +423,18 @@ func addLineNumbersForCount(content string, startLine, lineCount int) string {
 	return fmt.Sprintf("%6d|", startLine)
 }
 
-func validateViewParams(params ViewParams) error {
+func ValidateViewParams(params ViewParams) error {
 	if params.Offset < 0 {
 		return fmt.Errorf("offset must be 0 or greater")
 	}
-	if params.Offset > maxReadLines {
-		return fmt.Errorf("offset must be no greater than %d", maxReadLines)
+	if params.Offset > MaxReadLines {
+		return fmt.Errorf("offset must be no greater than %d", MaxReadLines)
 	}
 	if params.Limit < 0 {
 		return fmt.Errorf("limit must be 0 or greater")
 	}
-	if params.Limit > maxReadLines {
-		return fmt.Errorf("limit must be no greater than %d", maxReadLines)
+	if params.Limit > MaxReadLines {
+		return fmt.Errorf("limit must be no greater than %d", MaxReadLines)
 	}
 	return nil
 }
@@ -453,12 +459,12 @@ func getImageMimeType(filePath string) (bool, string) {
 	}
 }
 
-// sniffImageMimeType returns the content-sniffed MIME type when it identifies
+// SniffImageMimeType returns the content-sniffed MIME type when it identifies
 // a supported image format. Otherwise it returns the provided fallback, which
 // is usually the extension-derived type. Providers that validate the image
 // media type against the base64 magic bytes (e.g. Anthropic) reject mismatched
 // requests with a 400, so trusting the filename alone is unsafe.
-func sniffImageMimeType(data []byte, fallback string) string {
+func SniffImageMimeType(data []byte, fallback string) string {
 	sniffed := http.DetectContentType(data)
 	// http.DetectContentType may return the MIME with a ";" parameter
 	// (e.g. "image/svg+xml; charset=utf-8") although current image sniffers
@@ -514,9 +520,9 @@ func isInSkillsPath(filePath string, skillsPaths []string) bool {
 	return false
 }
 
-// readBuiltinFile reads a file from the embedded builtin skills filesystem.
-func readBuiltinFile(params ViewParams, skillTracker *skills.Tracker) (fantasy.ToolResponse, error) {
-	if err := validateViewParams(params); err != nil {
+// ReadBuiltinFile reads a file from the embedded builtin skills filesystem.
+func ReadBuiltinFile(params ViewParams, skillTracker *skills.Tracker) (fantasy.ToolResponse, error) {
+	if err := ValidateViewParams(params); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 	embeddedPath := "builtin/" + strings.TrimPrefix(params.FilePath, skills.BuiltinPrefix)
@@ -534,7 +540,7 @@ func readBuiltinFile(params ViewParams, skillTracker *skills.Tracker) (fantasy.T
 
 	limit := params.Limit
 	if limit <= 0 {
-		limit = maxReadLines // Embedded content is trusted and separately bounded by its asset.
+		limit = MaxReadLines // Embedded content is trusted and separately bounded by its asset.
 	}
 
 	lines := strings.Split(content, "\n")

@@ -64,7 +64,7 @@ func TestMultiEditFinalEqualityProofPrecedesPermissionsAndHistory(t *testing.T) 
 				failure := metadata.EditsFailed[i]
 				require.Equal(t, index, failure.Index)
 				require.Equal(t, tc.edits[index-1], failure.Edit)
-				_, matchErr := applyEditToContent(tc.content, failure.Edit)
+				_, matchErr := ApplyEditToContent(tc.content, failure.Edit)
 				require.Error(t, matchErr)
 				require.Equal(t, matchErr.Error(), failure.Error)
 			}

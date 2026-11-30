@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"context"
@@ -25,7 +25,7 @@ import (
 )
 
 // Fork patch (concurrency): the three file writes in this file
-// (createNewFile, deleteContent, replaceContent) all use
+// (CreateNewFile, DeleteContent, ReplaceContent) all use
 // fsext.AtomicWriteFile (write-to-tmp + rename) instead of
 // os.WriteFile so a kill -9 / OOM mid-write cannot leave the user's
 // file half-truncated. See CHANGELOG.fork.md (Section 4.I).
@@ -52,7 +52,7 @@ type EditResponseMetadata struct {
 
 const EditToolName = "edit"
 
-// editMaxFileSizeBytes bounds the size of a file the edit tool will read
+// EditMaxFileSizeBytes bounds the size of a file the edit tool will read
 // into memory. Reading a file means os.ReadFile, which allocates the whole
 // file size up front; a single Edit call pointed at a multi-gigabyte file
 // (a generated data dump, a log, a scratch file in the working tree) can
@@ -62,42 +62,42 @@ const EditToolName = "edit"
 // (this repository's largest .go file is ~90 KB), and even with ~2x
 // transient overhead during the string replacement that lands well below
 // operator memory ceilings.
-const editMaxFileSizeBytes = 256 * 1024 * 1024
+const EditMaxFileSizeBytes = 256 * 1024 * 1024
 
-// editMaxFileSize is the mutable form of editMaxFileSizeBytes so tests can
+// EditMaxFileSize is the mutable form of EditMaxFileSizeBytes so tests can
 // shrink the bound instead of allocating hundreds of megabytes. Production
 // code only ever reads it; it is assigned exactly once, at initialization.
-var editMaxFileSize int64 = editMaxFileSizeBytes
+var EditMaxFileSize int64 = EditMaxFileSizeBytes
 
-// checkEditFileSize fails fast, before any read or allocation, when an
+// CheckEditFileSize fails fast, before any read or allocation, when an
 // existing file is larger than the edit tool's read bound. It returns a
 // text-error response (the tool's standard shape for correctable input)
 // naming the file, its exact byte size, the limit, and how to proceed.
-func checkEditFileSize(filePath string, size int64) (fantasy.ToolResponse, bool) {
-	if size <= editMaxFileSize {
+func CheckEditFileSize(filePath string, size int64) (fantasy.ToolResponse, bool) {
+	if size <= EditMaxFileSize {
 		return fantasy.ToolResponse{}, false
 	}
 	return fantasy.NewTextErrorResponse(fmt.Sprintf(
 		"file is too large to edit: %s is %d bytes, which exceeds the %d byte limit. Nothing was read or modified. Use a narrower tool (bash with sed or scripted processing) or trim the file before editing.",
-		filePath, size, editMaxFileSize)), true
+		filePath, size, EditMaxFileSize)), true
 }
 
-//go:embed edit.md
+//go:embed templates/edit.md
 var editDescription string
 
-type editContext struct {
-	ctx         context.Context
-	permissions permission.Service
-	files       history.Service
-	filetracker filetracker.Service
-	workingDir  string
+type EditContext struct {
+	Ctx         context.Context
+	Permissions permission.Service
+	Files       history.Service
+	Filetracker filetracker.Service
+	WorkingDir  string
 	// disk is the filesystem commitFileChange's final write lands on.
-	// The zero value (nil) means the real disk (see diskOrOS): every
-	// legacy caller (edit, write, multiedit) constructs editContext
+	// The zero value (nil) means the real disk (see DiskOrOS): every
+	// legacy caller (edit, write, multiedit) constructs EditContext
 	// without ever setting this field, so they are unaffected. Only
 	// fs_write/fs_replace/fs_write_lines set it, to an already-
 	// normalised non-nil DiskProvider.
-	disk DiskProvider
+	Disk DiskProvider
 }
 
 func NewEditTool(
@@ -123,14 +123,14 @@ func NewEditTool(
 			var response fantasy.ToolResponse
 			var err error
 
-			editCtx := editContext{ctx, permissions, files, filetracker, workingDir, nil}
+			editCtx := EditContext{Ctx: ctx, Permissions: permissions, Files: files, Filetracker: filetracker, WorkingDir: workingDir}
 
 			if params.OldString == "" {
-				response, err = createNewFile(editCtx, params.FilePath, params.NewString, call)
+				response, err = CreateNewFile(editCtx, params.FilePath, params.NewString, call)
 			} else if params.NewString == "" {
-				response, err = deleteContent(editCtx, params.FilePath, params.OldString, params.ReplaceAll, call)
+				response, err = DeleteContent(editCtx, params.FilePath, params.OldString, params.ReplaceAll, call)
 			} else {
-				response, err = replaceContent(editCtx, params.FilePath, params.OldString, params.NewString, params.ReplaceAll, call)
+				response, err = ReplaceContent(editCtx, params.FilePath, params.OldString, params.NewString, params.ReplaceAll, call)
 			}
 
 			if err != nil {
@@ -146,7 +146,8 @@ func NewEditTool(
 	)
 }
 
-func createNewFile(edit editContext, filePath, content string, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+// CreateNewFile creates a file through the legacy edit flow.
+func CreateNewFile(edit EditContext, filePath, content string, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	fileInfo, err := os.Stat(filePath)
 	if err == nil {
 		if fileInfo.IsDir() {
@@ -164,7 +165,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 
 	dir := filepath.Dir(filePath)
 
-	sessionID := toolcore.GetSessionFromContext(edit.ctx)
+	sessionID := toolcore.GetSessionFromContext(edit.Ctx)
 	if sessionID == "" {
 		return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for creating a new file")
 	}
@@ -172,13 +173,13 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 	_, additions, removals := diff.GenerateDiff(
 		"",
 		content,
-		strings.TrimPrefix(filePath, edit.workingDir),
+		strings.TrimPrefix(filePath, edit.WorkingDir),
 	)
-	p, err := edit.permissions.Request(
-		edit.ctx,
+	p, err := edit.Permissions.Request(
+		edit.Ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.workingDir),
+			Path:        fsext.PathOrPrefix(filePath, edit.WorkingDir),
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
@@ -230,20 +231,20 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 	}
 
 	// File can't be in the history so we create a new file history
-	_, err = edit.files.Create(edit.ctx, sessionID, filePath, "")
+	_, err = edit.Files.Create(edit.Ctx, sessionID, filePath, "")
 	if err != nil {
 		// Log error but don't fail the operation
 		return fantasy.ToolResponse{}, fmt.Errorf("error creating file history: %w", err)
 	}
 
 	// Add the new content to the file history
-	_, err = edit.files.CreateVersion(edit.ctx, sessionID, filePath, content)
+	_, err = edit.Files.CreateVersion(edit.Ctx, sessionID, filePath, content)
 	if err != nil {
 		// Log error but don't fail the operation
 		slog.Error("Error creating file history version", "error", err)
 	}
 
-	edit.filetracker.RecordRead(edit.ctx, sessionID, filePath)
+	edit.Filetracker.RecordRead(edit.Ctx, sessionID, filePath)
 
 	return fantasy.WithResponseMetadata(
 		fantasy.NewTextResponse("File created: "+filePath),
@@ -259,7 +260,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 // findAndReplace performs a find-and-replace on content. When replaceAll is
 // false it requires exactly one match. Returns the new content or an error
 // describing why the replacement could not be made.
-func findAndReplace(content, old, new string, replaceAll bool) (string, error) {
+func FindAndReplace(content, old, new string, replaceAll bool) (string, error) {
 	if replaceAll {
 		if !strings.Contains(content, old) {
 			return "", errEditOldStringNotFound
@@ -292,11 +293,11 @@ func findAndReplace(content, old, new string, replaceAll bool) (string, error) {
 // Fork patch (concurrency): uses fsext.AtomicWriteFile (write-to-tmp +
 // rename) instead of os.WriteFile so a kill -9 / OOM mid-write cannot leave
 // the user's file half-truncated. See CHANGELOG.fork.md (Section 4.I).
-func commitFileChange(edit editContext, sessionID, filePath, oldContent, newContent string) (fantasy.ToolResponse, error) {
+func commitFileChange(edit EditContext, sessionID, filePath, oldContent, newContent string) (fantasy.ToolResponse, error) {
 	if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	if err := diskOrOS(edit.disk).WriteFile(edit.ctx, filePath, []byte(newContent), 0o644); err != nil {
+	if err := DiskOrOS(edit.Disk).WriteFile(edit.Ctx, filePath, []byte(newContent), 0o644); err != nil {
 		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
 		}
@@ -305,24 +306,24 @@ func commitFileChange(edit editContext, sessionID, filePath, oldContent, newCont
 			filePath, err)), nil
 	}
 
-	file, err := edit.files.GetByPathAndSession(edit.ctx, filePath, sessionID)
+	file, err := edit.Files.GetByPathAndSession(edit.Ctx, filePath, sessionID)
 	if err != nil {
-		_, err = edit.files.Create(edit.ctx, sessionID, filePath, oldContent)
+		_, err = edit.Files.Create(edit.Ctx, sessionID, filePath, oldContent)
 		if err != nil {
 			return fantasy.ToolResponse{}, fmt.Errorf("error creating file history: %w", err)
 		}
 	}
 	if file.Content != oldContent {
 		// User manually changed the content; store an intermediate version.
-		if _, err := edit.files.CreateVersion(edit.ctx, sessionID, filePath, oldContent); err != nil {
+		if _, err := edit.Files.CreateVersion(edit.Ctx, sessionID, filePath, oldContent); err != nil {
 			slog.Error("Error creating file history version", "error", err)
 		}
 	}
-	if _, err := edit.files.CreateVersion(edit.ctx, sessionID, filePath, newContent); err != nil {
+	if _, err := edit.Files.CreateVersion(edit.Ctx, sessionID, filePath, newContent); err != nil {
 		slog.Error("Error creating file history version", "error", err)
 	}
 
-	edit.filetracker.RecordRead(edit.ctx, sessionID, filePath)
+	edit.Filetracker.RecordRead(edit.Ctx, sessionID, filePath)
 	return fantasy.ToolResponse{}, nil
 }
 
@@ -333,12 +334,12 @@ func commitFileChange(edit editContext, sessionID, filePath, oldContent, newCont
 // newer than the last recorded read. In orchestrator mode external
 // modifications are normal (other tools, CI regenerators), so instead of
 // bailing we warn and refresh the tracker so the edit proceeds.
-func loadExistingFile(edit editContext, filePath, sessionError string) (sessionID, oldContent string, isCrlf bool, resp fantasy.ToolResponse, err error) {
+func loadExistingFile(edit EditContext, filePath, sessionError string) (sessionID, oldContent string, isCrlf bool, resp fantasy.ToolResponse, err error) {
 	sessionID, oldContent, isCrlf, _, resp, err = loadExistingFileWithReadRefresh(edit, filePath, sessionError)
 	return sessionID, oldContent, isCrlf, resp, err
 }
 
-func loadExistingFileWithReadRefresh(edit editContext, filePath, sessionError string) (sessionID, oldContent string, isCrlf, readRefreshed bool, resp fantasy.ToolResponse, err error) {
+func loadExistingFileWithReadRefresh(edit EditContext, filePath, sessionError string) (sessionID, oldContent string, isCrlf, readRefreshed bool, resp fantasy.ToolResponse, err error) {
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -360,16 +361,16 @@ func loadExistingFileWithReadRefresh(edit editContext, filePath, sessionError st
 	// front, so the stat's size is the only thing standing between an
 	// oversized file and a process-wide fatal OOM. The stat is already in
 	// hand, so this costs one comparison.
-	if resp, tooLarge := checkEditFileSize(filePath, fileInfo.Size()); tooLarge {
+	if resp, tooLarge := CheckEditFileSize(filePath, fileInfo.Size()); tooLarge {
 		return "", "", false, false, resp, nil
 	}
 
-	sessionID = toolcore.GetSessionFromContext(edit.ctx)
+	sessionID = toolcore.GetSessionFromContext(edit.Ctx)
 	if sessionID == "" {
 		return "", "", false, false, fantasy.ToolResponse{}, fmt.Errorf("%s", sessionError)
 	}
 
-	lastRead := edit.filetracker.LastReadTime(edit.ctx, sessionID, filePath)
+	lastRead := edit.Filetracker.LastReadTime(edit.Ctx, sessionID, filePath)
 	if lastRead.IsZero() {
 		return "", "", false, false, fantasy.NewTextErrorResponse("you must read the file before editing it. Use the View tool first"), nil
 	}
@@ -378,7 +379,7 @@ func loadExistingFileWithReadRefresh(edit editContext, filePath, sessionError st
 	if modTime.After(lastRead) {
 		readRefreshed = true
 		slog.Warn("File was modified externally since last read, proceeding with edit", "file", filePath, "mod_time", modTime.Format(time.RFC3339), "last_read", lastRead.Format(time.RFC3339))
-		edit.filetracker.RecordRead(edit.ctx, sessionID, filePath)
+		edit.Filetracker.RecordRead(edit.Ctx, sessionID, filePath)
 	}
 
 	content, err := os.ReadFile(filePath)
@@ -395,7 +396,8 @@ func loadExistingFileWithReadRefresh(edit editContext, filePath, sessionError st
 	return sessionID, oldContent, isCrlf, readRefreshed, fantasy.ToolResponse{}, nil
 }
 
-func deleteContent(edit editContext, filePath, oldString string, replaceAll bool, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+// DeleteContent removes matching content through the legacy edit flow.
+func DeleteContent(edit EditContext, filePath, oldString string, replaceAll bool, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	sessionID, oldContent, isCrlf, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, filePath, "session ID is required for deleting content")
 	if err != nil {
 		return fantasy.ToolResponse{}, err
@@ -404,7 +406,7 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 		return resp, nil
 	}
 
-	newContent, err := findAndReplace(oldContent, oldString, "", replaceAll)
+	newContent, err := FindAndReplace(oldContent, oldString, "", replaceAll)
 	if err != nil {
 		return editReplacementErrorResponse(err, readRefreshed), nil
 	}
@@ -412,14 +414,14 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 	_, additions, removals := diff.GenerateDiff(
 		oldContent,
 		newContent,
-		strings.TrimPrefix(filePath, edit.workingDir),
+		strings.TrimPrefix(filePath, edit.WorkingDir),
 	)
 
-	p, err := edit.permissions.Request(
-		edit.ctx,
+	p, err := edit.Permissions.Request(
+		edit.Ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.workingDir),
+			Path:        fsext.PathOrPrefix(filePath, edit.WorkingDir),
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
@@ -467,7 +469,8 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 	), nil
 }
 
-func replaceContent(edit editContext, filePath, oldString, newString string, replaceAll bool, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+// ReplaceContent replaces matching content through the legacy edit flow.
+func ReplaceContent(edit EditContext, filePath, oldString, newString string, replaceAll bool, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	sessionID, oldContent, isCrlf, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, filePath, "session ID is required for editing a file")
 	if err != nil {
 		return fantasy.ToolResponse{}, err
@@ -476,7 +479,7 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 		return resp, nil
 	}
 
-	result, err := findAndReplace(oldContent, oldString, newString, replaceAll)
+	result, err := FindAndReplace(oldContent, oldString, newString, replaceAll)
 	if err != nil {
 		return editReplacementErrorResponse(err, readRefreshed), nil
 	}
@@ -491,14 +494,14 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 	_, additions, removals := diff.GenerateDiff(
 		oldContent,
 		result,
-		strings.TrimPrefix(filePath, edit.workingDir),
+		strings.TrimPrefix(filePath, edit.WorkingDir),
 	)
 
-	p, err := edit.permissions.Request(
-		edit.ctx,
+	p, err := edit.Permissions.Request(
+		edit.Ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.workingDir),
+			Path:        fsext.PathOrPrefix(filePath, edit.WorkingDir),
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
@@ -551,6 +554,16 @@ var (
 	errEditMultipleMatches   = errors.New("old_string appears multiple times in the file. Please provide more context to ensure a unique match, or set replace_all to true")
 )
 
+// Exported aliases for retained root-package effect tests.
+var (
+	ErrEditOldStringNotFound = errEditOldStringNotFound
+	ErrEditMultipleMatches   = errEditMultipleMatches
+)
+
+func EditReplacementErrorResponse(err error, readRefreshed bool) fantasy.ToolResponse {
+	return editReplacementErrorResponse(err, readRefreshed)
+}
+
 // EditEffectMetadata certifies a native edit/multiedit result before any file write.
 type EditEffectMetadata struct {
 	EditEffect struct {
@@ -586,7 +599,7 @@ func editReplacementErrorResponse(err error, readRefreshed bool) fantasy.ToolRes
 // durability, history and read-tracking behave exactly like the
 // single-file edit path.
 
-//go:embed fs_replace.md
+//go:embed templates/fs_replace.md
 var fsReplaceDescription string
 
 type FSReplaceItem struct {
@@ -607,7 +620,7 @@ type FSReplacePermissionsParams struct {
 const FSReplaceToolName = "fs_replace"
 
 func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Service, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider) fantasy.AgentTool {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	return fantasy.NewAgentTool(
 		FSReplaceToolName,
 		fsReplaceDescription,
@@ -658,7 +671,7 @@ func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Servi
 				},
 				Preflight: fsReplacePreflight,
 				Execute: func(ctx context.Context, group FSBatchGroup[FSReplaceItem]) ([]FSItemOutcome, error) {
-					return fsReplaceExecuteGroup(ctx, scope, files, filetracker, workingDir, disk, group)
+					return FSReplaceExecuteGroup(ctx, scope, files, filetracker, workingDir, disk, group)
 				},
 			})
 			return resp, err
@@ -674,11 +687,11 @@ func fsReplacePreflight(_ context.Context, item FSReplaceItem, _ int, _ string) 
 	return permission.FileOpReplace, nil
 }
 
-// fsReplaceExecuteGroup applies every item of one same-path group in
+// FSReplaceExecuteGroup applies every item of one same-path group in
 // memory, in order, and writes the file once, so a group is one atomic
 // write and one history version regardless of item count.
-func fsReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSReplaceItem]) ([]FSItemOutcome, error) {
-	disk = diskOrOS(disk)
+func FSReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSReplaceItem]) ([]FSItemOutcome, error) {
+	disk = DiskOrOS(disk)
 	sessionID := toolcore.GetSessionFromContext(ctx)
 	if sessionID == "" {
 		return nil, &FSBatchAbortError{Err: errors.New("session_id is required")}
@@ -719,7 +732,7 @@ func fsReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 		return outcomes, nil
 	}
 
-	if resp, tooLarge := checkEditFileSize(group.Path, info.Size()); tooLarge {
+	if resp, tooLarge := CheckEditFileSize(group.Path, info.Size()); tooLarge {
 		for i := range outcomes {
 			outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: resp.Content}
 		}
@@ -772,7 +785,7 @@ func fsReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 			}
 			continue
 		}
-		newContent, err := findAndReplace(current, member.Item.OldString, member.Item.NewString, member.Item.ReplaceAll)
+		newContent, err := FindAndReplace(current, member.Item.OldString, member.Item.NewString, member.Item.ReplaceAll)
 		if err != nil {
 			outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: err.Error()}
 			continue
@@ -806,13 +819,13 @@ func fsReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
 	}
 
-	editCtx := editContext{
-		ctx:         ctx,
-		permissions: nil,
-		files:       files,
-		filetracker: filetracker,
-		workingDir:  workingDir,
-		disk:        disk,
+	editCtx := EditContext{
+		Ctx:         ctx,
+		Permissions: nil,
+		Files:       files,
+		Filetracker: filetracker,
+		WorkingDir:  workingDir,
+		Disk:        disk,
 	}
 	resp, err := commitFileChange(editCtx, sessionID, group.Path, oldContent, writeContent)
 	if err != nil {

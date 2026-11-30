@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"context"
@@ -24,7 +24,7 @@ import (
 )
 
 // Fork patch (concurrency): both file writes in this file
-// (processMultiEditWithCreation, processMultiEditExistingFile) use
+// (ProcessMultiEditWithCreation, ProcessMultiEditExistingFile) use
 // fsext.AtomicWriteFile (write-to-tmp + rename) instead of
 // os.WriteFile so a kill -9 / OOM mid-write cannot leave the user's
 // file half-truncated. See CHANGELOG.fork.md (Section 4.I).
@@ -63,7 +63,7 @@ type MultiEditResponseMetadata struct {
 
 const MultiEditToolName = "multiedit"
 
-//go:embed multiedit.md
+//go:embed templates/multiedit.md
 var multieditDescription string
 
 func NewMultiEditTool(
@@ -98,12 +98,12 @@ func NewMultiEditTool(
 			var response fantasy.ToolResponse
 			var err error
 
-			editCtx := editContext{ctx, permissions, files, filetracker, workingDir, nil}
+			editCtx := EditContext{Ctx: ctx, Permissions: permissions, Files: files, Filetracker: filetracker, WorkingDir: workingDir}
 			// Handle file creation case (first edit has empty old_string)
 			if len(params.Edits) > 0 && params.Edits[0].OldString == "" {
-				response, err = processMultiEditWithCreation(editCtx, params, call)
+				response, err = ProcessMultiEditWithCreation(editCtx, params, call)
 			} else {
-				response, err = processMultiEditExistingFile(editCtx, params, call)
+				response, err = ProcessMultiEditExistingFile(editCtx, params, call)
 			}
 
 			if err != nil {
@@ -138,7 +138,7 @@ func validateEdits(edits []MultiEditOperation) error {
 func applyEditsToContent(currentContent string, edits []MultiEditOperation, startIndex int) (string, []FailedEdit) {
 	var failedEdits []FailedEdit
 	for i, edit := range edits {
-		newContent, err := applyEditToContent(currentContent, edit)
+		newContent, err := ApplyEditToContent(currentContent, edit)
 		if err != nil {
 			failedEdits = append(failedEdits, FailedEdit{
 				Index: startIndex + i + 1,
@@ -152,7 +152,8 @@ func applyEditsToContent(currentContent string, edits []MultiEditOperation, star
 	return currentContent, failedEdits
 }
 
-func processMultiEditWithCreation(edit editContext, params MultiEditParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+// ProcessMultiEditWithCreation applies edits to a newly created file.
+func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	// First edit creates the file
 	firstEdit := params.Edits[0]
 	if firstEdit.OldString != "" {
@@ -187,13 +188,13 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	currentContent, failedEdits := applyEditsToContent(firstEdit.NewString, params.Edits[1:], 1)
 
 	// Get session and message IDs
-	sessionID := toolcore.GetSessionFromContext(edit.ctx)
+	sessionID := toolcore.GetSessionFromContext(edit.Ctx)
 	if sessionID == "" {
 		return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for creating a new file")
 	}
 
 	// Check permissions
-	_, additions, removals := diff.GenerateDiff("", currentContent, strings.TrimPrefix(params.FilePath, edit.workingDir))
+	_, additions, removals := diff.GenerateDiff("", currentContent, strings.TrimPrefix(params.FilePath, edit.WorkingDir))
 
 	editsApplied := len(params.Edits) - len(failedEdits)
 	var description string
@@ -202,9 +203,9 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	} else {
 		description = fmt.Sprintf("Create file %s with %d edits", params.FilePath, editsApplied)
 	}
-	p, err := edit.permissions.Request(edit.ctx, permission.CreatePermissionRequest{
+	p, err := edit.Permissions.Request(edit.Ctx, permission.CreatePermissionRequest{
 		SessionID:   sessionID,
-		Path:        fsext.PathOrPrefix(params.FilePath, edit.workingDir),
+		Path:        fsext.PathOrPrefix(params.FilePath, edit.WorkingDir),
 		ToolCallID:  call.ID,
 		ToolName:    MultiEditToolName,
 		Action:      "write",
@@ -246,17 +247,17 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	}
 
 	// Update file history
-	_, err = edit.files.Create(edit.ctx, sessionID, params.FilePath, "")
+	_, err = edit.Files.Create(edit.Ctx, sessionID, params.FilePath, "")
 	if err != nil {
 		return fantasy.ToolResponse{}, fmt.Errorf("error creating file history: %w", err)
 	}
 
-	_, err = edit.files.CreateVersion(edit.ctx, sessionID, params.FilePath, currentContent)
+	_, err = edit.Files.CreateVersion(edit.Ctx, sessionID, params.FilePath, currentContent)
 	if err != nil {
 		slog.Error("Error creating file history version", "error", err)
 	}
 
-	edit.filetracker.RecordRead(edit.ctx, sessionID, params.FilePath)
+	edit.Filetracker.RecordRead(edit.Ctx, sessionID, params.FilePath)
 
 	var message string
 	if len(failedEdits) > 0 {
@@ -278,7 +279,8 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	), nil
 }
 
-func processMultiEditExistingFile(edit editContext, params MultiEditParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+// ProcessMultiEditExistingFile applies edits to an existing file.
+func ProcessMultiEditExistingFile(edit EditContext, params MultiEditParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
 	sessionID, oldContent, isCrlf, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, params.FilePath, "session ID is required for editing a file")
 	if err != nil {
 		return fantasy.ToolResponse{}, err
@@ -312,7 +314,7 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 	}
 
 	// Generate diff and check permissions
-	_, additions, removals := diff.GenerateDiff(oldContent, currentContent, strings.TrimPrefix(params.FilePath, edit.workingDir))
+	_, additions, removals := diff.GenerateDiff(oldContent, currentContent, strings.TrimPrefix(params.FilePath, edit.WorkingDir))
 
 	editsApplied := len(params.Edits) - len(failedEdits)
 	var description string
@@ -321,9 +323,9 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 	} else {
 		description = fmt.Sprintf("Apply %d edits to file %s", editsApplied, params.FilePath)
 	}
-	p, err := edit.permissions.Request(edit.ctx, permission.CreatePermissionRequest{
+	p, err := edit.Permissions.Request(edit.Ctx, permission.CreatePermissionRequest{
 		SessionID:   sessionID,
-		Path:        fsext.PathOrPrefix(params.FilePath, edit.workingDir),
+		Path:        fsext.PathOrPrefix(params.FilePath, edit.WorkingDir),
 		ToolCallID:  call.ID,
 		ToolName:    MultiEditToolName,
 		Action:      "write",
@@ -381,7 +383,8 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 	), nil
 }
 
-func applyEditToContent(content string, edit MultiEditOperation) (string, error) {
+// ApplyEditToContent applies one edit operation to in-memory content.
+func ApplyEditToContent(content string, edit MultiEditOperation) (string, error) {
 	if edit.OldString == "" && edit.NewString == "" {
 		return content, nil
 	}
@@ -390,7 +393,7 @@ func applyEditToContent(content string, edit MultiEditOperation) (string, error)
 		return "", fmt.Errorf("old_string cannot be empty for content replacement")
 	}
 
-	return findAndReplace(content, edit.OldString, edit.NewString, edit.ReplaceAll)
+	return FindAndReplace(content, edit.OldString, edit.NewString, edit.ReplaceAll)
 }
 
 // Fork patch (concurrency): the file write at the bottom of NewWriteTool
@@ -398,7 +401,7 @@ func applyEditToContent(content string, edit MultiEditOperation) (string, error)
 // os.WriteFile so a kill -9 / OOM mid-write cannot leave the user's
 // file half-truncated. See CHANGELOG.fork.md (Section 4.I).
 
-//go:embed write.md
+//go:embed templates/write.md
 var writeDescription string
 
 type WriteParams struct {
@@ -451,7 +454,7 @@ func NewWriteTool(
 				if fileInfo.IsDir() {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Path is a directory, not a file: %s", filePath)), nil
 				}
-				if resp, tooLarge := checkEditFileSize(filePath, fileInfo.Size()); tooLarge {
+				if resp, tooLarge := CheckEditFileSize(filePath, fileInfo.Size()); tooLarge {
 					return resp, nil
 				}
 
@@ -467,8 +470,8 @@ func NewWriteTool(
 				if readErr == nil && string(oldContent) == params.Content {
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("File %s already contains the exact content. No changes made.", filePath)), nil
 				}
-				if readErr == nil && !params.AllowShrink && writeWouldShrinkFile(len(oldContent), len(params.Content)) {
-					return fantasy.NewTextErrorResponse(writeShrinkRefusal(WriteToolName, "edit or multiedit", filePath, len(oldContent), len(params.Content))), nil
+				if readErr == nil && !params.AllowShrink && WriteWouldShrinkFile(len(oldContent), len(params.Content)) {
+					return fantasy.NewTextErrorResponse(WriteShrinkRefusal(WriteToolName, "edit or multiedit", filePath, len(oldContent), len(params.Content))), nil
 				}
 			} else if !os.IsNotExist(err) {
 				if regularopen.IsFatalOSFailure(err) {
@@ -597,13 +600,13 @@ const (
 	writeShrinkRatio = 4
 )
 
-func writeWouldShrinkFile(oldBytes, newBytes int) bool {
+func WriteWouldShrinkFile(oldBytes, newBytes int) bool {
 	return oldBytes >= writeShrinkMinOldBytes && newBytes*writeShrinkRatio < oldBytes
 }
 
-// writeShrinkRefusal is the refusal text; partialTools names the partial-edit
+// WriteShrinkRefusal is the refusal text; partialTools names the partial-edit
 // tools of the toolset the caller is in (write's differ from fs_write's).
-func writeShrinkRefusal(tool, partialTools, path string, oldBytes, newBytes int) string {
+func WriteShrinkRefusal(tool, partialTools, path string, oldBytes, newBytes int) string {
 	return fmt.Sprintf(
 		"Refusing to replace %s (%d bytes) with %d bytes of content: %s overwrites the WHOLE file, so sending only the changed part would delete the rest. "+
 			"For a partial change use %s; if you really mean to replace the file with this much smaller content, repeat the call with allow_shrink=true. Nothing was written.",

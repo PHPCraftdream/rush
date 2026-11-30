@@ -1,4 +1,4 @@
-package tools
+package fs
 
 // Each test names the single production line it must catch if reverted:
 // TestGlobFilesFSLiteralPatternNeverDescends catches: the fs.Stat existence
@@ -151,7 +151,7 @@ func TestGlobFilesFSLiteralPatternNeverDescends(t *testing.T) {
 		"name-a.txt":           &fstest.MapFile{Data: []byte("a")},
 		"sub/a/b/c/d/deep.txt": &fstest.MapFile{Data: []byte("deep")},
 	})
-	files, truncated, note, err := globFilesFS(t.Context(), "name-*", cfs, ".", ".", 100)
+	files, truncated, note, err := GlobFilesFS(t.Context(), "name-*", cfs, ".", ".", 100)
 	require.NoError(t, err)
 	require.Empty(t, note)
 	require.False(t, truncated)
@@ -163,7 +163,7 @@ func TestGlobFilesFSLiteralPatternNeverDescends(t *testing.T) {
 
 func TestGlobFilesFSInfiniteDirBounded(t *testing.T) {
 	setBudgets(t, 0, 200*time.Millisecond)
-	files, _, note, err := globFilesFS(t.Context(), "zzz-*", infiniteFS{}, ".", ".", 100)
+	files, _, note, err := GlobFilesFS(t.Context(), "zzz-*", infiniteFS{}, ".", ".", 100)
 	require.NoError(t, err)
 	require.Empty(t, files)
 	require.Contains(t, note, "results are incomplete")
@@ -175,7 +175,7 @@ func TestGlobFilesFSEntryBudget(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		testFS[fmt.Sprintf("f%02d.txt", i)] = &fstest.MapFile{Data: []byte("x")}
 	}
-	files, _, note, err := globFilesFS(t.Context(), "*.txt", testFS, ".", ".", 100)
+	files, _, note, err := GlobFilesFS(t.Context(), "*.txt", testFS, ".", ".", 100)
 	require.NoError(t, err)
 	require.NotEmpty(t, note)
 	require.LessOrEqual(t, len(files), 10)
@@ -186,7 +186,7 @@ func TestGlobFilesFSContextCancelled(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	time.AfterFunc(10*time.Millisecond, cancel)
-	_, _, note, err := globFilesFS(ctx, "zzz-*", infiniteFS{}, ".", ".", 100)
+	_, _, note, err := GlobFilesFS(ctx, "zzz-*", infiniteFS{}, ".", ".", 100)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, note)
 }
@@ -196,7 +196,7 @@ func TestGlobFilesFSMissingBaseNoWalk(t *testing.T) {
 	cfs := newCountingFS(fstest.MapFS{
 		"root.txt": &fstest.MapFile{Data: []byte("r")},
 	})
-	files, _, note, err := globFilesFS(t.Context(), "a/**", cfs, ".", ".", 100)
+	files, _, note, err := GlobFilesFS(t.Context(), "a/**", cfs, ".", ".", 100)
 	require.NoError(t, err)
 	require.Empty(t, note)
 	require.Empty(t, files)
@@ -222,7 +222,7 @@ func TestSearchFilesFSInfiniteBounded(t *testing.T) {
 
 func TestAnchoredSuggestionsInfiniteParentBounded(t *testing.T) {
 	t.Parallel()
-	suggestions := anchoredSuggestions(t.Context(), infiniteFS{}, ".", "nope/missing.txt")
+	suggestions := AnchoredSuggestions(t.Context(), infiniteFS{}, ".", "nope/missing.txt")
 	require.LessOrEqual(t, len(suggestions), 3)
 }
 

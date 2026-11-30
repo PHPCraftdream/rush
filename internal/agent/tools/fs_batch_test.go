@@ -71,7 +71,7 @@ func fsBatchTestExecute(recorded *[]FSBatchGroup[fsBatchTestItem]) FSExecuteFunc
 // resolved-to-resolved on every platform.
 func fsBatchTestScope(t *testing.T, workingDir string, ops ...permission.FileOp) permission.FolderScope {
 	t.Helper()
-	resolved, err := resolveScopedPath(context.Background(), OSDisk(), workingDir, ".")
+	resolved, err := ResolveScopedPath(context.Background(), OSDisk(), workingDir, ".")
 	require.NoError(t, err)
 	scope, err := permission.BuildFolderScope(permission.FolderScopeSpec{
 		WorkingDir: workingDir,
@@ -207,9 +207,9 @@ func TestFSBatchGroupsSamePath(t *testing.T) {
 	// Two items on one file formed ONE execution unit, in batch order;
 	// the third item went to its own group.
 	require.Len(t, recorded, 2)
-	wantA, err := resolveScopedPath(context.Background(), OSDisk(), dir, "a.go")
+	wantA, err := ResolveScopedPath(context.Background(), OSDisk(), dir, "a.go")
 	require.NoError(t, err)
-	wantB, err := resolveScopedPath(context.Background(), OSDisk(), dir, "b.go")
+	wantB, err := ResolveScopedPath(context.Background(), OSDisk(), dir, "b.go")
 	require.NoError(t, err)
 	require.Equal(t, wantA, recorded[0].Path)
 	require.Len(t, recorded[0].Items, 2)

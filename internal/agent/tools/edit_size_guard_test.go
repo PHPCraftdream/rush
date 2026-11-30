@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,9 +59,9 @@ func runEditThroughTool(t *testing.T, dir string, params EditParams) fantasy.Too
 // the tool reads at call time (same seam pattern as jobOutputMaxWait).
 func shrinkEditMaxFileSize(t *testing.T, limit int64) {
 	t.Helper()
-	original := editMaxFileSize
-	editMaxFileSize = limit
-	t.Cleanup(func() { editMaxFileSize = original })
+	original := fs.EditMaxFileSize
+	fs.EditMaxFileSize = limit
+	t.Cleanup(func() { fs.EditMaxFileSize = original })
 }
 
 func TestEdit_OversizedFile_FailsBeforeReading(t *testing.T) {
@@ -156,7 +157,7 @@ func TestEdit_SparseHugeFile_FailsWithoutOOM(t *testing.T) {
 	require.Contains(t, resp.Content, filePath)
 	require.Contains(t, resp.Content, "too large")
 	require.Contains(t, resp.Content, strconv.FormatInt(hugeBytes, 10))
-	require.Contains(t, resp.Content, strconv.FormatInt(editMaxFileSizeBytes, 10))
+	require.Contains(t, resp.Content, strconv.FormatInt(fs.EditMaxFileSizeBytes, 10))
 	// The regression this pins: pre-fix this path OOMs the process. It must
 	// fail in milliseconds, not spend seconds or gigabytes getting there.
 	require.Less(t, elapsed, 5*time.Second, "guard must fire before any read")
@@ -184,13 +185,13 @@ func TestEdit_MissingFile_ExistingBehaviorUnchanged(t *testing.T) {
 func TestEditGate_ReturnsFalseUnderLimit(t *testing.T) {
 	t.Parallel()
 
-	resp, tooLarge := checkEditFileSize("f.txt", editMaxFileSizeBytes)
+	resp, tooLarge := fs.CheckEditFileSize("f.txt", fs.EditMaxFileSizeBytes)
 	require.False(t, tooLarge)
 	require.False(t, resp.IsError)
 
-	resp, tooLarge = checkEditFileSize("f.txt", editMaxFileSizeBytes+1)
+	resp, tooLarge = fs.CheckEditFileSize("f.txt", fs.EditMaxFileSizeBytes+1)
 	require.True(t, tooLarge)
 	require.Contains(t, resp.Content, "too large")
-	require.Contains(t, resp.Content, fmt.Sprintf("%d", editMaxFileSizeBytes+1))
-	require.Contains(t, resp.Content, fmt.Sprintf("%d", editMaxFileSizeBytes))
+	require.Contains(t, resp.Content, fmt.Sprintf("%d", fs.EditMaxFileSizeBytes+1))
+	require.Contains(t, resp.Content, fmt.Sprintf("%d", fs.EditMaxFileSizeBytes))
 }
