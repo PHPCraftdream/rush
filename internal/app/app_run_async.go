@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
-
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -105,7 +105,7 @@ type cliLoop struct {
 	// reviewBasis is the evidence snapshot the loop's reviewer turn needs:
 	// captured from the FIRST turn's ExecuteRun (which owns the user prompt)
 	// and carried forward, since the loop's later calls do not repeat it.
-	reviewBasis *reviewBasis
+	reviewBasis *review.ReviewBasis
 
 	// firstSubmitted: the user's own turn was launched (every setup step that
 	// can fail before it had passed). A failure before that ends the run.

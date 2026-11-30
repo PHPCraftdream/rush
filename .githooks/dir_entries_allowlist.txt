@@ -21,4 +21,4 @@
 internal/agent 44
 internal/agent/tools 7
 internal/agent/tools/mcp 5
-internal/app 5
+internal/app 4
