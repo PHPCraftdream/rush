@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -428,4 +429,69 @@ func DispatchSessionWake(ctx context.Context, c Coordinator, owner string) error
 
 func (c *coordinator) WakeSession(ctx context.Context, owner string, fact bool) error {
 	return c.wakeSession(ctx, owner, fact)
+}
+
+// The wake cluster (wakeSession / drain build errors / the wake-schedule
+// lifetime filters) lives in runtime/wakectl as wakeComponent over the
+// WakeHost port; this file keeps the thin coordinator delegates and the
+// concrete port adapter.
+
+func (c *coordinator) wakeSession(ctx context.Context, sessionID string, fact bool) error {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).WakeSession(ctx, sessionID, fact)
+}
+
+func (c *coordinator) handleDrainBuildError(sessionID string, buildErr error) error {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).HandleDrainBuildError(sessionID, buildErr)
+}
+
+func (c *coordinator) openOnceWakeSchedules(ctx context.Context, sessionID string) ([]db.WakeSchedule, error) {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).OpenOnceWakeSchedules(ctx, sessionID)
+}
+
+func (c *coordinator) HasOpenOnceWakeSchedule(ctx context.Context, sessionID string) (bool, error) {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).HasOpenOnceWakeSchedule(ctx, sessionID)
+}
+
+func (c *coordinator) CancelLoopWakeSchedules(ctx context.Context, sessionID string) (int, error) {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).CancelLoopWakeSchedules(ctx, sessionID)
+}
+
+// LoopWakeCanceler is the optional interface the CLI loop asserts its
+// ReactionDebtSource to (not part of ReactionDebtSource itself: every test
+// fake would have to grow the method for nothing).
+type LoopWakeCanceler interface {
+	// CancelLoopWakeSchedules cancels every ACTIVE loop schedule owned by
+	// sessionID and returns how many rows it moved to cancelled.
+	CancelLoopWakeSchedules(ctx context.Context, sessionID string) (int, error)
+}
+
+// coordinatorWakeHost is the root-side port adapter: the coordinator surface
+// the wakectl wakeComponent needs, unexported because only this package
+// implements the port.
+type coordinatorWakeHost struct {
+	coordinator *coordinator
+}
+
+func (h coordinatorWakeHost) OwnerDataDir(sessionID string) (string, bool) {
+	owner, ok := h.coordinator.agentFor(sessionID).(*sessionAgent)
+	if !ok {
+		return "", false
+	}
+	return owner.dataDir, true
+}
+
+func (h coordinatorWakeHost) AddToRecheckSet(sessionID string) {
+	h.coordinator.addToRecheckSet(sessionID)
+}
+
+func (h coordinatorWakeHost) LaunchPorts() wakectl.LaunchPorts {
+	return h.coordinator.wakeLaunchPorts()
+}
+
+func (h coordinatorWakeHost) BuildErrorPorts() wakectl.BuildErrorPorts {
+	return h.coordinator.wakeBuildErrorPorts()
+}
+
+func (h coordinatorWakeHost) WakeWorker() *wakectl.Scheduler {
+	return h.coordinator.wakeWorker()
 }
