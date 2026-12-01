@@ -53,7 +53,7 @@ func TestRequestedRoleDispatchChangesModelNotCallPolicy(t *testing.T) {
 	for i, role := range []RequestedModelRole{"smart", "fast", "worker", "reviewer"} {
 		response, err := coord.runSubAgent(ctx, subAgentParams{
 			Agent: child, SessionID: parent, AgentMessageID: "role-message", ToolCallID: fmt.Sprintf("role-%d", i),
-			Prompt: "p", SessionTitle: "role child", RequestedModelRole: role, slotModel: true,
+			Prompt: "p", SessionTitle: "role child", RequestedModelRole: role, SlotModel: true,
 		})
 		require.NoError(t, err)
 		require.False(t, response.IsError)
@@ -88,7 +88,7 @@ func TestRequestedRoleResumeInheritsContractAndRejectsReplacement(t *testing.T) 
 		require.Equal(t, "reviewer-model", call.SmartModel.ModelCfg.Model)
 		return agentResultWithText("review result"), nil
 	})
-	params := subAgentParams{Agent: child, SessionID: parent, AgentMessageID: "m", ToolCallID: "c", Prompt: "p", SessionTitle: "review", RequestedModelRole: "reviewer", slotModel: true}
+	params := subAgentParams{Agent: child, SessionID: parent, AgentMessageID: "m", ToolCallID: "c", Prompt: "p", SessionTitle: "review", RequestedModelRole: "reviewer", SlotModel: true}
 	_, err := coord.runSubAgent(t.Context(), params)
 	require.NoError(t, err)
 	params.ResumeSessionID = childID
@@ -115,7 +115,7 @@ func TestBuiltinRoleResumeUsesSlotModelUnderCustomParentCeiling(t *testing.T) {
 		calls = append(calls, call)
 		return agentResultWithText("review result"), nil
 	})
-	params := subAgentParams{Agent: child, SessionID: parent, AgentMessageID: "m", ToolCallID: "c", Prompt: "p", SessionTitle: "review", RequestedModelRole: "reviewer", slotModel: true}
+	params := subAgentParams{Agent: child, SessionID: parent, AgentMessageID: "m", ToolCallID: "c", Prompt: "p", SessionTitle: "review", RequestedModelRole: "reviewer", SlotModel: true}
 	_, err := coord.runSubAgent(ctx, params)
 	require.NoError(t, err)
 	require.Len(t, calls, 1)

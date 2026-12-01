@@ -5,11 +5,16 @@ import (
 	_ "embed"
 	"errors"
 	"log/slog"
+	"sync/atomic"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -97,8 +102,8 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 				// slotModel: this agent's model came from the buildAgent
 				// cascade (config role slots) — the only dispatch path the
 				// dispatch-time slot refresh may rebuild.
-				slotModel:  true,
-				pctHandoff: handoff,
+				SlotModel:  true,
+				PctHandoff: handoff,
 			})
 		},
 	)
@@ -260,4 +265,40 @@ func (a cliActiveWorkHostAdapter) SubAgentQuestionFromFinish(child string, fp *m
 
 func (a cliActiveWorkHostAdapter) BatchNodeStateLive(state string) bool {
 	return a.coord.BatchNodeStateLive(state)
+}
+
+// deferReleaseRetainedRunScope and turnEndRelease are the two names
+// agent_run.go calls; their bodies live in runtime/exec/mailbox. They stay
+// in the root as one-line delegates because internal/agent/agent_run.go is
+// ratcheted at 919 lines in .githooks/file_size_900_allowlist.txt and may
+// not grow, so it cannot take the mailbox import these two names need.
+func deferReleaseRetainedRunScope(call *SessionAgentCall) func() {
+	return mailboxpkg.DeferReleaseRetainedRunScope(call)
+}
+
+var turnEndRelease = mailboxpkg.TurnEndRelease
+
+type activeStallClock = drainctl.StallClock
+
+func stallSetPhase(sessionID, kind, name string) { drainctl.StallSetPhase(sessionID, kind, name) }
+
+// stallAbortClosure builds the abort closure armed onto the turn's stall
+// clock: it marks the watchdog stalled (so handleStreamFailure takes the
+// watchdog-stall branch), stores watchdog.CauseStall through the existing fire path
+// (finish part written there), and cancels genCtx to unblock the turn.
+func (a *sessionAgent) stallAbortClosure(
+	sessionID string,
+	watchdogCauseVal *atomic.Int32,
+	toolMaxDuration, idleTimeout time.Duration,
+	smartModel Model,
+	cancel context.CancelFunc,
+	forceStall func(),
+) func(elapsed time.Duration) {
+	return func(elapsed time.Duration) {
+		if forceStall != nil {
+			forceStall()
+		}
+		a.handleWatchdogFire(watchdog.CauseStall, elapsed, sessionID, watchdogCauseVal, toolMaxDuration, idleTimeout, smartModel)
+		cancel()
+	}
 }
