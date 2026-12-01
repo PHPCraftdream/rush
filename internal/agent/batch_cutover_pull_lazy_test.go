@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -44,7 +45,7 @@ func newBatchPullEnv(t *testing.T) (*cutoverEnv, *nodeBatchCutoverFacts, *batchP
 	env := newCutoverEnv(t, jobbatch.Limits{MaxConcurrent: 8, MaxDepth: 8, MaxNodes: 64}, fast)
 	counting := &batchPullCountingTxStarter{DB: env.conn}
 	env.live.TxStarter = counting
-	facts := nodeBatchCutoverFacts{store: env.store, live: env.live, writer: env.conn}
+	facts := batchlife.NewBatchCutoverNodeFacts(env.store, env.live, env.conn).(nodeBatchCutoverFacts)
 	return env, &facts, counting
 }
 

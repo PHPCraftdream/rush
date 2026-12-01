@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
@@ -797,30 +798,59 @@ func (c *coordinator) ParkedSubAgentParents() []string {
 	return c.parkedParentSessions()
 }
 
-// AutoTurnHolder is the OPTIONAL Coordinator surface a rerun uses to keep
-// automatic (Drain) turns off a session while it cancels the live turn,
-// truncates history and hands the reservation to the replacement turn: a
-// cancelled turn's release would otherwise start a paid Drain that races the
-// rerun (it fails "still stopping", or its reaction is truncated and re-pended
-// and paid twice). Type-asserted by the caller like ParkedSubAgentWorkReporter
-// so the many Coordinator fakes stay untouched.
-type AutoTurnHolder interface {
-	// HoldAutomaticTurns refuses automatic turns for sessionID until the
-	// returned func is called (idempotent). Holds nest: automatic turns resume
-	// when the last hold is released. While held the launch predicate answers
-	// drainPaced with no clock (a temporary hold, never "deferred": a delegated
-	// child's parent keeps the delegation open), so a skipped wake is retried by
-	// the re-check tick and the release retry after the hold ends.
-	HoldAutomaticTurns(sessionID string) (release func())
+// ---- model-call pure helpers (moved out of the deleted
+// coordinator_models.go; the algorithm bodies live in modelkit
+// models_port.go, these are one-line root wrappers for the remaining
+// package-agent call sites) ----
+
+// updateModelsReadyGateSeam is a test hook after registration and before the
+// local drain, used to force cancellation/failure without affecting admission.
+var updateModelsReadyGateSeam func(context.Context, *readyGate)
+
+// pinCallToolsReadyGateSeam is a test-only hook: fires immediately after
+// buildTools inside pinCallTools, before the local gate's Wait drain,
+// allowing a test to inject a failing task on this call's gate
+// deterministically without a race.
+var pinCallToolsReadyGateSeam func(*readyGate)
+
+// scopedCallToolsRequired reports whether ctx carries per-call options that
+// make a failed pinCallTools build unsafe to silently fall back from (R5-1;
+// widened R6-3): FolderScope and DiskProvider mean the caller specifically
+// asked for a restricted/redirected toolset; DisableSubAgents and a
+// non-empty ModelRole ALSO decide this call's tool composition (see
+// applyCallDisableSubAgents and workerSubAgentActiveForCall/
+// buildToolsAgentConfigForCall) — a build failure for either must fail the
+// call closed instead of widening/narrowing it to whatever the shared
+// toolset happens to be. A legacy call (no CallOptions, or one with none of
+// these fields set) keeps today's fallback behavior. Mirrors the trigger
+// predicate RunSessionAgentCall uses for the durable-replay rebind
+// (coordinator_interrupt.go) — kept as a single shared definition via
+// scopedCallOptionsRequireDistinctTools so the two can never drift apart
+// again.
+func scopedCallToolsRequired(ctx context.Context) bool {
+	remaining, err := MaxAgentDepthFrom(ctx)
+	return err != nil || remaining == 0 || modelkit.ScopedCallOptionsRequireDistinctTools(callOptionsFrom(ctx))
 }
 
-// HoldAutomaticTurns implements AutoTurnHolder.
-func (c *coordinator) HoldAutomaticTurns(sessionID string) (release func()) {
-	return c.arb.hold(sessionID)
+// scopedCallOptionsRequireDistinctTools is scopedCallToolsRequired's
+// struct-based form, usable before a CallOptions has been attached to a
+// context (RunSessionAgentCall inspects the durable call's CallOptions
+// directly, ahead of calling WithCallOptions).
+func scopedCallOptionsRequireDistinctTools(opts *CallOptions) bool {
+	return modelkit.ScopedCallOptionsRequireDistinctTools(opts)
 }
 
-// automaticTurnsHeld reports whether a rerun currently holds sessionID's
-// automatic turns.
-func (c *coordinator) automaticTurnsHeld(sessionID string) bool {
-	return c.arb.held(sessionID)
+// withoutCallOptions returns ctx with any per-call CallOptions removed, so
+// downstream builds cannot consume a caller's per-call policy (R3-1).
+// UpdateModels is a GLOBAL refresh (config reloads, credential refreshes)
+// and must publish only global state even when the caller's context — e.g.
+// runWithUnauthorizedRetry's 401-rebuild ctx — carries CallOptions.
+func withoutCallOptions(ctx context.Context) context.Context {
+	return modelkit.WithoutCallOptions(ctx, delegation.IsPersistedAgentDepthKey)
+}
+
+// callModelRole returns the model role this call was started with (--role),
+// from the context's CallOptions. "" means no role override.
+func callModelRole(ctx context.Context) config.SelectedModelType {
+	return modelkit.CallModelRole(ctx)
 }

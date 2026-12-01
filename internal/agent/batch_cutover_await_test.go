@@ -298,7 +298,7 @@ func armSleepAll(t *testing.T, coord *coordinator, env *cutoverEnv) tools.AwaitT
 func (e *cutoverEnv) invocation(callID string) BatchInvocation {
 	return BatchInvocation{
 		SessionID: e.sessionID, MessageID: "msg-1", RegistryID: e.registryID,
-		Origin: "coordinator", WaiterRank: batchGroupRanks[batchGroupIO],
+		Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupIO),
 		Delivery: batchDeliveryChoice{Mode: batchDeliveryDetached},
 		Policy:   batchLeafPolicyContext{RegistryID: e.registryID, RestrictedToolset: e.registryID},
 	}
