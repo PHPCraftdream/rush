@@ -33,7 +33,7 @@ func TestFinalizationDurableRevisionSurvivesLocalGateReconstruction(t *testing.T
 	})
 	require.NoError(t, err)
 	checkpoint := &turnCheckpointWriter{}
-	ts := &turnStream{finalization: execution, currentAssistant: &created, fenceCheckpoint: checkpoint.fenceFinalization}
+	ts := &turnStream{finalization: execution, currentAssistant: &created, fenceCheckpoint: checkpoint.FenceFinalization}
 	require.NoError(t, ts.beginFinalizationStep(t.Context()))
 	first := ts.finalizationStamp
 	require.EqualValues(t, 2, first.DurableRevision())
