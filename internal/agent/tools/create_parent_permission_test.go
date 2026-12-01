@@ -9,6 +9,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,16 +42,16 @@ func TestWriteDeniedDoesNotCreateParentDirectories(t *testing.T) {
 func TestEditCreateDeniedDoesNotCreateParentDirectories(t *testing.T) {
 	workingDir := t.TempDir()
 	permissions := &denyCreatePermissionService{}
-	edit := editContext{
-		ctx:         context.WithValue(context.Background(), SessionIDContextKey, "test-session"),
-		permissions: permissions,
-		files:       &mockHistoryService{},
-		filetracker: &mockEditFileTracker{},
-		workingDir:  workingDir,
+	edit := fs.EditContext{
+		Ctx:         context.WithValue(context.Background(), SessionIDContextKey, "test-session"),
+		Permissions: permissions,
+		Files:       &mockHistoryService{},
+		Filetracker: &mockEditFileTracker{},
+		WorkingDir:  workingDir,
 	}
 	filePath := filepath.Join(workingDir, "missing", "nested", "file.txt")
 
-	resp, err := createNewFile(edit, filePath, "content", fantasy.ToolCall{ID: "edit-denied"})
+	resp, err := fs.CreateNewFile(edit, filePath, "content", fantasy.ToolCall{ID: "edit-denied"})
 	require.NoError(t, err)
 	require.True(t, resp.IsError)
 	require.Equal(t, 1, permissions.requests)

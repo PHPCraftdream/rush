@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"charm.land/fantasy"
@@ -39,9 +40,9 @@ func fsGrepTestRun(t *testing.T, ctx context.Context, workingDir string, scope p
 // grep-allowed but a subdirectory is carved out as a bare deny entry.
 func fsGrepCarvedScope(t *testing.T, workingDir, carvedRel string) permission.FolderScope {
 	t.Helper()
-	root, err := resolveScopedPath(context.Background(), OSDisk(), workingDir, ".")
+	root, err := ResolveScopedPath(context.Background(), OSDisk(), workingDir, ".")
 	require.NoError(t, err)
-	carved, err := resolveScopedPath(context.Background(), OSDisk(), workingDir, carvedRel)
+	carved, err := ResolveScopedPath(context.Background(), OSDisk(), workingDir, carvedRel)
 	require.NoError(t, err)
 	scope, err := permission.BuildFolderScope(permission.FolderScopeSpec{
 		WorkingDir: workingDir,
@@ -232,100 +233,100 @@ func TestParseRipgrepContextStream(t *testing.T) {
 		`{"type":"match","data":{"path":{"text":"f.txt"},"line_number":6,"lines":{"text":"after\n"}}}`,
 	}, "\n")
 
-	files := map[string]*fsGrepFileHits{}
-	budget := newFSGrepBudget()
-	require.NoError(t, parseRipgrepContextStream(strings.NewReader(stream), files, &budget))
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.NewFSGrepBudget()
+	require.NoError(t, fs.ParseRipgrepContextStream(strings.NewReader(stream), files, &budget))
 
-	require.ElementsMatch(t, []int{5, 6}, files["f.txt"].hits)
-	require.Equal(t, fsGrepLine{text: "before", hit: false}, files["f.txt"].lines[4])
-	require.True(t, files["f.txt"].lines[5].hit)
-	require.True(t, files["f.txt"].lines[6].hit)
-	require.ElementsMatch(t, []int{2}, files["g.txt"].hits)
+	require.ElementsMatch(t, []int{5, 6}, files["f.txt"].Hits)
+	require.Equal(t, fs.FSGrepLine{Text: "before", Hit: false}, files["f.txt"].Lines[4])
+	require.True(t, files["f.txt"].Lines[5].Hit)
+	require.True(t, files["f.txt"].Lines[6].Hit)
+	require.ElementsMatch(t, []int{2}, files["g.txt"].Hits)
 	require.NotContains(t, files, "z.txt")
 
 	// Four accepted takes: f.txt lines 4 (context) and 5 (match) and
 	// the first context arrival of line 6, plus g.txt line 2. The
 	// context-then-match upgrade of f.txt line 6 spends nothing.
-	require.Equal(t, 96, budget.remaining)
+	require.Equal(t, 96, budget.Remaining)
 }
 
 func TestParseRipgrepContextStreamRejectsMalformedAndOversizedInput(t *testing.T) {
 	t.Parallel()
 
-	files := map[string]*fsGrepFileHits{}
-	budget := newFSGrepBudget()
-	err := parseRipgrepContextStream(strings.NewReader("not json\n"), files, &budget)
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.NewFSGrepBudget()
+	err := fs.ParseRipgrepContextStream(strings.NewReader("not json\n"), files, &budget)
 	var outputErr *toolcore.RipgrepJSONError
 	require.ErrorAs(t, err, &outputErr)
 	require.ErrorIs(t, err, toolcore.ErrRipgrepJSONOutput)
 	require.NotErrorIs(t, err, toolcore.ErrRipgrepJSONOutputTooLong)
 
-	files = map[string]*fsGrepFileHits{}
-	budget = newFSGrepBudget()
-	err = parseRipgrepContextStream(&repeatingByteReader{remaining: toolcore.MaxRipgrepJSONLineBytes + 1}, files, &budget)
+	files = map[string]*fs.FSGrepFileHits{}
+	budget = fs.NewFSGrepBudget()
+	err = fs.ParseRipgrepContextStream(&repeatingByteReader{remaining: toolcore.MaxRipgrepJSONLineBytes + 1}, files, &budget)
 	require.ErrorIs(t, err, toolcore.ErrRipgrepJSONOutputTooLong)
 }
 
 func TestFSGrepOverflowDoesNotInvokeFallback(t *testing.T) {
 	t.Parallel()
 	called := 0
-	ctx := context.WithValue(t.Context(), fsGrepFallbackSearchKey{}, fsGrepFallbackSearchFunc(func(context.Context, string, string, string, int, map[string]*fsGrepFileHits, *fsGrepBudget) error {
+	ctx := context.WithValue(t.Context(), fs.FSGrepFallbackSearchKey{}, fs.FSGrepFallbackSearchFunc(func(context.Context, string, string, string, int, map[string]*fs.FSGrepFileHits, *fs.FSGrepBudget) error {
 		called++
 		return nil
 	}))
-	ctx = context.WithValue(ctx, fsGrepRipgrepSearchKey{}, fsGrepRipgrepSearchFunc(func(_ context.Context, _ string, _ string, _ string, _ int, _ map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-		budget.remaining = 3
+	ctx = context.WithValue(ctx, fs.FSGrepRipgrepSearchKey{}, fs.FSGrepRipgrepSearchFunc(func(_ context.Context, _ string, _ string, _ string, _ int, _ map[string]*fs.FSGrepFileHits, budget *fs.FSGrepBudget) error {
+		budget.Remaining = 3
 		return toolcore.NewRipgrepJSONError(io.ErrUnexpectedEOF)
 	}))
 
-	files := map[string]*fsGrepFileHits{}
-	budget := fsGrepBudget{remaining: 7}
-	err := fsGrepSearchContext(ctx, "needle", t.TempDir(), "", 0, files, &budget)
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.FSGrepBudget{Remaining: 7}
+	err := fs.FSGrepSearchContext(ctx, "needle", t.TempDir(), "", 0, files, &budget)
 	var outputErr *toolcore.RipgrepJSONError
 	require.ErrorAs(t, err, &outputErr)
 	require.Zero(t, called)
-	require.Equal(t, 3, budget.remaining)
+	require.Equal(t, 3, budget.Remaining)
 
-	ctx = context.WithValue(t.Context(), fsGrepFallbackSearchKey{}, fsGrepFallbackSearchFunc(func(context.Context, string, string, string, int, map[string]*fsGrepFileHits, *fsGrepBudget) error {
+	ctx = context.WithValue(t.Context(), fs.FSGrepFallbackSearchKey{}, fs.FSGrepFallbackSearchFunc(func(context.Context, string, string, string, int, map[string]*fs.FSGrepFileHits, *fs.FSGrepBudget) error {
 		called++
 		return nil
 	}))
-	ctx = context.WithValue(ctx, fsGrepRipgrepSearchKey{}, fsGrepRipgrepSearchFunc(func(_ context.Context, _ string, _ string, _ string, _ int, _ map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-		budget.remaining = 2
+	ctx = context.WithValue(ctx, fs.FSGrepRipgrepSearchKey{}, fs.FSGrepRipgrepSearchFunc(func(_ context.Context, _ string, _ string, _ string, _ int, _ map[string]*fs.FSGrepFileHits, budget *fs.FSGrepBudget) error {
+		budget.Remaining = 2
 		return context.Canceled
 	}))
-	budget = fsGrepBudget{remaining: 7}
-	err = fsGrepSearchContext(ctx, "needle", t.TempDir(), "", 0, files, &budget)
+	budget = fs.FSGrepBudget{Remaining: 7}
+	err = fs.FSGrepSearchContext(ctx, "needle", t.TempDir(), "", 0, files, &budget)
 	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, 2, budget.remaining)
+	require.Equal(t, 2, budget.Remaining)
 	require.Zero(t, called)
 }
 
 func TestFSGrepFallbackRestoresBudgetAfterEligibleRgFailure(t *testing.T) {
 	const originalBudget = 7
 	called := false
-	ctx := context.WithValue(t.Context(), fsGrepRipgrepSearchKey{}, fsGrepRipgrepSearchFunc(func(_ context.Context, _ string, _ string, _ string, _ int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-		partial := newFSGrepFileHits()
+	ctx := context.WithValue(t.Context(), fs.FSGrepRipgrepSearchKey{}, fs.FSGrepRipgrepSearchFunc(func(_ context.Context, _ string, _ string, _ string, _ int, files map[string]*fs.FSGrepFileHits, budget *fs.FSGrepBudget) error {
+		partial := fs.NewFSGrepFileHits()
 		for line := 1; line <= originalBudget; line++ {
-			require.True(t, partial.add(line, "partial", true, budget))
+			require.True(t, partial.Add(line, "partial", true, budget))
 		}
 		files["partial.txt"] = partial
 		return errors.New("rg execution failed")
 	}))
-	ctx = context.WithValue(ctx, fsGrepFallbackSearchKey{}, fsGrepFallbackSearchFunc(func(_ context.Context, _ string, _ string, _ string, _ int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
+	ctx = context.WithValue(ctx, fs.FSGrepFallbackSearchKey{}, fs.FSGrepFallbackSearchFunc(func(_ context.Context, _ string, _ string, _ string, _ int, files map[string]*fs.FSGrepFileHits, budget *fs.FSGrepBudget) error {
 		called = true
-		require.Equal(t, originalBudget, budget.remaining)
-		fallback := newFSGrepFileHits()
-		require.True(t, fallback.add(1, "needle", true, budget))
+		require.Equal(t, originalBudget, budget.Remaining)
+		fallback := fs.NewFSGrepFileHits()
+		require.True(t, fallback.Add(1, "needle", true, budget))
 		files["fallback.txt"] = fallback
 		return nil
 	}))
 
-	files := map[string]*fsGrepFileHits{}
-	budget := fsGrepBudget{remaining: originalBudget}
-	require.NoError(t, fsGrepSearchContext(ctx, "needle", t.TempDir(), "", 0, files, &budget))
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.FSGrepBudget{Remaining: originalBudget}
+	require.NoError(t, fs.FSGrepSearchContext(ctx, "needle", t.TempDir(), "", 0, files, &budget))
 	require.True(t, called)
-	require.Equal(t, originalBudget-1, budget.remaining)
+	require.Equal(t, originalBudget-1, budget.Remaining)
 	require.NotContains(t, files, "partial.txt")
 	require.Contains(t, files, "fallback.txt")
 }
@@ -336,9 +337,9 @@ type repeatingByteReader struct {
 
 func TestFSGrepFallbackOverflowIsTyped(t *testing.T) {
 	t.Parallel()
-	files := map[string]*fsGrepFileHits{}
-	budget := newFSGrepBudget()
-	err := scanFSGrepReader(t.Context(), &repeatingByteReader{remaining: toolcore.MaxFallbackLineBytes + 1}, regexp.MustCompile("needle"), 1, "generated.txt", files, &budget)
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.NewFSGrepBudget()
+	err := fs.ScanFSGrepReader(t.Context(), &repeatingByteReader{remaining: toolcore.MaxFallbackLineBytes + 1}, regexp.MustCompile("needle"), 1, "generated.txt", files, &budget)
 	var lineErr *FSGrepLineTooLongError
 	require.ErrorAs(t, err, &lineErr)
 	require.ErrorIs(t, err, ErrFSGrepLineTooLong)
@@ -360,23 +361,23 @@ func TestFSGrepContextStorageIsBoundedAndUTF8Safe(t *testing.T) {
 		source.WriteByte('\n')
 	}
 
-	files := map[string]*fsGrepFileHits{}
-	budget := fsGrepBudget{remaining: contextLines*2 + 1}
-	require.NoError(t, scanFSGrepReader(t.Context(), strings.NewReader(source.String()), regexp.MustCompile("needle"), contextLines, "generated.txt", files, &budget))
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.FSGrepBudget{Remaining: contextLines*2 + 1}
+	require.NoError(t, fs.ScanFSGrepReader(t.Context(), strings.NewReader(source.String()), regexp.MustCompile("needle"), contextLines, "generated.txt", files, &budget))
 	collector := files["generated.txt"]
-	require.Len(t, collector.lines, contextLines*2+1)
+	require.Len(t, collector.Lines, contextLines*2+1)
 	var retained int
-	for _, line := range collector.lines {
-		retained += len(line.text)
-		require.LessOrEqual(t, len(line.text), toolcore.MaxGrepContentWidth)
+	for _, line := range collector.Lines {
+		retained += len(line.Text)
+		require.LessOrEqual(t, len(line.Text), toolcore.MaxGrepContentWidth)
 	}
 	require.LessOrEqual(t, retained, (contextLines*2+1)*toolcore.MaxGrepContentWidth)
 
 	utf8Source := strings.Repeat("界", 300) + " needle\n"
-	files = map[string]*fsGrepFileHits{}
-	budget = newFSGrepBudget()
-	require.NoError(t, scanFSGrepReader(t.Context(), strings.NewReader(utf8Source), regexp.MustCompile("needle"), 0, "utf8.txt", files, &budget))
-	line := files["utf8.txt"].lines[1].text
+	files = map[string]*fs.FSGrepFileHits{}
+	budget = fs.NewFSGrepBudget()
+	require.NoError(t, fs.ScanFSGrepReader(t.Context(), strings.NewReader(utf8Source), regexp.MustCompile("needle"), 0, "utf8.txt", files, &budget))
+	line := files["utf8.txt"].Lines[1].Text
 	require.True(t, utf8.ValidString(line))
 	require.True(t, strings.HasSuffix(line, "..."))
 }
@@ -392,9 +393,9 @@ func TestRipgrepContextSearchReapsAfterOverflow(t *testing.T) {
 	content := strings.Repeat("x", toolcore.MaxRipgrepJSONLineBytes+1) + "needle\n"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "overflow.txt"), []byte(content), 0o644))
 	cmd := toolcore.BuildRgSearchCmd(ctx, rgPath, "needle", dir, "", 0)
-	files := map[string]*fsGrepFileHits{}
-	budget := newFSGrepBudget()
-	err = runRipgrepContextSearch(ctx, cmd, files, &budget)
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.NewFSGrepBudget()
+	err = fs.RunRipgrepContextSearch(ctx, cmd, files, &budget)
 	require.ErrorIs(t, err, toolcore.ErrRipgrepJSONOutputTooLong)
 	require.NoError(t, ctx.Err())
 }
@@ -405,20 +406,20 @@ func TestRipgrepContextSearchBoundsDiagnostics(t *testing.T) {
 		t.Skip("rg is not in $PATH")
 	}
 	cmd := toolcore.BuildRgSearchCmd(t.Context(), rgPath, "[", t.TempDir(), "", 0)
-	files := map[string]*fsGrepFileHits{}
-	budget := newFSGrepBudget()
-	err = runRipgrepContextSearch(t.Context(), cmd, files, &budget)
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.NewFSGrepBudget()
+	err = fs.RunRipgrepContextSearch(t.Context(), cmd, files, &budget)
 	require.Error(t, err)
-	require.LessOrEqual(t, len(err.Error()), maxRipgrepDiagnosticBytes+2048)
+	require.LessOrEqual(t, len(err.Error()), fs.MaxRipgrepDiagnosticBytes+2048)
 }
 
 func TestBoundedRipgrepDiagnosticReportsFullConsumption(t *testing.T) {
-	var diagnostic boundedRipgrepDiagnostic
-	input := strings.Repeat("d", maxRipgrepDiagnosticBytes+1)
+	var diagnostic fs.BoundedRipgrepDiagnostic
+	input := strings.Repeat("d", fs.MaxRipgrepDiagnosticBytes+1)
 	n, err := diagnostic.Write([]byte(input))
 	require.NoError(t, err)
 	require.Equal(t, len(input), n)
-	require.Len(t, diagnostic.data, maxRipgrepDiagnosticBytes)
+	require.Len(t, diagnostic.Data, fs.MaxRipgrepDiagnosticBytes)
 }
 
 func TestRipgrepContextSearchCancellationWins(t *testing.T) {
@@ -429,9 +430,9 @@ func TestRipgrepContextSearchCancellationWins(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	cmd := toolcore.BuildRgSearchCmd(ctx, rgPath, "needle", t.TempDir(), "", 0)
-	files := map[string]*fsGrepFileHits{}
-	budget := newFSGrepBudget()
-	err = runRipgrepContextSearch(ctx, cmd, files, &budget)
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.NewFSGrepBudget()
+	err = fs.RunRipgrepContextSearch(ctx, cmd, files, &budget)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -467,21 +468,21 @@ func TestRipgrepContextSearchWithRealRg(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "code.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644))
 
 	cmd := toolcore.BuildRgSearchCmd(t.Context(), rgPath, "needle", dir, "", 2)
-	files := map[string]*fsGrepFileHits{}
-	budget := newFSGrepBudget()
-	require.NoError(t, runRipgrepContextSearch(t.Context(), cmd, files, &budget))
+	files := map[string]*fs.FSGrepFileHits{}
+	budget := fs.NewFSGrepBudget()
+	require.NoError(t, fs.RunRipgrepContextSearch(t.Context(), cmd, files, &budget))
 
 	require.Len(t, files, 1)
-	var collector *fsGrepFileHits
+	var collector *fs.FSGrepFileHits
 	for _, c := range files {
 		collector = c
 	}
-	require.ElementsMatch(t, []int{5, 8}, collector.hits)
-	require.False(t, collector.lines[4].hit)
-	require.Equal(t, "line 04", collector.lines[4].text)
-	require.True(t, collector.lines[5].hit)
-	require.False(t, collector.lines[7].hit)
-	require.Equal(t, "line 07", collector.lines[7].text)
-	require.False(t, collector.lines[10].hit)
-	require.Equal(t, "line 10", collector.lines[10].text)
+	require.ElementsMatch(t, []int{5, 8}, collector.Hits)
+	require.False(t, collector.Lines[4].Hit)
+	require.Equal(t, "line 04", collector.Lines[4].Text)
+	require.True(t, collector.Lines[5].Hit)
+	require.False(t, collector.Lines[7].Hit)
+	require.Equal(t, "line 07", collector.Lines[7].Text)
+	require.False(t, collector.Lines[10].Hit)
+	require.Equal(t, "line 10", collector.Lines[10].Text)
 }

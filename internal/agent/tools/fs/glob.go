@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"bufio"
@@ -28,7 +28,7 @@ import (
 
 const FSListToolName = "fs_list"
 
-//go:embed fs_list.md.tpl
+//go:embed templates/fs_list.md.tpl
 var fsListDescriptionTmpl []byte
 
 var fsListDescriptionTpl = template.Must(
@@ -59,7 +59,7 @@ type FSListParams struct {
 // NewFSListTool builds the scoped, batch-capable directory-listing tool.
 // The zero FolderScope denies everything, which is the safe default.
 func NewFSListTool(scope permission.FolderScope, workingDir string, lsConfig config.ToolLs, disk DiskProvider) fantasy.AgentTool {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	return fantasy.NewAgentTool(
 		FSListToolName,
 		fsListDescription(),
@@ -68,7 +68,7 @@ func NewFSListTool(scope permission.FolderScope, workingDir string, lsConfig con
 			copy(items, params.Items)
 			for i := range items {
 				if items[i].Path == "" {
-					if root, ok := fsDefaultScopeRoot(scope, permission.FileOpList); ok {
+					if root, ok := FSDefaultScopeRoot(scope, permission.FileOpList); ok {
 						items[i].Path = root
 					}
 				}
@@ -84,9 +84,9 @@ func NewFSListTool(scope permission.FolderScope, workingDir string, lsConfig con
 	)
 }
 
-// fsDefaultScopeRoot returns the scope's first (deepest) root granting
+// FSDefaultScopeRoot returns the scope's first (deepest) root granting
 // op, for items that omit an explicit path.
-func fsDefaultScopeRoot(scope permission.FolderScope, op permission.FileOp) (string, bool) {
+func FSDefaultScopeRoot(scope permission.FolderScope, op permission.FileOp) (string, bool) {
 	roots := scope.Roots(op)
 	if len(roots) == 0 {
 		return "", false
@@ -109,7 +109,7 @@ func fsListExecute(scope permission.FolderScope, workingDir string, lsConfig con
 	return func(ctx context.Context, group FSBatchGroup[FSListItem]) ([]FSItemOutcome, error) {
 		outcomes := make([]FSItemOutcome, len(group.Items))
 		for i, member := range group.Items {
-			block, err := fsListOne(ctx, disk, scope, workingDir, group.Path, member.Item, lsConfig)
+			block, err := FSListOne(ctx, disk, scope, workingDir, group.Path, member.Item, lsConfig)
 			if err != nil {
 				outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: err.Error()}
 				continue
@@ -120,7 +120,7 @@ func fsListExecute(scope permission.FolderScope, workingDir string, lsConfig con
 	}
 }
 
-// fsListOne lists one directory with policy filtering: disk.List does no
+// FSListOne lists one directory with policy filtering: disk.List does no
 // scope checking, so every entry is re-checked and denied entries are
 // dropped before the tree is rendered.
 //
@@ -133,16 +133,16 @@ func fsListExecute(scope permission.FolderScope, workingDir string, lsConfig con
 // dodge a deny carve-out compiled against its real target (R6-2, P1
 // security review finding) — the same class of namespace mismatch R5-2
 // closed for directly REQUESTED paths, reopened here for RESULT paths.
-// Each entry is therefore re-resolved through resolveScopedPath (the same
+// Each entry is therefore re-resolved through ResolveScopedPath (the same
 // algorithm and the same disk provider used everywhere else) before
 // Check ever sees it; an entry that cannot be resolved is dropped, never
 // rendered, exactly like a denied one — a path that cannot be judged safe
 // is not safe. The TREE ITSELF still renders the entry's original,
-// provider-returned spelling (native, alias included): createFileTree
+// provider-returned spelling (native, alias included): CreateFileTree
 // requires every entry to share the literal Dir prefix it was listed
 // under, and the model is best served seeing the name it would actually
 // use to reach the file again through this same tool.
-func fsListOne(ctx context.Context, disk DiskProvider, scope permission.FolderScope, workingDir, absPath string, item FSListItem, lsConfig config.ToolLs) (string, error) {
+func FSListOne(ctx context.Context, disk DiskProvider, scope permission.FolderScope, workingDir, absPath string, item FSListItem, lsConfig config.ToolLs) (string, error) {
 	info, err := disk.Stat(ctx, absPath)
 	if err != nil {
 		return "", fmt.Errorf("path does not exist: %s", absPath)
@@ -169,7 +169,7 @@ func fsListOne(ctx context.Context, disk DiskProvider, scope permission.FolderSc
 	// ToSlash) with a trailing native separator on directories; FromSlash
 	// restores native separators for the tree builder. The RESOLVED path
 	// (not the possibly alias-spelled native one) is what Check sees —
-	// see fsListOne's doc comment for why.
+	// see FSListOne's doc comment for why.
 	dropped := 0
 	allowed := make([]string, 0, len(files))
 	resolvedCache := make(map[string]string, len(files))
@@ -178,7 +178,7 @@ func fsListOne(ctx context.Context, disk DiskProvider, scope permission.FolderSc
 		resolved, ok := resolvedCache[native]
 		if !ok {
 			var err error
-			resolved, err = resolveScopedPath(ctx, disk, workingDir, native)
+			resolved, err = ResolveScopedPath(ctx, disk, workingDir, native)
 			if err != nil {
 				resolvedCache[native] = ""
 				dropped++
@@ -197,7 +197,7 @@ func fsListOne(ctx context.Context, disk DiskProvider, scope permission.FolderSc
 		allowed = append(allowed, native)
 	}
 
-	tree := createFileTree(allowed, absPath)
+	tree := CreateFileTree(allowed, absPath)
 	var output string
 	if truncated {
 		output = fmt.Sprintf(
@@ -206,7 +206,7 @@ func fsListOne(ctx context.Context, disk DiskProvider, scope permission.FolderSc
 	if dropped > 0 {
 		output += fmt.Sprintf("(%d entries hidden by the folder scope)\n", dropped)
 	}
-	return output + "\n" + printTree(tree, absPath), nil
+	return output + "\n" + PrintTree(tree, absPath), nil
 }
 
 const GlobToolName = "glob"
@@ -282,7 +282,7 @@ func globMatchIsWorse(a, b globMatch) bool {
 	return a.seq > b.seq
 }
 
-//go:embed glob.md.tpl
+//go:embed templates/glob.md.tpl
 var globDescriptionTmpl []byte
 
 var globDescriptionTpl = template.Must(
@@ -342,7 +342,7 @@ func NewGlobTool(workingDir string, permissionServices ...permission.Service) fa
 			}
 			defer anchor.Close()
 
-			files, truncated, note, err := globFilesFS(ctx, params.Pattern, anchor.FS(), anchor.RootPath(), anchor.DisplayRoot(), 100)
+			files, truncated, note, err := GlobFilesFS(ctx, params.Pattern, anchor.FS(), anchor.RootPath(), anchor.DisplayRoot(), 100)
 			if err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error finding files: %v", err)), nil
 			}
@@ -372,9 +372,9 @@ func NewGlobTool(workingDir string, permissionServices ...permission.Service) fa
 	)
 }
 
-// globFiles searches with the non-FS ripgrep path when available; that path
+// GlobFiles searches with the non-FS ripgrep path when available; that path
 // is ctx-bounded but NOT entry-budgeted.
-func globFiles(ctx context.Context, pattern, searchPath string, limit int) ([]string, bool, error) {
+func GlobFiles(ctx context.Context, pattern, searchPath string, limit int) ([]string, bool, error) {
 	cmdRg := toolcore.GetRgCmd(ctx, pattern)
 	if cmdRg != nil {
 		cmdRg.Dir = searchPath
@@ -395,8 +395,8 @@ func globFiles(ctx context.Context, pattern, searchPath string, limit int) ([]st
 	return fsext.GlobGitignoreAwareNoFollow(pattern, searchPath, limit)
 }
 
-// globFilesFS is the anchored, budget-bounded glob over an fs.FS.
-func globFilesFS(ctx context.Context, pattern string, fsys fs.FS, rootPath, displayRoot string, limit int) ([]string, bool, string, error) {
+// GlobFilesFS is the anchored, budget-bounded glob over an fs.FS.
+func GlobFilesFS(ctx context.Context, pattern string, fsys fs.FS, rootPath, displayRoot string, limit int) ([]string, bool, string, error) {
 	return fsext.GlobGitignoreAwareFSBounded(ctx, fsys, rootPath, displayRoot, pattern, limit)
 }
 
@@ -413,7 +413,7 @@ func runRipgrepBounded(ctx context.Context, cmd *exec.Cmd, searchRoot string, li
 	if err != nil {
 		return nil, false, err
 	}
-	var diagnostic boundedRipgrepDiagnostic
+	var diagnostic BoundedRipgrepDiagnostic
 	cmd.Stderr = &diagnostic
 	if err := cmd.Start(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -573,7 +573,7 @@ const (
 	maxLSFiles = 1000
 )
 
-//go:embed ls.md.tpl
+//go:embed templates/ls.md.tpl
 var lsDescriptionTmpl []byte
 
 var lsDescriptionTpl = template.Must(
@@ -655,7 +655,7 @@ func ListDirectoryTree(searchPath string, params LSParams, lsConfig config.ToolL
 		NumberOfFiles: len(files),
 		Truncated:     truncated,
 	}
-	tree := createFileTree(files, searchPath)
+	tree := CreateFileTree(files, searchPath)
 
 	var output string
 	if truncated {
@@ -664,7 +664,7 @@ func ListDirectoryTree(searchPath string, params LSParams, lsConfig config.ToolL
 	if depth > 0 {
 		output = fmt.Sprintf("The directory tree is shown up to a depth of %d. Use a higher depth and a specific path to see more levels.\n", cmp.Or(params.Depth, depth))
 	}
-	return output + "\n" + printTree(tree, searchPath), metadata, nil
+	return output + "\n" + PrintTree(tree, searchPath), metadata, nil
 }
 
 func listDirectoryTreeFS(ctx context.Context, fsys fs.FS, displayRoot string, start string, params LSParams, lsConfig config.ToolLs) (string, LSResponseMetadata, error) {
@@ -678,7 +678,7 @@ func listDirectoryTreeFS(ctx context.Context, fsys fs.FS, displayRoot string, st
 		return "", LSResponseMetadata{}, fmt.Errorf("error listing directory: %w", err)
 	}
 	metadata := LSResponseMetadata{NumberOfFiles: len(files), Truncated: truncated}
-	tree := createFileTree(files, displayRoot)
+	tree := CreateFileTree(files, displayRoot)
 	var output string
 	if truncated {
 		output = fmt.Sprintf("There are more than %d files in the directory. Use a more specific path or use the Glob tool to find specific files. The first %[1]d files and directories are included below.\n", maxFiles)
@@ -689,10 +689,10 @@ func listDirectoryTreeFS(ctx context.Context, fsys fs.FS, displayRoot string, st
 	if note != "" {
 		output += "\n" + note
 	}
-	return output + "\n" + printTree(tree, displayRoot), metadata, nil
+	return output + "\n" + PrintTree(tree, displayRoot), metadata, nil
 }
 
-func createFileTree(sortedPaths []string, rootPath string) []*TreeNode {
+func CreateFileTree(sortedPaths []string, rootPath string) []*TreeNode {
 	root := []*TreeNode{}
 	pathMap := make(map[string]*TreeNode)
 
@@ -756,7 +756,7 @@ func createFileTree(sortedPaths []string, rootPath string) []*TreeNode {
 	return root
 }
 
-func printTree(tree []*TreeNode, rootPath string) string {
+func PrintTree(tree []*TreeNode, rootPath string) string {
 	var result strings.Builder
 
 	result.WriteString("- ")
