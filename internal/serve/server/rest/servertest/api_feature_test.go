@@ -1,4 +1,4 @@
-package server
+package servertest
 
 import (
 	"context"
@@ -11,6 +11,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
 func TestAPIScopeGuardMatrix(t *testing.T) {
@@ -20,8 +23,8 @@ func TestAPIScopeGuardMatrix(t *testing.T) {
 	for i, have := range principals {
 		for j, need := range scopes {
 			called := 0
-			h := NewAPIHandler([]APIRoute{{Method: "GET", Pattern: "/scope", Scope: need, Handler: func(w http.ResponseWriter, _ *http.Request) { called++; w.WriteHeader(204) }}})
-			r := httptest.NewRequestWithContext(context.Background(), "GET", "/api/v1/scope", nil).WithContext(WithPrincipal(httptest.NewRequestWithContext(context.Background(), "GET", "/", nil).Context(), Principal{Scopes: have}))
+			h := api.NewAPIHandler([]api.APIRoute{{Method: "GET", Pattern: "/scope", Scope: need, Handler: func(w http.ResponseWriter, _ *http.Request) { called++; w.WriteHeader(204) }}})
+			r := httptest.NewRequestWithContext(context.Background(), "GET", "/api/v1/scope", nil).WithContext(apiauth.WithPrincipal(httptest.NewRequestWithContext(context.Background(), "GET", "/", nil).Context(), apiauth.Principal{Scopes: have}))
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
 			if want[i][j] {
@@ -34,7 +37,7 @@ func TestAPIScopeGuardMatrix(t *testing.T) {
 		}
 	}
 	called := 0
-	h := NewAPIHandler([]APIRoute{{Method: "GET", Pattern: "/scope", Scope: "read", Handler: func(http.ResponseWriter, *http.Request) { called++ }}})
+	h := api.NewAPIHandler([]api.APIRoute{{Method: "GET", Pattern: "/scope", Scope: "read", Handler: func(http.ResponseWriter, *http.Request) { called++ }}})
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), "GET", "/api/v1/scope", nil))
 	if w.Code != 500 || called != 0 || w.Body.String() != "{\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500}\n" {
@@ -43,11 +46,11 @@ func TestAPIScopeGuardMatrix(t *testing.T) {
 }
 
 func TestAPIMuxAllowHeaderSorted(t *testing.T) {
-	routes := []APIRoute{}
+	routes := []api.APIRoute{}
 	for _, method := range []string{"GET", "POST", "DELETE"} {
-		routes = append(routes, APIRoute{Method: method, Pattern: "/x", Scope: "none", Handler: func(http.ResponseWriter, *http.Request) {}})
+		routes = append(routes, api.APIRoute{Method: method, Pattern: "/x", Scope: "none", Handler: func(http.ResponseWriter, *http.Request) {}})
 	}
-	h := NewAPIHandler(routes)
+	h := api.NewAPIHandler(routes)
 	var w *httptest.ResponseRecorder
 	// Map iteration order is random per request: repeat so an unsorted
 	// implementation cannot pass by luck.
@@ -69,7 +72,7 @@ func TestAPIMuxAllowHeaderSorted(t *testing.T) {
 
 func TestAPIHandlerNotFoundPassesThrough(t *testing.T) {
 	body := "{\"own\":\"not found\"}\n"
-	routes := []APIRoute{{Method: "GET", Pattern: "/x", Scope: "read", Handler: func(w http.ResponseWriter, _ *http.Request) {
+	routes := []api.APIRoute{{Method: "GET", Pattern: "/x", Scope: "read", Handler: func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/problem+json")
 		w.WriteHeader(404)
 		_, _ = w.Write([]byte(body))
@@ -78,13 +81,13 @@ func TestAPIHandlerNotFoundPassesThrough(t *testing.T) {
 		w.WriteHeader(405)
 		_, _ = w.Write([]byte("custom method"))
 	}}}
-	h := NewAPIHandler(routes)
+	h := api.NewAPIHandler(routes)
 	for _, tc := range []struct {
 		method, body, allow string
 		status              int
 	}{{"GET", body, "", 404}, {"POST", "custom method", "CUSTOM", 405}} {
 		r := httptest.NewRequestWithContext(context.Background(), tc.method, "/api/v1/x", nil)
-		r = r.WithContext(WithPrincipal(r.Context(), Principal{Scopes: []string{"read"}}))
+		r = r.WithContext(apiauth.WithPrincipal(r.Context(), apiauth.Principal{Scopes: []string{"read"}}))
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		if w.Code != tc.status || w.Body.String() != tc.body || w.Header().Get("Allow") != tc.allow {
@@ -99,7 +102,7 @@ func TestAPIPanicIsGenericAndRedacted(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(capture))
 	defer slog.SetDefault(previous)
-	h := NewAPIHandler([]APIRoute{{Method: "GET", Pattern: "/panic", Scope: "none", Handler: func(http.ResponseWriter, *http.Request) { panic("panic-marker " + secret) }}})
+	h := api.NewAPIHandler([]api.APIRoute{{Method: "GET", Pattern: "/panic", Scope: "none", Handler: func(http.ResponseWriter, *http.Request) { panic("panic-marker " + secret) }}})
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), "GET", "/api/v1/panic", nil))
 	if w.Code != 500 || w.Body.String() != "{\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500}\n" {
@@ -119,7 +122,7 @@ func TestAPIPanicIsGenericAndRedacted(t *testing.T) {
 }
 
 func TestAPIRequestIDOnEveryStatus(t *testing.T) {
-	h := NewAPIHandler([]APIRoute{{Method: "GET", Pattern: "/panic", Scope: "none", Handler: func(http.ResponseWriter, *http.Request) { panic("test") }}, {Method: "GET", Pattern: "/deny", Scope: "read", Handler: func(http.ResponseWriter, *http.Request) {}}, {Method: "GET", Pattern: "/ok", Scope: "none", Handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }}})
+	h := api.NewAPIHandler([]api.APIRoute{{Method: "GET", Pattern: "/panic", Scope: "none", Handler: func(http.ResponseWriter, *http.Request) { panic("test") }}, {Method: "GET", Pattern: "/deny", Scope: "read", Handler: func(http.ResponseWriter, *http.Request) {}}, {Method: "GET", Pattern: "/ok", Scope: "none", Handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }}})
 	for _, tc := range []struct {
 		method, path string
 		scopes       []string
@@ -130,7 +133,7 @@ func TestAPIRequestIDOnEveryStatus(t *testing.T) {
 			if incoming != "" {
 				r.Header.Set("X-Request-Id", incoming)
 			}
-			r = r.WithContext(WithPrincipal(r.Context(), Principal{Scopes: tc.scopes}))
+			r = r.WithContext(apiauth.WithPrincipal(r.Context(), apiauth.Principal{Scopes: tc.scopes}))
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
 			ids := w.Header().Values("X-Request-Id")
@@ -174,7 +177,7 @@ func TestAPIPanicAfterWriteKeepsResponse(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(capture))
 	defer slog.SetDefault(previous)
-	h := NewAPIHandler([]APIRoute{{Method: "GET", Pattern: "/panic-after-write", Scope: "none", Handler: func(w http.ResponseWriter, _ *http.Request) {
+	h := api.NewAPIHandler([]api.APIRoute{{Method: "GET", Pattern: "/panic-after-write", Scope: "none", Handler: func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte("partial response"))
 		panic("panic-after-write-marker " + secret)
@@ -193,8 +196,8 @@ func TestAPIPanicAfterWriteKeepsResponse(t *testing.T) {
 }
 
 func TestAPIRoutesPinned(t *testing.T) {
-	got := APIRoutes()
-	want := []APIRoute{
+	got := api.APIRoutes()
+	want := []api.APIRoute{
 		{Method: "GET", Pattern: "/health", Scope: "none", OperationID: "getHealth"},
 		{Method: "GET", Pattern: "/version", Scope: "read", OperationID: "getVersion"},
 		{Method: "GET", Pattern: "/openapi.json", Scope: "read", OperationID: "getOpenAPI"},
@@ -222,7 +225,7 @@ func TestAPIRoutesPinned(t *testing.T) {
 	}
 	// Compared as sorted tuples, not by position, so that parallel branches that
 	// add routes merge as a one-line union.
-	tuple := func(r APIRoute) string { return r.Method + " " + r.Pattern + " " + r.Scope + " " + r.OperationID }
+	tuple := func(r api.APIRoute) string { return r.Method + " " + r.Pattern + " " + r.Scope + " " + r.OperationID }
 	gotTuples, wantTuples := make([]string, 0, len(got)), make([]string, 0, len(want))
 	for _, r := range got {
 		gotTuples = append(gotTuples, tuple(r))

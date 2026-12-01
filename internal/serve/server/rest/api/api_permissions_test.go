@@ -1,4 +1,4 @@
-package server
+package api_test
 
 import (
 	"context"
@@ -9,19 +9,20 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
 type apiPermissionTestService struct {
 	permission.Service
 	events                     chan pubsub.Event[permission.PermissionRequest]
-	notifications              chan apiPermissionEvent
+	notifications              chan api.APIPermissionEvent
 	mu                         sync.Mutex
 	grants, denies, persistent int
 	decisionSignal             chan struct{}
 }
 
 func newAPIPermissionTestService() *apiPermissionTestService {
-	return &apiPermissionTestService{events: make(chan pubsub.Event[permission.PermissionRequest], 256), notifications: make(chan apiPermissionEvent, 256), decisionSignal: make(chan struct{}, 256)}
+	return &apiPermissionTestService{events: make(chan pubsub.Event[permission.PermissionRequest], 256), notifications: make(chan api.APIPermissionEvent, 256), decisionSignal: make(chan struct{}, 256)}
 }
 
 func (s *apiPermissionTestService) Subscribe(context.Context) <-chan pubsub.Event[permission.PermissionRequest] {
@@ -72,18 +73,18 @@ func permissionTestEnv(t *testing.T) {
 	t.Setenv("RUSH_GLOBAL_DIR", t.TempDir())
 }
 
-func newTestPermissionBroker(t *testing.T, service *apiPermissionTestService, workspace string) (*APIPermissionBroker, context.CancelFunc) {
+func newTestPermissionBroker(t *testing.T, service *apiPermissionTestService, workspace string) (*api.APIPermissionBroker, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	broker := NewAPIPermissionBroker(service, workspace, func(event apiPermissionEvent) { service.notifications <- event }, time.Hour)
-	broker.NewTimer = func(time.Duration) apiPermissionTimer { return newAPIPermissionTestTimer() }
+	broker := api.NewAPIPermissionBroker(service, workspace, func(event api.APIPermissionEvent) { service.notifications <- event }, time.Hour)
+	broker.NewTimer = func(time.Duration) api.APIPermissionTimer { return newAPIPermissionTestTimer() }
 	if err := broker.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	return broker, cancel
 }
 
-func awaitPermission(t *testing.T, service *apiPermissionTestService, broker *APIPermissionBroker, token, id string) APIPermissionRequest {
+func awaitPermission(t *testing.T, service *apiPermissionTestService, broker *api.APIPermissionBroker, token, id string) api.APIPermissionRequest {
 	t.Helper()
 	select {
 	case event := <-service.notifications:
@@ -99,15 +100,15 @@ func awaitPermission(t *testing.T, service *apiPermissionTestService, broker *AP
 		}
 	}
 	t.Fatalf("permission %q notification preceded pending insertion", id)
-	return APIPermissionRequest{}
+	return api.APIPermissionRequest{}
 }
 
 func TestAPIPermissionBrokerPendingBoundsAndRedactsPaths(t *testing.T) {
 	permissionTestEnv(t)
 	service := newAPIPermissionTestService()
 	ctx, cancel := context.WithCancel(context.Background())
-	broker := NewAPIPermissionBroker(service, `C:\workspace`, func(event apiPermissionEvent) { service.notifications <- event }, time.Hour)
-	broker.NewTimer = func(time.Duration) apiPermissionTimer { return newAPIPermissionTestTimer() }
+	broker := api.NewAPIPermissionBroker(service, `C:\workspace`, func(event api.APIPermissionEvent) { service.notifications <- event }, time.Hour)
+	broker.NewTimer = func(time.Duration) api.APIPermissionTimer { return newAPIPermissionTestTimer() }
 	if err := broker.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +151,7 @@ func TestAPIPermissionBrokerTimeoutDeniesExactlyOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	timer := newAPIPermissionTestTimer()
-	broker.NewTimer = func(time.Duration) apiPermissionTimer { return timer }
+	broker.NewTimer = func(time.Duration) api.APIPermissionTimer { return timer }
 	service.events <- pubsub.Event[permission.PermissionRequest]{Payload: permission.PermissionRequest{ID: "timeout", SessionID: "session"}}
 	awaitPermission(t, service, broker, "token", "timeout")
 	timer.fire()
@@ -177,20 +178,20 @@ func TestAPIPermissionBrokerAnswerOwnershipAndExactlyOneDecision(t *testing.T) {
 	}
 	service.events <- pubsub.Event[permission.PermissionRequest]{Payload: permission.PermissionRequest{ID: "p", SessionID: "session"}}
 	awaitPermission(t, service, broker, "token-a", "p")
-	if err := broker.Answer("p", "token-b", "allow", false); err != ErrAPIPermissionUnknown {
+	if err := broker.Answer("p", "token-b", "allow", false); err != api.ErrAPIPermissionUnknown {
 		t.Fatalf("foreign answer error = %v", err)
 	}
-	if err := broker.Answer("p", "", "allow_session", true); err != ErrAPIPermissionDecision {
+	if err := broker.Answer("p", "", "allow_session", true); err != api.ErrAPIPermissionDecision {
 		t.Fatalf("allow_session error = %v", err)
 	}
 	if err := broker.Answer("p", "token-a", "allow", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := broker.Answer("p", "", "deny", true); err != ErrAPIPermissionDecided {
+	if err := broker.Answer("p", "", "deny", true); err != api.ErrAPIPermissionDecided {
 		t.Fatalf("duplicate answer error = %v", err)
 	}
 	broker.Release("run")
-	if err := broker.Answer("p", "token-a", "deny", false); err != ErrAPIPermissionUnknown {
+	if err := broker.Answer("p", "token-a", "deny", false); err != api.ErrAPIPermissionUnknown {
 		t.Fatalf("answer after release error = %v", err)
 	}
 	service.mu.Lock()
@@ -206,11 +207,11 @@ func TestAPIPermissionBrokerReleaseAndStopJoin(t *testing.T) {
 	started := make(chan struct{})
 	unblock := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	broker := NewAPIPermissionBroker(service, "", func(apiPermissionEvent) {
+	broker := api.NewAPIPermissionBroker(service, "", func(api.APIPermissionEvent) {
 		close(started)
 		<-unblock
 	}, time.Hour)
-	broker.NewTimer = func(time.Duration) apiPermissionTimer { return newAPIPermissionTestTimer() }
+	broker.NewTimer = func(time.Duration) api.APIPermissionTimer { return newAPIPermissionTestTimer() }
 	if err := broker.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +276,7 @@ func TestAPIPermissionBrokerAnswerTimeoutRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	timer := newAPIPermissionTestTimer()
-	broker.NewTimer = func(time.Duration) apiPermissionTimer { return timer }
+	broker.NewTimer = func(time.Duration) api.APIPermissionTimer { return timer }
 	service.events <- pubsub.Event[permission.PermissionRequest]{Payload: permission.PermissionRequest{ID: "race", SessionID: "session"}}
 	awaitPermission(t, service, broker, "token", "race")
 	start := make(chan struct{})
@@ -302,10 +303,10 @@ func TestAPIPermissionBrokerAnswerTimeoutRace(t *testing.T) {
 }
 
 func TestAPIPermissionBrokerWorkspacePathFallsBackToBase(t *testing.T) {
-	if got := redactPermissionPath(`C:\workspace\secret.txt`, `C:\workspace`); got != "secret.txt" {
+	if got := api.RedactPermissionPath(`C:\workspace\secret.txt`, `C:\workspace`); got != "secret.txt" {
 		t.Fatalf("Windows relative path = %q", got)
 	}
-	if got := redactPermissionPath(`/outside/private.txt`, ""); got != "private.txt" {
+	if got := api.RedactPermissionPath(`/outside/private.txt`, ""); got != "private.txt" {
 		t.Fatalf("redacted path = %q", got)
 	}
 }
