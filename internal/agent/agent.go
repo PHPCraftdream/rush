@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -326,8 +327,9 @@ type sessionAgent struct {
 	// Run()/Summarize() on this agent. Set from SessionAgentOptions at
 	// construction. 0 = use the default (30s).
 	streamWatchdogTick time.Duration
-	// titleJoinGrace, when > 0, overrides the package-level titleJoinGrace
-	// const for every Run() on this agent. Set from
+	// titleJoinGrace, when > 0, overrides titlegen.JoinGrace
+	// (formerly the agent root package's titleJoinGrace const) for every
+	// Run() on this agent. Set from
 	// SessionAgentOptions.TitleJoinGrace at construction. 0 = use the
 	// default (10s). Test-only seam (task #454, following up on task
 	// #450/#453's test-speed investigation): several tests assert on the
@@ -344,12 +346,18 @@ type sessionAgent struct {
 	cancelAllGrace time.Duration
 	// titleGens holds the cancel funcs of the in-flight title-generation
 	// goroutines so CancelAll can stop them. Their contexts are deliberately
-	// detached from every turn's own cancel (agent_turn_title.go), which
+	// detached from every turn's own cancel (titlegen.Gen.Start), which
 	// makes this registry the only hook that reaches them — see
-	// titleGenRegistry. Nil on a bare &sessionAgent{} (unit-test fixtures
+	// titlegen.Registry. Nil on a bare &sessionAgent{} (unit-test fixtures
 	// that never launch a title goroutine); every production agent gets one
 	// from NewSessionAgent.
-	titleGens *titleGenRegistry
+	titleGens *titlegen.Registry
+	// titleGen owns session title generation (moved from agent_title.go):
+	// Gen.Start launches the detached goroutine from runTurn and
+	// Gen.Generate runs it. Shares titleGens so CancelAll reaches it. Its
+	// dependencies are reached through the child-owned titlegen.Host port
+	// (titleGenHost below); no Gen dependency field is exported.
+	titleGen *titlegen.Gen
 	// dataDir is the absolute path to .rush/, used for the per-session
 	// inter-process file lock. Empty means locking is disabled (legacy
 	// callers / tests). Plumbed from SessionAgentOptions.DataDirectory.
@@ -403,8 +411,8 @@ type sessionAgent struct {
 	// shared state.
 	sessionPreambleMaxDuration time.Duration
 	// titleGenerationMaxDuration bounds the background title-generation
-	// goroutine for THIS agent — see titleGenerationMaxDurationDefault's doc
-	// for the full rationale. 0 = use titleGenerationMaxDurationDefault;
+	// goroutine for THIS agent — see titlegen.MaxDurationDefault's doc
+	// for the full rationale. 0 = use titlegen.MaxDurationDefault;
 	// tests may override to a small value via
 	// SessionAgentOptions.TitleGenerationMaxDuration instead of mutating
 	// shared state.
@@ -492,7 +500,7 @@ func (a *sessionAgent) onOwnershipSessionIdle(sessionID string) {
 func NewSessionAgent(
 	opts SessionAgentOptions,
 ) SessionAgent {
-	return &sessionAgent{
+	a := &sessionAgent{
 		smartModel:                 csync.NewValue(opts.SmartModel),
 		fastModel:                  csync.NewValue(opts.FastModel),
 		systemPromptPrefix:         csync.NewValue(opts.SystemPromptPrefix),
@@ -527,10 +535,23 @@ func NewSessionAgent(
 		restrictedRuns:             opts.RestrictedRuns,
 		sessionPreambleMaxDuration: opts.SessionPreambleMaxDuration,
 		titleGenerationMaxDuration: opts.TitleGenerationMaxDuration,
-		titleGens:                  newTitleGenRegistry(),
+		titleGens:                  titlegen.NewRegistry(),
 		diskCaps:                   opts.diskCaps,
 	}
+	a.titleGen = titlegen.NewGen(titleGenHost{a: a})
+	return a
 }
+
+// titleGenHost adapts a *sessionAgent to the child-owned titlegen.Host
+// port (4 methods: session service, max duration, run wait group, cancel
+// registry). Replaces the former exported Gen dependency fields (Sessions,
+// MaxDuration, RunWg, Registry); state stays owned by the agent.
+type titleGenHost struct{ a *sessionAgent }
+
+func (h titleGenHost) Sessions() coresession.Service { return h.a.sessions }
+func (h titleGenHost) MaxDuration() time.Duration    { return h.a.effectiveTitleGenerationMaxDuration() }
+func (h titleGenHost) RunWg() *sync.WaitGroup        { return &h.a.runWg }
+func (h titleGenHost) Registry() *titlegen.Registry  { return h.a.titleGens }
 
 func (a *sessionAgent) SetModels(smart Model, fast Model) {
 	a.smartModel.Set(smart)
