@@ -16,6 +16,27 @@ import (
 
 const apiEventsDefaultIdle = time.Second
 
+// APIEventsIdleTimerForTesting, when non-nil, replaces the constructor of the
+// timer that schedules the non-follow replay idle exit. Tests may install a
+// lazy timer whose constructor does nothing and that arms only on the
+// Reset(s) the command performs after receiving events, so the idle window
+// cannot start before the replay is delivered. Production leaves it nil,
+// which still constructs an ordinary time.NewTimer(idle) at command start;
+// semantics are unchanged. Test support only: never set it outside tests.
+type APIEventsIdleTimer interface {
+	C() <-chan time.Time
+	Stop() bool
+	Reset(time.Duration) bool
+}
+
+var APIEventsIdleTimerForTesting func(time.Duration) APIEventsIdleTimer
+
+type realAPIEventsIdleTimer struct{ timer *time.Timer }
+
+func (t realAPIEventsIdleTimer) C() <-chan time.Time        { return t.timer.C }
+func (t realAPIEventsIdleTimer) Stop() bool                 { return t.timer.Stop() }
+func (t realAPIEventsIdleTimer) Reset(d time.Duration) bool { return t.timer.Reset(d) }
+
 func NewAPIEventsCmd() *cobra.Command {
 	var after string
 	var follow bool
@@ -48,7 +69,11 @@ func NewAPIEventsCmd() *cobra.Command {
 		streamCtx, stopStream := context.WithCancel(ctx)
 		defer stopStream()
 		events, done := client.Events(streamCtx, args[0], apiclient.EventsOptions{LastEventID: last, MaxReconnects: 1000})
-		timer := time.NewTimer(idle)
+		newIdleTimer := APIEventsIdleTimerForTesting
+		if newIdleTimer == nil {
+			newIdleTimer = func(d time.Duration) APIEventsIdleTimer { return realAPIEventsIdleTimer{time.NewTimer(d)} }
+		}
+		timer := newIdleTimer(idle)
 		defer timer.Stop()
 		for {
 			select {
@@ -61,7 +86,7 @@ func NewAPIEventsCmd() *cobra.Command {
 				}
 				if !timer.Stop() {
 					select {
-					case <-timer.C:
+					case <-timer.C():
 					default:
 					}
 				}
@@ -73,7 +98,7 @@ func NewAPIEventsCmd() *cobra.Command {
 				} else {
 					fmt.Fprintf(cmd.OutOrStdout(), "%s\n", event.Data)
 				}
-			case <-timer.C:
+			case <-timer.C():
 				if !follow {
 					stopStream()
 					if err := done(); err != nil && !errors.Is(err, context.Canceled) {
