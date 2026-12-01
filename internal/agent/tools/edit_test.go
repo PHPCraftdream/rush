@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
+
 	"charm.land/fantasy"
 	"github.com/stretchr/testify/require"
 )
@@ -37,15 +39,15 @@ func TestReplaceContentPreservesCRLFAndMetadata(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, []byte("alpha\r\nbeta\r\n"), 0o644))
 
 	tracker := &mockEditFileTracker{lastRead: time.Now().Add(time.Second)}
-	edit := editContext{
-		ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
-		permissions: &mockPermissionService{},
-		files:       &mockHistoryService{},
-		filetracker: tracker,
-		workingDir:  dir,
+	edit := fs.EditContext{
+		Ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
+		Permissions: &mockPermissionService{},
+		Files:       &mockHistoryService{},
+		Filetracker: tracker,
+		WorkingDir:  dir,
 	}
 
-	resp, err := replaceContent(edit, filePath, "beta", "BETA", false, fantasy.ToolCall{ID: "call"})
+	resp, err := fs.ReplaceContent(edit, filePath, "beta", "BETA", false, fantasy.ToolCall{ID: "call"})
 	require.NoError(t, err)
 	require.False(t, resp.IsError)
 	require.Equal(t, "Content replaced in file: "+filePath, resp.Content)
@@ -68,15 +70,15 @@ func TestDeleteContentRejectsMultipleMatchesWithoutReplaceAll(t *testing.T) {
 	filePath := filepath.Join(dir, "test.txt")
 	require.NoError(t, os.WriteFile(filePath, []byte("alpha\nbeta\nalpha\n"), 0o644))
 
-	edit := editContext{
-		ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
-		permissions: &mockPermissionService{},
-		files:       &mockHistoryService{},
-		filetracker: &mockEditFileTracker{lastRead: time.Now().Add(time.Second)},
-		workingDir:  dir,
+	edit := fs.EditContext{
+		Ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
+		Permissions: &mockPermissionService{},
+		Files:       &mockHistoryService{},
+		Filetracker: &mockEditFileTracker{lastRead: time.Now().Add(time.Second)},
+		WorkingDir:  dir,
 	}
 
-	resp, err := deleteContent(edit, filePath, "alpha\n", false, fantasy.ToolCall{ID: "call"})
+	resp, err := fs.DeleteContent(edit, filePath, "alpha\n", false, fantasy.ToolCall{ID: "call"})
 	require.NoError(t, err)
 	require.True(t, resp.IsError)
 	require.Contains(t, resp.Content, "old_string appears multiple times")

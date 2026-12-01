@@ -75,7 +75,7 @@ func TestCanonicalizeFolderScopeSpec_RealSymlinkedDenyCarveOutUnderBroaderGrant(
 	}
 
 	ctx := context.Background()
-	resolvedItem, err := resolveScopedPath(ctx, OSDisk(), work, filepath.Join("alias", "key.txt"))
+	resolvedItem, err := ResolveScopedPath(ctx, OSDisk(), work, filepath.Join("alias", "key.txt"))
 	require.NoError(t, err)
 
 	// Pre-fix premise: compiling the RAW spec directly (no
@@ -134,7 +134,7 @@ func TestCanonicalizeFolderScopeSpec_RealSymlinkedWorkingDir(t *testing.T) {
 	wantReal, err := filepath.EvalSymlinks(real)
 	require.NoError(t, err)
 
-	resolvedItem, err := resolveScopedPath(ctx, OSDisk(), wdLink, "data.txt")
+	resolvedItem, err := ResolveScopedPath(ctx, OSDisk(), wdLink, "data.txt")
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(wantReal, "data.txt"), resolvedItem)
 
@@ -190,7 +190,7 @@ func TestCanonicalizeFolderScopeSpec_FakeProviderSymlinkedDenyCarveOutUnderBroad
 	}
 
 	ctx := context.Background()
-	resolvedItem, err := resolveScopedPath(ctx, disk, workingDir, filepath.Join("alias", "key.txt"))
+	resolvedItem, err := ResolveScopedPath(ctx, disk, workingDir, filepath.Join("alias", "key.txt"))
 	require.NoError(t, err)
 	require.Equal(t, keyFile, resolvedItem,
 		"test premise: the fake provider resolves alias/key.txt to the private dir")
@@ -234,7 +234,7 @@ func TestCanonicalizeFolderScopeSpec_FakeProviderSymlinkedWorkingDir(t *testing.
 	}
 
 	ctx := context.Background()
-	resolvedItem, err := resolveScopedPath(ctx, disk, wdLink, "data.txt")
+	resolvedItem, err := ResolveScopedPath(ctx, disk, wdLink, "data.txt")
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(real, "data.txt"), resolvedItem)
 

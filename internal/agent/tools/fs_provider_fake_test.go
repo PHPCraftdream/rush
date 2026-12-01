@@ -296,7 +296,7 @@ func TestResolveScopedPath_UsesInjectedDiskProvider(t *testing.T) {
 
 	// A path that does not exist on the real disk (workingDir is never
 	// created for real) resolves successfully through the fake.
-	abs, err := resolveScopedPath(context.Background(), disk, workingDir, "file.txt")
+	abs, err := ResolveScopedPath(context.Background(), disk, workingDir, "file.txt")
 	require.NoError(t, err)
 	require.Equal(t, filePath, abs)
 
@@ -309,7 +309,7 @@ func TestResolveScopedPath_UsesInjectedDiskProvider(t *testing.T) {
 	disk.symlinks = map[string]string{filepath.Clean(workingDir): redirected}
 	disk.mu.Unlock()
 
-	abs, err = resolveScopedPath(context.Background(), disk, workingDir, "new.txt")
+	abs, err = ResolveScopedPath(context.Background(), disk, workingDir, "new.txt")
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(redirected, "new.txt"), abs)
 

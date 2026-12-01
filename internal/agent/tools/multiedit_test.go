@@ -10,6 +10,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/history"
@@ -103,7 +104,7 @@ func TestApplyEditToContentPartialSuccess(t *testing.T) {
 	content := "line 1\nline 2\nline 3\n"
 
 	// Test successful edit.
-	newContent, err := applyEditToContent(content, MultiEditOperation{
+	newContent, err := ApplyEditToContent(content, MultiEditOperation{
 		OldString: "line 1",
 		NewString: "LINE 1",
 	})
@@ -112,7 +113,7 @@ func TestApplyEditToContentPartialSuccess(t *testing.T) {
 	require.Contains(t, newContent, "line 2")
 
 	// Test failed edit (string not found).
-	_, err = applyEditToContent(content, MultiEditOperation{
+	_, err = ApplyEditToContent(content, MultiEditOperation{
 		OldString: "line 99",
 		NewString: "LINE 99",
 	})
@@ -125,7 +126,7 @@ func TestApplyEditToContentReplacementModes(t *testing.T) {
 
 	content := "alpha\nbeta\nalpha\n"
 
-	newContent, err := applyEditToContent(content, MultiEditOperation{
+	newContent, err := ApplyEditToContent(content, MultiEditOperation{
 		OldString:  "alpha",
 		NewString:  "ALPHA",
 		ReplaceAll: true,
@@ -133,14 +134,14 @@ func TestApplyEditToContentReplacementModes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ALPHA\nbeta\nALPHA\n", newContent)
 
-	_, err = applyEditToContent(content, MultiEditOperation{
+	_, err = ApplyEditToContent(content, MultiEditOperation{
 		OldString: "alpha",
 		NewString: "ALPHA",
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "multiple times")
 
-	newContent, err = applyEditToContent(content, MultiEditOperation{})
+	newContent, err = ApplyEditToContent(content, MultiEditOperation{})
 	require.NoError(t, err)
 	require.Equal(t, content, newContent)
 }
@@ -171,7 +172,7 @@ func TestMultiEditSequentialApplication(t *testing.T) {
 	successCount := 0
 
 	for i, edit := range edits {
-		newContent, err := applyEditToContent(currentContent, edit)
+		newContent, err := ApplyEditToContent(currentContent, edit)
 		if err != nil {
 			failedEdits = append(failedEdits, FailedEdit{
 				Index: i + 1,
@@ -215,7 +216,7 @@ func TestMultiEditAllEditsSucceed(t *testing.T) {
 	successCount := 0
 
 	for _, edit := range edits {
-		newContent, err := applyEditToContent(currentContent, edit)
+		newContent, err := ApplyEditToContent(currentContent, edit)
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
@@ -243,7 +244,7 @@ func TestMultiEditAllEditsFail(t *testing.T) {
 	var failedEdits []FailedEdit
 
 	for i, edit := range edits {
-		newContent, err := applyEditToContent(currentContent, edit)
+		newContent, err := ApplyEditToContent(currentContent, edit)
 		if err != nil {
 			failedEdits = append(failedEdits, FailedEdit{
 				Index: i + 1,
@@ -266,12 +267,12 @@ func TestProcessMultiEditExistingFilePartialFailure(t *testing.T) {
 	filePath := filepath.Join(dir, "test.txt")
 	require.NoError(t, os.WriteFile(filePath, []byte("one\ntwo\nthree\n"), 0o644))
 
-	edit := editContext{
-		ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
-		permissions: &mockPermissionService{},
-		files:       &mockHistoryService{},
-		filetracker: &mockEditFileTracker{lastRead: time.Now().Add(time.Second)},
-		workingDir:  dir,
+	edit := fs.EditContext{
+		Ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
+		Permissions: &mockPermissionService{},
+		Files:       &mockHistoryService{},
+		Filetracker: &mockEditFileTracker{lastRead: time.Now().Add(time.Second)},
+		WorkingDir:  dir,
 	}
 	params := MultiEditParams{
 		FilePath: filePath,
@@ -281,7 +282,7 @@ func TestProcessMultiEditExistingFilePartialFailure(t *testing.T) {
 		},
 	}
 
-	resp, err := processMultiEditExistingFile(edit, params, fantasy.ToolCall{ID: "call"})
+	resp, err := fs.ProcessMultiEditExistingFile(edit, params, fantasy.ToolCall{ID: "call"})
 	require.NoError(t, err)
 	require.False(t, resp.IsError)
 	require.Contains(t, resp.Content, "Applied 1 of 2 edits")
@@ -305,12 +306,12 @@ func TestProcessMultiEditWithCreationPartialFailure(t *testing.T) {
 	dir := t.TempDir()
 	filePath := filepath.Join(dir, "nested", "test.txt")
 
-	edit := editContext{
-		ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
-		permissions: &mockPermissionService{},
-		files:       &mockHistoryService{},
-		filetracker: &mockEditFileTracker{},
-		workingDir:  dir,
+	edit := fs.EditContext{
+		Ctx:         context.WithValue(t.Context(), SessionIDContextKey, "session"),
+		Permissions: &mockPermissionService{},
+		Files:       &mockHistoryService{},
+		Filetracker: &mockEditFileTracker{},
+		WorkingDir:  dir,
 	}
 	params := MultiEditParams{
 		FilePath: filePath,
@@ -321,7 +322,7 @@ func TestProcessMultiEditWithCreationPartialFailure(t *testing.T) {
 		},
 	}
 
-	resp, err := processMultiEditWithCreation(edit, params, fantasy.ToolCall{ID: "call"})
+	resp, err := fs.ProcessMultiEditWithCreation(edit, params, fantasy.ToolCall{ID: "call"})
 	require.NoError(t, err)
 	require.False(t, resp.IsError)
 	require.Contains(t, resp.Content, "File created with 2 of 3 edits")

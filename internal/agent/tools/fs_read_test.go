@@ -12,6 +12,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/stretchr/testify/require"
 )
 
@@ -219,7 +220,7 @@ func TestFSReadUTF8TruncationKeepsValidBoundary(t *testing.T) {
 			t.Parallel()
 			reader := &generatedReadCloser{segments: []generatedReadSegment{{literal: test.text}}}
 			disk := generatedReadDisk{DiskProvider: OSDisk(), reader: reader}
-			block, err := fsReadOne(t.Context(), disk, "generated", "generated", FSReadItem{Path: "generated", StartLine: 1, EndLine: 1})
+			block, err := fs.FSReadOne(t.Context(), disk, "generated", "generated", FSReadItem{Path: "generated", StartLine: 1, EndLine: 1})
 			require.NoError(t, err)
 			require.Contains(t, block, test.want)
 		})
@@ -231,7 +232,7 @@ func TestFSReadReportsSelectedBlankLine(t *testing.T) {
 
 	reader := &generatedReadCloser{segments: []generatedReadSegment{{literal: "\nsecond"}}}
 	disk := generatedReadDisk{DiskProvider: OSDisk(), reader: reader}
-	block, err := fsReadOne(t.Context(), disk, "generated", "generated", FSReadItem{Path: "generated", StartLine: 1, EndLine: 1})
+	block, err := fs.FSReadOne(t.Context(), disk, "generated", "generated", FSReadItem{Path: "generated", StartLine: 1, EndLine: 1})
 	require.NoError(t, err)
 	require.Contains(t, block, `lines="1-1"`)
 	require.Contains(t, block, "     1|")
@@ -240,17 +241,17 @@ func TestFSReadReportsSelectedBlankLine(t *testing.T) {
 func TestFSReadWindowRejectsIntegerExtremes(t *testing.T) {
 	t.Parallel()
 
-	window, err := fsReadWindowOf(FSReadItem{Path: "x", Line: int(^uint(0) >> 1), Radius: 1})
+	window, err := fs.FSReadWindowOf(FSReadItem{Path: "x", Line: int(^uint(0) >> 1), Radius: 1})
 	require.Error(t, err)
 	require.Empty(t, window)
-	window, err = fsReadWindowOf(FSReadItem{Path: "x", Line: 1, Radius: int(^uint(0) >> 1)})
+	window, err = fs.FSReadWindowOf(FSReadItem{Path: "x", Line: 1, Radius: int(^uint(0) >> 1)})
 	require.Error(t, err)
 	require.Empty(t, window)
-	window, err = fsReadWindowOf(FSReadItem{Path: "x", StartLine: -1, EndLine: 1})
+	window, err = fs.FSReadWindowOf(FSReadItem{Path: "x", StartLine: -1, EndLine: 1})
 	require.Error(t, err)
 	require.Empty(t, window)
 
-	resp, err := readBuiltinFile(ViewParams{FilePath: "rush:missing", Offset: -1}, nil)
+	resp, err := fs.ReadBuiltinFile(ViewParams{FilePath: "rush:missing", Offset: -1}, nil)
 	require.NoError(t, err)
 	require.True(t, resp.IsError)
 	require.Contains(t, resp.Content, "offset must be 0 or greater")

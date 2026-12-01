@@ -18,6 +18,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
@@ -77,7 +78,7 @@ func TestReadTextFileBoundaryCases(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			gotContent, gotHasMore, err := readTextFile(filePath, tt.offset, tt.limit, 0)
+			gotContent, gotHasMore, err := fs.ReadTextFile(filePath, tt.offset, tt.limit, 0)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantContent, gotContent)
 			require.Equal(t, tt.wantHasMore, gotHasMore)
@@ -94,7 +95,7 @@ func TestReadTextFileTruncatesLongLines(t *testing.T) {
 	longLine := strings.Repeat("a", MaxLineLength+10)
 	require.NoError(t, os.WriteFile(filePath, []byte(longLine), 0o644))
 
-	content, hasMore, err := readTextFile(filePath, 0, 1, 0)
+	content, hasMore, err := fs.ReadTextFile(filePath, 0, 1, 0)
 	require.NoError(t, err)
 	require.False(t, hasMore)
 	require.Equal(t, strings.Repeat("a", MaxLineLength)+"...", content)
@@ -109,7 +110,7 @@ func TestReadTextFileLineExceeding1MB(t *testing.T) {
 	hugeLine := strings.Repeat("A", 2*1024*1024) // 2MB — exceeds bufio.Scanner max
 	require.NoError(t, os.WriteFile(filePath, []byte(hugeLine), 0o644))
 
-	content, hasMore, err := readTextFile(filePath, 0, 1, 0)
+	content, hasMore, err := fs.ReadTextFile(filePath, 0, 1, 0)
 	require.NoError(t, err)
 	require.False(t, hasMore)
 	require.Equal(t, strings.Repeat("A", MaxLineLength)+"...", content)
@@ -229,7 +230,7 @@ func TestViewSkillMetadataUsesBoundedOpenedBytes(t *testing.T) {
 	tracker := skills.NewTracker([]*skills.Skill{{Name: "skill-a"}})
 	tool := NewViewTool(&mockViewPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest]()}, mockFileTracker{}, tracker, workingDir, workingDir)
 	ctx := context.WithValue(t.Context(), SessionIDContextKey, "skill-session")
-	ctx = withViewSkillParser(ctx, parser)
+	ctx = fs.WithViewSkillParser(ctx, parser)
 	resp := runViewTool(t, tool, ctx, ViewParams{FilePath: path})
 	require.False(t, resp.IsError)
 	require.Equal(t, 1, parserCalls)
@@ -253,12 +254,12 @@ func TestReadTextFileEnforcesMaxContentSize(t *testing.T) {
 	}
 	require.NoError(t, os.WriteFile(filePath, []byte(strings.Join(lines, "\n")), 0o644))
 
-	content, hasMore, err := readTextFile(filePath, 0, len(lines), MaxLineLength)
-	require.ErrorAs(t, err, &contentTooLargeError{})
+	content, hasMore, err := fs.ReadTextFile(filePath, 0, len(lines), MaxLineLength)
+	require.ErrorAs(t, err, &ContentTooLargeError{})
 	require.Empty(t, content)
 	require.False(t, hasMore)
 
-	content, hasMore, err = readTextFile(filePath, 2, 1, MaxLineLength)
+	content, hasMore, err = fs.ReadTextFile(filePath, 2, 1, MaxLineLength)
 	require.NoError(t, err)
 	require.Equal(t, "target line", content)
 	require.False(t, hasMore)
@@ -271,7 +272,7 @@ func TestReadTextFileAllowsExactMaxContentSize(t *testing.T) {
 	filePath := filepath.Join(workingDir, "exact-size.txt")
 	require.NoError(t, os.WriteFile(filePath, []byte("abcd\nefgh"), 0o644))
 
-	content, hasMore, err := readTextFile(filePath, 0, 2, len("abcd\nefgh"))
+	content, hasMore, err := fs.ReadTextFile(filePath, 0, 2, len("abcd\nefgh"))
 	require.NoError(t, err)
 	require.Equal(t, "abcd\nefgh", content)
 	require.False(t, hasMore)
@@ -417,7 +418,7 @@ func TestReadTextFileFromSkipsGeneratedLongLines(t *testing.T) {
 	}}
 	disk := generatedReadDisk{DiskProvider: OSDisk(), reader: reader}
 
-	content, hasMore, err := readTextFileFrom(t.Context(), disk, "generated", 1, 1, 0)
+	content, hasMore, err := fs.ReadTextFileFrom(t.Context(), disk, "generated", 1, 1, 0)
 	require.NoError(t, err)
 	require.Equal(t, "selected", content)
 	require.False(t, hasMore)
@@ -434,7 +435,7 @@ func TestReadTextFileFromBoundsGeneratedSelectedLine(t *testing.T) {
 	}}
 	disk := generatedReadDisk{DiskProvider: OSDisk(), reader: reader}
 
-	content, hasMore, err := readTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
+	content, hasMore, err := fs.ReadTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
 	require.NoError(t, err)
 	require.Equal(t, strings.Repeat("x", MaxLineLength)+"...", content)
 	require.True(t, hasMore)
@@ -482,7 +483,7 @@ func TestReadTextFileFromPreservesLineBoundaries(t *testing.T) {
 			reader := &generatedReadCloser{segments: test.segments}
 			disk := generatedReadDisk{DiskProvider: OSDisk(), reader: reader}
 
-			content, hasMore, err := readTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
+			content, hasMore, err := fs.ReadTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
 			require.NoError(t, err)
 			require.Equal(t, test.want, content)
 			require.Equal(t, test.more, hasMore)
@@ -501,7 +502,7 @@ func TestReadTextFileFromPeekDoesNotConsumeNextGeneratedLine(t *testing.T) {
 	}}
 	disk := generatedReadDisk{DiskProvider: OSDisk(), reader: reader}
 
-	content, hasMore, err := readTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
+	content, hasMore, err := fs.ReadTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
 	require.NoError(t, err)
 	require.Equal(t, "first", content)
 	require.True(t, hasMore)
@@ -517,7 +518,7 @@ func TestReadTextFileFromCancellationStopsEndlessLine(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := readTextFileFrom(ctx, disk, "generated", 0, 1, 0)
+		_, _, err := fs.ReadTextFileFrom(ctx, disk, "generated", 0, 1, 0)
 		done <- err
 	}()
 
@@ -536,7 +537,7 @@ func TestReadTextFileFromCancellationClosesPlainReaderOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := readTextFileFrom(ctx, disk, "generated", 0, 1, 0)
+		_, _, err := fs.ReadTextFileFrom(ctx, disk, "generated", 0, 1, 0)
 		done <- err
 	}()
 
@@ -561,15 +562,15 @@ func TestReadBoundedBytesAcceptsExactLimitAndRejectsOneByteOver(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			reader := &generatedReadCloser{segments: []generatedReadSegment{{fill: 'x', count: test.count}}}
-			data, err := readBoundedBytes(t.Context(), reader, MaxViewSize)
+			data, err := fs.ReadBoundedBytes(t.Context(), reader, MaxViewSize)
 			if test.err {
-				require.ErrorAs(t, err, &contentTooLargeError{})
+				require.ErrorAs(t, err, &ContentTooLargeError{})
 				require.Empty(t, data)
 			} else {
 				require.NoError(t, err)
 				require.Len(t, data, MaxViewSize)
 			}
-			require.LessOrEqual(t, reader.maxRead, viewReaderBuffer)
+			require.LessOrEqual(t, reader.maxRead, fs.ViewReaderBuffer)
 		})
 	}
 }
@@ -596,13 +597,13 @@ func TestExternalSkillWindowHasFiniteByteCap(t *testing.T) {
 			}
 			segments = append(segments, generatedReadSegment{fill: 's', count: 698 + test.extra})
 			reader := &generatedReadCloser{segments: segments}
-			window, err := readTextFileWindowFromReader(t.Context(), reader, 0, maxReadLines, MaxViewSize)
+			window, err := fs.ReadTextFileWindowFromReader(t.Context(), reader, 0, fs.MaxReadLines, MaxViewSize)
 			if test.err {
-				require.ErrorAs(t, err, &contentTooLargeError{})
+				require.ErrorAs(t, err, &ContentTooLargeError{})
 				require.Empty(t, window)
 			} else {
 				require.NoError(t, err)
-				require.Len(t, window.content, MaxViewSize)
+				require.Len(t, window.Content, MaxViewSize)
 			}
 		})
 	}
@@ -625,7 +626,7 @@ func TestReadTextFileUTF8TruncationKeepsValidBoundary(t *testing.T) {
 			t.Parallel()
 			reader := &generatedReadCloser{segments: []generatedReadSegment{{literal: width.text}}}
 			disk := generatedReadDisk{DiskProvider: OSDisk(), reader: reader}
-			content, _, err := readTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
+			content, _, err := fs.ReadTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
 			require.NoError(t, err)
 			require.True(t, utf8.ValidString(content))
 			require.Equal(t, width.want, content)
@@ -637,7 +638,7 @@ func TestReadTextFileFromPropagatesLookaheadError(t *testing.T) {
 	t.Parallel()
 
 	disk := generatedReadDisk{DiskProvider: OSDisk(), reader: &lookaheadErrorReader{}}
-	_, _, err := readTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
+	_, _, err := fs.ReadTextFileFrom(t.Context(), disk, "generated", 0, 1, 0)
 	require.EqualError(t, err, "injected lookahead failure")
 }
 
@@ -729,7 +730,7 @@ func TestReadBuiltinFile(t *testing.T) {
 	t.Run("reads rush-config skill", func(t *testing.T) {
 		t.Parallel()
 
-		resp, err := readBuiltinFile(ViewParams{
+		resp, err := fs.ReadBuiltinFile(ViewParams{
 			FilePath: "rush://skills/rush-config/SKILL.md",
 		}, nil)
 		require.NoError(t, err)
@@ -740,7 +741,7 @@ func TestReadBuiltinFile(t *testing.T) {
 	t.Run("not found", func(t *testing.T) {
 		t.Parallel()
 
-		resp, err := readBuiltinFile(ViewParams{
+		resp, err := fs.ReadBuiltinFile(ViewParams{
 			FilePath: "rush://skills/nonexistent/SKILL.md",
 		}, nil)
 		require.NoError(t, err)
@@ -750,7 +751,7 @@ func TestReadBuiltinFile(t *testing.T) {
 	t.Run("metadata has skill info", func(t *testing.T) {
 		t.Parallel()
 
-		resp, err := readBuiltinFile(ViewParams{
+		resp, err := fs.ReadBuiltinFile(ViewParams{
 			FilePath: "rush://skills/rush-config/SKILL.md",
 		}, nil)
 		require.NoError(t, err)
@@ -765,7 +766,7 @@ func TestReadBuiltinFile(t *testing.T) {
 	t.Run("respects offset", func(t *testing.T) {
 		t.Parallel()
 
-		resp, err := readBuiltinFile(ViewParams{
+		resp, err := fs.ReadBuiltinFile(ViewParams{
 			FilePath: "rush://skills/rush-config/SKILL.md",
 			Offset:   5,
 		}, nil)
@@ -801,7 +802,7 @@ func TestSniffImageMimeType(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.want, sniffImageMimeType(tc.data, tc.fallback))
+			require.Equal(t, tc.want, fs.SniffImageMimeType(tc.data, tc.fallback))
 		})
 	}
 }
