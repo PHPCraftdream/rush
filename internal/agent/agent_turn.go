@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
@@ -434,11 +435,15 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	genID := a.getMailbox(call.SessionID).BeginGeneration(cancel)
 
 	// Launches the title-generation goroutine; joined later via
-	// turnTitleJoiner once the stream watchdog exists. See
-	// startTitleGeneration's doc in agent_turn_title.go for why launch and
+	// titlegen.Joiner once the stream watchdog exists. See
+	// titlegen.Gen.Start's doc for why launch and
 	// join are deliberately NOT the same constructor, and why the title's
 	// context is detached from genCtx's cancellation.
-	titleDone := startTitleGeneration(a, genCtx, needsTitle, call.SessionID, call.Prompt, cfg)
+	titleDone := a.titleGen.Start(genCtx, needsTitle, call.SessionID, call.Prompt, titlegen.Config{
+		SmartModel:   cfg.smartModel,
+		FastModel:    cfg.fastModel,
+		PromptPrefix: cfg.promptPrefix,
+	})
 	// The bounded join for this goroutine is declared AFTER `defer cancel()`
 	// below, which by LIFO makes it run BEFORE it. That ordering is the
 	// whole point — see the comment at the join itself.
@@ -542,10 +547,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// uses context.WithoutCancel, precisely so that fallback can still land
 	// after the caller gives up. So once cancel() fires below, a
 	// late-finishing title attempt fails to save and the fallback stamps
-	// the default instead. See agent_title.go's titleJoinGrace doc for the
+	// the default instead. See titlegen.JoinGrace's doc for the
 	// full accounting.
-	titleJoiner := newTurnTitleJoiner(wd, titleDone, a.titleJoinGrace, call.SessionID)
-	joinTitle := titleJoiner.join
+	titleJoiner := titlegen.NewJoiner(wd, titleDone, a.titleJoinGrace, call.SessionID)
+	joinTitle := titleJoiner.Join
 	defer joinTitle()
 	// NOTE: no `defer a.activeRequests.Del(call.SessionID)` here (unlike the
 	// pre-turn-loop code). The busy reservation for call.SessionID is
@@ -818,7 +823,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// is what #525 was about. Bounded by titleJoinGrace, and a no-op when
 	// the title already landed or none was requested. Even when the grace
 	// expires, the title is no longer lost: its context is detached from
-	// genCtx (startTitleGeneration), so it finishes on its own budget and
+	// genCtx (titlegen.Gen.Start), so it finishes on its own budget and
 	// persists + publishes then. The grace bounds the WAIT, not the result.
 	joinTitle()
 

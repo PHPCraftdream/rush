@@ -1,6 +1,11 @@
-// Session title generation: generateTitle (the background goroutine body),
-// the title-related duration bounds, and the embedded prompt.
-package agent
+// Package titlegen owns session title generation: the background
+// goroutine body (Gen.Generate, moved from the agent root package's
+// (*sessionAgent).generateTitle), its launcher (Gen.Start, formerly
+// startTitleGeneration), the bounded join (Joiner, formerly
+// turnTitleJoiner), the cancel-func registry (Registry, formerly
+// titleGenRegistry), the title-related duration bounds, and the embedded
+// prompt.
+package titlegen
 
 import (
 	"cmp"
@@ -16,16 +21,17 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
-// titleGenerationMaxDurationDefault bounds how long the background
+// MaxDurationDefault bounds how long the background
 // title-generation goroutine (launched from runTurn, awaited by its `defer
 // wg.Wait()`) is allowed to run. Title generation is a best-effort cosmetic
-// side call (a.generateTitle tries up to two models, each a blocking
+// side call (Gen.Generate tries up to two models, each a blocking
 // agent.Stream with no timeout of its own) and must never be able to hold
 // runTurn — and therefore Run() — open past its own turn. Its context is
 // derived from genCtx so the stream watchdog's cancellation already covers
@@ -35,10 +41,11 @@ import (
 // cost (a handful of tokens) so it only ever trips when something is
 // genuinely wedged. Overridden per-agent via
 // SessionAgentOptions.TitleGenerationMaxDuration, resolved at runTurn-time
-// via effectiveTitleGenerationMaxDuration below.
-const titleGenerationMaxDurationDefault = 2 * time.Minute
+// via the agent's effectiveTitleGenerationMaxDuration, passed in as
+// Gen.MaxDuration.
+const MaxDurationDefault = 2 * time.Minute
 
-// titleJoinGrace bounds how long runTurn's join waits for the title
+// JoinGrace bounds how long runTurn's join waits for the title
 // goroutine AFTER that goroutine's own deadline should already have fired
 // (P1-B).
 //
@@ -50,7 +57,8 @@ const titleGenerationMaxDurationDefault = 2 * time.Minute
 // turn whose real work had already completed.
 //
 // Abandoning the goroutine does not leak it: it exits whenever its provider
-// finally unblocks, or when effectiveTitleGenerationMaxDuration expires.
+// finally unblocks, or when the agent's effective title-generation max
+// duration expires.
 //
 // MEASURED (2026-08-19, task #546): with a wedged title provider, a turn
 // whose MAIN provider returns HTTP 500 takes 6.26s, of which this grace is
@@ -67,7 +75,7 @@ const titleGenerationMaxDurationDefault = 2 * time.Minute
 // and the session stayed untitled. That is what made shortening this
 // constant look dangerous and kept it at 5s.
 //
-// startTitleGeneration now derives the title's context with
+// Gen.Start now derives the title's context with
 // context.WithoutCancel, so the grace no longer decides whether the title
 // lands — only how long runTurn is held open past its own work, and how
 // promptly the tab updates. 5s was still demonstrably too short for the
@@ -77,21 +85,71 @@ const titleGenerationMaxDurationDefault = 2 * time.Minute
 // which covers the ordinary round-trip twice over while keeping the
 // pathological wait bounded. If this needs to move again, move it here —
 // SessionAgentOptions.TitleJoinGrace is the per-agent override.
-const titleJoinGrace = 10 * time.Second
+const JoinGrace = 10 * time.Second
 
 //go:embed templates/title.md
 var titlePrompt []byte
 
-// generateTitle generates a session title based on the initial prompt.
+// Config is the immutable per-call snapshot of everything model- and
+// prompt-shaped a title generation needs. It carries exactly the fields of
+// the agent root package's turnConfig that Generate consumes (task #265,
+// P0-1): the caller resolves them ONCE from the turn's snapshot and passes
+// them by value, so nothing downstream can observe a mid-run change made by
+// a concurrent session.
+type Config struct {
+	SmartModel   agentcall.Model
+	FastModel    agentcall.Model
+	PromptPrefix string
+}
+
+// Host is the child-owned port the title component needs from its agent
+// host: the session service the goroutine writes through, the agent's
+// effective title-generation max duration, the run wait group the
+// goroutine is registered in, and the cancel-func registry shared with the
+// agent's CancelAll shutdown path. Implemented by a root-private adapter
+// (titleGenHost in the agent package) so no Gen dependency field is
+// exported.
+type Host interface {
+	// Sessions is the session service the goroutine writes through
+	// (Rename/IncrementCost/Get). Every write is a plain session-service
+	// call — no mailbox, no OS lock, no turn state.
+	Sessions() coresession.Service
+	// MaxDuration resolves the agent's bound on the background goroutine
+	// (the agent root's effectiveTitleGenerationMaxDuration).
+	MaxDuration() time.Duration
+	// RunWg is the agent's run wait group; Start registers the goroutine in
+	// it so CancelAll can join it.
+	RunWg() *sync.WaitGroup
+	// Registry tracks the goroutine's cancel func for shutdown.
+	Registry() *Registry
+}
+
+// Gen is the title-generation component: it launches and runs the
+// detached title-generation goroutine for a session agent. All of its
+// dependencies are held privately behind the Host port; construct one per
+// agent with NewGen.
+type Gen struct {
+	// host is the child-owned port (see Host); state stays owned by the
+	// agent, reached only through these four methods.
+	host Host
+}
+
+// NewGen builds the title-generation component for one agent host.
+func NewGen(h Host) *Gen {
+	return &Gen{host: h}
+}
+
+// Generate generates a session title based on the initial prompt.
 //
 // It runs detached from the turn that launched it: ctx is the title
-// goroutine's own context (see startTitleGeneration — immune to the turn's
-// cancel(), bounded by effectiveTitleGenerationMaxDuration), so this
+// goroutine's own context (see Gen.Start — immune to the turn's
+// cancel(), bounded by the agent's effective title-generation max
+// duration), so this
 // function may outlive runTurn and still persist its result. Every write it
 // performs is a plain session-service call (Rename/IncrementCost/Get) — no
 // mailbox, no OS lock, no turn state — which is what makes that safe and is
 // why a title failure can never fail or delay the user's turn.
-func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, userPrompt string, cfg turnConfig) {
+func (g *Gen) Generate(ctx context.Context, sessionID string, userPrompt string, cfg Config) {
 	if userPrompt == "" {
 		return
 	}
@@ -132,16 +190,16 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		// 5s budget expiring, or the DB closing during shutdown, both of
 		// which mean this goroutine has been abandoned and has no business
 		// writing).
-		sess, err := a.sessions.Get(fallbackCtx, sessionID)
+		sess, err := g.host.Sessions().Get(fallbackCtx, sessionID)
 		if err != nil {
 			slog.Debug("agent: skipping fallback session title — could not confirm the title is still unset",
 				"session_id", sessionID, "err", err)
 			return
 		}
-		if sess.Title != "" && sess.Title != DefaultSessionName {
+		if sess.Title != "" && sess.Title != agentcall.DefaultSessionName {
 			return
 		}
-		if err := a.sessions.Rename(fallbackCtx, sessionID, DefaultSessionName); err != nil {
+		if err := g.host.Sessions().Rename(fallbackCtx, sessionID, agentcall.DefaultSessionName); err != nil {
 			slog.Error("Failed to save fallback session title", "error", err)
 		}
 	}()
@@ -150,16 +208,16 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	// title generated for session A must not pick up session B's model just
 	// because B applied an override while this goroutine was starting
 	// (task #265).
-	fastModel := cfg.fastModel
-	smartModel := cfg.smartModel
-	systemPromptPrefix := cfg.promptPrefix
+	fastModel := cfg.FastModel
+	smartModel := cfg.SmartModel
+	systemPromptPrefix := cfg.PromptPrefix
 
 	newAgent := func(m fantasy.LanguageModel, p []byte, tok int64) fantasy.Agent {
 		return fantasy.NewAgent(
 			m,
 			fantasy.WithSystemPrompt(string(p)+"\n /no_think"),
 			fantasy.WithMaxOutputTokens(tok),
-			fantasy.WithUserAgent(userAgent),
+			fantasy.WithUserAgent(agentcall.UserAgent),
 		)
 	}
 
@@ -167,7 +225,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	streamCall := fantasy.AgentStreamCall{
 		MaxRetries: &agentcall.ProviderMaxRetries,
 		Prompt:     fmt.Sprintf("Generate a concise title for the following content:\n\n%s\n <think>\n\n</think>", userPrompt),
-		Headers:    sessionHeaders(sessionID),
+		Headers:    provauth.SessionHeaders(sessionID),
 		// A reasoning-only stream (the whole answer as `reasoning_content`, no
 		// text part) never flushes fantasy's ReasoningContent — the openaicompat
 		// hook only emits ReasoningEnd when a content delta follows the reasoning
@@ -193,7 +251,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	// a failure so we retry rather than save a truncated title.
 	type modelAttempt struct {
 		name  string
-		model Model
+		model agentcall.Model
 	}
 	attempts := []modelAttempt{
 		{"fast", fastModel},
@@ -202,7 +260,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 
 	var resp *fantasy.AgentResult
 	var err error
-	var model Model
+	var model agentcall.Model
 	var title string
 	var success bool
 	for _, attempt := range attempts {
@@ -276,12 +334,12 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		return
 	}
 
-	title = cmp.Or(title, DefaultSessionName)
+	title = cmp.Or(title, agentcall.DefaultSessionName)
 
 	// Calculate usage and cost.
 	var openrouterCost *float64
 	for _, step := range resp.Steps {
-		stepCost := a.openrouterCost(step.ProviderMetadata)
+		stepCost := usage.OpenrouterCost(step.ProviderMetadata)
 		if stepCost != nil {
 			newCost := *stepCost
 			if openrouterCost != nil {
@@ -294,12 +352,12 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	// Google/OpenRouter/Vercel report InputTokens inclusive of cached tokens;
 	// normalize before costing, same as the main turn (agent_turn.go) and the
 	// keep-alive replay (recordCacheKeepAliveCost) already do.
-	usage := provauth.NormalizeProviderUsage(model.Model.Provider(), resp.TotalUsage)
+	usageTotals := provauth.NormalizeProviderUsage(model.Model.Provider(), resp.TotalUsage)
 	modelConfig := model.CatwalkCfg
-	cost := modelConfig.CostPer1MInCached/1e6*float64(usage.CacheCreationTokens) +
-		modelConfig.CostPer1MOutCached/1e6*float64(usage.CacheReadTokens) +
-		modelConfig.CostPer1MIn/1e6*float64(usage.InputTokens) +
-		modelConfig.CostPer1MOut/1e6*float64(usage.OutputTokens)
+	cost := modelConfig.CostPer1MInCached/1e6*float64(usageTotals.CacheCreationTokens) +
+		modelConfig.CostPer1MOutCached/1e6*float64(usageTotals.CacheReadTokens) +
+		modelConfig.CostPer1MIn/1e6*float64(usageTotals.InputTokens) +
+		modelConfig.CostPer1MOut/1e6*float64(usageTotals.OutputTokens)
 
 	// Use override cost if available (e.g., from OpenRouter).
 	if openrouterCost != nil {
@@ -311,7 +369,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		cost = 0
 	}
 	// Heartbeat usage: the model that actually answered (design pt. 4).
-	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usage, cost)
+	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usageTotals, cost)
 
 	// Rename and cost-accrual are intentionally two separate atomic calls,
 	// not a single combined update. Title generation is a small side LLM
@@ -335,92 +393,32 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	// Rename outcome so a title-generation API call is never left unbilled
 	// just because the rename itself failed for an unrelated reason (e.g. a
 	// transient DB error on that specific statement).
-	renameErr := a.sessions.Rename(ctx, sessionID, title)
+	renameErr := g.host.Sessions().Rename(ctx, sessionID, title)
 	if renameErr != nil {
 		slog.Error("Failed to save session title", "error", renameErr)
 	} else {
 		titleSaved = true
 	}
 
-	if _, err := a.sessions.IncrementCost(ctx, sessionID, cost); err != nil {
+	if _, err := g.host.Sessions().IncrementCost(ctx, sessionID, cost); err != nil {
 		slog.Error("Failed to accrue title generation cost", "error", err)
 	}
 }
 
-// titleGenRegistry tracks the cancel funcs of in-flight title-generation
-// goroutines.
-//
-// It exists because those goroutines' contexts are deliberately detached
-// from the turn that spawned them (see startTitleGeneration) — nothing in
-// the turn's own cancellation reaches them any more. CancelAll therefore
-// needs its own hook, or a title provider that ignores cancellation would
-// hold runWg (and with it App.Shutdown) for CancelAll's entire grace on
-// every shutdown. register returns the id the goroutine must unregister on
-// exit; cancelAll fires every live cancel and is safe to call on a nil
-// registry (bare test fixtures that never construct one).
-type titleGenRegistry struct {
-	mu      sync.Mutex
-	next    int64
-	cancels map[int64]context.CancelFunc
-}
-
-func newTitleGenRegistry() *titleGenRegistry {
-	return &titleGenRegistry{cancels: make(map[int64]context.CancelFunc)}
-}
-
-func (r *titleGenRegistry) register(cancel context.CancelFunc) int64 {
-	if r == nil {
-		return 0
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.next++
-	id := r.next
-	r.cancels[id] = cancel
-	return id
-}
-
-func (r *titleGenRegistry) unregister(id int64) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.cancels, id)
-}
-
-// cancelAll fires every registered cancel. Invoked once by CancelAll, which
-// is terminal for the agent, so the map is simply drained.
-func (r *titleGenRegistry) cancelAll() {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(r.cancels))
-	for _, c := range r.cancels {
-		cancels = append(cancels, c)
-	}
-	clear(r.cancels)
-	r.mu.Unlock()
-	for _, c := range cancels {
-		c()
-	}
-}
-
-// startTitleGeneration launches runTurn's title-generation goroutine when
+// Start launches runTurn's title-generation goroutine when
 // needsTitle is true and returns the channel it closes on exit (nil when no
 // title was requested, matching the zero value of the local runTurn used to
 // declare for this). Split out of agent_turn.go's runTurn when the
 // 1000-line limit landed.
 //
-// Deliberately a free function rather than a method on turnTitleJoiner
+// Deliberately a free-standing method rather than part of the Joiner
 // below: runTurn calls this BEFORE its stream watchdog exists (the
 // watchdog needs no part of title generation to start), and only the JOIN
 // needs the watchdog, to disarm it before waiting. Bundling launch and join
 // into one constructor would force moving this call to after the watchdog
 // is built, changing the relative order of two independent setup steps
 // that this file's own history says not to move without a specific reason
-// -- see turnTitleJoiner's doc.
+// -- see the Joiner's doc.
 //
 // The title's context is deliberately detached from the turn's own
 // cancellation: context.WithoutCancel(genCtx) keeps every value genCtx
@@ -438,16 +436,16 @@ func (r *titleGenRegistry) cancelAll() {
 // What detachment costs, and how it is paid for: a per-session interrupt
 // (Ctrl-C, the web stop button, `sessions kill`) no longer aborts an
 // in-flight title request either — it now stops on its own budget
-// (effectiveTitleGenerationMaxDuration) instead. Agent SHUTDOWN still stops
-// it, via titleGenRegistry below: CancelAll fires every registered cancel,
+// (the agent's effective title-generation max duration) instead. Agent SHUTDOWN still stops
+// it, via the Registry below: CancelAll fires every registered cancel,
 // so a title provider that ignores cancellation cannot hold App.Shutdown
 // open for CancelAll's whole grace. The goroutine is also registered in
 // runWg, which is what lets CancelAll join it at all (P0-4).
 //
 // This is the root-cause fix for "the session title never appears". The old
 // code derived titleCtx from genCtx, so the moment runTurn's bounded join
-// gave up (titleJoinGrace) and fell through to its explicit cancel(), the
-// still-in-flight title request was killed mid-flight. generateTitle then
+// gave up (JoinGrace) and fell through to its explicit cancel(), the
+// still-in-flight title request was killed mid-flight. Generate then
 // logged "Error generating title with fast model; trying next
 // err=context canceled", tried the smart model, got the same error, and gave
 // up — and for a web session (born titled "New Session", see
@@ -457,14 +455,14 @@ func (r *titleGenRegistry) cancelAll() {
 // every session whose title provider took longer than the grace.
 //
 // Detaching the context turns that cliff into a delay: the title goroutine
-// keeps its own budget (effectiveTitleGenerationMaxDuration) and its own
-// result, and survives the turn that spawned it. The join below bounds only
+// keeps its own budget (the agent's effective title-generation max duration)
+// and its own result, and survives the turn that spawned it. The join below bounds only
 // how long runTurn WAITS, never whether the title eventually lands.
-func startTitleGeneration(a *sessionAgent, genCtx context.Context, needsTitle bool, sessionID, prompt string, cfg turnConfig) chan struct{} {
+func (g *Gen) Start(genCtx context.Context, needsTitle bool, sessionID, prompt string, cfg Config) chan struct{} {
 	if !needsTitle {
 		return nil
 	}
-	titleCtx, titleCancel := context.WithTimeout(context.WithoutCancel(genCtx), a.effectiveTitleGenerationMaxDuration())
+	titleCtx, titleCancel := context.WithTimeout(context.WithoutCancel(genCtx), g.host.MaxDuration())
 	done := make(chan struct{})
 	// Safe without admission gate: runWg.Add(1) here is always called from
 	// inside an already-admitted Run() call, so runWg counter is guaranteed
@@ -472,109 +470,14 @@ func startTitleGeneration(a *sessionAgent, genCtx context.Context, needsTitle bo
 	// is > 0 may happen at any time, including concurrently with Wait. The
 	// real race P1-1 closes is Add starting when counter is zero and Wait
 	// starting between the check and the Add.
-	titleGenID := a.titleGens.register(titleCancel)
-	a.runWg.Add(1)
+	titleGenID := g.host.Registry().register(titleCancel)
+	g.host.RunWg().Add(1)
 	go func() {
 		defer close(done)
-		defer a.runWg.Done()
-		defer a.titleGens.unregister(titleGenID)
+		defer g.host.RunWg().Done()
+		defer g.host.Registry().unregister(titleGenID)
 		defer titleCancel()
-		a.generateTitle(titleCtx, sessionID, prompt, cfg)
+		g.Generate(titleCtx, sessionID, prompt, cfg)
 	}()
 	return done
-}
-
-// turnTitleJoiner owns the bounded join that waits for the title-generation
-// goroutine startTitleGeneration launched. Unlike checkpoint/peak-hours/
-// UI-notify this one carries a real historical fragility, so its
-// extraction preserves the exact defer-registration SITE in runTurn, not
-// just its behaviour: only the deferred call's target changed (a closure
-// became a method value); the `defer` statement itself stays at the
-// identical point in runTurn's sequence of defers, which is what the
-// ordering below depends on.
-//
-// join() is a named function called from TWO places (task #525): once
-// deferred, once explicit right before runTurn's own final cancel(). The
-// join used to exist only as a defer, and runTurn calls cancel() EXPLICITLY
-// near its end -- before any defer runs -- so on the success path titleCtx
-// (derived from genCtx) was already cancelled by the time anything waited
-// for it. The observed failure: a session left "Untitled Session" with
-// "Error generating title with fast model; trying next err=context
-// canceled" for both models. It surfaced as a ~1-in-27 flake only because
-// the mock in the older test answers instantly and usually wins that race.
-//
-// So the success path joins BEFORE that explicit cancel, and the defer
-// remains for every early return that never reaches it. sync.Once keeps a
-// turn from paying the grace period twice.
-//
-// It stays bounded, which is what the original P1-B fix added:
-// generateTitle's attempts are blocking agent.Stream calls with no timeout
-// of their own, so a provider that ignores context cancellation never
-// returns, and waiting unconditionally once held runTurn -- and with it
-// Run, the session's mailbox ownership and its OS lock -- open forever on a
-// turn whose work had finished.
-//
-// Abandoning the goroutine no longer loses the title. That used to be the
-// trade (and why shortening this constant looked expensive): the title's
-// context was derived from genCtx, so runTurn's cancel() -- which fires the
-// instant the join gives up -- killed the in-flight request and the title
-// with it. startTitleGeneration now derives the title's context with
-// context.WithoutCancel, so the goroutine keeps running after the join
-// gives up, finishes on its own budget, and still persists (and publishes)
-// its result. What the grace now costs is only how long runTurn is held
-// open past its own work, never whether the session ends up titled.
-//
-// disarm() is called FIRST inside the Once body, on every path that reaches
-// it -- not just the success path -- because join() is called both
-// explicitly (success path) and via the deferred call (every early return).
-// The turn's real work is finished by the time ANY caller of join() runs;
-// all that remains is this bounded wait and the eventual cancel().
-// --timeout-hard-cap is absolute from turn start rather than idle-based, so
-// without disarming first, the wait alone could push a turn that finished
-// just inside the cap over it -- firing a stall dump for a turn that had
-// already finished, and cancelling the very title being waited for. The
-// goroutine still exits on genCtx and is still joined by the caller's own
-// deferred `<-wd.Done` regardless of disarm.
-type turnTitleJoiner struct {
-	wd            watchdog.StreamWatchdog
-	done          chan struct{}
-	overrideGrace time.Duration
-	sessionID     string
-
-	once sync.Once
-}
-
-// Test-only seam; nil in production.
-var turnTitleJoinAfterDisarmSeam func()
-
-func newTurnTitleJoiner(wd watchdog.StreamWatchdog, done chan struct{}, overrideGrace time.Duration, sessionID string) *turnTitleJoiner {
-	return &turnTitleJoiner{wd: wd, done: done, overrideGrace: overrideGrace, sessionID: sessionID}
-}
-
-func (j *turnTitleJoiner) join() {
-	j.once.Do(func() {
-		j.wd.Disarm()
-		if turnTitleJoinAfterDisarmSeam != nil {
-			turnTitleJoinAfterDisarmSeam()
-		}
-		if j.done == nil {
-			return
-		}
-		grace := titleJoinGrace
-		if j.overrideGrace > 0 {
-			grace = j.overrideGrace
-		}
-		select {
-		case <-j.done:
-		case <-time.After(grace):
-			// Not an error and not a loss: the goroutine keeps running on
-			// its own budget and still persists/publishes the title when it
-			// lands. Only THIS turn stops waiting for it.
-			slog.Warn(
-				"agent: title generation outlived the turn's grace — the turn is not held open for it, the title still lands on its own",
-				"session_id", j.sessionID,
-				"grace", grace,
-			)
-		}
-	})
 }

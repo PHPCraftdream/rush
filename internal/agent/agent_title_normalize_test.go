@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openrouter"
@@ -89,8 +91,8 @@ func TestGenerateTitle_NormalizesInclusiveProviderUsageBeforeCosting(t *testing.
 	}).(*sessionAgent)
 	require.True(t, ok)
 
-	cfg := turnConfig{fastModel: model, smartModel: model}
-	a.generateTitle(t.Context(), sess.ID, "first message", cfg)
+	cfg := titlegen.Config{FastModel: model, SmartModel: model}
+	a.titleGen.Generate(t.Context(), sess.ID, "first message", cfg)
 
 	updated, err := env.sessions.Get(t.Context(), sess.ID)
 	require.NoError(t, err)
