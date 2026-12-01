@@ -1,4 +1,4 @@
-package server
+package servertest
 
 import (
 	"bytes"
@@ -12,15 +12,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
 func TestOpenAPIContractAndDeterminism(t *testing.T) {
-	routes := APIRoutes()
-	first, err := json.Marshal(BuildOpenAPIDocument(routes))
+	routes := api.APIRoutes()
+	first, err := json.Marshal(api.BuildOpenAPIDocument(routes))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := json.Marshal(BuildOpenAPIDocument(routes))
+	second, err := json.Marshal(api.BuildOpenAPIDocument(routes))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +48,7 @@ func TestOpenAPIContractAndDeterminism(t *testing.T) {
 		t.Fatalf("paths=%d unique route patterns=%d", len(paths), len(uniquePaths))
 	}
 	for _, route := range routes {
-		operation := paths[route.Pattern].(map[string]any)[lowercaseASCII(route.Method)].(map[string]any)
+		operation := paths[route.Pattern].(map[string]any)[api.LowercaseASCII(route.Method)].(map[string]any)
 		if operation["operationId"] != route.OperationID || operation["x-rush-scope"] != route.Scope {
 			t.Fatalf("contract mismatch: %+v", route)
 		}
@@ -68,12 +71,12 @@ func TestAPIProductionRoutesIntegration(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	api := NewAPIHandler(APIRoutes())
+	api := api.NewAPIHandler(api.APIRoutes())
 	// Inject the authenticated principal at the same boundary as Chain; the
 	// production API handler performs routing and scope authorization.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/health" {
-			r = r.WithContext(WithPrincipal(r.Context(), Principal{Scopes: []string{"read"}}))
+			r = r.WithContext(apiauth.WithPrincipal(r.Context(), apiauth.Principal{Scopes: []string{"read"}}))
 		}
 		api.ServeHTTP(w, r)
 	})

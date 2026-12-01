@@ -1,4 +1,4 @@
-package server
+package servertest
 
 import (
 	"database/sql"
@@ -8,6 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -51,8 +54,8 @@ func (s *sessionHandlerStore) GetSession(_ *http.Request, id string) (session.Se
 func (s *sessionHandlerStore) SessionBusy(string) bool          { return s.busy }
 func (s *sessionHandlerStore) OwnsSession(session.Session) bool { return !s.foreign }
 func apiTestStoreHandler(store *sessionHandlerStore) http.Handler {
-	routes := apiSessionWriteRoutes(store)
-	return NewAPIHandler(routes)
+	routes := api.APISessionWriteRoutes(store)
+	return api.NewAPIHandler(routes)
 }
 
 func TestAPISessionWriteHandlers(t *testing.T) {
@@ -98,7 +101,7 @@ func TestAPISessionWriteHandlers(t *testing.T) {
 			if tt.maxBody > 0 {
 				r.Body = http.MaxBytesReader(httptest.NewRecorder(), r.Body, tt.maxBody)
 			}
-			r = r.WithContext(WithPrincipal(r.Context(), Principal{Scopes: []string{"run"}}))
+			r = r.WithContext(apiauth.WithPrincipal(r.Context(), apiauth.Principal{Scopes: []string{"run"}}))
 			w := httptest.NewRecorder()
 			apiTestStoreHandler(store).ServeHTTP(w, r)
 			result := w.Result()
@@ -116,7 +119,7 @@ func TestAPISessionWriteHandlers(t *testing.T) {
 				t.Fatalf("body=%q want %q", got, tt.response)
 			}
 			if tt.errorTitle != "" {
-				var problem APIProblem
+				var problem apiauth.APIProblem
 				if err := json.Unmarshal(got, &problem); err != nil {
 					t.Fatalf("decode problem: %v", err)
 				}
@@ -137,7 +140,7 @@ func TestAPISessionWriteScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer r.Body.Close()
-			r = r.WithContext(WithPrincipal(r.Context(), Principal{Scopes: scopes}))
+			r = r.WithContext(apiauth.WithPrincipal(r.Context(), apiauth.Principal{Scopes: scopes}))
 			w := httptest.NewRecorder()
 			apiTestStoreHandler(store).ServeHTTP(w, r)
 			if scopes[0] == "read" && w.Code != http.StatusForbidden {

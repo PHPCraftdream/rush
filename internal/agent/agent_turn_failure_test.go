@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
+
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -74,6 +76,6 @@ func TestHasToolResultAfterAssistantPositionWithReusedID(t *testing.T) {
 		}},
 	}
 
-	require.True(t, hasToolResultAfterAssistantPosition(msgs, "issuing-assistant", reusedID))
-	require.False(t, hasToolResultAfterAssistantPosition(msgs[:3], "issuing-assistant", reusedID))
+	require.True(t, turnstep.HasToolResultAfterAssistantPosition(msgs, "issuing-assistant", reusedID))
+	require.False(t, turnstep.HasToolResultAfterAssistantPosition(msgs[:3], "issuing-assistant", reusedID))
 }
