@@ -54,10 +54,11 @@ var runTurnToolsSnapshotSeam func()
 // case. When hasNext is false, result/err are Run's final return values.
 //
 // The callback set fantasy invokes during the Stream call below lives on
-// turnStream (agent_turn_stream.go/agent_turn_step.go/agent_turn_failure.go)
-// — this function builds it, calls Stream, and dispatches on the result;
+// turnStream (agent_turn_stream.go/agent_turn_step.go; failure handling in
+// turnstep) — this function builds it, calls Stream, and dispatches on the result;
 // the preamble above and the tail below are deliberately NOT moved there,
 // since neither is fantasy callback state.
+
 func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *sessionlock.SessionLock, epoch uint64, runCancel context.CancelFunc, att *drainAttempt) (res *fantasy.AgentResult, next SessionAgentCall, hasNext bool, resErr error) {
 	restoredCtx, authorityErr := a.restoreFinalizationCallContext(ctx, &call)
 	if authorityErr != nil {
@@ -645,9 +646,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// channel and not genCtx, and the mu/no-lock-across-Update invariant it
 	// shares with turnStream's other callbacks.
 	checkpoint := newTurnCheckpointWriter(a, call.SessionID, genCtx, &ts.mu, &ts.currentAssistant, stall)
-	ts.startCheckpoint = checkpoint.start
-	ts.stopCheckpoint = checkpoint.stop
-	ts.fenceCheckpoint = checkpoint.fenceFinalization
+	ts.startCheckpoint = checkpoint.Start
+	ts.stopCheckpoint = checkpoint.Stop
+	ts.fenceCheckpoint = checkpoint.FenceFinalization
 
 	// Decouples token arrival from UI render rate. See turnUINotifier's
 	// doc in internal/agent/runtime/exec/turnstep/turn_ui.go.
@@ -743,7 +744,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		err = stoppedErr
 	default:
 	}
-	err = normalizeTurnError(err)
+	err = turnstep.NormalizeTurnError(err)
 	if err != nil {
 		return ts.handleStreamFailure(result, err, userMessageCreated)
 	}

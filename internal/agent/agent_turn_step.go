@@ -11,6 +11,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 
@@ -81,7 +82,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	// step N is initialPrompt + step responses, which does NOT carry
 	// forward whatever a PREVIOUS step's PrepareStep spliced in.
 	var stepSplices []fantasy.Message
-	for _, inj := range ts.a.drainDueInjects(ts.call.SessionID, ts.genID, ts.historyIDs) {
+	for _, inj := range ts.a.drainDueInjects(ts.a, ts.call.SessionID, ts.genID, ts.historyIDs) {
 		stepSplices = append(stepSplices, inj.ToAIMessage()...)
 	}
 
@@ -292,10 +293,10 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 	// Surface provider CallWarnings (malformed tool-call sanitization,
 	// unsupported settings, etc.) that fantasy otherwise discards
 	// silently. Visible in logs only — does not interrupt the turn.
-	logProviderWarnings(stepResult.Warnings)
+	turnstep.LogProviderWarnings(stepResult.Warnings)
 	ts.stopStepTicker()
 
-	finishReason := classifyStepFinishReason(stepResult)
+	finishReason := turnstep.ClassifyStepFinishReason(stepResult)
 	finishErr := ts.recordStepFinish(finishReason)
 
 	updatedSession, err := ts.applyStepUsage(stepResult)
@@ -356,7 +357,7 @@ func (ts *turnStream) armProgressGuard(callContext context.Context, pinned []fan
 	}
 
 	guard := stepGuardFor(&ts.progress, ownWork, async)
-	guard.canEdit, guard.canDelegate = stepToolCapabilities(pinned)
+	guard.canEdit, guard.canDelegate = turnstep.StepToolCapabilities(pinned)
 	ts.progress.guard = guard
 
 	if refuseWait(guard.streak, guard.ownWork, guard.async) || guard.streak >= inTurnRefuseAfter {
@@ -455,7 +456,7 @@ func (ts *turnStream) recordChainEvidence(stepResult fantasy.StepResult) {
 			asyncResult := result
 			asyncResult.ClientMetadata = `{"async":true}`
 			class := classifyStepCall(call, asyncResult, stepClassifyCtx{})
-			command, isCommand := asyncLaunchCommand(call)
+			command, isCommand := turnstep.AsyncLaunchCommand(call)
 			repeated := false
 			if isCommand && class != stepCallRefused && ts.a != nil && ts.a.coord != nil {
 				repeated = ts.a.coord.Arb().ChainLastLaunch(ts.call.SessionID, command)
@@ -479,7 +480,7 @@ func (ts *turnStream) recordChainEvidence(stepResult fantasy.StepResult) {
 		class := classifyStepCall(call, result, stepClassifyCtx{})
 		var meta batchmeta.AsyncToolMetadata
 		_ = json.Unmarshal([]byte(result.ClientMetadata), &meta)
-		command, isCommand := asyncLaunchCommand(call)
+		command, isCommand := turnstep.AsyncLaunchCommand(call)
 		repeated := false
 		if meta.Async && meta.ClaimID != "" && isCommand && class != stepCallRefused && ts.a != nil && ts.a.coord != nil {
 			repeated = ts.a.coord.Arb().ChainLastLaunch(ts.call.SessionID, command)
@@ -538,32 +539,6 @@ func chainIdleClaim(call fantasy.ToolCallContent, meta batchmeta.AsyncToolMetada
 func (ts *turnStream) stopStepTicker() {
 	ts.stopCheckpoint()
 	ts.phase = phaseToolBoundary
-}
-
-// classifyStepFinishReason maps fantasy's step finish reason to this
-// package's, then upgrades FinishReasonToolUse to FinishReasonEndTurn when a
-// tool result halted the turn (e.g. a hook halt or a permission denial): the
-// step ends on FinishReasonToolCalls but the model will not be called
-// again, so the UI must still render the assistant footer.
-func classifyStepFinishReason(stepResult fantasy.StepResult) message.FinishReason {
-	finishReason := message.FinishReasonUnknown
-	switch stepResult.FinishReason {
-	case fantasy.FinishReasonLength:
-		finishReason = message.FinishReasonMaxTokens
-	case fantasy.FinishReasonStop:
-		finishReason = message.FinishReasonEndTurn
-	case fantasy.FinishReasonToolCalls:
-		finishReason = message.FinishReasonToolUse
-	}
-	if finishReason == message.FinishReasonToolUse {
-		for _, tr := range stepResult.Content.ToolResults() {
-			if tr.StopTurn {
-				finishReason = message.FinishReasonEndTurn
-				break
-			}
-		}
-	}
-	return finishReason
 }
 
 // recordStepFinish writes this step's Finish part onto currentAssistant.
@@ -813,13 +788,7 @@ func stepIsReaction(m message.Message) bool {
 	if reason == message.FinishReasonError || reason == message.FinishReasonCanceled {
 		return false
 	}
-	return hasReactionContent(m)
-}
-
-// hasReactionContent reports whether m carries real content (text, a tool
-// call or reasoning), whatever its finish.
-func hasReactionContent(m message.Message) bool {
-	return m.FullText() != "" || len(m.ToolCalls()) > 0 || m.FullReasoningText() != ""
+	return turnstep.HasReactionContent(m)
 }
 
 func (ts *turnStream) stopConditions() []fantasy.StopCondition {

@@ -3,6 +3,8 @@ package agent
 import (
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
+
 	"charm.land/fantasy"
 )
 
@@ -12,15 +14,15 @@ func TestLogProviderWarnings_NoPanic(t *testing.T) {
 	t.Parallel()
 
 	// Empty slice: no-op.
-	logProviderWarnings(nil)
+	turnstep.LogProviderWarnings(nil)
 
 	// Minimal warning: type + message only, nil Tool.
-	logProviderWarnings([]fantasy.CallWarning{
+	turnstep.LogProviderWarnings([]fantasy.CallWarning{
 		{Type: fantasy.CallWarningTypeOther, Message: "malformed tool call sanitized"},
 	})
 
 	// Warning with all optional fields empty and nil Tool.
-	logProviderWarnings([]fantasy.CallWarning{
+	turnstep.LogProviderWarnings([]fantasy.CallWarning{
 		{Type: fantasy.CallWarningTypeOther},
 	})
 }
