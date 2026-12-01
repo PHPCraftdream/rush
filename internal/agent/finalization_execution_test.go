@@ -93,7 +93,7 @@ func TestFinalizationStepFinishIsProvisionalBeforeUsageFailure(t *testing.T) {
 		bumpActivity: func() {}, stopCheckpoint: func() {}, drainPendingUI: func() {},
 	})
 	checkpoint := &turnCheckpointWriter{}
-	ts.fenceCheckpoint = checkpoint.fenceFinalization
+	ts.fenceCheckpoint = checkpoint.FenceFinalization
 	ts.currentAssistant = &message.Message{
 		ID: "assistant", SessionID: "session", Role: message.Assistant,
 		Parts: []message.ContentPart{message.TextContent{Text: "candidate"}},
@@ -150,13 +150,13 @@ func TestFinalizationCandidateFencesAnOlderCheckpoint(t *testing.T) {
 	old.Parts = []message.ContentPart{message.TextContent{Text: "old checkpoint"}, message.Finish{Reason: message.FinishReasonUnknown, Partial: true}}
 	old.CheckpointGeneration = 3
 	require.NoError(t, env.messages.Update(t.Context(), old))
-	checkpoint := &turnCheckpointWriter{generation: 3}
+	checkpoint := &turnCheckpointWriter{Generation: 3}
 	execution.Scope = finalizationStoredScope(t, env, message.FinalizationIdentity{Key: "logical", Generation: 7})
 	ts := &turnStream{
 		a: &sessionAgent{sessions: env.sessions, messages: env.messages}, genCtx: t.Context(),
 		call:         SessionAgentCall{SessionID: "session", LogicalCallID: "logical"},
 		finalization: execution, currentAssistant: &created,
-		fenceCheckpoint: checkpoint.fenceFinalization, drainPendingUI: func() {},
+		fenceCheckpoint: checkpoint.FenceFinalization, drainPendingUI: func() {},
 	}
 	require.NoError(t, ts.beginFinalizationStep(t.Context()))
 	require.NoError(t, ts.recordStepFinish(message.FinishReasonEndTurn))

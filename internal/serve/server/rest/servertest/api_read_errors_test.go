@@ -1,4 +1,4 @@
-package server
+package servertest
 
 import (
 	"context"
@@ -8,6 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -38,11 +41,11 @@ func (s apiReadErrorStore) ListMessages(context.Context, string) ([]message.Mess
 	return []message.Message{}, nil
 }
 
-func (s apiReadErrorStore) ListModels(context.Context) ([]APIModel, error) {
+func (s apiReadErrorStore) ListModels(context.Context) ([]api.APIModel, error) {
 	if s.failMethod == "ListModels" {
 		return nil, apiReadStoreError()
 	}
-	return []APIModel{}, nil
+	return []api.APIModel{}, nil
 }
 
 func apiReadStoreError() error {
@@ -69,9 +72,9 @@ func TestAPIReadStoreErrorsAreGeneric(t *testing.T) {
 		{method: "ListModels", path: "/api/v1/models"},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
-			handler := NewAPIHandler(APIRoutesWithDeps(apiReadErrorStore{failMethod: tc.method}))
+			handler := api.NewAPIHandler(api.APIRoutesWithDeps(apiReadErrorStore{failMethod: tc.method}))
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
-			request = request.WithContext(WithPrincipal(request.Context(), Principal{Scopes: []string{"read"}}))
+			request = request.WithContext(apiauth.WithPrincipal(request.Context(), apiauth.Principal{Scopes: []string{"read"}}))
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 			if response.Code != http.StatusInternalServerError || response.Body.String() != wantBody {
@@ -102,4 +105,4 @@ func TestAPIReadStoreErrorsAreGeneric(t *testing.T) {
 	}
 }
 
-var _ APIReadStore = apiReadErrorStore{}
+var _ api.APIReadStore = apiReadErrorStore{}
