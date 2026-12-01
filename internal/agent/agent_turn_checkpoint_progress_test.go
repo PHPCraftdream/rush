@@ -33,8 +33,8 @@ func TestTurnCheckpointWriterMarksChangedSuccessfulWriteAsProgress(t *testing.T)
 	const baseline = int64(123)
 	drainctl.StallSetLastProgress(stall, baseline)
 	cp := newTurnCheckpointWriter(&sessionAgent{messages: env.messages, checkpointInterval: 5 * time.Millisecond}, sess.ID, ctx, &lock, &current, stall)
-	cp.start()
-	defer cp.stop()
+	cp.Start()
+	defer cp.Stop()
 
 	lock.Lock()
 	current.AppendContent("persisted progress")
@@ -64,8 +64,8 @@ func TestTurnCheckpointWriterDoesNotMarkUnchangedOrFailedWritesAsProgress(t *tes
 	drainctl.StallSetLastProgress(stall, baseline)
 	messages := &checkpointFailingMessages{Service: env.messages}
 	cp := newTurnCheckpointWriter(&sessionAgent{messages: messages, checkpointInterval: 5 * time.Millisecond}, sess.ID, ctx, &lock, &current, stall)
-	cp.start()
-	defer cp.stop()
+	cp.Start()
+	defer cp.Stop()
 
 	// An unchanged ticker tick has no snapshot to persist and is not progress.
 	time.Sleep(30 * time.Millisecond)
