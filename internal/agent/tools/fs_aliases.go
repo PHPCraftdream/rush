@@ -202,8 +202,7 @@ func FolderScopeToolOperations() map[string]permission.FileOp { return fs.Folder
 func FolderScopeToolNames(scope permission.FolderScope) []string {
 	return fs.FolderScopeToolNames(scope)
 }
-func OSDisk() DiskProvider              { return fs.OSDisk() }
-func SetLibraryVirtualRoot(root string) { fs.SetLibraryVirtualRoot(root); LibraryVirtualRoot = root }
+func OSDisk() DiskProvider { return fs.OSDisk() }
 
 // init injects the live root value into the fs guard: external callers and
 // the SDK fixture assign tools.LibraryVirtualRoot directly, and fs cannot import this parent package.

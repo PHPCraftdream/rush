@@ -48,9 +48,6 @@ import (
 // do.
 var LibraryVirtualRoot = libraryVirtualRootForOS()
 
-// SetLibraryVirtualRoot updates the compatibility-configurable virtual root.
-func SetLibraryVirtualRoot(root string) { LibraryVirtualRoot = root }
-
 // libraryVirtualRootSource, when non-nil, is the live value getter injected
 // by the root tools package (its init calls SetLibraryVirtualRootSource with
 // a closure over tools.LibraryVirtualRoot). The root variable is the value
