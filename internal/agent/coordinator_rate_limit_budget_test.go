@@ -52,7 +52,7 @@ func TestWaitRateLimitPausesBudgetWhileTreeWorkIsLive(t *testing.T) {
 
 func TestRateLimitWaitForPrefersRetryAfter(t *testing.T) {
 	err := &fantasy.ProviderError{StatusCode: 429, ResponseHeaders: map[string]string{"retry-after": "2"}}
-	require.Equal(t, 2*time.Second, rateLimitWaitFor(err, 3), "Retry-After wins over the exponential schedule")
+	require.Equal(t, 2*time.Second, retrycls.RateLimitWaitFor(err, 3), "Retry-After wins over the exponential schedule")
 }
 
 // rateLimitFailedBatchFacts is a BOUND fact source whose liveness read fails

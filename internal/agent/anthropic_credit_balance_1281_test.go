@@ -16,7 +16,24 @@ import (
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 	"github.com/stretchr/testify/require"
-)
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
+	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+
+	"charm.land/fantasy"
+	"charm.land/fantasy/providers/anthropic"
+	"github.com/stretchr/testify/require"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls")
 
 // Revert-check: Pins cli_active_work.go:22-24's captured billing recognition.
 func TestAnthropicCreditBalance1281(t *testing.T) {
@@ -77,10 +94,10 @@ func TestAnthropicCreditBalance1281(t *testing.T) {
 			wrapped := fmt.Errorf("probe wrapper: %w", callErr)
 			reset, found := usagepolicy.QuotaLimitResetTime(wrapped, time.Now())
 			guidance, guided := usagepolicy.QuotaLimitGuidance(wrapped)
-			t.Logf("quota=%v hard=%v rateWait=%v reset=%v/%v guidance=%q/%v", isQuotaLimit(pe), clibridge.IsHardQuotaLimit(wrapped), isRateLimitError(wrapped), reset, found, guidance, guided)
+			t.Logf("quota=%v hard=%v rateWait=%v reset=%v/%v guidance=%q/%v", usagepolicy.IsQuotaLimit(pe), clibridge.IsHardQuotaLimit(wrapped), retrycls.IsRateLimitError(wrapped), reset, found, guidance, guided)
 			require.False(t, found)
 			require.False(t, guided)
-			require.False(t, isRateLimitError(wrapped))
+			require.False(t, retrycls.IsRateLimitError(wrapped))
 			require.False(t, strings.Contains(strings.ToLower(pe.Message), "quota"))
 		})
 	}
