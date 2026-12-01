@@ -122,7 +122,7 @@ func (f *fakeRunServer) record(r *http.Request) string {
 	return string(body)
 }
 
-func (f *fakeRunServer) note(format string, args ...any) {
+func (f *fakeRunServer) notef(format string, args ...any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.timeline = append(f.timeline, fmt.Sprintf("+%s %s", time.Since(f.started).Round(time.Millisecond), fmt.Sprintf(format, args...)))
@@ -192,14 +192,14 @@ func (f *fakeRunServer) serve(w http.ResponseWriter, r *http.Request) {
 		flusher, _ := w.(http.Flusher)
 		for i, frame := range f.events {
 			if _, err := io.WriteString(w, frame); err != nil {
-				f.note("SSE frame %d write failed: %v", i+1, err)
+				f.notef("SSE frame %d write failed: %v", i+1, err)
 				return
 			}
 			flusher.Flush()
-			f.note("SSE frame %d flushed", i+1)
+			f.notef("SSE frame %d flushed", i+1)
 		}
 		<-r.Context().Done()
-		f.note("SSE request context ended: %v", r.Context().Err())
+		f.notef("SSE request context ended: %v", r.Context().Err())
 	case r.Method == http.MethodGet && path == "/permissions":
 		if f.permissions {
 			writeFakeJSON(w, http.StatusOK, `{"items":[{"id":"p1","session_id":"s1","run_id":"r1","tool":"bash","action":"execute","description":"run ls","path":"","created_at":"2026-01-01T00:00:00Z"}]}`)
@@ -400,7 +400,7 @@ func TestAPICLIEventsReplayExitsAfterIdleAndResumesFromAfter(t *testing.T) {
 			t.Logf("fake API event timeline:\n%s", fake.timelineSnapshot())
 		}
 	})
-	fake.note("starting replay command with --after=7 and --idle=1s")
+	fake.notef("starting replay command with --after=7 and --idle=1s")
 	// Deterministic idle scheduling: the child's idle timer is dormant until
 	// its second Reset, which the command performs only after receiving the
 	// second SSE event, so the 1s idle window cannot start (let alone expire)
@@ -408,7 +408,7 @@ func TestAPICLIEventsReplayExitsAfterIdleAndResumesFromAfter(t *testing.T) {
 	// child starts or connects under load. Frames are still flushed through
 	// the real fake SSE endpoint above.
 	stdout, stderr, exit := f.runWithEnv(append(apiFaultEnv, apiEventsIdleTimerEnv+"=1"), "", "api", "events", "s1", "--after", "7", "--idle", "1s")
-	fake.note("replay command returned exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
+	fake.notef("replay command returned exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
 	if exit != 0 || !strings.Contains(stdout, `{"n":8}`) || !strings.Contains(stdout, `{"n":9}`) {
 		t.Fatalf("exit %d stdout=%q stderr=%q", exit, stdout, stderr)
 	}
@@ -416,11 +416,11 @@ func TestAPICLIEventsReplayExitsAfterIdleAndResumesFromAfter(t *testing.T) {
 	if len(gets) == 0 || gets[0].LastEventID != "7" {
 		t.Fatalf("event requests = %+v", gets)
 	}
-	fake.note("confirmed replay request Last-Event-ID=%q", gets[0].LastEventID)
-	fake.note("starting invalid --after validation command")
+	fake.notef("confirmed replay request Last-Event-ID=%q", gets[0].LastEventID)
+	fake.notef("starting invalid --after validation command")
 	if _, _, exit = f.runWithEnv(apiFaultEnv, "", "api", "events", "s1", "--after", "not-a-number"); exit != 2 {
-		fake.note("invalid --after command returned exit=%d", exit)
+		fake.notef("invalid --after command returned exit=%d", exit)
 		t.Fatalf("bad --after exit = %d, want 2", exit)
 	}
-	fake.note("invalid --after command returned expected usage exit 2")
+	fake.notef("invalid --after command returned expected usage exit 2")
 }

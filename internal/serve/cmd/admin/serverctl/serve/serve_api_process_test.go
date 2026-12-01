@@ -35,7 +35,7 @@ func newServeProcessTimeline() *serveProcessTimeline {
 	return &serveProcessTimeline{started: time.Now()}
 }
 
-func (timeline *serveProcessTimeline) record(format string, args ...any) {
+func (timeline *serveProcessTimeline) recordf(format string, args ...any) {
 	timeline.mu.Lock()
 	defer timeline.mu.Unlock()
 	timeline.entries = append(timeline.entries, fmt.Sprintf("+%s %s", time.Since(timeline.started).Round(time.Millisecond), fmt.Sprintf(format, args...)))
@@ -91,10 +91,10 @@ func (recorder *serveProcessRecorder) handleLine(line string) {
 	if _, secret, ok := strings.Cut(recorder.token, "."); ok {
 		redactedLine = strings.ReplaceAll(redactedLine, secret, "[REDACTED]")
 	}
-	recorder.timeline.record("child stderr: %s", redactedLine)
+	recorder.timeline.recordf("child stderr: %s", redactedLine)
 	if strings.HasPrefix(line, "rush serve: listening on ") {
 		address := strings.TrimPrefix(line, "rush serve: listening on ")
-		recorder.timeline.record("serve reported listener address %s", address)
+		recorder.timeline.recordf("serve reported listener address %s", address)
 		select {
 		case recorder.ready <- address:
 		default:
@@ -154,7 +154,7 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 			t.Logf("serve process timeline:\n%s", timeline.String())
 		}
 	})
-	timeline.record("test started")
+	timeline.recordf("test started")
 	base := t.TempDir()
 	globalDir := filepath.Join(base, "global")
 	dataDir := filepath.Join(base, "data")
@@ -200,7 +200,7 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	timeline.record("serve child process started")
+	timeline.recordf("serve child process started")
 	ready := stderrRecorder.ready
 	exit := make(chan error, 1)
 	go func() {
@@ -211,13 +211,13 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 		err := cmd.Wait()
 		stdoutRecorder.FlushPending()
 		stderrRecorder.FlushPending()
-		timeline.record("serve child exited: %v", err)
+		timeline.recordf("serve child exited: %v", err)
 		exit <- err
 	}()
 	var address string
 	select {
 	case address = <-ready:
-		timeline.record("test received serve address %s", address)
+		timeline.recordf("test received serve address %s", address)
 	case err := <-exit:
 		t.Fatalf("serve exited before readiness: %v; stderr=%q", err, stderrRecorder.RedactedString())
 	case <-ctx.Done():
@@ -228,7 +228,7 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 		t.Helper()
 		requestCtx, requestCancel := context.WithTimeout(ctx, wait)
 		defer requestCancel()
-		timeline.record("HTTP GET %s started", uri)
+		timeline.recordf("HTTP GET %s started", uri)
 		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "http://"+address+uri, nil)
 		if err != nil {
 			return 0, nil, err
@@ -238,17 +238,17 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			timeline.record("HTTP GET %s failed: %v", uri, err)
+			timeline.recordf("HTTP GET %s failed: %v", uri, err)
 			return 0, nil, err
 		}
 		body, readErr := io.ReadAll(resp.Body)
 		closeErr := resp.Body.Close()
 		if readErr != nil || closeErr != nil {
 			err = errors.Join(readErr, closeErr)
-			timeline.record("HTTP GET %s response read/close failed: %v", uri, err)
+			timeline.recordf("HTTP GET %s response read/close failed: %v", uri, err)
 			return resp.StatusCode, body, err
 		}
-		timeline.record("HTTP GET %s completed with status %d", uri, resp.StatusCode)
+		timeline.recordf("HTTP GET %s completed with status %d", uri, resp.StatusCode)
 		return resp.StatusCode, body, nil
 	}
 	request := func(uri, bearer string) (int, []byte, error) {
@@ -271,13 +271,13 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 			if status != http.StatusOK || string(body) != "{\"status\":\"ok\"}\n" {
 				t.Fatalf("health = %d %q", status, body)
 			}
-			timeline.record("health endpoint confirmed HTTP readiness")
+			timeline.recordf("health endpoint confirmed HTTP readiness")
 			break
 		}
 		if ctx.Err() != nil {
 			t.Fatalf("timed out waiting for health readiness: error=%v", requestErr)
 		}
-		timeline.record("health readiness connection not ready yet: %v", requestErr)
+		timeline.recordf("health readiness connection not ready yet: %v", requestErr)
 		select {
 		case <-ctx.Done():
 		case <-time.After(25 * time.Millisecond):
@@ -303,7 +303,7 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 	if _, err := stdin.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	timeline.record("sent stdin interrupt byte")
+	timeline.recordf("sent stdin interrupt byte")
 	if err := stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("serve exit: %v; stderr=%q", err, stderrRecorder.RedactedString())
 		}
-		timeline.record("serve exited cleanly after interrupt; stdout/stderr drained")
+		timeline.recordf("serve exited cleanly after interrupt; stdout/stderr drained")
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for clean serve exit")
 	}
@@ -323,5 +323,5 @@ func TestExecuteServeAPIRealProcess(t *testing.T) {
 	if strings.Contains(capturedStderr, token) || strings.Contains(capturedStderr, token[strings.IndexByte(token, '.')+1:]) {
 		t.Fatal("token plaintext or secret appeared on stderr")
 	}
-	timeline.record("completed health, auth, shutdown, stream drain, and secret checks")
+	timeline.recordf("completed health, auth, shutdown, stream drain, and secret checks")
 }
