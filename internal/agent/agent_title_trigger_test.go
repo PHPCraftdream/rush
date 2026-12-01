@@ -33,6 +33,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 
 	"charm.land/catwalk/pkg/catwalk"
@@ -373,19 +375,19 @@ func TestTurnTitleJoinerWaitPaths(t *testing.T) {
 	t.Run("timeout with held-open done", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			disarmed := make(chan struct{})
-			turnTitleJoinAfterDisarmSeam = func() { close(disarmed) }
+			titlegen.SetJoinAfterDisarmHook(func() { close(disarmed) })
 			done := make(chan struct{})
 			returned := make(chan struct{})
 			var closeDone sync.Once
 			t.Cleanup(func() {
 				closeDone.Do(func() { close(done) })
 				<-returned
-				turnTitleJoinAfterDisarmSeam = nil
+				titlegen.SetJoinAfterDisarmHook(nil)
 			})
 
-			joiner := newTurnTitleJoiner(watchdog.StreamWatchdog{Disarm: func() {}}, done, grace, "timeout")
+			joiner := titlegen.NewJoiner(watchdog.StreamWatchdog{Disarm: func() {}}, done, grace, "timeout")
 			go func() {
-				joiner.join()
+				joiner.Join()
 				close(returned)
 			}()
 
@@ -415,19 +417,19 @@ func TestTurnTitleJoinerWaitPaths(t *testing.T) {
 	t.Run("done closes after disarm", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			disarmed := make(chan struct{})
-			turnTitleJoinAfterDisarmSeam = func() { close(disarmed) }
+			titlegen.SetJoinAfterDisarmHook(func() { close(disarmed) })
 			done := make(chan struct{})
 			returned := make(chan struct{})
 			var closeDone sync.Once
 			t.Cleanup(func() {
 				closeDone.Do(func() { close(done) })
 				<-returned
-				turnTitleJoinAfterDisarmSeam = nil
+				titlegen.SetJoinAfterDisarmHook(nil)
 			})
 
-			joiner := newTurnTitleJoiner(watchdog.StreamWatchdog{Disarm: func() {}}, done, time.Minute, "done")
+			joiner := titlegen.NewJoiner(watchdog.StreamWatchdog{Disarm: func() {}}, done, time.Minute, "done")
 			go func() {
-				joiner.join()
+				joiner.Join()
 				close(returned)
 			}()
 			synctest.Wait()
