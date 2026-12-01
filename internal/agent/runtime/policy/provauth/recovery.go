@@ -93,3 +93,96 @@ func RecoverySummarySystemMessages(aiMsgs []fantasy.Message, prompt string) []fa
 	messages = append(messages, fantasy.NewUserMessage(prompt))
 	return messages
 }
+
+// Codex-context-rejection detection moved from the agent root
+// (lane agentretry): the marker walk, comparability probe, attachment
+// cloning and history-boundary scan are pure and carry no session state.
+
+type codexContextRejection interface {
+	CodexContextRejectedBeforeOutput() bool
+}
+
+// CodexContextRejectedBeforeOutput reports whether err carries a
+// CodexContextRejectedBeforeOutput marker without any NoReplay marker,
+// walking (and de-duplicating) the whole wrapped-error graph.
+func CodexContextRejectedBeforeOutput(err error) bool {
+	if err == nil {
+		return false
+	}
+	var markerFound, noReplay bool
+	pending := []error{err}
+	seen := make(map[error]struct{})
+	for visited := 0; len(pending) > 0; visited++ {
+		if visited >= 128 {
+			return false
+		}
+		current := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if current == nil {
+			continue
+		}
+		if comparableError(current) {
+			if _, ok := seen[current]; ok {
+				return false
+			}
+			seen[current] = struct{}{}
+		}
+		if marker, ok := current.(codexContextRejection); ok && marker.CodexContextRejectedBeforeOutput() {
+			markerFound = true
+		}
+		if marker, ok := current.(interface{ NoReplay() bool }); ok && marker.NoReplay() {
+			noReplay = true
+		}
+		if _, ok := current.(interface{ NoReplay() }); ok {
+			noReplay = true
+		}
+		if multi, ok := current.(interface{ Unwrap() []error }); ok {
+			children := multi.Unwrap()
+			if len(pending)+len(children) > 128-visited-1 {
+				return false
+			}
+			pending = append(pending, children...)
+		}
+		if wrapped, ok := current.(interface{ Unwrap() error }); ok {
+			if len(pending) >= 128-visited-1 {
+				return false
+			}
+			pending = append(pending, wrapped.Unwrap())
+		}
+	}
+	return markerFound && !noReplay
+}
+
+func comparableError(err error) (comparable bool) {
+	defer func() {
+		if recover() != nil {
+			comparable = false
+		}
+	}()
+	_ = map[error]struct{}{err: {}}
+	return true
+}
+
+// CloneRecoveryAttachments deep-copies attachment content bytes.
+func CloneRecoveryAttachments(attachments []message.Attachment) []message.Attachment {
+	if attachments == nil {
+		return nil
+	}
+	cloned := make([]message.Attachment, len(attachments))
+	for i, attachment := range attachments {
+		cloned[i] = attachment
+		cloned[i].Content = append([]byte(nil), attachment.Content...)
+	}
+	return cloned
+}
+
+// RetainHistoryBoundary finds the original user message row that anchors a
+// recovery/compaction retention window.
+func RetainHistoryBoundary(msgs []message.Message, userID string) (int, bool) {
+	for i := range msgs {
+		if msgs[i].ID == userID {
+			return i, true
+		}
+	}
+	return 0, false
+}

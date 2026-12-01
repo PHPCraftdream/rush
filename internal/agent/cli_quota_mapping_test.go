@@ -16,7 +16,24 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/stretchr/testify/require"
-)
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
+	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/stretchr/testify/require"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls")
 
 // Revert-check: removing mapCLIExitError in cliprovider.Stream must fail hard-wall checks; all wording here is synthetic, not captured CLI output.
 func TestSyntheticCLIQuotaPolicy(t *testing.T) {
@@ -53,7 +70,7 @@ func TestSyntheticCLIQuotaPolicy(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, classTerminal, classifyProviderError(err))
 			require.Equal(t, tc.hard, clibridge.IsHardQuotaLimit(err))
-			require.False(t, isRateLimitError(err), "generic rate text remains generic terminal, not retryable")
+			require.False(t, retrycls.IsRateLimitError(err), "generic rate text remains generic terminal, not retryable")
 			var exit *exec.ExitError
 			require.True(t, errors.As(err, &exit))
 			if tc.name == "usage reset" {

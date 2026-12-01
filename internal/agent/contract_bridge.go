@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/wakectl"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -495,3 +496,10 @@ func (h coordinatorWakeHost) BuildErrorPorts() wakectl.BuildErrorPorts {
 func (h coordinatorWakeHost) WakeWorker() *wakectl.Scheduler {
 	return h.coordinator.wakeWorker()
 }
+
+// IsContinuationPrompt is the exported continuation-prompt recognizer
+// (implementation: runtime/policy/retrycls.IsContinuationPrompt, lane
+// agentretry); kept as the package's public API for internal/app.
+func IsContinuationPrompt(text string) bool { return retrycls.IsContinuationPrompt(text) }
+
+func turnMadeProgress(msg message.Message) bool { return retrycls.TurnMadeProgress(msg) }
