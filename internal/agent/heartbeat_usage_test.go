@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
@@ -194,9 +196,9 @@ func TestHbUsage_TitleRecorded(t *testing.T) {
 	sess, err := env.sessions.Create(t.Context(), "New Session")
 	require.NoError(t, err)
 
-	agent.generateTitle(t.Context(), sess.ID, "a prompt worth titling", turnConfig{
-		smartModel: smart,
-		fastModel:  fast,
+	agent.titleGen.Generate(t.Context(), sess.ID, "a prompt worth titling", titlegen.Config{
+		SmartModel: smart,
+		FastModel:  fast,
 	})
 
 	entry, found := hbReadUsage(t, sess.ID)
@@ -313,9 +315,9 @@ func TestHbUsage_ZeroUsageAddsNothing(t *testing.T) {
 	sess, err := env.sessions.Create(t.Context(), "New Session")
 	require.NoError(t, err)
 
-	agent.generateTitle(t.Context(), sess.ID, "a prompt worth titling", turnConfig{
-		smartModel: smart,
-		fastModel:  fast,
+	agent.titleGen.Generate(t.Context(), sess.ID, "a prompt worth titling", titlegen.Config{
+		SmartModel: smart,
+		FastModel:  fast,
 	})
 	require.GreaterOrEqual(t, fast.Model.(*hbCtxModel).calls(), 1, "precondition: the title call answered")
 
