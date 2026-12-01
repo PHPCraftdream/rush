@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/stretchr/testify/assert"
@@ -109,12 +111,12 @@ func TestGenerateTitle_AbandonedFallbackDoesNotClobberLaterTitle(t *testing.T) {
 	smartLM, err := smartProvider.LanguageModel(context.Background(), "probe")
 	require.NoError(t, err)
 
-	cfg := turnConfig{
-		fastModel: Model{
+	cfg := titlegen.Config{
+		FastModel: Model{
 			Model:      fastLM,
 			CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 1000},
 		},
-		smartModel: Model{
+		SmartModel: Model{
 			Model:      smartLM,
 			CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 1000},
 		},
@@ -133,7 +135,7 @@ func TestGenerateTitle_AbandonedFallbackDoesNotClobberLaterTitle(t *testing.T) {
 		// abandoned title goroutine keeps running on in production (its
 		// own titleCancel already fired, but generateTitle's deferred
 		// fallback runs on context.WithoutCancel regardless).
-		a.generateTitle(context.Background(), sess.ID, "first message", cfg)
+		a.titleGen.Generate(context.Background(), sess.ID, "first message", cfg)
 	}()
 
 	select {
@@ -195,12 +197,12 @@ func TestGenerateTitle_FallbackStillFiresWhenSlotIsEmpty(t *testing.T) {
 	smartLM, err := smartProvider.LanguageModel(context.Background(), "probe")
 	require.NoError(t, err)
 
-	cfg := turnConfig{
-		fastModel: Model{
+	cfg := titlegen.Config{
+		FastModel: Model{
 			Model:      fastLM,
 			CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 1000},
 		},
-		smartModel: Model{
+		SmartModel: Model{
 			Model:      smartLM,
 			CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 1000},
 		},
@@ -212,7 +214,7 @@ func TestGenerateTitle_FallbackStillFiresWhenSlotIsEmpty(t *testing.T) {
 	}).(*sessionAgent)
 	require.True(t, ok)
 
-	a.generateTitle(context.Background(), sess.ID, "first message", cfg)
+	a.titleGen.Generate(context.Background(), sess.ID, "first message", cfg)
 
 	updated, err := env.sessions.Get(context.Background(), sess.ID)
 	require.NoError(t, err)
