@@ -26,7 +26,7 @@ func drainAndSpliceInjects(mb *mailboxpkg.Mailbox, genID uint64, historyIDs map[
 	const sessionID = "inject-test-session"
 	a := &sessionAgent{mailboxes: csync.NewMap[string, *mailboxpkg.Mailbox]()}
 	a.mailboxes.Set(sessionID, mb)
-	return a.drainDueInjects(sessionID, genID, historyIDs)
+	return a.turnBudget.drainDueInjects(a, sessionID, genID, historyIDs)
 }
 
 // TestInject_NoDuplicate_WhenAlreadyInHistory is the regression test for the
