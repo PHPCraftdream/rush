@@ -1,10 +1,13 @@
 package agent
 
 import (
+	"context"
+	"sync"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -273,4 +276,18 @@ func (a *sessionAgent) effectiveIdleTimeoutForCall(call *CallOptions) time.Durat
 		return a.streamIdleTimeout
 	}
 	return streamIdleTimeoutDefault
+}
+
+// newTurnCheckpointWriter builds the turn's checkpoint writer, adapting the
+// sessionAgent-owned collaborators (interval config, runWg accounting,
+// message persistence) into the turnstep component's host fields (task
+// #114; state and ticker goroutine live in turnstep.TurnCheckpointWriter).
+func newTurnCheckpointWriter(a *sessionAgent, sessionID string, genCtx context.Context, sessionLock *sync.Mutex, assistant **message.Message, stall *drainctl.StallClock) *turnCheckpointWriter {
+	return &turnCheckpointWriter{
+		SessionID: sessionID, GenCtx: genCtx, SessionLock: sessionLock,
+		Assistant: assistant, Stall: stall, Interval: a.checkpointInterval,
+		RunWgAdd:      func() { a.runWg.Add(1) },
+		RunWgDone:     a.runWg.Done,
+		UpdateMessage: a.messages.Update,
+	}
 }

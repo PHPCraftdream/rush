@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,24 +54,10 @@ var runTurnToolsSnapshotSeam func()
 // case. When hasNext is false, result/err are Run's final return values.
 //
 // The callback set fantasy invokes during the Stream call below lives on
-// turnStream (agent_turn_stream.go/agent_turn_step.go/agent_turn_failure.go)
-// — this function builds it, calls Stream, and dispatches on the result;
+// turnStream (agent_turn_stream.go/agent_turn_step.go; failure handling in
+// turnstep) — this function builds it, calls Stream, and dispatches on the result;
 // the preamble above and the tail below are deliberately NOT moved there,
 // since neither is fantasy callback state.
-
-// newTurnCheckpointWriter builds the turn's checkpoint writer, adapting the
-// sessionAgent-owned collaborators (interval config, runWg accounting,
-// message persistence) into the turnstep component's host fields (task
-// #114; state and ticker goroutine live in turnstep.TurnCheckpointWriter).
-func newTurnCheckpointWriter(a *sessionAgent, sessionID string, genCtx context.Context, sessionLock *sync.Mutex, assistant **message.Message, stall *drainctl.StallClock) *turnCheckpointWriter {
-	return &turnCheckpointWriter{
-		SessionID: sessionID, GenCtx: genCtx, SessionLock: sessionLock,
-		Assistant: assistant, Stall: stall, Interval: a.checkpointInterval,
-		RunWgAdd:      func() { a.runWg.Add(1) },
-		RunWgDone:     a.runWg.Done,
-		UpdateMessage: a.messages.Update,
-	}
-}
 
 func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *sessionlock.SessionLock, epoch uint64, runCancel context.CancelFunc, att *drainAttempt) (res *fantasy.AgentResult, next SessionAgentCall, hasNext bool, resErr error) {
 	restoredCtx, authorityErr := a.restoreFinalizationCallContext(ctx, &call)
