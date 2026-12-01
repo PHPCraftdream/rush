@@ -727,6 +727,8 @@ func (h FinalizationDriverHooks) Validate() error {
 	return fmt.Errorf("%w: unset hooks: %s", ErrFinalizationHooksIncomplete, strings.Join(unset, ", "))
 }
 
+// ErrFinalizationComposeUnavailable refuses to rebuild the answer when there
+// is nothing recomposable to rebuild; it is fail-closed, never a silent pass.
 var ErrFinalizationComposeUnavailable = errors.New("finalization compose unavailable")
 
 // FinalizationComposeInput carries what a recomposition needs: the turn, its
