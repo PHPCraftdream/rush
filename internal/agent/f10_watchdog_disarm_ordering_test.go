@@ -10,6 +10,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -122,10 +124,10 @@ func TestRunTurn_DisarmsWatchdogOnErrorReturn_NotJustSuccessPath(t *testing.T) {
 		require.NoError(t, err)
 
 		joinEntered := make(chan struct{})
-		turnTitleJoinAfterDisarmSeam = func() {
+		titlegen.SetJoinAfterDisarmHook(func() {
 			close(joinEntered)
-		}
-		t.Cleanup(func() { turnTitleJoinAfterDisarmSeam = nil })
+		})
+		t.Cleanup(func() { titlegen.SetJoinAfterDisarmHook(nil) })
 
 		var runErr error
 		runDone := make(chan struct{})
