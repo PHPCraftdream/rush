@@ -42,7 +42,7 @@ func TestMuxSplitServesPublicAndProtected(t *testing.T) {
 	public, protected := MuxSplit([]api.APIRoute{mk("pub", "none"), mk("prot", "read")})
 	code := func(h http.Handler, path string, ctx context.Context) int {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx))
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
 		return rec.Code
 	}
 	// The public mux serves the public (scope none) route without a principal.
@@ -80,12 +80,12 @@ func TestHealthLimitedRateLimitsIndependently(t *testing.T) {
 	public := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	h := HealthLimited(public, limit, func() time.Time { return now })
 	first := httptest.NewRecorder()
-	h.ServeHTTP(first, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	h.ServeHTTP(first, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil))
 	if first.Code != http.StatusOK {
 		t.Fatalf("first = %d, want 200", first.Code)
 	}
 	second := httptest.NewRecorder()
-	h.ServeHTTP(second, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	h.ServeHTTP(second, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil))
 	if second.Code != http.StatusTooManyRequests || second.Header().Get("Retry-After") == "" ||
 		!bytes.Contains(second.Body.Bytes(), []byte("Too Many Requests")) {
 		t.Fatalf("second = %d retry-after=%q body=%s", second.Code, second.Header().Get("Retry-After"), second.Body.String())
@@ -102,7 +102,7 @@ func TestRewriteRequestIDIsStampedOnRequestAndResponse(t *testing.T) {
 	})
 	h := RewriteRequestID(downstream)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/health", nil))
 	if seenReq == "" || rec.Header().Get("X-Request-Id") == "" {
 		t.Fatalf("request id empty: request=%q response=%q", seenReq, rec.Header().Get("X-Request-Id"))
 	}
@@ -140,7 +140,7 @@ func TestChainAuthenticatesStubToken(t *testing.T) {
 	var got apiauth.Principal
 	h := auth(protected(&got))
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/x", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/x", nil)
 	req.Header.Set("Authorization", "Bearer "+raw)
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || got.TokenID != "tokID01" {
@@ -172,7 +172,7 @@ func TestFingerprintAuthStampsTLSPrincipalFromContext(t *testing.T) {
 		})
 	}
 	h := FingerprintAuth(downstream(&got))
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/x", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/x", nil)
 	preexisting := apiauth.Principal{TokenID: "tokID01", Scopes: []string{"read"}}
 	req = req.WithContext(apiauth.WithPrincipal(context.Background(), preexisting))
 	req.TLS = &tls.ConnectionState{
@@ -193,7 +193,7 @@ func TestFingerprintAuthStampsTLSPrincipalFromContext(t *testing.T) {
 	}
 	// Pass-through branch: without TLS the same wrapper must leave the
 	// fingerprint empty — proving the guard is NOT unconditional.
-	reqNoTLS := httptest.NewRequest(http.MethodGet, "/api/v1/x", nil).
+	reqNoTLS := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/x", nil).
 		WithContext(apiauth.WithPrincipal(context.Background(), preexisting))
 	var gotNoTLS apiauth.Principal
 	hNoTLS := FingerprintAuth(downstream(&gotNoTLS))
@@ -241,7 +241,7 @@ func TestGateSubprotocolGuardRejectsBearerWithoutRushV1(t *testing.T) {
 	// Well-formed upgrade request (valid Sec-WebSocket-Key/Version so the
 	// gate's handshake pre-checks pass and ONLY the origin decision lands).
 	req := func(sub ...string) *http.Request {
-		r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ws", nil)
 		r.Header.Set("Sec-WebSocket-Protocol", strings.Join(sub, ", "))
 		r.Header.Set("Upgrade", "websocket")
 		r.Header.Set("Connection", "Upgrade")
