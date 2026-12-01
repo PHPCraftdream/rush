@@ -187,7 +187,7 @@ func (c *coordinator) awaitTasksForBatchWorker(ctx context.Context, sessionID, m
 			return bind.live.BatchCapturedLevel(ctx, captured)
 		},
 		NotifyModeOf: func(ref session.BatchLiveRef) string { return notifyByRef[ref] },
-		Hints:        func() (<-chan struct{}, func()) { return c.driverHints.subscribe(sessionID) },
+		Hints:        func() (<-chan struct{}, func()) { return c.driverHints.Subscribe(sessionID) },
 		// Zero overrides fall back to the lower defaults; see the override
 		// var block above.
 		PollInterval:   awaitTasksWorkerBatchPollIntervalOverride,
@@ -472,7 +472,7 @@ type ExternalInterruptSource interface {
 }
 
 func (c *coordinator) PollExternalInterrupt(ctx context.Context, sessionID string, beforeDelivery func() error) (string, error) {
-	if !c.driverHints.isExternalDriver(sessionID) || c.IsSessionBusy(sessionID) {
+	if !c.driverHints.IsExternalDriver(sessionID) || c.IsSessionBusy(sessionID) {
 		return "", nil
 	}
 	tickCtx, cancel := context.WithTimeout(ctx, interruptTickOperationTimeout)
@@ -482,7 +482,7 @@ func (c *coordinator) PollExternalInterrupt(ctx context.Context, sessionID strin
 	fired, err := c.handleInterruptTickObserved(tickCtx, sessionID, func(id string) { messageID = id }, beforeDelivery)
 	if fired {
 		c.clearSleepAll(sessionID)
-		c.driverHints.bumpHint(sessionID)
+		c.driverHints.BumpHint(sessionID)
 	}
 	return messageID, err
 }

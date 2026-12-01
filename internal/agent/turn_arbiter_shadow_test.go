@@ -171,7 +171,7 @@ func TestShadow_PacedGate(t *testing.T) {
 	ctx := context.Background()
 	f := newShadowFixture(t, "shadow-paced")
 	f.seedDebt(ctx, "shadow-paced-1", true)
-	f.coord.arb.pace(f.sessID, f.coord.driverHints.hintSeqOf(f.sessID), time.Minute, true, drainctl.PacePaidUnreacted)
+	f.coord.arb.pace(f.sessID, f.coord.driverHints.HintSeqOf(f.sessID), time.Minute, true, drainctl.PacePaidUnreacted)
 	rep := checkShadow(ctx, t, f, f.sessID, siteTick, "paced gate", true)
 	require.Equal(t, VDefer, rep.arbiter.Kind)
 	require.Contains(t, shadowArbiterWord(rep.arbiter), "paced")
@@ -186,9 +186,9 @@ func TestShadow_PaidDormantGate(t *testing.T) {
 	f := newShadowFixture(t, "shadow-paid-dormant")
 	f.seedDebt(ctx, "shadow-paid-dormant-1", true)
 	for range turnDormantStreak {
-		f.coord.arb.pace(f.sessID, f.coord.driverHints.hintSeqOf(f.sessID), time.Minute, false, drainctl.PacePaidUnreacted)
+		f.coord.arb.pace(f.sessID, f.coord.driverHints.HintSeqOf(f.sessID), time.Minute, false, drainctl.PacePaidUnreacted)
 	}
-	f.coord.driverHints.bumpHint(f.sessID)
+	f.coord.driverHints.BumpHint(f.sessID)
 	rep := checkShadow(ctx, t, f, f.sessID, siteFact, "paid-dormant gate", true)
 	require.Equal(t, "deferred(stuck): repeated unreacted attempts", rep.code)
 	require.Equal(t, rep.code, shadowArbiterWord(rep.arbiter))
@@ -202,14 +202,14 @@ func TestShadow_FreeDormantGateHintOpens(t *testing.T) {
 	f := newShadowFixture(t, "shadow-free-dormant")
 	f.seedDebt(ctx, "shadow-free-dormant-1", true)
 	for range turnDormantStreak {
-		f.coord.arb.pace(f.sessID, f.coord.driverHints.hintSeqOf(f.sessID), time.Minute, true, drainctl.PaceFreeNoTurn)
+		f.coord.arb.pace(f.sessID, f.coord.driverHints.HintSeqOf(f.sessID), time.Minute, true, drainctl.PaceFreeNoTurn)
 	}
 	// Without a newer fact: stuck on both sides.
 	rep := checkShadow(ctx, t, f, f.sessID, siteTick, "free-dormant, no hint", true)
 	require.Equal(t, "deferred(stuck): repeated unreacted attempts", rep.code)
 	require.Equal(t, rep.code, shadowArbiterWord(rep.arbiter))
 	// With one: open on both sides.
-	f.coord.driverHints.bumpHint(f.sessID)
+	f.coord.driverHints.BumpHint(f.sessID)
 	rep = checkShadow(ctx, t, f, f.sessID, siteTick, "free-dormant, newer hint", true)
 	require.Equal(t, "run", rep.code)
 	require.Equal(t, rep.code, shadowArbiterWord(rep.arbiter))
