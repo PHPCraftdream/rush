@@ -1,4 +1,4 @@
-package server
+package servertest
 
 import (
 	"encoding/json"
@@ -6,6 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -15,9 +18,9 @@ func TestAPIReadGetSessionExactJSON(t *testing.T) {
 		ID: "session-fixed", Title: "A fixed session", CreatedAt: 1_700_000_000,
 		UpdatedAt: 1_700_000_123, MessageCount: 7,
 	}}}
-	handler := NewAPIHandler(APIRoutesWithDeps(fixture))
+	handler := api.NewAPIHandler(api.APIRoutesWithDeps(fixture))
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/sessions/session-fixed", nil)
-	request = request.WithContext(WithPrincipal(request.Context(), Principal{Scopes: []string{"read"}}))
+	request = request.WithContext(apiauth.WithPrincipal(request.Context(), apiauth.Principal{Scopes: []string{"read"}}))
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 
@@ -37,7 +40,7 @@ func TestAPIReadProblemShape(t *testing.T) {
 	fixture := apiReadFixture{
 		sessions: []session.Session{{ID: "owned-session", UpdatedAt: 1}},
 	}
-	handler := NewAPIHandler(APIRoutesWithDeps(fixture))
+	handler := api.NewAPIHandler(api.APIRoutesWithDeps(fixture))
 	const requestID = "read-problem-test-01"
 	cases := []struct {
 		name       string
@@ -58,7 +61,7 @@ func TestAPIReadProblemShape(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
 			request.Header.Set("X-Request-Id", requestID)
-			request = request.WithContext(WithPrincipal(request.Context(), Principal{Scopes: []string{"read"}}))
+			request = request.WithContext(apiauth.WithPrincipal(request.Context(), apiauth.Principal{Scopes: []string{"read"}}))
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 			if response.Code != tc.status {
@@ -70,7 +73,7 @@ func TestAPIReadProblemShape(t *testing.T) {
 			if got := response.Header().Get("X-Request-Id"); got != requestID {
 				t.Errorf("X-Request-Id=%q want=%q", got, requestID)
 			}
-			var problem APIProblem
+			var problem apiauth.APIProblem
 			if err := json.Unmarshal(response.Body.Bytes(), &problem); err != nil {
 				t.Fatalf("decode problem: %v", err)
 			}
@@ -86,7 +89,7 @@ func TestAPIReadProblemShape(t *testing.T) {
 
 func TestAPIReadEmptyAndOrdering(t *testing.T) {
 	t.Run("empty sessions", func(t *testing.T) {
-		handler := NewAPIHandler(APIRoutesWithDeps(apiReadFixture{}))
+		handler := api.NewAPIHandler(api.APIRoutesWithDeps(apiReadFixture{}))
 		response := apiReadRequest(t, handler, "/api/v1/sessions", []string{"read"})
 		const want = "{\"items\":[],\"next_after\":null}\n"
 		if response.Code != http.StatusOK || response.Body.String() != want {
@@ -95,7 +98,7 @@ func TestAPIReadEmptyAndOrdering(t *testing.T) {
 	})
 	t.Run("empty messages", func(t *testing.T) {
 		fixture := apiReadFixture{sessions: []session.Session{{ID: "empty-session"}}}
-		handler := NewAPIHandler(APIRoutesWithDeps(fixture))
+		handler := api.NewAPIHandler(api.APIRoutesWithDeps(fixture))
 		response := apiReadRequest(t, handler, "/api/v1/sessions/empty-session/messages", []string{"read"})
 		const want = "{\"items\":[],\"next_after\":null}\n"
 		if response.Code != http.StatusOK || response.Body.String() != want {
@@ -109,7 +112,7 @@ func TestAPIReadEmptyAndOrdering(t *testing.T) {
 			{ID: "equal-a", Title: "equal a", CreatedAt: 9, UpdatedAt: 20},
 			{ID: "newest", Title: "newest", CreatedAt: 2, UpdatedAt: 30},
 		}}
-		handler := NewAPIHandler(APIRoutesWithDeps(fixture))
+		handler := api.NewAPIHandler(api.APIRoutesWithDeps(fixture))
 		response := apiReadRequest(t, handler, "/api/v1/sessions", []string{"read"})
 		const want = "{\"items\":[{\"id\":\"newest\",\"title\":\"newest\",\"created_at\":\"1970-01-01T00:00:02Z\",\"updated_at\":\"1970-01-01T00:00:30Z\",\"message_count\":0},{\"id\":\"equal-a\",\"title\":\"equal a\",\"created_at\":\"1970-01-01T00:00:09Z\",\"updated_at\":\"1970-01-01T00:00:20Z\",\"message_count\":0},{\"id\":\"equal-z\",\"title\":\"equal z\",\"created_at\":\"1970-01-01T00:00:10Z\",\"updated_at\":\"1970-01-01T00:00:20Z\",\"message_count\":0},{\"id\":\"older\",\"title\":\"older\",\"created_at\":\"1970-01-01T00:00:01Z\",\"updated_at\":\"1970-01-01T00:00:10Z\",\"message_count\":0}],\"next_after\":null}\n"
 		if response.Code != http.StatusOK || response.Body.String() != want {
