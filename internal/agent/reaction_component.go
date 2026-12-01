@@ -372,7 +372,7 @@ func (w *drainComponent) ClaimExternalDriver(ctx context.Context, sessionID stri
 				"session_id", sessionID, "err", err)
 		}
 	}
-	w.host.driverHints().claimExternalDriver(sessionID)
+	w.host.driverHints().ClaimExternalDriver(sessionID)
 	// The same 60s pass the web process runs (recheck set, parked children,
 	// maintenance): the CLI root itself is a hint-only no-op for it, but its
 	// delegated children's retries and refusals ride it. Stopped by CancelAll.
@@ -409,7 +409,7 @@ func (w *drainComponent) ReleaseExternalDriver(ctx context.Context, sessionID st
 	if !w.host.persistentMode() {
 		return // C4: the in-memory marker of a one-shot CLI process dies with it
 	}
-	w.host.driverHints().releaseExternalDriver(sessionID)
+	w.host.driverHints().ReleaseExternalDriver(sessionID)
 }
 
 // ReactionDebtExists reads doc sec.3.4's pending-inclusive debt predicate for
@@ -427,14 +427,14 @@ const reactionDebtSourceHintFallback = 5 * time.Second
 
 // WaitForHint implements ReactionDebtSource.
 func (w *drainComponent) WaitForHint(ctx context.Context, sessionID string, until time.Time) {
-	since := w.host.driverHints().hintSeqOf(sessionID)
+	since := w.host.driverHints().HintSeqOf(sessionID)
 	wait := reactionDebtSourceHintFallback
 	if !until.IsZero() {
 		wait = min(wait, max(time.Until(until), 0))
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	w.host.driverHints().waitForHint(waitCtx, sessionID, since)
+	w.host.driverHints().WaitForHint(waitCtx, sessionID, since)
 }
 
 // RunMaintenanceSweep implements ReactionDebtSource: the dead-host sweep and
@@ -558,10 +558,10 @@ func batchCutoverReactionStore(c agentcall.CoordinatorBatchReactionStore) *sessi
 		return nil
 	}
 	nbf, ok := v.(nodeBatchCutoverFacts)
-	if !ok || nbf.store == nil {
+	if !ok || nbf.Store() == nil {
 		return nil
 	}
-	return nbf.store
+	return nbf.Store()
 }
 
 // The in-turn progress guard (§2 of docs/plans/2026-10-01-in-turn-progress-guard.md).

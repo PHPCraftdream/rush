@@ -3,6 +3,7 @@ package agent
 import (
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +54,7 @@ func TestBatchProfileConstructor(t *testing.T) {
 		broken := map[string]int{batchGroupIO: 0, batchGroupCLIDriver: 1, batchGroupAgentDriver: 1, batchGroupDefault: 0}
 		err := validateBatchRanks(broken)
 		require.ErrorIs(t, err, errBatchRankConflict)
-		require.NoError(t, validateBatchRanks(batchGroupRanks))
+		require.NoError(t, validateBatchRanks(batchinst.BatchGroupRanksSnapshot()))
 	})
 
 	t.Run("default profile accepted", func(t *testing.T) {
