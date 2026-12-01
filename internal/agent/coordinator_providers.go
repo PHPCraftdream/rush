@@ -3,6 +3,7 @@ package agent
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 	"charm.land/fantasy/providers/openaicompat"
 	"charm.land/fantasy/providers/openrouter"
 	"charm.land/fantasy/providers/vercel"
+	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
@@ -38,6 +40,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/event"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
 // Provider client construction, per-provider options, credential refresh,
@@ -594,4 +597,178 @@ func (c *coordinator) responsesWSFallbackOpenaiProvider(baseURL, apiKey string, 
 
 func (c *coordinator) buildPublicResponsesProvider(pc config.ProviderConfig, baseURL, apiKey string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
 	return responsesws.NewCodexWebSocketPolicyManager(coordinatorCodexWebSocketPolicyHost{coordinator: c}).BuildPublicResponsesProvider(pc, baseURL, apiKey, headers, client)
+}
+
+// The per-session system prompt, reconciled with the mode of the call that is
+// about to run it (A24, docs/plans/2026-10-01-in-turn-progress-guard.md §4).
+//
+// A session's system prompt is persisted once and then reused by every later
+// turn, while a call's tool set is rebuilt from the live config every turn. In
+// the wguard turn (774 steps) the prompt had been saved before the operator
+// configured a worker, so it had no rule 7 "Orchestrator mode" — and the turn
+// that inherited it had no edit tool to obey, only a saved instruction to use
+// one. The two generations disagreed for a whole turn and the model crawled
+// files instead of delegating.
+//
+// A stored prompt records its own mode by carrying (or not carrying) the rule
+// 7 marker, and a call states its own mode through resolvedOverrides
+// .orchestrator — the same bool that went into prompt.Build for the tool set
+// it pinned. One mismatch costs one rebuild-and-re-save per mode change, and
+// after that the per-session prompt is a working cache again. The priority
+// order of resolveTurnConfig is untouched: this decides what BECOMES the
+// per-session prompt, not what wins over a pinned one.
+
+func (c *coordinator) sessionPromptForCall(ctx context.Context, sessionID string, pinned *resolvedOverrides) string {
+	return newSessionStateComponent(c).sessionPromptForCall(ctx, sessionID, pinned)
+}
+
+// sessionPromptForCall returns the system prompt this call's turn must run on:
+// the session's stored prompt when it was built in the same mode as the call's
+// tool set, and the call's own pinned.systemPrompt persisted over it when the
+// two disagree (one cache miss per mode change). A session that has no stored
+// prompt yet, or a pinned snapshot that could not build one, falls back to
+// resolveSessionSystemPrompt — the resolve-and-persist path, unchanged.
+func (s *sessionStateComponent) sessionPromptForCall(ctx context.Context, sessionID string, pinned *resolvedOverrides) string {
+	if pinned != nil {
+		sess, err := s.sessions().Get(ctx, sessionID)
+		if err != nil {
+			return ""
+		}
+		if sess.SystemPrompt != "" {
+			storedMode := strings.Contains(sess.SystemPrompt, prompt.OrchestratorRuleMarker)
+			if storedMode == pinned.orchestrator {
+				return sess.SystemPrompt
+			}
+			if pinned.systemPrompt != "" {
+				if err := s.sessions().UpdateSystemPrompt(ctx, sessionID, pinned.systemPrompt); err != nil {
+					// The turn still runs on the prompt that matches its tool
+					// set; a failed save only costs a rebuild next turn.
+					slog.Warn("coordinator: failed to re-save system prompt for a mode change", "sessionID", sessionID, "err", err)
+				}
+				return pinned.systemPrompt
+			}
+		}
+	}
+	return s.host.resolveSessionSystemPrompt(ctx, sessionID)
+}
+
+// Freeing per-session in-memory state (R3B-8). A long-lived web process meets
+// many sessions; the rehomed per-session runtime state (the hint counter and
+// external-driver mirror, batch_rehome_coord_runtime.go) and the
+// coordinator's auto-turn maps used to live as long as the process. The 60s
+// pass (RecheckPass) sweeps what nothing refers to any more. State that means something until a human message (Stop's
+// suspension, the bg-shell cap counters) of a session that still exists is NOT
+// freed: dropping it would re-arm automatic turns.
+
+type sessionStateHost interface {
+	sweepIdleSessions() int
+	sweepDeletedSessionState(ctx context.Context)
+	sweepArbiterEntries()
+	sweepArbiterEntriesAt(now time.Time)
+	resolveSessionSystemPrompt(ctx context.Context, sessionID string) string
+}
+
+type sessionStateComponent struct {
+	host        sessionStateHost
+	sessions    func() session.Service
+	driverHints func() *batchDriverHints
+	arb         func() *arbiter
+}
+
+func newSessionStateComponent(c *coordinator) *sessionStateComponent {
+	return &sessionStateComponent{
+		host:        c,
+		sessions:    func() session.Service { return c.sessions },
+		driverHints: func() *batchDriverHints { return c.driverHints },
+		arb:         func() *arbiter { return &c.arb },
+	}
+}
+
+func (c *coordinator) sweepIdleSessions() int {
+	return newSessionStateComponent(c).sweepIdleSessions()
+}
+
+func (c *coordinator) sweepArbiterEntries() {
+	newSessionStateComponent(c).sweepArbiterEntries()
+}
+
+func (c *coordinator) sweepArbiterEntriesAt(now time.Time) {
+	newSessionStateComponent(c).sweepArbiterEntriesAt(now)
+}
+
+func (c *coordinator) sweepDeletedSessionState(ctx context.Context) {
+	newSessionStateComponent(c).sweepDeletedSessionState(ctx)
+}
+
+func (c *coordinator) sweepSessionState(ctx context.Context) {
+	newSessionStateComponent(c).sweepSessionState(ctx)
+}
+
+// sweepIdleSessions drops the rehomed per-session runtime state that holds
+// nothing: no external-driver mirror entry (batch_rehome_coord_runtime.go).
+// (The launch gate moved to the arbiter state in R-ARB-2; its idle half is
+// swept by sweepArbiterEntries below.) A dropped entry's hint counter starts
+// again at zero -- harmless only while the gate is open: while a dormant gate
+// records HintSeen, dropping the counter makes gateShut read the reset
+// counter as "a newer fact" and reopens the gate with no fact at all. Entries
+// whose gate still holds hint state are kept until it does not. The check is
+// best effort: a pace that records its hint between the gate check and the
+// delete can still lose the counter once (the cost is one extra gate
+// evaluation; the next pace re-records the hint).
+func (s *sessionStateComponent) sweepIdleSessions() int {
+	candidates := s.driverHints().IdleCandidates()
+	dropped := 0
+	for _, id := range candidates {
+		if s.arb().gateHoldsHint(id) {
+			continue
+		}
+		// Re-check under the lock: a driver may have arrived while the
+		// arbiter was asked.
+		if s.driverHints().DropIfIdle(id) {
+			dropped++
+		}
+	}
+	return dropped
+}
+
+// sweepArbiterEntries frees arbiter entries whose every field is idle (no
+// hold, no suspension, no cap counter, no chain, an expired-or-zero gate):
+// such an entry is an open gate, exactly like a zero one. State that means
+// something until a human message (a suspension, a spent cap) is kept.
+func (s *sessionStateComponent) sweepArbiterEntries() {
+	s.host.sweepArbiterEntriesAt(time.Now())
+}
+
+func (s *sessionStateComponent) sweepArbiterEntriesAt(now time.Time) {
+	for _, id := range s.arb().sessionsWithState() {
+		s.arb().dropIfIdle(id, now)
+	}
+}
+
+// sweepDeletedSessionState drops the arbiter state of sessions that no longer
+// exist (deleted): the only moment that state stops meaning anything without
+// a human message.
+func (s *sessionStateComponent) sweepDeletedSessionState(ctx context.Context) {
+	if s.sessions() == nil {
+		return
+	}
+	ids := s.arb().sessionsWithState()
+	if len(ids) == 0 {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for _, id := range ids {
+		if _, err := s.sessions().Get(readCtx, id); !errors.Is(err, sql.ErrNoRows) {
+			continue // alive, or unreadable right now: keep it
+		}
+		s.arb().dropSession(id)
+	}
+}
+
+// sweepSessionState is the RecheckPass hook: all halves, best effort.
+func (s *sessionStateComponent) sweepSessionState(ctx context.Context) {
+	s.host.sweepIdleSessions()
+	s.host.sweepArbiterEntries()
+	s.host.sweepDeletedSessionState(ctx)
 }

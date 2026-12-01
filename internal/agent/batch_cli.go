@@ -642,7 +642,7 @@ func (inv *BatchInvocation) Validate() error {
 		return fmt.Errorf("%w: %q", errBatchBadEscapePolicy, inv.BackgroundEscape)
 	}
 	rankOK := false
-	for _, rank := range batchGroupRanks {
+	for _, rank := range batchinst.BatchGroupRanksSnapshot() {
 		if inv.WaiterRank == rank {
 			rankOK = true
 		}

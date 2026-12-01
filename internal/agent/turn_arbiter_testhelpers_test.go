@@ -107,7 +107,7 @@ func gateOpen(c *coordinator, owner string, now time.Time) (open, dormant bool, 
 	if !g.Paced {
 		return true, false, time.Time{}
 	}
-	hintNow := c.driverHints.hintSeqOf(owner)
+	hintNow := c.driverHints.HintSeqOf(owner)
 	paidDormant := g.PaidStreak >= turnDormantStreak
 	if g.HintOpens && !paidDormant && hintNow != g.HintSeen {
 		return true, false, g.RetryAt

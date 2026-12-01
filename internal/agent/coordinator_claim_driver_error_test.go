@@ -47,7 +47,7 @@ BEGIN SELECT RAISE(ABORT, 'injected: async_hosts insert refused'); END`)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, sessionhosts.ErrDriverMarkerUnavailable)
 	require.ErrorContains(t, err, "async_hosts insert refused")
-	require.False(t, coord.driverHints.isExternalDriver("cli-root"), "a failed claim must not set the in-memory marker")
+	require.False(t, coord.driverHints.IsExternalDriver("cli-root"), "a failed claim must not set the in-memory marker")
 	var n int
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_drivers`).Scan(&n))
 	require.Zero(t, n)
@@ -62,5 +62,5 @@ func TestClaimExternalDriver_NoLockCapableDataDir_DegradesToInMemory(t *testing.
 	require.NoError(t, os.WriteFile(sessionhosts.HostsDir(dataDir), []byte("x"), 0o644))
 
 	require.NoError(t, coord.ClaimExternalDriver(context.Background(), "cli-root"))
-	require.True(t, coord.driverHints.isExternalDriver("cli-root"))
+	require.True(t, coord.driverHints.IsExternalDriver("cli-root"))
 }

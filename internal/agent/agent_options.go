@@ -11,6 +11,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -47,7 +48,8 @@ type SessionAgentOptions struct {
 	// StreamIdleTimeout overrides streamIdleTimeoutDefault when > 0.
 	// Plumbed from Options.StreamIdleTimeoutSeconds in the coordinator.
 	StreamIdleTimeout time.Duration
-	// TitleJoinGrace overrides the package-level titleJoinGrace const
+	// TitleJoinGrace overrides titlegen.JoinGrace (formerly the agent root
+	// package's titleJoinGrace const)
 	// (10s) when > 0. Test-only seam (task #454) — production callers leave
 	// this unset.
 	TitleJoinGrace time.Duration
@@ -112,9 +114,9 @@ type SessionAgentOptions struct {
 	// Continuation owners through it. Nil on bare fixtures — those never
 	// enqueue provider-carrying calls.
 	diskCaps *DiskProviderRegistry
-	// TitleGenerationMaxDuration overrides titleGenerationMaxDurationDefault
+	// TitleGenerationMaxDuration overrides titlegen.MaxDurationDefault
 	// when > 0 — the bound on the background title-generation goroutine. See
-	// titleGenerationMaxDurationDefault's doc for the full rationale. 0 = use
+	// titlegen.MaxDurationDefault's doc for the full rationale. 0 = use
 	// the built-in default; primarily exposed for tests that want a short
 	// bound instead of waiting out the real one.
 	TitleGenerationMaxDuration time.Duration
@@ -230,10 +232,10 @@ func (a *sessionAgent) effectiveSessionPreambleMaxDuration() time.Duration {
 
 // effectiveTitleGenerationMaxDuration resolves the bound on the background
 // title-generation goroutine for THIS agent. See
-// titleGenerationMaxDurationDefault's doc for why this exists. 0 falls back
+// titlegen.MaxDurationDefault's doc for why this exists. 0 falls back
 // to the default.
 func (a *sessionAgent) effectiveTitleGenerationMaxDuration() time.Duration {
-	titleGenerationMaxDuration := titleGenerationMaxDurationDefault
+	titleGenerationMaxDuration := titlegen.MaxDurationDefault
 	if a.titleGenerationMaxDuration > 0 {
 		titleGenerationMaxDuration = a.titleGenerationMaxDuration
 	}
