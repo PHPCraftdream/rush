@@ -21,7 +21,7 @@ func batchAdmissionPolicy() batchinst.AdmissionPolicy {
 	return batchinst.AdmissionPolicy{
 		ControlTarget: batchControlTarget, DecodeTool: batchAdmissionTool,
 		IOGroup: batchGroupIO, AgentGroup: batchGroupAgentDriver,
-		IORank: batchGroupRanks[batchGroupIO], AgentRank: batchGroupRanks[batchGroupAgentDriver],
+		IORank: batchGroupRankOf(batchGroupIO), AgentRank: batchGroupRankOf(batchGroupAgentDriver),
 	}
 }
 
@@ -32,7 +32,7 @@ func batchAdmissionTool(raw json.RawMessage) (string, error) {
 }
 
 func batchAdmissionProfile(profile *BatchProfile) batchinst.AdmissionProfile {
-	if profile == nil || profile.caps == nil {
+	if !profile.HasCaps() {
 		return batchinst.AdmissionProfile{}
 	}
 	return batchinst.AdmissionProfile{GroupCap: profile.GroupCap, GroupRank: profile.GroupRank}
