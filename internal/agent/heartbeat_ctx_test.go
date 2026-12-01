@@ -35,6 +35,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
@@ -217,9 +219,9 @@ func TestHbCtx_TitleAttribution(t *testing.T) {
 	sess, err := env.sessions.Create(t.Context(), "New Session")
 	require.NoError(t, err)
 
-	agent.generateTitle(t.Context(), sess.ID, "a prompt worth titling", turnConfig{
-		smartModel: smart,
-		fastModel:  fast,
+	agent.titleGen.Generate(t.Context(), sess.ID, "a prompt worth titling", titlegen.Config{
+		SmartModel: smart,
+		FastModel:  fast,
 	})
 	require.GreaterOrEqual(t, fast.Model.(*hbCtxModel).calls(), 1, "the fast model must answer the title call")
 
