@@ -82,17 +82,26 @@ type cached struct {
 
 const lockAcquireTimeout = 30 * time.Second
 
-func lockPath(path string) (func(), error) {
-	return lockPathObservedContention(path, nil)
-}
-
-func lockPathObservedContention(path string, onContended func()) (func(), error) {
+// sidecarLockPath is the single source of truth for the persistent sidecar
+// lock file path derived from a stop-file path: abs path -> sha256 digest ->
+// "<base>.<hex-digest>.lock" next to the stop file. Production acquisition
+// and tests must read through this same function so the on-disk layout
+// cannot drift between them.
+func sidecarLockPath(path string) string {
 	key, err := filepath.Abs(path)
 	if err != nil {
 		key = filepath.Clean(path)
 	}
 	digest := sha256.Sum256([]byte(key))
-	lockPath := filepath.Join(filepath.Dir(key), filepath.Base(key)+"."+hex.EncodeToString(digest[:])+".lock")
+	return filepath.Join(filepath.Dir(key), filepath.Base(key)+"."+hex.EncodeToString(digest[:])+".lock")
+}
+
+func lockPath(path string) (func(), error) {
+	return lockPathObservedContention(path, nil)
+}
+
+func lockPathObservedContention(path string, onContended func()) (func(), error) {
+	lockPath := sidecarLockPath(path)
 	lockDir := filepath.Dir(lockPath)
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create stop lock directory %s: %w", lockDir, err)
@@ -116,12 +125,7 @@ func lockPathObservedContention(path string, onContended func()) (func(), error)
 }
 
 func lockPathHook(path string, hook func()) (func(), error) {
-	key, err := filepath.Abs(path)
-	if err != nil {
-		key = filepath.Clean(path)
-	}
-	digest := sha256.Sum256([]byte(key))
-	lockPath := filepath.Join(filepath.Dir(key), filepath.Base(key)+"."+hex.EncodeToString(digest[:])+".lock")
+	lockPath := sidecarLockPath(path)
 	lockDir := filepath.Dir(lockPath)
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create stop lock directory %s: %w", lockDir, err)
