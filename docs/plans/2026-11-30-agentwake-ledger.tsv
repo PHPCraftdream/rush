@@ -1,0 +1,38 @@
+field	value
+task	#114 wake-cluster move (lane agentwake, worktree s0-w127-agentwake-20261130)
+date	2026-11-30
+scope_root_file_deleted	internal/agent/coordinator_wake.go (513 LOC, deleted; git status `D`)
+destination_wake_cluster	internal/agent/runtime/wakectl/wake_component.go (NEW, 94 lines; existing child, no new direct child under internal/agent)
+wakectl_port	WakeHost (5 members: OwnerDataDir, AddToRecheckSet, LaunchPorts, BuildErrorPorts, WakeWorker); owned by child package wakectl
+wakectl_component_methods	5 cohesive methods: WakeSession, HandleDrainBuildError, OpenOnceWakeSchedules, HasOpenOnceWakeSchedule, CancelLoopWakeSchedules (<=12)
+root_delegation_home	wake delegates + coordinatorWakeHost adapter + LoopWakeCanceler moved into existing internal/agent/contract_bridge.go (already imported wakectl; DispatchSessionWake lives there)
+moved_file	internal/agent/coordinator_wake.go lines 451-513 (wakeSession, handleDrainBuildError, LoopWakeCanceler, openOnceWakeSchedules, HasOpenOnceWakeSchedule, CancelLoopWakeSchedules) -> runtime/wakectl/wake_component.go + one-line coordinator delegates in contract_bridge.go
+conversion_wakeSession	`c.agentFor(sessionID).(*sessionAgent)` + `owner.dataDir` -> port WakeHost.OwnerDataDir(sessionID) (dataDir, ok); stopctl.Check calls and addToRecheckSet kept verbatim in component; WakeSession(w.host.LaunchPorts(), ...) replaces c.wakeLaunchPorts()
+export_surface_changes	converted old unexported coordinator members -> new exported wakeComponent methods: wakeSession -> WakeSession; handleDrainBuildError -> HandleDrainBuildError; openOnceWakeSchedules -> OpenOnceWakeSchedules; unchanged exports (root surface intact): HasOpenOnceWakeSchedule, CancelLoopWakeSchedules, LoopWakeCanceler, AutoTurnHolder
+moved_file	internal/agent/coordinator_wake.go lines 29-75 (reaction-chain/external-driver/CLIScope/runningWorkOpen/WaitForHint/RunMaintenanceSweep thin delegates) -> existing internal/agent/drain_component.go (809 lines)
+moved_file	internal/agent/coordinator_wake.go lines 77-128 (codex WebSocket policy host adapter + responsesWS accessors) -> existing internal/agent/coordinator_providers.go (597 lines; imports +net/http, +nettransport, +responsesws)
+moved_file	internal/agent/coordinator_wake.go lines 130-302 (sessionPromptForCall, sessionStateHost, sessionStateComponent, sweeps) -> existing internal/agent/coordinator_models.go (695 lines final; imports +database/sql, +strings, +time; reuses the package's existing `session` alias — no new duplicate `coresession` alias import)
+moved_file	internal/agent/coordinator_wake.go lines 304-326 (subagent thin delegates) -> existing internal/agent/subagents_component.go (814 lines)
+moved_file	internal/agent/coordinator_wake.go lines 328-421 (newSubagentsComponent + coordinatorSubAgentHost adapter) -> existing internal/agent/coordinator_run_queue_call.go (863 lines; imports +notify, +pubsub, +toolwrap)
+moved_file	internal/agent/coordinator_wake.go lines 423-449 (AutoTurnHolder, HoldAutomaticTurns, automaticTurnsHeld) -> existing internal/agent/coordinator.go (826 lines)
+blocking_names_resolved	sessionAgent/owner.dataDir (port method OwnerDataDir); arb (stayed root: arb.hold/held kept verbatim in coordinator.go); arbiter/batchDriverHints/resolvedOverrides/CLIScopeState stay root; stopctl imported by wakectl (kit rank, layer-legal); db.WakeSchedule imported by wakectl (already imported by wake_tools.go)
+pure_move_proof	function bodies copied verbatim except mechanical port/alias substitutions listed above; all comments preserved; no state duplicated (component holds host only); test-function count internal/agent before=1769 after=1769 (corrected: previously claimed 1768; both baseline and current independently observed as 1769); root production .go files 54 -> 53; wakectl non-test .go files 7 -> 8 (<=10); wakectl child dirs 0 (<=10); internal/agent has 8 direct dirs total: 7 code child dirs (agentresult, prompt, provider, runtime, safety, templates, tools) plus separate non-code testdata/ (testdata is not asserted to be code)
+touched_file_line_checks	contract_bridge.go 497, coordinator.go 826, coordinator_models.go 695, coordinator_providers.go 597, coordinator_run_queue_call.go 863, drain_component.go 809, subagents_component.go 814, wake_component.go 94 — all <=880
+external_importers_of_internal_agent	internal/app, internal/app/appbatch, internal/serve (server, ws/wsapi, rest/apibatch, cmd/...), sdk — all use exported agent.Coordinator interface; no exported surface changed, so none touched
+other_lanes_untouched	only coordinator construction/wiring-adjacent files listed above edited; no await/interrupt files touched (deferred per instruction)
+go_commands_run	observed orchestrator verification (all via: capm 2g bash D:/dev/go/crush/.rush/tmp/golock.sh env GOMEMLIMIT=700MiB go ...)
+verification_build_agent	OBSERVED exit 0: go build ./internal/agent on Linux, Darwin, Windows (GOOS matrix), all exit 0
+verification_vet	OBSERVED exit 0: go vet matrix ./internal/agent and ./internal/agent/runtime/wakectl on Linux/Darwin/Windows, all exit 0
+verification_testc_agent	OBSERVED exit 0: go test -c -o NUL ./internal/agent
+verification_testc_wakectl	OBSERVED exit 0: go test -c -o NUL ./internal/agent/runtime/wakectl
+verification_testc_app	OBSERVED exit 0: go test -c -o NUL ./internal/app (app is the ONLY discovered importer compile-checked this way)
+verification_tests_wakectl	OBSERVED exit 0: go test -count=1 -timeout=30m ./internal/agent/runtime/wakectl
+verification_tests_agent_focused	OBSERVED exit 0: focused agent wake test selection, go test -count=1 -timeout=30m
+verification_tests_agent_full	OBSERVED exit 0: full go test -count=1 -timeout=30m ./internal/agent (302.986s)
+gofmt_checks	OBSERVED: gofumpt -l and wrapped goimports -l on all changed Go files yielded no output
+whitespace_check	OBSERVED: git diff --check no output
+verification_app	UNVERIFIED: package test compilation for other discovered importers NOT compile-checked; importer set: internal/app/appbatch, internal/serve (server, ws/wsapi, rest/apibatch, cmd/...), sdk; compile these importer packages before acceptance if practical; no overclaim of root importer compile coverage (only internal/app tested via go test -c)
+verification_acceptance_gates	required before acceptance if practical: compile-check package tests for all discovered importers of internal/agent other than internal/app
+new_exported_declarations	in internal/agent/runtime/wakectl/wake_component.go: type WakeHost (interface, 5 methods: OwnerDataDir, AddToRecheckSet, LaunchPorts, BuildErrorPorts, WakeWorker); func NewWakeComponent (new, no old name); method WakeSession (old: coordinator wakeSession); method HandleDrainBuildError (old: handleDrainBuildError); method OpenOnceWakeSchedules (old: openOnceWakeSchedules); method HasOpenOnceWakeSchedule (old name retained); method CancelLoopWakeSchedules (old name retained)
+adjacent_cluster_await_assessment	await blockers inventoried, all stay root: armAwait, ScheduleWakeOnceDelay, heldQuestionAwaitRefusal, isDurableDelegationChild, coordinatorBatchBindingFor + coordinator batch live reader, driverHints.subscribe, coordinatorBatchCutoverFacts; assessment: await has only schedule-lifetime overlap with wake cluster, no WakeHost surface coupling; no changes made
+adjacent_cluster_interrupt_assessment	interrupt blockers inventoried, all stay root: buildCall, applyModelOverrides, resolveSessionModels, agentFor, InterruptAndReplace, mailbox active-call inspect, pending-inject delete/restore, finalization enqueue/handoff, diskCaps continuation, durable run queue; no changes made

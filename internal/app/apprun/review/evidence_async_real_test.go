@@ -1,4 +1,4 @@
-package app
+package review
 
 import (
 	"testing"
@@ -101,7 +101,7 @@ func TestCommandResultsAsyncRealNoticeShapes(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := commandResults(transcript(tc.jobID, tc.notice), since)
+			got := CommandResults(transcript(tc.jobID, tc.notice), since)
 			require.Len(t, got, 1)
 			require.True(t, got[0].Async)
 			require.Equal(t, tc.known, got[0].Known)
