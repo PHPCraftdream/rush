@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"testing"
 
+	toolsfs "github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"charm.land/fantasy"
@@ -31,7 +32,7 @@ func fsWriteTestScope(t *testing.T, workingDir string, entries ...permission.Fol
 	}
 	resolved := make([]permission.FolderScopeEntry, len(entries))
 	for i, e := range entries {
-		dir, err := resolveScopedPath(context.Background(), OSDisk(), workingDir, e.Dir)
+		dir, err := ResolveScopedPath(context.Background(), OSDisk(), workingDir, e.Dir)
 		require.NoError(t, err)
 		resolved[i] = permission.FolderScopeEntry{Dir: dir, Ops: e.Ops}
 	}
@@ -186,14 +187,14 @@ func TestFSWriteExecuteRechecksParentBeforeMkdir(t *testing.T) {
 		},
 	)
 
-	groupPath, err := resolveScopedPath(context.Background(), OSDisk(), dir, filepath.Join("locked", "deep", "f.txt"))
+	groupPath, err := ResolveScopedPath(context.Background(), OSDisk(), dir, filepath.Join("locked", "deep", "f.txt"))
 	require.NoError(t, err)
 	group := FSBatchGroup[FSWriteItem]{
 		Path:  groupPath,
 		Items: []FSGroupItem[FSWriteItem]{{Index: 0, RawPath: "locked/deep/f.txt", Item: FSWriteItem{Path: "locked/deep/f.txt", Content: "x"}}},
 	}
 
-	outcomes, err := fsWriteExecuteGroup(ctx, scope, &mockHistoryService{}, mockFileTrackerService{}, dir, nil, group)
+	outcomes, err := toolsfs.FSWriteExecuteGroup(ctx, scope, &mockHistoryService{}, mockFileTrackerService{}, dir, nil, group)
 	require.NoError(t, err)
 	require.Len(t, outcomes, 1)
 	require.Equal(t, FSStatusFailed, outcomes[0].Status)
@@ -282,7 +283,7 @@ func TestFSWriteFailedSnapshotReadBlocksWrite(t *testing.T) {
 	existing := filepath.Join(dir, "exist.txt")
 	require.NoError(t, os.WriteFile(existing, []byte("old"), 0o644))
 
-	resolvedExisting, err := resolveScopedPath(context.Background(), OSDisk(), dir, "exist.txt")
+	resolvedExisting, err := ResolveScopedPath(context.Background(), OSDisk(), dir, "exist.txt")
 	require.NoError(t, err)
 
 	disk := &fsWriteFailingReadDisk{DiskProvider: OSDisk(), failReadPath: resolvedExisting}

@@ -1,8 +1,7 @@
-package tools
+package fs
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	_ "embed"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -21,8 +19,6 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
-	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
-	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
@@ -34,7 +30,7 @@ import (
 // fs_write_lines it keeps no history and reads no filetracker state:
 // each item is a stat-then-remove on the resolved path.
 
-//go:embed fs_delete.md
+//go:embed templates/fs_delete.md
 var fsDeleteDescription string
 
 type FSDeleteItem struct {
@@ -52,7 +48,7 @@ type FSDeletePermissionsParams struct {
 const FSDeleteToolName = "fs_delete"
 
 func NewFSDeleteTool(scope permission.FolderScope, permissions permission.Service, workingDir string, disk DiskProvider) fantasy.AgentTool {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	return fantasy.NewAgentTool(
 		FSDeleteToolName,
 		fsDeleteDescription,
@@ -98,9 +94,9 @@ func NewFSDeleteTool(scope permission.FolderScope, permissions permission.Servic
 					return i.Path
 				},
 				Preflight:   fsDeletePreflight,
-				ResolvePath: fsDeleteResolvePath,
+				ResolvePath: FSDeleteResolvePath,
 				Execute: func(ctx context.Context, group FSBatchGroup[FSDeleteItem]) ([]FSItemOutcome, error) {
-					return fsDeleteExecuteGroup(ctx, disk, group)
+					return FSDeleteExecuteGroup(ctx, disk, group)
 				},
 			})
 			return resp, err
@@ -108,12 +104,12 @@ func NewFSDeleteTool(scope permission.FolderScope, permissions permission.Servic
 	)
 }
 
-// fsDeleteResolvePath resolves parent components (including parent symlinks)
+// FSDeleteResolvePath resolves parent components (including parent symlinks)
 // while retaining the final entry's own name. Deleting a symlink acts on the
 // link itself, so its target must not affect containment.
-func fsDeleteResolvePath(ctx context.Context, disk DiskProvider, workingDir, raw string) (string, error) {
+func FSDeleteResolvePath(ctx context.Context, disk DiskProvider, workingDir, raw string) (string, error) {
 	joined := filepath.Clean(filepathext.SmartJoin(workingDir, raw))
-	parent, err := resolveScopedPath(ctx, disk, workingDir, filepath.Dir(joined))
+	parent, err := ResolveScopedPath(ctx, disk, workingDir, filepath.Dir(joined))
 	if err != nil {
 		return "", err
 	}
@@ -126,12 +122,12 @@ func fsDeletePreflight(_ context.Context, item FSDeleteItem, _ int, _ string) (p
 	return permission.FileOpDelete, nil
 }
 
-// fsDeleteExecuteGroup removes each item of one same-path group in
+// FSDeleteExecuteGroup removes each item of one same-path group in
 // order, independently: the first removes the file, later duplicates
 // honestly report "file not found". There is no history write, no
 // filetracker read and no diff — deletion is not a content write.
-func fsDeleteExecuteGroup(ctx context.Context, disk DiskProvider, group FSBatchGroup[FSDeleteItem]) ([]FSItemOutcome, error) {
-	disk = diskOrOS(disk)
+func FSDeleteExecuteGroup(ctx context.Context, disk DiskProvider, group FSBatchGroup[FSDeleteItem]) ([]FSItemOutcome, error) {
+	disk = DiskOrOS(disk)
 	outcomes := make([]FSItemOutcome, len(group.Items))
 
 	for i := range group.Items {
@@ -184,14 +180,14 @@ func fsDeleteExecuteGroup(ctx context.Context, disk DiskProvider, group FSBatchG
 
 const FSReadToolName = "fs_read"
 
-// fsReadFullFileLimit is the line count handed to readTextFile for
-// full-file and open-ended reads; readTextFile's maxContentSize byte cap
+// fsReadFullFileLimit is the line count handed to ReadTextFile for
+// full-file and open-ended reads; ReadTextFile's maxContentSize byte cap
 // (MaxViewSize) is what actually bounds the result.
 const fsReadFullFileLimit = 1_000_000
 
 const fsReadMaxWindowLines = 1_000_000
 
-//go:embed fs_read.md.tpl
+//go:embed templates/fs_read.md.tpl
 var fsReadDescriptionTmpl []byte
 
 var fsReadDescriptionTpl = template.Must(
@@ -233,7 +229,7 @@ type FSReadParams struct {
 // tool is stripped), so without this a scoped run could never satisfy
 // the read-before-write gate on a file it only ever read.
 func NewFSReadTool(scope permission.FolderScope, filetracker filetracker.Service, workingDir string, disk DiskProvider) fantasy.AgentTool {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	return fantasy.NewAgentTool(
 		FSReadToolName,
 		fsReadDescription(),
@@ -248,74 +244,74 @@ func NewFSReadTool(scope permission.FolderScope, filetracker filetracker.Service
 	)
 }
 
-// fsReadWindow translates one item's addressing mode into view.go's
+// FSReadWindow translates one item's addressing mode into view.go's
 // 0-based offset and line count, plus the 1-based number of the first
 // line of the result.
-type fsReadWindow struct {
+type FSReadWindow struct {
 	offset    int
 	limit     int
 	firstLine int
 }
 
-// fsReadWindowOf resolves one item's addressing mode. An item must use
+// FSReadWindowOf resolves one item's addressing mode. An item must use
 // exactly one of the three modes: full file (path only), a 1-based
 // inclusive range (start_line/end_line), or a center line with a radius
 // (line/radius). The empty-path check comes first so an item without a
 // path fails even when it also carries range or radius fields.
-func fsReadWindowOf(item FSReadItem) (fsReadWindow, error) {
+func FSReadWindowOf(item FSReadItem) (FSReadWindow, error) {
 	if strings.TrimSpace(item.Path) == "" {
-		return fsReadWindow{}, fmt.Errorf("path is required")
+		return FSReadWindow{}, fmt.Errorf("path is required")
 	}
 	hasRange := item.StartLine != 0 || item.EndLine != 0
 	hasRadius := item.Line != 0 || item.Radius != 0
 	switch {
 	case hasRange && hasRadius:
-		return fsReadWindow{}, fmt.Errorf("specify either start_line/end_line or line/radius, not both")
+		return FSReadWindow{}, fmt.Errorf("specify either start_line/end_line or line/radius, not both")
 	case hasRange:
 		if item.StartLine < 1 {
-			return fsReadWindow{}, fmt.Errorf("start_line must be 1 or greater")
+			return FSReadWindow{}, fmt.Errorf("start_line must be 1 or greater")
 		}
 		if item.StartLine > fsReadMaxWindowLines {
-			return fsReadWindow{}, fmt.Errorf("start_line must be no greater than %d", fsReadMaxWindowLines)
+			return FSReadWindow{}, fmt.Errorf("start_line must be no greater than %d", fsReadMaxWindowLines)
 		}
 		if item.EndLine != 0 && item.EndLine < item.StartLine {
-			return fsReadWindow{}, fmt.Errorf("end_line (%d) is before start_line (%d)", item.EndLine, item.StartLine)
+			return FSReadWindow{}, fmt.Errorf("end_line (%d) is before start_line (%d)", item.EndLine, item.StartLine)
 		}
 		if item.EndLine > fsReadMaxWindowLines {
-			return fsReadWindow{}, fmt.Errorf("end_line must be no greater than %d", fsReadMaxWindowLines)
+			return FSReadWindow{}, fmt.Errorf("end_line must be no greater than %d", fsReadMaxWindowLines)
 		}
 		limit := fsReadFullFileLimit
 		if item.EndLine != 0 {
 			limit = item.EndLine - item.StartLine + 1
 		}
 		if limit < 1 || limit > fsReadMaxWindowLines {
-			return fsReadWindow{}, fmt.Errorf("line range is too large (maximum %d lines)", fsReadMaxWindowLines)
+			return FSReadWindow{}, fmt.Errorf("line range is too large (maximum %d lines)", fsReadMaxWindowLines)
 		}
-		return fsReadWindow{offset: item.StartLine - 1, limit: limit, firstLine: item.StartLine}, nil
+		return FSReadWindow{offset: item.StartLine - 1, limit: limit, firstLine: item.StartLine}, nil
 	case hasRadius:
 		if item.Line < 1 {
-			return fsReadWindow{}, fmt.Errorf("line must be 1 or greater")
+			return FSReadWindow{}, fmt.Errorf("line must be 1 or greater")
 		}
 		if item.Line > fsReadMaxWindowLines {
-			return fsReadWindow{}, fmt.Errorf("line must be no greater than %d", fsReadMaxWindowLines)
+			return FSReadWindow{}, fmt.Errorf("line must be no greater than %d", fsReadMaxWindowLines)
 		}
 		if item.Radius < 0 {
-			return fsReadWindow{}, fmt.Errorf("radius must be 0 or greater")
+			return FSReadWindow{}, fmt.Errorf("radius must be 0 or greater")
 		}
 		if item.Radius > (fsReadMaxWindowLines-1)/2 {
-			return fsReadWindow{}, fmt.Errorf("radius is too large (maximum %d)", (fsReadMaxWindowLines-1)/2)
+			return FSReadWindow{}, fmt.Errorf("radius is too large (maximum %d)", (fsReadMaxWindowLines-1)/2)
 		}
 		first := max(item.Line-item.Radius, 1)
-		return fsReadWindow{offset: first - 1, limit: 2*item.Radius + 1, firstLine: first}, nil
+		return FSReadWindow{offset: first - 1, limit: 2*item.Radius + 1, firstLine: first}, nil
 	default:
-		return fsReadWindow{offset: 0, limit: fsReadFullFileLimit, firstLine: 1}, nil
+		return FSReadWindow{offset: 0, limit: fsReadFullFileLimit, firstLine: 1}, nil
 	}
 }
 
 // fsReadPreflight rejects structurally invalid addressing before any
 // execution; the runner applies the scope check itself.
 func fsReadPreflight(_ context.Context, item FSReadItem, _ int, _ string) (permission.FileOp, error) {
-	_, err := fsReadWindowOf(item)
+	_, err := FSReadWindowOf(item)
 	if err != nil {
 		return "", err
 	}
@@ -333,7 +329,7 @@ func fsReadExecute(disk DiskProvider, tracker filetracker.Service) FSExecuteFunc
 		outcomes := make([]FSItemOutcome, len(group.Items))
 		anyOK := false
 		for i, member := range group.Items {
-			block, err := fsReadOne(ctx, disk, group.Path, member.RawPath, member.Item)
+			block, err := FSReadOne(ctx, disk, group.Path, member.RawPath, member.Item)
 			if err != nil {
 				outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: err.Error()}
 				continue
@@ -350,176 +346,97 @@ func fsReadExecute(disk DiskProvider, tracker filetracker.Service) FSExecuteFunc
 	}
 }
 
-// fsReadOne reads one window of one file and renders it as a <file>
+// FSReadOne reads one window of one file and renders it as a <file>
 // block in view.go's shape, extended with path, lines and status
 // attributes. absPath is the resolved path from the execution group;
 // rawPath is echoed exactly as the model sent it.
-func fsReadOne(ctx context.Context, disk DiskProvider, absPath string, rawPath string, item FSReadItem) (string, error) {
-	win, err := fsReadWindowOf(item) // validated by preflight; recompute defensively
+func FSReadOne(ctx context.Context, disk DiskProvider, absPath string, rawPath string, item FSReadItem) (string, error) {
+	win, err := FSReadWindowOf(item) // validated by preflight; recompute defensively
 	if err != nil {
 		return "", err
 	}
-	window, err := readTextFileWindow(ctx, disk, absPath, win.offset, win.limit, MaxViewSize)
+	window, err := ReadTextFileWindow(ctx, disk, absPath, win.offset, win.limit, MaxViewSize)
 	if err != nil {
-		var tooLarge contentTooLargeError
+		var tooLarge ContentTooLargeError
 		if errors.As(err, &tooLarge) {
 			return "", fmt.Errorf("file section is too large (%d bytes, maximum %d); use start_line/end_line to read a range", tooLarge.Size, tooLarge.Max)
 		}
 		return "", fmt.Errorf("error reading file: %w", err)
 	}
-	content := window.content
+	content := window.Content
 	if !utf8.ValidString(content) {
 		return "", fmt.Errorf("file content is not valid UTF-8")
 	}
 
 	var lastLine int
 	firstLine := win.firstLine
-	if window.lineCount > 0 {
-		lastLine = win.firstLine + window.lineCount - 1
+	if window.LineCount > 0 {
+		lastLine = win.firstLine + window.LineCount - 1
 	} else {
 		firstLine, lastLine = 0, 0
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "<file path=%q lines=%q status=\"ok\">\n", rawPath, fmt.Sprintf("%d-%d", firstLine, lastLine))
-	b.WriteString(addLineNumbersForWindow(content, win.firstLine, window.lineCount))
-	if window.hasMore {
+	b.WriteString(addLineNumbersForWindow(content, win.firstLine, window.LineCount))
+	if window.HasMore {
 		fmt.Fprintf(&b, "\n\n(File has more lines. Use start_line/end_line to read beyond line %d)", lastLine)
 	}
 	b.WriteString("\n</file>\n")
 	return b.String(), nil
 }
 
-type ListMCPResourcesParams struct {
-	MCPName string `json:"mcp_name" description:"The MCP server name"`
-}
-
-type ListMCPResourcesPermissionsParams struct {
-	MCPName string `json:"mcp_name"`
-}
-
-const ListMCPResourcesToolName = "list_mcp_resources"
-
-//go:embed list_mcp_resources.md
-var listMCPResourcesDescription string
-
-func NewListMCPResourcesTool(cfg *config.ConfigStore, permissions permission.Service, owner *mcp.Owner) fantasy.AgentTool {
-	return fantasy.NewParallelAgentTool(
-		ListMCPResourcesToolName,
-		listMCPResourcesDescription,
-		func(ctx context.Context, params ListMCPResourcesParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			params.MCPName = strings.TrimSpace(params.MCPName)
-			if params.MCPName == "" {
-				return fantasy.NewTextErrorResponse("mcp_name parameter is required"), nil
-			}
-
-			sessionID := toolcore.GetSessionFromContext(ctx)
-			if sessionID == "" {
-				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for listing MCP resources")
-			}
-
-			relPath := filepathext.SmartJoin(cfg.WorkingDir(), params.MCPName)
-			p, err := permissions.Request(
-				ctx,
-				permission.CreatePermissionRequest{
-					SessionID:   sessionID,
-					Path:        relPath,
-					ToolCallID:  call.ID,
-					ToolName:    ListMCPResourcesToolName,
-					Action:      "list",
-					Description: fmt.Sprintf("List MCP resources from %s", params.MCPName),
-					Params:      ListMCPResourcesPermissionsParams(params),
-				},
-			)
-			if err != nil {
-				return fantasy.ToolResponse{}, err
-			}
-			if !p {
-				return toolcore.NewPermissionDeniedResponse(), nil
-			}
-
-			resources, err := owner.ListResources(ctx, cfg, params.MCPName)
-			if err != nil {
-				return fantasy.NewTextErrorResponse(err.Error()), nil
-			}
-			if len(resources) == 0 {
-				return fantasy.NewTextResponse("No resources found"), nil
-			}
-
-			lines := make([]string, 0, len(resources))
-			for _, resource := range resources {
-				if resource == nil {
-					continue
-				}
-				title := cmp.Or(resource.Title, resource.Name, resource.URI)
-				line := fmt.Sprintf("- %s", title)
-				if resource.URI != "" {
-					line = fmt.Sprintf("%s (%s)", line, resource.URI)
-				}
-				if resource.Description != "" {
-					line = fmt.Sprintf("%s: %s", line, resource.Description)
-				}
-				if resource.MIMEType != "" {
-					line = fmt.Sprintf("%s [mime: %s]", line, resource.MIMEType)
-				}
-				if resource.Size > 0 {
-					line = fmt.Sprintf("%s [size: %d]", line, resource.Size)
-				}
-				lines = append(lines, line)
-			}
-
-			sort.Strings(lines)
-			return fantasy.NewTextResponse(strings.Join(lines, "\n")), nil
-		},
-	)
-}
-
-// readTextFile keeps its exact signature for the legacy view tool: it
+// ReadTextFile keeps its exact signature for the legacy view tool: it
 // always reads through the real disk. fs_read routes through
-// readTextFileFrom instead, so it can honour an injected DiskProvider.
-func readTextFile(filePath string, offset, limit, maxContentSize int) (string, bool, error) {
-	return readTextFileFrom(context.Background(), OSDisk(), filePath, offset, limit, maxContentSize)
+// ReadTextFileFrom instead, so it can honour an injected DiskProvider.
+// ReadTextFile reads a bounded line window from the real disk.
+func ReadTextFile(filePath string, offset, limit, maxContentSize int) (string, bool, error) {
+	return ReadTextFileFrom(context.Background(), OSDisk(), filePath, offset, limit, maxContentSize)
 }
 
-func readTextFileFromAnchor(ctx context.Context, anchor *toolcore.ReadAnchor, offset, limit, maxContentSize int) (string, bool, error) {
-	window, err := readTextFileWindowFromAnchor(ctx, anchor, offset, limit, maxContentSize)
+// ReadTextFileFromAnchor reads a bounded line window through an opened root.
+func ReadTextFileFromAnchor(ctx context.Context, anchor *toolcore.ReadAnchor, offset, limit, maxContentSize int) (string, bool, error) {
+	window, err := ReadTextFileWindowFromAnchor(ctx, anchor, offset, limit, maxContentSize)
 	if err != nil {
 		return "", false, err
 	}
-	return window.content, window.hasMore, nil
+	return window.Content, window.HasMore, nil
 }
 
-func readFileFromAnchor(anchor *toolcore.ReadAnchor) ([]byte, error) {
-	file, err := openOwnedRegularAnchorFile(context.Background(), anchor)
+// ReadFileFromAnchor reads a bounded file through an opened root.
+func ReadFileFromAnchor(anchor *toolcore.ReadAnchor) ([]byte, error) {
+	file, err := OpenOwnedRegularAnchorFile(context.Background(), anchor)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	return readBoundedBytes(context.Background(), file, MaxViewSize)
+	return ReadBoundedBytes(context.Background(), file, MaxViewSize)
 }
 
-// readTextFileFrom is readTextFile's provider-aware core: identical
+// ReadTextFileFrom is ReadTextFile's provider-aware core: identical
 // bounded line-window logic, its one real disk call (Open) routed
 // through disk instead of os.Open directly.
-func readTextFileFrom(ctx context.Context, disk DiskProvider, filePath string, offset, limit, maxContentSize int) (string, bool, error) {
-	window, err := readTextFileWindow(ctx, disk, filePath, offset, limit, maxContentSize)
+// ReadTextFileFrom reads a bounded line window from a DiskProvider.
+func ReadTextFileFrom(ctx context.Context, disk DiskProvider, filePath string, offset, limit, maxContentSize int) (string, bool, error) {
+	window, err := ReadTextFileWindow(ctx, disk, filePath, offset, limit, maxContentSize)
 	if err != nil {
 		return "", false, err
 	}
-	return window.content, window.hasMore, nil
+	return window.Content, window.HasMore, nil
 }
 
-type textReadWindow struct {
-	content   string
-	hasMore   bool
-	lineCount int
+type TextReadWindow struct {
+	Content   string
+	HasMore   bool
+	LineCount int
 }
 
-func readTextFileWindow(ctx context.Context, disk DiskProvider, filePath string, offset, limit, maxContentSize int) (textReadWindow, error) {
+// ReadTextFileWindow reads a line window from a DiskProvider.
+func ReadTextFileWindow(ctx context.Context, disk DiskProvider, filePath string, offset, limit, maxContentSize int) (TextReadWindow, error) {
 	if err := validateReadWindow(offset, limit, maxContentSize); err != nil {
-		return textReadWindow{}, err
+		return TextReadWindow{}, err
 	}
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	var file io.ReadCloser
 	var err error
 	if IsOSDisk(disk) {
@@ -533,44 +450,46 @@ func readTextFileWindow(ctx context.Context, disk DiskProvider, filePath string,
 		}
 	}
 	if err != nil {
-		return textReadWindow{}, err
+		return TextReadWindow{}, err
 	}
 	defer file.Close()
 	if err := ctx.Err(); err != nil {
-		return textReadWindow{}, err
+		return TextReadWindow{}, err
 	}
-	return readTextFileWindowFromReader(ctx, file, offset, limit, maxContentSize)
+	return ReadTextFileWindowFromReader(ctx, file, offset, limit, maxContentSize)
 }
 
-func readTextFileWindowFromAnchor(ctx context.Context, anchor *toolcore.ReadAnchor, offset, limit, maxContentSize int) (textReadWindow, error) {
+// ReadTextFileWindowFromAnchor reads a line window through an opened root.
+func ReadTextFileWindowFromAnchor(ctx context.Context, anchor *toolcore.ReadAnchor, offset, limit, maxContentSize int) (TextReadWindow, error) {
 	if err := validateReadWindow(offset, limit, maxContentSize); err != nil {
-		return textReadWindow{}, err
+		return TextReadWindow{}, err
 	}
-	file, err := openOwnedRegularAnchorFile(ctx, anchor)
+	file, err := OpenOwnedRegularAnchorFile(ctx, anchor)
 	if err != nil {
-		return textReadWindow{}, err
+		return TextReadWindow{}, err
 	}
 	defer file.Close()
-	return readTextFileWindowFromReader(ctx, file, offset, limit, maxContentSize)
+	return ReadTextFileWindowFromReader(ctx, file, offset, limit, maxContentSize)
 }
 
-func readTextFileWindowFromReader(ctx context.Context, file io.Reader, offset, limit, maxContentSize int) (textReadWindow, error) {
+// ReadTextFileWindowFromReader reads a line window from an open reader.
+func ReadTextFileWindowFromReader(ctx context.Context, file io.Reader, offset, limit, maxContentSize int) (TextReadWindow, error) {
 	if err := validateReadWindow(offset, limit, maxContentSize); err != nil {
-		return textReadWindow{}, err
+		return TextReadWindow{}, err
 	}
 
-	reader := bufio.NewReaderSize(contextReader{ctx: ctx, reader: file}, viewReaderBuffer)
+	reader := bufio.NewReaderSize(contextReader{ctx: ctx, reader: file}, ViewReaderBuffer)
 	skipped := 0
 	for skipped < offset {
 		line, err := readViewBoundedLine(ctx, reader, false)
 		if err != nil {
 			if err == io.EOF {
-				return textReadWindow{}, nil
+				return TextReadWindow{}, nil
 			}
-			return textReadWindow{}, err
+			return TextReadWindow{}, err
 		}
 		if !line.terminated {
-			return textReadWindow{}, nil
+			return TextReadWindow{}, nil
 		}
 		skipped++
 	}
@@ -584,7 +503,7 @@ func readTextFileWindowFromReader(ctx context.Context, file io.Reader, offset, l
 			if err == io.EOF {
 				break
 			}
-			return textReadWindow{}, err
+			return TextReadWindow{}, err
 		}
 		if !line.present {
 			break
@@ -595,7 +514,7 @@ func readTextFileWindowFromReader(ctx context.Context, file io.Reader, offset, l
 			projectedSize++
 		}
 		if maxContentSize > 0 && projectedSize > maxContentSize {
-			return textReadWindow{}, contentTooLargeError{Size: projectedSize, Max: maxContentSize}
+			return TextReadWindow{}, ContentTooLargeError{Size: projectedSize, Max: maxContentSize}
 		}
 		contentSize = projectedSize
 		lines = append(lines, lineText)
@@ -610,25 +529,25 @@ func readTextFileWindowFromReader(ctx context.Context, file io.Reader, offset, l
 		var err error
 		hasMore, err = peekViewLine(ctx, reader)
 		if err != nil {
-			return textReadWindow{}, err
+			return TextReadWindow{}, err
 		}
 	}
 
-	return textReadWindow{content: strings.Join(lines, "\n"), hasMore: hasMore, lineCount: len(lines)}, nil
+	return TextReadWindow{Content: strings.Join(lines, "\n"), HasMore: hasMore, LineCount: len(lines)}, nil
 }
 
 func validateReadWindow(offset, limit, maxContentSize int) error {
 	if offset < 0 {
 		return fmt.Errorf("offset must be 0 or greater")
 	}
-	if offset > maxReadLines {
-		return fmt.Errorf("offset must be no greater than %d", maxReadLines)
+	if offset > MaxReadLines {
+		return fmt.Errorf("offset must be no greater than %d", MaxReadLines)
 	}
 	if limit < 0 {
 		return fmt.Errorf("limit must be 0 or greater")
 	}
-	if limit > maxReadLines {
-		return fmt.Errorf("limit must be no greater than %d", maxReadLines)
+	if limit > MaxReadLines {
+		return fmt.Errorf("limit must be no greater than %d", MaxReadLines)
 	}
 	if maxContentSize < 0 || maxContentSize > MaxViewSize {
 		return fmt.Errorf("maximum content size must be between 0 and %d", MaxViewSize)
@@ -799,7 +718,8 @@ func openOwnedRegularOSFile(ctx context.Context, path string) (io.ReadCloser, er
 	return ownReadCloser(ctx, file), nil
 }
 
-func openOwnedRegularAnchorFile(ctx context.Context, anchor *toolcore.ReadAnchor) (io.ReadCloser, error) {
+// OpenOwnedRegularAnchorFile opens the regular file owned by an anchor.
+func OpenOwnedRegularAnchorFile(ctx context.Context, anchor *toolcore.ReadAnchor) (io.ReadCloser, error) {
 	file, err := regularopen.OpenRegularAnchorFile(ctx, anchor.Root(), anchor.RootPath())
 	if err != nil {
 		return nil, err
@@ -828,12 +748,17 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func readBoundedBytes(ctx context.Context, reader io.Reader, max int) ([]byte, error) {
+// ReadBoundedBytes reads at most max bytes from reader. It appends each
+// read into a buffer capped at max+1 so the one byte past max needed to
+// detect overflow is the only overhead: as soon as len(data) exceeds max
+// it returns a ContentTooLargeError reporting the overrun size, and a
+// reader of exactly max bytes is returned in full.
+func ReadBoundedBytes(ctx context.Context, reader io.Reader, max int) ([]byte, error) {
 	if max < 0 || max >= int(^uint(0)>>1) {
 		return nil, fmt.Errorf("maximum byte size is invalid: %d", max)
 	}
-	data := make([]byte, 0, min(max+1, viewReaderBuffer))
-	buf := make([]byte, viewReaderBuffer)
+	data := make([]byte, 0, min(max+1, ViewReaderBuffer))
+	buf := make([]byte, ViewReaderBuffer)
 	for len(data) <= max {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -846,7 +771,7 @@ func readBoundedBytes(ctx context.Context, reader io.Reader, max int) ([]byte, e
 		if n > 0 {
 			data = append(data, buf[:n]...)
 			if len(data) > max {
-				return nil, contentTooLargeError{Size: len(data), Max: max}
+				return nil, ContentTooLargeError{Size: len(data), Max: max}
 			}
 		}
 		if err != nil {

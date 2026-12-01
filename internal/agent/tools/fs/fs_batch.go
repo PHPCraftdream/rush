@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"context"
@@ -238,7 +238,7 @@ type FSBatch[I any] struct {
 	// metadata and the per-item log lines.
 	Tool string
 	// WorkingDir resolves the items' relative paths (via
-	// resolveScopedPath, which also symlink-resolves them).
+	// ResolveScopedPath, which also symlink-resolves them).
 	WorkingDir string
 	// Scope is the compiled matcher every item is checked against. The
 	// zero value denies every item, so an uncompiled scope fails
@@ -256,7 +256,7 @@ type FSBatch[I any] struct {
 	// Execute performs the I/O for one file group.
 	Execute FSExecuteFunc[I]
 	// Disk is the filesystem this call's path resolution runs against.
-	// nil is the real disk (see diskOrOS): every fs_* constructor
+	// nil is the real disk (see DiskOrOS): every fs_* constructor
 	// normalises its own disk once and passes the same non-nil value
 	// here, so path resolution and execution always agree on which
 	// filesystem is in play.
@@ -298,7 +298,7 @@ func RunFSBatch[I any](ctx context.Context, batch FSBatch[I]) (fantasy.ToolRespo
 			"too many items: %d (maximum %d per call)", len(batch.Items), FSBatchMaxItems)), nil
 	}
 
-	disk := diskOrOS(batch.Disk)
+	disk := DiskOrOS(batch.Disk)
 	results := make([]FSItemResult, len(batch.Items))
 	groups := make([]fsBatchGroup[I], 0, len(batch.Items))
 	byPath := make(map[string]int, len(batch.Items))
@@ -312,7 +312,7 @@ func RunFSBatch[I any](ctx context.Context, batch FSBatch[I]) (fantasy.ToolRespo
 
 		resolver := batch.ResolvePath
 		if resolver == nil {
-			resolver = resolveScopedPath
+			resolver = ResolveScopedPath
 		}
 		abs, err := resolver(ctx, disk, batch.WorkingDir, result.Path)
 		if err != nil {
@@ -502,7 +502,7 @@ func logFSItemProblem(ctx context.Context, tool string, result FSItemResult) {
 	)
 }
 
-// resolveScopedPath resolves a raw (absolute or workingDir-relative) path
+// ResolveScopedPath resolves a raw (absolute or workingDir-relative) path
 // into an absolute, symlink-resolved form suitable for
 // permission.FolderScope.Check (or for pre-resolving a
 // FolderScopeEntry.Dir before compilation).
@@ -541,8 +541,8 @@ func logFSItemProblem(ctx context.Context, tool string, result FSItemResult) {
 // actually keeps it inert: it fails closed before the first real
 // disk.Stat whenever the resolved path would land under that sentinel
 // AND disk is the real OSDisk.
-func resolveScopedPath(ctx context.Context, disk DiskProvider, workingDir, raw string) (abs string, err error) {
-	disk = diskOrOS(disk)
+func ResolveScopedPath(ctx context.Context, disk DiskProvider, workingDir, raw string) (abs string, err error) {
+	disk = DiskOrOS(disk)
 	joined := filepathext.SmartJoin(workingDir, raw)
 
 	var cleaned string
@@ -565,7 +565,7 @@ func resolveScopedPath(ctx context.Context, disk DiskProvider, workingDir, raw s
 	// under the ephemeral library-mode sentinel. LibraryVirtualRoot is a
 	// synthesized WorkingDir placeholder, never a real sandbox; a caller's
 	// own DiskProvider is unaffected (see the helper's doc).
-	if err := rejectRealDiskUnderLibraryVirtualRoot(disk, cleaned); err != nil {
+	if err := RejectRealDiskUnderLibraryVirtualRoot(disk, cleaned); err != nil {
 		return "", err
 	}
 
@@ -607,7 +607,7 @@ func resolveScopedPath(ctx context.Context, disk DiskProvider, workingDir, raw s
 }
 
 // CanonicalizeFolderScopeSpec resolves spec.WorkingDir and every entry's
-// Dir through resolveScopedPath's own longest-existing-prefix +
+// Dir through ResolveScopedPath's own longest-existing-prefix +
 // EvalSymlinks algorithm — the SAME algorithm and the SAME disk provider
 // every REQUESTED item path is resolved through before a
 // permission.FolderScope ever sees it (R5-2, P0 security review finding).
@@ -615,7 +615,7 @@ func resolveScopedPath(ctx context.Context, disk DiskProvider, workingDir, raw s
 // Production folder-scope compilation used to only filepath.Join a
 // relative entry onto WorkingDir and filepath.Clean the result: no
 // symlink resolution, no provider consultation. Every requested path,
-// meanwhile, went through resolveScopedPath first. A scope's granted and
+// meanwhile, went through ResolveScopedPath first. A scope's granted and
 // denied roots and an actual request's item path could therefore land in
 // two different namespaces — one lexical, one symlink-resolved — letting
 // a symlinked deny carve-out silently stop matching while its broader
@@ -625,7 +625,7 @@ func resolveScopedPath(ctx context.Context, disk DiskProvider, workingDir, raw s
 // namespace.
 //
 // disk selects the filesystem roots are canonicalized against; nil means
-// the real OS disk (see diskOrOS). A spec compiled with a caller-supplied
+// the real OS disk (see DiskOrOS). A spec compiled with a caller-supplied
 // DiskProvider must be canonicalized with that SAME provider — a
 // durable-queue rebuild, which never carries a DiskProvider (see
 // CallOptions.DiskProvider's doc comment), always canonicalizes with the
@@ -650,7 +650,7 @@ func resolveScopedPath(ctx context.Context, disk DiskProvider, workingDir, raw s
 // primitives. Reopening the resolved pathname can therefore observe a
 // different target.
 func CanonicalizeFolderScopeSpec(ctx context.Context, disk DiskProvider, spec permission.FolderScopeSpec) (permission.FolderScopeSpec, error) {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 
 	out := permission.FolderScopeSpec{
 		WorkingDir:       spec.WorkingDir,
@@ -659,7 +659,7 @@ func CanonicalizeFolderScopeSpec(ctx context.Context, disk DiskProvider, spec pe
 
 	workingDir := strings.TrimSpace(spec.WorkingDir)
 	if workingDir != "" {
-		resolved, err := resolveScopedPath(ctx, disk, "", spec.WorkingDir)
+		resolved, err := ResolveScopedPath(ctx, disk, "", spec.WorkingDir)
 		if err != nil {
 			return permission.FolderScopeSpec{}, fmt.Errorf(
 				"folder scope: resolve WorkingDir %q: %w", spec.WorkingDir, err)
@@ -681,7 +681,7 @@ func CanonicalizeFolderScopeSpec(ctx context.Context, disk DiskProvider, spec pe
 			out.Entries[i] = entry
 			continue
 		}
-		resolved, err := resolveScopedPath(ctx, disk, workingDir, entry.Dir)
+		resolved, err := ResolveScopedPath(ctx, disk, workingDir, entry.Dir)
 		if err != nil {
 			return permission.FolderScopeSpec{}, fmt.Errorf(
 				"folder scope entry %d: resolve %q: %w", i, entry.Dir, err)
