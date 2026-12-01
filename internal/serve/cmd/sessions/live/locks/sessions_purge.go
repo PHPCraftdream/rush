@@ -155,21 +155,63 @@ func newExpireSessionsCmd() *cobra.Command {
 		if !dryRun && !yes {
 			return fmt.Errorf("refusing to expire session trees without --yes")
 		}
+		// Resolve the working directory once and canonicalize the flag. Keep the
+		// canonical absolute value in the --cwd flag: the preflight, dry-run, and
+		// confirmed paths (via cmdkit.SetupAppLite → InitCommandConfig →
+		// ResolveCwd) all re-resolve the --cwd flag. A canonical absolute value is
+		// idempotent on those re-resolutions (filepath.Abs of an absolute path is
+		// the same path; the second os.Chdir re-enters the same directory), so the
+		// same selected directory is preserved end-to-end. Clearing the flag
+		// instead would make the confirmed path fall back to a fresh os.Getwd,
+		// which can differ from the canonical path (e.g. when the original cwd was
+		// reached through a symlink).
+		canonical, err := cmdkit.ResolveCwd(cmd)
+		if err != nil {
+			return err
+		}
+		if err := cmd.Flags().Set("cwd", canonical); err != nil {
+			return err
+		}
+		missing, err := expireReportMissingStore(cmd, canonical)
+		if err != nil {
+			return err
+		}
+		if missing {
+			return nil
+		}
 		if !dryRun {
 			return expireSessions(cmd, age, false, yes, cmdkit.SetupAppLite)
 		}
-		return expireDryRunReadOnly(cmd, age)
+		return expireDryRunReadOnly(cmd, canonical, age)
 	}
 	return cmd
 }
 
-func expireDryRunReadOnly(cmd *cobra.Command, age time.Duration) error {
+// cwd is the canonical absolute working directory resolved by the command's
+// RunE, which also left the same canonical absolute value in the --cwd flag.
+// Downstream paths (SetupAppLite → ResolveCwd) re-resolve that flag, but a
+// canonical absolute value is idempotent: filepath.Abs returns it unchanged
+// and the process re-chdirs into the same directory, so the same selected
+// directory is used throughout.
+func expireReportMissingStore(cmd *cobra.Command, cwd string) (bool, error) {
+	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
+	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
+	if err != nil {
+		return false, fmt.Errorf("failed to resolve data directory: %w", err)
+	}
+	if _, err := os.Stat(storepath.ActivePath(dataDir)); err != nil {
+		if os.IsNotExist(err) {
+			fmt.Fprintf(cmd.OutOrStdout(), "no session store found in %s; nothing was created or changed\n", dataDir)
+			return true, nil
+		}
+		return false, fmt.Errorf("stat session store in %s: %w", dataDir, err)
+	}
+	return false, nil
+}
+
+func expireDryRunReadOnly(cmd *cobra.Command, cwd string, age time.Duration) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), expireSweepBudget)
 	defer cancel()
-	cwd, err := cmdkit.ResolveCwd(cmd)
-	if err != nil {
-		return err
-	}
 	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
 	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
 	if err != nil {
