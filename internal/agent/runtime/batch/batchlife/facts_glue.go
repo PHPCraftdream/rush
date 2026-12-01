@@ -1,4 +1,4 @@
-package batchmeta
+package batchlife
 
 import (
 	"strconv"

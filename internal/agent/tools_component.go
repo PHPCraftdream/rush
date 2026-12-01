@@ -828,7 +828,7 @@ func (p *toolsComponent) finishToolAssembly(ctx context.Context, filteredTools [
 					inv.AgentDepth = opts.MaxAgentDepth
 				}
 				inv.Policy.MessageID, inv.Policy.SupportsImages, inv.Policy.ModelName = inv.MessageID, tools.GetSupportsImagesFromContext(ctx), tools.GetModelNameFromContext(ctx)
-				inv.WaiterRank = batchGroupRanks[batchGroupDefault]
+				inv.WaiterRank = batchGroupRankOf(batchGroupDefault)
 				inv.Policy.FolderScope, inv.Policy.RunAllowlist = folderScopeSpecFrom(ctx), runAllowlistSpecFrom(ctx)
 				if opts := callOptionsFrom(ctx); opts != nil && opts.DiskBindingID != "" {
 					inv.Policy.DiskBindingID, inv.Policy.DiskProvider = opts.DiskBindingID, true

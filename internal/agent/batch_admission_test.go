@@ -260,9 +260,9 @@ func TestBatchAdmissionValidateSubmit(t *testing.T) {
 		// A profile object without a "" cap (as R11C may receive it) makes
 		// the validator's closure check fail closed, including for an edge
 		// targeting the default group.
-		noDefault := &BatchProfile{caps: map[string]int{
+		noDefault := batchinst.NewBatchProfileRaw(map[string]int{
 			batchGroupIO: 5, batchGroupCLIDriver: 1, batchGroupAgentDriver: 1,
-		}, global: 7}
+		}, 7)
 		err = ValidateSubmit(noDefault, batchValidCtx(2), []batchinst.DependencyEdge{{Group: batchGroupDefault, Root: "dep-a"}},
 			batchTestLeaf(batchdispatch.KindGeneric, "view", ""), 8, 500, nil)
 		require.ErrorIs(t, err, batchinst.ErrBatchGroupUncapped)
@@ -280,9 +280,9 @@ func TestBatchAdmissionValidateSubmit(t *testing.T) {
 
 	t.Run("uncapped classified leaf rejected", func(t *testing.T) {
 		t.Parallel()
-		noIO := &BatchProfile{caps: map[string]int{
+		noIO := batchinst.NewBatchProfileRaw(map[string]int{
 			batchGroupCLIDriver: 1, batchGroupAgentDriver: 1, batchGroupDefault: 1,
-		}, global: 3}
+		}, 3)
 		err := ValidateSubmit(noIO, batchValidCtx(2), nil, batchTestLeaf(batchdispatch.KindShell, "bash", ""), 8, 500, nil)
 		require.ErrorIs(t, err, batchinst.ErrBatchGroupUncapped)
 	})
