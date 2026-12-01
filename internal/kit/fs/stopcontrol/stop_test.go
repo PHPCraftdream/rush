@@ -2,7 +2,6 @@ package stopctl
 
 import (
 	"bufio"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -57,7 +56,7 @@ func TestRecordRoundTripPermissionsAndAtomicState(t *testing.T) {
 	if len(entries) != 2 {
 		t.Fatalf("target directory entries = %v, want stop record and persistent lock sidecar", entries)
 	}
-	wantLock := filepath.Base(lockPathForTest(filepath.Join(dir, FileName)))
+	wantLock := filepath.Base(sidecarLockPath(filepath.Join(dir, FileName)))
 	foundRecord, foundLock := false, false
 	for _, entry := range entries {
 		foundRecord = foundRecord || entry.Name() == FileName
@@ -69,15 +68,6 @@ func TestRecordRoundTripPermissionsAndAtomicState(t *testing.T) {
 	if !foundRecord || !foundLock {
 		t.Errorf("target directory entries = %v, want %s and %s", entries, FileName, wantLock)
 	}
-}
-
-func lockPathForTest(path string) string {
-	key, err := filepath.Abs(path)
-	if err != nil {
-		key = filepath.Clean(path)
-	}
-	digest := sha256.Sum256([]byte(key))
-	return key + "." + hex.EncodeToString(digest[:]) + ".lock"
 }
 
 func mustReadDir(t *testing.T, dir string) []os.DirEntry {
@@ -419,7 +409,7 @@ func TestCrossProcessLockInterleavingUsesHook(t *testing.T) {
 	firstDone := make(chan struct{})
 	go func() {
 		unlock, err := lockPathHook(path, func() {
-			lockPath := lockPathForTest(path)
+			lockPath := sidecarLockPath(path)
 			if _, err := os.Stat(lockPath); err != nil {
 				t.Errorf("persistent lock file missing before hook: %v", err)
 			}
@@ -449,7 +439,7 @@ func TestCrossProcessLockInterleavingUsesHook(t *testing.T) {
 	if err := <-secondDone; err != nil {
 		t.Fatal(err)
 	}
-	lockPath := lockPathForTest(path)
+	lockPath := sidecarLockPath(path)
 	if _, err := os.Stat(lockPath); err != nil {
 		t.Fatalf("persistent lock file missing after release: %v", err)
 	}
