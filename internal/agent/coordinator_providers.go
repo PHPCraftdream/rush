@@ -716,7 +716,7 @@ func (c *coordinator) sweepSessionState(ctx context.Context) {
 // delete can still lose the counter once (the cost is one extra gate
 // evaluation; the next pace re-records the hint).
 func (s *sessionStateComponent) sweepIdleSessions() int {
-	candidates := s.driverHints().idleCandidates()
+	candidates := s.driverHints().IdleCandidates()
 	dropped := 0
 	for _, id := range candidates {
 		if s.arb().gateHoldsHint(id) {
@@ -724,7 +724,7 @@ func (s *sessionStateComponent) sweepIdleSessions() int {
 		}
 		// Re-check under the lock: a driver may have arrived while the
 		// arbiter was asked.
-		if s.driverHints().dropIfIdle(id) {
+		if s.driverHints().DropIfIdle(id) {
 			dropped++
 		}
 	}

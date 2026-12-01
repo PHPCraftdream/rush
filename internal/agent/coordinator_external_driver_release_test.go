@@ -27,10 +27,10 @@ func TestReleaseExternalDriver_NonPersistentCoordinator_NeverReleases(t *testing
 
 	const sessID = "cli-root-session"
 	require.NoError(t, coord.ClaimExternalDriver(context.Background(), sessID))
-	require.True(t, coord.driverHints.isExternalDriver(sessID))
+	require.True(t, coord.driverHints.IsExternalDriver(sessID))
 
 	coord.ReleaseExternalDriver(context.Background(), sessID)
-	require.True(t, coord.driverHints.isExternalDriver(sessID),
+	require.True(t, coord.driverHints.IsExternalDriver(sessID),
 		"a non-persistent (CLI) coordinator must never release its external-driver marker")
 }
 
@@ -44,9 +44,9 @@ func TestReleaseExternalDriver_PersistentCoordinator_StillReleases(t *testing.T)
 
 	const sessID = "web-tab-session"
 	require.NoError(t, coord.ClaimExternalDriver(context.Background(), sessID))
-	require.True(t, coord.driverHints.isExternalDriver(sessID))
+	require.True(t, coord.driverHints.IsExternalDriver(sessID))
 
 	coord.ReleaseExternalDriver(context.Background(), sessID)
-	require.False(t, coord.driverHints.isExternalDriver(sessID),
+	require.False(t, coord.driverHints.IsExternalDriver(sessID),
 		"a persistent (web) coordinator must still release its external-driver marker normally")
 }
