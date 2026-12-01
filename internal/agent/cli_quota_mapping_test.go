@@ -16,24 +16,9 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/stretchr/testify/require"
-import (
-	"context"
-	"errors"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
-	"testing"
-	"time"
 
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
-	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
-
-	"charm.land/fantasy"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
-	"github.com/stretchr/testify/require"
-
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls")
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+)
 
 // Revert-check: removing mapCLIExitError in cliprovider.Stream must fail hard-wall checks; all wording here is synthetic, not captured CLI output.
 func TestSyntheticCLIQuotaPolicy(t *testing.T) {
