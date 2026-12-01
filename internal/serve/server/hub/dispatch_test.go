@@ -184,7 +184,7 @@ func TestDispatchQueueFullRepliesOverloadWithoutBlockingCaller(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 
-	overflowRaw := saturateUntilSteadyOverload(t, c, release)
+	overflowRaw := saturatePoolAndQueue(t, c, release)
 
 	var overflowMsg wire.WSMessage
 	require.NoError(t, json.Unmarshal(overflowRaw, &overflowMsg))
@@ -300,10 +300,9 @@ func TestDispatchControlDoesNotStarveWorkQueue(t *testing.T) {
 		close(c.workQueue)
 	})
 
-	// Saturate the queue+pool to steady-state overload — see
-	// saturateUntilSteadyOverload's doc for why a single overload reply
-	// isn't a reliable saturation signal under -race scheduling variance.
-	saturateUntilSteadyOverload(t, c, release)
+	// Saturate the pool and the queue exactly — see saturatePoolAndQueue's doc
+	// for why counting running workers beats waiting for overload replies.
+	saturatePoolAndQueue(t, c, release)
 
 	// Fire a burst of control-plane dispatches concurrently with the
 	// saturated work queue — none of this should affect the work queue's
@@ -369,32 +368,13 @@ func TestDispatchControlDoesNotStarveWorkQueue(t *testing.T) {
 	unblock()
 }
 
-// saturateUntilSteadyOverload dispatches "filler" items (name "filler",
-// msgID "filler-id") against c, one at a time, each blocking on <-release,
-// until it observes a run of steadyOverloadStreak consecutive overload
-// replies in a row with no successful admission in between. It returns the
-// raw bytes of the LAST overload reply in that streak.
-//
-// Why a streak, not just the first overload: under heavy -race scheduling
-// (many parallel tests contending for OS threads), a single early overload
-// reply can be a false signal that the pool/queue aren't actually
-// warmed up yet — even after warmUpWorkerPool's two-wave barrier, a probe
-// dispatch sent immediately after finding "the" overload has repeatedly
-// been observed (in this file's own iteration history — see the #612
-// test-fix notes) to be admitted into a queue that still had free slots,
-// proving the earlier overload was transient, not steady-state saturation.
-// Requiring several overloads in an unbroken row is a much stronger signal:
-// once genuinely saturated (workerPoolSize running on <-release forever +
-// workQueueDepth queued), EVERY subsequent dispatch must overload, forever,
-// until release closes — so a streak can only end by transitioning to
-// "still not saturated, one more got admitted", never by chance.
 // dispatchBounded calls c.dispatch and fails the test if it does not return
 // promptly, instead of letting a blocking admission hang the whole package.
 //
 // This exists because of how a regression here actually presents. Reverting
 // dispatch's select/default back to a plain blocking send makes the very
 // first filler that fills the queue block THIS goroutine forever, inside
-// saturateUntilSteadyOverload's loop -- before the caller ever reaches its
+// saturatePoolAndQueue's loop -- before the caller ever reaches its
 // own bounded probe further down. Measured: `go test ./internal/server/`
 // then ran until the 10-minute package timeout and reported
 // `panic: test timed out after 10m0s` with the goroutine parked in
@@ -420,38 +400,48 @@ func dispatchBounded(t *testing.T, c *Client, name, msgID string, fn func()) {
 	}
 }
 
-func saturateUntilSteadyOverload(t *testing.T, c *Client, release chan struct{}) []byte {
+// saturatePoolAndQueue puts c into a state where every further Dispatch must be
+// rejected, by exact accounting instead of a heuristic. It dispatches
+// workerPoolSize fillers one at a time, each reporting that it is running and
+// then blocking on <-release, and waits for that report before sending the next
+// one, so the queue is empty at every admission and the item is always accepted
+// and picked up by an idle worker. Once every worker is held it dispatches
+// workQueueDepth more fillers, which can only sit in the queue. Neither the
+// pool nor the queue can drain before release closes, so the next dispatch
+// overloads. It returns the raw reply to that next dispatch.
+//
+// This replaces a streak heuristic ("eight overloads in a row mean saturated").
+// The streak could end with a straggling worker taking a queued item AFTER the
+// streak had been declared steady; that opened a slot for the caller's probe,
+// which was admitted without any reply (seen on a slow Windows runner as
+// "frames seen: []"). Counting the running workers leaves no such window.
+func saturatePoolAndQueue(t *testing.T, c *Client, release chan struct{}) []byte {
 	t.Helper()
-	const steadyOverloadStreak = 8
-
-	streak := 0
-	var lastOverload []byte
-	const maxAttempts = (workerPoolSize + workQueueDepth) * 3
-	for i := 0; i < maxAttempts; i++ {
-		dispatchBounded(t, c, "filler", "filler-id", func() { <-release })
+	running := make(chan struct{}, workerPoolSize)
+	for i := 0; i < workerPoolSize; i++ {
+		dispatchBounded(t, c, "filler", "filler-id", func() {
+			running <- struct{}{}
+			<-release
+		})
 		select {
-		case raw := <-c.send:
-			var m wire.WSMessage
-			if json.Unmarshal(raw, &m) == nil && m.Type == wire.EventError {
-				streak++
-				lastOverload = raw
-				if streak >= steadyOverloadStreak {
-					return lastOverload
-				}
-				continue
-			}
-			// Got a non-overload frame unexpectedly (shouldn't happen for
-			// "filler" dispatches) — treat as a broken streak, same as an
-			// admission, and keep going.
-			streak = 0
-		default:
-			// Admitted (no reply at all) — resets the streak; the pool/queue
-			// had a free slot this time, so saturation isn't steady yet.
-			streak = 0
+		case <-running:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("filler %d of %d never started: the worker pool did not pick up an admitted item", i+1, workerPoolSize)
 		}
 	}
-	t.Fatalf("never observed %d consecutive overload replies within %d filler dispatches — "+
-		"queue+pool did not reach steady saturation", steadyOverloadStreak, maxAttempts)
+	for i := 0; i < workQueueDepth; i++ {
+		dispatchBounded(t, c, "filler", "filler-id", func() { <-release })
+	}
+	require.Equal(t, workQueueDepth, len(c.workQueue), "with every worker held, the queue must hold exactly workQueueDepth waiting fillers")
+	require.Empty(t, c.send, "admitted fillers must not produce any reply")
+
+	dispatchBounded(t, c, "filler", "filler-id", func() { <-release })
+	select {
+	case raw := <-c.send:
+		return raw
+	case <-time.After(5 * time.Second):
+		t.Fatal("a dispatch into a full pool and queue produced no overload reply")
+	}
 	return nil
 }
 
