@@ -215,7 +215,7 @@ func TestBatchWorkInventoryPerFamilyFlagOn(t *testing.T) {
 		if inv.Delivery.Window != want.window {
 			t.Fatalf("%s: window %q want %q", name, inv.Delivery.Window, want.window)
 		}
-		if inv.WaiterRank != batchGroupRanks[batchGroupIO] {
+		if inv.WaiterRank != batchGroupRankOf(batchGroupIO) {
 			t.Fatalf("%s: waiter rank %d", name, inv.WaiterRank)
 		}
 	}

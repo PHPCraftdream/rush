@@ -157,6 +157,44 @@ func TestCoordinatorHasOpenOnceWakeSchedule(t *testing.T) {
 	require.False(t, ok, "a loop never holds the run open (operator decision)")
 }
 
+// TestCoordinatorCancelLoopWakeSchedulesDelegates: the root coordinator's
+// CancelLoopWakeSchedules is a thin delegate to the wakectl wakeComponent —
+// it must cancel exactly the active loop schedules owned by the requested
+// session through the shared worker's store and report the same exact count.
+// Revert-check: TestCoordinatorCancelLoopWakeSchedulesDelegates asserts the
+// coordinator's CancelLoopWakeSchedules delegates to the wakectl wake
+// component and reports the exact cancel count.
+func TestCoordinatorCancelLoopWakeSchedulesDelegates(t *testing.T) {
+	fx := newSchedFx(t)
+	c := &coordinator{wakeScheduler: fx.scheduler()}
+	loopA, err := fx.store.CreateSchedule(fx.ctx, sessionwake.CreateWakeScheduleParams{
+		Owner: "sess-1", Kind: sessionwake.WakeKindLoop, Message: "loop A",
+		RunAt: fx.now().Add(300 * time.Second), Every: 300 * time.Second,
+	}, fx.now())
+	require.NoError(t, err)
+	loopB, err := fx.store.CreateSchedule(fx.ctx, sessionwake.CreateWakeScheduleParams{
+		Owner: "sess-1", Kind: sessionwake.WakeKindLoop, Message: "loop B",
+		RunAt: fx.now().Add(300 * time.Second), Every: 300 * time.Second,
+	}, fx.now())
+	require.NoError(t, err)
+	otherLoop, err := fx.store.CreateSchedule(fx.ctx, sessionwake.CreateWakeScheduleParams{
+		Owner: "sess-2", Kind: sessionwake.WakeKindLoop, Message: "other loop",
+		RunAt: fx.now().Add(300 * time.Second), Every: 300 * time.Second,
+	}, fx.now())
+	require.NoError(t, err)
+
+	// The coordinator must satisfy the optional LoopWakeCanceler contract.
+	canceler, ok := any(c).(LoopWakeCanceler)
+	require.True(t, ok, "coordinator must implement LoopWakeCanceler")
+
+	n, err := canceler.CancelLoopWakeSchedules(fx.ctx, "sess-1")
+	require.NoError(t, err)
+	require.Equal(t, 2, n, "exactly the two active loops of sess-1")
+	require.Equal(t, "cancelled", fx.schedule(loopA.ID).State)
+	require.Equal(t, "cancelled", fx.schedule(loopB.ID).State)
+	require.Equal(t, "active", fx.schedule(otherLoop.ID).State, "another session's loop must be preserved")
+}
+
 // TestWakeFiredNoticeIsNotAHumanMessage: the wake_fired notice must reach
 // the provider history as a system event, not a human turn — the same
 // BackgroundJobNotice/AutoResumed marking every other wake=1 session

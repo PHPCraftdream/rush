@@ -95,7 +95,7 @@ func batchOwnedControl(t *testing.T, env *batchInventoryEnv, p *BatchProfile) *i
 }
 
 func batchTestModelInv(env *batchInventoryEnv, call string) BatchInvocation {
-	return BatchInvocation{SessionID: env.sessionID, MessageID: "msg", CallID: call, RegistryID: env.registryID, Origin: "coordinator", WaiterRank: batchGroupRanks[batchGroupDefault], Delivery: batchDeliveryChoice{Mode: batchDeliveryDetached}, Policy: batchLeafPolicyContext{RegistryID: env.registryID, RestrictedToolset: "view"}}
+	return BatchInvocation{SessionID: env.sessionID, MessageID: "msg", CallID: call, RegistryID: env.registryID, Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupDefault), Delivery: batchDeliveryChoice{Mode: batchDeliveryDetached}, Policy: batchLeafPolicyContext{RegistryID: env.registryID, RestrictedToolset: "view"}}
 }
 
 func TestModelBatchRunHonorsIOGroupLimit(t *testing.T) {
