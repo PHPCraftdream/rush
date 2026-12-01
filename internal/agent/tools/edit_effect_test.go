@@ -123,14 +123,14 @@ func TestEditMultipleMatchesProofRequiresSentinelAndNoRefresh(t *testing.T) {
 		refreshed bool
 		proof     bool
 	}{
-		{"typed", errEditMultipleMatches, false, true},
-		{"generic same text", errors.New(errEditMultipleMatches.Error()), false, false},
-		{"typed refreshed", errEditMultipleMatches, true, false},
-		{"generic missing same text", errors.New(errEditOldStringNotFound.Error()), false, false},
+		{"typed", ErrEditMultipleMatches, false, true},
+		{"generic same text", errors.New(ErrEditMultipleMatches.Error()), false, false},
+		{"typed refreshed", ErrEditMultipleMatches, true, false},
+		{"generic missing same text", errors.New(ErrEditOldStringNotFound.Error()), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			response := editReplacementErrorResponse(tc.err, tc.refreshed)
+			response := EditReplacementErrorResponse(tc.err, tc.refreshed)
 			require.True(t, response.IsError)
 			require.Equal(t, tc.err.Error(), response.Content)
 			if !tc.proof {

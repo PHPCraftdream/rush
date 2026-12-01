@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	toolsfs "github.com/PHPCraftdream/rush/internal/agent/tools/fs"
+
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
@@ -49,11 +51,11 @@ func TestDiskProviderIdentityPredicatesHandleNonComparableValues(t *testing.T) {
 // the same []SearchLine shape OSDisk.Search produces, so a test can
 // compare the two without caring about map iteration order (callers use
 // require.ElementsMatch).
-func flattenFileHits(files map[string]*fsGrepFileHits) []SearchLine {
+func flattenFileHits(files map[string]*toolsfs.FSGrepFileHits) []SearchLine {
 	var lines []SearchLine
 	for path, collector := range files {
-		for lineNum, line := range collector.lines {
-			lines = append(lines, SearchLine{Path: path, Line: lineNum, Text: line.text, Hit: line.hit})
+		for lineNum, line := range collector.Lines {
+			lines = append(lines, SearchLine{Path: path, Line: lineNum, Text: line.Text, Hit: line.Hit})
 		}
 	}
 	return lines
@@ -279,7 +281,7 @@ func TestOSDisk_FindMatchesGlobFiles(t *testing.T) {
 	got, err := OSDisk().Find(t.Context(), FindRequest{Pattern: "**/*.txt", Dir: dir, Limit: 100})
 	require.NoError(t, err)
 
-	wantPaths, wantTruncated, err := globFiles(t.Context(), "**/*.txt", dir, 100)
+	wantPaths, wantTruncated, err := toolsfs.GlobFiles(t.Context(), "**/*.txt", dir, 100)
 	require.NoError(t, err)
 
 	// The fallback engine (always used under go test) sorts by ModTime,
@@ -307,9 +309,9 @@ func TestOSDisk_SearchReproducesFallbackWindows(t *testing.T) {
 	lines[19] = "line 20 needle"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "code.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644))
 
-	wantFiles := map[string]*fsGrepFileHits{}
-	wantBudget := newFSGrepBudget()
-	require.NoError(t, fsGrepSearchContext(t.Context(), "needle", dir, "", 2, wantFiles, &wantBudget))
+	wantFiles := map[string]*toolsfs.FSGrepFileHits{}
+	wantBudget := toolsfs.NewFSGrepBudget()
+	require.NoError(t, toolsfs.FSGrepSearchContext(t.Context(), "needle", dir, "", 2, wantFiles, &wantBudget))
 	want := flattenFileHits(wantFiles)
 	require.NotEmpty(t, want)
 
@@ -338,9 +340,9 @@ func TestOSDisk_SearchWithRealRipgrepAgreesWithFallback(t *testing.T) {
 	// Run the real rg binary directly (bypassing the testing.Testing()
 	// guard in toolcore.GetRg), mirroring fs_grep_test.go's own precedent.
 	cmd := toolcore.BuildRgSearchCmd(t.Context(), rgPath, "needle", dir, "", 2)
-	rgFiles := map[string]*fsGrepFileHits{}
-	rgBudget := newFSGrepBudget()
-	require.NoError(t, runRipgrepContextSearch(t.Context(), cmd, rgFiles, &rgBudget))
+	rgFiles := map[string]*toolsfs.FSGrepFileHits{}
+	rgBudget := toolsfs.NewFSGrepBudget()
+	require.NoError(t, toolsfs.RunRipgrepContextSearch(t.Context(), cmd, rgFiles, &rgBudget))
 	want := flattenFileHits(rgFiles)
 	require.NotEmpty(t, want)
 
@@ -369,5 +371,5 @@ func TestOSDisk_SearchHonoursMaxLinesHint(t *testing.T) {
 
 func TestDiskOrOS_NilIsTheRealDisk(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, OSDisk(), diskOrOS(nil))
+	require.Equal(t, OSDisk(), toolsfs.DiskOrOS(nil))
 }
