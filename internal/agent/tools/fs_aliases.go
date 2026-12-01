@@ -52,7 +52,6 @@ type (
 	ViewParams                 = fs.ViewParams
 	ViewPermissionsParams      = fs.ViewPermissionsParams
 	ViewResourceType           = fs.ViewResourceType
-	ViewResourceUnset          = fs.ViewResourceUnset
 	ViewResponseMetadata       = fs.ViewResponseMetadata
 	GlobParams                 = fs.GlobParams
 	GlobResponseMetadata       = fs.GlobResponseMetadata
@@ -60,8 +59,6 @@ type (
 	LSParams                   = fs.LSParams
 	LSPermissionsParams        = fs.LSPermissionsParams
 	NodeType                   = fs.NodeType
-	NodeTypeFile               = fs.NodeTypeFile
-	NodeTypeDirectory          = fs.NodeTypeDirectory
 	TreeNode                   = fs.TreeNode
 	LSResponseMetadata         = fs.LSResponseMetadata
 
@@ -103,6 +100,9 @@ const (
 	WriteToolName                = fs.WriteToolName
 	ViewToolName                 = fs.ViewToolName
 	ViewResourceSkill            = fs.ViewResourceSkill
+	ViewResourceUnset            = fs.ViewResourceUnset
+	NodeTypeFile                 = fs.NodeTypeFile
+	NodeTypeDirectory            = fs.NodeTypeDirectory
 	MaxViewSize                  = fs.MaxViewSize
 	DefaultReadLimit             = fs.DefaultReadLimit
 	MaxLineLength                = fs.MaxLineLength
