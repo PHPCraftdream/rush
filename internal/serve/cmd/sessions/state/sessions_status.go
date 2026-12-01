@@ -32,6 +32,7 @@ import (
 	session "github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/spf13/cobra"
 )
 
@@ -105,10 +106,25 @@ type sessionStatusProcess struct {
 }
 
 // sessionStatusLastTool names the newest tool call and how long ago its
-// message was persisted.
+// message was persisted. StepCanceled marks a call whose step ended
+// canceled: fantasy runs tools only after a step's stream completes, so
+// such a call never executed.
 type sessionStatusLastTool struct {
-	Name       string `json:"name"`
-	AgeSeconds int64  `json:"age_seconds"`
+	Name         string `json:"name"`
+	AgeSeconds   int64  `json:"age_seconds"`
+	StepCanceled bool   `json:"step_canceled,omitempty"`
+}
+
+// sessionStatusModelStep describes the newest assistant message while it
+// is still unfinished: what the model is doing in the step in flight.
+// State is "waiting" (no output yet), "reasoning", "writing" or
+// "tool_input" (a tool call is still streaming its arguments).
+type sessionStatusModelStep struct {
+	State          string `json:"state"`
+	Tool           string `json:"tool,omitempty"`
+	Seconds        int64  `json:"seconds"`
+	ReasoningChars int    `json:"reasoning_chars"`
+	TextChars      int    `json:"text_chars"`
 }
 
 // sessionStatusChildren summarizes the session's delegation tree. The
@@ -140,16 +156,17 @@ type sessionStatusBatch struct {
 // sessionStatusReport is the snapshot: the JSON wire shape of
 // `rush sessions status <id> --json` and the struct the text renderer reads.
 type sessionStatusReport struct {
-	SessionID            string                 `json:"session_id"`
-	Phase                string                 `json:"phase"`
-	Process              sessionStatusProcess   `json:"process"`
-	LastTool             *sessionStatusLastTool `json:"last_tool"`
-	SecondsSinceActivity *int64                 `json:"seconds_since_activity"`
-	Children             sessionStatusChildren  `json:"children"`
-	Batch                sessionStatusBatch     `json:"batch"`
-	ExitReason           string                 `json:"exit_reason,omitempty"`
-	Sources              []string               `json:"sources"`
-	Notes                []string               `json:"notes,omitempty"`
+	SessionID            string                  `json:"session_id"`
+	Phase                string                  `json:"phase"`
+	Process              sessionStatusProcess    `json:"process"`
+	LastTool             *sessionStatusLastTool  `json:"last_tool"`
+	ModelStep            *sessionStatusModelStep `json:"model_step"`
+	SecondsSinceActivity *int64                  `json:"seconds_since_activity"`
+	Children             sessionStatusChildren   `json:"children"`
+	Batch                sessionStatusBatch      `json:"batch"`
+	ExitReason           string                  `json:"exit_reason,omitempty"`
+	Sources              []string                `json:"sources"`
+	Notes                []string                `json:"notes,omitempty"`
 }
 
 func sessionsStatusCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Command) (*app.App, error)) error {
@@ -212,9 +229,10 @@ func sessionsStatusSnapshot(ctx context.Context, a *app.App, dataDir, sessionID 
 		rep.Process = sessionsStatusProcessBlock(facts, &notes)
 	}
 
-	// Last tool: the newest ToolCall part across the session's messages.
-	lastTool, msgsRead := sessionsStatusLastTool(ctx, a, sessionID, now, &notes)
-	rep.LastTool = lastTool
+	// Last tool and the step in flight, from one read of the messages.
+	msgs, msgsRead := sessionsStatusMessages(ctx, a, sessionID, &notes)
+	rep.LastTool = sessionsStatusLastTool(msgs, now)
+	rep.ModelStep = sessionsStatusModelStep(msgs, now)
 
 	// Freshness: the freshest of the call-tree activity (sub-agent aware)
 	// and the session lock heartbeat mtime. The field never names the
@@ -437,14 +455,10 @@ func sessionsStatusProcessBlock(f sessionfacts.ActivityFacts, notes *[]string) s
 	return p
 }
 
-// sessionsStatusLastTool scans the session's messages for the newest
-// ToolCall part: message recency is latestMessageUnix (created/updated,
-// the timestamp that moves during an in-flight turn), and within a
-// message the last call in part order wins. A nil message service or a
-// failed read yields nil plus a note; a session that never made a tool
-// call yields nil with no note (verifiable absence, not an error). The
-// second return value reports whether the message read succeeded at all.
-func sessionsStatusLastTool(ctx context.Context, a *app.App, sessionID string, now time.Time, notes *[]string) (*sessionStatusLastTool, bool) {
+// sessionsStatusMessages reads the session's messages once for the last
+// tool and the step in flight. A nil message service or a failed read
+// yields nil plus a note; the bool reports whether the read succeeded.
+func sessionsStatusMessages(ctx context.Context, a *app.App, sessionID string, notes *[]string) ([]message.Message, bool) {
 	if a.Messages == nil {
 		*notes = append(*notes, "messages could not be read: no message service")
 		return nil, false
@@ -454,8 +468,18 @@ func sessionsStatusLastTool(ctx context.Context, a *app.App, sessionID string, n
 		*notes = append(*notes, fmt.Sprintf("messages could not be read: %v", err))
 		return nil, false
 	}
+	return msgs, true
+}
+
+// sessionsStatusLastTool picks the newest ToolCall part: message recency
+// is latestMessageUnix (created/updated, the timestamp that moves during
+// an in-flight turn), and within a message the last call in part order
+// wins. A session that never made a tool call yields nil (verifiable
+// absence, not an error).
+func sessionsStatusLastTool(msgs []message.Message, now time.Time) *sessionStatusLastTool {
 	var newestUnix int64
 	var name string
+	canceled := false
 	found := false
 	for i := range msgs {
 		calls := msgs[i].ToolCalls()
@@ -467,13 +491,65 @@ func sessionsStatusLastTool(ctx context.Context, a *app.App, sessionID string, n
 			found = true
 			newestUnix = ts
 			name = calls[len(calls)-1].Name
+			canceled = msgs[i].FinishReason() == message.FinishReasonCanceled
 		}
 	}
 	if !found {
-		return nil, true
+		return nil
 	}
 	age := int64(now.Sub(time.Unix(newestUnix, 0)).Seconds())
-	return &sessionStatusLastTool{Name: name, AgeSeconds: age}, true
+	return &sessionStatusLastTool{Name: name, AgeSeconds: age, StepCanceled: canceled}
+}
+
+// sessionsStatusModelStep reports the newest assistant message when it is
+// still unfinished, so a long reasoning step reads as the model working,
+// not as a stall behind the previous step's tool call. The age counts
+// from the reasoning start when the provider stamped one, else from the
+// message creation.
+func sessionsStatusModelStep(msgs []message.Message, now time.Time) *sessionStatusModelStep {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Role != message.Assistant {
+			continue
+		}
+		if m.IsFinished() {
+			return nil
+		}
+		reasoning := m.ReasoningContent()
+		step := &sessionStatusModelStep{
+			State:          "waiting",
+			ReasoningChars: len(m.FullReasoningText()),
+			TextChars:      len(m.FullText()),
+		}
+		start := m.CreatedAt
+		if reasoning.StartedAt > 0 {
+			start = reasoning.StartedAt
+		}
+		step.Seconds = max(int64(now.Sub(time.Unix(start, 0)).Seconds()), 0)
+		switch {
+		case streamingToolCall(m) != "":
+			step.State = "tool_input"
+			step.Tool = streamingToolCall(m)
+		case step.TextChars > 0:
+			step.State = "writing"
+		case step.ReasoningChars > 0 || reasoning.StartedAt > 0:
+			step.State = "reasoning"
+		}
+		return step
+	}
+	return nil
+}
+
+// streamingToolCall names the last tool call of m whose arguments are
+// still streaming, or "".
+func streamingToolCall(m message.Message) string {
+	calls := m.ToolCalls()
+	for i := len(calls) - 1; i >= 0; i-- {
+		if !calls[i].Finished {
+			return calls[i].Name
+		}
+	}
+	return ""
 }
 
 // sessionsStatusSubSessionTotal counts the DISTINCT descendant sessions
@@ -553,11 +629,16 @@ func renderSessionsStatusReport(w io.Writer, rep sessionStatusReport) {
 		fmt.Fprintln(w, "driver pid: (none)")
 	}
 	if rep.LastTool != nil {
-		fmt.Fprintf(w, "last tool: %s %s ago\n",
-			rep.LastTool.Name, sesskit.FormatDurationShort(time.Duration(rep.LastTool.AgeSeconds)*time.Second))
+		suffix := ""
+		if rep.LastTool.StepCanceled {
+			suffix = " (its step was canceled; the call never ran)"
+		}
+		fmt.Fprintf(w, "last tool: %s %s ago%s\n",
+			rep.LastTool.Name, sesskit.FormatDurationShort(time.Duration(rep.LastTool.AgeSeconds)*time.Second), suffix)
 	} else {
 		fmt.Fprintln(w, "last tool: (none)")
 	}
+	fmt.Fprintf(w, "model step: %s\n", modelStepLine(rep.ModelStep))
 	if rep.SecondsSinceActivity != nil {
 		fmt.Fprintf(w, "quiet for: %ds\n", *rep.SecondsSinceActivity)
 	} else {
@@ -594,5 +675,23 @@ func renderSessionsStatusReport(w io.Writer, rep sessionStatusReport) {
 	}
 	for _, n := range rep.Notes {
 		fmt.Fprintf(w, "note: %s\n", n)
+	}
+}
+
+// modelStepLine renders the step in flight for the text output.
+func modelStepLine(step *sessionStatusModelStep) string {
+	if step == nil {
+		return "(none in flight)"
+	}
+	age := sesskit.FormatDurationShort(time.Duration(step.Seconds) * time.Second)
+	switch step.State {
+	case "tool_input":
+		return fmt.Sprintf("streaming the arguments of tool call %s, step started %s ago", step.Tool, age)
+	case "writing":
+		return fmt.Sprintf("writing the answer for %s (%d chars so far)", age, step.TextChars)
+	case "reasoning":
+		return fmt.Sprintf("reasoning for %s (%d reasoning chars, no answer or tool call yet)", age, step.ReasoningChars)
+	default:
+		return fmt.Sprintf("waiting for the first output for %s", age)
 	}
 }
