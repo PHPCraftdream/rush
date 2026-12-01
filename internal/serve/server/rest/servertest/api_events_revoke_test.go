@@ -1,9 +1,12 @@
-package server
+package servertest
 
 import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 
 	"github.com/PHPCraftdream/rush/internal/config"
 )
@@ -25,10 +28,10 @@ func (revokedTokenVerifier) ShowAPIToken(string) (config.APIToken, error) {
 
 func TestAPIEventsRevocationTickerClosesOnRevokedPrincipal(t *testing.T) {
 	ticker := revokeTicker{ch: make(chan time.Time, 1)}
-	principal := NewVerifiablePrincipal("deadbeef", revokedTokenVerifier{}, func(time.Duration) Ticker { return ticker })
+	principal := apiauth.NewVerifiablePrincipal("deadbeef", revokedTokenVerifier{}, func(time.Duration) apiauth.Ticker { return ticker })
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	closed := apiSSERevocation(ctx, principal)
+	closed := api.APISSERevocation(ctx, principal)
 	ticker.ch <- time.Now()
 	select {
 	case <-closed:
