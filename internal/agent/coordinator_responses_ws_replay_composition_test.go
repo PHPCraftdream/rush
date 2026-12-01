@@ -27,35 +27,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
-import (
-	"context"
-	"errors"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
 
-	"charm.land/catwalk/pkg/catwalk"
-	"charm.land/fantasy"
-	"charm.land/fantasy/providers/openai"
-	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/responsesws"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
-	"github.com/PHPCraftdream/rush/internal/config"
-	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
-	"github.com/PHPCraftdream/rush/internal/store/message"
-	"github.com/gorilla/websocket"
-	"github.com/stretchr/testify/require"
-
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls")
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+)
 
 const coordinatorReplayFirstPrompt = "Carry out the requested side effect, then answer the user."
 

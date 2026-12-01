@@ -35,6 +35,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	mcp "github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
@@ -44,6 +45,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // Provider client construction, per-provider options, credential refresh,
@@ -844,3 +846,24 @@ func (s *sessionStateComponent) sweepSessionState(ctx context.Context) {
 	s.host.sweepArbiterEntries()
 	s.host.sweepDeletedSessionState(ctx)
 }
+
+// continuationPrompt is a dispatch adapter: implementation lives in
+// runtime/policy/retrycls (lane agentretry).
+func continuationPrompt(prompt string, partial message.Message) string {
+	return retrycls.ContinuationPrompt(prompt, partial)
+}
+
+// isRateLimitError is a dispatch adapter: implementation lives in
+// runtime/policy/retrycls (lane agentretry).
+func isRateLimitError(err error) bool { return retrycls.IsRateLimitError(err) }
+
+// rateLimitWaitFor is a dispatch adapter: implementation lives in
+// runtime/policy/retrycls (lane agentretry).
+func rateLimitWaitFor(err error, prior int) time.Duration {
+	return retrycls.RateLimitWaitFor(err, prior)
+}
+
+// IsContinuationPrompt is the exported continuation-prompt recognizer
+// (implementation: runtime/policy/retrycls.IsContinuationPrompt, lane
+// agentretry); kept as the package's public API for internal/app.
+func IsContinuationPrompt(text string) bool { return retrycls.IsContinuationPrompt(text) }

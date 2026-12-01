@@ -24,7 +24,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
@@ -609,7 +608,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			// createdUserMessageID is intentionally NOT reused here — the
 			// continuation is a new logical turn, not an edit of the
 			// original request.
-			trackCall.Prompt = retrycls.ContinuationPrompt(prompt, partial)
+			trackCall.Prompt = continuationPrompt(prompt, partial)
 			trackCall.ExistingMessageID = ""
 		} else {
 			if !c.shouldRetryTurn(ctx, sessionID, originalErr, attemptAssistantMsgID) {
@@ -626,7 +625,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 				trackCall.ExistingMessageID = createdUserMessageID
 			}
 		}
-		if retrycls.IsRateLimitError(originalErr) {
+		if isRateLimitError(originalErr) {
 			// A non-quota 429 retries on its OWN budget: Retry-After when
 			// the provider sent one, else exponential, never counted
 			// against maxRetries. Explicit stream_stall_retries=0 (and a
@@ -634,7 +633,7 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			if maxRetries == 0 {
 				break
 			}
-			wait := retrycls.RateLimitWaitFor(originalErr, rateLimitWaits)
+			wait := rateLimitWaitFor(originalErr, rateLimitWaits)
 			deadline := time.Now().Add(wait)
 			slog.Warn(
 				"coordinator: provider rate limit, waiting before next attempt",

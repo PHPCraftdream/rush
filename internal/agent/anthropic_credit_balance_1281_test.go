@@ -16,24 +16,9 @@ import (
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 	"github.com/stretchr/testify/require"
-import (
-	"context"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"strings"
-	"testing"
-	"time"
 
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
-	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
-
-	"charm.land/fantasy"
-	"charm.land/fantasy/providers/anthropic"
-	"github.com/stretchr/testify/require"
-
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls")
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+)
 
 // Revert-check: Pins cli_active_work.go:22-24's captured billing recognition.
 func TestAnthropicCreditBalance1281(t *testing.T) {
