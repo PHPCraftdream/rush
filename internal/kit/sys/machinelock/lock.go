@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
@@ -90,7 +91,10 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 	if err := writeJSONExclusive(wpath, waiter); err != nil {
 		return nil, err
 	}
-	defer os.Remove(wpath)
+	// Retried like the holder record: another waiter's poll reading this file
+	// makes a plain remove fail on Windows, and a stale record of a live process
+	// would head the FIFO and starve every later waiter.
+	defer func() { _ = removeRetry(wpath) }()
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	for {
@@ -110,9 +114,9 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 				record.Checkout, _ = os.Getwd()
 			}
 			lockPath := filepath.Join(base, "holder.json")
-			if err := writeJSONExclusive(lockPath, record); err == nil {
+			if err := createHolderRecord(lockPath, record); err == nil {
 				return &Handle{path: lockPath, token: record.Token}, nil
-			} else if !errors.Is(err, os.ErrExist) {
+			} else if !errors.Is(err, os.ErrExist) && !transientCreateError(err) {
 				return nil, err
 			}
 			var held Record
@@ -128,6 +132,29 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+// createHolderRecord creates the holder record; a variable so a test can make
+// the create fail the way Windows does while the previous record is torn down.
+var createHolderRecord = writeJSONExclusive
+
+// Windows errors that mean the holder record is still being torn down.
+const (
+	errAccessDenied     syscall.Errno = 5
+	errSharingViolation syscall.Errno = 32
+)
+
+// transientCreateError reports a Windows create failure that only means the
+// previous holder record is not gone yet: a file deleted while another handle
+// stays open lingers in the delete-pending state, and creating over it fails
+// with access denied or a sharing violation instead of "already exists". The
+// waiter polls again; any other error still ends Acquire.
+func transientCreateError(err error) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	var errno syscall.Errno
+	return errors.As(err, &errno) && (errno == errAccessDenied || errno == errSharingViolation)
 }
 
 // Release releases the lock if this handle still owns it.
