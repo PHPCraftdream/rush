@@ -130,7 +130,7 @@ func TestDrainGate_PaidDormancy_NewFactDoesNotReopen(t *testing.T) {
 	// A refusal note (a queued Drain the lock refused) sets hintOpens; the
 	// dormant paid gate must not be reopened by the next fact through it.
 	f.coord.noteDrainRefused(f.sessID, errors.New("lock busy"))
-	f.coord.driverHints.bumpHint(f.sessID)
+	f.coord.driverHints.BumpHint(f.sessID)
 	require.NoError(t, f.wake(ctx, true))
 	f.waitDrainIdle()
 	require.EqualValues(t, 3, f.requests.Load(), "a refusal note does not make a paid-dormant gate hint-openable")

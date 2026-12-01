@@ -186,7 +186,7 @@ func inventoryMCPResolver(deps *BatchInstallDeps) {
 func (e *batchInventoryEnv) invoke(callID, toolName string) (fantasy.ToolResponse, error) {
 	inv := BatchInvocation{
 		SessionID: e.sessionID, MessageID: "msg-1", RegistryID: e.registryID,
-		Origin: "coordinator", WaiterRank: batchGroupRanks[batchGroupIO],
+		Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupIO),
 		Policy: batchLeafPolicyContext{RegistryID: e.registryID, RestrictedToolset: e.registryID},
 	}
 	return e.install.Runtime.Invoke(e.ctx, inv, e.leaf, fantasy.ToolCall{ID: callID, Name: toolName, Input: `{"p":1}`})

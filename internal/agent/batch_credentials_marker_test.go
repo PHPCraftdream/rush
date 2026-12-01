@@ -57,7 +57,7 @@ func markerCaptureInvocation(env *markerModelControlEnv) BatchInvocation {
 	return BatchInvocation{
 		SessionID: env.sessionID, MessageID: "message", RegistryID: env.registryID,
 		Origin: "coordinator", CallID: "call-mc",
-		WaiterRank: batchGroupRanks[batchGroupAgentDriver],
+		WaiterRank: batchGroupRankOf(batchGroupAgentDriver),
 		Delivery:   batchDeliveryChoice{Mode: batchDeliveryDetached},
 		Policy: batchLeafPolicyContext{
 			RegistryID: env.registryID, RestrictedToolset: env.fingerprint,

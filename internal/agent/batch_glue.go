@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/subagents"
@@ -17,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -522,8 +524,8 @@ func (g *batchCutoverGlueComponent) readTurnFactsBatch(ctx context.Context, fact
 		}
 	}
 	f.Gate = s.Gate
-	f.Gate.HintNow = h.batchGlueDriverHints().hintSeqOf(sessionID)
-	f.Session.ExternallyDrivenSelf = h.batchGlueDriverHints().isExternalDriver(sessionID)
+	f.Gate.HintNow = h.batchGlueDriverHints().HintSeqOf(sessionID)
+	f.Session.ExternallyDrivenSelf = h.batchGlueDriverHints().IsExternalDriver(sessionID)
 	return f, nil
 }
 
@@ -661,4 +663,165 @@ func (c *coordinator) batchHeldQuestionResumeRefusal(ctx context.Context, owner,
 // read fails, or no route exists.
 func (c *coordinator) batchHeldQuestionResumeHint(ctx context.Context, owner string) string {
 	return newBatchCutoverGlueComponent(c).batchHeldQuestionResumeHint(ctx, owner)
+}
+
+// ---- batch_cutover_facts_node.go (moved to batchlife 2026-11-30): retained
+// coordinator-binding glue and root aliases ----
+
+// BatchCutoverFacts is the R12-E single fact-source seam for the job-batches
+// cutover: the terminal/debt/scope/reaction/wake questions the pre-cutover
+// consumers direct at the async_jobs ledger. The node-backed implementation
+// is the only source: it reads batch_nodes/batch outbox/session_notices only
+// and never touches async_jobs (the legacy adapter is gone). Wake schedules
+// and session driver markers are retained host infrastructure and stay on
+// their existing readers.
+// BatchCutoverFacts is retained as a root-package alias for its anchored
+// coordinator, supervision, drain, adapter, and test callers.
+type BatchCutoverFacts = agentcall.BatchCutoverFacts
+
+// ErrBatchFactsSourceUnavailable marks a permanently unavailable batch
+// facts node source (missing binding or missing node-source dependency).
+// It is a terminal condition: callers must surface it as an error, never
+// retry it.
+var ErrBatchFactsSourceUnavailable = batchlife.ErrBatchFactsUnavailable
+
+// Root-private aliases for the node-backed facts implementation now owned
+// by batchlife (batch_cutover_facts_node.go moved 2026-11-30, lane
+// agentbatch): the root names above stay identical for their anchored
+// callers and tests.
+type unknownBatchCutoverFacts = batchlife.UnknownBatchCutoverFacts
+
+type nodeBatchCutoverFacts = batchlife.NodeBatchCutoverFacts
+
+var errBatchFactsUnavailable = batchlife.ErrBatchFactsUnavailable
+
+// NewBatchCutoverNodeFacts builds the flag-ON fact source over one batch
+// store, its live reader and the store's writer conn (the same *sql.DB
+// session.NewBatchStore wraps; R12-H wiring passes it as the third
+// argument). A nil live reader degrades liveness answers to conservative
+// "live" (never idle); a nil store fails every debt answer; a nil writer
+// only degrades DebtToolCallIDs (the settle marker falls back to the
+// provider-error wording).
+func NewBatchCutoverNodeFacts(store *session.BatchStore, live *session.BatchLiveReader, writer *sql.DB) BatchCutoverFacts {
+	return batchlife.NewBatchCutoverNodeFacts(store, live, writer)
+}
+
+// coordinatorBatchCutoverFactsBindings maps a *coordinator onto its
+// explicitly bound fact source (R12-H wiring at install time).
+var coordinatorBatchCutoverFactsBindings sync.Map
+
+// BindCoordinatorBatchCutoverFacts binds one coordinator to the node-backed
+// fact source. R12-H calls this beside BindCoordinatorBatchRuntime, e.g.
+// BindCoordinatorBatchCutoverFacts(c, NewBatchCutoverNodeFacts(store, live,
+// writer)). nil facts is ignored.
+func BindCoordinatorBatchCutoverFacts(c Coordinator, facts BatchCutoverFacts) {
+	if c == nil || facts == nil {
+		return
+	}
+	coordinatorBatchCutoverFactsBindings.Store(c, facts)
+}
+
+// coordinatorBatchCutoverFacts returns the fact source for c: the bound node
+// source, else the conservative unknown source (unwired coordinator: never
+// idle, never "no debt"). There is no flag selector and no ledger adapter:
+// batch node facts are the ONLY fact source.
+func (c *coordinator) BatchFactsBindingKey() any { return c }
+
+func coordinatorBatchCutoverFacts(c agentcall.CoordinatorBatchFacts) BatchCutoverFacts {
+	if c != nil {
+		if v, ok := coordinatorBatchCutoverFactsBindings.Load(c.BatchFactsBindingKey()); ok {
+			return v.(BatchCutoverFacts)
+		}
+	}
+	return unknownBatchCutoverFacts{}
+}
+
+// readTurnFactsBatch is readTurnFacts' only implementation: the same
+// TurnFacts shape, with the DB half sourced from batch node reads and the
+// in-process half (arbiter state, hint counter, external driver, gate) on
+// the rehomed coordinator runtime state. Order is law: the debt rows
+// first, then the memory half.
+func (c *coordinator) readTurnFactsBatch(ctx context.Context, facts BatchCutoverFacts, sessionID string, f TurnFacts) (TurnFacts, error) {
+	return newBatchCutoverGlueComponent(c).readTurnFactsBatch(ctx, facts, sessionID, f)
+}
+
+func batchNodeStateLive(state string) bool { return batchlife.BatchNodeStateLive(state) }
+
+func parseBatchQuestionMarker(text string) (string, int64, bool) {
+	return batchlife.ParseBatchQuestionMarker(text)
+}
+
+func batchQuestionMarkerChild(text string) string { return batchlife.BatchQuestionMarkerChild(text) }
+
+// Exact-incarnation rerun stop routing (R12-F, cutover acceptance 3): the
+// batch-only post-commit executor stop (the retained rerun contract).
+// The durable reconciliation is session.BatchStore.BatchRerunReconcile's
+// single transaction (R10c); retirement is DURABLE and written THERE, in the
+// truncation transaction (R12-F round 4: the live-root void runs in-tx, so
+// it survives restarts and needs no in-memory registry). This goroutine runs
+// only AFTER that transaction committed, from the Voided set it returned,
+// and only stops executors: it never writes delivery state. Every entry
+// carries its exact root_id, so stops are keyed by (owner, root_id) — never
+// widened to a tool_call_id: a provider-reused call id can never cancel a
+// NEW incarnation, and a late completion of a stopped old incarnation can
+// only commit against its own (void-delivery or retired) root rows, never
+// into the new one (I5).
+// Rerun stop routing is batch-only: the post-commit executor stop is
+// Coordinator.BatchRerunStopVoided (batch_cutover_rerun.go), the retained
+// implementation of the optional BatchRerunStopper surface. The legacy
+// StopRerunJobs / []session.VoidedAsyncJob contract is gone — the durable
+// reconciliation (session.BatchStore.BatchRerunReconcile) returns the
+// exact-incarnation Voided node set the batch stop consumes.
+// BatchRerunStopper is the rerun stop surface (the only one; the legacy
+// StopRerunJobs / session.VoidedAsyncJob contract is gone). It is an
+// OPTIONAL interface so coordinator fakes can stay narrow: the rerun
+// handler type-asserts it.
+type BatchRerunStopper interface {
+	BatchRerunStopVoided(ctx context.Context, sessionID string, voided []session.BatchRerunVoidedNode)
+}
+
+// batchRerunStopWorthy reports whether a voided incarnation's executor can
+// still be stopped: the live states. A terminal incarnation is already
+// settled; a stop would only chase dead rows.
+func batchRerunStopWorthy(state string) bool {
+	switch state {
+	case "pending", "starting", "running", "cancelling":
+		return true
+	}
+	return false
+}
+
+// batchRerunRuntime unwraps the coordinator's bound batch runtime into the
+// engine handle, owning host and batch store the stop needs. The binding is
+// per-coordinator (BindCoordinatorBatchRuntime, batch_install_ingress.go);
+// nil means not bound — the caller and its log treat that as "retire by
+// delivery fencing only".
+func batchRerunRuntime(c *coordinator) (runner batchcore.RunnerHandle, host string, store *session.BatchStore) {
+	bind := coordinatorBatchBindingFor(c)
+	if bind == nil {
+		return nil, "", nil
+	}
+	wi, ok := bind.ingress.(*batchWorkIngress)
+	if !ok || wi == nil || wi.rt == nil {
+		return nil, "", nil
+	}
+	if attach, ok := wi.rt.cfg.Attach.(batchAttachAdapter); ok {
+		store = attach.store
+	}
+	return wi.rt.cfg.Runner, wi.rt.cfg.Host, store
+}
+
+// BatchRerunStopVoided implements the post-commit stop: stop exactly
+// the local live engine roots the committed reconciliation voided, and stop
+// every voided delegation's child tree (the retained transitive-stop shape). The durable void marks were already written by
+// BatchRerunReconcile in its truncation transaction; nothing here touches
+// delivery state.
+// Best effort and idempotent: the rows are already void-delivery, and the
+// re-read below is the repeated-stop suppression — after the first pass the
+// stopped root settles terminal, so a second pass over the same Voided set
+// is a no-op. A stop that misses (foreign host, engine gone, already
+// retired) only means the executor's completion commits void instead of
+// being stopped early.
+func (c *coordinator) BatchRerunStopVoided(ctx context.Context, sessionID string, voided []session.BatchRerunVoidedNode) {
+	newBatchCutoverGlueComponent(c).batchRerunStopVoided(ctx, sessionID, voided)
 }
