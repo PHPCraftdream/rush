@@ -17,7 +17,7 @@ import (
 // temp dir, with a deny carve-out over the secret subdirectory.
 func fsListTestCarveScope(t *testing.T, dir string) permission.FolderScope {
 	t.Helper()
-	resolved, err := resolveScopedPath(context.Background(), OSDisk(), dir, ".")
+	resolved, err := ResolveScopedPath(context.Background(), OSDisk(), dir, ".")
 	require.NoError(t, err)
 	scope, err := permission.BuildFolderScope(permission.FolderScopeSpec{
 		WorkingDir: dir,

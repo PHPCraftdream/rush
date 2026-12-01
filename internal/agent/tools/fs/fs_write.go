@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"context"
@@ -31,7 +31,7 @@ import (
 // edit.go's commitFileChange so durability, history and read-tracking
 // behave exactly like the single-file write path.
 
-//go:embed fs_write.md
+//go:embed templates/fs_write.md
 var fsWriteDescription string
 
 type FSWriteItem struct {
@@ -53,7 +53,7 @@ type FSWritePermissionsParams struct {
 const FSWriteToolName = "fs_write"
 
 func NewFSWriteTool(scope permission.FolderScope, permissions permission.Service, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider) fantasy.AgentTool {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	return fantasy.NewAgentTool(
 		FSWriteToolName,
 		fsWriteDescription,
@@ -105,7 +105,7 @@ func NewFSWriteTool(scope permission.FolderScope, permissions permission.Service
 				},
 				Preflight: fsWritePreflight(disk),
 				Execute: func(ctx context.Context, group FSBatchGroup[FSWriteItem]) ([]FSItemOutcome, error) {
-					return fsWriteExecuteGroup(ctx, scope, files, filetracker, workingDir, disk, group)
+					return FSWriteExecuteGroup(ctx, scope, files, filetracker, workingDir, disk, group)
 				},
 			})
 			return resp, err
@@ -136,11 +136,11 @@ func fsWritePreflight(disk DiskProvider) FSPreflightFunc[FSWriteItem] {
 	}
 }
 
-// fsWriteExecuteGroup applies every item of one same-path group in
+// FSWriteExecuteGroup applies every item of one same-path group in
 // memory (last write wins) and writes the file once, so a group is one
 // atomic write and one history version regardless of item count.
-func fsWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSWriteItem]) ([]FSItemOutcome, error) {
-	disk = diskOrOS(disk)
+func FSWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSWriteItem]) ([]FSItemOutcome, error) {
+	disk = DiskOrOS(disk)
 	sessionID := toolcore.GetSessionFromContext(ctx)
 	if sessionID == "" {
 		return nil, &FSBatchAbortError{Err: errors.New("session_id is required")}
@@ -162,7 +162,7 @@ func fsWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, file
 
 	if exists {
 		if !info.IsDir() {
-			if resp, tooLarge := checkEditFileSize(group.Path, info.Size()); tooLarge {
+			if resp, tooLarge := CheckEditFileSize(group.Path, info.Size()); tooLarge {
 				for i := range outcomes {
 					outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: resp.Content}
 				}
@@ -263,10 +263,10 @@ func fsWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, file
 		}
 		// Baseline is the larger of disk and in-call size: items must not compound.
 		baseline := max(len(oldContent), len(current))
-		if exists && !member.Item.AllowShrink && writeWouldShrinkFile(baseline, len(member.Item.Content)) {
+		if exists && !member.Item.AllowShrink && WriteWouldShrinkFile(baseline, len(member.Item.Content)) {
 			outcomes[i] = FSItemOutcome{
 				Status: FSStatusFailed,
-				Error:  writeShrinkRefusal(FSWriteToolName, "fs_replace or fs_write_lines", group.Path, baseline, len(member.Item.Content)),
+				Error:  WriteShrinkRefusal(FSWriteToolName, "fs_replace or fs_write_lines", group.Path, baseline, len(member.Item.Content)),
 			}
 			continue
 		}
@@ -295,13 +295,13 @@ func fsWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, file
 		return outcomes, nil
 	}
 
-	editCtx := editContext{
-		ctx:         ctx,
-		permissions: nil,
-		files:       files,
-		filetracker: filetracker,
-		workingDir:  workingDir,
-		disk:        disk,
+	editCtx := EditContext{
+		Ctx:         ctx,
+		Permissions: nil,
+		Files:       files,
+		Filetracker: filetracker,
+		WorkingDir:  workingDir,
+		Disk:        disk,
 	}
 	resp, err := commitFileChange(editCtx, sessionID, group.Path, oldContent, current)
 	if err != nil {
@@ -345,7 +345,7 @@ func capFSDiff(diffText string) string {
 // history and read-tracking behave exactly like the single-file edit
 // path.
 
-//go:embed fs_write_lines.md
+//go:embed templates/fs_write_lines.md
 var fsWriteLinesDescription string
 
 type FSWriteLinesItem struct {
@@ -366,7 +366,7 @@ type FSWriteLinesPermissionsParams struct {
 const FSWriteLinesToolName = "fs_write_lines"
 
 func NewFSWriteLinesTool(scope permission.FolderScope, permissions permission.Service, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider) fantasy.AgentTool {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	return fantasy.NewAgentTool(
 		FSWriteLinesToolName,
 		fsWriteLinesDescription,
@@ -417,7 +417,7 @@ func NewFSWriteLinesTool(scope permission.FolderScope, permissions permission.Se
 				},
 				Preflight: fsWriteLinesPreflight,
 				Execute: func(ctx context.Context, group FSBatchGroup[FSWriteLinesItem]) ([]FSItemOutcome, error) {
-					return fsWriteLinesExecuteGroup(ctx, scope, files, filetracker, workingDir, disk, group)
+					return FSWriteLinesExecuteGroup(ctx, scope, files, filetracker, workingDir, disk, group)
 				},
 			})
 			return resp, err
@@ -438,12 +438,12 @@ func fsWriteLinesPreflight(_ context.Context, item FSWriteLinesItem, _ int, _ st
 	return permission.FileOpWriteLines, nil
 }
 
-// fsWriteLinesExecuteGroup applies every item of one same-path group in
+// FSWriteLinesExecuteGroup applies every item of one same-path group in
 // memory (bottom-up, so each item's 1-based coordinates refer to the
 // original numbering) and writes the file once, so a group is one
 // atomic write and one history version regardless of item count.
-func fsWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSWriteLinesItem]) ([]FSItemOutcome, error) {
-	disk = diskOrOS(disk)
+func FSWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope, files history.Service, filetracker filetracker.Service, workingDir string, disk DiskProvider, group FSBatchGroup[FSWriteLinesItem]) ([]FSItemOutcome, error) {
+	disk = DiskOrOS(disk)
 	sessionID := toolcore.GetSessionFromContext(ctx)
 	if sessionID == "" {
 		return nil, &FSBatchAbortError{Err: errors.New("session_id is required")}
@@ -484,7 +484,7 @@ func fsWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 		return outcomes, nil
 	}
 
-	if resp, tooLarge := checkEditFileSize(group.Path, info.Size()); tooLarge {
+	if resp, tooLarge := CheckEditFileSize(group.Path, info.Size()); tooLarge {
 		for i := range outcomes {
 			outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: resp.Content}
 		}
@@ -655,13 +655,13 @@ func fsWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
 	}
 
-	editCtx := editContext{
-		ctx:         ctx,
-		permissions: nil,
-		files:       files,
-		filetracker: filetracker,
-		workingDir:  workingDir,
-		disk:        disk,
+	editCtx := EditContext{
+		Ctx:         ctx,
+		Permissions: nil,
+		Files:       files,
+		Filetracker: filetracker,
+		WorkingDir:  workingDir,
+		Disk:        disk,
 	}
 	resp, err := commitFileChange(editCtx, sessionID, group.Path, oldContent, writeContent)
 	if err != nil {
