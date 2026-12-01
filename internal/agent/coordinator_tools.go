@@ -688,6 +688,14 @@ func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (f
 	return newSubagentsComponent(c).RunSubAgent(ctx, params)
 }
 
+// inheritBatchQuestionState pins a registered batch delegation's frozen
+// question capability onto a freshly built call for the same child
+// session, together with the delegation's shaped child toolset. Without
+// it, a replacement call built from the parent's context runs the child
+// as a non-batch session: the raw ask tool is reachable and descendant
+// batch invocations default to route-ful. Top-level sessions (no
+// registered driver) and non-batch delegations (no capability on the
+// template) are untouched, byte-identical.
 func (c *coordinator) inheritBatchQuestionState(ctx context.Context, childSessionID string, call *SessionAgentCall) error {
 	return newSubagentsComponent(c).InheritBatchQuestionState(ctx, childSessionID, call)
 }
