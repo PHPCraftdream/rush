@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"bufio"
@@ -33,7 +33,7 @@ const FSFindToolName = "fs_find"
 // in step with glob.go's own literal 100.
 const FSFindMaxResults = 100
 
-//go:embed fs_find.md.tpl
+//go:embed templates/fs_find.md.tpl
 var fsFindDescriptionTmpl []byte
 
 var fsFindDescriptionTpl = template.Must(
@@ -63,7 +63,7 @@ type FSFindParams struct {
 // NewFSFindTool builds the scoped, batch-capable file-name search tool.
 // The zero FolderScope denies everything, which is the safe default.
 func NewFSFindTool(scope permission.FolderScope, workingDir string, disk DiskProvider) fantasy.AgentTool {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	return fantasy.NewAgentTool(
 		FSFindToolName,
 		fsFindDescription(),
@@ -72,7 +72,7 @@ func NewFSFindTool(scope permission.FolderScope, workingDir string, disk DiskPro
 			copy(items, params.Items)
 			for i := range items {
 				if items[i].Path == "" {
-					if root, ok := fsDefaultScopeRoot(scope, permission.FileOpFind); ok {
+					if root, ok := FSDefaultScopeRoot(scope, permission.FileOpFind); ok {
 						items[i].Path = root
 					}
 				}
@@ -104,7 +104,7 @@ func fsFindExecute(scope permission.FolderScope, workingDir string, disk DiskPro
 	return func(ctx context.Context, group FSBatchGroup[FSFindItem]) ([]FSItemOutcome, error) {
 		outcomes := make([]FSItemOutcome, len(group.Items))
 		for i, member := range group.Items {
-			block, err := fsFindOne(ctx, disk, scope, workingDir, group.Path, member.Item)
+			block, err := FSFindOne(ctx, disk, scope, workingDir, group.Path, member.Item)
 			if err != nil {
 				outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: err.Error()}
 				continue
@@ -115,7 +115,7 @@ func fsFindExecute(scope permission.FolderScope, workingDir string, disk DiskPro
 	}
 }
 
-// fsFindOne searches one directory by pattern with policy filtering:
+// FSFindOne searches one directory by pattern with policy filtering:
 // disk.Find applies no scope policy, so every result path is re-checked
 // and denied results are dropped before rendering.
 //
@@ -127,23 +127,23 @@ func fsFindExecute(scope permission.FolderScope, workingDir string, disk DiskPro
 // spelling directly would let such a result dodge the carve-out — the
 // same namespace-mismatch class R5-2 closed for directly REQUESTED paths,
 // and R6-2 (P1 security review finding) found reopened here for RESULT
-// paths, mirroring fs_list's fsListOne. Each result is therefore
-// re-resolved through resolveScopedPath before Check ever sees it; an
+// paths, mirroring fs_list's FSListOne. Each result is therefore
+// re-resolved through ResolveScopedPath before Check ever sees it; an
 // unresolvable result is dropped, never rendered, exactly like a denied
 // one. The rendered output still shows the result's original,
 // provider-returned spelling — the model needs the name it would
 // actually use to reach the file again.
-func fsFindOne(ctx context.Context, disk DiskProvider, scope permission.FolderScope, workingDir, searchPath string, item FSFindItem) (string, error) {
+func FSFindOne(ctx context.Context, disk DiskProvider, scope permission.FolderScope, workingDir, searchPath string, item FSFindItem) (string, error) {
 	findResult, err := disk.Find(ctx, FindRequest{Pattern: item.Pattern, Dir: searchPath, Limit: FSFindMaxResults})
 	if err != nil {
 		return "", fmt.Errorf("error finding files: %w", err)
 	}
 	files, truncated := findResult.Paths, findResult.Truncated
 
-	// Policy filter: globFiles applies no scope policy, so every result
+	// Policy filter: GlobFiles applies no scope policy, so every result
 	// path must be resolved and re-checked, and denied or unresolvable
 	// results are dropped. The RESOLVED path (not the possibly
-	// alias-spelled result path) is what Check sees — see fsFindOne's
+	// alias-spelled result path) is what Check sees — see FSFindOne's
 	// doc comment for why. The rendered path stays the original spelling.
 	dropped := 0
 	kept := make([]string, 0, len(files))
@@ -152,7 +152,7 @@ func fsFindOne(ctx context.Context, disk DiskProvider, scope permission.FolderSc
 		resolved, ok := resolvedCache[f]
 		if !ok {
 			var err error
-			resolved, err = resolveScopedPath(ctx, disk, workingDir, f)
+			resolved, err = ResolveScopedPath(ctx, disk, workingDir, f)
 			if err != nil {
 				resolvedCache[f] = ""
 				dropped++
@@ -211,7 +211,7 @@ func fsFindOne(ctx context.Context, disk DiskProvider, scope permission.FolderSc
 
 const FSGrepToolName = "fs_grep"
 
-//go:embed fs_grep.md
+//go:embed templates/fs_grep.md
 var fsGrepDescription string
 
 // FSGrepItem is one search inside an fs_grep batch. Path is the
@@ -236,7 +236,7 @@ type FSGrepParams struct {
 // per match path here — a root check cannot vouch for paths found
 // underneath it.
 func NewFSGrepTool(workingDir string, scope permission.FolderScope, grepConfig config.ToolGrep, disk DiskProvider) fantasy.AgentTool {
-	disk = diskOrOS(disk)
+	disk = DiskOrOS(disk)
 	return fantasy.NewAgentTool(
 		FSGrepToolName,
 		fsGrepDescription,
@@ -252,7 +252,7 @@ func NewFSGrepTool(workingDir string, scope permission.FolderScope, grepConfig c
 				Execute: func(ctx context.Context, group FSBatchGroup[FSGrepItem]) ([]FSItemOutcome, error) {
 					outcomes := make([]FSItemOutcome, len(group.Items))
 					for i, member := range group.Items {
-						outcomes[i] = fsGrepRunItem(ctx, disk, grepConfig, workingDir, scope, group.Path, member.Item)
+						outcomes[i] = FSGrepRunItem(ctx, disk, grepConfig, workingDir, scope, group.Path, member.Item)
 					}
 					return outcomes, nil
 				},
@@ -276,13 +276,13 @@ func fsGrepPreflight(_ context.Context, item FSGrepItem, _ int, _ string) (permi
 	return permission.FileOpGrep, nil
 }
 
-// fsGrepRunItem searches one root and renders the item's block. Search
+// FSGrepRunItem searches one root and renders the item's block. Search
 // errors fail the item (level 1: the model can correct the pattern or
 // path); they never become Go errors. The search itself runs entirely
 // through disk.Search — for the real disk that is ripgrep-then-fallback
-// (fsGrepSearchContext, unchanged), for an injected provider it is
+// (FSGrepSearchContext, unchanged), for an injected provider it is
 // whatever that provider implements, with no rg subprocess ever spawned.
-func fsGrepRunItem(ctx context.Context, disk DiskProvider, grepConfig config.ToolGrep, workingDir string, scope permission.FolderScope, rootPath string, item FSGrepItem) FSItemOutcome {
+func FSGrepRunItem(ctx context.Context, disk DiskProvider, grepConfig config.ToolGrep, workingDir string, scope permission.FolderScope, rootPath string, item FSGrepItem) FSItemOutcome {
 	pattern := item.Pattern
 	if item.LiteralText {
 		pattern = toolcore.EscapeRegexPattern(pattern)
@@ -291,8 +291,8 @@ func fsGrepRunItem(ctx context.Context, disk DiskProvider, grepConfig config.Too
 	searchCtx, cancel := context.WithTimeout(ctx, grepConfig.GetTimeout())
 	defer cancel()
 
-	budget := newFSGrepBudget()
-	files := make(map[string]*fsGrepFileHits)
+	budget := NewFSGrepBudget()
+	files := make(map[string]*FSGrepFileHits)
 	searchResult, err := disk.Search(searchCtx, SearchRequest{
 		Pattern:      pattern,
 		Dir:          rootPath,
@@ -315,10 +315,10 @@ func fsGrepRunItem(ctx context.Context, disk DiskProvider, grepConfig config.Too
 		}
 		file := files[line.Path]
 		if file == nil {
-			file = newFSGrepFileHits()
+			file = NewFSGrepFileHits()
 			files[line.Path] = file
 		}
-		if !file.add(line.Line, line.Text, line.Hit, &budget) {
+		if !file.Add(line.Line, line.Text, line.Hit, &budget) {
 			break // Budget spent; the provider may have returned more than needed.
 		}
 	}
@@ -334,11 +334,11 @@ func fsGrepRunItem(ctx context.Context, disk DiskProvider, grepConfig config.Too
 	return FSItemOutcome{Status: FSStatusOK, Block: block}
 }
 
-// fsGrepLine is one collected line of a hit window: its trimmed text and
+// FSGrepLine is one collected line of a hit window: its trimmed text and
 // whether it is itself a hit.
-type fsGrepLine struct {
-	text string
-	hit  bool
+type FSGrepLine struct {
+	Text string
+	Hit  bool
 }
 
 // ErrFSGrepLineTooLong identifies a fallback source line whose unbounded
@@ -357,21 +357,22 @@ func (e *FSGrepLineTooLongError) Error() string {
 
 func (e *FSGrepLineTooLongError) Unwrap() error { return ErrFSGrepLineTooLong }
 
-// fsGrepFileHits collects, for one file, every line that belongs to some
+// FSGrepFileHits collects, for one file, every line that belongs to some
 // rendered window plus which lines are hits. Lines may arrive twice —
 // rg emits a line once per role (context of one hit, match of the next)
 // — so adds are deduplicated by line number and the hit flag is sticky.
-type fsGrepFileHits struct {
-	lines   map[int]fsGrepLine
-	hits    []int
-	seen    map[int]struct{}
-	maxLine int
+type FSGrepFileHits struct {
+	Lines   map[int]FSGrepLine
+	Hits    []int
+	Seen    map[int]struct{}
+	MaxLine int
 }
 
-func newFSGrepFileHits() *fsGrepFileHits {
-	return &fsGrepFileHits{
-		lines: make(map[int]fsGrepLine),
-		seen:  make(map[int]struct{}),
+// NewFSGrepFileHits returns an initialized collector for a grep file.
+func NewFSGrepFileHits() *FSGrepFileHits {
+	return &FSGrepFileHits{
+		Lines: make(map[int]FSGrepLine),
+		Seen:  make(map[int]struct{}),
 	}
 }
 
@@ -379,23 +380,24 @@ func newFSGrepFileHits() *fsGrepFileHits {
 // spent, telling the scanners to stop. A line longer than
 // toolcore.MaxGrepContentWidth is truncated the same way the legacy grep tool
 // truncates its match lines.
-func (f *fsGrepFileHits) add(lineNum int, text string, hit bool, budget *fsGrepBudget) bool {
-	prev := f.lines[lineNum]
-	if _, dup := f.seen[lineNum]; !dup {
+// Add records one line and returns false when the item line budget is spent.
+func (f *FSGrepFileHits) Add(lineNum int, text string, hit bool, budget *FSGrepBudget) bool {
+	prev := f.Lines[lineNum]
+	if _, dup := f.Seen[lineNum]; !dup {
 		if !budget.take() {
 			return false
 		}
-		f.seen[lineNum] = struct{}{}
+		f.Seen[lineNum] = struct{}{}
 		text = truncateFSGrepContent(text)
-		f.lines[lineNum] = fsGrepLine{text: text, hit: hit}
-		f.maxLine = max(f.maxLine, lineNum)
-	} else if hit && !prev.hit {
+		f.Lines[lineNum] = FSGrepLine{Text: text, Hit: hit}
+		f.MaxLine = max(f.MaxLine, lineNum)
+	} else if hit && !prev.Hit {
 		// The same line arrived earlier as another hit's context:
 		// upgrade it to a hit without spending the budget twice.
-		f.lines[lineNum] = fsGrepLine{text: prev.text, hit: true}
+		f.Lines[lineNum] = FSGrepLine{Text: prev.Text, Hit: true}
 	}
-	if hit && !prev.hit {
-		f.hits = append(f.hits, lineNum)
+	if hit && !prev.Hit {
+		f.Hits = append(f.Hits, lineNum)
 	}
 	return true
 }
@@ -414,32 +416,34 @@ func truncateFSGrepContent(text string) string {
 	return stringext.Truncate(text, toolcore.MaxGrepContentWidth-len(marker)) + marker
 }
 
-// fsGrepBudget is the per-item output cap: FSBatchMaxGrepMatchesPerItem
+// FSGrepBudget is the per-item output cap: FSBatchMaxGrepMatchesPerItem
 // rendered lines, counting hits AND context lines (deduplicated), the
 // same number the legacy grep tool caps its flat match list at.
-type fsGrepBudget struct{ remaining int }
+type FSGrepBudget struct{ Remaining int }
 
-func newFSGrepBudget() fsGrepBudget {
-	return fsGrepBudget{remaining: FSBatchMaxGrepMatchesPerItem}
+// NewFSGrepBudget returns an initialized per-item grep output budget.
+func NewFSGrepBudget() FSGrepBudget {
+	return FSGrepBudget{Remaining: FSBatchMaxGrepMatchesPerItem}
 }
 
-func (b *fsGrepBudget) take() bool {
-	if b.remaining <= 0 {
+func (b *FSGrepBudget) take() bool {
+	if b.Remaining <= 0 {
 		return false
 	}
-	b.remaining--
+	b.Remaining--
 	return true
 }
 
-func (b *fsGrepBudget) spent() bool { return b.remaining <= 0 }
+func (b *FSGrepBudget) spent() bool { return b.Remaining <= 0 }
 
-// fsGrepSearchContext runs the radius-aware search: ripgrep when
+// FSGrepSearchContext runs the radius-aware search: ripgrep when
 // available, the regex fallback walk otherwise. If the ripgrep run
 // failed after emitting partial output, the partial lines are discarded and
 // the budget is restored before fallback so one file can never render twice
 // under two path spellings.
-func fsGrepSearchContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-	originalBudget := budget.remaining
+// FSGrepSearchContext runs the per-item radius-aware grep search.
+func FSGrepSearchContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
+	originalBudget := budget.Remaining
 	err := fsGrepRipgrepSearch(ctx, pattern, rootPath, include, contextLines, files, budget)
 	if err == nil {
 		return nil
@@ -454,27 +458,31 @@ func fsGrepSearchContext(ctx context.Context, pattern, rootPath, include string,
 		return err
 	}
 	clear(files)
-	budget.remaining = originalBudget
+	budget.Remaining = originalBudget
 	return fsGrepFallbackSearch(ctx, pattern, rootPath, include, contextLines, files, budget)
 }
 
-type fsGrepRipgrepSearchFunc func(context.Context, string, string, string, int, map[string]*fsGrepFileHits, *fsGrepBudget) error
+// FSGrepRipgrepSearchFunc is the injectable ripgrep search function type.
+type FSGrepRipgrepSearchFunc func(context.Context, string, string, string, int, map[string]*FSGrepFileHits, *FSGrepBudget) error
 
-type fsGrepRipgrepSearchKey struct{}
+// FSGrepRipgrepSearchKey identifies an injected ripgrep search function.
+type FSGrepRipgrepSearchKey struct{}
 
-func fsGrepRipgrepSearch(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-	if fn, ok := ctx.Value(fsGrepRipgrepSearchKey{}).(fsGrepRipgrepSearchFunc); ok {
+func fsGrepRipgrepSearch(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
+	if fn, ok := ctx.Value(FSGrepRipgrepSearchKey{}).(FSGrepRipgrepSearchFunc); ok {
 		return fn(ctx, pattern, rootPath, include, contextLines, files, budget)
 	}
 	return searchWithRipgrepContext(ctx, pattern, rootPath, include, contextLines, files, budget)
 }
 
-type fsGrepFallbackSearchFunc func(context.Context, string, string, string, int, map[string]*fsGrepFileHits, *fsGrepBudget) error
+// FSGrepFallbackSearchFunc is the injectable fallback search function type.
+type FSGrepFallbackSearchFunc func(context.Context, string, string, string, int, map[string]*FSGrepFileHits, *FSGrepBudget) error
 
-type fsGrepFallbackSearchKey struct{}
+// FSGrepFallbackSearchKey identifies an injected fallback search function.
+type FSGrepFallbackSearchKey struct{}
 
-func fsGrepFallbackSearch(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-	if fn, ok := ctx.Value(fsGrepFallbackSearchKey{}).(fsGrepFallbackSearchFunc); ok {
+func fsGrepFallbackSearch(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
+	if fn, ok := ctx.Value(FSGrepFallbackSearchKey{}).(FSGrepFallbackSearchFunc); ok {
 		return fn(ctx, pattern, rootPath, include, contextLines, files, budget)
 	}
 	return searchFilesWithRegexContext(ctx, pattern, rootPath, include, contextLines, files, budget)
@@ -484,28 +492,29 @@ func fsGrepFallbackSearch(ctx context.Context, pattern, rootPath, include string
 // match and context messages into files. It reports the same
 // "ripgrep not found" error as the legacy search when rg is absent, so
 // the dispatcher falls back identically.
-func searchWithRipgrepContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
+func searchWithRipgrepContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
 	cmd := toolcore.GetRgSearchCmd(ctx, pattern, rootPath, include, contextLines)
 	if cmd == nil {
 		return errors.New("ripgrep not found in $PATH")
 	}
 	toolcore.AppendRgIgnoreFiles(cmd, rootPath)
-	return runRipgrepContextSearch(ctx, cmd, files, budget)
+	return RunRipgrepContextSearch(ctx, cmd, files, budget)
 }
 
-// runRipgrepContextSearch starts cmd and streams its rg --json output
+// RunRipgrepContextSearch starts cmd and streams its rg --json output
 // into the collectors. It is split from searchWithRipgrepContext so
 // tests can run a real rg binary (resolved via exec.LookPath, bypassing
 // the toolcore.GetRg testing guard) through the identical start/parse/drain/wait
 // sequence. Early stops — budget spent or a scan error — drain the pipe
 // before Wait, per os/exec's contract (see searchWithRipgrep in
 // grep.go for the deadlock this prevents).
-func runRipgrepContextSearch(ctx context.Context, cmd *exec.Cmd, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
+// RunRipgrepContextSearch consumes and validates a ripgrep JSON context stream.
+func RunRipgrepContextSearch(ctx context.Context, cmd *exec.Cmd, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
 	}
-	var diagnostic boundedRipgrepDiagnostic
+	var diagnostic BoundedRipgrepDiagnostic
 	cmd.Stderr = &diagnostic
 	if err := cmd.Start(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -514,7 +523,7 @@ func runRipgrepContextSearch(ctx context.Context, cmd *exec.Cmd, files map[strin
 		return err
 	}
 
-	parseErr := parseRipgrepContextStream(stdout, files, budget)
+	parseErr := ParseRipgrepContextStream(stdout, files, budget)
 	if parseErr != nil || budget.spent() {
 		_, _ = io.Copy(io.Discard, stdout)
 	}
@@ -540,21 +549,21 @@ func runRipgrepContextSearch(ctx context.Context, cmd *exec.Cmd, files map[strin
 	return nil
 }
 
-const maxRipgrepDiagnosticBytes = 64 * 1024
+const MaxRipgrepDiagnosticBytes = 64 * 1024
 
-type boundedRipgrepDiagnostic struct {
-	data []byte
+type BoundedRipgrepDiagnostic struct {
+	Data []byte
 }
 
-func (b *boundedRipgrepDiagnostic) Write(p []byte) (int, error) {
-	if len(b.data) < maxRipgrepDiagnosticBytes {
-		n := min(len(p), maxRipgrepDiagnosticBytes-len(b.data))
-		b.data = append(b.data, p[:n]...)
+func (b *BoundedRipgrepDiagnostic) Write(p []byte) (int, error) {
+	if len(b.Data) < MaxRipgrepDiagnosticBytes {
+		n := min(len(p), MaxRipgrepDiagnosticBytes-len(b.Data))
+		b.Data = append(b.Data, p[:n]...)
 	}
 	return len(p), nil
 }
 
-func (b *boundedRipgrepDiagnostic) String() string { return string(b.data) }
+func (b *BoundedRipgrepDiagnostic) String() string { return string(b.Data) }
 
 func wrapRipgrepDiagnostic(err error, diagnostic string) error {
 	if diagnostic == "" {
@@ -568,12 +577,13 @@ func isRipgrepNoMatch(err error) bool {
 	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
 }
 
-// parseRipgrepContextStream parses rg --json lines. Exactly one new
+// ParseRipgrepContextStream parses rg --json lines. Exactly one new
 // event type is handled relative to the legacy parser: "context", whose
 // data shape (path, lines.text, line_number) is identical to "match".
 // begin/end/summary events are skipped. Malformed events are errors. Stops at
 // EOF, on the item's spent budget, or on a scanner error.
-func parseRipgrepContextStream(r io.Reader, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
+// ParseRipgrepContextStream parses rg --json lines into bounded line collectors.
+func ParseRipgrepContextStream(r io.Reader, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
 	scanner := bufio.NewScanner(r)
 	// Allow long lines (minified JS etc.) — up to 4 MiB per JSON line,
 	// matching the legacy parser.
@@ -597,10 +607,10 @@ func parseRipgrepContextStream(r io.Reader, files map[string]*fsGrepFileHits, bu
 		}
 		file := files[msg.Data.Path.Text]
 		if file == nil {
-			file = newFSGrepFileHits()
+			file = NewFSGrepFileHits()
 			files[msg.Data.Path.Text] = file
 		}
-		if !file.add(msg.Data.LineNumber,
+		if !file.Add(msg.Data.LineNumber,
 			strings.TrimSpace(msg.Data.Lines.Text), msg.Type == "match", budget) {
 			return nil // Budget spent; caller drains and stops.
 		}
@@ -615,7 +625,7 @@ func parseRipgrepContextStream(r io.Reader, files map[string]*fsGrepFileHits, bu
 // the legacy searchFilesWithRegex (ignore files, hidden files, include
 // glob, text-file detection) and scans every file with the radius-aware
 // scanner, filling the shared collectors until the budget is spent.
-func searchFilesWithRegexContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
+func searchFilesWithRegexContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
 	regex, err := toolcore.SearchRegex(pattern)
 	if err != nil {
 		return fmt.Errorf("invalid regex pattern: %w", err)
@@ -682,7 +692,7 @@ func searchFilesWithRegexContext(ctx context.Context, pattern, rootPath, include
 // just records which lines are hits, and fsGrepRender merges from the
 // hit numbers. Budget exhaustion stops the scan mid-file; the caller
 // reports the truncation.
-func scanFileWithContext(ctx context.Context, filePath string, regex *regexp.Regexp, contextLines int, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
+func scanFileWithContext(ctx context.Context, filePath string, regex *regexp.Regexp, contextLines int, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
 	if regex == nil || !toolcore.IsTextFile(filePath) {
 		return nil
 	}
@@ -691,11 +701,12 @@ func scanFileWithContext(ctx context.Context, filePath string, regex *regexp.Reg
 		return err
 	}
 	defer file.Close()
-	return scanFSGrepReader(ctx, file, regex, contextLines, filePath, files, budget)
+	return ScanFSGrepReader(ctx, file, regex, contextLines, filePath, files, budget)
 }
 
-func scanFSGrepReader(ctx context.Context, source io.Reader, regex *regexp.Regexp, contextLines int, filePath string, files map[string]*fsGrepFileHits, budget *fsGrepBudget) error {
-	var collector *fsGrepFileHits
+// ScanFSGrepReader scans a reader with bounded context and line storage.
+func ScanFSGrepReader(ctx context.Context, source io.Reader, regex *regexp.Regexp, contextLines int, filePath string, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
+	var collector *FSGrepFileHits
 
 	type ringEntry struct {
 		num  int
@@ -728,7 +739,7 @@ func scanFSGrepReader(ctx context.Context, source io.Reader, regex *regexp.Regex
 
 		if isHit || readAhead > 0 {
 			if collector == nil {
-				collector = newFSGrepFileHits()
+				collector = NewFSGrepFileHits()
 				files[filePath] = collector
 			}
 			if isHit {
@@ -742,11 +753,11 @@ func scanFSGrepReader(ctx context.Context, source io.Reader, regex *regexp.Regex
 			// not double-counted against the budget.
 			from := lineNum - contextLines
 			for _, entry := range ring {
-				if entry.num >= from && !collector.add(entry.num, entry.text, false, budget) {
+				if entry.num >= from && !collector.Add(entry.num, entry.text, false, budget) {
 					return nil // Budget spent.
 				}
 			}
-			if !collector.add(lineNum, text, isHit, budget) {
+			if !collector.Add(lineNum, text, isHit, budget) {
 				return nil // Budget spent.
 			}
 			if budget.spent() {
@@ -802,7 +813,7 @@ func mergeFSGrepWindows(hits []int, contextLines int) []fsGrepWindow {
 // deny-carved subtrees). Unresolvable match paths are dropped too:
 // a path that cannot be resolved cannot be judged safe. It returns the
 // blocks and whether the budget was spent (output truncated).
-func fsGrepRender(ctx context.Context, disk DiskProvider, files map[string]*fsGrepFileHits, budget *fsGrepBudget, scope permission.FolderScope, workingDir string, contextLines int) (string, bool) {
+func fsGrepRender(ctx context.Context, disk DiskProvider, files map[string]*FSGrepFileHits, budget *FSGrepBudget, scope permission.FolderScope, workingDir string, contextLines int) (string, bool) {
 	paths := make([]string, 0, len(files))
 	for path := range files {
 		paths = append(paths, path)
@@ -813,12 +824,12 @@ func fsGrepRender(ctx context.Context, disk DiskProvider, files map[string]*fsGr
 	resolvedCache := make(map[string]string, len(paths))
 	for _, path := range paths {
 		collector := files[path]
-		if len(collector.hits) == 0 {
+		if len(collector.Hits) == 0 {
 			continue
 		}
 		abs, ok := resolvedCache[path]
 		if !ok {
-			resolved, err := resolveScopedPath(ctx, disk, workingDir, path)
+			resolved, err := ResolveScopedPath(ctx, disk, workingDir, path)
 			if err != nil {
 				continue
 			}
@@ -828,11 +839,11 @@ func fsGrepRender(ctx context.Context, disk DiskProvider, files map[string]*fsGr
 		if scope.Check(abs, permission.FileOpGrep) != nil {
 			continue
 		}
-		for _, window := range mergeFSGrepWindows(collector.hits, contextLines) {
+		for _, window := range mergeFSGrepWindows(collector.Hits, contextLines) {
 			// A window may claim lines past the file's end or past the
 			// budget cut; render only what was actually collected.
-			window.end = min(window.end, collector.maxLine)
-			b.WriteString(renderFSMatchBlock(path, window, collector.lines))
+			window.end = min(window.end, collector.MaxLine)
+			b.WriteString(renderFSMatchBlock(path, window, collector.Lines))
 			b.WriteString("\n")
 		}
 	}
@@ -843,7 +854,7 @@ func fsGrepRender(ctx context.Context, disk DiskProvider, files map[string]*fsGr
 // path, the window range and the first hit line number in the
 // attributes, then every collected line numbered and padded, hits
 // prefixed with "> " and pure context with two spaces.
-func renderFSMatchBlock(path string, window fsGrepWindow, lines map[int]fsGrepLine) string {
+func renderFSMatchBlock(path string, window fsGrepWindow, lines map[int]FSGrepLine) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<match path=%q lines=\"%d-%d\" hit=\"%d\">\n",
 		filepath.ToSlash(path), window.start, window.end, window.firstHit)
@@ -854,10 +865,10 @@ func renderFSMatchBlock(path string, window fsGrepWindow, lines map[int]fsGrepLi
 			continue
 		}
 		marker := "  "
-		if line.hit {
+		if line.Hit {
 			marker = "> "
 		}
-		fmt.Fprintf(&b, "%s%*d | %s\n", marker, width, lineNum, line.text)
+		fmt.Fprintf(&b, "%s%*d | %s\n", marker, width, lineNum, line.Text)
 	}
 	b.WriteString("</match>")
 	return b.String()

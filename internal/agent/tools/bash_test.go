@@ -77,7 +77,13 @@ func TestBashTool_StopRefusesBackgroundAdmissionUntilLifted(t *testing.T) {
 	tool := NewBashTool(permissions, workingDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, manager)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "stop-session")
 	ctx = stopctl.WithChecker(ctx, &stopctl.Checker{DataDirectory: workingDir})
-	command := "echo stop-admission-sentinel"
+	// "ls && echo > sentinel" reaches the permission service consult (plain
+	// echo is a read-only exempt builtin and would never trigger a permission
+	// request), so a broken gate ordering would show up as requestCount > 0
+	// here. The redirection sentinel also proves whether any process actually
+	// ran: a stopped invocation must never create it.
+	command := "ls && echo stop-admission-sentinel > sentinel"
+	sentinel := filepath.Join(workingDir, "sentinel")
 	writeStop := func() {
 		t.Helper()
 		require.NoError(t, stopctl.Write(workingDir, stopctl.Stop{
@@ -90,8 +96,9 @@ func TestBashTool_StopRefusesBackgroundAdmissionUntilLifted(t *testing.T) {
 	_, err = tool.Run(ctx, fantasy.ToolCall{Name: BashToolName, ID: "blocked", Input: string(blockedInput)})
 	var stopped *stopctl.ErrStopped
 	require.ErrorAs(t, err, &stopped)
-	require.Zero(t, permissions.requestCount, "active stop must refuse before permission admission")
-	require.Empty(t, manager.List(), "active stop must not start a background shell")
+	require.Zero(t, permissions.requestCount, "active stop gate must answer before the permission service is consulted")
+	require.Empty(t, manager.List(), "stopped execution must never start a process: no background shell may be admitted or spawned")
+	require.NoFileExists(t, sentinel, "stopped execution must never start a process that could produce the command's side effect")
 
 	require.NoError(t, stopctl.Remove(workingDir))
 	allowedInput, err := json.Marshal(BashParams{Command: command, RunInBackground: true})
@@ -101,6 +108,7 @@ func TestBashTool_StopRefusesBackgroundAdmissionUntilLifted(t *testing.T) {
 	require.False(t, response.IsError)
 	require.Eventually(t, func() bool { return len(manager.List()) == 0 }, 3*time.Second, 10*time.Millisecond,
 		"lifted stop should permit the background command to complete")
+	require.FileExists(t, sentinel, "after the stop is lifted the same command must actually run and produce its side effect")
 }
 
 func TestBashTool_DefaultAutoBackgroundThreshold(t *testing.T) {

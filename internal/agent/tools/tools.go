@@ -2,7 +2,9 @@ package tools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"html/template"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"os/exec"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -107,6 +111,90 @@ func GetSupportsImagesFromContext(ctx context.Context) bool {
 // GetModelNameFromContext retrieves the model name from the context.
 func GetModelNameFromContext(ctx context.Context) string {
 	return toolcore.GetModelNameFromContext(ctx)
+}
+
+type ListMCPResourcesParams struct {
+	MCPName string `json:"mcp_name" description:"The MCP server name"`
+}
+
+type ListMCPResourcesPermissionsParams struct {
+	MCPName string `json:"mcp_name"`
+}
+
+const ListMCPResourcesToolName = "list_mcp_resources"
+
+//go:embed fs/templates/list_mcp_resources.md
+var listMCPResourcesDescription string
+
+func NewListMCPResourcesTool(cfg *config.ConfigStore, permissions permission.Service, owner *mcp.Owner) fantasy.AgentTool {
+	return fantasy.NewParallelAgentTool(
+		ListMCPResourcesToolName,
+		listMCPResourcesDescription,
+		func(ctx context.Context, params ListMCPResourcesParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+			params.MCPName = strings.TrimSpace(params.MCPName)
+			if params.MCPName == "" {
+				return fantasy.NewTextErrorResponse("mcp_name parameter is required"), nil
+			}
+
+			sessionID := toolcore.GetSessionFromContext(ctx)
+			if sessionID == "" {
+				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for listing MCP resources")
+			}
+
+			relPath := filepathext.SmartJoin(cfg.WorkingDir(), params.MCPName)
+			p, err := permissions.Request(
+				ctx,
+				permission.CreatePermissionRequest{
+					SessionID:   sessionID,
+					Path:        relPath,
+					ToolCallID:  call.ID,
+					ToolName:    ListMCPResourcesToolName,
+					Action:      "list",
+					Description: fmt.Sprintf("List MCP resources from %s", params.MCPName),
+					Params:      ListMCPResourcesPermissionsParams(params),
+				},
+			)
+			if err != nil {
+				return fantasy.ToolResponse{}, err
+			}
+			if !p {
+				return toolcore.NewPermissionDeniedResponse(), nil
+			}
+
+			resources, err := owner.ListResources(ctx, cfg, params.MCPName)
+			if err != nil {
+				return fantasy.NewTextErrorResponse(err.Error()), nil
+			}
+			if len(resources) == 0 {
+				return fantasy.NewTextResponse("No resources found"), nil
+			}
+
+			lines := make([]string, 0, len(resources))
+			for _, resource := range resources {
+				if resource == nil {
+					continue
+				}
+				title := cmp.Or(resource.Title, resource.Name, resource.URI)
+				line := fmt.Sprintf("- %s", title)
+				if resource.URI != "" {
+					line = fmt.Sprintf("%s (%s)", line, resource.URI)
+				}
+				if resource.Description != "" {
+					line = fmt.Sprintf("%s: %s", line, resource.Description)
+				}
+				if resource.MIMEType != "" {
+					line = fmt.Sprintf("%s [mime: %s]", line, resource.MIMEType)
+				}
+				if resource.Size > 0 {
+					line = fmt.Sprintf("%s [size: %d]", line, resource.Size)
+				}
+				lines = append(lines, line)
+			}
+
+			sort.Strings(lines)
+			return fantasy.NewTextResponse(strings.Join(lines, "\n")), nil
+		},
+	)
 }
 
 // GetMCPTools gets all the currently available MCP tools owned by cfg.

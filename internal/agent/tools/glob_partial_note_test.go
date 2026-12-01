@@ -7,10 +7,28 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/stretchr/testify/require"
 )
+
+func setBudgets(t *testing.T, maxEntries int, timeout time.Duration) {
+	t.Helper()
+	origEntries := fsext.BoundedWalkMaxEntries
+	origTimeout := fsext.BoundedWalkTimeout
+	if maxEntries > 0 {
+		fsext.BoundedWalkMaxEntries = maxEntries
+	}
+	if timeout > 0 {
+		fsext.BoundedWalkTimeout = timeout
+	}
+	t.Cleanup(func() {
+		fsext.BoundedWalkMaxEntries = origEntries
+		fsext.BoundedWalkTimeout = origTimeout
+	})
+}
 
 func TestGlobToolReportsIncompleteSearch(t *testing.T) {
 	setBudgets(t, 5, 0)

@@ -10,15 +10,16 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/stretchr/testify/require"
 )
 
 // These regression cases use a small bound to prove every whole-file mutation
 // rejects an oversized existing target before reading it into a snapshot.
 func TestFullFileMutationSizeGuard(t *testing.T) {
-	limit := editMaxFileSize
-	editMaxFileSize = 4
-	t.Cleanup(func() { editMaxFileSize = limit })
+	limit := fs.EditMaxFileSize
+	fs.EditMaxFileSize = 4
+	t.Cleanup(func() { fs.EditMaxFileSize = limit })
 
 	t.Run("write", func(t *testing.T) {
 		dir := t.TempDir()

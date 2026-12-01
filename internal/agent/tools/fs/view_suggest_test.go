@@ -1,4 +1,4 @@
-package tools
+package fs
 
 import (
 	"context"
@@ -164,7 +164,7 @@ func TestAnchoredSuggestionsParentReadCountBounded(t *testing.T) {
 		fsys.entries[i] = bwalkDirEntry{name: "nonmatch"}
 	}
 	ctx := context.WithValue(t.Context(), toolcore.SuggestionClockContextKey{}, func() time.Time { return time.Unix(1, 0) })
-	suggestions := anchoredSuggestions(ctx, fsys, ".", "nope/missing.txt")
+	suggestions := AnchoredSuggestions(ctx, fsys, ".", "nope/missing.txt")
 	require.Empty(t, suggestions)
 	require.Equal(t, 8, fsys.reads)
 }
