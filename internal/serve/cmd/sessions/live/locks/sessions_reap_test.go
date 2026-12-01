@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/spf13/cobra"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
@@ -505,6 +507,45 @@ func TestExpireAgeTrimAndWhitespaceValidation(t *testing.T) {
 	require.Equal(t, 90*time.Minute, age)
 }
 
+func TestSessionsExpireMissingStoreReportsNoChanges(t *testing.T) {
+	tmp := isolateConfigEnvForTests(t)
+	workspace := filepath.Join(tmp, "workspace")
+	require.NoError(t, os.MkdirAll(workspace, 0o755))
+	dataDir := filepath.Join(tmp, "missing-store")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	originalCwd, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.Chdir(originalCwd)) })
+
+	for _, dryRun := range []bool{true, false} {
+		t.Run(map[bool]string{true: "dry-run", false: "delete"}[dryRun], func(t *testing.T) {
+			cmd := NewSessionsExpireCmd()
+			ensureRootFlagStandIns(cmd, dataDir)
+			cmd.Flags().String("cwd", "", "")
+			require.NoError(t, cmd.Flags().Set("cwd", workspace))
+			if dryRun {
+				require.NoError(t, cmd.Flags().Set("dry-run", "true"))
+			} else {
+				require.NoError(t, cmd.Flags().Set("yes", "true"))
+			}
+			cmd.SetContext(context.Background())
+
+			var runErr error
+			output := cmdtest.CaptureStdout(t, func() { runErr = cmd.Execute() })
+			require.NoError(t, runErr, "a missing store is a successful notice, matching sessions audit")
+			require.Contains(t, output, "no session store found in "+dataDir+"; nothing was created or changed")
+			_, err := os.Stat(dataDir)
+			require.NoError(t, err, "existing data directory must not be removed")
+			dirEntries, err := os.ReadDir(dataDir)
+			require.NoError(t, err)
+			require.Empty(t, dirEntries, "missing session store must not be created")
+			workspaceEntries, err := os.ReadDir(workspace)
+			require.NoError(t, err)
+			require.Empty(t, workspaceEntries, "no fallback store or other files may be created in the command cwd")
+		})
+	}
+}
+
 func TestAutoPurgeAgeFloor(t *testing.T) {
 	for _, age := range []string{"30d", "1d", "24h"} {
 		d, err := parseAge(age)
@@ -518,4 +559,322 @@ func TestAutoPurgeAgeFloor(t *testing.T) {
 		}
 		t.Fatalf("invalid expiry age accepted: %s", age)
 	}
+}
+
+// seedExpiredSession seeds one 60-day-old session row through an app opened
+// with the given (possibly relative) root-flag/cwd combination, so the store
+// genuinely belongs to the flags' resolved directory.
+func seedExpiredSession(t *testing.T, dataDirFlag, cwd, sessionID string) context.Context {
+	t.Helper()
+	setup := &cobra.Command{}
+	ensureRootFlagStandIns(setup, dataDirFlag)
+	setup.Flags().String("cwd", "", "")
+	require.NoError(t, setup.Flags().Set("cwd", cwd))
+	ctx := context.Background()
+	setup.SetContext(ctx)
+	a, err := cmdkit.SetupAppLite(setup)
+	require.NoError(t, err)
+	old := time.Now().Add(-60 * 24 * time.Hour).Unix()
+	_, err = a.DB().ExecContext(ctx, "INSERT INTO sessions(id,title,created_at,updated_at) VALUES(?, 'old', ?, ?)", sessionID, old, old)
+	require.NoError(t, err)
+	a.Shutdown()
+	return ctx
+}
+
+// newRelativeExpireCmd builds the expire command under test: stand-in root
+// flags, RELATIVE --cwd, 30d age.
+func newRelativeExpireCmd(t *testing.T, dataDirFlag, cwd string) *cobra.Command {
+	t.Helper()
+	expire := NewSessionsExpireCmd()
+	ensureRootFlagStandIns(expire, dataDirFlag)
+	expire.Flags().String("cwd", "", "")
+	require.NoError(t, expire.Flags().Set("cwd", cwd))
+	expire.SetArgs([]string{"--age", "30d"})
+	expire.SetContext(context.Background())
+	return expire
+}
+
+// requireSessionDeletedViaCheckApp opens a fresh app with an ABSOLUTE cwd,
+// asserts the seeded session row was deleted, and returns the app for
+// same-file checks.
+func requireSessionDeletedViaCheckApp(t *testing.T, dataDirFlag, cwd, sessionID string) *app.App {
+	t.Helper()
+	check := &cobra.Command{}
+	ensureRootFlagStandIns(check, dataDirFlag)
+	check.Flags().String("cwd", "", "")
+	require.NoError(t, check.Flags().Set("cwd", cwd))
+	ctx := context.Background()
+	check.SetContext(ctx)
+	a, err := cmdkit.SetupAppLite(check)
+	require.NoError(t, err)
+	t.Cleanup(a.Shutdown)
+	var count int
+	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='"+sessionID+"'").Scan(&count))
+	require.Zero(t, count, "confirmed mode must delete the seeded session from the resolved store DB")
+	return a
+}
+
+// relativeCwdExpireEnv isolates config env, creates base/project, chdirs to
+// base via t.Chdir, and seeds an expired session in the store at dataDir
+// (inside the project child, so it truly belongs to `project`). Returns the
+// expire command with a deliberately RELATIVE --cwd project flag.
+func relativeCwdExpireEnv(t *testing.T, sessionID string) (base, dataDir string, expire *cobra.Command, ctx context.Context) {
+	t.Helper()
+	isolateConfigEnvForTests(t) // env isolation only; dataDir lives inside project
+	base = t.TempDir()
+	project := filepath.Join(base, "project")
+	require.NoError(t, os.MkdirAll(project, 0o755))
+	t.Chdir(base)
+	dataDir = filepath.Join(project, ".rush")
+	seedExpiredSession(t, dataDir, project, sessionID)
+	t.Chdir(base)
+
+	expire = newRelativeExpireCmd(t, dataDir, "project")
+	ctx = context.Background()
+	return base, dataDir, expire, ctx
+}
+
+func requireNoDoubledProjectDir(t *testing.T, base string) {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(base, "project", "project"))
+	require.True(t, os.IsNotExist(err), "relative --cwd must not resolve to project/project")
+}
+
+// Regression for the P1 relative --cwd double-resolution finding: preflight
+// and dry-run both call ResolveCwd, so the flag must be canonicalized once.
+func TestExpireRelativeCwdDryRunFindsProjectSessions(t *testing.T) {
+	base, _, expire, _ := relativeCwdExpireEnv(t, "relative-cwd-dry-run")
+	expire.Flags().Set("dry-run", "true")
+	output := cmdtest.CaptureStderr(t, func() { require.NoError(t, expire.Execute()) })
+	require.Contains(t, output, "would expire", "dry-run must find the expired session in project via relative --cwd, not project/project")
+	requireNoDoubledProjectDir(t, base)
+}
+
+func TestExpireRelativeCwdConfirmedDeletesProjectSessions(t *testing.T) {
+	base, dataDir, expire, _ := relativeCwdExpireEnv(t, "relative-cwd-confirmed")
+	expire.Flags().Set("yes", "true")
+	cmdtest.CaptureStderr(t, func() { require.NoError(t, expire.Execute()) })
+	requireNoDoubledProjectDir(t, base)
+	requireSessionDeletedViaCheckApp(t, dataDir, filepath.Join(base, "project"), "relative-cwd-confirmed")
+}
+
+func TestExpireRelativeCwdMissingStoreDryRunNoticesWithoutCreating(t *testing.T) {
+	isolateConfigEnvForTests(t) // env isolation only
+	base := t.TempDir()
+	// ResolveCwd chdirs into the resolved --cwd, so the project child must
+	// exist first or the command would fail there, not hit the missing store.
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "project"), 0o755))
+	t.Chdir(base)
+	dataDir := filepath.Join(base, "project", ".rush")
+	expire := newRelativeExpireCmd(t, dataDir, "project")
+	expire.Flags().Set("dry-run", "true")
+	output, _ := cmdtest.CaptureStdoutAndStderr(t, func() { require.NoError(t, expire.Execute()) })
+	require.Contains(t, output, "no session store found", "dry-run on a missing store must print a clear notice")
+	_, err := os.Stat(storepath.ActivePath(dataDir))
+	require.True(t, os.IsNotExist(err), "dry-run on a missing store must create nothing")
+}
+
+func TestExpireRelativeCwdMissingStoreConfirmedNoticesWithoutCreating(t *testing.T) {
+	isolateConfigEnvForTests(t) // env isolation only
+	base := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "project"), 0o755))
+	t.Chdir(base)
+	dataDir := filepath.Join(base, "project", ".rush")
+	expire := newRelativeExpireCmd(t, dataDir, "project")
+	expire.Flags().Set("yes", "true")
+	output, _ := cmdtest.CaptureStdoutAndStderr(t, func() { require.NoError(t, expire.Execute()) })
+	require.Contains(t, output, "no session store found", "confirmed mode on a missing store must print a clear notice")
+	_, err := os.Stat(storepath.ActivePath(dataDir))
+	require.True(t, os.IsNotExist(err), "confirmed mode on a missing store must create nothing")
+}
+
+// relativeCwdOutsideStoreExpireEnv builds the task #173 round-3 scenario: the
+// process cwd is `base`, the project at base/project exists, the store lives
+// OUTSIDE the project at base/store/.rush, and the expire command carries
+// RELATIVE --cwd project plus RELATIVE --data-dir ../store. The RunE must
+// canonicalize --cwd once and KEEP the canonical absolute value: clearing it
+// to empty makes SetupAppLite fall back to os.Getwd and mis-resolve ../store.
+func relativeCwdOutsideStoreExpireEnv(t *testing.T, withStore bool, sessionID string) (base, storeDir string, expire *cobra.Command, ctx context.Context) {
+	t.Helper()
+	isolateConfigEnvForTests(t) // sets RUSH_GLOBAL_DATA and RUSH_GLOBAL_CONFIG
+	base = t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "project"), 0o755))
+	storeDir = filepath.Join(base, "store")
+	t.Chdir(base)
+
+	if withStore {
+		require.NoError(t, os.MkdirAll(storeDir, 0o755))
+		seedExpiredSession(t, "../store", "project", sessionID)
+		// seedExpiredSession -> SetupAppLite resolves cwd "project" and moves
+		// the process cwd to base/project; restore base so the relative
+		// --cwd project / --data-dir ../store below resolve from base.
+		t.Chdir(base)
+	}
+	expire = newRelativeExpireCmd(t, "../store", "project")
+	ctx = context.Background()
+	return base, storeDir, expire, ctx
+}
+
+// requireOutsideStoreUntouched asserts no doubled project/project directory,
+// no stray project/store data dir, and (if mustNotExist) no storeDir.
+func requireOutsideStoreUntouched(t *testing.T, base, storeDir string, mustNotExist bool) {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(base, "project", "project"))
+	require.True(t, os.IsNotExist(err), "relative --cwd must not resolve to project/project")
+	_, err = os.Stat(filepath.Join(base, "project", "store"))
+	require.True(t, os.IsNotExist(err), "relative --data-dir must not resolve under the project")
+	if mustNotExist {
+		_, err = os.Stat(storeDir)
+		require.True(t, os.IsNotExist(err), "the store directory must not be created")
+	}
+}
+
+func TestExpireRelativeCwdOutsideStoreDryRunSeesSeededSession(t *testing.T) {
+	base, storeDir, expire, _ := relativeCwdOutsideStoreExpireEnv(t, true, "outside-store-dry-run")
+	require.NoError(t, expire.Flags().Set("dry-run", "true"))
+	output := cmdtest.CaptureStderr(t, func() { require.NoError(t, expire.Execute()) })
+	require.Contains(t, output, "would expire",
+		"dry-run must see the seeded expired session via --cwd project --data-dir ../store")
+	_, err := os.Stat(storeDir)
+	require.NoError(t, err, "the resolved store directory must be the seeded base/store")
+	requireOutsideStoreUntouched(t, base, storeDir, false)
+}
+
+func TestExpireRelativeCwdOutsideStoreConfirmedDeletesSeededSession(t *testing.T) {
+	base, storeDir, expire, _ := relativeCwdOutsideStoreExpireEnv(t, true, "outside-store-confirmed")
+	require.NoError(t, expire.Flags().Set("yes", "true"))
+	cmdtest.CaptureStderr(t, func() { require.NoError(t, expire.Execute()) })
+	requireOutsideStoreUntouched(t, base, storeDir, false)
+	// The confirmed RunE must keep the canonicalized absolute project path in
+	// the --cwd flag: a clear-to-empty revert mis-resolves ../store.
+	require.Equal(t, filepath.Join(base, "project"), expire.Flags().Lookup("cwd").Value.String(),
+		"the confirmed expire run must leave the canonical absolute project path in the --cwd flag; an empty flag means the clear-to-empty revert happened")
+	// Same-file identity: the app's DB is the very store seeded above (works
+	// for temp paths on Windows too).
+	a := requireSessionDeletedViaCheckApp(t, "../store", filepath.Join(base, "project"), "outside-store-confirmed")
+	seeded, err := os.Stat(storepath.ActivePath(storeDir))
+	require.NoError(t, err)
+	opened, err := os.Stat(storepath.ActivePath(a.Config().Options.DataDirectory))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(seeded, opened), "the app must have opened the seeded base/store database, not a second store")
+}
+
+func TestExpireRelativeCwdOutsideStoreMissingStoreDryRunNoticesWithoutCreating(t *testing.T) {
+	base, storeDir, expire, _ := relativeCwdOutsideStoreExpireEnv(t, false, "")
+	require.NoError(t, expire.Flags().Set("dry-run", "true"))
+	output, _ := cmdtest.CaptureStdoutAndStderr(t, func() { require.NoError(t, expire.Execute()) })
+	require.Contains(t, output, "no session store found in "+storeDir,
+		"the missing-store notice must name the actually resolved base/store directory")
+	requireOutsideStoreUntouched(t, base, storeDir, true)
+}
+
+func TestExpireRelativeCwdOutsideStoreMissingStoreConfirmedNoticesWithoutCreating(t *testing.T) {
+	base, storeDir, expire, _ := relativeCwdOutsideStoreExpireEnv(t, false, "")
+	require.NoError(t, expire.Flags().Set("yes", "true"))
+	output, _ := cmdtest.CaptureStdoutAndStderr(t, func() { require.NoError(t, expire.Execute()) })
+	require.Contains(t, output, "no session store found in "+storeDir,
+		"the missing-store notice must name the actually resolved base/store directory")
+	requireOutsideStoreUntouched(t, base, storeDir, true)
+}
+
+// relativeSymlinkOutsideStoreExpireEnv mirrors relativeCwdOutsideStoreExpireEnv
+// (task #173 round-3), but exposes the project through a symlink in a
+// DIFFERENT parent directory: base/link-alias/rush-project -> base/project,
+// with RELATIVE --cwd link-alias/rush-project and --data-dir ../store and
+// process cwd `base`. Production's single canonicalization preserves the
+// symlink spelling so ../store resolves to base/link-alias/store, while a
+// clear-to-empty revert would fall back to os.Getwd (the PHYSICAL path on
+// some platforms) and mis-resolve. Returns the canonical project path and
+// store base/link-alias/store.
+func relativeSymlinkOutsideStoreExpireEnv(t *testing.T, sessionID string) (base, canonicalProject, storeDir string, expire *cobra.Command, ctx context.Context) {
+	t.Helper()
+	isolateConfigEnvForTests(t) // sets RUSH_GLOBAL_DATA and RUSH_GLOBAL_CONFIG
+	base = t.TempDir()
+	physicalProject := filepath.Join(base, "project")
+	require.NoError(t, os.MkdirAll(physicalProject, 0o755))
+	aliasParent := filepath.Join(base, "link-alias")
+	require.NoError(t, os.MkdirAll(aliasParent, 0o755))
+	link := filepath.Join(aliasParent, "rush-project")
+	if err := os.Symlink(physicalProject, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on this platform (%v)", err)
+		}
+		require.NoError(t, err, "symlink creation must succeed on this platform")
+	}
+	canonicalProject = link
+	storeDir = filepath.Join(aliasParent, "store")
+	t.Chdir(base)
+	if sessionID != "" {
+		// Seed via the SAME relative flags under test, so the store genuinely
+		// lives at the canonical base/link-alias/store.
+		seedExpiredSession(t, "../store", "link-alias/rush-project", sessionID)
+		// seedExpiredSession's SetupAppLite chdirs through the relative
+		// symlink, so restore the parent cwd before any further resolution.
+		t.Chdir(base)
+		_, err := os.Stat(storepath.ActivePath(storeDir))
+		require.NoError(t, err, "seeding must create the store at the canonical base/link-alias/store")
+		_, err = os.Stat(filepath.Join(base, "store"))
+		require.True(t, os.IsNotExist(err), "seeding via the symlink cwd must not touch the physical-resolution base/store")
+	}
+	expire = newRelativeExpireCmd(t, "../store", "link-alias/rush-project")
+	ctx = context.Background()
+	return base, canonicalProject, storeDir, expire, ctx
+}
+
+// requirePhysicalStoreUntouched asserts base/store (the store a
+// physically-resolved os.Getwd would pick) was never created.
+func requirePhysicalStoreUntouched(t *testing.T, base string) {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(base, "store"))
+	require.True(t, os.IsNotExist(err),
+		"base/store (the physically-resolved ../store) must never exist; its creation means the cwd spelling diverged")
+}
+
+// TestExpireRelativeSymlinkCwdOutsideStoreConfirmedKeepsCanonicalResolution
+// is the production-revert check for the canonical-flag fix: with the project
+// reached through a symlink in a different parent directory, the confirmed
+// expire run must operate on the CANONICAL (symlink-spelled) store. The
+// helper's only skip is os.Symlink being refused.
+func TestExpireRelativeSymlinkCwdOutsideStoreConfirmedKeepsCanonicalResolution(t *testing.T) {
+	base, canonicalProject, storeDir, expire, _ := relativeSymlinkOutsideStoreExpireEnv(t, "symlink-outside-store-confirmed")
+	require.NoError(t, expire.Flags().Set("yes", "true"))
+	cmdtest.CaptureStderr(t, func() { require.NoError(t, expire.Execute()) })
+	// The confirmed RunE must have kept the canonical (symlink-spelled) path
+	// in the --cwd flag; an empty flag means the clear-to-empty revert
+	// happened (caught even when OS resolution lands on the same file).
+	require.Equal(t, canonicalProject, expire.Flags().Lookup("cwd").Value.String(),
+		"the confirmed expire run must leave the canonical (symlink-spelled) absolute project path in the --cwd flag; an empty flag means the clear-to-empty revert happened")
+	// The physical-resolution store (base/store) must never be created.
+	requirePhysicalStoreUntouched(t, base)
+	// Same-file check: the opened data directory must be absolute and the
+	// SAME file as the seeded canonical store, with the seeded session gone.
+	a := requireSessionDeletedViaCheckApp(t, "../store", canonicalProject, "symlink-outside-store-confirmed")
+	require.True(t, filepath.IsAbs(a.Config().Options.DataDirectory), "the opened data directory must be absolute")
+	seeded, err := os.Stat(storepath.ActivePath(storeDir))
+	require.NoError(t, err)
+	opened, err := os.Stat(storepath.ActivePath(a.Config().Options.DataDirectory))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(seeded, opened), "the check app must open the seeded base/link-alias/store database, not a second store")
+}
+
+func TestExpireRelativeSymlinkCwdOutsideStoreDryRunSeesSeededSession(t *testing.T) {
+	base, _, storeDir, expire, _ := relativeSymlinkOutsideStoreExpireEnv(t, "symlink-outside-store-dry-run")
+	require.NoError(t, expire.Flags().Set("dry-run", "true"))
+	output := cmdtest.CaptureStderr(t, func() { require.NoError(t, expire.Execute()) })
+	require.Contains(t, output, "would expire",
+		"dry-run must see the seeded session via the canonical symlink-spelled cwd")
+	requirePhysicalStoreUntouched(t, base)
+	_, err := os.Stat(storeDir)
+	require.NoError(t, err, "the canonical store directory must exist")
+}
+
+func TestExpireRelativeSymlinkCwdOutsideStoreMissingStoreNoticesCanonicalPath(t *testing.T) {
+	base, _, storeDir, expire, _ := relativeSymlinkOutsideStoreExpireEnv(t, "")
+	require.NoError(t, expire.Flags().Set("dry-run", "true"))
+	output, _ := cmdtest.CaptureStdoutAndStderr(t, func() { require.NoError(t, expire.Execute()) })
+	require.Contains(t, output, "no session store found in "+storeDir,
+		"the missing-store notice must name the canonical (symlink-spelled) store directory")
+	requirePhysicalStoreUntouched(t, base)
+	_, err := os.Stat(storeDir)
+	require.True(t, os.IsNotExist(err), "missing-store dry-run must create nothing")
 }
