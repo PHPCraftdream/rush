@@ -788,3 +788,27 @@ func subAgentOutput(result *fantasy.AgentResult) string {
 // #1130: updateParentSessionCost/chargeChildToParent are gone with the
 // transfer ledger. A child charges its own cost_self as it runs; every
 // reader of "including children" sums the delegation subtree at read time.
+
+// Sub-agent delegation and skill discovery: bodies live in this file and in
+// the host adapter in coordinator_run_queue_call.go (the subagentsComponent
+// host pattern); these are the thin coordinator delegates.
+
+func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
+	return newSubagentsComponent(c).runSubAgent(ctx, params)
+}
+
+func (c *coordinator) inheritBatchQuestionState(ctx context.Context, childSessionID string, call *SessionAgentCall) error {
+	return newSubagentsComponent(c).inheritBatchQuestionState(ctx, childSessionID, call)
+}
+
+func (c *coordinator) agentFor(sessionID string) SessionAgent {
+	return newSubagentsComponent(c).agentFor(sessionID)
+}
+
+func (c *coordinator) releaseDriverIfScopeClosed(childSessionID string) {
+	newSubagentsComponent(c).releaseDriverIfScopeClosed(childSessionID)
+}
+
+func (c *coordinator) releaseDriverGeneration(childSessionID string, generation uint64) {
+	newSubagentsComponent(c).releaseDriverGeneration(childSessionID, generation)
+}
