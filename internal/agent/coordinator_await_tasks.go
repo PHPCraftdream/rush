@@ -22,7 +22,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
-	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -672,7 +671,7 @@ type drainHost interface {
 	driverHints() *batchDriverHints
 	sessionNoticeStore() *session.SessionNoticeStore
 	driverMarkerStore() batchflow.BatchDriverClaimer
-	sessionsService() coresession.Service
+	sessionsService() core.Service
 	persistentMode() bool
 	backgroundPendingCompletions(sessionID string) bool
 	// chainGuardMarker executes the reaction-chain guard's marker half, moved
@@ -714,7 +713,7 @@ func (h coordinatorDrainHost) driverMarkerStore() batchflow.BatchDriverClaimer {
 	return newBatchCutoverGlueComponent(h.coordinator).driverMarkerStore()
 }
 
-func (h coordinatorDrainHost) sessionsService() coresession.Service { return h.coordinator.sessions }
+func (h coordinatorDrainHost) sessionsService() core.Service { return h.coordinator.sessions }
 
 func (h coordinatorDrainHost) persistentMode() bool { return h.coordinator.persistentMode.Load() }
 
@@ -783,7 +782,7 @@ func (h coordinatorDrainCtlPort) Arbiter() *drainctl.Arbiter {
 	return h.host.arbiter()
 }
 
-func (h coordinatorDrainCtlPort) SessionsService() coresession.Service {
+func (h coordinatorDrainCtlPort) SessionsService() core.Service {
 	return h.host.sessionsService()
 }
 
