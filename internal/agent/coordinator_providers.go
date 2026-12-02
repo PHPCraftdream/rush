@@ -793,7 +793,7 @@ func (s *sessionStateComponent) sweepIdleSessions() int {
 	candidates := s.driverHints().IdleCandidates()
 	dropped := 0
 	for _, id := range candidates {
-		if s.arb().gateHoldsHint(id) {
+		if s.arb().GateHoldsHint(id) {
 			continue
 		}
 		// Re-check under the lock: a driver may have arrived while the
@@ -814,8 +814,8 @@ func (s *sessionStateComponent) sweepArbiterEntries() {
 }
 
 func (s *sessionStateComponent) sweepArbiterEntriesAt(now time.Time) {
-	for _, id := range s.arb().sessionsWithState() {
-		s.arb().dropIfIdle(id, now)
+	for _, id := range s.arb().SessionsWithState() {
+		s.arb().DropIfIdle(id, now)
 	}
 }
 
@@ -826,7 +826,7 @@ func (s *sessionStateComponent) sweepDeletedSessionState(ctx context.Context) {
 	if s.sessions() == nil {
 		return
 	}
-	ids := s.arb().sessionsWithState()
+	ids := s.arb().SessionsWithState()
 	if len(ids) == 0 {
 		return
 	}
@@ -836,7 +836,7 @@ func (s *sessionStateComponent) sweepDeletedSessionState(ctx context.Context) {
 		if _, err := s.sessions().Get(readCtx, id); !errors.Is(err, sql.ErrNoRows) {
 			continue // alive, or unreadable right now: keep it
 		}
-		s.arb().dropSession(id)
+		s.arb().DropSession(id)
 	}
 }
 

@@ -42,7 +42,7 @@ func TestBatchGateRefusalUntouchedON(t *testing.T) {
 	// arbiterVerdict then returns gateShut's rule-9 defer "retry pause
 	// after an unreacted attempt" (HintOpens false), so the launch verdict
 	// is a refusal while the batch debt stays.
-	coord.arb.pace(env.sessionID, 0, time.Minute, false, drainctl.PacePaidUnreacted)
+	coord.arb.Pace(env.sessionID, 0, time.Minute, false, drainctl.PacePaidUnreacted)
 
 	// The production ON capture (agent_turn.go): fills att.batchSnapshot,
 	// leaves att.snapshot zero.
@@ -69,7 +69,7 @@ func TestBatchGateRefusalUntouchedON(t *testing.T) {
 	// CommitRefused=true -> decideAccount A3' -> Verdict{VNone, "commit
 	// refused: gate untouched"} -> executeAccountVerdict's A3' branch: no
 	// resetGate, no pace (drain_attempt.go).
-	gate := coord.arb.snapshot(env.sessionID).Gate
+	gate := coord.arb.Snapshot(env.sessionID).Gate
 	require.True(t, gate.Paced, "the paced gate is untouched by the refusal accounting")
 	require.True(t, gate.RetryAt.After(time.Now()), "the pause is still in the future")
 	// Behavioral oracle through the launch side: the paced refusal stands.
@@ -89,7 +89,7 @@ func TestBatchGateLegacyTwinsOFF(t *testing.T) {
 
 	// Refusal twin: visible debt + a paced gate -> the gate must stay paced
 	// (the pre-fix predicate already covered this).
-	coord.arb.pace(env.sessionID, 0, time.Minute, false, drainctl.PacePaidUnreacted)
+	coord.arb.Pace(env.sessionID, 0, time.Minute, false, drainctl.PacePaidUnreacted)
 	attRefused := &drainAttempt{
 		SessionID:     env.sessionID,
 		Outcome:       drainNoTurn,
@@ -98,7 +98,7 @@ func TestBatchGateLegacyTwinsOFF(t *testing.T) {
 		BatchSnapshot: session.BatchDebtSnapshot{Nodes: []session.BatchDebtNodeRef{{RootID: "root-1", NodeID: "node-1"}}},
 	}
 	coord.accountDrainAttempt(env.ctx, attRefused, nil)
-	gate := coord.arb.snapshot(env.sessionID).Gate
+	gate := coord.arb.Snapshot(env.sessionID).Gate
 	require.True(t, gate.Paced, "refusal: the paced gate stays")
 	require.True(t, gate.RetryAt.After(time.Now()))
 
@@ -110,7 +110,7 @@ func TestBatchGateLegacyTwinsOFF(t *testing.T) {
 		CommitNo:  drainctl.DrainVerdict{Kind: drainDeferred, Reason: "no visible debt"},
 	}
 	coord.accountDrainAttempt(env.ctx, attReset, nil)
-	gate = coord.arb.snapshot(env.sessionID).Gate
+	gate = coord.arb.Snapshot(env.sessionID).Gate
 	require.False(t, gate.Paced, "no-debt: the gate is reset")
 	require.True(t, gate.RetryAt.IsZero())
 	require.Zero(t, gate.PaidStreak, "no-debt: the streaks are cleared")
@@ -131,7 +131,7 @@ func TestBatchPendingLeftONNoDebtResetsGate(t *testing.T) {
 	require.NoError(t, err)
 
 	// A paced gate the reset must clear.
-	coord.arb.pace(env.sessionID, 0, time.Minute, false, drainctl.PacePaidUnreacted)
+	coord.arb.Pace(env.sessionID, 0, time.Minute, false, drainctl.PacePaidUnreacted)
 
 	// The production predicate inputs (agent_turn.go att block): the ON
 	// capture is empty (fresh env, nothing invoked) and the pending-inclusive
@@ -163,7 +163,7 @@ func TestBatchPendingLeftONNoDebtResetsGate(t *testing.T) {
 	// (empty batch snapshot), CommitRefused=false -> decideAccount A3 "no
 	// debt: gate reset" (PendingLeft=false) -> executeAccountVerdict's
 	// reset branch -> resetGate (drain_attempt.go).
-	gate := coord.arb.snapshot(env.sessionID).Gate
+	gate := coord.arb.Snapshot(env.sessionID).Gate
 	require.False(t, gate.Paced, "ON no-debt: the gate is reset via the batch pending source")
 	require.True(t, gate.RetryAt.IsZero())
 }
@@ -219,7 +219,7 @@ func TestBatchPendingLeftONPendingDebtPacesGate(t *testing.T) {
 	// executeAccountVerdict's A2 branch -> paceUnreacted(sid, hintAt, true,
 	// paceFreeNoTurn) -> arbPace with wait=drainRetryAfterFailure (default
 	// 60s; drain_attempt.go init) -> RetryAt in the future.
-	gate := coord.arb.snapshot(env.sessionID).Gate
+	gate := coord.arb.Snapshot(env.sessionID).Gate
 	require.True(t, gate.Paced, "ON pending-left: the gate is paced (A2)")
 	require.True(t, gate.RetryAt.After(time.Now()), "the A2 pace is the 60s retry pause, not a stale tick")
 }
