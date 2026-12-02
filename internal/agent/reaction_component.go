@@ -9,18 +9,13 @@
 // debt and must not reset the counter, which is exactly the event that masks
 // the chain. State dies with a human message (resetConsecutiveResume), real
 // progress, or the session; an app restart simply costs up to N more links.
-
 package agent
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"regexp"
 	"time"
 
 	"charm.land/fantasy"
@@ -31,179 +26,35 @@ import (
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 )
 
+// The loop-guard detection cluster (loopDetail, hasRepeatedToolCalls,
+// loopDetectedFinishText, canonicalizeBackgroundLaunchAck,
+// getToolInteractionSignature, toolResultOutputString and the window/repeat
+// constants) moved to runtime/exec/drainctl/loop_guard.go (drainwave #114):
+// its logic is fully argument-driven and it touches no coordinator state
+// (HasRepeatedToolCalls keeps its one pre-existing slog.Warn side effect),
+// which is why it can live in the leaf drainctl package. These
+// one-line spellings keep the agent package's call sites and tests unchanged.
+type loopDetail = drainctl.LoopDetail
+
 const (
-	loopDetectionWindowSize = 10
-	loopDetectionMaxRepeats = 5
+	loopDetectionWindowSize = drainctl.LoopDetectionWindowSize
+	loopDetectionMaxRepeats = drainctl.LoopDetectionMaxRepeats
 )
 
-// loopDetail carries specifics about a detected loop so the assistant
-// message's Finish part can record a distinguishable, operator-visible
-// explanation instead of looking identical to a model that voluntarily
-// finished. The finish REASON stays FinishReasonEndTurn (a loop-detected
-// stop legitimately IS a form of "done" — the turn ended cleanly, on
-// purpose — and reclassifying it to a distinct enum value would break the
-// reclassifyCrashedAsDone / sessions-why logic that keys on EndTurn); the
-// distinction is carried in the Finish part's message/details text instead.
-type loopDetail struct {
-	// ToolName is the name of the tool whose call signature repeated. May
-	// be empty if the tool name could not be extracted.
-	ToolName string
-	// Count is how many times the signature appeared in the window when the
-	// threshold was crossed (the value that exceeded maxRepeats).
-	Count int
-	// Threshold is the maxRepeats value the detection used.
-	Threshold int
-}
-
-// hasRepeatedToolCalls checks whether the agent is stuck in a loop by looking
-// at recent steps. It examines the last windowSize steps and returns true if
-// any tool-call signature appears more than maxRepeats times. When it returns
-// true, the returned loopDetail is populated with the tool name and count so
-// callers (agent.go's OnStepFinish) can record a specific, operator-visible
-// explanation on the assistant message's Finish part.
 func hasRepeatedToolCalls(steps []fantasy.StepResult, windowSize, maxRepeats int) (bool, loopDetail) {
-	var detail loopDetail
-	detail.Threshold = maxRepeats
-	if len(steps) < windowSize {
-		return false, detail
-	}
-
-	window := steps[len(steps)-windowSize:]
-	counts := make(map[string]int)
-	toolNames := make(map[string]string) // signature -> tool names for logging
-
-	for _, step := range window {
-		sig := getToolInteractionSignature(step.Content)
-		if sig == "" {
-			continue
-		}
-		counts[sig]++
-		if _, exists := toolNames[sig]; !exists {
-			// Extract tool names for logging
-			calls := step.Content.ToolCalls()
-			if len(calls) > 0 {
-				toolNames[sig] = calls[0].ToolName
-			}
-		}
-		if counts[sig] > maxRepeats {
-			// Operator-visible: loop detection truncating a turn is a
-			// meaningful event (a legitimate polling pattern may have been
-			// cut short), not routine debug noise. Other notable agent
-			// events in agent.go (max-cost/max-tokens aborts, empty-stream)
-			// use Warn.
-			slog.Warn("Loop detected — stopping to avoid infinite repeat",
-				"tool", toolNames[sig], "count", counts[sig], "threshold", maxRepeats)
-			detail.ToolName = toolNames[sig]
-			detail.Count = counts[sig]
-			return true, detail
-		}
-	}
-
-	return false, detail
+	return drainctl.HasRepeatedToolCalls(steps, windowSize, maxRepeats)
 }
 
-// loopDetectedFinishText builds the message + details strings for the Finish
-// part recorded when loop detection stops a turn. Extracted as a named helper
-// so it is directly unit-testable without driving a full agent.Run(). Both
-// strings are non-empty whenever detail is non-zero — this is the property the
-// regression test asserts, since it is what distinguishes a loop-detected stop
-// from a voluntary model finish in the persisted message.
 func loopDetectedFinishText(detail loopDetail) (msg, details string) {
-	tool := detail.ToolName
-	if tool == "" {
-		tool = "(unknown)"
-	}
-	msg = fmt.Sprintf("Stopped: repeated identical `%s` tool calls (%d in a row)", tool, detail.Count)
-	details = fmt.Sprintf(
-		"The agent made the same `%s` tool call with the same result %d times "+
-			"in a row (loop-detection threshold is > %d) and was stopped to avoid an "+
-			"infinite loop. If this was legitimate polling of a background job or a "+
-			"resource that legitimately returns byte-identical output, the task may "+
-			"be unfinished — re-run it, possibly with a sleep or a varying argument "+
-			"to avoid tripping the detector.",
-		tool, detail.Count, detail.Threshold,
-	)
-	return msg, details
+	return drainctl.LoopDetectedFinishText(detail)
 }
 
-// Background launch acks embed a fresh per-launch shell ID (bash tool:
-// "Background shell started with ID: %s" and the auto-background
-// "Background shell ID: %s" variant). Canonicalize the ID before hashing so
-// N identical background launches are recognized as repeats. The match is
-// anchored to the FULL ack template, so an ordinary tool result that merely
-// contains an ID-looking token still hashes raw.
-var backgroundLaunchAckRes = []*regexp.Regexp{
-	regexp.MustCompile(`\ABackground shell started with ID: [^\n]+\n\nUse batch_output \(root_id/node_id from await_tasks\) to view output or batch_stop to terminate\.\z`),
-	regexp.MustCompile(`\ACommand is taking longer than expected and has been moved to background\.\n\nBackground shell ID: [^\n]+\n\nUse batch_output \(root_id/node_id from await_tasks\) to view output or batch_stop to terminate\.\z`),
-}
-
-var backgroundLaunchAckCanonical = []string{
-	"Background shell started with ID: <shell-id>\n\nUse batch_output (root_id/node_id from await_tasks) to view output or batch_stop to terminate.",
-	"Command is taking longer than expected and has been moved to background.\n\nBackground shell ID: <shell-id>\n\nUse batch_output (root_id/node_id from await_tasks) to view output or batch_stop to terminate.",
-}
-
-// canonicalizeBackgroundLaunchAck collapses a trusted background-launch ack
-// to an ID-free canonical form. Non-matching output is returned unchanged.
 func canonicalizeBackgroundLaunchAck(output string) string {
-	for i, re := range backgroundLaunchAckRes {
-		if re.MatchString(output) {
-			return backgroundLaunchAckCanonical[i]
-		}
-	}
-	return output
+	return drainctl.CanonicalizeBackgroundLaunchAck(output)
 }
 
-// getToolInteractionSignature computes a hash signature for the tool
-// interactions in a single step's content. It pairs tool calls with their
-// results (matched by ToolCallID) and returns a hex-encoded SHA-256 hash.
-// If the step contains no tool calls, it returns "".
 func getToolInteractionSignature(content fantasy.ResponseContent) string {
-	toolCalls := content.ToolCalls()
-	if len(toolCalls) == 0 {
-		return ""
-	}
-
-	// Index tool results by their ToolCallID for fast lookup.
-	resultsByID := make(map[string]fantasy.ToolResultContent)
-	for _, tr := range content.ToolResults() {
-		resultsByID[tr.ToolCallID] = tr
-	}
-
-	h := sha256.New()
-	for _, tc := range toolCalls {
-		output := ""
-		if tr, ok := resultsByID[tc.ToolCallID]; ok {
-			output = canonicalizeBackgroundLaunchAck(toolResultOutputString(tr.Result))
-		}
-		io.WriteString(h, tc.ToolName)
-		io.WriteString(h, "\x00")
-		io.WriteString(h, tc.Input)
-		io.WriteString(h, "\x00")
-		io.WriteString(h, output)
-		io.WriteString(h, "\x00")
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// toolResultOutputString converts a ToolResultOutputContent to a stable string
-// representation for signature comparison.
-func toolResultOutputString(result fantasy.ToolResultOutputContent) string {
-	if result == nil {
-		return ""
-	}
-	if text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](result); ok {
-		return text.Text
-	}
-	if errResult, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](result); ok {
-		if errResult.Error != nil {
-			return errResult.Error.Error()
-		}
-		return ""
-	}
-	if media, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentMedia](result); ok {
-		return media.Data
-	}
-	return ""
+	return drainctl.ToolInteractionSignature(content)
 }
 
 // ReactionChainLimit is N: the number of consecutive no-progress links after
@@ -225,7 +76,7 @@ var reactionChainMarkerText = fmt.Sprintf(
 
 // reactionChainCount returns the current link count for sessionID.
 func (w *drainComponent) reactionChainCount(sessionID string) int {
-	return w.host.arbiter().chainLinksOf(sessionID)
+	return w.host.arbiter().ChainLinksOf(sessionID)
 }
 
 // chainGuardMarker executes the guard's marker half (the ONLY part of the old
@@ -235,11 +86,11 @@ func (w *drainComponent) reactionChainCount(sessionID string) int {
 // reports the guard itself (CLIScopeState.ChainGuard), so the marker is
 // skipped there.
 func (w *drainComponent) chainGuardMarker(ctx context.Context, sessionID string) {
-	if w.host.arbiter().markChainNoticed(sessionID) {
+	if w.host.arbiter().MarkChainNoticed(sessionID) {
 		return // already warned this episode
 	}
 	slog.Warn("reaction chain without progress: automatic turns for this session are deferred",
-		"session_id", sessionID, "links", w.host.arbiter().chainLinksOf(sessionID))
+		"session_id", sessionID, "links", w.host.arbiter().ChainLinksOf(sessionID))
 	store := w.host.sessionNoticeStore()
 	if store == nil {
 		slog.Error("reaction-chain marker not persisted: no session notice store bound", "session_id", sessionID)
@@ -256,7 +107,7 @@ func (w *drainComponent) chainGuardMarker(ctx context.Context, sessionID string)
 // current idle-launch chain (pullPendingNotices uses it to keep a pulled link
 // completion from resetting the supervision backoff).
 func (w *drainComponent) reactionChainHasClaim(sessionID, claim string) bool {
-	return w.host.arbiter().chainHasClaim(sessionID, claim)
+	return w.host.arbiter().ChainHasClaim(sessionID, claim)
 }
 
 // DrainState is the launch verdict for a session's pending-inclusive reaction

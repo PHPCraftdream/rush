@@ -3,7 +3,7 @@
 // from sec.1's "Находки" column and the orchestrator's corrected order
 // (sec.9.1). The rule ORDER is contract: the two overlap cases at the bottom
 // go red if 5/6 or 6/8 are swapped.
-package agent
+package drainctl
 
 import (
 	"testing"
@@ -13,6 +13,11 @@ import (
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/stretchr/testify/require"
 )
+
+// decide is the moved test's spelling of the agent package's old decide
+// wrapper (drainwave #114 name update): the pure Decide call with the
+// package's own pacing functions. Assertions and rule coverage unchanged.
+func decide(f TurnFacts) Verdict { return Decide(f, RetryAfter, RefusalPause) }
 
 func baseFacts() TurnFacts {
 	return TurnFacts{
@@ -27,19 +32,19 @@ func baseFacts() TurnFacts {
 
 func TestDecide_Rule1_NoDebtIsNone(t *testing.T) {
 	f := baseFacts()
-	f.Site = siteTick
+	f.Site = SiteTick
 	f.Debt.PendingIncl = false
 	v := decide(f)
 	require.Equal(t, VNone, v.Kind)
 	// The same snapshot at the accounting side is NOT rule 1: it decides
 	// from the attempt facts.
-	f.Site = siteAccount
+	f.Site = SiteAccount
 	require.Equal(t, VNone, decide(f).Kind, "no attempt facts: nothing to account")
 }
 
 func TestDecide_Rule2_ForeignDriver(t *testing.T) {
 	f := baseFacts()
-	f.Site = siteFact
+	f.Site = SiteFact
 	f.Session.ForeignDriverLive = true
 	v := decide(f)
 	require.Equal(t, VDefer, v.Kind)
@@ -54,7 +59,7 @@ func TestDecide_Rule3_HeldIsPacedNotDeferred(t *testing.T) {
 	// still open, so it is a defer with a zero RecheckAt (the tick and the
 	// release retry it), never a "droppable" verdict.
 	f := baseFacts()
-	f.Site = siteTick
+	f.Site = SiteTick
 	f.Session.Held = true
 	v := decide(f)
 	require.Equal(t, VDefer, v.Kind)
@@ -67,7 +72,7 @@ func TestDecide_Rule4_Suspended(t *testing.T) {
 	// R2B-1(B): Stop and a pending question suspend until a human message;
 	// not worth a tick (recheck=false in today's verdict).
 	f := baseFacts()
-	f.Site = siteRelease
+	f.Site = SiteRelease
 	f.Session.Suspended = true
 	v := decide(f)
 	require.Equal(t, VDefer, v.Kind)
@@ -81,7 +86,7 @@ func TestDecide_Rule4b_SleepAllDefersUntilWorkFinishes(t *testing.T) {
 	// rule 5 while the session still has running rows and every pending
 	// row is a completion of that work.
 	f := baseFacts()
-	f.Site = siteFact
+	f.Site = SiteFact
 	f.Session.SleepAll = true
 	f.Session.RunningOwnJobs = 1
 	f.Debt.CompletionOnly = true
@@ -109,17 +114,17 @@ func TestDecide_Rule5_ChainGuardAboveRunningDelegation(t *testing.T) {
 	// shortcut: a child is freed from the auto-resume policy, not from the
 	// guard.
 	f := baseFacts()
-	f.Site = siteFact
-	f.Session.ChainLinks = turnReactionChainLimit
+	f.Site = SiteFact
+	f.Session.ChainLinks = ReactionChainLimit
 	f.Session.ChainOwnsAllDebt = true
 	f.Session.RunningDelegation = true
 	v := decide(f)
 	require.Equal(t, VDefer, v.Kind)
-	require.Equal(t, reactionChainReason, v.Reason)
+	require.Equal(t, ReactionChainReason, v.Reason)
 	// Below N links, or a debt that carries a real fact, the guard is quiet.
-	f.Session.ChainLinks = turnReactionChainLimit - 1
+	f.Session.ChainLinks = ReactionChainLimit - 1
 	require.Equal(t, VRun, decide(f).Kind)
-	f.Session.ChainLinks = turnReactionChainLimit
+	f.Session.ChainLinks = ReactionChainLimit
 	f.Session.ChainOwnsAllDebt = false
 	require.Equal(t, VRun, decide(f).Kind)
 }
@@ -129,7 +134,7 @@ func TestDecide_Rules7and11_ChildUnderRunningDelegation(t *testing.T) {
 	// neither the released-child refusal, nor the cap (11), nor
 	// auto-resume-off (12) applies to it.
 	f := baseFacts()
-	f.Site = siteTick
+	f.Site = SiteTick
 	f.Session.DurableChild = true
 	f.Session.RunningDelegation = true
 	f.Session.AutonomyEnabled = false
@@ -141,7 +146,7 @@ func TestDecide_Rules7and11_ChildUnderRunningDelegation(t *testing.T) {
 	// paced, not run -- the gate applies to every session. Revert-check:
 	// putting the old rule 6 (running delegation -> VRun) before rule 8
 	// turns this red.
-	f.Gate.PaidStreak = turnDormantStreak
+	f.Gate.PaidStreak = DormantStreak
 	f.Gate.RetryAt = f.Now.Add(time.Minute)
 	v := decide(f)
 	require.Equal(t, VDefer, v.Kind)
@@ -166,8 +171,8 @@ func TestDecide_Rule8_PaidDormantGate(t *testing.T) {
 	// R3B-4: a newer fact does NOT shorten the pause of a paid streak; only
 	// a human message or a restart reopens it.
 	f := baseFacts()
-	f.Site = siteFact
-	f.Gate.PaidStreak = turnDormantStreak
+	f.Site = SiteFact
+	f.Gate.PaidStreak = DormantStreak
 	f.Gate.RetryAt = f.Now.Add(time.Minute)
 	f.Gate.HintOpens = false
 	f.Gate.HintNow = f.Gate.HintSeen + 1 // a fresh fact arrives: still shut
@@ -179,7 +184,7 @@ func TestDecide_Rule8_PaidDormantGate(t *testing.T) {
 
 func TestDecide_Rule9_PacedGateHintOpensEarly(t *testing.T) {
 	f := baseFacts()
-	f.Site = siteFact
+	f.Site = SiteFact
 	f.Gate.Paced = true
 	f.Gate.RetryAt = f.Now.Add(time.Minute)
 	f.Gate.HintOpens = true
@@ -204,7 +209,7 @@ func TestDecide_Rule9_PaidFailureDoesNotReopenOnHint(t *testing.T) {
 	// R3B-4: a paid streak inside (but below) dormancy: a hint does not
 	// restart the retry clock. hintOpens was recorded false by the pacing.
 	f := baseFacts()
-	f.Site = siteFact
+	f.Site = SiteFact
 	f.Gate.Paced = true
 	f.Gate.PaidStreak = 1
 	f.Gate.RetryAt = f.Now.Add(time.Minute)
@@ -219,8 +224,8 @@ func TestDecide_Rule9_PaidFailureDoesNotReopenOnHint(t *testing.T) {
 func TestDecide_Rule10_FreeDormantGate(t *testing.T) {
 	// R3B-4: a failing pull's free dormancy is reopened by a newer fact.
 	f := baseFacts()
-	f.Site = siteTick
-	f.Gate.FreeStreak = turnDormantStreak
+	f.Site = SiteTick
+	f.Gate.FreeStreak = DormantStreak
 	f.Gate.RetryAt = f.Now.Add(time.Minute)
 	f.Gate.HintOpens = true
 	f.Gate.HintSeen = 5
@@ -238,7 +243,7 @@ func TestDecide_Rule11_BGShellCapDeferred(t *testing.T) {
 	// which is an over-cap completion; a fact never compares (its slot was
 	// spent at admission); a row holding a slot breaks the defer.
 	f := baseFacts()
-	f.Site = siteRelease
+	f.Site = SiteRelease
 	f.Debt.BGShellOnly = true
 	f.Debt.BGShellNotices = 3
 	f.Debt.OverCapRows = 3
@@ -246,10 +251,10 @@ func TestDecide_Rule11_BGShellCapDeferred(t *testing.T) {
 	require.Equal(t, VDefer, v.Kind)
 	require.Contains(t, v.Reason, "cap reached")
 	// A fact launch never compares the cap.
-	f.Site = siteFact
+	f.Site = SiteFact
 	require.Equal(t, VRun, decide(f).Kind)
 	// One row holds a slot: retried like any debt.
-	f.Site = siteRelease
+	f.Site = SiteRelease
 	f.Debt.OverCapRows = 2
 	require.Equal(t, VRun, decide(f).Kind)
 	// The cap row is not bg-shell-only (a real fact sits next to it): run.
@@ -263,7 +268,7 @@ func TestDecide_Rule11_BGShellCapDeferred(t *testing.T) {
 
 func TestDecide_Rule12_BGShellOnlyAutoResumeOff(t *testing.T) {
 	f := baseFacts()
-	f.Site = siteTick
+	f.Site = SiteTick
 	f.Session.AutonomyEnabled = false
 	f.Debt.BGShellOnly = true
 	v := decide(f)
@@ -281,10 +286,10 @@ func TestDecide_Rule12_BGShellOnlyAutoResumeOff(t *testing.T) {
 
 func TestDecide_Rule13_CountedOnlyAtAFact(t *testing.T) {
 	f := baseFacts()
-	f.Site = siteFact
+	f.Site = SiteFact
 	require.Equal(t, VRun, decide(f).Kind)
 	require.True(t, decide(f).Counted)
-	for _, site := range []LaunchSite{siteRelease, siteTick, siteCommit, siteCLI, siteChild} {
+	for _, site := range []LaunchSite{SiteRelease, SiteTick, SiteCommit, SiteCLI, SiteChild} {
 		f.Site = site
 		v := decide(f)
 		require.Equal(t, VRun, v.Kind, "site %d", site)
@@ -296,7 +301,7 @@ func TestDecideAccount_RowsA1toA7(t *testing.T) {
 	now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	at := func(a AttemptFacts) TurnFacts {
 		f := baseFacts()
-		f.Site = siteAccount
+		f.Site = SiteAccount
 		f.Attempt = a
 		f.Attempt.OpenRows = 1
 		return f
@@ -306,18 +311,18 @@ func TestDecideAccount_RowsA1toA7(t *testing.T) {
 	v := decide(at(AttemptFacts{NotAttempted: true, Refused: true}))
 	require.Equal(t, VDefer, v.Kind)
 	require.True(t, v.ReopenOnHint)
-	require.Equal(t, now.Add(turnRetryAfterFailure()), v.RecheckAt)
+	require.Equal(t, now.Add(RetryAfter()), v.RecheckAt)
 	f := at(AttemptFacts{NotAttempted: true, Refused: true})
 	f.Session.ExternallyDrivenSelf = true
 	v = decide(f)
-	require.Equal(t, now.Add(drainRefusalPauseLoop()), v.RecheckAt)
+	require.Equal(t, now.Add(RefusalPause()), v.RecheckAt)
 	// A1 cancelled preamble: nothing.
 	require.Equal(t, VNone, decide(at(AttemptFacts{NotAttempted: true})).Kind)
 	// A2: a no-turn Drain that left pending debt (the pull keeps failing).
 	v = decide(at(AttemptFacts{NoTurn: true, PendingLeft: true}))
 	require.Equal(t, VDefer, v.Kind)
 	require.True(t, v.ReopenOnHint)
-	require.Equal(t, now.Add(turnRetryAfterFailure()), v.RecheckAt)
+	require.Equal(t, now.Add(RetryAfter()), v.RecheckAt)
 	// A3: a no-turn Drain with no debt left: the gate resets.
 	require.Equal(t, VNone, decide(at(AttemptFacts{NoTurn: true})).Kind)
 	// A3' (P1-1): a commit refused over visible debt (paced gate, hold,
@@ -335,25 +340,25 @@ func TestDecideAccount_RowsA1toA7(t *testing.T) {
 	// A5: every visible row reacted.
 	require.Equal(t, VNone, decide(at(AttemptFacts{MaxWakeAttempts: 0})).Kind)
 	// A6: a row reached K (or a terminal failure closes the rows).
-	a := at(AttemptFacts{MaxWakeAttempts: turnFailureSettleThreshold, AtK: session.BatchDebtSnapshot{Notices: []sessionnotice.DebtNoticeRef{{ID: 7}}}})
+	a := at(AttemptFacts{MaxWakeAttempts: FailureSettleThreshold, AtK: session.BatchDebtSnapshot{Notices: []sessionnotice.DebtNoticeRef{{ID: 7}}}})
 	v = decide(a)
 	require.Equal(t, VClose, v.Kind)
 	require.Equal(t, a.Attempt.AtK, v.Rows)
 	// A7: a counted unreacted attempt paces at R; a fact does not open early.
 	v = decide(at(AttemptFacts{MaxWakeAttempts: 2}))
 	require.Equal(t, VDefer, v.Kind)
-	require.Equal(t, now.Add(turnRetryAfterFailure()), v.RecheckAt)
+	require.Equal(t, now.Add(RetryAfter()), v.RecheckAt)
 	require.False(t, v.ReopenOnHint)
 }
 
 func TestDecide_AccountSideNeverIssuesCloseOnLaunchSites(t *testing.T) {
 	// sec.2.2: VClose is structurally unreachable from a launch site -- the
 	// site is part of the facts.
-	for _, site := range []LaunchSite{siteFact, siteRelease, siteTick, siteCommit, siteCLI, siteChild} {
+	for _, site := range []LaunchSite{SiteFact, SiteRelease, SiteTick, SiteCommit, SiteCLI, SiteChild} {
 		f := baseFacts()
 		f.Site = site
 		f.Attempt = AttemptFacts{
-			MaxWakeAttempts: turnFailureSettleThreshold,
+			MaxWakeAttempts: FailureSettleThreshold,
 			AtK:             session.BatchDebtSnapshot{Notices: []sessionnotice.DebtNoticeRef{{ID: 1}}},
 		}
 		require.NotEqual(t, VClose, decide(f).Kind, "site %d", site)
@@ -362,8 +367,8 @@ func TestDecide_AccountSideNeverIssuesCloseOnLaunchSites(t *testing.T) {
 
 func TestTurnArbiter_ConstantsReuseTheOwningValues(t *testing.T) {
 	// The named constants must never drift from their owners.
-	require.Equal(t, 3, turnFailureSettleThreshold)
-	require.Equal(t, 3, turnReactionChainLimit)
-	require.Equal(t, 3, turnDormantStreak)
-	require.Equal(t, 5, turnAutoResumeCap)
+	require.Equal(t, 3, FailureSettleThreshold)
+	require.Equal(t, 3, ReactionChainLimit)
+	require.Equal(t, 3, DormantStreak)
+	require.Equal(t, 5, AutoResumeCap)
 }
