@@ -1070,3 +1070,59 @@ dispositions reflect moves):
   (co-location cycle resolution, "C7/C10 explicitly not single-file") are
   replaced by rev 8 above.
 - No Go commands, builds, tests, or git writes were used.
+
+### 8.1 M1 execution record (2026-12-01, this session)
+
+- M1 landed per §3.2: gate bodies moved verbatim into
+  `internal/app/apprun/gates.go` (511 lines < 880) behind `GateParams`
+  (`Env RunEnv`, `AfterDrainAttempt`, `SubAgentToolNames`,
+  `RetryPause`, `SleepOrCtxDone`, `ReviewerScopeOpenRetries`);
+  `app_run_gates.go` deleted — root non-test Go files now **13**.
+- Root-side half lives in `app_run_setup.go` (830 lines < 880): the
+  root-local `subAgentToolNames` copy (declaration moved from gates),
+  the fresh-copy closure `apprunSubAgentToolNames`, the per-entry
+  `runGateParams(env)` builder (reads `cliDBRetryPause` and the root
+  seam at call time; never cached), root seam var
+  `drainPendingAfterAttemptSeam` (kept root-private, tests assign it),
+  const forwarder `reviewerPassScopeOpenRetries =
+  apprun.ReviewerScopeOpenRetries`, and the grep-verified test
+  forwarders (`shouldBypassSubAgentBan`, `shouldRunReviewerPass`,
+  `runAllowlistSpecFromConfig`, `fsToolsForScope`). `refuseForeign`
+  and `owns` have no callers left in root (grep-verified) — no
+  forwarders.
+- Production retargets (fresh `GateParams` per call): `app_run.go`
+  :89/:117/:540/:640/:643; `app_run_async.go` :215/:245;
+  `app_run_async_fsm.go` :624; `app_run_async_wait.go` :66;
+  `app_bridge.go` `App` wrappers (+ new `(*App).gateParams()` —
+  wrappers construct params freshly each call, so the pause-shrink
+  tests' `cliDBRetryPause` mutations stay observable) and `loopHost`
+  drain/wait/captureReviewBasis methods. No test edits were needed.
+- Design corrections forced by compiler/grep (recorded):
+  1. §3.2 wrote `Env` as "embedded apprun.Env"; the child type is
+     `apprun.RunEnv`, so `GateParams` carries a named field
+     `Env RunEnv` (same member name, same semantics).
+  2. The child's `resolveSession` used the root var
+     `isSessionsIDConstraintError` (assigned in `app_bridge.go:625`);
+     the child may not read root vars, so `apprun/gates.go` calls
+     `review.IsSessionsIDConstraintError` directly — the same
+     function value the root var aliases.
+  3. §1.1 listed `owns` test callers at
+     `app_run_workspace_test.go:85,153`; grep this session shows both
+     are comments/revert-check prose, no call sites — no `owns`
+     forwarder (§1.1 forwarder list corrected to four).
+- Verification run this session (no tests, per scope): gofumpt +
+  goimports on changed files; `go build ./internal/app/...` native;
+  `go vet` on `internal/app/apprun`, `internal/app`, and all 36
+  non-testdata packages importing `internal/app`/`internal/app/apprun`
+  (git grep -l, forward slashes); linux/amd64 + darwin/arm64 +
+  windows/amd64 build and vet of `./internal/app/...` one command at a
+  time — all green.
+- Guard scripts (with the M1 move reflected in a temp
+  `GIT_INDEX_FILE` preview index, since this lane may not run
+  `git add`): `check_dir_entries.sh` PASS (3 code dir(s)
+  allowlisted, total excess 49 — unchanged rows) and
+  `check_dir_files.sh` PASS (20 allowlisted rows over 21, max 21).
+  On the real index the guards report
+  "cannot read tracked file internal/app/app_run_gates.go" until the
+  orchestrator stages the move; exact remediation command:
+  `git add -A internal/app`.
