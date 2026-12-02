@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
@@ -519,4 +521,257 @@ func (s *standaloneSummarizer) SummarizeWithRole(ctx context.Context, sessionID 
 		summaryCtx = context.WithValue(summaryCtx, cliprovider.ServiceTierContextKey, turnstep.TurnSmartServiceTier(model))
 	}
 	return agent.(*sessionAgent).SummarizeNow(summaryCtx, sessionID, snapshot)
+}
+
+// ---- moved from root drain_component.go (file removed; bodies and comments verbatim; errors/sessionprompt imports added; coresession alias spelled `session` per this file's imports) ----
+
+type drainOutcome = drainctl.DrainOutcome
+
+const (
+	drainNotAttempted = drainctl.DrainNotAttempted
+	drainNoTurn       = drainctl.DrainNoTurn
+	drainAttempted    = drainctl.DrainAttempted
+)
+
+// drainFailureSettleThreshold is K: a row whose OWN counter reaches this many
+// counted, unreacted attempts is closed by failure (other rows keep theirs).
+const drainFailureSettleThreshold = drainctl.FailureSettleThreshold
+
+// drainDormantStreak is the length of either dormancy streak (the arbiter gate):
+// consecutive no-turn Drains over a failing pull (a newer fact reopens the
+// gate) or consecutive paid attempts whose close kept failing (only a human
+// message or a restart reopens it).
+const drainDormantStreak = drainctl.DormantStreak
+
+// The pacing atomics live in runtime/exec/drainctl/drain_attempt.go
+// (drainRetryAfterNS etc.); these root adapters keep the historical names for
+// the lazy reads and the tests below.
+var (
+	drainRetryAfterNS    = drainctlPacingVar{drainctl.LoadDrainRetryAfterNS, drainctl.SwapDrainRetryAfterNS, drainctl.StoreDrainRetryAfterNS}
+	drainRefusalPauseNS  = drainctlPacingVar{drainctl.LoadDrainRefusalPauseNS, drainctl.SwapDrainRefusalPauseNS, drainctl.StoreDrainRefusalPauseNS}
+	drainAccountBudgetNS = drainctlPacingVar{drainctl.LoadDrainAccountBudgetNS, drainctl.SwapDrainAccountBudgetNS, drainctl.StoreDrainAccountBudgetNS}
+	drainRefreshBudgetNS = drainctlPacingVar{drainctl.LoadDrainRefreshBudgetNS, drainctl.SwapDrainRefreshBudgetNS, drainctl.StoreDrainRefreshBudgetNS}
+)
+
+func drainRetryAfterFailure() time.Duration { return drainctl.RetryAfter() }
+func drainRefusalPauseLoop() time.Duration  { return drainctl.RefusalPause() }
+func drainAccountBudget() time.Duration     { return drainctl.AccountBudget() }
+func drainRefreshBudget() time.Duration     { return drainctl.RefreshBudget() }
+
+// ErrDrainNotAttempted marks a Drain that never reached the provider
+// (refusal or a preamble failure); see DrainNotAttemptedError.
+var ErrDrainNotAttempted = errors.New("drain turn not attempted")
+
+// DrainNotAttemptedError wraps the refusal a Drain returned without having
+// reached the provider. errors.Is(err, ErrDrainNotAttempted) is true and the
+// wrapped error stays reachable through Unwrap.
+type DrainNotAttemptedError struct{ Err error }
+
+func (e *DrainNotAttemptedError) Error() string {
+	if e.Err == nil {
+		return ErrDrainNotAttempted.Error()
+	}
+	return e.Err.Error()
+}
+func (e *DrainNotAttemptedError) Unwrap() error { return e.Err }
+func (e *DrainNotAttemptedError) Is(target error) bool {
+	return target == ErrDrainNotAttempted
+}
+
+// IsDrainNotAttempted reports whether err is a Drain that never reached the
+// provider.
+func IsDrainNotAttempted(err error) bool { return errors.Is(err, ErrDrainNotAttempted) }
+
+// notAttempted wraps err for a Drain call that never reached the provider;
+// any other call kind keeps its error as is.
+func notAttempted(call SessionAgentCall, err error) error {
+	if err == nil || !call.IsDrain || IsDrainNotAttempted(err) {
+		return err
+	}
+	return &DrainNotAttemptedError{Err: err}
+}
+
+type drainAttempt = drainctl.DrainAttempt
+
+// newDrainAttempt starts the accounting record of a Drain call's leg; nil for
+// every other call kind. Called before the leg's turn-start pull.
+func (a *sessionAgent) newDrainAttempt(call SessionAgentCall) *drainAttempt {
+	if !call.IsDrain {
+		return nil
+	}
+	att := &drainAttempt{SessionID: call.SessionID}
+	if a.coord != nil {
+		att.HintAt = a.coord.DriverHints().HintSeqOf(call.SessionID)
+	}
+	return att
+}
+
+// closeDrainAttempt accounts att exactly once (idempotent; nil-safe). It runs
+// on a context detached from the turn: a cancelled turn's accounting is
+// decided by drainAttemptExempt, never by the cancellation itself.
+func (a *sessionAgent) closeDrainAttempt(att *drainAttempt, turnErr error) {
+	if att == nil || att.Closed {
+		return
+	}
+	att.Closed = true
+	if a.coord == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), drainAccountBudget())
+	defer cancel()
+	a.coord.AccountDrainAttempt(ctx, att, turnErr)
+}
+
+func operatorStop(err error, turnCtxDone bool) bool {
+	return drainctl.OperatorStop(err, turnCtxDone)
+}
+
+// drainFailureTerminal is the root wrapper of drainctl.DrainFailureTerminal,
+// passed to the leaf accounting as a use-time callback so the peak-hours
+// sentinel and the provider-error classification are read only when the
+// failure classification actually runs, not before the DB callbacks.
+func drainFailureTerminal(err error, turnCtxDone bool) bool {
+	return drainctl.DrainFailureTerminal(err, turnCtxDone, errProviderPeakHours, func(e error) bool {
+		return classifyProviderError(e) == classTerminal
+	})
+}
+
+// accountDrainAttempt is THE accounting function of a Drain leg; the
+// implementation lives in the child drainctl.DrainComponent (AccountAttempt)
+// behind the root port adapter above.
+func (w *drainComponent) accountDrainAttempt(ctx context.Context, att *drainAttempt, turnErr error) {
+	newDrainCtlComponentFromHost(w.host).AccountAttempt(ctx, att, turnErr, drainFailureTerminal)
+}
+
+// noteDrainRefused is the one handler of an admission refusal; the
+// implementation lives in the child drainctl.DrainComponent (NoteDrainRefused).
+func (w *drainComponent) noteDrainRefused(sessionID string, cause error) {
+	newDrainCtlComponentFromHost(w.host).NoteDrainRefused(sessionID, cause)
+}
+
+// noteTurnFailed paces the gate after an ordinary (non-Drain) turn ended in a
+// provider failure: no paid reaction turn right behind a failed user turn.
+// Nothing is counted; a newer fact does not open the gate early.
+func (w *drainComponent) noteTurnFailed(sessionID string) {
+	newDrainCtlComponentFromHost(w.host).NoteTurnFailed(sessionID)
+}
+
+// noteRefusal reports a pre-loop refusal of any call kind to the gate: the
+// release that follows must not immediately relaunch a Drain.
+func (a *sessionAgent) noteRefusal(sessionID string, cause error) {
+	if a.coord == nil {
+		return
+	}
+	a.coord.NoteDrainRefused(sessionID, cause)
+}
+
+// afterTurn is runOwned's per-leg epilogue, run right after runTurn returns
+// and before the mailbox can be released: it accounts a Drain leg runTurn did
+// not already close, suspends automatic turns while a question the agent
+// asked awaits its answer, paces the gate after an ordinary turn that ended
+// in a provider failure, and pushes the supervision deadline unless the leg
+// was a Drain that never reached the provider. It returns the error runOwned
+// should report (a Drain that never reached the provider says so).
+func (a *sessionAgent) afterTurn(call SessionAgentCall, att *drainAttempt, err error, turnCtxDone bool) error {
+	if att != nil && turnCtxDone {
+		att.TurnCtxDone.Store(true)
+	}
+	a.closeDrainAttempt(att, err)
+	if a.coord != nil {
+		var awaiting *AwaitingAnswerError
+		coord := a.coord
+		switch {
+		case errors.As(err, &awaiting):
+			coord.SuspendAutoResume(call.SessionID)
+		case att == nil && err != nil && providerTurnFailed(err, turnCtxDone):
+			coord.NoteTurnFailed(call.SessionID)
+		}
+		if att == nil || att.Outcome == drainAttempted {
+			coord.PushDeadlineOnTurnEnd(call.SessionID)
+		}
+	}
+	if att != nil && att.Outcome == drainNotAttempted {
+		return notAttempted(call, err)
+	}
+	return err
+}
+
+func providerTurnFailed(err error, turnCtxDone bool) bool {
+	return drainctl.ProviderTurnFailed(err, turnCtxDone, errProviderPeakHours, isProviderClassifiable)
+}
+
+// drainRefused reports a pre-agent refusal (provider not configured, peak
+// hours, model resolution, shutdown) of a Drain call built through the
+// prompt-string entry points: the launch gate is paced and the error says the
+// Drain never reached the provider. Any other call keeps its error as is.
+func (w *drainComponent) drainRefused(ctx context.Context, sessionID string, err error) error {
+	if err == nil || !sessionprompt.IsDrainCallFrom(ctx) {
+		return err
+	}
+	w.noteDrainRefused(sessionID, err)
+	return &DrainNotAttemptedError{Err: err}
+}
+
+// turn: the affected row simply stays pending and is retried on the next
+// pull (this turn's own step boundary, or a later turn).
+func (a *sessionAgent) pullPendingNotices(ctx context.Context, sessionID string) (pulled []message.Message) {
+	if sessionID == "" {
+		return nil
+	}
+	// Batch-only pull: batch completion notices plus pending session
+	// notices, both through the node-backed facts; no legacy void queries
+	// and no async_jobs job-notice pull (the old table is gone).
+	facts := coordinatorBatchCutoverFacts(a.coord)
+	// claims[i] is the async_jobs claim id of pulled[i] -- always "" now:
+	// batch notices and session_notices rows carry no legacy claim identity.
+	// The reaction chain guard's key (#1113) stays: chainHasClaim("") is
+	// false, so the "" claims are safe.
+	claims := make([]string, 0, 8)
+	bp, err := facts.PullBatchNotices(ctx, a.messages, sessionID)
+	if err != nil {
+		slog.Warn("notice pull: batch notice pull failed", "session_id", sessionID, "err", err)
+	}
+	for _, p := range bp {
+		pulled = append(pulled, p.Message)
+		claims = append(claims, "")
+	}
+	sp, err := facts.PullPendingSessionNotices(ctx, a.messages, sessionID, drainctl.BuildSessionNoticeMessageParams)
+	if err != nil {
+		slog.Warn("notice pull: batch session notice pull failed", "session_id", sessionID, "err", err)
+	}
+	for _, p := range sp {
+		pulled = append(pulled, p.Message)
+		claims = append(claims, "")
+	}
+	// Doc sec.3.4: moving a notice into history is progress for the
+	// supervision countdown -- except a supervision check-in itself, which
+	// must not reset the backoff it just grew, and a completion of the
+	// reaction chain guard's own idle launches (#1113): a supervision tick
+	// that drains such a completion must not reset the backoff either, or
+	// the no-progress pause after 6 ticks never arrives.
+	coord := a.coord
+	for i, m := range pulled {
+		if m.NoticeKind == sessionprompt.NoticeKindSupervision {
+			continue
+		}
+		if claims[i] != "" && coord != nil && coord.ReactionChainHasClaim(sessionID, claims[i]) {
+			continue
+		}
+		if coord != nil {
+			coord.RecordProgress(sessionID)
+		}
+		break
+	}
+	return pulled
+}
+
+// pullPendingNoticesForStep is PrepareStep's step-boundary pull (doc
+// sec.3.3): the same pull, at a point where the turn already runs.
+func (a *sessionAgent) pullPendingNoticesForStep(ctx context.Context, sessionID string) []message.Message {
+	return a.pullPendingNotices(ctx, sessionID)
+}
+
+// the session, so two processes can never write one session's messages.
+func ForeignWorkspaceError(sess session.Session) error {
+	return drainctl.ForeignWorkspaceError(sess)
 }
