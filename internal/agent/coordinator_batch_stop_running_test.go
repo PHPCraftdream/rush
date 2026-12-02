@@ -146,7 +146,7 @@ func TestCoordinatorBatchStopRunningDelegatedChild(t *testing.T) {
 		require.Zero(t, pending)
 		fresh := newCutoverCoordinator(t, env)
 		cutoverBindFacts(t, fresh, env)
-		require.False(t, fresh.arb.snapshot(child).Suspended)
+		require.False(t, fresh.arb.Snapshot(child).Suspended)
 		debt, err = coordinatorBatchCutoverFacts(fresh).SelectedDebtExists(ctx, child)
 		require.NoError(t, err)
 		require.False(t, debt)

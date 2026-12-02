@@ -440,7 +440,7 @@ func (a coordinatorArbiterAdapter) ArbiterVerdict(ctx context.Context, id string
 }
 
 func (a coordinatorArbiterAdapter) ChainLastLaunch(id, cmd string) bool {
-	return a.c.arb.chainLastLaunch(id, cmd)
+	return a.c.arb.ChainLastLaunch(id, cmd)
 }
 
 type coordinatorVerdictAdapter struct{ v drainctl.Verdict }
@@ -667,11 +667,11 @@ func (h coordinatorBackgroundHost) DebtCheckBudget() time.Duration {
 }
 
 func (h coordinatorBackgroundHost) PruneOverCap(sessionID string, notices []sessionnotice.PendingNoticeDebt) {
-	h.coordinator.arb.pruneOverCap(sessionID, notices)
+	h.coordinator.arb.PruneOverCap(sessionID, notices)
 }
 
 func (h coordinatorBackgroundHost) OverCapCount(sessionID string) int {
-	return h.coordinator.arb.overCapCount(sessionID)
+	return h.coordinator.arb.OverCapCount(sessionID)
 }
 
 // newSubagentsComponent wires the coordinator adapter into the moved

@@ -192,7 +192,7 @@ func TestStepFinishWriteFailure_DebtStaysThenOneMoreDrainClearsIt(t *testing.T) 
 
 	// The retry pause elapses (the gate reopens); exactly one more Drain, now
 	// that the write succeeds, resolves it.
-	f.coord.arb.resetGate(f.sessID)
+	f.coord.arb.ResetGate(f.sessID)
 	err = f.coord.wakeSession(ctx, f.sessID, true)
 	require.NoError(t, err)
 	require.False(t, f.a2DebtVisible(t, ctx), "the very next attempt must clear the debt -- no further chain needed")
