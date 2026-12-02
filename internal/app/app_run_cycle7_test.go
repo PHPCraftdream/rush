@@ -11,6 +11,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -354,21 +355,21 @@ func TestDrainIdentityRequiresExecutedOwnedAttempt(t *testing.T) {
 	noWork := agent.NewCallResultRecorder()
 	noWork.Capture()("unconfirmed")
 	require.False(t, loop.adoptDrainIdentity(drainCompletion{
-		result: runq.DrainNoWork, recorder: noWork, originalOwner: original,
-		assistantIDs:        map[string]struct{}{"unconfirmed": {}},
-		terminalAssistantID: "unconfirmed",
+		Result: runq.DrainNoWork, Recorder: noWork, OriginalOwner: original,
+		AssistantIDs:        map[string]struct{}{"unconfirmed": {}},
+		TerminalAssistantID: "unconfirmed",
 	}))
 	require.Same(t, original, loop.callResultRec)
 	require.Same(t, original, loop.eventOwner)
 	emptyComplete := agent.NewCallResultRecorder()
 	require.False(t, loop.adoptDrainIdentity(drainCompletion{
-		result: runq.DrainComplete, recorder: emptyComplete, originalOwner: original,
-		assistantIDs:        map[string]struct{}{"missing": {}},
-		terminalAssistantID: "missing",
+		Result: runq.DrainComplete, Recorder: emptyComplete, OriginalOwner: original,
+		AssistantIDs:        map[string]struct{}{"missing": {}},
+		TerminalAssistantID: "missing",
 	}))
 	require.Same(t, original, loop.callResultRec)
 	require.False(t, loop.adoptDrainIdentity(drainCompletion{
-		result: runq.DrainPartial, recorder: noWork, originalOwner: original,
+		Result: runq.DrainPartial, Recorder: noWork, OriginalOwner: original,
 	}))
 	require.Same(t, original, loop.callResultRec)
 
@@ -380,9 +381,9 @@ func TestDrainIdentityRequiresExecutedOwnedAttempt(t *testing.T) {
 	queued.RecordConfirmed("assistant-tool-step")
 	queued.RecordConfirmed("completed-continuation")
 	require.True(t, loop.adoptDrainIdentity(drainCompletion{
-		result: runq.DrainComplete, recorder: queued, originalOwner: original,
-		assistantIDs:        map[string]struct{}{"assistant-tool-step": {}, "completed-continuation": {}},
-		terminalAssistantID: "completed-continuation",
+		Result: runq.DrainComplete, Recorder: queued, OriginalOwner: original,
+		AssistantIDs:        map[string]struct{}{"assistant-tool-step": {}, "completed-continuation": {}},
+		TerminalAssistantID: "completed-continuation",
 	}))
 	require.Equal(t, "completed-continuation", loop.callResultRec.Resolve())
 	require.True(t, loop.eventOwner.Owns("assistant-tool-step"))
@@ -402,15 +403,15 @@ func TestDrainIdentityRejectsForeignAndMismatchedConfirmedRows(t *testing.T) {
 	drained.RecordConfirmed("resolved-elsewhere")
 
 	require.False(t, loop.adoptDrainIdentity(drainCompletion{
-		result: runq.DrainComplete, recorder: drained, originalOwner: original,
-		assistantIDs:        map[string]struct{}{"foreign": {}, "resolved-elsewhere": {}},
-		terminalAssistantID: "resolved-elsewhere",
+		Result: runq.DrainComplete, Recorder: drained, OriginalOwner: original,
+		AssistantIDs:        map[string]struct{}{"foreign": {}, "resolved-elsewhere": {}},
+		TerminalAssistantID: "resolved-elsewhere",
 	}))
 	require.Same(t, original, loop.callResultRec)
 	require.False(t, loop.adoptDrainIdentity(drainCompletion{
-		result: runq.DrainComplete, recorder: drained, originalOwner: original,
-		assistantIDs:        map[string]struct{}{"actual": {}},
-		terminalAssistantID: "actual",
+		Result: runq.DrainComplete, Recorder: drained, OriginalOwner: original,
+		AssistantIDs:        map[string]struct{}{"actual": {}},
+		TerminalAssistantID: "actual",
 	}))
 	require.Same(t, original, loop.callResultRec)
 	require.Same(t, original, loop.eventOwner)
@@ -419,9 +420,9 @@ func TestDrainIdentityRejectsForeignAndMismatchedConfirmedRows(t *testing.T) {
 	mismatched.RecordConfirmed("actual")
 	mismatched.RecordConfirmed("late-or-foreign")
 	require.False(t, loop.adoptDrainIdentity(drainCompletion{
-		result: runq.DrainComplete, recorder: mismatched, originalOwner: original,
-		assistantIDs:        map[string]struct{}{"actual": {}},
-		terminalAssistantID: "actual",
+		Result: runq.DrainComplete, Recorder: mismatched, OriginalOwner: original,
+		AssistantIDs:        map[string]struct{}{"actual": {}},
+		TerminalAssistantID: "actual",
 	}))
 	require.Same(t, original, loop.eventOwner)
 }
@@ -483,8 +484,8 @@ func TestDrainIdentityProcessesToolRowBeforeCompletion(t *testing.T) {
 	finalID := "assistant-final"
 	recorder.RecordConfirmed(finalID)
 	require.True(t, loop.adoptDrainIdentity(drainCompletion{
-		result: runq.DrainComplete, recorder: recorder, originalOwner: original,
-		assistantIDs: map[string]struct{}{toolRow: {}, finalID: {}}, terminalAssistantID: finalID,
+		Result: runq.DrainComplete, Recorder: recorder, OriginalOwner: original,
+		AssistantIDs: map[string]struct{}{toolRow: {}, finalID: {}}, TerminalAssistantID: finalID,
 	}))
 	require.True(t, loop.eventOwner.Owns(toolRow))
 	require.True(t, loop.eventOwner.Owns(finalID))
@@ -495,26 +496,26 @@ func TestDrainIdentityConfirmsTerminalIDAfterFullSet(t *testing.T) {
 		recorder := agent.NewCallResultRecorder()
 		confirmed := make(map[string]struct{})
 		ids := map[string]struct{}{"assistant-tool-step": {}, "assistant-terminal": {}}
-		terminal := recordDrainAssistantIDs(&sync.Mutex{}, recorder, confirmed, nil, ids, "assistant-terminal")
+		terminal := apprun.RecordDrainAssistantIDs(&sync.Mutex{}, recorder, confirmed, nil, ids, "assistant-terminal")
 		require.Equal(t, "assistant-terminal", terminal)
 		require.Equal(t, "assistant-terminal", recorder.Resolve(), "attempt %d", attempt)
 		require.True(t, recorder.Owns("assistant-tool-step"))
 		require.True(t, recorder.Owns("assistant-terminal"))
 		loop := &executeRunLoop{}
 		require.True(t, loop.adoptDrainIdentity(drainCompletion{
-			result: runq.DrainComplete, recorder: recorder,
-			assistantIDs: ids, terminalAssistantID: terminal,
+			Result: runq.DrainComplete, Recorder: recorder,
+			AssistantIDs: ids, TerminalAssistantID: terminal,
 		}))
 	}
 
 	missingTerminal := agent.NewCallResultRecorder()
 	confirmed := make(map[string]struct{})
-	terminal := recordDrainAssistantIDs(&sync.Mutex{}, missingTerminal, confirmed, nil,
+	terminal := apprun.RecordDrainAssistantIDs(&sync.Mutex{}, missingTerminal, confirmed, nil,
 		map[string]struct{}{"assistant-tool-step": {}}, "assistant-terminal")
 	require.Empty(t, terminal)
 	require.False(t, (&executeRunLoop{}).adoptDrainIdentity(drainCompletion{
-		result: runq.DrainComplete, recorder: missingTerminal,
-		assistantIDs: map[string]struct{}{"assistant-tool-step": {}}, terminalAssistantID: "assistant-terminal",
+		Result: runq.DrainComplete, Recorder: missingTerminal,
+		AssistantIDs: map[string]struct{}{"assistant-tool-step": {}}, TerminalAssistantID: "assistant-terminal",
 	}))
 }
 
