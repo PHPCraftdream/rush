@@ -22,7 +22,7 @@ func batchShellEnv(t *testing.T) batchLeafEnv {
 	env := testEnv(t)
 	tool := tools.NewBashTool(env.permissions, env.workingDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test", nil, shellbg.NewBackgroundShellManager())
 	registry := toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{tool}).Leaves
-	return batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) { return registry, nil }}
+	return batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) { return registry, nil }, Ports: leafHostPorts()}
 }
 
 func batchShellStart(t *testing.T, ctx context.Context, env batchLeafEnv, command string) (*batchexec.ShellExecution, <-chan jobbatch.Result) {
@@ -30,7 +30,7 @@ func batchShellStart(t *testing.T, ctx context.Context, env batchLeafEnv, comman
 	input, err := json.Marshal(tools.BashParams{Command: command})
 	require.NoError(t, err)
 	results := make(chan jobbatch.Result, 2)
-	e, err := (batchShellFamily{}).start(ctx, env, jobbatch.Launch{}, batchLeafPayload{Tool: "bash", SessionID: "shell-test", ToolCallID: "c", Input: input}, func(r jobbatch.Result) { results <- r })
+	e, err := (batchShellFamily{}).Start(ctx, env, jobbatch.Launch{}, batchLeafPayload{Tool: "bash", SessionID: "shell-test", ToolCallID: "c", Input: input}, func(r jobbatch.Result) { results <- r })
 	require.NoError(t, err)
 	return e.(*batchexec.ShellExecution), results
 }
@@ -72,9 +72,9 @@ func TestBatchShellRealSuccessExitAndDetails(t *testing.T) {
 func TestBatchShellRejectedAndDenied(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := (batchShellFamily{}).start(ctx, batchLeafEnv{}, jobbatch.Launch{}, batchLeafPayload{Tool: "bash"}, nil)
+	_, err := (batchShellFamily{}).Start(ctx, batchLeafEnv{}, jobbatch.Launch{}, batchLeafPayload{Tool: "bash"}, nil)
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = (batchShellFamily{}).start(t.Context(), batchLeafEnv{}, jobbatch.Launch{}, batchLeafPayload{Tool: "view"}, nil)
+	_, err = (batchShellFamily{}).Start(t.Context(), batchLeafEnv{}, jobbatch.Launch{}, batchLeafPayload{Tool: "view"}, nil)
 	require.Error(t, err)
 	e, ch := batchShellStart(t, t.Context(), batchShellEnv(t), "sudo echo denied")
 	r := batchShellResult(t, ch)
@@ -134,7 +134,7 @@ func TestBatchShellEarlyStopPolicyGateStartsNoProcess(t *testing.T) {
 		return underlying.Run(ctx, call)
 	})
 	registry := toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{leaf}).Leaves
-	e, reports := batchShellStart(t, t.Context(), batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) { return registry, nil }}, "echo must-not-spawn")
+	e, reports := batchShellStart(t, t.Context(), batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) { return registry, nil }, Ports: leafHostPorts()}, "echo must-not-spawn")
 	<-entered
 	require.NoError(t, e.Stop(t.Context()))
 	close(release)
@@ -156,7 +156,7 @@ type batchShellExecution struct {
 }
 
 func (e *batchShellExecution) run(ctx context.Context, tool fantasy.AgentTool, call fantasy.ToolCall, report func(jobbatch.Result)) {
-	e.ShellExecution = newRetainedShell(e.cancel, e.cache, e.nodeID, e.rootID)
+	e.ShellExecution = batchexec.NewRetainedShell(e.cancel, e.cache, e.nodeID, e.rootID)
 	if e.handle != nil {
 		e.Publish(e.handle)
 	}

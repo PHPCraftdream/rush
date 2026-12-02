@@ -239,39 +239,39 @@ func (c *coordinator) awaitTasksForBatchWorker(ctx context.Context, sessionID, m
 // delegates.
 
 func (c *coordinator) notifyAsyncCompletion(completion batchdispatch.AsyncCompletion) {
-	newBackgroundComponent(c).notifyAsyncCompletion(completion)
+	newBackgroundComponent(c).NotifyAsyncCompletion(completion)
 }
 
 func (c *coordinator) notifyBackgroundJobDone(sessionID string, sh *shellbg.BackgroundShell) {
-	newBackgroundComponent(c).notifyBackgroundJobDone(sessionID, sh)
+	newBackgroundComponent(c).NotifyBackgroundJobDone(sessionID, sh)
 }
 
 func (c *coordinator) IsBusy() bool {
-	return newBackgroundComponent(c).isBusy()
+	return newBackgroundComponent(c).IsBusy()
 }
 
 func (c *coordinator) IsSessionBusy(sessionID string) bool {
-	return newBackgroundComponent(c).isSessionBusy(sessionID)
+	return newBackgroundComponent(c).IsSessionBusy(sessionID)
 }
 
 func (c *coordinator) delegatedChildDriven(ctx context.Context, sessionID string) (bool, error) {
-	return newBackgroundComponent(c).delegatedChildDriven(ctx, sessionID)
+	return newBackgroundComponent(c).DelegatedChildDriven(ctx, sessionID)
 }
 
 func (c *coordinator) notifyOnBackgroundJobDone() bool {
-	return newBackgroundComponent(c).notifyOnBackgroundJobDone()
+	return newBackgroundComponent(c).NotifyOnBackgroundJobDone()
 }
 
 func (c *coordinator) persistBGShellCompletion(sessionID, shellID, summary string) (claimed bool) {
-	return newBackgroundComponent(c).persistBGShellCompletion(sessionID, shellID, summary)
+	return newBackgroundComponent(c).PersistBGShellCompletion(sessionID, shellID, summary)
 }
 
 func (c *coordinator) pruneBGShellOverCap(sessionID string) {
-	newBackgroundComponent(c).pruneBGShellOverCap(sessionID)
+	newBackgroundComponent(c).PruneBGShellOverCap(sessionID)
 }
 
 func (c *coordinator) bgShellOverCapCount(sessionID string) int {
-	return newBackgroundComponent(c).bgShellOverCapCount(sessionID)
+	return newBackgroundComponent(c).BgShellOverCapCount(sessionID)
 }
 
 // stopBatchOwners durably fences local batch roots before issuing best-effort

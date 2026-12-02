@@ -9,13 +9,16 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -23,6 +26,80 @@ import (
 )
 
 type batchAgentRunRequest = state.RunRequest[*batchLeafPolicyContext, BatchWorkIngress]
+
+// Root compatibility aliases for the 2026-12-01 W152 slice: batch_exec.go
+// was physically moved to internal/agent/runtime/batch/batchexec (with the
+// child-owned ports in batchexec/leaf_ports.go). These aliases and the
+// host-port injection in newBatchExecutor keep every root caller
+// source-compatible. (Absorbed here after review rejected a new root
+// batch_exec_shim.go file.)
+type (
+	// batchLeafPayload is the moved agent.batchLeafPayload.
+	batchLeafPayload = batchexec.LeafPayload
+	// batchLeafTimeoutSpec is the moved agent.batchLeafTimeoutSpec.
+	batchLeafTimeoutSpec = batchexec.LeafTimeoutSpec
+	// batchLeafEnv is the moved agent.batchLeafEnv.
+	batchLeafEnv = batchexec.LeafEnv
+	// batchLeafFamily is the moved agent.batchLeafFamily (start -> Start).
+	batchLeafFamily = batchexec.LeafFamily
+	// batchExecutor is the moved agent.batchExecutor.
+	batchExecutor = batchexec.Executor
+	// batchLeafPolicyContext is the moved agent.batchLeafPolicyContext
+	// (definition relocated verbatim to batchexec.PolicyContext).
+	batchLeafPolicyContext = batchexec.PolicyContext
+	// batchArgvFamily / batchShellFamily are the moved agent families.
+	batchArgvFamily  = batchexec.ArgvFamily
+	batchShellFamily = batchexec.ShellFamily
+)
+
+// newBatchExecutor keeps the historical root constructor signature; the body
+// moved to batchexec.NewExecutor. It stamps the injected host port set onto
+// the env (no package-global host var in the child).
+func newBatchExecutor(env batchLeafEnv, families map[string]batchLeafFamily) *batchExecutor {
+	env.Ports = leafHostPorts()
+	return batchexec.NewExecutor(env, families)
+}
+
+// leafHostPorts builds the host capability set consumed through env.Ports.
+func leafHostPorts() batchexec.LeafPorts {
+	return batchexec.LeafPorts{
+		ValidateAgentRoleInput:     validateAgentRoleInput,
+		RoleContractAllowsTool:     roleContractAllowsTool,
+		WithSelectedRoleContract:   WithSelectedRoleContract,
+		LeafRunContext:             batchLeafRunContext,
+		ErrDiskProviderUnavailable: ErrDiskProviderUnavailable,
+		AcquireExecutionOwner: func(reg batchexec.DiskBindingRegistry, key batchexec.ExecutionOwnerKey) error {
+			m, ok := reg.(*DiskProviderRegistry)
+			if !ok || m == nil {
+				return ErrDiskProviderUnavailable
+			}
+			return m.acquire(diskOwnerKey{kind: diskOwnerExecution, instance: key.Instance, bindingID: key.BindingID, registryID: key.RegistryID})
+		},
+		ReleaseExecutionOwner: func(reg batchexec.DiskBindingRegistry, key batchexec.ExecutionOwnerKey) {
+			if m, ok := reg.(*DiskProviderRegistry); ok && m != nil {
+				m.release(diskOwnerKey{kind: diskOwnerExecution, instance: key.Instance, bindingID: key.BindingID, registryID: key.RegistryID})
+			}
+		},
+	}
+}
+
+// outputCacheOf unwraps the host output cache from the child OutputStore port.
+func outputCacheOf(store batchexec.OutputStore) *batchOutputCache {
+	cache, _ := store.(*batchOutputCache)
+	return cache
+}
+
+// diskRegistryOf unwraps the host registry from the child port value.
+func diskRegistryOf(reg batchexec.DiskBindingRegistry) *DiskProviderRegistry {
+	m, _ := reg.(*DiskProviderRegistry)
+	return m
+}
+
+// ingressOf recovers the full host BatchWorkIngress from the child port.
+func ingressOf(ing batchexec.WorkIngress) BatchWorkIngress {
+	work, _ := ing.(BatchWorkIngress)
+	return work
+}
 
 type (
 	batchAgentRunFactory = state.RunFactory[batchAgentRunRequest]
@@ -47,10 +124,10 @@ func callIngress(env batchLeafEnv) BatchWorkIngress {
 	if env.Ingress == nil {
 		return nil
 	}
-	return env.Ingress()
+	return ingressOf(env.Ingress())
 }
 
-func (f batchAgentFamily) start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
 	if invalid, _ := ctx.Value(batchdispatch.AgentDepthInvalidContextKey{}).(bool); invalid {
 		return nil, errors.New("batch agent depth must be between 0 and 32")
 	}
@@ -86,7 +163,7 @@ func (f batchAgentFamily) start(ctx context.Context, env batchLeafEnv, l jobbatc
 	req.SetHandoff(pctClaimCapturedHandoffViaIngress(env, p))
 	req.Ingress = callIngress(env)
 	e := &batchAgentExecution{
-		cache: env.OutputCache, nodeID: l.ID, rootID: batchmeta.OutputRoot(l.ID),
+		cache: outputCacheOf(env.OutputCache), nodeID: l.ID, rootID: batchmeta.OutputRoot(l.ID),
 		deps:          f.deps,
 		req:           req,
 		pctHandoff:    req.Handoff(),
@@ -101,7 +178,7 @@ func (f batchAgentFamily) start(ctx context.Context, env batchLeafEnv, l jobbatc
 	if p.Policy != nil && p.Policy.RoleContract != nil {
 		runCtx = toolwrap.WithRoleToolContract(runCtx, p.Policy.RoleContract)
 	}
-	if p.Policy != nil && p.Policy.DiskBindingID != "" && p.diskProvider == nil {
+	if p.Policy != nil && p.Policy.DiskBindingID != "" && p.DiskProvider == nil {
 		cancel()
 		if e.pctHandoff != nil {
 			e.pctHandoff.Release()
@@ -112,14 +189,14 @@ func (f batchAgentFamily) start(ctx context.Context, env batchLeafEnv, l jobbatc
 	// WithCallOptions/diskBinding and any re-registration resolve
 	// through the SAME instance (never a process global). env.DiskBindings
 	// is injected by the runtime's LeafEnv.
-	runCtx = withDiskProviderRegistry(runCtx, env.DiskBindings)
-	if p.diskProvider != nil && p.Policy != nil {
-		runCtx = WithCallOptions(runCtx, boundCallOptions(p.diskProvider, p.Policy.DiskBindingID, env.DiskBindings))
+	runCtx = withDiskProviderRegistry(runCtx, diskRegistryOf(env.DiskBindings))
+	if p.DiskProvider != nil && p.Policy != nil {
+		runCtx = WithCallOptions(runCtx, boundCallOptions(p.DiskProvider, p.Policy.DiskBindingID, diskRegistryOf(env.DiskBindings)))
 		// R12-H2 P1-4: stamp the provider the way generic leaves do
 		// (batchLeafRunContext), so batchDiskProviderFrom(runCtx) works in
 		// the driver. NOT batchLeafRunContext — it would re-stamp
 		// session/message, which the agent family sets below.
-		runCtx = context.WithValue(runCtx, batchdispatch.DiskProviderContextKey{}, p.diskProvider)
+		runCtx = context.WithValue(runCtx, batchdispatch.DiskProviderContextKey{}, p.DiskProvider)
 	}
 	runCtx = context.WithValue(runCtx, tools.SessionIDContextKey, p.SessionID)
 	runCtx = context.WithValue(runCtx, tools.MessageIDContextKey, messageID)
@@ -278,7 +355,7 @@ func (e *batchAgentExecution) watch(ctx context.Context, turn childagent.Turn, r
 func (e *batchAgentExecution) finish(result jobbatch.Result, report func(jobbatch.Result)) {
 	var retain func(jobbatch.OutputChunk)
 	if e.cache != nil {
-		retain = func(chunk jobbatch.OutputChunk) { e.cache.putFor(e.nodeID, e.rootID, chunk) }
+		retain = func(chunk jobbatch.OutputChunk) { e.cache.PutFor(e.nodeID, e.rootID, chunk) }
 	}
 	e.lifecycle.Finish(&e.mu, e.finished, result, retain, report)
 }
@@ -441,7 +518,7 @@ type batchGenericFamily struct{}
 
 func newBatchGenericFamily() batchLeafFamily { return batchGenericFamily{} }
 
-func (batchGenericFamily) start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+func (batchGenericFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -466,7 +543,7 @@ func (batchGenericFamily) start(ctx context.Context, env batchLeafEnv, l jobbatc
 			return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, err)
 		}
 	}
-	leaf, err := env.resolveLeaf(p)
+	leaf, err := env.ResolveLeaf(p)
 	if err != nil {
 		return nil, err
 	}
@@ -498,9 +575,9 @@ func (batchGenericFamily) start(ctx context.Context, env batchLeafEnv, l jobbatc
 	// carry the App-owned registry so leaf-side binding resolution /
 	// batchDiskRegistryFromContext resolve the SAME instance, never a
 	// process global.
-	runCtx = withDiskProviderRegistry(runCtx, env.DiskBindings)
-	if p.diskProvider != nil && p.Policy != nil {
-		runCtx = WithCallOptions(runCtx, boundCallOptions(p.diskProvider, p.Policy.DiskBindingID, env.DiskBindings))
+	runCtx = withDiskProviderRegistry(runCtx, diskRegistryOf(env.DiskBindings))
+	if p.DiskProvider != nil && p.Policy != nil {
+		runCtx = WithCallOptions(runCtx, boundCallOptions(p.DiskProvider, p.Policy.DiskBindingID, diskRegistryOf(env.DiskBindings)))
 	}
 	e := batchexec.NewGeneric(cancel, batchExecutionOutput(env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID), batchmeta.OutputCursorClamp))
 	call := fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}
@@ -518,10 +595,181 @@ func batchControlTarget(name string) bool {
 	return false
 }
 
-func batchExecutionOutput(cache *batchOutputCache, id, root jobbatch.ID, contract batchmeta.OutputCursorContract) batchexec.Output {
-	output := batchexec.Output{Result: batchdispatch.ResultFromResponse}
-	if cache != nil {
-		output.Store = func(chunk jobbatch.OutputChunk) { cache.putForContract(id, root, chunk, contract) }
-	}
-	return output
+func batchExecutionOutput(cache batchexec.OutputStore, id, root jobbatch.ID, contract batchmeta.OutputCursorContract) batchexec.Output {
+	return batchexec.ExecutionOutput(cache, id, root, contract)
 }
+
+// ---------------------------------------------------------------------------
+// Root admission helpers (moved verbatim from batch_install_adapters.go,
+// 2026-12-01 line-count correction; originally moved from
+// batch_cli_runtime.go). Temporary integration bridges for callers still
+// owned by package agent.
+// ---------------------------------------------------------------------------
+
+func batchAdmissionPolicy() batchinst.AdmissionPolicy {
+	return batchinst.AdmissionPolicy{
+		ControlTarget: batchControlTarget, DecodeTool: batchAdmissionTool,
+		IOGroup: batchGroupIO, AgentGroup: batchGroupAgentDriver,
+		IORank: batchGroupRankOf(batchGroupIO), AgentRank: batchGroupRankOf(batchGroupAgentDriver),
+	}
+}
+
+func batchAdmissionTool(raw json.RawMessage) (string, error) {
+	var payload batchLeafPayload
+	err := json.Unmarshal(raw, &payload)
+	return payload.Tool, err
+}
+
+func batchAdmissionProfile(profile *BatchProfile) batchinst.AdmissionProfile {
+	if !profile.HasCaps() {
+		return batchinst.AdmissionProfile{}
+	}
+	return batchinst.AdmissionProfile{GroupCap: profile.GroupCap, GroupRank: profile.GroupRank}
+}
+
+func ValidateSubmit(profile *BatchProfile, waiter batchinst.RankContext, edges []batchinst.DependencyEdge, spec jobbatch.Spec, maxDepth, maxNodes int, resolver batchinst.MCPCapabilityResolver) error {
+	return batchinst.ValidateSubmit(batchAdmissionProfile(profile), waiter, edges, spec, maxDepth, maxNodes, resolver, batchAdmissionPolicy())
+}
+
+func ValidateAdd(profile *BatchProfile, waiter batchinst.RankContext, edges []batchinst.DependencyEdge, spec jobbatch.Spec, existingDepth, existingNodes, maxDepth, maxNodes int, resolver batchinst.MCPCapabilityResolver) error {
+	return batchinst.ValidateAdd(batchAdmissionProfile(profile), waiter, edges, spec, existingDepth, existingNodes, maxDepth, maxNodes, resolver, batchAdmissionPolicy())
+}
+
+func validateBatch(profile *BatchProfile, waiter batchinst.RankContext, edges []batchinst.DependencyEdge, specs []jobbatch.Spec, depthBudget, nodeBudget int, resolver batchinst.MCPCapabilityResolver) error {
+	return batchinst.ValidateBatch(batchAdmissionProfile(profile), waiter, edges, specs, depthBudget, nodeBudget, resolver, batchAdmissionPolicy())
+}
+
+// validateBatchOwnerPayloads decodes the host-owned leaf payload wire
+// struct into the batchflow admission facts.
+func validateBatchOwnerPayloads(owner string, spec jobbatch.Spec) error {
+	return batchflow.ValidateBatchOwnerPayloads(owner, spec, func(raw json.RawMessage) (batchflow.OwnerLeafFacts, error) {
+		var p batchLeafPayload
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return batchflow.OwnerLeafFacts{}, err
+		}
+		return batchflow.OwnerLeafFacts{
+			SessionID:            p.SessionID,
+			AgentTool:            p.Tool == modelkit.AgentToolName,
+			Input:                p.Input,
+			SelectedRoleContract: p.SelectedRoleContract,
+		}, nil
+	})
+}
+
+// batch_delivery.go physically vacated root in the 2026-12-01 W152 slice:
+// its R11D delivery design comment moved to
+// internal/agent/runtime/batch/batchcore/delivery_adapters.go and the
+// remaining root compatibility names below were absorbed verbatim into this
+// existing authorized file (no new root file). All declarations are
+// byte-identical to the former batch_delivery.go bodies.
+
+type (
+	// batchDoneSource is the moved agent.batchDoneSource alias.
+	batchDoneSource = batchcore.DoneSource
+)
+
+type batchDeliveryDeps struct {
+	// Owner is the DORMANT DEFAULT delivery fence (R11F P1-1): used only
+	// when an invocation carries no per-invocation owner. Flagged installs
+	// always deliver under the invoking session (batchDeliveryImpl.owner).
+	Owner string
+	Done  batchDoneSource
+	Elect batchcore.Elector
+	// Runner is the engine handle; SYNC caller cancellation submits Stop
+	// through it (batchmeta.CancelCall). Required, fails closed without it.
+	Runner batchcore.RunnerHandle
+	// ArmSupervision arms (or resumes) the owner session's supervision
+	// timer when this delivery answers with the STARTED response — the
+	// legacy asyncTool arming point restored for the batch runtime (package
+	// psv). It is called only after the started election returned
+	// successfully AND was won by THIS caller, never for an
+	// inline-answered completion, a sync answer, a lost election or a
+	// failed election (a loser must not arm: noteWorkStarted's resume
+	// branch would spuriously lift another session's supervision pause).
+	// Nil-safe: nil (flag-OFF installs and existing tests) arms nothing and
+	// keeps delivery behaviour byte-identical.
+	ArmSupervision func(context.Context, string)
+	// Timer sleeps for the escape window; nil selects time.After (test seam
+	// so window tests fire deterministically without sleeps).
+	Timer func(time.Duration) <-chan time.Time
+	// ToolResultReceipt, when non-nil, registers the fused tool-result
+	// receipt in the per-step sink after store.Read validates the root's
+	// immutable incarnation (nil keeps delivery behaviour byte-identical).
+	ToolResultReceipt func(context.Context, string, jobbatch.ID, string, *toolResultReceiptSink) error
+}
+
+// batchDeliveryImpl adapts the invocation and agent-owned cancellation/receipt wiring.
+type batchDeliveryImpl struct{ core *batchcore.Delivery }
+
+func newBatchDelivery(d batchDeliveryDeps) (*batchDeliveryImpl, error) {
+	deps := batchcore.DeliveryDeps{Owner: d.Owner, Done: d.Done, Elect: d.Elect, Timer: d.Timer, ArmSupervision: d.ArmSupervision}
+	if d.Runner != nil {
+		deps.Cancel = func(ctx context.Context, root jobbatch.ID) error {
+			return batchmeta.CancelCall(ctx, d.Runner, root).Err
+		}
+	}
+	if d.ToolResultReceipt != nil {
+		deps.ToolResultReceipt = func(ctx context.Context, owner string, root jobbatch.ID, callID string) error {
+			sink, _ := ctx.Value(toolReceiptContextKey{}).(*toolResultReceiptSink)
+			if sink == nil {
+				return nil
+			}
+			return d.ToolResultReceipt(ctx, owner, root, callID, sink)
+		}
+	}
+	core, err := batchcore.NewDelivery(deps)
+	if err != nil {
+		return nil, err
+	}
+	return &batchDeliveryImpl{core: core}, nil
+}
+
+func (b *batchDeliveryImpl) DeliverBatch(ctx context.Context, root jobbatch.ID, inv BatchInvocation) (fantasy.ToolResponse, error) {
+	return b.core.DeliverBatch(ctx, root, batchcore.DeliveryRequest{
+		SessionID: inv.SessionID, CallID: inv.CallID, Mode: inv.Delivery.Mode,
+		Window: inv.Delivery.Window, AutoEscape: inv.BackgroundEscape == batchEscapeAuto,
+	})
+}
+
+func batchStartedResponse(root jobbatch.ID) fantasy.ToolResponse {
+	return batchcore.StartedResponse(root)
+}
+
+func isBatchStartedToolResult(result fantasy.ToolResultContent) bool {
+	return batchcore.IsStartedToolResult(result)
+}
+
+// The full R11D batch delivery and cancellation mapping comment (design
+// history) moved with the delivery implementation to
+// internal/agent/runtime/batch/batchcore/delivery_adapters.go.
+
+const (
+	batchOutputTTL = batchmeta.OutputTTL
+)
+
+// batchOutputCache moved physically to internal/agent/runtime/batch/batchexec
+// (OutputCache, output_cache.go) in the 2026-12-01 W152 slice; the root name
+// and constructor keep executor and control callers source-compatible.
+type batchOutputCache = batchexec.OutputCache
+
+// newBatchOutputCache keeps the historical root constructor name (moved
+// body: batchexec.NewOutputCache).
+func newBatchOutputCache() *batchOutputCache {
+	return batchexec.NewOutputCache()
+}
+
+// batchArgvOutputReader moved physically to internal/agent/runtime/batch/batchexec
+// (ArgvOutputReader, leaf_ports.go) in the 2026-12-01 W152 slice.
+
+// batchOutputCapture keeps the historical root helper name; the body moved
+// to (*batchexec.OutputCache).Capture.
+func batchOutputCapture(cache *batchOutputCache, id, root jobbatch.ID, reader jobbatch.OutputReader, contract batchmeta.OutputCursorContract) error {
+	return cache.Capture(id, root, reader, contract)
+}
+
+// batchDriverHints is now an alias of batchlife.DriverHints: the leaf owns
+// the ledger and the full method set; the retained root name keeps the
+// coordinator, drain and wake callers identical (2026-11-30 lane agentbatch).
+type batchDriverHints = batchlife.DriverHints
+
+func newBatchDriverHints() *batchDriverHints { return batchlife.NewDriverHints() }

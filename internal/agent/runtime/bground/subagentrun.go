@@ -1,21 +1,24 @@
-// Sub-agent delegation, skill discovery, and the subagentsComponent host
-// port. Bodies moved from coordinator_subagents.go (the drainComponent/wake
-// Component host pattern: the component never holds the raw *coordinator,
-// only the subAgentHost port); coordinator_subagents.go keeps the thin
-// coordinator delegates and the concrete host adapter. Driver-registry types live in
-// subagent_drivers_component.go.
-
-package agent
+// Sub-agent delegation dispatch: RunSubAgent and its sibling component
+// methods, moved out of internal/agent/subagents_component.go. The former
+// root-only types (SessionAgent, SessionAgentCall, Model, RequestedModelRole,
+// CallOptions, CredentialSet, ModelChoice, BatchChildQuestionState,
+// AwaitingAnswerError, Role) are aliases of runtime/contract/agentcall, so
+// this child imports agentcall directly; genuinely root-only identifiers
+// (readyGate wait, coordinator model/dispatch calls, root context helpers'
+// error sentinels) are adapted through the three cohesive child-owned ports
+// below (<=12 members each). Import direction stays child <- root only.
+package bground
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 
 	"charm.land/fantasy"
+
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
@@ -23,7 +26,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -31,134 +34,130 @@ import (
 	core "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
-// Sub-agent driver lookup and release methods for the subagents component.
-// agentFor resolves the SessionAgent that actually owns sessionID's mailbox:
-// the registered delegation driver, if any (a delegated child session runs
-// on its own task SessionAgent, never on the coordinator's current agent), else
-// the current agent for every non-delegated session.
-func (c *subagentsComponent) agentFor(sessionID string) SessionAgent {
-	if driver, ok := c.host.subAgentDrivers().Get(sessionID); ok {
-		return driver.Agent
-	}
-	return c.host.currentAgent()
+// DispatchPort is the cohesive coordinator surface for dispatching a child
+// turn: admission-coordinated run, unauthorized retry, re-auth notify,
+// question preamble, and the driver registry that arms child resumes.
+type SubDispatchPort interface {
+	ReadyWait() error
+	CurrentAgent() agentcall.SessionAgent
+	RunAwaitingAdmission(ctx context.Context, agent agentcall.SessionAgent, call agentcall.SessionAgentCall) (result *fantasy.AgentResult, err error, queued bool)
+	RunWithUnauthorizedRetry(ctx context.Context, providerCfg config.ProviderConfig, fn func() error, rebuildCall func() error) error
+	IsUnauthorized(err error) bool
+	NotifyPublisher() pubsub.Publisher[notify.Notification]
+	ChildQuestionPreamble(childSessionID string) string
+	SubAgentDrivers() *toolwrap.Registry
+	Permissions() permission.Service
+	ResetConsecutiveResume(sessionID string)
 }
 
-// releaseDriverIfScopeClosed removes a child's driver and generation-bound
-// allowlist entry once the child's scope is confirmed closed.
-func (c *subagentsComponent) releaseDriverIfScopeClosed(childSessionID string) {
-	driver, ok := c.host.subAgentDrivers().Get(childSessionID)
-	if !ok {
-		return
-	}
-	c.releaseDriverGeneration(childSessionID, driver.Generation)
+// ModelPort is the cohesive coordinator surface for resolving the child's
+// model: config store, delegation-role model resolution, credential models,
+// slot refreshes, and provider rebuilds.
+type SubModelPort interface {
+	Cfg() *config.ConfigStore
+	ResolveRequestedDelegationModel(ctx context.Context, cfg *config.Config, parentID string, role agentcall.RequestedModelRole) (delegation.DelegationRoleModel, error)
+	BuildModelsFromCfg(ctx context.Context, cfg *config.Config, smartModelCfg, fastModelCfg config.SelectedModel, isSubAgent bool) (agentcall.Model, agentcall.Model, error)
+	BuildCredentialModel(ctx context.Context, cfg *config.Config, creds *agentcall.CredentialSet, choice agentcall.ModelChoice) (agentcall.Model, config.ProviderConfig, error)
+	ResolveSubAgentModelOverride(ctx context.Context, sessionID string) (*agentcall.Model, error)
+	WorkerSubAgentActiveForCall(ctx context.Context, cfg *config.Config) bool
+	RefreshSubAgentSlotModel(ctx context.Context, cfg *config.Config, role config.SelectedModelType, model agentcall.Model) (agentcall.Model, bool)
+	RebuildInputs(providerID string) (*config.Config, config.ProviderConfig, error)
+	RebuildPinnedModel(ctx context.Context, cfg *config.Config, model agentcall.Model, providerCfg config.ProviderConfig, isSubAgent bool) (agentcall.Model, error)
+	RefreshOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig) error
+	CallCredentialsFrom(ctx context.Context) *agentcall.CredentialSet
 }
 
-// releaseDriverGeneration removes the record only while its registration
-// generation remains current; stale closure observations cannot remove a
-// concurrent resume's replacement driver.
-func (c *subagentsComponent) releaseDriverGeneration(childSessionID string, generation uint64) {
-	if !c.host.subAgentDrivers().ReleaseIfCurrent(childSessionID, generation) {
-		return // a concurrent resume_session_id already re-registered -- not ours to release
-	}
-	if mgr, ok := c.host.permissions().(permission.SessionRunAllowlistManager); ok {
-		mgr.ClearSessionRunAllowlistForGeneration(childSessionID, generation)
-	}
+// PolicyPort is the cohesive coordinator surface of root-only helpers the
+// moved body consults: session service, held-question resume hints, peak
+// hours, the root error sentinels, and the session-agent-typed batch
+// question tool shaping.
+type SubPolicyPort interface {
+	Sessions() core.Service
+	RebuiltChildQuestionState(ctx context.Context, sessionID string) (*agentcall.BatchChildQuestionState, error)
+	BatchHeldQuestionResumeHint(ctx context.Context, owner string) string
+	BatchHeldQuestionResumeRefusal(ctx context.Context, owner, child string) string
+	CheckPeakHours(providerCfg config.ProviderConfig) error
+	CallModelRole(ctx context.Context) config.SelectedModelType
+	ErrUnauthorizedRefreshUnavailable() error
+	ErrModelProviderNotConfigured() error
+	ErrAgentDepthExceeded() error
+	ErrAgentRoleUnconfigured() error
+	ErrAgentRoleMismatch() error
+	BatchChildTools(agent agentcall.SessionAgent, ctx context.Context) []fantasy.AgentTool
 }
 
-// subAgentHost is the narrow coordinator surface the moved sub-agent and
-// driver-registry bodies need (the wakeComponent pattern).
-type subAgentHost interface {
-	readyWg() *readyGate
-	sessions() core.Service
-	cfg() *config.ConfigStore
-	permissions() permission.Service
-	notify() pubsub.Publisher[notify.Notification]
-	subAgentDrivers() *toolwrap.Registry
-	currentAgent() SessionAgent
-	resolveRequestedDelegationModel(ctx context.Context, cfg *config.Config, parentID string, role RequestedModelRole) (delegationRoleModel, error)
-	batchHeldQuestionResumeHint(ctx context.Context, owner string) string
-	knownChildSessionsHint(ctx context.Context, owner string) string
-	batchHeldQuestionResumeRefusal(ctx context.Context, owner, child string) string
-	resetConsecutiveResume(sessionID string)
-	buildModelsFromCfg(ctx context.Context, cfg *config.Config, smartModelCfg, fastModelCfg config.SelectedModel, isSubAgent bool) (Model, Model, error)
-	buildCredentialModel(ctx context.Context, cfg *config.Config, creds *CredentialSet, choice ModelChoice) (Model, config.ProviderConfig, error)
-	resolveSubAgentModelOverride(ctx context.Context, sessionID string) (*Model, error)
-	workerSubAgentActiveForCall(ctx context.Context, cfg *config.Config) bool
-	refreshSubAgentSlotModel(ctx context.Context, cfg *config.Config, role config.SelectedModelType, model Model) (Model, bool)
-	rebuildInputs(providerID string) (*config.Config, config.ProviderConfig, error)
-	rebuildPinnedModel(ctx context.Context, cfg *config.Config, model Model, providerCfg config.ProviderConfig, isSubAgent bool) (Model, error)
-	refreshOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig) error
-	runAwaitingAdmission(ctx context.Context, agent SessionAgent, call SessionAgentCall) (result *fantasy.AgentResult, err error, queued bool)
-	runWithUnauthorizedRetry(ctx context.Context, providerCfg config.ProviderConfig, fn func() error, rebuildCall func() error) error
-	isUnauthorized(err error) bool
-	childQuestionPreamble(childSessionID string) string
-	rebuiltChildQuestionState(ctx context.Context, sessionID string) (*batchChildQuestionState, error)
+// SubagentsComponent is the moved sub-agent dispatch component (the
+// drainComponent/wakeComponent host pattern: it never holds the raw
+// *coordinator, only the three ports above).
+type SubagentsComponent struct {
+	Dispatch SubDispatchPort
+	Models   SubModelPort
+	Policy   SubPolicyPort
 }
 
-type subagentsComponent struct{ host subAgentHost }
-
-func (h coordinatorSubAgentHost) knownChildSessionsHint(ctx context.Context, owner string) string {
-	children, err := h.sessions().ListSubSessions(ctx, owner)
-	if err != nil || len(children) == 0 {
-		return ""
-	}
-	// ListSubSessions is oldest-first; show only the five newest to keep the hint concise.
-	start := len(children) - 5
-	if start < 0 {
-		start = 0
-	}
-	ids := make([]string, 0, len(children)-start)
-	for i := len(children) - 1; i >= start; i-- {
-		ids = append(ids, children[i].ID)
-	}
-	return "\n\nknown child sessions of this session: " + strings.Join(ids, ", ")
-}
-
-// subAgentParams holds the parameters for running a sub-agent.
-type subAgentParams struct {
-	Agent              SessionAgent
+// SubAgentParams holds the parameters for running a sub-agent.
+type SubAgentParams struct {
+	Agent              agentcall.SessionAgent
 	SessionID          string
 	AgentMessageID     string
 	ToolCallID         string
 	Prompt             string
 	SessionTitle       string
-	RequestedModelRole RequestedModelRole
+	RequestedModelRole agentcall.RequestedModelRole
 	// SessionSetup is an optional callback invoked after session creation
 	// but before agent execution, for custom session configuration.
 	SessionSetup func(sessionID string)
 	// ResumeSessionID, when non-empty, continues an existing sub-agent
 	// session instead of creating a new one — see AgentParams.ResumeSessionID
 	// for the model-facing contract. Must name a session whose
-	// ParentSessionID equals SessionID; runSubAgent verifies this before
-	// touching it (see the ownership check in runSubAgent).
+	// ParentSessionID equals SessionID; RunSubAgent verifies this before
+	// touching it (see the ownership check in RunSubAgent).
 	ResumeSessionID string
 	// slotModel reports that params.Agent's model was built from a config
 	// role slot (the agent tool's buildAgent cascade). Only such dispatches
 	// may be refreshed at dispatch time; agentic_fetch's fast-built child
 	// and any other caller are exempt.
-	slotModel  bool
-	pctHandoff *toolwrap.PctDelegationHandoff // pct: admission-held child construction refs.
+
+	// SlotModel reports that params.Agent's model was built from a config
+	// role slot (the agent tool's buildAgent cascade). Only such dispatches
+	// may be refreshed at dispatch time; agentic_fetch's fast-built child
+	// and any other caller are exempt. Exported so root constructors via the
+	// subAgentParams alias can set it.
+	SlotModel bool
+	// PctHandoff carries pct: admission-held child construction refs.
+	PctHandoff *toolwrap.PctDelegationHandoff
 }
 
-func loadChildRoleContract(ctx context.Context, sessions core.Service, childID string) (*core.RoleContract, error) {
+// LoadChildRoleContract loads and validates a child's role contract. The
+// root package delegates here, supplying its ErrAgentRoleUnconfigured
+// sentinel so the sentinel stays root-owned (delegation_role.go keeps the
+// root-facing name).
+func LoadChildRoleContract(ctx context.Context, sessions core.Service, childID string, errRoleUnconfigured error) (*core.RoleContract, error) {
 	store, ok := sessions.(core.SessionRoleContractStore)
 	if !ok {
-		return nil, fmt.Errorf("%w: child role contract store unavailable", ErrAgentRoleUnconfigured)
+		return nil, fmt.Errorf("%w: child role contract store unavailable", errRoleUnconfigured)
 	}
 	contract, found, err := store.GetSessionRoleContract(ctx, childID)
 	if err != nil || !found {
 		return contract, err
 	}
 	if err := contract.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: invalid child role contract: %v", ErrAgentRoleUnconfigured, err)
+		return nil, fmt.Errorf("%w: invalid child role contract: %v", errRoleUnconfigured, err)
 	}
 	return contract.Clone(), nil
+}
+
+func (c *SubagentsComponent) AgentFor(sessionID string) agentcall.SessionAgent {
+	if driver, ok := c.Dispatch.SubAgentDrivers().Get(sessionID); ok {
+		return driver.Agent
+	}
+	return c.Dispatch.CurrentAgent()
 }
 
 // It creates a sub-session (or resumes an existing one, see ResumeSessionID),
 // runs the agent with the given prompt, and propagates the cost to the parent
 // session.
-func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
+func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentParams) (fantasy.ToolResponse, error) {
 	var childSelected bool
 	var pctReleases []func()
 	var pctDriverTransferred bool
@@ -178,24 +177,24 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	// run before that would go out with an empty system prompt and toolset.
 	var remaining int
 	var err error
-	if err := c.host.readyWg().Wait(); err != nil {
+	if err := c.Dispatch.ReadyWait(); err != nil {
 		return fantasy.ToolResponse{}, err
 	}
 	if params.ResumeSessionID == "" {
-		remaining, err = effectiveParentAgentDepth(ctx, c.host.sessions(), params.SessionID)
+		remaining, err = delegation.EffectiveParentAgentDepth(ctx, c.Policy.Sessions(), params.SessionID)
 		if err != nil {
 			return fantasy.ToolResponse{}, err
 		}
 		if remaining == 0 {
-			return fantasy.NewTextErrorResponse(ErrAgentDepthExceeded.Error()), nil
+			return fantasy.NewTextErrorResponse(c.Policy.ErrAgentDepthExceeded().Error()), nil
 		}
 	}
 	if params.ResumeSessionID != "" {
-		parentRemaining, depthErr := effectiveParentAgentDepth(ctx, c.host.sessions(), params.SessionID)
+		parentRemaining, depthErr := delegation.EffectiveParentAgentDepth(ctx, c.Policy.Sessions(), params.SessionID)
 		if depthErr != nil {
 			return fantasy.ToolResponse{}, depthErr
 		}
-		remaining, err = MaxAgentDepthFrom(ctx)
+		remaining, err = delegation.MaxAgentDepthFrom(ctx)
 		if err != nil {
 			return fantasy.ToolResponse{}, err
 		}
@@ -207,27 +206,27 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	if params.ResumeSessionID == "" {
 		childRemaining--
 	}
-	depthStore, depthStoreOK := c.host.sessions().(core.AgentDepthStore)
+	depthStore, depthStoreOK := c.Policy.Sessions().(core.AgentDepthStore)
 	if !depthStoreOK {
 		return fantasy.ToolResponse{}, errors.New("agent depth persistence unavailable")
 	}
-	cfg, _ := c.host.cfg().Snapshot()
+	cfg, _ := c.Models.Cfg().Snapshot()
 	requestedRole := params.RequestedModelRole
-	var explicitRoleModel *delegationRoleModel
+	var explicitRoleModel *delegation.DelegationRoleModel
 	var childRoleContract *core.RoleContract
 	var session core.Session
 	resolveRole := func(childID string) error {
 		var err error
-		requestedRole, err = resolveDelegationRequestedRole(ctx, c.host.sessions(), childID, requestedRole)
+		requestedRole, err = delegation.ResolveDelegationRequestedRole(ctx, c.Policy.Sessions(), childID, requestedRole)
 		if err != nil {
 			return err
 		}
 		if requestedRole == "" {
 			if params.ResumeSessionID != "" {
-				childRoleContract, err = loadChildRoleContract(ctx, c.host.sessions(), childID)
+				childRoleContract, err = LoadChildRoleContract(ctx, c.Policy.Sessions(), childID, c.Policy.ErrAgentRoleUnconfigured())
 				return err
 			}
-			if parent := parentRoleContractFrom(ctx); parent != nil && (parent.Tools != nil || len(parent.Inherited) > 0) {
+			if parent := toolwrap.RoleContractFromContext(ctx); parent != nil && (parent.Tools != nil || len(parent.Inherited) > 0) {
 				childRoleContract, err = modelkit.CopyInheritedRoleContract(parent)
 				if err != nil {
 					return err
@@ -237,41 +236,41 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		}
 		if admitted := modelkit.SelectedRoleContractFrom(ctx); admitted != nil {
 			if admitted.Name != string(requestedRole) {
-				return ErrAgentRoleMismatch
+				return c.Policy.ErrAgentRoleMismatch()
 			}
 			childRoleContract = admitted.Clone()
 		} else if childID != "" {
-			childRoleContract, err = loadChildRoleContract(ctx, c.host.sessions(), childID)
+			childRoleContract, err = LoadChildRoleContract(ctx, c.Policy.Sessions(), childID, c.Policy.ErrAgentRoleUnconfigured())
 			if err != nil {
 				return err
 			}
 			if childRoleContract != nil && childRoleContract.Name != string(requestedRole) {
-				return ErrAgentRoleMismatch
+				return c.Policy.ErrAgentRoleMismatch()
 			}
 		}
 		if !requestedRole.Builtin() && childRoleContract == nil {
-			childRoleContract, err = ResolveRoleContract(cfg, string(requestedRole), parentRoleContractFrom(ctx))
+			childRoleContract, err = modelkit.ResolveRoleContract(cfg, string(requestedRole), toolwrap.RoleContractFromContext(ctx))
 			if err != nil {
 				return err
 			}
 		}
 		if childRoleContract != nil {
-			ctx = WithSelectedRoleContract(ctx, childRoleContract)
+			ctx = modelkit.WithSelectedRoleContract(ctx, childRoleContract)
 		}
-		selected, err := c.host.resolveRequestedDelegationModel(ctx, cfg, params.SessionID, requestedRole)
+		selected, err := c.Models.ResolveRequestedDelegationModel(ctx, cfg, params.SessionID, requestedRole)
 		if err != nil {
 			return err
 		}
 		if requestedRole.Builtin() && childRoleContract == nil {
-			if parent := parentRoleContractFrom(ctx); parent != nil && (parent.Tools != nil || len(parent.Inherited) > 0) {
+			if parent := toolwrap.RoleContractFromContext(ctx); parent != nil && (parent.Tools != nil || len(parent.Inherited) > 0) {
 				childRoleContract = modelkit.RoleContractWithName(selected.Model.ModelCfg, string(requestedRole), parent)
 				if childRoleContract == nil {
-					return fmt.Errorf("%w: cannot snapshot inherited role cap", ErrAgentRoleUnconfigured)
+					return fmt.Errorf("%w: cannot snapshot inherited role cap", c.Policy.ErrAgentRoleUnconfigured())
 				}
 			}
 		}
 		if childRoleContract != nil && childID != "" {
-			if err := bindDelegationRoleContract(ctx, c.host.sessions(), childID, childRoleContract); err != nil {
+			if err := delegation.BindDelegationRoleContract(ctx, c.Policy.Sessions(), childID, childRoleContract); err != nil {
 				return err
 			}
 		}
@@ -279,14 +278,14 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		return nil
 	}
 	if params.ResumeSessionID != "" {
-		existing, getErr := c.host.sessions().Get(ctx, params.ResumeSessionID)
+		existing, getErr := c.Policy.Sessions().Get(ctx, params.ResumeSessionID)
 		if getErr != nil {
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("resume_session_id %q not found: %s%s%s", params.ResumeSessionID, getErr, c.host.batchHeldQuestionResumeHint(ctx, params.SessionID), c.host.knownChildSessionsHint(ctx, params.SessionID))), nil
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("resume_session_id %q not found: %s%s%s", params.ResumeSessionID, getErr, c.Policy.BatchHeldQuestionResumeHint(ctx, params.SessionID), KnownChildSessionsHint(ctx, c.Policy.Sessions(), params.SessionID))), nil
 		}
 		if existing.ParentSessionID != params.SessionID {
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("resume_session_id %q is not a child of the current session; refusing to resume a session that does not belong to this agent call%s", params.ResumeSessionID, c.host.batchHeldQuestionResumeHint(ctx, params.SessionID))), nil
+			return fantasy.NewTextErrorResponse(fmt.Sprintf("resume_session_id %q is not a child of the current session; refusing to resume a session that does not belong to this agent call%s", params.ResumeSessionID, c.Policy.BatchHeldQuestionResumeHint(ctx, params.SessionID))), nil
 		}
-		if refusal := c.host.batchHeldQuestionResumeRefusal(ctx, params.SessionID, existing.ID); refusal != "" {
+		if refusal := c.Policy.BatchHeldQuestionResumeRefusal(ctx, params.SessionID, existing.ID); refusal != "" {
 			return fantasy.NewTextErrorResponse(refusal), nil
 		}
 		if err := resolveRole(existing.ID); err != nil {
@@ -294,7 +293,7 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		}
 		session = existing
 		if childRoleContract != nil {
-			if err := bindDelegationRoleContract(ctx, c.host.sessions(), session.ID, childRoleContract); err != nil {
+			if err := delegation.BindDelegationRoleContract(ctx, c.Policy.Sessions(), session.ID, childRoleContract); err != nil {
 				return fantasy.ToolResponse{}, err
 			}
 		}
@@ -309,19 +308,19 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		if err := resolveRole(""); err != nil {
 			return fantasy.ToolResponse{}, err
 		}
-		agentToolSessionID := c.host.sessions().CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
+		agentToolSessionID := c.Policy.Sessions().CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
 		created, createErr := depthStore.CreateTaskSessionWithAgentDepth(ctx, agentToolSessionID, params.SessionID, params.SessionTitle, childRemaining)
 		if createErr != nil {
 			return fantasy.ToolResponse{}, fmt.Errorf("create agent child session: %w", createErr)
 		}
 		session = created
 		if childRoleContract != nil {
-			if err := bindDelegationRoleContract(ctx, c.host.sessions(), session.ID, childRoleContract); err != nil {
+			if err := delegation.BindDelegationRoleContract(ctx, c.Policy.Sessions(), session.ID, childRoleContract); err != nil {
 				return fantasy.ToolResponse{}, fmt.Errorf("bind child role contract: %w", err)
 			}
 		}
 	}
-	if err := bindDelegationRequestedRole(ctx, c.host.sessions(), session.ID, requestedRole); err != nil {
+	if err := delegation.BindDelegationRequestedRole(ctx, c.Policy.Sessions(), session.ID, requestedRole); err != nil {
 		return fantasy.ToolResponse{}, fmt.Errorf("bind child model role: %w", err)
 	}
 
@@ -340,12 +339,12 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	// A delegation starting on this child lifts any suspension of its
 	// automatic turns (a Stop, or a question it asked earlier and the parent
 	// now answers by resuming it): from here it is driven by this delegation.
-	c.host.resetConsecutiveResume(session.ID)
+	c.Dispatch.ResetConsecutiveResume(session.ID)
 
 	// A resumed child starts with a stale `sessions cancel` request spent: the
 	// delegation is a fresh, deliberate turn (R8A-2). A new child has no flag.
 	if params.ResumeSessionID != "" {
-		drainctl.ClearCancelRequest(ctx, c.host.sessions(), session.ID)
+		drainctl.ClearCancelRequest(ctx, c.Policy.Sessions(), session.ID)
 	}
 
 	// Propagate the PARENT session's auto-approve status to this child.
@@ -370,8 +369,8 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	// top, since it is consulted inside the auto-approve branch itself.
 	// Applied BEFORE SessionSetup so an explicit setup callback can still
 	// override (agentic_fetch_tool.go auto-approves unconditionally).
-	if c.host.permissions() != nil {
-		c.host.permissions().InheritSessionAutoApprove(params.SessionID, session.ID)
+	if c.Dispatch.Permissions() != nil {
+		c.Dispatch.Permissions().InheritSessionAutoApprove(params.SessionID, session.ID)
 		// R1-1's restricted-run gate inheritance moved below (§6.2), right
 		// after the driver registers: it needs the driver's generation to
 		// bind the allowlist entry to, so releaseDriverIfScopeClosed can
@@ -398,7 +397,7 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		if resolveErr != nil {
 			return fantasy.ToolResponse{}, resolveErr
 		}
-		model, _, resolveErr = c.host.buildModelsFromCfg(ctx, cfg, selected, selected, true)
+		model, _, resolveErr = c.Models.BuildModelsFromCfg(ctx, cfg, selected, selected, true)
 		if resolveErr != nil {
 			return fantasy.ToolResponse{}, resolveErr
 		}
@@ -416,24 +415,24 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	// tenant work on the shared config.
 	hbSource := callbeat.HbSourceSlotStart
 	var credProviderCfg *config.ProviderConfig
-	var callCreds *CredentialSet
+	var callCreds *agentcall.CredentialSet
 	if explicitRoleModel != nil {
 		model = explicitRoleModel.Model
 		credProviderCfg = &explicitRoleModel.Provider
 		callCreds = explicitRoleModel.Credentials
 		hbSource = explicitRoleModel.Source
 	}
-	if creds := callCredentialsFrom(ctx); explicitRoleModel == nil && creds != nil {
+	if creds := c.Models.CallCredentialsFrom(ctx); explicitRoleModel == nil && creds != nil {
 		callCreds = creds
-		choice, covered := creds.Models[RoleWorker]
+		choice, covered := creds.Models[agentcall.RoleWorker]
 		if !covered {
-			choice, covered = creds.Models[RoleSmart]
+			choice, covered = creds.Models[agentcall.RoleSmart]
 		}
 		if childRoleContract != nil && childRoleContract.Name != "" {
-			choice, covered = creds.Models[Role(childRoleContract.Name)]
+			choice, covered = creds.Models[agentcall.Role(childRoleContract.Name)]
 		}
 		if covered {
-			credModel, provCfg, err := c.host.buildCredentialModel(ctx, cfg, creds, choice)
+			credModel, provCfg, err := c.Models.BuildCredentialModel(ctx, cfg, creds, choice)
 			if err != nil {
 				return fantasy.ToolResponse{}, fmt.Errorf("failed to build sub-agent model from per-call credentials: %w", err)
 			}
@@ -448,15 +447,15 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		if resolveErr != nil {
 			return fantasy.ToolResponse{}, resolveErr
 		}
-		model, _, resolveErr = c.host.buildModelsFromCfg(ctx, cfg, selected, selected, true)
+		model, _, resolveErr = c.Models.BuildModelsFromCfg(ctx, cfg, selected, selected, true)
 		if resolveErr != nil {
 			return fantasy.ToolResponse{}, resolveErr
 		}
 		hbSource = source
 	}
 
-	if explicitRoleModel == nil && childRoleContract == nil && credProviderCfg == nil && WebModelPolicy(ctx) {
-		if override, err := c.host.resolveSubAgentModelOverride(ctx, params.SessionID); err != nil {
+	if explicitRoleModel == nil && childRoleContract == nil && credProviderCfg == nil && agentcall.WebModelPolicy(ctx) {
+		if override, err := c.Models.ResolveSubAgentModelOverride(ctx, params.SessionID); err != nil {
 			slog.Error("runSubAgent: failed to resolve session worker override, falling back to default", "sessionID", params.SessionID, "err", err)
 		} else if override != nil {
 			model = *override
@@ -467,14 +466,14 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	var dispatchSlotRole config.SelectedModelType
 	if requestedRole != "" && !requestedRole.Builtin() {
 		dispatchSlotRole = ""
-	} else if requestedRole == "" && params.slotModel && callCreds == nil && hbSource != callbeat.HbSourceSessionOverride {
+	} else if requestedRole == "" && params.SlotModel && callCreds == nil && hbSource != callbeat.HbSourceSessionOverride {
 		dispatchSlotRole = config.SelectedModelTypeSmart
-		if role := callModelRole(ctx); role == "" || role == config.SelectedModelTypeSmart {
-			if c.host.workerSubAgentActiveForCall(ctx, cfg) {
+		if role := c.Policy.CallModelRole(ctx); role == "" || role == config.SelectedModelTypeSmart {
+			if c.Models.WorkerSubAgentActiveForCall(ctx, cfg) {
 				dispatchSlotRole = config.SelectedModelTypeWorker
 			}
 		}
-		if refreshed, ok := c.host.refreshSubAgentSlotModel(ctx, cfg, dispatchSlotRole, model); ok {
+		if refreshed, ok := c.Models.RefreshSubAgentSlotModel(ctx, cfg, dispatchSlotRole, model); ok {
 			model = refreshed
 			hbSource = callbeat.HbSourceSlotLive
 		}
@@ -491,10 +490,10 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		var ok bool
 		providerCfg, ok = cfg.Providers.Get(model.ModelCfg.Provider)
 		if !ok {
-			return fantasy.ToolResponse{}, errModelProviderNotConfigured
+			return fantasy.ToolResponse{}, c.Policy.ErrModelProviderNotConfigured()
 		}
 	}
-	if err := checkPeakHours(providerCfg); err != nil {
+	if err := c.Policy.CheckPeakHours(providerCfg); err != nil {
 		return fantasy.ToolResponse{}, err
 	}
 
@@ -504,13 +503,13 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	pinnedModel := &initialModel
 	rebuildCall := func() error {
 		if callCreds != nil {
-			return errUnauthorizedRefreshUnavailable
+			return c.Policy.ErrUnauthorizedRefreshUnavailable()
 		}
-		cfg, freshProviderCfg, err := c.host.rebuildInputs(model.ModelCfg.Provider)
+		cfg, freshProviderCfg, err := c.Models.RebuildInputs(model.ModelCfg.Provider)
 		if err != nil {
 			return err
 		}
-		freshModel, err := c.host.rebuildPinnedModel(ctx, cfg, model, freshProviderCfg, true)
+		freshModel, err := c.Models.RebuildPinnedModel(ctx, cfg, model, freshProviderCfg, true)
 		if err != nil {
 			return fmt.Errorf("failed to rebuild sub-agent model: %w", err)
 		}
@@ -525,7 +524,7 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	}
 
 	if callCreds == nil && explicitRoleModel == nil && childRoleContract == nil && hbSource != callbeat.HbSourceSessionOverride {
-		if err := c.host.refreshOAuth2Token(ctx, providerCfg); err != nil {
+		if err := c.Models.RefreshOAuth2Token(ctx, providerCfg); err != nil {
 			slog.Error("Failed to refresh OAuth2 token before sub-agent run. Proceeding with existing token.", "error", err)
 		} else if err := rebuildCall(); err != nil {
 			return fantasy.ToolResponse{}, err
@@ -549,19 +548,19 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	if requestedRole != "" {
 		requestedSource = hbSource
 	}
-	childCallOptions := inheritWebPolicyCallOptions(ctx)
+	childCallOptions := agentcall.InheritWebPolicyCallOptions(ctx)
 	if childCallOptions == nil {
-		childCallOptions = &CallOptions{}
+		childCallOptions = &agentcall.CallOptions{}
 	}
 	if childRoleContract != nil {
-		childCallOptions = WithRoleContractCopy(childCallOptions, childRoleContract)
+		childCallOptions = modelkit.WithRoleContractCopy(childCallOptions, childRoleContract)
 	}
 	if childRoleContract != nil && childRoleContract.Name != "" && explicitRoleModel == nil && callCreds == nil {
 		selected, source, resolveErr := modelkit.CurrentOrSnapshotRoleModel(cfg, childRoleContract)
 		if resolveErr != nil {
 			return fantasy.ToolResponse{}, resolveErr
 		}
-		model, _, resolveErr = c.host.buildModelsFromCfg(ctx, cfg, selected, selected, true)
+		model, _, resolveErr = c.Models.BuildModelsFromCfg(ctx, cfg, selected, selected, true)
 		if resolveErr != nil {
 			return fantasy.ToolResponse{}, resolveErr
 		}
@@ -570,33 +569,31 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	}
 	childCallOptions.MaxAgentDepth = childRemaining
 	childCallOptions.AgentDepthSet = true
-	ctx = WithCallOptions(ctx, childCallOptions)
+	ctx = agentcall.WithCallOptions(ctx, childCallOptions)
 	// ONE shaping point for the batch child's per-call toolset: both
 	// the delegation turn and every later wake-driven turn must see
 	// the same ask surface (wrapped for a route-ful incarnation,
 	// stripped for a no-route one). Nil for non-batch delegations —
 	// their turns keep the agent's own base toolset, byte-identical.
 	var batchChildTools []fantasy.AgentTool
-	var batchQuestionState *batchChildQuestionState
+	var batchQuestionState *agentcall.BatchChildQuestionState
 	if lifecycleBound {
-		if sa, ok := params.Agent.(*sessionAgent); ok {
-			batchChildTools, _ = buildBatchQuestionTools(sa.tools.Copy(), ctx)
-		}
+		batchChildTools = c.Policy.BatchChildTools(params.Agent, ctx)
 		// Freeze the same capability for the wake path: the driver template
 		// (callTemplate) is what a later Drain turn re-runs, and that turn's
 		// context — a background callback context — carries neither the
 		// route marker nor the held-answer binding. A lifecycle-bound child
 		// needs both; missing context cannot grant an answer route.
-		binding, bindingOK := batchAgentQuestionBindingFrom(ctx)
+		binding, bindingOK := state.QuestionBindingFrom(ctx)
 		route, routeOK := batchmeta.BatchQuestionRouteFrom(ctx)
-		batchQuestionState = &batchChildQuestionState{
+		batchQuestionState = &agentcall.BatchChildQuestionState{
 			Depth:     state.QuestionDepth(ctx),
 			Route:     routeOK && route && bindingOK && binding.Ask != nil,
 			Binding:   binding,
 			BindingOK: bindingOK,
 		}
 	}
-	callTemplate := SessionAgentCall{
+	callTemplate := agentcall.SessionAgentCall{
 		SessionID:            session.ID,
 		MaxOutputTokens:      maxTokens,
 		ProviderOptions:      modelkit.GetProviderOptions(session.ID, model, providerCfg),
@@ -622,10 +619,10 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	if err != nil {
 		return fantasy.ToolResponse{}, err
 	}
-	if params.pctHandoff != nil {
-		pctReleases = params.pctHandoff.ClaimDriver()
+	if params.PctHandoff != nil {
+		pctReleases = params.PctHandoff.ClaimDriver()
 	}
-	generation := c.host.subAgentDrivers().Register(session.ID, toolwrap.Driver{
+	generation := c.Dispatch.SubAgentDrivers().Register(session.ID, toolwrap.Driver{
 		Agent: params.Agent, Call: callTemplate, ParentSessionID: params.SessionID,
 		SlotRole: driverSlotRole, PctReleases: pctReleases,
 		FinalizationAuthorities: delegatedFinalization,
@@ -642,8 +639,8 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	// newer resume_session_id's. Optional-interface assertion on purpose
 	// (mirrors credentialRunner): test fakes of permission.Service must keep
 	// compiling unchanged; the real service always implements it.
-	if c.host.permissions() != nil {
-		if mgr, ok := c.host.permissions().(permission.SessionRunAllowlistManager); ok {
+	if c.Dispatch.Permissions() != nil {
+		if mgr, ok := c.Dispatch.Permissions().(permission.SessionRunAllowlistManager); ok {
 			mgr.InheritSessionRunAllowlistForGeneration(params.SessionID, session.ID, generation)
 			// No `defer Clear...` here (phase 2 §6.2, unchanged by phase 3):
 			// the child may still own async jobs/background shells after
@@ -672,8 +669,8 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		runOptions := *childCallOptions
 		runOptions.MaxAgentDepth = childRemaining
 		runOptions.AgentDepthSet = true
-		runCtx := WithCallOptions(ctx, &runOptions)
-		call := SessionAgentCall{
+		runCtx := agentcall.WithCallOptions(ctx, &runOptions)
+		call := agentcall.SessionAgentCall{
 			SessionID:            session.ID,
 			LogicalCallID:        callTemplate.LogicalCallID,
 			DriverGeneration:     generation,
@@ -697,18 +694,18 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 			call.Tools = batchChildTools
 			call.BatchQuestion = batchQuestionState
 		}
-		result, runErr, _ := c.host.runAwaitingAdmission(runCtx, params.Agent, call)
+		result, runErr, _ := c.Dispatch.RunAwaitingAdmission(runCtx, params.Agent, call)
 		return result, runErr
 	}
 	var result *fantasy.AgentResult
-	err = c.host.runWithUnauthorizedRetry(ctx, providerCfg, func() error {
+	err = c.Dispatch.RunWithUnauthorizedRetry(ctx, providerCfg, func() error {
 		var runErr error
 		result, runErr = run()
 		return runErr
 	}, rebuildCall)
 	// Notify only if still unauthorized after retry.
-	if err != nil && c.host.isUnauthorized(err) && c.host.notify() != nil && model.ModelCfg.Provider == hyper.Name {
-		c.host.notify().Publish(pubsub.CreatedEvent, notify.Notification{
+	if err != nil && c.Dispatch.IsUnauthorized(err) && c.Dispatch.NotifyPublisher() != nil && model.ModelCfg.Provider == hyper.Name {
+		c.Dispatch.NotifyPublisher().Publish(pubsub.CreatedEvent, notify.Notification{
 			Type:       notify.TypeReAuthenticate,
 			ProviderID: model.ModelCfg.Provider,
 		})
@@ -718,16 +715,16 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 	// query at read time, so there is nothing to transfer on any outcome.
 
 	// A sub-agent that called ask_question stops its turn via
-	// AwaitingAnswerError (see question_stop.go), not a genuine failure —
+	// agentcall.AwaitingAnswerError (see question_stop.go), not a genuine failure —
 	// letting it fall into the generic branch below would tell the parent
 	// model "the sub-agent FAILED", and it would likely redo the work itself
 	// instead of answering. Recognize this case and return a normal
 	// SUCCESSFUL tool response shaped as a question. Cost was already charged
 	// above regardless of outcome.
-	var awaitingAnswer *AwaitingAnswerError
+	var awaitingAnswer *agentcall.AwaitingAnswerError
 	if errors.As(err, &awaitingAnswer) {
-		return fantasy.NewTextResponse(subAgentQuestionWithPreamble(
-			c.host.childQuestionPreamble(session.ID), subAgentQuestionText(session.ID, awaitingAnswer))), nil
+		return fantasy.NewTextResponse(agentcall.SubAgentQuestionWithPreamble(
+			c.Dispatch.ChildQuestionPreamble(session.ID), agentcall.SubAgentQuestionText(session.ID, awaitingAnswer))), nil
 	}
 	if err != nil {
 		var stoppedErr *toolwrap.ErrStopped
@@ -737,28 +734,20 @@ func (c *subagentsComponent) runSubAgent(ctx context.Context, params subAgentPar
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to generate response: %s", err)), nil
 	}
 
-	output := subAgentOutput(result)
+	output := SubAgentOutput(result)
 	if output == "" {
 		return fantasy.NewTextErrorResponse("Sub-agent completed but produced no text output."), nil
 	}
 	return fantasy.NewTextResponse(output), nil
 }
 
-// inheritBatchQuestionState pins a registered batch delegation's frozen
-// question capability onto a freshly built call for the same child
-// session, together with the delegation's shaped child toolset. Without
-// it, a replacement call built from the parent's context runs the child
-// as a non-batch session: the raw ask tool is reachable and descendant
-// batch invocations default to route-ful. Top-level sessions (no
-// registered driver) and non-batch delegations (no capability on the
-// template) are untouched, byte-identical.
-func (c *subagentsComponent) inheritBatchQuestionState(ctx context.Context, childSessionID string, call *SessionAgentCall) error {
+func (c *SubagentsComponent) InheritBatchQuestionState(ctx context.Context, childSessionID string, call *agentcall.SessionAgentCall) error {
 	if call == nil || call.BatchQuestion != nil {
 		return nil
 	}
-	driver, ok := c.host.subAgentDrivers().Get(childSessionID)
+	driver, ok := c.Dispatch.SubAgentDrivers().Get(childSessionID)
 	if !ok {
-		state, err := c.host.rebuiltChildQuestionState(ctx, childSessionID)
+		state, err := c.Policy.RebuiltChildQuestionState(ctx, childSessionID)
 		if err != nil {
 			return err
 		}
@@ -778,37 +767,5 @@ func (c *subagentsComponent) inheritBatchQuestionState(ctx context.Context, chil
 	return nil
 }
 
-func subAgentOutput(result *fantasy.AgentResult) string {
-	if result == nil {
-		return ""
-	}
-	return result.Response.Content.Text()
-}
-
-// #1130: updateParentSessionCost/chargeChildToParent are gone with the
-// transfer ledger. A child charges its own cost_self as it runs; every
-// reader of "including children" sums the delegation subtree at read time.
-
-// Sub-agent delegation and skill discovery: bodies live in this file and in
-// the host adapter in coordinator_run_queue_call.go (the subagentsComponent
-// host pattern); these are the thin coordinator delegates.
-
-func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
-	return newSubagentsComponent(c).runSubAgent(ctx, params)
-}
-
-func (c *coordinator) inheritBatchQuestionState(ctx context.Context, childSessionID string, call *SessionAgentCall) error {
-	return newSubagentsComponent(c).inheritBatchQuestionState(ctx, childSessionID, call)
-}
-
-func (c *coordinator) agentFor(sessionID string) SessionAgent {
-	return newSubagentsComponent(c).agentFor(sessionID)
-}
-
-func (c *coordinator) releaseDriverIfScopeClosed(childSessionID string) {
-	newSubagentsComponent(c).releaseDriverIfScopeClosed(childSessionID)
-}
-
-func (c *coordinator) releaseDriverGeneration(childSessionID string, generation uint64) {
-	newSubagentsComponent(c).releaseDriverGeneration(childSessionID, generation)
-}
+// subAgentOutput delegates to the moved body
+// (runtime/bground.SubAgentOutput).

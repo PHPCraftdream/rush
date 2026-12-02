@@ -62,7 +62,7 @@ func TestBatchPrebindFailureSettlesScope(t *testing.T) {
 					return errors.New("bind rejected")
 				},
 			}}
-			execution, err := family.start(ctx, batchLeafEnv{}, jobbatch.Launch{ID: "root.1", Token: 1}, batchLeafPayload{SessionID: "owner", Tool: modelkit.AgentToolName}, func(result jobbatch.Result) {
+			execution, err := family.Start(ctx, batchLeafEnv{}, jobbatch.Launch{ID: "root.1", Token: 1}, batchLeafPayload{SessionID: "owner", Tool: modelkit.AgentToolName}, func(result jobbatch.Result) {
 				trace.addf("report: state=%s code=%s", result.State, result.Code)
 				reports <- result
 			})

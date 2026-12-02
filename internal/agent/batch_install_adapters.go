@@ -10,19 +10,22 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcli"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/interrupt"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -285,6 +288,11 @@ type BatchInstall struct {
 	RootLeases  *BatchRootLeaseStore
 	OutputCache *batchOutputCache
 	cliAccepted map[string]int64
+
+	// cli is the CLI component (runtime/batch/batchcli) installed over this
+	// install's ports; the exported CLI methods below are thin wrappers that
+	// preserve the *BatchInstall surface.
+	cli *batchcli.Service
 }
 
 // BindFinalizationResultGate installs the terminal gate that withholds batch
@@ -436,7 +444,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 	if err != nil {
 		return nil, err
 	}
-	env := batchLeafEnv{OutputCache: cache, Leaves: deps.Registries.Resolve, DiskBindings: deps.DiskBindings, Ingress: runtime.ingress}
+	env := batchLeafEnv{OutputCache: cache, Leaves: deps.Registries.Resolve, DiskBindings: deps.DiskBindings, Ingress: func() batchexec.WorkIngress { return runtime.ingress() }}
 	if deps.AgentDeps.Runs != nil {
 		deps.AgentDeps.QuestionPublisher = batchCoordinatorQuestionPublisher{store: deps.Store, wake: deps.QuestionWake}
 		// The store is the durable half of the question lifecycle: accepted
@@ -449,7 +457,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 	executor := deps.Executor
 	if executor == nil {
 		built := newBatchExecutor(env, newBatchExecutorFamilies(deps.AgentDeps))
-		built.decorateExecution = deps.DecorateExecution
+		built.DecorateExecution = deps.DecorateExecution
 		executor = built
 	}
 	// R11F P1-1: the commit hook reserves every Submit under the INVOKING
@@ -506,6 +514,12 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		install.Runner = runnerAdapter.runner
 	}
 	install.CLIPump = session.NewBatchControlPump(deps.Store, deps.Host, install.commitCLIControl)
+	install.cli = &batchcli.Service{
+		Handle:    runnerAdapter,
+		Admission: batchCLIAdmission{install: install},
+		Env:       batchCLIEnv{install: install},
+		Pump:      install.CLIPump,
+	}
 	return install, nil
 }
 
@@ -666,170 +680,160 @@ func (batchQuestionContextPort) Depth(ctx context.Context) int { return state.Qu
 
 func (batchQuestionContextPort) NoRouteError() error { return batchinst.ErrBatchQuestionNoRoute }
 
+// NOTE: the root admission helpers (batchAdmissionPolicy, batchAdmissionTool,
+// batchAdmissionProfile, ValidateSubmit, ValidateAdd, validateBatch,
+// validateBatchOwnerPayloads) were relocated verbatim to batch_exec_agent.go
+// (2026-12-01 line-count correction); they remain package-private with
+// identical bodies.
+
 // ---------------------------------------------------------------------------
-// Tick and send half of the interrupt extraction (task #114): thin delegates
-// and port adapters over *coordinator for the interrupt package's ticker,
-// tick handling and send paths (Tree/Durable/TickOps/SendOps ports). Pure code
-// move from coordinator_interrupt.go — bodies unchanged except for the
-// recorded port substitutions (see docs/plans ledger).
+// CLI surface wrappers + ports (moved from batch_cli_runtime.go). The bodies
+// live in runtime/batch/batchcli; these adapters close over the root-private
+// runtime state and the exported *BatchInstall methods delegate verbatim.
+// ---------------------------------------------------------------------------
 
-// startInterruptTicker delegates to the interrupt package's ticker loop
-// over the coordinator's Tick port.
-func (c *coordinator) startInterruptTicker(ctx context.Context, sessionID string) <-chan struct{} {
-	return interrupt.StartTicker(c, c, c, ctx, sessionID)
+// RecordOwner pairs a CLI-submitted root with its owning session in the
+// adapter's compatibility views (same lock as SubmitCLIRef historically).
+func (a *batchRunnerAdapter) RecordOwner(root jobbatch.ID, owner string, batch *jobbatch.Batch) {
+	a.mu.Lock()
+	a.started[root] = batch
+	a.owners[root] = owner
+	a.mu.Unlock()
 }
 
-func (c *coordinator) handleInterruptTick(ctx context.Context, sessionID string) (bool, error) {
-	return interrupt.HandleTick(c, c, c, ctx, sessionID)
+// OwnerFor reports the session that CLI-submitted this root, or "".
+func (a *batchRunnerAdapter) OwnerFor(root jobbatch.ID) string {
+	return a.ownerFor(root)
 }
 
-func (c *coordinator) handleInterruptTickObserved(ctx context.Context, sessionID string, observeDelivery func(string), beforeDelivery func() error) (bool, error) {
-	return interrupt.HandleTickObserved(c, c, c, ctx, sessionID, observeDelivery, beforeDelivery)
+// BatchFor returns the in-process Batch of a CLI-submitted root, or nil.
+func (a *batchRunnerAdapter) BatchFor(root jobbatch.ID) *jobbatch.Batch {
+	return a.batchFor(root)
 }
 
-// InterruptAndSend delegates to the interrupt package's send path over the
-// coordinator's Tree + Durable + SendOps ports.
-func (c *coordinator) InterruptAndSend(ctx context.Context, sessionID, prompt string, smart, fast *ModelOverride, attachments ...message.Attachment) error {
-	return interrupt.InterruptAndSend(c, c, c, ctx, sessionID, prompt, smart, fast, attachments...)
-}
+// batchCLIAdmission implements the batchcli.Admission port over the root
+// admission helpers (profile conversion, group policy, leaf payload decode).
+type batchCLIAdmission struct{ install *BatchInstall }
 
-// startDetachedRun delegates to interrupt.StartDetachedRun over the
-// coordinator's Durable + SendOps ports. Retained as a coordinator method
-// only because the existing root tests call it directly (release_gate_queue_pump_test.go,
-// p0_2_cross_process_test.go, interrupt_generation_test.go,
-// holder_abandonment_test.go, batch_question_durable_test.go,
-// agent_ownership_disk_provider_test.go); classification and behavior live
-// entirely in the interrupt package.
-func (c *coordinator) startDetachedRun(ctx context.Context, call SessionAgentCall) error {
-	return interrupt.StartDetachedRun(c, c, ctx, call)
-}
-
-// interruptTickStopsFor delegates to the interrupt package's exported
-// TickStopsFor classification (wrap/errors.Is semantics unchanged) over the
-// host's exact sentinels: ErrDiskProviderNotDurable (= diskport's sentinel)
-// and the host's ErrDiskProviderUnavailable. Retained as a package-level
-// helper because the root tests call it directly (drain_epoch_test.go).
-func interruptTickStopsFor(err error) bool {
-	return interrupt.TickStopsFor(diskSentinelHost{}, err)
-}
-
-// diskSentinelHost satisfies interrupt.Durable for interruptTickStopsFor's
-// classification-only delegate: it exposes the host's exact sentinels and
-// nothing else.
-type diskSentinelHost struct{}
-
-func (diskSentinelHost) DiskUnavailable() error { return ErrDiskProviderUnavailable }
-
-// Sessions adapts c.sessions onto interrupt.TickOps/SendOps.
-func (c *coordinator) Sessions() core.Service { return c.sessions }
-
-// Messages adapts c.messages onto interrupt.TickOps.
-func (c *coordinator) Messages() message.Service { return c.messages }
-
-// ReadyWait adapts c.readyWg.Wait onto interrupt.SendOps.
-func (c *coordinator) ReadyWait() error { return c.readyWg.Wait() }
-
-// InjectTick adapts the interruptInjectTick var onto interrupt.TickOps; read
-// once at ticker start, matching the pre-move read site.
-func (c *coordinator) InjectTick() time.Duration { return interruptInjectTick }
-
-// TickTimeout adapts interruptTickOperationTimeout onto interrupt.TickOps.
-func (c *coordinator) TickTimeout() time.Duration { return interruptTickOperationTimeout }
-
-// OwnDeferredCallScope adapts ownDeferredCallScope onto interrupt.TickOps/SendOps;
-// the *buildResourceScope close is surfaced as a plain func.
-func (c *coordinator) OwnDeferredCallScope(ctx context.Context) (context.Context, func(), bool) {
-	ownedCtx, scope := ownDeferredCallScope(ctx)
-	if scope == nil {
-		return ctx, nil, false
+func (a batchCLIAdmission) Admit(waiter batchinst.RankContext, edges []batchinst.DependencyEdge, specs []jobbatch.Spec, depthAdjust, nodeAdjust int) error {
+	if a.install == nil || a.install.Runtime == nil {
+		return errors.New("batch CLI: runtime unavailable")
 	}
-	return ownedCtx, scope.Close, true
+	cfg := a.install.Runtime.cfg
+	return validateBatch(cfg.Profile, waiter, edges, specs, cfg.MaxDepth+depthAdjust, cfg.MaxNodes+nodeAdjust, cfg.Resolver)
 }
 
-// PrepareIdleContinuation folds the tick idle branch's resolveSessionModels
-// + buildCall + PrepareContinuation + prep.applyTo (the unexported
-// resolvedOverrides/preparedContinuation types cannot cross the port); the
-// resolve-error label keeps the tick's exact historical text.
-func (c *coordinator) PrepareIdleContinuation(ctx context.Context, sessionID, prompt string) (SessionAgentCall, func(), error) {
-	resolved, resolveErr := c.resolveSessionModels(ctx, sessionID)
-	if resolveErr != nil {
-		return SessionAgentCall{}, nil, fmt.Errorf("failed to resolve session models for interrupt tick: %w", resolveErr)
+func (batchCLIAdmission) LeafTool() func(json.RawMessage) (string, error) { return batchAdmissionTool }
+
+func (batchCLIAdmission) OwnerPayloads(owner string, spec jobbatch.Spec) error {
+	return validateBatchOwnerPayloads(owner, spec)
+}
+
+func (batchCLIAdmission) RolePayloads(spec jobbatch.Spec) error {
+	return validateBatchRolePayloads(spec)
+}
+
+// batchCLIEnv implements the batchcli.Env port over the install's runtime
+// identity, output cache fallback, root lease ledger and accepted-sequence
+// store.
+type batchCLIEnv struct{ install *BatchInstall }
+
+func (e batchCLIEnv) Ready() bool { return e.install != nil && e.install.Runtime != nil }
+
+func (e batchCLIEnv) Runner() *jobbatch.Runner {
+	if e.install == nil {
+		return nil
 	}
-	call, buildErr := c.buildCall(ctx, sessionID, prompt, resolved, nil)
-	if buildErr != nil {
-		return SessionAgentCall{}, nil, buildErr
+	return e.install.Runner
+}
+
+func (e batchCLIEnv) Host() string     { return e.install.Runtime.cfg.Host }
+func (e batchCLIEnv) RunnerID() string { return e.install.Runtime.cfg.RunnerID }
+
+func (e batchCLIEnv) CachedOutput(node jobbatch.ID, cursor uint64) (jobbatch.OutputChunk, bool) {
+	cached, _, _, _, ok := e.install.OutputCache.ReadWithMetadata(node, cursor)
+	return cached, ok
+}
+
+func (e batchCLIEnv) LeaseAcquire(root jobbatch.ID, owner string) error {
+	if e.install.RootLeases == nil {
+		return nil
 	}
-	prep, prepErr := c.PrepareContinuation(ctx, sessionID, nil)
-	if prepErr != nil {
-		return SessionAgentCall{}, nil, prepErr
+	return e.install.RootLeases.Acquire(root, owner, "", "")
+}
+
+func (e batchCLIEnv) LeaseAdopt(root jobbatch.ID, done <-chan struct{}) error {
+	if e.install.RootLeases == nil {
+		return nil
 	}
-	prep.applyTo(&call)
-	// PrepareContinuation returns a nil preparation for a session without an
-	// execution fence (the ordinary idle case); applyTo is nil-safe, the field is not.
-	var release func()
-	if prep != nil {
-		release = prep.release
+	return e.install.RootLeases.Adopt(root, done, "", "", nil)
+}
+
+func (e batchCLIEnv) Accepted(requestID string) (int64, bool) {
+	seq, ok := e.install.cliAccepted[requestID]
+	return seq, ok
+}
+
+func (e batchCLIEnv) RecordAccepted(requestID string, sequence int64) {
+	e.install.cliAccepted[requestID] = sequence
+}
+
+// cliService returns the installed CLI component; a nil install yields a nil
+// component whose nil-receiver guards reproduce the historical errors.
+func (i *BatchInstall) cliService() *batchcli.Service {
+	if i == nil {
+		return nil
 	}
-	return call, release, nil
+	return i.cli
 }
 
-// RestorePendingInjectRow adapts restorePendingInjectRow onto interrupt.TickOps.
-func (c *coordinator) RestorePendingInjectRow(ctx context.Context, pi *core.PendingInject) error {
-	return c.restorePendingInjectRow(ctx, pi)
+// SubmitCLI submits an explicitly translated tree through the installed Runner.
+func (i *BatchInstall) SubmitCLI(ctx context.Context, owner string, spec jobbatch.Spec) (*jobbatch.Batch, error) {
+	return i.cliService().SubmitCLI(ctx, owner, spec)
 }
 
-// ReconcileInterruptInjectEnqueue adapts reconcileInterruptInjectEnqueue onto
-// interrupt.TickOps.
-func (c *coordinator) ReconcileInterruptInjectEnqueue(ctx context.Context, pi core.PendingInject, idempotencyKey string) error {
-	return c.reconcileInterruptInjectEnqueue(ctx, pi, idempotencyKey)
+// SubmitCLIRef is SubmitCLI with a caller-chosen submit reference.
+func (i *BatchInstall) SubmitCLIRef(ctx context.Context, owner string, spec jobbatch.Spec, ref func(root string) string) (*jobbatch.Batch, error) {
+	return i.cliService().SubmitCLIRef(ctx, owner, spec, ref)
 }
 
-// HoldDurableContinuationOwner adapts holdDurableContinuationOwner(c.diskCaps)
-// onto interrupt.Durable.
-func (c *coordinator) HoldDurableContinuationOwner(bindingID, rowKey string) (func(), bool) {
-	return holdDurableContinuationOwner(c.diskCaps, bindingID, rowKey)
+func (i *BatchInstall) OwnsCLI(root jobbatch.ID) bool {
+	return i.cliService().OwnsCLI(root)
 }
 
-// ReleaseDurableContinuationOwner adapts releaseDurableContinuationOwner
-// onto interrupt.Durable.
-func (c *coordinator) ReleaseDurableContinuationOwner(bindingID, rowKey string) {
-	releaseDurableContinuationOwner(c.diskCaps, bindingID, rowKey)
+func (i *BatchInstall) CLIOwner(root jobbatch.ID) string {
+	return i.cliService().CLIOwner(root)
 }
 
-// RecreatePendingInjectRow adapts recreatePendingInjectRow onto
-// interrupt.Durable.
-func (c *coordinator) RecreatePendingInjectRow(ctx context.Context, call SessionAgentCall) error {
-	return c.recreatePendingInjectRow(ctx, call)
+func (i *BatchInstall) commitCLIControl(ctx context.Context, request db.BatchControlRequest) (session.BatchControlAccepted, error) {
+	return i.cliService().CommitControl(ctx, request)
 }
 
-// FinalizationOnCancel adapts finalizationOnCancel onto interrupt.Durable.
-func (c *coordinator) FinalizationOnCancel(sessionID string) { c.finalizationOnCancel(sessionID) }
+func (i *BatchInstall) PumpCLIControls(ctx context.Context, owner string, root jobbatch.ID) error {
+	return i.cliService().PumpCLIControls(ctx, owner, root)
+}
 
-// DiskUnavailable adapts ErrDiskProviderUnavailable (agent-owned sentinel)
-// onto interrupt.Durable.
-func (c *coordinator) DiskUnavailable() error { return ErrDiskProviderUnavailable }
+func (i *BatchInstall) RetainCLIConstruction(root jobbatch.ID, release func()) error {
+	return i.cliService().RetainCLIConstruction(root, release)
+}
 
-// BuildInterruptCall folds InterruptAndSend's applyModelOverrides /
-// resolveSessionModels + buildCall prefix (the unexported resolvedOverrides
-// type cannot cross the port); the caller-supplied label keeps each entry
-// point's exact historical resolve-error text.
-func (c *coordinator) BuildInterruptCall(ctx context.Context, sessionID, prompt string, smart, fast *ModelOverride, attachments []message.Attachment, resolveErrLabel string) (SessionAgentCall, error) {
-	var pinned *resolvedOverrides
-	if smart != nil || fast != nil {
-		resolved, applyErr := c.applyModelOverrides(ctx, sessionID, smart, fast)
-		if applyErr != nil {
-			return SessionAgentCall{}, applyErr
-		}
-		pinned = resolved
-	} else {
-		// No explicit overrides: resolve from session DB or config defaults.
-		// This ensures that an interrupt respects the session's persisted model
-		// override (if any) rather than falling back to the shared/global model.
-		resolved, resolveErr := c.resolveSessionModels(ctx, sessionID)
-		if resolveErr != nil {
-			return SessionAgentCall{}, fmt.Errorf("%s %w", resolveErrLabel, resolveErr)
-		}
-		pinned = resolved
-	}
-	return c.buildCall(ctx, sessionID, prompt, pinned, attachments)
+// ErrBatchCLIOutputExpired reports that a released leaf's output is no
+// longer cached; its persisted outcome is still valid.
+var ErrBatchCLIOutputExpired = batchflow.ErrBatchCLIOutputExpired
+
+func (i *BatchInstall) CLIOutput(ctx context.Context, owner string, root, node jobbatch.ID) (jobbatch.OutputChunk, error) {
+	return i.cliService().CLIOutput(ctx, owner, root, node)
+}
+
+func (i *BatchInstall) ReleaseCLIAfterResult(root jobbatch.ID) error {
+	return i.cliService().ReleaseCLIAfterResult(root)
+}
+
+func (i *BatchInstall) WaitCLI(ctx context.Context, root jobbatch.ID) (jobbatch.Summary, error) {
+	return i.cliService().WaitCLI(ctx, root)
+}
+
+// AddCLI admits additions only for roots created by this exact install.
+func (i *BatchInstall) AddCLI(ctx context.Context, root, parent jobbatch.ID, items []jobbatch.Spec) error {
+	return i.cliService().AddCLI(ctx, root, parent, items)
 }
