@@ -73,6 +73,7 @@ import (
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
@@ -584,7 +585,7 @@ func newQuestionInstallWithQuestionResolver(t *testing.T, resolver state.Questio
 		batchLeafEnv{
 			Leaves:       registries.Resolve,
 			DiskBindings: bindings,
-			Ingress:      func() BatchWorkIngress { return ingress },
+			Ingress:      func() batchexec.WorkIngress { return ingress },
 		},
 		newBatchExecutorFamilies(agentDeps),
 	)

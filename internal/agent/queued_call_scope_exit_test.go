@@ -92,7 +92,7 @@ func TestQueuedCallScope_OrphanHandoffReenqueuesAndReleases(t *testing.T) {
 	// The real orphan handoff: durable re-enqueue (synchronous) + the
 	// round-2 release point. It waits internally for its enqueue
 	// goroutines, so nothing here is left unjoined.
-	require.NoError(t, a.restartOrphanedWithRetry(popped))
+	require.NoError(t, a.RestartOrphanedWithRetry(popped))
 
 	// FIRST PRODUCTION-FACING ASSERTION: exactly one DURABLE row carrying
 	// the marker LogicalCallID exists (session_run_queue.call_data, FKed on
@@ -276,7 +276,7 @@ func TestQueuedCallScope_ClearAndShutdownReleaseExactlyOnce(t *testing.T) {
 
 		// The SAME handoff App/Run's exit path uses: durable re-enqueue +
 		// the round-2 release point.
-		require.NoError(t, a.restartOrphanedWithRetry(orphaned))
+		require.NoError(t, a.RestartOrphanedWithRetry(orphaned))
 
 		// Release fired at the handoff: back to the pinned baseline —
 		// asserted BEFORE any releaseResidualConstructions call.

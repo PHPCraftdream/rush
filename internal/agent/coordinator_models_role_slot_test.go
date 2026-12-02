@@ -247,7 +247,7 @@ func TestRoleSlotOverride_CarriesExplicitEffort(t *testing.T) {
 // (runSubAgent) is rebuilt from the live worker slot, not the mock's
 // parent-turn-start build. Mirrors
 // TestRunSubAgent_CredentialWorkerFallbackUsesTenantSmart's harness.
-// The subAgentParams literal carries slotModel: true — this represents the
+// The subAgentParams literal carries SlotModel: true — this represents the
 // AGENT TOOL's dispatch path (agent_tool.go builds its child from the
 // buildAgent role-slot cascade), the only path the dispatch-time refresh
 // applies to.
@@ -286,7 +286,7 @@ func TestRunSubAgent_DispatchRefreshesWorkerSlot(t *testing.T) {
 	ctx := WithCallOptions(context.Background(), &CallOptions{ModelRole: config.SelectedModelTypeSmart})
 	resp, err := coord.runSubAgent(ctx, subAgentParams{
 		Agent: agent, SessionID: parent.ID, AgentMessageID: "msg-1", ToolCallID: "call-1",
-		Prompt: "go", SessionTitle: "Dispatch refresh", slotModel: true,
+		Prompt: "go", SessionTitle: "Dispatch refresh", SlotModel: true,
 	})
 	require.NoError(t, err)
 	require.False(t, resp.IsError)
