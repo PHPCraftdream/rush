@@ -1,0 +1,228 @@
+// Pure retry-classification helpers moved out of the agent root
+// (lane agentretry): rate-limit (429 non-quota) error detection and
+// Retry-After parsing, the coordinator wait schedule, continuation-prompt
+// production/recognition, and turn-progress detection. The schedule state
+// stays unexported; tests shrink it through the guarded
+// SetRateLimitScheduleForTest.
+package retrycls
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"charm.land/fantasy"
+	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/store/message"
+)
+
+// Exponential wait schedule: 10s x 3^n, n = prior rate-limit waits in this
+// run. Vars, not consts, so tests can shrink them (see
+// streamStallRetryBaseBackoff). Unexported: no public mutable state.
+var (
+	rateLimitBaseWait = 10 * time.Second
+	rateLimitMaxWait  = 5 * time.Minute
+)
+
+// RateLimitBaseWait reports the current first-wait schedule value.
+func RateLimitBaseWait() time.Duration { return rateLimitBaseWait }
+
+// RateLimitMaxWait reports the current per-wait cap.
+func RateLimitMaxWait() time.Duration { return rateLimitMaxWait }
+
+// SetRateLimitScheduleForTest shrinks the wait schedule (10s base, 5m cap in
+// production) for tests. It panics outside a test binary
+// (testing.Testing()), so production code can never change the schedule.
+// The returned func restores both values; call it only after the work driven
+// under the shrunken schedule has finished.
+func SetRateLimitScheduleForTest(base, maxWait time.Duration) (restore func()) {
+	if !testing.Testing() {
+		panic("retrycls.SetRateLimitScheduleForTest called outside a test binary")
+	}
+	oldBase, oldMax := rateLimitBaseWait, rateLimitMaxWait
+	rateLimitBaseWait, rateLimitMaxWait = base, maxWait
+	return func() { rateLimitBaseWait, rateLimitMaxWait = oldBase, oldMax }
+}
+
+type rateLimitWaitObservationKey struct{}
+
+func WithRateLimitWaitObservation(ctx context.Context, observe func()) context.Context {
+	return context.WithValue(ctx, rateLimitWaitObservationKey{}, rateLimitWaitObservation(observe))
+}
+
+type rateLimitWaitObservation func()
+
+// RateLimitWaitObservationFrom returns the per-wait observation callback
+// installed by WithRateLimitWaitObservation, if any.
+func RateLimitWaitObservationFrom(ctx context.Context) (func(), bool) {
+	observe, ok := ctx.Value(rateLimitWaitObservationKey{}).(rateLimitWaitObservation)
+	return observe, ok
+}
+
+// IsRateLimitError reports whether err is a 429 that is NOT a quota wall —
+// the overload class that deserves its own wait budget. fantasy.RetryError
+// unwraps to its last error, so errors.As reaches the ProviderError through
+// it.
+func IsRateLimitError(err error) bool {
+	var pe *fantasy.ProviderError
+	return errors.As(err, &pe) &&
+		pe.StatusCode == http.StatusTooManyRequests &&
+		!usagepolicy.IsQuotaLimit(pe)
+}
+
+// retryAfter reads the provider's Retry-After hint off the ProviderError's
+// captured headers: "retry-after-ms" (integer milliseconds) first, then
+// "retry-after" (float seconds, or an HTTP-date). Any positive result is
+// capped at rateLimitMaxWait.
+func retryAfter(err error) (time.Duration, bool) {
+	var pe *fantasy.ProviderError
+	if !errors.As(err, &pe) || pe.ResponseHeaders == nil {
+		return 0, false
+	}
+	// Headers arrive canonical ("Retry-After") from net/http; match any case.
+	get := func(name string) string {
+		for k, v := range pe.ResponseHeaders {
+			if strings.EqualFold(k, name) {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	// Two passes so both keys present is deterministic.
+	if ms := get("retry-after-ms"); ms != "" {
+		if n, e := strconv.ParseInt(ms, 10, 64); e == nil {
+			if n > 0 {
+				capMS := int64(rateLimitMaxWait / time.Millisecond)
+				if n > capMS {
+					return rateLimitMaxWait, true
+				}
+				return capRateLimitWait(time.Duration(n) * time.Millisecond), true
+			}
+		} else if isPositiveDecimalInteger(ms) {
+			return rateLimitMaxWait, true
+		}
+	}
+	if ra := get("retry-after"); ra != "" {
+		if f, e := strconv.ParseFloat(ra, 64); e == nil {
+			if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+				return 0, false
+			}
+			maxSeconds := float64(rateLimitMaxWait) / float64(time.Second)
+			if f >= maxSeconds || f > float64(math.MaxInt64)/float64(time.Second) {
+				return rateLimitMaxWait, true
+			}
+			return time.Duration(f * float64(time.Second)), true
+		}
+		if t, e := http.ParseTime(ra); e == nil {
+			if d := time.Until(t); d > 0 {
+				return capRateLimitWait(d), true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// RetryAfter is the exported entry point of retryAfter.
+func RetryAfter(err error) (time.Duration, bool) { return retryAfter(err) }
+
+func isPositiveDecimalInteger(s string) bool {
+	s = strings.TrimPrefix(s, "+")
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// capRateLimitWait clamps any wait to the per-wait cap.
+func capRateLimitWait(d time.Duration) time.Duration {
+	if d > rateLimitMaxWait {
+		return rateLimitMaxWait
+	}
+	return d
+}
+
+// RateLimitWaitFor picks the wait before the next attempt: the provider's
+// Retry-After hint if present, else exponential (10s x 3^priorWaits),
+// always capped.
+func RateLimitWaitFor(err error, priorWaits int) time.Duration {
+	if wait, ok := retryAfter(err); ok {
+		return wait
+	}
+	wait := rateLimitBaseWait
+	if wait >= rateLimitMaxWait || priorWaits <= 0 {
+		return capRateLimitWait(wait)
+	}
+	for i := 0; i < priorWaits && wait < rateLimitMaxWait; i++ {
+		if wait > rateLimitMaxWait/3 {
+			return rateLimitMaxWait
+		}
+		wait *= 3
+	}
+	return capRateLimitWait(wait)
+}
+
+// ContinuationPrompt builds the follow-up prompt sent when a turn already
+// produced partial content (text/reasoning/a tool call) before a transient
+// provider failure interrupted it. Unlike the blind-retry path, this never
+// resends the original prompt verbatim -- that would ask the model to
+// redo work it may have already done, or contradict a tool call it already
+// made. Instead it names the interruption explicitly and hands back
+// whatever text the model had produced, mirroring the shape of the
+// shouldSummarize continuation call in agent_turn.go (same idea -- "the
+// previous attempt was cut short, continue it" -- for a different cause).
+func ContinuationPrompt(originalPrompt string, partial message.Message) string {
+	partialText := strings.TrimSpace(partial.FullText())
+	if partialText == "" {
+		// Progress was reasoning/a tool call only, no visible text yet --
+		// nothing to quote back, so just name the interruption.
+		return fmt.Sprintf("Your previous response was interrupted by a transient provider error (e.g. a stream stall or rate limit) before any text was produced. Continue working on the original request: `%s`", originalPrompt)
+	}
+	return fmt.Sprintf(
+		"Your previous response to the request `%s` was interrupted by a transient provider error (e.g. a stream stall or rate limit) partway through. Here is what you had written so far:\n\n%s\n\nContinue exactly where you left off. Do not repeat the text above and do not restart the task from scratch.",
+		originalPrompt, partialText,
+	)
+}
+
+// Continuation prompt openings, shared between ContinuationPrompt (the
+// producer) and IsContinuationPrompt (the recognizer the run loop's
+// terminal reconciliation uses to find continuation chain boundaries in
+// the committed history).
+const (
+	ContinuationPromptPrefixPartialText = "Your previous response to the request `"
+	ContinuationPromptPrefixNoText      = "Your previous response was interrupted"
+)
+
+// IsContinuationPrompt reports whether text is a coordinator-generated
+// continuation prompt (see ContinuationPrompt) — the fresh user message
+// the transient-retry loop sends after an attempt was interrupted
+// mid-stream. The run loop's terminal reconciliation walks the committed
+// rows backward across these boundaries to reassemble a continuation
+// chain's full text; a genuine user turn must end that walk, so the
+// recognizer has to match the producer exactly. It lives next to
+// ContinuationPrompt so any wording change updates both in one commit.
+func IsContinuationPrompt(text string) bool {
+	return strings.HasPrefix(text, ContinuationPromptPrefixPartialText) ||
+		strings.HasPrefix(text, ContinuationPromptPrefixNoText)
+}
+
+// TurnMadeProgress reports whether the assistant message carries any real
+// output — text, reasoning, or a tool call (even a partial one). A turn
+// that made progress must never be re-run: it would duplicate work the
+// user already has.
+func TurnMadeProgress(msg message.Message) bool {
+	return strings.TrimSpace(msg.FullText()) != "" ||
+		strings.TrimSpace(msg.FullReasoningText()) != "" ||
+		len(msg.ToolCalls()) > 0
+}

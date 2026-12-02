@@ -4,13 +4,18 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
@@ -20,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -300,5 +306,420 @@ func (a *sessionAgent) stallAbortClosure(
 		}
 		a.handleWatchdogFire(watchdog.CauseStall, elapsed, sessionID, watchdogCauseVal, toolMaxDuration, idleTimeout, smartModel)
 		cancel()
+	}
+}
+
+// sealFinalizationCandidate stays in the root because it has no production
+// caller outside this package and its behavior is exercised by root white-box tests.
+// It presents the persisted candidate to session-level TrySeal and must only
+// run from the admission gate's publish step while the owner gate is held.
+// Without an installed scope or facts reader it refuses without touching the database.
+func sealFinalizationCandidate(ctx context.Context, execution *finalize.FinalizationExecution, messages message.Service, identity message.FinalizationIdentity, candidate gate.Candidate) (message.Message, error) {
+	if execution == nil || execution.Scope.Store == nil || execution.LogicalID == "" {
+		return message.Message{}, gate.ErrFinalizationFactsUnavailable
+	}
+	if execution.Scope.Store == nil || identity.Key != execution.Scope.Identity.LogicalCallID || execution.Scope.Identity.Generation <= 0 ||
+		identity.Generation != uint64(execution.Scope.Identity.Generation) || identity.Revision > uint64(1<<63-1) {
+		return message.Message{}, gate.ErrFinalizationScopeChanged
+	}
+	writer, ok := messages.(coresession.FinalizationSealWriter)
+	if !ok {
+		return message.Message{}, gate.ErrFinalizationFactsUnavailable
+	}
+	sealed, ok := coresession.CandidateOf(candidate.MessageID, candidate.Hash, identity)
+	if !ok {
+		return message.Message{}, gate.ErrFinalizationScopeChanged
+	}
+	outcome, err := execution.Scope.Store.TrySeal(ctx, execution.Scope.Identity, sealed, writer, execution.ScopeFacts)
+	if err != nil {
+		return message.Message{}, err
+	}
+	if outcome.Sealed || outcome.Accepted {
+		return outcome.Message, nil
+	}
+	if outcome.Reason == coresession.AgentFinalizationSealCancelled {
+		return message.Message{}, context.Canceled
+	}
+	// The owner composes or waits; never latch a failure for a deterministic
+	// "not yet".
+	return message.Message{}, gate.ErrFinalizationScopeChanged
+}
+
+// Keep the agent-side names while the remaining finalization wiring stays
+// here; these aliases bridge the established agent surface to finalize.
+type (
+	FinalizationAuthorityRegistry = finalize.FinalizationAuthorityRegistry
+)
+
+func NewFinalizationAuthorityRegistry() *FinalizationAuthorityRegistry {
+	return finalize.NewFinalizationAuthorityRegistry()
+}
+
+func finalizationExecutionFor(ctx context.Context, call SessionAgentCall) *finalize.FinalizationExecution {
+	return finalize.FinalizationExecutionFor(ctx, call)
+}
+
+func isFinalizationCandidate(m message.Message) bool {
+	return finalize.IsFinalizationCandidate(m)
+}
+
+// ErrFinalizationHooksIncomplete marks the installation of a partially filled
+// hooks set, which is refused instead of silently running with missing steps.
+var ErrFinalizationHooksIncomplete = errors.New("finalization driver hooks incomplete")
+
+// FinalizationDriverHooks is the single place W1 wires lanes L4 (BindScope,
+// RecoverScope), L5 (FinalizeTurn) and L6 (OnCancel) into the driver. The zero
+// value keeps the inert legacy behavior: no production call site invokes any
+// hook today, and the flag-off path must stay byte-identical to main. With the
+// flag on, W1 must install every hook; a partially filled set is an
+// installation error (fail-closed), not a quiet no-op.
+type FinalizationDriverHooks struct {
+	// BindScope binds the finalization scope at driver start, before the
+	// first step (L4).
+	BindScope func(context.Context, SessionAgentCall) error
+	// RecoverScope recovers the persisted candidate at start/restart
+	// (RecoverCandidate + resumeCandidateSerial, L4).
+	RecoverScope func(context.Context, *finalize.FinalizationExecution) (coresession.AgentFinalizationRecovery, error)
+	// FinalizeTurn runs the wait/compose/seal loop at the end of a turn (L5).
+	FinalizeTurn func(context.Context, *turnStream) error
+	// OnCancel is the cancellation entry from the coordinator interrupt (L6).
+	OnCancel func(sessionID string)
+}
+
+// IsZero reports whether no hook is installed.
+func (h FinalizationDriverHooks) IsZero() bool {
+	return h.BindScope == nil && h.RecoverScope == nil && h.FinalizeTurn == nil && h.OnCancel == nil
+}
+
+// Validate accepts the fully empty set (inert legacy behavior) and the fully
+// installed set, and refuses a partially filled set by naming the unset hooks.
+func (h FinalizationDriverHooks) Validate() error {
+	var unset []string
+	if h.BindScope == nil {
+		unset = append(unset, "BindScope")
+	}
+	if h.RecoverScope == nil {
+		unset = append(unset, "RecoverScope")
+	}
+	if h.FinalizeTurn == nil {
+		unset = append(unset, "FinalizeTurn")
+	}
+	if h.OnCancel == nil {
+		unset = append(unset, "OnCancel")
+	}
+	if len(unset) == 0 || len(unset) == 4 {
+		return nil
+	}
+	return fmt.Errorf("%w: unset hooks: %s", ErrFinalizationHooksIncomplete, strings.Join(unset, ", "))
+}
+
+// ErrFinalizationComposeUnavailable refuses to rebuild the answer when there
+// is nothing recomposable to rebuild; it is fail-closed, never a silent pass.
+var ErrFinalizationComposeUnavailable = errors.New("finalization compose unavailable")
+
+// FinalizationComposeInput carries what a recomposition needs: the turn, its
+// execution, the cloned provisional answer, and a fresh stamp from
+// gate.BeginCandidate.
+type FinalizationComposeInput struct {
+	Turn        *turnStream
+	Execution   *finalize.FinalizationExecution
+	Provisional message.Message
+	Stamp       gate.Stamp
+}
+
+// FinalizationComposeFunc rebuilds the provisional answer under the fresh
+// stamp and returns the persisted candidate; nil deps.Compose uses the
+// built-in defaultComposeFinalizationCandidate.
+type FinalizationComposeFunc func(context.Context, FinalizationComposeInput) (finalize.PersistedFinalizationCandidate, error)
+
+// composeFinalizationCandidate rebuilds the provisional answer under a fresh
+// stamp and writes the fresh stamp and persisted candidate back to the turn.
+// FinalizeTurn runs after the callback sequence, so these fields are only
+// touched here and by the loop itself.
+func composeFinalizationCandidate(ctx context.Context, ts *turnStream, execution *finalize.FinalizationExecution, deps FinalizationWaitDeps) error {
+	ts.mu.Lock()
+	if ts.currentAssistant == nil {
+		ts.mu.Unlock()
+		return fmt.Errorf("%w: no provisional assistant answer to recompose", ErrFinalizationComposeUnavailable)
+	}
+	snapshot := ts.currentAssistant.Clone()
+	ts.mu.Unlock()
+	stamp, err := execution.Gate.BeginCandidate(ctx, execution.Read)
+	if err != nil {
+		return fmt.Errorf("finalization fresh stamp failed: %w", err)
+	}
+	var persisted finalize.PersistedFinalizationCandidate
+	if deps.Compose != nil {
+		persisted, err = deps.Compose(ctx, FinalizationComposeInput{
+			Turn: ts, Execution: execution, Provisional: snapshot, Stamp: stamp,
+		})
+	} else {
+		persisted, err = defaultComposeFinalizationCandidate(ctx, ts, execution, snapshot, stamp)
+	}
+	if err != nil {
+		return err
+	}
+	ts.finalizationStamp = stamp
+	ts.finalizationCandidate = persisted
+	return nil
+}
+
+// defaultComposeFinalizationCandidate re-marks the cloned provisional answer
+// with the fresh stamp identity and persists it; creds, role, tools and
+// budgets are preserved by construction because it is the same turnStream.
+func defaultComposeFinalizationCandidate(ctx context.Context, ts *turnStream, execution *finalize.FinalizationExecution, snapshot message.Message, stamp gate.Stamp) (finalize.PersistedFinalizationCandidate, error) {
+	finish := snapshot.FinishPart()
+	if finish == nil || !finish.Partial || finish.FinalizationKey != execution.LogicalID {
+		return finalize.PersistedFinalizationCandidate{}, fmt.Errorf("%w: the provisional answer carries no recomposable candidate footer", ErrFinalizationComposeUnavailable)
+	}
+	identity := message.FinalizationIdentity{
+		Key: execution.LogicalID, Generation: stamp.Epoch(),
+		Revision: stamp.DurableRevision(), Serial: stamp.Serial(),
+	}
+	if err := snapshot.MarkFinalizationCandidate(identity); err != nil {
+		return finalize.PersistedFinalizationCandidate{}, err
+	}
+	return finalize.PersistFinalizationCandidate(ctx, ts.a.sessions, ts.a.messages, execution.Scope, identity, snapshot)
+}
+
+// finalizationPublishClosure builds the publication gate.TrySeal calls back:
+// it presents the turn's persisted candidate, verifies the accepted row, and
+// reports a durable scope change through the scopeChanged flag so the loop can
+// wait instead of recomposing. It runs only under the gate's mutex.
+func finalizationPublishClosure(ts *turnStream, execution *finalize.FinalizationExecution, scopeChanged *bool) func(context.Context, gate.Candidate) error {
+	return func(ctx context.Context, candidate gate.Candidate) error {
+		persisted := ts.finalizationCandidate
+		if candidate.MessageID != persisted.Candidate.MessageID || candidate.Hash != persisted.Candidate.Hash {
+			*scopeChanged = true
+			return gate.ErrFinalizationScopeChanged
+		}
+		accepted, err := finalize.PublishFinalizationCandidate(ctx, ts.a.sessions, ts.a.messages, execution.Scope, persisted.Identity, candidate)
+		if err != nil {
+			if errors.Is(err, gate.ErrFinalizationScopeChanged) {
+				*scopeChanged = true
+			}
+			return err
+		}
+		// A successful publication clears the flag: the flag survives only
+		// while the durable side keeps answering "not yet".
+		finish := accepted.FinishPart()
+		if !accepted.IsFinished() || accepted.ID != candidate.MessageID || accepted.SessionID != ts.call.SessionID ||
+			finish == nil || finish.Reason != message.FinishReasonEndTurn ||
+			finish.FinalizationKey != persisted.Identity.Key ||
+			finish.FinalizationGeneration != persisted.Identity.Generation ||
+			finish.FinalizationRevision != persisted.Identity.Revision ||
+			finish.FinalizationSerial != persisted.Identity.Serial ||
+			finish.FinalizationHash != candidate.Hash {
+			return fmt.Errorf("%w: publisher returned no matching accepted row", gate.ErrFinalizationFactsUnavailable)
+		}
+		ts.mu.Lock()
+		*ts.currentAssistant = accepted
+		ts.mu.Unlock()
+		return nil
+	}
+}
+
+// FinalizationQueueCoordinator keeps the established agent-side name for the
+// queue admission interface; the interface itself moved to finalize
+// (task 114, lane agentfinal). internal/app asserts on this alias.
+type FinalizationQueueCoordinator = finalize.QueueCoordinator
+
+// NewFinalizationBindScopeHook builds the driver-start BindScope hook (lane
+// L4). The returned hook binds the finalization scope of one logical call
+// from an already trusted capability: it resolves the call identity through
+// finalizationLogicalIdentity, refuses any conflict with that capability
+// (fail-closed), and installs the trusted authorities in the driver registry
+// through bindFinalizationDriverCall. A call without bound authorities is
+// inert and reports no error, matching the legacy flag-off behavior.
+//
+// The hook must be invoked in the frozen S1 order: after
+// restoreFinalizationCallContext validated the carried capability, and
+// before the first provider step. It never duplicates or replaces that
+// restore, and it changes identity transport only: frozen policy,
+// credentials, tools, budgets and model settings stay untouched.
+func NewFinalizationBindScopeHook(agent *sessionAgent) func(context.Context, SessionAgentCall) error {
+	return func(ctx context.Context, call SessionAgentCall) error {
+		if call.FinalizationAuthorities.Requirement() == nil {
+			return nil
+		}
+		if agent == nil {
+			return coresession.ErrAgentFinalizationDriverUnavailable
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		trusted, err := finalize.FinalizationLogicalIdentity(call.FinalizationAuthorities, call.SessionID, call.LogicalCallID)
+		if err != nil {
+			return err
+		}
+		if trusted != call.LogicalCallID {
+			return coresession.ErrAgentFinalizationChanged
+		}
+		return agent.bindFinalizationDriverCall(call)
+	}
+}
+
+// restoreFinalizationCallContext preserves trusted capabilities across mailbox
+// handoffs without deriving authority from a session ID or driver generation.
+func (a *sessionAgent) restoreFinalizationCallContext(ctx context.Context, call *SessionAgentCall) (context.Context, error) {
+	if call == nil {
+		return nil, gate.ErrFinalizationFactsUnavailable
+	}
+	guardCtx, cancel := context.WithTimeout(ctx, a.effectiveSessionPreambleMaxDuration())
+	defer cancel()
+	validated, err := call.FinalizationAuthorities.RestoreCall(guardCtx, call.SessionID, call.LogicalCallID)
+	if err != nil {
+		return nil, err
+	}
+	call.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(validated)
+	// Preserve the caller's lifetime, not the bounded validation context.
+	return call.FinalizationAuthorities.Restore(ctx)
+}
+
+// bindFinalizationIdentity changes only identity transport, not frozen policy,
+// credentials, tools, budgets, model settings or construction owners.
+func (a *sessionAgent) bindFinalizationDriverCall(call SessionAgentCall) error {
+	requirement := call.FinalizationAuthorities.Requirement()
+	if requirement == nil {
+		return nil
+	}
+	for _, identity := range requirement.Authorities {
+		if identity.SessionID != call.SessionID {
+			continue
+		}
+		if call.DriverGeneration == 0 {
+			if identity.NodeID != "" || call.FinalizationAuthorities.RequiresManagedDriver() || a.isSubAgent {
+				return coresession.ErrAgentFinalizationDriverUnavailable
+			}
+			return nil
+		}
+		if a.coord == nil {
+			return coresession.ErrAgentFinalizationDriverUnavailable
+		}
+		drivers := a.coord.SubAgentDrivers()
+		if drivers == nil {
+			return coresession.ErrAgentFinalizationDriverUnavailable
+		}
+		return drivers.BindFinalizationIdentity(a, call)
+	}
+	return nil
+}
+
+// rootFinalizationGeneration is the durable generation of a root run's
+// finalization record: one root incarnation, generation 1.
+const rootFinalizationGeneration = 1
+
+// startExecution is the Run entry (agent_run.go): the root bind, then the
+// wiring's driver start. A nil wiring (flag off) is the no-op pass-through:
+// the context, the call and a no-op cleanup come back unchanged.
+func (a *sessionAgent) startExecution(ctx context.Context, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
+	return a.finalizationWiring().bindRootFinalization(ctx, a, call)
+}
+
+// bindRootFinalization binds the owner's finalization record for a FRESH root
+// call: retire stale active incarnations of the session, bind identity
+// generation 1, carry the authority in the context and on the call, register
+// it in the process registry so runner-side batch commits can admit, then
+// run the existing driver start. A call that already carries a requirement
+// for its own session (descendants, queue-managed calls), a sub-agent call,
+// a driver-bound call, or a session without the finalization service skips
+// the bind and passes straight through. Rebinding an identity whose record
+// already left the active phases (an accepted rerun) applies no
+// finalization and reports no error: the call runs the legacy path. Every
+// other bind failure fails closed and refuses the run.
+func (w *finalizationWiring) bindRootFinalization(ctx context.Context, a *sessionAgent, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
+	if w == nil {
+		return ctx, call, func() {}, nil
+	}
+	if !rootBindEligible(a, call) {
+		return passThroughExecution(ctx, w, call)
+	}
+	svc, ok := a.sessions.(coresession.AgentFinalizationService)
+	if !ok {
+		return passThroughExecution(ctx, w, call)
+	}
+	if w.authorities == nil {
+		return nil, call, nil, errors.New("finalization wiring: authority registry unavailable")
+	}
+	if w.store == nil {
+		return nil, call, nil, errors.New("finalization wiring: store unavailable")
+	}
+	if _, err := w.store.RetireStaleActive(ctx, call.SessionID, call.LogicalCallID); err != nil {
+		return nil, call, nil, err
+	}
+	authority, err := svc.BindAgentFinalization(ctx, coresession.AgentFinalizationIdentity{
+		SessionID: call.SessionID, LogicalCallID: call.LogicalCallID, Generation: rootFinalizationGeneration,
+	})
+	if err != nil {
+		if errors.Is(err, coresession.ErrAgentFinalizationChanged) {
+			// The logical call's record already left the active phases (an
+			// accepted rerun): finalization is not applicable, the call
+			// goes legacy without an execution.
+			return ctx, call, func() {}, nil
+		}
+		return nil, call, nil, err
+	}
+	boundCtx, err := coresession.WithAgentFinalizationContext(ctx, authority)
+	if err != nil {
+		return nil, call, nil, err
+	}
+	call.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(boundCtx)
+	unregisterAuthority := w.authorities.Register(call.SessionID, authority)
+	execCtx, unregisterExecution, err := w.startExecution(boundCtx, call)
+	if err != nil {
+		unregisterAuthority()
+		return nil, call, nil, err
+	}
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			unregisterAuthority()
+			if execCtx != nil && execCtx.Err() != nil {
+				// The run unwound through cancellation while its record is
+				// still active: the incarnation is over, mark it cancelled
+				// so the terminal vocabulary and the ticket fencing agree.
+				retireCtx, retireCancel := context.WithTimeout(context.WithoutCancel(execCtx), 5*time.Second)
+				defer retireCancel()
+				if _, retireErr := w.store.RetireCancelledLogical(retireCtx, call.SessionID, call.LogicalCallID); retireErr != nil {
+					slog.Warn("Failed to retire the cancelled finalization record",
+						"session_id", call.SessionID, "err", retireErr)
+				}
+			}
+			unregisterExecution()
+		})
+	}
+	return execCtx, call, cleanup, nil
+}
+
+// rootBindEligible reports whether the call is a fresh root incarnation that
+// may bind its own finalization record.
+func rootBindEligible(a *sessionAgent, call SessionAgentCall) bool {
+	if a == nil || a.isSubAgent || call.DriverGeneration != 0 {
+		return false
+	}
+	if call.SessionID == "" || call.LogicalCallID == "" {
+		return false
+	}
+	if requirement := call.FinalizationAuthorities.Requirement(); requirement != nil {
+		for _, identity := range requirement.Authorities {
+			if identity.SessionID == call.SessionID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// newTurnCheckpointWriter builds the turn's checkpoint writer, adapting the
+// sessionAgent-owned collaborators (interval config, runWg accounting,
+// message persistence) into the turnstep component's host fields (task
+// #114; state and ticker goroutine live in turnstep.TurnCheckpointWriter).
+func newTurnCheckpointWriter(a *sessionAgent, sessionID string, genCtx context.Context, sessionLock *sync.Mutex, assistant **message.Message, stall *drainctl.StallClock) *turnCheckpointWriter {
+	return &turnCheckpointWriter{
+		SessionID: sessionID, GenCtx: genCtx, SessionLock: sessionLock,
+		Assistant: assistant, Stall: stall, Interval: a.checkpointInterval,
+		RunWgAdd:      func() { a.runWg.Add(1) },
+		RunWgDone:     a.runWg.Done,
+		UpdateMessage: a.messages.Update,
 	}
 }

@@ -21,6 +21,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 )
 
 // Pins the contract of shouldRetryStalledMessage: a watchdog-stalled turn
@@ -209,7 +212,7 @@ func TestIsQuotaLimit(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, isQuotaLimit(tc.err))
+			assert.Equal(t, tc.want, usagepolicy.IsQuotaLimit(tc.err))
 		})
 	}
 }
@@ -219,35 +222,35 @@ func TestTurnMadeProgress(t *testing.T) {
 
 	t.Run("empty message is no progress", func(t *testing.T) {
 		t.Parallel()
-		assert.False(t, turnMadeProgress(message.Message{Role: message.Assistant}))
+		assert.False(t, retrycls.TurnMadeProgress(message.Message{Role: message.Assistant}))
 	})
 	t.Run("whitespace only is no progress", func(t *testing.T) {
 		t.Parallel()
 		m := message.Message{Role: message.Assistant, Parts: []message.ContentPart{
 			message.TextContent{Text: "  \n\t "},
 		}}
-		assert.False(t, turnMadeProgress(m))
+		assert.False(t, retrycls.TurnMadeProgress(m))
 	})
 	t.Run("text is progress", func(t *testing.T) {
 		t.Parallel()
 		m := message.Message{Role: message.Assistant, Parts: []message.ContentPart{
 			message.TextContent{Text: "hello"},
 		}}
-		assert.True(t, turnMadeProgress(m))
+		assert.True(t, retrycls.TurnMadeProgress(m))
 	})
 	t.Run("reasoning is progress", func(t *testing.T) {
 		t.Parallel()
 		m := message.Message{Role: message.Assistant, Parts: []message.ContentPart{
 			message.ReasoningContent{Thinking: "thinking..."},
 		}}
-		assert.True(t, turnMadeProgress(m))
+		assert.True(t, retrycls.TurnMadeProgress(m))
 	})
 	t.Run("tool call is progress", func(t *testing.T) {
 		t.Parallel()
 		m := message.Message{Role: message.Assistant, Parts: []message.ContentPart{
 			message.ToolCall{ID: "1", Name: "bash"},
 		}}
-		assert.True(t, turnMadeProgress(m))
+		assert.True(t, retrycls.TurnMadeProgress(m))
 	})
 }
 
@@ -444,7 +447,7 @@ func TestContinuationPrompt(t *testing.T) {
 		partial := message.Message{Role: message.Assistant, Parts: []message.ContentPart{
 			message.TextContent{Text: "here is the start of my answer"},
 		}}
-		got := continuationPrompt("do the thing", partial)
+		got := retrycls.ContinuationPrompt("do the thing", partial)
 		assert.Contains(t, got, "do the thing")
 		assert.Contains(t, got, "here is the start of my answer")
 		assert.Contains(t, got, "Continue")
@@ -454,7 +457,7 @@ func TestContinuationPrompt(t *testing.T) {
 		partial := message.Message{Role: message.Assistant, Parts: []message.ContentPart{
 			message.ReasoningContent{Thinking: "thinking..."},
 		}}
-		got := continuationPrompt("do the thing", partial)
+		got := retrycls.ContinuationPrompt("do the thing", partial)
 		assert.Contains(t, got, "do the thing")
 		assert.NotContains(t, got, "thinking...")
 	})
