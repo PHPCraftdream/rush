@@ -301,17 +301,17 @@ func (g drainAccountGovernor) AccountFacts() drainctl.AttemptPort {
 	return drainctlAttemptPort{facts: g.host.batchCutoverFacts()}
 }
 
-func (g drainAccountGovernor) Now() time.Time { return g.host.arbiter().now() }
+func (g drainAccountGovernor) Now() time.Time { return g.host.arbiter().Now() }
 
 func (g drainAccountGovernor) Pace(sid string, hintAt uint64, wait time.Duration, hintOpens bool, kind drainctl.Pace) (becameDormant bool) {
-	return g.host.arbiter().pace(sid, hintAt, wait, hintOpens, kind)
+	return g.host.arbiter().Pace(sid, hintAt, wait, hintOpens, kind)
 }
 
 func (g drainAccountGovernor) ChainLink(sid string, snap session.BatchDebtSnapshot) {
-	g.host.arbiter().chainLink(sid, g.att, snap)
+	g.host.arbiter().ChainLink(sid, g.att.ChainProgress, g.att.ChainIdleClaims, g.att.ChainBatchRoots, g.att.BatchDebtCallIDs, g.att.BatchSnapshot)
 }
 
-func (g drainAccountGovernor) ResetGate(sid string)       { g.host.arbiter().resetGate(sid) }
+func (g drainAccountGovernor) ResetGate(sid string)       { g.host.arbiter().ResetGate(sid) }
 func (g drainAccountGovernor) AddToRecheckSet(sid string) { g.host.addToRecheckSet(sid) }
 
 func (g drainAccountGovernor) IsExternalDriver(sid string) bool {
@@ -391,7 +391,7 @@ func (w *drainComponent) noteTurnFailed(sessionID string) {
 	if w.host.coordinatorIsNil() || sessionID == "" {
 		return
 	}
-	w.host.arbiter().pace(sessionID, 0, drainRetryAfterFailure(), false, batchlife.PaceUncounted)
+	w.host.arbiter().Pace(sessionID, 0, drainRetryAfterFailure(), false, batchlife.PaceUncounted)
 }
 
 // noteRefusal reports a pre-loop refusal of any call kind to the gate: the

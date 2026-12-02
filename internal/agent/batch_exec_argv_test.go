@@ -99,7 +99,7 @@ func batchArgvPayload(t *testing.T, mode string) batchLeafPayload {
 func batchArgvEnv(tool fantasy.AgentTool) batchLeafEnv {
 	return batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) {
 		return toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{tool}).Leaves, nil
-	}}
+	}, Ports: leafHostPorts()}
 }
 
 func batchArgvContext(t *testing.T) context.Context {
@@ -112,7 +112,7 @@ func batchArgvStart(t *testing.T, ctx context.Context, tool fantasy.AgentTool, p
 	reports := make(chan jobbatch.Result, 2)
 	reported := make(chan struct{})
 	var once sync.Once
-	ex, err := (batchArgvFamily{}).start(ctx, batchArgvEnv(tool), jobbatch.Launch{}, p, func(r jobbatch.Result) {
+	ex, err := (batchArgvFamily{}).Start(ctx, batchArgvEnv(tool), jobbatch.Launch{}, p, func(r jobbatch.Result) {
 		reports <- r
 		once.Do(func() { close(reported) })
 	})
@@ -212,17 +212,17 @@ func TestBatchArgvCancelledStartAndValidation(t *testing.T) {
 	}}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	ex, err := (batchArgvFamily{}).start(ctx, env, jobbatch.Launch{}, batchArgvPayload(t, "output"), func(jobbatch.Result) { t.Error("report on rejected Start") })
+	ex, err := (batchArgvFamily{}).Start(ctx, env, jobbatch.Launch{}, batchArgvPayload(t, "output"), func(jobbatch.Result) { t.Error("report on rejected Start") })
 	require.Nil(t, ex)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, resolutions.Load())
 	p := batchArgvPayload(t, "output")
 	p.Tool = "bash"
-	_, err = (batchArgvFamily{}).start(t.Context(), env, jobbatch.Launch{}, p, nil)
+	_, err = (batchArgvFamily{}).Start(t.Context(), env, jobbatch.Launch{}, p, nil)
 	require.Error(t, err)
 	require.Zero(t, resolutions.Load())
 	p.Tool = tools.RunCommandToolName
-	_, err = (batchArgvFamily{}).start(t.Context(), env, jobbatch.Launch{}, p, nil)
+	_, err = (batchArgvFamily{}).Start(t.Context(), env, jobbatch.Launch{}, p, nil)
 	require.Error(t, err)
 	wrong := fantasy.NewAgentTool("wrong", "", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		t.Error("wrong leaf ran")
@@ -233,7 +233,7 @@ func TestBatchArgvCancelledStartAndValidation(t *testing.T) {
 		// different tool: the mismatch must fail closed (identity preserved).
 		return newTestPolicyLeafRegistry(map[string]testPolicyLeaf{tools.RunCommandToolName: {Tool: wrong}}), nil
 	}
-	_, err = (batchArgvFamily{}).start(t.Context(), env, jobbatch.Launch{}, p, nil)
+	_, err = (batchArgvFamily{}).Start(t.Context(), env, jobbatch.Launch{}, p, nil)
 	require.Error(t, err)
 }
 
@@ -350,7 +350,7 @@ type batchArgvExecution struct {
 }
 
 func (e *batchArgvExecution) run(ctx context.Context, tool fantasy.AgentTool, call fantasy.ToolCall, report func(jobbatch.Result)) {
-	e.ArgvExecution = newRetainedArgv(e.cancel, e.cache, e.nodeID, e.rootID)
+	e.ArgvExecution = batchexec.NewRetainedArgv(e.cancel, e.cache, e.nodeID, e.rootID)
 	if e.process != nil {
 		e.Publish(e.process)
 	}

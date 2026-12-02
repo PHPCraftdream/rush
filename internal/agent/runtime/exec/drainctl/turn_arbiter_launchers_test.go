@@ -6,7 +6,7 @@
 // The mutant flag mirrors the review's revert-check: dropping the paced
 // branch's recheck scheduling (today: wakeSession's addToRecheckSet) must
 // turn invariant 1 red.
-package agent
+package drainctl
 
 import (
 	"fmt"
@@ -69,7 +69,7 @@ func (m *arbModel) wake(id string, site LaunchSite) {
 	f.Session.Held = s.held
 	f.Session.Suspended = s.suspended
 	f.Session.ChainLinks = s.chain
-	f.Session.ChainOwnsAllDebt = s.chain >= turnReactionChainLimit
+	f.Session.ChainOwnsAllDebt = s.chain >= ReactionChainLimit
 	v := decide(f)
 	switch v.Kind {
 	case VRun:
@@ -97,7 +97,7 @@ func (m *arbModel) check(id string) {
 	if !s.debt {
 		return
 	}
-	f := TurnFacts{Now: m.now, Site: siteTick, Debt: DebtFacts{PendingIncl: true}, Gate: s.gate}
+	f := TurnFacts{Now: m.now, Site: SiteTick, Debt: DebtFacts{PendingIncl: true}, Gate: s.gate}
 	f.Session.Held = s.held
 	f.Session.Suspended = s.suspended
 	v := decide(f)
@@ -110,7 +110,7 @@ func (m *arbModel) check(id string) {
 	// always have one by construction.
 	external := s.suspended || v.Reason == "repeated unreacted attempts" ||
 		v.Reason == "another process drives the session" ||
-		v.Reason == "released delegation child" || v.Reason == reactionChainReason ||
+		v.Reason == "released delegation child" || v.Reason == ReactionChainReason ||
 		v.Reason == "background-shell auto-resume cap reached" ||
 		v.Reason == "background-shell completion with auto-resume off"
 	hasLauncher := s.inFlight > 0 || s.recheck || external
@@ -134,12 +134,12 @@ func (m *arbModel) drainEnd(id string, reacted bool) {
 	// the accounting never forgets the session (paceUnreacted's recheck).
 	s.gate = GateFacts{
 		Paced:      true,
-		RetryAt:    m.now.Add(turnRetryAfterFailure()),
+		RetryAt:    m.now.Add(RetryAfter()),
 		PaidStreak: s.gate.PaidStreak + 1,
 		FreeStreak: 0,
 		HintSeen:   s.gate.HintNow,
 	}
-	if s.gate.PaidStreak >= turnDormantStreak {
+	if s.gate.PaidStreak >= DormantStreak {
 		s.paid = true
 	}
 	if !m.mutant {
@@ -153,11 +153,11 @@ func (m *arbModel) tickPass() {
 	// The 60s pass advances the clock partway (a RetryAt inside the interval
 	// stays shut -- the paced branch's recheck is what keeps the session
 	// scheduled for the NEXT pass).
-	m.now = m.now.Add(turnRetryAfterFailure() / 2)
+	m.now = m.now.Add(RetryAfter() / 2)
 	for id, s := range m.sessions {
 		if s.debt && s.recheck {
 			s.recheck = false
-			m.wake(id, siteTick)
+			m.wake(id, SiteTick)
 		}
 	}
 }
@@ -169,7 +169,7 @@ func TestArbiterLauncherProperty_NoDanglingDebt(t *testing.T) {
 	s := m.sess(id)
 	s.debt = true
 	// The fact launches a drain; the drain stalls unreacted; the gate paces.
-	m.wake(id, siteFact)
+	m.wake(id, SiteFact)
 	require.Equal(t, 1, m.runs, "the fact's verdict runs")
 	m.check(id)
 	m.drainEnd(id, false)
@@ -197,11 +197,11 @@ func TestArbiterLauncherProperty_MutantNoPacedRecheck(t *testing.T) {
 	const id = "mutant-1"
 	s := m.sess(id)
 	s.debt = true
-	m.wake(id, siteFact)
+	m.wake(id, SiteFact)
 	m.drainEnd(id, false)
 	m.tickPass() // the tick finds the gate still shut; the mutant drops the reschedule
 	require.False(t, s.recheck, "the mutant dropped the scheduling")
-	m.now = m.now.Add(turnRetryAfterFailure()) // the pause elapses; no tick fires
+	m.now = m.now.Add(RetryAfter()) // the pause elapses; no tick fires
 	m.check(id)
 	require.NotEmpty(t, m.violation, "the mutant must dangle the debt (invariant 1 red)")
 	require.Contains(t, m.violation, "invariant 1")

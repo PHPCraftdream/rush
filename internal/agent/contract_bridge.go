@@ -32,7 +32,7 @@ func (c *coordinator) armAwait(ctx context.Context, sid string, all bool, create
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	era, old := c.arb.beginAwait(sid, all)
+	era, old := c.arb.BeginAwait(sid, all)
 	if era == nil {
 		return "", errAwaitSuperseded
 	}
@@ -42,17 +42,17 @@ func (c *coordinator) armAwait(ctx context.Context, sid string, all bool, create
 		var err error
 		id, err = create()
 		if err != nil {
-			c.arb.abortAwait(sid, era)
+			c.arb.AbortAwait(sid, era)
 			c.cancelAwaitTimer(sid, id)
 			return "", err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		c.arb.abortAwait(sid, era)
+		c.arb.AbortAwait(sid, era)
 		c.cancelAwaitTimer(sid, id)
 		return "", err
 	}
-	if !c.arb.installAwait(sid, era, id) {
+	if !c.arb.InstallAwait(sid, era, id) {
 		c.cancelAwaitTimer(sid, id)
 		return "", errAwaitSuperseded
 	}

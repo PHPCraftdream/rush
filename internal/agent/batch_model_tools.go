@@ -13,11 +13,18 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
+	sessionowner "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionowner"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/google/uuid"
 )
 
 type (
@@ -268,3 +275,315 @@ func NewBatchProfileFromMap(groups map[string]int, global int) (*BatchProfile, e
 }
 
 func NewBatchProfileDefault() (*BatchProfile, error) { return batchinst.NewBatchProfileDefault() }
+
+// buildCall assembles the SessionAgentCall for the current agent + model
+// state. Extracted so InterruptAndSend can queue a call shaped exactly like
+// runInternal would.
+//
+// pinned is ALWAYS non-nil: every caller resolves from the session DB or
+// config defaults before calling buildCall. This ensures session-scoped model
+// overrides are respected even on cross-process paths (e.g., interrupt requeue).
+func (c *coordinator) buildCall(ctx context.Context, sessionID, prompt string, pinned *resolvedOverrides, attachments []message.Attachment) (SessionAgentCall, error) {
+	if pinned == nil {
+		return SessionAgentCall{}, errors.New("buildCall: pinned is required; caller must resolve session models first")
+	}
+
+	model := pinned.smart
+
+	maxTokens := model.CatwalkCfg.DefaultMaxTokens
+	if model.ModelCfg.MaxTokens != 0 {
+		maxTokens = model.ModelCfg.MaxTokens
+	}
+
+	if !model.CatwalkCfg.SupportsImages && attachments != nil {
+		filteredAttachments := make([]message.Attachment, 0, len(attachments))
+		for _, att := range attachments {
+			if att.IsText() {
+				filteredAttachments = append(filteredAttachments, att)
+			}
+		}
+		attachments = filteredAttachments
+	}
+
+	// pinned.providerCfg was resolved from the SAME snapshot pinned.smart
+	// came from (task #341/P1-1) -- a live c.cfg.Config() read here would
+	// reintroduce the torn-read this whole `pinned` threading exists to
+	// close, since buildCall may run well after resolveSessionModels did
+	// (e.g. for a queued replacement call, per the comment below).
+	providerCfg := pinned.providerCfg
+	if providerCfg.ID == "" {
+		return SessionAgentCall{}, errModelProviderNotConfigured
+	}
+	// A per-call --allow-peak-hours waives the window here too.
+	if opts := callOptionsFrom(ctx); opts == nil || !opts.AllowPeakHours {
+		if err := checkPeakHours(providerCfg); err != nil {
+			return SessionAgentCall{}, err
+		}
+	}
+
+	mergedOptions, temp, topP, topK, freqPenalty, presPenalty := mergeCallOptions(sessionID, model, providerCfg)
+	sessionSystemPrompt := c.sessionPromptForCall(ctx, sessionID, pinned)
+
+	pinnedSmart := model
+	// R1-1: carry whatever per-call options the arming context holds so a
+	// queued replacement (InterruptAndSend) keeps its own policy when it
+	// eventually starts, however long the queue delay is.
+	callOpts := callOptionsFrom(ctx)
+	if callOpts != nil {
+		EnsureCallBuildScope(callOpts)
+	}
+	autoResumed, backgroundJobNotice := sessionprompt.NoticeFlagsFrom(ctx)
+
+	call := SessionAgentCall{
+		SessionID:            sessionID,
+		Prompt:               prompt,
+		Attachments:          attachments,
+		MaxOutputTokens:      maxTokens,
+		ProviderOptions:      mergedOptions,
+		Temperature:          temp,
+		TopP:                 topP,
+		TopK:                 topK,
+		FrequencyPenalty:     freqPenalty,
+		PresencePenalty:      presPenalty,
+		SystemPromptOverride: sessionSystemPrompt,
+		// Preserve the accepted call's policy when this run is queued as a
+		// mailbox follow-up and later executed under the owner's context.
+		CallOptions:  callOpts,
+		RoleContract: modelkit.CloneRoleContractFromCallOptions(callOpts),
+		// R3-4: this call's restricted-run policy, armed at turn start; the
+		// uncompiled spec travels too so the durable queue can persist it.
+		RunAllowlist:        runAllowlistFrom(ctx),
+		RunAllowlistSpec:    runAllowlistSpecFrom(ctx),
+		FolderScopeSpec:     folderScopeSpecFrom(ctx),
+		SmartModel:          &pinnedSmart,
+		LogicalCallID:       uuid.New().String(), // P2-1: generate stable ID once
+		AutoResumed:         autoResumed,
+		BackgroundJobNotice: backgroundJobNotice,
+		IsDrain:             sessionprompt.IsDrainCallFrom(ctx),
+	}
+	// Stamp the entry-channel origin at BUILD time, not message-creation
+	// time: the call may be queued as an InterruptAndSend replacement and
+	// drained much later under a DIFFERENT turn's context, so the sender's
+	// origin must travel on the call struct itself.
+	call.Origin = sessionprompt.CallOriginFrom(ctx)
+	// R12-H2b §2.2: a run armed with an execution requirement envelope
+	// stamps it onto the built call so durable producers can persist and
+	// carry it (diskRequirementForCall reads this field first).
+	if callOpts != nil && callOpts.Requirement != nil {
+		call.DiskRequirement = callOpts.Requirement
+	}
+	// Pinning matters more here than in runInternal: this call is QUEUED as a
+	// replacement and may not start for a while, so the gap between "options
+	// computed" and "turn starts" is unbounded rather than a few lines.
+	pinned.pin(&call)
+	// A batch delegation child's freshly built call (interrupt replacement,
+	// interrupt tick, InterruptAndSend) must carry the delegation's frozen
+	// question capability and its shaped child toolset — buildCall resolves
+	// from the caller's context and cannot know them.
+	if err := c.inheritBatchQuestionState(ctx, sessionID, &call); err != nil {
+		return SessionAgentCall{}, err
+	}
+	return call, nil
+}
+
+// Session ownership delegates and reserved-ownership context plumbing
+// moved from agent_ownership.go into this existing root file (task #114).
+// promptHash delegates to sessionowner.PromptHash (task #114 pure move:
+// the safe-log prompt hashing helper lives with the durable-enqueue
+// producer; the agent root's orphan-outbox regression test reaches it by
+// the original unexported name).
+func promptHash(prompt string) string {
+	return sessionowner.PromptHash(prompt)
+}
+
+// getMailbox returns the per-session mailbox for sessionID, creating it
+// lazily on first touch. Delegate to sessionowner.Component.GetMailbox
+// (moved by task #114; see the component's doc there for the full
+// lifetime contract).
+func (a *sessionAgent) getMailbox(sessionID string) *mailboxpkg.Mailbox {
+	return a.sessionOwnershipComponent().GetMailbox(sessionID)
+}
+
+// tryReserveSession is now a thin wrapper around mailbox.Submit (design §3,
+// stage 2 step 1 of the migration — see
+// docs/plans/2026-08-04-session-owner-mailbox-design.md §7).
+// Delegate to sessionowner.Component.TryReserveSession (moved by task
+// #114; the full epoch-handling contract doc lives on the component).
+func (a *sessionAgent) tryReserveSession(call SessionAgentCall, reserveCancel context.CancelFunc) (becomeOwner bool, epoch uint64) {
+	return a.sessionOwnershipComponent().TryReserveSession(call, reserveCancel)
+}
+
+// ReserveExclusive atomically claims exclusive ownership of sessionID's
+// mailbox WITHOUT starting a turn (task #614; delegate to
+// sessionowner.Component.ReserveExclusive, moved by task #114 — the full
+// hold/cancel/epoch contract doc lives on the component).
+func (a *sessionAgent) ReserveExclusive(ctx context.Context, sessionID string) (holdCtx context.Context, epoch uint64, cancel context.CancelFunc, ok bool) {
+	return a.sessionOwnershipComponent().ReserveExclusive(ctx, sessionID)
+}
+
+// ReleaseExclusive drops a reservation taken by ReserveExclusive WITHOUT
+// running a turn — used on every "cannot proceed" bail-out path so the
+// session does not stay stuck reporting busy. Delegate to
+// sessionowner.Component.ReleaseExclusive (moved by task #114).
+func (a *sessionAgent) ReleaseExclusive(sessionID string, epoch uint64, cancel context.CancelFunc) {
+	a.sessionOwnershipComponent().ReleaseExclusive(sessionID, epoch, cancel)
+}
+
+// releaseSessionReservation clears the busy slot claimed by
+// tryReserveSession, atomically checking for and returning any call queued
+// in the meantime via mailbox.DrainOrRelease (design §3). Delegate to
+// sessionowner.Component.ReleaseSessionReservation (moved by task #114;
+// the P0-3 lost-wakeup rationale lives on the component).
+func (a *sessionAgent) releaseSessionReservation(sessionID string, epoch uint64) (SessionAgentCall, bool) {
+	return a.sessionOwnershipComponent().ReleaseSessionReservation(sessionID, epoch)
+}
+
+// drainOrReleaseMerged is runTurn's end-of-turn drain, folding in the OS-level
+// session lock release (round 11 review, HIGH-1). Delegate to
+// sessionowner.Component.DrainOrReleaseMerged (moved by task #114; the
+// four-outcome lk/orphaned contract doc lives on the component).
+func (a *sessionAgent) drainOrReleaseMerged(sessionID string, epoch uint64, lk *sessionlock.SessionLock, runCancel context.CancelFunc) (SessionAgentCall, bool) {
+	return a.sessionOwnershipComponent().DrainOrReleaseMerged(sessionID, epoch, lk, runCancel)
+}
+
+// abandonOwnershipWithHandoff releases mailbox ownership and starts detached
+// runs for any work left in the mailbox. This is the correct finalizer for
+// error paths that exit ownership without a live turn loop, ensuring that
+// queued calls are not stranded without a runner. Delegate to
+// sessionowner.Component.AbandonOwnershipWithHandoff (moved by task #114;
+// the P2-1/P2-5 rationale lives on the component).
+func (a *sessionAgent) abandonOwnershipWithHandoff(sessionID string, epoch uint64) {
+	a.sessionOwnershipComponent().AbandonOwnershipWithHandoff(sessionID, epoch)
+}
+
+// restartOrphaned starts one detached goroutine per entry in calls — the
+// sessionAgent-level equivalent of coordinator.startDetachedRun (P0-B).
+// Delegate to sessionowner.Component.RestartOrphaned (moved by task #114;
+// kept as a separate alias name for existing call sites and tests).
+func (a *sessionAgent) restartOrphaned(calls []SessionAgentCall) error {
+	return a.sessionOwnershipComponent().RestartOrphaned(calls)
+}
+
+// RestartOrphanedWithRetry durably enqueues calls for recovery by the run
+// queue pump (task #340, ROUND 3 migration). Delegate to
+// sessionowner.Component.RestartOrphanedWithRetry (moved by task #114;
+// the P0-2 sync-enqueue and P0-3 outbox rationale lives on the
+// component). Renamed from the unexported restartOrphanedWithRetry: the
+// sessionowner.Host port requires the exported name so the root's
+// *sessionAgent can implement the port.
+func (a *sessionAgent) RestartOrphanedWithRetry(calls []SessionAgentCall) error {
+	return a.sessionOwnershipComponent().RestartOrphanedWithRetry(calls)
+}
+
+// HoldDurableContinuationOwner pins a row-keyed Continuation owner through
+// the agent's bound capability manager so a queued provider-backed call's
+// disk binding cannot be pruned before the pump rebuilds. New thin
+// delegate for the sessionowner.Host port (task #114): the component
+// cannot reach holdDurableContinuationOwner/DiskProviderRegistry directly
+// (root-unexported, import cycle), so the port carries bindingID/rowKey
+// instead of a registry reference.
+func (a *sessionAgent) HoldDurableContinuationOwner(bindingID, rowKey string) (func(), bool) {
+	return holdDurableContinuationOwner(a.diskCapsRef(), bindingID, rowKey)
+}
+
+// DiskProviderUnavailable returns the agent package's disk-provider
+// availability sentinel to the child-owned sessionowner port.
+func (a *sessionAgent) DiskProviderUnavailable() error { return ErrDiskProviderUnavailable }
+
+// SummarizeQueuedError returns the agent package's queued-summarize sentinel to
+// the child-owned sessionowner port.
+func (a *sessionAgent) SummarizeQueuedError() error { return ErrSummarizeQueued }
+
+// The activity-notify and watchdog-bump context plumbing now lives in
+// internal/agent/runtime/policy/provauth/notify.go (target_owner=provauth).
+// These thin delegates preserve the previous package-agent call sites.
+
+// activityNotifyContextKey and watchdogBumpContextKey are unexported in
+// provauth; package agent reaches the plumbing only through the delegates
+// below.
+
+// withActivityNotify delegates to provauth.WithActivityNotify.
+func withActivityNotify(ctx context.Context, lk *sessionlock.SessionLock) context.Context {
+	return provauth.WithActivityNotify(ctx, lk)
+}
+
+// notifyActivity delegates to provauth.NotifyActivity.
+func notifyActivity(ctx context.Context) { provauth.NotifyActivity(ctx) }
+
+// withWatchdogBump delegates to provauth.WithWatchdogBump.
+func withWatchdogBump(ctx context.Context, bump func()) context.Context {
+	return provauth.WithWatchdogBump(ctx, bump)
+}
+
+// notifyWatchdog delegates to provauth.NotifyWatchdog.
+func notifyWatchdog(ctx context.Context) { provauth.NotifyWatchdog(ctx) }
+
+// reservedOwnershipContextKey is the context key under which ExecuteRun
+// (internal/app) publishes an already-held mailbox ownership era for
+// sessionAgent.Run to CONTINUE instead of re-claiming.
+type reservedOwnershipContextKey struct{}
+
+// reservedOwnership is the owner token ExecuteRun obtains by winning the
+// atomic mailbox reservation (ReserveExclusive -> mailbox.beginCompact)
+// BEFORE any per-run side effects (round-2 SDK review R2-1/R2-3), then
+// publishes on the run's context. sessionAgent.Run consumes it to continue
+// that era — the same RunWithReservedOwnership-shaped handoff — instead of
+// racing a fresh mailbox.Submit() that would either double-reserve or lose
+// to the era this very caller already holds.
+//
+// The token is deliberately ONE-SHOT (claimed): the coordinator's
+// 401/transient retry loop calls currentAgent.Run once per attempt, and
+// every attempt after the first must do a normal fresh reservation,
+// because the previous attempt's runOwned defer has already released the
+// era. A stale claim attempt would otherwise present a dead epoch to
+// rebindDispatcher.
+type reservedOwnership struct {
+	sessionID string
+	epoch     uint64
+	// cancel releases the placeholder context ReserveExclusive created.
+	// Run invokes it only AFTER rebindDispatcher has repointed the
+	// mailbox's dispatcherCancel at the turn loop's own runCancel, exactly
+	// like RunWithReservedOwnership does.
+	cancel context.CancelFunc
+	// onHandoff, when non-nil, is invoked immediately before ownership's
+	// release responsibility transfers into runOwned's defer. ExecuteRun
+	// uses it to disarm its own bail-out ReleaseExclusive defer (ExecuteRun
+	// can return on cancellation while the turn goroutine is still running,
+	// so a blind release defer would end a live era under a running turn).
+	onHandoff func()
+
+	claimed atomic.Bool
+}
+
+// claim consumes the token exactly once. Returns false for every caller
+// after the first.
+func (r *reservedOwnership) claim() bool {
+	return r.claimed.CompareAndSwap(false, true)
+}
+
+// WithReservedOwnership returns a child of ctx carrying the ownership era
+// (epoch) the caller already holds for sessionID. See reservedOwnership.
+func WithReservedOwnership(ctx context.Context, sessionID string, epoch uint64, cancel context.CancelFunc, onHandoff func()) context.Context {
+	return context.WithValue(ctx, reservedOwnershipContextKey{}, &reservedOwnership{
+		sessionID: sessionID,
+		epoch:     epoch,
+		cancel:    cancel,
+		onHandoff: onHandoff,
+	})
+}
+
+// reservedOwnershipFrom returns the token published on ctx, or nil.
+func reservedOwnershipFrom(ctx context.Context) *reservedOwnership {
+	token, _ := ctx.Value(reservedOwnershipContextKey{}).(*reservedOwnership)
+	return token
+}
+
+// ClearReservedOwnership returns a child of ctx on which reservedOwnershipFrom
+// finds no token (a typed nil under the same key): a later Run on that context
+// takes the normal mailbox.Submit path even though an ancestor context carried
+// an era. Used by ExecuteRun's reviewer pass — a second turn on the same
+// session in the same process must queue like any fresh call, never continue
+// (or stale-claim) the primary turn's one-shot era token.
+func ClearReservedOwnership(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reservedOwnershipContextKey{}, (*reservedOwnership)(nil))
+}
