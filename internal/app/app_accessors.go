@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -171,7 +172,10 @@ func (app *App) RunNonInteractiveWithResult(ctx context.Context, output io.Write
 // workspace root: a git checkout has a non-empty root and is still a home
 // process today. A nil App (test literals) reads as home, the pre-WS-1 world.
 func (app *App) ProcessHome() bool {
-	return processHome(app)
+	if app == nil {
+		return true
+	}
+	return app.home
 }
 
 // Permanent batch-CLI accessors: thin same-signature wrappers over the Sh5
@@ -481,44 +485,18 @@ func (app *App) stopConfigDiskSync() {
 	app.modelsSyncWG.Wait()
 }
 
-// The session activity reader (plan R-ACT): collects the ActivityFacts the
-// pure classifier (internal/session's ClassifySessionActivity) reduces to a
-// verdict, for one session and -- for list views -- for many in one batched
-// pass: one query per fact kind (driver markers, reaction debt, live work,
-// wake schedules, ended reasons), never N, every predicate living in ONE
-// sqlc query (architect decision 13: no second SQL formulation). This is
-// the single place readers (internal/cmd, internal/server) will go through
-// in step 2 (internal/cmd now does); the per-command layers it replaced are
-// deleted.
-//
-// The single-session reader is the batch reader with one id, so the two can
-// never disagree. A failed read of a LIVE-WORK fact is recorded in
-// Facts.Unreadable and keeps the session open (the fail-open convention);
-// a failed read of an END fact is recorded in Facts.EndUnreadable and never
-// confers liveness (decision 7).
-//
-// Step 3 note (decision 12): the web flags are derived from the FACTS, not
-// from the verdict -- Facts.Driver != nil || Facts.OwnRunningJobs > 0 -->
-// HasLiveOwnWork, Facts.LiveDelegations > 0 --> HasLiveDescendantWork (the
-// server annotator, internal/server's annotateSessionActivity). SessionActivity
-// carries the Facts for exactly that; do not switch the flags over to Kind.
+// The session-activity types below are child-owned by
+// internal/app/apprun (env.go); the aliases preserve the root package's
+// public identity.
 
 // SessionActivity pairs one session's facts with their verdict.
-type SessionActivity struct {
-	Facts   sessionfacts.ActivityFacts
-	Verdict sessionfacts.ActivityVerdict
-}
+type SessionActivity = apprun.SessionActivity
 
 // SessionActivityBatchResult is the batch reader's answer: the per-id
 // verdicts plus the lock-file-stem reverse map (decision 11): several real
 // ids sanitise into one lock-file name (R7C-2/R8C-8), and locks/reap/prune
 // need stem -> real ids to never rebuild their own mapping.
-type SessionActivityBatchResult struct {
-	ByID map[string]SessionActivity
-	// LockStems maps sessionfacts.SessionLockStem(id) to the requested ids that
-	// sanitise to it.
-	LockStems map[string][]string
-}
+type SessionActivityBatchResult = apprun.SessionActivityBatchResult
 
 // SessionActivity classifies one session.
 func (app *App) SessionActivity(ctx context.Context, sessionID string) (SessionActivity, error) {

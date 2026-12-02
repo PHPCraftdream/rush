@@ -119,7 +119,7 @@ func TestForkedWorkerReviewerPinsSurviveDiskReload(t *testing.T) {
 	driver.model = Model{ModelCfg: config.SelectedModel{Provider: provider, Model: "smart"}}
 	resp, err := coord.runSubAgent(workerCtx, subAgentParams{
 		Agent: driver, SessionID: fork.ID, AgentMessageID: "fork-dispatch", ToolCallID: "fork-worker",
-		Prompt: "worker", SessionTitle: "fork worker", slotModel: true,
+		Prompt: "worker", SessionTitle: "fork worker", SlotModel: true,
 	})
 	require.NoError(t, err)
 	require.False(t, resp.IsError)

@@ -3,6 +3,7 @@ package machinelock
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -315,6 +316,11 @@ func TestProgressingTreeNotStuck(t *testing.T) {
 		case <-time.After(250 * time.Millisecond):
 			var holder Record
 			err := readJSON(filepath.Join(lockDir(name), "holder.json"), &holder)
+			if errors.Is(err, os.ErrNotExist) {
+				// Not a sample: the record is absent before the lock is taken and again from the
+				// release at the end of the run until runDone is signalled.
+				continue
+			}
 			require.NoError(t, err)
 			holderPID = holder.PID
 			require.False(t, holder.Stuck, "activity should prevent stuck diagnosis")
