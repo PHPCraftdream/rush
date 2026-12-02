@@ -24,6 +24,7 @@ import (
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -432,7 +433,7 @@ type sessionAgent struct {
 	// sessionID entries are inert (already-fired cancelFuncs) and are no
 	// longer consulted for busy state (IsSessionBusy reads the mailbox).
 	activeRequests *csync.Map[string, context.CancelFunc]
-	turnBudget
+	turnBudget     turnstep.TurnBudget
 	// mailboxes holds the per-session owner/mailbox state machine described
 	// in docs/plans/2026-08-04-session-owner-mailbox-design.md. Stages
 	// 2.1-2.4 migrated tryReserveSession/releaseSessionReservation,
@@ -488,7 +489,7 @@ func (a *sessionAgent) sessionOwnershipComponent() *sessionOwnership {
 		host:                    a,
 		mailboxes:               func() *csync.Map[string, *mailboxpkg.Mailbox] { return a.mailboxes },
 		sessions:                func() coresession.Service { return a.sessions },
-		hasSummarizeQueue:       func() bool { return a.summarizeQueue != nil },
+		hasSummarizeQueue:       func() bool { return a.turnBudget.SummarizeQueue() != nil },
 		armQueuedBuildRetention: func() func(*SessionAgentCall) { return a.armQueuedBuildRetention },
 	}
 }
@@ -521,7 +522,7 @@ func NewSessionAgent(
 		isYolo:                     opts.IsYolo,
 		notify:                     opts.Notify,
 		activeRequests:             csync.NewMap[string, context.CancelFunc](),
-		turnBudget:                 turnBudget{summarizeQueue: csync.NewMap[string, *SummarizeSnapshot]()},
+		turnBudget:                 turnstep.NewTurnBudget(),
 		mailboxes:                  csync.NewMap[string, *mailboxpkg.Mailbox](),
 		CacheKeepAliveComponent:    callbeat.NewComponent(),
 		streamIdleTimeout:          opts.StreamIdleTimeout,
