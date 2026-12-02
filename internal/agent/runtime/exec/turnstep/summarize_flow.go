@@ -1,7 +1,7 @@
 // Compaction and summarisation: the manual /compact path under mailbox
 // ownership (Summarize/runSummarize), the inline body reused by auto-summarize
 // (runSummarizeBody), and the summarize-queue accessors.
-package agent
+package turnstep
 
 import (
 	"context"
@@ -16,11 +16,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
-	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
@@ -28,127 +27,116 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// ErrSummarizeQueued is returned by Summarize when the session is busy and
-// the request has been queued for execution after the current task finishes.
-var ErrSummarizeQueued = errors.New("summarize queued")
+// SummarizeQueuedError returns the sentinel used when a summarize request is queued.
+func SummarizeQueuedError() error { return errSummarizeQueued }
 
-type contextBudgetHost interface {
-	compactionHost
-	tryAdmitRun() (done func(), ok bool)
-	getMailbox(sessionID string) *mailboxpkg.Mailbox
-	Run(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error)
-	abandonOwnershipWithHandoff(sessionID string, epoch uint64)
-	effectiveStreamWatchdogTick() time.Duration
-	preparePrompt(msgs []message.Message, todos []session.Todo, targetFamily string, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.FilePart)
-	getSessionMessages(ctx context.Context, session session.Session) ([]message.Message, error)
-	openrouterCost(metadata fantasy.ProviderMetadata) *float64
-	updateSessionUsage(model Model, sess *session.Session, usage fantasy.Usage, overrideCost *float64) float64
-	recordMessageUsage(ctx context.Context, messageID string, model Model, usage fantasy.Usage, costDelta float64, estimated bool)
-	streamIdleTimeoutCfg() time.Duration
-	timeoutHardCapCfg() time.Duration
-	timeoutExtendsOnProgressCfg() bool
-	dataDirCfg() string
-	lockOptionsCfg() []sessionlock.LockOption
+var errSummarizeQueued = errors.New("summarize queued")
+
+// TurnBudgetPort carries the admission/lifecycle seams the summarize flow
+// needs from the host agent: run admission, mailbox ownership, and the
+// stream-watchdog timeout configuration.
+//
+// The summarize flow deliberately takes two separate port interfaces instead
+// of an aggregate host: TurnBudgetPort for admission/lifecycle and
+// SummarizeUsagePort below for prompt/usage/body. Components take both ports
+// where they need both; there is no aggregate TurnBudgetHost.
+type TurnBudgetPort interface {
+	TryAdmitRun() (done func(), ok bool)
+	GetMailbox(sessionID string) *mailboxpkg.Mailbox
+	Run(ctx context.Context, call agentcall.SessionAgentCall) (*fantasy.AgentResult, error)
+	AbandonOwnershipWithHandoff(sessionID string, epoch uint64)
+	EffectiveStreamWatchdogTick() time.Duration
+	StreamIdleTimeoutCfg() time.Duration
+	TimeoutHardCapCfg() time.Duration
+	TimeoutExtendsOnProgressCfg() bool
+	DataDirCfg() string
+	LockOptionsCfg() []sessionlock.LockOption
 }
 
-var _ contextBudgetHost = (*sessionAgent)(nil)
+// SummarizeUsagePort carries the prompt/usage seams the summarize flow needs
+// from the host agent: prompt preparation, session/message stores, and the
+// provider usage/cost accounting.
+type SummarizeUsagePort interface {
+	PreparePrompt(msgs []message.Message, todos []session.Todo, targetFamily string, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.FilePart)
+	GetSessionMessages(ctx context.Context, session session.Session) ([]message.Message, error)
+	OpenrouterCost(metadata fantasy.ProviderMetadata) *float64
+	UpdateSessionUsage(model agentcall.Model, sess *session.Session, usage fantasy.Usage, overrideCost *float64) float64
+	RecordMessageUsage(ctx context.Context, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
+	CompactionSessions() session.Service
+	CompactionMessages() message.Service
+}
 
-type turnBudget struct {
+// CompactionHost carries the session/message stores the silent-compaction
+// and recovery paths read and write.
+type CompactionHost interface {
+	CompactionSessions() session.Service
+	CompactionMessages() message.Service
+}
+
+type RecoveryHost interface {
+	CompactionHost
+	PreparePrompt(msgs []message.Message, todos []session.Todo, targetFamily string, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.FilePart)
+	GetSessionMessages(ctx context.Context, sess session.Session) ([]message.Message, error)
+	AccountRecoverySummary(ctx context.Context, sessionID, messageID string, model agentcall.Model, usage fantasy.Usage, cost float64, snapshot session.Session) error
+	CheckRecoverySummaryInput(ctx context.Context, sessionID string, summary message.Message, tail, pinned []message.Message, todos []session.Todo, state *agentcall.CodexRecoveryState) error
+	CheckRecoverySummaryCost(ctx context.Context, sessionID string, maxCost, delta float64) error
+	OpenrouterCost(metadata fantasy.ProviderMetadata) *float64
+	UpdateSessionUsage(model agentcall.Model, sess *session.Session, usage fantasy.Usage, overrideCost *float64) float64
+	RecordMessageUsage(ctx context.Context, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
+}
+
+type TurnBudget struct {
 	// summarizeQueue holds a pending manual-summarise snapshot per session,
 	// queued while the session was busy. The snapshot contains the model,
 	// provider options, and prompt prefix resolved from the target session,
 	// ensuring the entire summarize operation uses consistent configuration
 	// regardless of concurrent SetModels calls (task #341, P1-1).
-	summarizeQueue *csync.Map[string, *SummarizeSnapshot]
+	summarizeQueue *csync.Map[string, *agentcall.SummarizeSnapshot]
 }
 
-// tryAdmitRun atomically admits one unit of work: it returns the matching
-// runWg.Done release as a method value alongside the ok flag so the caller
-// can `defer done()` at its former defer site without touching runWg
-// directly (EX-0H; also the reuse seam for keepalive). ok is false when
-// shutdown has already begun and nothing was registered.
-func (a *sessionAgent) tryAdmitRun() (done func(), ok bool) {
-	if !a.tryAdmitRunWg() {
-		return nil, false
-	}
-	return a.runWg.Done, true
+func (t *TurnBudget) SummarizeQueue() *csync.Map[string, *agentcall.SummarizeSnapshot] {
+	return t.summarizeQueue
 }
 
-func (a *sessionAgent) TryAdmitRun() (func(), bool) { return a.tryAdmitRun() }
-func (a *sessionAgent) openrouterCost(m fantasy.ProviderMetadata) *float64 {
-	return usagepolicy.OpenrouterCost(m)
+// NewTurnBudget builds the component state formerly constructed inline in
+// the agent root's sessionAgent literal (task #114).
+func NewTurnBudget() TurnBudget {
+	return TurnBudget{summarizeQueue: csync.NewMap[string, *agentcall.SummarizeSnapshot]()}
 }
 
-func (a *sessionAgent) updateSessionUsage(model Model, sess *session.Session, u fantasy.Usage, overrideCost *float64) float64 {
-	return usagepolicy.UpdateSessionUsage(model, sess, u, overrideCost)
+// SummarizeRequested admits the manual /compact through the queue path:
+// busy sessions get the snapshot parked on summarizeQueue and the request
+// returns ErrSummarizeQueued.
+func (t *TurnBudget) SummarizeRequested(h TurnBudgetPort, u SummarizeUsagePort, ctx context.Context, sessionID string, snapshot *agentcall.SummarizeSnapshot) error {
+	return t.Summarize(h, u, ctx, sessionID, snapshot, true)
 }
 
-func (a *sessionAgent) OpenrouterCost(m fantasy.ProviderMetadata) *float64 {
-	return usagepolicy.OpenrouterCost(m)
-}
-
-func (a *sessionAgent) recordMessageUsage(ctx context.Context, messageID string, model Model, usageValue fantasy.Usage, costDelta float64, estimated bool) {
-	usagepolicy.NewMessageUsageComponent(a).RecordMessageUsage(ctx, messageID, model, usageValue, costDelta, estimated)
-}
-
-func (a *sessionAgent) RecordMessageUsageStore() usagepolicy.MessageUsageStore { return a.messages }
-
-func (a *sessionAgent) CacheKeepAliveSessions() session.Service { return a.sessions }
-func (a *sessionAgent) CacheKeepAlivePeakHours() callbeat.CacheKeepAlivePeakHoursChecker {
-	if a.coord == nil {
-		return nil
-	}
-	return a.coord
-}
-
-func (a *sessionAgent) streamIdleTimeoutCfg() time.Duration      { return a.streamIdleTimeout }
-func (a *sessionAgent) timeoutHardCapCfg() time.Duration         { return a.timeoutHardCap }
-func (a *sessionAgent) timeoutExtendsOnProgressCfg() bool        { return a.timeoutExtendsOnProgress }
-func (a *sessionAgent) dataDirCfg() string                       { return a.dataDir }
-func (a *sessionAgent) lockOptionsCfg() []sessionlock.LockOption { return a.lockOptions }
-
-func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return a.summarizeRequested(a, ctx, sessionID, snapshot)
-}
-
-func (a *sessionAgent) SummarizeNow(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return a.summarizeNow(a, ctx, sessionID, snapshot)
-}
-
-func (a *sessionAgent) summarize(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot, queueWhenBusy bool) error {
-	return a.turnBudget.summarize(a, ctx, sessionID, snapshot, queueWhenBusy)
-}
-
-func (t *turnBudget) summarizeRequested(h contextBudgetHost, ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return t.summarize(h, ctx, sessionID, snapshot, true)
-}
-
-func (t *turnBudget) summarizeNow(h contextBudgetHost, ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
+func (t *TurnBudget) SummarizeNow(h TurnBudgetPort, u SummarizeUsagePort, ctx context.Context, sessionID string, snapshot *agentcall.SummarizeSnapshot) error {
 	if snapshot == nil {
 		return fmt.Errorf("standalone summary snapshot is required")
 	}
-	return t.summarize(h, ctx, sessionID, snapshot, false)
+	return t.Summarize(h, u, ctx, sessionID, snapshot, false)
 }
 
-func (t *turnBudget) summarize(h contextBudgetHost, ctx context.Context, sessionID string, snapshot *SummarizeSnapshot, queueWhenBusy bool) error {
+func (t *TurnBudget) Summarize(h TurnBudgetPort, u SummarizeUsagePort, ctx context.Context, sessionID string, snapshot *agentcall.SummarizeSnapshot, queueWhenBusy bool) error {
 	var mb *mailboxpkg.Mailbox
-	return turnstep.SummarizeAdmit(turnstep.SummarizeAdmission{
+	return SummarizeAdmit(SummarizeAdmission{
 		Queue:       t.summarizeQueue,
-		TryAdmitRun: h.tryAdmitRun,
-		ShutdownErr: func() error { return ErrAgentShuttingDown },
-		QueuedErr:   func() error { return ErrSummarizeQueued },
-		BusyErr:     func() error { return ErrSessionBusy },
+		TryAdmitRun: h.TryAdmitRun,
+		ShutdownErr: func() error { return agentcall.ErrAgentShuttingDown },
+		QueuedErr:   SummarizeQueuedError,
+		BusyErr:     func() error { return agentcall.ErrSessionBusy },
 		BeginCompact: func(sessionID string, cancel context.CancelFunc) (uint64, bool) {
-			mb = h.getMailbox(sessionID)
+			mb = h.GetMailbox(sessionID)
 			return mb.BeginCompact(cancel)
 		},
-		RunSummarize: func(ctx, genCtx context.Context, sessionID string, snapshot *SummarizeSnapshot, epoch uint64, cancel context.CancelFunc, queueOnLockFailure bool) error {
-			return t.runSummarize(h, ctx, genCtx, sessionID, snapshot, mb, epoch, cancel, queueOnLockFailure)
+		RunSummarize: func(ctx, genCtx context.Context, sessionID string, snapshot *agentcall.SummarizeSnapshot, epoch uint64, cancel context.CancelFunc, queueOnLockFailure bool) error {
+			return t.RunSummarize(h, u, ctx, genCtx, sessionID, snapshot, mb, epoch, cancel, queueOnLockFailure)
 		},
 	}, ctx, sessionID, snapshot, queueWhenBusy)
 }
 
-// runSummarize runs a manual /compact under mailbox ownership acquired by
+// RunSummarize runs a manual /compact under mailbox ownership acquired by
 // Summarize's beginCompact call. After the compaction body completes, it
 // releases ownership via abandonOwnership (handing back any Run that queued
 // behind it via mailbox.Submit during the stream) and starts a fresh Run for
@@ -178,44 +166,40 @@ func (t *turnBudget) summarize(h contextBudgetHost, ctx context.Context, session
 // prefix resolved from the target session (or shared state for sessions without
 // overrides), ensuring the entire summarize operation uses consistent
 // configuration regardless of concurrent SetModels calls (task #341, P1-1).
-func (a *sessionAgent) runSummarize(ctx context.Context, genCtx context.Context, sessionID string, snapshot *SummarizeSnapshot, mb *mailboxpkg.Mailbox, epoch uint64, cancel context.CancelFunc, queueOnLockFailure bool) error {
-	return a.turnBudget.runSummarize(a, ctx, genCtx, sessionID, snapshot, mb, epoch, cancel, queueOnLockFailure)
-}
-
-func (t *turnBudget) runSummarize(h contextBudgetHost, ctx context.Context, genCtx context.Context, sessionID string, snapshot *SummarizeSnapshot, mb *mailboxpkg.Mailbox, epoch uint64, cancel context.CancelFunc, queueOnLockFailure bool) error {
+func (t *TurnBudget) RunSummarize(h TurnBudgetPort, u SummarizeUsagePort, ctx context.Context, genCtx context.Context, sessionID string, snapshot *agentcall.SummarizeSnapshot, mb *mailboxpkg.Mailbox, epoch uint64, cancel context.CancelFunc, queueOnLockFailure bool) error {
 	// Resolve the idle timeout for the summarization stream watchdog (config
 	// read, once, at the original point); the body itself lives in the
 	// turnstep leaf as turnstep.RunSummarize — this wrapper is pure
 	// adaptation: it resolves the leaf's deps (including narrow closures
 	// over the package-private *mailboxpkg.Mailbox, whose test seams are read lazily
 	// inside the closures) and forwards.
-	idleTimeout := streamIdleTimeoutDefault
-	if h.streamIdleTimeoutCfg() > 0 {
-		idleTimeout = h.streamIdleTimeoutCfg()
+	idleTimeout := drainctl.StreamIdleTimeoutDefault
+	if h.StreamIdleTimeoutCfg() > 0 {
+		idleTimeout = h.StreamIdleTimeoutCfg()
 	}
 	// Original order preserved: stallSetPhase runs here, BEFORE the leaf reads
 	// effectiveStreamWatchdogTick / starts the watchdog.
-	stallSetPhase(sessionID, "internal", "compaction")
-	return turnstep.RunSummarize(turnstep.RunSummarizeDeps{
+	drainctl.StallSetPhase(sessionID, "internal", "compaction")
+	return RunSummarize(RunSummarizeDeps{
 		Queue:     t.summarizeQueue,
-		Requeue:   func() { t.requeueSummarizeSnapshot(sessionID, snapshot) },
-		TakeQueue: func() bool { _, queued := t.takeSummarizeQueue(sessionID); return queued },
+		Requeue:   func() { t.RequeueSummarizeSnapshot(sessionID, snapshot) },
+		TakeQueue: func() bool { _, queued := t.TakeSummarizeQueue(sessionID); return queued },
 
 		IdleTimeout:        idleTimeout,
-		WatchdogTick:       h.effectiveStreamWatchdogTick(),
-		ExtendsOnProgress:  h.timeoutExtendsOnProgressCfg,
-		HardCap:            h.timeoutHardCapCfg,
-		NotifyActivity:     notifyActivity,
-		WithWatchdogBump:   withWatchdogBump,
-		WithActivityNotify: withActivityNotify,
+		WatchdogTick:       h.EffectiveStreamWatchdogTick(),
+		ExtendsOnProgress:  h.TimeoutExtendsOnProgressCfg,
+		HardCap:            h.TimeoutHardCapCfg,
+		NotifyActivity:     provauth.NotifyActivity,
+		WithWatchdogBump:   provauth.WithWatchdogBump,
+		WithActivityNotify: provauth.WithActivityNotify,
 
-		DataDir:     h.dataDirCfg,
-		LockOptions: h.lockOptionsCfg,
-		QueuedErr:   func() error { return ErrSummarizeQueued },
-		BusyErr:     func() error { return ErrSessionBusy },
+		DataDir:     h.DataDirCfg,
+		LockOptions: h.LockOptionsCfg,
+		QueuedErr:   SummarizeQueuedError,
+		BusyErr:     func() error { return agentcall.ErrSessionBusy },
 
 		RunBody: func(bodyCtx context.Context) error {
-			return t.runSummarizeBody(h, bodyCtx, sessionID, snapshot.ProviderOptions, snapshot.Model, snapshot.PromptPrefix)
+			return t.RunSummarizeBody(u, bodyCtx, sessionID, snapshot.ProviderOptions, snapshot.Model, snapshot.PromptPrefix)
 		},
 
 		PreSnapshotSeam: func() {
@@ -230,75 +214,39 @@ func (t *turnBudget) runSummarize(h contextBudgetHost, ctx context.Context, genC
 		},
 		BeginRelease:   mb.BeginRelease,
 		FinishRelease:  func(epoch uint64) { mb.FinishRelease(epoch) },
-		AbandonHandoff: func() { h.abandonOwnershipWithHandoff(sessionID, epoch) },
-		AbandonPopFirst: func() (SessionAgentCall, bool) {
+		AbandonHandoff: func() { h.AbandonOwnershipWithHandoff(sessionID, epoch) },
+		AbandonPopFirst: func() (agentcall.SessionAgentCall, bool) {
 			return mb.AbandonOwnershipAndPopFirstSubmitted(epoch)
 		},
 
-		RunQueued: func(runCtx context.Context, call SessionAgentCall) error {
+		RunQueued: func(runCtx context.Context, call agentcall.SessionAgentCall) error {
 			_, runErr := h.Run(runCtx, call)
 			return runErr
 		},
 	}, ctx, genCtx, sessionID, snapshot, epoch, cancel, queueOnLockFailure)
 }
 
-// requeueSummarizeSnapshot puts a compaction back in summarizeQueue after a
+// RequeueSummarizeSnapshot puts a compaction back in summarizeQueue after a
 // lock-acquisition failure so the session's next owner drains and runs it.
 // GetOrSet (not Set) never clobbers a newer queued request, and no compaction
 // is spawned here, so a long-held lock cannot cause a busy retry loop.
-func (t *turnBudget) requeueSummarizeSnapshot(sessionID string, snapshot *SummarizeSnapshot) {
-	turnstep.RequeueSummarizeSnapshot(t.summarizeQueue, sessionID, snapshot)
+func (t *TurnBudget) RequeueSummarizeSnapshot(sessionID string, snapshot *agentcall.SummarizeSnapshot) {
+	RequeueSummarizeSnapshot(t.summarizeQueue, sessionID, snapshot)
 }
 
-func (a *sessionAgent) requeueSummarizeSnapshot(sessionID string, snapshot *SummarizeSnapshot) {
-	a.turnBudget.requeueSummarizeSnapshot(sessionID, snapshot)
+func (t *TurnBudget) SummarizeQueued(sessionID string) bool {
+	return SummarizeQueued(t.summarizeQueue, sessionID)
 }
 
-func (a *sessionAgent) SummarizeQueued(sessionID string) bool {
-	return a.summarizeQueued(sessionID)
+func (t *TurnBudget) TakeSummarizeQueue(sessionID string) (*agentcall.SummarizeSnapshot, bool) {
+	return TakeSummarizeQueue(t.summarizeQueue, sessionID)
 }
 
-func (t *turnBudget) summarizeQueued(sessionID string) bool {
-	return turnstep.SummarizeQueued(t.summarizeQueue, sessionID)
+func (t *TurnBudget) CancelQueuedSummarize(sessionID string) {
+	CancelQueuedSummarize(t.summarizeQueue, sessionID)
 }
 
-// testBuildSummarizeSnapshot is a test helper that creates a SummarizeSnapshot
-// from the agent's current shared state. Used by tests that call Summarize directly.
-func (a *sessionAgent) testBuildSummarizeSnapshot() *SummarizeSnapshot {
-	model := a.smartModel.Get()
-	prefix := a.systemPromptPrefix.Get()
-
-	// Build minimal provider options (same as getProviderOptions but for tests).
-	opts := fantasy.ProviderOptions{}
-
-	return &SummarizeSnapshot{
-		Model:           model,
-		ProviderOptions: opts,
-		PromptPrefix:    prefix,
-	}
-}
-
-func (a *sessionAgent) TakeSummarizeQueue(sessionID string) (*SummarizeSnapshot, bool) {
-	return a.takeSummarizeQueue(sessionID)
-}
-
-func (t *turnBudget) takeSummarizeQueue(sessionID string) (*SummarizeSnapshot, bool) {
-	return turnstep.TakeSummarizeQueue(t.summarizeQueue, sessionID)
-}
-
-func (a *sessionAgent) CancelQueuedSummarize(sessionID string) {
-	a.cancelQueuedSummarize(sessionID)
-}
-
-func (t *turnBudget) cancelQueuedSummarize(sessionID string) {
-	turnstep.CancelQueuedSummarize(t.summarizeQueue, sessionID)
-}
-
-func (a *sessionAgent) runSummarizeBody(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix string) error {
-	return a.turnBudget.runSummarizeBody(a, ctx, sessionID, opts, smartModel, systemPromptPrefix)
-}
-
-// runSummarizeBody performs the actual summarisation: load messages, snapshot
+// RunSummarizeBody performs the actual summarisation: load messages, snapshot
 // non-pinned IDs for deletion, create the summary message, stream the
 // summary, persist it, wire up SummaryMessageID, and delete the old messages.
 // It performs NO busy-check and NO ownership management — the caller must
@@ -311,56 +259,35 @@ func (a *sessionAgent) runSummarizeBody(ctx context.Context, sessionID string, o
 // genCtx is the caller's already-cancel-scoped context (beginCompact's
 // cancel for manual /compact, or the turn's genCtx for inline
 // auto-summarize).
-func (t *turnBudget) runSummarizeBody(h contextBudgetHost, ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix string) error {
-	return turnstep.RunSummarizeBody(turnstep.SummarizeBodyDeps{
-		Sessions:           h.compactionSessions,
-		Messages:           h.compactionMessages,
-		NotifyActivity:     notifyActivity,
-		NotifyWatchdog:     notifyWatchdog,
-		PreparePrompt:      h.preparePrompt,
-		GetSessionMessages: h.getSessionMessages,
+func (t *TurnBudget) RunSummarizeBody(u SummarizeUsagePort, ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel agentcall.Model, systemPromptPrefix string) error {
+	return RunSummarizeBody(SummarizeBodyDeps{
+		Sessions:           func() session.Service { return u.CompactionSessions() },
+		Messages:           func() message.Service { return u.CompactionMessages() },
+		NotifyActivity:     provauth.NotifyActivity,
+		NotifyWatchdog:     provauth.NotifyWatchdog,
+		PreparePrompt:      u.PreparePrompt,
+		GetSessionMessages: u.GetSessionMessages,
 		SummaryPrompt:      provauth.SummaryPromptText,
 		CommitMaxDuration:  provauth.SummaryCommitMaxDuration,
 		BuildSummaryPrompt: provauth.BuildSummaryPrompt,
 		CompletionTokens:   provauth.SummaryCompletionTokens,
-		SessionHeaders:     sessionHeaders,
+		SessionHeaders:     provauth.SessionHeaders,
 		NormalizeUsage:     provauth.NormalizeProviderUsage,
-		OpenrouterCost:     h.openrouterCost,
-		UpdateSessionUsage: h.updateSessionUsage,
-		RecordMessageUsage: h.recordMessageUsage,
+		OpenrouterCost:     u.OpenrouterCost,
+		UpdateSessionUsage: u.UpdateSessionUsage,
+		RecordMessageUsage: u.RecordMessageUsage,
 	}, ctx, sessionID, opts, smartModel, systemPromptPrefix)
 }
 
-type compactionHost interface {
-	compactionSessions() session.Service
-	compactionMessages() message.Service
+type Recovery struct {
+	host RecoveryHost
 }
 
-func (a *sessionAgent) compactionSessions() session.Service { return a.sessions }
-
-func (a *sessionAgent) compactionMessages() message.Service { return a.messages }
-
-type recoveryHost interface {
-	compactionHost
-	preparePrompt(msgs []message.Message, todos []session.Todo, targetFamily string, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.FilePart)
-	getSessionMessages(ctx context.Context, sess session.Session) ([]message.Message, error)
-	accountRecoverySummary(ctx context.Context, sessionID, messageID string, model Model, usage fantasy.Usage, cost float64, snapshot session.Session) error
-	checkRecoverySummaryInput(ctx context.Context, sessionID string, summary message.Message, tail, pinned []message.Message, todos []session.Todo, state *codexRecoveryState) error
-	checkRecoverySummaryCost(ctx context.Context, sessionID string, maxCost, delta float64) error
-	openrouterCost(metadata fantasy.ProviderMetadata) *float64
-	updateSessionUsage(model Model, sess *session.Session, usage fantasy.Usage, overrideCost *float64) float64
-	recordMessageUsage(ctx context.Context, messageID string, model Model, usage fantasy.Usage, costDelta float64, estimated bool)
+func NewRecovery(h RecoveryHost) *Recovery {
+	return &Recovery{host: h}
 }
 
-type recoveryComponent struct {
-	host recoveryHost
-}
-
-func newRecoveryComponent(a *sessionAgent) *recoveryComponent {
-	return &recoveryComponent{host: a}
-}
-
-// runSummarizeSilent compacts the older portion of the session history
+// RunSummarizeSilent compacts the older portion of the session history
 // synchronously under the caller's mailbox ownership without any visible
 // change in the UI. It retains the recent tail verbatim, summarizes eligible
 // older messages, creates a hidden summary, and deletes only the messages it
@@ -371,19 +298,11 @@ func newRecoveryComponent(a *sessionAgent) *recoveryComponent {
 // summary. Summarizing everything defeats that purpose. A prior review
 // mistook the summary sorting after the retained tail (which hid it from the
 // reader) for a design flaw; the summary belongs before the verbatim tail.
-func (a *sessionAgent) runSummarizeSilent(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix string) error {
-	return newRecoveryComponent(a).runSummarizeSilent(ctx, sessionID, opts, smartModel, systemPromptPrefix)
+func (c *Recovery) RunSummarizeSilent(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel agentcall.Model, systemPromptPrefix string) error {
+	return c.RunSummarizeSilentForRecovery(ctx, sessionID, opts, smartModel, systemPromptPrefix, "", 0, nil)
 }
 
-func (a *sessionAgent) runSummarizeSilentForRecovery(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix, retainUserID string, maxOutputTokens int64, state *codexRecoveryState) error {
-	return newRecoveryComponent(a).runSummarizeSilentForRecovery(ctx, sessionID, opts, smartModel, systemPromptPrefix, retainUserID, maxOutputTokens, state)
-}
-
-func (c *recoveryComponent) runSummarizeSilent(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix string) error {
-	return c.runSummarizeSilentForRecovery(ctx, sessionID, opts, smartModel, systemPromptPrefix, "", 0, nil)
-}
-
-func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix, retainUserID string, maxOutputTokens int64, state *codexRecoveryState) error {
+func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel agentcall.Model, systemPromptPrefix, retainUserID string, maxOutputTokens int64, state *agentcall.CodexRecoveryState) error {
 	// Keep the ordinary silent-compaction path intact; recovery adds checks around
 	// the same stream and persistence operations only when retainUserID is set.
 	recovery := retainUserID != ""
@@ -398,11 +317,11 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 	// Heartbeat attribution: same summary purpose, silent path (design pt. 1).
 	role, source := callbeat.HbInherited(ctx)
 	ctx = callbeat.WithHeartbeat(ctx, sessionID, heartbeat.PurposeSummary, role, source)
-	currentSession, err := c.host.compactionSessions().Get(ctx, sessionID)
+	currentSession, err := c.host.CompactionSessions().Get(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("failed to get session: %w", err)
 	}
-	msgs, err := c.host.getSessionMessages(ctx, currentSession)
+	msgs, err := c.host.GetSessionMessages(ctx, currentSession)
 	if err != nil {
 		return err
 	}
@@ -422,7 +341,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		}
 	}
 	if retainUserID != "" {
-		retainedBoundary, found := retainHistoryBoundary(msgs, retainUserID)
+		retainedBoundary, found := provauth.RetainHistoryBoundary(msgs, retainUserID)
 		if !found {
 			return errors.New("automatic context recovery cannot locate the original user message")
 		}
@@ -443,7 +362,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		}
 		return nil
 	}
-	aiMsgs, _ := c.host.preparePrompt(toSummarise, nil, smartModel.Model.Provider())
+	aiMsgs, _ := c.host.PreparePrompt(toSummarise, nil, smartModel.Model.Provider())
 	if recovery {
 		if maxOutputTokens <= 0 {
 			return errors.New("automatic context recovery requires known worker output limits")
@@ -459,7 +378,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		fantasy.WithSystemPrompt(provauth.SummaryPromptText()),
 	)
 	// Create the summary message as hidden so it is invisible in the UI.
-	summaryMessage, err := c.host.compactionMessages().Create(ctx, sessionID, message.CreateMessageParams{
+	summaryMessage, err := c.host.CompactionMessages().Create(ctx, sessionID, message.CreateMessageParams{
 		Role:             message.Assistant,
 		Model:            smartModel.Model.Model(),
 		Provider:         smartModel.Model.Provider(),
@@ -481,7 +400,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		if !summaryMessage.TruncateStreamedContent() {
 			return nil
 		}
-		return c.host.compactionMessages().Update(ctx, summaryMessage.Clone())
+		return c.host.CompactionMessages().Update(ctx, summaryMessage.Clone())
 	}
 
 	var pinnedOutside []message.Message
@@ -498,7 +417,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 	}
 	if recovery {
 		if err := ctx.Err(); err != nil {
-			return provauth.CleanupUncommittedSummary(c.host.compactionMessages(), ctx, summaryMessage.ID, err)
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, err)
 		}
 	}
 	var retryCount *int
@@ -513,7 +432,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		streamCtx = context.WithValue(streamCtx, cliprovider.SessionIDContextKey, sessionID)
 		if smartModel.Model.Provider() == codexprovider.Name {
 			streamCtx = context.WithValue(streamCtx, cliprovider.ReasoningEffortContextKey, provauth.TurnSmartReasoningEffort(smartModel))
-			streamCtx = context.WithValue(streamCtx, cliprovider.ServiceTierContextKey, turnstep.TurnSmartServiceTier(smartModel))
+			streamCtx = context.WithValue(streamCtx, cliprovider.ServiceTierContextKey, TurnSmartServiceTier(smartModel))
 		} else {
 			streamCtx = context.WithValue(streamCtx, cliprovider.ReasoningEffortContextKey, "")
 		}
@@ -523,7 +442,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		MaxOutputTokens: outputLimit,
 		Prompt:          summaryPromptText,
 		Messages:        aiMsgs,
-		Headers:         sessionHeaders(sessionID),
+		Headers:         provauth.SessionHeaders(sessionID),
 		ProviderOptions: opts,
 		PrepareStep: func(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
 			prepared.Messages = options.Messages
@@ -536,48 +455,48 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 			discardRetryContent = true
 		},
 		OnReasoningStart: func(id string, reasoning fantasy.ReasoningContent) error {
-			notifyActivity(ctx)
-			notifyWatchdog(ctx)
+			provauth.NotifyActivity(ctx)
+			provauth.NotifyWatchdog(ctx)
 			if err := truncateAbandonedContent(); err != nil {
 				return err
 			}
 			summaryMessage.StartReasoningContent(reasoning.Text)
-			return c.host.compactionMessages().Update(ctx, summaryMessage)
+			return c.host.CompactionMessages().Update(ctx, summaryMessage)
 		},
 		OnReasoningDelta: func(id string, text string) error {
-			notifyActivity(ctx)
-			notifyWatchdog(ctx)
+			provauth.NotifyActivity(ctx)
+			provauth.NotifyWatchdog(ctx)
 			if err := truncateAbandonedContent(); err != nil {
 				return err
 			}
 			summaryMessage.AppendReasoningContent(text)
-			return c.host.compactionMessages().Update(ctx, summaryMessage)
+			return c.host.CompactionMessages().Update(ctx, summaryMessage)
 		},
 		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
-			notifyActivity(ctx)
-			notifyWatchdog(ctx)
+			provauth.NotifyActivity(ctx)
+			provauth.NotifyWatchdog(ctx)
 			if anthropicData, ok := reasoning.ProviderMetadata["anthropic"]; ok {
 				if signature, ok := anthropicData.(*anthropic.ReasoningOptionMetadata); ok && signature.Signature != "" {
 					summaryMessage.AppendReasoningSignature(signature.Signature)
 				}
 			}
 			summaryMessage.FinishThinking()
-			return c.host.compactionMessages().Update(ctx, summaryMessage)
+			return c.host.CompactionMessages().Update(ctx, summaryMessage)
 		},
 		OnTextDelta: func(id, text string) error {
-			notifyActivity(ctx)
-			notifyWatchdog(ctx)
+			provauth.NotifyActivity(ctx)
+			provauth.NotifyWatchdog(ctx)
 			if err := truncateAbandonedContent(); err != nil {
 				return err
 			}
 			summaryMessage.AppendContent(text)
-			return c.host.compactionMessages().Update(ctx, summaryMessage)
+			return c.host.CompactionMessages().Update(ctx, summaryMessage)
 		},
 	})
 	if err != nil {
 		if retainUserID != "" {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
-			deleteErr := c.host.compactionMessages().Delete(cleanupCtx, summaryMessage.ID)
+			deleteErr := c.host.CompactionMessages().Delete(cleanupCtx, summaryMessage.ID)
 			cleanupCancel()
 			return errors.Join(fmt.Errorf("automatic context recovery summary stream: %w", err), deleteErr)
 		}
@@ -588,7 +507,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 			// fail and leave an orphaned summary message in the DB.
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
 			defer cleanupCancel()
-			deleteErr := c.host.compactionMessages().Delete(cleanupCtx, summaryMessage.ID)
+			deleteErr := c.host.CompactionMessages().Delete(cleanupCtx, summaryMessage.ID)
 			if deleteErr != nil {
 				slog.Warn("Silent summarize: failed to delete orphaned summary message after cancel", "session_id", sessionID, "err", deleteErr)
 			}
@@ -613,14 +532,14 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		}
 		accountCtx, accountCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
 		defer accountCancel()
-		return c.host.accountRecoverySummary(accountCtx, sessionID, summaryMessage.ID, smartModel, recoveryUsage, recoveryCostDelta, recoverySession)
+		return c.host.AccountRecoverySummary(accountCtx, sessionID, summaryMessage.ID, smartModel, recoveryUsage, recoveryCostDelta, recoverySession)
 	}
 	if recovery {
 		recoveryUsage = provauth.NormalizeProviderUsage(smartModel.Model.Provider(), resp.TotalUsage)
 		recoverySpent = provauth.AddStepUsageTokens(0, recoveryUsage)
 		var providerCost *float64
 		for _, step := range resp.Steps {
-			if stepCost := c.host.openrouterCost(step.ProviderMetadata); stepCost != nil {
+			if stepCost := c.host.OpenrouterCost(step.ProviderMetadata); stepCost != nil {
 				if providerCost == nil {
 					providerCost = new(float64)
 				}
@@ -628,15 +547,15 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 			}
 		}
 		var usageBase session.Session
-		recoveryCostDelta = c.host.updateSessionUsage(smartModel, &usageBase, recoveryUsage, providerCost)
+		recoveryCostDelta = c.host.UpdateSessionUsage(smartModel, &usageBase, recoveryUsage, providerCost)
 		var usageErr error
-		recoverySession, usageErr = c.host.compactionSessions().Get(ctx, sessionID)
+		recoverySession, usageErr = c.host.CompactionSessions().Get(ctx, sessionID)
 		if usageErr != nil {
 			recoverySession = usageBase
 			return errors.Join(errors.New("automatic context recovery cannot account summary usage"), accountRecovery())
 		}
 		provauth.UpdateSessionTokenCounters(&recoverySession, recoveryUsage)
-		capacityErr := c.host.checkRecoverySummaryInput(ctx, sessionID, summaryMessage, msgs[boundary:], pinnedOutside, currentSession.Todos, state)
+		capacityErr := c.host.CheckRecoverySummaryInput(ctx, sessionID, summaryMessage, msgs[boundary:], pinnedOutside, currentSession.Todos, state)
 		if strings.TrimSpace(summaryMessage.Content().Text) == "" {
 			capacityErr = errors.Join(capacityErr, errors.New("automatic context recovery summary was empty"))
 		}
@@ -644,17 +563,17 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		if state.MaxTokens > 0 && state.Spent.Load()+recoverySpent > state.MaxTokens {
 			tokenErr = errors.New("automatic context recovery would exceed the call token cap")
 		}
-		costErr := c.host.checkRecoverySummaryCost(ctx, sessionID, state.MaxCost, recoveryCostDelta)
+		costErr := c.host.CheckRecoverySummaryCost(ctx, sessionID, state.MaxCost, recoveryCostDelta)
 		if costErr != nil {
 			accountErr := accountRecovery()
-			return provauth.CleanupUncommittedSummary(c.host.compactionMessages(), ctx, summaryMessage.ID, errors.Join(costErr, accountErr))
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, errors.Join(costErr, accountErr))
 		}
 		if err := ctx.Err(); err != nil {
 			capacityErr = errors.Join(capacityErr, err)
 		}
 		if capacityErr != nil || tokenErr != nil || costErr != nil {
 			accountErr := accountRecovery()
-			return provauth.CleanupUncommittedSummary(c.host.compactionMessages(), ctx, summaryMessage.ID, errors.Join(capacityErr, tokenErr, costErr, accountErr))
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, errors.Join(capacityErr, tokenErr, costErr, accountErr))
 		}
 		state.Spent.Add(recoverySpent)
 		recoverySpentAdded = true
@@ -662,7 +581,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 	summaryMessage.AddFinish(message.FinishReasonEndTurn, "", "")
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), provauth.SummaryCommitMaxDuration)
 	defer cleanupCancel()
-	if err = c.host.compactionMessages().Update(cleanupCtx, summaryMessage); err != nil {
+	if err = c.host.CompactionMessages().Update(cleanupCtx, summaryMessage); err != nil {
 		if recovery {
 			return errors.Join(err, accountRecovery())
 		}
@@ -692,7 +611,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 
 	// Point SummaryMessageID at the new hidden summary and reset token
 	// counters so the next call gets an accurate remaining-context estimate.
-	freshSession, err := c.host.compactionSessions().Get(commitCtx, sessionID)
+	freshSession, err := c.host.CompactionSessions().Get(commitCtx, sessionID)
 	if err != nil {
 		if recovery {
 			return errors.Join(fmt.Errorf("silent summarise: failed to re-fetch session: %w", err), accountRecovery())
@@ -701,7 +620,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 	}
 	var openrouterCost *float64
 	for _, step := range resp.Steps {
-		if stepCost := c.host.openrouterCost(step.ProviderMetadata); stepCost != nil {
+		if stepCost := c.host.OpenrouterCost(step.ProviderMetadata); stepCost != nil {
 			if openrouterCost == nil {
 				openrouterCost = new(float64)
 			}
@@ -710,7 +629,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 	}
 	// Normalize once, upstream of both sinks (see agent_turn.go's OnStepFinish).
 	totalUsage := provauth.NormalizeProviderUsage(smartModel.Model.Provider(), resp.TotalUsage)
-	costDelta := c.host.updateSessionUsage(smartModel, &freshSession, totalUsage, openrouterCost)
+	costDelta := c.host.UpdateSessionUsage(smartModel, &freshSession, totalUsage, openrouterCost)
 	if recovery {
 		freshSession.PromptTokens = recoverySession.PromptTokens
 		freshSession.CompletionTokens = recoverySession.CompletionTokens
@@ -720,29 +639,29 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 	}
 	if recovery {
 		if ctx.Err() != nil {
-			return provauth.CleanupUncommittedSummary(c.host.compactionMessages(), ctx, summaryMessage.ID, ctx.Err())
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, ctx.Err())
 		}
-		if err := c.host.compactionSessions().SetUsage(commitCtx, freshSession.ID, recoverySession.PromptTokens, recoverySession.CompletionTokens); err != nil {
+		if err := c.host.CompactionSessions().SetUsage(commitCtx, freshSession.ID, recoverySession.PromptTokens, recoverySession.CompletionTokens); err != nil {
 			_ = accountRecovery()
-			return provauth.CleanupUncommittedSummary(c.host.compactionMessages(), ctx, summaryMessage.ID, err)
+			return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, err)
 		}
 		if recoveryCostDelta != 0 {
-			if _, err := c.host.compactionSessions().IncrementCost(commitCtx, freshSession.ID, recoveryCostDelta); err != nil {
+			if _, err := c.host.CompactionSessions().IncrementCost(commitCtx, freshSession.ID, recoveryCostDelta); err != nil {
 				_ = accountRecovery()
-				return provauth.CleanupUncommittedSummary(c.host.compactionMessages(), ctx, summaryMessage.ID, err)
+				return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, err)
 			}
 		}
 		callbeat.AddHeartbeatUsage(ctx, smartModel.Model.Provider(), smartModel.Model.Model(), recoveryUsage, recoveryCostDelta)
-		c.host.recordMessageUsage(commitCtx, summaryMessage.ID, smartModel, recoveryUsage, recoveryCostDelta, false)
+		c.host.RecordMessageUsage(commitCtx, summaryMessage.ID, smartModel, recoveryUsage, recoveryCostDelta, false)
 		recoveryAccounted = true
 	} else {
 		callbeat.AddHeartbeatUsage(ctx, smartModel.Model.Provider(), smartModel.Model.Model(), totalUsage, costDelta)
 		if costDelta != 0 {
-			if _, err := c.host.compactionSessions().IncrementCost(commitCtx, freshSession.ID, costDelta); err != nil {
+			if _, err := c.host.CompactionSessions().IncrementCost(commitCtx, freshSession.ID, costDelta); err != nil {
 				return err
 			}
 		}
-		c.host.recordMessageUsage(commitCtx, summaryMessage.ID, smartModel, totalUsage, costDelta, false)
+		c.host.RecordMessageUsage(commitCtx, summaryMessage.ID, smartModel, totalUsage, costDelta, false)
 	}
 
 	if boundary < len(msgs) {
@@ -751,11 +670,11 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		// A pinned older row at keptAt sorts after the summary in the same second,
 		// so it stays in the tail in chronological order; manual compaction differs.
 		keptAt := msgs[boundary].CreatedAt
-		timestampService, ok := c.host.compactionMessages().(interface {
+		timestampService, ok := c.host.CompactionMessages().(interface {
 			SetSummaryCreatedAt(context.Context, string, string, int64) (bool, error)
 		})
 		if !ok {
-			cleanupErr := c.host.compactionMessages().Delete(commitCtx, summaryMessage.ID)
+			cleanupErr := c.host.CompactionMessages().Delete(commitCtx, summaryMessage.ID)
 			stampErr := errors.Join(errors.New("message service does not support summary timestamps"), cleanupErr)
 			if recovery {
 				return errors.Join(stampErr, accountRecovery())
@@ -763,7 +682,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 			return stampErr
 		}
 		if applied, stampErr := timestampService.SetSummaryCreatedAt(commitCtx, sessionID, summaryMessage.ID, keptAt-1); stampErr != nil || !applied {
-			cleanupErr := c.host.compactionMessages().Delete(commitCtx, summaryMessage.ID)
+			cleanupErr := c.host.CompactionMessages().Delete(commitCtx, summaryMessage.ID)
 			if recovery {
 				if stampErr == nil && !applied {
 					stampErr = errors.New("set sliding summary timestamp: no matching summary row updated")
@@ -795,9 +714,9 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 		}
 	}
 	if recovery && ctx.Err() != nil {
-		return provauth.CleanupUncommittedSummary(c.host.compactionMessages(), ctx, summaryMessage.ID, ctx.Err())
+		return provauth.CleanupUncommittedSummary(c.host.CompactionMessages(), ctx, summaryMessage.ID, ctx.Err())
 	}
-	if err := c.host.compactionSessions().SetSummaryAndUsage(commitCtx, freshSession.ID, summaryMessage.ID, 0, provauth.SummaryCompletionTokens(resp.Response.Usage, summaryMessage)); err != nil {
+	if err := c.host.CompactionSessions().SetSummaryAndUsage(commitCtx, freshSession.ID, summaryMessage.ID, 0, provauth.SummaryCompletionTokens(resp.Response.Usage, summaryMessage)); err != nil {
 		if recovery {
 			return errors.Join(err, accountRecovery())
 		}
@@ -810,7 +729,7 @@ func (c *recoveryComponent) runSummarizeSilentForRecovery(ctx context.Context, s
 	// replaces. A failure here is survivable — the summary already stands in
 	// for these rows, so the worst case is redundant history, not a hole.
 	for _, m := range toSummarise {
-		if delErr := c.host.compactionMessages().Delete(commitCtx, m.ID); delErr != nil {
+		if delErr := c.host.CompactionMessages().Delete(commitCtx, m.ID); delErr != nil {
 			slog.Warn("silent summarise: failed to delete old message", "id", m.ID, "err", delErr)
 		}
 	}
