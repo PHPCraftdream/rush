@@ -3,6 +3,8 @@ package agent
 import (
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 )
 
 func setSupervisionDefaultIntervalForTest(t *testing.T, d time.Duration) {
@@ -10,6 +12,6 @@ func setSupervisionDefaultIntervalForTest(t *testing.T, d time.Duration) {
 	if !testing.Testing() {
 		panic("setSupervisionDefaultIntervalForTest called outside a test binary")
 	}
-	old := supervisionIntervalNS.Swap(int64(d))
-	t.Cleanup(func() { supervisionIntervalNS.Store(old) })
+	old := supervision.SwapDefaultIntervalForTest(d)
+	t.Cleanup(func() { supervision.SwapDefaultIntervalForTest(old) })
 }

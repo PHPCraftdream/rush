@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
@@ -49,7 +50,7 @@ func drainCompletions(ch chan batchdispatch.AsyncCompletion) []batchdispatch.Asy
 func newBatchRuntimeCoordinator() *coordinator {
 	c := &coordinator{}
 	c.driverHints = newBatchDriverHints()
-	c.supervision = newSupervisionRegistry()
+	c.supervision = supervision.NewRegistry()
 	c.timeouts = newTimeoutService()
 	c.subAgentDrivers = toolwrap.NewRegistry()
 	return c

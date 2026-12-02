@@ -30,7 +30,7 @@ func TestExplicitDelegationRolesUseOnlyTheirTenantSlot(t *testing.T) {
 	for i, role := range []RequestedModelRole{"smart", "fast", "worker", "reviewer"} {
 		_, err := coord.runSubAgent(withCallCredentials(t.Context(), creds), subAgentParams{
 			Agent: child, SessionID: parent, AgentMessageID: "tenant-message", ToolCallID: fmt.Sprintf("tenant-call-%d", i),
-			Prompt: "p", SessionTitle: "tenant role", RequestedModelRole: role, slotModel: true,
+			Prompt: "p", SessionTitle: "tenant role", RequestedModelRole: role, SlotModel: true,
 		})
 		require.NoError(t, err)
 		require.Equal(t, "tenant-role", observed.SmartModel.ModelCfg.Provider)

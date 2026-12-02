@@ -839,31 +839,27 @@ func (ts *turnStream) handleStreamFailure(result *fantasy.AgentResult, err error
 //     getSessionMessages already loaded, so a DB write that raced ahead of
 //     the preamble does not appear both in history and in the splice (the
 //     DUPLICATION half).
-func (t *turnBudget) drainDueInjects(h contextBudgetHost, sessionID string, genID uint64, historyIDs map[string]struct{}) []message.Message {
-	due := h.getMailbox(sessionID).DrainInjects(genID)
+func (a *sessionAgent) drainDueInjects(sessionID string, genID uint64, historyIDs map[string]struct{}) []message.Message {
+	due := a.getMailbox(sessionID).DrainInjects(genID)
 	return turnstep.DedupInjects(due, historyIDs,
 		func(inj mailboxpkg.PendingInject) string { return inj.Msg.ID },
 		func(inj mailboxpkg.PendingInject) message.Message { return inj.Msg },
 	)
 }
 
-func (a *sessionAgent) handleWatchdogFire(cause watchdog.Cause, elapsed time.Duration, sessionID string, watchdogCauseVal *atomic.Int32, toolMaxDuration, idleTimeout time.Duration, smartModel Model) {
-	a.turnBudget.handleWatchdogFire(a, cause, elapsed, sessionID, watchdogCauseVal, toolMaxDuration, idleTimeout, smartModel)
-}
-
 // handleWatchdogFire is the EX-0H root route: the real fire-handler body
 // lives in the turnstep leaf as turnstep.HandleWatchdogFire (no state
 // instantiated there — everything is a parameter). This delegate forwards
-// the cause/durations/model snapshot unchanged and passes h.timeoutHardCapCfg
+// the cause/durations/model snapshot unchanged and passes a.timeoutHardCapCfg
 // as a method value, so the config read still happens only in the leaf's
 // watchdog.CauseHardCap branch, at the original point. See the leaf doc for the
 // full invariant commentary (first synchronous Store, sync capture, async
 // write, per-cause logs — all preserved verbatim).
-func (t *turnBudget) handleWatchdogFire(h contextBudgetHost, cause watchdog.Cause, elapsed time.Duration, sessionID string, watchdogCauseVal *atomic.Int32, toolMaxDuration, idleTimeout time.Duration, smartModel Model) {
+func (a *sessionAgent) handleWatchdogFire(cause watchdog.Cause, elapsed time.Duration, sessionID string, watchdogCauseVal *atomic.Int32, toolMaxDuration, idleTimeout time.Duration, smartModel Model) {
 	turnstep.HandleWatchdogFire(
 		cause, elapsed, sessionID, watchdogCauseVal,
 		toolMaxDuration, idleTimeout,
 		agentcall.Model(smartModel), // Model = agentcall.Model alias
-		h.timeoutHardCapCfg,
+		a.timeoutHardCapCfg,
 	)
 }

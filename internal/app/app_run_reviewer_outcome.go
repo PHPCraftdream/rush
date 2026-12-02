@@ -18,13 +18,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
@@ -654,102 +654,48 @@ func messageText(msg message.Message) string {
 	return b.String()
 }
 
-// Durable-drain assistant identity reconciliation helpers, split out of
-// app_run_reviewer.go (2026-09-23, file-size ratchet) as a pure move -- no
-// behavior change, same package.
-type drainCompletion struct {
-	result              runq.DrainResult
-	err                 error
-	recorder            *agent.CallResultRecorder
-	originalOwner       *agent.CallResultRecorder
-	assistantIDs        map[string]struct{}
-	terminalAssistantID string
-}
-
-func cloneAssistantIDSet(ids map[string]struct{}) map[string]struct{} {
-	if len(ids) == 0 {
-		return nil
-	}
-	clone := make(map[string]struct{}, len(ids))
-	for id := range ids {
-		clone[id] = struct{}{}
-	}
-	return clone
-}
-
-func recordDrainAssistantIDs(
-	mu *sync.Mutex,
-	recorder *agent.CallResultRecorder,
-	confirmed map[string]struct{},
-	baseline map[string]struct{},
-	ids map[string]struct{},
-	terminalID string,
-) string {
-	mu.Lock()
-	defer mu.Unlock()
-	for id := range ids {
-		if id == "" {
-			continue
-		}
-		if _, existed := baseline[id]; existed {
-			continue
-		}
-		confirmed[id] = struct{}{}
-		recorder.RecordConfirmed(id)
-	}
-	if terminalID == "" {
-		return ""
-	}
-	if _, exists := ids[terminalID]; !exists {
-		return ""
-	}
-	if _, existed := baseline[terminalID]; existed {
-		return ""
-	}
-	if _, confirmedTerminal := confirmed[terminalID]; !confirmedTerminal {
-		return ""
-	}
-	recorder.RecordConfirmed(terminalID)
-	return terminalID
-}
+// drainCompletion is the root-package identity alias for the durable-drain
+// completion envelope that moved to internal/app/apprun (P2b); the loop and
+// tests below keep reading it under the old lowercase name.
+type drainCompletion = apprun.DrainCompletion
 
 func (s *executeRunLoop) adoptDrainIdentity(completion drainCompletion) bool {
-	if completion.result != runq.DrainComplete || completion.recorder == nil {
-		s.eventOwner = completion.originalOwner
+	if completion.Result != runq.DrainComplete || completion.Recorder == nil {
+		s.eventOwner = completion.OriginalOwner
 		return false
 	}
-	identity := completion.recorder.Resolve()
-	if identity == "" || len(completion.assistantIDs) == 0 {
-		s.eventOwner = completion.originalOwner
+	identity := completion.Recorder.Resolve()
+	if identity == "" || len(completion.AssistantIDs) == 0 {
+		s.eventOwner = completion.OriginalOwner
 		return false
 	}
-	if _, confirmedTerminal := completion.assistantIDs[completion.terminalAssistantID]; !confirmedTerminal {
-		s.eventOwner = completion.originalOwner
+	if _, confirmedTerminal := completion.AssistantIDs[completion.TerminalAssistantID]; !confirmedTerminal {
+		s.eventOwner = completion.OriginalOwner
 		return false
 	}
-	if identity != completion.terminalAssistantID || !completion.recorder.Owns(identity) {
-		s.eventOwner = completion.originalOwner
+	if identity != completion.TerminalAssistantID || !completion.Recorder.Owns(identity) {
+		s.eventOwner = completion.OriginalOwner
 		return false
 	}
-	recordedIDs := completion.recorder.IDs()
-	if len(recordedIDs) != len(completion.assistantIDs) {
-		s.eventOwner = completion.originalOwner
+	recordedIDs := completion.Recorder.IDs()
+	if len(recordedIDs) != len(completion.AssistantIDs) {
+		s.eventOwner = completion.OriginalOwner
 		return false
 	}
-	for id := range completion.assistantIDs {
-		if id == "" || !completion.recorder.Owns(id) {
-			s.eventOwner = completion.originalOwner
+	for id := range completion.AssistantIDs {
+		if id == "" || !completion.Recorder.Owns(id) {
+			s.eventOwner = completion.OriginalOwner
 			return false
 		}
 	}
 	for id := range recordedIDs {
-		if _, confirmed := completion.assistantIDs[id]; !confirmed {
-			s.eventOwner = completion.originalOwner
+		if _, confirmed := completion.AssistantIDs[id]; !confirmed {
+			s.eventOwner = completion.OriginalOwner
 			return false
 		}
 	}
-	s.callResultRec = completion.recorder
-	s.eventOwner = completion.recorder
+	s.callResultRec = completion.Recorder
+	s.eventOwner = completion.Recorder
 	return true
 }
 
@@ -864,4 +810,71 @@ func subAgentSummaryStats(env RunEnv, ctx context.Context, parentSessionID strin
 		totalChars += len(text)
 	}
 	return count, totalChars
+}
+
+// RunTimeoutError carries the owned deadline and exact continuation command.
+// CommittedResult reports that the invocation had already finished cleanly
+// (result envelope, no error) before the deadline was noticed: the run exits
+// timed out, but the envelope still carries that committed answer -- the
+// timeout reports how the RUN ended, it never erases a committed turn's
+// outcome (see cliLoop.turnCanceled, which adopts it).
+type RunTimeoutError struct {
+	Cause           *agent.RunTimeoutCause
+	ResumeCommand   string
+	CommittedResult bool
+}
+
+func (e *RunTimeoutError) Error() string { return e.Cause.Error() }
+func (e *RunTimeoutError) Unwrap() error { return e.Cause }
+
+func runResumeRole(role string) string {
+	return shellQuoteRunRole(role)
+}
+
+// classifyRunTimeout maps an owned run deadline onto the timeout exit: the
+// envelope gains the timeout reason/error/resume metadata and the caller gets
+// a *RunTimeoutError. A clean invocation outcome (err == nil with an envelope)
+// keeps its answer in the envelope and is flagged CommittedResult on the
+// error, so the loop can still adopt it; failed or envelope-less turns are
+// never marked committed.
+func classifyRunTimeout(ctx context.Context, final *RunResult, err error, sessionID, role string) (*RunResult, error) {
+	if ctx.Err() == nil {
+		return final, err
+	}
+	resume := ""
+	if sessionID != "" {
+		resume = fmt.Sprintf("rush run --role %s --session %s", runResumeRole(role), sessionID)
+	}
+	// Idempotent: several defers classify (the loop exit, both ExecuteRun
+	// defers). A repeat keeps the error, and so its CommittedResult, but
+	// re-asserts the envelope: the loop's cancel exit may have overwritten
+	// the reason with "canceled" in between.
+	var timeoutErr *RunTimeoutError
+	if errors.As(err, &timeoutErr) {
+		if timeoutErr.ResumeCommand == "" {
+			timeoutErr.ResumeCommand = resume
+		}
+	} else {
+		var cause *agent.RunTimeoutCause
+		if !errors.As(context.Cause(ctx), &cause) {
+			return final, err
+		}
+		committed := err == nil && final != nil
+		timeoutErr = &RunTimeoutError{Cause: cause, ResumeCommand: resume, CommittedResult: committed}
+	}
+	if final == nil {
+		final = &RunResult{SessionID: sessionID, ToolCalls: []ToolCallStat{}}
+	}
+	final.ExitReason = "timeout"
+	final.Error = timeoutErr.Error()
+	final.ResumeCommand = timeoutErr.ResumeCommand
+	return final, timeoutErr
+}
+
+// runTimeoutCommitted reports whether err is the timeout of a run whose turn
+// had already committed a clean result before the deadline was noticed; only
+// such a timeout may be traded for the committed answer.
+func runTimeoutCommitted(err error) bool {
+	var timeoutErr *RunTimeoutError
+	return errors.As(err, &timeoutErr) && timeoutErr.CommittedResult
 }

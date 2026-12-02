@@ -299,8 +299,12 @@ func TestKtavArtifactCatalogFetchedAtUntouched(t *testing.T) {
 // inside the journal bytes never reaches diagnostics.
 func TestKtavArtifactSharedStartupDeadline(t *testing.T) {
 	ktavSetupLoadMigrationTest(t, true)
-	// Room for three slot migrations with fsync on slow Windows runners.
-	_, restoreBudget := setKtavMigrationBudgetForTest(2 * time.Second)
+	// Room for three slot migrations with fsync on slow Windows runners: the
+	// 2 s budget was exhausted by a loaded CI runner (rush.ktav publish hit
+	// "after-record: context deadline exceeded"). Stay well below the 30 s
+	// codexRefreshLockWait so the recovery re-lock deadline still falls outside
+	// the window checked below.
+	_, restoreBudget := setKtavMigrationBudgetForTest(10 * time.Second)
 	t.Cleanup(restoreBudget)
 
 	dir := canonicalArtifactTempDir(t)
@@ -378,7 +382,7 @@ func TestKtavArtifactSharedStartupDeadline(t *testing.T) {
 		inWindow++
 	}
 	require.GreaterOrEqual(t, inWindow, 1, "at least one artifact conversion acquired its lock under Load's shared startup deadline")
-	require.Less(t, elapsed, 5*time.Second, "no fresh per-file timeout may be added")
+	require.Less(t, elapsed, getKtavMigrationBudgetForTest(), "Load must finish inside its shared startup budget")
 
 	require.Contains(t, logs.String(), "deferred")
 	require.NotContains(t, logs.String(), ktavArtifactJournalSecret, "journal bytes must never reach diagnostics")
