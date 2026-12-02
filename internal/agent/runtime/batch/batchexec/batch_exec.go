@@ -1,4 +1,4 @@
-package agent
+package batchexec
 
 import (
 	"context"
@@ -9,10 +9,10 @@ import (
 	"sync"
 
 	"charm.land/fantasy"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -21,18 +21,18 @@ import (
 	"github.com/google/uuid"
 )
 
-// batchLeafPayload is the JSON carried in jobbatch.TaskSpec.Payload for every
+// LeafPayload is the JSON carried in jobbatch.TaskSpec.Payload for every
 // kind. Input is the model's tool input exactly as the policy leaf expects it.
 // RegistryID and Policy are the R11C ingress transport: when set, leaf
 // resolution is keyed by the invocation's pinned registry identity, never by
 // session, and Policy carries the invocation's immutable executor context.
-type batchLeafPayload struct {
-	Tool       string                  `json:"tool"`
-	ToolCallID string                  `json:"tool_call_id"`
-	SessionID  string                  `json:"session_id"`
-	Input      json.RawMessage         `json:"input"`
-	RegistryID string                  `json:"registry_id,omitempty"`
-	Policy     *batchLeafPolicyContext `json:"policy,omitempty"`
+type LeafPayload struct {
+	Tool       string          `json:"tool"`
+	ToolCallID string          `json:"tool_call_id"`
+	SessionID  string          `json:"session_id"`
+	Input      json.RawMessage `json:"input"`
+	RegistryID string          `json:"registry_id,omitempty"`
+	Policy     *PolicyContext  `json:"policy,omitempty"`
 	// SelectedRoleContract is the trusted admission-time selection for this
 	// agent leaf, separate from the inherited parent ceiling in Policy.
 	SelectedRoleContract *session.RoleContract `json:"selected_role_contract,omitempty"`
@@ -57,98 +57,102 @@ type batchLeafPayload struct {
 	// (batch_timeout_checkin.go) computes due = created_at + seconds. The
 	// scanner reads this JSON shape from batch_nodes.task_payload; the json
 	// tags are a cross-package contract, do not rename them.
-	Timeout *batchLeafTimeoutSpec `json:"timeout,omitempty"`
+	Timeout *LeafTimeoutSpec `json:"timeout,omitempty"`
 	// AgentDepth is the trusted parent budget remaining for an agent leaf.
 	AgentDepth *int `json:"agent_depth,omitempty"`
-	// diskProvider is the in-process resolution of Policy.DiskBindingID,
+	// DiskProvider is the in-process resolution of Policy.DiskBindingID,
 	// stamped by the executor router before family start; never serialized.
-	diskProvider tools.DiskProvider `json:"-"`
+	DiskProvider tools.DiskProvider `json:"-"`
 }
 
-// batchLeafTimeoutSpec is the durable payload form of a wake_only intent.
-type batchLeafTimeoutSpec struct {
+// LeafTimeoutSpec is the durable payload form of a wake_only intent.
+type LeafTimeoutSpec struct {
 	Kind    string `json:"kind"`    // always "wake_only" today
 	Seconds int    `json:"seconds"` // originally requested duration
 }
 
-type batchLeafEnv struct {
-	OutputCache *batchOutputCache
+type LeafEnv struct {
+	OutputCache OutputStore
 	// Leaves resolves a pinned policy-leaf registry by identity.
 	Leaves       func(sessionID string) (*toolwrap.PolicyLeafRegistry, error)
-	DiskBindings *DiskProviderRegistry
+	DiskBindings DiskBindingRegistry
 	// Ingress lazily resolves the App-owned BatchWorkIngress (R12-H2 P1-4):
 	// the agent family passes it onto the run request so the driver resolves
 	// pinned leaves through the invocation's authority, never the process
 	// global. It is a function because the ingress is bound to the runtime
 	// only after install (BindRuntimeIngress); an eager value copy would
 	// capture nil forever.
-	Ingress func() BatchWorkIngress
+	Ingress func() WorkIngress
+	// Ports carries the injected host capability set (see LeafPorts in
+	// leaf_ports.go); the host stamps it before handing the env to
+	// NewExecutor. There is deliberately no package-global host var.
+	Ports LeafPorts
 }
 
-// batchLeafFamily executes one kind. start follows jobbatch.Executor.Start:
+// LeafFamily executes one kind. Start follows jobbatch.Executor.Start:
 // a non-nil error means no execution exists; report is called exactly once
 // after the execution has really stopped.
-type batchLeafFamily interface {
-	start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error)
+type LeafFamily interface {
+	Start(ctx context.Context, env LeafEnv, l jobbatch.Launch, p LeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error)
 }
 
-// batchExecutor adapts the host's post-construction execution decorator to the
+// Executor adapts the host's post-construction execution decorator to the
 // dispatch router. Installation sets the decorator before publishing the executor.
-type batchExecutor struct {
-	router            batchdispatch.Executor[batchLeafEnv, batchLeafPayload]
-	decorateExecution func(jobbatch.Execution) jobbatch.Execution
+type Executor struct {
+	router            batchdispatch.Executor[LeafEnv, LeafPayload]
+	DecorateExecution func(jobbatch.Execution) jobbatch.Execution
 }
 
-var _ jobbatch.Executor = (*batchExecutor)(nil)
+var _ jobbatch.Executor = (*Executor)(nil)
 
-func newBatchExecutor(env batchLeafEnv, families map[string]batchLeafFamily) *batchExecutor {
+func NewExecutor(env LeafEnv, families map[string]LeafFamily) *Executor {
 	router := batchdispatch.NewExecutor(
 		env,
-		func(kind string) (batchdispatch.LeafFamily[batchLeafEnv, batchLeafPayload], bool) {
+		func(kind string) (batchdispatch.LeafFamily[LeafEnv, LeafPayload], bool) {
 			f, ok := families[kind]
 			if !ok {
 				return nil, false
 			}
-			return f.start, true
+			return f.Start, true
 		},
-		prepareBatchLeaf,
-		batchexec.WithBindingLease,
+		prepareLeaf,
+		WithBindingLease,
 		func(code string, err error) error { return batchdispatch.NewStartError(code, err) },
-		ErrDiskProviderUnavailable,
+		env.Ports.ErrDiskProviderUnavailable,
 	)
-	return &batchExecutor{router: router}
+	return &Executor{router: router}
 }
 
-func (e *batchExecutor) Start(ctx context.Context, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+func (e *Executor) Start(ctx context.Context, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
 	router := e.router
-	router.DecorateExecution = e.decorateExecution
+	router.DecorateExecution = e.DecorateExecution
 	return router.Start(ctx, l, report)
 }
 
-func prepareBatchLeaf(ctx context.Context, env batchLeafEnv, raw json.RawMessage) (batchLeafPayload, func(), error) {
-	var p batchLeafPayload
+func prepareLeaf(ctx context.Context, env LeafEnv, raw json.RawMessage) (LeafPayload, func(), error) {
+	var p LeafPayload
 	if err := json.Unmarshal(raw, &p); err != nil || p.Tool == "" || p.SessionID == "" {
 		return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, errors.New("payload needs tool, session_id and input"))
 	}
 	if p.Tool == modelkit.AgentToolName {
-		if err := validateAgentRoleInput(p.Input); err != nil {
+		if err := env.Ports.ValidateAgentRoleInput(p.Input); err != nil {
 			return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, err)
 		}
 		var requested struct {
-			Role RequestedModelRole `json:"role"`
+			Role agentcall.RequestedModelRole `json:"role"`
 		}
 		if err := json.Unmarshal(p.Input, &requested); err != nil {
 			return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, err)
 		}
 		if requested.Role != "" && !requested.Role.Builtin() {
 			if p.SelectedRoleContract == nil || p.SelectedRoleContract.Name != string(requested.Role) {
-				return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, fmt.Errorf("%w: selected custom role snapshot missing or mismatched", ErrAgentRoleMismatch))
+				return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, fmt.Errorf("%w: selected custom role snapshot missing or mismatched", agentcall.ErrAgentRoleMismatch))
 			}
 		} else if p.SelectedRoleContract != nil {
-			return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, fmt.Errorf("%w: custom snapshot supplied for built-in or omitted role", ErrAgentRoleMismatch))
+			return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, fmt.Errorf("%w: custom snapshot supplied for built-in or omitted role", agentcall.ErrAgentRoleMismatch))
 		}
 	} else if p.SelectedRoleContract != nil {
-		return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, fmt.Errorf("%w: custom role snapshot on non-agent leaf", ErrAgentRoleMismatch))
+		return p, nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, fmt.Errorf("%w: custom role snapshot on non-agent leaf", agentcall.ErrAgentRoleMismatch))
 	}
 	if p.Policy != nil && p.Policy.RoleContract != nil {
 		if err := p.Policy.RoleContract.Validate(); err != nil {
@@ -178,7 +182,7 @@ func prepareBatchLeaf(ctx context.Context, env batchLeafEnv, raw json.RawMessage
 	// A required provider dependency is never accepted with only the
 	// legacy boolean/free-text marker; this avoids OS-disk promotion.
 	if p.Policy != nil && (p.Policy.DiskProvider || strings.TrimSpace(p.Policy.CustomDisk) != "") && p.Policy.DiskBindingID == "" {
-		return p, nil, batchdispatch.NewStartError(batchdispatch.CodeNoBinding, ErrDiskProviderUnavailable)
+		return p, nil, batchdispatch.NewStartError(batchdispatch.CodeNoBinding, env.Ports.ErrDiskProviderUnavailable)
 	}
 	// Execution owner (R12-H2 §1.2): acquired BEFORE resolving leaves or
 	// starting any side effect. One key per accepted execution — instance
@@ -191,7 +195,7 @@ func prepareBatchLeaf(ctx context.Context, env batchLeafEnv, raw json.RawMessage
 	var execRelease func()
 	if p.RegistryID != "" {
 		if env.DiskBindings == nil {
-			return p, nil, batchdispatch.NewStartError(batchdispatch.CodeNoBinding, ErrDiskProviderUnavailable)
+			return p, nil, batchdispatch.NewStartError(batchdispatch.CodeNoBinding, env.Ports.ErrDiskProviderUnavailable)
 		}
 		bindingID := ""
 		if p.Policy != nil {
@@ -202,17 +206,17 @@ func prepareBatchLeaf(ctx context.Context, env batchLeafEnv, raw json.RawMessage
 				}
 			}
 		}
-		execKey := diskOwnerKey{kind: diskOwnerExecution, instance: uuid.NewString(), bindingID: bindingID, registryID: p.RegistryID}
-		if err := env.DiskBindings.acquire(execKey); err != nil {
+		execKey := ExecutionOwnerKey{Instance: uuid.NewString(), BindingID: bindingID, RegistryID: p.RegistryID}
+		if err := env.Ports.AcquireExecutionOwner(env.DiskBindings, execKey); err != nil {
 			return p, nil, batchdispatch.NewStartError(batchdispatch.CodeNoBinding, err)
 		}
 		var once sync.Once
-		execRelease = func() { once.Do(func() { env.DiskBindings.release(execKey) }) }
+		execRelease = func() { once.Do(func() { env.Ports.ReleaseExecutionOwner(env.DiskBindings, execKey) }) }
 		if bindingID != "" {
 			registry, err := env.Leaves(p.RegistryID)
 			if err != nil || registry == nil || !registry.HasToolset(p.Policy.RestrictedToolset) {
 				if err == nil {
-					err = ErrDiskProviderUnavailable
+					err = env.Ports.ErrDiskProviderUnavailable
 				}
 				execRelease()
 				return p, nil, batchdispatch.NewStartError(batchdispatch.CodeNoBinding, err)
@@ -228,7 +232,7 @@ func prepareBatchLeaf(ctx context.Context, env batchLeafEnv, raw json.RawMessage
 				execRelease()
 				return p, nil, batchdispatch.NewStartError(batchdispatch.CodeNoBinding, err)
 			}
-			p.diskProvider = provider
+			p.DiskProvider = provider
 		}
 	}
 	return p, execRelease, nil
@@ -237,7 +241,7 @@ func prepareBatchLeaf(ctx context.Context, env batchLeafEnv, raw json.RawMessage
 // Leaf resolution identity comes from batchdispatch.LeafLookupID: the
 // invocation's pinned registry identity when present, else the legacy
 // session-keyed lookup.
-func (env batchLeafEnv) resolveLeaf(p batchLeafPayload) (fantasy.AgentTool, error) {
+func (env LeafEnv) ResolveLeaf(p LeafPayload) (fantasy.AgentTool, error) {
 	if env.Leaves == nil {
 		return nil, batchdispatch.NewStartError(batchdispatch.CodeNoLeaf, errors.New("no toolset provider"))
 	}
@@ -252,23 +256,23 @@ func (env batchLeafEnv) resolveLeaf(p batchLeafPayload) (fantasy.AgentTool, erro
 	return tool, nil
 }
 
-// batchArgvFamily is inert until explicitly registered with a batchExecutor.
+// ArgvFamily is inert until explicitly registered with an Executor.
 // It uses the pinned policy leaf, never a raw run_command factory.
-type batchArgvFamily struct{}
+type ArgvFamily struct{}
 
-var _ batchLeafFamily = batchArgvFamily{}
+var _ LeafFamily = ArgvFamily{}
 
-func (batchArgvFamily) start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+func (ArgvFamily) Start(ctx context.Context, env LeafEnv, l jobbatch.Launch, p LeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if p.Tool != tools.RunCommandToolName {
 		return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, errors.New("argv requires run_command"))
 	}
-	if p.Policy != nil && p.Policy.RoleContract != nil && !roleContractAllowsTool(p.Policy.RoleContract, p.Tool) {
+	if p.Policy != nil && p.Policy.RoleContract != nil && !env.Ports.RoleContractAllowsTool(p.Policy.RoleContract, p.Tool) {
 		return nil, batchdispatch.NewStartError(batchdispatch.CodeNoLeaf, fmt.Errorf("role tool denied: %s", p.Tool))
 	}
-	leaf, err := env.resolveLeaf(p)
+	leaf, err := env.ResolveLeaf(p)
 	if err != nil {
 		return nil, err
 	}
@@ -283,45 +287,45 @@ func (batchArgvFamily) start(ctx context.Context, env batchLeafEnv, l jobbatch.L
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	// R11F round-2 (P1-5c): the PINNED policy wins — rebuilt exclusively
 	// from the payload's immutable policy transport.
-	runCtx = batchLeafRunContext(runCtx, p)
+	runCtx = env.Ports.LeafRunContext(runCtx, p)
 	if p.Policy != nil && p.Policy.RoleContract != nil {
 		runCtx = toolwrap.WithRoleToolContract(runCtx, p.Policy.RoleContract)
 	}
 	if p.SelectedRoleContract != nil {
-		runCtx = WithSelectedRoleContract(runCtx, p.SelectedRoleContract)
+		runCtx = env.Ports.WithSelectedRoleContract(runCtx, p.SelectedRoleContract)
 	}
-	e := newRetainedArgv(cancel, env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID))
+	e := NewRetainedArgv(cancel, env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID))
 	runCtx = e.WithArgvHandle(runCtx)
 	go e.Run(runCtx, leaf, fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}, report)
 	return e, nil
 }
 
-func newRetainedArgv(cancel context.CancelFunc, cache *batchOutputCache, id, root jobbatch.ID) *batchexec.ArgvExecution {
-	output := batchExecutionOutput(cache, id, root, batchmeta.OutputCursorArgvRestart)
-	var capture func(batchexec.ArgvHandle)
+func NewRetainedArgv(cancel context.CancelFunc, cache OutputStore, id, root jobbatch.ID) *ArgvExecution {
+	output := ExecutionOutput(cache, id, root, batchmeta.OutputCursorArgvRestart)
+	var capture func(ArgvHandle)
 	if cache != nil {
-		capture = func(p batchexec.ArgvHandle) {
-			_ = batchOutputCapture(cache, id, root, batchArgvOutputReader{p}, batchmeta.OutputCursorArgvRestart)
+		capture = func(p ArgvHandle) {
+			_ = cache.Capture(id, root, ArgvOutputReader{p}, batchmeta.OutputCursorArgvRestart)
 		}
 	}
-	return batchexec.NewArgv(cancel, output, capture)
+	return NewArgv(cancel, output, capture)
 }
 
-type batchShellFamily struct{}
+type ShellFamily struct{}
 
-var _ batchLeafFamily = batchShellFamily{}
+var _ LeafFamily = ShellFamily{}
 
-func (batchShellFamily) start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+func (ShellFamily) Start(ctx context.Context, env LeafEnv, l jobbatch.Launch, p LeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if p.Tool != tools.BashToolName {
 		return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, errors.New("shell kind requires bash"))
 	}
-	if p.Policy != nil && p.Policy.RoleContract != nil && !roleContractAllowsTool(p.Policy.RoleContract, p.Tool) {
+	if p.Policy != nil && p.Policy.RoleContract != nil && !env.Ports.RoleContractAllowsTool(p.Policy.RoleContract, p.Tool) {
 		return nil, batchdispatch.NewStartError(batchdispatch.CodeNoLeaf, fmt.Errorf("role tool denied: %s", p.Tool))
 	}
-	leaf, err := env.resolveLeaf(p)
+	leaf, err := env.ResolveLeaf(p)
 	if err != nil {
 		return nil, err
 	}
@@ -331,26 +335,36 @@ func (batchShellFamily) start(ctx context.Context, env batchLeafEnv, l jobbatch.
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	// R11F round-2 (P1-5c): the PINNED policy wins — rebuilt exclusively
 	// from the payload's immutable policy transport.
-	runCtx = batchLeafRunContext(runCtx, p)
+	runCtx = env.Ports.LeafRunContext(runCtx, p)
 	if p.Policy != nil && p.Policy.RoleContract != nil {
 		runCtx = toolwrap.WithRoleToolContract(runCtx, p.Policy.RoleContract)
 	}
 	if p.SelectedRoleContract != nil {
-		runCtx = WithSelectedRoleContract(runCtx, p.SelectedRoleContract)
+		runCtx = env.Ports.WithSelectedRoleContract(runCtx, p.SelectedRoleContract)
 	}
-	e := newRetainedShell(cancel, env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID))
+	e := NewRetainedShell(cancel, env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID))
 	runCtx = e.WithShellHandle(runCtx)
 	go e.Run(runCtx, leaf, fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}, report)
 	return e, nil
 }
 
-func newRetainedShell(cancel context.CancelFunc, cache *batchOutputCache, id, root jobbatch.ID) *batchexec.ShellExecution {
-	output := batchExecutionOutput(cache, id, root, batchmeta.OutputCursorClamp)
+func NewRetainedShell(cancel context.CancelFunc, cache OutputStore, id, root jobbatch.ID) *ShellExecution {
+	output := ExecutionOutput(cache, id, root, batchmeta.OutputCursorClamp)
 	var capture func(jobbatch.OutputReader)
 	if cache != nil {
 		capture = func(reader jobbatch.OutputReader) {
-			_ = batchOutputCapture(cache, id, root, reader, batchmeta.OutputCursorClamp)
+			_ = cache.Capture(id, root, reader, batchmeta.OutputCursorClamp)
 		}
 	}
-	return batchexec.NewShell(cancel, output, capture)
+	return NewShell(cancel, output, capture)
+}
+
+// ExecutionOutput builds the leaf Output over the host output-cache port;
+// body preserved from agent.batchExecutionOutput (batch_exec_agent.go).
+func ExecutionOutput(cache OutputStore, id, root jobbatch.ID, contract batchmeta.OutputCursorContract) Output {
+	output := Output{Result: batchdispatch.ResultFromResponse}
+	if cache != nil {
+		output.Store = func(chunk jobbatch.OutputChunk) { cache.PutForContract(id, root, chunk, contract) }
+	}
+	return output
 }
