@@ -82,7 +82,7 @@ func TestRestartOrphanedWithRetry_OutboxFallbackGetsOwnContext(t *testing.T) {
 		MaxOutputTokens: 100,
 	}
 
-	retryErr := sa.restartOrphanedWithRetry([]SessionAgentCall{call})
+	retryErr := sa.RestartOrphanedWithRetry([]SessionAgentCall{call})
 	require.Error(t, retryErr, "enqueue fails unconditionally, so restartOrphanedWithRetry must report an error")
 
 	require.NotNil(t, tracking.enqueueCtxDone, "EnqueueRunQueueEntry must have been called with a context")
