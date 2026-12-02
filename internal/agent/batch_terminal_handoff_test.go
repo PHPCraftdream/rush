@@ -71,7 +71,7 @@ type terminalHandoffRetention struct {
 
 func assertHandoff(t *testing.T, cache *batchOutputCache, retained map[jobbatch.ID][]terminalHandoffRetention, id, root jobbatch.ID, want string) {
 	t.Helper()
-	chunk, _, _, _, ok := cache.readWithMetadata(id, 0)
+	chunk, _, _, _, ok := cache.ReadWithMetadata(id, 0)
 	if !ok || string(chunk.Data) != want {
 		t.Fatalf("cache handoff for %s: got %q, %v; want %q", id, chunk.Data, ok, want)
 	}
@@ -85,8 +85,8 @@ func TestBatchTerminalOutputHandoffBeforeReport(t *testing.T) {
 	// the executor's root, not a root reconstructed from the retained ID.
 	const root jobbatch.ID = "handoff-root"
 	retained := make(map[jobbatch.ID][]terminalHandoffRetention)
-	store := cache.leaf().PutForContract
-	cache.retain = func(id, root jobbatch.ID, chunk jobbatch.OutputChunk, contract batchmeta.OutputCursorContract) {
+	store := cache.Leaf().PutForContract
+	cache.Retain = func(id, root jobbatch.ID, chunk jobbatch.OutputChunk, contract batchmeta.OutputCursorContract) {
 		store(id, root, chunk, contract)
 		retained[id] = append(retained[id], terminalHandoffRetention{root: root, data: string(chunk.Data)})
 	}
@@ -370,7 +370,7 @@ func TestBatchTerminalCaptureLiveCacheParity(t *testing.T) {
 				if !has {
 					t.Fatalf("missing live chunk at cursor %d", cursor)
 				}
-				cached, _, _, _, found := cache.readWithMetadata(tc.id, cursor)
+				cached, _, _, _, found := cache.ReadWithMetadata(tc.id, cursor)
 				if !found {
 					t.Fatalf("%s: cache miss at cursor %d", tc.id, cursor)
 				}

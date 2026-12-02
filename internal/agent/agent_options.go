@@ -2,28 +2,29 @@ package agent
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"log/slog"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/subagents"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
+
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
-	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
-	callbeat "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
-	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/google/uuid"
 )
 
 type SessionAgentOptions struct {
@@ -286,399 +287,566 @@ func (a *sessionAgent) effectiveIdleTimeoutForCall(call *CallOptions) time.Durat
 	return streamIdleTimeoutDefault
 }
 
-// NewFinalizationBindScopeHook builds the driver-start BindScope hook (lane
-// L4). The returned hook binds the finalization scope of one logical call
-// from an already trusted capability: it resolves the call identity through
-// finalizationLogicalIdentity, refuses any conflict with that capability
-// (fail-closed), and installs the trusted authorities in the driver registry
-// through bindFinalizationDriverCall. A call without bound authorities is
-// inert and reports no error, matching the legacy flag-off behavior.
+// FormatAsyncCompletion makes a completed job visible to the model and UI.
+// It preserves the agent API; batchmeta owns the formatting rules.
+func FormatAsyncCompletion(completion batchdispatch.AsyncCompletion) string {
+	return batchmeta.FormatAsyncCompletion(completion)
+}
+
+// Package agent inline-window constant and test seam: the A14 inline-window
+// constant, kept here because the batch runtime and the app test harness
+// consume it. The seam is REAL: a coordinator carries a disable flag the
+// batch tool arming (batch_install_tools.go) resolves through its binding.
+// SetInlineWindowForTest zeroes (on=false) or restores (on=true) the
+// coordinator's inline window -- the A14 test seam: 0 = the pre-A14
+// "started" flow, byte for byte. package app's e2e harnesses disable it
+// for scenarios whose scripts match the literal "Async ... started" text or
+// count pulled notices; the window-on e2e re-enables it explicitly.
+// Returns false for a coordinator with no window to set (test fakes).
+func SetInlineWindowForTest(c Coordinator, on bool) bool {
+	var set func(bool)
+	if s, ok := c.(inlineWindowSetter); ok {
+		set = s.setInlineWindowForTest
+	}
+	return installwire.SetInlineWindowForTest(set, on)
+}
+
+type inlineWindowSetter interface {
+	setInlineWindowForTest(on bool)
+}
+
+// setInlineWindowForTest zeroes (on=false) or restores (on=true) THIS
+// coordinator's inline window: the flag is consulted by the batch bash
+// arming (inlineWindowDisabledFor), which arms bash detached -- the pre-A14
+// "started" flow -- instead of with an escape window.
+func (c *coordinator) setInlineWindowForTest(on bool) {
+	c.inlineWindowDisabled.Store(!on)
+}
+
+// inlineWindowDisabledFor reports whether the coordinator bound to bind has
+// its inline window disabled (the SetInlineWindowForTest seam). A build with
+// no coordinator in scope (bind nil or unbound fixture) keeps the window.
+func inlineWindowDisabledFor(bind *batchCoordinatorBinding) bool {
+	return bind != nil && bind.coord != nil && bind.coord.inlineWindowDisabled.Load()
+}
+
+// bgArrivalInsertedSeam is a test-only hook called between the notice insert and
+// the slot decision of persistBGShellCompletion, still under bgArrival.
+var bgArrivalInsertedSeam atomic.Pointer[func()]
+
+// bgArrivalEnteredSeam is a test-only hook called with the session id as
+// persistBGShellCompletion is entered, before it takes bgArrival.
+var bgArrivalEnteredSeam atomic.Pointer[func(sessionID string)]
+
+// readTurnFactsGateSeam is a test-only hook called in readTurnFacts right
+// before it takes bgArrival: the seam between the DB half and the arrival
+// gate (what an over-cap completion can slip through).
+var readTurnFactsGateSeam atomic.Pointer[func()]
+
+type ctxMutex = subagents.ContextMutex
+
+// Queued-call build-ownership retention (Package L, round 2).
 //
-// The hook must be invoked in the frozen S1 order: after
-// restoreFinalizationCallContext validated the carried capability, and
-// before the first provider step. It never duplicates or replaces that
-// restore, and it changes identity transport only: frozen policy,
-// credentials, tools, budgets and model settings stay untouched.
-func NewFinalizationBindScopeHook(agent *sessionAgent) func(context.Context, SessionAgentCall) error {
-	return func(ctx context.Context, call SessionAgentCall) error {
-		if call.FinalizationAuthorities.Requirement() == nil {
-			return nil
-		}
-		if agent == nil {
-			return coresession.ErrAgentFinalizationDriverUnavailable
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		trusted, err := finalize.FinalizationLogicalIdentity(call.FinalizationAuthorities, call.SessionID, call.LogicalCallID)
-		if err != nil {
-			return err
-		}
-		if trusted != call.LogicalCallID {
-			return coresession.ErrAgentFinalizationChanged
-		}
-		return agent.bindFinalizationDriverCall(call)
-	}
+// An ordinary ExecuteRun call that loses the mailbox race is ACKNOWLEDGED as
+// queued, but its pinned toolset keeps only BORROWED construction ownership:
+// the tools were built into the sender's build scope (resolveSessionModels →
+// pinCallTools → newBatchWorkToolBuild), and the sender's deferred
+// callOpts.BuildScope.Close() (coordinator_run.go) releases that construction
+// as soon as the sender returns — long before the owner dispatcher promotes
+// the queued call and executes call.Tools directly (runTurn, agent_turn.go).
+// The promotion does not rebuild tools, so the queued turn's first batch
+// invocation acquires its root against a pruned construction record and
+// fails closed with the ErrDiskProviderUnavailable sentinel family.
+//
+// Round 2 closes that lifetime gap WITHOUT the round-1 hook: armQueuedBuildRetention
+// is invoked ONLY from mailbox.submit's enqueue branch — the moment the
+// mailbox accepts the call into submitted — never before the reservation
+// decision. A call that wins the reservation, is refused the inter-process
+// lock, or fails admission setup never acquires anything, so the round-1
+// leak (retained owners taken before the reservation, never released on
+// early refusal) is structurally impossible. The armed scope carries NO
+// OnQueueResolved hook (round-1 flaw B: the hook is a live-waiter marker and
+// must never be set on queued calls) — every queue-exit path instead calls
+// releaseQueuedBuildOwnership, which closes the marked scope exactly once.
+// The arm guard (armQueuedBuildRetention, queued_call_scope.go:86) READS
+// call.OnQueueResolved solely to SKIP calls whose scope is hook-managed
+// (the InterruptAndSend / runAwaitingAdmission family); the hook is never
+// written or invoked anywhere in this file.
+//
+// Round 4 states the lifetime invariant explicitly:
+//
+//	I1: a marked call that ENTERS Run is released on EVERY return of that
+//	    Run invocation (success, error, panic, refusal, shutdown) — the
+//	    entry defer deferReleaseRetainedRunScope, armed at the top of Run.
+//	I2: a marked call that leaves the queue WITHOUT running is released by
+//	    the queue-exit paths (clearAll, supersede safety net, orphan handoff
+//	    in restartOrphanedWithRetry, hardStop→drainOrReleaseFinal→orphan).
+//
+// pinnedBatchRegistryIDs delegates to the moved body
+// (runtime/bground.PinnedBatchRegistryIDs).
+func pinnedBatchRegistryIDs(list []fantasy.AgentTool) []string {
+	return bground.PinnedBatchRegistryIDs(list)
 }
 
-// restoreFinalizationCallContext preserves trusted capabilities across mailbox
-// handoffs without deriving authority from a session ID or driver generation.
-func (a *sessionAgent) restoreFinalizationCallContext(ctx context.Context, call *SessionAgentCall) (context.Context, error) {
-	if call == nil {
-		return nil, gate.ErrFinalizationFactsUnavailable
-	}
-	guardCtx, cancel := context.WithTimeout(ctx, a.effectiveSessionPreambleMaxDuration())
-	defer cancel()
-	validated, err := call.FinalizationAuthorities.RestoreCall(guardCtx, call.SessionID, call.LogicalCallID)
-	if err != nil {
-		return nil, err
-	}
-	call.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(validated)
-	// Preserve the caller's lifetime, not the bounded validation context.
-	return call.FinalizationAuthorities.Restore(ctx)
+// armQueuedBuildRetention gives one call that is being ACCEPTED INTO THE
+// MAILBOX'S SUBMITTED QUEUE its own independently owned build scope: ONE
+// additional Construction owner per pinned batch registry in call.Tools,
+// released when the scope closes. It is invoked ONLY from mailbox.submit's
+// enqueue branch, so a call that wins the reservation, is refused the
+// inter-process lock, or fails admission setup NEVER acquires anything --
+// the round-1 leak (retained owners taken before the reservation decision,
+// never released on early refusal) is structurally impossible here.
+//
+// No-ops (each deliberate):
+//   - Drains: the queue merge rule may drop an incoming Drain without any
+//     exit hook; arming one would leak.
+//   - FromDurableQueue calls: submit never enqueues them (their durable row
+//     is the retry path), so there is nothing to retain for.
+//   - FailIfSessionBusy calls: submit refuses them before the enqueue
+//     branch; the release helper would never run.
+//   - Calls already carrying OnQueueResolved (the InterruptAndSend /
+//     runAwaitingAdmission family): they already own a scope through
+//     ownDeferredCallScope with a hook-managed lifetime; NOT reusing
+//     OnQueueResolved for cleanup is the round-2 rule (flaw B), and these
+//     calls do not need a second retained scope.
+//   - No bound capability manager, or no pinned batchIngressTool registry
+//     in call.Tools: nothing to retain (OFF mode is byte-identical).
+//   - An already-marked copy (buildScopeRetained): re-queueing an armed
+//     copy must not double-acquire.
+//
+// Acquisition failure keeps today's fail-closed behavior: the call runs
+// and its first batch tool hits the same ErrDiskProviderUnavailable
+// sentinel -- never a silent fallback to shared tools or the OS disk.
+func (a *sessionAgent) armQueuedBuildRetention(call *SessionAgentCall) {
+	newQueuedCallScopeComponent(a).armQueuedBuildRetention(call)
 }
 
-// bindFinalizationIdentity changes only identity transport, not frozen policy,
-// credentials, tools, budgets, model settings or construction owners.
-func (a *sessionAgent) bindFinalizationDriverCall(call SessionAgentCall) error {
-	requirement := call.FinalizationAuthorities.Requirement()
-	if requirement == nil {
-		return nil
+type queuedBuildRetentionHost interface {
+	diskCapsRef() *DiskProviderRegistry
+}
+
+type queuedCallScopeComponent struct {
+	host queuedBuildRetentionHost
+}
+
+func newQueuedCallScopeComponent(a *sessionAgent) *queuedCallScopeComponent {
+	return &queuedCallScopeComponent{host: a}
+}
+
+func (q *queuedCallScopeComponent) armQueuedBuildRetention(call *SessionAgentCall) {
+	if call == nil || call.IsDrain || call.FromDurableQueue || call.FailIfSessionBusy || call.OnQueueResolved != nil || call.CallOptions == nil {
+		return
 	}
-	for _, identity := range requirement.Authorities {
-		if identity.SessionID != call.SessionID {
-			continue
+	if call.CallOptions.BuildScopeRetained {
+		return
+	}
+	caps := q.host.diskCapsRef()
+	if caps == nil {
+		return
+	}
+	ids := pinnedBatchRegistryIDs(call.Tools)
+	if len(ids) == 0 {
+		return
+	}
+	scope := newBuildResourceScope()
+	for _, id := range ids {
+		key := diskOwnerKey{kind: diskOwnerConstruction, instance: uuid.NewString(), registryID: id}
+		if err := caps.acquire(key); err != nil {
+			scope.Close()
+			return
 		}
-		if call.DriverGeneration == 0 {
-			if identity.NodeID != "" || call.FinalizationAuthorities.RequiresManagedDriver() || a.isSubAgent {
-				return coresession.ErrAgentFinalizationDriverUnavailable
+		scope.Register(func() { caps.release(key) })
+	}
+	owned := *call.CallOptions
+	owned.BuildScope = scope
+	owned.BuildScopeRetained = true
+	call.CallOptions = &owned
+}
+
+// RebuildSessionAgentCall reconstructs a full SessionAgentCall from SessionAgentCallData
+// for run queue pump execution (task #340, ROUND 3 migration).
+//
+// It reconstructs the live Model objects (with fantasy.LanguageModel and CatwalkCfg)
+// from the serialized ModelCfg using the coordinator's provider configs and catwalk registry.
+// ProviderOptions/Temperature/TopP/TopK/FrequencyPenalty/PresencePenalty are NOT
+// reconstructed here — they are pure functions of (Model, ProviderConfig) computed
+// via mergeCallOptions during normal execution path.
+//
+// R12-H2b §2.2 fence transfer: rowID is the leased run-queue entry's durable
+// id ("" for callers without one — the row-keyed Continuation holder release
+// then becomes a no-op). A row carrying a DiskRequirement resolves/acquires
+// its fence BEFORE scope canonicalization or any other step; a legacy row
+// marked HostDiskProvider with NO envelope fails closed terminal. A row
+// with neither envelope nor HostDiskProvider mark still consults the fence
+// with a nil source: a newly originated session-level continuation gets its
+// baseline from the persisted session metadata (§2.2), so a fenced session
+// cannot be restarted on the OS disk by an unmarked row. On success
+// the Continuation owner transfers to a fresh Call owner registered on the
+// rebuilt call's build scope; on ANY failure after acquisition both the prep
+// token and the row-keyed holder are released, so a refused row never leaks
+// the binding pin.
+func (c *coordinator) RebuildSessionAgentCall(ctx context.Context, rowID string, data coresession.SessionAgentCallData) (SessionAgentCall, error) {
+	authorities, authorityErr := c.restoreFinalizationQueuedCall(ctx, rowID, data)
+	if authorityErr != nil {
+		if data.DiskRequirement != nil {
+			releaseDurableContinuationOwner(c.diskCaps, data.DiskRequirement.BindingID, rowID)
+		}
+		return SessionAgentCall{}, &ErrCallAlreadyAttempted{Err: authorityErr}
+	}
+	// R12-H2b §2.2: a legacy row says a provider rode the call, but the
+	// envelope that names it does not exist — rebuilding could only mean
+	// OS disk. Terminal, so the pump never retries a row that can never
+	// succeed differently.
+	if data.DiskRequirement == nil && data.HostDiskProvider {
+		slog.Error("agent: refusing to rebuild a durable row marked host-disk-provider but carrying no resolvable execution requirement; rebuilding it would silently restart the turn on the real disk",
+			"session_id", data.SessionID, "logical_call_id", data.LogicalCallID)
+		return SessionAgentCall{}, &ErrCallAlreadyAttempted{
+			Err: fmt.Errorf("%w: durable row is marked host-disk-provider but carries no resolvable execution requirement (session=%s)", ErrDiskProviderUnavailable, data.SessionID),
+		}
+	}
+
+	// R12-H2b §2.2: resolve and acquire the fence FIRST, before scope
+	// canonicalization or model/tool work, so the binding cannot be pruned
+	// under the rebuild. The row-keyed Continuation holder (held by the
+	// durable producer since enqueue) is released here in BOTH outcomes —
+	// transfer-to-call below, or any refusal after this point.
+	var prep *preparedContinuation
+	if data.DiskRequirement != nil {
+		resolved, prepErr := c.PrepareContinuation(ctx, data.SessionID, data.DiskRequirement)
+		if prepErr != nil {
+			releaseDurableContinuationOwner(c.diskCaps, data.DiskRequirement.BindingID, rowID)
+			return SessionAgentCall{}, &ErrCallAlreadyAttempted{
+				Err: fmt.Errorf("%w: durable row's disk provider is unavailable (session=%s): %s", ErrDiskProviderUnavailable, data.SessionID, prepErr),
 			}
-			return nil
 		}
-		if a.coord == nil {
-			return coresession.ErrAgentFinalizationDriverUnavailable
+		prep = resolved
+	} else if !data.HostDiskProvider {
+		// R12-H2b §2.2 / acceptance 14: a provider-less unmarked continuation
+		// is fenced by the persisted session metadata. An unfenced session
+		// resolves (nil, nil) and leaves prep nil, so the rebuild is unchanged
+		// beyond one PK SELECT.
+		resolved, prepErr := c.PrepareContinuation(ctx, data.SessionID, nil)
+		if prepErr != nil {
+			return SessionAgentCall{}, &ErrCallAlreadyAttempted{
+				Err: fmt.Errorf("%w: unmarked continuation of a fenced session cannot resolve its provider (session=%s): %s", ErrDiskProviderUnavailable, data.SessionID, prepErr),
+			}
 		}
-		drivers := a.coord.SubAgentDrivers()
-		if drivers == nil {
-			return coresession.ErrAgentFinalizationDriverUnavailable
-		}
-		return drivers.BindFinalizationIdentity(a, call)
+		prep = resolved
 	}
-	return nil
-}
+	releasePrep := func() {
+		if prep == nil {
+			return
+		}
+		bindingID := prep.requirement.BindingID
+		prep.release()
+		releaseDurableContinuationOwner(c.diskCaps, bindingID, rowID)
+	}
 
-// rootFinalizationGeneration is the durable generation of a root run's
-// finalization record: one root incarnation, generation 1.
-const rootFinalizationGeneration = 1
-
-// startExecution is the Run entry (agent_run.go): the root bind, then the
-// wiring's driver start. A nil wiring (flag off) is the no-op pass-through:
-// the context, the call and a no-op cleanup come back unchanged.
-func (a *sessionAgent) startExecution(ctx context.Context, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
-	return a.finalizationWiring().bindRootFinalization(ctx, a, call)
-}
-
-// bindRootFinalization binds the owner's finalization record for a FRESH root
-// call: retire stale active incarnations of the session, bind identity
-// generation 1, carry the authority in the context and on the call, register
-// it in the process registry so runner-side batch commits can admit, then
-// run the existing driver start. A call that already carries a requirement
-// for its own session (descendants, queue-managed calls), a sub-agent call,
-// a driver-bound call, or a session without the finalization service skips
-// the bind and passes straight through. Rebinding an identity whose record
-// already left the active phases (an accepted rerun) applies no
-// finalization and reports no error: the call runs the legacy path. Every
-// other bind failure fails closed and refuses the run.
-func (w *finalizationWiring) bindRootFinalization(ctx context.Context, a *sessionAgent, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
-	if w == nil {
-		return ctx, call, func() {}, nil
-	}
-	if !rootBindEligible(a, call) {
-		return passThroughExecution(ctx, w, call)
-	}
-	svc, ok := a.sessions.(coresession.AgentFinalizationService)
-	if !ok {
-		return passThroughExecution(ctx, w, call)
-	}
-	if w.authorities == nil {
-		return nil, call, nil, errors.New("finalization wiring: authority registry unavailable")
-	}
-	if w.store == nil {
-		return nil, call, nil, errors.New("finalization wiring: store unavailable")
-	}
-	if _, err := w.store.RetireStaleActive(ctx, call.SessionID, call.LogicalCallID); err != nil {
-		return nil, call, nil, err
-	}
-	authority, err := svc.BindAgentFinalization(ctx, coresession.AgentFinalizationIdentity{
-		SessionID: call.SessionID, LogicalCallID: call.LogicalCallID, Generation: rootFinalizationGeneration,
-	})
-	if err != nil {
-		if errors.Is(err, coresession.ErrAgentFinalizationChanged) {
-			// The logical call's record already left the active phases (an
-			// accepted rerun): finalization is not applicable, the call
-			// goes legacy without an execution.
-			return ctx, call, func() {}, nil
+	var rebuiltCallOptions *CallOptions
+	defer func() {
+		if value := recover(); value != nil {
+			releasePrep()
+			if rebuiltCallOptions != nil {
+				rebuiltCallOptions.BuildScope.Close()
+			}
+			panic(value)
 		}
-		return nil, call, nil, err
+	}()
+
+	if role := RequestedModelRole(data.RequestedModelRole); role != "" && !role.Valid() {
+		releasePrep()
+		return SessionAgentCall{}, &ErrCallAlreadyAttempted{Err: ErrAgentRoleInvalid}
 	}
-	boundCtx, err := coresession.WithAgentFinalizationContext(ctx, authority)
+
+	var smartModel, fastModel Model
+	var err error
+
+	// Determine which models to rebuild using a single atomic snapshot.
+	cfg, _ := c.cfg.Snapshot()
+	var smartCfg, fastCfg config.SelectedModel
+	if data.SmartModel != nil {
+		smartCfg = fromSessionModelCfg(*data.SmartModel)
+	} else {
+		// Use default config for smart model
+		smartCfg = cfg.Models[config.SelectedModelTypeSmart]
+	}
+
+	if data.FastModel != nil {
+		fastCfg = fromSessionModelCfg(*data.FastModel)
+	} else {
+		// Use default config for fast model
+		fastCfg = cfg.Models[config.SelectedModelTypeFast]
+	}
+
+	// Build both models (buildModelsFromCfg requires both)
+	smartModel, fastModel, err = c.buildModelsFromCfg(ctx, cfg, smartCfg, fastCfg, false)
 	if err != nil {
-		return nil, call, nil, err
+		releasePrep()
+		return SessionAgentCall{}, fmt.Errorf("failed to rebuild models from config: %w", err)
 	}
-	call.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(boundCtx)
-	unregisterAuthority := w.authorities.Register(call.SessionID, authority)
-	execCtx, unregisterExecution, err := w.startExecution(boundCtx, call)
-	if err != nil {
-		unregisterAuthority()
-		return nil, call, nil, err
+
+	// cfg here is the SAME atomic snapshot captured above (line ~437) for the
+	// smart/fast model rebuild -- NOT a fresh c.cfg.Config() read. A reload
+	// landing between the model rebuild above and this provider-options lookup
+	// used to be able to hand back provider options from a DIFFERENT config
+	// generation than the model itself was built from (task #577/P1-2) -- the
+	// entire point of durable recovery is that replaying a call reproduces
+	// exactly what was queued, which requires reading provider options from
+	// the same generation the model came from.
+	//
+	// sessionAgent.Run reads ProviderOptions/Temperature/TopP/TopK/FrequencyPenalty/
+	// PresencePenalty directly off the call (agent.go's fantasy.AgentStreamCall
+	// construction) -- it does NOT recompute them from SmartModel itself. Every
+	// other call-site populates these via mergeCallOptions before the call ever
+	// reaches Run, so we must do the same here or every durably-recovered call
+	// silently loses its provider options and sampling knobs.
+	smartProviderCfg, _ := cfg.Providers.Get(smartModel.ModelCfg.Provider)
+	providerOptions, temp, topP, topK, freqPenalty, presPenalty := mergeCallOptions(data.SessionID, smartModel, smartProviderCfg)
+
+	// R4-1/R4-2/R4-3: recompile and rebind the call's OWN restricted-run
+	// policy from the spec serialized on the durable row. This is what
+	// makes the R3-4 per-call arming in runOwned (SetSessionRunAllowlistForCall,
+	// keyed by this call's LogicalCallID) apply to durable restarts: each
+	// rebuilt call is judged by the policy ITS caller declared, never by a
+	// session-wide last-writer-wins baseline, and its sub-agents inherit
+	// both auto-approval and the restriction (runSubAgent →
+	// InheritSessionRunAllowlist). A nil spec — rows persisted before the
+	// spec field existed, or rows queued by non-ExecuteRun callers — arms
+	// nothing: such a turn keeps the historical fallback chain (session
+	// baseline if one is armed in this process, else the process-wide
+	// gate). That is deliberately NOT a synthetic deny-all: web-origin
+	// durable calls belong to interactive sessions whose permission
+	// requests must still reach the UI, and the gate is only consulted on
+	// the auto-approve path anyway. BuildRunAllowlist drops unparseable
+	// patterns and reports them; the compiled allowlist stays restricted
+	// even then, so a corrupted spec fails closed per pattern.
+	var rebuiltRunAllowlist *permission.RunAllowlist
+	if data.RunAllowlistSpec != nil {
+		compiledRebuilt, compileErr := permission.BuildRunAllowlist(permission.RunAllowlistSpec{
+			Restrict:   data.RunAllowlistSpec.Restrict,
+			AllowTools: data.RunAllowlistSpec.AllowTools,
+			AllowBash:  data.RunAllowlistSpec.AllowBash,
+		})
+		if compileErr != nil {
+			slog.Warn("RebuildSessionAgentCall: dropped invalid restricted-run patterns from the durable row's policy spec",
+				"session_id", data.SessionID, "err", compileErr)
+		}
+		rebuiltRunAllowlist = &compiledRebuilt
 	}
-	var once sync.Once
-	cleanup := func() {
-		once.Do(func() {
-			unregisterAuthority()
-			if execCtx != nil && execCtx.Err() != nil {
-				// The run unwound through cancellation while its record is
-				// still active: the incarnation is over, mark it cancelled
-				// so the terminal vocabulary and the ticket fencing agree.
-				retireCtx, retireCancel := context.WithTimeout(context.WithoutCancel(execCtx), 5*time.Second)
-				defer retireCancel()
-				if _, retireErr := w.store.RetireCancelledLogical(retireCtx, call.SessionID, call.LogicalCallID); retireErr != nil {
-					slog.Warn("Failed to retire the cancelled finalization record",
-						"session_id", call.SessionID, "err", retireErr)
+
+	// T12: recompile and rebind the call's OWN folder scope from the spec
+	// serialized on the durable row. CallOptions is json:"-" and never
+	// survives the queue handoff, so without this a rebuilt scoped call
+	// would carry no FolderScope at all and fall back to the shared
+	// unscoped toolset — the silent restart promotion T12 exists to
+	// prevent. A nil spec arms nothing: unscoped calls, web-origin rows
+	// (never folder-scoped today), and pre-migration rows keep the
+	// historical fallback unchanged. A spec that FAILS to canonicalize or
+	// recompile keeps the zero FolderScope — which denies every operation
+	// on every path — so a corrupted or unresolvable row fails CLOSED (a
+	// file-blind turn that can still talk) rather than open (an unscoped
+	// one with the full legacy file surface). That is the same direction
+	// as the run-allowlist handling above, where dropped patterns leave
+	// the compiled matcher restricted.
+	//
+	// R5-2 (P0 security review): the persisted spec is raw (never
+	// canonicalized before persisting, see ExecuteRun), so it is
+	// canonicalized here with the SAME resolveScopedPath algorithm every
+	// REQUESTED item path goes through, exactly like the initial in-process
+	// compile does.
+	//
+	// R12-H2b §2.2: a rebuilt call that carries a fence canonicalizes its
+	// scope WITH the resolved provider, not against the real disk — the
+	// nil disk argument was only correct while no provider could survive
+	// the queue. prep was acquired at the top, so the provider is live
+	// here; the OS-disk (nil) argument stays for every unfenced row.
+	//
+	// R5-3 (P0 security review): this used to be the ONLY thing
+	// rebuiltCallOptions ever carried — a rebuilt call's DisableSubAgents,
+	// ModelRole and timeout-watchdog policy were silently dropped even
+	// though CallOptionsSpec now persists them, because this block never
+	// looked at that field at all. Reconstruct the primitive fields FIRST
+	// (fromSessionCallOptionsSpec needs no compilation, unlike FolderScope
+	// below) and layer the compiled scope on top when the row also
+	// declares one, so every replay-relevant field lands on the SAME
+	// CallOptions value together. A row carrying neither spec still
+	// leaves rebuiltCallOptions nil, exactly as before this fix.
+	//
+	// R6-4 (P2 security review round 6): fromSessionCallOptionsSpec now
+	// refuses a non-nil spec whose Version does not match the current
+	// coresession.CallOptionsSpecVersion instead of partially decoding it —
+	// propagate that refusal here rather than swallowing it, so a row
+	// written by a newer/older binary's incompatible schema fails the
+	// whole restart closed instead of silently running with whatever
+	// subset of fields happened to decode.
+	if data.CallOptionsSpec != nil || data.FolderScopeSpec != nil {
+		var err error
+		rebuiltCallOptions, err = fromSessionCallOptionsSpec(data.CallOptionsSpec)
+		if err != nil {
+			releasePrep()
+			return SessionAgentCall{}, fmt.Errorf(
+				"RebuildSessionAgentCall: refusing durable row with an incompatible CallOptionsSpec: %w", err)
+		}
+		if rebuiltCallOptions == nil {
+			rebuiltCallOptions = &CallOptions{}
+		}
+		if rebuiltCallOptions.BuildScope == nil {
+			EnsureCallBuildScope(rebuiltCallOptions)
+		}
+	}
+	if data.FolderScopeSpec != nil {
+		var compiledScope permission.FolderScope
+		var canonDisk tools.DiskProvider
+		if prep != nil {
+			canonDisk = prep.provider
+		}
+		canonSpec, canonErr := tools.CanonicalizeFolderScopeSpec(
+			ctx, canonDisk, *fromSessionFolderScopeSpec(data.FolderScopeSpec))
+		if canonErr != nil {
+			slog.Error("RebuildSessionAgentCall: the durable row's folder-scope spec failed to canonicalize; scoping the rebuilt turn to deny-everything",
+				"session_id", data.SessionID, "err", canonErr)
+		} else {
+			var scopeErr error
+			compiledScope, scopeErr = permission.BuildFolderScope(canonSpec)
+			if scopeErr != nil {
+				slog.Error("RebuildSessionAgentCall: the durable row's folder-scope spec failed to recompile; scoping the rebuilt turn to deny-everything",
+					"session_id", data.SessionID, "err", scopeErr)
+			}
+		}
+		rebuiltCallOptions.FolderScope = &compiledScope
+	}
+	if rebuiltCallOptions != nil && rebuiltCallOptions.FolderScope != nil {
+		replayCtx := WithCallOptions(ctx, rebuiltCallOptions)
+		if err := c.rejectScopedCallOnCLIProvider(replayCtx, "smart", smartProviderCfg); err != nil {
+			releasePrep()
+			return SessionAgentCall{}, err
+		}
+		if workerModelCfg, ok := cfg.Models[config.SelectedModelTypeWorker]; ok && workerModelCfg.Model != "" {
+			if workerProviderCfg, ok := cfg.Providers.Get(workerModelCfg.Provider); ok {
+				if err := c.rejectScopedCallOnCLIProvider(replayCtx, "worker", workerProviderCfg); err != nil {
+					releasePrep()
+					return SessionAgentCall{}, err
 				}
 			}
-			unregisterExecution()
-		})
-	}
-	return execCtx, call, cleanup, nil
-}
-
-// rootBindEligible reports whether the call is a fresh root incarnation that
-// may bind its own finalization record.
-func rootBindEligible(a *sessionAgent, call SessionAgentCall) bool {
-	if a == nil || a.isSubAgent || call.DriverGeneration != 0 {
-		return false
-	}
-	if call.SessionID == "" || call.LogicalCallID == "" {
-		return false
-	}
-	if requirement := call.FinalizationAuthorities.Requirement(); requirement != nil {
-		for _, identity := range requirement.Authorities {
-			if identity.SessionID == call.SessionID {
-				return false
-			}
 		}
 	}
-	return true
-}
 
-// newTurnCheckpointWriter builds the turn's checkpoint writer, adapting the
-// sessionAgent-owned collaborators (interval config, runWg accounting,
-// message persistence) into the turnstep component's host fields (task
-// #114; state and ticker goroutine live in turnstep.TurnCheckpointWriter).
-func newTurnCheckpointWriter(a *sessionAgent, sessionID string, genCtx context.Context, sessionLock *sync.Mutex, assistant **message.Message, stall *drainctl.StallClock) *turnCheckpointWriter {
-	return &turnCheckpointWriter{
-		SessionID: sessionID, GenCtx: genCtx, SessionLock: sessionLock,
-		Assistant: assistant, Stall: stall, Interval: a.checkpointInterval,
-		RunWgAdd:      func() { a.runWg.Add(1) },
-		RunWgDone:     a.runWg.Done,
-		UpdateMessage: a.messages.Update,
+	questionState, err := c.rebuiltChildQuestionState(ctx, data.SessionID)
+	if err != nil {
+		releasePrep()
+		return SessionAgentCall{}, err
 	}
-}
 
-// ErrSummarizeQueued is returned by Summarize when the session is busy and
-// the request has been queued for execution after the current task finishes.
-var ErrSummarizeQueued = turnstep.SummarizeQueuedError()
-
-var (
-	_ turnstep.TurnBudgetPort     = (*sessionAgent)(nil)
-	_ turnstep.SummarizeUsagePort = (*sessionAgent)(nil)
-	_ turnstep.RecoveryHost       = (*sessionAgent)(nil)
-)
-
-// tryAdmitRun atomically admits one unit of work: it returns the matching
-// runWg.Done release as a method value alongside the ok flag so the caller
-// can `defer done()` at its former defer site without touching runWg
-// directly (EX-0H; also the reuse seam for keepalive). ok is false when
-// shutdown has already begun and nothing was registered.
-func (a *sessionAgent) tryAdmitRun() (done func(), ok bool) {
-	if !a.tryAdmitRunWg() {
-		return nil, false
+	// R12-H2b §2.2 fence transfer: every fallible rebuild step has passed.
+	// Bind a fresh Call owner to the fence's live binding, register its
+	// release on the rebuilt call's build scope (closed by
+	// RunSessionAgentCall when the call's execution ends or fails), stamp
+	// the requirement, and release both the prep token and the row-keyed
+	// holder — the transfer is complete.
+	if prep != nil {
+		if rebuiltCallOptions == nil {
+			rebuiltCallOptions = &CallOptions{}
+		}
+		EnsureCallBuildScope(rebuiltCallOptions)
+		requirement := prep.requirement
+		opts, callRelease, bindErr := bindExistingCallDiskBinding(c.diskCaps, requirement.BindingID, uuid.NewString(), rebuiltCallOptions)
+		if bindErr != nil {
+			releasePrep()
+			return SessionAgentCall{}, &ErrCallAlreadyAttempted{
+				Err: fmt.Errorf("%w: durable row's disk provider could not be re-bound (session=%s): %s", ErrDiskProviderUnavailable, data.SessionID, bindErr),
+			}
+		}
+		opts.Requirement = &requirement
+		opts.BuildScope.Register(callRelease)
+		rebuiltCallOptions = opts
+		prep.release()
+		releaseDurableContinuationOwner(c.diskCaps, requirement.BindingID, rowID)
 	}
-	return a.runWg.Done, true
-}
 
-func (a *sessionAgent) TryAdmitRun() (func(), bool) { return a.tryAdmitRun() }
-
-func (a *sessionAgent) GetMailbox(sessionID string) *mailboxpkg.Mailbox {
-	return a.getMailbox(sessionID)
-}
-
-func (a *sessionAgent) AbandonOwnershipWithHandoff(sessionID string, epoch uint64) {
-	a.abandonOwnershipWithHandoff(sessionID, epoch)
-}
-
-func (a *sessionAgent) EffectiveStreamWatchdogTick() time.Duration {
-	return a.effectiveStreamWatchdogTick()
-}
-
-func (a *sessionAgent) StreamIdleTimeoutCfg() time.Duration      { return a.streamIdleTimeoutCfg() }
-func (a *sessionAgent) TimeoutHardCapCfg() time.Duration         { return a.timeoutHardCapCfg() }
-func (a *sessionAgent) TimeoutExtendsOnProgressCfg() bool        { return a.timeoutExtendsOnProgressCfg() }
-func (a *sessionAgent) DataDirCfg() string                       { return a.dataDirCfg() }
-func (a *sessionAgent) LockOptionsCfg() []sessionlock.LockOption { return a.lockOptionsCfg() }
-
-func (a *sessionAgent) openrouterCost(m fantasy.ProviderMetadata) *float64 {
-	return usagepolicy.OpenrouterCost(m)
-}
-
-func (a *sessionAgent) updateSessionUsage(model Model, sess *coresession.Session, u fantasy.Usage, overrideCost *float64) float64 {
-	return usagepolicy.UpdateSessionUsage(model, sess, u, overrideCost)
-}
-
-func (a *sessionAgent) OpenrouterCost(m fantasy.ProviderMetadata) *float64 {
-	return usagepolicy.OpenrouterCost(m)
-}
-
-func (a *sessionAgent) UpdateSessionUsage(model agentcall.Model, sess *coresession.Session, u fantasy.Usage, overrideCost *float64) float64 {
-	return a.updateSessionUsage(model, sess, u, overrideCost)
-}
-
-func (a *sessionAgent) recordMessageUsage(ctx context.Context, messageID string, model Model, usageValue fantasy.Usage, costDelta float64, estimated bool) {
-	usagepolicy.NewMessageUsageComponent(a).RecordMessageUsage(ctx, messageID, model, usageValue, costDelta, estimated)
-}
-
-func (a *sessionAgent) RecordMessageUsage(ctx context.Context, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool) {
-	a.recordMessageUsage(ctx, messageID, model, usage, costDelta, estimated)
-}
-
-func (a *sessionAgent) RecordMessageUsageStore() usagepolicy.MessageUsageStore { return a.messages }
-
-func (a *sessionAgent) CacheKeepAliveSessions() coresession.Service { return a.sessions }
-func (a *sessionAgent) CacheKeepAlivePeakHours() callbeat.CacheKeepAlivePeakHoursChecker {
-	if a.coord == nil {
-		return nil
+	contract := agentcall.CloneRoleContractForCall(data.RoleContract)
+	if contract != nil {
+		if err := contract.Validate(); err != nil {
+			releasePrep()
+			return SessionAgentCall{}, fmt.Errorf("RebuildSessionAgentCall: invalid durable role contract: %w", err)
+		}
+		if rebuiltCallOptions != nil && rebuiltCallOptions.RoleContract != nil && !rebuiltCallOptions.RoleContract.Equal(contract) {
+			releasePrep()
+			return SessionAgentCall{}, ErrAgentRoleMismatch
+		}
 	}
-	return a.coord
-}
-
-func (a *sessionAgent) streamIdleTimeoutCfg() time.Duration      { return a.streamIdleTimeout }
-func (a *sessionAgent) timeoutHardCapCfg() time.Duration         { return a.timeoutHardCap }
-func (a *sessionAgent) timeoutExtendsOnProgressCfg() bool        { return a.timeoutExtendsOnProgress }
-func (a *sessionAgent) dataDirCfg() string                       { return a.dataDir }
-func (a *sessionAgent) lockOptionsCfg() []sessionlock.LockOption { return a.lockOptions }
-
-func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return a.summarizeRequested(a, a, ctx, sessionID, snapshot)
-}
-
-func (a *sessionAgent) SummarizeNow(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return a.summarizeNow(a, a, ctx, sessionID, snapshot)
-}
-
-func (a *sessionAgent) summarize(ctx context.Context, sessionID string, snapshot *SummarizeSnapshot, queueWhenBusy bool) error {
-	return a.turnBudget.Summarize(a, a, ctx, sessionID, snapshot, queueWhenBusy)
-}
-
-func (a *sessionAgent) summarizeRequested(h turnstep.TurnBudgetPort, u turnstep.SummarizeUsagePort, ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return a.turnBudget.SummarizeRequested(h, u, ctx, sessionID, snapshot)
-}
-
-func (a *sessionAgent) summarizeNow(h turnstep.TurnBudgetPort, u turnstep.SummarizeUsagePort, ctx context.Context, sessionID string, snapshot *SummarizeSnapshot) error {
-	return a.turnBudget.SummarizeNow(h, u, ctx, sessionID, snapshot)
-}
-
-func (a *sessionAgent) runSummarize(ctx context.Context, genCtx context.Context, sessionID string, snapshot *SummarizeSnapshot, mb *mailboxpkg.Mailbox, epoch uint64, cancel context.CancelFunc, queueOnLockFailure bool) error {
-	return a.turnBudget.RunSummarize(a, a, ctx, genCtx, sessionID, snapshot, mb, epoch, cancel, queueOnLockFailure)
-}
-
-func (a *sessionAgent) requeueSummarizeSnapshot(sessionID string, snapshot *SummarizeSnapshot) {
-	a.turnBudget.RequeueSummarizeSnapshot(sessionID, snapshot)
-}
-
-func (a *sessionAgent) SummarizeQueued(sessionID string) bool {
-	return a.summarizeQueued(sessionID)
-}
-
-func (a *sessionAgent) summarizeQueued(sessionID string) bool {
-	return a.turnBudget.SummarizeQueued(sessionID)
-}
-
-// testBuildSummarizeSnapshot is a test helper that creates a SummarizeSnapshot
-// from the agent's current shared state. Used by tests that call Summarize directly.
-func (a *sessionAgent) testBuildSummarizeSnapshot() *SummarizeSnapshot {
-	model := a.smartModel.Get()
-	prefix := a.systemPromptPrefix.Get()
-
-	// Build minimal provider options (same as getProviderOptions but for tests).
-	opts := fantasy.ProviderOptions{}
-
-	return &SummarizeSnapshot{
-		Model:           model,
-		ProviderOptions: opts,
-		PromptPrefix:    prefix,
+	if contract == nil && rebuiltCallOptions != nil {
+		contract = agentcall.CloneRoleContractForCall(rebuiltCallOptions.RoleContract)
 	}
-}
-
-func (a *sessionAgent) TakeSummarizeQueue(sessionID string) (*SummarizeSnapshot, bool) {
-	return a.takeSummarizeQueue(sessionID)
-}
-
-func (a *sessionAgent) takeSummarizeQueue(sessionID string) (*SummarizeSnapshot, bool) {
-	return a.turnBudget.TakeSummarizeQueue(sessionID)
-}
-
-func (a *sessionAgent) CancelQueuedSummarize(sessionID string) {
-	a.cancelQueuedSummarize(sessionID)
-}
-
-func (a *sessionAgent) cancelQueuedSummarize(sessionID string) {
-	a.turnBudget.CancelQueuedSummarize(sessionID)
-}
-
-func (a *sessionAgent) runSummarizeBody(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix string) error {
-	return a.turnBudget.RunSummarizeBody(a, ctx, sessionID, opts, smartModel, systemPromptPrefix)
-}
-
-func (a *sessionAgent) PreparePrompt(msgs []message.Message, todos []coresession.Todo, targetFamily string, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.FilePart) {
-	return a.preparePrompt(msgs, todos, targetFamily, attachments...)
-}
-
-func (a *sessionAgent) GetSessionMessages(ctx context.Context, sess coresession.Session) ([]message.Message, error) {
-	return a.getSessionMessages(ctx, sess)
-}
-
-func (a *sessionAgent) CompactionSessions() coresession.Service { return a.sessions }
-
-func (a *sessionAgent) CompactionMessages() message.Service { return a.messages }
-
-func (a *sessionAgent) AccountRecoverySummary(ctx context.Context, sessionID, messageID string, model agentcall.Model, usage fantasy.Usage, cost float64, snapshot coresession.Session) error {
-	return a.accountRecoverySummary(ctx, sessionID, messageID, model, usage, cost, snapshot)
-}
-
-func (a *sessionAgent) CheckRecoverySummaryInput(ctx context.Context, sessionID string, summary message.Message, tail, pinned []message.Message, todos []coresession.Todo, state *agentcall.CodexRecoveryState) error {
-	return a.checkRecoverySummaryInput(ctx, sessionID, summary, tail, pinned, todos, state)
-}
-
-func (a *sessionAgent) CheckRecoverySummaryCost(ctx context.Context, sessionID string, maxCost, delta float64) error {
-	return a.checkRecoverySummaryCost(ctx, sessionID, maxCost, delta)
-}
-
-// runSummarizeSilent compacts the older portion of the session history
-// synchronously under the caller's mailbox ownership without any visible
-// change in the UI. It retains the recent tail verbatim, summarizes eligible
-// older messages, creates a hidden summary, and deletes only the messages it
-// summarized. Pinned messages are never deleted.
-//
-// DESIGN (intentional, not a bug): The sliding window preserves recent
-// messages verbatim for continuity while replacing older context with a
-// summary. Summarizing everything defeats that purpose. A prior review
-// mistook the summary sorting after the retained tail (which hid it from the
-// reader) for a design flaw; the summary belongs before the verbatim tail.
-func (a *sessionAgent) runSummarizeSilent(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix string) error {
-	return turnstep.NewRecovery(a).RunSummarizeSilent(ctx, sessionID, opts, smartModel, systemPromptPrefix)
-}
-
-func (a *sessionAgent) runSummarizeSilentForRecovery(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix, retainUserID string, maxOutputTokens int64, state *agentcall.CodexRecoveryState) error {
-	return turnstep.NewRecovery(a).RunSummarizeSilentForRecovery(ctx, sessionID, opts, smartModel, systemPromptPrefix, retainUserID, maxOutputTokens, state)
+	if contract != nil && data.RequestedModelRole != "" && contract.Name != data.RequestedModelRole {
+		releasePrep()
+		return SessionAgentCall{}, ErrAgentRoleMismatch
+	}
+	if contract == nil && data.RequestedModelRole != "" && !RequestedModelRole(data.RequestedModelRole).Builtin() {
+		releasePrep()
+		return SessionAgentCall{}, ErrAgentRoleUnconfigured
+	}
+	if contract != nil && (rebuiltCallOptions == nil || rebuiltCallOptions.RoleContract == nil) {
+		rebuiltCallOptions = WithRoleContractCopy(rebuiltCallOptions, contract)
+	}
+	call := SessionAgentCall{
+		FinalizationAuthorities: authorities,
+		SessionID:               data.SessionID,
+		LogicalCallID:           data.LogicalCallID, // P2-1 fix: restore stable ID
+		Prompt:                  data.Prompt,
+		Attachments:             data.Attachments,
+		ProviderOptions:         providerOptions,
+		MaxOutputTokens:         data.MaxOutputTokens,
+		Temperature:             temp,
+		TopP:                    topP,
+		TopK:                    topK,
+		FrequencyPenalty:        freqPenalty,
+		PresencePenalty:         presPenalty,
+		NonInteractive:          data.NonInteractive,
+		RequestedModelRole:      RequestedModelRole(data.RequestedModelRole),
+		RequestedModelSource:    data.RequestedModelSource,
+		// recompiled from the durable row's spec (R4-1).
+		RunAllowlist: rebuiltRunAllowlist,
+		// Keep the spec on the rebuilt call so a re-queued copy re-serializes it.
+		RunAllowlistSpec: fromSessionRunAllowlistSpec(data.RunAllowlistSpec),
+		FolderScopeSpec:  fromSessionFolderScopeSpec(data.FolderScopeSpec),
+		// The recompiled scope rides in CallOptions (json:"-",
+		// process-local); RunSessionAgentCall rebinds the toolset from it.
+		CallOptions:          rebuiltCallOptions,
+		RoleContract:         contract,
+		SystemPromptOverride: data.SystemPromptOverride,
+		MaxCost:              data.MaxCost,
+		MaxTokens:            data.MaxTokens,
+		ExistingMessageID:    data.ExistingMessageID,
+		InjectID:             data.InjectID,
+		SmartModel:           &smartModel,
+		FastModel:            &fastModel,
+		PersistSmartModel:    data.PersistSmartModel,
+		PersistFastModel:     data.PersistFastModel,
+		SystemPromptPrefix:   data.SystemPromptPrefix,
+		SystemPrompt:         data.SystemPrompt,
+		// R5-7 (P2 security review): restore the persisted entry-channel
+		// origin. Both ToSessionAgentCallData/FromSessionAgentCallData
+		// already round-trip Origin, but this rebuild path constructs its
+		// own SessionAgentCall literal from `data` directly rather than
+		// calling FromSessionAgentCallData, so it must copy the field
+		// itself or a replayed call silently reverts to
+		// message.OriginUnspecified despite the durable row carrying the
+		// real value — disagreeing with the audit/transport metadata of
+		// the request that actually entered the queue.
+		Origin:              data.Origin,
+		AutoResumed:         data.AutoResumed,
+		BackgroundJobNotice: data.BackgroundJobNotice,
+		// Mark as originating from the durable queue so mailbox.submit can
+		// skip mb.submitted for this call (P0-1: avoid double-execution).
+		// See agent.SessionAgentCall.FromDurableQueue documentation.
+		FromDurableQueue: true,
+		BatchQuestion:    questionState,
+	}
+	if call.RoleContract != nil {
+		if call.CallOptions == nil {
+			call.CallOptions = &CallOptions{}
+		}
+		call.CallOptions.RoleContract = agentcall.CloneRoleContractForCall(call.RoleContract)
+	}
+	return call, nil
 }

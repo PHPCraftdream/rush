@@ -20,6 +20,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -308,10 +310,249 @@ func TestSessionsStatus_JSONRoundTrip(t *testing.T) {
 	require.Contains(t, doc, "seconds_since_activity")
 }
 
-// TestSessionsStatus_ModelStepInFlight: an unfinished newest assistant
-// message reads as the model working on a step (the p386 case: twenty
-// minutes of reasoning that an orchestrator mistook for waiting on dead
-// workers), and a finished one reads as no step in flight.
+// TestSessionsStatus_ModelStepUsesProcessFacts checks actual report wiring from process facts.
+// Revert-check: bypassing Process.Alive fails the interrupted/unknown State assertions.
+func TestSessionsStatus_ModelStepUsesProcessFacts(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		deadPID   bool
+		wantAlive any
+		wantState string
+	}{
+		{name: "dead process", deadPID: true, wantAlive: false, wantState: "interrupted"},
+		{name: "unknown process", wantAlive: "unknown", wantState: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			dataDir := t.TempDir()
+			a, s := sessionsStatusTestApp(t, dataDir)
+			sess, err := s.Create(ctx, "status model step process facts")
+			require.NoError(t, err)
+			if tc.deadPID {
+				cmdtest.WriteLockFileAt(t, dataDir, sess.ID, 999999)
+			}
+			_, err = a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
+				Role: message.Assistant,
+				Parts: []message.ContentPart{
+					message.ReasoningContent{Thinking: "unfinished", StartedAt: time.Now().Unix() - 600},
+				},
+			})
+			require.NoError(t, err)
+
+			rep, err := sessionsStatusSnapshot(ctx, a, dataDir, sess.ID, time.Now())
+			require.NoError(t, err)
+			require.Equal(t, tc.wantAlive, rep.Process.Alive)
+			require.NotNil(t, rep.ModelStep)
+			require.Equal(t, tc.wantState, rep.ModelStep.State)
+			if tc.wantState == "unknown" {
+				var output bytes.Buffer
+				renderSessionsStatusReport(&output, rep)
+				require.Contains(t, output.String(), "model step: unknown")
+				require.NotContains(t, output.String(), "model step: waiting")
+			}
+		})
+	}
+}
+
+// TestSessionsStatus_UnknownDriverProbeDoesNotClaimAlive: an unfinished
+// assistant record plus a foreign driver row whose host lock path is a
+// directory must keep process and model-step liveness unknown. The row is
+// seeded directly with a foreign id (not registered by this process), so the
+// shared host probe reaches the directory and reports HostStatusUnknown.
+//
+// Revert-check: treating any driver marker as alive makes process.alive true
+// and model_step reasoning; assertions pin unknown evidence/note and ensure
+// the renderer never claims reasoning or writing.
+func TestSessionsStatus_UnknownDriverProbeDoesNotClaimAlive(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	a, s := sessionsStatusTestApp(t, dataDir)
+	sess, err := s.Create(ctx, "status unknown driver probe")
+	require.NoError(t, err)
+
+	_, err = a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
+		Role: message.Assistant,
+		Parts: []message.ContentPart{
+			message.ReasoningContent{Thinking: "unfinished", StartedAt: time.Now().Unix() - 600},
+		},
+	})
+	require.NoError(t, err)
+
+	const foreignHostID = "unkprobe"
+	_, err = a.DB().ExecContext(ctx,
+		`INSERT INTO session_drivers (session_id, host_id, pid, claimed_at) VALUES (?, ?, ?, ?)`,
+		sess.ID, foreignHostID, int64(os.Getpid()), time.Now().Unix())
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(sessionhosts.HostLockPath(dataDir, foreignHostID), 0o755))
+
+	rep, err := sessionsStatusSnapshot(ctx, a, dataDir, sess.ID, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, "unknown", rep.Process.Alive)
+	require.Contains(t, rep.Process.Evidence, "host lock probe is unknown")
+	require.NotNil(t, rep.ModelStep)
+	require.Equal(t, "unknown", rep.ModelStep.State)
+	var foundProbeNote bool
+	for _, note := range rep.Notes {
+		if strings.Contains(note, "host lock probe unknown") && strings.Contains(note, foreignHostID) {
+			foundProbeNote = true
+			break
+		}
+	}
+	require.True(t, foundProbeNote, "notes must name the failed host probe: %v", rep.Notes)
+	var output bytes.Buffer
+	renderSessionsStatusReport(&output, rep)
+	require.Contains(t, output.String(), "model step: unknown")
+	require.NotContains(t, output.String(), "reasoning for")
+	require.NotContains(t, output.String(), "writing the answer")
+}
+
+// TestSessionsStatus_ProcessBlockFollowsDriverProbeStatus pins the process
+// block of a driver marker for each host probe status. The activity reader
+// drops dead-host markers before the report, so only a direct call reaches
+// the dead and the unrecognized branches.
+//
+// Revert-check: reporting a dead, unknown or unrecognized probe as alive fails
+// the Alive assertions; dropping the probe note fails the note assertion.
+func TestSessionsStatus_ProcessBlockFollowsDriverProbeStatus(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		status    sessionhosts.HostLockStatus
+		wantAlive any
+		evidence  string
+		wantNote  bool
+	}{
+		{name: "alive", status: sessionhosts.HostStatusAlive, wantAlive: true, evidence: "says the host is alive"},
+		{name: "dead", status: sessionhosts.HostStatusDead, wantAlive: false, evidence: "says the host is dead"},
+		{name: "unknown", status: sessionhosts.HostStatusUnknown, wantAlive: "unknown", evidence: "probe is unknown", wantNote: true},
+		{name: "unrecognized", status: sessionhosts.HostLockStatus(99), wantAlive: "unknown", evidence: "unrecognized status", wantNote: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var notes []string
+			p := sessionsStatusProcessBlock(sessionfacts.ActivityFacts{
+				Driver: &sessionhosts.SessionDriver{SessionID: "s", HostID: "hostxx", PID: 4242, Status: tc.status},
+			}, &notes)
+			require.Equal(t, tc.wantAlive, p.Alive)
+			require.Contains(t, p.Evidence, tc.evidence)
+			require.NotNil(t, p.DriverPID)
+			require.Equal(t, int64(4242), *p.DriverPID)
+			require.Equal(t, tc.wantNote, len(notes) > 0, "notes: %v", notes)
+		})
+	}
+}
+
+// TestSessionsStatus_ModelStepPartOrderAndProcessFacts pins cases (a)-(g).
+// Revert-check: text-first precedence fails a/b State; using the first rather than final reasoning block's StartedAt fails strengthened a's age (and g's age when two unfinished blocks follow each other); skipping process liveness fails d/e State/age; len-vs-rune-count fails f character counts.
+func TestSessionsStatus_ModelStepPartOrderAndProcessFacts(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(3_000_000, 0)
+	base := message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 120}
+	tests := []struct {
+		name      string
+		msg       message.Message
+		alive     any
+		state     string
+		seconds   int64
+		reasoning int
+		text      int
+		tool      string
+	}{
+		{
+			name: "a text then second unfinished reasoning",
+			msg: message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 120, Parts: []message.ContentPart{
+				message.ReasoningContent{Thinking: "older", StartedAt: now.Unix() - 80},
+				message.TextContent{Text: "Earlier answer"},
+				message.ReasoningContent{Thinking: "checking", StartedAt: now.Unix() - 17},
+			}},
+			alive: true, state: "reasoning", seconds: 17, reasoning: len("older\n\nchecking"), text: len("Earlier answer"),
+		},
+		{
+			name: "b reasoning then text",
+			msg: message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 23, Parts: []message.ContentPart{
+				message.ReasoningContent{Thinking: "thinking", StartedAt: now.Unix() - 100},
+				message.TextContent{Text: "Final answer"},
+			}},
+			alive: true, state: "writing", seconds: 23, reasoning: len("thinking"), text: len("Final answer"),
+		},
+		{
+			name: "c streaming tool call",
+			msg: message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 9, Parts: []message.ContentPart{
+				message.ToolCall{ID: "c1", Name: "agent", Input: "{"},
+			}},
+			alive: true, state: "tool_input", seconds: 9, tool: "agent",
+		},
+		{
+			name: "d dead process interrupts at latest record time",
+			msg: message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 120, UpdatedAt: now.Unix() - 31, Parts: []message.ContentPart{
+				message.ReasoningContent{Thinking: "unfinished", StartedAt: now.Unix() - 100},
+			}},
+			alive: false, state: "interrupted", seconds: 31, reasoning: len("unfinished"),
+		},
+		{
+			name: "e unknown process facts do not claim current work",
+			msg: message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 41, Parts: []message.ContentPart{
+				message.ReasoningContent{Thinking: "unfinished", StartedAt: now.Unix() - 100},
+			}},
+			alive: "unknown", state: "unknown", seconds: 41, reasoning: len("unfinished"),
+		},
+		{
+			name: "e unavailable process facts do not claim current work",
+			msg:  base, alive: nil, state: "unknown", seconds: 120,
+		},
+		{
+			name: "f Cyrillic rune counts",
+			msg: message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 5, Parts: []message.ContentPart{
+				message.ReasoningContent{Thinking: "ёж", StartedAt: now.Unix() - 4},
+				message.TextContent{Text: "Привет"},
+			}},
+			alive: true, state: "writing", seconds: 5, reasoning: 2, text: 6,
+		},
+		{
+			name: "g consecutive unfinished reasoning blocks count from the last",
+			msg: message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 120, Parts: []message.ContentPart{
+				message.ReasoningContent{Thinking: "first", StartedAt: now.Unix() - 90},
+				message.ReasoningContent{Thinking: "second", StartedAt: now.Unix() - 13},
+			}},
+			alive: true, state: "reasoning", seconds: 13, reasoning: len("first\n\nsecond"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			step := sessionsStatusModelStep([]message.Message{tt.msg}, now, tt.alive)
+			require.NotNil(t, step)
+			require.Equal(t, tt.state, step.State)
+			require.Equal(t, tt.seconds, step.Seconds)
+			require.Equal(t, tt.reasoning, step.ReasoningChars)
+			require.Equal(t, tt.text, step.TextChars)
+			require.Equal(t, tt.tool, step.Tool)
+			line := modelStepLine(step)
+			if tt.state == "reasoning" && tt.text > 0 {
+				require.Contains(t, line, "after ")
+				require.Contains(t, line, "text chars")
+				require.NotContains(t, line, "no answer or tool call yet")
+			}
+			if tt.state == "interrupted" || tt.state == "unknown" {
+				require.Contains(t, line, tt.state)
+				require.NotContains(t, line, "waiting for the first output")
+			}
+		})
+	}
+}
+
+// TestSessionsStatus_ModelStepInFlight: an unfinished newest assistant message
+// reads as the model working on a step (the p386 case: twenty minutes of
+// reasoning that an orchestrator mistook for waiting on dead workers), and a
+// finished one reads as no step in flight.
 //
 // Revert-check: skipping the reasoning state, counting from message
 // creation instead of the reasoning start, or reporting a finished step
@@ -329,7 +570,7 @@ func TestSessionsStatus_ModelStepInFlight(t *testing.T) {
 		}},
 	}
 
-	step := sessionsStatusModelStep([]message.Message{user, reasoning}, now)
+	step := sessionsStatusModelStep([]message.Message{user, reasoning}, now, true)
 	require.NotNil(t, step)
 	require.Equal(t, "reasoning", step.State)
 	require.Equal(t, int64(1190), step.Seconds, "the age counts from the reasoning start")
@@ -339,7 +580,7 @@ func TestSessionsStatus_ModelStepInFlight(t *testing.T) {
 	streaming := reasoning
 	streaming.Parts = append(append([]message.ContentPart{}, reasoning.Parts...),
 		message.ToolCall{ID: "c1", Name: "agent"})
-	step = sessionsStatusModelStep([]message.Message{user, streaming}, now)
+	step = sessionsStatusModelStep([]message.Message{user, streaming}, now, true)
 	require.Equal(t, "tool_input", step.State)
 	require.Equal(t, "agent", step.Tool)
 
@@ -347,19 +588,19 @@ func TestSessionsStatus_ModelStepInFlight(t *testing.T) {
 		Role: message.Assistant, CreatedAt: now.Unix() - 30,
 		Parts: []message.ContentPart{message.TextContent{Text: "Report: done"}},
 	}
-	step = sessionsStatusModelStep([]message.Message{user, writing}, now)
+	step = sessionsStatusModelStep([]message.Message{user, writing}, now, true)
 	require.Equal(t, "writing", step.State)
 	require.Equal(t, int64(30), step.Seconds)
 
 	waiting := message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 5}
-	step = sessionsStatusModelStep([]message.Message{user, waiting}, now)
+	step = sessionsStatusModelStep([]message.Message{user, waiting}, now, true)
 	require.Equal(t, "waiting", step.State)
 
 	finished := writing
 	finished.Parts = append(append([]message.ContentPart{}, writing.Parts...),
 		message.Finish{Reason: message.FinishReasonEndTurn})
-	require.Nil(t, sessionsStatusModelStep([]message.Message{user, finished}, now))
-	require.Nil(t, sessionsStatusModelStep([]message.Message{user}, now), "no assistant message, no step")
+	require.Nil(t, sessionsStatusModelStep([]message.Message{user, finished}, now, true))
+	require.Nil(t, sessionsStatusModelStep([]message.Message{user}, now, true), "no assistant message, no step")
 	require.Equal(t, "(none in flight)", modelStepLine(nil))
 }
 

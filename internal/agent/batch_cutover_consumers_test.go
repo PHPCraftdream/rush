@@ -166,9 +166,9 @@ func TestBatchCutoverChainGuardON(t *testing.T) {
 	require.Len(t, debtRows.Nodes, 1, "the settled root is the one node debt row")
 	att := &drainAttempt{ChainBatchRoots: []string{"call-chain"}, BatchSnapshot: session.BatchDebtSnapshot{Owner: env.sessionID, Nodes: debtRows.Nodes}}
 	for i := 0; i < 3; i++ {
-		coord.arb.chainLink(env.sessionID, att, session.BatchDebtSnapshot{})
+		coord.arb.ChainLink(env.sessionID, att.ChainProgress, att.ChainIdleClaims, att.ChainBatchRoots, att.BatchDebtCallIDs, att.BatchSnapshot)
 	}
-	require.GreaterOrEqual(t, coord.arb.chainLinksOf(env.sessionID), 3)
+	require.GreaterOrEqual(t, coord.arb.ChainLinksOf(env.sessionID), 3)
 
 	pv := coord.drainPolicy(env.ctx, env.sessionID, false)
 	require.Equal(t, reactionChainReason, pv.Reason,

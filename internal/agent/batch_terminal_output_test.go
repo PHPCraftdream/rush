@@ -12,13 +12,13 @@ import (
 func TestBatchOutputCacheSuffixAndCursorContinuation(t *testing.T) {
 	cache := newBatchOutputCache()
 	data := []byte(strings.Repeat("x", batchmeta.OutputTaskLimit+97))
-	cache.putFor("t", "r", jobbatch.OutputChunk{Data: data, Next: uint64(len(data)), EOF: true})
-	chunk, _, _, _, ok := cache.readWithMetadata("t", 0)
+	cache.PutFor("t", "r", jobbatch.OutputChunk{Data: data, Next: uint64(len(data)), EOF: true})
+	chunk, _, _, _, ok := cache.ReadWithMetadata("t", 0)
 	if !ok || len(chunk.Data) != batchmeta.OutputTaskLimit || chunk.Oldest != 97 || !chunk.Truncated {
 		t.Fatalf("suffix %#v", chunk)
 	}
 	cursor := uint64(97)
-	page, _, retained, truncated, found := cache.readWithMetadata("t", cursor)
+	page, _, retained, truncated, found := cache.ReadWithMetadata("t", cursor)
 	if !found || !truncated || retained != batchmeta.OutputTaskLimit {
 		t.Fatalf("first page metadata: found=%v truncated=%v retained=%d", found, truncated, retained)
 	}
@@ -28,7 +28,7 @@ func TestBatchOutputCacheSuffixAndCursorContinuation(t *testing.T) {
 		t.Fatalf("first page response %#v", first)
 	}
 	cursor = first["next_cursor"].(uint64)
-	page, _, retained, truncated, found = cache.readWithMetadata("t", cursor)
+	page, _, retained, truncated, found = cache.ReadWithMetadata("t", cursor)
 	if !found || retained != batchmeta.OutputTaskLimit {
 		t.Fatalf("second page metadata: found=%v retained=%d", found, retained)
 	}
@@ -38,7 +38,7 @@ func TestBatchOutputCacheSuffixAndCursorContinuation(t *testing.T) {
 	}
 	cursor = second["next_cursor"].(uint64)
 	for cursor < uint64(len(data)) {
-		page, _, retained, truncated, found = cache.readWithMetadata("t", cursor)
+		page, _, retained, truncated, found = cache.ReadWithMetadata("t", cursor)
 		if !found {
 			t.Fatalf("cache entry vanished at cursor %d", cursor)
 		}
@@ -132,10 +132,10 @@ func TestBatchOutputCacheCursorContractPerFamily(t *testing.T) {
 	cursors := []uint64{0, 3, total, total + 5, math.MaxInt64, uint64(1) << 63, math.MaxUint64 - 1, ^uint64(0)}
 	cache := newBatchOutputCache()
 	chunk := jobbatch.OutputChunk{Data: append([]byte(nil), content...), Next: total, EOF: true}
-	cache.putFor("clamp", "root", chunk)
-	cache.putFor("agent", "root", chunk)
-	cache.putFor("shell", "root", chunk)
-	cache.putForContract("argv", "root", chunk, batchmeta.OutputCursorArgvRestart)
+	cache.PutFor("clamp", "root", chunk)
+	cache.PutFor("agent", "root", chunk)
+	cache.PutFor("shell", "root", chunk)
+	cache.PutForContract("argv", "root", chunk, batchmeta.OutputCursorArgvRestart)
 	families := []struct {
 		id   jobbatch.ID
 		live func(uint64) jobbatch.OutputChunk
@@ -148,7 +148,7 @@ func TestBatchOutputCacheCursorContractPerFamily(t *testing.T) {
 	for _, fam := range families {
 		for _, cursor := range cursors {
 			live := fam.live(cursor)
-			cached, _, _, _, ok := cache.readWithMetadata(fam.id, cursor)
+			cached, _, _, _, ok := cache.ReadWithMetadata(fam.id, cursor)
 			if !ok {
 				t.Fatalf("%s: cache miss at cursor %d", fam.id, cursor)
 			}
@@ -185,8 +185,8 @@ func TestBatchOutputCacheCursorContractPerFamily(t *testing.T) {
 	//	{13}:  ("defgh", 8, true, 3, true)  // 13 > 8 resets to 0, 0 < 3
 	truncData := []byte("defgh")
 	truncChunk := jobbatch.OutputChunk{Data: append([]byte(nil), truncData...), Oldest: 3, Next: 8, EOF: true}
-	cache.putFor("shell-trunc", "root", truncChunk)
-	cache.putForContract("argv-trunc", "root", truncChunk, batchmeta.OutputCursorArgvRestart)
+	cache.PutFor("shell-trunc", "root", truncChunk)
+	cache.PutForContract("argv-trunc", "root", truncChunk, batchmeta.OutputCursorArgvRestart)
 	truncCursors := []uint64{0, 3, 5, 8, 13}
 	expectedShellTrunc := []jobbatch.OutputChunk{
 		{Data: []byte("defgh"), Next: 8, EOF: true, Oldest: 3, Truncated: true},
@@ -217,7 +217,7 @@ func TestBatchOutputCacheCursorContractPerFamily(t *testing.T) {
 			if string(live.Data) != string(want.Data) || live.Next != want.Next || live.EOF != want.EOF || live.Oldest != want.Oldest || live.Truncated != want.Truncated {
 				t.Fatalf("%s: cursor %d live=(%q,%d,%v,%d,%v) want=(%q,%d,%v,%d,%v)", fam.id, cursor, live.Data, live.Next, live.EOF, live.Oldest, live.Truncated, want.Data, want.Next, want.EOF, want.Oldest, want.Truncated)
 			}
-			cached, _, _, _, ok := cache.readWithMetadata(fam.id, cursor)
+			cached, _, _, _, ok := cache.ReadWithMetadata(fam.id, cursor)
 			if !ok {
 				t.Fatalf("%s: cache miss at cursor %d", fam.id, cursor)
 			}

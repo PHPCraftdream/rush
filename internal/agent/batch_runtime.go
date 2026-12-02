@@ -12,6 +12,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
@@ -213,7 +214,7 @@ func (c *installedBatchModelControl) modelAccess() modelcontrol.Access {
 	if c.live != nil {
 		live = c.live
 	}
-	return modelcontrol.NewAccess(store, live, c.sessions, c.runner, c.outputCache.readWithMetadata, c.host, c.runnerID)
+	return modelcontrol.NewAccess(store, live, c.sessions, c.runner, c.outputCache.ReadWithMetadata, c.host, c.runnerID)
 }
 
 func (c *installedBatchModelControl) StatusNode(ctx context.Context, caller, root, node string) (any, error) {
@@ -375,7 +376,7 @@ func (w *batchRehomeRuntimeComponent) bgShellRowCancelled(sessionID, shellID str
 }
 
 func (c *coordinator) arbClearSleepAll(sessionID string) string {
-	return c.arb.clearSleepAll(sessionID)
+	return c.arb.ClearSleepAll(sessionID)
 }
 
 func (c *coordinator) bgShellManager() *shellbg.BackgroundShellManager {
@@ -523,7 +524,7 @@ func (r *batchRuntime) ingress() BatchWorkIngress {
 // the payload's pinned registry identity (batchdispatch.LeafLookupID), never by
 // session, closing the section-3 collision gap.
 func (r *batchRuntime) LeafEnv() batchLeafEnv {
-	return batchLeafEnv{Leaves: r.cfg.Leaves, DiskBindings: r.cfg.DiskBindings, Ingress: r.ingress}
+	return batchLeafEnv{Leaves: r.cfg.Leaves, DiskBindings: r.cfg.DiskBindings, Ingress: func() batchexec.WorkIngress { return r.ingress() }}
 }
 
 func (r *batchRuntime) RegistryCount() int {

@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
@@ -106,8 +107,9 @@ type coordinator struct {
 	driverHints *batchDriverHints
 	// supervision is the per-root supervision countdown registry; timeouts
 	// is the single per-process deadline timer supervision arms through.
-	// See supervision.go / runtime/exec/watchdog/timeout_service.go.
-	supervision *supervisionRegistry
+	// See runtime/policy/supervision (the moved supervision.go) /
+	// runtime/exec/watchdog/timeout_service.go.
+	supervision *supervision.Registry
 	timeouts    *watchdog.TimeoutService
 	// noticeStore is the retained session_notices writer the completion
 	// notice paths use (supervision tick, reaction-chain marker, bg-shell
@@ -349,9 +351,10 @@ func NewCoordinator(
 	}
 	// The hint counter, supervision registry and the shared timeout service
 	// are in-process coordination memory rehomed from the deleted workLedger
-	// (batch_rehome_coord_runtime.go / supervision.go).
+	// (batch_rehome_coord_runtime.go / the supervision registry, now
+	// runtime/policy/supervision).
 	c.driverHints = newBatchDriverHints()
-	c.supervision = newSupervisionRegistry()
+	c.supervision = supervision.NewRegistry()
 	c.timeouts = newTimeoutService()
 	c.subAgentDrivers = toolwrap.NewRegistry()
 
@@ -515,7 +518,7 @@ func (c *coordinator) autonomyEnabled() bool {
 // for sessionID since the last human message (the cap counter only; Stop's
 // suspension is autoResumeSuspended).
 func (c *coordinator) consecutiveResume(sessionID string) int {
-	return c.arb.autoResumesOf(sessionID)
+	return c.arb.AutoResumesOf(sessionID)
 }
 
 // resetConsecutiveResume clears, in the arbiter's one state, everything a
@@ -523,7 +526,7 @@ func (c *coordinator) consecutiveResume(sessionID string) int {
 // suspension, the reaction chain, await_tasks' sleep (its max_wait schedule
 // is cancelled too), and the launch gate.
 func (c *coordinator) resetConsecutiveResume(sessionID string) {
-	c.cancelAwaitTimer(sessionID, c.arb.resetForHumanMessage(sessionID))
+	c.cancelAwaitTimer(sessionID, c.arb.ResetForHumanMessage(sessionID))
 }
 
 // ResetAutoResumeCounter is the exported wrapper around resetConsecutiveResume
@@ -539,7 +542,7 @@ func (c *coordinator) ResetAutoResumeCounter(sessionID string) {
 // Kept apart from the bg-shell cap counter: that counter bounds only the SDK
 // background-shell auto-resume and must not pause other wakes when full.
 func (c *coordinator) suspendAutoResume(sessionID string) {
-	c.arb.suspend(sessionID)
+	c.arb.Suspend(sessionID)
 }
 
 func (c *coordinator) SuspendAutoResume(sessionID string) { c.suspendAutoResume(sessionID) }
@@ -547,7 +550,7 @@ func (c *coordinator) SuspendAutoResume(sessionID string) { c.suspendAutoResume(
 // autoResumeSuspended reports whether Stop suspended automatic turns for
 // sessionID and no human message has lifted it yet.
 func (c *coordinator) autoResumeSuspended(sessionID string) bool {
-	return c.arb.suspended(sessionID)
+	return c.arb.Suspended(sessionID)
 }
 
 // autoResumeEligible reports whether a finished background job should
@@ -571,7 +574,7 @@ func (c *coordinator) autoResumeEligible(sessionID string) bool {
 // (persistBGShellCompletion); eligible is the coordinator's own policy answer
 // (persistent web coordinator with AutoResumeOnJobDone on).
 func (c *coordinator) claimAutoResumeSlot(sessionID string, rowID int64, eligible bool) bool {
-	return c.arb.claimAutoResumeSlot(sessionID, rowID, eligible)
+	return c.arb.ClaimAutoResumeSlot(sessionID, rowID, eligible)
 }
 
 // SetAgentTimeoutOptions delegates to the current agent's SetTimeoutOptions.

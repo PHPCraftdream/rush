@@ -16,7 +16,7 @@ import (
 
 type batchTestFamily struct{ got batchLeafPayload }
 
-func (f *batchTestFamily) start(_ context.Context, _ batchLeafEnv, _ jobbatch.Launch, p batchLeafPayload, _ func(jobbatch.Result)) (jobbatch.Execution, error) {
+func (f *batchTestFamily) Start(_ context.Context, _ batchLeafEnv, _ jobbatch.Launch, p batchLeafPayload, _ func(jobbatch.Result)) (jobbatch.Execution, error) {
 	f.got = p
 	return batchTestExecution{}, nil
 }
@@ -59,17 +59,17 @@ func TestBatchLeafResolutionFailsClosed(t *testing.T) {
 	env := batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) {
 		return toolwrap.NewPolicyToolBuild(nil).Leaves, nil
 	}}
-	_, err := env.resolveLeaf(batchLeafPayload{Tool: "bash", SessionID: "s1"})
+	_, err := env.ResolveLeaf(batchLeafPayload{Tool: "bash", SessionID: "s1"})
 	var coded interface{ Code() string }
 	require.ErrorAs(t, err, &coded)
 	require.Equal(t, batchdispatch.CodeNoLeaf, coded.Code())
 
 	failing := batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) { return nil, errors.New("no session") }}
-	_, err = failing.resolveLeaf(batchLeafPayload{Tool: "bash", SessionID: "s1"})
+	_, err = failing.ResolveLeaf(batchLeafPayload{Tool: "bash", SessionID: "s1"})
 	require.ErrorAs(t, err, &coded)
 	require.Equal(t, batchdispatch.CodeNoLeaf, coded.Code())
 
-	_, err = batchLeafEnv{}.resolveLeaf(batchLeafPayload{Tool: "bash", SessionID: "s1"})
+	_, err = batchLeafEnv{}.ResolveLeaf(batchLeafPayload{Tool: "bash", SessionID: "s1"})
 	require.ErrorAs(t, err, &coded)
 }
 
