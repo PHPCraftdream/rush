@@ -121,7 +121,7 @@ func TestStop_NSubAgentsEachOwnBash_NoNewTurnAnywhere(t *testing.T) {
 		row := readFixtureJobDebt(t, env.conn, child.sessID, "call-bash")
 		require.EqualValues(t, 0, row.Wake, "child %s's own bash debt must have its wake zeroed", child.sessID)
 
-		require.True(t, coord.arb.snapshot(child.sessID).Suspended,
+		require.True(t, coord.arb.Snapshot(child.sessID).Suspended,
 			"the transitive stop must suspend every tree member, %s included", child.sessID)
 
 		err := coord.wakeSession(ctx, child.sessID, true)

@@ -73,7 +73,7 @@ func a3SeedChainBatchRoots(c *coordinator, sessionID string, links int, roots ..
 
 // a3ChainHasIdentity is the has-identity read over the chain's batch roots.
 func a3ChainHasIdentity(c *coordinator, sessionID, identity string) bool {
-	_, ok := c.arb.snapshot(sessionID).ChainBatchRoots[identity]
+	_, ok := c.arb.Snapshot(sessionID).ChainBatchRoots[identity]
 	return ok
 }
 
