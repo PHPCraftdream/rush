@@ -474,34 +474,10 @@ var (
 	errBatchSubmitBeforeInvalid = errors.New("batch runtime: admission failed before the runner was called")
 )
 
-// batchLeafPolicyContext is the immutable executor-side policy transport: the
-// trusted restricted-run and execution context of ONE invocation, carried in
-// the task payload so concurrent calls with different folder scopes, disks or
-// restricted toolsets never collide on a session-keyed lookup. It carries
-// everything batch_exec_generic.go rebuilds from the caller context today
-// (message id, image support, model name) plus the values it loses (the
-// pinned registry identity, the folder scope, the restricted-run allowlist
-// and the custom disk identity).
-type batchLeafPolicyContext struct {
-	RegistryID     string                       `json:"registry_id"`
-	MessageID      string                       `json:"message_id,omitempty"`
-	SupportsImages bool                         `json:"supports_images,omitempty"`
-	ModelName      string                       `json:"model_name,omitempty"`
-	FolderScope    *permission.FolderScopeSpec  `json:"folder_scope,omitempty"`
-	RunAllowlist   *permission.RunAllowlistSpec `json:"run_allowlist,omitempty"`
-	CustomDisk     string                       `json:"custom_disk,omitempty"`
-	DiskProvider   bool                         `json:"disk_provider,omitempty"`
-	// DiskBindingID is the REQUIRED process-bound provider binding
-	// (disk_provider_binding.go) when this invocation carries a custom
-	// DiskProvider; empty means no custom disk. Liveness is the
-	// executor's job; the ID flows into the canonical spec payload hash.
-	DiskBindingID     string `json:"disk_binding_id,omitempty"`
-	RestrictedToolset string `json:"restricted_toolset"`
-	// RoleContract is the trusted parent's immutable tool ceiling. It is
-	// carried separately from a leaf's selected role snapshot and is never
-	// populated from public request fields.
-	RoleContract *session.RoleContract `json:"role_contract,omitempty"`
-}
+// batchLeafPolicyContext moved physically to
+// internal/agent/runtime/batch/batchexec (PolicyContext, leaf_ports.go) in
+// the 2026-12-01 W152 slice; the root name is a shim alias
+// (batch_exec_agent.go alias block).
 
 // batchDeliveryChoice is the mode/window pair R11D elects on.
 type batchDeliveryChoice struct {
@@ -678,7 +654,7 @@ func batchLeafRunContext(base context.Context, p batchLeafPayload) context.Conte
 			policy.WithRole = func(ctx context.Context) context.Context { return toolwrap.WithRoleToolContract(ctx, q.RoleContract) }
 		}
 	}
-	return batchdispatch.LeafRunContext(base, p.SessionID, p.AgentDepth, WithAgentDepth, policy, p.diskProvider)
+	return batchdispatch.LeafRunContext(base, p.SessionID, p.AgentDepth, WithAgentDepth, policy, p.DiskProvider)
 }
 
 func WithAdmittedBatchRoleContracts(ctx context.Context) context.Context {

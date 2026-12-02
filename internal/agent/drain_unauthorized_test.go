@@ -207,7 +207,7 @@ func TestDrainCallFor_ExplicitChildPinStaysFrozen(t *testing.T) {
 }
 
 // TestDrainCallFor_RealDispatchDriverWakesOnLiveWorkerSlot is the automatic
-// wake end-to-end: a REAL runSubAgent dispatch (slotModel: true, like the
+// wake end-to-end: a REAL runSubAgent dispatch (SlotModel: true, like the
 // agent tool's buildAgent cascade) registers the child's driver with the
 // production slot provenance (coordinator_subagents.go: driverSlotRole :=
 // dispatchSlotRole, dispatchSlotRole = SelectedModelTypeWorker when the call's
@@ -247,7 +247,7 @@ func TestDrainCallFor_RealDispatchDriverWakesOnLiveWorkerSlot(t *testing.T) {
 	ctx := WithCallOptions(context.Background(), &CallOptions{ModelRole: config.SelectedModelTypeSmart})
 	resp, err := coord.runSubAgent(ctx, subAgentParams{
 		Agent: agent, SessionID: parent.ID, AgentMessageID: "msg-1", ToolCallID: "call-1",
-		Prompt: "go", SessionTitle: "Real dispatch wake", slotModel: true,
+		Prompt: "go", SessionTitle: "Real dispatch wake", SlotModel: true,
 		SessionSetup: func(sessionID string) { childID = sessionID },
 	})
 	require.NoError(t, err)

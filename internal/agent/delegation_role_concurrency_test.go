@@ -36,7 +36,7 @@ func TestConcurrentRequestedRolesDoNotCrossContaminate(t *testing.T) {
 			defer workers.Done()
 			response, err := coord.runSubAgent(ctx, subAgentParams{
 				Agent: child, SessionID: parent, AgentMessageID: "concurrent-role", ToolCallID: string(role),
-				Prompt: "p", SessionTitle: "role", RequestedModelRole: role, slotModel: true,
+				Prompt: "p", SessionTitle: "role", RequestedModelRole: role, SlotModel: true,
 			})
 			if err == nil && response.IsError {
 				err = fmt.Errorf("role %s delegation was refused", role)
@@ -69,7 +69,7 @@ func TestRequestedRoleRefreshesInferenceSettingsWithoutChangingTheRole(t *testin
 		observed = append(observed, call)
 		return agentResultWithText("live role result"), nil
 	})
-	params := subAgentParams{Agent: child, SessionID: parent, AgentMessageID: "m", ToolCallID: "initial", Prompt: "p", SessionTitle: "live role", RequestedModelRole: "worker", slotModel: true}
+	params := subAgentParams{Agent: child, SessionID: parent, AgentMessageID: "m", ToolCallID: "initial", Prompt: "p", SessionTitle: "live role", RequestedModelRole: "worker", SlotModel: true}
 	_, err := coord.runSubAgent(t.Context(), params)
 	require.NoError(t, err)
 	profile := coord.cfg.Config().Models[config.SelectedModelTypeWorker]

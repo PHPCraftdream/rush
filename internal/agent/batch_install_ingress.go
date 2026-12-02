@@ -5,20 +5,33 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session"
+	sessionbatch "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 )
 
 // R11F (M3): the exported one-authority seam between the app-owned batch
@@ -448,3 +461,325 @@ func CoordinatorBatchAgentDeps() BatchAgentDeps {
 		Descendants: batchCoordinatorDescendants{},
 	}
 }
+
+// Background-job completion notices, Phase-4 autonomous idle-resume, busy
+// queries, and the web bg-shell auto-turn cap. Bodies moved from
+// coordinator_background.go, coordinator_bgshell_cap.go and bgshell_claim.go
+// (the drainComponent/wakeComponent host pattern: the component never holds
+// the raw *coordinator, only the backgroundHost port); those files keep the
+// thin coordinator delegates. The component bodies and their three cohesive
+// child-owned ports (wakePort/shellPort/policyPort) now live in
+// internal/agent/runtime/bground; this adapter stays in the root and
+// satisfies all three ports.
+func newBackgroundComponent(c *coordinator) *bground.BackgroundComponent {
+	host := coordinatorBackgroundHost{coordinator: c}
+	return &bground.BackgroundComponent{Wake: host, Shells: host, Policy: host}
+}
+
+type coordinatorBackgroundHost struct{ coordinator *coordinator }
+
+func (h coordinatorBackgroundHost) CoordinatorIsNil() bool { return h.coordinator == nil }
+func (h coordinatorBackgroundHost) Cfg() *config.ConfigStore {
+	return h.coordinator.cfg
+}
+
+func (h coordinatorBackgroundHost) Sessions() coresession.Service {
+	return h.coordinator.sessions
+}
+
+func (h coordinatorBackgroundHost) SubAgentDrivers() *toolwrap.Registry {
+	return h.coordinator.subAgentDrivers
+}
+
+func (h coordinatorBackgroundHost) AgentBusy() bool {
+	return h.coordinator.currentAgent.IsBusy()
+}
+
+func (h coordinatorBackgroundHost) AgentSessionBusy(sessionID string) bool {
+	return h.coordinator.currentAgent.IsSessionBusy(sessionID)
+}
+
+func (h coordinatorBackgroundHost) NotifyWG() *sync.WaitGroup { return &h.coordinator.notifyWG }
+func (h coordinatorBackgroundHost) NotifyCallbackHook() func(context.Context) {
+	return h.coordinator.notifyCallbackHook
+}
+
+func (h coordinatorBackgroundHost) RecheckWakes() *sync.WaitGroup {
+	return &h.coordinator.recheckWakes
+}
+
+func (h coordinatorBackgroundHost) AdmitCallback(wg *sync.WaitGroup) (context.Context, bool) {
+	return h.coordinator.admitCallback(wg)
+}
+
+func (h coordinatorBackgroundHost) WakeSession(ctx context.Context, sessionID string, fact bool) error {
+	return h.coordinator.wakeSession(ctx, sessionID, fact)
+}
+
+func (h coordinatorBackgroundHost) NoteSubAgentChildRunEnded(sessionID string) {
+	h.coordinator.noteSubAgentChildRunEnded(sessionID)
+}
+
+func (h coordinatorBackgroundHost) BgShellRowCancelled(sessionID, shellID string) bool {
+	return h.coordinator.bgShellRowCancelled(sessionID, shellID)
+}
+
+func (h coordinatorBackgroundHost) AddToRecheckSet(sessionID string) {
+	h.coordinator.addToRecheckSet(sessionID)
+}
+
+func (h coordinatorBackgroundHost) ConsecutiveResume(sessionID string) int {
+	return h.coordinator.consecutiveResume(sessionID)
+}
+
+func (h coordinatorBackgroundHost) LiveDelegationChildOf(ctx context.Context, parent, child string) (bool, error) {
+	return coordinatorBatchCutoverFacts(h.coordinator).LiveDelegationChildOf(ctx, parent, child)
+}
+
+func (h coordinatorBackgroundHost) PendingInclusiveDebt(ctx context.Context, sessionID string) (sessionbatch.BatchPendingDebt, error) {
+	return coordinatorBatchCutoverFacts(h.coordinator).PendingInclusiveDebt(ctx, sessionID)
+}
+
+func (h coordinatorBackgroundHost) BgArrivalLock(ctx context.Context) error {
+	return h.coordinator.bgArrival.Lock(ctx)
+}
+func (h coordinatorBackgroundHost) BgArrivalUnlock() { h.coordinator.bgArrival.Unlock() }
+func (h coordinatorBackgroundHost) SessionNoticeStore() *session.SessionNoticeStore {
+	return h.coordinator.sessionNoticeStore()
+}
+
+func (h coordinatorBackgroundHost) PersistentMode() bool {
+	return h.coordinator.persistentMode.Load()
+}
+
+func (h coordinatorBackgroundHost) AutonomyEnabled() bool {
+	return h.coordinator.autonomyEnabled()
+}
+
+func (h coordinatorBackgroundHost) ClaimAutoResumeSlot(sessionID string, rowID int64, eligible bool) bool {
+	return h.coordinator.claimAutoResumeSlot(sessionID, rowID, eligible)
+}
+
+// ArrivalEnteredSeam surfaces the root test-only hook (bgArrivalEnteredSeam)
+// to the moved persistBGShellCompletion body.
+func (h coordinatorBackgroundHost) ArrivalEnteredSeam() func(sessionID string) {
+	if f := bgArrivalEnteredSeam.Load(); f != nil {
+		return *f
+	}
+	return nil
+}
+
+// ArrivalInsertedSeam surfaces the root test-only hook (bgArrivalInsertedSeam)
+// to the moved persistBGShellCompletion body.
+func (h coordinatorBackgroundHost) ArrivalInsertedSeam() func() {
+	if f := bgArrivalInsertedSeam.Load(); f != nil {
+		return *f
+	}
+	return nil
+}
+
+func (h coordinatorBackgroundHost) DebtCheckBudget() time.Duration {
+	return recheckDebtCheckBudget
+}
+
+func (h coordinatorBackgroundHost) PruneOverCap(sessionID string, notices []sessionnotice.PendingNoticeDebt) {
+	h.coordinator.arb.PruneOverCap(sessionID, notices)
+}
+
+func (h coordinatorBackgroundHost) OverCapCount(sessionID string) int {
+	return h.coordinator.arb.OverCapCount(sessionID)
+}
+
+// newSubagentsComponent wires the coordinator adapter into the moved
+// sub-agent dispatch component (internal/agent/runtime/bground); the adapter
+// satisfies all three child-owned ports.
+func newSubagentsComponent(c *coordinator) *bground.SubagentsComponent {
+	host := coordinatorSubAgentHost{coordinator: c}
+	return &bground.SubagentsComponent{Dispatch: host, Models: host, Policy: host}
+}
+
+// Thin coordinator delegates for the moved sub-agent component bodies.
+
+func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
+	return newSubagentsComponent(c).RunSubAgent(ctx, params)
+}
+
+// inheritBatchQuestionState pins a registered batch delegation's frozen
+// question capability onto a freshly built call for the same child
+// session, together with the delegation's shaped child toolset. Without
+// it, a replacement call built from the parent's context runs the child
+// as a non-batch session: the raw ask tool is reachable and descendant
+// batch invocations default to route-ful. Top-level sessions (no
+// registered driver) and non-batch delegations (no capability on the
+// template) are untouched, byte-identical.
+func (c *coordinator) inheritBatchQuestionState(ctx context.Context, childSessionID string, call *SessionAgentCall) error {
+	return newSubagentsComponent(c).InheritBatchQuestionState(ctx, childSessionID, call)
+}
+
+func (c *coordinator) agentFor(sessionID string) SessionAgent {
+	return newSubagentsComponent(c).AgentFor(sessionID)
+}
+
+func (c *coordinator) releaseDriverIfScopeClosed(childSessionID string) {
+	bground.ReleaseDriverIfScopeClosed(newSubagentsComponent(c).Dispatch, childSessionID)
+}
+
+func (c *coordinator) releaseDriverGeneration(childSessionID string, generation uint64) {
+	bground.ReleaseDriverGeneration(newSubagentsComponent(c).Dispatch, childSessionID, generation)
+}
+
+// Exported port-method surface of coordinatorSubAgentHost (the root adapter
+// satisfying bground.SubDispatchPort / SubModelPort / SubPolicyPort). Each
+// delegates to the same coordinator member its legacy lowercase twin reads.
+
+func (h coordinatorSubAgentHost) ReadyWait() error { return h.coordinator.readyWg.Wait() }
+
+func (h coordinatorSubAgentHost) Sessions() coresession.Service {
+	return h.coordinator.sessions
+}
+
+func (h coordinatorSubAgentHost) Cfg() *config.ConfigStore { return h.coordinator.cfg }
+
+func (h coordinatorSubAgentHost) Permissions() permission.Service {
+	return h.coordinator.permissions
+}
+
+func (h coordinatorSubAgentHost) CurrentAgent() SessionAgent {
+	return h.coordinator.currentAgent
+}
+
+func (h coordinatorSubAgentHost) RunAwaitingAdmission(ctx context.Context, agent SessionAgent, call SessionAgentCall) (result *fantasy.AgentResult, err error, queued bool) {
+	return h.coordinator.runAwaitingAdmission(ctx, agent, call)
+}
+
+func (h coordinatorSubAgentHost) RunWithUnauthorizedRetry(ctx context.Context, providerCfg config.ProviderConfig, fn func() error, rebuildCall func() error) error {
+	return h.coordinator.runWithUnauthorizedRetry(ctx, providerCfg, fn, rebuildCall)
+}
+
+func (h coordinatorSubAgentHost) IsUnauthorized(err error) bool {
+	return modelkit.IsUnauthorized(err)
+}
+
+func (h coordinatorSubAgentHost) NotifyPublisher() pubsub.Publisher[notify.Notification] {
+	return h.coordinator.notify
+}
+
+func (h coordinatorSubAgentHost) ChildQuestionPreamble(childSessionID string) string {
+	return h.coordinator.childQuestionPreamble(childSessionID)
+}
+
+func (h coordinatorSubAgentHost) SubAgentDrivers() *toolwrap.Registry {
+	return h.coordinator.subAgentDrivers
+}
+
+func (h coordinatorSubAgentHost) ResetConsecutiveResume(sessionID string) {
+	h.coordinator.resetConsecutiveResume(sessionID)
+}
+
+func (h coordinatorSubAgentHost) BatchHeldQuestionResumeHint(ctx context.Context, owner string) string {
+	return h.coordinator.batchHeldQuestionResumeHint(ctx, owner)
+}
+
+func (h coordinatorSubAgentHost) BatchHeldQuestionResumeRefusal(ctx context.Context, owner, child string) string {
+	return h.coordinator.batchHeldQuestionResumeRefusal(ctx, owner, child)
+}
+
+func (h coordinatorSubAgentHost) RebuiltChildQuestionState(ctx context.Context, sessionID string) (*agentcall.BatchChildQuestionState, error) {
+	return h.coordinator.rebuiltChildQuestionState(ctx, sessionID)
+}
+
+func (h coordinatorSubAgentHost) CheckPeakHours(providerCfg config.ProviderConfig) error {
+	return checkPeakHours(providerCfg)
+}
+
+func (h coordinatorSubAgentHost) CallModelRole(ctx context.Context) config.SelectedModelType {
+	return callModelRole(ctx)
+}
+
+func (h coordinatorSubAgentHost) ErrUnauthorizedRefreshUnavailable() error {
+	return errUnauthorizedRefreshUnavailable
+}
+
+func (h coordinatorSubAgentHost) ErrModelProviderNotConfigured() error {
+	return errModelProviderNotConfigured
+}
+
+func (h coordinatorSubAgentHost) ErrAgentDepthExceeded() error {
+	return ErrAgentDepthExceeded
+}
+
+func (h coordinatorSubAgentHost) ErrAgentRoleUnconfigured() error {
+	return ErrAgentRoleUnconfigured
+}
+
+func (h coordinatorSubAgentHost) ErrAgentRoleMismatch() error {
+	return ErrAgentRoleMismatch
+}
+
+// BatchChildTools performs the *sessionAgent type assertion the moved
+// runSubAgent body used to do inline and shapes the batch child's question
+// toolset.
+func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context.Context) []fantasy.AgentTool {
+	if sa, ok := agent.(*sessionAgent); ok {
+		tools, _ := buildBatchQuestionTools(sa.tools.Copy(), ctx)
+		return tools
+	}
+	return nil
+}
+
+func (h coordinatorSubAgentHost) ResolveRequestedDelegationModel(ctx context.Context, cfg *config.Config, parentID string, role RequestedModelRole) (delegation.DelegationRoleModel, error) {
+	return h.coordinator.resolveRequestedDelegationModel(ctx, cfg, parentID, role)
+}
+
+func (h coordinatorSubAgentHost) BuildModelsFromCfg(ctx context.Context, cfg *config.Config, smartModelCfg, fastModelCfg config.SelectedModel, isSubAgent bool) (Model, Model, error) {
+	return h.coordinator.buildModelsFromCfg(ctx, cfg, smartModelCfg, fastModelCfg, isSubAgent)
+}
+
+func (h coordinatorSubAgentHost) BuildCredentialModel(ctx context.Context, cfg *config.Config, creds *CredentialSet, choice ModelChoice) (Model, config.ProviderConfig, error) {
+	return h.coordinator.buildCredentialModel(ctx, cfg, creds, choice)
+}
+
+func (h coordinatorSubAgentHost) ResolveSubAgentModelOverride(ctx context.Context, sessionID string) (*Model, error) {
+	return h.coordinator.resolveSubAgentModelOverride(ctx, sessionID)
+}
+
+func (h coordinatorSubAgentHost) WorkerSubAgentActiveForCall(ctx context.Context, cfg *config.Config) bool {
+	return h.coordinator.workerSubAgentActiveForCall(ctx, cfg)
+}
+
+func (h coordinatorSubAgentHost) RefreshSubAgentSlotModel(ctx context.Context, cfg *config.Config, role config.SelectedModelType, model Model) (Model, bool) {
+	return h.coordinator.refreshSubAgentSlotModel(ctx, cfg, role, model)
+}
+
+func (h coordinatorSubAgentHost) RebuildInputs(providerID string) (*config.Config, config.ProviderConfig, error) {
+	return h.coordinator.rebuildInputs(providerID)
+}
+
+func (h coordinatorSubAgentHost) RebuildPinnedModel(ctx context.Context, cfg *config.Config, model Model, providerCfg config.ProviderConfig, isSubAgent bool) (Model, error) {
+	return h.coordinator.rebuildPinnedModel(ctx, cfg, model, providerCfg, isSubAgent)
+}
+
+func (h coordinatorSubAgentHost) RefreshOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig) error {
+	return h.coordinator.refreshOAuth2Token(ctx, providerCfg)
+}
+
+func (h coordinatorSubAgentHost) CallCredentialsFrom(ctx context.Context) *CredentialSet {
+	return callCredentialsFrom(ctx)
+}
+
+type coordinatorSubAgentHost struct{ coordinator *coordinator }
+
+// A rebuilt delegation has no live answer binding.
+func (c *coordinator) rebuiltChildQuestionState(ctx context.Context, sessionID string) (*batchChildQuestionState, error) {
+	delegated, err := batchflow.RebuiltChildQuestionState(ctx, sessionID, c.isDurableDelegationChild)
+	if err != nil {
+		return nil, err
+	}
+	if !delegated {
+		return nil, nil
+	}
+	return &batchChildQuestionState{Route: false}, nil
+}
+
+// Durable run-queue call rebuild and execution for the RunQueuePump.
+// Extracted from coordinator_interrupt.go — pure code move, bodies unchanged.
