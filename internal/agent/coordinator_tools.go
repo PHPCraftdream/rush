@@ -344,7 +344,7 @@ func (a coordinatorArbiterAdapter) ArbiterVerdict(ctx context.Context, id string
 }
 
 func (a coordinatorArbiterAdapter) ChainLastLaunch(id, cmd string) bool {
-	return a.c.arb.chainLastLaunch(id, cmd)
+	return a.c.arb.ChainLastLaunch(id, cmd)
 }
 
 type coordinatorVerdictAdapter struct{ v drainctl.Verdict }
