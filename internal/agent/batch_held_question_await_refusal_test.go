@@ -211,7 +211,7 @@ func TestAwaitTasksRefusesHeldQuestionWithoutSleepOrTimer(t *testing.T) {
 			require.ErrorIs(t, err, batchlife.ErrBatchAwaitHeldQuestion, "the held question refuses the await even with a SECOND live root")
 			require.Contains(t, err.Error(), nodeID)
 			require.Contains(t, err.Error(), child)
-			require.False(t, coord.arb.snapshot(env.sessionID).SleepAll,
+			require.False(t, coord.arb.Snapshot(env.sessionID).SleepAll,
 				"the refusal fires BEFORE any sleep is armed")
 			tl.addf("top-level await refused with two live roots")
 
@@ -386,7 +386,7 @@ func TestHeldQuestionIncidentChain(t *testing.T) {
 	require.NoError(t, BindCoordinatorBatchControls(coord, ingress, nil, live))
 	_, err = coord.AwaitTasks(ctx, env.sessionID, "all", 0)
 	require.ErrorIs(t, err, batchlife.ErrBatchAwaitHeldQuestion)
-	require.False(t, coord.arb.snapshot(env.sessionID).SleepAll,
+	require.False(t, coord.arb.Snapshot(env.sessionID).SleepAll,
 		"the old code returned a result and armed the 1h sleep/wake")
 	tl.addf("await refused before any sleep (reacted notice still routes)")
 
