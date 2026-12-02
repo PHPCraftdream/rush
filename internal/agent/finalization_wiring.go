@@ -8,8 +8,10 @@ import (
 	"log/slog"
 	"time"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -288,31 +290,10 @@ type FinalizationWaitDeps struct {
 // can never become fresh enough; it is a fail-closed stop, not a wait.
 var ErrFinalizationRecomposeLimit = errors.New("finalization recomposition limit reached")
 
-// mapFinalizationSealReason derives the typed seal refusal cause from the
-// facts the gate observed; a held question is a pause path, not a reason.
-func mapFinalizationSealReason(f gate.Facts) coresession.AgentFinalizationSealReason {
-	switch {
-	case f.Cancelled:
-		return coresession.AgentFinalizationSealCancelled
-	case !f.Complete:
-		return coresession.AgentFinalizationSealScopeIncomplete
-	case f.Descendants > 0:
-		return coresession.AgentFinalizationSealDescendantsActive
-	case f.Debt > 0:
-		return coresession.AgentFinalizationSealReactionDebt
-	case f.PhysicalHolds > 0:
-		return coresession.AgentFinalizationSealPhysicalHolds
-	case f.QueuedCalls > 0:
-		return coresession.AgentFinalizationSealQueuedCalls
-	default:
-		return coresession.AgentFinalizationSealNone
-	}
-}
-
 func (d FinalizationWaitDeps) status(phase FinalizationWaitPhase, f gate.Facts) FinalizationWaitStatus {
 	return FinalizationWaitStatus{
 		Phase:         phase,
-		Reason:        mapFinalizationSealReason(f),
+		Reason:        finalize.MapFinalizationSealReason(f),
 		Descendants:   f.Descendants,
 		Debt:          f.Debt,
 		PhysicalHolds: f.PhysicalHolds,
@@ -408,7 +389,7 @@ func runFinalizationWait(ctx context.Context, ts *turnStream, deps FinalizationW
 				if err := finalize.SettleFinalizationDebts(ctx, deps.Settler, execution.SessionID); err != nil {
 					return err
 				}
-				if err := waitFinalizationRound(ctx, poll, nil); err != nil {
+				if err := finalize.WaitFinalizationRound(ctx, poll, nil); err != nil {
 					return err
 				}
 				continue
@@ -442,33 +423,10 @@ func runFinalizationWait(ctx context.Context, ts *turnStream, deps FinalizationW
 				deps.emit(FinalizationPhaseFailed, facts)
 				return fmt.Errorf("%w: finalization change signal unavailable", gate.ErrFinalizationFactsUnavailable)
 			}
-			if err := waitFinalizationRound(ctx, poll, changed); err != nil {
+			if err := finalize.WaitFinalizationRound(ctx, poll, changed); err != nil {
 				return err
 			}
 		}
-	}
-}
-
-// waitFinalizationRound sleeps until the change signal, the poll timer, or the
-// context wakes the loop; a nil signal means only the timer and context.
-func waitFinalizationRound(ctx context.Context, poll time.Duration, changed <-chan struct{}) error {
-	timer := time.NewTimer(poll)
-	defer timer.Stop()
-	if changed == nil {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return nil
-		}
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-changed:
-		return nil
-	case <-timer.C:
-		return nil
 	}
 }
 
@@ -781,4 +739,129 @@ func (c *coordinator) finalizationWiring() *finalizationWiring {
 		return nil
 	}
 	return c.finalization
+}
+
+// The queue component moved to runtime/batch/batchcore/finalize/queue.go
+// (task 114, lane agentfinal). The declarations below are the root receiver
+// adapters: thin *coordinator delegates plus the QueueComponentHost adapter.
+
+// newFinalizationQueueComponent builds the finalize queue component over this
+// coordinator's port adapter.
+func newFinalizationQueueComponent(c *coordinator) finalize.QueueComponent {
+	return finalize.NewQueueComponent(finalizationQueueComponentHostAdapter{coordinator: c})
+}
+
+func (c *coordinator) restoreFinalizationQueuedCall(ctx context.Context, rowID string, data coresession.SessionAgentCallData) (coresession.AgentFinalizationContext, error) {
+	return newFinalizationQueueComponent(c).RestoreFinalizationQueuedCall(ctx, rowID, data)
+}
+
+func (c *coordinator) finalizationQueueDriver(call SessionAgentCall) (SessionAgent, error) {
+	return newFinalizationQueueComponent(c).FinalizationQueueDriver(call)
+}
+
+func (c *coordinator) selectFinalizationQueueDriver(sessionID, logicalID string, requirement *coresession.AgentFinalizationRequirement, managed bool) (SessionAgent, uint64, error) {
+	return newFinalizationQueueComponent(c).SelectFinalizationQueueDriver(sessionID, logicalID, requirement, managed)
+}
+
+func (c *coordinator) RunFinalizationQueuedCall(ctx context.Context, rowID string, data coresession.SessionAgentCallData) (*fantasy.AgentResult, error) {
+	return newFinalizationQueueComponent(c).RunQueuedCall(ctx, rowID, data)
+}
+
+func (c *coordinator) runFinalizationQueuedCall(ctx context.Context, rowID string, data coresession.SessionAgentCallData,
+	rebuild func(context.Context, string, coresession.SessionAgentCallData) (SessionAgentCall, error),
+	run func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error),
+) (*fantasy.AgentResult, error) {
+	return newFinalizationQueueComponent(c).RunFinalizationQueuedCall(ctx, rowID, data, rebuild, run)
+}
+
+func (c *coordinator) finalizationQueueDriverForRun(ctx context.Context, call SessionAgentCall) (SessionAgent, error) {
+	return newFinalizationQueueComponent(c).FinalizationQueueDriverForRun(ctx, call)
+}
+
+// A durable child continuation cannot silently become a root-agent run.
+type finalizationQueueComponentHostAdapter struct{ coordinator *coordinator }
+
+func (h finalizationQueueComponentHostAdapter) SessionsService() coresession.Service {
+	return h.coordinator.sessions
+}
+
+func (h finalizationQueueComponentHostAdapter) CurrentAgent() SessionAgent {
+	return h.coordinator.currentAgent
+}
+
+func (h finalizationQueueComponentHostAdapter) SubAgentDrivers() *toolwrap.Registry {
+	return h.coordinator.subAgentDrivers
+}
+
+func (h finalizationQueueComponentHostAdapter) RebuildSessionAgentCall() func(context.Context, string, coresession.SessionAgentCallData) (SessionAgentCall, error) {
+	return h.coordinator.RebuildSessionAgentCall
+}
+
+func (h finalizationQueueComponentHostAdapter) RunSessionAgentCall() func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+	return h.coordinator.RunSessionAgentCall
+}
+
+func (h finalizationQueueComponentHostAdapter) ReadyWait() error {
+	return h.coordinator.readyWg.Wait()
+}
+
+func (h finalizationQueueComponentHostAdapter) WithReservedOwnership(ctx context.Context, sessionID string, epoch uint64, cancel context.CancelFunc, onHandoff func()) context.Context {
+	return WithReservedOwnership(ctx, sessionID, epoch, cancel, onHandoff)
+}
+
+var _ finalize.QueueCoordinator = (*coordinator)(nil)
+
+// The three turnStream methods below moved verbatim out of the deleted
+// finalization_execution.go (DM6 extracted the pure finalize cluster to
+// runtime/batch/batchcore/finalize); they stay in the agent root because
+// turnStream/sessionAgent are exec/agentrun domain (DM7 destination:
+// finalization_methods.go).
+
+func (ts *turnStream) beginFinalizationStep(ctx context.Context) error {
+	ts.finalizationStamp = gate.Stamp{}
+	if ts.finalization == nil {
+		return nil
+	}
+	stamp, err := ts.finalization.Gate.BeginCandidate(ctx, ts.finalization.Read)
+	if err != nil {
+		return err
+	}
+	ts.finalizationStamp = stamp
+	return nil
+}
+
+// markFinalizationStep runs under the assistant lock, before adding a final footer.
+func (ts *turnStream) markFinalizationStep() error {
+	stamp := ts.finalizationStamp
+	if !stamp.BelongsTo(ts.finalization.Gate) || stamp.Serial() == 0 || ts.fenceCheckpoint == nil {
+		return gate.ErrFinalizationFactsUnavailable
+	}
+	if err := ts.currentAssistant.MarkFinalizationCandidate(message.FinalizationIdentity{
+		Key: ts.finalization.LogicalID, Generation: stamp.Epoch(),
+		Revision: stamp.DurableRevision(), Serial: stamp.Serial(),
+	}); err != nil {
+		return err
+	}
+	ts.currentAssistant.CheckpointGeneration = ts.fenceCheckpoint()
+	return nil
+}
+
+// persistFinalizationCandidate replaces the plain step write for a candidate
+// footer. A stale candidate is dropped (no candidate is recorded) and is not a
+// turn error: the owner composes again.
+func (ts *turnStream) persistFinalizationCandidate(snap message.Message) error {
+	ts.finalizationCandidate = finalize.PersistedFinalizationCandidate{}
+	finish := snap.FinishPart()
+	if finish == nil || ts.finalization.Scope.Store == nil {
+		return gate.ErrFinalizationFactsUnavailable
+	}
+	persisted, err := finalize.PersistFinalizationCandidate(ts.genCtx, ts.a.sessions, ts.a.messages, ts.finalization.Scope, finish.FinalizationIdentity(), snap)
+	if errors.Is(err, gate.ErrFinalizationScopeChanged) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ts.finalizationCandidate = persisted
+	return nil
 }
