@@ -24,8 +24,8 @@ func TestTurnCheckpointWriterGetsFreshDeadlinePerWrite(t *testing.T) {
 	messages := &checkpointDeadlineMessages{Service: env.messages, deadlines: deadlines}
 	a := &sessionAgent{messages: messages, checkpointInterval: 10 * time.Millisecond}
 	cp := newTurnCheckpointWriter(a, sess.ID, ctx, &lock, &current, &drainctl.StallClock{})
-	cp.start()
-	defer cp.stop()
+	cp.Start()
+	defer cp.Stop()
 
 	lock.Lock()
 	current.AppendContent("first")
@@ -102,8 +102,8 @@ func TestTurnCheckpointWriterPersistsStreamingContentGrowth(t *testing.T) {
 			var lock sync.Mutex
 			a := &sessionAgent{messages: env.messages, checkpointInterval: 10 * time.Millisecond}
 			cp := newTurnCheckpointWriter(a, sess.ID, ctx, &lock, &current, &drainctl.StallClock{})
-			cp.start()
-			defer cp.stop()
+			cp.Start()
+			defer cp.Stop()
 
 			initial := tc.part
 			lock.Lock()

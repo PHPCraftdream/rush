@@ -408,7 +408,7 @@ func TestFinalizationWiringIntegrationWaitSealAccepted(t *testing.T) {
 	ts := &turnStream{
 		finalization:     exec,
 		currentAssistant: &created,
-		fenceCheckpoint:  (&turnCheckpointWriter{}).fenceFinalization,
+		fenceCheckpoint:  (&turnCheckpointWriter{}).FenceFinalization,
 		call:             call,
 	}
 	persistCandidate := func() {
@@ -502,7 +502,7 @@ func TestFinalizationWiringTrySealPausesOnHeldQuestion(t *testing.T) {
 	ts := &turnStream{
 		finalization:     exec,
 		currentAssistant: &created,
-		fenceCheckpoint:  (&turnCheckpointWriter{}).fenceFinalization,
+		fenceCheckpoint:  (&turnCheckpointWriter{}).FenceFinalization,
 		call:             call,
 	}
 	require.NoError(t, ts.beginFinalizationStep(execCtx))

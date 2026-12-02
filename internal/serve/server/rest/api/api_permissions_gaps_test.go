@@ -1,4 +1,4 @@
-package server
+package api_test
 
 import (
 	"errors"
@@ -8,6 +8,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
 func sendPermissionEvent(service *apiPermissionTestService, req permission.PermissionRequest) {
@@ -68,7 +69,7 @@ func TestAPIPermissionBrokerRegisterRejectsSecondRunOnSession(t *testing.T) {
 	if err := broker.Register("run-1", "sess", "token"); err != nil {
 		t.Fatal(err)
 	}
-	if err := broker.Register("run-2", "sess", "token"); !errors.Is(err, ErrAPIPermissionUnknown) {
+	if err := broker.Register("run-2", "sess", "token"); !errors.Is(err, api.ErrAPIPermissionUnknown) {
 		t.Fatalf("second run on the same session: err = %v", err)
 	}
 	if err := broker.Register("run-1", "sess", "token"); err != nil {
@@ -104,8 +105,8 @@ func TestAPIPermissionBrokerTruncatesDescription(t *testing.T) {
 	}
 	sendPermissionEvent(service, permission.PermissionRequest{ID: "p1", SessionID: "sess", Description: strings.Repeat("ж", 500)})
 	item := awaitPermission(t, service, broker, "token", "p1")
-	if got := len([]rune(item.Description)); got != permissionDescriptionLimit {
-		t.Fatalf("description length = %d runes, want %d", got, permissionDescriptionLimit)
+	if got := len([]rune(item.Description)); got != api.PermissionDescriptionLimit {
+		t.Fatalf("description length = %d runes, want %d", got, api.PermissionDescriptionLimit)
 	}
 }
 
@@ -117,7 +118,7 @@ func TestAPIPermissionBrokerBoundsDecidedTombstones(t *testing.T) {
 	if err := broker.Register("run", "sess", "token"); err != nil {
 		t.Fatal(err)
 	}
-	total := maxPendingPermissionsPerSession + 2
+	total := api.MaxPendingPermissionsPerSession + 2
 	idOf := func(i int) string { return "t" + string(rune('A'+i/26)) + string(rune('a'+i%26)) }
 	for i := 0; i < total; i++ {
 		id := idOf(i)
@@ -132,10 +133,10 @@ func TestAPIPermissionBrokerBoundsDecidedTombstones(t *testing.T) {
 			t.Fatal("decision was not applied")
 		}
 	}
-	if err := broker.Answer(idOf(0), "token", "allow", false); !errors.Is(err, ErrAPIPermissionUnknown) {
+	if err := broker.Answer(idOf(0), "token", "allow", false); !errors.Is(err, api.ErrAPIPermissionUnknown) {
 		t.Fatalf("evicted tombstone: err = %v, want unknown", err)
 	}
-	if err := broker.Answer(idOf(total-1), "token", "allow", false); !errors.Is(err, ErrAPIPermissionDecided) {
+	if err := broker.Answer(idOf(total-1), "token", "allow", false); !errors.Is(err, api.ErrAPIPermissionDecided) {
 		t.Fatalf("recent tombstone: err = %v, want already decided", err)
 	}
 }
@@ -153,13 +154,13 @@ func TestAPIPermissionBrokerDecidedTombstoneIsOwnerScoped(t *testing.T) {
 	if err := broker.Answer("p1", "token-a", "allow", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := broker.Answer("p1", "token-b", "allow", false); !errors.Is(err, ErrAPIPermissionUnknown) {
+	if err := broker.Answer("p1", "token-b", "allow", false); !errors.Is(err, api.ErrAPIPermissionUnknown) {
 		t.Fatalf("foreign token on a decided request: err = %v, want unknown (no existence leak)", err)
 	}
-	if err := broker.Answer("p1", "token-a", "allow", false); !errors.Is(err, ErrAPIPermissionDecided) {
+	if err := broker.Answer("p1", "token-a", "allow", false); !errors.Is(err, api.ErrAPIPermissionDecided) {
 		t.Fatalf("owner repeat: err = %v, want already decided", err)
 	}
-	if err := broker.Answer("p1", "admin", "allow", true); !errors.Is(err, ErrAPIPermissionDecided) {
+	if err := broker.Answer("p1", "admin", "allow", true); !errors.Is(err, api.ErrAPIPermissionDecided) {
 		t.Fatalf("admin repeat: err = %v, want already decided", err)
 	}
 }
