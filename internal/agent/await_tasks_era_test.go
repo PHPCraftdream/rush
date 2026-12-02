@@ -38,7 +38,7 @@ func TestAwaitTimerEraRejectsLateInstall(t *testing.T) {
 				case "clear":
 					c.clearSleepAll("owner")
 				case "stop":
-					c.arb.suspend("owner")
+					c.arb.Suspend("owner")
 					c.clearSleepAll("owner")
 				case "human_reset":
 					c.resetConsecutiveResume("owner")
@@ -54,7 +54,7 @@ func TestAwaitTimerEraRejectsLateInstall(t *testing.T) {
 			old, err := fx.q.GetWakeSchedule(fx.ctx, stale)
 			require.NoError(t, err)
 			require.Equal(t, "cancelled", old.State, "late timer must not retain OnceWakeOpen")
-			require.Equal(t, action == "replacement", c.arb.snapshot("owner").SleepAll)
+			require.Equal(t, action == "replacement", c.arb.Snapshot("owner").SleepAll)
 			if current != "" {
 				row, err := fx.q.GetWakeSchedule(fx.ctx, current)
 				require.NoError(t, err)
@@ -116,7 +116,7 @@ func TestAwaitTimerEraOldFailureCannotClearNewSleep(t *testing.T) {
 		return "", errors.New("old create failed")
 	})
 	require.EqualError(t, err, "old create failed")
-	require.True(t, c.arb.snapshot("owner").SleepAll)
+	require.True(t, c.arb.Snapshot("owner").SleepAll)
 	row, err := fx.q.GetWakeSchedule(fx.ctx, current)
 	require.NoError(t, err)
 	require.Equal(t, "active", row.State)
@@ -129,22 +129,22 @@ func TestAwaitTimerEraOldFailureCannotClearNewSleep(t *testing.T) {
 func TestAwaitTimerEraHumanResetReturnsTimerAtomically(t *testing.T) {
 	trace := batchAgentTraceFor(t)
 	a := &arbiter{}
-	first, _ := a.beginAwait("owner", true)
-	require.True(t, a.installAwait("owner", first, "old-timer"))
-	require.Equal(t, "old-timer", a.resetForHumanMessage("owner"))
-	second, _ := a.beginAwait("owner", true)
+	first, _ := a.BeginAwait("owner", true)
+	require.True(t, a.InstallAwait("owner", first, "old-timer"))
+	require.Equal(t, "old-timer", a.ResetForHumanMessage("owner"))
+	second, _ := a.BeginAwait("owner", true)
 	trace.addf("reset deleted old state; new era installed")
-	require.True(t, a.installAwait("owner", second, "new-timer"))
-	require.False(t, a.installAwait("owner", first, "late-old-timer"), "deleted/recreated state must not admit old era")
-	a.abortAwait("owner", first)
-	require.True(t, a.snapshot("owner").SleepAll)
-	require.Equal(t, "new-timer", a.clearSleepAll("owner"))
+	require.True(t, a.InstallAwait("owner", second, "new-timer"))
+	require.False(t, a.InstallAwait("owner", first, "late-old-timer"), "deleted/recreated state must not admit old era")
+	a.AbortAwait("owner", first)
+	require.True(t, a.Snapshot("owner").SleepAll)
+	require.Equal(t, "new-timer", a.ClearSleepAll("owner"))
 }
 
 func TestAwaitTimerEraCannotArmStoppedSession(t *testing.T) {
 	trace := batchAgentTraceFor(t)
 	c := &coordinator{}
-	c.arb.suspend("owner")
+	c.arb.Suspend("owner")
 	called := false
 	_, err := c.armAwait(t.Context(), "owner", true, func() (string, error) {
 		called = true
@@ -153,5 +153,5 @@ func TestAwaitTimerEraCannotArmStoppedSession(t *testing.T) {
 	trace.addf("arm stopped session: called=%v err=%v", called, err)
 	require.ErrorIs(t, err, errAwaitSuperseded)
 	require.False(t, called)
-	require.False(t, c.arb.snapshot("owner").SleepAll)
+	require.False(t, c.arb.Snapshot("owner").SleepAll)
 }

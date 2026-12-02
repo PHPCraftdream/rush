@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"charm.land/fantasy"
-	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
@@ -89,8 +88,8 @@ func TestBatchDrainTurnDecisionON(t *testing.T) {
 	// legacy snapshot is inert (chainIdleClaims empty, batch roots own the
 	// accounting) -- the ON leg passes att.snapshot zero.
 	att := &drainAttempt{ChainBatchRoots: []string{"call-dt"}}
-	coord.arb.chainLink(env.sessionID, att, session.BatchDebtSnapshot{})
-	require.GreaterOrEqual(t, coord.arb.chainLinksOf(env.sessionID), 1,
+	coord.arb.ChainLink(env.sessionID, att.ChainProgress, att.ChainIdleClaims, att.ChainBatchRoots, att.BatchDebtCallIDs, att.BatchSnapshot)
+	require.GreaterOrEqual(t, coord.arb.ChainLinksOf(env.sessionID), 1,
 		"the batch-only leg accounts through chainBatchRoots with a zero legacy snapshot")
 	env.logDebtRows(t)
 	env.logNodeRows(t, rootID)
