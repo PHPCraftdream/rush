@@ -11,6 +11,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -63,11 +64,8 @@ func psvArmingOverLedger(coord Coordinator) func(context.Context, string) {
 	return PsvBatchSupervisionArmingLate(func() Coordinator { return coord })
 }
 
-func psvAssertArmed(c *coordinator, owner string) (*supervisionState, bool) {
-	c.supervision.mu.Lock()
-	defer c.supervision.mu.Unlock()
-	st, ok := c.supervision.byRoot[owner]
-	return st, ok
+func psvAssertArmed(c *coordinator, owner string) (supervision.StateView, bool) {
+	return c.supervision.StateForTest(owner)
 }
 
 // psvLosingElector always loses the started election; optionally errors.
@@ -240,31 +238,26 @@ func TestBatchSupervisionArming_PausedSessionResumedByStartedResponse(t *testing
 	first := psvDeliveryImplWithArming(t, newFakeDone(fantasy.NewTextResponse("later")), &fakeElector{}, psvArmingOverLedger(coord))
 	_, err := first.DeliverBatch(context.Background(), "paused-root-1", firstInv)
 	require.NoError(t, err)
-	coord.supervision.mu.Lock()
-	st, exists := coord.supervision.byRoot["paused-owner"]
-	coord.supervision.mu.Unlock()
+	firstState, exists := coord.supervision.StateForTest("paused-owner")
 	require.True(t, exists, "first delivery must create the invoking owner's state")
-	coord.supervision.mu.Lock()
-	st.paused = true
-	st.tickCount = 1 << 20
-	oldGeneration := st.generation
-	baseInterval := st.cfg.Interval
-	st.interval = 2 * baseInterval
-	coord.supervision.mu.Unlock()
+	coord.supervision.SeedStateForTest("paused-owner", func(sv *supervision.StateView) {
+		sv.Config = firstState.Config
+		sv.Generation = firstState.Generation
+		sv.Paused = true
+		sv.TickCount = 1 << 20
+		sv.Interval = 2 * firstState.Config.Interval
+	})
 
 	secondInv := deliveryTestInvocation(batchDeliveryDetached)
 	secondInv.SessionID = "paused-owner"
 	second := psvDeliveryImplWithArming(t, newFakeDone(fantasy.NewTextResponse("later")), &fakeElector{}, psvArmingOverLedger(coord))
 	_, err = second.DeliverBatch(context.Background(), "paused-root-2", secondInv)
 	require.NoError(t, err)
-	coord.supervision.mu.Lock()
-	st = coord.supervision.byRoot["paused-owner"]
-	paused, ticks, interval, generation := st.paused, st.tickCount, st.interval, st.generation
-	coord.supervision.mu.Unlock()
-	require.False(t, paused)
-	require.Zero(t, ticks)
-	require.Equal(t, baseInterval, interval)
-	require.Greater(t, generation, oldGeneration)
+	st, _ := coord.supervision.StateForTest("paused-owner")
+	require.False(t, st.Paused)
+	require.Zero(t, st.TickCount)
+	require.Equal(t, firstState.Config.Interval, st.Interval)
+	require.Greater(t, st.Generation, firstState.Generation)
 }
 
 func TestBatchSupervisionArming_DelegatedChildDoesNotArm(t *testing.T) {
@@ -316,7 +309,7 @@ func TestBatchSupervisionArming_DisabledByCallOptionsDoesNotArm(t *testing.T) {
 	require.NoError(t, err)
 	intervalState, intervalArmed := psvAssertArmed(coord, "interval-owner")
 	require.True(t, intervalArmed)
-	require.Equal(t, 7*time.Second, intervalState.cfg.Interval)
+	require.Equal(t, 7*time.Second, intervalState.Config.Interval)
 }
 
 func TestBatchSupervisionArming_DisabledByConfigDoesNotArm(t *testing.T) {
@@ -357,8 +350,5 @@ func TestBatchSupervisionArming_LateUnboundCoordinatorIsNoOp(t *testing.T) {
 		}
 		PsvBatchSupervisionArmingLate(func() Coordinator { return coord })(context.Background(), "")
 	})
-	coord.supervision.mu.Lock()
-	remaining := len(coord.supervision.byRoot)
-	coord.supervision.mu.Unlock()
-	require.Zero(t, remaining)
+	require.Zero(t, coord.supervision.LenForTest())
 }
