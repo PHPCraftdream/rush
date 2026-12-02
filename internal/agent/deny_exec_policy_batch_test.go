@@ -77,7 +77,7 @@ func TestBatchDenyExecPolicyHelper(t *testing.T) {
 	bash := tools.NewBashTool(perms, wd, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test", nil, shellbg.NewBackgroundShellManager())
 	argv := tools.NewRunCommandTool(perms, wd)
 	registry := toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{bash, argv}).Leaves
-	env := batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) { return registry, nil }}
+	env := batchLeafEnv{Leaves: func(string) (*toolwrap.PolicyLeafRegistry, error) { return registry, nil }, Ports: leafHostPorts()}
 	for _, tc := range []struct {
 		family, tool        string
 		denied, allowed     []byte
@@ -105,7 +105,7 @@ func TestBatchDenyExecPolicyHelper(t *testing.T) {
 			family = batchArgvFamily{}
 		}
 		results := make(chan jobbatch.Result, 1)
-		execution, err := family.start(ctx, env, jobbatch.Launch{}, batchLeafPayload{Tool: tc.tool, SessionID: "deny", ToolCallID: "call", Input: input}, func(r jobbatch.Result) { results <- r })
+		execution, err := family.Start(ctx, env, jobbatch.Launch{}, batchLeafPayload{Tool: tc.tool, SessionID: "deny", ToolCallID: "call", Input: input}, func(r jobbatch.Result) { results <- r })
 		require.NoError(t, err)
 		var result jobbatch.Result
 		select {
