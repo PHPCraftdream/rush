@@ -98,7 +98,7 @@ type coordinatorReactionCtlPort struct{ coordinator *coordinator }
 var _ drainctl.ReactionPort = coordinatorReactionCtlPort{}
 
 func (p coordinatorReactionCtlPort) host() coordinatorDrainHost {
-	return coordinatorDrainHost{coordinator: p.coordinator}
+	return coordinatorDrainHost(p)
 }
 
 func (p coordinatorReactionCtlPort) Arbiter() *arbiter { return p.host().arbiter() }
