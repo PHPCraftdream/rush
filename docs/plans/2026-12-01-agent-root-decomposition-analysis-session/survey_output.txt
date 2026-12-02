@@ -1,0 +1,333 @@
+=== Base commit: 9a58bac67a89f56fc02c4d56fb67f2872a250d8d ===
+=== Files scanned: 48 non-test .go files under internal/agent ===
+
+=== Struct field inventories (declaration anchors) ===
+sessionAgent       internal/agent/agent.go:226  40 fields
+turnStream         internal/agent/agent_turn_stream.go:211  51 fields
+turnBudget         internal/agent/agent_compaction.go:56  1 fields
+sessionOwnership   internal/agent/agent_ownership.go:34  5 fields
+reservedOwnership  internal/agent/agent_ownership.go:806  5 fields
+
+=== Receiver *reservedOwnership (as `r`): 1 methods; complete per-method field R/W table ===
+agent_ownership.go           claim                              claimed:R
+-- summary: field | #methods R | #methods W | #methods ADDR --
+  claimed                        R=1   W=0   ADDR=0  
+
+=== Receiver *sessionAgent (as `a`): 110 methods; complete per-method field R/W table ===
+agent.go                     Model                              smartModel:R
+agent.go                     SetModels                          fastModel:R smartModel:R
+agent.go                     SetSystemPrompt                    systemPrompt:R
+agent.go                     SetSystemPromptPrefix              systemPromptPrefix:R
+agent.go                     SetTools                           restrictedRuns:R tools:R
+agent.go                     SystemPrompt                       systemPrompt:R
+agent.go                     bindDiskCaps                       capsMu:R diskCaps:W
+agent.go                     convertToToolResult                (no direct receiver-selector access)
+agent.go                     createUserMessage                  messages:R
+agent.go                     diskCapsRef                        capsMu:R diskCaps:R
+agent.go                     getCacheControlOptions             (no direct receiver-selector access)
+agent.go                     getSessionMessages                 messages:R
+agent.go                     onOwnershipSessionIdle             onSessionIdle:R
+agent.go                     preparePrompt                      isSubAgent:R
+agent.go                     resolveTurnConfig                  fastModel:R smartModel:R systemPrompt:R systemPromptPrefix:R
+agent.go                     sessionOwnershipComponent          armQueuedBuildRetention:R(?) mailboxes:R sessions:R summarizeQueue:R(?)
+agent.go                     workaroundProviderMediaLimitations (no direct receiver-selector access)
+agent_codex_recovery.go      accountRecoverySummary             sessions:R  | callee selectors: recordMessageUsage
+agent_codex_recovery.go      checkRecoverySummaryCost           sessions:R
+agent_codex_recovery.go      checkRecoverySummaryInput          sessions:R  | callee selectors: preparePrompt, workaroundProviderMediaLimitations
+agent_codex_recovery.go      recoverCodexContext                sessions:R  | callee selectors: getSessionMessages, recoveryWorker, runSummarizeSilentForRecovery
+agent_codex_recovery.go      recoveryWorker                     coord:R
+agent_codex_recovery.go      snapshotCodexRecovery              coord:R
+agent_compaction.go          CacheKeepAlivePeakHours            coord:R
+agent_compaction.go          CacheKeepAliveSessions             sessions:R
+agent_compaction.go          CancelQueuedSummarize                | callee selectors: cancelQueuedSummarize
+agent_compaction.go          OpenrouterCost                     (no direct receiver-selector access)
+agent_compaction.go          RecordMessageUsageStore            messages:R
+agent_compaction.go          Summarize                            | callee selectors: summarizeRequested
+agent_compaction.go          SummarizeNow                         | callee selectors: summarizeNow
+agent_compaction.go          SummarizeQueued                      | callee selectors: summarizeQueued
+agent_compaction.go          TakeSummarizeQueue                   | callee selectors: takeSummarizeQueue
+agent_compaction.go          TryAdmitRun                          | callee selectors: tryAdmitRun
+agent_compaction.go          compactionMessages                 messages:R
+agent_compaction.go          compactionSessions                 sessions:R
+agent_compaction.go          dataDirCfg                         dataDir:R
+agent_compaction.go          lockOptionsCfg                     lockOptions:R
+agent_compaction.go          openrouterCost                     (no direct receiver-selector access)
+agent_compaction.go          recordMessageUsage                 (no direct receiver-selector access)
+agent_compaction.go          requeueSummarizeSnapshot           turnBudget:R(?)
+agent_compaction.go          runSummarize                       turnBudget:R(?)
+agent_compaction.go          runSummarizeBody                   turnBudget:R(?)
+agent_compaction.go          runSummarizeSilent                 (no direct receiver-selector access)
+agent_compaction.go          runSummarizeSilentForRecovery      (no direct receiver-selector access)
+agent_compaction.go          streamIdleTimeoutCfg               streamIdleTimeout:R
+agent_compaction.go          summarize                          turnBudget:R(?)
+agent_compaction.go          testBuildSummarizeSnapshot         smartModel:R systemPromptPrefix:R
+agent_compaction.go          timeoutExtendsOnProgressCfg        timeoutExtendsOnProgress:R
+agent_compaction.go          timeoutHardCapCfg                  timeoutHardCap:R
+agent_compaction.go          tryAdmitRun                        runWg:R  | callee selectors: tryAdmitRunWg
+agent_compaction.go          updateSessionUsage                 (no direct receiver-selector access)
+agent_control.go             ActiveCall                           | callee selectors: getMailbox
+agent_control.go             ActiveCallState                      | callee selectors: getMailbox
+agent_control.go             ActiveCallStateWithToken             | callee selectors: getMailbox
+agent_control.go             Cancel                               | callee selectors: getMailbox
+agent_control.go             CancelAll                          CacheKeepAliveComponent:R(?) admitMu:R cancelAllGrace:R mailboxes:R runWg:R shuttingDown:R titleGens:R
+agent_control.go             ClearQueue                           | callee selectors: getMailbox
+agent_control.go             InjectMessage                        | callee selectors: createUserMessage, getMailbox
+agent_control.go             InterruptAndReplace                  | callee selectors: getMailbox
+agent_control.go             InterruptAndReplaceIfCurrent         | callee selectors: getMailbox
+agent_control.go             IsBusy                             mailboxes:R
+agent_control.go             IsSessionBusy                        | callee selectors: getMailbox
+agent_control.go             QueueMessage                         | callee selectors: getMailbox
+agent_control.go             QueuedPrompts                        | callee selectors: getMailbox
+agent_control.go             QueuedPromptsList                    | callee selectors: getMailbox
+agent_control.go             ShuttingDown                       shuttingDown:R
+agent_control.go             processWorkspace                   config:R wsHomeOverride:R
+agent_control.go             runPreReservedOwnership              | callee selectors: getMailbox, runOwned
+agent_control.go             tryAdmitRunWg                      admitMu:R runWg:R shuttingDown:R
+agent_options.go             SetTimeoutOptions                  timeoutExtendsOnProgress:W timeoutHardCap:W
+agent_options.go             effectiveIdleTimeoutForCall        streamIdleTimeout:R
+agent_options.go             effectiveSessionPreambleMaxDuration sessionPreambleMaxDuration:R
+agent_options.go             effectiveStopToolGrace             stopToolGrace:R
+agent_options.go             effectiveStreamWatchdogTick        streamWatchdogTick:R
+agent_options.go             effectiveTitleGenerationMaxDuration titleGenerationMaxDuration:R
+agent_options.go             effectiveToolCleanupGrace          isSubAgent:R toolCleanupGrace:R
+agent_options.go             effectiveToolMaxDuration           toolMaxDuration:R
+agent_options.go             watchdogTimeoutPolicyForCall       timeoutExtendsOnProgress:R timeoutHardCap:R
+agent_ownership.go           ReleaseExclusive                     | callee selectors: sessionOwnershipComponent
+agent_ownership.go           ReserveExclusive                     | callee selectors: sessionOwnershipComponent
+agent_ownership.go           abandonOwnershipWithHandoff          | callee selectors: sessionOwnershipComponent
+agent_ownership.go           drainOrReleaseMerged                 | callee selectors: sessionOwnershipComponent
+agent_ownership.go           getMailbox                           | callee selectors: sessionOwnershipComponent
+agent_ownership.go           releaseSessionReservation            | callee selectors: sessionOwnershipComponent
+agent_ownership.go           restartOrphaned                      | callee selectors: sessionOwnershipComponent
+agent_ownership.go           restartOrphanedWithRetry             | callee selectors: sessionOwnershipComponent
+agent_ownership.go           tryReserveSession                    | callee selectors: sessionOwnershipComponent
+agent_run.go                 Run                                runWg:R  | callee selectors: restoreFinalizationCallContext, runOwned, runPreReservedOwnership, startExecution, tryAdmitRunWg, tryReserveSession
+agent_run.go                 RunWithReservedOwnership           runWg:R testReserveRebindSeam:R  | callee selectors: abandonOwnershipWithHandoff, getMailbox, runOwned, tryAdmitRunWg
+agent_run.go                 refuseForeignSession               sessionPreambleMaxDuration:R sessions:R  | callee selectors: processWorkspace
+agent_run.go                 runOwned                           activeRequests:R dataDir:R isSubAgent:R lockOptions:R runAllowlists:R sessions:R  | callee selectors: abandonOwnershipWithHandoff, afterTurn, bindFinalizationDriverCall, getMailbox, newDrainAttempt, noteRefusal, refuseForeignSession, restartOrphanedWithRetry, runTurn
+agent_title.go               generateTitle                      sessions:R  | callee selectors: openrouterCost
+agent_tool.go                ownWorkBatch                       coord:R
+agent_turn.go                runTurn                            activeRequests:R config:R coord:R+ADDR dataDir:R messages:R notify:R+ADDR sessions:R titleJoinGrace:R tools:R  | callee selectors: CancelCacheKeepAlive, closeDrainAttempt, createUserMessage, decideDrainTurn, drainOrReleaseMerged, effectiveIdleTimeoutForCall, effectiveSessionPreambleMaxDuration, effectiveStopToolGrace, effectiveStreamWatchdogTick, effectiveToolCleanupGrace, effectiveToolMaxDuration, finalizationWiring, getCacheControlOptions, getMailbox, getSessionMessages, handleWatchdogFire, preparePrompt, pullPendingNotices, resolveTurnConfig, restoreFinalizationCallContext, runSummarizeBody, runSummarizeSilent, snapshotCodexRecovery, stallAbortClosure, watchdogTimeoutPolicyForCall
+agent_turn_failure.go        drainDueInjects                    (no direct receiver-selector access)
+agent_turn_failure.go        handleWatchdogFire                 turnBudget:R(?)
+agent_turn_stream.go         augmentUnknownToolResult           tools:R
+background_component.go      armQueuedBuildRetention            (no direct receiver-selector access)
+background_component.go      stallAbortClosure                    | callee selectors: handleWatchdogFire
+drain_component.go           afterTurn                          coord:R  | callee selectors: closeDrainAttempt
+drain_component.go           closeDrainAttempt                  coord:R
+drain_component.go           decideDrainTurn                    coord:R
+drain_component.go           newDrainAttempt                    coord:R
+drain_component.go           noteRefusal                        coord:R
+drain_component.go           pullPendingNotices                 coord:R messages:R
+drain_component.go           pullPendingNoticesForStep            | callee selectors: pullPendingNotices
+finalization_queue_reservation.go bindFinalizationDriverCall         coord:R isSubAgent:R
+finalization_queue_reservation.go restoreFinalizationCallContext       | callee selectors: effectiveSessionPreambleMaxDuration
+finalization_queue_reservation.go startExecution                       | callee selectors: finalizationWiring
+finalization_wiring.go       finalizationWiring                 coord:R
+-- summary: field | #methods R | #methods W | #methods ADDR --
+  coord                          R=13  W=0   ADDR=1  
+  sessions                       R=11  W=0   ADDR=0  
+  messages                       R=6   W=0   ADDR=0  
+  runWg                          R=5   W=0   ADDR=0  
+  turnBudget                     R=5   W=0   ADDR=0  
+  isSubAgent                     R=4   W=0   ADDR=0  
+  smartModel                     R=4   W=0   ADDR=0  
+  dataDir                        R=3   W=0   ADDR=0  
+  mailboxes                      R=3   W=0   ADDR=0  
+  shuttingDown                   R=3   W=0   ADDR=0  
+  systemPrompt                   R=3   W=0   ADDR=0  
+  systemPromptPrefix             R=3   W=0   ADDR=0  
+  timeoutExtendsOnProgress       R=2   W=1   ADDR=0  
+  timeoutHardCap                 R=2   W=1   ADDR=0  
+  tools                          R=3   W=0   ADDR=0  
+  activeRequests                 R=2   W=0   ADDR=0  
+  admitMu                        R=2   W=0   ADDR=0  
+  capsMu                         R=2   W=0   ADDR=0  
+  config                         R=2   W=0   ADDR=0  
+  diskCaps                       R=1   W=1   ADDR=0  
+  fastModel                      R=2   W=0   ADDR=0  
+  lockOptions                    R=2   W=0   ADDR=0  
+  notify                         R=1   W=0   ADDR=1  
+  sessionPreambleMaxDuration     R=2   W=0   ADDR=0  
+  streamIdleTimeout              R=2   W=0   ADDR=0  
+  CacheKeepAliveComponent        R=1   W=0   ADDR=0  
+  armQueuedBuildRetention        R=1   W=0   ADDR=0  
+  cancelAllGrace                 R=1   W=0   ADDR=0  
+  onSessionIdle                  R=1   W=0   ADDR=0  
+  restrictedRuns                 R=1   W=0   ADDR=0  
+  runAllowlists                  R=1   W=0   ADDR=0  
+  stopToolGrace                  R=1   W=0   ADDR=0  
+  streamWatchdogTick             R=1   W=0   ADDR=0  
+  summarizeQueue                 R=1   W=0   ADDR=0  
+  testReserveRebindSeam          R=1   W=0   ADDR=0  
+  titleGenerationMaxDuration     R=1   W=0   ADDR=0  
+  titleGens                      R=1   W=0   ADDR=0  
+  titleJoinGrace                 R=1   W=0   ADDR=0  
+  toolCleanupGrace               R=1   W=0   ADDR=0  
+  toolMaxDuration                R=1   W=0   ADDR=0  
+  wsHomeOverride                 R=1   W=0   ADDR=0  
+
+=== Receiver *sessionOwnership (as `so`): 9 methods; complete per-method field R/W table ===
+agent_ownership.go           abandonOwnershipWithHandoff        host:R  | callee selectors: getMailbox, hasSummarizeQueue
+agent_ownership.go           drainOrReleaseMerged                 | callee selectors: getMailbox, restartOrphaned
+agent_ownership.go           getMailbox                           | callee selectors: armQueuedBuildRetention, mailboxes
+agent_ownership.go           releaseExclusive                     | callee selectors: abandonOwnershipWithHandoff
+agent_ownership.go           releaseSessionReservation            | callee selectors: getMailbox
+agent_ownership.go           reserveExclusive                     | callee selectors: getMailbox
+agent_ownership.go           restartOrphaned                    host:R
+agent_ownership.go           restartOrphanedWithRetry           host:R  | callee selectors: sessions
+agent_ownership.go           tryReserveSession                    | callee selectors: getMailbox
+-- summary: field | #methods R | #methods W | #methods ADDR --
+  host                           R=3   W=0   ADDR=0  
+
+=== Receiver *turnBudget (as `t`): 11 methods; complete per-method field R/W table ===
+agent_compaction.go          cancelQueuedSummarize              summarizeQueue:R
+agent_compaction.go          requeueSummarizeSnapshot           summarizeQueue:R
+agent_compaction.go          runSummarize                       summarizeQueue:R  | callee selectors: requeueSummarizeSnapshot, runSummarizeBody, takeSummarizeQueue
+agent_compaction.go          runSummarizeBody                   (no direct receiver-selector access)
+agent_compaction.go          summarize                          summarizeQueue:R  | callee selectors: runSummarize
+agent_compaction.go          summarizeNow                         | callee selectors: summarize
+agent_compaction.go          summarizeQueued                    summarizeQueue:R
+agent_compaction.go          summarizeRequested                   | callee selectors: summarize
+agent_compaction.go          takeSummarizeQueue                 summarizeQueue:R
+agent_turn_failure.go        drainDueInjects                    (no direct receiver-selector access)
+agent_turn_failure.go        handleWatchdogFire                 (no direct receiver-selector access)
+-- summary: field | #methods R | #methods W | #methods ADDR --
+  summarizeQueue                 R=6   W=0   ADDR=0  
+
+=== Receiver *turnStream (as `ts`): 37 methods; complete per-method field R/W table ===
+agent_turn_failure.go        handleStreamFailure                a:R att:R call:R ctx:R currentAssistant:R genCtx:R idleTimeout:R mu:R promptPrefix:R recovery:R+ADDR smartModel:R timeoutHardCap:R toolMaxDuration:R watchdogCauseVal:R+ADDR wd:ADDR  | callee selectors: cancel, persistFailureFinish
+agent_turn_failure.go        persistFailureFinish               a:R call:R
+agent_turn_step.go           applyStepUsage                     a:R call:R ctx:R currentAssistant:R currentSession:W genCtx:R mu:R recovery:R runTotalTokens:R+W smartModel:R stepMessages:R stepTools:R  | callee selectors: logCacheStepUsage
+agent_turn_step.go           armProgressGuard                   a:R+ADDR call:R progress:R+ADDR
+agent_turn_step.go           enforceRunawayCaps                 a:R att:R call:R ctx:R recovery:R runTotalTokens:R
+agent_turn_step.go           onStepFinish                       call:R stall:R  | callee selectors: applyStepUsage, bumpActivity, enforceRunawayCaps, persistStepFinish, recordStepFinish, recordStepHistory, stopStepTicker
+agent_turn_step.go           persistStepFinish                  a:R call:R currentAssistant:R finalization:R genCtx:R mu:R  | callee selectors: persistFinalizationCandidate
+agent_turn_step.go           prepareStep                        a:R cacheDiagnostic:W cachePrepareDuration:W cachePreparedAt:R+W call:R carriedSplices:R+W currentSession:R genID:R historyIDs:R mu:R progress:R promptPrefix:R silentCompactNeeded:W smartModel:R stall:R stepMessages:W stepTools:W  | callee selectors: armProgressGuard, beginAssistantStep, beginFinalizationStep, bumpActivity
+agent_turn_step.go           recordChainEvidence                a:R+ADDR att:R call:R
+agent_turn_step.go           recordStepFinish                   call:R currentAssistant:R finalization:R loopDetail:R loopDetected:R mu:R progress:R smartModel:R  | callee selectors: drainPendingUI, markFinalizationStep
+agent_turn_step.go           recordStepHistory                  loopDetail:W loopDetected:R stepHistory:R+W  | callee selectors: recordChainEvidence, recordStepProgress
+agent_turn_step.go           recordStepProgress                 call:R progress:R+ADDR
+agent_turn_step.go           stopConditions                     a:R call:R currentSession:R progress:R shouldSummarize:W smartModel:R
+agent_turn_step.go           stopStepTicker                     phase:W  | callee selectors: stopCheckpoint
+agent_turn_stream.go         beginAssistantStep                 currentAssistant:W mu:R retryStale:W
+agent_turn_stream.go         logCacheStepUsage                  cacheDiagnostic:R cachePrepareDuration:R cachePreparedAt:R call:R smartModel:R  | callee selectors: noteCacheRequest
+agent_turn_stream.go         noteCacheRequest                   cacheDiagnostic:R call:R smartModel:R
+agent_turn_stream.go         onReasoningDelta                   currentAssistant:R mu:R stall:R  | callee selectors: bumpActivity, notifyUI, persistTruncatedRetrySnap, truncateStaleRetryContentLocked
+agent_turn_stream.go         onReasoningEnd                     a:R currentAssistant:R genCtx:R mu:R  | callee selectors: bumpActivity
+agent_turn_stream.go         onReasoningStart                   a:R currentAssistant:R genCtx:R mu:R  | callee selectors: bumpActivity, truncateStaleRetryContentLocked
+agent_turn_stream.go         onRetry                            mu:R retryStale:W  | callee selectors: bumpActivity
+agent_turn_stream.go         onTextDelta                        call:R currentAssistant:R+ADDR mu:R phase:R+W stall:R  | callee selectors: bumpActivity, notifyUI, persistTruncatedRetrySnap, startCheckpoint, truncateStaleRetryContentLocked
+agent_turn_stream.go         onToolCall                         a:R ctx:R currentAssistant:R mu:R phase:W sanitizedToolCalls:R stall:R  | callee selectors: bumpActivity, toolStarted
+agent_turn_stream.go         onToolInputDelta                   currentAssistant:R mu:R  | callee selectors: bumpActivity
+agent_turn_stream.go         onToolInputEnd                     a:R currentAssistant:R genCtx:R mu:R  | callee selectors: bumpActivity
+agent_turn_stream.go         onToolInputStart                   a:R ctx:R currentAssistant:R mu:R phase:W  | callee selectors: bumpActivity
+agent_turn_stream.go         onToolResult                       a:R ctx:R currentAssistant:R mu:R phase:W sanitizedToolCalls:R stall:R  | callee selectors: bumpActivity, recordToolReceiptError, takeToolReceipt, toolFinished
+agent_turn_stream.go         onWarnings                         (no direct receiver-selector access)
+agent_turn_stream.go         persistTruncatedRetrySnap          a:R call:R ctx:R
+agent_turn_stream.go         prepareStepWithToolReceipts        fatalTools:R toolReceipts:W toolResultErr:R toolResultMu:R  | callee selectors: prepareStep
+agent_turn_stream.go         recordToolReceiptError             toolResultErr:R+W toolResultMu:R
+agent_turn_stream.go         streamCall                         call:R historyIDs:R onReasoningDelta:R(?) onReasoningEnd:R(?) onReasoningStart:R(?) onRetry:R(?) onStepFinish:R(?) onTextDelta:R(?) onToolCall:R(?) onToolInputDelta:R(?) onToolInputEnd:R(?) onToolInputStart:R(?) onToolResult:R(?) onWarnings:R(?) prepareStepWithToolReceipts:R(?)  | callee selectors: stopConditions
+agent_turn_stream.go         takeToolReceipt                    toolReceipts:R toolResultMu:R
+agent_turn_stream.go         truncateStaleRetryContentLocked    currentAssistant:R retryStale:R+W
+finalization_queue_reservation.go beginFinalizationStep              finalization:R finalizationStamp:W
+finalization_queue_reservation.go markFinalizationStep               currentAssistant:R fenceCheckpoint:R finalization:R finalizationStamp:R
+finalization_queue_reservation.go persistFinalizationCandidate       a:R finalization:R finalizationCandidate:W genCtx:R
+-- summary: field | #methods R | #methods W | #methods ADDR --
+  a                              R=17  W=0   ADDR=2  
+  call                           R=17  W=0   ADDR=0  
+  currentAssistant               R=15  W=1   ADDR=1  
+  mu                             R=16  W=0   ADDR=0  
+  ctx                            R=7   W=0   ADDR=0  
+  genCtx                         R=7   W=0   ADDR=0  
+  progress                       R=5   W=0   ADDR=2  
+  smartModel                     R=7   W=0   ADDR=0  
+  phase                          R=1   W=5   ADDR=0  
+  stall                          R=6   W=0   ADDR=0  
+  finalization                   R=5   W=0   ADDR=0  
+  recovery                       R=3   W=0   ADDR=1  
+  retryStale                     R=1   W=3   ADDR=0  
+  att                            R=3   W=0   ADDR=0  
+  cacheDiagnostic                R=2   W=1   ADDR=0  
+  cachePreparedAt                R=2   W=1   ADDR=0  
+  currentSession                 R=2   W=1   ADDR=0  
+  runTotalTokens                 R=2   W=1   ADDR=0  
+  toolResultErr                  R=2   W=1   ADDR=0  
+  toolResultMu                   R=3   W=0   ADDR=0  
+  cachePrepareDuration           R=1   W=1   ADDR=0  
+  carriedSplices                 R=1   W=1   ADDR=0  
+  finalizationStamp              R=1   W=1   ADDR=0  
+  historyIDs                     R=2   W=0   ADDR=0  
+  loopDetail                     R=1   W=1   ADDR=0  
+  loopDetected                   R=2   W=0   ADDR=0  
+  promptPrefix                   R=2   W=0   ADDR=0  
+  sanitizedToolCalls             R=2   W=0   ADDR=0  
+  stepHistory                    R=1   W=1   ADDR=0  
+  stepMessages                   R=1   W=1   ADDR=0  
+  stepTools                      R=1   W=1   ADDR=0  
+  toolReceipts                   R=1   W=1   ADDR=0  
+  watchdogCauseVal               R=1   W=0   ADDR=1  
+  fatalTools                     R=1   W=0   ADDR=0  
+  fenceCheckpoint                R=1   W=0   ADDR=0  
+  finalizationCandidate          R=0   W=1   ADDR=0  
+  genID                          R=1   W=0   ADDR=0  
+  idleTimeout                    R=1   W=0   ADDR=0  
+  onReasoningDelta               R=1   W=0   ADDR=0  
+  onReasoningEnd                 R=1   W=0   ADDR=0  
+  onReasoningStart               R=1   W=0   ADDR=0  
+  onRetry                        R=1   W=0   ADDR=0  
+  onStepFinish                   R=1   W=0   ADDR=0  
+  onTextDelta                    R=1   W=0   ADDR=0  
+  onToolCall                     R=1   W=0   ADDR=0  
+  onToolInputDelta               R=1   W=0   ADDR=0  
+  onToolInputEnd                 R=1   W=0   ADDR=0  
+  onToolInputStart               R=1   W=0   ADDR=0  
+  onToolResult                   R=1   W=0   ADDR=0  
+  onWarnings                     R=1   W=0   ADDR=0  
+  prepareStepWithToolReceipts    R=1   W=0   ADDR=0  
+  shouldSummarize                R=0   W=1   ADDR=0  
+  silentCompactNeeded            R=0   W=1   ADDR=0  
+  timeoutHardCap                 R=1   W=0   ADDR=0  
+  toolMaxDuration                R=1   W=0   ADDR=0  
+  wd                             R=0   W=0   ADDR=1  
+
+=== *turnStream -> *sessionAgent pass-through (ts.a.FIELD reads/writes) ===
+  agent_turn_failure.go        handleStreamFailure              getMailbox:M messages:R recoverCodexContext:M
+  agent_turn_failure.go        persistFailureFinish             coord:R messages:R
+  agent_turn_step.go           applyStepUsage                   ScheduleCacheKeepAliveFromCtx:M openrouterCost:M recordMessageUsage:M sessions:R updateSessionUsage:M
+  agent_turn_step.go           armProgressGuard                 coord:R ownWorkBatch:M
+  agent_turn_step.go           enforceRunawayCaps               activeRequests:R coord:R sessions:R
+  agent_turn_step.go           persistStepFinish                coord:R messages:R
+  agent_turn_step.go           prepareStep                      disableAutoSummarize:R drainDueInjects:M effectiveStopToolGrace:M getCacheControlOptions:M messages:R pullPendingNoticesForStep:M sessions:R tools:R workaroundProviderMediaLimitations:M
+  agent_turn_step.go           recordChainEvidence              coord:R
+  agent_turn_step.go           stopConditions                   disableAutoSummarize:R
+  agent_turn_stream.go         onReasoningEnd                   messages:R
+  agent_turn_stream.go         onReasoningStart                 messages:R
+  agent_turn_stream.go         onToolCall                       messages:R
+  agent_turn_stream.go         onToolInputEnd                   messages:R
+  agent_turn_stream.go         onToolInputStart                 messages:R
+  agent_turn_stream.go         onToolResult                     augmentUnknownToolResult:M convertToToolResult:M messages:R
+  agent_turn_stream.go         persistTruncatedRetrySnap        messages:R
+  finalization_queue_reservation.go persistFinalizationCandidate     messages:R sessions:R
+-- ts.a summary: host member | #methods R | #methods W | #methods M(call) --
+  reads: messages(12), coord(5), sessions(4), disableAutoSummarize(2), activeRequests(1), tools(1)
+  writes: none observed
+
+=== Known limitations (regex graph, not a compiler) ===
+1. No helper-method effect traversal: a WRITE done inside a callee is not
+   attributed to the caller; caller shows the field as R (call argument) only.
+2. No closure/method-value tracing: writes inside closures in the body ARE
+   attributed; stored/invoked-later method values are not traced.
+3. No alias resolution: x := recv.f then x.y = 1 counts as one WRITE of f;
+   reads through x afterwards are not attributed.
+4. No promoted-field knowledge: accesses reaching fields via embedded structs
+   are attributed to the receiver directly (marked (?) if not declared on it).
+5. Fields marked (?) are not declared on this receiver's own struct body and
+   may be method-call-like artifacts, promoted fields, or parse artifacts.
+6. Callee selectors `recv.X(...)` are excluded from field tables and reported
+   per method; they are methods, NOT fields.
+7. ADDR (&recv.f) is reported separately and is NOT counted as a WRITE:
+   taking an address does not by itself mutate the field; whether the pointed-
+   to value is later mutated is not resolved.
+8. A field read AND written in the same method reports BOTH marks (e.g. R/W);
+   earlier versions collapsed this to W and lost the read.
