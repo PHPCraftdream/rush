@@ -52,7 +52,10 @@ func TestRegistryCancelAllSkipsUnregistered(t *testing.T) {
 	live := newCountingCancel(t)
 	finished := newCountingCancel(t)
 	r.register(live.cancel)
-	id := r.register(finished.cancel)
+	id, accepted := r.register(finished.cancel)
+	if !accepted {
+		t.Fatal("registration rejected before CancelAll")
+	}
 	finished.cancel()
 	if got := finished.calls.Load(); got != 1 {
 		t.Fatalf("finished cancel called %d times before unregister, want 1", got)

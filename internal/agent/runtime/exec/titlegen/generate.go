@@ -463,6 +463,12 @@ func (g *Gen) Start(genCtx context.Context, needsTitle bool, sessionID, prompt s
 		return nil
 	}
 	titleCtx, titleCancel := context.WithTimeout(context.WithoutCancel(genCtx), g.host.MaxDuration())
+	reg := g.host.Registry()
+	titleGenID, accepted := reg.register(titleCancel)
+	if !accepted {
+		titleCancel()
+		return nil
+	}
 	done := make(chan struct{})
 	// Safe without admission gate: runWg.Add(1) here is always called from
 	// inside an already-admitted Run() call, so runWg counter is guaranteed
@@ -470,12 +476,11 @@ func (g *Gen) Start(genCtx context.Context, needsTitle bool, sessionID, prompt s
 	// is > 0 may happen at any time, including concurrently with Wait. The
 	// real race P1-1 closes is Add starting when counter is zero and Wait
 	// starting between the check and the Add.
-	titleGenID := g.host.Registry().register(titleCancel)
 	g.host.RunWg().Add(1)
 	go func() {
 		defer close(done)
 		defer g.host.RunWg().Done()
-		defer g.host.Registry().unregister(titleGenID)
+		defer reg.unregister(titleGenID)
 		defer titleCancel()
 		g.Generate(titleCtx, sessionID, prompt, cfg)
 	}()
