@@ -1,0 +1,66 @@
+field,type,decl_file,decl_line,distinct_methods,files,reads,writes,addr_of
+activeModelRole,config.SelectedModelType,internal/agent/coordinator.go,203,2,2,1,1,0
+activeModelRoleMu,sync.Mutex,internal/agent/coordinator.go,202,2,2,3,0,0
+activeSkills,[]*skills.Skill,internal/agent/coordinator.go,171,2,2,2,0,0
+allSkills,[]*skills.Skill,internal/agent/coordinator.go,170,1,1,1,0,0
+allowPeakHours,bool,internal/agent/coordinator.go,193,2,2,1,2,0
+arb,arbiter,internal/agent/coordinator.go,222,13,8,16,0,0
+background,*shellbg.BackgroundShellManager,internal/agent/coordinator.go,83,6,6,7,0,0
+batchDriverClaimer,batchflow.BatchDriverClaimer,internal/agent/coordinator.go,125,2,2,2,0,0
+bgArrival,ctxMutex,internal/agent/coordinator.go,225,3,2,3,0,0
+callbackAfterWaitHook,func(),internal/agent/coordinator.go,101,1,1,2,0,0
+callbackCancel,context.CancelFunc,internal/agent/coordinator.go,96,2,2,2,0,0
+callbackClosing,bool,internal/agent/coordinator.go,94,2,2,1,1,0
+callbackCtx,context.Context,internal/agent/coordinator.go,95,1,1,1,0,0
+callbackJoinTimeout,func() <-chan time.Time,internal/agent/coordinator.go,102,1,1,2,0,0
+callbackMu,sync.Mutex,internal/agent/coordinator.go,93,2,2,2,0,1
+cfg,*config.ConfigStore,internal/agent/coordinator.go,75,31,17,47,0,2
+credentialReqs,coresession.SessionCredentialRequirementStore,internal/agent/coordinator.go,138,3,2,5,0,0
+credentialedRoots,map[string]struct{},internal/agent/coordinator.go,160,2,1,2,2,0
+credentialedRootsMu,sync.Mutex,internal/agent/coordinator.go,159,2,1,4,0,0
+currentAgent,SessionAgent,internal/agent/coordinator.go,166,21,9,27,0,0
+diskCaps,*DiskProviderRegistry,internal/agent/coordinator.go,131,5,4,10,0,0
+driverHints,*batchDriverHints,internal/agent/coordinator.go,106,6,5,8,0,0
+execReqs,coresession.SessionExecutionRequirementStore,internal/agent/coordinator.go,135,1,1,2,0,0
+filetracker,filetracker.Service,internal/agent/coordinator.go,80,2,2,2,0,0
+finalization,*finalizationWiring,internal/agent/coordinator.go,164,2,2,3,0,0
+history,history.Service,internal/agent/coordinator.go,79,1,1,1,0,0
+inlineWindowDisabled,atomic.Bool,internal/agent/coordinator.go,87,1,1,1,0,0
+maxCost,float64,internal/agent/coordinator.go,187,2,2,1,2,0
+maxTokens,int64,internal/agent/coordinator.go,188,2,2,1,2,0
+mcpOwner,*mcp.Owner,internal/agent/coordinator.go,154,3,2,3,0,0
+messages,message.Service,internal/agent/coordinator.go,77,11,9,16,0,0
+modelCache,modelkit.ModelPairCache,internal/agent/coordinator.go,259,3,1,7,0,0
+modelCacheEpoch,uint64,internal/agent/coordinator.go,261,3,1,3,0,0
+modelCacheMu,sync.Mutex,internal/agent/coordinator.go,260,3,1,5,0,0
+modelPairBuilder,"func(context.Context, *config.Config, config.SelectedModel, config.SelectedModel) (Model, Model, error)",internal/agent/coordinator.go,262,1,1,2,0,0
+noticeStore,*session.SessionNoticeStore,internal/agent/coordinator.go,115,1,1,1,0,0
+notify,pubsub.Publisher[notify.Notification],internal/agent/coordinator.go,82,4,4,6,0,0
+notifyCallbackHook,func(context.Context),internal/agent/coordinator.go,100,1,1,1,0,0
+notifyWG,sync.WaitGroup,internal/agent/coordinator.go,90,2,2,2,0,0
+permissions,permission.Service,internal/agent/coordinator.go,78,7,6,14,0,1
+persistentMode,atomic.Bool,internal/agent/coordinator.go,217,4,3,4,0,0
+prompt,*prompt.Prompt,internal/agent/coordinator.go,81,3,2,4,0,0
+rateLimitNotify,"atomic.Pointer[func(sessionID string, until time.Time, attempt int)]",internal/agent/coordinator.go,207,2,1,2,0,0
+readyWg,readyGate,internal/agent/coordinator.go,181,10,8,10,0,0
+recheckDone,chan struct{},internal/agent/coordinator.go,243,2,2,2,1,0
+recheckMu,sync.Mutex,internal/agent/coordinator.go,234,4,1,11,0,0
+recheckOnce,sync.Once,internal/agent/coordinator.go,236,1,1,1,0,0
+recheckSet,map[string]struct{},internal/agent/coordinator.go,235,3,1,5,3,0
+recheckStop,context.CancelFunc,internal/agent/coordinator.go,237,2,1,2,1,0
+recheckWakeInFlight,map[string]struct{},internal/agent/coordinator.go,249,1,1,3,2,0
+recheckWakes,sync.WaitGroup,internal/agent/coordinator.go,250,3,2,4,0,0
+refreshOAuth2TokenFn,"func(context.Context, config.ProviderConfig) error",internal/agent/coordinator.go,266,1,1,2,0,0
+releaseWG,sync.WaitGroup,internal/agent/coordinator.go,97,3,2,1,0,2
+responsesWS,*nettransport.ResponsesWSManager,internal/agent/coordinator.go,84,2,2,3,0,0
+runLimitsMu,sync.Mutex,internal/agent/coordinator.go,186,3,2,8,0,0
+sessions,coresession.Service,internal/agent/coordinator.go,76,33,19,46,0,0
+sharedBuildScope,*buildResourceScope,internal/agent/coordinator.go,150,2,1,1,1,0
+sharedBuildScopeMu,sync.Mutex,internal/agent/coordinator.go,149,1,1,1,0,0
+skillTracker,*skills.Tracker,internal/agent/coordinator.go,172,2,2,3,0,0
+subAgentDrivers,*toolwrap.Registry,internal/agent/coordinator.go,120,9,9,12,0,0
+supervision,*supervisionRegistry,internal/agent/coordinator.go,110,1,1,1,0,0
+timeouts,*watchdog.TimeoutService,internal/agent/coordinator.go,111,2,2,2,0,0
+wakeScheduler,*wakeScheduleWorker,internal/agent/coordinator.go,143,2,1,1,0,1
+agents,map[string]SessionAgent,internal/agent/coordinator.go,167,0,0,0,0,0
+releaseCallbackHook,func(context.Context),internal/agent/coordinator.go,99,0,0,0,0,0

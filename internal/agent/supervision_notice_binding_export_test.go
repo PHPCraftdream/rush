@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/session"
 )
@@ -66,10 +67,7 @@ func NewSupervisionNoticeProbeForTest(c Coordinator, owner string, conn *sql.DB,
 	if coord.sessionNoticeStore() == nil {
 		return nil, errors.New("supervision notice probe requires initialized session notice store")
 	}
-	coord.supervision.mu.Lock()
-	byRootInitialized := coord.supervision.byRoot != nil
-	coord.supervision.mu.Unlock()
-	if !byRootInitialized {
+	if coord.supervision == nil {
 		return nil, errors.New("supervision notice probe requires initialized supervision state map")
 	}
 	probe := &SupervisionNoticeProbeForTest{
@@ -119,19 +117,16 @@ func NewSupervisionNoticeProbeForTest(c Coordinator, owner string, conn *sql.DB,
 	}
 	probe.driverGeneration = coord.subAgentDrivers.Register(owner, toolwrap.Driver{Agent: agent, Call: SessionAgentCall{SessionID: owner}})
 
-	coord.supervision.mu.Lock()
-	coord.supervision.byRoot[owner] = &supervisionState{
-		rootSessionID: owner,
-		cfg: SupervisionConfig{
+	coord.supervision.SeedStateForTest(owner, func(sv *supervision.StateView) {
+		sv.Config = supervision.Config{
 			Enabled:       true,
 			Interval:      time.Hour,
 			MaxInterval:   time.Hour,
 			MaxNoProgress: 1,
-		},
-		generation: 1,
-		interval:   time.Hour,
-	}
-	coord.supervision.mu.Unlock()
+		}
+		sv.Generation = 1
+		sv.Interval = time.Hour
+	})
 	return probe, nil
 }
 
@@ -151,13 +146,11 @@ func (p *SupervisionNoticeProbeForTest) State() (exists bool, tickCount int, pau
 	if p == nil || p.coord == nil || p.coord.supervision == nil {
 		return false, 0, false
 	}
-	p.coord.supervision.mu.Lock()
-	defer p.coord.supervision.mu.Unlock()
-	state, exists := p.coord.supervision.byRoot[p.owner]
+	state, exists := p.coord.supervision.StateForTest(p.owner)
 	if !exists {
 		return false, 0, false
 	}
-	return true, state.tickCount, state.paused
+	return true, state.TickCount, state.Paused
 }
 
 func (p *SupervisionNoticeProbeForTest) Runs() int32 {

@@ -306,7 +306,7 @@ func TestAwaitTasksTopLevelPathUnchanged(t *testing.T) {
 	// mode "all" arms the arbiter sleep exactly as before.
 	_, err = c.AwaitTasks(ctx, top, "all", 0)
 	require.NoError(t, err)
-	require.True(t, c.arb.snapshot(top).SleepAll)
+	require.True(t, c.arb.Snapshot(top).SleepAll)
 }
 
 // TestAwaitTasksWorkerCapAppliesWithoutMaxWait pins the unconditional wait

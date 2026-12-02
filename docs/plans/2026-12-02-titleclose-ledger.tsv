@@ -1,0 +1,17 @@
+kind	path_or_test	details	verification
+file	internal/agent/runtime/exec/titlegen/registry.go	Terminal registry state; registration acceptance; nil registry remains permissive.	Implemented
+file	internal/agent/runtime/exec/titlegen/generate.go	Refused Start cancels context, returns nil before RunWg access or goroutine launch; call-site contract unchanged.	Implemented
+file	internal/agent/runtime/exec/titlegen/registry_test.go	Updated registration acceptance assertion.	Implemented
+file	internal/agent/runtime/exec/titlegen/generate_test.go	Refusal tests, provider-call tracking, RunWg accessor counter/hook, and live-admission control.	Implemented
+limitation	internal/agent/runtime/exec/titlegen/generate_test.go	RunWg() returns concrete *sync.WaitGroup; no direct Add spy without changing interface. Accessor count establishes rejected Start never reaches Add.	Observed
+revert-check	TestStartRegistersCancellableContext	Proposed revert-check: Start before CancelAll reaches provider and CancelAll cancels its context.	Normal package test PASS (exit 0); revert-check not separately executed
+revert-check	TestStartAfterCancelAllIsRefused	Proposed revert-check: reverting terminal refusal should fail nil return, absent provider calls, and absent RunWg access assertions.	Normal package test PASS (exit 0); revert-check not separately executed
+revert-check	TestStartRefusedWhenRegistryClosesBeforeRegister	Proposed revert-check: Registry accessor calls CancelAll immediately before register; reverting terminal admission should fail refusal assertions.	Normal package test PASS (exit 0); revert-check not separately executed
+verification	formatting	gofumpt -w internal/agent/runtime/exec/titlegen/registry.go internal/agent/runtime/exec/titlegen/generate.go internal/agent/runtime/exec/titlegen/registry_test.go internal/agent/runtime/exec/titlegen/generate_test.go	PASS (exit 0)
+verification	linux build	capm 2g bash <golock.sh> env GOMEMLIMIT=700MiB GOOS=linux go build ./internal/agent/runtime/exec/titlegen	PASS (exit 0)
+verification	darwin build	capm 2g bash <golock.sh> env GOMEMLIMIT=700MiB GOOS=darwin go build ./internal/agent/runtime/exec/titlegen	PASS (exit 0)
+verification	windows build	capm 2g bash <golock.sh> env GOMEMLIMIT=700MiB GOOS=windows go build ./internal/agent/runtime/exec/titlegen	PASS (exit 0)
+verification	linux vet	capm 2g bash <golock.sh> env GOMEMLIMIT=700MiB GOOS=linux go vet ./internal/agent/runtime/exec/titlegen	PASS (exit 0)
+verification	darwin vet	capm 2g bash <golock.sh> env GOMEMLIMIT=700MiB GOOS=darwin go vet ./internal/agent/runtime/exec/titlegen	PASS (exit 0)
+verification	windows vet	capm 2g bash <golock.sh> env GOMEMLIMIT=700MiB GOOS=windows go vet ./internal/agent/runtime/exec/titlegen	PASS (exit 0)
+verification	titlegen tests	capm 2g bash <golock.sh> env GOMEMLIMIT=700MiB go test -count=1 ./internal/agent/runtime/exec/titlegen	PASS (exit 0)
