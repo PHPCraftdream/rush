@@ -18,6 +18,6 @@
 # fell within the new limits, and the first entries below were reseeded
 # from the real tree (agent root 54 files, tools 20 files, mcp 16 files,
 # app 15 files; total 65).
-internal/agent 24
+internal/agent 23
 internal/agent/tools/mcp 5
 internal/app 3
