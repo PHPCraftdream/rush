@@ -271,6 +271,23 @@ func TestApplyCallDisableSubAgents(t *testing.T) {
 	if !slices.Equal(got.AllowedTools, agent.AllowedTools) {
 		t.Fatalf("no-options AllowedTools = %v, want unchanged", got.AllowedTools)
 	}
+
+	// A sub-agent keeps its toolset: the strip applies to the top-level call only.
+	ctx = callCtx(&agentcall.CallOptions{DisableSubAgents: true, ModelRole: config.SelectedModelTypeFast})
+	got = ApplyCallDisableSubAgents(h, ctx, cfg, agent, true)
+	if !slices.Equal(got.AllowedTools, agent.AllowedTools) {
+		t.Fatalf("sub-agent AllowedTools = %v, want unchanged", got.AllowedTools)
+	}
+
+	// The smart-role bypass needs a worker model: a worker entry with no model id keeps nothing.
+	noModel := &config.Config{Models: map[config.SelectedModelType]config.SelectedModel{
+		config.SelectedModelTypeWorker: {},
+	}}
+	ctx = callCtx(&agentcall.CallOptions{DisableSubAgents: true, ModelRole: config.SelectedModelTypeSmart})
+	got = ApplyCallDisableSubAgents(h, ctx, noModel, agent, false)
+	if !slices.Equal(got.AllowedTools, []string{"bash"}) {
+		t.Fatalf("smart role with an empty worker model AllowedTools = %v, want [bash]", got.AllowedTools)
+	}
 	readOnlyCheck(t)
 }
 
