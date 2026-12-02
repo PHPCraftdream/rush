@@ -1,0 +1,149 @@
+package batchcli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/stretchr/testify/require"
+)
+
+// Test fakes: minimal ports over in-memory state.
+type fakeHandle struct {
+	mu     sync.Mutex
+	owners map[jobbatch.ID]string
+}
+
+func (h *fakeHandle) SubmitBound(ctx context.Context, req jobbatch.SubmitRequest) (jobbatch.ID, *jobbatch.Batch, error) {
+	return req.Root, nil, nil
+}
+
+func (h *fakeHandle) Add(ctx context.Context, req jobbatch.AddRequest) ([]jobbatch.ID, error) {
+	return nil, nil
+}
+
+func (h *fakeHandle) RecordOwner(root jobbatch.ID, owner string, batch *jobbatch.Batch) {
+	h.mu.Lock()
+	h.owners[root] = owner
+	h.mu.Unlock()
+}
+
+func (h *fakeHandle) OwnerFor(root jobbatch.ID) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.owners[root]
+}
+
+func (h *fakeHandle) BatchFor(root jobbatch.ID) *jobbatch.Batch { return nil }
+
+type fakeAdmission struct{}
+
+func (fakeAdmission) Admit(waiter batchinst.RankContext, edges []batchinst.DependencyEdge, specs []jobbatch.Spec, depthAdjust, nodeAdjust int) error {
+	return nil
+}
+
+func (fakeAdmission) LeafTool() func(json.RawMessage) (string, error) { return nil }
+
+func (fakeAdmission) OwnerPayloads(owner string, spec jobbatch.Spec) error { return nil }
+
+func (fakeAdmission) RolePayloads(spec jobbatch.Spec) error { return nil }
+
+type fakeEnv struct {
+	runner *jobbatch.Runner
+}
+
+func (e fakeEnv) Ready() bool              { return true }
+func (e fakeEnv) Runner() *jobbatch.Runner { return e.runner }
+
+// batchTestNoopExecutor is never started in these tests; the Runner only
+// needs a non-nil executor to construct.
+type batchTestNoopExecutor struct{}
+
+func (batchTestNoopExecutor) Start(context.Context, jobbatch.Launch, func(jobbatch.Result)) (jobbatch.Execution, error) {
+	return nil, errors.New("not used")
+}
+
+// batchTestRunner builds a minimal live Runner so the readiness guards
+// (Env.Runner() != nil) pass and tests reach the branches under them.
+func batchTestRunner(t *testing.T) *jobbatch.Runner {
+	runner, err := jobbatch.NewRunner(context.Background(), jobbatch.RunnerConfig{
+		Executor:        batchTestNoopExecutor{},
+		Limits:          jobbatch.Limits{MaxConcurrent: 1, MaxDepth: 2, MaxNodes: 4},
+		ControlTimeout:  time.Second,
+		RecordRetention: 8,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.Close(context.Background()) })
+	return runner
+}
+
+func (fakeEnv) Host() string     { return "host" }
+func (fakeEnv) RunnerID() string { return "runner" }
+func (fakeEnv) CachedOutput(jobbatch.ID, uint64) (jobbatch.OutputChunk, bool) {
+	return jobbatch.OutputChunk{}, false
+}
+
+func (fakeEnv) LeaseAcquire(root jobbatch.ID, owner string) error { return nil }
+
+func (fakeEnv) LeaseAdopt(root jobbatch.ID, done <-chan struct{}) error { return nil }
+
+func (fakeEnv) Accepted(requestID string) (int64, bool) { return 0, false }
+
+func (fakeEnv) RecordAccepted(requestID string, sequence int64) {}
+
+func TestServiceNilGuards(t *testing.T) {
+	var svc *Service
+	_, err := svc.SubmitCLI(context.Background(), "owner", jobbatch.Spec{})
+	require.Error(t, err)
+	require.Equal(t, "batch CLI: installed runner, owner and batch root are required", err.Error())
+	require.False(t, svc.OwnsCLI("root"))
+	require.Equal(t, "", svc.CLIOwner("root"))
+	_, err = svc.CommitControl(context.Background(), db.BatchControlRequest{})
+	require.Equal(t, "batch CLI: runtime unavailable", err.Error())
+	require.Equal(t, "batch CLI: control pump unavailable", svc.PumpCLIControls(context.Background(), "owner", "root").Error())
+	require.Equal(t, "batch CLI: construction retention unavailable", svc.RetainCLIConstruction("root", nil).Error())
+	_, err = svc.CLIOutput(context.Background(), "owner", "root", "node")
+	require.Equal(t, "batch CLI: root is not owned by this session", err.Error())
+	require.Equal(t, "batch CLI: runtime unavailable", svc.ReleaseCLIAfterResult("root").Error())
+	_, err = svc.WaitCLI(context.Background(), "root")
+	require.Equal(t, "batch CLI: runtime unavailable", err.Error())
+	require.Equal(t, "batch CLI: runtime unavailable", svc.AddCLI(context.Background(), "root", "parent", nil).Error())
+}
+
+func TestServiceOwnership(t *testing.T) {
+	handle := &fakeHandle{owners: map[jobbatch.ID]string{}}
+	svc := &Service{Handle: handle, Admission: fakeAdmission{}, Env: fakeEnv{}}
+	root := jobbatch.ID("r1")
+	require.False(t, svc.OwnsCLI(root))
+	handle.RecordOwner(root, "owner", nil)
+	require.True(t, svc.OwnsCLI(root))
+	require.Equal(t, "owner", svc.CLIOwner(root))
+	require.Equal(t, "", svc.CLIOwner(jobbatch.ID("missing")))
+}
+
+func TestServiceInvalidSubmitRef(t *testing.T) {
+	handle := &fakeHandle{owners: map[jobbatch.ID]string{}}
+	svc := &Service{Handle: handle, Admission: fakeAdmission{}, Env: fakeEnv{runner: batchTestRunner(t)}}
+	spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Items: []jobbatch.Spec{
+		{Task: &jobbatch.TaskSpec{Kind: "generic"}},
+	}}}
+	_, err := svc.SubmitCLIRef(context.Background(), "owner", spec, func(root string) string {
+		return "other:" + root
+	})
+	require.Error(t, err)
+	require.Equal(t, "batch CLI: invalid submit reference", err.Error())
+}
+
+func TestServiceCommitControlStale(t *testing.T) {
+	handle := &fakeHandle{owners: map[jobbatch.ID]string{}}
+	svc := &Service{Handle: handle, Admission: fakeAdmission{}, Env: fakeEnv{runner: batchTestRunner(t)}}
+	_, err := svc.CommitControl(context.Background(), db.BatchControlRequest{HostID: "host", RunnerID: "runner", OwnerSessionID: "other"})
+	require.True(t, errors.Is(err, session.ErrBatchControlStale))
+}
