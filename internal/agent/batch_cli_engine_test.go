@@ -14,7 +14,7 @@ import (
 // cliEngineCompletion starts instantly and reports Completed once.
 type cliEngineCompletion struct{}
 
-func (f *cliEngineCompletion) start(_ context.Context, _ batchLeafEnv, _ jobbatch.Launch, _ batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+func (f *cliEngineCompletion) Start(_ context.Context, _ batchLeafEnv, _ jobbatch.Launch, _ batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
 	go report(jobbatch.Result{State: jobbatch.StateCompleted})
 	return cliEngineExecution{}, nil
 }
