@@ -179,3 +179,68 @@ func TestBatchShellEarlyStopAndStreamFields(t *testing.T) {
 	require.False(t, c.EOF)
 	require.Equal(t, "tail", string(c.Data))
 }
+
+// A disposed execution refuses a late Stop instead of touching a released handle.
+// Revert-check: dropping the `e.disposed` refusal at the top of Stop makes it
+// return nil after the handle was released.
+func TestBatchShellStopAfterDisposeIsRefused(t *testing.T) {
+	h := &batchShellHeld{done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	e := NewShell(cancel, Output{Result: batchdispatch.ResultFromResponse}, nil)
+	e.Publish(h)
+	leaf := fantasy.NewAgentTool("bash", "", func(context.Context, tools.BashParams, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		return fantasy.NewTextResponse("done"), nil
+	})
+	reports := make(chan jobbatch.Result, 1)
+	go e.Run(ctx, leaf, fantasy.ToolCall{Input: "{}"}, func(r jobbatch.Result) { reports <- r })
+	close(h.done)
+	batchShellResult(t, reports)
+	require.NoError(t, e.Dispose(t.Context()))
+
+	require.ErrorIs(t, e.Stop(t.Context()), jobbatch.ErrReleased)
+}
+
+// A shell that finished without ever publishing a retained handle caches the
+// response text as one EOF chunk before it reports.
+// Revert-check: dropping the `else if e.output.Store != nil` branch of Run
+// leaves the cache empty.
+func TestBatchShellWithoutHandleCachesResponseText(t *testing.T) {
+	var stored []jobbatch.OutputChunk
+	_, cancel := context.WithCancel(t.Context())
+	e := NewShell(cancel, Output{
+		Result: batchdispatch.ResultFromResponse,
+		Store:  func(c jobbatch.OutputChunk) { stored = append(stored, c) },
+	}, nil)
+	leaf := fantasy.NewAgentTool("bash", "", func(context.Context, tools.BashParams, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		return fantasy.NewTextResponse("hello"), nil
+	})
+	var reported []jobbatch.Result
+	e.Run(t.Context(), leaf, fantasy.ToolCall{Input: "{}"}, func(r jobbatch.Result) {
+		require.Len(t, stored, 1, "the cache handoff must happen before the report")
+		reported = append(reported, r)
+	})
+
+	require.Len(t, reported, 1)
+	require.Len(t, stored, 1)
+	require.Equal(t, "hello", string(stored[0].Data))
+	require.EqualValues(t, 5, stored[0].Next)
+	require.True(t, stored[0].EOF)
+}
+
+// A panic inside the leaf is contained and reported as a failed run, never as
+// a completed one.
+// Revert-check: not assigning the contained panic to err in Run makes the
+// report complete.
+func TestBatchShellLeafPanicIsReportedAsFailure(t *testing.T) {
+	_, cancel := context.WithCancel(t.Context())
+	e := NewShell(cancel, Output{Result: batchdispatch.ResultFromResponse}, nil)
+	leaf := fantasy.NewAgentTool("bash", "", func(context.Context, tools.BashParams, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		panic("leaf exploded")
+	})
+	var reported []jobbatch.Result
+	e.Run(t.Context(), leaf, fantasy.ToolCall{Input: "{}"}, func(r jobbatch.Result) { reported = append(reported, r) })
+
+	require.Len(t, reported, 1)
+	require.Equal(t, jobbatch.StateFailed, reported[0].State)
+	require.Equal(t, "tool_run_error", reported[0].Code)
+}
