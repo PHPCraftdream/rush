@@ -55,7 +55,7 @@ func (c *coordinator) setArbiterClockForTest(fn func() time.Time) {
 // bumpConsecutiveResume is the test fixture for "one more auto-resume
 // happened": it spends a slot the way a real admission does.
 func (c *coordinator) bumpConsecutiveResume(sessionID string) {
-	c.arb.claimAutoResumeSlot(sessionID, 0, true)
+	c.arb.ClaimAutoResumeSlot(sessionID, 0, true)
 }
 
 // paceDrainGate is the test fixture spelling of the gate pacing (the
@@ -65,13 +65,13 @@ func paceDrainGateOn(c *coordinator, owner string, hintAt uint64, wait time.Dura
 	if c == nil {
 		return false
 	}
-	return c.arb.pace(owner, hintAt, wait, hintOpens, kind)
+	return c.arb.Pace(owner, hintAt, wait, hintOpens, kind)
 }
 
 // resetDrainGateOn is the test fixture spelling of the gate reset.
 func resetDrainGateOn(c *coordinator, owner string) {
 	if c != nil {
-		c.arb.resetGate(owner)
+		c.arb.ResetGate(owner)
 	}
 }
 
@@ -103,11 +103,11 @@ func (c *coordinator) setOverCap(sessionID string, autoResumes int, rowIDs []int
 // both streaks below dormancy; dormant reports a shut gate that only a newer
 // fact (free) or a human message (paid) reopens.
 func gateOpen(c *coordinator, owner string, now time.Time) (open, dormant bool, retryAt time.Time) {
-	g := c.arb.snapshot(owner).Gate
+	g := c.arb.Snapshot(owner).Gate
 	if !g.Paced {
 		return true, false, time.Time{}
 	}
-	hintNow := c.driverHints.hintSeqOf(owner)
+	hintNow := c.driverHints.HintSeqOf(owner)
 	paidDormant := g.PaidStreak >= turnDormantStreak
 	if g.HintOpens && !paidDormant && hintNow != g.HintSeen {
 		return true, false, g.RetryAt

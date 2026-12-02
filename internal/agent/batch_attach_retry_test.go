@@ -61,7 +61,7 @@ func TestBatchRuntimeIdenticalRetryAndChangedIdentity(t *testing.T) {
 	env.install.Runtime.cfg.Delivery = attachStartedDelivery{}
 	inv := BatchInvocation{
 		SessionID: env.sessionID, MessageID: "msg-1", RegistryID: env.registryID,
-		Origin: "coordinator", WaiterRank: batchGroupRanks[batchGroupIO],
+		Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupIO),
 		Policy: batchLeafPolicyContext{RegistryID: env.registryID, MessageID: "msg-1", RestrictedToolset: env.registryID},
 	}
 	call := fantasy.ToolCall{ID: "call-live", Name: "view", Input: `{"p":1}`}

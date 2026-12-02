@@ -176,3 +176,98 @@ func TestCustomRoleResolverRejectsUnavailableExactKey(t *testing.T) {
 	_, err = ResolveRoleContract(cfg, "Analyst", nil)
 	require.ErrorIs(t, err, agentcall.ErrAgentRoleUnconfigured)
 }
+
+// Moved verbatim from internal/agent/coordinator_models_role_slot_test.go (models-slice): these two tests exercise the now modelkit-owned pure slot helpers (roleSlotConfigModel/roleSlotOverride); every assertion unchanged.
+// roleSlotTestConfig is a minimal pure config for the slot helpers: no
+// providers are needed because the helpers only read cfg.Models.
+func roleSlotTestConfig() *config.Config {
+	return &config.Config{
+		Models: map[config.SelectedModelType]config.SelectedModel{
+			config.SelectedModelTypeWorker:   {Provider: "prov", Model: "w-model"},
+			config.SelectedModelTypeFast:     {Provider: "prov", Model: "f-model"},
+			config.SelectedModelTypeReviewer: {Provider: "prov", Model: "r-model"},
+		},
+	}
+}
+
+// TestRoleSlotConfigModel pins the config-slot cascade: only the three
+// non-smart roles resolve, only when the slot exists and is non-empty.
+// Revert-check: dropping the ""/smart guard or the empty-Model guard makes
+// the respective ok=false assertions fail with ok=true.
+func TestRoleSlotConfigModel(t *testing.T) {
+	t.Parallel()
+	cfg := roleSlotTestConfig()
+
+	for _, role := range []config.SelectedModelType{"", config.SelectedModelTypeSmart} {
+		sel, ok := roleSlotConfigModel(cfg, role)
+		require.False(t, ok, string(role))
+		require.Equal(t, config.SelectedModel{}, sel, string(role))
+	}
+
+	sel, ok := roleSlotConfigModel(cfg, config.SelectedModelTypeWorker)
+	require.True(t, ok)
+	require.Equal(t, "w-model", sel.Model)
+
+	sel, ok = roleSlotConfigModel(cfg, config.SelectedModelTypeFast)
+	require.True(t, ok)
+	require.Equal(t, "f-model", sel.Model)
+
+	sel, ok = roleSlotConfigModel(cfg, config.SelectedModelTypeReviewer)
+	require.True(t, ok)
+	require.Equal(t, "r-model", sel.Model)
+
+	missing := &config.Config{Models: map[config.SelectedModelType]config.SelectedModel{}}
+	_, ok = roleSlotConfigModel(missing, config.SelectedModelTypeWorker)
+	require.False(t, ok, "a missing slot key is not configured")
+
+	empty := &config.Config{Models: map[config.SelectedModelType]config.SelectedModel{
+		config.SelectedModelTypeWorker: {Provider: "prov", Model: ""},
+	}}
+	_, ok = roleSlotConfigModel(empty, config.SelectedModelTypeWorker)
+	require.False(t, ok, "an empty Model is not configured")
+}
+
+// TestRoleSlotOverride_SessionPinThenConfigSlot pins the cascade order: the
+// role's session pin wins over the config slot, and the heartbeat source
+// label reflects which tier answered. Revert-check: dropping the session-pin
+// branch makes every pinned case return the config slot labelled
+// slot@start; dropping the config-slot fallback makes the unpinned cases
+// return ok=false.
+func TestRoleSlotOverride_SessionPinThenConfigSlot(t *testing.T) {
+	t.Parallel()
+	cfg := roleSlotTestConfig()
+
+	workerPin := session.Session{
+		WorkerModelProvider:        "pin-prov",
+		WorkerModelID:              "pin-worker",
+		WorkerModelReasoningEffort: "high",
+	}
+	ovr, src, ok := roleSlotOverride(cfg, workerPin, config.SelectedModelTypeWorker, "")
+	require.True(t, ok)
+	require.Equal(t, callbeat.HbSourceSessionOverride, src)
+	require.Equal(t, "pin-worker", ovr.Model)
+	require.Equal(t, "high", ovr.ReasoningEffort)
+
+	reviewerPin := session.Session{
+		ReviewerModelProvider:        "pin-prov",
+		ReviewerModelID:              "pin-reviewer",
+		ReviewerModelReasoningEffort: "low",
+	}
+	ovr, src, ok = roleSlotOverride(cfg, reviewerPin, config.SelectedModelTypeReviewer, "")
+	require.True(t, ok)
+	require.Equal(t, callbeat.HbSourceSessionOverride, src)
+	require.Equal(t, "pin-reviewer", ovr.Model)
+
+	ovr, src, ok = roleSlotOverride(cfg, session.Session{}, config.SelectedModelTypeWorker, "")
+	require.True(t, ok)
+	require.Equal(t, callbeat.HbSourceSlotStart, src)
+	require.Equal(t, "w-model", ovr.Model)
+
+	ovr, src, ok = roleSlotOverride(cfg, session.Session{}, config.SelectedModelTypeFast, "")
+	require.True(t, ok)
+	require.Equal(t, callbeat.HbSourceSlotStart, src)
+	require.Equal(t, "f-model", ovr.Model)
+
+	_, _, ok = roleSlotOverride(cfg, session.Session{}, config.SelectedModelTypeSmart, "")
+	require.False(t, ok, "smart never resolves through a role slot")
+}

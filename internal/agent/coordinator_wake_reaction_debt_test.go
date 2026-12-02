@@ -316,12 +316,12 @@ func TestWakeSession_ExternalDriver_HintOnlyNeverBuildsDrainCall(t *testing.T) {
 	f.finishAndPullVisible(t, ctx, "call-1")
 
 	require.NoError(t, f.coord.ClaimExternalDriver(ctx, f.sessID))
-	before := f.coord.driverHints.hintSeqOf(f.sessID)
+	before := f.coord.driverHints.HintSeqOf(f.sessID)
 
 	err := f.coord.wakeSession(ctx, f.sessID, true)
 	require.NoError(t, err)
 	require.Zero(t, f.requests.Load(), "an external-driver session must never get a Drain turn, only a hint")
-	require.NotEqual(t, before, f.coord.driverHints.hintSeqOf(f.sessID), "the hint must still be delivered so the loop can react")
+	require.NotEqual(t, before, f.coord.driverHints.HintSeqOf(f.sessID), "the hint must still be delivered so the loop can react")
 
 	f.coord.ReleaseExternalDriver(ctx, f.sessID)
 	err = f.coord.wakeSession(ctx, f.sessID, true)

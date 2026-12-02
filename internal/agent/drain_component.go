@@ -301,25 +301,25 @@ func (g drainAccountGovernor) AccountFacts() drainctl.AttemptPort {
 	return drainctlAttemptPort{facts: g.host.batchCutoverFacts()}
 }
 
-func (g drainAccountGovernor) Now() time.Time { return g.host.arbiter().now() }
+func (g drainAccountGovernor) Now() time.Time { return g.host.arbiter().Now() }
 
 func (g drainAccountGovernor) Pace(sid string, hintAt uint64, wait time.Duration, hintOpens bool, kind drainctl.Pace) (becameDormant bool) {
-	return g.host.arbiter().pace(sid, hintAt, wait, hintOpens, kind)
+	return g.host.arbiter().Pace(sid, hintAt, wait, hintOpens, kind)
 }
 
 func (g drainAccountGovernor) ChainLink(sid string, snap session.BatchDebtSnapshot) {
-	g.host.arbiter().chainLink(sid, g.att, snap)
+	g.host.arbiter().ChainLink(sid, g.att.ChainProgress, g.att.ChainIdleClaims, g.att.ChainBatchRoots, g.att.BatchDebtCallIDs, g.att.BatchSnapshot)
 }
 
-func (g drainAccountGovernor) ResetGate(sid string)       { g.host.arbiter().resetGate(sid) }
+func (g drainAccountGovernor) ResetGate(sid string)       { g.host.arbiter().ResetGate(sid) }
 func (g drainAccountGovernor) AddToRecheckSet(sid string) { g.host.addToRecheckSet(sid) }
 
 func (g drainAccountGovernor) IsExternalDriver(sid string) bool {
-	return g.host.driverHints().isExternalDriver(sid)
+	return g.host.driverHints().IsExternalDriver(sid)
 }
 
 func (g drainAccountGovernor) HintSeqOf(sid string) uint64 {
-	return g.host.driverHints().hintSeqOf(sid)
+	return g.host.driverHints().HintSeqOf(sid)
 }
 
 func (g drainAccountGovernor) IsUnauthorized(err error) bool { return g.host.isUnauthorized(err) }
@@ -391,7 +391,7 @@ func (w *drainComponent) noteTurnFailed(sessionID string) {
 	if w.host.coordinatorIsNil() || sessionID == "" {
 		return
 	}
-	w.host.arbiter().pace(sessionID, 0, drainRetryAfterFailure(), false, batchlife.PaceUncounted)
+	w.host.arbiter().Pace(sessionID, 0, drainRetryAfterFailure(), false, batchlife.PaceUncounted)
 }
 
 // noteRefusal reports a pre-loop refusal of any call kind to the gate: the
@@ -806,4 +806,35 @@ func (c *coordinator) CLIScope(ctx context.Context, sessionID string) (CLIScopeS
 
 func (c *coordinator) runningWorkOpen(ctx context.Context, sessionID string) (bool, error) {
 	return newDrainComponent(c).runningWorkOpen(ctx, sessionID)
+}
+
+// ---- Drain session policy delegates (from coordinator_retry_classify.go,
+// lane agentretry): thin coordinator delegates over drainComponent; the
+// implementations live in this file's component methods.
+// The Drain session policy: the implementation moved to
+// drain_policy_component.go (the drainComponent host pattern); this file
+// keeps the thin coordinator delegates.
+
+func (c *coordinator) arbiterVerdict(ctx context.Context, sessionID string, site LaunchSite) (Verdict, TurnFacts, error) {
+	return newDrainComponent(c).arbiterVerdict(ctx, sessionID, site)
+}
+
+func (c *coordinator) drainPolicy(ctx context.Context, sessionID string, spent bool) drainVerdict {
+	return newDrainComponent(c).drainPolicy(ctx, sessionID, spent)
+}
+
+func (c *coordinator) drainPermitted(ctx context.Context, sessionID string, spent bool) drainVerdict {
+	return newDrainComponent(c).drainPermitted(ctx, sessionID, spent)
+}
+
+func (c *coordinator) drainDecision(ctx context.Context, sessionID string, spent bool) (debt bool, v drainVerdict, err error) {
+	return newDrainComponent(c).drainDecision(ctx, sessionID, spent)
+}
+
+func (c *coordinator) isDurableDelegationChild(ctx context.Context, sessionID string) (bool, error) {
+	return newDrainComponent(c).isDurableDelegationChild(ctx, sessionID)
+}
+
+func (c *coordinator) sessionDebtIsBGShellOnly(ctx context.Context, sessionID string) (bgOnly bool, err error) {
+	return newDrainComponent(c).sessionDebtIsBGShellOnly(ctx, sessionID)
 }

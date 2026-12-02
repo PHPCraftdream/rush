@@ -119,7 +119,7 @@ func (r *diskRefusalRunner) Release(ctx context.Context, id jobbatch.ID) error {
 func diskRefusalInvocation(env *batchInventoryEnv, bindingID string, custom bool) BatchInvocation {
 	return BatchInvocation{
 		SessionID: env.sessionID, MessageID: "msg-disk", RegistryID: env.registryID,
-		Origin: "coordinator", WaiterRank: batchGroupRanks[batchGroupIO],
+		Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupIO),
 		Policy: batchLeafPolicyContext{
 			// The REAL restricted-toolset fingerprint of the pinned
 			// registry (the executor validates it when a binding id is

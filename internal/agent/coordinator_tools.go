@@ -2,21 +2,28 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/wakectl"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/hooks"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
+	"github.com/PHPCraftdream/rush/internal/session"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	mcpoutput "github.com/PHPCraftdream/rush/internal/session/state/mcpoutput"
+	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 )
 
 // finishToolAssembly is the final construction boundary. Flag OFF (no batch
@@ -430,7 +437,7 @@ func (a coordinatorArbiterAdapter) ArbiterVerdict(ctx context.Context, id string
 }
 
 func (a coordinatorArbiterAdapter) ChainLastLaunch(id, cmd string) bool {
-	return a.c.arb.chainLastLaunch(id, cmd)
+	return a.c.arb.ChainLastLaunch(id, cmd)
 }
 
 type coordinatorVerdictAdapter struct{ v drainctl.Verdict }
@@ -464,11 +471,11 @@ func (a coordinatorDriverHintsAdapter) HintSeqOf(id string) uint64 {
 	if a.h == nil {
 		return 0
 	}
-	return a.h.hintSeqOf(id)
+	return a.h.HintSeqOf(id)
 }
 
 func (a coordinatorDriverHintsAdapter) IsExternalDriver(id string) bool {
-	return a.h != nil && a.h.isExternalDriver(id)
+	return a.h != nil && a.h.IsExternalDriver(id)
 }
 
 type coordinatorBackgroundAdapter struct {
@@ -535,3 +542,236 @@ func InitializePrompt(cfg *config.ConfigStore) (string, error) {
 }
 
 var _ agentcall.CoordinatorPort = (*coordinator)(nil)
+
+// ---- supervision (moved from supervision.go) and wake-scheduler adapters
+// (moved from supervision.go's tail): thin root coordinator adapters over
+// the supervision component (internal/agent/runtime/policy/supervision) and
+// wakectl. No new root file; folded here.
+
+// recheckDebtCheckBudget bounds ONLY the launch-decision reads in wakeSession
+// (B1 fix): a var, not a const, so a test can shrink it to reproduce "the
+// debt check's own budget must never bound the Drain turn it triggers" at
+// test timescale instead of a real 30s wait.
+var recheckDebtCheckBudget = 30 * time.Second
+
+func (c *coordinator) supervisionForCall() *supervision.Registry {
+	if c == nil {
+		return nil
+	}
+	return c.supervision
+}
+
+func (c *coordinator) resolveSupervisionConfig(ctx context.Context) supervision.Config {
+	return c.supervisionForCall().ResolveConfig(ctx, c.supervisionPorts())
+}
+
+func (c *coordinator) noteWorkStarted(ctx context.Context, sessionID string) {
+	c.supervisionForCall().NoteWorkStarted(ctx, sessionID, c.supervisionPorts())
+}
+
+func (c *coordinator) recordProgress(sessionID string) {
+	c.supervisionForCall().RecordProgress(sessionID, c.supervisionPorts())
+}
+
+func (c *coordinator) pushDeadlineOnTurnEnd(sessionID string) {
+	c.supervisionForCall().PushDeadlineOnTurnEnd(sessionID, c.supervisionPorts())
+}
+
+func (c *coordinator) clearSupervisionIfPresent(sessionID string) {
+	c.supervisionForCall().ClearIfPresent(sessionID)
+}
+
+func (c *coordinator) supervisionWorkOpen(sessionID string) bool {
+	return c.supervisionForCall().WorkOpen(sessionID, c.supervisionPorts())
+}
+
+func (c *coordinator) handleSupervisionDeadline(rootSessionID string, generation uint64) {
+	c.supervisionForCall().HandleDeadline(rootSessionID, generation, c.supervisionPorts(), c.wakeSession)
+}
+
+func (c *coordinator) buildSupervisionSummaryAt(now time.Time, rootSessionID string, tickNum int, interval time.Duration, paused bool) string {
+	return c.supervisionForCall().BuildSummaryAt(now, rootSessionID, tickNum, interval, paused, c.supervisionPorts())
+}
+
+func (c *coordinator) onSessionIdleHook(sessionID string) {
+	c.supervisionForCall().OnSessionIdleHook(sessionID, c.supervisionReleasePorts(), &c.releaseWG)
+}
+
+func (c *coordinator) admitCallback(wg *sync.WaitGroup) (context.Context, bool) {
+	return c.supervisionForCall().AdmitCallback(wg, c.supervisionCallbackState())
+}
+
+func (c *coordinator) callbackContextLocked() context.Context {
+	return c.supervisionCallbackState().EnsureContext()
+}
+
+func (c *coordinator) afterRelease(sessionID string) {
+	c.supervisionForCall().AfterRelease(sessionID, c.supervisionPorts(), c.supervisionReleasePorts(), &c.releaseWG)
+}
+
+func (c *coordinator) afterReleaseContext(ctx context.Context, sessionID string) {
+	c.supervisionForCall().AfterReleaseContext(ctx, sessionID, c.supervisionPorts(), c.supervisionReleasePorts(), c.wakeSession)
+}
+
+func (c *coordinator) releaseChildDriverIfScopeClosed(ctx context.Context, sessionID string) {
+	c.supervisionForCall().ReleaseChildDriverIfScopeClosed(ctx, sessionID, c.supervisionPorts())
+}
+
+func (c *coordinator) supervisionCallbackState() supervision.CallbackState {
+	return supervision.CallbackState{Mu: &c.callbackMu, Closing: &c.callbackClosing, Ctx: &c.callbackCtx, Cancel: &c.callbackCancel}
+}
+
+// supervisionPorts is the core supervision.Ports over this coordinator.
+func (c *coordinator) supervisionPorts() supervision.Ports {
+	return coordinatorSupervisionHost{c}
+}
+
+// supervisionReleasePorts is the release supervision.ReleasePorts over this
+// coordinator.
+func (c *coordinator) supervisionReleasePorts() supervision.ReleasePorts {
+	return coordinatorSupervisionHost{c}
+}
+
+// coordinatorSupervisionHost implements both supervision.Ports and
+// supervision.ReleasePorts over the coordinator; unexported because only
+// this package constructs it.
+type coordinatorSupervisionHost struct{ coordinator *coordinator }
+
+func (h coordinatorSupervisionHost) ConfigStore() *config.ConfigStore {
+	return h.coordinator.cfg
+}
+
+func (h coordinatorSupervisionHost) LookupDriver(sessionID string) (toolwrap.Driver, bool) {
+	return h.coordinator.subAgentDrivers.Get(sessionID)
+}
+
+func (h coordinatorSupervisionHost) ArmSupervisionDeadline(deadline time.Time, fire func()) {
+	h.coordinator.timeouts.ArmFunc(deadline, fire)
+}
+
+func (h coordinatorSupervisionHost) HandleSupervisionDeadline(sessionID string, generation uint64) {
+	h.coordinator.handleSupervisionDeadline(sessionID, generation)
+}
+
+func (h coordinatorSupervisionHost) BatchCutoverFacts() agentcall.BatchCutoverFacts {
+	return coordinatorBatchCutoverFacts(h.coordinator)
+}
+
+func (h coordinatorSupervisionHost) AgentFor(sessionID string) SessionAgent {
+	return h.coordinator.agentFor(sessionID)
+}
+
+func (h coordinatorSupervisionHost) SessionNoticeStore() *session.SessionNoticeStore {
+	return h.coordinator.sessionNoticeStore()
+}
+
+func (h coordinatorSupervisionHost) AdmitCallback(wg *sync.WaitGroup) (context.Context, bool) {
+	return h.coordinator.admitCallback(wg)
+}
+
+func (h coordinatorSupervisionHost) AfterReleaseContext(ctx context.Context, sessionID string) {
+	h.coordinator.afterReleaseContext(ctx, sessionID)
+}
+
+func (h coordinatorSupervisionHost) RunReleaseCallbackHook(ctx context.Context) {
+	c := h.coordinator
+	if c.releaseCallbackHook != nil {
+		c.releaseCallbackHook(ctx)
+	}
+}
+
+func (h coordinatorSupervisionHost) NoteSubAgentChildRunEnded(sessionID string) {
+	h.coordinator.noteSubAgentChildRunEnded(sessionID)
+}
+
+func (h coordinatorSupervisionHost) SessionService() coresession.Service {
+	if h.coordinator == nil {
+		return nil
+	}
+	return h.coordinator.sessions
+}
+
+func (h coordinatorSupervisionHost) AutoResumeSuspended(sessionID string) bool {
+	return h.coordinator.autoResumeSuspended(sessionID)
+}
+
+func (h coordinatorSupervisionHost) ReleaseDriverGeneration(sessionID string, generation uint64) {
+	h.coordinator.releaseDriverGeneration(sessionID, generation)
+}
+
+type wakeScheduleWorker = wakectl.Scheduler
+
+func (c *coordinator) wakeWorker() *wakeScheduleWorker {
+	if c == nil {
+		return nil
+	}
+	return c.wakeScheduler
+}
+
+func (c *coordinator) wakeBuildErrorPorts() wakectl.BuildErrorPorts {
+	return wakectl.BuildErrorPorts{
+		IsProcessDependencyUnavailable: func(err error) bool {
+			return errors.Is(err, ErrDiskProviderUnavailable) || errors.Is(err, diskport.ErrCredentialBindingUnavailable)
+		},
+		ClearFromRecheckSet: c.clearFromRecheckSet,
+		NoteDrainRefused:    c.noteDrainRefused,
+	}
+}
+
+func (c *coordinator) wakeLaunchPorts() wakectl.LaunchPorts {
+	return wakectl.LaunchPorts{
+		BuildErrorPorts:  c.wakeBuildErrorPorts(),
+		BumpHint:         func(id string) { c.driverHints.BumpHint(id) },
+		IsExternalDriver: func(id string) bool { return c.driverHints.IsExternalDriver(id) },
+		DecisionBudget:   func() time.Duration { return recheckDebtCheckBudget },
+		Decide: func(ctx context.Context, id string, fact bool) (bool, drainctl.DrainVerdict, error) {
+			debt, verdict, err := c.drainDecision(ctx, id, fact)
+			return debt, drainctl.DrainVerdict{Kind: verdict.Kind, Recheck: verdict.Recheck}, err
+		},
+		AddToRecheckSet: c.addToRecheckSet,
+		PrepareDrain: func(ctx context.Context, id string) (func(context.Context) error, func(), error) {
+			call, prep, err := c.drainCallFor(ctx, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			var release func()
+			if prep != nil {
+				release = func() { prep.release() }
+			}
+			return func(ctx context.Context) error {
+				_, err := c.agentFor(id).Run(ctx, call)
+				return err
+			}, release, nil
+		},
+	}
+}
+
+// wakeScheduler is the cancellation-only view the await-timer cleanup holds;
+// the type itself lives in wakectl.
+type wakeScheduler = wakectl.CancellationView
+
+func (c *coordinator) wakeSchedulerFor() (*wakeScheduler, error) {
+	s, err := c.wakeWorker().RequireScheduler()
+	if err != nil {
+		return nil, err
+	}
+	return wakectl.NewCancellationView(s), nil
+}
+
+// WakeScheduleController is the optional interface the App asserts the
+// Coordinator to when wiring the stage-4b wake-schedule worker
+// (internal/app). Deliberately NOT part of the Coordinator interface
+// itself: every test fake implementing Coordinator would have to grow the
+// two methods for nothing (same reasoning as
+// coordinator_work_scope.go's own not-on-the-interface note).
+type WakeScheduleController = wakectl.WakeScheduleController
+
+func (c *coordinator) SetWakeScheduleStore(store *sessionwake.WakeScheduleStore) {
+	if c != nil {
+		wakectl.SetWakeScheduleStore(&c.wakeScheduler, store, c)
+	}
+}
+
+func (c *coordinator) StopWakeScheduler() { c.wakeWorker().Stop() }
+
+func (c *coordinator) WakeSchedulerNotify() { c.wakeWorker().Notify() }
