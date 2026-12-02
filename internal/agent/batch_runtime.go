@@ -375,7 +375,7 @@ func (w *batchRehomeRuntimeComponent) bgShellRowCancelled(sessionID, shellID str
 }
 
 func (c *coordinator) arbClearSleepAll(sessionID string) string {
-	return c.arb.clearSleepAll(sessionID)
+	return c.arb.ClearSleepAll(sessionID)
 }
 
 func (c *coordinator) bgShellManager() *shellbg.BackgroundShellManager {
