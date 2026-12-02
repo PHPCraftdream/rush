@@ -1,4 +1,4 @@
-package server
+package servertest
 
 import (
 	"bytes"
@@ -12,15 +12,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
 func TestOpenAPIBothDirections(t *testing.T) {
-	routes := APIRoutes()
-	first, err := json.Marshal(BuildOpenAPIDocument(routes))
+	routes := api.APIRoutes()
+	first, err := json.Marshal(api.BuildOpenAPIDocument(routes))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := json.Marshal(BuildOpenAPIDocument(routes))
+	second, err := json.Marshal(api.BuildOpenAPIDocument(routes))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +93,7 @@ func TestAPIProductionRoutesScopeIntegration(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	api := NewAPIHandler(APIRoutes())
+	api := api.NewAPIHandler(api.APIRoutes())
 	// This boundary supplies the authenticated identity just as Chain does,
 	// while all API routing and authorization remain in the production handler.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -99,7 +102,7 @@ func TestAPIProductionRoutesScopeIntegration(t *testing.T) {
 			if r.Header.Get("X-Test-Scopes") == "read" {
 				scopes = []string{"read"}
 			}
-			r = r.WithContext(WithPrincipal(r.Context(), Principal{Scopes: scopes}))
+			r = r.WithContext(apiauth.WithPrincipal(r.Context(), apiauth.Principal{Scopes: scopes}))
 		}
 		api.ServeHTTP(w, r)
 	})
