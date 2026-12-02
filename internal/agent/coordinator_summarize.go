@@ -12,6 +12,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
@@ -774,4 +775,76 @@ func (a *sessionAgent) pullPendingNoticesForStep(ctx context.Context, sessionID 
 // the session, so two processes can never write one session's messages.
 func ForeignWorkspaceError(sess session.Session) error {
 	return drainctl.ForeignWorkspaceError(sess)
+}
+
+// ---- moved from root drain_component.go (file removed; bodies and comments verbatim; drainctl/sessionprompt/agentcall imports added) ----
+
+// Drain attempt accounting (docs/reviews/2026-09-30-async-phase4-round2-
+// attempts-design.md): ONE accounting point for a Drain leg, run by the turn
+// loop that ran it -- exactly once, after the leg ends and before the mailbox
+// is released -- from the DB's own verdict (are the rows this attempt could
+// see still unreacted?). Launchers never account: a queued or merged Drain has
+// no launcher, and the release hook fires inside Run before a launcher
+// regains control. Launch decisions read the per-session gate this file
+// writes (work_ledger_reaction.go, coordinator_drain_policy.go).
+//
+// The implementation moved to drain_component.go (the drainComponent host
+// pattern, like wake_component.go); this file keeps the thin coordinator
+// delegates.
+func (c *coordinator) accountDrainAttempt(ctx context.Context, att *drainctl.DrainAttempt, turnErr error) {
+	newDrainComponent(c).accountDrainAttempt(ctx, att, turnErr)
+}
+
+func (c *coordinator) AccountDrainAttempt(ctx context.Context, att agentcall.CoordinatorDrainAttempt, turnErr error) {
+	attempt, _ := att.(*drainctl.DrainAttempt)
+	c.accountDrainAttempt(ctx, attempt, turnErr)
+}
+
+func (c *coordinator) NoteDrainRefused(sessionID string, cause error) {
+	c.noteDrainRefused(sessionID, cause)
+}
+func (c *coordinator) NoteTurnFailed(sessionID string) { c.noteTurnFailed(sessionID) }
+func (c *coordinator) noteDrainRefused(sessionID string, cause error) {
+	newDrainComponent(c).noteDrainRefused(sessionID, cause)
+}
+
+func (c *coordinator) noteTurnFailed(sessionID string) {
+	newDrainComponent(c).noteTurnFailed(sessionID)
+}
+
+func (c *coordinator) drainRefused(ctx context.Context, sessionID string, err error) error {
+	return newDrainComponent(c).drainRefused(ctx, sessionID, err)
+}
+
+func (a *sessionAgent) decideDrainTurn(ctx context.Context, sessionID string, hasVisibleDebt bool) (bool, drainVerdict) {
+	if !hasVisibleDebt {
+		return false, drainVerdict{Kind: drainDeferred, Reason: "no visible debt"}
+	}
+	if a.coord == nil {
+		return true, drainVerdict{Kind: drainAllow}
+	}
+	// The commit compares the bg-shell cap like a re-check (siteCommit: no
+	// slot): a QUEUED Drain decides on debt its launch decision never saw (a
+	// completion over the cap that landed after the Drain that owned the last
+	// slot pulled), and it must not get a sixth automatic turn. A Drain's own
+	// slot row is not an over-cap row, so it is never refused for the slot it
+	// holds.
+	v, _, err := a.coord.ArbiterVerdict(ctx, sessionID, uint8(siteCommit))
+	if err != nil {
+		return false, unreadablePolicyInput("launch decision input", sessionID, err)
+	}
+	dv := drainVerdictFromPort(v)
+	if dv.Kind == drainAllow {
+		// An allowed drain launch breaks await_tasks' sleep and cancels its
+		// max_wait schedule (#1270). The wakeSession funnel (drainPolicy)
+		// never sees an externally-driven session's drains — its loop
+		// launches those itself — so this is the commit-side half of the
+		// "every allowed launch clears" contract.
+		a.coord.ClearSleepAll(sessionID)
+	}
+	return dv.Kind == drainAllow, dv
+}
+
+func SetDrainPacingForTest(retryAfter, refusalPause, recheckInterval time.Duration) (restore func()) {
+	return drainctl.DrainPacingForTest(retryAfter, refusalPause, recheckInterval)
 }

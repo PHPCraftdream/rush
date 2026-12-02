@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -108,7 +109,7 @@ func newRound2DriverScopeInstall(t *testing.T) *round2DriverScopeInstall {
 	executor := newBatchExecutor(batchLeafEnv{
 		Leaves:       registries.Resolve,
 		DiskBindings: bindings,
-		Ingress:      func() BatchWorkIngress { return ingress },
+		Ingress:      func() batchexec.WorkIngress { return ingress },
 	}, newBatchExecutorFamilies(agentDeps))
 	deps := installTestDeps(t, store, conn, "unused")
 	deps.Executor = executor

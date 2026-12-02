@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -32,6 +33,7 @@ import (
 	session "github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/spf13/cobra"
 )
@@ -66,7 +68,10 @@ of peak_hours) renders as the paused phase, and an unknown ended_reason
 stays the finished phase with its verbatim reason in exit_reason.
 
 Phases: turn | between_turns | waiting | idle | finished | paused |
-crashed | unknown.`,
+crashed | unknown. Model-step states: waiting | reasoning | writing |
+tool_input | interrupted | unknown. An unfinished message is reported
+as interrupted only when process.alive is confirmed false; unavailable
+process liveness is reported as unknown.`,
 	Args: cobra.ExactArgs(1),
 	Example: `
 # One snapshot of a session's process, phase, children and batch work
@@ -118,7 +123,9 @@ type sessionStatusLastTool struct {
 // sessionStatusModelStep describes the newest assistant message while it
 // is still unfinished: what the model is doing in the step in flight.
 // State is "waiting" (no output yet), "reasoning", "writing" or
-// "tool_input" (a tool call is still streaming its arguments).
+// "tool_input" (a tool call is still streaming its arguments). A confirmed
+// dead process makes an unfinished record "interrupted"; unavailable
+// process liveness is "unknown" rather than a claim about current work.
 type sessionStatusModelStep struct {
 	State          string `json:"state"`
 	Tool           string `json:"tool,omitempty"`
@@ -232,7 +239,7 @@ func sessionsStatusSnapshot(ctx context.Context, a *app.App, dataDir, sessionID 
 	// Last tool and the step in flight, from one read of the messages.
 	msgs, msgsRead := sessionsStatusMessages(ctx, a, sessionID, &notes)
 	rep.LastTool = sessionsStatusLastTool(msgs, now)
-	rep.ModelStep = sessionsStatusModelStep(msgs, now)
+	rep.ModelStep = sessionsStatusModelStep(msgs, now, rep.Process.Alive)
 
 	// Freshness: the freshest of the call-tree activity (sub-agent aware)
 	// and the session lock heartbeat mtime. The field never names the
@@ -405,8 +412,8 @@ func sessionsStatusPhase(v sessionfacts.ActivityVerdict) string {
 }
 
 // sessionsStatusProcessBlock decides the process block from already-read
-// facts. Alive is true only on live evidence (a live run-driver marker
-// whose host lock probe passed, or a held session lock whose recorded PID
+// facts. Alive is true only on live evidence (a run-driver marker whose
+// host lock probe says alive, or a held session lock whose recorded PID
 // passed a real OS liveness probe), false only from a real probe result (a
 // dead recorded PID, or a driver marker naming a dead host), and the
 // literal string "unknown" whenever there is nothing to probe: an absent,
@@ -418,11 +425,33 @@ func sessionsStatusProcessBlock(f sessionfacts.ActivityFacts, notes *[]string) s
 	switch {
 	case f.Driver != nil:
 		pid := f.Driver.PID
-		p.Alive = true
 		p.DriverPID = &pid
-		p.Evidence = fmt.Sprintf(
-			"rush run driver marker: PID %d on host %s, host lock probe says the host is alive",
-			pid, cliout.Short(f.Driver.HostID))
+		switch f.Driver.Status {
+		case sessionhosts.HostStatusAlive:
+			p.Alive = true
+			p.Evidence = fmt.Sprintf(
+				"rush run driver marker: PID %d on host %s, host lock probe says the host is alive",
+				pid, cliout.Short(f.Driver.HostID))
+		case sessionhosts.HostStatusDead:
+			p.Alive = false
+			p.Evidence = fmt.Sprintf(
+				"rush run driver marker: PID %d on host %s, host lock probe says the host is dead",
+				pid, cliout.Short(f.Driver.HostID))
+		case sessionhosts.HostStatusUnknown:
+			p.Evidence = fmt.Sprintf(
+				"rush run driver marker: PID %d on host %s, host lock probe is unknown",
+				pid, cliout.Short(f.Driver.HostID))
+			*notes = append(*notes, fmt.Sprintf(
+				"host lock probe unknown for driver host %s; process liveness could not be established",
+				cliout.Short(f.Driver.HostID)))
+		default:
+			p.Evidence = fmt.Sprintf(
+				"rush run driver marker: PID %d on host %s, host lock probe returned an unrecognized status",
+				pid, cliout.Short(f.Driver.HostID))
+			*notes = append(*notes, fmt.Sprintf(
+				"host lock probe returned an unrecognized status for driver host %s",
+				cliout.Short(f.Driver.HostID)))
+		}
 	case f.Lock.Kind == session.LockHeld:
 		p.Alive = true
 		p.Evidence = fmt.Sprintf(
@@ -502,11 +531,12 @@ func sessionsStatusLastTool(msgs []message.Message, now time.Time) *sessionStatu
 }
 
 // sessionsStatusModelStep reports the newest assistant message when it is
-// still unfinished, so a long reasoning step reads as the model working,
-// not as a stall behind the previous step's tool call. The age counts
-// from the reasoning start when the provider stamped one, else from the
-// message creation.
-func sessionsStatusModelStep(msgs []message.Message, now time.Time) *sessionStatusModelStep {
+// still unfinished. Only a process confirmed alive can have a current model
+// step; a confirmed-dead process reports the unfinished record as interrupted,
+// and unavailable liveness reports unknown. Among open parts, the last part in
+// arrival order determines the step. The age counts from an active reasoning
+// start when the provider stamped one, otherwise from message creation.
+func sessionsStatusModelStep(msgs []message.Message, now time.Time, processAlive any) *sessionStatusModelStep {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
 		if m.Role != message.Assistant {
@@ -515,41 +545,56 @@ func sessionsStatusModelStep(msgs []message.Message, now time.Time) *sessionStat
 		if m.IsFinished() {
 			return nil
 		}
-		reasoning := m.ReasoningContent()
 		step := &sessionStatusModelStep{
 			State:          "waiting",
-			ReasoningChars: len(m.FullReasoningText()),
-			TextChars:      len(m.FullText()),
+			ReasoningChars: utf8.RuneCountInString(m.FullReasoningText()),
+			TextChars:      utf8.RuneCountInString(m.FullText()),
 		}
+		recordTime := sesskit.LatestMessageUnix(m)
+		if processAlive == false {
+			step.State = "interrupted"
+			step.Seconds = max(int64(now.Sub(time.Unix(recordTime, 0)).Seconds()), 0)
+			return step
+		}
+		alive, ok := processAlive.(bool)
+		if !ok || !alive {
+			step.State = "unknown"
+			step.Seconds = max(int64(now.Sub(time.Unix(recordTime, 0)).Seconds()), 0)
+			return step
+		}
+
+		var reasoningStartedAt int64
+		for _, part := range m.Parts {
+			switch p := part.(type) {
+			case message.TextContent:
+				if p.Text != "" {
+					step.State = "writing"
+					step.Tool = ""
+					reasoningStartedAt = 0
+				}
+			case message.ReasoningContent:
+				if p.FinishedAt == 0 {
+					step.State = "reasoning"
+					step.Tool = ""
+					reasoningStartedAt = p.StartedAt
+				}
+			case message.ToolCall:
+				if !p.Finished {
+					step.State = "tool_input"
+					step.Tool = p.Name
+					reasoningStartedAt = 0
+				}
+			}
+		}
+
 		start := m.CreatedAt
-		if reasoning.StartedAt > 0 {
-			start = reasoning.StartedAt
+		if step.State == "reasoning" && reasoningStartedAt > 0 {
+			start = reasoningStartedAt
 		}
 		step.Seconds = max(int64(now.Sub(time.Unix(start, 0)).Seconds()), 0)
-		switch {
-		case streamingToolCall(m) != "":
-			step.State = "tool_input"
-			step.Tool = streamingToolCall(m)
-		case step.TextChars > 0:
-			step.State = "writing"
-		case step.ReasoningChars > 0 || reasoning.StartedAt > 0:
-			step.State = "reasoning"
-		}
 		return step
 	}
 	return nil
-}
-
-// streamingToolCall names the last tool call of m whose arguments are
-// still streaming, or "".
-func streamingToolCall(m message.Message) string {
-	calls := m.ToolCalls()
-	for i := len(calls) - 1; i >= 0; i-- {
-		if !calls[i].Finished {
-			return calls[i].Name
-		}
-	}
-	return ""
 }
 
 // sessionsStatusSubSessionTotal counts the DISTINCT descendant sessions
@@ -690,7 +735,14 @@ func modelStepLine(step *sessionStatusModelStep) string {
 	case "writing":
 		return fmt.Sprintf("writing the answer for %s (%d chars so far)", age, step.TextChars)
 	case "reasoning":
+		if step.TextChars > 0 {
+			return fmt.Sprintf("reasoning for %s (%d reasoning chars, after %d text chars)", age, step.ReasoningChars, step.TextChars)
+		}
 		return fmt.Sprintf("reasoning for %s (%d reasoning chars, no answer or tool call yet)", age, step.ReasoningChars)
+	case "interrupted":
+		return fmt.Sprintf("interrupted %s ago (unfinished assistant record; process is not alive)", age)
+	case "unknown":
+		return fmt.Sprintf("unknown for %s (unfinished assistant record; process liveness unavailable)", age)
 	default:
 		return fmt.Sprintf("waiting for the first output for %s", age)
 	}
