@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
+	sessionowner "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionowner"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
@@ -484,17 +485,17 @@ func (a *sessionAgent) diskCapsRef() *DiskProviderRegistry {
 	return a.diskCaps
 }
 
-func (a *sessionAgent) sessionOwnershipComponent() *sessionOwnership {
-	return &sessionOwnership{
-		host:                    a,
-		mailboxes:               func() *csync.Map[string, *mailboxpkg.Mailbox] { return a.mailboxes },
-		sessions:                func() coresession.Service { return a.sessions },
-		hasSummarizeQueue:       func() bool { return a.turnBudget.SummarizeQueue() != nil },
-		armQueuedBuildRetention: func() func(*SessionAgentCall) { return a.armQueuedBuildRetention },
+func (a *sessionAgent) sessionOwnershipComponent() *sessionowner.Component {
+	return &sessionowner.Component{
+		Host:                    a,
+		Mailboxes:               func() *csync.Map[string, *mailboxpkg.Mailbox] { return a.mailboxes },
+		Sessions:                func() coresession.Service { return a.sessions },
+		HasSummarizeQueue:       func() bool { return a.turnBudget.SummarizeQueue() != nil },
+		ArmQueuedBuildRetention: func() func(*agentcall.SessionAgentCall) { return a.armQueuedBuildRetention },
 	}
 }
 
-func (a *sessionAgent) onOwnershipSessionIdle(sessionID string) {
+func (a *sessionAgent) OnOwnershipSessionIdle(sessionID string) {
 	if a.onSessionIdle != nil {
 		a.onSessionIdle(sessionID)
 	}
