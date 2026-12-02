@@ -10,10 +10,27 @@ package agent
 import (
 	"context"
 	"testing"
+	"time"
+
+	"github.com/PHPCraftdream/rush/internal/session"
+	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	"github.com/stretchr/testify/require"
 )
+
+// baseFacts was shared with the moved turn_arbiter_test.go (drainwave #114);
+// it stays here verbatim for the remaining root arbiter tests.
+func baseFacts() TurnFacts {
+	return TurnFacts{
+		Now: time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC),
+		Debt: DebtFacts{
+			PendingIncl: true,
+			Visible:     session.BatchDebtSnapshot{Notices: []sessionnotice.DebtNoticeRef{{ID: 1}}},
+		},
+		Session: SessionFacts{AutonomyEnabled: true},
+	}
+}
 
 // TestDecide_ForeignWorkspaceDefersWithoutRecheck: the launch side's WS-1
 // rule. A foreign session's debt is not this process's to react to, so the
@@ -53,6 +70,58 @@ func TestDecide_ForeignWorkspaceDefersWithoutRecheck(t *testing.T) {
 	// which it is not.
 	require.NotEqual(t, drainPaced, dv.Kind)
 	require.NotEqual(t, drainStuck, dv.Kind)
+}
+
+// TestDecide_WrappersWireRetryAndRefusalPacing exercises the PRODUCTION
+// decide/decideAccount wrappers from agent_control.go (the two free funcs
+// agent_control.go folds in with drainctl.RetryAfter/drainctl.RefusalPause as
+// the pacing callbacks) end-to-end through the alias chain: if the wrapper
+// ever swaps the two callback arguments, the refused-accounting verdicts
+// below get the WRONG duration and the assertions go red (the two durations
+// are deliberately distinct and distinct from the package defaults, so a
+// swap or a hardcode cannot pass unnoticed).
+//
+// Revert-check: swapping drainctl.RetryAfter and drainctl.RefusalPause in
+// either decide or decideAccount (agent_control.go), or dropping the
+// SiteAccount -> DecideAccount delegation in drainctl.Decide, flips the
+// asserted RecheckAt between the two distinct durations below and fails.
+func TestDecide_WrappersWireRetryAndRefusalPacing(t *testing.T) {
+	retryAfter := 101 * time.Millisecond
+	refusalPause := 202 * time.Millisecond
+	restore := SetDrainPacingForTest(retryAfter, refusalPause, 7*time.Millisecond)
+	defer restore()
+
+	now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	f := baseFacts()
+	f.Now = now
+	f.Site = siteAccount
+	f.Attempt = AttemptFacts{NotAttempted: true, Refused: true}
+
+	// A1 refused row via the production decideAccount wrapper: paced at R
+	// (retryAfter), not at the loop cadence.
+	v := decideAccount(f)
+	require.Equal(t, VDefer, v.Kind)
+	require.Equal(t, "launch refused", v.Reason)
+	require.Equal(t, now.Add(retryAfter), v.RecheckAt, "decideAccount must pass RetryAfter as the retry pacing callback")
+
+	// The same facts through the production decide wrapper: the SiteAccount
+	// delegation inside drainctl.Decide must land in DecideAccount with the
+	// SAME wiring, so the identical duration comes back.
+	v = decide(f)
+	require.Equal(t, VDefer, v.Kind)
+	require.Equal(t, "launch refused", v.Reason)
+	require.Equal(t, now.Add(retryAfter), v.RecheckAt, "decide must delegate SiteAccount to DecideAccount with RetryAfter wired")
+
+	// A1's external-driver branch: a session this process's own rush run
+	// loop drives pauses at the loop cadence (refusalPause), not at R. The
+	// two durations differ, so a swapped callback pair fails here and only
+	// here.
+	f.Session.ExternallyDrivenSelf = true
+	v = decideAccount(f)
+	require.Equal(t, VDefer, v.Kind)
+	require.Equal(t, now.Add(refusalPause), v.RecheckAt, "decideAccount must pass RefusalPause as the refusal-pause callback for ExternallyDrivenSelf")
+	v = decide(f)
+	require.Equal(t, now.Add(refusalPause), v.RecheckAt, "decide must preserve the same RefusalPause wiring through the SiteAccount delegation")
 }
 
 // TestDecide_ForeignWorkspaceBeatsEveryOtherRule: ownership is the
@@ -163,7 +232,7 @@ func TestAccountDrainAttempt_ForeignLegLeavesTheDebtAlone(t *testing.T) {
 
 	f.coord.accountDrainAttempt(ctx, att, turnErr)
 
-	gate := f.coord.arb.snapshot(f.sessID).Gate
+	gate := f.coord.arb.Snapshot(f.sessID).Gate
 	require.True(t, gate.RetryAt.IsZero(),
 		"a foreign refusal must not pace the gate: it says nothing about our own launch cadence")
 	require.Zero(t, gate.FreeStreak, "a foreign refusal is not a free-no-turn attempt")

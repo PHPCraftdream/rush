@@ -49,7 +49,7 @@ func TestCoordinatorBatchStopZerosDelegatedChildWake(t *testing.T) {
 		c.stopTree(parent)
 		require.NoError(t, env.conn.QueryRowContext(ctx, `SELECT wake FROM batch_nodes WHERE root_id=? AND node_id=root_id`, snap.Snapshot.Root.RootID).Scan(&wake))
 		require.Zero(t, wake)
-		require.True(t, c.arb.snapshot(child).Suspended)
+		require.True(t, c.arb.Snapshot(child).Suspended)
 
 		fresh := newCutoverCoordinator(t, env)
 		cutoverBindFacts(t, fresh, env)
@@ -58,7 +58,7 @@ func TestCoordinatorBatchStopZerosDelegatedChildWake(t *testing.T) {
 		debt, err = facts.SelectedDebtExists(readCtx, child)
 		cancel()
 		require.NoError(t, err)
-		require.False(t, fresh.arb.snapshot(child).Suspended)
+		require.False(t, fresh.arb.Snapshot(child).Suspended)
 		require.False(t, debt, "fresh coordinator must observe no durable reaction debt")
 	})
 }

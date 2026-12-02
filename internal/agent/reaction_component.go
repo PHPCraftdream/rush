@@ -9,18 +9,13 @@
 // debt and must not reset the counter, which is exactly the event that masks
 // the chain. State dies with a human message (resetConsecutiveResume), real
 // progress, or the session; an app restart simply costs up to N more links.
-
 package agent
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"regexp"
 	"time"
 
 	"charm.land/fantasy"
@@ -28,182 +23,39 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/session"
+	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 )
 
+// The loop-guard detection cluster (loopDetail, hasRepeatedToolCalls,
+// loopDetectedFinishText, canonicalizeBackgroundLaunchAck,
+// getToolInteractionSignature, toolResultOutputString and the window/repeat
+// constants) moved to runtime/exec/drainctl/loop_guard.go (drainwave #114):
+// its logic is fully argument-driven and it touches no coordinator state
+// (HasRepeatedToolCalls keeps its one pre-existing slog.Warn side effect),
+// which is why it can live in the leaf drainctl package. These
+// one-line spellings keep the agent package's call sites and tests unchanged.
+type loopDetail = drainctl.LoopDetail
+
 const (
-	loopDetectionWindowSize = 10
-	loopDetectionMaxRepeats = 5
+	loopDetectionWindowSize = drainctl.LoopDetectionWindowSize
+	loopDetectionMaxRepeats = drainctl.LoopDetectionMaxRepeats
 )
 
-// loopDetail carries specifics about a detected loop so the assistant
-// message's Finish part can record a distinguishable, operator-visible
-// explanation instead of looking identical to a model that voluntarily
-// finished. The finish REASON stays FinishReasonEndTurn (a loop-detected
-// stop legitimately IS a form of "done" — the turn ended cleanly, on
-// purpose — and reclassifying it to a distinct enum value would break the
-// reclassifyCrashedAsDone / sessions-why logic that keys on EndTurn); the
-// distinction is carried in the Finish part's message/details text instead.
-type loopDetail struct {
-	// ToolName is the name of the tool whose call signature repeated. May
-	// be empty if the tool name could not be extracted.
-	ToolName string
-	// Count is how many times the signature appeared in the window when the
-	// threshold was crossed (the value that exceeded maxRepeats).
-	Count int
-	// Threshold is the maxRepeats value the detection used.
-	Threshold int
-}
-
-// hasRepeatedToolCalls checks whether the agent is stuck in a loop by looking
-// at recent steps. It examines the last windowSize steps and returns true if
-// any tool-call signature appears more than maxRepeats times. When it returns
-// true, the returned loopDetail is populated with the tool name and count so
-// callers (agent.go's OnStepFinish) can record a specific, operator-visible
-// explanation on the assistant message's Finish part.
 func hasRepeatedToolCalls(steps []fantasy.StepResult, windowSize, maxRepeats int) (bool, loopDetail) {
-	var detail loopDetail
-	detail.Threshold = maxRepeats
-	if len(steps) < windowSize {
-		return false, detail
-	}
-
-	window := steps[len(steps)-windowSize:]
-	counts := make(map[string]int)
-	toolNames := make(map[string]string) // signature -> tool names for logging
-
-	for _, step := range window {
-		sig := getToolInteractionSignature(step.Content)
-		if sig == "" {
-			continue
-		}
-		counts[sig]++
-		if _, exists := toolNames[sig]; !exists {
-			// Extract tool names for logging
-			calls := step.Content.ToolCalls()
-			if len(calls) > 0 {
-				toolNames[sig] = calls[0].ToolName
-			}
-		}
-		if counts[sig] > maxRepeats {
-			// Operator-visible: loop detection truncating a turn is a
-			// meaningful event (a legitimate polling pattern may have been
-			// cut short), not routine debug noise. Other notable agent
-			// events in agent.go (max-cost/max-tokens aborts, empty-stream)
-			// use Warn.
-			slog.Warn("Loop detected — stopping to avoid infinite repeat",
-				"tool", toolNames[sig], "count", counts[sig], "threshold", maxRepeats)
-			detail.ToolName = toolNames[sig]
-			detail.Count = counts[sig]
-			return true, detail
-		}
-	}
-
-	return false, detail
+	return drainctl.HasRepeatedToolCalls(steps, windowSize, maxRepeats)
 }
 
-// loopDetectedFinishText builds the message + details strings for the Finish
-// part recorded when loop detection stops a turn. Extracted as a named helper
-// so it is directly unit-testable without driving a full agent.Run(). Both
-// strings are non-empty whenever detail is non-zero — this is the property the
-// regression test asserts, since it is what distinguishes a loop-detected stop
-// from a voluntary model finish in the persisted message.
 func loopDetectedFinishText(detail loopDetail) (msg, details string) {
-	tool := detail.ToolName
-	if tool == "" {
-		tool = "(unknown)"
-	}
-	msg = fmt.Sprintf("Stopped: repeated identical `%s` tool calls (%d in a row)", tool, detail.Count)
-	details = fmt.Sprintf(
-		"The agent made the same `%s` tool call with the same result %d times "+
-			"in a row (loop-detection threshold is > %d) and was stopped to avoid an "+
-			"infinite loop. If this was legitimate polling of a background job or a "+
-			"resource that legitimately returns byte-identical output, the task may "+
-			"be unfinished — re-run it, possibly with a sleep or a varying argument "+
-			"to avoid tripping the detector.",
-		tool, detail.Count, detail.Threshold,
-	)
-	return msg, details
+	return drainctl.LoopDetectedFinishText(detail)
 }
 
-// Background launch acks embed a fresh per-launch shell ID (bash tool:
-// "Background shell started with ID: %s" and the auto-background
-// "Background shell ID: %s" variant). Canonicalize the ID before hashing so
-// N identical background launches are recognized as repeats. The match is
-// anchored to the FULL ack template, so an ordinary tool result that merely
-// contains an ID-looking token still hashes raw.
-var backgroundLaunchAckRes = []*regexp.Regexp{
-	regexp.MustCompile(`\ABackground shell started with ID: [^\n]+\n\nUse batch_output \(root_id/node_id from await_tasks\) to view output or batch_stop to terminate\.\z`),
-	regexp.MustCompile(`\ACommand is taking longer than expected and has been moved to background\.\n\nBackground shell ID: [^\n]+\n\nUse batch_output \(root_id/node_id from await_tasks\) to view output or batch_stop to terminate\.\z`),
-}
-
-var backgroundLaunchAckCanonical = []string{
-	"Background shell started with ID: <shell-id>\n\nUse batch_output (root_id/node_id from await_tasks) to view output or batch_stop to terminate.",
-	"Command is taking longer than expected and has been moved to background.\n\nBackground shell ID: <shell-id>\n\nUse batch_output (root_id/node_id from await_tasks) to view output or batch_stop to terminate.",
-}
-
-// canonicalizeBackgroundLaunchAck collapses a trusted background-launch ack
-// to an ID-free canonical form. Non-matching output is returned unchanged.
 func canonicalizeBackgroundLaunchAck(output string) string {
-	for i, re := range backgroundLaunchAckRes {
-		if re.MatchString(output) {
-			return backgroundLaunchAckCanonical[i]
-		}
-	}
-	return output
+	return drainctl.CanonicalizeBackgroundLaunchAck(output)
 }
 
-// getToolInteractionSignature computes a hash signature for the tool
-// interactions in a single step's content. It pairs tool calls with their
-// results (matched by ToolCallID) and returns a hex-encoded SHA-256 hash.
-// If the step contains no tool calls, it returns "".
 func getToolInteractionSignature(content fantasy.ResponseContent) string {
-	toolCalls := content.ToolCalls()
-	if len(toolCalls) == 0 {
-		return ""
-	}
-
-	// Index tool results by their ToolCallID for fast lookup.
-	resultsByID := make(map[string]fantasy.ToolResultContent)
-	for _, tr := range content.ToolResults() {
-		resultsByID[tr.ToolCallID] = tr
-	}
-
-	h := sha256.New()
-	for _, tc := range toolCalls {
-		output := ""
-		if tr, ok := resultsByID[tc.ToolCallID]; ok {
-			output = canonicalizeBackgroundLaunchAck(toolResultOutputString(tr.Result))
-		}
-		io.WriteString(h, tc.ToolName)
-		io.WriteString(h, "\x00")
-		io.WriteString(h, tc.Input)
-		io.WriteString(h, "\x00")
-		io.WriteString(h, output)
-		io.WriteString(h, "\x00")
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// toolResultOutputString converts a ToolResultOutputContent to a stable string
-// representation for signature comparison.
-func toolResultOutputString(result fantasy.ToolResultOutputContent) string {
-	if result == nil {
-		return ""
-	}
-	if text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](result); ok {
-		return text.Text
-	}
-	if errResult, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](result); ok {
-		if errResult.Error != nil {
-			return errResult.Error.Error()
-		}
-		return ""
-	}
-	if media, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentMedia](result); ok {
-		return media.Data
-	}
-	return ""
+	return drainctl.ToolInteractionSignature(content)
 }
 
 // ReactionChainLimit is N: the number of consecutive no-progress links after
@@ -225,7 +77,7 @@ var reactionChainMarkerText = fmt.Sprintf(
 
 // reactionChainCount returns the current link count for sessionID.
 func (w *drainComponent) reactionChainCount(sessionID string) int {
-	return w.host.arbiter().chainLinksOf(sessionID)
+	return w.host.arbiter().ChainLinksOf(sessionID)
 }
 
 // chainGuardMarker executes the guard's marker half (the ONLY part of the old
@@ -235,11 +87,11 @@ func (w *drainComponent) reactionChainCount(sessionID string) int {
 // reports the guard itself (CLIScopeState.ChainGuard), so the marker is
 // skipped there.
 func (w *drainComponent) chainGuardMarker(ctx context.Context, sessionID string) {
-	if w.host.arbiter().markChainNoticed(sessionID) {
+	if w.host.arbiter().MarkChainNoticed(sessionID) {
 		return // already warned this episode
 	}
 	slog.Warn("reaction chain without progress: automatic turns for this session are deferred",
-		"session_id", sessionID, "links", w.host.arbiter().chainLinksOf(sessionID))
+		"session_id", sessionID, "links", w.host.arbiter().ChainLinksOf(sessionID))
 	store := w.host.sessionNoticeStore()
 	if store == nil {
 		slog.Error("reaction-chain marker not persisted: no session notice store bound", "session_id", sessionID)
@@ -256,7 +108,7 @@ func (w *drainComponent) chainGuardMarker(ctx context.Context, sessionID string)
 // current idle-launch chain (pullPendingNotices uses it to keep a pulled link
 // completion from resetting the supervision backoff).
 func (w *drainComponent) reactionChainHasClaim(sessionID, claim string) bool {
-	return w.host.arbiter().chainHasClaim(sessionID, claim)
+	return w.host.arbiter().ChainHasClaim(sessionID, claim)
 }
 
 // DrainState is the launch verdict for a session's pending-inclusive reaction
@@ -844,4 +696,122 @@ func refuseRereadText(g stepGuard, first namedSpan) string {
 // (turnstep.GuardStopDetails).
 func guardStopDetails(p turnProgress) string {
 	return turnstep.GuardStopDetails(leafTurnProgress(p))
+}
+
+// The turn arbiter (R-ARB-1, docs/plans/2026-10-01-turn-arbiter.md): TurnFacts,
+// Verdict and the pure decide function. This step does NOT move callers:
+// drainPermitted/decideDrainTurn/CLIScope stay the running code (R-ARB-2
+// translates them); readTurnFacts is the shadow's fact collector.
+// (Moved here from arbiter_component.go by the drainwave #114 step; the
+// arbiter's implementation lives in runtime/exec/drainctl.)
+
+type (
+	LaunchSite   = drainctl.LaunchSite
+	SessionFacts = drainctl.SessionFacts
+	DebtFacts    = drainctl.DebtFacts
+	GateFacts    = drainctl.GateFacts
+	AttemptFacts = drainctl.AttemptFacts
+	TurnFacts    = drainctl.TurnFacts
+	VerdictKind  = drainctl.VerdictKind
+	Verdict      = drainctl.Verdict
+
+	arbiterSnapshot = drainctl.ArbiterSnapshot
+)
+
+const (
+	siteFact    = drainctl.SiteFact
+	siteRelease = drainctl.SiteRelease
+	siteTick    = drainctl.SiteTick
+	siteCommit  = drainctl.SiteCommit
+	siteCLI     = drainctl.SiteCLI
+	siteChild   = drainctl.SiteChild
+	siteAccount = drainctl.SiteAccount
+
+	VRun   = drainctl.VRun
+	VDefer = drainctl.VDefer
+	VClose = drainctl.VClose
+	VNone  = drainctl.VNone
+)
+
+// The arbiter's named constants: K closes a debt row by its own counted
+// attempts, N bounds the idle reaction chain, D is either dormancy streak of
+// the launch gate, CAP bounds bg-shell auto-resumes per human message and R
+// paces the next launch after an unreacted attempt. Re-exported from their
+// owning files so the values never diverge.
+const (
+	turnFailureSettleThreshold = drainctl.FailureSettleThreshold // K
+	turnReactionChainLimit     = ReactionChainLimit              // N
+	turnDormantStreak          = drainctl.DormantStreak          // D
+	turnAutoResumeCap          = drainctl.AutoResumeCap          // CAP
+)
+
+const foreignWorkspaceReason = drainctl.ForeignWorkspaceReason
+
+// turnRetryAfterFailure is R: the launch-gate pause after an unreacted
+// attempt.
+func turnRetryAfterFailure() time.Duration { return drainctl.RetryAfter() }
+
+func decide(f TurnFacts) Verdict {
+	return drainctl.Decide(f, drainctl.RetryAfter, drainctl.RefusalPause)
+}
+
+func decideAccount(f TurnFacts) Verdict {
+	return drainctl.DecideAccount(f, drainctl.RetryAfter, drainctl.RefusalPause)
+}
+
+// The arbiter's mutable state (docs/plans/2026-10-01-turn-arbiter.md
+// sec.2.3, R-ARB-2): the implementation lives entirely in
+// runtime/exec/drainctl (turn_arbiter_state.go); the agent package's root
+// arbiter type is now a direct alias of the child's owner, and call sites
+// use the child's exported method names.
+type arbiter = drainctl.Arbiter
+
+var errAwaitSuperseded = errors.New("await_tasks was stopped or superseded; recheck current work before waiting again")
+
+// readTurnFacts collects the ONE snapshot the arbiter decides on (design
+// sec.2.1). Order is law (ASYNC-02/09 anchor): the DB half FIRST, then the
+// in-process half -- a fact committed between the reads is already durable
+// when the memory half is captured, so it is seen; the inverted order could
+// lose it. No DB I/O happens under the arbiter's or the ledger's mutex: each
+// is captured once and copied to a value. The bgArrival mutex is taken
+// BEFORE the debt-rows read and spans the in-process half -- exactly the
+// completion arrival's own span (insert + slot decision under the same
+// gate) -- so the debt rows and the over-cap set are ONE consistent pair:
+// a completing background shell is either fully visible to both or to
+// neither. The read never writes the set; pruning happens only at a
+// completion's arrival (pruneBGShellOverCap, under bgArrival). The rows are
+// the ONE PendingInclusiveDebtRows read: the debt's existence, summary,
+// kinds, over-cap matching and the chain guard's claims all come from it.
+// An unreadable input is an error: the caller fails closed.
+//
+// runErrs is optional and carries the caller's knowledge of this session's
+// run/turn leg, which the DB half below cannot see: when a leg was refused
+// because the session belongs to another workspace (WS-1, #1142 step C), the
+// ForeignWorkspace fact is stamped into the snapshot. Callers with no leg
+// error in hand (every launch site, every existing test) pass none and get
+// exactly the pre-#1142 snapshot.
+// ForeignWorkspace fact is stamped into the snapshot. Callers with no leg
+// error in hand (every launch site, every existing test) pass none and get
+// exactly the pre-#1142 snapshot.
+//
+// The DB half is the batch node read (readTurnFactsBatch over the bound
+// BatchCutoverFacts); the in-process half reads the rehomed coordinator
+// runtime state (hint counter, external-driver mirror). The bgArrival mutex
+// is taken BEFORE the debt-rows read and spans the in-process half -- the
+// completion arrival's own span -- so the debt rows and the over-cap set are
+// ONE consistent pair. The read never writes the set; pruning happens only
+// at a completion's arrival (pruneBGShellOverCap, under bgArrival). An
+// unreadable input is an error: the caller fails closed.
+func (c *coordinator) readTurnFacts(ctx context.Context, sessionID string, site LaunchSite, runErrs ...error) (TurnFacts, error) {
+	return newDrainComponent(c).readTurnFacts(ctx, sessionID, site, runErrs...)
+}
+
+func (w *drainComponent) readTurnFacts(ctx context.Context, sessionID string, site LaunchSite, runErrs ...error) (TurnFacts, error) {
+	f := TurnFacts{Now: w.host.arbiter().Now(), Site: site, Snapshot: session.BatchDebtSnapshot{}}
+	for _, err := range runErrs {
+		if errors.Is(err, runq.ErrForeignWorkspace) {
+			f.Session.ForeignWorkspace = true
+		}
+	}
+	return w.host.readTurnFactsBatch(ctx, w.host.batchCutoverFacts(), sessionID, f)
 }

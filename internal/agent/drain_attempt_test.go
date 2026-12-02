@@ -121,7 +121,7 @@ func TestDrainAttempt_SwallowedReactionWrite_SettlesAtK(t *testing.T) {
 
 	for i := 1; i <= 2; i++ {
 		_, _ = f.drainRun(ctx)
-		f.coord.arb.resetGate(f.sessID) // the retry pause elapses
+		f.coord.arb.ResetGate(f.sessID) // the retry pause elapses
 		row := f.row(ctx, "call-1")
 		require.EqualValues(t, i, row.WakeAttempts, "attempt %d is counted", i)
 		require.EqualValues(t, 0, row.Reacted, "attempt %d must not close the debt yet", i)
@@ -310,7 +310,7 @@ func TestDrainAttempt_CommitRefusalKeepsTheGateAndRechecks(t *testing.T) {
 	batchSnap, batchCaptured := a1CaptureDebtSnapshot(t, f, ctx)
 	require.False(t, batchSnap.Empty())
 
-	require.False(t, f.coord.arb.pace(f.sessID, 0, time.Hour, false, drainctl.PacePaidUnreacted))
+	require.False(t, f.coord.arb.Pace(f.sessID, 0, time.Hour, false, drainctl.PacePaidUnreacted))
 
 	att := &drainAttempt{
 		SessionID: f.sessID, Snapshot: batchSnap,
@@ -320,7 +320,7 @@ func TestDrainAttempt_CommitRefusalKeepsTheGateAndRechecks(t *testing.T) {
 	}
 	f.coord.accountDrainAttempt(ctx, att, nil)
 
-	g := f.coord.arb.snapshot(f.sessID).Gate
+	g := f.coord.arb.Snapshot(f.sessID).Gate
 	require.True(t, g.Paced, "the gate stays shut")
 	require.True(t, g.RetryAt.After(time.Now()), "the pause is not lifted")
 	require.Equal(t, 1, g.PaidStreak, "the streak is not reset")
@@ -338,7 +338,7 @@ func TestDrainAttempt_CommitRefusalKeepsTheGateAndRechecks(t *testing.T) {
 	}
 	f.coord.accountDrainAttempt(ctx, att, nil)
 	require.False(t, f.inRecheckSet())
-	g = f.coord.arb.snapshot(f.sessID).Gate
+	g = f.coord.arb.Snapshot(f.sessID).Gate
 	require.True(t, g.Paced, "the gate is still untouched")
 }
 
