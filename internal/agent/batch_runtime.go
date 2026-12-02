@@ -375,7 +375,7 @@ func (w *batchRehomeRuntimeComponent) bgShellRowCancelled(sessionID, shellID str
 }
 
 func (c *coordinator) arbClearSleepAll(sessionID string) string {
-	return c.arb.clearSleepAll(sessionID)
+	return c.arb.ClearSleepAll(sessionID)
 }
 
 func (c *coordinator) bgShellManager() *shellbg.BackgroundShellManager {
@@ -488,7 +488,7 @@ type batchRuntime struct {
 
 func newBatchRuntime(cfg batchRuntimeConfig) (*batchRuntime, error) {
 	core, err := cfg.InitIngress(func(profile *BatchProfile) bool {
-		return profile != nil && profile.caps != nil
+		return profile.HasCaps()
 	}, errBatchAttachNotWired, errBatchProfileNotWired, errBatchLeavesNotWired)
 	if err != nil {
 		return nil, err
@@ -617,13 +617,14 @@ type batchScopeRecoverySource struct {
 func (c *coordinator) scopeRecoverySource() batchScopeRecoverySource {
 	facts := coordinatorBatchCutoverFacts(c)
 	nf, ok := facts.(nodeBatchCutoverFacts)
-	if !ok || nf.store == nil || nf.live == nil || nf.live.DataDir == "" || nf.live.ProbeHost == nil {
+	live := nf.Live()
+	if !ok || nf.Store() == nil || live == nil || live.DataDir == "" || live.ProbeHost == nil {
 		return batchScopeRecoverySource{}
 	}
-	probeHost, dataDir := nf.live.ProbeHost, nf.live.DataDir
+	probeHost, dataDir := live.ProbeHost, live.DataDir
 	return batchScopeRecoverySource{
 		facts: facts,
-		store: nf.store,
+		store: nf.Store(),
 		probe: func(host string) (sessionhosts.HostLockStatus, error) {
 			return probeHost(dataDir, host)
 		},

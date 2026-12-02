@@ -16,9 +16,11 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/wakectl"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 )
@@ -753,4 +755,97 @@ func (c *coordinator) deliverBatchHeldAnswer(ctx context.Context, callerSessionI
 		return BatchHeldQuestionFact{}, err
 	}
 	return fact, nil
+}
+
+// The wake cluster (wakeSession / drain build errors / the wake-schedule
+// lifetime filters) lives in runtime/wakectl as wakeComponent over the
+// WakeHost port; this file keeps the thin coordinator delegates and the
+// concrete port adapter.
+
+func (c *coordinator) wakeSession(ctx context.Context, sessionID string, fact bool) error {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).WakeSession(ctx, sessionID, fact)
+}
+
+func (c *coordinator) handleDrainBuildError(sessionID string, buildErr error) error {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).HandleDrainBuildError(sessionID, buildErr)
+}
+
+func (c *coordinator) openOnceWakeSchedules(ctx context.Context, sessionID string) ([]db.WakeSchedule, error) {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).OpenOnceWakeSchedules(ctx, sessionID)
+}
+
+func (c *coordinator) HasOpenOnceWakeSchedule(ctx context.Context, sessionID string) (bool, error) {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).HasOpenOnceWakeSchedule(ctx, sessionID)
+}
+
+func (c *coordinator) CancelLoopWakeSchedules(ctx context.Context, sessionID string) (int, error) {
+	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).CancelLoopWakeSchedules(ctx, sessionID)
+}
+
+// LoopWakeCanceler is the optional interface the CLI loop asserts its
+// ReactionDebtSource to (not part of ReactionDebtSource itself: every test
+// fake would have to grow the method for nothing).
+type LoopWakeCanceler interface {
+	// CancelLoopWakeSchedules cancels every ACTIVE loop schedule owned by
+	// sessionID and returns how many rows it moved to cancelled.
+	CancelLoopWakeSchedules(ctx context.Context, sessionID string) (int, error)
+}
+
+// coordinatorWakeHost is the root-side port adapter: the coordinator surface
+// the wakectl wakeComponent needs, unexported because only this package
+// implements the port.
+type coordinatorWakeHost struct {
+	coordinator *coordinator
+}
+
+func (h coordinatorWakeHost) OwnerDataDir(sessionID string) (string, bool) {
+	owner, ok := h.coordinator.agentFor(sessionID).(*sessionAgent)
+	if !ok {
+		return "", false
+	}
+	return owner.dataDir, true
+}
+
+func (h coordinatorWakeHost) AddToRecheckSet(sessionID string) {
+	h.coordinator.addToRecheckSet(sessionID)
+}
+
+func (h coordinatorWakeHost) LaunchPorts() wakectl.LaunchPorts {
+	return h.coordinator.wakeLaunchPorts()
+}
+
+func (h coordinatorWakeHost) BuildErrorPorts() wakectl.BuildErrorPorts {
+	return h.coordinator.wakeBuildErrorPorts()
+}
+
+func (h coordinatorWakeHost) WakeWorker() *wakectl.Scheduler {
+	return h.coordinator.wakeWorker()
+}
+
+// AutoTurnHolder is the OPTIONAL Coordinator surface a rerun uses to keep
+// automatic (Drain) turns off a session while it cancels the live turn,
+// truncates history and hands the reservation to the replacement turn: a
+// cancelled turn's release would otherwise start a paid Drain that races the
+// rerun (it fails "still stopping", or its reaction is truncated and re-pended
+// and paid twice). Type-asserted by the caller like ParkedSubAgentWorkReporter
+// so the many Coordinator fakes stay untouched.
+type AutoTurnHolder interface {
+	// HoldAutomaticTurns refuses automatic turns for sessionID until the
+	// returned func is called (idempotent). Holds nest: automatic turns resume
+	// when the last hold is released. While held the launch predicate answers
+	// drainPaced with no clock (a temporary hold, never "deferred": a delegated
+	// child's parent keeps the delegation open), so a skipped wake is retried by
+	// the re-check tick and the release retry after the hold ends.
+	HoldAutomaticTurns(sessionID string) (release func())
+}
+
+// HoldAutomaticTurns implements AutoTurnHolder.
+func (c *coordinator) HoldAutomaticTurns(sessionID string) (release func()) {
+	return c.arb.Hold(sessionID)
+}
+
+// automaticTurnsHeld reports whether a rerun currently holds sessionID's
+// automatic turns.
+func (c *coordinator) automaticTurnsHeld(sessionID string) bool {
+	return c.arb.Held(sessionID)
 }

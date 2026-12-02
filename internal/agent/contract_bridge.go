@@ -13,6 +13,10 @@ import (
 	"io"
 	"time"
 
+	"charm.land/fantasy"
+
+	"github.com/PHPCraftdream/rush/internal/agent/prompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
@@ -20,7 +24,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
-	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -29,7 +32,7 @@ func (c *coordinator) armAwait(ctx context.Context, sid string, all bool, create
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	era, old := c.arb.beginAwait(sid, all)
+	era, old := c.arb.BeginAwait(sid, all)
 	if era == nil {
 		return "", errAwaitSuperseded
 	}
@@ -39,17 +42,17 @@ func (c *coordinator) armAwait(ctx context.Context, sid string, all bool, create
 		var err error
 		id, err = create()
 		if err != nil {
-			c.arb.abortAwait(sid, era)
+			c.arb.AbortAwait(sid, era)
 			c.cancelAwaitTimer(sid, id)
 			return "", err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		c.arb.abortAwait(sid, era)
+		c.arb.AbortAwait(sid, era)
 		c.cancelAwaitTimer(sid, id)
 		return "", err
 	}
-	if !c.arb.installAwait(sid, era, id) {
+	if !c.arb.InstallAwait(sid, era, id) {
 		c.cancelAwaitTimer(sid, id)
 		return "", errAwaitSuperseded
 	}
@@ -431,67 +434,443 @@ func (c *coordinator) WakeSession(ctx context.Context, owner string, fact bool) 
 	return c.wakeSession(ctx, owner, fact)
 }
 
-// The wake cluster (wakeSession / drain build errors / the wake-schedule
-// lifetime filters) lives in runtime/wakectl as wakeComponent over the
-// WakeHost port; this file keeps the thin coordinator delegates and the
-// concrete port adapter.
+// ---- models component: root coordinator-facing surface ----
+// internal/agent/coordinator_models.go was removed; the model algorithms
+// live in internal/agent/runtime/modelkit (models_port.go / models_resolve.go
+// / models_build.go). What stays in the root is exactly the
+// coordinator-facing surface: the root adapter preserving the historical
+// unexported method names used across package agent, the Host
+// implementation (root-supplied deps, since delegation imports modelkit),
+// the root resolvedOverrides + pin (root APIs including credentials.go
+// consume them), and the per-session model-pair cache ops (lock/epoch/
+// legacy-key behavior stays in the root). Pure code move from
+// coordinator_models.go — bodies unchanged; the long per-declaration doc
+// comments now live with the moved child implementations.
 
-func (c *coordinator) wakeSession(ctx context.Context, sessionID string, fact bool) error {
-	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).WakeSession(ctx, sessionID, fact)
+// Per-session model resolution: override snapshots, pinning, and the
+// model-pair cache. Extracted from coordinator.go — pure code move,
+// bodies unchanged.
+
+// resolvedOverrides is what applyModelOverrides computed, captured so the
+// caller can pin it onto the SessionAgentCall (task #265, P0-1).
+//
+// Without this, the sequence was: applyModelOverrides writes the resolved
+// values into the SHARED agent, then runInternal reads them back out of that
+// same shared agent a few dozen lines later, then the turn reads them AGAIN
+// when it actually starts. Every one of those gaps is a window where another
+// session's applyModelOverrides can land, and this fork's whole premise is N
+// concurrent sessions. Returning the values means the caller never has to
+// read them back.
+type resolvedOverrides struct {
+	smart Model
+	fast  Model
+	// smartSource/fastSource are the heartbeat source labels decided where
+	// the slots were resolved; runInternal attaches them to the turn ctx.
+	smartSource  string
+	fastSource   string
+	promptPrefix string
+	systemPrompt string
+	// orchestrator is the worker/orchestrator mode this snapshot's systemPrompt
+	// AND tools were built in — the very bool workerSubAgentActiveForCall
+	// returned for this same cfg. sessionPromptForCall
+	// (coordinator_session_prompt.go) compares it against the rule 7 marker in
+	// the session's stored prompt, so a session inherited from before a worker
+	// was configured gets its prompt rebuilt instead of running a prompt that
+	// contradicts its tool set (A24).
+	orchestrator bool
+	// providerCfg is the smart model's provider config, resolved from the
+	// SAME Snapshot()/Config() call that built `smart` above. Callers that
+	// need provider options/credentials for this same model later in one
+	// logical resolve/build operation (runInternal's 401 rebuildCall) MUST
+	// read this field instead of taking their own, separately-timed
+	// snapshot — otherwise a reload landing between "model resolved" and
+	// "provider options computed" can mix a model from one config
+	// generation with credentials/options from another (task #341, P1-1).
+	// Zero-value (config.ProviderConfig{}) when the resolving path never
+	// populated it (e.g. applyModelOverrides callers that don't need it);
+	// always populated by resolveSessionModels.
+	providerCfg config.ProviderConfig
+	// credentials is non-nil when this snapshot was resolved from a
+	// per-call CredentialSet (RunWithCredentials) instead of session
+	// DB/config state. runInternal's 401 rebuild re-resolves through the
+	// SAME credentials so a rejected tenant key can never retry the turn
+	// on the operator's configured provider.
+	credentials *CredentialSet
+	// tools is the coder toolset built from the SAME pinned config snapshot
+	// and THIS call's context (R3-1): buildTools reads the per-call
+	// CallOptions (DisableSubAgents, ModelRole) from the context, so the
+	// slice is scoped to exactly one call. pin copies it onto the
+	// SessionAgentCall so the turn consumes its own toolset at start and at
+	// every PrepareStep instead of re-reading the shared currentAgent
+	// tools, which a concurrent call's UpdateModels/buildTools used to
+	// overwrite mid-turn. nil (coder agent unconfigured, build failed) =
+	// pin nothing; the call falls back to the shared toolset exactly like a
+	// legacy caller.
+	tools []fantasy.AgentTool
+	// Explicit ExecuteRun model-slot writes, applied only after the session
+	// agent owns the inter-process lock.
+	persistSmartModel *session.ModelSlotUpdate
+	persistFastModel  *session.ModelSlotUpdate
 }
 
-func (c *coordinator) handleDrainBuildError(sessionID string, buildErr error) error {
-	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).HandleDrainBuildError(sessionID, buildErr)
-}
-
-func (c *coordinator) openOnceWakeSchedules(ctx context.Context, sessionID string) ([]db.WakeSchedule, error) {
-	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).OpenOnceWakeSchedules(ctx, sessionID)
-}
-
-func (c *coordinator) HasOpenOnceWakeSchedule(ctx context.Context, sessionID string) (bool, error) {
-	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).HasOpenOnceWakeSchedule(ctx, sessionID)
-}
-
-func (c *coordinator) CancelLoopWakeSchedules(ctx context.Context, sessionID string) (int, error) {
-	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).CancelLoopWakeSchedules(ctx, sessionID)
-}
-
-// LoopWakeCanceler is the optional interface the CLI loop asserts its
-// ReactionDebtSource to (not part of ReactionDebtSource itself: every test
-// fake would have to grow the method for nothing).
-type LoopWakeCanceler interface {
-	// CancelLoopWakeSchedules cancels every ACTIVE loop schedule owned by
-	// sessionID and returns how many rows it moved to cancelled.
-	CancelLoopWakeSchedules(ctx context.Context, sessionID string) (int, error)
-}
-
-// coordinatorWakeHost is the root-side port adapter: the coordinator surface
-// the wakectl wakeComponent needs, unexported because only this package
-// implements the port.
-type coordinatorWakeHost struct {
-	coordinator *coordinator
-}
-
-func (h coordinatorWakeHost) OwnerDataDir(sessionID string) (string, bool) {
-	owner, ok := h.coordinator.agentFor(sessionID).(*sessionAgent)
-	if !ok {
-		return "", false
+// pin copies the resolved values onto a call so the turn runs on them
+// regardless of what another session does to the shared agent meanwhile.
+// nil receiver = no overrides were applied, so nothing to pin — the call
+// keeps whatever runInternal/buildCall already put there.
+func (r *resolvedOverrides) pin(call *SessionAgentCall) {
+	if r == nil {
+		return
 	}
-	return owner.dataDir, true
+	smart, fast := r.smart, r.fast
+	call.SmartModel = &smart
+	call.FastModel = &fast
+	if r.promptPrefix != "" {
+		prefix := r.promptPrefix
+		call.SystemPromptPrefix = &prefix
+	}
+	if r.systemPrompt != "" {
+		prompt := r.systemPrompt
+		call.SystemPrompt = &prompt
+	}
+	if r.tools != nil {
+		call.Tools = r.tools
+	}
+	call.PersistSmartModel = r.persistSmartModel
+	call.PersistFastModel = r.persistFastModel
 }
 
-func (h coordinatorWakeHost) AddToRecheckSet(sessionID string) {
-	h.coordinator.addToRecheckSet(sessionID)
+// The coordinator wrappers below preserve the historical unexported method
+// names used across package agent; each is a one-line delegation into the
+// modelkit component, whose moved implementations (and their full doc
+// comments) live in models_resolve.go / models_build.go.
+
+func (c *coordinator) resolveSessionModels(ctx context.Context, sessionID string) (*resolvedOverrides, error) {
+	return newModelsComponent(c).resolveSessionModels(ctx, sessionID)
 }
 
-func (h coordinatorWakeHost) LaunchPorts() wakectl.LaunchPorts {
-	return h.coordinator.wakeLaunchPorts()
+func (c *coordinator) resolveSessionModelsInternal(ctx context.Context, sessionID string, wantTools bool) (*resolvedOverrides, error) {
+	return newModelsComponent(c).resolveSessionModelsInternal(ctx, sessionID, wantTools)
 }
 
-func (h coordinatorWakeHost) BuildErrorPorts() wakectl.BuildErrorPorts {
-	return h.coordinator.wakeBuildErrorPorts()
+func (c *coordinator) finishCustomRoleResolve(ctx context.Context, cfg *config.Config, smartModel Model, selected config.SelectedModel, source string, wantTools bool) (*resolvedOverrides, error) {
+	return newModelsComponent(c).finishCustomRoleResolve(ctx, cfg, smartModel, selected, source, wantTools)
 }
 
-func (h coordinatorWakeHost) WakeWorker() *wakectl.Scheduler {
-	return h.coordinator.wakeWorker()
+func (c *coordinator) resolveSubAgentModelOverride(ctx context.Context, sessionID string) (*Model, error) {
+	return newModelsComponent(c).resolveSubAgentModelOverride(ctx, sessionID)
+}
+
+func (c *coordinator) applyModelOverrides(ctx context.Context, sessionID string, smart, fast *ModelOverride) (*resolvedOverrides, error) {
+	return newModelsComponent(c).applyModelOverrides(ctx, sessionID, smart, fast)
+}
+
+// resolveSessionSystemPrompt loads the per-session system prompt from the
+// DB, building and persisting one on the fly when missing. Shared by
+// runInternal and buildCall (sessionStateHost callers via coordinator_wake.go).
+func (c *coordinator) resolveSessionSystemPrompt(ctx context.Context, sessionID string) string {
+	return newModelsComponent(c).resolveSessionSystemPrompt(ctx, sessionID)
+}
+
+// TODO: when we support multiple agents we need to change this so that we pass in the agent specific model config
+func (c *coordinator) buildAgentModels(ctx context.Context, isSubAgent bool) (Model, Model, error) {
+	return newModelsComponent(c).buildAgentModels(ctx, isSubAgent)
+}
+
+func (c *coordinator) buildAgentModelsFromCfg(ctx context.Context, cfg *config.Config, isSubAgent bool) (Model, Model, error) {
+	return newModelsComponent(c).buildAgentModelsFromCfg(ctx, cfg, isSubAgent)
+}
+
+func (c *coordinator) buildRoleContractModels(ctx context.Context, cfg *config.Config, contract *session.RoleContract) (Model, Model, error) {
+	return newModelsComponent(c).buildRoleContractModels(ctx, cfg, contract)
+}
+
+func (c *coordinator) BuildModelsFromCfg(ctx context.Context, cfg *config.Config, smart, fast config.SelectedModel, subAgent bool) (Model, Model, error) {
+	return c.buildModelsFromCfg(ctx, cfg, smart, fast, subAgent)
+}
+
+func (c *coordinator) buildModelsFromCfg(ctx context.Context, cfg *config.Config, smartModelCfg, fastModelCfg config.SelectedModel, isSubAgent bool) (Model, Model, error) {
+	return newModelsComponent(c).buildModelsFromCfg(ctx, cfg, smartModelCfg, fastModelCfg, isSubAgent)
+}
+
+func (c *coordinator) Model() Model { return newModelsComponent(c).Model() }
+
+func (c *coordinator) UpdateModels(ctx context.Context) error {
+	return newModelsComponent(c).UpdateModels(ctx)
+}
+
+func (c *coordinator) clearModelCache() { newModelsComponent(c).clearModelCache() }
+
+func (c *coordinator) pinCallTools(ctx context.Context, cfg *config.Config) ([]fantasy.AgentTool, error) {
+	return newModelsComponent(c).pinCallTools(ctx, cfg)
+}
+
+func (c *coordinator) workerSubAgentActiveForCall(ctx context.Context, cfg *config.Config) bool {
+	return newModelsComponent(c).workerSubAgentActiveForCall(ctx, cfg)
+}
+
+func (c *coordinator) workerSubAgentActive(cfg *config.Config) bool {
+	return newModelsComponent(c).workerSubAgentActive(cfg)
+}
+
+func (c *coordinator) refreshDrainModel(ctx context.Context, role config.SelectedModelType) (Model, config.ProviderConfig, bool) {
+	return newModelsComponent(c).refreshDrainModel(ctx, role)
+}
+
+// refreshSubAgentSlotModel re-resolves the slot-built sub-agent model from
+// the live config snapshot at dispatch time. It always rebuilds effective
+// settings even when provider and model identifiers are unchanged.
+func (c *coordinator) refreshSubAgentSlotModel(ctx context.Context, cfg *config.Config, role config.SelectedModelType, model Model) (Model, bool) {
+	return newModelsComponent(c).refreshSubAgentSlotModel(ctx, cfg, role, model)
+}
+
+// ErrScopedCallToolsUnavailable is returned by resolveSessionModelsInternal/
+// applyModelOverrides/resolveCredentialsModels/RunSessionAgentCall when
+// pinCallTools fails to build a distinct toolset for a call whose
+// CallOptions carries FolderScope, DiskProvider, DisableSubAgents, or a
+// tool-shaping ModelRole (R5-1, P0; widened R6-3, P1). Every one of those
+// options exists specifically to change the shared toolset's composition —
+// FolderScope/DiskProvider strip the legacy view/write/edit/glob/grep/ls
+// tools, MCP tools, and (usually) sub-agent tools down to a
+// restricted/redirected set; DisableSubAgents strips the delegation tools
+// (agent, agentic_fetch); a non-empty ModelRole decides worker-tool
+// layering/orchestrator-tool stripping via workerSubAgentActiveForCall. A
+// build failure for any of them means the CALLER-REQUESTED composition
+// could not be built, and the shared toolset is never guaranteed to match
+// it (it is built from the coordinator-wide activeModelRole/UpdateModels
+// state, not this call's policy). Since an SDK run auto-approves every tool
+// call, nothing downstream would catch the mismatched toolset before the
+// model could use it — so the call must fail here instead of silently
+// falling back, mirroring RunSessionAgentCall's existing "refuse the row"
+// pattern (coordinator_interrupt.go, T12) for the durable-restart path.
+var ErrScopedCallToolsUnavailable = modelkit.ErrScopedCallToolsUnavailable
+
+// ---- root implementation of the modelkit Host port ----
+// The host accessors below are the root implementation of the child-owned
+// modelkit.Host port, moved verbatim from the old coordinator_models.go
+// (package-alias qualification only); the root modelsComponent wrapper keeps
+// the historical unexported method names used by the delegates above and by
+// package-agent tests.
+
+type coordinatorModelsHost struct{ coordinator *coordinator }
+
+func newModelsComponent(c *coordinator) *modelsComponent {
+	return &modelsComponent{inner: modelkit.NewModelsComponent(coordinatorModelsHost{coordinator: c})}
+}
+
+type modelsComponent struct{ inner *modelkit.ModelsComponent }
+
+func toResolvedOverrides(s *modelkit.ResolvedOverrides) *resolvedOverrides {
+	if s == nil {
+		return nil
+	}
+	return &resolvedOverrides{
+		smart:             s.Smart,
+		fast:              s.Fast,
+		smartSource:       s.SmartSource,
+		fastSource:        s.FastSource,
+		promptPrefix:      s.PromptPrefix,
+		systemPrompt:      s.SystemPrompt,
+		orchestrator:      s.Orchestrator,
+		providerCfg:       s.ProviderCfg,
+		tools:             s.Tools,
+		persistSmartModel: s.PersistSmartModel,
+		persistFastModel:  s.PersistFastModel,
+	}
+}
+
+func (m *modelsComponent) resolveSessionModels(ctx context.Context, sessionID string) (*resolvedOverrides, error) {
+	r, err := m.inner.ResolveSessionModels(ctx, sessionID)
+	return toResolvedOverrides(r), err
+}
+
+func (m *modelsComponent) resolveSessionModelsInternal(ctx context.Context, sessionID string, wantTools bool) (*resolvedOverrides, error) {
+	r, err := m.inner.ResolveSessionModelsInternal(ctx, sessionID, wantTools)
+	return toResolvedOverrides(r), err
+}
+
+func (m *modelsComponent) finishCustomRoleResolve(ctx context.Context, cfg *config.Config, smartModel Model, selected config.SelectedModel, source string, wantTools bool) (*resolvedOverrides, error) {
+	r, err := m.inner.FinishCustomRoleResolve(ctx, cfg, smartModel, selected, source, wantTools)
+	return toResolvedOverrides(r), err
+}
+
+func (m *modelsComponent) finishCustomRoleResolveSnapshot(ctx context.Context, cfg *config.Config, smartModel Model, selected config.SelectedModel, source string, wantTools bool) (*resolvedOverrides, error) {
+	r, err := m.inner.FinishCustomRoleResolveSnapshot(ctx, cfg, smartModel, selected, source, wantTools)
+	return toResolvedOverrides(r), err
+}
+
+func (m *modelsComponent) resolveSubAgentModelOverride(ctx context.Context, sessionID string) (*Model, error) {
+	return m.inner.ResolveSubAgentModelOverride(ctx, sessionID)
+}
+
+func (m *modelsComponent) applyModelOverrides(ctx context.Context, sessionID string, smart, fast *ModelOverride) (*resolvedOverrides, error) {
+	r, err := m.inner.ApplyModelOverrides(ctx, sessionID, smart, fast)
+	return toResolvedOverrides(r), err
+}
+
+func (m *modelsComponent) resolveSessionSystemPrompt(ctx context.Context, sessionID string) string {
+	return m.inner.ResolveSessionSystemPrompt(ctx, sessionID)
+}
+
+func (m *modelsComponent) buildAgentModels(ctx context.Context, isSubAgent bool) (Model, Model, error) {
+	return m.inner.BuildAgentModels(ctx, isSubAgent)
+}
+
+func (m *modelsComponent) buildAgentModelsFromCfg(ctx context.Context, cfg *config.Config, isSubAgent bool) (Model, Model, error) {
+	return m.inner.BuildAgentModelsFromCfg(ctx, cfg, isSubAgent)
+}
+
+func (m *modelsComponent) buildRoleContractModels(ctx context.Context, cfg *config.Config, contract *session.RoleContract) (Model, Model, error) {
+	return m.inner.BuildRoleContractModels(ctx, cfg, contract)
+}
+
+func (m *modelsComponent) buildModelsFromCfg(ctx context.Context, cfg *config.Config, smartModelCfg, fastModelCfg config.SelectedModel, isSubAgent bool) (Model, Model, error) {
+	return m.inner.BuildModelsFromCfg(ctx, cfg, smartModelCfg, fastModelCfg, isSubAgent)
+}
+
+func (m *modelsComponent) Model() Model { return m.inner.Model() }
+
+func (m *modelsComponent) UpdateModels(ctx context.Context) error { return m.inner.UpdateModels(ctx) }
+
+func (m *modelsComponent) clearModelCache() { m.inner.ClearModelCache() }
+
+func (m *modelsComponent) pinCallTools(ctx context.Context, cfg *config.Config) ([]fantasy.AgentTool, error) {
+	return m.inner.PinCallTools(ctx, cfg)
+}
+
+func (m *modelsComponent) workerSubAgentActiveForCall(ctx context.Context, cfg *config.Config) bool {
+	return m.inner.WorkerSubAgentActiveForCall(ctx, cfg)
+}
+
+func (m *modelsComponent) workerSubAgentActive(cfg *config.Config) bool {
+	return m.inner.WorkerSubAgentActive(cfg)
+}
+
+func (m *modelsComponent) refreshDrainModel(ctx context.Context, role config.SelectedModelType) (Model, config.ProviderConfig, bool) {
+	return m.inner.RefreshDrainModel(ctx, role)
+}
+
+func (m *modelsComponent) refreshSubAgentSlotModel(ctx context.Context, cfg *config.Config, role config.SelectedModelType, model Model) (Model, bool) {
+	return m.inner.RefreshSubAgentSlotModel(ctx, cfg, role, model)
+}
+
+// coordinatorCacheOps adapts the coordinator's model-pair cache/build
+// state (legacy-key handling, lock/epoch check, and the modelPairBuilder
+// test hook stay in the root) to the modelkit.CacheOps port slice. The
+// bodies are the former coordinator buildCachedModelPair/getCachedModelPair/
+// setCachedModelPairIfCurrent methods, unchanged apart from the receiver.
+type coordinatorCacheOps struct{ c *coordinator }
+
+func (o coordinatorCacheOps) BuildCachedModelPair(ctx context.Context, cfg *config.Config, smartCfg, fastCfg config.SelectedModel) (Model, Model, error) {
+	if o.c.modelPairBuilder != nil {
+		return o.c.modelPairBuilder(ctx, cfg, smartCfg, fastCfg)
+	}
+	return o.c.buildModelsFromCfg(ctx, cfg, smartCfg, fastCfg, false)
+}
+
+func (o coordinatorCacheOps) GetCachedModelPair(key modelkit.ModelPairCacheKey) (modelkit.CachedModelPair, bool, uint64) {
+	o.c.modelCacheMu.Lock()
+	defer o.c.modelCacheMu.Unlock()
+
+	epoch := o.c.modelCacheEpoch
+	if o.c.modelCache == nil {
+		return modelkit.CachedModelPair{}, false, epoch
+	}
+	if cache, ok := o.c.modelCache.(*modelkit.BoundedModelPairCache); ok {
+		pair, found := cache.Get(key)
+		return pair, found, epoch
+	}
+	if cache, ok := o.c.modelCache.(interface {
+		Get(string) (modelkit.CachedModelPair, bool)
+	}); ok {
+		pair, found := cache.Get(modelkit.LegacyModelPairCacheKey(key))
+		return pair, found, epoch
+	}
+	return modelkit.CachedModelPair{}, false, epoch
+}
+
+func (o coordinatorCacheOps) SetCachedModelPairIfCurrent(key modelkit.ModelPairCacheKey, pair modelkit.CachedModelPair, epoch uint64) {
+	o.c.modelCacheMu.Lock()
+	defer o.c.modelCacheMu.Unlock()
+
+	if o.c.modelCache == nil || o.c.modelCacheEpoch != epoch {
+		return
+	}
+	if cache, ok := o.c.modelCache.(*modelkit.BoundedModelPairCache); ok {
+		cache.Set(key, pair)
+		return
+	}
+	if cache, ok := o.c.modelCache.(interface {
+		Set(string, modelkit.CachedModelPair)
+	}); ok {
+		cache.Set(modelkit.LegacyModelPairCacheKey(key), pair)
+	}
+}
+
+// getCachedModelPair/setCachedModelPairIfCurrent remain on the coordinator
+// only as one-line forwarders onto the coordinatorCacheOps implementation
+// above: coordinator_model_cache_test.go still drives the historical
+// coordinator receiver names (test files are out of this slice's scope).
+// The buildCachedModelPair coordinator method had no remaining caller
+// outside the adapter and was removed outright.
+func (c *coordinator) getCachedModelPair(key modelkit.ModelPairCacheKey) (modelkit.CachedModelPair, bool, uint64) {
+	return coordinatorCacheOps{c: c}.GetCachedModelPair(key)
+}
+
+func (c *coordinator) setCachedModelPairIfCurrent(key modelkit.ModelPairCacheKey, pair modelkit.CachedModelPair, epoch uint64) {
+	coordinatorCacheOps{c: c}.SetCachedModelPairIfCurrent(key, pair, epoch)
+}
+
+func (h coordinatorModelsHost) Cfg() *config.ConfigStore   { return h.coordinator.cfg }
+func (h coordinatorModelsHost) Sessions() session.Service  { return h.coordinator.sessions }
+func (h coordinatorModelsHost) Prompt() *prompt.Prompt     { return h.coordinator.prompt }
+func (h coordinatorModelsHost) CurrentAgent() SessionAgent { return h.coordinator.currentAgent }
+func (h coordinatorModelsHost) CacheOps() modelkit.CacheOps {
+	return coordinatorCacheOps{c: h.coordinator}
+}
+
+// ModelState surfaces typed references to the coordinator-owned mutable
+// state plus the root test seams, read live so package-var seam assignment
+// in tests keeps driving the moved component.
+func (h coordinatorModelsHost) ModelState() modelkit.ModelState {
+	return modelkit.ModelState{
+		ActiveRoleMu: &h.coordinator.activeModelRoleMu,
+		ActiveRole:   &h.coordinator.activeModelRole,
+		CacheMu:      &h.coordinator.modelCacheMu,
+		Epoch:        &h.coordinator.modelCacheEpoch,
+		Cache:        &h.coordinator.modelCache,
+		// Root sentinel identities: the moved bodies return these exact
+		// values so cross-path errors.Is comparisons keep matching.
+		ErrCoderAgentNotConfigured:         errCoderAgentNotConfigured,
+		ErrSmartModelNotSelected:           errSmartModelNotSelected,
+		ErrFastModelNotSelected:            errFastModelNotSelected,
+		ErrSmartModelProviderNotConfigured: errSmartModelProviderNotConfigured,
+		ErrFastModelProviderNotConfigured:  errFastModelProviderNotConfigured,
+		IsPersistedAgentDepthKey:           delegation.IsPersistedAgentDepthKey,
+		UpdateModelsReadyGateSeam:          updateModelsReadyGateSeam,
+		PinCallToolsReadyGateSeam:          pinCallToolsReadyGateSeam,
+	}
+}
+
+func (h coordinatorModelsHost) BuildCredentialModel(ctx context.Context, cfg *config.Config, creds *CredentialSet, choice ModelChoice) (Model, config.ProviderConfig, error) {
+	return h.coordinator.buildCredentialModel(ctx, cfg, creds, choice)
+}
+
+func (h coordinatorModelsHost) BuildProvider(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool) (fantasy.Provider, error) {
+	return h.coordinator.buildProvider(cfg, providerCfg, model, isSubAgent)
+}
+
+func (h coordinatorModelsHost) BuildTools(ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) ([]fantasy.AgentTool, error) {
+	return h.coordinator.buildTools(ctx, cfg, agent, isSubAgent)
+}
+
+func (h coordinatorModelsHost) RejectScopedCallOnCLIProvider(ctx context.Context, role string, providerCfg config.ProviderConfig) error {
+	return h.coordinator.rejectScopedCallOnCLIProvider(ctx, role, providerCfg)
+}
+
+func (h coordinatorModelsHost) CallCredentials(ctx context.Context) *CredentialSet {
+	return callCredentialsFrom(ctx)
+}
+
+func (h coordinatorModelsHost) MaxAgentDepth(ctx context.Context) (int, error) {
+	return MaxAgentDepthFrom(ctx)
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	mcpoutput "github.com/PHPCraftdream/rush/internal/session/state/mcpoutput"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	modelmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -303,3 +304,240 @@ func TestMCPOutputRetentionFailureIsExplicitAfterExecution(t *testing.T) {
 		require.NotContains(t, err.Error(), "rush-mcp-output://")
 	}
 }
+
+// Tests for NewListMCPResourcesTool (tools.go): the permission request must
+// carry the exact tool name, action, session, call ID, joined server path,
+// description and params; denial must return the canonical denied response
+// without touching the MCP owner; an empty server list renders "No resources
+// found"; populated servers render exact sorted lines; and a server that is
+// not configured surfaces the owner's "not available" error as a text error
+// response. The MCP server is in-process (httptest, no child process, no
+// sleeps). Revert-checks are noted per test.
+
+// listMCPPermissions records every permission request and answers per the
+// test's policy: grant, deny, or fail.
+type listMCPPermissions struct {
+	permission.Service
+	granted bool
+	err     error
+
+	mu   sync.Mutex
+	asks []permission.CreatePermissionRequest
+}
+
+func (p *listMCPPermissions) Request(_ context.Context, request permission.CreatePermissionRequest) (bool, error) {
+	p.mu.Lock()
+	p.asks = append(p.asks, request)
+	p.mu.Unlock()
+	if p.err != nil {
+		return false, p.err
+	}
+	return p.granted, nil
+}
+
+func (p *listMCPPermissions) requests() []permission.CreatePermissionRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]permission.CreatePermissionRequest(nil), p.asks...)
+}
+
+// listMCPServerFixture starts an in-process MCP streamable HTTP server that
+// exposes the given resources, and returns its URL. The server is closed via
+// t.Cleanup, so no listener or child process outlives the test.
+func listMCPServerFixture(t *testing.T, resources ...*modelmcp.Resource) string {
+	t.Helper()
+	server := modelmcp.NewServer(&modelmcp.Implementation{Name: "resources"}, nil)
+	for _, resource := range resources {
+		server.AddResource(resource, nil)
+	}
+	httpServer := httptest.NewServer(modelmcp.NewStreamableHTTPHandler(func(*http.Request) *modelmcp.Server { return server }, nil))
+	t.Cleanup(func() {
+		for session := range server.Sessions() {
+			_ = session.Close()
+		}
+		httpServer.CloseClientConnections()
+		httpServer.Close()
+	})
+	return httpServer.URL
+}
+
+// newListMCPFixture wires cfg + permissions + a live standalone MCP owner
+// against the fixture server named "srv".
+func newListMCPFixture(t *testing.T, permissions *listMCPPermissions, resources ...*modelmcp.Resource) (fantasy.AgentTool, *config.ConfigStore, *mcp.Owner) {
+	t.Helper()
+	url := listMCPServerFixture(t, resources...)
+	// Both global paths point at throwaway directories: the MCP definition
+	// is persisted through the real config loader so the owner admits it.
+	globalConfigDir := t.TempDir()
+	t.Setenv("RUSH_GLOBAL_CONFIG", globalConfigDir)
+	t.Setenv("RUSH_GLOBAL_DATA", t.TempDir())
+	t.Setenv("RUSH_DISABLE_DEFAULT_PROVIDERS", "1")
+	require.NoError(t, os.WriteFile(filepath.Join(globalConfigDir, "rush.json"), []byte(`{
+  "providers": {
+    "test": {
+      "id": "test",
+      "base_url": "https://example.invalid/v1",
+      "api_key": "test-key",
+      "discover_models": false,
+      "models": [{"id": "model", "name": "Test model"}]
+    }
+  }
+}`), 0o600))
+	wd := t.TempDir()
+	cfg, err := config.Init(wd, wd, false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.PersistMCPConfig(config.ScopeGlobal, "srv", config.MCPConfig{Type: config.MCPHttp, URL: url}))
+	owner, err := mcp.AcquireStandalone()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close(context.Background())) })
+	owner.Initialize(t.Context(), nil, cfg, false)
+	require.NoError(t, owner.WaitForInit(t.Context()))
+	state, exists := owner.GetState("srv")
+	require.True(t, exists, "initialized MCP owner must publish its state")
+	require.NoError(t, state.Error)
+	require.Equal(t, mcp.StateConnected, state.State)
+	return NewListMCPResourcesTool(cfg, permissions, owner), cfg, owner
+}
+
+func listMCPCallContext(sessionID string) context.Context {
+	ctx := context.Background()
+	if sessionID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, SessionIDContextKey, sessionID)
+}
+
+func runListMCP(t *testing.T, tool fantasy.AgentTool, ctx context.Context, mcpName string) (fantasy.ToolResponse, error) {
+	t.Helper()
+	input, err := json.Marshal(ListMCPResourcesParams{MCPName: mcpName})
+	require.NoError(t, err)
+	return tool.Run(ctx, fantasy.ToolCall{ID: "call-1", Name: ListMCPResourcesToolName, Input: string(input)})
+}
+
+// TestListMCPResourcesPermissionRequestCarriesExactFields: the permission
+// request must pin tool name, action, session, call ID, the working-dir
+// joined server path, the description and the typed params — and a granted
+// request must fall through to the real resource listing.
+// Revert-check: TestListMCPResourcesPermissionRequestCarriesExactFields asserts
+// ListMCPResources emits a permission request with exact fields and falls
+// through on grant.
+func TestListMCPResourcesPermissionRequestCarriesExactFields(t *testing.T) {
+	permissions := &listMCPPermissions{granted: true}
+	tool, cfg, _ := newListMCPFixture(t, permissions)
+	resp, err := runListMCP(t, tool, listMCPCallContext("sess-mcp"), "srv")
+	require.NoError(t, err)
+	require.False(t, resp.IsError, resp.Content)
+
+	asks := permissions.requests()
+	require.Len(t, asks, 1, "exactly one permission request per call")
+	ask := asks[0]
+	require.Equal(t, "sess-mcp", ask.SessionID)
+	require.Equal(t, filepathext.SmartJoin(cfg.WorkingDir(), "srv"), ask.Path, "the path must be the working dir joined with the server name")
+	require.Equal(t, "call-1", ask.ToolCallID)
+	require.Equal(t, ListMCPResourcesToolName, ask.ToolName)
+	require.Equal(t, "list", ask.Action)
+	require.Equal(t, "List MCP resources from srv", ask.Description)
+	require.Equal(t, ListMCPResourcesPermissionsParams{MCPName: "srv"}, ask.Params)
+}
+
+// TestListMCPResourcesDenialReturnsCanonicalDeniedResponse: a denied
+// permission must yield the canonical "User denied permission" error with
+// StopTurn set — without ever contacting the MCP owner.
+// Revert-check: TestListMCPResourcesDenialReturnsCanonicalDeniedResponse asserts
+// ListMCPResources returns the canonical denial response with StopTurn set
+// without contacting the MCP owner.
+func TestListMCPResourcesDenialReturnsCanonicalDeniedResponse(t *testing.T) {
+	permissions := &listMCPPermissions{granted: false}
+	tool, _, _ := newListMCPFixture(t, permissions, &modelmcp.Resource{URI: "file:///should-never-be-read", Name: "never"})
+	resp, err := runListMCP(t, tool, listMCPCallContext("sess-mcp"), "srv")
+	require.NoError(t, err)
+	require.True(t, resp.IsError)
+	require.Equal(t, "User denied permission", resp.Content)
+	require.True(t, resp.StopTurn, "a denial must stop the turn so the loop does not retry")
+
+	denied := NewPermissionDeniedResponse()
+	require.Equal(t, denied.Content, resp.Content)
+	require.Equal(t, denied.StopTurn, resp.StopTurn, "must be the canonical denial response")
+}
+
+// TestListMCPResourcesPermissionRequestErrorPropagates: a failing permission
+// service aborts the call with the service's error — no tool response, no
+// MCP traffic.
+// Revert-check: TestListMCPResourcesPermissionRequestErrorPropagates asserts
+// ListMCPResources propagates a permission-service failure verbatim.
+func TestListMCPResourcesPermissionRequestErrorPropagates(t *testing.T) {
+	permissions := &listMCPPermissions{err: errPermissionBoom}
+	tool, _, _ := newListMCPFixture(t, permissions)
+	_, err := runListMCP(t, tool, listMCPCallContext("sess-mcp"), "srv")
+	require.ErrorIs(t, err, errPermissionBoom)
+}
+
+// TestListMCPResourcesNoResourcesFound: a configured server without
+// resources renders exactly "No resources found".
+// Revert-check: TestListMCPResourcesNoResourcesFound asserts ListMCPResources
+// renders exactly "No resources found" for a resource-less server.
+func TestListMCPResourcesNoResourcesFound(t *testing.T) {
+	permissions := &listMCPPermissions{granted: true}
+	tool, _, _ := newListMCPFixture(t, permissions)
+	resp, err := runListMCP(t, tool, listMCPCallContext("sess-mcp"), "srv")
+	require.NoError(t, err)
+	require.False(t, resp.IsError, resp.Content)
+	require.Equal(t, "No resources found", resp.Content)
+}
+
+// TestListMCPResourcesRendersExactResourceLines: every resource renders as
+// "- <title> (<uri>): <description> [mime: <type>] [size: <n>]" — title from
+// Title, then Name, then URI — sorted lexicographically.
+// Revert-check: TestListMCPResourcesRendersExactResourceLines asserts
+// ListMCPResources renders the exact sorted per-resource line format.
+func TestListMCPResourcesRendersExactResourceLines(t *testing.T) {
+	permissions := &listMCPPermissions{granted: true}
+	tool, _, _ := newListMCPFixture(t, permissions,
+		&modelmcp.Resource{URI: "file:///zeta", Name: "zeta doc", Title: "Zeta Title", Description: "the zeta", MIMEType: "text/plain", Size: 1234},
+		&modelmcp.Resource{URI: "mem:///alpha"},
+		&modelmcp.Resource{URI: "file:///mid", Name: "mid doc"},
+	)
+	resp, err := runListMCP(t, tool, listMCPCallContext("sess-mcp"), "srv")
+	require.NoError(t, err)
+	require.False(t, resp.IsError, resp.Content)
+	// Bytewise sort (upper case before lower case); a URI-only resource is
+	// titled by its URI and still carries the URI suffix.
+	require.Equal(t, "- Zeta Title (file:///zeta): the zeta [mime: text/plain] [size: 1234]\n- mem:///alpha (mem:///alpha)\n- mid doc (file:///mid)", resp.Content)
+}
+
+// TestListMCPResourcesMissingServerOwnerError: a server name that is not in
+// the configuration surfaces the owner's exact "not available" error as a
+// text error response.
+// Revert-check: TestListMCPResourcesMissingServerOwnerError asserts
+// ListMCPResources surfaces the owner's exact not-available error as a text
+// error response.
+func TestListMCPResourcesMissingServerOwnerError(t *testing.T) {
+	permissions := &listMCPPermissions{granted: true}
+	tool, _, _ := newListMCPFixture(t, permissions)
+	resp, err := runListMCP(t, tool, listMCPCallContext("sess-mcp"), "ghost")
+	require.NoError(t, err, "missing-server errors are tool responses, not Go errors")
+	require.True(t, resp.IsError)
+	require.Equal(t, "mcp 'ghost' not available", resp.Content)
+}
+
+// TestListMCPResourcesEmptyNameAndMissingSession: an empty mcp_name short
+// circuits to a text error before any permission request; a call without a
+// session in context fails with the session-ID error.
+// Revert-check: TestListMCPResourcesEmptyNameAndMissingSession asserts
+// ListMCPResources short-circuits empty mcp_name and fails sessionless calls
+// before any permission request.
+func TestListMCPResourcesEmptyNameAndMissingSession(t *testing.T) {
+	permissions := &listMCPPermissions{granted: true}
+	tool, _, _ := newListMCPFixture(t, permissions)
+	resp, err := runListMCP(t, tool, listMCPCallContext("sess-mcp"), "  ")
+	require.NoError(t, err)
+	require.True(t, resp.IsError)
+	require.Equal(t, "mcp_name parameter is required", resp.Content)
+	require.Empty(t, permissions.requests(), "an empty mcp_name must not reach the permission service")
+
+	_, err = runListMCP(t, tool, listMCPCallContext(""), "srv")
+	require.ErrorContains(t, err, "session ID is required for listing MCP resources")
+	require.Empty(t, permissions.requests(), "a sessionless call must not reach the permission service")
+}
+
+var errPermissionBoom = errors.New("permission service exploded")

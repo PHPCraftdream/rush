@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
@@ -621,7 +622,7 @@ func (a *sessionOwnership) restartOrphanedWithRetry(calls []SessionAgentCall) er
 
 			// Durably enqueue the call BEFORE returning control (P0-2 requirement)
 			// This ensures the call will eventually be executed even if this goroutine exits
-			if enqueueErr := enqueueFinalizationCall(enqueueCtx, a.sessions(), idempotencyKey, call, callDataJSON); enqueueErr != nil {
+			if enqueueErr := finalize.EnqueueFinalizationCall(enqueueCtx, a.sessions(), idempotencyKey, call, callDataJSON); enqueueErr != nil {
 				// Build safe log fields (SEC-1 fix: never log raw prompt)
 				logFields := []any{
 					"session_id", call.SessionID,

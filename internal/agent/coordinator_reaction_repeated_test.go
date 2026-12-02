@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
-	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,7 +28,7 @@ func TestReactionChain_RepeatedAsyncCommandAcceptance(t *testing.T) {
 	require.True(t, first.ChainProgress)
 	require.Empty(t, first.ChainIdleClaims)
 	require.Empty(t, first.ChainBatchRoots)
-	f.coord.arb.chainLink(f.sessID, first, session.BatchDebtSnapshot{})
+	f.coord.arb.ChainLink(f.sessID, first.ChainProgress, first.ChainIdleClaims, first.ChainBatchRoots, first.BatchDebtCallIDs, first.BatchSnapshot)
 	require.Zero(t, f.chainCount())
 	previous := "accept1"
 	for _, id := range []string{"accept2", "accept3", "accept4"} {
@@ -40,7 +39,7 @@ func TestReactionChain_RepeatedAsyncCommandAcceptance(t *testing.T) {
 		// The leg acted on the PREVIOUS launch's completion: the batch
 		// twin of the legacy claim snapshot.
 		att.BatchDebtCallIDs = []string{previous}
-		f.coord.arb.chainLink(f.sessID, att, session.BatchDebtSnapshot{})
+		f.coord.arb.ChainLink(f.sessID, att.ChainProgress, att.ChainIdleClaims, att.ChainBatchRoots, att.BatchDebtCallIDs, att.BatchSnapshot)
 		a3MarkRowsReacted(t, ctx, f.env.conn, f.sessID, previous)
 		previous = current
 	}
@@ -76,7 +75,7 @@ func TestReactionChain_CommandIdentityAndProgressReset(t *testing.T) {
 	}
 	step("after-real", "bash", command)
 	require.True(t, ts.att.ChainProgress, "real action clears launch identity")
-	f.coord.arb.resetChain(f.sessID)
+	f.coord.arb.ResetChain(f.sessID)
 	step("after-human-reset", "bash", command)
 	require.True(t, ts.att.ChainProgress, "explicit reset clears launch identity")
 }

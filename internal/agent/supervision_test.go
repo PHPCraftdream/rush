@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -146,15 +147,11 @@ func TestSupervision_NoteWorkStartedSkipsDelegatedChildArmsRoot(t *testing.T) {
 	coord.subAgentDrivers.Register("delegated-child", toolwrap.Driver{Agent: &mockSessionAgent{}})
 
 	coord.noteWorkStarted(context.Background(), "delegated-child")
-	coord.supervision.mu.Lock()
-	_, childArmed := coord.supervision.byRoot["delegated-child"]
-	coord.supervision.mu.Unlock()
+	_, childArmed := coord.supervision.StateForTest("delegated-child")
 	require.False(t, childArmed, "a delegated child must never be armed for supervision directly")
 
 	coord.noteWorkStarted(context.Background(), "plain-root")
-	coord.supervision.mu.Lock()
-	_, rootArmed := coord.supervision.byRoot["plain-root"]
-	coord.supervision.mu.Unlock()
+	_, rootArmed := coord.supervision.StateForTest("plain-root")
 	require.True(t, rootArmed, "a session with no registered driver (the root) must be armed")
 }
 
@@ -173,19 +170,16 @@ func TestSupervision_NoTickWithoutOpenWork(t *testing.T) {
 	}}
 	coord.subAgentDrivers.Register("idle-root", toolwrap.Driver{Agent: spy})
 
-	coord.supervision.byRoot["idle-root"] = &supervisionState{
-		rootSessionID: "idle-root",
-		cfg:           DefaultSupervisionConfig(),
-		interval:      DefaultSupervisionConfig().Interval,
-		generation:    1,
-	}
+	coord.supervision.SeedStateForTest("idle-root", func(sv *supervision.StateView) {
+		sv.Config = supervision.DefaultConfig()
+		sv.Interval = supervision.DefaultConfig().Interval
+		sv.Generation = 1
+	})
 
 	coord.handleSupervisionDeadline("idle-root", 1)
 	time.Sleep(50 * time.Millisecond) // let any (wrongly) spawned goroutine run
 
-	coord.supervision.mu.Lock()
-	_, stillArmed := coord.supervision.byRoot["idle-root"]
-	coord.supervision.mu.Unlock()
+	_, stillArmed := coord.supervision.StateForTest("idle-root")
 	require.False(t, stillArmed, "supervision state for a session with no open work must be dropped")
 }
 
@@ -206,21 +200,18 @@ func TestSupervision_NoTickWhileTurnRunning(t *testing.T) {
 	busy.setBusy(true)
 	coord.subAgentDrivers.Register("busy-root", toolwrap.Driver{Agent: busy})
 
-	coord.supervision.byRoot["busy-root"] = &supervisionState{
-		rootSessionID: "busy-root",
-		cfg:           DefaultSupervisionConfig(),
-		interval:      DefaultSupervisionConfig().Interval,
-		generation:    1,
-	}
+	coord.supervision.SeedStateForTest("busy-root", func(sv *supervision.StateView) {
+		sv.Config = supervision.DefaultConfig()
+		sv.Interval = supervision.DefaultConfig().Interval
+		sv.Generation = 1
+	})
 
 	coord.handleSupervisionDeadline("busy-root", 1)
 	time.Sleep(50 * time.Millisecond)
 
-	coord.supervision.mu.Lock()
-	st := coord.supervision.byRoot["busy-root"]
-	coord.supervision.mu.Unlock()
-	require.NotNil(t, st, "a busy skip must not drop the supervision state")
-	require.Zero(t, st.tickCount, "a busy skip must not count as a no-progress tick")
+	st, stillArmed := coord.supervision.StateForTest("busy-root")
+	require.True(t, stillArmed, "a busy skip must not drop the supervision state")
+	require.Zero(t, st.TickCount, "a busy skip must not count as a no-progress tick")
 }
 
 // TestSupervision_DeadlineWithoutAgentIsANoOpNotAPanic: handleSupervisionDeadline
@@ -244,20 +235,14 @@ func TestSupervision_DeadlineWithoutAgentIsANoOpNotAPanic(t *testing.T) {
 	// so the seed must be dual-mode (see seedSupervisionOpenWork).
 	seedSupervisionOpenWork(t, coord, "agentless-root", "sup-no-agent")
 	coord.noteWorkStarted(context.Background(), "agentless-root")
-	coord.supervision.mu.Lock()
-	st, armed := coord.supervision.byRoot["agentless-root"]
-	var gen uint64
-	if st != nil {
-		gen = st.generation
-	}
-	coord.supervision.mu.Unlock()
+	_, armed := coord.supervision.StateForTest("agentless-root")
 	require.True(t, armed, "precondition: the root was armed for supervision")
+	seededState, _ := coord.supervision.StateForTest("agentless-root")
+	gen := seededState.Generation
 
 	coord.handleSupervisionDeadline("agentless-root", gen)
 
-	coord.supervision.mu.Lock()
-	_, stillArmed := coord.supervision.byRoot["agentless-root"]
-	coord.supervision.mu.Unlock()
+	_, stillArmed := coord.supervision.StateForTest("agentless-root")
 	require.True(t, stillArmed, "a fire with no agent to ask must not mutate the state")
 	notices, err := supervisionTestNotices(t, coord).ListSessionNotices(t.Context(), "agentless-root")
 	require.NoError(t, err)
@@ -291,12 +276,11 @@ func TestSupervision_TicksAfterSilenceWithOpenWork(t *testing.T) {
 
 	startOpenJob(t, coord, "tick-root", "call-abc")
 
-	coord.supervision.byRoot["tick-root"] = &supervisionState{
-		rootSessionID: "tick-root",
-		cfg:           SupervisionConfig{Enabled: true, Interval: 30 * time.Millisecond, MaxInterval: 200 * time.Millisecond, MaxNoProgress: 6},
-		interval:      30 * time.Millisecond,
-		generation:    1,
-	}
+	coord.supervision.SeedStateForTest("tick-root", func(sv *supervision.StateView) {
+		sv.Config = supervision.Config{Enabled: true, Interval: 30 * time.Millisecond, MaxInterval: 200 * time.Millisecond, MaxNoProgress: 6}
+		sv.Interval = 30 * time.Millisecond
+		sv.Generation = 1
+	})
 	coord.timeouts.ArmFunc(time.Now().Add(30*time.Millisecond), func() { coord.handleSupervisionDeadline("tick-root", 1) })
 
 	select {
@@ -360,14 +344,18 @@ func TestSupervision_RecordProgressPushesDeadlineForward(t *testing.T) {
 	// TestSupervision_BackoffGrowsThenPausesThenResetsOnProgress), which
 	// would otherwise produce more real calls during the long wait below and
 	// make this assertion meaningless.
-	cfg := SupervisionConfig{Enabled: true, Interval: 50 * time.Millisecond, MaxInterval: 1500 * time.Millisecond, MaxNoProgress: 1}
+	cfg := supervision.Config{Enabled: true, Interval: 50 * time.Millisecond, MaxInterval: 1500 * time.Millisecond, MaxNoProgress: 1}
 	// Simulate a deadline already grown far out by prior no-progress ticks.
 	// nextGen is seeded to match the manually-assigned generation so
 	// recordProgress's bump produces a GENUINELY new value (2, not a
 	// coincidental collision back to 1) -- otherwise the staleness check
 	// below would pass for the wrong reason.
-	coord.supervision.nextGen = 1
-	coord.supervision.byRoot["reset-root"] = &supervisionState{rootSessionID: "reset-root", cfg: cfg, interval: 1500 * time.Millisecond, generation: 1}
+	coord.supervision.SetNextGenerationForTest(1)
+	coord.supervision.SeedStateForTest("reset-root", func(sv *supervision.StateView) {
+		sv.Config = cfg
+		sv.Interval = 1500 * time.Millisecond
+		sv.Generation = 1
+	})
 	coord.timeouts.ArmFunc(start.Add(1500*time.Millisecond), func() { coord.handleSupervisionDeadline("reset-root", 1) })
 
 	time.Sleep(20 * time.Millisecond)
@@ -416,22 +404,23 @@ func TestSupervision_PushDeadlineOnTurnEndKeepsBackoffButReschedules(t *testing.
 	coord.subAgentDrivers.Register("turnend-root", toolwrap.Driver{Agent: agent})
 	seedSupervisionOpenWork(t, coord, "turnend-root", "call-1")
 
-	cfg := SupervisionConfig{Enabled: true, Interval: 10 * time.Millisecond, MaxInterval: 500 * time.Millisecond, MaxNoProgress: 6}
+	cfg := supervision.Config{Enabled: true, Interval: 10 * time.Millisecond, MaxInterval: 500 * time.Millisecond, MaxNoProgress: 6}
 	// Simulate a session already two ticks into backoff (grown to 40ms),
 	// currently scheduled far in the future.
-	coord.supervision.byRoot["turnend-root"] = &supervisionState{
-		rootSessionID: "turnend-root", cfg: cfg, interval: 40 * time.Millisecond, tickCount: 2, generation: 1,
-	}
+	coord.supervision.SeedStateForTest("turnend-root", func(sv *supervision.StateView) {
+		sv.Config = cfg
+		sv.Interval = 40 * time.Millisecond
+		sv.TickCount = 2
+		sv.Generation = 1
+	})
 	coord.timeouts.ArmFunc(time.Now().Add(2*time.Second), func() { coord.handleSupervisionDeadline("turnend-root", 1) })
 
 	time.Sleep(20 * time.Millisecond)
 	coord.pushDeadlineOnTurnEnd("turnend-root") // simulates onSessionIdleHook firing after an unrelated turn ends
 
-	coord.supervision.mu.Lock()
-	st := coord.supervision.byRoot["turnend-root"]
-	require.Equal(t, 2, st.tickCount, "pushDeadlineOnTurnEnd must not touch tickCount")
-	require.Equal(t, 40*time.Millisecond, st.interval, "pushDeadlineOnTurnEnd must not touch interval size")
-	coord.supervision.mu.Unlock()
+	st, _ := coord.supervision.StateForTest("turnend-root")
+	require.Equal(t, 2, st.TickCount, "pushDeadlineOnTurnEnd must not touch tickCount")
+	require.Equal(t, 40*time.Millisecond, st.Interval, "pushDeadlineOnTurnEnd must not touch interval size")
 
 	select {
 	case <-done:
@@ -451,15 +440,17 @@ func TestSupervision_PushDeadlineOnTurnEndKeepsBackoffButReschedules(t *testing.
 // changed for a paused session). Restored the clause; re-ran, passed.
 func TestSupervision_PushDeadlineOnTurnEndSkipsPausedSession(t *testing.T) {
 	coord := newSupervisionTestCoordinator(t)
-	coord.supervision.byRoot["paused-root"] = &supervisionState{rootSessionID: "paused-root", cfg: DefaultSupervisionConfig(), paused: true, generation: 5}
+	coord.supervision.SeedStateForTest("paused-root", func(sv *supervision.StateView) {
+		sv.Config = supervision.DefaultConfig()
+		sv.Paused = true
+		sv.Generation = 5
+	})
 
 	coord.pushDeadlineOnTurnEnd("paused-root")
 
-	coord.supervision.mu.Lock()
-	st := coord.supervision.byRoot["paused-root"]
-	coord.supervision.mu.Unlock()
-	require.EqualValues(t, 5, st.generation, "a paused session's generation must not change on a mere turn-end push")
-	require.True(t, st.paused)
+	st, _ := coord.supervision.StateForTest("paused-root")
+	require.EqualValues(t, 5, st.Generation, "a paused session's generation must not change on a mere turn-end push")
+	require.True(t, st.Paused)
 }
 
 // TestSupervision_AfterTurnPushesDeadline: the turn epilogue (runOwned's
@@ -471,25 +462,27 @@ func TestSupervision_PushDeadlineOnTurnEndSkipsPausedSession(t *testing.T) {
 // the first assertion red; pushing for every Drain leg turns the second red.
 func TestSupervision_AfterTurnPushesDeadline(t *testing.T) {
 	coord := newSupervisionTestCoordinator(t)
-	coord.supervision.nextGen = 1
+	coord.supervision.SetNextGenerationForTest(1)
 	for _, id := range []string{"hook-root", "quiet-root"} {
-		coord.supervision.byRoot[id] = &supervisionState{
-			rootSessionID: id, cfg: DefaultSupervisionConfig(), interval: 5 * time.Millisecond, generation: 1,
-		}
+		coord.supervision.SeedStateForTest(id, func(sv *supervision.StateView) {
+			sv.Config = supervision.DefaultConfig()
+			sv.Interval = 5 * time.Millisecond
+			sv.Generation = 1
+		})
 	}
 	sa := &sessionAgent{coord: coord}
 
 	sa.afterTurn(SessionAgentCall{SessionID: "hook-root"}, nil, nil, false)
-	coord.supervision.mu.Lock()
-	pushed := coord.supervision.byRoot["hook-root"].generation
-	coord.supervision.mu.Unlock()
+	pushedState, ok := coord.supervision.StateForTest("hook-root")
+	require.True(t, ok, "the hook root's supervision state must still exist after the turn")
+	pushed := pushedState.Generation
 	require.NotEqual(t, uint64(1), pushed, "a turn that reached the provider must push the supervision deadline")
 
 	noTurn := &drainAttempt{SessionID: "quiet-root", Outcome: drainNoTurn}
 	sa.afterTurn(drainctl.NewDrainCall(SessionAgentCall{SessionID: "quiet-root"}), noTurn, nil, false)
-	coord.supervision.mu.Lock()
-	quiet := coord.supervision.byRoot["quiet-root"].generation
-	coord.supervision.mu.Unlock()
+	quietState, ok := coord.supervision.StateForTest("quiet-root")
+	require.True(t, ok, "the quiet root's supervision state must still exist (no reset, only no push)")
+	quiet := quietState.Generation
 	require.EqualValues(t, 1, quiet, "a no-turn Drain must not reset the silence timer")
 }
 
@@ -530,8 +523,12 @@ func TestSupervision_BackoffGrowsThenPausesThenResetsOnProgress(t *testing.T) {
 	// Second-scale intervals: the deadlines are driven by hand
 	// (handleSupervisionDeadline), so the real timer each tick re-arms must
 	// never fire on its own inside the test, even on a slow -race runner.
-	cfg := SupervisionConfig{Enabled: true, Interval: 10 * time.Second, MaxInterval: 40 * time.Second, MaxNoProgress: 3}
-	coord.supervision.byRoot["backoff-root"] = &supervisionState{rootSessionID: "backoff-root", cfg: cfg, interval: cfg.Interval, generation: 1}
+	cfg := supervision.Config{Enabled: true, Interval: 10 * time.Second, MaxInterval: 40 * time.Second, MaxNoProgress: 3}
+	coord.supervision.SeedStateForTest("backoff-root", func(sv *supervision.StateView) {
+		sv.Config = cfg
+		sv.Interval = cfg.Interval
+		sv.Generation = 1
+	})
 
 	fireAndWait := func(gen uint64, wantCalls int) {
 		t.Helper()
@@ -540,30 +537,24 @@ func TestSupervision_BackoffGrowsThenPausesThenResetsOnProgress(t *testing.T) {
 	}
 
 	fireAndWait(1, 1) // tick 1: 10s -> 20s
-	coord.supervision.mu.Lock()
-	st := coord.supervision.byRoot["backoff-root"]
-	require.Equal(t, 1, st.tickCount)
-	require.Equal(t, 20*time.Second, st.interval)
-	require.False(t, st.paused)
-	gen2 := st.generation
-	coord.supervision.mu.Unlock()
+	st, _ := coord.supervision.StateForTest("backoff-root")
+	require.Equal(t, 1, st.TickCount)
+	require.Equal(t, 20*time.Second, st.Interval)
+	require.False(t, st.Paused)
+	gen2 := st.Generation
 	require.Contains(t, sessionNoticeTextAt(t, coord, "backoff-root", 0), "tick 1")
 
 	fireAndWait(gen2, 2) // tick 2: 20s -> 40s (== cap)
-	coord.supervision.mu.Lock()
-	st = coord.supervision.byRoot["backoff-root"]
-	require.Equal(t, 2, st.tickCount)
-	require.Equal(t, 40*time.Second, st.interval, "must cap at MaxInterval, not keep doubling")
-	gen3 := st.generation
-	coord.supervision.mu.Unlock()
+	st, _ = coord.supervision.StateForTest("backoff-root")
+	require.Equal(t, 2, st.TickCount)
+	require.Equal(t, 40*time.Second, st.Interval, "must cap at MaxInterval, not keep doubling")
+	gen3 := st.Generation
 
 	fireAndWait(gen3, 3) // tick 3 == MaxNoProgress: last tick, then pause
-	coord.supervision.mu.Lock()
-	st = coord.supervision.byRoot["backoff-root"]
-	require.Equal(t, 3, st.tickCount)
-	require.True(t, st.paused)
-	staleGenAfterPause := st.generation
-	coord.supervision.mu.Unlock()
+	st, _ = coord.supervision.StateForTest("backoff-root")
+	require.Equal(t, 3, st.TickCount)
+	require.True(t, st.Paused)
+	staleGenAfterPause := st.Generation
 	require.Contains(t, sessionNoticeTextAt(t, coord, "backoff-root", 2), "paused after 3 consecutive check-ins")
 
 	// A stale fire against the paused generation must not produce a 4th call.
@@ -573,13 +564,11 @@ func TestSupervision_BackoffGrowsThenPausesThenResetsOnProgress(t *testing.T) {
 
 	// recordProgress resumes it: base interval, tickCount cleared, unpaused.
 	coord.recordProgress("backoff-root")
-	coord.supervision.mu.Lock()
-	st = coord.supervision.byRoot["backoff-root"]
-	require.False(t, st.paused)
-	require.Zero(t, st.tickCount)
-	require.Equal(t, cfg.Interval, st.interval)
-	resumedGen := st.generation
-	coord.supervision.mu.Unlock()
+	st, _ = coord.supervision.StateForTest("backoff-root")
+	require.False(t, st.Paused)
+	require.Zero(t, st.TickCount)
+	require.Equal(t, cfg.Interval, st.Interval)
+	resumedGen := st.Generation
 	require.NotEqual(t, staleGenAfterPause, resumedGen)
 
 	fireAndWait(resumedGen, 4)

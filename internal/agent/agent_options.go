@@ -1,10 +1,18 @@
 package agent
 
 import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -41,7 +49,8 @@ type SessionAgentOptions struct {
 	// StreamIdleTimeout overrides streamIdleTimeoutDefault when > 0.
 	// Plumbed from Options.StreamIdleTimeoutSeconds in the coordinator.
 	StreamIdleTimeout time.Duration
-	// TitleJoinGrace overrides the package-level titleJoinGrace const
+	// TitleJoinGrace overrides titlegen.JoinGrace (formerly the agent root
+	// package's titleJoinGrace const)
 	// (10s) when > 0. Test-only seam (task #454) — production callers leave
 	// this unset.
 	TitleJoinGrace time.Duration
@@ -106,9 +115,9 @@ type SessionAgentOptions struct {
 	// Continuation owners through it. Nil on bare fixtures — those never
 	// enqueue provider-carrying calls.
 	diskCaps *DiskProviderRegistry
-	// TitleGenerationMaxDuration overrides titleGenerationMaxDurationDefault
+	// TitleGenerationMaxDuration overrides titlegen.MaxDurationDefault
 	// when > 0 — the bound on the background title-generation goroutine. See
-	// titleGenerationMaxDurationDefault's doc for the full rationale. 0 = use
+	// titlegen.MaxDurationDefault's doc for the full rationale. 0 = use
 	// the built-in default; primarily exposed for tests that want a short
 	// bound instead of waiting out the real one.
 	TitleGenerationMaxDuration time.Duration
@@ -224,10 +233,10 @@ func (a *sessionAgent) effectiveSessionPreambleMaxDuration() time.Duration {
 
 // effectiveTitleGenerationMaxDuration resolves the bound on the background
 // title-generation goroutine for THIS agent. See
-// titleGenerationMaxDurationDefault's doc for why this exists. 0 falls back
+// titlegen.MaxDurationDefault's doc for why this exists. 0 falls back
 // to the default.
 func (a *sessionAgent) effectiveTitleGenerationMaxDuration() time.Duration {
-	titleGenerationMaxDuration := titleGenerationMaxDurationDefault
+	titleGenerationMaxDuration := titlegen.MaxDurationDefault
 	if a.titleGenerationMaxDuration > 0 {
 		titleGenerationMaxDuration = a.titleGenerationMaxDuration
 	}
@@ -271,4 +280,204 @@ func (a *sessionAgent) effectiveIdleTimeoutForCall(call *CallOptions) time.Durat
 		return a.streamIdleTimeout
 	}
 	return streamIdleTimeoutDefault
+}
+
+// NewFinalizationBindScopeHook builds the driver-start BindScope hook (lane
+// L4). The returned hook binds the finalization scope of one logical call
+// from an already trusted capability: it resolves the call identity through
+// finalizationLogicalIdentity, refuses any conflict with that capability
+// (fail-closed), and installs the trusted authorities in the driver registry
+// through bindFinalizationDriverCall. A call without bound authorities is
+// inert and reports no error, matching the legacy flag-off behavior.
+//
+// The hook must be invoked in the frozen S1 order: after
+// restoreFinalizationCallContext validated the carried capability, and
+// before the first provider step. It never duplicates or replaces that
+// restore, and it changes identity transport only: frozen policy,
+// credentials, tools, budgets and model settings stay untouched.
+func NewFinalizationBindScopeHook(agent *sessionAgent) func(context.Context, SessionAgentCall) error {
+	return func(ctx context.Context, call SessionAgentCall) error {
+		if call.FinalizationAuthorities.Requirement() == nil {
+			return nil
+		}
+		if agent == nil {
+			return coresession.ErrAgentFinalizationDriverUnavailable
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		trusted, err := finalize.FinalizationLogicalIdentity(call.FinalizationAuthorities, call.SessionID, call.LogicalCallID)
+		if err != nil {
+			return err
+		}
+		if trusted != call.LogicalCallID {
+			return coresession.ErrAgentFinalizationChanged
+		}
+		return agent.bindFinalizationDriverCall(call)
+	}
+}
+
+// restoreFinalizationCallContext preserves trusted capabilities across mailbox
+// handoffs without deriving authority from a session ID or driver generation.
+func (a *sessionAgent) restoreFinalizationCallContext(ctx context.Context, call *SessionAgentCall) (context.Context, error) {
+	if call == nil {
+		return nil, gate.ErrFinalizationFactsUnavailable
+	}
+	guardCtx, cancel := context.WithTimeout(ctx, a.effectiveSessionPreambleMaxDuration())
+	defer cancel()
+	validated, err := call.FinalizationAuthorities.RestoreCall(guardCtx, call.SessionID, call.LogicalCallID)
+	if err != nil {
+		return nil, err
+	}
+	call.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(validated)
+	// Preserve the caller's lifetime, not the bounded validation context.
+	return call.FinalizationAuthorities.Restore(ctx)
+}
+
+// bindFinalizationIdentity changes only identity transport, not frozen policy,
+// credentials, tools, budgets, model settings or construction owners.
+func (a *sessionAgent) bindFinalizationDriverCall(call SessionAgentCall) error {
+	requirement := call.FinalizationAuthorities.Requirement()
+	if requirement == nil {
+		return nil
+	}
+	for _, identity := range requirement.Authorities {
+		if identity.SessionID != call.SessionID {
+			continue
+		}
+		if call.DriverGeneration == 0 {
+			if identity.NodeID != "" || call.FinalizationAuthorities.RequiresManagedDriver() || a.isSubAgent {
+				return coresession.ErrAgentFinalizationDriverUnavailable
+			}
+			return nil
+		}
+		if a.coord == nil {
+			return coresession.ErrAgentFinalizationDriverUnavailable
+		}
+		drivers := a.coord.SubAgentDrivers()
+		if drivers == nil {
+			return coresession.ErrAgentFinalizationDriverUnavailable
+		}
+		return drivers.BindFinalizationIdentity(a, call)
+	}
+	return nil
+}
+
+// rootFinalizationGeneration is the durable generation of a root run's
+// finalization record: one root incarnation, generation 1.
+const rootFinalizationGeneration = 1
+
+// startExecution is the Run entry (agent_run.go): the root bind, then the
+// wiring's driver start. A nil wiring (flag off) is the no-op pass-through:
+// the context, the call and a no-op cleanup come back unchanged.
+func (a *sessionAgent) startExecution(ctx context.Context, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
+	return a.finalizationWiring().bindRootFinalization(ctx, a, call)
+}
+
+// bindRootFinalization binds the owner's finalization record for a FRESH root
+// call: retire stale active incarnations of the session, bind identity
+// generation 1, carry the authority in the context and on the call, register
+// it in the process registry so runner-side batch commits can admit, then
+// run the existing driver start. A call that already carries a requirement
+// for its own session (descendants, queue-managed calls), a sub-agent call,
+// a driver-bound call, or a session without the finalization service skips
+// the bind and passes straight through. Rebinding an identity whose record
+// already left the active phases (an accepted rerun) applies no
+// finalization and reports no error: the call runs the legacy path. Every
+// other bind failure fails closed and refuses the run.
+func (w *finalizationWiring) bindRootFinalization(ctx context.Context, a *sessionAgent, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
+	if w == nil {
+		return ctx, call, func() {}, nil
+	}
+	if !rootBindEligible(a, call) {
+		return passThroughExecution(ctx, w, call)
+	}
+	svc, ok := a.sessions.(coresession.AgentFinalizationService)
+	if !ok {
+		return passThroughExecution(ctx, w, call)
+	}
+	if w.authorities == nil {
+		return nil, call, nil, errors.New("finalization wiring: authority registry unavailable")
+	}
+	if w.store == nil {
+		return nil, call, nil, errors.New("finalization wiring: store unavailable")
+	}
+	if _, err := w.store.RetireStaleActive(ctx, call.SessionID, call.LogicalCallID); err != nil {
+		return nil, call, nil, err
+	}
+	authority, err := svc.BindAgentFinalization(ctx, coresession.AgentFinalizationIdentity{
+		SessionID: call.SessionID, LogicalCallID: call.LogicalCallID, Generation: rootFinalizationGeneration,
+	})
+	if err != nil {
+		if errors.Is(err, coresession.ErrAgentFinalizationChanged) {
+			// The logical call's record already left the active phases (an
+			// accepted rerun): finalization is not applicable, the call
+			// goes legacy without an execution.
+			return ctx, call, func() {}, nil
+		}
+		return nil, call, nil, err
+	}
+	boundCtx, err := coresession.WithAgentFinalizationContext(ctx, authority)
+	if err != nil {
+		return nil, call, nil, err
+	}
+	call.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(boundCtx)
+	unregisterAuthority := w.authorities.Register(call.SessionID, authority)
+	execCtx, unregisterExecution, err := w.startExecution(boundCtx, call)
+	if err != nil {
+		unregisterAuthority()
+		return nil, call, nil, err
+	}
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			unregisterAuthority()
+			if execCtx != nil && execCtx.Err() != nil {
+				// The run unwound through cancellation while its record is
+				// still active: the incarnation is over, mark it cancelled
+				// so the terminal vocabulary and the ticket fencing agree.
+				retireCtx, retireCancel := context.WithTimeout(context.WithoutCancel(execCtx), 5*time.Second)
+				defer retireCancel()
+				if _, retireErr := w.store.RetireCancelledLogical(retireCtx, call.SessionID, call.LogicalCallID); retireErr != nil {
+					slog.Warn("Failed to retire the cancelled finalization record",
+						"session_id", call.SessionID, "err", retireErr)
+				}
+			}
+			unregisterExecution()
+		})
+	}
+	return execCtx, call, cleanup, nil
+}
+
+// rootBindEligible reports whether the call is a fresh root incarnation that
+// may bind its own finalization record.
+func rootBindEligible(a *sessionAgent, call SessionAgentCall) bool {
+	if a == nil || a.isSubAgent || call.DriverGeneration != 0 {
+		return false
+	}
+	if call.SessionID == "" || call.LogicalCallID == "" {
+		return false
+	}
+	if requirement := call.FinalizationAuthorities.Requirement(); requirement != nil {
+		for _, identity := range requirement.Authorities {
+			if identity.SessionID == call.SessionID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// newTurnCheckpointWriter builds the turn's checkpoint writer, adapting the
+// sessionAgent-owned collaborators (interval config, runWg accounting,
+// message persistence) into the turnstep component's host fields (task
+// #114; state and ticker goroutine live in turnstep.TurnCheckpointWriter).
+func newTurnCheckpointWriter(a *sessionAgent, sessionID string, genCtx context.Context, sessionLock *sync.Mutex, assistant **message.Message, stall *drainctl.StallClock) *turnCheckpointWriter {
+	return &turnCheckpointWriter{
+		SessionID: sessionID, GenCtx: genCtx, SessionLock: sessionLock,
+		Assistant: assistant, Stall: stall, Interval: a.checkpointInterval,
+		RunWgAdd:      func() { a.runWg.Add(1) },
+		RunWgDone:     a.runWg.Done,
+		UpdateMessage: a.messages.Update,
+	}
 }

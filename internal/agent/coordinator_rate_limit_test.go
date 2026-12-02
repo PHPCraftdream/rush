@@ -17,6 +17,7 @@ import (
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -29,10 +30,12 @@ import (
 // from a t.Parallel() test.
 func shrinkRateLimitVars(t *testing.T, base, maxWait, budget, tick, backoff time.Duration) {
 	t.Helper()
-	ob, om, obu, ot, osb := rateLimitBaseWait, rateLimitMaxWait, rateLimitBudget, rateLimitWaitTick, modelkit.StreamStallRetryBaseBackoff
-	rateLimitBaseWait, rateLimitMaxWait, rateLimitBudget, rateLimitWaitTick, modelkit.StreamStallRetryBaseBackoff = base, maxWait, budget, tick, backoff
+	obu, ot, osb := rateLimitBudget, rateLimitWaitTick, modelkit.StreamStallRetryBaseBackoff
+	restoreSchedule := retrycls.SetRateLimitScheduleForTest(base, maxWait)
+	rateLimitBudget, rateLimitWaitTick, modelkit.StreamStallRetryBaseBackoff = budget, tick, backoff
 	t.Cleanup(func() {
-		rateLimitBaseWait, rateLimitMaxWait, rateLimitBudget, rateLimitWaitTick, modelkit.StreamStallRetryBaseBackoff = ob, om, obu, ot, osb
+		restoreSchedule()
+		rateLimitBudget, rateLimitWaitTick, modelkit.StreamStallRetryBaseBackoff = obu, ot, osb
 	})
 }
 
@@ -141,44 +144,43 @@ func TestClassifyProviderError_RateLimitClass(t *testing.T) {
 
 // TestRetryAfter_Table: retryAfter's header parsing — retry-after-ms wins
 // over retry-after, seconds and HTTP-date both parse, everything positive is
-// capped at rateLimitMaxWait, missing/unparseable/past-date yields false.
+// capped at the per-wait cap, missing/unparseable/past-date yields false.
 //
 // Revert-check: removing the retry-after-ms pass (or the cap) flips an
 // assertion red.
 func TestRetryAfter_Table(t *testing.T) {
-	origMax := rateLimitMaxWait
-	rateLimitMaxWait = time.Minute
-	t.Cleanup(func() { rateLimitMaxWait = origMax })
+	restoreMax := retrycls.SetRateLimitScheduleForTest(retrycls.RateLimitBaseWait(), time.Minute)
+	t.Cleanup(restoreMax)
 
 	pe := func(headers map[string]string) *fantasy.ProviderError {
 		return &fantasy.ProviderError{StatusCode: 429, ResponseHeaders: headers}
 	}
 
-	d, ok := retryAfter(pe(map[string]string{"retry-after": "30"}))
+	d, ok := retrycls.RetryAfter(pe(map[string]string{"retry-after": "30"}))
 	require.True(t, ok)
 	require.Equal(t, 30*time.Second, d)
 
 	// Revert-check: an exact-key lookup misses net/http's canonical header names.
-	d, ok = retryAfter(pe(map[string]string{"Retry-After": "30"}))
+	d, ok = retrycls.RetryAfter(pe(map[string]string{"Retry-After": "30"}))
 	require.True(t, ok)
 	require.Equal(t, 30*time.Second, d)
-	d, ok = retryAfter(pe(map[string]string{"Retry-After-Ms": "1500", "Retry-After": "30"}))
+	d, ok = retrycls.RetryAfter(pe(map[string]string{"Retry-After-Ms": "1500", "Retry-After": "30"}))
 	require.True(t, ok)
 	require.Equal(t, 1500*time.Millisecond, d)
 
-	d, ok = retryAfter(pe(map[string]string{"retry-after-ms": "1500"}))
+	d, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after-ms": "1500"}))
 	require.True(t, ok)
 	require.Equal(t, 1500*time.Millisecond, d)
 
-	d, ok = retryAfter(pe(map[string]string{"retry-after-ms": "1500", "retry-after": "30"}))
+	d, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after-ms": "1500", "retry-after": "30"}))
 	require.True(t, ok)
 	require.Equal(t, 1500*time.Millisecond, d, "ms key must win when both are present")
 
 	future := time.Now().Add(2 * time.Hour).UTC().Format(http.TimeFormat)
-	d, ok = retryAfter(pe(map[string]string{"retry-after": future}))
+	d, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after": future}))
 	require.True(t, ok)
 	require.Positive(t, d)
-	require.LessOrEqual(t, d, rateLimitMaxWait, "HTTP-date waits are capped too")
+	require.LessOrEqual(t, d, retrycls.RateLimitMaxWait(), "HTTP-date waits are capped too")
 
 	for _, tc := range []struct {
 		header string
@@ -191,61 +193,60 @@ func TestRetryAfter_Table(t *testing.T) {
 		{"9223372036854775808", time.Minute},
 		{"+9223372036854775808", time.Minute},
 	} {
-		d, ok = retryAfter(pe(map[string]string{"retry-after-ms": tc.header}))
+		d, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after-ms": tc.header}))
 		require.True(t, ok, tc.header)
 		require.Equal(t, tc.want, d, tc.header)
 	}
 	for _, bad := range []string{"1.5", "1e3", "-1", "NaN", "+Inf", "-Inf"} {
-		d, ok = retryAfter(pe(map[string]string{"retry-after-ms": bad, "retry-after": "2"}))
+		d, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after-ms": bad, "retry-after": "2"}))
 		require.True(t, ok, bad)
 		require.Equal(t, 2*time.Second, d, bad)
 	}
 	for _, header := range []string{"NaN", "+Inf", "-Inf", "-1", "0", "1e309"} {
-		_, ok = retryAfter(pe(map[string]string{"retry-after": header}))
+		_, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after": header}))
 		require.False(t, ok, header)
 	}
 	for _, header := range []string{"1e300", "9223372036854775807", "99999"} {
-		d, ok = retryAfter(pe(map[string]string{"retry-after": header}))
+		d, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after": header}))
 		require.True(t, ok, header)
 		require.Equal(t, time.Minute, d, header)
 	}
-	_, ok = retryAfter(pe(map[string]string{"retry-after-ms": "-1", "retry-after": "2"}))
+	_, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after-ms": "-1", "retry-after": "2"}))
 	require.True(t, ok)
-	_, ok = retryAfter(pe(map[string]string{"retry-after-ms": "1.5"}))
+	_, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after-ms": "1.5"}))
 	require.False(t, ok)
 
-	minuteMax := rateLimitMaxWait
-	t.Cleanup(func() { rateLimitMaxWait = minuteMax })
-	rateLimitMaxWait = 1500 * time.Microsecond
+	restoreTiny := retrycls.SetRateLimitScheduleForTest(retrycls.RateLimitBaseWait(), 1500*time.Microsecond)
+	t.Cleanup(restoreTiny)
 	for _, tc := range []struct {
 		header string
 		want   time.Duration
 	}{{"1", time.Millisecond}, {"2", 1500 * time.Microsecond}} {
-		d, ok = retryAfter(pe(map[string]string{"retry-after-ms": tc.header}))
+		d, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after-ms": tc.header}))
 		require.True(t, ok)
 		require.Equal(t, tc.want, d)
 	}
-	rateLimitMaxWait = minuteMax
 
-	_, ok = retryAfter(pe(nil))
+	_, ok = retrycls.RetryAfter(pe(nil))
 	require.False(t, ok)
-	_, ok = retryAfter(pe(map[string]string{"x-other": "1"}))
+	_, ok = retrycls.RetryAfter(pe(map[string]string{"x-other": "1"}))
 	require.False(t, ok)
 
 	past := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
-	_, ok = retryAfter(pe(map[string]string{"retry-after": past}))
+	_, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after": past}))
 	require.False(t, ok, "a past HTTP date is no usable wait")
 
-	_, ok = retryAfter(pe(map[string]string{"retry-after": "not-a-number"}))
+	_, ok = retrycls.RetryAfter(pe(map[string]string{"retry-after": "not-a-number"}))
 	require.False(t, ok)
 }
 
 func TestRateLimitWaitForSaturates(t *testing.T) {
-	origBase, origMax := rateLimitBaseWait, rateLimitMaxWait
-	t.Cleanup(func() { rateLimitBaseWait, rateLimitMaxWait = origBase, origMax })
-	rateLimitBaseWait, rateLimitMaxWait = 4_000_000_000_000_000_000, 9_000_000_000_000_000_000
-	require.Equal(t, time.Duration(9_000_000_000_000_000_000), rateLimitWaitFor(nil, 1))
-	rateLimitBaseWait, rateLimitMaxWait = 10*time.Second, 5*time.Minute
+	restoreSaturate := retrycls.SetRateLimitScheduleForTest(4_000_000_000_000_000_000, 9_000_000_000_000_000_000)
+	t.Cleanup(restoreSaturate)
+	require.Equal(t, time.Duration(9_000_000_000_000_000_000), retrycls.RateLimitWaitFor(nil, 1))
+	restoreSaturate()
+	restoreProd := retrycls.SetRateLimitScheduleForTest(10*time.Second, 5*time.Minute)
+	t.Cleanup(restoreProd)
 	for _, tc := range []struct {
 		prior int
 		want  time.Duration
@@ -259,7 +260,7 @@ func TestRateLimitWaitForSaturates(t *testing.T) {
 		{math.MaxInt - 1, 5 * time.Minute},
 		{math.MaxInt, 5 * time.Minute},
 	} {
-		require.Equal(t, tc.want, rateLimitWaitFor(nil, tc.prior), "prior waits %d", tc.prior)
+		require.Equal(t, tc.want, retrycls.RateLimitWaitFor(nil, tc.prior), "prior waits %d", tc.prior)
 	}
 }
 

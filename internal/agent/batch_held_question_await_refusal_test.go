@@ -48,7 +48,8 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 	commitMarkerNotice(t, conn, owner, node1, child, 7)
 	tl.addf("seeded live question node=%s token=7", node1)
 
-	routes, err := batchActionableHeldQuestionRoutes(ctx, conn, owner)
+	facts := batchlife.NewBatchCutoverNodeFacts(nil, nil, conn).(batchlife.BatchHeldQuestionSource)
+	routes, err := facts.ActionableHeldQuestions(ctx, owner)
 	require.NoError(t, err)
 	require.Len(t, routes, 1, "the committed live question is one route")
 	tl.addf("routes=1 (live fenced question)")
@@ -64,7 +65,7 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 		`UPDATE session_notices SET delivery = 'done', reacted = 1 WHERE owner = ?1 AND kind = ?2`,
 		owner, session.NoticeKindChildQuestion)
 	require.NoError(t, err)
-	routes, err = batchActionableHeldQuestionRoutes(ctx, conn, owner)
+	routes, err = facts.ActionableHeldQuestions(ctx, owner)
 	require.NoError(t, err)
 	require.Len(t, routes, 1, "a reacted, delivered question STAYS routable")
 	tl.addf("after done+reacted: routes=1")
@@ -72,7 +73,7 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 	// Fence negative: stale generation (the node row moved to a new token).
 	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET token = 8 WHERE node_id = ?1`, node1)
 	require.NoError(t, err)
-	routes, err = batchActionableHeldQuestionRoutes(ctx, conn, owner)
+	routes, err = facts.ActionableHeldQuestions(ctx, owner)
 	require.NoError(t, err)
 	require.Empty(t, routes, "a stale-token notice is not a route")
 	tl.addf("after token bump: routes=0")
@@ -82,7 +83,7 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 	commitMarkerNotice(t, conn, owner, node2, child, 9)
 	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET state = 'completed' WHERE node_id = ?1`, node2)
 	require.NoError(t, err)
-	routes, err = batchActionableHeldQuestionRoutes(ctx, conn, owner)
+	routes, err = facts.ActionableHeldQuestions(ctx, owner)
 	require.NoError(t, err)
 	require.Empty(t, routes, "a terminal incarnation is not a route")
 
@@ -91,7 +92,7 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 	commitMarkerNotice(t, conn, owner, ghostNode, child, 11)
 	_, err = conn.ExecContext(ctx, `DELETE FROM batch_nodes WHERE node_id = ?1`, ghostNode)
 	require.NoError(t, err)
-	routes, err = batchActionableHeldQuestionRoutes(ctx, conn, owner)
+	routes, err = facts.ActionableHeldQuestions(ctx, owner)
 	require.NoError(t, err, "a deleted node cannot own a current held question")
 	require.Empty(t, routes)
 	tl.addf("ghost notice retained; missing incarnation contributes no route")
@@ -107,7 +108,7 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET notice_selected=1, notice_kind='batch', notice_state='completed',
 		notice_cause='', notice_sequence=1, notice_ordinal=0, delivery='void', wake=0 WHERE node_id = ?1`, retiredRoot)
 	require.NoError(t, err)
-	routes, err = batchActionableHeldQuestionRoutes(ctx, conn, owner)
+	routes, err = facts.ActionableHeldQuestions(ctx, owner)
 	require.NoError(t, err)
 	require.Empty(t, routes, "a question of a retired root is not a route")
 	tl.addf("retired root: routes=0 (root-void join term)")
@@ -117,7 +118,7 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 	// empty proven-absence.
 	cctx, ccancel := context.WithCancel(ctx)
 	ccancel()
-	_, fenceErr := batchActionableHeldQuestionRoutes(cctx, conn, owner)
+	_, fenceErr := facts.ActionableHeldQuestions(cctx, owner)
 	require.Error(t, fenceErr, "an unreadable fence read returns the error, never proven absence")
 	tl.addf("cancelled-ctx fence read: error non-nil")
 
@@ -126,7 +127,7 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 	const childB = "sess-held-route-child-b"
 	_, nodeB := seedDelegation(t, conn, owner, "call-held-route-b", childB, 12)
 	commitMarkerNotice(t, conn, owner, nodeB, childB, 12)
-	routes, err = batchActionableHeldQuestionRoutes(ctx, conn, owner)
+	routes, err = facts.ActionableHeldQuestions(ctx, owner)
 	require.NoError(t, err)
 	require.Len(t, routes, 1, "only the live fenced question routes")
 	require.Equal(t, childB, routes[0].ChildSessionID)
@@ -140,7 +141,7 @@ func TestActionableHeldQuestionRoutesIgnoreReactionKeepFences(t *testing.T) {
 		`UPDATE session_notices SET delivery = 'void', wake = 0 WHERE owner = ?1 AND kind = ?2`,
 		owner, session.NoticeKindChildQuestion)
 	require.NoError(t, err)
-	routes, err = batchActionableHeldQuestionRoutes(ctx, conn, owner)
+	routes, err = facts.ActionableHeldQuestions(ctx, owner)
 	require.NoError(t, err)
 	require.Empty(t, routes, "a voided notice is not a route")
 	tl.addf("voided notice: routes=0")
@@ -210,7 +211,7 @@ func TestAwaitTasksRefusesHeldQuestionWithoutSleepOrTimer(t *testing.T) {
 			require.ErrorIs(t, err, batchlife.ErrBatchAwaitHeldQuestion, "the held question refuses the await even with a SECOND live root")
 			require.Contains(t, err.Error(), nodeID)
 			require.Contains(t, err.Error(), child)
-			require.False(t, coord.arb.snapshot(env.sessionID).SleepAll,
+			require.False(t, coord.arb.Snapshot(env.sessionID).SleepAll,
 				"the refusal fires BEFORE any sleep is armed")
 			tl.addf("top-level await refused with two live roots")
 
@@ -385,7 +386,7 @@ func TestHeldQuestionIncidentChain(t *testing.T) {
 	require.NoError(t, BindCoordinatorBatchControls(coord, ingress, nil, live))
 	_, err = coord.AwaitTasks(ctx, env.sessionID, "all", 0)
 	require.ErrorIs(t, err, batchlife.ErrBatchAwaitHeldQuestion)
-	require.False(t, coord.arb.snapshot(env.sessionID).SleepAll,
+	require.False(t, coord.arb.Snapshot(env.sessionID).SleepAll,
 		"the old code returned a result and armed the 1h sleep/wake")
 	tl.addf("await refused before any sleep (reacted notice still routes)")
 
@@ -540,7 +541,7 @@ func TestWorkerAwaitBreaksOnRealPublicationMidWait(t *testing.T) {
 	// marker-child id is the worker session itself).
 	commitMarkerNotice(t, env.conn, worker, nodeID, worker, 77)
 	tl.addf("real question published mid-wait: node=%s token=77 child=%s", nodeID, worker)
-	c.driverHints.bumpHint(worker)
+	c.driverHints.BumpHint(worker)
 	select {
 	case r := <-done:
 		tl.addf("hint evaluation: err=%v blocked=%v timed_out=%v", r.err, r.res.Blocked, r.res.TimedOut)

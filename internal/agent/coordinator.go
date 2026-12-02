@@ -14,11 +14,13 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
@@ -105,8 +107,9 @@ type coordinator struct {
 	driverHints *batchDriverHints
 	// supervision is the per-root supervision countdown registry; timeouts
 	// is the single per-process deadline timer supervision arms through.
-	// See supervision.go / runtime/exec/watchdog/timeout_service.go.
-	supervision *supervisionRegistry
+	// See runtime/policy/supervision (the moved supervision.go) /
+	// runtime/exec/watchdog/timeout_service.go.
+	supervision *supervision.Registry
 	timeouts    *watchdog.TimeoutService
 	// noticeStore is the retained session_notices writer the completion
 	// notice paths use (supervision tick, reaction-chain marker, bg-shell
@@ -348,9 +351,10 @@ func NewCoordinator(
 	}
 	// The hint counter, supervision registry and the shared timeout service
 	// are in-process coordination memory rehomed from the deleted workLedger
-	// (batch_rehome_coord_runtime.go / supervision.go).
+	// (batch_rehome_coord_runtime.go / the supervision registry, now
+	// runtime/policy/supervision).
 	c.driverHints = newBatchDriverHints()
-	c.supervision = newSupervisionRegistry()
+	c.supervision = supervision.NewRegistry()
 	c.timeouts = newTimeoutService()
 	c.subAgentDrivers = toolwrap.NewRegistry()
 
@@ -514,7 +518,7 @@ func (c *coordinator) autonomyEnabled() bool {
 // for sessionID since the last human message (the cap counter only; Stop's
 // suspension is autoResumeSuspended).
 func (c *coordinator) consecutiveResume(sessionID string) int {
-	return c.arb.autoResumesOf(sessionID)
+	return c.arb.AutoResumesOf(sessionID)
 }
 
 // resetConsecutiveResume clears, in the arbiter's one state, everything a
@@ -522,7 +526,7 @@ func (c *coordinator) consecutiveResume(sessionID string) int {
 // suspension, the reaction chain, await_tasks' sleep (its max_wait schedule
 // is cancelled too), and the launch gate.
 func (c *coordinator) resetConsecutiveResume(sessionID string) {
-	c.cancelAwaitTimer(sessionID, c.arb.resetForHumanMessage(sessionID))
+	c.cancelAwaitTimer(sessionID, c.arb.ResetForHumanMessage(sessionID))
 }
 
 // ResetAutoResumeCounter is the exported wrapper around resetConsecutiveResume
@@ -538,7 +542,7 @@ func (c *coordinator) ResetAutoResumeCounter(sessionID string) {
 // Kept apart from the bg-shell cap counter: that counter bounds only the SDK
 // background-shell auto-resume and must not pause other wakes when full.
 func (c *coordinator) suspendAutoResume(sessionID string) {
-	c.arb.suspend(sessionID)
+	c.arb.Suspend(sessionID)
 }
 
 func (c *coordinator) SuspendAutoResume(sessionID string) { c.suspendAutoResume(sessionID) }
@@ -546,7 +550,7 @@ func (c *coordinator) SuspendAutoResume(sessionID string) { c.suspendAutoResume(
 // autoResumeSuspended reports whether Stop suspended automatic turns for
 // sessionID and no human message has lifted it yet.
 func (c *coordinator) autoResumeSuspended(sessionID string) bool {
-	return c.arb.suspended(sessionID)
+	return c.arb.Suspended(sessionID)
 }
 
 // autoResumeEligible reports whether a finished background job should
@@ -570,7 +574,7 @@ func (c *coordinator) autoResumeEligible(sessionID string) bool {
 // (persistBGShellCompletion); eligible is the coordinator's own policy answer
 // (persistent web coordinator with AutoResumeOnJobDone on).
 func (c *coordinator) claimAutoResumeSlot(sessionID string, rowID int64, eligible bool) bool {
-	return c.arb.claimAutoResumeSlot(sessionID, rowID, eligible)
+	return c.arb.ClaimAutoResumeSlot(sessionID, rowID, eligible)
 }
 
 // SetAgentTimeoutOptions delegates to the current agent's SetTimeoutOptions.
@@ -797,30 +801,59 @@ func (c *coordinator) ParkedSubAgentParents() []string {
 	return c.parkedParentSessions()
 }
 
-// AutoTurnHolder is the OPTIONAL Coordinator surface a rerun uses to keep
-// automatic (Drain) turns off a session while it cancels the live turn,
-// truncates history and hands the reservation to the replacement turn: a
-// cancelled turn's release would otherwise start a paid Drain that races the
-// rerun (it fails "still stopping", or its reaction is truncated and re-pended
-// and paid twice). Type-asserted by the caller like ParkedSubAgentWorkReporter
-// so the many Coordinator fakes stay untouched.
-type AutoTurnHolder interface {
-	// HoldAutomaticTurns refuses automatic turns for sessionID until the
-	// returned func is called (idempotent). Holds nest: automatic turns resume
-	// when the last hold is released. While held the launch predicate answers
-	// drainPaced with no clock (a temporary hold, never "deferred": a delegated
-	// child's parent keeps the delegation open), so a skipped wake is retried by
-	// the re-check tick and the release retry after the hold ends.
-	HoldAutomaticTurns(sessionID string) (release func())
+// ---- model-call pure helpers (moved out of the deleted
+// coordinator_models.go; the algorithm bodies live in modelkit
+// models_port.go, these are one-line root wrappers for the remaining
+// package-agent call sites) ----
+
+// updateModelsReadyGateSeam is a test hook after registration and before the
+// local drain, used to force cancellation/failure without affecting admission.
+var updateModelsReadyGateSeam func(context.Context, *readyGate)
+
+// pinCallToolsReadyGateSeam is a test-only hook: fires immediately after
+// buildTools inside pinCallTools, before the local gate's Wait drain,
+// allowing a test to inject a failing task on this call's gate
+// deterministically without a race.
+var pinCallToolsReadyGateSeam func(*readyGate)
+
+// scopedCallToolsRequired reports whether ctx carries per-call options that
+// make a failed pinCallTools build unsafe to silently fall back from (R5-1;
+// widened R6-3): FolderScope and DiskProvider mean the caller specifically
+// asked for a restricted/redirected toolset; DisableSubAgents and a
+// non-empty ModelRole ALSO decide this call's tool composition (see
+// applyCallDisableSubAgents and workerSubAgentActiveForCall/
+// buildToolsAgentConfigForCall) — a build failure for either must fail the
+// call closed instead of widening/narrowing it to whatever the shared
+// toolset happens to be. A legacy call (no CallOptions, or one with none of
+// these fields set) keeps today's fallback behavior. Mirrors the trigger
+// predicate RunSessionAgentCall uses for the durable-replay rebind
+// (coordinator_interrupt.go) — kept as a single shared definition via
+// scopedCallOptionsRequireDistinctTools so the two can never drift apart
+// again.
+func scopedCallToolsRequired(ctx context.Context) bool {
+	remaining, err := MaxAgentDepthFrom(ctx)
+	return err != nil || remaining == 0 || modelkit.ScopedCallOptionsRequireDistinctTools(callOptionsFrom(ctx))
 }
 
-// HoldAutomaticTurns implements AutoTurnHolder.
-func (c *coordinator) HoldAutomaticTurns(sessionID string) (release func()) {
-	return c.arb.hold(sessionID)
+// scopedCallOptionsRequireDistinctTools is scopedCallToolsRequired's
+// struct-based form, usable before a CallOptions has been attached to a
+// context (RunSessionAgentCall inspects the durable call's CallOptions
+// directly, ahead of calling WithCallOptions).
+func scopedCallOptionsRequireDistinctTools(opts *CallOptions) bool {
+	return modelkit.ScopedCallOptionsRequireDistinctTools(opts)
 }
 
-// automaticTurnsHeld reports whether a rerun currently holds sessionID's
-// automatic turns.
-func (c *coordinator) automaticTurnsHeld(sessionID string) bool {
-	return c.arb.held(sessionID)
+// withoutCallOptions returns ctx with any per-call CallOptions removed, so
+// downstream builds cannot consume a caller's per-call policy (R3-1).
+// UpdateModels is a GLOBAL refresh (config reloads, credential refreshes)
+// and must publish only global state even when the caller's context — e.g.
+// runWithUnauthorizedRetry's 401-rebuild ctx — carries CallOptions.
+func withoutCallOptions(ctx context.Context) context.Context {
+	return modelkit.WithoutCallOptions(ctx, delegation.IsPersistedAgentDepthKey)
+}
+
+// callModelRole returns the model role this call was started with (--role),
+// from the context's CallOptions. "" means no role override.
+func callModelRole(ctx context.Context) config.SelectedModelType {
+	return modelkit.CallModelRole(ctx)
 }

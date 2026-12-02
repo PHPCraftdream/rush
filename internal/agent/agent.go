@@ -9,15 +9,21 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -326,8 +332,9 @@ type sessionAgent struct {
 	// Run()/Summarize() on this agent. Set from SessionAgentOptions at
 	// construction. 0 = use the default (30s).
 	streamWatchdogTick time.Duration
-	// titleJoinGrace, when > 0, overrides the package-level titleJoinGrace
-	// const for every Run() on this agent. Set from
+	// titleJoinGrace, when > 0, overrides titlegen.JoinGrace
+	// (formerly the agent root package's titleJoinGrace const) for every
+	// Run() on this agent. Set from
 	// SessionAgentOptions.TitleJoinGrace at construction. 0 = use the
 	// default (10s). Test-only seam (task #454, following up on task
 	// #450/#453's test-speed investigation): several tests assert on the
@@ -344,12 +351,18 @@ type sessionAgent struct {
 	cancelAllGrace time.Duration
 	// titleGens holds the cancel funcs of the in-flight title-generation
 	// goroutines so CancelAll can stop them. Their contexts are deliberately
-	// detached from every turn's own cancel (agent_turn_title.go), which
+	// detached from every turn's own cancel (titlegen.Gen.Start), which
 	// makes this registry the only hook that reaches them — see
-	// titleGenRegistry. Nil on a bare &sessionAgent{} (unit-test fixtures
+	// titlegen.Registry. Nil on a bare &sessionAgent{} (unit-test fixtures
 	// that never launch a title goroutine); every production agent gets one
 	// from NewSessionAgent.
-	titleGens *titleGenRegistry
+	titleGens *titlegen.Registry
+	// titleGen owns session title generation (moved from agent_title.go):
+	// Gen.Start launches the detached goroutine from runTurn and
+	// Gen.Generate runs it. Shares titleGens so CancelAll reaches it. Its
+	// dependencies are reached through the child-owned titlegen.Host port
+	// (titleGenHost below); no Gen dependency field is exported.
+	titleGen *titlegen.Gen
 	// dataDir is the absolute path to .rush/, used for the per-session
 	// inter-process file lock. Empty means locking is disabled (legacy
 	// callers / tests). Plumbed from SessionAgentOptions.DataDirectory.
@@ -403,8 +416,8 @@ type sessionAgent struct {
 	// shared state.
 	sessionPreambleMaxDuration time.Duration
 	// titleGenerationMaxDuration bounds the background title-generation
-	// goroutine for THIS agent — see titleGenerationMaxDurationDefault's doc
-	// for the full rationale. 0 = use titleGenerationMaxDurationDefault;
+	// goroutine for THIS agent — see titlegen.MaxDurationDefault's doc
+	// for the full rationale. 0 = use titlegen.MaxDurationDefault;
 	// tests may override to a small value via
 	// SessionAgentOptions.TitleGenerationMaxDuration instead of mutating
 	// shared state.
@@ -492,7 +505,7 @@ func (a *sessionAgent) onOwnershipSessionIdle(sessionID string) {
 func NewSessionAgent(
 	opts SessionAgentOptions,
 ) SessionAgent {
-	return &sessionAgent{
+	a := &sessionAgent{
 		smartModel:                 csync.NewValue(opts.SmartModel),
 		fastModel:                  csync.NewValue(opts.FastModel),
 		systemPromptPrefix:         csync.NewValue(opts.SystemPromptPrefix),
@@ -527,10 +540,23 @@ func NewSessionAgent(
 		restrictedRuns:             opts.RestrictedRuns,
 		sessionPreambleMaxDuration: opts.SessionPreambleMaxDuration,
 		titleGenerationMaxDuration: opts.TitleGenerationMaxDuration,
-		titleGens:                  newTitleGenRegistry(),
+		titleGens:                  titlegen.NewRegistry(),
 		diskCaps:                   opts.diskCaps,
 	}
+	a.titleGen = titlegen.NewGen(titleGenHost{a: a})
+	return a
 }
+
+// titleGenHost adapts a *sessionAgent to the child-owned titlegen.Host
+// port (4 methods: session service, max duration, run wait group, cancel
+// registry). Replaces the former exported Gen dependency fields (Sessions,
+// MaxDuration, RunWg, Registry); state stays owned by the agent.
+type titleGenHost struct{ a *sessionAgent }
+
+func (h titleGenHost) Sessions() coresession.Service { return h.a.sessions }
+func (h titleGenHost) MaxDuration() time.Duration    { return h.a.effectiveTitleGenerationMaxDuration() }
+func (h titleGenHost) RunWg() *sync.WaitGroup        { return &h.a.runWg }
+func (h titleGenHost) Registry() *titlegen.Registry  { return h.a.titleGens }
 
 func (a *sessionAgent) SetModels(smart Model, fast Model) {
 	a.smartModel.Set(smart)
@@ -596,3 +622,218 @@ func (a *sessionAgent) workaroundProviderMediaLimitations(messages []fantasy.Mes
 func sessionHeaders(sessionID string) map[string]string {
 	return provauth.SessionHeaders(sessionID)
 }
+
+// sealFinalizationCandidate stays in the root because it has no production
+// caller outside this package and its behavior is exercised by root white-box tests.
+// It presents the persisted candidate to session-level TrySeal and must only
+// run from the admission gate's publish step while the owner gate is held.
+// Without an installed scope or facts reader it refuses without touching the database.
+func sealFinalizationCandidate(ctx context.Context, execution *finalize.FinalizationExecution, messages message.Service, identity message.FinalizationIdentity, candidate gate.Candidate) (message.Message, error) {
+	if execution == nil || execution.Scope.Store == nil || execution.LogicalID == "" {
+		return message.Message{}, gate.ErrFinalizationFactsUnavailable
+	}
+	if execution.Scope.Store == nil || identity.Key != execution.Scope.Identity.LogicalCallID || execution.Scope.Identity.Generation <= 0 ||
+		identity.Generation != uint64(execution.Scope.Identity.Generation) || identity.Revision > uint64(1<<63-1) {
+		return message.Message{}, gate.ErrFinalizationScopeChanged
+	}
+	writer, ok := messages.(coresession.FinalizationSealWriter)
+	if !ok {
+		return message.Message{}, gate.ErrFinalizationFactsUnavailable
+	}
+	sealed, ok := coresession.CandidateOf(candidate.MessageID, candidate.Hash, identity)
+	if !ok {
+		return message.Message{}, gate.ErrFinalizationScopeChanged
+	}
+	outcome, err := execution.Scope.Store.TrySeal(ctx, execution.Scope.Identity, sealed, writer, execution.ScopeFacts)
+	if err != nil {
+		return message.Message{}, err
+	}
+	if outcome.Sealed || outcome.Accepted {
+		return outcome.Message, nil
+	}
+	if outcome.Reason == coresession.AgentFinalizationSealCancelled {
+		return message.Message{}, context.Canceled
+	}
+	// The owner composes or waits; never latch a failure for a deterministic
+	// "not yet".
+	return message.Message{}, gate.ErrFinalizationScopeChanged
+}
+
+// Keep the agent-side names while the remaining finalization wiring stays
+// here; these aliases bridge the established agent surface to finalize.
+type (
+	FinalizationAuthorityRegistry = finalize.FinalizationAuthorityRegistry
+)
+
+func NewFinalizationAuthorityRegistry() *FinalizationAuthorityRegistry {
+	return finalize.NewFinalizationAuthorityRegistry()
+}
+
+func finalizationExecutionFor(ctx context.Context, call SessionAgentCall) *finalize.FinalizationExecution {
+	return finalize.FinalizationExecutionFor(ctx, call)
+}
+
+func isFinalizationCandidate(m message.Message) bool {
+	return finalize.IsFinalizationCandidate(m)
+}
+
+// ErrFinalizationHooksIncomplete marks the installation of a partially filled
+// hooks set, which is refused instead of silently running with missing steps.
+var ErrFinalizationHooksIncomplete = errors.New("finalization driver hooks incomplete")
+
+// FinalizationDriverHooks is the single place W1 wires lanes L4 (BindScope,
+// RecoverScope), L5 (FinalizeTurn) and L6 (OnCancel) into the driver. The zero
+// value keeps the inert legacy behavior: no production call site invokes any
+// hook today, and the flag-off path must stay byte-identical to main. With the
+// flag on, W1 must install every hook; a partially filled set is an
+// installation error (fail-closed), not a quiet no-op.
+type FinalizationDriverHooks struct {
+	// BindScope binds the finalization scope at driver start, before the
+	// first step (L4).
+	BindScope func(context.Context, SessionAgentCall) error
+	// RecoverScope recovers the persisted candidate at start/restart
+	// (RecoverCandidate + resumeCandidateSerial, L4).
+	RecoverScope func(context.Context, *finalize.FinalizationExecution) (coresession.AgentFinalizationRecovery, error)
+	// FinalizeTurn runs the wait/compose/seal loop at the end of a turn (L5).
+	FinalizeTurn func(context.Context, *turnStream) error
+	// OnCancel is the cancellation entry from the coordinator interrupt (L6).
+	OnCancel func(sessionID string)
+}
+
+// IsZero reports whether no hook is installed.
+func (h FinalizationDriverHooks) IsZero() bool {
+	return h.BindScope == nil && h.RecoverScope == nil && h.FinalizeTurn == nil && h.OnCancel == nil
+}
+
+// Validate accepts the fully empty set (inert legacy behavior) and the fully
+// installed set, and refuses a partially filled set by naming the unset hooks.
+func (h FinalizationDriverHooks) Validate() error {
+	var unset []string
+	if h.BindScope == nil {
+		unset = append(unset, "BindScope")
+	}
+	if h.RecoverScope == nil {
+		unset = append(unset, "RecoverScope")
+	}
+	if h.FinalizeTurn == nil {
+		unset = append(unset, "FinalizeTurn")
+	}
+	if h.OnCancel == nil {
+		unset = append(unset, "OnCancel")
+	}
+	if len(unset) == 0 || len(unset) == 4 {
+		return nil
+	}
+	return fmt.Errorf("%w: unset hooks: %s", ErrFinalizationHooksIncomplete, strings.Join(unset, ", "))
+}
+
+// ErrFinalizationComposeUnavailable refuses to rebuild the answer when there
+// is nothing recomposable to rebuild; it is fail-closed, never a silent pass.
+var ErrFinalizationComposeUnavailable = errors.New("finalization compose unavailable")
+
+// FinalizationComposeInput carries what a recomposition needs: the turn, its
+// execution, the cloned provisional answer, and a fresh stamp from
+// gate.BeginCandidate.
+type FinalizationComposeInput struct {
+	Turn        *turnStream
+	Execution   *finalize.FinalizationExecution
+	Provisional message.Message
+	Stamp       gate.Stamp
+}
+
+// FinalizationComposeFunc rebuilds the provisional answer under the fresh
+// stamp and returns the persisted candidate; nil deps.Compose uses the
+// built-in defaultComposeFinalizationCandidate.
+type FinalizationComposeFunc func(context.Context, FinalizationComposeInput) (finalize.PersistedFinalizationCandidate, error)
+
+// composeFinalizationCandidate rebuilds the provisional answer under a fresh
+// stamp and writes the fresh stamp and persisted candidate back to the turn.
+// FinalizeTurn runs after the callback sequence, so these fields are only
+// touched here and by the loop itself.
+func composeFinalizationCandidate(ctx context.Context, ts *turnStream, execution *finalize.FinalizationExecution, deps FinalizationWaitDeps) error {
+	ts.mu.Lock()
+	if ts.currentAssistant == nil {
+		ts.mu.Unlock()
+		return fmt.Errorf("%w: no provisional assistant answer to recompose", ErrFinalizationComposeUnavailable)
+	}
+	snapshot := ts.currentAssistant.Clone()
+	ts.mu.Unlock()
+	stamp, err := execution.Gate.BeginCandidate(ctx, execution.Read)
+	if err != nil {
+		return fmt.Errorf("finalization fresh stamp failed: %w", err)
+	}
+	var persisted finalize.PersistedFinalizationCandidate
+	if deps.Compose != nil {
+		persisted, err = deps.Compose(ctx, FinalizationComposeInput{
+			Turn: ts, Execution: execution, Provisional: snapshot, Stamp: stamp,
+		})
+	} else {
+		persisted, err = defaultComposeFinalizationCandidate(ctx, ts, execution, snapshot, stamp)
+	}
+	if err != nil {
+		return err
+	}
+	ts.finalizationStamp = stamp
+	ts.finalizationCandidate = persisted
+	return nil
+}
+
+// defaultComposeFinalizationCandidate re-marks the cloned provisional answer
+// with the fresh stamp identity and persists it; creds, role, tools and
+// budgets are preserved by construction because it is the same turnStream.
+func defaultComposeFinalizationCandidate(ctx context.Context, ts *turnStream, execution *finalize.FinalizationExecution, snapshot message.Message, stamp gate.Stamp) (finalize.PersistedFinalizationCandidate, error) {
+	finish := snapshot.FinishPart()
+	if finish == nil || !finish.Partial || finish.FinalizationKey != execution.LogicalID {
+		return finalize.PersistedFinalizationCandidate{}, fmt.Errorf("%w: the provisional answer carries no recomposable candidate footer", ErrFinalizationComposeUnavailable)
+	}
+	identity := message.FinalizationIdentity{
+		Key: execution.LogicalID, Generation: stamp.Epoch(),
+		Revision: stamp.DurableRevision(), Serial: stamp.Serial(),
+	}
+	if err := snapshot.MarkFinalizationCandidate(identity); err != nil {
+		return finalize.PersistedFinalizationCandidate{}, err
+	}
+	return finalize.PersistFinalizationCandidate(ctx, ts.a.sessions, ts.a.messages, execution.Scope, identity, snapshot)
+}
+
+// finalizationPublishClosure builds the publication gate.TrySeal calls back:
+// it presents the turn's persisted candidate, verifies the accepted row, and
+// reports a durable scope change through the scopeChanged flag so the loop can
+// wait instead of recomposing. It runs only under the gate's mutex.
+func finalizationPublishClosure(ts *turnStream, execution *finalize.FinalizationExecution, scopeChanged *bool) func(context.Context, gate.Candidate) error {
+	return func(ctx context.Context, candidate gate.Candidate) error {
+		persisted := ts.finalizationCandidate
+		if candidate.MessageID != persisted.Candidate.MessageID || candidate.Hash != persisted.Candidate.Hash {
+			*scopeChanged = true
+			return gate.ErrFinalizationScopeChanged
+		}
+		accepted, err := finalize.PublishFinalizationCandidate(ctx, ts.a.sessions, ts.a.messages, execution.Scope, persisted.Identity, candidate)
+		if err != nil {
+			if errors.Is(err, gate.ErrFinalizationScopeChanged) {
+				*scopeChanged = true
+			}
+			return err
+		}
+		// A successful publication clears the flag: the flag survives only
+		// while the durable side keeps answering "not yet".
+		finish := accepted.FinishPart()
+		if !accepted.IsFinished() || accepted.ID != candidate.MessageID || accepted.SessionID != ts.call.SessionID ||
+			finish == nil || finish.Reason != message.FinishReasonEndTurn ||
+			finish.FinalizationKey != persisted.Identity.Key ||
+			finish.FinalizationGeneration != persisted.Identity.Generation ||
+			finish.FinalizationRevision != persisted.Identity.Revision ||
+			finish.FinalizationSerial != persisted.Identity.Serial ||
+			finish.FinalizationHash != candidate.Hash {
+			return fmt.Errorf("%w: publisher returned no matching accepted row", gate.ErrFinalizationFactsUnavailable)
+		}
+		ts.mu.Lock()
+		*ts.currentAssistant = accepted
+		ts.mu.Unlock()
+		return nil
+	}
+}
+
+// FinalizationQueueCoordinator keeps the established agent-side name for the
+// queue admission interface; the interface itself moved to finalize
+// (task 114, lane agentfinal). internal/app asserts on this alias.
+type FinalizationQueueCoordinator = finalize.QueueCoordinator

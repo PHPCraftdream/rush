@@ -147,7 +147,7 @@ func TestCLIScope_SplitsDebtByPolicy(t *testing.T) {
 		require.NoError(t, err)
 		seedCompletedJob(t, env.conn, parent.ID, "deleg-1", "agent", child.ID)
 		seedCompletedJob(t, env.conn, child.ID, "child-call", "command", "")
-		coord.driverHints.claimExternalDriver(child.ID)
+		coord.driverHints.ClaimExternalDriver(child.ID)
 		st, err := coord.CLIScope(ctx, child.ID)
 		require.NoError(t, err)
 		requireScope(t, st, false, DrainOwed, "the loop's own session skips the delegation-child refusal")
@@ -196,27 +196,27 @@ func TestCLIScope_LaunchGateStates(t *testing.T) {
 	require.NoError(t, err)
 	seedCompletedJob(t, env.conn, sess.ID, "call-1", "command", "")
 
-	coord.arb.pace(sess.ID, coord.driverHints.hintSeqOf(sess.ID), time.Hour, false, drainctl.PacePaidUnreacted)
+	coord.arb.Pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, false, drainctl.PacePaidUnreacted)
 	st, err := coord.CLIScope(ctx, sess.ID)
 	require.NoError(t, err)
 	requireScope(t, st, false, DrainPaced)
 	require.False(t, st.RetryAt.IsZero(), "a paced gate says when it reopens")
 
-	coord.driverHints.bumpHint(sess.ID)
+	coord.driverHints.BumpHint(sess.ID)
 	st, err = coord.CLIScope(ctx, sess.ID)
 	require.NoError(t, err)
 	requireScope(t, st, false, DrainPaced, "a paid failure is not reopened by a newer fact")
 
-	coord.arb.resetGate(sess.ID)
-	coord.arb.pace(sess.ID, coord.driverHints.hintSeqOf(sess.ID), time.Hour, true, batchlife.PaceUncounted)
-	coord.driverHints.bumpHint(sess.ID)
+	coord.arb.ResetGate(sess.ID)
+	coord.arb.Pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, true, batchlife.PaceUncounted)
+	coord.driverHints.BumpHint(sess.ID)
 	st, err = coord.CLIScope(ctx, sess.ID)
 	require.NoError(t, err)
 	requireScope(t, st, false, DrainOwed, "a refusal is reopened by a newer fact")
 
-	coord.arb.resetGate(sess.ID)
+	coord.arb.ResetGate(sess.ID)
 	for range drainDormantStreak {
-		coord.arb.pace(sess.ID, coord.driverHints.hintSeqOf(sess.ID), time.Hour, false, drainctl.PacePaidUnreacted)
+		coord.arb.Pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, false, drainctl.PacePaidUnreacted)
 	}
 	st, err = coord.CLIScope(ctx, sess.ID)
 	require.NoError(t, err)

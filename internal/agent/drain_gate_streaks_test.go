@@ -130,7 +130,7 @@ func TestDrainGate_PaidDormancy_NewFactDoesNotReopen(t *testing.T) {
 	// A refusal note (a queued Drain the lock refused) sets hintOpens; the
 	// dormant paid gate must not be reopened by the next fact through it.
 	f.coord.noteDrainRefused(f.sessID, errors.New("lock busy"))
-	f.coord.driverHints.bumpHint(f.sessID)
+	f.coord.driverHints.BumpHint(f.sessID)
 	require.NoError(t, f.wake(ctx, true))
 	f.waitDrainIdle()
 	require.EqualValues(t, 3, f.requests.Load(), "a refusal note does not make a paid-dormant gate hint-openable")
@@ -145,7 +145,7 @@ func TestDrainGate_PaidDormancy_NewFactDoesNotReopen(t *testing.T) {
 	f.coord.recheckMu.Lock()
 	_, inFlight := f.coord.recheckWakeInFlight[f.sessID]
 	f.coord.recheckMu.Unlock()
-	state := fmt.Sprintf("gate=%+v requests=%d busy=%t inFlight=%t", f.coord.arb.snapshot(f.sessID).Gate, f.requests.Load(), f.sa.IsSessionBusy(f.sessID), inFlight)
+	state := fmt.Sprintf("gate=%+v requests=%d busy=%t inFlight=%t", f.coord.arb.Snapshot(f.sessID).Gate, f.requests.Load(), f.sa.IsSessionBusy(f.sessID), inFlight)
 	require.EqualValues(t, 4, f.requests.Load(), "a human message reopens it; %s", state)
 }
 
@@ -165,7 +165,7 @@ func TestDrainAttempt_OnlyRowsAtKAreClosed(t *testing.T) {
 	for i := int64(1); i <= 2; i++ {
 		_, _ = f.drainRun(ctx)
 		require.Equal(t, i, f.row(ctx, "call-A").WakeAttempts)
-		f.coord.arb.resetGate(f.sessID) // the retry pause elapses
+		f.coord.arb.ResetGate(f.sessID) // the retry pause elapses
 	}
 	f.seedDebt(ctx, "call-B", false) // arrives while A is failing
 
@@ -184,7 +184,7 @@ func TestDrainAttempt_OnlyRowsAtKAreClosed(t *testing.T) {
 	require.Equal(t, drainPaced, f.coord.drainPermitted(ctx, f.sessID, false).Kind, "rows remain: the gate stays paced")
 
 	for want := int64(2); want <= 3; want++ {
-		f.coord.arb.resetGate(f.sessID) // the retry pause elapses
+		f.coord.arb.ResetGate(f.sessID) // the retry pause elapses
 		_, _ = f.drainRun(ctx)
 		require.Equal(t, want, f.row(ctx, "call-B").WakeAttempts)
 	}
