@@ -10,7 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -25,6 +27,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -777,4 +780,90 @@ func (ts *turnStream) onToolResult(result fantasy.ToolResultContent) error {
 	// created even if the request is canceled mid-stream.
 	_, createMsgErr := ts.a.messages.Create(ts.ctx, sessionID, params)
 	return createMsgErr
+}
+
+// RunTimeoutCause remains a compatibility alias for internal/app callers,
+// which still construct timeout causes through the agent package.
+type RunTimeoutCause = watchdog.RunTimeoutCause
+
+// turnCheckpointWriter is the turnstep checkpoint-writer component: the
+// state and ticker goroutine live in turnstep.TurnCheckpointWriter (task
+// #114); this alias keeps the root-facing name and lets finalization tests
+// keep building bare zero values.
+type turnCheckpointWriter = turnstep.TurnCheckpointWriter
+
+// handleStreamFailure, persistFailureFinish and their supporting free
+// functions moved to turnstep.TurnFailureHandler (task #114); this wrapper
+// snapshots this turnStream's shared state into the handler on each call.
+// The five host closures hide agent-package collaborators (mailbox drain,
+// Codex context recovery, agent-only error-text helpers, batch reaction
+// store) so the leaf stays import-cycle free.
+func (ts *turnStream) handleStreamFailure(result *fantasy.AgentResult, err error, userMessageCreated bool) (*fantasy.AgentResult, SessionAgentCall, bool, error) {
+	h := &turnstep.TurnFailureHandler{
+		Host: turnstep.TurnFailureHost{
+			DrainAfterCancel: func() (SessionAgentCall, bool) { return ts.a.getMailbox(ts.call.SessionID).DrainAfterCancel() },
+			RecoverCodexContext: func(ctx context.Context, call SessionAgentCall, model Model, prefix string) (SessionAgentCall, bool, error) {
+				return ts.a.recoverCodexContext(ctx, call, model, prefix, ts.recovery)
+			},
+			CodexContextRejected:     codexContextRejectedBeforeOutput,
+			AwaitingAnswerFinishText: awaitingAnswerStoppedFinishText,
+			BatchReactionStore:       func() *session.BatchStore { return batchCutoverReactionStore(ts.a.coord) },
+		},
+		SmartModel: agentcall.Model(ts.smartModel), Wd: ts.wd, WatchdogCauseVal: ts.watchdogCauseVal, Att: ts.att,
+		GenCtx: ts.genCtx, Ctx: ts.ctx, Call: ts.call, Cancel: ts.cancel, Messages: ts.a.messages,
+		SessionLock: &ts.mu, Assistant: &ts.currentAssistant,
+		ToolMaxDuration: ts.toolMaxDuration, TimeoutHardCap: ts.timeoutHardCap, IdleTimeout: ts.idleTimeout,
+		PromptPrefix: ts.promptPrefix, RecoveryArmed: ts.recovery != nil,
+	}
+	return h.HandleStreamFailure(result, err, userMessageCreated)
+}
+
+// drainDueInjects is PrepareStep's mailbox-inject drain (design §5, stage
+// 2.4), pulled out into a named method for the same reason handleWatchdogFire
+// below was (task #243): a test must be able to drive the REAL production
+// logic instead of a copy of it. The first version of this lived inline in
+// the PrepareStep closure and its tests re-implemented the drain-and-dedup
+// in a local helper — a mirror that passes whether or not production still
+// matches it, which is exactly the shape #243 exists to stop.
+//
+// The rows are ALREADY in the DB (InjectMessage persisted them via
+// createUserMessage), so callers only splice them into the current prompt —
+// no second Create call.
+//
+// Two rules, one per half of P1-1:
+//   - drainInjects(genID) returns only entries stamped at or before THIS
+//     turn's generation, so an inject that landed after a previous turn's
+//     last PrepareStep is picked up by this turn rather than stranded (the
+//     LOSS half).
+//   - historyIDs skips any inject whose row the preamble's
+//     getSessionMessages already loaded, so a DB write that raced ahead of
+//     the preamble does not appear both in history and in the splice (the
+//     DUPLICATION half).
+func (t *turnBudget) drainDueInjects(h contextBudgetHost, sessionID string, genID uint64, historyIDs map[string]struct{}) []message.Message {
+	due := h.getMailbox(sessionID).DrainInjects(genID)
+	return turnstep.DedupInjects(due, historyIDs,
+		func(inj mailboxpkg.PendingInject) string { return inj.Msg.ID },
+		func(inj mailboxpkg.PendingInject) message.Message { return inj.Msg },
+	)
+}
+
+func (a *sessionAgent) handleWatchdogFire(cause watchdog.Cause, elapsed time.Duration, sessionID string, watchdogCauseVal *atomic.Int32, toolMaxDuration, idleTimeout time.Duration, smartModel Model) {
+	a.turnBudget.handleWatchdogFire(a, cause, elapsed, sessionID, watchdogCauseVal, toolMaxDuration, idleTimeout, smartModel)
+}
+
+// handleWatchdogFire is the EX-0H root route: the real fire-handler body
+// lives in the turnstep leaf as turnstep.HandleWatchdogFire (no state
+// instantiated there — everything is a parameter). This delegate forwards
+// the cause/durations/model snapshot unchanged and passes h.timeoutHardCapCfg
+// as a method value, so the config read still happens only in the leaf's
+// watchdog.CauseHardCap branch, at the original point. See the leaf doc for the
+// full invariant commentary (first synchronous Store, sync capture, async
+// write, per-cause logs — all preserved verbatim).
+func (t *turnBudget) handleWatchdogFire(h contextBudgetHost, cause watchdog.Cause, elapsed time.Duration, sessionID string, watchdogCauseVal *atomic.Int32, toolMaxDuration, idleTimeout time.Duration, smartModel Model) {
+	turnstep.HandleWatchdogFire(
+		cause, elapsed, sessionID, watchdogCauseVal,
+		toolMaxDuration, idleTimeout,
+		agentcall.Model(smartModel), // Model = agentcall.Model alias
+		h.timeoutHardCapCfg,
+	)
 }

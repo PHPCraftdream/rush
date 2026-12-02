@@ -1,10 +1,13 @@
-package server
+package api_test
 
 import (
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 )
 
 func TestAPIPermissionProductionFilesDoNotChangeSessionApprovalPolicy(t *testing.T) {
@@ -39,7 +42,7 @@ func TestAPIPermissionAnswerBadRequestsHaveExactProblemBodies(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := permissionHandlerRequest(t, NewAPIHandler(apiPermissionRoutes(nil)), "POST", "/api/v1/permissions/p1", tc.body, Principal{TokenID: "owner", Scopes: []string{"run"}})
+			got := permissionHandlerRequest(t, api.NewAPIHandler(api.APIPermissionRoutes(nil)), "POST", "/api/v1/permissions/p1", tc.body, apiauth.Principal{TokenID: "owner", Scopes: []string{"run"}})
 			want := "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid permission decision\"}\n"
 			if got.Code != 400 || got.Body.String() != want {
 				t.Fatalf("response = %d %q, want 400 %q", got.Code, got.Body.String(), want)

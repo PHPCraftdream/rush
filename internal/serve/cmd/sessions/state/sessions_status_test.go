@@ -307,3 +307,94 @@ func TestSessionsStatus_JSONRoundTrip(t *testing.T) {
 		"batch.terminal must marshal as a JSON boolean, not a string")
 	require.Contains(t, doc, "seconds_since_activity")
 }
+
+// TestSessionsStatus_ModelStepInFlight: an unfinished newest assistant
+// message reads as the model working on a step (the p386 case: twenty
+// minutes of reasoning that an orchestrator mistook for waiting on dead
+// workers), and a finished one reads as no step in flight.
+//
+// Revert-check: skipping the reasoning state, counting from message
+// creation instead of the reasoning start, or reporting a finished step
+// fails these assertions.
+func TestSessionsStatus_ModelStepInFlight(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_000_000, 0)
+	user := message.Message{Role: message.User, CreatedAt: now.Unix() - 1300}
+	reasoning := message.Message{
+		Role:      message.Assistant,
+		CreatedAt: now.Unix() - 1200,
+		Parts: []message.ContentPart{message.ReasoningContent{
+			Thinking: "**Checking ratio calculations**", StartedAt: now.Unix() - 1190,
+		}},
+	}
+
+	step := sessionsStatusModelStep([]message.Message{user, reasoning}, now)
+	require.NotNil(t, step)
+	require.Equal(t, "reasoning", step.State)
+	require.Equal(t, int64(1190), step.Seconds, "the age counts from the reasoning start")
+	require.Equal(t, len("**Checking ratio calculations**"), step.ReasoningChars)
+	require.Contains(t, modelStepLine(step), "reasoning for 19m")
+
+	streaming := reasoning
+	streaming.Parts = append(append([]message.ContentPart{}, reasoning.Parts...),
+		message.ToolCall{ID: "c1", Name: "agent"})
+	step = sessionsStatusModelStep([]message.Message{user, streaming}, now)
+	require.Equal(t, "tool_input", step.State)
+	require.Equal(t, "agent", step.Tool)
+
+	writing := message.Message{
+		Role: message.Assistant, CreatedAt: now.Unix() - 30,
+		Parts: []message.ContentPart{message.TextContent{Text: "Report: done"}},
+	}
+	step = sessionsStatusModelStep([]message.Message{user, writing}, now)
+	require.Equal(t, "writing", step.State)
+	require.Equal(t, int64(30), step.Seconds)
+
+	waiting := message.Message{Role: message.Assistant, CreatedAt: now.Unix() - 5}
+	step = sessionsStatusModelStep([]message.Message{user, waiting}, now)
+	require.Equal(t, "waiting", step.State)
+
+	finished := writing
+	finished.Parts = append(append([]message.ContentPart{}, writing.Parts...),
+		message.Finish{Reason: message.FinishReasonEndTurn})
+	require.Nil(t, sessionsStatusModelStep([]message.Message{user, finished}, now))
+	require.Nil(t, sessionsStatusModelStep([]message.Message{user}, now), "no assistant message, no step")
+	require.Equal(t, "(none in flight)", modelStepLine(nil))
+}
+
+// TestSessionsStatus_LastToolFromCanceledStep: a tool call whose step was
+// canceled never ran, and the status says so instead of presenting it as
+// the session's last action.
+//
+// Revert-check: dropping the canceled flag or its rendered suffix fails
+// these assertions.
+func TestSessionsStatus_LastToolFromCanceledStep(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(2_000_000, 0)
+	canceled := message.Message{
+		Role: message.Assistant, CreatedAt: now.Unix() - 600,
+		Parts: []message.ContentPart{
+			message.ToolCall{ID: "c1", Name: "agent", Input: "{}", Finished: true},
+			message.Finish{Reason: message.FinishReasonCanceled},
+		},
+	}
+	last := sessionsStatusLastTool([]message.Message{canceled}, now)
+	require.NotNil(t, last)
+	require.Equal(t, "agent", last.Name)
+	require.True(t, last.StepCanceled)
+
+	var buf bytes.Buffer
+	renderSessionsStatusReport(&buf, sessionStatusReport{SessionID: "s", LastTool: last})
+	require.Contains(t, buf.String(), "last tool: agent 10m0s ago (its step was canceled; the call never ran)")
+
+	ran := canceled
+	ran.Parts = []message.ContentPart{
+		message.ToolCall{ID: "c1", Name: "bash", Input: "{}", Finished: true},
+		message.Finish{Reason: message.FinishReasonToolUse},
+	}
+	last = sessionsStatusLastTool([]message.Message{canceled, ran}, now)
+	require.Equal(t, "bash", last.Name)
+	require.False(t, last.StepCanceled)
+}

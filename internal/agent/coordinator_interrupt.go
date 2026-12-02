@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
@@ -848,7 +849,7 @@ func (c *coordinator) startDetachedRun(ctx context.Context, call SessionAgentCal
 
 	// Durably enqueue the call BEFORE returning control (P0-2 requirement)
 	// This ensures the call will eventually be executed even if this goroutine exits
-	if enqueueErr := enqueueFinalizationCall(ctx, c.sessions, idempotencyKey, call, callDataJSON); enqueueErr != nil {
+	if enqueueErr := finalize.EnqueueFinalizationCall(ctx, c.sessions, idempotencyKey, call, callDataJSON); enqueueErr != nil {
 		slog.Error("coordinator: failed to durably enqueue call for recovery",
 			"session_id", call.SessionID, "err", enqueueErr)
 		// For interrupt inject path, recreate the row so a future tick can retry

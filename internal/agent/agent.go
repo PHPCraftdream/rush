@@ -859,7 +859,3 @@ func (c *coordinator) RunSessionAgentCall(ctx context.Context, call SessionAgent
 
 	return runAgent.Run(ctx, call)
 }
-
-// runAwaitingAdmission: a blocking helper for callers that need the REAL
-// outcome of a Run() call even when the mailbox was busy and this specific
-// invocation only queued it (#1036).

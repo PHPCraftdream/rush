@@ -18,66 +18,20 @@ import (
 
 const codexRecoveryNudge = "Continue the original request using the conversation above. Do not repeat completed work."
 
-type codexContextRejection interface {
-	CodexContextRejectedBeforeOutput() bool
-}
+// Codex-context-rejection helpers moved to provauth (recovery.go, lane
+// agentretry); these thin delegates keep the existing agent-package call
+// sites.
 
 func codexContextRejectedBeforeOutput(err error) bool {
-	if err == nil {
-		return false
-	}
-	var markerFound, noReplay bool
-	pending := []error{err}
-	seen := make(map[error]struct{})
-	for visited := 0; len(pending) > 0; visited++ {
-		if visited >= 128 {
-			return false
-		}
-		current := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		if current == nil {
-			continue
-		}
-		if comparableError(current) {
-			if _, ok := seen[current]; ok {
-				return false
-			}
-			seen[current] = struct{}{}
-		}
-		if marker, ok := current.(codexContextRejection); ok && marker.CodexContextRejectedBeforeOutput() {
-			markerFound = true
-		}
-		if marker, ok := current.(interface{ NoReplay() bool }); ok && marker.NoReplay() {
-			noReplay = true
-		}
-		if _, ok := current.(interface{ NoReplay() }); ok {
-			noReplay = true
-		}
-		if multi, ok := current.(interface{ Unwrap() []error }); ok {
-			children := multi.Unwrap()
-			if len(pending)+len(children) > 128-visited-1 {
-				return false
-			}
-			pending = append(pending, children...)
-		}
-		if wrapped, ok := current.(interface{ Unwrap() error }); ok {
-			if len(pending) >= 128-visited-1 {
-				return false
-			}
-			pending = append(pending, wrapped.Unwrap())
-		}
-	}
-	return markerFound && !noReplay
+	return provauth.CodexContextRejectedBeforeOutput(err)
 }
 
-func comparableError(err error) (comparable bool) {
-	defer func() {
-		if recover() != nil {
-			comparable = false
-		}
-	}()
-	_ = map[error]struct{}{err: {}}
-	return true
+func cloneRecoveryAttachments(attachments []message.Attachment) []message.Attachment {
+	return provauth.CloneRecoveryAttachments(attachments)
+}
+
+func retainHistoryBoundary(msgs []message.Message, userID string) (int, bool) {
+	return provauth.RetainHistoryBoundary(msgs, userID)
 }
 
 func (a *sessionAgent) snapshotCodexRecovery(call SessionAgentCall, sess session.Session) *codexRecoveryState {
@@ -238,31 +192,10 @@ func (a *sessionAgent) recoverCodexContext(ctx context.Context, call SessionAgen
 	return continuation, true, nil
 }
 
-func cloneRecoveryAttachments(attachments []message.Attachment) []message.Attachment {
-	if attachments == nil {
-		return nil
-	}
-	cloned := make([]message.Attachment, len(attachments))
-	for i, attachment := range attachments {
-		cloned[i] = attachment
-		cloned[i].Content = append([]byte(nil), attachment.Content...)
-	}
-	return cloned
-}
-
 func addRecoveryUsage(state *codexRecoveryState, usage fantasy.Usage) {
 	if state != nil {
 		state.Spent.Add(provauth.AddStepUsageTokens(0, usage))
 	}
-}
-
-func retainHistoryBoundary(msgs []message.Message, userID string) (int, bool) {
-	for i := range msgs {
-		if msgs[i].ID == userID {
-			return i, true
-		}
-	}
-	return 0, false
 }
 
 // cleanupUncommittedSummary, recoveryInputCapacity and
