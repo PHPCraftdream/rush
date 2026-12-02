@@ -598,3 +598,33 @@ func TestReleaseChildDriverIfScopeClosed_Decisions(t *testing.T) {
 		require.Empty(t, host.released)
 	})
 }
+
+// TestHandleDeadline_PausedEntryDoesNotTick pins the pause half of the stale
+// predicate: an entry whose no-progress backoff is exhausted (paused) must not
+// tick or arm again on a stray deadline; only RecordProgress resumes it.
+func TestHandleDeadline_PausedEntryDoesNotTick(t *testing.T) {
+	const root = "paused-root"
+	wake := func(context.Context, string, bool) error { return nil }
+	reg := NewRegistry()
+	host := deadlineHost(true, &fakeAgent{})
+	cfg := DefaultConfig()
+	cfg.Interval = time.Minute
+	reg.SetNextGenerationForTest(1)
+	reg.SeedStateForTest(root, func(sv *StateView) {
+		sv.Config = cfg
+		sv.Interval = cfg.Interval
+		sv.Generation = 1
+		sv.TickCount = cfg.MaxNoProgress
+		sv.Paused = true
+	})
+
+	reg.HandleDeadline(root, 1, host, wake)
+
+	st, ok := reg.StateForTest(root)
+	require.True(t, ok, "a paused entry is kept, not dropped")
+	require.True(t, st.Paused, "only RecordProgress resumes a paused entry")
+	require.Equal(t, cfg.MaxNoProgress, st.TickCount, "a stray deadline is not another no-progress tick")
+	require.Equal(t, uint64(1), st.Generation, "the generation is untouched")
+	require.Zero(t, host.armedCount, "a paused entry arms no next deadline")
+	require.Empty(t, host.firedGen, "no callback fires for a paused entry")
+}
