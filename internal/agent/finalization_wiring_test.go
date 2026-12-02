@@ -11,6 +11,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -55,7 +56,7 @@ func newFinalizationWiringAssembled(t *testing.T, env fakeEnv, stub *finalizatio
 		debtFacts:   debt,
 		settler:     session.NewFinalizationDebtStore(env.conn),
 		cancel:      finalize.NewFinalizationCancelRegistry(),
-		poll:        defaultSupervisionInterval(),
+		poll:        supervision.DefaultInterval,
 	}
 }
 

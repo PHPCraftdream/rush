@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 
@@ -192,12 +193,16 @@ func TestPullPendingNotices_RecordsProgressExceptSupervision(t *testing.T) {
 	// A running job keeps the supervision notice deliverable (not voided).
 	a2ClaimJob(t, env.conn, sess.ID, "call-1", false)
 
-	cfg := SupervisionConfig{Enabled: true, Interval: time.Hour, MaxInterval: 4 * time.Hour, MaxNoProgress: 6}
-	coord.supervision.byRoot[sess.ID] = &supervisionState{rootSessionID: sess.ID, cfg: cfg, interval: 2 * time.Hour, tickCount: 2, generation: 1}
+	coord.supervision.SeedStateForTest(sess.ID, func(sv *supervision.StateView) {
+		sv.Config = supervision.Config{Enabled: true, Interval: time.Hour, MaxInterval: 4 * time.Hour, MaxNoProgress: 6}
+		sv.Interval = 2 * time.Hour
+		sv.TickCount = 2
+		sv.Generation = 1
+	})
 	tickCount := func() int {
-		coord.supervision.mu.Lock()
-		defer coord.supervision.mu.Unlock()
-		return coord.supervision.byRoot[sess.ID].tickCount
+		v, ok := coord.supervision.StateForTest(sess.ID)
+		require.True(t, ok, "the supervision state must survive the notice pulls")
+		return v.TickCount
 	}
 
 	require.NoError(t, notices.InsertSessionNotice(ctx, sess.ID, session.NoticeKindSupervision, "check-in", true, ""))
