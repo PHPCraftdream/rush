@@ -57,11 +57,10 @@ type errModel struct {
 }
 
 func (m *errModel) Stream(ctx context.Context, _ fantasy.Call) (fantasy.StreamResponse, error) {
-	if m.blockStarted != nil {
-		if m.streamCalls.Add(1) == 1 {
-			m.blockStarted <- ctx
-			<-m.release
-		}
+	call := m.streamCalls.Add(1)
+	if m.blockStarted != nil && call == 1 {
+		m.blockStarted <- ctx
+		<-m.release
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -84,16 +83,27 @@ func (m *errModel) Provider() string { return "fake" }
 func (m *errModel) Model() string    { return "fake-model" }
 
 type fakeHost struct {
-	sess  *fakeSessions
-	reg   *Registry
-	wg    sync.WaitGroup
-	maxDu time.Duration
+	sess           *fakeSessions
+	reg            *Registry
+	wg             sync.WaitGroup
+	maxDu          time.Duration
+	runWgCalls     atomic.Int32
+	registryBefore func()
 }
 
 func (h *fakeHost) Sessions() session.Service  { return h.sess }
 func (h *fakeHost) MaxDuration() time.Duration { return h.maxDu }
-func (h *fakeHost) RunWg() *sync.WaitGroup     { return &h.wg }
-func (h *fakeHost) Registry() *Registry        { return h.reg }
+func (h *fakeHost) RunWg() *sync.WaitGroup {
+	h.runWgCalls.Add(1)
+	return &h.wg
+}
+
+func (h *fakeHost) Registry() *Registry {
+	if h.registryBefore != nil {
+		h.registryBefore()
+	}
+	return h.reg
+}
 
 func testConfig() Config {
 	m := agentcall.Model{Model: &errModel{}}
@@ -134,6 +144,8 @@ func TestGenerateFallbackTitleTakenNoWrite(t *testing.T) {
 	}
 }
 
+// TestStartRegistersCancellableContext is the live-admission control: reverting
+// Registry.register's terminal check must not break Start-before-CancelAll reaching the provider and being cancelled.
 func TestStartRegistersCancellableContext(t *testing.T) {
 	started := make(chan context.Context, 1)
 	release := make(chan struct{})
@@ -155,6 +167,9 @@ func TestStartRegistersCancellableContext(t *testing.T) {
 	case streamCtx = <-started:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("title goroutine never reached the model stream")
+	}
+	if got := m.streamCalls.Load(); got != 1 {
+		t.Fatalf("provider called %d times before CancelAll, want exactly 1", got)
 	}
 	select {
 	case <-streamCtx.Done():
@@ -183,4 +198,50 @@ func TestStartRegistersCancellableContext(t *testing.T) {
 		t.Fatalf("title goroutine did not exit after release")
 	}
 	h.wg.Wait()
+}
+
+// Reverting Registry.register's terminal refusal makes this late Start reach
+// the provider; its nil return, zero provider calls, and untouched RunWg accessor must then fail.
+func TestStartAfterCancelAllIsRefused(t *testing.T) {
+	m := &errModel{}
+	cfg := Config{SmartModel: agentcall.Model{Model: m}, FastModel: agentcall.Model{Model: m}}
+	h := &fakeHost{sess: &fakeSessions{}, reg: NewRegistry(), maxDu: time.Hour}
+	g := NewGen(h)
+	h.reg.CancelAll()
+
+	done := g.Start(t.Context(), true, "sess-1", "please title me", cfg)
+	if done != nil {
+		t.Fatalf("Start after CancelAll returned a generation channel, want nil")
+	}
+	if got := m.streamCalls.Load(); got != 0 {
+		t.Fatalf("provider called %d times after refused Start, want 0", got)
+	}
+	if got := h.runWgCalls.Load(); got != 0 {
+		t.Fatalf("RunWg accessor called %d times after refused Start, want 0 (no wait-group registration)", got)
+	}
+}
+
+// Reverting admission under the registry mutex makes register win before
+// shutdown here; the provider call, non-nil return, or RunWg access then fails.
+func TestStartRefusedWhenRegistryClosesBeforeRegister(t *testing.T) {
+	m := &errModel{}
+	cfg := Config{SmartModel: agentcall.Model{Model: m}, FastModel: agentcall.Model{Model: m}}
+	r := NewRegistry()
+	h := &fakeHost{sess: &fakeSessions{}, reg: r, maxDu: time.Hour}
+	h.registryBefore = func() {
+		h.registryBefore = nil
+		r.CancelAll()
+	}
+	g := NewGen(h)
+
+	done := g.Start(t.Context(), true, "sess-1", "please title me", cfg)
+	if done != nil {
+		t.Fatalf("Start whose Registry accessor closed registration returned a generation channel, want nil")
+	}
+	if got := m.streamCalls.Load(); got != 0 {
+		t.Fatalf("provider called %d times after ordered refusal, want 0", got)
+	}
+	if got := h.runWgCalls.Load(); got != 0 {
+		t.Fatalf("RunWg accessor called %d times after ordered refusal, want 0 (no wait-group registration)", got)
+	}
 }
