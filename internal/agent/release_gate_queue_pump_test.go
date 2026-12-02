@@ -211,7 +211,7 @@ func TestReleaseGate_2_OSLockHeldPastRetryWindow(t *testing.T) {
 	}
 
 	// Start a detached run that will exhaust retries and enqueue the call.
-	sessionAgent.restartOrphanedWithRetry([]SessionAgentCall{orphanedCall})
+	sessionAgent.RestartOrphanedWithRetry([]SessionAgentCall{orphanedCall})
 
 	// Wait for durable enqueue to complete.
 	time.Sleep(100 * time.Millisecond)
@@ -620,7 +620,7 @@ func TestReleaseGate_9_DoubleFailureNoDuplicate(t *testing.T) {
 		SessionID: sessionID,
 		Prompt:    "call B that will trigger ErrCallAlreadyAttempted",
 	}
-	sessionAgent.restartOrphanedWithRetry([]SessionAgentCall{callB})
+	sessionAgent.RestartOrphanedWithRetry([]SessionAgentCall{callB})
 
 	// Wait for durable enqueue to complete.
 	time.Sleep(100 * time.Millisecond)

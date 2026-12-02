@@ -115,7 +115,7 @@ func TestDrainCall_NeverDurablyEnqueued(t *testing.T) {
 	require.NoError(t, err)
 
 	drain := drainctl.NewDrainCall(SessionAgentCall{SessionID: sess.ID})
-	require.NoError(t, sessionAgent.restartOrphanedWithRetry([]SessionAgentCall{drain}))
+	require.NoError(t, sessionAgent.RestartOrphanedWithRetry([]SessionAgentCall{drain}))
 
 	pending, err := env.sessions.ListPendingRunQueueEntries(ctx)
 	require.NoError(t, err)

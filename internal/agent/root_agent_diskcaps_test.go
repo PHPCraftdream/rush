@@ -54,7 +54,7 @@ func TestBindCoordinatorBatchRuntimeBindings_BindsBuiltRootAgentAndOrphanEnqueue
 		CallOptions:     &CallOptions{DiskBindingID: bindingID, DiskProvider: provider},
 		DiskRequirement: &session.SessionExecutionRequirement{BindingID: bindingID},
 	}
-	require.NoError(t, sa.restartOrphanedWithRetry([]SessionAgentCall{call}))
+	require.NoError(t, sa.RestartOrphanedWithRetry([]SessionAgentCall{call}))
 	owners, _, _ := caps.OwnerDiagnostics()
 	require.Equal(t, 1, owners, "the row-keyed continuation holder must be retained while the durable row waits")
 

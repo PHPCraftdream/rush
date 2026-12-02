@@ -60,7 +60,7 @@ func TestLogicalCallID_RevertCheck(t *testing.T) {
 	initialRows := len(pendingBefore)
 
 	// Restart orphaned - with the fix, this should SKIP re-enqueue
-	err = sa.restartOrphanedWithRetry([]SessionAgentCall{rebuiltCall})
+	err = sa.RestartOrphanedWithRetry([]SessionAgentCall{rebuiltCall})
 	require.NoError(t, err)
 
 	// Verify no new row was created
