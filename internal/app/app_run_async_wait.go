@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/clibridge"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	batchsession "github.com/PHPCraftdream/rush/internal/session"
 	sessionservice "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
@@ -35,6 +36,24 @@ func sleepOrCtxDone(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// retryTransientRead paces a transient store-read failure of the CLI loop: nil
+// after a pause means retry; the error ends the run once the failures outlast
+// cliDBErrorRetryOverallLimit (or the run's context is done).
+func (l *cliLoop) retryTransientRead(start *time.Time, what string, err error) error {
+	if start.IsZero() {
+		*start = time.Now()
+	}
+	if time.Since(*start) > cliDBErrorRetryOverallLimit {
+		fmt.Fprintf(l.errOut(), "rush run: session %q's %s been unreadable for %s (%s); giving up\n",
+			l.sessionID, what, cliDBErrorRetryOverallLimit, err)
+		return err
+	}
+	if !sleepOrCtxDone(l.ctx, cliDBRetryPause) {
+		return l.ctx.Err()
+	}
+	return nil
+}
+
 // cliOpenWorkNamed bounds how many running rows one heartbeat line names.
 const cliOpenWorkNamed = 3
 
@@ -45,7 +64,7 @@ const cliOpenWorkNamed = 3
 // credentials.
 func (l *cliLoop) reviewerDue() bool {
 	return !l.reviewerDone && l.runErr == nil && l.final != nil && l.ctx.Err() == nil &&
-		shouldRunReviewerPass(l.overrides.ModelRole, l.env.Config.Config())
+		apprun.ShouldRunReviewerPass(l.overrides.ModelRole, l.env.Config.Config())
 }
 
 func hasNoReplay(err error) bool {

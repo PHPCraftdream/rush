@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/charmbracelet/x/ansi"
@@ -86,7 +87,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 
 	defer stopSpinner()
 
-	sess, err := resolveRunSession(env, ctx, req.mutationFree(), continueSessionID, useLast)
+	sess, err := apprun.ResolveRunSession(runGateParams(env), ctx, req.mutationFree(), continueSessionID, useLast)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create session for non-interactive mode: %w", err)
 	}
@@ -114,7 +115,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// (2026-09-23, five sessions after a --timeout). Fail-fast callers keep
 	// their immediate-busy contract.
 	if !failIfSessionBusy {
-		if err := drainPendingBeforeRun(env, ctx, sess.ID); err != nil {
+		if err := apprun.DrainPendingBeforeRun(runGateParams(env), ctx, sess.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -537,7 +538,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// unchanged.
 	basis := req.reviewBasis
 	if basis == nil && !req.reviewerTurn && !req.drainTurn && !req.deferReviewer {
-		basis = captureReviewBasis(env, ctx, overrides.ModelRole, prompt, runStart)
+		basis = apprun.CaptureReviewBasis(runGateParams(env), ctx, overrides.ModelRole, prompt, runStart)
 	}
 	loop := &executeRunLoop{
 		env:             env,
@@ -637,10 +638,10 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	reviewerCandidate := resultErr == nil && req.Credentials == nil &&
 		!req.drainTurn && !req.deferReviewer &&
 		!loop.canceledAfterCommit && loop.ctx.Err() == nil &&
-		shouldRunReviewerPass(overrides.ModelRole, env.Config.Config())
+		apprun.ShouldRunReviewerPass(overrides.ModelRole, env.Config.Config())
 	if reviewerCandidate {
 		if source, ok := env.Coord().(agent.ReactionDebtSource); ok {
-			if reviewerPassBlocked(env, ctx, source, sess.ID, stderr) {
+			if apprun.ReviewerPassBlocked(runGateParams(env), ctx, source, sess.ID, stderr) {
 				reviewerCandidate = false
 			}
 		}
@@ -830,71 +831,4 @@ func shellQuoteRunRole(role string) string {
 		return "'" + strings.ReplaceAll(role, "'", `'\''`) + "'"
 	}
 	return role
-}
-
-// RunTimeoutError carries the owned deadline and exact continuation command.
-// CommittedResult reports that the invocation had already finished cleanly
-// (result envelope, no error) before the deadline was noticed: the run exits
-// timed out, but the envelope still carries that committed answer -- the
-// timeout reports how the RUN ended, it never erases a committed turn's
-// outcome (see cliLoop.turnCanceled, which adopts it).
-type RunTimeoutError struct {
-	Cause           *agent.RunTimeoutCause
-	ResumeCommand   string
-	CommittedResult bool
-}
-
-func (e *RunTimeoutError) Error() string { return e.Cause.Error() }
-func (e *RunTimeoutError) Unwrap() error { return e.Cause }
-
-func runResumeRole(role string) string {
-	return shellQuoteRunRole(role)
-}
-
-// classifyRunTimeout maps an owned run deadline onto the timeout exit: the
-// envelope gains the timeout reason/error/resume metadata and the caller gets
-// a *RunTimeoutError. A clean invocation outcome (err == nil with an envelope)
-// keeps its answer in the envelope and is flagged CommittedResult on the
-// error, so the loop can still adopt it; failed or envelope-less turns are
-// never marked committed.
-func classifyRunTimeout(ctx context.Context, final *RunResult, err error, sessionID, role string) (*RunResult, error) {
-	if ctx.Err() == nil {
-		return final, err
-	}
-	resume := ""
-	if sessionID != "" {
-		resume = fmt.Sprintf("rush run --role %s --session %s", runResumeRole(role), sessionID)
-	}
-	// Idempotent: several defers classify (the loop exit, both ExecuteRun
-	// defers). A repeat keeps the error, and so its CommittedResult, but
-	// re-asserts the envelope: the loop's cancel exit may have overwritten
-	// the reason with "canceled" in between.
-	var timeoutErr *RunTimeoutError
-	if errors.As(err, &timeoutErr) {
-		if timeoutErr.ResumeCommand == "" {
-			timeoutErr.ResumeCommand = resume
-		}
-	} else {
-		var cause *agent.RunTimeoutCause
-		if !errors.As(context.Cause(ctx), &cause) {
-			return final, err
-		}
-		committed := err == nil && final != nil
-		timeoutErr = &RunTimeoutError{Cause: cause, ResumeCommand: resume, CommittedResult: committed}
-	}
-	if final == nil {
-		final = &RunResult{SessionID: sessionID, ToolCalls: []ToolCallStat{}}
-	}
-	final.ExitReason = "timeout"
-	final.Error = timeoutErr.Error()
-	final.ResumeCommand = timeoutErr.ResumeCommand
-	return final, timeoutErr
-}
-
-// runTimeoutCommitted reports whether err is the timeout of a run whose turn
-// had already committed a clean result before the deadline was noticed; only
-// such a timeout may be traded for the committed answer.
-func runTimeoutCommitted(err error) bool {
-	var timeoutErr *RunTimeoutError
-	return errors.As(err, &timeoutErr) && timeoutErr.CommittedResult
 }
