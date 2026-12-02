@@ -841,11 +841,11 @@ type AutoTurnHolder interface {
 
 // HoldAutomaticTurns implements AutoTurnHolder.
 func (c *coordinator) HoldAutomaticTurns(sessionID string) (release func()) {
-	return c.arb.hold(sessionID)
+	return c.arb.Hold(sessionID)
 }
 
 // automaticTurnsHeld reports whether a rerun currently holds sessionID's
 // automatic turns.
 func (c *coordinator) automaticTurnsHeld(sessionID string) bool {
-	return c.arb.held(sessionID)
+	return c.arb.Held(sessionID)
 }

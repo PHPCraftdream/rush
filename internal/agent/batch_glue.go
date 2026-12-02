@@ -347,7 +347,7 @@ func (h coordinatorBatchGlueHost) batchGlueAutonomyEnabled() bool {
 }
 
 func (h coordinatorBatchGlueHost) batchGlueArbSnapshot(sessionID string) arbiterSnapshot {
-	return h.coordinator.arb.snapshot(sessionID)
+	return h.coordinator.arb.Snapshot(sessionID)
 }
 
 func (h coordinatorBatchGlueHost) batchGlueDriverHints() *batchDriverHints {
