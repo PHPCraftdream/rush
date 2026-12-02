@@ -23,17 +23,17 @@ import (
 // live state; an open zero gate holds nothing and is swept.
 func TestSweepArbiterEntries_DropsOnlyEntriesThatHoldNothing(t *testing.T) {
 	c := &coordinator{}
-	c.arb.pace("paced", 0, time.Hour, false, batchlife.PaceUncounted)
-	c.arb.pace("streaky", 0, 0, false, drainctl.PacePaidUnreacted)
-	c.arb.resetGate("streaky") // back to an open gate: idle, swept
+	c.arb.Pace("paced", 0, time.Hour, false, batchlife.PaceUncounted)
+	c.arb.Pace("streaky", 0, 0, false, drainctl.PacePaidUnreacted)
+	c.arb.ResetGate("streaky") // back to an open gate: idle, swept
 
 	c.sweepArbiterEntries()
-	require.Contains(t, c.arb.sessionsWithState(), "paced", "a paced gate is live state")
-	require.NotContains(t, c.arb.sessionsWithState(), "streaky", "an open zero gate holds nothing")
+	require.Contains(t, c.arb.SessionsWithState(), "paced", "a paced gate is live state")
+	require.NotContains(t, c.arb.SessionsWithState(), "streaky", "an open zero gate holds nothing")
 
-	c.arb.resetGate("paced")
+	c.arb.ResetGate("paced")
 	c.sweepArbiterEntries()
-	require.NotContains(t, c.arb.sessionsWithState(), "paced")
+	require.NotContains(t, c.arb.SessionsWithState(), "paced")
 }
 
 // TestSweepArbiterEntries_ExpiredPauseWithZeroStreaksIsIdle (R4B-4): a gate
@@ -52,16 +52,16 @@ func TestSweepArbiterEntries_ExpiredPauseWithZeroStreaksIsIdle(t *testing.T) {
 	// The ordinary turn's pause: no debt, no streak. Paced directly on the
 	// arbiter: the legacy route (noteTurnFailed via the ledger's arbPace)
 	// is gone with the ledger.
-	c.arb.pace("failed-turn", 0, drainRetryAfterFailure(), false, batchlife.PaceUncounted)
-	c.arb.pace("refused", 0, 30*time.Minute, true, batchlife.PaceUncounted)
-	c.arb.pace("paid", 0, 0, false, drainctl.PacePaidUnreacted) // one paid streak
-	c.arb.pace("free", 0, 0, false, drainctl.PaceFreeNoTurn)    // one free streak
+	c.arb.Pace("failed-turn", 0, drainRetryAfterFailure(), false, batchlife.PaceUncounted)
+	c.arb.Pace("refused", 0, 30*time.Minute, true, batchlife.PaceUncounted)
+	c.arb.Pace("paid", 0, 0, false, drainctl.PacePaidUnreacted) // one paid streak
+	c.arb.Pace("free", 0, 0, false, drainctl.PaceFreeNoTurn)    // one free streak
 
-	require.Len(t, c.arb.sessionsWithState(), 4, "pauses still running (and streaks) keep their entries")
+	require.Len(t, c.arb.SessionsWithState(), 4, "pauses still running (and streaks) keep their entries")
 
 	// Two hours later the plain pauses are over; the streak entries stay.
 	c.sweepArbiterEntriesAt(now.Add(2 * time.Hour))
-	alive := c.arb.sessionsWithState()
+	alive := c.arb.SessionsWithState()
 	require.NotContains(t, alive, "failed-turn", "the failed turn's pause is over")
 	require.NotContains(t, alive, "refused", "and the refusal's")
 	require.Contains(t, alive, "paid", "a streak is live state")
