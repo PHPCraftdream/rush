@@ -2,18 +2,20 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/toolset"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -22,11 +24,11 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
-	"github.com/PHPCraftdream/rush/internal/session"
-	sessionbatch "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	mcpoutput "github.com/PHPCraftdream/rush/internal/session/state/mcpoutput"
-	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
+	"github.com/PHPCraftdream/rush/internal/store/filetracker"
+	"github.com/PHPCraftdream/rush/internal/store/history"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // finishToolAssembly is the final construction boundary. Flag OFF (no batch
@@ -38,7 +40,7 @@ import (
 // grant list: batchinst.ControlAvailability over the final filtered tools and
 // AllowedTools, computed once in buildPolicyTools.
 func (c *coordinator) finishToolAssembly(ctx context.Context, filteredTools []fantasy.AgentTool, hookRunner *hooks.Runner, isSubAgent bool, allowed []string, configs ...*config.Config) (toolwrap.PolicyToolBuild, error) {
-	return newToolsComponent(c).finishToolAssembly(ctx, filteredTools, hookRunner, isSubAgent, allowed, configs...)
+	return toolset.NewComponent(newToolsComponent(c)).FinishToolAssembly(ctx, filteredTools, hookRunner, isSubAgent, allowed, configs...)
 }
 
 // SessionAgent and tool-slice construction, including worker sub-agent
@@ -46,10 +48,13 @@ func (c *coordinator) finishToolAssembly(ctx context.Context, filteredTools []fa
 // bodies unchanged.
 
 func (c *coordinator) buildAgent(ctx context.Context, prompt *prompt.Prompt, agent config.Agent, isSubAgent bool) (SessionAgent, error) {
-	return newToolsComponent(c).buildAgent(ctx, prompt, agent, isSubAgent)
+	return toolset.NewComponent(newToolsComponent(c)).BuildAgent(ctx, prompt, agent, isSubAgent)
 }
 
-var workerToolNames = modelkit.WorkerToolNames()
+// workerToolNames is a fresh copy of the worker toolset layering base;
+// the authoritative table moved to internal/agent/runtime/exec/toolset
+// (task #114 phase 2).
+var workerToolNames = toolset.WorkerToolNames()
 
 // orchestratorStrippedToolNames are REMOVED from the top-level coder's
 // AllowedTools when workerSubAgentActive(cfg) is true (worker configured AND
@@ -65,7 +70,7 @@ var workerToolNames = modelkit.WorkerToolNames()
 // checking a worker's report. The resulting hole — bash can still write
 // files via sed, cat >, redirection — is accepted KNOWINGLY: it turns an
 // accidental edit into a deliberate act, it does not make the ban airtight.
-var orchestratorStrippedToolNames = []string{"edit", "multiedit", "write"}
+var orchestratorStrippedToolNames = toolset.OrchestratorStrippedToolNames()
 
 // buildToolsAgentConfig returns the config.Agent buildTools should use to
 // resolve AllowedTools for this build. Two mutations, both gated on
@@ -92,14 +97,14 @@ var orchestratorStrippedToolNames = []string{"edit", "multiedit", "write"}
 // the prompt/model chosen for the SAME call instead of with the shared
 // activeModelRole field.
 func (c *coordinator) buildToolsAgentConfigForCall(ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) config.Agent {
-	return newToolsComponent(c).buildToolsAgentConfigForCall(ctx, cfg, agent, isSubAgent)
+	return toolset.NewComponent(newToolsComponent(c)).BuildToolsAgentConfigForCall(ctx, cfg, agent, isSubAgent)
 }
 
 // buildToolsAgentConfig is the legacy, context-less form of
 // buildToolsAgentConfigForCall, kept for direct tests: it behaves exactly
 // like a caller whose context carries no CallOptions.
 func (c *coordinator) buildToolsAgentConfig(cfg *config.Config, agent config.Agent, isSubAgent bool) config.Agent {
-	return newToolsComponent(c).buildToolsAgentConfig(cfg, agent, isSubAgent)
+	return toolset.NewComponent(newToolsComponent(c)).BuildToolsAgentConfig(cfg, agent, isSubAgent)
 }
 
 // applyCallDisableSubAgents implements the per-call `--agents single`
@@ -119,49 +124,22 @@ func (c *coordinator) buildToolsAgentConfig(cfg *config.Config, agent config.Age
 // there, so only agentic_fetch stays stripped. A context without
 // CallOptions (legacy callers) changes nothing.
 func (c *coordinator) applyCallDisableSubAgents(ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) config.Agent {
-	return newToolsComponent(c).applyCallDisableSubAgents(ctx, cfg, agent, isSubAgent)
+	return toolset.NewComponent(newToolsComponent(c)).ApplyCallDisableSubAgents(ctx, cfg, agent, isSubAgent)
 }
 
-// folderScopeLegacyFileTools are the single-target file tools a scoped
-// call never sees: the fs_* family replaces all of them, with batch
-// items in place of the single path parameter.
-var folderScopeLegacyFileTools = map[string]struct{}{
-	tools.ViewToolName: {}, tools.GlobToolName: {}, tools.GrepToolName: {},
-	tools.LSToolName: {}, tools.WriteToolName: {}, tools.EditToolName: {},
-	tools.MultiEditToolName: {},
-}
+// folderScopeLegacyFileTools moved to internal/agent/runtime/exec/toolset
+// (task #114 phase 2; root reads it via the package-local table there).
 
-// folderScopeEscapeHatchTools read or write outside any path policy a
-// folder scope can express, so a scoped call never sees them: download
-// writes arbitrary paths, git_read reads the whole repository, rush_logs
-// reads the host log, the MCP resource tools would expose whatever the
-// configured servers serve, and agentic_fetch builds its own unscooped
-// view/glob/grep in a temp dir.
-var folderScopeEscapeHatchTools = map[string]struct{}{
-	tools.DownloadToolName: {}, tools.GitReadToolName: {},
-	tools.AgenticFetchToolName: {}, tools.ListMCPResourcesToolName: {},
-	tools.ReadMCPResourceToolName: {},
-	tools.RushLogsToolName:        {},
-}
+// folderScopeEscapeHatchTools moved to internal/agent/runtime/exec/toolset
+// (task #114 phase 2).
 
-// folderScopeOpForTool maps each fs_* tool to the single operation that
-// gates its presence in a scoped toolset. fs_write is the one
-// exception: it appears when EITHER create or overwrite is granted,
-// because its per-item check picks the operation by path existence.
-var folderScopeOpForTool = tools.FolderScopeToolOperations()
+// folderScopeOpForTool is a fresh copy of the fs_*-to-operation gate map;
+// the authoritative table moved to internal/agent/runtime/exec/toolset
+// (task #114 phase 2).
+var folderScopeOpForTool = toolset.FolderScopeOpForTool()
 
-// withoutFolderScopeTools drops every fs_* tool from agent.AllowedTools.
-func withoutFolderScopeTools(agent config.Agent) config.Agent {
-	kept := make([]string, 0, len(agent.AllowedTools))
-	for _, name := range agent.AllowedTools {
-		if _, ok := folderScopeOpForTool[name]; ok || name == tools.FSWriteToolName {
-			continue
-		}
-		kept = append(kept, name)
-	}
-	agent.AllowedTools = kept
-	return agent
-}
+// withoutFolderScopeTools moved to internal/agent/runtime/exec/toolset
+// (task #114 pure move; body preserved as toolset.WithoutFolderScopeTools).
 
 // applyCallFolderScope implements the per-call scoped filesystem
 // toolset: when ctx carries CallOptions.FolderScope, the agent's
@@ -181,64 +159,14 @@ func withoutFolderScopeTools(agent config.Agent) config.Agent {
 // agent delegation tool and so on -- are untouched: the scope narrows
 // the filesystem surface, not the conversation.
 func (c *coordinator) applyCallFolderScope(ctx context.Context, agent config.Agent) config.Agent {
-	return newToolsComponent(c).applyCallFolderScope(ctx, agent)
+	return toolset.NewComponent(newToolsComponent(c)).ApplyCallFolderScope(ctx, agent)
 }
 
-// noRealWorkspaceForbiddenTools are the tools that can never be offered
-// on a config whose Options.NoRealWorkspace is set (sdk.ModeLibrary with
-// no WorkingDir): every legacy tool that reads or writes the real host
-// filesystem via c.cfg.WorkingDir() -- for such a session, the synthetic
-// library sentinel, not a sandbox -- plus every command-executing and
-// arbitrary-write tool. rush_logs belongs here too (R15-1, P0, SDK
-// review round 15): its log path is filepath.Join(Options.DataDirectory,
-// "logs", "rush.log"), which collapses to the RELATIVE "logs/rush.log"
-// when DataDirectory is empty and is then resolved against the HOST
-// process's own working directory by a plain os.Stat/os.Open -- no
-// WorkingDir, DiskProvider, or FolderScope seam involved. git_read
-// belongs here too (R15-2, P1, SDK review round 15): it runs
-// the real `git` binary as an OS subprocess with cmd.Dir set to
-// c.cfg.WorkingDir() (internal/agent/tools/git_read.go) -- for such a
-// session, the synthetic library sentinel, a real OS-interpreted host
-// path, so a git repository that happens to exist at that path would
-// have its status/diff/log/show/blame data read and sent to the
-// provider. It never goes through a DiskProvider at all, so the fs_*
-// custom-provider opt-in does not apply to it. agentic_fetch is listed
-// explicitly as well (R14-7, P3, round-15 review follow-up): it was
-// previously only INCIDENTALLY safe -- absent from workerToolNames and
-// folderScopeOpForTool, so no existing per-call layering re-added it --
-// and floor membership makes that denial unconditional rather than
-// dependent on two unrelated positive re-add lists. This is the
-// floor behind Options.DisabledTools
-// (sdk.libraryEphemeralDisabledTools): the disabled list only filters
-// the INITIAL AllowedTools, but per-call layering appends afterwards --
-// R14-1 (P0, SDK review round 14) found buildToolsAgentConfigForCall
-// re-adding write/bash/download (workerToolNames) on an ephemeral
-// worker sub-agent with no check against the disabled list at all.
-var noRealWorkspaceForbiddenTools = map[string]struct{}{
-	tools.BashToolName: {}, tools.RunCommandToolName: {}, tools.DownloadToolName: {},
-	tools.EditToolName: {}, tools.MultiEditToolName: {}, tools.WriteToolName: {},
-	tools.ViewToolName: {}, tools.GlobToolName: {}, tools.GrepToolName: {},
-	tools.LSToolName:           {},
-	tools.RushLogsToolName:     {},
-	tools.GitReadToolName:      {},
-	tools.AgenticFetchToolName: {},
-}
+// noRealWorkspaceForbiddenTools moved to internal/agent/runtime/exec/toolset
+// (task #114 phase 2).
 
-// noRealWorkspaceScopedFSTools is the fs_* family's contribution to the
-// same floor. Unlike the legacy tools above, the fs_* family has a
-// legitimate opt-in on a no-real-workspace session: a call supplying a
-// CUSTOM DiskProvider (not nil and not tools.OSDisk()) backs every fs_*
-// operation with caller-supplied storage, and applyCallFolderScope has
-// already scoped it. When the call carries no custom provider, fs_*
-// normalizes to the real OS disk, so the floor strips the whole family
-// too (internal/app's ExecuteRun already refuses such calls outright
-// for sdk callers -- R14-2; this is the coordinator-side backstop for
-// direct internal callers).
-var noRealWorkspaceScopedFSTools = map[string]struct{}{
-	tools.FSListToolName: {}, tools.FSFindToolName: {}, tools.FSGrepToolName: {},
-	tools.FSReadToolName: {}, tools.FSWriteToolName: {}, tools.FSReplaceToolName: {},
-	tools.FSWriteLinesToolName: {}, tools.FSDeleteToolName: {},
-}
+// noRealWorkspaceScopedFSTools moved to internal/agent/runtime/exec/toolset
+// (task #114 phase 2).
 
 // applyNoRealWorkspaceToolFloor is buildTools' FINAL AllowedTools
 // filter (R14-1, P0, SDK review round 14): it runs after
@@ -251,7 +179,7 @@ var noRealWorkspaceScopedFSTools = map[string]struct{}{
 // custom provider keeps the scoped family usable (the README's
 // opt-in), nil or the real OSDisk strips it alongside the rest.
 func (c *coordinator) applyNoRealWorkspaceToolFloor(cfg *config.Config, agent config.Agent, disk tools.DiskProvider) config.Agent {
-	return newToolsComponent(c).applyNoRealWorkspaceToolFloor(cfg, agent, disk)
+	return toolset.NewComponent(newToolsComponent(c)).ApplyNoRealWorkspaceToolFloor(cfg, agent, disk)
 }
 
 // rejectScopedCallOnCLIProvider refuses a folder-scoped call whose
@@ -262,13 +190,12 @@ func (c *coordinator) applyNoRealWorkspaceToolFloor(cfg *config.Config, agent co
 // hard error so it fires BEFORE any provider traffic or subprocess spawn.
 // Unscoped calls and non-CLI providers pass untouched.
 func (c *coordinator) rejectScopedCallOnCLIProvider(ctx context.Context, role string, providerCfg config.ProviderConfig) error {
-	return newToolsComponent(c).rejectScopedCallOnCLIProvider(ctx, role, providerCfg)
+	return toolset.NewComponent(newToolsComponent(c)).RejectScopedCallOnCLIProvider(ctx, role, providerCfg)
 }
 
-// nestedAgentToolWarnOnce rate-limits the task #1050 nested-delegation
-// warning below to once per process, since a misconfigured task agent
-// would otherwise log on every buildTools call for every sub-agent turn.
-var nestedAgentToolWarnOnce sync.Once
+// nestedAgentToolWarnOnce moved to internal/agent/runtime/exec/toolset
+// (task #114 phase 2; it rate-limits the nested-delegation warning in
+// toolset.Component.BuildPolicyTools).
 
 // buildTools builds the tool slice for agent. cfg is the pinned
 // *config.Config the caller captured for this whole buildAgent call (task
@@ -304,17 +231,17 @@ var nestedAgentToolWarnOnce sync.Once
 // with SetTools; only UpdateModels (which strips CallOptions from its ctx
 // first) may publish a global toolset.
 func (c *coordinator) buildTools(ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) ([]fantasy.AgentTool, error) {
-	return newToolsComponent(c).buildTools(ctx, cfg, agent, isSubAgent)
+	return toolset.NewComponent(newToolsComponent(c)).BuildTools(ctx, cfg, agent, isSubAgent)
 }
 
 func (c *coordinator) buildPolicyTools(ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) (toolwrap.PolicyToolBuild, error) {
-	return newToolsComponent(c).buildPolicyTools(ctx, cfg, agent, isSubAgent)
+	return toolset.NewComponent(newToolsComponent(c)).BuildPolicyTools(ctx, cfg, agent, isSubAgent)
 }
 
 // sharedBuildScopeFor lazily creates the coordinator-level build scope for
 // tool assemblies without trusted call state (the shared session toolset).
 func (c *coordinator) sharedBuildScopeFor() *buildResourceScope {
-	return newToolsComponent(c).sharedBuildScopeFor()
+	return toolset.NewComponent(newToolsComponent(c)).SharedBuildScopeFor()
 }
 
 // Reviewer-role tool gating: the read-only filter for a call whose
@@ -322,41 +249,18 @@ func (c *coordinator) sharedBuildScopeFor() *buildResourceScope {
 // coordinator_tools.go's other per-call filters (DisableSubAgents, folder
 // scope) so the ordering between them is visible at the buildTools call site.
 
-// reviewerReadOnlyToolNames: the only tools a reviewer-role top-level call may hold.
-var reviewerReadOnlyToolNames = []string{
-	tools.ViewToolName, tools.GrepToolName, tools.GlobToolName, tools.LSToolName,
-	tools.GitReadToolName, tools.ReadDelegationTranscriptToolName,
-	tools.FSReadToolName, tools.FSListToolName, tools.FSFindToolName, tools.FSGrepToolName,
-}
+// reviewerReadOnlyToolNames is a fresh copy of the reviewer read-only
+// tool allowlist; the authoritative table moved to
+// internal/agent/runtime/exec/toolset (task #114 phase 2).
+var reviewerReadOnlyToolNames = toolset.ReviewerReadOnlyToolNames()
 
 // ReviewerReadOnlyToolNames returns a copy of the read-only tool names a
 // reviewer-role call may hold; external intake uses it as the read-only class.
 func ReviewerReadOnlyToolNames() []string { return slices.Clone(reviewerReadOnlyToolNames) }
 
-// applyCallReviewerReadOnly narrows a reviewer-role top-level call to the
-// read-only tool names in reviewerReadOnlyToolNames. The gate is the per-call
-// CallOptions role, exactly like applyCallDisableSubAgents: a context without
-// CallOptions, a non-reviewer role, or a sub-agent changes nothing.
-//
-// It MUST run after applyCallFolderScope: a scoped call's grants re-add fs_*
-// tools to the list, and the read-only filter has to see that final list to
-// drop fs_write again. MCP is dropped wholesale -- an external filesystem MCP
-// server would read whatever the scope denied.
-func applyCallReviewerReadOnly(ctx context.Context, agent config.Agent, isSubAgent bool) config.Agent {
-	opts := callOptionsFrom(ctx)
-	if opts == nil || opts.ModelRole != config.SelectedModelTypeReviewer || isSubAgent {
-		return agent
-	}
-	allowed := make([]string, 0, len(reviewerReadOnlyToolNames))
-	for _, name := range agent.AllowedTools {
-		if slices.Contains(reviewerReadOnlyToolNames, name) {
-			allowed = append(allowed, name)
-		}
-	}
-	agent.AllowedTools = allowed
-	agent.AllowedMCP = map[string][]string{}
-	return agent
-}
+// applyCallReviewerReadOnly moved to internal/agent/runtime/exec/toolset
+// (task #114 pure move; body preserved as toolset.ApplyCallReviewerReadOnly);
+// see that function for the preserved doc comment body.
 
 // Coordinator-side implementation of tools.WakeControl — the
 // wakein/wakeon/loop/wake_list/wake_cancel tool family (stage 4c of
@@ -529,6 +433,10 @@ func (c *coordinator) mcpOutputAccess() *tools.MCPOutputAccess {
 	return access
 }
 
+// admitMCPOutputSources marks every concrete tools.Tool in the final slice
+// as an allowed MCP output source (kept in root: mcp_output_access_test.go
+// calls it directly; the component-side caller moved to toolset in
+// task #114 phase 2).
 func admitMCPOutputSources(access *tools.MCPOutputAccess, final []fantasy.AgentTool) {
 	for _, tool := range final {
 		if source, ok := tool.(*tools.Tool); ok {
@@ -539,331 +447,330 @@ func admitMCPOutputSources(access *tools.MCPOutputAccess, final []fantasy.AgentT
 
 func (c *coordinator) Cfg() *config.ConfigStore { return c.cfg }
 
+// ----------------------------------------------------------------------------
+// toolset.Host implementation (task #114 phase 2). The agent/toolset build
+// component itself moved to internal/agent/runtime/exec/toolset
+// (toolset.Component); this adapter keeps the root-only couplings: the
+// coordinator's private fields, the SessionAgentOptions composite literal
+// with its private diskCaps field, and the batch-bound assembly branch with
+// its BatchInvocation/roleConfig coupling.
+// ----------------------------------------------------------------------------
+
+// newToolsComponent returns the toolset.Host port implementation bound to c.
+func newToolsComponent(c *coordinator) toolset.Host {
+	return coordinatorToolsHost{coordinator: c}
+}
+
+type coordinatorToolsHost struct{ coordinator *coordinator }
+
+// --- toolset.CallPolicyPort ---
+// (WorkerSubAgentActiveForCall below also serves the per-call filter
+// functions' former FilterPort; the FilterPort interface itself was
+// dissolved so the component exposes exactly three ports.)
+
+func (h coordinatorToolsHost) WorkerSubAgentActiveForCall(ctx context.Context, cfg *config.Config) bool {
+	return h.coordinator.workerSubAgentActiveForCall(ctx, cfg)
+}
+
+func (h coordinatorToolsHost) SharedBuildScopeMu() *sync.Mutex {
+	return &h.coordinator.sharedBuildScopeMu
+}
+
+func (h coordinatorToolsHost) SharedBuildScope() *buildResourceScope {
+	return h.coordinator.sharedBuildScope
+}
+
+func (h coordinatorToolsHost) SetSharedBuildScope(s *buildResourceScope) {
+	h.coordinator.sharedBuildScope = s
+}
+
+func (h coordinatorToolsHost) BatchBound() bool {
+	return coordinatorBatchBindingFor(h.coordinator) != nil
+}
+
+func (h coordinatorToolsHost) BatchControlsBound() bool {
+	bind := coordinatorBatchBindingFor(h.coordinator)
+	return bind != nil && bind.controls != nil
+}
+
+func (h coordinatorToolsHost) BatchWorkTarget(name string) bool {
+	return batchWorkTarget(name)
+}
+
+// --- toolset.AgentBuildPort ---
+
+func (h coordinatorToolsHost) ConfigStore() *config.ConfigStore { return h.coordinator.cfg }
+
+func (h coordinatorToolsHost) BuildAgentModels(ctx context.Context, cfg *config.Config, isSubAgent bool) (agentcall.Model, agentcall.Model, error) {
+	return h.coordinator.buildAgentModelsFromCfg(ctx, cfg, isSubAgent)
+}
+
+func (h coordinatorToolsHost) HasCallCredentials(ctx context.Context) bool {
+	return callCredentialsFrom(ctx) != nil
+}
+
+func (h coordinatorToolsHost) CredentialProviderConfig(ctx context.Context, provider string) (config.ProviderConfig, bool) {
+	if creds := callCredentialsFrom(ctx); creds != nil {
+		if cred, ok := creds.Credential(provider); ok {
+			return credentialProviderConfig(cred), true
+		}
+	}
+	return config.ProviderConfig{}, false
+}
+
+func (h coordinatorToolsHost) Permissions() permission.Service { return h.coordinator.permissions }
+
+func (h coordinatorToolsHost) Sessions() coresession.Service { return h.coordinator.sessions }
+func (h coordinatorToolsHost) Messages() message.Service     { return h.coordinator.messages }
+func (h coordinatorToolsHost) Notify() pubsub.Publisher[notify.Notification] {
+	return h.coordinator.notify
+}
+
+func (h coordinatorToolsHost) ReadyGate(ctx context.Context) *agentcall.ReadyGate {
+	return &h.coordinator.readyWg
+}
+
+func (h coordinatorToolsHost) DefaultCheckpointInterval() time.Duration {
+	return defaultCheckpointInterval
+}
+
+// BuildSessionAgent maps the child-computed spec onto the root
+// SessionAgentOptions literal. It is here because SessionAgentOptions has
+// the private diskCaps field (R12-H2b §2.4: nil on bare fixtures) and the
+// coordinator-owned Coord/OnSessionIdle wiring.
+func (h coordinatorToolsHost) BuildSessionAgent(spec toolset.SessionAgentSpec) agentcall.SessionAgent {
+	return NewSessionAgent(SessionAgentOptions{
+		diskCaps:             h.coordinator.diskCaps,
+		SmartModel:           spec.SmartModel,
+		FastModel:            spec.FastModel,
+		SystemPromptPrefix:   spec.SystemPromptPrefix,
+		IsSubAgent:           spec.IsSubAgent,
+		DisableAutoSummarize: spec.DisableAutoSummarize,
+		IsYolo:               spec.IsYolo,
+		Sessions:             spec.Sessions,
+		Messages:             spec.Messages,
+		Tools:                nil,
+		Config:               spec.Config,
+		Notify:               spec.Notify,
+		StreamIdleTimeout:    spec.StreamIdleTimeout,
+		ToolMaxDuration:      spec.ToolMaxDuration,
+		DataDirectory:        spec.DataDirectory,
+		RunAllowlists:        spec.RunAllowlists,
+		Coord:                coordinatorPortFrom(h.coordinator),
+		// Phase 3's by-construction release trigger (sessionAgent.
+		// onSessionIdle's doc, docs/plans/2026-09-28-async-phase3-spec.md
+		// orchestrator decision item 1) PLUS supervision's turn-end deadline
+		// push (supervision.go's onSessionIdleHook) -- wired identically for
+		// the root agent and every delegated child driver, since BuildAgent
+		// builds both; both callees are no-ops for a session with nothing to
+		// react to.
+		OnSessionIdle:      h.coordinator.onSessionIdleHook,
+		RestrictedRuns:     spec.RestrictedRuns,
+		CheckpointInterval: spec.CheckpointInterval, // Fork patch: batch 8
+	})
+}
+
+// --- toolset.ToolAssemblyPort ---
+
+func (h coordinatorToolsHost) AgentTool(ctx context.Context) (fantasy.AgentTool, error) {
+	return h.coordinator.agentTool(ctx)
+}
+
+func (h coordinatorToolsHost) AgenticFetchTool(ctx context.Context, client *http.Client) (fantasy.AgentTool, error) {
+	return h.coordinator.agenticFetchTool(ctx, client)
+}
+
+func (h coordinatorToolsHost) MCP() toolset.MCPBundle {
+	return toolset.MCPBundle{Owner: h.coordinator.mcpOwner, OutputAccess: h.coordinator.mcpOutputAccess()}
+}
+
+func (h coordinatorToolsHost) History() history.Service { return h.coordinator.history }
+
+func (h coordinatorToolsHost) Filetracker() filetracker.Service { return h.coordinator.filetracker }
+
+func (h coordinatorToolsHost) Skills() toolset.SkillSources {
+	return toolset.SkillSources{All: h.coordinator.allSkills, Active: h.coordinator.activeSkills, Tracker: h.coordinator.skillTracker}
+}
+
+func (h coordinatorToolsHost) Background() *shellbg.BackgroundShellManager {
+	return h.coordinator.background
+}
+
+func (h coordinatorToolsHost) NotifyBackgroundJobDone(sessionID string, sh *shellbg.BackgroundShell) {
+	h.coordinator.notifyBackgroundJobDone(sessionID, sh)
+}
+
+func (h coordinatorToolsHost) AgentControl() tools.AgentControl { return h.coordinator }
+func (h coordinatorToolsHost) WakeControl() tools.WakeControl   { return h.coordinator }
+func (h coordinatorToolsHost) AwaitControl() tools.AwaitControl { return h.coordinator }
+
+// FinishBatchBoundAssembly is finishToolAssembly's batch-bound branch
+// (moved verbatim from internal/agent/tools_component.go, task #114 phase
+// 2; it stays root because of the batchCoordinatorBinding handle,
+// newBatchIngressShell/newBatchWorkToolBuildForContext, and
+// BatchInvocation's private roleConfig field). Flag ON: hooks and
+// restrictions run once here, then every batch-admissible work tool is
+// re-armed through the ONE authority (batchRuntime.Invoke) and the old
+// async/stall wrappers are NOT installed. Precondition: BatchBound() true.
+func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filteredTools []fantasy.AgentTool, hookRunner *hooks.Runner, isSubAgent bool, allowed []string, cfg *config.Config) (toolwrap.PolicyToolBuild, error) {
+	bind := coordinatorBatchBindingFor(h.coordinator)
+	if bind == nil {
+		// Defensive: the child only dispatches here when BatchBound() holds.
+		return toolwrap.PolicyToolBuild{}, fmt.Errorf("FinishBatchBoundAssembly called without a batch binding")
+	}
+	allowedControls := allowed
+	if toolwrap.RoleToolsConstrained(ctx) {
+		allowedControls = toolwrap.FilterRoleToolNames(ctx, allowed)
+	}
+	filteredTools = modelcontrol.WithoutPlaceholders(filteredTools)
+	filteredTools = toolwrap.DecoratePolicyTools(filteredTools, toolwrap.RestrictedRunAuthorizer(h.coordinator.permissions), hookRunner, isSubAgent)
+	filteredTools = toolwrap.FilterRoleContractTools(ctx, filteredTools)
+	buildCtx := ctx
+	if current := toolwrap.RoleContractFromContext(ctx); current != nil {
+		buildCtx = toolwrap.WithRoleToolContract(buildCtx, current)
+	}
+	inheritedContracts := toolwrap.RoleContractsForTools(filteredTools)
+	if current := toolwrap.RoleContractFromContext(buildCtx); current != nil && !toolwrap.HasRoleContract(inheritedContracts, current) {
+		inheritedContracts = append(inheritedContracts, current.Clone())
+	}
+	roleContract := toolwrap.RoleContractForToolBuild(buildCtx, filteredTools)
+	if roleContract != nil {
+		buildCtx = toolwrap.WithRoleToolContract(buildCtx, roleContract)
+	}
+	scope := callBuildScopeFrom(ctx)
+	if scope == nil {
+		if opts := callOptionsFrom(ctx); opts != nil && tools.IsCustomDiskProvider(opts.DiskProvider) {
+			return toolwrap.PolicyToolBuild{}, ErrDiskProviderUnavailable
+		}
+	}
+	shared := scope == nil
+	if shared {
+		scope = newBuildResourceScope()
+		defer scope.Close()
+	}
+	failBuildScope := func(err error) (toolwrap.PolicyToolBuild, error) {
+		if !shared {
+			scope.Close()
+		}
+		return toolwrap.PolicyToolBuild{}, err
+	}
+	var built toolwrap.PolicyToolBuild
+	if shared {
+		built = toolwrap.NewPolicyToolBuildForContext(buildCtx, filteredTools)
+		fingerprint := installwire.ToolsetFingerprint(built.Tools)
+		for i := 0; i < len(built.Tools); i++ {
+			tool := built.Tools[i]
+			name := tool.Info().Name
+			if !toolwrap.RoleContractAllowsName(roleContract, name) {
+				built.Tools = append(built.Tools[:i], built.Tools[i+1:]...)
+				i--
+				continue
+			}
+			if name == tools.AskQuestionToolName {
+				built.Tools[i] = batchAgentAskQuestionTool{AgentTool: tool}
+				continue
+			}
+			if !batchWorkTarget(name) {
+				continue
+			}
+			inv := BatchInvocation{Origin: "coordinator", Delivery: batchFamilyDelivery(name), BackgroundEscape: batchEscapeNever, WaiterRank: 0, Policy: batchLeafPolicyContext{RestrictedToolset: fingerprint, RoleContract: agentcall.CloneRoleContractForCall(roleContract)}}
+			if name == tools.BashToolName {
+				if inlineWindowDisabledFor(bind) {
+					inv.Delivery = batchDeliveryChoice{Mode: batchDeliveryDetached}
+				} else {
+					inv.BackgroundEscape = batchEscapeAuto
+					inv.Delivery.Window = installwire.InlineWindow.String()
+				}
+			}
+			built.Tools[i] = newBatchIngressShell(tool, built.Leaves, bind, inv, true)
+		}
+	} else {
+		var err error
+		built, err = newBatchWorkToolBuildForContext(buildCtx, bind, filteredTools, scope, false)
+		if err != nil {
+			return failBuildScope(err)
+		}
+	}
+	if bind.controls != nil && !shared {
+		effectiveControls := make([]string, 0, len(allowedControls))
+		for _, name := range allowedControls {
+			if toolwrap.RoleContractAllowsName(roleContract, name) && toolwrap.RoleContractsAllowName(inheritedContracts, name) {
+				effectiveControls = append(effectiveControls, name)
+			}
+		}
+		requiredControls := make([]string, 0, len(effectiveControls))
+		for _, name := range []string{"batch_run", "batch_add", "batch_status", "batch_output", "batch_stop"} {
+			if slices.Contains(effectiveControls, name) {
+				requiredControls = append(requiredControls, name)
+			}
+		}
+		if len(effectiveControls) > 0 {
+			registry, err := bind.ingress.Registry(built.RegistryID)
+			if err != nil {
+				return failBuildScope(err)
+			}
+			inv := BatchInvocation{
+				RegistryID:       built.RegistryID,
+				Origin:           "coordinator",
+				Delivery:         batchDeliveryChoice{Mode: batchDeliveryDetached},
+				BackgroundEscape: batchEscapeNever,
+				WorkerStopScope:  isSubAgent,
+				roleConfig:       cfg,
+				Policy:           batchLeafPolicyContext{RegistryID: built.RegistryID, RestrictedToolset: installwire.ToolsetFingerprint(built.Tools), RoleContract: agentcall.CloneRoleContractForCall(roleContract)},
+			}
+			inv.SessionID, inv.MessageID = tools.GetSessionFromContext(ctx), tools.GetMessageFromContext(ctx)
+			inv.AgentDepth, inv.AgentDepthSet = DefaultAgentDepth, true
+			if opts := callOptionsFrom(ctx); opts != nil && opts.AgentDepthSet {
+				inv.AgentDepth = opts.MaxAgentDepth
+			}
+			inv.Policy.MessageID, inv.Policy.SupportsImages, inv.Policy.ModelName = inv.MessageID, tools.GetSupportsImagesFromContext(ctx), tools.GetModelNameFromContext(ctx)
+			inv.WaiterRank = batchGroupRankOf(batchGroupDefault)
+			inv.Policy.FolderScope, inv.Policy.RunAllowlist = folderScopeSpecFrom(ctx), runAllowlistSpecFrom(ctx)
+			if opts := callOptionsFrom(ctx); opts != nil && opts.DiskBindingID != "" {
+				inv.Policy.DiskBindingID, inv.Policy.DiskProvider = opts.DiskBindingID, true
+			}
+			controls, err := bind.controls.InstallBatchModelControls(registry, inv)
+			if err != nil {
+				return failBuildScope(err)
+			}
+			for _, control := range controls {
+				name := control.Info().Name
+				if name == tools.AwaitTasksToolName || !slices.Contains(requiredControls, name) {
+					continue
+				}
+				controlContracts := toolwrap.CloneRoleToolContracts(inheritedContracts)
+				if roleContract != nil && !toolwrap.HasRoleContract(controlContracts, roleContract) {
+					controlContracts = append(controlContracts, roleContract.Clone())
+				}
+				guard := toolwrap.NewRoleGuardTool(control, controlContracts)
+				built.Tools = append(built.Tools, toolwrap.WrapToolsWithHooks(toolwrap.WrapToolsWithRestrictedRun([]fantasy.AgentTool{guard}, toolwrap.RestrictedRunAuthorizer(h.coordinator.permissions)), hookRunner, isSubAgent)[0])
+			}
+		}
+		built.Tools = toolwrap.FilterRoleContractTools(buildCtx, built.Tools)
+		for _, name := range requiredControls {
+			present := false
+			for _, tool := range built.Tools {
+				if tool.Info().Name == name {
+					present = true
+					break
+				}
+			}
+			if !present {
+				return failBuildScope(fmt.Errorf("batch control %q was not installed", name))
+			}
+		}
+	}
+	// Controls are installed after leaf admission; canonicalize the final
+	// model-facing set, not just the earlier placeholder/leaf inventory.
+	slices.SortStableFunc(built.Tools, func(a, b fantasy.AgentTool) int {
+		return strings.Compare(a.Info().Name, b.Info().Name)
+	})
+	return built, nil
+}
+
 // InitializePrompt preserves the root-package API used by the web server.
 func InitializePrompt(cfg *config.ConfigStore) (string, error) {
 	return prompt.InitializePrompt(cfg)
 }
 
 var _ agentcall.CoordinatorPort = (*coordinator)(nil)
-
-// Background-job completion notices, Phase-4 autonomous idle-resume, busy
-// queries, and the web bg-shell auto-turn cap. Bodies moved from
-// coordinator_background.go, coordinator_bgshell_cap.go and bgshell_claim.go
-// (the drainComponent/wakeComponent host pattern: the component never holds
-// the raw *coordinator, only the backgroundHost port); those files keep the
-// thin coordinator delegates. The component bodies and their three cohesive
-// child-owned ports (wakePort/shellPort/policyPort) now live in
-// internal/agent/runtime/bground; this adapter stays in the root and
-// satisfies all three ports.
-func newBackgroundComponent(c *coordinator) *bground.BackgroundComponent {
-	host := coordinatorBackgroundHost{coordinator: c}
-	return &bground.BackgroundComponent{Wake: host, Shells: host, Policy: host}
-}
-
-type coordinatorBackgroundHost struct{ coordinator *coordinator }
-
-func (h coordinatorBackgroundHost) CoordinatorIsNil() bool { return h.coordinator == nil }
-func (h coordinatorBackgroundHost) Cfg() *config.ConfigStore {
-	return h.coordinator.cfg
-}
-
-func (h coordinatorBackgroundHost) Sessions() coresession.Service {
-	return h.coordinator.sessions
-}
-
-func (h coordinatorBackgroundHost) SubAgentDrivers() *toolwrap.Registry {
-	return h.coordinator.subAgentDrivers
-}
-
-func (h coordinatorBackgroundHost) AgentBusy() bool {
-	return h.coordinator.currentAgent.IsBusy()
-}
-
-func (h coordinatorBackgroundHost) AgentSessionBusy(sessionID string) bool {
-	return h.coordinator.currentAgent.IsSessionBusy(sessionID)
-}
-
-func (h coordinatorBackgroundHost) NotifyWG() *sync.WaitGroup { return &h.coordinator.notifyWG }
-func (h coordinatorBackgroundHost) NotifyCallbackHook() func(context.Context) {
-	return h.coordinator.notifyCallbackHook
-}
-
-func (h coordinatorBackgroundHost) RecheckWakes() *sync.WaitGroup {
-	return &h.coordinator.recheckWakes
-}
-
-func (h coordinatorBackgroundHost) AdmitCallback(wg *sync.WaitGroup) (context.Context, bool) {
-	return h.coordinator.admitCallback(wg)
-}
-
-func (h coordinatorBackgroundHost) WakeSession(ctx context.Context, sessionID string, fact bool) error {
-	return h.coordinator.wakeSession(ctx, sessionID, fact)
-}
-
-func (h coordinatorBackgroundHost) NoteSubAgentChildRunEnded(sessionID string) {
-	h.coordinator.noteSubAgentChildRunEnded(sessionID)
-}
-
-func (h coordinatorBackgroundHost) BgShellRowCancelled(sessionID, shellID string) bool {
-	return h.coordinator.bgShellRowCancelled(sessionID, shellID)
-}
-
-func (h coordinatorBackgroundHost) AddToRecheckSet(sessionID string) {
-	h.coordinator.addToRecheckSet(sessionID)
-}
-
-func (h coordinatorBackgroundHost) ConsecutiveResume(sessionID string) int {
-	return h.coordinator.consecutiveResume(sessionID)
-}
-
-func (h coordinatorBackgroundHost) LiveDelegationChildOf(ctx context.Context, parent, child string) (bool, error) {
-	return coordinatorBatchCutoverFacts(h.coordinator).LiveDelegationChildOf(ctx, parent, child)
-}
-
-func (h coordinatorBackgroundHost) PendingInclusiveDebt(ctx context.Context, sessionID string) (sessionbatch.BatchPendingDebt, error) {
-	return coordinatorBatchCutoverFacts(h.coordinator).PendingInclusiveDebt(ctx, sessionID)
-}
-
-func (h coordinatorBackgroundHost) BgArrivalLock(ctx context.Context) error {
-	return h.coordinator.bgArrival.Lock(ctx)
-}
-func (h coordinatorBackgroundHost) BgArrivalUnlock() { h.coordinator.bgArrival.Unlock() }
-func (h coordinatorBackgroundHost) SessionNoticeStore() *session.SessionNoticeStore {
-	return h.coordinator.sessionNoticeStore()
-}
-
-func (h coordinatorBackgroundHost) PersistentMode() bool {
-	return h.coordinator.persistentMode.Load()
-}
-
-func (h coordinatorBackgroundHost) AutonomyEnabled() bool {
-	return h.coordinator.autonomyEnabled()
-}
-
-func (h coordinatorBackgroundHost) ClaimAutoResumeSlot(sessionID string, rowID int64, eligible bool) bool {
-	return h.coordinator.claimAutoResumeSlot(sessionID, rowID, eligible)
-}
-
-// ArrivalEnteredSeam surfaces the root test-only hook (bgArrivalEnteredSeam)
-// to the moved persistBGShellCompletion body.
-func (h coordinatorBackgroundHost) ArrivalEnteredSeam() func(sessionID string) {
-	if f := bgArrivalEnteredSeam.Load(); f != nil {
-		return *f
-	}
-	return nil
-}
-
-// ArrivalInsertedSeam surfaces the root test-only hook (bgArrivalInsertedSeam)
-// to the moved persistBGShellCompletion body.
-func (h coordinatorBackgroundHost) ArrivalInsertedSeam() func() {
-	if f := bgArrivalInsertedSeam.Load(); f != nil {
-		return *f
-	}
-	return nil
-}
-
-func (h coordinatorBackgroundHost) DebtCheckBudget() time.Duration {
-	return recheckDebtCheckBudget
-}
-
-func (h coordinatorBackgroundHost) PruneOverCap(sessionID string, notices []sessionnotice.PendingNoticeDebt) {
-	h.coordinator.arb.PruneOverCap(sessionID, notices)
-}
-
-func (h coordinatorBackgroundHost) OverCapCount(sessionID string) int {
-	return h.coordinator.arb.OverCapCount(sessionID)
-}
-
-// newSubagentsComponent wires the coordinator adapter into the moved
-// sub-agent dispatch component (internal/agent/runtime/bground); the adapter
-// satisfies all three child-owned ports.
-func newSubagentsComponent(c *coordinator) *bground.SubagentsComponent {
-	host := coordinatorSubAgentHost{coordinator: c}
-	return &bground.SubagentsComponent{Dispatch: host, Models: host, Policy: host}
-}
-
-// Thin coordinator delegates for the moved sub-agent component bodies.
-
-func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
-	return newSubagentsComponent(c).RunSubAgent(ctx, params)
-}
-
-// inheritBatchQuestionState pins a registered batch delegation's frozen
-// question capability onto a freshly built call for the same child
-// session, together with the delegation's shaped child toolset. Without
-// it, a replacement call built from the parent's context runs the child
-// as a non-batch session: the raw ask tool is reachable and descendant
-// batch invocations default to route-ful. Top-level sessions (no
-// registered driver) and non-batch delegations (no capability on the
-// template) are untouched, byte-identical.
-func (c *coordinator) inheritBatchQuestionState(ctx context.Context, childSessionID string, call *SessionAgentCall) error {
-	return newSubagentsComponent(c).InheritBatchQuestionState(ctx, childSessionID, call)
-}
-
-func (c *coordinator) agentFor(sessionID string) SessionAgent {
-	return newSubagentsComponent(c).AgentFor(sessionID)
-}
-
-func (c *coordinator) releaseDriverIfScopeClosed(childSessionID string) {
-	bground.ReleaseDriverIfScopeClosed(newSubagentsComponent(c).Dispatch, childSessionID)
-}
-
-func (c *coordinator) releaseDriverGeneration(childSessionID string, generation uint64) {
-	bground.ReleaseDriverGeneration(newSubagentsComponent(c).Dispatch, childSessionID, generation)
-}
-
-// Exported port-method surface of coordinatorSubAgentHost (the root adapter
-// satisfying bground.SubDispatchPort / SubModelPort / SubPolicyPort). Each
-// delegates to the same coordinator member its legacy lowercase twin reads.
-
-func (h coordinatorSubAgentHost) ReadyWait() error { return h.coordinator.readyWg.Wait() }
-
-func (h coordinatorSubAgentHost) Sessions() coresession.Service {
-	return h.coordinator.sessions
-}
-
-func (h coordinatorSubAgentHost) Cfg() *config.ConfigStore { return h.coordinator.cfg }
-
-func (h coordinatorSubAgentHost) Permissions() permission.Service {
-	return h.coordinator.permissions
-}
-
-func (h coordinatorSubAgentHost) CurrentAgent() SessionAgent {
-	return h.coordinator.currentAgent
-}
-
-func (h coordinatorSubAgentHost) RunAwaitingAdmission(ctx context.Context, agent SessionAgent, call SessionAgentCall) (result *fantasy.AgentResult, err error, queued bool) {
-	return h.coordinator.runAwaitingAdmission(ctx, agent, call)
-}
-
-func (h coordinatorSubAgentHost) RunWithUnauthorizedRetry(ctx context.Context, providerCfg config.ProviderConfig, fn func() error, rebuildCall func() error) error {
-	return h.coordinator.runWithUnauthorizedRetry(ctx, providerCfg, fn, rebuildCall)
-}
-
-func (h coordinatorSubAgentHost) IsUnauthorized(err error) bool {
-	return modelkit.IsUnauthorized(err)
-}
-
-func (h coordinatorSubAgentHost) NotifyPublisher() pubsub.Publisher[notify.Notification] {
-	return h.coordinator.notify
-}
-
-func (h coordinatorSubAgentHost) ChildQuestionPreamble(childSessionID string) string {
-	return h.coordinator.childQuestionPreamble(childSessionID)
-}
-
-func (h coordinatorSubAgentHost) SubAgentDrivers() *toolwrap.Registry {
-	return h.coordinator.subAgentDrivers
-}
-
-func (h coordinatorSubAgentHost) ResetConsecutiveResume(sessionID string) {
-	h.coordinator.resetConsecutiveResume(sessionID)
-}
-
-func (h coordinatorSubAgentHost) BatchHeldQuestionResumeHint(ctx context.Context, owner string) string {
-	return h.coordinator.batchHeldQuestionResumeHint(ctx, owner)
-}
-
-func (h coordinatorSubAgentHost) BatchHeldQuestionResumeRefusal(ctx context.Context, owner, child string) string {
-	return h.coordinator.batchHeldQuestionResumeRefusal(ctx, owner, child)
-}
-
-func (h coordinatorSubAgentHost) RebuiltChildQuestionState(ctx context.Context, sessionID string) (*agentcall.BatchChildQuestionState, error) {
-	return h.coordinator.rebuiltChildQuestionState(ctx, sessionID)
-}
-
-func (h coordinatorSubAgentHost) CheckPeakHours(providerCfg config.ProviderConfig) error {
-	return checkPeakHours(providerCfg)
-}
-
-func (h coordinatorSubAgentHost) CallModelRole(ctx context.Context) config.SelectedModelType {
-	return callModelRole(ctx)
-}
-
-func (h coordinatorSubAgentHost) ErrUnauthorizedRefreshUnavailable() error {
-	return errUnauthorizedRefreshUnavailable
-}
-
-func (h coordinatorSubAgentHost) ErrModelProviderNotConfigured() error {
-	return errModelProviderNotConfigured
-}
-
-func (h coordinatorSubAgentHost) ErrAgentDepthExceeded() error {
-	return ErrAgentDepthExceeded
-}
-
-func (h coordinatorSubAgentHost) ErrAgentRoleUnconfigured() error {
-	return ErrAgentRoleUnconfigured
-}
-
-func (h coordinatorSubAgentHost) ErrAgentRoleMismatch() error {
-	return ErrAgentRoleMismatch
-}
-
-// BatchChildTools performs the *sessionAgent type assertion the moved
-// runSubAgent body used to do inline and shapes the batch child's question
-// toolset.
-func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context.Context) []fantasy.AgentTool {
-	if sa, ok := agent.(*sessionAgent); ok {
-		tools, _ := buildBatchQuestionTools(sa.tools.Copy(), ctx)
-		return tools
-	}
-	return nil
-}
-
-func (h coordinatorSubAgentHost) ResolveRequestedDelegationModel(ctx context.Context, cfg *config.Config, parentID string, role RequestedModelRole) (delegation.DelegationRoleModel, error) {
-	return h.coordinator.resolveRequestedDelegationModel(ctx, cfg, parentID, role)
-}
-
-func (h coordinatorSubAgentHost) BuildModelsFromCfg(ctx context.Context, cfg *config.Config, smartModelCfg, fastModelCfg config.SelectedModel, isSubAgent bool) (Model, Model, error) {
-	return h.coordinator.buildModelsFromCfg(ctx, cfg, smartModelCfg, fastModelCfg, isSubAgent)
-}
-
-func (h coordinatorSubAgentHost) BuildCredentialModel(ctx context.Context, cfg *config.Config, creds *CredentialSet, choice ModelChoice) (Model, config.ProviderConfig, error) {
-	return h.coordinator.buildCredentialModel(ctx, cfg, creds, choice)
-}
-
-func (h coordinatorSubAgentHost) ResolveSubAgentModelOverride(ctx context.Context, sessionID string) (*Model, error) {
-	return h.coordinator.resolveSubAgentModelOverride(ctx, sessionID)
-}
-
-func (h coordinatorSubAgentHost) WorkerSubAgentActiveForCall(ctx context.Context, cfg *config.Config) bool {
-	return h.coordinator.workerSubAgentActiveForCall(ctx, cfg)
-}
-
-func (h coordinatorSubAgentHost) RefreshSubAgentSlotModel(ctx context.Context, cfg *config.Config, role config.SelectedModelType, model Model) (Model, bool) {
-	return h.coordinator.refreshSubAgentSlotModel(ctx, cfg, role, model)
-}
-
-func (h coordinatorSubAgentHost) RebuildInputs(providerID string) (*config.Config, config.ProviderConfig, error) {
-	return h.coordinator.rebuildInputs(providerID)
-}
-
-func (h coordinatorSubAgentHost) RebuildPinnedModel(ctx context.Context, cfg *config.Config, model Model, providerCfg config.ProviderConfig, isSubAgent bool) (Model, error) {
-	return h.coordinator.rebuildPinnedModel(ctx, cfg, model, providerCfg, isSubAgent)
-}
-
-func (h coordinatorSubAgentHost) RefreshOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig) error {
-	return h.coordinator.refreshOAuth2Token(ctx, providerCfg)
-}
-
-func (h coordinatorSubAgentHost) CallCredentialsFrom(ctx context.Context) *CredentialSet {
-	return callCredentialsFrom(ctx)
-}
-
-type coordinatorSubAgentHost struct{ coordinator *coordinator }
-
-// A rebuilt delegation has no live answer binding.
-func (c *coordinator) rebuiltChildQuestionState(ctx context.Context, sessionID string) (*batchChildQuestionState, error) {
-	delegated, err := batchflow.RebuiltChildQuestionState(ctx, sessionID, c.isDurableDelegationChild)
-	if err != nil {
-		return nil, err
-	}
-	if !delegated {
-		return nil, nil
-	}
-	return &batchChildQuestionState{Route: false}, nil
-}
-
-// Durable run-queue call rebuild and execution for the RunQueuePump.
-// Extracted from coordinator_interrupt.go — pure code move, bodies unchanged.

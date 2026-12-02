@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
@@ -106,8 +107,9 @@ type coordinator struct {
 	driverHints *batchDriverHints
 	// supervision is the per-root supervision countdown registry; timeouts
 	// is the single per-process deadline timer supervision arms through.
-	// See supervision.go / runtime/exec/watchdog/timeout_service.go.
-	supervision *supervisionRegistry
+	// See runtime/policy/supervision (the moved supervision.go) /
+	// runtime/exec/watchdog/timeout_service.go.
+	supervision *supervision.Registry
 	timeouts    *watchdog.TimeoutService
 	// noticeStore is the retained session_notices writer the completion
 	// notice paths use (supervision tick, reaction-chain marker, bg-shell
@@ -349,9 +351,10 @@ func NewCoordinator(
 	}
 	// The hint counter, supervision registry and the shared timeout service
 	// are in-process coordination memory rehomed from the deleted workLedger
-	// (batch_rehome_coord_runtime.go / supervision.go).
+	// (batch_rehome_coord_runtime.go / the supervision registry, now
+	// runtime/policy/supervision).
 	c.driverHints = newBatchDriverHints()
-	c.supervision = newSupervisionRegistry()
+	c.supervision = supervision.NewRegistry()
 	c.timeouts = newTimeoutService()
 	c.subAgentDrivers = toolwrap.NewRegistry()
 
