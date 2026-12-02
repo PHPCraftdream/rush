@@ -467,7 +467,7 @@ func TestBGShellCap_OverCapCompletionInTheSeamIsKeptAndDefers(t *testing.T) {
 		// gate: durable retained notice plus its denied slot.
 		id, err := f.store.InsertSessionNoticeReturningID(ctx, f.sessID, session.NoticeKindBGShellDone, "done", true, "")
 		require.NoError(t, err)
-		require.False(t, f.coord.arb.claimAutoResumeSlot(f.sessID, id, true), "no slot left: over the cap")
+		require.False(t, f.coord.arb.ClaimAutoResumeSlot(f.sessID, id, true), "no slot left: over the cap")
 	}
 	readTurnFactsGateSeam.Store(&seam)
 	t.Cleanup(func() { readTurnFactsGateSeam.Store(nil) })

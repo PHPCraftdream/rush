@@ -13,15 +13,15 @@ func TestAwaitTasksMaxWaitArbiterIndependent(t *testing.T) {
 	for _, all := range []bool{false, true} {
 		a := &arbiter{}
 		if all {
-			a.setSleepAll("owner")
+			a.SetSleepAll("owner")
 		}
-		a.setMaxWaitWake("owner", "timer")
-		require.Equal(t, all, a.snapshot("owner").SleepAll)
-		require.False(t, a.state("owner").idle(time.Now()), "pending timer retains the state")
-		require.Equal(t, "timer", a.clearSleepAll("owner"))
-		require.False(t, a.snapshot("owner").SleepAll)
-		require.Empty(t, a.clearSleepAll("owner"), "timer is consumed once")
-		require.True(t, a.state("owner").idle(time.Now()))
+		a.SetMaxWaitWake("owner", "timer")
+		require.Equal(t, all, a.Snapshot("owner").SleepAll)
+		require.False(t, a.StateIdle("owner", time.Now()), "pending timer retains the state")
+		require.Equal(t, "timer", a.ClearSleepAll("owner"))
+		require.False(t, a.Snapshot("owner").SleepAll)
+		require.Empty(t, a.ClearSleepAll("owner"), "timer is consumed once")
+		require.True(t, a.StateIdle("owner", time.Now()))
 	}
 }
 
@@ -37,9 +37,9 @@ func TestAwaitTasksMaxWaitClearTerminalQuiet(t *testing.T) {
 			require.NoError(t, err)
 			_, err = fx.conn.ExecContext(fx.ctx, `UPDATE wake_schedules SET state = ? WHERE id = ?`, state, row.ID)
 			require.NoError(t, err)
-			c.arb.setMaxWaitWake("owner", row.ID)
+			c.arb.SetMaxWaitWake("owner", row.ID)
 			c.clearSleepAll("owner")
-			require.Empty(t, c.arb.clearSleepAll("owner"))
+			require.Empty(t, c.arb.ClearSleepAll("owner"))
 			got, err := fx.q.GetWakeSchedule(fx.ctx, row.ID)
 			require.NoError(t, err)
 			if state == "active" {
@@ -110,12 +110,12 @@ func TestCoordinatorPortClearSleepAllCancelsMaxWaitSchedule(t *testing.T) {
 		RunAt: fx.now().Add(time.Hour),
 	}, fx.now())
 	require.NoError(t, err)
-	c.arb.setSleepAll("owner")
-	c.arb.setMaxWaitWake("owner", row.ID)
+	c.arb.SetSleepAll("owner")
+	c.arb.SetMaxWaitWake("owner", row.ID)
 
 	coordinatorPortFrom(c).ClearSleepAll("owner")
 
-	require.False(t, c.arb.snapshot("owner").SleepAll, "the sleep flag is disarmed")
+	require.False(t, c.arb.Snapshot("owner").SleepAll, "the sleep flag is disarmed")
 	got, err := fx.q.GetWakeSchedule(fx.ctx, row.ID)
 	require.NoError(t, err)
 	require.Equal(t, "cancelled", got.State, "the max_wait schedule is cancelled by the port clear")

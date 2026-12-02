@@ -78,9 +78,9 @@ func TestBatchChainEvidenceCollectorAndGuardON(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		// The legacy snapshot half is empty: the batch branch keys on
 		// att.chainBatchRoots/att.batchDebtCallIDs, not on legacy claims.
-		coord.arb.chainLink(env.sessionID, att, session.BatchDebtSnapshot{})
+		coord.arb.ChainLink(env.sessionID, att.ChainProgress, att.ChainIdleClaims, att.ChainBatchRoots, att.BatchDebtCallIDs, att.BatchSnapshot)
 	}
-	require.GreaterOrEqual(t, coord.arb.chainLinksOf(env.sessionID), 3)
+	require.GreaterOrEqual(t, coord.arb.ChainLinksOf(env.sessionID), 3)
 	pv := coord.drainPolicy(env.ctx, env.sessionID, false)
 	require.Equal(t, reactionChainReason, pv.Reason,
 		"the chain guard defers on the batch debt the chain itself launched")
