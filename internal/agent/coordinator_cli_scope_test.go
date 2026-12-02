@@ -196,7 +196,7 @@ func TestCLIScope_LaunchGateStates(t *testing.T) {
 	require.NoError(t, err)
 	seedCompletedJob(t, env.conn, sess.ID, "call-1", "command", "")
 
-	coord.arb.pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, false, drainctl.PacePaidUnreacted)
+	coord.arb.Pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, false, drainctl.PacePaidUnreacted)
 	st, err := coord.CLIScope(ctx, sess.ID)
 	require.NoError(t, err)
 	requireScope(t, st, false, DrainPaced)
@@ -207,16 +207,16 @@ func TestCLIScope_LaunchGateStates(t *testing.T) {
 	require.NoError(t, err)
 	requireScope(t, st, false, DrainPaced, "a paid failure is not reopened by a newer fact")
 
-	coord.arb.resetGate(sess.ID)
-	coord.arb.pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, true, batchlife.PaceUncounted)
+	coord.arb.ResetGate(sess.ID)
+	coord.arb.Pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, true, batchlife.PaceUncounted)
 	coord.driverHints.BumpHint(sess.ID)
 	st, err = coord.CLIScope(ctx, sess.ID)
 	require.NoError(t, err)
 	requireScope(t, st, false, DrainOwed, "a refusal is reopened by a newer fact")
 
-	coord.arb.resetGate(sess.ID)
+	coord.arb.ResetGate(sess.ID)
 	for range drainDormantStreak {
-		coord.arb.pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, false, drainctl.PacePaidUnreacted)
+		coord.arb.Pace(sess.ID, coord.driverHints.HintSeqOf(sess.ID), time.Hour, false, drainctl.PacePaidUnreacted)
 	}
 	st, err = coord.CLIScope(ctx, sess.ID)
 	require.NoError(t, err)

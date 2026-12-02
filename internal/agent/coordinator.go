@@ -518,7 +518,7 @@ func (c *coordinator) autonomyEnabled() bool {
 // for sessionID since the last human message (the cap counter only; Stop's
 // suspension is autoResumeSuspended).
 func (c *coordinator) consecutiveResume(sessionID string) int {
-	return c.arb.autoResumesOf(sessionID)
+	return c.arb.AutoResumesOf(sessionID)
 }
 
 // resetConsecutiveResume clears, in the arbiter's one state, everything a
@@ -526,7 +526,7 @@ func (c *coordinator) consecutiveResume(sessionID string) int {
 // suspension, the reaction chain, await_tasks' sleep (its max_wait schedule
 // is cancelled too), and the launch gate.
 func (c *coordinator) resetConsecutiveResume(sessionID string) {
-	c.cancelAwaitTimer(sessionID, c.arb.resetForHumanMessage(sessionID))
+	c.cancelAwaitTimer(sessionID, c.arb.ResetForHumanMessage(sessionID))
 }
 
 // ResetAutoResumeCounter is the exported wrapper around resetConsecutiveResume
@@ -542,7 +542,7 @@ func (c *coordinator) ResetAutoResumeCounter(sessionID string) {
 // Kept apart from the bg-shell cap counter: that counter bounds only the SDK
 // background-shell auto-resume and must not pause other wakes when full.
 func (c *coordinator) suspendAutoResume(sessionID string) {
-	c.arb.suspend(sessionID)
+	c.arb.Suspend(sessionID)
 }
 
 func (c *coordinator) SuspendAutoResume(sessionID string) { c.suspendAutoResume(sessionID) }
@@ -550,7 +550,7 @@ func (c *coordinator) SuspendAutoResume(sessionID string) { c.suspendAutoResume(
 // autoResumeSuspended reports whether Stop suspended automatic turns for
 // sessionID and no human message has lifted it yet.
 func (c *coordinator) autoResumeSuspended(sessionID string) bool {
-	return c.arb.suspended(sessionID)
+	return c.arb.Suspended(sessionID)
 }
 
 // autoResumeEligible reports whether a finished background job should
@@ -574,7 +574,7 @@ func (c *coordinator) autoResumeEligible(sessionID string) bool {
 // (persistBGShellCompletion); eligible is the coordinator's own policy answer
 // (persistent web coordinator with AutoResumeOnJobDone on).
 func (c *coordinator) claimAutoResumeSlot(sessionID string, rowID int64, eligible bool) bool {
-	return c.arb.claimAutoResumeSlot(sessionID, rowID, eligible)
+	return c.arb.ClaimAutoResumeSlot(sessionID, rowID, eligible)
 }
 
 // SetAgentTimeoutOptions delegates to the current agent's SetTimeoutOptions.

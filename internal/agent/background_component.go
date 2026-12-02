@@ -400,13 +400,13 @@ func (c *backgroundComponent) pruneBGShellOverCap(sessionID string) {
 	if err != nil {
 		return
 	}
-	c.host.arb().pruneOverCap(sessionID, rows.Notices)
+	c.host.arb().PruneOverCap(sessionID, rows.Notices)
 }
 
 // bgShellOverCapCount returns how many over-cap completion rows sessionID
 // currently remembers (since its last human message).
 func (c *backgroundComponent) bgShellOverCapCount(sessionID string) int {
-	return c.host.arb().overCapCount(sessionID)
+	return c.host.arb().OverCapCount(sessionID)
 }
 
 // notifyOnBackgroundJobDone mirrors buildTools' kill-switch default
