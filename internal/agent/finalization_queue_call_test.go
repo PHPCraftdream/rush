@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -90,7 +91,7 @@ func TestFinalizationEnqueueCarriesOnlyCapturedProducerAuthority(t *testing.T) {
 	raw, err := json.Marshal(ToSessionAgentCallData(call))
 	require.NoError(t, err)
 	sessions := coresession.NewService(db.New(fixture.conn), fixture.conn)
-	require.NoError(t, enqueueFinalizationCall(context.Background(), sessions, "trusted-row", call, raw))
+	require.NoError(t, finalize.EnqueueFinalizationCall(context.Background(), sessions, "trusted-row", call, raw))
 	err = sessions.EnqueueRunQueueEntry(context.Background(), "raw-row", call.SessionID, raw)
 	require.ErrorIs(t, err, coresession.ErrAgentFinalizationChanged)
 	var receipts int64
