@@ -17,6 +17,7 @@ import (
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -46,8 +47,8 @@ func TestRunInternal_RateLimitContinuationPrompt(t *testing.T) {
 	require.NotNil(t, res)
 	require.Equal(t, 2, calls)
 	require.Len(t, prompts, 2)
-	hasPrefix := strings.HasPrefix(prompts[1], continuationPromptPrefixPartialText) ||
-		strings.HasPrefix(prompts[1], continuationPromptPrefixNoText)
+	hasPrefix := strings.HasPrefix(prompts[1], retrycls.ContinuationPromptPrefixPartialText) ||
+		strings.HasPrefix(prompts[1], retrycls.ContinuationPromptPrefixNoText)
 	require.True(t, hasPrefix, "the retry after a partial-content 429 must send a continuation prompt, got %q", prompts[1])
 }
 
@@ -119,7 +120,7 @@ func TestRunInternal_RateLimitNoArmedStallClock(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	observed := false
-	ctx = withRateLimitWaitObservation(ctx, func() {
+	ctx = retrycls.WithRateLimitWaitObservation(ctx, func() {
 		observed = true
 		if sessID != "" {
 			_, armedDuringWait = drainctl.StallClockForTest(sessID)

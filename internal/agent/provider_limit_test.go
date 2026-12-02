@@ -104,13 +104,13 @@ func TestProviderLimit1282Classification(t *testing.T) {
 			require.Equal(t, tc.want, usagepolicy.ClassifyHardProviderLimit(pe, tc.hint, now, usagepolicy.DisplayZoneProvider))
 			if tc.hint == "" {
 				require.Equal(t, tc.want == usagepolicy.ProviderLimitHard, clibridge.IsHardQuotaLimit(fmt.Errorf("wrapped: %w", pe)))
-				require.Equal(t, tc.want == usagepolicy.ProviderLimitHard, isQuotaLimit(pe))
+				require.Equal(t, tc.want == usagepolicy.ProviderLimitHard, usagepolicy.IsQuotaLimit(pe))
 			}
 		})
 	}
 	require.False(t, clibridge.IsHardQuotaLimit(errors.New("quota exhausted HTTP 429")))
 	require.False(t, clibridge.IsHardQuotaLimit(nil))
-	require.False(t, isQuotaLimit(nil))
+	require.False(t, usagepolicy.IsQuotaLimit(nil))
 }
 
 // Revert-check: hasLongLimitReset must evaluate every uncapped hint at the 30m boundary.
