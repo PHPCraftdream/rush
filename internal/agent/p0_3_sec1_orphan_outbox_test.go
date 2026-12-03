@@ -78,7 +78,7 @@ func TestP0_3_OrphanOutboxDurability(t *testing.T) {
 	}
 
 	// Attempt to restart orphaned call (enqueue will fail, should write to outbox)
-	retryErr := sa.restartOrphanedWithRetry([]SessionAgentCall{call})
+	retryErr := sa.RestartOrphanedWithRetry([]SessionAgentCall{call})
 	require.Error(t, retryErr, "restartOrphanedWithRetry must return an error when enqueue fails")
 	require.ErrorContains(t, retryErr, "failed to durably enqueue call")
 
@@ -152,7 +152,7 @@ func TestSEC1_PromptRedaction(t *testing.T) {
 	}
 
 	// Attempt to restart orphaned call (this will log ERROR messages)
-	retryErr := sa.restartOrphanedWithRetry([]SessionAgentCall{call})
+	retryErr := sa.RestartOrphanedWithRetry([]SessionAgentCall{call})
 	require.Error(t, retryErr)
 
 	// SEC-1 verification: raw prompt must NOT appear in logs when diagnostic mode is off
@@ -219,7 +219,7 @@ func TestSEC1_PromptRedaction_WithDiagnosticFlag(t *testing.T) {
 	}
 
 	// Attempt to restart orphaned call
-	retryErr := sa.restartOrphanedWithRetry([]SessionAgentCall{call})
+	retryErr := sa.RestartOrphanedWithRetry([]SessionAgentCall{call})
 	require.Error(t, retryErr)
 
 	// In diagnostic mode, raw prompt SHOULD appear in logs
@@ -262,7 +262,7 @@ func TestP0_3_OutboxWriteFailure(t *testing.T) {
 	}
 
 	// Attempt to restart orphaned call
-	retryErr := sa.restartOrphanedWithRetry([]SessionAgentCall{call})
+	retryErr := sa.RestartOrphanedWithRetry([]SessionAgentCall{call})
 	require.Error(t, retryErr)
 	require.ErrorContains(t, retryErr, "failed to durably enqueue call and outbox write also failed", "error should mention both failures")
 

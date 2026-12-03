@@ -87,9 +87,9 @@ func TestRestartOrphanedWithRetry_SameLogicalCallIDIsIdempotent(t *testing.T) {
 		LogicalCallID: uuid.New().String(),
 	}
 
-	require.NoError(t, sa.restartOrphanedWithRetry([]SessionAgentCall{call}),
+	require.NoError(t, sa.RestartOrphanedWithRetry([]SessionAgentCall{call}),
 		"first restart attempt must succeed")
-	require.NoError(t, sa.restartOrphanedWithRetry([]SessionAgentCall{call}),
+	require.NoError(t, sa.RestartOrphanedWithRetry([]SessionAgentCall{call}),
 		"retrying the SAME logical call must still succeed (idempotent), not error")
 
 	pending, err := env.sessions.ListPendingRunQueueEntries(context.Background())

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
@@ -29,10 +30,12 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/responsesws"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	mcp "github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
@@ -40,7 +43,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/event"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // Provider client construction, per-provider options, credential refresh,
@@ -599,6 +604,75 @@ func (c *coordinator) buildPublicResponsesProvider(pc config.ProviderConfig, bas
 	return responsesws.NewCodexWebSocketPolicyManager(coordinatorCodexWebSocketPolicyHost{coordinator: c}).BuildPublicResponsesProvider(pc, baseURL, apiKey, headers, client)
 }
 
+// ---- Provider error classification (from coordinator_retry_classify.go,
+// lane agentretry): the retryClass partition and its drainctl seam.
+// retryClass partitions a turn-terminating failure into "surface it" vs
+// "transparently re-run it". See shouldRetryTurn for the policy.
+type retryClass = drainctl.RetryClass
+
+const (
+	// classTerminal is an operator-actionable failure (quota wall, auth,
+	// context overflow, bad request, user cancel) that must surface.
+	classTerminal = drainctl.ClassTerminal
+	// classTransient is a provider/network hiccup worth a re-run.
+	classTransient = drainctl.ClassTransient
+	// classRateLimit is a 429 non-quota overload: retryable with its own
+	// dedicated wait budget.
+	classRateLimit = drainctl.ClassRateLimit
+)
+
+// classifyProviderError delegates to the drainctl classifier. The seams
+// carry the agent-package predicates: the WS-replay refusal and the hard
+// provider-limit check, whose body is the original usage call shape
+// (time.Now() and usage.DisplayZoneProvider read at the original point).
+func classifyProviderError(err error) retryClass {
+	return drainctl.ClassifyProviderError(err, errProviderPeakHours, drainctl.Seams{
+		ReplayForbidden: modelkit.ResponsesWSReplayForbidden,
+		HardProviderLimit: func(err error) bool {
+			return usage.ClassifyHardProviderLimit(err, "", time.Now(), usage.DisplayZoneProvider) == usage.ProviderLimitHard
+		},
+	})
+}
+
+func isProviderClassifiable(err error) bool {
+	return drainctl.IsProviderClassifiable(err, errProviderPeakHours)
+}
+
+// turnAttemptRefused reports whether err is an admission-shaped refusal:
+// the call never started a provider turn, so there is no attempt outcome
+// for the retry classifiers to act on. ErrSessionBusy (mailbox busy,
+// agent_run.go) and ErrAgentShuttingDown (shutdown admission gate) are
+// returned before any provider request begins; the OS session-lock busy
+// error (runOwned) refuses after mailbox admission but before the first
+// turn. R3-1: a refusal must never be reclassified as a transient turn
+// failure — the stale/foreign message rows a concurrent caller left in
+// the session are not this call's evidence.
+func turnAttemptRefused(err error) bool {
+	if errors.Is(err, ErrSessionBusy) || errors.Is(err, ErrAgentShuttingDown) {
+		return true
+	}
+	var lockBusy *sessionlock.SessionLockBusyError
+	return errors.As(err, &lockBusy)
+}
+
+// SetTurnRetryBackoffForTest shrinks the coordinator's first backoff before it
+// retries a transient turn failure (10s in production), for tests in other
+// packages that drive a real turn through a failing provider stub
+// (`internal/app` cannot reach this package's _test.go files). The returned
+// func restores the previous value; call it only after the App built under the
+// shrunken value has shut down.
+//
+// It panics outside a test binary (testing.Testing()), so production code can
+// never change the backoff.
+func SetTurnRetryBackoffForTest(base time.Duration) (restore func()) {
+	if !testing.Testing() {
+		panic("agent.SetTurnRetryBackoffForTest called outside a test binary")
+	}
+	old := modelkit.StreamStallRetryBaseBackoff
+	modelkit.StreamStallRetryBaseBackoff = base
+	return func() { modelkit.StreamStallRetryBaseBackoff = old }
+}
+
 // The per-session system prompt, reconciled with the mode of the call that is
 // about to run it (A24, docs/plans/2026-10-01-in-turn-progress-guard.md §4).
 //
@@ -719,7 +793,7 @@ func (s *sessionStateComponent) sweepIdleSessions() int {
 	candidates := s.driverHints().IdleCandidates()
 	dropped := 0
 	for _, id := range candidates {
-		if s.arb().gateHoldsHint(id) {
+		if s.arb().GateHoldsHint(id) {
 			continue
 		}
 		// Re-check under the lock: a driver may have arrived while the
@@ -740,8 +814,8 @@ func (s *sessionStateComponent) sweepArbiterEntries() {
 }
 
 func (s *sessionStateComponent) sweepArbiterEntriesAt(now time.Time) {
-	for _, id := range s.arb().sessionsWithState() {
-		s.arb().dropIfIdle(id, now)
+	for _, id := range s.arb().SessionsWithState() {
+		s.arb().DropIfIdle(id, now)
 	}
 }
 
@@ -752,7 +826,7 @@ func (s *sessionStateComponent) sweepDeletedSessionState(ctx context.Context) {
 	if s.sessions() == nil {
 		return
 	}
-	ids := s.arb().sessionsWithState()
+	ids := s.arb().SessionsWithState()
 	if len(ids) == 0 {
 		return
 	}
@@ -762,7 +836,7 @@ func (s *sessionStateComponent) sweepDeletedSessionState(ctx context.Context) {
 		if _, err := s.sessions().Get(readCtx, id); !errors.Is(err, sql.ErrNoRows) {
 			continue // alive, or unreadable right now: keep it
 		}
-		s.arb().dropSession(id)
+		s.arb().DropSession(id)
 	}
 }
 
@@ -772,3 +846,24 @@ func (s *sessionStateComponent) sweepSessionState(ctx context.Context) {
 	s.host.sweepArbiterEntries()
 	s.host.sweepDeletedSessionState(ctx)
 }
+
+// continuationPrompt is a dispatch adapter: implementation lives in
+// runtime/policy/retrycls (lane agentretry).
+func continuationPrompt(prompt string, partial message.Message) string {
+	return retrycls.ContinuationPrompt(prompt, partial)
+}
+
+// isRateLimitError is a dispatch adapter: implementation lives in
+// runtime/policy/retrycls (lane agentretry).
+func isRateLimitError(err error) bool { return retrycls.IsRateLimitError(err) }
+
+// rateLimitWaitFor is a dispatch adapter: implementation lives in
+// runtime/policy/retrycls (lane agentretry).
+func rateLimitWaitFor(err error, prior int) time.Duration {
+	return retrycls.RateLimitWaitFor(err, prior)
+}
+
+// IsContinuationPrompt is the exported continuation-prompt recognizer
+// (implementation: runtime/policy/retrycls.IsContinuationPrompt, lane
+// agentretry); kept as the package's public API for internal/app.
+func IsContinuationPrompt(text string) bool { return retrycls.IsContinuationPrompt(text) }

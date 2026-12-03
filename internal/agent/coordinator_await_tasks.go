@@ -13,12 +13,17 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 )
@@ -238,39 +243,39 @@ func (c *coordinator) awaitTasksForBatchWorker(ctx context.Context, sessionID, m
 // delegates.
 
 func (c *coordinator) notifyAsyncCompletion(completion batchdispatch.AsyncCompletion) {
-	newBackgroundComponent(c).notifyAsyncCompletion(completion)
+	newBackgroundComponent(c).NotifyAsyncCompletion(completion)
 }
 
 func (c *coordinator) notifyBackgroundJobDone(sessionID string, sh *shellbg.BackgroundShell) {
-	newBackgroundComponent(c).notifyBackgroundJobDone(sessionID, sh)
+	newBackgroundComponent(c).NotifyBackgroundJobDone(sessionID, sh)
 }
 
 func (c *coordinator) IsBusy() bool {
-	return newBackgroundComponent(c).isBusy()
+	return newBackgroundComponent(c).IsBusy()
 }
 
 func (c *coordinator) IsSessionBusy(sessionID string) bool {
-	return newBackgroundComponent(c).isSessionBusy(sessionID)
+	return newBackgroundComponent(c).IsSessionBusy(sessionID)
 }
 
 func (c *coordinator) delegatedChildDriven(ctx context.Context, sessionID string) (bool, error) {
-	return newBackgroundComponent(c).delegatedChildDriven(ctx, sessionID)
+	return newBackgroundComponent(c).DelegatedChildDriven(ctx, sessionID)
 }
 
 func (c *coordinator) notifyOnBackgroundJobDone() bool {
-	return newBackgroundComponent(c).notifyOnBackgroundJobDone()
+	return newBackgroundComponent(c).NotifyOnBackgroundJobDone()
 }
 
 func (c *coordinator) persistBGShellCompletion(sessionID, shellID, summary string) (claimed bool) {
-	return newBackgroundComponent(c).persistBGShellCompletion(sessionID, shellID, summary)
+	return newBackgroundComponent(c).PersistBGShellCompletion(sessionID, shellID, summary)
 }
 
 func (c *coordinator) pruneBGShellOverCap(sessionID string) {
-	newBackgroundComponent(c).pruneBGShellOverCap(sessionID)
+	newBackgroundComponent(c).PruneBGShellOverCap(sessionID)
 }
 
 func (c *coordinator) bgShellOverCapCount(sessionID string) int {
-	return newBackgroundComponent(c).bgShellOverCapCount(sessionID)
+	return newBackgroundComponent(c).BgShellOverCapCount(sessionID)
 }
 
 // stopBatchOwners durably fences local batch roots before issuing best-effort
@@ -570,4 +575,251 @@ func (c *coordinator) InjectMessage(ctx context.Context, sessionID, prompt strin
 	// child session's injectIfBusy merge must land on the mailbox its own
 	// driver actually owns.
 	return c.agentFor(sessionID).InjectMessage(ctx, call)
+}
+
+// ---- Coordinator rate-limit wait budget (from coordinator_retry_classify.go,
+// lane agentretry). The wait schedule (base/max) moved to
+// runtime/policy/retrycls; only budget consumption stays at the root.
+// Rate-limit (429 non-quota) wait budget for the coordinator retry loop.
+
+var errRateLimitBudgetExhausted = errors.New("coordinator: rate limit retry budget exhausted")
+
+// Budget consumption for waitRateLimit stays at the root; the wait schedule
+// (base/max) moved to retrycls (guarded SetRateLimitScheduleForTest).
+var (
+	rateLimitBudget   = 30 * time.Minute
+	rateLimitWaitTick = 500 * time.Millisecond
+)
+
+// waitRateLimit sleeps out wait in tick-sized steps, returning early on ctx
+// cancellation. While live tree work exists the budget does not consume;
+// once it stops, remaining budget below rateLimitBudget is all that's left,
+// and exhausting it fails with errRateLimitBudgetExhausted.
+func (c *coordinator) waitRateLimit(ctx context.Context, sessionID string, wait time.Duration, spent *time.Duration) error {
+	remaining := wait
+	for remaining > 0 {
+		live := c.hasLiveTreeWork(sessionID)
+		if !live && *spent >= rateLimitBudget {
+			return errRateLimitBudgetExhausted
+		}
+		step := rateLimitWaitTick
+		if step > remaining {
+			step = remaining
+		}
+		if !live && rateLimitBudget-*spent < step {
+			step = rateLimitBudget - *spent
+		}
+		timer := time.NewTimer(step)
+		if observe, ok := retrycls.RateLimitWaitObservationFrom(ctx); ok {
+			observe()
+		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if !live {
+			*spent += step
+		}
+		remaining -= step
+	}
+	return nil
+}
+
+// RateLimitNotifier is the optional coordinator extension the app installs
+// to surface each provider rate-limit wait to the operator.
+type RateLimitNotifier interface {
+	SetRateLimitNotify(f func(sessionID string, until time.Time, attempt int))
+}
+
+// SetRateLimitNotify installs the per-wait callback.
+func (c *coordinator) SetRateLimitNotify(f func(sessionID string, until time.Time, attempt int)) {
+	if f == nil {
+		return
+	}
+	c.rateLimitNotify.Store(&f)
+}
+
+// notifyRateLimitWait invokes the installed callback, if any.
+func (c *coordinator) notifyRateLimitWait(sessionID string, until time.Time, attempt int) {
+	if f := c.rateLimitNotify.Load(); f != nil {
+		(*f)(sessionID, until, attempt)
+	}
+}
+
+// notifyRateLimitWaitContext reports one provider rate-limit wait to the
+// run's own sink when it has one, falling back to the legacy app-installed
+// callback otherwise. Same line format the removed app-wide callback wrote.
+func (c *coordinator) notifyRateLimitWaitContext(ctx context.Context, sessionID string, until time.Time, attempt int) {
+	if w := RateLimitNotifySinkFrom(ctx); w != nil {
+		fmt.Fprintf(w, "rush run: session %q waiting for provider rate limit until %s (attempt %d)\n",
+			sessionID, until.Format("15:04"), attempt)
+		return
+	}
+	c.notifyRateLimitWait(sessionID, until, attempt)
+}
+
+// ---- moved from root drain_component.go (file removed; bodies and comments verbatim; db/modelkit/drainctl imports added; service-package alias spelled `session` per this file's imports) ----
+
+// drainHost is the narrow coordinator surface the drain/reaction/arbiter
+// component needs (the wakeComponent pattern: the component never holds the
+// raw *coordinator, only this host).
+type drainHost interface {
+	coordinatorIsNil() bool
+	arbiter() *arbiter
+	driverHints() *batchDriverHints
+	sessionNoticeStore() *session.SessionNoticeStore
+	driverMarkerStore() batchflow.BatchDriverClaimer
+	sessionsService() core.Service
+	persistentMode() bool
+	backgroundPendingCompletions(sessionID string) bool
+	// chainGuardMarker executes the reaction-chain guard's marker half, moved
+	// to the child reaction component (#114).
+	chainGuardMarker(ctx context.Context, sessionID string)
+	openOnceWakeSchedules(ctx context.Context, sessionID string) ([]db.WakeSchedule, error)
+	startRecheckTicker()
+	batchCutoverFacts() BatchCutoverFacts
+	batchCutoverReactionStore() *session.BatchStore
+	readTurnFactsBatch(ctx context.Context, facts BatchCutoverFacts, sessionID string, f TurnFacts) (TurnFacts, error)
+	recoverBatchScopeDeadCandidates(ctx context.Context, sessionID string)
+	clearSleepAll(sessionID string)
+	addToRecheckSet(sessionID string)
+	isUnauthorized(err error) bool
+	refreshAfterUnauthorized(ctx context.Context, providerID string) bool
+	publishReauthenticate(providerID string)
+}
+
+type (
+	drainComponent       struct{ host drainHost }
+	coordinatorDrainHost struct{ coordinator *coordinator }
+)
+
+func newDrainComponent(c *coordinator) *drainComponent {
+	return &drainComponent{host: coordinatorDrainHost{coordinator: c}}
+}
+
+func (h coordinatorDrainHost) coordinatorIsNil() bool { return h.coordinator == nil }
+func (h coordinatorDrainHost) arbiter() *arbiter      { return &h.coordinator.arb }
+func (h coordinatorDrainHost) driverHints() *batchDriverHints {
+	return h.coordinator.driverHints
+}
+
+func (h coordinatorDrainHost) sessionNoticeStore() *session.SessionNoticeStore {
+	return h.coordinator.sessionNoticeStore()
+}
+
+func (h coordinatorDrainHost) driverMarkerStore() batchflow.BatchDriverClaimer {
+	return newBatchCutoverGlueComponent(h.coordinator).driverMarkerStore()
+}
+
+func (h coordinatorDrainHost) sessionsService() core.Service { return h.coordinator.sessions }
+
+func (h coordinatorDrainHost) persistentMode() bool { return h.coordinator.persistentMode.Load() }
+
+func (h coordinatorDrainHost) backgroundPendingCompletions(sessionID string) bool {
+	return h.coordinator.background != nil && h.coordinator.background.PendingCompletionsOwned(sessionID) > 0
+}
+
+func (h coordinatorDrainHost) openOnceWakeSchedules(ctx context.Context, sessionID string) ([]db.WakeSchedule, error) {
+	return h.coordinator.openOnceWakeSchedules(ctx, sessionID)
+}
+func (h coordinatorDrainHost) startRecheckTicker() { h.coordinator.StartRecheckTicker() }
+func (h coordinatorDrainHost) chainGuardMarker(ctx context.Context, sessionID string) {
+	newReactionComponent(h.coordinator).ChainGuardMarker(ctx, sessionID)
+}
+
+func (h coordinatorDrainHost) batchCutoverFacts() BatchCutoverFacts {
+	return coordinatorBatchCutoverFacts(h.coordinator)
+}
+
+func (h coordinatorDrainHost) batchCutoverReactionStore() *session.BatchStore {
+	return batchCutoverReactionStore(h.coordinator)
+}
+
+func (h coordinatorDrainHost) readTurnFactsBatch(ctx context.Context, facts BatchCutoverFacts, sessionID string, f TurnFacts) (TurnFacts, error) {
+	return h.coordinator.readTurnFactsBatch(ctx, facts, sessionID, f)
+}
+
+func (h coordinatorDrainHost) recoverBatchScopeDeadCandidates(ctx context.Context, sessionID string) {
+	recoverBatchScopeDeadCandidates(ctx, h.coordinator, sessionID)
+}
+
+func (h coordinatorDrainHost) clearSleepAll(sessionID string) { h.coordinator.clearSleepAll(sessionID) }
+
+func (h coordinatorDrainHost) addToRecheckSet(sessionID string) {
+	h.coordinator.addToRecheckSet(sessionID)
+}
+
+func (h coordinatorDrainHost) isUnauthorized(err error) bool {
+	return modelkit.IsUnauthorized(err)
+}
+
+func (h coordinatorDrainHost) refreshAfterUnauthorized(ctx context.Context, providerID string) bool {
+	return h.coordinator.refreshAfterUnauthorized(ctx, providerID)
+}
+
+func (h coordinatorDrainHost) publishReauthenticate(providerID string) {
+	h.coordinator.publishReauthenticate(providerID)
+}
+
+// drainAttemptExempt and the account/verdict/terminal/pacing bodies moved to
+// drainctl (AccountAttempt, ExecuteAccountVerdict, AttemptTerminal,
+// NoteDrainRefused, PaceUnreacted), and the drainComponent's accounting /
+// refusal / pacing / delegation / bg-shell methods moved to the child
+// drainctl.DrainComponent over the child-owned DrainPort; what stays here
+// are the record-level sessionAgent epilogue, the coordinator delegates and
+// the root-implemented port adapter below.
+
+// coordinatorDrainCtlPort is the root-implemented adapter: the unexported
+// drainHost surface, spelled with the child DrainPort's exported member
+// names, folded here (no new root file, no shim package). It satisfies
+// drainctl.DrainPort structurally.
+type coordinatorDrainCtlPort struct{ host drainHost }
+
+func (h coordinatorDrainCtlPort) CoordinatorIsNil() bool { return h.host.coordinatorIsNil() }
+func (h coordinatorDrainCtlPort) Arbiter() *drainctl.Arbiter {
+	return h.host.arbiter()
+}
+
+func (h coordinatorDrainCtlPort) SessionsService() core.Service {
+	return h.host.sessionsService()
+}
+
+func (h coordinatorDrainCtlPort) BatchCutoverFacts() agentcall.BatchCutoverFacts {
+	return h.host.batchCutoverFacts()
+}
+
+func (h coordinatorDrainCtlPort) AddToRecheckSet(sessionID string) {
+	h.host.addToRecheckSet(sessionID)
+}
+
+func (h coordinatorDrainCtlPort) IsExternalDriver(sessionID string) bool {
+	return h.host.driverHints().IsExternalDriver(sessionID)
+}
+
+func (h coordinatorDrainCtlPort) HintSeqOf(sessionID string) uint64 {
+	return h.host.driverHints().HintSeqOf(sessionID)
+}
+
+func (h coordinatorDrainCtlPort) IsUnauthorized(err error) bool {
+	return h.host.isUnauthorized(err)
+}
+
+func (h coordinatorDrainCtlPort) RefreshAfterUnauthorized(ctx context.Context, providerID string) bool {
+	return h.host.refreshAfterUnauthorized(ctx, providerID)
+}
+
+func (h coordinatorDrainCtlPort) PublishReauthenticate(providerID string) {
+	h.host.publishReauthenticate(providerID)
+}
+
+func (h coordinatorDrainCtlPort) RedactURLs(s string) string { return modelkit.RedactNetworkURLs(s) }
+
+// newDrainCtlComponentFromHost builds the child drain component over the
+// root host adapter; RedactURLs is injected because modelkit sits above the
+// drainctl package (drainctl -> modelkit -> batchflow -> batchlife ->
+// drainctl would be an import cycle).
+func newDrainCtlComponentFromHost(h drainHost) *drainctl.DrainComponent {
+	return &drainctl.DrainComponent{Port: coordinatorDrainCtlPort{host: h}, RedactURLs: modelkit.RedactNetworkURLs}
 }

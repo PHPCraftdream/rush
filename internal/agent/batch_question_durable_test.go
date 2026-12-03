@@ -130,7 +130,7 @@ func TestDurableProducersRefuseBatchQuestionCapability(t *testing.T) {
 			LogicalCallID: "bqd-capability-logical-id",
 			BatchQuestion: &batchChildQuestionState{Depth: 1, Route: false},
 		}
-		err = sa.restartOrphanedWithRetry([]SessionAgentCall{call})
+		err = sa.RestartOrphanedWithRetry([]SessionAgentCall{call})
 		require.ErrorIs(t, err, ErrBatchQuestionCapabilityNotDurable,
 			"restartOrphanedWithRetry must refuse a capability-bearing call outright")
 

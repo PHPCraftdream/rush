@@ -6,6 +6,12 @@ package agent
 // arbitrary in-process Go code with no serializable form at all — a row
 // rebuilt from it would silently restart the turn on the REAL disk
 // instead of the host's.
+//
+// Task #114: the TestRestartOrphaned_* cases (the moved Component.
+// RestartOrphanedWithRetry producer) moved to
+// internal/agent/runtime/exec/sessionowner/restart_refusal_test.go; the
+// TestStartDetachedRun_* cases below stay here because they target
+// coordinator.startDetachedRun, a root-layer component that did not move.
 
 import (
 	"testing"
@@ -13,99 +19,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
-
-// TestRestartOrphaned_RefusesToEnqueueDiskProviderCall is the mandatory
-// revert-checked test for restartOrphanedWithRetry's refusal (the
-// finalizer path reached via abandonOwnershipWithHandoff when a session
-// owner exits with queued work still in its mailbox).
-//
-// REVERT CHECK PROCEDURE:
-//  1. In agent_ownership.go's restartOrphanedWithRetry, comment out (or
-//     delete) the `if callCarriesDiskProvider(call) { ... return }` block
-//     added right after the FromDurableQueue early-return.
-//  2. Run: go test ./internal/agent -run TestRestartOrphaned_RefusesToEnqueueDiskProviderCall -v
-//  3. The test FAILS: the call is durably enqueued (ListPendingRunQueueEntries
-//     is non-empty) and the returned error no longer wraps
-//     ErrDiskProviderNotDurable.
-//  4. Restore the block and the test passes again.
-func TestRestartOrphaned_RefusesToEnqueueDiskProviderCall(t *testing.T) {
-	env := testEnv(t)
-
-	sess, err := env.sessions.Create(t.Context(), "disk-provider-orphan-refusal")
-	require.NoError(t, err)
-
-	sa := NewSessionAgent(SessionAgentOptions{
-		Sessions: env.sessions,
-		Messages: env.messages,
-	}).(*sessionAgent)
-
-	fake := newFakeDiskProvider(nil)
-	call := SessionAgentCall{
-		SessionID:   sess.ID,
-		Prompt:      "orphaned work carrying a caller-supplied disk provider",
-		CallOptions: &CallOptions{DiskProvider: fake},
-	}
-
-	retryErr := sa.restartOrphanedWithRetry([]SessionAgentCall{call})
-	require.Error(t, retryErr,
-		"a disk-provider-carrying orphaned call must be refused, not silently enqueued")
-	require.ErrorIs(t, retryErr, ErrDiskProviderNotDurable)
-
-	pending, err := env.sessions.ListPendingRunQueueEntries(t.Context())
-	require.NoError(t, err)
-	require.Empty(t, pending,
-		"the refused call must NEVER reach the durable run queue — a rebuilt row would silently restart on the real disk")
-}
-
-func TestRestartOrphaned_RefusesToEnqueueCredentialedCall(t *testing.T) {
-	env := testEnv(t)
-	sess, err := env.sessions.Create(t.Context(), "credential-orphan-refusal")
-	require.NoError(t, err)
-	sa := NewSessionAgent(SessionAgentOptions{
-		Sessions: env.sessions,
-		Messages: env.messages,
-	}).(*sessionAgent)
-	call := SessionAgentCall{
-		SessionID: sess.ID,
-		Prompt:    "orphaned tenant work",
-		Credentials: &CredentialSet{
-			Credentials: []Credential{{Provider: "tenant", Type: ProviderTypeOpenAI, APIKey: "secret"}},
-			Models:      map[Role]ModelChoice{RoleSmart: {Provider: "tenant", Model: "tenant-model"}},
-		},
-	}
-
-	retryErr := sa.restartOrphanedWithRetry([]SessionAgentCall{call})
-	require.ErrorIs(t, retryErr, ErrCredentialSetNotDurable)
-	pending, err := env.sessions.ListPendingRunQueueEntries(t.Context())
-	require.NoError(t, err)
-	require.Empty(t, pending, "tenant credentials must never be replaced by an operator replay")
-}
-
-// TestRestartOrphaned_StillEnqueuesPlainCalls is the control: a call with
-// no DiskProvider at all is unaffected by the new check and still
-// durably enqueues normally.
-func TestRestartOrphaned_StillEnqueuesPlainCalls(t *testing.T) {
-	env := testEnv(t)
-
-	sess, err := env.sessions.Create(t.Context(), "disk-provider-orphan-control")
-	require.NoError(t, err)
-
-	sa := NewSessionAgent(SessionAgentOptions{
-		Sessions: env.sessions,
-		Messages: env.messages,
-	}).(*sessionAgent)
-
-	call := SessionAgentCall{
-		SessionID: sess.ID,
-		Prompt:    "plain orphaned work, no disk provider",
-	}
-
-	require.NoError(t, sa.restartOrphanedWithRetry([]SessionAgentCall{call}))
-
-	pending, err := env.sessions.ListPendingRunQueueEntries(t.Context())
-	require.NoError(t, err)
-	require.Len(t, pending, 1, "a plain call must still be durably enqueued")
-}
 
 // TestStartDetachedRun_RefusesDiskProviderCall is the mandatory
 // revert-checked test for startDetachedRun's refusal (InterruptAndSend's

@@ -14,6 +14,7 @@ import (
 
 	"charm.land/fantasy"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/stretchr/testify/require"
 )
@@ -199,26 +200,26 @@ func TestReactionChain_WebWakeStopsAfterThree(t *testing.T) {
 func TestReactionChain_PulledLinkDoesNotResetSupervision(t *testing.T) {
 	ctx := context.Background()
 	f := newAttemptFixture(t, "reaction-chain-supervision", attemptFixtureOpts{noIdle: true, noDriver: true})
-	f.coord.supervision = newSupervisionRegistry()
+	f.coord.supervision = supervision.NewRegistry()
 	f.coord.noteWorkStarted(ctx, f.sessID)
 
 	claim := f.chainLink(ctx, "chain1", nil, true, false)
 	sr := f.coord.supervision
-	sr.mu.Lock()
-	sr.byRoot[f.sessID].tickCount = 5
-	sr.mu.Unlock()
+	sr.SeedStateForTest(f.sessID, func(sv *supervision.StateView) {
+		sv.TickCount = 5
+	})
 
 	f.sa.pullPendingNotices(ctx, f.sessID) // the chain link's completion
-	sr.mu.Lock()
-	require.Equal(t, 5, sr.byRoot[f.sessID].tickCount, "a chain link is not supervision progress")
-	sr.mu.Unlock()
+	v, ok := sr.StateForTest(f.sessID)
+	require.True(t, ok)
+	require.Equal(t, 5, v.TickCount, "a chain link is not supervision progress")
 
 	// A completion outside the chain still resets.
 	f.seedDebt(ctx, "other", false)
 	f.sa.pullPendingNotices(ctx, f.sessID)
-	sr.mu.Lock()
-	require.Zero(t, sr.byRoot[f.sessID].tickCount, "a real completion is progress")
-	sr.mu.Unlock()
+	v, ok = sr.StateForTest(f.sessID)
+	require.True(t, ok)
+	require.Zero(t, v.TickCount, "a real completion is progress")
 	_ = claim
 }
 
@@ -298,4 +299,17 @@ func TestRecordChainEvidence_RefusedIsNeutral(t *testing.T) {
 
 	require.Empty(t, ts.att.ChainIdleClaims, "a refused wait launched nothing")
 	require.False(t, ts.att.ChainProgress, "a refusal is not progress: it started nothing")
+}
+
+// A coordinator with no session notice store bound only logs the missing
+// marker: the reaction port must hand the child a true nil interface, not a nil
+// *SessionNoticeStore wrapped in a non-nil interface that passes the child's nil
+// guard and then dereferences the missing store.
+//
+// Revert-check: returning the store pointer straight from coordinatorReactionCtlPort.Notices
+// makes the first chain marker panic.
+func TestChainGuardMarkerWithoutANoticeStoreOnlyLogs(t *testing.T) {
+	c := &coordinator{}
+
+	require.NotPanics(t, func() { c.chainGuardMarker(context.Background(), "s-no-notice-store") })
 }

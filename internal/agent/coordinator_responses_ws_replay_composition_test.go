@@ -27,6 +27,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
+
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 )
 
 const coordinatorReplayFirstPrompt = "Carry out the requested side effect, then answer the user."
@@ -594,7 +596,7 @@ func TestCoordinatorRunResponsesReplayFailureComposition(t *testing.T) {
 				require.Empty(t, failedAttemptAssistant.FullText())
 				require.Empty(t, failedAttemptAssistant.FullReasoningText())
 				require.Empty(t, failedAttemptAssistant.ToolCalls())
-				require.False(t, turnMadeProgress(failedAttemptAssistant), "the exact call-owned failed row contains no current-attempt progress")
+				require.False(t, retrycls.TurnMadeProgress(failedAttemptAssistant), "the exact call-owned failed row contains no current-attempt progress")
 				require.False(t, partialPersisted)
 			} else {
 				require.True(t, partialPersisted, "the actual partial assistant output is the continuation ownership oracle")

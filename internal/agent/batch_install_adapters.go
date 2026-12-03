@@ -10,10 +10,13 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcli"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
@@ -21,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -283,6 +287,11 @@ type BatchInstall struct {
 	RootLeases  *BatchRootLeaseStore
 	OutputCache *batchOutputCache
 	cliAccepted map[string]int64
+
+	// cli is the CLI component (runtime/batch/batchcli) installed over this
+	// install's ports; the exported CLI methods below are thin wrappers that
+	// preserve the *BatchInstall surface.
+	cli *batchcli.Service
 }
 
 // BindFinalizationResultGate installs the terminal gate that withholds batch
@@ -434,7 +443,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 	if err != nil {
 		return nil, err
 	}
-	env := batchLeafEnv{OutputCache: cache, Leaves: deps.Registries.Resolve, DiskBindings: deps.DiskBindings, Ingress: runtime.ingress}
+	env := batchLeafEnv{OutputCache: cache, Leaves: deps.Registries.Resolve, DiskBindings: deps.DiskBindings, Ingress: func() batchexec.WorkIngress { return runtime.ingress() }}
 	if deps.AgentDeps.Runs != nil {
 		deps.AgentDeps.QuestionPublisher = batchCoordinatorQuestionPublisher{store: deps.Store, wake: deps.QuestionWake}
 		// The store is the durable half of the question lifecycle: accepted
@@ -447,7 +456,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 	executor := deps.Executor
 	if executor == nil {
 		built := newBatchExecutor(env, newBatchExecutorFamilies(deps.AgentDeps))
-		built.decorateExecution = deps.DecorateExecution
+		built.DecorateExecution = deps.DecorateExecution
 		executor = built
 	}
 	// R11F P1-1: the commit hook reserves every Submit under the INVOKING
@@ -504,6 +513,12 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		install.Runner = runnerAdapter.runner
 	}
 	install.CLIPump = session.NewBatchControlPump(deps.Store, deps.Host, install.commitCLIControl)
+	install.cli = &batchcli.Service{
+		Handle:    runnerAdapter,
+		Admission: batchCLIAdmission{install: install},
+		Env:       batchCLIEnv{install: install},
+		Pump:      install.CLIPump,
+	}
 	return install, nil
 }
 
@@ -663,3 +678,161 @@ func (batchQuestionContextPort) AskFrom(ctx context.Context) (func(context.Conte
 func (batchQuestionContextPort) Depth(ctx context.Context) int { return state.QuestionDepth(ctx) }
 
 func (batchQuestionContextPort) NoRouteError() error { return batchinst.ErrBatchQuestionNoRoute }
+
+// NOTE: the root admission helpers (batchAdmissionPolicy, batchAdmissionTool,
+// batchAdmissionProfile, ValidateSubmit, ValidateAdd, validateBatch,
+// validateBatchOwnerPayloads) were relocated verbatim to batch_exec_agent.go
+// (2026-12-01 line-count correction); they remain package-private with
+// identical bodies.
+
+// ---------------------------------------------------------------------------
+// CLI surface wrappers + ports (moved from batch_cli_runtime.go). The bodies
+// live in runtime/batch/batchcli; these adapters close over the root-private
+// runtime state and the exported *BatchInstall methods delegate verbatim.
+// ---------------------------------------------------------------------------
+
+// RecordOwner pairs a CLI-submitted root with its owning session in the
+// adapter's compatibility views (same lock as SubmitCLIRef historically).
+func (a *batchRunnerAdapter) RecordOwner(root jobbatch.ID, owner string, batch *jobbatch.Batch) {
+	a.mu.Lock()
+	a.started[root] = batch
+	a.owners[root] = owner
+	a.mu.Unlock()
+}
+
+// OwnerFor reports the session that CLI-submitted this root, or "".
+func (a *batchRunnerAdapter) OwnerFor(root jobbatch.ID) string {
+	return a.ownerFor(root)
+}
+
+// BatchFor returns the in-process Batch of a CLI-submitted root, or nil.
+func (a *batchRunnerAdapter) BatchFor(root jobbatch.ID) *jobbatch.Batch {
+	return a.batchFor(root)
+}
+
+// batchCLIAdmission implements the batchcli.Admission port over the root
+// admission helpers (profile conversion, group policy, leaf payload decode).
+type batchCLIAdmission struct{ install *BatchInstall }
+
+func (a batchCLIAdmission) Admit(waiter batchinst.RankContext, edges []batchinst.DependencyEdge, specs []jobbatch.Spec, depthAdjust, nodeAdjust int) error {
+	if a.install == nil || a.install.Runtime == nil {
+		return errors.New("batch CLI: runtime unavailable")
+	}
+	cfg := a.install.Runtime.cfg
+	return validateBatch(cfg.Profile, waiter, edges, specs, cfg.MaxDepth+depthAdjust, cfg.MaxNodes+nodeAdjust, cfg.Resolver)
+}
+
+func (batchCLIAdmission) LeafTool() func(json.RawMessage) (string, error) { return batchAdmissionTool }
+
+func (batchCLIAdmission) OwnerPayloads(owner string, spec jobbatch.Spec) error {
+	return validateBatchOwnerPayloads(owner, spec)
+}
+
+func (batchCLIAdmission) RolePayloads(spec jobbatch.Spec) error {
+	return validateBatchRolePayloads(spec)
+}
+
+// batchCLIEnv implements the batchcli.Env port over the install's runtime
+// identity, output cache fallback, root lease ledger and accepted-sequence
+// store.
+type batchCLIEnv struct{ install *BatchInstall }
+
+func (e batchCLIEnv) Ready() bool { return e.install != nil && e.install.Runtime != nil }
+
+func (e batchCLIEnv) Runner() *jobbatch.Runner {
+	if e.install == nil {
+		return nil
+	}
+	return e.install.Runner
+}
+
+func (e batchCLIEnv) Host() string     { return e.install.Runtime.cfg.Host }
+func (e batchCLIEnv) RunnerID() string { return e.install.Runtime.cfg.RunnerID }
+
+func (e batchCLIEnv) CachedOutput(node jobbatch.ID, cursor uint64) (jobbatch.OutputChunk, bool) {
+	cached, _, _, _, ok := e.install.OutputCache.ReadWithMetadata(node, cursor)
+	return cached, ok
+}
+
+func (e batchCLIEnv) LeaseAcquire(root jobbatch.ID, owner string) error {
+	if e.install.RootLeases == nil {
+		return nil
+	}
+	return e.install.RootLeases.Acquire(root, owner, "", "")
+}
+
+func (e batchCLIEnv) LeaseAdopt(root jobbatch.ID, done <-chan struct{}) error {
+	if e.install.RootLeases == nil {
+		return nil
+	}
+	return e.install.RootLeases.Adopt(root, done, "", "", nil)
+}
+
+func (e batchCLIEnv) Accepted(requestID string) (int64, bool) {
+	seq, ok := e.install.cliAccepted[requestID]
+	return seq, ok
+}
+
+func (e batchCLIEnv) RecordAccepted(requestID string, sequence int64) {
+	e.install.cliAccepted[requestID] = sequence
+}
+
+// cliService returns the installed CLI component; a nil install yields a nil
+// component whose nil-receiver guards reproduce the historical errors.
+func (i *BatchInstall) cliService() *batchcli.Service {
+	if i == nil {
+		return nil
+	}
+	return i.cli
+}
+
+// SubmitCLI submits an explicitly translated tree through the installed Runner.
+func (i *BatchInstall) SubmitCLI(ctx context.Context, owner string, spec jobbatch.Spec) (*jobbatch.Batch, error) {
+	return i.cliService().SubmitCLI(ctx, owner, spec)
+}
+
+// SubmitCLIRef is SubmitCLI with a caller-chosen submit reference.
+func (i *BatchInstall) SubmitCLIRef(ctx context.Context, owner string, spec jobbatch.Spec, ref func(root string) string) (*jobbatch.Batch, error) {
+	return i.cliService().SubmitCLIRef(ctx, owner, spec, ref)
+}
+
+func (i *BatchInstall) OwnsCLI(root jobbatch.ID) bool {
+	return i.cliService().OwnsCLI(root)
+}
+
+func (i *BatchInstall) CLIOwner(root jobbatch.ID) string {
+	return i.cliService().CLIOwner(root)
+}
+
+func (i *BatchInstall) commitCLIControl(ctx context.Context, request db.BatchControlRequest) (session.BatchControlAccepted, error) {
+	return i.cliService().CommitControl(ctx, request)
+}
+
+func (i *BatchInstall) PumpCLIControls(ctx context.Context, owner string, root jobbatch.ID) error {
+	return i.cliService().PumpCLIControls(ctx, owner, root)
+}
+
+func (i *BatchInstall) RetainCLIConstruction(root jobbatch.ID, release func()) error {
+	return i.cliService().RetainCLIConstruction(root, release)
+}
+
+// ErrBatchCLIOutputExpired reports that a released leaf's output is no
+// longer cached; its persisted outcome is still valid.
+var ErrBatchCLIOutputExpired = batchflow.ErrBatchCLIOutputExpired
+
+func (i *BatchInstall) CLIOutput(ctx context.Context, owner string, root, node jobbatch.ID) (jobbatch.OutputChunk, error) {
+	return i.cliService().CLIOutput(ctx, owner, root, node)
+}
+
+func (i *BatchInstall) ReleaseCLIAfterResult(root jobbatch.ID) error {
+	return i.cliService().ReleaseCLIAfterResult(root)
+}
+
+func (i *BatchInstall) WaitCLI(ctx context.Context, root jobbatch.ID) (jobbatch.Summary, error) {
+	return i.cliService().WaitCLI(ctx, root)
+}
+
+// AddCLI admits additions only for roots created by this exact install.
+func (i *BatchInstall) AddCLI(ctx context.Context, root, parent jobbatch.ID, items []jobbatch.Spec) error {
+	return i.cliService().AddCLI(ctx, root, parent, items)
+}
