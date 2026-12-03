@@ -194,8 +194,8 @@ func TestHandleTickNoPendingInjectNoOp(t *testing.T) {
 	if err != nil || fired {
 		t.Fatalf("HandleTick(no pending) = (%v, %v), want (false, nil)", fired, err)
 	}
-	if ops.fakeTickSessions.peeks != 1 {
-		t.Fatalf("HandleTick(no pending): peeks = %d, want 1", ops.fakeTickSessions.peeks)
+	if ops.peeks != 1 {
+		t.Fatalf("HandleTick(no pending): peeks = %d, want 1", ops.peeks)
 	}
 
 	observed := ""
@@ -207,9 +207,9 @@ func TestHandleTickNoPendingInjectNoOp(t *testing.T) {
 	if err != nil || fired {
 		t.Fatalf("HandleTickObserved(no pending) = (%v, %v), want (false, nil)", fired, err)
 	}
-	if ops.fakeTickSessions.peeks != 1 || beforeCalled || observed != "" {
+	if ops.peeks != 1 || beforeCalled || observed != "" {
 		t.Fatalf("HandleTickObserved(no pending) must stop after the peek: peeks=%d beforeCalled=%v observed=%q",
-			ops.fakeTickSessions.peeks, beforeCalled, observed)
+			ops.peeks, beforeCalled, observed)
 	}
 }
 
