@@ -11,7 +11,10 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
+	bground "github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
@@ -19,6 +22,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
+	batchsession "github.com/PHPCraftdream/rush/internal/session"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -807,4 +812,63 @@ func (c *coordinator) shouldContinueTurn(ctx context.Context, sessionID string, 
 		return msg, true
 	}
 	return message.Message{}, false
+}
+
+// Background-job completion notices, Phase-4 autonomous idle-resume, and
+// busy-state queries: bodies moved to background_component.go (the
+// backgroundComponent host pattern); this file keeps the thin coordinator
+// delegates.
+
+func (c *coordinator) notifyAsyncCompletion(completion batchdispatch.AsyncCompletion) {
+	newBackgroundComponent(c).NotifyAsyncCompletion(completion)
+}
+
+func (c *coordinator) notifyBackgroundJobDone(sessionID string, sh *shellbg.BackgroundShell) {
+	newBackgroundComponent(c).NotifyBackgroundJobDone(sessionID, sh)
+}
+
+func (c *coordinator) IsBusy() bool {
+	return newBackgroundComponent(c).IsBusy()
+}
+
+func (c *coordinator) IsSessionBusy(sessionID string) bool {
+	return newBackgroundComponent(c).IsSessionBusy(sessionID)
+}
+
+func (c *coordinator) delegatedChildDriven(ctx context.Context, sessionID string) (bool, error) {
+	return newBackgroundComponent(c).DelegatedChildDriven(ctx, sessionID)
+}
+
+func (c *coordinator) notifyOnBackgroundJobDone() bool {
+	return newBackgroundComponent(c).NotifyOnBackgroundJobDone()
+}
+
+func (c *coordinator) persistBGShellCompletion(sessionID, shellID, summary string) (claimed bool) {
+	return newBackgroundComponent(c).PersistBGShellCompletion(sessionID, shellID, summary)
+}
+
+func (c *coordinator) pruneBGShellOverCap(sessionID string) {
+	newBackgroundComponent(c).PruneBGShellOverCap(sessionID)
+}
+
+func (c *coordinator) bgShellOverCapCount(sessionID string) int {
+	return newBackgroundComponent(c).BgShellOverCapCount(sessionID)
+}
+
+// stopBatchOwners is a delegate: the body moved to bground.StopBatchOwners
+// (coordinator_ports.go), with the fence store and rerun runtime as ports.
+func (c *coordinator) stopBatchOwners(ids []string) {
+	bground.StopBatchOwners(batchStopPort{c}, ids)
+}
+
+// batchStopPort adapts the coordinator to bground.BatchStopPort.
+type batchStopPort struct{ c *coordinator }
+
+func (a batchStopPort) StopOwnersStore() *batchsession.BatchStore {
+	return batchCutoverReactionStore(a.c)
+}
+
+func (a batchStopPort) RuntimeRunner() (batchcore.RunnerHandle, string) {
+	r, host, _ := batchRerunRuntime(a.c)
+	return r, host
 }

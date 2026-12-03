@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -18,13 +17,12 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
-	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/text/format"
-	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
-	coresession "github.com/PHPCraftdream/rush/internal/session/service"
-	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
+	core "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/charmbracelet/x/term"
 	"github.com/google/uuid"
@@ -599,57 +597,9 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	}, nil
 }
 
-// RunEnv is the capability set the run-cluster free functions read from
-// *App, built once at wrapper entry by (*App).runEnv. Plain values only
-// for App fields provably never reassigned after New (WorkspaceRoot,
-// Config); everything that tests, InitCoderAgent's self-heal, or lazy
-// construction can still change is a closure evaluated at the same moment
-// the old method body read it.
-type RunEnv struct {
-	// WorkspaceRoot is read-only once New filled it in.
-	WorkspaceRoot string
-	// Config is the config store pointer, set once in New; the store
-	// publishes generations internally, so the pointer alone preserves
-	// every read.
-	Config *config.ConfigStore
-
-	// Sessions, Messages, Coord and Perms are closures: tests swap fakes
-	// onto an App after New, and InitCoderAgent's self-heal replaces the
-	// coordinator (p350), so each read must resolve at its original moment.
-	Sessions func() coresession.Service
-	Messages func() message.Service
-	Coord    func() agent.Coordinator
-	Perms    func() permission.Service
-	// Pump is the run-queue pump, constructed late in New.
-	Pump func() *runq.RunQueuePump
-	// WakeStore is the wake-schedule store; tests can wire it after New.
-	WakeStore func() *sessionwake.WakeScheduleStore
-	// DB is the nilable underlying SQLite connection (nil in library mode).
-	DB func() *sql.DB
-	// DataDir is the on-disk data directory ("" in library mode).
-	DataDir func() string
-	// MCPOwner is set late by InitCoderAgent and nil in library mode.
-	MCPOwner func() *mcp.Owner
-	// ProcessHome carries the nil-safe *App method.
-	ProcessHome func() bool
-	// SessionActivity is the live-work classifier entry point.
-	SessionActivity func(ctx context.Context, sessionID string) (SessionActivity, error)
-	// DiskBindings resolves the per-App disk-provider registry.
-	DiskBindings func() *agent.DiskProviderRegistry
-	// ResolveModelOverrides is the not-yet-converted setup helper.
-	ResolveModelOverrides func(smartModel, fastModel string) (*agent.ModelOverride, *agent.ModelOverride, error)
-	// BatchFaultWriter is built lazily by the batch runtime.
-	BatchFaultWriter func() *appbatch.FaultEnvelopeWriter
-	// SetBatchFaultOutput stores the batch-fault sink under its mutex.
-	SetBatchFaultOutput func(f func(error))
-	// GetBatchFaultOutput reads the batch-fault sink under the same mutex.
-	GetBatchFaultOutput func() func(error)
-	// BatchCutoverWriter/Reader and BatchFinishedWork are the batch cutover
-	// reads the quota/wait paths use (lazy, like every batch pool choice).
-	BatchCutoverWriter func() *sql.DB
-	BatchCutoverReader func(writer *sql.DB) *sql.DB
-	BatchFinishedWork  func(ctx context.Context, sessionID string) ([]appbatch.QuotaWorkRow, bool, error)
-}
+// RunEnv is child-owned by internal/app/apprun (env.go); this alias
+// preserves the root package's public identity.
+type RunEnv = apprun.RunEnv
 
 // (primary turn + review turn combined), not just the review phase.
 func (s *executeRunLoop) resetForReviewerPass(ctx context.Context) {
@@ -811,4 +761,88 @@ func reviewerCallOptions(primary *agent.CallOptions) *agent.CallOptions {
 	// returns, releasing its constructions.
 	agent.EnsureCallBuildScope(opts)
 	return opts
+}
+
+// ---------------------------------------------------------------------------
+// M1 (task #14): the run-gate bodies moved verbatim into
+// internal/app/apprun/gates.go behind GateParams; everything below is the
+// root-side half of that move — the sub-agent tool-name copy, the fresh
+// GateParams builder, and the same-package test forwarders (no new root
+// file; root stays at 13).
+// ---------------------------------------------------------------------------
+
+// subAgentToolNames lists every tool name that the default `rush run`
+// sub-agent ban strips from the coder agent's AllowedTools. Split out so
+// callers that want to restore a subset (see the smart+worker bypass in
+// RunNonInteractive) can strip everything EXCEPT that subset instead of
+// duplicating the loop in disableSubAgentToolsInConfig. Root-local copy
+// (M1): the declaration moved here from app_run_gates.go; the child's copy
+// lives in apprun/gates.go and drift is guarded by
+// run_subagent_bypass_test.go, not by a shim.
+var subAgentToolNames = []string{"agent", "agentic_fetch"}
+
+// apprunSubAgentToolNames hands the child a FRESH copy of the root list —
+// never the slice itself, and never an exported mutable var.
+func apprunSubAgentToolNames() []string {
+	names := make([]string, len(subAgentToolNames))
+	copy(names, subAgentToolNames)
+	return names
+}
+
+// runGateParams builds the GateParams port freshly at each entry (never
+// cached: the pause-shrink tests mutate cliDBRetryPause between calls, so
+// only per-call construction keeps their mutations observable). The
+// AfterDrainAttempt closure reads the root seam var at call time; the
+// sleep closure is the root sleepOrCtxDone function value itself.
+func runGateParams(env RunEnv) apprun.GateParams {
+	return apprun.GateParams{
+		Env: env,
+		AfterDrainAttempt: func(sessionID string) {
+			if drainPendingAfterAttemptSeam != nil {
+				drainPendingAfterAttemptSeam(sessionID)
+			}
+		},
+		SubAgentToolNames:        apprunSubAgentToolNames,
+		RetryPause:               cliDBRetryPause,
+		SleepOrCtxDone:           sleepOrCtxDone,
+		ReviewerScopeOpenRetries: apprun.ReviewerScopeOpenRetries,
+	}
+}
+
+// reviewerPassScopeOpenRetries is a root untyped-const forwarder onto the
+// child's bound (M1) so the scope-retry test line compiles unchanged.
+const reviewerPassScopeOpenRetries = apprun.ReviewerScopeOpenRetries
+
+// drainPendingAfterAttemptSeam stays root-private (tests assign it); the
+// child fires it through GateParams.AfterDrainAttempt.
+var drainPendingAfterAttemptSeam func(string)
+
+// Same-package test forwarders over the moved gate bodies (grep-verified
+// direct callers in §1.1): bodies live in apprun/gates.go now.
+func shouldBypassSubAgentBan(role config.SelectedModelType, cfg *config.Config) bool {
+	return apprun.ShouldBypassSubAgentBan(role, cfg)
+}
+
+func shouldRunReviewerPass(role config.SelectedModelType, cfg *config.Config) bool {
+	return apprun.ShouldRunReviewerPass(role, cfg)
+}
+
+func runAllowlistSpecFromConfig(p *config.Permissions) permission.RunAllowlistSpec {
+	return apprun.RunAllowlistSpecFromConfig(p)
+}
+
+func fsToolsForScope(scope *permission.FolderScope) []string {
+	return apprun.FsToolsForScope(scope)
+}
+
+// resolveSession forwards session resolution onto the moved gate body
+// (apprun.ResolveSession) so async call sites keep the root-private name.
+func resolveSession(env RunEnv, ctx context.Context, continueSessionID string, useLast bool) (core.Session, error) {
+	return apprun.ResolveSession(runGateParams(env), ctx, continueSessionID, useLast)
+}
+
+// captureReviewBasis forwards review-basis capture onto the moved gate body
+// (apprun.CaptureReviewBasis) so async call sites keep the root-private name.
+func captureReviewBasis(env RunEnv, ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
+	return apprun.CaptureReviewBasis(runGateParams(env), ctx, role, prompt, start)
 }

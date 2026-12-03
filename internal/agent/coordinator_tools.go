@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
@@ -774,3 +775,41 @@ func InitializePrompt(cfg *config.ConfigStore) (string, error) {
 }
 
 var _ agentcall.CoordinatorPort = (*coordinator)(nil)
+
+// Coordinator-side implementation of tools.AwaitControl — the await_tasks
+// tool (#1270): the top-level agent's way to fall asleep while it has live
+// work. The tool layer is thin (await_tasks.go); this file owns the state:
+// the "until: all" sleep flag in the arbiter (rule 4b of the turn arbiter),
+// the optional max_wait once schedule (an uncancelled schedule keeps
+// OnceWakeOpen set and would hold the run open, so the pending schedule id
+// is remembered and cancelled on every clear path), and the live-work read,
+// which reads the batch live reader (batch_nodes only).
+
+var _ tools.AwaitControl = (*coordinator)(nil)
+
+// awaitTasksMaxWaitBounds are await_tasks' max_wait_seconds bounds: a floor
+// high enough to be useful and a ceiling of six hours.
+const (
+	awaitTasksMinWaitSeconds = 60
+	awaitTasksMaxWaitSeconds = 21600
+)
+
+// workerAwaitBlockCap bounds every worker in-tool wait, with or without
+// max_wait: it must stay under the 45m single-tool watchdog (agent.go
+// toolExecutionMaxDefault). A var so tests can shrink it.
+var workerAwaitBlockCap = 40 * time.Minute
+
+// awaitTasksWorkerPollInterval is the worker path's live-work re-read cadence;
+// a package var so tests can shrink it.
+var awaitTasksWorkerPollInterval = time.Second
+
+// awaitTasksWorkerSnapshotHook is a test-only synchronization seam. Production
+// leaves it nil; callbacks run after each complete legacy snapshot.
+var awaitTasksWorkerSnapshotHook atomic.Pointer[func(string, string)]
+
+var (
+	awaitTasksWorkerBatchPollIntervalOverride time.Duration
+	awaitTasksWorkerBatchWaitCapOverride      time.Duration
+	awaitTasksWorkerBatchMinWaitOverride      int
+	awaitTasksWorkerBatchMaxWaitOverride      int
+)

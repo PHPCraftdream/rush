@@ -207,7 +207,7 @@ func (m *mockMessageService) Shutdown() {
 //
 // Sequence (call numbers are the mock's shared counter; observed by
 // instrumenting the mock):
-//  1. restartOrphanedWithRetry([B]) enqueues the call to the durable run queue.
+//  1. RestartOrphanedWithRetry([B]) enqueues the call to the durable run queue.
 //  2. Pump leases the entry and runs coordinator.Run → sessionAgent.Run(B).
 //  3. Turn preamble: List (#1, succeeds).
 //  4. createUserMessage for B (#2, succeeds — the "already attempted" point).
@@ -322,7 +322,7 @@ func TestP339_NoDuplicateExecutionAfterHandoff(t *testing.T) {
 
 	// Start a detached run via restartOrphanedWithRetry.
 	// This simulates what happens when turn A dies and hands off B.
-	sessionAgent.restartOrphanedWithRetry([]SessionAgentCall{orphanedCall})
+	sessionAgent.RestartOrphanedWithRetry([]SessionAgentCall{orphanedCall})
 
 	// Wait for durable enqueue to complete.
 	time.Sleep(100 * time.Millisecond)
