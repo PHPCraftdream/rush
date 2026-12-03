@@ -9,16 +9,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
+	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -654,4 +658,180 @@ func (c *coordinator) notifyRateLimitWaitContext(ctx context.Context, sessionID 
 		return
 	}
 	c.notifyRateLimitWait(sessionID, until, attempt)
+}
+
+// startExecution delegates the driver start to the child-owned component.
+// A nil wiring is the flag-off no-op.
+func (w *finalizationWiring) startExecution(ctx context.Context, call SessionAgentCall) (context.Context, func(), error) {
+	if w == nil || w.FinalizationComponent == nil {
+		return ctx, func() {}, nil
+	}
+	return w.StartExecution(ctx, call)
+}
+
+// finalizationTurnTarget adapts the agent-root turnStream (exec/agentrun
+// domain) and the agent-owned wait/compose/seal hook to the child-owned
+// finalize.FinalizationTurnPort (2 members).
+type finalizationTurnTarget struct {
+	ts   *turnStream
+	deps FinalizationWaitDeps
+}
+
+func (t finalizationTurnTarget) HasExecution() bool { return t.ts != nil && t.ts.finalization != nil }
+
+func (t finalizationTurnTarget) Finalize(ctx context.Context) error {
+	return NewFinalizationFinalizeTurnHook(t.deps)(ctx, t.ts)
+}
+
+// finalizationWaitDeps projects the child component collaborators into the
+// agent-root FinalizationWaitDeps used by the FinalizeTurn hook.
+func (w *finalizationWiring) finalizationWaitDeps() FinalizationWaitDeps {
+	if w == nil || w.FinalizationComponent == nil {
+		return FinalizationWaitDeps{}
+	}
+	return FinalizationWaitDeps{
+		Settler:           w.Settler(),
+		PollInterval:      w.Poll(),
+		MaxRecompositions: -1,
+	}
+}
+
+// finalizeTurn is the driver exit from runTurn; the nil/legacy-turn policy
+// is child-owned (finalize.FinalizationComponent.FinalizeTurn).
+func (w *finalizationWiring) finalizeTurn(ctx context.Context, ts *turnStream) error {
+	if w == nil || w.FinalizationComponent == nil || ts == nil || ts.finalization == nil {
+		return nil
+	}
+	return w.FinalizeTurn(ctx, finalizationTurnTarget{ts: ts, deps: w.finalizationWaitDeps()})
+}
+
+// finalizationOnCancel is the cancellation entry from the coordinator
+// interrupt path; a nil wiring keeps it silent.
+func (c *coordinator) finalizationOnCancel(sessionID string) {
+	if w := c.finalizationWiring(); w != nil && w.FinalizationComponent != nil {
+		w.CancelSession(sessionID)
+	}
+}
+
+// finalizationWiring returns the wiring installed on the agent's coordinator.
+func (a *sessionAgent) finalizationWiring() *finalizationWiring {
+	if a == nil || a.coord == nil {
+		return nil
+	}
+	finalization, ok := a.coord.Finalization().(coordinatorFinalizationAdapter)
+	if !ok {
+		return nil
+	}
+	return finalization.f
+}
+
+// passThroughExecution adapts the wiring driver start to the entry
+// signature for calls that skip the root bind.
+func passThroughExecution(ctx context.Context, w *finalizationWiring, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
+	execCtx, unregister, err := w.startExecution(ctx, call)
+	return execCtx, call, unregister, err
+}
+
+// finalizationWiring returns the wiring installed on the coordinator.
+func (c *coordinator) finalizationWiring() *finalizationWiring {
+	if c == nil {
+		return nil
+	}
+	return c.finalization
+}
+
+// The queue component moved to runtime/batch/batchcore/finalize/queue.go
+// (task 114, lane agentfinal). The declarations below are the root receiver
+// adapters: thin *coordinator delegates plus the QueueComponentHost adapter.
+
+// newFinalizationQueueComponent builds the finalize queue component over this
+// coordinator's port adapter.
+func newFinalizationQueueComponent(c *coordinator) finalize.QueueComponent {
+	return finalize.NewQueueComponent(finalizationQueueComponentHostAdapter{coordinator: c})
+}
+
+func (c *coordinator) restoreFinalizationQueuedCall(ctx context.Context, rowID string, data core.SessionAgentCallData) (core.AgentFinalizationContext, error) {
+	return newFinalizationQueueComponent(c).RestoreFinalizationQueuedCall(ctx, rowID, data)
+}
+
+func (c *coordinator) finalizationQueueDriver(call SessionAgentCall) (SessionAgent, error) {
+	return newFinalizationQueueComponent(c).FinalizationQueueDriver(call)
+}
+
+func (c *coordinator) selectFinalizationQueueDriver(sessionID, logicalID string, requirement *core.AgentFinalizationRequirement, managed bool) (SessionAgent, uint64, error) {
+	return newFinalizationQueueComponent(c).SelectFinalizationQueueDriver(sessionID, logicalID, requirement, managed)
+}
+
+func (c *coordinator) RunFinalizationQueuedCall(ctx context.Context, rowID string, data core.SessionAgentCallData) (*fantasy.AgentResult, error) {
+	return newFinalizationQueueComponent(c).RunQueuedCall(ctx, rowID, data)
+}
+
+func (c *coordinator) runFinalizationQueuedCall(ctx context.Context, rowID string, data core.SessionAgentCallData,
+	rebuild func(context.Context, string, core.SessionAgentCallData) (SessionAgentCall, error),
+	run func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error),
+) (*fantasy.AgentResult, error) {
+	return newFinalizationQueueComponent(c).RunFinalizationQueuedCall(ctx, rowID, data, rebuild, run)
+}
+
+func (c *coordinator) finalizationQueueDriverForRun(ctx context.Context, call SessionAgentCall) (SessionAgent, error) {
+	return newFinalizationQueueComponent(c).FinalizationQueueDriverForRun(ctx, call)
+}
+
+// A durable child continuation cannot silently become a root-agent run.
+type finalizationQueueComponentHostAdapter struct{ coordinator *coordinator }
+
+func (h finalizationQueueComponentHostAdapter) SessionsService() core.Service {
+	return h.coordinator.sessions
+}
+
+func (h finalizationQueueComponentHostAdapter) CurrentAgent() SessionAgent {
+	return h.coordinator.currentAgent
+}
+
+func (h finalizationQueueComponentHostAdapter) SubAgentDrivers() *toolwrap.Registry {
+	return h.coordinator.subAgentDrivers
+}
+
+func (h finalizationQueueComponentHostAdapter) RebuildSessionAgentCall() func(context.Context, string, core.SessionAgentCallData) (SessionAgentCall, error) {
+	return h.coordinator.RebuildSessionAgentCall
+}
+
+func (h finalizationQueueComponentHostAdapter) RunSessionAgentCall() func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+	return h.coordinator.RunSessionAgentCall
+}
+
+func (h finalizationQueueComponentHostAdapter) ReadyWait() error {
+	return h.coordinator.readyWg.Wait()
+}
+
+func (h finalizationQueueComponentHostAdapter) WithReservedOwnership(ctx context.Context, sessionID string, epoch uint64, cancel context.CancelFunc, onHandoff func()) context.Context {
+	return WithReservedOwnership(ctx, sessionID, epoch, cancel, onHandoff)
+}
+
+var _ finalize.QueueCoordinator = (*coordinator)(nil)
+
+// finalizationBindScopeFor builds the root BindScope hook installed in the
+// child component: it defers agent resolution to hook time, because the
+// wiring may be installed before any agent exists on the coordinator.
+func finalizationBindScopeFor(coord *coordinator) func(context.Context, SessionAgentCall) error {
+	return func(ctx context.Context, call SessionAgentCall) error {
+		if call.FinalizationAuthorities.Requirement() == nil {
+			return nil
+		}
+		agent := finalizationRootAgent(coord)
+		if agent == nil {
+			return coresession.ErrAgentFinalizationDriverUnavailable
+		}
+		return NewFinalizationBindScopeHook(agent)(ctx, call)
+	}
+}
+
+// finalizationRootAgent resolves the current concrete session agent, if one
+// is running.
+func finalizationRootAgent(coord *coordinator) *sessionAgent {
+	if coord == nil || coord.currentAgent == nil {
+		return nil
+	}
+	agent, _ := coord.currentAgent.(*sessionAgent)
+	return agent
 }
