@@ -849,3 +849,25 @@ func (c *coordinator) HoldAutomaticTurns(sessionID string) (release func()) {
 func (c *coordinator) automaticTurnsHeld(sessionID string) bool {
 	return c.arb.Held(sessionID)
 }
+
+// InjectMessage — see Coordinator interface.
+func (c *coordinator) InjectMessage(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) (message.Message, error) {
+	if err := c.readyWg.Wait(); err != nil {
+		return message.Message{}, err
+	}
+
+	// Resolve the session's model configuration before building the call.
+	pinned, err := c.resolveSessionModels(ctx, sessionID)
+	if err != nil {
+		return message.Message{}, fmt.Errorf("failed to resolve session models for inject: %w", err)
+	}
+
+	call, err := c.buildCall(ctx, sessionID, prompt, pinned, attachments)
+	if err != nil {
+		return message.Message{}, err
+	}
+	// Task #1054: see Cancel's identical reasoning above -- a delegated
+	// child session's injectIfBusy merge must land on the mailbox its own
+	// driver actually owns.
+	return c.agentFor(sessionID).InjectMessage(ctx, call)
+}
