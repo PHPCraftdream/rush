@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // batch_glue.go holds the coordinator-binding glue functions that contain
@@ -292,7 +293,7 @@ func SetCoordinatorFinalizationWiring(c Coordinator, deps FinalizationWiringDeps
 		return err
 	}
 	co.finalization = w
-	slog.Info("Finalization wiring installed", "session_poll", w.poll.String())
+	slog.Info("Finalization wiring installed", "session_poll", w.Poll().String())
 	return nil
 }
 
@@ -846,4 +847,23 @@ func (c *coordinator) hasLiveTreeWork(sessionID string) bool {
 		return false
 	}
 	return own > 0 || descendants > 0
+}
+
+// FinalizationWiringDeps carries everything the composition root (internal/app)
+// owns and the wiring needs. Enabled=false must produce a nil wiring and zero
+// side effects.
+type FinalizationWiringDeps struct {
+	Enabled     bool
+	Conn        *sql.DB
+	Messages    message.Service
+	NoticeStore *session.SessionNoticeStore
+	DataDir     string
+	Install     *BatchInstall
+	// Authorities is the process-wide owner-to-authority registry the
+	// composition root builds once when the flag is on and also hands to
+	// the batch commit identity; the root bind registers the bound
+	// authority here so runner-side commits can admit without a call
+	// context. Optional for direct assembly, required by the root bind.
+	Authorities *FinalizationAuthorityRegistry
+	ResultGate  coresession.FinalizationTerminalGate
 }
