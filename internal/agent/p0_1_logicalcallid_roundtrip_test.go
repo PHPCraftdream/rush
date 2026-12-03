@@ -160,7 +160,7 @@ func TestLogicalCallID_DurableRoundTripPreservesIdempotency(t *testing.T) {
 
 	// This simulates: D failed before drain, A was returned to mb.submitted,
 	// abandonOwnershipWithHandoff extracted A and called restartOrphanedWithRetry
-	err = sa.restartOrphanedWithRetry([]SessionAgentCall{rebuiltCall})
+	err = sa.RestartOrphanedWithRetry([]SessionAgentCall{rebuiltCall})
 	require.NoError(t, err, "restartOrphanedWithRetry must succeed")
 
 	// Step 6: Verify behavior
@@ -204,7 +204,7 @@ func TestLogicalCallID_RoundTripWithoutFromDurableQueueCreatesOneRow(t *testing.
 	roundTripCall.LogicalCallID = originalLogicalID // Ensure it's preserved
 
 	// First restartOrphanedWithRetry (simulating first handoff)
-	err = sa.restartOrphanedWithRetry([]SessionAgentCall{roundTripCall})
+	err = sa.RestartOrphanedWithRetry([]SessionAgentCall{roundTripCall})
 	require.NoError(t, err)
 
 	pendingAfter1, err := env.sessions.ListPendingRunQueueEntries(ctx)
@@ -213,7 +213,7 @@ func TestLogicalCallID_RoundTripWithoutFromDurableQueueCreatesOneRow(t *testing.
 
 	// Second restartOrphanedWithRetry with the SAME logical call (simulating retry)
 	// Should reuse the same row via ON CONFLICT(id) DO NOTHING
-	err = sa.restartOrphanedWithRetry([]SessionAgentCall{roundTripCall})
+	err = sa.RestartOrphanedWithRetry([]SessionAgentCall{roundTripCall})
 	require.NoError(t, err)
 
 	pendingAfter2, err := env.sessions.ListPendingRunQueueEntries(ctx)
