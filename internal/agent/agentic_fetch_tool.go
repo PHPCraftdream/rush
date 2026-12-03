@@ -18,12 +18,14 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/interrupt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 )
 
@@ -562,4 +564,172 @@ func loadChildRoleContract(ctx context.Context, sessions coresession.Service, ch
 
 func (h coordinatorSubAgentHost) knownChildSessionsHint(ctx context.Context, owner string) string {
 	return bground.KnownChildSessionsHint(ctx, h.Sessions(), owner)
+}
+
+// ---------------------------------------------------------------------------
+// Tick and send half of the interrupt extraction (task #114): thin delegates
+// and port adapters over *coordinator for the interrupt package's ticker,
+// tick handling and send paths (Tree/Durable/TickOps/SendOps ports). Pure code
+// move from coordinator_interrupt.go — bodies unchanged except for the
+// recorded port substitutions (see docs/plans ledger).
+
+// startInterruptTicker delegates to the interrupt package's ticker loop
+// over the coordinator's Tick port.
+func (c *coordinator) startInterruptTicker(ctx context.Context, sessionID string) <-chan struct{} {
+	return interrupt.StartTicker(c, c, c, ctx, sessionID)
+}
+
+func (c *coordinator) handleInterruptTick(ctx context.Context, sessionID string) (bool, error) {
+	return interrupt.HandleTick(c, c, c, ctx, sessionID)
+}
+
+func (c *coordinator) handleInterruptTickObserved(ctx context.Context, sessionID string, observeDelivery func(string), beforeDelivery func() error) (bool, error) {
+	return interrupt.HandleTickObserved(c, c, c, ctx, sessionID, observeDelivery, beforeDelivery)
+}
+
+// InterruptAndSend delegates to the interrupt package's send path over the
+// coordinator's Tree + Durable + SendOps ports.
+func (c *coordinator) InterruptAndSend(ctx context.Context, sessionID, prompt string, smart, fast *ModelOverride, attachments ...message.Attachment) error {
+	return interrupt.InterruptAndSend(c, c, c, ctx, sessionID, prompt, smart, fast, attachments...)
+}
+
+// startDetachedRun delegates to interrupt.StartDetachedRun over the
+// coordinator's Durable + SendOps ports. Retained as a coordinator method
+// only because the existing root tests call it directly (release_gate_queue_pump_test.go,
+// p0_2_cross_process_test.go, interrupt_generation_test.go,
+// holder_abandonment_test.go, batch_question_durable_test.go,
+// agent_ownership_disk_provider_test.go); classification and behavior live
+// entirely in the interrupt package.
+func (c *coordinator) startDetachedRun(ctx context.Context, call SessionAgentCall) error {
+	return interrupt.StartDetachedRun(c, c, ctx, call)
+}
+
+// interruptTickStopsFor delegates to the interrupt package's exported
+// TickStopsFor classification (wrap/errors.Is semantics unchanged) over the
+// host's exact sentinels: ErrDiskProviderNotDurable (= diskport's sentinel)
+// and the host's ErrDiskProviderUnavailable. Retained as a package-level
+// helper because the root tests call it directly (drain_epoch_test.go).
+func interruptTickStopsFor(err error) bool {
+	return interrupt.TickStopsFor(diskSentinelHost{}, err)
+}
+
+// diskSentinelHost satisfies interrupt.Durable for interruptTickStopsFor's
+// classification-only delegate: it exposes the host's exact sentinels and
+// nothing else.
+type diskSentinelHost struct{}
+
+func (diskSentinelHost) DiskUnavailable() error { return ErrDiskProviderUnavailable }
+
+// Sessions adapts c.sessions onto interrupt.TickOps/SendOps.
+func (c *coordinator) Sessions() coresession.Service { return c.sessions }
+
+// Messages adapts c.messages onto interrupt.TickOps.
+func (c *coordinator) Messages() message.Service { return c.messages }
+
+// ReadyWait adapts c.readyWg.Wait onto interrupt.SendOps.
+func (c *coordinator) ReadyWait() error { return c.readyWg.Wait() }
+
+// InjectTick adapts the interruptInjectTick var onto interrupt.TickOps; read
+// once at ticker start, matching the pre-move read site.
+func (c *coordinator) InjectTick() time.Duration { return interruptInjectTick }
+
+// TickTimeout adapts interruptTickOperationTimeout onto interrupt.TickOps.
+func (c *coordinator) TickTimeout() time.Duration { return interruptTickOperationTimeout }
+
+// OwnDeferredCallScope adapts ownDeferredCallScope onto interrupt.TickOps/SendOps;
+// the *buildResourceScope close is surfaced as a plain func.
+func (c *coordinator) OwnDeferredCallScope(ctx context.Context) (context.Context, func(), bool) {
+	ownedCtx, scope := ownDeferredCallScope(ctx)
+	if scope == nil {
+		return ctx, nil, false
+	}
+	return ownedCtx, scope.Close, true
+}
+
+// PrepareIdleContinuation folds the tick idle branch's resolveSessionModels
+// + buildCall + PrepareContinuation + prep.applyTo (the unexported
+// resolvedOverrides/preparedContinuation types cannot cross the port); the
+// resolve-error label keeps the tick's exact historical text.
+func (c *coordinator) PrepareIdleContinuation(ctx context.Context, sessionID, prompt string) (SessionAgentCall, func(), error) {
+	resolved, resolveErr := c.resolveSessionModels(ctx, sessionID)
+	if resolveErr != nil {
+		return SessionAgentCall{}, nil, fmt.Errorf("failed to resolve session models for interrupt tick: %w", resolveErr)
+	}
+	call, buildErr := c.buildCall(ctx, sessionID, prompt, resolved, nil)
+	if buildErr != nil {
+		return SessionAgentCall{}, nil, buildErr
+	}
+	prep, prepErr := c.PrepareContinuation(ctx, sessionID, nil)
+	if prepErr != nil {
+		return SessionAgentCall{}, nil, prepErr
+	}
+	prep.applyTo(&call)
+	// PrepareContinuation returns a nil preparation for a session without an
+	// execution fence (the ordinary idle case); applyTo is nil-safe, the field is not.
+	var release func()
+	if prep != nil {
+		release = prep.release
+	}
+	return call, release, nil
+}
+
+// RestorePendingInjectRow adapts restorePendingInjectRow onto interrupt.TickOps.
+func (c *coordinator) RestorePendingInjectRow(ctx context.Context, pi *coresession.PendingInject) error {
+	return c.restorePendingInjectRow(ctx, pi)
+}
+
+// ReconcileInterruptInjectEnqueue adapts reconcileInterruptInjectEnqueue onto
+// interrupt.TickOps.
+func (c *coordinator) ReconcileInterruptInjectEnqueue(ctx context.Context, pi coresession.PendingInject, idempotencyKey string) error {
+	return c.reconcileInterruptInjectEnqueue(ctx, pi, idempotencyKey)
+}
+
+// HoldDurableContinuationOwner adapts holdDurableContinuationOwner(c.diskCaps)
+// onto interrupt.Durable.
+func (c *coordinator) HoldDurableContinuationOwner(bindingID, rowKey string) (func(), bool) {
+	return holdDurableContinuationOwner(c.diskCaps, bindingID, rowKey)
+}
+
+// ReleaseDurableContinuationOwner adapts releaseDurableContinuationOwner
+// onto interrupt.Durable.
+func (c *coordinator) ReleaseDurableContinuationOwner(bindingID, rowKey string) {
+	releaseDurableContinuationOwner(c.diskCaps, bindingID, rowKey)
+}
+
+// RecreatePendingInjectRow adapts recreatePendingInjectRow onto
+// interrupt.Durable.
+func (c *coordinator) RecreatePendingInjectRow(ctx context.Context, call SessionAgentCall) error {
+	return c.recreatePendingInjectRow(ctx, call)
+}
+
+// FinalizationOnCancel adapts finalizationOnCancel onto interrupt.Durable.
+func (c *coordinator) FinalizationOnCancel(sessionID string) { c.finalizationOnCancel(sessionID) }
+
+// DiskUnavailable adapts ErrDiskProviderUnavailable (agent-owned sentinel)
+// onto interrupt.Durable.
+func (c *coordinator) DiskUnavailable() error { return ErrDiskProviderUnavailable }
+
+// BuildInterruptCall folds InterruptAndSend's applyModelOverrides /
+// resolveSessionModels + buildCall prefix (the unexported resolvedOverrides
+// type cannot cross the port); the caller-supplied label keeps each entry
+// point's exact historical resolve-error text.
+func (c *coordinator) BuildInterruptCall(ctx context.Context, sessionID, prompt string, smart, fast *ModelOverride, attachments []message.Attachment, resolveErrLabel string) (SessionAgentCall, error) {
+	var pinned *resolvedOverrides
+	if smart != nil || fast != nil {
+		resolved, applyErr := c.applyModelOverrides(ctx, sessionID, smart, fast)
+		if applyErr != nil {
+			return SessionAgentCall{}, applyErr
+		}
+		pinned = resolved
+	} else {
+		// No explicit overrides: resolve from session DB or config defaults.
+		// This ensures that an interrupt respects the session's persisted model
+		// override (if any) rather than falling back to the shared/global model.
+		resolved, resolveErr := c.resolveSessionModels(ctx, sessionID)
+		if resolveErr != nil {
+			return SessionAgentCall{}, fmt.Errorf("%s %w", resolveErrLabel, resolveErr)
+		}
+		pinned = resolved
+	}
+	return c.buildCall(ctx, sessionID, prompt, pinned, attachments)
 }
