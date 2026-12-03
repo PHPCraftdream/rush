@@ -690,3 +690,44 @@ func validateBatchRolePayloads(spec jobbatch.Spec) error {
 }
 
 func BatchRoleSnapshotHash(spec jobbatch.Spec) string { return batchinst.BatchRoleSnapshotHash(spec) }
+
+// AdmitBatchRoleContracts resolves every explicitly selected custom role in a
+// structural batch before the caller can reserve capacity or construct tools.
+// The returned payloads contain immutable role snapshots used by later queue
+// execution; config is read only from the coordinator's pinned snapshot.
+func AdmitBatchRoleContracts(ctx context.Context, c Coordinator, spec jobbatch.Spec) (jobbatch.Spec, error) {
+	if err := batchinst.ValidateSpecShapeForRoleAdmission(spec); err != nil {
+		return jobbatch.Spec{}, err
+	}
+	if batchinst.RoleContractsWereAdmitted(ctx) {
+		if err := validateBatchRolePayloads(spec); err != nil {
+			return jobbatch.Spec{}, err
+		}
+		return spec, nil
+	}
+	if cfg, ok := parentRoleConfigFrom(ctx); ok {
+		admitted, err := admitBatchRoleContracts(cfg, parentRoleContractFrom(ctx), spec)
+		if err != nil {
+			return jobbatch.Spec{}, err
+		}
+		return admitted, nil
+	}
+	if cc, ok := c.(*coordinator); ok && cc.cfg != nil {
+		cfg, _ := cc.cfg.Snapshot()
+		return admitBatchRoleContracts(cfg, parentRoleContractFrom(ctx), spec)
+	}
+	if batchinst.SpecHasCustomRole(spec) {
+		return jobbatch.Spec{}, fmt.Errorf("%w: custom role configuration unavailable", ErrAgentRoleUnconfigured)
+	}
+	return spec, nil
+}
+
+// NewBatchCLIBuilderWithQuestionRoute builds like NewBatchCLIBuilder and
+// stamps the answer-route capability carried by the calling intake surface.
+func NewBatchCLIBuilderWithQuestionRoute(c Coordinator, in BatchWorkIngress, questionRoute bool) (*BatchCLIBuilder, error) {
+	cc, ok := c.(*coordinator)
+	if !ok || in == nil {
+		return nil, errors.New("batch CLI: installed coordinator and runtime are required")
+	}
+	return &BatchCLIBuilder{coord: cc, ingress: in, questionRoute: questionRoute}, nil
+}

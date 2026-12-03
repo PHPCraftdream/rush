@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
@@ -9,7 +10,11 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/subagents"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
@@ -495,3 +500,282 @@ func (c *coordinator) SetWakeScheduleStore(store *sessionwake.WakeScheduleStore)
 func (c *coordinator) StopWakeScheduler() { c.wakeWorker().Stop() }
 
 func (c *coordinator) WakeSchedulerNotify() { c.wakeWorker().Notify() }
+
+// coordinatorBatchGlueHost adapts *coordinator onto the batchflow
+// BatchCutoverGlueHost and BatchCutoverGlueRuntimeHost ports (the moved
+// batchCutoverGlueHost split into two cohesive ports; method names exported
+// for cross-package interface satisfaction).
+type coordinatorBatchGlueHost struct{ coordinator *coordinator }
+
+// batchCutoverGlueComponent is the thin root handle over the moved
+// batchflow component; it preserves the historical unexported
+// driverMarkerStore() call site in drain_component.go.
+type batchCutoverGlueComponent struct {
+	*batchflow.BatchCutoverGlueComponent
+}
+
+func (c batchCutoverGlueComponent) driverMarkerStore() batchflow.BatchDriverClaimer {
+	return c.DriverMarkerStore()
+}
+
+func newBatchCutoverGlueComponent(c *coordinator) batchCutoverGlueComponent {
+	h := coordinatorBatchGlueHost{coordinator: c}
+	return batchCutoverGlueComponent{batchflow.NewBatchCutoverGlueComponent(h, h, func() {
+		if seam := readTurnFactsGateSeam.Load(); seam != nil {
+			(*seam)()
+		}
+	})}
+}
+
+func (h coordinatorBatchGlueHost) Nil() bool { return h.coordinator == nil }
+
+func (h coordinatorBatchGlueHost) DriverClaimer() batchflow.BatchDriverClaimer {
+	return h.coordinator.batchDriverClaimer
+}
+
+func (h coordinatorBatchGlueHost) BGArrival() *subagents.ContextMutex {
+	return &h.coordinator.bgArrival
+}
+
+func (h coordinatorBatchGlueHost) ForeignLiveDriver(ctx context.Context, sessionID string) (bool, error) {
+	return h.coordinator.foreignLiveDriver(ctx, sessionID)
+}
+
+func (h coordinatorBatchGlueHost) Sessions() session.Service {
+	return h.coordinator.sessions
+}
+
+func (h coordinatorBatchGlueHost) DurableChild(ctx context.Context, sessionID string) (bool, error) {
+	return h.coordinator.isDurableDelegationChild(ctx, sessionID)
+}
+
+func (h coordinatorBatchGlueHost) AutonomyConfigured() bool { return h.coordinator.cfg != nil }
+
+func (h coordinatorBatchGlueHost) AutonomyEnabled() bool {
+	return h.coordinator.autonomyEnabled()
+}
+
+func (h coordinatorBatchGlueHost) ArbSnapshot(sessionID string) drainctl.ArbiterSnapshot {
+	return h.coordinator.arb.Snapshot(sessionID)
+}
+
+func (h coordinatorBatchGlueHost) DriverHints() *batchlife.DriverHints {
+	return h.coordinator.driverHints
+}
+
+func (h coordinatorBatchGlueHost) StopTree(sessionID string) {
+	h.coordinator.stopTree(sessionID)
+}
+
+func (h coordinatorBatchGlueHost) CutoverFacts() agentcall.BatchCutoverFacts {
+	return coordinatorBatchCutoverFacts(h.coordinator)
+}
+
+func (h coordinatorBatchGlueHost) RerunRuntime() (batchcore.RunnerHandle, string, *sessionstate.BatchStore) {
+	return batchRerunRuntime(h.coordinator)
+}
+
+// heldQuestionAwaitRefusal is the root AwaitTasks gate: a non-empty route
+// set (or an unreadable read) refuses the await before any sleep/timer is
+// armed. A coordinator whose facts lack the capability never gates.
+func (c *coordinator) heldQuestionAwaitRefusal(ctx context.Context, owner string) error {
+	return newBatchCutoverGlueComponent(c).HeldQuestionAwaitRefusal(ctx, owner)
+}
+
+// batchHeldQuestionResumeRefusal запрещает новый Run при held-вопросе.
+// Ошибка чтения не доказывает отсутствие hold; legacy без capability не меняем.
+func (c *coordinator) batchHeldQuestionResumeRefusal(ctx context.Context, owner, child string) string {
+	return newBatchCutoverGlueComponent(c).BatchHeldQuestionResumeRefusal(ctx, owner, child)
+}
+
+// batchHeldQuestionResumeHint is the resume-error suffix for
+// runSubAgent's refusal branches: "" when the capability is absent, the
+// read fails, or no route exists.
+func (c *coordinator) batchHeldQuestionResumeHint(ctx context.Context, owner string) string {
+	return newBatchCutoverGlueComponent(c).BatchHeldQuestionResumeHint(ctx, owner)
+}
+
+// batchActionableHeldQuestionRoutes routes onto the moved batchflow
+// ActionableHeldQuestionRoutes (component logic moved, task #227).
+func batchActionableHeldQuestionRoutes(ctx context.Context, writer *sql.DB, owner string) ([]batchlife.BatchHeldQuestionRoute, error) {
+	return batchflow.ActionableHeldQuestionRoutes(ctx, writer, owner)
+}
+
+// ---- batch_cutover_facts_node.go (moved to batchlife 2026-11-30): retained
+// coordinator-binding glue and root aliases ----
+
+// BatchCutoverFacts is the R12-E single fact-source seam for the job-batches
+// cutover: the terminal/debt/scope/reaction/wake questions the pre-cutover
+// consumers direct at the async_jobs ledger. The node-backed implementation
+// is the only source: it reads batch_nodes/batch outbox/session_notices only
+// and never touches async_jobs (the legacy adapter is gone). Wake schedules
+// and session driver markers are retained host infrastructure and stay on
+// their existing readers.
+// BatchCutoverFacts is retained as a root-package alias for its anchored
+// coordinator, supervision, drain, adapter, and test callers.
+type BatchCutoverFacts = agentcall.BatchCutoverFacts
+
+// ErrBatchFactsSourceUnavailable marks a permanently unavailable batch
+// facts node source (missing binding or missing node-source dependency).
+// It is a terminal condition: callers must surface it as an error, never
+// retry it.
+var ErrBatchFactsSourceUnavailable = batchlife.ErrBatchFactsUnavailable
+
+// Root-private aliases for the node-backed facts implementation now owned
+// by batchlife (batch_cutover_facts_node.go moved 2026-11-30, lane
+// agentbatch): the root names above stay identical for their anchored
+// callers and tests.
+type unknownBatchCutoverFacts = batchlife.UnknownBatchCutoverFacts
+
+type nodeBatchCutoverFacts = batchlife.NodeBatchCutoverFacts
+
+var errBatchFactsUnavailable = batchlife.ErrBatchFactsUnavailable
+
+// NewBatchCutoverNodeFacts builds the flag-ON fact source over one batch
+// store, its live reader and the store's writer conn (the same *sql.DB
+// session.NewBatchStore wraps; R12-H wiring passes it as the third
+// argument). A nil live reader degrades liveness answers to conservative
+// "live" (never idle); a nil store fails every debt answer; a nil writer
+// only degrades DebtToolCallIDs (the settle marker falls back to the
+// provider-error wording).
+func NewBatchCutoverNodeFacts(store *sessionstate.BatchStore, live *sessionstate.BatchLiveReader, writer *sql.DB) BatchCutoverFacts {
+	return batchlife.NewBatchCutoverNodeFacts(store, live, writer)
+}
+
+// coordinatorBatchCutoverFactsBindings maps a *coordinator onto its
+// explicitly bound fact source (R12-H wiring at install time).
+var coordinatorBatchCutoverFactsBindings sync.Map
+
+// BindCoordinatorBatchCutoverFacts binds one coordinator to the node-backed
+// fact source. R12-H calls this beside BindCoordinatorBatchRuntime, e.g.
+// BindCoordinatorBatchCutoverFacts(c, NewBatchCutoverNodeFacts(store, live,
+// writer)). nil facts is ignored.
+func BindCoordinatorBatchCutoverFacts(c Coordinator, facts BatchCutoverFacts) {
+	if c == nil || facts == nil {
+		return
+	}
+	coordinatorBatchCutoverFactsBindings.Store(c, facts)
+}
+
+// coordinatorBatchCutoverFacts returns the fact source for c: the bound node
+// source, else the conservative unknown source (unwired coordinator: never
+// idle, never "no debt"). There is no flag selector and no ledger adapter:
+// batch node facts are the ONLY fact source.
+func (c *coordinator) BatchFactsBindingKey() any { return c }
+
+func coordinatorBatchCutoverFacts(c agentcall.CoordinatorBatchFacts) BatchCutoverFacts {
+	if c != nil {
+		if v, ok := coordinatorBatchCutoverFactsBindings.Load(c.BatchFactsBindingKey()); ok {
+			return v.(BatchCutoverFacts)
+		}
+	}
+	return unknownBatchCutoverFacts{}
+}
+
+// readTurnFactsBatch is readTurnFacts' only implementation: the same
+// TurnFacts shape, with the DB half sourced from batch node reads and the
+// in-process half (arbiter state, hint counter, external driver, gate) on
+// the rehomed coordinator runtime state. Order is law: the debt rows
+// first, then the memory half.
+func (c *coordinator) readTurnFactsBatch(ctx context.Context, facts BatchCutoverFacts, sessionID string, f TurnFacts) (TurnFacts, error) {
+	return newBatchCutoverGlueComponent(c).ReadTurnFactsBatch(ctx, facts, sessionID, f)
+}
+
+func batchNodeStateLive(state string) bool { return batchlife.BatchNodeStateLive(state) }
+
+func parseBatchQuestionMarker(text string) (string, int64, bool) {
+	return batchlife.ParseBatchQuestionMarker(text)
+}
+
+func batchQuestionMarkerChild(text string) string { return batchlife.BatchQuestionMarkerChild(text) }
+
+// Exact-incarnation rerun stop routing (R12-F, cutover acceptance 3): the
+// batch-only post-commit executor stop (the retained rerun contract).
+// The durable reconciliation is sessionstate.BatchStore.BatchRerunReconcile's
+// single transaction (R10c); retirement is DURABLE and written THERE, in the
+// truncation transaction (R12-F round 4: the live-root void runs in-tx, so
+// it survives restarts and needs no in-memory registry). This goroutine runs
+// only AFTER that transaction committed, from the Voided set it returned,
+// and only stops executors: it never writes delivery state. Every entry
+// carries its exact root_id, so stops are keyed by (owner, root_id) — never
+// widened to a tool_call_id: a provider-reused call id can never cancel a
+// NEW incarnation, and a late completion of a stopped old incarnation can
+// only commit against its own (void-delivery or retired) root rows, never
+// into the new one (I5).
+// Rerun stop routing is batch-only: the post-commit executor stop is
+// Coordinator.BatchRerunStopVoided (batch_cutover_rerun.go), the retained
+// implementation of the optional BatchRerunStopper surface. The legacy
+// StopRerunJobs / []session.VoidedAsyncJob contract is gone — the durable
+// reconciliation (sessionstate.BatchStore.BatchRerunReconcile) returns the
+// exact-incarnation Voided node set the batch stop consumes.
+// BatchRerunStopper is the rerun stop surface (the only one; the legacy
+// StopRerunJobs / session.VoidedAsyncJob contract is gone). It is an
+// OPTIONAL interface so coordinator fakes can stay narrow: the rerun
+// handler type-asserts it.
+type BatchRerunStopper interface {
+	BatchRerunStopVoided(ctx context.Context, sessionID string, voided []sessionstate.BatchRerunVoidedNode)
+}
+
+// batchRerunRuntime unwraps the coordinator's bound batch runtime into the
+// engine handle, owning host and batch store the stop needs. The binding is
+// per-coordinator (BindCoordinatorBatchRuntime, batch_install_ingress.go);
+// nil means not bound — the caller and its log treat that as "retire by
+// delivery fencing only".
+func batchRerunRuntime(c *coordinator) (runner batchcore.RunnerHandle, host string, store *sessionstate.BatchStore) {
+	bind := coordinatorBatchBindingFor(c)
+	if bind == nil {
+		return nil, "", nil
+	}
+	wi, ok := bind.ingress.(*batchWorkIngress)
+	if !ok || wi == nil || wi.rt == nil {
+		return nil, "", nil
+	}
+	if attach, ok := wi.rt.cfg.Attach.(batchAttachAdapter); ok {
+		store = attach.store
+	}
+	return wi.rt.cfg.Runner, wi.rt.cfg.Host, store
+}
+
+// batchRerunStopWorthy reports whether a voided incarnation's executor can
+// still be stopped: the live states. (Thin alias onto the moved batchflow
+// BatchRerunStopWorthy; retained for the root cutover tests.)
+func batchRerunStopWorthy(state string) bool {
+	return batchflow.BatchRerunStopWorthy(state)
+}
+
+// BatchRerunStopVoided implements the post-commit stop: stop exactly
+// the local live engine roots the committed reconciliation voided, and stop
+// every voided delegation's child tree (the retained transitive-stop shape). The durable void marks were already written by
+// BatchRerunReconcile in its truncation transaction; nothing here touches
+// delivery state.
+// Best effort and idempotent: the rows are already void-delivery, and the
+// re-read below is the repeated-stop suppression — after the first pass the
+// stopped root settles terminal, so a second pass over the same Voided set
+// is a no-op. A stop that misses (foreign host, engine gone, already
+// retired) only means the executor's completion commits void instead of
+// being stopped early.
+func (c *coordinator) BatchRerunStopVoided(ctx context.Context, sessionID string, voided []sessionstate.BatchRerunVoidedNode) {
+	newBatchCutoverGlueComponent(c).BatchRerunStopVoided(ctx, sessionID, voided)
+}
+
+// ---- Live tree work read (from coordinator_retry_classify.go, lane
+// agentretry): the rate-limit wait budget's liveness probe.
+// hasLiveTreeWork reports whether sessionID (or any session in its running
+// delegation tree) still has undelivered work — signal that the operator is
+// watching live output and the wait budget should pause. Liveness is a batch
+// live read (own roots plus live delegation descendants, the R10b/R11G
+// semantics). A FAILED read answers not-live HERE, against the seam's
+// conservative rule, deliberately: this answer only decides whether the
+// rate-limit wait budget may consume, and "pause forever on an unreadable
+// source" made the 429 retry loop unbounded (F3 — the loop's only other exit
+// is ctx cancellation). Worst case the budget exhausts and the run surfaces
+// the ORIGINAL provider error; the durable batch work itself is untouched.
+// Durable consumers (drain policy, CLI scope, supervision) keep their own
+// conservative reads.
+func (c *coordinator) hasLiveTreeWork(sessionID string) bool {
+	own, descendants, err := coordinatorBatchCutoverFacts(c).LiveWorkSummary(context.Background(), sessionID)
+	if err != nil {
+		return false
+	}
+	return own > 0 || descendants > 0
+}
