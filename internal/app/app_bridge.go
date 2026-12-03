@@ -67,7 +67,7 @@ func runOnFinishHook(hook, sessionID, exitReason string, cost float64, tokens in
 // Thin same-name private wrappers over the Sh2 run-cluster free functions,
 // kept so cliLoop/executeRunLoop call sites and tests stay unchanged.
 func (app *App) resolveSession(ctx context.Context, continueSessionID string, useLast bool) (coresession.Session, error) {
-	return resolveSession(app.runEnv(), ctx, continueSessionID, useLast)
+	return apprun.ResolveSession(app.gateParams(), ctx, continueSessionID, useLast)
 }
 
 func (app *App) resolveRunRole(overrides *RunOverrides) error {
@@ -75,31 +75,35 @@ func (app *App) resolveRunRole(overrides *RunOverrides) error {
 }
 
 func (app *App) drainPendingBeforeRun(ctx context.Context, sessionID string) error {
-	return drainPendingBeforeRun(app.runEnv(), ctx, sessionID)
+	return apprun.DrainPendingBeforeRun(app.gateParams(), ctx, sessionID)
 }
 
 func (app *App) waitLocalOwnerReleased(ctx context.Context, sessionID string) error {
-	return waitLocalOwnerReleased(app.runEnv(), ctx, sessionID)
+	return apprun.WaitLocalOwnerReleased(app.gateParams(), ctx, sessionID)
 }
 
 func (app *App) disableSubAgentToolsInConfig() {
-	disableSubAgentToolsInConfig(app.runEnv())
+	apprun.DisableSubAgentToolsInConfig(app.gateParams())
 }
 
 func (app *App) disableToolsInConfig(toolNames []string) {
-	disableToolsInConfig(app.runEnv(), toolNames)
+	apprun.DisableToolsInConfig(app.gateParams(), toolNames)
 }
 
 func (app *App) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
-	return captureReviewBasis(app.runEnv(), ctx, role, prompt, start)
+	return apprun.CaptureReviewBasis(app.gateParams(), ctx, role, prompt, start)
 }
 
 func (app *App) reviewerTurnPrompt(ctx context.Context, sessionID string, basis *review.ReviewBasis) string {
 	return reviewerTurnPrompt(app.runEnv(), ctx, sessionID, basis)
 }
 
+func (app *App) gateParams() apprun.GateParams {
+	return runGateParams(app.runEnv())
+}
+
 func (app *App) reviewerPassBlocked(ctx context.Context, source agent.ReactionDebtSource, sessionID string, stderr io.Writer) bool {
-	return reviewerPassBlocked(app.runEnv(), ctx, source, sessionID, stderr)
+	return apprun.ReviewerPassBlocked(app.gateParams(), ctx, source, sessionID, stderr)
 }
 
 func (app *App) attachReview(ctx context.Context, final *RunResult, sessionID, reviewText string, stderr io.Writer) {
@@ -489,15 +493,15 @@ func (h *loopHost) executeRun(ctx context.Context, req RunRequest) (*RunResult, 
 }
 
 func (h *loopHost) drainPendingBeforeRun(ctx context.Context, sessionID string) error {
-	return drainPendingBeforeRun(h.env, ctx, sessionID)
+	return apprun.DrainPendingBeforeRun(runGateParams(h.env), ctx, sessionID)
 }
 
 func (h *loopHost) waitLocalOwnerReleased(ctx context.Context, sessionID string) error {
-	return waitLocalOwnerReleased(h.env, ctx, sessionID)
+	return apprun.WaitLocalOwnerReleased(runGateParams(h.env), ctx, sessionID)
 }
 
 func (h *loopHost) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
-	return captureReviewBasis(h.env, ctx, role, prompt, start)
+	return apprun.CaptureReviewBasis(runGateParams(h.env), ctx, role, prompt, start)
 }
 
 func (h *loopHost) attachReview(ctx context.Context, final *RunResult, sessionID, reviewText string, stderr io.Writer) {

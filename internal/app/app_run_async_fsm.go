@@ -12,6 +12,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 )
 
 // The `rush run` loop as an explicit state machine
@@ -621,7 +622,7 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 				l.final.ExitReason, l.final.Error = originalReason, originalError
 				// Report recovery completes the missing answer, so honor the
 				// configured automatic reviewer pass just as for a clean answer.
-				if shouldRunReviewerPass(l.overrides.ModelRole, l.env.Config.Config()) {
+				if apprun.ShouldRunReviewerPass(l.overrides.ModelRole, l.env.Config.Config()) {
 					review, _, reviewErr := l.runReviewerTurn()
 					l.tot.add(review)
 					if review != nil {

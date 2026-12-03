@@ -695,7 +695,7 @@ func (a *sessionAgent) runOwned(ctx, runCtx context.Context, call SessionAgentCa
 			}
 			if err := persistCallModels(call); err != nil {
 				a.noteRefusal(call.SessionID, err)
-				if durableErr := a.restartOrphanedWithRetry([]SessionAgentCall{call}); durableErr != nil {
+				if durableErr := a.RestartOrphanedWithRetry([]SessionAgentCall{call}); durableErr != nil {
 					err = fmt.Errorf("%w; failed to durably recover the admitted call: %v", err, durableErr)
 				}
 				if replacedDurableCallID != "" {
