@@ -300,3 +300,16 @@ func TestRecordChainEvidence_RefusedIsNeutral(t *testing.T) {
 	require.Empty(t, ts.att.ChainIdleClaims, "a refused wait launched nothing")
 	require.False(t, ts.att.ChainProgress, "a refusal is not progress: it started nothing")
 }
+
+// A coordinator with no session notice store bound only logs the missing
+// marker: the reaction port must hand the child a true nil interface, not a nil
+// *SessionNoticeStore wrapped in a non-nil interface that passes the child's nil
+// guard and then dereferences the missing store.
+//
+// Revert-check: returning the store pointer straight from coordinatorReactionCtlPort.Notices
+// makes the first chain marker panic.
+func TestChainGuardMarkerWithoutANoticeStoreOnlyLogs(t *testing.T) {
+	c := &coordinator{}
+
+	require.NotPanics(t, func() { c.chainGuardMarker(context.Background(), "s-no-notice-store") })
+}

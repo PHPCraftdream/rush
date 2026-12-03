@@ -64,7 +64,7 @@ func TestRestartOrphanedWithRetry_ReturnsErrorOnEnqueueFailure(t *testing.T) {
 	// dataDir so the next call against it errors instead of writing.
 	require.NoError(t, db.Release(env.dbDir))
 
-	retryErr := sa.restartOrphanedWithRetry([]SessionAgentCall{call})
+	retryErr := sa.RestartOrphanedWithRetry([]SessionAgentCall{call})
 	require.Error(t, retryErr,
 		"restartOrphanedWithRetry must surface the enqueue failure instead of silently losing the call")
 }
@@ -92,7 +92,7 @@ func TestRestartOrphanedWithRetry_WaitsForAllEnqueuesBeforeReturning(t *testing.
 		{SessionID: sess2.ID, Prompt: "orphaned call 2"},
 	}
 
-	require.NoError(t, sa.restartOrphanedWithRetry(calls),
+	require.NoError(t, sa.RestartOrphanedWithRetry(calls),
 		"with a live DB, both enqueues must succeed and the function must wait for both before returning")
 
 	pending, err := env.sessions.ListPendingRunQueueEntries(context.Background())

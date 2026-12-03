@@ -144,7 +144,7 @@ func TestP1267_LockBusyCompactionRequeuedAndRuns(t *testing.T) {
 	// Busy branch returned without a provider request, and queue ownership stays parked.
 	require.Equal(t, int64(1), totalCalls.Load())
 	require.True(t, sessionAgent.SummarizeQueued(sess.ID))
-	firstQueued, queued := sessionAgent.summarizeQueue.Get(sess.ID)
+	firstQueued, queued := sessionAgent.turnBudget.SummarizeQueue().Get(sess.ID)
 	require.True(t, queued)
 	require.Same(t, snapshot, firstQueued, "direct busy attempt must queue its original snapshot")
 
@@ -171,7 +171,7 @@ func TestP1267_LockBusyCompactionRequeuedAndRuns(t *testing.T) {
 	require.Equal(t, int64(3), idleReleases.Load())
 	require.Equal(t, int64(1), totalCalls.Load())
 	require.True(t, sessionAgent.SummarizeQueued(sess.ID))
-	requeued, queued := sessionAgent.summarizeQueue.Get(sess.ID)
+	requeued, queued := sessionAgent.turnBudget.SummarizeQueue().Get(sess.ID)
 	require.True(t, queued)
 	require.Same(t, snapshot, requeued, "the same snapshot must remain queued")
 

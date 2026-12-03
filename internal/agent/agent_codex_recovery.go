@@ -5,34 +5,27 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
-	"net/http"
-	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	"charm.land/fantasy"
-	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/subagents"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/responsesws"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/wakectl"
-	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
 	sessionstate "github.com/PHPCraftdream/rush/internal/session"
-	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -509,354 +502,364 @@ func (c *coordinator) StopWakeScheduler() { c.wakeWorker().Stop() }
 
 func (c *coordinator) WakeSchedulerNotify() { c.wakeWorker().Notify() }
 
-// Published generations fence logout/relogin ABA at the next exchange.
-// Unrelated reloads rotate reuse, without revoking an active response.
-func (c *coordinator) codexWebSocketOptions() []codexprovider.WebSocketOptions {
-	return responsesws.NewCodexWebSocketPolicyManager(coordinatorCodexWebSocketPolicyHost{coordinator: c}).CodexWebSocketOptions()
-}
+// ---- Coordinator rate-limit wait budget (from coordinator_retry_classify.go,
+// lane agentretry). The wait schedule (base/max) moved to
+// runtime/policy/retrycls; only budget consumption stays at the root.
+// Rate-limit (429 non-quota) wait budget for the coordinator retry loop.
 
-func (c *coordinator) currentCodexWebSocketPolicy() (codexprovider.WebSocketPolicy, config.NetworkConfig, error) {
-	return responsesws.NewCodexWebSocketPolicyManager(coordinatorCodexWebSocketPolicyHost{coordinator: c}).CurrentCodexWebSocketPolicy()
-}
+var errRateLimitBudgetExhausted = errors.New("coordinator: rate limit retry budget exhausted")
 
-// coordinatorCodexWebSocketPolicyHost is the root-side port adapter: the
-// coordinator surface the codex WebSocket policy manager needs, exported
-// only because the destination package has to see it.
-type coordinatorCodexWebSocketPolicyHost struct {
-	coordinator *coordinator
-}
-
-func (h coordinatorCodexWebSocketPolicyHost) ResponsesWSManager() *nettransport.ResponsesWSManager {
-	return h.coordinator.responsesWSManager()
-}
-
-func (h coordinatorCodexWebSocketPolicyHost) ResponsesWSSnapshot() (*config.Config, uint64) {
-	return h.coordinator.responsesWSSnapshot()
-}
-
-func (h coordinatorCodexWebSocketPolicyHost) ResponsesWSResolveHTTPClient(cfg *config.Config, providerCfg config.ProviderConfig) (*http.Client, error) {
-	return h.coordinator.responsesWSResolveHTTPClient(cfg, providerCfg)
-}
-
-func (h coordinatorCodexWebSocketPolicyHost) ResponsesWSFallbackOpenaiProvider(baseURL, apiKey string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
-	return h.coordinator.responsesWSFallbackOpenaiProvider(baseURL, apiKey, headers, client)
-}
-
-func (c *coordinator) responsesWSManager() *nettransport.ResponsesWSManager {
-	return c.responsesWS
-}
-
-func (c *coordinator) responsesWSSnapshot() (*config.Config, uint64) {
-	return c.cfg.Snapshot()
-}
-
-func (c *coordinator) responsesWSResolveHTTPClient(cfg *config.Config, providerCfg config.ProviderConfig) (*http.Client, error) {
-	return modelkit.ResolveProviderHTTPClient(cfg, providerCfg)
-}
-
-func (c *coordinator) responsesWSFallbackOpenaiProvider(baseURL, apiKey string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
-	return modelkit.BuildOpenaiProvider(baseURL, apiKey, headers, client)
-}
-
-func (c *coordinator) buildPublicResponsesProvider(pc config.ProviderConfig, baseURL, apiKey string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
-	return responsesws.NewCodexWebSocketPolicyManager(coordinatorCodexWebSocketPolicyHost{coordinator: c}).BuildPublicResponsesProvider(pc, baseURL, apiKey, headers, client)
-}
-
-// ---- Provider error classification (from coordinator_retry_classify.go,
-// lane agentretry): the retryClass partition and its drainctl seam.
-// retryClass partitions a turn-terminating failure into "surface it" vs
-// "transparently re-run it". See shouldRetryTurn for the policy.
-type retryClass = drainctl.RetryClass
-
-const (
-	// classTerminal is an operator-actionable failure (quota wall, auth,
-	// context overflow, bad request, user cancel) that must surface.
-	classTerminal = drainctl.ClassTerminal
-	// classTransient is a provider/network hiccup worth a re-run.
-	classTransient = drainctl.ClassTransient
-	// classRateLimit is a 429 non-quota overload: retryable with its own
-	// dedicated wait budget.
-	classRateLimit = drainctl.ClassRateLimit
+// Budget consumption for waitRateLimit stays at the root; the wait schedule
+// (base/max) moved to retrycls (guarded SetRateLimitScheduleForTest).
+var (
+	rateLimitBudget   = 30 * time.Minute
+	rateLimitWaitTick = 500 * time.Millisecond
 )
 
-// classifyProviderError delegates to the drainctl classifier. The seams
-// carry the agent-package predicates: the WS-replay refusal and the hard
-// provider-limit check, whose body is the original usage call shape
-// (time.Now() and usage.DisplayZoneProvider read at the original point).
-func classifyProviderError(err error) retryClass {
-	return drainctl.ClassifyProviderError(err, errProviderPeakHours, drainctl.Seams{
-		ReplayForbidden: modelkit.ResponsesWSReplayForbidden,
-		HardProviderLimit: func(err error) bool {
-			return usage.ClassifyHardProviderLimit(err, "", time.Now(), usage.DisplayZoneProvider) == usage.ProviderLimitHard
-		},
-	})
-}
-
-func isProviderClassifiable(err error) bool {
-	return drainctl.IsProviderClassifiable(err, errProviderPeakHours)
-}
-
-// turnAttemptRefused reports whether err is an admission-shaped refusal:
-// the call never started a provider turn, so there is no attempt outcome
-// for the retry classifiers to act on. ErrSessionBusy (mailbox busy,
-// agent_run.go) and ErrAgentShuttingDown (shutdown admission gate) are
-// returned before any provider request begins; the OS session-lock busy
-// error (runOwned) refuses after mailbox admission but before the first
-// turn. R3-1: a refusal must never be reclassified as a transient turn
-// failure — the stale/foreign message rows a concurrent caller left in
-// the session are not this call's evidence.
-func turnAttemptRefused(err error) bool {
-	if errors.Is(err, ErrSessionBusy) || errors.Is(err, ErrAgentShuttingDown) {
-		return true
-	}
-	var lockBusy *sessionlock.SessionLockBusyError
-	return errors.As(err, &lockBusy)
-}
-
-// SetTurnRetryBackoffForTest shrinks the coordinator's first backoff before it
-// retries a transient turn failure (10s in production), for tests in other
-// packages that drive a real turn through a failing provider stub
-// (`internal/app` cannot reach this package's _test.go files). The returned
-// func restores the previous value; call it only after the App built under the
-// shrunken value has shut down.
-//
-// It panics outside a test binary (testing.Testing()), so production code can
-// never change the backoff.
-func SetTurnRetryBackoffForTest(base time.Duration) (restore func()) {
-	if !testing.Testing() {
-		panic("agent.SetTurnRetryBackoffForTest called outside a test binary")
-	}
-	old := modelkit.StreamStallRetryBaseBackoff
-	modelkit.StreamStallRetryBaseBackoff = base
-	return func() { modelkit.StreamStallRetryBaseBackoff = old }
-}
-
-// The per-session system prompt, reconciled with the mode of the call that is
-// about to run it (A24, docs/plans/2026-10-01-in-turn-progress-guard.md §4).
-//
-// A session's system prompt is persisted once and then reused by every later
-// turn, while a call's tool set is rebuilt from the live config every turn. In
-// the wguard turn (774 steps) the prompt had been saved before the operator
-// configured a worker, so it had no rule 7 "Orchestrator mode" — and the turn
-// that inherited it had no edit tool to obey, only a saved instruction to use
-// one. The two generations disagreed for a whole turn and the model crawled
-// files instead of delegating.
-//
-// A stored prompt records its own mode by carrying (or not carrying) the rule
-// 7 marker, and a call states its own mode through resolvedOverrides
-// .orchestrator — the same bool that went into prompt.Build for the tool set
-// it pinned. One mismatch costs one rebuild-and-re-save per mode change, and
-// after that the per-session prompt is a working cache again. The priority
-// order of resolveTurnConfig is untouched: this decides what BECOMES the
-// per-session prompt, not what wins over a pinned one.
-
-func (c *coordinator) sessionPromptForCall(ctx context.Context, sessionID string, pinned *resolvedOverrides) string {
-	return newSessionStateComponent(c).sessionPromptForCall(ctx, sessionID, pinned)
-}
-
-// sessionPromptForCall returns the system prompt this call's turn must run on:
-// the session's stored prompt when it was built in the same mode as the call's
-// tool set, and the call's own pinned.systemPrompt persisted over it when the
-// two disagree (one cache miss per mode change). A session that has no stored
-// prompt yet, or a pinned snapshot that could not build one, falls back to
-// resolveSessionSystemPrompt — the resolve-and-persist path, unchanged.
-func (s *sessionStateComponent) sessionPromptForCall(ctx context.Context, sessionID string, pinned *resolvedOverrides) string {
-	if pinned != nil {
-		sess, err := s.sessions().Get(ctx, sessionID)
-		if err != nil {
-			return ""
+// waitRateLimit sleeps out wait in tick-sized steps, returning early on ctx
+// cancellation. While live tree work exists the budget does not consume;
+// once it stops, remaining budget below rateLimitBudget is all that's left,
+// and exhausting it fails with errRateLimitBudgetExhausted.
+func (c *coordinator) waitRateLimit(ctx context.Context, sessionID string, wait time.Duration, spent *time.Duration) error {
+	remaining := wait
+	for remaining > 0 {
+		live := c.hasLiveTreeWork(sessionID)
+		if !live && *spent >= rateLimitBudget {
+			return errRateLimitBudgetExhausted
 		}
-		if sess.SystemPrompt != "" {
-			storedMode := strings.Contains(sess.SystemPrompt, prompt.OrchestratorRuleMarker)
-			if storedMode == pinned.orchestrator {
-				return sess.SystemPrompt
-			}
-			if pinned.systemPrompt != "" {
-				if err := s.sessions().UpdateSystemPrompt(ctx, sessionID, pinned.systemPrompt); err != nil {
-					// The turn still runs on the prompt that matches its tool
-					// set; a failed save only costs a rebuild next turn.
-					slog.Warn("coordinator: failed to re-save system prompt for a mode change", "sessionID", sessionID, "err", err)
-				}
-				return pinned.systemPrompt
-			}
+		step := rateLimitWaitTick
+		if step > remaining {
+			step = remaining
 		}
-	}
-	return s.host.resolveSessionSystemPrompt(ctx, sessionID)
-}
-
-// Freeing per-session in-memory state (R3B-8). A long-lived web process meets
-// many sessions; the rehomed per-session runtime state (the hint counter and
-// external-driver mirror, batch_rehome_coord_runtime.go) and the
-// coordinator's auto-turn maps used to live as long as the process. The 60s
-// pass (RecheckPass) sweeps what nothing refers to any more. State that means something until a human message (Stop's
-// suspension, the bg-shell cap counters) of a session that still exists is NOT
-// freed: dropping it would re-arm automatic turns.
-
-type sessionStateHost interface {
-	sweepIdleSessions() int
-	sweepDeletedSessionState(ctx context.Context)
-	sweepArbiterEntries()
-	sweepArbiterEntriesAt(now time.Time)
-	resolveSessionSystemPrompt(ctx context.Context, sessionID string) string
-}
-
-type sessionStateComponent struct {
-	host        sessionStateHost
-	sessions    func() session.Service
-	driverHints func() *batchDriverHints
-	arb         func() *arbiter
-}
-
-func newSessionStateComponent(c *coordinator) *sessionStateComponent {
-	return &sessionStateComponent{
-		host:        c,
-		sessions:    func() session.Service { return c.sessions },
-		driverHints: func() *batchDriverHints { return c.driverHints },
-		arb:         func() *arbiter { return &c.arb },
-	}
-}
-
-func (c *coordinator) sweepIdleSessions() int {
-	return newSessionStateComponent(c).sweepIdleSessions()
-}
-
-func (c *coordinator) sweepArbiterEntries() {
-	newSessionStateComponent(c).sweepArbiterEntries()
-}
-
-func (c *coordinator) sweepArbiterEntriesAt(now time.Time) {
-	newSessionStateComponent(c).sweepArbiterEntriesAt(now)
-}
-
-func (c *coordinator) sweepDeletedSessionState(ctx context.Context) {
-	newSessionStateComponent(c).sweepDeletedSessionState(ctx)
-}
-
-func (c *coordinator) sweepSessionState(ctx context.Context) {
-	newSessionStateComponent(c).sweepSessionState(ctx)
-}
-
-// sweepIdleSessions drops the rehomed per-session runtime state that holds
-// nothing: no external-driver mirror entry (batch_rehome_coord_runtime.go).
-// (The launch gate moved to the arbiter state in R-ARB-2; its idle half is
-// swept by sweepArbiterEntries below.) A dropped entry's hint counter starts
-// again at zero -- harmless only while the gate is open: while a dormant gate
-// records HintSeen, dropping the counter makes gateShut read the reset
-// counter as "a newer fact" and reopens the gate with no fact at all. Entries
-// whose gate still holds hint state are kept until it does not. The check is
-// best effort: a pace that records its hint between the gate check and the
-// delete can still lose the counter once (the cost is one extra gate
-// evaluation; the next pace re-records the hint).
-func (s *sessionStateComponent) sweepIdleSessions() int {
-	candidates := s.driverHints().IdleCandidates()
-	dropped := 0
-	for _, id := range candidates {
-		if s.arb().GateHoldsHint(id) {
-			continue
+		if !live && rateLimitBudget-*spent < step {
+			step = rateLimitBudget - *spent
 		}
-		// Re-check under the lock: a driver may have arrived while the
-		// arbiter was asked.
-		if s.driverHints().DropIfIdle(id) {
-			dropped++
+		timer := time.NewTimer(step)
+		if observe, ok := retrycls.RateLimitWaitObservationFrom(ctx); ok {
+			observe()
 		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if !live {
+			*spent += step
+		}
+		remaining -= step
 	}
-	return dropped
+	return nil
 }
 
-// sweepArbiterEntries frees arbiter entries whose every field is idle (no
-// hold, no suspension, no cap counter, no chain, an expired-or-zero gate):
-// such an entry is an open gate, exactly like a zero one. State that means
-// something until a human message (a suspension, a spent cap) is kept.
-func (s *sessionStateComponent) sweepArbiterEntries() {
-	s.host.sweepArbiterEntriesAt(time.Now())
+// RateLimitNotifier is the optional coordinator extension the app installs
+// to surface each provider rate-limit wait to the operator.
+type RateLimitNotifier interface {
+	SetRateLimitNotify(f func(sessionID string, until time.Time, attempt int))
 }
 
-func (s *sessionStateComponent) sweepArbiterEntriesAt(now time.Time) {
-	for _, id := range s.arb().SessionsWithState() {
-		s.arb().DropIfIdle(id, now)
-	}
-}
-
-// sweepDeletedSessionState drops the arbiter state of sessions that no longer
-// exist (deleted): the only moment that state stops meaning anything without
-// a human message.
-func (s *sessionStateComponent) sweepDeletedSessionState(ctx context.Context) {
-	if s.sessions() == nil {
+// SetRateLimitNotify installs the per-wait callback.
+func (c *coordinator) SetRateLimitNotify(f func(sessionID string, until time.Time, attempt int)) {
+	if f == nil {
 		return
 	}
-	ids := s.arb().SessionsWithState()
-	if len(ids) == 0 {
+	c.rateLimitNotify.Store(&f)
+}
+
+// notifyRateLimitWait invokes the installed callback, if any.
+func (c *coordinator) notifyRateLimitWait(sessionID string, until time.Time, attempt int) {
+	if f := c.rateLimitNotify.Load(); f != nil {
+		(*f)(sessionID, until, attempt)
+	}
+}
+
+// notifyRateLimitWaitContext reports one provider rate-limit wait to the
+// run's own sink when it has one, falling back to the legacy app-installed
+// callback otherwise. Same line format the removed app-wide callback wrote.
+func (c *coordinator) notifyRateLimitWaitContext(ctx context.Context, sessionID string, until time.Time, attempt int) {
+	if w := RateLimitNotifySinkFrom(ctx); w != nil {
+		fmt.Fprintf(w, "rush run: session %q waiting for provider rate limit until %s (attempt %d)\n",
+			sessionID, until.Format("15:04"), attempt)
 		return
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	for _, id := range ids {
-		if _, err := s.sessions().Get(readCtx, id); !errors.Is(err, sql.ErrNoRows) {
-			continue // alive, or unreadable right now: keep it
+	c.notifyRateLimitWait(sessionID, until, attempt)
+}
+
+// coordinatorBatchGlueHost adapts *coordinator onto the batchflow
+// BatchCutoverGlueHost and BatchCutoverGlueRuntimeHost ports (the moved
+// batchCutoverGlueHost split into two cohesive ports; method names exported
+// for cross-package interface satisfaction).
+type coordinatorBatchGlueHost struct{ coordinator *coordinator }
+
+// batchCutoverGlueComponent is the thin root handle over the moved
+// batchflow component; it preserves the historical unexported
+// driverMarkerStore() call site in drain_component.go.
+type batchCutoverGlueComponent struct {
+	*batchflow.BatchCutoverGlueComponent
+}
+
+func (c batchCutoverGlueComponent) driverMarkerStore() batchflow.BatchDriverClaimer {
+	return c.DriverMarkerStore()
+}
+
+func newBatchCutoverGlueComponent(c *coordinator) batchCutoverGlueComponent {
+	h := coordinatorBatchGlueHost{coordinator: c}
+	return batchCutoverGlueComponent{batchflow.NewBatchCutoverGlueComponent(h, h, func() {
+		if seam := readTurnFactsGateSeam.Load(); seam != nil {
+			(*seam)()
 		}
-		s.arb().DropSession(id)
+	})}
+}
+
+func (h coordinatorBatchGlueHost) Nil() bool { return h.coordinator == nil }
+
+func (h coordinatorBatchGlueHost) DriverClaimer() batchflow.BatchDriverClaimer {
+	return h.coordinator.batchDriverClaimer
+}
+
+func (h coordinatorBatchGlueHost) BGArrival() *subagents.ContextMutex {
+	return &h.coordinator.bgArrival
+}
+
+func (h coordinatorBatchGlueHost) ForeignLiveDriver(ctx context.Context, sessionID string) (bool, error) {
+	return h.coordinator.foreignLiveDriver(ctx, sessionID)
+}
+
+func (h coordinatorBatchGlueHost) Sessions() session.Service {
+	return h.coordinator.sessions
+}
+
+func (h coordinatorBatchGlueHost) DurableChild(ctx context.Context, sessionID string) (bool, error) {
+	return h.coordinator.isDurableDelegationChild(ctx, sessionID)
+}
+
+func (h coordinatorBatchGlueHost) AutonomyConfigured() bool { return h.coordinator.cfg != nil }
+
+func (h coordinatorBatchGlueHost) AutonomyEnabled() bool {
+	return h.coordinator.autonomyEnabled()
+}
+
+func (h coordinatorBatchGlueHost) ArbSnapshot(sessionID string) drainctl.ArbiterSnapshot {
+	return h.coordinator.arb.Snapshot(sessionID)
+}
+
+func (h coordinatorBatchGlueHost) DriverHints() *batchlife.DriverHints {
+	return h.coordinator.driverHints
+}
+
+func (h coordinatorBatchGlueHost) StopTree(sessionID string) {
+	h.coordinator.stopTree(sessionID)
+}
+
+func (h coordinatorBatchGlueHost) CutoverFacts() agentcall.BatchCutoverFacts {
+	return coordinatorBatchCutoverFacts(h.coordinator)
+}
+
+func (h coordinatorBatchGlueHost) RerunRuntime() (batchcore.RunnerHandle, string, *sessionstate.BatchStore) {
+	return batchRerunRuntime(h.coordinator)
+}
+
+// heldQuestionAwaitRefusal is the root AwaitTasks gate: a non-empty route
+// set (or an unreadable read) refuses the await before any sleep/timer is
+// armed. A coordinator whose facts lack the capability never gates.
+func (c *coordinator) heldQuestionAwaitRefusal(ctx context.Context, owner string) error {
+	return newBatchCutoverGlueComponent(c).HeldQuestionAwaitRefusal(ctx, owner)
+}
+
+// batchHeldQuestionResumeRefusal запрещает новый Run при held-вопросе.
+// Ошибка чтения не доказывает отсутствие hold; legacy без capability не меняем.
+func (c *coordinator) batchHeldQuestionResumeRefusal(ctx context.Context, owner, child string) string {
+	return newBatchCutoverGlueComponent(c).BatchHeldQuestionResumeRefusal(ctx, owner, child)
+}
+
+// batchHeldQuestionResumeHint is the resume-error suffix for
+// runSubAgent's refusal branches: "" when the capability is absent, the
+// read fails, or no route exists.
+func (c *coordinator) batchHeldQuestionResumeHint(ctx context.Context, owner string) string {
+	return newBatchCutoverGlueComponent(c).BatchHeldQuestionResumeHint(ctx, owner)
+}
+
+// batchActionableHeldQuestionRoutes routes onto the moved batchflow
+// ActionableHeldQuestionRoutes (component logic moved, task #227).
+func batchActionableHeldQuestionRoutes(ctx context.Context, writer *sql.DB, owner string) ([]batchlife.BatchHeldQuestionRoute, error) {
+	return batchflow.ActionableHeldQuestionRoutes(ctx, writer, owner)
+}
+
+// ---- batch_cutover_facts_node.go (moved to batchlife 2026-11-30): retained
+// coordinator-binding glue and root aliases ----
+
+// BatchCutoverFacts is the R12-E single fact-source seam for the job-batches
+// cutover: the terminal/debt/scope/reaction/wake questions the pre-cutover
+// consumers direct at the async_jobs ledger. The node-backed implementation
+// is the only source: it reads batch_nodes/batch outbox/session_notices only
+// and never touches async_jobs (the legacy adapter is gone). Wake schedules
+// and session driver markers are retained host infrastructure and stay on
+// their existing readers.
+// BatchCutoverFacts is retained as a root-package alias for its anchored
+// coordinator, supervision, drain, adapter, and test callers.
+type BatchCutoverFacts = agentcall.BatchCutoverFacts
+
+// ErrBatchFactsSourceUnavailable marks a permanently unavailable batch
+// facts node source (missing binding or missing node-source dependency).
+// It is a terminal condition: callers must surface it as an error, never
+// retry it.
+var ErrBatchFactsSourceUnavailable = batchlife.ErrBatchFactsUnavailable
+
+// Root-private aliases for the node-backed facts implementation now owned
+// by batchlife (batch_cutover_facts_node.go moved 2026-11-30, lane
+// agentbatch): the root names above stay identical for their anchored
+// callers and tests.
+type unknownBatchCutoverFacts = batchlife.UnknownBatchCutoverFacts
+
+type nodeBatchCutoverFacts = batchlife.NodeBatchCutoverFacts
+
+var errBatchFactsUnavailable = batchlife.ErrBatchFactsUnavailable
+
+// NewBatchCutoverNodeFacts builds the flag-ON fact source over one batch
+// store, its live reader and the store's writer conn (the same *sql.DB
+// session.NewBatchStore wraps; R12-H wiring passes it as the third
+// argument). A nil live reader degrades liveness answers to conservative
+// "live" (never idle); a nil store fails every debt answer; a nil writer
+// only degrades DebtToolCallIDs (the settle marker falls back to the
+// provider-error wording).
+func NewBatchCutoverNodeFacts(store *sessionstate.BatchStore, live *sessionstate.BatchLiveReader, writer *sql.DB) BatchCutoverFacts {
+	return batchlife.NewBatchCutoverNodeFacts(store, live, writer)
+}
+
+// coordinatorBatchCutoverFactsBindings maps a *coordinator onto its
+// explicitly bound fact source (R12-H wiring at install time).
+var coordinatorBatchCutoverFactsBindings sync.Map
+
+// BindCoordinatorBatchCutoverFacts binds one coordinator to the node-backed
+// fact source. R12-H calls this beside BindCoordinatorBatchRuntime, e.g.
+// BindCoordinatorBatchCutoverFacts(c, NewBatchCutoverNodeFacts(store, live,
+// writer)). nil facts is ignored.
+func BindCoordinatorBatchCutoverFacts(c Coordinator, facts BatchCutoverFacts) {
+	if c == nil || facts == nil {
+		return
 	}
+	coordinatorBatchCutoverFactsBindings.Store(c, facts)
 }
 
-// sweepSessionState is the RecheckPass hook: all halves, best effort.
-func (s *sessionStateComponent) sweepSessionState(ctx context.Context) {
-	s.host.sweepIdleSessions()
-	s.host.sweepArbiterEntries()
-	s.host.sweepDeletedSessionState(ctx)
-}
+// coordinatorBatchCutoverFacts returns the fact source for c: the bound node
+// source, else the conservative unknown source (unwired coordinator: never
+// idle, never "no debt"). There is no flag selector and no ledger adapter:
+// batch node facts are the ONLY fact source.
+func (c *coordinator) BatchFactsBindingKey() any { return c }
 
-// continuationPrompt is a dispatch adapter: implementation lives in
-// runtime/policy/retrycls (lane agentretry).
-func continuationPrompt(prompt string, partial message.Message) string {
-	return retrycls.ContinuationPrompt(prompt, partial)
-}
-
-// isRateLimitError is a dispatch adapter: implementation lives in
-// runtime/policy/retrycls (lane agentretry).
-func isRateLimitError(err error) bool { return retrycls.IsRateLimitError(err) }
-
-// rateLimitWaitFor is a dispatch adapter: implementation lives in
-// runtime/policy/retrycls (lane agentretry).
-func rateLimitWaitFor(err error, prior int) time.Duration {
-	return retrycls.RateLimitWaitFor(err, prior)
-}
-
-// IsContinuationPrompt is the exported continuation-prompt recognizer
-// (implementation: runtime/policy/retrycls.IsContinuationPrompt, lane
-// agentretry); kept as the package's public API for internal/app.
-func IsContinuationPrompt(text string) bool { return retrycls.IsContinuationPrompt(text) }
-
-// externalMCPProxy implements cliprovider.ExternalMCPProxy by delegating to
-// the internal mcp package for tool listing and execution.
-type externalMCPProxy struct {
-	cfg   *config.ConfigStore
-	owner *mcp.Owner
-}
-
-func (p *externalMCPProxy) ListTools() []cliprovider.ExternalMCPTool {
-	var result []cliprovider.ExternalMCPTool
-	// Read path stays on the package wrappers: the registry maps are shared
-	// name-keyed state; the IsConfigured cfg filter IS the isolation mechanism.
-	for serverName, tools := range mcp.Tools() {
-		if !mcp.IsConfigured(p.cfg, serverName) {
-			continue
-		}
-		for _, t := range tools {
-			result = append(result, cliprovider.ExternalMCPTool{
-				ServerName:  serverName,
-				Name:        t.Name,
-				Description: t.Description,
-				InputSchema: t.InputSchema,
-			})
+func coordinatorBatchCutoverFacts(c agentcall.CoordinatorBatchFacts) BatchCutoverFacts {
+	if c != nil {
+		if v, ok := coordinatorBatchCutoverFactsBindings.Load(c.BatchFactsBindingKey()); ok {
+			return v.(BatchCutoverFacts)
 		}
 	}
-	return result
+	return unknownBatchCutoverFacts{}
 }
 
-func (p *externalMCPProxy) CallTool(ctx context.Context, serverName, toolName, inputJSON string) (string, error) {
-	result, err := p.owner.RunTool(ctx, p.cfg, serverName, toolName, inputJSON)
+// readTurnFactsBatch is readTurnFacts' only implementation: the same
+// TurnFacts shape, with the DB half sourced from batch node reads and the
+// in-process half (arbiter state, hint counter, external driver, gate) on
+// the rehomed coordinator runtime state. Order is law: the debt rows
+// first, then the memory half.
+func (c *coordinator) readTurnFactsBatch(ctx context.Context, facts BatchCutoverFacts, sessionID string, f TurnFacts) (TurnFacts, error) {
+	return newBatchCutoverGlueComponent(c).ReadTurnFactsBatch(ctx, facts, sessionID, f)
+}
+
+func batchNodeStateLive(state string) bool { return batchlife.BatchNodeStateLive(state) }
+
+func parseBatchQuestionMarker(text string) (string, int64, bool) {
+	return batchlife.ParseBatchQuestionMarker(text)
+}
+
+func batchQuestionMarkerChild(text string) string { return batchlife.BatchQuestionMarkerChild(text) }
+
+// Exact-incarnation rerun stop routing (R12-F, cutover acceptance 3): the
+// batch-only post-commit executor stop (the retained rerun contract).
+// The durable reconciliation is sessionstate.BatchStore.BatchRerunReconcile's
+// single transaction (R10c); retirement is DURABLE and written THERE, in the
+// truncation transaction (R12-F round 4: the live-root void runs in-tx, so
+// it survives restarts and needs no in-memory registry). This goroutine runs
+// only AFTER that transaction committed, from the Voided set it returned,
+// and only stops executors: it never writes delivery state. Every entry
+// carries its exact root_id, so stops are keyed by (owner, root_id) — never
+// widened to a tool_call_id: a provider-reused call id can never cancel a
+// NEW incarnation, and a late completion of a stopped old incarnation can
+// only commit against its own (void-delivery or retired) root rows, never
+// into the new one (I5).
+// Rerun stop routing is batch-only: the post-commit executor stop is
+// Coordinator.BatchRerunStopVoided (batch_cutover_rerun.go), the retained
+// implementation of the optional BatchRerunStopper surface. The legacy
+// StopRerunJobs / []session.VoidedAsyncJob contract is gone — the durable
+// reconciliation (sessionstate.BatchStore.BatchRerunReconcile) returns the
+// exact-incarnation Voided node set the batch stop consumes.
+// BatchRerunStopper is the rerun stop surface (the only one; the legacy
+// StopRerunJobs / session.VoidedAsyncJob contract is gone). It is an
+// OPTIONAL interface so coordinator fakes can stay narrow: the rerun
+// handler type-asserts it.
+type BatchRerunStopper interface {
+	BatchRerunStopVoided(ctx context.Context, sessionID string, voided []sessionstate.BatchRerunVoidedNode)
+}
+
+// batchRerunRuntime unwraps the coordinator's bound batch runtime into the
+// engine handle, owning host and batch store the stop needs. The binding is
+// per-coordinator (BindCoordinatorBatchRuntime, batch_install_ingress.go);
+// nil means not bound — the caller and its log treat that as "retire by
+// delivery fencing only".
+func batchRerunRuntime(c *coordinator) (runner batchcore.RunnerHandle, host string, store *sessionstate.BatchStore) {
+	bind := coordinatorBatchBindingFor(c)
+	if bind == nil {
+		return nil, "", nil
+	}
+	wi, ok := bind.ingress.(*batchWorkIngress)
+	if !ok || wi == nil || wi.rt == nil {
+		return nil, "", nil
+	}
+	if attach, ok := wi.rt.cfg.Attach.(batchAttachAdapter); ok {
+		store = attach.store
+	}
+	return wi.rt.cfg.Runner, wi.rt.cfg.Host, store
+}
+
+// batchRerunStopWorthy reports whether a voided incarnation's executor can
+// still be stopped: the live states. (Thin alias onto the moved batchflow
+// BatchRerunStopWorthy; retained for the root cutover tests.)
+func batchRerunStopWorthy(state string) bool {
+	return batchflow.BatchRerunStopWorthy(state)
+}
+
+// BatchRerunStopVoided implements the post-commit stop: stop exactly
+// the local live engine roots the committed reconciliation voided, and stop
+// every voided delegation's child tree (the retained transitive-stop shape). The durable void marks were already written by
+// BatchRerunReconcile in its truncation transaction; nothing here touches
+// delivery state.
+// Best effort and idempotent: the rows are already void-delivery, and the
+// re-read below is the repeated-stop suppression — after the first pass the
+// stopped root settles terminal, so a second pass over the same Voided set
+// is a no-op. A stop that misses (foreign host, engine gone, already
+// retired) only means the executor's completion commits void instead of
+// being stopped early.
+func (c *coordinator) BatchRerunStopVoided(ctx context.Context, sessionID string, voided []sessionstate.BatchRerunVoidedNode) {
+	newBatchCutoverGlueComponent(c).BatchRerunStopVoided(ctx, sessionID, voided)
+}
+
+// ---- Live tree work read (from coordinator_retry_classify.go, lane
+// agentretry): the rate-limit wait budget's liveness probe.
+// hasLiveTreeWork reports whether sessionID (or any session in its running
+// delegation tree) still has undelivered work — signal that the operator is
+// watching live output and the wait budget should pause. Liveness is a batch
+// live read (own roots plus live delegation descendants, the R10b/R11G
+// semantics). A FAILED read answers not-live HERE, against the seam's
+// conservative rule, deliberately: this answer only decides whether the
+// rate-limit wait budget may consume, and "pause forever on an unreadable
+// source" made the 429 retry loop unbounded (F3 — the loop's only other exit
+// is ctx cancellation). Worst case the budget exhausts and the run surfaces
+// the ORIGINAL provider error; the durable batch work itself is untouched.
+// Durable consumers (drain policy, CLI scope, supervision) keep their own
+// conservative reads.
+func (c *coordinator) hasLiveTreeWork(sessionID string) bool {
+	own, descendants, err := coordinatorBatchCutoverFacts(c).LiveWorkSummary(context.Background(), sessionID)
 	if err != nil {
-		return "", err
+		return false
 	}
-	return result.Content, nil
+	return own > 0 || descendants > 0
 }
