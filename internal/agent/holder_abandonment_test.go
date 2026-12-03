@@ -104,7 +104,7 @@ func TestRestartOrphanedWithRetry_SoleOwnerOutboxTransferKeepsBinding(t *testing
 		CallOptions:     &CallOptions{DiskBindingID: bindingID, DiskProvider: provider},
 		DiskRequirement: &core.SessionExecutionRequirement{BindingID: bindingID},
 	}
-	err = sa.restartOrphanedWithRetry([]SessionAgentCall{call})
+	err = sa.RestartOrphanedWithRetry([]SessionAgentCall{call})
 	require.Error(t, err, "the primary enqueue failure is still surfaced")
 
 	// Sole-owner transfer: the binding must still be LIVE under the

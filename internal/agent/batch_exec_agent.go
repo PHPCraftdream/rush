@@ -10,6 +10,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
@@ -773,3 +774,99 @@ func batchOutputCapture(cache *batchOutputCache, id, root jobbatch.ID, reader jo
 type batchDriverHints = batchlife.DriverHints
 
 func newBatchDriverHints() *batchDriverHints { return batchlife.NewDriverHints() }
+
+// The queue component moved to runtime/batch/batchcore/finalize/queue.go
+// (task 114, lane agentfinal). The declarations below are the root receiver
+// adapters: thin *coordinator delegates plus the QueueComponentHost adapter.
+
+// newFinalizationQueueComponent builds the finalize queue component over this
+// coordinator's port adapter.
+func newFinalizationQueueComponent(c *coordinator) finalize.QueueComponent {
+	return finalize.NewQueueComponent(finalizationQueueComponentHostAdapter{coordinator: c})
+}
+
+func (c *coordinator) restoreFinalizationQueuedCall(ctx context.Context, rowID string, data session.SessionAgentCallData) (session.AgentFinalizationContext, error) {
+	return newFinalizationQueueComponent(c).RestoreFinalizationQueuedCall(ctx, rowID, data)
+}
+
+func (c *coordinator) finalizationQueueDriver(call SessionAgentCall) (SessionAgent, error) {
+	return newFinalizationQueueComponent(c).FinalizationQueueDriver(call)
+}
+
+func (c *coordinator) selectFinalizationQueueDriver(sessionID, logicalID string, requirement *session.AgentFinalizationRequirement, managed bool) (SessionAgent, uint64, error) {
+	return newFinalizationQueueComponent(c).SelectFinalizationQueueDriver(sessionID, logicalID, requirement, managed)
+}
+
+func (c *coordinator) RunFinalizationQueuedCall(ctx context.Context, rowID string, data session.SessionAgentCallData) (*fantasy.AgentResult, error) {
+	return newFinalizationQueueComponent(c).RunQueuedCall(ctx, rowID, data)
+}
+
+func (c *coordinator) runFinalizationQueuedCall(ctx context.Context, rowID string, data session.SessionAgentCallData,
+	rebuild func(context.Context, string, session.SessionAgentCallData) (SessionAgentCall, error),
+	run func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error),
+) (*fantasy.AgentResult, error) {
+	return newFinalizationQueueComponent(c).RunFinalizationQueuedCall(ctx, rowID, data, rebuild, run)
+}
+
+func (c *coordinator) finalizationQueueDriverForRun(ctx context.Context, call SessionAgentCall) (SessionAgent, error) {
+	return newFinalizationQueueComponent(c).FinalizationQueueDriverForRun(ctx, call)
+}
+
+// A durable child continuation cannot silently become a root-agent run.
+type finalizationQueueComponentHostAdapter struct{ coordinator *coordinator }
+
+func (h finalizationQueueComponentHostAdapter) SessionsService() session.Service {
+	return h.coordinator.sessions
+}
+
+func (h finalizationQueueComponentHostAdapter) CurrentAgent() SessionAgent {
+	return h.coordinator.currentAgent
+}
+
+func (h finalizationQueueComponentHostAdapter) SubAgentDrivers() *toolwrap.Registry {
+	return h.coordinator.subAgentDrivers
+}
+
+func (h finalizationQueueComponentHostAdapter) RebuildSessionAgentCall() func(context.Context, string, session.SessionAgentCallData) (SessionAgentCall, error) {
+	return h.coordinator.RebuildSessionAgentCall
+}
+
+func (h finalizationQueueComponentHostAdapter) RunSessionAgentCall() func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+	return h.coordinator.RunSessionAgentCall
+}
+
+func (h finalizationQueueComponentHostAdapter) ReadyWait() error {
+	return h.coordinator.readyWg.Wait()
+}
+
+func (h finalizationQueueComponentHostAdapter) WithReservedOwnership(ctx context.Context, sessionID string, epoch uint64, cancel context.CancelFunc, onHandoff func()) context.Context {
+	return WithReservedOwnership(ctx, sessionID, epoch, cancel, onHandoff)
+}
+
+var _ finalize.QueueCoordinator = (*coordinator)(nil)
+
+// finalizationBindScopeFor builds the root BindScope hook installed in the
+// child component: it defers agent resolution to hook time, because the
+// wiring may be installed before any agent exists on the coordinator.
+func finalizationBindScopeFor(coord *coordinator) func(context.Context, SessionAgentCall) error {
+	return func(ctx context.Context, call SessionAgentCall) error {
+		if call.FinalizationAuthorities.Requirement() == nil {
+			return nil
+		}
+		agent := finalizationRootAgent(coord)
+		if agent == nil {
+			return session.ErrAgentFinalizationDriverUnavailable
+		}
+		return NewFinalizationBindScopeHook(agent)(ctx, call)
+	}
+}
+
+// finalizationRootAgent resolves the current concrete session agent, if one
+// is running.
+func finalizationRootAgent(coord *coordinator) *sessionAgent {
+	if coord == nil || coord.currentAgent == nil {
+		return nil
+	}
+	agent, _ := coord.currentAgent.(*sessionAgent)
+	return agent
+}
