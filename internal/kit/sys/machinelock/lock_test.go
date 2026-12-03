@@ -283,14 +283,14 @@ func TestProgressingTreeNotStuck(t *testing.T) {
 	progressPath := filepath.Join(os.TempDir(), "rush-progress-"+filepath.Base(t.TempDir()))
 	t.Cleanup(func() { _ = os.Remove(progressPath) })
 	require.NoError(t, os.WriteFile(progressPath, nil, 0o600))
-	argv := []string{"sh", "-c", "while :; do date +%s >> \"$1\"; sleep 0.5; done", "sh", progressPath}
-	if runtime.GOOS == "windows" {
-		argv = []string{"powershell", "-NoProfile", "-Command", "[IO.File]::AppendAllText('" + progressPath + "', 'progress' + [Environment]::NewLine); for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; [IO.File]::AppendAllText('" + progressPath + "', 'progress' + [Environment]::NewLine) }"}
-	}
+	// The progressing command is this test binary (fixture below), not an interpreter: a
+	// cold Windows PowerShell on a loaded CI runner needed more than the idle window to
+	// start, which is a (correct) stuck diagnosis and made this test fail twice.
+	t.Setenv("RUSH_MACHINELOCK_PROGRESS_FILE", progressPath)
+	argv := []string{os.Args[0], "-test.run=TestMachinelockFixtureProgress$", "-test.timeout=2m"}
 	// The test ends the run itself once it has seen the evidence it needs: a fixed run
-	// length made the progress count depend on how fast the interpreter started (a cold
-	// Windows PowerShell on a loaded runner wrote one line before the deadline). The
-	// safety timer below only turns a run that never makes progress into a failure.
+	// length made the progress count depend on how fast the child started. The safety
+	// timer below only turns a run that never makes progress into a failure.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runDone := make(chan error, 1)
@@ -384,6 +384,31 @@ func TestMachinelockFixtureIdle(t *testing.T) {
 		}
 	}
 	time.Sleep(30 * time.Second)
+}
+
+// TestMachinelockFixtureProgress appends a line to the file named by
+// RUSH_MACHINELOCK_PROGRESS_FILE every 500 ms (about a minute at most) so the lock sees
+// steady activity in the tree it runs.
+func TestMachinelockFixtureProgress(t *testing.T) {
+	if !strings.Contains(strings.Join(os.Args, " "), "TestMachinelockFixtureProgress") {
+		t.Skip("fixture only")
+	}
+	path := os.Getenv("RUSH_MACHINELOCK_PROGRESS_FILE")
+	if path == "" {
+		t.Fatal("RUSH_MACHINELOCK_PROGRESS_FILE is not set")
+	}
+	for i := 0; i < 120; i++ {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, werr := f.WriteString("progress\n")
+		cerr := f.Close()
+		if werr != nil || cerr != nil {
+			t.Fatalf("write progress: %v %v", werr, cerr)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }
 
 func TestMachinelockFixtureBusy(t *testing.T) {
