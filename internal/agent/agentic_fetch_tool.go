@@ -26,7 +26,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
-	core "github.com/PHPCraftdream/rush/internal/session/service"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -778,13 +777,13 @@ func (c *coordinator) recreatePendingInjectRow(originalCtx context.Context, call
 
 // restorePendingInjectRow is a delegate: the body moved to
 // bground.RestorePendingInjectRow (coordinator_ports.go).
-func (c *coordinator) restorePendingInjectRow(originalCtx context.Context, pi *core.PendingInject) error {
+func (c *coordinator) restorePendingInjectRow(originalCtx context.Context, pi *coresession.PendingInject) error {
 	return bground.RestorePendingInjectRow(originalCtx, pendingInjectPort{c}, pi)
 }
 
 // reconcileInterruptInjectEnqueue is a delegate: the body moved to
 // bground.ReconcileInterruptInjectEnqueue (coordinator_ports.go).
-func (c *coordinator) reconcileInterruptInjectEnqueue(originalCtx context.Context, pi core.PendingInject, idempotencyKey string) error {
+func (c *coordinator) reconcileInterruptInjectEnqueue(originalCtx context.Context, pi coresession.PendingInject, idempotencyKey string) error {
 	return bground.ReconcileInterruptInjectEnqueue(originalCtx, pendingInjectPort{c}, pi, idempotencyKey)
 }
 
@@ -795,10 +794,10 @@ func (a pendingInjectPort) GetMessage(ctx context.Context, id string) (message.M
 	return a.c.messages.Get(ctx, id)
 }
 
-func (a pendingInjectPort) CreatePendingInject(ctx context.Context, inject core.PendingInject) error {
+func (a pendingInjectPort) CreatePendingInject(ctx context.Context, inject coresession.PendingInject) error {
 	return a.c.sessions.CreatePendingInject(ctx, inject)
 }
 
-func (a pendingInjectPort) ReconcileInterruptInjectEnqueue(ctx context.Context, pi core.PendingInject, idempotencyKey string) error {
+func (a pendingInjectPort) ReconcileInterruptInjectEnqueue(ctx context.Context, pi coresession.PendingInject, idempotencyKey string) error {
 	return a.c.sessions.ReconcileInterruptInjectEnqueue(ctx, pi, idempotencyKey)
 }
