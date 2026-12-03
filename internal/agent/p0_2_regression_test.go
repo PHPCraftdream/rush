@@ -126,7 +126,7 @@ func TestP0_2_RetryExhaustion_QueuesCall(t *testing.T) {
 	}
 
 	// Start a detached run that will exhaust retries.
-	sessionAgent.restartOrphanedWithRetry([]SessionAgentCall{orphanedCall})
+	sessionAgent.RestartOrphanedWithRetry([]SessionAgentCall{orphanedCall})
 
 	// Wait for durable enqueue to complete.
 	time.Sleep(100 * time.Millisecond)

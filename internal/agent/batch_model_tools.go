@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
@@ -13,11 +14,16 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
+	sessionowner "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionowner"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/interrupt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -380,4 +386,374 @@ func (c *coordinator) buildCall(ctx context.Context, sessionID, prompt string, p
 		return SessionAgentCall{}, err
 	}
 	return call, nil
+}
+
+// Session ownership delegates and reserved-ownership context plumbing
+// moved from agent_ownership.go into this existing root file (task #114).
+// promptHash delegates to sessionowner.PromptHash (task #114 pure move:
+// the safe-log prompt hashing helper lives with the durable-enqueue
+// producer; the agent root's orphan-outbox regression test reaches it by
+// the original unexported name).
+func promptHash(prompt string) string {
+	return sessionowner.PromptHash(prompt)
+}
+
+// getMailbox returns the per-session mailbox for sessionID, creating it
+// lazily on first touch. Delegate to sessionowner.Component.GetMailbox
+// (moved by task #114; see the component's doc there for the full
+// lifetime contract).
+func (a *sessionAgent) getMailbox(sessionID string) *mailboxpkg.Mailbox {
+	return a.sessionOwnershipComponent().GetMailbox(sessionID)
+}
+
+// tryReserveSession is now a thin wrapper around mailbox.Submit (design §3,
+// stage 2 step 1 of the migration — see
+// docs/plans/2026-08-04-session-owner-mailbox-design.md §7).
+// Delegate to sessionowner.Component.TryReserveSession (moved by task
+// #114; the full epoch-handling contract doc lives on the component).
+func (a *sessionAgent) tryReserveSession(call SessionAgentCall, reserveCancel context.CancelFunc) (becomeOwner bool, epoch uint64) {
+	return a.sessionOwnershipComponent().TryReserveSession(call, reserveCancel)
+}
+
+// ReserveExclusive atomically claims exclusive ownership of sessionID's
+// mailbox WITHOUT starting a turn (task #614; delegate to
+// sessionowner.Component.ReserveExclusive, moved by task #114 — the full
+// hold/cancel/epoch contract doc lives on the component).
+func (a *sessionAgent) ReserveExclusive(ctx context.Context, sessionID string) (holdCtx context.Context, epoch uint64, cancel context.CancelFunc, ok bool) {
+	return a.sessionOwnershipComponent().ReserveExclusive(ctx, sessionID)
+}
+
+// ReleaseExclusive drops a reservation taken by ReserveExclusive WITHOUT
+// running a turn — used on every "cannot proceed" bail-out path so the
+// session does not stay stuck reporting busy. Delegate to
+// sessionowner.Component.ReleaseExclusive (moved by task #114).
+func (a *sessionAgent) ReleaseExclusive(sessionID string, epoch uint64, cancel context.CancelFunc) {
+	a.sessionOwnershipComponent().ReleaseExclusive(sessionID, epoch, cancel)
+}
+
+// releaseSessionReservation clears the busy slot claimed by
+// tryReserveSession, atomically checking for and returning any call queued
+// in the meantime via mailbox.DrainOrRelease (design §3). Delegate to
+// sessionowner.Component.ReleaseSessionReservation (moved by task #114;
+// the P0-3 lost-wakeup rationale lives on the component).
+func (a *sessionAgent) releaseSessionReservation(sessionID string, epoch uint64) (SessionAgentCall, bool) {
+	return a.sessionOwnershipComponent().ReleaseSessionReservation(sessionID, epoch)
+}
+
+// drainOrReleaseMerged is runTurn's end-of-turn drain, folding in the OS-level
+// session lock release (round 11 review, HIGH-1). Delegate to
+// sessionowner.Component.DrainOrReleaseMerged (moved by task #114; the
+// four-outcome lk/orphaned contract doc lives on the component).
+func (a *sessionAgent) drainOrReleaseMerged(sessionID string, epoch uint64, lk *sessionlock.SessionLock, runCancel context.CancelFunc) (SessionAgentCall, bool) {
+	return a.sessionOwnershipComponent().DrainOrReleaseMerged(sessionID, epoch, lk, runCancel)
+}
+
+// abandonOwnershipWithHandoff releases mailbox ownership and starts detached
+// runs for any work left in the mailbox. This is the correct finalizer for
+// error paths that exit ownership without a live turn loop, ensuring that
+// queued calls are not stranded without a runner. Delegate to
+// sessionowner.Component.AbandonOwnershipWithHandoff (moved by task #114;
+// the P2-1/P2-5 rationale lives on the component).
+func (a *sessionAgent) abandonOwnershipWithHandoff(sessionID string, epoch uint64) {
+	a.sessionOwnershipComponent().AbandonOwnershipWithHandoff(sessionID, epoch)
+}
+
+// restartOrphaned starts one detached goroutine per entry in calls — the
+// sessionAgent-level equivalent of coordinator.startDetachedRun (P0-B).
+// Delegate to sessionowner.Component.RestartOrphaned (moved by task #114;
+// kept as a separate alias name for existing call sites and tests).
+func (a *sessionAgent) restartOrphaned(calls []SessionAgentCall) error {
+	return a.sessionOwnershipComponent().RestartOrphaned(calls)
+}
+
+// RestartOrphanedWithRetry durably enqueues calls for recovery by the run
+// queue pump (task #340, ROUND 3 migration). Delegate to
+// sessionowner.Component.RestartOrphanedWithRetry (moved by task #114;
+// the P0-2 sync-enqueue and P0-3 outbox rationale lives on the
+// component). Renamed from the unexported restartOrphanedWithRetry: the
+// sessionowner.Host port requires the exported name so the root's
+// *sessionAgent can implement the port.
+func (a *sessionAgent) RestartOrphanedWithRetry(calls []SessionAgentCall) error {
+	return a.sessionOwnershipComponent().RestartOrphanedWithRetry(calls)
+}
+
+// HoldDurableContinuationOwner pins a row-keyed Continuation owner through
+// the agent's bound capability manager so a queued provider-backed call's
+// disk binding cannot be pruned before the pump rebuilds. New thin
+// delegate for the sessionowner.Host port (task #114): the component
+// cannot reach holdDurableContinuationOwner/DiskProviderRegistry directly
+// (root-unexported, import cycle), so the port carries bindingID/rowKey
+// instead of a registry reference.
+func (a *sessionAgent) HoldDurableContinuationOwner(bindingID, rowKey string) (func(), bool) {
+	return holdDurableContinuationOwner(a.diskCapsRef(), bindingID, rowKey)
+}
+
+// DiskProviderUnavailable returns the agent package's disk-provider
+// availability sentinel to the child-owned sessionowner port.
+func (a *sessionAgent) DiskProviderUnavailable() error { return ErrDiskProviderUnavailable }
+
+// SummarizeQueuedError returns the agent package's queued-summarize sentinel to
+// the child-owned sessionowner port.
+func (a *sessionAgent) SummarizeQueuedError() error { return ErrSummarizeQueued }
+
+// The activity-notify and watchdog-bump context plumbing now lives in
+// internal/agent/runtime/policy/provauth/notify.go (target_owner=provauth).
+// These thin delegates preserve the previous package-agent call sites.
+
+// activityNotifyContextKey and watchdogBumpContextKey are unexported in
+// provauth; package agent reaches the plumbing only through the delegates
+// below.
+
+// withActivityNotify delegates to provauth.WithActivityNotify.
+func withActivityNotify(ctx context.Context, lk *sessionlock.SessionLock) context.Context {
+	return provauth.WithActivityNotify(ctx, lk)
+}
+
+// notifyActivity delegates to provauth.NotifyActivity.
+func notifyActivity(ctx context.Context) { provauth.NotifyActivity(ctx) }
+
+// withWatchdogBump delegates to provauth.WithWatchdogBump.
+func withWatchdogBump(ctx context.Context, bump func()) context.Context {
+	return provauth.WithWatchdogBump(ctx, bump)
+}
+
+// notifyWatchdog delegates to provauth.NotifyWatchdog.
+func notifyWatchdog(ctx context.Context) { provauth.NotifyWatchdog(ctx) }
+
+// reservedOwnershipContextKey is the context key under which ExecuteRun
+// (internal/app) publishes an already-held mailbox ownership era for
+// sessionAgent.Run to CONTINUE instead of re-claiming.
+type reservedOwnershipContextKey struct{}
+
+// reservedOwnership is the owner token ExecuteRun obtains by winning the
+// atomic mailbox reservation (ReserveExclusive -> mailbox.beginCompact)
+// BEFORE any per-run side effects (round-2 SDK review R2-1/R2-3), then
+// publishes on the run's context. sessionAgent.Run consumes it to continue
+// that era — the same RunWithReservedOwnership-shaped handoff — instead of
+// racing a fresh mailbox.Submit() that would either double-reserve or lose
+// to the era this very caller already holds.
+//
+// The token is deliberately ONE-SHOT (claimed): the coordinator's
+// 401/transient retry loop calls currentAgent.Run once per attempt, and
+// every attempt after the first must do a normal fresh reservation,
+// because the previous attempt's runOwned defer has already released the
+// era. A stale claim attempt would otherwise present a dead epoch to
+// rebindDispatcher.
+type reservedOwnership struct {
+	sessionID string
+	epoch     uint64
+	// cancel releases the placeholder context ReserveExclusive created.
+	// Run invokes it only AFTER rebindDispatcher has repointed the
+	// mailbox's dispatcherCancel at the turn loop's own runCancel, exactly
+	// like RunWithReservedOwnership does.
+	cancel context.CancelFunc
+	// onHandoff, when non-nil, is invoked immediately before ownership's
+	// release responsibility transfers into runOwned's defer. ExecuteRun
+	// uses it to disarm its own bail-out ReleaseExclusive defer (ExecuteRun
+	// can return on cancellation while the turn goroutine is still running,
+	// so a blind release defer would end a live era under a running turn).
+	onHandoff func()
+
+	claimed atomic.Bool
+}
+
+// claim consumes the token exactly once. Returns false for every caller
+// after the first.
+func (r *reservedOwnership) claim() bool {
+	return r.claimed.CompareAndSwap(false, true)
+}
+
+// WithReservedOwnership returns a child of ctx carrying the ownership era
+// (epoch) the caller already holds for sessionID. See reservedOwnership.
+func WithReservedOwnership(ctx context.Context, sessionID string, epoch uint64, cancel context.CancelFunc, onHandoff func()) context.Context {
+	return context.WithValue(ctx, reservedOwnershipContextKey{}, &reservedOwnership{
+		sessionID: sessionID,
+		epoch:     epoch,
+		cancel:    cancel,
+		onHandoff: onHandoff,
+	})
+}
+
+// reservedOwnershipFrom returns the token published on ctx, or nil.
+func reservedOwnershipFrom(ctx context.Context) *reservedOwnership {
+	token, _ := ctx.Value(reservedOwnershipContextKey{}).(*reservedOwnership)
+	return token
+}
+
+// ClearReservedOwnership returns a child of ctx on which reservedOwnershipFrom
+// finds no token (a typed nil under the same key): a later Run on that context
+// takes the normal mailbox.Submit path even though an ancestor context carried
+// an era. Used by ExecuteRun's reviewer pass — a second turn on the same
+// session in the same process must queue like any fresh call, never continue
+// (or stale-claim) the primary turn's one-shot era token.
+func ClearReservedOwnership(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reservedOwnershipContextKey{}, (*reservedOwnership)(nil))
+}
+
+// ---------------------------------------------------------------------------
+// Tick and send half of the interrupt extraction (task #114): thin delegates
+// and port adapters over *coordinator for the interrupt package's ticker,
+// tick handling and send paths (Tree/Durable/TickOps/SendOps ports). Pure code
+// move from coordinator_interrupt.go — bodies unchanged except for the
+// recorded port substitutions (see docs/plans ledger).
+
+// startInterruptTicker delegates to the interrupt package's ticker loop
+// over the coordinator's Tick port.
+func (c *coordinator) startInterruptTicker(ctx context.Context, sessionID string) <-chan struct{} {
+	return interrupt.StartTicker(c, c, c, ctx, sessionID)
+}
+
+func (c *coordinator) handleInterruptTick(ctx context.Context, sessionID string) (bool, error) {
+	return interrupt.HandleTick(c, c, c, ctx, sessionID)
+}
+
+func (c *coordinator) handleInterruptTickObserved(ctx context.Context, sessionID string, observeDelivery func(string), beforeDelivery func() error) (bool, error) {
+	return interrupt.HandleTickObserved(c, c, c, ctx, sessionID, observeDelivery, beforeDelivery)
+}
+
+// InterruptAndSend delegates to the interrupt package's send path over the
+// coordinator's Tree + Durable + SendOps ports.
+func (c *coordinator) InterruptAndSend(ctx context.Context, sessionID, prompt string, smart, fast *ModelOverride, attachments ...message.Attachment) error {
+	return interrupt.InterruptAndSend(c, c, c, ctx, sessionID, prompt, smart, fast, attachments...)
+}
+
+// startDetachedRun delegates to interrupt.StartDetachedRun over the
+// coordinator's Durable + SendOps ports. Retained as a coordinator method
+// only because the existing root tests call it directly (release_gate_queue_pump_test.go,
+// p0_2_cross_process_test.go, interrupt_generation_test.go,
+// holder_abandonment_test.go, batch_question_durable_test.go,
+// agent_ownership_disk_provider_test.go); classification and behavior live
+// entirely in the interrupt package.
+func (c *coordinator) startDetachedRun(ctx context.Context, call SessionAgentCall) error {
+	return interrupt.StartDetachedRun(c, c, ctx, call)
+}
+
+// interruptTickStopsFor delegates to the interrupt package's exported
+// TickStopsFor classification (wrap/errors.Is semantics unchanged) over the
+// host's exact sentinels: ErrDiskProviderNotDurable (= diskport's sentinel)
+// and the host's ErrDiskProviderUnavailable. Retained as a package-level
+// helper because the root tests call it directly (drain_epoch_test.go).
+func interruptTickStopsFor(err error) bool {
+	return interrupt.TickStopsFor(diskSentinelHost{}, err)
+}
+
+// diskSentinelHost satisfies interrupt.Durable for interruptTickStopsFor's
+// classification-only delegate: it exposes the host's exact sentinels and
+// nothing else.
+type diskSentinelHost struct{}
+
+func (diskSentinelHost) DiskUnavailable() error { return ErrDiskProviderUnavailable }
+
+// Sessions adapts c.sessions onto interrupt.TickOps/SendOps.
+func (c *coordinator) Sessions() session.Service { return c.sessions }
+
+// Messages adapts c.messages onto interrupt.TickOps.
+func (c *coordinator) Messages() message.Service { return c.messages }
+
+// ReadyWait adapts c.readyWg.Wait onto interrupt.SendOps.
+func (c *coordinator) ReadyWait() error { return c.readyWg.Wait() }
+
+// InjectTick adapts the interruptInjectTick var onto interrupt.TickOps; read
+// once at ticker start, matching the pre-move read site.
+func (c *coordinator) InjectTick() time.Duration { return interruptInjectTick }
+
+// TickTimeout adapts interruptTickOperationTimeout onto interrupt.TickOps.
+func (c *coordinator) TickTimeout() time.Duration { return interruptTickOperationTimeout }
+
+// OwnDeferredCallScope adapts ownDeferredCallScope onto interrupt.TickOps/SendOps;
+// the *buildResourceScope close is surfaced as a plain func.
+func (c *coordinator) OwnDeferredCallScope(ctx context.Context) (context.Context, func(), bool) {
+	ownedCtx, scope := ownDeferredCallScope(ctx)
+	if scope == nil {
+		return ctx, nil, false
+	}
+	return ownedCtx, scope.Close, true
+}
+
+// PrepareIdleContinuation folds the tick idle branch's resolveSessionModels
+// + buildCall + PrepareContinuation + prep.applyTo (the unexported
+// resolvedOverrides/preparedContinuation types cannot cross the port); the
+// resolve-error label keeps the tick's exact historical text.
+func (c *coordinator) PrepareIdleContinuation(ctx context.Context, sessionID, prompt string) (SessionAgentCall, func(), error) {
+	resolved, resolveErr := c.resolveSessionModels(ctx, sessionID)
+	if resolveErr != nil {
+		return SessionAgentCall{}, nil, fmt.Errorf("failed to resolve session models for interrupt tick: %w", resolveErr)
+	}
+	call, buildErr := c.buildCall(ctx, sessionID, prompt, resolved, nil)
+	if buildErr != nil {
+		return SessionAgentCall{}, nil, buildErr
+	}
+	prep, prepErr := c.PrepareContinuation(ctx, sessionID, nil)
+	if prepErr != nil {
+		return SessionAgentCall{}, nil, prepErr
+	}
+	prep.applyTo(&call)
+	// PrepareContinuation returns a nil preparation for a session without an
+	// execution fence (the ordinary idle case); applyTo is nil-safe, the field is not.
+	var release func()
+	if prep != nil {
+		release = prep.release
+	}
+	return call, release, nil
+}
+
+// RestorePendingInjectRow adapts restorePendingInjectRow onto interrupt.TickOps.
+func (c *coordinator) RestorePendingInjectRow(ctx context.Context, pi *session.PendingInject) error {
+	return c.restorePendingInjectRow(ctx, pi)
+}
+
+// ReconcileInterruptInjectEnqueue adapts reconcileInterruptInjectEnqueue onto
+// interrupt.TickOps.
+func (c *coordinator) ReconcileInterruptInjectEnqueue(ctx context.Context, pi session.PendingInject, idempotencyKey string) error {
+	return c.reconcileInterruptInjectEnqueue(ctx, pi, idempotencyKey)
+}
+
+// HoldDurableContinuationOwner adapts holdDurableContinuationOwner(c.diskCaps)
+// onto interrupt.Durable.
+func (c *coordinator) HoldDurableContinuationOwner(bindingID, rowKey string) (func(), bool) {
+	return holdDurableContinuationOwner(c.diskCaps, bindingID, rowKey)
+}
+
+// ReleaseDurableContinuationOwner adapts releaseDurableContinuationOwner
+// onto interrupt.Durable.
+func (c *coordinator) ReleaseDurableContinuationOwner(bindingID, rowKey string) {
+	releaseDurableContinuationOwner(c.diskCaps, bindingID, rowKey)
+}
+
+// RecreatePendingInjectRow adapts recreatePendingInjectRow onto
+// interrupt.Durable.
+func (c *coordinator) RecreatePendingInjectRow(ctx context.Context, call SessionAgentCall) error {
+	return c.recreatePendingInjectRow(ctx, call)
+}
+
+// FinalizationOnCancel adapts finalizationOnCancel onto interrupt.Durable.
+func (c *coordinator) FinalizationOnCancel(sessionID string) { c.finalizationOnCancel(sessionID) }
+
+// DiskUnavailable adapts ErrDiskProviderUnavailable (agent-owned sentinel)
+// onto interrupt.Durable.
+func (c *coordinator) DiskUnavailable() error { return ErrDiskProviderUnavailable }
+
+// BuildInterruptCall folds InterruptAndSend's applyModelOverrides /
+// resolveSessionModels + buildCall prefix (the unexported resolvedOverrides
+// type cannot cross the port); the caller-supplied label keeps each entry
+// point's exact historical resolve-error text.
+func (c *coordinator) BuildInterruptCall(ctx context.Context, sessionID, prompt string, smart, fast *ModelOverride, attachments []message.Attachment, resolveErrLabel string) (SessionAgentCall, error) {
+	var pinned *resolvedOverrides
+	if smart != nil || fast != nil {
+		resolved, applyErr := c.applyModelOverrides(ctx, sessionID, smart, fast)
+		if applyErr != nil {
+			return SessionAgentCall{}, applyErr
+		}
+		pinned = resolved
+	} else {
+		// No explicit overrides: resolve from session DB or config defaults.
+		// This ensures that an interrupt respects the session's persisted model
+		// override (if any) rather than falling back to the shared/global model.
+		resolved, resolveErr := c.resolveSessionModels(ctx, sessionID)
+		if resolveErr != nil {
+			return SessionAgentCall{}, fmt.Errorf("%s %w", resolveErrLabel, resolveErr)
+		}
+		pinned = resolved
+	}
+	return c.buildCall(ctx, sessionID, prompt, pinned, attachments)
 }
