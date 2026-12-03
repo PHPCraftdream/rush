@@ -9,15 +9,22 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
+	sessionowner "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionowner"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -27,6 +34,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
+	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -326,8 +334,9 @@ type sessionAgent struct {
 	// Run()/Summarize() on this agent. Set from SessionAgentOptions at
 	// construction. 0 = use the default (30s).
 	streamWatchdogTick time.Duration
-	// titleJoinGrace, when > 0, overrides the package-level titleJoinGrace
-	// const for every Run() on this agent. Set from
+	// titleJoinGrace, when > 0, overrides titlegen.JoinGrace
+	// (formerly the agent root package's titleJoinGrace const) for every
+	// Run() on this agent. Set from
 	// SessionAgentOptions.TitleJoinGrace at construction. 0 = use the
 	// default (10s). Test-only seam (task #454, following up on task
 	// #450/#453's test-speed investigation): several tests assert on the
@@ -344,12 +353,18 @@ type sessionAgent struct {
 	cancelAllGrace time.Duration
 	// titleGens holds the cancel funcs of the in-flight title-generation
 	// goroutines so CancelAll can stop them. Their contexts are deliberately
-	// detached from every turn's own cancel (agent_turn_title.go), which
+	// detached from every turn's own cancel (titlegen.Gen.Start), which
 	// makes this registry the only hook that reaches them — see
-	// titleGenRegistry. Nil on a bare &sessionAgent{} (unit-test fixtures
+	// titlegen.Registry. Nil on a bare &sessionAgent{} (unit-test fixtures
 	// that never launch a title goroutine); every production agent gets one
 	// from NewSessionAgent.
-	titleGens *titleGenRegistry
+	titleGens *titlegen.Registry
+	// titleGen owns session title generation (moved from agent_title.go):
+	// Gen.Start launches the detached goroutine from runTurn and
+	// Gen.Generate runs it. Shares titleGens so CancelAll reaches it. Its
+	// dependencies are reached through the child-owned titlegen.Host port
+	// (titleGenHost below); no Gen dependency field is exported.
+	titleGen *titlegen.Gen
 	// dataDir is the absolute path to .rush/, used for the per-session
 	// inter-process file lock. Empty means locking is disabled (legacy
 	// callers / tests). Plumbed from SessionAgentOptions.DataDirectory.
@@ -403,8 +418,8 @@ type sessionAgent struct {
 	// shared state.
 	sessionPreambleMaxDuration time.Duration
 	// titleGenerationMaxDuration bounds the background title-generation
-	// goroutine for THIS agent — see titleGenerationMaxDurationDefault's doc
-	// for the full rationale. 0 = use titleGenerationMaxDurationDefault;
+	// goroutine for THIS agent — see titlegen.MaxDurationDefault's doc
+	// for the full rationale. 0 = use titlegen.MaxDurationDefault;
 	// tests may override to a small value via
 	// SessionAgentOptions.TitleGenerationMaxDuration instead of mutating
 	// shared state.
@@ -419,7 +434,7 @@ type sessionAgent struct {
 	// sessionID entries are inert (already-fired cancelFuncs) and are no
 	// longer consulted for busy state (IsSessionBusy reads the mailbox).
 	activeRequests *csync.Map[string, context.CancelFunc]
-	turnBudget
+	turnBudget     turnstep.TurnBudget
 	// mailboxes holds the per-session owner/mailbox state machine described
 	// in docs/plans/2026-08-04-session-owner-mailbox-design.md. Stages
 	// 2.1-2.4 migrated tryReserveSession/releaseSessionReservation,
@@ -470,17 +485,17 @@ func (a *sessionAgent) diskCapsRef() *DiskProviderRegistry {
 	return a.diskCaps
 }
 
-func (a *sessionAgent) sessionOwnershipComponent() *sessionOwnership {
-	return &sessionOwnership{
-		host:                    a,
-		mailboxes:               func() *csync.Map[string, *mailboxpkg.Mailbox] { return a.mailboxes },
-		sessions:                func() coresession.Service { return a.sessions },
-		hasSummarizeQueue:       func() bool { return a.summarizeQueue != nil },
-		armQueuedBuildRetention: func() func(*SessionAgentCall) { return a.armQueuedBuildRetention },
+func (a *sessionAgent) sessionOwnershipComponent() *sessionowner.Component {
+	return &sessionowner.Component{
+		Host:                    a,
+		Mailboxes:               func() *csync.Map[string, *mailboxpkg.Mailbox] { return a.mailboxes },
+		Sessions:                func() coresession.Service { return a.sessions },
+		HasSummarizeQueue:       func() bool { return a.turnBudget.SummarizeQueue() != nil },
+		ArmQueuedBuildRetention: func() func(*agentcall.SessionAgentCall) { return a.armQueuedBuildRetention },
 	}
 }
 
-func (a *sessionAgent) onOwnershipSessionIdle(sessionID string) {
+func (a *sessionAgent) OnOwnershipSessionIdle(sessionID string) {
 	if a.onSessionIdle != nil {
 		a.onSessionIdle(sessionID)
 	}
@@ -492,7 +507,7 @@ func (a *sessionAgent) onOwnershipSessionIdle(sessionID string) {
 func NewSessionAgent(
 	opts SessionAgentOptions,
 ) SessionAgent {
-	return &sessionAgent{
+	a := &sessionAgent{
 		smartModel:                 csync.NewValue(opts.SmartModel),
 		fastModel:                  csync.NewValue(opts.FastModel),
 		systemPromptPrefix:         csync.NewValue(opts.SystemPromptPrefix),
@@ -508,7 +523,7 @@ func NewSessionAgent(
 		isYolo:                     opts.IsYolo,
 		notify:                     opts.Notify,
 		activeRequests:             csync.NewMap[string, context.CancelFunc](),
-		turnBudget:                 turnBudget{summarizeQueue: csync.NewMap[string, *SummarizeSnapshot]()},
+		turnBudget:                 turnstep.NewTurnBudget(),
 		mailboxes:                  csync.NewMap[string, *mailboxpkg.Mailbox](),
 		CacheKeepAliveComponent:    callbeat.NewComponent(),
 		streamIdleTimeout:          opts.StreamIdleTimeout,
@@ -527,10 +542,23 @@ func NewSessionAgent(
 		restrictedRuns:             opts.RestrictedRuns,
 		sessionPreambleMaxDuration: opts.SessionPreambleMaxDuration,
 		titleGenerationMaxDuration: opts.TitleGenerationMaxDuration,
-		titleGens:                  newTitleGenRegistry(),
+		titleGens:                  titlegen.NewRegistry(),
 		diskCaps:                   opts.diskCaps,
 	}
+	a.titleGen = titlegen.NewGen(titleGenHost{a: a})
+	return a
 }
+
+// titleGenHost adapts a *sessionAgent to the child-owned titlegen.Host
+// port (4 methods: session service, max duration, run wait group, cancel
+// registry). Replaces the former exported Gen dependency fields (Sessions,
+// MaxDuration, RunWg, Registry); state stays owned by the agent.
+type titleGenHost struct{ a *sessionAgent }
+
+func (h titleGenHost) Sessions() coresession.Service { return h.a.sessions }
+func (h titleGenHost) MaxDuration() time.Duration    { return h.a.effectiveTitleGenerationMaxDuration() }
+func (h titleGenHost) RunWg() *sync.WaitGroup        { return &h.a.runWg }
+func (h titleGenHost) Registry() *titlegen.Registry  { return h.a.titleGens }
 
 func (a *sessionAgent) SetModels(smart Model, fast Model) {
 	a.smartModel.Set(smart)
@@ -595,4 +623,241 @@ func (a *sessionAgent) workaroundProviderMediaLimitations(messages []fantasy.Mes
 // internal/agent/runtime/policy/provauth.SessionHeaders.
 func sessionHeaders(sessionID string) map[string]string {
 	return provauth.SessionHeaders(sessionID)
+}
+
+// runAwaitingAdmission runs call on agent and, if THIS invocation queues the
+// call instead of executing it (mailbox busy, non-fail-fast), blocks
+// (bounded by ctx) until the queued call's own eventual turn -- run by
+// whichever goroutine drains the mailbox -- resolves, and returns THAT
+// turn's outcome instead of (nil, nil). Blocking (not a returned future) is
+// deliberate: every existing caller that needs this (runSubAgent) already
+// calls Run synchronously and immediately consumes *fantasy.AgentResult, so
+// a blocking helper needs no restructuring of that code, and per the design
+// doc's own structured-concurrency principle, waiting on live work is
+// correct behavior here, not a hang -- the queued turn WILL end.
+//
+// queued reports whether this call's own turn was admitted immediately
+// (false) or had to wait behind another owner (true) -- callers that only
+// need OBSERVABILITY (wakeSession's failure-visibility bookkeeping) read
+// this without blocking by NOT calling this helper at all: they call
+// agent.Run directly with a turnAdmission armed on ctx and check
+// wasQueued() themselves -- queued is an EXPECTED, non-failure outcome for a
+// wake (the notice is already durable), so there is nothing to await there.
+func (c *coordinator) runAwaitingAdmission(ctx context.Context, agent SessionAgent, call SessionAgentCall) (result *fantasy.AgentResult, err error, queued bool) {
+	type outcome struct {
+		result *fantasy.AgentResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	// resolveOnce guards the hook itself, independent of the channel's own
+	// buffering: this call's outcome must be delivered exactly once even if
+	// something upstream (a future call site, not any today) ever invokes
+	// OnQueueResolved more than once for the same call.
+	var resolveOnce sync.Once
+	call.OnQueueResolved = func(r *fantasy.AgentResult, e error) {
+		resolveOnce.Do(func() {
+			select {
+			case done <- outcome{r, e}:
+			default:
+			}
+		})
+	}
+	admission := agentcall.NewTurnAdmission()
+	result, err = agent.Run(agentcall.WithTurnAdmission(ctx, admission), call)
+	if !(result == nil && err == nil && admission.WasQueued()) {
+		return result, err, false
+	}
+	select {
+	case o := <-done:
+		return o.result, o.err, true
+	case <-ctx.Done():
+		return nil, ctx.Err(), true
+	}
+}
+
+// inheritSessionEffort fills an override slot's empty reasoning effort from
+// the session's durable effort, but only when the slot names the session's
+// own model: the effort was recorded for that model, and applyModelOverrides
+// deliberately clears the effort whenever the model differs.
+func inheritSessionEffort(smart, fast *ModelOverride, sess coresession.Session) {
+	if smart != nil && smart.ReasoningEffort == "" && sess.SmartModelReasoningEffort != "" &&
+		smart.Model == sess.SmartModelID && smart.Provider == sess.SmartModelProvider {
+		smart.ReasoningEffort = sess.SmartModelReasoningEffort
+	}
+	if fast != nil && fast.ReasoningEffort == "" && sess.FastModelReasoningEffort != "" &&
+		fast.Model == sess.FastModelID && fast.Provider == sess.FastModelProvider {
+		fast.ReasoningEffort = sess.FastModelReasoningEffort
+	}
+}
+
+// The concrete host adapter the subagentsComponent runs over (the
+// subagentsComponent host pattern; the thin coordinator delegates live in
+// subagents_component.go).
+
+// RunSessionAgentCall executes a SessionAgentCall directly for run queue pump execution
+// (task #340, ROUND 3 migration). This bypasses the normal buildCall path since the
+// call is already fully reconstructed with all necessary data.
+func (c *coordinator) RunSessionAgentCall(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
+	sessionID := call.SessionID
+	// gh#10d: claim scope ownership at ENTRY, BEFORE the ready gate — the
+	// gate's sticky failure is one of this method's return paths, and on the
+	// old code the scope-close defer sat after it, so a rebuilt Call owner
+	// transferred by RebuildSessionAgentCall leaked whenever the gate
+	// failed. queued-call-owned scopes are still NOT closed here: they are
+	// closed by the call resolution hook when rejected, superseded, or
+	// completed. close is nil-receiver safe, and idempotent.
+	ownsScope := call.CallOptions != nil && call.OnQueueResolved == nil
+	if ownsScope {
+		defer call.CallOptions.BuildScope.Close()
+	}
+	if err := c.readyWg.Wait(); err != nil {
+		return nil, err
+	}
+	runAgent, driverErr := c.finalizationQueueDriverForRun(ctx, call)
+	if driverErr != nil {
+		return nil, &ErrCallAlreadyAttempted{Err: driverErr}
+	}
+	if call.BatchQuestion == nil {
+		state, err := c.rebuiltChildQuestionState(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		call.BatchQuestion = state
+	}
+	ctx = batchmeta.ArmBatchQuestionTurnContext(ctx, call, state.WithQuestionContext, withBatchAgentQuestionBinding)
+	// Durable calls bypass runInternal, so wire both result identities here.
+	// The session callback is also required when a background pump execution is
+	// later observed by DrainSessionNow.
+	originalOnAssistantMessageCreated := call.OnAssistantMessageCreated
+	if recorder := callResultRecorderFrom(ctx); recorder != nil {
+		recorder.BeginCall()
+		record := recorder.Capture()
+		call.OnAssistantMessageCreated = func(id string) {
+			record(id)
+			runq.RecordExecutionAssistantIdentity(ctx, id)
+			if originalOnAssistantMessageCreated != nil {
+				originalOnAssistantMessageCreated(id)
+			}
+		}
+	} else {
+		call.OnAssistantMessageCreated = func(id string) {
+			runq.RecordExecutionAssistantIdentity(ctx, id)
+			if originalOnAssistantMessageCreated != nil {
+				originalOnAssistantMessageCreated(id)
+			}
+		}
+	}
+
+	ctx = sessionprompt.WithCallOrigin(ctx, call.Origin)
+	var roleErr error
+	call, roleErr = c.restoreRequestedDelegationCall(ctx, call)
+	if roleErr != nil {
+		return nil, roleErr
+	}
+	ctx, remainingDepth, err := withPersistedCallAgentDepth(ctx, c.sessions, &call)
+	if err != nil {
+		return nil, fmt.Errorf("resolve queued session agent depth: %w", err)
+	}
+
+	// R4-3: after a REAL process restart the permission service's
+	// autoApproveSessions map is empty (it is in-memory only, like
+	// everything else the pump used to lose), so the first
+	// permission-requiring tool call of a rebuilt non-interactive turn
+	// would enter the interactive path and hang on a UI responder a
+	// detached pump run does not have. A rebuilt call that carries a
+	// policy spec is by construction an ExecuteRun-lineage call — only
+	// ExecuteRun attaches WithRunAllowlistSpec, and it always
+	// auto-approves its session — so its presence is the durable marker
+	// that THIS session was being driven non-interactively. Re-arm it.
+	// Idempotent for the in-process pump case (ExecuteRun already armed
+	// it). Calls with no spec (web-origin durable calls, pre-migration
+	// rows) are left exactly as before: interactive sessions must keep
+	// reaching the UI, and a legacy row restarts with the pre-R4-3 status
+	// quo. SessionAgentCall.NonInteractive would be the more direct
+	// signal, but it is only set for sub-agent calls today and stamping it
+	// on top-level runs would also change desktop-notify behavior
+	// (agent_turn's `!call.NonInteractive` notification gate), which this
+	// fix deliberately does not touch.
+	if call.RunAllowlistSpec != nil && c.permissions != nil {
+		c.permissions.AutoApproveSession(sessionID)
+	}
+
+	// T12: rebind the rebuilt call's scoped filesystem toolset. The turn
+	// consumes call.Tools (runTurn), which is json:"-" and nil for every
+	// pump-rebuilt call — and that nil falls back to the SHARED agent
+	// toolset, which is unscoped. With the recompiled CallOptions from
+	// RebuildSessionAgentCall, rebuild the per-call toolset exactly like
+	// resolveSessionModels does for an in-process scoped call: attach the
+	// options to THIS turn's context (buildTools and every sub-agent
+	// build it spawns read CallOptions from ctx) and pin the freshly
+	// built slice onto the call. A nil slice from pinCallTools must fail
+	// the turn, NOT fall back to the shared toolset: for a call we KNOW
+	// was scoped, the shared toolset IS the unrestricted restart T12
+	// exists to prevent, so a build failure refuses the row (the pump
+	// retries it) — the fail-closed direction.
+	//
+	// R5-3 (P0 security review): the trigger used to be FolderScope alone.
+	// DisableSubAgents and ModelRole ALSO decide the pinned toolset
+	// (applyCallDisableSubAgents, coordinator_tools.go reads both off the
+	// ctx-carried CallOptions), so a rebuilt --agents single call with no
+	// folder scope used to skip this block entirely, leave call.Tools nil,
+	// and silently fall back to the shared toolset — regaining the
+	// delegation tools (agent/agentic_fetch) it was declared not to have.
+	// Widen the trigger to any of the three.
+	//
+	// R6-3 (P1 security review, round 6): the fail-closed refusal below
+	// USED to be scoped to only scopedCallToolsRequired(ctx) — which, at
+	// the time, only covered FolderScope/DiskProvider — so a
+	// DisableSubAgents/ModelRole-only build failure fell all the way
+	// through this if/else to the untouched, still-nil call.Tools, which
+	// resolves to the shared unscoped toolset at turn start
+	// (agent_turn.go). That is precisely the fail-open widening this
+	// block exists to prevent, just for a different pair of fields than
+	// the ones it originally guarded. scopedCallOptionsRequireDistinctTools
+	// (coordinator_models.go) now agrees with this block's own trigger
+	// condition — FolderScope, DiskProvider, DisableSubAgents, or a
+	// non-empty ModelRole — so pinCallTools itself returns a non-nil error
+	// in every case this outer `if` is entered and the build fails; there
+	// is no longer a live "fall back to shared toolset" branch inside this
+	// block at all.
+	if scopedCallOptionsRequireDistinctTools(call.CallOptions) || remainingDepth == 0 {
+		ctx = WithCallOptions(ctx, call.CallOptions)
+		cfg, _ := c.cfg.Snapshot()
+		scopedTools, err := c.pinCallTools(ctx, cfg)
+		if err == nil && scopedTools == nil && remainingDepth == 0 {
+			err = errors.New("exhausted agent depth requires a pinned toolset")
+		}
+		if err != nil {
+			// Assembly error: the build scope closes here, releasing this
+			// call's construction owners (R12-H2 §1.2).
+			if call.CallOptions != nil {
+				call.CallOptions.BuildScope.Close()
+			}
+			return nil, fmt.Errorf(
+				"failed to build the rebuilt call's tool-shaping toolset; refusing to restart the turn on the shared unscoped toolset: %w", err)
+		}
+		call.Tools = scopedTools
+	}
+
+	// Interrupt-inject ticker: watches pending_injects for interrupt=true rows
+	// written by `rush sessions inject --interrupt` in another process, and
+	// (on the first hit) cancels the running turn and requeues the referenced
+	// message so it picks up immediately. Bound to this turn's lifetime via
+	// tickerCtx — stopped by the defer as soon as run() returns, so no
+	// idle-process polling. The defer ensures the ticker goroutine has joined
+	// before RunSessionAgentCall returns.
+	tickerCtx, stopTicker := context.WithCancel(ctx)
+	tickerDone := c.startInterruptTicker(tickerCtx, sessionID)
+	// defers run LIFO: stopTicker (cancel tickerCtx) must fire before we
+	// wait on tickerDone, or the join blocks forever waiting for a
+	// goroutine that's still parked on <-ctx.Done().
+	defer func() {
+		stopTicker()
+		<-tickerDone
+	}()
+
+	// gh#10d: the queued-call-owned-scope distinction and the durable scope
+	// close now live in the ENTRY defer at the top of this method.
+
+	return runAgent.Run(ctx, call)
 }

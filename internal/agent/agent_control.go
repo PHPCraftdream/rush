@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -213,11 +214,11 @@ func (a *sessionAgent) CancelAll() (stillBusy bool) {
 
 	// Stop every in-flight title-generation goroutine too. Their contexts
 	// are deliberately detached from each turn's own cancel (see
-	// startTitleGeneration), so without this a title provider that ignores
+	// titlegen.Gen.Start), so without this a title provider that ignores
 	// cancellation would hold runWg — and with it the wait below, and
 	// App.Shutdown — for the whole grace. Fired after the mailbox sweep so
 	// the turn's own unwind has already been triggered.
-	a.titleGens.cancelAll()
+	a.titleGens.CancelAll()
 
 	// Wait for all active Run() goroutines to finish. This provides a true
 	// join primitive instead of the old IsBusy() polling, which could report
@@ -631,4 +632,211 @@ func (a *sessionAgent) processWorkspace() (workspaceRoot string, home bool) {
 		return "", home
 	}
 	return config.WorkspaceRoot(a.config.WorkingDir()), home
+}
+
+// ---- Turn retry/continuation decisions (from coordinator_retry_classify.go,
+// lane agentretry): evidence-ownership-gated re-run and continuation policy.
+// shouldRetryStalledMessage decides whether a watchdog-stalled assistant
+// message warrants re-running the turn. The retry exists to recover from
+// turns where the provider never delivered anything; ANY content reaching
+// the assistant — text, reasoning, even a half-emitted tool call — proves
+// the server received and processed the prompt, and re-running would just
+// duplicate the user message in the DB and burn tokens redoing work the
+// user already (partially) has.
+//
+// Returns false for any non-stalled finish reason (including nil), so the
+// caller can pass the last assistant message unconditionally.
+func shouldRetryStalledMessage(msg message.Message) bool {
+	fp := msg.FinishPart()
+	if fp == nil {
+		return false
+	}
+	if fp.Reason != message.FinishReasonError || fp.Message != streamStalledFinishTitle {
+		return false
+	}
+	return !retrycls.TurnMadeProgress(msg)
+}
+
+// ownAttemptAssistantMessage returns the assistant message row THIS
+// call's attempt wrote, identified by the ID its turn reported through
+// SessionAgentCall.OnAssistantMessageCreated. The lookup is scoped to the
+// session, so an ID belonging to any other session never qualifies. ok is
+// false on a DB error or when no assistant row with that ID exists here
+// (deleted by a concurrent compaction, or the attempt never wrote one) --
+// callers treat that as "no owned evidence, nothing to retry".
+func (c *coordinator) ownAttemptAssistantMessage(ctx context.Context, sessionID, msgID string) (message.Message, bool) {
+	if c.messages == nil {
+		return message.Message{}, false
+	}
+	msgs, err := c.messages.List(ctx, sessionID)
+	if err != nil {
+		return message.Message{}, false
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].ID == msgID {
+			return msgs[i], msgs[i].Role == message.Assistant
+		}
+	}
+	return message.Message{}, false
+}
+
+// shouldRetryTurn decides whether a finished turn should be transparently
+// re-run. A turn qualifies ONLY if it ended in error WITHOUT producing any
+// content (so a re-run cannot clobber a partial answer) AND the failure is
+// a transient provider/network hiccup rather than an operator-actionable
+// condition. This generalizes the original stall-only retry: a watchdog
+// stall is one transient class among several.
+//
+// Decision order:
+//   - admission refusal (ErrSessionBusy/ErrAgentShuttingDown/OS session-lock
+//     busy — turnAttemptRefused) → no attempt ran, don't retry
+//   - no owned evidence (the attempt wrote no assistant row) → don't retry
+//   - the attempt's own row: clean finish / user-cancel finish → don't retry
+//   - turn produced any content                                 → don't retry
+//   - persisted "Stream stalled" title (err is context.Canceled) → retry
+//   - turn returned no error (empty-stream close)                → retry
+//   - otherwise classify the returned error                      → transient/rate limit?
+func (c *coordinator) shouldRetryTurn(ctx context.Context, sessionID string, err error, attemptAssistantMsgID string) bool {
+	if modelkit.ResponsesWSReplayForbidden(err) {
+		return false
+	}
+	// R3-1: an admission refusal means this call never started a provider
+	// request — classify nothing, not even the message lookup.
+	if turnAttemptRefused(err) {
+		return false
+	}
+	// R3-1 (round 5): evidence ownership. The only assistant message this
+	// call may classify is the row its own attempt wrote, reported via
+	// OnAssistantMessageCreated. An empty ID means the attempt produced no
+	// assistant row (refused before the turn, or it failed before the
+	// first provider step) — nothing to act on. The session's last
+	// assistant row at classification time may belong to a concurrent
+	// caller whose turn interleaved after ours returned: a newer ID is
+	// not ownership, so the session-wide last row is never consulted.
+	if attemptAssistantMsgID == "" {
+		return false
+	}
+	msg, ok := c.ownAttemptAssistantMessage(ctx, sessionID, attemptAssistantMsgID)
+	if !ok {
+		return false
+	}
+	fp := msg.FinishPart()
+	if fp == nil || fp.Reason != message.FinishReasonError {
+		return false
+	}
+	if retrycls.TurnMadeProgress(msg) {
+		return false
+	}
+	if fp.Message == streamStalledFinishTitle {
+		// A call armed with a positive CallOptions.IdleTimeout (`rush run
+		// --idle-timeout`) wants a stall to end the run outright, not
+		// retry — see IdleTimeout's doc in call_options.go.
+		if callOpts := callOptionsFrom(ctx); callOpts != nil && callOpts.IdleTimeout > 0 {
+			return false
+		}
+		return true
+	}
+	if err == nil {
+		return true
+	}
+	// rate limit are both retryable; everything terminal is not.
+	return classifyProviderError(err) != classTerminal
+}
+
+// shouldContinueTurn decides whether a turn that already produced partial
+// content (text/reasoning/a tool call) before failing should be resumed via
+// a CONTINUATION prompt, as opposed to a blind resend (shouldRetryTurn) or
+// a terminal failure. This is the path shouldRetryTurn deliberately never
+// takes: retrycls.TurnMadeProgress(msg) == true makes shouldRetryTurn bail out, on
+// the theory that a blind resend of the same prompt would either duplicate
+// or discard that partial work. shouldContinueTurn covers exactly that
+// case for a transient failure -- the real-world shape a watchdog stall
+// or rate limit actually takes, since either can fire well after the model
+// started streaming a reply.
+//
+// Returns the partial assistant message and true only when: no admission
+// refusal is present (turnAttemptRefused — no attempt ran, R3-1), the
+// attempt DID write an assistant row of its own and that row (not the
+// session's last row, which a concurrent caller's newer turn can own) has
+// FinishReasonError, it DID make progress, and the failure reads as
+// transient -- either the persisted "Stream stalled" finish title
+// (matching shouldRetryTurn's stall check), or a retryable
+// classifyProviderError class (transient or rate limit). A nil err paired with
+// progress is left alone (returns false): that combination doesn't
+// correspond to any known transient signal (the nil-err retry path exists
+// only for the empty-stream-close case, which by definition has no
+// content), so it's surfaced rather than guessed at.
+func (c *coordinator) shouldContinueTurn(ctx context.Context, sessionID string, err error, attemptAssistantMsgID string) (message.Message, bool) {
+	if modelkit.ResponsesWSReplayForbidden(err) {
+		return message.Message{}, false
+	}
+	// R3-1: an admission refusal means this call never started a provider
+	// request — classify nothing, not even the message lookup.
+	if turnAttemptRefused(err) {
+		return message.Message{}, false
+	}
+	// R3-1 (round 5): evidence ownership — see shouldRetryTurn. The
+	// continuation, if any, is built from the attempt's OWN partial row
+	// even when a concurrent caller's newer message is the session's last
+	// assistant row by the time classification runs.
+	if attemptAssistantMsgID == "" {
+		return message.Message{}, false
+	}
+	msg, ok := c.ownAttemptAssistantMessage(ctx, sessionID, attemptAssistantMsgID)
+	if !ok {
+		return message.Message{}, false
+	}
+	fp := msg.FinishPart()
+	if fp == nil || fp.Reason != message.FinishReasonError {
+		return message.Message{}, false
+	}
+	if !retrycls.TurnMadeProgress(msg) {
+		return message.Message{}, false
+	}
+	if fp.Message == streamStalledFinishTitle {
+		// See the matching check in shouldRetryTurn.
+		if callOpts := callOptionsFrom(ctx); callOpts != nil && callOpts.IdleTimeout > 0 {
+			return message.Message{}, false
+		}
+		return msg, true
+	}
+	if err == nil {
+		return message.Message{}, false
+	}
+	if classifyProviderError(err) != classTerminal {
+		return msg, true
+	}
+	return message.Message{}, false
+}
+
+// ---- moved from root drain_component.go (file removed; bodies and comments verbatim) ----
+// ---- Drain session policy delegates (from coordinator_retry_classify.go,
+// lane agentretry): thin coordinator delegates over drainComponent; the
+// implementations live in this file's component methods.
+// The Drain session policy: the implementation moved to
+// drain_policy_component.go (the drainComponent host pattern); this file
+// keeps the thin coordinator delegates.
+
+func (c *coordinator) arbiterVerdict(ctx context.Context, sessionID string, site LaunchSite) (Verdict, TurnFacts, error) {
+	return newDrainComponent(c).arbiterVerdict(ctx, sessionID, site)
+}
+
+func (c *coordinator) drainPolicy(ctx context.Context, sessionID string, spent bool) drainVerdict {
+	return newDrainComponent(c).drainPolicy(ctx, sessionID, spent)
+}
+
+func (c *coordinator) drainPermitted(ctx context.Context, sessionID string, spent bool) drainVerdict {
+	return newDrainComponent(c).drainPermitted(ctx, sessionID, spent)
+}
+
+func (c *coordinator) drainDecision(ctx context.Context, sessionID string, spent bool) (debt bool, v drainVerdict, err error) {
+	return newDrainComponent(c).drainDecision(ctx, sessionID, spent)
+}
+
+func (c *coordinator) isDurableDelegationChild(ctx context.Context, sessionID string) (bool, error) {
+	return newDrainComponent(c).isDurableDelegationChild(ctx, sessionID)
+}
+
+func (c *coordinator) sessionDebtIsBGShellOnly(ctx context.Context, sessionID string) (bgOnly bool, err error) {
+	return newDrainComponent(c).sessionDebtIsBGShellOnly(ctx, sessionID)
 }

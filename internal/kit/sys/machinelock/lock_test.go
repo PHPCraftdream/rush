@@ -2,6 +2,8 @@ package machinelock
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -99,7 +101,7 @@ func TestFIFOConcurrentAcquire(t *testing.T) {
 			started <- struct{}{}
 			h, acquireErr := Acquire(context.Background(), name, Record{Command: label}, 10*time.Second)
 			if acquireErr != nil {
-				t.Errorf("Acquire(%s): %v", label, acquireErr)
+				t.Errorf("Acquire(%s): %v\n%s", label, acquireErr, lockDirState(name))
 				return
 			}
 			mu.Lock()
@@ -314,6 +316,11 @@ func TestProgressingTreeNotStuck(t *testing.T) {
 		case <-time.After(250 * time.Millisecond):
 			var holder Record
 			err := readJSON(filepath.Join(lockDir(name), "holder.json"), &holder)
+			if errors.Is(err, os.ErrNotExist) {
+				// Not a sample: the record is absent before the lock is taken and again from the
+				// release at the end of the run until runDone is signalled.
+				continue
+			}
 			require.NoError(t, err)
 			holderPID = holder.PID
 			require.False(t, holder.Stuck, "activity should prevent stuck diagnosis")
@@ -526,4 +533,79 @@ func TestReleaseSurvivesOpenHolderRecord(t *testing.T) {
 	require.NoError(t, h.Release(), "Release retries while the record is open for reading")
 	_, statErr := os.Stat(h.path)
 	require.True(t, os.IsNotExist(statErr), "the holder record is gone after Release")
+}
+
+// Acquire must remove its own waiter record even while another waiter's poll
+// has it open for reading: on Windows a plain remove fails on an open handle,
+// and the stale record of a live process would head the FIFO forever, so the
+// next waiter timed out (the TestFIFOConcurrentAcquire flake on Windows CI).
+func TestAcquireRemovesWaiterRecordDespiteOpenReader(t *testing.T) {
+	isolateLockEnv(t)
+	name := "waiter-open-" + uniqueSuffix(t)
+	first, err := Acquire(context.Background(), name, Record{Command: "first"}, time.Second)
+	require.NoError(t, err)
+	waitDir := filepath.Join(lockDir(name), "waiters")
+
+	type result struct {
+		h   *Handle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		h, acquireErr := Acquire(context.Background(), name, Record{Command: "second"}, 10*time.Second)
+		done <- result{h, acquireErr}
+	}()
+
+	var reader *os.File
+	require.Eventually(t, func() bool {
+		files, readErr := os.ReadDir(waitDir)
+		if readErr != nil || len(files) != 1 {
+			return false
+		}
+		f, openErr := os.Open(filepath.Join(waitDir, files[0].Name()))
+		if openErr != nil {
+			return false
+		}
+		reader = f
+		return true
+	}, 2*time.Second, 5*time.Millisecond)
+	t.Cleanup(func() { _ = reader.Close() })
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = reader.Close()
+	}()
+
+	require.NoError(t, first.Release())
+	got := <-done
+	require.NoError(t, got.err)
+	t.Cleanup(func() { _ = got.h.Release() })
+	files, err := os.ReadDir(waitDir)
+	require.NoError(t, err)
+	require.Empty(t, files, "the waiter record is removed after the lock is acquired, reader or not")
+}
+
+// lockDirState renders the holder record and every waiter record of a named
+// lock with the liveness of the PIDs they name, for failure messages of the
+// queue tests (the state that explains a waiter that never reaches the head).
+func lockDirState(name string) string {
+	var b strings.Builder
+	base := lockDir(name)
+	fmt.Fprintf(&b, "test pid %d, lock dir %s\n", os.Getpid(), base)
+	if raw, err := os.ReadFile(filepath.Join(base, "holder.json")); err == nil {
+		var held Record
+		_ = json.Unmarshal(raw, &held)
+		fmt.Fprintf(&b, "holder.json: %s (pid alive: %v)\n", raw, processAlive(held.PID))
+	} else {
+		fmt.Fprintf(&b, "holder.json: %v\n", err)
+	}
+	files, err := os.ReadDir(filepath.Join(base, "waiters"))
+	if err != nil {
+		fmt.Fprintf(&b, "waiters: %v\n", err)
+		return b.String()
+	}
+	for _, f := range files {
+		raw, readErr := os.ReadFile(filepath.Join(base, "waiters", f.Name()))
+		fmt.Fprintf(&b, "waiter %s: %s (read err: %v)\n", f.Name(), raw, readErr)
+	}
+	return b.String()
 }

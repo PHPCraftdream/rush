@@ -51,9 +51,10 @@ live in `between_turns`, not `ended`), so none is printed.
 | `session_id`                 | string              | The resolved session id.                                                    |
 | `phase`                      | string              | The phase vocabulary above.                                                 |
 | `process.alive`              | bool \| `"unknown"` | `true`/`false` only from a real probe result; otherwise the string.         |
-| `process.driver_pid`         | int \| null         | The run-driver marker's PID; null when there is no live driver marker.      |
+| `process.driver_pid`         | int \| null         | The run-driver marker's PID; null when no marker is recorded.                    |
 | `process.evidence`           | string              | The actual probe behind the verdict, in plain English.                      |
-| `last_tool`                  | object \| null      | Newest tool call: `name`, `age_seconds`. Null when none ever / read failed. |
+| `last_tool`                  | object \| null      | Newest tool call: `name`, `age_seconds`, and `step_canceled` (true, omitted otherwise) when the call's step ended `canceled`: the call never ran. Null when none ever / read failed. |
+| `model_step`                 | object \| null      | The newest unfinished assistant message's step: `state` is `waiting` (no output yet), `reasoning`, `writing`, `tool_input` (arguments still streaming), `interrupted` (unfinished record; process confirmed dead), or `unknown` (liveness unavailable; current work not claimed); `tool` (name for `tool_input` only), `seconds` (age from active reasoning start when stamped), `reasoning_chars`, `text_chars`. Null when the newest assistant message is finished or none exists. A long `reasoning` step is the model working, not a stall behind `last_tool`. |
 | `seconds_since_activity`     | int \| null         | Freshest of call-tree activity and lock heartbeat; null without evidence.   |
 | `children.live`              | int                 | Live delegation rows in the tree.                                           |
 | `children.total`             | int \| null         | Distinct descendant sessions ever; null when the walk failed.               |

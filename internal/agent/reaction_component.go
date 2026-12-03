@@ -9,18 +9,11 @@
 // debt and must not reset the counter, which is exactly the event that masks
 // the chain. State dies with a human message (resetConsecutiveResume), real
 // progress, or the session; an app restart simply costs up to N more links.
-
 package agent
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"fmt"
-	"io"
-	"log/slog"
-	"regexp"
 	"time"
 
 	"charm.land/fantasy"
@@ -28,182 +21,39 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/session"
-	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
+	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 )
+
+// The loop-guard detection cluster (loopDetail, hasRepeatedToolCalls,
+// loopDetectedFinishText, canonicalizeBackgroundLaunchAck,
+// getToolInteractionSignature, toolResultOutputString and the window/repeat
+// constants) moved to runtime/exec/drainctl/loop_guard.go (drainwave #114):
+// its logic is fully argument-driven and it touches no coordinator state
+// (HasRepeatedToolCalls keeps its one pre-existing slog.Warn side effect),
+// which is why it can live in the leaf drainctl package. These
+// one-line spellings keep the agent package's call sites and tests unchanged.
+type loopDetail = drainctl.LoopDetail
 
 const (
-	loopDetectionWindowSize = 10
-	loopDetectionMaxRepeats = 5
+	loopDetectionWindowSize = drainctl.LoopDetectionWindowSize
+	loopDetectionMaxRepeats = drainctl.LoopDetectionMaxRepeats
 )
 
-// loopDetail carries specifics about a detected loop so the assistant
-// message's Finish part can record a distinguishable, operator-visible
-// explanation instead of looking identical to a model that voluntarily
-// finished. The finish REASON stays FinishReasonEndTurn (a loop-detected
-// stop legitimately IS a form of "done" — the turn ended cleanly, on
-// purpose — and reclassifying it to a distinct enum value would break the
-// reclassifyCrashedAsDone / sessions-why logic that keys on EndTurn); the
-// distinction is carried in the Finish part's message/details text instead.
-type loopDetail struct {
-	// ToolName is the name of the tool whose call signature repeated. May
-	// be empty if the tool name could not be extracted.
-	ToolName string
-	// Count is how many times the signature appeared in the window when the
-	// threshold was crossed (the value that exceeded maxRepeats).
-	Count int
-	// Threshold is the maxRepeats value the detection used.
-	Threshold int
-}
-
-// hasRepeatedToolCalls checks whether the agent is stuck in a loop by looking
-// at recent steps. It examines the last windowSize steps and returns true if
-// any tool-call signature appears more than maxRepeats times. When it returns
-// true, the returned loopDetail is populated with the tool name and count so
-// callers (agent.go's OnStepFinish) can record a specific, operator-visible
-// explanation on the assistant message's Finish part.
 func hasRepeatedToolCalls(steps []fantasy.StepResult, windowSize, maxRepeats int) (bool, loopDetail) {
-	var detail loopDetail
-	detail.Threshold = maxRepeats
-	if len(steps) < windowSize {
-		return false, detail
-	}
-
-	window := steps[len(steps)-windowSize:]
-	counts := make(map[string]int)
-	toolNames := make(map[string]string) // signature -> tool names for logging
-
-	for _, step := range window {
-		sig := getToolInteractionSignature(step.Content)
-		if sig == "" {
-			continue
-		}
-		counts[sig]++
-		if _, exists := toolNames[sig]; !exists {
-			// Extract tool names for logging
-			calls := step.Content.ToolCalls()
-			if len(calls) > 0 {
-				toolNames[sig] = calls[0].ToolName
-			}
-		}
-		if counts[sig] > maxRepeats {
-			// Operator-visible: loop detection truncating a turn is a
-			// meaningful event (a legitimate polling pattern may have been
-			// cut short), not routine debug noise. Other notable agent
-			// events in agent.go (max-cost/max-tokens aborts, empty-stream)
-			// use Warn.
-			slog.Warn("Loop detected — stopping to avoid infinite repeat",
-				"tool", toolNames[sig], "count", counts[sig], "threshold", maxRepeats)
-			detail.ToolName = toolNames[sig]
-			detail.Count = counts[sig]
-			return true, detail
-		}
-	}
-
-	return false, detail
+	return drainctl.HasRepeatedToolCalls(steps, windowSize, maxRepeats)
 }
 
-// loopDetectedFinishText builds the message + details strings for the Finish
-// part recorded when loop detection stops a turn. Extracted as a named helper
-// so it is directly unit-testable without driving a full agent.Run(). Both
-// strings are non-empty whenever detail is non-zero — this is the property the
-// regression test asserts, since it is what distinguishes a loop-detected stop
-// from a voluntary model finish in the persisted message.
 func loopDetectedFinishText(detail loopDetail) (msg, details string) {
-	tool := detail.ToolName
-	if tool == "" {
-		tool = "(unknown)"
-	}
-	msg = fmt.Sprintf("Stopped: repeated identical `%s` tool calls (%d in a row)", tool, detail.Count)
-	details = fmt.Sprintf(
-		"The agent made the same `%s` tool call with the same result %d times "+
-			"in a row (loop-detection threshold is > %d) and was stopped to avoid an "+
-			"infinite loop. If this was legitimate polling of a background job or a "+
-			"resource that legitimately returns byte-identical output, the task may "+
-			"be unfinished — re-run it, possibly with a sleep or a varying argument "+
-			"to avoid tripping the detector.",
-		tool, detail.Count, detail.Threshold,
-	)
-	return msg, details
+	return drainctl.LoopDetectedFinishText(detail)
 }
 
-// Background launch acks embed a fresh per-launch shell ID (bash tool:
-// "Background shell started with ID: %s" and the auto-background
-// "Background shell ID: %s" variant). Canonicalize the ID before hashing so
-// N identical background launches are recognized as repeats. The match is
-// anchored to the FULL ack template, so an ordinary tool result that merely
-// contains an ID-looking token still hashes raw.
-var backgroundLaunchAckRes = []*regexp.Regexp{
-	regexp.MustCompile(`\ABackground shell started with ID: [^\n]+\n\nUse batch_output \(root_id/node_id from await_tasks\) to view output or batch_stop to terminate\.\z`),
-	regexp.MustCompile(`\ACommand is taking longer than expected and has been moved to background\.\n\nBackground shell ID: [^\n]+\n\nUse batch_output \(root_id/node_id from await_tasks\) to view output or batch_stop to terminate\.\z`),
-}
-
-var backgroundLaunchAckCanonical = []string{
-	"Background shell started with ID: <shell-id>\n\nUse batch_output (root_id/node_id from await_tasks) to view output or batch_stop to terminate.",
-	"Command is taking longer than expected and has been moved to background.\n\nBackground shell ID: <shell-id>\n\nUse batch_output (root_id/node_id from await_tasks) to view output or batch_stop to terminate.",
-}
-
-// canonicalizeBackgroundLaunchAck collapses a trusted background-launch ack
-// to an ID-free canonical form. Non-matching output is returned unchanged.
 func canonicalizeBackgroundLaunchAck(output string) string {
-	for i, re := range backgroundLaunchAckRes {
-		if re.MatchString(output) {
-			return backgroundLaunchAckCanonical[i]
-		}
-	}
-	return output
+	return drainctl.CanonicalizeBackgroundLaunchAck(output)
 }
 
-// getToolInteractionSignature computes a hash signature for the tool
-// interactions in a single step's content. It pairs tool calls with their
-// results (matched by ToolCallID) and returns a hex-encoded SHA-256 hash.
-// If the step contains no tool calls, it returns "".
 func getToolInteractionSignature(content fantasy.ResponseContent) string {
-	toolCalls := content.ToolCalls()
-	if len(toolCalls) == 0 {
-		return ""
-	}
-
-	// Index tool results by their ToolCallID for fast lookup.
-	resultsByID := make(map[string]fantasy.ToolResultContent)
-	for _, tr := range content.ToolResults() {
-		resultsByID[tr.ToolCallID] = tr
-	}
-
-	h := sha256.New()
-	for _, tc := range toolCalls {
-		output := ""
-		if tr, ok := resultsByID[tc.ToolCallID]; ok {
-			output = canonicalizeBackgroundLaunchAck(toolResultOutputString(tr.Result))
-		}
-		io.WriteString(h, tc.ToolName)
-		io.WriteString(h, "\x00")
-		io.WriteString(h, tc.Input)
-		io.WriteString(h, "\x00")
-		io.WriteString(h, output)
-		io.WriteString(h, "\x00")
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// toolResultOutputString converts a ToolResultOutputContent to a stable string
-// representation for signature comparison.
-func toolResultOutputString(result fantasy.ToolResultOutputContent) string {
-	if result == nil {
-		return ""
-	}
-	if text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](result); ok {
-		return text.Text
-	}
-	if errResult, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](result); ok {
-		if errResult.Error != nil {
-			return errResult.Error.Error()
-		}
-		return ""
-	}
-	if media, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentMedia](result); ok {
-		return media.Data
-	}
-	return ""
+	return drainctl.ToolInteractionSignature(content)
 }
 
 // ReactionChainLimit is N: the number of consecutive no-progress links after
@@ -214,328 +64,99 @@ const ReactionChainLimit = drainctl.ReactionChainLimit
 // reactionChainReason is the Deferred reason the guard reports.
 const reactionChainReason = drainctl.ReactionChainReason
 
-// reactionChainMarkerText is the advisory marker inserted once when the guard
-// fires in a web-driven session.
-var reactionChainMarkerText = fmt.Sprintf(
-	"Автоматические ходы остановлены: %d подряд попытки реакции запускали только sleep/echo без какого-либо прогресса. Чтобы дождаться результата — заверши ход; чтобы подождать и проверить — сделай это одной командой вида `sleep N && <проверка>`.",
-	ReactionChainLimit)
-
 // the old link accounting moved to arb.chainLink (R-ARB-2: one state,
 // one mutex). accountDrainAttempt calls the arbiter directly.
 
-// reactionChainCount returns the current link count for sessionID.
-func (w *drainComponent) reactionChainCount(sessionID string) int {
-	return w.host.arbiter().chainLinksOf(sessionID)
-}
+// ---- moved to runtime/exec/drainctl (child reaction_component.go, #114): DrainState + its five
+// constants, CLIScopeState, ReactionDebtSource, reactionChainMarkerText,
+// reactionDebtSourceHintFallback and the reaction-chain/external-driver
+// component methods. These spellings keep the agent package's call sites
+// (and internal/app's agent.* references) unchanged; the type ALIAS keeps
+// the interface identity through the alias.
 
-// chainGuardMarker executes the guard's marker half (the ONLY part of the old
-// chainGuardDeferred that survives R-ARB-2 -- the guard's CONDITION is decide's
-// rule 5, computed in readTurnFacts): for a web-driven session's first hit it
-// inserts one advisory marker notice (wake=0) and logs; a CLI session's loop
-// reports the guard itself (CLIScopeState.ChainGuard), so the marker is
-// skipped there.
-func (w *drainComponent) chainGuardMarker(ctx context.Context, sessionID string) {
-	if w.host.arbiter().markChainNoticed(sessionID) {
-		return // already warned this episode
-	}
-	slog.Warn("reaction chain without progress: automatic turns for this session are deferred",
-		"session_id", sessionID, "links", w.host.arbiter().chainLinksOf(sessionID))
-	store := w.host.sessionNoticeStore()
-	if store == nil {
-		slog.Error("reaction-chain marker not persisted: no session notice store bound", "session_id", sessionID)
-		return
-	}
-	insertCtx, cancel := context.WithTimeout(context.Background(), drainAccountBudget())
-	defer cancel()
-	if err := store.InsertSessionNotice(insertCtx, sessionID, session.NoticeKindReactionChain, reactionChainMarkerText, false, ""); err != nil {
-		slog.Error("failed to persist the reaction-chain marker notice", "session_id", sessionID, "err", err)
-	}
-}
-
-// reactionChainHasClaim reports whether claim belongs to the session's
-// current idle-launch chain (pullPendingNotices uses it to keep a pulled link
-// completion from resetting the supervision backoff).
-func (w *drainComponent) reactionChainHasClaim(sessionID, claim string) bool {
-	return w.host.arbiter().chainHasClaim(sessionID, claim)
-}
-
-// DrainState is the launch verdict for a session's pending-inclusive reaction
-// debt (drainPermitted): policy first, then the per-session launch gate.
-type DrainState uint8
-
-const (
-	// DrainNone: no reaction debt.
-	DrainNone DrainState = iota
-	// DrainOwed: debt, and a Drain may be launched now.
-	DrainOwed
-	// DrainPaced: debt, retrying after an unreacted attempt or a refusal, or
-	// held by a rerun in progress (a temporary hold: RetryAt is zero, the tick
-	// and the release retry it; it reads as "open", never "drained"). The gate
-	// opens at CLIScopeState.RetryAt; a newer event opens it sooner after a
-	// refusal or a no-turn Drain, but NOT after a paid failure.
-	DrainPaced
-	// DrainDeferred: debt the policy will not allow a turn for (bg-shell-only
-	// with AutoResumeOnJobDone off, or with the web auto-resume cap reached for
-	// a re-check launch, a released delegation child, another live driver,
-	// Stop's suspension, a pending question).
-	DrainDeferred
-	// DrainStuck: dormant gate. Three no-turn Drains over a pull that keeps
-	// failing: a newer event or a human message reopens it. Three paid attempts
-	// whose close kept failing: only a human message (or a restart) does.
-	DrainStuck
+type (
+	DrainState         = drainctl.DrainState
+	CLIScopeState      = drainctl.CLIScopeState
+	ReactionDebtSource = drainctl.ReactionDebtSource
 )
 
-// CLIScopeState is the ONE answer to "what now" for a session between turns
-// (CLIScope), read by the CLI loop and by a delegation child's release.
-type CLIScopeState struct {
-	// WorkOpen: the session has a running task row on a host not provably
-	// dead -- wait for it.
-	WorkOpen bool
-	// Drain is the launch verdict for its reaction debt.
-	Drain DrainState
-	// RetryAt is when a Paced gate reopens by itself.
-	RetryAt time.Time
-	// Reason names why the debt is Deferred/Stuck/Paced.
-	Reason string
-	// ChainGuard: the Deferred reason is the reaction chain guard (#1113) --
-	// N consecutive no-progress links -- not the auto-resume policy. The CLI
-	// loop reads this typed flag (never the Reason string) for its one
-	// stderr line and envelope warning.
-	ChainGuard bool
-	// OnceWakeOpen: the session owns an ACTIVE once (wakein/wakeon) schedule
-	// -- open work for the CLI lifetime policy (stage 5a): the run waits for
-	// it to fire, and it never pulls the wait past the run's own deadline.
-	OnceWakeOpen bool
-	// OnceWakeID / OnceWakeAt name the earliest open once schedule, for the
-	// wait heartbeat and `sessions why` (empty/zero without OnceWakeOpen).
-	OnceWakeID string
-	OnceWakeAt time.Time
+const (
+	DrainNone     = drainctl.DebtNone
+	DrainOwed     = drainctl.DebtOwed
+	DrainPaced    = drainctl.DebtPaced
+	DrainDeferred = drainctl.DebtDeferred
+	DrainStuck    = drainctl.DebtStuck
+)
+
+// coordinatorReactionCtlPort adapts the coordinator onto the child
+// ReactionPort (the coordinatorDrainHost pattern: the child never holds the
+// raw *coordinator), reusing the coordinatorDrainHost accessors. Its
+// CLIScopeVerdict member is the one root-owned half: the policy verdict
+// (arbiterVerdict = readTurnFacts + decide) at the CLI site.
+type coordinatorReactionCtlPort struct{ coordinator *coordinator }
+
+var _ drainctl.ReactionPort = coordinatorReactionCtlPort{}
+
+func (p coordinatorReactionCtlPort) host() coordinatorDrainHost {
+	return coordinatorDrainHost(p)
 }
 
-// ReactionDebtSource is implemented by *coordinator; internal/app type-
-// asserts for it exactly like it used to for AsyncCompletionSource.
-type ReactionDebtSource interface {
-	// ClaimExternalDriver marks sessionID as externally driven for the
-	// lifetime of one `rush run` loop: the durable session_drivers marker
-	// first (so no OTHER process starts a reaction turn for it -- see
-	// drainPolicy), then the in-memory one wakeSession hints against.
-	// A session already driven by another live loop is refused with
-	// *sessionhosts.ErrSessionDrivenElsewhere and nothing is set. The ONLY
-	// degraded outcome is a data dir that cannot host an OS lock file
-	// (sessionhosts.ErrDriverMarkerUnavailable = the lock file cannot be created or
-	// locked): a Warn, and the in-memory marker alone is set. Any other
-	// failure -- a database error registering the host (SQLITE_BUSY/FULL), a
-	// cancelled ctx, a failed marker write -- is returned and nothing is set:
-	// the run fails before it touches the session (R3A-1).
-	ClaimExternalDriver(ctx context.Context, sessionID string) error
-	// ReleaseExternalDriver releases the durable marker once the loop exits
-	// (always), and the in-memory one for a persistent coordinator (C4).
-	ReleaseExternalDriver(ctx context.Context, sessionID string)
-	// CLIScope is the CLI loop's between-turns decision (doc sec.3.5), also
-	// read by a delegation child's release: it reads doc sec.3.4's debt
-	// predicate PENDING-INCLUSIVE (delivery IN {pending, done} -- a
-	// freshly-arrived notice is still 'pending' until a turn's own preamble
-	// pull, so VISIBLE-only would wrongly report no debt) and answers with the
-	// ONE launch predicate every Drain launch reads (policy, then the
-	// per-session launch gate): Owed/Paced/Deferred/Stuck. Running rows are
-	// read BEFORE debt: a job's terminal transition and its debt commit
-	// atomically, so "row not running" then implies its debt is already
-	// visible to the debt read that follows -- reversing the order could let
-	// the loop exit between the two.
-	CLIScope(ctx context.Context, sessionID string) (CLIScopeState, error)
-	// WaitForHint blocks until sessionID's hint counter advances, ctx is
-	// done, until (when non-zero) passes, or a bounded same-process fallback
-	// elapses. The caller must still re-derive its decision from CLIScope
-	// afterward -- a returned hint is a reason to re-check, not itself an
-	// answer.
-	WaitForHint(ctx context.Context, sessionID string, until time.Time)
-	// RunMaintenanceSweep runs the dead-host sweep and retention purge halves
-	// of the 60s host-level pass ONCE, best-effort (B12/C14 fix, part 3), at
-	// the start of a `rush run` invocation; the 60s pass ClaimExternalDriver
-	// starts repeats them (with the recheck-child/recheck-set halves) while
-	// the loop waits.
-	RunMaintenanceSweep(ctx context.Context)
-}
+func (p coordinatorReactionCtlPort) Arbiter() *arbiter { return p.host().arbiter() }
 
-// ClaimExternalDriver implements ReactionDebtSource: the durable claim first (a
-// refusal or a real error returns before anything is set), then the in-memory
-// marker. An unavailable durable marker (no OS-lock-capable data dir, and only
-// that) is logged and the in-memory marker alone is kept -- the pre-durable
-// behaviour; every other claim error is returned.
-func (w *drainComponent) ClaimExternalDriver(ctx context.Context, sessionID string) error {
-	if store := w.host.driverMarkerStore(); store != nil {
-		if err := store.ClaimSessionDriver(ctx, sessionID); err != nil {
-			if !errors.Is(err, sessionhosts.ErrDriverMarkerUnavailable) {
-				return err
-			}
-			slog.Warn("external driver: durable marker unavailable; other processes cannot see this loop",
-				"session_id", sessionID, "err", err)
-		}
-	}
-	w.host.driverHints().ClaimExternalDriver(sessionID)
-	// The same 60s pass the web process runs (recheck set, parked children,
-	// maintenance): the CLI root itself is a hint-only no-op for it, but its
-	// delegated children's retries and refusals ride it. Stopped by CancelAll.
-	w.host.startRecheckTicker()
-	return nil
-}
+func (p coordinatorReactionCtlPort) Hints() drainctl.ReactionHints { return p.host().driverHints() }
 
-// ReleaseExternalDriver implements ReactionDebtSource.
-//
-// C4 fix (docs/reviews/2026-09-29-async-phase4-round1.md): a NON-persistent
-// coordinator (`rush run`, persistentMode never set true) keeps its root
-// hint-only for the entire life of the process instead of ever releasing
-// it. Before this fix, the CLI loop's own defer (app_run_async.go) released
-// the marker the instant runNonInteractiveWithAsyncResults returned --
-// strictly BEFORE the on-finish hook and before cmd/run.go's deferred
-// App.Shutdown() actually runs (or completes CancelAll) -- so a background
-// job finishing in that window found isExternalDriver false and started a
-// full, PAID Drain turn on context.Background() in a process that is
-// already shutting down. A one-shot CLI process has no "later web-driven
-// wake for the same session id" within its own lifetime to restore ordinary
-// routing FOR (a different process's coordinator has its own, separate
-// in-memory marker) -- so simply never releasing it here is both safe and
-// sufficient; the marker dies with the process either way.
-func (w *drainComponent) ReleaseExternalDriver(ctx context.Context, sessionID string) {
-	// The DURABLE marker is released unconditionally: it is what other
-	// processes consult, and it must not keep naming a host that stays alive
-	// until this process really exits (shutdown can take a while).
-	if store := w.host.driverMarkerStore(); store != nil {
-		if err := store.ReleaseSessionDriver(ctx, sessionID); err != nil {
-			slog.Warn("external driver: releasing the durable marker failed; Close is the backstop",
-				"session_id", sessionID, "err", err)
-		}
-	}
-	if !w.host.persistentMode() {
-		return // C4: the in-memory marker of a one-shot CLI process dies with it
-	}
-	w.host.driverHints().ReleaseExternalDriver(sessionID)
-}
+func (p coordinatorReactionCtlPort) StartRecheckTicker() { p.host().startRecheckTicker() }
 
-// ReactionDebtExists reads doc sec.3.4's pending-inclusive debt predicate for
-// sessionID.
-func (w *drainComponent) ReactionDebtExists(ctx context.Context, sessionID string) (bool, error) {
-	// Pending-inclusive selected-notice debt from batch reads.
-	return w.host.batchCutoverFacts().SelectedDebtExists(ctx, sessionID)
-}
-
-// reactionDebtSourceHintFallback bounds WaitForHint's wait even without a
-// hint or ctx cancellation. Hints live inside one process, so this is also
-// the CLI loop's cross-process fallback: it re-reads the DB at least this
-// often while its scope is open.
-const reactionDebtSourceHintFallback = 5 * time.Second
-
-// WaitForHint implements ReactionDebtSource.
-func (w *drainComponent) WaitForHint(ctx context.Context, sessionID string, until time.Time) {
-	since := w.host.driverHints().HintSeqOf(sessionID)
-	wait := reactionDebtSourceHintFallback
-	if !until.IsZero() {
-		wait = min(wait, max(time.Until(until), 0))
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	w.host.driverHints().WaitForHint(waitCtx, sessionID, since)
-}
-
-// RunMaintenanceSweep implements ReactionDebtSource: the dead-host sweep and
-// retention purge halves of the 60s pass (doc sec.3.6/3.7), factored out of
-// RecheckPass so a `rush run` can run them once at its start.
-func (w *drainComponent) RunMaintenanceSweep(ctx context.Context) {
-	store := w.host.batchCutoverReactionStore()
+func (p coordinatorReactionCtlPort) Notices() drainctl.ReactionNoticeStore {
+	// A true nil interface when no store is bound: a nil *SessionNoticeStore
+	// wrapped in the interface would pass the child's nil guard and then
+	// dereference the missing store.
+	store := p.host().sessionNoticeStore()
 	if store == nil {
-		return
+		return nil
 	}
-	// Retention (doc sec.3.7): old terminal batch rows, same pass,
-	// best-effort. Dead-host recovery is scope-driven
-	// (recoverBatchScopeDeadCandidates / BatchRecoverPass), not a
-	// maintenance-table sweep.
-	if _, err := store.BatchPurgeExpired(ctx, session.BatchRetentionCutoff(time.Now())); err != nil {
-		slog.Debug("coordinator: maintenance sweep: retention purge failed", "err", err)
-	}
+	return store
 }
 
-// CLIScope implements ReactionDebtSource (see the interface doc for the
-// read order and the meaning of each field).
-func (w *drainComponent) CLIScope(ctx context.Context, sessionID string) (CLIScopeState, error) {
-	// Read the shell manager's completion hold BEFORE the DB reads: released
-	// only after notifyBackgroundJobDone's notice insert commits, "hold gone"
-	// implies the debt read below sees the notice; reading it after that read
-	// would let the loop exit in the row-committed, notice-not-yet window.
-	pending := w.host.backgroundPendingCompletions(sessionID)
-	workOpen, err := w.runningWorkOpen(ctx, sessionID)
-	if err != nil {
-		return CLIScopeState{}, err
-	}
-	state := CLIScopeState{WorkOpen: workOpen}
-	// Stage 5a: an ACTIVE once schedule is open work too. Read AFTER the
-	// running rows (display fields, not a liveness factor) but BEFORE debt:
-	// it must keep the scope open even when no debt and no row exists.
-	once, err := w.host.openOnceWakeSchedules(ctx, sessionID)
-	if err != nil {
-		return CLIScopeState{}, err
-	}
-	for _, row := range once {
-		at := time.Unix(row.NextRunAt, 0).UTC()
-		if state.OnceWakeID == "" || at.Before(state.OnceWakeAt) {
-			state.OnceWakeID, state.OnceWakeAt = row.ID, at
-		}
-	}
-	state.OnceWakeOpen = len(once) > 0
-	if state.OnceWakeOpen {
-		state.WorkOpen = true
-	}
-	// A completion still in flight (its callback holds) is open work too.
-	if pending {
-		state.WorkOpen = true
-	}
-	debt, debtErr := w.host.batchCutoverFacts().SelectedDebtExists(ctx, sessionID)
-	if debtErr != nil {
-		return CLIScopeState{}, debtErr
-	}
-	if !debt {
-		return state, nil
-	}
-	v, _, err := w.arbiterVerdict(ctx, sessionID, siteCLI)
-	if err != nil {
-		// An unreadable launch input is a read error the loop retries with a
-		// pause, never a silent exit.
-		return CLIScopeState{}, err
-	}
-	dv := drainVerdictOf(v)
-	state.RetryAt, state.Reason = dv.RetryAt, dv.Reason
-	state.ChainGuard = dv.Kind == drainDeferred && dv.Reason == reactionChainReason
-	switch dv.Kind {
-	case drainAllow:
-		state.Drain = DrainOwed
-	case drainPaced:
-		state.Drain = DrainPaced
-	case drainDeferred:
-		state.Drain = DrainDeferred
-	default:
-		state.Drain = DrainStuck
-	}
-	return state, nil
+func (p coordinatorReactionCtlPort) DriverMarkers() drainctl.ReactionMarkerStore {
+	return p.host().driverMarkerStore()
 }
 
-// runningWorkOpen is the running-row half of doc sec.3.5's scope predicate:
-// true iff sessionID owns a running task row on a host not provably dead.
-func (w *drainComponent) runningWorkOpen(ctx context.Context, sessionID string) (bool, error) {
-	// Phase-4 step 5 (doc sec.3.5/3.7): a scope check is also a "scope
-	// evaluation" point -- recover this owner's own dead-host rows to
-	// 'interrupted' before answering, so a row whose host just died is
-	// treated as recoverable-and-gone rather than kept "open" forever (or,
-	// once recovered, correctly reported closed if nothing else is
-	// outstanding). Best-effort: recovery never fails this call.
-	// Scope-time recovery first, then liveness from a FRESH batch live read
-	// (conservative: an unreadable read reports open). A failed or
-	// budget-exhausted recovery keeps the conservative live answer and the
-	// App's background maintenance pass completes it later.
-	w.host.recoverBatchScopeDeadCandidates(ctx, sessionID)
-	entries, scopeErr := w.host.batchCutoverFacts().LiveScopeForOwners(ctx, []string{sessionID})
-	if scopeErr != nil {
-		return false, scopeErr
-	}
-	return len(entries) > 0 && entries[0].Live, nil
+func (p coordinatorReactionCtlPort) PersistentMode() bool { return p.host().persistentMode() }
+
+func (p coordinatorReactionCtlPort) BackgroundPendingCompletions(sessionID string) bool {
+	return p.host().backgroundPendingCompletions(sessionID)
+}
+
+func (p coordinatorReactionCtlPort) OpenOnceWakeSchedules(ctx context.Context, sessionID string) ([]db.WakeSchedule, error) {
+	return p.host().openOnceWakeSchedules(ctx, sessionID)
+}
+
+func (p coordinatorReactionCtlPort) SelectedDebtExists(ctx context.Context, sessionID string) (bool, error) {
+	return p.host().batchCutoverFacts().SelectedDebtExists(ctx, sessionID)
+}
+
+func (p coordinatorReactionCtlPort) LiveScopeForOwners(ctx context.Context, owners []string) ([]agentcall.BatchLiveScopeEntry, error) {
+	return p.host().batchCutoverFacts().LiveScopeForOwners(ctx, owners)
+}
+
+func (p coordinatorReactionCtlPort) RecoverBatchScopeDeadCandidates(ctx context.Context, sessionID string) {
+	p.host().recoverBatchScopeDeadCandidates(ctx, sessionID)
+}
+
+func (p coordinatorReactionCtlPort) ReactionStore() *session.BatchStore {
+	return p.host().batchCutoverReactionStore()
+}
+
+func (p coordinatorReactionCtlPort) CLIScopeVerdict(ctx context.Context, sessionID string) (Verdict, error) {
+	v, _, err := newDrainComponent(p.coordinator).arbiterVerdict(ctx, sessionID, siteCLI)
+	return v, err
+}
+
+// newReactionComponent wires the reaction component over the coordinator
+// adapter (the newDrainComponent pattern).
+func newReactionComponent(c *coordinator) *drainctl.ReactionComponent {
+	return &drainctl.ReactionComponent{Port: coordinatorReactionCtlPort{coordinator: c}}
 }
 
 // batchCutoverReactionStore returns the node-backed BatchStore behind c's
@@ -844,4 +465,353 @@ func refuseRereadText(g stepGuard, first namedSpan) string {
 // (turnstep.GuardStopDetails).
 func guardStopDetails(p turnProgress) string {
 	return turnstep.GuardStopDetails(leafTurnProgress(p))
+}
+
+// The turn arbiter (R-ARB-1, docs/plans/2026-10-01-turn-arbiter.md): TurnFacts,
+// Verdict and the pure decide function. This step does NOT move callers:
+// drainPermitted/decideDrainTurn/CLIScope stay the running code (R-ARB-2
+// translates them); readTurnFacts is the shadow's fact collector.
+// (Moved here from arbiter_component.go by the drainwave #114 step; the
+// arbiter's implementation lives in runtime/exec/drainctl.)
+
+type (
+	LaunchSite   = drainctl.LaunchSite
+	SessionFacts = drainctl.SessionFacts
+	DebtFacts    = drainctl.DebtFacts
+	GateFacts    = drainctl.GateFacts
+	AttemptFacts = drainctl.AttemptFacts
+	TurnFacts    = drainctl.TurnFacts
+	VerdictKind  = drainctl.VerdictKind
+	Verdict      = drainctl.Verdict
+
+	arbiterSnapshot = drainctl.ArbiterSnapshot
+)
+
+const (
+	siteFact    = drainctl.SiteFact
+	siteRelease = drainctl.SiteRelease
+	siteTick    = drainctl.SiteTick
+	siteCommit  = drainctl.SiteCommit
+	siteCLI     = drainctl.SiteCLI
+	siteChild   = drainctl.SiteChild
+	siteAccount = drainctl.SiteAccount
+
+	VRun   = drainctl.VRun
+	VDefer = drainctl.VDefer
+	VClose = drainctl.VClose
+	VNone  = drainctl.VNone
+)
+
+// The arbiter's named constants: K closes a debt row by its own counted
+// attempts, N bounds the idle reaction chain, D is either dormancy streak of
+// the launch gate, CAP bounds bg-shell auto-resumes per human message and R
+// paces the next launch after an unreacted attempt. Re-exported from their
+// owning files so the values never diverge.
+const (
+	turnFailureSettleThreshold = drainctl.FailureSettleThreshold // K
+	turnReactionChainLimit     = ReactionChainLimit              // N
+	turnDormantStreak          = drainctl.DormantStreak          // D
+	turnAutoResumeCap          = drainctl.AutoResumeCap          // CAP
+)
+
+const foreignWorkspaceReason = drainctl.ForeignWorkspaceReason
+
+// turnRetryAfterFailure is R: the launch-gate pause after an unreacted
+// attempt.
+func turnRetryAfterFailure() time.Duration { return drainctl.RetryAfter() }
+
+func decide(f TurnFacts) Verdict {
+	return drainctl.Decide(f, drainctl.RetryAfter, drainctl.RefusalPause)
+}
+
+func decideAccount(f TurnFacts) Verdict {
+	return drainctl.DecideAccount(f, drainctl.RetryAfter, drainctl.RefusalPause)
+}
+
+// The arbiter's mutable state (docs/plans/2026-10-01-turn-arbiter.md
+// sec.2.3, R-ARB-2): the implementation lives entirely in
+// runtime/exec/drainctl (turn_arbiter_state.go); the agent package's root
+// arbiter type is now a direct alias of the child's owner, and call sites
+// use the child's exported method names.
+type arbiter = drainctl.Arbiter
+
+var errAwaitSuperseded = errors.New("await_tasks was stopped or superseded; recheck current work before waiting again")
+
+// readTurnFacts collects the ONE snapshot the arbiter decides on (design
+// sec.2.1). Order is law (ASYNC-02/09 anchor): the DB half FIRST, then the
+// in-process half -- a fact committed between the reads is already durable
+// when the memory half is captured, so it is seen; the inverted order could
+// lose it. No DB I/O happens under the arbiter's or the ledger's mutex: each
+// is captured once and copied to a value. The bgArrival mutex is taken
+// BEFORE the debt-rows read and spans the in-process half -- exactly the
+// completion arrival's own span (insert + slot decision under the same
+// gate) -- so the debt rows and the over-cap set are ONE consistent pair:
+// a completing background shell is either fully visible to both or to
+// neither. The read never writes the set; pruning happens only at a
+// completion's arrival (pruneBGShellOverCap, under bgArrival). The rows are
+// the ONE PendingInclusiveDebtRows read: the debt's existence, summary,
+// kinds, over-cap matching and the chain guard's claims all come from it.
+// An unreadable input is an error: the caller fails closed.
+//
+// runErrs is optional and carries the caller's knowledge of this session's
+// run/turn leg, which the DB half below cannot see: when a leg was refused
+// because the session belongs to another workspace (WS-1, #1142 step C), the
+// ForeignWorkspace fact is stamped into the snapshot. Callers with no leg
+// error in hand (every launch site, every existing test) pass none and get
+// exactly the pre-#1142 snapshot.
+// ForeignWorkspace fact is stamped into the snapshot. Callers with no leg
+// error in hand (every launch site, every existing test) pass none and get
+// exactly the pre-#1142 snapshot.
+//
+// The DB half is the batch node read (readTurnFactsBatch over the bound
+// BatchCutoverFacts); the in-process half reads the rehomed coordinator
+// runtime state (hint counter, external-driver mirror). The bgArrival mutex
+// is taken BEFORE the debt-rows read and spans the in-process half -- the
+// completion arrival's own span -- so the debt rows and the over-cap set are
+// ONE consistent pair. The read never writes the set; pruning happens only
+// at a completion's arrival (pruneBGShellOverCap, under bgArrival). An
+// unreadable input is an error: the caller fails closed.
+func (c *coordinator) readTurnFacts(ctx context.Context, sessionID string, site LaunchSite, runErrs ...error) (TurnFacts, error) {
+	return newDrainComponent(c).readTurnFacts(ctx, sessionID, site, runErrs...)
+}
+
+func (w *drainComponent) readTurnFacts(ctx context.Context, sessionID string, site LaunchSite, runErrs ...error) (TurnFacts, error) {
+	f := TurnFacts{Now: w.host.arbiter().Now(), Site: site, Snapshot: session.BatchDebtSnapshot{}}
+	for _, err := range runErrs {
+		if errors.Is(err, runq.ErrForeignWorkspace) {
+			f.Session.ForeignWorkspace = true
+		}
+	}
+	return w.host.readTurnFactsBatch(ctx, w.host.batchCutoverFacts(), sessionID, f)
+}
+
+// ---- moved from root drain_component.go (file removed; bodies and comments verbatim) ----
+// The reaction chain guard (#1113): the implementation moved to
+// reaction_component.go (the drainComponent host pattern); this file keeps
+// the thin coordinator delegates.
+
+func (c *coordinator) reactionChainCount(sessionID string) int {
+	return newReactionComponent(c).ReactionChainCount(sessionID)
+}
+
+func (c *coordinator) chainGuardMarker(ctx context.Context, sessionID string) {
+	newReactionComponent(c).ChainGuardMarker(ctx, sessionID)
+}
+
+func (c *coordinator) reactionChainHasClaim(sessionID, claim string) bool {
+	return newReactionComponent(c).ReactionChainHasClaim(sessionID, claim)
+}
+
+// ReactionDebtSource implementations moved to reaction_component.go (the
+// drainComponent host pattern); this file keeps the thin coordinator
+// delegates.
+
+func (c *coordinator) ClaimExternalDriver(ctx context.Context, sessionID string) error {
+	return newReactionComponent(c).ClaimExternalDriver(ctx, sessionID)
+}
+
+func (c *coordinator) ReleaseExternalDriver(ctx context.Context, sessionID string) {
+	newReactionComponent(c).ReleaseExternalDriver(ctx, sessionID)
+}
+
+func (c *coordinator) ReactionDebtExists(ctx context.Context, sessionID string) (bool, error) {
+	return newReactionComponent(c).ReactionDebtExists(ctx, sessionID)
+}
+
+func (c *coordinator) WaitForHint(ctx context.Context, sessionID string, until time.Time) {
+	newReactionComponent(c).WaitForHint(ctx, sessionID, until)
+}
+
+func (c *coordinator) RunMaintenanceSweep(ctx context.Context) {
+	newReactionComponent(c).RunMaintenanceSweep(ctx)
+}
+
+func (c *coordinator) CLIScope(ctx context.Context, sessionID string) (CLIScopeState, error) {
+	return newReactionComponent(c).CLIScope(ctx, sessionID)
+}
+
+func (c *coordinator) runningWorkOpen(ctx context.Context, sessionID string) (bool, error) {
+	return newReactionComponent(c).RunningWorkOpen(ctx, sessionID)
+}
+
+// ---- moved from root drain_component.go (file removed; bodies and comments verbatim; drainctl import added) ----
+// The Drain session policy (doc sec.3.4's "session policy" table): may
+// sessionID's category get a Drain TURN at all. Consulted by wakeSession
+// BEFORE a Drain is submitted and again by the Drain's own turn-start commit
+// (agent_drain_decision.go). Accounting of an attempt lives in
+// drain_attempt.go.
+// drainVerdictKind is the outcome of a launch decision -- the agent package
+// alias of the drainctl-owned leaf enum; the values live in
+// runtime/exec/drainctl/turn_arbiter.go.
+type drainVerdictKind = drainctl.DrainVerdictKind
+
+// The launch-verdict kinds (drainctl owns the constants).
+const (
+	drainAllow    = drainctl.DrainAllow
+	drainDeferred = drainctl.DrainDeferred
+	drainPaced    = drainctl.DrainPaced
+	drainStuck    = drainctl.DrainStuck
+)
+
+// drainVerdict is the package-local name for the moved launch-decision record.
+type drainVerdict = drainctl.DrainVerdict
+
+// The launch decision (R-ARB-2): readTurnFacts + decide is THE decision;
+// drainPolicy/drainPermitted are now thin adapters translating the arbiter's
+// verdict into the drainVerdict the internal callers and tests read. The old
+// policy/gate split is gone -- the gate rows (8-10 of the arbiter table) are
+// part of the same verdict. The reaction-chain guard's CONDITION is rule 5
+// (computed in readTurnFacts); this file executes its marker.
+
+// arbiterVerdict reads the facts for one launch site and decides. The site
+// encodes `spent`: only siteFact (a committed fact's own launch) spends a
+// bg-shell auto-resume slot.
+func (w *drainComponent) arbiterVerdict(ctx context.Context, sessionID string, site LaunchSite) (Verdict, TurnFacts, error) {
+	facts, err := w.readTurnFacts(ctx, sessionID, site)
+	if err != nil {
+		return Verdict{}, facts, err
+	}
+	return decide(facts), facts, nil
+}
+
+// drainVerdictOf maps an arbiter verdict onto the drainctl-owned kinds
+// callers still speak; the mapping itself is drainctl-owned.
+func drainVerdictOf(v Verdict) drainVerdict {
+	return drainctl.DrainVerdictOf(v)
+}
+
+// drainVerdictFromPort rebuilds the arbiter verdict from the port's decision
+// fields and maps it with drainVerdictOf, exactly as the direct call did.
+func drainVerdictFromPort(v agentcall.CoordinatorVerdict) drainVerdict {
+	return drainVerdictOf(Verdict{Kind: drainctl.VerdictKind(v.Kind()), Reason: v.Reason(), RecheckAt: v.RecheckAt()})
+}
+
+// unreadable wraps a read error as a fail-closed deferred verdict (worth a
+// tick), as the old policy's per-input handler did; drainctl-owned
+// (drainctl.UnreadablePolicyInput), same log line and outcome.
+func unreadablePolicyInput(what string, sessionID string, err error) drainVerdict {
+	return drainctl.UnreadablePolicyInput(what, sessionID, err)
+}
+
+// siteForSpent maps the legacy `spent` flag onto the launch site: a fact's
+// own launch spent its slot at admission; everything else is a re-check.
+func siteForSpent(spent bool) LaunchSite {
+	if spent {
+		return siteFact
+	}
+	return siteRelease
+}
+
+// drainPolicy is the launch verdict (the arbiter's), with the
+// reaction-chain guard's marker executed on a web-driven session's first
+// deferred read. spent: see siteForSpent.
+func (w *drainComponent) drainPolicy(ctx context.Context, sessionID string, spent bool) drainVerdict {
+	v, facts, err := w.arbiterVerdict(ctx, sessionID, siteForSpent(spent))
+	if err != nil {
+		return unreadablePolicyInput("launch decision input", sessionID, err)
+	}
+	if v.Kind == VNone && v.Reason == "no debt" {
+		// The old policy refused a session regardless of debt (a foreign
+		// driver, a suspension, a released child refused even a debt-free
+		// one); the LAUNCHERS keep their own debt checks (drainDecision,
+		// CLIScope, decideDrainTurn), so rule 1 never launched anything for
+		// a debt-free session. Re-ask the arbiter without rule 1's
+		// short-circuit to keep that contract; a VRun answer on a debt-free
+		// session is still "nothing to launch" (allow).
+		facts.Debt.PendingIncl = true
+		v = decide(facts)
+		if v.Kind == VRun {
+			return drainVerdict{Kind: drainAllow}
+		}
+	}
+	dv := drainVerdictOf(v)
+	if dv.Kind == drainAllow {
+		// Every allowed launch breaks await_tasks' sleep (rule 4b defers
+		// while it holds, so an allow means the sleep is over or was broken
+		// by a non-completion row); the max_wait schedule is cancelled with
+		// it. This is the one funnel every Drain launch passes through.
+		w.host.clearSleepAll(sessionID)
+	}
+	if dv.Kind == drainDeferred && dv.Reason == reactionChainReason &&
+		!facts.Session.ChainNoticed && !facts.Session.ExternallyDrivenSelf {
+		w.host.chainGuardMarker(ctx, sessionID) // moved to the child reaction component (#114)
+	}
+	return dv
+}
+
+// drainPermitted is THE launch predicate: the one arbiter verdict, mapped.
+// spent: see siteForSpent.
+func (w *drainComponent) drainPermitted(ctx context.Context, sessionID string, spent bool) drainVerdict {
+	return w.drainPolicy(ctx, sessionID, spent)
+}
+
+// drainDecision reads the pending-inclusive debt and, when there is some,
+// the launch verdict. No debt means nothing to launch for. spent: see
+// drainPolicy.
+func (w *drainComponent) drainDecision(ctx context.Context, sessionID string, spent bool) (debt bool, v drainVerdict, err error) {
+	// The debt fact comes from batch node reads.
+	debt, err = w.host.batchCutoverFacts().SelectedDebtExists(ctx, sessionID)
+	if err != nil || !debt {
+		return false, drainVerdict{}, err
+	}
+	return true, w.drainPolicy(ctx, sessionID, spent), nil
+}
+
+// isDurableDelegationChild reports whether sessionID was EVER created as a
+// delegation target (session.CreateTaskSession sets ParentSessionID at
+// creation, durably, unlike the in-memory toolwrap.Registry which
+// releaseDriverIfScopeClosed tears down the instant scope closes).
+//
+// B3/C6 follow-up fix (docs/reviews/2026-09-29-async-phase4-round1.md, item
+// 8): ParentSessionID alone is ambiguous -- `sessions fork --child` (the
+// review's "sessions fork --parent" is the same knob under its CLI-flag
+// name) sets the identical field on a session that was never a delegation
+// target at all, for a wholly unrelated purpose (core.ForkOptions.
+// ParentID). A forked child was, before this fix, refused Drain turns by
+// the SAME branch a real released delegation child hits.
+//
+// The real signal doesn't need a schema change: every delegation claims an
+// async_jobs row with Owner=ParentSessionID and ChildSessionID=the exact
+// child session's id, independent of whether the job is still running -- the
+// row outlives the delegation ending, until retention purges it. The Kind is
+// deliberately NOT matched: runSubAgent claims JobKindAgent, agentic_fetch
+// claims JobKindFetch, and any future kind that names a child session is a
+// delegation target just the same. A plain fork never claims any async job
+// at all, so no row naming it as ChildSessionID ever exists. This reuses
+// the pre-existing ListAsyncJobsForOwner (the same query `sessions jobs`/
+// `sessions why` already use -- no new SQL) instead of the coarser
+// ParentSessionID-only check.
+//
+// Retention keeps the row while the child still has a running row or
+// unreacted debt (R2A-10), so the signal outlives the child's work; a
+// finished delegation's child past that window is an ordinary session again.
+// An unreadable answer is not "not a child": drainPolicy fails closed.
+func (w *drainComponent) isDurableDelegationChild(ctx context.Context, sessionID string) (bool, error) {
+	return newDrainCtlComponentFromHost(w.host).IsDurableDelegationChild(ctx, sessionID)
+}
+
+// sessionDebtIsBGShellOnly reports whether sessionID's ENTIRE current
+// reaction debt (doc sec.3.4's predicate: wake=1/reacted=0/delivery<>'void',
+// PENDING-INCLUSIVE -- same scope as ReactionDebtExists, deliberately NOT
+// captureDebtSnapshot's delivery='done'-only scope, see below) consists of
+// bg-shell-done notices (session.NoticeKindBGShellDone) and nothing else --
+// no outstanding async-job debt, no other notice kind. Used by
+// drainPolicy's B-dev6 fix (item 7) to re-apply the "Background
+// shell: only with AutoResumeOnJobDone" policy-table row at release-recheck/
+// 60s-pass time, which (unlike the direct hint-time call) has no ctx-carried
+// signal of the debt's origin. false when there is no debt at all (nothing
+// to gate) or on any job-id debt or mixed/non-bg-shell notice kind.
+//
+// W-DRAIN task A regression (found via the full internal/agent suite after
+// narrowing captureDebtSnapshot to delivery='done' for C18/B-dev1): this
+// used to read captureDebtSnapshot directly, which is CORRECT for settle-
+// by-failure (only ever act on rows the failed/stuck turn actually saw) but
+// WRONG here -- a release-recheck's own bg-shell notice is typically still
+// delivery='pending' (not yet pulled by any turn) at the moment this policy
+// check runs, so the done-only snapshot reported it as no debt at all,
+// silently skipping the refusal gate and letting AutoResumeOnJobDone=off
+// sessions get a Drain turn anyway. Reads the two tables directly instead,
+// at the SAME pending-inclusive scope ReactionDebtExists uses.
+func (w *drainComponent) sessionDebtIsBGShellOnly(ctx context.Context, sessionID string) (bgOnly bool, err error) {
+	return newDrainCtlComponentFromHost(w.host).SessionDebtIsBGShellOnly(ctx, sessionID)
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -73,6 +74,16 @@ func reviewerToolCalls(msgs []message.Message) int {
 		}
 	}
 	return calls
+}
+
+// usageBySession reads the session's per-message usage for the JSON
+// envelope on its own cleanup budget: the finish phase's earlier reads share
+// finalCtx and can spend it on a busy store, which left the envelope
+// without usage.session.
+func (s *executeRunLoop) usageBySession() (message.UsageReport, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
+	defer cancel()
+	return s.env.Messages().UsageBySession(ctx, s.sess.ID)
 }
 
 // executeRunLoop carries the state ExecuteRun's event loop reads, split
@@ -269,7 +280,7 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 				s.eventOwner = recorder
 				go func(originalErr error, recorder *agent.CallResultRecorder, originalOwner *agent.CallResultRecorder) {
 					drainCtx := runq.WithDrainAssistantIdentity(s.ctx, func(ids map[string]struct{}, terminalID string) {
-						confirmedTerminal := recordDrainAssistantIDs(&assistantIDsMu, recorder, assistantIDs, s.baselineIDs, ids, terminalID)
+						confirmedTerminal := apprun.RecordDrainAssistantIDs(&assistantIDsMu, recorder, assistantIDs, s.baselineIDs, ids, terminalID)
 						assistantIDsMu.Lock()
 						terminalAssistantID = confirmedTerminal
 						assistantIDsMu.Unlock()
@@ -277,10 +288,10 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 					drainCtx = runq.WithDrainAssistantIdentityLive(drainCtx, captureAssistantID)
 					result, drainErr := s.env.Pump().DrainSessionNow(drainCtx, s.sess.ID)
 					assistantIDsMu.Lock()
-					confirmedIDs := cloneAssistantIDSet(assistantIDs)
+					confirmedIDs := apprun.CloneAssistantIDSet(assistantIDs)
 					confirmedTerminalID := terminalAssistantID
 					assistantIDsMu.Unlock()
-					drainDone <- drainCompletion{result: result, err: drainOutcomeError(s.sess.ID, result, drainErr, originalErr), recorder: recorder, originalOwner: originalOwner, assistantIDs: confirmedIDs, terminalAssistantID: confirmedTerminalID}
+					drainDone <- drainCompletion{Result: result, Err: drainOutcomeError(s.sess.ID, result, drainErr, originalErr), Recorder: recorder, OriginalOwner: originalOwner, AssistantIDs: confirmedIDs, TerminalAssistantID: confirmedTerminalID}
 				}(runErr, recorder, originalOwner)
 				continue
 			}
@@ -299,7 +310,7 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 			// fix relies on to find the drained continuation's own
 			// committed row.
 			s.adoptDrainIdentity(completion)
-			return s.finish(completion.err)
+			return s.finish(completion.Err)
 
 		case event, ok := <-s.messageEvents:
 			if !ok {
@@ -356,7 +367,7 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 					s.eventOwner = recorder
 					go func(originalErr error, recorder *agent.CallResultRecorder, originalOwner *agent.CallResultRecorder) {
 						drainCtx := runq.WithDrainAssistantIdentity(s.ctx, func(ids map[string]struct{}, terminalID string) {
-							confirmedTerminal := recordDrainAssistantIDs(&assistantIDsMu, recorder, assistantIDs, s.baselineIDs, ids, terminalID)
+							confirmedTerminal := apprun.RecordDrainAssistantIDs(&assistantIDsMu, recorder, assistantIDs, s.baselineIDs, ids, terminalID)
 							assistantIDsMu.Lock()
 							terminalAssistantID = confirmedTerminal
 							assistantIDsMu.Unlock()
@@ -364,10 +375,10 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 						drainCtx = runq.WithDrainAssistantIdentityLive(drainCtx, captureAssistantID)
 						queuedResult, drainErr := s.env.Pump().DrainSessionNow(drainCtx, s.sess.ID)
 						assistantIDsMu.Lock()
-						confirmedIDs := cloneAssistantIDSet(assistantIDs)
+						confirmedIDs := apprun.CloneAssistantIDSet(assistantIDs)
 						confirmedTerminalID := terminalAssistantID
 						assistantIDsMu.Unlock()
-						drainDone <- drainCompletion{result: queuedResult, err: drainOutcomeError(s.sess.ID, queuedResult, drainErr, originalErr), recorder: recorder, originalOwner: originalOwner, assistantIDs: confirmedIDs, terminalAssistantID: confirmedTerminalID}
+						drainDone <- drainCompletion{Result: queuedResult, Err: drainOutcomeError(s.sess.ID, queuedResult, drainErr, originalErr), Recorder: recorder, OriginalOwner: originalOwner, AssistantIDs: confirmedIDs, TerminalAssistantID: confirmedTerminalID}
 					}(result.Err, recorder, originalOwner)
 					continue
 				}

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,12 +21,12 @@ func TestSupervisionDefaultInterval_OverrideBelowFloorIsIgnored(t *testing.T) {
 
 	t.Run("below the floor", func(t *testing.T) {
 		setSupervisionDefaultIntervalForTest(t, 500*time.Millisecond)
-		require.Equal(t, supervisionDefaultInterval, c.resolveSupervisionConfig(ctx).Interval)
-		require.Equal(t, supervisionDefaultInterval, DefaultSupervisionConfig().Interval)
+		require.Equal(t, supervision.DefaultInterval, c.resolveSupervisionConfig(ctx).Interval)
+		require.Equal(t, supervision.DefaultInterval, supervision.DefaultConfig().Interval)
 	})
 	t.Run("at the floor", func(t *testing.T) {
-		setSupervisionDefaultIntervalForTest(t, supervisionMinIntervalFloor)
-		require.Equal(t, supervisionMinIntervalFloor, c.resolveSupervisionConfig(ctx).Interval)
+		setSupervisionDefaultIntervalForTest(t, supervision.MinIntervalFloor)
+		require.Equal(t, supervision.MinIntervalFloor, c.resolveSupervisionConfig(ctx).Interval)
 	})
 	t.Run("above the floor", func(t *testing.T) {
 		setSupervisionDefaultIntervalForTest(t, 1100*time.Millisecond)
