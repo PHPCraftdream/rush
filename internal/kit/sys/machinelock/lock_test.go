@@ -287,7 +287,11 @@ func TestProgressingTreeNotStuck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		argv = []string{"powershell", "-NoProfile", "-Command", "[IO.File]::AppendAllText('" + progressPath + "', 'progress' + [Environment]::NewLine); for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; [IO.File]::AppendAllText('" + progressPath + "', 'progress' + [Environment]::NewLine) }"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	// The test ends the run itself once it has seen the evidence it needs: a fixed run
+	// length made the progress count depend on how fast the interpreter started (a cold
+	// Windows PowerShell on a loaded runner wrote one line before the deadline). The
+	// safety timer below only turns a run that never makes progress into a failure.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runDone := make(chan error, 1)
 	go func() {
@@ -304,15 +308,19 @@ func TestProgressingTreeNotStuck(t *testing.T) {
 		}
 		_ = os.Remove(filepath.Join(lockDir(name), "holder.json"))
 	})
+	progressLines := func() int {
+		contents, _ := os.ReadFile(progressPath)
+		return len(strings.Fields(string(contents)))
+	}
+	safety := time.NewTimer(90 * time.Second)
+	defer safety.Stop()
 	falseSamples := 0
 	for {
 		select {
 		case runErr := <-runDone:
-			require.ErrorIs(t, runErr, context.DeadlineExceeded)
-			contents, _ := os.ReadFile(progressPath)
-			require.GreaterOrEqual(t, len(strings.Fields(string(contents))), 3)
-			require.GreaterOrEqual(t, falseSamples, 3, "holder should remain not stuck across several samples")
-			return
+			t.Fatalf("the progressing run ended before the test cancelled it: %v (samples %d, progress lines %d)", runErr, falseSamples, progressLines())
+		case <-safety.C:
+			t.Fatalf("no evidence within 90s: samples %d, progress lines %d", falseSamples, progressLines())
 		case <-time.After(250 * time.Millisecond):
 			var holder Record
 			err := readJSON(filepath.Join(lockDir(name), "holder.json"), &holder)
@@ -325,6 +333,17 @@ func TestProgressingTreeNotStuck(t *testing.T) {
 			holderPID = holder.PID
 			require.False(t, holder.Stuck, "activity should prevent stuck diagnosis")
 			falseSamples++
+			if falseSamples < 3 || progressLines() < 3 {
+				continue
+			}
+			cancel()
+			select {
+			case runErr := <-runDone:
+				require.ErrorIs(t, runErr, context.Canceled)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the run did not return after cancellation")
+			}
+			return
 		}
 	}
 }
