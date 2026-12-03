@@ -5,22 +5,18 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
+	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
@@ -31,6 +27,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 )
 
@@ -571,229 +569,235 @@ func (h coordinatorSubAgentHost) knownChildSessionsHint(ctx context.Context, own
 	return bground.KnownChildSessionsHint(ctx, h.Sessions(), owner)
 }
 
-// SetBatchDriverClaimer wires the driver-marker store onto a coordinator
-// (internal/app composition root). Fails closed on nil receiver or store.
-func SetBatchDriverClaimer(c Coordinator, s batchflow.BatchDriverClaimer) error {
-	if c == nil {
-		return errors.New("batch driver claimer: nil coordinator")
-	}
-	if s == nil {
-		return errors.New("batch driver claimer: nil store")
-	}
-	co, ok := c.(*coordinator)
-	if !ok {
-		return errors.New("batch driver claimer: unsupported coordinator type")
-	}
-	co.batchDriverClaimer = s
-	return nil
-}
+// Root-private test overrides for the values awaitTasksForBatchWorker injects
+// into bground.BatchWorkerAwaitDeps (which forwards them into
+// batchflow.BatchAwaitParams: poll interval, wait cap, min bound, max
+// bound). Production leaves them all zero: zero PollInterval/WaitCap falls
+// back to the lower batchAwaitPollInterval/batchAwaitWorkerCap defaults, and
+// zero MinWaitSeconds/MaxWaitBounds keeps the lower 60..21600 validation
+// defaults. Tests set them to shrink timing without exporting any test-only
+// production symbol in the receiving children (bground/batchflow).
 
-// PscCoordinatorChildReactionFactsLate builds the production child
-// reaction facts for an App-level wiring site whose coordinator is
-// assigned AFTER the batch install is built: get is re-read on every
-// call, so a not-yet-bound coordinator reports the conservative answers
-// (scope open/incomplete; initial outcome kept) until it is. The outcome
-// half reuses coordinator.refreshSubAgentCompletion — the legacy release
-// path's refresh — so reaction-failure markers, the paused-question
-// delivery and the empty-final-text notice keep their existing
-// semantics.
-func PscCoordinatorChildReactionFactsLate(get func() Coordinator) state.BatchChildReactionFacts {
-	if get == nil {
-		return nil
-	}
-	return pscChildReactionFacts{
-		scope: func(ctx context.Context, childSessionID string) (CLIScopeState, error) {
-			c := get()
-			if c == nil {
-				return CLIScopeState{}, state.ErrChildScopeUnavailable
-			}
-			src, ok := c.(ReactionDebtSource)
-			if !ok {
-				return CLIScopeState{}, state.ErrChildScopeUnavailable
-			}
-			return src.CLIScope(ctx, childSessionID)
-		},
-		outcome: func(ctx context.Context, childSessionID string, initial batchdispatch.AsyncCompletion) (batchdispatch.AsyncCompletion, bool) {
-			cc, ok := get().(*coordinator)
-			if !ok || cc == nil {
-				return initial, false
-			}
-			return cc.refreshSubAgentCompletion(childSessionID, initial), true
-		},
-	}
-}
+// Тестовый барьер после первого чтения held-вопросов, не до него.
+var awaitTasksWorkerQuestionReadHook atomic.Pointer[func(string, string)]
 
-// BindCoordinatorBatchRuntimeBindings binds one coordinator to its specific
-// runtime and provider-binding registry; no process-global provider lookup
-// is used, so separate App instances remain isolated.
-func BindCoordinatorBatchRuntimeBindings(c Coordinator, ingress BatchWorkIngress, controls BatchModelControl, diskBindings *DiskProviderRegistry, live ...*session.BatchLiveReader) error {
-	if c == nil || ingress == nil || diskBindings == nil {
-		return errors.New("batch coordinator binding: coordinator, ingress and disk registry are required")
+// AwaitTasks implements tools.AwaitControl. Refuses with a model-safe error
+// when nothing is running (open wake schedules do NOT count as work);
+// otherwise reports the live rows and, for "all", arms the arbiter's
+// sleepAll flag so the launch decision defers turns until the work finishes.
+func (c *coordinator) AwaitTasks(ctx context.Context, sessionID, mode string, maxWaitSeconds int) (tools.AwaitTasksResult, error) {
+	if bind := coordinatorBatchBindingFor(c); bind == nil || bind.live == nil {
+		return tools.AwaitTasksResult{}, errors.New("batch live reader unavailable")
 	}
-	bind := &batchCoordinatorBinding{ingress: ingress, controls: controls, diskBindings: diskBindings}
-	if len(live) > 0 {
-		bind.live = live[0]
+	if maxWaitSeconds != 0 && (maxWaitSeconds < awaitTasksMinWaitSeconds || maxWaitSeconds > awaitTasksMaxWaitSeconds) {
+		return tools.AwaitTasksResult{}, fmt.Errorf(
+			"max_wait_seconds must be between %d and %d, or omitted",
+			awaitTasksMinWaitSeconds, awaitTasksMaxWaitSeconds)
 	}
-	// Continuations resolve through the SAME App-owned manager, never a
-	// process global. The coordinator fields are written BEFORE the binding
-	// is published and only after the asynchronous tool builds started at
-	// construction have finished: those builds read diskCaps and bind.coord
-	// without a lock, so writing them while a build runs is a data race.
-	if cc, ok := c.(*coordinator); ok {
-		_ = cc.readyWg.Wait() // first build error is reported by its own path
-		cc.diskCaps = diskBindings
-		bind.coord = cc
-	}
-	coordinatorBatchBindings.Store(c, bind)
-	// The root agent is built before the batch install binds the manager,
-	// so propagate the registry onto it here too.
-	if cc, ok := c.(*coordinator); ok {
-		if cc.currentAgent != nil {
-			if sa, ok := cc.currentAgent.(*sessionAgent); ok {
-				sa.bindDiskCaps(diskBindings)
-			}
+	// A delegated child gets BLOCKING semantics: its turn runs synchronously
+	// inside the orchestrator's agent tool call, so a StopTurn-shaped result
+	// would falsely report the delegation as finished. Workers block inside
+	// the tool call instead; the arbiter is not involved.
+	if c.sessions != nil {
+		isWorker, err := c.isDurableDelegationChild(ctx, sessionID)
+		if err != nil {
+			return tools.AwaitTasksResult{}, err
+		}
+		if isWorker {
+			return c.awaitTasksForBatchWorker(ctx, sessionID, mode, maxWaitSeconds)
 		}
 	}
-	processBatchBinding.CompareAndSwap(nil, bind)
-	// MCP executor routing (R7a): names registered by the MCP family resolve
-	// through the MCP kind; every other name keeps the built-in mapping.
-	setBatchLeafKindOverride(func(tool string) (string, bool) {
-		if strings.HasPrefix(tool, "mcp_") {
-			return batchdispatch.KindMCP, true
-		}
-		return "", false
-	})
-	cliprovider.SetBridgeFallback(coordinatorBridgeFallback)
-	return nil
-}
-
-// SetCoordinatorSessionNoticeStore binds the retained SessionNoticeStore
-// onto a coordinator (internal/app composition root). The completion-notice
-// writers (supervision tick, reaction-chain marker, bg-shell done, held
-// child question) persist through it; nil store or coordinator is refused.
-func SetCoordinatorSessionNoticeStore(c Coordinator, s *session.SessionNoticeStore) error {
-	if c == nil {
-		return errors.New("session notice store: nil coordinator")
-	}
-	if s == nil {
-		return errors.New("session notice store: nil store")
-	}
-	co, ok := c.(*coordinator)
-	if !ok {
-		return errors.New("session notice store: unsupported coordinator type")
-	}
-	co.noticeStore = s
-	return nil
-}
-
-// PsvBatchSupervisionArmingLate builds the production batch delivery
-// arming func for an app-level wiring site whose coordinator is assigned
-// AFTER the batch install is built (get is re-read on every call). The
-// returned func calls the late-bound coordinator's noteWorkStarted, which
-// already: exempts delegated children
-// (subAgentDrivers), resolves config + per-call CallOptions
-// (--no-supervision / --supervision-interval) from the PASSED ctx, is
-// idempotent for an already-armed session, and resumes a paused session
-// with fresh backoff (legacy new-work resume semantics). A not-yet-bound
-// or non-concrete coordinator is a silent no-op, matching
-// PscCoordinatorChildReactionFactsLate's late-binding discipline.
-func PsvBatchSupervisionArmingLate(get func() Coordinator) func(context.Context, string) {
-	return func(ctx context.Context, owner string) {
-		if get == nil || owner == "" {
-			return
-		}
-		cc, ok := get().(*coordinator)
-		if !ok || cc == nil {
-			return
-		}
-		cc.noteWorkStarted(ctx, owner)
-	}
-}
-
-// SetCoordinatorSessionCredentialRequirementStore binds the optional durable,
-// secret-free marker store used to preserve credential boundaries across restarts.
-func SetCoordinatorSessionCredentialRequirementStore(c Coordinator, store coresession.SessionCredentialRequirementStore) error {
-	if c == nil {
-		return errors.New("session credential requirement store: nil coordinator")
-	}
-	if store == nil {
-		return errors.New("session credential requirement store: nil store")
-	}
-	co, ok := c.(*coordinator)
-	if !ok {
-		return errors.New("session credential requirement store: unsupported coordinator type")
-	}
-	co.credentialReqs = store
-	return nil
-}
-
-// SetCoordinatorExecutionRequirementStore wires the durable
-// session-execution-fence store onto a coordinator (internal/app
-// composition root), mirroring the SetBatchDriverClaimer setter pattern.
-func SetCoordinatorExecutionRequirementStore(c Coordinator, store coresession.SessionExecutionRequirementStore) error {
-	if c == nil {
-		return errors.New("execution requirement store: nil coordinator")
-	}
-	if store == nil {
-		return errors.New("execution requirement store: nil store")
-	}
-	co, ok := c.(*coordinator)
-	if !ok {
-		return errors.New("execution requirement store: unsupported coordinator type")
-	}
-	co.execReqs = store
-	return nil
-}
-
-// SetCoordinatorDiskCapabilityManager binds an App-owned capability
-// manager onto an already-constructed coordinator, mirroring what
-// BindCoordinatorBatchRuntimeBindings does for a batch-runtime install:
-// the coordinator field AND the already-built root agent both get the
-// registry (the root agent is constructed inside NewCoordinator, before
-// this bind, so its SessionAgentOptions.diskCaps was nil). internal/app's
-// InitCoderAgent calls this for an ephemeral flag-ON App (dataDir == "",
-// no batch runtime install) so continuations resolve bindings through the
-// SAME registry that app_run_setup.go's per-call BindCallDiskProvider
-// bound against. Fails closed on nil arguments or a non-standard
-// coordinator.
-func SetCoordinatorDiskCapabilityManager(c Coordinator, caps *DiskProviderRegistry) error {
-	if c == nil {
-		return errors.New("disk capability manager: nil coordinator")
-	}
-	if caps == nil {
-		return errors.New("disk capability manager: nil registry")
-	}
-	co, ok := c.(*coordinator)
-	if !ok {
-		return errors.New("disk capability manager: unsupported coordinator type")
-	}
-	_ = co.readyWg.Wait() // in-flight asynchronous tool builds read diskCaps unlocked
-	co.diskCaps = caps
-	if sa, ok := co.currentAgent.(*sessionAgent); ok {
-		sa.bindDiskCaps(caps)
-	}
-	return nil
-}
-
-// SetCoordinatorFinalizationWiring builds the finalization wiring from deps
-// and binds it to the concrete coordinator. A disabled flag builds nothing
-// and binds nothing; a partially installable configuration fails closed.
-func SetCoordinatorFinalizationWiring(c Coordinator, deps FinalizationWiringDeps) error {
-	if !deps.Enabled {
-		return nil
-	}
-	if c == nil {
-		return fmt.Errorf("finalization wiring: nil coordinator")
-	}
-	co, ok := c.(*coordinator)
-	if !ok {
-		return fmt.Errorf("finalization wiring: unsupported coordinator type %T", c)
-	}
-	w, err := newFinalizationWiring(deps, co)
+	bind := coordinatorBatchBindingFor(c)
+	waiting, err := bground.BatchAwaitWaitingRefs(ctx, bind.live, sessionID)
 	if err != nil {
-		return err
+		return tools.AwaitTasksResult{}, err
 	}
-	co.finalization = w
-	slog.Info("Finalization wiring installed", "session_poll", w.poll.String())
-	return nil
+
+	// A held child question refuses BOTH modes before any sleep/timer is
+	// armed: the parent must answer (inject_agent) rather than sleep past
+	// its own child. The tool layer (internal/agent/tools/await_tasks.go)
+	// turns any error into NewTextErrorResponse WITHOUT the StopTurn flag,
+	// so the refusal stays a model-visible turn-continuing message.
+	if refusal := c.heldQuestionAwaitRefusal(ctx, sessionID); refusal != nil {
+		return tools.AwaitTasksResult{}, refusal
+	}
+
+	if len(waiting) == 0 {
+		return tools.AwaitTasksResult{}, errors.New("nothing is running; continue or finish")
+	}
+	res := tools.AwaitTasksResult{Mode: mode, WaitingFor: waiting}
+	var create func() (string, error)
+	if maxWaitSeconds > 0 {
+		create = func() (string, error) {
+			view, err := c.ScheduleWakeOnceDelay(ctx, sessionID, int64(maxWaitSeconds),
+				fmt.Sprintf(sessionwake.AwaitTasksMaxWaitPrefix+" %d task(s) may still be running: %s",
+					len(waiting), batchlife.AwaitTaskSummary(waiting)))
+			return view.ScheduleID, err
+		}
+	}
+	id, err := c.armAwait(ctx, sessionID, mode == "all", create)
+	if err != nil {
+		return tools.AwaitTasksResult{}, err
+	}
+	res.MaxWaitScheduleID = id
+	return res, nil
+}
+
+// batchAwaitNotifyModes is a delegate: the body moved to
+// bground.BatchAwaitNotifyModes (runtime/bground/await_worker.go), which
+// drives batchflow's await capacity and child-owned ports. The root name
+// stays so package-agent white-box tests keep guarding it.
+func batchAwaitNotifyModes(levels session.BatchCapturedLevels) map[session.BatchLiveRef]string {
+	return bground.BatchAwaitNotifyModes(levels)
+}
+
+func (c *coordinator) awaitTasksForBatchWorker(ctx context.Context, sessionID, mode string, maxWaitSeconds int) (tools.AwaitTasksResult, error) {
+	// Delegate: the body moved to bground.BatchWorkerAwait
+	// (runtime/bground/await_worker.go), which drives the await capacity
+	// (batchAwaitWorkerCap) and the child-owned ports (BatchAwaitParams) in
+	// runtime/batch/batchflow. The coordinator keeps
+	// only its own port wiring: binding live reader, driver hints,
+	// held-question source, test hooks and override vars.
+	bind := coordinatorBatchBindingFor(c)
+	if bind == nil || bind.live == nil {
+		return tools.AwaitTasksResult{}, errors.New("batch live reader unavailable")
+	}
+	questionHook := false
+	return bground.BatchWorkerAwait(ctx, sessionID, mode, maxWaitSeconds, bground.BatchWorkerAwaitDeps{
+		Live:  bind.live,
+		Hints: func() (<-chan struct{}, func()) { return c.driverHints.Subscribe(sessionID) },
+		// Reaction-independent held-question gate: an unanswered child
+		// question (even one marked reacted by the owner's reaction flow)
+		// breaks the wait instead of blocking in-tool for up to the 40m cap.
+		// unknown facts (capability absent) never gate: nil, nil — and the
+		// question-read hook must NOT fire in that case, exactly like the
+		// original inline body: the hook fires once, after
+		// ActionableHeldQuestions actually returned (even with an error).
+		HeldQuestions: func(ctx context.Context) ([]batchlife.BatchHeldQuestionRoute, error) {
+			src, ok := coordinatorBatchCutoverFacts(c).(batchlife.BatchHeldQuestionSource)
+			if !ok {
+				return nil, nil
+			}
+			routes, err := src.ActionableHeldQuestions(ctx, sessionID)
+			if !questionHook {
+				questionHook = true
+				if hook := awaitTasksWorkerQuestionReadHook.Load(); hook != nil {
+					(*hook)(sessionID, mode)
+				}
+			}
+			return routes, err
+		},
+		CaptureHook: func(id, m string) {
+			if hook := awaitTasksWorkerSnapshotHook.Load(); hook != nil {
+				(*hook)(id, m)
+			}
+		},
+		// Zero overrides fall back to the lower defaults; see the override
+		// var block above.
+		PollInterval:   awaitTasksWorkerBatchPollIntervalOverride,
+		WaitCap:        awaitTasksWorkerBatchWaitCapOverride,
+		MinWaitSeconds: awaitTasksWorkerBatchMinWaitOverride,
+		MaxWaitBounds:  awaitTasksWorkerBatchMaxWaitOverride,
+	})
+}
+
+// Per-invocation call-result identity reporting for internal/app's terminal
+// reconciliation (R8-3, round-8 audit): the type, methods and context
+// helpers moved to runtime/bground (callresult.go, the receiving child with
+// capacity); the root keeps this alias and these delegates so the external
+// exported identity (agent.CallResultRecorder / NewCallResultRecorder /
+// WithCallResultRecorder) and the package-agent helpers
+// (callResultRecorderFrom / withoutCallResultRecorder) are preserved.
+
+type CallResultRecorder = bground.CallResultRecorder
+
+// NewCallResultRecorder returns a recorder that has not yet captured an ID.
+func NewCallResultRecorder() *CallResultRecorder { return bground.NewCallResultRecorder() }
+
+// WithCallResultRecorder arms rec as the call-result recorder for the
+// DIRECT runInternal invocation ctx is handed to. internal/app is the only
+// intended caller.
+func WithCallResultRecorder(ctx context.Context, rec *CallResultRecorder) context.Context {
+	return bground.WithCallResultRecorder(ctx, rec)
+}
+
+// callResultRecorderFrom returns the recorder armed on ctx, or nil when the
+// caller did not arm one (every non-ExecuteRun caller: interrupt replay,
+// compaction, sub-agent delegation).
+func callResultRecorderFrom(ctx context.Context) *CallResultRecorder {
+	return bground.RecorderFrom(ctx)
+}
+
+// withoutCallResultRecorder detaches any recorder from ctx so a nested
+// runInternal reached through this turn's tools (a sub-agent's child
+// session shares ctx) observes nil and cannot overwrite the top-level
+// caller's own captured ID with a child session's unrelated message.
+func withoutCallResultRecorder(ctx context.Context) context.Context {
+	return bground.WithoutRecorder(ctx)
+}
+
+// ExternalInterruptSource is a delegate alias: the interface moved to
+// runtime/bground (coordinator_ports.go); internal/app's exported identity
+// agent.ExternalInterruptSource is preserved.
+type ExternalInterruptSource = bground.ExternalInterruptSource
+
+// PollExternalInterrupt is a delegate: the body moved to
+// bground.PollExternalInterrupt (coordinator_ports.go) behind the
+// InterruptPollPort; the coordinator keeps only port wiring.
+func (c *coordinator) PollExternalInterrupt(ctx context.Context, sessionID string, beforeDelivery func() error) (string, error) {
+	return bground.PollExternalInterrupt(ctx, interruptPollPort{c}, sessionID, beforeDelivery)
+}
+
+// interruptPollPort adapts the coordinator to bground.InterruptPollPort.
+type interruptPollPort struct{ c *coordinator }
+
+func (a interruptPollPort) IsExternalDriver(sessionID string) bool {
+	return a.c.driverHints.IsExternalDriver(sessionID)
+}
+
+func (a interruptPollPort) IsSessionBusy(sessionID string) bool { return a.c.IsSessionBusy(sessionID) }
+
+func (a interruptPollPort) HandleInterruptTickObserved(ctx context.Context, sessionID string, observeDelivery func(string), beforeDelivery func() error) (bool, error) {
+	return a.c.handleInterruptTickObserved(ctx, sessionID, observeDelivery, beforeDelivery)
+}
+
+func (a interruptPollPort) ClearSleepAll(sessionID string) { a.c.clearSleepAll(sessionID) }
+
+func (a interruptPollPort) BumpHint(sessionID string) { a.c.driverHints.BumpHint(sessionID) }
+
+func (a interruptPollPort) TickTimeout() time.Duration { return interruptTickOperationTimeout }
+
+// recreatePendingInjectRow is a delegate: the body moved to
+// bground.RecreatePendingInjectRow (coordinator_ports.go).
+func (c *coordinator) recreatePendingInjectRow(originalCtx context.Context, call SessionAgentCall) error {
+	return bground.RecreatePendingInjectRow(originalCtx, pendingInjectPort{c}, bground.PendingInjectRetry{
+		InjectID: call.InjectID, SessionID: call.SessionID, ExistingMessageID: call.ExistingMessageID,
+	})
+}
+
+// restorePendingInjectRow is a delegate: the body moved to
+// bground.RestorePendingInjectRow (coordinator_ports.go).
+func (c *coordinator) restorePendingInjectRow(originalCtx context.Context, pi *coresession.PendingInject) error {
+	return bground.RestorePendingInjectRow(originalCtx, pendingInjectPort{c}, pi)
+}
+
+// reconcileInterruptInjectEnqueue is a delegate: the body moved to
+// bground.ReconcileInterruptInjectEnqueue (coordinator_ports.go).
+func (c *coordinator) reconcileInterruptInjectEnqueue(originalCtx context.Context, pi coresession.PendingInject, idempotencyKey string) error {
+	return bground.ReconcileInterruptInjectEnqueue(originalCtx, pendingInjectPort{c}, pi, idempotencyKey)
+}
+
+// pendingInjectPort adapts the coordinator to bground.PendingInjectPort.
+type pendingInjectPort struct{ c *coordinator }
+
+func (a pendingInjectPort) GetMessage(ctx context.Context, id string) (message.Message, error) {
+	return a.c.messages.Get(ctx, id)
+}
+
+func (a pendingInjectPort) CreatePendingInject(ctx context.Context, inject coresession.PendingInject) error {
+	return a.c.sessions.CreatePendingInject(ctx, inject)
+}
+
+func (a pendingInjectPort) ReconcileInterruptInjectEnqueue(ctx context.Context, pi coresession.PendingInject, idempotencyKey string) error {
+	return a.c.sessions.ReconcileInterruptInjectEnqueue(ctx, pi, idempotencyKey)
 }
