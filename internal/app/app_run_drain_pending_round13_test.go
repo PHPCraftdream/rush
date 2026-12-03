@@ -213,3 +213,20 @@ func TestExecuteRunDrainWaitCancellationReturnsError_Round13_1(t *testing.T) {
 		t.Fatal("local owner did not finish")
 	}
 }
+
+// The child fires AfterDrainAttempt after every drain attempt; production
+// leaves the root seam nil, so the closure must guard it at call time.
+func TestRunGateParamsAfterDrainAttemptToleratesNilSeam(t *testing.T) {
+	oldSeam := drainPendingAfterAttemptSeam
+	t.Cleanup(func() { drainPendingAfterAttemptSeam = oldSeam })
+
+	drainPendingAfterAttemptSeam = nil
+	params := runGateParams(RunEnv{})
+	require.NotNil(t, params.AfterDrainAttempt)
+	require.NotPanics(t, func() { params.AfterDrainAttempt("seam-nil") })
+
+	var got string
+	drainPendingAfterAttemptSeam = func(sessionID string) { got = sessionID }
+	params.AfterDrainAttempt("seam-set")
+	require.Equal(t, "seam-set", got)
+}

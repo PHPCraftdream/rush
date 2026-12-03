@@ -1,8 +1,11 @@
 // `rush run` gating applied before the agent starts: the default
 // sub-agent tool ban and its smart+worker bypass, plus the
 // restricted-run allowlist spec derived from config permissions.
+// Moved verbatim from the internal/app root (app_run_gates.go, task #14
+// stage M1): every capability the bodies need arrives through GateParams
+// — the child reads no root globals.
 
-package app
+package apprun
 
 import (
 	"context"
@@ -23,18 +26,66 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
-	"github.com/PHPCraftdream/rush/internal/store/message"
 )
+
+// GateParams is the port threaded through every run-gate call from the
+// root: the embedded RunEnv plus the seams and retry capability the gate
+// bodies used to read as root globals. The root builds a fresh value at
+// each wrapper entry so test mutations of the root vars stay observable.
+type GateParams struct {
+	// Env is the run-cluster capability set (apprun.RunEnv).
+	Env RunEnv
+	// AfterDrainAttempt closes over the root seam var
+	// drainPendingAfterAttemptSeam (root-private, never exported); nil is
+	// the production shape.
+	AfterDrainAttempt func(string)
+	// SubAgentToolNames returns a fresh-slice copy of the sub-agent tool
+	// name list; never an exported mutable var.
+	SubAgentToolNames func() []string
+	// Retry capability for ReviewerPassBlocked: the child reads NO root
+	// globals — pause, sleep and retry bound all arrive through the port,
+	// built fresh at each root wrapper entry.
+	RetryPause               time.Duration                             // old root var cliDBRetryPause
+	SleepOrCtxDone           func(context.Context, time.Duration) bool // old root sleepOrCtxDone; nil ⇒ child default copy
+	ReviewerScopeOpenRetries int                                       // old root const reviewerPassScopeOpenRetries
+}
+
+// sleepOrCtxDone sleeps for d, or returns false early if ctx is done first.
+// The child's own default copy of the root body (timer + ctx.Done()
+// select), used only when GateParams.SleepOrCtxDone is nil — no root path
+// relies on it because the root wrapper always passes the closure.
+func sleepOrCtxDone(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// (p GateParams) sleep dispatches to the root-provided sleep when present,
+// falling back to the child's verbatim copy above.
+func (p GateParams) sleep(ctx context.Context, d time.Duration) bool {
+	if p.SleepOrCtxDone != nil {
+		return p.SleepOrCtxDone(ctx, d)
+	}
+	return sleepOrCtxDone(ctx, d)
+}
 
 // subAgentToolNames lists every tool name that the default `rush run`
 // sub-agent ban strips from the coder agent's AllowedTools. Split out so
 // callers that want to restore a subset (see the smart+worker bypass in
 // RunNonInteractive) can strip everything EXCEPT that subset instead of
-// duplicating the loop in disableSubAgentToolsInConfig.
+// duplicating the loop in DisableSubAgentToolsInConfig. The root carries a
+// root-local unexported copy (internal/app/app_run_setup.go) and hands a
+// fresh copy through GateParams.SubAgentToolNames; drift is guarded by
+// run_subagent_bypass_test.go, not by a shim.
 var subAgentToolNames = []string{"agent", "agentic_fetch"}
 
-// disableSubAgentToolsInConfig drops the given tool names from the coder
-// agent's AllowedTools list in the in-memory config. Used by
+// DisableSubAgentToolsInConfig drops the sub-agent tool names from the
+// coder agent's AllowedTools list in the in-memory config. Used by
 // RunNonInteractive when overrides.DisableSubAgents (`rush run --agents
 // single`, or the implicit default when --agents is unset) is set.
 // Mutation does not touch the on-disk config and only outlives this
@@ -43,13 +94,13 @@ var subAgentToolNames = []string{"agent", "agentic_fetch"}
 // practice.
 //
 // Fork patch (orchestrator UX): see CHANGELOG.fork.md (Section 4.J).
-func disableSubAgentToolsInConfig(env RunEnv) {
-	disableToolsInConfig(env, subAgentToolNames)
+func DisableSubAgentToolsInConfig(p GateParams) {
+	DisableToolsInConfig(p, p.SubAgentToolNames())
 }
 
-// disableToolsInConfig drops exactly the named tools from the coder
+// DisableToolsInConfig drops exactly the named tools from the coder
 // agent's AllowedTools list in the in-memory config. Extracted so the
-// smart+worker bypass (see shouldBypassSubAgentBan) can restore just the
+// smart+worker bypass (see ShouldBypassSubAgentBan) can restore just the
 // `agent` tool while keeping `agentic_fetch` stripped, without
 // duplicating the filter loop.
 //
@@ -63,8 +114,8 @@ func disableSubAgentToolsInConfig(env RunEnv) {
 // the mutation retroactively).
 //
 // Fork patch (orchestrator UX, plan phase 2): bypass restores `agent` only.
-func disableToolsInConfig(env RunEnv, toolNames []string) {
-	cfg := env.Config.Config()
+func DisableToolsInConfig(p GateParams, toolNames []string) {
+	cfg := p.Env.Config.Config()
 	if cfg == nil {
 		return
 	}
@@ -79,10 +130,10 @@ func disableToolsInConfig(env RunEnv, toolNames []string) {
 		}
 		filtered = append(filtered, t)
 	}
-	env.Config.UpdateAgentAllowedTools(config.AgentCoder, filtered)
+	p.Env.Config.UpdateAgentAllowedTools(config.AgentCoder, filtered)
 }
 
-// shouldBypassSubAgentBan decides whether the `rush run` default
+// ShouldBypassSubAgentBan decides whether the `rush run` default
 // sub-agent ban (DisableSubAgents) should be bypassed for the `agent`
 // tool specifically, restoring it to the coder's AllowedTools even
 // though the ban is otherwise in effect.
@@ -108,7 +159,7 @@ func disableToolsInConfig(env RunEnv, toolNames []string) {
 //     stands. This is the single most important case: worker NOT
 //     configured + role smart + flags unset must keep sub-agents
 //     disabled exactly as today.
-func shouldBypassSubAgentBan(role config.SelectedModelType, cfg *config.Config) bool {
+func ShouldBypassSubAgentBan(role config.SelectedModelType, cfg *config.Config) bool {
 	if role != config.SelectedModelTypeSmart {
 		return false
 	}
@@ -119,14 +170,14 @@ func shouldBypassSubAgentBan(role config.SelectedModelType, cfg *config.Config) 
 	return ok && workerModelCfg.Model != ""
 }
 
-// captureReviewBasis snapshots the run's git state before its first turn. It
+// CaptureReviewBasis snapshots the run's git state before its first turn. It
 // returns nil unless the run is a candidate for the reviewer pass at all, so
 // every run that will not be reviewed pays nothing and stays byte-identical.
-func captureReviewBasis(env RunEnv, ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
-	return review.CaptureReviewBasis(ctx, env.Config.WorkingDir(), shouldRunReviewerPass(role, env.Config.Config()), prompt, start)
+func CaptureReviewBasis(p GateParams, ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
+	return review.CaptureReviewBasis(ctx, p.Env.Config.WorkingDir(), ShouldRunReviewerPass(role, p.Env.Config.Config()), prompt, start)
 }
 
-// shouldRunReviewerPass decides whether a finished `rush run` invocation
+// ShouldRunReviewerPass decides whether a finished `rush run` invocation
 // should be followed by the automatic reviewer pass: one extra agent turn
 // on the same session, driven by the Reviewer model slot, whose own
 // response becomes the run's final output (the functional equivalent of
@@ -142,7 +193,7 @@ func captureReviewBasis(env RunEnv, ctx context.Context, role config.SelectedMod
 //     reviewer means the run must behave byte-identically to before the
 //     feature existed; unconfiguring the reviewer is the off switch (the
 //     same design as the worker bypass above — no flag of its own).
-func shouldRunReviewerPass(role config.SelectedModelType, cfg *config.Config) bool {
+func ShouldRunReviewerPass(role config.SelectedModelType, cfg *config.Config) bool {
 	if role != config.SelectedModelTypeSmart {
 		return false
 	}
@@ -153,28 +204,28 @@ func shouldRunReviewerPass(role config.SelectedModelType, cfg *config.Config) bo
 	return ok && reviewerModelCfg.Model != ""
 }
 
-// reviewerPassScopeOpenRetries bounds how many times reviewerPassBlocked
+// ReviewerScopeOpenRetries bounds how many times ReviewerPassBlocked
 // retries a failed CLIScope read before giving up and defaulting to
 // "blocked" (skip the reviewer pass) -- C16 fix: doc sec.3.5 requires a DB
 // read error to retry with a pause, never a silent skip on the very first
 // error.
-const reviewerPassScopeOpenRetries = 3
+const ReviewerScopeOpenRetries = 3
 
-// reviewerPassBlocked reports whether the automatic reviewer pass must not
+// ReviewerPassBlocked reports whether the automatic reviewer pass must not
 // open a new phase on sessionID: it has running work, or owes (Owed), is
 // retrying (Paced) or gave up on (Stuck) a reaction turn. Debt the policy
 // defers (DrainDeferred: nothing will ever act on it) does not block. Every
 // skip is one line on stderr -- the run's own writer (RunRequest.Stderr), never
 // the process's -- so a silently missing review is never a mystery.
-// A DB read error retries reviewerPassScopeOpenRetries times (paced by
-// cliDBRetryPause); persistent failure blocks -- running a possibly-conflicting
+// A DB read error retries p.ReviewerScopeOpenRetries times (paced by
+// p.RetryPause); persistent failure blocks -- running a possibly-conflicting
 // reviewer phase while the scope is unknown is the riskier guess.
 //
 // Only called when every cheap, in-memory gate (ExecuteRun's own error,
-// credentials, cancellation, shouldRunReviewerPass) already passed.
-func reviewerPassBlocked(env RunEnv, ctx context.Context, source agent.ReactionDebtSource, sessionID string, stderr io.Writer) bool {
+// credentials, cancellation, ShouldRunReviewerPass) already passed.
+func ReviewerPassBlocked(p GateParams, ctx context.Context, source agent.ReactionDebtSource, sessionID string, stderr io.Writer) bool {
 	var lastErr error
-	for attempt := 1; attempt <= reviewerPassScopeOpenRetries; attempt++ {
+	for attempt := 1; attempt <= p.ReviewerScopeOpenRetries; attempt++ {
 		state, err := source.CLIScope(ctx, sessionID)
 		if err == nil {
 			why := ""
@@ -199,7 +250,7 @@ func reviewerPassBlocked(env RunEnv, ctx context.Context, source agent.ReactionD
 			break
 		}
 		slog.Warn("reviewer pass: scope check failed; retrying", "session_id", sessionID, "attempt", attempt, "err", err)
-		if attempt == reviewerPassScopeOpenRetries || !sleepOrCtxDone(ctx, cliDBRetryPause) {
+		if attempt == p.ReviewerScopeOpenRetries || !p.sleep(ctx, p.RetryPause) {
 			break
 		}
 	}
@@ -207,11 +258,11 @@ func reviewerPassBlocked(env RunEnv, ctx context.Context, source agent.ReactionD
 	return true
 }
 
-// runAllowlistSpecFromConfig reads the config-derived restricted-run
+// RunAllowlistSpecFromConfig reads the config-derived restricted-run
 // allowlist spec (pre-compilation). Returns an inert spec (Restrict =
 // false) when permissions.run is absent or disabled, preserving the
 // legacy `rush run` auto-approve-everything behaviour.
-func runAllowlistSpecFromConfig(p *config.Permissions) permission.RunAllowlistSpec {
+func RunAllowlistSpecFromConfig(p *config.Permissions) permission.RunAllowlistSpec {
 	spec := permission.RunAllowlistSpec{}
 	if p == nil || p.Run == nil {
 		return spec
@@ -224,7 +275,7 @@ func runAllowlistSpecFromConfig(p *config.Permissions) permission.RunAllowlistSp
 	return spec
 }
 
-// fsToolsForScope returns the fs_* tool names the compiled scope grants,
+// FsToolsForScope returns the fs_* tool names the compiled scope grants,
 // for appending to the restricted-run AllowTools table so a
 // "scoped + restricted" run's fs_* calls clear the run gate. The
 // presence rules mirror the coordinator's applyCallFolderScope exactly
@@ -232,51 +283,14 @@ func runAllowlistSpecFromConfig(p *config.Permissions) permission.RunAllowlistSp
 // granted, because its per-item check picks the operation by path
 // existence), so the permission gate and the actual scoped toolset can
 // never disagree. A nil scope grants nothing.
-func fsToolsForScope(scope *permission.FolderScope) []string {
+func FsToolsForScope(scope *permission.FolderScope) []string {
 	if scope == nil {
 		return nil
 	}
 	return tools.FolderScopeToolNames(*scope)
 }
 
-// retryTransientRead paces a transient store-read failure of the CLI loop: nil
-// after a pause means retry; the error ends the run once the failures outlast
-// cliDBErrorRetryOverallLimit (or the run's context is done).
-func (l *cliLoop) retryTransientRead(start *time.Time, what string, err error) error {
-	if start.IsZero() {
-		*start = time.Now()
-	}
-	if time.Since(*start) > cliDBErrorRetryOverallLimit {
-		fmt.Fprintf(l.errOut(), "rush run: session %q's %s been unreadable for %s (%s); giving up\n",
-			l.sessionID, what, cliDBErrorRetryOverallLimit, err)
-		return err
-	}
-	if !sleepOrCtxDone(l.ctx, cliDBRetryPause) {
-		return l.ctx.Err()
-	}
-	return nil
-}
-
-// usageBySession reads the session's per-message usage for the JSON
-// envelope on its own cleanup budget: the finish phase's earlier reads share
-// finalCtx and can spend it on a busy store, which left the envelope
-// without usage.session.
-func (s *executeRunLoop) usageBySession() (message.UsageReport, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
-	defer cancel()
-	return s.env.Messages().UsageBySession(ctx, s.sess.ID)
-}
-
-// processHome is ProcessHome's free helper. It takes the *App itself
-// (not a RunEnv) because it must also answer for a nil App.
-func processHome(app *App) bool {
-	if app == nil {
-		return true
-	}
-	return app.home
-}
-
-// refuseForeign reports the WS-1 refusal for a session this process does not
+// RefuseForeign reports the WS-1 refusal for a session this process does not
 // own (#1142 step C, docs/plans/2026-10-01-shared-data-dir.md §1 table).
 //
 // resolveSession consults this after every successful Get -- before any write,
@@ -288,45 +302,45 @@ func processHome(app *App) bool {
 // runq.ErrForeignWorkspace wrapper live in agent.ForeignWorkspaceError:
 // runOwned's guard refuses with the same sentence for every non-CLI entry
 // point, and one builder keeps those two unable to drift.
-func refuseForeign(sess core.Session) error {
+func RefuseForeign(sess core.Session) error {
 	return agent.ForeignWorkspaceError(sess)
 }
 
-// owns reports whether this process may drive sess (WS-1, #1142 step C).
+// Owns reports whether this process may drive sess (WS-1, #1142 step C).
 // Legacy unbound (”) rows are drivable exactly when the App is a home
 // process -- the explicit home flag from config.WorkspaceHome(), never a
 // derivation from the workspace root (which is non-empty for every git
 // checkout and would otherwise refuse the whole pre-WS-1 history).
-func owns(sess core.Session, workspaceRoot string, home bool) bool {
+func Owns(sess core.Session, workspaceRoot string, home bool) bool {
 	return core.Owns(sess.WorkspaceRoot, workspaceRoot, home)
 }
 
-// resolveSession resolves which session to use for a non-interactive run
+// ResolveSession resolves which session to use for a non-interactive run
 // If continueSessionID is set, it looks up that session by ID
 // If useLast is set, it returns the most recently updated top-level session
 // Otherwise, it creates a new session
-func resolveSession(env RunEnv, ctx context.Context, continueSessionID string, useLast bool) (core.Session, error) {
+func ResolveSession(p GateParams, ctx context.Context, continueSessionID string, useLast bool) (core.Session, error) {
 	origin := sessionprompt.CallOriginFrom(ctx)
 	switch {
 	case continueSessionID != "":
-		if env.Sessions().IsAgentToolSession(continueSessionID) {
+		if p.Env.Sessions().IsAgentToolSession(continueSessionID) {
 			return core.Session{}, fmt.Errorf("cannot continue an agent tool session: %s", continueSessionID)
 		}
-		sess, err := env.Sessions().Get(ctx, continueSessionID)
+		sess, err := p.Env.Sessions().Get(ctx, continueSessionID)
 		if err == nil {
-			return appbatch.ValidateResolvedSession(sess, continueSessionID, env.WorkspaceRoot, env.ProcessHome())
+			return appbatch.ValidateResolvedSession(sess, continueSessionID, p.Env.WorkspaceRoot, p.Env.ProcessHome())
 		}
 		// Get-or-create semantics: --session <id> with an unknown id creates
 		// a brand-new top-level session with that exact id. Lets CI / scripts
 		// pick a deterministic key (e.g. an issue number) and re-run idempotently.
 		var created core.Session
 		var createErr error
-		if oc, ok := env.Sessions().(core.OriginCreator); ok {
+		if oc, ok := p.Env.Sessions().(core.OriginCreator); ok {
 			created, createErr = oc.CreateWithIDAndOrigin(ctx, continueSessionID, continueSessionID, origin)
 		} else {
 			// Test fakes implementing core.Service without the
 			// OriginCreator seam keep the legacy behaviour.
-			created, createErr = env.Sessions().CreateWithID(ctx, continueSessionID, continueSessionID)
+			created, createErr = p.Env.Sessions().CreateWithID(ctx, continueSessionID, continueSessionID)
 		}
 		if createErr == nil {
 			slog.Info("Created session on demand from --session id", "session_id", created.ID)
@@ -361,16 +375,16 @@ func resolveSession(env RunEnv, ctx context.Context, continueSessionID string, u
 		// error-classification branch or wrapping needed here.
 		//
 		// This intentionally only swallows the constraint violation for
-		// THIS table+column (sessions.id) via isSessionsIDConstraintError
+		// THIS table+column (sessions.id) via review.IsSessionsIDConstraintError
 		// below, not any database error: a genuinely broken DB (disk
 		// full, corruption, permission denied) must still surface as-is
 		// rather than being silently retried into a confusing "not
 		// found" on the follow-up Get.
-		if isSessionsIDConstraintError(createErr) {
-			if sess, getErr := env.Sessions().Get(ctx, continueSessionID); getErr == nil {
+		if review.IsSessionsIDConstraintError(createErr) {
+			if sess, getErr := p.Env.Sessions().Get(ctx, continueSessionID); getErr == nil {
 				// The winner of the create race may have bound the row to its
 				// own workspace: same ownership check as the first Get.
-				sess, err := appbatch.ValidateResolvedSession(sess, continueSessionID, env.WorkspaceRoot, env.ProcessHome())
+				sess, err := appbatch.ValidateResolvedSession(sess, continueSessionID, p.Env.WorkspaceRoot, p.Env.ProcessHome())
 				if err == nil {
 					slog.Info("Session creation raced another process; attached to the winner's row",
 						"session_id", continueSessionID)
@@ -386,43 +400,41 @@ func resolveSession(env RunEnv, ctx context.Context, continueSessionID string, u
 		return core.Session{}, fmt.Errorf("session %q not found and could not be created: %w", continueSessionID, createErr)
 
 	case useLast:
-		sess, err := env.Sessions().GetLast(ctx)
+		sess, err := p.Env.Sessions().GetLast(ctx)
 		if err != nil {
 			return core.Session{}, fmt.Errorf("no sessions found to continue")
 		}
 		return sess, nil
 
 	default:
-		if oc, ok := env.Sessions().(core.OriginCreator); ok {
+		if oc, ok := p.Env.Sessions().(core.OriginCreator); ok {
 			return oc.CreateWithOrigin(ctx, agent.DefaultSessionName, origin)
 		}
-		return env.Sessions().Create(ctx, agent.DefaultSessionName)
+		return p.Env.Sessions().Create(ctx, agent.DefaultSessionName)
 	}
 }
 
-// resolveRunSession resolves the session of one ExecuteRun. A `rush run` loop's
+// ResolveRunSession resolves the session of one ExecuteRun. A `rush run` loop's
 // Drain iteration (drainTurn) continues the session its first turn already
 // resolved and claimed: it is read back as is, without the "cannot continue a
 // child session" refusal, which guards only what an operator may start.
-func resolveRunSession(env RunEnv, ctx context.Context, drainTurn bool, continueSessionID string, useLast bool) (core.Session, error) {
+func ResolveRunSession(p GateParams, ctx context.Context, drainTurn bool, continueSessionID string, useLast bool) (core.Session, error) {
 	if drainTurn && continueSessionID != "" {
-		return env.Sessions().Get(ctx, continueSessionID)
+		return p.Env.Sessions().Get(ctx, continueSessionID)
 	}
-	return resolveSession(env, ctx, continueSessionID, useLast)
+	return ResolveSession(p, ctx, continueSessionID, useLast)
 }
 
 const drainPendingMaxAttempts = 3
 
-var drainPendingAfterAttemptSeam func(string)
-
-// drainPendingBeforeRun executes outstanding durable rows before the new turn.
-func drainPendingBeforeRun(env RunEnv, ctx context.Context, sessionID string) error {
-	if env.Pump() == nil || env.Sessions() == nil {
+// DrainPendingBeforeRun executes outstanding durable rows before the new turn.
+func DrainPendingBeforeRun(p GateParams, ctx context.Context, sessionID string) error {
+	if p.Env.Pump() == nil || p.Env.Sessions() == nil {
 		return nil
 	}
 
 	for attempt := 1; attempt <= drainPendingMaxAttempts; attempt++ {
-		outstanding, err := env.Sessions().HasOutstandingRunQueueEntriesForSession(ctx, sessionID)
+		outstanding, err := p.Env.Sessions().HasOutstandingRunQueueEntriesForSession(ctx, sessionID)
 		if err != nil {
 			return fmt.Errorf("run: failed to check pending durable work before the turn: %w", err)
 		}
@@ -434,12 +446,12 @@ func drainPendingBeforeRun(env RunEnv, ctx context.Context, sessionID string) er
 		}
 
 		slog.Info("run: executing pending durable work for this session before the new turn", "session_id", sessionID)
-		result, drainErr := env.Pump().DrainSessionNow(ctx, sessionID)
-		if drainPendingAfterAttemptSeam != nil {
-			drainPendingAfterAttemptSeam(sessionID)
+		result, drainErr := p.Env.Pump().DrainSessionNow(ctx, sessionID)
+		if p.AfterDrainAttempt != nil {
+			p.AfterDrainAttempt(sessionID)
 		}
 
-		localBusy := env.Coord() != nil && env.Coord().IsSessionBusy(sessionID)
+		localBusy := p.Env.Coord() != nil && p.Env.Coord().IsSessionBusy(sessionID)
 		if drainErr != nil {
 			contention := errors.Is(drainErr, core.ErrCallQueuedNotExecuted) || errors.Is(drainErr, runq.ErrDrainIncomplete)
 			if !contention {
@@ -448,12 +460,12 @@ func drainPendingBeforeRun(env RunEnv, ctx context.Context, sessionID string) er
 		}
 
 		if localBusy {
-			if err := waitLocalOwnerReleased(env, ctx, sessionID); err != nil {
+			if err := WaitLocalOwnerReleased(p, ctx, sessionID); err != nil {
 				return fmt.Errorf("run: canceled while waiting for the current session owner: %w", err)
 			}
 		}
 
-		outstanding, err = env.Sessions().HasOutstandingRunQueueEntriesForSession(ctx, sessionID)
+		outstanding, err = p.Env.Sessions().HasOutstandingRunQueueEntriesForSession(ctx, sessionID)
 		if err != nil {
 			return fmt.Errorf("run: failed to recheck pending durable work after drain: %w", err)
 		}
@@ -480,15 +492,15 @@ func drainPendingBeforeRun(env RunEnv, ctx context.Context, sessionID string) er
 	return fmt.Errorf("run: pending durable work remains after %d drain attempts", drainPendingMaxAttempts)
 }
 
-// waitLocalOwnerReleased waits until this process no longer owns the session.
-func waitLocalOwnerReleased(env RunEnv, ctx context.Context, sessionID string) error {
-	if env.Coord() == nil || !env.Coord().IsSessionBusy(sessionID) {
+// WaitLocalOwnerReleased waits until this process no longer owns the session.
+func WaitLocalOwnerReleased(p GateParams, ctx context.Context, sessionID string) error {
+	if p.Env.Coord() == nil || !p.Env.Coord().IsSessionBusy(sessionID) {
 		return nil
 	}
 	slog.Info("run: waiting for this process's current turn on the session to finish", "session_id", sessionID)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	for env.Coord().IsSessionBusy(sessionID) {
+	for p.Env.Coord().IsSessionBusy(sessionID) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

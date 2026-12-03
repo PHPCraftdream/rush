@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/interrupt"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
@@ -679,3 +680,115 @@ func recoverBatchScopeDeadCandidates(ctx context.Context, c agentcall.Coordinato
 	}
 	c.RecoverBatchScopeDeadCandidates(ctx, owner)
 }
+
+// ---------------------------------------------------------------------------
+// Interrupt-inject polling constants and the cancellation/shutdown half of
+// the interrupt extraction (task #114). The behavior lives in
+// internal/agent/runtime/interrupt behind the Tree and Shutdown ports; these
+// thin delegates and adapters only forward over the coordinator's own fields.
+// Pure code move from coordinator_interrupt.go — bodies unchanged except for
+// the recorded port substitutions (see docs/plans ledger).
+
+// interruptInjectTick is how often the interrupt-inject ticker polls
+// pending_injects for interrupt=true rows during an active turn. 3s is a
+// deliberate middle ground: fast enough that `rush sessions inject
+// --interrupt` feels near-immediate to an operator (worst case one tick of
+// latency), slow enough that the extra SELECT is negligible even across a
+// long multi-step turn. The ticker only lives for the duration of a turn (see
+// startInterruptTicker), so there is no idle-process polling. It is a var so
+// tests can shrink it to drive the real loop at test timescale, restoring it
+// with t.Cleanup (precedent: recheckPassIntervalNS in coordinator_recheck.go).
+// It stays in package agent so the existing tests keep driving the real
+// interval; the interrupt package reads it through Tick.InjectTick at
+// ticker start (the same once-per-ticker-start read as before).
+var interruptInjectTick = 3 * time.Second
+
+// interruptTickOperationTimeout is the per-tick deadline for the
+// handleInterruptTick operation. If a tick's DB operations or downstream
+// calls block longer than this, the tick is abandoned with a timeout error
+// and the goroutine returns to the select loop to observe ctx.Done().
+// P1-3 fix: prevents a single blocking tick from permanently hanging
+// coordinator shutdown when the parent ctx is cancelled.
+// 10s is chosen as ~3x the tick interval — long enough that normal operation
+// never times out (a healthy tick completes in <<1s), but short enough that
+// a genuinely stuck tick doesn't block shutdown for an unreasonable duration.
+// It stays in package agent (referenced by name in test docs/assertions);
+// the interrupt package reads it through TickOps.TickTimeout.
+const interruptTickOperationTimeout = 10 * time.Second
+
+var (
+	_ interrupt.Tree     = (*coordinator)(nil)
+	_ interrupt.Shutdown = (*coordinator)(nil)
+	_ interrupt.Durable  = (*coordinator)(nil)
+	_ interrupt.TickOps  = (*coordinator)(nil)
+	_ interrupt.SendOps  = (*coordinator)(nil)
+)
+
+func (c *coordinator) Cancel(sessionID string) { interrupt.Cancel(c, sessionID) }
+
+func (c *coordinator) CancelTurn(sessionID string) { interrupt.CancelTurn(c, sessionID) }
+
+func (c *coordinator) CancelAll() (stillBusy bool) { return interrupt.CancelAll(c) }
+
+func (c *coordinator) ClearQueue(sessionID string) { interrupt.ClearQueue(c, sessionID) }
+
+// stopTree routes the retained root-internal caller (batch_glue.go's rerun
+// child-tree stop) to the interrupt package.
+func (c *coordinator) stopTree(sessionID string) { interrupt.Cancel(c, sessionID) }
+
+// AgentFor adapts agentFor onto interrupt.Tree.
+func (c *coordinator) AgentFor(sessionID string) SessionAgent { return c.agentFor(sessionID) }
+
+// CurrentAgent adapts the coordinator's own current agent onto interrupt.Tree.
+func (c *coordinator) CurrentAgent() SessionAgent { return c.currentAgent }
+
+// ReactionStore adapts batchCutoverReactionStore onto interrupt.Tree.
+func (c *coordinator) ReactionStore() *session.BatchStore { return batchCutoverReactionStore(c) }
+
+// StopBatchOwners adapts stopBatchOwners onto interrupt.Tree.
+func (c *coordinator) StopBatchOwners(ids []string) { c.stopBatchOwners(ids) }
+
+// AddToRecheckSet adapts addToRecheckSet onto interrupt.Tree.
+func (c *coordinator) AddToRecheckSet(sessionID string) { c.addToRecheckSet(sessionID) }
+
+// CloseTimeouts adapts c.timeouts.Close onto interrupt.Shutdown.
+func (c *coordinator) CloseTimeouts() { c.timeouts.Close() }
+
+// CloseResponsesWS adapts c.responsesWS.Close onto interrupt.Shutdown.
+func (c *coordinator) CloseResponsesWS() {
+	if c.responsesWS != nil {
+		_ = c.responsesWS.Close()
+	}
+}
+
+// BeginCallbackShutdown adapts the callbackMu/callbackClosing/callbackCancel
+// fence onto interrupt.Shutdown.
+func (c *coordinator) BeginCallbackShutdown() context.CancelFunc {
+	c.callbackMu.Lock()
+	c.callbackClosing = true
+	c.callbackContextLocked()
+	cancelCallbacks := c.callbackCancel
+	c.callbackMu.Unlock()
+	return cancelCallbacks
+}
+
+// CancelCurrentAgentAll adapts c.currentAgent.CancelAll onto interrupt.Shutdown.
+func (c *coordinator) CancelCurrentAgentAll() bool { return c.currentAgent.CancelAll() }
+
+// DriverAgents adapts c.subAgentDrivers.AllDriverAgents onto interrupt.Shutdown.
+func (c *coordinator) DriverAgents() []SessionAgent { return c.subAgentDrivers.AllDriverAgents() }
+
+// RecheckDone adapts c.recheckDone onto interrupt.Shutdown.
+func (c *coordinator) RecheckDone() <-chan struct{} { return c.recheckDone }
+
+// ReleaseWG adapts &c.releaseWG onto interrupt.Shutdown.
+func (c *coordinator) ReleaseWG() *sync.WaitGroup { return &c.releaseWG }
+
+// NotifyWG adapts &c.notifyWG onto interrupt.Shutdown.
+func (c *coordinator) NotifyWG() *sync.WaitGroup { return &c.notifyWG }
+
+// CallbackAfterWaitHook adapts c.callbackAfterWaitHook onto interrupt.Shutdown.
+func (c *coordinator) CallbackAfterWaitHook() func() { return c.callbackAfterWaitHook }
+
+// CallbackJoinTimeout adapts c.callbackJoinTimeout onto interrupt.Shutdown.
+func (c *coordinator) CallbackJoinTimeout() func() <-chan time.Time { return c.callbackJoinTimeout }
