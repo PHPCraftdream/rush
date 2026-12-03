@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
@@ -22,8 +24,12 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
+	core "github.com/PHPCraftdream/rush/internal/session/service"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 )
 
@@ -562,4 +568,237 @@ func loadChildRoleContract(ctx context.Context, sessions coresession.Service, ch
 
 func (h coordinatorSubAgentHost) knownChildSessionsHint(ctx context.Context, owner string) string {
 	return bground.KnownChildSessionsHint(ctx, h.Sessions(), owner)
+}
+
+// Root-private test overrides for the values awaitTasksForBatchWorker injects
+// into bground.BatchWorkerAwaitDeps (which forwards them into
+// batchflow.BatchAwaitParams: poll interval, wait cap, min bound, max
+// bound). Production leaves them all zero: zero PollInterval/WaitCap falls
+// back to the lower batchAwaitPollInterval/batchAwaitWorkerCap defaults, and
+// zero MinWaitSeconds/MaxWaitBounds keeps the lower 60..21600 validation
+// defaults. Tests set them to shrink timing without exporting any test-only
+// production symbol in the receiving children (bground/batchflow).
+
+// Тестовый барьер после первого чтения held-вопросов, не до него.
+var awaitTasksWorkerQuestionReadHook atomic.Pointer[func(string, string)]
+
+// AwaitTasks implements tools.AwaitControl. Refuses with a model-safe error
+// when nothing is running (open wake schedules do NOT count as work);
+// otherwise reports the live rows and, for "all", arms the arbiter's
+// sleepAll flag so the launch decision defers turns until the work finishes.
+func (c *coordinator) AwaitTasks(ctx context.Context, sessionID, mode string, maxWaitSeconds int) (tools.AwaitTasksResult, error) {
+	if bind := coordinatorBatchBindingFor(c); bind == nil || bind.live == nil {
+		return tools.AwaitTasksResult{}, errors.New("batch live reader unavailable")
+	}
+	if maxWaitSeconds != 0 && (maxWaitSeconds < awaitTasksMinWaitSeconds || maxWaitSeconds > awaitTasksMaxWaitSeconds) {
+		return tools.AwaitTasksResult{}, fmt.Errorf(
+			"max_wait_seconds must be between %d and %d, or omitted",
+			awaitTasksMinWaitSeconds, awaitTasksMaxWaitSeconds)
+	}
+	// A delegated child gets BLOCKING semantics: its turn runs synchronously
+	// inside the orchestrator's agent tool call, so a StopTurn-shaped result
+	// would falsely report the delegation as finished. Workers block inside
+	// the tool call instead; the arbiter is not involved.
+	if c.sessions != nil {
+		isWorker, err := c.isDurableDelegationChild(ctx, sessionID)
+		if err != nil {
+			return tools.AwaitTasksResult{}, err
+		}
+		if isWorker {
+			return c.awaitTasksForBatchWorker(ctx, sessionID, mode, maxWaitSeconds)
+		}
+	}
+	bind := coordinatorBatchBindingFor(c)
+	waiting, err := bground.BatchAwaitWaitingRefs(ctx, bind.live, sessionID)
+	if err != nil {
+		return tools.AwaitTasksResult{}, err
+	}
+
+	// A held child question refuses BOTH modes before any sleep/timer is
+	// armed: the parent must answer (inject_agent) rather than sleep past
+	// its own child. The tool layer (internal/agent/tools/await_tasks.go)
+	// turns any error into NewTextErrorResponse WITHOUT the StopTurn flag,
+	// so the refusal stays a model-visible turn-continuing message.
+	if refusal := c.heldQuestionAwaitRefusal(ctx, sessionID); refusal != nil {
+		return tools.AwaitTasksResult{}, refusal
+	}
+
+	if len(waiting) == 0 {
+		return tools.AwaitTasksResult{}, errors.New("nothing is running; continue or finish")
+	}
+	res := tools.AwaitTasksResult{Mode: mode, WaitingFor: waiting}
+	var create func() (string, error)
+	if maxWaitSeconds > 0 {
+		create = func() (string, error) {
+			view, err := c.ScheduleWakeOnceDelay(ctx, sessionID, int64(maxWaitSeconds),
+				fmt.Sprintf(sessionwake.AwaitTasksMaxWaitPrefix+" %d task(s) may still be running: %s",
+					len(waiting), batchlife.AwaitTaskSummary(waiting)))
+			return view.ScheduleID, err
+		}
+	}
+	id, err := c.armAwait(ctx, sessionID, mode == "all", create)
+	if err != nil {
+		return tools.AwaitTasksResult{}, err
+	}
+	res.MaxWaitScheduleID = id
+	return res, nil
+}
+
+// batchAwaitNotifyModes is a delegate: the body moved to
+// bground.BatchAwaitNotifyModes (runtime/bground/await_worker.go), which
+// drives batchflow's await capacity and child-owned ports. The root name
+// stays so package-agent white-box tests keep guarding it.
+func batchAwaitNotifyModes(levels session.BatchCapturedLevels) map[session.BatchLiveRef]string {
+	return bground.BatchAwaitNotifyModes(levels)
+}
+
+func (c *coordinator) awaitTasksForBatchWorker(ctx context.Context, sessionID, mode string, maxWaitSeconds int) (tools.AwaitTasksResult, error) {
+	// Delegate: the body moved to bground.BatchWorkerAwait
+	// (runtime/bground/await_worker.go), which drives the await capacity
+	// (batchAwaitWorkerCap) and the child-owned ports (BatchAwaitParams) in
+	// runtime/batch/batchflow. The coordinator keeps
+	// only its own port wiring: binding live reader, driver hints,
+	// held-question source, test hooks and override vars.
+	bind := coordinatorBatchBindingFor(c)
+	if bind == nil || bind.live == nil {
+		return tools.AwaitTasksResult{}, errors.New("batch live reader unavailable")
+	}
+	questionHook := false
+	return bground.BatchWorkerAwait(ctx, sessionID, mode, maxWaitSeconds, bground.BatchWorkerAwaitDeps{
+		Live:  bind.live,
+		Hints: func() (<-chan struct{}, func()) { return c.driverHints.Subscribe(sessionID) },
+		// Reaction-independent held-question gate: an unanswered child
+		// question (even one marked reacted by the owner's reaction flow)
+		// breaks the wait instead of blocking in-tool for up to the 40m cap.
+		// unknown facts (capability absent) never gate: nil, nil — and the
+		// question-read hook must NOT fire in that case, exactly like the
+		// original inline body: the hook fires once, after
+		// ActionableHeldQuestions actually returned (even with an error).
+		HeldQuestions: func(ctx context.Context) ([]batchlife.BatchHeldQuestionRoute, error) {
+			src, ok := coordinatorBatchCutoverFacts(c).(batchlife.BatchHeldQuestionSource)
+			if !ok {
+				return nil, nil
+			}
+			routes, err := src.ActionableHeldQuestions(ctx, sessionID)
+			if !questionHook {
+				questionHook = true
+				if hook := awaitTasksWorkerQuestionReadHook.Load(); hook != nil {
+					(*hook)(sessionID, mode)
+				}
+			}
+			return routes, err
+		},
+		CaptureHook: func(id, m string) {
+			if hook := awaitTasksWorkerSnapshotHook.Load(); hook != nil {
+				(*hook)(id, m)
+			}
+		},
+		// Zero overrides fall back to the lower defaults; see the override
+		// var block above.
+		PollInterval:   awaitTasksWorkerBatchPollIntervalOverride,
+		WaitCap:        awaitTasksWorkerBatchWaitCapOverride,
+		MinWaitSeconds: awaitTasksWorkerBatchMinWaitOverride,
+		MaxWaitBounds:  awaitTasksWorkerBatchMaxWaitOverride,
+	})
+}
+
+// Per-invocation call-result identity reporting for internal/app's terminal
+// reconciliation (R8-3, round-8 audit): the type, methods and context
+// helpers moved to runtime/bground (callresult.go, the receiving child with
+// capacity); the root keeps this alias and these delegates so the external
+// exported identity (agent.CallResultRecorder / NewCallResultRecorder /
+// WithCallResultRecorder) and the package-agent helpers
+// (callResultRecorderFrom / withoutCallResultRecorder) are preserved.
+
+type CallResultRecorder = bground.CallResultRecorder
+
+// NewCallResultRecorder returns a recorder that has not yet captured an ID.
+func NewCallResultRecorder() *CallResultRecorder { return bground.NewCallResultRecorder() }
+
+// WithCallResultRecorder arms rec as the call-result recorder for the
+// DIRECT runInternal invocation ctx is handed to. internal/app is the only
+// intended caller.
+func WithCallResultRecorder(ctx context.Context, rec *CallResultRecorder) context.Context {
+	return bground.WithCallResultRecorder(ctx, rec)
+}
+
+// callResultRecorderFrom returns the recorder armed on ctx, or nil when the
+// caller did not arm one (every non-ExecuteRun caller: interrupt replay,
+// compaction, sub-agent delegation).
+func callResultRecorderFrom(ctx context.Context) *CallResultRecorder {
+	return bground.RecorderFrom(ctx)
+}
+
+// withoutCallResultRecorder detaches any recorder from ctx so a nested
+// runInternal reached through this turn's tools (a sub-agent's child
+// session shares ctx) observes nil and cannot overwrite the top-level
+// caller's own captured ID with a child session's unrelated message.
+func withoutCallResultRecorder(ctx context.Context) context.Context {
+	return bground.WithoutRecorder(ctx)
+}
+
+// ExternalInterruptSource is a delegate alias: the interface moved to
+// runtime/bground (coordinator_ports.go); internal/app's exported identity
+// agent.ExternalInterruptSource is preserved.
+type ExternalInterruptSource = bground.ExternalInterruptSource
+
+// PollExternalInterrupt is a delegate: the body moved to
+// bground.PollExternalInterrupt (coordinator_ports.go) behind the
+// InterruptPollPort; the coordinator keeps only port wiring.
+func (c *coordinator) PollExternalInterrupt(ctx context.Context, sessionID string, beforeDelivery func() error) (string, error) {
+	return bground.PollExternalInterrupt(ctx, interruptPollPort{c}, sessionID, beforeDelivery)
+}
+
+// interruptPollPort adapts the coordinator to bground.InterruptPollPort.
+type interruptPollPort struct{ c *coordinator }
+
+func (a interruptPollPort) IsExternalDriver(sessionID string) bool {
+	return a.c.driverHints.IsExternalDriver(sessionID)
+}
+
+func (a interruptPollPort) IsSessionBusy(sessionID string) bool { return a.c.IsSessionBusy(sessionID) }
+
+func (a interruptPollPort) HandleInterruptTickObserved(ctx context.Context, sessionID string, observeDelivery func(string), beforeDelivery func() error) (bool, error) {
+	return a.c.handleInterruptTickObserved(ctx, sessionID, observeDelivery, beforeDelivery)
+}
+
+func (a interruptPollPort) ClearSleepAll(sessionID string) { a.c.clearSleepAll(sessionID) }
+
+func (a interruptPollPort) BumpHint(sessionID string) { a.c.driverHints.BumpHint(sessionID) }
+
+func (a interruptPollPort) TickTimeout() time.Duration { return interruptTickOperationTimeout }
+
+// recreatePendingInjectRow is a delegate: the body moved to
+// bground.RecreatePendingInjectRow (coordinator_ports.go).
+func (c *coordinator) recreatePendingInjectRow(originalCtx context.Context, call SessionAgentCall) error {
+	return bground.RecreatePendingInjectRow(originalCtx, pendingInjectPort{c}, bground.PendingInjectRetry{
+		InjectID: call.InjectID, SessionID: call.SessionID, ExistingMessageID: call.ExistingMessageID,
+	})
+}
+
+// restorePendingInjectRow is a delegate: the body moved to
+// bground.RestorePendingInjectRow (coordinator_ports.go).
+func (c *coordinator) restorePendingInjectRow(originalCtx context.Context, pi *core.PendingInject) error {
+	return bground.RestorePendingInjectRow(originalCtx, pendingInjectPort{c}, pi)
+}
+
+// reconcileInterruptInjectEnqueue is a delegate: the body moved to
+// bground.ReconcileInterruptInjectEnqueue (coordinator_ports.go).
+func (c *coordinator) reconcileInterruptInjectEnqueue(originalCtx context.Context, pi core.PendingInject, idempotencyKey string) error {
+	return bground.ReconcileInterruptInjectEnqueue(originalCtx, pendingInjectPort{c}, pi, idempotencyKey)
+}
+
+// pendingInjectPort adapts the coordinator to bground.PendingInjectPort.
+type pendingInjectPort struct{ c *coordinator }
+
+func (a pendingInjectPort) GetMessage(ctx context.Context, id string) (message.Message, error) {
+	return a.c.messages.Get(ctx, id)
+}
+
+func (a pendingInjectPort) CreatePendingInject(ctx context.Context, inject core.PendingInject) error {
+	return a.c.sessions.CreatePendingInject(ctx, inject)
+}
+
+func (a pendingInjectPort) ReconcileInterruptInjectEnqueue(ctx context.Context, pi core.PendingInject, idempotencyKey string) error {
+	return a.c.sessions.ReconcileInterruptInjectEnqueue(ctx, pi, idempotencyKey)
 }

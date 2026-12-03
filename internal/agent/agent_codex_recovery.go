@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/supervision"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/wakectl"
@@ -495,3 +496,86 @@ func (c *coordinator) SetWakeScheduleStore(store *sessionwake.WakeScheduleStore)
 func (c *coordinator) StopWakeScheduler() { c.wakeWorker().Stop() }
 
 func (c *coordinator) WakeSchedulerNotify() { c.wakeWorker().Notify() }
+
+// ---- Coordinator rate-limit wait budget (from coordinator_retry_classify.go,
+// lane agentretry). The wait schedule (base/max) moved to
+// runtime/policy/retrycls; only budget consumption stays at the root.
+// Rate-limit (429 non-quota) wait budget for the coordinator retry loop.
+
+var errRateLimitBudgetExhausted = errors.New("coordinator: rate limit retry budget exhausted")
+
+// Budget consumption for waitRateLimit stays at the root; the wait schedule
+// (base/max) moved to retrycls (guarded SetRateLimitScheduleForTest).
+var (
+	rateLimitBudget   = 30 * time.Minute
+	rateLimitWaitTick = 500 * time.Millisecond
+)
+
+// waitRateLimit sleeps out wait in tick-sized steps, returning early on ctx
+// cancellation. While live tree work exists the budget does not consume;
+// once it stops, remaining budget below rateLimitBudget is all that's left,
+// and exhausting it fails with errRateLimitBudgetExhausted.
+func (c *coordinator) waitRateLimit(ctx context.Context, sessionID string, wait time.Duration, spent *time.Duration) error {
+	remaining := wait
+	for remaining > 0 {
+		live := c.hasLiveTreeWork(sessionID)
+		if !live && *spent >= rateLimitBudget {
+			return errRateLimitBudgetExhausted
+		}
+		step := rateLimitWaitTick
+		if step > remaining {
+			step = remaining
+		}
+		if !live && rateLimitBudget-*spent < step {
+			step = rateLimitBudget - *spent
+		}
+		timer := time.NewTimer(step)
+		if observe, ok := retrycls.RateLimitWaitObservationFrom(ctx); ok {
+			observe()
+		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if !live {
+			*spent += step
+		}
+		remaining -= step
+	}
+	return nil
+}
+
+// RateLimitNotifier is the optional coordinator extension the app installs
+// to surface each provider rate-limit wait to the operator.
+type RateLimitNotifier interface {
+	SetRateLimitNotify(f func(sessionID string, until time.Time, attempt int))
+}
+
+// SetRateLimitNotify installs the per-wait callback.
+func (c *coordinator) SetRateLimitNotify(f func(sessionID string, until time.Time, attempt int)) {
+	if f == nil {
+		return
+	}
+	c.rateLimitNotify.Store(&f)
+}
+
+// notifyRateLimitWait invokes the installed callback, if any.
+func (c *coordinator) notifyRateLimitWait(sessionID string, until time.Time, attempt int) {
+	if f := c.rateLimitNotify.Load(); f != nil {
+		(*f)(sessionID, until, attempt)
+	}
+}
+
+// notifyRateLimitWaitContext reports one provider rate-limit wait to the
+// run's own sink when it has one, falling back to the legacy app-installed
+// callback otherwise. Same line format the removed app-wide callback wrote.
+func (c *coordinator) notifyRateLimitWaitContext(ctx context.Context, sessionID string, until time.Time, attempt int) {
+	if w := RateLimitNotifySinkFrom(ctx); w != nil {
+		fmt.Fprintf(w, "rush run: session %q waiting for provider rate limit until %s (attempt %d)\n",
+			sessionID, until.Format("15:04"), attempt)
+		return
+	}
+	c.notifyRateLimitWait(sessionID, until, attempt)
+}
