@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
@@ -679,6 +681,89 @@ func recoverBatchScopeDeadCandidates(ctx context.Context, c agentcall.Coordinato
 		return
 	}
 	c.RecoverBatchScopeDeadCandidates(ctx, owner)
+}
+
+// newFinalizationPhysicalHoldsFacts is the single assembly point W1 wires:
+// it builds the composite physical-holds facts reader over the in-process
+// providers of one installed batch runtime and folds in the host facts
+// reader via the Sum combinator. The sources are exactly three: batch
+// roots (ledger-attributed through the root lease store), tracked process
+// trees (process-level conservative over-count), and host facts (the
+// session-package transaction reader). A nil install or a nil host facts
+// reader fails closed with an error instead of panicking or silently
+// reading zero.
+func newFinalizationPhysicalHoldsFacts(install *BatchInstall, hostFacts session.FinalizationPhysicalHoldsFacts) (session.FinalizationPhysicalHoldsFacts, error) {
+	if install == nil {
+		return nil, fmt.Errorf("%w: batch install is nil",
+			ErrFinalizationHoldsRegistryUnreadable)
+	}
+	if hostFacts == nil {
+		return nil, fmt.Errorf("%w: finalization physical holds host facts are nil",
+			session.ErrFinalizationPhysicalHoldsUnreadable)
+	}
+	composite := session.NewFinalizationPhysicalHoldsFactsFromProviders(
+		NewFinalizationBatchRootHoldsProviderForInstall(install),
+		NewFinalizationTrackedProcessHoldsProvider(),
+	)
+	return session.NewFinalizationPhysicalHoldsFactsSum(composite, hostFacts), nil
+}
+
+// ErrFinalizationHoldsUnattributable and ErrFinalizationHoldsRegistryUnreadable
+// keep their agent-root identities; the canonical values are child-owned by
+// runtime/batch/batchcore/finalize behind private sentinels with exported
+// accessor functions (task 225 finalwiring lane; no exported mutable vars).
+var (
+	ErrFinalizationHoldsUnattributable     = finalize.FinalizationHoldsUnattributableError()
+	ErrFinalizationHoldsRegistryUnreadable = finalize.FinalizationHoldsRegistryUnreadableError()
+)
+
+// diskOwnerKeysOfKind snapshots the manager's owner keys of the given kinds
+// under one lock acquisition, releasing the lock before attribution runs.
+func diskOwnerKeysOfKind(m *diskCapabilityManager, kinds ...diskOwnerKind) []diskOwnerKey {
+	if m == nil {
+		return nil
+	}
+	selected := make(map[diskOwnerKind]struct{}, len(kinds))
+	for _, kind := range kinds {
+		selected[kind] = struct{}{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keys := make([]diskOwnerKey, 0, len(m.owners))
+	for key := range m.owners {
+		if _, ok := selected[key.kind]; ok {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// batchRootLeaseRoots snapshots the lease ledger's root ids under one lock
+// acquisition — delegated to the lease's Roots read (batchflow port via
+// batchRootLeaseStore.roots), one independent observation beside the caps
+// owners snapshot in the caller.
+func batchRootLeaseRoots(s *batchRootLeaseStore) map[jobbatch.ID]struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.Roots()
+}
+
+// NewFinalizationBatchRootHoldsProvider counts the batch-root physical holds
+// owned by one session from the live capability owner set and the lease
+// ledger. The attribution body is child-owned by
+// runtime/batch/batchcore/finalize.NewFinalizationBatchRootHoldsProviderFromSource
+// behind the finalize.BatchRootHoldSource port (task 225 finalwiring lane);
+// this agent-root function keeps the outside-package identity and adapts the
+// disk cluster (BatchRootLeaseStore, DiskProviderRegistry) to the port.
+func NewFinalizationBatchRootHoldsProvider(
+	leases *BatchRootLeaseStore,
+	caps *DiskProviderRegistry,
+) session.FinalizationHoldsProvider {
+	if caps == nil || leases == nil {
+		return finalize.NewFinalizationBatchRootHoldsProviderFromSource(nil)
+	}
+	return finalize.NewFinalizationBatchRootHoldsProviderFromSource(batchRootHoldSourceAdapter{leases: leases, caps: caps})
 }
 
 // ---------------------------------------------------------------------------

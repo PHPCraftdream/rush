@@ -25,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -365,7 +366,7 @@ func isFinalizationCandidate(m message.Message) bool {
 
 // ErrFinalizationHooksIncomplete marks the installation of a partially filled
 // hooks set, which is refused instead of silently running with missing steps.
-var ErrFinalizationHooksIncomplete = errors.New("finalization driver hooks incomplete")
+var ErrFinalizationHooksIncomplete = finalize.FinalizationHooksIncompleteError()
 
 // FinalizationDriverHooks is the single place W1 wires lanes L4 (BindScope,
 // RecoverScope), L5 (FinalizeTurn) and L6 (OnCancel) into the driver. The zero
@@ -628,7 +629,7 @@ func (a *sessionAgent) startExecution(ctx context.Context, call SessionAgentCall
 // finalization and reports no error: the call runs the legacy path. Every
 // other bind failure fails closed and refuses the run.
 func (w *finalizationWiring) bindRootFinalization(ctx context.Context, a *sessionAgent, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
-	if w == nil {
+	if w == nil || w.FinalizationComponent == nil {
 		return ctx, call, func() {}, nil
 	}
 	if !rootBindEligible(a, call) {
@@ -638,13 +639,13 @@ func (w *finalizationWiring) bindRootFinalization(ctx context.Context, a *sessio
 	if !ok {
 		return passThroughExecution(ctx, w, call)
 	}
-	if w.authorities == nil {
+	if w.Authorities() == nil {
 		return nil, call, nil, errors.New("finalization wiring: authority registry unavailable")
 	}
-	if w.store == nil {
+	if w.Store() == nil {
 		return nil, call, nil, errors.New("finalization wiring: store unavailable")
 	}
-	if _, err := w.store.RetireStaleActive(ctx, call.SessionID, call.LogicalCallID); err != nil {
+	if _, err := w.RetireStaleActive(ctx, call.SessionID, call.LogicalCallID); err != nil {
 		return nil, call, nil, err
 	}
 	authority, err := svc.BindAgentFinalization(ctx, coresession.AgentFinalizationIdentity{
@@ -664,7 +665,7 @@ func (w *finalizationWiring) bindRootFinalization(ctx context.Context, a *sessio
 		return nil, call, nil, err
 	}
 	call.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(boundCtx)
-	unregisterAuthority := w.authorities.Register(call.SessionID, authority)
+	unregisterAuthority := w.Authorities().Register(call.SessionID, authority)
 	execCtx, unregisterExecution, err := w.startExecution(boundCtx, call)
 	if err != nil {
 		unregisterAuthority()
@@ -680,7 +681,7 @@ func (w *finalizationWiring) bindRootFinalization(ctx context.Context, a *sessio
 				// so the terminal vocabulary and the ticket fencing agree.
 				retireCtx, retireCancel := context.WithTimeout(context.WithoutCancel(execCtx), 5*time.Second)
 				defer retireCancel()
-				if _, retireErr := w.store.RetireCancelledLogical(retireCtx, call.SessionID, call.LogicalCallID); retireErr != nil {
+				if _, retireErr := w.RetireCancelledLogical(retireCtx, call.SessionID, call.LogicalCallID); retireErr != nil {
 					slog.Warn("Failed to retire the cancelled finalization record",
 						"session_id", call.SessionID, "err", retireErr)
 				}
@@ -722,4 +723,150 @@ func newTurnCheckpointWriter(a *sessionAgent, sessionID string, genCtx context.C
 		RunWgDone:     a.runWg.Done,
 		UpdateMessage: a.messages.Update,
 	}
+}
+
+const (
+	// defaultFinalizationPollInterval covers changes that are invisible to the
+	// in-process change signal (work in other processes, quiet durable moves).
+	// Child-owned by finalize.DefaultFinalizationPollInterval (task 225).
+	defaultFinalizationPollInterval = finalize.DefaultFinalizationPollInterval
+	// defaultFinalizationMaxRecompositions bounds a runaway recompose loop.
+	// Child-owned by finalize.DefaultFinalizationMaxRecompositions (task 225).
+	defaultFinalizationMaxRecompositions = finalize.DefaultFinalizationMaxRecompositions
+)
+
+// The FinalizationWaitPhase/Status surface below keeps its agent-root
+// identities; the types are child-owned by runtime/batch/batchcore/finalize
+// (task 225 finalwiring lane).
+type FinalizationWaitPhase = finalize.FinalizationWaitPhase
+
+const (
+	FinalizationPhaseSealing   = finalize.FinalizationPhaseSealing
+	FinalizationPhaseWaiting   = finalize.FinalizationPhaseWaiting
+	FinalizationPhaseComposing = finalize.FinalizationPhaseComposing
+	FinalizationPhasePaused    = finalize.FinalizationPhasePaused
+	FinalizationPhaseAccepted  = finalize.FinalizationPhaseAccepted
+	FinalizationPhaseFailed    = finalize.FinalizationPhaseFailed
+)
+
+type FinalizationWaitStatus = finalize.FinalizationWaitStatus
+
+// FinalizationWaitDeps carries the collaborators of the FinalizeTurn hook.
+type FinalizationWaitDeps struct {
+	// Settler settles reaction debts once per wait entry (lane L3).
+	Settler session.AgentFinalizationDebtSettler
+	// Compose rebuilds the provisional answer; nil uses the built-in
+	// recomposition (see finalization_recompose.go).
+	Compose FinalizationComposeFunc
+	// PollInterval bounds every wait; <=0 means defaultFinalizationPollInterval.
+	PollInterval time.Duration
+	// MaxRecompositions bounds recompositions; <0 means the default, 0
+	// legally forbids recomposition.
+	MaxRecompositions int
+	// OnState is an optional observer of every phase transition.
+	OnState func(FinalizationWaitStatus)
+}
+
+// ErrFinalizationRecomposeLimit refuses to keep recomposing a candidate that
+// can never become fresh enough; the value is child-owned by
+// finalize.FinalizationRecomposeLimitError (task 225 finalwiring lane; the
+// child sentinel is private behind the accessor, no exported mutable vars).
+var ErrFinalizationRecomposeLimit = finalize.FinalizationRecomposeLimitError()
+
+// NewFinalizationFinalizeTurnHook builds the L5 FinalizeTurn hook: the
+// wait/compose/seal loop that runs at the end of a finalization-aware turn.
+// The loop body is child-owned by finalize.RunFinalizationWait behind the
+// finalize.FinalizationWaitTurn port (task 225 finalwiring lane); this
+// agent-root function keeps the outside-package identity and adapts the
+// turnStream plus the agent-root publish/compose closures to the port.
+func NewFinalizationFinalizeTurnHook(deps FinalizationWaitDeps) func(context.Context, *turnStream) error {
+	return func(ctx context.Context, ts *turnStream) error {
+		return finalize.RunFinalizationWait(ctx, finalizationWaitTurn{ts: ts, deps: deps}, finalize.FinalizationWaitLoopDeps{
+			PollInterval:      deps.PollInterval,
+			MaxRecompositions: deps.MaxRecompositions,
+			Settler:           deps.Settler,
+			OnState:           deps.OnState,
+		})
+	}
+}
+
+// finalizationWaitTurn adapts the agent-root turnStream (exec/agentrun
+// domain) and the agent-root closures finalizationPublishClosure and
+// composeFinalizationCandidate (agent_tool.go, other lane's file) to the
+// child-owned finalize.FinalizationWaitTurn port. It exists only inside this
+// file; the port has 6 members.
+type finalizationWaitTurn struct {
+	ts   *turnStream
+	deps FinalizationWaitDeps
+}
+
+func (t finalizationWaitTurn) Execution() *finalize.FinalizationExecution { return t.ts.finalization }
+
+func (t finalizationWaitTurn) Stamp() gate.Stamp { return t.ts.finalizationStamp }
+
+func (t finalizationWaitTurn) Candidate() gate.Candidate { return t.ts.finalizationCandidate.Candidate }
+
+func (t finalizationWaitTurn) SessionID() string { return t.ts.call.SessionID }
+
+func (t finalizationWaitTurn) Publish(scopeChanged *bool) func(context.Context, gate.Candidate) error {
+	return finalizationPublishClosure(t.ts, t.ts.finalization, scopeChanged)
+}
+
+func (t finalizationWaitTurn) Compose(ctx context.Context, execution *finalize.FinalizationExecution) error {
+	return composeFinalizationCandidate(ctx, t.ts, execution, t.deps)
+}
+
+// The three turnStream methods below moved verbatim out of the deleted
+// finalization_execution.go (DM6 extracted the pure finalize cluster to
+// runtime/batch/batchcore/finalize); they stay in the agent root because
+// turnStream/sessionAgent are exec/agentrun domain (DM7 destination:
+// finalization_methods.go).
+
+func (ts *turnStream) beginFinalizationStep(ctx context.Context) error {
+	ts.finalizationStamp = gate.Stamp{}
+	if ts.finalization == nil {
+		return nil
+	}
+	stamp, err := ts.finalization.Gate.BeginCandidate(ctx, ts.finalization.Read)
+	if err != nil {
+		return err
+	}
+	ts.finalizationStamp = stamp
+	return nil
+}
+
+// markFinalizationStep runs under the assistant lock, before adding a final footer.
+func (ts *turnStream) markFinalizationStep() error {
+	stamp := ts.finalizationStamp
+	if !stamp.BelongsTo(ts.finalization.Gate) || stamp.Serial() == 0 || ts.fenceCheckpoint == nil {
+		return gate.ErrFinalizationFactsUnavailable
+	}
+	if err := ts.currentAssistant.MarkFinalizationCandidate(message.FinalizationIdentity{
+		Key: ts.finalization.LogicalID, Generation: stamp.Epoch(),
+		Revision: stamp.DurableRevision(), Serial: stamp.Serial(),
+	}); err != nil {
+		return err
+	}
+	ts.currentAssistant.CheckpointGeneration = ts.fenceCheckpoint()
+	return nil
+}
+
+// persistFinalizationCandidate replaces the plain step write for a candidate
+// footer. A stale candidate is dropped (no candidate is recorded) and is not a
+// turn error: the owner composes again.
+func (ts *turnStream) persistFinalizationCandidate(snap message.Message) error {
+	ts.finalizationCandidate = finalize.PersistedFinalizationCandidate{}
+	finish := snap.FinishPart()
+	if finish == nil || ts.finalization.Scope.Store == nil {
+		return gate.ErrFinalizationFactsUnavailable
+	}
+	persisted, err := finalize.PersistFinalizationCandidate(ts.genCtx, ts.a.sessions, ts.a.messages, ts.finalization.Scope, finish.FinalizationIdentity(), snap)
+	if errors.Is(err, gate.ErrFinalizationScopeChanged) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ts.finalizationCandidate = persisted
+	return nil
 }
