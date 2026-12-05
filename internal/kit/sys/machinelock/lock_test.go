@@ -277,6 +277,7 @@ func TestStuckStopRefusesForceWithoutForceSafe(t *testing.T) {
 	_ = os.Remove(filepath.Join(lockDir(name), "holder.json"))
 }
 
+// This is a real-process-tree smoke test; idle-window reset is proved by idle_test.go.
 func TestProgressingTreeNotStuck(t *testing.T) {
 	isolateLockEnv(t)
 	name := "progressing-tree-" + uniqueSuffix(t)

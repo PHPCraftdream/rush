@@ -1,0 +1,23 @@
+kind	item	detail	revert-check / result
+api	internal/kit/sys/machinelock/idle.go	Private pure idleTracker stores last uint64, since time.Time, window duration; constructor seeds started and first progress sample; expired(now, progress) resets since on changed progress and returns now.Sub(since) >= window without reading clocks or sampling processes.	RunWithOptions seeds immediately after cmd.Start; poll supplies explicit time.Now and sampled progress.
+file	internal/kit/sys/machinelock/lock.go	RunWithOptions now uses idleTracker for idle expiry; explicit timeout clause remains `!timeoutAt.IsZero() && time.Now().After(timeoutAt)`.	Existing loop result/context/poll/stuck behavior retained.
+file	internal/kit/sys/machinelock/idle_test.go	Four controlled-time tests use plain testing and require.	No tests executed in phase 1.
+file	internal/kit/sys/machinelock/lock_test.go	Exactly one comment immediately above TestProgressingTreeNotStuck identifies real-process-tree smoke test and idle_test.go proof.	Test assertions unchanged.
+file	docs/plans/2026-12-05-mltracker-ledger.tsv	Requested implementation and verification ledger.	
+case (a)	TestIdleTrackerProgressAcrossWindow	Virtual samples every 4 seconds from 4s through 60s with a 10s window never expire.	Remove progress-change reset in expired; continued unchanged progress reaches expiry and fails this assertion.
+case (b)	TestIdleTrackerExactWindowBoundary	No progress is false at window-1ns and true exactly at 10s.	Change production `>=` boundary to `>`; exact-window true assertion fails.
+case (c)	TestIdleTrackerProgressResetsDeadline	Progress at 9s; false at old 10s deadline, true at reset 19s deadline.	Do not reset since on progress change; false-at-old-deadline assertion fails.
+case (d)	TestIdleTrackerProgressAfterExpiryResets	After true at 10s, progress change at 11s permits false on next poll.	Do not reset since after a changed sample; next-poll false assertion fails.
+command	format	gofumpt -w internal/kit/sys/machinelock/idle.go internal/kit/sys/machinelock/idle_test.go internal/kit/sys/machinelock/lock.go internal/kit/sys/machinelock/lock_test.go — initial run EXIT=0; final run EXIT=0
+command	imports	goimports -l internal/kit/sys/machinelock/idle.go internal/kit/sys/machinelock/idle_test.go internal/kit/sys/machinelock/lock.go internal/kit/sys/machinelock/lock_test.go — initial and final runs had no output, EXIT=0 each
+command	build linux	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB GOOS=linux go build ./internal/kit/sys/machinelock — EXIT=0
+command	build darwin	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB GOOS=darwin go build ./internal/kit/sys/machinelock — EXIT=0
+command	build windows	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB GOOS=windows go build ./internal/kit/sys/machinelock — EXIT=0
+command	vet linux	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB GOOS=linux go vet ./internal/kit/sys/machinelock — EXIT=0
+command	vet darwin	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB GOOS=darwin go vet ./internal/kit/sys/machinelock — EXIT=0
+command	vet windows	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB GOOS=windows go vet ./internal/kit/sys/machinelock — EXIT=0
+command	importer vet (native)	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB go vet ./internal/agent/safety/lockwrap — EXIT=0
+command	importer vet (native)	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB go vet ./internal/kit/sys/shell/shellbg — EXIT=0
+command	importer vet (native)	capm 2g bash .rush/tmp/golock.sh env GOMEMLIMIT=700MiB go vet ./internal/serve/cmd/cli — EXIT=0
+command	test policy	No go test command run, including targeted tests, as required by strict phase 1.	UNVERIFIED (intentionally not run)
+command	importer discovery	git grep -l 'internal/kit/sys/machinelock' -- '*.go' — found lockwrap/lock_wrap.go; shell/shellbg/background.go; cli/execute.go and cli/execute_tokens_subprocess_test.go.	Importer vet run once per direct-importer package above.
