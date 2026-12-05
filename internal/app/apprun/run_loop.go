@@ -1,13 +1,11 @@
 // The ExecuteRun event loop as a reusable single-turn phase, plus the
 // reviewer pass that re-enters that phase on the Reviewer model after a
-// clean --role smart run. The phase body (runTurnPhase and the
-// handleMessageEvent/drainMessageEvents/finish methods) is a verbatim
-// extraction from app_run.go's ExecuteRun — same order, same comments,
-// with the per-invocation state it read as closures moved onto
-// executeRunLoop — so a run that does not hit the reviewer-pass gate
-// behaves exactly as before the split.
+// clean --role smart run. Moved from the root app package at C7 (design
+// §5): the phase body is a verbatim extraction from ExecuteRun with the
+// per-invocation state carried on RunLoop. Root callers use the exported
+// construction/phase API of §3.8.
 
-package app
+package apprun
 
 import (
 	"context"
@@ -21,8 +19,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
-	"github.com/PHPCraftdream/rush/internal/app/apprun"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -30,9 +27,13 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+// loopCleanupTimeout is the child-local copy of the root cleanup budget
+// (2s) used by usageBySession and the finish-phase best-effort writes.
+const loopCleanupTimeout = 2 * time.Second
+
 // reviewerToolCalls counts the tool calls the REVIEW turn made itself: the
 // ToolCall parts of assistant rows that come after the LAST user row
-// carrying reviewerPassMarker (the review prompt). Whatever the
+// carrying review.ReviewerPassMarker (the review prompt). Whatever the
 // orchestrator's earlier turns called is deliberately excluded — a pass has
 // to be earned by this turn's own reads, and the transcript is the only
 // witness that can say it happened (§1.1, §5).
@@ -43,7 +44,7 @@ import (
 // caller handing over rows from any other source still gets the
 // chronologically LAST marker row, with the caller's own order breaking
 // ties (SliceStable) instead of a second, arbitrary reordering.
-func reviewerToolCalls(msgs []message.Message) int {
+func ReviewerToolCalls(msgs []message.Message) int {
 	ordered := make([]message.Message, len(msgs))
 	copy(ordered, msgs)
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].CreatedAt < ordered[j].CreatedAt })
@@ -53,7 +54,7 @@ func reviewerToolCalls(msgs []message.Message) int {
 		if ordered[i].Role != message.User {
 			continue
 		}
-		if strings.Contains(messageText(ordered[i]), reviewerPassMarker) {
+		if strings.Contains(messageText(ordered[i]), review.ReviewerPassMarker) {
 			markerAt = i
 		}
 	}
@@ -80,8 +81,8 @@ func reviewerToolCalls(msgs []message.Message) int {
 // envelope on its own cleanup budget: the finish phase's earlier reads share
 // finalCtx and can spend it on a busy store, which left the envelope
 // without usage.session.
-func (s *executeRunLoop) usageBySession() (message.UsageReport, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
+func (s *RunLoop) usageBySession() (message.UsageReport, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), loopCleanupTimeout)
 	defer cancel()
 	return s.env.Messages().UsageBySession(ctx, s.sess.ID)
 }
@@ -92,7 +93,7 @@ func (s *executeRunLoop) usageBySession() (message.UsageReport, error) {
 // exists so the select loop can run twice in one ExecuteRun call — once
 // for the primary turn, once for the review turn — with the review
 // turn's finish() result becoming ExecuteRun's own return value.
-type executeRunLoop struct {
+type RunLoop struct {
 	// Immutable for the whole invocation (both phases).
 	env            RunEnv
 	host           LoopHost
@@ -153,7 +154,7 @@ type executeRunLoop struct {
 	invocationToolCalls   map[string]int
 	invocationToolCallIDs map[string]struct{}
 
-	cachedTerminal       *terminalReconciliation
+	cachedTerminal       *TerminalReconciliation
 	cachedTerminalCtx    context.Context
 	cachedTerminalCancel context.CancelFunc
 
@@ -171,18 +172,18 @@ type executeRunLoop struct {
 // used to inline — and returns its finish() result. Extracted verbatim so
 // ExecuteRun can run it twice: once for the primary turn and, when the
 // reviewer pass fires, once more for the review turn.
-func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunResult, error) {
-	done := make(chan agentTurnResponse, 1)
+func (s *RunLoop) RunTurnPhase(prompt string, runFn turnRunFunc) (*review.RunResult, error) {
+	done := make(chan review.AgentTurnResponse, 1)
 	// R8-3: a fresh recorder per phase -- the primary turn and the review
 	// turn are separate runInternal invocations, each with its own result
 	// identity.
 	s.callResultRec = agent.NewCallResultRecorder()
 	s.eventOwner = s.callResultRec
 	startTurn := func() {
-		if executeRunBeforeTurnLaunchSeam != nil {
-			executeRunBeforeTurnLaunchSeam()
+		if ExecuteRunBeforeTurnLaunchSeam != nil {
+			ExecuteRunBeforeTurnLaunchSeam()
 		}
-		go runAgentTurnRecovered(agent.WithCallResultRecorder(s.ctx, s.callResultRec), s.sess.ID, prompt, runFn, done)
+		go review.RunAgentTurnRecovered(agent.WithCallResultRecorder(s.ctx, s.callResultRec), s.sess.ID, prompt, runFn, done)
 	}
 	// Snapshot the pre-turn messages and subscribe before launching the
 	// turn. The message broker is live-only; a fast provider can publish
@@ -210,7 +211,7 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 	s.seenToolCalls = make(map[string]bool)
 	s.toolCallCounts = make(map[string]int)
 	startTurn()
-	drainDone := make(chan drainCompletion, 1)
+	drainDone := make(chan DrainCompletion, 1)
 
 	for {
 		if s.progress && s.stderrTTY {
@@ -221,15 +222,15 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 
 		select {
 		case result := <-done:
-			if executeRunDoneCaseSeam != nil {
-				executeRunDoneCaseSeam()
+			if ExecuteRunDoneCaseSeam != nil {
+				ExecuteRunDoneCaseSeam()
 			}
 			s.callResultRec.Seal()
 			if err := s.drainMessageEvents(); err != nil {
 				return nil, err
 			}
 			if result.Queued {
-				return s.finish(&runQueuedError{SessionID: s.sess.ID})
+				return s.finish(&review.RunQueuedError{SessionID: s.sess.ID})
 			}
 			runErr := result.Err
 			isCanceled := runErr != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, agent.ErrRequestCancelled))
@@ -280,7 +281,7 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 				s.eventOwner = recorder
 				go func(originalErr error, recorder *agent.CallResultRecorder, originalOwner *agent.CallResultRecorder) {
 					drainCtx := runq.WithDrainAssistantIdentity(s.ctx, func(ids map[string]struct{}, terminalID string) {
-						confirmedTerminal := apprun.RecordDrainAssistantIDs(&assistantIDsMu, recorder, assistantIDs, s.baselineIDs, ids, terminalID)
+						confirmedTerminal := RecordDrainAssistantIDs(&assistantIDsMu, recorder, assistantIDs, s.baselineIDs, ids, terminalID)
 						assistantIDsMu.Lock()
 						terminalAssistantID = confirmedTerminal
 						assistantIDsMu.Unlock()
@@ -288,10 +289,10 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 					drainCtx = runq.WithDrainAssistantIdentityLive(drainCtx, captureAssistantID)
 					result, drainErr := s.env.Pump().DrainSessionNow(drainCtx, s.sess.ID)
 					assistantIDsMu.Lock()
-					confirmedIDs := apprun.CloneAssistantIDSet(assistantIDs)
+					confirmedIDs := CloneAssistantIDSet(assistantIDs)
 					confirmedTerminalID := terminalAssistantID
 					assistantIDsMu.Unlock()
-					drainDone <- drainCompletion{Result: result, Err: drainOutcomeError(s.sess.ID, result, drainErr, originalErr), Recorder: recorder, OriginalOwner: originalOwner, AssistantIDs: confirmedIDs, TerminalAssistantID: confirmedTerminalID}
+					drainDone <- DrainCompletion{Result: result, Err: review.DrainOutcomeError(s.sess.ID, result, drainErr, originalErr), Recorder: recorder, OriginalOwner: originalOwner, AssistantIDs: confirmedIDs, TerminalAssistantID: confirmedTerminalID}
 				}(runErr, recorder, originalOwner)
 				continue
 			}
@@ -315,8 +316,8 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 		case event, ok := <-s.messageEvents:
 			if !ok {
 				s.messageEvents = nil
-				if messageEventsClosedSeam != nil {
-					messageEventsClosedSeam()
+				if MessageEventsClosedSeam != nil {
+					MessageEventsClosedSeam()
 				}
 				continue
 			}
@@ -324,8 +325,8 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 				return nil, err
 			}
 		case <-s.ctx.Done():
-			probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
-			reconciled, reconcileErr := s.host.reconcileTerminalMessage(probeCtx, s.sess.ID, s.baselineIDs, s.baselineKnown, s.runStart, s.callResultRec.Resolve(), s.callResultRec.IDs())
+			probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(s.ctx), loopCleanupTimeout)
+			reconciled, reconcileErr := s.host.ReconcileTerminalMessage(probeCtx, s.sess.ID, s.baselineIDs, s.baselineKnown, s.runStart, s.callResultRec.Resolve(), s.callResultRec.IDs())
 			if reconcileErr == nil {
 				s.cachedTerminal = &reconciled
 				s.cachedTerminalCtx = probeCtx
@@ -343,7 +344,7 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 					return nil, err
 				}
 				if result.Queued {
-					return s.finish(&runQueuedError{SessionID: s.sess.ID})
+					return s.finish(&review.RunQueuedError{SessionID: s.sess.ID})
 				}
 				if result.Err != nil && (errors.Is(result.Err, context.Canceled) || errors.Is(result.Err, agent.ErrRequestCancelled)) && s.env.Pump() != nil {
 					originalOwner := s.eventOwner
@@ -367,7 +368,7 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 					s.eventOwner = recorder
 					go func(originalErr error, recorder *agent.CallResultRecorder, originalOwner *agent.CallResultRecorder) {
 						drainCtx := runq.WithDrainAssistantIdentity(s.ctx, func(ids map[string]struct{}, terminalID string) {
-							confirmedTerminal := apprun.RecordDrainAssistantIDs(&assistantIDsMu, recorder, assistantIDs, s.baselineIDs, ids, terminalID)
+							confirmedTerminal := RecordDrainAssistantIDs(&assistantIDsMu, recorder, assistantIDs, s.baselineIDs, ids, terminalID)
 							assistantIDsMu.Lock()
 							terminalAssistantID = confirmedTerminal
 							assistantIDsMu.Unlock()
@@ -375,10 +376,10 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 						drainCtx = runq.WithDrainAssistantIdentityLive(drainCtx, captureAssistantID)
 						queuedResult, drainErr := s.env.Pump().DrainSessionNow(drainCtx, s.sess.ID)
 						assistantIDsMu.Lock()
-						confirmedIDs := apprun.CloneAssistantIDSet(assistantIDs)
+						confirmedIDs := CloneAssistantIDSet(assistantIDs)
 						confirmedTerminalID := terminalAssistantID
 						assistantIDsMu.Unlock()
-						drainDone <- drainCompletion{Result: queuedResult, Err: drainOutcomeError(s.sess.ID, queuedResult, drainErr, originalErr), Recorder: recorder, OriginalOwner: originalOwner, AssistantIDs: confirmedIDs, TerminalAssistantID: confirmedTerminalID}
+						drainDone <- DrainCompletion{Result: queuedResult, Err: review.DrainOutcomeError(s.sess.ID, queuedResult, drainErr, originalErr), Recorder: recorder, OriginalOwner: originalOwner, AssistantIDs: confirmedIDs, TerminalAssistantID: confirmedTerminalID}
 					}(result.Err, recorder, originalOwner)
 					continue
 				}
@@ -394,7 +395,7 @@ func (s *executeRunLoop) runTurnPhase(prompt string, runFn turnRunFunc) (*RunRes
 
 // handleMessageEvent folds one published assistant message into the
 // per-phase tracking state and the streaming output modes.
-func (s *executeRunLoop) handleMessageEvent(event pubsub.Event[message.Message]) error {
+func (s *RunLoop) handleMessageEvent(event pubsub.Event[message.Message]) error {
 	msg := event.Payload
 	if msg.SessionID != s.sess.ID || msg.Role != message.Assistant || len(msg.Parts) == 0 || !s.eventOwner.Owns(msg.ID) {
 		return nil
@@ -463,14 +464,14 @@ func (s *executeRunLoop) handleMessageEvent(event pubsub.Event[message.Message])
 	return nil
 }
 
-func (s *executeRunLoop) drainMessageEvents() error {
+func (s *RunLoop) drainMessageEvents() error {
 	for s.messageEvents != nil {
 		select {
 		case event, ok := <-s.messageEvents:
 			if !ok {
 				s.messageEvents = nil
-				if messageEventsClosedSeam != nil {
-					messageEventsClosedSeam()
+				if MessageEventsClosedSeam != nil {
+					MessageEventsClosedSeam()
 				}
 				continue
 			}
@@ -492,16 +493,16 @@ func (s *executeRunLoop) drainMessageEvents() error {
 // disappeared — including from the sub-agent reduction warning. Calls
 // with an ID are deduplicated across phases; ID-less calls cannot be
 // keyed and are added as reported.
-func (s *executeRunLoop) mergeReconciledToolCalls(reconciled terminalReconciliation) {
+func (s *RunLoop) mergeReconciledToolCalls(reconciled TerminalReconciliation) {
 	s.ensureInvocationToolInventory()
-	for id, name := range reconciled.toolCallByID {
+	for id, name := range reconciled.ToolCallByID {
 		if _, dup := s.invocationToolCallIDs[id]; dup {
 			continue
 		}
 		s.invocationToolCallIDs[id] = struct{}{}
 		s.invocationToolCalls[name]++
 	}
-	for name, count := range reconciled.toolCallsNoID {
+	for name, count := range reconciled.ToolCallsNoID {
 		s.invocationToolCalls[name] += count
 	}
 	s.toolCallCounts = s.invocationToolCalls
@@ -523,7 +524,7 @@ func (s *executeRunLoop) mergeReconciledToolCalls(reconciled terminalReconciliat
 // toolCallCounts pointing at the (still-empty, freshly reset) per-phase
 // map forever, wiping the primary phase's already-reconciled inventory
 // out of the final envelope instead of merely adding nothing to it.
-func (s *executeRunLoop) foldLiveToolCallCounts() {
+func (s *RunLoop) foldLiveToolCallCounts() {
 	s.ensureInvocationToolInventory()
 	for name, count := range s.toolCallCounts {
 		s.invocationToolCalls[name] += count
@@ -531,7 +532,7 @@ func (s *executeRunLoop) foldLiveToolCallCounts() {
 	s.toolCallCounts = s.invocationToolCalls
 }
 
-func (s *executeRunLoop) ensureInvocationToolInventory() {
+func (s *RunLoop) ensureInvocationToolInventory() {
 	if s.invocationToolCalls == nil {
 		s.invocationToolCalls = make(map[string]int)
 	}
@@ -549,325 +550,130 @@ func (s *executeRunLoop) ensureInvocationToolInventory() {
 // finalText is the selected final text — authoritative reconciliation,
 // continuation-chain combination and the queued-outcome clear have all
 // already been applied by finish().
-func (s *executeRunLoop) flushTerseOutput() {
+func (s *RunLoop) FlushTerseOutput() {
 	if s.mode != RunModeTerse {
 		return
 	}
 	fmt.Fprint(s.stdout, strings.TrimLeft(s.finalText, " \t\n"))
 }
 
-// finish builds the final envelope/error from runErr plus whatever
-// finalText/finalReason/toolCallCounts have accumulated via messageEvents
-// so far, and is the sole return point for a completed run. Extracted
-// (task #421/P0-1) from the body of `case result := <-done:` so BOTH that
-// case AND drainDone's case (a durable continuation's outcome, possibly
-// arriving well after the original done fired) can reach it — see the
-// select loop's own doc for why this split exists.
-func (s *executeRunLoop) finish(runErr error) (*RunResult, error) {
-	s.stopSpinner()
-	s.callResultRec.Seal()
-	if errors.Is(runErr, ErrRunQueued) {
-		// The shared session stream may have delivered the active owner's
-		// messages before the mailbox reported this call as queued. Do not
-		// attribute that output or its tool calls to the queued prompt.
-		s.finalText = ""
-		s.finalReason = ""
-		s.finalErrTitle = ""
-		s.finalErrDetails = ""
-		s.toolCallCounts = make(map[string]int)
-	}
-	isCanceled := runErr != nil && (errors.Is(runErr, context.Canceled) || (s.ctx.Err() != nil && errors.Is(runErr, context.DeadlineExceeded)) || errors.Is(runErr, agent.ErrRequestCancelled))
-	finalCtx := s.cachedTerminalCtx
-	finalCancel := s.cachedTerminalCancel
-	if finalCtx == nil {
-		finalCtx, finalCancel = context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
-	}
-	defer finalCancel()
-	if !errors.Is(runErr, ErrRunQueued) {
-		var reconciled terminalReconciliation
-		var reconcileErr error
-		authoritativeTerminal := false
-		if s.cachedTerminal != nil {
-			reconciled = *s.cachedTerminal
-		} else {
-			reconciled, reconcileErr = s.host.reconcileTerminalMessage(finalCtx, s.sess.ID, s.baselineIDs, s.baselineKnown, s.runStart, s.callResultRec.Resolve(), s.callResultRec.IDs())
-		}
-		if reconcileErr != nil {
-			if isPeakHoursStop(runErr) {
-				// A peak-hours refusal stops the run before the provider
-				// answered this turn: no committed terminal assistant
-				// message was expected, so a failed lookup is the normal
-				// shape here, not a diagnostic. Keep the live run events
-				// (same fallback as below) without the misleading warning.
-				slog.Info("Run: no terminal message after a peak-hours refusal; using live run events", "session", s.sess.ID)
-			} else {
-				s.reconciliationDiagnostic = "authoritative terminal message reconciliation failed: " + reconcileErr.Error() + "; using live run events"
-				slog.Warn("run: failed to reconcile authoritative terminal message", "session", s.sess.ID, "err", reconcileErr)
-			}
-			s.foldLiveToolCallCounts()
-		} else {
-			// Replay the committed row through the normal output handler.
-			// It emits only unread content, so a dropped terminal event cannot
-			// lose output or duplicate it.
-			if outputErr := s.handleMessageEvent(pubsub.Event[message.Message]{Payload: reconciled.message}); outputErr != nil {
-				return nil, outputErr
-			}
-			s.mergeReconciledToolCalls(reconciled)
-			// F3 (2026-09-21 weekly audit): a successful continuation chain
-			// leaves each attempt's partial text in its own history row and
-			// the reconciled terminal message alone carries only the tail.
-			// combinedText is the full chain text; it is empty unless the
-			// terminal message resumed such a chain, so ordinary runs keep
-			// the terminal row's own text.
-			if reconciled.combinedText != "" {
-				s.finalText = reconciled.combinedText
-			}
-			// R12-1 (round-12 audit): reconcileErr==nil only proves SOME
-			// committed row matching callResultRec's own ID was found -- it
-			// does not prove the row is the CURRENT live owner's confirmed
-			// result. A durable drain (isCanceled branches above) hands
-			// s.eventOwner to a fresh recorder without touching
-			// s.callResultRec; if that drain has not yet confirmed via
-			// drainDone/adoptDrainIdentity, the row found here still names
-			// the SUPERSEDED original call, and handleMessageEvent's own
-			// Owns() filter just rejected replaying it into s.finalText/
-			// s.finalReason -- those fields, if set, are leftover from an
-			// earlier, still-unconfirmed live event the drain published.
-			// Gate authoritativeTerminal on the SAME ownership check
-			// handleMessageEvent used, so a superseded row can never
-			// borrow the not-yet-durable owner's leftover live state into
-			// a fabricated success below.
-			authoritativeTerminal = s.eventOwner.Owns(reconciled.message.ID)
-		}
-		if authoritativeTerminal && isCanceled && !runFailed(s.finalReason, nil, false) {
-			if s.finalReason == string(message.FinishReasonEndTurn) {
-				// R2-4: the parent canceled after this turn had already
-				// committed a successful terminal message. The committed
-				// success is still this phase's outcome, but it must not
-				// look clean to the reviewer gate: record the cancel so
-				// no new phase starts for a canceled run.
-				s.canceledAfterCommit = true
-				runErr = nil
-				isCanceled = false
-			} else {
-				// R8-2 (2026-09-22 audit): the reconciled row is a
-				// non-terminal Finish (tool_use in the proven scenario) --
-				// it proves only that ONE intermediate step committed, not
-				// that the logical call itself completed. A tool_use step
-				// is always followed by a further step, and that step's own
-				// outcome (success, error, or the cancellation itself) is
-				// exactly what got missed. Do not let an intermediate
-				// step's Finish silence a real cancellation; clear the
-				// stale mid-step label so the envelope reports the actual
-				// outcome (buildRunResult falls back to "canceled" for an
-				// empty reason) instead of a misleading "tool_use" success.
-				s.finalReason = ""
-			}
+// messageText is a message's plain text — used to recognise the review
+// prompt marker inside a user row without pulling in the whole part zoo.
+func messageText(msg message.Message) string {
+	var b strings.Builder
+	for _, p := range msg.Parts {
+		if t, ok := p.(message.TextContent); ok {
+			b.WriteString(t.Text)
 		}
 	}
-
-	if s.mode == RunModeJSON || s.captureResult {
-		// Re-fetch the session row so the usage delta reflects
-		// the writes the agent made during the run.
-		freshSess, usageErr := s.env.Sessions().Get(finalCtx, s.sess.ID)
-		deltaTokens := int64(0)
-		deltaCost := float64(0)
-		if usageErr != nil {
-			slog.Warn("run: failed to read session usage for the JSON envelope; reporting zero deltas", "session", s.sess.ID, "err", usageErr)
-		} else {
-			deltaTokens = freshSess.PromptTokens + freshSess.CompletionTokens - s.tokensBefore
-			// #1130: the cost delta is the SUBTREE spend window (own +
-			// delegation children), matching costBefore's SubtreeSpent read.
-			// A failed before- or after-read reports ZERO instead of the
-			// whole history.
-			spentNow, spentErr := s.env.Sessions().SubtreeSpent(finalCtx, s.sess.ID)
-			if spentErr != nil {
-				slog.Warn("run: failed to read session budget for the JSON envelope; reporting zero delta", "session", s.sess.ID, "err", spentErr)
-			} else if s.costBeforeKnown {
-				deltaCost = spentNow - s.costBefore
-			}
-			if deltaTokens < 0 {
-				slog.Warn("run: session token usage moved backwards; reporting zero delta", "session", s.sess.ID, "before", s.tokensBefore, "after", freshSess.PromptTokens+freshSess.CompletionTokens)
-				deltaTokens = 0
-			}
-			if deltaCost < 0 {
-				slog.Warn("run: session cost moved backwards; reporting zero delta", "session", s.sess.ID, "before", s.costBefore, "after", spentNow)
-				deltaCost = 0
-			}
-		}
-		// Fork patch (orchestrator UX): when the caller asked
-		// for JSON, defang the persistent "model wrapped its
-		// final JSON in a ```json fence and added prose" case
-		// here so wrappers can pipe final_text straight into
-		// jq. The original is preserved in assistant_notes.
-		//
-		// Fork patch (orchestrator UX): stripAndExtractJSON handles
-		// the common fast-model failure mode: prose preamble + JSON,
-		// or even multiple JSON values separated by prose (observed
-		// with GLM-5-turbo). Returns a wrapped JSON array when N≥2
-		// valid values are found, a single value for N=1, and
-		// ErrInvalidStripJSON for N=0 (original text preserved in
-		// final_text so the orchestrator can inspect what the model
-		// actually said).
-		finalTextOut := s.finalText
-		assistantNotes := ""
-		strippedBytes := 0
-		stripErr := ""
-		stripErrReason := ""
-		if !isCanceled && s.overrides.StripJSONFences && s.finalReason != "error" && s.finalReason != "canceled" {
-			cleaned, notes, vErr := stripAndExtractJSON(s.finalText)
-			finalTextOut = cleaned
-			assistantNotes = notes
-			strippedBytes = len(s.finalText) - len(cleaned)
-			if strippedBytes < 0 {
-				strippedBytes = 0
-			}
-			if vErr != nil {
-				stripErr = vErr.Error()
-				stripErrReason = "invalid_json"
-			}
-		}
-		// Fork patch (orchestrator UX): sub-agent aggregation.
-		// session-#3 (2026-05-17) feedback measured a 7×
-		// reduction where parent collapsed sub-agent outputs
-		// into a one-paragraph wrap-up. Two responses:
-		//
-		// 1. ALWAYS-ON warning when reduction ratio is bad
-		//    (≥3 sub-agents emitted output AND final_text is
-		//    <40% of their combined chars). Operator sees it
-		//    in envelope.warnings without flipping a flag.
-		// 2. OPT-IN --aggregation=attach: collect each
-		//    sub-agent's last assistant text into
-		//    envelope.SubAgentOutputs so the orchestrator
-		//    recovers the lost detail.
-		var subOutputs []SubAgentOutput
-		var reductionWarning string
-		subAgentCalls := s.toolCallCounts["agent"] + s.toolCallCounts["agentic_fetch"]
-		if subAgentCalls > 0 {
-			count, totalChars := s.host.subAgentSummaryStats(finalCtx, s.sess.ID)
-			if count >= 2 && totalChars > 0 {
-				parentChars := len(finalTextOut)
-				ratio := float64(parentChars) / float64(totalChars)
-				if ratio < 0.4 {
-					reductionWarning = fmt.Sprintf(
-						"reduction-loss: final_text is %d chars (%.0f%% of %d combined sub-agent chars across %d sub-session(s)). The parent likely summarised away detail. Re-run with --aggregation=attach or --aggregation=concat to recover; or query the sub-sessions directly.",
-						parentChars, ratio*100, totalChars, count,
-					)
-				}
-			}
-		}
-		if s.overrides.AggregationMode == "attach" {
-			subOutputs = s.host.collectSubAgentOutputs(finalCtx, s.sess.ID)
-		}
-		summary := buildRunResult(
-			s.sess.ID, finalTextOut, assistantNotes, s.finalReason, runErr, isCanceled,
-			s.toolCallCounts,
-			deltaTokens,
-			deltaCost,
-			time.Since(s.runStart),
-			s.finalErrTitle, s.finalErrDetails,
-			strippedBytes, stripErr, stripErrReason,
-			subOutputs, reductionWarning,
-		)
-		if s.reconciliationDiagnostic != "" {
-			summary.Warnings = append(summary.Warnings, s.reconciliationDiagnostic)
-		}
-		// Per-message token/cache accounting for the session (task
-		// #480). Best-effort: an orchestrator losing statistics must
-		// never turn a successful run into a failed one.
-		if report, uErr := s.usageBySession(); uErr != nil {
-			slog.Warn("run: failed to read per-message usage for the JSON envelope", "session", s.sess.ID, "err", uErr)
-		} else {
-			summary.Usage.Session = buildSessionUsageInfo(report)
-		}
-		// Fork patch: batch 8 — surface orphan partial text.
-		if partial := s.host.findOrphanPartial(finalCtx, s.sess.ID); partial != nil {
-			summary.RecoveredPartial = partial
-			summary.Warnings = append(summary.Warnings, fmt.Sprintf(
-				"recovered %d chars of partial assistant text from session %s — model run was interrupted",
-				partial.Chars, s.sess.ID,
-			))
-		}
-		*s.hookExitReason = summary.ExitReason
-		if runFailed(s.finalReason, runErr, isCanceled) {
-			return &summary, &runIncompleteError{Reason: summary.ExitReason, Detail: summary.Error, Cause: runErr}
-		}
-		return &summary, nil
-	}
-
-	if runErr != nil {
-		if guidance := sessionBusyGuidance(s.sess.ID, runErr); guidance != "" {
-			slog.Warn("Non-interactive run rejected because session is already locked",
-				"session_id", s.sess.ID,
-				"guidance", guidance,
-				"err", runErr)
-			fmt.Fprintf(s.stderr, "\n%s\n\n", guidance)
-		}
-		// Peak-hours refusal carries multiline orchestrator
-		// guidance (RESUME AT + don't-retry instructions) that
-		// fang's ERROR box truncates at the first newline. Print
-		// the guidance to stderr separately BEFORE the ERROR box
-		// so the operator / orchestrator actually sees it.
-		// Reuses agent.PeakHoursGuidance so the stderr text stays
-		// identical to the DB finish-message details recorded by peakHoursStoppedFinishText (sessions why / diff, etc.).
-		var peakErr *usage.PeakHoursError
-		if errors.As(runErr, &peakErr) {
-			fmt.Fprintf(s.stderr, "\n%s\n\n", usage.PeakHoursGuidance(peakErr))
-		}
-		if isCanceled {
-			slog.Debug("Non-interactive: agent processing cancelled", "session_id", s.sess.ID)
-			*s.hookExitReason = "cancelled"
-			return nil, cancelledRunError(runErr, s.finalReason, s.finalErrTitle, s.finalErrDetails)
-		}
-		*s.hookExitReason = "error"
-		return nil, fmt.Errorf("agent processing failed: %w", runErr)
-	}
-	// runErr == nil, but the turn may still have ended in-band on an
-	// error / canceled / max_tokens finish — not a clean completion,
-	// so exit non-zero (the final text is already on stdout).
-	if runFailed(s.finalReason, runErr, isCanceled) {
-		reason := s.finalReason
-		if reason == "" {
-			reason = "error"
-		}
-		*s.hookExitReason = reason
-		detail := s.finalErrTitle
-		if s.finalErrDetails != "" {
-			if detail != "" {
-				detail += ": "
-			}
-			detail += s.finalErrDetails
-		}
-		return nil, &runIncompleteError{Reason: reason, Detail: detail}
-	}
-	*s.hookExitReason = "stop"
-	return nil, nil
+	return b.String()
 }
 
-// resetForReviewerPass re-arms the per-phase tracking state for the
-// review turn: the tracking maps and final-envelope strings go back to
-// zero values, and baselineIDs is re-snapshotted from a FRESH
-// Messages.List so reconcileTerminalMessage treats the review turn's own
-// assistant message as the run's new terminal one (the primary turn's
-// messages are all in the baseline now).
-//
-// ctx IS the review turn's context (buildReviewerPassTurn's reviewCtx,
-// carrying ModelRole=reviewer / DisableSubAgents=true and cleared model
-// persistence plus reserved ownership), and it must also become s.ctx:
-// runTurnPhase launches its turn with `go runAgentTurnRecovered(s.ctx,
-// ...)`, so without this assignment the review turn would execute under
-// the PRIMARY phase's context — keeping the orchestrator's smart-role
-// CallOptions (worker-delegation toolset) and the stale reserved-
-// ownership token instead of the reviewer's isolation.
-//
-// The reassignment is race-free: runTurnPhase is synchronous and has
-// already returned when this runs (the caller reaches the reviewer gate
-// only after the primary runTurnPhase returned), and the turn goroutine
-// reads s.ctx exactly once, at `go` statement evaluation time — every
-// later read of s.ctx happens on this same goroutine, strictly after.
-// The primary phase's message subscription (created under the old ctx)
-// stays valid: it is canceled only by ExecuteRun's own defer, and the
-// run ctx is an ancestor of reviewCtx.
-//
-// runStart/tokensBefore/costBefore are deliberately NOT reset: the final
-// envelope's cost/token/duration numbers must cover the WHOLE invocation
+// C7 (design §3.8): the child-owned construction and phase API. Root
+// executeRun can no longer build the struct by private-field literal or
+// read private phase state once the loop lives here, so the same commit
+// that moves the struct introduces this API and retargets every root
+// caller.
+
+// RunConstruction carries the RunLoop's immutable per-invocation fields
+// 1:1 with the former root private-field literal. The trailing optional
+// fields exist for the moved/rewritten tests that must seed per-phase
+// state directly (r12_1, round13); production leaves them zero.
+type RunConstruction struct {
+	Env             RunEnv
+	Host            LoopHost
+	Sess            coresession.Session
+	Ctx             context.Context
+	Mode            RunMode
+	CaptureResult   bool
+	Overrides       RunOverrides
+	Stdout, Stderr  io.Writer
+	StderrTTY       bool
+	Progress        bool
+	StopSpinner     func()
+	RunStart        time.Time
+	TokensBefore    int64
+	CostBefore      float64
+	CostBeforeKnown bool
+	HookExitReason  *string
+
+	// Test-only per-phase seeds (design §3.8: the member set is extended
+	// 1:1 with the full former literal field list, and the moved tests
+	// construct the extended literal).
+	BaselineIDs           map[string]struct{}
+	BaselineKnown         bool
+	ToolCallCounts        map[string]int
+	SeenToolCalls         map[string]bool
+	MessageReadBytes      map[string]int
+	FinalReason           string
+	FinalText             string
+	InvocationToolCalls   map[string]int
+	InvocationToolCallIDs map[string]struct{}
+	CallResultRec         *agent.CallResultRecorder
+	EventOwner            *agent.CallResultRecorder
+}
+
+// NewRunLoop builds a RunLoop from c.
+func NewRunLoop(c RunConstruction) *RunLoop {
+	return &RunLoop{
+		env:                   c.Env,
+		host:                  c.Host,
+		sess:                  c.Sess,
+		ctx:                   c.Ctx,
+		mode:                  c.Mode,
+		captureResult:         c.CaptureResult,
+		overrides:             c.Overrides,
+		stdout:                c.Stdout,
+		stderr:                c.Stderr,
+		stderrTTY:             c.StderrTTY,
+		progress:              c.Progress,
+		stopSpinner:           c.StopSpinner,
+		runStart:              c.RunStart,
+		tokensBefore:          c.TokensBefore,
+		costBefore:            c.CostBefore,
+		costBeforeKnown:       c.CostBeforeKnown,
+		hookExitReason:        c.HookExitReason,
+		baselineIDs:           c.BaselineIDs,
+		baselineKnown:         c.BaselineKnown,
+		toolCallCounts:        c.ToolCallCounts,
+		seenToolCalls:         c.SeenToolCalls,
+		messageReadBytes:      c.MessageReadBytes,
+		finalReason:           c.FinalReason,
+		finalText:             c.FinalText,
+		invocationToolCalls:   c.InvocationToolCalls,
+		invocationToolCallIDs: c.InvocationToolCallIDs,
+		callResultRec:         c.CallResultRec,
+		eventOwner:            c.EventOwner,
+	}
+}
+
+// RunPhaseSnapshot is a by-value copy of the loop's reviewer-gate phase
+// state at call time.
+type RunPhaseSnapshot struct {
+	FinalText           string
+	CanceledAfterCommit bool
+}
+
+// PhaseSnapshot copies finalText/canceledAfterCommit by value at call
+// time; root code re-calls it after every SetFinalText write — the
+// snapshot is never cached across a write (design §3.8).
+func (l *RunLoop) PhaseSnapshot() RunPhaseSnapshot {
+	return RunPhaseSnapshot{FinalText: l.finalText, CanceledAfterCommit: l.canceledAfterCommit}
+}
+
+// CtxErr is the loop context's error (the old loop.ctx.Err() read).
+func (l *RunLoop) CtxErr() error {
+	return l.ctx.Err()
+}
+
+// SetFinalText writes the loop's final text (the old loop.finalText =
+// ... in-place write).
+func (l *RunLoop) SetFinalText(text string) {
+	l.finalText = text
+}
+
+// Finish runs the finish phase and returns its result (exported for the
+// root rewrite of the r12_1/round13 loop-literal tests).
+func (l *RunLoop) Finish(runErr error) (*review.RunResult, error) {
+	return l.finish(runErr)
+}

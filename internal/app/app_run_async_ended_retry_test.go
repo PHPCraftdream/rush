@@ -108,7 +108,7 @@ func TestReportRecoveryAttemptSkipsTodoReminderAfterFailure(t *testing.T) {
 	require.Equal(t, originalFinal.ToolCalls, final.ToolCalls)
 	require.NotContains(t, final.Warnings, "failed-turn warning", "failed recovery warnings must not leak into the original run")
 	require.Len(t, host.requests, 1)
-	require.True(t, host.requests[0].reportTurn)
+	require.True(t, host.requests[0].LoopControls().ReportTurn)
 	require.Len(t, l.tot.turns, 1, "failed recovery must not contribute to final run totals")
 	open, _, todoErr := l.openTodos()
 	require.NoError(t, todoErr)
@@ -133,22 +133,23 @@ type reportRecoveryHost struct {
 
 func (h *reportRecoveryHost) executeRun(ctx context.Context, req RunRequest) (*RunResult, error) {
 	h.requests = append(h.requests, req)
-	failed := req.reportTurn && h.failReport || req.nudgeTurn && h.failNudge || !req.reportTurn && !req.reviewerTurn && !req.nudgeTurn && h.failFirst
-	if req.onSessionResolved != nil {
-		if err := req.onSessionResolved(h.sessionID); err != nil {
+	lc := req.LoopControls()
+	failed := lc.ReportTurn && h.failReport || lc.NudgeTurn && h.failNudge || !lc.ReportTurn && !lc.ReviewerTurn && !lc.NudgeTurn && h.failFirst
+	if lc.OnSessionResolved != nil {
+		if err := lc.OnSessionResolved(h.sessionID); err != nil {
 			return nil, err
 		}
 	}
-	if req.onTurnSubmitted != nil {
-		req.onTurnSubmitted()
+	if lc.OnTurnSubmitted != nil {
+		lc.OnTurnSubmitted()
 	}
 	if failed {
 		cause := fmt.Errorf("synthetic sent-stream failure: %w", reportNoReplayTestError{})
-		if req.reportTurn && h.reportErr != nil {
+		if lc.ReportTurn && h.reportErr != nil {
 			cause = h.reportErr
-		} else if req.nudgeTurn && h.nudgeErr != nil {
+		} else if lc.NudgeTurn && h.nudgeErr != nil {
 			cause = h.nudgeErr
-		} else if h.firstErr != nil && !req.reportTurn && !req.nudgeTurn {
+		} else if h.firstErr != nil && !lc.ReportTurn && !lc.NudgeTurn {
 			cause = h.firstErr
 		}
 		return &RunResult{
@@ -158,7 +159,7 @@ func (h *reportRecoveryHost) executeRun(ctx context.Context, req RunRequest) (*R
 			Warnings:  []string{"failed-turn warning"},
 		}, cause
 	}
-	if req.reportTurn {
+	if lc.ReportTurn {
 		result := &RunResult{SessionID: h.sessionID, FinalText: "RECOVERED-REPORT", ToolCalls: []ToolCallStat{}}
 		if req.Stdout != nil {
 			_, _ = io.WriteString(req.Stdout, result.FinalText)
@@ -166,7 +167,7 @@ func (h *reportRecoveryHost) executeRun(ctx context.Context, req RunRequest) (*R
 		return result, nil
 	}
 	text := "successful turn"
-	if req.reviewerTurn {
+	if lc.ReviewerTurn {
 		text = "REVIEWER-ANSWER"
 	}
 	result := &RunResult{SessionID: h.sessionID, FinalText: text, ToolCalls: []ToolCallStat{}}
@@ -195,8 +196,8 @@ func TestFirstTurnPhaseRecoversNoReplayReport(t *testing.T) {
 	final, err := l.finish(l.runErr)
 	require.Error(t, err)
 	require.Len(t, host.requests, 3)
-	require.True(t, host.requests[1].reportTurn)
-	require.True(t, host.requests[2].reviewerTurn)
+	require.True(t, host.requests[1].LoopControls().ReportTurn)
+	require.True(t, host.requests[2].LoopControls().ReviewerTurn)
 	require.True(t, l.reviewerDone)
 	require.Equal(t, "RECOVERED-REPORT", final.FinalText)
 	require.True(t, final.Recovered)
@@ -211,7 +212,9 @@ func TestPendingDrainFailureDoesNotConsumeRecovery(t *testing.T) {
 	host := &reportRecoveryHost{LoopHost: h.app.loopHost(), sessionID: h.sessionID, failFirst: true}
 	source := &scriptedScopeSource{script: []scopeAnswer{{state: agent.CLIScopeState{Drain: agent.DrainOwed}}}}
 	l := &cliLoop{env: h.app.runEnv(), host: host, source: source, ctx: t.Context(), sessionID: h.sessionID, reportRetryRemaining: 1}
-	result, err := host.executeRun(t.Context(), RunRequest{drainTurn: true})
+	drainReq := RunRequest{}
+	drainReq.SetLoopControls(RunLoopControls{DrainTurn: true})
+	result, err := host.executeRun(t.Context(), drainReq)
 	done, afterErr := l.afterDrain(result, err, nil, usageMark{})
 	require.False(t, done)
 	require.NoError(t, afterErr)
@@ -236,8 +239,8 @@ func TestTodoNudgeNoReplayFailureRecoversWhenNoAnswerExists(t *testing.T) {
 	final, err := l.finish(originalErr)
 	require.ErrorIs(t, err, originalErr)
 	require.Len(t, host.requests, 2)
-	require.True(t, host.requests[0].nudgeTurn)
-	require.True(t, host.requests[1].reportTurn)
+	require.True(t, host.requests[0].LoopControls().NudgeTurn)
+	require.True(t, host.requests[1].LoopControls().ReportTurn)
 	require.True(t, l.recoveredReport)
 	require.Equal(t, "RECOVERED-REPORT", final.FinalText)
 	require.Equal(t, originalErr.Error(), final.Error)
@@ -470,8 +473,8 @@ type stoppedReviewerHost struct {
 }
 
 func (h *stoppedReviewerHost) executeRun(_ context.Context, req RunRequest) (*RunResult, error) {
-	if req.onSessionResolved != nil {
-		if err := req.onSessionResolved(h.sessionID); err != nil {
+	if lc := req.LoopControls(); lc.OnSessionResolved != nil {
+		if err := lc.OnSessionResolved(h.sessionID); err != nil {
 			return nil, err
 		}
 	}

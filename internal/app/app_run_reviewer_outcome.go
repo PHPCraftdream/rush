@@ -28,7 +28,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
-	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -277,7 +276,8 @@ func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, bas
 	}
 	reviewerOverrides := overrides
 	reviewerOverrides.ModelRole = config.SelectedModelTypeReviewer
-	reviewerOverrides.RequestedRole, reviewerOverrides.roleContract = "", nil
+	reviewerOverrides.RequestedRole = ""
+	reviewerOverrides.SetRoleContract(nil)
 	reviewerOverrides.SystemPrompt = ""
 	reviewerOverrides.ReasoningEffort = ""
 	reviewerOverrides.SmartModel = ""
@@ -300,7 +300,11 @@ func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, bas
 	// session. Mark it as a background notice so the agent title hook skips
 	// its fast-then-smart title-generation calls.
 	reviewCtx = sessionprompt.WithBackgroundJobNotice(reviewCtx)
-	res, runErr := executeRun(env, reviewCtx, RunRequest{Prompt: prompt, Overrides: reviewerOverrides, Mode: RunModeJSON, ContinueSessionID: child.ID, Stdout: io.Discard, Stderr: stderr, captureResult: true, drainTurn: true, deferReviewer: true})
+	// The loop-private controls travel through the exported control API
+	// (design §3.3).
+	req := RunRequest{Prompt: prompt, Overrides: reviewerOverrides, Mode: RunModeJSON, ContinueSessionID: child.ID, Stdout: io.Discard, Stderr: stderr}
+	req.SetLoopControls(RunLoopControls{CaptureResult: true, DrainTurn: true, DeferReviewer: true})
+	res, runErr := executeRun(env, reviewCtx, req)
 	setReviewerResumeSession(res, runErr, parentID, runRoleName(overrides))
 	if runErr != nil {
 		if res == nil {
@@ -602,7 +606,7 @@ func reviewerToolCallCount(env RunEnv, ctx context.Context, sessionID string) (c
 		slog.Warn("run: failed to read the session transcript to verify the reviewer verdict", "session", sessionID, "err", err)
 		return 0, false
 	}
-	return reviewerToolCalls(msgs), true
+	return apprun.ReviewerToolCalls(msgs), true
 }
 
 // reviewFailureKeepsPrimary reports that a FAILED review turn must not
@@ -658,46 +662,6 @@ func messageText(msg message.Message) string {
 // completion envelope that moved to internal/app/apprun (P2b); the loop and
 // tests below keep reading it under the old lowercase name.
 type drainCompletion = apprun.DrainCompletion
-
-func (s *executeRunLoop) adoptDrainIdentity(completion drainCompletion) bool {
-	if completion.Result != runq.DrainComplete || completion.Recorder == nil {
-		s.eventOwner = completion.OriginalOwner
-		return false
-	}
-	identity := completion.Recorder.Resolve()
-	if identity == "" || len(completion.AssistantIDs) == 0 {
-		s.eventOwner = completion.OriginalOwner
-		return false
-	}
-	if _, confirmedTerminal := completion.AssistantIDs[completion.TerminalAssistantID]; !confirmedTerminal {
-		s.eventOwner = completion.OriginalOwner
-		return false
-	}
-	if identity != completion.TerminalAssistantID || !completion.Recorder.Owns(identity) {
-		s.eventOwner = completion.OriginalOwner
-		return false
-	}
-	recordedIDs := completion.Recorder.IDs()
-	if len(recordedIDs) != len(completion.AssistantIDs) {
-		s.eventOwner = completion.OriginalOwner
-		return false
-	}
-	for id := range completion.AssistantIDs {
-		if id == "" || !completion.Recorder.Owns(id) {
-			s.eventOwner = completion.OriginalOwner
-			return false
-		}
-	}
-	for id := range recordedIDs {
-		if _, confirmed := completion.AssistantIDs[id]; !confirmed {
-			s.eventOwner = completion.OriginalOwner
-			return false
-		}
-	}
-	s.callResultRec = completion.Recorder
-	s.eventOwner = completion.Recorder
-	return true
-}
 
 // Fork-only file (orchestrator UX): the sub-agent fan-out aggregation
 // helper used by --aggregation=attach and by the reduction-loss

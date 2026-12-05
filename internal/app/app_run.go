@@ -23,22 +23,6 @@ import (
 
 const cleanupTimeout = 2 * time.Second
 
-// messageEventsClosedSeam is a test-only hook fired once, the first time
-// RunNonInteractive's event loop observes messageEvents closed (H-2, task
-// #779). nil in production. Lets tests assert the closed-channel branch was
-// actually taken exactly once (not spun on) rather than only inferring it
-// from wall-clock loop termination.
-var messageEventsClosedSeam func()
-
-// executeRunBeforeTurnLaunchSeam is a test-only hook called after the live
-// message subscription is installed and immediately before the turn starts.
-// nil in production.
-var executeRunBeforeTurnLaunchSeam func()
-
-// executeRunDoneCaseSeam is a test-only hook invoked after the done result is
-// selected and before queued message events are drained. nil in production.
-var executeRunDoneCaseSeam func()
-
 // ExecuteRun computes a single agent turn and returns the result envelope
 // without rendering it (see RunMode for the output shapes that shape the
 // streaming behaviour). Streaming output goes to req.Stdout, diagnostics to
@@ -87,7 +71,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 
 	defer stopSpinner()
 
-	sess, err := apprun.ResolveRunSession(runGateParams(env), ctx, req.mutationFree(), continueSessionID, useLast)
+	sess, err := apprun.ResolveRunSession(runGateParams(env), ctx, req.MutationFree(), continueSessionID, useLast)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create session for non-interactive mode: %w", err)
 	}
@@ -102,8 +86,9 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	setup.callOpts.MaxAgentDepth = depth
 	setup.callOpts.AgentDepthSet = true
 	ctx = agent.WithCallOptions(ctx, setup.callOpts)
-	if req.onSessionResolved != nil {
-		if err := req.onSessionResolved(sess.ID); err != nil {
+	controls := req.LoopControls()
+	if controls.OnSessionResolved != nil {
+		if err := controls.OnSessionResolved(sess.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -261,7 +246,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// mutation-free: the invocation's own setup -- system prompt, reasoning
 	// effort, model slots, cancel flag, budget, ended_reason, title -- ran once
 	// with the first turn (R2C-7).
-	if systemPrompt != "" && !req.mutationFree() {
+	if systemPrompt != "" && !req.MutationFree() {
 		if err := env.Sessions().UpdateSystemPrompt(mutCtx, sess.ID, systemPrompt); err != nil {
 			return nil, fmt.Errorf("failed to set system prompt for session: %w", err)
 		}
@@ -361,7 +346,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// refused by another process's lock leaves the owner's unread cancel,
 	// budget and ended_reason untouched. A follow-up turn (mutationFree)
 	// is setup-free, as before.
-	if !req.mutationFree() {
+	if !req.MutationFree() {
 		sessID := sess.ID
 		providerIntent := setup.providerIntent
 		customFenceEnabled := setup.callBindingRelease != nil
@@ -440,12 +425,12 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 			slog.Info("Skipping ended_reason write: the run never started (canceled during admission)", "session_id", sess.ID)
 			return
 		}
-		if req.loopTurn {
+		if controls.LoopTurn {
 			// The `rush run` loop's exit is the only writer for its turns: the
 			// column stays empty while the run is in progress (R8A-1).
 			return
 		}
-		if req.mutationFree() && (agent.IsDrainNotAttempted(runErr) || errors.Is(runErr, ErrRunQueued) || turnRefusedByOwner(runErr)) {
+		if req.MutationFree() && (agent.IsDrainNotAttempted(runErr) || errors.Is(runErr, ErrRunQueued) || turnRefusedByOwner(runErr)) {
 			// A follow-up turn that ran nothing (a Drain refused, or queued
 			// behind another owner; a reviewer turn refused by the lock holder)
 			// must not rewrite how the session's run ended.
@@ -524,7 +509,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 		hookExitReason = "cancelled"
 		return nil, err
 	}
-	if req.reviewerConfig {
+	if controls.ReviewerConfig {
 		// A Drain after the loop's reviewer turn reacts to that turn's own async
 		// work, so it runs as that turn did: reviewer model, sub-agents off.
 		runFn, ctx = buildReviewerPassTurn(env, ctx, setup.callOpts)
@@ -536,29 +521,31 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// trailing-newline defer below stays registered here (before the
 	// first phase) so its LIFO position among this function's defers is
 	// unchanged.
-	basis := req.reviewBasis
-	if basis == nil && !req.reviewerTurn && !req.drainTurn && !req.deferReviewer {
+	basis := controls.ReviewBasis
+	if basis == nil && !controls.ReviewerTurn && !controls.DrainTurn && !controls.DeferReviewer {
 		basis = apprun.CaptureReviewBasis(runGateParams(env), ctx, overrides.ModelRole, prompt, runStart)
 	}
-	loop := &executeRunLoop{
-		env:             env,
-		host:            newLoopHost(env),
-		sess:            sess,
-		ctx:             ctx,
-		mode:            mode,
-		captureResult:   req.captureResult,
-		overrides:       overrides,
-		stdout:          stdout,
-		stderr:          stderr,
-		stderrTTY:       stderrTTY,
-		progress:        progress,
-		stopSpinner:     stopSpinner,
-		runStart:        runStart,
-		tokensBefore:    tokensBefore,
-		costBefore:      costBefore,
-		costBeforeKnown: costBeforeKnown,
-		hookExitReason:  &hookExitReason,
-	}
+	// C7 (design §3.8): the loop lives in apprun; it is built through the
+	// exported construction API instead of a private-field literal.
+	loop := apprun.NewRunLoop(apprun.RunConstruction{
+		Env:             env,
+		Host:            newLoopHost(env),
+		Sess:            sess,
+		Ctx:             ctx,
+		Mode:            mode,
+		CaptureResult:   controls.CaptureResult,
+		Overrides:       overrides,
+		Stdout:          stdout,
+		Stderr:          stderr,
+		StderrTTY:       stderrTTY,
+		Progress:        progress,
+		StopSpinner:     stopSpinner,
+		RunStart:        runStart,
+		TokensBefore:    tokensBefore,
+		CostBefore:      costBefore,
+		CostBeforeKnown: costBeforeKnown,
+		HookExitReason:  &hookExitReason,
+	})
 	defer func() {
 		if progress && stderrTTY {
 			_, _ = fmt.Fprintf(stderr, ansi.ResetProgressBar)
@@ -572,26 +559,26 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 		}
 	}()
 
-	if req.reviewerTurn {
+	if controls.ReviewerTurn {
 		if reviewerSessionMode(env.Config.Config()) == "fresh" {
-			freshResult, freshErr := runFreshReviewerTurn(env, ctx, sess.ID, basis, req.reviewerReport, overrides, failIfSessionBusy, stderr)
+			freshResult, freshErr := runFreshReviewerTurn(env, ctx, sess.ID, basis, controls.ReviewerReport, overrides, failIfSessionBusy, stderr)
 			return freshResult, freshErr
 		}
 		// The loop's own reviewer pass: only the review phase runs, as an
 		// ordinary turn (the ctx carries no Drain marker).
 		reviewRunFn, reviewCtx := buildReviewerPassTurn(env, ctx, setup.callOpts)
-		loop.resetForReviewerPass(reviewCtx)
-		if req.onTurnSubmitted != nil {
-			req.onTurnSubmitted()
+		loop.ResetForReviewerPass(reviewCtx)
+		if controls.OnTurnSubmitted != nil {
+			controls.OnTurnSubmitted()
 		}
-		result, resultErr := loop.runTurnPhase(reviewerTurnPrompt(env, reviewCtx, sess.ID, basis), reviewRunFn)
-		loop.flushTerseOutput()
+		result, resultErr := loop.RunTurnPhase(reviewerTurnPrompt(env, reviewCtx, sess.ID, basis), apprun.TurnRunFunc(reviewRunFn))
+		loop.FlushTerseOutput()
 		return result, resultErr
 	}
-	if req.onTurnSubmitted != nil {
-		req.onTurnSubmitted()
+	if controls.OnTurnSubmitted != nil {
+		controls.OnTurnSubmitted()
 	}
-	result, resultErr := loop.runTurnPhase(prompt, runFn)
+	result, resultErr := loop.RunTurnPhase(prompt, runFn)
 	// Fork patch (reviewer pass): a CLEAN primary phase (no error — which
 	// already excludes failed, canceled, timed-out, max-cost/max-tokens
 	// and queued outcomes, since finish() maps every one of those to a
@@ -635,9 +622,10 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// turn would inherit it, find nothing to pull and come back as a "queued"
 	// no-turn, dropping the run's real answer) and never when the `rush run`
 	// loop runs the pass itself, once, at its scope-closed exit.
+	loopSnap := loop.PhaseSnapshot()
 	reviewerCandidate := resultErr == nil && req.Credentials == nil &&
-		!req.drainTurn && !req.deferReviewer &&
-		!loop.canceledAfterCommit && loop.ctx.Err() == nil &&
+		!controls.DrainTurn && !controls.DeferReviewer &&
+		!loopSnap.CanceledAfterCommit && loop.CtxErr() == nil &&
 		apprun.ShouldRunReviewerPass(overrides.ModelRole, env.Config.Config())
 	if reviewerCandidate {
 		if source, ok := env.Coord().(agent.ReactionDebtSource); ok {
@@ -648,7 +636,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	}
 	if reviewerCandidate {
 		primaryResult := result
-		primaryFinalText := loop.finalText
+		primaryFinalText := loop.PhaseSnapshot().FinalText
 		// Each attempt rebuilds the reviewer turn fresh; a stalled attempt
 		// restarts the pass, and an always-stalling reviewer ends on failure.
 		attemptNumber := 0
@@ -658,14 +646,14 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 				return runFreshReviewerAttempt(env, ctx, sess.ID, basis, primaryFinalText, attemptNumber, overrides, failIfSessionBusy, stderr)
 			}
 			reviewRunFn, reviewCtx := buildReviewerPassTurn(env, ctx, setup.callOpts)
-			loop.resetForReviewerPass(reviewCtx)
-			return loop.runTurnPhase(reviewerTurnPrompt(env, reviewCtx, sess.ID, basis), reviewRunFn)
+			loop.ResetForReviewerPass(reviewCtx)
+			return loop.RunTurnPhase(reviewerTurnPrompt(env, reviewCtx, sess.ID, basis), apprun.TurnRunFunc(reviewRunFn))
 		}
 		reviewResult, reviewErr := retryStalledReviewerPass(attempt)
 		switch {
 		case reviewErr == nil && reviewResult != nil && reviewResult.ReviewerSessionID == "" && reviewerSessionMode(env.Config.Config()) == "fresh" && primaryResult != nil:
 			primaryResult.Warnings = append(primaryResult.Warnings, reviewResult.Warnings...)
-			loop.finalText = primaryFinalText
+			loop.SetFinalText(primaryFinalText)
 			result, resultErr = primaryResult, nil
 		case reviewerSessionMode(env.Config.Config()) == "fresh" && reviewErr != nil &&
 			!errors.Is(reviewErr, ErrRunQueued) && !errors.Is(reviewErr, agent.ErrSessionBusy) &&
@@ -679,7 +667,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 			}
 			primaryResult.ReviewVerdict = "error"
 			recordReviewFailure(primaryResult, stderr, reviewErr)
-			loop.finalText = primaryFinalText
+			loop.SetFinalText(primaryFinalText)
 			result, resultErr = primaryResult, nil
 		case reviewerSessionMode(env.Config.Config()) == "fresh" && primaryResult != nil && ctx.Err() != nil &&
 			!errors.Is(reviewErr, ErrRunQueued) && !errors.Is(reviewErr, agent.ErrSessionBusy) && !turnRefusedByOwner(reviewErr):
@@ -703,7 +691,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 				primaryResult.ReviewVerdict = "error"
 				recordReviewFailure(primaryResult, stderr, failure)
 			}
-			loop.finalText = primaryFinalText
+			loop.SetFinalText(primaryFinalText)
 			resultErr = reviewErr
 			if resultErr == nil {
 				resultErr = ctx.Err()
@@ -726,13 +714,13 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 				// No envelope in terse/stream mode without captureResult: surface
 				// the verdict's stderr line from a throwaway result. The
 				// reviewer's own text is still loop.finalText here.
-				reviewText := loop.finalText
+				reviewText := loop.PhaseSnapshot().FinalText
 				if reviewResult != nil {
 					reviewText = reviewResult.FinalText
 				}
 				attachReview(env, ctx, &RunResult{}, reviewResultSessionID(reviewResult, sess.ID), reviewText, stderr)
 			}
-			loop.finalText = primaryFinalText
+			loop.SetFinalText(primaryFinalText)
 			result, resultErr = primaryResult, nil
 		case errors.Is(reviewErr, ErrReviewerUnresponsive):
 			if primaryResult != nil && reviewResult != nil {
@@ -744,7 +732,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 			// The reviewer stalled through every attempt: keep the
 			// executor's answer and take the existing review-failed path.
 			recordReviewFailure(primaryResult, stderr, reviewErr)
-			loop.finalText = primaryFinalText
+			loop.SetFinalText(primaryFinalText)
 			result, resultErr = primaryResult, nil
 		case reviewFailureKeepsPrimary(ctx, reviewErr):
 			if primaryResult != nil && reviewResult != nil && reviewResult.ReviewerSessionID != "" {
@@ -758,7 +746,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 			slog.Warn("reviewer pass failed", "session", sess.ID, "err", reviewErr)
 			// primaryResult is nil in terse/stream mode without captureResult.
 			recordReviewFailure(primaryResult, stderr, reviewErr)
-			loop.finalText = primaryFinalText
+			loop.SetFinalText(primaryFinalText)
 			result, resultErr = primaryResult, nil
 		default:
 			result, resultErr = reviewResult, reviewErr
@@ -766,48 +754,8 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	}
 	// R5-3: terse output is published only now — after the gate has
 	// decided which phase's result is the run's single final answer.
-	loop.flushTerseOutput()
+	loop.FlushTerseOutput()
 	return result, resultErr
-}
-
-// resolveRunRole freezes a custom role for one logical execution. A caller
-// without an existing snapshot (every new SDK/CLI/API execution) resolves from
-// the current pinned config; subsequent turns reuse the immutable snapshot.
-func resolveRunRole(env RunEnv, overrides *RunOverrides) error {
-	if overrides == nil {
-		return nil
-	}
-	if overrides.RequestedRole == "" {
-		switch overrides.ModelRole {
-		case "", config.SelectedModelTypeSmart, config.SelectedModelTypeFast,
-			config.SelectedModelTypeWorker, config.SelectedModelTypeReviewer:
-			return nil
-		default:
-			return fmt.Errorf("ModelRole %q is not a built-in role; use RequestedRole", overrides.ModelRole)
-		}
-	}
-	if overrides.ModelRole != "" {
-		return fmt.Errorf("custom RequestedRole cannot be combined with built-in ModelRole")
-	}
-	if overrides.SmartModel != "" {
-		return fmt.Errorf("custom RequestedRole cannot be combined with SmartModel")
-	}
-	if overrides.roleContract != nil {
-		if err := overrides.roleContract.Validate(); err != nil || overrides.roleContract.Name != overrides.RequestedRole {
-			return fmt.Errorf("invalid snapshot for requested role %q", overrides.RequestedRole)
-		}
-		return nil
-	}
-	cfg, _ := env.Config.Snapshot()
-	contract, err := agent.ResolveRoleContract(cfg, overrides.RequestedRole, nil)
-	if err != nil {
-		return fmt.Errorf("resolve custom role %q: %w", overrides.RequestedRole, err)
-	}
-	if overrides.ReasoningEffort != "" {
-		contract.Model.ReasoningEffort = overrides.ReasoningEffort
-	}
-	overrides.roleContract = contract.Clone()
-	return nil
 }
 
 // runRoleName is the requested role label used by resume/error diagnostics.
@@ -831,4 +779,41 @@ func shellQuoteRunRole(role string) string {
 		return "'" + strings.ReplaceAll(role, "'", `'\''`) + "'"
 	}
 	return role
+}
+
+func resolveRunRole(env RunEnv, overrides *RunOverrides) error {
+	if overrides == nil {
+		return nil
+	}
+	if overrides.RequestedRole == "" {
+		switch overrides.ModelRole {
+		case "", config.SelectedModelTypeSmart, config.SelectedModelTypeFast,
+			config.SelectedModelTypeWorker, config.SelectedModelTypeReviewer:
+			return nil
+		default:
+			return fmt.Errorf("ModelRole %q is not a built-in role; use RequestedRole", overrides.ModelRole)
+		}
+	}
+	if overrides.ModelRole != "" {
+		return fmt.Errorf("custom RequestedRole cannot be combined with built-in ModelRole")
+	}
+	if overrides.SmartModel != "" {
+		return fmt.Errorf("custom RequestedRole cannot be combined with SmartModel")
+	}
+	if overrides.RoleContract() != nil {
+		if err := overrides.RoleContract().Validate(); err != nil || overrides.RoleContract().Name != overrides.RequestedRole {
+			return fmt.Errorf("invalid snapshot for requested role %q", overrides.RequestedRole)
+		}
+		return nil
+	}
+	cfg, _ := env.Config.Snapshot()
+	contract, err := agent.ResolveRoleContract(cfg, overrides.RequestedRole, nil)
+	if err != nil {
+		return fmt.Errorf("resolve custom role %q: %w", overrides.RequestedRole, err)
+	}
+	if overrides.ReasoningEffort != "" {
+		contract.Model.ReasoningEffort = overrides.ReasoningEffort
+	}
+	overrides.SetRoleContract(contract.Clone())
+	return nil
 }
