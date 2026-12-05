@@ -439,18 +439,23 @@ func (l *cliLoop) nudgePhase() cliStepResult {
 // unless the reviewer pass already ran).
 func (l *cliLoop) runTodoNudgeTurn() (*RunResult, *bytes.Buffer, error) {
 	buffered, turnOutput := l.turnSink()
-	result, err := l.host.executeRun(l.ctx, RunRequest{
+	// The loop-private controls travel through the exported control API
+	// (design §3.3).
+	req := RunRequest{
 		Prompt: todoNudgePrompt, Overrides: l.turnOverrides, Mode: l.mode,
 		ContinueSessionID: l.sessionID,
 		Origin:            l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
-		HideSpinner:       l.hideSpinner,
-		captureResult:     true,
-		loopTurn:          true,
-		nudgeTurn:         true,
-		deferReviewer:     true,
-		reviewerConfig:    l.reviewerDone,
-		onSessionResolved: l.claim,
+		HideSpinner: l.hideSpinner,
+	}
+	req.SetLoopControls(RunLoopControls{
+		CaptureResult:     true,
+		LoopTurn:          true,
+		NudgeTurn:         true,
+		DeferReviewer:     true,
+		ReviewerConfig:    l.reviewerDone,
+		OnSessionResolved: l.claim,
 	})
+	result, err := l.host.executeRun(l.ctx, req)
 	if cliLoopTurnDoneSeam != nil {
 		cliLoopTurnDoneSeam()
 	}
@@ -834,3 +839,34 @@ func (l *cliLoop) noticePaced(state agent.CLIScopeState) {
 	fmt.Fprintf(l.errOut(), "rush run: session %q: the reaction turn failed (%v); retrying at %s\n",
 		l.sessionID, l.streak.failed, state.RetryAt.Format(time.RFC3339))
 }
+
+func (l *cliLoop) shouldRecoverEmptyReport(result *RunResult, err error) bool {
+	if result == nil || err == nil || strings.TrimSpace(result.FinalText) != "" || l.reportRetryRemaining <= 0 || !hasNoReplay(err) {
+		return false
+	}
+	if l.final != nil && strings.TrimSpace(l.final.FinalText) != "" {
+		return false
+	}
+	if resultToolCallCount(result) > 0 {
+		return true
+	}
+	for _, count := range l.tot.counts {
+		if count > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func resultToolCallCount(result *RunResult) int {
+	if result == nil {
+		return 0
+	}
+	count := 0
+	for _, call := range result.ToolCalls {
+		count += call.Count
+	}
+	return count
+}
+
+// runReportRecoveryTurn submits a fresh user turn, not a replay or Drain.

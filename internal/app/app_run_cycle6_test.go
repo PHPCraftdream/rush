@@ -15,6 +15,7 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy/providers/openaicompat"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -124,10 +125,10 @@ func TestExecuteRunSubscribesBeforeImmediateTerminalPublishJSON(t *testing.T) {
 	h := newCycle6RunApp(t)
 	probe := &cycle6MessageSubscriptionProbe{Service: h.app.Messages}
 	h.app.Messages = probe
-	executeRunBeforeTurnLaunchSeam = func() {
+	apprun.ExecuteRunBeforeTurnLaunchSeam = func() {
 		require.True(t, probe.subscribed.Load(), "the live message subscription must exist before the turn launches")
 	}
-	t.Cleanup(func() { executeRunBeforeTurnLaunchSeam = nil })
+	t.Cleanup(func() { apprun.ExecuteRunBeforeTurnLaunchSeam = nil })
 	result, err := h.app.ExecuteRun(context.Background(), RunRequest{
 		Prompt:            "answer immediately",
 		Mode:              RunModeJSON,

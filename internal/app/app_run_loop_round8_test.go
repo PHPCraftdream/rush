@@ -149,10 +149,12 @@ func TestExecuteRun_NonLoopCallerKeepsThePerTurnEndedReason(t *testing.T) {
 	})
 	writes := logEndedReasonWrites(t, h.app)
 
-	res, err := h.app.ExecuteRun(loopCtx(t), RunRequest{
+	round8Req := RunRequest{
 		Prompt: "do it", Mode: RunModeJSON, ContinueSessionID: h.sessionID,
-		Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true, captureResult: true,
-	})
+		Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	}
+	round8Req.SetLoopControls(RunLoopControls{CaptureResult: true})
+	res, err := h.app.ExecuteRun(loopCtx(t), round8Req)
 
 	require.NoError(t, err)
 	require.NotNil(t, res)

@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -268,12 +269,13 @@ func TestExecuteRunFreshReviewerCancellationKeepsExecutorAnswer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	h.beforeReviewerResponse = cancel
-	result, err := h.app.ExecuteRun(ctx, RunRequest{
+	captureReq := RunRequest{
 		Prompt: "do the thing", ContinueSessionID: sess.ID,
 		Overrides: RunOverrides{ModelRole: config.SelectedModelTypeSmart},
 		Mode:      RunModeJSON, Stdout: io.Discard, Stderr: io.Discard,
-		captureResult: true,
-	})
+	}
+	captureReq.SetLoopControls(RunLoopControls{CaptureResult: true})
+	result, err := h.app.ExecuteRun(ctx, captureReq)
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotNil(t, result)
 	require.Equal(t, sess.ID, result.SessionID)
@@ -436,7 +438,9 @@ func TestExecuteRunReviewerTurnUsesChildForEarlyPath(t *testing.T) {
 		Parts: []message.ContentPart{message.TextContent{Text: "PRIMARY REPORT"}},
 	})
 	require.NoError(t, err)
-	res, err := h.app.ExecuteRun(context.Background(), RunRequest{ContinueSessionID: sess.ID, Overrides: RunOverrides{}, Mode: RunModeJSON, Stdout: io.Discard, Stderr: io.Discard, captureResult: true, reviewerTurn: true, reviewerReport: "PRIMARY REPORT", reviewBasis: basis})
+	reportReq := RunRequest{ContinueSessionID: sess.ID, Overrides: RunOverrides{}, Mode: RunModeJSON, Stdout: io.Discard, Stderr: io.Discard}
+	reportReq.SetLoopControls(RunLoopControls{CaptureResult: true, ReviewerTurn: true, ReviewerReport: "PRIMARY REPORT", ReviewBasis: basis})
+	res, err := h.app.ExecuteRun(context.Background(), reportReq)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	require.Equal(t, sess.ID, res.SessionID)
@@ -504,12 +508,13 @@ func TestExecuteRunFreshReviewerRefusedWhenOwnerHoldsSession(t *testing.T) {
 			require.True(t, admitted)
 			defer h.app.AgentCoordinator.ReleaseExclusive(sess.ID, epoch, release)
 			require.NoError(t, holdCtx.Err())
-			_, err = h.app.ExecuteRun(context.Background(), RunRequest{
+			reviewReq := RunRequest{
 				ContinueSessionID: sess.ID, Overrides: RunOverrides{}, Mode: RunModeJSON,
-				Stdout: io.Discard, Stderr: io.Discard, captureResult: true,
+				Stdout: io.Discard, Stderr: io.Discard,
 				FailIfSessionBusy: tc.failIfBusy,
-				reviewerTurn:      true, reviewerReport: "PRIMARY ANSWER: untouched", reviewBasis: basis,
-			})
+			}
+			reviewReq.SetLoopControls(RunLoopControls{CaptureResult: true, ReviewerTurn: true, ReviewerReport: "PRIMARY ANSWER: untouched", ReviewBasis: basis})
+			_, err = h.app.ExecuteRun(context.Background(), reviewReq)
 			require.Error(t, err)
 			if tc.wantQueued {
 				require.ErrorIs(t, err, ErrRunQueued)
@@ -654,11 +659,11 @@ func TestExecuteRunReviewerPassFailFastSurvivesInterPhaseClaim(t *testing.T) {
 	}
 	sess := createModelOverrideSession(t, h.app, "reviewer-pass-fail-fast")
 
-	origSeam := executeRunBeforeTurnLaunchSeam
+	origSeam := apprun.ExecuteRunBeforeTurnLaunchSeam
 	var launches atomic.Int32
 	readyForB := make(chan struct{})
 	bClaimed := make(chan struct{})
-	executeRunBeforeTurnLaunchSeam = func() {
+	apprun.ExecuteRunBeforeTurnLaunchSeam = func() {
 		if launches.Add(1) == 2 {
 			// A's primary phase returned; the review turn is about to
 			// launch. Hold it here until B owns the session.
@@ -666,7 +671,7 @@ func TestExecuteRunReviewerPassFailFastSurvivesInterPhaseClaim(t *testing.T) {
 			<-bClaimed
 		}
 	}
-	t.Cleanup(func() { executeRunBeforeTurnLaunchSeam = origSeam })
+	t.Cleanup(func() { apprun.ExecuteRunBeforeTurnLaunchSeam = origSeam })
 
 	type runOutcome struct {
 		result *RunResult

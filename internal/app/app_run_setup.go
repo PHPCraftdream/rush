@@ -127,13 +127,13 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	if err := resolveRunRole(env, &overrides); err != nil {
 		return nil, cancel, nil, err
 	}
-	if overrides.roleContract != nil {
-		if overrides.ModelRole != "" || req.reviewerConfig || req.reviewerTurn {
+	if overrides.RoleContract() != nil {
+		if overrides.ModelRole != "" || req.LoopControls().ReviewerConfig || req.LoopControls().ReviewerTurn {
 			return nil, cancel, nil, errors.New("custom role cannot be combined with built-in role execution")
 		}
 	}
 	req.Overrides = overrides
-	req.Overrides.roleContract = overrides.roleContract.Clone()
+	req.Overrides.SetRoleContract(overrides.RoleContract().Clone())
 	hideSpinner := req.HideSpinner
 	smartModel := overrides.SmartModel
 	fastModel := overrides.FastModel
@@ -215,7 +215,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 			return nil, cancel, nil, fmt.Errorf("per-call credentials are not supported by this coordinator")
 		}
 		credsRunner = cr
-		if roleContract := overrides.roleContract; roleContract != nil && roleContract.Name != "" {
+		if roleContract := overrides.RoleContract(); roleContract != nil && roleContract.Name != "" {
 			if _, covered := req.Credentials.Models[agent.Role(roleContract.Name)]; !covered &&
 				!req.Credentials.AllowConfiguredRoleFallback {
 				return nil, cancel, nil, fmt.Errorf("credential set does not cover requested custom role %q", roleContract.Name)
@@ -454,7 +454,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		MaxAgentDepth:            maxAgentDepth,
 		AgentDepthSet:            true,
 		ModelRole:                overrides.ModelRole,
-		RoleContract:             overrides.roleContract.Clone(),
+		RoleContract:             overrides.RoleContract().Clone(),
 		TimeoutExtendsOnProgress: overrides.TimeoutExtendsOnProgress,
 		TimeoutHardCap:           overrides.TimeoutHardCap,
 		// R3-6: RunOverrides cannot distinguish "flag not passed" from
@@ -597,87 +597,6 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	}, nil
 }
 
-// RunEnv is child-owned by internal/app/apprun (env.go); this alias
-// preserves the root package's public identity.
-type RunEnv = apprun.RunEnv
-
-// (primary turn + review turn combined), not just the review phase.
-func (s *executeRunLoop) resetForReviewerPass(ctx context.Context) {
-	s.ctx = ctx
-	s.callResultRec = nil
-	s.eventOwner = nil
-	// R2-4: the cached terminal reconciliation belongs to the phase
-	// that built it. Its probe context derives from that phase's own
-	// ctx, and finish()'s defer has already fired its cancel, so a
-	// triple carried across the phase boundary would make the next
-	// finish() mistake the previous phase's terminal message for this
-	// one's and read usage off a dead context. Release and drop all
-	// three as one unit.
-	if s.cachedTerminalCancel != nil {
-		s.cachedTerminalCancel()
-	}
-	s.cachedTerminal = nil
-	s.cachedTerminalCtx = nil
-	s.cachedTerminalCancel = nil
-	s.finalText = ""
-	s.finalReason = ""
-	s.finalErrTitle = ""
-	s.finalErrDetails = ""
-	s.toolCallCounts = make(map[string]int)
-	s.seenToolCalls = make(map[string]bool)
-	// invocationToolCalls/invocationToolCallIDs deliberately survive the
-	// reset: the final envelope's tool_calls and the sub-agent reduction
-	// warning must span both phases (F8, 2026-09-22 audit).
-	s.messageReadBytes = make(map[string]int)
-	s.reconciliationDiagnostic = ""
-	s.baselineIDs = make(map[string]struct{})
-	s.baselineKnown = true
-	if existing, listErr := s.env.Messages().List(ctx, s.sess.ID); listErr != nil {
-		s.baselineKnown = false
-		slog.Warn("reviewer pass: failed to snapshot pre-review messages; terminal reconciliation will use live events", "session", s.sess.ID, "err", listErr)
-	} else {
-		for _, msg := range existing {
-			s.baselineIDs[msg.ID] = struct{}{}
-		}
-	}
-}
-
-// buildReviewerPassTurn assembles the review turn: the CallOptions of a
-// plain `rush run --role reviewer` invocation (reviewer model role,
-// sub-agents disabled — the same default an explicit --role reviewer gets
-// when --agents is unset) with the original call's budget/scope/timeout
-// constraints carried over so the review turn cannot escape the run's
-// declared cost/token/timeout ceiling, plus the runFn that invokes
-// RunWithOverrides with the configured Reviewer model. The fast override
-// stays nil: RunWithOverrides inherits the session's recorded fast slot
-// by itself.
-//
-// The review turn's toolset is read-only: with ModelRole=reviewer on the
-// CallOptions, buildTools applies applyCallReviewerReadOnly
-// (coordinator_tools_reviewer.go) and the review turn may only read files
-// (view, grep, glob, ls, git_read, the fs_* read tools and
-// read_delegation_transcript). It cannot write, run a shell command, spawn a
-// sub-agent, reach the network or ask a question, so a reviewer pass can
-// never mutate the workspace it is auditing.
-//
-// The returned context is the run ctx with the review CallOptions
-// attached (shadowing the primary call's), and with two inherited values
-// deliberately cleared:
-//   - WithSessionModelPersistence: the review is a one-off — a later
-//     `rush run --session <same-id>` must still resolve the session's
-//     normal smart model, so the reviewer override must never persist.
-//   - the reserved-ownership era token (fail-fast callers): the primary
-//     turn consumed or released that era, and the token is one-shot; an
-//     unclaimed leftover must not be stale-claimed into a dead epoch by
-//     the review turn — it is cleared so the review turn re-claims like
-//     any fresh call. R2-3: a fail-fast caller keeps that contract on
-//     the review turn too — FailIfSessionBusy is carried over from the
-//     primary options, so if another caller claims the session between
-//     the primary phase ending and the review turn being admitted, the
-//     mailbox's atomic submit check refuses the review call outright
-//     instead of queueing it behind the other owner for later execution,
-//     and ExecuteRun fails fast with an error wrapping
-//     agent.ErrSessionBusy rather than returning ErrRunQueued.
 func buildReviewerPassTurn(env RunEnv, ctx context.Context, primary *agent.CallOptions) (turnRunFunc, context.Context) {
 	reviewerCfg := env.Config.Config().Models[config.SelectedModelTypeReviewer]
 	reviewerOverride := &agent.ModelOverride{
