@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	batchsession "github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -756,4 +758,103 @@ func (c *coordinator) BuildInterruptCall(ctx context.Context, sessionID, prompt 
 		pinned = resolved
 	}
 	return c.buildCall(ctx, sessionID, prompt, pinned, attachments)
+}
+
+// startExecution delegates the driver start to the child-owned component.
+// A nil wiring is the flag-off no-op.
+func (w *finalizationWiring) startExecution(ctx context.Context, call SessionAgentCall) (context.Context, func(), error) {
+	if w == nil || w.FinalizationComponent == nil {
+		return ctx, func() {}, nil
+	}
+	return w.StartExecution(ctx, call)
+}
+
+// finalizationTurnTarget adapts the agent-root turnStream (exec/agentrun
+// domain) and the agent-owned wait/compose/seal hook to the child-owned
+// finalize.FinalizationTurnPort (2 members).
+type finalizationTurnTarget struct {
+	ts   *turnStream
+	deps FinalizationWaitDeps
+}
+
+func (t finalizationTurnTarget) HasExecution() bool { return t.ts != nil && t.ts.finalization != nil }
+
+func (t finalizationTurnTarget) Finalize(ctx context.Context) error {
+	return NewFinalizationFinalizeTurnHook(t.deps)(ctx, t.ts)
+}
+
+// finalizationWaitDeps projects the child component collaborators into the
+// agent-root FinalizationWaitDeps used by the FinalizeTurn hook.
+func (w *finalizationWiring) finalizationWaitDeps() FinalizationWaitDeps {
+	if w == nil || w.FinalizationComponent == nil {
+		return FinalizationWaitDeps{}
+	}
+	return FinalizationWaitDeps{
+		Settler:           w.Settler(),
+		PollInterval:      w.Poll(),
+		MaxRecompositions: -1,
+	}
+}
+
+// finalizeTurn is the driver exit from runTurn; the nil/legacy-turn policy
+// is child-owned (finalize.FinalizationComponent.FinalizeTurn).
+func (w *finalizationWiring) finalizeTurn(ctx context.Context, ts *turnStream) error {
+	if w == nil || w.FinalizationComponent == nil || ts == nil || ts.finalization == nil {
+		return nil
+	}
+	return w.FinalizeTurn(ctx, finalizationTurnTarget{ts: ts, deps: w.finalizationWaitDeps()})
+}
+
+// finalizationOnCancel is the cancellation entry from the coordinator
+// interrupt path; a nil wiring keeps it silent.
+func (c *coordinator) finalizationOnCancel(sessionID string) {
+	if w := c.finalizationWiring(); w != nil && w.FinalizationComponent != nil {
+		w.CancelSession(sessionID)
+	}
+}
+
+// finalizationWiring returns the wiring installed on the agent's coordinator.
+func (a *sessionAgent) finalizationWiring() *finalizationWiring {
+	if a == nil || a.coord == nil {
+		return nil
+	}
+	finalization, ok := a.coord.Finalization().(coordinatorFinalizationAdapter)
+	if !ok {
+		return nil
+	}
+	return finalization.f
+}
+
+// passThroughExecution adapts the wiring driver start to the entry
+// signature for calls that skip the root bind.
+func passThroughExecution(ctx context.Context, w *finalizationWiring, call SessionAgentCall) (context.Context, SessionAgentCall, func(), error) {
+	execCtx, unregister, err := w.startExecution(ctx, call)
+	return execCtx, call, unregister, err
+}
+
+// finalizationWiring returns the wiring installed on the coordinator.
+func (c *coordinator) finalizationWiring() *finalizationWiring {
+	if c == nil {
+		return nil
+	}
+	return c.finalization
+}
+
+// FinalizationWiringDeps carries everything the composition root (internal/app)
+// owns and the wiring needs. Enabled=false must produce a nil wiring and zero
+// side effects.
+type FinalizationWiringDeps struct {
+	Enabled     bool
+	Conn        *sql.DB
+	Messages    message.Service
+	NoticeStore *batchsession.SessionNoticeStore
+	DataDir     string
+	Install     *BatchInstall
+	// Authorities is the process-wide owner-to-authority registry the
+	// composition root builds once when the flag is on and also hands to
+	// the batch commit identity; the root bind registers the bound
+	// authority here so runner-side commits can admit without a call
+	// context. Optional for direct assembly, required by the root bind.
+	Authorities *FinalizationAuthorityRegistry
+	ResultGate  session.FinalizationTerminalGate
 }

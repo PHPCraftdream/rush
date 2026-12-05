@@ -2,22 +2,32 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	batchsession "github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -464,4 +474,395 @@ func (a *sessionAgent) runSummarizeSilent(ctx context.Context, sessionID string,
 
 func (a *sessionAgent) runSummarizeSilentForRecovery(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix, retainUserID string, maxOutputTokens int64, state *agentcall.CodexRecoveryState) error {
 	return turnstep.NewRecovery(a).RunSummarizeSilentForRecovery(ctx, sessionID, opts, smartModel, systemPromptPrefix, retainUserID, maxOutputTokens, state)
+}
+
+// SetBatchDriverClaimer wires the driver-marker store onto a coordinator
+// (internal/app composition root). Fails closed on nil receiver or store.
+func SetBatchDriverClaimer(c Coordinator, s batchflow.BatchDriverClaimer) error {
+	if c == nil {
+		return errors.New("batch driver claimer: nil coordinator")
+	}
+	if s == nil {
+		return errors.New("batch driver claimer: nil store")
+	}
+	co, ok := c.(*coordinator)
+	if !ok {
+		return errors.New("batch driver claimer: unsupported coordinator type")
+	}
+	co.batchDriverClaimer = s
+	return nil
+}
+
+// PscCoordinatorChildReactionFactsLate builds the production child
+// reaction facts for an App-level wiring site whose coordinator is
+// assigned AFTER the batch install is built: get is re-read on every
+// call, so a not-yet-bound coordinator reports the conservative answers
+// (scope open/incomplete; initial outcome kept) until it is. The outcome
+// half reuses coordinator.refreshSubAgentCompletion — the legacy release
+// path's refresh — so reaction-failure markers, the paused-question
+// delivery and the empty-final-text notice keep their existing
+// semantics.
+func PscCoordinatorChildReactionFactsLate(get func() Coordinator) state.BatchChildReactionFacts {
+	if get == nil {
+		return nil
+	}
+	return pscChildReactionFacts{
+		scope: func(ctx context.Context, childSessionID string) (CLIScopeState, error) {
+			c := get()
+			if c == nil {
+				return CLIScopeState{}, state.ErrChildScopeUnavailable
+			}
+			src, ok := c.(ReactionDebtSource)
+			if !ok {
+				return CLIScopeState{}, state.ErrChildScopeUnavailable
+			}
+			return src.CLIScope(ctx, childSessionID)
+		},
+		outcome: func(ctx context.Context, childSessionID string, initial batchdispatch.AsyncCompletion) (batchdispatch.AsyncCompletion, bool) {
+			cc, ok := get().(*coordinator)
+			if !ok || cc == nil {
+				return initial, false
+			}
+			return cc.refreshSubAgentCompletion(childSessionID, initial), true
+		},
+	}
+}
+
+// BindCoordinatorBatchRuntimeBindings binds one coordinator to its specific
+// runtime and provider-binding registry; no process-global provider lookup
+// is used, so separate App instances remain isolated.
+func BindCoordinatorBatchRuntimeBindings(c Coordinator, ingress BatchWorkIngress, controls BatchModelControl, diskBindings *DiskProviderRegistry, live ...*batchsession.BatchLiveReader) error {
+	if c == nil || ingress == nil || diskBindings == nil {
+		return errors.New("batch coordinator binding: coordinator, ingress and disk registry are required")
+	}
+	bind := &batchCoordinatorBinding{ingress: ingress, controls: controls, diskBindings: diskBindings}
+	if len(live) > 0 {
+		bind.live = live[0]
+	}
+	// Continuations resolve through the SAME App-owned manager, never a
+	// process global. The coordinator fields are written BEFORE the binding
+	// is published and only after the asynchronous tool builds started at
+	// construction have finished: those builds read diskCaps and bind.coord
+	// without a lock, so writing them while a build runs is a data race.
+	if cc, ok := c.(*coordinator); ok {
+		_ = cc.readyWg.Wait() // first build error is reported by its own path
+		cc.diskCaps = diskBindings
+		bind.coord = cc
+	}
+	coordinatorBatchBindings.Store(c, bind)
+	// The root agent is built before the batch install binds the manager,
+	// so propagate the registry onto it here too.
+	if cc, ok := c.(*coordinator); ok {
+		if cc.currentAgent != nil {
+			if sa, ok := cc.currentAgent.(*sessionAgent); ok {
+				sa.bindDiskCaps(diskBindings)
+			}
+		}
+	}
+	processBatchBinding.CompareAndSwap(nil, bind)
+	// MCP executor routing (R7a): names registered by the MCP family resolve
+	// through the MCP kind; every other name keeps the built-in mapping.
+	setBatchLeafKindOverride(func(tool string) (string, bool) {
+		if strings.HasPrefix(tool, "mcp_") {
+			return batchdispatch.KindMCP, true
+		}
+		return "", false
+	})
+	cliprovider.SetBridgeFallback(coordinatorBridgeFallback)
+	return nil
+}
+
+// SetCoordinatorSessionNoticeStore binds the retained SessionNoticeStore
+// onto a coordinator (internal/app composition root). The completion-notice
+// writers (supervision tick, reaction-chain marker, bg-shell done, held
+// child question) persist through it; nil store or coordinator is refused.
+func SetCoordinatorSessionNoticeStore(c Coordinator, s *batchsession.SessionNoticeStore) error {
+	if c == nil {
+		return errors.New("session notice store: nil coordinator")
+	}
+	if s == nil {
+		return errors.New("session notice store: nil store")
+	}
+	co, ok := c.(*coordinator)
+	if !ok {
+		return errors.New("session notice store: unsupported coordinator type")
+	}
+	co.noticeStore = s
+	return nil
+}
+
+// PsvBatchSupervisionArmingLate builds the production batch delivery
+// arming func for an app-level wiring site whose coordinator is assigned
+// AFTER the batch install is built (get is re-read on every call). The
+// returned func calls the late-bound coordinator's noteWorkStarted, which
+// already: exempts delegated children
+// (subAgentDrivers), resolves config + per-call CallOptions
+// (--no-supervision / --supervision-interval) from the PASSED ctx, is
+// idempotent for an already-armed session, and resumes a paused session
+// with fresh backoff (legacy new-work resume semantics). A not-yet-bound
+// or non-concrete coordinator is a silent no-op, matching
+// PscCoordinatorChildReactionFactsLate's late-binding discipline.
+func PsvBatchSupervisionArmingLate(get func() Coordinator) func(context.Context, string) {
+	return func(ctx context.Context, owner string) {
+		if get == nil || owner == "" {
+			return
+		}
+		cc, ok := get().(*coordinator)
+		if !ok || cc == nil {
+			return
+		}
+		cc.noteWorkStarted(ctx, owner)
+	}
+}
+
+// SetCoordinatorSessionCredentialRequirementStore binds the optional durable,
+// secret-free marker store used to preserve credential boundaries across restarts.
+func SetCoordinatorSessionCredentialRequirementStore(c Coordinator, store session.SessionCredentialRequirementStore) error {
+	if c == nil {
+		return errors.New("session credential requirement store: nil coordinator")
+	}
+	if store == nil {
+		return errors.New("session credential requirement store: nil store")
+	}
+	co, ok := c.(*coordinator)
+	if !ok {
+		return errors.New("session credential requirement store: unsupported coordinator type")
+	}
+	co.credentialReqs = store
+	return nil
+}
+
+// SetCoordinatorExecutionRequirementStore wires the durable
+// session-execution-fence store onto a coordinator (internal/app
+// composition root), mirroring the SetBatchDriverClaimer setter pattern.
+func SetCoordinatorExecutionRequirementStore(c Coordinator, store session.SessionExecutionRequirementStore) error {
+	if c == nil {
+		return errors.New("execution requirement store: nil coordinator")
+	}
+	if store == nil {
+		return errors.New("execution requirement store: nil store")
+	}
+	co, ok := c.(*coordinator)
+	if !ok {
+		return errors.New("execution requirement store: unsupported coordinator type")
+	}
+	co.execReqs = store
+	return nil
+}
+
+// SetCoordinatorDiskCapabilityManager binds an App-owned capability
+// manager onto an already-constructed coordinator, mirroring what
+// BindCoordinatorBatchRuntimeBindings does for a batch-runtime install:
+// the coordinator field AND the already-built root agent both get the
+// registry (the root agent is constructed inside NewCoordinator, before
+// this bind, so its SessionAgentOptions.diskCaps was nil). internal/app's
+// InitCoderAgent calls this for an ephemeral flag-ON App (dataDir == "",
+// no batch runtime install) so continuations resolve bindings through the
+// SAME registry that app_run_setup.go's per-call BindCallDiskProvider
+// bound against. Fails closed on nil arguments or a non-standard
+// coordinator.
+func SetCoordinatorDiskCapabilityManager(c Coordinator, caps *DiskProviderRegistry) error {
+	if c == nil {
+		return errors.New("disk capability manager: nil coordinator")
+	}
+	if caps == nil {
+		return errors.New("disk capability manager: nil registry")
+	}
+	co, ok := c.(*coordinator)
+	if !ok {
+		return errors.New("disk capability manager: unsupported coordinator type")
+	}
+	_ = co.readyWg.Wait() // in-flight asynchronous tool builds read diskCaps unlocked
+	co.diskCaps = caps
+	if sa, ok := co.currentAgent.(*sessionAgent); ok {
+		sa.bindDiskCaps(caps)
+	}
+	return nil
+}
+
+// SetCoordinatorFinalizationWiring builds the finalization wiring from deps
+// and binds it to the concrete coordinator. A disabled flag builds nothing
+// and binds nothing; a partially installable configuration fails closed.
+func SetCoordinatorFinalizationWiring(c Coordinator, deps FinalizationWiringDeps) error {
+	if !deps.Enabled {
+		return nil
+	}
+	if c == nil {
+		return fmt.Errorf("finalization wiring: nil coordinator")
+	}
+	co, ok := c.(*coordinator)
+	if !ok {
+		return fmt.Errorf("finalization wiring: unsupported coordinator type %T", c)
+	}
+	w, err := newFinalizationWiring(deps, co)
+	if err != nil {
+		return err
+	}
+	co.finalization = w
+	slog.Info("Finalization wiring installed", "session_poll", w.Poll().String())
+	return nil
+}
+
+// ---- moved from root drain_component.go (file removed; bodies and comments verbatim; db/modelkit/drainctl imports added; service-package alias spelled `session` per this file's imports) ----
+
+// drainHost is the narrow coordinator surface the drain/reaction/arbiter
+// component needs (the wakeComponent pattern: the component never holds the
+// raw *coordinator, only this host).
+type drainHost interface {
+	coordinatorIsNil() bool
+	arbiter() *arbiter
+	driverHints() *batchDriverHints
+	sessionNoticeStore() *batchsession.SessionNoticeStore
+	driverMarkerStore() batchflow.BatchDriverClaimer
+	sessionsService() session.Service
+	persistentMode() bool
+	backgroundPendingCompletions(sessionID string) bool
+	// chainGuardMarker executes the reaction-chain guard's marker half, moved
+	// to the child reaction component (#114).
+	chainGuardMarker(ctx context.Context, sessionID string)
+	openOnceWakeSchedules(ctx context.Context, sessionID string) ([]db.WakeSchedule, error)
+	startRecheckTicker()
+	batchCutoverFacts() BatchCutoverFacts
+	batchCutoverReactionStore() *batchsession.BatchStore
+	readTurnFactsBatch(ctx context.Context, facts BatchCutoverFacts, sessionID string, f TurnFacts) (TurnFacts, error)
+	recoverBatchScopeDeadCandidates(ctx context.Context, sessionID string)
+	clearSleepAll(sessionID string)
+	addToRecheckSet(sessionID string)
+	isUnauthorized(err error) bool
+	refreshAfterUnauthorized(ctx context.Context, providerID string) bool
+	publishReauthenticate(providerID string)
+}
+
+type (
+	drainComponent       struct{ host drainHost }
+	coordinatorDrainHost struct{ coordinator *coordinator }
+)
+
+func newDrainComponent(c *coordinator) *drainComponent {
+	return &drainComponent{host: coordinatorDrainHost{coordinator: c}}
+}
+
+func (h coordinatorDrainHost) coordinatorIsNil() bool { return h.coordinator == nil }
+func (h coordinatorDrainHost) arbiter() *arbiter      { return &h.coordinator.arb }
+func (h coordinatorDrainHost) driverHints() *batchDriverHints {
+	return h.coordinator.driverHints
+}
+
+func (h coordinatorDrainHost) sessionNoticeStore() *batchsession.SessionNoticeStore {
+	return h.coordinator.sessionNoticeStore()
+}
+
+func (h coordinatorDrainHost) driverMarkerStore() batchflow.BatchDriverClaimer {
+	return newBatchCutoverGlueComponent(h.coordinator).driverMarkerStore()
+}
+
+func (h coordinatorDrainHost) sessionsService() session.Service { return h.coordinator.sessions }
+
+func (h coordinatorDrainHost) persistentMode() bool { return h.coordinator.persistentMode.Load() }
+
+func (h coordinatorDrainHost) backgroundPendingCompletions(sessionID string) bool {
+	return h.coordinator.background != nil && h.coordinator.background.PendingCompletionsOwned(sessionID) > 0
+}
+
+func (h coordinatorDrainHost) openOnceWakeSchedules(ctx context.Context, sessionID string) ([]db.WakeSchedule, error) {
+	return h.coordinator.openOnceWakeSchedules(ctx, sessionID)
+}
+func (h coordinatorDrainHost) startRecheckTicker() { h.coordinator.StartRecheckTicker() }
+func (h coordinatorDrainHost) chainGuardMarker(ctx context.Context, sessionID string) {
+	newReactionComponent(h.coordinator).ChainGuardMarker(ctx, sessionID)
+}
+
+func (h coordinatorDrainHost) batchCutoverFacts() BatchCutoverFacts {
+	return coordinatorBatchCutoverFacts(h.coordinator)
+}
+
+func (h coordinatorDrainHost) batchCutoverReactionStore() *batchsession.BatchStore {
+	return batchCutoverReactionStore(h.coordinator)
+}
+
+func (h coordinatorDrainHost) readTurnFactsBatch(ctx context.Context, facts BatchCutoverFacts, sessionID string, f TurnFacts) (TurnFacts, error) {
+	return h.coordinator.readTurnFactsBatch(ctx, facts, sessionID, f)
+}
+
+func (h coordinatorDrainHost) recoverBatchScopeDeadCandidates(ctx context.Context, sessionID string) {
+	recoverBatchScopeDeadCandidates(ctx, h.coordinator, sessionID)
+}
+
+func (h coordinatorDrainHost) clearSleepAll(sessionID string) { h.coordinator.clearSleepAll(sessionID) }
+
+func (h coordinatorDrainHost) addToRecheckSet(sessionID string) {
+	h.coordinator.addToRecheckSet(sessionID)
+}
+
+func (h coordinatorDrainHost) isUnauthorized(err error) bool {
+	return modelkit.IsUnauthorized(err)
+}
+
+func (h coordinatorDrainHost) refreshAfterUnauthorized(ctx context.Context, providerID string) bool {
+	return h.coordinator.refreshAfterUnauthorized(ctx, providerID)
+}
+
+func (h coordinatorDrainHost) publishReauthenticate(providerID string) {
+	h.coordinator.publishReauthenticate(providerID)
+}
+
+// drainAttemptExempt and the account/verdict/terminal/pacing bodies moved to
+// drainctl (AccountAttempt, ExecuteAccountVerdict, AttemptTerminal,
+// NoteDrainRefused, PaceUnreacted), and the drainComponent's accounting /
+// refusal / pacing / delegation / bg-shell methods moved to the child
+// drainctl.DrainComponent over the child-owned DrainPort; what stays here
+// are the record-level sessionAgent epilogue, the coordinator delegates and
+// the root-implemented port adapter below.
+
+// coordinatorDrainCtlPort is the root-implemented adapter: the unexported
+// drainHost surface, spelled with the child DrainPort's exported member
+// names, folded here (no new root file, no shim package). It satisfies
+// drainctl.DrainPort structurally.
+type coordinatorDrainCtlPort struct{ host drainHost }
+
+func (h coordinatorDrainCtlPort) CoordinatorIsNil() bool { return h.host.coordinatorIsNil() }
+func (h coordinatorDrainCtlPort) Arbiter() *drainctl.Arbiter {
+	return h.host.arbiter()
+}
+
+func (h coordinatorDrainCtlPort) SessionsService() session.Service {
+	return h.host.sessionsService()
+}
+
+func (h coordinatorDrainCtlPort) BatchCutoverFacts() agentcall.BatchCutoverFacts {
+	return h.host.batchCutoverFacts()
+}
+
+func (h coordinatorDrainCtlPort) AddToRecheckSet(sessionID string) {
+	h.host.addToRecheckSet(sessionID)
+}
+
+func (h coordinatorDrainCtlPort) IsExternalDriver(sessionID string) bool {
+	return h.host.driverHints().IsExternalDriver(sessionID)
+}
+
+func (h coordinatorDrainCtlPort) HintSeqOf(sessionID string) uint64 {
+	return h.host.driverHints().HintSeqOf(sessionID)
+}
+
+func (h coordinatorDrainCtlPort) IsUnauthorized(err error) bool {
+	return h.host.isUnauthorized(err)
+}
+
+func (h coordinatorDrainCtlPort) RefreshAfterUnauthorized(ctx context.Context, providerID string) bool {
+	return h.host.refreshAfterUnauthorized(ctx, providerID)
+}
+
+func (h coordinatorDrainCtlPort) PublishReauthenticate(providerID string) {
+	h.host.publishReauthenticate(providerID)
+}
+
+func (h coordinatorDrainCtlPort) RedactURLs(s string) string { return modelkit.RedactNetworkURLs(s) }
+
+// newDrainCtlComponentFromHost builds the child drain component over the
+// root host adapter; RedactURLs is injected because modelkit sits above the
+// drainctl package (drainctl -> modelkit -> batchflow -> batchlife ->
+// drainctl would be an import cycle).
+func newDrainCtlComponentFromHost(h drainHost) *drainctl.DrainComponent {
+	return &drainctl.DrainComponent{Port: coordinatorDrainCtlPort{host: h}, RedactURLs: modelkit.RedactNetworkURLs}
 }
