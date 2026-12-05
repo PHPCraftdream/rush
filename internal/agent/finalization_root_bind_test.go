@@ -17,7 +17,7 @@ func newRootBindFixture(t *testing.T) (fakeEnv, *sessionAgent, *finalizationWiri
 	coord := &coordinator{currentAgent: a}
 	w, err := newFinalizationWiring(finalizationWiringDepsOn(env), coord)
 	require.NoError(t, err)
-	w.authorities = NewFinalizationAuthorityRegistry()
+	w.SetAuthorities(NewFinalizationAuthorityRegistry())
 	coord.finalization = w
 	a.coord = coord
 	return env, a, w
@@ -61,16 +61,16 @@ func TestFinalizationRootBindCreatesRecordAndCarriesAuthority(t *testing.T) {
 	require.Contains(t, requirement.Authorities, identity)
 	require.NotNil(t, session.CaptureAgentFinalizationContext(execCtx).Requirement())
 
-	require.NotNil(t, w.authorities.Lookup("session"))
-	require.Nil(t, w.authorities.Lookup("other"))
+	require.NotNil(t, w.Authorities().Lookup("session"))
+	require.Nil(t, w.Authorities().Lookup("other"))
 
 	// The registered execution is cancellable through the coordinator
 	// interrupt while the cleanup has not run yet.
-	w.hooks.OnCancel("session")
+	w.CancelSession("session")
 	requireFinalizationCancelled(t, exec.Gate, true)
 
 	cleanup()
-	require.Nil(t, w.authorities.Lookup("session"))
+	require.Nil(t, w.Authorities().Lookup("session"))
 }
 
 // TestFinalizationRootBindRetiresStaleActiveBeforeBind proves the root bind
@@ -143,7 +143,7 @@ func TestFinalizationRootBindAcceptedLogicalCallFallsBackLegacy(t *testing.T) {
 	require.Nil(t, session.CaptureAgentFinalizationContext(execCtx).Requirement())
 	require.Nil(t, got.FinalizationAuthorities.Requirement())
 	require.Nil(t, finalizationExecutionFor(execCtx, got))
-	require.Nil(t, w.authorities.Lookup("session"))
+	require.Nil(t, w.Authorities().Lookup("session"))
 
 	var rows int
 	require.NoError(t, env.conn.QueryRowContext(t.Context(),
@@ -197,7 +197,7 @@ func TestFinalizationRootBindCleanupMarksCancelledOnCanceledContext(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, "cancelled", record.Phase)
 	require.EqualValues(t, 1, record.Revision)
-	require.Nil(t, w.authorities.Lookup("session"))
+	require.Nil(t, w.Authorities().Lookup("session"))
 }
 
 // TestFinalizationRootBindRefusesWithoutRegistry proves the root bind fails
@@ -205,7 +205,7 @@ func TestFinalizationRootBindCleanupMarksCancelledOnCanceledContext(t *testing.T
 // durable records.
 func TestFinalizationRootBindRefusesWithoutRegistry(t *testing.T) {
 	env, a, w := newRootBindFixture(t)
-	w.authorities = nil
+	w.SetAuthorities(nil)
 
 	_, _, _, err := a.startExecution(t.Context(), SessionAgentCall{
 		SessionID: "session", LogicalCallID: "logical",
