@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -27,30 +28,30 @@ func TestFinishMarksUnconfirmedDrainEndTurnCanceledInJSON_R13_2(t *testing.T) {
 	aRecorder.RecordConfirmed(aMsg.ID)
 	bRecorder := agent.NewCallResultRecorder()
 	hookExitReason := new(string)
-	loop := &executeRunLoop{
-		env:                   h.app.runEnv(),
-		host:                  h.app.loopHost(),
-		sess:                  h.sess,
-		ctx:                   context.Background(),
-		mode:                  RunModeJSON,
-		stdout:                io.Discard,
-		stderr:                io.Discard,
-		stopSpinner:           func() {},
-		runStart:              time.Now().Add(-time.Second),
-		hookExitReason:        hookExitReason,
-		baselineIDs:           map[string]struct{}{},
-		baselineKnown:         true,
-		toolCallCounts:        map[string]int{},
-		overrides:             RunOverrides{StripJSONFences: true},
-		finalReason:           string(message.FinishReasonEndTurn),
-		finalText:             `B's live partial text {"ok":true}`,
-		invocationToolCalls:   map[string]int{},
-		invocationToolCallIDs: map[string]struct{}{},
-		callResultRec:         aRecorder,
-		eventOwner:            bRecorder,
-	}
+	loop := apprun.NewRunLoop(apprun.RunConstruction{
+		Env:                   h.app.runEnv(),
+		Host:                  h.app.loopHost(),
+		Sess:                  h.sess,
+		Ctx:                   context.Background(),
+		Mode:                  RunModeJSON,
+		Stdout:                io.Discard,
+		Stderr:                io.Discard,
+		StopSpinner:           func() {},
+		RunStart:              time.Now().Add(-time.Second),
+		HookExitReason:        hookExitReason,
+		BaselineIDs:           map[string]struct{}{},
+		BaselineKnown:         true,
+		ToolCallCounts:        map[string]int{},
+		Overrides:             RunOverrides{StripJSONFences: true},
+		FinalReason:           string(message.FinishReasonEndTurn),
+		FinalText:             `B's live partial text {"ok":true}`,
+		InvocationToolCalls:   map[string]int{},
+		InvocationToolCallIDs: map[string]struct{}{},
+		CallResultRec:         aRecorder,
+		EventOwner:            bRecorder,
+	})
 
-	result, err := loop.finish(context.Canceled)
+	result, err := loop.Finish(context.Canceled)
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotNil(t, result)
 	require.Equal(t, "canceled", result.ExitReason)

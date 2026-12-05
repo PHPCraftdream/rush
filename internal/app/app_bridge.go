@@ -24,6 +24,38 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
+// C4/C5 (design §3.6): the run request/overrides type cluster and the
+// terminal-reconciliation cluster moved to the apprun package (request.go,
+// reconcile.go); these identity aliases keep every existing root reference
+// and external pin compiling.
+type (
+	// RunEnv is child-owned by internal/app/apprun (env.go); this alias
+	// preserves the root package's public identity.
+	RunEnv                 = apprun.RunEnv
+	RunMode                = apprun.RunMode
+	RunRequest             = apprun.RunRequest
+	RunOverrides           = apprun.RunOverrides
+	RunLoopControls        = apprun.RunLoopControls
+	terminalReconciliation = apprun.TerminalReconciliation
+)
+
+// C4 (design §3.6): the RunMode constants are pinned by sdk/sdk.go and
+// internal/serve/cmd/run as app.RunMode*; type aliases do not carry
+// constants, so the root re-declares them over the child values.
+const (
+	RunModeTerse  = apprun.RunModeTerse
+	RunModeStream = apprun.RunModeStream
+	RunModeJSON   = apprun.RunModeJSON
+)
+
+// C5: continuationChainText moved to apprun (reconcile.go); this forwarder
+// keeps the root unit test callers unchanged.
+var continuationChainText = apprun.ContinuationChainText
+
+// C7: reviewerToolCalls moved to apprun (run_loop.go); this forwarder
+// keeps the root reviewer-outcome callers unchanged.
+var reviewerToolCalls = apprun.ReviewerToolCalls
+
 // Maintenance limits retain their original package-private locations. The
 // appbatch provider closes over these values and reads them on demand.
 var (
@@ -65,7 +97,7 @@ func runOnFinishHook(hook, sessionID, exitReason string, cost float64, tokens in
 }
 
 // Thin same-name private wrappers over the Sh2 run-cluster free functions,
-// kept so cliLoop/executeRunLoop call sites and tests stay unchanged.
+// kept so cliLoop/RunLoop call sites and tests stay unchanged.
 func (app *App) resolveSession(ctx context.Context, continueSessionID string, useLast bool) (coresession.Session, error) {
 	return apprun.ResolveSession(app.gateParams(), ctx, continueSessionID, useLast)
 }
@@ -119,7 +151,7 @@ func (app *App) reconcileTerminalMessage(
 	ownID string,
 	ownIDs map[string]struct{},
 ) (terminalReconciliation, error) {
-	return reconcileTerminalMessage(app.runEnv(), ctx, sessionID, baselineIDs, baselineKnown, runStart, ownID, ownIDs)
+	return apprun.ReconcileTerminalMessage(app.runEnv(), ctx, sessionID, baselineIDs, baselineKnown, runStart, ownID, ownIDs)
 }
 
 func (app *App) collectSubAgentOutputs(ctx context.Context, parentSessionID string) []SubAgentOutput {
@@ -455,7 +487,7 @@ func (app *App) releaseBatchRuntimeGate(ctx context.Context, stillBusy bool, rec
 }
 
 // Temporary bridge declarations (LoopHost seam and turnRunFunc); deleted by design lanes D2-3/D2-4.
-// LoopHost is the pipeline seam the run loops (cliLoop, executeRunLoop) call
+// LoopHost is the pipeline seam the run loops (cliLoop, RunLoop) call
 // back through: free-function-shaped methods over a RunEnv captured by the
 // implementation. Unexported by design; package-app tests may use it.
 type LoopHost interface {
@@ -509,7 +541,7 @@ func (h *loopHost) attachReview(ctx context.Context, final *RunResult, sessionID
 }
 
 func (h *loopHost) reconcileTerminalMessage(ctx context.Context, sessionID string, baselineIDs map[string]struct{}, baselineKnown bool, runStart time.Time, ownID string, ownIDs map[string]struct{}) (terminalReconciliation, error) {
-	return reconcileTerminalMessage(h.env, ctx, sessionID, baselineIDs, baselineKnown, runStart, ownID, ownIDs)
+	return apprun.ReconcileTerminalMessage(h.env, ctx, sessionID, baselineIDs, baselineKnown, runStart, ownID, ownIDs)
 }
 
 func (h *loopHost) collectSubAgentOutputs(ctx context.Context, parentSessionID string) []SubAgentOutput {
@@ -636,3 +668,55 @@ var (
 	drainOutcomeError           = review.DrainOutcomeError
 	retryStalledReviewerPass    = review.RetryStalledReviewerPass
 )
+
+// C7 (design §3.1): the loopHost adapter implements the child-owned
+// apprun.LoopHost exported method set alongside the root lowercase set
+// (distinct methods, no conflict). apprun.NewRunLoop's host field and the
+// moved RunLoop methods call this set.
+func (h *loopHost) ExecuteRun(ctx context.Context, req RunRequest) (*RunResult, error) {
+	return executeRun(h.env, ctx, req)
+}
+
+func (h *loopHost) DrainPendingBeforeRun(ctx context.Context, sessionID string) error {
+	return apprun.DrainPendingBeforeRun(runGateParams(h.env), ctx, sessionID)
+}
+
+func (h *loopHost) WaitLocalOwnerReleased(ctx context.Context, sessionID string) error {
+	return apprun.WaitLocalOwnerReleased(runGateParams(h.env), ctx, sessionID)
+}
+
+func (h *loopHost) CaptureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
+	return apprun.CaptureReviewBasis(runGateParams(h.env), ctx, role, prompt, start)
+}
+
+func (h *loopHost) AttachReview(ctx context.Context, final *RunResult, sessionID, reviewText string, stderr io.Writer) {
+	attachReview(h.env, ctx, final, sessionID, reviewText, stderr)
+}
+
+func (h *loopHost) ReconcileTerminalMessage(ctx context.Context, sessionID string, baselineIDs map[string]struct{}, baselineKnown bool, runStart time.Time, ownID string, ownIDs map[string]struct{}) (terminalReconciliation, error) {
+	return apprun.ReconcileTerminalMessage(h.env, ctx, sessionID, baselineIDs, baselineKnown, runStart, ownID, ownIDs)
+}
+
+func (h *loopHost) CollectSubAgentOutputs(ctx context.Context, parentSessionID string) []SubAgentOutput {
+	return collectSubAgentOutputs(h.env, ctx, parentSessionID)
+}
+
+func (h *loopHost) SubAgentSummaryStats(ctx context.Context, parentSessionID string) (count int, totalChars int) {
+	return subAgentSummaryStats(h.env, ctx, parentSessionID)
+}
+
+func (h *loopHost) FindOrphanPartial(ctx context.Context, sessionID string) *RecoveredPartial {
+	return findOrphanPartial(h.env, ctx, sessionID)
+}
+
+func (h *loopHost) BatchCutoverWriter() *sql.DB {
+	return h.env.BatchCutoverWriter()
+}
+
+func (h *loopHost) BatchCutoverReader(writer *sql.DB) *sql.DB {
+	return h.env.BatchCutoverReader(writer)
+}
+
+func (h *loopHost) BatchFinishedWork(ctx context.Context, sessionID string) ([]appbatch.QuotaWorkRow, bool, error) {
+	return h.env.BatchFinishedWork(ctx, sessionID)
+}

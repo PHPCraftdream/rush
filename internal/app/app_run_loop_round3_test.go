@@ -114,15 +114,15 @@ func TestExecuteRun_DrainTurnNeverRunsTheReviewerPass(t *testing.T) {
 	rh.seedDebt()
 
 	var out syncBuffer
-	res, err := rh.app.ExecuteRun(sessionprompt.WithDrainCall(sessionprompt.WithBackgroundJobNotice(ctx)), RunRequest{
+	drainReq := RunRequest{
 		Overrides:         RunOverrides{ModelRole: config.SelectedModelTypeSmart, Origin: message.OriginCLI},
 		Mode:              RunModeJSON,
 		ContinueSessionID: rh.sessionID,
 		Origin:            message.OriginCLI,
 		Stdout:            &out,
-		captureResult:     true,
-		drainTurn:         true,
-	})
+	}
+	drainReq.SetLoopControls(RunLoopControls{CaptureResult: true, DrainTurn: true})
+	res, err := rh.app.ExecuteRun(sessionprompt.WithDrainCall(sessionprompt.WithBackgroundJobNotice(ctx)), drainReq)
 
 	require.NoError(t, err)
 	require.NotNil(t, res)

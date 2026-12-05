@@ -44,12 +44,12 @@ func TestResolveRunRoleUsesNewPublishedConfigForEachExecution(t *testing.T) {
 	require.NoError(t, a.config.SetCustomRole(config.ScopeWorkspace, "writer", config.CustomRoleUpdate{Model: config.SelectedModel{Provider: "openaicompat", Model: "m1"}}))
 	first := &RunOverrides{RequestedRole: "writer"}
 	require.NoError(t, a.resolveRunRole(first))
-	require.Equal(t, "m1", first.roleContract.Model.Model)
+	require.Equal(t, "m1", first.RoleContract().Model.Model)
 	require.NoError(t, a.config.SetCustomRole(config.ScopeWorkspace, "writer", config.CustomRoleUpdate{Model: config.SelectedModel{Provider: "openaicompat", Model: "m2"}}))
 	second := &RunOverrides{RequestedRole: "writer"}
 	require.NoError(t, a.resolveRunRole(second))
-	require.Equal(t, "m2", second.roleContract.Model.Model)
-	require.Equal(t, "m1", first.roleContract.Model.Model)
+	require.Equal(t, "m2", second.RoleContract().Model.Model)
+	require.Equal(t, "m1", first.RoleContract().Model.Model)
 }
 
 func TestRoleContractSnapshotIsDeepCopied(t *testing.T) {
@@ -74,6 +74,6 @@ func TestResolveRunRolePreservesExplicitDelegationPolicy(t *testing.T) {
 		overrides := &RunOverrides{RequestedRole: "policy-profile", DisableSubAgents: disabled}
 		require.NoError(t, a.resolveRunRole(overrides))
 		require.Equal(t, disabled, overrides.DisableSubAgents, "model-profile selection must preserve the caller's delegation policy")
-		require.NotNil(t, overrides.roleContract)
+		require.NotNil(t, overrides.RoleContract())
 	}
 }

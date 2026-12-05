@@ -90,6 +90,8 @@ func TestRunLoop_MidRunModelSlotChangeSurvivesTheReminderTurn(t *testing.T) {
 // REVERT CHECK: without nudgeTurn in mutationFree() this returns false and
 // the test fails.
 func TestRunRequest_NudgeTurnIsMutationFree(t *testing.T) {
-	require.True(t, RunRequest{nudgeTurn: true}.mutationFree())
-	require.False(t, RunRequest{}.mutationFree())
+	nudgeReq := RunRequest{}
+	nudgeReq.SetLoopControls(RunLoopControls{NudgeTurn: true})
+	require.True(t, nudgeReq.MutationFree())
+	require.False(t, RunRequest{}.MutationFree())
 }

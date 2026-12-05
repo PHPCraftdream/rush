@@ -61,11 +61,13 @@ func TestExecuteRunReviewerDeadlineClassification(t *testing.T) {
 					return nil, context.DeadlineExceeded
 				},
 			}
-			res, err := h.app.ExecuteRun(ctx, RunRequest{
+			boundaryReq := RunRequest{
 				Prompt: "review", ContinueSessionID: sess.ID, Mode: RunModeJSON,
 				Overrides: RunOverrides{ModelRole: config.SelectedModelTypeReviewer},
-				Stdout:    io.Discard, Stderr: io.Discard, HideSpinner: true, reviewerTurn: true,
-			})
+				Stdout:    io.Discard, Stderr: io.Discard, HideSpinner: true,
+			}
+			boundaryReq.SetLoopControls(RunLoopControls{ReviewerTurn: true})
+			res, err := h.app.ExecuteRun(ctx, boundaryReq)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.NotNil(t, res)
 			var timeoutErr *RunTimeoutError
