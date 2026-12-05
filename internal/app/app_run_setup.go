@@ -127,13 +127,13 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	if err := resolveRunRole(env, &overrides); err != nil {
 		return nil, cancel, nil, err
 	}
-	if overrides.roleContract != nil {
-		if overrides.ModelRole != "" || req.reviewerConfig || req.reviewerTurn {
+	if overrides.RoleContract() != nil {
+		if overrides.ModelRole != "" || req.LoopControls().ReviewerConfig || req.LoopControls().ReviewerTurn {
 			return nil, cancel, nil, errors.New("custom role cannot be combined with built-in role execution")
 		}
 	}
 	req.Overrides = overrides
-	req.Overrides.roleContract = overrides.roleContract.Clone()
+	req.Overrides.SetRoleContract(overrides.RoleContract().Clone())
 	hideSpinner := req.HideSpinner
 	smartModel := overrides.SmartModel
 	fastModel := overrides.FastModel
@@ -215,7 +215,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 			return nil, cancel, nil, fmt.Errorf("per-call credentials are not supported by this coordinator")
 		}
 		credsRunner = cr
-		if roleContract := overrides.roleContract; roleContract != nil && roleContract.Name != "" {
+		if roleContract := overrides.RoleContract(); roleContract != nil && roleContract.Name != "" {
 			if _, covered := req.Credentials.Models[agent.Role(roleContract.Name)]; !covered &&
 				!req.Credentials.AllowConfiguredRoleFallback {
 				return nil, cancel, nil, fmt.Errorf("credential set does not cover requested custom role %q", roleContract.Name)
@@ -454,7 +454,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		MaxAgentDepth:            maxAgentDepth,
 		AgentDepthSet:            true,
 		ModelRole:                overrides.ModelRole,
-		RoleContract:             overrides.roleContract.Clone(),
+		RoleContract:             overrides.RoleContract().Clone(),
 		TimeoutExtendsOnProgress: overrides.TimeoutExtendsOnProgress,
 		TimeoutHardCap:           overrides.TimeoutHardCap,
 		// R3-6: RunOverrides cannot distinguish "flag not passed" from
@@ -595,51 +595,6 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		providerIntent:         explicitSessionExecutionProviderIntent(overrides.DiskProvider),
 		callBindingRelease:     callBindingRelease,
 	}, nil
-}
-
-// RunEnv is child-owned by internal/app/apprun (env.go); this alias
-// preserves the root package's public identity.
-type RunEnv = apprun.RunEnv
-
-// (primary turn + review turn combined), not just the review phase.
-func (s *executeRunLoop) resetForReviewerPass(ctx context.Context) {
-	s.ctx = ctx
-	s.callResultRec = nil
-	s.eventOwner = nil
-	// R2-4: the cached terminal reconciliation belongs to the phase
-	// that built it. Its probe context derives from that phase's own
-	// ctx, and finish()'s defer has already fired its cancel, so a
-	// triple carried across the phase boundary would make the next
-	// finish() mistake the previous phase's terminal message for this
-	// one's and read usage off a dead context. Release and drop all
-	// three as one unit.
-	if s.cachedTerminalCancel != nil {
-		s.cachedTerminalCancel()
-	}
-	s.cachedTerminal = nil
-	s.cachedTerminalCtx = nil
-	s.cachedTerminalCancel = nil
-	s.finalText = ""
-	s.finalReason = ""
-	s.finalErrTitle = ""
-	s.finalErrDetails = ""
-	s.toolCallCounts = make(map[string]int)
-	s.seenToolCalls = make(map[string]bool)
-	// invocationToolCalls/invocationToolCallIDs deliberately survive the
-	// reset: the final envelope's tool_calls and the sub-agent reduction
-	// warning must span both phases (F8, 2026-09-22 audit).
-	s.messageReadBytes = make(map[string]int)
-	s.reconciliationDiagnostic = ""
-	s.baselineIDs = make(map[string]struct{})
-	s.baselineKnown = true
-	if existing, listErr := s.env.Messages().List(ctx, s.sess.ID); listErr != nil {
-		s.baselineKnown = false
-		slog.Warn("reviewer pass: failed to snapshot pre-review messages; terminal reconciliation will use live events", "session", s.sess.ID, "err", listErr)
-	} else {
-		for _, msg := range existing {
-			s.baselineIDs[msg.ID] = struct{}{}
-		}
-	}
 }
 
 // buildReviewerPassTurn assembles the review turn: the CallOptions of a

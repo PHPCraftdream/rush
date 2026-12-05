@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -66,37 +67,36 @@ func TestFinishRejectsSupersededRecorderRowAsAuthoritative_R12_1(t *testing.T) {
 	bRecorder := agent.NewCallResultRecorder()
 
 	hookExitReason := new(string)
-	loop := &executeRunLoop{
-		env:            h.app.runEnv(),
-		host:           h.app.loopHost(),
-		sess:           h.sess,
-		ctx:            context.Background(),
-		mode:           RunModeJSON,
-		stdout:         io.Discard,
-		stderr:         io.Discard,
-		stopSpinner:    func() {},
-		runStart:       time.Now().Add(-time.Second),
-		hookExitReason: hookExitReason,
-
-		baselineIDs:    map[string]struct{}{},
-		baselineKnown:  true,
-		toolCallCounts: map[string]int{},
+	loop := apprun.NewRunLoop(apprun.RunConstruction{
+		Env:            h.app.runEnv(),
+		Host:           h.app.loopHost(),
+		Sess:           h.sess,
+		Ctx:            context.Background(),
+		Mode:           RunModeJSON,
+		Stdout:         io.Discard,
+		Stderr:         io.Discard,
+		StopSpinner:    func() {},
+		RunStart:       time.Now().Add(-time.Second),
+		HookExitReason: hookExitReason,
+		BaselineIDs:    map[string]struct{}{},
+		BaselineKnown:  true,
+		ToolCallCounts: map[string]int{},
 
 		// Leftover from B's own live end_turn event, accepted earlier by
 		// handleMessageEvent while eventOwner was already B -- exactly
 		// what a real durable-drain replacement publishing its own
 		// end_turn live event would have left in place.
-		finalReason: string(message.FinishReasonEndTurn),
-		finalText:   "B's live, not-yet-durably-confirmed text",
+		FinalReason: string(message.FinishReasonEndTurn),
+		FinalText:   "B's live, not-yet-durably-confirmed text",
 
-		invocationToolCalls:   map[string]int{},
-		invocationToolCallIDs: map[string]struct{}{},
+		InvocationToolCalls:   map[string]int{},
+		InvocationToolCallIDs: map[string]struct{}{},
 
-		callResultRec: aRecorder,
-		eventOwner:    bRecorder,
-	}
+		CallResultRec: aRecorder,
+		EventOwner:    bRecorder,
+	})
 
-	result, err := loop.finish(context.Canceled)
+	result, err := loop.Finish(context.Canceled)
 
 	// The fabricated-success symptom (pre-fix) is specifically a NIL error
 	// with a clean end_turn envelope -- buildRunResult's ExitReason still
@@ -127,30 +127,27 @@ func TestFinishAcceptsOwnRecorderRowAsAuthoritative(t *testing.T) {
 	recorder.RecordConfirmed(msg.ID)
 
 	hookExitReason := new(string)
-	loop := &executeRunLoop{
-		env:            h.app.runEnv(),
-		host:           h.app.loopHost(),
-		sess:           h.sess,
-		ctx:            context.Background(),
-		mode:           RunModeJSON,
-		stdout:         io.Discard,
-		stderr:         io.Discard,
-		stopSpinner:    func() {},
-		runStart:       time.Now().Add(-time.Second),
-		hookExitReason: hookExitReason,
+	loop := apprun.NewRunLoop(apprun.RunConstruction{
+		Env:                   h.app.runEnv(),
+		Host:                  h.app.loopHost(),
+		Sess:                  h.sess,
+		Ctx:                   context.Background(),
+		Mode:                  RunModeJSON,
+		Stdout:                io.Discard,
+		Stderr:                io.Discard,
+		StopSpinner:           func() {},
+		RunStart:              time.Now().Add(-time.Second),
+		HookExitReason:        hookExitReason,
+		BaselineIDs:           map[string]struct{}{},
+		BaselineKnown:         true,
+		ToolCallCounts:        map[string]int{},
+		InvocationToolCalls:   map[string]int{},
+		InvocationToolCallIDs: map[string]struct{}{},
+		CallResultRec:         recorder,
+		EventOwner:            recorder,
+	})
 
-		baselineIDs:    map[string]struct{}{},
-		baselineKnown:  true,
-		toolCallCounts: map[string]int{},
-
-		invocationToolCalls:   map[string]int{},
-		invocationToolCallIDs: map[string]struct{}{},
-
-		callResultRec: recorder,
-		eventOwner:    recorder,
-	}
-
-	result, err := loop.finish(context.Canceled)
+	result, err := loop.Finish(context.Canceled)
 
 	require.NoError(t, err, "the ordinary no-handoff case must still resolve a committed row as authoritative")
 	require.NotNil(t, result)

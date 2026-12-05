@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
@@ -44,11 +45,11 @@ func TestRunTimeoutCommittedDrainAnswerAdopted(t *testing.T) {
 		// its committed done result and its return: no sleeps, the cause
 		// is installed synchronously at the done-case seam.
 		h.seedDebt()
-		executeRunDoneCaseSeam = func() {
+		apprun.ExecuteRunDoneCaseSeam = func() {
 			cancelRun(&agent.RunTimeoutCause{Duration: time.Minute, Source: "--timeout"})
 		}
 	})
-	t.Cleanup(func() { executeRunDoneCaseSeam = nil })
+	t.Cleanup(func() { apprun.ExecuteRunDoneCaseSeam = nil })
 
 	res, out, err := h.run(runCtx, RunOverrides{ModelRole: config.SelectedModelTypeSmart})
 	var timeoutErr *RunTimeoutError

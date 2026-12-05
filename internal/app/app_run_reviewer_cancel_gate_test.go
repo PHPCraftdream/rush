@@ -80,28 +80,3 @@ func TestExecuteRunReviewerPassGateRefusesCanceledParent(t *testing.T) {
 	// Usage must come from a live context.
 	require.Positive(t, out.result.Usage.DeltaTokens)
 }
-
-// TestResetForReviewerPassClearsCachedTerminalTriple pins R2-4's "reset
-// clears cache/context/cancel as one unit" requirement: a terminal
-// reconciliation triple cached by the primary phase must not survive
-// resetForReviewerPass. Its probe context derives from the primary
-// phase's own (already canceled) ctx and finish()'s defer has already
-// fired its cancel, so reset must RELEASE the stale probe context — not
-// merely drop the reference — and drop all three fields together.
-func TestResetForReviewerPassClearsCachedTerminalTriple(t *testing.T) {
-	h := newReviewerPassApp(t, true)
-	sess := createModelOverrideSession(t, h.app, "reset-triple")
-	loop := &executeRunLoop{env: h.app.runEnv(), host: h.app.loopHost(), sess: sess}
-
-	probeCtx, probeCancel := context.WithCancel(context.Background())
-	loop.cachedTerminal = &terminalReconciliation{}
-	loop.cachedTerminalCtx = probeCtx
-	loop.cachedTerminalCancel = probeCancel
-
-	loop.resetForReviewerPass(context.Background())
-
-	require.Nil(t, loop.cachedTerminal)
-	require.Nil(t, loop.cachedTerminalCtx)
-	require.Nil(t, loop.cachedTerminalCancel)
-	require.ErrorIs(t, probeCtx.Err(), context.Canceled)
-}
