@@ -12,6 +12,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
@@ -775,6 +776,48 @@ func InitializePrompt(cfg *config.ConfigStore) (string, error) {
 }
 
 var _ agentcall.CoordinatorPort = (*coordinator)(nil)
+
+// finalizationWiring is the agent-root wrapper around the child-owned
+// finalize.FinalizationComponent (task 225 finalwiring lane): the component
+// type, its state and the wiring implementation live in the finalize child
+// package; this root type only embeds the component and carries the root
+// receiver adapters (bindRootFinalization over *sessionAgent, the
+// turnStream-backed FinalizeTurn entry and the thin driver-start delegate).
+type finalizationWiring struct {
+	*finalize.FinalizationComponent
+}
+
+// newFinalizationWiring assembles the wiring from the composition-root deps.
+// A disabled flag yields a nil wiring with no side effects; a partially
+// installable configuration fails closed. The durable scope/read-facts
+// implementation, the execution create/start and the finalize-turn/cancel
+// policy are child-owned; this root function only bridges the root-owned
+// deps (install holds, authority registry) and the coordinator-resolving
+// BindScope hook into the child component ports.
+func newFinalizationWiring(deps FinalizationWiringDeps, coord *coordinator) (*finalizationWiring, error) {
+	if !deps.Enabled {
+		return nil, nil
+	}
+	scopeFacts, err := newFinalizationScopeFactsAdapter(deps)
+	if err != nil {
+		return nil, err
+	}
+	component, err := finalize.NewFinalizationComponent(finalize.FinalizationComponentDeps{
+		Conn:        deps.Conn,
+		Messages:    deps.Messages,
+		NoticeStore: deps.NoticeStore,
+		DataDir:     deps.DataDir,
+		Authorities: deps.Authorities,
+		ResultGate:  deps.ResultGate,
+		BindScope:   finalizationBindScopeFor(coord),
+		ScopeFacts:  scopeFacts,
+		Poll:        defaultFinalizationPollInterval,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &finalizationWiring{FinalizationComponent: component}, nil
+}
 
 // Coordinator-side implementation of tools.AwaitControl — the await_tasks
 // tool (#1270): the top-level agent's way to fall asleep while it has live

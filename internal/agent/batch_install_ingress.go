@@ -11,6 +11,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
@@ -30,6 +31,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionbatch "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 )
@@ -783,3 +785,62 @@ func (c *coordinator) rebuiltChildQuestionState(ctx context.Context, sessionID s
 
 // Durable run-queue call rebuild and execution for the RunQueuePump.
 // Extracted from coordinator_interrupt.go — pure code move, bodies unchanged.
+
+// batchRootHoldSourceAdapter adapts the agent-root disk cluster
+// (DiskProviderRegistry/diskCapabilityManager and
+// BatchRootLeaseStore/batchRootLeaseStore) to the child-owned
+// finalize.BatchRootHoldSource port. The disk cluster files are reshaped by
+// another lane and were not edited here; this adapter is the only reach-in.
+type batchRootHoldSourceAdapter struct {
+	leases *BatchRootLeaseStore
+	caps   *DiskProviderRegistry
+}
+
+func (a batchRootHoldSourceAdapter) OwnerKeys(kinds ...finalize.BatchRootHoldOwnerKind) []finalize.BatchRootHoldOwnerKey {
+	rootKinds := make([]diskOwnerKind, len(kinds))
+	for i, kind := range kinds {
+		rootKinds[i] = diskOwnerKind(kind)
+	}
+	keys := diskOwnerKeysOfKind(a.caps, rootKinds...)
+	out := make([]finalize.BatchRootHoldOwnerKey, len(keys))
+	for i, key := range keys {
+		out[i] = finalize.BatchRootHoldOwnerKey{
+			Kind:     finalize.BatchRootHoldOwnerKind(key.kind),
+			Instance: key.instance,
+		}
+	}
+	return out
+}
+
+func (a batchRootHoldSourceAdapter) LeaseRoots() map[jobbatch.ID]struct{} {
+	return batchRootLeaseRoots(a.leases)
+}
+
+func (a batchRootHoldSourceAdapter) OwnerForRoot(root jobbatch.ID) string {
+	return a.leases.OwnerForRoot(root)
+}
+
+// NewFinalizationBatchRootHoldsProviderForInstall wires the provider to one
+// installed batch runtime: live holds come from install.DiskBindings and
+// attribution from install.RootLeases — the lease ledger the install's
+// acquire call sites record owners into. RunnerHandle and any ownerFor
+// delegate are no longer consulted. All fields are nil-guarded: a nil
+// install or a dormant install (nil registries) fails closed at call time,
+// never panics.
+func NewFinalizationBatchRootHoldsProviderForInstall(install *BatchInstall) session.FinalizationHoldsProvider {
+	var leases *BatchRootLeaseStore
+	var caps *DiskProviderRegistry
+	if install != nil {
+		leases, caps = install.RootLeases, install.DiskBindings
+	}
+	return NewFinalizationBatchRootHoldsProvider(leases, caps)
+}
+
+// NewFinalizationTrackedProcessHoldsProvider counts the tracked process
+// trees; the body is child-owned by
+// runtime/batch/batchcore/finalize.NewFinalizationTrackedProcessHoldsProvider
+// (task 225 finalwiring lane), including its full no-self-deadlock evidence
+// comment. This agent-root function keeps the outside-package identity.
+func NewFinalizationTrackedProcessHoldsProvider() session.FinalizationHoldsProvider {
+	return finalize.NewFinalizationTrackedProcessHoldsProvider()
+}
