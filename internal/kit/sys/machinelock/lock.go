@@ -276,8 +276,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	started := time.Now()
 	result := make(chan error, 1)
 	go func() { result <- cmd.Wait() }()
-	idleSince := started
-	last := processProgress(cmd.Process.Pid)
+	idle := newIdleTracker(started, processProgress(cmd.Process.Pid), options.Idle)
 	warned := time.Time{}
 	diagnosed := false
 	var timeoutAt time.Time
@@ -291,10 +290,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 		default:
 		}
 		progress := processProgress(cmd.Process.Pid)
-		if progress != last {
-			last, idleSince = progress, time.Now()
-		}
-		stuck := time.Since(idleSince) >= options.Idle || (!timeoutAt.IsZero() && time.Now().After(timeoutAt))
+		stuck := idle.expired(time.Now(), progress) || (!timeoutAt.IsZero() && time.Now().After(timeoutAt))
 		if stuck {
 			if !diagnosed {
 				diagnosed = true
