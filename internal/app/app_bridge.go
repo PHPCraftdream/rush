@@ -29,6 +29,8 @@ import (
 // reconcile.go); these identity aliases keep every existing root reference
 // and external pin compiling.
 type (
+	// RunEnv is child-owned by internal/app/apprun (env.go); this alias
+	// preserves the root package's public identity.
 	RunEnv                 = apprun.RunEnv
 	RunMode                = apprun.RunMode
 	RunRequest             = apprun.RunRequest
@@ -95,7 +97,7 @@ func runOnFinishHook(hook, sessionID, exitReason string, cost float64, tokens in
 }
 
 // Thin same-name private wrappers over the Sh2 run-cluster free functions,
-// kept so cliLoop/executeRunLoop call sites and tests stay unchanged.
+// kept so cliLoop/RunLoop call sites and tests stay unchanged.
 func (app *App) resolveSession(ctx context.Context, continueSessionID string, useLast bool) (coresession.Session, error) {
 	return apprun.ResolveSession(app.gateParams(), ctx, continueSessionID, useLast)
 }
@@ -485,7 +487,7 @@ func (app *App) releaseBatchRuntimeGate(ctx context.Context, stillBusy bool, rec
 }
 
 // Temporary bridge declarations (LoopHost seam and turnRunFunc); deleted by design lanes D2-3/D2-4.
-// LoopHost is the pipeline seam the run loops (cliLoop, executeRunLoop) call
+// LoopHost is the pipeline seam the run loops (cliLoop, RunLoop) call
 // back through: free-function-shaped methods over a RunEnv captured by the
 // implementation. Unexported by design; package-app tests may use it.
 type LoopHost interface {

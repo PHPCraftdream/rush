@@ -27,7 +27,7 @@ func (m *resetProbeMessages) List(ctx context.Context, sessionID string) ([]mess
 // clears cache/context/cancel as one unit" requirement: a terminal
 // reconciliation triple cached by the primary phase must not survive
 // ResetForReviewerPass. Its probe context derives from the primary
-// phase's own (already canceled) ctx and finish()'s defer has already
+// phase's own (already canceled) ctx and Finish()'s defer has already
 // fired its cancel, so reset must RELEASE the stale probe context — not
 // merely drop the reference — and drop all three fields together.
 func TestResetForReviewerPassClearsCachedTerminalTriple(t *testing.T) {

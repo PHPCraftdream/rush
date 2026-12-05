@@ -20,8 +20,33 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// ResetForReviewerPass zeroes the per-phase tracking state (plus a fresh
-// baselineIDs snapshot) between the primary and review turns.
+// ResetForReviewerPass re-arms the per-phase tracking state for the
+// review turn: the tracking maps and final-envelope strings go back to
+// zero values, and baselineIDs is re-snapshotted from a FRESH
+// Messages.List so ReconcileTerminalMessage treats the review turn's own
+// assistant message as the run's new terminal one (the primary turn's
+// messages are all in the baseline now).
+//
+// ctx IS the review turn's context (buildReviewerPassTurn's reviewCtx,
+// carrying ModelRole=reviewer / DisableSubAgents=true and cleared model
+// persistence plus reserved ownership), and it must also become s.ctx:
+// RunTurnPhase launches its turn with `go review.RunAgentTurnRecovered(s.ctx,
+// ...)`, so without this assignment the review turn would execute under
+// the PRIMARY phase's context — keeping the orchestrator's smart-role
+// CallOptions (worker-delegation toolset) and the stale reserved-
+// ownership token instead of the reviewer's isolation.
+//
+// The reassignment is race-free: RunTurnPhase is synchronous and has
+// already returned when this runs (the caller reaches the reviewer gate
+// only after the primary RunTurnPhase returned), and the turn goroutine
+// reads s.ctx exactly once, at `go` statement evaluation time — every
+// later read of s.ctx happens on this same goroutine, strictly after.
+// The primary phase's message subscription (created under the old ctx)
+// stays valid: it is canceled only by ExecuteRun's own defer, and the
+// run ctx is an ancestor of reviewCtx.
+//
+// runStart/tokensBefore/costBefore are deliberately NOT reset: the final
+// envelope's cost/token/duration numbers must cover the WHOLE invocation
 // (primary turn + review turn combined), not just the review phase.
 func (s *RunLoop) ResetForReviewerPass(ctx context.Context) {
 	s.ctx = ctx
@@ -106,6 +131,7 @@ func (s *RunLoop) adoptDrainIdentity(completion DrainCompletion) bool {
 	return true
 }
 
+// finish builds the final envelope/error from runErr plus whatever
 // finalText/finalReason/toolCallCounts have accumulated via messageEvents
 // so far, and is the sole return point for a completed run. Extracted
 // (task #421/P0-1) from the body of `case result := <-done:` so BOTH that
@@ -392,31 +418,3 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 	*s.hookExitReason = "stop"
 	return nil, nil
 }
-
-// resetForReviewerPass re-arms the per-phase tracking state for the
-// review turn: the tracking maps and final-envelope strings go back to
-// zero values, and baselineIDs is re-snapshotted from a FRESH
-// Messages.List so reconcileTerminalMessage treats the review turn's own
-// assistant message as the run's new terminal one (the primary turn's
-// messages are all in the baseline now).
-//
-// ctx IS the review turn's context (buildReviewerPassTurn's reviewCtx,
-// carrying ModelRole=reviewer / DisableSubAgents=true and cleared model
-// persistence plus reserved ownership), and it must also become s.ctx:
-// runTurnPhase launches its turn with `go review.RunAgentTurnRecovered(s.ctx,
-// ...)`, so without this assignment the review turn would execute under
-// the PRIMARY phase's context — keeping the orchestrator's smart-role
-// CallOptions (worker-delegation toolset) and the stale reserved-
-// ownership token instead of the reviewer's isolation.
-//
-// The reassignment is race-free: runTurnPhase is synchronous and has
-// already returned when this runs (the caller reaches the reviewer gate
-// only after the primary runTurnPhase returned), and the turn goroutine
-// reads s.ctx exactly once, at `go` statement evaluation time — every
-// later read of s.ctx happens on this same goroutine, strictly after.
-// The primary phase's message subscription (created under the old ctx)
-// stays valid: it is canceled only by ExecuteRun's own defer, and the
-// run ctx is an ancestor of reviewCtx.
-//
-// runStart/tokensBefore/costBefore are deliberately NOT reset: the final
-// envelope's cost/token/duration numbers must cover the WHOLE invocation

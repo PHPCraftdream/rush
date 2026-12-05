@@ -597,6 +597,42 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	}, nil
 }
 
+// buildReviewerPassTurn assembles the review turn: the CallOptions of a
+// plain `rush run --role reviewer` invocation (reviewer model role,
+// sub-agents disabled — the same default an explicit --role reviewer gets
+// when --agents is unset) with the original call's budget/scope/timeout
+// constraints carried over so the review turn cannot escape the run's
+// declared cost/token/timeout ceiling, plus the runFn that invokes
+// RunWithOverrides with the configured Reviewer model. The fast override
+// stays nil: RunWithOverrides inherits the session's recorded fast slot
+// by itself.
+//
+// The review turn's toolset is read-only: with ModelRole=reviewer on the
+// CallOptions, buildTools applies applyCallReviewerReadOnly
+// (coordinator_tools_reviewer.go) and the review turn may only read files
+// (view, grep, glob, ls, git_read, the fs_* read tools and
+// read_delegation_transcript). It cannot write, run a shell command, spawn a
+// sub-agent, reach the network or ask a question, so a reviewer pass can
+// never mutate the workspace it is auditing.
+//
+// The returned context is the run ctx with the review CallOptions
+// attached (shadowing the primary call's), and with two inherited values
+// deliberately cleared:
+//   - WithSessionModelPersistence: the review is a one-off — a later
+//     `rush run --session <same-id>` must still resolve the session's
+//     normal smart model, so the reviewer override must never persist.
+//   - the reserved-ownership era token (fail-fast callers): the primary
+//     turn consumed or released that era, and the token is one-shot; an
+//     unclaimed leftover must not be stale-claimed into a dead epoch by
+//     the review turn — it is cleared so the review turn re-claims like
+//     any fresh call. R2-3: a fail-fast caller keeps that contract on
+//     the review turn too — FailIfSessionBusy is carried over from the
+//     primary options, so if another caller claims the session between
+//     the primary phase ending and the review turn being admitted, the
+//     mailbox's atomic submit check refuses the review call outright
+//     instead of queueing it behind the other owner for later execution,
+//     and ExecuteRun fails fast with an error wrapping
+//     agent.ErrSessionBusy rather than returning ErrRunQueued.
 func buildReviewerPassTurn(env RunEnv, ctx context.Context, primary *agent.CallOptions) (turnRunFunc, context.Context) {
 	reviewerCfg := env.Config.Config().Models[config.SelectedModelTypeReviewer]
 	reviewerOverride := &agent.ModelOverride{

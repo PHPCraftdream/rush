@@ -1,9 +1,11 @@
 // The ExecuteRun event loop as a reusable single-turn phase, plus the
 // reviewer pass that re-enters that phase on the Reviewer model after a
-// clean --role smart run. Moved from the root app package at C7 (design
-// §5): the phase body is a verbatim extraction from ExecuteRun with the
-// per-invocation state carried on RunLoop. Root callers use the exported
-// construction/phase API of §3.8.
+// clean --role smart run. The phase body (RunTurnPhase and the
+// handleMessageEvent/drainMessageEvents/finish methods) is a verbatim
+// extraction from the root app_run.go's executeRun — same order, same comments,
+// with the per-invocation state it read as closures moved onto
+// RunLoop — so a run that does not hit the reviewer-pass gate
+// behaves exactly as before the split.
 
 package apprun
 
@@ -31,7 +33,7 @@ import (
 // (2s) used by usageBySession and the finish-phase best-effort writes.
 const loopCleanupTimeout = 2 * time.Second
 
-// reviewerToolCalls counts the tool calls the REVIEW turn made itself: the
+// ReviewerToolCalls counts the tool calls the REVIEW turn made itself: the
 // ToolCall parts of assistant rows that come after the LAST user row
 // carrying review.ReviewerPassMarker (the review prompt). Whatever the
 // orchestrator's earlier turns called is deliberately excluded — a pass has
@@ -87,12 +89,12 @@ func (s *RunLoop) usageBySession() (message.UsageReport, error) {
 	return s.env.Messages().UsageBySession(ctx, s.sess.ID)
 }
 
-// executeRunLoop carries the state ExecuteRun's event loop reads, split
+// RunLoop carries the state ExecuteRun's event loop reads, split
 // into per-invocation fields (identical across both phases) and
-// per-phase tracking fields (reset by resetForReviewerPass). The struct
+// per-phase tracking fields (reset by ResetForReviewerPass). The struct
 // exists so the select loop can run twice in one ExecuteRun call — once
 // for the primary turn, once for the review turn — with the review
-// turn's finish() result becoming ExecuteRun's own return value.
+// turn's Finish() result becoming ExecuteRun's own return value.
 type RunLoop struct {
 	// Immutable for the whole invocation (both phases).
 	env            RunEnv
@@ -119,7 +121,7 @@ type RunLoop struct {
 	// running last.
 	hookExitReason *string
 
-	// Per-phase tracking state. resetForReviewerPass zeroes these (plus a
+	// Per-phase tracking state. ResetForReviewerPass zeroes these (plus a
 	// fresh baselineIDs snapshot) between the primary and review turns.
 	// canceledAfterCommit and the invocationToolCalls/invocationToolCallIDs
 	// inventory are excluded: the first is read after the reset, the second
@@ -148,7 +150,7 @@ type RunLoop struct {
 
 	// invocationToolCalls is the run-wide tool-call inventory: it spans
 	// BOTH phases (primary turn + review turn) and is deliberately NOT
-	// reset by resetForReviewerPass, so cost/duration/tool_calls keep
+	// reset by ResetForReviewerPass, so cost/duration/tool_calls keep
 	// covering the whole invocation (F8, 2026-09-22 audit).
 	// invocationToolCallIDs deduplicates by tool-call ID across phases.
 	invocationToolCalls   map[string]int
@@ -159,7 +161,7 @@ type RunLoop struct {
 	cachedTerminalCancel context.CancelFunc
 
 	// callResultRec is this phase's call-result recorder (R8-3): armed
-	// fresh at the top of runTurnPhase, carried on the ctx the turn
+	// fresh at the top of RunTurnPhase, carried on the ctx the turn
 	// goroutine runs under, and read back by both reconcileTerminalMessage
 	// call sites to scope reconciliation to THIS phase's own runInternal
 	// invocation instead of any newer, not-in-baseline row.
@@ -167,7 +169,7 @@ type RunLoop struct {
 	eventOwner    *agent.CallResultRecorder
 }
 
-// runTurnPhase runs one "snapshot baseline → subscribe (if needed) →
+// RunTurnPhase runs one "snapshot baseline → subscribe (if needed) →
 // startTurn → select-loop → finish" cycle — the whole body ExecuteRun
 // used to inline — and returns its finish() result. Extracted verbatim so
 // ExecuteRun can run it twice: once for the primary turn and, when the
@@ -188,7 +190,7 @@ func (s *RunLoop) RunTurnPhase(prompt string, runFn turnRunFunc) (*review.RunRes
 	// Snapshot the pre-turn messages and subscribe before launching the
 	// turn. The message broker is live-only; a fast provider can publish
 	// and finish before a later subscriber exists. The second (reviewer)
-	// phase re-snapshots the baseline via resetForReviewerPass and reuses
+	// phase re-snapshots the baseline via ResetForReviewerPass and reuses
 	// the first phase's subscription: it is still open — the run's ctx has
 	// not been canceled between phases — and the re-fenced baselineIDs
 	// mean only the review turn's own messages read as new.
@@ -442,7 +444,7 @@ func (s *RunLoop) handleMessageEvent(event pubsub.Event[message.Message]) error 
 		// R5-3 (2026-09-22 audit): nothing is published per message.
 		// Publishing here put the primary's text on stdout before the
 		// reviewer gate decided, so an auto-reviewed run emitted
-		// "PRIMARYREVIEW\n" concatenated. flushTerseOutput prints the
+		// "PRIMARYREVIEW\n" concatenated. FlushTerseOutput prints the
 		// single selected final result once, after the gate.
 	case RunModeStream:
 		content := msg.FullText()
@@ -488,7 +490,7 @@ func (s *RunLoop) drainMessageEvents() error {
 // mergeReconciledToolCalls folds one phase's reconciled tool inventory
 // into the run-wide accounting (F8, 2026-09-22 audit). finish used to
 // REPLACE toolCallCounts with the current phase's reconciled counts, so
-// after resetForReviewerPass zeroed them the final envelope's tool_calls
+// after ResetForReviewerPass zeroed them the final envelope's tool_calls
 // covered the review turn alone and the primary phase's calls
 // disappeared — including from the sub-agent reduction warning. Calls
 // with an ID are deduplicated across phases; ID-less calls cannot be
@@ -519,7 +521,7 @@ func (s *RunLoop) mergeReconciledToolCalls(reconciled TerminalReconciliation) {
 // when THIS phase contributed nothing (F8 residual, 2026-09-22 round-9
 // audit): an early return here for the empty case used to skip that
 // aliasing step too, so a reviewer refused before its own first assistant
-// row — reconciliation then fails outright, since resetForReviewerPass's
+// row — reconciliation then fails outright, since ResetForReviewerPass's
 // baseline already fences out every primary-phase row — left
 // toolCallCounts pointing at the (still-empty, freshly reset) per-phase
 // map forever, wiping the primary phase's already-reconciled inventory
@@ -541,7 +543,7 @@ func (s *RunLoop) ensureInvocationToolInventory() {
 	}
 }
 
-// flushTerseOutput prints the run's buffered terse output exactly once,
+// FlushTerseOutput prints the run's buffered terse output exactly once,
 // after ExecuteRun has selected the single final result: the primary's
 // own for a run without the reviewer pass, the review turn's conclusion
 // otherwise. Publishing per finished message instead put the primary's
@@ -672,8 +674,7 @@ func (l *RunLoop) SetFinalText(text string) {
 	l.finalText = text
 }
 
-// Finish runs the finish phase and returns its result (exported for the
-// root rewrite of the r12_1/round13 loop-literal tests).
+// Finish runs final envelope finalization and returns its result.
 func (l *RunLoop) Finish(runErr error) (*review.RunResult, error) {
 	return l.finish(runErr)
 }

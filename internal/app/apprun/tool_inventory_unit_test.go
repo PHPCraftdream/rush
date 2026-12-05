@@ -37,8 +37,8 @@ func TestMergeReconciledToolCallsDeduplicatesAcrossPhases(t *testing.T) {
 // not just the (genuinely empty) folding loop. A reviewer refused before
 // its own first assistant row (e.g. a peak-hours or provider-config
 // refusal at turn start) never creates any message at all, so
-// reconciliation fails outright and finish() falls back to this function
-// with an empty per-phase toolCallCounts (resetForReviewerPass zeroed it).
+// reconciliation fails outright and Finish() falls back to this function
+// with an empty per-phase toolCallCounts (ResetForReviewerPass zeroed it).
 // The early return then left toolCallCounts pointing at that empty map
 // forever, wiping the primary phase's already-reconciled inventory out of
 // the final envelope instead of merely adding nothing to it.
@@ -50,7 +50,7 @@ func TestFoldLiveToolCallCountsAliasesInventoryEvenWhenPhaseContributedNothing(t
 		ToolCallByID: map[string]string{"c1": "view"},
 	})
 
-	// Reviewer phase: resetForReviewerPass zeroed toolCallCounts, and the
+	// Reviewer phase: ResetForReviewerPass zeroed toolCallCounts, and the
 	// phase was refused before creating any row of its own.
 	loop.toolCallCounts = make(map[string]int)
 	loop.foldLiveToolCallCounts()
