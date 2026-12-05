@@ -15,18 +15,30 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	"charm.land/fantasy/providers/bedrock"
+	"charm.land/fantasy/providers/openrouter"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/responsesws"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -509,4 +521,327 @@ func (o *oauthBearerClientComponent) withOAuthBearerClient(pc config.ProviderCon
 	}
 	copied.Transport = provauth.NewBearerTransport(base, provauth.NewOAuthTokenSource(pc.ID, o.host.oauthTokenConfigStore(), modelkit.ResolveProviderHTTPClient), pc.ID)
 	return &copied
+}
+
+// ---- Provider construction, credential refresh, peak-hours gating
+// (task #226 lane providers). Construction bodies moved verbatim to
+// runtime/exec/responsesws.ProviderBuildComponent and refresh/retry bodies
+// to runtime/policy/provauth.CredentialRefreshComponent; package agent keeps
+// these thin delegates so existing callers and tests are untouched. The
+// heartbeat wrap and peak-hours gate stay here (callbeat and usage import
+// provauth, so the child cannot wrap them).
+
+func newProviderBuildComponent(c *coordinator) *responsesws.ProviderBuildComponent {
+	return responsesws.NewProviderBuildComponent(coordinatorProviderHost{coordinator: c})
+}
+
+func newCredentialRefreshComponent(c *coordinator) *provauth.CredentialRefreshComponent {
+	return provauth.NewCredentialRefreshComponent(coordinatorProviderHost{coordinator: c})
+}
+
+func validateCredentialProviderID(id string) error {
+	return agentcall.ValidateCredentialProviderID(id)
+}
+
+func mergeCallOptions(sessionID string, model Model, cfg config.ProviderConfig) (fantasy.ProviderOptions, *float64, *float64, *int64, *float64, *float64) {
+	modelOptions := modelkit.GetProviderOptions(sessionID, model, cfg)
+	temp := cmp.Or(model.ModelCfg.Temperature, model.CatwalkCfg.Options.Temperature)
+	topP := cmp.Or(model.ModelCfg.TopP, model.CatwalkCfg.Options.TopP)
+	topK := cmp.Or(model.ModelCfg.TopK, model.CatwalkCfg.Options.TopK)
+	freqPenalty := cmp.Or(model.ModelCfg.FrequencyPenalty, model.CatwalkCfg.Options.FrequencyPenalty)
+	presPenalty := cmp.Or(model.ModelCfg.PresencePenalty, model.CatwalkCfg.Options.PresencePenalty)
+	return modelOptions, temp, topP, topK, freqPenalty, presPenalty
+}
+
+// rebuildPinnedModel rebuilds only the provider client for a previously
+// selected model. The selected model config and its catalog metadata stay
+// pinned; refreshed provider state must not re-resolve the current defaults.
+//
+// cfg MUST be the SAME snapshot providerCfg was resolved from (round-9 F6
+// residual): this rebuild used to receive providerCfg from the caller's
+// fetch but take the global network/debug defaults from its own second,
+// later c.cfg.Snapshot() — a reload landing between the two reads built
+// buildProvider(cfgB, providerCfgA), a provider+network pairing that never
+// existed in any single config generation (e.g. generation A's provider
+// DNS with generation B's global proxy). Threading the caller's snapshot
+// down — the same pattern buildProvider and resolveProviderHTTPClient
+// already use — makes the pair atomic by construction. Callers get both
+// values from one read via rebuildInputs.
+//
+// Stays in package agent: it is typed on agent.Model, which provauth cannot
+// import (cycle via modelkit -> usage -> provauth).
+func (c *coordinator) rebuildPinnedModel(ctx context.Context, cfg *config.Config, model Model, providerCfg config.ProviderConfig, isSubAgent bool) (Model, error) {
+	if providerCfg.ID == "" {
+		return Model{}, errModelProviderNotConfigured
+	}
+
+	provider, err := c.buildProvider(cfg, providerCfg, model.ModelCfg, isSubAgent)
+	if err != nil {
+		return Model{}, err
+	}
+
+	modelID := model.ModelCfg.Model
+	if providerCfg.ID == openrouter.Name && isExactoSupported(modelID) {
+		modelID += ":exacto"
+	}
+	languageModel, err := provider.LanguageModel(ctx, modelID)
+	if err != nil {
+		return Model{}, err
+	}
+
+	model.Model = languageModel
+	model.FlatRate = providerCfg.FlatRate
+	return model, nil
+}
+
+func (c *coordinator) rebuildInputs(providerID string) (*config.Config, config.ProviderConfig, error) {
+	return newCredentialRefreshComponent(c).RebuildInputs(providerID)
+}
+
+func (c *coordinator) currentProviderConfig(providerID string) (config.ProviderConfig, error) {
+	return newCredentialRefreshComponent(c).CurrentProviderConfig(providerID)
+}
+
+// buildProvider takes the pinned cfg snapshot (F6) the caller resolved
+// providerCfg from; that SAME snapshot supplies the global network
+// defaults resolveProviderHTTPClient composes the HTTP client from.
+// Original body preserved; routes through buildProviderWithValues so the
+// heartbeat + peak-hours wrap happens exactly once (in
+// buildProviderWithValuesAndAuth).
+func (c *coordinator) buildProvider(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool) (fantasy.Provider, error) {
+	if providerCfg.ID == "openai-codex" {
+		return c.buildProviderWithValues(cfg, providerCfg, model, isSubAgent, "", "")
+	}
+	apiKey, _ := c.cfg.Resolve(providerCfg.APIKey)
+	baseURL, _ := c.cfg.Resolve(providerCfg.BaseURL)
+	return c.buildProviderWithValues(cfg, providerCfg, model, isSubAgent, apiKey, baseURL)
+}
+
+// buildProviderWithLiteralCredentials builds a provider from opaque values. It
+// skips provider-ID dispatch, OAuth wiring, config resolution, and ambient auth.
+// Original body preserved: wraps exactly once via buildProviderWithValuesAndAuth.
+func (c *coordinator) buildProviderWithLiteralCredentials(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool) (fantasy.Provider, error) {
+	if providerCfg.Type == bedrock.Name && providerCfg.APIKey == "" {
+		return nil, fmt.Errorf("provider %q: api_key is required for per-call Bedrock credentials", providerCfg.ID)
+	}
+	if providerCfg.Type == "google-vertex" {
+		return nil, fmt.Errorf("provider %q: google-vertex credentials are unsupported because Vertex uses ambient credentials", providerCfg.ID)
+	}
+	providerCfg.ID = ""
+	providerCfg.OAuthToken = nil
+	return c.buildProviderWithValuesAndAuth(cfg, providerCfg, model, isSubAgent, providerCfg.APIKey, providerCfg.BaseURL, false)
+}
+
+// buildProviderWithValues wraps every provider built for agent sessions so
+// its model calls land in the heartbeat snapshot. Original body preserved.
+func (c *coordinator) buildProviderWithValues(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string) (fantasy.Provider, error) {
+	return c.buildProviderWithValuesAndAuth(cfg, providerCfg, model, isSubAgent, apiKey, baseURL, true)
+}
+
+// buildProviderWithValuesAndAuth is the ONLY wrapping entry point: the raw
+// inner half comes from the child component, then the result is wrapped
+// exactly once in the heartbeat provider and the peak-hours gate.
+func (c *coordinator) buildProviderWithValuesAndAuth(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool) (fantasy.Provider, error) {
+	p, err := newProviderBuildComponent(c).BuildProviderWithValuesInner(cfg, providerCfg, model, isSubAgent, apiKey, baseURL, allowAmbientAuth)
+	if err != nil {
+		return nil, err
+	}
+	return c.withPeakHoursRequestGate(callbeat.NewHeartbeatProvider(p), providerCfg), nil
+}
+
+func (c *coordinator) withPeakHoursRequestGate(provider fantasy.Provider, pc config.ProviderConfig) fantasy.Provider {
+	return usage.NewPeakHoursRequestGateComponent(c).WithPeakHoursRequestGate(provider, pc)
+}
+
+func (c *coordinator) CallOptionsFrom(ctx context.Context) *agentcall.CallOptions {
+	return callOptionsFrom(ctx)
+}
+
+func isExactoSupported(modelID string) bool {
+	return responsesws.IsExactoSupported(modelID)
+}
+
+func registerCodexVersionPersister(store *config.ConfigStore) {
+	responsesws.RegisterCodexVersionPersister(store)
+}
+
+func (c *coordinator) refreshTokenIfExpired(ctx context.Context, providerCfg config.ProviderConfig) error {
+	return newCredentialRefreshComponent(c).RefreshTokenIfExpired(ctx, providerCfg)
+}
+
+func (c *coordinator) refreshExpiredToken(ctx context.Context, providerCfg config.ProviderConfig) (bool, error) {
+	return newCredentialRefreshComponent(c).RefreshExpiredToken(ctx, providerCfg)
+}
+
+// rebuildOnCurrentCredentials rebuilds model's provider client from the
+// current config snapshot, keeping the model itself pinned (same model, new
+// client): the pinned/frozen models of a call resolved before a credential
+// refresh, and of a delegated child's driver template, carry the old token.
+// Stays in package agent: typed on agent.Model (see rebuildPinnedModel).
+func (c *coordinator) rebuildOnCurrentCredentials(ctx context.Context, model Model, isSubAgent bool) (Model, error) {
+	cfg, providerCfg, err := c.rebuildInputs(model.ModelCfg.Provider)
+	if err != nil {
+		return Model{}, err
+	}
+	return c.rebuildPinnedModel(ctx, cfg, model, providerCfg, isSubAgent)
+}
+
+func (c *coordinator) buildProviderWithValuesInner(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool) (fantasy.Provider, error) {
+	return newProviderBuildComponent(c).BuildProviderWithValuesInner(cfg, providerCfg, model, isSubAgent, apiKey, baseURL, allowAmbientAuth)
+}
+
+func (c *coordinator) publishReauthenticate(providerID string) {
+	newCredentialRefreshComponent(c).PublishReauthenticate(providerID)
+}
+
+func (c *coordinator) refreshAfterUnauthorized(ctx context.Context, providerID string) bool {
+	if c == nil || c.cfg == nil || providerID == "" {
+		return false
+	}
+	return newCredentialRefreshComponent(c).RefreshAfterUnauthorized(ctx, providerID)
+}
+
+// checkLivePeakHours returns the current peak-hours decision for providerID.
+// It reloads the config first when a tracked config file changed on disk, so
+// long-running agents in one process can observe peak_hours edits made by the
+// web UI or CLI in another process.
+func (c *coordinator) checkLivePeakHours(providerID string) error {
+	if c == nil || c.cfg == nil || providerID == "" {
+		return nil
+	}
+	if staleness := c.cfg.ConfigStaleness(); staleness.Dirty {
+		reloadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := c.mcpOwner.ReloadAndReconcileMCPConfig(reloadCtx, c.cfg); err != nil {
+			slog.Warn("Failed to reload config before peak-hours check", "provider", providerID, "err", err)
+		}
+		cancel()
+	}
+	cfg := c.cfg.Config()
+	if cfg == nil || cfg.Providers == nil {
+		return nil
+	}
+	pc, ok := cfg.Providers.Get(providerID)
+	if !ok {
+		return nil
+	}
+	return checkPeakHours(pc)
+}
+
+func checkPeakHours(providerCfg config.ProviderConfig) error {
+	return usage.CheckPeakHours(providerCfg)
+}
+
+var errUnauthorizedRefreshUnavailable = provauth.ErrUnauthorizedRefreshUnavailable()
+
+var errUnauthorizedRebuildUnavailable = provauth.ErrUnauthorizedRebuildUnavailable()
+
+func (c *coordinator) runWithUnauthorizedRetry(ctx context.Context, providerCfg config.ProviderConfig, fn func() error, rebuildCall func() error) error {
+	return newCredentialRefreshComponent(c).RunWithUnauthorizedRetry(ctx, providerCfg, fn, rebuildCall)
+}
+
+func (c *coordinator) retryAfterUnauthorized(ctx context.Context, providerCfg config.ProviderConfig) error {
+	return newCredentialRefreshComponent(c).RetryAfterUnauthorized(ctx, providerCfg)
+}
+
+func (c *coordinator) refreshOAuth2Token(ctx context.Context, providerCfg config.ProviderConfig) error {
+	return newCredentialRefreshComponent(c).RefreshOAuth2Token(ctx, providerCfg)
+}
+
+func (c *coordinator) refreshApiKeyTemplate(ctx context.Context, providerCfg config.ProviderConfig) error {
+	return newCredentialRefreshComponent(c).RefreshApiKeyTemplate(ctx, providerCfg)
+}
+
+func hasRefreshableCredential(providerCfg config.ProviderConfig) bool {
+	return responsesws.HasRefreshableCredential(providerCfg)
+}
+
+func (c *coordinator) CheckLivePeakHours(providerID string) error {
+	return c.checkLivePeakHours(providerID)
+}
+
+// coordinatorProviderHost is the root-side port adapter for the provider
+// build component (responsesws.ProviderDeps) and the credential refresh
+// component (provauth.CredentialRefreshHost).
+type coordinatorProviderHost struct {
+	coordinator *coordinator
+}
+
+var (
+	_ responsesws.ProviderDeps       = coordinatorProviderHost{}
+	_ provauth.CredentialRefreshHost = coordinatorProviderHost{}
+)
+
+func (h coordinatorProviderHost) ConfigStore() *config.ConfigStore {
+	if h.coordinator == nil {
+		return nil
+	}
+	return h.coordinator.cfg
+}
+
+func (h coordinatorProviderHost) Permissions() permission.Service {
+	return h.coordinator.permissions
+}
+
+func (h coordinatorProviderHost) Sessions() session.Service {
+	return h.coordinator.sessions
+}
+
+func (h coordinatorProviderHost) NewMCPProxy() cliprovider.ExternalMCPProxy {
+	return &externalMCPProxy{cfg: h.coordinator.cfg, owner: h.coordinator.mcpOwner}
+}
+
+func (h coordinatorProviderHost) WithOAuthBearerClient(pc config.ProviderConfig, client *http.Client) *http.Client {
+	return h.coordinator.withOAuthBearerClient(pc, client)
+}
+
+func (h coordinatorProviderHost) CodexWebSocketOptions() []codexprovider.WebSocketOptions {
+	return h.coordinator.codexWebSocketOptions()
+}
+
+func (h coordinatorProviderHost) BuildPublicResponsesProvider(pc config.ProviderConfig, baseURL, apiKey string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
+	return h.coordinator.buildPublicResponsesProvider(pc, baseURL, apiKey, headers, client)
+}
+
+func (h coordinatorProviderHost) Snapshot() (*config.Config, uint64) {
+	return h.coordinator.cfg.Snapshot()
+}
+
+func (h coordinatorProviderHost) ResolveCredential(key string) (string, error) {
+	return h.coordinator.cfg.Resolve(key)
+}
+
+func (h coordinatorProviderHost) RefreshOAuthTokenWithClient(ctx context.Context, providerCfg config.ProviderConfig, client *http.Client) error {
+	return h.coordinator.cfg.RefreshOAuthTokenWithClient(ctx, config.ScopeGlobal, providerCfg, client)
+}
+
+func (h coordinatorProviderHost) SetProviderRuntimeAPIKeyIfTemplate(providerID, template, expectedAPIKey, apiKey string) bool {
+	return h.coordinator.cfg.SetProviderRuntimeAPIKeyIfTemplate(providerID, template, expectedAPIKey, apiKey)
+}
+
+func (h coordinatorProviderHost) UpdateModels(ctx context.Context) error {
+	return h.coordinator.UpdateModels(ctx)
+}
+
+func (h coordinatorProviderHost) Notify() pubsub.Publisher[notify.Notification] {
+	return h.coordinator.notify
+}
+
+func (h coordinatorProviderHost) DrainRefreshBudget() time.Duration {
+	return drainRefreshBudget()
+}
+
+func (h coordinatorProviderHost) RefreshOAuth2TokenFn() func(context.Context, config.ProviderConfig) error {
+	return h.coordinator.refreshOAuth2TokenFn
+}
+
+func (h coordinatorProviderHost) ErrModelProviderNotConfigured() error {
+	return errModelProviderNotConfigured
+}
+
+func (h coordinatorProviderHost) IsUnauthorized(err error) bool {
+	return modelkit.IsUnauthorized(err)
+}
+
+func (h coordinatorProviderHost) ResolveProviderHTTPClient(cfg *config.Config, providerCfg config.ProviderConfig) (*http.Client, error) {
+	return modelkit.ResolveProviderHTTPClient(cfg, providerCfg)
 }
