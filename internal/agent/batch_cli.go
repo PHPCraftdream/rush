@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	sessionfacade "github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/google/uuid"
@@ -730,4 +731,43 @@ func NewBatchCLIBuilderWithQuestionRoute(c Coordinator, in BatchWorkIngress, que
 		return nil, errors.New("batch CLI: installed coordinator and runtime are required")
 	}
 	return &BatchCLIBuilder{coord: cc, ingress: in, questionRoute: questionRoute}, nil
+}
+
+// finalizationScopeFactsAdapter is the agent-root implementation of the
+// child-owned finalize.FinalizationScopeFactsPort: it assembles the
+// descendants, queued-calls, physical-holds and reaction-debt facts sources
+// (including the install-time batch-root holds) and binds the composite
+// scope reader to one owner session per call.
+type finalizationScopeFactsAdapter struct {
+	descendants sessionfacade.FinalizationDescendantsFacts
+	queued      sessionfacade.FinalizationQueuedCallsFacts
+	holds       sessionfacade.FinalizationPhysicalHoldsFacts
+	debtFacts   sessionfacade.FinalizationReactionDebtFacts
+}
+
+// ScopeFacts builds the composite scope reader bound to one owner session;
+// the interface itself carries no owner, so the owner is fixed here.
+func (a *finalizationScopeFactsAdapter) ScopeFacts(ownerSessionID string) session.AgentFinalizationScopeReader {
+	return sessionfacade.NewAgentFinalizationScopeReader(ownerSessionID, a.descendants, a.queued, a.holds, a.debtFacts)
+}
+
+// newFinalizationScopeFactsAdapter assembles the root-side scope-facts port.
+// Without a batch runtime there is no batch-root holds source; the hold
+// facts degrade to the host driver facts, which report zero holds for batch
+// roots.
+func newFinalizationScopeFactsAdapter(deps FinalizationWiringDeps) (*finalizationScopeFactsAdapter, error) {
+	holds := sessionfacade.NewFinalizationHostDriverHoldsFacts(deps.DataDir)
+	if deps.Install != nil {
+		assembled, err := newFinalizationPhysicalHoldsFacts(deps.Install, holds)
+		if err != nil {
+			return nil, err
+		}
+		holds = assembled
+	}
+	return &finalizationScopeFactsAdapter{
+		descendants: sessionfacade.NewFinalizationDescendantsReader(),
+		queued:      sessionfacade.NewFinalizationQueuedCallsFacts(),
+		holds:       holds,
+		debtFacts:   sessionfacade.NewFinalizationDebtStore(deps.Conn),
+	}, nil
 }

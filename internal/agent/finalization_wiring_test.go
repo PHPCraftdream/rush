@@ -44,20 +44,21 @@ func newFinalizationWiringAssembled(t *testing.T, env fakeEnv, stub *finalizatio
 		holds = session.NewFinalizationHostDriverHoldsFacts(env.dbDir)
 		debt = session.NewFinalizationDebtStore(env.conn)
 	}
-	return &finalizationWiring{
-		coord:       &coordinator{},
-		conn:        env.conn,
-		store:       coresession.NewAgentFinalizationStore(env.conn),
-		messages:    env.messages,
-		noticeStore: session.NewSessionNoticeStore(env.conn),
-		descendants: descendants,
-		queued:      queued,
-		holds:       holds,
-		debtFacts:   debt,
-		settler:     session.NewFinalizationDebtStore(env.conn),
-		cancel:      finalize.NewFinalizationCancelRegistry(),
-		poll:        supervision.DefaultInterval,
-	}
+	component, err := finalize.NewFinalizationComponent(finalize.FinalizationComponentDeps{
+		Conn:        env.conn,
+		Messages:    env.messages,
+		NoticeStore: session.NewSessionNoticeStore(env.conn),
+		DataDir:     env.dbDir,
+		ScopeFacts: &finalizationScopeFactsAdapter{
+			descendants: descendants,
+			queued:      queued,
+			holds:       holds,
+			debtFacts:   debt,
+		},
+		Poll: supervision.DefaultInterval,
+	})
+	require.NoError(t, err)
+	return &finalizationWiring{FinalizationComponent: component}
 }
 
 // completedWiringNode projects one batch node to a terminal completed state
@@ -100,20 +101,22 @@ func TestFinalizationWiringFactoryFlagOnInstallsFullHooks(t *testing.T) {
 	require.NoError(t, SetCoordinatorFinalizationWiring(coord, finalizationWiringDepsOn(env)))
 	require.NotNil(t, coord.finalization)
 	w := coord.finalization
-	require.NoError(t, w.hooks.Validate())
-	require.NotNil(t, w.hooks.BindScope)
-	require.NotNil(t, w.hooks.RecoverScope)
-	require.NotNil(t, w.hooks.FinalizeTurn)
-	require.NotNil(t, w.hooks.OnCancel)
-	require.NotNil(t, w.settler)
-	require.NotNil(t, w.descendants)
-	require.NotNil(t, w.queued)
-	require.NotNil(t, w.holds)
-	require.NotNil(t, w.debtFacts)
-	require.Positive(t, int64(w.poll), "the supervision poll must be armed")
-	require.NotNil(t, w.store)
-	require.NotNil(t, w.conn)
-	require.NotNil(t, w.noticeStore)
+	require.NoError(t, w.ValidateHooks())
+	require.NotNil(t, w.BindScopeHook())
+	require.NotNil(t, w.RecoverScopeHook())
+	require.NotNil(t, w.FinalizeTurnHook())
+	require.NotNil(t, w.Cancel())
+	require.NotNil(t, w.Settler())
+	scopeFacts, ok := w.ScopeFactsPort().(*finalizationScopeFactsAdapter)
+	require.True(t, ok, "the installed scope-facts port is the root adapter")
+	require.NotNil(t, scopeFacts.descendants)
+	require.NotNil(t, scopeFacts.queued)
+	require.NotNil(t, scopeFacts.holds)
+	require.NotNil(t, scopeFacts.debtFacts)
+	require.Positive(t, int64(w.Poll()), "the supervision poll must be armed")
+	require.NotNil(t, w.Store())
+	require.NotNil(t, w.Conn())
+	require.NotNil(t, w.NoticeStore())
 
 	// Fail closed: a missing notice store must refuse the assembly.
 	deps := finalizationWiringDepsOn(env)
@@ -149,7 +152,7 @@ func newFinalizationFactsEnv(t *testing.T) (fakeEnv, *finalizationWiring, *final
 // across this call: the wiring opens and rolls back its own.
 func readFactsMust(t *testing.T, w *finalizationWiring, identity coresession.AgentFinalizationIdentity) gate.Facts {
 	t.Helper()
-	facts, err := w.readFacts(t.Context(), identity)
+	facts, err := w.ReadFacts(t.Context(), identity)
 	require.NoError(t, err)
 	require.True(t, facts.Complete)
 	return facts
@@ -163,12 +166,12 @@ func TestFinalizationWiringReadFactsMapsDurableFacts(t *testing.T) {
 		env, w, _, identity := newFinalizationFactsEnv(t)
 		_ = env
 		before := readFactsMust(t, w, identity)
-		_, err := w.store.Admit(t.Context(), identity, "t1")
+		_, err := w.Store().Admit(t.Context(), identity, "t1")
 		require.NoError(t, err)
 		open := readFactsMust(t, w, identity)
 		require.Equal(t, before.DurableRevision+1, open.DurableRevision, "admit advances the durable revision")
 		require.Equal(t, 1, open.Own)
-		require.NoError(t, w.store.Release(t.Context(), identity, "t1"))
+		require.NoError(t, w.Store().Release(t.Context(), identity, "t1"))
 		after := readFactsMust(t, w, identity)
 		require.Equal(t, open.DurableRevision+1, after.DurableRevision, "release advances the durable revision exactly like admit")
 		require.Zero(t, after.Own)
@@ -178,11 +181,11 @@ func TestFinalizationWiringReadFactsMapsDurableFacts(t *testing.T) {
 		_, w, _, identity := newFinalizationFactsEnv(t)
 		facts := readFactsMust(t, w, identity)
 		require.Zero(t, facts.Own)
-		_, err := w.store.Admit(t.Context(), identity, "held")
+		_, err := w.Store().Admit(t.Context(), identity, "held")
 		require.NoError(t, err)
 		facts = readFactsMust(t, w, identity)
 		require.Equal(t, 1, facts.Own)
-		require.NoError(t, w.store.Release(t.Context(), identity, "held"))
+		require.NoError(t, w.Store().Release(t.Context(), identity, "held"))
 		facts = readFactsMust(t, w, identity)
 		require.Zero(t, facts.Own)
 	})
@@ -242,22 +245,23 @@ func TestFinalizationWiringReadFactsMapsDurableFacts(t *testing.T) {
 		require.NoError(t, err)
 		stub := &finalizationSeamScopeStub{}
 		w := newFinalizationWiringAssembled(t, env, stub)
-		w.holds = nil // One nil composite member must break completeness.
-		_, err = w.readFacts(t.Context(), identity)
+		scopeFacts := w.ScopeFactsPort().(*finalizationScopeFactsAdapter)
+		scopeFacts.holds = nil // One nil composite member must break completeness.
+		_, err = w.ReadFacts(t.Context(), identity)
 		require.ErrorIs(t, err, gate.ErrFinalizationFactsUnavailable)
 	})
 
 	t.Run("missing durable record wraps the row error", func(t *testing.T) {
 		_, w, _, _ := newFinalizationFactsEnv(t)
 		absent := coresession.AgentFinalizationIdentity{SessionID: "absent", LogicalCallID: "logical", Generation: 1}
-		_, err := w.readFacts(t.Context(), absent)
+		_, err := w.ReadFacts(t.Context(), absent)
 		require.Error(t, err)
 		require.ErrorIs(t, err, sql.ErrNoRows)
 	})
 
 	t.Run("empty identity is refused", func(t *testing.T) {
 		_, w, _, _ := newFinalizationFactsEnv(t)
-		_, err := w.readFacts(t.Context(), coresession.AgentFinalizationIdentity{})
+		_, err := w.ReadFacts(t.Context(), coresession.AgentFinalizationIdentity{})
 		require.ErrorIs(t, err, gate.ErrFinalizationFactsUnavailable)
 	})
 }
@@ -277,7 +281,7 @@ func TestFinalizationWiringNewExecutionIdentityAndEpoch(t *testing.T) {
 
 	call := SessionAgentCall{SessionID: "session", LogicalCallID: "logical"}
 	call.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(ctx)
-	exec, err := w.newExecution(call)
+	exec, err := w.NewExecution(call)
 	require.NoError(t, err)
 	require.NotNil(t, exec)
 	require.Equal(t, "session", exec.SessionID)
@@ -289,14 +293,14 @@ func TestFinalizationWiringNewExecutionIdentityAndEpoch(t *testing.T) {
 
 	// A call with no finalization requirement stays inert.
 	bare := SessionAgentCall{SessionID: "session", LogicalCallID: "logical"}
-	exec, err = w.newExecution(bare)
+	exec, err = w.NewExecution(bare)
 	require.NoError(t, err)
 	require.Nil(t, exec)
 
 	// A descendant inheriting a foreign authority stays inert.
 	child := SessionAgentCall{SessionID: "child", LogicalCallID: "child-call"}
 	child.FinalizationAuthorities = coresession.CaptureAgentFinalizationContext(ctx)
-	exec, err = w.newExecution(child)
+	exec, err = w.NewExecution(child)
 	require.NoError(t, err)
 	require.Nil(t, exec)
 }
@@ -320,7 +324,7 @@ func TestFinalizationWiringStartExecutionRegistersAndUnregisters(t *testing.T) {
 	w, err := newFinalizationWiring(finalizationWiringDepsOn(env), coord)
 	require.NoError(t, err)
 
-	execCtx, unregister, err := w.startExecution(ctx, call)
+	execCtx, unregister, err := w.StartExecution(ctx, call)
 	require.NoError(t, err)
 	exec := finalizationExecutionFor(execCtx, call)
 	require.NotNil(t, exec)
@@ -329,31 +333,31 @@ func TestFinalizationWiringStartExecutionRegistersAndUnregisters(t *testing.T) {
 	// After unregistration the coordinator interrupt no longer reaches this
 	// execution's gate.
 	unregister()
-	w.hooks.OnCancel("session")
+	w.CancelSession("session")
 	requireFinalizationCancelled(t, exec.Gate, false, "an unregistered execution must not be cancelled")
 
 	// A fresh registration is cancellable and beginCandidate fails closed.
-	execCtx2, unregister2, err := w.startExecution(ctx, call)
+	execCtx2, unregister2, err := w.StartExecution(ctx, call)
 	require.NoError(t, err)
 	exec2 := finalizationExecutionFor(execCtx2, call)
 	require.NotNil(t, exec2)
-	w.hooks.OnCancel("session")
+	w.CancelSession("session")
 	requireFinalizationCancelled(t, exec2.Gate, true)
 	_, err = exec2.Gate.BeginCandidate(t.Context(), exec2.Read)
 	require.ErrorIs(t, err, context.Canceled)
 	unregister2()
 
 	// A refused bind propagates and leaves the cancel registry empty.
-	w.hooks.BindScope = func(context.Context, SessionAgentCall) error { return errors.New("bind refused") }
-	_, _, err = w.startExecution(ctx, call)
+	w.SetBindScopeHook(func(context.Context, SessionAgentCall) error { return errors.New("bind refused") })
+	_, _, err = w.StartExecution(ctx, call)
 	require.ErrorContains(t, err, "bind refused")
 	// The bind failure returns no execution/context to inspect. Read only the
 	// private registry map length in this test; a production Len export would
 	// widen the API solely for this oracle.
-	registered := reflect.ValueOf(w.cancel).Elem().FieldByName("byKey")
+	registered := reflect.ValueOf(w.Cancel()).Elem().FieldByName("byKey")
 	require.True(t, registered.IsValid(), "cancel registry map field exists")
 	require.Zero(t, registered.Len(), "a failed start must not register anything")
-	w.hooks.OnCancel("session") // No-op on the empty registry.
+	w.CancelSession("session") // No-op on the empty registry.
 }
 
 // finalizationWiringPublish builds the trySeal publish closure used by the
@@ -395,7 +399,7 @@ func TestFinalizationWiringIntegrationWaitSealAccepted(t *testing.T) {
 	w, err := newFinalizationWiring(finalizationWiringDepsOn(env), coord)
 	require.NoError(t, err)
 
-	execCtx, unregister, err := w.startExecution(ctx, call)
+	execCtx, unregister, err := w.StartExecution(ctx, call)
 	require.NoError(t, err)
 	defer unregister()
 	exec := finalizationExecutionFor(execCtx, call)
@@ -442,7 +446,7 @@ func TestFinalizationWiringIntegrationWaitSealAccepted(t *testing.T) {
 	completeWiringNodes(t, env, "session", root, root, snap.Nodes[1].NodeID)
 
 	// Clear the debt through the real settler.
-	settled, err := w.settler.SettleFinalizationDebts(execCtx, "session")
+	settled, err := w.Settler().SettleFinalizationDebts(execCtx, "session")
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, settled, 1)
 
@@ -481,7 +485,7 @@ func TestFinalizationWiringTrySealPausesOnHeldQuestion(t *testing.T) {
 	w, err := newFinalizationWiring(finalizationWiringDepsOn(env), coord)
 	require.NoError(t, err)
 
-	execCtx, unregister, err := w.startExecution(ctx, call)
+	execCtx, unregister, err := w.StartExecution(ctx, call)
 	require.NoError(t, err)
 	defer unregister()
 	exec := finalizationExecutionFor(execCtx, call)
@@ -543,7 +547,7 @@ func TestFinalizationWiringOnCancelUnblocksWaiter(t *testing.T) {
 	w, err := newFinalizationWiring(finalizationWiringDepsOn(env), coord)
 	require.NoError(t, err)
 
-	execCtx, unregister, err := w.startExecution(ctx, call)
+	execCtx, unregister, err := w.StartExecution(ctx, call)
 	require.NoError(t, err)
 	defer unregister()
 	exec := finalizationExecutionFor(execCtx, call)
@@ -557,7 +561,7 @@ func TestFinalizationWiringOnCancelUnblocksWaiter(t *testing.T) {
 	require.NotNil(t, changed)
 
 	// Cancel first, then observe the unblock with a bounded select.
-	w.hooks.OnCancel("session")
+	w.CancelSession("session")
 	requireFinalizationCancelled(t, exec.Gate, true)
 	select {
 	case <-changed:
@@ -571,7 +575,7 @@ func TestFinalizationWiringOnCancelUnblocksWaiter(t *testing.T) {
 
 	// Unregistration plus a repeat interrupt stays silent.
 	unregister()
-	require.NotPanics(t, func() { w.hooks.OnCancel("session") })
+	require.NotPanics(t, func() { w.CancelSession("session") })
 }
 
 // completeWiringNodes marks batch nodes completed with the sqlc update
