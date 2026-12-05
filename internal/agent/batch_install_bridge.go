@@ -699,7 +699,7 @@ func SetCoordinatorFinalizationWiring(c Coordinator, deps FinalizationWiringDeps
 		return err
 	}
 	co.finalization = w
-	slog.Info("Finalization wiring installed", "session_poll", w.poll.String())
+	slog.Info("Finalization wiring installed", "session_poll", w.Poll().String())
 	return nil
 }
 
