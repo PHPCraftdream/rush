@@ -322,6 +322,7 @@ func (l *cliLoop) turnSink() (buffered *bytes.Buffer, out io.Writer) {
 	return buffered, l.output
 }
 
+// runReportRecoveryTurn submits a fresh user turn, not a replay or Drain.
 func (l *cliLoop) runReportRecoveryTurn() (*RunResult, *bytes.Buffer, error) {
 	l.reportRetryRemaining--
 	l.reportRecoveryTried = true

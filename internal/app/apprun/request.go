@@ -371,7 +371,7 @@ func (r RunRequest) MutationFree() bool {
 }
 
 // C6 (design §3.1): the child-owned LoopHost with 12 exported methods.
-// Nothing consumes it before the C7 cutover (executeRunLoop.host retype);
+// Nothing consumes it before the C7 cutover (RunLoop.host retype);
 // the root loopHost adapter implements both method sets (lowercase set
 // stays in app_bridge.go for cliLoop and test hosts).
 type LoopHost interface {
@@ -399,14 +399,18 @@ type turnRunFunc func(ctx context.Context, sessionID, prompt string) (*fantasy.A
 // so both the root invoke sites and the package-app test assigners retarget
 // (and the loop file can move at C7 without a root dependency).
 var (
-	// MessageEventsClosedSeam fires once, the first time the event loop
-	// observes messageEvents closed (H-2, task #779). nil in production.
+	// MessageEventsClosedSeam is a test-only hook fired once, the first time
+	// RunNonInteractive's event loop observes messageEvents closed (H-2, task
+	// #779). nil in production. Lets tests assert the closed-channel branch was
+	// actually taken exactly once (not spun on) rather than only inferring it
+	// from wall-clock loop termination.
 	MessageEventsClosedSeam func()
-	// ExecuteRunBeforeTurnLaunchSeam fires after the live turn context is
-	// built and just before the turn goroutine launches. nil in production.
+	// ExecuteRunBeforeTurnLaunchSeam is a test-only hook called after the live
+	// message subscription is installed and immediately before the turn starts.
+	// nil in production.
 	ExecuteRunBeforeTurnLaunchSeam func()
-	// ExecuteRunDoneCaseSeam fires after the done result is classified and
-	// just before finish(). nil in production.
+	// ExecuteRunDoneCaseSeam is a test-only hook invoked after the done result is
+	// selected and before queued message events are drained. nil in production.
 	ExecuteRunDoneCaseSeam func()
 )
 

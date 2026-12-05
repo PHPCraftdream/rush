@@ -868,5 +868,3 @@ func resultToolCallCount(result *RunResult) int {
 	}
 	return count
 }
-
-// runReportRecoveryTurn submits a fresh user turn, not a replay or Drain.

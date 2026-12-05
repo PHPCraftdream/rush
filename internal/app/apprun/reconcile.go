@@ -15,26 +15,26 @@ type TerminalReconciliation struct {
 	// design §3.4).
 	Message   message.Message
 	ToolCalls map[string]int
-	// toolCallByID maps each distinct tool-call ID in this phase's rows
+	// ToolCallByID maps each distinct tool-call ID in this phase's rows
 	// to its tool name (F8, 2026-09-22 audit): the run-wide tool
 	// inventory merges the phases' reconciliations by ID, so a call
 	// listed in both phases is still counted once.
 	ToolCallByID map[string]string
-	// toolCallsNoID counts this phase's tool calls that carry no ID and
+	// ToolCallsNoID counts this phase's tool calls that carry no ID and
 	// therefore cannot be ID-deduplicated across phases; each phase
 	// contributes them as reported.
 	ToolCallsNoID map[string]int
-	// combinedText, when non-empty, is the terminal message's text
+	// CombinedText, when non-empty, is the terminal message's text
 	// prefixed with the texts of the failed assistant attempts a
 	// successful continuation chain resumed from (see
-	// continuationChainText). finish() prefers it over the terminal
+	// ContinuationChainText). finish() prefers it over the terminal
 	// message's own FullText so a run whose answer was interrupted
 	// mid-stream and then completed returns both halves, not just the
 	// continuation's tail.
 	CombinedText string
 }
 
-// reconcileTerminalMessage reads the committed assistant rows for this run.
+// ReconcileTerminalMessage reads the committed assistant rows for this run.
 // The baseline ID set fences out messages that existed before the turn,
 // including rows created in the same second as the run.
 //
@@ -157,7 +157,7 @@ func ReconcileTerminalMessage(
 	}, nil
 }
 
-// continuationChainText combines a successful terminal assistant message
+// ContinuationChainText combines a successful terminal assistant message
 // with the failed attempts it resumed from. The coordinator's
 // continuation retry (runInternal) deliberately leaves each failed
 // attempt's partial text in its own history row and asks the model to
@@ -234,7 +234,7 @@ collect:
 	return joinContinuationText(combined, terminal.FullText())
 }
 
-// joinContinuationText appends next to acc byte-for-byte. The fragments
+// JoinContinuationText appends next to acc byte-for-byte. The fragments
 // are pieces of ONE answer stream that a transient failure cut at an
 // arbitrary byte offset, and the coordinator's continuation prompt tells
 // the model to continue exactly where it left off, so whatever belonged

@@ -514,7 +514,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 		// work, so it runs as that turn did: reviewer model, sub-agents off.
 		runFn, ctx = buildReviewerPassTurn(env, ctx, setup.callOpts)
 	}
-	// The event loop now lives on executeRunLoop (app_run_reviewer.go) so
+	// The event loop now lives on RunLoop (apprun/run_loop.go) so
 	// it can run twice: once for the primary turn, and — only when the
 	// reviewer pass fires — once more for the review turn, whose finish()
 	// result becomes this function's return value. The progress-bar/
@@ -781,6 +781,9 @@ func shellQuoteRunRole(role string) string {
 	return role
 }
 
+// resolveRunRole freezes a custom role for one logical execution. A caller
+// without an existing snapshot (every new SDK/CLI/API execution) resolves from
+// the current pinned config; subsequent turns reuse the immutable snapshot.
 func resolveRunRole(env RunEnv, overrides *RunOverrides) error {
 	if overrides == nil {
 		return nil
