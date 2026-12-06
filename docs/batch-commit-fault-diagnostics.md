@@ -66,13 +66,13 @@ continue to use their concise redacted text. Successful commits stay quiet.
 - `internal/session/jobbatch/runner_commit_faultgate_test.go`: an immediate watchdog
   never enters the hook and records `waiting_hook`. Existing arbitration
   tests retain the success-before-timeout and stale-callback oracles.
-- `internal/session/batch_commit_timeout_diagnostics_test.go`: a real held
+- `internal/session/batch/sessionbatch/batch_commit_timeout_diagnostics_test.go`: a real held
   writer transaction exhausts the only connection. Warm reservation and
   rootless projection identify acquisition; cold reservation identifies
   preparation. Cancellation releases the waiter without rows or dispatch.
   Removing either the corresponding phase marker or claim cancellation must
   fail the phase/canceled-waiter assertions.
-- `internal/session/batch_commit_contention_test.go`: a separate fixture-only
+- `internal/session/batch/sessionbatch/batch_commit_contention_test.go`: a separate fixture-only
   SQLite connection holds an actual writer lock. A test-only zero busy
   budget yields a typed busy error at `BEGIN IMMEDIATE`, not a watchdog
   timeout. Another case observes an actual pool waiter, releases it before
