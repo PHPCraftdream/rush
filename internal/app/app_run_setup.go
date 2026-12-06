@@ -801,3 +801,15 @@ func resolveSession(env RunEnv, ctx context.Context, continueSessionID string, u
 func captureReviewBasis(env RunEnv, ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
 	return apprun.CaptureReviewBasis(runGateParams(env), ctx, role, prompt, start)
 }
+
+// turnStallCallTimeout forwards to the appbatch-owned threshold resolver; the
+// behavior moved verbatim to appbatch.TurnStallCallTimeout.
+func turnStallCallTimeout(opts *config.Options) time.Duration {
+	return appbatch.TurnStallCallTimeout(opts)
+}
+
+// applyTurnStallCallTimeout forwards to the appbatch-owned applier; the
+// behavior moved verbatim to appbatch.ApplyTurnStallCallTimeout.
+func applyTurnStallCallTimeout(call *agent.CallOptions, opts *config.Options) {
+	appbatch.ApplyTurnStallCallTimeout(call, opts)
+}

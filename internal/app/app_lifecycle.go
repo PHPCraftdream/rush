@@ -9,6 +9,7 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
@@ -677,3 +678,10 @@ func (app *App) Shutdown() {
 //
 // Restoring the feature means routing it to the web UI, which is a design
 // decision and a piece of work, not a one-line repair. Filed separately.
+
+// installAgentFinalizationWiring delegates the finalization wiring install to
+// the appbatch port; the behavior moved verbatim to
+// appbatch.InstallAgentFinalizationWiring over FinalizationHost.
+func (app *App) installAgentFinalizationWiring() error {
+	return appbatch.InstallAgentFinalizationWiring(app.finalizationHost())
+}

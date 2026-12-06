@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -742,4 +743,118 @@ func (app *App) LiveSessionDrivers(ctx context.Context) (map[string]sessionhosts
 		return nil, fmt.Errorf("session drivers: read: %w", err)
 	}
 	return live, nil
+}
+
+// resolveDiskBindings delegates to the appbatch port; the behavior moved
+// verbatim to appbatch.ResolveDiskBindings over the private FinalizationHost
+// adapter (finalizationHost) so the public App API gains no methods.
+func (app *App) resolveDiskBindings() *agent.DiskProviderRegistry {
+	return appbatch.ResolveDiskBindings(app.finalizationHost())
+}
+
+// nilInterface reports whether v is a nil interface value or a non-nil
+// interface holding a nil pointer/func/map/slice/chan (the typed-nil
+// hazard that plain == nil comparisons miss).
+func nilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
+}
+
+// finalizationHost adapts *App to the child-owned appbatch.FinalizationHost
+// port. It is unexported on purpose: the port's method names exist only to
+// satisfy the child interface and must not widen the public App API. Each
+// method forwards exactly one App field/accessor (nil semantics documented
+// on the port); the adapter never sees a nil App because the constructor
+// below short-circuits.
+type finalizationHost struct{ app *App }
+
+// finalizationHost returns the port adapter; a nil App yields a true nil
+// interface, so the child's nil guards stay effective without any typed-nil
+// host slipping through.
+func (app *App) finalizationHost() appbatch.FinalizationHost {
+	if app == nil {
+		return nil
+	}
+	return finalizationHost{app: app}
+}
+
+// FinalizationOwnerKey returns the App's stable per-App appbatch.Owner
+// handle (nil for a nil App), the cache key replacing the old *App key.
+func (h finalizationHost) FinalizationOwnerKey() *appbatch.Owner {
+	return h.app.batchOwnerHandle()
+}
+
+// FinalizationFlagEnabled reports options.finalization.enabled; false
+// without a config, so a config-less App is indistinguishable from flag-off.
+func (h finalizationHost) FinalizationFlagEnabled() bool {
+	if h.app.config == nil {
+		return false
+	}
+	cfg := h.app.Config()
+	return cfg != nil && cfg.Options.AgentFinalizationEnabled()
+}
+
+// FinalizationDB exposes the App's database accessor; nil means the App has
+// no accessor at all (a non-nil accessor may still yield a nil connection).
+func (h finalizationHost) FinalizationDB() func() *sql.DB {
+	return h.app.DB
+}
+
+// FinalizationNoticeStore exposes the session notice store; nil without the
+// batch runtime install (the wiring install fails closed on nil).
+func (h finalizationHost) FinalizationNoticeStore() *session.SessionNoticeStore {
+	return h.app.batchNoticeStore()
+}
+
+// FinalizationMessages exposes the message service; a typed-nil concrete
+// value in the interface field is sanitized to a true nil interface here so
+// the child never has to distinguish the two.
+func (h finalizationHost) FinalizationMessages() message.Service {
+	if nilInterface(h.app.Messages) {
+		return nil
+	}
+	return h.app.Messages
+}
+
+// FinalizationDataDir exposes the data directory ("" for ephemeral Apps).
+func (h finalizationHost) FinalizationDataDir() string {
+	return h.app.dataDir
+}
+
+// FinalizationInstall exposes the batch runtime install (nil when absent).
+func (h finalizationHost) FinalizationInstall() *agent.BatchInstall {
+	return h.app.batchInstall
+}
+
+// FinalizationCoordinator exposes the agent coordinator; a typed-nil
+// concrete value in the interface field is sanitized to a true nil
+// interface here so the child never has to distinguish the two.
+func (h finalizationHost) FinalizationCoordinator() agent.Coordinator {
+	if nilInterface(h.app.AgentCoordinator) {
+		return nil
+	}
+	return h.app.AgentCoordinator
+}
+
+// FinalizationAuthorities reads the cached owner-to-authority registry.
+func (h finalizationHost) FinalizationAuthorities() *agent.FinalizationAuthorityRegistry {
+	return h.app.finalizationAuthorities
+}
+
+// SetFinalizationAuthorities caches the owner-to-authority registry.
+func (h finalizationHost) SetFinalizationAuthorities(r *agent.FinalizationAuthorityRegistry) {
+	h.app.finalizationAuthorities = r
+}
+
+// EphemeralDiskBindings exposes the ephemeral registry fallback (nil on
+// persisted Apps).
+func (h finalizationHost) EphemeralDiskBindings() *agent.DiskProviderRegistry {
+	return h.app.ephemeralDiskBindings
 }

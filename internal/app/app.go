@@ -777,3 +777,36 @@ func (app *App) peReleaseNewErrorHostIdentity(ctx context.Context) {
 func (app *App) peRetainNewErrorHostIdentity() {
 	app.batchHostReleaseKeepLock()
 }
+
+// runMarkedFinalizationQueue forwards to the appbatch-owned queue pump shim;
+// the behavior moved verbatim to appbatch.RunMarkedFinalizationQueue.
+func runMarkedFinalizationQueue(ctx context.Context, coordinator agent.Coordinator, data coresession.SessionAgentCallData) (bool, *any, error) {
+	return appbatch.RunMarkedFinalizationQueue(ctx, coordinator, data)
+}
+
+// FinalizationTerminalGate returns the durable terminal gate used to delay
+// terminal deliveries (CLI final output, WS session events, SSE run events)
+// until the owner's finalization record is sealed. With
+// options.finalization.enabled off — or without a usable config or database
+// writer — it returns nil: every consumer treats nil as "no gate" and keeps
+// the legacy byte-for-byte behavior. With the flag on it polls the App's
+// agent finalization store; the poll interval 0 selects the gate's built-in
+// 500ms default, because the supervision interval is a minutes-scale silence
+// window, far too coarse for a terminal-delivery poll. The result is cached
+// per App; no goroutines are created.
+//
+// The gate behavior is owned by appbatch.FinalizationTerminalGate over the
+// FinalizationHost port; the cache is keyed by this App's stable
+// appbatch.Owner handle, so gate identity per App is unchanged.
+func (a *App) FinalizationTerminalGate() coresession.FinalizationTerminalGate {
+	if a == nil {
+		return nil
+	}
+	return appbatch.FinalizationTerminalGate(a.finalizationHost())
+}
+
+// newEphemeralDiskBindings forwards to the appbatch-owned registry builder;
+// the behavior moved verbatim to appbatch.NewEphemeralDiskBindings.
+func newEphemeralDiskBindings() *agent.DiskProviderRegistry {
+	return appbatch.NewEphemeralDiskBindings()
+}
