@@ -283,7 +283,8 @@ test("delete button sends delete_session command", async ({ page }) => {
 
 // The old "click header title to rename" affordance was removed with
 // Header.tsx (89a07919). Rename now lives entirely in the sidebar row
-// itself (web/src/ui/sidebar/SessionRow.tsx, startEditing in Sidebar.tsx): double-click the row, or click its hover-revealed
+// itself (web/src/ui/sidebar/SessionRow.tsx, startEditing in Sidebar.tsx):
+// double-click the row, or click its hover-revealed
 // pencil button (data-test-id="session-rename-<id>"), either of which
 // calls startEditing() and swaps the row into an inline
 // data-test-id="session-edit-input". No session selection is needed first.
