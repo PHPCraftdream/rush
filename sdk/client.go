@@ -279,11 +279,23 @@ func (c *Client) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	// in-process busy session instead of queueing behind it.
 	req.FailIfSessionBusy = true
 	// SDK turns are SDK-origin by default; an explicit origin set by the
-	// caller on the request is respected.
-	if req.Origin == message.OriginUnspecified {
-		req.Origin = OriginSDK
-	}
+	// caller on the request is respected — except the reserved harness
+	// continuation marker, which only the coordinator's retry loop may
+	// persist (task #219): normalizeRunOrigin maps it to OriginSDK.
+	req.Origin = normalizeRunOrigin(req.Origin)
 	return c.app.ExecuteRun(ctx, req)
+}
+
+// normalizeRunOrigin defaults an unspecified origin to OriginSDK and
+// normalizes the reserved continuation marker ("continuation" or any
+// "continuation:<channel>" variant, message.OriginIsContinuation) to
+// OriginSDK: the marker is stamped solely by the coordinator's retry
+// harness, never by an external SDK caller (task #219).
+func normalizeRunOrigin(o message.Origin) message.Origin {
+	if o == message.OriginUnspecified || message.OriginIsContinuation(o) {
+		return OriginSDK
+	}
+	return o
 }
 
 // RunWithCredentials is Run's per-tenant counterpart for concurrent
@@ -345,9 +357,8 @@ func (c *Client) RunWithCredentials(ctx context.Context, req RunRequest, creds C
 	req.Credentials = &creds
 	// Same fail-fast busy semantics as Run (see its doc).
 	req.FailIfSessionBusy = true
-	if req.Origin == message.OriginUnspecified {
-		req.Origin = OriginSDK
-	}
+	// Same origin defaulting and reserved-marker normalization as Run.
+	req.Origin = normalizeRunOrigin(req.Origin)
 	return c.app.ExecuteRun(ctx, req)
 }
 

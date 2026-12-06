@@ -114,7 +114,7 @@ func TestRunInternal_QueuedAdmissionEarlyCallbackNotRetried(t *testing.T) {
 	require.NoError(t, err)
 	for _, m := range msgs {
 		if m.Role == message.User {
-			assert.False(t, IsContinuationPrompt(m.Content().Text), "no continuation prompt may be persisted for a queued admission")
+			assert.False(t, IsContinuationPrompt(m), "no continuation prompt may be persisted for a queued admission")
 		}
 	}
 }

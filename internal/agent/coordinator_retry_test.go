@@ -15,6 +15,8 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
@@ -507,7 +509,7 @@ func TestRunInternal_ContinuationRetry_PreservesPartialContent(t *testing.T) {
 
 	callCount := 0
 	var secondCallPrompt string
-	agent := newMockAgent(providerID, 4096, func(_ context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
+	agent := newMockAgent(providerID, 4096, func(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
 		callCount++
 		if callCount == 1 {
 			require.Empty(t, call.ExistingMessageID, "first attempt must create its own user message")
@@ -536,12 +538,51 @@ func TestRunInternal_ContinuationRetry_PreservesPartialContent(t *testing.T) {
 			call.OnAssistantMessageCreated(partialRow.ID)
 			return nil, context.Canceled // watchdog stalls surface as context.Canceled
 		}
+		// #219 multi-retry: a SECOND interrupted continuation. The producer
+		// re-stamps an already-stamped call; the transient variant (and the
+		// restored web provenance) must survive verbatim.
+		if callCount == 2 {
+			assert.Equal(t, message.ContinuationOriginFrom(message.OriginWeb), call.Origin,
+				"the second continuation must keep the transient continuation:web marker (no degradation to the bare marker)")
+			assert.Contains(t, call.Prompt, "Section 1: Introduction", "second continuation quotes the first attempt's partial text")
+			assert.Empty(t, call.ExistingMessageID, "the second continuation must also be a fresh follow-up turn")
+			// Persist THIS (first) continuation follow-up through the same
+			// real message-shaping component production uses, BEFORE
+			// simulating the second provider failure — exactly like the
+			// successful path below, so the user-row assertions cover BOTH
+			// follow-ups.
+			firstFollowUp, err := (sessionprompt.PromptComponent{Messages: env.messages}).CreateUserMessage(ctx, call)
+			require.NoError(t, err)
+			require.Equal(t, message.OriginWeb, firstFollowUp.Origin,
+				"the first follow-up row must persist with the restored web origin")
+			secondAttemptRow, err := env.messages.Create(t.Context(), sess.ID, message.CreateMessageParams{
+				Role: message.Assistant,
+				Parts: []message.ContentPart{
+					message.TextContent{Text: "Section 1 continued: Methods..."},
+					message.Finish{Reason: message.FinishReasonError, Message: streamStalledFinishTitle},
+				},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, call.OnAssistantMessageCreated)
+			call.OnAssistantMessageCreated(secondAttemptRow.ID)
+			return nil, context.Canceled // interrupted AGAIN
+		}
 		// Continuation attempt: must NOT reuse the original user message
 		// (this is a fresh follow-up turn, not an edit), and its prompt must
 		// reference the partial content instead of blindly repeating the
 		// original prompt.
 		secondCallPrompt = call.Prompt
 		assert.Empty(t, call.ExistingMessageID, "continuation must create a fresh user message, not overwrite the original")
+		// The retry producer must stamp the follow-up call with the TRANSIENT
+		// continuation origin marker (#219) that CreateUserMessage converts
+		// into the durable TextContent.ContinuationPrompt part and the
+		// restored row origin; persist the row through the real
+		// message-shaping component so the assertions below cover the actual
+		// production stamping path, not a hand-built row.
+		assert.Equal(t, message.ContinuationOriginFrom(message.OriginWeb), call.Origin,
+			"the retry producer must stamp the follow-up call with the transient continuation marker derived from the web entry channel")
+		_, err := (sessionprompt.PromptComponent{Messages: env.messages}).CreateUserMessage(ctx, call)
+		require.NoError(t, err)
 		finalRow, err := env.messages.Create(t.Context(), sess.ID, message.CreateMessageParams{
 			Role: message.Assistant,
 			Parts: []message.ContentPart{
@@ -559,13 +600,18 @@ func TestRunInternal_ContinuationRetry_PreservesPartialContent(t *testing.T) {
 	pinned, err := coord.resolveSessionModels(t.Context(), sess.ID)
 	require.NoError(t, err)
 
-	res, err := coord.runInternal(t.Context(), sess.ID, prompt, pinned)
+	// #219: run the turn with a WEB entry-channel origin, so the follow-up
+	// row's provenance (restored by OriginContinuationBase at creation) is
+	// provably byte-identical to a non-retry web turn, and the Drain
+	// origin reader below sees exactly what production would.
+	turnCtx := sessionprompt.WithCallOrigin(t.Context(), message.OriginWeb)
+	res, err := coord.runInternal(turnCtx, sess.ID, prompt, pinned)
 	require.NoError(t, err)
 	require.NotNil(t, res)
-	assert.Equal(t, 2, callCount, "exactly one continuation attempt expected")
+	assert.Equal(t, 3, callCount, "two interrupted attempts plus the successful continuation expected")
 
 	assert.Contains(t, secondCallPrompt, prompt, "continuation prompt must reference the original request")
-	assert.Contains(t, secondCallPrompt, "Section 1: Introduction", "continuation prompt must quote the partial content")
+	assert.Contains(t, secondCallPrompt, "Section 1 continued: Methods", "the final continuation quotes the latest interrupted attempt (ContinuationPrompt quotes only the partial it resumes)")
 
 	msgs, err := env.messages.List(t.Context(), sess.ID)
 	require.NoError(t, err)
@@ -575,7 +621,55 @@ func TestRunInternal_ContinuationRetry_PreservesPartialContent(t *testing.T) {
 			assistantTexts = append(assistantTexts, m.FullText())
 		}
 	}
-	require.Len(t, assistantTexts, 2, "the partial assistant message must be preserved, not overwritten")
+	require.Len(t, assistantTexts, 3, "both partial attempts must be preserved, not overwritten")
 	assert.Contains(t, assistantTexts[0], "Section 1: Introduction", "the original partial answer must survive untouched")
-	assert.Contains(t, assistantTexts[1], "Section 2: Conclusion")
+	assert.Contains(t, assistantTexts[1], "Section 1 continued", "the second interrupted attempt must survive untouched")
+	assert.Contains(t, assistantTexts[2], "Section 2: Conclusion")
+
+	// #219: the persisted follow-up user row must carry the durable
+	// TextContent.ContinuationPrompt part marker (what IsContinuationPrompt
+	// keys on), keep its restored WEB origin byte-identical (no marker in
+	// the persisted origin), and feed drainctl.LastUserMessageOrigin — the
+	// seam that drives Drain's web model preference — with exactly OriginWeb,
+	// while the original user row (ordinary origin, no marker) is not a
+	// continuation.
+	userRowCount := 0
+	for _, m := range msgs {
+		if m.Role != message.User {
+			continue
+		}
+		userRowCount++
+		if userRowCount > 1 {
+			// BOTH follow-up rows (first and second continuation): the durable
+			// TextContent.ContinuationPrompt part marker must be present AND
+			// the persisted origin must be exactly OriginWeb — the restored
+			// entry channel, never a continuation marker, even after the
+			// second re-stamped retry.
+			assert.Equal(t, message.OriginWeb, m.Origin,
+				"the continuation follow-up row must keep the entry-channel origin, NOT a continuation marker")
+			marked := false
+			for _, part := range m.Parts {
+				if tc, ok := part.(message.TextContent); ok && tc.ContinuationPrompt {
+					marked = true
+				}
+			}
+			assert.True(t, marked,
+				"the continuation follow-up row must carry the durable TextContent.ContinuationPrompt marker")
+			assert.True(t, IsContinuationPrompt(m),
+				"the recognizer must key on the persisted part marker, not the prompt wording or origin")
+		} else {
+			assert.False(t, IsContinuationPrompt(m),
+				"an ordinary user row must never be classified as a continuation")
+		}
+	}
+	require.Equal(t, 3, userRowCount, "original user row plus two continuation follow-ups")
+
+	// Drain's web model preference reads the latest user-row origin through
+	// this exact seam (drainctl.LastUserMessageOrigin -> agent_control.go's
+	// origin == message.OriginWeb checks); it must see OriginWeb — identical
+	// to a session that never needed a continuation retry.
+	drainOrigin, ok := drainctl.LastUserMessageOrigin(turnCtx, env.messages, sess.ID)
+	require.True(t, ok, "a user row must exist for the drain origin reader")
+	assert.Equal(t, message.OriginWeb, drainOrigin,
+		"Drain's web model preference seam must see the unchanged web origin after TWO continuation retries")
 }

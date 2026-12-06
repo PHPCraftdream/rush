@@ -495,7 +495,7 @@ func TestRunInternal_SuccessfulResultNotClobberedByConcurrentStalledMessage(t *t
 	require.NoError(t, err)
 	for _, m := range msgs {
 		if m.Role == message.User {
-			assert.False(t, IsContinuationPrompt(m.Content().Text), "no continuation prompt may be persisted")
+			assert.False(t, IsContinuationPrompt(m), "no continuation prompt may be persisted")
 		}
 	}
 }
