@@ -1,0 +1,157 @@
+//go:build linux
+
+package machinelock
+
+import (
+	"context"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+)
+
+// procRoot is the procfs mount point; tests inject a fixture root here.
+var procRoot = "/proc"
+
+// procStat holds utime+stime ticks from /proc/<pid>/stat.
+type procStat struct {
+	utime uint64
+	stime uint64
+}
+
+// procIO holds read_bytes+write_bytes from /proc/<pid>/io.
+type procIO struct {
+	readBytes  uint64
+	writeBytes uint64
+}
+
+// readProcStat parses /proc/<root>/<pid>/stat. The comm field may contain
+// spaces and parentheses, so everything after the LAST ')' is the fixed
+// remainder; utime is field 11 and stime field 12 of that remainder
+// (0-based), i.e. fields 14/15 of the whole line.
+func readProcStat(root string, pid int) (procStat, error) {
+	b, err := os.ReadFile(statPath(root, pid))
+	if err != nil {
+		return procStat{}, err
+	}
+	return parseProcStat(string(b))
+}
+
+func statPath(root string, pid int) string {
+	return root + "/" + strconv.Itoa(pid) + "/stat"
+}
+
+func parseProcStat(s string) (procStat, error) {
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return procStat{}, strconv.ErrSyntax
+	}
+	fields := strings.Fields(s[i+1:])
+	// state ppid pgrp session tty tpgid flags minflt cminflt majflt
+	// cmajflt utime stime ...
+	if len(fields) < 13 {
+		return procStat{}, strconv.ErrSyntax
+	}
+	utime, err := strconv.ParseUint(fields[11], 10, 64)
+	if err != nil {
+		return procStat{}, err
+	}
+	stime, err := strconv.ParseUint(fields[12], 10, 64)
+	if err != nil {
+		return procStat{}, err
+	}
+	return procStat{utime: utime, stime: stime}, nil
+}
+
+// readProcIO parses read_bytes and write_bytes from /proc/<pid>/io. Some
+// processes (and some kernels/filesystems) do not expose io; callers must
+// treat unreadable io as zero counters, never as an error.
+func readProcIO(root string, pid int) (procIO, error) {
+	b, err := os.ReadFile(root + "/" + strconv.Itoa(pid) + "/io")
+	if err != nil {
+		return procIO{}, err
+	}
+	return parseProcIO(string(b))
+}
+
+func parseProcIO(s string) (procIO, error) {
+	var io procIO
+	for _, line := range strings.Split(s, "\n") {
+		key, value, ok := strings.Cut(line, ": ")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+		if err != nil {
+			return procIO{}, err
+		}
+		switch strings.TrimSpace(key) {
+		case "read_bytes":
+			io.readBytes = n
+		case "write_bytes":
+			io.writeBytes = n
+		}
+	}
+	return io, nil
+}
+
+// procTreeCounter sums process CPU time (utime+stime ticks) plus process
+// I/O (read_bytes+write_bytes) for the given pids under the fixture root.
+// A vanished pid contributes nothing; an unreadable io file still
+// contributes its CPU time. Errors never escape.
+func procTreeCounter(root string, pids []int) uint64 {
+	var total uint64
+	for _, pid := range pids {
+		st, err := readProcStat(root, pid)
+		if err != nil {
+			continue
+		}
+		total += st.utime + st.stime
+		if io, err := readProcIO(root, pid); err == nil {
+			total += io.readBytes + io.writeBytes
+		}
+	}
+	return total
+}
+
+// treeCounter is the Linux lock-progress counter: CPU ticks plus procfs
+// read_bytes+write_bytes. Those io values are block-device bytes only
+// (socket traffic is not seen) and the combined total may decrease when a
+// process exits; the idle tracker treats any change as progress.
+func treeCounter(pid int) uint64 { value, _, _ := treeCounterSample(pid); return value }
+
+// treeCounterSample is the production lock-progress entry: descendant
+// discovery from a live ps "pid=,ppid=" listing plus procfs counter
+// summation for the selected pids.
+func treeCounterSample(pid int) (uint64, []int, bool) {
+	if !processAlive(pid) {
+		return 0, nil, false
+	}
+	out, err := platform.Command(context.Background(), "ps", "-eo", "pid=,ppid=").Output()
+	if err != nil {
+		return 0, nil, false
+	}
+	return treeCounterSampleFrom(procRoot, pid, out)
+}
+
+// treeCounterSampleFrom is the production lock-progress variant over an
+// injectable proc root: descendant selection from the ps "pid ppid" bytes
+// followed by proc counter summation for the selected pids. Tests exercise
+// this exact function, not the live I/O wrapper.
+func treeCounterSampleFrom(root string, pid int, psOutput []byte) (uint64, []int, bool) {
+	selected := descendantPIDs(pid, psOutput)
+	pids := make([]int, 0, len(selected))
+	for _, line := range strings.Split(string(psOutput), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		p, _ := strconv.Atoi(fields[0])
+		if selected[p] {
+			pids = append(pids, p)
+		}
+	}
+	total := procTreeCounter(root, pids)
+	return total, pids, len(pids) > 0
+}
