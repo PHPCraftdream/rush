@@ -137,6 +137,16 @@ def _owner_changes(repo, graphs: dict, polobj: pol.Policy) -> dict[str, _ChangeO
                         e = entry(d)
                         e.files.add(path)
                         e.production = True
+                elif pol.is_inert(path, polobj):
+                    # Inert paths (ci-policy.toml inert_patterns) provably
+                    # cannot affect Go compilation or test ownership: skip
+                    # them entirely so they are never classified as unknown
+                    # ownership (which would force full mode). Checked AFTER
+                    # embed/testdata/mapping evidence above, and policy
+                    # is_inert never matches .go paths — an inert-pattern
+                    # filename on a Go source/test (e.g. a root
+                    # LICENSE_probe_test.go) keeps its Go owner.
+                    continue
                 else:
                     e = entry(fdir)
                     e.unknown = True
@@ -254,7 +264,7 @@ def plan(
     guard_hits = []
     for ch in repo.changes:
         for path in ([ch.path, ch.old_path] if ch.old_path else [ch.path]):
-            if pol.under_prefix(path, polobj.always_run):
+            if pol.hit_pattern(path, polobj.always_run):
                 guard_hits.append(path)
     if guard_hits:
         p.fallbacks.append(
