@@ -1,7 +1,7 @@
 # ci — tiered CI entry point.
 # Heavy work is selected by the plan and enforced by ci-gate.
 name: ci
-run-name: ci [${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'full' || github.event_name == 'pull_request' && github.base_ref == 'main' && contains(github.event.pull_request.labels.*.name, 'full-ci') && 'full' || 'quick' }}]
+run-name: ci [${{ github.event_name == 'pull_request' && github.base_ref == 'main' && contains(github.event.pull_request.labels.*.name, 'full-ci') && 'full' || 'quick' }}]
 
 on:
   pull_request:
@@ -70,18 +70,15 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
-          REF: ${{ github.ref }}
           FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           DISPATCH_FULL: ${{ inputs.full }}
-          BASE: ${{ steps.shas.outputs.base }}
-          HEAD: ${{ steps.shas.outputs.head }}
         run: |
           set -euo pipefail
-          directive=false
-          if [ "$EVENT" = pull_request ]; then
-            directive="$(python3 .github/scripts/ci_gate_decide.py full-directive --base "$BASE" --head "$HEAD")"
-          fi
-          if [ "$directive" = true ] || { [ "$EVENT" = pull_request ] && [ "$BASE_REF" = main ] && [ "$FULL_CI" = true ]; } || { [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ]; } || { [ "$EVENT" = workflow_dispatch ] && [ "$DISPATCH_FULL" = true ]; }; then echo force_full=true >> "$GITHUB_OUTPUT"; else echo force_full=false >> "$GITHUB_OUTPUT"; fi
+          # Exact-full contract: full validation is requested ONLY by a
+          # main-bound PR's full-ci label or an operator workflow_dispatch
+          # with full=true. Main pushes and commit-message directives never
+          # force full; everything else is selected by the plan.
+          if { [ "$EVENT" = pull_request ] && [ "$BASE_REF" = main ] && [ "$FULL_CI" = true ]; } || { [ "$EVENT" = workflow_dispatch ] && [ "$DISPATCH_FULL" = true ]; }; then echo force_full=true >> "$GITHUB_OUTPUT"; else echo force_full=false >> "$GITHUB_OUTPUT"; fi
       - name: install selector graph dependencies
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
