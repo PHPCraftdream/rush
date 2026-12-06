@@ -30,6 +30,7 @@ func (m *languageModel) stream(ctx context.Context, payload []byte, userAgent st
 	defer response.Body.Close()
 
 	state := newStreamState()
+	state.observeDiagnostics(ctx)
 	readErr := readSSE(response.Body, func(data []byte) bool {
 		if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 			return true
@@ -129,11 +130,35 @@ type streamState struct {
 	metadata         fantasy.ProviderMetadata
 	tools            map[string]*toolCall
 	toolOrder        []string
+	diagnostics      *streamDiagnostics
 	err              error
 }
 
 func newStreamState() *streamState {
 	return &streamState{tools: make(map[string]*toolCall), finishReason: fantasy.FinishReasonStop}
+}
+
+// observeDiagnostics installs the context's stream diagnostics observer so
+// consume can report provider lifecycle event kinds. No-op without one.
+func (s *streamState) observeDiagnostics(ctx context.Context) {
+	s.diagnostics = streamDiagnosticsFromContext(ctx)
+}
+
+// notifyLifecycleEvent reports one provider lifecycle event kind to the
+// diagnostics observer, if any. Lifecycle/accepted-output semantics are
+// unchanged; identifiers only — never payload text.
+func (s *streamState) notifyLifecycleEvent(kind string) {
+	if s.diagnostics == nil || s.diagnostics.onEvent == nil {
+		return
+	}
+	switch kind {
+	case "response.created":
+		s.diagnostics.onEvent("provider_response_created")
+	case "response.in_progress":
+		s.diagnostics.onEvent("provider_response_in_progress")
+	case "response.queued":
+		s.diagnostics.onEvent("provider_response_queued")
+	}
 }
 
 func (s *streamState) consume(data []byte, yield func(fantasy.StreamPart) bool) error {
@@ -151,6 +176,7 @@ func (s *streamState) consume(data []byte, yield func(fantasy.StreamPart) bool) 
 		if codexEventHasOutput(event) {
 			s.acceptedOutput = true
 		}
+		s.notifyLifecycleEvent(kind)
 		// Lifecycle-only failures may still be safely retried.
 	case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		// Empty text/reasoning deltas carry no accepted content.
