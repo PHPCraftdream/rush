@@ -2,9 +2,9 @@
  * Regression coverage for task #731 (delete-resurrection risk design doc),
  * updated for task #737's generation-counter fix.
  *
- * mergeMessageLists (web/src/store.ts) protects live-applied deletes via
+ * mergeMessageLists (web/src/state/transcript/MessagesCarburetor.ts) protects live-applied deletes via
  * per-session tombstones, cleared whenever a `messages_list` reply looks
- * "epoch-clean" (ws.ts's hasLiveEventsSinceRequest: no live push has been
+ * "epoch-clean" (web/src/backend/ws/SessionRequestTracker.ts's hasLiveEventsSinceRequest: no live push has been
  * applied since the request was SENT). That counter proves something about
  * wall-clock event ordering, but nothing about whether the reply's actual
  * DB read postdates a delete the client already knows about — the server

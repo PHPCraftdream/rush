@@ -4,7 +4,7 @@
 // has no access to this package's Hub — it writes the session row through
 // session.Service.Rename. The ONLY path that write has to a browser tab is
 // the pubsub bridge in events.go, which forwards every session-service
-// UpdatedEvent as a session_updated broadcast (which useWS.ts applies via
+// UpdatedEvent as a session_updated broadcast (which web/src/app/useWS.ts applies via
 // upsertSession, so the sidebar row and the tab both re-render the title
 // without a reload). Rename used to publish nothing, which is why a
 // generated title was invisible to every open tab until the next

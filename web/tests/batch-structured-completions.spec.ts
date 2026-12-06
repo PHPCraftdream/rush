@@ -12,8 +12,8 @@
  * runtime since the H4 cutover).
  *
  * Revert-check: reverting the structured branch of mergeCompletionIndex
- * (web/src/completionIndex.ts) — or the `state`/`outcomeSummary` fields on
- * BatchWorkCompletion (web/src/types.ts) — leaves "tc-struct" unbadged and
+ * (web/src/domain/completion/) — or the `state`/`outcomeSummary` fields on
+ * BatchWorkCompletion (web/src/domain/types.ts) — leaves "tc-struct" unbadged and
  * fails the first assertion below.
  */
 

@@ -1,11 +1,11 @@
 /**
  * Regression coverage for commit 10e32c56: the message timestamp badge is
- * always visible. Message.tsx renders <TimeBadge epochSec={message.CreatedAt}/>
+ * always visible. web/src/ui/chat/Message/message/Message.tsx renders <TimeBadge epochSec={message.CreatedAt}/>
  * unconditionally in the fixed msg-actions strip for BOTH user and assistant
  * messages — it is no longer gated on `hovered` (AssistantHoverActions dropped
  * its own hover-only copy in the same commit).
  *
- * TimeBadge (web/src/components/Message/TimeBadge.tsx) renders the epoch-
+ * TimeBadge (web/src/ui/chat/Message/badges/TimeBadge.tsx) renders the epoch-
  * seconds timestamp as local "HH:MM:SS" text with a full
  * "YYYY-MM-DD HH:MM:SS UTC±HH:MM" title tooltip.
  */

@@ -239,7 +239,7 @@ func handleTrackModelUsage(a *appPkg.App, c *hub.Client, msg wirePkg.WSMessage) 
 	// leak out of the session it was made in: picking a model for one session
 	// silently changed the system-wide default for every other session, every
 	// other folder, and every subsequent CLI invocation. Worse, the web client
-	// fires this command on every assistant message (web/src/useWS.ts), not
+	// fires this command on every assistant message (web/src/app/useWS.ts), not
 	// just on an explicit pick, so the global default drifted to whatever the
 	// most recently active session happened to be running.
 	//
