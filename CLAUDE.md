@@ -1,22 +1,20 @@
-# Rush — Fork-Specific Merge & Development Guide
+# Rush — Development & Merge Guide
 
-This file is **fork-local guidance** (not committed upstream). The fork
-(`PHPCraftdream/rush`) has diverged substantially from
-`charmbracelet/crush` and is **NOT a passive mirror**. Treat upstream as
-an external project whose changes are imported selectively, never as a
-source of truth.
+This file is the repository's working guidance. **"Upstream" in this
+repository means our own repository, `PHPCraftdream/rush` (git remote
+`origin`).** The project began as a fork of `charmbracelet/crush` and no
+longer follows it: that project is **not tracked** — do not add it as a
+remote, fetch from it, merge it, cherry-pick from it or port its commits.
+The CI validation fork `rmyva/rush` (git remote `rmyva`) is a separate
+thing, see "Remotes and Merge Workflow".
 
 ## The Golden Rule
 
-**Fork changes always win.** When upstream and fork disagree, the fork's
-version is correct by default. Upstream changes are imported only when:
-
-1. They fix a real bug that also affects the fork, AND
-2. They do not regress fork-specific functionality, AND
-3. They do not touch a subsystem the fork has rewritten or removed.
-
-If any of those fails, **drop the upstream commit** with a one-line note
-in the merge commit (`SKIP <hash>: <reason>`).
+**This repository's own history is the only source of truth.** Behaviour
+and structure are decided here: by the plan in `docs/plans/`, by the
+guards in `.githooks/`, and by the rules below. Nothing is imported from
+`charmbracelet/crush`, and no commit message, branch or note refers to it
+as a source.
 
 ## Review Stop Rule — When a Review Series Ends
 
@@ -64,9 +62,16 @@ Three layers enforce it:
 list**: a listed file may stay over the limit but fails the moment it
 grows, and fails just as loudly once it drops to the limit and is still
 listed. The allowlist is the single source of truth; the `.golangci.yml`
-exclusions are derived from it, and `check_file_size_selftest.sh`
+exclusions are derived from it, and `.githooks/check_file_size_selftest.sh`
 asserts that bijection in both directions. When you decompose a file,
 remove it from **both** lists in the same commit.
+
+Sprint 0 added stricter bands on top of this: `.githooks/check_file_size_900.sh`
+makes the 901 to 1000-line band blocking through its own ratchet (goal: no
+hand-written source file over 900 lines; lanes keep files at 880 lines or
+fewer), and `.githooks/check_dir_entries.sh` and `.githooks/check_dir_files.sh`
+enforce the directory rules (10 sources and 10 child directories, at most
+21 files with tests per directory) with temporary ratchet rows.
 
 **"Into a folder" means files in the same package directory, never a
 sub-package.** Go treats a directory as one package, so moving a
@@ -74,7 +79,7 @@ declaration between files in it changes nothing — no visibility change,
 no import change, no initialization-order change. A sub-package would
 force exporting whatever crosses the new boundary, which for the MCP
 package means its twelve package-level variables: the globals migration
-this fork examined and rejected, arrived at through the back door.
+this repository examined and rejected, arrived at through the back door.
 
 Prove a split is a pure move before believing it:
 
@@ -89,7 +94,7 @@ names. For test files, also check the test-function count is unchanged.
 
 ## The MCP Subsystem — Read the Registry First
 
-`internal/agent/tools/mcp` is the fork's most defect-dense subsystem and
+`internal/agent/tools/mcp` is this repository's most defect-dense subsystem and
 the one where reviews stopped converging. Before changing anything in
 it, read `docs/mcp-invariants.md`: 25 invariants, each anchored to the
 code that enforces it and mapped to the tests that would catch its
@@ -111,9 +116,9 @@ Two conclusions from that work, so they are not re-litigated:
   functions delegating to the process-current one) plus standalone
   owners, not by moving state.
 
-## What This Fork IS — Repositioned Identity
+## What This Repository IS — Identity
 
-The fork is positioned as **agent-tooling**: a CLI optimised for
+The project is positioned as **agent-tooling**: a CLI optimised for
 delegation from Claude Code / orchestrators / scripts. The crown jewels
 are:
 
@@ -128,8 +133,8 @@ are:
 - `claude-init` / `claude-del` — install slash-commands + sub-agents
   into `.claude/{commands,agents}/`
 - Per-model atoms + short codes (`fl`, `ox`, `s46xx`, …) in
-  `cmd/models_atoms.go`
-- React web UI under `web/` (Playwright e2e) — replaces upstream TUI
+  `internal/serve/cmd/modelctl/models/atoms/models_atoms.go`
+- React web UI under `web/` (Playwright e2e); the terminal UI was removed
 - Pre-push hook mirroring CI under `.githooks/pre-push`
 - `/wcrush` — the two-phase delegation contract (see below)
 
@@ -185,139 +190,103 @@ Go builds/lints that individually looked fine. `capm 12g`, then `capm
 5g`, were both tried and both corrected downward before `capm 2g -p 1`
 finally ran clean twice in a row.
 
-## What This Fork REMOVED — Do NOT Re-import
+## Removed Subsystems — Do NOT Re-add
 
-Upstream commits touching any of these MUST be skipped:
+These were deliberately removed; do not bring them back:
 
-| Removed subsystem | Upstream-coded as | Skip rule |
-|---|---|---|
-| **Bubble Tea TUI** | `internal/tui/` | Any commit under `internal/tui/**` → SKIP |
-| Upstream YOLO + permissions test files | `b46dae6c` removed them | SKIP fixes there — fork has no YOLO/auto-approve UI at all (removed `5c323b55`); only non-interactive `rush run` auto-approve remains |
-| Taskfile.yaml, swagger stub, nix, playwright temp | `52bb90f8` | SKIP CI/build replays |
-| CLA bot infra | `chore(legal): @… signed CLA` commits | SKIP — fork doesn't use CLA bot |
-| Auto-update / scheduled chores | `chore: auto-update files`, cron `nightly.yml` | SKIP |
-| `--effort high` thinking model variants (deprecated) | `8b3707dd` | SKIP attempts to re-add |
-| localStorage settings (we use backend) | `8868dced` | SKIP UI commits that re-introduce client-side persistence |
-| LSP integration | `internal/lsp/` (manager, client, all LSP-backed agent tools) | Fully removed, no `internal/lsp` package exists in the fork at all — confirmed no import of it anywhere. SKIP every upstream `fix(lsp)`/`feat(lsp)` commit, including ones that also touch shared files like `internal/agent/tools/*` (e.g. new `lsp_definition`/`lsp_rename`/`lsp_call_hierarchy`/`lsp_symbols` tools) — don't port the LSP-specific pieces even when they ride along in a commit that also changes non-LSP code. |
+| Removed subsystem | Notes |
+|---|---|
+| **Bubble Tea TUI** | `internal/tui/` does not exist; the web UI under `web/` replaces it |
+| YOLO / auto-approve UI and its permission test files | removed in `b46dae6c` and `5c323b55`; only the non-interactive `rush run` auto-approve remains |
+| Taskfile.yaml, swagger stub, nix, playwright temp | removed in `52bb90f8` |
+| CLA bot infrastructure | not used |
+| Auto-update / scheduled chores | the `.github/workflows/nightly.yml` cron is disabled; do not enable any cron (scheduled workflows were disabled to stop emails) |
+| `--effort high` thinking-model variants | deprecated (`8b3707dd`); do not re-add |
+| localStorage settings | settings live in the backend (`8868dced`); do not re-introduce client-side persistence |
+| LSP integration | no `internal/lsp` package exists and nothing imports one; no LSP-backed agent tools (`lsp_definition`, `lsp_rename`, `lsp_call_hierarchy`, `lsp_symbols`) |
 
-## What This Fork OWNS — Touch Upstream Only With Extreme Care
-
-These subsystems are fork-rewritten. Upstream changes to the same area
-are almost always wrong for us:
+## Subsystems This Repository Owns
 
 ### Multi-client / multi-session
-- **Upstream** is shipping a new multi-client server model (look for
-  `feat(server): share one workspace per directory across clients`,
-  `feat(db): refuse to open a data directory in use by another crush`,
-  `feat(tui): auto-close permission prompt when another client
-  responds`, etc.). **Skip all of it.**
-- **Fork** uses lock-file + heartbeat model in `sessions_*.go`
-  (10s touch, 20s expiry, auto-clear stale locks > 60s, `kill`
-  enforces taskkill /F /T on Windows). This is intentional and
-  battle-tested.
-- **Fork's multi-session engine predates upstream's and is the more
-  mature design for our use case** — it shipped before upstream even
-  had a multi-client concept, was built for N truly concurrent
-  `rush run` sessions from the start (see `coordinator.go`'s own
-  "drives N concurrent web sessions" note), and doesn't share
-  upstream's "one shared workspace across simultaneous UI clients"
-  problem space at all. Do not treat upstream's session/concurrency
-  fixes as a naturally superior reference just because they're newer.
-- **This caution extends beyond files literally under
-  `internal/server`/`internal/workspace`/`internal/client`.** Upstream
-  occasionally fixes session-dispatch races in code we DO share
-  (e.g. `internal/agent/coordinator.go`, `internal/agent/agent.go`) —
-  even when such a commit isn't tagged `fix(server)`, treat it as
-  **EVAL, not PORT**: first verify the same race is actually
-  reachable through *our* session model (lock-file + heartbeat, N
-  independent sessions) before assuming their fix — shaped for their
-  shared-workspace-across-clients problem — applies to us at all, or
-  applies in the same shape.
+- Sessions use a lock-file + heartbeat model in the sessions command
+  family (`internal/serve/cmd/sessions/live/locks/` and
+  `internal/serve/cmd/sessions/live/`): 10s touch, 20s expiry,
+  auto-clear stale locks > 60s, `kill` enforces taskkill /F /T on
+  Windows. This is intentional and battle-tested.
+- The multi-session engine was built for N truly concurrent `rush run`
+  sessions from the start (see the "drives N concurrent web sessions"
+  note in `internal/agent/coordinator.go`). Session-dispatch races in
+  shared code such as `internal/agent/coordinator.go` and
+  `internal/agent/agent.go` are judged against THIS session model
+  (lock-file + heartbeat, N independent sessions).
 
 ### Web UI / WebSocket
-- **Upstream** has no web UI — they own the TUI.
-- **Fork** replaced TUI entirely with React (`web/`) + WebSocket
-  server. Any upstream `feat(ui)` / `fix(ui)` is for TUI and does
-  not apply.
-- Fork-side: `feat(web): …` commits. Upstream-side: `feat(tui): …`.
-  Mapping is rarely 1:1.
+- React (`web/`) + a WebSocket server; there is no terminal UI.
 
 ### Agent / coordinator / CLI provider
-- **Fork** has rewritten parts: `agentguard`, `cliprovider`, `hyper`,
+- Own implementations: `agentguard`, `cliprovider`, `hyper`,
   `agentic_fetch_tool`, `hooked_tool`, `loop_detection`,
-  `stream_watchdog`, `usage_fallback`, `notify`, `prompt`.
-- Upstream `fix(agent)` may apply if the fix targets shared code in
-  `agent.go` / `coordinator.go`, but **always cherry-pick a clean
-  patch** rather than accepting a merge that drags in adjacent files.
-- Specifically: upstream's `fix(agent): centralize 401 retry logic`
-  / `add 401 retry and reauth notification to sub-agent runs` /
-  `fix(oauth): …` may be worth porting **if** the fork's oauth
-  layer is identical. Check first.
+  `stream_watchdog`, `usage_fallback`, `notify`, `prompt` (current paths
+  are in the Quick Reference table and in `docs/modules.md`).
 
 ### Provider-model registry
-- **Fork** uses `cmd/models_atoms.go` (atoms + short codes:
-  `fl`/`oh`/`s46xx`/...) and a curated `atomRegistry`.
-- **Upstream** uses raw catwalk lists. Their `fix(cli): show all
-  providers in crush models` already landed in spirit on the fork.
-- New provider integrations from upstream (alibaba, bedrock europe,
-  copilot models, qwen3.7-max fixes, …) → port the **client logic**
-  only, leave atom registry to the fork.
+- `internal/serve/cmd/modelctl/models/atoms/models_atoms.go` holds the
+  atoms and short codes (`fl`/`oh`/`s46xx`/...) and a curated
+  `atomRegistry`.
 
 ### Slash-commands / agents installer
-- **Fork**: `cmd/claude_init.go` + `claude_del.go` install `/rush`
-  and per-model commands (`fl`, `ox`, etc.) plus sub-agents into
-  `.claude/{commands,agents}/`.
-- Upstream has nothing equivalent. Any "skills discovery" upstream
-  change (`feat: discover skills from git root in monorepos`) is
-  independent and may be safe to port.
+- `internal/serve/cmd/admin/install/claude_init.go` and `claude_del.go`
+  install `/rush` and per-model commands (`fl`, `ox`, etc.) plus
+  sub-agents into `.claude/{commands,agents}/`.
 
 ### CI / hooks
-- **Fork** has its own `nightly.yml` (cron disabled),
-  `security.yml`, `.githooks/pre-push` mirroring CI.
-- **Upstream** CI updates → review individually. Most are noise.
-  Do NOT enable any cron on the fork (we explicitly disabled all
-  scheduled workflows to stop emails).
+- `.github/workflows/nightly.yml` (cron disabled),
+  `.github/workflows/ci-security.yml` and `.githooks/pre-push`, which
+  mirrors CI. Do NOT enable any cron.
 
-## Merge Workflow
+## Remotes and Merge Workflow
 
-When the user asks to merge upstream:
+Remotes:
 
-1. **Fetch first**: `git fetch origin main` (origin = upstream
-   charmbracelet, fork = our PHPCraftdream remote).
-2. **Triage by category** before opening any merge:
-   ```bash
-   git log --oneline --no-merges origin/main ^main
-   ```
-   Bucket every commit into:
-   - **PORT** — bug fix in shared code, no TUI/server/web touch
-   - **EVAL** — provider/agent change that may apply, needs read
-   - **SKIP** — TUI, multi-client server, CLA, auto-update, cron,
-     anything in the "REMOVED" or "OWNED" tables above
-3. **Cherry-pick the PORT bucket** one commit at a time. Do not run
-   a bulk `git merge origin/main` — it drags in everything and
-   creates conflicts in subsystems we own.
-4. **For each ported commit**: rebuild, run `go test ./...`, run
-   the pre-push hook (`.githooks/pre-push`). If anything breaks,
-   bail on that commit and write a SKIP note.
-5. **Document skips** in the merge commit message. Future-us needs
-   to know why specific upstream commits never came over.
+- `origin` = `PHPCraftdream/rush`: our repository and the authoritative
+  `main` ("upstream" in this document). Pull requests are merged here.
+- `rmyva` = `rmyva/rush`: the CI validation fork. CI runs there on a
+  `validation/<slug>` branch (`workflow_dispatch`, `full=true` for a full
+  run); the CI of `origin` is disabled. Its `main` is kept level with
+  `origin/main` by fast-forward only, never forced; pushes to it can be
+  refused by a guard for two hours after a CI run there. Do not work
+  around a refusal, retry after the time it states.
+- `charmbracelet/crush` is not a remote and is never fetched.
+
+Workflow for a change:
+
+1. Work on a lane branch in its own worktree under `worktrees/`.
+2. Push the exact head to `rmyva` as `validation/<slug>` and dispatch CI
+   there; wait for it with `gh run watch -i 300`.
+3. On a green run on that exact head, push the branch to `origin`, open
+   a pull request and merge it with `--merge --match-head-commit <sha>`.
+   If `origin/main` moved and shares a file with the pull request, merge
+   `origin/main` into the branch and validate again.
+4. Delete the worktree, the local branch, the `origin` branch and the
+   `validation/<slug>` branch; then bring every branch level:
+   local `main` contains `origin/main`, and the fork's `main` is
+   fast-forwarded to `origin/main`. Always keep all branches up to date.
 
 ## Subagents Working on This Repo
 
 If you are a delegated worker (Task tool / sub-agent), in addition to
 the shared-workspace git-safety clause already in your prompt:
 
-- **Do not bulk-merge upstream.** Ever. Even if asked. Surface the
-  list, ask for confirmation per category.
+- **Do not fetch, merge or port anything from `charmbracelet/crush`.**
+  Ever; it is not tracked.
 - **Do not run project-wide test suites** (`go test ./...`,
   `make test`). Test only the packages you touched. The orchestrator
   runs the full suite at the end.
 - **Do not touch CLAUDE.md** (this file) unless explicitly told to.
 - **Do not touch `.github/workflows/`** to re-enable cron schedules.
 - **Do not delete `web/dist/.gitkeep`** — it's required by
-  `//go:embed all:dist` for CI builds. (It is currently deleted in
-  the working tree; user knows; do not commit the deletion either
-  way without explicit instruction.)
+  `//go:embed all:dist` for CI builds; a web build may erase it, restore
+  it and never commit its deletion.
 - **Never exercise `rush models`/`rush providers`/anything that
   writes config against the machine's real global config**, even
   when told to "isolate" via `--cwd`. `--cwd` only affects
@@ -350,7 +319,7 @@ the shared-workspace git-safety clause already in your prompt:
 
 ## Quick Reference — Where Things Live
 
-| Concern | Fork file |
+| Concern | File |
 |---|---|
 | Atoms / short codes | `internal/serve/cmd/modelctl/models/atoms/models_atoms.go` |
 | CLI providers (claude/gemini/codex/qwen) | `internal/agent/provider/cliprovider/provider.go` |
