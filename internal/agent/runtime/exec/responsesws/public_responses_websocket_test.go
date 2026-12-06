@@ -125,6 +125,8 @@ func collectPublicResponsesStream(ctx context.Context, model fantasy.LanguageMod
 		if part.Type == fantasy.StreamPartTypeError {
 			return parts, part.Error
 		}
+		// ReceivedAt is a wall-clock stamp; zero it so streams compare by content.
+		part.ReceivedAt = time.Time{}
 		parts = append(parts, part)
 	}
 	return parts, nil

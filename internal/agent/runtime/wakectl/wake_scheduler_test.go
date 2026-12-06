@@ -525,6 +525,89 @@ func TestWakeScheduler_StopExitsGoroutine(t *testing.T) {
 	goleak.VerifyNone(t, goleak.IgnoreCurrent())
 }
 
+// TestWakeScheduler_OverdueOnceImmediateArmOnStart: a once schedule whose
+// deadline passed while the worker was down is armed at zero and fired on
+// the very first tick after start — the arm is 0, the owner is woken once,
+// and exactly one durable wake_fired notice (carrying the exact schedule
+// ID) exists. The clock is advanced past the deadline BEFORE the scheduler
+// starts, so the first nextWait() read must clamp the negative wait to 0.
+//
+// Revert-check NOT performed (documented intent): make nextWait ignore
+// s.now() and use time.Now() instead — because this test's fixture base is
+// set an hour ahead of the real wall clock, the due time sits clearly in the
+// FUTURE relative to time.Now() (about 1h10m away), so a reverted nextWait
+// would compute a positive wait (likely capped at wakeSchedulerMaxWait),
+// failing the require below that the
+// initial timer arm is 0 for the overdue schedule.
+func TestWakeScheduler_OverdueOnceImmediateArmOnStart(t *testing.T) {
+	fx := newSchedFx(t)
+	// Push the fixture base an hour into the future relative to the real
+	// wall clock: the documented revert substitutes time.Now() for s.now(),
+	// which must then see the clearly FUTURE due time (about 1h10m ahead of
+	// real time.Now()) and arm at a positive wait (likely capped at
+	// wakeSchedulerMaxWait), failing the decisive zero-arm assertion below.
+	fx.setBase(time.Now().Add(time.Hour))
+
+	// The due time is future relative to fx.now() when created...
+	row, err := fx.store.CreateSchedule(fx.ctx, fx.createOnce("sess-1", 10*time.Second), fx.now())
+	require.NoError(t, err)
+
+	// ...then downtime: the clock jumps past the deadline before start.
+	fx.clock.Store(fx.now().Add(30 * time.Second).UnixNano())
+
+	// Zero-duration timers deliver immediately (test-only behavior); other
+	// durations go through the manual timer harness. Every arm is recorded.
+	s := newWakeScheduler(fx.store, "w1", func(_ context.Context, sessionID string) {
+		fx.woken <- sessionID
+	})
+	s.now = fx.now
+	s.after = func(d time.Duration) <-chan time.Time {
+		fx.mu.Lock()
+		fx.waits = append(fx.waits, d)
+		c := fx.timerC
+		if d == 0 {
+			c = make(chan time.Time, 1)
+			c <- time.Unix(0, fx.clock.Load())
+		}
+		fx.mu.Unlock()
+		fx.armed <- d
+		return c
+	}
+	s.Start()
+	t.Cleanup(s.Stop)
+	<-s.started
+
+	// Decisive assertion: the first arm is exactly 0 for the overdue row.
+	require.Equal(t, time.Duration(0), <-fx.armed, "an overdue schedule must arm the timer at zero")
+	require.Equal(t, "sess-1", <-fx.woken)
+
+	// The post-fire re-arm is the sync point: fireDue has fully committed.
+	// The once schedule is done, so the recompute falls back to the idle cap.
+	require.Equal(t, wakeSchedulerMaxWait, <-fx.armed)
+
+	// Exactly one durable notice, and its text carries the exact schedule ID.
+	rows, err := fx.q.ListSessionNoticesForOwner(fx.ctx, "sess-1")
+	require.NoError(t, err)
+	fired := 0
+	for _, r := range rows {
+		if r.Kind == session.NoticeKindWakeFired {
+			fired++
+			require.Contains(t, r.Text, row.ID, "notice text must carry the exact schedule ID")
+		}
+	}
+	require.Equal(t, 1, fired)
+
+	// A later tick must not duplicate the wake or the notice.
+	fx.fire(wakeSchedulerMaxWait)
+	<-fx.armed
+	require.Equal(t, 1, fx.noticeCount("sess-1"))
+	select {
+	case id := <-fx.woken:
+		t.Fatalf("unexpected duplicate wake for %s", id)
+	default:
+	}
+}
+
 func newWakeScheduler(store *sessionwake.WakeScheduleStore, leaseOwner string, wake func(context.Context, string)) *Scheduler {
 	return buildScheduler(store, leaseOwner, wake, time.Now, time.After)
 }
