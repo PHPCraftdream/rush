@@ -44,7 +44,7 @@ async function setupWithMessages(
   });
   await expect(page.getByText("Delete Session").first()).toBeVisible({ timeout: 3000 });
   await page.getByText("Delete Session").first().click();
-  // useWS.ts's messages_list handler drops the payload unless each
+  // web/src/app/useWS.ts's messages_list handler drops the payload unless each
   // message's SessionID matches the active session (stale in-flight
   // load_messages guard). makeMessage() defaults SessionID to "sess-1",
   // which never matches "del-sess", so it must be pinned here or every
@@ -153,7 +153,7 @@ test("message_deleted event removes message from chat", async ({ page }) => {
   await expect(page.getByText("Will remain")).toBeVisible();
 
   await sendMockWSMessage(page, {
-    // useWS.ts's message_deleted handler also gates on SessionID matching
+    // web/src/app/useWS.ts's message_deleted handler also gates on SessionID matching
     // the active session (same guard shape as messages_list); an unscoped
     // payload is silently dropped rather than removing the message.
     type: "message_deleted",
@@ -240,7 +240,7 @@ test("selection checkbox does not reveal on hover for a " +
   // The OTHER path into delete_messages besides the Trash button: if the
   // checkbox could still be checked, the message could still end up
   // selected and passed to the bulk delete_messages payload even with
-  // Trash itself hidden. Message.tsx's checkboxVisible now folds in the
+  // Trash itself hidden. web/src/ui/chat/Message/message/Message.tsx's checkboxVisible now folds in the
   // same streamGuardOK flag Trash and Edit use, so the wrap never gains
   // opacity-100 for a still-streaming assistant message in a BUSY session,
   // regardless of hover.

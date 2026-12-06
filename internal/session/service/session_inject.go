@@ -711,7 +711,7 @@ func (s *service) ForkSessionTx(ctx context.Context, srcID string, o ForkOptions
 	// (internal/server/events.go forwards message.Service's broker to
 	// EventMessageCreated/Updated), and its client-side handler for the
 	// session-level fork event does NOT rely on incremental message
-	// events — web/src/useWS.ts's "session_created" handler unconditionally
+	// events — web/src/app/useWS.ts's "session_created" handler unconditionally
 	// calls `ws.send("load_messages", { sessionID: s.ID })` for every new
 	// session (fork included), which does a full re-fetch of the session's
 	// messages. So a client attached at fork time still ends up with a

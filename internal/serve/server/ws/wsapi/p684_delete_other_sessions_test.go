@@ -6,7 +6,7 @@ package wsapi
 // EventResponse{"status":"ok"} — the client had no way to learn which
 // session (if any) survived, so it removed every non-kept row from the
 // sidebar unconditionally on that lossy "ok" (the client-side half of this
-// fix, in web/src/components/Sidebar.tsx, now only drops rows whose ID is
+// fix, in web/src/ui/sidebar/Sidebar.tsx, now only drops rows whose ID is
 // echoed back in deletedIDs).
 //
 // This test forces one of two non-kept sessions to fail its Delete call

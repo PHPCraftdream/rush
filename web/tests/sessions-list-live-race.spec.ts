@@ -4,7 +4,7 @@
  * This spec covers the live-push vs sessions_list-reply race: the request-ordering guard
  * from task #685 only orders REQUESTS; it cannot see session_created/session_updated/session_deleted
  * pushes applied between a list_sessions request's send and its reply. A still-latest reply
- * carrying an older DB snapshot wholesale-replaces $sessions via setSessions (useWS.ts:127) and
+ * carrying an older DB snapshot wholesale-replaces $sessions via setSessions (web/src/app/useWS.ts:334) and
  * erases the fresher live state.
  *
  * Concrete failure pattern:

@@ -27,7 +27,7 @@ test.beforeEach(async ({ page }) => {
  * in the `foreignOwned` early-return branch only) or LiveWorkTabBar.tsx
  *
  * (task #1059, formerly TodoList.tsx) — and LiveWorkPanel itself is only
- * rendered when `{activeSessionID && <LiveWorkPanel .../>}` in Chat.tsx.
+ * rendered when `{activeSessionID && <LiveWorkPanel .../>}` in web/src/ui/chat/Chat/Chat.tsx.
  * There is no standalone always-mounted status footer, so every test here
  * must select a session first (mirrors the identical fix already applied
  * in ui.spec.ts's "Status bar" section).

@@ -10,7 +10,7 @@ import { fulfillAuthOk } from "./helpers";
 // action that owns busy/loading state used to register an ad-hoc WS
 // reply listener with no send-failure, disconnect or timeout handling —
 // one WebSocket drop and the modal stayed busy forever. The shared
-// wsRequest helper (web/src/ws.ts) now rejects the promise the moment
+// wsRequest helper (web/src/backend/ws/requests/wsRequest.ts) now rejects the promise the moment
 // the request is known to be doomed, and every migrated call site
 // resets its busy flag, keeps the operator's draft and shows the error.
 // These tests drive the two doom paths for the worst offender

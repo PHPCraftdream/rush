@@ -230,7 +230,7 @@ foreign keys ON. No test name is used as an assertion substring.
   hang (rc None is EXECUTION_ERROR, not a kill). Dropped; R11E is 6 records
   after Round6 moved setrunner-wake-dropped to Pending.json.
 - R15a mut2/mut7: target actual Node/TypeScript tests in
-  `web/src/batchWork.test.ts`, not Go tests.
+  `web/src/backend/batch/batchWork.test.ts`, not Go tests.
 
 ## Local checks
 

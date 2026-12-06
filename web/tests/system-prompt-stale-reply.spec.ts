@@ -7,7 +7,7 @@
  * `get_system_prompt` with no correlation id. When the active session
  * flipped while the modal was open (the full-screen overlay blocks
  * sidebar clicks, but WS-driven switches — e.g. a broadcast
- * session_created from another client, see useWS.ts — pass straight
+ * session_created from another client, see web/src/app/useWS.ts — pass straight
  * through), the modal re-fetched for session B and B's fresh unfiltered
  * listener swallowed A's still-in-flight reply. The textarea then showed
  * A's prompt while the modal was contextually "for" B, and Save wrote

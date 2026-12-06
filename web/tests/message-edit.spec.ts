@@ -41,7 +41,7 @@ async function setupWithMessage(
   });
   await expect(page.getByText("Edit Session").first()).toBeVisible({ timeout: 3000 });
   await page.getByText("Edit Session").first().click();
-  // useWS.ts's messages_list handler drops the payload unless its SessionID
+  // web/src/app/useWS.ts's messages_list handler drops the payload unless its SessionID
   // matches the active session. makeMessage() defaults SessionID to
   // "sess-1", which never matches "edit-sess", so it must be pinned here.
   await sendMockWSMessage(page, {

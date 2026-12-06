@@ -13,7 +13,7 @@ import "fmt"
 // CROSS-LANGUAGE SYNC: a fifth copy of this literal lives in the
 // web UI, since TypeScript can't import this Go constant. See the
 // `part.Message === "Stream stalled"` check in
-// web/src/components/Message.tsx — it renders a stalled
+// web/src/ui/chat/Message/message/Part.tsx — it renders a stalled
 // turn-after-partial-work as a soft amber StreamPausedBlock
 // instead of a red failure block. If this literal ever changes,
 // update that TS check too. The two are intentionally not wired

@@ -2,16 +2,16 @@
  * Regression coverage for task #685 (F-1 of
  * docs/reviews/2026-08-24-twenty-eighth-review-3c6c56d4.md).
  *
- * useWS.ts's `messages_list` handler used to apply ANY incoming reply
+ * web/src/app/useWS.ts's `messages_list` handler used to apply ANY incoming reply
  * unconditionally by session-ID match, with no msgID/sequence check. For an
  * externally-owned session (OwnedExternal === true, i.e. another `rush run`
  * process holds the session), TWO independent timers each fire their own
  * un-coordinated `load_messages` request for the SAME session ID:
  *
  *   - the dedicated "follow" poll, every 1.5s (pollMessagesIfFollowed,
- *     useWS.ts's FOLLOW_MESSAGES_POLL_MS timer)
+ *     web/src/app/useWS.ts's FOLLOW_MESSAGES_POLL_MS timer)
  *   - a refresh piggy-backed on every sessions_list poll, every 5s
- *     (useWS.ts's OwnedExternal branch inside the "sessions_list" handler),
+ *     (web/src/app/useWS.ts's OwnedExternal branch inside the "sessions_list" handler),
  *     explicitly there so the client never sits longer than the sessions
  *     poll interval without a fresh history read, in case the 1.5s poll
  *     missed a window
@@ -22,7 +22,8 @@
  * load_messages requests for the same session can complete (and therefore
  * reply) in EITHER order, regardless of which was sent first.
  *
- * Fix (ws.ts's sendLoadMessages/isStaleMessagesReply): every load_messages
+ * Fix (sendLoadMessages in web/src/backend/ws/requests/ +
+ * isStaleMessagesReply in web/src/backend/ws/SessionRequestTracker.ts): every load_messages
  * send is now tagged with a client-generated msgID, tracked as the latest
  * outstanding request per session. The messages_list handler drops any
  * reply whose id doesn't match the latest tracked request for its session,
@@ -81,7 +82,7 @@ test("CONTROL: in-order load_messages replies render normally", async ({ page })
 
 test("an older load_messages reply arriving after a newer one does not regress the visible chat", async ({ page }) => {
   // Freeze the page's timers so the real 1.5s/5s polling intervals
-  // (useWS.ts's messagesInterval/listInterval, both wired via
+  // (web/src/app/useWS.ts's messagesInterval/listInterval, both wired via
   // window.setInterval) never fire during this test. Without this, they
   // keep running on real wall-clock time in the background and can slip
   // in a THIRD, uncontrolled load_messages send between the two captures
@@ -99,7 +100,7 @@ test("an older load_messages reply arriving after a newer one does not regress t
   });
   await expect(page.getByTestId("session-title-reorder-bug")).toBeVisible({ timeout: 3000 });
 
-  // Trigger two of useWS.ts's real, independent load_messages call sites
+  // Trigger two of web/src/app/useWS.ts's real, independent load_messages call sites
   // back-to-back, deterministically (not by waiting on the 1.5s/5s real
   // timers, which would keep firing concurrently and pollute the capture
   // with a THIRD, uncontrolled request racing in). Both sends below are
@@ -109,7 +110,7 @@ test("an older load_messages reply arriving after a newer one does not regress t
   //   - clicking the session row -> Sidebar.selectSession -> sendLoadMessages
   //     (mirrors the dedicated follow-poll's send) -- request "OLD"
   //   - a fresh sessions_list push for an OwnedExternal active session ->
-  //     the piggy-back branch inside useWS.ts's "sessions_list" handler ->
+  //     the piggy-back branch inside web/src/app/useWS.ts's "sessions_list" handler ->
   //     sendLoadMessages, fired synchronously in the same handler, no timer
   //     involved -- request "NEW"
   await clearWSSent(page);

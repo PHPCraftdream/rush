@@ -191,7 +191,7 @@ test("sidebar busy pulse disappears when agent done", async ({ page }) => {
 // StatusBar.tsx is only ever mounted from inside ChatToolbar.tsx (inline,
 // middle of the toolbar) or LiveWorkTabBar.tsx (task #1059, formerly
 // TodoList.tsx) — LiveWorkPanel requires an active session
-// ({activeSessionID && <LiveWorkPanel .../>} in Chat.tsx). These tests
+// ({activeSessionID && <LiveWorkPanel .../>} in web/src/ui/chat/Chat/Chat.tsx). These tests
 // select a session first to ensure the status bar is tested in an active
 // session context.
 

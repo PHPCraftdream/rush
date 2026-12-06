@@ -3,7 +3,7 @@ package wsapi
 // Web composer history pollution — the regression pin.
 //
 // The web composer's ArrowUp recall list is derived client-side from the
-// session's message rows ($myPrompts in web/src/store.ts), which are served
+// session's message rows ($myPrompts in web/src/state/runtime/myPrompts.ts), which are served
 // through wire.ToMessageWire (load_messages reply, message_created/message_updated
 // broadcasts). Before this fix the derivation only excluded hidden/summary/
 // non-user rows, so EVERY user-role row surfaced in recall — including:
@@ -23,8 +23,8 @@ package wsapi
 // serving surface carries it so the client filter can do its job.
 //
 // webComposerHistoryWire below is a deliberate MIRROR of the TypeScript
-// derivation (web/src/store.ts $myPrompts + isAsyncCompletionNotice from
-// web/src/asyncJobCompletion.ts). The frontend has no runnable unit-test
+// derivation (web/src/state/runtime/myPrompts.ts + isAsyncCompletionNotice from
+// web/src/domain/asyncJob/isAsyncCompletionNotice.ts). The frontend has no runnable unit-test
 // harness in this checkout (web/node_modules is absent), so the behavior
 // contract is pinned here at the serving boundary; any change must update
 // both sides.
@@ -38,7 +38,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// asyncNoticePattern mirrors asyncJobCompletion.ts's asyncNoticePattern —
+// asyncNoticePattern mirrors web/src/domain/asyncJob/ASYNC_NOTICE_PATTERNS.ts's
+// finished pattern —
 // legacy notice rows that predate the BackgroundJobNotice flag.
 var asyncNoticePattern = regexp.MustCompile(`^Async job (\S+) \([^)]*\) (finished|failed)\.\n\n([\s\S]*)$`)
 
@@ -48,8 +49,9 @@ var asyncNoticePattern = regexp.MustCompile(`^Async job (\S+) \([^)]*\) (finishe
 // (HumanTyped=false, or legacy-pattern for pre-flag rows) and autonomous
 // idle-resume turns. HumanTyped is served on the wire (wire.ToMessageWire /
 // isHumanTyped in wire.go) -- this function mirrors $myPrompts in
-// web/src/store.ts, which filters on that SAME field plus the SAME legacy
-// fallback (asyncJobCompletion.ts's isAsyncCompletionNotice).
+// web/src/state/runtime/myPrompts.ts, which filters on that SAME field plus the SAME legacy
+// fallback (isAsyncCompletionNotice in
+// web/src/domain/asyncJob/isAsyncCompletionNotice.ts).
 func webComposerHistoryWire(msgs []message.Message) []string {
 	var out []string
 	for i := len(msgs) - 1; i >= 0; i-- {

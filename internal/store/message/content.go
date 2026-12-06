@@ -228,7 +228,7 @@ type Message struct {
 	// must happen before the List query, not after). The web client
 	// compares the two to tell a snapshot that is PROVABLY older than a
 	// delete it has already applied from one that merely looks that way
-	// because of a reordered push -- see web/src/ws.ts's per-session delete
+	// because of a reordered push -- see web/src/backend/ws/SessionRequestTracker.ts's per-session delete
 	// high-water mark and CLAUDE.md/docs for the resurrection risk this
 	// closes.
 	//
