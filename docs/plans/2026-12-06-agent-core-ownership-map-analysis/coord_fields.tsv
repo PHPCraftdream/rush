@@ -1,0 +1,65 @@
+FIELD	cfg	*config.ConfigStore
+FIELD	sessions	coresession.Service
+FIELD	messages	message.Service
+FIELD	permissions	permission.Service
+FIELD	history	history.Service
+FIELD	filetracker	filetracker.Service
+FIELD	prompt	*prompt.Prompt
+FIELD	notify	pubsub.Publisher[notify.Notification]
+FIELD	background	*shellbg.BackgroundShellManager
+FIELD	responsesWS	*nettransport.ResponsesWSManager
+FIELD	inlineWindowDisabled	atomic.Bool
+FIELD	notifyWG	sync.WaitGroup
+FIELD	callbackMu	sync.Mutex
+FIELD	callbackClosing	bool
+FIELD	callbackCtx	context.Context
+FIELD	callbackCancel	context.CancelFunc
+FIELD	releaseWG	sync.WaitGroup
+FIELD	releaseCallbackHook	func(context.Context)
+FIELD	notifyCallbackHook	func(context.Context)
+FIELD	callbackAfterWaitHook	func()
+FIELD	callbackJoinTimeout	func() <-chan time.Time
+FIELD	driverHints	*batchDriverHints
+FIELD	supervision	*supervision.Registry
+FIELD	timeouts	*watchdog.TimeoutService
+FIELD	noticeStore	*session.SessionNoticeStore
+FIELD	subAgentDrivers	*toolwrap.Registry
+FIELD	batchDriverClaimer	batchflow.BatchDriverClaimer
+FIELD	diskCaps	*DiskProviderRegistry
+FIELD	execReqs	coresession.SessionExecutionRequirementStore
+FIELD	credentialReqs	coresession.SessionCredentialRequirementStore
+FIELD	wakeScheduler	*wakeScheduleWorker
+FIELD	sharedBuildScopeMu	sync.Mutex
+FIELD	sharedBuildScope	*buildResourceScope
+FIELD	mcpOwner	*mcp.Owner
+FIELD	credentialedRootsMu	sync.Mutex
+FIELD	credentialedRoots	map[string]struct{}
+FIELD	finalization	*finalizationWiring
+FIELD	currentAgent	SessionAgent
+FIELD	agents	map[string]SessionAgent
+FIELD	allSkills	[]*skills.Skill // Pre-filter: all discovered after dedup.
+FIELD	activeSkills	[]*skills.Skill // Post-filter: active skills only.
+FIELD	skillTracker	*skills.Tracker
+FIELD	readyWg	readyGate
+FIELD	runLimitsMu	sync.Mutex
+FIELD	maxCost	float64
+FIELD	maxTokens	int64
+FIELD	allowPeakHours	bool
+FIELD	activeModelRoleMu	sync.Mutex
+FIELD	activeModelRole	config.SelectedModelType
+FIELD	rateLimitNotify	atomic.Pointer[func(sessionID string, until time.Time, attempt int)]
+FIELD	persistentMode	atomic.Bool
+FIELD	arb	arbiter
+FIELD	bgArrival	ctxMutex
+FIELD	recheckMu	sync.Mutex
+FIELD	recheckSet	map[string]struct{}
+FIELD	recheckOnce	sync.Once
+FIELD	recheckStop	context.CancelFunc
+FIELD	recheckDone	chan struct{}
+FIELD	recheckWakeInFlight	map[string]struct{}
+FIELD	recheckWakes	sync.WaitGroup
+FIELD	modelCache	modelkit.ModelPairCache
+FIELD	modelCacheMu	sync.Mutex
+FIELD	modelCacheEpoch	uint64
+FIELD	modelPairBuilder	func(context.Context, *config.Config, config.SelectedModel, config.SelectedModel) (Model, Model, error)
+FIELD	refreshOAuth2TokenFn	func(context.Context, config.ProviderConfig) error
