@@ -2,7 +2,7 @@
 description: Handle peak-hours refusals and hard quota limits with harness-specific fallback behavior
 ---
 
-`/rush-fallback <agent>` arms local `Agent` type `<agent>` (e.g. `sh`, `oh`, `fm`) for later; it does **not** switch now. Keep using `/rush` (`rush run`) until exactly one trigger:
+`/rush-fallback <agent>` arms a configured local `Agent` type `<agent>` for later; it does **not** switch now. Keep using `/rush` (`rush run`) until exactly one trigger:
 1. **Peak hours:** `rush run` refused inside the provider's configured peak-hours window.
 2. **Hard limit:** weekly/monthly quota exhausted, account suspended, or the provider explicitly reports account quota exhaustion with no retry-after within this session.
 
@@ -22,8 +22,8 @@ rush-fallback state (persistent — do not complete)
 ```
 Use `TaskCreate` (`status: pending`) on first invocation; thereafter `TaskUpdate` subject and description in place. Never duplicate, complete, or delete the sentinel task. Subject is one line: exact prefix + `: ` + readable summary, e.g.:
 ```
-rush-fallback state (persistent — do not complete): sh — armed, switches on peak-hours or hard-limit
-rush-fallback state (persistent — do not complete): sh — ACTIVE (hard-limit), switch back with /rush-fallback clear
+rush-fallback state (persistent — do not complete): <agent> — armed, switches on peak-hours or hard-limit
+rush-fallback state (persistent — do not complete): <agent> — ACTIVE (hard-limit), switch back with /rush-fallback clear
 rush-fallback state (persistent — do not complete): dormant
 ```
 It survives `/checkpoint`, `/resume`, and compaction so a fresh session can recover state via `TaskList`.
@@ -53,7 +53,7 @@ On invocation, upsert `STATUS: armed` + `<agent>` and report: `fallback armed: <
 Match the literal `is in peak hours (` in failed-run stderr or `--json` `.error`; `exit_reason` alone is insufficient (`canceled`, `timeout`, and `error` can also describe non-peak-hours outcomes).
 
 Handle both observed shapes:
-- **Full guidance:** includes `RESUME AT:` (local date-time + RFC3339) and `peak-hours window`; emitted by `internal/agent/peak_hours_stop.go`'s `PeakHoursGuidance` for top-level refusal.
+- **Full guidance:** includes `RESUME AT:` (local date-time + RFC3339) and `peak-hours window`; emitted by Rush's peak-hours guidance (`PeakHoursGuidance`) for top-level refusal.
 - **Short form:** `is in peak hours (HH:MM–HH:MM), refusing until HH:MM`, no `RESUME AT:` or `peak-hours window`; sub-agent stream startup path (`failed to start agent processing stream: …`). It may occur after 800+ seconds of work.
 Requiring all three markers misses short form and keeps hammering the refused provider.
 
