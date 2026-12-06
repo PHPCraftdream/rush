@@ -737,6 +737,38 @@ func continuationPrompt(prompt string, partial message.Message) string {
 	return retrycls.ContinuationPrompt(prompt, partial)
 }
 
+// stampContinuationFollowup arms a retry-loop call as a continuation
+// follow-up: it sets the fresh prompt (retrycls.ContinuationPrompt) and
+// stamps the durable origin the persisted row will carry
+// (CreateUserMessage): the structural marker
+// retrycls.IsContinuationPrompt keys on (task #219). Prompt
+// wording is forgeable by user content; this field is not.
+// The stamp is a TRANSIENT SessionAgentCall-only marker: a
+// "continuation:<channel>" variant (message.ContinuationOriginFrom) derived
+// from the call's entry-channel origin, so the marker never erases
+// provenance in flight. sessionprompt.PromptComponent converts it at
+// creation time into the durable TextContent.ContinuationPrompt part
+// (what retrycls.IsContinuationPrompt keys on) and persists
+// message.OriginContinuationBase(call.Origin) — the original
+// web/cli/sdk origin, byte-identical — so Drain's web model preference and
+// the web composer's human-typed filter are unchanged. No external ingress
+// can set the marker (sdk/client.go and internal/app/app_run_setup.go
+// normalize any "continuation..." origin away; request types carry
+// strings/origin, never ContentPart).
+// Helper lives here (moved verbatim from coordinator_run.go's continuation
+// branch for the file-ratchet) next to the continuationPrompt adapter it
+// wraps; unexported, only coordinator_run.go calls it.
+func stampContinuationFollowup(call *SessionAgentCall, prompt string, partial message.Message) {
+	call.Prompt = continuationPrompt(prompt, partial)
+	// Stamp the durable origin the persisted row carries
+	// (CreateUserMessage): the structural marker
+	// retrycls.IsContinuationPrompt keys on (task #219). Prompt
+	// wording is forgeable by user content; this field is not.
+	// Derived from the call's entry-channel origin so provenance
+	// survives (see the helper's doc).
+	call.Origin = message.ContinuationOriginFrom(call.Origin)
+}
+
 // isRateLimitError is a dispatch adapter: implementation lives in
 // runtime/policy/retrycls (lane agentretry).
 func isRateLimitError(err error) bool { return retrycls.IsRateLimitError(err) }
@@ -749,8 +781,10 @@ func rateLimitWaitFor(err error, prior int) time.Duration {
 
 // IsContinuationPrompt is the exported continuation-prompt recognizer
 // (implementation: runtime/policy/retrycls.IsContinuationPrompt, lane
-// agentretry); kept as the package's public API for internal/app.
-func IsContinuationPrompt(text string) bool { return retrycls.IsContinuationPrompt(text) }
+// agentretry); kept as the package's public API for internal/app. Takes the
+// whole message: recognition keys on the durable Origin stamp
+// (message.OriginContinuation), not the prompt wording (task #219).
+func IsContinuationPrompt(msg message.Message) bool { return retrycls.IsContinuationPrompt(msg) }
 
 // externalMCPProxy implements cliprovider.ExternalMCPProxy by delegating to
 // the internal mcp package for tool listing and execution.

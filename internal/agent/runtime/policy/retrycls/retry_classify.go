@@ -195,26 +195,45 @@ func ContinuationPrompt(originalPrompt string, partial message.Message) string {
 	)
 }
 
-// Continuation prompt openings, shared between ContinuationPrompt (the
-// producer) and IsContinuationPrompt (the recognizer the run loop's
-// terminal reconciliation uses to find continuation chain boundaries in
-// the committed history).
+// ContinuationPromptPrefixPartialText/NoText are the English openings the
+// producer has always used. They are NOT a recognition signal (#219): any
+// ordinary user message could start with the same English words, so a
+// prefix match cannot distinguish harness output from user content.
 const (
 	ContinuationPromptPrefixPartialText = "Your previous response to the request `"
 	ContinuationPromptPrefixNoText      = "Your previous response was interrupted"
 )
 
-// IsContinuationPrompt reports whether text is a coordinator-generated
+// IsContinuationPrompt reports whether msg is a coordinator-generated
 // continuation prompt (see ContinuationPrompt) — the fresh user message
 // the transient-retry loop sends after an attempt was interrupted
 // mid-stream. The run loop's terminal reconciliation walks the committed
 // rows backward across these boundaries to reassemble a continuation
-// chain's full text; a genuine user turn must end that walk, so the
-// recognizer has to match the producer exactly. It lives next to
-// ContinuationPrompt so any wording change updates both in one commit.
-func IsContinuationPrompt(text string) bool {
-	return strings.HasPrefix(text, ContinuationPromptPrefixPartialText) ||
-		strings.HasPrefix(text, ContinuationPromptPrefixNoText)
+// chain's full text; a genuine user turn must end that walk.
+//
+// Recognition keys on the durable TextContent.ContinuationPrompt part
+// marker in msg.Parts — stamped by sessionprompt.PromptComponent when the
+// follow-up call's transient origin carries the reserved continuation
+// marker (message.OriginIsContinuation) — not on the prompt wording and NOT
+// on the row's Origin (#219): the row keeps its true entry-channel origin
+// (PromptComponent stores message.OriginContinuationBase of the transient
+// marker), so Drain's web model preference and the web composer's
+// human-typed filter are unchanged. Only the retry harness can produce the
+// marker: external ingress cannot inject ContentParts.
+//
+// No prefix fallback: a row produced before the marker existed carries no
+// ContinuationPrompt part, indistinguishable by text from user content
+// with the same opening words; honoring it would reintroduce the
+// false-positive this fix removes. Such a legacy row is treated as a turn
+// boundary — the chain walk stops there (a conservative miss: no text is
+// combined across it), never a false continuation.
+func IsContinuationPrompt(msg message.Message) bool {
+	for _, part := range msg.Parts {
+		if tc, ok := part.(message.TextContent); ok && tc.ContinuationPrompt {
+			return true
+		}
+	}
+	return false
 }
 
 // TurnMadeProgress reports whether the assistant message carries any real

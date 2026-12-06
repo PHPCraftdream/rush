@@ -175,6 +175,10 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	// reads it to persist the origin on a freshly created session, and
 	// buildCall stamps it onto the call so createUserMessage persists it
 	// on the user message. Empty/unspecified leaves both untouched.
+	// The reserved harness continuation marker is normalized away first
+	// (normalizeAppRunOrigin): only the coordinator's retry loop may
+	// persist it (task #219).
+	req.Origin = normalizeAppRunOrigin(req.Origin)
 	ctx = sessionprompt.WithCallOrigin(ctx, req.Origin)
 
 	// CLI-origin runs with their own stderr get the rate-limit wait
@@ -812,4 +816,17 @@ func turnStallCallTimeout(opts *config.Options) time.Duration {
 // behavior moved verbatim to appbatch.ApplyTurnStallCallTimeout.
 func applyTurnStallCallTimeout(call *agent.CallOptions, opts *config.Options) {
 	appbatch.ApplyTurnStallCallTimeout(call, opts)
+}
+
+// normalizeAppRunOrigin rejects the reserved harness continuation marker
+// ("continuation" or any "continuation:<channel>" variant,
+// message.OriginIsContinuation) by mapping it to OriginUnspecified: the
+// marker is stamped solely by the coordinator's transient-retry loop, never
+// by an external run request (task #219). Every other origin passes through
+// unchanged.
+func normalizeAppRunOrigin(o message.Origin) message.Origin {
+	if message.OriginIsContinuation(o) {
+		return message.OriginUnspecified
+	}
+	return o
 }

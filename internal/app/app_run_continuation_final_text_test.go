@@ -381,9 +381,15 @@ func TestContinuationChainTextAcrossToolStepsAndUserTurns(t *testing.T) {
 	}
 	okFinish := message.Finish{Reason: message.FinishReasonEndTurn}
 	toolFinish := message.Finish{Reason: message.FinishReasonToolUse}
+	// #219: these fixtures stand in for rows the retry harness persisted, so
+	// their prompt part carries the durable TextContent.ContinuationPrompt
+	// marker exactly as sessionprompt.PromptComponent stamps it. Marking
+	// them is what lets the walk recognize them under the marker-keyed
+	// recognizer; the prompt text, origins and every expected value below
+	// are unchanged.
 	contPrompt := func(id string) message.Message {
 		return message.Message{ID: id, Role: message.User, Parts: []message.ContentPart{
-			message.TextContent{Text: "Your previous response to the request `write a long report` was interrupted by a transient provider error (e.g. a stream stall or rate limit) partway through. Here is what you had written so far:\n\npartial\n\nContinue exactly where you left off. Do not repeat the text above and do not restart the task from scratch."},
+			message.TextContent{Text: "Your previous response to the request `write a long report` was interrupted by a transient provider error (e.g. a stream stall or rate limit) partway through. Here is what you had written so far:\n\npartial\n\nContinue exactly where you left off. Do not repeat the text above and do not restart the task from scratch.", ContinuationPrompt: true},
 		}}
 	}
 	realPrompt := func(id, text string) message.Message {
@@ -494,9 +500,10 @@ func TestContinuationChainTextKeepsWhitespaceOnlyFailedAttempt(t *testing.T) {
 		return message.Finish{Reason: message.FinishReasonError, Message: "Stream stalled"}
 	}
 	okFinish := message.Finish{Reason: message.FinishReasonEndTurn}
+	// #219: harness row — same TextContent marker the producer persists.
 	contPrompt := func(id string) message.Message {
 		return message.Message{ID: id, Role: message.User, Parts: []message.ContentPart{
-			message.TextContent{Text: "Your previous response to the request `emit json` was interrupted by a transient provider error (e.g. a stream stall or rate limit) partway through. Here is what you had written so far:\n\npartial\n\nContinue exactly where you left off. Do not repeat the text above and do not restart the task from scratch."},
+			message.TextContent{Text: "Your previous response to the request `emit json` was interrupted by a transient provider error (e.g. a stream stall or rate limit) partway through. Here is what you had written so far:\n\npartial\n\nContinue exactly where you left off. Do not repeat the text above and do not restart the task from scratch.", ContinuationPrompt: true},
 		}}
 	}
 	newMsg := func(id string, role message.MessageRole, parts ...message.ContentPart) message.Message {
@@ -785,4 +792,31 @@ func TestExecuteRunContinuationMidNumberJoinsExactly(t *testing.T) {
 		"a mid-number cut must reassemble the JSON document exactly")
 	assert.True(t, json.Valid([]byte(result.FinalText)),
 		"combined output must remain valid JSON")
+}
+
+// TestNormalizeAppRunOriginRejectsContinuationMarker pins the app-request
+// ingress guard (internal/app/app_run_setup.go, task #219): the reserved
+// harness continuation marker — the bare "continuation" or any
+// "continuation:<channel>" variant — is normalized to OriginUnspecified
+// before WithCallOrigin tags the run context, so only the coordinator's
+// retry loop can persist it. Ordinary origins pass through unchanged.
+func TestNormalizeAppRunOriginRejectsContinuationMarker(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in   message.Origin
+		want message.Origin
+	}{
+		{in: message.OriginContinuation, want: message.OriginUnspecified},
+		{in: message.ContinuationOriginFrom(message.OriginWeb), want: message.OriginUnspecified},
+		{in: message.ContinuationOriginFrom(message.OriginCLI), want: message.OriginUnspecified},
+		{in: message.OriginUnspecified, want: message.OriginUnspecified},
+		{in: message.OriginCLI, want: message.OriginCLI},
+		{in: message.OriginWeb, want: message.OriginWeb},
+		{in: message.OriginSDK, want: message.OriginSDK},
+		{in: message.OriginAPI, want: message.OriginAPI},
+	} {
+		if got := normalizeAppRunOrigin(tc.in); got != tc.want {
+			t.Errorf("normalizeAppRunOrigin(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }

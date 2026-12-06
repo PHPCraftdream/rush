@@ -473,6 +473,15 @@ are independent: a session opened through the SDK can still receive a
 message injected later through `rush sessions inject` (CLI), and each
 message keeps the origin of whatever actually created it.
 
+One origin value is RESERVED: any `continuation...` origin (the bare
+marker or a `continuation:<channel>` variant) is the coordinator retry
+harness's internal TRANSIENT call signal. An SDK caller who sets it on
+`RunRequest.Origin` is normalized to `OriginSDK` at the ingress
+(`normalizeRunOrigin`); it is never persisted as an origin. The DURABLE
+continuation signal on a committed row is the message's
+`TextContent.ContinuationPrompt` part marker, which external requests
+(strings/origin only, no content parts) cannot set.
+
 ## Shutting down
 
 ```go
