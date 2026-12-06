@@ -720,3 +720,10 @@ func (h *loopHost) BatchCutoverReader(writer *sql.DB) *sql.DB {
 func (h *loopHost) BatchFinishedWork(ctx context.Context, sessionID string) ([]appbatch.QuotaWorkRow, bool, error) {
 	return h.env.BatchFinishedWork(ctx, sessionID)
 }
+
+// finalizationAuthorityRegistry delegates to the appbatch port; the behavior
+// moved verbatim to appbatch.FinalizationAuthorityRegistry over
+// FinalizationHost.
+func (app *App) finalizationAuthorityRegistry() *agent.FinalizationAuthorityRegistry {
+	return appbatch.FinalizationAuthorityRegistry(app.finalizationHost())
+}
