@@ -608,8 +608,8 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 			// createdUserMessageID is intentionally NOT reused here — the
 			// continuation is a new logical turn, not an edit of the
 			// original request.
-			trackCall.Prompt = continuationPrompt(prompt, partial)
 			trackCall.ExistingMessageID = ""
+			stampContinuationFollowup(trackCall, prompt, partial)
 		} else {
 			if !c.shouldRetryTurn(ctx, sessionID, originalErr, attemptAssistantMsgID) {
 				break

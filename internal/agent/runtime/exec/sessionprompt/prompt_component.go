@@ -42,19 +42,31 @@ func (PromptComponent) GetCacheControlOptions() fantasy.ProviderOptions {
 }
 
 func (p PromptComponent) CreateUserMessage(ctx context.Context, call agentcall.SessionAgentCall) (message.Message, error) {
-	parts := []message.ContentPart{message.TextContent{Text: call.Prompt}}
+	// #219: the coordinator's retry loop signals a continuation follow-up
+	// with the TRANSIENT reserved origin marker on the call (never
+	// persisted). Convert it here: the row's TextContent part carries the
+	// durable ContinuationPrompt marker retrycls.IsContinuationPrompt keys
+	// on, and the row's Origin is restored to the true entry channel
+	// (OriginContinuationBase strips the marker), so entry-channel
+	// provenance (web/cli/sdk) is byte-identical to a non-retry turn.
+	isContinuation := message.OriginIsContinuation(call.Origin)
+	parts := []message.ContentPart{message.TextContent{Text: call.Prompt, ContinuationPrompt: isContinuation}}
 	var attachmentParts []message.ContentPart
 	for _, attachment := range call.Attachments {
 		attachmentParts = append(attachmentParts, message.BinaryContent{Path: attachment.FilePath, MIMEType: attachment.MimeType, Data: attachment.Content})
 	}
 	parts = append(parts, attachmentParts...)
+	rowOrigin := call.Origin
+	if isContinuation {
+		rowOrigin = message.OriginContinuationBase(call.Origin)
+	}
 	msg, err := p.Messages.Create(ctx, call.SessionID, message.CreateMessageParams{
 		Role:                message.User,
 		Parts:               parts,
 		AutoResumed:         call.AutoResumed,
 		BackgroundJobNotice: call.BackgroundJobNotice,
 		NoticeKind:          call.NoticeKind,
-		Origin:              call.Origin,
+		Origin:              rowOrigin,
 	})
 	if err != nil {
 		return message.Message{}, fmt.Errorf("failed to create user message: %w", err)

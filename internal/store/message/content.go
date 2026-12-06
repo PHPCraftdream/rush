@@ -41,7 +41,63 @@ const (
 	// OriginAPIService marks the service session that owns a token's batch
 	// roots; it never runs a conversational turn and is never woken.
 	OriginAPIService Origin = "api_service"
+	// OriginContinuation is the TRANSIENT origin marker the coordinator's
+	// retry loop stamps on the follow-up SessionAgentCall (task #219): the
+	// retry harness sets the derived variant "continuation:<channel>"
+	// (ContinuationOriginFrom) so the interrupted attempt's entry channel is
+	// not lost in flight. It is NEVER persisted: PromptComponent detects it
+	// (OriginIsContinuation), stamps TextContent.ContinuationPrompt instead,
+	// and stores OriginContinuationBase(call.Origin) — the original web/cli/
+	// sdk origin, byte-identical — on the row. Human entry channels can
+	// never produce the marker: sdk/client.go and app_run_setup.go
+	// normalize any "continuation..." origin away.
+	OriginContinuation Origin = "continuation"
 )
+
+// OriginContinuationPrefix is the reserved origin-string prefix no external
+// ingress may set: sdk/client.go and internal/app/app_run_setup.go
+// normalize any "continuation..." origin away, so only the coordinator's
+// retry harness can use it as the transient creation signal (task #219).
+const OriginContinuationPrefix = "continuation"
+
+// OriginIsContinuation reports whether o is the transient continuation
+// creation marker: the bare marker or any "continuation:<channel>" variant.
+func OriginIsContinuation(o Origin) bool {
+	return o == OriginContinuation ||
+		strings.HasPrefix(string(o), OriginContinuationPrefix+":")
+}
+
+// ContinuationOriginFrom derives the transient marker a continuation
+// follow-up call carries: the entry channel is preserved as a
+// "continuation:<channel>" variant so PromptComponent can restore it.
+// Unknown or service bases degrade to the bare marker; an
+// already-continuation base passes through UNCHANGED (bare stays bare,
+// "continuation:web" stays "continuation:web"), so a second interrupted
+// retry — stamping an already-stamped call — cannot lose the channel and
+// degrade the next persisted row to OriginUnspecified.
+func ContinuationOriginFrom(base Origin) Origin {
+	if base == OriginUnspecified || base == OriginAPIService {
+		return OriginContinuation
+	}
+	if OriginIsContinuation(base) {
+		return base
+	}
+	return Origin(OriginContinuationPrefix + ":" + string(base))
+}
+
+// OriginContinuationBase maps the transient continuation marker back to the
+// entry channel it was derived from ("continuation:web" -> "web") — the
+// value the persisted row stores. Non-continuation origins pass through
+// unchanged; the bare marker (unknown base) maps to OriginUnspecified.
+func OriginContinuationBase(o Origin) Origin {
+	if !OriginIsContinuation(o) {
+		return o
+	}
+	if rest, ok := strings.CutPrefix(string(o), OriginContinuationPrefix+":"); ok && rest != "" {
+		return Origin(rest)
+	}
+	return OriginUnspecified
+}
 
 // mediaLoadFailedPlaceholder is the text substituted for image data that
 // cannot be decoded during session replay.
@@ -82,6 +138,20 @@ func (ReasoningContent) isPart() {}
 
 type TextContent struct {
 	Text string `json:"text"`
+	// ContinuationPrompt marks this part as the coordinator's own
+	// continuation prompt (task #219): the durable structural signal
+	// retrycls.IsContinuationPrompt keys on. Only the retry harness sets it
+	// — PromptComponent stamps it when the transient SessionAgentCall origin
+	// carries the reserved continuation marker (OriginIsContinuation), and
+	// no external ingress (sdk/client.go, app_run_setup.go; request types
+	// carry strings/origin, never ContentPart) can persist the marker.
+	// It rides the existing generic parts codec (no migration), is ignored
+	// by ToAIMessageFor (user conversion reads Content().Text) and by the
+	// UI's FullText/toPartWire, and the row's Origin keeps its true
+	// entry-channel value (OriginContinuationBase strips the transient
+	// marker back to web/cli/sdk/...), so Drain's web model preference and
+	// the web composer's human-typed filter are unchanged.
+	ContinuationPrompt bool `json:"continuation_prompt,omitempty"`
 }
 
 func (tc TextContent) String() string {

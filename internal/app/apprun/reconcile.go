@@ -108,7 +108,7 @@ func ReconcileTerminalMessage(
 					}
 				}
 			case message.User:
-				if agent.IsContinuationPrompt(msg.FullText()) {
+				if agent.IsContinuationPrompt(msg) {
 					runMessages = append(runMessages, msg)
 				}
 			}
@@ -174,11 +174,18 @@ func ReconcileTerminalMessage(
 //     FinishReasonToolUse) — any other clean row is a completed turn and
 //     stops the walk;
 //   - a user row is a turn boundary. Only the coordinator's own
-//     continuation prompt (agent.IsContinuationPrompt, matched against
-//     the producer agent's continuationPrompt verbatim) keeps the chain
+//     continuation prompt (agent.IsContinuationPrompt, keyed on the
+//     durable TextContent.ContinuationPrompt part marker the retry harness
+//     persists (sessionprompt.PromptComponent), not the wording or the
+//     row's entry-channel Origin) keeps the chain
 //     alive across it; a genuine user turn — including this run's own
 //     original prompt — stops the walk, so text is never combined across
-//     unrelated messages. A failed attempt's text joins the chain; a
+//     unrelated messages. An UNMARKED user row passed directly to
+//     ContinuationChainText likewise stops the walk (the predicate is
+//     false); in the ReconcileTerminalMessage path such a row is dropped
+//     earlier, at the runMessages collection filter, and simply never
+//     reaches the walk (P3, task #219). A failed attempt's text joins the
+//     chain; a
 //     tool step's narration does not. An attempt whose text is empty
 //     or whitespace-only joins the chain too (R2-2, 2026-09-22
 //     audit): the join is byte-exact, so a lone space cut between two
@@ -208,7 +215,7 @@ collect:
 		case message.Tool:
 			// A tool result of the attempt being walked.
 		case message.User:
-			if !agent.IsContinuationPrompt(msg.FullText()) {
+			if !agent.IsContinuationPrompt(msg) {
 				break collect
 			}
 		case message.Assistant:
