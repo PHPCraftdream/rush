@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import pathlib
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ci_plan import golist, policy as pol, selector  # noqa: E402
+from ci_plan import golist, goreader, policy as pol, selector  # noqa: E402
 
 MODULE = "github.com/PHPCraftdream/rush"
 
@@ -181,29 +183,24 @@ class PolicyTests(unittest.TestCase):
             pol.map_non_go(".githooks/check_file_size.sh", self.pol.non_go_mappings), []
         )
 
-    # Revert-check: moving always_run below the first [[non_go_mappings]]
-    # header in .github/ci-policy.toml. TOML then binds the keys to the last
-    # mapping table entry, load_policy's raw.get("always_run", []) returns [],
-    # and guard changes stop forcing full mode. The exact set equality below
-    # also fails on any drift of the entry list itself — including a
-    # regression back to the blanket ".githooks/" prefix, which neither the
-    # endswith(".txt") nor the "allowlist" substring check can catch.
+    # Revert-check: the EXACT-FULL always_run set in .github/ci-policy.toml
+    # (top-level, loaded via policy.py load_policy
+    # `always_run=list(raw.get("always_run", []))`). Full mode may be forced
+    # by CI machinery ONLY: ci.yml, .github/scripts/, and the policy file.
+    # Exact set equality fails on any drift — including a regression that
+    # re-adds the old .githooks guard-script entries (guard scripts run in
+    # the tier1 checks job and must never force full) or drops one of the
+    # three exact CI-machinery causes.
     def test_real_policy_top_level_always_run_and_native_suffixes(self):
-        # Exact set equality: a blanket ".githooks/" prefix entry is neither a
-        # .txt file nor contains "allowlist", so the data-file check below
-        # cannot catch it — only this equality can.
         self.assertEqual(
             set(self.pol.always_run),
             {
-                ".githooks/check_*.sh",
-                ".githooks/*selftest*",
-                ".githooks/pre-push",
-                ".github/scripts/",
                 ".github/workflows/ci.yml",
+                ".github/scripts/",
                 ".github/ci-policy.toml",
             },
         )
-        self.assertEqual(len(self.pol.always_run), 6)
+        self.assertEqual(len(self.pol.always_run), 3)
         # Exact native_suffixes set from the TOML, non-empty.
         self.assertEqual(
             set(self.pol.native_suffixes),
@@ -222,8 +219,9 @@ class PolicyTests(unittest.TestCase):
     # ".githooks/" prefix is caught instead by the exact-set always_run test
     # and the real-selector allowlist behavior test; deleting the guard
     # entries (script edits slipping through as tier1) is caught by the
-    # exact-set always_run policy test and test_githooks_guard_script_change_forces_full,
-    # not by this method.
+    # exact-set always_run policy test and
+    # test_githooks_guard_script_change_is_tier1_no_packages, not by this
+    # method.
     def test_real_policy_allowlist_data_files_not_enumerated_in_always_run(self):
         for entry in self.pol.always_run:
             self.assertFalse(entry.endswith(".txt"), entry)
@@ -285,6 +283,8 @@ class SelectionTests(unittest.TestCase):
             race_roots=["internal/agent"],
             fanout_max_packages=25,
             fanout_max_ratio=0.40,
+            native_suffixes=["_windows", "_darwin", "_linux", "_unix", "_posix",
+                             "_amd64", "_arm64", "_386", "_mips64"],
         )
         # Real production policy, loaded from the repo's ci-policy.toml (path
         # derived from this file — no machine paths). Selection acceptance
@@ -349,9 +349,15 @@ class SelectionTests(unittest.TestCase):
         p = selector.plan(".", R(), self.graphs, self.pol)
         names = [e.package for e in p.selected["linux"]]
         self.assertIn(MODULE + "/internal/ui", names)
-        # core prefix production change -> full fallback
-        self.assertEqual(p.mode, "full")
-        self.assertTrue(any("core prefixes" in f for f in p.fallbacks))
+        # Revert-check (exact-full contract): selector.py plan() no longer
+        # has a core-prefix full fallback (the removed block sat between the
+        # always_run guard loop and the reverse closure at selector.py:331-338
+        # in the cipolicy2 edit). A production change under a core prefix
+        # (internal/store/db/ in self.pol.core_prefixes) keeps owner +
+        # reverse-deps and stays tier1; re-adding the fallback (mode full,
+        # "core prefixes" fallback string) fails here.
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
         # native decision independent
         self.assertFalse(p.native_required["required"])
 
@@ -368,7 +374,13 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(p.native_required["required"])
         self.assertEqual(p.mode, "tier1")
 
-    def test_unknown_ownership_falls_back(self):
+    # Revert-check (exact-full contract): selector.py _owner_changes' static
+    # Go reader branch (goreader.reader_owners call) and plan()'s unowned
+    # not_run block. A non-Go change with no embed/testdata/mapping evidence,
+    # no matched Go literal, and not inert selects NO Go package and stays
+    # tier1; the removed "unknown ownership" full fallback (selector.py,
+    # cipolicy2 edit) would return mode full here and fail.
+    def test_unowned_change_selects_nothing_and_stays_tier1(self):
         class R:
             base = "b"
             head = "h"
@@ -377,9 +389,14 @@ class SelectionTests(unittest.TestCase):
             changes = [
                 type("C", (), {"status": "M", "path": "docs/mystery.bin", "old_path": None})()
             ]
-        p = selector.plan(".", R(), self.graphs, self.pol)
-        self.assertEqual(p.mode, "full")
-        self.assertTrue(any("unknown ownership" in f for f in p.fallbacks))
+        p = selector.plan(".", R(), self.graphs, self.pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(p.selected["linux"], [])
+        self.assertTrue(any(
+            e["package_or_suite"] == "docs/mystery.bin" and "no Go owner" in e["reason"]
+            for e in p.not_run
+        ))
 
     def test_sql_mapping_selects_db(self):
         self.pol.non_go_mappings = [
@@ -393,10 +410,15 @@ class SelectionTests(unittest.TestCase):
             changes = [
                 type("C", (), {"status": "M", "path": "internal/store/db/sql/stats.sql", "old_path": None})()
             ]
-        p = selector.plan(".", R(), self.graphs, self.pol)
+        p = selector.plan(".", R(), self.graphs, self.pol, reader_index={})
         names = [e.package for e in p.selected["linux"]]
         self.assertIn(MODULE + "/internal/ui", names)  # reverse dep of db
-        self.assertTrue(any("core prefixes" in f for f in p.fallbacks))
+        # Revert-check: same core-prefix removal as
+        # test_production_change_pulls_reverse_deps — selector.py plan(), the
+        # removed core-prefix fallback between the guard loop and the reverse
+        # closure; a mapped production change under a core prefix stays tier1.
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
 
     def test_deleted_package_consumers(self):
         class R:
@@ -455,7 +477,20 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(MODULE + "/internal/app", darwin)
         self.assertIn(MODULE + "/internal/app", windows)
 
-    def test_windows_file_patterns_promote_to_full(self):
+    # Revert-check (exact-full contract, as amended by the P1 native-Windows
+    # promotion fix): selector.py plan() removed the generic
+    # selector_full_patterns fallback (mode full / "selector full patterns"
+    # fallback string). A selector_full_patterns hit no longer promotes
+    # GENERically: for the exact internal/agent package the dedicated
+    # promotion block (selector.py:368-389) adds the exact
+    # "native evidence in internal/agent..." cause instead — covered by
+    # test_agent_native_windows_evidence_promotes_to_full — while any OTHER
+    # package's Windows-pattern file stays tier1 with owner selection and
+    # GOOS filename native routing (see also
+    # test_other_package_windows_pattern_stays_tier1_native). Re-adding the
+    # old generic fallback (a fallback string other than the exact agent
+    # reason) or dropping the native suffix evidence fails here.
+    def test_windows_pattern_hits_select_owner_natively_not_full(self):
         self.pol.selector_full_patterns = [
             "internal/agent/**/*_windows.go",
             "internal/agent/**/*_windows_test.go",
@@ -471,32 +506,447 @@ class SelectionTests(unittest.TestCase):
 
             return selector.plan(".", R(), self.graphs, self.pol)
 
+        # Windows-pattern file in a NON-agent package: tier1, native-routed.
+        p = plan_for("internal/ui/platform_windows.go")
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(
+            [e.package for e in p.selected["windows"]],
+            [MODULE + "/internal/ui"],
+        )
+        self.assertTrue(p.native_required["required"])
+
+        # The linux path belongs to a package present in the fixture graph.
+        p = plan_for("internal/ui/platform_linux.go")
+        self.assertEqual(p.mode, "tier1")
+
+    # Revert-check (P1 native-Windows promotion): selector.py plan()'s
+    # agent promotion block — the `if windows_evidence and _agent_owner(path)
+    # and agent_full_reason not in p.fallbacks:` append at selector.py:388-389
+    # (windows_evidence at :383, _agent_owner at :368, exact reason string at
+    # :373). The Windows native leg skips the exact internal/agent package
+    # (its Windows coverage lives only in the full windows-full-shards
+    # suite), so native Windows evidence selecting exact internal/agent must
+    # promote to full with the exact reason; deleting the block (tier1) or
+    # changing the reason string fails here.
+    def test_agent_native_windows_evidence_promotes_to_full(self):
+        self.pol.selector_full_patterns = [
+            "internal/agent/**/*_windows.go",
+            "internal/agent/**/*_windows_test.go",
+        ]
         for path in (
             "internal/agent/platform_windows.go",
             "internal/agent/platform_windows_test.go",
         ):
             with self.subTest(path=path):
-                p = plan_for(path)
+                class R:
+                    base = "b"
+                    head = "h"
+                    merge_base = "b"
+                    base_tree_files = []
+                    changes = [type("C", (), {"status": "M", "path": path, "old_path": None})()]
+                p = selector.plan(".", R(), self.graphs, self.pol)
                 self.assertEqual(p.mode, "full")
-                self.assertTrue(any("selector full patterns" in f for f in p.fallbacks))
+                self.assertEqual(
+                    p.fallbacks,
+                    ["native evidence in internal/agent needs the full windows agent job"],
+                )
+                self.assertTrue(p.native_required["required"])
 
-        # The linux path belongs to a package present in the fixture graph, so
-        # this checks the suffix pattern rather than an unknown-owner fallback.
-        self.assertNotEqual(plan_for("internal/ui/platform_linux.go").mode, "full")
+    # Revert-check (orchestrator P1 follow-up): the `win_stem` block placed
+    # right before `p.mode = ...` in selector.py. (1) A GOOS_GOARCH stem such
+    # as platform_windows_amd64_test.go in the agent root is Windows evidence;
+    # (2) a Windows PRODUCTION file in a CHILD package that internal/agent imports makes
+    # exact internal/agent part of the selected Windows set by reverse
+    # dependency, and must also promote to full. Deleting the block (tier1)
+    # fails both subtests; narrowing win_stem to `_windows(_test)?` fails (1).
+    def test_agent_windows_arch_stem_and_child_package_promote_to_full(self):
+        reason = "native evidence in internal/agent needs the full windows agent job"
+        objs = [
+            _p(MODULE),
+            _p(MODULE + "/internal/agent", imports=[MODULE + "/internal/agent/sub"]),
+            _p(MODULE + "/internal/agent/sub"),
+        ]
+        graphs = {
+            os_name: golist.parse_stream(stream(*objs), os_name)
+            for os_name in golist.TARGET_OSES
+        }
+        for path in (
+            "internal/agent/platform_windows_amd64_test.go",
+            "internal/agent/sub/sub_windows.go",
+        ):
+            with self.subTest(path=path):
+                class R:
+                    base = "b"
+                    head = "h"
+                    merge_base = "b"
+                    base_tree_files = []
+                    changes = [type("C", (), {"status": "M", "path": path, "old_path": None})()]
+                p = selector.plan(".", R(), graphs, self.pol)
+                self.assertEqual(p.mode, "full")
+                self.assertIn(reason, p.fallbacks)
 
-    def test_always_run_guard_change_forces_full(self):
-        self.pol.always_run = [".githooks/"]
+    # Revert-check (same block): a Windows file in a package that does NOT
+    # feed internal/agent stays tier1 even when internal/agent exists.
+    def test_windows_file_outside_agent_closure_stays_tier1(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [type("C", (), {"status": "M", "path": "internal/ui/x_windows_amd64_test.go", "old_path": None})()]
+        p = selector.plan(".", R(), self.graphs, self.pol)
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+
+    # Revert-check (P1 native-Windows promotion scoping): the same
+    # selector.py promotion block (lines 368-389) must fire ONLY for the
+    # exact internal/agent package. A Windows-pattern file in another
+    # package (internal/ui) keeps the pre-existing behavior: tier1, owner +
+    # reverse-deps selected normally, GOOS filename evidence routing it to
+    # the native lanes. Re-widening _agent_owner (any package) or the
+    # windows_evidence gate to all .go files forces full here and fails.
+    def test_other_package_windows_pattern_stays_tier1_native(self):
+        self.pol.selector_full_patterns = [
+            "internal/agent/**/*_windows.go",
+            "internal/agent/**/*_windows_test.go",
+            "internal/ui/**/*_windows.go",
+        ]
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [type("C", (), {"status": "M", "path": "internal/ui/platform_windows.go", "old_path": None})()]
+        p = selector.plan(".", R(), self.graphs, self.pol)
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(
+            [e.package for e in p.selected["windows"]],
+            [MODULE + "/internal/ui"],
+        )
+        self.assertTrue(p.native_required["required"])
+        self.assertTrue(any("GOOS" in r or "GOARCH" in r for r in p.native_required["reasons"]))
+
+    # Revert-check (P1 reader-scan union): selector.py _owner_changes now
+    # runs the static Go reader scan for EVERY non-inert non-Go changed file
+    # and UNIONs its owners with embed/testdata/mapping owners — the
+    # reader_owners call at selector.py:151 sits BEFORE the `if mapped:`
+    # branch. Previously the scan ran only when no mapped/embed/testdata
+    # evidence existed, so an embed-covered file lost its Go-literal reader's
+    # package. Here the changed file is an EmbedFiles entry of internal/agent
+    # (package A) AND its exact path is a literal in internal/store/db
+    # (package B); both owners (plus reverse deps) must be selected in a
+    # tier1 plan. Moving the call back into an else-only branch
+    # (selector.py:159 in the pre-fix edit) drops internal/store/db and
+    # fails this test.
+    def test_embed_and_literal_evidence_select_both_packages(self):
+        objs = [
+            _p(MODULE),
+            # go list reports EmbedFiles relative to the package dir;
+            # golist.py:123-129 re-prefixes the package dir, so pass the
+            # dir-relative name to yield exactly internal/agent/data.bin.
+            _p(MODULE + "/internal/agent", embeds=["data.bin"]),
+            _p(MODULE + "/internal/store/db"),
+            _p(MODULE + "/internal/ui", imports=[MODULE + "/internal/store/db"]),
+        ]
+        graphs = {
+            os_name: golist.parse_stream(stream(*objs), os_name)
+            for os_name in golist.TARGET_OSES
+        }
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [type("C", (), {"status": "M", "path": "internal/agent/data.bin", "old_path": None})()]
+        readers = {"internal/agent/data.bin": {"internal/store/db"}}
+        p = selector.plan(".", R(), graphs, self.pol, reader_index=readers)
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        names = [e.package for e in p.selected["linux"]]
+        self.assertIn(MODULE + "/internal/agent", names)      # embed owner
+        self.assertIn(MODULE + "/internal/store/db", names)   # literal reader
+        self.assertIn(MODULE + "/internal/ui", names)         # reverse dep of db
+
+    # Revert-check (exact-full contract): selector.py plan() guard loop
+    # (`if pol.hit_pattern(path, polobj.always_run)` -> fallback append ->
+    # mode full) still honors the always_run list; with the fixture policy
+    # narrowed to the CI machinery entry, a ci.yml change forces full.
+    # Deleting the guard loop, or re-adding .githooks entries to the real
+    # always_run set (caught by the exact-set policy test and the
+    # real-policy guard tests below), fails here.
+    def test_ci_machinery_always_run_entry_forces_full(self):
+        self.pol.always_run = [".github/workflows/ci.yml"]
         class R:
             base = "b"
             head = "h"
             merge_base = "b"
             base_tree_files = []
             changes = [
-                type("C", (), {"status": "M", "path": ".githooks/check_file_size.sh", "old_path": None})()
+                type("C", (), {"status": "M", "path": ".github/workflows/ci.yml", "old_path": None})()
             ]
-        p = selector.plan(".", R(), self.graphs, self.pol)
+        p = selector.plan(".", R(), self.graphs, self.pol, reader_index={})
         self.assertEqual(p.mode, "full")
         self.assertTrue(any("always-run" in f for f in p.fallbacks))
+
+    # Revert-check (exact-full contract, positive): selector.py plan() guard
+    # loop + policy.py hit_pattern prefix branch for the ".github/scripts/"
+    # always_run entry in .github/ci-policy.toml. CI machinery is an EXACT
+    # full cause: mode full and the linux plan expands to the whole module
+    # inventory. Deleting the ".github/scripts/" entry (tier1) or breaking
+    # the prefix branch fails here.
+    def test_ci_scripts_change_is_exact_full_cause(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": ".github/scripts/ci_plan/selector.py", "old_path": None})()
+            ]
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "full")
+        self.assertTrue(any("always-run" in f for f in p.fallbacks))
+        names = {e.package for e in p.selected["linux"]}
+        self.assertEqual(
+            names,
+            {pkg.owner for pkg in self.graphs["linux"].packages.values()},
+        )
+
+    # Revert-check (exact-full contract, positive): the exact
+    # ".github/workflows/ci.yml" glob entry in .github/ci-policy.toml
+    # always_run (policy.py hit_pattern glob branch). Deleting the entry or
+    # broadening CI machinery to all workflow files (e.g.
+    # ".github/workflows/") fails: the exact entry alone matches ci.yml.
+    def test_ci_workflow_change_is_exact_full_cause(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": ".github/workflows/ci.yml", "old_path": None})()
+            ]
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "full")
+        # CI machinery is NOT broadened to other workflow files.
+        class R2(R):
+            changes = [type("C", (), {"status": "M", "path": ".github/workflows/other.yml", "old_path": None})()]
+        p2 = selector.plan(".", R2(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p2.mode, "tier1")
+
+    # Revert-check (exact-full contract, positive): the exact
+    # ".github/ci-policy.toml" entry in .github/ci-policy.toml always_run.
+    def test_ci_policy_change_is_exact_full_cause(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": ".github/ci-policy.toml", "old_path": None})()
+            ]
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "full")
+
+    # Revert-check (exact-full contract): selector.py plan() dep_files list
+    # (repository-root exact paths "go.mod" / "go.sum" ONLY, on BOTH
+    # ch.path and ch.old_path — selector.py, the
+    # `if pth in ("go.mod", "go.sum")` guard inside the dep_files
+    # comprehension after the EXACT full cause comment; reverting to a
+    # ch.path-only or basename check to fail).
+    # go.mod / go.sum at the root are exact full causes; go.work*/toolchain
+    # files, ordinary changes, and NESTED non-root manifests (nested go.mod /
+    # go.sum basenames, e.g. tools/x/go.mod) are NOT — the old broader tuple
+    # (go.work.sum, go.work prefix, "toolchain" substring) or a
+    # posixpath.basename match returning here fails this test.
+    def test_dependency_manifests_are_exact_full_causes_and_go_work_is_not(self):
+        for path, want_full in (
+            ("go.mod", True),
+            ("go.sum", True),
+            ("go.work", False),
+            ("go.work.sum", False),
+            ("internal/toolchain/notes.txt", False),
+            # Negative: nested non-root manifests must not force full.
+            ("internal/agent/go.mod", False),
+            ("tools/scratch/go.sum", False),
+        ):
+            with self.subTest(path=path, want_full=want_full):
+                class R:
+                    base = "b"
+                    head = "h"
+                    merge_base = "b"
+                    base_tree_files = []
+                    changes = [type("C", (), {"status": "M", "path": path, "old_path": None})()]
+                p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+                self.assertEqual(p.mode, "full" if want_full else "tier1")
+
+        # Rename/copy whose old_path is a root manifest: removal/rename of
+        # go.mod / go.sum still defines/destroys the build universe.
+        with self.subTest(case="old_path root manifest rename"):
+            for path, old_path, want_full in (
+                ("go.mod.backup", "go.mod", True),
+                ("go.sum.backup", "go.sum", True),
+                # Negative: nested old_path manifest must not force full.
+                ("internal/agent/go.mod.bak", "internal/agent/go.mod", False),
+            ):
+                with self.subTest(path=path, old_path=old_path, want_full=want_full):
+                    class R2:
+                        base = "b"
+                        head = "h"
+                        merge_base = "b"
+                        base_tree_files = []
+                        changes = [type("C", (), {"status": "R100", "path": path, "old_path": old_path})()]
+                    p = selector.plan(".", R2(), self.graphs, self.real_pol, reader_index={})
+                    self.assertEqual(p.mode, "full" if want_full else "tier1")
+
+    # Revert-check (exact-full contract item 1): selector.py plan() removed
+    # fanout block — the count/ratio fallback appends between the per-OS
+    # selection loop and the mode decision before the cipolicy2 edit. A
+    # one-line change at the module root pulls a reverse-dependency closure
+    # over ALL fixture packages (> fanout_max_packages and > ratio) yet
+    # stays tier1 with every affected package retained per OS; re-adding
+    # the fallbacks (mode full, expanded linux inventory) fails here.
+    def test_fanout_never_promotes_to_full(self):
+        objs = [_p(MODULE)]
+        for i in range(60):
+            objs.append(_p(MODULE + f"/internal/leaf{i}", imports=[MODULE]))
+        graphs = {
+            os_name: golist.parse_stream(stream(*objs), os_name)
+            for os_name in golist.TARGET_OSES
+        }
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": "main.go", "old_path": None})()
+            ]
+        p = selector.plan(".", R(), graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(len(p.selected["linux"]), 61)
+        self.assertEqual(len(p.selected["windows"]), 61)
+
+    # Revert-check (exact-full contract item 1): selector.py plan() removed
+    # the "deleted-owner ambiguity" fallback (formerly appended when more
+    # than one deleted package dir was present). Multiple deleted packages
+    # still select their surviving consumers per OS and stay tier1; the
+    # base-tree consultation (`base_has_go`) and consumer seeding in the
+    # resolve_owner None branch are what this test exercises.
+    def test_deleted_owner_ambiguity_is_tier1_with_consumers(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = [
+                "internal/store/db/dead.go",
+                "internal/agent/old.go",
+            ]
+            changes = [
+                type("C", (), {"status": "D", "path": "internal/store/db/dead.go", "old_path": None})(),
+                type("C", (), {"status": "D", "path": "internal/agent/old.go", "old_path": None})(),
+            ]
+        p = selector.plan(".", R(), self.graphs, self.pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertFalse(any("deleted-owner ambiguity" in f for f in p.fallbacks))
+        names = [e.package for e in p.selected["linux"]]
+        self.assertIn(MODULE + "/internal/ui", names)  # db consumer
+
+    # Revert-check (contract item 2 positive): selector.py _owner_changes
+    # static Go reader branch (goreader.reader_owners) resolving hit dirs to
+    # package owners via the union-graph longest-dir match, marked
+    # production so the reverse-dep closure is added. A changed non-Go file
+    # whose exact path appears as a decoded Go string literal selects the
+    # literal's package owner plus reverse deps (tier1, no full).
+    def test_go_literal_path_match_selects_owner_and_reverse_deps(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": "internal/agent/templates/prompt.md", "old_path": None})()
+            ]
+        readers = {
+            "internal/agent/templates/prompt.md": {"internal/agent"},
+        }
+        p = selector.plan(".", R(), self.graphs, self.pol, reader_index=readers)
+        self.assertEqual(p.mode, "tier1")
+        names = [e.package for e in p.selected["linux"]]
+        self.assertIn(MODULE + "/internal/agent", names)
+
+    # Revert-check (contract item 2, basename conservative overmatch):
+    # goreader.reader_owners' basename branch
+    # (`index.get(posixpath.basename(rel))`). A Go literal equal ONLY to the
+    # changed file's basename selects the literal's package owner even when
+    # the paths differ (documented conservative overmatch — extra tests,
+    # never fewer). Deleting the basename branch (no selection, tier1) or
+    # the exact-path branch fails this test.
+    def test_go_literal_basename_match_selects_owner(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": "docs/other/config.yaml", "old_path": None})()
+            ]
+        readers = {"config.yaml": {"internal/store/db"}}
+        p = selector.plan(".", R(), self.graphs, self.pol, reader_index=readers)
+        self.assertEqual(p.mode, "tier1")
+        names = [e.package for e in p.selected["linux"]]
+        self.assertIn(MODULE + "/internal/store/db", names)
+        self.assertIn(MODULE + "/internal/ui", names)  # reverse dep
+
+    # Revert-check: selector.py _owner_changes (test_only survival) and
+    # plan()'s unowned-dir guard — the `if ch.unknown and not ch.production
+    # and not ch.test_only: continue` line after the "selects NO Go package"
+    # comment in plan(), plus the `if e.production: e.test_only = False` loop
+    # at the end of _owner_changes. Regression: one PR changing an unowned
+    # non-Go file (README.md) AND a *_test.go in the SAME package dir used to
+    # merge into one _ChangeOwner (unknown=True, test_only then cleared),
+    # and the guard dropped the whole package. Reverting either line (guard
+    # back to `not ch.production`, or the loop back to
+    # `if e.production or e.unknown`) fails this test.
+    def test_unknown_plus_test_only_same_dir_still_selects_package(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": "internal/agent/README.md", "old_path": None})(),
+                type("C", (), {"status": "M", "path": "internal/agent/agent_test.go", "old_path": None})(),
+            ]
+        p = selector.plan(".", R(), self.graphs, self.pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        names = [e.package for e in p.selected["linux"]]
+        self.assertIn(MODULE + "/internal/agent", names)
+
+    # Unowned-only dir (no test-only companion) is still skipped: selects no
+    # Go package even though the dir resolves to one. Revert-check:
+    # selector.py _owner_changes marks an unmapped non-Go entry unowned
+    # (unknown=True) with no production/test-only companion to rescue it, and
+    # plan()'s unowned-dir guard — the `if ch.unknown and not ch.production
+    # and not ch.test_only: continue` line after the "selects NO Go package"
+    # comment in plan() — drops it. Reverting the guard to `not
+    # ch.production` (or deleting it) lets the README.md alone select
+    # internal/agent, failing this test.
+    def test_unowned_only_dir_still_selects_nothing(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": "internal/agent/README.md", "old_path": None})(),
+            ]
+        p = selector.plan(".", R(), self.graphs, self.pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual([e.package for e in p.selected["linux"]], [])
 
     def test_rename_both_paths_considered(self):
         class R:
@@ -613,13 +1063,15 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(MODULE + "/internal/ui", names)
         self.assertIn(MODULE + "/internal/ui-cli", names)  # reverse dep
 
-    # Revert-check: the glob entries in .github/ci-policy.toml always_run
-    # (".githooks/check_*.sh" etc.) matched by policy.py hit_pattern from
-    # selector.py's guard loop. This test runs the REAL loaded policy
-    # (self.real_pol), so reverting .github/ci-policy.toml to the blanket
-    # ".githooks/" prefix (which made allowlist DATA edits force full —
-    # forbidden) or deleting the guard entries fails here.
-    def test_githooks_guard_script_change_forces_full(self):
+    # Revert-check (exact-full contract): the EXACT always_run set in
+    # .github/ci-policy.toml (only CI machinery) matched by policy.py
+    # hit_pattern from selector.py's guard loop. This runs the REAL loaded
+    # policy: .githooks guard script edits no longer force full — the guards
+    # execute in the tier1 `checks` job of every run (ci.yml checks steps),
+    # and a script edit selects no Go package (deterministic empty reader
+    # index). Re-adding ".githooks/check_*.sh" to always_run (mode full)
+    # or dropping the checks-job execution fails here.
+    def test_githooks_guard_script_change_is_tier1_no_packages(self):
         class R:
             base = "b"
             head = "h"
@@ -628,18 +1080,19 @@ class SelectionTests(unittest.TestCase):
             changes = [
                 type("C", (), {"status": "M", "path": ".githooks/check_file_size.sh", "old_path": None})()
             ]
-        p = selector.plan(".", R(), self.graphs, self.real_pol)
-        self.assertEqual(p.mode, "full")
-        self.assertTrue(any("always-run" in f for f in p.fallbacks))
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(p.selected["linux"], [])
 
-    # Revert-check: the exact ".githooks/pre-push" entry in
-    # .github/ci-policy.toml always_run, matched via policy.hit_pattern's glob
-    # branch. The path is chosen so ONLY that entry can match it (it is not a
-    # check_*.sh script, not a *selftest*, and does not match any
-    # [[non_go_mappings]] data path) — deleting the pre-push entry, or
-    # hit_pattern losing glob dispatch, lets pre-push hook edits slip through
-    # as tier1 and fails this test.
-    def test_githooks_pre_push_change_forces_full(self):
+    # Revert-check (exact-full contract): the exact ".githooks/pre-push"
+    # path is NOT an always_run entry anymore. policy.py hit_pattern still
+    # must not match it against the CI-machinery set (prefix-vs-glob dispatch
+    # in ci_plan/policy.py), so a pre-push hook edit is tier1 with no
+    # selected Go package. Re-adding the entry or collapsing hit_pattern's
+    # prefix branch onto the ".github/scripts/" prefix (mode full) fails
+    # here.
+    def test_githooks_pre_push_change_is_tier1_no_packages(self):
         class R:
             base = "b"
             head = "h"
@@ -648,33 +1101,32 @@ class SelectionTests(unittest.TestCase):
             changes = [
                 type("C", (), {"status": "M", "path": ".githooks/pre-push", "old_path": None})()
             ]
-        p = selector.plan(".", R(), self.graphs, self.real_pol)
-        self.assertEqual(p.mode, "full")
-        self.assertTrue(any(
-            "always-run guard files changed: .githooks/pre-push" in f
-            for f in p.fallbacks
-        ))
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(p.selected["linux"], [])
 
-    # Revert-check: the ".githooks/*selftest*" entry in .github/ci-policy.toml
-    # always_run, matched via policy.py hit_pattern's glob branch (a selftest
-    # script also matches check_*.sh; this entry covers any future non-check_*
-    # selftests). Runs the REAL loaded policy: deleting the *selftest* entry —
-    # or hit_pattern losing its glob dispatch — lets selftest edits slip
-    # through as tier1.
-    def test_githooks_selftest_script_change_forces_full(self):
+    # Revert-check (exact-full contract): the ".githooks/*selftest*" glob
+    # entry was removed from always_run (exact set = CI machinery only, see
+    # test_real_policy_top_level_always_run_and_native_suffixes).
+    # A selftest script edit is tier1 with no selected Go package (guards run
+    # in the tier1 checks job). Re-adding the *selftest* entry (mode full)
+    # fails here.
+    def test_githooks_selftest_script_change_is_tier1_no_packages(self):
         class R:
             base = "b"
             head = "h"
             merge_base = "b"
             base_tree_files = []
             changes = [
-                # Not a check_*.sh name, so ONLY the ".githooks/*selftest*"
-                # always_run entry can match it.
+                # Not a check_*.sh name; would only ever have matched the
+                # removed ".githooks/*selftest*" entry.
                 type("C", (), {"status": "M", "path": ".githooks/custom_selftest.sh", "old_path": None})()
             ]
-        p = selector.plan(".", R(), self.graphs, self.real_pol)
-        self.assertEqual(p.mode, "full")
-        self.assertTrue(any("always-run" in f for f in p.fallbacks))
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(p.selected["linux"], [])
 
     # Revert-check: the [[non_go_mappings]] guard-data entry in
     # .github/ci-policy.toml (owners internal/serve/ops/verify and
@@ -735,16 +1187,14 @@ class SelectionTests(unittest.TestCase):
             },
         )
 
-    # Revert-check: README.md and docs/api/cli.md are deliberately NOT inert
-    # (Go tests read them: internal/serve/cmd/sessions/sessions_help_text_test.go:116,
-    # sessions_operator_help_contract_test.go:64,
-    # internal/serve/cmd/admin/serverctl/api/api_docs_lint_test.go:15).
-    # .gitignore is likewise NOT inert (internal/kit/fs/fsext/ls.go:197) but is
-    # asserted separately below. Each docs path is asserted INDEPENDENTLY so
-    # inert-ing only one of them cannot mask the other: re-adding the
-    # over-broad "*.md" / "docs/**" inert patterns would skip these
-    # test-affecting changes, drop the unknown-ownership fallback, and fail.
-    def test_readme_and_api_docs_changes_still_force_full(self):
+    # Revert-check (contract item 2): README.md and docs/api/cli.md are NOT
+    # inert, but under the exact-full contract an unknown no longer forces
+    # full: with no Go-literal match (deterministic empty reader index)
+    # they select no Go package and stay tier1. The removed
+    # "unknown ownership" fallback (selector.py, cipolicy2 edit) returning
+    # here, or re-adding "*.md"/"docs/**" inert patterns (which would
+    # silently skip them), fails this test.
+    def test_readme_and_api_docs_changes_stay_tier1_without_reader(self):
         for path in ("README.md", "docs/api/cli.md"):
             with self.subTest(path=path):
                 class R:
@@ -755,17 +1205,38 @@ class SelectionTests(unittest.TestCase):
                     changes = [
                         type("C", (), {"status": "M", "path": path, "old_path": None})()
                     ]
-                p = selector.plan(".", R(), self.graphs, self.real_pol)
-                self.assertEqual(p.mode, "full")
-                self.assertTrue(any("unknown ownership" in f for f in p.fallbacks))
-                self.assertTrue(any(path in f for f in p.fallbacks))
+                p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+                self.assertEqual(p.mode, "tier1")
+                self.assertEqual(p.fallbacks, [])
+                self.assertEqual(p.selected["linux"], [])
 
-    # Revert-check: .gitignore is deliberately NOT inert — read at runtime by
-    # internal/kit/fs/fsext/ls.go:197 (and wired into rg ignores by
-    # internal/agent/tools/toolcore/safe.go). Adding ".gitignore" to
-    # inert_patterns would skip the change silently; the unknown-ownership
-    # full fallback must stay.
-    def test_gitignore_change_still_forces_full(self):
+    # Revert-check (contract item 2, positive reader): README.md IS read by
+    # Go tests, so a Go literal "README.md" must select the literal's
+    # package owner plus reverse deps (tier1). This pairs with the negative
+    # test above: the difference is solely the static Go reader scan in
+    # selector.py _owner_changes (goreader.reader_owners).
+    def test_readme_with_go_literal_selects_reader_packages(self):
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [
+                type("C", (), {"status": "M", "path": "README.md", "old_path": None})()
+            ]
+        readers = {"README.md": {""}}  # root package reads it
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index=readers)
+        self.assertEqual(p.mode, "tier1")
+        names = [e.package for e in p.selected["linux"]]
+        self.assertIn(MODULE, names)
+
+    # Revert-check (contract item 2): .gitignore is NOT inert (read at
+    # runtime by internal/kit/fs/fsext/ls.go:197). Under the exact-full
+    # contract, with no literal match it selects nothing and stays tier1;
+    # adding ".gitignore" to inert_patterns would skip it silently and the
+    # old unknown-ownership full fallback is gone either way, so this test
+    # pins the current tier1/no-selection outcome.
+    def test_gitignore_change_stays_tier1_without_reader(self):
         class R:
             base = "b"
             head = "h"
@@ -774,15 +1245,17 @@ class SelectionTests(unittest.TestCase):
             changes = [
                 type("C", (), {"status": "M", "path": ".gitignore", "old_path": None})()
             ]
-        p = selector.plan(".", R(), self.graphs, self.real_pol)
-        self.assertEqual(p.mode, "full")
-        self.assertTrue(any("unknown ownership" in f for f in p.fallbacks))
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.selected["linux"], [])
 
-    # Revert-check: selector.py unknown-ownership branch
-    # (`e = entry(fdir); e.unknown = True` in _owner_changes) feeding the
-    # `unknown ownership` fallback in plan(). Reverting inert-skip placement so
-    # ALL non-Go files are skipped would lose this safety net.
-    def test_unknown_new_non_inert_file_still_forces_full(self):
+    # Revert-check (contract item 2): selector.py _owner_changes' static Go
+    # reader branch + plan()'s unowned not_run block. A brand-new non-Go
+    # file with no evidence selects NO Go package and stays tier1 (never
+    # full); it is surfaced as a not_run "no Go owner" entry instead. The
+    # removed unknown-ownership full fallback (selector.py, cipolicy2 edit)
+    # returning here fails.
+    def test_unknown_new_non_inert_file_selects_nothing_tier1(self):
         class R:
             base = "b"
             head = "h"
@@ -791,10 +1264,78 @@ class SelectionTests(unittest.TestCase):
             changes = [
                 type("C", (), {"status": "A", "path": "tools/mystery/newfile.xyz", "old_path": None})()
             ]
-        p = selector.plan(".", R(), self.graphs, self.real_pol)
-        self.assertEqual(p.mode, "full")
-        self.assertTrue(any("unknown ownership" in f for f in p.fallbacks))
-        self.assertTrue(any("tools/mystery/newfile.xyz" in f for f in p.fallbacks))
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(p.selected["linux"], [])
+        self.assertTrue(any(
+            e["package_or_suite"] == "tools/mystery/newfile.xyz"
+            and "no Go owner" in e["reason"]
+            for e in p.not_run
+        ))
+
+
+class GoReaderTests(unittest.TestCase):
+    """Unit tests for the static Go reader scan (ci_plan/goreader.py)."""
+
+    # Revert-check: goreader.string_literals' comment skipping (`//` line and
+    # `/* */` block branches). A path mentioned only in a comment must NOT
+    # count as reader evidence; re-enabling comment content (e.g. removing
+    # the comment branches) makes the negative assertions fail.
+    def test_comments_are_ignored(self):
+        src = (
+            "// docs/config.yaml is read here\n"
+            "/* templates/prompt.md mentioned in a block comment */\n"
+            "var x = \"real/config.yaml\"\n"
+        )
+        vals = goreader.string_literals(src)
+        self.assertEqual(vals, ["real/config.yaml"])
+
+    # Revert-check: goreader.string_literals' interpreted-string escape
+    # decoding via _decode_escapes (\\n, \\t, \\\\, \\x, \\u branches).
+    def test_escapes_are_decoded(self):
+        src = 'var p = "internal/agent/templates/prompt.md\\n\\t\\x41\\u0042"'
+        self.assertEqual(
+            goreader.string_literals(src),
+            ["internal/agent/templates/prompt.md\n\tAB"],
+        )
+
+    # Revert-check: goreader.string_literals' raw-string backtick branch and
+    # rune-literal skipping (the "'" branch that would otherwise desynchronize
+    # the scanner on apostrophes).
+    def test_raw_strings_and_rune_literals(self):
+        src = "const p = `docs/api/cli.md`\nvar r = 'x'\nvar q = `a` + `b`"
+        self.assertEqual(goreader.string_literals(src), ["docs/api/cli.md", "a", "b"])
+
+    # Revert-check: goreader.reader_index scans tracked .go files only and
+    # maps literal value -> package dirs; goreader.reader_owners' exact-path
+    # and basename branches. Uses temp tracked-style files on disk (no
+    # machine paths in expectations).
+    def test_reader_index_and_owners(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkgdir = pathlib.Path(td) / "internal" / "agent"
+            pkgdir.mkdir(parents=True)
+            (pkgdir / "a.go").write_text(
+                'package agent\n\nvar p = "internal/agent/templates/prompt.md"\n',
+                encoding="utf-8",
+            )
+            (pkgdir / "a_test.go").write_text(
+                'package agent_test\n\nvar b = "config.yaml"\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(td, [
+                "internal/agent/a.go",
+                "internal/agent/a_test.go",
+            ])
+            self.assertEqual(
+                index["internal/agent/templates/prompt.md"], {"internal/agent"}
+            )
+            self.assertEqual(goreader.reader_owners(index, "internal/agent/templates/prompt.md"), {"internal/agent"})
+            self.assertEqual(goreader.reader_owners(index, "docs/elsewhere/config.yaml"), {"internal/agent"})
+            self.assertEqual(goreader.reader_owners(index, "unrelated.bin"), set())
+
+    # Revert-check: selector.plan end-to-end reader evidence path — covered by
+    # SelectionTests.test_go_literal_path_match_selects_owner_and_reverse_deps.
 
 
 if __name__ == "__main__":

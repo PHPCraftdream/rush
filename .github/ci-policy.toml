@@ -2,7 +2,8 @@
 # All thresholds and path lists for the selector live here.
 
 # Design section 3: any changed file under these prefixes requires native
-# (macOS/Windows) lanes, independent of the fan-out / full-fallback decision.
+# (macOS/Windows) lanes, independent of fan-out and independent of full mode
+# (which has exact causes only under the exact-full contract).
 native_required_prefixes = [
   "internal/kit/sys/shell/",
   "internal/kit/sys/platform/",
@@ -26,14 +27,21 @@ native_required_prefixes = [
   "npm/",
 ]
 
-# Changes matching these glob patterns promote selector output to full validation.
+# EXACT-FULL CONTRACT: full mode is reserved for exact causes only — the CI
+# machinery below, the go.mod/go.sum dependency manifests, and explicit
+# operator triggers (workflow_dispatch full=true, full-ci PR label). These
+# glob patterns are RETAINED FOR DOCUMENTATION of platform-sensitive paths
+# only: a hit (e.g. *_windows_test.go) no longer promotes to full — it
+# selects the affected package(s) normally, and the GOOS/GOARCH filename
+# check routes them to the native lanes.
 selector_full_patterns = [
   "internal/agent/**/*_windows.go",
   "internal/agent/**/*_windows_test.go",
 ]
 
-# Design section 2 (core blanket rule): production (non-test-only) changes
-# under these prefixes force full Ubuntu.
+# RETAINED FOR DOCUMENTATION ONLY: production changes under these prefixes
+# used to force full; under the exact-full contract they keep the normal
+# selected set (owner + reverse-dependency closure per OS, however large).
 core_prefixes = [
   "internal/config/",
   "internal/store/db/",
@@ -57,27 +65,31 @@ race_roots = [
   "cmd/tasklab",
 ]
 
-# Design section 2 step 13: fan-out thresholds (counted from the linux graph).
+# Fan-out thresholds are RETAINED FOR DOCUMENTATION ONLY: fan-out count and
+# ratio never promote to full (exact-full contract); the selected changed
+# packages plus their reverse-dependency closure are retained per OS however
+# large.
 fanout_max_packages = 25
 fanout_max_ratio = 0.40
 
-# Guard list: changes here always run planning + guards — guard changes force
-# full mode, and the guards themselves run in phase 2. Entries ending in "/"
-# use prefix semantics; other entries are repo-path globs (`*` stays within
-# one segment). Guard ratchet DATA files (.githooks/*_allowlist.txt,
-# layer_*exceptions.txt) are deliberately NOT matched here AND NOT inert:
-# they are read at runtime by native Go guards, so data-only edits select the
-# reader packages precisely via [[non_go_mappings]] below (owner + reverse
-# deps, no full) — never via unknown ownership, never via always_run.
+# EXACT-FULL CONTRACT: changes matching these patterns force full mode.
+# This list is EXACTLY the CI machinery: the ci workflow, the selector/gate
+# scripts, and the policy file itself. Nothing else belongs here — guard
+# scripts (.githooks/*) execute in the tier1 `checks` job of every run and
+# must NOT force full; docs/tools/web unknowns select no Go package and
+# stay tier1. Entries ending in "/" use prefix semantics; other entries are
+# repo-path globs (`*` stays within one segment). Guard ratchet DATA files
+# (.githooks/*_allowlist.txt, layer_*exceptions.txt) are deliberately NOT
+# matched here AND NOT inert: they are read at runtime by native Go guards,
+# so data-only edits select the reader packages precisely via
+# [[non_go_mappings]] below (owner + reverse deps, no full) — never via
+# unknown ownership, never via always_run.
 # NOTE: must stay ABOVE the first [[non_go_mappings]] header. In TOML, bare
 # keys after an [[array-of-tables]] header belong to the LAST table entry,
 # not to the root — top-level placement here is load-bearing.
 always_run = [
-  ".githooks/check_*.sh",
-  ".githooks/*selftest*",
-  ".githooks/pre-push",
-  ".github/scripts/",
   ".github/workflows/ci.yml",
+  ".github/scripts/",
   ".github/ci-policy.toml",
 ]
 
@@ -95,7 +107,8 @@ native_suffixes = [
 # path, so an inert-prefix filename on Go code (root LICENSE_probe_test.go)
 # still selects its Go owner.
 # DELIBERATELY NOT INERT (Go readers at runtime/test time; edits must keep
-# normal — i.e. full-forcing unknown — handling):
+# normal owner-selection handling — never full: unknown ownership no longer
+# forces full under the exact-full contract):
 #   README.md  — internal/serve/cmd/sessions/sessions_help_text_test.go:116
 #                and sessions_operator_help_contract_test.go:64 read it.
 #   docs/api/cli.md — internal/serve/cmd/admin/serverctl/api/api_docs_lint_test.go:15.
