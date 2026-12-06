@@ -331,10 +331,10 @@ async function effortBadgeFromRealWirePayload({ page }: { page: Page }) {
   // Wait for message text to appear
   await expect(page.getByText("Response with max effort")).toBeVisible({ timeout: 3000 });
 
-  // EffortBadge lives inside AssistantHoverActions, which Message.tsx only
+  // EffortBadge lives inside AssistantHoverActions, which web/src/ui/chat/Message/message/Message.tsx only
   // mounts while the row is hovered ({hovered && <AssistantHoverActions .../>})
-  // — not just CSS-hidden, actually unmounted. Hover the row first. Message.tsx
-  // renders the row as `<div id={`msg-${message.ID}`} className="msg-row" ...>`
+  // — not just CSS-hidden, actually unmounted. Hover the row first. Message.tsx in
+  // web/src/ui/chat/Message/message/ renders the row as `<div id={`msg-${message.ID}`} className="msg-row" ...>`
   // (NB: not "group/msg" — that class doesn't exist here; other specs
   // referencing it may themselves be stale, out of scope for this test).
   const msgRow = page.locator("#msg-resp-max");

@@ -7,7 +7,7 @@ package wsconfig
 // born in this process cannot be foreign-locked at creation), it targets an
 // EXISTING session by ID with no ownership gate anywhere in the handler, so
 // its broadcast must carry AnnotateSessionExternalOwnership's annotation like
-// every other Session that reaches a client. Otherwise useWS.ts's
+// every other Session that reaches a client. Otherwise web/src/app/useWS.ts's
 // upsertSession replaces the client's annotated row with an un-annotated one
 // and a foreign-held session transiently drops out of read-only follow mode
 // in every OTHER open tab until the next sessions_list poll re-annotates it.

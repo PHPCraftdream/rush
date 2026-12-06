@@ -3,9 +3,10 @@ package message
 // Task #731 (original design) / task #737 (fix): delete-resurrection risk in
 // the WebSocket message-sync logic.
 //
-// web/src/store.ts's mergeMessageLists protects live-applied deletes via
+// web/src/state/transcript/MessagesCarburetor.ts's mergeMessageLists protects live-applied deletes via
 // per-session tombstones, cleared whenever an "epoch-clean" snapshot is
-// applied (see ws.ts's liveEventEpoch/requestEpoch). The epoch counter only
+// applied (see web/src/backend/ws/SessionRequestTracker.ts's
+// liveEventEpoch/requestEpoch). The epoch counter only
 // proves "no live push landed since this request was sent" -- a statement
 // about wall-clock event count -- not that THIS reply's underlying DB read
 // actually postdates a delete the client already knows about. The server
@@ -45,7 +46,7 @@ package message
 //
 // This file tests the server-side half of that mechanism: that the
 // watermarks are populated correctly and have the ordering properties the
-// client-side comparison (web/src/ws.ts's isSnapshotStaleForDeletes) relies
+// client-side comparison (web/src/backend/ws/SessionRequestTracker.ts's isSnapshotStaleForDeletes) relies
 // on. The client-side comparison logic itself is covered by
 // web/tests/messages-list-delete-watermark.spec.ts.
 
@@ -237,7 +238,7 @@ func TestListWithWatermark_NonTailDeleteAdvancesWatermark(t *testing.T) {
 	// And the client-side comparison this feeds must now correctly flag the
 	// pre-delete snapshot as stale: a delete watermark equal to
 	// watermarkAfterDelete compared against the OLDER snapshot's watermark
-	// must be strictly greater, matching web/src/ws.ts's
+	// must be strictly greater, matching web/src/backend/ws/SessionRequestTracker.ts's
 	// isSnapshotStaleForDeletes (deleteHighWaterMark > snapshotWatermark).
 	require.Greater(t, watermarkAfterDelete, watermarkBeforeDelete,
 		"isSnapshotStaleForDeletes-style comparison (deleteWatermark > staleSnapshotWatermark) must now correctly evaluate true")

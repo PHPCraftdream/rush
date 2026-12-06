@@ -240,12 +240,13 @@ func handleDeleteMessages(ctx context.Context, a *appPkg.App, c *hub.Client, msg
 	// specific case this task closes, where one selected ID is a still-
 	// streaming assistant message that message.Service.Delete now correctly
 	// refuses (ErrMessageStillStreaming). The web client fires this request
-	// without waiting for a response (see web/src/components/Chat.tsx's
-	// requestDeleteSelected / store.ts's deleteMessages) and relies entirely
+	// without waiting for a response (see web/src/ui/chat/Chat/Chat.tsx's
+	// requestDeleteSelected / deleteMessages in
+	// web/src/actions/messages/edit/deleteMessages.ts) and relies entirely
 	// on the per-message DeletedEvent -> EventMessageDeleted broadcast to
 	// update the UI, so a bare "ok" here does not by itself mislead the
 	// operator about individual rows -- but replying "ok" when some deletes
-	// failed is still a lie about the overall operation, and useWS.ts's
+	// failed is still a lie about the overall operation, and web/src/app/useWS.ts's
 	// generic `ws.on("error", ...)` handler surfaces ANY EventError reply as
 	// an 8s visible toast regardless of which request it answers, so
 	// reporting failures this way reaches the operator through an existing,

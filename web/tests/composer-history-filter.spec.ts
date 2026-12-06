@@ -2,7 +2,7 @@
  * Web composer history pollution — the frontend half of the fix (#1055/#1056).
  *
  * The composer's ArrowUp recall list and history dropdown are derived from
- * the session's message rows ($myPrompts in web/src/store.ts). They must
+ * the session's message rows ($myPrompts in web/src/state/runtime/myPrompts.ts). They must
  * contain ONLY prompts a human typed in the web composer. Eligibility is
  * gated by ONE shared predicate, isComposerTypedMessage, built on a SINGLE
  * server-computed field: Message.HumanTyped (internal/serve/server/wire.go's

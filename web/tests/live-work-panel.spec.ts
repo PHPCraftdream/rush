@@ -78,7 +78,7 @@ function root(rootID: string, ownerSessionID: string, nodes: unknown[]) {
   // Restoration is from the wire: re-selecting the session re-sends
   // get_session_batch_work (activation listener), and the same snapshot
   // payload restores the tree; the store-level merge persistence is covered
-  // by batchWork.test.ts.
+  // by web/src/backend/batch/batchWork.test.ts.
   await selectSession(page, "batches-ui", "Batches UI");
   const restore = await waitForWSSend(page, "get_session_batch_work");
   await sendMockWSMessage(page, {

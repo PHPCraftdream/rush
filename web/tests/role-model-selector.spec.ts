@@ -134,7 +134,8 @@ test("resetting a worker override sends an explicit empty worker model", async (
   const p = cmd.payload as { sessionID: string; workerModel?: { provider: string; model: string } };
   expect(p.sessionID).toBe("rm-worker-reset");
   // Explicit empty object, distinct from an omitted key — see
-  // store.ts's clearSessionModelSlot doc comment.
+  // clearSessionModelSlot's doc comment
+  // (web/src/actions/sessions/slots/clearSessionModelSlot.ts).
   expect(p.workerModel).toEqual({ provider: "", model: "" });
 });
 

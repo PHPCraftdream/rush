@@ -21,7 +21,7 @@
 # BOTH directions (every allowlisted .go file has a tagged entry, every
 # tagged entry is allowlisted), so drift on either side fails pre-push.
 # revive only lints Go, so filtering the allowlist to .go paths is
-# correct, not a gap (web/src/store.ts lives in the allowlist only).
+# correct, not a gap (a non-Go allowlist entry would live in the allowlist only).
 #
 # mktemp -d is deliberately NOT used: this repository's Windows shells
 # hand out a virtual /tmp path that child processes cannot resolve, so

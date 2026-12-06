@@ -72,7 +72,7 @@ test("user message appears in chat area", async ({ page }) => {
   });
   await expect(page.getByText("User Msg Session").first()).toBeVisible({ timeout: 3000 });
   await page.getByText("User Msg Session").first().click();
-  // useWS.ts's messages_list handler drops the payload unless its
+  // web/src/app/useWS.ts's messages_list handler drops the payload unless its
   // SessionID matches the active session; makeMessage()'s "sess-1"
   // default never matches "msg-1", so it must be pinned here.
   await sendMockWSMessage(page, {

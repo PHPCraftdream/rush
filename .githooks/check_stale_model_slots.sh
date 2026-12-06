@@ -13,7 +13,7 @@
 # hand, and the sweep followed the compiler and specific fixtures rather
 # than being exhaustive. Two independent reviews both found live
 # instances of "models.large", "--small", "smart | large" role tables,
-# and a `config.models.small` access in web/src/store.ts still shipping
+# and a `config.models.small` access in the web UI's store still shipping
 # months after the rename landed. Nothing else in the toolchain would
 # have caught any of that: it is not a compile error, not a vet finding,
 # and go test/pnpm typecheck don't read --help text or notice a field
@@ -35,7 +35,7 @@
 #   1. STRICT: a bare quoted "large"/"small" (JSON key or CLI-error
 #      token), the "models.large"/"models.small" dotted config path (also
 #      matching TypeScript's optional-chain spelling "models?.large" /
-#      "models?.small", which is how web/src/store.ts's
+#      "models?.small", which is how the web UI store's
 #      `config?.models?.small` access -- the exact defect a coordinator
 #      review found this guard's file globs couldn't even see, since it
 #      didn't scan *.ts at all -- is written), and the "--large"/"--small"
@@ -136,7 +136,7 @@
 # concurrent agent owned that tree for the duration of one review round;
 # that was a scheduling fact, not a permanent property of this guard).
 # *.ts/*.tsx are scanned so `config?.models?.small` / `config.models.small`
-# in web/src/store.ts is caught by the STRICT models\??\.small\> pattern.
+# in the web UI's TypeScript is caught by the STRICT models\??\.small\> pattern.
 #
 # Implementation note: uses `git grep` (one process against git's index)
 # rather than a per-file loop -- a per-file shell loop over every tracked

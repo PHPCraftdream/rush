@@ -23,7 +23,7 @@ import (
 // store.UpdatePreferredModel(config.ScopeGlobal, ...), which writes
 // models.<type> into the global rush.json. Two paths reached it —
 // ModelSelector.onSelect (an explicit per-session pick) and, far worse,
-// web/src/useWS.ts's message_created subscriber, which fires on EVERY
+// web/src/app/useWS.ts's message_created subscriber, which fires on EVERY
 // assistant message. So the system-wide default silently drifted to whichever
 // model the most recently active session happened to run.
 //

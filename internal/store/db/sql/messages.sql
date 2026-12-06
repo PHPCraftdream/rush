@@ -131,8 +131,8 @@ WHERE id = ?;
 -- UI) deleting a message a DIFFERENT, still-live turn intends to keep
 -- writing to. A summary message (internal/agent/agent_compaction.go's
 -- runSummarizeSilent/runSummarizeBody) is never reachable through that UI
--- at all -- web/src/components/Message/Message.tsx routes IsSummaryMessage
--- rows to SummaryMessage.tsx, which renders no Trash control and is outside
+-- at all -- web/src/ui/chat/Message/message/Message.tsx routes IsSummaryMessage
+-- rows to web/src/ui/chat/Message/subagent/SummaryMessage.tsx, which renders no Trash control and is outside
 -- the selection-checkbox tree entirely -- so the only caller that ever
 -- deletes one is the SAME turn that created it, cleaning up its own
 -- abandoned draft after its own stream was cancelled, before writing

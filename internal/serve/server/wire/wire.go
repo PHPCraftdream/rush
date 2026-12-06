@@ -108,7 +108,7 @@ type MessageWire struct {
 	// Origin is the entry channel the message arrived through
 	// ("cli"/"web"/"sdk"; empty = unspecified), mirroring
 	// message.Origin. The web composer's recall history is derived
-	// client-side from these rows ($myPrompts in web/src/store.ts): it
+	// client-side from these rows ($myPrompts in web/src/state/runtime/myPrompts.ts): it
 	// must contain ONLY prompts a human typed in the web composer, so the
 	// client needs the authorship metadata to exclude CLI-originated
 	// prompts and other channels. It cannot live on the transcript
@@ -126,7 +126,7 @@ type MessageWire struct {
 	// fields ONLY (role, Hidden, IsSummaryMessage, NoticeKind, AutoResumed,
 	// BackgroundJobNotice, Origin), never from message text. It is the
 	// single source of truth the web composer's recall history and history
-	// dropdown ($myPrompts in web/src/store.ts) filter on, so a message
+	// dropdown ($myPrompts in web/src/state/runtime/myPrompts.ts) filter on, so a message
 	// qualifies regardless of which server-side code path persisted it
 	// (Run, InjectMessage, or any future delivery mechanism), as long as
 	// that path stamps the same markers.

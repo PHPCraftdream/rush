@@ -160,7 +160,7 @@ test("message_updated for active session updates the message", async ({ page }) 
   });
   await expect(page.getByText("Original text")).toBeVisible({ timeout: 2000 });
 
-  // Update the message. store.ts's upsertMessage() runs assistant-to-assistant
+  // Update the message. web/src/state/transcript/MessagesCarburetor.ts's upsertMessage() runs assistant-to-assistant
   // updates through mergePreserveContent(), a deliberate anti-flicker guard
   // for streaming: if the incoming text is SHORTER than what's already
   // rendered, it's treated as a regression and the existing (longer) text
@@ -257,7 +257,7 @@ test("message_deleted for different session is ignored", async ({ page }) => {
 // Deleted (3 tests): "permission_request for active session shows dialog",
 // "permission_request for different session is ignored", "permission_request
 // appears only in its session when multiple sessions active". There is no
-// "permission_request" handler anywhere in useWS.ts (confirmed by grepping
+// "permission_request" handler anywhere in web/src/app/useWS.ts (confirmed by grepping
 // the entire message-type dispatch table there), and no "permission" string
 // anywhere else in src/ either. The permission-approval dialog this section
 // tested does not exist in this fork — matches CLAUDE.md's note that the

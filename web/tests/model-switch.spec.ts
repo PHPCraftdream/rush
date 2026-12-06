@@ -472,7 +472,8 @@ test("selecting Inherit clears the session's override with an explicit empty mod
   const p = cmd.payload as { sessionID: string; smartModel: { provider: string; model: string } };
   expect(p.sessionID).toBe("sw-inherit");
   // Explicit empty object — distinct from an omitted/null field, which the
-  // backend reads as "don't touch" rather than "clear" (see store.ts's
+  // backend reads as "don't touch" rather than "clear" (see
+  // web/src/actions/sessions/slots/clearSessionModelSlot.ts's
   // clearSessionModelSlot doc comment).
   expect(p.smartModel).toEqual({ provider: "", model: "" });
 

@@ -41,7 +41,7 @@ async function setupWithMessages(
   });
   await expect(page.getByText("Batch Session").first()).toBeVisible({ timeout: 3000 });
   await page.getByText("Batch Session").first().click();
-  // useWS.ts's messages_list handler drops the payload unless each
+  // web/src/app/useWS.ts's messages_list handler drops the payload unless each
   // message's SessionID matches the active session. twoMessages below uses
   // makeMessage()'s "sess-1" default, which never matches the per-test
   // sessionID ("batch-1", "batch-2", ...), so it must be pinned here.
@@ -54,7 +54,7 @@ async function setupWithMessages(
 const twoMessages = [
   makeMessage({ ID: "b-m1", Role: "user", Parts: [{ type: "text", Text: "First batch msg" }] }),
   // task #595: the assistant fixture needs a terminal (non-Partial) Finish
-  // part. Message.tsx's selection checkbox is now gated by the same
+  // part. web/src/ui/chat/Message/message/Message.tsx's selection checkbox is now gated by the same
   // streamGuardOK flag as Edit/Delete (a still-streaming assistant message
   // can never be selected, so it can never reach the bulk delete_messages
   // path) — without a Finish part here, this fixture would read as
@@ -79,7 +79,7 @@ test("checkbox appears on message hover", async ({ page }) => {
   await expect(page.getByText("First batch msg")).toBeVisible({ timeout: 2000 });
 
   const msgRow = page.getByText("First batch msg").locator("xpath=ancestor::div[contains(@class,'msg-row')]");
-  // Message.tsx has no <input type="checkbox"> — selection is a custom
+  // web/src/ui/chat/Message/message/Message.tsx has no <input type="checkbox"> — selection is a custom
   // div.msg-checkbox-wrap / div.msg-checkbox pair, always mounted (to
   // reserve layout space) and toggled via opacity-0/opacity-100, not
   // display/visibility. Playwright's toBeVisible() doesn't see opacity, so

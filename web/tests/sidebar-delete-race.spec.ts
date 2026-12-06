@@ -8,7 +8,7 @@
  * legitimately change while the delete reply is still in flight — the
  * confirm dialog's full-screen overlay blocks sidebar row clicks for the
  * whole window, but live events are not pointer-driven and still switch it:
- *   - session_created auto-focuses the new session (useWS.ts),
+ *   - session_created auto-focuses the new session (web/src/app/useWS.ts),
  *   - hashchange (browser back/forward) re-activates the hashed session,
  *   - sessions_list hash routing re-syncs the active session.
  *

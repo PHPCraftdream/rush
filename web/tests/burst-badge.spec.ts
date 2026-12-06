@@ -1,7 +1,7 @@
 /**
  * Regression test for model and effort badge on cross-message burst thinking rows.
  *
- * Guards against bug F-3 round 24 where Chat.tsx never passed Model/ReasoningEffort
+ * Guards against bug F-3 round 24 where web/src/ui/chat/Chat/Chat.tsx never passed Model/ReasoningEffort
  * to ToolActivityGroup, so burst thinking rows showed NO model name and NO effort badge.
  * The dominant rendering path (cross-message bursts) was completely missing these attributes.
  *

@@ -159,8 +159,8 @@ func TestDelete_AllowsUserMessageEvenWithoutTerminalFinish(t *testing.T) {
 // about an EXTERNAL actor (an operator's Trash click or bulk selection,
 // reached through the web UI) deleting a message a DIFFERENT, still-live
 // turn intends to keep writing to. A summary message is never reachable
-// through that UI at all -- web/src/components/Message/Message.tsx routes
-// IsSummaryMessage rows to SummaryMessage.tsx, which renders no Trash
+// through that UI at all -- web/src/ui/chat/Message/message/Message.tsx routes
+// IsSummaryMessage rows to web/src/ui/chat/Message/subagent/SummaryMessage.tsx, which renders no Trash
 // control and sits outside the selection-checkbox tree entirely (see that
 // component; it has no Trash2 import or onDelete prop) -- so the only
 // caller that ever deletes one is the SAME turn that created it, discarding
