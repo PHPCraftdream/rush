@@ -518,6 +518,7 @@ func (ts *turnStream) beginAssistantStep(msg *message.Message) {
 
 func (ts *turnStream) onReasoningStart(id string, reasoning fantasy.ReasoningContent) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("reasoning_start")
 	slog.Debug("agent: OnReasoningStart called", "id", id)
 	ts.mu.Lock()
 	// ReasoningStart carries the retried attempt's first reasoning text
@@ -538,6 +539,7 @@ func (ts *turnStream) onReasoningStart(id string, reasoning fantasy.ReasoningCon
 
 func (ts *turnStream) onReasoningDelta(id string, text string) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("reasoning_delta")
 	if ts.stall != nil {
 		ts.stall.AddReasoning(int64(len(text))) // diagnostics only: never moves lastProgress
 	}
@@ -552,6 +554,7 @@ func (ts *turnStream) onReasoningDelta(id string, text string) error {
 
 func (ts *turnStream) onReasoningEnd(id string, reasoning fantasy.ReasoningContent) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("reasoning_end")
 	ts.mu.Lock()
 	// handle anthropic signature
 	if anthropicData, ok := reasoning.ProviderMetadata[anthropic.Name]; ok {
@@ -580,6 +583,7 @@ func (ts *turnStream) onReasoningEnd(id string, reasoning fantasy.ReasoningConte
 
 func (ts *turnStream) onTextDelta(id string, text string) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("text_delta")
 	ts.stall.MarkProgress()
 	// Fork patch: batch 8 — start the checkpoint ticker on the
 	// first text delta of this step (lazily, once only).
@@ -616,6 +620,7 @@ func (ts *turnStream) onTextDelta(id string, text string) error {
 
 func (ts *turnStream) onToolInputStart(id string, toolName string) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("tool_input_start")
 	ts.phase = phaseToolBoundary // Fork patch: batch 8
 	toolCall := message.ToolCall{
 		ID:               id,
@@ -634,6 +639,7 @@ func (ts *turnStream) onToolInputStart(id string, toolName string) error {
 
 func (ts *turnStream) onToolInputDelta(id string, delta string) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("tool_input_delta")
 	ts.mu.Lock()
 	ts.currentAssistant.AppendToolCallInput(id, delta)
 	ts.mu.Unlock()
@@ -642,6 +648,7 @@ func (ts *turnStream) onToolInputDelta(id string, delta string) error {
 
 func (ts *turnStream) onToolInputEnd(id string) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("tool_input_end")
 	ts.mu.Lock()
 	ts.currentAssistant.FinishToolCall(id)
 	snap := ts.currentAssistant.Clone()
@@ -651,6 +658,7 @@ func (ts *turnStream) onToolInputEnd(id string) error {
 
 func (ts *turnStream) onRetry(err *fantasy.ProviderError, delay time.Duration) {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("retry")
 	slog.Warn("Provider request failed, retrying", sessionprompt.ProviderRetryLogFields(err, delay)...)
 	// fantasy re-runs the whole step on the SAME callbacks (its retry
 	// wraps Stream+processStepStream; PrepareStep is not re-run), so the
@@ -695,6 +703,7 @@ func (ts *turnStream) persistTruncatedRetrySnap(snap *message.Message) {
 }
 
 func (ts *turnStream) onWarnings(warnings []fantasy.CallWarning) error {
+	ts.stall.RecordStreamEvent("provider_warning")
 	for _, w := range warnings {
 		slog.Warn("Provider warning", "type", w.Type, "message", w.Message)
 	}
@@ -703,6 +712,7 @@ func (ts *turnStream) onWarnings(warnings []fantasy.CallWarning) error {
 
 func (ts *turnStream) onToolCall(tc fantasy.ToolCallContent) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("tool_call")
 	// A tool is about to execute — pause the stall watchdog until its
 	// result arrives (OnToolResult). fantasy fires every OnToolCall
 	// for a step before executing any tool, so the counter brackets
@@ -735,6 +745,7 @@ func (ts *turnStream) onToolCall(tc fantasy.ToolCallContent) error {
 
 func (ts *turnStream) onToolResult(result fantasy.ToolResultContent) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("tool_result")
 	// Tool finished — resume the stall watchdog (and restart its idle
 	// window so the tool's runtime isn't counted against the provider).
 	ts.toolFinished()
