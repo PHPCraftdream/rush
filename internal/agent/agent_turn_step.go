@@ -288,6 +288,13 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 // cap is still a recorded reaction.
 func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 	ts.bumpActivity()
+	ts.stall.RecordStreamEvent("step_finish")
+	// usage counts only when the step actually reported non-zero tokens
+	// (any field, including TotalTokens/ReasoningTokens);
+	// steps without usage do not record a usage event.
+	if !usagepolicy.UsageIsZero(stepResult.Usage) {
+		ts.stall.RecordStreamEvent("usage")
+	}
 	ts.stall.MarkProgress()
 	ts.recordStepHistory(stepResult)
 	// Surface provider CallWarnings (malformed tool-call sanitization,

@@ -26,6 +26,7 @@ import (
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -58,6 +59,18 @@ var runTurnToolsSnapshotSeam func()
 // turnstep) — this function builds it, calls Stream, and dispatches on the result;
 // the preamble above and the tail below are deliberately NOT moved there,
 // since neither is fantasy callback state.
+
+// providerStreamModel stamps each live provider stream, per fantasy step.
+type providerStreamModel struct {
+	fantasy.LanguageModel
+	stall *drainctl.StallClock
+}
+
+func (m providerStreamModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	m.stall.MarkStreamOpened()
+	diagCtx := codexprovider.WithStreamDiagnostics(ctx, m.stall.RecordStreamEvent, m.stall.RecordWebSocketConnectionAge)
+	return m.LanguageModel.Stream(diagCtx, call)
+}
 
 func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *sessionlock.SessionLock, epoch uint64, runCancel context.CancelFunc, att *drainAttempt) (res *fantasy.AgentResult, next SessionAgentCall, hasNext bool, resErr error) {
 	restoredCtx, authorityErr := a.restoreFinalizationCallContext(ctx, &call)
@@ -157,7 +170,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	agentTools = toolwrap.WithFatalToolErrors(agentTools, fatalTools)
 
 	agent := fantasy.NewAgent(
-		smartModel.Model,
+		providerStreamModel{LanguageModel: smartModel.Model, stall: stall},
 		fantasy.WithSystemPrompt(systemPrompt),
 		fantasy.WithTools(agentTools...),
 		fantasy.WithUserAgent(userAgent),

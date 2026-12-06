@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -351,6 +352,41 @@ func TestStreamFailureMapsServerSideCodesToRetryableStatus(t *testing.T) {
 			require.Equal(t, test.wantRetry, providerErr.IsRetryable())
 		})
 	}
+}
+
+// TestStreamStateReportsLifecycleEventsToDiagnostics pins the lifecycle
+// diagnostics: consume must report the three provider lifecycle event kinds
+// to the WithStreamDiagnostics observer, in order, without altering the
+// events' accepted-output/lifecycle semantics.
+//
+// Revert check (DO NOT RUN): removing consume's notifyLifecycleEvent
+// observer notifications (provider_stream.go) fails the exact slice
+// assertion below — the callback receives nothing.
+func TestStreamStateReportsLifecycleEventsToDiagnostics(t *testing.T) {
+	var mu sync.Mutex
+	var kinds []string
+	ctx := WithStreamDiagnostics(t.Context(), func(kind string) {
+		mu.Lock()
+		defer mu.Unlock()
+		kinds = append(kinds, kind)
+	}, nil)
+	state := newStreamState()
+	state.observeDiagnostics(ctx)
+	events := []string{
+		`{"type":"response.created"}`,
+		`{"type":"response.in_progress","response":{"output":[],"usage":null}}`,
+		`{"type":"response.queued"}`,
+	}
+	for _, event := range events {
+		require.NoError(t, state.consume([]byte(event), func(fantasy.StreamPart) bool { return true }))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{
+		"provider_response_created",
+		"provider_response_in_progress",
+		"provider_response_queued",
+	}, kinds)
 }
 
 func TestServiceTierFastSendsPriorityAndUnknownTierFails(t *testing.T) {
