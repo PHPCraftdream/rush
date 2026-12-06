@@ -32,7 +32,7 @@ test("assistant message with Model shows model name on hover", async ({ page }) 
   });
   await expect(page.getByText("Model Label").first()).toBeVisible({ timeout: 3000 });
   await page.getByText("Model Label").first().click();
-  // useWS.ts's messages_list handler drops the payload unless its
+  // web/src/app/useWS.ts's messages_list handler drops the payload unless its
   // SessionID matches the active session; makeMessage()'s "sess-1"
   // default never matches "mm-1", so it must be pinned here.
   await sendMockWSMessage(page, {
@@ -49,7 +49,7 @@ test("assistant message with Model shows model name on hover", async ({ page }) 
   });
   await expect(page.getByText("Here is my answer.")).toBeVisible({ timeout: 2000 });
   // AssistantHoverActions.tsx (where the model label lives) is only
-  // mounted while Message.tsx's `hovered` state is true — the test title
+  // mounted while web/src/ui/chat/Message/message/Message.tsx's `hovered` state is true — the test title
   // says "on hover" but the original body never hovered the row.
   const msgRow = page.getByText("Here is my answer.").locator("xpath=ancestor::div[contains(@class,'msg-row')]");
   await msgRow.hover();
@@ -144,7 +144,7 @@ test("each assistant message shows its own model name", async ({ page }) => {
   });
   await expect(page.getByText("First response")).toBeVisible({ timeout: 2000 });
   await expect(page.getByText("Second response")).toBeVisible({ timeout: 2000 });
-  // Model label is hover-gated per Message.tsx instance (AssistantHoverActions
+  // Model label is hover-gated per web/src/ui/chat/Message/message/Message.tsx instance (AssistantHoverActions
   // only mounts while that row's own `hovered` state is true), so each row
   // must be hovered individually to reveal its own label.
   const row1 = page.getByText("First response").locator("xpath=ancestor::div[contains(@class,'msg-row')]");

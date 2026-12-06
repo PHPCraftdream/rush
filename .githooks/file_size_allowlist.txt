@@ -7,5 +7,5 @@
 #
 # When you decompose a file: delete its line here AND its
 # file-length-limit exclusion (tagged "# file-size-ratchet") from
-# .golangci.yml. web/src/store.ts needs no yml entry -- revive only
+# .golangci.yml. The web UI store file needs no yml entry -- revive only
 # lints Go.

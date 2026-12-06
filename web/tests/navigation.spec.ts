@@ -83,7 +83,7 @@ test("hash-based session restore loads correct session", async ({ page }) => {
   // There is no standalone header showing the active session's title (that
   // affordance was removed along with Header.tsx in 89a07919 — the active
   // session is only distinguishable in the sidebar itself, via the
-  // text-accent styling Sidebar.tsx applies to session-title-<id> when
+  // text-accent styling web/src/ui/sidebar/SessionRow.tsx applies to session-title-<id> when
   // s.ID === activeSessionID). Assert that instead.
   await expect(page.getByTestId("session-title-hash-sess")).toHaveClass(/text-accent/, { timeout: 2000 });
 });
@@ -144,7 +144,7 @@ test("deleting active session clears hash and shows no session", async ({ page }
     payload: { ID: "del-active" },
   });
 
-  // "No session selected" is Chat.tsx's own empty-state <p>, not inside a
+  // "No session selected" is web/src/ui/chat/Chat/Chat.tsx's own empty-state <p>, not inside a
   // header/h1 (no standalone header exists anymore).
   await expect(
     page.getByText("No session selected")

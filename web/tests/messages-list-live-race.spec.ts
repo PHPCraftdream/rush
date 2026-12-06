@@ -37,7 +37,7 @@ test.beforeEach(async ({ page }) => {
 test("a message_created push landing between load_messages " +
   "send and its reply is not erased by the reply", async ({ page }) => {
   // Freeze the page's timers so the real 1.5s/5s polling intervals
-  // (useWS.ts's messagesInterval/listInterval) never fire during this test.
+  // (web/src/app/useWS.ts's messagesInterval/listInterval) never fire during this test.
   // Without this, they keep running on real wall-clock time and can slip in a
   // THIRD, uncontrolled load_messages send between the capture and the reply,
   // superseding our captured request and masking the race we're trying to

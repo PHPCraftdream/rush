@@ -10,10 +10,12 @@ import { fulfillAuthOk } from "./helpers";
 // cancels the turn and starts a new one), and -- once the session is idle --
 // a plain "Send" (send_message).
 //
-// The core contract under test: takeQueuedMessage (store_commands.ts) removes
+// The core contract under test: QueueCarburetor.take
+// (web/src/state/transcript/QueueCarburetor.ts) removes
 // the item from $messageQueue SYNCHRONOUSLY, before the wsRequest round-trip
 // starts -- so the item can never be picked up a second time by the
-// agent_busy=false flush (dequeueAllMessages in useWS.ts), no matter how the
+// agent_busy=false flush (flushQueuedMessagesOnIdle in
+// web/src/actions/queue/flushQueuedMessagesOnIdle.ts, driven from web/src/app/useWS.ts), no matter how the
 // two race. A failed send restores the item to its original queue position
 // with a visible error.
 //
@@ -22,7 +24,7 @@ import { fulfillAuthOk } from "./helpers";
 // above. An AMBIGUOUS one -- a client-side timeout, or a disconnect after
 // the frame was written -- means the server may have already acted on it,
 // so the restored error says so instead of "failed" (WSRequestError in
-// ws.ts). interrupt_and_send's client timeout (40s) is kept above the
+// web/src/backend/ws/requests/WSRequestError.ts). interrupt_and_send's client timeout (40s) is kept above the
 // server's own 30s bound so a merely-slow success is never misread as a
 // timeout.
 
@@ -233,7 +235,7 @@ test("a failed send-now restores the message to its original queue position with
   // the failed attempt. The restored message is NOT a normal queued message
   // again: the busy=false flush carries only the clean items (a failed item
   // may already have been acted on, so auto-resending it risks a duplicate;
-  // see drainSendableQueue in queueOnIdle.ts).
+  // see drainSendableQueue in web/src/backend/queue/drainSendableQueue.ts).
   expect(await framesOfType(page, "inject_message")).toHaveLength(1);
   await setBusy(page, "fail-1", false);
   const flushed = await waitForWSSend(page, "send_message");

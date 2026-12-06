@@ -209,7 +209,7 @@ test("selecting a session updates the header title", async ({ page }) => {
   // There is no standalone header showing the active session's title —
   // removed along with Header.tsx in 89a07919. The only place the active
   // session is distinguishable is the sidebar's own text-accent styling on
-  // session-title-<id> (Sidebar.tsx: isActive ? "text-accent" : "text-text").
+  // session-title-<id> (web/src/ui/sidebar/SessionRow.tsx: isActive ? "text-accent" : "text-text").
   await expect(page.getByTestId("session-title-hdr-1")).toHaveClass(/text-accent/, { timeout: 2000 });
 });
 
@@ -283,7 +283,7 @@ test("delete button sends delete_session command", async ({ page }) => {
 
 // The old "click header title to rename" affordance was removed with
 // Header.tsx (89a07919). Rename now lives entirely in the sidebar row
-// itself (Sidebar.tsx): double-click the row, or click its hover-revealed
+// itself (web/src/ui/sidebar/SessionRow.tsx, startEditing in Sidebar.tsx): double-click the row, or click its hover-revealed
 // pencil button (data-test-id="session-rename-<id>"), either of which
 // calls startEditing() and swaps the row into an inline
 // data-test-id="session-edit-input". No session selection is needed first.

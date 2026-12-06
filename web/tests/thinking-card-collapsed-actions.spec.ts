@@ -45,10 +45,10 @@ async function setupWithThinkingMessage(
   });
   await expect(page.getByText("Thinking Card Session").first()).toBeVisible({ timeout: 3000 });
   await page.getByText("Thinking Card Session").first().click();
-  // useWS.ts's messages_list handler drops the payload unless its SessionID
+  // web/src/app/useWS.ts's messages_list handler drops the payload unless its SessionID
   // matches the active session (guards against a stale in-flight
   // load_messages response for a session the user has since switched away
-  // from — see the "New envelope" comment in useWS.ts). makeMessage()
+  // from — see the "New envelope" comment in web/src/app/useWS.ts). makeMessage()
   // defaults SessionID to "sess-1", which never matches "tca-sess", so every
   // call here must pin it explicitly or the update is silently dropped.
   await sendMockWSMessage(page, {

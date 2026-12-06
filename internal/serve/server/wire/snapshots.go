@@ -26,7 +26,7 @@ type GetSessionLiveWorkPayload struct {
 // Reason the row's notice_kind for a user-stopped command,
 // "session_cancel" for a session-level stop, ...) so the client can tell
 // user-stopped apart from timed out apart from failed. Mirrors
-// web/src/types.ts's LiveWorkItem.
+// web/src/domain/types.ts's LiveWorkItem.
 type LiveWorkItemWire struct {
 	ToolCallID     string `json:"toolCallID"`
 	ToolName       string `json:"toolName"`
@@ -94,7 +94,7 @@ type CancelWakeSchedulePayload struct {
 // WakeScheduleWire is one wake_schedules row for the panel. NextRunAt and
 // UntilAt are unix milliseconds (UntilAt 0 = unset); MaxRuns 0 = unbounded.
 // Message is truncated to the live-work title budget. Mirrors
-// web/src/types.ts's WakeScheduleItem.
+// web/src/domain/types.ts's WakeScheduleItem.
 type WakeScheduleWire struct {
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`

@@ -1,5 +1,5 @@
 /**
- * Regression test for mergePreserveContent guard in web/src/store.ts.
+ * Regression test for mergePreserveContent guard in web/src/domain/text/mergeMessage.ts.
  *
  * Guards against a bug (Round 24, F-1, P1) where mergePreserveContent blocked
  * ANY assistant message_updated whose total thinking or text shrank, so a
