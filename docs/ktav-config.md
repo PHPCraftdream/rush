@@ -2,8 +2,9 @@
 
 This document describes Rush's migration of its own configuration files from
 JSON to the Ktav 0.8.1 format. **Important:** the automatic migration gate
-(`ktavAutoMigrate`) is currently `false` in the code
-(`internal/config/ktav_migration.go`). A separate PR flips it. Everything
+(`ktavAutoMigrate`) is `true` in the code
+(`internal/config/io/slotmigrate/ktav_migration.go`; it was disabled at
+introduction and a separate PR flipped it). Everything
 below describes behavior **after** that gate is enabled, unless explicitly
 stated otherwise. Every claim here is verified against the code in
 `internal/config/`.
@@ -32,13 +33,15 @@ stated otherwise. Every claim here is verified against the code in
 - API payloads and the remote Catwalk/Hyper protocol bodies — JSON in both
   directions (`ktav_cache.go` header comment).
 - `crush.json` — the legacy Crush configuration. It is only an input for the
-  `rush migrate` command (`internal/serve/cmd/migrate.go`), which renames it to
+  `rush migrate` command (`internal/serve/cmd/admin/migrate/migrate.go`), which renames it to
   `rush.json`; it is never read by the Ktav path and never becomes a `.ktav`
   file directly.
 
 ## 2. Discovery and precedence
 
-Implemented in `ktav_discovery.go` and `ktav_doc.go`:
+Implemented in `internal/config/io/docread/slotdocs.go` (slot selection:
+`selectConfigSlot`, around line 226; both-formats logging and backup
+helpers in the same file, around lines 180 to 324):
 
 - **Ktav wins per logical slot.** Each legacy JSON path (`rush.json`,
   `.rush.json`, etc.) names a logical "slot". `selectConfigSlot` resolves the
@@ -58,8 +61,9 @@ Implemented in `ktav_discovery.go` and `ktav_doc.go`:
   only a `*.bak` backup (no JSON, no Ktav), reads fail with
   `errKtavBackupOnly` ("config backup exists without an active config file;
   restore it manually"). Backups are never restored automatically. This check
-  runs before loading (`checkAuthoritativeBackupOnly`, called from
-  `load.go:63` and `store_reload.go:435`) and covers the system, global, and
+  runs before loading (`docread.CheckAuthoritativeBackupOnly`, called from
+  `internal/config/load.go:121` and
+  `internal/config/store/cfgstore/reload.go:178`) and covers the system, global, and
   all discovered project slots.
 - **Merge order unchanged.** Visible `rush.json` still beats hidden
   `.rush.json` at the same directory level. Note: some historical README text
@@ -76,10 +80,11 @@ Implemented in `ktav_discovery.go` and `ktav_doc.go`:
 
 ## 3. Automatic migration
 
-Implemented in `ktav_migration.go`; call sites: startup in `load.go`
-(`ktavMigrateStartupSlots` at `load.go:68`, workspace via
-`ktavMigrateWorkspaceIfNeeded` at `load.go:101`) and reload
-(`store_reload.go:360` and `:370`).
+Implemented in `internal/config/io/slotmigrate/ktav_migration.go`; call sites: startup in
+`internal/config/load.go` (`slotmigrate.KtavMigrateStartupSlots` at
+`load.go:126`, workspace via `slotmigrate.KtavMigrateWorkspaceIfNeeded` at
+`load.go:163`) and reload (`internal/config/store/cfgstore/reload.go:103`
+for startup slots and `reload.go:113` for the workspace slot).
 
 - **Runs at startup and on reload**, gated on `ktavAutoMigrate`.
 - **Pending-record recovery runs regardless of the gate.** If a migration
@@ -225,10 +230,12 @@ is the in-memory (or explicitly provided) database.
 
 ## 9. Known limits
 
-- **The automatic migration gate is currently disabled.** `ktavAutoMigrate`
-  is `false` (`internal/config/ktav_migration.go:21`); a separate PR enables
-  it. This document describes post-activation behavior. With the gate off,
-  only pending-record recovery runs; new files are still written in JSON.
+- **The automatic migration gate is enabled.** `ktavAutoMigrate`
+  is `true` (`internal/config/io/slotmigrate/ktav_migration.go:72`; the gate
+  was disabled at introduction and flipped by a later PR). This document
+  describes behavior after that gate was enabled, unless explicitly
+  stated otherwise. With the gate off, only pending-record recovery runs
+  and new files are still written in JSON.
 - **Existing legacy JSON OAuth journals are NOT auto-converted** (KTAV-4,
   deferred; see the comment in `ktav_oauth.go`). New journals get the Ktav
   name only when the gate is on.

@@ -91,7 +91,7 @@ the orchestrator-facing CLI is first-class.
 | Area | Upstream | This fork |
 | ---- | -------- | --------- |
 | Primary user | Human in a terminal | Another agent (LLM, CI, orchestrator) calling the CLI |
-| Front-end | Bubble Tea TUI (~495 files under `internal/ui/`) | React/Tailwind SPA in `web/`, embedded via `go:embed`. Optional. |
+| Front-end | Bubble Tea TUI (removed; the old `internal/ui/` tree no longer exists) | React/Tailwind SPA in `web/`, embedded via `go:embed`. Optional. |
 | Transport | REST `/v1/...` over Unix socket / Windows named pipe | WebSocket `/ws` over TCP loopback (single embedded server) |
 | Auth | None (local-socket trust) | Token-based, see `internal/serve/server/apiauth/ui_auth.go` |
 | Sessions | One model per agent role, set globally | Per-session model overrides + per-session system prompt, all persisted in SQLite |
@@ -589,7 +589,7 @@ rush run --role smart --session X "..."
 
 Locks, SQLite and additive accounting protect Rush-owned state, but do not isolate concurrent workspace-file edits; for overlapping changes use [`rush run --worktree`](#worktree-delegation-worktree) or another isolation boundary.
 
-- Per-session OS flock (`internal/session/lock.go`) — two processes
+- Per-session OS flock (`internal/session/proc/sessionlock/lock.go`) — two processes
   cannot share a session id.
 - SQLite WAL + `busy_timeout=30000` + single-writer-per-process
   connection pool.
@@ -802,7 +802,7 @@ exposes only a boolean thinking toggle (`off`/`on`). Both forms are
 validated against the atom's real levels; `rush models efforts <model>`
 prints the exact list and commands for any specific model. (GLM-5.3's
 context window/levels are provisional — see the comment above its entry
-in `internal/serve/cmd/models_atoms.go`.) The web UI's model picker also shows
+in `internal/serve/cmd/modelctl/models/atoms/models_atoms.go`.) The web UI's model picker also shows
 GLM-5.3: since docs.z.ai and the upstream catwalk provider registry don't
 list it yet, `internal/config/load.go`'s `configureProviders` synthesizes
 the same provisional entry into the Z.AI provider's model list (skipped
@@ -2122,9 +2122,8 @@ which maintainers rely on to inform development and support priorities. The
 metrics include solely usage metadata; prompts and responses are NEVER
 collected.
 
-Details on exactly what’s collected are in the source code
-([here](https://github.com/PHPCraftdream/rush/tree/main/internal/kit/sync/event)
-and [here](https://github.com/PHPCraftdream/rush/blob/main/internal/config/config.go)).
+The usage-metadata events are declared in the source code
+([here](https://github.com/PHPCraftdream/rush/tree/main/internal/kit/sync/event)).
 
 You can opt out of metrics collection at any time by setting the environment
 variable by setting the following in your environment:
