@@ -4,6 +4,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // gatedWriter lets the first underlying write pause while the test checks
@@ -80,5 +82,30 @@ func TestClientDefaultWritersShareOneSerializationGate(t *testing.T) {
 	case <-secondDone:
 	case <-time.After(time.Second):
 		t.Fatal("second default write did not complete")
+	}
+}
+
+// TestNormalizeRunOriginReservedContinuation pins the ingress guard on the
+// SDK's Run/RunWithCredentials defaulting (task #219): the harness
+// continuation marker ("continuation" or any "continuation:<channel>"
+// variant) is reserved to the coordinator's retry loop — an SDK caller
+// supplying it is normalized to OriginSDK — while explicit ordinary origins
+// pass through and unspecified still defaults to OriginSDK.
+func TestNormalizeRunOriginReservedContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		in   message.Origin
+		want message.Origin
+	}{
+		{in: message.OriginUnspecified, want: OriginSDK},
+		{in: message.OriginContinuation, want: OriginSDK},
+		{in: message.ContinuationOriginFrom(message.OriginWeb), want: OriginSDK},
+		{in: message.ContinuationOriginFrom(message.OriginCLI), want: OriginSDK},
+		{in: message.OriginWeb, want: message.OriginWeb},
+		{in: message.OriginCLI, want: message.OriginCLI},
+		{in: message.OriginAPI, want: message.OriginAPI},
+	} {
+		if got := normalizeRunOrigin(tc.in); got != tc.want {
+			t.Errorf("normalizeRunOrigin(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

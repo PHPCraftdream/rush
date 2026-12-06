@@ -36,8 +36,13 @@ func TestIsRateLimitErrorExcludesQuotaWalls(t *testing.T) {
 }
 
 // ContinuationPrompt has two shapes (with and without the partial text); each
-// starts with its own prefix, and IsContinuationPrompt recognizes both but not
-// a genuine user turn.
+// starts with its own English prefix. IsContinuationPrompt keys on the
+// durable TextContent.ContinuationPrompt part marker — stamped by
+// sessionprompt.PromptComponent from the transient SessionAgentCall origin
+// marker — not the wording and not the row Origin (which keeps its true
+// entry-channel value), so it recognizes a harness continuation row but not
+// a genuine user turn — not even one that merely starts with the historical
+// English opening, and not even one carrying the bare origin marker (#219).
 func TestContinuationPromptShapesAndRecognizer(t *testing.T) {
 	t.Parallel()
 
@@ -48,14 +53,73 @@ func TestContinuationPromptShapesAndRecognizer(t *testing.T) {
 	require.False(t, strings.HasPrefix(noText, ContinuationPromptPrefixPartialText),
 		"with no visible text there is nothing to quote back")
 	require.NotContains(t, noText, "thinking...")
-	require.True(t, IsContinuationPrompt(noText))
 
 	withText := ContinuationPrompt("do the thing", message.Message{Role: message.Assistant, Parts: []message.ContentPart{
 		message.TextContent{Text: "the start of my answer"},
 	}})
 	require.True(t, strings.HasPrefix(withText, ContinuationPromptPrefixPartialText))
 	require.Contains(t, withText, "the start of my answer")
-	require.True(t, IsContinuationPrompt(withText))
 
-	require.False(t, IsContinuationPrompt("a genuine user turn"))
+	// The harness persists the follow-up row with the ContinuationPrompt
+	// part marker; that marker alone makes the recognizer true, and the
+	// row's Origin is its restored entry channel (web), not any marker.
+	require.True(t, IsContinuationPrompt(message.Message{
+		Role:   message.User,
+		Origin: message.OriginWeb,
+		Parts:  []message.ContentPart{message.TextContent{Text: withText, ContinuationPrompt: true}},
+	}))
+	require.True(t, IsContinuationPrompt(message.Message{
+		Role:   message.User,
+		Origin: message.OriginUnspecified,
+		Parts:  []message.ContentPart{message.TextContent{Text: noText, ContinuationPrompt: true}},
+	}))
+
+	// A user message that merely STARTS with the historical English opening
+	// is ordinary content, not a harness continuation (#219): recognition
+	// keys on the part marker only, never on prompt text or origin.
+	require.False(t, IsContinuationPrompt(message.Message{
+		Role:   message.User,
+		Origin: message.OriginCLI,
+		Parts:  []message.ContentPart{message.TextContent{Text: ContinuationPromptPrefixPartialText + "fix the login bug please"}},
+	}))
+	require.False(t, IsContinuationPrompt(message.Message{
+		Role:   message.User,
+		Origin: message.OriginUnspecified,
+		Parts:  []message.ContentPart{message.TextContent{Text: ContinuationPromptPrefixNoText + " by my ISP, please retry the deploy manually"}},
+	}))
+	require.False(t, IsContinuationPrompt(message.Message{
+		Role:   message.User,
+		Origin: message.OriginUnspecified,
+		Parts:  []message.ContentPart{message.TextContent{Text: "a genuine user turn"}},
+	}))
+	// Origin is NOT a recognition signal anymore: even the transient bare
+	// marker on an in-memory message does not make the recognizer true.
+	require.False(t, IsContinuationPrompt(message.Message{
+		Role:   message.User,
+		Origin: message.OriginContinuation,
+		Parts:  []message.ContentPart{message.TextContent{Text: withText}},
+	}), "origin alone (even the transient marker) must not classify a row")
+
+	// Transient-marker derivation round trip (SessionAgentCall only; the
+	// row stores OriginContinuationBase, i.e. the original channel).
+	require.Equal(t, message.Origin("continuation:web"), message.ContinuationOriginFrom(message.OriginWeb))
+	require.Equal(t, message.Origin("continuation:cli"), message.ContinuationOriginFrom(message.OriginCLI))
+	require.Equal(t, message.OriginContinuation, message.ContinuationOriginFrom(message.OriginUnspecified))
+	require.Equal(t, message.OriginContinuation, message.ContinuationOriginFrom(message.OriginAPIService))
+	// #219 multi-retry: the coordinator re-stamps an already-stamped call on
+	// a SECOND interrupted continuation; the variant must survive verbatim
+	// (bare stays bare), or the next persisted row would lose web
+	// provenance and degrade a later Drain decision to OriginUnspecified.
+	require.Equal(t, message.Origin("continuation:web"),
+		message.ContinuationOriginFrom(message.ContinuationOriginFrom(message.OriginWeb)),
+		"re-stamping an already-continuation variant must preserve the channel")
+	require.Equal(t, message.OriginContinuation,
+		message.ContinuationOriginFrom(message.OriginContinuation),
+		"re-stamping the bare marker must stay bare")
+	require.Equal(t, message.OriginWeb, message.OriginContinuationBase(message.ContinuationOriginFrom(message.OriginWeb)))
+	require.Equal(t, message.OriginCLI, message.OriginContinuationBase(message.ContinuationOriginFrom(message.OriginCLI)))
+	require.Equal(t, message.OriginUnspecified, message.OriginContinuationBase(message.OriginContinuation),
+		"the bare marker carries no channel provenance")
+	require.Equal(t, message.OriginWeb, message.OriginContinuationBase(message.OriginWeb),
+		"non-continuation origins pass through unchanged")
 }
