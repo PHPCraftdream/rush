@@ -43,6 +43,10 @@ class RepoInput:
     merge_base: str
     changes: list[Change] = field(default_factory=list)
     base_tree_files: list[str] = field(default_factory=list)
+    # Tracked files of the head tree: the same ls-tree basis as
+    # base_tree_files, used by the static Go reader scan (ci_plan/goreader.py)
+    # which reads checked-out head contents of tracked paths only.
+    head_tree_files: list[str] = field(default_factory=list)
 
 
 def resolve_merge_base(root: str, base: str, head: str) -> str:
@@ -94,10 +98,12 @@ def collect(root: str, base: str, head: str) -> RepoInput:
         # what the PR merge candidate will contain beyond the raw head diff.
         changes.extend(diff_name_status(root, base, mb))
     base_tree = ls_tree_files(root, mb)
+    head_tree = ls_tree_files(root, head)
     return RepoInput(
         base=base,
         head=head,
         merge_base=mb,
         changes=changes,
         base_tree_files=base_tree,
+        head_tree_files=head_tree,
     )
