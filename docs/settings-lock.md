@@ -71,7 +71,7 @@ MCP configuration mutations must go through the current Owner
 (`internal/agent/tools/mcp`). The TrustedUI variants —
 `Owner.DisableServerTrustedUI`, `EnableServerTrustedUI`,
 `AddServerTrustedUI`, `ReplaceServerTrustedUI`, `RemoveServerTrustedUI`
-(`internal/agent/tools/mcp/trusted_ui.go`) — reuse the identical lifecycle
+(`internal/agent/tools/mcp/mutation_fallback.go`) — reuse the identical lifecycle
 machinery as their guarded counterparts and honor the same invariants:
 
 - owner identity and `ConfigStore` binding,

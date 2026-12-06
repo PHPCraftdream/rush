@@ -2,11 +2,16 @@ package mcp
 
 import (
 	"context"
+	"iter"
+	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp/mcpdial"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type refreshKind uint8
@@ -378,5 +383,419 @@ func listChangedEventType(kind refreshKind) EventType {
 	}
 }
 
-// MaybeStdioErr if a stdio mcp prints an error in non-json format, it'll fail
-// to parse, and the cli will then close it, causing the EOF error.
+type Prompt = mcp.Prompt
+
+var allPrompts = csync.NewMap[string, []*Prompt]()
+
+// Prompts returns all available MCP prompts.
+func Prompts() iter.Seq2[string, []*Prompt] {
+	return allPrompts.Seq2()
+}
+
+// Prompts returns all available MCP prompts.
+// A nil receiver resolves the process-current owner exactly like the
+// package-level Prompts function, so callers holding an optional owner can
+// call the method unconditionally.
+func (o *Owner) Prompts() iter.Seq2[string, []*Prompt] {
+	if o == nil {
+		return Prompts()
+	}
+	// The registry data is shared name-keyed state; owner-scoping of reads
+	// happens through IsConfigured filtering at consumers.
+	return Prompts()
+}
+
+// GetPromptMessages retrieves the content of an MCP prompt with the given arguments.
+func GetPromptMessages(ctx context.Context, cfg *config.ConfigStore, clientName, promptName string, args map[string]string) ([]string, error) {
+	lease, err := getOrRenewClient(ctx, cfg, clientName)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.close()
+	result, err := lease.session.GetPrompt(lease.ctx, &mcp.GetPromptParams{
+		Name:      promptName,
+		Arguments: args,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var messages []string
+	for _, msg := range result.Messages {
+		if msg.Role != "user" {
+			continue
+		}
+		if textContent, ok := msg.Content.(*mcp.TextContent); ok {
+			messages = append(messages, textContent.Text)
+		}
+	}
+	return messages, nil
+}
+
+// GetPromptMessages retrieves the content of an MCP prompt with the given
+// arguments.
+// A nil receiver resolves the process-current owner exactly like the
+// package-level GetPromptMessages function, so callers holding an optional
+// owner can call the method unconditionally.
+func (o *Owner) GetPromptMessages(ctx context.Context, cfg *config.ConfigStore, clientName, promptName string, args map[string]string) ([]string, error) {
+	if o == nil {
+		return GetPromptMessages(ctx, cfg, clientName, promptName, args)
+	}
+	lease, err := getOrRenewClientForOwner(o, ctx, cfg, clientName)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.close()
+	result, err := lease.session.GetPrompt(lease.ctx, &mcp.GetPromptParams{
+		Name:      promptName,
+		Arguments: args,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var messages []string
+	for _, msg := range result.Messages {
+		if msg.Role != "user" {
+			continue
+		}
+		if textContent, ok := msg.Content.(*mcp.TextContent); ok {
+			messages = append(messages, textContent.Text)
+		}
+	}
+	return messages, nil
+}
+
+// RefreshPrompts gets the updated list of prompts from the MCP and updates the
+// global state.
+func RefreshPrompts(ctx context.Context, name string) {
+	lease, err := currentClientLease(ctx, name)
+	if err != nil {
+		slog.Warn("Refresh prompts: no session", "name", name)
+		return
+	}
+	defer lease.close()
+
+	prompts, err := getPrompts(lease.ctx, lease.session)
+	if err != nil {
+		var counts Counts
+		lease.publishIfCurrent(lease.ctx, func() {
+			previous, _ := states.Get(name)
+			counts = previous.Counts
+			setState(name, StateError, err, lease.session, counts)
+		}, func() {
+			publishStateEvent(name, StateError, err, counts)
+		})
+		return
+	}
+
+	var counts Counts
+	lease.publishIfCurrent(lease.ctx, func() {
+		updatePrompts(name, prompts)
+		prev, _ := states.Get(name)
+		prev.Counts.Prompts = len(prompts)
+		counts = prev.Counts
+		setState(name, StateConnected, nil, lease.session, counts)
+	}, func() {
+		publishStateEvent(name, StateConnected, nil, counts)
+	})
+}
+
+// RefreshPrompts gets the updated list of prompts from the MCP and updates the
+// global state.
+// A nil receiver resolves the process-current owner exactly like the
+// package-level RefreshPrompts function, so callers holding an optional owner
+// can call the method unconditionally.
+func (o *Owner) RefreshPrompts(ctx context.Context, name string) {
+	if o == nil {
+		RefreshPrompts(ctx, name)
+		return
+	}
+	lease, err := currentClientLeaseForOwner(o, ctx, name)
+	if err != nil {
+		slog.Warn("Refresh prompts: no session", "name", name)
+		return
+	}
+	defer lease.close()
+
+	prompts, err := getPrompts(lease.ctx, lease.session)
+	if err != nil {
+		var counts Counts
+		lease.publishIfCurrent(lease.ctx, func() {
+			previous, _ := states.Get(name)
+			counts = previous.Counts
+			setState(name, StateError, err, lease.session, counts)
+		}, func() {
+			publishStateEvent(name, StateError, err, counts)
+		})
+		return
+	}
+
+	var counts Counts
+	lease.publishIfCurrent(lease.ctx, func() {
+		updatePrompts(name, prompts)
+		prev, _ := states.Get(name)
+		prev.Counts.Prompts = len(prompts)
+		counts = prev.Counts
+		setState(name, StateConnected, nil, lease.session, counts)
+	}, func() {
+		publishStateEvent(name, StateConnected, nil, counts)
+	})
+}
+
+func refreshPrompts(name string, admission *serverAdmission) {
+	lease, err := currentClientLeaseFor(admission.ctx, name, admission)
+	if err != nil {
+		return
+	}
+	defer lease.close()
+	prompts, err := getPrompts(lease.ctx, lease.session)
+	if err != nil {
+		var counts Counts
+		lease.publishIfCurrent(lease.ctx, func() {
+			previous, _ := states.Get(name)
+			counts = previous.Counts
+			setState(name, StateError, err, lease.session, counts)
+		}, func() {
+			publishStateEvent(name, StateError, err, counts)
+		})
+		return
+	}
+	var counts Counts
+	lease.publishIfCurrent(lease.ctx, func() {
+		updatePrompts(name, prompts)
+		prev, _ := states.Get(name)
+		prev.Counts.Prompts = len(prompts)
+		counts = prev.Counts
+		setState(name, StateConnected, nil, lease.session, counts)
+	}, func() {
+		broker.Publish(pubsub.UpdatedEvent, Event{
+			Type: EventStateChanged, Name: name, State: StateConnected, Counts: counts,
+		})
+	})
+}
+
+func getPrompts(ctx context.Context, c *ClientSession) ([]*Prompt, error) {
+	if c.InitializeResult().Capabilities.Prompts == nil {
+		return nil, nil
+	}
+	var prompts []*Prompt
+	for prompt, err := range c.Prompts(ctx, &mcp.ListPromptsParams{}) {
+		if err != nil {
+			return nil, err
+		}
+		prompts = append(prompts, prompt)
+	}
+	return prompts, nil
+}
+
+// updatePrompts updates the global mcpPrompts and mcpClient2Prompts maps
+func updatePrompts(mcpName string, prompts []*Prompt) {
+	if len(prompts) == 0 {
+		allPrompts.Del(mcpName)
+		return
+	}
+	allPrompts.Set(mcpName, prompts)
+}
+
+// mcpReloadAfterSuccessHook is a deterministic test seam for the boundary
+// between a successful disk reload and uncertainty finalization.
+var mcpReloadAfterSuccessHook func()
+
+var mcpInitTestHooks struct {
+	sync.Mutex
+	afterWaitGroupDone            func()
+	beforeSkippedAdmission        func(string, config.MCPAdmissionSnapshot)
+	beforeAdmissionTurn           func(string)
+	beforeAdmissionFinalValidate  func(string)
+	afterAdmissionFinalRevalidate func(string)
+	beforeCloseRequest            func(*Owner)
+}
+
+func runBeforeAdmissionTurn(name string) {
+	mcpInitTestHooks.Lock()
+	hook := mcpInitTestHooks.beforeAdmissionTurn
+	mcpInitTestHooks.Unlock()
+	if hook != nil {
+		hook(name)
+	}
+}
+
+func runBeforeAdmissionFinalValidate(name string) {
+	mcpInitTestHooks.Lock()
+	hook := mcpInitTestHooks.beforeAdmissionFinalValidate
+	mcpInitTestHooks.Unlock()
+	if hook != nil {
+		hook(name)
+	}
+}
+
+func runAfterAdmissionFinalRevalidate(name string) {
+	mcpInitTestHooks.Lock()
+	hook := mcpInitTestHooks.afterAdmissionFinalRevalidate
+	mcpInitTestHooks.Unlock()
+	if hook != nil {
+		hook(name)
+	}
+}
+
+func runBeforeCloseRequest(owner *Owner) {
+	mcpInitTestHooks.Lock()
+	hook := mcpInitTestHooks.beforeCloseRequest
+	mcpInitTestHooks.Unlock()
+	if hook != nil {
+		hook(owner)
+	}
+}
+
+func setState(name string, state State, err error, client *ClientSession, counts Counts) {
+	info := ClientInfo{
+		Name:   name,
+		State:  state,
+		Error:  err,
+		Client: client,
+		Counts: counts,
+	}
+	if state == StateConnected {
+		info.ConnectedAt = time.Now()
+	}
+	states.Set(name, info)
+	stateOwners.Del(name)
+}
+
+func setAdmissionState(admission *serverAdmission, state State, err error, client *ClientSession, counts Counts) {
+	if admission == nil {
+		return
+	}
+	setState(admission.name, state, err, client, counts)
+	stateOwners.Set(admission.name, admission)
+}
+
+// updateState updates the state of an MCP client and publishes an event.
+func updateState(name string, state State, err error, client *ClientSession, counts Counts) {
+	setState(name, state, err, client, counts)
+	publishStateEvent(name, state, err, counts)
+}
+
+func updateAdmissionState(admission *serverAdmission, state State, err error, client *ClientSession, counts Counts) {
+	if admission == nil {
+		updateState("", state, err, client, counts)
+		return
+	}
+	if admission.mutationResult != nil {
+		mutation := admission.mutationResult
+		var event Event
+		var publish bool
+		publicationErr := admission.cfg.WithCurrentMCPMutation(*mutation, func() error {
+			event, publish = admissionStateEventUnpinned(admission, state, err, client, counts)
+			return nil
+		})
+		if publicationErr == nil && publish {
+			publishEvent(pubsub.UpdatedEvent, event)
+		}
+		return
+	}
+	updateAdmissionStateUnpinned(admission, state, err, client, counts)
+}
+
+func updateAdmissionStateUnpinned(admission *serverAdmission, state State, err error, client *ClientSession, counts Counts) {
+	event, publish := admissionStateEventUnpinned(admission, state, err, client, counts)
+	if publish {
+		publishEvent(pubsub.UpdatedEvent, event)
+	}
+}
+
+func admissionStateEventUnpinned(admission *serverAdmission, state State, err error, client *ClientSession, counts Counts) (Event, bool) {
+	lifecycleMu.Lock()
+	if (admission.suppressState && !admission.committed) || !admission.validLocked() {
+		lifecycleMu.Unlock()
+		return Event{}, false
+	}
+	setAdmissionState(admission, state, err, client, counts)
+	event := Event{
+		Type:   EventStateChanged,
+		Name:   admission.name,
+		State:  state,
+		Error:  err,
+		Counts: counts,
+	}
+	lifecycleMu.Unlock()
+	return event, true
+}
+
+// cleanupFailedAdmission resolves a candidate-owned Starting state after a
+// stale, canceled, or failed preparation without touching a newer winner.
+func cleanupFailedAdmission(admission *serverAdmission, cause error) {
+	if admission == nil || admission.owner == nil || admission.cfg == nil {
+		return
+	}
+	lease := serverLeaseFor(admission.name)
+	if !lease.lockContext(context.Background(), true) {
+		return
+	}
+	var state State
+	var publish bool
+	lifecycleMu.Lock()
+	info, exists := states.Get(admission.name)
+	stateOwner, hasOwner := stateOwners.Get(admission.name)
+	owned := hasOwner && stateOwner == admission && admission.stateToken != 0 &&
+		admission.stateToken == admission.serverCancelToken
+	if owned && exists && info.State == StateStarting && admission.owner.isCurrentLocked() &&
+		admission.owner.serverEpochs[admission.name] == admission.epoch {
+		current, configured := admission.cfg.MCPConfig(admission.name)
+		if !configured || current.Disabled {
+			state = StateDisabled
+		} else {
+			state = StateError
+		}
+		stateErr := cause
+		if state == StateDisabled {
+			stateErr = nil
+		}
+		setAdmissionState(admission, state, stateErr, nil, Counts{})
+		publish = true
+		cause = stateErr
+	}
+	lifecycleMu.Unlock()
+	lease.Unlock()
+	if publish {
+		publishStateEvent(admission.name, state, cause, Counts{})
+	}
+}
+
+func publishStateEvent(name string, state State, err error, counts Counts) {
+	publishEvent(pubsub.UpdatedEvent, Event{
+		Type:   EventStateChanged,
+		Name:   name,
+		State:  state,
+		Error:  err,
+		Counts: counts,
+	})
+}
+
+// detachSessionLocked removes the published session while the caller holds
+// the server write lease. It takes lifecycleMu before touching owner state.
+func detachSessionLocked(name string) *ClientSession {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	return detachSessionLifecycleLocked(name)
+}
+
+// detachSessionLifecycleLocked is the lifecycle-locked detach primitive. The
+// caller holds the server lease and lifecycleMu, in that order.
+func detachSessionLifecycleLocked(name string) *ClientSession {
+	session, ok := sessions.Get(name)
+	admissionOwner := owner
+	if ok && session.owner != nil {
+		admissionOwner = session.owner
+	}
+	if admissionOwner != nil {
+		delete(admissionOwner.committedAdmissions, name)
+	}
+	stateOwners.Del(name)
+	if ok {
+		sessions.Del(name)
+		return session
+	}
+	return nil
+}
