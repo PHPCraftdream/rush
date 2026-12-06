@@ -21,4 +21,5 @@
 internal/agent 17
 # internal/agent/tools/mcp 5 -> removed 2026-12-06 (task #235): the fold left
 # 10 non-test .go files, at the removal threshold.
-internal/app 1
+# internal/app 1 -> removed 2026-12-06 (task #14): the finalization wiring moved
+# into appbatch; the root is at 10 non-test .go files.
