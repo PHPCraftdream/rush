@@ -28,6 +28,7 @@ class Policy:
     non_go_mappings: list[NonGoMapping] = field(default_factory=list)
     always_run: list[str] = field(default_factory=list)
     native_suffixes: list[str] = field(default_factory=list)
+    inert_patterns: list[str] = field(default_factory=list)
 
 
 def load_policy(path: str) -> Policy:
@@ -64,6 +65,7 @@ def load_policy(path: str) -> Policy:
                     ["_windows", "_darwin", "_linux", "_unix", "_amd64", "_arm64"],
                 )
             ),
+            inert_patterns=list(raw.get("inert_patterns", [])),
         )
     except KeyError as exc:
         raise PolicyError(f"policy missing required key {exc}") from exc
@@ -84,6 +86,43 @@ def under_prefix(path: str, prefixes: list[str]) -> str | None:
         else:
             if norm == p or norm.startswith(p + "/"):
                 return p
+    return None
+
+
+def is_inert(path: str, polobj: "Policy") -> bool:
+    """True if the path is explicitly inert: it cannot affect Go compilation
+    or test ownership (see inert_patterns in ci-policy.toml). The selector
+    skips inert paths, so they are never reported as "unknown ownership" and
+    never force full mode on their own.
+
+    SAFETY: a .go path is never inert, regardless of its name. Inert patterns
+    are filename globs, so a root Go test like LICENSE_probe_test.go could
+    match "LICENSE*"-style entries and be silently dropped from ownership —
+    losing the owning package's selection. Reverting this guard (deleting the
+    endswith(".go") check) fails
+    test_root_go_test_with_inert_prefix_filename_is_go_owned.
+    """
+    if path.replace("\\", "/").endswith(".go"):
+        return False
+    return any(glob_match(path, p) for p in polobj.inert_patterns)
+
+
+def hit_pattern(path: str, patterns: list[str]) -> str | None:
+    """Match a changed path against a guard pattern list (always_run).
+
+    Entries ending in "/" use the prefix semantics of under_prefix (the
+    directory itself or any descendant); every other entry is a repo-path
+    glob via glob_match (`*` confined to one segment, `**` recursive), so
+    always_run can express both ".github/scripts/" and
+    ".githooks/check_*.sh". Returns the first matching pattern or None.
+    """
+    for p in patterns:
+        p = p.replace("\\", "/")
+        if p.endswith("/"):
+            if under_prefix(path, [p]):
+                return p
+        elif glob_match(path, p):
+            return p
     return None
 
 
