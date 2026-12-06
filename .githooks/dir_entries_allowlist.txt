@@ -19,5 +19,6 @@
 # from the real tree (agent root 54 files, tools 20 files, mcp 16 files,
 # app 15 files; total 65).
 internal/agent 17
-internal/agent/tools/mcp 5
+# internal/agent/tools/mcp 5 -> removed 2026-12-06 (task #235): the fold left
+# 10 non-test .go files, at the removal threshold.
 internal/app 1
