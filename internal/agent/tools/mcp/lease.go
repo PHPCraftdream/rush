@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp/internal/contextlock"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp/mcpdial"
@@ -777,37 +776,6 @@ func getOrRenewClientOnceForOwner(o *Owner, ctx context.Context, cfg *config.Con
 	}
 	leaseRefTransferred = true
 	return newClientLease(newSession, newCtx, releaseNew, func() { lease.registry.release(lease) }, finish, o, name, cfg, admissionEpoch(admission, o, name)), nil
-}
-
-func pingWithTimeout(ctx context.Context, session *ClientSession, timeout time.Duration) error {
-	timeoutCause := errors.New("mcp ping timeout")
-	pingCtx, cancel := context.WithTimeoutCause(ctx, timeout, timeoutCause)
-	err := session.Ping(pingCtx, nil)
-	errCause := context.Cause(pingCtx)
-	cancel()
-	return maybeTimeoutErr(err, timeout, errCause, timeoutCause)
-}
-
-func newClientLease(session *ClientSession, ctx context.Context, releaseSession, releaseLease func(), finish func(), o *Owner, name string, cfg *config.ConfigStore, epoch uint64) *clientLease {
-	return &clientLease{
-		session: session,
-		ctx:     ctx,
-		release: func() {
-			releaseSession()
-			if releaseLease != nil {
-				releaseLease()
-			}
-			finish()
-			if o != nil {
-				o.endInit()
-			}
-		},
-		owner:      o,
-		name:       name,
-		generation: ownerGeneration(o),
-		epoch:      epoch,
-		cfg:        cfg,
-	}
 }
 
 // currentClientLease admits an operation on the current session without a

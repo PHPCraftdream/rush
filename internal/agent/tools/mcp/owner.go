@@ -823,33 +823,6 @@ func ensureOwner() (*Owner, error) {
 	return acquireImplicit()
 }
 
-// detachSessionLocked removes the published session while the caller holds
-// the server write lease. It takes lifecycleMu before touching owner state.
-func detachSessionLocked(name string) *ClientSession {
-	lifecycleMu.Lock()
-	defer lifecycleMu.Unlock()
-	return detachSessionLifecycleLocked(name)
-}
-
-// detachSessionLifecycleLocked is the lifecycle-locked detach primitive. The
-// caller holds the server lease and lifecycleMu, in that order.
-func detachSessionLifecycleLocked(name string) *ClientSession {
-	session, ok := sessions.Get(name)
-	admissionOwner := owner
-	if ok && session.owner != nil {
-		admissionOwner = session.owner
-	}
-	if admissionOwner != nil {
-		delete(admissionOwner.committedAdmissions, name)
-	}
-	stateOwners.Del(name)
-	if ok {
-		sessions.Del(name)
-		return session
-	}
-	return nil
-}
-
 func closeMCPClient(name string, session *ClientSession) {
 	if session == nil {
 		return
