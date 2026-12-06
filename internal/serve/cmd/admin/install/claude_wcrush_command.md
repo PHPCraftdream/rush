@@ -6,7 +6,7 @@ description: Delegate this task to a rush sub-agent that must work only inside a
 
 ## Mandatory: two phases — the sub-agent does not run tests
 
-**Why:** Concurrent `go test -race` runs have hit Windows `ERROR_COMMITMENT_LIMIT` (errno=1455), while writing costs little memory. Also, an agent previously hung during a revert-check after injecting `lifecycleMu.Lock()` around a disk read in `internal/agent/tools/mcp/init.go`, leaving production code broken. Worktree isolation kept it out of the primary checkout. Keeping execution/revert-checks out of phase 1 prevents this kind of test-induced landmine.
+**Why:** Concurrent `go test -race` runs have hit Windows `ERROR_COMMITMENT_LIMIT` (errno=1455), while writing costs little memory. Also, an agent previously hung during a revert-check after injecting a lock around a disk read in production code, leaving production code broken. Worktree isolation kept it out of the primary checkout. Keeping execution/revert-checks out of phase 1 prevents this kind of test-induced landmine.
 
 ### Phase 1 — write and static checks, in parallel
 
@@ -42,7 +42,7 @@ Context is preserved. Run only checks authorized by the caller's policy; never p
 - **Verification follows caller policy** — CI-only requests remain CI-only; `/wcrush` does not require local build, vet, formatting, or test commands.
 - **Phase-2 verification follows caller policy** — run long phase-2 tests only when explicitly authorized; a CI-only request means do not run them locally. When execution is authorized, honor project memory and concurrency limits and wait for every started process to finish; never detach a child with `&`.
 - **Zero trust:** handover reports are claims, not receipts. The parent personally reviews the diff and tests against the caller's verification policy, one at a time, inside the worktree using wrush.md's checklist.
-- Do not touch `CLAUDE.md`, `.github/workflows/`, or `web/dist/.gitkeep`; do not use `ReportFindings` or the `code-review` skill.
+- Do not touch protected repo files — `CLAUDE.md`, `.github/workflows/`, tracked placeholder/generated files (such as `.gitkeep`), or anything the repo marks do-not-modify; do not use `ReportFindings` or the `code-review` skill.
 
 **`/wrush`'s dedicated git worktree and no-sub-agent-commit/push rule remain in force. The invoking parent owns transfer, commit, and cleanup, only when authorized and after physical process plus relevant batch termination. Do not report integration complete until any explicitly requested, authorized transfer is complete; do not commit or remove the worktree unconditionally. When authorized after these gates, the parent commits only those changes before removing the worktree.**
 
