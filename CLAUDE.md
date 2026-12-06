@@ -352,14 +352,42 @@ the shared-workspace git-safety clause already in your prompt:
 
 | Concern | Fork file |
 |---|---|
-| Atoms / short codes | `internal/cmd/models_atoms.go` |
-| CLI providers (claude/gemini/codex/qwen) | `internal/agent/cliprovider/provider.go` |
-| Ping (incl. CLI providers) | `internal/cmd/ping.go` |
-| Sessions CLI family | `internal/cmd/sessions_*.go` |
-| Slash-command / agent installer | `internal/cmd/claude_init.go`, `claude_del.go` |
-| Slash-command body | `internal/cmd/claude_slash_command.md` |
-| Agent guard rails | `internal/agent/agentguard/` |
-| Stream watchdog | `internal/agent/stream_watchdog.go` |
-| Loop detection | `internal/agent/loop_detection.go` |
+| Atoms / short codes | `internal/serve/cmd/modelctl/models/atoms/models_atoms.go` |
+| CLI providers (claude/gemini/codex/qwen) | `internal/agent/provider/cliprovider/provider.go` |
+| Ping (incl. CLI providers) | `internal/serve/cmd/modelctl/ping/ping.go` |
+| Sessions CLI family | `internal/serve/cmd/sessions/` (`cleanup`, `live`, `report`, `state`, `view`) |
+| Slash-command / agent installer | `internal/serve/cmd/admin/install/claude_init.go`, `claude_del.go` |
+| Slash-command body | `internal/serve/cmd/admin/install/claude_slash_command.yaml` |
+| Agent guard rails | `internal/agent/safety/agentguard/` |
+| Stream watchdog | `internal/agent/runtime/exec/watchdog/stream_watchdog.go` |
+| Loop detection | `internal/agent/runtime/exec/drainctl/loop_guard.go` |
+| Module registry / past moves | `docs/modules.md`, `docs/package-moves.md` |
 | Web UI | `web/` |
 | Pre-push hook | `.githooks/pre-push` |
+
+## Cutting Rules for Extraction Lanes
+
+The directory rule (10 sources + 10 child directories per directory,
+21 files with tests) is enforced by ratchets in `.githooks/`. Sprint 0
+showed that mechanical file moves stop working at a shared-state core
+(`internal/agent`: two lanes moved zero files). Every new extraction
+lane follows these rules (full text: `docs/plans/2026-11-15-sprint0-plan.md`
+§10.4):
+
+1. Cut by state ownership, not by files. The unit is a component: state
+   used only by its methods, plus those methods.
+2. Check before launching (read-only): (a) no other root file reads the
+   candidate's state directly; (b) the port to the rest is at most 12
+   members, listed by name; (c) the receiving directory has room in both
+   ratchets; (d) the file leaves the root entirely. Any "no" → no lane;
+   the candidate goes to the redesign backlog.
+3. A partial extraction that leaves the file in the root is not merged.
+4. At most one new child directory per lane, and only if the parent keeps
+   at least two free slots.
+5. Tests move with their code in the same PR; a test held by a shared root
+   helper stays, with one ledger line saying so.
+6. Folding files inside one package is allowed only where the package is
+   one unit by meaning (like `mcp`), and is reported apart from extraction.
+7. A lane report is a claim. Acceptance: body comparison, tests of direct
+   consumers, revert checks, fork CI on the exact head, merge with
+   `--match-head-commit`.
