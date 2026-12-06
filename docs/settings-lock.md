@@ -5,7 +5,7 @@
 The settings lock lets a user forbid changes to settings while work is in
 progress. Locking stores a PBKDF2-SHA256 password hash in the `sync_rev` key of
 the global or workspace settings document
-(`internal/config/settings_lock.go`: `HashPassword`, `VerifyPassword`,
+(`internal/config/store/settings/settings_lock.go`: `HashPassword`, `VerifyPassword`,
 `LockSettings`, `UnlockSettings`). While a lock hash is present, the write
 guard vetoes protected writes with `ErrSettingsLocked` (or `ErrWrongPassword`
 when a process password is configured and does not match). OAuth token refresh
@@ -14,7 +14,7 @@ exemption mechanisms and are unaffected.
 
 Task #57 adds one narrow exception: a write that arrives through the
 web server's UI-authenticated listener can present a per-call
-`SettingsAuthorityTrustedUI` authority (`internal/config/settings_authority.go`),
+`SettingsAuthorityTrustedUI` authority (`internal/config/model/settings_authority.go`),
 which lifts ONLY the settings-lock veto for that single write call. Everything
 else about the lock — and everything else about the write pipeline — is
 unchanged.
@@ -22,7 +22,7 @@ unchanged.
 ## 2. The write pipeline
 
 `ConfigStore.guardSettingsWriteForAuthority`
-(`internal/config/settings_lock.go`) checks, in order:
+(`internal/config/store/settings/settings_lock.go`) checks, in order:
 
 1. **Reserved keys (always).** Any write touching `sync_rev` or `cache_rev`
    (`reservedSettingsKeys`) is refused for every authority.
@@ -51,16 +51,22 @@ The authority is derived from the transport, and from nothing else:
 - ONLY the standard UI listener (the `uiAuth` server) grants it. On that
   listener every connection passes `Auth.Middleware` — verifying the session
   cookie or Bearer token — before the WebSocket upgrade is accepted.
-- `Server.handleWS` (`internal/serve/server/server.go`) marks only such connections
-  with `Client.trustedSettingsWrite`; the accessor
-  `Client.settingsWriteAuthority()` returns `SettingsAuthorityGuarded` for
+- The trusted-UI gate lives in `hub.NewGate` (`internal/serve/server/hub/gate.go`),
+  the WS gateway the server mounts in `internal/serve/server/server/serve.go`
+  (there is no `Server.handleWS` method anymore). In `newClient` handling,
+  when the gateway's `uiAuth` flag is set — i.e. only on the standard UI
+  listener, where `Auth.Middleware` has already verified the operator's
+  session cookie or Bearer token before the upgrade completed — the gate sets
+  `Client.trustedSettingsWrite = true` on that one connection
+  (`internal/serve/server/hub/gate.go`, UI-auth authority block); the accessor
+  `Client.SettingsWriteAuthority()` returns `SettingsAuthorityGuarded` for
   every other client: policy serve / API listeners, synthetic clients, CLI and
   agent-facing writes, and unauthenticated connections.
 - No JSON field, HTTP header, loopback source address, missing Principal, or
   the WebSocket transport itself can produce the trusted authority. The
-  config-writing WS handlers (`internal/serve/server/handlers_config.go`,
-  `handlers_models.go`, `handlers_providers.go`, `handlers_mcp.go`) simply
-  thread `c.settingsWriteAuthority()` into the store calls, so a guarded
+  config-writing WS handlers (`internal/serve/server/ws/wsconfig/config.go`,
+  `models.go`, `providers.go`) simply
+  thread `c.SettingsWriteAuthority()` into the store calls, so a guarded
   client gets today's behavior with zero policy changes.
 - Holding the full UI token or cookie means operator authority over that
   listener; it is not proof of a physical person.
@@ -84,14 +90,14 @@ machinery as their guarded counterparts and honor the same invariants:
 
 The trusted authority reaches exactly one place: the durable persistence
 seam — the `Persist*WithAuthority` methods on `ConfigStore`
-(`internal/config/store_mcp.go`). All lifecycle decisions are made before it,
+(`internal/config/store/mcpstore/store_mcp.go`). All lifecycle decisions are made before it,
 unchanged.
 
 ## 5. Audit
 
-`config.SettingsEvent` gained a `Source` field (`internal/config/settings_lock.go`).
+`config.SettingsEvent` gained a `Source` field (`internal/config/store/settings/settings.go`).
 It is either `""` (ordinary writes) or the fixed token `"ui"` (trusted-UI
-writes, via `settingsAuditSource` in `internal/config/settings_authority.go`).
+writes, via `settingsAuditSource` in `internal/config/model/settings_authority.go`).
 It never carries secrets, credentials, or user identifiers. The CLI audit sink
 (registered with `config.SetSettingsAuditSink` in `internal/serve/cmd/cli/cmdkit/appopen.go`,
 function `SetSettingsAudit`) records the `source` label alongside `scope` and
@@ -100,8 +106,9 @@ function `SetSettingsAudit`) records the `source` label alongside `scope` and
 ## 6. Guarantees against bypass windows
 
 - The authority is a **per-call parameter** on the `*WithAuthority` write
-  methods (`internal/config/store_write.go`, `store_options.go`,
-  `store_models.go`, `store_oauth.go`, `store_mcp.go`). There is no
+  methods (`internal/config/store/cfgstore/write.go`, `cfgstore/models.go`,
+  `internal/config/store/oauthcred/store_oauth.go`,
+  `internal/config/store/mcpstore/store_mcp.go`). There is no
   process-wide toggle, no context key, and no temporary unlock mode to
   forget to re-arm.
 - The zero value of `SettingsWriteAuthority` is `SettingsAuthorityGuarded`,
@@ -117,13 +124,13 @@ function `SetSettingsAudit`) records the `source` label alongside `scope` and
   itself: zero value is guarded, only trusted-UI lifts the settings-lock
   veto, reserved keys and recent-models rules apply to every authority, and
   the audit source mapping (`""` / `"ui"`).
-- `internal/serve/server/handlers_config_lock_trusted_test.go` — pins that the
+- `internal/serve/server/server/handlers_config_lock_trusted_test.go` — pins that the
   UI-authenticated listener path actually carries the trusted authority into
   config writes under an active lock, and that non-UI transports do not.
 - `internal/agent/tools/mcp/trusted_ui_test.go` — pins the TrustedUI Owner
   variants: lifecycle invariants hold and only the durable persistence call
   carries the trusted authority.
-- `internal/serve/server/handlers_config_lock_test.go` (pre-existing) — pins the
+- `internal/serve/server/ws/wsconfig/handlers_config_lock_test.go` (pre-existing) — pins the
   guarded path: writes under lock are refused exactly as before.
 - `internal/config/settings_lock_exemptions_test.go` (pre-existing) — pins
   the `recent_models.*` and OAuth refresh exemptions that stay.

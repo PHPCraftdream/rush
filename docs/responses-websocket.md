@@ -7,8 +7,8 @@ and a live-smoke checklist for a human to run.
 
 Code: `internal/agent/provider/nettransport/responses_ws*.go` (connections, manager, delta
 chaining), `internal/agent/provider/codexprovider/provider_websocket*.go` (direct
-Codex), `internal/agent/public_responses_websocket.go` (public OpenAI),
-`internal/agent/coordinator_responses_ws.go` (wiring and policy).
+Codex), `internal/agent/runtime/exec/responsesws/public_responses_websocket.go` (public OpenAI),
+`internal/agent/runtime/exec/responsesws/coordinator_responses_ws.go` (wiring and policy).
 
 ## 1. Selection and configuration
 
