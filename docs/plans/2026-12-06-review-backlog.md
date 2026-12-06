@@ -162,3 +162,42 @@ orchestrator: 65 coordinator fields, 27 non-test sources and 528 test files in
   (lines 49-51) resolves its root two levels up from the script, which is
   `docs`, so it points at a non-existent `docs/internal/agent`; the stored
   artifacts `fieldscan.sh` and `perfield_v3.txt` are not tracked.
+
+## 7. README refresh review 2026-12-06 (lane readme, P2 open)
+
+The review of the README refresh returned two P1 findings (login root and the
+`--on-finish` shell claim), fixed in a second round on the same session, and
+four P2 findings left open by the stop rule. Each was checked against the code
+by the reviewer; the two P1 findings were also re-read by the orchestrator.
+
+- `README.md` (worktree and result sections) says `--data-dir` is rejected with
+  `--worktree`; it is accepted and takes precedence over `--isolated-store`
+  (`internal/serve/cmd/run/run_worktree.go:22-57`); empty stdout leaves the
+  previous result in place (`:187-199`); the result section omits `--history`
+  (`internal/serve/cmd/admin/reports/result.go:64-92`).
+- A second application-mode SDK open falls back to a standalone MCP owner, not
+  `ErrOwnerBusy` (`sdk/client.go:197-214`), contrary to the README SDK section.
+- The "WebSocket only" claim for the web server contradicts the mounted REST API
+  (`internal/serve/server/server/serve.go:345-355`).
+- The source-install recipe omits building the web assets (`web/dist` holds only
+  `.gitkeep` in the tree; `web/embed.go:3-14` embeds it); the upgrade section
+  omits Codex's fourth refreshed skill `wcrush`
+  (`internal/serve/cmd/admin/install/cli_refresh.go:145`).
+- Ledger scope: `docs/plans/2026-12-06-readme-ledger.md` counts labels, not a
+  complete inventory of README claims; catalog entries, relative links and
+  remote URLs are not individually checked.
+- Second README review (after the P1 fixes) found no P0/P1; its one "blocking"
+  remark is a documentation edge, recorded as P2 by the stop rule: the README
+  says the agent's `bash` tool always runs through the embedded interpreter with
+  the full guard policy, but a foreground command matching
+  `permissions.run.lock_wrap` passes the preflight guards and is then launched
+  as literal argv without the interpreter (`internal/app/app.go:402-405`,
+  `internal/agent/tools/bash.go:139-162,219-238`,
+  `internal/kit/sys/machinelock/lock.go:268-274`). Soften "always" when the
+  README is next touched. The ledger's SDK row should read "falls back to a
+  standalone MCP owner" and its open-P2 list should carry the reviewer's source
+  citations (`docs/plans/2026-12-06-readme-ledger.md:574-579`).
+- Terminology: `README.md` lines 54, 902 and 937 call `charmbracelet/crush`
+  "upstream". Operator rule of 2026-12-06: upstream is our own repository and
+  `charmbracelet/crush` is forgotten; reword those mentions (for example "the
+  original project this one was forked from") in the next README touch.
