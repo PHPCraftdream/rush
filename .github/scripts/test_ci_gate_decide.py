@@ -17,7 +17,13 @@ class DecideTests(unittest.TestCase):
     def args(self,**kw):
         d=dict(event_name="pull_request",base_ref="feature",labels=[],mode="tier1",needed_job_results=dict(GOOD),validated_sha=SHA,current_sha=SHA,validated_base_sha=SHA,current_base_sha=SHA,expected_jobs=list(GOOD)); d.update(kw); return d
     def test_transition_table(self):
-        cases=[("task tier1",{},"pass"),("main unlabeled tier1",dict(base_ref="main"),"pass"),("main labeled full",dict(base_ref="main",labels=["full-ci"],mode="full"),"pass"),("main labeled tier1",dict(base_ref="main",labels=["full-ci"]),"fail"),("push main full",dict(event_name="push",base_ref="main",mode="full"),"pass"),("push main tier1",dict(event_name="push",base_ref="main"),"fail"),("stale head",dict(current_sha="b"*40),"fail"),("stale base",dict(current_base_sha="b"*40),"fail"),("empty expected",dict(expected_jobs=[]),"fail"),("bad mode",dict(mode="invalid"),"fail"),("needed job skipped",dict(needed_job_results={"plan":"success","checks":"skipped"}),"fail"),("draft labeled full",dict(base_ref="main",labels=["full-ci"],mode="full",draft=True),"pass"),("draft without label",dict(base_ref="main",draft=True),"pass"),("unrelated label event",dict(base_ref="main",event_action="labeled",event_label="bug",expected_jobs=[]),"pass")]
+        # Revert-check (exact-full contract): ci_gate_decide.py decide() — the
+        # removed `main_push requires full` rule (block between the main_pr
+        # label check and the PR SHA checks before the cipolicy2 edit). A
+        # plain push to main with a tier1 plan now passes; re-adding the
+        # main-push force-full rule ("push main tier1" -> fail) or breaking
+        # the PR-label rule fails this table.
+        cases=[("task tier1",{},"pass"),("main unlabeled tier1",dict(base_ref="main"),"pass"),("main labeled full",dict(base_ref="main",labels=["full-ci"],mode="full"),"pass"),("main labeled tier1",dict(base_ref="main",labels=["full-ci"]),"fail"),("push main tier1",dict(event_name="push",base_ref="main",mode="tier1"),"pass"),("push main full",dict(event_name="push",base_ref="main",mode="full"),"pass"),("stale head",dict(current_sha="b"*40),"fail"),("stale base",dict(current_base_sha="b"*40),"fail"),("empty expected",dict(expected_jobs=[]),"fail"),("bad mode",dict(mode="invalid"),"fail"),("needed job skipped",dict(needed_job_results={"plan":"success","checks":"skipped"}),"fail"),("draft labeled full",dict(base_ref="main",labels=["full-ci"],mode="full",draft=True),"pass"),("draft without label",dict(base_ref="main",draft=True),"pass"),("unrelated label event",dict(base_ref="main",event_action="labeled",event_label="bug",expected_jobs=[]),"pass")]
         for name,changes,want in cases:
             with self.subTest(name=name): self.assertEqual(gate.decide(**self.args(**changes))["verdict"],want)
     def test_exact_red_reason_and_stale_revision(self):
@@ -29,60 +35,50 @@ class DecideTests(unittest.TestCase):
         r=gate.decide("pull_request","main",[],"bad",{},None,None,expected_jobs=[],plan_valid=False,event_action="unlabeled",event_label="bug")
         self.assertEqual(r["verdict"],"pass"); self.assertIn("Ignored unrelated",r["reason"])
 
-class DirectiveTests(unittest.TestCase):
-    def test_commit_message_directives(self):
-        positives = [
-            "CI: full",
-            "ci: FULL",
-            "  CI:full  ",
-            "heading\nCI: full",
-            "subject\n\nbody\nCI: full",
-            "CI: full\r",
-            "first commit\nsecond commit\nCI: full",
-        ]
-        negatives = [
-            "",
-            "CI: full-suite",
-            "Please run CI: full",
-            "fullest",
-            "CI: fullest",
-            "# CI: full",
-            "\n",
-            "CI: fullx",
-            "normal commit",
-            "second\vCI: full",
-            "CI: full\v",
-        ]
-        for message in positives:
-            with self.subTest(message=message):
-                self.assertTrue(gate.commit_requests_full(message))
-        for message in negatives:
-            with self.subTest(message=message):
-                self.assertFalse(gate.commit_requests_full(message))
+class ExplicitFullTriggerTests(unittest.TestCase):
+    # Revert-check (exact-full contract): the explicit triggers live in
+    # ci.yml's `choose validation lane` step (full-ci label on main-bound PRs
+    # and workflow_dispatch full=true -> --force-full) and in
+    # ci_gate_decide.py promote_plan(force_full=True), which expands the plan
+    # to the full per-OS inventory with native_required=true. Positive:
+    # force_full promotes a tier1 plan to full with full coverage flags.
+    # Negative: without force_full and with a tier1 plan, no promotion --
+    # explicit triggers only.
+    def test_force_full_promotes_tier1_plan_to_full_inventory(self):
+        import tomllib
+        policy_path=pathlib.Path(__file__).resolve().parents[1]/"ci-policy.toml"
+        with open(policy_path,"rb") as f: policy=tomllib.load(f)
+        plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":False},"head":SHA,"base":SHA}
+        graphs={}
+        for os_name in gate.OS_NAMES:
+            graphs[os_name]=type("G",(),{"packages":{p:{"owner":p} for p in FULL_PACKAGES}})()
+        out=gate.promote_plan(plan,graphs,policy,True)
+        self.assertEqual(out["mode"],"full")
+        self.assertTrue(out["native_required"]["required"])
+        for os_name in gate.OS_NAMES:
+            self.assertEqual([x["package"] for x in out["per_os"][os_name]],FULL_PACKAGES)
+        plan2={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":False},"head":SHA,"base":SHA}
+        out2=gate.promote_plan(plan2,graphs,policy,False)
+        self.assertEqual(out2["mode"],"tier1")
 
-    def test_full_directive_cli_queries_git_and_writes_output(self):
-        with tempfile.TemporaryDirectory() as td:
-            output=pathlib.Path(td)/"github-output"
-            args=type("A",(),{"base":"base-sha","head":"head-sha"})()
-            for text, expected in (("subject\n\nCI: full\nother commit", "true"), ("subject\n\nordinary\vCI: full", "false")):
-                result=type("R",(),{"stdout":text})()
-                with self.subTest(expected=expected), patch.object(gate.subprocess,"run",return_value=result) as run, patch.dict("os.environ",{"GITHUB_OUTPUT":str(output)},clear=True), patch("builtins.print") as printed:
-                    output.write_text("")
-                    gate.full_directive_cli(args)
-                    run.assert_called_once_with(["git","log","--format=%B","base-sha..head-sha"],check=True,capture_output=True,text=True)
-                    printed.assert_called_once_with(expected)
-                    self.assertEqual(output.read_text(),f"full_directive={expected}\n")
-    def test_full_directive_cli_subcommand_dispatch_false_and_true(self):
-        with tempfile.TemporaryDirectory() as td:
-            output=pathlib.Path(td)/"github-output"
-            for text, expected in (("ordinary", "false"), ("subject\nCI: full", "true")):
-                result=type("R",(),{"stdout":text})()
-                with self.subTest(expected=expected), patch.object(gate.subprocess,"run",return_value=result) as run, patch.dict("os.environ",{"GITHUB_OUTPUT":str(output)},clear=True), patch.object(sys,"argv",[str(FILE),"full-directive","--base","base-sha","--head","head-sha"]), patch("builtins.print") as printed:
-                    output.write_text("")
-                    self.assertEqual(gate.main(),0)
-                    run.assert_called_once_with(["git","log","--format=%B","base-sha..head-sha"],check=True,capture_output=True,text=True)
-                    printed.assert_called_once_with(expected)
-                    self.assertEqual(output.read_text(),f"full_directive={expected}\n")
+    # Revert-check (exact-full contract): ci_gate_decide.py decide() retains
+    # the PR full-ci label rule (`main_pr and FULL_LABEL in labels and mode
+    # != "full"` -> NO_FULL). A main PR claiming full without the label
+    # still fails with the exact NO_FULL reason; deleting the rule fails
+    # this test. The workflow_dispatch full trigger is exercised in ci.yml's
+    # lane step; the CI: full commit directive route was REMOVED (the
+    # commit_requests_full helper no longer exists in ci_gate_decide.py).
+    def test_full_ci_label_remains_required_for_full_main_pr(self):
+        args=dict(event_name="pull_request",base_ref="main",labels=["full-ci"],mode="tier1",needed_job_results=dict(GOOD),validated_sha=SHA,current_sha=SHA,validated_base_sha=SHA,current_base_sha=SHA,expected_jobs=list(GOOD))
+        r=gate.decide(**args)
+        self.assertEqual(r["verdict"],"fail"); self.assertEqual(r["reason"],gate.NO_FULL)
+        args["mode"]="full"
+        r=gate.decide(**args)
+        self.assertEqual(r["verdict"],"pass")
+
+    def test_commit_directive_helpers_are_gone(self):
+        self.assertFalse(hasattr(gate,"commit_requests_full"))
+        self.assertFalse(hasattr(gate,"full_directive_cli"))
 
 
 class JobPlanTests(unittest.TestCase):
@@ -95,7 +91,7 @@ class JobPlanTests(unittest.TestCase):
         plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":True},"head":SHA,"base":SHA}
         with tempfile.TemporaryDirectory() as td:
             pp=pathlib.Path(td)/"p.json"; out=pathlib.Path(td)/"out.json"; pp.write_text(json.dumps(plan)); args=type("A",(),{"plan":str(pp),"graph_dir":td,"force_full":False,"policy":str(pathlib.Path(td)/"policy"),"base":SHA,"head":SHA,"output":str(out)})()
-            with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":""})()),patch.dict("os.environ",{},clear=True),patch.object(gate,"MACOS_LANE_ENABLED",True): gate.prepare_cli(args)
+            with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":b""})()),patch.dict("os.environ",{},clear=True),patch.object(gate,"MACOS_LANE_ENABLED",True): gate.prepare_cli(args)
             result=json.loads(out.read_text())
             self.assertEqual(result["expected_outputs"]["mode"],"tier1"); self.assertTrue(result["expected_outputs"]["macos_needed"]); self.assertTrue(result["expected_outputs"]["windows_needed"])
     def test_macos_lane_is_off_by_default(self):
@@ -105,7 +101,7 @@ class JobPlanTests(unittest.TestCase):
             plan={"schema_version":1,"mode":plan_mode,"per_os":{"linux":[],"darwin":[{"package":MODULE+"/internal/store/db"}],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":native},"head":SHA,"base":SHA}
             with tempfile.TemporaryDirectory() as td:
                 pp=pathlib.Path(td)/"p.json"; out=pathlib.Path(td)/"out.json"; pp.write_text(json.dumps(plan)); args=type("A",(),{"plan":str(pp),"graph_dir":td,"force_full":False,"policy":str(pathlib.Path(td)/"policy"),"base":SHA,"head":SHA,"output":str(out)})()
-                with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":""})()),patch.dict("os.environ",{},clear=True),patch.object(gate,"MACOS_LANE_ENABLED",False): gate.prepare_cli(args)
+                with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":b""})()),patch.dict("os.environ",{},clear=True),patch.object(gate,"MACOS_LANE_ENABLED",False): gate.prepare_cli(args)
                 result=json.loads(out.read_text())
                 self.assertFalse(result["expected_outputs"]["macos_needed"],native)
                 self.assertEqual(result["expected_outputs"]["windows_needed"],native or bool(plan["per_os"]["windows"]))
@@ -126,9 +122,44 @@ class JobPlanTests(unittest.TestCase):
         plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":False},"heavy_allowed":False,"cheap_only":True,"head":SHA,"base":SHA}
         with tempfile.TemporaryDirectory() as td:
             pp=pathlib.Path(td)/"p.json"; out=pathlib.Path(td)/"out.json"; pp.write_text(json.dumps(plan)); args=type("A",(),{"plan":str(pp),"graph_dir":td,"force_full":False,"policy":str(pathlib.Path(td)/"policy"),"base":SHA,"head":SHA,"output":str(out)})()
-            with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":""})()),patch.dict("os.environ",{},clear=True): gate.prepare_cli(args)
+            with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":b""})()),patch.dict("os.environ",{},clear=True): gate.prepare_cli(args)
             result=json.loads(out.read_text())
             self.assertTrue(result["expected_outputs"]["heavy_allowed"])
+
+        # Revert-check: ci_gate_decide.py prepare_cli web_changed computation
+    # (`any(x.startswith("web/") for x in changed)`, OR-ed with full).
+    # Web changes set web_changed=true even in tier1 so the ci.yml `web` job
+    # (ci.yml web job `needs.plan.outputs.web_changed == 'true'`) runs;
+    # non-web changes keep it false. Breaking the prefix check or the OR
+    # fails this test.
+    def test_web_changes_set_web_changed(self):
+        for changed,want in ((b"web/src/app.ts\0other.txt","true"),(b"internal/agent/x.go\0README.md","false")):
+            with self.subTest(changed=changed,want=want):
+                plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":False},"head":SHA,"base":SHA}
+                with tempfile.TemporaryDirectory() as td:
+                    pp=pathlib.Path(td)/"p.json"; out=pathlib.Path(td)/"out.json"; pp.write_text(json.dumps(plan)); args=type("A",(),{"plan":str(pp),"graph_dir":td,"force_full":False,"policy":str(pathlib.Path(td)/"policy"),"base":"basesha","head":"headsha","output":str(out)})()
+                    with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":changed})()),patch.dict("os.environ",{},clear=True): gate.prepare_cli(args)
+                    result=json.loads(out.read_text())
+                    self.assertEqual(str(result["expected_outputs"]["web_changed"]).lower(),want)
+
+    # Revert-check: ci_gate_decide.py prepare_cli changed-parsing block —
+    # the NUL-separated `git diff --name-only -z` invocation plus UTF-8
+    # decoding of the raw bytes (ci_gate_decide.py, the `raw.decode(...)
+    # .split("\\0")` line inside `if args.base and args.head:`). A non-ASCII
+    # web path must set web_changed=true verbatim: the old plain
+    # `--name-only` output applies core.quotePath, emitting the quoted form
+    # "web/src/caf\\303\\251.ts" which still startswith("web/") only by luck
+    # of the prefix, but a text=True locale decode (cp1252 on Windows
+    # runners) mangles or errors on the bytes; dropping "-z"+split or
+    # reverting to text=True makes this test fail (mocked stdout is raw
+    # UTF-8 bytes exactly as git emits them under -z).
+    def test_web_changed_non_ascii_path_nul_separated(self):
+        plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":False},"head":SHA,"base":SHA}
+        with tempfile.TemporaryDirectory() as td:
+            pp=pathlib.Path(td)/"p.json"; out=pathlib.Path(td)/"out.json"; pp.write_text(json.dumps(plan)); args=type("A",(),{"plan":str(pp),"graph_dir":td,"force_full":False,"policy":str(pathlib.Path(td)/"policy"),"base":"basesha","head":"headsha","output":str(out)})()
+            with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":"web/src/café.ts\0other.txt".encode("utf-8")})()),patch.dict("os.environ",{},clear=True): gate.prepare_cli(args)
+            result=json.loads(out.read_text())
+            self.assertTrue(result["expected_outputs"]["web_changed"])
 
     def assignment(self,packages=None):
         packages=FULL_PACKAGES if packages is None else packages

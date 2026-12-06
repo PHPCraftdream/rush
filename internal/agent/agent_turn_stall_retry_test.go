@@ -1,7 +1,10 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -9,6 +12,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	"github.com/stretchr/testify/require"
 )
 
@@ -145,3 +149,65 @@ func promptHasToolResultText(prompt fantasy.Prompt, text string) bool {
 }
 
 var _ fantasy.LanguageModel = (*stallRetryToolModel)(nil)
+
+// TestProviderStreamDecoratorStampsPerStreamCall drives the runTurn model
+// decorator's Stream twice under the fake stall clock — first at t0, second
+// at t0+5m — then captures the synchronous stall warning at t0+11m and
+// asserts provider_stream_age_ms == 6m (age from the LAST provider Stream
+// stamp at t0+5m) while turn_age_ms == 11m (age from the turn-open stamp at
+// t0). The clock is a standalone, never-registered &drainctl.StallClock{},
+// so the process-wide sampler can never see it and the capture is fully
+// synchronous and deterministic.
+//
+// Revert checks (DO NOT RUN): remove the decorator's per-Stream
+// MarkStreamOpened and provider_stream_age_ms falls back to the outer stamp
+// below — 11m instead of 6m; omit MarkTurnOpened and turn_age_ms is -1
+// (never opened) instead of 11m.
+func TestProviderStreamDecoratorStampsPerStreamCall(t *testing.T) {
+	t0 := time.Now()
+	set := drainctl.InstallFakeStallNow(t)
+	set(t0)
+	log.SetLogDirForTest(t, t.TempDir())
+	t.Cleanup(drainctl.StallWaitDumps)
+
+	clock := &drainctl.StallClock{}
+	clock.MarkProgress()
+	clock.MarkByte()
+	clock.SetPhase("internal", "preamble", "")
+	clock.MarkTurnOpened()
+
+	var model stallRetryToolModel
+	decorated := providerStreamModel{LanguageModel: &model, stall: clock}
+	// Old outer-turn stamp: taken once at t0 before step preparation. The
+	// decorator must supersede it per provider Stream call.
+	clock.MarkStreamOpened()
+	titleCall := fantasy.Call{Prompt: fantasy.Prompt{{Role: fantasy.MessageRoleSystem, Content: []fantasy.MessagePart{fantasy.TextPart{Text: "give me a short title"}}}}}
+	_, err := decorated.Stream(t.Context(), titleCall)
+	require.NoError(t, err)
+	set(t0.Add(5 * time.Minute))
+	_, err = decorated.Stream(t.Context(), titleCall)
+	require.NoError(t, err)
+
+	set(t0.Add(11 * time.Minute))
+	var buf bytes.Buffer
+	prevHandler := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prevHandler) })
+	drainctl.StallSamplerCheck("sess-decorator-age", clock)
+	drainctl.StallWaitDumps()
+
+	var rec map[string]any
+	found := false
+	for _, line := range bytes.Split(bytes.TrimRight(buf.Bytes(), "\n"), []byte("\n")) {
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue
+		}
+		if m["session_id"] == "sess-decorator-age" && m["provider_stream_age_ms"] != nil {
+			rec, found = m, true
+		}
+	}
+	require.True(t, found, "no structured turn-stall warning captured, got:\n%s", buf.String())
+	require.Equal(t, float64(6*time.Minute/time.Millisecond), rec["provider_stream_age_ms"], "provider stream age must be measured from the LAST decorator Stream stamp")
+	require.Equal(t, float64(11*time.Minute/time.Millisecond), rec["turn_age_ms"], "turn age must be measured from the arm-time turn-open stamp")
+}
