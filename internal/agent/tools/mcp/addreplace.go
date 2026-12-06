@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"sync"
 
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -823,84 +822,4 @@ func addServerWithInitializerAndPersistenceForOwner(
 		return fmt.Errorf("failed to persist MCP server %q: %w", name, commitUncertainty)
 	}
 	return nil
-}
-
-func discardPreparedClient(admission *serverAdmission) *ClientSession {
-	if admission == nil || admission.prepared == nil {
-		return nil
-	}
-	prepared := admission.prepared
-	admission.prepared = nil
-	return prepared.session
-}
-
-// rollbackAddedServer removes only the server instance represented by the
-// exact add transaction. Callers hold the per-server write lease, so a newer
-// same-name transaction cannot be removed by a stale rollback. Its detached
-// session is retired and closed after that lease is released. Owner.Close may
-// be closing; the exact pending transaction is still safe to clean up.
-func rollbackAddedServer(o *Owner, cfg *config.ConfigStore, name string, admission *serverAdmission, transaction *addTransaction) *ClientSession {
-	if admission == nil || admission.owner != o || admission.name != name || transaction == nil ||
-		transaction.hasUserMutation() || transaction.isDurable() {
-		return nil
-	}
-	lifecycleMu.Lock()
-	valid := rollbackAdmissionValidLocked(o, cfg, name, admission, transaction, true)
-	expectedRevision := admission.mcpRevision
-	if expectedRevision == 0 {
-		expectedRevision = cfg.SnapshotMCPAdmission(name).MCPRevision
-	}
-	if !valid {
-		lifecycleMu.Unlock()
-		return nil
-	}
-	lifecycleMu.Unlock()
-	if _, removed := cfg.RemoveMCPIfCurrent(name, transaction.mcpConfig, expectedRevision); !removed {
-		return nil
-	}
-	lifecycleMu.Lock()
-	if !rollbackAdmissionValidLocked(o, cfg, name, admission, transaction, false) {
-		lifecycleMu.Unlock()
-		return nil
-	}
-	detached := detachSessionLifecycleLocked(name)
-	canceled := o.invalidateServerLocked(name)
-	clearAdvertised(name)
-	states.Del(name)
-	lifecycleMu.Unlock()
-	for _, cancel := range canceled {
-		cancel()
-	}
-	return detached
-}
-
-func rollbackAdmissionValidLocked(
-	o *Owner,
-	cfg *config.ConfigStore,
-	name string,
-	admission *serverAdmission,
-	transaction *addTransaction,
-	configPresent bool,
-) bool {
-	if !o.standalone && (owner != o || o.generation != admission.generation) ||
-		o.serverEpochs[name] != admission.epoch || o.pendingGlobalAdds[name] != transaction {
-		return false
-	}
-	currentSession, sessionExists := sessions.Get(name)
-	if admission.publishedSession != nil {
-		if !sessionExists || currentSession != admission.publishedSession {
-			return false
-		}
-	} else if sessionExists {
-		return false
-	}
-	if !configPresent {
-		_, exists := cfg.MCPConfig(name)
-		return !exists
-	}
-	if admission.mcpRevision != 0 && cfg.SnapshotMCPAdmission(name).MCPRevision != admission.mcpRevision {
-		return false
-	}
-	currentConfig, exists := cfg.MCPConfig(name)
-	return exists && reflect.DeepEqual(currentConfig, transaction.mcpConfig)
 }
