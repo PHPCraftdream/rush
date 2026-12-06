@@ -14,8 +14,10 @@
 # Counts taken from docs/plans/2026-11-15-sprint0-plan.md stage A1b
 # (gate V7).
 # 939 -> removed 2026-11-17: EX-0B pass B1 moved provider bodies to providers_component.go; coordinator_providers.go now 792.
-internal/agent/tools/mcp/addreplace.go 906
-internal/agent/tools/mcp/lease.go 902
+# internal/agent/tools/mcp/addreplace.go 906 -> removed 2026-12-06: task #235
+# fold moved the rollback/discard family out; the file is now 825 lines.
+# internal/agent/tools/mcp/lease.go 902 -> removed 2026-12-06: task #235 fold
+# moved pingWithTimeout/newClientLease to session.go; the file is now 870.
 internal/agent/tools/mcp/state_regression_mutation_test.go 911
 # internal/app/app_run_reviewer_evidence.go dropped under the 900-line limit.
 # internal/config/load_providers.go 910 -> 650/271: the D2-3 tail split defaultModelSelection/unverifiedPassthroughModel/ConfigureSelectedModels into load_providers_apply.go; row retired.

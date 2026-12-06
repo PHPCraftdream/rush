@@ -3,13 +3,12 @@ package mcp
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
-	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
-	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 )
 
 // serverAdmission pins one owner generation and one server epoch. Its init
@@ -545,320 +544,252 @@ func (o *Owner) cancelServerCandidates(name string) {
 	}
 }
 
-// mcpReloadAfterSuccessHook is a deterministic test seam for the boundary
-// between a successful disk reload and uncertainty finalization.
-var mcpReloadAfterSuccessHook func()
+// ErrMCPConfigUncertain reports that a committed config mutation has not yet
+// been reconciled with a successful disk reload.
+var ErrMCPConfigUncertain = errors.New("mcp: config mutation outcome is uncertain")
 
-var mcpInitTestHooks struct {
-	sync.Mutex
-	afterWaitGroupDone            func()
-	beforeSkippedAdmission        func(string, config.MCPAdmissionSnapshot)
-	beforeAdmissionTurn           func(string)
-	beforeAdmissionFinalValidate  func(string)
-	afterAdmissionFinalRevalidate func(string)
-	beforeCloseRequest            func(*Owner)
-}
-
-func runBeforeAdmissionTurn(name string) {
-	mcpInitTestHooks.Lock()
-	hook := mcpInitTestHooks.beforeAdmissionTurn
-	mcpInitTestHooks.Unlock()
-	if hook != nil {
-		hook(name)
+func (o *Owner) isUncertain(cfg *config.ConfigStore, name string) bool {
+	if cfg == nil {
+		return false
 	}
+	_, uncertain := cfg.MCPUncertaintyVersion(name)
+	return uncertain
 }
 
-func runBeforeAdmissionFinalValidate(name string) {
-	mcpInitTestHooks.Lock()
-	hook := mcpInitTestHooks.beforeAdmissionFinalValidate
-	mcpInitTestHooks.Unlock()
-	if hook != nil {
-		hook(name)
+type uncertaintyReloadToken struct {
+	owner    *Owner
+	cfg      *config.ConfigStore
+	versions map[string]uint64
+}
+
+func (o *Owner) captureUncertainty(cfg *config.ConfigStore, names ...string) (*uncertaintyReloadToken, bool) {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	if !o.isCurrentLocked() || cfg == nil {
+		return nil, false
 	}
-}
-
-func runAfterAdmissionFinalRevalidate(name string) {
-	mcpInitTestHooks.Lock()
-	hook := mcpInitTestHooks.afterAdmissionFinalRevalidate
-	mcpInitTestHooks.Unlock()
-	if hook != nil {
-		hook(name)
+	versions := cfg.MCPUncertaintyVersions(names...)
+	if len(versions) == 0 {
+		return nil, false
 	}
+	return &uncertaintyReloadToken{owner: o, cfg: cfg, versions: versions}, true
 }
 
-func runBeforeCloseRequest(owner *Owner) {
-	mcpInitTestHooks.Lock()
-	hook := mcpInitTestHooks.beforeCloseRequest
-	mcpInitTestHooks.Unlock()
-	if hook != nil {
-		hook(owner)
+// reloadWithUncertaintyToken performs the disk read outside lifecycleMu and
+// every server lease. MCP admission includes the resolver and source identity
+// from the store-wide snapshot, so a targeted read cannot safely clear a
+// fence. Reload errors therefore remain fail-closed. The version check
+// prevents a new fence raised while the disk read was in flight from being
+// cleared accidentally.
+func reloadWithUncertaintyToken(ctx context.Context, token *uncertaintyReloadToken) error {
+	if token == nil || token.owner == nil || token.cfg == nil {
+		return ErrMCPConfigUncertain
 	}
-}
-
-// withMCPAdmissionFinalTurn revalidates the pinned source token before taking
-// lifecycleMu, then verifies its bytes at the final publication boundary.
-func withMCPAdmissionFinalTurn(ctx context.Context, name string, guard config.MCPAdmissionGuard, mutate func() error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := token.cfg.ReloadFromDisk(ctx); err != nil {
 		return err
 	}
-	runBeforeAdmissionTurn(name)
-	runBeforeAdmissionFinalValidate(name)
-	if err := ctx.Err(); err != nil {
-		return err
+	if mcpReloadAfterSuccessHook != nil {
+		mcpReloadAfterSuccessHook()
 	}
-	if err := guard.RevalidateCurrentContext(ctx); err != nil {
-		return err
-	}
-	runAfterAdmissionFinalRevalidate(name)
-	if !lifecycleMu.LockContext(ctx, true) {
-		if err := ctx.Err(); err != nil {
-			return err
+	for name := range token.versions {
+		if _, ok := token.cfg.MCPUncertaintyVersion(name); ok {
+			return ErrMCPConfigUncertain
 		}
-		return context.Canceled
 	}
-	defer lifecycleMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := guard.FinalValidateCurrentContext(ctx); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return mutate()
+	token.owner.reconcilePublishedSessions(token.cfg)
+	return nil
 }
 
-const maxAdmissionRetries = 2
-
-func admissionRetriesExhausted(attempt int) bool {
-	return attempt+1 >= maxAdmissionRetries
-}
-
-func initClientAdmittedWithRetry(
-	ctx context.Context,
-	cfg *config.ConfigStore,
-	name string,
-	m config.MCPConfig,
-	resolver config.VariableResolver,
-	admission *serverAdmission,
-) error {
-	for attempt := 0; attempt < maxAdmissionRetries; attempt++ {
-		err := initClientAdmitted(admission.ctx, cfg, name, m, resolver, admission)
-		if !errors.Is(err, config.ErrMCPMutationStale) {
-			return err
-		}
-		if ctx.Err() != nil || admissionRetriesExhausted(attempt) {
-			cleanupFailedAdmission(admission, err)
-			return err
-		}
-		if refreshErr := refreshAdmissionStore(ctx, cfg); refreshErr != nil {
-			cleanupFailedAdmission(admission, refreshErr)
-			return refreshErr
-		}
-
-		next, nextConfig, nextResolver, retryErr := retryAdmission(ctx, cfg, name, admission.owner)
-		if retryErr != nil {
-			cleanupFailedAdmission(admission, retryErr)
-			return retryErr
-		}
-		if next == nil {
-			return nil
-		}
-		admission = next
-		m = nextConfig
-		resolver = nextResolver
-	}
-	return config.ErrMCPMutationStale
-}
-
-func refreshAdmissionStore(ctx context.Context, cfg *config.ConfigStore) error {
-	if cfg == nil || cfg.WorkingDir() == "" {
+// reconcileUncertainty reloads the consuming store only when this owner has
+// an uncertainty fence for name. The reload is deliberately outside
+// lifecycleMu and every server lease.
+func (o *Owner) reconcileUncertainty(ctx context.Context, cfg *config.ConfigStore, name string) error {
+	token, uncertain := o.captureUncertainty(cfg, name)
+	if !uncertain {
 		return nil
 	}
-	return cfg.ReloadFromDisk(ctx)
+	return reloadWithUncertaintyToken(ctx, token)
 }
 
-func retryAdmission(
-	ctx context.Context,
-	cfg *config.ConfigStore,
-	name string,
-	o *Owner,
-) (*serverAdmission, config.MCPConfig, config.VariableResolver, error) {
-	lease := serverLeaseFor(name)
-	if !lease.lockContext(ctx, true) {
-		return nil, config.MCPConfig{}, nil, ctx.Err()
+// reconcileAllUncertainty performs one reload for a full initialization when
+// any server is fenced. Each captured fence is cleared only if it survived
+// unchanged through the successful reload.
+func (o *Owner) reconcileAllUncertainty(ctx context.Context, cfg *config.ConfigStore) error {
+	token, uncertain := o.captureUncertainty(cfg)
+	if !uncertain {
+		return nil
 	}
-	snapshot := cfg.SnapshotMCPAdmission(name)
-	if !snapshot.Exists {
-		lease.Unlock()
-		return nil, config.MCPConfig{}, nil, fmt.Errorf("mcp '%s' not found in configuration", name)
-	}
-	if snapshot.MCPConfig.Disabled {
-		skipped, err := transitionSkippedMCP(ctx, o, cfg, name, snapshot)
-		lease.Unlock()
-		skipped.finish()
-		return nil, config.MCPConfig{}, nil, err
-	}
-	next, err := o.admitServerForConfig(ctx, cfg, name, snapshot.MCPConfig, true)
-	if err == nil {
-		next.mcpAdmission = snapshot
-		next.mcpRevision = snapshot.MCPRevision
-		next.resolverRevision = snapshot.ResolverRevision
-	}
-	lease.Unlock()
-	if err != nil {
-		return nil, config.MCPConfig{}, nil, err
-	}
-	return &next, snapshot.MCPConfig, snapshot.Resolver, nil
+	return reloadWithUncertaintyToken(ctx, token)
 }
 
-func ownerGeneration(o *Owner) uint64 {
-	if o == nil {
-		return 0
-	}
-	return o.generation
-}
-
-func admissionEpoch(admission *serverAdmission, o *Owner, name string) uint64 {
-	if admission != nil {
-		if admission.committedName != "" {
-			return admission.committedEpoch
-		}
-		return admission.epoch
-	}
-	if o == nil {
-		return 0
+// ReloadAndReconcileMCPConfig owns the reload boundary. It captures the
+// current owner's uncertainty versions before reading disk and clears only
+// versions unchanged by the time the successful reload is finalized.
+func ReloadAndReconcileMCPConfig(ctx context.Context, cfg *config.ConfigStore) error {
+	if cfg == nil {
+		return errors.New("mcp: nil config store")
 	}
 	lifecycleMu.Lock()
-	defer lifecycleMu.Unlock()
-	return o.serverEpochs[name]
-}
-
-func setState(name string, state State, err error, client *ClientSession, counts Counts) {
-	info := ClientInfo{
-		Name:   name,
-		State:  state,
-		Error:  err,
-		Client: client,
-		Counts: counts,
+	current := owner
+	lifecycleMu.Unlock()
+	var token *uncertaintyReloadToken
+	if current != nil {
+		captured, _ := current.captureUncertainty(cfg)
+		token = captured
 	}
-	if state == StateConnected {
-		info.ConnectedAt = time.Now()
-	}
-	states.Set(name, info)
-	stateOwners.Del(name)
-}
-
-func setAdmissionState(admission *serverAdmission, state State, err error, client *ClientSession, counts Counts) {
-	if admission == nil {
-		return
-	}
-	setState(admission.name, state, err, client, counts)
-	stateOwners.Set(admission.name, admission)
-}
-
-// updateState updates the state of an MCP client and publishes an event.
-func updateState(name string, state State, err error, client *ClientSession, counts Counts) {
-	setState(name, state, err, client, counts)
-	publishStateEvent(name, state, err, counts)
-}
-
-func updateAdmissionState(admission *serverAdmission, state State, err error, client *ClientSession, counts Counts) {
-	if admission == nil {
-		updateState("", state, err, client, counts)
-		return
-	}
-	if admission.mutationResult != nil {
-		mutation := admission.mutationResult
-		var event Event
-		var publish bool
-		publicationErr := admission.cfg.WithCurrentMCPMutation(*mutation, func() error {
-			event, publish = admissionStateEventUnpinned(admission, state, err, client, counts)
-			return nil
-		})
-		if publicationErr == nil && publish {
-			publishEvent(pubsub.UpdatedEvent, event)
+	if token == nil {
+		if ctx == nil {
+			ctx = context.Background()
 		}
+		if err := cfg.ReloadFromDisk(ctx); err != nil {
+			return err
+		}
+		if current != nil {
+			current.reconcilePublishedSessions(cfg)
+		}
+		return nil
+	}
+	return reloadWithUncertaintyToken(ctx, token)
+}
+
+// ReloadAndReconcileMCPConfig owns the reload boundary. It captures the
+// current owner's uncertainty versions before reading disk and clears only
+// versions unchanged by the time the successful reload is finalized.
+// A nil receiver resolves the process-current owner exactly like the
+// package-level ReloadAndReconcileMCPConfig function, so callers holding an
+// optional owner can call the method unconditionally.
+func (o *Owner) ReloadAndReconcileMCPConfig(ctx context.Context, cfg *config.ConfigStore) error {
+	if o == nil {
+		return ReloadAndReconcileMCPConfig(ctx, cfg)
+	}
+	if cfg == nil {
+		return errors.New("mcp: nil config store")
+	}
+	var token *uncertaintyReloadToken
+	captured, _ := o.captureUncertainty(cfg)
+	token = captured
+	if token == nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := cfg.ReloadFromDisk(ctx); err != nil {
+			return err
+		}
+		o.reconcilePublishedSessions(cfg)
+		return nil
+	}
+	return reloadWithUncertaintyToken(ctx, token)
+}
+
+// reconcilePublishedSessions fences connections whose committed transport no
+// longer matches the effective enabled MCP definition after a reload.
+func (o *Owner) reconcilePublishedSessions(cfg *config.ConfigStore) {
+	if o == nil || cfg == nil {
 		return
 	}
-	updateAdmissionStateUnpinned(admission, state, err, client, counts)
-}
-
-func updateAdmissionStateUnpinned(admission *serverAdmission, state State, err error, client *ClientSession, counts Counts) {
-	event, publish := admissionStateEventUnpinned(admission, state, err, client, counts)
-	if publish {
-		publishEvent(pubsub.UpdatedEvent, event)
+	type sessionCandidate struct {
+		name      string
+		admission *serverAdmission
+		session   *ClientSession
 	}
-}
-
-func admissionStateEventUnpinned(admission *serverAdmission, state State, err error, client *ClientSession, counts Counts) (Event, bool) {
+	type retiredSession struct {
+		name    string
+		session *ClientSession
+		cancels []context.CancelFunc
+	}
+	var candidates []sessionCandidate
+	var retired []retiredSession
 	lifecycleMu.Lock()
-	if (admission.suppressState && !admission.committed) || !admission.validLocked() {
+	if owner != o && !o.standalone || o.closing {
 		lifecycleMu.Unlock()
-		return Event{}, false
-	}
-	setAdmissionState(admission, state, err, client, counts)
-	event := Event{
-		Type:   EventStateChanged,
-		Name:   admission.name,
-		State:  state,
-		Error:  err,
-		Counts: counts,
-	}
-	lifecycleMu.Unlock()
-	return event, true
-}
-
-// cleanupFailedAdmission resolves a candidate-owned Starting state after a
-// stale, canceled, or failed preparation without touching a newer winner.
-func cleanupFailedAdmission(admission *serverAdmission, cause error) {
-	if admission == nil || admission.owner == nil || admission.cfg == nil {
 		return
 	}
-	lease := serverLeaseFor(admission.name)
-	if !lease.lockContext(context.Background(), true) {
-		return
-	}
-	var state State
-	var publish bool
-	lifecycleMu.Lock()
-	info, exists := states.Get(admission.name)
-	stateOwner, hasOwner := stateOwners.Get(admission.name)
-	owned := hasOwner && stateOwner == admission && admission.stateToken != 0 &&
-		admission.stateToken == admission.serverCancelToken
-	if owned && exists && info.State == StateStarting && admission.owner.isCurrentLocked() &&
-		admission.owner.serverEpochs[admission.name] == admission.epoch {
-		current, configured := admission.cfg.MCPConfig(admission.name)
-		if !configured || current.Disabled {
-			state = StateDisabled
-		} else {
-			state = StateError
+	for name, admission := range o.committedAdmissions {
+		if admission == nil || admission.cfg != cfg || admission.committedValidLocked() || admission.publishedSession == nil {
+			continue
 		}
-		stateErr := cause
-		if state == StateDisabled {
-			stateErr = nil
-		}
-		setAdmissionState(admission, state, stateErr, nil, Counts{})
-		publish = true
-		cause = stateErr
+		candidates = append(candidates, sessionCandidate{
+			name: name, admission: admission, session: admission.publishedSession,
+		})
 	}
 	lifecycleMu.Unlock()
-	lease.Unlock()
-	if publish {
-		publishStateEvent(admission.name, state, cause, Counts{})
-	}
-}
-
-func publishStateEvent(name string, state State, err error, counts Counts) {
-	publishEvent(pubsub.UpdatedEvent, Event{
-		Type:   EventStateChanged,
-		Name:   name,
-		State:  state,
-		Error:  err,
-		Counts: counts,
+	slices.SortFunc(candidates, func(a, b sessionCandidate) int {
+		return strings.Compare(a.name, b.name)
 	})
+	for _, candidate := range candidates {
+		lease := serverLeaseFor(candidate.name)
+		lease.Lock()
+		lifecycleMu.Lock()
+		if owner != o && !o.standalone || o.closing || o.committedAdmissions[candidate.name] != candidate.admission {
+			lifecycleMu.Unlock()
+			lease.Unlock()
+			continue
+		}
+		cancels, session, invalidated := o.detachInvalidCommittedSessionLocked(candidate.name, candidate.session, cfg)
+		lifecycleMu.Unlock()
+		lease.Unlock()
+		if !invalidated {
+			continue
+		}
+		retired = append(retired, retiredSession{name: candidate.name, session: session, cancels: cancels})
+	}
+	for _, item := range retired {
+		for _, cancel := range item.cancels {
+			cancel()
+		}
+		retireMCPClient(item.name, item.session)
+		publishStateEvent(item.name, StateDisabled, nil, Counts{})
+	}
+}
+
+// fenceMCPRuntime closes the runtime side of a mutation whose durable result
+// cannot be read back. It deliberately does not infer a config value or start
+// a fallback: a later reload must reconcile the unknown disk state first.
+func fenceMCPRuntime(o *Owner, name string) {
+	if o == nil {
+		return
+	}
+	lifecycleMu.Lock()
+	cfg := o.config
+	lifecycleMu.Unlock()
+	fenceMCPRuntimeForConfig(o, cfg, name)
+}
+
+func fenceMCPRuntimeForConfig(o *Owner, cfg *config.ConfigStore, name string) {
+	lease := serverLeaseFor(name)
+	lease.Lock()
+	detached := fenceMCPRuntimeLocked(o, cfg, name)
+	lease.Unlock()
+	retireMCPClient(name, detached)
+}
+
+// fenceMCPRuntimeLocked detaches all published runtime state while the
+// caller holds the server write lease. The caller retires and closes the
+// returned session after the lease is released.
+
+func fenceMCPRuntimeLocked(o *Owner, cfg *config.ConfigStore, name string) *ClientSession {
+	if o != nil && cfg != nil {
+		lifecycleMu.Lock()
+		cfg.MarkMCPUncertain(name)
+		cancels := o.invalidateServerLocked(name)
+		lifecycleMu.Unlock()
+		for _, cancel := range cancels {
+			cancel()
+		}
+	}
+	detached := detachSessionLocked(name)
+	clearAdvertised(name)
+	updateState(name, StateDisabled, nil, nil, Counts{})
+	return detached
+}
+
+func commitOutcomeNeedsRuntimeFence(outcome *config.CommitOutcome) bool {
+	return outcome != nil && (outcome.MaybeCommitted || (outcome.Committed && !outcome.Reconciled))
+}
+
+func commitOutcomeIsReconciled(outcome *config.CommitOutcome) bool {
+	return outcome != nil && !outcome.MaybeCommitted && outcome.Committed && outcome.Reconciled
 }
