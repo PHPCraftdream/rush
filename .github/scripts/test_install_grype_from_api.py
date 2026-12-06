@@ -132,7 +132,7 @@ class GrypeAPIInstallerTests(unittest.TestCase):
         self.assertIn("grype-version: " + INSTALLER.VERSION, text)
         self.assertIn("fail-build: true", text)
         self.assertIn("severity-cutoff: critical", text)
-        self.assertIn("anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439", text)
+        self.assertIn("anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6", text)
 
 
 if __name__ == "__main__":
