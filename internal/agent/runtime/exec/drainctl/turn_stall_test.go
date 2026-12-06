@@ -1,7 +1,9 @@
 package drainctl
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -408,4 +410,163 @@ func TestTurnStallZeroTimeoutWarnsButNeverAborts(t *testing.T) {
 		require.Zero(t, aborts.Load(), "phase %s: turn abort (causeStall) fired despite TurnStallTimeout==0", phase.kind)
 		require.NotZero(t, sc.lastWarnNanos.Load(), "phase %s: sampler did not warn+dump at the no-progress mark", phase.kind)
 	}
+}
+
+// TestTurnStallWarningCarriesStreamEventCounters drives known event kinds and
+// a fake clock through the sampler and asserts the REAL JSON slog warning
+// carries the per-kind counts, last-seen ages and the stream-open age.
+// Determinized: the clock is NOT registered in the armed map, so the
+// process-wide sampler goroutine can never race or pre-set lastWarnNanos —
+// the warning is produced by the synchronous direct StallSamplerCheck below,
+// and the captured output is read only after StallWaitDumps returns.
+// Revert checks (DO NOT RUN): this test drives StallClock directly, so
+// removing production callback hook call-sites or omitting the
+// MarkStreamOpened call-site will NOT make it fail. The real intended
+// checks: remove the counter Add / last-seen stamp Store inside
+// RecordStreamEvent and the count / last-seen assertions fail; remove the
+// streamOpenedNanos Store inside MarkStreamOpened and the
+// provider_stream_age_ms assertion fails; omit MarkTurnOpened and the
+// turn_age_ms assertion fails (-1 = never opened); drop the observed flag
+// from RecordWebSocketConnectionAge and the zero-age case in
+// TestTurnStallWebSocketConnectionAgeZeroVsUnreported fails (-1 instead of
+// 0), while this test's unreported -1 assertion stays valid.
+func TestTurnStallWarningCarriesStreamEventCounters(t *testing.T) {
+	t0 := time.Now()
+	set := InstallFakeStallNow(t)
+	set(t0)
+	log.SetLogDirForTest(t, t.TempDir())
+	t.Cleanup(stallDumpWrites.Wait)
+	installStallTestPolicy(t, func(string, turnPhase, time.Duration, time.Duration) {})
+
+	sc := &StallClock{}
+	sc.MarkProgress()
+	sc.MarkByte()
+	sc.SetPhase("internal", "preamble", "")
+	sc.MarkTurnOpened()
+	sc.MarkStreamOpened()
+	sc.RecordStreamEvent("text_delta")
+	sc.RecordStreamEvent("text_delta")
+	sc.RecordStreamEvent("tool_call")
+	sc.RecordStreamEvent("reasoning_delta")
+	sc.RecordStreamEvent("provider_response_created")
+	sc.RecordStreamEvent("provider_response_in_progress")
+	sc.RecordStreamEvent("provider_response_in_progress")
+	sc.RecordStreamEvent("provider_response_queued")
+	sc.RecordStreamEvent("no_such_kind") // lands in the "other" bucket
+	set(t0.Add(time.Minute))
+	sc.RecordStreamEvent("tool_result")
+
+	var buf bytes.Buffer
+	prevHandler := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prevHandler) })
+
+	set(t0.Add(11 * time.Minute))
+	StallSamplerCheck("sess-counters", sc)
+	StallWaitDumps()
+
+	var rec map[string]any
+	found := false
+	for _, line := range bytes.Split(bytes.TrimRight(buf.Bytes(), "\n"), []byte("\n")) {
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue
+		}
+		if m["session_id"] == "sess-counters" && m["stream_text_delta_count"] != nil {
+			rec, found = m, true
+		}
+	}
+	if !found {
+		t.Fatalf("no structured turn-stall warning captured, got:\n%s", buf.String())
+	}
+	// The clock is standalone and the check above is synchronous, so this is
+	// the only warning record for this session and it carries the exact
+	// counters.
+	require.Equal(t, float64(2), rec["stream_text_delta_count"])
+	require.Equal(t, float64(1), rec["stream_tool_call_count"])
+	require.Equal(t, float64(1), rec["stream_reasoning_delta_count"])
+	require.Equal(t, float64(1), rec["stream_other_count"])
+	require.Equal(t, float64(1), rec["stream_tool_result_count"])
+	require.Equal(t, float64(0), rec["stream_usage_count"])
+	require.Equal(t, float64(-1), rec["stream_usage_since_ms"], "never-observed kinds must report -1")
+	require.Equal(t, float64(1), rec["stream_provider_response_created_count"])
+	require.Equal(t, float64(2), rec["stream_provider_response_in_progress_count"])
+	require.Equal(t, float64(1), rec["stream_provider_response_queued_count"])
+	require.Equal(t, float64(11*time.Minute/time.Millisecond), rec["stream_text_delta_since_ms"])
+	require.Equal(t, float64(10*time.Minute/time.Millisecond), rec["stream_tool_result_since_ms"])
+	require.Equal(t, float64(11*time.Minute/time.Millisecond), rec["provider_stream_age_ms"])
+	require.Equal(t, float64(11*time.Minute/time.Millisecond), rec["turn_age_ms"], "turn age runs from the MarkTurnOpened stamp at t0")
+	require.Equal(t, float64(-1), rec["websocket_connection_age_ms"], "no websocket age reported on this clock")
+	require.GreaterOrEqual(t, rec["provider_stream_age_ms"].(float64), float64(0), "provider stream age must be known after MarkStreamOpened")
+}
+
+// TestTurnStallWebSocketConnectionAgeZeroVsUnreported pins the never-vs-zero
+// encoding of websocket_connection_age_ms: a clock that never received
+// RecordWebSocketConnectionAge must report -1, while a clock that reported a
+// zero (sub-millisecond) connection age must report 0, not -1. The clocks are
+// standalone and unregistered; both warnings come from direct synchronous
+// StallSamplerCheck calls.
+//
+// Revert check (DO NOT RUN): remove the webSocketConnAgeObserved flag Store
+// inside RecordWebSocketConnectionAge (encoding a report back into the
+// nanos-only 0-sentinel) and the reported-zero half fails — the warning
+// shows -1 instead of 0 for the second clock.
+func TestTurnStallWebSocketConnectionAgeZeroVsUnreported(t *testing.T) {
+	t0 := time.Now()
+	set := InstallFakeStallNow(t)
+	set(t0)
+	log.SetLogDirForTest(t, t.TempDir())
+	t.Cleanup(stallDumpWrites.Wait)
+	installStallTestPolicy(t, func(string, turnPhase, time.Duration, time.Duration) {})
+
+	never := &StallClock{}
+	never.MarkProgress()
+	never.MarkByte()
+	never.SetPhase("internal", "preamble", "")
+	never.MarkTurnOpened()
+	never.MarkStreamOpened()
+
+	reported := &StallClock{}
+	reported.MarkProgress()
+	reported.MarkByte()
+	reported.SetPhase("internal", "preamble", "")
+	reported.MarkTurnOpened()
+	reported.MarkStreamOpened()
+	reported.RecordWebSocketConnectionAge(0)
+
+	// Step 1 ran on a websocket, step 2 (an HTTP stream) opens afterwards and
+	// never reports an age: the warning must not show step 1's age.
+	fellBack := &StallClock{}
+	fellBack.MarkProgress()
+	fellBack.MarkByte()
+	fellBack.SetPhase("internal", "preamble", "")
+	fellBack.MarkTurnOpened()
+	fellBack.MarkStreamOpened()
+	fellBack.RecordWebSocketConnectionAge(7 * time.Second)
+	fellBack.MarkStreamOpened()
+
+	set(t0.Add(11 * time.Minute))
+	var buf bytes.Buffer
+	prevHandler := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prevHandler) })
+	StallSamplerCheck("sess-ws-age-never", never)
+	StallSamplerCheck("sess-ws-age-zero", reported)
+	StallSamplerCheck("sess-ws-age-fallback", fellBack)
+	StallWaitDumps()
+
+	ages := map[string]float64{}
+	for _, line := range bytes.Split(bytes.TrimRight(buf.Bytes(), "\n"), []byte("\n")) {
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue
+		}
+		sid, _ := m["session_id"].(string)
+		if age, ok := m["websocket_connection_age_ms"].(float64); ok && (sid == "sess-ws-age-never" || sid == "sess-ws-age-zero" || sid == "sess-ws-age-fallback") {
+			ages[sid] = age
+		}
+	}
+	require.Equal(t, float64(-1), ages["sess-ws-age-fallback"], "an HTTP stream after a websocket step must not inherit the earlier connection age")
+	require.Equal(t, float64(-1), ages["sess-ws-age-never"], "a clock with no reported websocket age must show -1")
+	require.Equal(t, float64(0), ages["sess-ws-age-zero"], "a reported zero (sub-millisecond) websocket age must stay 0, not -1")
 }

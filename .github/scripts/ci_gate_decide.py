@@ -32,13 +32,14 @@ def decide(event_name, base_ref, labels, mode, needed_job_results, validated_sha
     if event_name not in ("pull_request", "push", "workflow_dispatch"):
         return {"verdict": "fail", "reason": f"Unsupported event: {event_name}.", "not_run": not_run}
     main_pr = event_name == "pull_request" and base_ref == "main"
-    main_push = event_name == "push" and base_ref == "main"
     if mode not in ("tier1", "full"):
         return {"verdict": "fail", "reason": "Malformed plan mode.", "not_run": not_run}
     if main_pr and FULL_LABEL in labels and mode != "full":
         return {"verdict": "fail", "reason": NO_FULL, "not_run": not_run}
-    if main_push and mode != "full":
-        return {"verdict": "fail", "reason": "Main push requires full validation.", "not_run": not_run}
+    # NOTE (exact-full contract): a plain push to main is tier1 like any
+    # other change set. Full validation on main happens only via an
+    # operator workflow_dispatch with full=true; there is no automatic
+    # main-push force-full and no commit-message directive route.
     if event_name == "pull_request":
         if not SHA_RE.fullmatch(str(validated_sha or "")) or not SHA_RE.fullmatch(str(current_sha or "")):
             return {"verdict": "fail", "reason": "Missing or malformed PR head SHA.", "not_run": not_run}
@@ -156,7 +157,17 @@ def prepare_cli(args):
     plan = promote_plan(plan, graphs, policy, args.force_full)
     changed = []
     if args.base and args.head:
-        changed = subprocess.run(["git", "diff", "--name-only", args.base, args.head], check=True, capture_output=True, text=True).stdout.splitlines()
+        # NUL-separated and byte-decoded UTF-8 so non-ASCII paths arrive
+        # verbatim: plain `git diff --name-only` applies core.quotePath and
+        # the locale codec would mangle e.g. "web/src/café.ts" into
+        # "web/src/caf\303\251.ts" (revert-check: dropping "-z" or decoding
+        # the bytes with text=True/ascii locale at ci_gate_decide.py line
+        # ~161 makes test_web_changed_non_ascii_path_nul_separated fail).
+        raw = subprocess.run(
+            ["git", "diff", "--name-only", "-z", args.base, args.head],
+            check=True, capture_output=True,
+        ).stdout
+        changed = [x for x in raw.decode("utf-8", "surrogateescape").split("\0") if x]
     full = plan["mode"] == "full"
     outputs = {
         "mode": plan["mode"], "ubuntu_needed": full or bool(plan.get("per_os", {}).get("linux")),
@@ -183,21 +194,6 @@ def prepare_cli(args):
     if target:
         with open(target, "a", encoding="utf-8") as f:
             for key, value in outputs.items(): f.write(f"{key}={str(value).lower() if isinstance(value, bool) else value}\n")
-
-
-def commit_requests_full(messages: str):
-    """Whether commit-message text contains an exact CI: full directive line."""
-    return any(re.fullmatch(r"[ \t]*CI:[ \t]*full[ \t]*\r?", line, re.IGNORECASE) for line in messages.split("\n"))
-
-
-def full_directive_cli(args):
-    message_text = subprocess.run(["git", "log", "--format=%B", f"{args.base}..{args.head}"], check=True, capture_output=True, text=True).stdout
-    full = commit_requests_full(message_text)
-    value = str(full).lower()
-    print(value)
-    target = os.environ.get("GITHUB_OUTPUT")
-    if target:
-        with open(target, "a", encoding="utf-8") as f: f.write(f"full_directive={value}\n")
 
 
 def _page_payloads(value):
@@ -348,10 +344,8 @@ def main():
     parser = argparse.ArgumentParser(); sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("prepare-plan"); p.add_argument("--plan", required=True); p.add_argument("--graph-dir", required=True); p.add_argument("--policy", default=".github/ci-policy.toml"); p.add_argument("--output", required=True); p.add_argument("--force-full", action="store_true"); p.add_argument("--base", default=os.environ.get("BASE", "")); p.add_argument("--head", default=os.environ.get("HEAD", ""))
     p = sub.add_parser("gate"); p.add_argument("--plan", required=True); p.add_argument("--output", required=True); p.add_argument("--base-ref", default=os.environ.get("PR_BASE_REF", "")); p.add_argument("--assignment")
-    p = sub.add_parser("full-directive"); p.add_argument("--base", required=True); p.add_argument("--head", required=True)
     sub.add_parser("cancel-full"); args = parser.parse_args()
     if args.command == "prepare-plan": prepare_cli(args); return 0
-    if args.command == "full-directive": full_directive_cli(args); return 0
     if args.command == "cancel-full":
         message = cancel_full_cli()
         print(message)

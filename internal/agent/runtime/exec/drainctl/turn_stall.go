@@ -92,6 +92,30 @@ type StallClock struct {
 	// stallRetries counts provider stall retries issued by the policy for
 	// THIS turn; runStallRetried reads it to attribute a context.Canceled.
 	stallRetries atomic.Int32
+	// streamOpenedNanos is the UnixNano stamp taken immediately before the
+	// current provider-language-model Stream invocation started (the root's
+	// model decorator stamps it per step, so it reflects the LIVE provider
+	// request including stall retries; 0 = no provider stream opened yet).
+	// Diagnostics only: it feeds the warning's provider_stream_age_ms field.
+	streamOpenedNanos atomic.Int64
+	// turnOpenedNanos is the UnixNano stamp taken when the turn's stall clock
+	// is armed (0 = never armed). Diagnostics only: it feeds the warning's
+	// turn_age_ms field.
+	turnOpenedNanos atomic.Int64
+	// webSocketConnAgeNanos is the age the Codex provider reported for the
+	// websocket connection its stream ran on (via the diagnostics callback
+	// and FrameAttrs' conn_age_ms). webSocketConnAgeObserved distinguishes
+	// "reported, possibly 0" from "never reported" so a sub-millisecond
+	// connection age is not misread as the never-observed sentinel.
+	webSocketConnAgeNanos    atomic.Int64
+	webSocketConnAgeObserved atomic.Bool
+	// streamEventCounts/streamEventLastNanos are fixed-size arrays (one
+	// slot per known stream event kind plus an "other" bucket), so every
+	// recording is two atomic ops — no allocation, no lock, no map. The
+	// callbacks are sequential per attempt, so last-seen stamps can race
+	// only with the sampler, which is exactly what the atomics are for.
+	streamEventCounts    [stallStreamEventKinds]atomic.Int64
+	streamEventLastNanos [stallStreamEventKinds]atomic.Int64
 	// lastStallRetryNanos is when the policy last re-issued a stalled
 	// provider request (0 = never).
 	lastStallRetryNanos atomic.Int64
@@ -174,6 +198,7 @@ func ArmTurnStall(sessionID string, call *agentcall.CallOptions, toolStalled fun
 	now := stallNow()
 	clock.lastProgress.Store(now.UnixNano())
 	clock.lastByte.Store(now.UnixNano())
+	clock.MarkTurnOpened()
 	clock.SetPhase("internal", "preamble", "")
 	armedStallClocks.Store(sessionID, clock)
 	stallSamplerOnce.Do(func() { go stallSampler() })
@@ -290,6 +315,135 @@ func (sc *StallClock) ArmStallAbort(abort func(elapsed time.Duration)) {
 	sc.abortFn.Store(abort)
 }
 
+// streamEventKindNames is the fixed attr-name table behind the stream
+// event counters, index-aligned with the stallStreamEventKind order above.
+// RecordStreamEvent matches against these names; the warning emits each as
+// "stream_<name>_count" and "stream_<name>_since_ms".
+var streamEventKindNames = [stallStreamEventKinds]string{
+	"text_delta",
+	"reasoning_start",
+	"reasoning_delta",
+	"reasoning_end",
+	"tool_input_start",
+	"tool_input_delta",
+	"tool_input_end",
+	"tool_call",
+	"tool_result",
+	"step_finish",
+	"retry",
+	"provider_warning",
+	"usage",
+	"provider_response_created",
+	"provider_response_in_progress",
+	"provider_response_queued",
+	"other",
+}
+
+// stallStreamEventKind is an index into the fixed counter arrays above.
+type stallStreamEventKind int
+
+const (
+	stallEventTextDelta stallStreamEventKind = iota
+	stallEventReasoningStart
+	stallEventReasoningDelta
+	stallEventReasoningEnd
+	stallEventToolInputStart
+	stallEventToolInputDelta
+	stallEventToolInputEnd
+	stallEventToolCall
+	stallEventToolResult
+	stallEventStepFinish
+	stallEventRetry
+	stallEventProviderWarning
+	stallEventUsage
+	stallEventProviderResponseCreated
+	stallEventProviderResponseInProgress
+	stallEventProviderResponseQueued
+	stallEventOther
+	// stallStreamEventKinds is the array length (always last).
+	stallStreamEventKinds
+)
+
+// stallStreamEventIndex maps a callback-layer kind name to its fixed slot;
+// anything unknown lands in the "other" bucket.
+func stallStreamEventIndex(kind string) stallStreamEventKind {
+	for i := stallStreamEventKind(0); i < stallEventOther; i++ {
+		if streamEventKindNames[i] == kind {
+			return i
+		}
+	}
+	return stallEventOther
+}
+
+// RecordStreamEvent counts one stream callback of the given kind and stamps
+// its last-seen time (stallNow, so fake-clock tests stay deterministic).
+// Unknown kinds aggregate into "other". Identifiers/counts only — never
+// prompt text or tool input. One-line hook target for every turnStream
+// callback; nil-safe like the other hooks.
+func (sc *StallClock) RecordStreamEvent(kind string) {
+	if sc == nil {
+		return
+	}
+	idx := stallStreamEventIndex(kind)
+	sc.streamEventCounts[idx].Add(1)
+	sc.streamEventLastNanos[idx].Store(stallNow().UnixNano())
+}
+
+// MarkStreamOpened stamps the start of the current provider-language-model
+// Stream invocation (stallNow-based); called by the root's model decorator
+// immediately before every provider Stream call, fantasy steps and stall
+// retries included. It feeds only the warning's provider_stream_age_ms.
+func (sc *StallClock) MarkStreamOpened() {
+	if sc == nil {
+		return
+	}
+	sc.streamOpenedNanos.Store(stallNow().UnixNano())
+	// A new provider stream has no connection age until its transport reports
+	// one: an HTTP stream after a websocket step must not inherit that age.
+	sc.webSocketConnAgeObserved.Store(false)
+}
+
+// MarkTurnOpened stamps the turn-open time (stallNow-based, so fake-clock
+// tests stay deterministic); called at arm time. It feeds only the
+// warning's turn_age_ms.
+func (sc *StallClock) MarkTurnOpened() {
+	if sc == nil {
+		return
+	}
+	sc.turnOpenedNanos.Store(stallNow().UnixNano())
+}
+
+// RecordWebSocketConnectionAge records the age the provider reported for
+// the websocket connection its stream ran on. Identifiers/ages only —
+// never prompt text or tool input. Nil-safe like the other hooks.
+func (sc *StallClock) RecordWebSocketConnectionAge(age time.Duration) {
+	if sc == nil || age < 0 {
+		return
+	}
+	sc.webSocketConnAgeNanos.Store(int64(age))
+	sc.webSocketConnAgeObserved.Store(true)
+}
+
+// stallAgeMillisSince reports milliseconds from stampNanos to now, or -1
+// when the stamp was never taken (0). sampler-side helper for the warning's
+// *_since_ms / provider_stream_age_ms / turn_age_ms fields.
+func stallAgeMillisSince(now time.Time, stampNanos int64) int64 {
+	if stampNanos == 0 {
+		return -1
+	}
+	return now.Sub(time.Unix(0, stampNanos)).Milliseconds()
+}
+
+// webSocketConnAgeMillis reports the stored websocket connection age in
+// milliseconds; -1 only when it was never reported, so a reported 0
+// (sub-millisecond connection age) stays 0.
+func webSocketConnAgeMillis(observed bool, nanos int64) int64 {
+	if !observed {
+		return -1
+	}
+	return time.Duration(nanos).Milliseconds()
+}
+
 // stallSampler is the process-wide sampler goroutine: one 15 s tick loop
 // for every armed clock in the process, started exactly once.
 func stallSampler() {
@@ -365,15 +519,29 @@ func stallSamplerCheck(sessionID string, clock *StallClock, now time.Time) {
 		sessionID, phaseKind, phaseName, sinceProgress.Truncate(time.Second), sinceByte.Truncate(time.Second))
 	dump := log.CaptureGoroutineStack(reason)
 	prefix := stallDumpPrefix(sessionID)
-	slog.Warn("turn-stall detector: no durable progress",
+	// Stream-event attrs carry counts and ages ONLY — never prompt text or
+	// tool input. Ages are computed from the sampler's own `now` so
+	// fake-clock tests are deterministic; -1 means never observed/not
+	// opened.
+	attrs := []any{
 		"session_id", sessionID,
-		"phase", phaseKind+"/"+phaseName,
+		"phase", phaseKind + "/" + phaseName,
 		"since_progress", sinceProgress.Truncate(time.Second),
 		"since_byte", sinceByte.Truncate(time.Second),
 		"reasoning_chars_since_progress", clock.reasoningChars.Load(),
 		"tools_in_flight", clock.toolsInFlight.Load(),
-		"dump_prefix", prefix,
-	)
+		"provider_stream_age_ms", stallAgeMillisSince(now, clock.streamOpenedNanos.Load()),
+		"turn_age_ms", stallAgeMillisSince(now, clock.turnOpenedNanos.Load()),
+		"websocket_connection_age_ms", webSocketConnAgeMillis(clock.webSocketConnAgeObserved.Load(), clock.webSocketConnAgeNanos.Load()),
+	}
+	for i := stallStreamEventKind(0); i < stallStreamEventKinds; i++ {
+		name := "stream_" + streamEventKindNames[i]
+		attrs = append(attrs,
+			name+"_count", clock.streamEventCounts[i].Load(),
+			name+"_since_ms", stallAgeMillisSince(now, clock.streamEventLastNanos[i].Load()))
+	}
+	attrs = append(attrs, "dump_prefix", prefix)
+	slog.Warn("turn-stall detector: no durable progress", attrs...)
 	// onFire must never block on I/O: dispatch the dump write
 	// asynchronously, in its own goroutine.
 	stallDumpWrites.Add(1)

@@ -249,7 +249,9 @@ func (m *languageModel) streamWebSocketOnce(ctx context.Context, payload []byte,
 		return true, false
 	}
 	obs.useWebSocket(conn)
+	reportWebSocketConnectionAge(ctx, conn)
 	state := newStreamState()
+	state.observeDiagnostics(ctx)
 	allAccepted, finishAccepted := true, false
 	acceptPart := func(part fantasy.StreamPart) bool {
 		accepted := yield(part)
@@ -442,6 +444,69 @@ func (o *transportObservation) useWebSocket(conn WebSocketConnection) {
 	o.transport, o.fallback = transportWebSocket, ""
 	if source, ok := conn.(interface{ FrameAttrs() []any }); ok {
 		o.frame = source.FrameAttrs()
+	}
+}
+
+// streamDiagnostics carries the caller-installed stream diagnostics
+// callbacks: a provider lifecycle event-kind recorder and a websocket
+// connection-age recorder. Private context state; the provider takes no
+// dependency on the agent root's stall machinery.
+type streamDiagnostics struct {
+	onEvent                  func(string)
+	onWebSocketConnectionAge func(time.Duration)
+}
+
+type streamDiagnosticsKey struct{}
+
+// WithStreamDiagnostics returns a context carrying stream diagnostics
+// callbacks. onEvent receives provider lifecycle event kinds exactly as
+// they are consumed ("provider_response_created",
+// "provider_response_in_progress", "provider_response_queued");
+// onWebSocketConnectionAge receives the websocket connection's reported
+// age (FrameAttrs conn_age_ms) once per stream, or is never called when no
+// websocket connection was used. Both callbacks are optional (nil).
+func WithStreamDiagnostics(ctx context.Context, onEvent func(string), onWebSocketConnectionAge func(time.Duration)) context.Context {
+	if onEvent == nil && onWebSocketConnectionAge == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamDiagnosticsKey{}, &streamDiagnostics{
+		onEvent:                  onEvent,
+		onWebSocketConnectionAge: onWebSocketConnectionAge,
+	})
+}
+
+// streamDiagnosticsFromContext loads the diagnostics state, or nil.
+func streamDiagnosticsFromContext(ctx context.Context) *streamDiagnostics {
+	d, _ := ctx.Value(streamDiagnosticsKey{}).(*streamDiagnostics)
+	return d
+}
+
+// reportWebSocketConnectionAge reports the connection's FrameAttrs
+// conn_age_ms through the diagnostics callback once per stream. Reuses the
+// existing optional FrameAttrs interface; no nettransport API is added.
+func reportWebSocketConnectionAge(ctx context.Context, conn WebSocketConnection) {
+	diag := streamDiagnosticsFromContext(ctx)
+	if diag == nil || diag.onWebSocketConnectionAge == nil {
+		return
+	}
+	source, ok := conn.(interface{ FrameAttrs() []any })
+	if !ok {
+		return
+	}
+	attrs := source.FrameAttrs()
+	for i := 0; i+1 < len(attrs); i += 2 {
+		if key, _ := attrs[i].(string); key != "conn_age_ms" {
+			continue
+		}
+		switch ms := attrs[i+1].(type) {
+		case int64:
+			diag.onWebSocketConnectionAge(time.Duration(ms) * time.Millisecond)
+		case int:
+			diag.onWebSocketConnectionAge(time.Duration(ms) * time.Millisecond)
+		case time.Duration:
+			diag.onWebSocketConnectionAge(ms)
+		}
+		return
 	}
 }
 
