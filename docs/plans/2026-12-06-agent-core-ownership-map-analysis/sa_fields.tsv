@@ -1,0 +1,42 @@
+FIELD	smartModel	*csync.Value[Model]
+FIELD	fastModel	*csync.Value[Model]
+FIELD	systemPromptPrefix	*csync.Value[string]
+FIELD	systemPrompt	*csync.Value[string]
+FIELD	tools	*csync.Slice[fantasy.AgentTool]
+FIELD	coord	agentcall.CoordinatorPort
+FIELD	config	*config.ConfigStore
+FIELD	wsHomeOverride	*bool
+FIELD	onSessionIdle	func(sessionID string)
+FIELD	runWg	sync.WaitGroup
+FIELD	shuttingDown	atomic.Bool
+FIELD	admitMu	sync.Mutex
+FIELD	isSubAgent	bool
+FIELD	sessions	coresession.Service
+FIELD	messages	message.Service
+FIELD	disableAutoSummarize	bool
+FIELD	isYolo	bool
+FIELD	notify	pubsub.Publisher[notify.Notification]
+FIELD	streamIdleTimeout	time.Duration
+FIELD	streamWatchdogTick	time.Duration
+FIELD	titleJoinGrace	time.Duration
+FIELD	cancelAllGrace	time.Duration
+FIELD	titleGens	*titlegen.Registry
+FIELD	titleGen	*titlegen.Gen
+FIELD	dataDir	string
+FIELD	stopToolGrace	time.Duration
+FIELD	lockOptions	[]sessionlock.LockOption
+FIELD	testReserveRebindSeam	func()
+FIELD	checkpointInterval	time.Duration
+FIELD	timeoutExtendsOnProgress	bool
+FIELD	timeoutHardCap	time.Duration
+FIELD	toolMaxDuration	time.Duration
+FIELD	toolCleanupGrace	time.Duration
+FIELD	sessionPreambleMaxDuration	time.Duration
+FIELD	titleGenerationMaxDuration	time.Duration
+FIELD	activeRequests	*csync.Map[string, context.CancelFunc]
+FIELD	turnBudget	turnstep.TurnBudget
+FIELD	mailboxes	*csync.Map[string, *mailboxpkg.Mailbox]
+FIELD	runAllowlists	permission.SessionRunAllowlistManager
+FIELD	restrictedRuns	permission.RestrictedRunAuthorizer
+FIELD	diskCaps	*DiskProviderRegistry
+FIELD	capsMu	sync.Mutex
