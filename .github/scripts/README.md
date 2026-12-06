@@ -7,7 +7,30 @@
 - `ci_plan.py` — selector CLI.
 - `ci_plan/` — stdlib-only implementation package.
 - `ci_gate_decide.py` — plan preparation, gate decisions and cancellation helpers.
-- `../ci-policy.toml` — selector thresholds and path lists.
+- `../ci-policy.toml` — selector thresholds and path lists. `always_run`,
+  `native_suffixes`, and `inert_patterns` are TOP-LEVEL keys and must stay
+  above the first `[[non_go_mappings]]` header: in TOML, bare keys after an
+  array-of-tables header belong to that last table entry, not to the root.
+  `always_run` entries ending in `/` use prefix semantics; other entries are
+  globs (`policy.hit_pattern`): `.githooks/check_*.sh`, `.githooks/*selftest*`,
+  `.githooks/pre-push` plus the `.github/scripts/` prefix, `ci.yml`, and the
+  policy file itself. Guard ratchet DATA files (`.githooks/*_allowlist.txt`,
+  `layer_exceptions.txt`, `layer_test_exceptions.txt`) are NOT matched by
+  `always_run` and are NOT inert: they are read at runtime by native Go
+  guards (`internal/serve/ops/verify/static/guards.go` `readAllow`, plus
+  `pkgnames.go`/`layers.go`), so a `[[non_go_mappings]]` entry maps each
+  exact data path to the reader packages (`internal/serve/ops/verify`,
+  `internal/serve/ops/verify/static`); data-only edits select those owners
+  plus reverse dependencies and stay tier1 — never unknown-ownership full,
+  never always_run. Inert set is conservative and reader-audited (whole-repo
+  `git grep` over `*.go`, zero readers): plan ledgers under
+  `docs/plans/*-ledger.{tsv,md}`, `.editorconfig`, `renovate.json`, and the
+  exact root `LICENSE` (deliberately NOT `LICENSE*`, which would also match
+  Go test filenames; `policy.is_inert` additionally never matches a `.go`
+  path) — comment references only; `README.md`, `docs/api/cli.md`, and
+  `.gitignore` are deliberately NOT inert (Go tests and
+  `internal/kit/fs/fsext/ls.go:197` read them), so their edits keep the
+  unknown-ownership full fallback.
 
 ## Run
 
