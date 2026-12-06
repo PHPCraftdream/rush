@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 from dataclasses import dataclass, field
 
-from . import golist, policy as pol
+from . import golist, goreader, policy as pol
 
 TARGET_OSES = golist.TARGET_OSES
 
@@ -82,7 +83,7 @@ def _longest_dir(dirs: set[str], fdir: str) -> str | None:
         cur = posixpath.dirname(cur)
 
 
-def _owner_changes(repo, graphs: dict, polobj: pol.Policy) -> dict[str, _ChangeOwner]:
+def _owner_changes(repo, graphs: dict, polobj: pol.Policy, readers) -> dict[str, _ChangeOwner]:
     """Map each changed package DIR to its change classification (per spec:
     test-only changes select the owning package; production/generated changes
     select owner + transitive reverse deps)."""
@@ -132,6 +133,26 @@ def _owner_changes(repo, graphs: dict, polobj: pol.Policy) -> dict[str, _ChangeO
                         if d is not None:
                             mapped.add(d)
                 mapped.update(pol.map_non_go(path, polobj.non_go_mappings))
+                # Static Go reader scan (exact rule documented in
+                # ci_plan/goreader.py): the changed file's normalized
+                # repo-relative path and its basename are compared
+                # against decoded Go string-literal values from tracked
+                # head-tree Go source/tests; each exact match selects the
+                # literal's package owner as a production change. P1 fix:
+                # this scan now runs for EVERY non-inert non-Go changed
+                # file and is UNIONED with embed/testdata/mapping owners
+                # above — previously it ran only in the no-mapped-evidence
+                # branch, so a file with mapping/embed evidence lost the
+                # literal reader's package (revert-check: moving this
+                # reader_owners call back inside an `if not mapped:` /
+                # else-only branch at selector.py:159 makes
+                # test_embed_and_literal_evidence_select_both_packages
+                # fail).
+                if not pol.is_inert(path, polobj):
+                    for hd in goreader.reader_owners(readers(), path):
+                        d = _longest_dir(union_dirs, hd)
+                        if d is not None:
+                            mapped.add(d)
                 if mapped:
                     for d in mapped:
                         e = entry(d)
@@ -141,18 +162,24 @@ def _owner_changes(repo, graphs: dict, polobj: pol.Policy) -> dict[str, _ChangeO
                     # Inert paths (ci-policy.toml inert_patterns) provably
                     # cannot affect Go compilation or test ownership: skip
                     # them entirely so they are never classified as unknown
-                    # ownership (which would force full mode). Checked AFTER
-                    # embed/testdata/mapping evidence above, and policy
-                    # is_inert never matches .go paths — an inert-pattern
-                    # filename on a Go source/test (e.g. a root
-                    # LICENSE_probe_test.go) keeps its Go owner.
+                    # ownership. Checked AFTER embed/testdata/mapping/reader
+                    # evidence above, and policy is_inert never matches .go
+                    # paths — an inert-pattern filename on a Go source/test
+                    # (e.g. a root LICENSE_probe_test.go) keeps its Go owner.
                     continue
                 else:
+                    # No matched literal/mapping/embed/testdata evidence:
+                    # selects NO Go package and does NOT force full mode
+                    # (recorded as an unowned change, see plan() not_run).
                     e = entry(fdir)
                     e.unknown = True
                     e.files.add(path)
     for e in owners.values():
-        if e.production or e.unknown:
+        # Production evidence dominates; test_only must SURVIVE an unknown
+        # (unowned non-Go) file merged into the same dir entry, or plan()
+        # would drop the package for a PR touching e.g. README.md plus a
+        # *_test.go in one package dir (revert-check: selector.py line ~279).
+        if e.production:
             e.test_only = False
     return owners
 
@@ -163,6 +190,7 @@ def plan(
     graphs: dict[str, golist.Graph],
     polobj: pol.Policy,
     native_suffix_check=_go_native_evidence,
+    reader_index: dict | None = None,
 ) -> Plan:
     p = Plan(
         base=repo.base,
@@ -172,7 +200,33 @@ def plan(
     linux_graph = graphs["linux"]
     module_packages = list(linux_graph.packages.values())
 
-    owners = _owner_changes(repo, graphs, polobj)
+    def readers():
+        # Lazy static Go reader index (see ci_plan/goreader.py): built only
+        # when some non-Go change lacks embed/testdata/mapping/inert
+        # evidence. Scans ONLY tracked head-tree .go files (same ls-tree
+        # basis as base_tree_files), reading checked-out contents —
+        # consistent with the plan's checkout-based inputs. Test fixtures
+        # without head_tree_files fall back to the base tree list. Tests may
+        # inject a prebuilt index via reader_index for determinism.
+        nonlocal _reader_index
+        if _reader_index is None:
+            if reader_index is not None:
+                _reader_index = reader_index
+                return _reader_index
+            tree = getattr(repo, "head_tree_files", None)
+            if tree is None:
+                tree = repo.base_tree_files
+            _reader_index = goreader.reader_index(
+                root,
+                [f for f in tree
+                 if f.endswith(".go") and not f.startswith("vendor/")],
+            )
+        return _reader_index
+
+    _reader_index = None
+
+    owners = _owner_changes(repo, graphs, polobj, readers)
+
 
     def resolve_owner(d: str) -> str | None:
         """Accept a repo dir or an import path (e.g. policy mappings)."""
@@ -201,13 +255,15 @@ def plan(
         owner = resolve_owner(d)
         if owner is None:
             # Directory is not a package in any head graph (deleted package or
-            # unknown ownership). Consult base tree: was it a Go package there?
+            # unowned non-Go change). Consult base tree: was it a Go package
+            # there? Unowned non-Go changes (ch.unknown, no reader evidence)
+            # are NOT deleted packages: they select no Go package.
             base_has_go = any(
                 f.startswith((d + "/") if d else "")
                 and f.endswith(".go")
                 for f in repo.base_tree_files
             )
-            if base_has_go or any(ch.files):
+            if base_has_go or (any(ch.files) and not ch.unknown):
                 deleted_dirs.append(d)
                 # Surviving consumers: reverse closure from the deleted import
                 # path, matched by dir across the union graph.
@@ -224,31 +280,52 @@ def plan(
             if ch.unknown:
                 unknown_paths.extend(sorted(ch.files))
             continue
+        # Unowned non-Go change (no embed/testdata/mapping/literal
+        # evidence): selects NO Go package even when its directory
+        # resolves to one; recorded as not_run coverage instead.
+        # A test-only Go edit merged into the same dir entry keeps its
+        # selection (production=False but test_only=True); only
+        # unowned-only dirs are skipped here.
+        if ch.unknown and not ch.production and not ch.test_only:
+            unknown_paths.extend(sorted(ch.files))
+            continue
         seeds.add(owner)
         if ch.production:
             production_seeds.add(owner)
         if ch.unknown:
             unknown_paths.extend(sorted(ch.files))
 
-    if unknown_paths:
-        p.fallbacks.append(
-            "unknown ownership: " + ", ".join(sorted(set(unknown_paths))[:10])
+    # Unowned non-Go changes select no Go package and do NOT force full
+    # mode; they are surfaced as not_run coverage entries instead. (The old
+    # "unknown ownership" full fallback was removed — full mode now has
+    # exact causes only; see the fallback block below.)
+    for f in sorted(set(unknown_paths)):
+        p.not_run.append(
+            {
+                "os": "all",
+                "package_or_suite": f,
+                "reason": "no Go owner (no embed/testdata/mapping/Go-literal evidence); not selected",
+            }
         )
-    if len(deleted_dirs) > 1:
-        p.fallbacks.append("deleted-owner ambiguity: " + ", ".join(sorted(deleted_dirs)[:10]))
 
-    # Dependency changes force full.
+    # EXACT full cause: dependency manifests go.mod / go.sum (and nothing
+    # else — go.work*/toolchain files no longer force full). Repository-root
+    # paths ONLY: a nested module file (e.g. tools/x/go.mod) does not define
+    # this build universe. The manifests define the build universe itself, so
+    # changed-package selection cannot describe their effect. A rename/copy
+    # whose old_path is a root manifest (e.g. go.mod -> go.mod.backup) also
+    # changes/removes it, so both ch.path and ch.old_path are matched against
+    # the exact root strings only.
     dep_files = [
-        ch.path
+        pth
         for ch in repo.changes
-        if posixpath.basename(ch.path) in ("go.mod", "go.sum", "go.work.sum")
-        or ch.path.startswith("go.work")
-        or posixpath.basename(ch.path).startswith("go.work")
-        or "toolchain" in posixpath.basename(ch.path)
+        for pth in (ch.path, ch.old_path)
+        if pth in ("go.mod", "go.sum")
     ]
     if dep_files:
         p.fallbacks.append(
-            "dependency/toolchain changes: " + ", ".join(sorted(set(dep_files))[:10])
+            "dependency manifests changed (exact full cause): "
+            + ", ".join(sorted(set(dep_files))[:10])
         )
 
     # Race roots: any change (production or test-only) in a package under
@@ -260,7 +337,14 @@ def plan(
                 f"changed package {d} is under race_roots: concurrency-sensitive tests run on native lanes"
             )
 
-    # Guard infrastructure: changes here always run guards (full mode).
+    # Guard infrastructure: changes matching ci-policy.toml always_run force
+    # full. Under the exact-full contract, always_run is EXACTLY the CI
+    # machinery: .github/workflows/ci.yml, .github/scripts/, and
+    # .github/ci-policy.toml. Guard SCRIPTS (.githooks/*) are deliberately
+    # NOT here: they execute in the tier1 `checks` job of every run, so a
+    # guard edit is validated by the checks job itself and must not force
+    # full; a guard edit selects no Go package unless a Go literal matches
+    # it (static reader scan above).
     guard_hits = []
     for ch in repo.changes:
         for path in ([ch.path, ch.old_path] if ch.old_path else [ch.path]):
@@ -271,37 +355,53 @@ def plan(
             "always-run guard files changed: " + ", ".join(sorted(set(guard_hits))[:10])
         )
 
-    # Selector policy can explicitly promote matching changes to full mode.
-    selector_full_hits = sorted({
-        path
-        for ch in repo.changes
-        for path in ([ch.path, ch.old_path] if ch.old_path else [ch.path])
-        if any(pol.glob_match(path, pattern) for pattern in polobj.selector_full_patterns)
-    })
-    if selector_full_hits:
-        p.fallbacks.append(
-            "selector full patterns changed: " + ", ".join(selector_full_hits[:10])
-        )
+    # P1 fix — native Windows evidence on the exact internal/agent package
+    # must promote to full. The Windows native leg skips the exact
+    # internal/agent package (ci-tests.yml runs agent subpackages and the
+    # dedicated agent job only on ubuntu; the Windows agent coverage lives in
+    # the full windows-full-shards suite), so a tier1 plan whose Windows
+    # evidence selects exact internal/agent would leave that package
+    # unverified on Windows. Any changed .go file that matches
+    # selector_full_patterns OR carries Windows GOOS filename evidence AND
+    # whose owner resolves to the exact internal/agent package therefore
+    # adds the exact full cause below. Windows-pattern files in any other
+    # package keep the tier1 + native-routing behavior unchanged.
+    def _agent_owner(path: str) -> bool:
+        d = _longest_dir(set(graphs["linux"].dirs), _file_dir(path))
+        owner = graphs["linux"].dirs.get(d) if d is not None else None
+        return owner == graphs["linux"].module + "/internal/agent"
 
-    # Core prefix production change -> full fallback
-    # Core prefix blanket rule (production only).
-    core_hits = []
-    for d, ch in owners.items():
-        if not ch.production:
-            continue
-        path = d + "/" if d else "internal/"
-        if pol.under_prefix(path, polobj.core_prefixes):
-            core_hits.append(d)
-    if core_hits:
-        p.fallbacks.append(
-            "production changes under core prefixes: " + ", ".join(sorted(core_hits)[:10])
-        )
+    agent_full_reason = (
+        "native evidence in internal/agent needs the full windows agent job"
+    )
+    for ch in repo.changes:
+        for path in ([ch.path, ch.old_path] if ch.old_path else [ch.path]):
+            if not path.endswith(".go"):
+                continue
+            fname = posixpath.basename(path)
+            stem = fname[:-3]
+            stem_notest = stem[:-5] if stem.endswith("_test") else stem
+            windows_evidence = (
+                pol.hit_pattern(path, getattr(polobj, "selector_full_patterns", []))
+                or stem.endswith("_windows")
+                or stem_notest.endswith("_windows")
+            )
+            if windows_evidence and _agent_owner(path) and agent_full_reason not in p.fallbacks:
+                p.fallbacks.append(agent_full_reason)
+
+    # NOTE (exact-full contract): selector_full_patterns and core_prefixes
+    # NO LONGER promote to full. A hit on *_windows.go / *_windows_test.go
+    # or a production change under a core prefix keeps the normal selected
+    # set (owner + reverse-dependency closure per OS, however large); the
+    # native GOOS/GOARCH filename check below still routes platform-suffix
+    # files to the native lanes. Fan-out count/ratio likewise never
+    # promotes: the selected changed packages plus their reverse dependency
+    # closure are retained however many packages they touch.
 
     # Reverse closure over the union graph, then retain per-OS validity.
     closure_imports = golist.reverse_closure(list(graphs.values()), production_seeds)
     selected_imports = set(seeds) | closure_imports
 
-    fanout_count = 0
     for os_name in TARGET_OSES:
         g = graphs[os_name]
         entries: list[PkgSelection] = []
@@ -322,16 +422,38 @@ def plan(
             entries.append(PkgSelection(imp, reasons))
         p.selected[os_name] = entries
 
-    fanout_count = len(p.selected["linux"])
-    total = max(len(module_packages), 1)
-    if fanout_count > polobj.fanout_max_packages:
-        p.fallbacks.append(
-            f"fan-out {fanout_count} > {polobj.fanout_max_packages} packages"
-        )
-    if fanout_count / total > polobj.fanout_max_ratio:
-        p.fallbacks.append(
-            f"fan-out ratio {fanout_count}/{total} > {polobj.fanout_max_ratio:.0%} of module packages"
-        )
+    # Fan-out count/ratio are reported nowhere: they never promote to full
+    # (exact-full contract), and the selected closure is retained per OS
+    # however large.
+
+    # mode is full ONLY on exact causes: the CI-machinery always_run hits
+    # above and the go.mod/go.sum manifests. Everything else stays tier1.
+    # Windows GOOS evidence ANYWHERE in the change set (a *_windows[_arch]
+    # [_test].go file or a selector_full_patterns hit, in any package) combined
+    # with the exact internal/agent package in the selected Windows set:
+    # the native Windows leg skips that package and its Windows suite lives
+    # only in the full windows-full-shards run, so promote to full. This
+    # covers reverse-dependency selection (a Windows file in a child package
+    # that internal/agent imports) and GOOS_GOARCH stems such as
+    # platform_windows_amd64_test.go, which the owner-only check above misses.
+    win_stem = re.compile(r"_windows(_(amd64|arm64|386|arm))?(_test)?\.go$")
+    agent_import = graphs["linux"].module + "/internal/agent"
+    if (
+        agent_import in selected_imports
+        and agent_import in graphs["windows"].packages
+        and agent_full_reason not in p.fallbacks
+    ):
+        for ch in repo.changes:
+            hit = False
+            for path in ([ch.path, ch.old_path] if ch.old_path else [ch.path]):
+                if path.endswith(".go") and (
+                    win_stem.search(posixpath.basename(path))
+                    or pol.hit_pattern(path, getattr(polobj, "selector_full_patterns", []))
+                ):
+                    hit = True
+            if hit:
+                p.fallbacks.append(agent_full_reason)
+                break
 
     p.mode = "full" if p.fallbacks else "tier1"
     if p.mode == "full":
@@ -349,7 +471,19 @@ def plan(
                 nreq.append(f"{path} under native_required_prefix")
             if path.endswith(".go"):
                 fname = posixpath.basename(path)
-                if native_suffix_check(fname, polobj):
+                # A _windows_test.go-style file carries the GOOS evidence in
+                # the stem before the _test marker; check both the raw stem
+                # and the stem with a trailing "_test" stripped so platform
+                # test files route to the native lanes too (exact-full
+                # contract: selector_full_patterns no longer force full, so
+                # this filename check is their native routing).
+                stem = fname[:-3]
+                stem_notest = stem[:-5] if stem.endswith("_test") else stem
+                if (
+                    native_suffix_check(fname, polobj)
+                    or any(stem.endswith(s) or stem_notest.endswith(s)
+                           for s in polobj.native_suffixes)
+                ):
                     nreq.append(f"{path} has GOOS/GOARCH filename constraint")
     # Package present on one OS but absent on another = platform-specific code.
     for imp in selected_imports:
