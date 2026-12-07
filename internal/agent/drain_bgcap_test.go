@@ -9,6 +9,8 @@ package agent
 
 import (
 	"context"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -481,42 +483,207 @@ func TestBGShellCap_OverCapCompletionInTheSeamIsKeptAndDefers(t *testing.T) {
 	require.Contains(t, v.Reason, "cap reached")
 }
 
+// waitFor receives one value from ch with a hard deadline ceiling. It is
+// event-driven: the timer is armed once and fires only if the event never
+// arrives; it never sleeps or polls.
+func waitFor[T any](t *testing.T, ch <-chan T, ceiling time.Duration, what string) T {
+	t.Helper()
+	timer := time.NewTimer(ceiling)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out after %s waiting for %s", ceiling, what)
+		var zero T
+		return zero
+	}
+}
+
+// bgCapGateProbe is the second-lock probe. Its frame name is unique on
+// purpose: runtime.Stack output identifies the probe goroutine by it. It
+// records ownership BEFORE publishing the result, so no consumer of the
+// result channel can miss an acquired-but-unreleased gate.
+func bgCapGateProbe(c *coordinator, entered chan struct{}, acquired chan<- error, owns *atomic.Bool, ctx context.Context) {
+	close(entered)
+	err := c.bgArrival.Lock(ctx)
+	owns.Store(err == nil)
+	acquired <- err
+}
+
+// probeParkedInLock reports whether the bgCapGateProbe goroutine is PARKED
+// inside ContextMutex.Lock right now: its runtime.Stack block shows a parked
+// channel status on the goroutine header and the Lock frame directly above
+// the unique probe frame. This is direct evidence of a blocked acquisition,
+// not an inference from timeouts or cancellation.
+func probeParkedInLock(t *testing.T) bool {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		if !strings.Contains(g, "agent.bgCapGateProbe") {
+			continue
+		}
+		header := g
+		if i := strings.IndexByte(g, '\n'); i >= 0 {
+			header = g[:i]
+		}
+		parked := strings.Contains(header, "[select]") ||
+			strings.Contains(header, "[chan send]") ||
+			strings.Contains(header, "[semaphore]")
+		inLock := strings.Contains(g, "ContextMutex).Lock")
+		return parked && inLock
+	}
+	return false
+}
+
 // The completion's row insert and its slot decision are ONE step for the cap
 // check: the arrival holds bgArrival from before the insert to after the
 // decision, so a check never sees a row whose slot decision (a slot, or an
 // recorded over-cap id) has not been made yet -- it would take an over-cap row for a
 // slot row and launch it.
 //
-// Revert-check: dropping the gate from persistBGShellCompletion leaves it free
-// between the insert and the decision and turns the assertion red.
+// The oracle is a direct second-lock probe with stack-observed blocking. A
+// REAL persist call is parked at bgArrivalInsertedSeam -- synchronously
+// inside persistBGShellCompletion, between the insert and the decision,
+// while the persist call is active -- so at that moment the fixture
+// (isolated, not parallel) has exactly one possible owner of this
+// coordinator's bgArrival: the parked arrival itself. The probe then calls
+// bgArrival.Lock with a context that is NEVER cancelled while the arrival is
+// parked, so its select has no cancel-vs-free race: with the gate held, the
+// send case is not ready and the probe parks inside Lock -- observed
+// directly as a parked [select] stack with the Lock frame above
+// agent.bgCapGateProbe; with the gate dropped, the send case is the only
+// ready one and the probe acquires immediately. Every wait ends on an event
+// (seam handoff, probe result, stack observation) with a deadline ceiling;
+// the stack loop advances with runtime.Gosched and a hard diagnostic
+// deadline; nothing sleeps.
+//
+// Revert-check: dropping the gate (the BgArrivalLock/Unlock pair) from
+// persistBGShellCompletion (BackgroundComponent.PersistBGShellCompletion,
+// internal/agent/runtime/bground/background.go) leaves bgArrival free while
+// the arrival is parked at the seam. The probe's Lock then succeeds at once,
+// the stack never shows it parked, and the FIRST ASSERTION TO FAIL is
+// require.False(t, acquired, "bgArrival was FREE while the arrival was
+// parked ..."). If neither acquisition nor parking is observed within the
+// ceiling, t.Fatalf fails the test instead.
 func TestBGShellCap_ArrivalHoldsTheGateBetweenInsertAndSlotDecision(t *testing.T) {
-	ctx := context.Background()
-	f := newAttemptFixture(t, "cap-atomic", attemptFixtureOpts{noIdle: true})
+	ctx, cancelCtx := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancelCtx()
+	f, _ := newBGShellCapFixture(t, "cap-atomic", attemptFixtureOpts{noIdle: true})
 	for range maxConsecutiveAutoResumes {
 		f.coord.bumpConsecutiveResume(f.sessID)
 	}
-	var heldBetween, rowVisible bool
-	seam := func() {
-		lockCtx, cancelLockCheck := context.WithTimeout(ctx, 100*time.Millisecond)
-		lockErr := f.coord.bgArrival.Lock(lockCtx)
-		cancelLockCheck()
-		heldBetween = lockErr == context.DeadlineExceeded
-		if lockErr == nil {
+
+	// Park one REAL arrival mid-step: row committed, slot decision pending.
+	// inserted is buffered so the seam handoff never blocks the arrival on
+	// a failed/slow test path.
+	inserted := make(chan struct{}, 1)
+	releaseInsert := make(chan struct{})
+	park := func() {
+		inserted <- struct{}{}
+		<-releaseInsert
+	}
+	bgArrivalInsertedSeam.Store(&park)
+	arrivalDone := make(chan bool, 1)
+	arrivalFinished := make(chan struct{}) // closed only: unconsumable join event
+	probeEntered := make(chan struct{})
+	probeAcquired := make(chan error, 1)
+	probeDone := make(chan struct{}) // closed only: unconsumable join event
+	probeCtx, cancelProbe := context.WithCancel(context.Background())
+	// probeOwnsGate records that the probe's Lock returned nil and its
+	// ownership of bgArrival has not been released yet. The flag is set at
+	// the source, inside bgCapGateProbe, as soon as Lock returns nil and
+	// before the result is published; no consumer sets it. Whoever releases
+	// the gate (the explicit Unlock on the normal path, or t.Cleanup after
+	// joining the probe) clears it, so cleanup can never leak a held mutex
+	// -- including when the nil result was never consumed before a Fatal.
+	// A cancelled probe returns an error and never owns the gate.
+	var probeOwnsGate atomic.Bool
+	var releaseOnce sync.Once
+	openGate := func() {
+		releaseOnce.Do(func() { close(releaseInsert) })
+	}
+	t.Cleanup(func() {
+		bgArrivalInsertedSeam.Store(nil)
+		cancelProbe() // unblocks a probe still parked in Lock on a failure path
+		openGate()    // unblocks the parked arrival on any failure path
+		select {
+		case <-probeDone: // closed, never drained: reliable regardless of result consumption
+		case <-time.After(10 * time.Second):
+			t.Error("the probe goroutine did not finish after the gate was released")
+		}
+		select {
+		case <-arrivalFinished: // closed, never drained
+		case <-time.After(10 * time.Second):
+			t.Error("the arrival goroutine did not finish after the seam release")
+		}
+		// The probe has returned (joined above): if it still owns the gate
+		// -- e.g. its nil result was never consumed on a failure path --
+		// release it here. A cancelled probe returned an error and owns
+		// nothing.
+		if probeOwnsGate.CompareAndSwap(true, false) {
 			f.coord.bgArrival.Unlock()
 		}
-		rowVisible = f.hasDebt(ctx)
+	})
+
+	go func() {
+		arrivalDone <- f.coord.persistBGShellCompletion(f.sessID, "sh", "done")
+		close(arrivalFinished)
+	}()
+	waitFor(t, inserted, 10*time.Second, "the arrival to reach the seam")
+	require.True(t, f.hasDebt(ctx), "the row is durable before the decision")
+
+	// The second lock: with the gate held by the parked arrival the probe
+	// must park inside Lock; the probe context is not cancelled during this
+	// phase, so a free gate can only end in acquisition.
+	go func() {
+		bgCapGateProbe(f.coord, probeEntered, probeAcquired, &probeOwnsGate, probeCtx)
+		close(probeDone)
+	}()
+	waitFor(t, probeEntered, 10*time.Second, "the probe to enter Lock")
+
+	// Wait for exactly one of: the probe acquired (gate free -- the
+	// mutation) or its stack shows it parked inside Lock (gate held by the
+	// parked arrival). The stack observation is diagnostic-polled with
+	// Gosched under a hard deadline; no sleeps.
+	deadline := time.Now().Add(10 * time.Second)
+	var acquired bool
+parkedLoop:
+	for {
+		select {
+		case <-probeAcquired:
+			acquired = true // ownership was recorded by bgCapGateProbe itself
+			break parkedLoop
+		default:
+		}
+		if probeParkedInLock(t) {
+			break parkedLoop
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the probe neither acquired bgArrival nor parked inside it within the %s ceiling", 10*time.Second)
+		}
+		runtime.Gosched()
 	}
-	bgArrivalInsertedSeam.Store(&seam)
-	t.Cleanup(func() { bgArrivalInsertedSeam.Store(nil) })
+	require.False(t, acquired,
+		"bgArrival was FREE while the arrival was parked at bgArrivalInsertedSeam: the gate is dropped from persistBGShellCompletion")
+	require.True(t, probeParkedInLock(t),
+		"the probe must be parked inside bgArrival.Lock while the arrival is parked at the seam: the parked persist call owns the gate")
+	select {
+	case err := <-probeAcquired: // ownership was recorded by bgCapGateProbe itself
+		t.Fatalf("the probe acquired the gate while the arrival was parked: err=%v", err)
+	default:
+	}
 
-	require.False(t, f.coord.persistBGShellCompletion(f.sessID, "sh", "done"), "no slot left")
-
-	require.True(t, rowVisible, "the row is durable before the decision")
-	require.True(t, heldBetween, "and the gate is held across the insert and the slot decision")
-	releaseCtx, cancelRelease := context.WithTimeout(ctx, time.Second)
-	defer cancelRelease()
-	require.NoError(t, f.coord.bgArrival.Lock(releaseCtx), "the gate is released afterwards")
+	// Release the seam: the arrival's slot decision commits, the gate opens,
+	// and the probe -- which was blocked -- acquires only now.
+	openGate()
+	require.False(t, waitFor(t, arrivalDone, 10*time.Second, "the arrival to finish"), "no slot left")
+	probeErr := waitFor(t, probeAcquired, 10*time.Second, "the probe to acquire the released gate")
+	require.NoError(t, probeErr,
+		"the gate is released after the seam: the probe acquires only once the arrival is done")
 	f.coord.bgArrival.Unlock()
+	probeOwnsGate.Store(false) // ownership released on the normal path
 	require.EqualValues(t, 1, f.coord.bgShellOverCapCount(f.sessID))
 }
 
