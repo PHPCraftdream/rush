@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ci_plan import golist, goreader, policy as pol, selector  # noqa: E402
+from ci_plan import gitinput, golist, goreader, policy as pol, selector  # noqa: E402
 
 MODULE = "github.com/PHPCraftdream/rush"
 
@@ -855,12 +855,13 @@ class SelectionTests(unittest.TestCase):
         names = [e.package for e in p.selected["linux"]]
         self.assertIn(MODULE + "/internal/ui", names)  # db consumer
 
-    # Revert-check (contract item 2 positive): selector.py _owner_changes
+    # Revert-check (genuine-read contract, positive): selector.py _owner_changes
     # static Go reader branch (goreader.reader_owners) resolving hit dirs to
     # package owners via the union-graph longest-dir match, marked
     # production so the reverse-dep closure is added. A changed non-Go file
-    # whose exact path appears as a decoded Go string literal selects the
-    # literal's package owner plus reverse deps (tier1, no full).
+    # whose exact repo-relative path is genuinely read (recognized read-call
+    # evidence, injected here as a prebuilt index) selects the reading
+    # package owner plus reverse deps (tier1, no full).
     def test_go_literal_path_match_selects_owner_and_reverse_deps(self):
         class R:
             base = "b"
@@ -878,28 +879,22 @@ class SelectionTests(unittest.TestCase):
         names = [e.package for e in p.selected["linux"]]
         self.assertIn(MODULE + "/internal/agent", names)
 
-    # Revert-check (contract item 2, basename conservative overmatch):
-    # goreader.reader_owners' basename branch
-    # (`index.get(posixpath.basename(rel))`). A Go literal equal ONLY to the
-    # changed file's basename selects the literal's package owner even when
-    # the paths differ (documented conservative overmatch — extra tests,
-    # never fewer). Deleting the basename branch (no selection, tier1) or
-    # the exact-path branch fails this test.
-    def test_go_literal_basename_match_selects_owner(self):
+    # Revert-check (genuine-read contract): the basename-only index key
+    # `config.yaml` must not match changed `docs/elsewhere/config.yaml`.
+    # Reintroducing basename lookup makes the FIRST empty-selection assertion fail.
+    def test_basename_only_match_selects_nothing(self):
         class R:
             base = "b"
             head = "h"
             merge_base = "b"
             base_tree_files = []
             changes = [
-                type("C", (), {"status": "M", "path": "docs/other/config.yaml", "old_path": None})()
+                type("C", (), {"status": "M", "path": "docs/elsewhere/config.yaml", "old_path": None})()
             ]
         readers = {"config.yaml": {"internal/store/db"}}
         p = selector.plan(".", R(), self.graphs, self.pol, reader_index=readers)
         self.assertEqual(p.mode, "tier1")
-        names = [e.package for e in p.selected["linux"]]
-        self.assertIn(MODULE + "/internal/store/db", names)
-        self.assertIn(MODULE + "/internal/ui", names)  # reverse dep
+        self.assertEqual([e.package for e in p.selected["linux"]], [])
 
     # Revert-check: selector.py _owner_changes (test_only survival) and
     # plan()'s unowned-dir guard — the `if ch.unknown and not ch.production
@@ -1189,7 +1184,7 @@ class SelectionTests(unittest.TestCase):
 
     # Revert-check (contract item 2): README.md and docs/api/cli.md are NOT
     # inert, but under the exact-full contract an unknown no longer forces
-    # full: with no Go-literal match (deterministic empty reader index)
+    # full: with no genuine test-reader match (deterministic empty reader index)
     # they select no Go package and stay tier1. The removed
     # "unknown ownership" fallback (selector.py, cipolicy2 edit) returning
     # here, or re-adding "*.md"/"docs/**" inert patterns (which would
@@ -1210,29 +1205,454 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(p.fallbacks, [])
                 self.assertEqual(p.selected["linux"], [])
 
-    # Revert-check (contract item 2, positive reader): README.md IS read by
-    # Go tests, so a Go literal "README.md" must select the literal's
-    # package owner plus reverse deps (tier1). This pairs with the negative
-    # test above: the difference is solely the static Go reader scan in
-    # selector.py _owner_changes (goreader.reader_owners).
-    def test_readme_with_go_literal_selects_reader_packages(self):
+    # Revert-check: reverting `_helper_reads` / callsite expansion in
+    # goreader.read_targets makes the FIRST index-equality assertion fail.
+    def test_goreleaser_reader_helper_selects_cahgen(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / ".goreleaser.yml").write_text("project_name: fixture\n", encoding="utf-8")
+            rel_test = "internal/kit/dev/cahgen/pipeline_test.go"
+            pkgdir = root / "internal" / "kit" / "dev" / "cahgen"
+            pkgdir.mkdir(parents=True)
+            (pkgdir / "pipeline_test.go").write_text(
+                'package cahgen\n'
+                'import ("os"; "path/filepath"; "testing")\n'
+                'type pipeline struct{}\n'
+                'func readPipeline(t *testing.T, name string) pipeline {\n'
+                '\tb, err := os.ReadFile(filepath.Join("..", "..", "..", "..", filepath.FromSlash(name)))\n'
+                '\tif err != nil { t.Fatal(err) }\n'
+                '\t_ = b\n'
+                '\treturn pipeline{}\n'
+                '}\n'
+                'func TestPipeline(t *testing.T) { _ = readPipeline(t, ".goreleaser.yml") }\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(td, [rel_test])
+            self.assertEqual(index, {".goreleaser.yml": {"internal/kit/dev/cahgen"}})
+            objs = [_p(MODULE), _p(MODULE + "/internal/kit/dev/cahgen")]
+            graphs = {
+                os_name: golist.parse_stream(stream(*objs), os_name)
+                for os_name in golist.TARGET_OSES
+            }
+            class R:
+                base = "b"
+                head = "h"
+                merge_base = "b"
+                base_tree_files = []
+                changes = [
+                    type("C", (), {"status": "M", "path": ".goreleaser.yml", "old_path": None})()
+                ]
+            p = selector.plan(td, R(), graphs, self.real_pol, reader_index=index)
+            self.assertEqual([e.package for e in p.selected["linux"]], [MODULE + "/internal/kit/dev/cahgen"])
+            self.assertFalse(p.native_required["required"])
+            self.assertEqual(p.race, [])
+
+    # Revert-check (genuine-read contract, positive): README.md IS read by
+    # Go tests, but ONLY a recognized read call (os.ReadFile / ioutil.
+    # ReadFile with a literal or static literal filepath.Join path) in a
+    # tracked *_test.go counts. The fixture tree mirrors the REAL reads
+    # (internal/serve/cmd/sessions/sessions_help_text_test.go:116 style:
+    # os.ReadFile("../../../../README.md")). The index is built by
+    # goreader.reader_index over that tree and fed through the real
+    # selector path. Reverting goreader to whole-literal mention indexing
+    # (index empty here → no selection) or re-adding basename matching
+    # fails this test. Real policy is loaded (real_pol): the reader package is
+    # outside race_roots. Native prefixes apply to the changed path; README.md
+    # is not in a native prefix, so there is no native lane despite the owner.
+    def test_readme_read_by_test_call_selects_reader_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            (pathlib.Path(td) / "README.md").write_bytes(b"fixture\n")
+            pkgdir = pathlib.Path(td) / "internal" / "serve" / "cmd" / "sessions"
+            pkgdir.mkdir(parents=True)
+            (pkgdir / "sessions_help_text_test.go").write_text(
+                'package sessions\n\n'
+                'import (\n\t"os"\n\t"testing"\n)\n\n'
+                'func TestHelpText(t *testing.T) {\n'
+                '\tb, err := os.ReadFile("../../../../README.md")\n'
+                '\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n'
+                '\t_ = b\n}\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(root=td, go_paths=[
+                "internal/serve/cmd/sessions/sessions_help_text_test.go",
+            ])
+            self.assertEqual(
+                index,
+                {"README.md": {"internal/serve/cmd/sessions"}},
+            )
+            objs = [
+                _p(MODULE),
+                _p(MODULE + "/internal/serve/cmd/sessions"),
+            ]
+            graphs = {
+                os_name: golist.parse_stream(stream(*objs), os_name)
+                for os_name in golist.TARGET_OSES
+            }
+            class R:
+                base = "b"
+                head = "h"
+                merge_base = "b"
+                base_tree_files = []
+                changes = [
+                    type("C", (), {"status": "M", "path": "README.md", "old_path": None})()
+                ]
+            p = selector.plan(td, R(), graphs, self.real_pol, reader_index=index)
+            self.assertEqual(p.mode, "tier1")
+            self.assertEqual(p.fallbacks, [])
+            names = [e.package for e in p.selected["linux"]]
+            self.assertEqual(names, [MODULE + "/internal/serve/cmd/sessions"])
+            self.assertFalse(p.native_required["required"])
+            self.assertEqual(p.race, [])
+
+    # Revert-check (genuine-read contract, negative): a *_test.go that only
+    # MENTIONS the file in a plain string literal (mock/inline data, error
+    # text, classifier input — non-read context) builds an EMPTY index and
+    # selects no package. Reverting to the old whole-literal reader_index
+    # (which indexed every decoded literal regardless of call context)
+    # selects the mention package here and fails this test.
+    def test_readme_string_mention_without_read_call_selects_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkgdir = pathlib.Path(td) / "internal" / "store" / "db"
+            pkgdir.mkdir(parents=True)
+            (pkgdir / "db_test.go").write_text(
+                'package db\n\n'
+                '// README.md documents this package.\n'
+                'var helpExample = "README.md"\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(td, ["internal/store/db/db_test.go"])
+            self.assertEqual(index, {})
+            class R:
+                base = "b"
+                head = "h"
+                merge_base = "b"
+                base_tree_files = []
+                changes = [
+                    type("C", (), {"status": "M", "path": "README.md", "old_path": None})()
+                ]
+            p = selector.plan(td, R(), self.graphs, self.real_pol, reader_index=index)
+            self.assertEqual(p.mode, "tier1")
+            self.assertEqual([e.package for e in p.selected["linux"]], [])
+            self.assertFalse(p.native_required["required"])
+            self.assertEqual(p.race, [])
+
+    # Revert-check: actual prompt_test.go uses CLAUDE.md only as
+    # `ContextFile{Path: "CLAUDE.md", Content: ...}` mock data, not a read.
+    # Scan all tracked HEAD Go sources and inject that same non-empty,
+    # real-source index the planner uses; CLAUDE.md is absent. The source has
+    # only mock context data for CLAUDE.md, not a read. Reverting whole-literal
+    # matching selects prompt because it is in this graph (and race root);
+    # the FIRST `p.selected["linux"] == []` assertion fails.
+    def test_claude_only_change_selects_nothing_no_native_no_race(self):
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        tracked_go_paths = [
+            f for f in gitinput.ls_tree_files(str(repo_root), "HEAD")
+            if f.endswith(".go")
+        ]
+        readers = goreader.reader_index(str(repo_root), tracked_go_paths)
+        self.assertTrue(readers)
+        self.assertNotIn("CLAUDE.md", readers)
+        objs = [
+            _p(MODULE),
+            _p(MODULE + "/internal/agent/prompt"),
+            _p(MODULE + "/internal/agent"),
+            _p(MODULE + "/internal/store/db"),
+        ]
+        graphs = {
+            os_name: golist.parse_stream(stream(*objs), os_name)
+            for os_name in golist.TARGET_OSES
+        }
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            head_tree_files = tracked_go_paths
+            changes = [
+                type("C", (), {"status": "M", "path": "CLAUDE.md", "old_path": None})()
+            ]
+        p = selector.plan(str(repo_root), R(), graphs, self.real_pol, reader_index=readers)
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(p.selected["linux"], [])
+        self.assertFalse(p.native_required["required"])
+        self.assertEqual(p.race, [])
+        self.assertTrue(any(
+            e["package_or_suite"] == "CLAUDE.md" and "no Go owner" in e["reason"]
+            for e in p.not_run
+        ))
+
+    # Revert-check (genuine-read contract, positive docs): docs/api/cli.md
+    # is genuinely read by a tracked test via a static literal filepath.Join
+    # (real read: internal/serve/cmd/admin/serverctl/api/api_docs_lint_test.
+    # go:15 style — Join of six parent components + "docs", "api", "cli.md"),
+    # resolved relative to the test package dir. The docs reader package
+    # is outside race_roots. Native prefixes apply to the changed path; this
+    # docs path is not in a native prefix, so no native lane despite the owner.
+    # Deleting the scanner, the static-Join branch, or the package-dir
+    # resolution (index empty → no selection) fails.
+    def test_docs_only_change_selects_known_reader_package_no_race_native(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkgdir = (pathlib.Path(td) / "internal" / "serve" / "cmd"
+                      / "admin" / "serverctl" / "api")
+            pkgdir.mkdir(parents=True)
+            docs = pathlib.Path(td) / "docs" / "api" / "cli.md"
+            docs.parent.mkdir(parents=True)
+            docs.write_bytes(b"fixture\n")
+            (pkgdir / "api_docs_lint_test.go").write_text(
+                'package api\n\n'
+                'import (\n\t"os"\n\t"path/filepath"\n\t"testing"\n)\n\n'
+                'func TestDocsLint(t *testing.T) {\n'
+                '\t_, err := os.ReadFile(filepath.Join("..", "..", "..",'
+                '"..", "..", "..", "docs", "api", "cli.md"))\n'
+                '\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(td, [
+                "internal/serve/cmd/admin/serverctl/api/api_docs_lint_test.go",
+            ])
+            self.assertEqual(
+                index,
+                {"docs/api/cli.md": {"internal/serve/cmd/admin/serverctl/api"}},
+            )
+            objs = [
+                _p(MODULE),
+                _p(MODULE + "/internal/serve/cmd/admin/serverctl/api"),
+            ]
+            graphs = {
+                os_name: golist.parse_stream(stream(*objs), os_name)
+                for os_name in golist.TARGET_OSES
+            }
+            class R:
+                base = "b"
+                head = "h"
+                merge_base = "b"
+                base_tree_files = []
+                changes = [
+                    type("C", (), {"status": "M", "path": "docs/api/cli.md", "old_path": None})()
+                ]
+            p = selector.plan(td, R(), graphs, self.real_pol, reader_index=index)
+            self.assertEqual(p.mode, "tier1")
+            self.assertEqual(p.fallbacks, [])
+            names = [e.package for e in p.selected["linux"]]
+            self.assertEqual(names, [MODULE + "/internal/serve/cmd/admin/serverctl/api"])
+            self.assertFalse(p.native_required["required"])
+            self.assertEqual(p.race, [])
+
+    # Revert-check (mixed change): a genuine docs read (docs/api/cli.md read
+    # by internal/serve/cmd/admin/serverctl/api) ALONGSIDE a Go production change under
+    # a race_roots root (internal/agent, fixture policy race_roots) must
+    # keep BOTH packages selected AND retain race/native selection — the
+    # narrowed reader must not suppress existing race evidence. Dropping
+    # race_native (empty reasons), dropping either package, or promoting to
+    # full fails here.
+    def test_mixed_docs_and_race_root_change_keeps_race_native_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkgdir = (pathlib.Path(td) / "internal" / "serve" / "cmd"
+                      / "admin" / "serverctl" / "api")
+            pkgdir.mkdir(parents=True)
+            docs = pathlib.Path(td) / "docs" / "api" / "cli.md"
+            docs.parent.mkdir(parents=True)
+            docs.write_bytes(b"fixture\n")
+            (pkgdir / "api_docs_lint_test.go").write_text(
+                'package api\n\n'
+                'import (\n\t"os"\n\t"path/filepath"\n\t"testing"\n)\n\n'
+                'func TestDocsLint(t *testing.T) {\n'
+                '\t_, err := os.ReadFile(filepath.Join("..", "..", "..",'
+                '"..", "..", "..", "docs", "api", "cli.md"))\n'
+                '\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(td, [
+                "internal/serve/cmd/admin/serverctl/api/api_docs_lint_test.go",
+            ])
+            objs = [
+                _p(MODULE),
+                _p(MODULE + "/internal/agent"),
+                _p(MODULE + "/internal/serve/cmd/admin/serverctl/api"),
+            ]
+            graphs = {
+                os_name: golist.parse_stream(stream(*objs), os_name)
+                for os_name in golist.TARGET_OSES
+            }
+            class R:
+                base = "b"
+                head = "h"
+                merge_base = "b"
+                base_tree_files = []
+                changes = [
+                    type("C", (), {"status": "M", "path": "docs/api/cli.md", "old_path": None})(),
+                    type("C", (), {"status": "M", "path": "internal/agent/supervision.go", "old_path": None})(),
+                ]
+            p = selector.plan(td, R(), graphs, self.pol, reader_index=index)
+            self.assertEqual(p.mode, "tier1")
+            names = {e.package for e in p.selected["linux"]}
+            self.assertEqual(
+                names,
+                {
+                    MODULE + "/internal/agent",
+                    MODULE + "/internal/serve/cmd/admin/serverctl/api",
+                },
+            )
+            self.assertTrue(p.native_required["required"])
+            self.assertTrue(any(
+                "race_roots" in r for r in p.native_required["reasons"]
+            ))
+            self.assertIn(MODULE + "/internal/agent", p.race)
+
+    # Revert-check (native prefix, real policy): a changed install asset
+    # under an ACTUAL native_required_prefixes entry ("internal/serve/cmd/",
+    # asserted loaded from .github/ci-policy.toml) must remain native-required —
+    # narrowing the reader scan must not touch native prefix evidence. No
+    # genuine read exists, so no package is selected and mode stays tier1.
+    # Weakening the prefix check or the real policy entry fails here.
+    def test_install_asset_under_real_native_prefix_stays_native(self):
+        self.assertIn("internal/serve/cmd/", self.real_pol.native_required_prefixes)
         class R:
             base = "b"
             head = "h"
             merge_base = "b"
             base_tree_files = []
             changes = [
-                type("C", (), {"status": "M", "path": "README.md", "old_path": None})()
+                type("C", (), {
+                    "status": "M",
+                    "path": "internal/serve/cmd/admin/install/claude_slash_command.yaml",
+                    "old_path": None,
+                })()
             ]
-        readers = {"README.md": {""}}  # root package reads it
-        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index=readers)
+        p = selector.plan(".", R(), self.graphs, self.real_pol, reader_index={})
         self.assertEqual(p.mode, "tier1")
-        names = [e.package for e in p.selected["linux"]]
-        self.assertIn(MODULE, names)
+        self.assertEqual(p.fallbacks, [])
+        self.assertEqual(p.selected["linux"], [])
+        self.assertTrue(p.native_required["required"])
+        self.assertTrue(any(
+            "native_required_prefix" in r for r in p.native_required["reasons"]
+        ))
+
+    # Revert-check (testdata fixture, genuine read): a changed fixture under
+    # a package's testdata/ that is genuinely read by that package's test
+    # (recognized read call, real fixture tree) selects the owning package.
+    # Go testdata ownership (selector.py's "/testdata/" path branch) stays
+    # independent of this reader evidence; either evidence path alone must
+    # select internal/agent (under fixture race_roots, so race/native fire).
+    # Deleting the testdata branch or the scanner (no selection) fails.
+    def test_changed_testdata_fixture_read_by_test_selects_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkgdir = pathlib.Path(td) / "internal" / "agent"
+            (pkgdir / "testdata").mkdir(parents=True)
+            (pkgdir / "testdata" / "input.txt").write_bytes(b"fixture\n")
+            (pkgdir / "agent_test.go").write_text(
+                'package agent\n\n'
+                'import (\n\t"os"\n\t"testing"\n)\n\n'
+                'func TestFixture(t *testing.T) {\n'
+                '\tb, err := os.ReadFile("testdata/input.txt")\n'
+                '\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n'
+                '\t_ = b\n}\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(td, [
+                "internal/agent/agent_test.go",
+            ])
+            self.assertEqual(
+                index,
+                {"internal/agent/testdata/input.txt": {"internal/agent"}},
+            )
+            class R:
+                base = "b"
+                head = "h"
+                merge_base = "b"
+                base_tree_files = []
+                changes = [
+                    type("C", (), {"status": "M", "path": "internal/agent/testdata/input.txt", "old_path": None})()
+                ]
+            p = selector.plan(td, R(), self.graphs, self.pol, reader_index=index)
+            self.assertEqual(p.mode, "tier1")
+            names = [e.package for e in p.selected["linux"]]
+            self.assertEqual(names, [MODULE + "/internal/agent"])
+
+    # Revert-check (genuine read, non-testdata fixture): a changed fixture
+    # with NO policy mapping, NO embed, and NO "/testdata/" path segment
+    # (internal/agent/fixtures/input.txt) is selected ONLY via the genuine
+    # reader evidence: a tracked test statically os.ReadFile's it relative
+    # to its package dir. internal/agent is in self.graphs (fixture
+    # race_roots, so race/native fire). Deleting the genuine-read scanner
+    # (empty index) prevents selection and fails.
+    def test_non_testdata_fixture_genuine_read_selects_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkgdir = pathlib.Path(td) / "internal" / "agent"
+            (pkgdir / "fixtures").mkdir(parents=True)
+            (pkgdir / "fixtures" / "input.txt").write_bytes(b"fixture\n")
+            (pkgdir / "agent_test.go").write_text(
+                'package agent\n\n'
+                'import (\n\t"os"\n\t"testing"\n)\n\n'
+                'func TestFixture(t *testing.T) {\n'
+                '\tb, err := os.ReadFile("fixtures/input.txt")\n'
+                '\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n'
+                '\t_ = b\n}\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(td, [
+                "internal/agent/agent_test.go",
+            ])
+            self.assertEqual(
+                index,
+                {"internal/agent/fixtures/input.txt": {"internal/agent"}},
+            )
+            class R:
+                base = "b"
+                head = "h"
+                merge_base = "b"
+                base_tree_files = []
+                changes = [
+                    type("C", (), {
+                        "status": "M",
+                        "path": "internal/agent/fixtures/input.txt",
+                        "old_path": None,
+                    })()
+                ]
+            p = selector.plan(td, R(), self.graphs, self.pol, reader_index=index)
+            self.assertEqual(p.mode, "tier1")
+            names = [e.package for e in p.selected["linux"]]
+            self.assertEqual(names, [MODULE + "/internal/agent"])
+            self.assertTrue(p.native_required["required"])
+            self.assertIn(MODULE + "/internal/agent", p.race)
+
+    # Revert-check (scratch/temp mention-only): a mention-only file in a
+    # scratch/temp path (never a genuine read, never inert, no mapping)
+    # selects no Go package, stays tier1, and is surfaced as a not_run
+    # "no Go owner" entry. Re-adding basename or mention-level literal
+    # matching selects internal/store/db here and fails.
+    def test_scratch_temp_mention_only_file_selects_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkgdir = pathlib.Path(td) / "internal" / "store" / "db"
+            pkgdir.mkdir(parents=True)
+            (pkgdir / "db_test.go").write_text(
+                'package db\n\n'
+                'var scratchNote = "tmp/scratch/notes.md"\n',
+                encoding="utf-8",
+            )
+            index = goreader.reader_index(td, ["internal/store/db/db_test.go"])
+            self.assertEqual(index, {})
+            class R:
+                base = "b"
+                head = "h"
+                merge_base = "b"
+                base_tree_files = []
+                changes = [
+                    type("C", (), {"status": "M", "path": "tmp/scratch/notes.md", "old_path": None})()
+                ]
+            p = selector.plan(td, R(), self.graphs, self.pol, reader_index=index)
+            self.assertEqual(p.mode, "tier1")
+            self.assertEqual([e.package for e in p.selected["linux"]], [])
+            self.assertTrue(any(
+                e["package_or_suite"] == "tmp/scratch/notes.md"
+                and "no Go owner" in e["reason"]
+                for e in p.not_run
+            ))
 
     # Revert-check (contract item 2): .gitignore is NOT inert (read at
     # runtime by internal/kit/fs/fsext/ls.go:197). Under the exact-full
-    # contract, with no literal match it selects nothing and stays tier1;
+    # contract, with no genuine test-reader match it selects nothing and stays tier1;
     # adding ".gitignore" to inert_patterns would skip it silently and the
     # old unknown-ownership full fallback is gone either way, so this test
     # pins the current tier1/no-selection outcome.
@@ -1307,20 +1727,110 @@ class GoReaderTests(unittest.TestCase):
         src = "const p = `docs/api/cli.md`\nvar r = 'x'\nvar q = `a` + `b`"
         self.assertEqual(goreader.string_literals(src), ["docs/api/cli.md", "a", "b"])
 
-    # Revert-check: goreader.reader_index scans tracked .go files only and
-    # maps literal value -> package dirs; goreader.reader_owners' exact-path
-    # and basename branches. Uses temp tracked-style files on disk (no
-    # machine paths in expectations).
-    def test_reader_index_and_owners(self):
+    # Revert-check: goreader.read_targets' simple-identifier substitution
+    # must replace only the identifier, not the full recognized call.
+    # Replacing the whole call corrupts `os.ReadFile`; the expected-target
+    # assertion is the first failure.
+    def test_read_targets_one_letter_identifier(self):
+        src = 'package agent\nvar i = "fixture.txt"\n_, _ = os.ReadFile(i)\n'
+        self.assertEqual(
+            goreader.read_targets(src, "internal/agent"),
+            {"internal/agent/fixture.txt"},
+        )
+
+    # Revert-check: goreader.read_targets resolves a simple identifier only
+    # when assigned directly from a static literal filepath.Join, and only
+    # when not reassigned. Mirrors api_openapi_docs_golden_test.go:44,56:
+    # filepath.Join from internal/serve/server/rest/api resolves to
+    # docs/api/openapi.json. Dynamic/temp components and reassigned variables
+    # remain excluded; fakeos.ReadFile must not match the API boundary.
+    def test_read_targets_static_path_variable_and_dynamic_exclusions(self):
+        src = (
+            'package api\n'
+            'func TestDocs(t *testing.T) {\n'
+            '\tpath := filepath.Join("..", "..", "..", "..", "..", "docs", "api", "openapi.json")\n'
+            '\t_, _ = os.ReadFile(path)\n'
+            '\tdynamic := filepath.Join(t.TempDir(), "openapi.json")\n'
+            '\t_, _ = os.ReadFile(dynamic)\n'
+            '\tvariable := path\n'
+            '\t_, _ = os.ReadFile(variable)\n'
+            '\treassigned := filepath.Join("..", "..", "..", "..", "..", "docs", "api", "reassigned.json")\n'
+            '\treassigned = filepath.Join(t.TempDir(), "replacement")\n'
+            '\t_, _ = os.ReadFile(reassigned)\n'
+            '\tfakeos.ReadFile("docs/api/fake.json")\n'
+            '}\n'
+        )
+        self.assertEqual(
+            goreader.read_targets(src, "internal/serve/server/rest/api"),
+            {"docs/api/openapi.json"},
+        )
+
+    # Revert-check: goreader.read_targets' recognized-API scan resolves a
+    # literal path AND a static literal filepath.Join relative to the test
+    # package dir, staying inside the repo. Mirrors the real reads:
+    # os.ReadFile("../../../../README.md") from internal/serve/cmd/sessions
+    # and the api_docs_lint_test.go Join down to docs/api/cli.md. Breaking
+    # the package-dir resolution, the Join branch, or the escape handling
+    # fails these assertions.
+    def test_read_targets_literal_and_join_resolution(self):
+        src = (
+            'package sessions\n'
+            'var a = os.ReadFile("../../../../README.md")\n'
+            'var b = os.ReadFile(filepath.Join("..", "..", "..", "..",\n'
+            '\t"docs", "api", "cli.md"))\n'
+            'var c = ioutil.ReadFile(`internal/kit/fs/filelock/lock.txt`)\n'
+            'var d = os.ReadFile(filepath.Join("testdata", "in.txt",))\n'
+        )
+        self.assertEqual(
+            goreader.read_targets(src, "internal/serve/cmd/sessions"),
+            {
+                "README.md",
+                "docs/api/cli.md",
+                "internal/serve/cmd/sessions/internal/kit/fs/filelock/lock.txt",
+                "internal/serve/cmd/sessions/testdata/in.txt",
+            },
+        )
+
+    # Revert-check: goreader.read_targets excludes non-literal/dynamic and
+    # temporary path components (variable args, os.TempDir / t.TempDir
+    # joins, identifier components), absolute paths, paths escaping the
+    # repo, and comment-only mentions. Mapping any of these fails.
+    def test_read_targets_rejects_dynamic_temp_and_escaping_paths(self):
+        src = (
+            'package agent\n'
+            '// os.ReadFile("docs/comment-only.md") mentioned in a comment\n'
+            'var a = os.ReadFile(name)\n'
+            'var b = os.ReadFile(filepath.Join(dir, "x.txt"))\n'
+            'var c = os.ReadFile(filepath.Join(t.TempDir(), "f.txt"))\n'
+            'var d = os.ReadFile(filepath.Join(os.TempDir(), "f.txt"))\n'
+            'var e = os.ReadFile("/etc/hosts")\n'
+            'var f = os.ReadFile("../../../outside.txt")\n'
+        )
+        self.assertEqual(goreader.read_targets(src, "internal/agent"), set())
+
+    # Revert-check: goreader.reader_index scans ONLY tracked *_test.go
+    # files (a production .go with an identical read call contributes no
+    # evidence) and goreader.reader_owners matches the exact normalized
+    # repo-relative path ONLY — no basename matching. Basename lookup or
+    # production-file scanning fails these assertions. Uses temp
+    # tracked-style files on disk (no machine paths in expectations).
+    def test_reader_index_test_files_only_and_owners_exact_path(self):
         with tempfile.TemporaryDirectory() as td:
             pkgdir = pathlib.Path(td) / "internal" / "agent"
             pkgdir.mkdir(parents=True)
             (pkgdir / "a.go").write_text(
-                'package agent\n\nvar p = "internal/agent/templates/prompt.md"\n',
+                'package agent\n\n'
+                'import "os"\n\n'
+                'var p, _ = os.ReadFile("internal/agent/templates/prompt.md")\n',
                 encoding="utf-8",
             )
             (pkgdir / "a_test.go").write_text(
-                'package agent_test\n\nvar b = "config.yaml"\n',
+                'package agent\n\n'
+                'import (\n\t"os"\n\t"testing"\n)\n\n'
+                'func TestT(t *testing.T) {\n'
+                '\t_, _ = os.ReadFile("../../README.md")\n'
+                '\t_, _ = os.ReadFile("config.yaml")\n'
+                '}\n',
                 encoding="utf-8",
             )
             index = goreader.reader_index(td, [
@@ -1328,10 +1838,27 @@ class GoReaderTests(unittest.TestCase):
                 "internal/agent/a_test.go",
             ])
             self.assertEqual(
-                index["internal/agent/templates/prompt.md"], {"internal/agent"}
+                index,
+                {
+                    "README.md": {"internal/agent"},
+                    "internal/agent/config.yaml": {"internal/agent"},
+                },
             )
-            self.assertEqual(goreader.reader_owners(index, "internal/agent/templates/prompt.md"), {"internal/agent"})
-            self.assertEqual(goreader.reader_owners(index, "docs/elsewhere/config.yaml"), {"internal/agent"})
+            self.assertEqual(
+                goreader.reader_owners(index, "README.md"), {"internal/agent"}
+            )
+            self.assertEqual(
+                goreader.reader_owners(
+                    index, "internal/agent/config.yaml"
+                ),
+                {"internal/agent"},
+            )
+            # No basename matching: a same-basename file elsewhere selects
+            # nothing.
+            self.assertEqual(
+                goreader.reader_owners(index, "docs/elsewhere/config.yaml"),
+                set(),
+            )
             self.assertEqual(goreader.reader_owners(index, "unrelated.bin"), set())
 
     # Revert-check: selector.plan end-to-end reader evidence path — covered by

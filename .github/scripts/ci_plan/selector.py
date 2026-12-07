@@ -135,17 +135,19 @@ def _owner_changes(repo, graphs: dict, polobj: pol.Policy, readers) -> dict[str,
                 mapped.update(pol.map_non_go(path, polobj.non_go_mappings))
                 # Static Go reader scan (exact rule documented in
                 # ci_plan/goreader.py): the changed file's normalized
-                # repo-relative path and its basename are compared
-                # against decoded Go string-literal values from tracked
-                # head-tree Go source/tests; each exact match selects the
-                # literal's package owner as a production change. P1 fix:
-                # this scan now runs for EVERY non-inert non-Go changed
-                # file and is UNIONED with embed/testdata/mapping owners
-                # above — previously it ran only in the no-mapped-evidence
-                # branch, so a file with mapping/embed evidence lost the
-                # literal reader's package (revert-check: moving this
-                # reader_owners call back inside an `if not mapped:` /
-                # else-only branch at selector.py:159 makes
+                # repo-relative path is matched ONLY against genuine
+                # repository-content reads — recognized file-reading API
+                # calls (os.ReadFile / ioutil.ReadFile) with a literal path,
+                # static literal filepath.Join, or the narrow same-file helper
+                # shape expanded only at direct literal callsites (see the
+                # goreader rule in README.md), resolved relative to the test
+                # package dir and staying inside the repo. String mentions,
+                # comments, and basename-only matches never count; temp/dynamic
+                # path components are not mapped.
+                # This scan runs for EVERY non-inert non-Go changed file
+                # and is UNIONED with embed/testdata/mapping owners above
+                # (revert-check: moving this reader_owners call back inside
+                # an `if not mapped:` / else-only branch makes
                 # test_embed_and_literal_evidence_select_both_packages
                 # fail).
                 if not pol.is_inert(path, polobj):
@@ -168,7 +170,7 @@ def _owner_changes(repo, graphs: dict, polobj: pol.Policy, readers) -> dict[str,
                     # (e.g. a root LICENSE_probe_test.go) keeps its Go owner.
                     continue
                 else:
-                    # No matched literal/mapping/embed/testdata evidence:
+                    # No recognized test-reader/mapping/embed/testdata evidence:
                     # selects NO Go package and does NOT force full mode
                     # (recorded as an unowned change, see plan() not_run).
                     e = entry(fdir)
@@ -201,10 +203,10 @@ def plan(
     module_packages = list(linux_graph.packages.values())
 
     def readers():
-        # Lazy static Go reader index (see ci_plan/goreader.py): built only
+        # Lazy genuine-read index (see ci_plan/goreader.py): built only
         # when some non-Go change lacks embed/testdata/mapping/inert
-        # evidence. Scans ONLY tracked head-tree .go files (same ls-tree
-        # basis as base_tree_files), reading checked-out contents —
+        # evidence. Scans ONLY tracked head-tree *_test.go files (same
+        # ls-tree basis as base_tree_files), reading checked-out contents —
         # consistent with the plan's checkout-based inputs. Test fixtures
         # without head_tree_files fall back to the base tree list. Tests may
         # inject a prebuilt index via reader_index for determinism.
@@ -256,8 +258,8 @@ def plan(
         if owner is None:
             # Directory is not a package in any head graph (deleted package or
             # unowned non-Go change). Consult base tree: was it a Go package
-            # there? Unowned non-Go changes (ch.unknown, no reader evidence)
-            # are NOT deleted packages: they select no Go package.
+            # there? Unowned non-Go changes (ch.unknown, no recognized
+            # test-reader evidence) are NOT deleted packages: they select no Go package.
             base_has_go = any(
                 f.startswith((d + "/") if d else "")
                 and f.endswith(".go")
@@ -280,7 +282,7 @@ def plan(
             if ch.unknown:
                 unknown_paths.extend(sorted(ch.files))
             continue
-        # Unowned non-Go change (no embed/testdata/mapping/literal
+        # Unowned non-Go change (no embed/testdata/mapping/test-reader
         # evidence): selects NO Go package even when its directory
         # resolves to one; recorded as not_run coverage instead.
         # A test-only Go edit merged into the same dir entry keeps its
@@ -304,7 +306,7 @@ def plan(
             {
                 "os": "all",
                 "package_or_suite": f,
-                "reason": "no Go owner (no embed/testdata/mapping/Go-literal evidence); not selected",
+                "reason": "no Go owner (no embed/testdata/mapping/test-reader evidence); not selected",
             }
         )
 
@@ -343,8 +345,8 @@ def plan(
     # .github/ci-policy.toml. Guard SCRIPTS (.githooks/*) are deliberately
     # NOT here: they execute in the tier1 `checks` job of every run, so a
     # guard edit is validated by the checks job itself and must not force
-    # full; a guard edit selects no Go package unless a Go literal matches
-    # it (static reader scan above).
+    # full; a guard edit selects no Go package unless a tracked Go test genuinely
+    # reads it according to goreader (static reader scan above).
     guard_hits = []
     for ch in repo.changes:
         for path in ([ch.path, ch.old_path] if ch.old_path else [ch.path]):
