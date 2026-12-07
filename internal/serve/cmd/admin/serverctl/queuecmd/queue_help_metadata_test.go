@@ -1,0 +1,50 @@
+package queuecmd
+
+// Task #267 (lane helps, fix round 1): standalone pins for the queue
+// subcommand help metadata, verified against the implementations:
+//   - `queue list --status` filters with an exact SQL match
+//     (queue.Service.List, WHERE status = ?); the usage must list only the
+//     real statuses pending|running|done|failed|cancelled (queue.go status
+//     constants) — the earlier "…|all" value matched nothing. The flag is
+//     registered inside NewQueueCmd()'s sync.Once, so the test must call
+//     NewQueueCmd() before looking the flag up on the package-level
+//     command variable (a bare Lookup on the un-constructed command finds
+//     nothing).
+//   - `queue show` truncates the prompt line to 200 characters
+//     (cliout.Truncate(t.Prompt, 200) in the RunE).
+//   - `queue rm` deletes only pending/done/failed/cancelled rows
+//     (queue.Service.Remove: DELETE ... AND status IN (...)); running is
+//     excluded, so the Long must not say "pending" alone.
+//   - `queue clear` defaults to pending/done/failed/cancelled and leaves
+//     running rows (queue.Service.Clear's empty-status default); with
+//     --status it matches that exact status only.
+// Revert-check: restoring the old "Remove a pending queue task by id"/
+// "all of them" Longs or the "…|all" flag usage turns the assertions red.
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestQueueListStatusUsage_ListsOnlyRealStatuses(t *testing.T) {
+	NewQueueCmd() // registers the flags (sync.Once) before the lookup
+	require.Equal(t, "Filter by status: pending|running|done|failed|cancelled",
+		queueListCmd.Flags().Lookup("status").Usage)
+}
+
+func TestQueueShowLong_PinsPromptTruncation(t *testing.T) {
+	require.Contains(t, queueShowCmd.Long, "truncated to 200 characters")
+}
+
+func TestQueueRmLong_PinsDeletableStatuses(t *testing.T) {
+	require.Contains(t, queueRmCmd.Long, "pending, done, failed or cancelled")
+	require.NotContains(t, strings.ToLower(queueRmCmd.Long), "remove a pending queue task")
+}
+
+func TestQueueClearLong_PinsDefaultStatusesAndExactStatusFlag(t *testing.T) {
+	require.Contains(t, queueClearCmd.Long, "pending, done, failed and cancelled")
+	require.Contains(t, queueClearCmd.Long, "leaves running tasks alone")
+	require.Contains(t, queueClearCmd.Long, "exact status")
+}

@@ -19,7 +19,16 @@ var stdinIsTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
 var lockCmd = &cobra.Command{
 	Use:   "lock [password]",
 	Short: "Protect settings or manage machine-wide command locks",
-	Args:  cobra.ExactArgs(1),
+	Long: `Protect settings with a password, or manage machine-wide command locks.
+
+` + "`rush lock <password>`" + ` marks the chosen scope's configuration (--global by
+default, --local for the workspace rush.json) as protected; later commands need
+` + "--password <password>" + ` to change protected settings.
+
+Machine-wide command locks are separate subcommands: ` + "`rush lock list`" + ` shows holders
+and waiters, and ` + "`rush lock run <name> -- <command>`" + ` serializes heavy commands across
+checkouts — do not write wrapper scripts (see ` + "`rush lock run --help`" + `).`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if args[0] == "" {
 			return errors.New("an argument must not be empty")
@@ -57,7 +66,9 @@ var lockCmd = &cobra.Command{
 var unlockCmd = &cobra.Command{
 	Use:   "unlock [password]",
 	Short: "Remove settings protection",
-	Args:  cobra.ExactArgs(1),
+	Long: `Remove settings protection for the chosen scope (--global by default, --local for
+the workspace) using the password it was locked with.`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if args[0] == "" {
 			return errors.New("an argument must not be empty")

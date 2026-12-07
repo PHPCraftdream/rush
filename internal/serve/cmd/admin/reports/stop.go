@@ -29,7 +29,16 @@ func (passwordError) ExitCode() int { return 76 }
 func NewStopCommand() *cobra.Command {
 	var reason string
 	var local, lock, lift, status, global, jsonOut, passwordStdin bool
-	c := &cobra.Command{Use: "stop <duration>", Short: "Pause new Rush work temporarily", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	c := &cobra.Command{Use: "stop <duration>", Short: "Pause new Rush work temporarily", Args: cobra.MaximumNArgs(1), Long: `Refuse new run work for a duration (e.g. 2h, 2d) in the chosen scope.
+Setting or lifting a stop defaults to the global scope; --local targets
+the current workspace.
+
+--status with neither scope flag checks the global stop first, then the
+workspace's; --global or --local reports exactly one of them (--json for
+stable machine-readable output). --lift removes an active stop early; it
+cannot be combined with a duration, --reason or --lock. --reason records a
+free-text reason; --lock password-protects the stop (password via
+--password-stdin).`, RunE: func(cmd *cobra.Command, args []string) error {
 		if local && global {
 			return fmt.Errorf("--local and --global are mutually exclusive")
 		}
