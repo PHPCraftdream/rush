@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -475,4 +477,85 @@ func TestBatchIntakeDoneLeafWithEmptyOutputIsAvailable(t *testing.T) {
 			require.False(t, node.OutputExpired)
 		}
 	}
+}
+
+// TestBatchIntakeReplayDigestIsLiteralBodyPlusRoleSnapshotHash pins the exact
+// replay digest bytes (RC-G1 stamp, lane basegaps). The submit reference
+// stores hashShort(body+BatchRoleSnapshotHash(normalized), 16)
+// (internal/serve/server/rest/apibatch/service.go:263, hashShort at :191–194
+// = first 16 hex chars of sha256) next to hashShort(key, 16) inside
+// "batch-cli:api:<tokenID>:<keyHash>:<bodyHash>:<rootID>" (service.go:198–213).
+// The body operand is the LITERAL request bytes, not a re-serialization: a
+// whitespace-variant of the same parsed batch conflicts under the same key
+// (asserted in TestBatchIntakeIdempotencyIsDurableAndBodyBound). For a spec
+// whose agent leaves carry no role, admission returns the spec unchanged
+// (batch_role_admission.go:131–141) so no snapshot is ever appended and
+// BatchRoleSnapshotHash marshals a NIL []any slice (batch_role_admission.go
+// :299-302): json.Marshal(nil slice) emits the literal bytes "null", NOT
+// "[]", so the role operand is hex(sha256("null")) =
+// 74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b.
+// The digest preimage is therefore exactly:
+//
+//	utf8(literal body) ++ hex(sha256("null"))   (concatenated ASCII hex, no separator)
+func TestBatchIntakeReplayDigestIsLiteralBodyPlusRoleSnapshotHash(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := f.token(t, "digest", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	const body = `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"same"}}]}`
+
+	// Independently computed oracle: sha256(literal body bytes + role snapshot
+	// hash hex). The FULL 64-hex digest is frozen as a literal (independently
+	// recomputed with a standalone hashlib script over the exact preimage
+	// bytes, not a guess and not copied from a test run); the stored submit
+	// reference keeps only its first 16 hex chars (service.go:263, hashShort
+	// :191–194). Freezing the whole digest means an encoder change (hashing a
+	// re-serialized body, the parsed spec, the key, or a longer/shorter
+	// truncation) breaks this assertion instead of silently re-scoping every
+	// replay. roleSnapshotHash = hex(sha256("null")) because the nil snapshot
+	// slice marshals as null.
+	const roleSnapshotHash = "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+	sum := sha256.Sum256([]byte(body + roleSnapshotHash))
+	expectedBodyDigest := hex.EncodeToString(sum[:])
+	const expectedBodyDigestConstant = "4a2c8a65f2ff9fc61369ce9a34d07b801118b6aa2ba10f80b78175b9a7703ceb"
+	const expectedBodyDigestPrefix = "4a2c8a65f2ff9fc6"
+	// Full calculated digest must equal the frozen literal, and the frozen
+	// 16-char prefix constant must equal both the head of that digest and the
+	// stored reference truncation.
+	require.Equal(t, expectedBodyDigestConstant, expectedBodyDigest,
+		"the literal FULL sha256 digest must equal the independently computed sha256 of literal body bytes + role snapshot hash; if this fails the encoder moved and the constant must be re-derived from service.go:263, not regressed")
+	require.Equal(t, expectedBodyDigestPrefix, expectedBodyDigestConstant[:16],
+		"the frozen 16-char prefix constant is the head of the frozen full digest")
+
+	const idempotencyKey = "digest-key"
+	accepted := f.do(t, token, http.MethodPost, "/batches", body, "Idempotency-Key", idempotencyKey).accepted(t)
+	require.False(t, accepted.Replayed)
+
+	fac, err := f.app.BatchCLIStore()
+	require.NoError(t, err)
+	roots, err := fac.Store.BatchAPIRoots(t.Context(), serviceSessionID(token2ID(t, f, token)))
+	require.NoError(t, err)
+	require.NotEmpty(t, roots)
+	const expectedKeyDigest = "a4e354d72cf17a12" // hex(sha256("digest-key"))[:16]
+	found := false
+	for _, root := range roots {
+		if root.Root != accepted.RootID {
+			continue
+		}
+		found = true
+		rest, ok := strings.CutPrefix(root.Ref, "batch-cli:api:"+token2ID(t, f, token)+":")
+		require.True(t, ok, "submit reference keeps the token-scoped api family: %s", root.Ref)
+		parts := strings.Split(rest, ":")
+		require.Len(t, parts, 3, "ref = keyHash:bodyHash:rootID: %s", root.Ref)
+		require.Equal(t, expectedKeyDigest, parts[0], "the key is hashed as sha256(key)[:16], never stored raw")
+		require.Equal(t, expectedBodyDigestPrefix, parts[1],
+			"the stored body digest is hashShort(literal body bytes + role snapshot hash, 16) (service.go:263), i.e. the frozen 16-char prefix of the full frozen digest")
+		require.Equal(t, accepted.RootID, parts[2])
+	}
+	require.True(t, found, "the accepted root carries its submit reference")
+
+	// A whitespace re-serialization of the identical parsed batch is a
+	// DIFFERENT digest over the literal bytes: it must conflict, not replay.
+	respaced := f.do(t, token, http.MethodPost, "/batches", `{ "mode" : "parallel", "items":[{"tool":"agent","input":{"prompt":"same"}}] }`, "Idempotency-Key", idempotencyKey)
+	require.Equal(t, http.StatusUnprocessableEntity, respaced.Status, string(respaced.Body),
+		"whitespace-only bytes change the digest and conflict under the same key")
+	require.NotContains(t, string(respaced.Body), accepted.RootID)
 }
