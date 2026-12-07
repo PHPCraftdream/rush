@@ -126,6 +126,9 @@ func HandleTickObserved(tree Tree, durable Durable, ops TickOps, ctx context.Con
 	// queued below with a row-keyed Continuation owner pinning its
 	// binding until the pump rebuild releases it in either outcome.
 	if diskport.CallCarriesDiskProvider(call) && diskport.RequirementFromCall(call) == nil {
+		if idleRelease != nil {
+			idleRelease()
+		}
 		if call.CallOptions.DiskBindingID != "" {
 			return false, fmt.Errorf("%w: provider-dependent session continuation cannot be durably queued", durable.DiskUnavailable())
 		}
@@ -136,6 +139,9 @@ func HandleTickObserved(tree Tree, durable Durable, ops TickOps, ctx context.Con
 	// instead of being consumed into a row a restart could only replay as
 	// a non-batch session.
 	if call.BatchQuestion != nil {
+		if idleRelease != nil {
+			idleRelease()
+		}
 		slog.Error("coordinator: refusing to durably enqueue a call carrying batch question capability",
 			"session_id", call.SessionID, "logical_call_id", call.LogicalCallID)
 		return false, fmt.Errorf("%w (session=%s)", batchinst.ErrBatchQuestionCapabilityNotDurable, call.SessionID)
@@ -171,6 +177,9 @@ func HandleTickObserved(tree Tree, durable Durable, ops TickOps, ctx context.Con
 	if req := diskport.RequirementFromCall(call); req != nil {
 		rel, ok := durable.HoldDurableContinuationOwner(req.BindingID, idempotencyKey)
 		if !ok {
+			if idleRelease != nil {
+				idleRelease()
+			}
 			return false, fmt.Errorf("%w: interrupt replacement's disk provider binding %s is already lost (session=%s)", durable.DiskUnavailable(), req.BindingID, sessionID)
 		}
 		holdRelease = rel
