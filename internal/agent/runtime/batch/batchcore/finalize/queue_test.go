@@ -22,17 +22,21 @@ import (
 // panics with a nil-pointer failure that surfaces as a test failure.
 type queueFakeDriver struct {
 	agentcall.SessionAgent
-	shuttingDown bool
-	reserveOK    bool
-	reserveCalls atomic.Int64
-	releaseCalls atomic.Int64
-	runs         atomic.Int64
-	holdCancel   context.CancelFunc
-	holdCtx      context.Context
-	onRun        func(ctx context.Context, call agentcall.SessionAgentCall) (*fantasy.AgentResult, error)
+	shuttingDown      bool
+	reserveOK         bool
+	reserveCalls      atomic.Int64
+	releaseCalls      atomic.Int64
+	runs              atomic.Int64
+	shuttingDownCalls atomic.Int64
+	holdCancel        context.CancelFunc
+	holdCtx           context.Context
+	onRun             func(ctx context.Context, call agentcall.SessionAgentCall) (*fantasy.AgentResult, error)
 }
 
-func (d *queueFakeDriver) ShuttingDown() bool { return d.shuttingDown }
+func (d *queueFakeDriver) ShuttingDown() bool {
+	d.shuttingDownCalls.Add(1)
+	return d.shuttingDown
+}
 
 func (d *queueFakeDriver) ReserveExclusive(ctx context.Context, sessionID string) (context.Context, uint64, context.CancelFunc, bool) {
 	d.reserveCalls.Add(1)
@@ -56,22 +60,35 @@ func (d *queueFakeDriver) Run(ctx context.Context, call agentcall.SessionAgentCa
 // queueFakeHost is a fake QueueComponentHost recording every port call and
 // failing (via require inside the test) on unexpected usage.
 type queueFakeHost struct {
-	sessions    session.Service
-	current     agentcall.SessionAgent
-	subAgents   *toolwrap.Registry
-	readyWait   atomic.Int64
-	reservedOwn atomic.Int64
-	withOwner   func(ctx context.Context, sessionID string, epoch uint64, cancel context.CancelFunc, onHandoff func()) context.Context
+	sessions       session.Service
+	current        agentcall.SessionAgent
+	subAgents      *toolwrap.Registry
+	readyWait      atomic.Int64
+	reservedOwn    atomic.Int64
+	sessionsCalls  atomic.Int64
+	currentCalls   atomic.Int64
+	subAgentsCalls atomic.Int64
+	withOwner      func(ctx context.Context, sessionID string, epoch uint64, cancel context.CancelFunc, onHandoff func()) context.Context
 }
 
-func (h *queueFakeHost) SessionsService() session.Service { return h.sessions }
+func (h *queueFakeHost) SessionsService() session.Service {
+	h.sessionsCalls.Add(1)
+	return h.sessions
+}
+
 func (h *queueFakeHost) CurrentAgent() agentcall.SessionAgent {
+	h.currentCalls.Add(1)
 	if h.current == nil {
 		panic("queueFakeHost: unexpected CurrentAgent call")
 	}
 	return h.current
 }
-func (h *queueFakeHost) SubAgentDrivers() *toolwrap.Registry { return h.subAgents }
+
+func (h *queueFakeHost) SubAgentDrivers() *toolwrap.Registry {
+	h.subAgentsCalls.Add(1)
+	return h.subAgents
+}
+
 func (h *queueFakeHost) ReadyWait() error {
 	h.readyWait.Add(1)
 	return nil
@@ -186,6 +203,10 @@ func TestSelectFinalizationQueueDriverDropsRequirementVersionMismatch(t *testing
 	require.ErrorIs(t, err, session.ErrAgentFinalizationDriverUnavailable)
 	require.Nil(t, driver)
 	require.Zero(t, generation)
+	// The registry is the only lookup; a mismatched stored requirement
+	// refuses before falling back to the current agent.
+	require.EqualValues(t, 1, host.subAgentsCalls.Load())
+	require.Zero(t, host.currentCalls.Load())
 }
 
 // Revert: remove the pre-reservation driver.ShuttingDown() check in RunFinalizationQueuedCall.
@@ -199,6 +220,17 @@ func TestRunQueuedCallRefusesShuttingDownDriverBeforeReservation(t *testing.T) {
 	_, err := component.RunFinalizationQueuedCall(runCtx, "row-shutdown", data, queueRefuseRebuild, queueRefuseRun)
 	require.ErrorIs(t, err, agentcall.ErrAgentShuttingDown)
 	require.Zero(t, driver.reserveCalls.Load(), "shutdown must be refused before the reservation")
+	// Exactly one pre-reservation shutdown probe; no reservation, release
+	// or run. Driver selection still resolves the registry once and falls
+	// back to the current agent once before the probe fires.
+	require.EqualValues(t, 1, driver.shuttingDownCalls.Load())
+	require.Zero(t, driver.releaseCalls.Load())
+	require.Zero(t, driver.runs.Load())
+	require.EqualValues(t, 1, host.readyWait.Load())
+	require.EqualValues(t, 1, host.sessionsCalls.Load())
+	require.EqualValues(t, 1, host.subAgentsCalls.Load())
+	require.EqualValues(t, 1, host.currentCalls.Load())
+	require.Zero(t, host.reservedOwn.Load())
 }
 
 // Revert: remove the `err == nil && !handedOff` ErrFinalizationFactsUnavailable check in RunFinalizationQueuedCall.
@@ -214,6 +246,19 @@ func TestRunQueuedCallDetectsMissingHandoffOnNilError(t *testing.T) {
 	_, err := component.RunFinalizationQueuedCall(runCtx, "row-handoff", data, queuePassThroughRebuild, queueDriverRun(driver))
 	require.ErrorIs(t, err, gate.ErrFinalizationFactsUnavailable)
 	require.EqualValues(t, 1, driver.runs.Load(), "run must have completed without the handoff")
+	// A full admission runs two shutdown probes (pre-reservation and
+	// post-reservation), reserves and releases exactly once, resolves the
+	// driver through the registry once and falls back to the current agent
+	// once, and takes reserved ownership once even though the handoff was
+	// never confirmed.
+	require.EqualValues(t, 2, driver.shuttingDownCalls.Load())
+	require.EqualValues(t, 1, driver.reserveCalls.Load())
+	require.EqualValues(t, 1, driver.releaseCalls.Load())
+	require.EqualValues(t, 1, host.readyWait.Load())
+	require.EqualValues(t, 1, host.sessionsCalls.Load())
+	require.EqualValues(t, 1, host.subAgentsCalls.Load())
+	require.EqualValues(t, 1, host.currentCalls.Load())
+	require.EqualValues(t, 1, host.reservedOwn.Load())
 }
 
 // Revert: drop the accepted.rowID != rowID comparison in RestoreFinalizationQueuedCall.
@@ -235,6 +280,11 @@ func TestRestoreFinalizationQueuedCallRejectsAnotherRowID(t *testing.T) {
 	snapshot, err := component.RestoreFinalizationQueuedCall(ctx, "row-a", data)
 	require.NoError(t, err)
 	require.Equal(t, accepted.snapshot, snapshot)
+	// The accepted context answers both calls without fetching the sessions
+	// service or any driver.
+	require.Zero(t, host.sessionsCalls.Load())
+	require.Zero(t, host.currentCalls.Load())
+	require.Zero(t, host.subAgentsCalls.Load())
 }
 
 // Revert: remove the `err == nil && executionCtx.Err() != nil` post-run check in RunFinalizationQueuedCall.
@@ -251,6 +301,17 @@ func TestRunQueuedCallCancellationAfterRunIsNotSilentlyAccepted(t *testing.T) {
 	component := NewQueueComponent(host)
 	_, err := component.RunFinalizationQueuedCall(runCtx, "row-cancel", data, queuePassThroughRebuild, queueDriverRun(driver))
 	require.ErrorIs(t, err, context.Canceled)
+	// A full admission, then the post-run cancellation refusal: exactly one
+	// run and one reserve/release cycle, no retry.
+	require.EqualValues(t, 1, driver.runs.Load())
+	require.EqualValues(t, 2, driver.shuttingDownCalls.Load())
+	require.EqualValues(t, 1, driver.reserveCalls.Load())
+	require.EqualValues(t, 1, driver.releaseCalls.Load())
+	require.EqualValues(t, 1, host.readyWait.Load())
+	require.EqualValues(t, 1, host.sessionsCalls.Load())
+	require.EqualValues(t, 1, host.subAgentsCalls.Load())
+	require.EqualValues(t, 1, host.currentCalls.Load())
+	require.EqualValues(t, 1, host.reservedOwn.Load())
 }
 
 // Revert: remove the `accepted != nil && ctx.Err() != nil` check in FinalizationQueueDriverForRun.
@@ -269,6 +330,13 @@ func TestFinalizationQueueDriverForRunRefusesCanceledAcceptedContext(t *testing.
 		SessionID: "owner", LogicalCallID: "logical",
 	})
 	require.ErrorIs(t, err, context.Canceled)
+	// The nil-requirement call resolves through the current agent once; no
+	// shutdown probe or reservation runs on the refusal path.
+	require.EqualValues(t, 1, host.currentCalls.Load())
+	require.Zero(t, host.subAgentsCalls.Load())
+	require.Zero(t, current.shuttingDownCalls.Load())
+	require.Zero(t, current.reserveCalls.Load())
+	require.Zero(t, current.releaseCalls.Load())
 }
 
 // Revert: remove the `call.FinalizationAuthorities = snapshot` assignment in RunFinalizationQueuedCall.
@@ -288,6 +356,16 @@ func TestRunQueuedCallAttachesSnapshotToRebuiltCall(t *testing.T) {
 	require.NotNil(t, captured.FinalizationAuthorities.Requirement(),
 		"the consumed snapshot must be attached to the rebuilt call")
 	require.Equal(t, fixture.snapshot.Requirement(), captured.FinalizationAuthorities.Requirement())
+	// The run attempted exactly once with the full admission port totals.
+	require.EqualValues(t, 1, driver.runs.Load())
+	require.EqualValues(t, 2, driver.shuttingDownCalls.Load())
+	require.EqualValues(t, 1, driver.reserveCalls.Load())
+	require.EqualValues(t, 1, driver.releaseCalls.Load())
+	require.EqualValues(t, 1, host.readyWait.Load())
+	require.EqualValues(t, 1, host.sessionsCalls.Load())
+	require.EqualValues(t, 1, host.subAgentsCalls.Load())
+	require.EqualValues(t, 1, host.currentCalls.Load())
+	require.EqualValues(t, 1, host.reservedOwn.Load())
 }
 
 // Revert: drop only the `&& !handedOff` clause of the handoff check in RunFinalizationQueuedCall
@@ -311,4 +389,11 @@ func TestRunQueuedCallReturnsTheResultAfterAConfirmedHandoff(t *testing.T) {
 	got, err := component.RunFinalizationQueuedCall(runCtx, "row-handed", data, queuePassThroughRebuild, queueDriverRun(driver))
 	require.NoError(t, err)
 	require.Same(t, want, got, "a run whose ownership handoff was confirmed returns its own result")
+	// A confirmed handoff skips ReleaseExclusive entirely (the hold cancel
+	// owns the teardown) and admits through exactly two shutdown probes,
+	// one reservation and one reserved-ownership wrap.
+	require.EqualValues(t, 2, driver.shuttingDownCalls.Load())
+	require.EqualValues(t, 1, driver.reserveCalls.Load())
+	require.Zero(t, driver.releaseCalls.Load(), "a confirmed handoff must not release the reservation")
+	require.EqualValues(t, 1, host.reservedOwn.Load())
 }

@@ -13,11 +13,21 @@ import (
 
 type fakeTurnBudgetHost struct {
 	TurnBudgetPort
-	mailbox *mailbox.Mailbox
+	mailbox      *mailbox.Mailbox
+	tryAdmitRuns int
+	dones        int
+	mailboxes    int
 }
 
-func (h *fakeTurnBudgetHost) TryAdmitRun() (func(), bool)        { return func() {}, true }
-func (h *fakeTurnBudgetHost) GetMailbox(string) *mailbox.Mailbox { return h.mailbox }
+func (h *fakeTurnBudgetHost) TryAdmitRun() (func(), bool) {
+	h.tryAdmitRuns++
+	return func() { h.dones++ }, true
+}
+
+func (h *fakeTurnBudgetHost) GetMailbox(string) *mailbox.Mailbox {
+	h.mailboxes++
+	return h.mailbox
+}
 
 func TestTurnBudgetQueuesSnapshotWhenMailboxBusy(t *testing.T) {
 	budget := NewTurnBudget()
@@ -30,6 +40,9 @@ func TestTurnBudgetQueuesSnapshotWhenMailboxBusy(t *testing.T) {
 	queued, ok := budget.SummarizeQueue().Get("session-1")
 	require.True(t, ok)
 	require.Same(t, snapshot, queued)
+	require.Equal(t, 1, host.tryAdmitRuns)
+	require.Equal(t, 1, host.dones)
+	require.Equal(t, 1, host.mailboxes)
 }
 
 type fakeRecoveryHost struct {
@@ -60,11 +73,18 @@ func TestSummarizeNowRefusesBusySessionWithoutQueueing(t *testing.T) {
 	require.ErrorIs(t, err, agentcall.ErrSessionBusy)
 	_, queued := budget.SummarizeQueue().Get("session-1")
 	require.False(t, queued, "a standalone summary must not park a snapshot")
+	require.Equal(t, 1, host.tryAdmitRuns)
+	require.Equal(t, 1, host.dones)
+	require.Equal(t, 1, host.mailboxes)
 }
 
-type shortHistorySessions struct{ session.Service }
+type shortHistorySessions struct {
+	session.Service
+	gets *int
+}
 
-func (shortHistorySessions) Get(_ context.Context, id string) (session.Session, error) {
+func (s shortHistorySessions) Get(_ context.Context, id string) (session.Session, error) {
+	*s.gets++
 	return session.Session{ID: id}, nil
 }
 
@@ -72,19 +92,29 @@ func (shortHistorySessions) Get(_ context.Context, id string) (session.Session, 
 // other host method nil-panics, so a pass proves the flow stopped there.
 type shortHistoryHost struct {
 	RecoveryHost
-	msgs []message.Message
+	compactionSessions int
+	sessionGets        int
+	messageGets        int
+	msgs               []message.Message
 }
 
-func (shortHistoryHost) CompactionSessions() session.Service { return shortHistorySessions{} }
+func (h *shortHistoryHost) CompactionSessions() session.Service {
+	h.compactionSessions++
+	return shortHistorySessions{gets: &h.sessionGets}
+}
 
-func (h shortHistoryHost) GetSessionMessages(context.Context, session.Session) ([]message.Message, error) {
+func (h *shortHistoryHost) GetSessionMessages(context.Context, session.Session) ([]message.Message, error) {
+	h.messageGets++
 	return h.msgs, nil
 }
 
 func TestSilentCompactionLeavesAShortHistoryAlone(t *testing.T) {
-	host := shortHistoryHost{msgs: []message.Message{{Role: message.User}, {Role: message.Assistant}, {Role: message.User}}}
+	host := &shortHistoryHost{msgs: []message.Message{{Role: message.User}, {Role: message.Assistant}, {Role: message.User}}}
 
 	err := NewRecovery(host).RunSummarizeSilent(context.Background(), "session-1", nil, agentcall.Model{}, "")
 
 	require.NoError(t, err)
+	require.Equal(t, 1, host.compactionSessions)
+	require.Equal(t, 1, host.sessionGets)
+	require.Equal(t, 1, host.messageGets)
 }
