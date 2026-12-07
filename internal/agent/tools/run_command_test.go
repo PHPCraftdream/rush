@@ -293,6 +293,23 @@ func TestRunCommand_ProgramNotFound(t *testing.T) {
 	assert.Contains(t, resp.Content, "not found")
 }
 
+// A program that exits with a real status other than 1 reports that status in
+// the text (`go` with an unknown subcommand exits 2).
+// Revert-check: taking the code from shell.ExitCode alone (which maps every
+// real process exit to 1) turns the assertion red ("Exit code 1").
+func TestRunCommand_NonZeroExitReportsTheRealStatus(t *testing.T) {
+	dir := t.TempDir()
+	tool := newRunCommandToolForTest(t, dir)
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+
+	resp := runRunCommandTool(t, tool, ctx, RunCommandParams{
+		Program: "go",
+		Args:    []string{"definitely-not-a-go-subcommand"},
+	})
+	require.True(t, resp.IsError)
+	assert.True(t, strings.HasSuffix(resp.Content, "\nExit code 2"), resp.Content)
+}
+
 // recordingRunCommandPermissionService wraps the shared
 // recordingPermissionService and keeps the last request for inspection.
 type recordingRunCommandPermissionService struct {
