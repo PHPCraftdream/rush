@@ -252,6 +252,9 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	if options.Grace <= 0 {
 		options.Grace = 10 * time.Second
 	}
+	// Metadata keeps the historic value unconditionally; the requested
+	// checkout is carried separately only to the child process cwd.
+	requestedCheckout := record.Checkout
 	record.Checkout, _ = os.Getwd()
 	waitCtx, cancel := context.WithTimeout(ctx, options.Wait)
 	h, err := Acquire(waitCtx, name, record, options.Wait)
@@ -267,6 +270,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	}
 	// The lock owns termination (graceful, diagnosed, opt-in force), so the command must not die with ctx.
 	cmd := platform.Command(context.WithoutCancel(ctx), argv[0], argv[1:]...)
+	cmd.Dir = requestedCheckout
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = stdout, stderr, os.Stdin
 	configureProcess(cmd)
 	if err := cmd.Start(); err != nil {
