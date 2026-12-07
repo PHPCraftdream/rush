@@ -393,13 +393,24 @@ func TestRunCmdRunEStopDuringToolCallCompletesCallBeforeStoppedResult(t *testing
 	// provably lands mid-call; it then holds the release for 1500ms (see the
 	// hold comment above) and creates the release file. It uses only t.Error
 	// (never FailNow) and always closes stopWritten; every failure path is
-	// non-hanging: on timeout it writes the stop and the release best-effort
+	// non-hanging: if the marker handoff never arrives it t.Errors and
+	// returns (no dataDir is known, so no stop can be written); on the
+	// post-marker timeout it writes the stop and the release best-effort
 	// so RunE returns and the test fails via its assertions.
 	stopWritten := make(chan struct{})
 	var toolFiles toolStartSignal
 	go func() {
 		defer close(stopWritten)
-		sig := <-markerSeen
+		// The handoff wait is bounded like the post-marker poll below: if the
+		// provider handler never sends the tool-start signal (e.g. the tool
+		// call was never issued), this goroutine must not block forever.
+		var sig toolStartSignal
+		select {
+		case sig = <-markerSeen:
+		case <-time.After(30 * time.Second):
+			t.Error("timed out waiting for the bash-tool-started.marker handoff signal from the provider handler; stop not written mid-call")
+			return
+		}
 		toolFiles = sig
 		// Bounded file wait only: poll for the tool-execution-started marker.
 		// The 30s deadline is a failure safety net that never decides a pass.
