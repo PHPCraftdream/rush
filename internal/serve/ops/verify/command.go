@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +16,13 @@ type ExitError struct {
 
 func (e *ExitError) Error() string { return e.Message }
 func (e *ExitError) ExitCode() int { return e.Code }
+
+func recorded(value *int) string {
+	if value == nil {
+		return "none"
+	}
+	return fmt.Sprint(*value)
+}
 
 func NewCommand() *cobra.Command {
 	root := &cobra.Command{
@@ -75,5 +83,32 @@ error, and a nonzero guard-code exit when guards report violations.`,
 		return nil
 	}
 	root.AddCommand(guards)
+	tree := &cobra.Command{
+		Use: "tree <directory>", Short: "Report tracked directory capacity",
+		Args: cobra.ExactArgs(1),
+		Long: `Report tracked direct sources, files, child code directories, ratchet capacity and line counts. Inventory comes from git ls-files; working-tree bytes are read for those paths only. Untracked files are excluded and need headroom if later tracked.`,
+	}
+	treeJSON := false
+	tree.Flags().BoolVar(&treeJSON, "json", false, "Emit machine-readable JSON")
+	tree.RunE = func(cmd *cobra.Command, args []string) error {
+		result, err := RunTree(cmd.Context(), args[0])
+		if err != nil {
+			return &ExitError{Code: 2, Message: err.Error()}
+		}
+		if treeJSON {
+			b, e := json.MarshalIndent(result, "", "  ")
+			if e != nil {
+				return &ExitError{Code: 3, Message: e.Error()}
+			}
+			_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+			return nil
+		}
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s (index membership; working-tree contents)\nSources %d/%d (%s; %d slots); files incl. tests %d/%d (%s; %d slots); child code dirs %d/%d (%s; %d slots)\nEntry allowance: %s (current excess %d; recorded %s); file allowance: %s (current debt %d; recorded %s)\nUntracked files excluded; require headroom if later tracked. Planning margin: %d lines.\n", result.Directory, result.Sources.Current, result.Sources.Limit, result.Sources.State, result.Sources.Remaining, result.Files.Current, result.Files.Limit, result.Files.State, result.Files.Remaining, result.ChildCodeDirectories.Current, result.ChildCodeDirectories.Limit, result.ChildCodeDirectories.State, result.ChildCodeDirectories.Remaining, result.EntryState, result.EntryDebt, recorded(result.EntryRecorded), result.FileState, result.FileDebt, recorded(result.Files.Recorded), result.PlanningLineLimit)
+		for _, f := range result.FilesByLineCount {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%d lines (880 margin %d): %s generated=%t\n", f.Lines, f.Margin, f.Path, f.Generated)
+		}
+		return nil
+	}
+	root.AddCommand(tree)
 	return root
 }
