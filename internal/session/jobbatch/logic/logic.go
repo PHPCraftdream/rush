@@ -184,10 +184,30 @@ type Program struct {
 	hasStatus bool
 	implicit  bool // implicit success guard applies
 	path      string
+	source    string // original predicate source; empty for implicit guards
 }
 
 // Outcome is the result of one evaluation against supplied statuses.
 type Outcome uint8
+
+// MatchesNeeds reports whether p's declared direct needs are exactly needs,
+// same order and content, so a carried compiled Program cannot silently
+// widen, drop or reorder its declared dependency set. A nil Program matches
+// only an empty need list (the no-gate case).
+func (p *Program) MatchesNeeds(needs []string) bool {
+	if p == nil {
+		return len(needs) == 0
+	}
+	if len(p.needs) != len(needs) {
+		return false
+	}
+	for i := range needs {
+		if p.needs[i] != needs[i] {
+			return false
+		}
+	}
+	return true
+}
 
 const (
 	Pending Outcome = iota
@@ -254,7 +274,16 @@ func Compile(source, path string, needs []string) (*Program, error) {
 	if root.kind != Bool {
 		return nil, diag("type_boolean_required", path, "", root.offset)
 	}
-	return &Program{root: root, needs: append([]string(nil), needs...), hasStatus: p.hasStatus, path: path}, nil
+	return &Program{root: root, needs: append([]string(nil), needs...), hasStatus: p.hasStatus, path: path, source: source}, nil
+}
+
+// Source returns the original, immutable predicate source when the program
+// was compiled from an explicit if; implicit guards and nil report absent.
+func (p *Program) Source() (string, bool) {
+	if p == nil || p.source == "" {
+		return "", false
+	}
+	return p.source, true
 }
 
 // isEmptyExpression reports whether source consists only of ASCII whitespace

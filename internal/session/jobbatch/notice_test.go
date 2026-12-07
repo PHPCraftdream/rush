@@ -30,6 +30,9 @@ func TestCoreNoticeSingleTaskAndChain(t *testing.T) {
 			id = "R.1.1"
 		}
 		coreTestSubmit(t, e, "R", coreTestBatch(ModeParallel, 0, child))
+		if len(e.logicLive) != 0 {
+			t.Fatal("legacy root queued for decisions")
+		}
 		tr := coreTestFinish(t, e, id, StateCompleted)
 		coreTestWantNotices(t, tr, "R")
 	}
@@ -93,6 +96,23 @@ func TestCoreNoticeSkippedCancelledAndAllSuppression(t *testing.T) {
 	coreTestWantNotices(t, tr, "R")
 	if tr.Notices[0].Counts.Cancelled != 2 {
 		t.Fatal(tr)
+	}
+}
+
+// Immediate skip projection: a decision skip becomes a selected notice in
+// the same transition that produced the terminal fact.
+func TestCoreNoticeImmediateSkipProjection(t *testing.T) {
+	e := coreTestEngine(t, 4)
+	coreTestSubmit(t, e, "R", coreTestBatch(ModeParallel, 0,
+		coreTestTask(""), logicTestTask("g"), logicTestTask("cd", "g")))
+	coreTestWantNotices(t, coreTestFinish(t, e, "R.1", StateCompleted), "R.1")
+	tr := coreTestFinish(t, e, "R.2", StateFailed)
+	coreTestWantNotices(t, tr, "R.2", "R.3", "R")
+	if tr.Notices[1].State != StateSkipped || tr.Notices[1].Cause != CauseNone {
+		t.Fatal(tr.Notices)
+	}
+	if tr.Notices[2].State != StateFailed || tr.Notices[2].Counts.Skipped != 1 || tr.Notices[2].Counts.Completed != 1 || tr.Notices[2].Counts.Failed != 1 {
+		t.Fatal(tr.Notices)
 	}
 }
 

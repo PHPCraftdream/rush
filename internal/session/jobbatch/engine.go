@@ -25,6 +25,11 @@ type Engine struct {
 	// walkInstrument observes the size of each root-forest walk per Apply.
 	// It is nil in production; only in-package tests install it.
 	walkInstrument func(source string, roots int)
+	decisions      *decisionInstrument // Test-only evaluator budget override + observe hook; nil in production.
+	logicLive      []*treeNode         // Live roots carrying logic, insertion order.
+	pending        []*queueEntry       // Persistent pending-decision queue, (root rank, pre-order) sorted; lifecycle + stable order only.
+	ready          []*queueEntry       // Due subset of pending, same order; Apply evaluates exactly these.
+	pendingDue     int                 // Queue entries currently due for one evaluation (= len(ready)).
 }
 
 // NewEngine validates and takes a detached copy of the scheduling limits.
@@ -46,6 +51,7 @@ func NewEngine(l Limits) (*Engine, error) {
 type coreTransition struct {
 	Transition
 	changed []*treeNode
+	facts   []*treeNode // Nodes that reached a terminal state this event, in settlement order.
 	seen    map[ID]bool
 	created map[ID]bool
 	settled map[ID]bool
@@ -71,10 +77,10 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 	t := &coreTransition{Transition: Transition{Sequence: e.sequence, Event: ev}, seen: map[ID]bool{}, created: map[ID]bool{}, settled: map[ID]bool{}}
 	switch ev.Type {
 	case EventSubmit:
-		e.roots = append(e.roots, staged[0])
-		e.live = append(e.live, staged[0])
-		e.known[ev.Root] = true
+		e.roots, e.live = append(e.roots, staged[0]), append(e.live, staged[0])
+		e.known[ev.Root], staged[0].rootRank = true, len(e.roots)
 		e.install(staged[0], t)
+		e.trackLogicRoot(staged[0])
 	case EventAdd:
 		for _, child := range staged {
 			n.children = append(n.children, child)
@@ -83,6 +89,7 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 				e.cancel(child, n.view.Cause, false, t)
 			}
 		}
+		e.publishLogic(n)
 	case EventStopRequested:
 		e.cancel(n, CauseStop, true, t)
 	case EventDeadlineExpired:
@@ -138,16 +145,14 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 		e.generation[ev.Group]++
 	case EventRelease:
 		n.released = true
+		e.retireLogicRoot(n)
 		e.remove(n)
 		e.released[ev.Root] = true
 	}
 	if e.walkInstrument != nil {
 		e.walkInstrument("settle", len(e.live))
 	}
-	for _, root := range e.live {
-		e.settle(root, t)
-	}
-	e.admit(t)
+	e.settleDecideAdmit(t)
 	e.selectNotices(t)
 	for _, changed := range t.changed {
 		if t.created[changed.view.ID] || !t.settled[changed.view.ID] {
@@ -206,6 +211,18 @@ func (e *Engine) retireSettledRoots() {
 	}
 	e.live = live
 	e.cursor = kept
+	logicLive := e.logicLive[:0]
+	for _, root := range e.logicLive {
+		if root.view.State.Terminal() {
+			root.logicQueued = false
+			continue
+		}
+		logicLive = append(logicLive, root)
+	}
+	for j := len(logicLive); j < len(e.logicLive); j++ {
+		e.logicLive[j] = nil
+	}
+	e.logicLive = logicLive
 }
 
 // dropTaskPayloads releases Engine ownership of task payloads. Payload is
@@ -216,29 +233,6 @@ func (e *Engine) dropTaskPayloads() {
 			n.task.Payload = nil
 		}
 	}
-}
-
-// subtreeStopRetryable reports whether any node under id carries a failed
-// control awaiting the cancel retry re-arm (tree_apply.go:55), so a
-// redundant Stop must still be applied to re-issue it.
-func (e *Engine) subtreeStopRetryable(id ID) bool {
-	n := e.nodes[id]
-	if n == nil {
-		return false
-	}
-	var walk func(*treeNode) bool
-	walk = func(p *treeNode) bool {
-		if p.view.Control == ControlFailed {
-			return true
-		}
-		for _, c := range p.children {
-			if walk(c) {
-				return true
-			}
-		}
-		return false
-	}
-	return walk(n)
 }
 
 func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
@@ -340,15 +334,27 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 		if n.view.State.Terminal() {
 			return nil, nil, fmt.Errorf("%w", ErrTerminal)
 		}
+		if n.view.Mode == ModeSequential {
+			for i := range ev.Items {
+				if s := ev.Items[i]; s.Task != nil && s.Task.logic != nil {
+					return nil, nil, errSequentialLogic(fmt.Sprintf("%s.%d.if", id, i+1))
+				}
+			}
+		}
 		count := e.nodeCount(e.nodes[n.view.Root])
 		staged := make([]*treeNode, 0, len(ev.Items))
+		direct, subtree := false, false
 		for i, spec := range ev.Items {
 			ordinal := len(n.children) + i + 1
 			child, err := e.build(spec, ID(fmt.Sprintf("%s.%d", id, ordinal)), n, ordinal, n.depth+1, &count)
 			if err != nil {
 				return nil, nil, err
 			}
+			direct, subtree = direct || child.logic != nil, subtree || child.logicSubtree
 			staged = append(staged, child)
+		}
+		if err := e.refreshAddLogic(n, staged, direct, subtree); err != nil {
+			return nil, nil, err
 		}
 		return staged, n, nil
 	}
@@ -410,13 +416,21 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 }
 
 type treeNode struct {
-	view               NodeView
-	task               *TaskSpec
-	parent             *treeNode
-	children           []*treeNode
-	depth              int
-	authorized         uint64
-	accepted, released bool
+	view                  NodeView
+	task                  *TaskSpec
+	parent                *treeNode
+	children              []*treeNode
+	depth                 int
+	authorized            uint64
+	accepted, released    bool
+	logic                 *logicDefinition
+	decided, logicSubtree bool
+	logicQueued           bool
+	rootRank              int
+	logicGraph            *logicGraph
+	logicNames            map[string]*treeNode
+	logicMembers          []*treeNode
+	q                     *queueEntry // This leaf's entry in the persistent pending-decision queue.
 }
 
 func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, count *int) (*treeNode, error) {
@@ -436,6 +450,8 @@ func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, coun
 		}
 		task := *s.Task
 		n.task = &task
+		n.logic = cloneLogic(task.logic)
+		n.logicSubtree = n.logic != nil
 		n.view.Kind = KindTask
 		n.view.Group = task.Group
 		n.view.Control = ControlNone
@@ -466,17 +482,19 @@ func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, coun
 			return bad()
 		}
 	}
-	n.view.Kind = KindBatch
-	n.view.Mode = b.Mode
-	n.view.OnFail = b.OnFail
-	n.view.Notify = b.Notify
-	n.view.MaxParallel = b.MaxParallel
+	n.view.Kind, n.view.Mode, n.view.OnFail, n.view.Notify, n.view.MaxParallel = KindBatch, b.Mode, b.OnFail, b.Notify, b.MaxParallel
+	var direct, subtree bool
 	for i, child := range b.Items {
 		c, err := e.build(child, ID(fmt.Sprintf("%s.%d", id, i+1)), n, i+1, depth+1, count)
 		if err != nil {
 			return nil, err
 		}
 		n.children = append(n.children, c)
+		direct, subtree = direct || c.logic != nil, subtree || c.logicSubtree
+	}
+	n.logicSubtree = subtree || direct
+	if _, err := e.refreshLogic(n, nil, direct); err != nil {
+		return nil, err
 	}
 	return n, nil
 }
@@ -485,12 +503,18 @@ func (e *Engine) install(n *treeNode, t *coreTransition) {
 	e.nodes[n.view.ID] = n
 	t.created[n.view.ID] = true
 	t.change(n)
+	if n.logic != nil {
+		e.queueLeaf(n)
+	}
 	for _, c := range n.children {
 		e.install(c, t)
 	}
 }
 
 func (e *Engine) remove(n *treeNode) {
+	if n.q != nil {
+		e.dequeue(n) // Exact removal; no scan over dormant entries.
+	}
 	delete(e.nodes, n.view.ID)
 	for _, c := range n.children {
 		e.remove(c)
@@ -499,36 +523,21 @@ func (e *Engine) remove(n *treeNode) {
 	n.children = nil
 }
 
-func (e *Engine) nodeCount(n *treeNode) int {
-	total := 1
-	for _, c := range n.children {
-		total += e.nodeCount(c)
-	}
-	return total
-}
-
-func causeState(c Cause) State {
-	switch c {
-	case CauseStop:
-		return StateCancelled
-	case CauseTimeout:
-		return StateTimedOut
-	case CauseHostClosing:
-		return StateInterrupted
-	case CauseStopOnFail:
-		return StateSkipped
-	}
-	return StateFailed
-}
-
 func (e *Engine) terminal(n *treeNode, s State, t *coreTransition) {
 	n.view.State = s
+	if n.q != nil {
+		e.dequeue(n)
+	}
 	if n.task != nil {
 		n.view.Control = ControlNone
 		n.view.ControlPending = false
 		n.view.ControlError = ""
 	}
 	t.settled[n.view.ID] = true
+	root := e.nodes[n.view.Root]
+	if root != nil && root.logicSubtree {
+		t.facts = append(t.facts, n)
+	}
 	t.change(n)
 }
 
@@ -621,7 +630,7 @@ func (e *Engine) subtreeActive(n *treeNode) int {
 }
 
 func (e *Engine) eligible(n *treeNode) bool {
-	if n.task == nil || n.view.State != StatePending || n.view.Cause != CauseNone || e.closing || e.active >= e.limits.MaxConcurrent {
+	if n.task == nil || n.view.State != StatePending || n.view.Cause != CauseNone || e.closing || e.active >= e.limits.MaxConcurrent || (n.logic != nil && !n.decided) {
 		return false
 	}
 	g := n.task.Group
