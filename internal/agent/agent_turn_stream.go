@@ -347,12 +347,16 @@ func (ts *turnStream) logCacheStepUsage(usage fantasy.Usage, estimated bool, met
 // session. The log line answers the one question usage counters cannot: did we
 // send a different prefix, or did the provider drop a prefix we kept stable.
 func (ts *turnStream) noteCacheRequest(usage fantasy.Usage, estimated bool, metadata fantasy.ProviderMetadata) {
+	ts.noteCacheRequestAt(usage, estimated, metadata, time.Now())
+}
+
+func (ts *turnStream) noteCacheRequestAt(usage fantasy.Usage, estimated bool, metadata fantasy.ProviderMetadata, observedAt time.Time) {
 	d := ts.cacheDiagnostic
 	if d.PrefixFingerprint == "" && len(d.MessageDigests) == 0 {
 		return
 	}
 	model := ts.smartModel.ModelCfg.Provider + "/" + ts.smartModel.ModelCfg.Model
-	cur := &promptcache.CacheRequestObs{Prefix: d.PrefixFingerprint, Tools: d.ToolsFingerprint, Model: model, Digests: d.MessageDigests, At: time.Now()}
+	cur := promptcache.NewCacheRequestObs(d, model, observedAt)
 	sessionHash := coresession.HashID(ts.call.SessionID)
 	prev := promptcache.SwapCacheObs(sessionHash, cur)
 
@@ -378,8 +382,8 @@ func (ts *turnStream) noteCacheRequest(usage fantasy.Usage, estimated bool, meta
 		"messages", len(cur.Digests),
 		"common_prefix_messages", common,
 	}
-	if prev != nil {
-		attrs = append(attrs, "idle_s", int64(cur.At.Sub(prev.At).Seconds()), "prev_messages", len(prev.Digests))
+	if idle, ok := promptcache.CacheIdleSeconds(ts.cachePreparedAt, prev); ok {
+		attrs = append(attrs, "idle_s", idle, "prev_messages", len(prev.Digests))
 	}
 	slog.Info("agent: prompt cache miss", attrs...)
 }
