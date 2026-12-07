@@ -263,3 +263,25 @@ Root `lock` (lane lockdup):
   subcommand before the settings argument validation
   (`internal/serve/cmd/admin/settings/lock.go:24-41`); an unescaped password
   needs `--` or another spelling. Pre-existing, now visible in one place.
+
+## 9. Closure notes and what stays open (2026-12-07, lanes docs2, bk8exec, bk8small)
+
+Closed by those lanes: the sprint-0 ledger re-anchoring and the scout wording
+(lane docs2), the README `cli-refresh` and `--history` wording (lane docs2,
+with the ordinary-read exit rule kept apart from the `--history` rule), the
+lock-wrapped command working directory (lane bk8exec: `machinelock` now starts
+the child in the requested checkout) and the two small code items of section 8
+(lane bk8small: peak-hours guidance without a known reopen time, the `--`
+separator for settings-lock passwords).
+
+Still open after the reviews of those lanes (P2/P3, not fixed in that cycle):
+
+- `docs/plans/2026-11-16-sprint0-agent-dm5a-diagnostics.tsv` row 2 keeps the
+  historical hashes but should date the November 22 hashes and the "pure
+  qualifier" parity claim separately from the current anchors (`7fa673be1`
+  added `ChildSessionID` to the builder).
+- `docs/plans/2026-12-06-readme-ledger.md` near line 569 says there is no
+  second application-mode open; the second SDK caller does open in application
+  mode and the fallback changes only its MCP owner (`sdk/client.go:101,204`).
+- `docs/plans/2026-12-06-helps-ledger.md` is now about 970 lines; a split by
+  command family would make it maintainable.

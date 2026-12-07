@@ -6,7 +6,7 @@
 
 Tree inventory uses only `git ls-files` index membership; counts are based on those tracked paths, while line counts read current working-tree bytes. Untracked files are excluded and require headroom if later tracked. The tree command reports direct non-generated source/file counts, child code directories, both directory ratchets (held debt, growth or cleanup), remaining slots, and per-file line counts with an 880-line planning margin. Directory exclusions (`testdata`, `node_modules`, `dist`) apply to capacity metrics, not file line counts. Missing targets, tracked files or malformed allowance inputs are errors; it does not walk directories, stage files or edit ratchets.
 
-`rush api` talks to a Rush server started with `rush serve`. It never opens the local database, never creates `.rush/` and has no `--token` flag: credentials come from a profile (`--token-env`, `--token-file`, `--token-stdin`). Any argument or flag value that looks like a token is refused with exit 2 and the advice to rotate it; the value is never echoed.
+`rush api` talks to a Rush server started with `rush serve`. It never opens the local database, never creates `.rush/` and has no `--token` flag: credentials come from a profile (`--token-env`, `--token-file`, `--token-stdin`). Any argument or flag value that looks like a token is refused with exit 2 and the advice to rotate it; the value is never echoed. Local `rush batch add` is separate from `rush api`: it resolves a root or nested batch-parent target using the local batch store and can append only in the owner process; it is not a remote API operation.
 
 Quick start:
 
@@ -236,6 +236,10 @@ Allow one request once (`allow_session` is not offered).
 ### rush api permissions deny
 
 Deny one request.
+
+### rush batch run
+
+Local command (not a remote API operation): run a batch spec file or stdin in this process and wait for it. The JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf carries `node_id`, `state`, `code`, `summary`, `output`, `output_status`, and optional `details`. `output_status` is always present in JSON: `available` when the leaf's output was read (including a successful read of zero bytes), `not_started` when the leaf never ran (e.g. a sequential stop skip), or `expired` when a released leaf's cached output is gone. Text output keeps the legacy `node state code=… summary=… output=…` line and appends ` output_status=<value>` only for `not_started` and `expired` (whose output is always empty). This command belongs to the local batch CLI; it is documented here only as a cross-reference and is not served by `rush api`.
 
 ## Settings lock
 

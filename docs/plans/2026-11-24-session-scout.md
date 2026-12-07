@@ -555,8 +555,14 @@ Stages 1 -> 2 -> {3 (+3b)} -> {4}.
 | S14 | Run testsupport+lifecycle | 7 -> 6 (7-2+1) | S13 |
 | S15 | Batch cluster extractions | UNPROVEN: discovery lanes; target endpoint 7 via receiver rule (a) or (b) | S1 |
 
-Each stage is one lane: probe-move first with the lock wrapper, land the move,
-update `.githooks/dir_entries_allowlist.txt` as the guard requires: a count above 7 stays allowed while it does not exceed its recorded ceiling; the line must be deleted in the same commit once the count reaches 7.
+Each stage is one lane: run the probe-move under one named machine-wide FIFO
+lock via `rush lock run <name> -- <argv>` (inspect holders/waiters with
+`rush lock list`), land the move,
+update `.githooks/dir_entries_allowlist.txt` as the guard requires: a count
+above 7 stays allowed while it does not exceed its recorded ceiling; the line
+must be deleted in the same commit once the count reaches 7. Keep heavy Go
+work below the shared 5 GB ceiling with `win-nice capm 2g`, serialized across
+packages and within them as `-p 1 -parallel 1`.
 
 ## Honesty ledger
 

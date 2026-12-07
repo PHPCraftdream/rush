@@ -39,7 +39,7 @@ reductions are implied. Detailed rollout is also summarized in the
 
 ## CLI batch run
 
-`rush batch run` executes the root synchronously and waits for it to settle. Its JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf includes `node_id`, `state`, `code`, `summary`, `output`, and optional `details`. Text output lists the root state and each leaf; `details` is JSON-only. See [batch CLI results and lifecycle](batch-cli-results.md) for output capture, disposal, retention, and safe recovery guidance.
+`rush batch run` executes the root synchronously and waits for it to settle. Its JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf includes `node_id`, `state`, `code`, `summary`, `output`, `output_status`, and optional `details`. `output_status` is always present and is `available` when the leaf's output was read (including a successful read of zero bytes), `not_started` when the leaf never ran (e.g. a sequential stop skip), or `expired` when a released leaf's cached output is no longer retained; `not_started` and `expired` leaves have empty `output`. Text output lists the root state and each leaf in the legacy line shape; only `not_started` and `expired` leaves append ` output_status=<value>`. `details` is JSON-only. See [batch CLI results and lifecycle](batch-cli-results.md) for output capture, disposal, retention, and safe recovery guidance.
 
 Example JSON root spec:
 
@@ -54,7 +54,7 @@ rush batch run --json < jobs.json
 
 Files ending in `.ktav` use Ktav; other files use JSON. Stdin is JSON only if the complete input is a valid JSON document, otherwise Ktav is selected. See [batch spec formats](batch-spec-formats.md) for equivalent examples. Omitted `mode` defaults to `parallel`; notification defaults to `NotifyAll`. `on_fail` is valid only for sequential batches (default `stop`) and a nonempty `on_fail` on a parallel batch is rejected. Each item is a task (`tool` + `input`) or nested batch; unknown fields and trailing JSON values are rejected. `max_agent_depth` is bounded and nested values may only narrow the inherited cap.
 
-Standalone `rush batch run` is unattended and has no held-question answer route; use served batch intake when a task needs an answer. `--detach` is unsupported. `rush batch add` accepts an items spec only in the owning process; a separate CLI process cannot add to a live runner. `rush batch stop` queues a cross-process cancellation request. `--wait` waits up to 30 seconds for an owner acknowledgement (`applied` means accepted, not terminated); check batch state when termination matters.
+Standalone `rush batch run` is unattended and has no held-question answer route; use served batch intake when a task needs an answer. `--detach` is unsupported. In the owner process, `rush batch add <root-or-parent>` appends direct items to a batch root or a nested batch parent; a task leaf, unknown, ambiguous, or foreign target is refused, and the single argument resolves its root and node pair locally. This is a local operation: a separate CLI process cannot access the owner's runtime or add to a live runner. `rush batch stop` queues a cross-process cancellation request. `--wait` waits up to 30 seconds for an owner acknowledgement (`applied` means accepted, not terminated); check batch state when termination matters.
 
 ## Layout and ownership
 
