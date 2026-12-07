@@ -86,7 +86,8 @@ type publishFailTurn struct {
 	err error
 }
 
-func (f *publishFailTurn) Publish(*bool) func(context.Context, gate.Candidate) error {
+func (f *publishFailTurn) Publish(scopeChanged *bool) func(context.Context, gate.Candidate) error {
+	_ = f.fakeWaitTurn.Publish(scopeChanged) // keep counting the invocation
 	return func(context.Context, gate.Candidate) error { return f.err }
 }
 
@@ -108,6 +109,7 @@ type scopeChangedOnceTurn struct {
 }
 
 func (f *scopeChangedOnceTurn) Publish(scopeChanged *bool) func(context.Context, gate.Candidate) error {
+	f.publishCalls++
 	return func(context.Context, gate.Candidate) error {
 		if !f.refused {
 			f.refused = true
@@ -168,6 +170,14 @@ func TestRunFinalizationWaitAcceptsAnAlreadySealedGateWithoutPublishingAgain(t *
 	if turn.published != 1 {
 		t.Fatalf("a sealed gate must not publish again: %d", turn.published)
 	}
+	if turn.composed != 0 {
+		t.Fatalf("an already sealed gate must not recompose: %d", turn.composed)
+	}
+	// Each run requests the publish closure exactly once; only the first run
+	// executes it.
+	if turn.publishCalls != 2 {
+		t.Fatalf("two runs must request the publish closure once each: %d", turn.publishCalls)
+	}
 	if len(phases) == 0 || phases[len(phases)-1] != FinalizationPhaseAccepted {
 		t.Fatalf("the second run must report accepted: %v", phases)
 	}
@@ -190,6 +200,11 @@ func TestRunFinalizationWaitReturnsASealFailure(t *testing.T) {
 	}
 	if len(phases) == 0 || phases[len(phases)-1] != FinalizationPhaseFailed {
 		t.Fatalf("the last phase must be failed: %v", phases)
+	}
+	// The closure is requested once but never executes; no recomposition.
+	if turn.publishCalls != 1 || turn.published != 0 || turn.composed != 0 {
+		t.Fatalf("seal-failure calls = (pub %d, ran %d, composed %d), want (1, 0, 0)",
+			turn.publishCalls, turn.published, turn.composed)
 	}
 }
 
@@ -248,8 +263,11 @@ func TestRunFinalizationWaitNotYetSettlesAndWaitsWithoutSpendingBudget(t *testin
 	if len(phases) < 2 || phases[0] != FinalizationPhaseSealing || phases[1] != FinalizationPhaseWaiting {
 		t.Fatalf("the refusal must lead to waiting, not composing: %v", phases)
 	}
-	if settler.calls < 1 {
-		t.Fatalf("a durable not-yet must settle debts: %d", settler.calls)
+	// Exact not-yet accounting: one settle and one Publish request. The retry
+	// after the wait recomposes because the fake never refreshes its stamp, so
+	// the composed count is not part of this contract.
+	if settler.calls != 1 || turn.publishCalls != 1 {
+		t.Fatalf("not-yet calls = (settle %d, pub %d), want (1, 1)", settler.calls, turn.publishCalls)
 	}
 }
 
