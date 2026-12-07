@@ -98,8 +98,8 @@ the orchestrator-facing CLI is first-class.
 | Permissions | In-memory rules during a TUI run | Persistent per-session rules in SQLite; cross-process visible |
 | Parallel runs | Not a target | Separate sessions with shared data; session locks and SQLite protect store state, not overlapping workspace-file edits (use separate worktrees or another isolation boundary). |
 | `crush run` | Single-shot quick fire | Wrapper-friendly: `--role`, `--session` get-or-create, `--json`/`--format`/`--agents`/`--timeout`/`--stream`, JSON-envelope validation, `assistant_notes`, fallback error messages |
-| CLI providers | Limited bridge | npx Claude Code, Gemini CLI, Codex CLI, MCP bridge for external tools, session resume for Anthropic prompt caching; Haiku available as `local-cli/cli-claude-haiku` (200k ctx, `@low\|medium\|high` effort) |
-| Web UI features | n/a | Slash-command + skill autocomplete, dark/light theme, pinned messages, fork-session button, LSP/MCP/provider management modals, file/image attachments |
+| CLI providers | Limited bridge | npx Claude Code, Gemini CLI, Codex CLI, MCP bridge for external tools, session resume for Anthropic prompt caching; Haiku atoms: `haiku` (top, Haiku 5.5), `h1*` (Haiku 4.5, 200k ctx), effort suffixes `low`–`max` |
+| Web UI features | n/a | Slash-command + skill autocomplete, dark/light theme, pinned messages, fork-session button, MCP/provider management modals, file/image attachments |
 
 The full per-file decision log lives in [`CHANGELOG.fork.md`](./CHANGELOG.fork.md).
 That document is also the survival guide for merging upstream `main`
@@ -139,13 +139,38 @@ Session-tree cleanup is currently explicit only: preview with `rush sessions exp
 rush --global-dir ~/rush-experimental run --role smart "try the new provider config"
 ```
 
-The experimental instance needs its own login: run `rush providers login` (or configure API keys) inside the root. NEVER copy an OAuth refresh token from the stable instance into the experimental one — refresh-token rotation by either instance invalidates the other's token, which is exactly what the isolation prevents. The local-cli providers (claude/gemini/codex) use those CLIs' own credentials, which live outside Rush's control and are shared by design.
+The experimental instance needs its own login: run
+`rush --global-dir ~/rush-experimental login hyper` /
+`rush --global-dir ~/rush-experimental login openai-codex`
+(or configure API keys). `--global-dir` is a root-level persistent flag, so
+place it before the `login` subcommand; a bare `rush login` writes the stable
+install's global state, and merely changing directory does not select the
+global root. NEVER copy an OAuth refresh token from the stable instance into the experimental one — refresh-token rotation by either instance invalidates the other's token, which is exactly what the isolation prevents. The local-cli providers (claude/gemini/codex) use those CLIs' own credentials, which live outside Rush's control and are shared by design.
 
 ## Protecting settings
 
 Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command. Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
 
 When a command reports an unrecognized or legacy settings lock, it names the settings file that holds it: remove the `sync_rev` entry from that file by hand, then run `rush lock` again.
+
+## <a id="execution-model"></a>Execution model for shell commands
+
+Hooks and the agent's shell tool execute through Rush's built-in
+POSIX-compatible shell (`mvdan.cc/sh`): bash-compatible syntax on every
+platform including Windows, with forward-slash paths recommended for
+portability. How the guard policy applies differs by surface:
+
+- **Agent shell tool** — uses the embedded `mvdan.cc/sh` interpreter with
+  the full guard policy: a fixed command policy refuses recursive and
+  dangerous invocations outright — launching another AI-agent CLI, browsers,
+  downloaders, package managers, and service/system control
+  (`agentguard.CheckAll` plus `shell.CommandBlocked`).
+- **Hooks** — also run through the same embedded POSIX shell (`shell.Run`),
+  but `BlockFuncs` are intentionally omitted: hooks are NOT covered by that
+  command guard policy.
+- **`--on-finish`** — does not use the embedded shell or the guard policy at
+  all; it runs via the OS shell (`cmd /c` on Windows, `bash -c` elsewhere)
+  with a 30-second timeout.
 
 ## Security — `rush run` permissions
 
@@ -211,7 +236,10 @@ jq -r '.error' "$out"         # error.message if non-success
   run). `worker`/`reviewer` are
   configured via the web UI or the config file's `models.worker` /
   `models.reviewer` (`rush models use` manages smart/fast; see
-  `--worker`/`--reviewer` flags below for the other two). No silent
+  `--worker`/`--reviewer` flags below for the other two). Beyond these
+  four built-in slots, `rush run --role <name>` also accepts an exact
+  configured **custom role** — see
+  [custom roles](docs/custom-roles.md) and `rush roles` below. No silent
   default to the expensive model either way.
 - **`--session <id>`** — get-or-create. Pass the same id again to
   continue, or a new id to start fresh. Works as a stable key for CI
@@ -742,7 +770,7 @@ ATOMS (combine as `rush models use <smart> <fast>`):
     via local `claude` CLI
     opus-low, opus-medium, opus-high, opus-xhigh, opus-max            Claude Opus    (1M ctx)
     sonnet-low, sonnet-medium, sonnet-high, sonnet-xhigh, sonnet-max  Claude Sonnet  (1M ctx)
-    haiku-low, haiku-medium, haiku-high, haiku-xhigh, haiku-max       Claude Haiku   (200k ctx)
+    haiku-low, haiku-medium, haiku-high, haiku-xhigh, haiku-max       Claude Haiku   (1M ctx)
 
   Zai:
     glm5_3        GLM 5.3      (1M ctx)
@@ -772,7 +800,7 @@ use `o2x` for 4.8. The legacy hand-written version codes
 error. Use the generated codes (`rush models list`), long-form atoms such as
 `opus47-high`, or raw `local-cli/<slug>@<effort>`.
 `hl` belongs to Haiku low; use **`local-cli/cli-codex-gpt-6-luna@high`** for GPT 6 Luna high.
-In cc-arch-hands 0.16.1, `us1` selects GPT 6 Sol ultra and `ua` selects
+In cc-arch-hands 0.19.1, `us1` selects GPT 6 Sol ultra and `ua` selects
 GPT 6 Astra ultra. `ul1` was removed: Luna has no ultra effort.
 Raw forms remain `local-cli/cli-codex-gpt-6-sol@ultra` and
 `local-cli/cli-codex-gpt-6-astra@ultra`.
@@ -795,7 +823,7 @@ changed paths. CI drift checking is a separate nonblocking warning job;
 ordinary test/lint jobs are not coupled to catalog acquisition.
 
 Z.AI atoms are **not** all effort-less: **GLM-5.3** (`glm5_3`) has 3 real
-wire states (`off`/`high`/`max`) settable via the long-form suffix
+wire states (`low`/`high`/`max`) settable via the long-form suffix
 (`glm5_3-max`) or raw `zai/glm-5.3@max` — one more
 than every *other* Z.AI/GLM atom (5-turbo, 4.7, 4.6, ...), which
 exposes only a boolean thinking toggle (`off`/`on`). Both forms are
@@ -861,6 +889,32 @@ To clear an override and fall back to the other scope: `rush models unset
 default when the arg is omitted) clears smart+fast only; `all` clears all
 four slots. Missing keys are a no-op.
 
+### Other commands worth knowing
+
+- `rush logs` (tail/follow; `rush logs summary` — WARN/ERROR counts by
+  message, strictly read-only — `path`, `prune`)
+- `rush ps` — which rush processes are using which models right now
+- `rush stop <duration>` — pause new Rush work temporarily (`--status` / `--lift`)
+- `rush tokens create|list|show|revoke` — API bearer tokens (see [Remote API](#remote-api))
+- `rush lock` / `rush unlock` — settings protection (see [Protecting settings](#protecting-settings);
+  `rush lock run <name> -- <cmd>` is the separate machine-wide command lock described above)
+- `rush worktree list|remove` — manage run worktrees (see [Worktree delegation](#worktree-delegation-worktree))
+- `rush cli-refresh` — del-then-init refresh for Claude/Codex/Gemini/Grok/Qwen only (see bootstrap section above)
+- Install/update: Rush itself has **no self-update command** — install via `npm install -g @phpcraftdream/rush` or build from source (see [Installation](#installation)); after updating the binary, refresh delegation integrations with the `*-init` commands or `rush cli-refresh`. Provider/model catalog data updates separately via `rush providers update <id>|--all` and `rush update-providers` (see [Provider management](#provider-management) below).
+- `rush verify guards [path]` — check a worktree against repository guard rules
+- `rush result <session-id|path>` — print a stored run's envelope as text/JSON/review/field (see [Reading a run's result](#reading-a-runs-result-rush-result) above)
+- `rush stats` — usage statistics
+- `rush projects` — list project directories
+- `rush roles list|show|set|remove` — custom model roles (see docs/custom-roles.md)
+- `rush system-prompt` — print the system prompt that would be sent to the model
+- `rush batch` — run and inspect durable job batches ([docs/jobbatch.md](docs/jobbatch.md),
+  [batch spec formats](docs/batch-spec-formats.md)); `rush queue` — persistent task queue for batched `rush run` invocations
+
+`rush roles set <name> <provider/model[@effort]> [--tools '<json>']` defines
+a custom role usable as `rush run --role <name>`, in delegated `agent` input,
+and in batch/API tasks; custom roles restrict optional tools but never widen
+permissions, and cannot shadow `smart`/`fast`/`worker`/`reviewer`.
+
 ## When NOT to use this fork
 
 - **You want the TUI experience.** Use upstream — the fork removed it.
@@ -889,10 +943,12 @@ four slots. Missing keys are a no-op.
 
 ---
 
-The original upstream README follows below, kept verbatim because most
-of its content (installation, configuration, MCP/LSP setup, model
-providers) applies unchanged to this fork. Where the fork diverges,
-either the text above or `CHANGELOG.fork.md` overrides.
+The remainder of this README retains upstream `charmbracelet/crush`
+prose as a base, adapted for this fork: names are changed to `rush`,
+several sections are fork-specific, and content for removed features is
+deleted — notably LSP, which this fork removed entirely (no
+`internal/lsp` package exists). Where the fork diverges, either the text
+above or `CHANGELOG.fork.md` overrides.
 
 ---
 
@@ -902,19 +958,17 @@ either the text above or `CHANGELOG.fork.md` overrides.
 > point at upstream `charmbracelet/crush` artifacts (Charm's logo,
 > upstream's GitHub Actions status, upstream's release tag) and would
 > misrepresent this fork's identity, release cadence and CI status.
-> The text below is the upstream README's prose, kept verbatim because
-> the installation / configuration / providers material applies to
-> this fork unchanged.
+> The text below retains the upstream README's prose as a base, adapted
+> where this fork diverges (renames, removed features such as LSP);
+> the installation / configuration / providers material still applies.
 
 ## Features
 
 - **Multi-Model:** choose from a wide range of LLMs or add your own via OpenAI- or Anthropic-compatible APIs
 - **Flexible:** switch LLMs mid-session while preserving context
 - **Session-Based:** maintain multiple work sessions and contexts per project
-- **LSP-Enhanced:** Rush uses LSPs for additional context, just like you do
 - **Extensible:** add capabilities via MCPs (`http`, `stdio`, and `sse`)
 - **Works Everywhere:** first-class support in every terminal on macOS, Linux, Windows (PowerShell and WSL), Android, FreeBSD, OpenBSD, and NetBSD
-- **Industrial Grade:** built on the Charm ecosystem, powering 25k+ applications, from leading open source projects to business-critical infrastructure
 
 ## Installation
 
@@ -925,7 +979,7 @@ npm install -g @phpcraftdream/rush
 rush run --role smart "your prompt here"
 ```
 
-Or build from source (requires Go 1.26+):
+Or build from source (requires Go 1.27.4+, matching `go.mod`):
 
 ```bash
 git clone https://github.com/PHPCraftdream/rush.git
@@ -964,40 +1018,45 @@ error-wrapping and shutdown contract.
 ## Getting Started
 
 The quickest way to get started is to grab an API key for your preferred
-provider such as Anthropic, OpenAI, Groq, OpenRouter, or Vercel AI Gateway and just start
-Rush. You'll be prompted to enter your API key.
+provider such as Anthropic, OpenAI, Groq, OpenRouter, or Vercel AI Gateway,
+then set it in the environment (see the table below) or in the provider
+settings of the web UI, and start Rush.
 
 That said, you can also set environment variables for preferred providers.
+Rows tagged `(catalog)` are supplied by fetched provider-catalog data
+(Catwalk/Hyper), not hard-coded by this fork; the Hyper, Z.AI/Zhipu,
+VertexAI, Azure and AWS variables are built into the resolver
+(`internal/config/providers/provresolve/`).
 
-| Environment Variable        | Provider                                           |
-| --------------------------- | -------------------------------------------------- |
-| `HYPER_API_KEY`             | Charm Hyper                                        |
-| `ANTHROPIC_API_KEY`         | Anthropic                                          |
-| `OPENAI_API_KEY`            | OpenAI                                             |
-| `VERCEL_API_KEY`            | Vercel AI Gateway                                  |
-| `GEMINI_API_KEY`            | Google Gemini                                      |
-| `SYNTHETIC_API_KEY`         | Synthetic                                          |
-| `ZAI_API_KEY`               | Z.ai                                               |
-| `ZHIPU_API_KEY`             | Z.ai (fallback when `ZAI_API_KEY` is unset)        |
-| `MINIMAX_API_KEY`           | MiniMax                                            |
-| `HF_TOKEN`                  | Hugging Face Inference                             |
-| `CEREBRAS_API_KEY`          | Cerebras                                           |
-| `OPENROUTER_API_KEY`        | OpenRouter                                         |
-| `IONET_API_KEY`             | io.net                                             |
-| `ALIBABA_SINGAPORE_API_KEY` | Alibaba (Singapore)                                |
-| `GROQ_API_KEY`              | Groq                                               |
-| `AVIAN_API_KEY`             | Avian                                              |
-| `OPENCODE_API_KEY`          | OpenCode Zen & Go                                  |
-| `VERTEXAI_PROJECT`          | Google Cloud VertexAI (Gemini)                     |
-| `VERTEXAI_LOCATION`         | Google Cloud VertexAI (Gemini)                     |
-| `AWS_ACCESS_KEY_ID`         | Amazon Bedrock (Claude)                            |
-| `AWS_SECRET_ACCESS_KEY`     | Amazon Bedrock (Claude)                            |
-| `AWS_REGION`                | Amazon Bedrock (Claude)                            |
-| `AWS_PROFILE`               | Amazon Bedrock (Custom Profile)                    |
-| `AWS_BEARER_TOKEN_BEDROCK`  | Amazon Bedrock                                     |
-| `AZURE_OPENAI_API_ENDPOINT` | Azure OpenAI models                                |
-| `AZURE_OPENAI_API_KEY`      | Azure OpenAI models (optional when using Entra ID) |
-| `AZURE_OPENAI_API_VERSION`  | Azure OpenAI models                                |
+| Environment Variable         | Provider                                            |
+| ---------------------------- | --------------------------------------------------- |
+| `HYPER_API_KEY`               | Charm Hyper                                          |
+| `ANTHROPIC_API_KEY`           | Anthropic (catalog)                                  |
+| `OPENAI_API_KEY`              | OpenAI (catalog)                                     |
+| `VERCEL_API_KEY`              | Vercel AI Gateway (catalog)                          |
+| `GEMINI_API_KEY`              | Google Gemini (catalog)                              |
+| `SYNTHETIC_API_KEY`           | Synthetic (catalog)                                  |
+| `ZAI_API_KEY`                 | Z.ai                                                 |
+| `ZHIPU_API_KEY`               | Z.ai (fallback when `ZAI_API_KEY` is unset)          |
+| `MINIMAX_API_KEY`             | MiniMax (catalog)                                    |
+| `HF_TOKEN`                    | Hugging Face Inference (catalog)                     |
+| `CEREBRAS_API_KEY`            | Cerebras (catalog)                                   |
+| `OPENROUTER_API_KEY`          | OpenRouter (catalog)                                 |
+| `IONET_API_KEY`               | io.net (catalog)                                     |
+| `ALIBABA_SINGAPORE_API_KEY`   | Alibaba (Singapore) (catalog)                        |
+| `GROQ_API_KEY`                | Groq (catalog)                                       |
+| `AVIAN_API_KEY`               | Avian (catalog)                                      |
+| `OPENCODE_API_KEY`            | OpenCode Zen & Go (catalog)                          |
+| `VERTEXAI_PROJECT`            | Google Cloud VertexAI (Gemini)                       |
+| `VERTEXAI_LOCATION`           | Google Cloud VertexAI (Gemini)                       |
+| `AWS_ACCESS_KEY_ID`           | Amazon Bedrock (Claude)                              |
+| `AWS_SECRET_ACCESS_KEY`       | Amazon Bedrock (Claude)                              |
+| `AWS_REGION`                  | Amazon Bedrock (Claude)                              |
+| `AWS_PROFILE`                 | Amazon Bedrock (Custom Profile)                      |
+| `AWS_BEARER_TOKEN_BEDROCK`    | Amazon Bedrock                                       |
+| `AZURE_OPENAI_API_ENDPOINT`   | Azure OpenAI models                                  |
+| `AZURE_OPENAI_API_KEY`        | Azure OpenAI models (optional when using Entra ID)   |
+| `AZURE_OPENAI_API_VERSION`    | Azure OpenAI models                                  |
 
 ### Subscriptions
 
@@ -1246,8 +1305,12 @@ skipped during discovery.
 
 ### LSPs
 
-Rush can use LSPs for additional context to help inform its decisions, just
-like you would. LSPs can be added manually like so:
+> Upstream content retained for reference only. **This fork removed LSP
+> support entirely — no `internal/lsp` package exists — so LSPs provide no
+> additional context here and the configuration below is unsupported and
+> has no effect.**
+
+Legacy upstream configuration example (inactive in this fork):
 
 ```ktav
 lsp: {
@@ -1579,20 +1642,13 @@ Skills with `disable-model-invocation` won't appear in the model's available ski
 
 ### Desktop notifications
 
-Rush sends desktop notifications when a tool call requires permission and when
-the agent finishes its turn. They're only sent when the terminal window isn't
-focused _and_ your terminal supports reporting the focus state.
-
-```ktav
-options: {
-    ## default:
-    disable_notifications: false
-}
-```
-
-To disable desktop notifications, set `disable_notifications` to `true` in your
-configuration. On macOS, notifications currently lack icons due to platform
-limitations.
+Turn-finish events are published to the web UI (`notify.TypeAgentFinished`
+for interactive, non-nested sessions). Upstream also sent native OS desktop
+notifications; in this fork the desktop-notification backend
+(`internal/serve/cmd/notification`) is present but not wired into any
+production path, so **no OS desktop notifications are sent**. The
+`options.disable_notifications` key still exists in the config schema but
+nothing currently reads it.
 
 ### Initialization
 
@@ -1707,7 +1763,9 @@ providers: {
 
 ### Amazon Bedrock
 
-Rush currently supports running Anthropic models through Bedrock, with caching disabled.
+Rush supports running Anthropic models through Bedrock; prompt caching uses
+explicit cache-control markers with a 5-minute TTL (see
+`internal/agent/runtime/policy/provauth/z_cache_policy.go`).
 
 - A Bedrock provider will appear once you have AWS configured, i.e. `aws configure`
 - Rush also expects the `AWS_REGION` or `AWS_DEFAULT_REGION` to be set
@@ -1945,7 +2003,6 @@ config:
 ```ktav
 options: {
     debug: true
-    debug_lsp: true
 }
 ```
 
@@ -2117,31 +2174,14 @@ rush update-providers --help
 
 ## Metrics
 
-Rush records pseudonymous usage metrics (tied to a device-specific hash),
-which maintainers rely on to inform development and support priorities. The
-metrics include solely usage metadata; prompts and responses are NEVER
-collected.
-
-The usage-metadata events are declared in the source code
-([here](https://github.com/PHPCraftdream/rush/tree/main/internal/kit/sync/event)).
-
-You can opt out of metrics collection at any time by setting the environment
-variable by setting the following in your environment:
-
-```bash
-export RUSH_DISABLE_METRICS=1
-```
-
-Or by setting the following in your config:
-
-```ktav
-options: {
-    disable_metrics: true
-}
-```
-
-Rush also respects the [`DO_NOT_TRACK`](https://donottrack.sh/) convention
-which can be enabled via `export DO_NOT_TRACK=1`.
+Upstream collected pseudonymous usage metrics (PostHog events declared in
+`internal/kit/sync/event`, tied to a device-specific hash). In this fork the
+telemetry client is never initialized, so **no usage metrics are collected or
+sent**. The device hash survives only as an `x-rush-id` header on Codex
+Responses WebSocket requests. The upstream opt-out switches
+(`RUSH_DISABLE_METRICS`, `options.disable_metrics`, `DO_NOT_TRACK`) are not
+honored here; `disable_metrics` still exists in the config schema but nothing
+reads it.
 
 ## Q&A
 
