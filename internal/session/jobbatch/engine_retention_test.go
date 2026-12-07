@@ -2,7 +2,10 @@ package jobbatch
 
 import (
 	"fmt"
+	"strings"
 	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 )
 
 // Walk-set guard: catches removal of the retirement filter at the slice
@@ -356,4 +359,184 @@ func TestCoreRetirementCursorEdges(t *testing.T) {
 	if len(e.live) != 0 || len(e.roots) != 3 {
 		t.Fatalf("edge 4 live %d roots %d after final", len(e.live), len(e.roots))
 	}
+}
+
+// Decision-queue lifecycle: once every queued leaf is decided, terminal or
+// released, the persistent queue retains nothing - decided-false skips and
+// nil-program leaves drop at their one evaluation, a decided-true latch
+// drops after its single evaluation even though the leaf stays pending, and
+// cause-latched leaves drop at their settle even with nothing due. Release
+// leaves no entries behind either.
+func TestCoreDecisionQueueDropsEntriesAfterClosureAndRelease(t *testing.T) {
+	e := coreTestEngine(t, 2)
+	coreTestSubmit(t, e, "A", coreTestBatch(ModeParallel, 0,
+		logicTestTaskIf("a", logicTestStrptr("false")), logicTestTask("b", "a")))
+	if len(e.pending) != 0 || e.pendingDue != 0 {
+		t.Fatalf("skip closure kept %d queue entries", len(e.pending))
+	}
+	if b, _ := e.View("A"); !b.State.Terminal() {
+		t.Fatalf("skip-closed root %+v", b)
+	}
+
+	e = coreTestEngine(t, 2)
+	var evals []ID
+	e.decisions = &decisionInstrument{observe: func(id ID, _ logic.Outcome, _ string) { evals = append(evals, id) }}
+	coreTestSubmit(t, e, "B", coreTestBatch(ModeParallel, 0,
+		logicTestTaskIf("c", logicTestStrptr("true")), logicTestTask("d", "c")))
+	if len(e.pending) != 1 {
+		t.Fatalf("undecided consumer should stay queued, got %d", len(e.pending))
+	}
+	if e.pendingDue != 0 {
+		t.Fatalf("dormant entry marked due: %d", e.pendingDue)
+	}
+	tr := coreTestFinish(t, e, "B.1", StateCompleted)
+	if len(tr.Commands) != 1 || tr.Commands[0].Type != CommandStartLeaf || tr.Commands[0].Node != "B.2" {
+		t.Fatalf("finishing the decided-true producer c should wake d, got %v", tr.Commands)
+	}
+	// c's decided-true entry dropped at its single evaluation; production
+	// reevaluates due d in the same Apply, latches it, admits it and drains
+	// ready+pending before returning; B.1/B.2 each evaluated once.
+	if v, _ := e.View("B.2"); v.State != StateStarting || v.Attempts != 1 {
+		t.Fatalf("expected B.2 starting with one attempt, got %+v", v)
+	}
+	if len(e.pending) != 0 || len(e.ready) != 0 || e.pendingDue != 0 {
+		t.Fatalf("decided-true admission left queue state (%d/%d/%d)", len(e.pending), len(e.ready), e.pendingDue)
+	}
+	if len(evals) != 2 || evals[0] != "B.1" || evals[1] != "B.2" {
+		t.Fatalf("expected one evaluation each of B.1 and B.2, got %v", evals)
+	}
+	coreTestFinish(t, e, "B.2", StateCompleted)
+	if len(e.pending) != 0 || len(e.ready) != 0 || e.pendingDue != 0 {
+		t.Fatalf("decided-true latch retained queue state (%d/%d/%d)", len(e.pending), len(e.ready), e.pendingDue)
+	}
+
+	e = coreTestEngine(t, 2)
+	coreTestSubmit(t, e, "C", coreTestBatch(ModeParallel, 0,
+		logicTestTask("x"), logicTestTask("y", "x")))
+	// x's nil-program entry drops at its Submit-time evaluation; y stays
+	// queued, dormant, waiting for x.
+	if len(e.pending) != 1 || e.pendingDue != 0 {
+		t.Fatalf("open consumer should stay queued dormant, got %d due %d", len(e.pending), e.pendingDue)
+	}
+	coreTestApply(t, e, Event{Type: EventStopRequested, Node: "C"})
+	if len(e.pending) != 0 || len(e.ready) != 0 || e.pendingDue != 0 {
+		t.Fatalf("cause-latched leaves retained queue state (%d/%d/%d)", len(e.pending), len(e.ready), e.pendingDue)
+	}
+	// C.1 is still active (cancelling) after the stop; settle it so root C
+	// reaches a terminal state before the release.
+	coreTestFinish(t, e, "C.1", StateCancelled)
+	if b, _ := e.View("C"); !b.State.Terminal() {
+		t.Fatalf("root C should be terminal after C.1 settles cancelled, got %+v", b)
+	}
+	if len(e.pending) != 0 || len(e.ready) != 0 {
+		t.Fatalf("terminal root kept queue state (%d/%d)", len(e.pending), len(e.ready))
+	}
+	coreTestApply(t, e, Event{Type: EventRelease, Root: "C"})
+	if len(e.pending) != 0 {
+		t.Fatalf("released root kept %d queue entries", len(e.pending))
+	}
+
+	// Exact-identity removal: with three uniquely ranked entries in the
+	// ready subset, removeReady must drop exactly the addressed entry —
+	// never the next-ranked one — keeping order, due flags and pendingDue
+	// consistent; dequeue must likewise drop exactly the pending entry.
+	e = coreTestEngine(t, 2)
+	nodes := make([]*treeNode, 3)
+	for i := range nodes {
+		nodes[i] = &treeNode{view: NodeView{ID: ID(fmt.Sprintf("Q.%d", i+1)), Root: "Q", Ordinal: i + 1, State: StatePending}}
+		nodes[i].q = &queueEntry{n: nodes[i], rank: i + 1, due: true}
+		e.pending = append(e.pending, nodes[i].q)
+		e.ready = append(e.ready, nodes[i].q)
+	}
+	e.pendingDue = 3
+
+	mid, last, first := nodes[1].q, nodes[2].q, nodes[0].q
+	e.removeReady(mid) // remove the middle
+	if len(e.ready) != 2 || e.ready[0] != first || e.ready[1] != last {
+		t.Fatalf("middle removal left wrong ready set: %v", e.ready)
+	}
+	if mid.due || !first.due || !last.due || e.pendingDue != 2 {
+		t.Fatalf("middle removal flags wrong: mid %v first %v last %v due %d", mid.due, first.due, last.due, e.pendingDue)
+	}
+	e.removeReady(last) // remove the (new) last
+	if len(e.ready) != 1 || e.ready[0] != first {
+		t.Fatalf("last removal left wrong ready set: %v", e.ready)
+	}
+	if last.due || !first.due || e.pendingDue != 1 {
+		t.Fatalf("last removal flags wrong: last %v first %v due %d", last.due, first.due, e.pendingDue)
+	}
+	if len(e.pending) != 3 || e.pending[0] != first || e.pending[1] != mid || e.pending[2] != last {
+		t.Fatalf("ready removals must not disturb pending: %v", e.pending)
+	}
+
+	// Exact pending removal through dequeue: drop the still-queued first
+	// entry's node entirely and confirm only it leaves pending.
+	e.dequeue(nodes[0])
+	if len(e.pending) != 2 || e.pending[0] != mid || e.pending[1] != last || nodes[0].q != nil {
+		t.Fatalf("dequeue removed the wrong pending entry: %v", e.pending)
+	}
+	if len(e.ready) != 0 || e.pendingDue != 0 {
+		t.Fatalf("dequeue left ready state (%d/%d)", len(e.ready), e.pendingDue)
+	}
+}
+
+// logicTestIfOfLen builds a valid If source of exactly n bytes: whitespace
+// padding before the literal true, which the parser accepts as-is and which
+// the versioned wire preserves byte-for-byte.
+func logicTestIfOfLen(n int) *string {
+	return logicTestStrptr(strings.Repeat(" ", n-len("true")) + "true")
+}
+
+// TestEngineDefinitionBytesCeiling verifies engine-level transfer of the
+// definition-byte ceiling: Bind measures the exact versioned wire of the
+// whole submitted set itself, and the engine must not pre-charge the same
+// definitions as cumulative usage (which would double-count and reject
+// valid under-limit sets).
+func TestEngineDefinitionBytesCeiling(t *testing.T) {
+	mk := func(t *testing.T, e *Engine, ifLen, count int) {
+		t.Helper()
+		items := make([]Spec, count)
+		for i := range items {
+			items[i] = logicTestTaskIf("", logicTestIfOfLen(ifLen))
+		}
+		coreTestSubmit(t, e, ID(fmt.Sprintf("R%d", ifLen)), coreTestBatch(ModeParallel, 0, items...))
+	}
+
+	// Fresh Submit, just under the ceiling: 128 x 1900-byte Ifs (~244KiB
+	// wire) must be accepted. With the old engine accounting the same
+	// aggregate was also passed as cumulative usage, so the set was
+	// rejected despite fitting.
+	mk(t, func() *Engine {
+		e, err := NewEngine(Limits{MaxConcurrent: 1, MaxDepth: 8, MaxNodes: 1000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}(), 1900, 128)
+
+	// Overflow stays rejected: 128 x 2KiB Ifs put the wire above the
+	// 256KiB ceiling, and the ceiling must not weaken.
+	e, err := NewEngine(Limits{MaxConcurrent: 1, MaxDepth: 8, MaxNodes: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	over := make([]Spec, 128)
+	for i := range over {
+		over[i] = logicTestTaskIf("", logicTestIfOfLen(2048))
+	}
+	coreTestReject(t, e, Event{Type: EventSubmit, Root: "ROVER", Spec: coreTestBatch(ModeParallel, 0, over...)}, ErrInvalidSpec)
+
+	// Add onto a legacy (non-logic) parent binds exactly the staged defs
+	// with no prior usage; the same one-count rule must accept a
+	// just-under set here too.
+	e2, err := NewEngine(Limits{MaxConcurrent: 1, MaxDepth: 8, MaxNodes: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coreTestSubmit(t, e2, "RADD", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+	add := make([]Spec, 128)
+	for i := range add {
+		add[i] = logicTestTaskIf("", logicTestIfOfLen(1900))
+	}
+	coreTestApply(t, e2, Event{Type: EventAdd, Parent: "RADD", Items: add})
 }

@@ -807,3 +807,42 @@ func TestCoreNoticeRootAndNodeFields(t *testing.T) {
 		t.Fatalf("notice %+v, want Root E and Node E.1.1", tr.Notices[0])
 	}
 }
+
+// A4 reverse-edge wake: an anonymous (unnamed) logic consumer is a member of
+// the frozen sibling graph's logicMembers and must be woken through the
+// reverse dependency index when its named producer settles. An
+// implementation that resolves reverse consumers only via the logicNames
+// name map misses anonymous leaves, so R.2 stays pending with no Start
+// command in the producer's settle transition — the first failing
+// assertion below.
+func TestEngineAnonymousLogicConsumerWakesByOrdinal(t *testing.T) {
+	e := coreTestEngine(t, 4)
+	tr := coreTestSubmit(t, e, "R", coreTestBatch(ModeParallel, 0,
+		logicTestTask("p"), logicTestTaskIf("", nil, "p")))
+	starts := 0
+	for _, c := range tr.Commands {
+		if c.Type == CommandStartLeaf {
+			starts++
+			if c.Node != "R.1" {
+				t.Fatalf("unexpected initial start %v", c)
+			}
+		}
+	}
+	if starts != 1 {
+		t.Fatalf("initial commands %v, want exactly one start for R.1", tr.Commands)
+	}
+	if v, _ := e.View("R.2"); v.State != StatePending || v.Attempts != 0 {
+		t.Fatalf("anonymous leaf before wake: %+v", v)
+	}
+	tr = coreTestFinish(t, e, "R.1", StateCompleted)
+	if len(tr.Commands) != 1 || tr.Commands[0].Type != CommandStartLeaf || tr.Commands[0].Node != "R.2" {
+		t.Fatalf("producer settle commands %v, want one start for R.2", tr.Commands)
+	}
+	if v, _ := e.View("R.2"); v.State != StateStarting || v.Attempts != 1 {
+		t.Fatalf("anonymous leaf after wake: %+v", v)
+	}
+	coreTestFinish(t, e, "R.2", StateCompleted)
+	if r, _ := e.View("R"); r.State != StateCompleted {
+		t.Fatalf("root after consumer settles: %+v", r)
+	}
+}

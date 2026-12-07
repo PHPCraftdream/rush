@@ -67,6 +67,44 @@ func TestRuntimeCommitEventBarriers(t *testing.T) {
 	}
 }
 
+// A decided-true consumer's Start may not dispatch before the durable
+// publication of the transition that closed the decision.
+func TestRuntimeCommitDecisionStartAfterPublication(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	r, e, _, ctx := runtimeTestCommitNew(t, func(_ context.Context, tr Transition) error {
+		if tr.Event.Type == EventSettled {
+			entered <- struct{}{}
+			<-release
+		}
+		return nil
+	})
+	b := runtimeTestSubmit(t, ctx, r, "r", runtimeTestBatch(ModeParallel, NotifyAll,
+		logicTestTask("g"), logicTestTask("cd", "g")))
+	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	a.report(Result{State: StateCompleted})
+	runtimeTestReceive(t, ctx, entered)
+	// Synchronous publication oracle with no watcher and no timing window:
+	// the owner loop is parked inside the commit hook (entered received,
+	// release still open) and dispatchStart runs only on that loop during
+	// publication, so any pre-release Start would already sit in the
+	// buffered starts channel; this nonblocking read is the barrier.
+	select {
+	case a := <-e.starts:
+		t.Fatalf("logical Start dispatched before publication: %s", a.launch.ID)
+	default:
+	}
+	close(release)
+	accepted := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	if accepted.launch.ID != "r.2" {
+		t.Fatalf("consumer launch %+v", accepted.launch)
+	}
+	runtimeTestFinish(t, ctx, r, accepted, StateCompleted)
+	require.Equal(t, StateCompleted, runtimeTestWait(t, ctx, b).State)
+	runtimeTestClose(t, ctx, r)
+}
+
 func TestRuntimeCommitEmptyDoneBarrier(t *testing.T) {
 	t.Parallel()
 	entered := make(chan struct{}, 1)

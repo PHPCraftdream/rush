@@ -446,6 +446,59 @@ func TestB1GraphBoundaries(t *testing.T) {
 		if _, err := Bind(build129(129), 0); err == nil {
 			t.Fatal("first assertion: 129 near-2KiB predicates must be rejected")
 		}
+		// The engine path (jobbatch.logicDefinitionBytes + logicItemOf)
+		// charges only Name + every Needs entry + the explicit If source as
+		// its cumulative budget, then Bind re-measures the full versioned
+		// wire document. 128 legal ~2KiB If strings with names and needs fit
+		// that raw accounting (128×(7+1984)+127×7 = 255,737 < 262,144), yet
+		// the per-item JSON overhead (~60 bytes each) pushes the measured
+		// wire over MaxDefinitionBytes, so the submission must be rejected
+		// with limit_definition_bytes even at a cumulative budget that fits.
+		// First assertion pins the exact cumulative arithmetic; a mutation
+		// that stops charging names, needs or the wire envelope flips the
+		// acceptance. The pure binder here is the same code the engine's
+		// Submit rejection runs; the engine wraps the Diagnostic in
+		// ErrInvalidSpec (import cycle forbids testing that from this
+		// package).
+		leaf := func(i, ifLen int) Item {
+			name := fmt.Sprintf("leaf%03d", i)
+			src := "true" + strings.Repeat(" ", ifLen-4)
+			if i == 0 {
+				return Item{Name: name, If: &src}
+			}
+			return Item{Name: name, Needs: []string{fmt.Sprintf("leaf%03d", i-1)}, If: &src}
+		}
+		fleet := make([]Item, 128)
+		cum := 0
+		for i := range fleet {
+			fleet[i] = leaf(i, 1984)
+			cum += len(fleet[i].Name) + len(*fleet[i].If)
+			if i > 0 {
+				cum += 7 // one needs entry
+			}
+		}
+		if cum > MaxDefinitionBytes {
+			t.Fatalf("first assertion: raw engine accounting %d already exceeds ceiling %d", cum, MaxDefinitionBytes)
+		}
+		_, err = Bind(fleet, cum)
+		wantDiag(t, err, "limit_definition_bytes", "items", -1)
+		// The same accounting with full 2KiB If strings exceeds the ceiling
+		// on the cumulative check alone (128*2048 = 262,144 exactly, plus
+		// names and needs), matching the engine's logicDefinitionBytes
+		// rejection before any wire measurement.
+		cum2 := 0
+		for i := range fleet {
+			fleet[i] = leaf(i, 2048)
+			cum2 += len(fleet[i].Name) + len(*fleet[i].If)
+			if i > 0 {
+				cum2 += 7
+			}
+		}
+		if cum2 <= MaxDefinitionBytes {
+			t.Fatalf("first assertion: full-2KiB accounting %d must exceed ceiling %d", cum2, MaxDefinitionBytes)
+		}
+		_, err = Bind(fleet, cum2)
+		wantDiag(t, err, "limit_definition_bytes", "items", -1)
 	})
 	// Empty definitions are zero bytes: nothing is charged against the
 	// budget, not even the versioned envelope. RC mutation (family:

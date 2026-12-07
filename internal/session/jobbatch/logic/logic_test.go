@@ -492,11 +492,27 @@ func TestEvaluateWorkBounded(t *testing.T) {
 			}
 			layer = next
 		}
-		c := evalctx{statuses: map[string]StatusValue{}}
+		c := evalctx{statuses: map[string]StatusValue{}, budget: maxEvalWork}
 		_, err := eval(layer[0], &c)
 		var d *Diagnostic
 		if !errors.As(err, &d) || d.Code != "limit_eval_work" {
 			t.Fatalf("first assertion: work ceiling not enforced, err=%v", err)
+		}
+	})
+	t.Run("nonpositive-budget-typed-error", func(t *testing.T) {
+		// A nonpositive budget must be a typed DecisionError with reason
+		// condition_error and code limit_eval_work, before any evaluation.
+		p, err := CompileGuard(s("true"), "if", []string{"a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, budget := range []int{0, -1} {
+			d := p.EvaluateWithBudget(map[string]StatusValue{"a": Completed}, budget)
+			var diag *Diagnostic
+			if d.Outcome != DecisionError || d.Reason != "condition_error" ||
+				!errors.As(d.Err, &diag) || diag.Code != "limit_eval_work" {
+				t.Fatalf("first assertion: budget %d: got %#v, want DecisionError/condition_error/limit_eval_work", budget, d)
+			}
 		}
 	})
 }
