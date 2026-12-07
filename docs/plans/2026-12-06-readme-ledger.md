@@ -564,9 +564,11 @@ Recorded pass 6 from the review report; none corrected this round.
 - (b) [SUPERSEDED — historical wording, inaccurate; see lane-closure item 2
   below] SDK falls back to a second application-mode open instead of returning
   ErrOwnerBusy (README:998; sdk/client.go:197-214). Actual behavior:
-  `mcp.Acquire` failing with `ErrOwnerBusy` falls back to
-  `mcp.AcquireStandalone`, so the SDK client continues with a standalone
-  MCP owner; there is no second application-mode open.
+  the caller is still an application-mode SDK open (sdk/client.go:101-106);
+  when `mcp.Acquire` fails with `ErrOwnerBusy` (a live peer holds the
+  process-wide owner slot, not "the second caller") it falls back to
+  `mcp.AcquireStandalone`, changing only that caller's MCP owner to
+  standalone (`app.WithMCPOwner`), not its application-mode open.
 - The compact table now says listener mounts depend on configured surfaces, records that the default `rush serve` listener has WebSocket and REST, and distinguishes `rush web` (WebSocket + UI, no REST). The route mount logic is conditional on policy surfaces (`internal/serve/server/server/serve.go:308-355`); default `rush serve` surfaces are `rest`+`ws` (`internal/serve/cmd/admin/serverctl/serve/serve.go:185-212`). The existing precise When NOT to use statement remains, with the REST-protocol sentence clarified to qualify configured surfaces.
 - (d) Source-install web asset build steps absent (`web/dist` source install
   assets; web/embed.go:3-14), plus the fourth wcrush skill omission at
@@ -607,13 +609,20 @@ Findings, observed source anchors, corrected README locations, verdicts:
 2. SDK second concurrent app-mode open (former P2-b) — FIXED.
    This supersedes the stale claim in backlog item (b) above ("second
    application-mode open instead of returning ErrOwnerBusy"), which is
-   historical and wrong. Evidence: `sdk/client.go:197-214` — `mcp.Acquire`
-   failing with `ErrOwnerBusy` falls back to `mcp.AcquireStandalone`, so
-   the SDK client continues with a standalone MCP owner; the error does
+   historical and wrong. Evidence: `sdk/client.go:101-106` — application
+   mode is selected before any owner is acquired, so a fallback caller is
+   still an application-mode SDK open.
+   `sdk/client.go:197-214` — `mcp.Acquire` failing with `ErrOwnerBusy`
+   (a live peer holds the process-wide owner slot; the trigger is the busy
+   slot, not the caller's order)
+   falls back to `mcp.AcquireStandalone` and adds `app.WithMCPOwner`, so
+   only that caller's MCP owner becomes standalone; the application-mode
+   open itself does not change and the error does
    not propagate to `app.New`; both clients run independent MCP
    registries. README "Embedding Rush as a Go library" paragraph
    corrected to "falls back to a standalone MCP owner" (i.e.
-   `mcp.AcquireStandalone`, not a second application-mode open). Other accurate
+   `mcp.AcquireStandalone` changes only that caller's MCP owner; the
+   caller remains an application-mode SDK open, per sdk/client.go:101-106). Other accurate
    `ModeLibrary` statements (no owner acquired, coexistence) retained.
    VERDICT: corrected, source-anchored.
 
