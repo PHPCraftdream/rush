@@ -114,8 +114,8 @@ skills_cli_facts_test.go (new) — narrow mandatory-statement assertions.
 ## Changes made — pass 2 (MISSING additions, all in the rush source's
 "Map the need to the existing flag/command" table; the canonical rush source
 converts for the command installers that render this table — NOT every family:
-see the fix-round correction under "wrush / wcrush applicability" and the P2
-backlog item (d) about `cli-refresh` scope)
+see the fix-round correction under "wrush / wcrush applicability"; finding (d)
+was closed in the follow-up below)
 
 | Added statement | Current CLI fact (evidence) | Verdict |
 |---|---|---|
@@ -123,8 +123,8 @@ backlog item (d) about `cli-refresh` scope)
 | `rush verify guards [path]` (`--json`) — exactly seven repo guards; a failed guard is reported, never suppressed | command.go:20-23 `Use: "verify"`, `Use: "guards [path]"`, `--json` flag; verify.go:180 stage summary "all seven guards passed" (Guard struct verify.go:19-23) | VERIFIED (source); binary help UNVERIFIED |
 | `rush ps` — which rush processes run which models right now | diag/ps.go:35-37 `Use: "ps"`, Short "Show which rush processes are using which models right now" | VERIFIED (source); binary help UNVERIFIED |
 | `rush logs summary` (strictly read-only) — why a log warned, errored, or went quiet | diag/logs_summary.go:1-8 "strictly read-only summary … what warned, what failed, which processes started, and where the log went quiet"; `Use: "summary"` under `rush logs` | VERIFIED (source); binary help UNVERIFIED |
-| `rush batch add <root-or-parent>` — owner-process-only: a separate CLI process cannot add; standalone `rush batch run` is synchronous and unattended (waits; no detached execution); `rush batch show <root-id|prefix>` reads a live snapshot; `rush batch stop <root-id|node-id>` queues cancellation — an ack confirms acceptance, not termination | batch_cli.go Long texts: run "runs standalone and unattended … This command waits for the batch. There is no detached execution"; add "owner-process-only: a separate rush CLI process cannot access the owner's runtime and cannot add items"; show "reads a live snapshot"; stop "Queue a request to stop … An applied/accepted acknowledgement confirms the request was accepted, not that the node or process has terminated"; also docs/jobbatch.md | VERIFIED (source); binary help UNVERIFIED |
-| settings-change refusal because settings are locked: report and stop — never bypass, unlock, or work around it; ask the user; `rush lock <password>` protects settings and `rush unlock <password>` removes it | settings/lock.go:20-21 `Use: "lock [password]"`, `Use: "unlock [password]"`; refusal text pinned at internal/serve/cmd/cli/command_journal_fallback_test.go:704-706: "settings change is forbidden by the user (settings are locked). Do not try to change models or any other settings and do not look for a way around this; ask the user instead" (`config.ErrSettingsLocked`); docs/settings-lock.md §1-2 (lock hash vetoes protected writes) | VERIFIED (source); binary help UNVERIFIED |
+| `rush batch add <root-or-parent>` — owner-process-only: a separate CLI process cannot add; owner agent CAN add via `batch_add`; standalone `rush batch run` is synchronous and unattended (waits; no detached execution); `rush batch show <root-id|prefix>` reads a live snapshot; `rush batch stop <root-id|node-id>` queues cancellation — an ack confirms acceptance, not termination | batch_cli.go Long texts: run "runs standalone and unattended … This command waits for the batch. There is no detached execution"; add "owner-process-only: a separate rush CLI process cannot access the owner's runtime and cannot add items"; show "reads a live snapshot"; stop "Queue a request to stop … An applied/accepted acknowledgement confirms the request was accepted, not that the node or process has terminated"; also docs/jobbatch.md | VERIFIED (source); binary help UNVERIFIED |
+| settings-change refusal because settings are locked: report and stop — never bypass, unlock, or work around it; ask the user; `rush lock <password>` protects settings and `rush unlock <password>` removes it (non-interactive lock requires `--yes`) | settings/lock.go:20-21 `Use: "lock [password]"`, `Use: "unlock [password]"`; lines 36-42 require `--yes` if stdin is not a terminal; refusal text pinned at internal/serve/cmd/cli/command_journal_fallback_test.go:704-706: "settings change is forbidden by the user (settings are locked). Do not try to change models or any other settings and do not look for a way around this; ask the user instead" (`config.ErrSettingsLocked`); docs/settings-lock.md §1-2 (lock hash vetoes protected writes) | VERIFIED (source); binary help UNVERIFIED |
 
 The `rush result <session-id>` table row originally covered only
 result/--review/--field final_text/--json (result.go:28,64-67); fix round 1
@@ -134,23 +134,21 @@ row no longer applies and is superseded.
 
 ### wrush / wcrush applicability
 
-CORRECTED in fix round 1: the earlier claim that "the new rows inherit
-through the rush source conversion for every target family" was too broad.
-`cli-refresh` targets only Claude, Codex, Gemini, Grok and Qwen
-(cli_refresh.go `cliRefreshTools` list, cli_refresh.go:55); Claude installs
-only the rush/rush-fallback command pair (installClaudeCommands,
-cli_refresh.go:112-117), and Gemini/Grok/Qwen likewise install only that base
-pair. Codex, OpenCode and OMP each install all four skills (rush,
-rush-fallback, wrush, wcrush — codex.go InstallCodexSkills; opencode.go and
-omp.go install all four). OMP and OpenCode are not targeted by cli-refresh
-itself, but their own init commands do install the four skills. The canonical
-rush source is converted by each target's installer for the commands that
-tool receives — not "all four commands in every family", and not "all
-families everywhere". No change to the wrush
-and wcrush sources themselves: both state they inherit `/rush`'s playbook in
-full and add only worktree/phase rules, so duplicating the CLI table there
-would create a second copy to keep in sync.
-
+Verified scope (source evidence): `cliRefreshTools()` in
+`internal/serve/cmd/admin/install/cli_refresh.go:55-92` enumerates exactly
+Claude, Codex, Gemini, Grok, and Qwen. Its Claude adapter installs only the
+slash-command and fallback pair (`installClaudeCommands`, lines 112-117);
+Gemini/Grok/Qwen install the rush + rush-fallback pair (their
+`Install*Commands`/`Install*Skills` implementations). Codex installs all four
+(`targets/codex.go:102-145`). OpenCode and OMP are not in the cli-refresh
+target list; their standalone markdown installer uses `installMarkdownCommands`
+(`targets/opencode.go:79-115`) for all four, as does the OMP standalone
+installer. Therefore cli-refresh does not update wrush/wcrush for Claude,
+Gemini, Grok, or Qwen, and does not target OpenCode/OMP at all. Standalone
+installers cover all four where implemented. The rush source is converted
+only for the commands each target receives; do not claim that cli-refresh
+refreshes all four skills everywhere. wrush and wcrush inherit `/rush`'s
+playbook and add worktree/phase rules, so the CLI table is not duplicated.
 ### Fallback applicability
 
 Not applicable. The fallback source governs provider peak-hours/quota
@@ -161,7 +159,6 @@ would blur the trigger taxonomy, so the fallback source is unchanged.
 
 ## Changes made — fix round 1 (review must-fixes + stale correction, same date)
 
-Scope: only the four command sources, the two pinning test files, the slash
 mirror fixture, and this ledger. The fallback source was NOT modified this
 round (so the fallback fixture is untouched), and no P2 finding was
 implemented in code (backlog only, below).
@@ -218,40 +215,38 @@ Round counts: MISSING +1 (stale-result warning, fixed); STALE correction
 2 negative removed, 3 positive added; fixtures: slash mirror regenerated,
 fallback untouched.
 
-## Open P2 findings of the review (not fixed, backlog)
+## Closed P2 findings (source-verified; disposition recorded here)
 
-Per the review stop rule, P2/P3 findings are recorded here only; none were
-implemented this round and the listed files/text were not otherwise changed.
+The four prior open findings are closed as documentation corrections. In the
+follow-up lane, command sources, fixtures, and pins were also edited where needed;
+no claim is made that this lane was ledger-only:
 
-- (a) `claude_wrush_command.md:29` says the one-command `--worktree` path is
-  incompatible with `--data-dir`, but the implementation checks only `--cwd`
-  (run_worktree.go:22-34) and an explicit `--data-dir` wins over
-  `--isolated-store` (run_worktree.go:37-57).
-- (b) `claude_crush_fallback_command.yaml:79,83` assumes a reopen
-  timestamp/cron resume; `PeakHoursGuidance` can emit `RESUME AT: unknown —
-  the provider is blocked around the clock; do not schedule a timed resume`
-  with no timed resume scheduled (quota_peak_hours.go:115-121). The blanket
-  same-session retry at fallback line 17 also conflicts with `/rush`'s
-  authorization/safe-resume rules.
-- (c) The /rush batch row says the separate `rush batch add` CLI cannot add,
-  but omits the owner agent tool `batch_add` which CAN add
-  (batch_model_tools.go:90); the lock row's noninteractive note is missing:
-  `rush lock <password>` requires `--yes` when stdin is not a terminal
-  (settings/lock.go:31).
-- (d) Ledger correction (applied this round as a ledger/documentation
-  correction only — no code change; the actual updater gap remains backlog):
-  the earlier assertion that all target families inherit every added row is
-  wrong. `cli-refresh`'s `cliRefreshTools` list targets only Claude, Codex,
-  Gemini, Grok, Qwen (cli_refresh.go:55); `installClaudeCommands` installs
-  only the rush/rush-fallback pair (cli_refresh.go:112-117), as do the
-  Gemini/Grok/Qwen installers. Codex, OpenCode and OMP install all four
-  skills (codex.go InstallCodexSkills; opencode.go; omp.go). The remaining
-  backlog gap: `cli-refresh` does not cover OpenCode/OMP, and the non-Codex
-  cli-refresh targets install only the base pair — wrush/wcrush for those
-  tools are refreshed only by their standalone init commands, not by
-  cli-refresh. The canonical sources convert for the relevant command
-  installers — do not claim `cli-refresh --global` refreshes all four skills
-  everywhere.
+- (a) `run_worktree.go:22-34` reads and rejects only non-empty `--cwd` for
+  `--worktree`; it does not reject explicit `--data-dir`. At lines 37-57,
+  isolated-store setup returns without changing an explicitly supplied data
+  directory, so explicit `--data-dir` overrides `--isolated-store`'s generated
+  per-session path. The wrush claim must distinguish `--cwd` incompatibility
+  from this accepted override.
+- (b) No remaining blanket retry assumption is supported: fallback common
+  guidance at line 17 permits same-session retry only when caller/operator-
+  authorized and allowed by `/rush` safe-resume rules. The full trigger
+  guidance at lines 83-86 maps `RESUME AT: unknown`/no usable time to
+  `UNTIL: unknown`, `CRON_JOB_ID: none`, and no cron; active guidance at lines
+  118-120 says automatic return exists only where a cron was armed and makes
+  no-cron resumption conditional on `/rush-fallback clear` or explicit
+  operator direction, still subject to authorization/safe-resume rules.
+- (c) The batch row's separate CLI limitation must not imply the owner agent
+  cannot add: `/rush` identifies owner-agent `batch_add` separately from
+  standalone `rush batch add` (`internal/agent/runtime/batch/batchcore/modelcontrol/batch_model_tools.go:90`,
+  `internal/serve/cmd/admin/serverctl/queuecmd/batch_cli.go:53`). The settings
+  lock row must include noninteractive `--yes`; `settings/lock.go:36-42`
+  enforces it.
+- (d) Exact applicability is corrected above: cli-refresh targets Claude,
+  Codex, Gemini, Grok, Qwen; Claude/Gemini/Grok/Qwen get rush + fallback only,
+  Codex gets all four, and OpenCode/OMP are excluded from cli-refresh while
+  their standalone installers install all four. Anchors: `cli_refresh.go:55-92`,
+  `installClaudeCommands` at 112-117, `targets/codex.go:102-145`, and
+  `targets/opencode.go:79-115` (`installMarkdownCommands`, also used by OMP).
 
 ## Full inventory — Action per claim
 
@@ -279,8 +274,8 @@ this task) / DELETE (none warranted — nothing was removed wholesale).
 | 14 | `rush verify guards [path]` (`--json`), seven guards | ADD | previously missing; verify/command.go:20-23, verify.go:180 |
 | 15 | `rush ps` | ADD | previously missing; diag/ps.go:35-37 |
 | 16 | `rush logs summary` read-only | ADD | previously missing; diag/logs_summary.go:1-8 |
-| 17 | `rush batch add` owner-process-only; run synchronous/unattended; show live snapshot; stop queued cancellation (ack ≠ termination) | ADD | previously missing as semantics (only `batch show` was named); batch_cli.go Long texts; docs/jobbatch.md |
-| 18 | settings-lock refusal: report and stop, never bypass/unlock; `rush lock`/`unlock <password>` | ADD | previously missing; settings/lock.go:20-21; refusal pinned command_journal_fallback_test.go:704 |
+| 17 | `rush batch add` separate-CLI limitation; owner agent can add via `batch_add`; run synchronous/unattended; show live snapshot; stop queued cancellation (ack ≠ termination) | ADD | `batch_cli.go:53` limits separate process; owner-agent tool is distinct (`internal/agent/runtime/batch/batchcore/modelcontrol/batch_model_tools.go:90`); batch_cli.go Long texts; docs/jobbatch.md |
+| 18 | settings-lock refusal: report and stop, never bypass/unlock; `rush lock`/`unlock <password>`; noninteractive `rush lock` requires `--yes` | ADD | previously missing; settings/lock.go:20-21,36-42; refusal pinned command_journal_fallback_test.go:704 |
 | 19 | `rush lock run` serialization; `permissions.run.lock_wrap` | KEEP | execute.go:375; config_mcp.go:228 |
 | 20 | `--isolated-store` lane | KEEP | run.go:509 |
 | 21 | fork `<id> --cwd <path>` (×2 occurrences) | CHANGE in pass 1 → REVERSED; ACCURATE/RESTORED in fix round 1 | pass 1 wrongly judged the flag invented; `--cwd` is the root persistent flag (cli/root.go:157, applies to every subcommand) and the fork service reads the source from the destination store and binds the fork to the invoking workspace (session_inject.go:550,583) |
@@ -309,7 +304,7 @@ this task) / DELETE (none warranted — nothing was removed wholesale).
 
 | # | Claim | Action | Reason |
 |---|---|---|---|
-| 40 | one-command `rush run --worktree <slug> [--base][--branch]`, output mirroring, lifecycle flags | KEEP | run_help.go:284-315; worktree_cmd.go:84 |
+| 40 | one-command `rush run --worktree <slug> [--base][--branch]`, output mirroring, lifecycle flags; rejects `--cwd` but permits explicit `--data-dir` (which overrides `--isolated-store`) | KEEP, applicability corrected | run_help.go:284-315; worktree_cmd.go:84; run_worktree.go:22-34,37-57 |
 | 41 | worktrees under `<repo-root>/worktrees/`, .gitignore warning only | KEEP | run_help.go:293-295,311-312 |
 | 42 | shared-mode marker `<main>/.rush/workspaces/<hash>`; `<wt>/.rush/dev` | KEEP | datadir.go:442,48 |
 | 43 | fork `<id> --cwd <path>` | CHANGE in pass 1 → REVERSED; ACCURATE/RESTORED in fix round 1 | same evidence as rush #21 (cli/root.go:157; session_inject.go:550,583) |
@@ -339,27 +334,18 @@ this task) / DELETE (none warranted — nothing was removed wholesale).
 
 ## Test/golden state
 
-- installer_template_contract_test.go: two pinned strings updated to match the
-  corrected yaml sentence; every other contract string and all live-source
-  conversions unchanged — codex/gemini/grok/qwen/opencode/omp outputs are
-  generated from the yaml at test time; the added rows and corrections reach
-  the families whose installers render these sections — the rush source is
-  converted by each target's installer, and cli-refresh
-  covers only Claude/Codex/Gemini/Grok/Qwen; Claude/Gemini/Grok/Qwen install
-  only the rush/rush-fallback pair, while Codex/OpenCode/OMP install all four
-  skills (see P2 backlog item (d) for the exact scope and the corrected
-  "wrush / wcrush applicability" section — not unconditionally "all
-  families"); the test file's pins were updated in
-  place and no contract test was deleted. (Golden/live-source fixture files
-  were also updated — see the testdata items below; "no golden edits" is
-  therefore not accurate for the two `testdata/*.original.md` fixtures.)
-- skills_cli_facts_test.go (new): pins the three corrections and all six
-  additions; pass 3 replaced the quota_peak_hours.go path pin with a generic
-  `PeakHoursGuidance` presence pin and added negative checks for the removed
-  private identifiers (`task 371`, `docs/sessions-compact.md`,
-  `internal/agent/`, `sh`/`oh`/`fm` ids, `web/dist/.gitkeep`) plus presence
-  checks for the generalized wording, and the installer contract pin on the
-  task-371 sentence was updated to the generic sentence.
+- installer_template_contract_test.go: pinned strings were updated to the
+  corrected yaml sentence; live-source conversions are target-specific, not
+  universal. `cli-refresh` covers Claude/Codex/Gemini/Grok/Qwen; Claude,
+  Gemini, Grok, and Qwen refresh rush + fallback only; Codex refreshes all
+  four; OpenCode/OMP are excluded from cli-refresh but their standalone
+  installers install all four. The test pins were updated in place and no
+  contract test was deleted. The two `testdata/*.original.md` fixtures were
+  also regenerated (not untouched); see below.
+- skills_cli_facts_test.go (new): source pins include the fork, stale-result,
+  CLI batch-vs-owner-tool distinction, and lock `--yes` wording; prior pass-3
+  genericity checks remain. The source-level behavior described in the closed
+  findings above is not re-tested in this ledger-only correction.
 - testdata `claude_slash_command.original.md` and
   `claude_crush_fallback_command.original.md`: regenerated to mirror the
   current `claude_slash_command.yaml` / `claude_crush_fallback_command.yaml`

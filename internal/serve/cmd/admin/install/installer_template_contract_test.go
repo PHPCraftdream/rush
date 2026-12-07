@@ -70,6 +70,9 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 			wrush := readTemplateFixture(t, filepath.Join(dir, "wrush.md"))
 			wcrush := readTemplateFixture(t, filepath.Join(dir, "wcrush.md"))
 			require.Contains(t, wrush, "absolute paths, subprocesses, other tools, or external workers may still access outside the worktree")
+			// --worktree flag compatibility: --cwd refused, --data-dir accepted
+			// and overriding the isolated per-session store.
+			require.Contains(t, wrush, "is incompatible with `--cwd` (the worktree defines the working directory; `--data-dir` is not refused — an explicit `--data-dir` overrides `--isolated-store`'s per-session store)")
 			require.Contains(t, wcrush, "`wrush.md` file in this same directory")
 			return readTemplateFixture(t, filepath.Join(dir, "rush.md"))
 		}},
@@ -235,13 +238,27 @@ func TestInstalledFallbackGuidanceDistinguishesContextCapacityFromQuota(t *testi
 			require.Contains(t, fallback, "Follow `/rush`'s bounded context recovery or its reported refusal; do not route around terminal recovery.")
 			require.NotContains(t, fallback, `"context window exceeded"`)
 			require.NotContains(t, fallback, `"quota exceeded"`)
+			// Recoverable issues are no longer an unconditional same-session retry
+			// mandate; retry is gated on caller/operator authorization and /rush's
+			// safe-resume rules.
+			require.NotContains(t, fallback, "all of those mean **re-run `rush run` against the same `--session`**, not switch")
+			require.Contains(t, fallback, "all of those are recoverable issues, not triggers: switch nothing, and re-run `rush run` against the same `--session` only when caller/operator-authorized")
 
 			if tc.name == "claude" {
 				require.Contains(t, fallback, "provider explicitly reports account quota exhaustion")
 				require.Contains(t, fallback, "is in peak hours (")
 				require.Contains(t, fallback, "rush-fallback state (persistent — do not complete)")
+				// `RESUME AT: unknown` (or no usable time) means NO timed cron: no
+				// CronCreate, no assumed armed cron; UNTIL is `unknown` and only
+				// /rush-fallback clear or explicit operator direction (honoring
+				// /rush's authorization and safe-resume rules) resumes rush run.
+				require.Contains(t, fallback, "If it says `RESUME AT: unknown` or supplies no usable time, there is no timed resume: set `UNTIL: unknown` and `CRON_JOB_ID: none`, create no cron, and do not assume an active cron already exists")
+				require.Contains(t, fallback, "Only with a concrete reopen time, create the one-shot auto-revert cron below and save its id as `CRON_JOB_ID`; with no timed resume, skip this step.")
+				require.Contains(t, fallback, "ends a fallback with no timed resume (hard limit or `RESUME AT: unknown`)")
+				require.Contains(t, fallback, "only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends this state")
+				require.Contains(t, fallback, "When a cron was armed, the scheduled cron owns the reopen decision; with no cron (hard-limit, or peak-hours with no timed resume), no automatic resume exists")
 				require.Contains(t, fallback, "CronCreate")
-				require.Contains(t, fallback, "Only `/rush-fallback clear` ends it.")
+				require.NotContains(t, fallback, "The scheduled cron owns reopen decision.")
 			}
 		})
 	}
@@ -262,6 +279,8 @@ func TestInstalledWrushAndWcrushRespectParentOwnershipAndCIOnly(t *testing.T) {
 
 	require.Contains(t, wrush, "Only after the `rush run` process has physically exited")
 	require.Contains(t, wrush, "task's relevant owned/related batch work is terminal")
+	require.Contains(t, wrush, "is incompatible with `--cwd` (the worktree defines the working directory; `--data-dir` is not refused — an explicit `--data-dir` overrides `--isolated-store`'s per-session store)",
+		"--worktree rejects --cwd but accepts --data-dir overriding the isolated store")
 	require.Contains(t, wrush, "The invoking parent owns any commit and worktree/branch cleanup")
 	require.Contains(t, wrush, "Commit the transferred changes in the primary branch only after reviewing the staged diff")
 	require.Contains(t, wrush, "After the merge is committed, remove the worktree")

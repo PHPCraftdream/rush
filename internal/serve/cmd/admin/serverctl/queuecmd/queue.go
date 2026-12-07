@@ -161,7 +161,7 @@ var queueListCmd = &cobra.Command{
 var queueShowCmd = &cobra.Command{
 	Use:   "show <task-id>",
 	Short: "Show details of a single queue task",
-	Long:  `Print one queue task's details (prompt, role, limits, status, results) by id. The prompt line is truncated to 200 characters.`,
+	Long:  `Print one queue task's details (prompt, role, limits, status, results) by id. The prompt line is truncated to at most 200 terminal display cells.`,
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		a, err := cmdkit.SetupAppLite(cmd)

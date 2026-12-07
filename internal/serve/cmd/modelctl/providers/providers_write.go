@@ -488,12 +488,14 @@ func updateAllProviders(a *app.App) error {
 
 var providersEnableCmd = &cobra.Command{
 	Use:   "enable <id>",
-	Short: "Enable a provider (does not refresh its model list; fetch-models is read-only, update stores)",
+	Short: "Enable a provider (does not refresh its model list; fetch-models does not store, update stores)",
 	Long: `Clear providers.<id>.disable in the chosen scope (--global default, --local)
 and report when the provider is already enabled. This does not touch the
 provider's model list: "rush providers fetch-models <id>" queries the
-provider's API live and is read-only, while "rush providers update <id>"
-fetches the list and stores it on the provider entry.`,
+provider's API live, but fetch-models does not store its fetched model
+list; however, an expired Codex OAuth token may cause a durable OAuth
+journal write. "rush providers update <id>" fetches the list and stores it
+on the provider entry.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		scope, err := cmdkit.ScopeFromFlags(cmd, config.ScopeGlobal)

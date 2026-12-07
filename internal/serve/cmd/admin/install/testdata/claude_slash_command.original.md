@@ -36,8 +36,8 @@ Map the need to the existing flag/command instead of improvising:
 | audit repository guard rules | `rush verify guards [path]` (`--json`) — exactly seven repo guards; a failed guard is reported, never suppressed |
 | which rush processes run which models right now | `rush ps` |
 | why a log warned, errored, or went quiet | `rush logs summary` (strictly read-only) |
-| feed items into a live batch root | `rush batch add <root-or-parent>` — owner-process-only: a separate CLI process cannot add. Standalone `rush batch run` is synchronous and unattended (waits; no detached execution); `rush batch show <root-id|prefix>` reads a live snapshot; `rush batch stop <root-id|node-id>` queues cancellation — an ack confirms acceptance, not termination |
-| settings change refused because settings are locked | report the refusal and stop: never bypass, unlock, or work around it; ask the user. `rush lock <password>` protects settings and `rush unlock <password>` removes it |
+| feed items into a live batch root | `rush batch add <root-or-parent>` — owner-process-only: a separate CLI process cannot add; the owner agent adds via its `batch_add` tool. Standalone `rush batch run` is synchronous and unattended (waits; no detached execution); `rush batch show <root-id|prefix>` reads a live snapshot; `rush batch stop <root-id|node-id>` queues cancellation — an ack confirms acceptance, not termination |
+| settings change refused because settings are locked | report the refusal and stop: never bypass, unlock, or work around it; ask the user. `rush lock <password>` protects settings (non-interactive use needs `--yes`) and `rush unlock <password>` removes it |
 
 ## Heavy commands and worktree lanes
 Serialize heavy builds and tests with `rush lock run` (or use automatic wrapping when `permissions.run.lock_wrap` is configured); never write wrapper shell scripts, external lock files, or polling loops. Use `rush run --worktree <slug> --isolated-store` for an isolated lane, read completed output with `rush result <session-id>` (mind the stale-envelope note in the table above), and pass prior findings with `--findings-from <session-id>`.

@@ -10,8 +10,8 @@ package queuecmd
 //     NewQueueCmd() before looking the flag up on the package-level
 //     command variable (a bare Lookup on the un-constructed command finds
 //     nothing).
-//   - `queue show` truncates the prompt line to 200 characters
-//     (cliout.Truncate(t.Prompt, 200) in the RunE).
+//   - `queue show` truncates the prompt line to at most 200 terminal
+//     display cells (cliout.Truncate(t.Prompt, 200) in the RunE).
 //   - `queue rm` deletes only pending/done/failed/cancelled rows
 //     (queue.Service.Remove: DELETE ... AND status IN (...)); running is
 //     excluded, so the Long must not say "pending" alone.
@@ -35,7 +35,7 @@ func TestQueueListStatusUsage_ListsOnlyRealStatuses(t *testing.T) {
 }
 
 func TestQueueShowLong_PinsPromptTruncation(t *testing.T) {
-	require.Contains(t, queueShowCmd.Long, "truncated to 200 characters")
+	require.Contains(t, queueShowCmd.Long, "truncated to at most 200 terminal display cells")
 }
 
 func TestQueueRmLong_PinsDeletableStatuses(t *testing.T) {
