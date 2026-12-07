@@ -56,8 +56,14 @@ Element lists are in each package section below.
 
 ## Build/vet protocol used for probes
 
-All compiles in the scouting passes (and required of any later lane) ran only
+All compiles in the scouting passes (then required of any later lane) ran only
 through the shared machine-level go lock wrapper, never bare, no test runs:
+
+> **Historical note (2026-12-07):** The `golock.sh` wrapper block below
+> preserves the invocations actually executed during scouting; it is a
+> historical record, not current instructions. Current guidance is to
+> serialize heavy builds/tests with `rush lock run` (or its configured
+> auto-wrapping) as documented in `docs/worktree-run.md` (section "Serializing heavy commands").
 
 ```
 capm 2g bash <checkout-independent: repo-external golock.sh> \

@@ -48,6 +48,13 @@ portable placeholder `<repo-root>`. Run from the tested checkout/worktree;
 `<repo-root>` is the checkout supplying the wrapper, possibly its parent.
 No machine-specific paths are required in scenarios or documentation.
 
+> **Historical note (2026-12-07):** The command blocks below (this section and
+> the mutation template below) preserve the exact invocations executed
+> at the time of this acceptance run. They are historical records, not current
+> instructions. Current guidance is to serialize heavy builds/tests with
+> `rush lock run` (or its configured auto-wrapping) as documented in
+> `docs/worktree-run.md` (section "Serializing heavy commands"), not the retired `heavy.sh` wrapper shown here.
+
 **T: directly observed targeted verbose run.**
 
 ```sh
@@ -246,6 +253,11 @@ in `finally`, then asserted matching SHA-256. No compilation failure was counted
 as a kill; all five failed a named acceptance assertion. No flaky retries.
 
 Each command used this portable template, with the table's exact regex:
+
+> **Historical note (2026-12-07):** This template preserves the command as it
+> was executed then (`heavy.sh` wrapper); it is not current instructions. Use
+> the current `rush lock run` serialization guidance in `docs/worktree-run.md` for any new
+> heavy build/test.
 
 ```sh
 bash <repo-root>/.rush/audit/heavy.sh capm 2g go test -race -p 1 -parallel 1 -count=1 -timeout 900s -run '<regex>' ./internal/session/jobbatch/... ./cmd/batchlab/
