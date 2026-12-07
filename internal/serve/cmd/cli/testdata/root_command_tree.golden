@@ -534,6 +534,8 @@ update-providers|--source||string|catwalk
 update-providers|update-providers [path-or-url]
 verify guards|--json||bool|false
 verify guards|guards [path]
+verify tree|--json||bool|false
+verify tree|tree <directory>
 verify|verify
 web|--allow-cleartext||bool|false
 web|--host|H|string|localhost

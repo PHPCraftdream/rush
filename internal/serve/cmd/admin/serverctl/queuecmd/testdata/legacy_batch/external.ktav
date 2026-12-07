@@ -1,0 +1,25 @@
+mode: parallel
+items: [
+    {
+        tool: view
+        input: {
+            path: x
+            count:: 007
+            hex:: 0x1f
+            flag:: true
+        }
+    }
+    {
+        mode: sequential
+        on_fail: continue
+        items: [
+            {
+                tool: edit
+                input: {
+                    path: nested
+                    count:: 008
+                }
+            }
+        ]
+    }
+]

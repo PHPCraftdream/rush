@@ -95,3 +95,25 @@ func TestCoreNoticeSkippedCancelledAndAllSuppression(t *testing.T) {
 		t.Fatal(tr)
 	}
 }
+
+// G3 LegacyNoticeProjection: exact selected notices (kind, state, cause and
+// counts) from the same literal legacy_batch fixtures; runLegacyTrace asserts
+// the full notice slice per transition, including suppression.
+
+func TestLegacyNoticeProjectionEachAllAncestry(t *testing.T) {
+	runLegacyTrace(t, "notice_each.json")
+}
+
+func TestLegacyNoticeProjectionSoleChildAndUnannotated(t *testing.T) {
+	runLegacyTrace(t, "notice_sole.json")
+}
+
+func TestLegacyNoticeProjectionStopAckRootDone(t *testing.T) {
+	runLegacyTrace(t, "notice_ack.json")
+}
+
+// RC-G3/seq: adding empty structural children emits two empty-batch notices
+// with zero leaf counts; root completion counts only one actual leaf.
+func TestLegacyNoticeProjectionEmptyDecisionSequence(t *testing.T) {
+	runLegacyTrace(t, "seq.json")
+}

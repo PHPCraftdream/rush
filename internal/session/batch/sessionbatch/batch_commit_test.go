@@ -3,14 +3,14 @@ package sessionbatch
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"math"
 	"sync"
 	"testing"
 	"time"
 
-	session "github.com/PHPCraftdream/rush/internal/session/service"
-
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
@@ -563,6 +563,149 @@ func TestBatchCommitSequenceOverflow(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrBatchValueOverflow)
 	_ = a
+}
+
+// G1 characterization: batchCommitSpecHash is the hex SHA-256 of the exact
+// json.Marshal bytes of the accepted Spec. Both the serialized bytes and the
+// digest below were frozen independently of the current serializer (BASE
+// golden, docs/plans/2026-12-07-batch-joint-plan.md G1 LegacyWireAndHash); if
+// either literal changes, the reservation input_hash wire format changed.
+func TestBatchCommitSpecHashGolden(t *testing.T) {
+	spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode:   jobbatch.ModeParallel,
+		Notify: jobbatch.NotifyAll,
+		Items:  []jobbatch.Spec{{Task: &jobbatch.TaskSpec{Kind: "shell", Payload: json.RawMessage(`{"k":"v"}`)}}},
+	}}
+	// The frozen bytes the digest is defined over. Keep both expectations
+	// literal so neither is derived from the current serializer/hash helper.
+	raw, err := json.Marshal(spec)
+	require.NoError(t, err)
+	require.Equal(t, `{"batch":{"mode":"parallel","notify":"all","items":[{"task":{"kind":"shell","payload":{"k":"v"}}}]}}`, string(raw),
+		"marshaled spec bytes must stay byte-identical to the frozen golden")
+	require.Equal(t, "0504f93033182d8e73e7822499790be8b0957b3989c61417471bac4e0944187a",
+		batchCommitSpecHash(spec))
+}
+
+// G3 transaction/feed gap: the adapter has committed the Started projection,
+// but the hook has not returned, so Runner cannot yet append its feed record.
+// This asserts only the in-process boundary; it makes no cross-process claim.
+func TestBatchCommitSQLVisibleBeforeRunnerFeedAppend(t *testing.T) {
+	env := newCommitHookEnv(t)
+	adapter := env.adapter()
+	committed := make(chan struct{})
+	release := make(chan struct{})
+	r, e, ctx := commitHookRunner(t, func(ctx context.Context, tr jobbatch.Transition) error {
+		if err := adapter(ctx, tr); err != nil {
+			return err
+		}
+		if tr.Event.Type == jobbatch.EventStarted {
+			close(committed)
+			<-release
+		}
+		return nil
+	})
+	commitHookSubmit(t, ctx, r, "gap", jobbatch.OneItem(jobbatch.TaskSpec{Kind: "controlled"}), "call-gap")
+	a := commitHookReceive(t, ctx, e.starts)
+	done := make(chan struct{})
+	go func() {
+		commitHookAcceptReady(t, ctx, r, a, nil)
+		close(done)
+	}()
+	commitHookReceive(t, ctx, committed)
+	require.Equal(t, "running", commitHookReadNode(t, env.conn, "gap.1").State)
+	page, err := r.Events(ctx, 1)
+	require.NoError(t, err)
+	for _, record := range page.Records {
+		require.NotEqual(t, jobbatch.RecordStarted, record.Type, "feed append follows the hook return")
+	}
+	close(release)
+	commitHookReceive(t, ctx, done)
+	commitHookRecord(t, ctx, r, jobbatch.RecordStarted, "gap.1")
+}
+
+// G3 SQL durability baseline: drive the real Runner through the commit hook,
+// and assert the SQL projection at submit, start, settle, and Close. Notice
+// selection is stored on batch_nodes (there is no batch_notice table).
+func TestBatchCommitSQLDurableBaseline(t *testing.T) {
+	for _, leafCount := range []int{1, 2} {
+		t.Run(itoa(uint64(leafCount))+"_leaf", func(t *testing.T) {
+			env := newCommitHookEnv(t)
+			r, e, ctx := commitHookRunner(t, env.adapter())
+			items := make([]jobbatch.Spec, leafCount)
+			for i := range items {
+				items[i] = commitHookTask()
+			}
+			b := commitHookSubmit(t, ctx, r, "durable", commitHookBatch(jobbatch.NotifyEach, items...), "call-durable")
+
+			// Submit atomically reserves the root and complete tree and advances
+			// the rootless runner checkpoint in the same SQL transaction.
+			require.Equal(t, int64(leafCount+1), commitHookCount(t, env.conn,
+				`SELECT count(*) FROM batch_nodes WHERE root_id = 'durable'`))
+			seq, event, final := commitHookCheckpoint(t, env.conn, env.id.Runner)
+			require.Equal(t, "submit", event)
+			require.Equal(t, int64(0), final)
+			require.Greater(t, seq, int64(0))
+			require.Equal(t, "starting", commitHookReadNode(t, env.conn, "durable.1").State)
+
+			// Start delivery order of parallel leaves races with spawn order:
+			// pair the attempts by node ID, never by arrival.
+			attempts := map[jobbatch.ID]*commitHookAttempt{}
+			if leafCount == 1 {
+				attempts["durable.1"] = commitHookAcceptStart(t, ctx, r, e, "durable.1", nil)
+			} else {
+				attempts["durable.1"], attempts["durable.2"] = commitHookAcceptPair(t, ctx, r, e, nil, nil, "durable.1", "durable.2")
+			}
+			for i := 1; i <= leafCount; i++ {
+				id := jobbatch.ID("durable." + itoa(uint64(i)))
+				require.Equal(t, "running", commitHookReadNode(t, env.conn, string(id)).State)
+			}
+			_, event, final = commitHookCheckpoint(t, env.conn, env.id.Runner)
+			require.Equal(t, "started", event)
+			require.Zero(t, final)
+			for i := 1; i <= leafCount; i++ {
+				id := jobbatch.ID("durable." + itoa(uint64(i)))
+				commitHookFinish(t, ctx, r, attempts[id], jobbatch.Result{State: jobbatch.StateCompleted})
+				settled := commitHookReadNode(t, env.conn, string(id))
+				require.Equal(t, "completed", settled.State)
+				// A sole child co-settles with its root and has no notice of its own.
+				if leafCount == 1 {
+					require.Zero(t, settled.NoticeSelected)
+				} else if i < leafCount {
+					require.Equal(t, int64(1), settled.NoticeSelected)
+					require.Equal(t, "pending", settled.Delivery)
+				}
+				_, event, final = commitHookCheckpoint(t, env.conn, env.id.Runner)
+				require.Equal(t, "settled", event)
+				require.Zero(t, final)
+			}
+			commitHookWait(t, ctx, b)
+			// The settled root is selected on the last settlement; a sole child has
+			// no notice of its own (co-settlement), earlier leaves of a larger batch do.
+			wantSelected := int64(leafCount + 1)
+			if leafCount == 1 {
+				wantSelected = 1
+			}
+			require.Equal(t, wantSelected, commitHookCount(t, env.conn,
+				`SELECT count(*) FROM batch_nodes WHERE root_id = 'durable' AND notice_selected = 1 AND delivery = 'pending' AND wake = 1`))
+			require.Equal(t, int64(1), commitHookCount(t, env.conn,
+				`SELECT count(*) FROM batch_nodes WHERE node_id = 'durable' AND notice_selected = 1 AND notice_kind = 'root'`))
+			if leafCount > 1 {
+				for i := 1; i < leafCount; i++ {
+					require.Equal(t, int64(1), commitHookCount(t, env.conn,
+						`SELECT count(*) FROM batch_nodes WHERE node_id = ? AND notice_kind = 'task' AND notice_state = 'completed' AND notice_sequence = projection_sequence`, "durable."+itoa(uint64(i))))
+				}
+			}
+			closeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			require.NoError(t, r.Close(closeCtx))
+			cancel()
+			seq, event, final = commitHookCheckpoint(t, env.conn, env.id.Runner)
+			require.Equal(t, "final", event)
+			require.Equal(t, int64(1), final)
+			require.Greater(t, seq, int64(0))
+			require.Equal(t, int64(leafCount+1), commitHookCount(t, env.conn,
+				`SELECT count(*) FROM batch_nodes WHERE root_id = 'durable' AND state = 'completed'`))
+		})
+	}
 }
 
 func itoa(v uint64) string {
