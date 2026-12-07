@@ -227,19 +227,31 @@ func TestBatchAttachAdapterProbesLiveRootWithFences(t *testing.T) {
 	// gate is released before the Runner closes.
 	t.Cleanup(gate.letGo)
 	spec := installOneItemSpec(t, "")
-	root := installSubmit(t, install, spec)
-	hash := batchInvocationHash(spec)
-	got, attached, err := install.Attach.ProbeLive(ctx, batchcore.AttachProbe{Owner: "owner", Host: "host", RunnerID: "runner-1", ToolCallID: "call-1", InputHash: hash})
+	// These exact bytes are the SHA-256 preimages; each digest below was computed
+	// with an independent hashlib run over the literal bytes, not by Go code.
+	const identicalPreimage = `{"task":{"kind":"generic","payload":{"tool":"view","tool_call_id":"call-1","session_id":"owner","input":{"path":""},"registry_id":"reg-1"}}}`
+	rawSpec, err := json.Marshal(spec)
 	require.NoError(t, err)
-	require.True(t, attached)
+	require.Equal(t, identicalPreimage, string(rawSpec))
+	const identicalHash = "c40fc5441479290c80aba74dbaf4ba6bb674153efde0c38283bd9735b4eab23e"
+	root := installSubmit(t, install, spec)
+	got, attached, err := install.Attach.ProbeLive(ctx, batchcore.AttachProbe{Owner: "owner", Host: "host", RunnerID: "runner-1", ToolCallID: "call-1", InputHash: identicalHash})
+	require.NoError(t, err)
+	require.True(t, attached, "the exact preimage hash attaches to the live root")
 	require.Equal(t, root, got)
+	mismatchSpec := installOneItemSpec(t, "other")
+	const mismatchPreimage = `{"task":{"kind":"generic","payload":{"tool":"view","tool_call_id":"call-1","session_id":"owner","input":{"path":"other"},"registry_id":"reg-1"}}}`
+	mismatchRaw, err := json.Marshal(mismatchSpec)
+	require.NoError(t, err)
+	require.Equal(t, mismatchPreimage, string(mismatchRaw))
+	const mismatchHash = "07f223b7db73d55d26c3915c3803479474f440ca5e967ae90522f9f6a4f70f52"
 	for name, tc := range map[string]struct {
 		probe batchcore.AttachProbe
 		want  error
 	}{
-		"hash mismatch":   {probe: batchcore.AttachProbe{Owner: "owner", Host: "host", RunnerID: "runner-1", ToolCallID: "call-1", InputHash: batchInvocationHash(installOneItemSpec(t, "other"))}, want: session.ErrBatchInputMismatch},
-		"foreign host":    {probe: batchcore.AttachProbe{Owner: "owner", Host: "elsewhere", RunnerID: "runner-1", ToolCallID: "call-1", InputHash: hash}, want: session.ErrBatchForeignLiveHost},
-		"runner mismatch": {probe: batchcore.AttachProbe{Owner: "owner", Host: "host", RunnerID: "runner-2", ToolCallID: "call-1", InputHash: hash}, want: session.ErrBatchRunnerMismatch},
+		"hash mismatch":   {probe: batchcore.AttachProbe{Owner: "owner", Host: "host", RunnerID: "runner-1", ToolCallID: "call-1", InputHash: mismatchHash}, want: session.ErrBatchInputMismatch},
+		"foreign host":    {probe: batchcore.AttachProbe{Owner: "owner", Host: "elsewhere", RunnerID: "runner-1", ToolCallID: "call-1", InputHash: identicalHash}, want: session.ErrBatchForeignLiveHost},
+		"runner mismatch": {probe: batchcore.AttachProbe{Owner: "owner", Host: "host", RunnerID: "runner-2", ToolCallID: "call-1", InputHash: identicalHash}, want: session.ErrBatchRunnerMismatch},
 	} {
 		_, attached, err := install.Attach.ProbeLive(ctx, tc.probe)
 		require.Error(t, err, name+": mismatch is an error, not a resubmission")

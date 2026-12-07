@@ -1,0 +1,779 @@
+{
+  "limits": {
+    "max_concurrent": 2,
+    "max_depth": 8,
+    "max_nodes": 100
+  },
+  "steps": [
+    {
+      "event": {
+        "type": "submit",
+        "root": "A",
+        "spec": {
+          "batch": {
+            "mode": "parallel",
+            "notify": "each",
+            "items": [
+              {
+                "task": {
+                  "kind": "controlled"
+                }
+              },
+              {
+                "task": {
+                  "kind": "controlled"
+                }
+              }
+            ]
+          }
+        },
+        "result": {
+          "state": ""
+        }
+      },
+      "want": {
+        "sequence": 1,
+        "changed": [
+          {
+            "id": "A",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "starting",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "starting",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ],
+        "commands": [
+          {
+            "type": "start",
+            "node": "A.1",
+            "token": 1,
+            "launch": {
+              "id": "A.1",
+              "token": 1,
+              "task": {
+                "kind": "controlled"
+              }
+            }
+          },
+          {
+            "type": "start",
+            "node": "A.2",
+            "token": 2,
+            "launch": {
+              "id": "A.2",
+              "token": 2,
+              "task": {
+                "kind": "controlled"
+              }
+            }
+          }
+        ],
+        "views": [
+          {
+            "id": "A",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "starting",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "starting",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "submit",
+        "root": "B",
+        "spec": {
+          "batch": {
+            "mode": "parallel",
+            "notify": "each",
+            "items": [
+              {
+                "task": {
+                  "kind": "controlled"
+                }
+              }
+            ]
+          }
+        },
+        "result": {
+          "state": ""
+        }
+      },
+      "want": {
+        "sequence": 2,
+        "changed": [
+          {
+            "id": "B",
+            "view": {
+              "state": "pending"
+            }
+          },
+          {
+            "id": "B.1",
+            "view": {
+              "state": "pending",
+              "ordinal": 1,
+              "control": "none"
+            }
+          }
+        ],
+        "views": [
+          {
+            "id": "A",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "starting",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "starting",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "pending"
+            }
+          },
+          {
+            "id": "B.1",
+            "view": {
+              "state": "pending",
+              "ordinal": 1,
+              "control": "none"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "started",
+        "node": "A.1",
+        "spec": {},
+        "token": 1,
+        "result": {
+          "state": ""
+        }
+      },
+      "want": {
+        "sequence": 3,
+        "changed": [
+          {
+            "id": "A.1",
+            "view": {
+              "state": "running",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ],
+        "views": [
+          {
+            "id": "A",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "running",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "starting",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "pending"
+            }
+          },
+          {
+            "id": "B.1",
+            "view": {
+              "state": "pending",
+              "ordinal": 1,
+              "control": "none"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "settled",
+        "node": "A.1",
+        "spec": {},
+        "token": 1,
+        "result": {
+          "state": "completed"
+        }
+      },
+      "want": {
+        "sequence": 4,
+        "changed": [
+          {
+            "id": "B.1",
+            "view": {
+              "state": "starting",
+              "ordinal": 1,
+              "token": 3,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "completed",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          }
+        ],
+        "commands": [
+          {
+            "type": "start",
+            "node": "B.1",
+            "token": 3,
+            "launch": {
+              "id": "B.1",
+              "token": 3,
+              "task": {
+                "kind": "controlled"
+              }
+            }
+          }
+        ],
+        "notices": [
+          {
+            "root": "A",
+            "node": "A.1",
+            "kind": "task",
+            "state": "completed",
+            "counts": {
+              "pending": 0,
+              "active": 0,
+              "completed": 1,
+              "failed": 0,
+              "cancelled": 0,
+              "timed_out": 0,
+              "interrupted": 0,
+              "skipped": 0
+            }
+          }
+        ],
+        "views": [
+          {
+            "id": "A",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "completed",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "starting",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "B.1",
+            "view": {
+              "state": "starting",
+              "ordinal": 1,
+              "token": 3,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "started",
+        "node": "B.1",
+        "spec": {},
+        "token": 3,
+        "result": {
+          "state": ""
+        }
+      },
+      "want": {
+        "sequence": 5,
+        "changed": [
+          {
+            "id": "B.1",
+            "view": {
+              "state": "running",
+              "ordinal": 1,
+              "token": 3,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ],
+        "views": [
+          {
+            "id": "A",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "completed",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "starting",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "B.1",
+            "view": {
+              "state": "running",
+              "ordinal": 1,
+              "token": 3,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "started",
+        "node": "A.2",
+        "spec": {},
+        "token": 2,
+        "result": {
+          "state": ""
+        }
+      },
+      "want": {
+        "sequence": 6,
+        "changed": [
+          {
+            "id": "A.2",
+            "view": {
+              "state": "running",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ],
+        "views": [
+          {
+            "id": "A",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "completed",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "running",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "B.1",
+            "view": {
+              "state": "running",
+              "ordinal": 1,
+              "token": 3,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "settled",
+        "node": "A.2",
+        "spec": {},
+        "token": 2,
+        "result": {
+          "state": "completed"
+        }
+      },
+      "want": {
+        "sequence": 7,
+        "changed": [
+          {
+            "id": "A.2",
+            "view": {
+              "state": "completed",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "A",
+            "view": {
+              "state": "completed"
+            }
+          }
+        ],
+        "notices": [
+          {
+            "root": "A",
+            "node": "A.2",
+            "kind": "task",
+            "state": "completed",
+            "counts": {
+              "pending": 0,
+              "active": 0,
+              "completed": 1,
+              "failed": 0,
+              "cancelled": 0,
+              "timed_out": 0,
+              "interrupted": 0,
+              "skipped": 0
+            }
+          },
+          {
+            "root": "A",
+            "node": "A",
+            "kind": "root",
+            "state": "completed",
+            "counts": {
+              "pending": 0,
+              "active": 0,
+              "completed": 2,
+              "failed": 0,
+              "cancelled": 0,
+              "timed_out": 0,
+              "interrupted": 0,
+              "skipped": 0
+            }
+          }
+        ],
+        "settled_roots": [
+          {
+            "root": "A",
+            "state": "completed",
+            "counts": {
+              "pending": 0,
+              "active": 0,
+              "completed": 2,
+              "failed": 0,
+              "cancelled": 0,
+              "timed_out": 0,
+              "interrupted": 0,
+              "skipped": 0
+            },
+            "sequence": 7
+          }
+        ],
+        "views": [
+          {
+            "id": "A",
+            "view": {
+              "state": "completed"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "completed",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "completed",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "running"
+            }
+          },
+          {
+            "id": "B.1",
+            "view": {
+              "state": "running",
+              "ordinal": 1,
+              "token": 3,
+              "attempts": 1,
+              "control": "none"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": {
+        "type": "settled",
+        "node": "B.1",
+        "spec": {},
+        "token": 3,
+        "result": {
+          "state": "completed"
+        }
+      },
+      "want": {
+        "sequence": 8,
+        "changed": [
+          {
+            "id": "B.1",
+            "view": {
+              "state": "completed",
+              "ordinal": 1,
+              "token": 3,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "completed"
+            }
+          }
+        ],
+        "notices": [
+          {
+            "root": "B",
+            "node": "B",
+            "kind": "root",
+            "state": "completed",
+            "counts": {
+              "pending": 0,
+              "active": 0,
+              "completed": 1,
+              "failed": 0,
+              "cancelled": 0,
+              "timed_out": 0,
+              "interrupted": 0,
+              "skipped": 0
+            }
+          }
+        ],
+        "settled_roots": [
+          {
+            "root": "B",
+            "state": "completed",
+            "counts": {
+              "pending": 0,
+              "active": 0,
+              "completed": 1,
+              "failed": 0,
+              "cancelled": 0,
+              "timed_out": 0,
+              "interrupted": 0,
+              "skipped": 0
+            },
+            "sequence": 8
+          }
+        ],
+        "views": [
+          {
+            "id": "A",
+            "view": {
+              "state": "completed"
+            }
+          },
+          {
+            "id": "A.1",
+            "view": {
+              "state": "completed",
+              "ordinal": 1,
+              "token": 1,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "A.2",
+            "view": {
+              "state": "completed",
+              "ordinal": 2,
+              "token": 2,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          },
+          {
+            "id": "B",
+            "view": {
+              "state": "completed"
+            }
+          },
+          {
+            "id": "B.1",
+            "view": {
+              "state": "completed",
+              "ordinal": 1,
+              "token": 3,
+              "attempts": 1,
+              "control": "none",
+              "outcome": "completed"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
