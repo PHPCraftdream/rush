@@ -14,11 +14,11 @@ blocks:
   - codex: |-
       If the operator directs another `rush run`, including a retry or resumed session, run it and wait for it through the normal fallback described by the rush Skill.
   - common: |-
-      Nothing else counts. A slow run, a transient 5xx, a `Process restarted`, your own `--timeout`/`--idle-timeout` firing, a confusing error — all of those mean **re-run `rush run` against the same `--session`**, not switch.
+      Nothing else counts. A slow run, a transient 5xx, a `Process restarted`, your own `--timeout`/`--idle-timeout` firing, a confusing error — all of those are recoverable issues, not triggers: switch nothing, and re-run `rush run` against the same `--session` only when caller/operator-authorized and permitted by `/rush`'s safe-resume rules.
 
       A context-capacity overflow is NOT account quota exhaustion and does not arm or activate fallback. Follow `/rush`'s bounded context recovery or its reported refusal; do not route around terminal recovery.
   - claude: |-
-      When either trigger fires, switch to that agent immediately and silently: `Agent({subagent_type: "<agent>"})`. Arming is consent. Don't ask permission, request refusal text, or confirm. Say one line. Stay switched until the peak-hours cron fires or `/rush-fallback clear` ends a hard-limit fallback; do not retry `rush run` meanwhile (see active-state rules).
+      When either trigger fires, switch to that agent immediately and silently: `Agent({subagent_type: "<agent>"})`. Arming is consent. Don't ask permission, request refusal text, or confirm. Say one line. Stay switched until the fallback's resume condition is met — the armed peak-hours cron fires when one exists, or `/rush-fallback clear` or explicit operator direction ends a fallback with no timed resume (hard limit or `RESUME AT: unknown`); do not retry `rush run` meanwhile (see active-state rules).
     codex: &limited_switch |-
       When a peak-hours refusal or hard quota limit occurs, stop launching delegated work, report the exact error, the provider, and any retry time (including a reopen time, if given), then ask the operator for direction. Do not switch tools or agents automatically.
     gemini: *limited_switch
@@ -55,8 +55,8 @@ blocks:
       AGENT: <agent>
       TRIGGER: peak-hours | hard-limit
       PROVIDER: <id>
-      UNTIL: <RFC3339>       # peak-hours only; "none" for hard-limit
-      CRON_JOB_ID: <id>      # peak-hours only; "none" for hard-limit
+      UNTIL: <RFC3339>       # peak-hours with a known reopen; "unknown" (no timed resume) or "none" for hard-limit
+      CRON_JOB_ID: <id>      # peak-hours with an armed cron; "none" when there is no timed resume or for hard-limit
       ```
       ```
       STATUS: dormant        # cleared
@@ -80,10 +80,10 @@ blocks:
       - **Short form:** `is in peak hours (HH:MM–HH:MM), refusing until HH:MM`, no `RESUME AT:` or `peak-hours window`; sub-agent stream startup path (`failed to start agent processing stream: …`). It may occur after 800+ seconds of work.
       Requiring all three markers misses short form and keeps hammering the refused provider.
   - claude: |-
-      1. Determine reopen time: full block → copy `RESUME AT:` RFC3339 verbatim (exact; day-wrap handled); short form → interpret `refusing until HH:MM` as local time, tomorrow if not later than now. If already past, window closed while reading: stay on `/rush`, don't switch.
+      1. Determine reopen time: full block → copy `RESUME AT:` RFC3339 verbatim (exact; day-wrap handled). If it says `RESUME AT: unknown` or supplies no usable time, there is no timed resume: set `UNTIL: unknown` and `CRON_JOB_ID: none`, create no cron, and do not assume an active cron already exists. Short form → interpret `refusing until HH:MM` as local time, tomorrow if not later than now. If already past, window closed while reading: stay on `/rush`, don't switch.
       2. Set marker `STATUS: active`, `TRIGGER: peak-hours`, provider id, `UNTIL`.
-      3. Create the one-shot auto-revert cron below; save its id as `CRON_JOB_ID`.
-      4. Route subsequent delegated work through `<agent>`.
+      3. Only with a concrete reopen time, create the one-shot auto-revert cron below and save its id as `CRON_JOB_ID`; with no timed resume, skip this step.
+      4. Route subsequent delegated work through `<agent>`. With no timed resume, only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — resumes `rush run`.
 
       ```
       CronCreate({
@@ -113,11 +113,11 @@ blocks:
 
       While active, delegate every `rush run` task via `Agent({subagent_type: "<agent>", ...})`, with same briefing (goal, file-set, done criteria) and `/rush` hygiene: scope concurrent work, no parallel git-writing agents on one tree, scope tests to changes, zero-trust diff verification. Transport changes, not verification bar. Use one agent type for all work; reason is Rush unavailability, not task complexity.
 
-      ### Once armed, stop checking — the cron IS the resume signal
+      ### Once armed, stop checking — an armed cron is the resume signal
 
-      While `STATUS: active`, do not use `/rush`: no `rush run` (even different/urgent tasks), manual `UNTIL` checks, retry/poll (`rush sessions why`, `sessions locks`, `sessions list`), editing `UNTIL`/`CRON_JOB_ID`, or second cron. The scheduled cron owns reopen decision. Retrying earns the same refusal and wastes time/tokens; sub-agent path may refuse after substantial work, leaving partial edits to triage.
+      While `STATUS: active`, do not use `/rush`: no `rush run` (even different/urgent tasks), manual `UNTIL` checks, retry/poll (`rush sessions why`, `sessions locks`, `sessions list`), editing `UNTIL`/`CRON_JOB_ID`, or second cron. When a cron was armed, the scheduled cron owns the reopen decision; with no cron (hard-limit, or peak-hours with no timed resume), no automatic resume exists. Retrying earns the same refusal and wastes time/tokens; sub-agent path may refuse after substantial work, leaving partial edits to triage.
 
-      Until the cron fires, route new delegated work through `<agent>` and leave marker unchanged. For `TRIGGER: hard-limit` (no cron), only `/rush-fallback clear` ends this state. `/rush`'s ~10-minute `rush sessions locks` watchdog applies only to `rush run` processes you launched—not `<agent>` runs; do not repurpose it to poll peak hours (harness notifies on sub-agent completion).
+      Until the cron fires, route new delegated work through `<agent>` and leave marker unchanged. For `TRIGGER: hard-limit` or peak-hours with no timed resume (no cron), only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends this state. When the cron fires or the window closes, resuming `rush run` still follows caller/operator authorization and the safe-resume rules. `/rush`'s ~10-minute `rush sessions locks` watchdog applies only to `rush run` processes you launched—not `<agent>` runs; do not repurpose it to poll peak hours (harness notifies on sub-agent completion).
     codex: &limited_active |-
       This CLI cannot keep or monitor an active fallback state. Stop starting delegated work and ask the operator how to route it. For any work the operator authorizes, retain the usual scope, concurrency, test, and diff-verification precautions.
     gemini: *limited_active
