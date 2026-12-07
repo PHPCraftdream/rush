@@ -23,6 +23,7 @@ func TestFuzzMalformedCorpusTerminatesTyped(t *testing.T) {
 	}{
 		{"always-trailing-comma", "always(,)"}, // round-1 OOM seed
 		{"and-missing-operand", "true && @"},   // round-1 OOM seed
+		{"bang-at", "!@"},                      // lexer fails inside a unary not
 		{"unterminated-string", "'abc"},
 		{"nesting-over-limit", strings.Repeat("(", MaxDepth+1) + "true" + strings.Repeat(")", MaxDepth+1)},
 		{"long-ampersands", strings.Repeat("&", 120)},

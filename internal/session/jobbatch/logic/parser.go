@@ -205,15 +205,54 @@ func (p *parser) lexWord(start int, c byte) {
 	p.fail(start, "syntax_token")
 }
 
-// spendFuel bounds every parser loop iteration by the design ceilings even
-// if a future edit forgets an error check: no loop can iterate more than
-// MaxTokens+MaxASTNodes+MaxDepth times, so termination is structural.
+// spendFuel bounds every parser control-flow step (loop iterations and
+// recursive-descent function entries) so termination is structural even if a
+// future edit forgets an error check.
+//
+// The cap must count parser *stages*, not just consumed tokens/nodes: each
+// consumed token can cost several fuel units before it is spent once. In the
+// worst case a single token is touched by every recursive-descent level of
+// the descent chain (expr -> or -> and -> comparison -> additive -> unary ->
+// primary, plus postfix loops) before it is consumed: bounded by MaxDepth
+// (16) enter/spend calls per token, plus a bounded number of loop-iteration
+// spends per node. With the design ceilings of MaxTokens (256) tokens,
+// MaxASTNodes (128) nodes and MaxDepth (16) recursion levels, the total
+// number of stages is safely below 12*MaxTokens + 4*MaxASTNodes + MaxDepth
+// (12*256+4*128+16 = 3632), leaving generous headroom for boundary fixtures
+// such as a 255/256-token expression with 64 terms (which can consume well
+// over 400 fuel units under the per-stage accounting). The cap is small and
+// finite, and the expression cannot overflow at these magnitudes, so
+// termination remains structural.
 func (p *parser) spendFuel() bool {
 	p.fuel++
-	if p.fuel > MaxTokens+MaxASTNodes+MaxDepth {
+	if p.fuel > 12*MaxTokens+4*MaxASTNodes+MaxDepth {
 		if p.err == nil {
 			p.err = diag("limit_tokens", p.path, "", p.i)
 		}
+		return false
+	}
+	return true
+}
+
+// enter guards every recursive-descent entry point: bails immediately on an
+// already-recorded diagnostic (no recursion after the first error), applies
+// the unconditional MaxDepth cap, and spends hard fuel. Overflow cannot
+// happen at these small caps.
+func (p *parser) enter(d int) bool {
+	// Fuel and depth are checked on every call — even after an error is
+	// already recorded — so counters keep bounding the descent; the original
+	// (first) diagnostic is always preserved, and no recursion happens after
+	// an error.
+	if !p.spendFuel() {
+		return false
+	}
+	if d > MaxDepth {
+		if p.err == nil {
+			p.err = diag("limit_depth", p.path, "", p.tok.off)
+		}
+		return false
+	}
+	if p.err != nil {
 		return false
 	}
 	return true
@@ -244,6 +283,9 @@ func (p *parser) node(op string, off int, args ...*ast) *ast {
 }
 
 func (p *parser) parseOr(d int) *ast {
+	if !p.enter(d) {
+		return nil
+	}
 	a := p.parseAnd(d)
 	for p.err == nil && p.tok.kind == tOr && p.spendFuel() {
 		off := p.tok.off
@@ -261,6 +303,9 @@ func (p *parser) parseOr(d int) *ast {
 }
 
 func (p *parser) parseAnd(d int) *ast {
+	if !p.enter(d) {
+		return nil
+	}
 	a := p.parseEq(d)
 	for p.err == nil && p.tok.kind == tAnd && p.spendFuel() {
 		off := p.tok.off
@@ -287,6 +332,9 @@ func (p *parser) typeLogical(off int, a, b *ast) {
 }
 
 func (p *parser) parseEq(d int) *ast {
+	if !p.enter(d) {
+		return nil
+	}
 	a := p.parseUnary(d)
 	if p.tok.kind != tEq && p.tok.kind != tNe {
 		return a
@@ -296,6 +344,9 @@ func (p *parser) parseEq(d int) *ast {
 	p.next()
 	left := a
 	b := p.parseUnary(d)
+	if p.err != nil {
+		return nil // child recorded the error: never build or typecheck past it
+	}
 	a = p.node("==", off, left, b)
 	if k == tNe {
 		a.op = "!="
@@ -337,13 +388,19 @@ func (p *parser) typeEq(off int, a, b *ast) {
 }
 
 func (p *parser) parseUnary(d int) *ast {
+	if !p.enter(d) {
+		return nil
+	}
 	if p.tok.kind != tNot {
 		return p.primary(d)
 	}
 	off := p.tok.off
 	p.next()
+	if p.err != nil {
+		return nil // e.g. `!@`: lexer failed; never recurse on a poisoned token
+	}
 	depth := d + 1
-	if depth > MaxDepth && p.err == nil {
+	if depth > MaxDepth {
 		p.err = diag("limit_depth", p.path, "", off)
 		return nil
 	}
@@ -359,8 +416,7 @@ func (p *parser) parseUnary(d int) *ast {
 }
 
 func (p *parser) primary(d int) *ast {
-	if d > MaxDepth && p.err == nil {
-		p.err = diag("limit_depth", p.path, "", p.tok.off)
+	if !p.enter(d) {
 		return nil
 	}
 	t := p.tok
@@ -393,6 +449,9 @@ func (p *parser) primary(d int) *ast {
 	case tLParen:
 		p.next()
 		a := p.parseOr(d + 1)
+		if p.err != nil {
+			return nil // no expect() call after a recorded error
+		}
 		p.expect(tRParen, "syntax_paren")
 		return a
 	case tIdent:
@@ -407,6 +466,9 @@ func (p *parser) primary(d int) *ast {
 // status calls and needs.<direct>.result; everything else is a typed static
 // failure with a distinct feature label.
 func (p *parser) identifier(d int) *ast {
+	if !p.enter(d) {
+		return nil
+	}
 	t := p.tok
 	p.next()
 	name := t.text
@@ -477,6 +539,9 @@ func (p *parser) identifier(d int) *ast {
 }
 
 func (p *parser) call(t token, name string, d int) *ast {
+	if !p.enter(d) {
+		return nil
+	}
 	var args []*ast
 	if p.tok.kind != tRParen {
 		for {
@@ -523,8 +588,10 @@ func contextFeature(name string) (string, bool) {
 	switch name {
 	case "answers":
 		return "answers", true
-	case "outputs", "exports":
+	case "outputs":
 		return "outputs", true
+	case "exports":
+		return "exports", true
 	case "env":
 		return "env", true
 	case "matrix", "matrix_bind":
