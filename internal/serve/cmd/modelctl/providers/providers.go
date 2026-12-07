@@ -120,7 +120,11 @@ rush providers list --json | jq 'select(.api_key_present)'
 var providersShowCmd = &cobra.Command{
 	Use:   "show <id>",
 	Short: "Print a provider's effective config (api_key masked)",
-	Args:  cobra.ExactArgs(1),
+	Long: `Print the effective (merged) configuration of one provider: id, name,
+type, enabled state, masked API key, base URL, model count, OAuth presence,
+and any peak-hours window. API keys are always masked — only the last 4
+characters are shown. Use --json for one JSON object.`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		asJSON, _ := cmd.Flags().GetBool("json")
 		a, err := cmdkit.SetupAppLite(cmd)
@@ -264,7 +268,12 @@ rush providers fetch-models zai --diff
 var providersGrepCmd = &cobra.Command{
 	Use:   "grep <pattern>",
 	Short: "Filter providers by id, name, or type (sugar for `list --grep <pattern>`)",
-	Args:  cobra.ExactArgs(1),
+	Long: `Filter the configured providers by a case-insensitive substring match
+on id, name, or type and print a table like "rush providers list", but
+without that command's PEAK column. Prints a notice to stderr when
+nothing matches. Shorthand for
+"rush providers list --grep <pattern>".`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		a, err := cmdkit.SetupAppLite(cmd)
 		if err != nil {

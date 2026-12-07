@@ -136,7 +136,7 @@ Create a run in a session. By default it waits and prints the final answer text.
 
 - `--role`: role for the run.
 - `--model`: model override for the run.
-- `--no-wait`: print the run id and return.
+- `--no-wait`: return without waiting — prints only the run id, or the accepted run object as JSON with `--json`.
 - `--stream`: print events as they arrive; ends on the run's terminal state with the same exit codes.
 
 ### rush api task

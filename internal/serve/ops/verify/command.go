@@ -17,8 +17,20 @@ func (e *ExitError) Error() string { return e.Message }
 func (e *ExitError) ExitCode() int { return e.Code }
 
 func NewCommand() *cobra.Command {
-	root := &cobra.Command{Use: "verify", Short: "Verify a worktree", SilenceErrors: true, SilenceUsage: true}
-	guards := &cobra.Command{Use: "guards [path]", Short: "Check repository guard rules", Args: cobra.MaximumNArgs(1)}
+	root := &cobra.Command{
+		Use: "verify", Short: "Verify a worktree", SilenceErrors: true, SilenceUsage: true,
+		Long: `Group for worktree verification commands.
+
+Subcommand: guards [path] — runs the repository's guard checks against a
+directory and prints the guard envelope (see "rush verify guards --help").`,
+	}
+	guards := &cobra.Command{
+		Use: "guards [path]", Short: "Check repository guard rules", Args: cobra.MaximumNArgs(1),
+		Long: `Run the repository's guard rules against the target directory (default:
+the current directory) and print the guard envelope; --json emits it as
+machine-readable JSON. Exit codes: 0 pass, 2 bad target, 3 guard input
+error, and a nonzero guard-code exit when guards report violations.`,
+	}
 	jsonOutput := false
 	guards.Flags().BoolVar(&jsonOutput, "json", false, "Emit machine-readable JSON")
 	guards.RunE = func(cmd *cobra.Command, args []string) error {
