@@ -236,3 +236,7 @@ Allow one request once (`allow_session` is not offered).
 ### rush api permissions deny
 
 Deny one request.
+
+## Settings lock
+
+`rush lock <password>` protects the chosen scope's configuration; if the password itself is spelled like a machine subcommand (`run` or `list`), separate it with `--` (`rush lock --yes -- run`; drop `--yes` on a terminal).
