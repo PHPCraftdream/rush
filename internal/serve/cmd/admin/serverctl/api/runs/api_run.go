@@ -18,7 +18,7 @@ import (
 func NewAPIRunCmd() *cobra.Command {
 	var role, model string
 	var noWait, stream bool
-	cmd := &cobra.Command{Use: `run SESSION "prompt"`, Short: "Run a prompt in a remote session", Long: "Create a run, waiting for its final answer by default. --stream prints events as they arrive; --no-wait returns without waiting — plain text prints only the run id, and with --json it prints the accepted run object." + apisessions.ApiLeafHelp, Example: `rush api run abc123 "Review this change" --role coder`, Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: `run SESSION "prompt"`, Short: "Run a prompt in a remote session", Long: "Create a run, waiting for its final answer by default. --stream prints events as they arrive; --no-wait returns without waiting — plain text prints the run ID, and with --json it prints the accepted run object." + apisessions.ApiLeafHelp, Example: `rush api run abc123 "Review this change" --role coder`, Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 		if noWait && stream {
 			return apisessions.ApiConfigurationError(errors.New("--no-wait cannot be combined with --stream"))
 		}
@@ -74,7 +74,7 @@ func NewAPIRunCmd() *cobra.Command {
 	}}
 	cmd.Flags().StringVar(&role, "role", "", "Role for the run")
 	cmd.Flags().StringVar(&model, "model", "", "Model override for the run")
-	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Print the run id without waiting")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Without waiting: plain text prints the run ID, --json prints the accepted run object")
 	cmd.Flags().BoolVar(&stream, "stream", false, "Print events as they arrive")
 	return cmd
 }

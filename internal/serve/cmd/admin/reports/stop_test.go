@@ -341,6 +341,22 @@ func TestStatusScopeDefaultAndInactive(t *testing.T) {
 	}
 }
 
+// Pins the help text's documented mutation scope so regressions in the Long
+// description fail fast: setting/lifting defaults to global, --local targets
+// the current workspace.
+func TestStopHelpDocumentsMutationScope(t *testing.T) {
+	long := NewStopCommand().Long
+	for _, want := range []string{
+		"Setting or lifting a stop defaults to the global scope",
+		"--local targets",
+		"the current workspace",
+	} {
+		if !strings.Contains(long, want) {
+			t.Fatalf("help Long missing mutation-scope text %q: %s", want, long)
+		}
+	}
+}
+
 func TestLockPasswordsAndNoMaterialInStatus(t *testing.T) {
 	workspace, data := setup(t)
 	if _, err := execute(t, "secret\n", "1h", "--local", "--lock", "--password-stdin", "--cwd", workspace); err != nil {
