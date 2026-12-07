@@ -23,7 +23,10 @@ var lockCmd = &cobra.Command{
 
 ` + "`rush lock <password>`" + ` marks the chosen scope's configuration (--global by
 default, --local for the workspace rush.json) as protected; later commands need
-` + "--password <password>" + ` to change protected settings.
+` + "--password <password>" + ` to change protected settings. If the password itself is
+spelled like a machine subcommand (` + "`run`" + ` or ` + "`list`" + `), separate it from that
+dispatch with ` + "`--`" + `: ` + "`rush lock --yes -- run`" + ` treats ` + "`run`" + ` as the settings
+password (--yes is for non-interactive use; drop it on a terminal).
 
 Machine-wide command locks are separate subcommands: ` + "`rush lock list`" + ` shows holders
 and waiters, and ` + "`rush lock run <name> -- <command>`" + ` serializes heavy commands across
