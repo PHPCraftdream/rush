@@ -55,16 +55,20 @@ type modelOutputControl struct {
 func (*modelOutputControl) Run(context.Context, struct{}, *toolwrap.PolicyLeafRegistry, Spec) (jobbatch.ID, error) {
 	return "", nil
 }
+
 func (*modelOutputControl) Add(context.Context, string, string, string, struct{}, *toolwrap.PolicyLeafRegistry, []Item) ([]jobbatch.ID, error) {
 	return nil, nil
 }
+
 func (c *modelOutputControl) StatusNode(context.Context, string, string, string) (any, error) {
 	return c.status, nil
 }
+
 func (c *modelOutputControl) Output(_ context.Context, caller, root, node string, cursor uint64) (any, error) {
 	c.gotCaller, c.gotRoot, c.gotNode, c.gotCursor = caller, root, node, cursor
 	return c.output, nil
 }
+
 func (*modelOutputControl) Stop(context.Context, string, string, string) (any, error) {
 	return nil, nil
 }
@@ -189,12 +193,15 @@ type modelOutputStore struct{ snapshot sessionbatch.BatchSnapshot }
 func (s modelOutputStore) Read(context.Context, string, string) (sessionbatch.BatchSnapshot, error) {
 	return s.snapshot, nil
 }
+
 func (modelOutputStore) LiveRootsForHost(context.Context, string) ([]db.BatchNode, error) {
 	return nil, nil
 }
+
 func (modelOutputStore) CreateControl(context.Context, string, string, string, string) (db.BatchControlRequest, error) {
 	return db.BatchControlRequest{}, nil
 }
+
 func (modelOutputStore) AnswerControl(context.Context, db.AnswerBatchControlRequestParams) error {
 	return nil
 }
@@ -210,6 +217,7 @@ type modelOutputRunner struct{ cursors []uint64 }
 func (*modelOutputRunner) Snapshot(context.Context, jobbatch.ID) (jobbatch.BatchView, error) {
 	return jobbatch.BatchView{}, nil
 }
+
 func (r *modelOutputRunner) Output(_ context.Context, _ jobbatch.ID, cursor uint64) (jobbatch.OutputChunk, error) {
 	r.cursors = append(r.cursors, cursor)
 	switch cursor {
@@ -230,15 +238,19 @@ type accessOutputControl struct{ access *Access }
 func (*accessOutputControl) Run(context.Context, struct{}, *toolwrap.PolicyLeafRegistry, Spec) (jobbatch.ID, error) {
 	return "", nil
 }
+
 func (*accessOutputControl) Add(context.Context, string, string, string, struct{}, *toolwrap.PolicyLeafRegistry, []Item) ([]jobbatch.ID, error) {
 	return nil, nil
 }
+
 func (*accessOutputControl) StatusNode(context.Context, string, string, string) (any, error) {
 	return nil, nil
 }
+
 func (c *accessOutputControl) Output(ctx context.Context, caller, root, node string, cursor uint64) (any, error) {
 	return c.access.Output(ctx, caller, root, node, cursor)
 }
+
 func (*accessOutputControl) Stop(context.Context, string, string, string) (any, error) {
 	return nil, nil
 }
