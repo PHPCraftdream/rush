@@ -22,7 +22,7 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 
 A batch has `root_id`, `state`, `done`, `created_at`, `updated_at` and `nodes`. A node has `id`, `parent_id`, `kind` (`batch` or `task`), `ordinal`, `state`, `cause`, `tool`, the outcome fields (`outcome_state`, `outcome_code`, `outcome_summary`), `child_session_id`, `output`, `output_expired`, `awaiting_answer` and `question`. `done` is true once the root is in a terminal state (`completed`, `failed`, `cancelled`, `timed_out`, `interrupted`, `skipped`).
 
-`output` is the live output of the node and is kept for ten minutes after the root finishes. Afterwards the node reports `output_expired: true` instead of silently dropping it; the outcome fields stay. Poll `GET /batches/{root}` until `done` is true.
+`output_status` is `available`, `expired`, `not_started`, `unavailable` or `running` for task nodes. The node's `output` is present (including the literal empty string) when available. Only a confirmed `agent.ErrBatchCLIOutputExpired` result sets `output_expired: true`; non-live roots are not probed and report unavailable, and timeouts or other transient read failures also report unavailable. Pending tasks report `not_started`; active unfinished tasks report `running`. Outcome fields remain independent of output status.
 
 ## What a token may submit
 
@@ -54,4 +54,4 @@ When a child asks a question, its node shows `awaiting_answer: true` and the `qu
 
 ## Not in this version
 
-No SSE events for batches and no `rush api` client commands for them yet: poll `GET /batches/{root}`. Binding a token to batches from the command line (`rush tokens --batch`) is a follow-up; until then batch bindings come only from the token store.
+No SSE events for batches. Poll `GET /batches/{root}`. Binding a token to batches from the command line (`rush tokens --batch`) is a follow-up; until then batch bindings come only from the token store.
