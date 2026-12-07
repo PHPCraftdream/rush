@@ -561,8 +561,12 @@ Recorded pass 6 from the review report; none corrected this round.
   flag though the README says it is incompatible; additionally an empty
   stdout keeps the previous result (`run_worktree.go:187-199`), and the
   result docs at README:555 omit `--history`.
-- (b) SDK falls back to a second application-mode open instead of returning
-  ErrOwnerBusy (README:998; sdk/client.go:197-214).
+- (b) [SUPERSEDED — historical wording, inaccurate; see lane-closure item 2
+  below] SDK falls back to a second application-mode open instead of returning
+  ErrOwnerBusy (README:998; sdk/client.go:197-214). Actual behavior:
+  `mcp.Acquire` failing with `ErrOwnerBusy` falls back to
+  `mcp.AcquireStandalone`, so the SDK client continues with a standalone
+  MCP owner; there is no second application-mode open.
 - The compact table now says listener mounts depend on configured surfaces, records that the default `rush serve` listener has WebSocket and REST, and distinguishes `rush web` (WebSocket + UI, no REST). The route mount logic is conditional on policy surfaces (`internal/serve/server/server/serve.go:308-355`); default `rush serve` surfaces are `rest`+`ws` (`internal/serve/cmd/admin/serverctl/serve/serve.go:185-212`). The existing precise When NOT to use statement remains, with the REST-protocol sentence clarified to qualify configured surfaces.
 - (d) Source-install web asset build steps absent (`web/dist` source install
   assets; web/embed.go:3-14), plus the fourth wcrush skill omission at
@@ -601,11 +605,15 @@ Findings, observed source anchors, corrected README locations, verdicts:
    names `--history`. VERDICT: corrected, source-anchored.
 
 2. SDK second concurrent app-mode open (former P2-b) — FIXED.
-   Evidence: `sdk/client.go:197-214` — `mcp.Acquire` failing with
-   `ErrOwnerBusy` falls back to `mcp.AcquireStandalone`; the error does
+   This supersedes the stale claim in backlog item (b) above ("second
+   application-mode open instead of returning ErrOwnerBusy"), which is
+   historical and wrong. Evidence: `sdk/client.go:197-214` — `mcp.Acquire`
+   failing with `ErrOwnerBusy` falls back to `mcp.AcquireStandalone`, so
+   the SDK client continues with a standalone MCP owner; the error does
    not propagate to `app.New`; both clients run independent MCP
    registries. README "Embedding Rush as a Go library" paragraph
-   corrected to "falls back to a standalone MCP owner". Other accurate
+   corrected to "falls back to a standalone MCP owner" (i.e.
+   `mcp.AcquireStandalone`, not a second application-mode open). Other accurate
    `ModeLibrary` statements (no owner acquired, coexistence) retained.
    VERDICT: corrected, source-anchored.
 
@@ -631,8 +639,13 @@ Findings, observed source anchors, corrected README locations, verdicts:
    `go build`; `build.go:32-84` — `go run build.go` refreshes generated
    catalog files, runs `pnpm install` + `pnpm run build` in `web/`, then
    compiles the Go binary with production flags; `deploy.go:98-107` —
-   `go run deploy.go` delegates to build.go and then packages (a release
-   path, not required for simple use). README install section replaced
+   [the following wording is SUPERSEDED/historical and inaccurate:]
+   "`go run deploy.go` delegates to build.go and then packages (a release
+   path, not required for simple use)". Corrected: `go run deploy.go`
+   delegates to build.go and then installs/updates the binary locally
+   (replaces the PATH `rush` or first-installs to the standard per-user
+   location); it does not package or release artifacts. See correction
+   item 2 below (evidence `deploy.go:1-13,98-107`). README install section replaced
    the bare `go build -o rush .` recipe with `go run build.go`, describes
    exactly what it builds, and mentions `go run deploy.go` accurately as
    optional. `internal/serve/cmd/admin/install/cli_refresh.go:48-93`
@@ -712,9 +725,10 @@ global access. Corrections:
    documented interpreter-bypass exception). Guards/exceptions unchanged
    in substance.
 2. Install section: `go run deploy.go` description corrected — it
-   delegates to build.go and then installs/updates the binary locally
-   (replaces the PATH `rush` or first-installs to the standard per-user
-   location); it does not "package/release the artifacts". Evidence:
+   delegates to build.go (production build) and then installs/updates
+   the binary locally (replaces the PATH `rush` or first-installs to the
+   standard per-user location, verifying via the new binary's
+   `--version`); it does not "package/release the artifacts". Evidence:
    `deploy.go` header comments and `main` (`deploy.go:1-13,98-107`).
    `go run build.go` remains the simple source entrypoint.
 3. CHANGELOG.fork.md sentence (former README line ~105) no longer calls it
