@@ -155,7 +155,7 @@ Submit one prompt as a one-item batch (`POST /tasks`) and wait for its output by
 
 - `--resume`: continue this child session of your own batches (a session of another token, an unrelated session or a missing one is refused).
 - `--task-timeout`: per-task time limit; 0 takes the server default, which is also the ceiling.
-- `--no-wait`: print the batch root id and return.
+- `--no-wait`: return as soon as the task is accepted; plain mode prints the batch root id only, `--json` prints the accepted object (`root_id`, `state`, optional `replayed`).
 
 ### rush api batch
 
@@ -165,7 +165,7 @@ Batch commands.
 
 Read a batch spec (JSON, the external schema of `rush batch run`) from a file, or from standard input when the file is omitted or `-`, submit it through `POST /batches` and wait for it by default. Ctrl+C stops the remote batch and exits 130. Exit 1 when the root ends in a state other than completed (stderr lists the failed nodes); exit 6 when a node is held on a question.
 
-- `--no-wait`: print the batch root id and return.
+- `--no-wait`: return as soon as the batch is accepted; plain mode prints the batch root id only, `--json` prints the accepted object (`root_id`, `state`, optional `replayed`).
 
 ### rush api batch show
 
@@ -181,7 +181,7 @@ Ask the server to stop the whole batch, or one node of it. The stop is queued an
 
 ### rush api batch output
 
-Print the output of every task node of a batch, or of one node. Output is written byte-for-byte only for `output_status: available`. Expired, unavailable, not-started and running nodes are distinct stderr notices and do not fail the command; `--json` includes `output_status`.
+Print the output of every task node of a batch, or of one node. The wire response and `--json` carry the output text unchanged for `output_status: available` (as a JSON string, so trailing newlines survive; bytes that are not valid UTF-8 are replaced); the plain text form is not byte-for-byte: with several task nodes each output gets an `== node ==` header line, trailing newlines are trimmed and one newline is written (a known-empty available output prints nothing for a single node; with several nodes only its header line appears). Expired, unavailable, not-started and running nodes are distinct stderr notices and do not fail the command; `--json` includes `output_status`.
 
 ### rush api batch answer
 

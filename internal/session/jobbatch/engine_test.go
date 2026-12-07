@@ -769,3 +769,41 @@ func TestLegacyScheduleTraceNestedCapCountsActiveLeaves(t *testing.T) {
 		t.Fatal(tr)
 	}
 }
+
+// Sequential batches admit max_parallel 0 or 1 and reject anything above 1;
+// a negative max_parallel is invalid in every mode. on_fail supports stop
+// (the default) and continue.
+func TestCoreSequentialCapAndOnFailBounds(t *testing.T) {
+	for _, cap := range []int{0, 1} {
+		e := coreTestEngine(t, 4)
+		coreTestSubmit(t, e, "R", coreTestBatch(ModeSequential, cap, coreTestTask(""), coreTestTask("")))
+		if v, _ := e.View("R"); v.MaxParallel != cap {
+			t.Fatalf("sequential max_parallel %d not kept: %+v", cap, v)
+		}
+	}
+	e := coreTestEngine(t, 4)
+	coreTestReject(t, e, Event{Type: EventSubmit, Root: "R", Spec: coreTestBatch(ModeSequential, 2, coreTestTask(""))}, ErrInvalidSpec)
+	coreTestReject(t, e, Event{Type: EventSubmit, Root: "R", Spec: coreTestBatch(ModeParallel, -1, coreTestTask(""))}, ErrInvalidSpec)
+	coreTestReject(t, e, Event{Type: EventSubmit, Root: "R", Spec: coreTestBatch(ModeSequential, -1, coreTestTask(""))}, ErrInvalidSpec)
+
+	s := coreTestBatch(ModeSequential, 0, coreTestTask(""), coreTestTask(""))
+	s.Batch.OnFail = OnFailContinue
+	coreTestSubmit(t, e, "C", s)
+	if v, _ := e.View("C"); v.OnFail != OnFailContinue {
+		t.Fatalf("on_fail continue not kept: %+v", v)
+	}
+}
+
+// A selected notice carries separate Root and Node fields: the root id and the
+// node the notice reports.
+func TestCoreNoticeRootAndNodeFields(t *testing.T) {
+	e := coreTestEngine(t, 1)
+	coreTestSubmit(t, e, "E", coreTestBatch(ModeParallel, 0, coreTestBatch(ModeParallel, 0, coreTestTask(""), coreTestTask("")), coreTestTask("")))
+	tr := coreTestFinish(t, e, "E.1.1", StateCompleted)
+	if len(tr.Notices) != 1 {
+		t.Fatalf("notices %+v", tr.Notices)
+	}
+	if tr.Notices[0].Root != ID("E") || tr.Notices[0].Node != ID("E.1.1") {
+		t.Fatalf("notice %+v, want Root E and Node E.1.1", tr.Notices[0])
+	}
+}
