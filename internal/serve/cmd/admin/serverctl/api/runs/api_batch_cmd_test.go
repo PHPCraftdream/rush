@@ -259,7 +259,7 @@ func TestAPICLIBatchWaitInterruptLeavesTheBatchRunning(t *testing.T) {
 }
 
 func TestAPICLIBatchShowOutputStopAnswer(t *testing.T) {
-	done := batchJSON("completed", true, taskNodeJSON("r1.1", 1, "completed", `"output":"out one"`), taskNodeJSON("r1.2", 2, "completed", `"output_expired":true,"outcome_code":"ok","outcome_summary":"done"`))
+	done := batchJSON("completed", true, taskNodeJSON("r1.1", 1, "completed", `"output":"out one","output_status":"available"`), taskNodeJSON("r1.2", 2, "completed", `"output_status":"expired","output_expired":true,"outcome_code":"ok","outcome_summary":"done"`))
 	f := newFakeBatchServer(t, done)
 
 	code, stdout, stderr := runBatchInProcess(t, f, "batch", "show", "r1")
@@ -272,7 +272,7 @@ func TestAPICLIBatchShowOutputStopAnswer(t *testing.T) {
 	}
 
 	code, stdout, stderr = runBatchInProcess(t, f, "batch", "output", "r1")
-	if code != 0 || !strings.Contains(stdout, "== r1.1 ==\nout one\n") || !strings.Contains(stderr, "output of node r1.2 has expired") {
+	if code != 0 || !strings.Contains(stdout, "== r1.1 ==\nout one\n") || !strings.Contains(stderr, "output of node r1.2 is expired") {
 		t.Fatalf("output code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	code, stdout, _ = runBatchInProcess(t, f, "batch", "output", "r1", "r1.1")
@@ -315,5 +315,106 @@ func TestAPICLITaskRejectsANegativeTaskTimeout(t *testing.T) {
 	}
 	if len(f.seen(http.MethodPost, "/tasks")) != 0 {
 		t.Fatal("a refused task must not be submitted")
+	}
+}
+
+func TestAPICLIBatchOutputDistinguishesEveryStatus(t *testing.T) {
+	done := batchJSON("running", false,
+		taskNodeJSON("r1.1", 1, "completed", `"output":"line one\nline two","output_status":"available"`),
+		taskNodeJSON("r1.2", 2, "completed", `"output":"","output_status":"available"`),
+		taskNodeJSON("r1.3", 3, "completed", `"output_status":"expired","outcome_code":"ok","outcome_summary":"gone"`),
+		taskNodeJSON("r1.4", 4, "running", `"output_status":"running"`),
+		taskNodeJSON("r1.5", 5, "pending", `"output_status":"not_started"`),
+		taskNodeJSON("r1.6", 6, "completed", `"output_status":"unavailable"`),
+	)
+	f := newFakeBatchServer(t, done)
+
+	code, stdout, stderr := runBatchInProcess(t, f, "batch", "output", "r1")
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	// The known-empty available node r1.2 keeps its header and prints no bytes.
+	if stdout != "== r1.1 ==\nline one\nline two\n== r1.2 ==\n" {
+		t.Fatalf("available output keeps its legacy newline shape, got %q", stdout)
+	}
+	for _, want := range []string{
+		"output of node r1.3 is expired (outcome: ok gone)",
+		"output of node r1.4 is running",
+		"output of node r1.5 is not started",
+		"output of node r1.6 is unavailable",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr %q misses %q", stderr, want)
+		}
+	}
+	if strings.Contains(stderr, "has expired") || strings.Contains(stderr, "r1.6 is expired") {
+		t.Fatalf("unavailable must not be mislabeled expired: %q", stderr)
+	}
+
+	// An empty available output prints exactly nothing, not a newline.
+	code, stdout, stderr = runBatchInProcess(t, f, "batch", "output", "r1", "r1.2")
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Fatalf("empty available output code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// --json projects field presence faithfully: an available empty output
+	// carries the literal "output":"", an expired node has no output at all.
+	code, stdout, _ = runBatchInProcess(t, f, "batch", "output", "r1", "--json")
+	if code != 0 {
+		t.Fatalf("--json code=%d", code)
+	}
+	var nodes []apiclient.BatchNode
+	if err := json.Unmarshal([]byte(stdout), &nodes); err != nil {
+		t.Fatalf("--json output %q does not decode: %v", stdout, err)
+	}
+	if !strings.Contains(stdout, `"output":""`) {
+		t.Fatalf("--json must carry the literal empty output: %q", stdout)
+	}
+	for _, node := range nodes {
+		if node.ID == "r1.2" {
+			if node.Output == nil {
+				t.Fatalf("r1.2: an available empty output must stay explicitly present")
+			}
+			if *node.Output != "" {
+				t.Fatalf("r1.2 output %q, want empty", *node.Output)
+			}
+		}
+		if node.ID == "r1.3" {
+			if node.Output != nil {
+				t.Fatalf("r1.3: an expired node must have no output member, got %q", *node.Output)
+			}
+			if node.OutputStatus != "expired" {
+				t.Fatalf("r1.3 status %q, want expired", node.OutputStatus)
+			}
+		}
+	}
+	// The expired node's raw JSON object contains no output key at all.
+	var raws []json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &raws); err != nil {
+		t.Fatalf("--json output %q is not a JSON array: %v", stdout, err)
+	}
+	var obj map[string]json.RawMessage
+	for _, raw := range raws {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatalf("node object %q does not decode: %v", raw, err)
+		}
+		var id string
+		if err := json.Unmarshal(fields["id"], &id); err != nil {
+			t.Fatalf("node object %q has no usable id: %v", raw, err)
+		}
+		if id == "r1.3" {
+			obj = fields
+		}
+	}
+	if obj == nil {
+		t.Fatalf("--json output %q lacks the r1.3 object", stdout)
+	}
+	if _, ok := obj["output"]; ok {
+		t.Fatalf("expired node must omit output, got member %q", obj["output"])
+	}
+	code, stdout, _ = runBatchInProcess(t, f, "batch", "output", "r1", "r1.4")
+	if code != 0 || strings.Contains(stdout, "running") {
+		t.Fatalf("a running node prints no output: code=%d stdout=%q", code, stdout)
 	}
 }

@@ -22,19 +22,20 @@ const (
 
 // APIBatchNode is the explicit DTO of one batch node: never a raw row.
 type APIBatchNode struct {
-	ID             string `json:"id"`
-	ParentID       string `json:"parent_id,omitempty"`
-	Kind           string `json:"kind"`
-	Ordinal        int64  `json:"ordinal"`
-	State          string `json:"state"`
-	Cause          string `json:"cause,omitempty"`
-	Tool           string `json:"tool,omitempty"`
-	OutcomeState   string `json:"outcome_state,omitempty"`
-	OutcomeCode    string `json:"outcome_code,omitempty"`
-	OutcomeSummary string `json:"outcome_summary,omitempty"`
-	ChildSessionID string `json:"child_session_id,omitempty"`
-	Output         string `json:"output,omitempty"`
-	OutputExpired  bool   `json:"output_expired,omitempty"`
+	ID             string  `json:"id"`
+	ParentID       string  `json:"parent_id,omitempty"`
+	Kind           string  `json:"kind"`
+	Ordinal        int64   `json:"ordinal"`
+	State          string  `json:"state"`
+	Cause          string  `json:"cause,omitempty"`
+	Tool           string  `json:"tool,omitempty"`
+	OutcomeState   string  `json:"outcome_state,omitempty"`
+	OutcomeCode    string  `json:"outcome_code,omitempty"`
+	OutcomeSummary string  `json:"outcome_summary,omitempty"`
+	ChildSessionID string  `json:"child_session_id,omitempty"`
+	Output         *string `json:"output,omitempty"`
+	OutputStatus   string  `json:"output_status,omitempty"`
+	OutputExpired  bool    `json:"output_expired,omitempty"`
 	// AwaitingAnswer is set while the node's child holds an unanswered question.
 	AwaitingAnswer bool   `json:"awaiting_answer,omitempty"`
 	Question       string `json:"question,omitempty"`
@@ -106,11 +107,25 @@ func apiBatchNodeDTO(node db.BatchNode, view apiBatchView) APIBatchNode {
 			dto.Tool = batchToolName(node.TaskPayload.String)
 		}
 		if output, ok := view.Outputs[node.NodeID]; ok {
-			dto.Output = output
-		} else if batchStateDone(node.State) {
-			// Output is live-process, best effort: say so instead of omitting silently.
-			dto.OutputExpired = true
+			dto.OutputStatus = output.Status
+			if output.Status == "available" {
+				dto.Output = &output.Text
+			}
+		} else if !view.Live {
+			// An unwatched root is never observed: absent means the output
+			// cannot be served, not that the task is running.
+			dto.OutputStatus = "unavailable"
+		} else if node.State == "pending" {
+			// A pending leaf has not started, so it cannot have output.
+			dto.OutputStatus = "not_started"
+		} else if !batchStateDone(node.State) {
+			// A watched, nonterminal leaf is genuinely running.
+			dto.OutputStatus = "running"
+		} else {
+			// Terminal but unexpectedly absent from the live read.
+			dto.OutputStatus = "unavailable"
 		}
+		dto.OutputExpired = dto.OutputStatus == "expired"
 	}
 	return dto
 }

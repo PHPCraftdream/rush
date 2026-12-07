@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
@@ -102,7 +107,7 @@ func TestAppBatchResultFailureAndSkippedLeaf(t *testing.T) {
 	require.NoError(t, err)
 	_, err = a.BatchWait(ctx, sess.ID, root)
 	require.NoError(t, err)
-	nodes, outputs, err := a.BatchResult(ctx, sess.ID, root)
+	nodes, outputs, statuses, err := a.BatchResult(ctx, sess.ID, root)
 	require.NoError(t, err)
 	leaves := make(map[string]db.BatchNode, 2)
 	for _, node := range nodes {
@@ -114,7 +119,11 @@ func TestAppBatchResultFailureAndSkippedLeaf(t *testing.T) {
 	first, secondNode := leaves[root+".1"], leaves[root+".2"]
 	require.Equal(t, string(jobbatch.StateFailed), first.State)
 	require.Equal(t, string(jobbatch.StateSkipped), secondNode.State)
-	require.NotContains(t, outputs, secondNode.NodeID)
+	require.Equal(t, appbatch.BatchOutputAvailable, statuses[first.NodeID], "a failed leaf that ran still reports its output as available")
+	require.Equal(t, appbatch.BatchOutputNotStarted, statuses[secondNode.NodeID], "a sequential stop skip is not_started, not available or expired")
+	_, hasSkippedOutput := outputs[secondNode.NodeID]
+	require.False(t, hasSkippedOutput, "a not_started leaf has no output-map entry")
+	require.Len(t, statuses, len(leaves), "every task node has exactly one status entry")
 	require.NoError(t, a.BatchRelease(ctx, sess.ID, root))
 }
 
@@ -154,7 +163,7 @@ func TestAppBatchSubmitRunCommandParallelAndSequential(t *testing.T) {
 			snapshot, err := a.BatchWait(ctx, sess.ID, root)
 			require.NoError(t, err)
 			require.Equal(t, string(jobbatch.StateCompleted), snapshot.State)
-			nodes, outputs, err := a.BatchResult(ctx, sess.ID, root)
+			nodes, outputs, statuses, err := a.BatchResult(ctx, sess.ID, root)
 			require.NoError(t, err)
 			outcomes := batchCLINodeOutcomes(t, a, root)
 			require.Len(t, outcomes, 3)
@@ -173,33 +182,33 @@ func TestAppBatchSubmitRunCommandParallelAndSequential(t *testing.T) {
 			require.Equal(t, string(jobbatch.StateCompleted), leaves[outcomes[2].id].State)
 			require.Contains(t, outputs[outcomes[1].id], expectedFirst)
 			require.Contains(t, outputs[outcomes[2].id], expectedSecond)
+			require.Len(t, statuses, len(leaves), "every task node has exactly one status entry before release")
+			for id := range statuses {
+				require.Equal(t, appbatch.BatchOutputAvailable, statuses[id], "node %s: a completed leaf's read is available while cached", id)
+			}
 			require.NoError(t, a.BatchRelease(ctx, sess.ID, root))
-			// After release the outcomes still report; output comes from the
-			// cache while it lasts and is omitted once evicted.
-			released, releasedOutputs, err := a.BatchResult(ctx, sess.ID, root)
+			// After release the outcomes still report; the Runner is gone but the
+			// App cache deliberately keeps the bytes, so an ordinary release keeps
+			// every completed leaf's status available with unchanged output. Only
+			// an absent/evicted cache entry reports expired (see the retained-
+			// sink test below).
+			released, releasedOutputs, releasedStatuses, err := a.BatchResult(ctx, sess.ID, root)
 			require.NoError(t, err)
 			require.Len(t, released, len(nodes))
-			for id, out := range releasedOutputs {
-				require.Equal(t, outputs[id], out)
+			require.Len(t, releasedStatuses, len(leaves), "every task node still has exactly one status entry after release")
+			for id := range releasedStatuses {
+				require.Equal(t, appbatch.BatchOutputAvailable, releasedStatuses[id], "node %s: ordinary release keeps a completed leaf's status available via the App cache", id)
+				require.Equal(t, outputs[id], releasedOutputs[id], "node %s: released output bytes are unchanged", id)
 			}
 		})
 	}
 }
 
-// TestAppBatchAddNestedParentIsRefused characterizes the G4/#273 F1 known-bad
-// CLI contract: the queuecmd add command passes its single <root-or-parent>
-// argument to App.Batch as BOTH positions (`owner.BatchAdd(ctx, args[0],
-// args[0], ...)` in queuecmd batch_cli.go). This test reproduces exactly that
-// same-argument call shape with a nested parent id; the refusal fired here is
-// the very first check in appbatch.BatchAdd — the first argument must resolve
-// to the exact root — so the observed failure is caused by the root-vs-node
-// argument mismatch, not by any terminal-parent condition, and it does not
-// depend on whether the parent is still live: the guard runs before any
-// liveness or terminality check. This is a direct App.BatchAdd call, not the
-// actual CLI command, and the test makes no claim about the engine's async
-// command timing. Nested insertion by parent id, which the command's help
-// text advertises, is unreachable through the CLI today.
-func TestAppBatchAddNestedParentIsRefused(t *testing.T) {
+// TestAppBatchAddNestedParentAcceptsDistinctRootAndNode characterizes the
+// two-ID App.BatchAdd contract: the root ID and append-node ID are distinct
+// inputs. The queue command resolves its single target locally before calling
+// this API.
+func TestAppBatchAddNestedParentAcceptsDistinctRootAndNode(t *testing.T) {
 	a := newFullNewApp(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -216,27 +225,67 @@ func TestAppBatchAddNestedParentIsRefused(t *testing.T) {
 			"tool": "run_command", "input": map[string]any{"program": program, "args": command},
 		})}}
 	}
-	nested := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("seed")}}}
+	// The seed leaf is held open by a sentinel so the nested parent is live
+	// when the add arrives; a leaf that finishes at once leaves the parent
+	// terminal and the add is refused with "node is terminal". Windows cannot
+	// run a FOR loop (the command policy refuses '%'), so one bounded ping
+	// holds the leaf there.
+	release := filepath.ToSlash(filepath.Join(t.TempDir(), "nested-add-release"))
+	gateProgram, gateArgs := "sh", []string{"-c", `while [ ! -f "` + release + `" ]; do sleep 0.1; done`}
+	if runtime.GOOS == "windows" {
+		gateProgram, gateArgs = "cmd", []string{"/c", "ping -n 25 127.0.0.1 >nul"}
+	}
+	gate := jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+		"tool": "run_command", "input": map[string]any{"program": gateProgram, "args": gateArgs},
+	})}}
+	nested := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{gate}}}
 	root, err := a.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{nested}}})
 	require.NoError(t, err)
-	// Deliberately no BatchWait, and BatchRelease is deferred until after the
-	// add attempt: the exact-root guard fires regardless of parent liveness,
-	// so this test does not rely on (or characterize) the engine's async
-	// command timing.
+	var releaseOnce sync.Once
+	releaseGate := func() {
+		releaseOnce.Do(func() {
+			if writeErr := os.WriteFile(release, nil, 0o644); writeErr != nil {
+				t.Logf("release sentinel write failed: %v", writeErr)
+			}
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer waitCancel()
+			if _, waitErr := a.BatchWait(waitCtx, sess.ID, root); waitErr != nil {
+				t.Logf("root %s did not settle after the gate release: %v", root, waitErr)
+			}
+		})
+	}
+	t.Cleanup(releaseGate)
+	// Pass the root and nested batch parent separately, as the CLI resolver does.
 	items := []jobbatch.Spec{{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("added")}}}}
-	err = a.BatchAdd(ctx, root+".1", root+".1", items)
-	require.EqualError(t, err, "first add argument must identify exact root",
-		"KNOWN-BAD today: the CLI passes the parent id to both positions, and BatchAdd refuses any first argument that is not the exact root")
+	err = a.BatchAdd(ctx, root, root+".1", items)
+	require.NoError(t, err)
+	// BatchResult waits for every running leaf's output, so the gate is
+	// released and the root settled before the tree is read.
+	releaseGate()
+	nodes, _, _, err := a.BatchResult(ctx, sess.ID, root)
+	require.NoError(t, err)
+	found := 0
+	for _, node := range nodes {
+		if node.NodeID == root+".1.2" {
+			found++
+			require.True(t, node.ParentID.Valid)
+			require.Equal(t, root+".1", node.ParentID.String)
+			require.Equal(t, "batch", node.Kind)
+		}
+	}
+	require.Equal(t, 1, found, "exactly one appended child under the nested parent")
 	_ = a.BatchRelease(ctx, sess.ID, root)
 }
 
-// TestAppBatchResultOmitsEmptyProcessOutput characterizes the G4/#273 F2
-// CLI output contract. The successful shell command produces no captured
-// process output, so BatchResult omits its output-map entry. This is distinct
-// from run_command's tool response, which normalizes empty output to
-// BashNoOutput ("no output"). Leaf identity is deterministic: sequential mode
-// fixes the silent leaf as root+.1 and the loud leaf as root+.2.
-func TestAppBatchResultOmitsEmptyProcessOutput(t *testing.T) {
+// TestAppBatchResultStatusesDistinguishEmptyFromMissing characterizes the
+// G4/#277 F2 CLI output contract: every task node gets exactly one status.
+// A successful zero-byte process read reports available with an output-map
+// entry present but empty — distinct from not_started/expired, which have
+// no entry. This is distinct from run_command's tool response, which
+// normalizes empty output to BashNoOutput ("no output"). Leaf identity is
+// deterministic: sequential mode fixes the silent leaf as root+.1 and the
+// loud leaf as root+.2.
+func TestAppBatchResultStatusesDistinguishEmptyFromMissing(t *testing.T) {
 	a := newFullNewApp(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -259,7 +308,7 @@ func TestAppBatchResultOmitsEmptyProcessOutput(t *testing.T) {
 	require.NoError(t, err)
 	_, err = a.BatchWait(ctx, sess.ID, root)
 	require.NoError(t, err)
-	nodes, outputs, err := a.BatchResult(ctx, sess.ID, root)
+	nodes, outputs, statuses, err := a.BatchResult(ctx, sess.ID, root)
 	require.NoError(t, err)
 	states := map[string]string{}
 	for _, node := range nodes {
@@ -277,10 +326,60 @@ func TestAppBatchResultOmitsEmptyProcessOutput(t *testing.T) {
 		expectedLoud = "loud\r\n"
 	}
 	require.Equal(t, expectedLoud, outputs[root+".2"], "the loud leaf's output is retrieved with its exact line ending")
-	_, silentOutputPresent := outputs[root+".1"]
-	require.False(t, silentOutputPresent, "a successful empty process output is absent from the output map, not present with an empty value")
-	require.Contains(t, outputs, root+".2", "non-empty process output has an output-map entry")
+	require.Equal(t, appbatch.BatchOutputAvailable, statuses[root+".2"])
+	require.Contains(t, outputs, root+".1", "a successful zero-byte output is present with an empty value, not absent")
+	require.Empty(t, outputs[root+".1"])
+	require.Equal(t, appbatch.BatchOutputAvailable, statuses[root+".1"], "a successful empty read is available, not not_started or expired")
+	require.Len(t, statuses, 2, "every task node has exactly one status entry")
 	require.NoError(t, a.BatchRelease(ctx, sess.ID, root))
+}
+
+// TestAppBatchResultExpiredWhenCacheEntryAbsent drives the expired status
+// through an existing seam: replacing the install's output-cache sink with a
+// no-op Retain before submission simulates an absent/evicted cache entry
+// without a production hook. After BatchRelease the Runner is released, so
+// CLIOutput falls through ErrReleased to a cache miss and BatchResult
+// observes ErrBatchCLIOutputExpired, reporting expired with no cached entry.
+func TestAppBatchResultExpiredWhenCacheEntryAbsent(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	require.NotNil(t, a.batchInstall, "a full App installs the batch runtime")
+	require.NotNil(t, a.batchInstall.OutputCache)
+	a.batchInstall.OutputCache.Retain = func(id, root jobbatch.ID, chunk jobbatch.OutputChunk, contract batchmeta.OutputCursorContract) {}
+	defer func() { a.batchInstall.OutputCache.Retain = nil }()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	program, args := "sh", []string{"-c", "echo gone-soon"}
+	if runtime.GOOS == "windows" {
+		program, args = "cmd", []string{"/c", "echo", "gone-soon"}
+	}
+	root, err := a.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+		"tool": "run_command", "input": map[string]any{"program": program, "args": args},
+	})}}}}})
+	require.NoError(t, err)
+	_, err = a.BatchWait(ctx, sess.ID, root)
+	require.NoError(t, err)
+	nodes, outputs, statuses, err := a.BatchResult(ctx, sess.ID, root)
+	require.NoError(t, err)
+	require.Len(t, nodes, 2)
+	// The sink discarded the bytes, but the Runner is still alive, so the
+	// live read returns the command's actual output, not expired.
+	for _, node := range nodes {
+		if node.Kind != "task" {
+			continue
+		}
+		require.Equal(t, appbatch.BatchOutputAvailable, statuses[node.NodeID], "node %s: a live read without cached bytes is available, not expired", node.NodeID)
+		require.Contains(t, outputs[node.NodeID], "gone-soon", "node %s: a live read without cached bytes still reports the Runner's own output", node.NodeID)
+	}
+	require.NoError(t, a.BatchRelease(ctx, sess.ID, root))
+	_, _, expiredStatuses, err := a.BatchResult(ctx, sess.ID, root)
+	require.NoError(t, err)
+	require.Len(t, expiredStatuses, 1, "the single task leaf still has exactly one status entry")
+	for id, status := range expiredStatuses {
+		require.Equal(t, appbatch.BatchOutputExpired, status, "leaf %s: released with no cache entry reports expired", id)
+	}
 }
 
 type batchCLIOutcome struct {
