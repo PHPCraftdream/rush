@@ -1,5 +1,11 @@
 # Remote API CLI
 
+## Local verification
+
+`rush verify guards [path] [--json]` runs the existing seven repository guards. `rush verify tree <directory> [--json]` reports directory capacity without running that suite.
+
+Tree inventory uses only `git ls-files` index membership; counts are based on those tracked paths, while line counts read current working-tree bytes. Untracked files are excluded and require headroom if later tracked. The tree command reports direct non-generated source/file counts, child code directories, both directory ratchets (held debt, growth or cleanup), remaining slots, and per-file line counts with an 880-line planning margin. Directory exclusions (`testdata`, `node_modules`, `dist`) apply to capacity metrics, not file line counts. Missing targets, tracked files or malformed allowance inputs are errors; it does not walk directories, stage files or edit ratchets.
+
 `rush api` talks to a Rush server started with `rush serve`. It never opens the local database, never creates `.rush/` and has no `--token` flag: credentials come from a profile (`--token-env`, `--token-file`, `--token-stdin`). Any argument or flag value that looks like a token is refused with exit 2 and the advice to rotate it; the value is never echoed.
 
 Quick start:
