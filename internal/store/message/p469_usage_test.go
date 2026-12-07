@@ -211,7 +211,7 @@ func TestSetUsage_RoundTripsThroughDBAndAggregates(t *testing.T) {
 	codex := byModel["cli-codex-sol"]
 	require.Equal(t, int64(1), codex.Messages)
 	require.Equal(t, int64(1), codex.AmbiguousZeroReadRows)
-	ratio, ok = codex.Usage.CacheHitRatio()
+	_, ok = codex.Usage.CacheHitRatio()
 	require.False(t, ok, "one ambiguous native zero suppresses the aggregate ratio")
 	require.Equal(t, int64(1000), codex.Usage.InputTokens)
 	require.Equal(t, int64(0), codex.Usage.CacheReadTokens)
