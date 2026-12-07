@@ -244,6 +244,9 @@ func TestAppBatchAddNestedParentAcceptsDistinctRootAndNode(t *testing.T) {
 	items := []jobbatch.Spec{{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("added")}}}}
 	err = a.BatchAdd(ctx, root, root+".1", items)
 	require.NoError(t, err)
+	// BatchResult waits for every running leaf's output, so the gate is
+	// released and the root settled before the tree is read.
+	releaseGate()
 	nodes, _, err := a.BatchResult(ctx, sess.ID, root)
 	require.NoError(t, err)
 	found := 0
@@ -256,7 +259,6 @@ func TestAppBatchAddNestedParentAcceptsDistinctRootAndNode(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, found, "exactly one appended child under the nested parent")
-	releaseGate()
 	_ = a.BatchRelease(ctx, sess.ID, root)
 }
 
