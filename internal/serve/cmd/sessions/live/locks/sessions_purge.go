@@ -136,7 +136,12 @@ const (
 func NewSessionsExpireCmd() *cobra.Command { return newExpireSessionsCmd() }
 
 func newExpireSessionsCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "expire", Short: "Delete old inactive session trees", Args: cobra.NoArgs}
+	cmd := &cobra.Command{
+		Use: "expire", Short: "Delete old inactive session trees", Args: cobra.NoArgs,
+		Long: `Delete finished session trees whose newest activity is older than --age
+(minimum 1d; defaults to the configured auto_purge_max_age). Refuses to
+delete without --yes; --dry-run shows the eligible trees without deleting.`,
+	}
 	cmd.Flags().Bool("dry-run", false, "Show eligible trees without deleting")
 	cmd.Flags().String("age", "", "Minimum inactive age (at least 1d; defaults to configured auto_purge_max_age)")
 	cmd.Flags().Bool("yes", false, "Confirm deletion")

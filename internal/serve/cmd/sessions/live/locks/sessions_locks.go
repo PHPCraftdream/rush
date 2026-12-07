@@ -102,7 +102,7 @@ var sessionsLocksFlagsOnce sync.Once
 func NewSessionsLocksCmd(setup func(*cobra.Command) (*app.App, error)) *cobra.Command {
 	sessionsLocksFlagsOnce.Do(func() {
 		sessionsLocksCmd.Flags().Bool("json", false, "Emit NDJSON (one JSON object per line)")
-		sessionsLocksCmd.Flags().Bool("stale-only", false, "Filter to locks older than 10 minutes or for dead processes")
+		sessionsLocksCmd.Flags().Bool("stale-only", false, "Filter to entries that remain offline after the available live-activity checks (not a plain age or PID test)")
 		sessionsLocksCmd.Flags().Bool("prune", false, "Remove lock files proven (via a real OS-level lock probe) to have no live holder. Off by default: `sessions locks` is read-only unless this is set.")
 		sessionsLocksCmd.Flags().Bool("all", false, "Include idle lock files (no holder PID recorded, offline pulse, no live-driver evidence) that the default view collapses into a one-line summary")
 	})

@@ -14,6 +14,10 @@ var logsPathCmd = &cobra.Command{
 	Use:   "path",
 	Args:  cobra.NoArgs,
 	Short: "Print the path to the rush log file",
+	Long: `Print the full path to the rush log file (<data-dir>/logs/rush.log)
+and its size in bytes, or "(does not exist)" when the file is absent.
+This prints the resolved path and size only; it does not write to the
+log file or the session store.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cwd, _ := cmd.Flags().GetString("cwd")
 		dataDir, _ := cmd.Flags().GetString("data-dir")

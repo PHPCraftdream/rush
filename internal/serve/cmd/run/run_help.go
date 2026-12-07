@@ -22,7 +22,9 @@ Flags: --role, --model, --fast-model, --effort
 
 --role is REQUIRED: every invocation must declare which model slot it
 wants. This avoids silently burning premium tokens on a one-liner.
-Four roles exist:
+Four built-in roles exist. Custom roles created with "rush roles set"
+are also accepted by --role — pass the role's exact name exactly as
+configured (--role <exact name>):
   smart              the strong default slot (top-level agent runs here)
   fast               the cheap slot, for trivial work
   worker             optional, no alias; cheap slot for delegated
@@ -42,8 +44,11 @@ Four roles exist:
                       "Orchestrator mode" rule to delegate in
                       context-sized chunks.
   reviewer           optional, no alias; the strongest slot, for explicit
-                      review invocations. Never auto-selected anywhere —
-                      reachable only via --role reviewer.
+                      review invocations. Never auto-selected as a run's
+                      top-level role — reachable only via --role reviewer.
+                      (The automatic review pass described below is a
+                      different mechanism: it runs on the Reviewer model
+                      after a smart run without changing that run's role.)
                       Reviewer auto-pass: with a Reviewer model configured,
                       a successful --role smart run is automatically
                       continued with one more turn on the Reviewer model
@@ -56,9 +61,12 @@ Four roles exist:
                       first line: pass, pass_with_notes, fail, unverified
                       (the reviewer passed the run without a single
                       read-tool call of its own), unparsed (no verdict
-                      line) or error (the review turn failed). The verdict
-                      is an opinion of a second model and the exit code is
-                      not changed by it. The reviewer turn's toolset is
+                      line) or error (the review turn failed). By default,
+                      the verdict is an opinion of a second model and
+                      does not change the exit code. With --fail-on-review a "fail"
+                      verdict maps the run's exit to code 3 (pass,
+                      pass_with_notes, no reviewer pass, and a run that
+                      itself failed keep their own exit codes). The reviewer turn's toolset is
                       read-only (view/grep/glob/ls/git_read/
                       read_delegation_transcript and the fs_* read tools; no
                       write, no shell, no sub-agents, no network, no
@@ -173,7 +181,8 @@ Output modes (mutually exclusive --stream / --json):
                      "review_verdict" its parsed first line —
                      pass/pass_with_notes/fail/unverified/unparsed/error;
                      final_text stays the executor's answer and the exit
-                     code stays the executor's. Tool-call
+                     code stays the executor's unless --fail-on-review maps
+                     a "fail" verdict to code 3. Tool-call
                      heartbeat still goes to stderr so wrappers can show
                      progress.
 

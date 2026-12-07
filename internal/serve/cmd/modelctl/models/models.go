@@ -21,7 +21,7 @@ import (
 
 var modelsCmd = &cobra.Command{
 	Use:   "models",
-	Short: "List all available models from known providers",
+	Short: "List models, and select or inspect the smart/fast/worker/reviewer slots",
 	Long: `List all available models from known providers. Shows provider name and model IDs. Unconfigured providers are marked with (not configured).
 
 Rush resolves models through four named slots (` + "`config.SelectedModelType`" + `):

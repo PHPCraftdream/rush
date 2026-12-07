@@ -140,3 +140,30 @@ func TestSessionsCancelHelp_DescribesOneShotFlagAndAllScope(t *testing.T) {
 	require.Contains(t, long, "With --all only sessions that have live work are flagged")
 	require.Contains(t, oneLine(sessionsCancelCmd.Flags().Lookup("all").Usage), "live work")
 }
+
+// Task #267 (lane helps): the --stale-only FLAG usage must agree with the
+// command's own Long ("--stale-only filters entries that remain offline
+// after available live-activity checks; it is not simply an age or PID
+// test", sessions_locks.go) and with the 20s stale threshold of the pulse
+// classifier. The old "older than 10 minutes or for dead processes" usage
+// contradicted both. Revert-check: restoring the old text turns both
+// assertions red.
+func TestSessionsLocksStaleOnlyFlagUsage_AgreesWithLong(t *testing.T) {
+	_ = NewSessionsCmd()
+	flag := sessionsLocksCmd.Flags().Lookup("stale-only")
+	require.NotNil(t, flag)
+	usage := oneLine(flag.Usage)
+	require.NotContains(t, usage, "10 minutes")
+	require.Contains(t, usage, "live-activity checks")
+}
+
+// Task #267 (lane helps, REV 4): --role accepts configured custom roles
+// by their EXACT configured name. The roles help says "exact name"; the
+// run Long must agree. Revert-check: restoring the earlier wording that
+// only said "also accepted by --role" (without the exact-name clause)
+// turns the assertion red.
+func TestRunHelp_RolesParagraphNamesCustomRoles(t *testing.T) {
+	long := oneLine(run.NewRunCmd().Long)
+	require.Contains(t, long, `Custom roles created with "rush roles set" are also accepted by --role`)
+	require.Contains(t, long, `--role <exact name>`)
+}

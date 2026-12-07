@@ -20,9 +20,19 @@ import (
 )
 
 var (
-	batchCmd    = &cobra.Command{Use: "batch", Short: "Run and inspect durable job batches"}
+	batchCmd = &cobra.Command{
+		Use:   "batch",
+		Short: "Run and inspect durable job batches",
+		Long: `Run a durable job batch from a spec and inspect or stop it by root id.
+
+Commands: run (execute a spec file or stdin and wait), show (node tree for
+a batch root), add (owner-process-only item addition), stop (queue a stop
+request). Served, answerable batches go through "rush api batch run".`,
+		Example: `rush batch run < spec.json
+rush batch show <root-id>`,
+	}
 	batchRunCmd = &cobra.Command{
-		Use: "run", Args: cobra.NoArgs, RunE: batchRun, Long: `Run a batch spec (JSON or Ktav, from a file or standard input) in this
+		Use: "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: `Run a batch spec (JSON or Ktav, from a file or standard input) in this
 process. A .ktav file is parsed as Ktav; standard input is parsed as JSON
 when it is a JSON document, otherwise as Ktav.
 
@@ -36,13 +46,13 @@ answerable question route, use the served intake (rush api batch run / POST
 This command waits for the batch. There is no detached execution; --detach
 is unsupported.`,
 	}
-	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
+	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a
 partial tree. Use --json for structured output.`}
-	batchAddCmd = &cobra.Command{Use: "add <root-or-parent>", Args: cobra.ExactArgs(1), RunE: batchAdd, Long: `Add direct items to a batch from inside its owner process. This is
+	batchAddCmd = &cobra.Command{Use: "add <root-or-parent>", Short: "Add items to a batch from inside its owner process", Args: cobra.ExactArgs(1), RunE: batchAdd, Long: `Add direct items to a batch from inside its owner process. This is
 owner-process-only: a separate rush CLI process cannot access the owner's
 runtime and cannot add items. The spec must contain batch items.`}
-	batchStopCmd = &cobra.Command{Use: "stop <root-id|node-id>", Args: cobra.ExactArgs(1), RunE: batchStop, Long: `Queue a request to stop a batch root or node. By default the result is
+	batchStopCmd = &cobra.Command{Use: "stop <root-id|node-id>", Short: "Queue a stop request for a batch root or node", Args: cobra.ExactArgs(1), RunE: batchStop, Long: `Queue a request to stop a batch root or node. By default the result is
 queued; --wait (up to 30s) waits for the owner acknowledgement. An
 applied/accepted acknowledgement confirms the request was accepted, not
 that the node or process has terminated. Inspect the batch with

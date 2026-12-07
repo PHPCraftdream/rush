@@ -35,7 +35,8 @@ var loginCmd = &cobra.Command{
 	Short:   "Login Rush to a platform",
 	Long: `Login Rush to a specified platform.
 The platform should be provided as an argument.
-Available platforms are: hyper, copilot, openai-codex. OpenAI Codex uses ChatGPT OAuth; use --device for device-code login.`,
+Available platforms are: hyper, copilot, openai-codex (copilot also accepts the
+aliases github and github-copilot). OpenAI Codex uses ChatGPT OAuth; use --device for device-code login.`,
 	Example: `
 # Authenticate with Charm Hyper
 rush login
