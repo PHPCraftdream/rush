@@ -73,3 +73,83 @@ func TestRootCommandTreeGolden(t *testing.T) {
 		t.Errorf("runnable leaf commands without Args: %s", strings.Join(missingArgs, ", "))
 	}
 }
+
+// Revert-check rationale: the former bug registered the settings lock command
+// twice on the root, once augmented with the machine-lock `run`/`list`
+// subcommands and once bare. Cobra routes by the first name match in the child
+// slice, which Commands() re-sorts in place (unstable for equal names), so
+// routing depended on that order and "lock" was duplicated in help output and
+// the golden tree. Re-adding a second settingsctl.NewLockCmd() to
+// root.AddCommand fails TestLockRouting_SingleRegistration on the count check
+// and TestRootCommandTreeGolden on the duplicated lock rows.
+func TestLockRouting_SingleRegistration(t *testing.T) {
+	root := NewRootCmd()
+	var locks []*cobra.Command
+	for _, child := range root.Commands() {
+		if child.Name() == "lock" {
+			locks = append(locks, child)
+		}
+	}
+	if len(locks) != 1 {
+		t.Fatalf("root must register exactly one `lock` command, got %d", len(locks))
+	}
+	if got := len(locks[0].Commands()); got != 2 {
+		t.Fatalf("root `lock` must have exactly 2 subcommands (run, list), got %d", got)
+	}
+
+	lockCmd := locks[0]
+	var runCmd, listCmd *cobra.Command
+	for _, child := range lockCmd.Commands() {
+		switch child.Name() {
+		case "run":
+			runCmd = child
+		case "list":
+			listCmd = child
+		}
+	}
+	if runCmd == nil || listCmd == nil {
+		t.Fatalf("root `lock` must expose run and list subcommands, got %v", lockCmd.Commands())
+	}
+	var unlockCmd *cobra.Command
+	for _, child := range root.Commands() {
+		if child.Name() == "unlock" {
+			unlockCmd = child
+			break
+		}
+	}
+	if unlockCmd == nil {
+		t.Fatal("root must register an `unlock` command")
+	}
+
+	cases := []struct {
+		args       []string
+		commandDir string
+		want       *cobra.Command
+	}{
+		{[]string{"lock", "run", "build", "--", "go", "build", "./..."}, "lock run", runCmd},
+		{[]string{"lock", "list"}, "lock list", listCmd},
+		{[]string{"lock", "s3cr3t"}, "lock", lockCmd},
+		{[]string{"unlock", "s3cr3t"}, "unlock", unlockCmd},
+	}
+	for _, tc := range cases {
+		cmd, _, err := root.Find(tc.args)
+		if err != nil {
+			t.Fatalf("Find(%v): unexpected error: %v", tc.args, err)
+		}
+		if cmd != tc.want {
+			t.Errorf("Find(%v) routed to %q, want %q", tc.args, cmd.CommandPath(), tc.commandDir)
+		}
+	}
+
+	// Traverse (used when root.TraverseChildren is enabled) must agree with
+	// Find for every case, routed to the same command nodes.
+	for _, tc := range cases {
+		cmd, _, err := root.Traverse(tc.args)
+		if err != nil {
+			t.Fatalf("Traverse(%v): unexpected error: %v", tc.args, err)
+		}
+		if cmd != tc.want {
+			t.Errorf("Traverse(%v) routed to %q, want %q", tc.args, cmd.CommandPath(), tc.commandDir)
+		}
+	}
+}
