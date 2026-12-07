@@ -61,6 +61,19 @@ class ExplicitFullTriggerTests(unittest.TestCase):
         out2=gate.promote_plan(plan2,graphs,policy,False)
         self.assertEqual(out2["mode"],"tier1")
 
+    # Revert-check (exact-full contract): ci.yml's `choose validation lane`
+    # step (id: lane) — the workflow_dispatch arm of the force_full
+    # condition. Removing the `{ [ "$EVENT" = workflow_dispatch ] &&
+    # [ "$DISPATCH_FULL" = true ]; }` arm (or the DISPATCH_FULL: inputs.full
+    # env wiring that feeds it) fails here; force_full would then never be
+    # true on a manual run with full=true, so promote_plan(force_full=True)
+    # becomes unreachable from the workflow.
+    def test_workflow_dispatch_full_true_sets_force_full_in_lane_step(self):
+        ci=(pathlib.Path(__file__).resolve().parents[1]/"workflows"/"ci.yml").read_text(encoding="utf-8")
+        self.assertIn("- name: choose validation lane",ci)
+        self.assertIn("DISPATCH_FULL: ${{ inputs.full }}",ci)
+        self.assertIn('{ [ "$EVENT" = workflow_dispatch ] && [ "$DISPATCH_FULL" = true ]; }',ci)
+
     # Revert-check (exact-full contract): ci_gate_decide.py decide() retains
     # the PR full-ci label rule (`main_pr and FULL_LABEL in labels and mode
     # != "full"` -> NO_FULL). A main PR claiming full without the label
@@ -157,7 +170,13 @@ class JobPlanTests(unittest.TestCase):
         plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":False},"head":SHA,"base":SHA}
         with tempfile.TemporaryDirectory() as td:
             pp=pathlib.Path(td)/"p.json"; out=pathlib.Path(td)/"out.json"; pp.write_text(json.dumps(plan)); args=type("A",(),{"plan":str(pp),"graph_dir":td,"force_full":False,"policy":str(pathlib.Path(td)/"policy"),"base":"basesha","head":"headsha","output":str(out)})()
-            with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":"web/src/café.ts\0other.txt".encode("utf-8")})()),patch.dict("os.environ",{},clear=True): gate.prepare_cli(args)
+            with patch.object(gate.subprocess,"run",return_value=type("R",(),{"stdout":"other.txt\0web/src/café.ts".encode("utf-8")})()) as run,patch.dict("os.environ",{},clear=True): gate.prepare_cli(args)
+            # The mocked stdout only parses correctly because prepare_cli asks
+            # git for NUL-separated names: assert the exact "-z" flag is in
+            # the diff argv, not just that the bytes decode (removing "-z"
+            # from ci_gate_decide.py's prepare_cli git invocation fails here).
+            self.assertIn("-z",run.call_args.args[0])
+            self.assertEqual(run.call_args.args[0][:3],["git","diff","--name-only"])
             result=json.loads(out.read_text())
             self.assertTrue(result["expected_outputs"]["web_changed"])
 

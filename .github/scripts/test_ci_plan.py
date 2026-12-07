@@ -1079,6 +1079,15 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(p.mode, "tier1")
         self.assertEqual(p.fallbacks, [])
         self.assertEqual(p.selected["linux"], [])
+        # The tier1 checks job in ci.yml must actually execute the guard this
+        # change relies on: removing the `run: bash .githooks/check_file_size.sh`
+        # step from the checks job fails this static source assertion.
+        ci=(pathlib.Path(__file__).resolve().parents[1]/"workflows"/"ci.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "      - name: no hand-written source file over 1000 lines (ratchet allowlist)\n"
+            "        if: runner.os == 'Linux'\n"
+            "        run: bash .githooks/check_file_size.sh\n",
+            ci)
 
     # Revert-check (exact-full contract): the exact ".githooks/pre-push"
     # path is NOT an always_run entry anymore. policy.py hit_pattern still
