@@ -62,7 +62,9 @@ func TestAPIClientTaskLifecycleAgainstTheProductionListener(t *testing.T) {
 	require.Equal(t, 1, tasks)
 	require.Equal(t, "agent", leaf.Tool)
 	require.NotEmpty(t, leaf.ChildSessionID)
-	require.Contains(t, leaf.Output, "the task output")
+	require.Equal(t, "available", leaf.OutputStatus, "a finished leaf's output decodes as available")
+	require.NotNil(t, leaf.Output, "a finished leaf carries output")
+	require.Contains(t, *leaf.Output, "the task output")
 
 	node, err := client.GetBatchNode(ctx, accepted.RootID, leaf.ID)
 	require.NoError(t, err)
@@ -123,7 +125,10 @@ func TestAPIClientWaitStopsOnAHeldQuestionAndAnswerResumes(t *testing.T) {
 	done, err := client.WaitBatch(ctx, accepted.RootID)
 	require.NoError(t, err)
 	require.Equal(t, "completed", done.State)
-	require.Contains(t, done.Nodes[len(done.Nodes)-1].Output+done.Nodes[0].Output, "child finished: 8080")
+	// Only the task node carries output (the batch root has none).
+	task := done.Nodes[len(done.Nodes)-1]
+	require.NotNil(t, task.Output)
+	require.Contains(t, *task.Output, "child finished: 8080")
 
 	// The question is answered: a second answer is the API's 409, a plain failure here.
 	err = client.AnswerBatchQuestion(ctx, accepted.RootID, held[0].ID, "again")
