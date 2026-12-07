@@ -80,6 +80,12 @@ func TestSkillSourcesDoNotInventStaleCLIFacts(t *testing.T) {
 		"no unconditional same-session retry mandate for recoverable issues")
 	require.Contains(t, fallbackBody, "all of those are recoverable issues, not triggers: switch nothing, and re-run `rush run` against the same `--session` only when caller/operator-authorized",
 		"same-session retry is gated on caller/operator authorization and safe-resume rules")
+	// Full guidance ordinarily carries RFC3339 but may say `unknown` when the
+	// provider gives no usable reset time (quota_peak_hours.go PeakHoursGuidance).
+	require.Contains(t, fallbackBody, "it ordinarily carries an RFC3339 timestamp, but may say `RESUME AT: unknown` when no usable reset time exists",
+		"full guidance must not promise an unconditional RFC3339 timestamp")
+	require.NotContains(t, fallbackBody, "window`; emitted by Rush's",
+		"old full-guidance wording implied RFC3339 is always present")
 	// `RESUME AT: unknown` (or no usable time) means NO timed cron: no
 	// CronCreate, no assumed armed cron; only /rush-fallback clear or explicit
 	// operator direction resumes rush run in that state.
@@ -89,6 +95,12 @@ func TestSkillSourcesDoNotInventStaleCLIFacts(t *testing.T) {
 		"cron creation is conditional on a concrete reopen time")
 	require.Contains(t, fallbackBody, "For `TRIGGER: hard-limit` or peak-hours with no timed resume (no cron), only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends this state",
 		"no-cron fallbacks end only via clear or explicit operator direction, honoring authorization rules")
+	// Hard-limit section itself must agree with the active-state rule: clear OR
+	// explicit operator direction under authorization/safe-resume rules.
+	require.Contains(t, fallbackBody, "Only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends it",
+		"hard-limit ending must allow explicit operator direction like the active-state rule")
+	require.NotContains(t, fallbackBody, "Only `/rush-fallback clear` ends it",
+		"old hard-limit wording contradicted the active-state rule")
 
 	wcrushBody, err := loadSkillBody(t, "claude_wcrush_command")
 	require.NoError(t, err)
