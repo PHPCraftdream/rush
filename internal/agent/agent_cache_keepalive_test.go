@@ -251,8 +251,9 @@ func TestScheduleCacheKeepAlive_SkipsNonExplicitCacheProvider(t *testing.T) {
 
 func TestScheduleCacheKeepAlive_SkipsWhenCacheDisabled(t *testing.T) {
 	restoreKeepAliveVars(t, 20*time.Millisecond, 3)
-	t.Setenv("RUSH_DISABLE_ANTHROPIC_CACHE", "true")
 	a, _ := newKeepAliveAgent(t)
+	// After the helper: it clears an inherited value.
+	t.Setenv("RUSH_DISABLE_ANTHROPIC_CACHE", "true")
 
 	lm := &keepAliveCountingModel{provider: anthropic.Name}
 	model := testKeepAliveModel(Model{Model: lm})
