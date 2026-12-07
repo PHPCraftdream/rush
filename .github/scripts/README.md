@@ -49,24 +49,26 @@
 
 For every changed non-Go file that is not inert (in addition to any embed /
 testdata / `[[non_go_mappings]]`
-evidence, whose owners are unioned with the scan result), the selector compares the file's normalized
-repo-relative path AND its basename against the decoded string-literal
-VALUES of every tracked Go source and test file at HEAD (line/block
-comments, rune literals, and non-string tokens are ignored; interpreted and
-raw string literals are decoded). Each exact match selects the literal's
-package owner as a production change (owner + reverse-dependency closure,
-tier1). A file with no matched literal and no other evidence selects NO Go
-package and does NOT force full; it is listed in `not_run` as "no Go owner".
-The scan reads ONLY tracked head-tree `.go` files (the same `git ls-tree`
-basis as the plan's `base_tree_files`), from the checked-out working tree —
-consistent with the plan's checkout-based inputs.
+evidence, whose owners are unioned with the scan result), the selector scans
+only tracked `*_test.go` files at HEAD. It recognizes exact `os.ReadFile` and
+`ioutil.ReadFile` calls with one literal path, static literal components in
+`filepath.Join`, or a simple non-reassigned identifier declared directly from
+either form. A narrow same-file helper exception also applies: a top-level
+named function with exactly one simple named `string` path parameter may read
+`filepath.Join(<only literals..., filepath.FromSlash(param)>)` via an exact
+`os.ReadFile` or `ioutil.ReadFile`; its package is selected only when a direct
+callsite supplies a literal at the corresponding path argument (e.g.
+`readPipeline(t, ".goreleaser.yml")`). Paths resolve relative to the test
+package directory, and only in-repository relative paths count. The resolved,
+normalized repo-relative path must exactly match the changed file; basenames
+alone do not match. Comments, and mock string mentions outside a recognized
+read path, do not count. Misses include helper aliases, methods/receivers,
+dynamic/nonliteral callsite arguments, other helper shapes, other APIs, loops,
+and config/runtime paths. A file with no matched reader and no
+other evidence selects NO Go package and does NOT force full; it is listed in
+`not_run` as "no Go owner". `testdata` ownership is handled separately by the
+selector, not by this reader scan.
 
-Accepted limits: runtime-composed paths (`filepath.Join` of components,
-directory listings, config-driven names) are missed; data outside Go string
-literals (JSON/YAML fixtures, embedded catalogs, scripts) is invisible; the
-basename comparison is a documented conservative overmatch — a literal equal
-to the changed file's basename selects its package even when the referenced
-file lives elsewhere (extra tests, never fewer).
 
 ## Run
 
