@@ -25,12 +25,13 @@ type batchRunResult struct {
 }
 
 type batchRunLeafResult struct {
-	NodeID  string          `json:"node_id"`
-	State   string          `json:"state"`
-	Code    string          `json:"code"`
-	Summary string          `json:"summary"`
-	Output  string          `json:"output"`
-	Details json.RawMessage `json:"details,omitempty"`
+	NodeID       string          `json:"node_id"`
+	State        string          `json:"state"`
+	Code         string          `json:"code"`
+	Summary      string          `json:"summary"`
+	Output       string          `json:"output"`
+	OutputStatus string          `json:"output_status"`
+	Details      json.RawMessage `json:"details,omitempty"`
 }
 
 func TestBatchCLIRunTextJSONAndConsecutiveRuns(t *testing.T) {
@@ -143,6 +144,55 @@ func TestBatchCLIRunFailedRootPrintsResultAndReturnsError(t *testing.T) {
 			require.Equal(t, "failed", result.Leaves[0].State)
 		}
 	}
+}
+
+// A completed leaf that legitimately printed nothing is reported as an
+// available, empty read (#277 FIX-CLI-OUT) next to a loud leaf, through the
+// real process, in both JSON and text. RC (revert): restoring the
+// len(data) > 0 presence filter in appbatch.BatchResult drops the silent
+// leaf's status, so the first failing assertion is the silent leaf's
+// output_status == "available".
+func TestBatchCLIRunReportsOutputStatusPerLeaf(t *testing.T) {
+	if os.Getenv(batchCLIHelperEnv) == "1" {
+		executeBatchCLIHelper()
+		return
+	}
+	dir := t.TempDir()
+	silent := map[string]any{"tool": "run_command", "input": map[string]any{"program": "sh", "args": []string{"-c", "exit 0"}}}
+	loud := map[string]any{"tool": "run_command", "input": map[string]any{"program": "sh", "args": []string{"-c", "printf cliready"}}}
+	if runtime.GOOS == "windows" {
+		silent = map[string]any{"tool": "run_command", "input": map[string]any{"program": "cmd", "args": []string{"/c", "exit", "0"}}}
+		loud = map[string]any{"tool": "run_command", "input": map[string]any{"program": "cmd", "args": []string{"/c", "echo", "cliready"}}}
+	}
+	raw, err := json.Marshal(map[string]any{"mode": "parallel", "items": []any{silent, loud}})
+	require.NoError(t, err)
+	writeBatchCLISpec(t, dir, string(raw))
+
+	structured := runBatchCLIRunSubprocess(t, dir, true)
+	require.Empty(t, structured.Error)
+	var result batchRunResult
+	jsonOutput := strings.SplitN(structured.Output, "\n", 2)[0]
+	require.NoError(t, json.Unmarshal([]byte(jsonOutput), &result), structured.Output)
+	require.Len(t, result.Leaves, 2)
+	loudCount, silentCount := 0, 0
+	for _, leaf := range result.Leaves {
+		require.Equal(t, "completed", leaf.State, "leaf %s must complete", leaf.NodeID)
+		if strings.Contains(leaf.Output, "cliready") {
+			loudCount++
+		} else {
+			silentCount++
+			require.Empty(t, leaf.Output, "the silent leaf's zero-byte read stays empty")
+		}
+		require.Equal(t, "available", leaf.OutputStatus, "leaf %s: a completed leaf's read is available, including a zero-byte read", leaf.NodeID)
+	}
+	require.Equal(t, 1, loudCount, "exactly one loud leaf carries the captured bytes")
+	require.Equal(t, 1, silentCount, "exactly one silent leaf")
+
+	text := runBatchCLIRunSubprocess(t, dir, false)
+	require.Empty(t, text.Error)
+	require.Contains(t, text.Output, "output=cliready")
+	require.NotContains(t, text.Output, "output_status=", "available leaves keep the exact legacy text shape")
+	require.Contains(t, text.Output, "completed")
 }
 
 func batchRunCommandSpec(program string, args []string) string {

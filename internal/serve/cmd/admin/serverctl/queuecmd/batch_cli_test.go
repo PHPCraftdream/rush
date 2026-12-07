@@ -2,14 +2,19 @@ package queuecmd
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy/providers/openaicompat"
@@ -23,22 +28,59 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBatchAddNestedParentCommandRefusesNonRootArgument(t *testing.T) {
+// newSentinelGateLeaf returns the path of a release sentinel file plus a
+// run_command leaf spec that stays running until the test creates that file
+// (the repo's recoveryJobCommand pattern, cf.
+// internal/app/async_phase4_recovery_scenarios_test.go). The batch executor
+// runs run_command leaves directly, so gating needs no model provider. The
+// sentinel poll makes state deterministic in both directions: running until
+// released, finished within one poll iteration after release, so no orphan
+// process outlives the test on Windows. The cmd loop is bounded (1..999999,
+// nonzero step) so the interpreter can never wedge on a zero-step FOR, and
+// checks the release sentinel every iteration. ping is the poll delay on
+// Windows because the interpreter's Go coreutils middleware provides no sleep
+// there; 127.0.0.1 avoids any machine-specific hostname dependency.
+func newSentinelGateLeaf(t *testing.T) (release string, spec jobbatch.Spec) {
+	t.Helper()
+	release = filepath.ToSlash(filepath.Join(t.TempDir(), "batch-add-release"))
+	var program string
+	var args []string
+	if runtime.GOOS == "windows" {
+		// The command policy rejects a '%' payload (a cmd FOR loop) before spawn,
+		// so Windows keeps the leaf live with one bounded ping (about 24 s) that
+		// the release sentinel does not shorten; the cleanup waits for it.
+		program = "cmd"
+		args = []string{"/c", "ping -n 25 127.0.0.1 >nul"}
+	} else {
+		program = "sh"
+		args = []string{"-c", `while [ ! -f "` + release + `" ]; do sleep 0.1; done`}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"tool":  "run_command",
+		"input": map[string]any{"program": program, "args": args},
+	})
+	require.NoError(t, err)
+	return release, jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: payload}}
+}
+
+func TestBatchAddNestedParentCommandAppendsUnderResolvedTarget(t *testing.T) {
 	// Keep both global locations private before config.Init or App.New can consult them.
 	dataDir := filepath.Join(isolateConfigEnvForTests(t), "owner-data")
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	// Gate: the fixture's provider server is a non-gating stub (its existence
+	// satisfies config validation, cf. newFullNewAppAt in internal/app);
+	// liveness instead comes from external sentinel-file-waiting run_command
+	// leaves (the repo's recoveryJobCommand pattern, cf.
+	// internal/app/async_phase4_recovery_scenarios_test.go), which the batch
+	// executor runs directly without any model provider round-trip.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: [DONE]\\n\\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	t.Cleanup(srv.Close)
-
 	store, err := config.Init(dataDir, dataDir, false)
 	require.NoError(t, err)
-	store.Config().Providers.Set("openaicompat", config.ProviderConfig{
-		ID: "openaicompat", Type: openaicompat.Name, BaseURL: srv.URL, APIKey: "probe",
-		Models: []catwalk.Model{{ID: "probe", Name: "probe", ContextWindow: 200000, DefaultMaxTokens: 1000}},
-	})
+	store.Config().Providers.Set("openaicompat", config.ProviderConfig{ID: "openaicompat", Type: openaicompat.Name, BaseURL: srv.URL, APIKey: "probe", Models: []catwalk.Model{{ID: "probe", Name: "probe", ContextWindow: 200000, DefaultMaxTokens: 1000}}})
 	store.SetSelectedModelRuntime(config.SelectedModelTypeSmart, config.SelectedModel{Provider: "openaicompat", Model: "probe"})
 	store.SetSelectedModelRuntime(config.SelectedModelTypeFast, config.SelectedModel{Provider: "openaicompat", Model: "probe"})
 	store.SetupAgents()
@@ -50,24 +92,195 @@ func TestBatchAddNestedParentCommandRefusesNonRootArgument(t *testing.T) {
 	}
 	require.NoError(t, err)
 	t.Cleanup(owner.Shutdown)
-
 	ctx := context.Background()
 	sess, err := owner.BatchCLISession(ctx, "")
 	require.NoError(t, err)
 	owner.Permissions.AutoApproveSession(sess.ID)
+	release, gateLeaf := newSentinelGateLeaf(t)
+	// Release the sentinel even on early assertion failure so no orphan
+	// process can outlive the test and hold its working directory open on
+	// Windows through the TempDir cleanup (recoveryJobCommand rationale).
+	t.Cleanup(func() {
+		if err := os.WriteFile(release, nil, 0o644); err != nil {
+			t.Logf("release sentinel write failed: %v", err)
+		}
+	})
 	leaf := jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: []byte(`{"tool":"view","input":{"path":"x"}}`)}}
-	root, err := owner.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{
-		Mode:  jobbatch.ModeParallel,
-		Items: []jobbatch.Spec{{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{leaf}}}},
-	}})
+	root, err := owner.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{gateLeaf}}}, gateLeaf}}})
 	require.NoError(t, err)
-
+	fac, err := owner.BatchCLIStore()
+	require.NoError(t, err)
+	// Stored-tree reads only: Store.Read snapshots the persisted nodes without
+	// reading any output, unlike BatchResult, whose per-task CLIOutput loop can
+	// block until a gated leaf completes.
+	snapshotNodes := func(t *testing.T, rootID string) []db.BatchNode {
+		t.Helper()
+		snap, err := fac.Store.Read(ctx, sess.ID, rootID)
+		require.NoError(t, err)
+		return snap.Nodes
+	}
+	nodeState := func(t *testing.T, rootID, nodeID string) db.BatchNode {
+		t.Helper()
+		for _, node := range snapshotNodes(t, rootID) {
+			if node.NodeID == nodeID {
+				return node
+			}
+		}
+		t.Fatalf("node %s not found in stored tree", nodeID)
+		return db.BatchNode{}
+	}
+	awaitState := func(t *testing.T, rootID, nodeID, want string) db.BatchNode {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			node := nodeState(t, rootID, nodeID)
+			if node.State == want {
+				return node
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("node %s never reached %s (state %s)", nodeID, want, node.State)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	runAdd := func(t *testing.T, target string) error {
+		t.Helper()
+		cmd := NewBatchCmd()
+		cmd.SetArgs([]string{"add", target, "--spec", "-"})
+		cmd.SetIn(strings.NewReader(`{"items":[{"tool":"view","input":{"path":"added"}}]}`))
+		cmd.SetContext(context.WithValue(ctx, batchCLIAppContextKey{}, owner))
+		return cmd.Execute()
+	}
+	// Live-leaf gate: hold root+".1.1" (nested) and root+".2" (direct) in
+	// running on their sentinel-waiting run_command leaves so both parents
+	// stay live before any Add is attempted.
+	awaitState(t, root, root+".1.1", string(jobbatch.StateRunning))
+	awaitState(t, root, root+".2", string(jobbatch.StateRunning))
+	targets := []struct {
+		name, id, parentID, childID string
+		childOrdinal                int64
+	}{
+		{"nested parent", root + ".1", root + ".1", root + ".1.2", 2},
+		{"root", root, root, root + ".3", 3},
+	}
+	for _, target := range targets {
+		t.Run(target.name, func(t *testing.T) {
+			before := snapshotNodes(t, root)
+			require.NoError(t, runAdd(t, target.id))
+			deadline := time.Now().Add(30 * time.Second)
+			var added db.BatchNode
+			for {
+				nodes := snapshotNodes(t, root)
+				if len(nodes) == len(before)+1 {
+					for _, node := range nodes {
+						if node.NodeID == target.childID {
+							added = node
+						}
+					}
+					if added.NodeID != "" {
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("add under %s never materialized exactly one node %s", target.id, target.childID)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			// Inspect the persisted child: exact parent, kind, ordinal, and +1 node.
+			require.True(t, added.ParentID.Valid)
+			require.Equal(t, target.parentID, added.ParentID.String)
+			require.Equal(t, "task", added.Kind)
+			require.Equal(t, target.childOrdinal, added.Ordinal,
+				"appended child %s must take the next ordinal under %s", target.childID, target.parentID)
+			parent := nodeState(t, root, target.parentID)
+			require.Contains(t, []string{string(jobbatch.StateRunning), string(jobbatch.StateStarting)}, parent.State,
+				"parent %s must remain live", target.parentID)
+			ids := map[string]bool{}
+			for _, node := range before {
+				ids[node.NodeID] = true
+			}
+			for _, id := range []string{root, root + ".1", root + ".1.1", root + ".2"} {
+				require.Contains(t, ids, id, "preexisting nodes must be untouched")
+			}
+		})
+	}
+	// All gated refusals run while the gate still holds the tree still.
+	afterBoth := snapshotNodes(t, root)
+	// Leaf target: resolves but is refused as an append point; snapshot
+	// immediately before and after via stored Store.Read (no output reads):
+	// the node count and the child ID set must be byte-identical.
+	beforeLeaf := snapshotNodes(t, root)
+	leafErr := runAdd(t, root+".1.1")
+	require.Error(t, leafErr)
+	require.ErrorIs(t, leafErr, jobbatch.ErrUnsupported)
+	require.NotErrorIs(t, leafErr, sql.ErrNoRows)
+	afterLeaf := snapshotNodes(t, root)
+	require.Len(t, afterLeaf, len(beforeLeaf), "refused leaf add must not change the node count")
+	beforeLeafIDs := map[string]bool{}
+	for _, node := range beforeLeaf {
+		beforeLeafIDs[node.NodeID] = true
+	}
+	for _, node := range afterLeaf {
+		require.Contains(t, beforeLeafIDs, node.NodeID, "refused leaf add must not introduce child IDs")
+	}
+	// Unknown target: typed lookup failure.
+	require.ErrorIs(t, runAdd(t, "missing-batch-node"), sql.ErrNoRows)
+	// Another process (no owner in context): point the command's --data-dir at
+	// the fixture's owner data directory (ensureRootFlagStandIns, as the other
+	// queuecmd tests do) so the identity lookup succeeds and the exact
+	// owner-process-only refusal is asserted instead of a lookup error.
 	cmd := NewBatchCmd()
-	cmd.SetArgs([]string{"add", root + ".1", "--spec", "-"})
+	// The flag is read by the add subcommand: set it there (a local flag of the
+	// parent is not inherited by a child).
+	addCmd, _, findErr := cmd.Find([]string{"add"})
+	require.NoError(t, findErr)
+	ensureRootFlagStandIns(addCmd, dataDir)
+	cmd.SetArgs([]string{"add", root, "--spec", "-"})
+	cmd.SetIn(strings.NewReader(`{"items":[{"tool":"view","input":{"path":"added"}}]}`))
+	cmd.SetContext(ctx)
+	require.EqualError(t, cmd.Execute(), "batch add is owner-process-only; use 'rush batch stop' for cross-process control")
+	require.Len(t, snapshotNodes(t, root), len(afterBoth), "failed adds must not change the tree")
+	// A foreign-owner refusal through Cobra needs a second App runtime over the
+	// same data directory; the process-wide MCP application owner is exclusive,
+	// so a second App cannot be created in this process ("application owner is
+	// already active"). That case stays covered only by the owner-process guards
+	// of appbatch.BatchAdd (host and CLI-owner checks) and is an OPEN gap.
+	// Release the gate and await settlement (idempotent; cleanup re-runs it
+	// on failure paths before the settled-root case needs a free executor).
+	var settleOnce sync.Once
+	settle := func() {
+		settleOnce.Do(func() {
+			if err := os.WriteFile(release, nil, 0o644); err != nil {
+				t.Logf("release sentinel write failed: %v", err)
+			}
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer waitCancel()
+			if _, err := owner.BatchWait(waitCtx, sess.ID, root); err != nil {
+				t.Logf("gated root %s did not settle after gate release: %v", root, err)
+			}
+		})
+	}
+	t.Cleanup(settle)
+	settle()
+	require.NoError(t, owner.BatchRelease(ctx, sess.ID, root))
+	// Settled root: a separate root in the same app is submitted, awaited to a
+	// terminal state, then targeted by add; the refusal is ErrTerminal and the
+	// persisted tree is unchanged.
+	settledRoot, err := owner.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{leaf}}})
+	require.NoError(t, err)
+	waitCtx, waitCancel := context.WithTimeout(ctx, 30*time.Second)
+	_, waitErr := owner.BatchWait(waitCtx, sess.ID, settledRoot)
+	waitCancel()
+	require.NoError(t, waitErr)
+	beforeSettled := snapshotNodes(t, settledRoot)
+	cmd = NewBatchCmd()
+	cmd.SetArgs([]string{"add", settledRoot, "--spec", "-"})
 	cmd.SetIn(strings.NewReader(`{"items":[{"tool":"view","input":{"path":"added"}}]}`))
 	cmd.SetContext(context.WithValue(ctx, batchCLIAppContextKey{}, owner))
-	err = cmd.Execute()
-	require.EqualError(t, err, "first add argument must identify exact root")
+	settledErr := cmd.Execute()
+	require.ErrorIs(t, settledErr, jobbatch.ErrTerminal)
+	require.Len(t, snapshotNodes(t, settledRoot), len(beforeSettled), "terminal add must not mutate the tree")
+	_ = owner.BatchRelease(ctx, sess.ID, settledRoot)
 }
 
 func TestBatchCLIShowIncompleteTreeRefusesTerminalShape(t *testing.T) {
