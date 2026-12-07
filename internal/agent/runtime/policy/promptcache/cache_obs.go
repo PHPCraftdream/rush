@@ -48,6 +48,21 @@ type CacheRequestObs struct {
 	At      time.Time
 }
 
+// NewCacheRequestObs captures a prepared request and the time its usage was observed.
+// observedAt is deliberately distinct from the request's preparation time.
+func NewCacheRequestObs(d CachePreparedDiagnostic, model string, observedAt time.Time) *CacheRequestObs {
+	return &CacheRequestObs{Prefix: d.PrefixFingerprint, Tools: d.ToolsFingerprint, Model: model, Digests: d.MessageDigests, At: observedAt}
+}
+
+// CacheIdleSeconds reports seconds between the next request's preparation and
+// the previous request's usage observation. The bool is false without history.
+func CacheIdleSeconds(preparedAt time.Time, prev *CacheRequestObs) (int64, bool) {
+	if prev == nil {
+		return 0, false
+	}
+	return int64(preparedAt.Sub(prev.At).Seconds()), true
+}
+
 var CacheObs = struct {
 	mu   sync.Mutex
 	last map[string]*CacheRequestObs

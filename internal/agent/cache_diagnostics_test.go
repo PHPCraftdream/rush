@@ -178,6 +178,71 @@ func TestCacheDiagnostic_AmbiguousZeroAndContentFreeLog(t *testing.T) {
 	require.Contains(t, row["semantic_invalidation_expectation"], "do not identify the cause")
 }
 
+func TestCacheIdleSeconds_UsesNextPreRequestTime(t *testing.T) {
+	// Revert check: storing preparedAt as CacheRequestObs.At makes the first
+	// emitted idle_s 4, failing the exact-zero output assertion below.
+	// Revert check: using current observedAt instead of cachePreparedAt for
+	// idle makes the first emitted idle_s 4, failing that same assertion first.
+	// Revert check: appending idle_s with no previous observation fails the
+	// restart output assertion that idle_s is absent.
+	promptcache.ResetCacheObsForTest()
+	defer promptcache.ResetCacheObsForTest()
+	var output bytes.Buffer
+	previousHandler := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(previousHandler)
+	diagnostic := promptcache.PreparedCacheDiagnostic([]fantasy.Message{fantasy.NewUserMessage("cache-idle")}, nil)
+	const sessionID = "cache-idle-regression"
+	observe := func(preparedAt, observedAt time.Time) {
+		ts := &turnStream{
+			cacheDiagnostic: diagnostic,
+			cachePreparedAt: preparedAt,
+			call:            SessionAgentCall{SessionID: sessionID},
+		}
+		ts.noteCacheRequestAt(fantasy.Usage{InputTokens: 39_000, CacheReadTokens: 1_000}, false, nil, observedAt)
+	}
+	idleFromOutput := func() []map[string]any {
+		var rows []map[string]any
+		for _, line := range bytes.Split(bytes.TrimSpace(output.Bytes()), []byte("\n")) {
+			if len(line) == 0 {
+				continue
+			}
+			var row map[string]any
+			require.NoError(t, json.Unmarshal(line, &row))
+			if row["msg"] == "agent: prompt cache miss" {
+				rows = append(rows, row)
+			}
+		}
+		return rows
+	}
+
+	// Prior completion t=0, next prepared immediately t=0, next completion t=4.
+	observe(time.Unix(-4, 0), time.Unix(0, 0))
+	output.Reset()
+	observe(time.Unix(0, 0), time.Unix(4, 0))
+	rows := idleFromOutput()
+	require.Len(t, rows, 1)
+	require.EqualValues(t, float64(0), rows[0]["idle_s"])
+
+	// Prior completion t=0, 24-second pause, next prepared t=24 and completes t=28.
+	promptcache.ResetCacheObsForTest()
+	output.Reset()
+	observe(time.Unix(0, 0), time.Unix(0, 0))
+	output.Reset()
+	observe(time.Unix(24, 0), time.Unix(28, 0))
+	rows = idleFromOutput()
+	require.Len(t, rows, 1)
+	require.EqualValues(t, float64(24), rows[0]["idle_s"])
+
+	// First request after process restart: no idle_s field at all.
+	promptcache.ResetCacheObsForTest()
+	output.Reset()
+	observe(time.Unix(24, 0), time.Unix(28, 0))
+	rows = idleFromOutput()
+	require.Len(t, rows, 1)
+	require.NotContains(t, rows[0], "idle_s")
+}
+
 func obs(model, prefix, tools string, digests ...string) *promptcache.CacheRequestObs {
 	return &promptcache.CacheRequestObs{Prefix: prefix, Tools: tools, Model: model, Digests: digests, At: time.Now()}
 }
