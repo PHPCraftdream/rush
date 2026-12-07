@@ -130,6 +130,7 @@ func TestL1V3MalformedCorpusTypedNoPanic(t *testing.T) {
 		{"empty", "", "syntax_empty_expression", 0, "true"},
 		{"whitespace-only", " \t\r\n ", "syntax_empty_expression", 0, "true"},
 		{"lone-bang", "!", "syntax_expression", 1, "!true"},
+		{"bang-at", "!@", "syntax_token", 1, "!true"},
 		{"dangling-and", "true &&", "syntax_expression", 7, "true && false"},
 		{"unclosed-paren", "(true", "syntax_paren", 5, "(true)"},
 		{"lone-rparen", "true)", "syntax_trailing_expression", 4, "(true)"},
@@ -421,7 +422,7 @@ func TestEvaluatePendingPrecedesConditionFalse(t *testing.T) {
 // available, so a maximal legal P1 expression must also stay in budget.
 func TestEvaluateWorkBounded(t *testing.T) {
 	t.Run("maximal-legal-expression-in-budget", func(t *testing.T) {
-		src := "'" + strings.Repeat(" ", MaxExpressionBytes-2) + "'"
+		src := "true" + strings.Repeat(" ", MaxExpressionBytes-len("true"))
 		p, err := Compile(src, "if", nil)
 		if err != nil {
 			t.Fatalf("first assertion: maximal expression rejected: %v", err)

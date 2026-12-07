@@ -35,7 +35,9 @@ func TestV2NameAndNeedsValidation(t *testing.T) {
 	}
 	t.Run("neighbors-valid", func(t *testing.T) {
 		// Mutation RC: reuse the exact needs slice given to Bind; the graph must
-		// not alias it. First assertion to fail would be "valid neighbors rejected".
+		// not alias it. After mutating the caller slice, the FIRST assertion
+		// to fail would be g.Items[1].Needs[0] != "a" (aliasing), not valid
+		// admission.
 		needsA := []string{"a"}
 		g, err := Bind([]Item{{Name: "a"}, {Name: "b", Needs: needsA}, {Name: "c", Needs: needsA}}, 0)
 		if err != nil {
