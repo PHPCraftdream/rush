@@ -186,20 +186,11 @@ func TestAppBatchSubmitRunCommandParallelAndSequential(t *testing.T) {
 	}
 }
 
-// TestAppBatchAddNestedParentIsRefused characterizes the G4/#273 F1 known-bad
-// CLI contract: the queuecmd add command passes its single <root-or-parent>
-// argument to App.Batch as BOTH positions (`owner.BatchAdd(ctx, args[0],
-// args[0], ...)` in queuecmd batch_cli.go). This test reproduces exactly that
-// same-argument call shape with a nested parent id; the refusal fired here is
-// the very first check in appbatch.BatchAdd — the first argument must resolve
-// to the exact root — so the observed failure is caused by the root-vs-node
-// argument mismatch, not by any terminal-parent condition, and it does not
-// depend on whether the parent is still live: the guard runs before any
-// liveness or terminality check. This is a direct App.BatchAdd call, not the
-// actual CLI command, and the test makes no claim about the engine's async
-// command timing. Nested insertion by parent id, which the command's help
-// text advertises, is unreachable through the CLI today.
-func TestAppBatchAddNestedParentIsRefused(t *testing.T) {
+// TestAppBatchAddNestedParentAcceptsDistinctRootAndNode characterizes the
+// two-ID App.BatchAdd contract: the root ID and append-node ID are distinct
+// inputs. The queue command resolves its single target locally before calling
+// this API.
+func TestAppBatchAddNestedParentAcceptsDistinctRootAndNode(t *testing.T) {
 	a := newFullNewApp(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -219,14 +210,22 @@ func TestAppBatchAddNestedParentIsRefused(t *testing.T) {
 	nested := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("seed")}}}
 	root, err := a.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{nested}}})
 	require.NoError(t, err)
-	// Deliberately no BatchWait, and BatchRelease is deferred until after the
-	// add attempt: the exact-root guard fires regardless of parent liveness,
-	// so this test does not rely on (or characterize) the engine's async
-	// command timing.
+	// Pass the root and nested batch parent separately, as the CLI resolver does.
 	items := []jobbatch.Spec{{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("added")}}}}
-	err = a.BatchAdd(ctx, root+".1", root+".1", items)
-	require.EqualError(t, err, "first add argument must identify exact root",
-		"KNOWN-BAD today: the CLI passes the parent id to both positions, and BatchAdd refuses any first argument that is not the exact root")
+	err = a.BatchAdd(ctx, root, root+".1", items)
+	require.NoError(t, err)
+	nodes, _, err := a.BatchResult(ctx, sess.ID, root)
+	require.NoError(t, err)
+	found := 0
+	for _, node := range nodes {
+		if node.NodeID == root+".1.2" {
+			found++
+			require.True(t, node.ParentID.Valid)
+			require.Equal(t, root+".1", node.ParentID.String)
+			require.Equal(t, "batch", node.Kind)
+		}
+	}
+	require.Equal(t, 1, found, "exactly one appended child under the nested parent")
 	_ = a.BatchRelease(ctx, sess.ID, root)
 }
 
