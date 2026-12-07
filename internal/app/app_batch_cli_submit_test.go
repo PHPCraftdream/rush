@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -222,13 +225,43 @@ func TestAppBatchAddNestedParentAcceptsDistinctRootAndNode(t *testing.T) {
 			"tool": "run_command", "input": map[string]any{"program": program, "args": command},
 		})}}
 	}
-	nested := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("seed")}}}
+	// The seed leaf is held open by a sentinel so the nested parent is live
+	// when the add arrives; a leaf that finishes at once leaves the parent
+	// terminal and the add is refused with "node is terminal". Windows cannot
+	// run a FOR loop (the command policy refuses '%'), so one bounded ping
+	// holds the leaf there.
+	release := filepath.ToSlash(filepath.Join(t.TempDir(), "nested-add-release"))
+	gateProgram, gateArgs := "sh", []string{"-c", `while [ ! -f "` + release + `" ]; do sleep 0.1; done`}
+	if runtime.GOOS == "windows" {
+		gateProgram, gateArgs = "cmd", []string{"/c", "ping -n 25 127.0.0.1 >nul"}
+	}
+	gate := jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+		"tool": "run_command", "input": map[string]any{"program": gateProgram, "args": gateArgs},
+	})}}
+	nested := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{gate}}}
 	root, err := a.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{nested}}})
 	require.NoError(t, err)
+	var releaseOnce sync.Once
+	releaseGate := func() {
+		releaseOnce.Do(func() {
+			if writeErr := os.WriteFile(release, nil, 0o644); writeErr != nil {
+				t.Logf("release sentinel write failed: %v", writeErr)
+			}
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer waitCancel()
+			if _, waitErr := a.BatchWait(waitCtx, sess.ID, root); waitErr != nil {
+				t.Logf("root %s did not settle after the gate release: %v", root, waitErr)
+			}
+		})
+	}
+	t.Cleanup(releaseGate)
 	// Pass the root and nested batch parent separately, as the CLI resolver does.
 	items := []jobbatch.Spec{{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("added")}}}}
 	err = a.BatchAdd(ctx, root, root+".1", items)
 	require.NoError(t, err)
+	// BatchResult waits for every running leaf's output, so the gate is
+	// released and the root settled before the tree is read.
+	releaseGate()
 	nodes, _, _, err := a.BatchResult(ctx, sess.ID, root)
 	require.NoError(t, err)
 	found := 0
