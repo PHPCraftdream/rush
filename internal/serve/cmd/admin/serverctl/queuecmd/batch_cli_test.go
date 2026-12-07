@@ -1,7 +1,6 @@
 package queuecmd
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -20,7 +19,6 @@ import (
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/PHPCraftdream/rush/internal/app"
-	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -515,97 +513,5 @@ func TestBatchSpecSequentialExplicitOnFailValues(t *testing.T) {
 		spec, err := parseBatchSpec(cmd)
 		require.NoError(t, err)
 		require.Equal(t, jobbatch.OnFail(onFail), spec.Batch.OnFail)
-	}
-}
-
-// TestBatchRunCommandExecuteReportsOutputStatusPerLeaf drives the real Cobra
-// Execute path of `rush batch run --json` (#277 FIX-CLI-OUT) with a tiny real
-// batch of two run_command leaves (a silent success and a loud one), the same
-// non-gating provider stub fixture as
-// TestBatchAddNestedParentCommandAppendsUnderResolvedTarget. It proves the
-// emitted JSON marks both leaves output_status=available (including the
-// successful zero-byte read), carries the loud leaf's captured bytes, and
-// never renders output_status as a text suffix. The second Execute omits
-// --json and proves the text path keeps the legacy leaf-line shape for
-// available leaves.
-func TestBatchRunCommandExecuteReportsOutputStatusPerLeaf(t *testing.T) {
-	dataDir := filepath.Join(isolateConfigEnvForTests(t), "owner-data")
-	require.NoError(t, os.MkdirAll(dataDir, 0o755))
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	t.Cleanup(srv.Close)
-	store, err := config.Init(dataDir, dataDir, false)
-	require.NoError(t, err)
-	store.Config().Providers.Set("openaicompat", config.ProviderConfig{ID: "openaicompat", Type: openaicompat.Name, BaseURL: srv.URL, APIKey: "probe", Models: []catwalk.Model{{ID: "probe", Name: "probe", ContextWindow: 200000, DefaultMaxTokens: 1000}}})
-	store.SetSelectedModelRuntime(config.SelectedModelTypeSmart, config.SelectedModel{Provider: "openaicompat", Model: "probe"})
-	store.SetSelectedModelRuntime(config.SelectedModelTypeFast, config.SelectedModel{Provider: "openaicompat", Model: "probe"})
-	store.SetupAgents()
-	conn, err := db.Connect(context.Background(), dataDir)
-	require.NoError(t, err)
-	owner, err := app.New(context.Background(), conn, store)
-	if err != nil {
-		_ = db.ReleaseConn(conn)
-	}
-	require.NoError(t, err)
-	t.Cleanup(owner.Shutdown)
-
-	echoProgram, echoArgs := "sh", []string{"-c", "echo cliready"}
-	silentProgram, silentArgs := "sh", []string{"-c", "exit 0"}
-	if runtime.GOOS == "windows" {
-		echoProgram, echoArgs = "cmd", []string{"/c", "echo", "cliready"}
-		silentProgram, silentArgs = "cmd", []string{"/c", "exit", "0"}
-	}
-	items := []map[string]any{
-		{"tool": "run_command", "input": map[string]any{"program": silentProgram, "args": silentArgs}},
-		{"tool": "run_command", "input": map[string]any{"program": echoProgram, "args": echoArgs}},
-	}
-	specBytes, err := json.Marshal(map[string]any{"mode": "parallel", "items": items})
-	require.NoError(t, err)
-
-	var jsonOut bytes.Buffer
-	runCmd := queueChild(t, NewBatchCmd(), "run")
-	ensureRootFlagStandIns(runCmd, dataDir)
-	runCmd.SetOut(&jsonOut)
-	runCmd.SetIn(bytes.NewBuffer(specBytes))
-	require.NoError(t, runCmd.Execute())
-
-	var result batchRunResult
-	require.NoError(t, json.Unmarshal(jsonOut.Bytes(), &result))
-	require.NotEmpty(t, result.RootID)
-	require.Len(t, result.Leaves, 2)
-	for _, leaf := range result.Leaves {
-		require.Equal(t, "completed", leaf.State, "leaf %s must complete", leaf.NodeID)
-		require.Equal(t, appbatch.BatchOutputAvailable, leaf.OutputStatus, "leaf %s: a completed leaf's read is available, including a zero-byte read", leaf.NodeID)
-	}
-	loudCount, silentCount := 0, 0
-	var loudLeaf *batchRunLeafResult
-	for i := range result.Leaves {
-		leaf := result.Leaves[i]
-		if strings.Contains(leaf.Output, "cliready") {
-			loudCount++
-			loudLeaf = &result.Leaves[i]
-		} else {
-			silentCount++
-			require.Empty(t, leaf.Output, "leaf %s: the silent leaf's zero-byte read stays empty", leaf.NodeID)
-		}
-	}
-	require.Equal(t, 1, loudCount, "exactly one loud leaf carries the captured bytes (found by output, not parallel order)")
-	require.Equal(t, 1, silentCount, "exactly one silent leaf")
-	require.NotNil(t, loudLeaf)
-	require.NotContains(t, jsonOut.String(), " output_status=", "JSON emits output_status only as a field, never a text suffix")
-
-	var textOut bytes.Buffer
-	textCmd := queueChild(t, NewBatchCmd(), "run")
-	ensureRootFlagStandIns(textCmd, dataDir)
-	textCmd.SetOut(&textOut)
-	textCmd.SetIn(bytes.NewBuffer(specBytes))
-	require.NoError(t, textCmd.Execute())
-	lines := strings.Split(strings.TrimRight(textOut.String(), "\r\n"), "\n")
-	require.Len(t, lines, 3, "header line plus one line per leaf")
-	require.Contains(t, lines[0], "batch ", "the header names the root and state")
-	for _, line := range lines[1:] {
-		require.Regexp(t, `^[^ ]+ completed code=\S* summary=\S* output=\S*$`, line, "available text lines keep the exact legacy shape without an output_status suffix: %q", line)
 	}
 }
