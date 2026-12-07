@@ -1,6 +1,7 @@
 package sessstate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -64,7 +65,12 @@ cache visibility differs, and blending those into one ratio would mean
 nothing. Use "--by model" when the hit rate is the question.
 
 Rows whose usage was ESTIMATED (the provider sent none, so counts were derived
-from message lengths) are flagged rather than blended in silently.`,
+from message lengths) are flagged rather than blended in silently.
+
+A recorded, non-estimated native row with zero cache-read tokens is AMBIGUOUS,
+including historical rows: storage cannot distinguish an absent or null counter
+from explicit zero. Its count is reported, and HIT is suppressed as n/a rather
+than presenting the row as a measured zero.`,
 	Example: `
 # Cache effectiveness for one session (short hash works)
 rush sessions cache a1b2c3d
@@ -122,20 +128,21 @@ func resolveTimeRange(sinceStr string) (timeRange, error) {
 // cacheRowJSON is the --json shape. Ratios are emitted as nullable so a
 // consumer can tell "not applicable" from zero without re-deriving the rule.
 type cacheRowJSON struct {
-	Provider            string   `json:"provider"`
-	Model               string   `json:"model"`
-	Messages            int64    `json:"messages"`
-	Estimated           int64    `json:"estimated"`
-	InputTokens         int64    `json:"input_tokens"`
-	CacheReadTokens     int64    `json:"cache_read_tokens"`
-	CacheCreationTokens int64    `json:"cache_creation_tokens"`
-	OutputTokens        int64    `json:"output_tokens"`
-	ReasoningTokens     int64    `json:"reasoning_tokens"`
-	PromptTokens        int64    `json:"prompt_tokens"`
-	TotalTokens         int64    `json:"total_tokens"`
-	CostUSD             float64  `json:"cost_usd"`
-	CacheSupport        string   `json:"cache_support"`
-	CacheHitRatio       *float64 `json:"cache_hit_ratio"`
+	Provider              string   `json:"provider"`
+	Model                 string   `json:"model"`
+	Messages              int64    `json:"messages"`
+	Estimated             int64    `json:"estimated"`
+	AmbiguousZeroReadRows int64    `json:"ambiguous_zero_read_rows"`
+	InputTokens           int64    `json:"input_tokens"`
+	CacheReadTokens       int64    `json:"cache_read_tokens"`
+	CacheCreationTokens   int64    `json:"cache_creation_tokens"`
+	OutputTokens          int64    `json:"output_tokens"`
+	ReasoningTokens       int64    `json:"reasoning_tokens"`
+	PromptTokens          int64    `json:"prompt_tokens"`
+	TotalTokens           int64    `json:"total_tokens"`
+	CostUSD               float64  `json:"cost_usd"`
+	CacheSupport          string   `json:"cache_support"`
+	CacheHitRatio         *float64 `json:"cache_hit_ratio"`
 }
 
 type cacheReportJSON struct {
@@ -155,26 +162,45 @@ type cacheInvalidationRow struct {
 	LikelyTTLExpiry     bool   `json:"likely_ttl_expiry"`
 }
 
+func ambiguousCount(u message.TokenUsage) int64 {
+	if u.AmbiguousZeroReadRows > 0 {
+		return u.AmbiguousZeroReadRows
+	}
+	if u.CacheReadAmbiguous {
+		return 1
+	}
+	return 0
+}
+
 func toCacheRow(u message.TokenUsage, messages, estimated int64) cacheRowJSON {
 	row := cacheRowJSON{
-		Provider:            u.Provider,
-		Model:               u.Model,
-		Messages:            messages,
-		Estimated:           estimated,
-		InputTokens:         u.InputTokens,
-		CacheReadTokens:     u.CacheReadTokens,
-		CacheCreationTokens: u.CacheCreationTokens,
-		OutputTokens:        u.OutputTokens,
-		ReasoningTokens:     u.ReasoningTokens,
-		PromptTokens:        u.PromptTokens(),
-		TotalTokens:         u.TotalTokens,
-		CostUSD:             u.CostUSD,
-		CacheSupport:        string(u.CacheSupport),
+		Provider:              u.Provider,
+		Model:                 u.Model,
+		Messages:              messages,
+		Estimated:             estimated,
+		AmbiguousZeroReadRows: ambiguousCount(u),
+		InputTokens:           u.InputTokens,
+		CacheReadTokens:       u.CacheReadTokens,
+		CacheCreationTokens:   u.CacheCreationTokens,
+		OutputTokens:          u.OutputTokens,
+		ReasoningTokens:       u.ReasoningTokens,
+		PromptTokens:          u.PromptTokens(),
+		TotalTokens:           u.TotalTokens,
+		CostUSD:               u.CostUSD,
+		CacheSupport:          string(u.CacheSupport),
 	}
 	if ratio, ok := u.CacheHitRatio(); ok {
 		row.CacheHitRatio = &ratio
 	}
 	return row
+}
+
+func ambiguousReportCount(report message.UsageReport) int64 {
+	var n int64
+	for _, row := range report.ByModel {
+		n += row.AmbiguousZeroReadRows
+	}
+	return n
 }
 
 func sessionsCacheCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Command) (*app.App, error)) error {
@@ -256,9 +282,9 @@ type cacheInvalidation struct {
 	LikelyTTLExpiry bool
 }
 
-// warmCacheFloor is the minimum prior CacheReadTokens before a drop to zero
-// counts as a genuine invalidation rather than a session that was never
-// meaningfully warm.
+// warmCacheFloor is the minimum prior CacheReadTokens for a measurable
+// previous read to be considered by cold-transition detection. A zero read
+// qualifies only if it is unambiguous and reportable.
 const warmCacheFloor = 2048
 
 // Zero means unknown; an implicit cache must not inherit another provider's TTL.
@@ -267,23 +293,25 @@ func likelyTTLExpiryThresholdFor(ttlFor func(string) time.Duration, provider str
 }
 
 // detectCacheInvalidations walks a session's messages in order and flags
-// turns where a warm cache (prev read >= warmCacheFloor) went cold (this
-// turn read 0 but wrote something) on a native-cache provider. Gated on
-// CacheSupportNative because implicit-cache providers report noisy
-// CacheReadTokens that would false-positive on every turn.
+// turns where a warm cache (prev read >= warmCacheFloor) has an unambiguous,
+// reportable zero read but writes something, on a native-cache provider.
+// Under current stored data, native zero reads are always ambiguous, so they
+// never reach cold-transition detection. CacheSupportNative gates out
+// implicit-cache providers, whose noisy CacheReadTokens would false-positive
+// on every turn.
 //
 // Two kinds of in-between message are handled differently, and confusing
 // them is exactly how phantom invalidations happen:
 //
 //   - user/tool messages (nil usage) sit between real turns in every
 //     session; they are skipped and the baseline is KEPT.
-//   - an assistant turn with usage whose CacheSupport is not Native
+//   - an assistant turn with usage whose cache data is non-native
 //     (unknown or estimated — the provider was silent about caching, or
-//     the numbers were synthesized from message lengths) RESETS the
-//     baseline: whatever the cache did across that turn is invisible, so
-//     comparing a later native turn against the pre-gap warm baseline
-//     would fabricate an invalidation out of a gap the detector cannot
-//     actually see across. It re-warms from the next measured native turn.
+//     the numbers were synthesized from message lengths), or whose native
+//     zero read is ambiguous, RESETS the baseline. Whatever the cache did
+//     across that turn cannot establish a cold transition, so comparing a
+//     later native turn against the pre-gap warm baseline would fabricate
+//     an invalidation. It re-warms from the next measurable native read.
 //
 // A provider/model switch is also excluded: that legitimately cold-starts
 // a different cache.
@@ -305,9 +333,10 @@ func detectCacheInvalidationsWithLookup(msgs []message.Message, ttlFor func(stri
 			// baseline.
 			continue
 		}
-		if u.CacheSupport != message.CacheSupportNative {
-			// An assistant turn whose cache numbers are unknown or
-			// estimated: reset the baseline — see the function comment.
+		if u.CacheSupport != message.CacheSupportNative || u.CacheReadAmbiguous {
+			// An assistant turn whose cache numbers are unknown, estimated, or
+			// native-zero ambiguous: reset the baseline because cache behavior
+			// across that turn cannot establish a cold transition.
 			prev = nil
 			prevCreatedAt = 0
 			continue
@@ -365,10 +394,10 @@ func renderCacheText(sessionID string, report message.UsageReport, invalidations
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "MODEL\tMSGS\tINPUT\tREAD\tWRITE\tOUTPUT\tHIT\tCOST")
+	fmt.Fprintln(w, "MODEL\tMSGS\tINPUT\tREAD\tWRITE\tOUTPUT\tHIT\tAMBIGUOUS READS\tCOST")
 
 	for _, m := range report.ByModel {
-		fmt.Fprintf(w, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t$%.4f\n",
+		fmt.Fprintf(w, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%d\t$%.4f\n",
 			modelLabel(m.Usage),
 			m.Messages,
 			sesskit.FormatInt64(m.Usage.InputTokens),
@@ -376,18 +405,20 @@ func renderCacheText(sessionID string, report message.UsageReport, invalidations
 			sesskit.FormatInt64(m.Usage.CacheCreationTokens),
 			sesskit.FormatInt64(m.Usage.OutputTokens),
 			formatHitRatio(m.Usage),
+			m.AmbiguousZeroReadRows,
 			m.Usage.CostUSD,
 		)
 	}
 
 	total := report.Total()
-	fmt.Fprintf(w, "TOTAL\t%d\t%s\t%s\t%s\t%s\t%s\t$%.4f\n",
+	fmt.Fprintf(w, "TOTAL\t%d\t%s\t%s\t%s\t%s\t%s\t%d\t$%.4f\n",
 		report.Messages(),
 		sesskit.FormatInt64(total.InputTokens),
 		sesskit.FormatInt64(total.CacheReadTokens),
 		sesskit.FormatInt64(total.CacheCreationTokens),
 		sesskit.FormatInt64(total.OutputTokens),
 		formatHitRatio(total),
+		ambiguousReportCount(report),
 		total.CostUSD,
 	)
 	if err := w.Flush(); err != nil {
@@ -483,14 +514,51 @@ func cacheByModel(ctx context.Context, a *app.App, rng timeRange, asJSON bool) e
 // absent: a day bucket spans models whose cache visibility differs, so a
 // blended ratio would be meaningless (see message.UsageByDayInRange).
 type dayRowJSON struct {
-	Day                 string  `json:"day"`
-	Messages            int64   `json:"messages"`
-	Estimated           int64   `json:"estimated"`
-	InputTokens         int64   `json:"input_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	CostUSD             float64 `json:"cost_usd"`
+	Day                   string  `json:"day"`
+	Messages              int64   `json:"messages"`
+	Estimated             int64   `json:"estimated"`
+	InputTokens           int64   `json:"input_tokens"`
+	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	CacheCreationTokens   int64   `json:"cache_creation_tokens"`
+	OutputTokens          int64   `json:"output_tokens"`
+	AmbiguousZeroReadRows int64   `json:"ambiguous_zero_read_rows"`
+	CostUSD               float64 `json:"cost_usd"`
+}
+
+func renderByDayText(days []message.DayUsage) string {
+	var output bytes.Buffer
+	if len(days) == 0 {
+		return "(no token usage recorded in this period)\n"
+	}
+	w := tabwriter.NewWriter(&output, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "DAY	MSGS	INPUT	READ	WRITE	OUTPUT	AMBIGUOUS READS	COST")
+	var total message.TokenUsage
+	var msgs, ambiguous int64
+	for _, d := range days {
+		fmt.Fprintf(w, "%s	%d	%s	%s	%s	%s	%d	$%.4f\n",
+			d.Day, d.Messages,
+			sesskit.FormatInt64(d.Usage.InputTokens),
+			sesskit.FormatInt64(d.Usage.CacheReadTokens),
+			sesskit.FormatInt64(d.Usage.CacheCreationTokens),
+			sesskit.FormatInt64(d.Usage.OutputTokens),
+			d.AmbiguousZeroReadRows,
+			d.Usage.CostUSD)
+		total = total.Add(d.Usage)
+		msgs += d.Messages
+		ambiguous += d.AmbiguousZeroReadRows
+	}
+	fmt.Fprintf(w, "TOTAL	%d	%s	%s	%s	%s	%d	$%.4f\n",
+		msgs,
+		sesskit.FormatInt64(total.InputTokens),
+		sesskit.FormatInt64(total.CacheReadTokens),
+		sesskit.FormatInt64(total.CacheCreationTokens),
+		sesskit.FormatInt64(total.OutputTokens),
+		ambiguous,
+		total.CostUSD)
+	if err := w.Flush(); err != nil {
+		return fmt.Sprintf("render error: %v", err)
+	}
+	return output.String()
 }
 
 func cacheByDay(ctx context.Context, a *app.App, rng timeRange, asJSON bool) error {
@@ -498,58 +566,24 @@ func cacheByDay(ctx context.Context, a *app.App, rng timeRange, asJSON bool) err
 	if err != nil {
 		return err
 	}
-
 	if asJSON {
 		rows := make([]dayRowJSON, 0, len(days))
 		for _, d := range days {
 			rows = append(rows, dayRowJSON{
 				Day: d.Day, Messages: d.Messages, Estimated: d.Estimated,
-				InputTokens:         d.Usage.InputTokens,
-				CacheReadTokens:     d.Usage.CacheReadTokens,
-				CacheCreationTokens: d.Usage.CacheCreationTokens,
-				OutputTokens:        d.Usage.OutputTokens,
-				CostUSD:             d.Usage.CostUSD,
+				InputTokens: d.Usage.InputTokens, CacheReadTokens: d.Usage.CacheReadTokens,
+				CacheCreationTokens: d.Usage.CacheCreationTokens, OutputTokens: d.Usage.OutputTokens,
+				AmbiguousZeroReadRows: d.AmbiguousZeroReadRows, CostUSD: d.Usage.CostUSD,
 			})
 		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(rows)
 	}
-
-	if len(days) == 0 {
-		fmt.Println("(no token usage recorded in this period)")
-		return nil
+	fmt.Print(renderByDayText(days))
+	if len(days) > 0 {
+		fmt.Println("\n(no hit% per day: a day can span providers whose cache reporting differs;")
+		fmt.Println("use --by model for cache-hit rates)")
 	}
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "DAY\tMSGS\tINPUT\tREAD\tWRITE\tOUTPUT\tCOST")
-	var total message.TokenUsage
-	var msgs int64
-	for _, d := range days {
-		fmt.Fprintf(w, "%s\t%d\t%s\t%s\t%s\t%s\t$%.4f\n",
-			d.Day, d.Messages,
-			sesskit.FormatInt64(d.Usage.InputTokens),
-			sesskit.FormatInt64(d.Usage.CacheReadTokens),
-			sesskit.FormatInt64(d.Usage.CacheCreationTokens),
-			sesskit.FormatInt64(d.Usage.OutputTokens),
-			d.Usage.CostUSD)
-		total = total.Add(d.Usage)
-		msgs += d.Messages
-	}
-	fmt.Fprintf(w, "TOTAL\t%d\t%s\t%s\t%s\t%s\t$%.4f\n",
-		msgs,
-		sesskit.FormatInt64(total.InputTokens),
-		sesskit.FormatInt64(total.CacheReadTokens),
-		sesskit.FormatInt64(total.CacheCreationTokens),
-		sesskit.FormatInt64(total.OutputTokens),
-		total.CostUSD)
-	if err := w.Flush(); err != nil {
-		return err
-	}
-
-	// No HIT column here on purpose. Stating it per day would require
-	// blending providers with different cache visibility into one ratio.
-	fmt.Println("\n(no hit% per day: a day can span providers whose cache reporting differs;")
-	fmt.Println("use --by model for cache-hit rates)")
 	return nil
 }

@@ -662,17 +662,19 @@ func usageFromDBItem(item db.Message) *TokenUsage {
 		return nil
 	}
 	return &TokenUsage{
-		InputTokens:         item.InputTokens.Int64,
-		OutputTokens:        item.OutputTokens.Int64,
-		ReasoningTokens:     item.ReasoningTokens.Int64,
-		CacheCreationTokens: item.CacheCreationTokens.Int64,
-		CacheReadTokens:     item.CacheReadTokens.Int64,
-		TotalTokens:         item.TotalTokens.Int64,
-		CostUSD:             item.CostUsd.Float64,
-		Provider:            item.UsageProvider.String,
-		Model:               item.UsageModel.String,
-		CacheSupport:        CacheSupport(item.CacheSupport.String),
-		Estimated:           item.UsageEstimated.Int64 != 0,
+		InputTokens:           item.InputTokens.Int64,
+		OutputTokens:          item.OutputTokens.Int64,
+		ReasoningTokens:       item.ReasoningTokens.Int64,
+		CacheCreationTokens:   item.CacheCreationTokens.Int64,
+		CacheReadTokens:       item.CacheReadTokens.Int64,
+		TotalTokens:           item.TotalTokens.Int64,
+		CostUSD:               item.CostUsd.Float64,
+		Provider:              item.UsageProvider.String,
+		Model:                 item.UsageModel.String,
+		CacheSupport:          CacheSupport(item.CacheSupport.String),
+		CacheReadAmbiguous:    item.CacheSupport.String == string(CacheSupportNative) && item.UsageEstimated.Int64 == 0 && item.CacheReadTokens.Int64 == 0,
+		AmbiguousZeroReadRows: ambiguousReadCount(item.CacheSupport.String == string(CacheSupportNative) && item.UsageEstimated.Int64 == 0 && item.CacheReadTokens.Int64 == 0),
+		Estimated:             item.UsageEstimated.Int64 != 0,
 	}
 }
 

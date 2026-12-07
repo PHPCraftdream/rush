@@ -67,6 +67,11 @@ type TokenUsage struct {
 
 	CacheSupport CacheSupport `json:"cache_support,omitempty"`
 
+	// CacheReadAmbiguous marks native zero-read rows whose stored counters
+	// cannot distinguish absent/null from an explicit zero.
+	CacheReadAmbiguous    bool  `json:"-"`
+	AmbiguousZeroReadRows int64 `json:"-"`
+
 	// Estimated is true when the provider omitted usage entirely and the
 	// numbers were synthesized from message lengths
 	// (internal/agent/usage_fallback.go). Such rows are guesses and must be
@@ -88,7 +93,7 @@ func (u TokenUsage) PromptTokens() int64 {
 // "n/a" in that case instead of substituting zero; a fabricated 0% is
 // indistinguishable from a real cache miss.
 func (u TokenUsage) CacheHitRatio() (ratio float64, ok bool) {
-	if u.CacheSupport != CacheSupportNative {
+	if u.CacheSupport != CacheSupportNative || u.CacheReadAmbiguous {
 		return 0, false
 	}
 	prompt := u.PromptTokens()
@@ -120,14 +125,16 @@ func (u TokenUsage) IsZero() bool {
 // reason — one guess makes the whole total a guess.
 func (u TokenUsage) Add(other TokenUsage) TokenUsage {
 	sum := TokenUsage{
-		InputTokens:         u.InputTokens + other.InputTokens,
-		OutputTokens:        u.OutputTokens + other.OutputTokens,
-		ReasoningTokens:     u.ReasoningTokens + other.ReasoningTokens,
-		CacheCreationTokens: u.CacheCreationTokens + other.CacheCreationTokens,
-		CacheReadTokens:     u.CacheReadTokens + other.CacheReadTokens,
-		TotalTokens:         u.TotalTokens + other.TotalTokens,
-		CostUSD:             u.CostUSD + other.CostUSD,
-		Estimated:           u.Estimated || other.Estimated,
+		InputTokens:           u.InputTokens + other.InputTokens,
+		OutputTokens:          u.OutputTokens + other.OutputTokens,
+		ReasoningTokens:       u.ReasoningTokens + other.ReasoningTokens,
+		CacheCreationTokens:   u.CacheCreationTokens + other.CacheCreationTokens,
+		CacheReadTokens:       u.CacheReadTokens + other.CacheReadTokens,
+		TotalTokens:           u.TotalTokens + other.TotalTokens,
+		CostUSD:               u.CostUSD + other.CostUSD,
+		Estimated:             u.Estimated || other.Estimated,
+		CacheReadAmbiguous:    u.CacheReadAmbiguous || other.CacheReadAmbiguous,
+		AmbiguousZeroReadRows: u.AmbiguousZeroReadRows + other.AmbiguousZeroReadRows,
 	}
 
 	switch {
@@ -183,6 +190,8 @@ type DayUsage struct {
 	Usage     TokenUsage
 	Messages  int64
 	Estimated int64
+	// AmbiguousZeroReadRows counts recorded, non-estimated native zero-read rows.
+	AmbiguousZeroReadRows int64
 }
 
 // ModelUsage is one (provider, model) group's totals.
@@ -193,6 +202,8 @@ type ModelUsage struct {
 	// Estimated is how many of those had synthesized rather than
 	// provider-reported numbers (see TokenUsage.Estimated).
 	Estimated int64
+	// AmbiguousZeroReadRows counts native zero-read rows in this group.
+	AmbiguousZeroReadRows int64
 }
 
 // Total sums every group. CacheSupport degrades and Provider/Model clear when
@@ -280,20 +291,23 @@ func (s *service) UsageByModelInRange(ctx context.Context, since, until int64) (
 	report := UsageReport{ByModel: make([]ModelUsage, 0, len(rows))}
 	for _, r := range rows {
 		report.ByModel = append(report.ByModel, ModelUsage{
-			Messages:  r.Recorded,
-			Estimated: r.Estimated,
+			Messages:              r.Recorded,
+			Estimated:             r.Estimated,
+			AmbiguousZeroReadRows: r.AmbiguousZeroReadRows,
 			Usage: TokenUsage{
-				InputTokens:         r.InputTokens,
-				OutputTokens:        r.OutputTokens,
-				ReasoningTokens:     r.ReasoningTokens,
-				CacheCreationTokens: r.CacheCreationTokens,
-				CacheReadTokens:     r.CacheReadTokens,
-				TotalTokens:         r.TotalTokens,
-				CostUSD:             r.CostUsd,
-				Provider:            r.Provider,
-				Model:               r.Model,
-				CacheSupport:        CacheSupport(r.CacheSupport),
-				Estimated:           r.Estimated > 0,
+				InputTokens:           r.InputTokens,
+				OutputTokens:          r.OutputTokens,
+				ReasoningTokens:       r.ReasoningTokens,
+				CacheCreationTokens:   r.CacheCreationTokens,
+				CacheReadTokens:       r.CacheReadTokens,
+				CacheReadAmbiguous:    r.AmbiguousZeroReadRows > 0,
+				AmbiguousZeroReadRows: r.AmbiguousZeroReadRows,
+				TotalTokens:           r.TotalTokens,
+				CostUSD:               r.CostUsd,
+				Provider:              r.Provider,
+				Model:                 r.Model,
+				CacheSupport:          CacheSupport(r.CacheSupport),
+				Estimated:             r.Estimated > 0,
 			},
 		})
 	}
@@ -330,18 +344,21 @@ func (s *service) UsageByDayInRange(ctx context.Context, since, until int64) ([]
 	out := make([]DayUsage, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, DayUsage{
-			Day:       r.Day,
-			Messages:  r.Recorded,
-			Estimated: r.Estimated,
+			Day:                   r.Day,
+			Messages:              r.Recorded,
+			Estimated:             r.Estimated,
+			AmbiguousZeroReadRows: r.AmbiguousZeroReadRows,
 			Usage: TokenUsage{
-				InputTokens:         r.InputTokens,
-				OutputTokens:        r.OutputTokens,
-				ReasoningTokens:     r.ReasoningTokens,
-				CacheCreationTokens: r.CacheCreationTokens,
-				CacheReadTokens:     r.CacheReadTokens,
-				TotalTokens:         r.TotalTokens,
-				CostUSD:             r.CostUsd,
-				Estimated:           r.Estimated > 0,
+				InputTokens:           r.InputTokens,
+				OutputTokens:          r.OutputTokens,
+				ReasoningTokens:       r.ReasoningTokens,
+				CacheCreationTokens:   r.CacheCreationTokens,
+				CacheReadTokens:       r.CacheReadTokens,
+				CacheReadAmbiguous:    r.AmbiguousZeroReadRows > 0,
+				AmbiguousZeroReadRows: r.AmbiguousZeroReadRows,
+				TotalTokens:           r.TotalTokens,
+				CostUSD:               r.CostUsd,
+				Estimated:             r.Estimated > 0,
 			},
 		})
 	}
@@ -357,20 +374,23 @@ func (s *service) UsageBySession(ctx context.Context, sessionID string) (UsageRe
 	report := UsageReport{ByModel: make([]ModelUsage, 0, len(rows))}
 	for _, r := range rows {
 		report.ByModel = append(report.ByModel, ModelUsage{
-			Messages:  r.Recorded,
-			Estimated: r.Estimated,
+			Messages:              r.Recorded,
+			Estimated:             r.Estimated,
+			AmbiguousZeroReadRows: r.AmbiguousZeroReadRows,
 			Usage: TokenUsage{
-				InputTokens:         r.InputTokens,
-				OutputTokens:        r.OutputTokens,
-				ReasoningTokens:     r.ReasoningTokens,
-				CacheCreationTokens: r.CacheCreationTokens,
-				CacheReadTokens:     r.CacheReadTokens,
-				TotalTokens:         r.TotalTokens,
-				CostUSD:             r.CostUsd,
-				Provider:            r.Provider,
-				Model:               r.Model,
-				CacheSupport:        CacheSupport(r.CacheSupport),
-				Estimated:           r.Estimated > 0,
+				InputTokens:           r.InputTokens,
+				OutputTokens:          r.OutputTokens,
+				ReasoningTokens:       r.ReasoningTokens,
+				CacheCreationTokens:   r.CacheCreationTokens,
+				CacheReadTokens:       r.CacheReadTokens,
+				CacheReadAmbiguous:    r.AmbiguousZeroReadRows > 0,
+				AmbiguousZeroReadRows: r.AmbiguousZeroReadRows,
+				TotalTokens:           r.TotalTokens,
+				CostUSD:               r.CostUsd,
+				Provider:              r.Provider,
+				Model:                 r.Model,
+				CacheSupport:          CacheSupport(r.CacheSupport),
+				Estimated:             r.Estimated > 0,
 			},
 		})
 	}
@@ -382,6 +402,13 @@ func (s *service) UsageBySession(ctx context.Context, sessionID string) (UsageRe
 	report.MissingUsage = missing
 
 	return report, nil
+}
+
+func ambiguousReadCount(ambiguous bool) int64 {
+	if ambiguous {
+		return 1
+	}
+	return 0
 }
 
 // nullInt64 stores 0 as a real 0 rather than NULL: within a row we did record,
