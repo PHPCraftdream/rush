@@ -1057,6 +1057,7 @@ SELECT
     CAST(COALESCE(SUM(reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
     CAST(COALESCE(SUM(cache_creation_tokens), 0) AS INTEGER) AS cache_creation_tokens,
     CAST(COALESCE(SUM(cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
+    CAST(COALESCE(SUM(CASE WHEN COALESCE(usage_estimated, 0) = 0 AND cache_support = 'native' AND COALESCE(cache_read_tokens, 0) = 0 THEN 1 ELSE 0 END), 0) AS INTEGER) AS ambiguous_zero_read_rows,
     CAST(COALESCE(SUM(total_tokens), 0) AS INTEGER) AS total_tokens,
     CAST(COALESCE(SUM(cost_usd), 0) AS REAL) AS cost_usd
 FROM messages
@@ -1073,16 +1074,17 @@ type SumMessageUsageByDayInRangeParams struct {
 }
 
 type SumMessageUsageByDayInRangeRow struct {
-	Day                 string  `json:"day"`
-	Recorded            int64   `json:"recorded"`
-	Estimated           int64   `json:"estimated"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	ReasoningTokens     int64   `json:"reasoning_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	TotalTokens         int64   `json:"total_tokens"`
-	CostUsd             float64 `json:"cost_usd"`
+	Day                   string  `json:"day"`
+	Recorded              int64   `json:"recorded"`
+	Estimated             int64   `json:"estimated"`
+	InputTokens           int64   `json:"input_tokens"`
+	OutputTokens          int64   `json:"output_tokens"`
+	ReasoningTokens       int64   `json:"reasoning_tokens"`
+	CacheCreationTokens   int64   `json:"cache_creation_tokens"`
+	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	AmbiguousZeroReadRows int64   `json:"ambiguous_zero_read_rows"`
+	TotalTokens           int64   `json:"total_tokens"`
+	CostUsd               float64 `json:"cost_usd"`
 }
 
 // Same window and semantics as SumMessageUsageByModelInRange, bucketed by
@@ -1106,6 +1108,7 @@ func (q *Queries) SumMessageUsageByDayInRange(ctx context.Context, arg SumMessag
 			&i.ReasoningTokens,
 			&i.CacheCreationTokens,
 			&i.CacheReadTokens,
+			&i.AmbiguousZeroReadRows,
 			&i.TotalTokens,
 			&i.CostUsd,
 		); err != nil {
@@ -1134,6 +1137,7 @@ SELECT
     CAST(COALESCE(SUM(reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
     CAST(COALESCE(SUM(cache_creation_tokens), 0) AS INTEGER) AS cache_creation_tokens,
     CAST(COALESCE(SUM(cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
+    CAST(COALESCE(SUM(CASE WHEN COALESCE(usage_estimated, 0) = 0 AND cache_support = 'native' AND COALESCE(cache_read_tokens, 0) = 0 THEN 1 ELSE 0 END), 0) AS INTEGER) AS ambiguous_zero_read_rows,
     CAST(COALESCE(SUM(total_tokens), 0) AS INTEGER) AS total_tokens,
     CAST(COALESCE(SUM(cost_usd), 0) AS REAL) AS cost_usd
 FROM messages
@@ -1149,18 +1153,19 @@ type SumMessageUsageByModelInRangeParams struct {
 }
 
 type SumMessageUsageByModelInRangeRow struct {
-	Provider            string  `json:"provider"`
-	Model               string  `json:"model"`
-	CacheSupport        string  `json:"cache_support"`
-	Recorded            int64   `json:"recorded"`
-	Estimated           int64   `json:"estimated"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	ReasoningTokens     int64   `json:"reasoning_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	TotalTokens         int64   `json:"total_tokens"`
-	CostUsd             float64 `json:"cost_usd"`
+	Provider              string  `json:"provider"`
+	Model                 string  `json:"model"`
+	CacheSupport          string  `json:"cache_support"`
+	Recorded              int64   `json:"recorded"`
+	Estimated             int64   `json:"estimated"`
+	InputTokens           int64   `json:"input_tokens"`
+	OutputTokens          int64   `json:"output_tokens"`
+	ReasoningTokens       int64   `json:"reasoning_tokens"`
+	CacheCreationTokens   int64   `json:"cache_creation_tokens"`
+	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	AmbiguousZeroReadRows int64   `json:"ambiguous_zero_read_rows"`
+	TotalTokens           int64   `json:"total_tokens"`
+	CostUsd               float64 `json:"cost_usd"`
 }
 
 // Per-model token/cache/cost totals across ALL sessions in a time window.
@@ -1198,6 +1203,7 @@ func (q *Queries) SumMessageUsageByModelInRange(ctx context.Context, arg SumMess
 			&i.ReasoningTokens,
 			&i.CacheCreationTokens,
 			&i.CacheReadTokens,
+			&i.AmbiguousZeroReadRows,
 			&i.TotalTokens,
 			&i.CostUsd,
 		); err != nil {
@@ -1226,6 +1232,7 @@ SELECT
     CAST(COALESCE(SUM(reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
     CAST(COALESCE(SUM(cache_creation_tokens), 0) AS INTEGER) AS cache_creation_tokens,
     CAST(COALESCE(SUM(cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
+    CAST(COALESCE(SUM(CASE WHEN COALESCE(usage_estimated, 0) = 0 AND cache_support = 'native' AND COALESCE(cache_read_tokens, 0) = 0 THEN 1 ELSE 0 END), 0) AS INTEGER) AS ambiguous_zero_read_rows,
     CAST(COALESCE(SUM(total_tokens), 0) AS INTEGER) AS total_tokens,
     CAST(COALESCE(SUM(cost_usd), 0) AS REAL) AS cost_usd
 FROM messages
@@ -1234,18 +1241,19 @@ GROUP BY usage_provider, usage_model, cache_support
 `
 
 type SumMessageUsageBySessionRow struct {
-	Provider            string  `json:"provider"`
-	Model               string  `json:"model"`
-	CacheSupport        string  `json:"cache_support"`
-	Recorded            int64   `json:"recorded"`
-	Estimated           int64   `json:"estimated"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	ReasoningTokens     int64   `json:"reasoning_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	TotalTokens         int64   `json:"total_tokens"`
-	CostUsd             float64 `json:"cost_usd"`
+	Provider              string  `json:"provider"`
+	Model                 string  `json:"model"`
+	CacheSupport          string  `json:"cache_support"`
+	Recorded              int64   `json:"recorded"`
+	Estimated             int64   `json:"estimated"`
+	InputTokens           int64   `json:"input_tokens"`
+	OutputTokens          int64   `json:"output_tokens"`
+	ReasoningTokens       int64   `json:"reasoning_tokens"`
+	CacheCreationTokens   int64   `json:"cache_creation_tokens"`
+	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	AmbiguousZeroReadRows int64   `json:"ambiguous_zero_read_rows"`
+	TotalTokens           int64   `json:"total_tokens"`
+	CostUsd               float64 `json:"cost_usd"`
 }
 
 // Cache/token/cost aggregate for one session, grouped by the model that
@@ -1278,6 +1286,7 @@ func (q *Queries) SumMessageUsageBySession(ctx context.Context, sessionID string
 			&i.ReasoningTokens,
 			&i.CacheCreationTokens,
 			&i.CacheReadTokens,
+			&i.AmbiguousZeroReadRows,
 			&i.TotalTokens,
 			&i.CostUsd,
 		); err != nil {
