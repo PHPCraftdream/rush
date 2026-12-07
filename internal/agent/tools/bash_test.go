@@ -2,16 +2,18 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/safety/lockwrap"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -530,18 +532,109 @@ func TestBashTool_OnBackgroundCompleteFires(t *testing.T) {
 }
 
 func TestBashToolRoutesLockWrapExitCode(t *testing.T) {
-	token := strconv.FormatInt(time.Now().UnixNano(), 10)
-	command, wantExit := "false "+token, "Exit code 1"
+	// Isolate the machine-wide lock directory for this test via the temp-dir
+	// environment variables that os.TempDir consults.
+	lockTmp := t.TempDir()
+	t.Setenv("TMPDIR", lockTmp)
+	t.Setenv("TMP", lockTmp)
+	t.Setenv("TEMP", lockTmp)
+	checkout := t.TempDir()
+	callerDir := t.TempDir()
+
+	// Cross-platform holder command: a temporary script in the requested
+	// working directory that polls for a sentinel file and exits 3 once it
+	// appears. The command stays a simple literal with no % payload on Windows.
+	var command string
 	if runtime.GOOS == "windows" {
-		command, wantExit = "cmd /c exit 7 "+token, "Exit code 7"
+		script := filepath.Join(checkout, "lockwait.cmd")
+		require.NoError(t, os.WriteFile(script, []byte("@echo off\r\n:waitloop\r\nif exist sentinel exit 3\r\nping -n 1 127.0.0.1 >nul\r\ngoto waitloop\r\n"), 0o644))
+		command = `cmd /c .\lockwait.cmd`
+	} else {
+		script := filepath.Join(checkout, "lockwait.sh")
+		require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nwhile [ ! -f sentinel ]; do\n  sleep 0.2\ndone\nexit 3\n"), 0o755))
+		command = "sh lockwait.sh"
 	}
+	sentinel := filepath.Join(checkout, "sentinel")
+
 	pattern := "exact:" + command
+	wrap, lockName := lockwrap.Decision([]string{pattern}, command, false, false)
+	require.True(t, wrap, "pattern must match the command")
+	nameSum := sha256.Sum256([]byte(lockName))
+	expectedName := hex.EncodeToString(nameSum[:])
+
 	lockwrap.SetLockWrapPatterns([]string{pattern})
 	t.Cleanup(func() { lockwrap.SetLockWrapPatterns(nil) })
-	tool := newBashToolForTest(t.TempDir())
+	tool := newBashToolForTest(callerDir)
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "lock-wrap-routing-test")
-	resp := runBashTool(t, tool, ctx, BashParams{Command: command})
-	require.Contains(t, resp.Content, wantExit)
+
+	input, err := json.Marshal(BashParams{Command: command, WorkingDir: checkout})
+	require.NoError(t, err)
+	type runResult struct {
+		resp fantasy.ToolResponse
+		err  error
+	}
+	done := make(chan runResult, 1)
+	finished := make(chan struct{})
+	// The worker never touches t: assertions run on the test goroutine.
+	go func() {
+		defer close(finished)
+		resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "test-call", Name: BashToolName, Input: string(input)})
+		done <- runResult{resp, err}
+	}()
+	// Always release the script and wait for the worker before the temp
+	// directories go away, so a failed assertion cannot strand the child.
+	t.Cleanup(func() {
+		_ = os.WriteFile(sentinel, []byte("release"), 0o644)
+		select {
+		case <-finished:
+		case <-time.After(30 * time.Second):
+		}
+	})
+
+	// Ownership assertion first: the lock is first published with the
+	// acquirer's PID and then rewritten with the child's, so wait for a
+	// holder whose PID is not this process.
+	deadline := time.Now().Add(30 * time.Second)
+	var holder *machinelock.Record
+	for time.Now().Before(deadline) {
+		entries, err := machinelock.List()
+		require.NoError(t, err)
+		for _, e := range entries {
+			if e.Name == expectedName && e.Holder != nil && e.Holder.PID != os.Getpid() {
+				holder = e.Holder
+			}
+		}
+		if holder != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.NotNil(t, holder, "no live child holder for lock %q: command was not routed through the machine lock", lockName)
+	require.Equal(t, command, holder.Command, "holder record must carry the actual locked command")
+
+	// Release the script and await command completion.
+	require.NoError(t, os.WriteFile(sentinel, []byte("release"), 0o644))
+	var got runResult
+	select {
+	case got = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("locked command did not complete within 30s of the sentinel")
+	}
+	require.NoError(t, got.err)
+	require.False(t, got.resp.IsError)
+	require.Contains(t, got.resp.Content, "Exit code 3")
+
+	// Release is proved by the record file itself: List hides a dead holder
+	// whether or not the file was removed.
+	holderFile := filepath.Join(os.TempDir(), "rush-locks", expectedName, "holder.json")
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(holderFile); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("holder record still present for lock %q after command completion", lockName)
 }
 
 func TestBashToolLockWrapWritesInRequestedCheckout(t *testing.T) {
