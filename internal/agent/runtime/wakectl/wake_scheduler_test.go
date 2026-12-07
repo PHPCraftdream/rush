@@ -597,9 +597,14 @@ func TestWakeScheduler_OverdueOnceImmediateArmOnStart(t *testing.T) {
 	}
 	require.Equal(t, 1, fired)
 
-	// A later tick must not duplicate the wake or the notice.
+	// A later tick must not duplicate the wake or the notice. The scheduler
+	// delivers wakes from goroutines tracked by dispatchWG, so the callback
+	// for the later tick may still be in flight; drain the re-arm first and
+	// then Stop() (cancel + join) so no late duplicate can land after the
+	// non-blocking check below. Stop is idempotent; t.Cleanup still holds.
 	fx.fire(wakeSchedulerMaxWait)
 	<-fx.armed
+	s.Stop()
 	require.Equal(t, 1, fx.noticeCount("sess-1"))
 	select {
 	case id := <-fx.woken:
