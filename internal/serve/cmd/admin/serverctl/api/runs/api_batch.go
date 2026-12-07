@@ -187,15 +187,28 @@ func apiPrintBatchOutputs(cmd *cobra.Command, batch *apiclient.Batch, only strin
 		return cliout.NewExitCodeError(4, fmt.Errorf("node %s not found in batch %s", only, batch.RootID))
 	}
 	for _, node := range tasks {
-		if node.OutputExpired && node.Output == "" {
-			fmt.Fprintf(cmd.ErrOrStderr(), "output of node %s has expired (outcome: %s %s)\n", node.ID, node.OutcomeCode, node.OutcomeSummary)
+		status := node.OutputStatus
+		if status == "" {
+			if node.OutputExpired {
+				status = "expired"
+			} else {
+				status = "available" // legacy servers omitted output_status
+			}
+		}
+		if status != "available" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "output of node %s is %s (outcome: %s %s)\n", node.ID, strings.ReplaceAll(status, "_", " "), node.OutcomeCode, node.OutcomeSummary)
 			continue
 		}
 		if len(tasks) > 1 {
 			fmt.Fprintf(cmd.OutOrStdout(), "== %s ==\n", node.ID)
 		}
-		if _, err := fmt.Fprintln(cmd.OutOrStdout(), strings.TrimRight(node.Output, "\n")); err != nil {
-			return err
+		// Non-empty output keeps its legacy shape (trailing newlines trimmed, one
+		// newline written, so headers of several nodes stay on their own lines);
+		// a known-empty output prints nothing.
+		if node.Output != nil && *node.Output != "" {
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), strings.TrimRight(*node.Output, "\n")); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -261,7 +274,7 @@ func newAPIBatchStopCmd() *cobra.Command {
 }
 
 func newAPIBatchOutputCmd() *cobra.Command {
-	return &cobra.Command{Use: "output ROOT [NODE]", Short: "Print the output of a batch's task nodes", Long: "Print the output of every task node of a batch, or of one node. Live output is kept for ten minutes after the batch finishes; an expired output is reported on standard error and the command exits 0." + apisessions.ApiLeafHelp, Example: "rush api batch output 8d409841", Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
+	return &cobra.Command{Use: "output ROOT [NODE]", Short: "Print the output of a batch's task nodes", Long: "Print task output only when status is available (the payload with trailing newlines trimmed and one newline written; nothing for a known-empty output; the wire and --json carry the exact bytes). Other nodes are reported on standard error as expired, unavailable, not started or running; these states are distinct and do not fail the command. --json returns each node's output_status." + apisessions.ApiLeafHelp, Example: "rush api batch output 8d409841", Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
 		return apisessions.ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			batch, err := c.GetBatch(ctx, args[0])
 			if err != nil {

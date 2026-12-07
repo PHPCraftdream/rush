@@ -19,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -90,9 +91,10 @@ func TestNativeCachePresenceThroughFantasyStepNormalizationAndDiagnostic(t *test
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	frames := []string{
-		`{"type":"response.completed","response":{"status":"completed","output":[{"id":"one","type":"function_call","call_id":"call-one","name":"cache_probe","arguments":"{}"}],"usage":{"input_tokens":100,"output_tokens":2,"total_tokens":102,"input_tokens_details":{"cached_tokens":0}}}}`,
 		`{"type":"response.completed","response":{"status":"completed","output":[{"id":"cached","type":"function_call","call_id":"call-cached","name":"cache_probe","arguments":"{}"}],"usage":{"input_tokens":100,"output_tokens":2,"total_tokens":102,"input_tokens_details":{"cached_tokens":7}}}}`,
+		`{"type":"response.completed","response":{"status":"completed","output":[{"id":"one","type":"function_call","call_id":"call-one","name":"cache_probe","arguments":"{}"}],"usage":{"input_tokens":100,"output_tokens":2,"total_tokens":102,"input_tokens_details":{"cached_tokens":0}}}}`,
 		`{"type":"response.completed","response":{"status":"completed","output":[{"id":"two","type":"function_call","call_id":"call-two","name":"cache_probe","arguments":"{}"}],"usage":{"input_tokens":100,"output_tokens":2,"total_tokens":102}}}`,
+		`{"type":"response.completed","response":{"status":"completed","output":[{"id":"nullc","type":"function_call","call_id":"call-null","name":"cache_probe","arguments":"{}"}],"usage":{"input_tokens":100,"output_tokens":2,"total_tokens":102,"input_tokens_details":{"cached_tokens":null}}}}`,
 		`{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens_details":{"cached_tokens":0}}}}`,
 	}
 	var requests atomic.Int32
@@ -117,8 +119,9 @@ func TestNativeCachePresenceThroughFantasyStepNormalizationAndDiagnostic(t *test
 		return fantasy.NewTextResponse("ok"), nil
 	})
 	ts.call.Tools = []fantasy.AgentTool{probe}
-	runner := fantasy.NewAgent(model, fantasy.WithTools(probe), fantasy.WithStopConditions(fantasy.StepCountIs(4)))
+	runner := fantasy.NewAgent(model, fantasy.WithTools(probe), fantasy.WithStopConditions(fantasy.StepCountIs(5)))
 	var steps []fantasy.StepResult
+	var expectedAmbiguous int64
 	maxRetries := 0
 	_, err = runner.Stream(t.Context(), fantasy.AgentStreamCall{
 		MaxRetries:  &maxRetries,
@@ -134,6 +137,50 @@ func TestNativeCachePresenceThroughFantasyStepNormalizationAndDiagnostic(t *test
 			stored, err := f.env.messages.Get(t.Context(), assistantID)
 			require.NoError(t, err)
 			require.NotNil(t, stored.Usage)
+			if !stored.Usage.Estimated && stored.Usage.CacheSupport == message.CacheSupportNative && stored.Usage.CacheReadTokens == 0 {
+				expectedAmbiguous++
+				require.True(t, stored.Usage.CacheReadAmbiguous)
+				_, ok := stored.Usage.CacheHitRatio()
+				require.False(t, ok)
+			}
+			if stored.Usage.Estimated {
+				require.False(t, stored.Usage.CacheReadAmbiguous)
+				_, ok := stored.Usage.CacheHitRatio()
+				require.False(t, ok)
+			}
+			report, err := f.env.messages.UsageBySession(t.Context(), f.sessID)
+			require.NoError(t, err)
+			require.NotEmpty(t, report.ByModel)
+			var reportedAmbiguous int64
+			var nativeAggregate *message.ModelUsage
+			for i := range report.ByModel {
+				group := &report.ByModel[i]
+				reportedAmbiguous += group.AmbiguousZeroReadRows
+				if group.Usage.Estimated {
+					require.Equal(t, message.CacheSupportNone, group.Usage.CacheSupport)
+					require.EqualValues(t, 0, group.AmbiguousZeroReadRows, "estimated usage must not contribute native ambiguity")
+				}
+				if group.Usage.CacheSupport == message.CacheSupportNative {
+					nativeAggregate = group
+				}
+			}
+			require.NotNil(t, nativeAggregate)
+			require.Equal(t, expectedAmbiguous, reportedAmbiguous)
+			require.Equal(t, expectedAmbiguous, nativeAggregate.AmbiguousZeroReadRows)
+			require.Equal(t, expectedAmbiguous > 0, nativeAggregate.Usage.CacheReadAmbiguous)
+			if expectedAmbiguous > 0 {
+				_, ok := nativeAggregate.Usage.CacheHitRatio()
+				require.False(t, ok, "a native aggregate with any zero-read row cannot state HIT")
+			} else if nativeAggregate.Usage.CacheReadTokens > 0 {
+				ratio, ok := nativeAggregate.Usage.CacheHitRatio()
+				require.True(t, ok, "a positive-only native aggregate can state HIT")
+				require.InDelta(t, float64(nativeAggregate.Usage.CacheReadTokens)/float64(nativeAggregate.Usage.PromptTokens()), ratio, 1e-12)
+			}
+			if metadata, ok := step.ProviderMetadata[codexprovider.Name].(*codexprovider.UsageMetadata); ok && metadata.CachedTokens != nil && *metadata.CachedTokens > 0 {
+				ratio, ok := stored.Usage.CacheHitRatio()
+				require.True(t, ok)
+				require.InDelta(t, float64(*metadata.CachedTokens)/100, ratio, 1e-12)
+			}
 			if !usagepolicy.UsageIsZero(step.Usage) {
 				require.Equal(t, step.Usage.InputTokens, stored.Usage.InputTokens, "presence metadata must not change normalized billing input")
 				require.Equal(t, step.Usage.CacheReadTokens, stored.Usage.CacheReadTokens)
@@ -144,18 +191,22 @@ func TestNativeCachePresenceThroughFantasyStepNormalizationAndDiagnostic(t *test
 		},
 	})
 	require.NoError(t, err)
-	require.Len(t, steps, 4)
-	require.EqualValues(t, 4, requests.Load())
+	require.Len(t, steps, 5)
+	require.EqualValues(t, 5, requests.Load())
 	for _, step := range steps {
 		require.Contains(t, step.ProviderMetadata, "fixture-existing", "normalization/diagnostics must preserve unrelated finish metadata")
 	}
 	first, ok := steps[0].ProviderMetadata[codexprovider.Name].(*codexprovider.UsageMetadata)
 	require.True(t, ok)
-	require.Equal(t, cachePresenceValue(0), first.CachedTokens)
+	require.Equal(t, cachePresenceValue(7), first.CachedTokens)
+	zero, ok := steps[1].ProviderMetadata[codexprovider.Name].(*codexprovider.UsageMetadata)
+	require.True(t, ok)
+	require.Equal(t, cachePresenceValue(0), zero.CachedTokens)
 	require.NotContains(t, steps[2].ProviderMetadata, codexprovider.Name, "an omitted field on the next step cannot inherit prior evidence")
-	require.Equal(t, fantasy.Usage{InputTokens: 100, OutputTokens: 2, TotalTokens: 102}, steps[0].Usage)
-	require.Equal(t, fantasy.Usage{InputTokens: 93, CacheReadTokens: 7, OutputTokens: 2, TotalTokens: 102}, steps[1].Usage)
-	require.Equal(t, steps[0].Usage, steps[2].Usage, "presence alone must not change usage counters")
+	require.Equal(t, fantasy.Usage{InputTokens: 93, CacheReadTokens: 7, OutputTokens: 2, TotalTokens: 102}, steps[0].Usage)
+	require.Equal(t, fantasy.Usage{InputTokens: 100, OutputTokens: 2, TotalTokens: 102}, steps[1].Usage)
+	require.Equal(t, fantasy.Usage{InputTokens: 100, OutputTokens: 2, TotalTokens: 102}, steps[3].Usage)
+	require.Equal(t, steps[1].Usage, steps[2].Usage, "presence alone must not change usage counters")
 	var observations []map[string]any
 	for _, line := range bytes.Split(bytes.TrimSpace(output.Bytes()), []byte("\n")) {
 		var row map[string]any
@@ -164,13 +215,14 @@ func TestNativeCachePresenceThroughFantasyStepNormalizationAndDiagnostic(t *test
 			observations = append(observations, row)
 		}
 	}
-	require.Len(t, observations, 4)
+	require.Len(t, observations, 5)
 	for _, observation := range observations {
 		require.Contains(t, observation, "cached_tokens", "unknown must be represented as null, not a missing diagnostic")
 	}
-	require.Equal(t, float64(0), observations[0]["cached_tokens"], "actual parser evidence must distinguish explicit zero")
-	require.Equal(t, float64(7), observations[1]["cached_tokens"], "normalization must preserve the observed nonzero count")
+	require.Equal(t, float64(7), observations[0]["cached_tokens"], "normalization must preserve the observed nonzero count")
+	require.Equal(t, float64(0), observations[1]["cached_tokens"], "actual parser evidence must distinguish explicit zero")
 	require.Nil(t, observations[2]["cached_tokens"], "omitted cached_tokens remains unknown")
-	require.Nil(t, observations[3]["cached_tokens"], "estimated usage cannot prove cache reads, even with explicit-zero metadata")
-	require.Equal(t, true, observations[3]["estimated"])
+	require.Nil(t, observations[3]["cached_tokens"], "null cached_tokens remains absent at the counter field")
+	require.Nil(t, observations[4]["cached_tokens"], "estimated usage cannot prove cache reads, even with explicit-zero metadata")
+	require.Equal(t, true, observations[4]["estimated"])
 }
