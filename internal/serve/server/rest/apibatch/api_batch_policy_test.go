@@ -1,12 +1,16 @@
 package apibatch
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,4 +133,57 @@ func TestBatchIntakeRejectsMalformedItems(t *testing.T) {
 	require.Error(t, err, "task and batch together")
 	_, err = policy.Normalize(jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: json.RawMessage(`not json`)}})
 	require.Error(t, err, "an unparsable payload")
+}
+
+func dtoTask(id, state string) db.BatchNode {
+	return db.BatchNode{NodeID: id, RootID: "r1", Kind: "task", State: state}
+}
+
+func TestAPIBatchOutputStatusClassifiesOnlyReturnedErrors(t *testing.T) {
+	require.Equal(t, "available", apiBatchOutputStatus(nil), "a successful read is available even when empty")
+	require.Equal(t, "expired", apiBatchOutputStatus(fmt.Errorf("read: %w", agent.ErrBatchCLIOutputExpired)), "only the genuine expiry error is expired")
+	require.Equal(t, "not_started", apiBatchOutputStatus(fmt.Errorf("read: %w", jobbatch.ErrNotStarted)), "a never-started job is not started")
+	require.Equal(t, "unavailable", apiBatchOutputStatus(context.DeadlineExceeded), "a timed-out read is unavailable, not expired")
+	require.Equal(t, "unavailable", apiBatchOutputStatus(errors.New("boom")), "any other returned error is unavailable")
+}
+
+func TestAPIBatchNodeDTOOutputStatusSemantics(t *testing.T) {
+	live := apiBatchView{Live: true, Outputs: map[string]apiBatchOutput{
+		"empty": {Text: "", Status: "available"},
+		"gone":  {Status: "expired"},
+	}}
+	empty := apiBatchNodeDTO(dtoTask("empty", "completed"), live)
+	require.Equal(t, "available", empty.OutputStatus, "a present classification is used verbatim")
+	require.NotNil(t, empty.Output, "available output keeps an explicit value, even empty")
+	require.Empty(t, *empty.Output)
+	require.False(t, empty.OutputExpired)
+
+	gone := apiBatchNodeDTO(dtoTask("gone", "completed"), live)
+	require.Equal(t, "expired", gone.OutputStatus)
+	require.Nil(t, gone.Output)
+	require.True(t, gone.OutputExpired, "only expired is flagged output_expired")
+
+	require.Equal(t, "not_started", apiBatchNodeDTO(dtoTask("t", "pending"), live).OutputStatus, "a watched pending leaf has not started")
+	require.Equal(t, "running", apiBatchNodeDTO(dtoTask("t", "running"), live).OutputStatus, "a watched active leaf is running")
+	require.Equal(t, "running", apiBatchNodeDTO(dtoTask("t", "starting"), live).OutputStatus)
+	require.Equal(t, "running", apiBatchNodeDTO(dtoTask("t", "cancelling"), live).OutputStatus)
+	require.Equal(t, "unavailable", apiBatchNodeDTO(dtoTask("t", "completed"), live).OutputStatus, "terminal but absent from the live read is unavailable")
+	require.Equal(t, "unavailable", apiBatchNodeDTO(dtoTask("t", "failed"), live).OutputStatus)
+
+	frozen := apiBatchView{Live: false}
+	require.Equal(t, "unavailable", apiBatchNodeDTO(dtoTask("t", "completed"), frozen).OutputStatus, "an unwatched root is never observed running")
+	require.Equal(t, "unavailable", apiBatchNodeDTO(dtoTask("t", "running"), frozen).OutputStatus, "an active leaf of an unwatched root is not available")
+	require.Equal(t, "unavailable", apiBatchNodeDTO(dtoTask("t", "pending"), frozen).OutputStatus)
+	require.False(t, apiBatchNodeDTO(dtoTask("t", "running"), frozen).OutputExpired, "unavailable is never mislabeled expired")
+
+	released := apiBatchView{Live: false, Outputs: map[string]apiBatchOutput{"t": {Status: "unavailable"}}}
+	require.Equal(t, "unavailable", apiBatchNodeDTO(dtoTask("t", "completed"), released).OutputStatus)
+
+	// A non-task node has no output classification: the wire form omits the
+	// member entirely instead of emitting an empty output_status.
+	group := apiBatchNodeDTO(db.BatchNode{NodeID: "g", RootID: "r1", Kind: "batch", State: "completed"}, apiBatchView{})
+	require.Empty(t, group.OutputStatus)
+	raw, err := json.Marshal(group)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "output_status", "a non-task node carries no output_status: %s", raw)
 }

@@ -371,11 +371,16 @@ type batchInvalidError struct{ cause error }
 func (e *batchInvalidError) Error() string { return e.cause.Error() }
 func (e *batchInvalidError) Unwrap() error { return e.cause }
 
+type apiBatchOutput struct {
+	Text   string
+	Status string
+}
+
 // apiBatchView is the durable read of one root plus best-effort live output.
 type apiBatchView struct {
 	Root    db.BatchNode
 	Nodes   []db.BatchNode
-	Outputs map[string]string
+	Outputs map[string]apiBatchOutput
 	// Held maps a node id to the unanswered question of its child.
 	Held map[string]string
 	Live bool
@@ -411,6 +416,13 @@ func (s *APIBatchService) read(ctx context.Context, tokenID, root string) (apiBa
 	view := apiBatchView{Root: snapshot.Root, Nodes: snapshot.Nodes, Live: live}
 	if live {
 		view.Outputs = s.liveOutputs(ctx, owner, root, snapshot.Nodes)
+	} else {
+		view.Outputs = make(map[string]apiBatchOutput)
+		for _, node := range snapshot.Nodes {
+			if node.Kind == "task" && batchStateDone(node.State) {
+				view.Outputs[node.NodeID] = apiBatchOutput{Status: "unavailable"}
+			}
+		}
 	}
 	if held, heldErr := fac.Store.BatchAPIHeldQuestions(ctx, owner); heldErr == nil {
 		view.Held = make(map[string]string, len(held))
@@ -424,11 +436,27 @@ func (s *APIBatchService) read(ctx context.Context, tokenID, root string) (apiBa
 	return view, nil
 }
 
-// liveOutputs collects the best-effort live output of the finished tasks. A node
-// that is still running is skipped (its output call would block until it ends),
-// and each call is bounded, so a read never hangs on a live root.
-func (s *APIBatchService) liveOutputs(ctx context.Context, owner, root string, nodes []db.BatchNode) map[string]string {
-	outputs := make(map[string]string)
+// apiBatchOutputStatus classifies one actually performed BatchNodeOutput call
+// into the wire status: a successful read is available (even when empty), only
+// the genuine expiry error is expired, only a never-started job is not_started,
+// and every other returned error is unavailable — never an inferred expiry.
+func apiBatchOutputStatus(err error) string {
+	switch {
+	case err == nil:
+		return "available"
+	case errors.Is(err, agent.ErrBatchCLIOutputExpired):
+		return "expired"
+	case errors.Is(err, jobbatch.ErrNotStarted):
+		return "not_started"
+	default:
+		return "unavailable"
+	}
+}
+
+// liveOutputs classifies only reads actually made for finished tasks. A missing
+// live read is unavailable, never an inferred expiry.
+func (s *APIBatchService) liveOutputs(ctx context.Context, owner, root string, nodes []db.BatchNode) map[string]apiBatchOutput {
+	outputs := make(map[string]apiBatchOutput)
 	for _, node := range nodes {
 		if node.Kind != "task" || !batchStateDone(node.State) {
 			continue
@@ -436,9 +464,7 @@ func (s *APIBatchService) liveOutputs(ctx context.Context, owner, root string, n
 		callCtx, cancel := context.WithTimeout(ctx, time.Second)
 		text, err := s.app.BatchNodeOutput(callCtx, owner, root, node.NodeID)
 		cancel()
-		if err == nil && text != "" {
-			outputs[node.NodeID] = text
-		}
+		outputs[node.NodeID] = apiBatchOutput{Text: text, Status: apiBatchOutputStatus(err)}
 	}
 	return outputs
 }

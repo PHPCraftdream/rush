@@ -367,11 +367,12 @@ func TestBatchIntakeDoneLeafWithOutputIsReturned(t *testing.T) {
 		}
 	}
 	require.NotNil(t, returned)
-	require.Equal(t, output, returned.Output)
+	require.NotNil(t, returned.Output)
+	require.Equal(t, output, *returned.Output)
 	require.False(t, returned.OutputExpired)
 }
 
-func TestBatchIntakeUnavailableFinishedOutputIsLabeledExpired(t *testing.T) {
+func TestBatchIntakeUnavailableFinishedOutputIsLabeledUnavailable(t *testing.T) {
 	f := newBatchFixture(t, batchTextProvider("ok"))
 	token := f.token(t, "unavailable", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"bash"}, MaxRoots: 2, MaxParallel: 2}})
 	owner := serviceSessionID(token2ID(t, f, token))
@@ -414,31 +415,17 @@ func TestBatchIntakeUnavailableFinishedOutputIsLabeledExpired(t *testing.T) {
 		}
 	}
 	require.NotNil(t, unavailable)
-	require.Empty(t, unavailable.Output, "non-live finished output is not read")
-	require.True(t, unavailable.OutputExpired, "the DTO labels unavailable finished output")
+	require.Nil(t, unavailable.Output, "non-live finished output is not read")
+	require.Equal(t, "unavailable", unavailable.OutputStatus, "the DTO marks non-live finished output unavailable")
+	require.False(t, unavailable.OutputExpired)
 }
 
-// TestBatchIntakeDoneLeafWithoutOutputIsLabeledExpired characterizes the G4
-// known-bad REST DTO contract (backlog #273 F3): liveOutputs drops a
-// successful empty read (service.go `err == nil && text != ""`), and
-// apiBatchNodeDTO then labels ANY done task missing from that map
-// output_expired (handlers.go). Token creation cannot combine the "auto"
-// permission with a batch binding (apitoken_store.go: "auto permission
-// requires admin scope" and apitoken_binding.go: "binding cannot be combined
-// with admin scope"), so the test uses an "ask" token and instead exercises
-// the same production auto-approve seam directly: App.BatchAutoApproveOwner
-// (what service.go calls for an "auto" principal) preapproves the token's
-// service session, batch children inherit it, and the batch binding opts the
-// allowlist into the bash tool — so the `true` leaf runs unattended, exits 0,
-// and produces genuinely empty output. Before asserting the DTO, the test verifies the
-// leaf reached terminal completed state and that a direct BatchNodeOutput
-// lookup succeeded with genuinely empty content; it then checks the ACTUAL
-// REST response body, locating the leaf BY ITS ID in the parsed nodes array
-// (a bare substring match on "output_expired":true could be satisfied by any
-// other node) and asserting that specific node carries the label. This
-// records today's behavior; it is not a promise that presence of the label
-// implies the output ever existed or expired.
-func TestBatchIntakeDoneLeafWithoutOutputIsLabeledExpired(t *testing.T) {
+// TestBatchIntakeDoneLeafWithEmptyOutputIsAvailable verifies that a successful
+// empty output remains explicitly present in the REST DTO. The test uses an
+// ask token with the same production auto-approve seam used for auto mode,
+// since auto tokens cannot carry batch bindings. It verifies completion and
+// a successful direct empty-output lookup before checking the REST JSON.
+func TestBatchIntakeDoneLeafWithEmptyOutputIsAvailable(t *testing.T) {
 	f := newBatchFixture(t, batchTextProvider("ok"))
 	token := f.token(t, "silent", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"bash"}, MaxRoots: 2, MaxParallel: 2}})
 	// "auto" tokens cannot carry a batch binding (admin-scope conflict), so the
@@ -470,8 +457,22 @@ func TestBatchIntakeDoneLeafWithoutOutputIsLabeledExpired(t *testing.T) {
 		}
 	}
 	require.NotNil(t, labeled, "the silent leaf appears by ID in the response body: %s", raw)
-	require.True(t, labeled.OutputExpired,
-		"KNOWN-BAD today: the completed leaf whose output lookup succeeded with genuinely empty content is labeled output_expired: %s", raw)
-	require.NotContains(t, raw, `"output":`, "the dropped empty output leaves the DTO without an output value")
+	require.Equal(t, "available", labeled.OutputStatus)
+	require.False(t, labeled.OutputExpired)
+	require.Contains(t, raw, `"output":""`, "known-empty output is explicitly represented")
 	require.NotContains(t, raw, `"logic"`, "old views expose no logic members")
+
+	// The typed apiclient decodes the same wire body: the available empty
+	// output keeps its status and its explicit empty value.
+	client := f.apiClient(t, token)
+	typed, typedErr := client.GetBatch(t.Context(), accepted.RootID)
+	require.NoError(t, typedErr)
+	for _, node := range typed.Nodes {
+		if node.ID == leaf.ID {
+			require.Equal(t, "available", node.OutputStatus, "the typed client keeps the status of an empty output")
+			require.NotNil(t, node.Output, "the typed client keeps the explicit empty value")
+			require.Empty(t, *node.Output, "the typed client keeps the explicit empty value")
+			require.False(t, node.OutputExpired)
+		}
+	}
 }
