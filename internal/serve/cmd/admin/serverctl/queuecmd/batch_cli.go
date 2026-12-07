@@ -12,6 +12,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -44,7 +45,13 @@ answerable question route, use the served intake (rush api batch run / POST
 /batches) and answer with rush api batch answer.
 
 This command waits for the batch. There is no detached execution; --detach
-is unsupported.`,
+is unsupported.
+
+Every task leaf reports an output_status: available (output was read,
+including a successful read of zero bytes), not_started (the leaf never
+ran, e.g. a sequential stop skip), or expired (a released leaf whose
+cached output is gone). --json always includes output_status; text lines
+append " output_status=<value>" only for not_started and expired.`,
 	}
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a
@@ -81,15 +88,16 @@ type batchRunResult struct {
 }
 
 type batchRunLeafResult struct {
-	NodeID  string          `json:"node_id"`
-	State   string          `json:"state"`
-	Code    string          `json:"code"`
-	Summary string          `json:"summary"`
-	Output  string          `json:"output"`
-	Details json.RawMessage `json:"details,omitempty"`
+	NodeID       string          `json:"node_id"`
+	State        string          `json:"state"`
+	Code         string          `json:"code"`
+	Summary      string          `json:"summary"`
+	Output       string          `json:"output"`
+	OutputStatus string          `json:"output_status"`
+	Details      json.RawMessage `json:"details,omitempty"`
 }
 
-func batchLeafResults(nodes []db.BatchNode, outputByNode map[string]string) []batchRunLeafResult {
+func batchLeafResults(nodes []db.BatchNode, outputByNode, statusByNode map[string]string) []batchRunLeafResult {
 	results := make([]batchRunLeafResult, 0)
 	for _, node := range nodes {
 		if node.Kind != "task" {
@@ -103,7 +111,7 @@ func batchLeafResults(nodes []db.BatchNode, outputByNode map[string]string) []ba
 			_ = json.Unmarshal([]byte(node.ResponseEnvelope.String), &envelope)
 			details = envelope.Details
 		}
-		results = append(results, batchRunLeafResult{NodeID: node.NodeID, State: node.State, Code: node.OutcomeCode, Summary: node.OutcomeSummary, Output: outputByNode[node.NodeID], Details: details})
+		results = append(results, batchRunLeafResult{NodeID: node.NodeID, State: node.State, Code: node.OutcomeCode, Summary: node.OutcomeSummary, Output: outputByNode[node.NodeID], OutputStatus: statusByNode[node.NodeID], Details: details})
 	}
 	return results
 }
@@ -146,11 +154,11 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 	if waitErr != nil {
 		return waitErr
 	}
-	nodes, outputs, err := a.BatchResult(cmd.Context(), sess.ID, root)
+	nodes, outputs, statuses, err := a.BatchResult(cmd.Context(), sess.ID, root)
 	if err != nil {
 		return err
 	}
-	result := batchRunResult{RootID: root, OwnerSessionID: sess.ID, State: stored.State, Leaves: batchLeafResults(nodes, outputs)}
+	result := batchRunResult{RootID: root, OwnerSessionID: sess.ID, State: stored.State, Leaves: batchLeafResults(nodes, outputs, statuses)}
 	if j, _ := cmd.Flags().GetBool("json"); j {
 		if err = json.NewEncoder(cmd.OutOrStdout()).Encode(result); err != nil {
 			return err
@@ -160,7 +168,7 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 			return err
 		}
 		for _, leaf := range result.Leaves {
-			if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s %s code=%s summary=%s output=%s\n", leaf.NodeID, leaf.State, leaf.Code, leaf.Summary, leaf.Output); err != nil {
+			if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", batchLeafLine(leaf)); err != nil {
 				return err
 			}
 		}
@@ -172,6 +180,17 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", stored.State))
 	}
 	return nil
+}
+
+// batchLeafLine renders one text leaf line. Available leaves keep the exact
+// legacy shape; only not_started and expired append ` output_status=<value>`
+// (their output is always empty).
+func batchLeafLine(leaf batchRunLeafResult) string {
+	line := fmt.Sprintf("%s %s code=%s summary=%s output=%s", leaf.NodeID, leaf.State, leaf.Code, leaf.Summary, leaf.Output)
+	if leaf.OutputStatus == appbatch.BatchOutputNotStarted || leaf.OutputStatus == appbatch.BatchOutputExpired {
+		line += fmt.Sprintf(" output_status=%s", leaf.OutputStatus)
+	}
+	return line
 }
 
 func batchReadStore(cmd *cobra.Command) (*session.BatchStore, *session.BatchLiveReader, func(), error) {
