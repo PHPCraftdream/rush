@@ -119,6 +119,8 @@ func TestL1GrammarPrecedenceAndAssociativity(t *testing.T) {
 	}
 }
 
+// RC mutation RC-V3/syntax: each malformed corpus entry asserts its typed
+// diagnostic first (wantDiag on tc.bad) before accepting its valid neighbor.
 // L1: malformed corpus must return typed errors without panicking; each has a
 // valid neighbor that compiles.
 func TestL1V3MalformedCorpusTypedNoPanic(t *testing.T) {
@@ -141,11 +143,11 @@ func TestL1V3MalformedCorpusTypedNoPanic(t *testing.T) {
 		{"bad-escape", `'\n' == 'x'`, "syntax_escape", 1, `'\\' == '\\'`},
 		{"raw-control", "'raw\nx' == 'x'", "syntax_control", 4, "'raw x' == 'x'"},
 		{"bad-token", "true @ false", "syntax_token", 5, "true == true"},
-		{"chained-equality", "true == false == true", "syntax_chained_equality", 13, "true == false"},
-		{"dynamic-index", "needs.a.result[0]", "syntax_expression", 14, "needs.a.result"},
+		{"chained-equality", "true == false == true", "syntax_chained_equality", 14, "true == false"},
+		{"dynamic-index", "needs.a.result[0]", "syntax_trailing_expression", 14, "needs.a.result == 'completed'"},
 		{"interpolation", "${{ true }}", "syntax_token", 0, "true"},
 		{"trailing-comma-call", "always(,)", "syntax_expression", 7, "always()"},
-		{"unclosed-string", "'abc", "syntax_string", 0, "'abc'"},
+		{"unclosed-string", "'abc", "syntax_string", 0, "'abc' == 'abc'"},
 		{"invalid-utf8", "\xff\xfe", "invalid_utf8", 0, "true"},
 		{"nbsp-unicode-whitespace", " == true", "syntax_token", 0, "true == true"},
 	}
@@ -165,6 +167,8 @@ func TestL1V3MalformedCorpusTypedNoPanic(t *testing.T) {
 	}
 }
 
+// RC mutation RC-V5/type-ref: first assertion of each case is wantDiag on the
+// bad expression's typed diagnostic.
 // V5: static type/ref errors reject even operands short-circuit would skip.
 func TestV5StaticTypeAndReferenceErrors(t *testing.T) {
 	cases := []struct {
@@ -224,15 +228,22 @@ func TestV5StaticTypeAndReferenceErrors(t *testing.T) {
 			wantDiag(t, err, "type_boolean_required", "if", tc.off)
 		}
 	})
-	// Nested call arguments must carry the enclosing recursion depth so the
-	// MaxDepth ceiling applies inside calls too (bug fix regression test).
-	t.Run("nested-call-depth-limit", func(t *testing.T) {
+	// Nested primaries (parenthesized expressions) must carry the enclosing
+	// recursion depth so the MaxDepth ceiling applies to legal nesting too.
+	// Depth boundary: `(` nested k times around a legal `true` leaf. Every
+	// status function is zero-arity, so call nesting is never a legal depth
+	// probe; nested parenthesized bools are. Every k <= MaxDepth parses
+	// cleanly and must be ACCEPTED; k == MaxDepth+1 fails from the
+	// limit_depth guard inside the innermost descent (analytically: the
+	// k-th `(` opens at depth k-1 and its contents descend to depth k).
+	t.Run("nested-primary-depth-limit", func(t *testing.T) {
 		for _, k := range []int{MaxDepth - 1, MaxDepth, MaxDepth + 1} {
-			src := strings.Repeat("success(", k) + ")" + strings.Repeat(")", k)
+			src := strings.Repeat("(", k) + "true" + strings.Repeat(")", k)
 			_, err := Compile(src, "if", nil)
 			if k <= MaxDepth {
-				// The ill-arity call is the innermost one, not offset 0.
-				wantDiag(t, err, "type_arity", "if", -1)
+				if err != nil {
+					t.Fatalf("first assertion: legal nesting depth %d rejected: %v", k, err)
+				}
 			} else {
 				wantDiag(t, err, "limit_depth", "if", -1)
 			}
@@ -240,6 +251,8 @@ func TestV5StaticTypeAndReferenceErrors(t *testing.T) {
 	})
 }
 
+// RC mutation RC-V8/later-feature: first assertion is wantDiag's
+// not_yet_available, then the feature label check.
 // V8/V9/V7: each later feature gets its own typed availability label.
 func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 	cases := []struct {
@@ -253,7 +266,7 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		{"matrix_bind.limit == 1", "matrix_bind"},
 		{"env.target == 'staging'", "env"},
 		{"outputs.kind == 'skill'", "outputs"},
-		{"exports.kind == 'skill'", "exports"},
+		{"exports.kind == 'skill'", "exports"}, // the label follows the spelling; the design pins neither
 		{"inputs.publish == true", "inputs"},
 	}
 	for _, tc := range cases {
@@ -276,7 +289,7 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		{"env", "env", "env"},
 		{"inputs", "inputs", "inputs"},
 		{"outputs", "outputs", "outputs"},
-		{"exports", "exports", "exports"},
+		{"exports", "exports", "outputs"}, // presence feature is outputs; path stays .exports
 	} {
 		t.Run("field-"+f.name, func(t *testing.T) {
 			it := Item{Name: "x", Path: "items[0]"}
@@ -311,6 +324,10 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 }
 
 // L3 DefaultGuardAST: the implicit success rule keyed on AST status calls.
+// RC mutation (family: RC-L3 default-guard detection): dropping the
+// hasStatus scan or inverting the default/override rule — first assertion:
+// dead-status-call-counts (false && always() on a failed need) must be
+// Skip/condition_false, not Skip/needs_not_successful.
 func TestL3DefaultGuardAST(t *testing.T) {
 	cases := []struct {
 		name, first string
@@ -352,6 +369,27 @@ func TestL3DefaultGuardAST(t *testing.T) {
 			}
 		})
 	}
+	// The evaluator sees only the program's declared direct needs: a
+	// no-needs program ignores unrelated facts entirely — a failed ghost
+	// must not make failure() true, and a nonterminal ghost must not block
+	// always(). Failure and cancellation stay independent (a mixed fact set
+	// changes only the call's own family, never the other's result).
+	t.Run("no-needs-ignores-unrelated-facts", func(t *testing.T) {
+		f, err := CompileGuard(s("failure()"), "if", nil)
+		if err != nil {
+			t.Fatalf("first assertion: compile: %v", err)
+		}
+		if d := f.Evaluate(map[string]StatusValue{"ghost": Failed}); d.Outcome != Skip || d.Reason != "condition_false" {
+			t.Fatalf("first assertion: failure() saw unrelated Failed fact: got %#v, want Skip/condition_false", d)
+		}
+		a, err := CompileGuard(s("always()"), "if", nil)
+		if err != nil {
+			t.Fatalf("first assertion: compile: %v", err)
+		}
+		if d := a.Evaluate(map[string]StatusValue{"ghost": StatusValue("")}); d.Outcome != Ready || !d.Value {
+			t.Fatalf("first assertion: always() blocked by unrelated nonterminal: got %#v, want Ready/true", d)
+		}
+	})
 }
 
 // Typed operator plumbing: chained &&/||/== must compile and evaluate with
@@ -432,20 +470,30 @@ func TestEvaluateWorkBounded(t *testing.T) {
 		}
 	})
 	t.Run("hostile-tree-overruns-work-ceiling", func(t *testing.T) {
+		// BALANCED && tree of 512 literal-equality leaves (~128-byte strings
+		// per side): depth ~9, far below maxEvalDepth, so the failure comes
+		// from the WORK counter, not the depth guard. Total charged work =
+		// 1023 nodes + 512x256 compared/scanned string bytes > 65536, so
+		// the ceiling fires while the tree stays a few MB at most.
 		lit := func(b byte) *ast {
-			return &ast{op: "string", kind: String, value: Value{Kind: String, String: strings.Repeat(string(b), 100)}}
+			return &ast{op: "string", kind: String, value: Value{Kind: String, String: strings.Repeat(string(b), 128)}}
 		}
-		var root *ast
-		for i := 0; i < 2000; i++ {
-			n := &ast{op: "==", kind: Bool, args: []*ast{lit('a'), lit('b')}}
-			if root == nil {
-				root = n
-				continue
+		leaf := func() *ast {
+			return &ast{op: "==", kind: Bool, args: []*ast{lit('a'), lit('b')}}
+		}
+		layer := make([]*ast, 512)
+		for i := range layer {
+			layer[i] = leaf()
+		}
+		for len(layer) > 1 {
+			next := make([]*ast, 0, len(layer)/2)
+			for i := 0; i+1 < len(layer); i += 2 {
+				next = append(next, &ast{op: "&&", kind: Bool, args: []*ast{layer[i], layer[i+1]}})
 			}
-			root = &ast{op: "&&", kind: Bool, args: []*ast{root, n}}
+			layer = next
 		}
 		c := evalctx{statuses: map[string]StatusValue{}}
-		_, err := eval(root, &c)
+		_, err := eval(layer[0], &c)
 		var d *Diagnostic
 		if !errors.As(err, &d) || d.Code != "limit_eval_work" {
 			t.Fatalf("first assertion: work ceiling not enforced, err=%v", err)

@@ -290,8 +290,14 @@ func (p *parser) parseOr(d int) *ast {
 	for p.err == nil && p.tok.kind == tOr && p.spendFuel() {
 		off := p.tok.off
 		p.next()
+		if p.err != nil {
+			return nil // lexer failed on the operator: never descend again
+		}
 		left := a
 		b := p.parseAnd(d)
+		if p.err != nil {
+			return nil // child recorded the error: never build or typecheck past it
+		}
 		n := p.node("||", off, left, b)
 		p.typeLogical(off, left, b)
 		if p.err == nil {
@@ -310,8 +316,14 @@ func (p *parser) parseAnd(d int) *ast {
 	for p.err == nil && p.tok.kind == tAnd && p.spendFuel() {
 		off := p.tok.off
 		p.next()
+		if p.err != nil {
+			return nil // lexer failed on the operator: never descend again
+		}
 		left := a
 		b := p.parseEq(d)
+		if p.err != nil {
+			return nil // child recorded the error: never build or typecheck past it
+		}
 		n := p.node("&&", off, left, b)
 		p.typeLogical(off, left, b)
 		if p.err == nil {
@@ -342,6 +354,9 @@ func (p *parser) parseEq(d int) *ast {
 	k := p.tok.kind
 	off := p.tok.off
 	p.next()
+	if p.err != nil {
+		return nil // lexer failed on the next token: never descend or build
+	}
 	left := a
 	b := p.parseUnary(d)
 	if p.err != nil {
@@ -405,6 +420,9 @@ func (p *parser) parseUnary(d int) *ast {
 		return nil
 	}
 	a := p.parseUnary(depth)
+	if p.err != nil {
+		return nil // child recorded the error: never build or typecheck past it
+	}
 	n := p.node("!", off, a)
 	if a != nil {
 		if a.kind != Bool {
@@ -423,18 +441,27 @@ func (p *parser) primary(d int) *ast {
 	switch t.kind {
 	case tTrue, tFalse:
 		p.next()
+		if p.err != nil {
+			return nil
+		}
 		n := p.node("bool", t.off)
 		n.value = Value{Kind: Bool, Bool: t.kind == tTrue}
 		n.kind = Bool
 		return n
 	case tNull:
 		p.next()
+		if p.err != nil {
+			return nil
+		}
 		n := p.node("null", t.off)
 		n.value = Value{Kind: Null}
 		n.kind = Null
 		return n
 	case tInt:
 		p.next()
+		if p.err != nil {
+			return nil
+		}
 		v, _ := strconv.ParseInt(t.text, 10, 64)
 		n := p.node("int", t.off)
 		n.value = Value{Kind: Int, Int: v}
@@ -442,6 +469,9 @@ func (p *parser) primary(d int) *ast {
 		return n
 	case tString:
 		p.next()
+		if p.err != nil {
+			return nil
+		}
 		n := p.node("string", t.off)
 		n.value = Value{Kind: String, String: t.text}
 		n.kind = String
@@ -471,6 +501,9 @@ func (p *parser) identifier(d int) *ast {
 	}
 	t := p.tok
 	p.next()
+	if p.err != nil {
+		return nil // lexer failed on the token after the name: stop here
+	}
 	name := t.text
 	if p.accept(tLParen) {
 		return p.call(t, name, d)
@@ -484,6 +517,9 @@ func (p *parser) identifier(d int) *ast {
 	}
 	field := p.tok.text
 	p.next()
+	if p.err != nil {
+		return nil
+	}
 	if name == "needs" {
 		if !p.needSet[field] {
 			if p.err == nil {
@@ -500,6 +536,9 @@ func (p *parser) identifier(d int) *ast {
 		}
 		prop := p.tok.text
 		p.next()
+		if p.err != nil {
+			return nil
+		}
 		if prop == "result" {
 			n := p.node("need", t.off)
 			n.name = field
@@ -517,9 +556,10 @@ func (p *parser) identifier(d int) *ast {
 				return nil
 			}
 			p.next()
-			if p.err == nil {
-				p.err = diag("not_yet_available", p.path, "outputs", t.off)
+			if p.err != nil {
+				return nil
 			}
+			p.err = diag("not_yet_available", p.path, "outputs", t.off)
 			return nil
 		}
 		p.fail(p.tok.off-len(prop)-1, "syntax_property")
@@ -559,6 +599,9 @@ func (p *parser) call(t token, name string, d int) *ast {
 		}
 	}
 	p.expect(tRParen, "syntax_call")
+	if p.err != nil {
+		return nil // argument parse or closing token failed: no node
+	}
 	n := p.node("call", t.off, args...)
 	n.name = name
 	switch name {

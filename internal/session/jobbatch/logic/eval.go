@@ -70,7 +70,20 @@ func (p *Program) Evaluate(statuses map[string]StatusValue) Decision {
 	if p == nil {
 		return Decision{Outcome: Ready, Value: true}
 	}
-	c := &evalctx{statuses: statuses, path: p.path}
+	if len(p.needs) > MaxNeeds {
+		// Defense-in-depth for directly assembled programs: every phase below
+		// indexes only this validated, bounded set.
+		err := diag("limit_needs", p.path, "", 0)
+		return Decision{Outcome: DecisionError, Reason: "condition_error", Err: err}
+	}
+	// The evaluator sees only the program's declared direct needs: extra
+	// keys in the supplied map are invisible to the pending phase, the
+	// guard, and every call, so callers cannot smuggle facts past the gate.
+	direct := make(map[string]StatusValue, len(p.needs))
+	for _, n := range p.needs {
+		direct[n] = statuses[n]
+	}
+	c := &evalctx{statuses: direct, path: p.path}
 	// Phase 1: pending. Any direct need that is absent or nonterminal means
 	// wait, before the guard or the predicate is looked at — an unstarted
 	// need is a wait even when the if would statically evaluate false.
@@ -79,8 +92,7 @@ func (p *Program) Evaluate(statuses map[string]StatusValue) Decision {
 			err := c.limitErr()
 			return Decision{Outcome: DecisionError, Reason: "condition_error", Err: err}
 		}
-		st, ok := statuses[n]
-		if !ok || !terminal(st) {
+		if !terminal(direct[n]) {
 			return Decision{Outcome: Pending, Reason: "needs_pending"}
 		}
 	}
@@ -93,7 +105,7 @@ func (p *Program) Evaluate(statuses map[string]StatusValue) Decision {
 				err := c.limitErr()
 				return Decision{Outcome: DecisionError, Reason: "condition_error", Err: err}
 			}
-			if statuses[n] != Completed {
+			if direct[n] != Completed {
 				return Decision{Outcome: Skip, Reason: "needs_not_successful"}
 			}
 		}
@@ -228,11 +240,11 @@ func evalLogical(a *ast, c *evalctx) (Value, error) {
 	if lv.Kind != Bool {
 		return Value{}, diag("condition_error", c.path, "", a.offset)
 	}
-	decided := lv.Bool
-	if a.op == "||" {
-		decided = !decided
-	}
-	if decided {
+	// && with a false left (or || with a true left) short-circuits: the
+	// skipped right subtree is charged but never evaluated and the left
+	// boolean is the result. Any other left value falls through to the
+	// right operand, whose boolean is the result.
+	if (a.op == "&&" && !lv.Bool) || (a.op == "||" && lv.Bool) {
 		if err := chargeWalk(a.args[1], c); err != nil {
 			return Value{}, err
 		}
@@ -267,9 +279,11 @@ func chargeWalk(a *ast, c *evalctx) error {
 				return c.limitErr()
 			}
 		}
-		if rem := maxEvalWork - c.work; len(n.args) > rem {
-			// Bounded append: children beyond the remaining work budget could
-			// never be charged anyway, so refuse before allocating for them.
+		// Bounded append: the queued backlog plus these children must both
+		// fit in the remaining work budget, since every queued node is
+		// charged at least 1 on a later pop (which also terminates self
+		// cycles); refuse before allocating for them.
+		if rem := maxEvalWork - c.work; len(stack)+len(n.args) > rem {
 			return c.limitErr()
 		}
 		stack = append(stack, n.args...)
