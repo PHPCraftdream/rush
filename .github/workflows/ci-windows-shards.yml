@@ -195,7 +195,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-sdk.json"
+          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-sdk.json"
           rc=$?
           echo "${{ matrix.shard }}|test: sdk|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -244,7 +244,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-agent-subpackages.json"
+          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-agent-subpackages.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/agent subpackages|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -257,7 +257,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-kit-sys-shell.json"
+          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-kit-sys-shell.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/kit/sys/shell|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -270,7 +270,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-cmd-batchlab.json"
+          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-cmd-batchlab.json"
           rc=$?
           echo "${{ matrix.shard }}|test: cmd/batchlab|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -296,7 +296,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-store-db-internal-store-message-internal-kit-sync-pubsub-internal-store-history.json"
+          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-store-db-internal-store-message-internal-kit-sync-pubsub-internal-store-history.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/store/db, internal/store/message, internal/kit/sync/pubsub, internal/store/history|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -309,7 +309,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-serve-ops-deploy-internal-serve-ops-update-internal-kit-diag-version.json"
+          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-serve-ops-deploy-internal-serve-ops-update-internal-kit-diag-version.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/serve/ops/deploy, internal/serve/ops/update, internal/kit/diag/version|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -322,7 +322,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-everything-else-computed-catch-all.json"
+          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-everything-else-computed-catch-all.json"
           rc=$?
           echo "${{ matrix.shard }}|test: everything else (computed catch-all)|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -438,7 +438,11 @@ jobs:
             log="$LOG_DIR/agent-batch-$((i + 1)).json"
             echo "::group::batch $((i + 1))/${batches} (${#chunk[@]} tests)"
             t0=$(date +%s)
-            go test -short -failfast -parallel "$parallel" -json -run "$pattern" ./internal/agent/ 2>&1 | tee "$log"
+            # -timeout is per-invocation, not job-total: these 8 batches are
+            # sequential, disjoint -run-filtered slices of the same package,
+            # so each invocation gets a fresh 20m budget; the serial 8-batch
+            # structure is bounded by the 75m job-level runaway backstop.
+            go test -short -failfast -parallel "$parallel" -timeout 20m -json -run "$pattern" ./internal/agent/ 2>&1 | tee "$log"
             rc=$?
             echo "::endgroup::"
             echo "agent|agent batch $((i + 1))/${batches}|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
