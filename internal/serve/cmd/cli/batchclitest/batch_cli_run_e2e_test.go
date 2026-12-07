@@ -387,12 +387,9 @@ func batchGoldenLeafExpectations(kind string) []batchGoldenLeafExpectation {
 		}
 	case "failed":
 		// The failed leaf's summary pins the exact embedded newline:
-		// "FAILURE\r\n" (CRLF stdout) + "\n" + "Exit code 1". KNOWN DEFECT,
-		// characterized not endorsed: the text says 1 while the leaf code is
-		// exit_7, because run_command.go takes the text's code from
-		// shell.ExitCode, which maps anything but interp.ExitStatus to 1.
+		// "FAILURE\r\n" (CRLF stdout) + "\n" + "Exit code 7".
 		return []batchGoldenLeafExpectation{
-			{NodeSuffix: "1", State: "failed", Code: "exit_7", Summary: failedStdout + "\nExit code 1", StoredOutput: failedStdout, OutputStatus: "available", HasDetails: true},
+			{NodeSuffix: "1", State: "failed", Code: "exit_7", Summary: failedStdout + "\nExit code 7", StoredOutput: failedStdout, OutputStatus: "available", HasDetails: true},
 			{NodeSuffix: "2", State: "skipped", Code: "", Summary: "", StoredOutput: "", OutputStatus: "not_started", HasDetails: false}, // stop-skipped leaf
 		}
 	}
@@ -599,8 +596,8 @@ func TestBatchCLIRunGoldenTextJSONBytes(t *testing.T) {
 	// envelope always exits 0; the real exit status is pinned in
 	// TestBatchCLIProductionExitCodeFailedRoot. Failed leaf: code exit_7
 	// (batchexec/argv.go:88-91), captured stdout available, details content =
-	// captured output + "\nExit code 1" — the embedded newline preceding
-	// `Exit code 1` is pinned exactly in run_failed.json/.txt; the skipped
+	// captured output + "\nExit code 7" — the embedded newline preceding
+	// `Exit code 7` is pinned exactly in run_failed.json/.txt; the skipped
 	// entry is a LEAF, never a root (CauseStopOnFail children).
 	writeBatchCLISpec(t, dir, failedSpec)
 	failedRun := runBatchCLIRunSubprocess(t, dir, true)
@@ -618,7 +615,7 @@ func TestBatchCLIRunGoldenTextJSONBytes(t *testing.T) {
 		Content string `json:"content"`
 	}
 	require.NoError(t, json.Unmarshal(failedResult.Leaves[0].Details, &failedDetails), "failed leaf details must parse")
-	require.Equal(t, failedResult.Leaves[0].Output+"\nExit code 1", failedDetails.Content)
+	require.Equal(t, failedResult.Leaves[0].Output+"\nExit code 7", failedDetails.Content)
 	require.Equal(t, batchRunLeafResult{NodeID: failedResult.RootID + ".2", State: "skipped", OutputStatus: "not_started"}, failedResult.Leaves[1])
 	failedJSONLine := strings.SplitN(failedRun.Output, "\n", 2)[0] + "\n"
 	assertBatchGolden(t, "run_failed.json", normalizeBatchGoldenJSONBytes(t, []byte(failedJSONLine), batchGoldenLeafExpectations("failed"), failedResult.RootID, failedResult.OwnerSessionID, "", ""))
@@ -626,7 +623,7 @@ func TestBatchCLIRunGoldenTextJSONBytes(t *testing.T) {
 	failedText := runBatchCLIRunSubprocess(t, dir, false)
 	require.True(t, failedText.RunIncompleteErr, "the failed text run must surface the run-incomplete error type")
 	// The failed text expectation struct pins the embedded newline inside the
-	// failed leaf's summary ("FAILURE\r\n" + "\n" + "Exit code 1") and the
+	// failed leaf's summary ("FAILURE\r\n" + "\n" + "Exit code 7") and the
 	// not_started suffix on the skipped leaf; the exact-byte compare below is
 	// the first mismatch oracle — no substring-only assertion remains.
 	// The helper appends the run-incomplete error line after the stdout bytes:
