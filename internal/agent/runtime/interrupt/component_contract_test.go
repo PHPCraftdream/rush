@@ -120,6 +120,8 @@ func TestHandleTickRefusesAnIdleCallCarryingADiskProvider(t *testing.T) {
 	fired, err := HandleTick(tree, &fakeTickDurable{}, ops, context.Background(), "s1")
 	require.False(t, fired)
 	require.ErrorIs(t, err, diskport.ErrDiskProviderNotDurable)
+	require.EqualError(t, err, diskport.ErrDiskProviderNotDurable.Error()+" (session=s1)")
+	require.Equal(t, 1, ops.idleReleases, "ports.go mandates the release on every successful preparation, even one the tick refuses")
 	require.Zero(t, sessions.consumes, "the peeked row is left as the operator's record, never consumed into a replayable row")
 }
 
@@ -132,7 +134,25 @@ func TestHandleTickRefusesAnIdleCallCarryingTheBatchQuestionCapability(t *testin
 	fired, err := HandleTick(tree, &fakeTickDurable{}, ops, context.Background(), "s1")
 	require.False(t, fired)
 	require.ErrorIs(t, err, batchinst.ErrBatchQuestionCapabilityNotDurable)
+	require.EqualError(t, err, batchinst.ErrBatchQuestionCapabilityNotDurable.Error()+" (session=s1)")
+	require.Equal(t, 1, ops.idleReleases, "ports.go mandates the release on every successful preparation, even one the tick refuses")
 	require.Zero(t, sessions.consumes)
+}
+
+func TestHandleTickReleasesTheIdleTokenWhenTheDurableOwnerHoldIsRefused(t *testing.T) {
+	sentinel := errors.New("disk provider unavailable")
+	ops, sessions, _, tree := newContractTick(agentcall.SessionAgentCall{
+		SessionID:       "s1",
+		DiskRequirement: &coresession.SessionExecutionRequirement{BindingID: "binding-lost"},
+	})
+	durable := &refusingDurable{fakeTickDurable{diskUnavailable: sentinel}}
+
+	fired, err := HandleTick(tree, durable, ops, context.Background(), "s1")
+	require.False(t, fired)
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, 1, durable.holds)
+	require.Equal(t, 1, ops.idleReleases, "a lost binding refuses the tick after the idle token was prepared: the token must not leak")
+	require.Zero(t, sessions.consumes, "the peeked row is left untouched")
 }
 
 func TestHandleTickHandlesAVanishedRowAndReleasesTheIdleToken(t *testing.T) {
