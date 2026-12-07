@@ -931,25 +931,32 @@ executor's, while `--fail-on-review` maps a `fail` verdict to code 3 there too.
 After the fixes the `cli` and `run` packages pass; the other eleven passed in
 the first sweep.
 
-Open findings of the review (not fixed, backlog; each is a wording precision
-issue, none is a reproducible failure):
+Closed findings of the review (each was a wording precision issue, none was
+a reproducible failure; each is now fixed and pinned by a test assertion that
+was observed in the current tree):
 
-- `queue show` Long says the prompt is "truncated to 200 characters"; the
-  helper counts terminal cells, so wide characters truncate sooner
-  (`internal/serve/cmd/admin/serverctl/queuecmd/queue.go:164,183`,
-  `internal/serve/cmd/cli/cmdkit/out/display.go:18-24`).
-- `providers enable` Long calls `fetch-models` read-only; it does not store the
-  fetched list, but an expired Codex token can trigger a durable OAuth journal
-  write (`internal/serve/cmd/modelctl/providers/providers_write.go:491-496`,
-  `providers_models.go:70-89`,
-  `internal/config/store/oauthcred/store_oauth_refresh.go:302-310`).
-- `api run --no-wait` flag usage still says only "Print the run id without
-  waiting"; with `--json` the full acceptance object is printed
-  (`internal/serve/cmd/admin/serverctl/api/runs/api_run.go:77`, `:40-45`).
-- The `providers grep` help test pins neither the omitted `PEAK` column nor the
-  removed equivalence claim
-  (`internal/serve/cmd/modelctl/providers/providers_show_grep_long_test.go:30-36`).
-- The stop-scope fix is pinned by behaviour tests only, not by a help text
-  assertion (`internal/serve/cmd/admin/reports/stop_test.go:66-85`).
-- The test file count in this ledger's earlier sections says 12; the tree holds
-  13 new test files.
+- CLOSED: `queue show` Long now says the prompt is "truncated to at most 200
+  terminal display cells" (`queuecmd/queue.go:164`); pinned by
+  `queue_help_metadata_test.go:37` (`TestQueueShowLong_PinsPromptTruncation` requires that exact
+  phrase).
+- CLOSED: `providers enable` Short/Long no longer call `fetch-models`
+  read-only; the Long states fetch-models does not store its fetched model
+  list and that an expired Codex OAuth token may cause a durable OAuth
+  journal write (`providers_write.go:491-497`); pinned by
+  `providers_grep_test.go:118-131` (Contains on the journal-write phrase,
+  NotContains "read-only" on both Short and Long).
+- CLOSED: `api run --no-wait` flag usage and the Long both state the
+  plain-text run ID vs `--json` accepted-run-object split
+  (`api/runs/api_run.go:21`, `:77`); pinned by `api_run_help_test.go:23-35`
+  (Contains/NotContains on both the Long and the flag usage).
+  `docs/api/cli.md` was already consistent and remains unchanged.
+- CLOSED: the `providers grep` help test now asserts the omitted `PEAK`
+  column and the removed equivalence claim
+  (`providers_grep_test.go:163,165`: Contains "without that command's PEAK
+  column", NotContains "equivalent to"; the old
+  `providers_show_grep_long_test.go` no longer exists).
+- CLOSED: the stop-scope fix is now also pinned by a help text assertion:
+  `stop_test.go:348` reads `NewStopCommand().Long` and requires the
+  documented mutation-scope text.
+- Open (backlog): the test file count in this ledger's earlier sections says
+  12; the tree holds 13 new test files. UNRESOLVED.

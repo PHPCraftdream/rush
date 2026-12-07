@@ -18,6 +18,13 @@ package install
 //     queuecmd/batch_cli.go Long texts, settings/lock.go + the
 //     ErrSettingsLocked refusal pinned in
 //     internal/serve/cmd/cli/command_journal_fallback_test.go.
+//   - 2026-12-07 corrections: `rush run --worktree` rejects --cwd but
+//     accepts --data-dir (explicit data-dir overrides the isolated per-
+//     session store); the fallback no longer mandates an unconditional
+//     same-session retry (caller/operator authorization + safe-resume rules
+//     govern) and a `RESUME AT: unknown` refusal arms no timed cron; the
+//     batch row distinguishes the owner agent's batch_add tool from the
+//     standalone CLI; `rush lock` non-interactive use needs `--yes`.
 
 import (
 	"strings"
@@ -46,6 +53,13 @@ func TestSkillSourcesDoNotInventStaleCLIFacts(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, wrushBody, "`rush sessions fork <id> --cwd <path>` (optionally `--session <new-id>`) to continue elsewhere",
 		"--cwd is a valid inherited root flag for sessions fork")
+	// --worktree lane flag compatibility (run_worktree.go): the worktree
+	// defines the working directory, so --cwd is refused, but an explicit
+	// --data-dir is NOT refused and overrides the per-session isolated store.
+	require.Contains(t, wrushBody, "is incompatible with `--cwd` (the worktree defines the working directory",
+		"--worktree rejects --cwd")
+	require.Contains(t, wrushBody, "`--data-dir` is not refused — an explicit `--data-dir` overrides `--isolated-store`'s per-session store",
+		"--worktree accepts --data-dir; explicit data-dir overrides the isolated store")
 
 	fallbackBody, err := loadSkillBody(t, "claude_crush_fallback_command")
 	require.NoError(t, err)
@@ -59,6 +73,22 @@ func TestSkillSourcesDoNotInventStaleCLIFacts(t *testing.T) {
 		"marker task example subjects must use a generic <agent>, not a private local Agent type id")
 	require.NotContains(t, fallbackBody, ": sh — ACTIVE",
 		"marker task example subjects must use a generic <agent>, not a private local Agent type id")
+	// The fallback no longer mandates an unconditional same-session retry:
+	// recoverable issues are retried only when caller/operator-authorized and
+	// permitted by /rush's safe-resume rules.
+	require.NotContains(t, fallbackBody, "all of those mean **re-run `rush run` against the same `--session`**, not switch",
+		"no unconditional same-session retry mandate for recoverable issues")
+	require.Contains(t, fallbackBody, "all of those are recoverable issues, not triggers: switch nothing, and re-run `rush run` against the same `--session` only when caller/operator-authorized",
+		"same-session retry is gated on caller/operator authorization and safe-resume rules")
+	// `RESUME AT: unknown` (or no usable time) means NO timed cron: no
+	// CronCreate, no assumed armed cron; only /rush-fallback clear or explicit
+	// operator direction resumes rush run in that state.
+	require.Contains(t, fallbackBody, "If it says `RESUME AT: unknown` or supplies no usable time, there is no timed resume: set `UNTIL: unknown` and `CRON_JOB_ID: none`, create no cron, and do not assume an active cron already exists",
+		"unknown RESUME AT arms no timed cron")
+	require.Contains(t, fallbackBody, "Only with a concrete reopen time, create the one-shot auto-revert cron below and save its id as `CRON_JOB_ID`; with no timed resume, skip this step",
+		"cron creation is conditional on a concrete reopen time")
+	require.Contains(t, fallbackBody, "For `TRIGGER: hard-limit` or peak-hours with no timed resume (no cron), only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends this state",
+		"no-cron fallbacks end only via clear or explicit operator direction, honoring authorization rules")
 
 	wcrushBody, err := loadSkillBody(t, "claude_wcrush_command")
 	require.NoError(t, err)
@@ -85,13 +115,19 @@ func TestSkillSourcesPinCurrentCLISurface(t *testing.T) {
 	// Diagnostics (diag/ps.go, diag/logs_summary.go).
 	require.Contains(t, rushBody, "`rush ps`")
 	require.Contains(t, rushBody, "`rush logs summary` (strictly read-only)")
-	// Batch controls (queuecmd/batch_cli.go Long texts).
+	// Batch controls (queuecmd/batch_cli.go Long texts): the owner agent adds
+	// via its batch_add tool; a separate CLI process cannot add. Standalone
+	// `rush batch run` is a distinct synchronous command.
 	require.Contains(t, rushBody, "`rush batch add <root-or-parent>` — owner-process-only")
+	require.Contains(t, rushBody, "a separate CLI process cannot add; the owner agent adds via its `batch_add` tool",
+		"batch_add is the owner agent's tool, distinct from the standalone CLI")
 	require.Contains(t, rushBody, "synchronous and unattended")
 	require.Contains(t, rushBody, "an ack confirms acceptance, not termination")
-	// Settings lock refusal (settings/lock.go; ErrSettingsLocked refusal text).
+	// Settings lock refusal (settings/lock.go; ErrSettingsLocked refusal text):
+	// lock protects settings, non-interactive lock needs --yes, unlock removes.
 	require.Contains(t, rushBody, "never bypass, unlock, or work around it; ask the user")
-	require.Contains(t, rushBody, "`rush lock <password>` protects settings and `rush unlock <password>` removes it")
+	require.Contains(t, rushBody, "`rush lock <password>` protects settings (non-interactive use needs `--yes`) and `rush unlock <password>` removes it",
+		"non-interactive settings lock requires --yes")
 	// Stale-result warning (run_worktree.go finish keeps the prior .out when
 	// this run's stdout is empty; result.go --history lists archived runs).
 	require.Contains(t, rushBody,

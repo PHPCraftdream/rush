@@ -104,12 +104,14 @@ func TestMatchesGrep_ByName(t *testing.T) {
 
 // Task #267 (lane helps, fix round 1): `providers enable` only clears
 // providers.<id>.disable (providers_write.go RunE); it never fetches models.
-// The Short must say it does NOT refresh the model list, and must point at
-// `fetch-models` (the read-only live query) rather than implying a refresh
-// happens. The Long additionally distinguishes fetch-models (read-only) from
-// `update <id>` (fetches and stores). Revert-check: restoring the old Short
-// "Enable a provider and refresh its model list" or the old Long's
-// "to refresh its model list afterwards" phrasing turns assertions red.
+// The Short must say it does NOT refresh the model list and must point at
+// `fetch-models` rather than implying a refresh happens. The Long
+// additionally distinguishes fetch-models (does not store its fetched model
+// list) from `update <id>` (fetches and stores), without claiming either is
+// generally read-only: an expired Codex OAuth token may still cause a durable
+// OAuth journal write. Revert-check: restoring the old Short "Enable a
+// provider and refresh its model list" or any "read-only" claim turns
+// assertions red.
 
 func TestProvidersEnableShort_DoesNotClaimModelRefresh(t *testing.T) {
 	require.Contains(t, providersEnableCmd.Short, "does not refresh")
@@ -119,12 +121,29 @@ func TestProvidersEnableShort_DoesNotClaimModelRefresh(t *testing.T) {
 
 func TestProvidersEnableLong_DistinguishesFetchModelsFromUpdate(t *testing.T) {
 	require.Contains(t, providersEnableCmd.Long, "does not touch the")
-	// fetch-models is the read-only live query.
+	// fetch-models does not store its fetched model list; however, an expired
+	// Codex OAuth token may cause a durable OAuth journal write.
 	require.Contains(t, providersEnableCmd.Long, `fetch-models <id>" queries the`)
-	require.Contains(t, providersEnableCmd.Long, "read-only")
+	require.Contains(t, providersEnableCmd.Long, "does not store its fetched model")
+	flat := strings.Join(strings.Fields(providersEnableCmd.Long), " ")
+	require.Contains(t, flat, "list; however, an expired Codex OAuth token may cause a durable OAuth journal write")
+	require.NotContains(t, providersEnableCmd.Long, "read-only")
+	require.NotContains(t, providersEnableCmd.Short, "read-only")
 	// update <id> is the fetch-and-store path.
 	require.Contains(t, providersEnableCmd.Long, `update <id>"`)
-	require.Contains(t, providersEnableCmd.Long, "stores it on the provider entry")
+	require.Contains(t, flat, "stores it on the provider entry")
+}
+
+func TestProvidersFetchModelsHelp_DistinguishesModelStorageFromOAuthJournal(t *testing.T) {
+	short := strings.Join(strings.Fields(providersFetchModelsCmd.Short), " ")
+	long := strings.Join(strings.Fields(providersFetchModelsCmd.Long), " ")
+
+	require.Contains(t, short, "fetched model list isn't stored")
+	require.NotContains(t, strings.ToLower(short), "read-only")
+	require.NotContains(t, strings.ToLower(long), "read-only")
+	require.Contains(t, long, "does NOT store the fetched model list")
+	require.NotContains(t, long, "does NOT write anything to rush.json")
+	require.Contains(t, long, "An expired Codex OAuth token can cause a durable OAuth journal write")
 }
 
 // Task #267 (lane helps, final follow-up): `providers show` and
@@ -134,9 +153,11 @@ func TestProvidersEnableLong_DistinguishesFetchModelsFromUpdate(t *testing.T) {
 //     masked (makeProviderListItem/cliout.MaskKey), or one JSON object via
 //     --json;
 //   - grep is a case-insensitive substring filter on id/name/type printing a
-//     table like list's but WITHOUT its PEAK column (grep's tabwriter header
-//     has no PEAK field; fix round 1), and prints a "no providers matched"
-//     notice to stderr when nothing matches.
+//     table like list's but WITHOUT its PEAK column (list header:
+//     ID/NAME/TYPE/STATUS/MODELS/API_KEY/BASE_URL/PEAK in providers.go; grep's
+//     tabwriter header omits PEAK), and prints a "no providers matched"
+//     notice to stderr when nothing matches. The Long must not claim grep
+//     prints the same table as list or is equivalent to it.
 // Revert-check: emptying either Long turns the assertions red.
 
 func TestProvidersShowLong_DescribesMaskingAndJSON(t *testing.T) {
@@ -152,5 +173,9 @@ func TestProvidersGrepLong_DescribesFilterAndListTable(t *testing.T) {
 	long := strings.Join(strings.Fields(providersGrepCmd.Long), " ")
 	require.Contains(t, long, "case-insensitive")
 	require.Contains(t, long, `rush providers list`)
+	require.Contains(t, long, "without that command's PEAK column")
+	require.NotContains(t, strings.ToLower(long), "same table")
+	require.NotContains(t, strings.ToLower(long), "equivalent to")
+	require.NotContains(t, strings.ToLower(long), "identical to")
 	require.Contains(t, long, "stderr")
 }

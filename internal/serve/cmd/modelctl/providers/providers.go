@@ -173,13 +173,14 @@ characters are shown. Use --json for one JSON object.`,
 
 var providersFetchModelsCmd = &cobra.Command{
 	Use:   "fetch-models <id>",
-	Short: "Query the provider's API live and list available models (read-only)",
+	Short: "Query the provider's API live and list available models (fetched model list isn't stored)",
 	Long: `Hit the provider's models endpoint (GET <base_url>/models for
 openai-compat, GET /v1/models for anthropic) using the resolved API
 key and print whatever the server actually returns. Unlike
-'rush providers update', this does NOT write anything to rush.json —
+'rush providers update', this does NOT store the fetched model list —
 use it to discover newly-released models before deciding whether to
-update the local cache.
+update the local cache. An expired Codex OAuth token can cause a durable
+OAuth journal write.
 
 Superseded model families are hidden from the printed list, the same
 filter the other model listings use: openai-codex shows gpt-6 and
