@@ -251,12 +251,16 @@ authenticate — it is never transmitted as part of the URL.
 	journal.UseJournalRoot(root)
 	out.SetInvocationCommands(root, apiCmd, tokensCmd, serveCmd)
 
+	// `lock` is registered exactly ONCE here, augmented with the machine-lock
+	// `run`/`list` subcommands (addMachineLockCommands). Cobra routes by the
+	// first name match in the child slice, which Commands() re-sorts in place
+	// (unstable for equal names), so a second NewLockCmd() would make routing
+	// depend on that order and duplicate "lock" in help and the golden tree.
 	lock := settingsctl.NewLockCmd()
 	addMachineLockCommands(lock)
 	root.AddCommand(
 		lock,
 		reports.NewStopCommand(),
-		settingsctl.NewLockCmd(),
 		settingsctl.NewUnlockCmd(),
 		run.NewRunCmd(),
 		settingsctl.NewDirsCmd(),
