@@ -1,0 +1,1 @@
+{"root_id":"ROOTID","owner_session_id":"OWNERID","host_id":"HOSTID","incarnation":"INCARNATIONID","complete":true,"nodes":[{"node_id":"ROOTID","parent_id":"","depth":0,"kind":"batch","state":"completed"},{"node_id":"ROOTID.1","parent_id":"ROOTID","depth":1,"kind":"task","state":"completed"},{"node_id":"ROOTID.2","parent_id":"ROOTID","depth":1,"kind":"task","state":"completed"}]}
