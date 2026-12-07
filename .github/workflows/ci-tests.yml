@@ -221,7 +221,7 @@ jobs:
         if: inputs.mode == 'full'
         run: |
           go test -failfast -run 'ChildGroup|Registry|WriteChildGroupFile|VerifyGroupStillPlausible|Sweep|ProbeThenKillHolder|AcquireSessionLockForReset|ForceKillHolder|ForceStillKillsLiveHolder' ./internal/session/ ./internal/serve/cmd/sessions/live ./internal/serve/cmd/sessions/live/locks
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Test npm wrapper cache logic (crush, legacy package)
@@ -570,7 +570,7 @@ jobs:
           done
           exit $status
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: (matrix.os == 'macos-latest' && inputs.macos_needed) || (matrix.os == 'windows-latest' && inputs.windows_needed && inputs.mode != 'full')
         with:
           node-version: "22"
