@@ -117,8 +117,15 @@ func TestCodexCacheAccountingWireToStoredUsage(t *testing.T) {
 				require.InDelta(t, wantCost, stored.Usage.CostUSD, 1e-12)
 				require.Equal(t, message.CacheSupportNative, stored.Usage.CacheSupport, "a cold Codex response is a measured miss, not n/a")
 				ratio, ok := stored.Usage.CacheHitRatio()
-				require.True(t, ok)
-				require.InDelta(t, float64(cached)/100, ratio, 1e-12)
+				if cached == 0 {
+					// A stored native zero read cannot be told from an absent counter:
+					// it is reported as ambiguous and states no HIT ratio.
+					require.False(t, ok)
+					require.True(t, stored.Usage.CacheReadAmbiguous)
+				} else {
+					require.True(t, ok)
+					require.InDelta(t, float64(cached)/100, ratio, 1e-12)
+				}
 				flat := model
 				flat.FlatRate = true
 				require.Zero(t, a.updateSessionUsage(flat, &sess, normalized, nil))

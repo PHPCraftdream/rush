@@ -1,8 +1,10 @@
 package sessstate
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,12 +49,75 @@ func mkNoUsage(t *testing.T, ctx context.Context, m message.Service, sessionID s
 	return msg
 }
 
-// TestDetectCacheInvalidations_FlagsWarmToColdTransition covers the P2
-// warm->cold detector across a REALISTIC message sequence: assistant turns
-// are interleaved with user/tool messages that carry no usage. This is the
-// regression proof - it fails against a detector that resets prev on every
-// nil-usage message instead of skipping them.
-func TestDetectCacheInvalidations_FlagsWarmToColdTransition(t *testing.T) {
+func TestByDayAmbiguousTotalTextCount(t *testing.T) {
+	var output bytes.Buffer
+	output.WriteString(renderByDayText([]message.DayUsage{{
+		Day: "2026-01-02", Messages: 4, AmbiguousZeroReadRows: 3,
+		Usage: message.TokenUsage{InputTokens: 100, CacheReadTokens: 20, CacheCreationTokens: 5, OutputTokens: 7, CostUSD: 0.25},
+	}}))
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	require.Len(t, lines, 3)
+	require.Contains(t, lines[0], "AMBIGUOUS READS")
+	columns := strings.Fields(lines[2])
+	require.Len(t, columns, 8)
+	require.Equal(t, "TOTAL", columns[0])
+	require.Equal(t, "3", columns[6])
+}
+
+func TestCacheAmbiguousJSONCountIncludesAllContributors(t *testing.T) {
+	u := message.TokenUsage{
+		InputTokens:           100,
+		CacheSupport:          message.CacheSupportNative,
+		CacheReadAmbiguous:    true,
+		AmbiguousZeroReadRows: 3,
+	}
+	row := toCacheRow(u, 4, 0)
+	require.Equal(t, int64(3), row.AmbiguousZeroReadRows)
+	report := message.UsageReport{ByModel: []message.ModelUsage{{
+		Messages: 4, AmbiguousZeroReadRows: 3, Usage: u,
+	}}}
+	require.Equal(t, int64(3), ambiguousReportCount(report))
+	total := report.Total()
+	require.Equal(t, int64(3), total.AmbiguousZeroReadRows)
+	jsonTotal := toCacheRow(total, report.Messages(), 0)
+	require.Equal(t, int64(3), jsonTotal.AmbiguousZeroReadRows)
+}
+
+func TestDirectMessageReadAndAggregateLabelNativeZeroAmbiguous(t *testing.T) {
+	conn, q := cmdtest.NewTestDB(t)
+	s := session.NewService(q, conn)
+	m := message.NewService(q)
+	ctx := context.Background()
+	sess, err := s.Create(ctx, "native zero ambiguity")
+	require.NoError(t, err)
+	zero := mkAssistant(t, ctx, m, sess.ID, "zero", message.TokenUsage{
+		InputTokens: 100, OutputTokens: 2, TotalTokens: 102,
+		Provider: "codex", Model: "model-a", CacheSupport: message.CacheSupportNative,
+	})
+	mkAssistant(t, ctx, m, sess.ID, "positive", message.TokenUsage{
+		InputTokens: 50, CacheReadTokens: 50, OutputTokens: 2, TotalTokens: 102,
+		Provider: "codex", Model: "model-a", CacheSupport: message.CacheSupportNative,
+	})
+	stored, err := m.Get(ctx, zero.ID)
+	require.NoError(t, err)
+	require.True(t, stored.Usage.CacheReadAmbiguous)
+	report, err := m.UsageBySession(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Len(t, report.ByModel, 1)
+	row := report.ByModel[0]
+	require.Equal(t, int64(1), row.AmbiguousZeroReadRows)
+	require.Equal(t, int64(150), row.Usage.InputTokens)
+	require.Equal(t, int64(50), row.Usage.CacheReadTokens)
+	require.Equal(t, int64(4), row.Usage.OutputTokens)
+	require.Equal(t, int64(204), row.Usage.TotalTokens)
+	require.False(t, func() bool { _, ok := row.Usage.CacheHitRatio(); return ok }())
+	byDay, err := m.UsageByDayInRange(ctx, 0, time.Now().Add(time.Hour).Unix())
+	require.NoError(t, err)
+	require.NotEmpty(t, byDay)
+	require.Equal(t, int64(1), byDay[0].AmbiguousZeroReadRows)
+}
+
+func TestDetectCacheInvalidations_AmbiguousNativeZeroDoesNotFlag(t *testing.T) {
 	t.Parallel()
 
 	conn, q := cmdtest.NewTestDB(t)
@@ -69,7 +134,7 @@ func TestDetectCacheInvalidations_FlagsWarmToColdTransition(t *testing.T) {
 	})
 	mkNoUsage(t, ctx, m, sess.ID, message.Tool, "tool_result")
 	mkNoUsage(t, ctx, m, sess.ID, message.User, "next question")
-	cold := mkAssistant(t, ctx, m, sess.ID, "cold", message.TokenUsage{
+	ambiguous := mkAssistant(t, ctx, m, sess.ID, "ambiguous zero", message.TokenUsage{
 		InputTokens: 10, CacheCreationTokens: 4000, TotalTokens: 4010,
 		Provider: "anthropic", Model: "claude", CacheSupport: message.CacheSupportNative,
 	})
@@ -78,12 +143,56 @@ func TestDetectCacheInvalidations_FlagsWarmToColdTransition(t *testing.T) {
 	require.NoError(t, err)
 
 	got := detectCacheInvalidations(msgs)
-	require.Len(t, got, 1)
-	require.Equal(t, cold.ID, got[0].MessageID)
-	require.Equal(t, int64(4000), got[0].CacheCreationTokens)
+	require.Empty(t, got, "native zero-read is ambiguous, not a measured cold transition")
+	stored, err := m.Get(ctx, ambiguous.ID)
+	require.NoError(t, err)
+	require.True(t, stored.Usage.CacheReadAmbiguous)
 }
 
-// TestDetectCacheInvalidations_ModelSwitchNotFlagged proves a mid-session
+func TestDetectCacheInvalidations_AmbiguousNativeZeroCannotProveCold(t *testing.T) {
+	t.Parallel()
+
+	_, q := cmdtest.NewTestDB(t)
+	m := message.NewService(q)
+	ctx := context.Background()
+	const sessionID = "warm-ambiguous-zero-native-zero"
+
+	mkAssistant(t, ctx, m, sessionID, "warm", message.TokenUsage{
+		InputTokens: 10, CacheReadTokens: 5000, TotalTokens: 5010,
+		Provider: "anthropic", Model: "claude", CacheSupport: message.CacheSupportNative,
+	})
+	ambiguous := mkAssistant(t, ctx, m, sessionID, "ambiguous zero", message.TokenUsage{
+		InputTokens: 10, CacheCreationTokens: 4000, TotalTokens: 4010,
+		Provider: "anthropic", Model: "claude", CacheSupport: message.CacheSupportNative,
+	})
+	mkAssistant(t, ctx, m, sessionID, "native zero after ambiguous zero", message.TokenUsage{
+		InputTokens: 10, CacheCreationTokens: 3000, TotalTokens: 3010,
+		Provider: "anthropic", Model: "claude", CacheSupport: message.CacheSupportNative,
+	})
+
+	stored, err := m.Get(ctx, ambiguous.ID)
+	require.NoError(t, err)
+	require.True(t, stored.Usage.CacheReadAmbiguous)
+	msgs, err := m.List(ctx, sessionID)
+	require.NoError(t, err)
+	got := detectCacheInvalidations(msgs)
+	require.Empty(t, got, "ambiguous zero read must reset the baseline and cannot be classified as cold or as a cause")
+	// A positive read establishes a measurable warm point, but the next native
+	// zero remains ambiguous and cannot be proven cold.
+	mkAssistant(t, ctx, m, sessionID, "warm again", message.TokenUsage{
+		InputTokens: 10, CacheReadTokens: 5000, TotalTokens: 5010,
+		Provider: "anthropic", Model: "claude", CacheSupport: message.CacheSupportNative,
+	})
+	mkAssistant(t, ctx, m, sessionID, "native zero after warm", message.TokenUsage{
+		InputTokens: 10, CacheCreationTokens: 2000, TotalTokens: 2010,
+		Provider: "anthropic", Model: "claude", CacheSupport: message.CacheSupportNative,
+	})
+	msgs, err = m.List(ctx, sessionID)
+	require.NoError(t, err)
+	got = detectCacheInvalidations(msgs)
+	require.Empty(t, got, "a native zero remains ambiguous even after a measurable positive-read baseline")
+}
+
 // model/provider switch is never flagged: switching legitimately cold-starts
 // a different cache and is not an invalidation.
 func TestDetectCacheInvalidations_ModelSwitchNotFlagged(t *testing.T) {
@@ -147,12 +256,10 @@ func TestDetectCacheInvalidations_IgnoresNonNativeCacheSupport(t *testing.T) {
 	require.Empty(t, got, "non-native cache support must never be flagged, even with the same token pattern")
 }
 
-// TestDetectCacheInvalidations_ShortGapIsNotLikelyTTLExpiry proves the
-// default classification: a warm->cold transition with only a few seconds
-// between the two turns (the shape every other test in this file already
-// produces, back-to-back message creation) is NOT flagged as likely TTL
-// expiry — it stays a genuine invalidation candidate.
-func TestDetectCacheInvalidations_ShortGapIsNotLikelyTTLExpiry(t *testing.T) {
+// TestDetectCacheInvalidations_ShortGapNativeZeroIsAmbiguous proves that a
+// native zero-read row cannot establish a cold transition, even after a warm
+// read and a short gap. The stored zero is ambiguous, not evidence of a miss.
+func TestDetectCacheInvalidations_ShortGapNativeZeroIsAmbiguous(t *testing.T) {
 	t.Parallel()
 
 	conn, q := cmdtest.NewTestDB(t)
@@ -177,18 +284,14 @@ func TestDetectCacheInvalidations_ShortGapIsNotLikelyTTLExpiry(t *testing.T) {
 	require.NoError(t, err)
 
 	got := detectCacheInvalidations(msgs)
-	require.Len(t, got, 1)
-	require.Equal(t, cold.ID, got[0].MessageID)
-	require.False(t, got[0].LikelyTTLExpiry,
-		"a short gap between turns must not be classified as TTL expiry")
+	require.Empty(t, got, "native zero-read is ambiguous and cannot support invalidation or TTL attribution")
+	_ = cold
 }
 
-// TestDetectCacheInvalidations_LongGapIsLikelyTTLExpiry proves the new
-// classification: a warm->cold transition preceded by a gap at or beyond
-// likelyTTLExpiryThreshold (5 minutes, the real Anthropic-style cache TTL)
-// is STILL reported (never silently dropped) but flagged as likely TTL
-// expiry rather than a genuine prefix-change invalidation.
-func TestDetectCacheInvalidations_LongGapIsLikelyTTLExpiry(t *testing.T) {
+// TestDetectCacheInvalidations_LongGapNativeZeroIsAmbiguous proves that even
+// a gap past a provider TTL cannot attribute a native zero-read row to expiry:
+// the stored zero is ambiguous, not evidence of a cold cache.
+func TestDetectCacheInvalidations_LongGapNativeZeroIsAmbiguous(t *testing.T) {
 	t.Parallel()
 
 	conn, q := cmdtest.NewTestDB(t)
@@ -214,10 +317,8 @@ func TestDetectCacheInvalidations_LongGapIsLikelyTTLExpiry(t *testing.T) {
 	require.NoError(t, err)
 
 	got := detectCacheInvalidations(msgs)
-	require.Len(t, got, 1, "a long-gap transition must still be reported, not silently dropped")
-	require.Equal(t, cold.ID, got[0].MessageID)
-	require.True(t, got[0].LikelyTTLExpiry,
-		"a gap past the TTL threshold must be classified as likely TTL expiry")
+	require.Empty(t, got, "native zero-read is ambiguous and cannot support invalidation or TTL attribution")
+	_ = cold
 }
 
 // TestDetectCacheInvalidations_BelowFloorIsNotFlagged confirms the 2048
@@ -296,19 +397,14 @@ func TestDetectCacheInvalidations_UnknownUsageTurnResetsBaseline(t *testing.T) {
 		"an unknown-usage turn between two native turns must not manufacture a phantom invalidation")
 }
 
-// TestDetectCacheInvalidations_TTLThresholdComesFromProviderProfile proves
-// the idle-expiry classification consults the provider's real cache-profile
-// TTL (via the injected lookup) instead of a hardcoded 5 minutes: with a
-// 6-minute gap, a provider whose TTL is 1 minute is classified as likely
-// TTL expiry while one whose TTL is 10 minutes is not — a hardcoded
-// 5-minute threshold answers both the opposite way.
-func TestDetectCacheInvalidations_TTLThresholdComesFromProviderProfile(t *testing.T) {
+// TestDetectCacheInvalidations_TTLDoesNotAttributeAmbiguousNativeZero proves
+// that TTL lookup cannot classify native zero-read rows: without positive cold
+// cache evidence, neither expiry nor a genuine invalidation is observable.
+func TestDetectCacheInvalidations_TTLDoesNotAttributeAmbiguousNativeZero(t *testing.T) {
 	t.Parallel()
 
-	// The production lookup is provauth.PromptCacheTTL; anthropic's profile
-	// TTL is 5 minutes today. Pinning it here keeps this test honest about
-	// the fake lookups below, and makes any future profile change update
-	// this diagnostic's expectations loudly instead of silently.
+	// The profile TTL remains known, but cannot resolve whether a persisted
+	// native zero-read counter was absent or explicitly zero.
 	require.Equal(t, 5*time.Minute, provauth.PromptCacheTTL("anthropic"))
 
 	setup := func(t *testing.T) []message.Message {
@@ -336,33 +432,13 @@ func TestDetectCacheInvalidations_TTLThresholdComesFromProviderProfile(t *testin
 		return msgs
 	}
 
-	t.Run("gap past provider TTL is likely expiry", func(t *testing.T) {
+	t.Run("TTL cannot classify ambiguous zero read", func(t *testing.T) {
 		t.Parallel()
-		got := detectCacheInvalidationsWithLookup(setup(t), func(string) time.Duration {
-			return time.Minute
-		})
-		require.Len(t, got, 1)
-		require.True(t, got[0].LikelyTTLExpiry,
-			"a 6-minute gap past a 1-minute provider TTL is likely expiry; a hardcoded 5-minute threshold would say otherwise")
-	})
-
-	t.Run("gap below provider TTL stays genuine", func(t *testing.T) {
-		t.Parallel()
-		got := detectCacheInvalidationsWithLookup(setup(t), func(string) time.Duration {
-			return 10 * time.Minute
-		})
-		require.Len(t, got, 1)
-		require.False(t, got[0].LikelyTTLExpiry,
-			"a 6-minute gap under a 10-minute provider TTL stays a genuine invalidation; a hardcoded 5-minute threshold would say otherwise")
-	})
-
-	t.Run("unknown TTL must not invent an expiry threshold", func(t *testing.T) {
-		t.Parallel()
-		got := detectCacheInvalidationsWithLookup(setup(t), func(string) time.Duration {
-			return 0
-		})
-		require.Len(t, got, 1)
-		require.False(t, got[0].LikelyTTLExpiry,
-			"a long gap with unknown TTL cannot establish expiry")
+		for _, ttl := range []time.Duration{time.Minute, 10 * time.Minute, 0} {
+			got := detectCacheInvalidationsWithLookup(setup(t), func(string) time.Duration {
+				return ttl
+			})
+			require.Empty(t, got, "native zero-read is ambiguous regardless of provider TTL")
+		}
 	})
 }
