@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/stretchr/testify/require"
 )
@@ -172,4 +174,20 @@ func TestBatchCallIdentityAndHash(t *testing.T) {
 	specA2, err := batchOneItemSpec(inv, newTestCall("call-1", `{"a":1}`), mustCanonical(t, `{"a":1}`))
 	require.NoError(t, err)
 	require.Equal(t, hashA, batchInvocationHash(specA2))
+}
+
+// TestBatchInvocationDirectSpecGolden freezes the complete direct agent spec
+// wire bytes and leaves the SHA-256 value for an operator to fill from the
+// literal preimage with independent hashlib. No generator or test computes it.
+func TestBatchInvocationDirectSpecGolden(t *testing.T) {
+	inv := testInvocation()
+	spec, err := batchOneItemSpec(inv, fantasy.ToolCall{ID: "call-1", Name: "agent", Input: `{"a":1}`}, mustCanonical(t, `{"a":1}`))
+	require.NoError(t, err)
+	raw, err := json.Marshal(spec)
+	require.NoError(t, err)
+	const want = `{"task":{"kind":"agent","payload":{"tool":"agent","tool_call_id":"call-1","session_id":"sess-1","input":{"a":1},"registry_id":"reg-1","policy":{"registry_id":"reg-1","message_id":"msg-1","model_name":"test-model","run_allowlist":{"Restrict":true,"AllowTools":null,"AllowBash":null},"restricted_toolset":"toolset-1"},"agent_depth":0}}}`
+	require.Equal(t, want, string(raw))
+	// Operator: fill this placeholder from the exact literal preimage above
+	// using independent hashlib; do not add a generator or compute in tests.
+	require.Equal(t, "a0230dbf08b488d4e7894fc51ed0989f46c04fdcdc7f415575337e092d2335bb", batchInvocationHash(spec))
 }

@@ -186,6 +186,103 @@ func TestAppBatchSubmitRunCommandParallelAndSequential(t *testing.T) {
 	}
 }
 
+// TestAppBatchAddNestedParentIsRefused characterizes the G4/#273 F1 known-bad
+// CLI contract: the queuecmd add command passes its single <root-or-parent>
+// argument to App.Batch as BOTH positions (`owner.BatchAdd(ctx, args[0],
+// args[0], ...)` in queuecmd batch_cli.go). This test reproduces exactly that
+// same-argument call shape with a nested parent id; the refusal fired here is
+// the very first check in appbatch.BatchAdd — the first argument must resolve
+// to the exact root — so the observed failure is caused by the root-vs-node
+// argument mismatch, not by any terminal-parent condition, and it does not
+// depend on whether the parent is still live: the guard runs before any
+// liveness or terminality check. This is a direct App.BatchAdd call, not the
+// actual CLI command, and the test makes no claim about the engine's async
+// command timing. Nested insertion by parent id, which the command's help
+// text advertises, is unreachable through the CLI today.
+func TestAppBatchAddNestedParentIsRefused(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	echo := func(label string) jobbatch.Spec {
+		command, program := []string{"/c", "echo", label}, "cmd"
+		if runtime.GOOS != "windows" {
+			program = "sh"
+			command = []string{"-c", "echo " + label}
+		}
+		return jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+			"tool": "run_command", "input": map[string]any{"program": program, "args": command},
+		})}}
+	}
+	nested := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("seed")}}}
+	root, err := a.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{nested}}})
+	require.NoError(t, err)
+	// Deliberately no BatchWait, and BatchRelease is deferred until after the
+	// add attempt: the exact-root guard fires regardless of parent liveness,
+	// so this test does not rely on (or characterize) the engine's async
+	// command timing.
+	items := []jobbatch.Spec{{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{echo("added")}}}}
+	err = a.BatchAdd(ctx, root+".1", root+".1", items)
+	require.EqualError(t, err, "first add argument must identify exact root",
+		"KNOWN-BAD today: the CLI passes the parent id to both positions, and BatchAdd refuses any first argument that is not the exact root")
+	_ = a.BatchRelease(ctx, sess.ID, root)
+}
+
+// TestAppBatchResultOmitsEmptyProcessOutput characterizes the G4/#273 F2
+// CLI output contract. The successful shell command produces no captured
+// process output, so BatchResult omits its output-map entry. This is distinct
+// from run_command's tool response, which normalizes empty output to
+// BashNoOutput ("no output"). Leaf identity is deterministic: sequential mode
+// fixes the silent leaf as root+.1 and the loud leaf as root+.2.
+func TestAppBatchResultOmitsEmptyProcessOutput(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	silent := jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+		"tool": "run_command", "input": map[string]any{"program": "cmd", "args": []string{"/c", "exit", "0"}},
+	})}}
+	loud := jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
+		"tool": "run_command", "input": map[string]any{"program": "cmd", "args": []string{"/c", "echo", "loud"}},
+	})}}
+	if runtime.GOOS != "windows" {
+		silent.Task.Payload = mustJSON(t, map[string]any{"tool": "run_command", "input": map[string]any{"program": "sh", "args": []string{"-c", "exit 0"}}})
+		loud.Task.Payload = mustJSON(t, map[string]any{"tool": "run_command", "input": map[string]any{"program": "sh", "args": []string{"-c", "echo loud"}}})
+	}
+	// Sequential mode pins the leaf order: root+.1 is the silent leaf,
+	// root+.2 the loud one.
+	root, err := a.BatchSubmit(ctx, sess.ID, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeSequential, Items: []jobbatch.Spec{silent, loud}}})
+	require.NoError(t, err)
+	_, err = a.BatchWait(ctx, sess.ID, root)
+	require.NoError(t, err)
+	nodes, outputs, err := a.BatchResult(ctx, sess.ID, root)
+	require.NoError(t, err)
+	states := map[string]string{}
+	for _, node := range nodes {
+		if node.Kind == "task" {
+			states[node.NodeID] = node.State
+		}
+	}
+	require.Len(t, states, 2)
+	for _, id := range []string{root + ".1", root + ".2"} {
+		require.Equal(t, string(jobbatch.StateCompleted), states[id], "both leaves completed")
+	}
+	// Exact bytes with platform-native line endings preserved.
+	expectedLoud := "loud\n"
+	if runtime.GOOS == "windows" {
+		expectedLoud = "loud\r\n"
+	}
+	require.Equal(t, expectedLoud, outputs[root+".2"], "the loud leaf's output is retrieved with its exact line ending")
+	_, silentOutputPresent := outputs[root+".1"]
+	require.False(t, silentOutputPresent, "a successful empty process output is absent from the output map, not present with an empty value")
+	require.Contains(t, outputs, root+".2", "non-empty process output has an output-map entry")
+	require.NoError(t, a.BatchRelease(ctx, sess.ID, root))
+}
+
 type batchCLIOutcome struct {
 	id, state, code, summary, envelope string
 }
