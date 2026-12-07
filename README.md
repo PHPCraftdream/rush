@@ -592,12 +592,18 @@ The separate opt-in strict capture check is not a sixth legacy mode: use `rush r
 
 `--json` writes the stored bytes exactly (no re-marshalling); `--field`
 prints string values raw (no quotes) and other types as JSON;
-`--history` lists timestamped archived envelopes for the session with
-their exit reason and review verdict (mutually exclusive with the other
-modes; it requires a session id — envelope paths are refused). Output is
+`--history` lists timestamped archived envelopes whose filename matches the
+session and has a timestamp-valid stamp, reporting metadata only for each
+match — its timestamp, plus `exit_reason` and `review_verdict` when the
+envelope loads, or `unreadable` when it does not. It never prints envelope
+contents. This mode is mutually exclusive with the other modes: it
+requires a session ID and refuses envelope paths. Output is
 always raw UTF-8 bytes on stdout regardless of the Windows console code page
-(Go performs no ANSI/OEM transcoding on `os.Stdout`). Exit codes: 0 = envelope
-read, non-zero = not found or not valid JSON.
+(Go performs no ANSI/OEM transcoding on `os.Stdout`). Exit codes: 0 =
+envelope read, non-zero = not found or not valid JSON. For `--history` only:
+0 = at least one timestamp-valid matching envelope was found (even if every
+such envelope failed to load), non-zero = no matching timestamp-valid
+envelopes or another lookup error.
 
 `rush run --findings-from <session-id|path>` appends a `## Findings from
 previous review` block (verdict, review text, warnings) read from another
@@ -1237,13 +1243,16 @@ section for the two things a rename tool cannot fix by itself:
   `*-init` commands install new rush-named files alongside them but never
   touch the old ones, so cleanup is a separate, explicit step.
 
-Instead of running all 10 `*-init`/`*-del` commands by hand, `rush
-cli-refresh` runs each tool's del-then-init pair back to back for all 5
-integrations at once (local dir by default, `--recursive [root]` for a
-directory tree, or `--global`; supports `--dry-run` too). For Codex, that
+`rush cli-refresh` performs del-then-init for the 5 integrations as one
+refresh (local dir by default, `--recursive [root]` for a directory tree, or
+`--global`; supports `--dry-run` too). It is not identical to running each
+tool's standalone `*-del`/`*-init` pair: for Claude the refresh writes and
+removes only the `/rush` and `/rush-fallback` commands, leaving `/wrush` and
+`/wcrush` alone, while its delete step also removes Rush-owned legacy `crush`
+and `crush-fallback` entries (when they carry either the Rush ownership sentinel or the legacy
+crush ownership sentinel). For Codex, the
 refresh includes all four delegation Skills: `rush`, `rush-fallback`,
-`wrush` and `wcrush`; for Claude it covers only the `/rush` and
-`/rush-fallback` commands, and for Gemini, Grok and Qwen only the
+`wrush` and `wcrush`; Gemini, Grok and Qwen cover only the
 `rush`/`rush-fallback` pair.
 
 Also update scripts that reference the old names directly: commands like
