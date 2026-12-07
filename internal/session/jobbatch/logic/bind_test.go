@@ -115,7 +115,7 @@ func TestV4CycleWitnessDeterministic(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Bind(tc.items, 0)
-			d := wantDiag(t, err, "dependency_cycle", "items", -1)
+			d := wantDiag(t, err, "dependency_cycle", "items", 0) // cycle witness lives in Feature; graph errors carry offset 0
 			if d.Feature != tc.witness {
 				t.Fatalf("first assertion (%s): witness %q, want %q", tc.first, d.Feature, tc.witness)
 			}
@@ -137,7 +137,7 @@ func TestV4CycleWitnessDeterministic(t *testing.T) {
 			{Name: "b", Needs: []string{"c"}},
 			{Name: "c", Needs: []string{"b"}},
 		}, 0)
-		d := wantDiag(t, err, "dependency_cycle", "items", 1) // witness starts at index 1 (b)
+		d := wantDiag(t, err, "dependency_cycle", "items", 0) // graph errors carry offset 0
 		if d.Feature != "b->c->b" {
 			t.Fatalf("first assertion: witness %q, want b->c->b", d.Feature)
 		}
@@ -299,15 +299,28 @@ func TestBindCompilesProgramsAndGate(t *testing.T) {
 // past it rejected (edges, items and definition-bytes subtests each).
 func TestB1GraphBoundaries(t *testing.T) {
 	t.Run("items", func(t *testing.T) {
-		for _, n := range []int{MaxItems - 1, MaxItems, MaxItems + 1} {
+		// The design ceiling is pinned (256) so a production MaxItems
+		// mutation is red at the exact boundary: exact-limit acceptance or
+		// one-over rejection is the first failing assertion.
+		const ceiling = 256
+		if MaxItems != ceiling {
+			t.Fatalf("first assertion: MaxItems mutated: %d, want %d", MaxItems, ceiling)
+		}
+		for _, n := range []int{ceiling - 1, ceiling, ceiling + 1} {
 			items := make([]Item, n)
 			_, err := Bind(items, 0)
-			if want := n > MaxItems; (err != nil) != want {
+			if want := n > ceiling; (err != nil) != want {
 				t.Fatalf("first assertion: items=%d err=%v want=%v", n, err, want)
 			}
 		}
 	})
 	t.Run("edges", func(t *testing.T) {
+		// Design ceilings pinned: a MaxEdges or MaxNeeds mutation must be
+		// red before any fixture is generated.
+		const pinEdges, pinNeeds = 1024, 32
+		if MaxEdges != pinEdges || MaxNeeds != pinNeeds {
+			t.Fatalf("first assertion: ceilings mutated: MaxEdges=%d MaxNeeds=%d, want %d/%d", MaxEdges, MaxNeeds, pinEdges, pinNeeds)
+		}
 		// Fixtures are generated from the production/design limits (MaxEdges,
 		// MaxNeeds); the generator's own edge count is asserted before Bind so
 		// a miscounted fixture cannot silently pass — including the
@@ -367,21 +380,87 @@ func TestB1GraphBoundaries(t *testing.T) {
 	// must be accepted". Mutation RC: the caller keeps ownership of every If
 	// string; Bind snapshots them.
 	t.Run("definition-bytes-measured", func(t *testing.T) {
-		target := 2027
-		pred := "true" + strings.Repeat(" ", target-len("true")) // bool, 2027 bytes
-		build := func(n int) []Item {
+		// Exact-boundary fixture derived from MaxDefinitionBytes: 128 legal
+		// bool predicates (a "true" literal padded with trailing spaces to a
+		// per-item length) sized so the measured wire document is EXACTLY
+		// the ceiling. The base minimal-length document is measured first;
+		// the leftover bytes are distributed evenly with the remainder on
+		// the first predicate. First assertion: the produced length must
+		// equal the ceiling and Bind must accept it; one extra space must
+		// measure ceiling+1 and be rejected. Total fixture memory stays
+		// well under 1 MiB.
+		const n = 128
+		base := make([]Item, n)
+		for i := range base {
+			base[i] = Item{Name: fmt.Sprintf("x%d", i), If: s("true")}
+		}
+		minBytes, st := definitionDocBytes(base)
+		if st != wireOK {
+			t.Fatalf("first assertion: base measurement failed (st=%v)", st)
+		}
+		per := (MaxDefinitionBytes - minBytes) / n
+		rem := (MaxDefinitionBytes - minBytes) % n
+		build := func(extra int) []Item {
 			items := make([]Item, n)
+			for i := range items {
+				length := 4 + per // "true" plus padding
+				if i < rem {
+					length++
+				}
+				if i == 0 {
+					length += extra
+				}
+				src := "true" + strings.Repeat(" ", length-4)
+				items[i] = Item{Name: fmt.Sprintf("x%d", i), If: &src}
+			}
+			return items
+		}
+		items := build(0)
+		measured, st := definitionDocBytes(items)
+		if st != wireOK || measured != MaxDefinitionBytes {
+			t.Fatalf("first assertion: measured %d (st=%v), want exactly %d", measured, st, MaxDefinitionBytes)
+		}
+		if _, err := Bind(items, 0); err != nil {
+			t.Fatalf("first assertion: exact-ceiling fixture rejected: %v", err)
+		}
+		over := build(1)
+		// definitionDocBytes refuses past the ceiling (it returns 0 and
+		// wireTooLarge), so the over-size is measured by the independent
+		// reference encoder.
+		if got := len(refDefinitionJSON(t, over)); got != MaxDefinitionBytes+1 {
+			t.Fatalf("first assertion: over fixture measured %d, want exactly %d", got, MaxDefinitionBytes+1)
+		}
+		_, err := Bind(over, 0)
+		wantDiag(t, err, "limit_definition_bytes", "items", -1)
+		// Separate over-limit case: 129 near-2KiB predicates (~263KiB)
+		// exceed the ceiling without any huge generator.
+		pred := "true" + strings.Repeat(" ", 2027-4)
+		build129 := func(m int) []Item {
+			items := make([]Item, m)
 			for i := range items {
 				src := pred
 				items[i] = Item{Name: fmt.Sprintf("x%d", i), If: &src}
 			}
 			return items
 		}
-		if _, err := Bind(build(128), 0); err != nil {
-			t.Fatalf("first assertion: 128 x %d-byte predicates rejected: %v", target, err)
+		if _, err := Bind(build129(129), 0); err == nil {
+			t.Fatal("first assertion: 129 near-2KiB predicates must be rejected")
 		}
-		_, err := Bind(build(129), 0)
-		wantDiag(t, err, "limit_definition_bytes", "items", -1)
+	})
+	// Empty definitions are zero bytes: nothing is charged against the
+	// budget, not even the versioned envelope. RC mutation (family:
+	// definition wire): charging the envelope for nil/empty items — first
+	// assertion: definitionDocBytes(nil) must be (0, wireOK).
+	t.Run("definition-bytes-empty", func(t *testing.T) {
+		if got, st := definitionDocBytes(nil); got != 0 || st != wireOK {
+			t.Fatalf("first assertion: nil items measured %d (st=%v), want 0/wireOK", got, st)
+		}
+		if got, st := definitionDocBytes([]Item{}); got != 0 || st != wireOK {
+			t.Fatalf("first assertion: empty items measured %d (st=%v), want 0/wireOK", got, st)
+		}
+		if _, err := Bind(nil, MaxDefinitionBytes-1); err != nil {
+			t.Fatalf("first assertion: nil items at ceiling-1 cumulative rejected: %v", err)
+		}
 	})
 	// Cumulative Add semantics: the passed value counts as prior usage and
 	// Bind adds the exact measured current definitions; exact boundary at
@@ -409,7 +488,14 @@ func TestB1GraphBoundaries(t *testing.T) {
 	// does not pin the wire punctuation; the declared shape here is the
 	// package's own versioned contract.
 	t.Run("definition-bytes-reference-encoding", func(t *testing.T) {
-		quote := "a\"b\\c\nd\te\x01f\u2028g\u2029h«"
+		// The If fixture must be a legal boolean predicate: literal
+		// equality of two identical single-quoted strings carrying the
+		// JSON-escape stress characters — a double quote, an escaped
+		// backslash, raw backspace (\b) and form feed (\f) controls and
+		// the U+2028/U+2029 separators. encoding/json escapes backspace
+		// and form feed as the two-byte sequences \b and \f, so the
+		// reference comparison pins jsonStrLen's byte budget for them.
+		quote := `'a"b\\c` + "\bd\f\u2028e\u2029" + `' == 'a"b\\c` + "\bd\f\u2028e\u2029" + `'`
 		items := []Item{
 			{Name: "plain"},
 			{Name: "seq", Sequential: true},
@@ -433,13 +519,22 @@ func TestB1GraphBoundaries(t *testing.T) {
 		if !strings.HasPrefix(string(want), definitionWirePrefix) || !strings.HasSuffix(string(want), definitionWireSuffix) {
 			t.Fatal("first assertion: reference shape lacks the versioned wire envelope")
 		}
+		// Bind compiles every predicate, and the lexer rejects raw control
+		// bytes, so the cumulative guard is checked on a legal twin of the
+		// definition (the control bytes stay in the encoder-only check above).
+		legalQuote := `'a"b\\c' == 'a"b\\c'`
+		legal := append([]Item(nil), items...)
+		legal[3].If = &legalQuote
+		ln, lst := definitionDocBytes(legal)
+		if lst != wireOK || ln != len(refDefinitionJSON(t, legal)) {
+			t.Fatalf("first assertion: legal twin counter %d (st=%v) != reference %d", ln, lst, len(refDefinitionJSON(t, legal)))
+		}
 		// Cumulative guard uses the same exact measurement.
-		if _, err := Bind(items, MaxDefinitionBytes-n); err != nil {
+		if _, err := Bind(legal, MaxDefinitionBytes-ln); err != nil {
 			t.Fatalf("first assertion: exact cumulative fit rejected: %v", err)
 		}
-		if _, err := Bind(items, MaxDefinitionBytes-n+1); err == nil {
-			t.Fatal("first assertion: one byte over must reject")
-		}
+		_, err := Bind(legal, MaxDefinitionBytes-ln+1)
+		wantDiag(t, err, "limit_definition_bytes", "items", -1)
 	})
 	// Invalid UTF-8 in any measured field is rejected as a typed diagnostic,
 	// never silently counted or replaced. RC mutation (family: definition

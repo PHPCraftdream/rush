@@ -330,8 +330,11 @@ func jsonStrLen(s string) (int, wireStatus) {
 	n := len(s) + 2 // closing quotes
 	for i := 0; i < len(s); i++ {
 		switch c := s[i]; {
-		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t':
-			n++ // two-byte escape
+		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' ||
+			c == '\b' || c == '\f':
+			// encoding/json escapes each of these as a two-byte sequence
+			// (\b and \f are spelled \\b and \\f, not \\u00xx).
+			n++
 		case c < 0x20:
 			n += 5 // \u00xx
 		}
@@ -357,6 +360,11 @@ const (
 // (<= MaxNeeds) before calling: this scan walks all caller-provided needs.
 func definitionDocBytes(items []Item) (int, wireStatus) {
 	var st wireStatus
+	// No definitions submitted: nothing is charged against the byte budget,
+	// not even the versioned envelope (0 bytes, wireOK).
+	if len(items) == 0 {
+		return 0, wireOK
+	}
 	// step accumulates x into n; a failure freezes n (already <= the
 	// ceiling) and latches the first non-ok status.
 	step := func(n, x int, s wireStatus) int {

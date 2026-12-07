@@ -243,9 +243,10 @@ func laterFieldFlags(it *Item) []laterFieldFlag {
 		{"env", "env", it.Env},
 		{"inputs", "inputs", it.Inputs},
 		{"outputs", "outputs", it.Outputs},
-		// Exports keeps its own feature label ("exports") and field path;
-		// the lane test asserts the distinct availability label.
-		{"exports", "exports", it.Exports},
+		// Exports labels the `outputs` feature per design §3 (producer/
+		// consumer outputs, one feature); its field path stays `.exports`,
+		// and `needs.x.exports.k` likewise carries the outputs feature.
+		{"exports", "outputs", it.Exports},
 	}
 }
 
@@ -337,7 +338,7 @@ func renderCycle(items []Item, seg []int) string {
 	}
 	var b strings.Builder
 	first := ""
-	for k := 0; k <= len(seg); k++ {
+	for k := 0; k < len(seg); k++ {
 		v := seg[(minPos+k)%len(seg)]
 		name := items[v].Name
 		if name == "" {
