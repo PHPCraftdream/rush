@@ -117,6 +117,7 @@ var queueListCmd = &cobra.Command{
 	Use:   "list",
 	Args:  cobra.NoArgs,
 	Short: "List queue tasks",
+	Long:  `List queue tasks, optionally filtered by --status (pending, running, done, failed, cancelled; exact match); --json prints one JSON object per task.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		status, _ := cmd.Flags().GetString("status")
 		asJSON, _ := cmd.Flags().GetBool("json")
@@ -160,6 +161,7 @@ var queueListCmd = &cobra.Command{
 var queueShowCmd = &cobra.Command{
 	Use:   "show <task-id>",
 	Short: "Show details of a single queue task",
+	Long:  `Print one queue task's details (prompt, role, limits, status, results) by id. The prompt line is truncated to 200 characters.`,
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		a, err := cmdkit.SetupAppLite(cmd)
@@ -375,6 +377,7 @@ reason) are written back to the queue.`,
 var queueRmCmd = &cobra.Command{
 	Use:   "rm <task-id>",
 	Short: "Remove a task from the queue",
+	Long:  `Delete a queue task by id so ` + "`rush queue run`" + ` will no longer claim it. Only tasks in pending, done, failed or cancelled status are deleted; a running task is left in place.`,
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		a, err := cmdkit.SetupAppLite(cmd)
@@ -396,6 +399,7 @@ var queueClearCmd = &cobra.Command{
 	Use:   "clear",
 	Args:  cobra.NoArgs,
 	Short: "Clear tasks from the queue",
+	Long:  `Delete queue tasks from the store. By default this deletes the pending, done, failed and cancelled tasks and leaves running tasks alone; with --status it deletes only the tasks whose status matches that exact status.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		status, _ := cmd.Flags().GetString("status")
 
@@ -578,7 +582,7 @@ func NewQueueCmd() *cobra.Command {
 		queueAddCmd.Flags().Duration("timeout", 0, "Timeout for the run (e.g. 10m)")
 		queueAddCmd.Flags().String("prompt-file", "", "Read prompt from this file instead of stdin")
 
-		queueListCmd.Flags().String("status", "", "Filter by status: pending|running|done|failed|all")
+		queueListCmd.Flags().String("status", "", "Filter by status: pending|running|done|failed|cancelled")
 		queueListCmd.Flags().Bool("json", false, "Emit NDJSON (one object per line)")
 
 		queueRunCmd.Flags().Int("concurrent", 1, "Number of tasks to run concurrently")

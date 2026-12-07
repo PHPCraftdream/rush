@@ -302,7 +302,9 @@ func newLockListCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List machine-wide locks and stuck-holder diagnostics",
-		Args:  cobra.NoArgs,
+		Long: `List machine-wide command locks with their current holder, quarantined
+stuck holders, and waiters. Read-only: it never modifies a lock.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			entries, err := machinelock.List()
 			if err != nil {

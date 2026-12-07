@@ -20,15 +20,31 @@ type customRoleView struct {
 }
 
 func newRolesCmd() *cobra.Command {
-	command := &cobra.Command{Use: "roles", Short: "Manage custom model roles and optional tool restrictions", Args: cobra.NoArgs}
+	command := &cobra.Command{
+		Use: "roles", Short: "Manage custom model roles and optional tool restrictions", Args: cobra.NoArgs,
+		Long: "Create, inspect, and remove named custom roles. A custom role maps a name to a model\n" +
+			"(atom or provider/model[@effort], set with `rush roles set`) and an optional tool-pattern\n" +
+			"restriction. Select a custom role for a run with `--role <exact name>` (see `rush run --help`).\n\n" +
+			"Commands: set, list, show, remove. Scope is global by default; --scope global|local, --global\n" +
+			"or --local choose which configuration a subcommand reads or writes.",
+	}
 	command.PersistentFlags().String("scope", "", "Configuration scope: global or local")
 	command.PersistentFlags().Bool("global", false, "Use the global configuration")
 	command.PersistentFlags().Bool("local", false, "Use the local configuration")
 	command.PersistentFlags().Bool("json", false, "Print machine-readable JSON")
 	command.AddCommand(
-		&cobra.Command{Use: "list", Short: "List custom roles and their effective source", Args: cobra.NoArgs, RunE: runCustomRolesRead},
-		&cobra.Command{Use: "show <name>", Short: "Show a custom role", Args: cobra.ExactArgs(1), RunE: runCustomRolesRead},
-		&cobra.Command{Use: "remove <name>", Short: "Remove a scoped role definition; lower scopes may become effective", Args: cobra.ExactArgs(1), RunE: runCustomRoleRemove},
+		&cobra.Command{
+			Use: "list", Short: "List custom roles and their effective source", Args: cobra.NoArgs, RunE: runCustomRolesRead,
+			Long: "Print the configured custom roles with their model, tools restriction, and where each is\ndefined (local, global, or inherited). By default the effective merged set is printed;\nwith --scope, --global or --local only that scope's definitions are shown.",
+		},
+		&cobra.Command{
+			Use: "show <name>", Short: "Show a custom role", Args: cobra.ExactArgs(1), RunE: runCustomRolesRead,
+			Long: "Print one custom role by exact name — its model, tools restriction and effective scope.\nFails when the role is not configured.",
+		},
+		&cobra.Command{
+			Use: "remove <name>", Short: "Remove a scoped role definition; lower scopes may become effective", Args: cobra.ExactArgs(1), RunE: runCustomRoleRemove,
+			Long: "Delete the custom role definition at the chosen scope. If the same name is also defined at a\nlower scope, that lower definition becomes effective again.",
+		},
 	)
 	set := &cobra.Command{
 		Use: "set <name> <provider/model[@effort]>", Short: "Create or update a custom role", Args: cobra.ExactArgs(2), RunE: runCustomRoleSet,

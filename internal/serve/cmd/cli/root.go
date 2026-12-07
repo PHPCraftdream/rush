@@ -64,11 +64,14 @@ a correction into the next step while keeping everything produced so far.
 Companion CLI subcommands for scripting and CI:
   - ` + "`rush run`" + `             one-shot prompt; --session, --timeout, --max-cost,
                           --max-tokens, --on-finish, --json.
-  - ` + "`rush sessions`" + `        list / show / delete / last / tail / locks / watch /
-                          pick / grep / cost / diff / tree / fork / cancel / gc / compact.
+  - ` + "`rush sessions`" + `        list / show / delete / reset / last / tail / locks /
+                          watch / pick / status / why / jobs / audit / grep /
+                          diff / cost / cache / fork / cancel / inject /
+                          tree / gc / expire / purge / kill / reap / compact.
   - ` + "`rush queue`" + `           batch task queue — add / list / run / rm / clear / show.
-  - ` + "`rush models`" + `          use / list / set / unset — atom-based model selection
-                          with short codes (o3x, s2h, hl, etc.).
+  - ` + "`rush models`" + `          use / list / state / unset / bump / efforts /
+                          cache — atom-based model selection with
+                          short codes (o3x, s2h, hl, etc.).
   - ` + "`rush claude-init`" + `     install /rush, /rush-fallback, /wrush and /wcrush
                           slash-commands into ~/.claude/commands/ (global
                           by default; --local/--cwd selects a project).
@@ -78,6 +81,16 @@ Companion CLI subcommands for scripting and CI:
   - ` + "`rush ping`" + `            health-check (verify API connectivity).
   - ` + "`rush stop`" + `            temporarily refuse new run/lock-run work.
   - ` + "`rush lock`" + ` / ` + "`rush unlock`" + ` protect or restore settings.
+
+Full inventory of registered commands (see each command's --help for
+details; the bullets above only highlight the scripting/CI ones):
+  api, batch, claude-del, claude-init, cli-refresh, codex-del,
+  codex-init, dirs, gemini-del, gemini-init, grok-del, grok-init, lock,
+  login, logs, mcp, migrate, models, omp-del, omp-init, opencode-del,
+  opencode-init, ping, ping-fast, projects, providers, ps, queue,
+  qwen-del, qwen-init, result, roles, run, schema, serve, sessions, stats,
+  stop, system-prompt, tokens, unlock, update-providers, verify, web,
+  worktree.
 
 See the FLAGS section below for every top-level flag (--color-scheme,
 --cwd, --data-dir, --debug, ...) — each is documented once, on its own
@@ -100,16 +113,16 @@ rush --debug --cwd /path/to/project
 rush --data-dir /path/to/custom/.rush
 
 # Non-interactive one-shot prompt (see "rush run --help" for more)
-rush run "Summarise the changes on this branch"
+rush run --role smart "Summarise the changes on this branch"
 
 # Pipe stdin into a one-shot prompt
-cat README.md | rush run "Make this more glamorous" > GLAMOROUS_README.md
+cat README.md | rush run --role smart "Make this more glamorous" > GLAMOROUS_README.md
 
 # With cost cap and timeout (900 = 900 seconds)
-rush run --max-cost 0.50 --max-tokens 100k --timeout 900 "refactor storage"
+rush run --role smart --max-cost 0.50 --max-tokens 100k --timeout 900 "refactor storage"
 
 # Idempotent CI invocation with structured output
-rush run --session "pr-42" --json "Review the diff" | jq .final_text
+rush run --role smart --session "pr-42" --json "Review the diff" | jq .final_text
 
 # Session management
 rush sessions list                    # list all sessions

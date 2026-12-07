@@ -488,8 +488,13 @@ func updateAllProviders(a *app.App) error {
 
 var providersEnableCmd = &cobra.Command{
 	Use:   "enable <id>",
-	Short: "Enable a provider and refresh its model list",
-	Args:  cobra.ExactArgs(1),
+	Short: "Enable a provider (does not refresh its model list; fetch-models is read-only, update stores)",
+	Long: `Clear providers.<id>.disable in the chosen scope (--global default, --local)
+and report when the provider is already enabled. This does not touch the
+provider's model list: "rush providers fetch-models <id>" queries the
+provider's API live and is read-only, while "rush providers update <id>"
+fetches the list and stores it on the provider entry.`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		scope, err := cmdkit.ScopeFromFlags(cmd, config.ScopeGlobal)
 		if err != nil {
@@ -524,7 +529,10 @@ var providersEnableCmd = &cobra.Command{
 var providersDisableCmd = &cobra.Command{
 	Use:   "disable <id>",
 	Short: "Disable a provider",
-	Args:  cobra.ExactArgs(1),
+	Long: `Set providers.<id>.disable = true in the chosen scope (--global default,
+--local), which hides the provider and its models from selection; use
+"rush providers enable <id>" to undo it.`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		scope, err := cmdkit.ScopeFromFlags(cmd, config.ScopeGlobal)
 		if err != nil {
