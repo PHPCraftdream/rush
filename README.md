@@ -50,12 +50,11 @@ Typical ways people actually use it:
   CLI and its JSON contract are what this project is actually built
   around.
 
-If what you actually want is a polished terminal UI for a human to
-chat with an agent in, that's [upstream `charmbracelet/crush`](https://github.com/charmbracelet/crush)
-— this repository started as a fork of it and has since diverged
-substantially in that direction (no TUI, no upstream server model,
-different provider/session engine). See `CHANGELOG.fork.md` for the
-full list of what changed and why.
+This repository began as a fork of the terminal-UI project
+[`charmbracelet/crush`](https://github.com/charmbracelet/crush). This README
+documents Rush's current behavior; someone seeking a terminal UI may look
+at charmbracelet/crush. See `CHANGELOG.fork.md` for this repository's documented
+changes.
 
 ## What this fork actually is
 
@@ -88,23 +87,15 @@ companion. Every divergence below follows from that single repositioning:
 The browser UI is the second-class entry point for humans peeking in,
 the orchestrator-facing CLI is first-class.
 
-| Area | Upstream | This fork |
-| ---- | -------- | --------- |
-| Primary user | Human in a terminal | Another agent (LLM, CI, orchestrator) calling the CLI |
-| Front-end | Bubble Tea TUI (removed; the old `internal/ui/` tree no longer exists) | React/Tailwind SPA in `web/`, embedded via `go:embed`. Optional. |
-| Transport | REST `/v1/...` over Unix socket / Windows named pipe | WebSocket `/ws` over TCP loopback (single embedded server) |
-| Auth | None (local-socket trust) | Token-based, see `internal/serve/server/apiauth/ui_auth.go` |
-| Sessions | One model per agent role, set globally | Per-session model overrides + per-session system prompt, all persisted in SQLite |
-| Permissions | In-memory rules during a TUI run | Persistent per-session rules in SQLite; cross-process visible |
-| Parallel runs | Not a target | Separate sessions with shared data; session locks and SQLite protect store state, not overlapping workspace-file edits (use separate worktrees or another isolation boundary). |
-| `crush run` | Single-shot quick fire | Wrapper-friendly: `--role`, `--session` get-or-create, `--json`/`--format`/`--agents`/`--timeout`/`--stream`, JSON-envelope validation, `assistant_notes`, fallback error messages |
-| CLI providers | Limited bridge | npx Claude Code, Gemini CLI, Codex CLI, MCP bridge for external tools, session resume for Anthropic prompt caching; Haiku atoms: `haiku` (top, Haiku 5.5), `h1*` (Haiku 4.5, 200k ctx), effort suffixes `low`–`max` |
-| Web UI features | n/a | Slash-command + skill autocomplete, dark/light theme, pinned messages, fork-session button, MCP/provider management modals, file/image attachments |
+| Area | This Rush repo |
+| ---- | -------------- |
+| Primary interface | CLI for orchestrators and a browser UI for humans. |
+| Web transport | Listener mounts depend on configured surfaces; the default `rush serve` listener mounts WebSocket `/ws` and REST `/api/v1/...`. `rush web` uses WebSocket `/ws` and the UI, without REST. |
+| Sessions | Per-session model overrides and system prompts are persisted in SQLite. |
+| Parallel runs | Separate sessions can share data; session/store coordination does not isolate workspace-file edits. |
 
 The full per-file decision log lives in [`CHANGELOG.fork.md`](./CHANGELOG.fork.md).
-That document is also the survival guide for merging upstream `main`
-into the fork — every divergence is annotated with a `// Fork patch:`
-comment in the code so conflicts surface at the right line.
+It records the decisions and history of this repository's divergence.
 
 ## Batch runtime rollout and data
 
@@ -160,17 +151,31 @@ POSIX-compatible shell (`mvdan.cc/sh`): bash-compatible syntax on every
 platform including Windows, with forward-slash paths recommended for
 portability. How the guard policy applies differs by surface:
 
-- **Agent shell tool** — uses the embedded `mvdan.cc/sh` interpreter with
-  the full guard policy: a fixed command policy refuses recursive and
-  dangerous invocations outright — launching another AI-agent CLI, browsers,
-  downloaders, package managers, and service/system control
-  (`agentguard.CheckAll` plus `shell.CommandBlocked`).
+- **Agent shell tool** — commands are always passed through the
+  preflight guard policy first: a fixed command policy refuses recursive
+  and dangerous invocations outright — launching another AI-agent CLI,
+  browsers, downloaders, package managers, and service/system control
+  (`agentguard.CheckAll` plus `shell.CommandBlocked`). Commands that
+  pass the guards execute as ordinary shell commands in the embedded
+  `mvdan.cc/sh` interpreter — except for the `permissions.run.lock_wrap`
+  machine-lock path described below, which bypasses the interpreter.
 - **Hooks** — also run through the same embedded POSIX shell (`shell.Run`),
   but `BlockFuncs` are intentionally omitted: hooks are NOT covered by that
   command guard policy.
 - **`--on-finish`** — does not use the embedded shell or the guard policy at
   all; it runs via the OS shell (`cmd /c` on Windows, `bash -c` elsewhere)
   with a 30-second timeout.
+
+Foreground commands that survive those preflight guards may still be
+re-routed before execution: when the config sets
+`permissions.run.lock_wrap` patterns (loaded at app start), a
+**foreground, non-background command matching a pattern** is launched
+through the machine-lock executor instead of the shell — the command is
+parsed into a simple literal argv and executed directly
+(`lockwrap.RunLockedCommand` → `platform.Command`), with no interpreter
+in between. Retained-shell and explicitly backgrounded commands stay
+unwrapped; a command that is not parseable as a simple literal command
+is refused rather than silently unwrapped.
 
 ## Security — `rush run` permissions
 
@@ -201,8 +206,8 @@ rush web --port 8080 --no-open      # for a remote workstation
 ```
 
 A long-lived process. Sessions live in `.rush/rush_store_v1.db`; the UI loads
-the React bundle from inside the binary, the WebSocket is local-only +
-token-authed. This replaces upstream's TUI.
+the React bundle from inside the binary, and the WebSocket is local-only +
+token-authed.
 
 ### 2. `rush run` — the orchestration CLI (the main thing)
 
@@ -326,7 +331,8 @@ jq -r '.error' "$out"         # error.message if non-success
   worktree is reused), the run's output is mirrored into
   `<main>/.rush/stdin/<session>.{out,err}` so results survive
   `rush worktree remove`, and `rush worktree list|remove` manage the
-  worktrees. Incompatible with `--cwd` and `--data-dir`. See
+  worktrees. Incompatible with `--cwd`; `--data-dir` is accepted (see
+  the flag-conflicts note below). See
   [Worktree delegation](#worktree-delegation-worktree) below and
   [docs/worktree-run.md](docs/worktree-run.md).
 
@@ -351,8 +357,11 @@ rush worktree remove "task-a"
 
 The redirection above is optional: stdout (the `--json` envelope, or
 the terse final answer) and everything on stderr are ALSO mirrored
-into `<main>/.rush/stdin/task-a.{out,err}` (each capped at the last
-8 MiB), so results survive `rush worktree remove`.
+into `<main>/.rush/stdin/<session>.{out,err}` (each capped at the last
+8 MiB), so results survive `rush worktree remove`. A run that produced
+no stdout leaves the previous latest `<session>.out` in place (only the
+captured stderr tail is refreshed into `<session>.err`); archived
+envelopes remain readable via `rush result <session-id> --history`.
 
 - **Slug rules & containment** — the slug must match
   `[a-z0-9][a-z0-9._-]*`: no uppercase, no leading punctuation, no
@@ -377,10 +386,13 @@ into `<main>/.rush/stdin/task-a.{out,err}` (each capped at the last
 - **Ignore warning** — if `worktrees/` is not git-ignored (`git
   check-ignore`), a warning is printed to stderr; rush never edits
   `.gitignore` itself.
-- **Flag conflicts** — `--worktree` is incompatible with `--cwd` and
-  `--data-dir` (clean errors); `--base`/`--branch` without `--worktree`
-  is an error. All other run flags (`--json`, `--role`, `--session`,
-  `--timeout`, ...) work unchanged.
+- **Flag conflicts** — `--worktree` is incompatible with `--cwd`
+  (clean error); `--data-dir` is accepted — with `--isolated-store` the
+  run's data directory defaults to the per-session isolated store under
+  `<main>/.rush/agent-dbs/<session>/.rush`, and an explicit `--data-dir`
+  takes precedence over that default. `--base`/`--branch` without
+  `--worktree` is an error. All other run flags (`--json`, `--role`,
+  `--session`, `--timeout`, ...) work unchanged.
 - **`rush worktree list`** — SLUG / BRANCH / SESSION / PATH table for
   every registered worktree directly under `<main>/worktrees`; SESSION
   shows the id of a session whose lock is held right now or `-`.
@@ -565,10 +577,11 @@ The argument is a session id — looked up as
 `<main-checkout>/.rush/stdin/<id>.out` via `git rev-parse --git-common-dir`,
 so id lookup also works from inside a linked git worktree (it resolves the
 file `rush run --worktree` writes) — or a direct path to an envelope file (a
-path that exists always wins). Four modes:
+path that exists always wins). Five modes:
 
 ```
 rush result s1-review                    # human-readable text
+rush result s1-review --history          # timestamped archived runs
 rush result s1-review --review           # verdict + review only
 rush result s1-review --field final_text # raw final_text for scripting
 rush result s1-review --json | jq .exit_reason
@@ -576,7 +589,10 @@ rush result /abs/path/envelope.out       # explicit file
 ```
 
 `--json` writes the stored bytes exactly (no re-marshalling); `--field`
-prints string values raw (no quotes) and other types as JSON. Output is
+prints string values raw (no quotes) and other types as JSON;
+`--history` lists timestamped archived envelopes for the session with
+their exit reason and review verdict (mutually exclusive with the other
+modes; it requires a session id — envelope paths are refused). Output is
 always raw UTF-8 bytes on stdout regardless of the Windows console code page
 (Go performs no ANSI/OEM transcoding on `os.Stdout`). Exit codes: 0 = envelope
 read, non-zero = not found or not valid JSON.
@@ -831,7 +847,7 @@ validated against the atom's real levels; `rush models efforts <model>`
 prints the exact list and commands for any specific model. (GLM-5.3's
 context window/levels are provisional — see the comment above its entry
 in `internal/serve/cmd/modelctl/models/atoms/models_atoms.go`.) The web UI's model picker also shows
-GLM-5.3: since docs.z.ai and the upstream catwalk provider registry don't
+GLM-5.3: since docs.z.ai and the catwalk provider registry don't
 list it yet, `internal/config/load.go`'s `configureProviders` synthesizes
 the same provisional entry into the Z.AI provider's model list (skipped
 once catwalk or your own `providers.zai.models` config actually provides
@@ -917,15 +933,11 @@ permissions, and cannot shadow `smart`/`fast`/`worker`/`reviewer`.
 
 ## When NOT to use this fork
 
-- **You want the TUI experience.** Use upstream — the fork removed it.
+- **You want the TUI experience.** This project focuses on the CLI and browser UI; see [`charmbracelet/crush`](https://github.com/charmbracelet/crush) for a separate terminal-UI option.
 - **You want a stable, blessed-by-Charm distribution path.** This fork
   does not publish Homebrew/winget/AUR releases.
-- **You want the official REST `/v1/...` protocol for wrapping.** This
-  fork speaks WebSocket only.
-- **You're a human typing into one terminal session at a time.**
-  Upstream's TUI is genuinely nicer for that. This fork's CLI is shaped
-  for scripts and orchestrators; the web UI is for peeking in, not for
-  daily-driving conversational work.
+- **You want the original REST `/v1/...` protocol for wrapping.** Configured `rush serve` listeners can mount WebSocket `/ws` and REST `/api/v1/...`; the default listener uses both surfaces, while `rush web` serves the UI over WebSocket + static UI only, without a REST surface. See the [Remote API](#remote-api).
+- **You're a human typing into one terminal session at a time.** This fork's CLI is shaped for scripts and orchestrators; the web UI is for peeking in, not for daily-driving conversational work.
 
 ## When this fork is exactly the right tool
 
@@ -941,26 +953,12 @@ permissions, and cannot shadow `smart`/`fast`/`worker`/`reviewer`.
 - You want a long-running embedded coding agent reachable over a
   browser-served WebSocket from a thin React UI.
 
----
+## Configuration and provider reference
 
-The remainder of this README retains upstream `charmbracelet/crush`
-prose as a base, adapted for this fork: names are changed to `rush`,
-several sections are fork-specific, and content for removed features is
-deleted — notably LSP, which this fork removed entirely (no
-`internal/lsp` package exists). Where the fork diverges, either the text
-above or `CHANGELOG.fork.md` overrides.
+The sections below document Rush installation, configuration, providers,
+and related workflows.
 
 ---
-
-# Rush (upstream)
-
-> Logo, release badge, build-status badge and demo GIF removed — they
-> point at upstream `charmbracelet/crush` artifacts (Charm's logo,
-> upstream's GitHub Actions status, upstream's release tag) and would
-> misrepresent this fork's identity, release cadence and CI status.
-> The text below retains the upstream README's prose as a base, adapted
-> where this fork diverges (renames, removed features such as LSP);
-> the installation / configuration / providers material still applies.
 
 ## Features
 
@@ -979,22 +977,33 @@ npm install -g @phpcraftdream/rush
 rush run --role smart "your prompt here"
 ```
 
-Or build from source (requires Go 1.27.4+, matching `go.mod`):
+Or build from source (requires Go 1.27.4+, matching `go.mod`, plus Node
+and pnpm for the embedded web assets):
 
 ```bash
 git clone https://github.com/PHPCraftdream/rush.git
 cd rush
-go build -o rush .
+go run build.go
 ```
 
+`go run build.go` is the source entrypoint: it refreshes the generated
+provider-catalog files, installs the web dependencies and builds the web
+UI (`pnpm install` / `pnpm run build` in `web/`), then compiles the Go
+binary with the production flags — producing `rush` (or `rush.exe`).
+`go run deploy.go` goes one step further: after the same build it
+installs/updates the binary on this machine — replacing whatever `rush`
+resolves to on PATH (first-installing to the standard per-user location
+if none exists). It deploys locally only; it does not publish or release
+anything, and it is not needed for simple local use — `go run build.go`
+is enough. A bare `go build` compiles the Go binary
+only; the embedded web UI is usable only when the `web/dist` assets were
+already built.
+
 > [!NOTE]
-> The package managers upstream `charmbracelet/crush` publishes through
-> (Homebrew, Winget, Scoop, apt/yum via `repo.charm.sh`, the Nix NUR
-> module, `go install github.com/charmbracelet/crush@latest`) install
-> **the upstream project, not this fork** — this fork's Go module path is
-> `github.com/PHPCraftdream/rush`, distinct from upstream. The npm package above
-> and building from [this repository](https://github.com/PHPCraftdream/rush)
-> directly are the two ways to get this fork specifically.
+> This fork's Go module path is `github.com/PHPCraftdream/rush`, and its
+> source lives at [github.com/PHPCraftdream/rush](https://github.com/PHPCraftdream/rush).
+> The npm package above and building from that repository directly are
+> the two ways to get this fork.
 
 > [!WARNING]
 > Productivity may increase when using Rush and you may find yourself nerd
@@ -1008,12 +1017,14 @@ the CLI? See [`sdk/README.md`](sdk/README.md) for the embeddable SDK —
 support for explicit per-call provider credentials, ephemeral in-memory
 sessions, and concurrent multi-tenant use on one `Client`.
 
-Application-mode SDK clients acquire an exclusive process-wide MCP owner, so
-a second concurrent application-mode `sdk.Open` can fail with `ErrOwnerBusy`
-(wrapped through `app.New`). Use `ModeLibrary` to skip MCP entirely; library
-clients do not acquire that owner and may coexist with an application-mode
-client or with one another. See the SDK lifecycle section for the exact
-error-wrapping and shutdown contract.
+Application-mode SDK clients acquire an exclusive process-wide MCP owner.
+When a live peer already holds that slot, a second concurrent
+application-mode `sdk.Open` does **not** fail with `ErrOwnerBusy`: the
+error is absorbed and the client falls back to a standalone MCP owner,
+so both clients run independent MCP registries. Use `ModeLibrary` to
+skip MCP entirely; library clients do not acquire any owner and may
+coexist with an application-mode client or with one another. See the
+SDK lifecycle section for the exact error-wrapping and shutdown contract.
 
 ## Getting Started
 
@@ -1157,7 +1168,7 @@ Is there a provider you’d like to see in Rush? Is there an existing model that
 
 Rush’s default model listing is managed in [Catwalk](https://github.com/charmbracelet/catwalk), a community-supported, open source repository of Rush-compatible models, and you’re welcome to contribute.
 
-(Upstream's Catwalk badge image removed — see the project at
+(Catwalk badge image omitted — see the project at
 [charmbracelet/catwalk](https://github.com/charmbracelet/catwalk).)
 
 ## Upgrading from the pre-rename builds
@@ -1228,8 +1239,10 @@ Instead of running all 10 `*-init`/`*-del` commands by hand, `rush
 cli-refresh` runs each tool's del-then-init pair back to back for all 5
 integrations at once (local dir by default, `--recursive [root]` for a
 directory tree, or `--global`; supports `--dry-run` too). For Codex, that
-refresh includes all three delegation Skills: `rush`, `rush-fallback` and
-`wrush`.
+refresh includes all four delegation Skills: `rush`, `rush-fallback`,
+`wrush` and `wcrush`; for Claude it covers only the `/rush` and
+`/rush-fallback` commands, and for Gemini, Grok and Qwen only the
+`rush`/`rush-fallback` pair.
 
 Also update scripts that reference the old names directly: commands like
 `crush run` → `rush run`, paths like `.crush/` → `.rush/`, `crush.json` →
@@ -1305,12 +1318,12 @@ skipped during discovery.
 
 ### LSPs
 
-> Upstream content retained for reference only. **This fork removed LSP
+> Legacy configuration reference; unsupported here. **This fork removed LSP
 > support entirely — no `internal/lsp` package exists — so LSPs provide no
 > additional context here and the configuration below is unsupported and
 > has no effect.**
 
-Legacy upstream configuration example (inactive in this fork):
+Legacy configuration example (inactive in this fork):
 
 ```ktav
 lsp: {
@@ -1643,9 +1656,8 @@ Skills with `disable-model-invocation` won't appear in the model's available ski
 ### Desktop notifications
 
 Turn-finish events are published to the web UI (`notify.TypeAgentFinished`
-for interactive, non-nested sessions). Upstream also sent native OS desktop
-notifications; in this fork the desktop-notification backend
-(`internal/serve/cmd/notification`) is present but not wired into any
+for interactive, non-nested sessions). In this fork the desktop-notification
+backend (`internal/serve/cmd/notification`) is present but not wired into any
 production path, so **no OS desktop notifications are sent**. The
 `options.disable_notifications` key still exists in the config schema but
 nothing currently reads it.
@@ -2174,14 +2186,10 @@ rush update-providers --help
 
 ## Metrics
 
-Upstream collected pseudonymous usage metrics (PostHog events declared in
-`internal/kit/sync/event`, tied to a device-specific hash). In this fork the
-telemetry client is never initialized, so **no usage metrics are collected or
+In this fork the telemetry client is never initialized, so **no usage metrics are collected or
 sent**. The device hash survives only as an `x-rush-id` header on Codex
-Responses WebSocket requests. The upstream opt-out switches
-(`RUSH_DISABLE_METRICS`, `options.disable_metrics`, `DO_NOT_TRACK`) are not
-honored here; `disable_metrics` still exists in the config schema but nothing
-reads it.
+Responses WebSocket requests. The `disable_metrics` key still exists in the
+config schema but nothing reads it.
 
 ## Q&A
 
@@ -2215,9 +2223,9 @@ this repository](https://github.com/PHPCraftdream/rush/issues).
 
 This fork is an independent project maintained by
 [PHPCraftdream](https://github.com/PHPCraftdream), living under the
-same FSL-1.1-MIT license as upstream, with no affiliation to Charm
+FSL-1.1-MIT license, with no affiliation to Charm
 Industries beyond the shared origin codebase (see the top of this
-document for the link to upstream).
+document).
 
 <!--prettier-ignore-->
 Charm热爱开源 • Charm loves open source

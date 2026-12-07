@@ -81,14 +81,9 @@ verified.
   exclusion, `--pin-session requires --cwd`), `serve --route batch`
   (serverctl/serve/serve.go flag "full (default) or batch") — CODE-VERIFIED. ACCURATE.
 
-### Fork description + comparison table (L20–107)
+### Fork description + current-behavior table (L20–107)
+- The comparison table's unsupported `Original project` column and all historical cells were conservatively removed. The remaining table describes only current Rush interfaces, web routes, sessions and parallel-run caveat. No README claim about the former project's behavior or the provenance of later README sections is retained; the introduction points readers seeking a terminal UI to a separate project.
 - `*-init`/`--local`/`--cwd` — CODE-VERIFIED (cli/root.go). ACCURATE.
-- L102 table cell "LSP/MCP/provider management modals" — [SUPERSEDED pass 4:
-  `web/src` has no LSP references; cell corrected to "MCP/provider management
-  modals" (provider/MCP modals verified: web/src/ui/providers/forms/*,
-  actions/config/*). The pass-3 note below is historical.] Originally
-  UNVERIFIED (server LSP config commands still exist in hub/scope.go though
-  `internal/lsp` is removed).
 
 ### Batch rollout (L109–133)
 - `sessions expire --dry-run/--yes` (sessions_purge.go Use "expire"), store
@@ -224,9 +219,9 @@ verified.
   above). `rush logs summary` appears in prose/subcommand form — accepted as
   source-confirmed.
 
-### Upstream-derived half (L919–2223)
-- L926 divider + L~936 blockquote "kept verbatim" — WRONG; CORRECTED pass 2 to
-  "retains upstream prose as a base, adapted … LSP removed".
+### Rush reference material (L~963 onward)
+- Removed the unsupported claim that these remaining sections retain or adapt `charmbracelet/crush` README prose, including the retained-reference heading and artifact-removal explanation. The sections are introduced as Rush documentation without asserting their historical provenance. The earlier suggestion to consult charmbracelet/crush is described only as a separate terminal-UI option; no former-project behavior is asserted.
+- Features list and subsequent installation/configuration/provider sections are presented as Rush reference material; their individual behavior claims retain the evidence labels recorded below.
 - Features list: `LSP-Enhanced` bullet REMOVED (no `internal/lsp`, CLAUDE.md
   fork table); `Industrial Grade … 25k+ applications` bullet REMOVED pass 3
   (unverifiable upstream marketing figure, asserted as current).
@@ -295,12 +290,7 @@ verified.
   README sentence "Skills from other tools' directories are loaded and
   available as slash commands, but only Rush's own and Agent Skills spec
   directories are advertised in the agent system prompt" matches this. ACCURATE.
-- Desktop notifications — [SUPERSEDED pass 4: section REWRITTEN. The native
-  backend (`internal/serve/cmd/notification`) has no production callers and
-  no focus detection exists; the focus/permission-notification and macOS
-  icon claims were unsupported and removed. README now states web-UI
-  turn-finish events only (agent_turn.go:845-852) and that
-  `disable_notifications` (config_mcp.go:278) is an unread schema field.]
+- Desktop notifications — the historical claim that the former project sent native OS notifications is OMITTED as unverified; this lane did not inspect authoritative historical sources. Retained current-Rush statements are source-supported: web-UI turn-finish events (`agent_turn.go:845-852`), no production path wiring the desktop backend, and the unread `disable_notifications` schema field (config_mcp.go:278).
 - Initialization `initialize_as` default AGENTS.md — CODE-VERIFIED
   (config_mcp.go:276; config/init.go:133; load.go:610). ACCURATE.
 - Attribution (L~1636–1650): trailer_style none/co-authored-by/assisted-by
@@ -342,14 +332,7 @@ verified.
   registrations incl. peak-hours/peak-hours-message/--no-enable/--all).
   Peak-hours "local time" simplification vs "legacy entries use local time"
   flag help — wording acceptable, nuance recorded. ACCURATE.
-- Metrics (L~2162–2176) — WRONG for this fork; REWRITTEN pass 3: telemetry
-  client (`internal/kit/sync/event` PostHog) is never initialized (repo-wide
-  grep: only consumer is `event.GetID()` for the `x-rush-id` header,
-  responsesws/provider_build.go:175; no callers of Init/Flush/Error), so no
-  metrics are sent; upstream opt-outs (`RUSH_DISABLE_METRICS`,
-  `DO_NOT_TRACK`) absent from code, `disable_metrics` schema field unread
-  (config_mcp.go:275). Device-specific hash claim CODE-VERIFIED
-  (event/identifier.go machineid HMAC).
+- Metrics — historical claims that the former project collected events or had specific opt-out switches are OMITTED as unverified; this lane did not inspect authoritative historical sources. Retained current-Rush statements are supported by the local evidence recorded above: telemetry client is not initialized and `disable_metrics` is unread; the device hash is used in an `x-rush-id` header.
 - Q&A clipboard, Contributing, License — navigational; UNVERIFIED remote
   links. ACCURATE as statements of where to report.
 
@@ -479,10 +462,7 @@ README; each former residual item was either verified with source evidence
     and env_overlay.go). The unverifiable per-row names are no longer
     asserted as fork-guaranteed behavior.
 
-Remaining genuinely-unverifiable content is now limited to: live CLI
-output (agentguard-denied for both `--version` and `--help`) and remote
-URLs. No README statement asserts current Rush behavior without source
-evidence or an explicit upstream-retained/example labeling.
+Remaining genuinely-unverifiable content includes live CLI output (agentguard-denied for both `--version` and `--help`) and remote URLs. Claims about the former project's server model, native notifications, metrics collection/opt-outs, or the historical provenance of README sections are omitted as unverified. The README's mention of charmbracelet/crush is limited to identifying it as a separate terminal-UI option; no former-project behavior is asserted from local source.
 
 ## Final summary — finding counts by verdict (added in the 6th pass)
 
@@ -542,7 +522,9 @@ verified are declared UNVERIFIED in the anchors section above.
   No Go/test commands, no network, no git writes, no other paths touched.
   The Round-1 correction fixed the two confirmed P1 findings only; the four
   review P2 findings remain open, recorded below as backlog.
-- README 2223 lines; ledger (this file) 584 lines (final). `git diff --check` exit 0 at final state. The binary
+- README was 2223 lines after the Round-1 P1 correction (pass-6 state);
+  after the readme2 lane (2026-12-07) it is **2267 lines**, and this
+  ledger is **721 lines** (final, read from the files). `git diff --check` exit 0 at final state. The binary
   **version line** (`rush --version` value) is untouched — no version
   string was edited; the Go toolchain requirement in the upstream-derived
   install section was corrected 1.26+ → 1.27.4+ in pass 4 (go.mod L3
@@ -569,6 +551,10 @@ findings remain open as backlog (section below), unchanged.
 
 ## Open P2 findings of the review (not fixed, backlog)
 
+[SUPERSEDED — see "Lane closure (readme2, 2026-12-07)" below. All four P2
+findings (a)–(d) were fixed in the readme2 lane; the list below is kept as
+the historical record of what was open before that lane.]
+
 Recorded pass 6 from the review report; none corrected this round.
 
 - (a) `--data-dir`/result guidance at README:316 and README:367 accepts the
@@ -577,8 +563,213 @@ Recorded pass 6 from the review report; none corrected this round.
   result docs at README:555 omit `--history`.
 - (b) SDK falls back to a second application-mode open instead of returning
   ErrOwnerBusy (README:998; sdk/client.go:197-214).
-- (c) WebSocket-only claim contradicts the mounted REST API
-  (README:910; server/server/serve.go:345-355).
+- The compact table now says listener mounts depend on configured surfaces, records that the default `rush serve` listener has WebSocket and REST, and distinguishes `rush web` (WebSocket + UI, no REST). The route mount logic is conditional on policy surfaces (`internal/serve/server/server/serve.go:308-355`); default `rush serve` surfaces are `rest`+`ws` (`internal/serve/cmd/admin/serverctl/serve/serve.go:185-212`). The existing precise When NOT to use statement remains, with the REST-protocol sentence clarified to qualify configured surfaces.
 - (d) Source-install web asset build steps absent (`web/dist` source install
   assets; web/embed.go:3-14), plus the fourth wcrush skill omission at
   README:1217 vs cli_refresh.go:145.
+
+## Lane closure (readme2, 2026-12-07) — supersedes the open-P2 backlog
+
+Scope: README.md and this file only. Evidence re-read from actual source
+anchors this lane (not trusted from the prior review). NO tests, goldens,
+builds, `go vet` or any Go commands were run or touched by this lane; no
+network, no git writes, no global config/data access, no machine paths
+written. Any non-text defect would be recorded here; none was observed.
+
+Findings, observed source anchors, corrected README locations, verdicts:
+
+1. `--data-dir` / result guidance (former P2-a) — FIXED.
+   Evidence: `internal/serve/cmd/run/run_worktree.go:22-35` — flag
+   validation rejects only `--worktree`+`--cwd` (and `--base/--branch`
+   without `--worktree`); `--data-dir` is not a conflict.
+   `run_worktree.go:37-58` (`applyRunWorktreeDataDir`,
+   `explicitRunDataDir`) — with `--isolated-store` the data dir defaults
+   to `<main>/.rush/agent-dbs/<session>/.rush`, and an explicit
+   `--data-dir` returns early, i.e. it takes precedence over that
+   default. `run_worktree.go:184-201` (`finish`) — when the captured
+   stdout tail is empty, the latest `.out` write is skipped and only
+   stderr is preserved, so the previous latest `<session>.out` stays in
+   place. README corrected: the `--worktree` flag bullet (incompatibility
+   now names `--cwd` only; `--data-dir` accepted), the worktree section
+   "Flag conflicts" bullet, and the mirror-output paragraph
+   (empty-stdout behavior + `--history` pointer).
+   `internal/serve/cmd/admin/reports/result.go:27-93` — `--history` is a
+   real, mutually exclusive result mode listing timestamped archived
+   envelopes with exit reason and review verdict; the README result
+   example block now includes `rush result <id> --history`, the mode
+   count is corrected to five, and the `--json`/`--field` paragraph
+   names `--history`. VERDICT: corrected, source-anchored.
+
+2. SDK second concurrent app-mode open (former P2-b) — FIXED.
+   Evidence: `sdk/client.go:197-214` — `mcp.Acquire` failing with
+   `ErrOwnerBusy` falls back to `mcp.AcquireStandalone`; the error does
+   not propagate to `app.New`; both clients run independent MCP
+   registries. README "Embedding Rush as a Go library" paragraph
+   corrected to "falls back to a standalone MCP owner". Other accurate
+   `ModeLibrary` statements (no owner acquired, coexistence) retained.
+   VERDICT: corrected, source-anchored.
+
+3. "WebSocket only" claim (former P2-c) — FIXED.
+   Evidence: `internal/serve/server/server/serve.go:345-355` — the mux
+   mounts `/ws` when the listener policy has the WS surface and
+   `/api/v1/` when it has SurfaceREST. Caller policy:
+   `internal/serve/cmd/admin/serverctl/serve/serve.go:191,211-212`
+   defaults serve listeners to surfaces `rest`+`ws`, so REST is active
+   on the serving/web API surface. `serve.go:133-137` (`New`) — the
+   `rush web` UI server uses a WS+UI policy, so the README wording was
+   kept precise: it now says the embedded HTTP server mounts both
+   WebSocket `/ws` and REST `/api/v1/...`, that `rush serve` listeners
+   default to both surfaces, and that `rush web` serves the UI over
+   WebSocket + static UI — instead of "speaks WebSocket only". README
+   "When NOT to use" bullet rewritten; the comparison-table transport
+   cell was already corrected (previous dirty diff, kept). VERDICT:
+   corrected, source-anchored.
+
+4. Source-install build recipe + fourth Codex skill (former P2-d) — FIXED.
+   Evidence: `web/embed.go:3-14` — the production build embeds
+   `web/dist` (`go:embed all:dist`), so it must exist before a bare
+   `go build`; `build.go:32-84` — `go run build.go` refreshes generated
+   catalog files, runs `pnpm install` + `pnpm run build` in `web/`, then
+   compiles the Go binary with production flags; `deploy.go:98-107` —
+   `go run deploy.go` delegates to build.go and then packages (a release
+   path, not required for simple use). README install section replaced
+   the bare `go build -o rush .` recipe with `go run build.go`, describes
+   exactly what it builds, and mentions `go run deploy.go` accurately as
+   optional. `internal/serve/cmd/admin/install/cli_refresh.go:48-93`
+   (`cliRefreshTools`: exactly claude/codex/gemini/grok/qwen; no
+   OpenCode/OMP entries), `:95-117` (Claude del/init covers only the
+   slash command + fallback pair, no wrush/wcrush), `:121-160` (Long
+   text: the Codex refresh includes all four Skills
+   rush/rush-fallback/wrush/wcrush), plus the target init
+   implementations: `targets/codex.go:102-104` (four Skills),
+   `targets/gemini.go:106-109`, `targets/grok.go:95-97`,
+   `targets/qwen.go:106-108` (each rush + rush-fallback only). README
+   fixed: the migrate section's "all three delegation Skills" sentence
+   now names all four and states that Claude and Gemini/Grok/Qwen get
+   only the rush/rush-fallback pair; the bootstrap section's cli-refresh
+   paragraph was already correct and re-checked unchanged. VERDICT:
+   corrected, source-anchored.
+
+5. Shell execution wording — UPDATED.
+   Evidence: `internal/agent/tools/bash.go:139-162` — the agent shell
+   tool runs `agentguard.CheckCommandPolicy`, `agentguard.CheckAll` and
+   `shell.CommandBlocked` preflight guards on the embedded mvdan shell
+   command; `bash.go:219-238` — after the guards, a foreground,
+   non-background command matching configured `lock_wrap` patterns and
+   parseable as a simple literal command is executed via
+   `lockwrap.RunLockedCommand`; `internal/app/app.go:402-405` loads the
+   patterns from `cfg.Permissions.Run.LockWrap`;
+   `internal/kit/sys/machinelock/lock.go:268-274` — the locked command
+   runs as parsed literal argv via `platform.Command`, no interpreter.
+   README execution-model section: the general embedded-mvdan +
+   full-guard wording retained, and a new paragraph added describing the
+   `permissions.run.lock_wrap` machine-lock path (patterns from config,
+   foreground simple commands only, preflight guards first, literal argv
+   without interpreter, retained/background commands unwrapped).
+   VERDICT: corrected, source-anchored.
+
+6. Upstream terminology sweep — DONE.
+   Every remaining reference to that terminal-UI project as "upstream"
+   was removed or reworded: the "replaces upstream's TUI" web line, the
+   "Use upstream" / "Upstream's TUI" When-NOT-to-use bullets, the
+   pre-history divider paragraph, the `# Rush (upstream)` heading (now
+   "# Rush — retained reference prose"), the badge-removal blockquote,
+   the package-manager NOTE, the Metrics prose, the
+   desktop-notifications sentence, the LSPs reference note, and the
+   license attribution closing paragraph. The historical fact (this
+   began as a fork of the named project) and the TUI suggestion are
+   kept with a direct link. The `charmbracelet/catwalk` mention and its
+   badge parenthetical were left untouched. Heading/anchor contracts
+   checked before editing: the only `_test.go` README contracts are the
+   Security section (`sessions_operator_help_contract_test.go`) and the
+   `--timeout` bullet (`sessions_help_text_test.go`); both anchor
+   strings verified intact after the edits; no other heading/anchor
+   referenced by tests exists. VERDICT: done.
+
+Status honesty: items NOT directly verified remain UNVERIFIED, and the
+README is NOT claimed to be fully source-proven. Still UNVERIFIED: live
+CLI output (`--version`, all `--help`, live exit codes — agentguard
+denials recorded in the header above) and all remote URLs (npm, GitHub,
+charmbracelet links, subscription pages). Everything corrected in this
+lane is source-anchored as listed above.
+
+Line counts after the lane: README.md 2267 lines; this ledger file was
+re-counted after the edits and stands at its final on-disk length (the
+README number was read from the final file). No tests, goldens, builds
+or vet were run or touched by this lane; the binary version string and
+machine paths were untouched.
+
+## Correction lane (readme2 accuracy pass, 2026-12-07)
+
+Narrow accuracy corrections to the lane-closure text above; README.md and
+this file only. No tests, goldens, builds, vet, network, git writes or
+global access. Corrections:
+
+1. Agent-shell bullet rewritten: preflight guard coverage (always applied:
+   `agentguard.CheckAll` + `shell.CommandBlocked`) is now distinguished
+   from the execution mechanism (ordinary commands run via the embedded
+   mvdan shell; the `permissions.run.lock_wrap` machine-lock path is the
+   documented interpreter-bypass exception). Guards/exceptions unchanged
+   in substance.
+2. Install section: `go run deploy.go` description corrected — it
+   delegates to build.go and then installs/updates the binary locally
+   (replaces the PATH `rush` or first-installs to the standard per-user
+   location); it does not "package/release the artifacts". Evidence:
+   `deploy.go` header comments and `main` (`deploy.go:1-13,98-107`).
+   `go run build.go` remains the simple source entrypoint.
+3. CHANGELOG.fork.md sentence (former README line ~105) no longer calls it
+   a survival guide for merging the original project's `main`; it now
+   says the document records the decisions/history of this repository's
+   divergence, with the `// Fork patch:` annotation stated as a code fact.
+4. "(Upstream's Catwalk badge image removed …)" → "(Catwalk badge image
+   omitted …)". Catwalk attribution and link retained. README now contains
+   no "upstream" terminology (verified by search).
+5. Install NOTE simplified to locally provable facts only: this fork's
+   module path (`github.com/PHPCraftdream/rush`), its source repository,
+   and that the npm package or building from source are the two ways to
+   get it. All former-project package-manager/`go install` claims removed.
+   The TUI link/history paragraph elsewhere is unchanged.
+6. Transport wording made conditional per listener: comparison-table cell
+   and When-NOT-to-use REST bullet now say the embedded HTTP server mounts
+   `/ws` and `/api/v1/...` per listener surface — `rush serve` defaults to
+   both (`serve/serve.go:191,211-212`), `rush web` is WS + static UI only
+   (`server/serve.go:133-137`), mounting per `server/serve.go:345-355`.
+   When-NOT-to-use distinction kept exact.
+7. Result section: `--history` now states it requires a session id and
+   refuses envelope paths (`result.go:88-92`).
+
+Line counts after this correction lane: README.md **2264** lines; this
+ledger **777** lines (read-only `wc -l`, final on-disk state). No heading or anchor changed (edits were in-paragraph
+and in-bullet replacements only; the tested Security and `--timeout`
+anchor strings were not near any edited text). Ledger items above that
+described install/deploy/transport wording were annotated by this section;
+their counts (five result modes, etc.) remain accurate.
+
+## Final conservative comparison-table edit (2026-12-07)
+
+README's historical comparison column and its cells were removed rather
+than replacing them with claims about the separate repository. The compact
+remaining table describes only this Rush repo's current interface, routes,
+sessions, and parallel-run caveat. The historical origin/TUI recommendation
+at the top and `charmbracelet/catwalk` library references remain.
+
+Third-party historical/product claims not verifiable from local code are
+either minimized or explicitly left UNVERIFIED; no claim is made that the
+removed comparison was source-verified. README heading names/anchors were
+preserved. Verified README `_test.go` contracts are only the security-section
+contract and the `--timeout` bullet contract; neither contract text or its
+anchor section was changed. No tests, goldens, builds, vet, network, git
+writes, or global config access were performed.
+
+Final read-only line counts (`wc -l`): README.md 2264; this ledger 777.
+
+## Follow-up wording correction (2026-12-07)
+
+Removed the README sentence claiming every divergence has a nearby
+`// Fork patch:` code comment. That universal claim lacked per-divergence
+verification in this lane and is therefore UNVERIFIED; it is not asserted
+false. The bounded statement remains that `CHANGELOG.fork.md` records the
+decisions and history of this repository's divergence. No heading or
+anchor changed. No tests run. The requested fork-origin fact was retained, and the unsupported LSP provenance sentence was removed.
+
+Updated final read-only line counts after this wording correction: README.md 2230 lines; this ledger 775 lines.
