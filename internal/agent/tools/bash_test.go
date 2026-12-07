@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -325,10 +326,12 @@ type recordingPermissionService struct {
 	*pubsub.Broker[permission.PermissionRequest]
 	requestCount int
 	allow        bool
+	capturedPath string
 }
 
 func (m *recordingPermissionService) Request(ctx context.Context, req permission.CreatePermissionRequest) (bool, error) {
 	m.requestCount++
+	m.capturedPath = req.Path
 	return m.allow, nil
 }
 
@@ -539,4 +542,37 @@ func TestBashToolRoutesLockWrapExitCode(t *testing.T) {
 	ctx := context.WithValue(context.Background(), SessionIDContextKey, "lock-wrap-routing-test")
 	resp := runBashTool(t, tool, ctx, BashParams{Command: command})
 	require.Contains(t, resp.Content, wantExit)
+}
+
+func TestBashToolLockWrapWritesInRequestedCheckout(t *testing.T) {
+	lockTmp := t.TempDir()
+	t.Setenv("TMPDIR", lockTmp)
+	t.Setenv("TMP", lockTmp)
+	t.Setenv("TEMP", lockTmp)
+	checkout := t.TempDir()
+	callerDir := t.TempDir()
+	t.Chdir(callerDir)
+	command, pattern := "mkdir marker", "exact:mkdir marker"
+	if runtime.GOOS == "windows" {
+		command, pattern = "cmd /c mkdir marker", "exact:cmd /c mkdir marker"
+	}
+	perms := &recordingPermissionService{Broker: pubsub.NewBroker[permission.PermissionRequest](), allow: true}
+	manager := shellbg.NewBackgroundShellManager()
+	tool := NewBashTool(perms, callerDir, &config.Attribution{TrailerStyle: config.TrailerStyleNone}, "test-model", nil, manager)
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "lockwrap-checkout-session")
+	lockwrap.SetLockWrapPatterns([]string{pattern})
+	t.Cleanup(func() { lockwrap.SetLockWrapPatterns(nil) })
+
+	runBashTool(t, tool, ctx, BashParams{Command: command, WorkingDir: checkout})
+	require.Equal(t, checkout, perms.capturedPath, "permission request must carry the requested checkout")
+	// mkdir creates a directory, so directory assertions (NoFileExists would
+	// pass on an existing directory and FileExists would fail on one).
+	require.NoDirExists(t, filepath.Join(callerDir, "marker"), "locked command must not write in the caller directory")
+	require.DirExists(t, filepath.Join(checkout, "marker"), "locked command must write in the requested checkout")
+
+	lockwrap.SetLockWrapPatterns(nil)
+	require.NoError(t, os.Remove(filepath.Join(checkout, "marker")))
+	runBashTool(t, tool, ctx, BashParams{Command: command, WorkingDir: checkout})
+	require.NoDirExists(t, filepath.Join(callerDir, "marker"), "unwrapped command must not write in the caller directory")
+	require.DirExists(t, filepath.Join(checkout, "marker"), "unwrapped command must write in the requested checkout")
 }

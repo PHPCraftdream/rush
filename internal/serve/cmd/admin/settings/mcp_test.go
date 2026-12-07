@@ -149,6 +149,70 @@ func TestLockMachineListAndRunDispatch(t *testing.T) {
 	}
 }
 
+// Regression for the §8 lockdup finding: a settings password spelled like a
+// machine subcommand name (`run`/`list`) is claimed by that child unless the
+// caller separates it with `--`. Asserts both routings through cmd.Execute().
+func TestLockPasswordEqualToSubcommandNameNeedsSeparator(t *testing.T) {
+	newLockRoot := func(t *testing.T) *cobra.Command {
+		t.Helper()
+		lockCLIEnv(t)
+		cmd := NewLockCmd()
+		cmd.AddCommand(&cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), "machine-lock")
+			return err
+		}})
+		cmd.AddCommand(&cobra.Command{Use: "run <name>", Args: cobra.MinimumNArgs(1), RunE: func(cmd *cobra.Command, _ []string) error {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), "machine-run")
+			return err
+		}})
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		return cmd
+	}
+
+	t.Run("lock -- run takes the settings-password path", func(t *testing.T) {
+		cmd := newLockRoot(t)
+		cmd.SetArgs([]string{"--yes", "--", "run"})
+		require.NoError(t, cmd.Execute())
+		out := cmd.OutOrStdout().(*bytes.Buffer).String()
+		// lock.go prints its success line via package-level fmt.Printf (not
+		// cmd.OutOrStdout), so routing is proven by the absence of the
+		// machine-run marker plus the global LockState, not by captured output.
+		require.NotContains(t, out, "machine-run")
+		store, err := config.Load(t.TempDir(), t.TempDir(), false)
+		require.NoError(t, err)
+		state, err := store.LockState()
+		require.NoError(t, err)
+		require.True(t, state.Global)
+	})
+
+	t.Run("machine run subcommand stays reachable only via its own path", func(t *testing.T) {
+		cmd := newLockRoot(t)
+		cmd.SetArgs([]string{"run", "build", "--", "echo"})
+		require.NoError(t, cmd.Execute())
+		out := cmd.OutOrStdout().(*bytes.Buffer).String()
+		require.Contains(t, out, "machine-run")
+		store, err := config.Load(t.TempDir(), t.TempDir(), false)
+		require.NoError(t, err)
+		state, err := store.LockState()
+		require.NoError(t, err)
+		require.False(t, state.Global)
+	})
+
+	// The help sentence is the fix itself: if the production help wording in
+	// lock.go is reverted, this subcase is the first assertion to fail. It
+	// documents the separator form only — no password value appears here.
+	t.Run("help documents the -- separator for subcommand-named passwords", func(t *testing.T) {
+		cmd := newLockRoot(t)
+		cmd.SetArgs([]string{"--help"})
+		require.NoError(t, cmd.Execute())
+		out := cmd.OutOrStdout().(*bytes.Buffer).String()
+		require.Contains(t, out, "rush lock --yes -- run")
+		require.Contains(t, out, "--yes is for non-interactive use")
+	})
+}
+
 func TestLockYesFlagIsNotRegisteredOnUnlock(t *testing.T) {
 	require.Nil(t, NewUnlockCmd().Flags().Lookup("yes"))
 }
