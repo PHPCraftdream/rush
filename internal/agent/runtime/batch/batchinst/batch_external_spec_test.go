@@ -81,3 +81,26 @@ func TestParseBatchExternalSpecJSON(t *testing.T) {
 		require.Error(t, err, name)
 	}
 }
+
+// An explicit notify and on_fail ride through the parser verbatim; the engine,
+// not the parser, owns the value and sequential max_parallel checks.
+func TestParseBatchExternalSpecJSONPreservesNotifyAndOnFail(t *testing.T) {
+	t.Parallel()
+	spec, err := ParseBatchExternalSpecJSON([]byte(`{"mode":"parallel","notify":"each","max_parallel":3,"items":[{"tool":"agent","input":{"prompt":"p"}}]}`))
+	require.NoError(t, err)
+	require.Equal(t, jobbatch.NotifyEach, spec.Batch.Notify, "an explicit notify each is preserved, not defaulted to all")
+	require.Equal(t, 3, spec.Batch.MaxParallel, "a positive parallel cap is preserved locally")
+
+	spec, err = ParseBatchExternalSpecJSON([]byte(`{"mode":"sequential","on_fail":"continue","items":[{"tool":"agent","input":{"prompt":"p"}}]}`))
+	require.NoError(t, err)
+	require.Equal(t, jobbatch.OnFailContinue, spec.Batch.OnFail, "an explicit sequential on_fail continue is preserved")
+
+	// The parser leaves the sequential max_parallel check to the engine: 0 and
+	// 1 pass through, and the engine rejects anything above 1 at submit time.
+	spec, err = ParseBatchExternalSpecJSON([]byte(`{"mode":"sequential","max_parallel":0,"items":[{"tool":"agent","input":{"prompt":"p"}}]}`))
+	require.NoError(t, err)
+	require.Equal(t, 0, spec.Batch.MaxParallel)
+	spec, err = ParseBatchExternalSpecJSON([]byte(`{"mode":"sequential","max_parallel":1,"items":[{"tool":"agent","input":{"prompt":"p"}}]}`))
+	require.NoError(t, err)
+	require.Equal(t, 1, spec.Batch.MaxParallel)
+}

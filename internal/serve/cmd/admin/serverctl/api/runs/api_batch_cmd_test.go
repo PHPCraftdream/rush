@@ -137,13 +137,48 @@ func TestAPICLITaskNoWaitPrintsOnlyTheRoot(t *testing.T) {
 	}
 }
 
+func TestAPICLITaskAndBatchNoWaitJSONPrintTheAcceptedObject(t *testing.T) {
+	f := newFakeBatchServer(t, `{"root_id":"r1","state":"pending"}`)
+	code, stdout, stderr := runBatchInProcess(t, f, "task", "--no-wait", "--json", "go")
+	if code != 0 || stderr != "" {
+		t.Fatalf("task code=%d stderr=%q", code, stderr)
+	}
+	var accepted apiclient.BatchAccepted
+	if err := json.Unmarshal([]byte(stdout), &accepted); err != nil {
+		t.Fatalf("task --json --no-wait %q does not decode: %v", stdout, err)
+	}
+	if accepted != (apiclient.BatchAccepted{RootID: "r1", State: "pending"}) {
+		t.Fatalf("task accepted object = %#v", accepted)
+	}
+
+	path := filepath.Join(t.TempDir(), "spec.json")
+	spec := `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"a"}}]}`
+	if err := os.WriteFile(path, []byte(spec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runBatchInProcess(t, f, "batch", "run", path, "--no-wait", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("batch code=%d stderr=%q", code, stderr)
+	}
+	accepted = apiclient.BatchAccepted{}
+	if err := json.Unmarshal([]byte(stdout), &accepted); err != nil {
+		t.Fatalf("batch --json --no-wait %q does not decode: %v", stdout, err)
+	}
+	if accepted != (apiclient.BatchAccepted{RootID: "r1", State: "pending"}) {
+		t.Fatalf("batch accepted object = %#v", accepted)
+	}
+	if got := f.seen(http.MethodGet, "/batches/r1"); len(got) != 0 {
+		t.Fatalf("--json --no-wait read the batch %d times", len(got))
+	}
+}
+
 func TestAPICLIBatchRunSubmitsTheSpecVerbatimAndLabelsMultipleNodes(t *testing.T) {
 	spec := `{"batch":{"mode":"parallel","items":[{"task":{"tool":"agent","input":{"prompt":"a"}}}]}}`
 	path := filepath.Join(t.TempDir(), "spec.json")
 	if err := os.WriteFile(path, []byte(spec), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	two := batchJSON("completed", true, taskNodeJSON("r1.2", 2, "completed", `"output":"second"`), taskNodeJSON("r1.1", 1, "completed", `"output":"first"`))
+	two := batchJSON("completed", true, taskNodeJSON("r1.2", 2, "completed", `"output":"second"`), taskNodeJSON("r1.1", 1, "completed", `"output":"first\n\n\n"`))
 	f := newFakeBatchServer(t, two)
 	code, stdout, stderr := runBatchInProcess(t, f, "batch", "run", path)
 	if code != 0 || stderr != "" {
