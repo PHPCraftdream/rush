@@ -337,6 +337,7 @@ qwen-del|qwen-del
 qwen-init|--global||bool|false
 qwen-init|--local||bool|false
 qwen-init|qwen-init
+result|--check-capture||string|
 result|--field||string|
 result|--history||bool|false
 result|--json||bool|false

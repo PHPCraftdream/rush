@@ -18,6 +18,10 @@ rush api events SESSION --after 17 --follow --json
 rush api permissions allow PERMISSION_ID
 ```
 
+## Local `rush result --check-capture`
+
+`rush result <full-session-id> --check-capture <attempt.out> [--json]` strictly reads the supplied regular capture file once and validates its report/session binding. The session argument is an ID, never a path or prefix. The shared session mirror is compared only for diagnosis (`equal`, `different`, `absent`, or `unreadable`); it never supplies text. Output includes `report`, `capture`, `mirror`, and `freshness=unverified`: arbitrary matching bytes cannot prove freshness or latest invocation. Executor `final_text`, exit reason, error, warnings, review and verbatim verdict are independent. A blank executor answer or `awaiting_answer` pause has no usable report and exits 1; readable matching reports exit 0, invalid arguments exit 2. This classifies capture readability, not run success or review outcome. Legacy `rush result` forms, including `--json` without this flag, retain their existing behavior.
+
 ## Global flags
 
 These apply to every `rush api` command.
@@ -177,7 +181,7 @@ Ask the server to stop the whole batch, or one node of it. The stop is queued an
 
 ### rush api batch output
 
-Print the output of every task node of a batch, or of one node. Live output is kept for ten minutes after the batch finishes; an expired output is reported on stderr (with the node's outcome) and does not fail the command.
+Print the output of every task node of a batch, or of one node. Output is written byte-for-byte only for `output_status: available`. Expired, unavailable, not-started and running nodes are distinct stderr notices and do not fail the command; `--json` includes `output_status`.
 
 ### rush api batch answer
 

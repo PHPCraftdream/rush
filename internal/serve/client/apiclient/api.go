@@ -15,21 +15,22 @@ import (
 
 // BatchNode is one node of a batch tree as the API reports it.
 type BatchNode struct {
-	ID             string `json:"id"`
-	ParentID       string `json:"parent_id,omitempty"`
-	Kind           string `json:"kind"`
-	Ordinal        int64  `json:"ordinal"`
-	State          string `json:"state"`
-	Cause          string `json:"cause,omitempty"`
-	Tool           string `json:"tool,omitempty"`
-	OutcomeState   string `json:"outcome_state,omitempty"`
-	OutcomeCode    string `json:"outcome_code,omitempty"`
-	OutcomeSummary string `json:"outcome_summary,omitempty"`
-	ChildSessionID string `json:"child_session_id,omitempty"`
-	Output         string `json:"output,omitempty"`
-	OutputExpired  bool   `json:"output_expired,omitempty"`
-	AwaitingAnswer bool   `json:"awaiting_answer,omitempty"`
-	Question       string `json:"question,omitempty"`
+	ID             string  `json:"id"`
+	ParentID       string  `json:"parent_id,omitempty"`
+	Kind           string  `json:"kind"`
+	Ordinal        int64   `json:"ordinal"`
+	State          string  `json:"state"`
+	Cause          string  `json:"cause,omitempty"`
+	Tool           string  `json:"tool,omitempty"`
+	OutcomeState   string  `json:"outcome_state,omitempty"`
+	OutcomeCode    string  `json:"outcome_code,omitempty"`
+	OutcomeSummary string  `json:"outcome_summary,omitempty"`
+	ChildSessionID string  `json:"child_session_id,omitempty"`
+	Output         *string `json:"output,omitempty"`
+	OutputStatus   string  `json:"output_status,omitempty"`
+	OutputExpired  bool    `json:"output_expired,omitempty"`
+	AwaitingAnswer bool    `json:"awaiting_answer,omitempty"`
+	Question       string  `json:"question,omitempty"`
 }
 
 // Batch is a batch root with all of its nodes.

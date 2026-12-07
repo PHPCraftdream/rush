@@ -46,14 +46,31 @@ nothing to disk. It pairs with ` + "`rush run --worktree`" + ` (which stores
 the latest envelope at <main>/.rush/stdin/<session>.out and archives
 previous runs there) and with
 ` + "`rush run --findings-from`" + ` (which feeds the latest envelope back into
-a new run).`,
+a new run).
+
+Strict invocation-owned capture mode:
+  rush result <full-session-id> --check-capture <attempt.out> [--json]
+Use only the exact capture owned by that invocation. Mirror bytes are for
+diagnosis only, and freshness is always unverified; matching bytes do not
+prove latest output. A top-level awaiting_answer is surfaced as a pause and
+never resumed. Checked-mode exit classifies capture readability, not run or
+review success; invalid arguments exit 2.`,
 	Example: `  rush result s1-review                    # human-readable text
   rush result s1-review --history           # timestamped archived runs
   rush result s1-review --review             # verdict + review only
   rush result s1-review --field final_text   # raw final_text for scripting
   rush result s1-review --json | jq .exit_reason
-  rush result /abs/path/envelope.out         # explicit file`,
-	Args:         cobra.ExactArgs(1),
+  rush result /abs/path/envelope.out         # explicit file
+  rush result s1-review --check-capture attempt.out # strict invocation capture`,
+	Args: func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Lookup("check-capture") != nil && cmd.Flags().Lookup("check-capture").Changed {
+			if len(args) != 1 {
+				return checkedArgumentError{"--check-capture requires exactly one full session ID"}
+			}
+			return nil
+		}
+		return cobra.ExactArgs(1)(cmd, args)
+	},
 	RunE:         runResultCmd,
 	SilenceUsage: true,
 }
@@ -61,6 +78,8 @@ a new run).`,
 // addResultFlags registers result's flags. Kept as a named helper so
 // tests can build a fresh command with the same flag set.
 func addResultFlags(c *cobra.Command) {
+	c.Flags().String("check-capture", "", "Strictly check this invocation-owned capture file against the full session ID argument.")
+	c.SetFlagErrorFunc(resultFlagError)
 	c.Flags().Bool("json", false, "Write the envelope bytes to stdout exactly as stored (no re-formatting, no re-encoding).")
 	c.Flags().Bool("review", false, "Write only the reviewer verdict and the review text (nothing when the envelope has neither).")
 	c.Flags().String("field", "", "Write one envelope field's value; strings are written raw (no quotes), other types as JSON. Fails when the field is absent.")
@@ -72,6 +91,13 @@ func runResultCmd(cmd *cobra.Command, args []string) error {
 	asReview, _ := cmd.Flags().GetBool("review")
 	history, _ := cmd.Flags().GetBool("history")
 	field, _ := cmd.Flags().GetString("field")
+	capture, _ := cmd.Flags().GetString("check-capture")
+	if cmd.Flags().Lookup("check-capture").Changed {
+		if asReview || history || field != "" {
+			return checkedArgumentError{"--check-capture is incompatible with --review, --history and --field"}
+		}
+		return runCheckedResult(cmd, args[0], capture, asJSON)
+	}
 	set := 0
 	for _, b := range []bool{asJSON, asReview, history} {
 		if b {
@@ -252,5 +278,14 @@ func NewResultCmd() *cobra.Command {
 	newResultCmdOnce.Do(func() {
 		addResultFlags(resultCmd)
 	})
-	return cmdkit.DeepFreshCmd(resultCmd)
+	cmd := cmdkit.DeepFreshCmd(resultCmd)
+	// DeepFreshCmd does not copy the unexported flag-error handler.
+	cmd.SetFlagErrorFunc(resultFlagError)
+	return cmd
+}
+
+// resultFlagError types every flag-parse failure of `result` as an invalid
+// argument (exit 2) instead of the generic exit-1 path.
+func resultFlagError(_ *cobra.Command, err error) error {
+	return checkedArgumentError{"invalid result flag: " + err.Error()}
 }
