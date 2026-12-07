@@ -146,25 +146,105 @@ func assertSDKOrigin(t *testing.T, workDir, sessionID string) {
 	require.Equal(t, message.OriginSDK, userMsg.Origin, "the user message must be stamped OriginSDK")
 }
 
+// assertPersistedOrigin read-only connects to the workspace's .rush store and
+// asserts the user-role message FIRST, then the session, both carrying
+// wantOrigin. Message-before-session ordering makes a removed ingress
+// normalize call (client.go Run/RunWithCredentials) fail on the persisted
+// user message, not on the session stamp.
+func assertPersistedOrigin(t *testing.T, workDir, sessionID string, wantOrigin message.Origin) {
+	t.Helper()
+	dataDir := filepath.Join(workDir, ".rush")
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(dataDir) })
+	q := db.New(conn)
+
+	msgs, err := message.NewService(q).List(context.Background(), sessionID)
+	require.NoError(t, err)
+	var userMsg *message.Message
+	for i := range msgs {
+		if msgs[i].Role == message.User {
+			userMsg = &msgs[i]
+		}
+	}
+	require.NotNil(t, userMsg, "the run must persist a user-role message for the prompt")
+	require.Equal(t, wantOrigin, userMsg.Origin, "the persisted user message must carry the ingress-normalized origin")
+
+	sessions := session.NewService(q, conn)
+	sess, err := sessions.Get(context.Background(), sessionID)
+	require.NoError(t, err)
+	require.Equal(t, wantOrigin, sess.Origin, "the session must carry the ingress-normalized origin")
+}
+
 func TestClientRunMarksSDKOrigin(t *testing.T) {
 	server := newOriginServer(t, "SDK_ORIGIN_RUN_OK")
 	client, workDir := openSDKClient(t, server.srv.URL)
 
-	var buf bytes.Buffer
-	res, err := client.Run(context.Background(), sdk.RunRequest{
-		Prompt:            "reply with exactly the marker text and nothing else",
-		Mode:              sdk.RunModeJSON,
-		ContinueSessionID: "sdk-origin-run",
-		Stdout:            &buf,
-		HideSpinner:       true,
-	})
-	res, err = runExpectEndTurn(res, err, &buf)
-	require.NoError(t, err)
-	require.Equal(t, "SDK_ORIGIN_RUN_OK", res.FinalText)
+	t.Run("unspecified origin defaults to SDK", func(t *testing.T) {
+		var buf bytes.Buffer
+		res, err := client.Run(context.Background(), sdk.RunRequest{
+			Prompt:            "reply with exactly the marker text and nothing else",
+			Mode:              sdk.RunModeJSON,
+			ContinueSessionID: "sdk-origin-run",
+			Stdout:            &buf,
+			HideSpinner:       true,
+		})
+		res, err = runExpectEndTurn(res, err, &buf)
+		require.NoError(t, err)
+		require.Equal(t, "SDK_ORIGIN_RUN_OK", res.FinalText)
 
-	// The fresh ContinueSessionID exercises resolveSession's get-or-create
-	// path (CreateWithIDAndOrigin) — the stamp must survive to the store.
-	assertSDKOrigin(t, workDir, "sdk-origin-run")
+		// The fresh ContinueSessionID exercises resolveSession's get-or-create
+		// path (CreateWithIDAndOrigin) — the stamp must survive to the store.
+		assertSDKOrigin(t, workDir, "sdk-origin-run")
+	})
+
+	// Real-ingress regression: the reserved continuation marker — bare and
+	// channel-tagged — must be normalized to OriginSDK before anything is
+	// persisted, while an explicit ordinary origin passes through untouched.
+	cases := []struct {
+		name       string
+		origin     message.Origin
+		wantOrigin message.Origin
+		sessionID  string
+	}{
+		{
+			name:       "bare continuation marker normalizes to SDK",
+			origin:     message.OriginContinuation,
+			wantOrigin: message.OriginSDK,
+			sessionID:  "sdk-origin-run-cont-bare",
+		},
+		{
+			name:       "continuation-from-web normalizes to SDK",
+			origin:     message.ContinuationOriginFrom(message.OriginWeb),
+			wantOrigin: message.OriginSDK,
+			sessionID:  "sdk-origin-run-cont-web",
+		},
+		{
+			name:       "explicit CLI origin passes through",
+			origin:     message.OriginCLI,
+			wantOrigin: message.OriginCLI,
+			sessionID:  "sdk-origin-run-cli",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			res, err := client.Run(context.Background(), sdk.RunRequest{
+				Prompt:            "reply with exactly the marker text and nothing else",
+				Mode:              sdk.RunModeJSON,
+				Origin:            tc.origin,
+				ContinueSessionID: tc.sessionID,
+				Stdout:            &buf,
+				HideSpinner:       true,
+			})
+			res, err = runExpectEndTurn(res, err, &buf)
+			require.NoError(t, err)
+			require.Equal(t, "SDK_ORIGIN_RUN_OK", res.FinalText)
+
+			assertPersistedOrigin(t, workDir, tc.sessionID, tc.wantOrigin)
+		})
+	}
 }
 
 func TestRunWithCredentialsMarksSDKOrigin(t *testing.T) {
@@ -191,17 +271,66 @@ func TestRunWithCredentialsMarksSDKOrigin(t *testing.T) {
 		},
 	}
 
-	var buf bytes.Buffer
-	res, err := client.RunWithCredentials(context.Background(), sdk.RunRequest{
-		Prompt:            "reply with exactly the marker text and nothing else",
-		Mode:              sdk.RunModeJSON,
-		ContinueSessionID: "sdk-origin-creds",
-		Stdout:            &buf,
-		HideSpinner:       true,
-	}, creds)
-	res, err = runExpectEndTurn(res, err, &buf)
-	require.NoError(t, err)
-	require.Equal(t, "SDK_ORIGIN_CREDS_OK", res.FinalText)
+	t.Run("unspecified origin defaults to SDK", func(t *testing.T) {
+		var buf bytes.Buffer
+		res, err := client.RunWithCredentials(context.Background(), sdk.RunRequest{
+			Prompt:            "reply with exactly the marker text and nothing else",
+			Mode:              sdk.RunModeJSON,
+			ContinueSessionID: "sdk-origin-creds",
+			Stdout:            &buf,
+			HideSpinner:       true,
+		}, creds)
+		res, err = runExpectEndTurn(res, err, &buf)
+		require.NoError(t, err)
+		require.Equal(t, "SDK_ORIGIN_CREDS_OK", res.FinalText)
 
-	assertSDKOrigin(t, workDir, "sdk-origin-creds")
+		assertSDKOrigin(t, workDir, "sdk-origin-creds")
+	})
+
+	// Same real-ingress normalization contract as Run, via the
+	// per-tenant credential path.
+	cases := []struct {
+		name       string
+		origin     message.Origin
+		wantOrigin message.Origin
+		sessionID  string
+	}{
+		{
+			name:       "bare continuation marker normalizes to SDK",
+			origin:     message.OriginContinuation,
+			wantOrigin: message.OriginSDK,
+			sessionID:  "sdk-origin-creds-cont-bare",
+		},
+		{
+			name:       "continuation-from-web normalizes to SDK",
+			origin:     message.ContinuationOriginFrom(message.OriginWeb),
+			wantOrigin: message.OriginSDK,
+			sessionID:  "sdk-origin-creds-cont-web",
+		},
+		{
+			name:       "explicit CLI origin passes through",
+			origin:     message.OriginCLI,
+			wantOrigin: message.OriginCLI,
+			sessionID:  "sdk-origin-creds-cli",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			res, err := client.RunWithCredentials(context.Background(), sdk.RunRequest{
+				Prompt:            "reply with exactly the marker text and nothing else",
+				Mode:              sdk.RunModeJSON,
+				Origin:            tc.origin,
+				ContinueSessionID: tc.sessionID,
+				Stdout:            &buf,
+				HideSpinner:       true,
+			}, creds)
+			res, err = runExpectEndTurn(res, err, &buf)
+			require.NoError(t, err)
+			require.Equal(t, "SDK_ORIGIN_CREDS_OK", res.FinalText)
+
+			assertPersistedOrigin(t, workDir, tc.sessionID, tc.wantOrigin)
+		})
+	}
 }
