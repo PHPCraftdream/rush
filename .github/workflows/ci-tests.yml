@@ -456,7 +456,18 @@ jobs:
     # 100 min: the selected-packages step alone took 73.5 min on a Windows runner
     # for a server+permission change, and the old 75 min cancelled a job whose
     # every step had passed.
-    timeout-minutes: 100
+    #
+    # 180 min (Task #274): run #47711784213 Windows native attempt1 with 141
+    # packages timed out at this 100m limit even though the last package's
+    # tests were still progressing around the 93m mark — the limit had no
+    # margin for setup/cache/restore plus npm steps on top of ~93m of test
+    # time. The same suite's retry (attempt2) completed in ~45m (cache
+    # restored fully), demonstrating the workload is valid and merely needs
+    # headroom. 180 = ~2x the observed 93m worst case, enough for setup +
+    # cache + npm on a slow runner, without changing shard topology or the
+    # sequential group loop. macOS uses the same matrix leg and also benefits
+    # from the extra margin; behavior is otherwise unchanged.
+    timeout-minutes: 180
     strategy:
       # Same rationale as the former build workflow's build matrix: one leg's failure must
       # not cancel the other mid-run.
