@@ -36,6 +36,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
@@ -215,7 +216,66 @@ func newMarkerModelControlEnv(t *testing.T) *markerModelControlEnv {
 	}
 }
 
-// TestStampBatchCallCredentialsPreservesEveryTaskSpecField pins the Round 3
+func TestStampBatchCallCredentialsDirectSpecGolden(t *testing.T) {
+	depth := 0
+	payload, err := json.Marshal(batchLeafPayload{
+		Tool: "agent", ToolCallID: "call-1", SessionID: "sess-1", RegistryID: "reg-1",
+		Input: json.RawMessage(`{"a":1}`),
+		Policy: &batchLeafPolicyContext{
+			RegistryID: "reg-1", MessageID: "msg-1",
+			RunAllowlist: &permission.RunAllowlistSpec{Restrict: true}, RestrictedToolset: "toolset-1",
+		},
+		AgentDepth: &depth,
+	})
+	require.NoError(t, err)
+	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{Kind: batchdispatch.KindAgent, Payload: payload}}
+	stamped, err := stampBatchCallCredentials(
+		withCallCredentials(context.Background(), escrowTestCreds("topsecret")), spec)
+	require.NoError(t, err)
+	raw, err := json.Marshal(stamped)
+	require.NoError(t, err)
+	const want = `{"task":{"kind":"agent","payload":{"tool":"agent","tool_call_id":"call-1","session_id":"sess-1","input":{"a":1},"registry_id":"reg-1","policy":{"registry_id":"reg-1","message_id":"msg-1","run_allowlist":{"Restrict":true,"AllowTools":null,"AllowBash":null},"restricted_toolset":"toolset-1"},"call_credentials":true,"agent_depth":0}}}`
+	require.Equal(t, want, string(raw))
+	// Operator: fill from this exact literal preimage with independent hashlib;
+	// no generator and no test-side hash computation.
+	require.Equal(t, "51e67348cdef4df9fa685fb2a1afd73cd45287082c3500bf3263c1aa87005d37", batchInvocationHash(stamped))
+}
+
+func TestStampBatchCallCredentialsRecursiveSpecGolden(t *testing.T) {
+	policy := &batchLeafPolicyContext{
+		RegistryID: "nested-registry", MessageID: "nested-message",
+		RunAllowlist: &permission.RunAllowlistSpec{Restrict: true}, RestrictedToolset: "nested-toolset",
+	}
+	agentPayload, err := json.Marshal(batchLeafPayload{
+		Tool: "agent", ToolCallID: "nested-agent-call", SessionID: "nested-session", RegistryID: "nested-registry",
+		Input: json.RawMessage(`{"a":1}`), Policy: policy,
+	})
+	require.NoError(t, err)
+	genericPayload, err := json.Marshal(batchLeafPayload{
+		Tool: "view", ToolCallID: "nested-view-call", SessionID: "nested-session", RegistryID: "nested-registry",
+		Input: json.RawMessage(`{"path":"x"}`), Policy: policy,
+	})
+	require.NoError(t, err)
+	spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode: jobbatch.ModeSequential, OnFail: jobbatch.OnFailContinue, Notify: jobbatch.NotifyEach,
+		MaxParallel: 3,
+		Items: []jobbatch.Spec{
+			{Task: &jobbatch.TaskSpec{Kind: batchdispatch.KindAgent, Payload: agentPayload, Timeout: 90 * time.Second}},
+			{Task: &jobbatch.TaskSpec{Kind: batchdispatch.KindGeneric, Payload: genericPayload, Timeout: 5 * time.Second}},
+		},
+	}}
+	stamped, err := stampBatchCallCredentials(
+		withCallCredentials(context.Background(), escrowTestCreds("topsecret")), spec)
+	require.NoError(t, err)
+	raw, err := json.Marshal(stamped)
+	require.NoError(t, err)
+	const want = `{"batch":{"mode":"sequential","on_fail":"continue","notify":"each","max_parallel":3,"items":[{"task":{"kind":"agent","payload":{"tool":"agent","tool_call_id":"nested-agent-call","session_id":"nested-session","input":{"a":1},"registry_id":"nested-registry","policy":{"registry_id":"nested-registry","message_id":"nested-message","run_allowlist":{"Restrict":true,"AllowTools":null,"AllowBash":null},"restricted_toolset":"nested-toolset"},"call_credentials":true},"timeout":90000000000}},{"task":{"kind":"generic","payload":{"tool":"view","tool_call_id":"nested-view-call","session_id":"nested-session","input":{"path":"x"},"registry_id":"nested-registry","policy":{"registry_id":"nested-registry","message_id":"nested-message","run_allowlist":{"Restrict":true,"AllowTools":null,"AllowBash":null},"restricted_toolset":"nested-toolset"}},"timeout":5000000000}}]}}`
+	require.Equal(t, want, string(raw))
+	// Operator: fill from this exact literal preimage with independent hashlib;
+	// no generator and no test-side hash computation.
+	require.Equal(t, "4689e0a7ca628f3b0e9b82bab3793d543818c84b5006cf03402ca85e4c83ea1b", batchInvocationHash(stamped))
+}
+
 // fix at the unit level: stamping copies the WHOLE TaskSpec and replaces ONLY
 // Payload. The reflect loop over jobbatch.TaskSpec fields makes any FUTURE
 // field (not just Timeout) automatically covered.
