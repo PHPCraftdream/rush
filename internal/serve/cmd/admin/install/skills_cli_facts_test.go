@@ -129,7 +129,9 @@ func TestSkillSourcesPinCurrentCLISurface(t *testing.T) {
 	require.Contains(t, rushBody, "`rush lock <password>` protects settings (non-interactive use needs `--yes`) and `rush unlock <password>` removes it",
 		"non-interactive settings lock requires --yes")
 	// Stale-result warning (run_worktree.go finish keeps the prior .out when
-	// this run's stdout is empty; result.go --history lists archived runs).
+	// this run's stdout is empty; checked capture is invocation-owned evidence).
+	require.Contains(t, rushBody, "--check-capture <attempt.out>", "strict capture mode must be documented")
+	require.Contains(t, rushBody, "freshness is unverified", "capture bytes do not prove latest invocation")
 	require.Contains(t, rushBody,
 		"does not replace the session's `.out` when this run's stdout is empty, so `rush result` may show the previous envelope",
 		"--worktree runs with empty stdout keep the previous envelope in place")
