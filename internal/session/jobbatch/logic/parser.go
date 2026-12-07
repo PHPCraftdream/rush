@@ -584,10 +584,7 @@ func (p *parser) call(t token, name string, d int) *ast {
 	}
 	var args []*ast
 	if p.tok.kind != tRParen {
-		for {
-			if p.err != nil || !p.spendFuel() {
-				break
-			}
+		for p.err == nil && p.spendFuel() {
 			args = append(args, p.parseOr(d+1))
 			if p.err != nil || !p.accept(tComma) {
 				break
