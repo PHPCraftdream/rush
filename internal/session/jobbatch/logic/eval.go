@@ -5,7 +5,8 @@ package logic
 // every failure is a typed *Diagnostic. The work counter (§5) bounds
 // evaluation even for trees assembled directly, bypassing Compile's static
 // admission: every visited AST node, every byte compared or scanned, and
-// every need-name lookup is charged against maxEvalWork.
+// every need-name lookup is charged against the evaluation's work budget
+// (default maxEvalWork; tests may pass a tighter per-evaluation budget).
 
 // ast is one node of the parsed expression tree. Produced only by the
 // parser in parser.go; tests may also assemble trees directly to exercise
@@ -44,10 +45,13 @@ func terminal(s StatusValue) bool { return validStatus(string(s)) }
 
 // evalctx carries one evaluation's inputs and its work budget. The statuses
 // map is the only authority: the evaluator never infers state from anywhere
-// else. Tests may construct it directly with just statuses.
+// else. budget is the per-evaluation work ceiling (see
+// Program.EvaluateWithBudget); it must be positive. Tests may construct the
+// context directly with just statuses.
 type evalctx struct {
 	statuses map[string]StatusValue
 	path     string
+	budget   int
 	work     int
 	depth    int
 }
@@ -55,7 +59,7 @@ type evalctx struct {
 // charge bills n work units; false means the ceiling is exceeded.
 func (c *evalctx) charge(n int) bool {
 	c.work += n
-	return c.work <= maxEvalWork
+	return c.work <= c.budget
 }
 
 // limitErr builds the typed work-limit diagnostic.
@@ -63,12 +67,26 @@ func (c *evalctx) limitErr() error {
 	return diag("limit_eval_work", c.path, "", 0)
 }
 
-// Evaluate decides one gate against the supplied terminal statuses. A nil
-// *Program is "no gate" and is always Ready. The phases are ordered: pending
-// needs first, then the implicit success guard, then the predicate itself.
+// Evaluate decides one gate against the supplied terminal statuses under the
+// design's default per-evaluation work ceiling (maxEvalWork). A nil *Program
+// is "no gate" and is always Ready.
 func (p *Program) Evaluate(statuses map[string]StatusValue) Decision {
+	return p.EvaluateWithBudget(statuses, maxEvalWork)
+}
+
+// EvaluateWithBudget is Evaluate with an explicit per-evaluation work
+// budget: every visited AST node and every byte charged above is measured
+// against budget instead of the default ceiling. A nonpositive budget is a
+// typed DecisionError/condition_error before any evaluation happens. This
+// is the bounded-work measure for the DECIDE lane; the production engine
+// path keeps the default via Evaluate.
+func (p *Program) EvaluateWithBudget(statuses map[string]StatusValue, budget int) Decision {
 	if p == nil {
 		return Decision{Outcome: Ready, Value: true}
+	}
+	if budget <= 0 {
+		err := diag("limit_eval_work", p.path, "", 0)
+		return Decision{Outcome: DecisionError, Reason: "condition_error", Err: err}
 	}
 	if len(p.needs) > MaxNeeds {
 		// Defense-in-depth for directly assembled programs: every phase below
@@ -83,7 +101,7 @@ func (p *Program) Evaluate(statuses map[string]StatusValue) Decision {
 	for _, n := range p.needs {
 		direct[n] = statuses[n]
 	}
-	c := &evalctx{statuses: direct, path: p.path}
+	c := &evalctx{statuses: direct, path: p.path, budget: budget}
 	// Phase 1: pending. Any direct need that is absent or nonterminal means
 	// wait, before the guard or the predicate is looked at — an unstarted
 	// need is a wait even when the if would statically evaluate false.
@@ -283,7 +301,7 @@ func chargeWalk(a *ast, c *evalctx) error {
 		// fit in the remaining work budget, since every queued node is
 		// charged at least 1 on a later pop (which also terminates self
 		// cycles); refuse before allocating for them.
-		if rem := maxEvalWork - c.work; len(stack)+len(n.args) > rem {
+		if rem := c.budget - c.work; len(stack)+len(n.args) > rem {
 			return c.limitErr()
 		}
 		stack = append(stack, n.args...)

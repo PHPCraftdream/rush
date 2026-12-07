@@ -2,7 +2,8 @@
 //
 // Every invocation is an ordinary batch; a one-task call uses OneItem. The
 // design is docs/plans/2026-10-07-job-batches-design.md (revision 4); this
-// package depends only on the standard library.
+// package depends only on the standard library and the sibling pure value
+// component internal/session/jobbatch/logic (P1b decision definitions).
 //
 // # Frozen contract (phase A0)
 //
@@ -41,6 +42,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 )
 
 // ID names a node. Roots are caller-supplied; descendants are deterministic
@@ -136,12 +139,67 @@ const (
 	KindRoot  NodeKind = "root"
 )
 
+// logicDefinition is the internal typed decision definition of one task
+// leaf (P1b): declared direct sibling needs plus the already compiled
+// predicate. It is private to this package; there is no public wire, intake,
+// storage or documentation surface. The engine clones Needs at ingress and
+// treats Program as immutable; later-phase definition fields stay absent and
+// rejected by the pure component.
+type logicDefinition struct {
+	Name    string
+	Needs   []string
+	Program *logic.Program
+}
+
+// logicFact is one immutable terminal fact: a declared need name and its
+// frozen terminal status at gathering time.
+type logicFact struct {
+	Name   string
+	Status logic.StatusValue
+}
+
+// logicFactSet is the immutable, ordered fact snapshot one leaf evaluation
+// consumes. Entries are gathered exactly once, after every explicit need is
+// terminal, in declaration order; the set never changes, and each
+// evaluation reads a fresh evaluator input map built from these copied
+// entries, never an ephemeral local map or a partial snapshot.
+type logicFactSet struct {
+	facts []logicFact
+}
+
+// newLogicFactSet gathers the facts of needs via status; ok=false (a need
+// with no recorded terminal result) yields a nil set.
+func newLogicFactSet(needs []string, status func(string) (logic.StatusValue, bool)) *logicFactSet {
+	fs := &logicFactSet{facts: make([]logicFact, 0, len(needs))}
+	for _, name := range needs {
+		s, ok := status(name)
+		if !ok {
+			return nil
+		}
+		fs.facts = append(fs.facts, logicFact{Name: name, Status: s})
+	}
+	return fs
+}
+
+// evaluatorInput returns a fresh evaluator input map over the frozen facts.
+func (f *logicFactSet) evaluatorInput() map[string]logic.StatusValue {
+	m := make(map[string]logic.StatusValue, len(f.facts))
+	for _, fact := range f.facts {
+		m[fact.Name] = fact.Status
+	}
+	return m
+}
+
 // TaskSpec describes one leaf.
 type TaskSpec struct {
 	Kind    string          `json:"kind"`
 	Group   string          `json:"group,omitempty"`   // Empty: the default group "".
 	Payload json.RawMessage `json:"payload,omitempty"` // Opaque to the engine; read-only once accepted.
 	Timeout time.Duration   `json:"timeout,omitempty"` // Zero means no item timeout.
+
+	// logic is the internal decision definition; nil for legacy leaves. It
+	// is never serialized and never part of any view.
+	logic *logicDefinition
 }
 
 // BatchSpec describes a batch and its direct children.
