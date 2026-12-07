@@ -39,7 +39,7 @@ reductions are implied. Detailed rollout is also summarized in the
 
 ## CLI batch run
 
-`rush batch run` executes the root synchronously and waits for it to settle. Its JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf includes `node_id`, `state`, `code`, `summary`, `output`, and optional `details`. Text output lists the root state and each leaf; `details` is JSON-only. See [batch CLI results and lifecycle](batch-cli-results.md) for output capture, disposal, retention, and safe recovery guidance.
+`rush batch run` executes the root synchronously and waits for it to settle. Its JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf includes `node_id`, `state`, `code`, `summary`, `output`, `output_status`, and optional `details`. `output_status` is always present and is `available` when the leaf's output was read (including a successful read of zero bytes), `not_started` when the leaf never ran (e.g. a sequential stop skip), or `expired` when a released leaf's cached output is no longer retained; `not_started` and `expired` leaves have empty `output`. Text output lists the root state and each leaf in the legacy line shape; only `not_started` and `expired` leaves append ` output_status=<value>`. `details` is JSON-only. See [batch CLI results and lifecycle](batch-cli-results.md) for output capture, disposal, retention, and safe recovery guidance.
 
 Example JSON root spec:
 
