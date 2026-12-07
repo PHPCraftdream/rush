@@ -577,7 +577,7 @@ The argument is a session id — looked up as
 `<main-checkout>/.rush/stdin/<id>.out` via `git rev-parse --git-common-dir`,
 so id lookup also works from inside a linked git worktree (it resolves the
 file `rush run --worktree` writes) — or a direct path to an envelope file (a
-path that exists always wins). Five modes:
+path that exists always wins). Five legacy modes:
 
 ```
 rush result s1-review                    # human-readable text
@@ -587,6 +587,8 @@ rush result s1-review --field final_text # raw final_text for scripting
 rush result s1-review --json | jq .exit_reason
 rush result /abs/path/envelope.out       # explicit file
 ```
+
+The separate opt-in strict capture check is not a sixth legacy mode: use `rush result <full-session-id> --check-capture <attempt.out> [--json]` for an invocation-owned capture. It never falls back to the mirror; `freshness=unverified` means matching bytes do not prove latest invocation.
 
 `--json` writes the stored bytes exactly (no re-marshalling); `--field`
 prints string values raw (no quotes) and other types as JSON;
