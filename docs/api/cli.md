@@ -177,7 +177,7 @@ Ask the server to stop the whole batch, or one node of it. The stop is queued an
 
 ### rush api batch output
 
-Print the output of every task node of a batch, or of one node. Live output is kept for ten minutes after the batch finishes; an expired output is reported on stderr (with the node's outcome) and does not fail the command.
+Print the output of every task node of a batch, or of one node. Output is written byte-for-byte only for `output_status: available`. Expired, unavailable, not-started and running nodes are distinct stderr notices and do not fail the command; `--json` includes `output_status`.
 
 ### rush api batch answer
 
