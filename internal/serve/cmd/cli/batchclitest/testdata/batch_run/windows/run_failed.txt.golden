@@ -1,6 +1,6 @@
 batch ROOTID failed
 ROOTID.1 failed code=exit_7 summary=FAILURE
 
-Exit code 1 output=FAILURE
+Exit code 7 output=FAILURE
 
 ROOTID.2 skipped code= summary= output= output_status=not_started
