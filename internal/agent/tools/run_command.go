@@ -317,7 +317,13 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					// Non-zero exit (or other spawn-time failure) — the
 					// model must see it and can correct. NOT a Go error.
 					text := truncateOutput(buf.String())
-					if code := shell.ExitCode(execErr); code != 0 {
+					code := shell.ExitCode(execErr)
+					// shell.ExitCode knows only interpreter statuses and
+					// reports 1 for a real process exit: take the true code.
+					if exitErr, ok := errors.AsType[*exec.ExitError](execErr); ok && exitErr.ExitCode() > 0 {
+						code = exitErr.ExitCode()
+					}
+					if code != 0 {
 						text += fmt.Sprintf("\nExit code %d", code)
 					}
 					if clampNotice != "" {
