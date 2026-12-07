@@ -125,9 +125,10 @@ func TestAPIClientWaitStopsOnAHeldQuestionAndAnswerResumes(t *testing.T) {
 	done, err := client.WaitBatch(ctx, accepted.RootID)
 	require.NoError(t, err)
 	require.Equal(t, "completed", done.State)
-	require.NotNil(t, done.Nodes[len(done.Nodes)-1].Output)
-	require.NotNil(t, done.Nodes[0].Output)
-	require.Contains(t, *done.Nodes[len(done.Nodes)-1].Output+*done.Nodes[0].Output, "child finished: 8080")
+	// Only the task node carries output (the batch root has none).
+	task := done.Nodes[len(done.Nodes)-1]
+	require.NotNil(t, task.Output)
+	require.Contains(t, *task.Output, "child finished: 8080")
 
 	// The question is answered: a second answer is the API's 409, a plain failure here.
 	err = client.AnswerBatchQuestion(ctx, accepted.RootID, held[0].ID, "again")
