@@ -158,6 +158,29 @@ func TestStartRegistersCancellableContext(t *testing.T) {
 	genCtx, genCancel := context.WithCancel(t.Context())
 	defer genCancel()
 	done := g.Start(genCtx, true, "sess-1", "please title me", cfg)
+	// closeRelease unblocks errModel.Stream exactly once; both the success
+	// path (after the explicit CancelAll assertion) and the zero-trust
+	// deferred cleanup go through it, so release can never be double-closed.
+	var closeOnce sync.Once
+	closeRelease := func() { closeOnce.Do(func() { close(release) }) }
+	// Zero-trust cleanup on EVERY return path (any t.Fatalf below included):
+	// CancelAll fires the still-registered title context so a wedged
+	// Generate/fallback cannot run unbounded, closeRelease unblocks
+	// errModel.Stream, and the generation's done channel is joined under a
+	// bounded timeout that reports (t.Errorf, not Fatal) on failure. A nil
+	// done (refused Start) has nothing to join.
+	defer func() {
+		h.reg.CancelAll()
+		closeRelease()
+		if done == nil {
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("cleanup: title goroutine did not exit within 5s of CancelAll + release")
+		}
+	}()
 	if done == nil {
 		t.Fatalf("Start returned nil for needsTitle=true")
 	}
@@ -191,7 +214,7 @@ func TestStartRegistersCancellableContext(t *testing.T) {
 		t.Fatalf("Registry.CancelAll did not cancel the in-flight title context (no-op CancelAll or missing registration)")
 	}
 
-	close(release)
+	closeRelease()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
