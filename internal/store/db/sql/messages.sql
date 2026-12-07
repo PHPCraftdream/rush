@@ -343,6 +343,7 @@ SELECT
     CAST(COALESCE(SUM(reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
     CAST(COALESCE(SUM(cache_creation_tokens), 0) AS INTEGER) AS cache_creation_tokens,
     CAST(COALESCE(SUM(cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
+    CAST(COALESCE(SUM(CASE WHEN COALESCE(usage_estimated, 0) = 0 AND cache_support = 'native' AND COALESCE(cache_read_tokens, 0) = 0 THEN 1 ELSE 0 END), 0) AS INTEGER) AS ambiguous_zero_read_rows,
     CAST(COALESCE(SUM(total_tokens), 0) AS INTEGER) AS total_tokens,
     CAST(COALESCE(SUM(cost_usd), 0) AS REAL) AS cost_usd
 FROM messages
@@ -383,6 +384,7 @@ SELECT
     CAST(COALESCE(SUM(reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
     CAST(COALESCE(SUM(cache_creation_tokens), 0) AS INTEGER) AS cache_creation_tokens,
     CAST(COALESCE(SUM(cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
+    CAST(COALESCE(SUM(CASE WHEN COALESCE(usage_estimated, 0) = 0 AND cache_support = 'native' AND COALESCE(cache_read_tokens, 0) = 0 THEN 1 ELSE 0 END), 0) AS INTEGER) AS ambiguous_zero_read_rows,
     CAST(COALESCE(SUM(total_tokens), 0) AS INTEGER) AS total_tokens,
     CAST(COALESCE(SUM(cost_usd), 0) AS REAL) AS cost_usd
 FROM messages
@@ -404,6 +406,7 @@ SELECT
     CAST(COALESCE(SUM(reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
     CAST(COALESCE(SUM(cache_creation_tokens), 0) AS INTEGER) AS cache_creation_tokens,
     CAST(COALESCE(SUM(cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
+    CAST(COALESCE(SUM(CASE WHEN COALESCE(usage_estimated, 0) = 0 AND cache_support = 'native' AND COALESCE(cache_read_tokens, 0) = 0 THEN 1 ELSE 0 END), 0) AS INTEGER) AS ambiguous_zero_read_rows,
     CAST(COALESCE(SUM(total_tokens), 0) AS INTEGER) AS total_tokens,
     CAST(COALESCE(SUM(cost_usd), 0) AS REAL) AS cost_usd
 FROM messages

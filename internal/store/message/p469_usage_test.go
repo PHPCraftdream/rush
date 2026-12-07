@@ -18,6 +18,14 @@ import (
 //   - a session total computed over 3 of 400 messages with no indication
 //   - an aggregate across two models claiming one model's cache visibility
 
+func TestCacheHitRatio_NativeZeroReadIsAmbiguousAndCannotReportRatio(t *testing.T) {
+	u := TokenUsage{InputTokens: 100, CacheSupport: CacheSupportNative, CacheReadAmbiguous: true}
+	_, ok := u.CacheHitRatio()
+	require.False(t, ok)
+	require.Equal(t, int64(100), u.InputTokens)
+	require.Equal(t, int64(0), u.CacheReadTokens)
+}
+
 func TestCacheHitRatio_RefusesToAnswerWithoutProviderSupport(t *testing.T) {
 	u := TokenUsage{
 		InputTokens:  1000,
@@ -194,8 +202,6 @@ func TestSetUsage_RoundTripsThroughDBAndAggregates(t *testing.T) {
 	require.Equal(t, int64(170), sonnet.Usage.CacheReadTokens)
 	require.Equal(t, int64(5), sonnet.Usage.CacheCreationTokens)
 	require.InDelta(t, 0.30, sonnet.Usage.CostUSD, 1e-9)
-
-	// 170 cached out of a 205-token prompt (30 + 170 + 5).
 	ratio, ok := sonnet.Usage.CacheHitRatio()
 	require.True(t, ok)
 	require.InDelta(t, 170.0/205.0, ratio, 1e-9)
@@ -204,7 +210,14 @@ func TestSetUsage_RoundTripsThroughDBAndAggregates(t *testing.T) {
 	// model's ratio down inside one blended number.
 	codex := byModel["cli-codex-sol"]
 	require.Equal(t, int64(1), codex.Messages)
+	require.Equal(t, int64(1), codex.AmbiguousZeroReadRows)
+	ratio, ok = codex.Usage.CacheHitRatio()
+	require.False(t, ok, "one ambiguous native zero suppresses the aggregate ratio")
+	require.Equal(t, int64(1000), codex.Usage.InputTokens)
 	require.Equal(t, int64(0), codex.Usage.CacheReadTokens)
+	require.Equal(t, int64(5), codex.Usage.OutputTokens)
+	require.Equal(t, int64(1005), codex.Usage.TotalTokens)
+	require.InDelta(t, 0.0, codex.Usage.CostUSD, 1e-9)
 }
 
 // TestSetUsage_MissingUsageIsCountedNotAssumedZero pins the coverage signal:
@@ -263,10 +276,7 @@ func TestSetUsage_IgnoresEmptyUsage(t *testing.T) {
 	require.Equal(t, int64(1), report.MissingUsage, "it stays counted as missing instead")
 }
 
-// TestSetUsage_StoresMeasuredZeroCacheAsRecorded is the counterpart: a turn
-// that really had no cache hits must be stored and reported, since "0 hits" is
-// a finding, not an absence of data.
-func TestSetUsage_StoresMeasuredZeroCacheAsRecorded(t *testing.T) {
+func TestSetUsage_StoresNativeZeroCacheAsAmbiguousRecorded(t *testing.T) {
 	_, q := newTestMessageDB(t)
 	svc := NewService(q)
 	ctx := t.Context()
@@ -286,13 +296,50 @@ func TestSetUsage_StoresMeasuredZeroCacheAsRecorded(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, report.ByModel, 1)
 	require.Equal(t, int64(0), report.MissingUsage)
-
-	ratio, ok := report.ByModel[0].Usage.CacheHitRatio()
-	require.True(t, ok, "a measured zero IS answerable — unlike an unsupported provider")
-	require.Zero(t, ratio)
+	require.Equal(t, int64(1), report.ByModel[0].AmbiguousZeroReadRows)
+	require.Equal(t, int64(1), report.ByModel[0].Usage.AmbiguousZeroReadRows)
+	require.Equal(t, int64(1), report.Total().AmbiguousZeroReadRows)
+	_, ok := report.ByModel[0].Usage.CacheHitRatio()
+	require.False(t, ok, "a persisted native zero is ambiguous because storage has no presence bit")
+	require.Equal(t, int64(1234), report.ByModel[0].Usage.InputTokens)
+	require.Equal(t, int64(0), report.ByModel[0].Usage.CacheReadTokens)
+	require.Equal(t, int64(7), report.ByModel[0].Usage.OutputTokens)
+	require.Equal(t, int64(1241), report.ByModel[0].Usage.TotalTokens)
 }
 
-// ── Period / cross-session aggregation (task #474) ───────────────────────────
+func TestUsageBySession_LabelsPreChangeNativeZeroRowAmbiguous(t *testing.T) {
+	sqlDB, q := newTestMessageDB(t)
+	svc := NewService(q)
+	ctx := t.Context()
+	msg, err := svc.Create(ctx, "p469-historical-zero", CreateMessageParams{
+		Role: Assistant, Parts: []ContentPart{TextContent{Text: "legacy row"}},
+	})
+	require.NoError(t, err)
+	// The pre-change schema stored counters and cache support, but no presence bit.
+	_, err = sqlDB.ExecContext(ctx, `UPDATE messages SET input_tokens=?, output_tokens=?, cache_read_tokens=NULL,
+		total_tokens=?, cost_usd=?, usage_provider=?, usage_model=?, cache_support='native', usage_estimated=0 WHERE id=?`,
+		1234, 7, 1241, 0.25, "codex", "model-a", msg.ID)
+	require.NoError(t, err)
+
+	got, err := svc.Get(ctx, msg.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got.Usage)
+	require.True(t, got.Usage.CacheReadAmbiguous)
+	require.Equal(t, int64(1234), got.Usage.InputTokens)
+	require.Equal(t, int64(0), got.Usage.CacheReadTokens)
+
+	report, err := svc.UsageBySession(ctx, "p469-historical-zero")
+	require.NoError(t, err)
+	require.Len(t, report.ByModel, 1)
+	require.Equal(t, int64(1), report.ByModel[0].AmbiguousZeroReadRows)
+	require.Equal(t, int64(1234), report.ByModel[0].Usage.InputTokens)
+	require.Equal(t, int64(0), report.ByModel[0].Usage.CacheReadTokens)
+	require.Equal(t, int64(7), report.ByModel[0].Usage.OutputTokens)
+	require.Equal(t, int64(1241), report.ByModel[0].Usage.TotalTokens)
+	require.InDelta(t, 0.25, report.ByModel[0].Usage.CostUSD, 1e-9)
+	_, ok := report.ByModel[0].Usage.CacheHitRatio()
+	require.False(t, ok)
+}
 
 // TestUsageByModelInRange_GroupsByProducingModelAcrossSessions is the property
 // `sessions cost` cannot provide: it groups by sessions.smart_model_id, so a
