@@ -52,6 +52,10 @@ func RunTree(ctx context.Context, target string) (static.Tree, error) {
 			return static.Tree{}, err
 		}
 	}
+	// Windows reports temp paths in 8.3 short form on one side and long form on
+	// the other; compare canonical forms so an inside path is never "outside".
+	root = canonicalPath(root)
+	candidate = canonicalPath(candidate)
 	targetRel, err := filepath.Rel(root, candidate)
 	if err != nil {
 		return static.Tree{}, err
@@ -75,4 +79,13 @@ func RunTree(ctx context.Context, target string) (static.Tree, error) {
 		paths = strings.Split(trimmed, "\x00")
 	}
 	return static.InspectTree(root, filepath.ToSlash(targetRel), paths)
+}
+
+// canonicalPath resolves symlinks and, on Windows, short 8.3 names; a path
+// that cannot be resolved is returned unchanged.
+func canonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
 }
