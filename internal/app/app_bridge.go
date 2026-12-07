@@ -345,7 +345,12 @@ func (app *App) BatchRelease(ctx context.Context, owner, root string) error {
 	return appbatch.BatchRelease(app.batchCLIParams(), ctx, owner, root)
 }
 
-func (app *App) BatchResult(ctx context.Context, owner, root string) ([]db.BatchNode, map[string]string, error) {
+// BatchResult reads the stored tree plus, for every task node, its captured
+// output and one output status (appbatch.BatchOutputAvailable including a
+// zero-byte read, BatchOutputNotStarted for a never-started leaf, or
+// BatchOutputExpired after release evicted the cache entry). Non-sentinel
+// output-read failures are returned wrapped as before.
+func (app *App) BatchResult(ctx context.Context, owner, root string) ([]db.BatchNode, map[string]string, map[string]string, error) {
 	return appbatch.BatchResult(app.batchCLIParams(), ctx, owner, root)
 }
 
