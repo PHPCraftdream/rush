@@ -423,6 +423,8 @@ func sessionsStatusPhase(v sessionfacts.ActivityVerdict) string {
 func sessionsStatusProcessBlock(f sessionfacts.ActivityFacts, notes *[]string) sessionStatusProcess {
 	p := sessionStatusProcess{Alive: "unknown"}
 	switch {
+	// Alive/dead driver probe statuses stay precedence-first: a real probe
+	// result outranks the session lock even when a held lock's PID contradicts it.
 	case f.Driver != nil:
 		pid := f.Driver.PID
 		p.DriverPID = &pid
@@ -441,6 +443,12 @@ func sessionsStatusProcessBlock(f sessionfacts.ActivityFacts, notes *[]string) s
 			p.Evidence = fmt.Sprintf(
 				"rush run driver marker: PID %d on host %s, host lock probe is unknown",
 				pid, cliout.Short(f.Driver.HostID))
+			if f.Lock.Kind == session.LockHeld {
+				p.Alive = true
+				p.Evidence += fmt.Sprintf(
+					"; session lock held by PID %d, so the holder process is alive",
+					f.Lock.PID)
+			}
 			*notes = append(*notes, fmt.Sprintf(
 				"host lock probe unknown for driver host %s; process liveness could not be established",
 				cliout.Short(f.Driver.HostID)))
@@ -448,6 +456,12 @@ func sessionsStatusProcessBlock(f sessionfacts.ActivityFacts, notes *[]string) s
 			p.Evidence = fmt.Sprintf(
 				"rush run driver marker: PID %d on host %s, host lock probe returned an unrecognized status",
 				pid, cliout.Short(f.Driver.HostID))
+			if f.Lock.Kind == session.LockHeld {
+				p.Alive = true
+				p.Evidence += fmt.Sprintf(
+					"; session lock held by PID %d, so the holder process is alive",
+					f.Lock.PID)
+			}
 			*notes = append(*notes, fmt.Sprintf(
 				"host lock probe returned an unrecognized status for driver host %s",
 				cliout.Short(f.Driver.HostID)))
