@@ -49,7 +49,9 @@ is unsupported.`,
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a
 partial tree. Use --json for structured output.`}
-	batchAddCmd = &cobra.Command{Use: "add <root-or-parent>", Short: "Add items to a batch from inside its owner process", Args: cobra.ExactArgs(1), RunE: batchAdd, Long: `Add direct items to a batch from inside its owner process. This is
+	batchAddCmd = &cobra.Command{Use: "add <root-or-parent>", Short: "Add items to a batch from inside its owner process", Args: cobra.ExactArgs(1), RunE: batchAdd, Long: `Add direct items to a batch from inside its owner process. The single
+argument names a batch root or a nested batch parent (not a task leaf);
+a leaf, unknown, ambiguous, or foreign node is refused. This command is
 owner-process-only: a separate rush CLI process cannot access the owner's
 runtime and cannot add items. The spec must contain batch items.`}
 	batchStopCmd = &cobra.Command{Use: "stop <root-id|node-id>", Short: "Queue a stop request for a batch root or node", Args: cobra.ExactArgs(1), RunE: batchStop, Long: `Queue a request to stop a batch root or node. By default the result is
@@ -284,7 +286,17 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 		if spec.Batch == nil {
 			return errors.New("batch add spec must contain batch items")
 		}
-		return owner.BatchAdd(cmd.Context(), args[0], args[0], spec.Batch.Items)
+		// Resolve against the owner App's own store (the one BatchAdd re-reads),
+		// never a store re-derived from flags or the working directory.
+		fac, err := owner.BatchCLIStore()
+		if err != nil {
+			return err
+		}
+		identity, nodeID, err := findBatchCLIIdentity(cmd.Context(), fac.Store, args[0])
+		if err != nil {
+			return err
+		}
+		return owner.BatchAdd(cmd.Context(), identity.Root, nodeID, spec.Batch.Items)
 	}
 	// A CLI invocation is a separate process and cannot possess the owner's runtime.
 	store, _, closeStore, err := batchReadStore(cmd)
