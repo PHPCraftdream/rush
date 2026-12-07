@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -301,6 +302,26 @@ func executeBatchCLIHelper() {
 		result.Error = err.Error()
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(result)
+	os.Exit(0)
+}
+
+// batchCLIExecEnv opts a subprocess into the production CLI entry point.
+const batchCLIExecEnv = "R14_BATCH_CLI_EXEC"
+
+// runBatchCLIProductionExec is the opt-in production path (R14_BATCH_CLI_EXEC=1,
+// dispatched from TestMain before the helper): it rewrites os.Args to the encoded
+// invocation and calls the real cli.Execute, whose exit mapping (execute.go:130-147)
+// maps a non-token, non-StopError command error to exit code 1 through
+// journal.ExitWithAudit. Execute never returns on error; the os.Exit(0) below only
+// covers a successful command in this helper role.
+func runBatchCLIProductionExec() {
+	var args []string
+	if err := json.Unmarshal([]byte(os.Getenv("R14_BATCH_CLI_ARGS")), &args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	os.Args = append([]string{os.Args[0]}, args...)
+	cli.Execute()
 	os.Exit(0)
 }
 
