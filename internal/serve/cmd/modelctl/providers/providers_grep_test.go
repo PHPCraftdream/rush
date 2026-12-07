@@ -101,3 +101,56 @@ func TestMatchesGrep_ByName(t *testing.T) {
 	assert.True(t, matchesGrep("zai", p, "z"))
 	assert.True(t, matchesGrep("zai", p, "openai"))
 }
+
+// Task #267 (lane helps, fix round 1): `providers enable` only clears
+// providers.<id>.disable (providers_write.go RunE); it never fetches models.
+// The Short must say it does NOT refresh the model list, and must point at
+// `fetch-models` (the read-only live query) rather than implying a refresh
+// happens. The Long additionally distinguishes fetch-models (read-only) from
+// `update <id>` (fetches and stores). Revert-check: restoring the old Short
+// "Enable a provider and refresh its model list" or the old Long's
+// "to refresh its model list afterwards" phrasing turns assertions red.
+
+func TestProvidersEnableShort_DoesNotClaimModelRefresh(t *testing.T) {
+	require.Contains(t, providersEnableCmd.Short, "does not refresh")
+	require.Contains(t, providersEnableCmd.Short, "fetch-models")
+	require.NotContains(t, providersEnableCmd.Short, "Enable a provider and refresh")
+}
+
+func TestProvidersEnableLong_DistinguishesFetchModelsFromUpdate(t *testing.T) {
+	require.Contains(t, providersEnableCmd.Long, "does not touch the")
+	// fetch-models is the read-only live query.
+	require.Contains(t, providersEnableCmd.Long, `fetch-models <id>" queries the`)
+	require.Contains(t, providersEnableCmd.Long, "read-only")
+	// update <id> is the fetch-and-store path.
+	require.Contains(t, providersEnableCmd.Long, `update <id>"`)
+	require.Contains(t, providersEnableCmd.Long, "stores it on the provider entry")
+}
+
+// Task #267 (lane helps, final follow-up): `providers show` and
+// `providers grep` previously registered only a Short (no Long). Added the
+// smallest useful Long, verified against the implementations:
+//   - show prints the merged effective provider view with the API key always
+//     masked (makeProviderListItem/cliout.MaskKey), or one JSON object via
+//     --json;
+//   - grep is a case-insensitive substring filter on id/name/type printing a
+//     table like list's but WITHOUT its PEAK column (grep's tabwriter header
+//     has no PEAK field; fix round 1), and prints a "no providers matched"
+//     notice to stderr when nothing matches.
+// Revert-check: emptying either Long turns the assertions red.
+
+func TestProvidersShowLong_DescribesMaskingAndJSON(t *testing.T) {
+	require.NotEmpty(t, providersShowCmd.Long)
+	long := strings.Join(strings.Fields(providersShowCmd.Long), " ")
+	require.Contains(t, long, "masked")
+	require.Contains(t, long, "peak-hours")
+	require.Contains(t, long, "--json")
+}
+
+func TestProvidersGrepLong_DescribesFilterAndListTable(t *testing.T) {
+	require.NotEmpty(t, providersGrepCmd.Long)
+	long := strings.Join(strings.Fields(providersGrepCmd.Long), " ")
+	require.Contains(t, long, "case-insensitive")
+	require.Contains(t, long, `rush providers list`)
+	require.Contains(t, long, "stderr")
+}
