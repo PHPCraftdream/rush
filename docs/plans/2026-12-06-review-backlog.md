@@ -201,3 +201,65 @@ by the reviewer; the two P1 findings were also re-read by the orchestrator.
   "upstream". Operator rule of 2026-12-06: upstream is our own repository and
   `charmbracelet/crush` is forgotten; reword those mentions (for example "the
   original project this one was forked from") in the next README touch.
+
+## 8. Second-pass lane reviews 2026-12-07 (lanes docfix, texts2, readme2, lockdup; P2/P3 open)
+
+The four lanes closed what they were given; their reviews returned no P0/P1.
+The items below are what the reviewers still found and the stop rule leaves
+open. Each was read against the source by the reviewer.
+
+Ledgers and plan documents (lane docfix):
+
+- `docs/plans/2026-11-16-sprint0-agent-execution.tsv` rows 2767-2771 and
+  2775-2778 record DM6 baseline lines `11-15,146,153,155,159`; at
+  `dceee3de8c^` the declarations stand in `internal/agent/delegation_role_models.go`
+  at `13-17,148,155,157,161`. Re-anchor or date them.
+- `docs/plans/2026-11-16-sprint0-agent-dm5a-diagnostics.tsv` row 2 mixes
+  historical and live evidence: it still says "verbatim" in the present tense,
+  gives `:51` for the builder now at `batchmeta/notice_glue.go:54`, and names a
+  caller now at `internal/agent/agent_options.go:292`. Date the historical
+  evidence instead of rewriting its hashes.
+- `docs/plans/2026-11-24-session-scout.md:558` still tells later lanes to use
+  "the lock wrapper".
+
+Help and skill texts (lane texts2):
+
+- `claude_crush_fallback_command.yaml:79` promises an RFC3339 timestamp although
+  `:83` handles `unknown`; `:105` says only `clear` ends hard-limit fallback
+  while `:120` also permits operator direction; the `testdata` mirror repeats
+  both contradictions and the pins allow them.
+- `claude_slash_command.yaml:38` names `batch_add` but still leads with the
+  standalone command, which cannot add to a batch owned by another process;
+  lead with the owner's tool.
+- `docs/plans/2026-12-06-helps-ledger.md` lines 448, 501-506 and 560 present
+  superseded wording as current, line 955 points at the wrong assertions, and
+  the ledger grew to 962 lines.
+- Runtime text, not a help string: `internal/agent/runtime/policy/usage/quota_peak_hours.go:139-143`
+  appends a scheduling instruction unconditionally although `:120` says not to
+  schedule a timed resume when the time is unknown.
+
+README (lane readme2):
+
+- `README.md` (`cli-refresh`, near the "all 10" sentence) reads as equivalent to
+  running the ten standalone commands; the Claude path leaves `/wrush` and
+  `/wcrush` alone and its delete step also removes owned legacy `crush` and
+  `crush-fallback` entries (`internal/serve/cmd/admin/install/cli_refresh.go:55-117`).
+- `--history` lists archive metadata, not envelope contents, and can return
+  success while every matching archive is unreadable (`README.md` result section,
+  `internal/serve/cmd/admin/reports/result.go:149-175`).
+- `docs/plans/2026-12-06-readme-ledger.md` lines 564-565, 603-610, 633-635 and
+  714-719 keep the old SDK wording ("a second application-mode open") and the
+  false deploy-as-release description in a row that is marked closed.
+- Code, inferred from source and not run: the lock-wrapped `bash` path checks
+  permissions with the requested working directory but passes it only as lock
+  metadata; the child starts without `cmd.Dir` and inherits Rush's directory
+  (`internal/agent/tools/bash.go:164-186,230`,
+  `internal/agent/safety/lockwrap/lock_wrap.go:54`,
+  `internal/kit/sys/machinelock/lock.go:255-274`).
+
+Root `lock` (lane lockdup):
+
+- A settings-lock password spelled `run` or `list` selects the machine
+  subcommand before the settings argument validation
+  (`internal/serve/cmd/admin/settings/lock.go:24-41`); an unescaped password
+  needs `--` or another spelling. Pre-existing, now visible in one place.
