@@ -43,6 +43,62 @@ func TestPeakHoursStoppedFinishText(t *testing.T) {
 	})
 }
 
+// Regression for the §8 texts2 finding: the scheduling paragraph must be
+// appended only when a concrete structured ReopensAt time is known; the
+// unknown-time text must state no time is known and defer to the operator.
+func TestPeakHoursGuidance_SchedulingParagraphGatedOnKnownReopenTime(t *testing.T) {
+	knownParagraph := "If an orchestrating agent is driving this session: schedule a resume " +
+		"for RESUME AT above (e.g. CronCreate / a scheduled wakeup) and " +
+		"re-invoke `rush run --session <this session>` then — do not retry " +
+		"immediately, and do not pass --allow-peak-hours unless a human " +
+		"operator explicitly asked for that specific run."
+
+	t.Run("known ReopensAt keeps the exact scheduling paragraph", func(t *testing.T) {
+		reopens := time.Date(2026, 7, 8, 12, 0, 0, 0, time.Local)
+		err := &PeakHoursError{ProviderID: "zai", Start: "08:00", End: "12:00", ReopensAt: reopens}
+		guidance := PeakHoursGuidance(err)
+		want := "RESUME AT: 2026-07-08 12:00 (local time, RFC3339: " + reopens.Format(time.RFC3339) + ")\n\n" +
+			"This is not a crash — rush is intentionally refusing/halting because " +
+			"of the provider's peak-hours window. rush is exiting now; it will " +
+			"not retry on its own.\n\n" + knownParagraph
+		if guidance != want {
+			t.Fatalf("known ReopensAt output must stay byte-identical to the pre-gate text:\n got %q\nwant %q", guidance, want)
+		}
+	})
+
+	t.Run("zero ReopensAt carries no scheduling advice", func(t *testing.T) {
+		err := &PeakHoursError{ProviderID: "zai", Start: "08:00", End: "12:00", ReopensAt: time.Time{}}
+		guidance := PeakHoursGuidance(err)
+		if strings.Contains(guidance, knownParagraph) {
+			t.Fatalf("unknown ReopensAt must not append the timed-resume scheduling paragraph, got %q", guidance)
+		}
+		for _, phrase := range []string{"schedule a resume", "CronCreate"} {
+			if strings.Contains(guidance, phrase) {
+				t.Errorf("unknown ReopensAt guidance %q must not contain %q", guidance, phrase)
+			}
+		}
+		if !strings.Contains(guidance, "No reopen time is known") {
+			t.Errorf("unknown ReopensAt guidance %q must state that no reopen time is known", guidance)
+		}
+		if !strings.Contains(guidance, "wait for explicit operator direction") {
+			t.Errorf("unknown ReopensAt guidance %q must instruct waiting for operator direction", guidance)
+		}
+		if !strings.Contains(guidance, "do not schedule a timed resume") {
+			t.Errorf("unknown ReopensAt guidance %q must keep the explicit do-not-schedule resume line", guidance)
+		}
+	})
+
+	t.Run("non-PeakHoursError is treated as unknown time", func(t *testing.T) {
+		guidance := PeakHoursGuidance(errors.New("wrapped peak-hours refusal without structure"))
+		if strings.Contains(guidance, knownParagraph) {
+			t.Fatalf("unstructured error must not append the timed-resume scheduling paragraph, got %q", guidance)
+		}
+		if !strings.Contains(guidance, "wait for explicit operator direction") {
+			t.Errorf("unstructured error guidance %q must defer to operator direction", guidance)
+		}
+	})
+}
+
 func TestPeakHoursGuidance_CustomMessage(t *testing.T) {
 	reopensAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.Local)
 
