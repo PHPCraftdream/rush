@@ -8,6 +8,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -171,6 +172,9 @@ func newKeepAliveAgent(t *testing.T) (*sessionAgent, fakeEnv) {
 	// Opt-in gate (task #761): the machinery is disabled by default in
 	// production, so tests exercising it must explicitly enable it.
 	t.Setenv("RUSH_CACHE_KEEPALIVE", "true")
+	// The disable switch outranks the opt-in; an inherited value must not
+	// silently turn every keep-alive test into a no-op.
+	t.Setenv("RUSH_DISABLE_ANTHROPIC_CACHE", "")
 	env := testEnv(t)
 	m := &mockModel{}
 	agentIface := NewSessionAgent(SessionAgentOptions{
@@ -182,6 +186,18 @@ func newKeepAliveAgent(t *testing.T) (*sessionAgent, fakeEnv) {
 		Messages:     env.messages,
 	})
 	return agentIface.(*sessionAgent), env
+}
+
+// Revert-check: dropping the RUSH_DISABLE_ANTHROPIC_CACHE reset from
+// newKeepAliveAgent leaves the inherited "true" in place and fails the
+// require.Empty below.
+func TestNewKeepAliveAgentClearsAnInheritedCacheDisable(t *testing.T) {
+	t.Setenv("RUSH_DISABLE_ANTHROPIC_CACHE", "true")
+
+	newKeepAliveAgent(t)
+
+	require.Empty(t, os.Getenv("RUSH_DISABLE_ANTHROPIC_CACHE"))
+	require.Equal(t, "true", os.Getenv("RUSH_CACHE_KEEPALIVE"))
 }
 
 // restoreKeepAliveVars shrinks the package-level timer vars for a test and
@@ -235,8 +251,9 @@ func TestScheduleCacheKeepAlive_SkipsNonExplicitCacheProvider(t *testing.T) {
 
 func TestScheduleCacheKeepAlive_SkipsWhenCacheDisabled(t *testing.T) {
 	restoreKeepAliveVars(t, 20*time.Millisecond, 3)
-	t.Setenv("RUSH_DISABLE_ANTHROPIC_CACHE", "true")
 	a, _ := newKeepAliveAgent(t)
+	// After the helper: it clears an inherited value.
+	t.Setenv("RUSH_DISABLE_ANTHROPIC_CACHE", "true")
 
 	lm := &keepAliveCountingModel{provider: anthropic.Name}
 	model := testKeepAliveModel(Model{Model: lm})
