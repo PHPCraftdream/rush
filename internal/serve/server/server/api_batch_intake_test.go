@@ -120,6 +120,55 @@ func TestBatchIntakeIdempotencyIsDurableAndBodyBound(t *testing.T) {
 		require.True(t, strings.HasPrefix(root.Ref, "batch-cli:api:"), "the submit reference keeps the batch-cli: family: %s", root.Ref)
 		require.LessOrEqual(t, len(root.Ref), 128)
 	}
+
+	// G1 (LegacyWireAndHash) API replay digest characterization: the digest is
+	// NOT the role snapshot alone — service.go computes
+	// hashShort(body+BatchRoleSnapshotHash(normalized), 16), i.e. a TRUNCATED
+	// 16-hex-char hash over the ORIGINAL request bytes concatenated with the
+	// normalized role snapshot hash. Because it is truncated, it is
+	// collision-prone and is a replay-dedup key, not a cryptographic
+	// integrity proof. A whitespace-only re-serialization therefore conflicts
+	// under the same key even though the parsed batch is identical. A
+	// different token is an independent digest scope: the same key and bytes
+	// make a new root.
+	const spec = `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"same"}}]}`
+	replay := f.do(t, token, http.MethodPost, "/batches", spec, "Idempotency-Key", "k-raw").accepted(t)
+	require.False(t, replay.Replayed)
+	// G1: identical bytes under the identical key replay the same root.
+	identical := f.do(t, token, http.MethodPost, "/batches", spec, "Idempotency-Key", "k-raw").accepted(t)
+	require.Equal(t, replay.RootID, identical.RootID, "an identical same-key same-body retry replays the original root")
+	require.True(t, identical.Replayed)
+	respaced := f.do(t, token, http.MethodPost, "/batches", `{ "mode" : "parallel", "items":[{"tool":"agent","input":{"prompt":"same"}}] }`, "Idempotency-Key", "k-raw")
+	require.Equal(t, http.StatusUnprocessableEntity, respaced.Status, string(respaced.Body),
+		"the same batch with different original bytes conflicts under the same key")
+	otherToken := f.token(t, "idem-other", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	independent := f.do(t, otherToken, http.MethodPost, "/batches", spec, "Idempotency-Key", "k-raw").accepted(t)
+	require.NotEqual(t, replay.RootID, independent.RootID, "a different token scopes its own digests")
+	require.False(t, independent.Replayed)
+}
+
+func TestBatchIntakeRoleChangeConflictsForSameOriginalBody(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	tools := []string{"view"}
+	role := config.CustomRoleUpdate{
+		Model: config.SelectedModel{Provider: "openaicompat", Model: "probe"},
+		Tools: &tools,
+	}
+	require.NoError(t, f.cfg.SetCustomRole(config.ScopeWorkspace, "Replay Role", role))
+	token := f.token(t, "role-replay", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	const body = `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"same","role":"Replay Role"}}]}`
+	first := f.do(t, token, http.MethodPost, "/batches", body, "Idempotency-Key", "role-key").accepted(t)
+	f.waitBatchDone(t, token, first.RootID)
+
+	// Keep the wire body fixed while changing the admitted contract. The
+	// fixture's configured `openaicompat/probe` model is valid; changing the
+	// explicit tool cap produces a different selected_role_contract snapshot.
+	tools = []string{"view", "grep"}
+	role.Tools = &tools
+	require.NoError(t, f.cfg.SetCustomRole(config.ScopeWorkspace, "Replay Role", role))
+	changedRole := f.do(t, token, http.MethodPost, "/batches", body, "Idempotency-Key", "role-key")
+	require.Equal(t, http.StatusUnprocessableEntity, changedRole.Status, string(changedRole.Body),
+		"the same original request bytes and key conflict when the admitted role contract changes")
 }
 
 func TestBatchIntakeRootsAreConfinedToTheirToken(t *testing.T) {
@@ -282,4 +331,147 @@ func TestAPIBatchAgentDepthCaps(t *testing.T) {
 	require.Len(t, after, len(before), "exhausted intake must refuse before creating any service or child session")
 	valid := f.do(t, token, http.MethodPost, "/tasks", `{"prompt":"p","max_agent_depth":1}`)
 	require.Equal(t, http.StatusAccepted, valid.Status, "a refused zero-cap request must not lower the next request's budget: %s", string(valid.Body))
+}
+
+func TestBatchIntakeDoneLeafWithOutputIsReturned(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := f.token(t, "output", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"bash"}, MaxRoots: 2, MaxParallel: 2}})
+	owner := serviceSessionID(token2ID(t, f, token))
+	f.app.BatchAutoApproveOwner(owner)
+	accepted := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[{"tool":"bash","input":{"command":"echo output-present"}}]}`).accepted(t)
+	done := f.waitBatchDone(t, token, accepted.RootID)
+	var leaf apiBatchNode
+	for _, node := range done.Nodes {
+		if node.Kind == "task" {
+			leaf = node
+		}
+	}
+	require.NotEmpty(t, leaf.ID)
+	require.Equal(t, "completed", leaf.State)
+	output, err := f.app.BatchNodeOutput(t.Context(), owner, accepted.RootID, leaf.ID)
+	require.NoError(t, err)
+	require.Contains(t, output, "output-present")
+	f.service.Mu.Lock()
+	_, watching := f.service.Watching[accepted.RootID]
+	f.service.Mu.Unlock()
+	require.True(t, watching, "output is retrieved while the production listener still watches the root")
+
+	response := f.do(t, token, http.MethodGet, "/batches/"+accepted.RootID, nil)
+	require.Equal(t, http.StatusOK, response.Status, string(response.Body))
+	var body apiBatch
+	require.NoError(t, json.Unmarshal(response.Body, &body), string(response.Body))
+	var returned *apiBatchNode
+	for i := range body.Nodes {
+		if body.Nodes[i].ID == leaf.ID {
+			returned = &body.Nodes[i]
+		}
+	}
+	require.NotNil(t, returned)
+	require.Equal(t, output, returned.Output)
+	require.False(t, returned.OutputExpired)
+}
+
+func TestBatchIntakeUnavailableFinishedOutputIsLabeledExpired(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := f.token(t, "unavailable", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"bash"}, MaxRoots: 2, MaxParallel: 2}})
+	owner := serviceSessionID(token2ID(t, f, token))
+	f.app.BatchAutoApproveOwner(owner)
+	accepted := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[{"tool":"bash","input":{"command":"echo output-present"}}]}`).accepted(t)
+	done := f.waitBatchDone(t, token, accepted.RootID)
+	var leaf apiBatchNode
+	for _, node := range done.Nodes {
+		if node.Kind == "task" {
+			leaf = node
+		}
+	}
+	require.NotEmpty(t, leaf.ID)
+	require.Equal(t, "completed", leaf.State)
+	output, err := f.app.BatchNodeOutput(t.Context(), owner, accepted.RootID, leaf.ID)
+	require.NoError(t, err)
+	require.Contains(t, output, "output-present")
+
+	// Release the finished root through the existing service seam, then stop
+	// advertising it as live. This deterministically exercises unavailable
+	// output without a timer or actual process restart.
+	require.NoError(t, f.app.BatchRelease(t.Context(), owner, accepted.RootID))
+	f.service.Mu.Lock()
+	_, watching := f.service.Watching[accepted.RootID]
+	f.service.Mu.Unlock()
+	require.True(t, watching, "the production listener still watches the root before release")
+	f.service.Mu.Lock()
+	delete(f.service.Watching, accepted.RootID)
+	_, watching = f.service.Watching[accepted.RootID]
+	f.service.Mu.Unlock()
+	require.False(t, watching, "the root is non-live for the REST read")
+	response := f.do(t, token, http.MethodGet, "/batches/"+accepted.RootID, nil)
+	require.Equal(t, http.StatusOK, response.Status, string(response.Body))
+	var body apiBatch
+	require.NoError(t, json.Unmarshal(response.Body, &body), string(response.Body))
+	var unavailable *apiBatchNode
+	for i := range body.Nodes {
+		if body.Nodes[i].ID == leaf.ID {
+			unavailable = &body.Nodes[i]
+		}
+	}
+	require.NotNil(t, unavailable)
+	require.Empty(t, unavailable.Output, "non-live finished output is not read")
+	require.True(t, unavailable.OutputExpired, "the DTO labels unavailable finished output")
+}
+
+// TestBatchIntakeDoneLeafWithoutOutputIsLabeledExpired characterizes the G4
+// known-bad REST DTO contract (backlog #273 F3): liveOutputs drops a
+// successful empty read (service.go `err == nil && text != ""`), and
+// apiBatchNodeDTO then labels ANY done task missing from that map
+// output_expired (handlers.go). Token creation cannot combine the "auto"
+// permission with a batch binding (apitoken_store.go: "auto permission
+// requires admin scope" and apitoken_binding.go: "binding cannot be combined
+// with admin scope"), so the test uses an "ask" token and instead exercises
+// the same production auto-approve seam directly: App.BatchAutoApproveOwner
+// (what service.go calls for an "auto" principal) preapproves the token's
+// service session, batch children inherit it, and the batch binding opts the
+// allowlist into the bash tool — so the `true` leaf runs unattended, exits 0,
+// and produces genuinely empty output. Before asserting the DTO, the test verifies the
+// leaf reached terminal completed state and that a direct BatchNodeOutput
+// lookup succeeded with genuinely empty content; it then checks the ACTUAL
+// REST response body, locating the leaf BY ITS ID in the parsed nodes array
+// (a bare substring match on "output_expired":true could be satisfied by any
+// other node) and asserting that specific node carries the label. This
+// records today's behavior; it is not a promise that presence of the label
+// implies the output ever existed or expired.
+func TestBatchIntakeDoneLeafWithoutOutputIsLabeledExpired(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := f.token(t, "silent", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"bash"}, MaxRoots: 2, MaxParallel: 2}})
+	// "auto" tokens cannot carry a batch binding (admin-scope conflict), so the
+	// owner is preapproved through the same exported seam the service uses.
+	owner := serviceSessionID(token2ID(t, f, token))
+	f.app.BatchAutoApproveOwner(owner)
+	accepted := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[{"tool":"bash","input":{"command":"true"}}]}`).accepted(t)
+	done := f.waitBatchDone(t, token, accepted.RootID)
+	var leaf apiBatchNode
+	for _, node := range done.Nodes {
+		if node.Kind == "task" {
+			leaf = node
+		}
+	}
+	require.NotEmpty(t, leaf.ID)
+	require.Equal(t, "completed", leaf.State, "the auto-approved `true` leaf finishes successfully")
+	silent, err := f.app.BatchNodeOutput(t.Context(), owner, accepted.RootID, leaf.ID)
+	require.NoError(t, err, "the output lookup for the silent leaf must succeed")
+	require.Empty(t, silent, "the completed leaf's stored output is genuinely empty")
+	response := f.do(t, token, http.MethodGet, "/batches/"+accepted.RootID, nil)
+	require.Equal(t, http.StatusOK, response.Status, string(response.Body))
+	raw := string(response.Body)
+	var body apiBatch
+	require.NoError(t, json.Unmarshal(response.Body, &body), raw)
+	var labeled *apiBatchNode
+	for i := range body.Nodes {
+		if body.Nodes[i].ID == leaf.ID {
+			labeled = &body.Nodes[i]
+		}
+	}
+	require.NotNil(t, labeled, "the silent leaf appears by ID in the response body: %s", raw)
+	require.True(t, labeled.OutputExpired,
+		"KNOWN-BAD today: the completed leaf whose output lookup succeeded with genuinely empty content is labeled output_expired: %s", raw)
+	require.NotContains(t, raw, `"output":`, "the dropped empty output leaves the DTO without an output value")
+	require.NotContains(t, raw, `"logic"`, "old views expose no logic members")
 }
