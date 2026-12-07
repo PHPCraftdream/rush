@@ -53,7 +53,7 @@ On invocation, upsert `STATUS: armed` + `<agent>` and report: `fallback armed: <
 Match the literal `is in peak hours (` in failed-run stderr or `--json` `.error`; `exit_reason` alone is insufficient (`canceled`, `timeout`, and `error` can also describe non-peak-hours outcomes).
 
 Handle both observed shapes:
-- **Full guidance:** includes `RESUME AT:` (local date-time + RFC3339) and `peak-hours window`; emitted by Rush's peak-hours guidance (`PeakHoursGuidance`) for top-level refusal.
+- **Full guidance:** includes `RESUME AT:` (local date-time + RFC3339) and `peak-hours window`; it ordinarily carries an RFC3339 timestamp, but may say `RESUME AT: unknown` when no usable reset time exists; emitted by Rush's peak-hours guidance (`PeakHoursGuidance`) for top-level refusal.
 - **Short form:** `is in peak hours (HH:MM–HH:MM), refusing until HH:MM`, no `RESUME AT:` or `peak-hours window`; sub-agent stream startup path (`failed to start agent processing stream: …`). It may occur after 800+ seconds of work.
 Requiring all three markers misses short form and keeps hammering the refused provider.
 
@@ -74,7 +74,7 @@ CronCreate({
 
 ## Trigger 2 — hard limit
 
-Weekly/monthly budget exhausted, account suspended, or the provider explicitly reports account quota exhaustion with no retry-after inside this session. No reopen time exists, so: marker → `STATUS: active`, `TRIGGER: hard-limit`, `UNTIL: none`, `CRON_JOB_ID: none`, no cron armed. Route work through `<agent>`. Only `/rush-fallback clear` ends it.
+Weekly/monthly budget exhausted, account suspended, or the provider explicitly reports account quota exhaustion with no retry-after inside this session. No reopen time exists, so: marker → `STATUS: active`, `TRIGGER: hard-limit`, `UNTIL: none`, `CRON_JOB_ID: none`, no cron armed. Route work through `<agent>`. Only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends it.
 
 ## While active
 
