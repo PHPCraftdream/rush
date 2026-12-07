@@ -277,12 +277,12 @@ func TestStampBatchCallCredentialsRecursiveSpecGolden(t *testing.T) {
 }
 
 // fix at the unit level: stamping copies the WHOLE TaskSpec and replaces ONLY
-// Payload. The reflect loop over jobbatch.TaskSpec fields makes any FUTURE
+// Payload. The reflect comparison of the whole jobbatch.TaskSpec makes any FUTURE
 // field (not just Timeout) automatically covered.
 //
 // Mutation caught: a stamping path that rebuilds TaskSpec{Kind, Payload}
 // from scratch — silently dropping Timeout (the Round 3 regression) or any
-// other non-Payload field — fails the field loop.
+// other non-Payload field — fails the whole-struct comparison.
 func TestStampBatchCallCredentialsPreservesEveryTaskSpecField(t *testing.T) {
 	payload, err := json.Marshal(batchLeafPayload{
 		Tool: "agent", ToolCallID: "call-stamp", SessionID: "session", RegistryID: "registry",
@@ -298,16 +298,11 @@ func TestStampBatchCallCredentialsPreservesEveryTaskSpecField(t *testing.T) {
 	require.NotNil(t, stamped.Task)
 	original := *spec.Task
 	stampedTask := *stamped.Task
-	taskType := reflect.TypeOf(original)
-	for i := 0; i < taskType.NumField(); i++ {
-		name := taskType.Field(i).Name
-		if name == "Payload" {
-			continue
-		}
-		require.True(t,
-			reflect.DeepEqual(reflect.ValueOf(original).Field(i).Interface(), reflect.ValueOf(stampedTask).Field(i).Interface()),
-			"TaskSpec field %s must survive credential stamping", name)
-	}
+	// Whole-struct comparison covers exported and unexported fields alike
+	// (reflect.Value.Interface panics on unexported ones).
+	stampedTask.Payload = original.Payload
+	require.True(t, reflect.DeepEqual(original, stampedTask),
+		"every TaskSpec field except Payload must survive credential stamping: %+v vs %+v", original, stampedTask)
 	var marked batchLeafPayload
 	require.NoError(t, json.Unmarshal(stamped.Task.Payload, &marked))
 	require.True(t, marked.CallCredentials, "the stamped payload carries the call-credentials marker")

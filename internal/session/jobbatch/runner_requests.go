@@ -334,6 +334,7 @@ func (r *Runner) cloneSpecs(src []Spec) ([]Spec, error) {
 		if f.src.Task != nil {
 			task := *f.src.Task
 			task.Payload = append(json.RawMessage(nil), task.Payload...)
+			task.logic = cloneLogic(task.logic)
 			f.dst.Task = &task
 			continue
 		}
