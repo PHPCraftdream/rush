@@ -11,14 +11,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func checkedHarness(t *testing.T, session, capture string, jsonMode bool) (error, string) {
+func checkedHarness(t *testing.T, session, capture string, jsonMode bool) (string, error) {
 	return checkedHarnessMirror(t, session, capture, jsonMode, "")
 }
 
-func checkedHarnessMirror(t *testing.T, session, capture string, jsonMode bool, mirror string) (error, string) {
+func checkedHarnessMirror(t *testing.T, session, capture string, jsonMode bool, mirror string) (string, error) {
 	t.Helper()
 	cmd, out := newResultHarness(t)
-	return runCheckedResultAt(cmd, session, capture, jsonMode, mirror, false), out.String()
+	err := runCheckedResultAt(cmd, session, capture, jsonMode, mirror, false)
+	return out.String(), err
 }
 
 func checkedEnv(id, text string) string {
@@ -55,7 +56,7 @@ func TestCheckedCaptureNeverFallsBack(t *testing.T) {
 		if tc.name != "absent" {
 			require.NoError(t, os.WriteFile(p, tc.data, 0o600))
 		}
-		err, out := checkedHarnessMirror(t, "s1", p, true, mirror)
+		out, err := checkedHarnessMirror(t, "s1", p, true, mirror)
 		assertCode(t, err, 1)
 		var got checkedResult
 		require.NoError(t, json.Unmarshal([]byte(out), &got))
@@ -77,7 +78,7 @@ func TestCheckedCaptureBinding(t *testing.T) {
 	require.NoError(t, os.WriteFile(capture, content, 0o600))
 	wrongPath := filepath.Join(dir, "wrong.out")
 	require.NoError(t, os.WriteFile(wrongPath, []byte(checkedEnv("other", "current")), 0o600))
-	err, output := checkedHarnessMirror(t, "s1", wrongPath, true, filepath.Join(dir, "old.out"))
+	output, err := checkedHarnessMirror(t, "s1", wrongPath, true, filepath.Join(dir, "old.out"))
 	assertCode(t, err, 1)
 	var wrong checkedResult
 	require.NoError(t, json.Unmarshal([]byte(output), &wrong))
@@ -92,7 +93,7 @@ func TestCheckedCaptureBinding(t *testing.T) {
 		if tc.exists {
 			require.NoError(t, os.WriteFile(mirror, tc.data, 0o600))
 		}
-		err, output = checkedHarnessMirror(t, "s1", capture, true, mirror)
+		output, err = checkedHarnessMirror(t, "s1", capture, true, mirror)
 		assertCode(t, err, 0)
 		var got checkedResult
 		require.NoError(t, json.Unmarshal([]byte(output), &got))
@@ -101,7 +102,7 @@ func TestCheckedCaptureBinding(t *testing.T) {
 	}
 	unreadable := filepath.Join(dir, "unreadable")
 	require.NoError(t, os.Mkdir(unreadable, 0o700))
-	err, output = checkedHarnessMirror(t, "s1", capture, true, unreadable)
+	output, err = checkedHarnessMirror(t, "s1", capture, true, unreadable)
 	assertCode(t, err, 1)
 	var unread checkedResult
 	require.NoError(t, json.Unmarshal([]byte(output), &unread))
@@ -112,7 +113,7 @@ func TestCheckedCaptureBinding(t *testing.T) {
 				continue
 			}
 		}
-		err, output = checkedHarnessMirror(t, "s1", capture, true, alias)
+		output, err = checkedHarnessMirror(t, "s1", capture, true, alias)
 		assertCode(t, err, 1)
 		var got checkedResult
 		require.NoError(t, json.Unmarshal([]byte(output), &got))
@@ -125,7 +126,7 @@ func TestCheckedCaptureBinding(t *testing.T) {
 func TestCheckedReportAndReview(t *testing.T) {
 	for _, tc := range []struct{ reason, text, report string }{{"awaiting_answer", "", "pause"}, {"stop", "   ", "empty"}} {
 		p := writeEnv(t, "case.out", `{"session_id":"s1","exit_reason":"`+tc.reason+`","final_text":"`+tc.text+`","error":"question details","warnings":["warn"],"review":"review text","review_verdict":"fail","sub_agent_outputs":[{"final_text":"child substitute"}]}`)
-		err, out := checkedHarness(t, "s1", p, false)
+		out, err := checkedHarness(t, "s1", p, false)
 		assertCode(t, err, 1)
 		require.Contains(t, out, "report="+tc.report)
 		require.Contains(t, out, "error: question details")
@@ -135,7 +136,7 @@ func TestCheckedReportAndReview(t *testing.T) {
 		require.NotContains(t, out, "child substitute")
 	}
 	p := writeEnv(t, "present.out", checkedEnv("s1", "executor"))
-	err, out := checkedHarness(t, "s1", p, true)
+	out, err := checkedHarness(t, "s1", p, true)
 	assertCode(t, err, 0)
 	var got checkedResult
 	require.NoError(t, json.Unmarshal([]byte(out), &got))
@@ -173,7 +174,7 @@ func TestCheckedResultModes(t *testing.T) {
 	}
 	for _, raw := range []string{`null`, `[]`, `{"session_id":null,"exit_reason":"stop","final_text":"x"}`, `{"session_id":"s1","exit_reason":null,"final_text":"x"}`, `{"session_id":"s1","exit_reason":"stop","final_text":null}`, `{"session_id":"s1","exit_reason":"stop","final_text":"x","warnings":null}`, `{"session_id":"s1","exit_reason":"stop","final_text":"x","review":7}`} {
 		p = writeEnv(t, "shape.out", raw)
-		err, out := checkedHarness(t, "s1", p, true)
+		out, err := checkedHarness(t, "s1", p, true)
 		assertCode(t, err, 1)
 		require.NotContains(t, out, "report=present")
 	}
@@ -193,7 +194,7 @@ func TestLegacyResultJSONByteIdentical(t *testing.T) {
 // Revert-check: restoring NoOptDefVal, dropping parser error typing, or bypassing real Cobra parsing fails the first typed exit-2 assertion.
 func TestCheckedResultPublicFlagParsing(t *testing.T) {
 	p := writeEnv(t, "parser.out", checkedEnv("s1", "ok"))
-	invoke := func(args ...string) (error, string) {
+	invoke := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := NewResultCmd()
 		var out bytes.Buffer
@@ -201,11 +202,12 @@ func TestCheckedResultPublicFlagParsing(t *testing.T) {
 		cmd.SetErr(&out)
 		cmd.SilenceUsage = true
 		cmd.SetArgs(args)
-		return cmd.Execute(), out.String()
+		err := cmd.Execute()
+		return out.String(), err
 	}
 	var spacedResult checkedResult
 	for i, args := range [][]string{{"s1", "--check-capture", p, "--json"}, {"s1", "--check-capture=" + p, "--json"}} {
-		err, out := invoke(args...)
+		out, err := invoke(args...)
 		assertCode(t, err, 0)
 		var got checkedResult
 		require.NoError(t, json.Unmarshal([]byte(out), &got))
@@ -217,22 +219,22 @@ func TestCheckedResultPublicFlagParsing(t *testing.T) {
 		}
 	}
 	for _, args := range [][]string{{"s1", "--check-capture"}, {"s1", "--unknown-result-flag"}, {"s1", "--check-capture", p, "--json=perhaps"}} {
-		err, _ := invoke(args...)
+		_, err := invoke(args...)
 		assertCode(t, err, 2)
 	}
-	err, _ := invoke("bad:id", "--check-capture", p)
+	_, err := invoke("bad:id", "--check-capture", p)
 	require.Error(t, err)
 	var ec interface{ ExitCode() int }
 	require.True(t, errors.As(err, &ec))
 	require.Equal(t, 2, ec.ExitCode())
 	require.Contains(t, err.Error(), "invalid checked-result arguments")
-	err, _ = invoke("s1", "extra", "--check-capture", p)
+	_, err = invoke("s1", "extra", "--check-capture", p)
 	require.Error(t, err)
 	require.True(t, errors.As(err, &ec))
 	require.Equal(t, 2, ec.ExitCode())
 	require.Contains(t, err.Error(), "--check-capture requires exactly one full session ID")
 	for _, args := range [][]string{{"s1", "--check-capture", p, "--review"}, {"s1", "--check-capture", p, "--history"}, {"s1", "--check-capture", p, "--field", "final_text"}} {
-		err, _ := invoke(args...)
+		_, err := invoke(args...)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "incompatible")
 	}
@@ -242,7 +244,7 @@ func TestCheckedResultPublicFlagParsing(t *testing.T) {
 func TestCheckedResultStrictJSONValidation(t *testing.T) {
 	for _, tc := range []struct{ name, raw, report string }{{"array", `[]`, "non_object"}, {"scalar", `42`, "non_object"}, {"null-warning", `{"session_id":"s1","exit_reason":"stop","final_text":"ok","warnings":[null]}`, "wrong_shape"}} {
 		p := writeEnv(t, tc.name+".out", tc.raw)
-		err, out := checkedHarness(t, "s1", p, true)
+		out, err := checkedHarness(t, "s1", p, true)
 		assertCode(t, err, 1)
 		var got checkedResult
 		require.NoError(t, json.Unmarshal([]byte(out), &got))
@@ -251,7 +253,7 @@ func TestCheckedResultStrictJSONValidation(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "invalid-utf8.out")
 	raw := []byte(`{"session_id":"s1","exit_reason":"stop","final_text":"` + "\xff" + `"}`)
 	require.NoError(t, os.WriteFile(p, raw, 0o600))
-	err, out := checkedHarness(t, "s1", p, true)
+	out, err := checkedHarness(t, "s1", p, true)
 	assertCode(t, err, 1)
 	var got checkedResult
 	require.NoError(t, json.Unmarshal([]byte(out), &got))
