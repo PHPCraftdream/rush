@@ -674,9 +674,13 @@ func TestSilentStallWatchdogAllowsActivity(t *testing.T) {
 				t.Fatal("watchdog did not process baseline tick")
 			}
 			if tc.output {
+				// The watchdog runs on a manual clock, so this wait is the only
+				// real-time dependency: PowerShell's cold start on a loaded
+				// Windows runner can exceed a second before the first write.
+				// End on the evidence (the output signal), not a short deadline.
 				select {
 				case <-outputReady:
-				case <-time.After(time.Second):
+				case <-time.After(30 * time.Second):
 					t.Fatal("printing child produced no output")
 				}
 			}
