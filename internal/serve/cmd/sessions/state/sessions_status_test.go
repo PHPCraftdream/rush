@@ -418,29 +418,52 @@ func TestSessionsStatus_UnknownDriverProbeDoesNotClaimAlive(t *testing.T) {
 //
 // Revert-check: reporting a dead, unknown or unrecognized probe as alive fails
 // the Alive assertions; dropping the probe note fails the note assertion.
+//
+// Production change caught by each case (first failing assertion):
+//   - alive+held / dead+held: alive and dead driver statuses keep precedence
+//     over a held lock; treating the lock as first would fail the dead case's
+//     require.Equal(t, false, p.Alive).
+//   - unknown+held / unrecognized+held: unknown/unrecognized probes fall back
+//     to Alive=true only under a held lock; reverting the fallback fails the
+//     require.Equal(t, true, p.Alive) first.
+//   - unknown+dead / unknown+no-lock: a held-lock fallback applied to other
+//     lock kinds (or their absence) would fail require.Equal(t, "unknown",
+//     p.Alive) first; the zero-value lock explicitly represents no lock.
+//   - alive+held: replacing probe evidence with lock evidence would fail the
+//     require.Contains(t, p.Evidence, ...) first.
 func TestSessionsStatus_ProcessBlockFollowsDriverProbeStatus(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name      string
 		status    sessionhosts.HostLockStatus
+		lockKind  sessionfacts.LockFactKind
+		lockPID   int
 		wantAlive any
-		evidence  string
+		evidence  []string
 		wantNote  bool
 	}{
-		{name: "alive", status: sessionhosts.HostStatusAlive, wantAlive: true, evidence: "says the host is alive"},
-		{name: "dead", status: sessionhosts.HostStatusDead, wantAlive: false, evidence: "says the host is dead"},
-		{name: "unknown", status: sessionhosts.HostStatusUnknown, wantAlive: "unknown", evidence: "probe is unknown", wantNote: true},
-		{name: "unrecognized", status: sessionhosts.HostLockStatus(99), wantAlive: "unknown", evidence: "unrecognized status", wantNote: true},
+		{name: "alive", status: sessionhosts.HostStatusAlive, wantAlive: true, evidence: []string{"says the host is alive"}},
+		{name: "dead", status: sessionhosts.HostStatusDead, wantAlive: false, evidence: []string{"says the host is dead"}},
+		{name: "unknown+no-lock", status: sessionhosts.HostStatusUnknown, wantAlive: "unknown", evidence: []string{"probe is unknown"}, wantNote: true},
+		{name: "unrecognized", status: sessionhosts.HostLockStatus(99), wantAlive: "unknown", evidence: []string{"unrecognized status"}, wantNote: true},
+		{name: "alive+held", status: sessionhosts.HostStatusAlive, lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: true, evidence: []string{"says the host is alive"}},
+		{name: "dead+held", status: sessionhosts.HostStatusDead, lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: false, evidence: []string{"says the host is dead"}},
+		{name: "unknown+held", status: sessionhosts.HostStatusUnknown, lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: true, evidence: []string{"rush run driver marker", "probe is unknown", "session lock held by PID 7"}, wantNote: true},
+		{name: "unrecognized+held", status: sessionhosts.HostLockStatus(99), lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: true, evidence: []string{"rush run driver marker", "unrecognized status", "session lock held by PID 7"}, wantNote: true},
+		{name: "unknown+dead", status: sessionhosts.HostStatusUnknown, lockKind: sessionfacts.LockDead, lockPID: 7, wantAlive: "unknown", evidence: []string{"probe is unknown"}, wantNote: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var notes []string
 			p := sessionsStatusProcessBlock(sessionfacts.ActivityFacts{
 				Driver: &sessionhosts.SessionDriver{SessionID: "s", HostID: "hostxx", PID: 4242, Status: tc.status},
+				Lock:   sessionfacts.LockFact{Kind: tc.lockKind, PID: tc.lockPID},
 			}, &notes)
 			require.Equal(t, tc.wantAlive, p.Alive)
-			require.Contains(t, p.Evidence, tc.evidence)
+			for _, ev := range tc.evidence {
+				require.Contains(t, p.Evidence, ev)
+			}
 			require.NotNil(t, p.DriverPID)
 			require.Equal(t, int64(4242), *p.DriverPID)
 			require.Equal(t, tc.wantNote, len(notes) > 0, "notes: %v", notes)
