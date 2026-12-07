@@ -1,17 +1,24 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
+
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -228,4 +235,147 @@ func TestCLIQuotaFinishMetadataAloneDoesNotClearLiveWork(t *testing.T) {
 		"finish metadata without a committed marker question is NOT a pending child question")
 	require.Contains(t, stderrOut.String(), "still has active work",
 		"the loop must keep waiting on the live delegation")
+}
+
+// quotaLatchReaderCounter wraps the App's production BatchFinishedWork
+// closure on a cliLoop's env AND host env with a call counter, never faking
+// the reader itself: every quota read still goes through
+// appbatch.BatchFinishedWork against the real database.
+type quotaLatchReaderCounter struct {
+	calls    int
+	lastRows []appbatch.QuotaWorkRow
+}
+
+func wrapBatchFinishedWorkCounter(l *cliLoop) *quotaLatchReaderCounter {
+	c := &quotaLatchReaderCounter{}
+	orig := l.env.BatchFinishedWork
+	wrapped := func(ctx context.Context, sessionID string) ([]appbatch.QuotaWorkRow, bool, error) {
+		c.calls++
+		rows, incomplete, err := orig(ctx, sessionID)
+		c.lastRows = rows
+		return rows, incomplete, err
+	}
+	l.env.BatchFinishedWork = wrapped
+	// Rebuild the host from the wrapped env (LoopHost is an interface; the
+	// concrete loopHost's env is unexported). newLoopHost copies the RunEnv
+	// value, so l.host.BatchFinishedWork still resolves the wrapped closure,
+	// whose orig IS the App's production batchFinishedWork.
+	l.host = newLoopHost(l.env)
+	return c
+}
+
+func newQuotaLatchLoop(t *testing.T, h *loopHarness, sessionID string) (*cliLoop, *bytes.Buffer) {
+	t.Helper()
+	errOut := &bytes.Buffer{}
+	return &cliLoop{
+		env:       h.app.runEnv(),
+		host:      h.app.loopHost(),
+		source:    driverSource(t, h.app),
+		ctx:       loopCtx(t),
+		sessionID: sessionID,
+		output:    &bytes.Buffer{},
+		stderr:    errOut,
+		mode:      RunModeJSON,
+	}, errOut
+}
+
+// Revert-check: deleting quotaPhase's durable quotaJobsInTree read (the fresh
+// finished-work read at app_run_async_wait.go:683) makes the exit see only
+// the latch snapshot; its first failure is the reader-was-called-again
+// assertion (calls == 2). Alternate mutation: quotaRowExports (or its caller)
+// requiring Announced; its first failure is the exact-one-FinishedWork
+// assertion, because an unannounced root that finished after the latch must
+// still export (quotaRowExports deliberately does not require Announced).
+func TestCLIQuotaPhaseExportsUnannouncedFinishAfterLatch(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		quotaResponse(w)
+	})
+	ctx := loopCtx(t)
+	owner := "quota-latch-owner"
+	_, err := h.app.Sessions.CreateWithID(ctx, owner, owner)
+	require.NoError(t, err)
+
+	// One-task root, durably RUNNING and unannounced before the latch (no
+	// started announcement, no notices): the quota latch must snapshot it as
+	// not-yet-terminal. Reserved through the real batch store with the App's
+	// actual host identity so the later sequence-fenced Project at sequence 2
+	// is accepted.
+	store := session.NewBatchStore(h.app.DB())
+	res, err := store.Reserve(ctx, session.BatchReservation{
+		Owner: owner, Host: f6HostID(t, h.app), RunnerID: f6BatchRunner, ToolCallID: "call-q-latch",
+		InputHash: "q-latch-hash", Sequence: 1,
+		Root: session.BatchReservationNode{Values: db.ReserveBatchNodeParams{
+			Kind: "batch", Mode: nullString("parallel"), State: "running", ControlState: "none",
+		}, Children: []session.BatchReservationNode{{Values: db.ReserveBatchNodeParams{
+			Kind: "task", TaskKind: nullString("shell"), State: "running", ControlState: "none",
+		}}}},
+	})
+	require.NoError(t, err)
+	rootID, taskID := res.Snapshot.Root.RootID, res.Snapshot.Nodes[1].NodeID
+
+	l, errOut := newQuotaLatchLoop(t, h, owner)
+	counter := wrapBatchFinishedWorkCounter(l)
+	l.final = &RunResult{SessionID: owner, ToolCalls: []ToolCallStat{}}
+
+	// The latch: a real hard quota error takes the terminal snapshot first.
+	l.latchQuota(fmt.Errorf("wrapped: %w", &fantasy.ProviderError{StatusCode: 429, Message: "quota exhausted"}))
+	require.NotNil(t, l.quota, "the hard quota error must latch the quota stop")
+	require.False(t, l.quota.snapshotIncomplete)
+	require.Equal(t, 1, counter.calls, "the latch took exactly one finished-work read")
+	require.Len(t, counter.lastRows, 1)
+	require.Equal(t, "running", counter.lastRows[0].State, "the latch read saw the task still running")
+	require.False(t, l.quota.terminal[rootID+"/"+taskID], "the running task was not terminal at the latch")
+
+	// Finish AFTER the latch through the real batch store projection, with
+	// NO completion notice selected (empty Notices): the root's announcement
+	// never lands, so the exported row stays Announced=false.
+	proj := session.BatchProjection{
+		Host: f6HostID(t, h.app), RunnerID: f6BatchRunner, Sequence: 2,
+		Roots: []session.BatchRootProjection{{Owner: owner, Root: rootID, Updates: []db.ProjectBatchNodeParams{
+			{NodeID: rootID, State: "completed", OutcomeState: "completed", OutcomeSummary: "", ControlState: "none"},
+			{NodeID: taskID, State: "completed", OutcomeState: "completed", OutcomeSummary: "q-latch output", ControlState: "none"},
+		}}},
+	}
+	require.NoError(t, store.Project(ctx, proj))
+
+	// The REAL quotaPhase on the App's actual coordinator as source.
+	step := l.quotaPhase()
+	require.Error(t, step.err)
+	require.Equal(t, "provider_limit", l.final.ExitReason)
+	require.Equal(t, 2, counter.calls, "quotaPhase made the later durable finished-work read after the latch")
+	require.Len(t, counter.lastRows, 1)
+	require.Equal(t, "completed", counter.lastRows[0].State)
+	require.False(t, counter.lastRows[0].Announced, "the production reader returns the unannounced row")
+	require.Equal(t, "q-latch output", counter.lastRows[0].Result)
+	// The matching FinishedWork exports EXACTLY ONCE with the expected summary.
+	require.Len(t, l.final.FinishedWork, 1, "the unannounced post-latch finish exports exactly once")
+	work := l.final.FinishedWork[0]
+	require.Equal(t, owner, work.SessionID)
+	require.Equal(t, "call-q-latch", work.JobID, "the one-task root exports under its call id")
+	require.Equal(t, "completed", work.State)
+	require.Equal(t, "q-latch output", work.Result)
+	// No completion notice was selected for the projected finish.
+	for _, node := range []string{rootID, taskID} {
+		var selected int
+		require.NoError(t, h.app.DB().QueryRowContext(ctx,
+			`SELECT notice_selected FROM batch_nodes WHERE node_id = ?`, node).Scan(&selected))
+		require.Zero(t, selected, "the finish was projected without any completion notice")
+	}
+	require.Contains(t, errOut.String(), "Finished "+owner+"/call-q-latch (completed): q-latch output")
+
+	// A second no-finished-task session on the SAME App exits as before with
+	// no FinishedWork and no extra snapshot export.
+	quiet := "quota-latch-quiet"
+	_, err = h.app.Sessions.CreateWithID(ctx, quiet, quiet)
+	require.NoError(t, err)
+	l2, _ := newQuotaLatchLoop(t, h, quiet)
+	l2.final = &RunResult{SessionID: quiet, ToolCalls: []ToolCallStat{}}
+	counter2 := wrapBatchFinishedWorkCounter(l2)
+	l2.latchQuota(fmt.Errorf("wrapped: %w", &fantasy.ProviderError{StatusCode: 429, Message: "quota exhausted"}))
+	require.NotNil(t, l2.quota)
+	step2 := l2.quotaPhase()
+	require.Error(t, step2.err)
+	require.Equal(t, "provider_limit", l2.final.ExitReason)
+	require.Empty(t, l2.final.FinishedWork, "no finished work for the quiet session")
+	require.Equal(t, 2, counter2.calls)
 }
