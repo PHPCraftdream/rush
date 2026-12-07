@@ -113,12 +113,14 @@ func checkPeakHours(providerCfg config.ProviderConfig) error {
 // generic RESUME AT line if the type assertion fails (defensive: keeps
 // working even if the error ever gets wrapped differently upstream).
 func PeakHoursGuidance(err error) string {
-	resumeLine := "RESUME AT: (see the time above)"
+	resumeLine := "RESUME AT: unknown — no structured reopen time is available; do not schedule a timed resume."
+	resumeKnown := false
 	var pe *PeakHoursError
 	if errors.As(err, &pe) {
 		if pe.ReopensAt.IsZero() {
 			resumeLine = "RESUME AT: unknown — the provider is blocked around the clock; do not schedule a timed resume."
 		} else {
+			resumeKnown = true
 			resumeLine = fmt.Sprintf(
 				"RESUME AT: %s (local time, RFC3339: %s)",
 				pe.ReopensAt.Format("2006-01-02 15:04"),
@@ -131,18 +133,31 @@ func PeakHoursGuidance(err error) string {
 			resumeLine += fmt.Sprintf(" (timezone: %s)", pe.Timezone)
 		}
 	}
+	// The timed-resume/scheduling instruction is appended only when a
+	// concrete structured ReopensAt time is known; with no known time the
+	// guidance must not advise scheduling a wakeup, so it states that no
+	// time is known and defers to the human operator instead.
 	guidance := fmt.Sprintf(
 		"%s\n\n"+
 			"This is not a crash — rush is intentionally refusing/halting because "+
 			"of the provider's peak-hours window. rush is exiting now; it will "+
-			"not retry on its own.\n\n"+
-			"If an orchestrating agent is driving this session: schedule a resume "+
-			"for RESUME AT above (e.g. CronCreate / a scheduled wakeup) and "+
-			"re-invoke `rush run --session <this session>` then — do not retry "+
-			"immediately, and do not pass --allow-peak-hours unless a human "+
-			"operator explicitly asked for that specific run.",
+			"not retry on its own.",
 		resumeLine,
 	)
+	if resumeKnown {
+		guidance += "\n\n" +
+			"If an orchestrating agent is driving this session: schedule a resume " +
+			"for RESUME AT above (e.g. CronCreate / a scheduled wakeup) and " +
+			"re-invoke `rush run --session <this session>` then — do not retry " +
+			"immediately, and do not pass --allow-peak-hours unless a human " +
+			"operator explicitly asked for that specific run."
+	} else {
+		guidance += "\n\n" +
+			"No reopen time is known, so no timed resume can be scheduled — wait " +
+			"for explicit operator direction before retrying or passing " +
+			"--allow-peak-hours; only a human operator can say when (or whether) " +
+			"the provider reopens."
+	}
 	// Operator-authored custom message (config.PeakHoursWindow.Message),
 	// appended after a blank-line separator, exactly as with the sections
 	// above — empty by default, so this is a no-op unless configured.
