@@ -226,3 +226,8 @@ func TestFormatAsyncCompletionChildSessionIDEveryBranch(t *testing.T) {
 		})
 	}
 }
+
+// The per-App cache bound is the literal 1024-entry default.
+func TestNewOutputCacheDefaultMaxEntries(t *testing.T) {
+	require.Equal(t, 1024, NewOutputCache().maxEntries)
+}

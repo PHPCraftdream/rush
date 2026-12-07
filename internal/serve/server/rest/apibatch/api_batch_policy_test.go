@@ -83,6 +83,24 @@ func TestBatchIntakeForcesParallelismAndTimeouts(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, out.Batch.MaxParallel, "a sequential batch is capped at one, as the engine requires")
 
+	below := intakeBatch(intakeTask(t, "agent"))
+	below.Batch.MaxParallel = 1
+	out, err = policy.Normalize(below)
+	require.NoError(t, err)
+	require.Equal(t, 1, out.Batch.MaxParallel, "a positive requested cap below the token cap stays as requested")
+
+	equal := intakeBatch(intakeTask(t, "agent"))
+	equal.Batch.MaxParallel = 2
+	out, err = policy.Normalize(equal)
+	require.NoError(t, err)
+	require.Equal(t, 2, out.Batch.MaxParallel, "a requested cap equal to the token cap stays")
+
+	negative := intakeBatch(intakeTask(t, "agent"))
+	negative.Batch.MaxParallel = -3
+	out, err = policy.Normalize(negative)
+	require.NoError(t, err)
+	require.Equal(t, 2, out.Batch.MaxParallel, "a nonpositive cap is replaced with the token cap")
+
 	explicit := intakeTask(t, "agent")
 	explicit.Task.Timeout = 10 * time.Minute
 	out, err = policy.Normalize(explicit)
@@ -186,4 +204,10 @@ func TestAPIBatchNodeDTOOutputStatusSemantics(t *testing.T) {
 	raw, err := json.Marshal(group)
 	require.NoError(t, err)
 	require.NotContains(t, string(raw), "output_status", "a non-task node carries no output_status: %s", raw)
+}
+
+// The documented 10-minute output TTL is the literal default constant.
+func TestBatchOutputTTLDefaultIsTenMinutes(t *testing.T) {
+	require.Equal(t, 10*time.Minute, batchOutputTTL)
+	require.Equal(t, batchOutputTTL, newAPIBatchService(nil).OutputTTL)
 }

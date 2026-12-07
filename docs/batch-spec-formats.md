@@ -26,4 +26,6 @@ items: [
 ]
 ```
 
+A batch node accepts `mode` (`parallel`, default, or `sequential`), `notify` (`all`, the default, or `each`), `on_fail` (`stop`, the default, or `continue`; sequential only — a nonempty `on_fail` on a parallel batch is rejected) and `max_parallel`. Locally, a negative `max_parallel` is invalid; a parallel batch with `max_parallel` 0 has no cap of its own (every ready item runs up to the engine limit), a positive value is kept as requested, and a sequential batch accepts 0 or 1 but rejects any value above 1. Served intake instead keeps a positive parallel cap at or below the token binding's cap and replaces a missing, zero, negative or larger one with the binding cap, default 2, while a sequential batch is forced to 1.
+
 Use `rush batch run -f jobs.ktav` to run a root specification. A spec for `rush batch add` has the same encoding but can only be applied in the owning process; a separate CLI process cannot add to a live runner.

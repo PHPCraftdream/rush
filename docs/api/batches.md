@@ -22,14 +22,16 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 
 A batch has `root_id`, `state`, `done`, `created_at`, `updated_at` and `nodes`. A node has `id`, `parent_id`, `kind` (`batch` or `task`), `ordinal`, `state`, `cause`, `tool`, the outcome fields (`outcome_state`, `outcome_code`, `outcome_summary`), `child_session_id`, `output`, `output_expired`, `awaiting_answer` and `question`. `done` is true once the root is in a terminal state (`completed`, `failed`, `cancelled`, `timed_out`, `interrupted`, `skipped`).
 
-`output_status` is `available`, `expired`, `not_started`, `unavailable` or `running` for task nodes. The node's `output` is present (including the literal empty string) when available. Only a confirmed `agent.ErrBatchCLIOutputExpired` result sets `output_expired: true`; non-live roots are not probed and report unavailable, and timeouts or other transient read failures also report unavailable. Pending tasks report `not_started`; active unfinished tasks report `running`. Outcome fields remain independent of output status.
+`output_status` is `available`, `expired`, `not_started`, `unavailable` or `running` for task nodes, but `not_started` and `running` apply only to watched roots: a watched pending task reports `not_started` and a watched active unfinished task reports `running`. On an unwatched root no task is ever probed, so every task node — pending and active included — reports `unavailable`. The node's `output` is present (including the literal empty string) when available. Only a confirmed `agent.ErrBatchCLIOutputExpired` result sets `output_expired: true`, and timeouts or other transient read failures also report unavailable. Outcome fields remain independent of output status.
+
+Availability is watched vs unwatched. Each submitted root is watched by a server-side watcher independent of client polling. The watcher waits for the root to settle (regardless of any client polling), attempts to settle the notice debt once, and then keeps the live output readable, best effort (a read can still report unavailable, for example on a transient read failure), for a configurable output TTL (default 10 minutes) before releasing the root, after which reads report unavailable. Settling debt is best-effort: a settle error is logged and the TTL still starts, so the debt is not guaranteed to be paid. Unwatched roots (never watched, released, or after a server restart) are never output-probed: every task node reports unavailable, even if process-local cached bytes still exist.
 
 ## What a token may submit
 
 - Without a batch binding a token may submit only the `agent` tool. A batch-bound token may in addition name exact extra tool names; wildcards are not supported. The whole tree is checked, so a forbidden tool nested at any depth is refused with `400` before any row is written.
 - A `readonly` token may submit only read-only tools. It cannot submit `agent`, `agentic_fetch` or `mcp_*` tools, because the read-only filter does not reach sub-agents.
 - At most 64 nodes and a depth of 3 per submission.
-- Parallelism is forced by the server: a sequential batch runs one item at a time, a parallel batch takes the binding's `max_parallel` (default 2). The caller's value never raises it.
+- Parallelism: a sequential batch is forced to run one item at a time. For a parallel batch, a positive caller `max_parallel` at or below the binding's cap is kept as requested (equal included); a missing, zero, negative or larger value is replaced with the binding's `max_parallel` (default 2).
 - Every item has a timeout: the default and the ceiling are 30 minutes.
 - `resume_session_id` continues an existing child of this token's batches. A session of another token, the service session itself, an unrelated session or a missing one is refused with `400` (`not a child of this token's batches`).
 - A token in `auto` permission mode runs its batch children without a prompt.
@@ -37,12 +39,12 @@ A batch has `root_id`, `state`, `done`, `created_at`, `updated_at` and `nodes`. 
 ## Limits and back-pressure
 
 - At most 2 live roots per token (a binding can set `max_roots`). Over the limit: `429` with `Retry-After: 5`.
-- The engine accepts at most 8 running leaves across all tokens of one server; a submission that would exceed it also gets `429` with `Retry-After`. Retry later.
+- Each submission reserves its binding's `max_parallel` leaves (not a smaller caller-requested cap) from a process-wide API admission budget of 8 leaves shared across all tokens; a submission that would exceed it gets `429` with `Retry-After`. Retry later.
 - Request bodies are capped like runs.
 
 ## Idempotency
 
-`Idempotency-Key` (1–128 characters of letters, digits, `.`, `_`, `:`, `-`) makes a submission safe to retry. The key and a hash of the body are recorded in the root's submit reference, so a replay survives a server restart: the same key and body return the original root with `replayed: true`; the same key with a different body returns `422`. Keys are scoped per token. Without a key every submission is a new root.
+`Idempotency-Key` (1–128 characters of letters, digits, `.`, `_`, `:`, `-`) makes a submission safe to retry. The key and a hash of the body — including the admitted custom-role contract snapshot, not just the raw bytes — are recorded in the root's submit reference, so a replay survives a server restart: the same key and body return the original root with `replayed: true`; the same key with a different body returns `422`. A replay can therefore still return `422` with the same key and byte-identical original body if the admitted role snapshot has changed (for example after editing the named custom role). Keys are scoped per token. Without a key every submission is a new root.
 
 ## Questions from a running node
 
@@ -50,8 +52,8 @@ When a child asks a question, its node shows `awaiting_answer: true` and the `qu
 
 ## Statuses
 
-`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep; `404` unknown or foreign root/node; `409` no question to answer; `422` idempotency key reused with another body; `429` capacity (see above); `503` batch service unavailable.
+`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep; `404` unknown or foreign root/node; `409` no question to answer; `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
 
 ## Not in this version
 
-No SSE events for batches. Poll `GET /batches/{root}`. Binding a token to batches from the command line (`rush tokens --batch`) is a follow-up; until then batch bindings come only from the token store.
+No SSE events for batches. Poll `GET /batches/{root}`. Remote batch commands exist (`rush api batch run/show/wait/stop/output/answer`), and `rush tokens create --batch` binds a token to batch intake (`--tools`, `--max-roots` and `--max-parallel` adjust the binding; there is no `rush tokens --batch` form). Batch bindings live in the token store.
