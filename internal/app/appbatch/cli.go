@@ -238,22 +238,34 @@ func BatchRelease(p BatchCLIParams, ctx context.Context, owner, root string) err
 	return p.BatchInstall().ReleaseCLIAfterResult(jobbatch.ID(root))
 }
 
-func BatchResult(p BatchCLIParams, ctx context.Context, owner, root string) ([]db.BatchNode, map[string]string, error) {
+// Batch CLI per-node output statuses reported by BatchResult. Every task
+// node has exactly one status entry: the output was read (BatchOutputAvailable,
+// including a successful read of zero bytes), the leaf never started
+// (BatchOutputNotStarted, e.g. a sequential stop skip), or the released
+// leaf's output cache entry is gone (BatchOutputExpired).
+const (
+	BatchOutputAvailable  = "available"
+	BatchOutputNotStarted = "not_started"
+	BatchOutputExpired    = "expired"
+)
+
+func BatchResult(p BatchCLIParams, ctx context.Context, owner, root string) ([]db.BatchNode, map[string]string, map[string]string, error) {
 	if p.BatchInstall() == nil {
-		return nil, nil, errors.New("batch runtime unavailable")
+		return nil, nil, nil, errors.New("batch runtime unavailable")
 	}
 	if p.BatchInstall().CLIOwner(jobbatch.ID(root)) != owner {
-		return nil, nil, errors.New("batch CLI: root is not owned by this session")
+		return nil, nil, nil, errors.New("batch CLI: root is not owned by this session")
 	}
 	fac, err := NewBatchCLIStore(p)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	snapshot, err := fac.Store.Read(ctx, owner, root)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	outputs := make(map[string]string, len(snapshot.Nodes))
+	statuses := make(map[string]string, len(snapshot.Nodes))
 	for _, node := range snapshot.Nodes {
 		if node.Kind != "task" {
 			continue
@@ -261,17 +273,21 @@ func BatchResult(p BatchCLIParams, ctx context.Context, owner, root string) ([]d
 		chunk, outputErr := p.BatchInstall().CLIOutput(ctx, owner, jobbatch.ID(root), jobbatch.ID(node.NodeID))
 		if outputErr != nil {
 			// Never started, or released and no longer cached: the outcome
-			// still reports, without output.
-			if errors.Is(outputErr, jobbatch.ErrNotStarted) || errors.Is(outputErr, agent.ErrBatchCLIOutputExpired) {
+			// still reports, with an explicit per-node status and no output.
+			if errors.Is(outputErr, jobbatch.ErrNotStarted) {
+				statuses[node.NodeID] = BatchOutputNotStarted
 				continue
 			}
-			return nil, nil, fmt.Errorf("batch CLI output for %s: %w", node.NodeID, outputErr)
+			if errors.Is(outputErr, agent.ErrBatchCLIOutputExpired) {
+				statuses[node.NodeID] = BatchOutputExpired
+				continue
+			}
+			return nil, nil, nil, fmt.Errorf("batch CLI output for %s: %w", node.NodeID, outputErr)
 		}
-		if len(chunk.Data) > 0 {
-			outputs[node.NodeID] = string(chunk.Data)
-		}
+		outputs[node.NodeID] = string(chunk.Data)
+		statuses[node.NodeID] = BatchOutputAvailable
 	}
-	return snapshot.Nodes, outputs, nil
+	return snapshot.Nodes, outputs, statuses, nil
 }
 
 func BatchWait(p BatchCLIParams, ctx context.Context, owner, root string) (db.BatchNode, error) {
