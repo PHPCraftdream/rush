@@ -26,6 +26,12 @@ type BatchExternalSpec struct {
 	Items         []BatchExternalSpec `json:"items,omitempty"`
 	Tool          string              `json:"tool,omitempty"`
 	Input         json.RawMessage     `json:"input,omitempty"`
+	// P1 logic members (CLI-LOGIC lane). They are decoded only by the
+	// logic-enabled entry; the plain parser rejects their presence before
+	// decoding, so legacy and served behavior never sees them.
+	ID    *string  `json:"id,omitempty"`
+	Needs []string `json:"needs,omitempty"`
+	If    *string  `json:"if,omitempty"`
 }
 
 // SpecWithAgentDepth translates an external tree under a trusted caller cap.
@@ -69,28 +75,30 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 		if x.Tool == "" || x.Mode != "" || x.OnFail != "" || x.Notify != "" || x.MaxParallel != 0 || len(x.Items) != 0 {
 			return jobbatch.Spec{}, errors.New("task and batch fields cannot be mixed")
 		}
-		if x.Tool == agentToolName {
-			if err := validateAgentRoleInput(x.Input); err != nil {
-				return jobbatch.Spec{}, err
-			}
-		}
-		if x.Tool == agentToolName || x.Tool == "agentic_fetch" {
-			// The runner consumes the edge when it creates the child.
-			task := ExternalDepthPayload{Tool: x.Tool, Input: x.Input, AgentDepth: depth}
-			payload, marshalErr := json.Marshal(task)
-			if marshalErr != nil {
-				return jobbatch.Spec{}, marshalErr
-			}
-			return jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: payload}}, nil
-		}
-		raw, err := json.Marshal(struct {
-			Tool  string          `json:"tool"`
-			Input json.RawMessage `json:"input"`
-		}{x.Tool, x.Input})
+		base, err := externalLeafTask(x, depth)
 		if err != nil {
 			return jobbatch.Spec{}, err
 		}
-		return jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: raw}}, nil
+		if x.ID != nil || x.Needs != nil || x.If != nil {
+			// Logic-bearing leaf: compile the predicate with the declared
+			// needs through the typed P1 ingress. Graph resolution (unknown
+			// need, duplicates, cycles) stays with the sibling binder at
+			// admission, which sees the whole sibling set.
+			name, ifSrc := "", ""
+			if x.ID != nil {
+				name = *x.ID
+			}
+			if x.If != nil {
+				ifSrc = *x.If
+			}
+			leafSpec, err := jobbatch.LogicLeaf(name, ifSrc, x.Needs...)
+			if err != nil {
+				return jobbatch.Spec{}, err
+			}
+			leafSpec.Task.Payload = base.Payload
+			return leafSpec, nil
+		}
+		return jobbatch.Spec{Task: base}, nil
 	}
 	if x.Mode == "" {
 		x.Mode = string(jobbatch.ModeParallel)
@@ -115,15 +123,50 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 	return jobbatch.Spec{Batch: b}, nil
 }
 
+func externalLeafTask(x BatchExternalSpec, depth int) (*jobbatch.TaskSpec, error) {
+	if x.Tool == agentToolName {
+		if err := validateAgentRoleInput(x.Input); err != nil {
+			return nil, err
+		}
+	}
+	if x.Tool == agentToolName || x.Tool == "agentic_fetch" {
+		// The runner consumes the edge when it creates the child.
+		task := ExternalDepthPayload{Tool: x.Tool, Input: x.Input, AgentDepth: depth}
+		payload, marshalErr := json.Marshal(task)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		return &jobbatch.TaskSpec{Payload: payload}, nil
+	}
+	raw, err := json.Marshal(struct {
+		Tool  string          `json:"tool"`
+		Input json.RawMessage `json:"input"`
+	}{x.Tool, x.Input})
+	if err != nil {
+		return nil, err
+	}
+	return &jobbatch.TaskSpec{Payload: raw}, nil
+}
+
 func ParseBatchExternalSpecJSON(raw []byte) (jobbatch.Spec, error) {
-	return parseBatchExternalSpecJSON(raw, false, DefaultAgentDepth)
+	return parseBatchExternalSpecJSON(raw, false, DefaultAgentDepth, false)
 }
 
 func ParseBatchExternalSpecJSONWithAgentDepth(raw []byte, trusted int) (jobbatch.Spec, error) {
-	return parseBatchExternalSpecJSON(raw, true, trusted)
+	return parseBatchExternalSpecJSON(raw, true, trusted, false)
 }
 
-func parseBatchExternalSpecJSON(raw []byte, withTrustedDepth bool, trusted int) (jobbatch.Spec, error) {
+// ParseBatchExternalSpecJSONWithLogic is the CLI-LOGIC intake: it enables
+// the P1 `id`/`needs`/`if` members on task leaves for the whole-batch and
+// Add-fragment CLI entries. The served intake keeps the plain parser.
+func ParseBatchExternalSpecJSONWithLogic(raw []byte) (jobbatch.Spec, error) {
+	return parseBatchExternalSpecJSON(raw, false, DefaultAgentDepth, true)
+}
+
+func parseBatchExternalSpecJSON(raw []byte, withTrustedDepth bool, trusted int, allowLogic bool) (jobbatch.Spec, error) {
+	if err := rejectUnavailableExternalFields(raw, allowLogic); err != nil {
+		return jobbatch.Spec{}, err
+	}
 	var input BatchExternalSpec
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()

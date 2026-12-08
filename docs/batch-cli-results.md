@@ -13,3 +13,5 @@ JSON example:
 ```json
 {"root_id":"...","owner_session_id":"...","state":"completed","leaves":[{"node_id":"....1","state":"completed","code":"","summary":"...","output":"tool output","output_status":"available","details":{"...":"..."}}]}
 ```
+
+A task leaf whose P1 logic predicate did not hold reports `state: "skipped"` with `code` `needs_not_successful` (a declared need did not end successful) or `condition_false` (the predicate evaluated false), no attempt and empty output; its plain-text line keeps the same shape with the empty output and appends ` output_status=not_started` (the leaf never ran), and the root settles by the ordinary cause rules. `rush batch validate -f FILE|-` (the file may also be given positionally; `--json`) checks a spec's structure offline with the same diagnostics as run/add intake; a valid result means "structure valid; runtime admission not checked" and never attests that the spec may run.
