@@ -1,0 +1,138 @@
+-- name: UpsertBatchResumeAttempt :exec
+INSERT INTO batch_resume_attempts (
+    root_id, node_id, owner_session_id, logical_token, attempt_ordinal,
+    bound_child_session_id, hard_deadline_unix, last_question_seq, created_at
+) VALUES (
+    @root_id, @node_id, @owner_session_id, @logical_token, @attempt_ordinal,
+    @bound_child_session_id, @hard_deadline_unix, @last_question_seq, @created_at
+) ON CONFLICT DO NOTHING;
+
+-- name: GetBatchResumeAttempt :one
+SELECT * FROM batch_resume_attempts
+WHERE root_id = @root_id AND node_id = @node_id AND logical_token = @logical_token;
+
+-- name: GetBatchQuestionByCall :one
+SELECT * FROM batch_questions
+WHERE child_session_id = @child_session_id AND assistant_message_id = @assistant_message_id
+  AND tool_call_id = @tool_call_id;
+
+-- name: GetBatchQuestion :one
+SELECT * FROM batch_questions
+WHERE root_id = @root_id AND node_id = @node_id
+  AND logical_token = @logical_token AND question_seq = @question_seq;
+
+-- name: GetOpenBatchQuestionForNode :one
+SELECT * FROM batch_questions
+WHERE node_id = @node_id AND phase IN ('waiting_for_answer', 'answered')
+LIMIT 1;
+
+-- name: InsertBatchQuestion :one
+INSERT INTO batch_questions (
+    root_id, node_id, owner_session_id, logical_token, question_seq,
+    child_session_id, parent_key, assistant_message_id, tool_call_id, call_position,
+    question_text, options_json, export_id, route_revision, phase,
+    disposition_reason, created_at, expires_at
+) VALUES (
+    @root_id, @node_id, @owner_session_id, @logical_token, @question_seq,
+    @child_session_id, @parent_key, @assistant_message_id, @tool_call_id, @call_position,
+    @question_text, @options_json, @export_id, @route_revision, @phase,
+    @disposition_reason, @created_at, @expires_at
+) RETURNING *;
+
+-- name: InsertBatchQuestionRoute :execrows
+INSERT INTO batch_question_routes (
+    root_id, node_id, logical_token, question_seq, route_revision,
+    principal_kind, principal_id, route_reason
+) VALUES (
+    @root_id, @node_id, @logical_token, @question_seq, @route_revision,
+    @principal_kind, @principal_id, @route_reason
+);
+
+-- name: GetBatchQuestionRoute :one
+SELECT * FROM batch_question_routes
+WHERE root_id = @root_id AND node_id = @node_id
+  AND logical_token = @logical_token AND question_seq = @question_seq
+  AND route_revision = @route_revision;
+
+-- name: SetBatchQuestionPhase :exec
+UPDATE batch_questions SET phase = @phase, disposition_reason = @disposition_reason
+WHERE root_id = @root_id AND node_id = @node_id
+  AND logical_token = @logical_token AND question_seq = @question_seq;
+
+-- name: BumpBatchResumeAttemptQuestionSeq :exec
+UPDATE batch_resume_attempts SET last_question_seq = @last_question_seq
+WHERE root_id = @root_id AND node_id = @node_id AND logical_token = @logical_token;
+
+-- name: InsertBatchAnswer :one
+INSERT INTO batch_answers (
+    root_id, node_id, logical_token, question_seq, answer_text, text_sha256,
+    actor_session_id, actor_kind, accepted_revision, accepted_at,
+    consumed_message_id, consumed_revision
+) VALUES (
+    @root_id, @node_id, @logical_token, @question_seq, @answer_text, @text_sha256,
+    @actor_session_id, @actor_kind, @accepted_revision, @accepted_at,
+    @consumed_message_id, @consumed_revision
+) RETURNING *;
+
+-- name: GetBatchAnswer :one
+SELECT * FROM batch_answers
+WHERE root_id = @root_id AND node_id = @node_id
+  AND logical_token = @logical_token AND question_seq = @question_seq;
+
+-- name: ConsumeBatchAnswer :execrows
+UPDATE batch_answers SET consumed_message_id = @consumed_message_id, consumed_revision = @consumed_revision
+WHERE root_id = @root_id AND node_id = @node_id AND logical_token = @logical_token
+  AND question_seq = @question_seq AND consumed_message_id IS NULL;
+
+-- name: InsertBatchResumeEvent :execrows
+-- ON CONFLICT (root_id, dedupe_key) DO NOTHING makes a repeated work item a
+-- no-op; the caller MUST inspect the affected-row count and, on zero rows,
+-- compare the already-recorded event: identical kind+question_ref is
+-- idempotent, anything else is a hard conflict (no silent loss).
+INSERT INTO batch_resume_events (
+    root_id, owner_session_id, revision, kind, question_ref, dedupe_key, created_at
+) VALUES (
+    @root_id, @owner_session_id, @revision, @kind, @question_ref, @dedupe_key, @created_at
+) ON CONFLICT (root_id, dedupe_key) DO NOTHING;
+
+-- name: GetBatchResumeEventByKey :one
+SELECT * FROM batch_resume_events
+WHERE root_id = @root_id AND dedupe_key = @dedupe_key;
+
+-- name: NextBatchResumeEventRevision :one
+SELECT CAST(COALESCE(MAX(revision), 0) AS INTEGER) AS next_revision FROM batch_resume_events WHERE root_id = @root_id;
+
+-- name: ListBatchResumeEvents :many
+SELECT * FROM batch_resume_events WHERE root_id = @root_id ORDER BY revision;
+
+-- name: GetBatchResumeRootState :one
+-- Retention gate: the root's lifecycle state (node_id = root_id row).
+SELECT state FROM batch_nodes
+WHERE root_id = @root_id AND node_id = root_id;
+
+-- name: CountBatchQuestionsWithDebt :one
+-- Active debt for a whole root: an unresolved ask ('waiting_for_answer' or
+-- 'answered') OR an answer row with no consume receipt yet
+-- (consumed_message_id IS NULL). The answer side is deliberately
+-- phase-independent: an unconsumed answer stays debt even after its
+-- question's phase moves to 'aborted'/'cancelled'/'expired'.
+SELECT count(*) FROM batch_questions q
+WHERE q.root_id = @root_id
+  AND (q.phase IN ('waiting_for_answer', 'answered')
+    OR EXISTS (SELECT 1 FROM batch_answers a
+      WHERE a.root_id = q.root_id AND a.node_id = q.node_id
+        AND a.logical_token = q.logical_token AND a.question_seq = q.question_seq
+        AND a.consumed_message_id IS NULL));
+
+-- name: CountOpenBatchQuestionsForOwner :one
+SELECT count(*) FROM batch_questions
+WHERE owner_session_id = @owner_session_id AND phase = 'waiting_for_answer';
+
+-- name: CountBatchQuestionsForRoot :one
+SELECT count(*) FROM batch_questions WHERE root_id = @root_id;
+
+-- name: DeleteBatchResumeAttempts :exec
+DELETE FROM batch_resume_attempts WHERE root_id = @root_id;
+
+-- name: DeleteBatchResumeEvents :exec
+DELETE FROM batch_resume_events WHERE root_id = @root_id;
