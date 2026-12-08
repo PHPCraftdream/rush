@@ -358,6 +358,12 @@ func (app *App) BatchAdd(ctx context.Context, root, node string, items []jobbatc
 	return appbatch.BatchAdd(app.batchCLIParams(), ctx, root, node, items)
 }
 
+// BatchAddWithQuestionRoute appends to an owned live root using the route
+// decision selected by the trusted intake, preserving BatchAdd's ownership checks.
+func (app *App) BatchAddWithQuestionRoute(ctx context.Context, root, node string, items []jobbatch.Spec, questionRoute bool) error {
+	return appbatch.BatchAddWithQuestionRoute(app.batchCLIParams(), ctx, root, node, items, questionRoute)
+}
+
 func (app *App) findOrphanPartial(ctx context.Context, sessionID string) *RecoveredPartial {
 	return findOrphanPartial(app.runEnv(), ctx, sessionID)
 }

@@ -9,15 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestCreateBatchHandlerRejectsDuplicateItemsWithHiddenLogic drives the real
-// served createBatchHandler (the POST /batches seam at handlers.go), not the
-// parser alone: a duplicate `items` structural array whose visible (last)
-// array is clean legacy shape but whose earlier array carries P1 logic keys
-// must be rejected with 400 before any submit. The map decode walks only the
-// last array and Go's struct decoder reuses slice elements across duplicate
-// arrays, so without the raw-scan rejection the plain served gate could
-// retain hidden logic members. The zero-value service is safe here: the
-// handler returns on the parse error before ever reaching s.submit.
+// served createBatchHandler. A duplicate items array with hidden logic is
+// refused before submit; visible P1 fields reach the submit seam.
 func TestCreateBatchHandlerRejectsDuplicateItemsWithHiddenLogic(t *testing.T) {
 	handler := (&APIBatchService{}).createBatchHandler()
 	do := func(t *testing.T, body string) *httptest.ResponseRecorder {
@@ -31,13 +24,17 @@ func TestCreateBatchHandlerRejectsDuplicateItemsWithHiddenLogic(t *testing.T) {
 	hidden := `{"mode":"parallel","items":[{"id":"a","needs":["b"],"if":"failure()","tool":"view","input":{}}],"items":[{"tool":"view","input":{}}]}`
 	rec := do(t, hidden)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
-	require.Contains(t, rec.Body.String(), "request body must be a batch within the trusted depth cap")
+	require.Contains(t, rec.Body.String(), "duplicate_field", "the typed parser diagnostic reaches the problem detail")
 
-	// The visible-last-array placement of the same logic keys is refused by
-	// the plain served gate itself (the handler serializes only the fixed detail, never the parser cause; the typed codes are asserted in batchinst) — proving the
-	// handler really parses the body at this seam.
+	// The visible-last-array placement is now accepted by the logic-enabled parser.
+	// The zero-value service fails only after parsing/admission reaches submit.
 	visible := `{"mode":"parallel","items":[{"id":"a","tool":"view","input":{}}]}`
 	rec = do(t, visible)
+	require.NotEqual(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// Later-lane fields remain closed at this served boundary.
+	later := `{"mode":"parallel","items":[{"timeout":"45s","tool":"view","input":{}}]}`
+	rec = do(t, later)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
-	require.Contains(t, rec.Body.String(), "request body must be a batch within the trusted depth cap")
+	require.Contains(t, rec.Body.String(), "not_yet_available", "a later-lane spelling stays a typed not_yet_available diagnostic")
 }

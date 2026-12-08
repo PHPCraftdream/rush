@@ -74,11 +74,20 @@ var legacyCaseInsensitiveKeys = map[string]bool{
 	"mode": true, "notify": true, "on_fail": true, "max_parallel": true, "max_agent_depth": true,
 }
 
-// rejectUnavailableExternalFields walks the raw external JSON tree and
-// returns a typed *logic.Diagnostic for the first later-lane field, or (when
-// allowLogic is false) for the first P1 logic field. Offsets are byte
-// offsets of the key relative to the enclosing object's raw bytes. `input`
-// values are never inspected.
+// ValidateTypedLogicRaw validates P1 field spellings, shape, and parser inputs
+// in one complete typed task object before a typed transport decodes structs.
+func ValidateTypedLogicRaw(raw []byte) error {
+	_, err := walkTypedTaskLogicNode(raw)
+	return err
+}
+
+func walkTypedTaskLogicNode(raw []byte) (bool, error) {
+	return walkExternalLogicNodeMode(raw, "", true, true)
+}
+
+// rejectUnavailableExternalFields returns a typed *logic.Diagnostic for the
+// first later-lane field, or for P1 fields while logic is disabled. Offsets are
+// byte offsets of the key; input values are not inspected.
 func rejectUnavailableExternalFields(raw []byte, allowLogic bool) error {
 	_, err := walkExternalLogicNode(raw, "", allowLogic)
 	return err
@@ -88,6 +97,10 @@ func rejectUnavailableExternalFields(raw []byte, allowLogic bool) error {
 // map[string]json.RawMessage / []json.RawMessage, so it never allocates for
 // opaque values beyond their raw slices.
 func walkExternalLogicNode(raw []byte, path string, allowLogic bool) (bool, error) {
+	return walkExternalLogicNodeMode(raw, path, allowLogic, false)
+}
+
+func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bool) (bool, error) {
 	var node map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &node); err != nil {
 		return false, nil // not a schema object; the strict decoder reports it
@@ -108,6 +121,15 @@ func walkExternalLogicNode(raw []byte, path string, allowLogic bool) (bool, erro
 	leaf := false
 	if _, ok := node["tool"]; ok {
 		leaf = true
+	}
+	if typedTask {
+		// jobbatch.TaskSpec.Payload is omitempty: a typed task with `kind`
+		// but no payload is still a leaf. Presence of `kind` alone is a
+		// leaf in typed mode; P1 id/needs/if stay valid there with payload
+		// optional.
+		if _, ok := node["kind"]; ok {
+			leaf = true
+		}
 	}
 	// Duplicate structural members and wrong-case aliases are invisible to
 	// the map decode (the map keeps the last duplicate; the struct decoder
@@ -142,6 +164,13 @@ func walkExternalLogicNode(raw []byte, path string, allowLogic bool) (bool, erro
 			continue
 		}
 		if feature, later := laterExternalLogicFields[key]; later {
+			// Typed WebSocket tasks use jobbatch.TaskSpec directly, where
+			// timeout has been supported since the original task shape. Keep
+			// P1's strict validation, but do not apply the external-lane
+			// timeout reservation to this typed field.
+			if typedTask && key == "timeout" {
+				continue
+			}
 			return true, &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: feature, Offset: keyOff(key)}
 		}
 		if logicExternalFields[key] {
@@ -434,4 +463,171 @@ func sortedExternalKeys(node map[string]json.RawMessage) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// The typed WebSocket control-item gate (the batch_add items lane) lives in
+// this file too, below the external gate. It shares the bounded raw-key
+// scanner and the typed Diagnostic shape with the external logic gate but
+// walks the wrapper structure: each control item is exactly one of `task` or
+// `batch`, a batch container carries only its structural members, and P1
+// logic members are valid only on task leaves (invalid_placement anywhere
+// else). Every recursion level rejects unknown members, wrong-case aliases
+// and duplicate structural keys before any struct decode, so a member the
+// decoder would silently drop (an unknown sibling of `batch`, a duplicated
+// `task`, a nested `batch` losing its logic to a plain BatchSpec decode) can
+// no longer vanish between validation and decode.
+//
+// Explicit node modes keep the two lanes apart:
+//   - typedControlWrapper: one control item; allows exactly `task` or
+//     `batch` (exactly one of them), recurses into the matching child.
+//   - typedControlBatch: a batch container; allows only the BatchSpec
+//     structural members and recurses into `items` wrappers.
+// Task leaves keep their dedicated typed validation (ValidateTypedLogicRaw /
+// ParseTypedLogicTask), which already polices P1 spellings and keeps the
+// ordinary `timeout` member supported.
+
+type typedControlMode int
+
+const (
+	typedControlWrapper typedControlMode = iota
+	typedControlBatch
+)
+
+var typedWrapperKeys = map[string]bool{"task": true, "batch": true}
+
+var typedBatchContainerKeys = map[string]bool{
+	"mode": true, "on_fail": true, "notify": true, "max_parallel": true, "items": true,
+}
+
+// ValidateTypedControlItem validates one raw control-item wrapper before the
+// served decoder compiles it: exactly one of `task` or `batch`, no unknown,
+// wrong-case or duplicate members at the wrapper or on nested batch
+// containers, and P1 logic keys only where a task leaf can carry them.
+func ValidateTypedControlItem(raw []byte) error {
+	_, err := walkTypedControlNode(raw, "", typedControlWrapper)
+	return err
+}
+
+func walkTypedControlNode(raw []byte, path string, mode typedControlMode) (bool, error) {
+	var node map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &node); err != nil {
+		return false, nil // not a schema object; the struct decoder reports it
+	}
+	// Raw scanner offsets per decoded key name, mirroring the external gate:
+	// escaped key spellings must still yield their true byte offset.
+	offsets := make(map[string]int, len(node))
+	for _, k := range schemaKeys(raw) {
+		offsets[k.name] = k.off
+	}
+	keyOff := func(key string) int {
+		if off, ok := offsets[key]; ok {
+			return off
+		}
+		return keyOffset(raw, key)
+	}
+	if err := checkTypedControlSpellings(raw, path, mode); err != nil {
+		return false, err
+	}
+	allowed := typedWrapperKeys
+	if mode == typedControlBatch {
+		allowed = typedBatchContainerKeys
+	}
+	taskSeen, batchSeen := false, false
+	for _, key := range sortedExternalKeys(node) {
+		fieldPath := joinTypedControlPath(path, key)
+		if logicExternalFields[key] {
+			// P1 members live only on task leaves: on a wrapper they sit
+			// beside the leaf (the leaf's own validation never sees them)
+			// and on a batch container they have no meaning at all.
+			return true, &logic.Diagnostic{Code: "invalid_placement", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+		}
+		if feature, later := laterExternalLogicFields[key]; later {
+			if mode == typedControlBatch {
+				return true, &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: feature, Offset: keyOff(key)}
+			}
+			return true, &logic.Diagnostic{Code: "unknown_field", Path: fieldPath, Feature: feature, Offset: keyOff(key)}
+		}
+		if !allowed[key] {
+			return true, &logic.Diagnostic{Code: "unknown_field", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+		}
+		switch {
+		case key == "task":
+			taskSeen = true
+			if mode == typedControlWrapper {
+				if _, err := walkTypedTaskLogicNode(node[key]); err != nil {
+					return true, err
+				}
+			}
+		case key == "batch":
+			batchSeen = true
+			if mode == typedControlWrapper {
+				if _, err := walkTypedControlNode(node[key], joinTypedControlPath(path, key), typedControlBatch); err != nil {
+					return true, err
+				}
+			}
+		case key == "items":
+			var children []json.RawMessage
+			if err := json.Unmarshal(node[key], &children); err != nil {
+				return false, nil // shape error belongs to the struct decoder
+			}
+			for i, child := range children {
+				childPath := joinTypedControlPath(joinTypedControlPath(path, key), "items["+strconv.Itoa(i)+"]")
+				if _, err := walkTypedControlNode(child, childPath, typedControlWrapper); err != nil {
+					return false, err
+				}
+			}
+		}
+	}
+	if mode == typedControlWrapper && (taskSeen == batchSeen) {
+		// Exactly one of task or batch. Neither (or both — each spelled once,
+		// so the duplicate scan above cannot catch the mixed singleton) is a
+		// structural rejection before decode.
+		if taskSeen && batchSeen {
+			return false, &logic.Diagnostic{Code: "duplicate_field", Path: joinTypedControlPath(path, "batch"), Feature: "logic", Offset: keyOff("batch")}
+		}
+		return false, &logic.Diagnostic{Code: "missing_field", Path: path, Feature: "logic", Offset: 0}
+	}
+	return mode == typedControlBatch, nil
+}
+
+// checkTypedControlSpellings scans one typed node's raw top-level keys and
+// rejects (a) any duplicated member the node schema knows — on this strict
+// served lane every structural key is policed, not only the P1 members —
+// and (b) a raw key that case-insensitively matches a known member (schema,
+// P1 or later-lane) without its exact spelling. Values are skipped without
+// being interpreted; offsets are byte offsets of the offending key.
+func checkTypedControlSpellings(raw []byte, path string, mode typedControlMode) error {
+	allowed := typedWrapperKeys
+	if mode == typedControlBatch {
+		allowed = typedBatchContainerKeys
+	}
+	seen := make(map[string]bool, len(allowed))
+	for _, k := range schemaKeys(raw) {
+		fieldPath := joinTypedControlPath(path, k.name)
+		if allowed[k.name] {
+			if seen[k.name] {
+				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "logic", Offset: k.off}
+			}
+			seen[k.name] = true
+			continue
+		}
+		for canonical := range canonicalExternalKeys {
+			if k.name != canonical && strings.EqualFold(k.name, canonical) {
+				return &logic.Diagnostic{Code: "wrong_case_field", Path: fieldPath, Feature: "logic", Offset: k.off}
+			}
+		}
+		for canonical := range allowed {
+			if k.name != canonical && strings.EqualFold(k.name, canonical) {
+				return &logic.Diagnostic{Code: "wrong_case_field", Path: fieldPath, Feature: "logic", Offset: k.off}
+			}
+		}
+	}
+	return nil
+}
+
+func joinTypedControlPath(path, key string) string {
+	if path == "" {
+		return key
+	}
+	return path + "." + key
 }

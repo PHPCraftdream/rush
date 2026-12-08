@@ -116,7 +116,7 @@ func TestBatchOnlyRouteClassificationIsExplicit(t *testing.T) {
 		"listSessions": true, "getSession": true, "listMessages": true, "streamSessionEvents": true,
 		"getRun": true, "cancelRun": true, "listPermissions": true, "answerPermission": true,
 		"createBatch": true, "createTask": true, "getBatch": true, "getBatchNode": true,
-		"stopBatch": true, "stopBatchNode": true, "answerBatchQuestion": true,
+		"stopBatch": true, "stopBatchNode": true, "addBatchItems": true, "answerBatchQuestion": true,
 	}
 	denied := map[string]bool{"createRun": true, "injectMessage": true, "createSession": true, "forkSession": true, "deleteSession": true}
 	var seen []string
@@ -140,6 +140,34 @@ func TestBatchOnlyRouteClassificationIsExplicit(t *testing.T) {
 		require.Contains(t, seen, id)
 	}
 	require.Equal(t, http.StatusForbidden, ResolveBatchOnlyRoute("somethingNew"), "an unknown route fails closed")
+}
+
+func TestBatchOnlyAddRouteReachesOwnershipHandler(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		adjust  func(*ListenerPolicy)
+		binding config.APITokenBinding
+	}{
+		{name: "batch token", binding: batchBoundBinding()},
+		{name: "batch listener", adjust: func(p *ListenerPolicy) { p.Route = RouteBatch }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchFixtureWith(t, batchTextProvider("ok"), tc.adjust)
+			owner := f.token(t, "owner", []string{"read", "run"}, "ask", tc.binding)
+			stranger := f.token(t, "stranger", []string{"read", "run"}, "ask", config.APITokenBinding{})
+			accepted := f.do(t, owner, http.MethodPost, "/tasks", map[string]any{"prompt": "target"}).accepted(t)
+			f.waitBatchDone(t, owner, accepted.RootID)
+			path := "/batches/" + accepted.RootID + "/nodes/" + accepted.RootID + "/add"
+			fragment := `[ {"tool":"agent","input":{"prompt":"appended"}} ]`
+
+			// A batch-only principal passes protectAPIRoute and reaches the normal
+			// token-owner check; another token cannot append to this root.
+			foreign := f.do(t, stranger, http.MethodPost, path, fragment)
+			require.Equal(t, http.StatusNotFound, foreign.Status, string(foreign.Body))
+			own := f.do(t, owner, http.MethodPost, path, fragment)
+			require.NotEqual(t, http.StatusForbidden, own.Status, string(own.Body))
+		})
+	}
 }
 
 func TestBatchOnlyCommandClassificationIsExplicit(t *testing.T) {

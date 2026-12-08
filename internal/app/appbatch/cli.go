@@ -331,6 +331,13 @@ completed:
 }
 
 func BatchAdd(p BatchCLIParams, ctx context.Context, root, node string, items []jobbatch.Spec) error {
+	return BatchAddWithQuestionRoute(p, ctx, root, node, items, false)
+}
+
+// BatchAddWithQuestionRoute appends through the owning runtime after the same
+// exact root/parent/host checks as BatchAdd, choosing the trusted intake's
+// question routing behavior for every translated child.
+func BatchAddWithQuestionRoute(p BatchCLIParams, ctx context.Context, root, node string, items []jobbatch.Spec, questionRoute bool) error {
 	if !BatchOwnerRuntime(p) {
 		return errors.New("batch add is owner-process-only; use rush batch stop for cross-process control")
 	}
@@ -358,8 +365,8 @@ func BatchAdd(p BatchCLIParams, ctx context.Context, root, node string, items []
 	if p.BatchInstall().CLIOwner(jobbatch.ID(rootID)) != rootIdentity.Owner {
 		return errors.New("batch add is owner-process-only; use rush batch stop for cross-process control")
 	}
-	// CLI owner-process add = the same unattended surface.
-	b, err := agent.NewBatchCLIBuilderWithQuestionRoute(p.Coord(), p.BatchWorkIngress(), false)
+	// Keep the caller-selected question route while retaining owner-process Add checks.
+	b, err := agent.NewBatchCLIBuilderWithQuestionRoute(p.Coord(), p.BatchWorkIngress(), questionRoute)
 	if err != nil {
 		return err
 	}

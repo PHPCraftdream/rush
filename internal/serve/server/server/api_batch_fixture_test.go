@@ -104,6 +104,9 @@ func newBatchFixtureWith(t *testing.T, provider http.HandlerFunc, adjust func(*L
 	})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), workspaceCfg, 0o600))
+	// Batch items in these tests read workspace files by relative name; the
+	// served workspace is dataDir, so seed README.md there.
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "README.md"), []byte("batch fixture workspace\n"), 0o600))
 	cfg, err := config.Init(dataDir, dataDir, false)
 	require.NoError(t, err)
 	require.Contains(t, cfg.Config().Providers.Copy(), "openaicompat")

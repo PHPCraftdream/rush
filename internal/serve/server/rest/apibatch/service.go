@@ -17,6 +17,7 @@ import (
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -261,6 +262,9 @@ func (s *APIBatchService) submit(ctx context.Context, principal Principal, spec 
 		return apiBatchSubmitResult{}, err
 	}
 	bodyHash := hashShort(body+agent.BatchRoleSnapshotHash(normalized), 16)
+	// The external parser's typed definition is not part of serialized TaskSpec;
+	// BatchRoleSnapshotHash includes it alongside role snapshots for both runs
+	// and Adds, preventing changed if/needs from replaying an old root.
 	if key != "" {
 		keyHash := hashShort(key, 16)
 		for _, root := range roots {
@@ -295,6 +299,13 @@ func (s *APIBatchService) submit(ctx context.Context, principal Principal, spec 
 	root, err := s.app.BatchSubmitRefWithQuestionRoute(ctx, owner, normalized, batchRef(principal.TokenID, key, bodyHash), true)
 	if err != nil {
 		s.releaseReservation(reservation)
+		// Graph-level refusals here are the engine's typed diagnostics
+		// (code + path, e.g. unknown_need / duplicate_name): the request's
+		// fault, served as a 400 problem. Any other failure — storage or
+		// runtime — is a server fault and must keep its 5xx classification.
+		if batchDiagnosticErr(err) {
+			return apiBatchSubmitResult{}, &batchInvalidError{err}
+		}
 		return apiBatchSubmitResult{}, err
 	}
 	s.commitReservation(reservation, root)
@@ -371,6 +382,16 @@ type batchInvalidError struct{ cause error }
 func (e *batchInvalidError) Error() string { return e.cause.Error() }
 func (e *batchInvalidError) Unwrap() error { return e.cause }
 
+// batchDiagnosticErr reports whether err is (possibly through wraps) the
+// walker/compiler's typed *logic.Diagnostic. Only those diagnostics are the
+// REQUEST's fault and may be classified as batchInvalidError (HTTP 400);
+// storage, runtime and other internal faults from the App boundary stay
+// unclassified and surface as 5xx problems, never as misleading 400s.
+func batchDiagnosticErr(err error) bool {
+	var diag *logic.Diagnostic
+	return errors.As(err, &diag)
+}
+
 type apiBatchOutput struct {
 	Text   string
 	Status string
@@ -383,7 +404,11 @@ type apiBatchView struct {
 	Outputs map[string]apiBatchOutput
 	// Held maps a node id to the unanswered question of its child.
 	Held map[string]string
-	Live bool
+	// Logic maps a node id to its durable author-logic definition row; nil
+	// when the root carries no logic, which keeps legacy responses
+	// byte-identical.
+	Logic map[string]db.BatchLogicDefinitionRow
+	Live  bool
 }
 
 // read returns the root of the token's own service session. A root of another
@@ -414,6 +439,22 @@ func (s *APIBatchService) read(ctx context.Context, tokenID, root string) (apiBa
 		return apiBatchView{}, err
 	}
 	view := apiBatchView{Root: snapshot.Root, Nodes: snapshot.Nodes, Live: live}
+	// The author-logic image comes from the BatchStore.Read snapshot itself
+	// (sessionbatch reads nodes, root and logic image in one consistent
+	// transaction), so GET pays no extra logic-image read. Fail-closed,
+	// consistent with ReadBatchLogicImage's own semantics: a read fault
+	// already failed the whole snapshot above rather than silently serving
+	// nodes without their declared needs or predicate — omitted metadata
+	// would misrepresent a guarded leaf as an unguarded one. A root with no
+	// logic rows reads back an empty image, so legacy batches keep their
+	// exact legacy response bytes.
+	image := snapshot.Logic
+	if len(image.Definitions) > 0 {
+		view.Logic = make(map[string]db.BatchLogicDefinitionRow, len(image.Definitions))
+		for _, def := range image.Definitions {
+			view.Logic[def.NodeID] = def
+		}
+	}
 	if live {
 		view.Outputs = s.liveOutputs(ctx, owner, root, snapshot.Nodes)
 	} else {
@@ -492,6 +533,132 @@ func (s *APIBatchService) stopRequest(ctx context.Context, tokenID, root, node s
 	}
 	target := session.BatchControlTarget{Owner: ServiceSessionID(tokenID), Host: view.Root.HostID, Root: root, Node: node}
 	return fac.Store.BatchRequestStop(ctx, target, s.hostProbe())
+}
+
+// readAddTargetSnapshot reads only what the Add-target ACL check needs: the
+// root snapshot of the token's own service session plus the live-watcher flag.
+// It deliberately skips the strict ReadBatchLogicImage pass, live outputs and
+// held questions of read: the Add flow authorizes with view.Root/Nodes/Live
+// alone, so a storage fault in those extras must not mask the fragment's own
+// typed invalid-Add diagnostic, and the Add path must not pay the full
+// logic-image read on every WS/REST Add. GET reads keep their fail-closed
+// semantics via read.
+func (s *APIBatchService) readAddTargetSnapshot(ctx context.Context, tokenID, root string) (db.BatchNode, []db.BatchNode, bool, error) {
+	if s.app == nil || !s.app.BatchOwnerRuntime() {
+		return db.BatchNode{}, nil, false, errBatchUnavailable
+	}
+	fac, err := s.app.BatchCLIStore()
+	if err != nil {
+		return db.BatchNode{}, nil, false, err
+	}
+	s.Mu.Lock()
+	_, live := s.Watching[root]
+	s.Mu.Unlock()
+	snapshot, err := fac.Store.Read(ctx, ServiceSessionID(tokenID), root)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return db.BatchNode{}, nil, false, errBatchNotFound
+		}
+		return db.BatchNode{}, nil, false, err
+	}
+	return snapshot.Root, snapshot.Nodes, live, nil
+}
+
+// addTargetSnapshot reads the Add target snapshot ONCE and applies the token
+// ACL on it, returning the live node list and the target node's depth (the
+// root counts as level 1). Callers reuse the returned nodes for the served
+// node/depth limits instead of reading the tree a second time.
+func (s *APIBatchService) addTargetSnapshot(ctx context.Context, tokenID, root, node string) (db.BatchNode, []db.BatchNode, int, error) {
+	rootNode, nodes, live, err := s.readAddTargetSnapshot(ctx, tokenID, root)
+	if err != nil {
+		return db.BatchNode{}, nil, 0, err
+	}
+	if rootNode.RootID != root || !live {
+		return db.BatchNode{}, nil, 0, errBatchNotFound
+	}
+	byID := make(map[string]db.BatchNode, len(nodes))
+	for _, candidate := range nodes {
+		byID[candidate.NodeID] = candidate
+	}
+	for _, candidate := range nodes {
+		if candidate.NodeID != node || candidate.Kind != "batch" || batchStateDone(candidate.State) {
+			continue
+		}
+		depth, cur, hops := 1, candidate, 0
+		for cur.NodeID != cur.RootID && hops < len(nodes) {
+			parent, ok := byID[cur.ParentID.String]
+			if !ok {
+				break
+			}
+			cur = parent
+			hops++
+			depth++
+		}
+		return rootNode, nodes, depth, nil
+	}
+	return db.BatchNode{}, nil, 0, errBatchNotFound
+}
+
+// add appends a fragment only to a live root owned by this token's hidden
+// service session. The App boundary rechecks exact root, parent, host and CLI
+// runtime ownership while translating with the API question route enabled.
+// This is the Add flow's ONLY live-tree read: the handler may parse the
+// fragment first (parsing touches no state, so early typed parse diagnostics
+// disclose nothing about the target), but every ACL and limit decision —
+// ownership, live, live batch parent, node count and depth — is taken from the
+// single addTargetSnapshot read performed here while the token lock is held,
+// so the check and the mutation are serialized against the same snapshot.
+func (s *APIBatchService) add(ctx context.Context, tokenID, root, node string, items []jobbatch.Spec, policy BatchIntakePolicy, fragmentNodes, fragmentDepth int) error {
+	if s.app == nil || !s.app.BatchOwnerRuntime() {
+		return errBatchUnavailable
+	}
+	lock := s.tokenLock(tokenID)
+	lock.Lock()
+	defer lock.Unlock()
+	_, nodes, targetDepth, err := s.addTargetSnapshot(ctx, tokenID, root, node)
+	if err != nil {
+		return err
+	}
+	// fragmentNodes counts the synthetic intake wrapper batch NormalizeWithCounts
+	// walks ({mode, items: fragment}); s.add only ever appends
+	// normalized.Batch.Items (the flattened fragment leaves), and
+	// App.BatchAdd appends exactly those, so the wrapper itself must not be
+	// charged: a one-leaf fragment contributes 1, not 2.
+	if total := len(nodes) + fragmentNodes - 1; total > policy.maxNodes() {
+		return &batchInvalidError{fmt.Errorf("batch would reach %d nodes, limit is %d", total, policy.maxNodes())}
+	}
+	// Depth: the wrapper sits at wrapper level 1, so an item at fragmentDepth
+	// becomes a child of the target (level targetDepth) at overall level
+	// targetDepth + (fragmentDepth - 1); targetDepth - 1 + fragmentDepth is
+	// that same value. An empty wrapper (fragmentDepth 1) appends nothing.
+	if total := targetDepth - 1 + fragmentDepth; total > policy.maxDepth() {
+		return &batchInvalidError{fmt.Errorf("batch would be %d levels deep, limit is %d", total, policy.maxDepth())}
+	}
+	// Count-focused trace: what the single snapshot saw vs what the fragment
+	// actually appends (existing nodes + flattened fragment items, the intake
+	// wrapper already subtracted).
+	slog.Debug("api batch add: node budget",
+		"root", root, "parent", node,
+		"existing_nodes", len(nodes), "fragment_nodes", fragmentNodes-1,
+		"appended_total", len(nodes)+fragmentNodes-1, "limit", policy.maxNodes(),
+		"target_depth", targetDepth, "fragment_depth", fragmentDepth, "depth_total", targetDepth-1+fragmentDepth, "depth_limit", policy.maxDepth())
+	if err := s.precheckResume(ctx, ServiceSessionID(tokenID), jobbatch.Spec{Batch: &jobbatch.BatchSpec{Items: items}}); err != nil {
+		return err
+	}
+	if err := s.app.BatchAddWithQuestionRoute(ctx, root, node, items, true); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errBatchNotFound
+		}
+		// The App boundary's graph refusals (duplicate author id, unknown
+		// need, cycle) are the engine's typed diagnostics: the request's
+		// fault, served as a 400 problem with code and path intact. Any
+		// other failure is a server fault and keeps its 5xx classification.
+		if batchDiagnosticErr(err) {
+			return &batchInvalidError{err}
+		}
+		return err
+	}
+	return nil
 }
 
 // precheckResume gives an early, readable error for an `agent` item that resumes

@@ -304,8 +304,25 @@ func ParseBatchExternalSpecJSON(raw []byte) (jobbatch.Spec, error) {
 	return batchinst.ParseBatchExternalSpecJSON(raw)
 }
 
+func ParseBatchExternalSpecJSONWithAgentDepthAndLogic(raw []byte, trusted int) (jobbatch.Spec, error) {
+	return batchinst.ParseBatchExternalSpecJSONWithAgentDepthAndLogic(raw, trusted)
+}
+
 func ParseBatchExternalSpecJSONWithAgentDepth(raw []byte, trusted int) (jobbatch.Spec, error) {
 	return batchinst.ParseBatchExternalSpecJSONWithAgentDepth(raw, trusted)
+}
+
+func ValidateBatchTypedLogicRaw(raw []byte) error { return batchinst.ValidateTypedLogicRaw(raw) }
+
+// ValidateBatchTypedControlItem validates one raw control-item wrapper
+// (exactly one of task or batch) and its nested batch containers before the
+// served decoder compiles any struct.
+func ValidateBatchTypedControlItem(raw []byte) error { return batchinst.ValidateTypedControlItem(raw) }
+
+// ParseBatchTypedLogicTask validates one typed task object and compiles its
+// P1 id/needs/if into a logic-bearing Spec.
+func ParseBatchTypedLogicTask(raw []byte) (jobbatch.Spec, error) {
+	return batchinst.ParseTypedLogicTask(raw)
 }
 
 // Invoke is the ONE ingress API (decomposition row C): validate the
@@ -773,10 +790,7 @@ func newFinalizationScopeFactsAdapter(deps FinalizationWiringDeps) (*finalizatio
 }
 
 // ParseBatchExternalSpecJSONWithLogic is the CLI-LOGIC intake wrapper: the
-// same strict external parser with the P1 `id`/`needs`/`if` members enabled
-// on task leaves. The plain ParseBatchExternalSpecJSON (and the served
-// WithAgentDepth entry) keep rejecting those members with a typed
-// not_yet_available diagnostic until their lane gates them.
+// same strict external parser with P1 `id`/`needs`/`if` members enabled.
 func ParseBatchExternalSpecJSONWithLogic(raw []byte) (jobbatch.Spec, error) {
 	return batchinst.ParseBatchExternalSpecJSONWithLogic(raw)
 }

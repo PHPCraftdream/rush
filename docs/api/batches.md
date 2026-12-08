@@ -16,11 +16,24 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 | GET | `/batches/{root}/nodes/{node}` | read | `200` one node |
 | POST | `/batches/{root}/stop` | run | stop the whole root |
 | POST | `/batches/{root}/nodes/{node}/stop` | run | stop one node |
+| POST | `/batches/{root}/nodes/{node}/add` | run | `202` `{ "root_id", "node_id", "added": true }` |
 | POST | `/batches/{root}/nodes/{node}/answer` | run | `202` `{ "node_id", "delivered": true }` |
 
 `POST /tasks` takes `{"prompt": "…", "resume_session_id"?: "…", "timeout_seconds"?: n}` (unknown fields are refused). `POST /batches` takes the external batch schema of `rush batch run` (see `rush batch run --help`) and must be a batch, not a bare task.
 
+`POST /batches/{root}/nodes/{node}/add` takes a nonempty JSON array of external batch items (not an outer batch object), for example `[ {"id":"report","needs":["check"],"if":"success()","tool":"view","input":{"file_path":"docs/jobbatch.md"}} ]`. The root and physical batch node in the URL are token-scoped; authored `id` values only name siblings and never address nodes. App admission rechecks live owner-runtime, root, node, host, sibling graph, tool policy and remaining budgets; the REST Add path preserves API question routing. Existing sibling names may be referenced. Foreign/missing roots or nodes return 404; invalid fragment/admission returns 400.
+
+`POST /batches` accepts P1 leaf controls in the external batch schema: optional `id` (unique sibling name), `needs` (direct sibling names), and `if` (bounded boolean predicate). For example:
+
+```json
+{"mode":"parallel","items":[{"id":"check","tool":"view","input":{"file_path":"README.md"}},{"id":"report","needs":["check"],"if":"success()","tool":"view","input":{"file_path":"docs/jobbatch.md"}}]}
+```
+
+Append leaves may use P1 logic (`id`, `needs`, `if`) and may reference existing or newly appended sibling IDs; fragments are compiled against the actual target parent's full sibling set. Logic validation returns typed diagnostics such as `not_yet_available`, `invalid_placement`, `unknown_need`, `cycle`, and `condition_type`; later-lane spellings remain unsupported. Duplicate arrays, duplicate logic keys and wrong-case P1 fields are rejected. Known limitation: Add retries are deduplicated only by author `id` — an Add fragment without author `id`s appends its items again on every retry.
+
 A batch has `root_id`, `state`, `done`, `created_at`, `updated_at` and `nodes`. A node has `id`, `parent_id`, `kind` (`batch` or `task`), `ordinal`, `state`, `cause`, `tool`, the outcome fields (`outcome_state`, `outcome_code`, `outcome_summary`), `child_session_id`, `output`, `output_expired`, `awaiting_answer` and `question`. `done` is true once the root is in a terminal state (`completed`, `failed`, `cancelled`, `timed_out`, `interrupted`, `skipped`).
+
+A task node that carries author logic also reports the persisted author controls: `item_id` is the author-declared sibling `id` (the `id` member itself is the physical engine node id), `needs` is the declared array of sibling names, and `if` is the declared predicate source. All three are read from the stored logic image on every GET of `/batches/{root}` and `/batches/{root}/nodes/{node}`; a leaf without an author `id`, with empty `needs` or with an implicit guard omits that member. A node without any logic omits all three, so legacy responses are unchanged. A failure reading the stored logic image fails the whole read (5xx): the API never serves a guarded leaf as unguarded by silently dropping its metadata.
 
 `output_status` is `available`, `expired`, `not_started`, `unavailable` or `running` for task nodes, but `not_started` and `running` apply only to watched roots: a watched pending task reports `not_started` and a watched active unfinished task reports `running`. On an unwatched root no task is ever probed, so every task node — pending and active included — reports `unavailable`. The node's `output` is present (including the literal empty string) when available. Only a confirmed `agent.ErrBatchCLIOutputExpired` result sets `output_expired: true`, and timeouts or other transient read failures also report unavailable. Outcome fields remain independent of output status.
 
