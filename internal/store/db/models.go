@@ -15,6 +15,21 @@ type AsyncHost struct {
 	StartedAt int64  `json:"started_at"`
 }
 
+type BatchAnswer struct {
+	RootID            string         `json:"root_id"`
+	NodeID            string         `json:"node_id"`
+	LogicalToken      int64          `json:"logical_token"`
+	QuestionSeq       int64          `json:"question_seq"`
+	AnswerText        string         `json:"answer_text"`
+	TextSha256        string         `json:"text_sha256"`
+	ActorSessionID    string         `json:"actor_session_id"`
+	ActorKind         string         `json:"actor_kind"`
+	AcceptedRevision  int64          `json:"accepted_revision"`
+	AcceptedAt        int64          `json:"accepted_at"`
+	ConsumedMessageID sql.NullString `json:"consumed_message_id"`
+	ConsumedRevision  sql.NullInt64  `json:"consumed_revision"`
+}
+
 type BatchControlRequest struct {
 	RequestID      string        `json:"request_id"`
 	OwnerSessionID string        `json:"owner_session_id"`
@@ -116,6 +131,60 @@ type BatchNode struct {
 	UpdatedAt           int64          `json:"updated_at"`
 	RunnerID            string         `json:"runner_id"`
 	ResponseEnvelope    sql.NullString `json:"response_envelope"`
+}
+
+type BatchQuestion struct {
+	RootID             string         `json:"root_id"`
+	NodeID             string         `json:"node_id"`
+	OwnerSessionID     string         `json:"owner_session_id"`
+	LogicalToken       int64          `json:"logical_token"`
+	QuestionSeq        int64          `json:"question_seq"`
+	ChildSessionID     string         `json:"child_session_id"`
+	ParentKey          string         `json:"parent_key"`
+	AssistantMessageID string         `json:"assistant_message_id"`
+	ToolCallID         string         `json:"tool_call_id"`
+	CallPosition       int64          `json:"call_position"`
+	QuestionText       string         `json:"question_text"`
+	OptionsJson        string         `json:"options_json"`
+	ExportID           sql.NullString `json:"export_id"`
+	RouteRevision      int64          `json:"route_revision"`
+	Phase              string         `json:"phase"`
+	DispositionReason  string         `json:"disposition_reason"`
+	CreatedAt          int64          `json:"created_at"`
+	ExpiresAt          sql.NullInt64  `json:"expires_at"`
+}
+
+type BatchQuestionRoute struct {
+	RootID        string `json:"root_id"`
+	NodeID        string `json:"node_id"`
+	LogicalToken  int64  `json:"logical_token"`
+	QuestionSeq   int64  `json:"question_seq"`
+	RouteRevision int64  `json:"route_revision"`
+	PrincipalKind string `json:"principal_kind"`
+	PrincipalID   string `json:"principal_id"`
+	RouteReason   string `json:"route_reason"`
+}
+
+type BatchResumeAttempt struct {
+	RootID              string        `json:"root_id"`
+	NodeID              string        `json:"node_id"`
+	OwnerSessionID      string        `json:"owner_session_id"`
+	LogicalToken        int64         `json:"logical_token"`
+	AttemptOrdinal      int64         `json:"attempt_ordinal"`
+	BoundChildSessionID string        `json:"bound_child_session_id"`
+	HardDeadlineUnix    sql.NullInt64 `json:"hard_deadline_unix"`
+	LastQuestionSeq     int64         `json:"last_question_seq"`
+	CreatedAt           int64         `json:"created_at"`
+}
+
+type BatchResumeEvent struct {
+	RootID         string `json:"root_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+	Revision       int64  `json:"revision"`
+	Kind           string `json:"kind"`
+	QuestionRef    string `json:"question_ref"`
+	DedupeKey      string `json:"dedupe_key"`
+	CreatedAt      int64  `json:"created_at"`
 }
 
 type BatchRunnerCheckpoint struct {

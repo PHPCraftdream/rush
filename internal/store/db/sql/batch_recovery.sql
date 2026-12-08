@@ -50,6 +50,16 @@ WHERE batch_control_requests.root_id = @root_id AND batch_control_requests.owner
 SELECT r.* FROM batch_nodes r
 WHERE r.node_id = r.root_id AND r.updated_at < @cutoff
   AND NOT EXISTS (SELECT 1 FROM batch_control_requests c WHERE c.root_id = r.root_id AND c.status = 'pending')
+  -- Resume-debt guard: an unresolved ask ('waiting_for_answer'/'answered')
+  -- OR an answer row with no consume receipt yet (consumed_message_id IS
+  -- NULL, phase-independent: an aborted question's unconsumed answer is
+  -- still debt) keeps the root out of retention (RECEIPTS phase fence).
+  AND NOT EXISTS (SELECT 1 FROM batch_questions q WHERE q.root_id = r.root_id
+    AND (q.phase IN ('waiting_for_answer', 'answered')
+      OR EXISTS (SELECT 1 FROM batch_answers a
+        WHERE a.root_id = q.root_id AND a.node_id = q.node_id
+          AND a.logical_token = q.logical_token AND a.question_seq = q.question_seq
+          AND a.consumed_message_id IS NULL)))
   AND NOT EXISTS (SELECT 1 FROM batch_nodes n WHERE n.root_id = r.root_id
     AND (n.updated_at >= ?1 OR n.state IN ('pending', 'starting', 'running', 'cancelling')
       -- Debt of an unannounced CLI root is inert (every reader requires

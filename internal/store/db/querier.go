@@ -126,6 +126,7 @@ type Querier interface {
 	BatchRetentionRoots(ctx context.Context, cutoff int64) ([]BatchNode, error)
 	// Acquire write ownership before evaluating retention; no history is deleted.
 	BatchRetentionWriter(ctx context.Context) error
+	BumpBatchResumeAttemptQuestionSeq(ctx context.Context, arg BumpBatchResumeAttemptQuestionSeqParams) error
 	// `sessions reset` (R8A-3 sibling): no active schedule may survive a wiped
 	// history. Done/cancelled rows are history and stay.
 	CancelAllWakeSchedulesForOwner(ctx context.Context, arg CancelAllWakeSchedulesForOwnerParams) (int64, error)
@@ -152,7 +153,15 @@ type Querier interface {
 	// (lease lost or recovered) is a no-op; the row can never fire twice
 	// (SCHED-1).
 	CompleteOnceWakeSchedule(ctx context.Context, arg CompleteOnceWakeScheduleParams) (int64, error)
+	ConsumeBatchAnswer(ctx context.Context, arg ConsumeBatchAnswerParams) (int64, error)
 	CountActiveWakeSchedulesForOwner(ctx context.Context, ownerSessionID string) (int64, error)
+	CountBatchQuestionsForRoot(ctx context.Context, rootID string) (int64, error)
+	// Active debt for a whole root: an unresolved ask ('waiting_for_answer' or
+	// 'answered') OR an answer row with no consume receipt yet
+	// (consumed_message_id IS NULL). The answer side is deliberately
+	// phase-independent: an unconsumed answer stays debt even after its
+	// question's phase moves to 'aborted'/'cancelled'/'expired'.
+	CountBatchQuestionsWithDebt(ctx context.Context, rootID string) (int64, error)
 	CountMessagesBySession(ctx context.Context, sessionID string) (int64, error)
 	// Assistant rows in a session that carry no usage at all. Reported alongside
 	// any aggregate so "12% cache hit" is never presented without saying how many
@@ -162,6 +171,7 @@ type Querier interface {
 	// any aggregate so a ratio is never presented as the period's when it was
 	// computed over a fraction of it.
 	CountMessagesMissingUsageInRange(ctx context.Context, arg CountMessagesMissingUsageInRangeParams) (int64, error)
+	CountOpenBatchQuestionsForOwner(ctx context.Context, ownerSessionID string) (int64, error)
 	CountSessionNoticesOlderThan(ctx context.Context, updatedAt int64) (int64, error)
 	// The FK binds the request to the node's owner, host and root incarnation;
 	// runner_id copies the owning node's incarnation so answers are fenced.
@@ -213,6 +223,8 @@ type Querier interface {
 	// and sidesteps the repeated-placeholder rewrite bug (confirmed against
 	// sqlc v1.30.0, see the async_jobs.sql comment).
 	DeleteAsyncHostIfNoNodes(ctx context.Context, id string) (int64, error)
+	DeleteBatchResumeAttempts(ctx context.Context, rootID string) error
+	DeleteBatchResumeEvents(ctx context.Context, rootID string) error
 	// Checkpoints are rootless; remove only once purge leaves no nodes for this
 	// host/runner, within the caller's purge transaction.
 	DeleteBatchRunnerCheckpointIfIdle(ctx context.Context, arg DeleteBatchRunnerCheckpointIfIdleParams) error
@@ -294,8 +306,16 @@ type Querier interface {
 	FinishLoopWakeSchedule(ctx context.Context, arg FinishLoopWakeScheduleParams) (int64, error)
 	GetAsyncHostRow(ctx context.Context, id string) (AsyncHost, error)
 	GetAverageResponseTime(ctx context.Context) (int64, error)
+	GetBatchAnswer(ctx context.Context, arg GetBatchAnswerParams) (BatchAnswer, error)
 	GetBatchControlRequest(ctx context.Context, arg GetBatchControlRequestParams) (BatchControlRequest, error)
 	GetBatchNode(ctx context.Context, arg GetBatchNodeParams) (BatchNode, error)
+	GetBatchQuestion(ctx context.Context, arg GetBatchQuestionParams) (BatchQuestion, error)
+	GetBatchQuestionByCall(ctx context.Context, arg GetBatchQuestionByCallParams) (BatchQuestion, error)
+	GetBatchQuestionRoute(ctx context.Context, arg GetBatchQuestionRouteParams) (BatchQuestionRoute, error)
+	GetBatchResumeAttempt(ctx context.Context, arg GetBatchResumeAttemptParams) (BatchResumeAttempt, error)
+	GetBatchResumeEventByKey(ctx context.Context, arg GetBatchResumeEventByKeyParams) (BatchResumeEvent, error)
+	// Retention gate: the root's lifecycle state (node_id = root_id row).
+	GetBatchResumeRootState(ctx context.Context, rootID string) (string, error)
 	GetBatchRoot(ctx context.Context, arg GetBatchRootParams) (BatchNode, error)
 	// Queries for the R11B CommitHook adapter and Runner incarnation fencing.
 	// New queries only; shared node/control statements stay in their own files.
@@ -337,6 +357,7 @@ type Querier interface {
 	GetNextFileVersionByPath(ctx context.Context, path string) (interface{}, error)
 	// Get the oldest pending entry for a session (for transactional lease).
 	GetOldestPendingRunQueueEntryForSession(ctx context.Context, sessionID string) (SessionRunQueue, error)
+	GetOpenBatchQuestionForNode(ctx context.Context, nodeID string) (BatchQuestion, error)
 	// Get a single entry by ID.
 	GetOrphanOutboxEntry(ctx context.Context, id string) (OrphanCallOutbox, error)
 	// Get a single entry by ID.
@@ -422,6 +443,14 @@ type Querier interface {
 	// the row the snapshot saw: delivery='done' and the snapshot's
 	// notice_message_id (a Rerun re-pend/re-pull changes it), wake=1, reacted=0.
 	IncrementSessionNoticeWakeAttemptsForSnapshotRow(ctx context.Context, arg IncrementSessionNoticeWakeAttemptsForSnapshotRowParams) (int64, error)
+	InsertBatchAnswer(ctx context.Context, arg InsertBatchAnswerParams) (BatchAnswer, error)
+	InsertBatchQuestion(ctx context.Context, arg InsertBatchQuestionParams) (BatchQuestion, error)
+	InsertBatchQuestionRoute(ctx context.Context, arg InsertBatchQuestionRouteParams) (int64, error)
+	// ON CONFLICT (root_id, dedupe_key) DO NOTHING makes a repeated work item a
+	// no-op; the caller MUST inspect the affected-row count and, on zero rows,
+	// compare the already-recorded event: identical kind+question_ref is
+	// idempotent, anything else is a hard conflict (no silent loss).
+	InsertBatchResumeEvent(ctx context.Context, arg InsertBatchResumeEventParams) (int64, error)
 	// First claim of a session's driver marker. DO NOTHING on conflict: the
 	// caller reads rows-affected and, on 0, re-observes who holds the row.
 	InsertSessionDriver(ctx context.Context, arg InsertSessionDriverParams) (int64, error)
@@ -459,6 +488,7 @@ type Querier interface {
 	ListAsyncHostsWithNoNodes(ctx context.Context) ([]AsyncHost, error)
 	ListBatchChildren(ctx context.Context, arg ListBatchChildrenParams) ([]BatchNode, error)
 	ListBatchNodes(ctx context.Context, arg ListBatchNodesParams) ([]BatchNode, error)
+	ListBatchResumeEvents(ctx context.Context, rootID string) ([]BatchResumeEvent, error)
 	// task #774: startup recovery (app.recoverInterruptedTurns) used to call
 	// Sessions.ListAll then, for EVERY session, Messages.List (the full message
 	// history) just to find the last assistant message. Measured on a real dev
@@ -649,6 +679,7 @@ type Querier interface {
 	// for releasing a mismatched attempts-exhausted lease unharmed.
 	// Scoped to the current lease owner, same as AckRunQueueEntry.
 	NackRunQueueEntryNoAttemptPenalty(ctx context.Context, arg NackRunQueueEntryNoAttemptPenaltyParams) (SessionRunQueue, error)
+	NextBatchResumeEventRevision(ctx context.Context, rootID string) (int64, error)
 	// Earliest CLAIMABLE moment among active rows, for the scheduler's timer:
 	// a claimed row is claimable again exactly at its lease expiry
 	// (ListDueWakeSchedules takes lease_expires_at <= now), and the lease
@@ -721,6 +752,7 @@ type Querier interface {
 	// The session_notices half of the reaction-debt check (the table has no
 	// announced concept): owners with unconsumed wake notices.
 	SessionNoticeDebtOwners(ctx context.Context, ownerIds []string) ([]string, error)
+	SetBatchQuestionPhase(ctx context.Context, arg SetBatchQuestionPhaseParams) error
 	SetParentCostAccounted(ctx context.Context, arg SetParentCostAccountedParams) error
 	SetSessionNoticeMessageID(ctx context.Context, arg SetSessionNoticeMessageIDParams) (int64, error)
 	// Stop transitivity (DUR-9, doc sec.3.8), notices half of
@@ -877,6 +909,7 @@ type Querier interface {
 	// overwrites it.
 	UpdateSessionWorkerReviewerModels(ctx context.Context, arg UpdateSessionWorkerReviewerModelsParams) error
 	UpdateSessionWorkerReviewerReasoningEffort(ctx context.Context, arg UpdateSessionWorkerReviewerReasoningEffortParams) error
+	UpsertBatchResumeAttempt(ctx context.Context, arg UpsertBatchResumeAttemptParams) error
 	// A pulled notice whose "task still running" condition failed (doc sec.3.4:
 	// supervision notice is debt only while the scope still has a running row;
 	// wake_only timeout notice voids if the task is no longer running) becomes

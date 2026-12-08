@@ -18,6 +18,7 @@ var storeV1Tables = []string{
 	"session_agent_depth", "session_agent_model_role", "session_agent_finalizations", "session_agent_finalization_tickets", "session_role_contracts", "session_root_role_contracts", "session_agent_finalization_continuations", "session_drivers", "session_notices", "wake_schedules", "batch_nodes",
 	"batch_control_requests", "batch_runner_checkpoints", "batch_timeout_checkins",
 	"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
+	"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events",
 	"mcp_outputs", "mcp_output_chunks",
 }
 
