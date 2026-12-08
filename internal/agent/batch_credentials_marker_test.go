@@ -203,9 +203,10 @@ func newMarkerModelControlEnv(t *testing.T) *markerModelControlEnv {
 		}
 	})
 	// The REAL installed control over the real runner/delivery/root-lease
-	// seams; sessions stays nil (only Status/Output reads need it).
+	// seams. Sessions permits the test's Add authorization read; Run-only
+	// marker cases do not otherwise need it.
 	control := NewInstalledBatchModelControl(
-		install.RunnerHandle, install.Delivery, store, nil, nil,
+		install.RunnerHandle, install.Delivery, store, nil, batchTestSessions("session"),
 		install.Runtime.cfg.Host, install.Runtime.cfg.RunnerID,
 		install.Runtime.cfg.Profile, nil, install.RootLeases,
 	)

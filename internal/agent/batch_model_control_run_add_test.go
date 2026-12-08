@@ -285,3 +285,110 @@ waitInFlight:
 	}, 5*time.Second, time.Millisecond, "binding unavailable after all owners end")
 	require.Equal(t, 0, env.install.DiskBindings.ownerCount())
 }
+
+// TestModelControlLogicFalseBranchAndAddBind drives the installed control
+// directly with the marker fixture: executor launches are the side-effect
+// oracle, while its parked agent keeps the root live for Add.
+func TestModelControlLogicFalseBranchAndAddBind(t *testing.T) {
+	env := newMarkerModelControlEnv(t)
+	// release unblocks every parked execution even if an assertion fails.
+	t.Cleanup(env.executor.letGo)
+	reg, err := env.registries.Resolve(env.registryID)
+	require.NoError(t, err)
+	ctx := withCallCredentials(context.Background(), escrowTestCreds("retry-secret"))
+	inv := markerCaptureInvocation(env)
+	inv.CallID = "call-logic-run"
+
+	// The admitted failure() consumer must be skipped after its producer
+	// succeeds. The producer is parked at the executor so Add can target this
+	// same live root; its captured launch proves it ran without disk I/O.
+	root, err := env.control.Run(ctx, inv, reg, modelcontrol.Spec{
+		Mode: "parallel",
+		Items: []modelcontrol.Item{
+			{ID: strPtrAgent("guide"), Tool: "agent", Input: json.RawMessage(`{"prompt":"producer"}`)},
+			{ID: strPtrAgent("forbidden"), Needs: []string{"guide"}, If: strPtrAgent("failure()"), Tool: "agent", Input: json.RawMessage(`{"prompt":"must be skipped"}`)},
+		},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, root)
+	env.executor.waitCaptured(t)
+	launches := env.executor.snapshotLaunches()
+	require.Len(t, launches, 1, "only the successful producer should launch before Add")
+	var payload batchLeafPayload
+	require.NoError(t, json.Unmarshal(launches[0].Task.Payload, &payload))
+	require.Equal(t, "agent", payload.Tool)
+
+	// A forbidden tool is rejected at admission even under the statically
+	// false condition; no additional executor launch is allowed.
+	badInv := inv
+	badInv.CallID = "call-logic-bad"
+	_, err = env.control.Run(ctx, badInv, reg, modelcontrol.Spec{
+		Mode: "parallel",
+		Items: []modelcontrol.Item{
+			{ID: strPtrAgent("bad"), If: strPtrAgent("failure()"), Tool: "definitely-not-pinned", Input: json.RawMessage(`{}`)},
+		},
+	})
+	require.Error(t, err)
+	require.Len(t, env.executor.snapshotLaunches(), 1, "denied false-branch tool cannot launch")
+
+	// Add one append whose second sibling depends on both the existing
+	// producer and the first newly appended sibling.
+	addInv := inv
+	addInv.CallID = "call-logic-add"
+	added, err := env.control.Add(ctx, env.sessionID, string(root), "", addInv, reg, []modelcontrol.Item{
+		{ID: strPtrAgent("next1"), Tool: "agent", Input: json.RawMessage(`{"prompt":"next one"}`)},
+		{ID: strPtrAgent("next2"), Needs: []string{"guide", "next1"}, If: strPtrAgent("always()"), Tool: "agent", Input: json.RawMessage(`{"prompt":"next two"}`)},
+	})
+	require.NoError(t, err)
+	require.Len(t, added, 2)
+
+	read := func() (map[string]string, string, int, error) {
+		view, readErr := env.install.RunnerHandle.Snapshot(ctx, root)
+		if readErr != nil {
+			return nil, "", 0, readErr
+		}
+		states := make(map[string]string, len(view.Descendants))
+		for _, node := range view.Descendants {
+			states[string(node.ID)] = string(node.State)
+		}
+		return states, string(view.Node.State), len(view.Descendants) + 1, nil
+	}
+	require.Eventually(t, func() bool {
+		states, _, count, readErr := read()
+		return readErr == nil && count == 5 && states[string(root)+".2"] != ""
+	}, 5*time.Second, 5*time.Millisecond, "root and appended siblings never became durable")
+	require.Eventually(t, func() bool { return len(env.executor.snapshotLaunches()) == 2 },
+		5*time.Second, time.Millisecond, "the first appended sibling should launch while the producer is parked")
+	states, _, before, err := read()
+	require.NoError(t, err)
+	require.Equal(t, "running", states[string(root)+".1"], "producer remains parked at executor")
+	require.Equal(t, "pending", states[string(root)+".2"], "failure() consumer waits for successful producer")
+
+	dupInv := inv
+	dupInv.CallID = "call-logic-dup"
+	_, err = env.control.Add(ctx, env.sessionID, string(root), "", dupInv, reg, []modelcontrol.Item{
+		{ID: strPtrAgent("guide"), Tool: "agent", Input: json.RawMessage(`{"prompt":"duplicate"}`)},
+	})
+	require.Error(t, err, "duplicate sibling name must be refused")
+	_, _, after, readErr := read()
+	require.NoError(t, readErr)
+	require.Equal(t, before, after, "refused Add leaves no node drift")
+	require.Len(t, env.executor.snapshotLaunches(), 2, "the refused Add launched nothing: producer and next1 only")
+
+	// The fixture cleanup also releases the gate on assertion failure.
+	env.executor.letGo()
+	// A settled root is released automatically, after which Snapshot reports
+	// jobbatch.ErrReleased: settled means either the completed view or that.
+	require.Eventually(t, func() bool {
+		states, rootState, _, readErr := read()
+		if errors.Is(readErr, jobbatch.ErrReleased) {
+			return true
+		}
+		return readErr == nil && rootState == "completed" && states[string(root)+".1"] == "completed" && states[string(root)+".2"] == "skipped" && states[string(root)+".3"] == "completed" && states[string(root)+".4"] == "completed"
+	}, 10*time.Second, 5*time.Millisecond, "producer, false-branch skip, and appended siblings did not settle")
+	require.Eventually(t, func() bool { return len(env.executor.snapshotLaunches()) == 3 },
+		5*time.Second, time.Millisecond, "the producer and both appended siblings should launch")
+}
+
+// strPtrAgent is a local pointer helper for model logic members.
+func strPtrAgent(s string) *string { return &s }
