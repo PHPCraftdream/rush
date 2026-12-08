@@ -22,7 +22,7 @@ func TestCreateBatchHandlerRejectsDuplicateItemsWithHiddenLogic(t *testing.T) {
 	handler := (&APIBatchService{}).createBatchHandler()
 	do := func(t *testing.T, body string) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/batches", strings.NewReader(body))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/batches", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
