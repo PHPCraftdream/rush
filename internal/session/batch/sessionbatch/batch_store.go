@@ -210,12 +210,11 @@ func (s *BatchStore) Reserve(ctx context.Context, p BatchReservation) (BatchRese
 }
 
 // ReserveIdentity reserves the accepted tree under the caller's root ID and
-// projects views, notices and logic rows in ONE transaction; live attach
+// projects views, notices and logic rows in ONE transaction; a live attach
 // compares hash/host/runner and verifies the stored logic image both ways.
 func (s *BatchStore) ReserveIdentity(ctx context.Context, p BatchReservation) (BatchReservationResult, error) {
-	// Prepare the batch statement cache BEFORE the tx: the writer pool has
-	// exactly one connection; preparing under the tx would deadlock
-	// (PdaBatchTxQueries never prepares; misses fall back to raw SQL).
+	// Prepare the batch statement cache BEFORE the tx: the writer pool's one
+	// connection would deadlock if prepared under the tx (misses → raw SQL).
 	jobbatch.MarkCommitPhase(ctx, jobbatch.CommitPhasePrepare)
 	if err := db.PdaBatchEnsure(ctx, s.writer); err != nil {
 		return BatchReservationResult{}, err
@@ -241,24 +240,23 @@ func (s *BatchStore) reserveIdentityTx(ctx context.Context, p BatchReservation, 
 	root := live.RootID
 	if attached {
 		if live.InputHash.String != p.InputHash {
-			return BatchReservationResult{}, ErrBatchInputMismatch
+			return BatchReservationResult{}, batchAttachMismatch(p, ErrBatchInputMismatch)
 		}
 		if live.HostID != p.Host {
-			return BatchReservationResult{}, ErrBatchForeignLiveHost
+			return BatchReservationResult{}, batchAttachMismatch(p, ErrBatchForeignLiveHost)
 		}
 		if live.RunnerID != p.RunnerID {
-			return BatchReservationResult{}, ErrBatchRunnerMismatch
+			return BatchReservationResult{}, batchAttachMismatch(p, ErrBatchRunnerMismatch)
 		}
 		// Live attach ALWAYS verifies the stored logic image in BOTH directions
 		// (the private payload is not part of the spec hash): the Submit replay
-		// is compared against the ORIGINAL Submit's definitions (Add-delta nodes
-		// excluded), so an identical Submit replay after a logic Add attaches.
+		// is compared against the ORIGINAL Submit's definitions, not Add deltas.
 		image, imgErr := q.ReadBatchLogicImage(ctx, p.Owner, root)
 		if imgErr != nil {
 			return BatchReservationResult{}, imgErr
 		}
 		if !db.BatchLogicSubmitDefinitionsMatch(image, p.Definitions) {
-			return BatchReservationResult{}, ErrBatchInputMismatch
+			return BatchReservationResult{}, batchAttachMismatch(p, ErrBatchInputMismatch)
 		}
 		p.Definitions, p.Decisions = nil, nil
 	} else {
@@ -267,6 +265,8 @@ func (s *BatchStore) reserveIdentityTx(ctx context.Context, p BatchReservation, 
 		}
 		if root = p.RootID; root == "" {
 			root = uuid.NewString()
+		} else if err = batchFreshRootFenceTx(ctx, tx, root); err != nil {
+			return BatchReservationResult{}, err
 		}
 		if err = batchInsertTree(ctx, q, p.Root, p.Owner, p.Host, p.RunnerID, root, root, "", 0, p.Sequence, p.ToolCallID, p.InputHash, p.OriginCLI); err != nil {
 			return BatchReservationResult{}, err
@@ -277,7 +277,7 @@ func (s *BatchStore) reserveIdentityTx(ctx context.Context, p BatchReservation, 
 		return BatchReservationResult{}, err
 	}
 	if p.Checkpoint != nil {
-		if err = session.BatchRequireRow(q.UpdateBatchRunnerCheckpoint(ctx, *p.Checkpoint)); err != nil {
+		if err = batchReserveCheckpointTx(ctx, tx, q, p, live, attached); err != nil {
 			return BatchReservationResult{}, err
 		}
 	}
@@ -449,8 +449,8 @@ func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p
 		// always in the same transition's Changed set (engine.go), so the
 		// preceding ProjectBatchNode update already moved the row to exactly
 		// this projection_sequence. 0 rows therefore means notice_selected
-		// was already 1 — a projection identity conflict the commit path
-		// must surface, never silently tolerate.
+		// was already 1: a projection identity conflict, never tolerated (an
+		// exact replay of a selected notice is a known gap, #345).
 		if err := session.BatchRequireRow(q.SelectBatchNodeNotice(ctx, v)); err != nil {
 			return err
 		}
