@@ -37,6 +37,34 @@ Historical transcript display and presentation promises remain; no signoff
 reductions are implied. Detailed rollout is also summarized in the
 [README](../README.md#batch-runtime-rollout-and-data).
 
+## Durable question receipts (storage only, dormant)
+
+The second additive migration (`20261208000002_batch_resume.sql`) installs
+empty side tables for resumable batch questions; nothing writes them from a
+user-facing mode yet and no question behavior changes. `batch_resume_attempts`
+keys a logical attempt `(root_id, node_id, logical_token)`; `batch_questions`
+keys each exact ask `Q = (root_id, node_id, logical_token, question_seq)`
+with an immutable ask frame (its `parent_key` scopes export uniqueness to
+(root, parent): the root uses the empty-string no-parent sentinel, since real
+node ids are never empty), a unique child-call index and a per-node
+unresolved-ask index; `batch_answers` keys the one elected answer payload per
+Q (the primary key is the compare-and-set) with a unique consumed-message
+receipt FK; `batch_question_routes` holds exactly one immutable INITIAL route
+assignment per Q + route revision (primary key `Q + route_revision`), written
+in the same transaction as the question, with the principal kind
+(session/token/human), the server-derived principal identity and the route
+reason — forwarding, escalation and delivery state are later lanes;
+`batch_resume_events` is the per-root ordered work ledger with
+unique dedupe keys. Every row cascades from its `batch_nodes` root, so
+retention removes question history with the tree; writers purge only after
+the root is terminal and no active debt remains — an unresolved ask, or an
+unconsumed accepted answer (phase-independent: an aborted/cancelled/expired
+question's unconsumed answer is still debt). The migration ships a `+goose
+Down` section (per
+repository convention) that drops only these additive tables for a clean
+teardown of the dormant storage; old and logic-table rows
+are untouched by this migration.
+
 ## CLI batch run
 
 `rush batch run` executes the root synchronously and waits for it to settle. Its JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf includes `node_id`, `state`, `code`, `summary`, `output`, `output_status`, and optional `details`. `output_status` is always present and is `available` when the leaf's output was read (including a successful read of zero bytes), `not_started` when the leaf never ran (e.g. a sequential stop skip), or `expired` when a released leaf's cached output is no longer retained; `not_started` and `expired` leaves have empty `output`. Text output lists the root state and each leaf in the legacy line shape; only `not_started` and `expired` leaves append ` output_status=<value>`. `details` is JSON-only. See [batch CLI results and lifecycle](batch-cli-results.md) for output capture, disposal, retention, and safe recovery guidance.
