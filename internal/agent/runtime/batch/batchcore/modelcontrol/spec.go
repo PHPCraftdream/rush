@@ -7,6 +7,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 )
 
 type SpecDeps struct {
@@ -73,6 +74,12 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 		}
 		childPath := fmt.Sprintf("%s%d.", path, index)
 		if it.Batch != nil {
+			// Logic members are leaf controls: on a nested batch container
+			// they are a typed placement error, mirroring the external
+			// walker's invalid_placement diagnostic.
+			if it.ID != nil || it.Needs != nil || it.If != nil {
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: fmt.Sprintf("items[%s%d]", path, index), Feature: "logic"}
+			}
 			nestedCap := inherited
 			if it.Batch.MaxAgentDepth != nil {
 				if *it.Batch.MaxAgentDepth < 0 || *it.Batch.MaxAgentDepth > nestedCap {
@@ -94,6 +101,49 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 		task, err := deps.BuildLeaf(it, fmt.Sprintf("%s%d", path, index), cap)
 		if err != nil {
 			return jobbatch.Spec{}, err
+		}
+		if it.ID != nil || it.Needs != nil || it.If != nil {
+			// Logic-bearing model leaf: compile the predicate with the
+			// declared needs through the same typed P1 ingress the CLI uses
+			// (jobbatch.LogicLeaf). Graph resolution (unknown need, duplicate
+			// name, cycles) stays with the engine's sibling binder, which sees
+			// the whole sibling set — so an Add fragment may reference
+			// existing and later members of its own append without this
+			// per-leaf build rejecting either.
+			itemPath := fmt.Sprintf("%s%d", path, index)
+			if it.ID != nil && *it.ID == "" {
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "empty_id", Path: itemPath + ".id", Feature: "logic"}
+			}
+			if it.If != nil && *it.If == "" {
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "empty_if", Path: itemPath + ".if", Feature: "logic"}
+			}
+			if it.Needs != nil && len(it.Needs) == 0 {
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "empty_needs", Path: itemPath + ".needs", Feature: "logic"}
+			}
+			name, ifSrc := "", ""
+			if it.ID != nil {
+				name = *it.ID
+			}
+			if it.If != nil {
+				ifSrc = *it.If
+			}
+			leafSpec, err := jobbatch.LogicLeaf(name, ifSrc, it.Needs...)
+			if err != nil {
+				return jobbatch.Spec{}, err
+			}
+			t := leafSpec.Task
+			// Preserve the model leaf's own dispatch identity: payload (the
+			// codec and trusted call id), tool kind, admission group and the
+			// model-only item timeout all stay exactly as built above; only
+			// the internal decision definition is added.
+			t.Payload, t.Kind, t.Group, t.Timeout = task.Payload, task.Kind, task.Group, task.Timeout
+			// The logic leaf joins the ordered Batch.Items exactly like a plain
+			// leaf: returning it whole here would drop every later sibling from
+			// the submitted tree and yield a task-shaped root the engine's
+			// Submit rejects. Every declared item is preserved; nested batches
+			// stay nested and the root is always a batch.
+			items = append(items, jobbatch.Spec{Task: t})
+			continue
 		}
 		items = append(items, jobbatch.Spec{Task: task})
 	}
@@ -145,6 +195,13 @@ func BuildAddNodes(items []Item, trustedDepth int, callID string, build func(Spe
 			var wrapper jobbatch.Spec
 			wrapper, err = build(Spec{Mode: "parallel", Notify: "each", Items: []Item{item}}, trustedDepth)
 			if err == nil {
+				// The one-item wrapper build ALWAYS yields a Batch whose first
+				// item is the built leaf — a logic leaf included. The shape is
+				// checked before indexing so a builder change can never nil-
+				// dereference on wrapper.Batch.
+				if wrapper.Batch == nil || len(wrapper.Batch.Items) != 1 {
+					return nil, errors.New("batch_add one-item wrapper must contain exactly one item")
+				}
 				spec = wrapper.Batch.Items[0]
 			}
 		}
