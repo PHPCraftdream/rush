@@ -233,6 +233,7 @@ func noFKViolations(t *testing.T, conn *sql.DB) {
 	require.NoError(t, err)
 	defer rows.Close()
 	require.False(t, rows.Next(), "foreign_key_check must return no violations")
+	require.NoError(t, rows.Err())
 }
 
 // seedPlanTxStore builds a genuine PLAN-TX-era store at dir by applying the
