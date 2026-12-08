@@ -30,6 +30,33 @@ type BatchControlRequest struct {
 	RunnerID       string        `json:"runner_id"`
 }
 
+type BatchLogicAddDeltum struct {
+	RootID         string `json:"root_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+	Sequence       int64  `json:"sequence"`
+	NodeID         string `json:"node_id"`
+	Ordinal        int64  `json:"ordinal"`
+}
+
+type BatchLogicDecision struct {
+	NodeID           string `json:"node_id"`
+	RootID           string `json:"root_id"`
+	OwnerSessionID   string `json:"owner_session_id"`
+	OutcomeState     string `json:"outcome_state"`
+	Reason           string `json:"reason"`
+	DecisionSequence int64  `json:"decision_sequence"`
+}
+
+type BatchLogicDefinition struct {
+	NodeID            string         `json:"node_id"`
+	RootID            string         `json:"root_id"`
+	OwnerSessionID    string         `json:"owner_session_id"`
+	ItemName          string         `json:"item_name"`
+	NeedsJson         string         `json:"needs_json"`
+	IfSource          sql.NullString `json:"if_source"`
+	DefinitionVersion int64          `json:"definition_version"`
+}
+
 type BatchNode struct {
 	NodeID              string         `json:"node_id"`
 	RootID              string         `json:"root_id"`

@@ -278,6 +278,7 @@ var sessionRefClasses = map[string]sessionRefClass{
 	"session_agent_finalizations":              {"WORK", "phase IN ('executing','waiting_work','composing')"},
 	"session_agent_model_role":                 {"HISTORY", ""}, "session_agent_depth": {"HISTORY", ""},
 	"batch_timeout_checkins": {"HISTORY", ""}, "batch_runner_checkpoints": {"HISTORY", ""},
+	"batch_logic_definitions": {"HISTORY", ""}, "batch_logic_decisions": {"HISTORY", ""}, "batch_logic_add_delta": {"HISTORY", ""},
 	"pending_injects": {"WORK", "1=1"}, "session_permissions": {"HISTORY", ""},
 	"messages": {"HISTORY", ""}, "sessions": {"HISTORY", ""},
 	"files": {"HISTORY", ""}, "read_files": {"HISTORY", ""},

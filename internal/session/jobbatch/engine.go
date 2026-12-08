@@ -24,12 +24,13 @@ type Engine struct {
 
 	// walkInstrument observes the size of each root-forest walk per Apply.
 	// It is nil in production; only in-package tests install it.
-	walkInstrument func(source string, roots int)
-	decisions      *decisionInstrument // Test-only evaluator budget override + observe hook; nil in production.
-	logicLive      []*treeNode         // Live roots carrying logic, insertion order.
-	pending        []*queueEntry       // Persistent pending-decision queue, (root rank, pre-order) sorted; lifecycle + stable order only.
-	ready          []*queueEntry       // Due subset of pending, same order; Apply evaluates exactly these.
-	pendingDue     int                 // Queue entries currently due for one evaluation (= len(ready)).
+	walkInstrument  func(source string, roots int)
+	decisions       *decisionInstrument // Test-only evaluator budget override + observe hook; nil in production.
+	logicLive       []*treeNode         // Live roots carrying logic, insertion order.
+	pending         []*queueEntry       // Persistent pending-decision queue, (root rank, pre-order) sorted; lifecycle + stable order only.
+	ready           []*queueEntry       // Due subset of pending, same order; Apply evaluates exactly these.
+	pendingDue      int                 // Queue entries currently due for one evaluation (= len(ready)).
+	defBytesPending int                 // Staged definition-byte charge of the event being validated; committed only on success.
 }
 
 // NewEngine validates and takes a detached copy of the scheduling limits.
@@ -82,6 +83,7 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 		e.install(staged[0], t)
 		e.trackLogicRoot(staged[0])
 	case EventAdd:
+		recordAddRoots(t, staged)
 		for _, child := range staged {
 			n.children = append(n.children, child)
 			e.install(child, t)
@@ -239,6 +241,7 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 	invalid := func() ([]*treeNode, *treeNode, error) {
 		return nil, nil, fmt.Errorf("%w: %s", ErrInvalidEvent, ev.Type)
 	}
+	e.defBytesPending = 0 // staged byte charges never survive a rejected event
 	rest := ev
 	rest.Type = ""
 	switch ev.Type {
@@ -334,13 +337,6 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 		if n.view.State.Terminal() {
 			return nil, nil, fmt.Errorf("%w", ErrTerminal)
 		}
-		if n.view.Mode == ModeSequential {
-			for i := range ev.Items {
-				if s := ev.Items[i]; s.Task != nil && s.Task.logic != nil {
-					return nil, nil, errSequentialLogic(fmt.Sprintf("%s.%d.if", id, i+1))
-				}
-			}
-		}
 		count := e.nodeCount(e.nodes[n.view.Root])
 		staged := make([]*treeNode, 0, len(ev.Items))
 		direct, subtree := false, false
@@ -356,6 +352,7 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 		if err := e.refreshAddLogic(n, staged, direct, subtree); err != nil {
 			return nil, nil, err
 		}
+		e.commitDefBytes(n.view.Root)
 		return staged, n, nil
 	}
 	if ev.Type == EventRelease {
@@ -427,10 +424,14 @@ type treeNode struct {
 	decided, logicSubtree bool
 	logicQueued           bool
 	rootRank              int
-	logicGraph            *logicGraph
-	logicNames            map[string]*treeNode
-	logicMembers          []*treeNode
-	q                     *queueEntry // This leaf's entry in the persistent pending-decision queue.
+	// logicBytes is the root's cumulative installed definition wire bytes
+	// (bindSiblings accounting); it lives on the root node so a rejected or
+	// released tree discards its whole budget with the node.
+	logicBytes   int
+	logicGraph   *logicGraph
+	logicNames   map[string]*treeNode
+	logicMembers []*treeNode
+	q            *queueEntry // This leaf's entry in the persistent pending-decision queue.
 }
 
 func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, count *int) (*treeNode, error) {
@@ -503,6 +504,7 @@ func (e *Engine) install(n *treeNode, t *coreTransition) {
 	e.nodes[n.view.ID] = n
 	t.created[n.view.ID] = true
 	t.change(n)
+	installLogicRecords(n, t) // Explicit created ID + detached definition.
 	if n.logic != nil {
 		e.queueLeaf(n)
 	}
@@ -534,6 +536,9 @@ func (e *Engine) terminal(n *treeNode, s State, t *coreTransition) {
 		n.view.ControlError = ""
 	}
 	t.settled[n.view.ID] = true
+	// Legacy terminal facts of a logic-bearing root wake too: the next
+	// sequential position needs them, and wake() gates the sibling-graph
+	// reverse index on f.logic != nil, so they never evaluate a consumer.
 	root := e.nodes[n.view.Root]
 	if root != nil && root.logicSubtree {
 		t.facts = append(t.facts, n)

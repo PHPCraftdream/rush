@@ -3,10 +3,12 @@ package sessionbatch
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -359,4 +361,394 @@ func batchStoreTestUpdate(id, state string) db.ProjectBatchNodeParams {
 
 func batchStoreTestNotice(id string) db.SelectBatchNodeNoticeParams {
 	return db.SelectBatchNodeNoticeParams{NodeID: id, NoticeKind: batchStoreTestString("task"), NoticeState: batchStoreTestString("completed"), NoticeCause: batchStoreTestString(""), NoticeOrdinal: sql.NullInt64{Int64: 0, Valid: true}, NoticeCompleted: 1, Wake: 1}
+}
+
+// PLAN-TX (P1c) persistence tests. The engine-side payload construction is
+// covered by jobbatch's own tests; these exercise the store contract: the
+// detached logic rows are written in the SAME transaction as the tree,
+// everything or nothing survives a failed commit, and the read-back returns
+// nodes + definitions + decisions + delta from one consistent snapshot.
+
+func batchStoreTestLogicDefinition(node, name, needs, ifSrc string) db.BatchLogicDefinitionRow {
+	row := db.BatchLogicDefinitionRow{NodeID: node, Name: name, NeedsJSON: needs, DefinitionVersion: 1}
+	if ifSrc != "" {
+		row.IfSource = &ifSrc
+	}
+	return row
+}
+
+// D1 (reserve): Submit persists per-leaf definitions in the reservation
+// transaction and the read-back returns the complete image; a late failure
+// after the tree insert rolls the logic rows back with everything else; a
+// legacy no-logic reservation writes NOTHING and reads back an empty image.
+func TestBatchStoreLogicReserveReadBackAndAtomicity(t *testing.T) {
+	s, conn, ctx := batchStoreTestDB(t)
+	p := batchStoreTestReservation()
+	p.RootID, p.ToolCallID, p.InputHash = "r1", "call-logic", "hash-logic"
+	p.Definitions = []db.BatchLogicDefinitionRow{
+		batchStoreTestLogicDefinition("r1.1", "a", "[]", ""),
+		batchStoreTestLogicDefinition("r1.2", "b", `["a"]`, "needs.a.result == 'completed'"),
+	}
+	res, err := s.ReserveIdentity(ctx, p)
+	require.NoError(t, err)
+	require.Len(t, res.Snapshot.Logic.Definitions, 2, "definitions read back in the reservation snapshot")
+	require.Empty(t, res.Snapshot.Logic.Decisions)
+	require.Empty(t, res.Snapshot.Logic.Delta)
+	require.Equal(t, "b", res.Snapshot.Logic.Definitions[1].Name)
+	require.NotNil(t, res.Snapshot.Logic.Definitions[1].IfSource)
+
+	// Failure AFTER the tree insert and a definition INSERT (foreign node
+	// target): the transaction aborts and the already-inserted tree and
+	// definition rows roll back together.
+	late := p
+	late.RootID, late.ToolCallID, late.Sequence = "r2", "call-late", 2
+	late.Definitions = []db.BatchLogicDefinitionRow{batchStoreTestLogicDefinition("r2.missing", "a", "[]", "")}
+	_, err = s.ReserveIdentity(ctx, late)
+	require.Error(t, err)
+	var count int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_nodes WHERE root_id = 'r2'`).Scan(&count))
+	require.Zero(t, count, "failed reservation left no tree rows")
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM batch_logic_definitions WHERE root_id = 'r2'`).Scan(&count))
+	require.Zero(t, count, "failed reservation left no logic rows")
+
+	// Legacy no-logic reservation: NO rows for this root in ANY of the three
+	// logic tables, no delta rows anywhere, and an empty read-back image.
+	legacy := batchStoreTestReservation()
+	legacy.RootID, legacy.ToolCallID, legacy.InputHash = "r3", "call-legacy", "hash-legacy"
+	lres, err := s.ReserveIdentity(ctx, legacy)
+	require.NoError(t, err)
+	require.Empty(t, lres.Snapshot.Logic.Definitions)
+	require.Empty(t, lres.Snapshot.Logic.Decisions)
+	require.Empty(t, lres.Snapshot.Logic.Delta)
+	for _, table := range []string{"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta"} {
+		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE root_id = 'r3'`).Scan(&count), table)
+		require.Zero(t, count, "legacy batch wrote rows into "+table)
+	}
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT count(*) FROM batch_logic_add_delta`).Scan(&count))
+	require.Zero(t, count, "no delta rows exist anywhere after a legacy-only store")
+}
+
+// Identical logic Submit retry attaches ONCE: the stored logic image is
+// reused (no duplicate PK insert), a different logic payload on the same
+// spec hash is refused, and a legacy attach stays legacy.
+func TestBatchStoreLogicAttachReusesImage(t *testing.T) {
+	s, conn, ctx := batchStoreTestDB(t)
+	p := batchStoreTestReservation()
+	p.RootID, p.ToolCallID, p.InputHash, p.Sequence = "r1", "call-attach", "hash-attach", 1
+	p.Definitions = []db.BatchLogicDefinitionRow{
+		batchStoreTestLogicDefinition("r1.1", "a", "[]", ""),
+		batchStoreTestLogicDefinition("r1.2", "b", `["a"]`, "failure()"),
+	}
+	first, err := s.ReserveIdentity(ctx, p)
+	require.NoError(t, err)
+	require.Len(t, first.Snapshot.Logic.Definitions, 2)
+	retry, err := s.ReserveIdentity(ctx, p)
+	require.NoError(t, err)
+	require.True(t, retry.Attached)
+	require.Len(t, retry.Snapshot.Logic.Definitions, 2)
+	require.Equal(t, int64(2), commitHookCount(t, conn, `SELECT count(*) FROM batch_logic_definitions WHERE root_id='r1'`))
+	diverge := p
+	diverge.Definitions = []db.BatchLogicDefinitionRow{batchStoreTestLogicDefinition("r1.1", "a", "[]", "")}
+	_, err = s.ReserveIdentity(ctx, diverge)
+	require.ErrorIs(t, err, ErrBatchInputMismatch)
+	// Definition version is part of the comparison.
+	version := p
+	version.Definitions = append([]db.BatchLogicDefinitionRow(nil), p.Definitions...)
+	version.Definitions[0].DefinitionVersion = 2
+	_, err = s.ReserveIdentity(ctx, version)
+	require.ErrorIs(t, err, ErrBatchInputMismatch)
+	// logic → legacy replay: a legacy-shaped payload (no definitions) on the
+	// live logic root is refused — the private payload is not in the hash.
+	shadow := p
+	shadow.Definitions = nil
+	_, err = s.ReserveIdentity(ctx, shadow)
+	require.ErrorIs(t, err, ErrBatchInputMismatch)
+	// legacy → logic replay: definitions on the live legacy root, hashing
+	// identically, are refused too.
+	legacy := batchStoreTestReservation()
+	legacy.RootID, legacy.ToolCallID, legacy.InputHash, legacy.Sequence = "r2", "call-legacy-attach", "hash-legacy", 2
+	_, err = s.ReserveIdentity(ctx, legacy)
+	require.NoError(t, err)
+	logicOnLegacy := legacy
+	logicOnLegacy.Definitions = []db.BatchLogicDefinitionRow{batchStoreTestLogicDefinition("r2.1", "a", "[]", "")}
+	_, err = s.ReserveIdentity(ctx, logicOnLegacy)
+	require.ErrorIs(t, err, ErrBatchInputMismatch)
+	reLegacy, err := s.ReserveIdentity(ctx, legacy)
+	require.NoError(t, err)
+	require.True(t, reLegacy.Attached)
+	require.Empty(t, reLegacy.Snapshot.Logic.Definitions)
+}
+
+// Failure at a POST-COMMIT read: a cancelled context fails the snapshot read
+// instead of fabricating data; the already committed store state is
+// untouched. (The in-transaction read-back cut is a separate test above.)
+func TestBatchStoreLogicReadFailureIsHonest(t *testing.T) {
+	s, conn, ctx := batchStoreTestDB(t)
+	p := batchStoreTestReservation()
+	p.RootID, p.ToolCallID, p.InputHash = "r1", "call-read", "hash-read"
+	p.Definitions = []db.BatchLogicDefinitionRow{batchStoreTestLogicDefinition("r1.1", "a", "[]", "")}
+	_, err := s.ReserveIdentity(ctx, p)
+	require.NoError(t, err)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = s.Read(cancelled, "owner", "r1")
+	require.Error(t, err, "failed read must surface, never become an empty image")
+	require.Equal(t, int64(1), commitHookCount(t, conn, `SELECT count(*) FROM batch_logic_definitions WHERE root_id='r1'`))
+	snap, err := s.Read(ctx, "owner", "r1")
+	require.NoError(t, err)
+	require.Len(t, snap.Logic.Definitions, 1)
+}
+
+// Item 2 negative gate: a wholly legacy Add onto a legacy root carries the
+// exact created list but Delta stays false — NO logic rows anywhere, while
+// the addition itself commits.
+func TestBatchStoreLogicLegacyAddWritesNothing(t *testing.T) {
+	env := newCommitHookEnv(t)
+	legacy := batchStoreTestReservation()
+	legacy.Host, legacy.RunnerID = env.id.Host, env.id.Runner // one identity for reserve+project
+	legacy.RootID, legacy.ToolCallID, legacy.InputHash = "rL", "call-legacy-add", "hash-legacy-add"
+	_, err := env.store.ReserveIdentity(env.ctx, legacy)
+	require.NoError(t, err)
+	created := jobbatch.NodeView{
+		ID: "rL.3", Root: "rL", Parent: "rL", Ordinal: 3,
+		Kind: jobbatch.KindTask, State: jobbatch.StateStarting, Control: jobbatch.ControlNone,
+	}
+	tr := jobbatch.Transition{
+		Sequence: 2, Event: jobbatch.Event{
+			Type: jobbatch.EventAdd, Parent: "rL", Items: []jobbatch.Spec{commitHookTask()},
+		}, Changed: []jobbatch.NodeView{created},
+		Logic: jobbatch.LogicProjection{
+			Created:  []jobbatch.LogicCreatedNode{{Root: "rL", Node: "rL.3", Parent: "rL", Ordinal: 3}},
+			AddRoots: []jobbatch.LogicCreatedNode{{Root: "rL", Node: "rL.3", Parent: "rL", Ordinal: 3}},
+		},
+	}
+	require.NoError(t, batchCommitProject(env.ctx, env.store, env.id, false, tr))
+	require.Equal(t, int64(4), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_nodes WHERE root_id='rL'`))
+	for _, table := range []string{"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta"} {
+		require.Zero(t, commitHookCount(t, env.conn, `SELECT count(*) FROM `+table), table)
+	}
+}
+
+// Failure AT in-transaction READ-BACK: injected after every insert and
+// before the snapshot read, the whole reservation rolls back — nodes,
+// definitions, checkpoint: nothing survives; the clean retry lands fully.
+func TestBatchStoreLogicReadBackFaultRollsBack(t *testing.T) {
+	s, conn, ctx := batchStoreTestDB(t)
+	p := batchStoreTestReservation()
+	p.RootID, p.ToolCallID, p.InputHash = "r1", "call-readback", "hash-readback"
+	p.Definitions = []db.BatchLogicDefinitionRow{batchStoreTestLogicDefinition("r1.1", "a", "[]", "")}
+	s.snapshotFault = func() error { return errors.New("read-back fault") }
+	_, err := s.ReserveIdentity(ctx, p)
+	require.ErrorContains(t, err, "read-back fault")
+	require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_nodes WHERE root_id='r1'`))
+	require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_logic_definitions WHERE root_id='r1'`))
+	require.Zero(t, commitHookCount(t, conn, `SELECT count(*) FROM batch_runner_checkpoints`))
+	s.snapshotFault = nil
+	res, err := s.ReserveIdentity(ctx, p)
+	require.NoError(t, err)
+	require.Len(t, res.Snapshot.Logic.Definitions, 1)
+}
+
+// D2/D3 (project): exact delta for every created node (nested included,
+// parent-local ordinals) gated by the Delta bit; additions driven by
+// AddRoots alone; the skip decision lands WITH its node Changed update
+// (real skip persistence against the base outcome_state CHECK); failures at
+// the four commit cuts — before the first write, mid-commit, at commit and
+// read-back — roll back cleanly, and a clean retry carrying views for the
+// ACTUAL retry IDs lands completely. Reserve and project run under the SAME
+// host/runner identity (env.id), the projection fences require it.
+func TestBatchCommitLogicProjectAddDeltaAndRollback(t *testing.T) {
+	env := newCommitHookEnv(t)
+	p := batchStoreTestReservation()
+	p.Host, p.RunnerID = env.id.Host, env.id.Runner
+	p.RootID, p.ToolCallID, p.InputHash = "r1", "call-delta", "hash-delta"
+	_, err := env.store.ReserveIdentity(env.ctx, p)
+	require.NoError(t, err)
+	starting := jobbatch.NodeView{
+		ID: "r1.1", Root: "r1", Parent: "r1", Ordinal: 1, Kind: jobbatch.KindTask,
+		State: jobbatch.StateStarting, Control: jobbatch.ControlNone,
+	}
+	// The skip decision's own node Changed update: the decided leaf lands
+	// terminal with its typed skip outcome (outcome_state stays '' — the
+	// base CHECK reserves it for executor outcomes).
+	skipped := starting
+	skipped.ID, skipped.Ordinal = "r1.2", 2
+	skipped.State = jobbatch.StateSkipped
+	skipped.Outcome = jobbatch.Outcome{State: jobbatch.StateSkipped, Code: "condition_false"}
+	createdRoot := starting
+	createdRoot.ID, createdRoot.Ordinal, createdRoot.Kind = "r1.3", 3, jobbatch.KindBatch
+	createdRoot.Mode = jobbatch.ModeParallel
+	createdLeaf := starting
+	createdLeaf.ID, createdLeaf.Parent, createdLeaf.Ordinal = "r1.3.1", "r1.3", 1
+	tr := jobbatch.Transition{
+		Sequence: 2, Event: jobbatch.Event{
+			Type: jobbatch.EventAdd, Parent: "r1",
+			Items: []jobbatch.Spec{commitHookBatch(jobbatch.NotifyAll, commitHookTask())},
+		}, Changed: []jobbatch.NodeView{starting, skipped, createdRoot, createdLeaf},
+		Logic: jobbatch.LogicProjection{
+			Created: []jobbatch.LogicCreatedNode{
+				{Root: "r1", Node: "r1.3", Parent: "r1", Ordinal: 3},
+				{Root: "r1", Node: "r1.3.1", Parent: "r1.3", Ordinal: 1},
+			},
+			AddRoots:    []jobbatch.LogicCreatedNode{{Root: "r1", Node: "r1.3", Parent: "r1", Ordinal: 3}},
+			Delta:       true,
+			Definitions: []jobbatch.LogicDefinitionRecord{{Root: "r1", Node: "r1.3.1", Name: "c"}},
+			Decisions:   []jobbatch.LogicDecisionRecord{{Root: "r1", Node: "r1.2", State: jobbatch.StateSkipped, Reason: "condition_false"}},
+		},
+	}
+	require.NoError(t, batchCommitProject(env.ctx, env.store, env.id, false, tr))
+	require.Equal(t, int64(2), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_nodes WHERE root_id='r1' AND node_id IN ('r1.3','r1.3.1')`),
+		"nested subtree inserted at the explicit direct-root ordinal")
+	require.Equal(t, int64(2), commitHookCount(t, env.conn,
+		`SELECT count(*) FROM batch_logic_add_delta WHERE root_id='r1' AND sequence=2`))
+	require.Equal(t, int64(1), commitHookCount(t, env.conn,
+		`SELECT count(*) FROM batch_logic_definitions WHERE root_id='r1' AND node_id='r1.3.1'`))
+	require.Equal(t, int64(1), commitHookCount(t, env.conn,
+		`SELECT count(*) FROM batch_logic_decisions WHERE root_id='r1' AND node_id='r1.2' AND outcome_state='skipped' AND reason='condition_false' AND decision_sequence=2`))
+	// The skipped node row itself: state skipped, no executor outcome.
+	row := commitHookReadNode(t, env.conn, "r1.2")
+	require.Equal(t, "skipped", row.State)
+	require.Equal(t, "", row.OutcomeState, "outcome_state carries no synthetic skip")
+	require.Equal(t, "condition_false", row.OutcomeCode)
+	// One consistent read: nodes + definitions + decisions + delta together.
+	snap, err := env.store.Read(env.ctx, env.id.Owner, "r1")
+	require.NoError(t, err)
+	require.Len(t, snap.Nodes, 5)
+	require.Len(t, snap.Logic.Definitions, 1)
+	require.Len(t, snap.Logic.Decisions, 1)
+	require.Len(t, snap.Logic.Delta, 2)
+
+	// Legacy leaf into the logic-bearing root: Delta latches from the branch.
+	legacyRoot := createdRoot
+	legacyRoot.ID, legacyRoot.Ordinal, legacyRoot.Kind = "r1.5", 5, jobbatch.KindTask
+	legacyRoot.Mode = ""
+	legacy := tr
+	legacy.Sequence = 3
+	legacy.Event.Items = []jobbatch.Spec{commitHookTask()}
+	legacy.Changed = []jobbatch.NodeView{legacyRoot}
+	legacy.Logic = jobbatch.LogicProjection{
+		Created:  []jobbatch.LogicCreatedNode{{Root: "r1", Node: "r1.5", Parent: "r1", Ordinal: 5}},
+		AddRoots: []jobbatch.LogicCreatedNode{{Root: "r1", Node: "r1.5", Parent: "r1", Ordinal: 5}},
+		Delta:    true,
+	}
+	require.NoError(t, batchCommitProject(env.ctx, env.store, env.id, false, legacy))
+	require.Equal(t, int64(6), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_nodes WHERE root_id='r1'`))
+	require.Equal(t, int64(3), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_add_delta WHERE root_id='r1'`),
+		"legacy leaf into logic root still persists its exact delta")
+	require.Equal(t, int64(1), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_definitions WHERE root_id='r1'`))
+	require.Equal(t, int64(1), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_decisions WHERE root_id='r1'`))
+
+	// Cut 1, before the first write: a stale sequence fails the advance
+	// fence before any statement touches a row (views now name their own IDs).
+	foreignRoot := tr
+	foreignRoot.Sequence = 3
+	foreignRoot.Changed = []jobbatch.NodeView{createdRoot, createdLeaf}
+	require.Error(t, batchCommitProject(env.ctx, env.store, env.id, false, foreignRoot))
+	require.Equal(t, int64(6), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_nodes`))
+	require.Equal(t, int64(3), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_add_delta`))
+
+	// Cut 2, mid-commit: a foreign decision fails AFTER the definition
+	// insert; the whole projection rolls back.
+	failed := tr
+	failed.Sequence = 5
+	failed.Changed = []jobbatch.NodeView{createdRoot, createdLeaf}
+	failed.Logic.Created = []jobbatch.LogicCreatedNode{
+		{Root: "r1", Node: "r1.6", Parent: "r1", Ordinal: 6},
+		{Root: "r1", Node: "r1.6.1", Parent: "r1.6", Ordinal: 1},
+	}
+	failed.Logic.AddRoots = []jobbatch.LogicCreatedNode{{Root: "r1", Node: "r1.6", Parent: "r1", Ordinal: 6}}
+	failed.Logic.Definitions = []jobbatch.LogicDefinitionRecord{{Root: "r1", Node: "r1.6.1", Name: "d"}}
+	failed.Logic.Decisions = []jobbatch.LogicDecisionRecord{{Root: "r1", Node: "r1.99", State: jobbatch.StateSkipped, Reason: "condition_false"}}
+	require.Error(t, batchCommitProject(env.ctx, env.store, env.id, false, failed))
+	require.Equal(t, int64(6), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_nodes WHERE root_id='r1'`))
+	require.Equal(t, int64(3), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_add_delta WHERE root_id='r1'`))
+	require.Equal(t, int64(3), commitHookReadNode(t, env.conn, "r1").RootSequence)
+	// Clean retry: the same Add without the bad decision, carrying views for
+	// the ACTUAL retry IDs (r1.6 / r1.6.1), commits fully.
+	retry := failed
+	retry.Logic.Decisions = nil
+	retryViewRoot, retryViewLeaf := createdRoot, createdLeaf
+	retryViewRoot.ID, retryViewRoot.Ordinal = "r1.6", 6
+	retryViewLeaf.ID, retryViewLeaf.Parent, retryViewLeaf.Ordinal = "r1.6.1", "r1.6", 1
+	retry.Changed = []jobbatch.NodeView{retryViewRoot, retryViewLeaf}
+	require.NoError(t, batchCommitProject(env.ctx, env.store, env.id, false, retry))
+	require.Equal(t, int64(5), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_add_delta WHERE root_id='r1'`))
+	require.Equal(t, int64(8), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_nodes WHERE root_id='r1'`))
+	require.Equal(t, "starting", commitHookReadNode(t, env.conn, "r1.6.1").State,
+		"retry views project the created subtree's initial states")
+
+	// Cut 3, at commit: a commit-boundary hook aborts the whole tx.
+	env.store.busyRetry.beforeCommit = func(*sql.Tx) error { return errors.New("commit fault") }
+	atCommit := p
+	atCommit.RootID, atCommit.ToolCallID, atCommit.Sequence, atCommit.InputHash = "r9", "call-commit", 9, "hash-commit"
+	atCommit.Definitions = []db.BatchLogicDefinitionRow{batchStoreTestLogicDefinition("r9.1", "a", "[]", "")}
+	_, err = env.store.ReserveIdentity(env.ctx, atCommit)
+	require.ErrorContains(t, err, "commit fault")
+	require.Zero(t, commitHookCount(t, env.conn, `SELECT count(*) FROM batch_nodes WHERE root_id='r9'`))
+	env.store.busyRetry.beforeCommit = nil
+	recovered, err := env.store.ReserveIdentity(env.ctx, atCommit)
+	require.NoError(t, err)
+	require.Len(t, recovered.Snapshot.Logic.Definitions, 1, "retry after commit fault lands completely")
+
+	// Cut 4, read-back: injected after every write and before the commit
+	// boundary, the whole projection rolls back; the clean retry lands.
+	env.store.snapshotFault = func() error { return errors.New("project read-back fault") }
+	atRead := p
+	atRead.RootID, atRead.ToolCallID, atRead.Sequence, atRead.InputHash = "r8", "call-readback", 8, "hash-readback"
+	atRead.Definitions = []db.BatchLogicDefinitionRow{batchStoreTestLogicDefinition("r8.1", "a", "[]", "")}
+	_, err = env.store.ReserveIdentity(env.ctx, atRead)
+	require.ErrorContains(t, err, "project read-back fault")
+	require.Zero(t, commitHookCount(t, env.conn, `SELECT count(*) FROM batch_nodes WHERE root_id='r8'`))
+	require.Zero(t, commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_definitions WHERE root_id='r8'`))
+	env.store.snapshotFault = nil
+	reRead, err := env.store.ReserveIdentity(env.ctx, atRead)
+	require.NoError(t, err)
+	require.Len(t, reRead.Snapshot.Logic.Definitions, 1)
+}
+
+// Real engine-to-store round trip for an actual `if:false` decision: a live
+// Runner with the commit-hook adapter persists the closed skip — the node
+// row lands state='skipped' with NO executor outcome and the decision row
+// carries the typed reason and the committing sequence.
+func TestBatchCommitLogicSkipEngineRoundTrip(t *testing.T) {
+	env := newCommitHookEnv(t)
+	producer, err := jobbatch.LogicLeaf("g", "")
+	require.NoError(t, err)
+	consumer, err := jobbatch.LogicLeaf("cd", "false", "g")
+	require.NoError(t, err)
+	spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{producer, consumer}}}
+	r, e, ctx := commitHookRunner(t, env.adapter())
+	commitHookSubmit(t, ctx, r, "rt", spec, "call-skip")
+	require.Equal(t, int64(2), commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_definitions WHERE root_id='rt'`))
+	a := commitHookAccept(t, ctx, r, e, nil)
+	require.Equal(t, jobbatch.ID("rt.1"), a.launch.ID, "only the decided producer starts")
+	commitHookFinish(t, ctx, r, a, jobbatch.Result{State: jobbatch.StateCompleted})
+	row := commitHookReadNode(t, env.conn, "rt.2")
+	require.Equal(t, "skipped", row.State)
+	require.Equal(t, "", row.OutcomeState, "outcome_state stays executor-only; the skip lives in state + decision row")
+	require.Equal(t, "condition_false", row.OutcomeCode)
+	require.Equal(t, int64(1), commitHookCount(t, env.conn,
+		`SELECT count(*) FROM batch_logic_decisions WHERE root_id='rt' AND node_id='rt.2' AND outcome_state='skipped' AND reason='condition_false'`))
+	require.Zero(t, commitHookCount(t, env.conn, `SELECT count(*) FROM batch_logic_add_delta`))
+}
+
+// Submit-boundary subcase: an immediately false, no-needs logic leaf skips
+// IN the Submit transition itself, so the RESERVATION insert (not just the
+// later projection) must route the outcome through batchCommitOutcomeState —
+// the base CHECK excludes 'skipped' from outcome_state.
+func TestBatchCommitLogicSkipOnSubmitReservation(t *testing.T) {
+	env := newCommitHookEnv(t)
+	bad, err := jobbatch.LogicLeaf("bad", "false")
+	require.NoError(t, err)
+	spec := jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Items: []jobbatch.Spec{bad}}}
+	r, _, ctx := commitHookRunner(t, env.adapter())
+	b := commitHookSubmit(t, ctx, r, "ri", spec, "call-skip-submit")
+	commitHookWait(t, ctx, b) // the one-leaf root settles inside its own submit event
+	row := commitHookReadNode(t, env.conn, "ri.1")
+	require.Equal(t, "skipped", row.State)
+	require.Equal(t, "", row.OutcomeState, "reservation insert carries no synthetic skip in outcome_state")
+	require.Equal(t, "condition_false", row.OutcomeCode)
+	require.Equal(t, int64(1), commitHookCount(t, env.conn,
+		`SELECT count(*) FROM batch_logic_decisions WHERE root_id='ri' AND node_id='ri.1' AND outcome_state='skipped' AND reason='condition_false'`))
 }

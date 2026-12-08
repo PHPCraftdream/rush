@@ -70,11 +70,10 @@ func batchCommitTransition(ctx context.Context, store *BatchStore, id session.Ba
 }
 
 // batchCommitSubmit reserves the complete accepted tree under the Runner's
-// exact root ID with its initial Changed views written by the same insert, so
-// reservation and initial projection are atomic (R5(a)). Live attachment is
-// keyed by (owner, tool_call_id=e.Ref); the input hash is the canonical hash
-// of the accepted Spec, so concurrent matching retries attach once and
-// mismatched Specs are refused with ErrBatchInputMismatch.
+// exact root ID with its initial Changed views written by the same insert
+// (R5(a)). Live attach keys on (owner, tool_call_id=e.Ref) with the canonical
+// Spec hash; concurrent retries attach once, mismatches are refused.
+// Submit-closed logic rows persist in the same transaction.
 func batchCommitSubmit(ctx context.Context, store *BatchStore, id session.BatchCommitIdentity, t jobbatch.Transition) (retErr error) {
 	e := t.Event
 	// P1-1: the reservation's owner_session_id REFERENCES sessions(id), so
@@ -112,12 +111,22 @@ func batchCommitSubmit(ctx context.Context, store *BatchStore, id session.BatchC
 	if err != nil {
 		return err
 	}
+	logicRows, err := batchCommitLogicRows(&t)
+	if err != nil {
+		return err
+	}
+	var definitions []db.BatchLogicDefinitionRow
+	var decisions []db.BatchLogicDecisionRow
+	if logicRows != nil {
+		definitions, decisions = logicRows.Definitions, logicRows.Decisions
+	}
 	res, err := store.ReserveIdentity(ctx, BatchReservation{
 		finalizationAdmission: admission,
 		Owner:                 owner, Host: id.Host, RunnerID: id.Runner, RootID: string(e.Root),
 		ToolCallID: e.Ref, InputHash: batchCommitSpecHash(e.Spec),
 		OriginCLI: len(e.Ref) >= len("batch-cli:") && e.Ref[:len("batch-cli:")] == "batch-cli:",
 		Sequence:  int64(t.Sequence), Root: root, Notices: notices,
+		Definitions: definitions, Decisions: decisions,
 		Checkpoint: &db.UpdateBatchRunnerCheckpointParams{
 			HostID: id.Host, RunnerID: id.Runner, Sequence: int64(t.Sequence),
 			EventType: batchCommitCheckpointEvent(t), Final: batchCommitFlag(t.Final),
@@ -216,7 +225,7 @@ func batchNodeReserveValues(v db.ReserveBatchNodeParams, view jobbatch.NodeView)
 	if view.ControlPending {
 		v.ControlPending = 1
 	}
-	v.OutcomeState, v.OutcomeCode, v.OutcomeSummary = string(view.Outcome.State), view.Outcome.Code, view.Outcome.Summary
+	v.OutcomeState, v.OutcomeCode, v.OutcomeSummary = batchCommitOutcomeState(view.Outcome.State), view.Outcome.Code, view.Outcome.Summary
 	// Batch nodes store the ENGINE-NORMALIZED policy (Notify ""→"all",
 	// sequential OnFail ""→"stop"), never the raw Spec values.
 	if view.Kind == jobbatch.KindBatch {
@@ -235,10 +244,9 @@ func batchCommitControlState(c jobbatch.ControlState) string {
 	return string(c)
 }
 
-// batchCommitProject groups Changed and Notices by root into one
-// BatchProjection per root set inside one store transaction. Add appends
-// subtrees at accepted parent ordinals inside Project without a root Reserve;
-// Release and transitions touching other roots group exactly like any event.
+// batchCommitProject groups Changed, Notices and the logic payload by root
+// into one BatchProjection inside one store transaction; Add appends subtrees
+// at accepted parent ordinals inside Project without a root Reserve.
 func batchCommitProject(ctx context.Context, store *BatchStore, id session.BatchCommitIdentity, closing bool, t jobbatch.Transition) (retErr error) {
 	e := t.Event
 	groups := make(map[jobbatch.ID]*BatchRootProjection)
@@ -256,15 +264,24 @@ func batchCommitProject(ctx context.Context, store *BatchStore, id session.Batch
 	}
 	// Created subtrees are inserted at their accepted ordinals with their
 	// whole final views written by the insert; their Changed views are never
-	// re-written as updates (the update fence would find 0 rows).
+	// re-written as updates (the update fence would find 0 rows). Additions
+	// come ONLY from t.Logic.AddRoots, delta persistence gated by the
+	// engine's explicit Delta bit — a wholly legacy Add carries exact
+	// Created IDs but writes no logic rows. Nothing is inferred from
+	// counters, Changed order or parent matching.
 	inserted := make(map[jobbatch.ID]bool)
+	created := make(map[jobbatch.ID]bool, len(t.Logic.Created))
+	for _, c := range t.Logic.Created {
+		created[c.Node] = true
+	}
 	if e.Type == jobbatch.EventAdd {
 		item := 0
-		for _, v := range t.Changed {
-			if v.Parent != e.Parent {
-				continue
-			}
+		for _, c := range t.Logic.AddRoots {
 			if item >= len(e.Items) {
+				return jobbatch.ErrInvalidSpec
+			}
+			v, ok := views[c.Node]
+			if !ok {
 				return jobbatch.ErrInvalidSpec
 			}
 			node, err := batchSpecNode(e.Items[item])
@@ -275,16 +292,22 @@ func batchCommitProject(ctx context.Context, store *BatchStore, id session.Batch
 				return err
 			}
 			batchCollectInserted(&node, string(v.ID), inserted)
-			g := group(v.Root)
-			g.Additions = append(g.Additions, BatchAddition{Parent: string(e.Parent), Ordinal: int64(v.Ordinal), Node: node})
+			g := group(c.Root)
+			g.Additions = append(g.Additions, BatchAddition{Parent: string(c.Parent), Ordinal: int64(c.Ordinal), Node: node})
 			item++
 		}
 	}
-	for _, v := range t.Changed {
-		if e.Type == jobbatch.EventAdd && v.Parent == e.Parent {
-			continue
+	// Exact Add delta: EVERY authoritative created node (nested descendants
+	// included, parent-local ordinals), persisted only under the engine's
+	// explicit Delta bit; additions remain driven by AddRoots alone.
+	if t.Logic.Delta {
+		for _, c := range t.Logic.Created {
+			g := group(c.Root)
+			g.AddDelta = append(g.AddDelta, db.BatchLogicAddDeltaRow{NodeID: string(c.Node), Ordinal: int64(c.Ordinal)})
 		}
-		if inserted[v.ID] {
+	}
+	for _, v := range t.Changed {
+		if created[v.ID] || inserted[v.ID] {
 			continue
 		}
 		update, err := batchNodeUpdate(v)
@@ -294,11 +317,12 @@ func batchCommitProject(ctx context.Context, store *BatchStore, id session.Batch
 		g := group(v.Root)
 		g.Updates = append(g.Updates, update)
 	}
-	// Settled events persist the full response envelope (State, Code, Summary,
-	// Details) and its reference on the reported node's row (R5(d): the new
-	// response_envelope column — no existing column could hold the opaque
-	// Details payload; see batch_commit_doc.go). COALESCE in ProjectBatchNode
-	// preserves it across later unrelated updates of the same row.
+	if err := batchCommitLogic(&t, group); err != nil {
+		return err
+	}
+	// Settled events persist the full response envelope (state, code, summary,
+	// details) and its reference on the reported node's row (R5(d)); COALESCE
+	// in ProjectBatchNode preserves it across later unrelated updates.
 	if e.Type == jobbatch.EventSettled {
 		envelope, err := json.Marshal(batchCommitEnvelope{
 			State: string(e.Result.State), Code: e.Result.Code,
@@ -362,6 +386,77 @@ func batchCollectInserted(n *BatchReservationNode, id string, into map[jobbatch.
 	}
 }
 
+// batchLogicRows is one transition's detached logic payload mapped onto
+// store rows, with each row's root alongside.
+type batchLogicRows struct {
+	defRoots    []jobbatch.ID
+	Definitions []db.BatchLogicDefinitionRow
+	decRoots    []jobbatch.ID
+	Decisions   []db.BatchLogicDecisionRow
+}
+
+// batchCommitLogicRows maps a transition's durable logic payload onto store
+// rows; empty (legacy) inputs map to nil. Definitions and decisions are
+// detached copies produced by the engine at accept time; caller mutation of
+// the transition after Apply cannot change what lands here.
+func batchCommitLogicRows(t *jobbatch.Transition) (*batchLogicRows, error) {
+	if len(t.Logic.Definitions) == 0 && len(t.Logic.Decisions) == 0 {
+		return nil, nil
+	}
+	rows := &batchLogicRows{}
+	for _, d := range t.Logic.Definitions {
+		needs := "[]"
+		if len(d.Needs) > 0 {
+			raw, err := json.Marshal(d.Needs)
+			if err != nil {
+				return nil, err
+			}
+			needs = string(raw)
+		}
+		var ifSource *string
+		if d.HasIf {
+			ifSource = &d.If
+		}
+		rows.defRoots = append(rows.defRoots, d.Root)
+		rows.Definitions = append(rows.Definitions, db.BatchLogicDefinitionRow{
+			NodeID: string(d.Node), Name: d.Name, NeedsJSON: needs,
+			IfSource: ifSource, DefinitionVersion: 1,
+		})
+	}
+	for _, d := range t.Logic.Decisions {
+		if d.State != jobbatch.StateSkipped && d.State != jobbatch.StateFailed {
+			return nil, fmt.Errorf("%w: decision state %s", jobbatch.ErrInvalidSpec, d.State)
+		}
+		rows.decRoots = append(rows.decRoots, d.Root)
+		rows.Decisions = append(rows.Decisions, db.BatchLogicDecisionRow{
+			NodeID: string(d.Node), OutcomeState: string(d.State), Reason: d.Reason,
+			DecisionSequence: int64(t.Sequence),
+		})
+	}
+	return rows, nil
+}
+
+// batchCommitLogic distributes the mapped rows into their root groups, so
+// they are written by the SAME transaction as the node rows and checkpoint.
+func batchCommitLogic(t *jobbatch.Transition, group func(jobbatch.ID) *BatchRootProjection) error {
+	rows, err := batchCommitLogicRows(t)
+	if err != nil {
+		return err
+	}
+	if rows == nil {
+		return nil
+	}
+	for i := range rows.Definitions {
+		g := group(rows.defRoots[i])
+		g.Definitions = append(g.Definitions, rows.Definitions[i])
+	}
+	for i := range rows.Decisions {
+		g := group(rows.decRoots[i])
+		g.Decisions = append(g.Decisions, rows.Decisions[i])
+	}
+	return nil
+}
+
 func batchCommitCheckpointEvent(t jobbatch.Transition) string {
 	if t.Final {
 		return "final"
@@ -376,10 +471,10 @@ func batchCommitFlag(b bool) int64 {
 	return 0
 }
 
-// batchNodeUpdate maps a NodeView onto ProjectBatchNodeParams. Envelope,
+// batchNodeUpdate maps a NodeView onto ProjectBatchNodeParams (outcome via
+// batchCommitOutcomeState, batch_delivery_store.go). Envelope,
 // reference and child-session fields stay NULL: the SQL COALESCEs preserve
-// facts written outside the projection — the durable child-link bind
-// (BatchBindChildSession) and response envelopes.
+// facts written outside the projection.
 func batchNodeUpdate(v jobbatch.NodeView) (db.ProjectBatchNodeParams, error) {
 	token, err := batchCommitUint64(v.Token)
 	if err != nil {
@@ -393,7 +488,7 @@ func batchNodeUpdate(v jobbatch.NodeView) (db.ProjectBatchNodeParams, error) {
 		Attempts:       int64(v.Attempts),
 		ControlState:   batchCommitControlState(v.Control),
 		ControlError:   v.ControlError,
-		OutcomeState:   string(v.Outcome.State),
+		OutcomeState:   batchCommitOutcomeState(v.Outcome.State),
 		OutcomeCode:    v.Outcome.Code,
 		OutcomeSummary: v.Outcome.Summary,
 	}
@@ -487,6 +582,12 @@ Transition field -> column mapping (batch_nodes unless noted):
   child_session_id        written by the caller that owns that fact; the
                           update COALESCEs envelope, reference and
                           child_session_id so unrelated events preserve them.
+  Transition.Logic        PLAN-TX (P1c): per-leaf definitions and closed
+                          decisions map onto batch_logic_definitions /
+                          batch_logic_decisions; EventAdd additions come ONLY
+                          from Logic.Created and persist the exact delta in
+                          batch_logic_add_delta. All in the SAME transaction;
+                          legacy transitions write nothing.
 
 Sequence identity is (host_id, runner_id, sequence): host_id and runner_id
 fence every node update, root advance, notice selection and control answer.
@@ -503,19 +604,6 @@ root is ErrBatchRunnerMismatch — recovery is R9 work, never silent reattach;
 a live root on a different host is ErrBatchForeignLiveHost and routes to the
 owning Runner, never resubmits here.
 
-Dependency gaps, resolved here / deferred / out of scope:
-  R8  post-announcement sync consumption, elected-answer handling, envelope
-      loading and node-bound question delivery: deferred to R8 follow-ups and
-      R11 package D; this step only makes the envelope durable.
-  R9  host registration/probes, partial-commit reconciliation, retention and
-      Release ordering, durable owner-side Stop acceptance, cross-incarnation
-      recovery: deferred to R9; runner_id fencing here gives it its key.
-  R10a conservative captured-root/Done lookup, incarnation routing and
-      durable-live rows not present locally: deferred to R10a; RootOwner and
-      the runner_id columns are the seams it needs.
-Out of scope: any new terminal authority, audit of Commands (Start/Stop are
-effects, not durable facts), and SettledRoots (derivable from projected rows).
-
 Inert boundary: no production code calls NewBatchCommitHook, ReserveIdentity,
 RootOwner or the new checkpoint query; legacy Reserve keeps its
 store-generated-UUID behavior, and every existing caller's observable behavior
@@ -525,30 +613,15 @@ is unchanged. No new tests here; the second worker owns acceptance tests.
 // Typed bind failures. Every one fails closed: the child session must not
 // start, and the task-node row is left untouched.
 var (
-	// ErrBatchBindNodeUnknown: no task node under this (owner, root, node)
-	// identity. Also covers a foreign owner.
-	ErrBatchBindNodeUnknown = errors.New("batch bind: task node not found")
-	// ErrBatchBindForeignIdentity: the node row names another host or
-	// another Runner incarnation than the caller.
+	ErrBatchBindNodeUnknown     = errors.New("batch bind: task node not found") // no task node under this (owner, root, node); covers a foreign owner
 	ErrBatchBindForeignIdentity = errors.New("batch bind: node held by another host or runner incarnation")
-	// ErrBatchBindStaleToken: the node's incarnation token differs.
-	ErrBatchBindStaleToken = errors.New("batch bind: stale node token")
-	// ErrBatchBindNodeKind: the node is a batch node, not a delegation task.
-	ErrBatchBindNodeKind = errors.New("batch bind: node is not a task")
-	// ErrBatchBindNodeNotLive: the task node already left starting/running.
-	ErrBatchBindNodeNotLive = errors.New("batch bind: task node is not live")
-	// ErrBatchBindRootNotLive: the root is terminal, cancelling or voided.
-	ErrBatchBindRootNotLive = errors.New("batch bind: root is terminal or voided")
-	// ErrBatchBindChildConflict: the node is already durably bound to a
-	// DIFFERENT child session. Rebinding the SAME child is idempotent.
-	ErrBatchBindChildConflict = errors.New("batch bind: node already bound to a different child session")
-	// ErrBatchBindChildForeign: the child session does not exist or its
-	// parent_session_id is not the owning session.
-	ErrBatchBindChildForeign = errors.New("batch bind: child session missing or not owned by the delegating session")
-	// ErrBatchBindLostUpdate: the fenced UPDATE matched no row although the
-	// pre-read classification passed; the identity raced between read and
-	// write, so the bind fails closed.
-	ErrBatchBindLostUpdate = errors.New("batch bind: fenced update matched no row")
+	ErrBatchBindStaleToken      = errors.New("batch bind: stale node token")
+	ErrBatchBindNodeKind        = errors.New("batch bind: node is not a task")
+	ErrBatchBindNodeNotLive     = errors.New("batch bind: task node is not live")
+	ErrBatchBindRootNotLive     = errors.New("batch bind: root is terminal or voided")
+	ErrBatchBindChildConflict   = errors.New("batch bind: node already bound to a different child session") // rebinding the SAME child is idempotent
+	ErrBatchBindChildForeign    = errors.New("batch bind: child session missing or not owned by the delegating session")
+	ErrBatchBindLostUpdate      = errors.New("batch bind: fenced update matched no row") // identity raced between read and write; fails closed
 )
 
 // BatchBindChildSession persists the delegation child-session link on a task
@@ -563,15 +636,11 @@ var (
 // Runner incarnation, root, node, kind='task', incarnation token, a live
 // node state ('starting'/'running'), a live root ('pending'/'starting'/
 // 'running', not history-voided), and a child session row whose
-// parent_session_id names the owning session. The history-void
-// representation of a root row is notice_selected=1 AND delivery='void'
-// (batch_history_rerun.go) and is refused here.
-//
-// The bind legitimately precedes the started announcement, so no announced
-// requirement is imposed. Rebinding the SAME child is idempotent; a
-// different child fails with ErrBatchBindChildConflict. Any zero-row fenced
-// update after a passing classification is ErrBatchBindLostUpdate and fails
-// closed.
+// parent_session_id names the owning session. The bind legitimately
+// precedes the started announcement. Rebinding the SAME child is
+// idempotent; a different child fails with ErrBatchBindChildConflict, and
+// any zero-row fenced update after a passing classification is
+// ErrBatchBindLostUpdate: both fail closed.
 func (s *BatchStore) BatchBindChildSession(ctx context.Context, owner, host, runner, root, node string, token uint64, child string) (retErr error) {
 	if token >= batchCommitInt63 {
 		return ErrBatchValueOverflow
