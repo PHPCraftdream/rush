@@ -16,6 +16,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -510,16 +511,46 @@ func reportWebSocketConnectionAge(ctx context.Context, conn WebSocketConnection)
 	}
 }
 
+// noteTransport leaves the promptcache side note for this request so the
+// agent's INFO cache line can join the cache outcome with transport facts.
+// It runs before any DEBUG suppression, deriving transport, fallback reason
+// and the session hash from the same facts the DEBUG record uses.
+func (o *transportObservation) noteTransport(sessionHash string) {
+	if o == nil {
+		return
+	}
+	note := promptcache.TransportObs{Transport: promptcache.TransportHTTP, At: time.Now()}
+	if o.transport == transportWebSocket {
+		note = promptcache.TransportObsFromFrameAttrs(o.frame, note.At)
+	} else if o.fallback != "" {
+		note.Transport, note.FallbackReason = promptcache.TransportHTTPFallback, o.fallback
+	}
+	promptcache.NoteTransport(sessionHash, note)
+}
+
 // log emits the record; usage counters are the provider-reported ones, so a
 // zero cached_tokens is "reported zero" only when has_usage is true.
 func (o *transportObservation) log(ctx context.Context) {
-	if o == nil || !slog.Default().Enabled(ctx, slog.LevelDebug) {
+	if o == nil {
 		return
 	}
 	conversation, _ := ctx.Value(cliprovider.SessionIDContextKey).(string)
+	sessionHash := session.HashID(conversation)
+	// Title-generation calls are cosmetic side calls: their websocket path is
+	// already disabled (streamWebSocketOnce's TitleGenerationContextKey
+	// guard), so this observation is always plain HTTP and would overwrite
+	// the real turn's side note for the same session hash. Skip the note
+	// only — the DEBUG record below is untouched, so title calls stay as
+	// observable as normal turns.
+	if ctx.Value(cliprovider.TitleGenerationContextKey) != true {
+		o.noteTransport(sessionHash)
+	}
+	if !slog.Default().Enabled(ctx, slog.LevelDebug) {
+		return
+	}
 	attrs := []any{
 		"provider", Name, "model", o.model,
-		"session_hash", session.HashID(conversation),
+		"session_hash", sessionHash,
 		"transport", o.transport,
 		"http_fallback_reason", o.fallback,
 		"chain_recoveries", o.recovered,

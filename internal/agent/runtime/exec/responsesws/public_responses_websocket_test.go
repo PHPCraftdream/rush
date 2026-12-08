@@ -20,8 +20,10 @@ import (
 	"charm.land/fantasy/providers/openai"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/gorilla/websocket"
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/stretchr/testify/require"
@@ -384,4 +386,50 @@ func TestPublicResponsesWebSocketConsumerStopClosesConnection(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("consumer stop did not close peer")
 	}
+}
+
+// Hand trace: a websocket side note left by the turn's own exchange
+// (exchange_seq 3) for a session must survive an ineligible/title fallback
+// write for the SAME session, because title generation shares the session id
+// and may take an earlier fallback such as policy_http before the ineligible
+// check — so the gate is the streaming attempt plus the title-generation
+// context, never the fallback reason. Mutation revert check: allowing the
+// ineligible/title fallback write to replace the note (dropping the attempt
+// and context gate in logPublicResponsesFallback) makes the FIRST fallback
+// call below overwrite the seeded note with an http_fallback note whose
+// exchange_seq is 0, so `require.EqualValues(t, 3, note.ExchangeSeq)` is the
+// first failing assertion — the preceding `require.True(t, ok)` still passes
+// because TakeTransport finds a (wrong) note.
+func TestPublicResponsesFallback_TitleAndIneligibleWritesDoNotReplaceTurnNote(t *testing.T) {
+	promptcache.ResetTransportNotesForTest()
+	t.Cleanup(promptcache.ResetTransportNotesForTest)
+	seed := func() {
+		promptcache.NoteTransport(session.HashID("conv-note"), promptcache.TransportObs{
+			Transport: promptcache.TransportWebSocket, ExchangeSeq: 3, ConnAgeMs: 12_000, At: time.Unix(1, 0),
+		})
+	}
+	// Ineligible fallback with NO attempt (non-streaming caller): no write.
+	seed()
+	logPublicResponsesFallback(context.Background(), "conv-note", "ineligible_request", nil)
+	note, ok := promptcache.TakeTransport(session.HashID("conv-note"))
+	require.True(t, ok)
+	require.EqualValues(t, 3, note.ExchangeSeq)
+	require.Equal(t, promptcache.TransportWebSocket, note.Transport, "the turn's websocket note must survive")
+	require.Empty(t, note.FallbackReason)
+	// Title generation: a streaming attempt exists but the context marks the
+	// call as cosmetic — still no write.
+	seed()
+	logPublicResponsesFallback(context.WithValue(context.Background(), cliprovider.TitleGenerationContextKey, true),
+		"conv-note", "ineligible_request", newPublicResponsesAttempt(nil, "", true))
+	note, ok = promptcache.TakeTransport(session.HashID("conv-note"))
+	require.True(t, ok)
+	require.EqualValues(t, 3, note.ExchangeSeq)
+	require.Equal(t, promptcache.TransportWebSocket, note.Transport)
+	// Positive control: the turn's OWN streaming fallback does write.
+	seed()
+	logPublicResponsesFallback(context.Background(), "conv-note", "policy_http", newPublicResponsesAttempt(nil, "", true))
+	note, ok = promptcache.TakeTransport(session.HashID("conv-note"))
+	require.True(t, ok)
+	require.Equal(t, promptcache.TransportHTTPFallback, note.Transport)
+	require.Equal(t, "policy_http", note.FallbackReason)
 }

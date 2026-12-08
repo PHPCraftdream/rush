@@ -2,11 +2,15 @@ package codexprovider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,4 +142,174 @@ func TestCodexTransportRecordMakesWebSocketAndHTTPTurnsComparable(t *testing.T) 
 	require.EqualValues(t, 1, records[1]["chain_recoveries"])
 	require.Equal(t, "full", records[1]["frame_mode"], "the recovered exchange is reported as the full frame that completed it")
 	require.EqualValues(t, 1, records[1]["exchange_seq"], "it ran on the fresh connection")
+}
+
+// obsFrameConn doubles a websocket connection carrying FrameAttrs.
+type obsFrameConn struct{ attrs []any }
+
+func (c *obsFrameConn) BeginExchange() error                       { return nil }
+func (c *obsFrameConn) SendRaw(context.Context, []byte) error      { return nil }
+func (c *obsFrameConn) ReceiveRaw(context.Context) ([]byte, error) { return nil, nil }
+func (c *obsFrameConn) MarkCompleted() error                       { return nil }
+func (c *obsFrameConn) Abort(error) error                          { return nil }
+func (c *obsFrameConn) Close() error                               { return nil }
+func (c *obsFrameConn) FrameAttrs() []any                          { return c.attrs }
+
+type obsStubConnNoAttrs struct{}
+
+func (obsStubConnNoAttrs) BeginExchange() error                       { return nil }
+func (obsStubConnNoAttrs) SendRaw(context.Context, []byte) error      { return nil }
+func (obsStubConnNoAttrs) ReceiveRaw(context.Context) ([]byte, error) { return nil, nil }
+func (obsStubConnNoAttrs) MarkCompleted() error                       { return nil }
+func (obsStubConnNoAttrs) Abort(error) error                          { return nil }
+func (obsStubConnNoAttrs) Close() error                               { return nil }
+
+func obsContext(conversation string) context.Context {
+	return context.WithValue(context.Background(), cliprovider.SessionIDContextKey, conversation)
+}
+
+// Hand trace: with DEBUG disabled, log() still leaves the side note derived
+// from the connection's FrameAttrs (websocket, exchange_seq 3, conn_age_ms).
+// Mutation revert check: moving the NoteTransport call after the
+// `slog.Default().Enabled(ctx, slog.LevelDebug)` early return makes
+// `require.True(t, ok)` on TakeTransport fail first.
+func TestTransportObservation_NotesSideChannelWithDebugDisabled(t *testing.T) {
+	promptcache.ResetTransportNotesForTest()
+	t.Cleanup(promptcache.ResetTransportNotesForTest)
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	obs := newTransportObservation("m")
+	obs.useWebSocket(&obsFrameConn{attrs: []any{"exchange_seq", 3, "conn_age_ms", int64(12_000)}})
+	require.NotContains(t, output.String(), "responses transport exchange", "DEBUG is off, no record")
+	obs.log(obsContext("conv-a"))
+	note, ok := promptcache.TakeTransport(session.HashID("conv-a"))
+	require.True(t, ok, "the side note must be left even with DEBUG disabled")
+	require.Equal(t, promptcache.TransportWebSocket, note.Transport)
+	require.EqualValues(t, 3, note.ExchangeSeq)
+	require.EqualValues(t, 12_000, note.ConnAgeMs)
+	require.Empty(t, note.FallbackReason)
+	// The websocket attrs come from FrameAttrs: a connection without them
+	// leaves no exchange facts.
+	obs = newTransportObservation("m")
+	obs.useWebSocket(obsStubConnNoAttrs{})
+	obs.log(obsContext("conv-a"))
+	note, ok = promptcache.TakeTransport(session.HashID("conv-a"))
+	require.True(t, ok)
+	require.Equal(t, promptcache.TransportWebSocket, note.Transport)
+	require.Zero(t, note.ExchangeSeq)
+	require.Zero(t, note.ConnAgeMs)
+}
+
+// Hand trace: with DEBUG enabled the DEBUG record and the side note carry
+// identical transport facts (websocket and http_fallback variants).
+// Mutation revert check: if the side note's transport derivation diverges
+// from the DEBUG record's (e.g. fallback reason dropped), the
+// `require.Equal(t, record["http_fallback_reason"], ...)` comparison below
+// fails first.
+func TestTransportObservation_SideNoteMatchesDebugRecord(t *testing.T) {
+	promptcache.ResetTransportNotesForTest()
+	t.Cleanup(promptcache.ResetTransportNotesForTest)
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	debugRecord := func() map[string]any {
+		for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+			var row map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line), &row))
+			if row["msg"] == "responses transport exchange" {
+				return row
+			}
+		}
+		return nil
+	}
+
+	obs := newTransportObservation("m")
+	obs.useWebSocket(&obsFrameConn{attrs: []any{"exchange_seq", 5, "conn_age_ms", int64(45_000)}})
+	obs.log(obsContext("conv-b"))
+	record := debugRecord()
+	require.NotNil(t, record)
+	note, ok := promptcache.TakeTransport(session.HashID("conv-b"))
+	require.True(t, ok)
+	require.Equal(t, record["transport"], note.Transport)
+	require.Equal(t, record["session_hash"], session.HashID("conv-b"))
+	require.EqualValues(t, record["exchange_seq"], note.ExchangeSeq)
+	require.EqualValues(t, record["conn_age_ms"], note.ConnAgeMs)
+
+	output.Reset()
+	obs = newTransportObservation("m")
+	obs.useHTTP(fallbackAcquire)
+	obs.log(obsContext("conv-c"))
+	record = debugRecord()
+	require.NotNil(t, record)
+	note, ok = promptcache.TakeTransport(session.HashID("conv-c"))
+	require.True(t, ok)
+	require.Equal(t, promptcache.TransportHTTPFallback, note.Transport)
+	require.Equal(t, record["http_fallback_reason"], note.FallbackReason)
+	require.Equal(t, "acquire_failed", note.FallbackReason)
+	require.Zero(t, note.ExchangeSeq)
+
+	// Plain HTTP without a fallback reason stays "http".
+	output.Reset()
+	obs = newTransportObservation("m")
+	obs.log(obsContext("conv-d"))
+	record = debugRecord()
+	require.NotNil(t, record)
+	note, ok = promptcache.TakeTransport(session.HashID("conv-d"))
+	require.True(t, ok)
+	require.Equal(t, promptcache.TransportHTTP, note.Transport)
+	require.Empty(t, note.FallbackReason)
+}
+
+// Hand trace (title pollution): titlegen's PrepareStep marks the call ctx
+// with cliprovider.TitleGenerationContextKey; the codex websocket path is
+// already disabled for it (streamWebSocketOnce), so the observation stays
+// plain HTTP — and log() used to publish that HTTP note for the SAME
+// session hash the real turn uses, clobbering its websocket note. The fix
+// skips only noteTransport for title ctx; the DEBUG record is unchanged.
+//
+// Mutation revert check: deleting the TitleGenerationContextKey guard in
+// transportObservation.log (i.e. restoring the unconditional
+// `o.noteTransport(sessionHash)`) makes this test's FIRST assertion
+// `require.False(t, ok)` (the title-context log must leave no note) fail —
+// the later normal-turn assertion still passes, so the failing line points
+// at the guard, not the fixture.
+func TestTransportObservation_TitleContextLeavesNoSideNoteNormalTurnStillDoes(t *testing.T) {
+	promptcache.ResetTransportNotesForTest()
+	t.Cleanup(promptcache.ResetTransportNotesForTest)
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	debugRecordPresent := func() bool {
+		for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+			var row map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line), &row))
+			if row["msg"] == "responses transport exchange" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// A title-context call: no note, but the DEBUG record is preserved exactly.
+	output.Reset()
+	titleObs := newTransportObservation("m")
+	titleCtx := context.WithValue(obsContext("conv-title"), cliprovider.TitleGenerationContextKey, true)
+	titleObs.log(titleCtx)
+	_, ok := promptcache.TakeTransport(session.HashID("conv-title"))
+	require.False(t, ok, "a title-context obs.log must not publish a transport note for the session")
+	require.True(t, debugRecordPresent(), "the DEBUG record must still be emitted for title context")
+
+	// A normal turn context on the same session hash still publishes its note.
+	output.Reset()
+	turnObs := newTransportObservation("m")
+	turnObs.useWebSocket(&obsFrameConn{attrs: []any{"exchange_seq", 2}})
+	turnObs.log(obsContext("conv-title"))
+	note, ok := promptcache.TakeTransport(session.HashID("conv-title"))
+	require.True(t, ok, "a normal turn context must still leave the transport note")
+	require.Equal(t, promptcache.TransportWebSocket, note.Transport)
+	require.True(t, debugRecordPresent())
 }

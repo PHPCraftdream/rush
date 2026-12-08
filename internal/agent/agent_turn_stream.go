@@ -315,10 +315,7 @@ func (ts *turnStream) logCacheStepUsage(usage fantasy.Usage, estimated bool, met
 		return
 	}
 	d := ts.cacheDiagnostic
-	provider := ""
-	if ts.smartModel.Model != nil {
-		provider = ts.smartModel.Model.Provider()
-	}
+	provider := promptcache.ProviderName(ts.smartModel.Model)
 	var cachedTokens any
 	if observed := promptcache.ObservedCacheReadTokens(usage, estimated, provider, metadata); observed != nil {
 		cachedTokens = *observed
@@ -346,46 +343,47 @@ func (ts *turnStream) logCacheStepUsage(usage fantasy.Usage, estimated bool, met
 // as a miss together with what changed since the previous request of the same
 // session. The log line answers the one question usage counters cannot: did we
 // send a different prefix, or did the provider drop a prefix we kept stable.
+// Independently, every non-estimated usage with a positive prompt also emits
+// one INFO `agent: cache request` line joined with transport facts, labeled
+// with its cache evidence (reported / explicit_zero / unreported_zero),
+// including zero reads without typed proof.
 func (ts *turnStream) noteCacheRequest(usage fantasy.Usage, estimated bool, metadata fantasy.ProviderMetadata) {
 	ts.noteCacheRequestAt(usage, estimated, metadata, time.Now())
 }
 
 func (ts *turnStream) noteCacheRequestAt(usage fantasy.Usage, estimated bool, metadata fantasy.ProviderMetadata, observedAt time.Time) {
 	d := ts.cacheDiagnostic
-	if d.PrefixFingerprint == "" && len(d.MessageDigests) == 0 {
-		return
-	}
-	model := ts.smartModel.ModelCfg.Provider + "/" + ts.smartModel.ModelCfg.Model
-	cur := promptcache.NewCacheRequestObs(d, model, observedAt)
 	sessionHash := coresession.HashID(ts.call.SessionID)
-	prev := promptcache.SwapCacheObs(sessionHash, cur)
-
-	provider := ""
-	if ts.smartModel.Model != nil {
-		provider = ts.smartModel.Model.Provider()
+	model := ts.smartModel.ModelCfg.Provider + "/" + ts.smartModel.ModelCfg.Model
+	provider := promptcache.ProviderName(ts.smartModel.Model)
+	var cur, prev *promptcache.CacheRequestObs
+	if d.PrefixFingerprint != "" || len(d.MessageDigests) > 0 {
+		cur = promptcache.NewCacheRequestObs(d, model, observedAt)
+		prev = promptcache.SwapCacheObs(sessionHash, cur)
 	}
-	observed := promptcache.ObservedCacheReadTokens(usage, estimated, provider, metadata)
-	if observed == nil {
+	evidence, cached := promptcache.CacheEvidence(usage, estimated, provider, metadata)
+	prompt := usage.InputTokens + usage.CacheReadTokens + usage.CacheCreationTokens
+	if evidence == "" || prompt <= 0 {
+		// Estimated usage, or nothing to count: no INFO line; drop any
+		// transport note so a later request cannot inherit these facts.
+		promptcache.TakeTransport(sessionHash)
 		return
 	}
-	prompt := usage.InputTokens + usage.CacheReadTokens + usage.CacheCreationTokens
-	if prompt < promptcache.CacheMissMinPromptTokens || *observed*100 >= prompt*promptcache.CacheMissRatioPercent {
+	note, hasNote := promptcache.TakeTransport(sessionHash)
+	promptcache.LogCacheRequest(promptcache.CacheRequestLog{SessionHash: sessionHash, Model: model, PreparedAt: ts.cachePreparedAt, Prev: prev, Transport: note, HasTransport: hasNote, PromptTokens: prompt, CachedTokens: cached, Evidence: evidence})
+	if evidence == promptcache.CacheEvidenceUnreportedZero {
+		return
+	}
+	// cur == nil (not prev): a first diagnostic-bearing request keeps its miss line.
+	if cur == nil || prompt < promptcache.CacheMissMinPromptTokens || cached*100 >= prompt*promptcache.CacheMissRatioPercent {
 		return
 	}
 	cause, common := promptcache.ClassifyCacheMiss(prev, cur)
-	attrs := []any{
-		"session_hash", sessionHash,
-		"model", model,
-		"prompt_tokens", prompt,
-		"cached_tokens", *observed,
-		"cause", cause,
-		"messages", len(cur.Digests),
-		"common_prefix_messages", common,
-	}
-	if idle, ok := promptcache.CacheIdleSeconds(ts.cachePreparedAt, prev); ok {
-		attrs = append(attrs, "idle_s", idle, "prev_messages", len(prev.Digests))
-	}
-	slog.Info("agent: prompt cache miss", attrs...)
+	idle, idleKnown := promptcache.CacheIdleSeconds(ts.cachePreparedAt, prev)
+	promptcache.LogCacheMiss(promptcache.CacheMissLog{
+		SessionHash: sessionHash, Model: model, PromptTokens: prompt, CachedTokens: cached, Cause: cause,
+		Messages: len(cur.Digests), Common: common, Idle: idle, IdleKnown: idleKnown, PrevMessages: prev.MessageCount(),
+	})
 }
 
 func newTurnStream(cfg turnStreamConfig) *turnStream {
