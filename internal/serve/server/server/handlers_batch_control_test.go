@@ -213,11 +213,11 @@ func TestBatchAddCompilesNestedTypedP1Logic(t *testing.T) {
 	require.Len(t, captured, 1)
 	nested := captured[0].Batch.Items
 	require.Len(t, nested, 2, "nested typed items decode recursively")
-	name, needs, source, ok := jobbatch.LogicMetadata(nested[0])
+	name, _, source, ok := jobbatch.LogicMetadata(nested[0])
 	require.True(t, ok, "a nested if-only leaf compiles logic")
 	require.Equal(t, "check", name)
 	require.NotNil(t, source)
-	name, needs, source, ok = jobbatch.LogicMetadata(nested[1])
+	name, needs, source, ok := jobbatch.LogicMetadata(nested[1])
 	require.True(t, ok, "nested typed P1 fields survive the typed decode")
 	require.Equal(t, "report", name)
 	require.Equal(t, []string{"check"}, needs)
