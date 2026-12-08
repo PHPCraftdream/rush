@@ -190,6 +190,64 @@ func (f *logicFactSet) evaluatorInput() map[string]logic.StatusValue {
 	return m
 }
 
+// LogicDefinitionRecord is the durable snapshot of one logic leaf's
+// definition at install time. It is built detached from the engine's own
+// cloned state: Needs is copied and If is a string copy, so caller mutation
+// of the returned Transition can never alter accepted engine state or what
+// persistence stores.
+type LogicDefinitionRecord struct {
+	Root  ID
+	Node  ID
+	Name  string
+	Needs []string
+	// If is the exact predicate source; HasIf distinguishes an absent
+	// predicate from an explicit empty one.
+	If    string
+	HasIf bool
+}
+
+// LogicDecisionRecord is the durable snapshot of one closed decision: the
+// decided leaf, its terminal outcome state (skipped or failed), the typed
+// non-sensitive reason code and nothing else. Exactly one record exists per
+// decided leaf for the root's lifetime; a true decision latches without a
+// record because it starts no row state of its own.
+type LogicDecisionRecord struct {
+	Root  ID
+	Node  ID
+	State State
+	// Reason is the decision reason code (needs_not_successful,
+	// condition_false, condition_error); never a predicate literal or value.
+	Reason string
+}
+
+// LogicCreatedNode is one engine-created Add child at its accepted parent
+// ordinal. The list is authoritative: persistence must never infer Add
+// additions from counters, Changed views or map iteration.
+type LogicCreatedNode struct {
+	Root    ID
+	Node    ID
+	Parent  ID
+	Ordinal int
+}
+
+// LogicProjection carries the durable logic payload of one accepted
+// transition. Legacy transitions leave all fields nil/empty/false; no-logic
+// commits then write nothing and read nothing new. Created lists EVERY
+// engine-created node (pre-order, memory/exclusion use); AddRoots lists only
+// the direct appended roots of an EventAdd; Delta is the explicit durable
+// bit that gates delta persistence — a wholly legacy Add carries the exact
+// Created IDs but writes no logic rows.
+type LogicProjection struct {
+	Definitions []LogicDefinitionRecord
+	Decisions   []LogicDecisionRecord
+	Created     []LogicCreatedNode
+	AddRoots    []LogicCreatedNode
+	// Delta is set by the engine exactly when the Add's tree is
+	// logic-bearing; persistence may persist the Add delta only under this
+	// explicit bit, never recomputed from rows or counters.
+	Delta bool
+}
+
 // TaskSpec describes one leaf.
 type TaskSpec struct {
 	Kind    string          `json:"kind"`
@@ -643,6 +701,9 @@ type Transition struct {
 	// Final is true exactly once: HostClosing has been applied and every root
 	// is terminal after this transition.
 	Final bool
+	// Logic carries definitions, closed decisions and the explicit Add
+	// creation delta of this transition; empty for legacy transitions.
+	Logic LogicProjection
 }
 
 // Result is what an executor reports once an execution has stopped.

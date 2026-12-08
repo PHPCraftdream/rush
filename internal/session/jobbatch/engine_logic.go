@@ -37,6 +37,24 @@ const (
 
 var errProgramNeedsMismatch = errors.New("jobbatch: compiled program needs do not match declared needs")
 
+// LogicLeaf builds one logic-bearing task leaf from an accepted P1
+// definition; it is the typed ingress boundary for decision specs (the
+// internal logic field is never serialized). ifSrc empty means no explicit
+// predicate — declared needs alone get the implicit success guard.
+// Compile failures are returned as typed *logic.Diagnostic spec errors.
+func LogicLeaf(name, ifSrc string, needs ...string) (Spec, error) {
+	var src *string
+	if ifSrc != "" {
+		src = &ifSrc
+	}
+	p, err := logic.CompileGuard(src, "items."+name+".if", needs)
+	if err != nil {
+		return Spec{}, err
+	}
+	t := TaskSpec{Kind: "controlled", logic: &logicDefinition{Name: name, Needs: needs, Program: p}}
+	return Spec{Task: &t}, nil
+}
+
 // logicGraph aliases the pure component's frozen sibling graph so the
 // engine tree nodes need no direct logic-package import.
 type logicGraph = logic.Graph
@@ -174,6 +192,13 @@ func (e *Engine) refreshAddLogic(n *treeNode, staged []*treeNode, direct, subtre
 // definitions on children of a sequential batch are a typed
 // not_yet_available rejection: sequential position control is a later
 // feature lane.
+//
+// Definition bytes are accounted per ROOT, nested parents included: the
+// root's logicBytes holds the exact wire bytes of every installed sibling
+// graph, and each (re)bind charges the root with the delta over this
+// parent's previous graph, so cumulative Submit-plus-Add metadata can never
+// exceed logic.MaxDefinitionBytes even across parallel child batches
+// appended by later Adds. A failed bind charges nothing.
 func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 	if n.view.Mode == ModeSequential {
 		for _, c := range children {
@@ -194,32 +219,55 @@ func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 			}
 		}
 	}
-	// Both refreshLogic call sites bind the complete current sibling set
-	// (staged defs on a fresh legacy parent, or existing children plus extras
-	// on an already-logic parent), so there is no prior accepted usage: pass
-	// cumulative 0 and let Bind's own exact wire measurement enforce the
-	// MaxDefinitionBytes ceiling once per definition.
-	graph, err := logic.Bind(items, 0)
+	root := logicRoot(n)
+	prev := 0
+	if n.logicGraph != nil {
+		prev = n.logicGraph.WireBytes
+	}
+	// Cumulative per-root budget: everything already bound under the root
+	// (committed plus staged in this still-validating event) minus this
+	// parent's previous graph (the complete set is re-bound below), so each
+	// definition is charged exactly once against logic.MaxDefinitionBytes.
+	graph, err := logic.Bind(items, root.logicBytes+e.defBytesPending-prev)
 	if err == nil {
 		for i := range members {
 			def := members[i].logic
 			if def.Program == nil && len(def.Needs) > 0 {
 				def.Program, err = logic.CompileGuard(nil, items[i].Path, def.Needs)
 			}
-			if err == nil && !def.Program.MatchesNeeds(def.Needs) {
-				err = errProgramNeedsMismatch
-			}
-			graph.Programs[i] = def.Program
 			if err != nil {
 				break
 			}
+			if !def.Program.MatchesNeeds(def.Needs) {
+				err = errProgramNeedsMismatch
+				break
+			}
+			graph.Programs[i] = def.Program
 		}
 	}
 	if err != nil {
 		return true, fmt.Errorf("%w: %w", ErrInvalidSpec, err)
 	}
 	n.logicSubtree, n.logicGraph, n.logicNames, n.logicMembers = true, graph, names, members
+	// Rollback-safe accounting: an already-installed root is only charged
+	// after the whole validating event succeeds (defBytesPending, committed
+	// by commitDefBytes and discarded by validate's reset on rejection); a
+	// root still under construction is discarded with its node on failure.
+	if e.nodes[root.view.ID] != nil {
+		e.defBytesPending += graph.WireBytes - prev
+	} else {
+		root.logicBytes += graph.WireBytes - prev
+	}
 	return true, nil
+}
+
+// commitDefBytes installs the staged definition-byte total of one fully
+// validated event onto its root.
+func (e *Engine) commitDefBytes(root ID) {
+	if r := e.nodes[root]; r != nil {
+		r.logicBytes += e.defBytesPending
+	}
+	e.defBytesPending = 0
 }
 
 // publishLogic propagates the validated logic-subtree flag of an accepted
@@ -605,6 +653,64 @@ func (e *Engine) retireLogicRoot(root *treeNode) {
 	}
 }
 
+// logicRoot climbs to the tree root of n (never nil for installed nodes).
+func logicRoot(n *treeNode) *treeNode {
+	r := n
+	for r.parent != nil {
+		r = r.parent
+	}
+	return r
+}
+
+// logicRecordOf builds the detached durable definition record of one logic
+// leaf from the engine's own cloned state; Needs is copied, so later caller
+// mutation of the returned Transition can never alias engine memory or
+// change what persistence stores.
+func logicRecordOf(n *treeNode) LogicDefinitionRecord {
+	rec := LogicDefinitionRecord{Root: n.view.Root, Node: n.view.ID, Name: n.logic.Name}
+	if n.logic.Needs != nil {
+		rec.Needs = append([]string(nil), n.logic.Needs...)
+	}
+	if src, ok := n.logic.Program.Source(); ok {
+		rec.If, rec.HasIf = src, true
+	}
+	return rec
+}
+
+// installLogicRecords appends the leaf's durable definition record and its
+// explicit created-node entry (root, parent, ordinal) to the transition's
+// logic projection, and latches the durable Delta bit exactly when the Add
+// carries or targets logic: newly staged logic (the node itself or its
+// subtree) OR a preexisting logic-bearing root branch (root.logicSubtree,
+// set at Submit/validate, never recomputed from counters or Changed). A
+// wholly legacy Add keeps its exact Created IDs but persists no logic rows.
+// Called from install for every installed node, so Submit and Add both
+// carry the exact engine-created identity list; legacy leaves contribute
+// only their Created entry.
+func installLogicRecords(n *treeNode, t *coreTransition) {
+	t.Logic.Created = append(t.Logic.Created, LogicCreatedNode{
+		Root: n.view.Root, Node: n.view.ID, Parent: n.view.Parent, Ordinal: n.view.Ordinal,
+	})
+	if n.logic != nil {
+		t.Logic.Definitions = append(t.Logic.Definitions, logicRecordOf(n))
+	}
+	if n.logic != nil || n.logicSubtree || logicRoot(n).logicSubtree {
+		t.Logic.Delta = true
+	}
+}
+
+// recordAddRoots records the DIRECT appended roots of one accepted Add at
+// their accepted parent ordinals. Persistence builds BatchAdditions and the
+// durable delta from this list alone; the full Created list (nested
+// descendants included) stays authoritative for update exclusion in memory.
+func recordAddRoots(t *coreTransition, staged []*treeNode) {
+	for _, c := range staged {
+		t.Logic.AddRoots = append(t.Logic.AddRoots, LogicCreatedNode{
+			Root: c.view.Root, Node: c.view.ID, Parent: c.view.Parent, Ordinal: c.view.Ordinal,
+		})
+	}
+}
+
 // decideLeaf runs at most one evaluation for a pending, cause-free leaf in
 // an open subtree. It first waits until every declared direct need is
 // terminal (design §4): an unresolved need returns with no state change,
@@ -656,11 +762,13 @@ func (e *Engine) decideLeaf(n *treeNode, t *coreTransition) bool {
 			r = reasonConditionFalse
 		}
 		n.view.Outcome = Outcome{State: StateSkipped, Code: r}
+		t.Logic.Decisions = append(t.Logic.Decisions, LogicDecisionRecord{Root: n.view.Root, Node: n.view.ID, State: StateSkipped, Reason: r})
 		e.terminal(n, StateSkipped, t)
 		return true
 	default:
 		n.decided = true
 		n.view.Outcome = Outcome{State: StateFailed, Code: codeConditionError}
+		t.Logic.Decisions = append(t.Logic.Decisions, LogicDecisionRecord{Root: n.view.Root, Node: n.view.ID, State: StateFailed, Reason: codeConditionError})
 		e.terminal(n, StateFailed, t)
 		return true
 	}
