@@ -448,10 +448,14 @@ func sessionsStatusProcessBlock(f sessionfacts.ActivityFacts, notes *[]string) s
 				p.Evidence += fmt.Sprintf(
 					"; session lock held by PID %d, so the holder process is alive",
 					f.Lock.PID)
+				*notes = append(*notes, fmt.Sprintf(
+					"host lock probe unknown for driver host %s",
+					cliout.Short(f.Driver.HostID)))
+			} else {
+				*notes = append(*notes, fmt.Sprintf(
+					"host lock probe unknown for driver host %s; process liveness could not be established",
+					cliout.Short(f.Driver.HostID)))
 			}
-			*notes = append(*notes, fmt.Sprintf(
-				"host lock probe unknown for driver host %s; process liveness could not be established",
-				cliout.Short(f.Driver.HostID)))
 		default:
 			p.Evidence = fmt.Sprintf(
 				"rush run driver marker: PID %d on host %s, host lock probe returned an unrecognized status",
@@ -461,10 +465,14 @@ func sessionsStatusProcessBlock(f sessionfacts.ActivityFacts, notes *[]string) s
 				p.Evidence += fmt.Sprintf(
 					"; session lock held by PID %d, so the holder process is alive",
 					f.Lock.PID)
+				*notes = append(*notes, fmt.Sprintf(
+					"host lock probe returned an unrecognized status for driver host %s",
+					cliout.Short(f.Driver.HostID)))
+			} else {
+				*notes = append(*notes, fmt.Sprintf(
+					"host lock probe returned an unrecognized status for driver host %s; process liveness could not be established",
+					cliout.Short(f.Driver.HostID)))
 			}
-			*notes = append(*notes, fmt.Sprintf(
-				"host lock probe returned an unrecognized status for driver host %s",
-				cliout.Short(f.Driver.HostID)))
 		}
 	case f.Lock.Kind == session.LockHeld:
 		p.Alive = true
