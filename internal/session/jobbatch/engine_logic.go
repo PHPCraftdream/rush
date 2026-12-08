@@ -15,20 +15,19 @@ import (
 // terminal states before capacity admission. Legacy subtrees without
 // definitions are never scanned or re-settled.
 
-// decisionInstrument carries an optional test-only per-evaluation work
-// budget override (positive budget routes decisions through
-// Program.EvaluateWithBudget) and an optional observation hook. The engine
-// field is nil in production, which means the default Program.Evaluate
-// ceiling and no observation.
+// decisionInstrument carries a test-only per-evaluation budget override
+// (positive budget routes through Program.EvaluateWithBudget) and an
+// optional observation hook; the engine field is nil in production.
 type decisionInstrument struct {
 	budget  int // test-only: per-evaluation evaluator work budget override
 	observe func(id ID, outcome logic.Outcome, reason string)
 	// Test-only work counters, all zero in production (the instrument is
 	// nil there). readyMoves/pendingMoves count ready/pending queue elements
-	// shifted by an insertion, removal or compaction move (the linear-drain
-	// proof); addScan counts staged children inspected by refreshAddLogic's
-	// pre-scan; factAppends counts terminal facts appended by terminal().
-	readyMoves, pendingMoves, addScan, factAppends int
+	// shifted by an insertion, removal or compaction move; addScan counts
+	// staged children inspected by refreshAddLogic's pre-scan; factAppends
+	// counts terminal facts appended by terminal(); compactReady/compactPending
+	// count slots visited by each queue's end-of-pass suffix compaction scan.
+	readyMoves, pendingMoves, addScan, factAppends, compactReady, compactPending int
 }
 
 // Decision outcomes the engine records on a leaf. Skipped leaves carry the
@@ -44,10 +43,9 @@ const (
 var errProgramNeedsMismatch = errors.New("jobbatch: compiled program needs do not match declared needs")
 
 // LogicLeaf builds one logic-bearing task leaf from an accepted P1
-// definition; it is the typed ingress boundary for decision specs (the
-// internal logic field is never serialized). ifSrc empty means no explicit
-// predicate — declared needs alone get the implicit success guard.
-// Compile failures are returned as typed *logic.Diagnostic spec errors.
+// definition; the typed ingress boundary for decision specs (the internal
+// logic field is never serialized). Empty ifSrc means declared needs alone
+// get the implicit success guard. Compile failures return typed spec errors.
 func LogicLeaf(name, ifSrc string, needs ...string) (Spec, error) {
 	var src *string
 	if ifSrc != "" {
@@ -113,18 +111,14 @@ func logicDefinitionBytes(defs []*logicDefinition) int {
 	return total
 }
 
-// refreshLogic validates and freezes the sibling graph for a batch node
-// from its direct definitions plus staged additions. direct is the caller's
-// aggregated "any direct definition" flag: the full Submit tree aggregates
-// during build and sets logicSubtree before this call, so a legacy node
-// (no logic subtree) is never scanned across its existing children - only
-// staged direct definitions can exist there, so only they are bound; a
-// staged nested subtree without direct definitions just promotes the flag.
-// A node already carrying logic is fully re-scanned only when direct
-// definitions exist. It never touches ancestor flags - publication-time
-// propagation belongs to publishLogic - and mutates nothing beyond the
-// node itself, and only on success. Errors are returned wrapped as spec
-// errors.
+// refreshLogic rebinds one node's frozen sibling graph from its direct
+// definitions plus staged additions. direct is the caller's aggregated
+// "any direct definition" flag: a legacy node (no logic subtree) is never
+// scanned across existing children - only staged direct definitions can
+// exist there. A node already carrying logic is re-scanned only when direct
+// definitions exist. It never touches ancestor flags (publication-time
+// propagation belongs to publishLogic), mutates only the node, and only on
+// success; errors return wrapped as spec errors.
 func (e *Engine) refreshLogic(n *treeNode, extra []*treeNode, direct bool) (bool, error) {
 	subtree := n.logic != nil || n.logicSubtree
 	for _, c := range extra {
@@ -159,15 +153,11 @@ func errSequentialLogic(path string) error {
 	return fmt.Errorf("%w: %w", ErrInvalidSpec, &logic.Diagnostic{Code: "not_yet_available", Feature: "sequential", Path: path})
 }
 
-// refreshAddLogic validates the logic impact of one Add before anything is
-// installed or the sequence advances. direct and subtree are the caller's
-// aggregation over the staged children from the existing staged-build loop,
-// so a legacy parent with no staged logic impact returns with no staged
-// scan, allocation or binder; only a possibly logic-bearing Add re-scans
-// staged children for the sequential rejection path. Direct definitions on
-// children of a sequential parent are rejected outright; a staged change
-// with no logic impact on a legacy parent short-circuits before the binder,
-// so legacy Adds never re-scan their staged children.
+// refreshAddLogic validates one Add's logic impact before anything is
+// installed: a legacy parent with no staged logic impact returns with no
+// staged scan, allocation or binder; only a possibly logic-bearing Add
+// re-scans staged children (for the sequential rejection path, and to
+// bind staged definitions).
 func (e *Engine) refreshAddLogic(n *treeNode, staged []*treeNode, direct, subtree bool) error {
 	if !n.logicSubtree && !direct && !subtree {
 		return nil
@@ -199,15 +189,11 @@ func (e *Engine) refreshAddLogic(n *treeNode, staged []*treeNode, direct, subtre
 // missing implicit guards, verifies each carried Program covers exactly its
 // declared needs, and installs the node's cache on success. Direct
 // definitions on children of a sequential batch are a typed
-// not_yet_available rejection: sequential position control is a later
-// feature lane.
-//
-// Definition bytes are accounted per ROOT, nested parents included: the
-// root's logicBytes holds the exact wire bytes of every installed sibling
-// graph, and each (re)bind charges the root with the delta over this
-// parent's previous graph, so cumulative Submit-plus-Add metadata can never
-// exceed logic.MaxDefinitionBytes even across parallel child batches
-// appended by later Adds. A failed bind charges nothing.
+// not_yet_available rejection. Definition bytes are accounted per ROOT:
+// the root's logicBytes holds the exact wire bytes of every installed
+// sibling graph, each (re)bind charging the delta over the previous graph,
+// so cumulative metadata can never exceed logic.MaxDefinitionBytes; a
+// failed bind charges nothing.
 func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 	if n.view.Mode == ModeSequential {
 		for _, c := range children {
@@ -322,15 +308,13 @@ func (e *Engine) settleDecideAdmit(t *coreTransition) {
 	e.admit(t)
 }
 
-// queueEntry is one leaf's slot in the persistent pending-decision queue.
-// The queue survives across Apply events: entries are installed once when
-// the leaf is accepted, ordered by (root submission rank, tree pre-order),
-// and removed only when the leaf can never be decided again (decided,
-// terminal, cause-latched, or its root is gone). The pending slice is the
-// sorted lifecycle set; its due subset is mirrored into ready in the same
-// order, and only ready entries are ever evaluated. A due entry owes
-// exactly one evaluation; an entry evaluated without progress goes dormant
-// until a wake targets it again.
+// queueEntry is one leaf's slot in the persistent pending queue: installed
+// once when the leaf is accepted, ordered by (root submission rank, tree
+// pre-order), removed only when the leaf can never be decided again. The
+// pending slice is the sorted lifecycle set; its due subset is mirrored
+// into ready in the same order and only ready entries are evaluated. A due
+// entry owes exactly one evaluation; one evaluated without progress goes
+// dormant until a wake targets it again.
 type queueEntry struct {
 	n    *treeNode
 	rank int
@@ -408,9 +392,8 @@ func (e *Engine) entryGone(n *treeNode) bool {
 
 // removeReady removes exactly the given entry from the ready subset and
 // clears its due flag with one binary search plus slice shift, decrementing
-// pendingDue exactly once. Pending membership and n.q are preserved: a
-// still-undecided leaf stays queued dormant until a later dueLeaf reinserts
-// it once.
+// pendingDue exactly once. Pending membership and n.q stay: a still-
+// undecided leaf remains queued dormant until a later dueLeaf reinserts it.
 func (e *Engine) removeReady(ent *queueEntry) {
 	if !ent.due {
 		return
@@ -423,8 +406,11 @@ func (e *Engine) removeReady(ent *queueEntry) {
 	e.pendingDue--
 	if e.draining {
 		// Drain owns the pass: nil this exact slot (membership was just
-		// verified) and let the pass compact once at its end.
+		// verified), track the lowest hole, compact the suffix once at end.
 		e.ready[i] = nil
+		if e.holeReady < 0 || i < e.holeReady {
+			e.holeReady = i
+		}
 		return
 	}
 	if e.decisions != nil {
@@ -437,10 +423,8 @@ func (e *Engine) removeReady(ent *queueEntry) {
 }
 
 // dequeue removes a leaf's entry from pending and, if still due, from ready
-// with one binary search plus slice shift each: exact, with no scan over
-// dormant entries. Called on decided/terminal/cause-latched leaves and on
-// Release; when removeReady already cleared the due flag it touches only
-// pending.
+// with one binary search plus slice shift each: exact, no scan over dormant
+// entries. Called on decided/terminal/cause-latched leaves and Release.
 func (e *Engine) dequeue(n *treeNode) {
 	ent := n.q
 	if ent == nil {
@@ -453,9 +437,12 @@ func (e *Engine) dequeue(n *treeNode) {
 		panic(fmt.Sprintf("engine: dequeue: exact entry for %s missing from pending queue (invariant violation)", ent.n.view.ID))
 	}
 	if e.draining {
-		// Drain owns its removals: nil this exact slot and compact once at
-		// the end of the pass.
+		// Drain owns its removals: nil this exact slot, track the lowest
+		// hole, and compact the suffix once at the end of the pass.
 		e.pending[i] = nil
+		if e.holePending < 0 || i < e.holePending {
+			e.holePending = i
+		}
 		return
 	}
 	if e.decisions != nil {
@@ -467,17 +454,44 @@ func (e *Engine) dequeue(n *treeNode) {
 	e.pending = e.pending[:j]
 }
 
-// compactQueue drops the drain pass's nil holes from the ready subset
-// (ready) or pending queue in place, preserving order, counting each real
-// element move against the queue's move counter, and truncates once.
+// compactQueue drops the drain pass's nil holes from the ready or pending
+// queue in place, preserving order, counting each real element move against
+// the queue's move counter and each visited slot against compactReady/
+// compactPending, then truncates once. Only the suffix from the pass's
+// lowest nilled slot is scanned; a tail hole (or no holes) scans nothing.
+// Revert ledger — mutation "always compact the whole queue" (drop the
+// first<0 and tail early-returns, scan from 0): first failing assertion is
+// TestEngineLogicDrainCompactScanBounded's tail-phase `compactPending-tail0
+// != 0`: correct code scans 0 (tail truncation), the mutation walks all
+// M+1 slots (65 for M=64, 1025 for M=1024). Head phase is invariant on
+// pending counters: hole at index 0, both visit M+1 slots and move exactly
+// M entries. Runtime red is UNVERIFIED (go test forbidden by this task).
 func (e *Engine) compactQueue(ready bool) {
 	q := &e.ready
+	hole := &e.holeReady
 	if !ready {
 		q = &e.pending
+		hole = &e.holePending
 	}
 	s := *q
-	j := 0
-	for i := range s {
+	first := *hole
+	if first < 0 {
+		return // no removals this pass: zero scan
+	}
+	if first == len(s)-1 {
+		s[first] = nil // tail hole: truncate without scanning
+		*q = s[:first]
+		return
+	}
+	j := first
+	for i := first; i < len(s); i++ {
+		if e.decisions != nil {
+			if ready {
+				e.decisions.compactReady++
+			} else {
+				e.decisions.compactPending++
+			}
+		}
 		if s[i] == nil {
 			continue
 		}
@@ -499,18 +513,13 @@ func (e *Engine) compactQueue(ready bool) {
 	*q = s[:j]
 }
 
-// decide closes decisions through the persistent pending-decision queue's
-// ready subset. The first pass evaluates exactly the due entries: leaves
-// newly installed by this event's Submit/Add, plus anything woken by the
-// event's own terminal facts (a no-logic Apply finds an empty ready set and
-// touches nothing). Every later pass is a deterministic wake closure: the
-// direct reverse-dependency consumers of each terminal fact of this event,
-// plus the undecided leaves of the subtree opening at the next position
-// under each sequential ancestor, in fact order. Decisions are monotone, so
-// each pass that wakes decides at least one previously undecided leaf and
-// the loop terminates. Dormant pending entries are never visited; terminal
-// and release paths dequeue their entries exactly instead of deferring a
-// prune pass.
+// decide closes decisions through the pending queue's ready subset. The
+// first pass evaluates exactly the due entries; every later pass is the
+// deterministic wake closure of this event's terminal facts (direct
+// reverse-dependency consumers, plus undecided leaves opening at the next
+// position under each sequential ancestor), in fact order. Decisions are
+// monotone, so each waking pass decides at least one undecided leaf and
+// the loop terminates; dormant entries are never visited.
 func (e *Engine) decide(t *coreTransition) {
 	if len(e.pending) == 0 {
 		return
@@ -528,18 +537,15 @@ func (e *Engine) decide(t *coreTransition) {
 	}
 }
 
-// drain runs one pass over the ready subset in order: it evaluates each due
-// leaf exactly once, dequeues decided/terminal/cause-latched entries, and
-// settles the affected roots so synthetic skip/error terminals cascade
-// upward before the next wake pass and before admission. Entries dequeued
-// mid-pass (by settle's terminals) are skipped via their nilled back-link;
-// each decided leaf is already in t.facts via terminal, feeding the next
-// pass's wake.
+// drain runs one pass over the ready subset in order: each due leaf is
+// evaluated exactly once, decided/terminal entries dequeued, affected
+// roots settled. Mid-pass dequeues are skipped via the nilled back-link;
+// each decided leaf is already in t.facts for the next pass's wake.
 func (e *Engine) drain(t *coreTransition) {
-	// One batch pass: removals nil their slots (exact membership search and
-	// its panic stay active, in both queues) and the pass compacts once at
-	// the end; each batch entry is consumed exactly once, order unchanged.
+	// One batch pass: removals nil slots (exact search + invariant panic
+	// stay active) and the lowest-hole suffix compacts once at pass end.
 	e.draining = true
+	e.holeReady, e.holePending = -1, -1
 	roots := []*treeNode{}
 	for i := 0; i < len(e.ready); i++ {
 		ent := e.ready[i]
@@ -587,10 +593,9 @@ func (e *Engine) drain(t *coreTransition) {
 }
 
 // wake marks the deterministic wake set of terminal facts due again, in
-// fact order (no map iteration chooses order): for each fact, its direct
-// consumers through the frozen sibling graph's reverse dependency index,
-// plus the undecided logic leaves of the subtree opening at the next live
-// position under each sequential ancestor.
+// fact order: each fact's direct consumers via the reverse dependency
+// index, plus the undecided logic leaves of the subtree opening at the
+// next live position under each sequential ancestor.
 func (e *Engine) wake(facts []*treeNode) {
 	var mark func(*treeNode)
 	mark = func(n *treeNode) {
@@ -737,15 +742,12 @@ func logicRecordOf(n *treeNode) LogicDefinitionRecord {
 }
 
 // installLogicRecords appends the leaf's durable definition record and its
-// explicit created-node entry (root, parent, ordinal) to the transition's
-// logic projection, and latches the durable Delta bit exactly when the Add
-// carries or targets logic: newly staged logic (the node itself or its
-// subtree) OR a preexisting logic-bearing root branch (root.logicSubtree,
-// set at Submit/validate, never recomputed from counters or Changed). A
-// wholly legacy Add keeps its exact Created IDs but persists no logic rows.
-// Called from install for every installed node, so Submit and Add both
-// carry the exact engine-created identity list; legacy leaves contribute
-// only their Created entry.
+// created-node entry to the transition's logic projection, latching the
+// durable Delta bit exactly when the Add carries or targets logic (newly
+// staged logic OR a preexisting logic-bearing root branch). A wholly legacy
+// Add keeps its exact Created IDs but persists no logic rows. Called from
+// install for every installed node, so Submit and Add both carry the exact
+// engine-created identity list.
 func installLogicRecords(n *treeNode, t *coreTransition) {
 	t.Logic.Created = append(t.Logic.Created, LogicCreatedNode{
 		Root: n.view.Root, Node: n.view.ID, Parent: n.view.Parent, Ordinal: n.view.Ordinal,
@@ -771,15 +773,11 @@ func recordAddRoots(t *coreTransition, staged []*treeNode) {
 }
 
 // decideLeaf runs at most one evaluation for a pending, cause-free leaf in
-// an open subtree. It first waits until every declared direct need is
-// terminal (design §4): an unresolved need returns with no state change,
-// no evaluator call and no observation. Only then is one frozen fact set
-// built and evaluated once — production through Program.Evaluate's default
-// 65536-work ceiling, a positive test-only instrument budget through
-// Program.EvaluateWithBudget. A false result skips with the Program's
-// reason, an evaluation error (including budget exhaustion) fails the leaf
-// unstarted, and true latches the decision so capacity rejection and retry
-// never re-evaluate.
+// an open subtree, waiting until every declared direct need is terminal
+// (no state change, evaluator call or observation before that). One frozen
+// fact set is then evaluated once. A false result skips with the Program's
+// reason, an evaluation error fails the leaf unstarted, and true latches
+// the decision so capacity rejection and retry never re-evaluate.
 func (e *Engine) decideLeaf(n *treeNode, t *coreTransition) bool {
 	if n.logic == nil || n.decided || n.view.State != StatePending || n.view.Cause != CauseNone || !e.decisionOpen(n) {
 		return false
