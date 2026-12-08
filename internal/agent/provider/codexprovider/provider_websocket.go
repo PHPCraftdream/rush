@@ -16,7 +16,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -519,13 +519,13 @@ func (o *transportObservation) noteTransport(sessionHash string) {
 	if o == nil {
 		return
 	}
-	note := promptcache.TransportObs{Transport: promptcache.TransportHTTP, At: time.Now()}
+	note := transportnote.TransportObs{Transport: transportnote.TransportHTTP, At: time.Now()}
 	if o.transport == transportWebSocket {
-		note = promptcache.TransportObsFromFrameAttrs(o.frame, note.At)
+		note = transportnote.TransportObsFromFrameAttrs(o.frame, note.At)
 	} else if o.fallback != "" {
-		note.Transport, note.FallbackReason = promptcache.TransportHTTPFallback, o.fallback
+		note.Transport, note.FallbackReason = transportnote.TransportHTTPFallback, o.fallback
 	}
-	promptcache.NoteTransport(sessionHash, note)
+	transportnote.NoteTransport(sessionHash, note)
 }
 
 // log emits the record; usage counters are the provider-reported ones, so a

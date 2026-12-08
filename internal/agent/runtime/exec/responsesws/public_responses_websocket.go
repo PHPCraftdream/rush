@@ -21,7 +21,7 @@ import (
 	"charm.land/fantasy/providers/openai"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -387,14 +387,14 @@ func logPublicResponsesFallback(ctx context.Context, conversation, reason string
 		slog.Debug("responses transport exchange", "provider", "openai", "session_hash", session.HashID(conversation), "transport", "http", "http_fallback_reason", reason)
 		return
 	}
-	promptcache.NoteTransport(session.HashID(conversation), promptcache.TransportObs{
-		Transport: promptcache.TransportHTTPFallback, FallbackReason: reason, At: time.Now(),
+	transportnote.NoteTransport(session.HashID(conversation), transportnote.TransportObs{
+		Transport: transportnote.TransportHTTPFallback, FallbackReason: reason, At: time.Now(),
 	})
 	slog.Debug("responses transport exchange", "provider", "openai", "session_hash", session.HashID(conversation), "transport", "http", "http_fallback_reason", reason)
 }
 
 func logPublicResponsesExchange(conversation string, conn *nettransport.ResponsesWSConn, recovered bool) {
-	promptcache.NoteTransport(session.HashID(conversation), promptcache.TransportObsFromFrameAttrs(conn.FrameAttrs(), time.Now()))
+	transportnote.NoteTransport(session.HashID(conversation), transportnote.TransportObsFromFrameAttrs(conn.FrameAttrs(), time.Now()))
 	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		return
 	}

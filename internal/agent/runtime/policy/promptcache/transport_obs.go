@@ -2,111 +2,11 @@ package promptcache
 
 import (
 	"log/slog"
-	"sync"
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 )
-
-// Transport names carried by TransportObs and the INFO cache request line.
-const (
-	TransportWebSocket    = "websocket"
-	TransportHTTPFallback = "http_fallback"
-	TransportHTTP         = "http"
-)
-
-// TransportObs is the per-request transport side note a provider leaves while
-// handling one exchange, so the agent's cache usage line can join the cache
-// outcome with the transport facts of the same request.
-type TransportObs struct {
-	Transport      string
-	ExchangeSeq    int64
-	ConnAgeMs      int64
-	FallbackReason string
-	At             time.Time
-}
-
-// transportNotes mirrors CacheObs: one mutex, one bounded map keyed by session
-// hash, drop-oldest past the cap but never the session being written.
-var transportNotes = struct {
-	mu    sync.Mutex
-	sides map[string]TransportObs
-}{sides: map[string]TransportObs{}}
-
-// NoteTransport stores the transport side note for a session. The map is
-// bounded: past CacheObsMaxSessions the oldest entry goes, never the one just
-// written.
-func NoteTransport(sessionHash string, t TransportObs) {
-	transportNotes.mu.Lock()
-	defer transportNotes.mu.Unlock()
-	transportNotes.sides[sessionHash] = t
-	if len(transportNotes.sides) > CacheObsMaxSessions {
-		oldestKey := ""
-		var oldest time.Time
-		for k, v := range transportNotes.sides {
-			if k == sessionHash {
-				continue
-			}
-			if oldestKey == "" || v.At.Before(oldest) {
-				oldestKey, oldest = k, v.At
-			}
-		}
-		delete(transportNotes.sides, oldestKey)
-	}
-}
-
-// TakeTransport consumes the session's transport side note. The second result
-// is false when no note was left, and the note is removed either way so a
-// later request of the same session cannot inherit these facts.
-func TakeTransport(sessionHash string) (TransportObs, bool) {
-	transportNotes.mu.Lock()
-	defer transportNotes.mu.Unlock()
-	t, ok := transportNotes.sides[sessionHash]
-	delete(transportNotes.sides, sessionHash)
-	return t, ok
-}
-
-// ResetTransportNotesForTest clears the side note map (test seam).
-func ResetTransportNotesForTest() {
-	transportNotes.mu.Lock()
-	transportNotes.sides = map[string]TransportObs{}
-	transportNotes.mu.Unlock()
-}
-
-// TransportNotesSessions reports the number of tracked sessions (test seam).
-func TransportNotesSessions() int {
-	transportNotes.mu.Lock()
-	defer transportNotes.mu.Unlock()
-	return len(transportNotes.sides)
-}
-
-// FrameCounter reads an integer log attr from a FrameAttrs-style slice. A
-// missing key or an unexpected value type reads as zero.
-func FrameCounter(attrs []any, key string) int64 {
-	for i := 0; i+1 < len(attrs); i += 2 {
-		if k, _ := attrs[i].(string); k != key {
-			continue
-		}
-		switch v := attrs[i+1].(type) {
-		case int64:
-			return v
-		case int:
-			return int64(v)
-		}
-	}
-	return 0
-}
-
-// TransportObsFromFrameAttrs builds the websocket side note from a
-// FrameAttrs() slice, extracting exchange_seq and conn_age_ms.
-func TransportObsFromFrameAttrs(attrs []any, at time.Time) TransportObs {
-	return TransportObs{
-		Transport:   TransportWebSocket,
-		ExchangeSeq: FrameCounter(attrs, "exchange_seq"),
-		ConnAgeMs:   FrameCounter(attrs, "conn_age_ms"),
-		At:          at,
-	}
-}
 
 // Cache evidence labels for the INFO cache request line: a positive provider-
 // reported cache read is "reported"; a zero read proven explicit by the
@@ -151,7 +51,7 @@ type CacheRequestLog struct {
 	Model        string
 	PreparedAt   time.Time
 	Prev         *CacheRequestObs
-	Transport    TransportObs
+	Transport    transportnote.TransportObs
 	HasTransport bool
 	PromptTokens int64
 	CachedTokens int64
@@ -162,7 +62,7 @@ type CacheRequestLog struct {
 // carries no prompt or message content: session hash, model, idle seconds when
 // known, transport facts, and the provider-reported token counters.
 func LogCacheRequest(l CacheRequestLog) {
-	transport := TransportHTTP
+	transport := transportnote.TransportHTTP
 	attrs := []any{"session_hash", l.SessionHash, "model", l.Model}
 	if idle, ok := CacheIdleSeconds(l.PreparedAt, l.Prev); ok {
 		attrs = append(attrs, "idle_s", idle)
@@ -174,7 +74,7 @@ func LogCacheRequest(l CacheRequestLog) {
 	if l.HasTransport {
 		// A websocket note always carries both counters: a known zero (first
 		// exchange, brand-new connection) is a fact, not a missing one.
-		if l.Transport.Transport == TransportWebSocket {
+		if l.Transport.Transport == transportnote.TransportWebSocket {
 			attrs = append(attrs, "exchange_seq", l.Transport.ExchangeSeq, "conn_age_ms", l.Transport.ConnAgeMs)
 		}
 		if l.Transport.FallbackReason != "" {

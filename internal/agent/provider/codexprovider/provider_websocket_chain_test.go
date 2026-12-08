@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
 )
@@ -174,8 +174,8 @@ func obsContext(conversation string) context.Context {
 // `slog.Default().Enabled(ctx, slog.LevelDebug)` early return makes
 // `require.True(t, ok)` on TakeTransport fail first.
 func TestTransportObservation_NotesSideChannelWithDebugDisabled(t *testing.T) {
-	promptcache.ResetTransportNotesForTest()
-	t.Cleanup(promptcache.ResetTransportNotesForTest)
+	transportnote.ResetTransportNotesForTest()
+	t.Cleanup(transportnote.ResetTransportNotesForTest)
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -184,9 +184,9 @@ func TestTransportObservation_NotesSideChannelWithDebugDisabled(t *testing.T) {
 	obs.useWebSocket(&obsFrameConn{attrs: []any{"exchange_seq", 3, "conn_age_ms", int64(12_000)}})
 	require.NotContains(t, output.String(), "responses transport exchange", "DEBUG is off, no record")
 	obs.log(obsContext("conv-a"))
-	note, ok := promptcache.TakeTransport(session.HashID("conv-a"))
+	note, ok := transportnote.TakeTransport(session.HashID("conv-a"))
 	require.True(t, ok, "the side note must be left even with DEBUG disabled")
-	require.Equal(t, promptcache.TransportWebSocket, note.Transport)
+	require.Equal(t, transportnote.TransportWebSocket, note.Transport)
 	require.EqualValues(t, 3, note.ExchangeSeq)
 	require.EqualValues(t, 12_000, note.ConnAgeMs)
 	require.Empty(t, note.FallbackReason)
@@ -195,9 +195,9 @@ func TestTransportObservation_NotesSideChannelWithDebugDisabled(t *testing.T) {
 	obs = newTransportObservation("m")
 	obs.useWebSocket(obsStubConnNoAttrs{})
 	obs.log(obsContext("conv-a"))
-	note, ok = promptcache.TakeTransport(session.HashID("conv-a"))
+	note, ok = transportnote.TakeTransport(session.HashID("conv-a"))
 	require.True(t, ok)
-	require.Equal(t, promptcache.TransportWebSocket, note.Transport)
+	require.Equal(t, transportnote.TransportWebSocket, note.Transport)
 	require.Zero(t, note.ExchangeSeq)
 	require.Zero(t, note.ConnAgeMs)
 }
@@ -209,8 +209,8 @@ func TestTransportObservation_NotesSideChannelWithDebugDisabled(t *testing.T) {
 // `require.Equal(t, record["http_fallback_reason"], ...)` comparison below
 // fails first.
 func TestTransportObservation_SideNoteMatchesDebugRecord(t *testing.T) {
-	promptcache.ResetTransportNotesForTest()
-	t.Cleanup(promptcache.ResetTransportNotesForTest)
+	transportnote.ResetTransportNotesForTest()
+	t.Cleanup(transportnote.ResetTransportNotesForTest)
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -231,7 +231,7 @@ func TestTransportObservation_SideNoteMatchesDebugRecord(t *testing.T) {
 	obs.log(obsContext("conv-b"))
 	record := debugRecord()
 	require.NotNil(t, record)
-	note, ok := promptcache.TakeTransport(session.HashID("conv-b"))
+	note, ok := transportnote.TakeTransport(session.HashID("conv-b"))
 	require.True(t, ok)
 	require.Equal(t, record["transport"], note.Transport)
 	require.Equal(t, record["session_hash"], session.HashID("conv-b"))
@@ -244,9 +244,9 @@ func TestTransportObservation_SideNoteMatchesDebugRecord(t *testing.T) {
 	obs.log(obsContext("conv-c"))
 	record = debugRecord()
 	require.NotNil(t, record)
-	note, ok = promptcache.TakeTransport(session.HashID("conv-c"))
+	note, ok = transportnote.TakeTransport(session.HashID("conv-c"))
 	require.True(t, ok)
-	require.Equal(t, promptcache.TransportHTTPFallback, note.Transport)
+	require.Equal(t, transportnote.TransportHTTPFallback, note.Transport)
 	require.Equal(t, record["http_fallback_reason"], note.FallbackReason)
 	require.Equal(t, "acquire_failed", note.FallbackReason)
 	require.Zero(t, note.ExchangeSeq)
@@ -257,9 +257,9 @@ func TestTransportObservation_SideNoteMatchesDebugRecord(t *testing.T) {
 	obs.log(obsContext("conv-d"))
 	record = debugRecord()
 	require.NotNil(t, record)
-	note, ok = promptcache.TakeTransport(session.HashID("conv-d"))
+	note, ok = transportnote.TakeTransport(session.HashID("conv-d"))
 	require.True(t, ok)
-	require.Equal(t, promptcache.TransportHTTP, note.Transport)
+	require.Equal(t, transportnote.TransportHTTP, note.Transport)
 	require.Empty(t, note.FallbackReason)
 }
 
@@ -277,8 +277,8 @@ func TestTransportObservation_SideNoteMatchesDebugRecord(t *testing.T) {
 // the later normal-turn assertion still passes, so the failing line points
 // at the guard, not the fixture.
 func TestTransportObservation_TitleContextLeavesNoSideNoteNormalTurnStillDoes(t *testing.T) {
-	promptcache.ResetTransportNotesForTest()
-	t.Cleanup(promptcache.ResetTransportNotesForTest)
+	transportnote.ResetTransportNotesForTest()
+	t.Cleanup(transportnote.ResetTransportNotesForTest)
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -299,7 +299,7 @@ func TestTransportObservation_TitleContextLeavesNoSideNoteNormalTurnStillDoes(t 
 	titleObs := newTransportObservation("m")
 	titleCtx := context.WithValue(obsContext("conv-title"), cliprovider.TitleGenerationContextKey, true)
 	titleObs.log(titleCtx)
-	_, ok := promptcache.TakeTransport(session.HashID("conv-title"))
+	_, ok := transportnote.TakeTransport(session.HashID("conv-title"))
 	require.False(t, ok, "a title-context obs.log must not publish a transport note for the session")
 	require.True(t, debugRecordPresent(), "the DEBUG record must still be emitted for title context")
 
@@ -308,8 +308,8 @@ func TestTransportObservation_TitleContextLeavesNoSideNoteNormalTurnStillDoes(t 
 	turnObs := newTransportObservation("m")
 	turnObs.useWebSocket(&obsFrameConn{attrs: []any{"exchange_seq", 2}})
 	turnObs.log(obsContext("conv-title"))
-	note, ok := promptcache.TakeTransport(session.HashID("conv-title"))
+	note, ok := transportnote.TakeTransport(session.HashID("conv-title"))
 	require.True(t, ok, "a normal turn context must still leave the transport note")
-	require.Equal(t, promptcache.TransportWebSocket, note.Transport)
+	require.Equal(t, transportnote.TransportWebSocket, note.Transport)
 	require.True(t, debugRecordPresent())
 }

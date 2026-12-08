@@ -1,4 +1,4 @@
-package promptcache
+package transportnote
 
 import (
 	"strconv"
@@ -45,11 +45,11 @@ func TestTransportNotes_BehaviorTable(t *testing.T) {
 			// first.
 			name: "bounded eviction drops the oldest other entry",
 			run: func(t *testing.T) {
-				for i := 0; i < CacheObsMaxSessions; i++ {
+				for i := 0; i < MaxSessions; i++ {
 					NoteTransport("k"+strconv.Itoa(i), TransportObs{At: time.Unix(int64(i), 0)})
 				}
 				NoteTransport("fresh", TransportObs{At: time.Unix(10_000, 0)})
-				require.LessOrEqual(t, TransportNotesSessions(), CacheObsMaxSessions, "the map must stay capped")
+				require.LessOrEqual(t, TransportNotesSessions(), MaxSessions, "the map must stay capped")
 				got, ok := TakeTransport("fresh")
 				require.True(t, ok, "the session being written is never the eviction victim")
 				require.Equal(t, TransportObs{At: time.Unix(10_000, 0)}, got)
@@ -66,7 +66,7 @@ func TestTransportNotes_BehaviorTable(t *testing.T) {
 				// The map is full, so writing a NEW key triggers the eviction
 				// pass; the written session carries the oldest At of all, so
 				// only the skip of the written key keeps it alive.
-				for i := 0; i < CacheObsMaxSessions; i++ {
+				for i := 0; i < MaxSessions; i++ {
 					NoteTransport("k"+strconv.Itoa(i), TransportObs{At: time.Unix(int64(i+2), 0)})
 				}
 				NoteTransport("survivor", TransportObs{Transport: TransportWebSocket, ExchangeSeq: 7, At: time.Unix(1, 0)})
@@ -75,7 +75,7 @@ func TestTransportNotes_BehaviorTable(t *testing.T) {
 				require.EqualValues(t, 7, got.ExchangeSeq)
 				_, ok = TakeTransport("k0")
 				require.False(t, ok, "the oldest other entry went instead")
-				require.Equal(t, CacheObsMaxSessions-1, TransportNotesSessions())
+				require.Equal(t, MaxSessions-1, TransportNotesSessions())
 			},
 		},
 		{
@@ -125,7 +125,7 @@ func TestTransportNotes_ConcurrentNoteTakeSafe(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
-	require.LessOrEqual(t, TransportNotesSessions(), CacheObsMaxSessions)
+	require.LessOrEqual(t, TransportNotesSessions(), MaxSessions)
 }
 
 // Hand trace: after Reset the map is empty; a Take reports false. Mutation
