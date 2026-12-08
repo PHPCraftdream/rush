@@ -15,11 +15,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openai"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -234,7 +236,7 @@ func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, erro
 	request := original.Clone(original.Context())
 	request.Header = c.requestHeaders(original.Header, policy, attempt)
 	fallback := func(reason string) (*http.Response, error) {
-		logPublicResponsesFallback(conversation, reason)
+		logPublicResponsesFallback(original.Context(), conversation, reason, attempt)
 		if c.manager.Closed() {
 			return nil, errors.New("responses websocket: owner closed")
 		}
@@ -373,12 +375,26 @@ func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, erro
 }
 
 // logPublicResponsesFallback and logPublicResponsesExchange emit the same
-// transport fields the Codex provider reports, so turns can be compared.
-func logPublicResponsesFallback(conversation, reason string) {
+// transport fields the Codex provider reports, so turns can be compared. Both
+// also leave the promptcache transport side note before any DEBUG output or
+// suppression, so the agent's INFO cache line can join these facts — but only
+// for a TURN's own streaming exchange: title generation shares the session id
+// (and may take an earlier fallback such as policy_http before the ineligible
+// check), and its fallback must not replace a note the turn left or left
+// behind for its later usage line.
+func logPublicResponsesFallback(ctx context.Context, conversation, reason string, attempt *publicResponsesAttempt) {
+	if attempt == nil || !attempt.stream || ctx.Value(cliprovider.TitleGenerationContextKey) == true {
+		slog.Debug("responses transport exchange", "provider", "openai", "session_hash", session.HashID(conversation), "transport", "http", "http_fallback_reason", reason)
+		return
+	}
+	transportnote.NoteTransport(session.HashID(conversation), transportnote.TransportObs{
+		Transport: transportnote.TransportHTTPFallback, FallbackReason: reason, At: time.Now(),
+	})
 	slog.Debug("responses transport exchange", "provider", "openai", "session_hash", session.HashID(conversation), "transport", "http", "http_fallback_reason", reason)
 }
 
 func logPublicResponsesExchange(conversation string, conn *nettransport.ResponsesWSConn, recovered bool) {
+	transportnote.NoteTransport(session.HashID(conversation), transportnote.TransportObsFromFrameAttrs(conn.FrameAttrs(), time.Now()))
 	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		return
 	}

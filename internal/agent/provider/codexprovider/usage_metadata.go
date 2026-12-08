@@ -31,3 +31,11 @@ func (m *UsageMetadata) UnmarshalJSON(data []byte) error {
 	*m = UsageMetadata(parsed)
 	return nil
 }
+
+// ReportsExplicitZeroCacheRead implements promptcache's explicitZeroEvidence:
+// only an actual cached_tokens field with value 0 proves a reported zero. The
+// receiver-nil check keeps a typed-nil metadata entry from proving anything,
+// matching the prior inline check in promptcache.ObservedCacheReadTokens.
+func (m *UsageMetadata) ReportsExplicitZeroCacheRead() bool {
+	return m != nil && m.CachedTokens != nil && *m.CachedTokens == 0
+}
