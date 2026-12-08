@@ -242,7 +242,7 @@ func TestAPIClientWaitStopsOnAHeldQuestionAndAnswerResumes(t *testing.T) {
 // production listener and consumes the hello frame.
 func (f *batchFixture) dialWS(t *testing.T, token string) *websocket.Conn {
 	t.Helper()
-	conn, response, err := dialServeWS(t, "ws"+strings.TrimPrefix(f.base, "http"), token)
+	conn, response, err := dialServeWS(t, "ws"+strings.TrimPrefix(f.base, "http"), token) //nolint:bodyclose // gorilla upgrade responses carry no body
 	require.NoError(t, err, "%v", response)
 	t.Cleanup(func() { _ = conn.Close() })
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))

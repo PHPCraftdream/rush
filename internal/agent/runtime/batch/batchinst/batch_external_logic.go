@@ -550,22 +550,22 @@ func walkTypedControlNode(raw []byte, path string, mode typedControlMode) (bool,
 		if !allowed[key] {
 			return true, &logic.Diagnostic{Code: "unknown_field", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
 		}
-		switch {
-		case key == "task":
+		switch key {
+		case "task":
 			taskSeen = true
 			if mode == typedControlWrapper {
 				if _, err := walkTypedTaskLogicNode(node[key]); err != nil {
 					return true, err
 				}
 			}
-		case key == "batch":
+		case "batch":
 			batchSeen = true
 			if mode == typedControlWrapper {
 				if _, err := walkTypedControlNode(node[key], joinTypedControlPath(path, key), typedControlBatch); err != nil {
 					return true, err
 				}
 			}
-		case key == "items":
+		case "items":
 			var children []json.RawMessage
 			if err := json.Unmarshal(node[key], &children); err != nil {
 				return false, nil // shape error belongs to the struct decoder
