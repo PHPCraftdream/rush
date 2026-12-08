@@ -74,47 +74,74 @@ func TestRuntimeCommitDecisionStartAfterPublication(t *testing.T) {
 	t.Parallel()
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
+	var mu sync.Mutex
+	var settledHead uint64
+	// The hook cannot close over r (declared by the same statement), but it
+	// only runs after Submit, by which time owner is set.
+	var owner *Runner
 	r, e, _, ctx := runtimeTestCommitNew(t, func(_ context.Context, tr Transition) error {
 		if tr.Event.Type == EventSettled {
 			entered <- struct{}{}
+			// Capture the exact feed.head watermark under feed.mu while
+			// this hook blocks and BEFORE this transition publishes: each
+			// publication appends at least its primary record, so head has
+			// not yet advanced past this watermark.
+			mu.Lock()
+			owner.feed.mu.Lock()
+			settledHead = owner.feed.head
+			owner.feed.mu.Unlock()
+			mu.Unlock()
 			<-release
 		}
 		return nil
 	})
+	owner = r
 	b := runtimeTestSubmit(t, ctx, r, "r", runtimeTestBatch(ModeParallel, NotifyAll,
 		logicTestTask("g"), logicTestTask("cd", "g")))
 	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
 	a.report(Result{State: StateCompleted})
 	runtimeTestReceive(t, ctx, entered)
-	// Synchronous dispatch-boundary oracle, no timing window and no shared
-	// global: dispatchProbe runs inside dispatchStart on THIS runner's owner
-	// loop. While this test holds release closed the loop is parked inside
-	// the commit hook, so any pre-publication dispatch would be observed
-	// with the release still open at the dispatch boundary itself; a
-	// legitimate post-publication dispatch observes the closed release,
-	// because close(release) happens-before the hook returns and therefore
-	// happens-before dispatchStart.
-	var mu sync.Mutex
+	// Synchronous publication oracle, no channel sampling and no timing
+	// window: dispatchProbe runs at the dispatchStart boundary on THIS
+	// runner's owner loop and reads the durable publication watermark
+	// (feed.head, advanced by publish→appendRecords under feed.mu, the same
+	// mutex publication itself uses) under the same feed.mu. While the loop
+	// is parked in the commit hook, settledHead is the pre-publication
+	// watermark; a dispatch moved to immediately before publication (before
+	// appendRecords) observes head == settledHead — no record appended, no
+	// advance — and fails right here; the legitimate post-publication
+	// dispatch observes head > settledHead because appendRecords happens-
+	// before dispatchStart inside publish and this transition appends at
+	// least its primary record.
 	var observed []Launch
 	r.dispatchProbe = func(l Launch) {
+		r.feed.mu.Lock()
+		head := r.feed.head
+		r.feed.mu.Unlock()
 		mu.Lock()
 		defer mu.Unlock()
-		select {
-		case <-release:
-			observed = append(observed, l)
-		default:
-			t.Errorf("logical Start %s dispatched before publication", l.ID)
+		if head <= settledHead {
+			t.Errorf("logical Start %s dispatched before publication (head %d, watermark %d)", l.ID, head, settledHead)
 		}
+		observed = append(observed, l)
 	}
 	close(release)
 	accepted := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
 	if accepted.launch.ID != "r.2" {
 		t.Fatalf("consumer launch %+v", accepted.launch)
 	}
+	// Copy/validate the observation and watermark under the lock, then
+	// unlock BEFORE any Finish/Wait: the Settled commit hook of a later
+	// transition re-enters mu, so holding mu across runtimeTestFinish would
+	// deadlock the owner loop against this goroutine.
 	mu.Lock()
-	defer mu.Unlock()
-	if len(observed) != 1 || observed[0].ID != "r.2" {
-		t.Fatalf("dispatch observations %+v", observed)
+	count, firstID := len(observed), ID("")
+	if count == 1 {
+		firstID = observed[0].ID
+	}
+	mu.Unlock()
+	if count != 1 || firstID != "r.2" {
+		t.Fatalf("dispatch observations %d (first %s), want exactly r.2", count, firstID)
 	}
 	runtimeTestFinish(t, ctx, r, accepted, StateCompleted)
 	require.Equal(t, StateCompleted, runtimeTestWait(t, ctx, b).State)
