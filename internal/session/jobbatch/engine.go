@@ -22,8 +22,7 @@ type Engine struct {
 	generation      map[string]uint64
 	blocked         map[string]uint64
 
-	// walkInstrument observes the size of each root-forest walk per Apply.
-	// It is nil in production; only in-package tests install it.
+	// walkInstrument observes the size of each root-forest walk per Apply; nil in production, tests only.
 	walkInstrument  func(source string, roots int)
 	decisions       *decisionInstrument // Test-only evaluator budget override + observe hook; nil in production.
 	logicLive       []*treeNode         // Live roots carrying logic, insertion order.
@@ -31,6 +30,7 @@ type Engine struct {
 	ready           []*queueEntry       // Due subset of pending, same order; Apply evaluates exactly these.
 	pendingDue      int                 // Queue entries currently due for one evaluation (= len(ready)).
 	defBytesPending int                 // Staged definition-byte charge of the event being validated; committed only on success.
+	draining        bool                // True while drain owns the consumed ready batch (removals are flag-only).
 }
 
 // NewEngine validates and takes a detached copy of the scheduling limits.
@@ -147,7 +147,6 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 		e.generation[ev.Group]++
 	case EventRelease:
 		n.released = true
-		e.retireLogicRoot(n)
 		e.remove(n)
 		e.released[ev.Root] = true
 	}
@@ -190,12 +189,11 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 	return t.Transition, nil
 }
 
-// retireSettledRoots moves terminal roots out of the live scheduling slice
-// at the end of an Apply, after their settlement transition, notices and
+// retireSettledRoots moves terminal roots out of the live scheduling slice at
+// the end of an Apply, after their settlement transition, notices and
 // child-before-parent changed views were constructed. e.roots keeps every
 // retained root exactly as before; only the scheduling walks use live. The
-// in-place filter preserves order and translates the round-robin cursor so
-// the next scan starts at the same surviving root as before retirement.
+// in-place filter preserves order and translates the round-robin cursor.
 func (e *Engine) retireSettledRoots() {
 	if len(e.live) == 0 {
 		return
@@ -227,8 +225,7 @@ func (e *Engine) retireSettledRoots() {
 	e.logicLive = logicLive
 }
 
-// dropTaskPayloads releases Engine ownership of task payloads. Payload is
-// never a view field, so View and Snapshot observables are unchanged.
+// dropTaskPayloads releases Engine ownership of task payloads; Payload is never a view field.
 func (e *Engine) dropTaskPayloads() {
 	for _, n := range e.nodes {
 		if n.task != nil {
@@ -541,6 +538,9 @@ func (e *Engine) terminal(n *treeNode, s State, t *coreTransition) {
 	// reverse index on f.logic != nil, so they never evaluate a consumer.
 	root := e.nodes[n.view.Root]
 	if root != nil && root.logicSubtree {
+		if e.decisions != nil {
+			e.decisions.factAppends++
+		}
 		t.facts = append(t.facts, n)
 	}
 	t.change(n)
@@ -764,7 +764,7 @@ func (e *Engine) selectNotices(t *coreTransition) {
 	}
 }
 
-// View returns a detached view of an unreleased node.
+// View returns a detached view of an unreleased node (payload-free).
 func (e *Engine) View(id ID) (NodeView, bool) {
 	n, ok := e.nodes[id]
 	if !ok {

@@ -249,15 +249,15 @@ func (s *BatchStore) reserveIdentityTx(ctx context.Context, p BatchReservation, 
 		if live.RunnerID != p.RunnerID {
 			return BatchReservationResult{}, ErrBatchRunnerMismatch
 		}
-		// Live attach ALWAYS verifies the stored logic image in BOTH
-		// directions: the private payload is not part of the spec hash, so a
-		// legacy replay must not attach a logic root and vice versa. Matches
-		// reuse the image (never re-INSERT; replayed decisions are dropped).
+		// Live attach ALWAYS verifies the stored logic image in BOTH directions
+		// (the private payload is not part of the spec hash): the Submit replay
+		// is compared against the ORIGINAL Submit's definitions (Add-delta nodes
+		// excluded), so an identical Submit replay after a logic Add attaches.
 		image, imgErr := q.ReadBatchLogicImage(ctx, p.Owner, root)
 		if imgErr != nil {
 			return BatchReservationResult{}, imgErr
 		}
-		if !db.BatchLogicDefinitionsMatch(image, p.Definitions) {
+		if !db.BatchLogicSubmitDefinitionsMatch(image, p.Definitions) {
 			return BatchReservationResult{}, ErrBatchInputMismatch
 		}
 		p.Definitions, p.Decisions = nil, nil

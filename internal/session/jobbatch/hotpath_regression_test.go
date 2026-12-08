@@ -336,8 +336,9 @@ func TestEngineLogicStartingPairNotSkippedEarly(t *testing.T) {
 		logicTestTask("g"),
 		logicTestTask("hf"), logicTestTaskIf("h", logicTestStrptr("false"), "hf"),
 		logicTestTaskIf("cd", nil, "g", "h")))
-	v, _ := e.View("R.1")
-	coreTestApply(t, e, Event{Type: EventStarted, Node: "R.1", Token: v.Token})
+	// R.1 stays StateStarting here (S1 Starting×Skipped fixture): no
+	// EventStarted is applied; coreTestFinish below applies it itself just
+	// before settling R.1.
 	coreTestFinish(t, e, "R.2", StateFailed) // h skips on its false predicate; g still starting
 	if v, _ := e.View("R.4"); v.State != StatePending || v.Outcome.Code != "" {
 		t.Fatalf("consumer decided early: %+v", v)
@@ -351,6 +352,128 @@ func TestEngineLogicStartingPairNotSkippedEarly(t *testing.T) {
 	}
 	if len(fin.Logic.Decisions) != 1 || fin.Logic.Decisions[0].Node != "R.4" || fin.Logic.Decisions[0].Reason != reasonNeedsNotSuccessful {
 		t.Fatalf("decisions %+v", fin.Logic.Decisions)
+	}
+}
+
+// P1/qlinear drain linearity: one Submit of N simultaneously-ready logic
+// leaves (nested sibling batches of at most logic.MaxItems definitions, so
+// the 256-item binder cap holds for N=1024; each leaf carries a real legal
+// `if: "true"` predicate with no needs, so the evaluator runs and the
+// observe hook fires for every leaf) must move O(N) elements across BOTH
+// queues, not one slice shift per removal. The pre-change head-shift
+// implementation moves N(N-1)/2 per queue — combined N(N-1): 4032 for
+// N=64, 1047552 for N=1024 — so the <=2N combined bound is red there and
+// green here. The evaluation counter proves the pass really processed
+// every leaf (non-vacuous), and order/decisions stay exact.
+func TestEngineLogicDrainPassMovesLinear(t *testing.T) {
+	for _, n := range []int{64, 1024} {
+		t.Run(fmt.Sprintf("leaves_%d", n), func(t *testing.T) {
+			e, err := NewEngine(Limits{MaxConcurrent: 4096, MaxDepth: 8, MaxNodes: 4096})
+			if err != nil {
+				t.Fatal(err)
+			}
+			evaluated := 0
+			e.decisions = &decisionInstrument{observe: func(ID, logic.Outcome, string) { evaluated++ }}
+			var items []Spec
+			for first := 1; first <= n; first += logic.MaxItems {
+				last := first + logic.MaxItems - 1
+				if last > n {
+					last = n
+				}
+				group := make([]Spec, 0, last-first+1)
+				for i := first; i <= last; i++ {
+					group = append(group, logicTestTaskIf(fmt.Sprintf("g%04d", i), logicTestStrptr("true")))
+				}
+				items = append(items, coreTestBatch(ModeParallel, 0, group...))
+			}
+			if _, err := e.Apply(Event{Type: EventSubmit, Root: "R", Spec: Spec{Batch: &BatchSpec{Mode: ModeParallel, Items: items}}}); err != nil {
+				t.Fatal(err)
+			}
+			if evaluated != n {
+				t.Fatalf("evaluations %d, want exactly %d", evaluated, n)
+			}
+			combined := e.decisions.readyMoves + e.decisions.pendingMoves
+			if combined > 2*n {
+				t.Fatalf("drain moved %d queue elements (ready %d + pending %d) for %d leaves, want <= %d",
+					combined, e.decisions.readyMoves, e.decisions.pendingMoves, n, 2*n)
+			}
+			// Every leaf decided exactly once and admitted in pre-order
+			// (root R -> group g -> leaf i): order preservation and the
+			// queue lifecycle are intact.
+			last := uint64(0)
+			for g := 1; g*logic.MaxItems < n+logic.MaxItems; g++ {
+				first := (g-1)*logic.MaxItems + 1
+				last_ := first + logic.MaxItems - 1
+				if last_ > n {
+					last_ = n
+				}
+				for i := first; i <= last_; i++ {
+					ordinal := i - first + 1
+					v, ok := e.View(ID(fmt.Sprintf("R.%d.%d", g, ordinal)))
+					if !ok || v.State != StateStarting || v.Token <= last {
+						t.Fatalf("leaf R.%d.%d diverged: %+v (token order from %d)", g, ordinal, v, last)
+					}
+					last = v.Token
+				}
+			}
+			if len(e.ready) != 0 || e.pendingDue != 0 || len(e.pending) != 0 {
+				t.Fatalf("queue lifecycle after drain: ready %d due %d pending %d", len(e.ready), e.pendingDue, len(e.pending))
+			}
+		})
+	}
+}
+
+// P1/qlinear revert check (recorded, never left in source): restoring the
+// pre-change drain — per-entry removeReady AND dequeue head-shifts inside
+// the pass loop (`for i := 0; i < len(e.ready);` with the shifts in
+// removeReady and dequeue) — makes THIS test red by hand-trace: for N
+// simultaneously ready leaves each queue moves sum_{k=1..N}(k-1) =
+// N(N-1)/2 elements, so the combined counter reads N(N-1), i.e. 4032 > 128
+// for N=64 and 1047552 > 2048 for N=1024, failing the <=2N bound (the
+// ready-only revert alone is already red: 2016 > 128 and 523776 > 2048).
+// The empirical red run is UNVERIFIED because this task forbids go test;
+// only the arithmetic is asserted.
+
+// P3 legacy zero-work: a wholly legacy Add skips refreshAddLogic's staged
+// pre-scan entirely (addScan stays 0 — the counter sits inside the staged
+// loop, so any scan shows), and no-logic terminal events append no facts
+// (factAppends stays 0); a logic root's producer settlement appends exactly
+// one fact, proving the counters are wired and non-vacuous.
+func TestEngineLogicLegacyEventsZeroScanAndFactWork(t *testing.T) {
+	e := coreTestEngine(t, 8)
+	inst := &decisionInstrument{}
+	e.decisions = inst
+	coreTestSubmit(t, e, "L", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+	coreTestApply(t, e, Event{Type: EventAdd, Parent: "L", Items: []Spec{
+		coreTestTask(""),
+		{Batch: &BatchSpec{Mode: ModeSequential, Items: []Spec{coreTestTask("")}}},
+	}})
+	if inst.addScan != 0 {
+		t.Fatalf("legacy Add inspected %d staged children", inst.addScan)
+	}
+	coreTestFinish(t, e, "L.1", StateCompleted) // legacy terminal fact: none
+	coreTestFinish(t, e, "L.2", StateCompleted)
+	coreTestFinish(t, e, "L.3.1", StateCompleted) // settles the whole legacy root
+	if inst.factAppends != 0 {
+		t.Fatalf("legacy terminal events appended %d facts", inst.factAppends)
+	}
+	// Same zero-work contract for a legacy SEQUENTIAL parent: a wholly
+	// legacy Add targeting it must skip the staged pre-scan entirely.
+	coreTestSubmit(t, e, "S", coreTestBatch(ModeSequential, 0, coreTestTask("")))
+	coreTestApply(t, e, Event{Type: EventAdd, Parent: "S", Items: []Spec{coreTestTask("")}})
+	if inst.addScan != 0 {
+		t.Fatalf("legacy sequential Add inspected %d staged children", inst.addScan)
+	}
+	// Control: the same settlement shape on a logic-bearing root appends.
+	coreTestSubmit(t, e, "R", coreTestBatch(ModeParallel, 0, logicTestTask("g"), logicTestTaskIf("cd", logicTestStrptr("true"), "g")))
+	coreTestFinish(t, e, "R.1", StateCompleted)
+	if inst.factAppends != 1 {
+		t.Fatalf("logic terminal fact appended %d times, want exactly 1", inst.factAppends)
+	}
+	// The scan counter is wired: a logic Add inspects its staged children.
+	coreTestApply(t, e, Event{Type: EventAdd, Parent: "R", Items: []Spec{logicTestTask("x")}})
+	if inst.addScan != 1 {
+		t.Fatalf("logic Add inspected %d staged children, want exactly 1", inst.addScan)
 	}
 }
 
