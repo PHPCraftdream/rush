@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -406,4 +408,76 @@ func mustJSON(t *testing.T, v any) []byte {
 	raw, err := json.Marshal(v)
 	require.NoError(t, err)
 	return raw
+}
+
+// TestAppBatchCLILogicNeedsSkipAndFailureIf runs a real external JSON spec
+// with P1 needs/if through the CLI intake (agent.ParseBatchExternalSpecJSONWithLogic
+// -> BatchSubmitRefUnattended -> engine decisions): a failed producer skips
+// its default-guard consumer, and an explicit failure() consumer runs.
+func TestAppBatchCLILogicNeedsSkipAndFailureIf(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	badProgram := "rush-command-that-does-not-exist-92831"
+	okInput := map[string]any{"program": "sh", "args": []string{"-c", "printf ok"}}
+	if runtime.GOOS == "windows" {
+		okInput = map[string]any{"program": "cmd", "args": []string{"/c", "echo", "ok"}}
+	}
+	external := map[string]any{
+		"mode": "parallel",
+		"items": []map[string]any{
+			{"id": "flaky", "tool": "run_command", "input": map[string]any{"program": badProgram}},
+			{"id": "ok", "tool": "run_command", "input": okInput},
+			{"id": "join", "needs": []string{"flaky", "ok"}, "tool": "run_command", "input": okInput},
+			{"id": "diagnose", "needs": []string{"flaky", "ok"}, "if": "failure()", "tool": "run_command", "input": okInput},
+		},
+	}
+	raw, err := json.Marshal(external)
+	require.NoError(t, err)
+	spec, err := agent.ParseBatchExternalSpecJSONWithLogic(raw)
+	require.NoError(t, err)
+	root, err := a.BatchSubmitRefUnattended(ctx, sess.ID, spec)
+	require.NoError(t, err)
+	_, err = a.BatchWait(ctx, sess.ID, root)
+	require.NoError(t, err)
+	nodes, _, _, err := a.BatchResult(ctx, sess.ID, root)
+	require.NoError(t, err)
+	leaves := make(map[string]db.BatchNode, 4)
+	for _, node := range nodes {
+		if node.Kind == "task" {
+			leaves[node.NodeID] = node
+		}
+	}
+	require.Len(t, leaves, 4)
+	require.Equal(t, string(jobbatch.StateFailed), leaves[root+".1"].State, "flaky producer fails")
+	require.Equal(t, string(jobbatch.StateCompleted), leaves[root+".2"].State, "independent sibling completes")
+	require.Equal(t, string(jobbatch.StateSkipped), leaves[root+".3"].State, "implicit success guard skips the join over the failed producer")
+	require.Equal(t, string(jobbatch.StateCompleted), leaves[root+".4"].State, "explicit failure() consumer runs")
+}
+
+// TestAppBatchCLILogicDuplicateNameRejectedOnline submits the same
+// duplicate-name external spec the offline validate rejects: the engine
+// binder (bindSiblings -> logic.Bind) must refuse admission with the same
+// typed code, before any sequence advance or row.
+func TestAppBatchCLILogicDuplicateNameRejectedOnline(t *testing.T) {
+	a := newFullNewApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sess, err := a.BatchCLISession(ctx, "")
+	require.NoError(t, err)
+	a.Permissions.AutoApproveSession(sess.ID)
+	raw := []byte(`{"mode":"parallel","items":[{"id":"dup","tool":"view","input":{"path":"x"}},{"id":"dup","tool":"view","input":{"path":"y"}}]}`)
+	spec, err := agent.ParseBatchExternalSpecJSONWithLogic(raw)
+	require.NoError(t, err)
+	_, err = a.BatchSubmitRefUnattended(ctx, sess.ID, spec)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "duplicate_name")
+	// Full-path parity with the offline validate table: the online App
+	// error carries the same typed diagnostic with the same binder path.
+	var d *logic.Diagnostic
+	require.True(t, errors.As(err, &d), "expected typed diagnostic, got %v", err)
+	require.Equal(t, "items[1].id", d.Path)
 }

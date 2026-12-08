@@ -79,6 +79,9 @@ batch show|show <root-id|prefix>
 batch stop|--json||bool|false
 batch stop|--wait||duration|0s
 batch stop|stop <root-id|node-id>
+batch validate|--json||bool|false
+batch validate|--spec|f|string|-
+batch validate|validate [FILE|-]
 batch|batch
 claude-del|--global||bool|false
 claude-del|--local||bool|false

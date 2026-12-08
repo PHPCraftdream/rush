@@ -43,10 +43,12 @@ func parseBatchSpec(cmd *cobra.Command) (jobbatch.Spec, error) {
 	return spec, err
 }
 
-func parseBatchSpecWithDepth(cmd *cobra.Command) (jobbatch.Spec, int, error) {
+// decodeBatchSpecRaw reads the -f spec (file or stdin), selects JSON or
+// Ktav by the shared encoding rules and returns canonical JSON bytes.
+func decodeBatchSpecRaw(cmd *cobra.Command) ([]byte, error) {
 	raw, err := readBatchSpec(cmd)
 	if err != nil {
-		return jobbatch.Spec{}, 0, err
+		return nil, err
 	}
 	format := "json"
 	name, _ := cmd.Flags().GetString("spec")
@@ -62,16 +64,23 @@ func parseBatchSpecWithDepth(cmd *cobra.Command) (jobbatch.Spec, int, error) {
 		if decodeErr != nil {
 			if name == "-" && startsWithJSONValue(raw) {
 				// JSON followed by more input: the JSON diagnosis is the useful one.
-				return jobbatch.Spec{}, 0, errors.New("trailing JSON value")
+				return nil, errors.New("trailing JSON value")
 			}
-			return jobbatch.Spec{}, 0, decodeErr
+			return nil, decodeErr
 		}
-		raw, err = ktavcodec.ToJSON(tree)
-		if err != nil {
-			return jobbatch.Spec{}, 0, err
-		}
+		return ktavcodec.ToJSON(tree)
 	}
-	spec, err := agent.ParseBatchExternalSpecJSON(raw)
+	return raw, nil
+}
+
+func parseBatchSpecWithDepth(cmd *cobra.Command) (jobbatch.Spec, int, error) {
+	raw, err := decodeBatchSpecRaw(cmd)
+	if err != nil {
+		return jobbatch.Spec{}, 0, err
+	}
+	// Logic-enabled strict parser: run and add both accept P1 needs/if on
+	// task leaves; the served intake keeps the gated plain parser.
+	spec, err := agent.ParseBatchExternalSpecJSONWithLogic(raw)
 	if err != nil {
 		return jobbatch.Spec{}, 0, err
 	}

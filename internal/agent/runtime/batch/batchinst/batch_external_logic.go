@@ -1,0 +1,437 @@
+package batchinst
+
+import (
+	"bytes"
+	"encoding/json"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
+)
+
+// batch_external_logic.go is the CLI-LOGIC lane gate over the shared
+// external parser. The whole-batch and Add-fragment CLI intakes call
+// ParseBatchExternalSpecJSONWithLogic, which enables the P1 structural
+// members `id`, `needs` and `if` on task leaves; every other entry point
+// (the served REST intake, legacy callers) keeps the plain parser, whose
+// walker rejects those members with a typed not_yet_available diagnostic.
+// Sharing the translator therefore never implicitly enables the new fields
+// on a not-yet-ready ingress (lane 12 gates served admission itself).
+//
+// Later-lane spellings (continue_on_error, timeout, matrix, outputs,
+// inputs, env, answers) are rejected on BOTH entries with the same typed
+// diagnostic, so a future lane cannot silently start accepting its wire
+// shape through this parser. Duplicate P1 logic members are rejected by a
+// bounded byte-level key scan; opaque legacy structural keys keep legacy
+// duplicate semantics. Wrong-case aliases of known members are rejected.
+// `input` payloads stay opaque: the walker never descends into one.
+
+// laterExternalLogicFields maps the later-lane wire spellings to the typed
+// feature label carried by their not_yet_available diagnostic. The labels
+// mirror logic.Bind exactly (continue_on_error labels itself, matrix_bind
+// labels itself; exports shares the outputs feature).
+var laterExternalLogicFields = map[string]string{
+	"continue_on_error": "continue_on_error",
+	"timeout":           "timeout",
+	"matrix":            "matrix",
+	"matrix_bind":       "matrix_bind",
+	"outputs":           "outputs",
+	"inputs":            "inputs",
+	"env":               "env",
+	"answers":           "answers",
+}
+
+// logicExternalFields are the P1 structural members this lane introduces.
+var logicExternalFields = map[string]bool{"id": true, "needs": true, "if": true}
+
+// canonicalExternalKeys is every schema member name this walker knows:
+// structural fields, P1 logic members and later-lane spellings. A raw key
+// that differs from one of these only in case is a wrong-case alias the
+// case-insensitive struct decoder would otherwise silently accept (e.g.
+// "ID" decoding into the id field).
+var canonicalExternalKeys = func() map[string]bool {
+	m := map[string]bool{
+		"mode": true, "notify": true, "on_fail": true, "max_parallel": true,
+		"max_agent_depth": true, "items": true, "tool": true, "input": true,
+	}
+	for k := range logicExternalFields {
+		m[k] = true
+	}
+	for k := range laterExternalLogicFields {
+		m[k] = true
+	}
+	return m
+}()
+
+// legacyCaseInsensitiveKeys are presentation members the walker never acts
+// on and the struct decoder has always matched case-insensitively; their
+// spellings stay as lenient as before the logic gate, so a legacy batch
+// without logic keeps today's behavior. Every member the walker reads
+// (items, tool, input, the P1 logic members and later-lane names) stays
+// exact-case, because an alias would bypass the walk.
+var legacyCaseInsensitiveKeys = map[string]bool{
+	"mode": true, "notify": true, "on_fail": true, "max_parallel": true, "max_agent_depth": true,
+}
+
+// rejectUnavailableExternalFields walks the raw external JSON tree and
+// returns a typed *logic.Diagnostic for the first later-lane field, or (when
+// allowLogic is false) for the first P1 logic field. Offsets are byte
+// offsets of the key relative to the enclosing object's raw bytes. `input`
+// values are never inspected.
+func rejectUnavailableExternalFields(raw []byte, allowLogic bool) error {
+	_, err := walkExternalLogicNode(raw, "", allowLogic)
+	return err
+}
+
+// walkExternalLogicNode inspects one external schema object. It decodes only
+// map[string]json.RawMessage / []json.RawMessage, so it never allocates for
+// opaque values beyond their raw slices.
+func walkExternalLogicNode(raw []byte, path string, allowLogic bool) (bool, error) {
+	var node map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &node); err != nil {
+		return false, nil // not a schema object; the strict decoder reports it
+	}
+	// Raw scanner offsets per decoded key name. Typed field diagnostics must
+	// use these, not a literal needle search: an escaped key spelling
+	// (`"i\u0064"`) never matches a literal needle and would report offset 0.
+	offsets := make(map[string]int, len(node))
+	for _, k := range schemaKeys(raw) {
+		offsets[k.name] = k.off
+	}
+	keyOff := func(key string) int {
+		if off, ok := offsets[key]; ok {
+			return off
+		}
+		return keyOffset(raw, key)
+	}
+	leaf := false
+	if _, ok := node["tool"]; ok {
+		leaf = true
+	}
+	// Duplicate structural members and wrong-case aliases are invisible to
+	// the map decode (the map keeps the last duplicate; the struct decoder
+	// matches keys case-insensitively), so they are caught by a bounded
+	// byte-level key scan of this object's raw bytes before struct decode.
+	if err := checkExternalKeySpellings(raw, path); err != nil {
+		return false, err
+	}
+	for _, key := range sortedExternalKeys(node) {
+		value := node[key]
+		fieldPath := key
+		if path != "" {
+			fieldPath = path + "." + key
+		}
+		if key == "input" {
+			continue // opaque tool payload: never interpreted
+		}
+		if key == "items" {
+			var children []json.RawMessage
+			if err := json.Unmarshal(value, &children); err != nil {
+				return false, nil // shape error belongs to the strict decoder
+			}
+			for i, child := range children {
+				childPath := "items[" + strconv.Itoa(i) + "]"
+				if path != "" {
+					childPath = path + "." + childPath
+				}
+				if _, err := walkExternalLogicNode(child, childPath, allowLogic); err != nil {
+					return false, err
+				}
+			}
+			continue
+		}
+		if feature, later := laterExternalLogicFields[key]; later {
+			return true, &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: feature, Offset: keyOff(key)}
+		}
+		if logicExternalFields[key] {
+			if string(bytes.TrimSpace(value)) == "null" {
+				return true, &logic.Diagnostic{Code: "invalid_null", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+			}
+			if !allowLogic {
+				return true, &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+			}
+			if !leaf {
+				return true, &logic.Diagnostic{Code: "invalid_placement", Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+			}
+			// Explicitly present members must be nonempty: a present `needs`
+			// is a nonempty array (an empty one would normalize away into
+			// true absence), an explicit empty `id` or `if` string is not an
+			// identity or a predicate. Rejected here at the raw boundary,
+			// before struct decode, so absence and emptiness stay distinct.
+			if code := emptyLogicValueCode(key, value); code != "" {
+				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: "logic", Offset: keyOff(key)}
+			}
+			// Explicit wrong JSON types (`id:1`, `needs:"x"`, `needs:[1]`,
+			// `if:false`, `if:{}`) are rejected here at the raw boundary too,
+			// so they surface as typed diagnostics instead of ordinary decoder
+			// type errors. null stays invalid_null; empties keep their codes.
+			if ok, member := logicMemberTypeOK(key, value); !ok {
+				memberPath := fieldPath
+				if member >= 0 {
+					memberPath += "[" + strconv.Itoa(member) + "]"
+				}
+				return true, &logic.Diagnostic{Code: "invalid_type", Path: memberPath, Feature: "logic", Offset: keyOff(key)}
+			}
+		}
+	}
+	return leaf, nil
+}
+
+// emptyLogicValueCode maps an explicitly present but empty P1 member to
+// its typed rejection code; "" means the value is acceptable at this
+// boundary (type errors belong to the strict struct decoder). An empty
+// needs array is detected by its decoded shape — the value is decoded as
+// a JSON array and its length checked — never by textual equality, so
+// spaced spellings like `[ ]` are caught too. A value that does not decode
+// as an array is left to the type check below.
+func emptyLogicValueCode(key string, value []byte) string {
+	trimmed := string(bytes.TrimSpace(value))
+	switch key {
+	case "id":
+		if trimmed == `""` {
+			return "empty_id"
+		}
+	case "needs":
+		var members []json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &members); err == nil && len(members) == 0 {
+			return "empty_needs"
+		}
+	case "if":
+		if trimmed == `""` {
+			return "empty_if"
+		}
+	}
+	return ""
+}
+
+// logicMemberTypeOK reports whether an explicitly present, nonempty P1
+// member has the right raw JSON type: id and if must be strings, needs must
+// be an array of strings. For needs it returns the index of the first
+// non-string member (so the diagnostic can name needs[i]); -1 means the
+// offending value is the member itself. Decoding is bounded to the value's
+// own raw bytes; `input` payloads are never inspected.
+func logicMemberTypeOK(key string, value []byte) (ok bool, badMember int) {
+	var probe any
+	if err := json.Unmarshal(bytes.TrimSpace(value), &probe); err != nil {
+		return true, -1 // shape errors belong to the strict decoder
+	}
+	switch key {
+	case "id", "if":
+		_, ok = probe.(string)
+		return ok, -1
+	case "needs":
+		members, isArray := probe.([]any)
+		if !isArray {
+			return false, -1
+		}
+		for i, member := range members {
+			if _, isString := member.(string); !isString {
+				return false, i
+			}
+		}
+		return true, -1
+	}
+	return false, -1
+}
+
+// checkExternalKeySpellings scans one schema object's raw top-level keys
+// and rejects (a) a P1 logic member (`id`, `needs`, `if`) appearing more
+// than once — the plan's duplicate *structural logic key* rule — plus a
+// duplicated `items` array, and (b) a raw key that case-insensitively
+// matches a known member but is not spelled exactly like it. Duplicate
+// occurrences of opaque legacy structural keys (`mode`, `tool`, `input`,
+// ...) are left to legacy semantics (JSON map decode keeps the last one)
+// and are not policed here.
+// Both rejections return as typed *logic.Diagnostic with the byte offset
+// of the offending key. Values — including opaque `input` payloads — are
+// skipped without ever being interpreted.
+func checkExternalKeySpellings(raw []byte, path string) error {
+	seenLogic := make(map[string]bool)
+	seenItems := false
+	for _, k := range schemaKeys(raw) {
+		fieldPath := k.name
+		if path != "" {
+			fieldPath = path + "." + k.name
+		}
+		if logicExternalFields[k.name] {
+			if seenLogic[k.name] {
+				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "logic", Offset: k.off}
+			}
+			seenLogic[k.name] = true
+			continue
+		}
+		if k.name == "items" {
+			// A duplicate `items` array is rejected on every entry (plain
+			// and logic-enabled alike): the map decode keeps only the last
+			// array and the struct decoder reuses slice elements across
+			// duplicate arrays, so an earlier array could hide members the
+			// walker never visits (logic keys under the plain served gate,
+			// later-lane spellings under both). Legacy opaque keys
+			// (`mode`, `tool`, `input`, ...) keep last-wins semantics.
+			if seenItems {
+				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "logic", Offset: k.off}
+			}
+			seenItems = true
+			continue
+		}
+		for canonical := range canonicalExternalKeys {
+			if legacyCaseInsensitiveKeys[canonical] {
+				continue
+			}
+			// An exact canonical spelling is fine; only a case-insensitive
+			// match with a different spelling is a wrong-case alias the
+			// struct decoder would silently accept.
+			if k.name != canonical && strings.EqualFold(k.name, canonical) {
+				return &logic.Diagnostic{Code: "wrong_case_field", Path: fieldPath, Feature: "logic", Offset: k.off}
+			}
+		}
+	}
+	return nil
+}
+
+// schemaKey is one raw top-level key of an object: its exact spelling and
+// the byte offset of its opening quote relative to the object bytes.
+type schemaKey struct {
+	name string
+	off  int
+}
+
+// schemaKeys performs the bounded byte-level key scan. It walks only the
+// top level of the object: every value (string, literal, object, array —
+// including opaque `input` payloads) is skipped structurally, never
+// decoded or inspected. Key tokens are unescaped with a bounded JSON
+// string decode so escaped spellings (`"i\u0064"`) compare equal to their
+// decoded form (`"id"`). Any structural anomaly yields the keys found so
+// far; the strict decoder owns shape errors.
+func schemaKeys(raw []byte) []schemaKey {
+	i := 0
+	skipWS := func() {
+		for i < len(raw) {
+			switch raw[i] {
+			case ' ', '\t', '\n', '\r':
+				i++
+			default:
+				return
+			}
+		}
+	}
+	skipString := func() bool {
+		if i >= len(raw) || raw[i] != '"' {
+			return false
+		}
+		i++
+		for i < len(raw) {
+			if raw[i] == '\\' {
+				i += 2
+				continue
+			}
+			if raw[i] == '"' {
+				i++
+				return true
+			}
+			i++
+		}
+		return false
+	}
+	skipValue := func() bool {
+		skipWS()
+		if i >= len(raw) {
+			return false
+		}
+		switch raw[i] {
+		case '"':
+			return skipString()
+		case '{', '[':
+			depth := 0
+			for i < len(raw) {
+				switch raw[i] {
+				case '"':
+					if !skipString() {
+						return false
+					}
+					continue
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+					if depth == 0 {
+						i++
+						return true
+					}
+				}
+				i++
+			}
+			return false
+		default:
+			for i < len(raw) && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' {
+				i++
+			}
+			return true
+		}
+	}
+	skipWS()
+	if i >= len(raw) || raw[i] != '{' {
+		return nil
+	}
+	i++
+	var keys []schemaKey
+	for {
+		skipWS()
+		if i < len(raw) && raw[i] == '}' {
+			break
+		}
+		start := i
+		if !skipString() {
+			return keys
+		}
+		name := unescapeJSONKey(raw[start:i])
+		keys = append(keys, schemaKey{name, start})
+		skipWS()
+		if i >= len(raw) || raw[i] != ':' {
+			return keys
+		}
+		i++
+		if !skipValue() {
+			return keys
+		}
+		skipWS()
+		if i < len(raw) && raw[i] == ',' {
+			i++
+			continue
+		}
+		break
+	}
+	return keys
+}
+
+// unescapeJSONKey decodes one quoted raw JSON key token (quotes included) so escaped spellings
+// (`"i\u0064"`) compare equal to their decoded form (`"id"`) in the
+// duplicate/wrong-case scan. An invalid token keeps its raw bytes without the quotes; shape
+// errors belong to the strict decoder.
+func unescapeJSONKey(token []byte) string {
+	var s string
+	if err := json.Unmarshal(token, &s); err != nil {
+		return string(token[1 : len(token)-1])
+	}
+	return s
+}
+
+// keyOffset finds the byte offset of `"key"` inside the enclosing object's
+// raw bytes; 0 means not found (the strict decoder will report the shape).
+func keyOffset(raw []byte, key string) int {
+	needle := `"` + key + `"`
+	if off := bytes.Index(raw, []byte(needle)); off >= 0 {
+		return off
+	}
+	return 0
+}
+
+func sortedExternalKeys(node map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(node))
+	for k := range node {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
