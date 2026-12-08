@@ -182,34 +182,39 @@ func dumpRows(t *testing.T, conn *sql.DB, tables []string) string {
 	t.Helper()
 	var b strings.Builder
 	for _, table := range tables {
-		rows, err := conn.Query("SELECT * FROM " + table)
-		require.NoError(t, err)
-		cols, err := rows.Columns()
-		require.NoError(t, err)
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		for rows.Next() {
-			require.NoError(t, rows.Scan(ptrs...))
-			b.WriteString(table)
-			b.WriteByte('|')
-			for _, v := range vals {
-				switch tv := v.(type) {
-				case []byte:
-					b.Write(tv)
-				default:
-					fmt.Fprintf(&b, "%v", tv)
-				}
-				b.WriteByte(',')
-			}
-			b.WriteByte('\n')
-		}
-		require.NoError(t, rows.Err())
-		require.NoError(t, rows.Close())
+		dumpTable(t, conn, table, &b)
 	}
 	return b.String()
+}
+
+func dumpTable(t *testing.T, conn *sql.DB, table string, b *strings.Builder) {
+	t.Helper()
+	rows, err := conn.QueryContext(t.Context(), "SELECT * FROM "+table)
+	require.NoError(t, err)
+	defer rows.Close()
+	cols, err := rows.Columns()
+	require.NoError(t, err)
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		require.NoError(t, rows.Scan(ptrs...))
+		b.WriteString(table)
+		b.WriteByte('|')
+		for _, v := range vals {
+			switch tv := v.(type) {
+			case []byte:
+				b.Write(tv)
+			default:
+				fmt.Fprintf(b, "%v", tv)
+			}
+			b.WriteByte(',')
+		}
+		b.WriteByte('\n')
+	}
+	require.NoError(t, rows.Err())
 }
 
 // foreignKeysEnabled asserts the connection runs with foreign_keys ON, the
@@ -217,17 +222,17 @@ func dumpRows(t *testing.T, conn *sql.DB, tables []string) string {
 func foreignKeysEnabled(t *testing.T, conn *sql.DB) {
 	t.Helper()
 	var fk int
-	require.NoError(t, conn.QueryRow("PRAGMA foreign_keys").Scan(&fk))
+	require.NoError(t, conn.QueryRowContext(t.Context(), "PRAGMA foreign_keys").Scan(&fk))
 	require.Equal(t, 1, fk, "foreign_keys must be ON")
 }
 
 // noFKViolations runs PRAGMA foreign_key_check and refuses any row.
 func noFKViolations(t *testing.T, conn *sql.DB) {
 	t.Helper()
-	rows, err := conn.Query("PRAGMA foreign_key_check")
+	rows, err := conn.QueryContext(t.Context(), "PRAGMA foreign_key_check")
 	require.NoError(t, err)
+	defer rows.Close()
 	require.False(t, rows.Next(), "foreign_key_check must return no violations")
-	require.NoError(t, rows.Close())
 }
 
 // seedPlanTxStore builds a genuine PLAN-TX-era store at dir by applying the
@@ -254,13 +259,13 @@ func seedPlanTxStore(t *testing.T, ctx context.Context, dir string) string {
 		require.NoError(t, os.WriteFile(filepath.Join(subset, e.Name()), b, 0o644))
 	}
 	conn := dbtest.OpenSingle(t, storePath)
-	var migrations fs.FS = os.DirFS(subset)
+	migrations := os.DirFS(subset)
 	require.NoError(t, migrater.ApplyLocked(ctx, conn, storePath, migrations, migrater.MigrateOptions{MayMigrate: true}))
 
 	// Legacy v1 rows: a valid session (created_at is NOT NULL with no
 	// default), its role contract row, its message and a valid root node
 	// (root CHECK: non-null tool_call_id/input_hash, parent NULL).
-	_, err = conn.Exec(`
+	_, err = conn.ExecContext(ctx, `
 		INSERT INTO sessions (id, title, message_count, prompt_tokens, completion_tokens, cost, updated_at, created_at)
 			VALUES ('legacy', 'legacy', 0, 0, 0, 0, 1, 1);
 		INSERT INTO session_role_contracts (session_id, contract_json) VALUES ('legacy', '{"roles":[]}');
@@ -272,7 +277,7 @@ func seedPlanTxStore(t *testing.T, ctx context.Context, dir string) string {
 	`)
 	require.NoError(t, err)
 	// PLAN-TX rows.
-	_, err = conn.Exec(`
+	_, err = conn.ExecContext(ctx, `
 		INSERT INTO batch_logic_definitions (node_id, root_id, owner_session_id, item_name, needs_json, definition_version)
 			VALUES ('oldroot', 'oldroot', 'legacy', 'leaf', '[]', 1);
 		INSERT INTO batch_logic_decisions (node_id, root_id, owner_session_id, outcome_state, reason, decision_sequence)
@@ -295,7 +300,7 @@ func TestResumeSchemaUpgradeFreshAndRepeatedOpens(t *testing.T) {
 	conn, err := db.Connect(ctx, dir)
 	require.NoError(t, err)
 	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events"} {
-		_, err := conn.Exec("SELECT count(*) FROM " + table)
+		_, err := conn.ExecContext(ctx, "SELECT count(*) FROM "+table)
 		require.NoError(t, err, table)
 	}
 	foreignKeysEnabled(t, conn)
@@ -306,7 +311,7 @@ func TestResumeSchemaUpgradeFreshAndRepeatedOpens(t *testing.T) {
 	again, err := db.Connect(ctx, dir)
 	require.NoError(t, err)
 	var roots int
-	require.NoError(t, again.QueryRow("SELECT count(*) FROM batch_resume_attempts").Scan(&roots))
+	require.NoError(t, again.QueryRowContext(ctx, "SELECT count(*) FROM batch_resume_attempts").Scan(&roots))
 	require.Zero(t, roots)
 	foreignKeysEnabled(t, again)
 	noFKViolations(t, again)
@@ -335,14 +340,14 @@ func TestResumeSchemaUpgradePreservesOldAndPlanTxRows(t *testing.T) {
 	// The additive tables exist and are empty; no FK violations anywhere.
 	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events"} {
 		var rows int
-		require.NoError(t, pooled.QueryRow("SELECT count(*) FROM "+table).Scan(&rows))
+		require.NoError(t, pooled.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&rows))
 		require.Zero(t, rows, table)
 	}
 	foreignKeysEnabled(t, pooled)
 	noFKViolations(t, pooled)
 
 	// FK enforcement on: a question without its attempt row is refused.
-	_, err = pooled.Exec(`INSERT INTO batch_questions (root_id, node_id, owner_session_id, logical_token,
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_questions (root_id, node_id, owner_session_id, logical_token,
 		question_seq, child_session_id, parent_key, assistant_message_id, tool_call_id, call_position, question_text,
 		route_revision, phase, created_at)
 		VALUES ('x', 'oldroot', 'legacy', 1, 1, 'c', 'oldroot', 'm', 'call', 0, 'q', 1, 'waiting_for_answer', 1)`)
@@ -358,7 +363,7 @@ func TestResumeSchemaUpgradeRepeatedOpenOnUpgradedStore(t *testing.T) {
 	dir := t.TempDir()
 	first, err := db.Connect(ctx, dir)
 	require.NoError(t, err)
-	_, err = first.Exec(`INSERT INTO batch_resume_events
+	_, err = first.ExecContext(ctx, `INSERT INTO batch_resume_events
 		(root_id, owner_session_id, revision, kind, question_ref, dedupe_key, created_at)
 		VALUES ('r1', 'o', 1, 'question_published', 'r1:n1:1:1', 'question_published:r1:n1:1:1', 1)`)
 	require.Error(t, err, "events root FK to batch_nodes must hold even on a fresh store")
@@ -369,7 +374,7 @@ func TestResumeSchemaUpgradeRepeatedOpenOnUpgradedStore(t *testing.T) {
 	defer func() { require.NoError(t, db.ReleaseConn(again)) }()
 	for _, table := range []string{"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events"} {
 		var rows int
-		require.NoError(t, again.QueryRow("SELECT count(*) FROM "+table).Scan(&rows))
+		require.NoError(t, again.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&rows))
 		require.Zero(t, rows, table)
 	}
 	foreignKeysEnabled(t, again)
