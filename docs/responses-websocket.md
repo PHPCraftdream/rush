@@ -72,10 +72,13 @@ Everything else retires it, so a stale parent can never be chained.
 
 ## 3. Diagnostics
 
-All records are `slog` debug records; run with `rush --debug`. They go to
+The transport records described below are `slog` debug records; run with
+`rush --debug`. They go to
 `logs/rush.log` under the data directory (see `rush logs`). Sessions appear
 only as `session_hash` (the same hash `agent: prompt cache observation`
-uses). Credentials, prompts and frame bodies are never logged.
+uses). Credentials, prompts and frame bodies are never logged. The one
+exception is the joined `agent: cache request` line (3.1): it is emitted at
+INFO, independently of DEBUG logging.
 
 ### 3.1 One comparable record per model call
 
@@ -97,7 +100,17 @@ filter on `session_hash` and compare `transport`, `elapsed_ms`,
 `input_tokens`/`cache_read_tokens`. For token and prompt-prefix evidence on
 the public provider use the existing `agent: prompt cache observation`
 record (fields `prefix_fingerprint`, `tools_fingerprint`, `cached_tokens`)
-joined on `session_hash` and time; that record is transport-agnostic.
+joined on `session_hash` and time; that record is transport-agnostic. At INFO
+the transport facts also appear in the agent's `agent: cache request` line
+(fields `session_hash`, `model`, `idle_s` when known, `transport`,
+`exchange_seq`/`conn_age_ms` when known, `fallback_reason` when set,
+`cache_evidence` (`reported` for a positive provider-reported cache read,
+`explicit_zero` when the provider's metadata proves an explicit zero,
+`unreported_zero` for a zero read without typed proof),
+`prompt_tokens`, `cached_tokens`, `cached_pct`), emitted once per
+non-estimated provider usage with a positive prompt (estimated usage and a
+non-positive prompt stay silent), so the joined record needs no DEBUG
+logging.
 
 ### 3.2 Frame decision
 
