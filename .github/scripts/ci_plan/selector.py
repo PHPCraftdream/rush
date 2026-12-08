@@ -43,6 +43,13 @@ class _ChangeOwner:
     dirs: set[str] = field(default_factory=set)  # owning package dirs
     production: bool = False
     test_only: bool = False
+    # Set when the dir's ONLY evidence for this changed file is a static Go
+    # TEST-file read (goreader): the reading package is selected directly,
+    # WITHOUT production classification or importer closure. If the same
+    # dir/file also carries embed/testdata/mapping/.go evidence, production
+    # dominates and the transitive reverse-dependency closure is retained.
+    reader: bool = False
+    reader_only: bool = False
     unknown: bool = False
     files: set[str] = field(default_factory=set)
 
@@ -150,16 +157,41 @@ def _owner_changes(repo, graphs: dict, polobj: pol.Policy, readers) -> dict[str,
                 # an `if not mapped:` / else-only branch makes
                 # test_embed_and_literal_evidence_select_both_packages
                 # fail).
+                # per-owner evidence: embed/testdata/mapping owners are
+                # production, goreader test-read owners are reader-only,
+                # INDEPENDENTLY — one package's embed does not make a
+                # different package's test-read production.
+                prod_dirs = set(mapped)
+                reader_dirs: set[str] = set()
                 if not pol.is_inert(path, polobj):
                     for hd in goreader.reader_owners(readers(), path):
                         d = _longest_dir(union_dirs, hd)
                         if d is not None:
-                            mapped.add(d)
+                            reader_dirs.add(d)
+                mapped.update(reader_dirs)
                 if mapped:
                     for d in mapped:
                         e = entry(d)
                         e.files.add(path)
-                        e.production = True
+                        # Task #338: evidence is classified PER OWNER. An
+                        # embed/testdata/non_go_mapping owner of this dir
+                        # is a production-use owner (package + transitive
+                        # importer closure). A goreader TEST-file read with
+                        # no same-package production evidence selects the
+                        # reading package DIRECTLY: marked reader-only, NOT
+                        # production, so plan() seeds it without the
+                        # reverse-dependency closure. A reader owner stays
+                        # direct-only even when ANOTHER package embeds/maps
+                        # the same changed file. (revert-check: making
+                        # reader-only dirs production=True re-adds importer
+                        # closure and fails the doc-read acceptance tests
+                        # test_doc_read_by_tests_selects_reader_packages_without_importers
+                        # and
+                        # test_multiple_test_readers_same_doc_direct_only_no_importers.)
+                        if d in prod_dirs:
+                            e.production = True
+                        else:
+                            e.reader = True
                 elif pol.is_inert(path, polobj):
                     # Inert paths (ci-policy.toml inert_patterns) provably
                     # cannot affect Go compilation or test ownership: skip
@@ -183,6 +215,7 @@ def _owner_changes(repo, graphs: dict, polobj: pol.Policy, readers) -> dict[str,
         # *_test.go in one package dir (revert-check: selector.py line ~279).
         if e.production:
             e.test_only = False
+        e.reader_only = e.reader and not e.production and not e.test_only
     return owners
 
 
@@ -265,7 +298,9 @@ def plan(
                 and f.endswith(".go")
                 for f in repo.base_tree_files
             )
-            if base_has_go or (any(ch.files) and not ch.unknown):
+            if base_has_go or (
+                any(ch.files) and not ch.unknown and not ch.reader_only
+            ):
                 deleted_dirs.append(d)
                 # Surviving consumers: reverse closure from the deleted import
                 # path, matched by dir across the union graph.
@@ -292,6 +327,8 @@ def plan(
             unknown_paths.extend(sorted(ch.files))
             continue
         seeds.add(owner)
+        # reader_only dirs are seeded directly (no production_seeds entry),
+        # so they get NO reverse-dependency closure.
         if ch.production:
             production_seeds.add(owner)
         if ch.unknown:
@@ -418,7 +455,13 @@ def plan(
                     d, ch = dd, cc
                     break
             if ch is not None:
-                reasons.append("changed package" + (" (test-only edit)" if ch.test_only else ""))
+                if ch.reader_only and not ch.production:
+                    reasons.append("changed package (test-only read)")
+                else:
+                    reasons.append(
+                        "changed package"
+                        + (" (test-only edit)" if ch.test_only else "")
+                    )
             else:
                 reasons.append("reverse dependency of changed package")
             entries.append(PkgSelection(imp, reasons))

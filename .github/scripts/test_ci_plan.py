@@ -640,6 +640,15 @@ class SelectionTests(unittest.TestCase):
     # tier1 plan. Moving the call back into an else-only branch
     # (selector.py:159 in the pre-fix edit) drops internal/store/db and
     # fails this test.
+    # Task #338 (per-owner evidence): the embed owner keeps production
+    # closure; the goreader test-read owner is selected DIRECTLY only.
+    # internal/ui imports the embed owner (internal/agent) so it stays
+    # selected via the embed closure; internal/store/consumer imports ONLY
+    # the reader package (internal/store/db) and must NOT be selected —
+    # another package's embed evidence must not give the reader owner's
+    # importers production closure. (revert-check: making reader-only dirs
+    # production=True in the goreader branch of selector.py _owner_changes
+    # re-adds the db importer closure and fails the assertNotIn here.)
     def test_embed_and_literal_evidence_select_both_packages(self):
         objs = [
             _p(MODULE),
@@ -648,7 +657,12 @@ class SelectionTests(unittest.TestCase):
             # dir-relative name to yield exactly internal/agent/data.bin.
             _p(MODULE + "/internal/agent", embeds=["data.bin"]),
             _p(MODULE + "/internal/store/db"),
-            _p(MODULE + "/internal/ui", imports=[MODULE + "/internal/store/db"]),
+            _p(MODULE + "/internal/ui", imports=[MODULE + "/internal/agent"]),
+            # Importer of ONLY the reader package: must NOT be selected.
+            _p(
+                MODULE + "/internal/store/consumer",
+                imports=[MODULE + "/internal/store/db"],
+            ),
         ]
         graphs = {
             os_name: golist.parse_stream(stream(*objs), os_name)
@@ -666,8 +680,127 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(p.fallbacks, [])
         names = [e.package for e in p.selected["linux"]]
         self.assertIn(MODULE + "/internal/agent", names)      # embed owner
-        self.assertIn(MODULE + "/internal/store/db", names)   # literal reader
-        self.assertIn(MODULE + "/internal/ui", names)         # reverse dep of db
+        self.assertIn(MODULE + "/internal/store/db", names)   # literal reader (direct-only)
+        self.assertIn(MODULE + "/internal/ui", names)         # reverse dep of embed owner
+        # Reader owner's importer: per-owner evidence — NO closure for db.
+        self.assertNotIn(MODULE + "/internal/store/consumer", names)
+
+    # Task #338 acceptance (contrast 1): a doc file read ONLY by Go test
+    # files (pure goreader evidence) selects EXACTLY the reading packages,
+    # with NO production classification and NO reverse-dependency closure —
+    # an importer of the reading package must NOT be selected. Revert-check:
+    # making reader-only dirs production=True (e.production = True in the
+    # goreader branch of selector.py _owner_changes) re-adds the importer
+    # closure and fails the FIRST exact-set assertion here.
+    def test_doc_read_by_tests_selects_reader_packages_without_importers(self):
+        objs = [
+            _p(MODULE),
+            _p(MODULE + "/internal/docs"),
+            # Importer of the reading package: must NOT be selected.
+            _p(MODULE + "/internal/app", imports=[MODULE + "/internal/docs"]),
+        ]
+        graphs = {
+            os_name: golist.parse_stream(stream(*objs), os_name)
+            for os_name in golist.TARGET_OSES
+        }
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [type("C", (), {"status": "M", "path": "docs/guide.md", "old_path": None})()]
+        readers = {"docs/guide.md": {"internal/docs"}}
+        p = selector.plan(".", R(), graphs, self.pol, reader_index=readers)
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        names = [e.package for e in p.selected["linux"]]
+        self.assertEqual(
+            names, [MODULE + "/internal/docs"]
+        )  # reading pkg only — no internal/app importer closure
+        reasons = p.selected["linux"][0].reasons
+        self.assertEqual(reasons, ["changed package (test-only read)"])
+
+    # Task #338 acceptance (multiple readers): MULTIPLE packages whose Go
+    # TEST files read the same changed doc are ALL selected DIRECTLY, and
+    # NONE of their importers are selected. Revert-check: making reader-only
+    # dirs production=True (e.production = True in the goreader branch of
+    # selector.py _owner_changes) re-adds importer closure for both readers
+    # and fails the FIRST exact-set assertion (the selected-names list).
+    # Named revert-check: dropping internal/reference from the reader direct
+    # selection (removing it from the readers map / reader direct selection of
+    # the SECOND package reading the same doc) fails the FIRST exact-set
+    # assertion — the FIRST self.assertEqual(sorted(names), sorted([...]))
+    # below — since internal/reference is then missing from the selected set.
+    def test_multiple_test_readers_same_doc_direct_only_no_importers(self):
+        objs = [
+            _p(MODULE),
+            _p(MODULE + "/internal/docs"),
+            _p(MODULE + "/internal/reference"),
+            # Importers of the reading packages: must NOT be selected.
+            _p(MODULE + "/internal/app", imports=[MODULE + "/internal/docs"]),
+            _p(MODULE + "/internal/cli", imports=[MODULE + "/internal/reference"]),
+        ]
+        graphs = {
+            os_name: golist.parse_stream(stream(*objs), os_name)
+            for os_name in golist.TARGET_OSES
+        }
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [type("C", (), {"status": "M", "path": "docs/manual.md", "old_path": None})()]
+        readers = {"docs/manual.md": {"internal/docs", "internal/reference"}}
+        p = selector.plan(".", R(), graphs, self.pol, reader_index=readers)
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        names = [e.package for e in p.selected["linux"]]
+        # FIRST exact-set assertion: exactly the two reading packages, in
+        # no particular order, with NO importer closure.
+        self.assertEqual(
+            sorted(names),
+            sorted(
+                [
+                    MODULE + "/internal/docs",
+                    MODULE + "/internal/reference",
+                ]
+            ),
+        )
+        self.assertNotIn(MODULE + "/internal/app", names)
+        self.assertNotIn(MODULE + "/internal/cli", names)
+
+    # Task #338 acceptance (contrast 2): a go:embed resource used by a
+    # production package keeps the embedding package PLUS the transitive
+    # reverse-dependency importer closure (embed evidence remains
+    # production). Revert-check: dropping the embed owner's production
+    # classification (or its embed seed) fails the internal/app closure
+    # assertion here; dropping direct selection of the embedding package
+    # itself fails the FIRST assertion.
+    def test_embed_resource_selects_embedding_package_and_importers(self):
+        objs = [
+            _p(MODULE),
+            _p(MODULE + "/internal/agent", embeds=["data.bin"]),
+            _p(MODULE + "/internal/app", imports=[MODULE + "/internal/agent"]),
+            # Unrelated leaf must NOT be selected.
+            _p(MODULE + "/internal/store/db"),
+        ]
+        graphs = {
+            os_name: golist.parse_stream(stream(*objs), os_name)
+            for os_name in golist.TARGET_OSES
+        }
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = []
+            changes = [type("C", (), {"status": "M", "path": "internal/agent/data.bin", "old_path": None})()]
+        p = selector.plan(".", R(), graphs, self.pol, reader_index={})
+        self.assertEqual(p.mode, "tier1")
+        self.assertEqual(p.fallbacks, [])
+        names = [e.package for e in p.selected["linux"]]
+        self.assertIn(MODULE + "/internal/agent", names)  # embedding pkg
+        self.assertIn(MODULE + "/internal/app", names)    # transitive importer
+        self.assertNotIn(MODULE + "/internal/store/db", names)
 
     # Revert-check (exact-full contract): selector.py plan() guard loop
     # (`if pol.hit_pattern(path, polobj.always_run)` -> fallback append ->
