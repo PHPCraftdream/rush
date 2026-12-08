@@ -5,12 +5,21 @@ import (
 	"time"
 
 	"charm.land/fantasy"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 )
 
 // A plain fantasy.Usage loses field presence. Only the native Codex decoder
 // currently forwards typed evidence that this response actually reported zero.
 // Profiles/capability and metadata belonging to another provider prove nothing.
+// Providers that can prove an explicit zero implement the interface below on
+// their metadata type, so this package needs no provider import and no
+// mutable hook.
+
+// explicitZeroEvidence is implemented by a provider's metadata type that can
+// prove an explicitly reported zero cache read (Codex UsageMetadata).
+type explicitZeroEvidence interface {
+	ReportsExplicitZeroCacheRead() bool
+}
+
 func ObservedCacheReadTokens(usage fantasy.Usage, estimated bool, provider string, metadata fantasy.ProviderMetadata) *int64 {
 	if estimated || usage.CacheReadTokens < 0 {
 		return nil
@@ -19,11 +28,9 @@ func ObservedCacheReadTokens(usage fantasy.Usage, estimated bool, provider strin
 		value := usage.CacheReadTokens
 		return &value
 	}
-	if provider == codexprovider.Name {
-		if observed, ok := metadata[codexprovider.Name].(*codexprovider.UsageMetadata); ok && observed != nil && observed.CachedTokens != nil && *observed.CachedTokens == 0 {
-			zero := int64(0)
-			return &zero
-		}
+	if observed, ok := metadata[provider].(explicitZeroEvidence); ok && observed.ReportsExplicitZeroCacheRead() {
+		zero := int64(0)
+		return &zero
 	}
 	return nil
 }
@@ -143,4 +150,13 @@ func CacheObsSessions() int {
 	CacheObs.mu.Lock()
 	defer CacheObs.mu.Unlock()
 	return len(CacheObs.last)
+}
+
+// MessageCount is the number of message digests of the observation; a nil
+// observation (a session's first request) has none.
+func (o *CacheRequestObs) MessageCount() int {
+	if o == nil {
+		return 0
+	}
+	return len(o.Digests)
 }
