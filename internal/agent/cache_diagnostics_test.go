@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/config"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
@@ -367,7 +368,7 @@ func hashIDForTest(sessionID string) string {
 // usage falls back to plain http with no
 // exchange facts; the second row is prepared at t=3 after the first usage at
 // t=2, so its idle_s is exactly 1. Mutation revert check: if noteCacheRequestAt stops calling
-// promptcache.TakeTransport, the first row still carries the note but the
+// transportnote.TakeTransport, the first row still carries the note but the
 // SECOND row would also claim websocket/seq 3 — the
 // `require.Equal(t, "http", rows[1]["transport"])` assertion fails first.
 // Mutation revert check: if NoteTransport moves after the DEBUG early return
@@ -379,17 +380,17 @@ func hashIDForTest(sessionID string) string {
 // `requireExactCacheRequestKeys` call in source order.
 func TestCacheRequestLine_WebSocketReusedJoinsTransportFacts(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
-	promptcache.ResetTransportNotesForTest()
+	transportnote.ResetTransportNotesForTest()
 	promptcache.ResetCacheObsForTest()
-	t.Cleanup(func() { promptcache.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
+	t.Cleanup(func() { transportnote.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	ts := cacheRequestTurnStream("cache-req-ws", true)
 	sessionHash := hashIDForTest("cache-req-ws")
-	promptcache.NoteTransport(sessionHash, promptcache.TransportObs{
-		Transport: promptcache.TransportWebSocket, ExchangeSeq: 3, ConnAgeMs: 12_000, At: time.Unix(1, 0),
+	transportnote.NoteTransport(sessionHash, transportnote.TransportObs{
+		Transport: transportnote.TransportWebSocket, ExchangeSeq: 3, ConnAgeMs: 12_000, At: time.Unix(1, 0),
 	})
 	usage := fantasy.Usage{InputTokens: 900, CacheReadTokens: 100}
 	ts.noteCacheRequestAt(usage, false, nil, time.Unix(2, 0))
@@ -432,17 +433,17 @@ func TestCacheRequestLine_WebSocketReusedJoinsTransportFacts(t *testing.T) {
 // "conn_age_ms")` fails first.
 func TestCacheRequestLine_WebSocketZeroCountersArePresent(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
-	promptcache.ResetTransportNotesForTest()
+	transportnote.ResetTransportNotesForTest()
 	promptcache.ResetCacheObsForTest()
-	t.Cleanup(func() { promptcache.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
+	t.Cleanup(func() { transportnote.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	ts := cacheRequestTurnStream("cache-req-ws-zero", true)
 	zeroHash := hashIDForTest("cache-req-ws-zero")
-	promptcache.NoteTransport(zeroHash, promptcache.TransportObs{
-		Transport: promptcache.TransportWebSocket, ExchangeSeq: 0, ConnAgeMs: 0, At: time.Unix(1, 0),
+	transportnote.NoteTransport(zeroHash, transportnote.TransportObs{
+		Transport: transportnote.TransportWebSocket, ExchangeSeq: 0, ConnAgeMs: 0, At: time.Unix(1, 0),
 	})
 	ts.noteCacheRequestAt(fantasy.Usage{InputTokens: 900, CacheReadTokens: 100}, false, nil, time.Unix(2, 0))
 	rows := cacheRequestRows(t, &output)
@@ -466,17 +467,17 @@ func TestCacheRequestLine_WebSocketZeroCountersArePresent(t *testing.T) {
 // fails first.
 func TestCacheRequestLine_HTTPFallbackCarriesReason(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
-	promptcache.ResetTransportNotesForTest()
+	transportnote.ResetTransportNotesForTest()
 	promptcache.ResetCacheObsForTest()
-	t.Cleanup(func() { promptcache.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
+	t.Cleanup(func() { transportnote.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	ts := cacheRequestTurnStream("cache-req-fb", true)
 	fallbackHash := hashIDForTest("cache-req-fb")
-	promptcache.NoteTransport(fallbackHash, promptcache.TransportObs{
-		Transport: promptcache.TransportHTTPFallback, FallbackReason: "acquire_failed", At: time.Unix(1, 0),
+	transportnote.NoteTransport(fallbackHash, transportnote.TransportObs{
+		Transport: transportnote.TransportHTTPFallback, FallbackReason: "acquire_failed", At: time.Unix(1, 0),
 	})
 	ts.noteCacheRequestAt(fantasy.Usage{InputTokens: 900, CacheReadTokens: 100}, false, nil, time.Unix(2, 0))
 	rows := cacheRequestRows(t, &output)
@@ -507,9 +508,9 @@ func TestCacheRequestLine_HTTPFallbackCarriesReason(t *testing.T) {
 // first.
 func TestCacheRequestLine_PlainHTTPAndEmptyDiagnostic(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
-	promptcache.ResetTransportNotesForTest()
+	transportnote.ResetTransportNotesForTest()
 	promptcache.ResetCacheObsForTest()
-	t.Cleanup(func() { promptcache.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
+	t.Cleanup(func() { transportnote.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -557,9 +558,9 @@ func TestCacheRequestLine_PlainHTTPAndEmptyDiagnostic(t *testing.T) {
 // the miss-row field assertions below fail first.
 func TestCacheRequestLine_HitMissAndExplicitZeroEachLog(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
-	promptcache.ResetTransportNotesForTest()
+	transportnote.ResetTransportNotesForTest()
 	promptcache.ResetCacheObsForTest()
-	t.Cleanup(func() { promptcache.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
+	t.Cleanup(func() { transportnote.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -635,16 +636,16 @@ func TestCacheRequestLine_HitMissAndExplicitZeroEachLog(t *testing.T) {
 // final row's idle_s is exactly 1 (prepared t=4, prior observation t=3).
 func TestCacheRequestLine_EstimatedUsageLogsNothingAndDropsNote(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
-	promptcache.ResetTransportNotesForTest()
+	transportnote.ResetTransportNotesForTest()
 	promptcache.ResetCacheObsForTest()
-	t.Cleanup(func() { promptcache.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
+	t.Cleanup(func() { transportnote.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	ts := cacheRequestTurnStream("cache-req-est", true)
-	promptcache.NoteTransport(hashIDForTest("cache-req-est"), promptcache.TransportObs{
-		Transport: promptcache.TransportWebSocket, ExchangeSeq: 2, At: time.Unix(1, 0),
+	transportnote.NoteTransport(hashIDForTest("cache-req-est"), transportnote.TransportObs{
+		Transport: transportnote.TransportWebSocket, ExchangeSeq: 2, At: time.Unix(1, 0),
 	})
 	ts.noteCacheRequestAt(fantasy.Usage{InputTokens: 900, CacheReadTokens: 100}, true, nil, time.Unix(2, 0))
 	require.Len(t, cacheRequestRows(t, &output), 0, "estimated usage proves nothing")
@@ -683,9 +684,9 @@ func TestCacheRequestLine_EstimatedUsageLogsNothingAndDropsNote(t *testing.T) {
 // `require.Equal(t, promptcache.CacheMissFirstRequest, ...)` fails first.
 func TestCacheRequestLine_FirstRequestMissKeepsFirstRequestCause(t *testing.T) {
 	isolateAllGlobalConfigPaths(t)
-	promptcache.ResetTransportNotesForTest()
+	transportnote.ResetTransportNotesForTest()
 	promptcache.ResetCacheObsForTest()
-	t.Cleanup(func() { promptcache.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
+	t.Cleanup(func() { transportnote.ResetTransportNotesForTest(); promptcache.ResetCacheObsForTest() })
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))

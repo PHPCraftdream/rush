@@ -27,6 +27,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -366,10 +367,10 @@ func (ts *turnStream) noteCacheRequestAt(usage fantasy.Usage, estimated bool, me
 	if evidence == "" || prompt <= 0 {
 		// Estimated usage, or nothing to count: no INFO line; drop any
 		// transport note so a later request cannot inherit these facts.
-		promptcache.TakeTransport(sessionHash)
+		transportnote.TakeTransport(sessionHash)
 		return
 	}
-	note, hasNote := promptcache.TakeTransport(sessionHash)
+	note, hasNote := transportnote.TakeTransport(sessionHash)
 	promptcache.LogCacheRequest(promptcache.CacheRequestLog{SessionHash: sessionHash, Model: model, PreparedAt: ts.cachePreparedAt, Prev: prev, Transport: note, HasTransport: hasNote, PromptTokens: prompt, CachedTokens: cached, Evidence: evidence})
 	if evidence == promptcache.CacheEvidenceUnreportedZero {
 		return
