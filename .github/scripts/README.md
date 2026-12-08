@@ -69,6 +69,26 @@ other evidence selects NO Go package and does NOT force full; it is listed in
 `not_run` as "no Go owner". `testdata` ownership is handled separately by the
 selector, not by this reader scan.
 
+### Reader-only selection vs embed/testdata/mapping owners (exact rule)
+
+A test-file reader match selects the reading package DIRECTLY: it is recorded
+as `changed package (test-only read)` — NOT as a production change — so the
+package is seeded WITHOUT the transitive reverse-dependency closure (a doc
+read only by tests runs just the reading packages' tests, not their
+importers'). Evidence is classified PER OWNER: an embed, `testdata`, or
+`[[non_go_mappings]]` owner keeps its own production closure (package +
+transitive importers), but that production evidence NEVER extends to a
+different package that only test-reads the same changed file — such a reader
+owner stays direct-only even when another package embeds/maps the same path,
+and its importers are not selected. Conversely, a reader owner that ALSO has
+same-package embed/testdata/mapping evidence is a production owner. Both
+kinds of owners for one changed file are still unioned into the plan
+(union behavior, covered by
+`test_embed_and_literal_evidence_select_both_packages`; contrast tests:
+`test_doc_read_by_tests_selects_reader_packages_without_importers`,
+`test_multiple_test_readers_same_doc_direct_only_no_importers`,
+`test_embed_resource_selects_embedding_package_and_importers`).
+
 
 ## Run
 

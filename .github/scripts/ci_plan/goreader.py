@@ -11,8 +11,10 @@ or a simple identifier declared directly from either static form. The
 identifier must not be reassigned. The literal path is resolved relative to the test package's
 directory and normalized; only results that stay inside the repository
 (no absolute paths, no escaping `..` beyond the repo root) are indexed.
-Each match selects the package owning that test file as a production
-change (owner + reverse-dependency closure).
+Each match directly selects the package owning that `_test.go` file itself
+(no importer / reverse-dependency closure is applied); whether the change
+counts as production ownership from selector evidence is classified
+separately.
 
 Deliberately NOT counted (overbroad mechanisms removed):
 - String-literal mentions of a path outside a read call (mock data,
