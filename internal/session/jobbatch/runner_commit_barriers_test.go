@@ -2,6 +2,7 @@ package jobbatch
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -85,20 +86,35 @@ func TestRuntimeCommitDecisionStartAfterPublication(t *testing.T) {
 	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
 	a.report(Result{State: StateCompleted})
 	runtimeTestReceive(t, ctx, entered)
-	// Synchronous publication oracle with no watcher and no timing window:
-	// the owner loop is parked inside the commit hook (entered received,
-	// release still open) and dispatchStart runs only on that loop during
-	// publication, so any pre-release Start would already sit in the
-	// buffered starts channel; this nonblocking read is the barrier.
-	select {
-	case a := <-e.starts:
-		t.Fatalf("logical Start dispatched before publication: %s", a.launch.ID)
-	default:
+	// Synchronous dispatch-boundary oracle, no timing window and no shared
+	// global: dispatchProbe runs inside dispatchStart on THIS runner's owner
+	// loop. While this test holds release closed the loop is parked inside
+	// the commit hook, so any pre-publication dispatch would be observed
+	// with the release still open at the dispatch boundary itself; a
+	// legitimate post-publication dispatch observes the closed release,
+	// because close(release) happens-before the hook returns and therefore
+	// happens-before dispatchStart.
+	var mu sync.Mutex
+	var observed []Launch
+	r.dispatchProbe = func(l Launch) {
+		mu.Lock()
+		defer mu.Unlock()
+		select {
+		case <-release:
+			observed = append(observed, l)
+		default:
+			t.Errorf("logical Start %s dispatched before publication", l.ID)
+		}
 	}
 	close(release)
 	accepted := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
 	if accepted.launch.ID != "r.2" {
 		t.Fatalf("consumer launch %+v", accepted.launch)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observed) != 1 || observed[0].ID != "r.2" {
+		t.Fatalf("dispatch observations %+v", observed)
 	}
 	runtimeTestFinish(t, ctx, r, accepted, StateCompleted)
 	require.Equal(t, StateCompleted, runtimeTestWait(t, ctx, b).State)

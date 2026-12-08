@@ -221,6 +221,7 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 		Dependents: dependents,
 		Programs:   programs,
 		Version:    logicVersion,
+		WireBytes:  measured,
 	}, nil
 }
 

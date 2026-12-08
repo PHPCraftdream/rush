@@ -13,6 +13,7 @@ import (
 	"time"
 
 	sessionbatchread "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -673,3 +674,17 @@ func (s *BatchStore) BatchPurgeJobsOlderThan(ctx context.Context, age time.Durat
 // only require "old rows are purged, recent ones are kept", not a tunable
 // knob.
 const AsyncDataRetentionAge = 7 * 24 * time.Hour
+
+// batchCommitOutcomeState maps a view outcome onto batch_nodes.outcome_state.
+// The base schema CHECK reserves that column for EXECUTOR outcomes
+// (”, completed, failed, cancelled, timed_out, interrupted) and excludes
+// 'skipped': a decision skip has no executor response, so the node row keeps
+// the empty outcome while state='skipped', the outcome code and the
+// batch_logic_decisions row carry the typed skip durably. Everything else is
+// written verbatim.
+func batchCommitOutcomeState(s jobbatch.State) string {
+	if s == jobbatch.StateSkipped {
+		return ""
+	}
+	return string(s)
+}

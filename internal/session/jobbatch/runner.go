@@ -42,6 +42,11 @@ type Runner struct {
 	closing             bool
 	closeOnce           sync.Once
 	requestHooks        *runnerRequestHooks
+	// dispatchProbe is the instance-local synchronous dispatch-boundary
+	// oracle (test-only; nil in production). It runs inside dispatchStart on
+	// the owner loop before any executor handoff, so observations are
+	// ordered with publication without channel sampling or global state.
+	dispatchProbe func(Launch)
 
 	// Published state and lifetime cleanup survive the engine loop.
 	mu             sync.Mutex
@@ -310,13 +315,19 @@ func (r *Runner) apply(e Event) (Transition, error) {
 		r.mu.Unlock()
 		return Transition{}, ErrClosed
 	}
+	// An Add whose storage commit may later fail checkpoints the whole
+	// Engine so failCommit can undo it (runner_commit.go engineCheckpoint).
+	var undo *engineCheckpoint
+	if r.commitHook != nil && e.Type == EventAdd {
+		undo = r.engine.checkpoint()
+	}
 	t, err := r.engine.Apply(e)
 	r.mu.Unlock()
 	if err != nil {
 		return Transition{}, err
 	}
 	if r.commitHook != nil {
-		return r.applyDurable(t)
+		return r.applyDurable(t, undo)
 	}
 
 	r.mu.Lock()

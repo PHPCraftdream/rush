@@ -104,6 +104,9 @@ func (r *Runner) dispatchStart(l Launch) {
 	if a.dispatched || a.retired {
 		return
 	}
+	if r.dispatchProbe != nil {
+		r.dispatchProbe(l)
+	}
 	if r.commitHook != nil && a.ctx.Err() != nil {
 		a.physicalReturn = true
 		r.apply(Event{Type: EventStartRejected, Node: l.ID, Token: l.Token, Reason: RejectCancelled, Code: CodeStartFailed})
