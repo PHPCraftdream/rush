@@ -426,6 +426,11 @@ func TestSessionsStatus_UnknownDriverProbeDoesNotClaimAlive(t *testing.T) {
 //   - unknown+held / unrecognized+held: unknown/unrecognized probes fall back
 //     to Alive=true only under a held lock; reverting the fallback fails the
 //     require.Equal(t, true, p.Alive) first.
+//   - unknown+held / unrecognized+held notes: the liveness note is split by
+//     the lock state. Appending the old note unconditionally again (always
+//     saying "process liveness could not be established" even with a held
+//     lock) first fails the complete notes require.Equal for unknown+held,
+//     and dropping the note fails the same assertion.
 //   - unknown+dead / unknown+no-lock: a held-lock fallback applied to other
 //     lock kinds (or their absence) would fail require.Equal(t, "unknown",
 //     p.Alive) first; the zero-value lock explicitly represents no lock.
@@ -441,17 +446,32 @@ func TestSessionsStatus_ProcessBlockFollowsDriverProbeStatus(t *testing.T) {
 		lockPID   int
 		wantAlive any
 		evidence  []string
-		wantNote  bool
+		wantNotes []string
 	}{
 		{name: "alive", status: sessionhosts.HostStatusAlive, wantAlive: true, evidence: []string{"says the host is alive"}},
 		{name: "dead", status: sessionhosts.HostStatusDead, wantAlive: false, evidence: []string{"says the host is dead"}},
-		{name: "unknown+no-lock", status: sessionhosts.HostStatusUnknown, wantAlive: "unknown", evidence: []string{"probe is unknown"}, wantNote: true},
-		{name: "unrecognized", status: sessionhosts.HostLockStatus(99), wantAlive: "unknown", evidence: []string{"unrecognized status"}, wantNote: true},
+		{
+			name: "unknown+no-lock", status: sessionhosts.HostStatusUnknown, wantAlive: "unknown", evidence: []string{"probe is unknown"},
+			wantNotes: []string{"host lock probe unknown for driver host hostxx; process liveness could not be established"},
+		},
+		{
+			name: "unrecognized", status: sessionhosts.HostLockStatus(99), wantAlive: "unknown", evidence: []string{"unrecognized status"},
+			wantNotes: []string{"host lock probe returned an unrecognized status for driver host hostxx; process liveness could not be established"},
+		},
 		{name: "alive+held", status: sessionhosts.HostStatusAlive, lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: true, evidence: []string{"says the host is alive"}},
 		{name: "dead+held", status: sessionhosts.HostStatusDead, lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: false, evidence: []string{"says the host is dead"}},
-		{name: "unknown+held", status: sessionhosts.HostStatusUnknown, lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: true, evidence: []string{"rush run driver marker", "probe is unknown", "session lock held by PID 7"}, wantNote: true},
-		{name: "unrecognized+held", status: sessionhosts.HostLockStatus(99), lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: true, evidence: []string{"rush run driver marker", "unrecognized status", "session lock held by PID 7"}, wantNote: true},
-		{name: "unknown+dead", status: sessionhosts.HostStatusUnknown, lockKind: sessionfacts.LockDead, lockPID: 7, wantAlive: "unknown", evidence: []string{"probe is unknown"}, wantNote: true},
+		{
+			name: "unknown+held", status: sessionhosts.HostStatusUnknown, lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: true, evidence: []string{"rush run driver marker", "probe is unknown", "session lock held by PID 7"},
+			wantNotes: []string{"host lock probe unknown for driver host hostxx"},
+		},
+		{
+			name: "unrecognized+held", status: sessionhosts.HostLockStatus(99), lockKind: sessionfacts.LockHeld, lockPID: 7, wantAlive: true, evidence: []string{"rush run driver marker", "unrecognized status", "session lock held by PID 7"},
+			wantNotes: []string{"host lock probe returned an unrecognized status for driver host hostxx"},
+		},
+		{
+			name: "unknown+dead", status: sessionhosts.HostStatusUnknown, lockKind: sessionfacts.LockDead, lockPID: 7, wantAlive: "unknown", evidence: []string{"probe is unknown"},
+			wantNotes: []string{"host lock probe unknown for driver host hostxx; process liveness could not be established"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -466,7 +486,7 @@ func TestSessionsStatus_ProcessBlockFollowsDriverProbeStatus(t *testing.T) {
 			}
 			require.NotNil(t, p.DriverPID)
 			require.Equal(t, int64(4242), *p.DriverPID)
-			require.Equal(t, tc.wantNote, len(notes) > 0, "notes: %v", notes)
+			require.Equal(t, tc.wantNotes, notes, "notes: %v", notes)
 		})
 	}
 }
