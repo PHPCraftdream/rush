@@ -2,6 +2,7 @@ package modelcontrol
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
 type MutationRunner interface {
@@ -152,6 +154,15 @@ func (c Mutations[I]) Run(ctx context.Context, invocation I, reg *toolwrap.Polic
 	if attached {
 		if c.Leases.Matches == nil || !c.Leases.Matches(jobbatch.ID(liveRoot), inv.DiskBindingID, inv.RegistryID) {
 			return "", c.DiskUnavailable
+		}
+		// P1-b: the reservation hash covers only the serialized spec, and a
+		// logic definition is never serialized (TaskSpec.logic is internal),
+		// so an identical payload with a changed only-`if` or only-`needs`
+		// member hashes the same and would attach to the old graph. Compare
+		// the requested definitions against the live root's durable logic
+		// image before delivering.
+		if err := c.verifyAttachedLogic(ctx, inv, raw, jobbatch.ID(liveRoot)); err != nil {
+			return "", err
 		}
 		locked = false
 		runMu.Unlock()
@@ -311,4 +322,87 @@ func (c Mutations[I]) Add(ctx context.Context, caller, root, parent string, invo
 		specs[i] = spec
 	}
 	return c.Runner.Add(ctx, jobbatch.AddRequest{Parent: jobbatch.ID(parent), Items: specs, Ref: inv.CallID})
+}
+
+// verifyAttachedLogic refuses a live-root attach whose requested sibling
+// logic does not match the root's durable logic image (P1-b, model-side
+// only). The reservation hash covers only the serialized spec — TaskSpec's
+// internal logic definition is never serialized — so a changed only-`if` or
+// only-`needs` member, a definition moved to a different nested parent or
+// ordinal, or a retry that REMOVED all logic fields all hash (or skip)
+// identically and must not re-attach to the old graph. The requested rows
+// carry the engine's own node IDs (build() rule: "<parent>.<1-based item
+// ordinal>", nested batches included), definition version 1 like the
+// durable writer, exact needs JSON and exact if presence+source; the
+// comparison is the existing DB replay contract
+// db.BatchLogicSubmitDefinitionsMatch (source-inspected, not modified):
+// exact two-directional NodeID match against stored definitions EXCLUDING
+// nodes introduced by a later batch_add (the durable Add delta), so an
+// unchanged retry after an append still attaches. An empty requested set is
+// accepted only when no original-submit definition is stored — a legacy
+// retry of a no-logic root reads an empty image and attaches exactly as
+// before, while a logic-free retry of a logic root is refused. The probe
+// InputHash is never diverged from the reservation hash.
+func (c Mutations[I]) verifyAttachedLogic(ctx context.Context, inv MutationInvocation, raw Spec, root jobbatch.ID) error {
+	requested := requestedSubmitLogicDefs(string(root), raw)
+	snap, err := c.Access.ReadAuthorized(ctx, inv.SessionID, string(root))
+	if err != nil {
+		if len(requested) == 0 {
+			// Residual risk: an unreadable live root may contain logic. We
+			// fail open only for a no-logic legacy retry to preserve the
+			// historical attach contract; any logic-bearing request remains
+			// fail-closed because its identity cannot be verified.
+			return nil
+		}
+		return fmt.Errorf("batch attach: logic image unavailable: %w", err)
+	}
+	if len(snap.Logic.Definitions) == 0 && len(requested) == 0 {
+		return nil // legacy no-logic attach, no logic rows anywhere
+	}
+	if !db.BatchLogicSubmitDefinitionsMatch(snap.Logic, requested) {
+		return errors.New("batch attach: requested sibling logic differs from the live root's stored definitions")
+	}
+	return nil
+}
+
+// requestedSubmitLogicDefs rebuilds the definition rows the ORIGINAL Submit
+// would have persisted for raw, with the engine's node-ID rule (engine.go
+// build(): every item, task or batch, is "<parent>.<1-based ordinal>"
+// starting at the root ID; nested batch items extend the parent path), the
+// durable writer's needs encoding ("[]" for none), if presence+source and
+// definition version 1. Logic members never sit on a batch container
+// (BuildSpec rejects that placement), so only leaf items produce rows.
+func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRow {
+	var defs []db.BatchLogicDefinitionRow
+	var walk func(items []Item, parent string)
+	walk = func(items []Item, parent string) {
+		for i, it := range items {
+			id := fmt.Sprintf("%s.%d", parent, i+1)
+			if it.Batch != nil {
+				walk(it.Batch.Items, id)
+				continue
+			}
+			if it.ID == nil && it.Needs == nil && it.If == nil {
+				continue
+			}
+			name := ""
+			if it.ID != nil {
+				name = *it.ID
+			}
+			needs := "[]"
+			if len(it.Needs) > 0 {
+				if b, err := json.Marshal(it.Needs); err == nil {
+					needs = string(b)
+				}
+			}
+			row := db.BatchLogicDefinitionRow{NodeID: id, Name: name, NeedsJSON: needs, DefinitionVersion: 1}
+			if it.If != nil {
+				src := *it.If
+				row.IfSource = &src
+			}
+			defs = append(defs, row)
+		}
+	}
+	walk(raw.Items, root)
+	return defs
 }

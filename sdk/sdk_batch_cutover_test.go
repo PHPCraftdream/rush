@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/PHPCraftdream/rush/sdk"
 	"github.com/stretchr/testify/require"
 )
@@ -634,4 +635,90 @@ func TestSDKBatchRuntimeCancelSettlesAcceptedWork(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(workDir, filepath.FromSlash(path)))
 	require.NoError(t, err)
 	require.Equal(t, content, string(got))
+}
+
+// TestSDKScriptedModelBatchLogicFalseBranch drives a scripted openai-compat
+// provider through a REAL public sdk.Run turn whose model emits batch_run
+// with P1 sibling logic (id/needs/if), then a second batch_run whose false
+// branch carries a tool outside the pinned toolset. Oracles:
+//
+//   - the producer leaf writes its file; the forbidden leaf under
+//     `if:"failure()"` with all needs succeeding is admitted but SKIPPED —
+//     its file never exists;
+//   - the forbidden tool inside the same statically false branch is refused
+//     at admission and the refusal reaches the model as the batch_run tool
+//     result (no root, no provider-side leaf work).
+func TestSDKScriptedModelBatchLogicFalseBranch(t *testing.T) {
+	isolateGlobalConfig(t)
+	workDir := evalTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(workDir, "scoped"), 0o755))
+	// Fixture contract: the real App resolves the project config and its
+	// .rush data dir from the process working directory, so the test runs
+	// ON the project dir. t.Chdir restores the previous directory at test
+	// end, AFTER this test's later-registered client.Close cleanup runs
+	// (cleanup order is LIFO), so the client is closed inside the project.
+	t.Chdir(workDir)
+	var requests atomic.Int64
+	logicArgs := map[string]any{"spec": map[string]any{
+		"mode": "parallel",
+		"items": []map[string]any{
+			{"id": "a", "tool": "fs_write", "input": map[string]any{"items": []map[string]any{{"path": "scoped/sdk-logic-a.txt", "content": "SDK_LOGIC_A"}}}},
+			{"id": "skip", "needs": []string{"a"}, "if": "failure()", "tool": "fs_write", "input": map[string]any{"items": []map[string]any{{"path": "scoped/sdk-logic-skip.txt", "content": "SDK_LOGIC_SKIP"}}}},
+		},
+	}}
+	badArgs := map[string]any{"spec": map[string]any{
+		"mode": "parallel",
+		"items": []map[string]any{
+			{"id": "g", "tool": "fs_write", "input": map[string]any{"items": []map[string]any{{"path": "scoped/sdk-logic-g.txt", "content": "SDK_LOGIC_G"}}}},
+			{"id": "bad", "needs": []string{"g"}, "if": "failure()", "tool": "definitely_not_pinned", "input": map[string]any{}},
+		},
+	}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		n := requests.Add(1)
+		switch {
+		case n == 1:
+			sseChunks(t, w, []map[string]any{toolCallChunkNamed("probe", "call_run_logic", "batch_run", logicArgs), finishChunk("probe", "tool_calls")})
+		case bytes.Contains(body, []byte(`"call_run_bad"`)):
+			sseChunks(t, w, []map[string]any{textChunk("probe", "done"), finishChunk("probe", "stop")})
+		default:
+			// The turn after the first batch_run result: emit the refused shape.
+			sseChunks(t, w, []map[string]any{toolCallChunkNamed("probe", "call_run_bad", "batch_run", badArgs), finishChunk("probe", "tool_calls")})
+		}
+	}))
+	t.Cleanup(server.Close)
+	writeProbeRushJSON(t, workDir, server.URL)
+	client, err := sdk.Open(context.Background(), sdk.Options{WorkingDir: workDir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	const sessionID = "sdk-batch-logic-false-branch"
+	seedTenantSession(t, workDir, sessionID)
+	res, err := client.Run(context.Background(), sdk.RunRequest{
+		Prompt: "run the scripted batch", Mode: sdk.RunModeJSON, ContinueSessionID: sessionID, HideSpinner: true,
+		Overrides: sdk.RunOverrides{FolderScopes: []sdk.FolderScope{{Dir: "scoped", Ops: []sdk.FileOp{sdk.FileOpCreate, sdk.FileOpRead}}}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, "done", res.FinalText, "the run finishes after both batch_run results")
+	msgs, err := client.Messages(context.Background(), sessionID)
+	require.NoError(t, err)
+	var batchResults []message.ToolResult
+	for _, tr := range toolResultsOf(msgs) {
+		if tr.Name == "batch_run" {
+			batchResults = append(batchResults, tr)
+		}
+	}
+	require.Len(t, batchResults, 2, "both scripted batch_run calls executed as real tools")
+	require.False(t, batchResults[0].IsError, "the logic join is admitted and runs: %s", batchResults[0].Content)
+	require.True(t, batchResults[1].IsError, "the forbidden-tool false branch is refused: %s", batchResults[1].Content)
+	require.Contains(t, batchResults[1].Content, "unavailable in calling pinned toolset")
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(workDir, "scoped", "sdk-logic-a.txt"))
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond, "the producer leaf's real fs_write never landed")
+	got, err := os.ReadFile(filepath.Join(workDir, "scoped", "sdk-logic-a.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "SDK_LOGIC_A", string(got), "the producer leaf wrote through the real fs tool")
+	_, err = os.Stat(filepath.Join(workDir, "scoped", "sdk-logic-skip.txt"))
+	require.ErrorIs(t, err, os.ErrNotExist, "the false-branch leaf must be skipped, not executed")
 }
