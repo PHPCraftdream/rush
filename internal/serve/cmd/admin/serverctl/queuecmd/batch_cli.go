@@ -28,9 +28,11 @@ var (
 
 Commands: run (execute a spec file or stdin and wait), show (node tree for
 a batch root), add (owner-process-only item addition), stop (queue a stop
-request). Served, answerable batches go through "rush api batch run".`,
+request), validate (offline structural check, no authority attestation).
+Served, answerable batches go through "rush api batch run".`,
 		Example: `rush batch run < spec.json
-rush batch show <root-id>`,
+rush batch show <root-id>
+rush batch validate -f spec.json`,
 	}
 	batchRunCmd = &cobra.Command{
 		Use: "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: `Run a batch spec (JSON or Ktav, from a file or standard input) in this
@@ -51,7 +53,14 @@ Every task leaf reports an output_status: available (output was read,
 including a successful read of zero bytes), not_started (the leaf never
 ran, e.g. a sequential stop skip), or expired (a released leaf whose
 cached output is gone). --json always includes output_status; text lines
-append " output_status=<value>" only for not_started and expired.`,
+append " output_status=<value>" only for not_started and expired.
+
+Task leaves may declare P1 logic: an author id, a nonempty needs array of
+sibling ids, and an if predicate string (for example failure() or
+needs.guide.result == 'failed'). A leaf with needs waits until every
+named sibling is terminal and runs only when its predicate holds; an
+unmet predicate skips the leaf. JSON "if":false is not an expression and
+is rejected; use rush batch validate -f to check structure offline.`,
 	}
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a
@@ -60,7 +69,17 @@ partial tree. Use --json for structured output.`}
 argument names a batch root or a nested batch parent (not a task leaf);
 a leaf, unknown, ambiguous, or foreign node is refused. This command is
 owner-process-only: a separate rush CLI process cannot access the owner's
-runtime and cannot add items. The spec must contain batch items.`}
+runtime and cannot add items. The spec must contain batch items, encoded
+as JSON or Ktav (the same schema as run). Appended task leaves may declare
+P1 logic members: an author id (unique among the target's siblings), a
+nonempty needs array of sibling ids, and an if predicate string. An
+appended item may reference siblings that already exist on the target or
+siblings appended in the same fragment; a name may never be reused,
+whether it already exists or appears twice in one fragment. The fragment
+is parsed and bound with the same strict compiler and typed diagnostics
+as run; validation of the merged graph happens at admission in the owner
+process.`, Example: `rush batch add <root-or-parent> --spec fragment.json
+rush batch add <root-or-parent> --spec -`}
 	batchStopCmd = &cobra.Command{Use: "stop <root-id|node-id>", Short: "Queue a stop request for a batch root or node", Args: cobra.ExactArgs(1), RunE: batchStop, Long: `Queue a request to stop a batch root or node. By default the result is
 queued; --wait (up to 30s) waits for the owner acknowledgement. An
 applied/accepted acknowledgement confirms the request was accepted, not
@@ -392,7 +411,9 @@ func NewBatchCmd() *cobra.Command {
 		batchStopCmd.Flags().Duration("wait", 0, "Wait up to 30s for owner acknowledgement; zero reports queued")
 		batchShowCmd.Flags().Bool("json", false, "Emit structured JSON")
 		batchStopCmd.Flags().Bool("json", false, "Emit structured JSON")
-		batchCmd.AddCommand(batchRunCmd, batchShowCmd, batchAddCmd, batchStopCmd)
+		batchValidateCmd.Flags().StringP("spec", "f", "-", "BatchSpec JSON or Ktav file (default stdin)")
+		batchValidateCmd.Flags().Bool("json", false, "Emit structured JSON")
+		batchCmd.AddCommand(batchRunCmd, batchShowCmd, batchAddCmd, batchStopCmd, batchValidateCmd)
 	})
 	return cmdkit.DeepFreshCmd(batchCmd)
 }

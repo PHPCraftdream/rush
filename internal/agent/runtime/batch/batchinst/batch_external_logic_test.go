@@ -1,0 +1,351 @@
+package batchinst
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
+	"github.com/stretchr/testify/require"
+)
+
+// batch_external_logic_test.go covers the CLI-LOGIC external intake (I1
+// parse layer): the logic-enabled parser accepts P1 id/needs/if on task
+// leaves, the plain parser (the served REST entry, traced at
+// internal/serve/server/rest/apibatch/handlers.go:195 via
+// agent.ParseBatchExternalSpecJSONWithAgentDepth) refuses them with a typed
+// not_yet_available diagnostic, and later-lane spellings are refused on
+// both entries with their own typed diagnostic.
+
+const logicJoinSpecJSON = `{"mode":"parallel","items":[
+ {"id":"guide","tool":"run_command","input":{"program":"git","args":["status"]}},
+ {"id":"readme","tool":"view","input":{"file_path":"README.md"}},
+ {"id":"join_checks","needs":["guide","readme"],"tool":"run_command","input":{"program":"git","args":["log","-1"]}},
+ {"id":"diagnose","needs":["guide","readme"],"if":"failure()","tool":"run_command","input":{"program":"git","args":["diff","--stat"]}},
+ {"id":"report","needs":["join_checks","diagnose"],"if":"always()","tool":"view","input":{"file_path":"docs.md"}}
+]}`
+
+func logicDiagnostic(t *testing.T, err error) *logic.Diagnostic {
+	t.Helper()
+	require.Error(t, err)
+	var d *logic.Diagnostic
+	require.True(t, errors.As(err, &d), "expected typed logic diagnostic, got %v", err)
+	return d
+}
+
+func TestExternalLogicParseAcceptsNeedsAndIf(t *testing.T) {
+	spec, err := ParseBatchExternalSpecJSONWithLogic([]byte(logicJoinSpecJSON))
+	require.NoError(t, err)
+	require.NotNil(t, spec.Batch)
+	require.Len(t, spec.Batch.Items, 5)
+	for i := range spec.Batch.Items {
+		require.NotNil(t, spec.Batch.Items[i].Task, "leaf %d must stay a task", i)
+	}
+}
+
+func TestExternalLogicPlainParserRefusesLogicFields(t *testing.T) {
+	// Served-path gate: the plain parser (used by the served REST intake)
+	// must refuse every P1 member with a typed not_yet_available diagnostic.
+	for _, raw := range []string{
+		`{"mode":"parallel","items":[{"id":"a","tool":"view","input":{}}]}`,
+		`{"mode":"parallel","items":[{"needs":["a"],"tool":"view","input":{}}]}`,
+		`{"mode":"parallel","items":[{"if":"always()","tool":"view","input":{}}]}`,
+		`{"id":"a","mode":"parallel","items":[{"tool":"view","input":{}}]}`,
+	} {
+		_, err := ParseBatchExternalSpecJSONWithAgentDepth([]byte(raw), 2)
+		d := logicDiagnostic(t, err)
+		require.Equal(t, "not_yet_available", d.Code, "input %s", raw)
+		require.Equal(t, "logic", d.Feature, "input %s", raw)
+	}
+	// Plain and WithAgentDepth agree: both are gated entries.
+	_, err := ParseBatchExternalSpecJSON([]byte(`{"mode":"parallel","items":[{"id":"a","tool":"view","input":{}}]}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "not_yet_available", d.Code)
+}
+
+func TestExternalLogicRefusesLaterLaneFields(t *testing.T) {
+	for _, tc := range []struct {
+		raw, feature string
+	}{
+		{`{"mode":"parallel","items":[{"id":"a","continue_on_error":true,"tool":"view","input":{}}]}`, "continue_on_error"},
+		{`{"mode":"parallel","items":[{"id":"a","timeout":"45s","tool":"view","input":{}}]}`, "timeout"},
+		{`{"mode":"parallel","items":[{"id":"a","matrix":{"lines":[1]},"tool":"view","input":{}}]}`, "matrix"},
+		{`{"mode":"parallel","items":[{"id":"a","env":{"x":"y"},"tool":"view","input":{}}]}`, "env"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, "not_yet_available", d.Code, "input %s", tc.raw)
+		require.Equal(t, tc.feature, d.Feature, "feature label matches logic.Bind, input %s", tc.raw)
+		require.Equal(t, "items[0]."+tc.feature, d.Path, "input %s", tc.raw)
+		require.Greater(t, d.Offset, 0, "byte offset of the offending key, input %s", tc.raw)
+	}
+}
+
+func TestExternalLogicRejectsNullAndWrongTypeIf(t *testing.T) {
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"id":"a","if":null,"tool":"view","input":{}}]}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "invalid_null", d.Code)
+
+	// JSON "if":false (and Ktav if: false, which converts to the same JSON)
+	// is not an expression and must be rejected as a typed invalid_type
+	// diagnostic at the raw boundary, not an ordinary decoder type error.
+	_, err = ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"id":"a","if":false,"tool":"view","input":{}}]}`))
+	d = logicDiagnostic(t, err)
+	require.Equal(t, "invalid_type", d.Code)
+}
+
+func TestExternalLogicRejectsWrongTypeMembers(t *testing.T) {
+	// Explicit wrong JSON types for P1 members are caught at the raw
+	// boundary with a stable invalid_type code, field path, logic feature
+	// and key byte offset; null keeps invalid_null and empties keep their
+	// exact emptiness codes.
+	for _, tc := range []struct {
+		raw, path string
+	}{
+		{`{"mode":"parallel","items":[{"id":1,"tool":"view","input":{}}]}`, "items[0].id"},
+		{`{"mode":"parallel","items":[{"id":"a","needs":"x","tool":"view","input":{}}]}`, "items[0].needs"},
+		{`{"mode":"parallel","items":[{"id":"a","if":false,"tool":"view","input":{}}]}`, "items[0].if"},
+		{`{"mode":"parallel","items":[{"id":"a","if":{},"tool":"view","input":{}}]}`, "items[0].if"},
+		// Every member of a present needs array must be a string: a
+		// non-string member is a typed invalid_type diagnostic naming the
+		// member index, not an ordinary decoder type error.
+		{`{"mode":"parallel","items":[{"id":"a","needs":[1],"tool":"view","input":{}}]}`, "items[0].needs[0]"},
+		{`{"mode":"parallel","items":[{"id":"a","needs":["b",2],"tool":"view","input":{}}]}`, "items[0].needs[1]"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, "invalid_type", d.Code, "input %s", tc.raw)
+		require.Equal(t, tc.path, d.Path, "input %s", tc.raw)
+		require.Equal(t, "logic", d.Feature, "input %s", tc.raw)
+		require.Greater(t, d.Offset, 0, "byte offset of the offending key, input %s", tc.raw)
+	}
+	// null and empties keep their exact codes alongside invalid_type.
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"id":"a","needs":null,"tool":"view","input":{}}]}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "invalid_null", d.Code)
+	_, err = ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"id":"a","if":"","tool":"view","input":{}}]}`))
+	d = logicDiagnostic(t, err)
+	require.Equal(t, "empty_if", d.Code)
+}
+
+func TestExternalLogicRejectsEscapedKeySpellings(t *testing.T) {
+	// JSON escapes in key tokens decode to the same member name, so an
+	// escaped duplicate ("i\u0064" == "id") and an escaped wrong-case alias
+	// are caught by the same bounded key scan as their plain spellings.
+	for _, tc := range []struct {
+		raw, code, path string
+	}{
+		{`{"mode":"parallel","items":[{"id":"a","i\u0064":"b","tool":"view","input":{}}]}`, "duplicate_field", "items[0].id"},
+		{`{"mode":"parallel","items":[{"I\u0044":"a","tool":"view","input":{}}]}`, "wrong_case_field", "items[0].ID"},
+		{`{"mode":"parallel","items":[{"id":"a","N\u0065eds":["b"],"tool":"view","input":{}}]}`, "wrong_case_field", "items[0].Needs"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, tc.code, d.Code, "input %s", tc.raw)
+		require.Equal(t, tc.path, d.Path, "input %s", tc.raw)
+		require.Equal(t, "logic", d.Feature, "input %s", tc.raw)
+		require.Greater(t, d.Offset, 0, "input %s", tc.raw)
+	}
+	// Escaped `input` keys stay opaque: the scan never descends into one.
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"tool":"run_command","input":{"i\u0064":"x"}}]}`))
+	require.NoError(t, err)
+}
+
+func TestExternalLogicRejectsLogicOnBatchContainer(t *testing.T) {
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","needs":["a"],"items":[{"tool":"view","input":{}}]}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "invalid_placement", d.Code)
+	require.Equal(t, "needs", d.Path)
+}
+
+func TestExternalLogicRejectsBadPredicate(t *testing.T) {
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"id":"a","needs":["a"],"if":"needs.a.result == failed","tool":"view","input":{}}]}`))
+	d := logicDiagnostic(t, err)
+	require.NotEmpty(t, d.Code, "expected a typed compile diagnostic")
+}
+
+func TestExternalLogicNestedDiagnosticPath(t *testing.T) {
+	raw := `{"mode":"parallel","items":[{"tool":"view","input":{}},{"mode":"parallel","items":[{"id":"x","if":"failure()","tool":"view","input":{}},{"id":"y","continue_on_error":true,"tool":"view","input":{}}]}]}`
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "not_yet_available", d.Code)
+	require.Contains(t, d.Path, "items[1].items[1].continue_on_error")
+	require.Greater(t, d.Offset, 0, "byte offset relative to the enclosing object")
+}
+
+func TestExternalLogicRejectsExplicitEmptyMembers(t *testing.T) {
+	// Design V1: a present `needs` is nonempty, an explicit empty `id` and
+	// an explicit empty `if` are invalid. Each is rejected at the raw
+	// boundary with its own typed diagnostic, field path and byte offset,
+	// so true absence and explicit emptiness can never be conflated.
+	for _, tc := range []struct {
+		raw, code, path string
+	}{
+		{`{"mode":"parallel","items":[{"id":"a","needs":[],"tool":"view","input":{}}]}`, "empty_needs", "items[0].needs"},
+		{`{"mode":"parallel","items":[{"id":"","tool":"view","input":{}}]}`, "empty_id", "items[0].id"},
+		{`{"mode":"parallel","items":[{"id":"a","if":"","tool":"view","input":{}}]}`, "empty_if", "items[0].if"},
+		// Spaced empty array: the empty-needs detection decodes the value's
+		// JSON shape and checks its length, never compares text, so `[ ]`
+		// (which the struct decoder would expand to zero variadic args and
+		// bypass logic.Bind's nonempty rule) is caught identically. The
+		// offset is the exact byte offset of the `"needs"` key within the
+		// item object (`{"id":"a",` = 10 bytes).
+		{`{"mode":"parallel","items":[{"id":"a","needs":[ ],"tool":"view","input":{}}]}`, "empty_needs", "items[0].needs"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, tc.code, d.Code, "input %s", tc.raw)
+		require.Equal(t, tc.path, d.Path, "input %s", tc.raw)
+		require.Equal(t, "logic", d.Feature, "input %s", tc.raw)
+		require.Greater(t, d.Offset, 0, "byte offset of the offending key, input %s", tc.raw)
+	}
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"id":"a","needs":[ ],"tool":"view","input":{}}]}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, 10, d.Offset, "exact byte offset of the needs key within the item object")
+}
+
+func TestExternalLogicRejectsDuplicateLogicKeys(t *testing.T) {
+	// The map decode keeps only the last duplicate, so duplicates are
+	// caught by the bounded byte-level key scan before struct decode.
+	for _, tc := range []struct {
+		raw, key string
+	}{
+		{`{"mode":"parallel","items":[{"id":"a","id":"b","tool":"view","input":{}}]}`, "id"},
+		{`{"mode":"parallel","items":[{"id":"a","needs":["b"],"needs":["c"],"tool":"view","input":{}}]}`, "needs"},
+		{`{"mode":"parallel","items":[{"id":"a","if":"always()","if":"failure()","tool":"view","input":{}}]}`, "if"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, "duplicate_field", d.Code, "input %s", tc.raw)
+		require.Equal(t, "items[0]."+tc.key, d.Path, "input %s", tc.raw)
+		require.Greater(t, d.Offset, 0, "input %s", tc.raw)
+	}
+}
+
+func TestExternalLogicAcceptsExactCanonicalKeys(t *testing.T) {
+	// Regression (round 2): the wrong-case scan previously rejected the
+	// exact canonical spellings themselves (EqualFold matched "mode"
+	// against "mode"), so every ordinary spec was refused. Exact canonical
+	// keys — structural, P1 and later-lane names — must be accepted; only
+	// a case-insensitive match with a different spelling is rejected.
+	// mode sequential keeps this a valid canonical example: a parallel spec
+	// carrying on_fail is rejected (specAt refuses on_fail outside sequential),
+	// and a sequential spec caps max_parallel at 1.
+	raw := `{"mode":"sequential","notify":"all","on_fail":"stop","max_parallel":1,"max_agent_depth":1,` +
+		`"items":[{"id":"a","needs":["b"],"if":"failure()","tool":"run_command","input":{"program":"git"}}]}`
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
+	require.NoError(t, err)
+	// The plain entry accepts the same spec minus the logic members.
+	_, err = ParseBatchExternalSpecJSON([]byte(`{"tool":"view","input":{"path":"x"}}`))
+	require.NoError(t, err)
+	// Aliases of members the walker reads (here items, which would hide its
+	// children from the walk) stay rejected; the key is quoted valid JSON.
+	for _, alias := range []string{"Items", "ITEMS"} {
+		wrapped := `{"mode":"parallel","` + alias + `":[{"tool":"view","input":{}}]}`
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(wrapped))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, "wrong_case_field", d.Code, "input %s", wrapped)
+		require.Equal(t, alias, d.Path, "input %s", wrapped)
+	}
+}
+
+// Review item 2: a legacy batch without any logic key keeps today's
+// behavior. The presentation members the walker never reads (mode, notify,
+// on_fail, max_parallel, max_agent_depth) stay case-insensitive, exactly as
+// the struct decoder always matched them; only members the walker acts on
+// are exact-case. Revert check: drop the legacyCaseInsensitiveKeys skip in
+// checkExternalKeySpellings and `Mode` / `Notify` become wrong_case_field.
+func TestExternalLogicLegacyPresentationKeysStayCaseInsensitive(t *testing.T) {
+	for _, raw := range []string{
+		`{"Mode":"parallel","items":[{"tool":"view","input":{}}]}`,
+		`{"mode":"parallel","Notify":"all","items":[{"tool":"view","input":{}}]}`,
+		`{"mode":"sequential","On_Fail":"stop","items":[{"tool":"view","input":{}}]}`,
+		`{"mode":"parallel","MAX_AGENT_DEPTH":1,"items":[{"tool":"view","input":{}}]}`,
+	} {
+		_, err := ParseBatchExternalSpecJSON([]byte(raw))
+		require.NoError(t, err, "plain parser, input %s", raw)
+		_, err = ParseBatchExternalSpecJSONWithLogic([]byte(raw))
+		require.NoError(t, err, "logic parser, input %s", raw)
+	}
+}
+
+func TestExternalLogicRejectsDuplicateItemsArrays(t *testing.T) {
+	// Round 2 served-gate fix: a duplicate `items` array is rejected on
+	// every entry. The map decode walks only the last array, so without
+	// this rejection an earlier array could carry members the walker never
+	// visits — P1 logic keys hidden from the plain served gate (the struct
+	// decoder reuses slice elements across duplicate arrays).
+	hidden := `{"mode":"parallel","items":[{"id":"a","tool":"view","input":{}}],"items":[{"tool":"view","input":{}}]}`
+	_, err := ParseBatchExternalSpecJSONWithAgentDepth([]byte(hidden), 2)
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "duplicate_field", d.Code)
+	require.Equal(t, "items", d.Path)
+	require.Greater(t, d.Offset, 0)
+	// Same rejection on the logic-enabled entry, where the visible last
+	// array is clean.
+	_, err = ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[{"tool":"view","input":{}}],"items":[{"tool":"view","input":{}}]}`))
+	d = logicDiagnostic(t, err)
+	require.Equal(t, "duplicate_field", d.Code)
+}
+
+func TestExternalLogicDuplicateLegacyKeysUnpoliced(t *testing.T) {
+	// Plan design §6: duplicate rejection is scoped to the structural logic
+	// keys (`id`, `needs`, `if`) — opaque legacy structural input is not
+	// policed for duplicates. A duplicate `mode` keeps legacy JSON map
+	// semantics (last duplicate wins, decode succeeds), and a duplicate key
+	// inside an opaque `input` payload is never even seen by the scan.
+	raw := `{"mode":"sequential","mode":"parallel","items":[{"id":"a","tool":"edit","tool":"view","input":{"mode":"x","mode":"y","tool":"z","tool":"w"}}]}`
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
+	require.NoError(t, err)
+}
+
+func TestExternalLogicRejectsWrongCaseAliases(t *testing.T) {
+	// The struct decoder matches keys case-insensitively, so "ID" would
+	// otherwise decode into the id field; the key scan rejects every
+	// wrong-case alias of a known structural member before decode.
+	// The scan path mirrors the container nesting: nested item keys carry
+	// the items[0]. prefix, top-level keys do not.
+	for _, tc := range []struct {
+		raw, key string
+	}{
+		{`{"mode":"parallel","items":[{"ID":"a","tool":"view","input":{}}]}`, "items[0].ID"},
+		{`{"mode":"parallel","items":[{"id":"a","Needs":["b"],"tool":"view","input":{}}]}`, "items[0].Needs"},
+		{`{"mode":"parallel","items":[{"id":"a","IF":"always()","tool":"view","input":{}}]}`, "items[0].IF"},
+		{`{"mode":"parallel","items":[{"id":"a","TOOL":"view","input":{}}]}`, "items[0].TOOL"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, "wrong_case_field", d.Code, "input %s", tc.raw)
+		require.Equal(t, tc.key, d.Path, "path carries the raw spelling with container prefix, input %s", tc.raw)
+		require.Greater(t, d.Offset, 0, "input %s", tc.raw)
+	}
+	// Wrong-case later-lane spellings are rejected too, and the served
+	// plain parser gets the same scan.
+	_, err := ParseBatchExternalSpecJSONWithAgentDepth([]byte(`{"mode":"parallel","items":[{"id":"a","Timeout":"45s","tool":"view","input":{}}]}`), 2)
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "wrong_case_field", d.Code)
+	require.Equal(t, "items[0].Timeout", d.Path)
+}
+
+func TestExternalLogicTypedFieldOffsetUsesRawScanForEscapedKeys(t *testing.T) {
+	// A typed field diagnostic for an escaped key spelling must report the
+	// raw scanner offset of the escaped key token, never 0: keyOffset
+	// searches for the literal spelling ("id") and would miss "i\u0064".
+	// The escaped id with a numeric value yields invalid_type on the
+	// decoded name with the exact offset of the escaped token (1, right
+	// after the item object's opening brace).
+	raw := `{"mode":"parallel","items":[{"i\u0064":1,"tool":"view","input":{}}]}`
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "invalid_type", d.Code)
+	require.Equal(t, "items[0].id", d.Path)
+	require.Equal(t, "logic", d.Feature)
+	require.Equal(t, 1, d.Offset)
+}
+
+func TestExternalLogicOpaqueInputNotInterpreted(t *testing.T) {
+	// Tool input stays opaque: keys that collide with later-lane names
+	// inside `input` are literal bytes, never logic diagnostics.
+	raw := `{"mode":"parallel","items":[{"tool":"run_command","input":{"env":{"matrix":"1"},"outputs":"x"}}]}`
+	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
+	require.NoError(t, err)
+}

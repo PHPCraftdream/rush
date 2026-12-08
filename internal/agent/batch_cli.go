@@ -771,3 +771,12 @@ func newFinalizationScopeFactsAdapter(deps FinalizationWiringDeps) (*finalizatio
 		debtFacts:   sessionfacade.NewFinalizationDebtStore(deps.Conn),
 	}, nil
 }
+
+// ParseBatchExternalSpecJSONWithLogic is the CLI-LOGIC intake wrapper: the
+// same strict external parser with the P1 `id`/`needs`/`if` members enabled
+// on task leaves. The plain ParseBatchExternalSpecJSON (and the served
+// WithAgentDepth entry) keep rejecting those members with a typed
+// not_yet_available diagnostic until their lane gates them.
+func ParseBatchExternalSpecJSONWithLogic(raw []byte) (jobbatch.Spec, error) {
+	return batchinst.ParseBatchExternalSpecJSONWithLogic(raw)
+}
