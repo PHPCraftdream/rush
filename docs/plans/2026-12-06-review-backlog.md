@@ -285,3 +285,18 @@ Still open after the reviews of those lanes (P2/P3, not fixed in that cycle):
   mode and the fallback changes only its MCP owner (`sdk/client.go:101,204`).
 - `docs/plans/2026-12-06-helps-ledger.md` is now about 970 lines; a split by
   command family would make it maintainable.
+
+## 10. Review 2026-12-08 (confirmed findings)
+
+- The CI planner treats a file that only a test reads as production input and
+  then expands its selection to every importer of the Go package whose test
+  reads it (task #338; see
+  `.github/scripts/ci_plan/selector.py:153-162,403-405`).
+- Jobbatch decision queues remove the head of the ready list and shift slices
+  in drain, removeReady and dequeue, so a queue with N ready leaves performs
+  quadratic moves; correctness is unaffected (task #340, after PLAN-TX; see
+  `internal/session/jobbatch/engine_logic.go:357-366,381-388,429-445`).
+- The session status note contradicted itself about process liveness when the
+  host lock probe was unknown but a held lock proved the holder alive; the
+  note now separates the probe state from process liveness (task #339; see
+  `internal/serve/cmd/sessions/state/sessions_status.go:442-475`).
