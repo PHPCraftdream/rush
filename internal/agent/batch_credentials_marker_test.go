@@ -342,16 +342,13 @@ func TestStampBatchCallCredentialsPreservesBatchSpec(t *testing.T) {
 	require.NotNil(t, stamped.Batch)
 	original := *spec.Batch
 	stampedBatch := *stamped.Batch
-	batchType := reflect.TypeOf(original)
-	for i := 0; i < batchType.NumField(); i++ {
-		name := batchType.Field(i).Name
-		if name == "Items" {
-			continue
-		}
-		require.True(t,
-			reflect.DeepEqual(reflect.ValueOf(original).Field(i).Interface(), reflect.ValueOf(stampedBatch).Field(i).Interface()),
-			"BatchSpec field %s must survive credential stamping", name)
-	}
+	// Whole-struct comparison, Items excluded (exactly how the TaskSpec test
+	// above excludes Payload): covers exported AND unexported fields alike,
+	// so a future unexported BatchSpec field can never panic the reflect
+	// field loop nor silently escape coverage.
+	stampedBatch.Items = original.Items
+	require.True(t, reflect.DeepEqual(original, stampedBatch),
+		"every BatchSpec field except Items must survive credential stamping: %+v vs %+v", original, stampedBatch)
 	require.Len(t, stamped.Batch.Items, 2)
 	var agentLeaf batchLeafPayload
 	require.NoError(t, json.Unmarshal(stamped.Batch.Items[0].Task.Payload, &agentLeaf))

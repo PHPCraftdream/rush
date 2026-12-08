@@ -23,6 +23,12 @@ import (
 type decisionInstrument struct {
 	budget  int // test-only: per-evaluation evaluator work budget override
 	observe func(id ID, outcome logic.Outcome, reason string)
+	// Test-only work counters, all zero in production (the instrument is
+	// nil there). readyMoves/pendingMoves count ready/pending queue elements
+	// shifted by an insertion, removal or compaction move (the linear-drain
+	// proof); addScan counts staged children inspected by refreshAddLogic's
+	// pre-scan; factAppends counts terminal facts appended by terminal().
+	readyMoves, pendingMoves, addScan, factAppends int
 }
 
 // Decision outcomes the engine records on a leaf. Skipped leaves carry the
@@ -168,6 +174,9 @@ func (e *Engine) refreshAddLogic(n *treeNode, staged []*treeNode, direct, subtre
 	}
 	path := ""
 	for _, c := range staged {
+		if e.decisions != nil {
+			e.decisions.addScan++
+		}
 		if c.logic != nil {
 			direct = true
 			if path == "" {
@@ -354,8 +363,12 @@ func (e *Engine) queueLeaf(n *treeNode) {
 }
 
 // entryLess orders queue entries by root submission rank, then tree
-// pre-order; no map iteration ever chooses order.
+// pre-order; nil compares ordered-before every live entry so the drain
+// pass's nil-hole searches stay exact. No map iteration chooses order.
 func entryLess(a, b *queueEntry) bool {
+	if a == nil || b == nil {
+		return a == nil && b != nil
+	}
 	if a.rank != b.rank {
 		return a.rank < b.rank
 	}
@@ -408,6 +421,15 @@ func (e *Engine) removeReady(ent *queueEntry) {
 	}
 	ent.due = false
 	e.pendingDue--
+	if e.draining {
+		// Drain owns the pass: nil this exact slot (membership was just
+		// verified) and let the pass compact once at its end.
+		e.ready[i] = nil
+		return
+	}
+	if e.decisions != nil {
+		e.decisions.readyMoves += len(e.ready) - 1 - i
+	}
 	copy(e.ready[i:], e.ready[i+1:])
 	j := len(e.ready) - 1
 	e.ready[j] = nil
@@ -430,10 +452,51 @@ func (e *Engine) dequeue(n *treeNode) {
 	if i >= len(e.pending) || e.pending[i] != ent {
 		panic(fmt.Sprintf("engine: dequeue: exact entry for %s missing from pending queue (invariant violation)", ent.n.view.ID))
 	}
+	if e.draining {
+		// Drain owns its removals: nil this exact slot and compact once at
+		// the end of the pass.
+		e.pending[i] = nil
+		return
+	}
+	if e.decisions != nil {
+		e.decisions.pendingMoves += len(e.pending) - 1 - i
+	}
 	copy(e.pending[i:], e.pending[i+1:])
 	j := len(e.pending) - 1
 	e.pending[j] = nil
 	e.pending = e.pending[:j]
+}
+
+// compactQueue drops the drain pass's nil holes from the ready subset
+// (ready) or pending queue in place, preserving order, counting each real
+// element move against the queue's move counter, and truncates once.
+func (e *Engine) compactQueue(ready bool) {
+	q := &e.ready
+	if !ready {
+		q = &e.pending
+	}
+	s := *q
+	j := 0
+	for i := range s {
+		if s[i] == nil {
+			continue
+		}
+		if i != j {
+			if e.decisions != nil {
+				if ready {
+					e.decisions.readyMoves++
+				} else {
+					e.decisions.pendingMoves++
+				}
+			}
+			s[j] = s[i]
+		}
+		j++
+	}
+	for k := j; k < len(s); k++ {
+		s[k] = nil
+	}
+	*q = s[:j]
 }
 
 // decide closes decisions through the persistent pending-decision queue's
@@ -473,23 +536,28 @@ func (e *Engine) decide(t *coreTransition) {
 // each decided leaf is already in t.facts via terminal, feeding the next
 // pass's wake.
 func (e *Engine) drain(t *coreTransition) {
+	// One batch pass: removals nil their slots (exact membership search and
+	// its panic stay active, in both queues) and the pass compacts once at
+	// the end; each batch entry is consumed exactly once, order unchanged.
+	e.draining = true
 	roots := []*treeNode{}
-	for i := 0; i < len(e.ready); {
+	for i := 0; i < len(e.ready); i++ {
 		ent := e.ready[i]
+		if ent == nil {
+			continue // removed earlier in this pass
+		}
 		n := ent.n
 		if n.q != ent {
 			// Dequeued by a settle triggered earlier in this pass.
-			i++
 			continue
 		}
 		if e.entryGone(n) {
 			e.dequeue(n)
 			continue
 		}
-		// Remove exactly this entry from ready before evaluating: the
-		// shifted successor occupies index i, so do not advance i. If
-		// the leaf stays undecided it remains pending dormant and a
-		// later dueLeaf reinserts it exactly once.
+		// Remove exactly this entry before evaluating; if the leaf stays
+		// undecided it remains pending dormant and a later dueLeaf
+		// reinserts it exactly once.
 		e.removeReady(ent)
 		if e.decideLeaf(n, t) {
 			r := n
@@ -510,6 +578,9 @@ func (e *Engine) drain(t *coreTransition) {
 			e.dequeue(n)
 		}
 	}
+	e.draining = false
+	e.compactQueue(true)
+	e.compactQueue(false)
 	for _, root := range roots {
 		e.settle(root, t)
 	}
@@ -594,6 +665,9 @@ func (e *Engine) dueLeaf(n *treeNode) {
 		return
 	}
 	i := sort.Search(len(e.ready), func(i int) bool { return entryLess(ent, e.ready[i]) })
+	if e.decisions != nil {
+		e.decisions.readyMoves += len(e.ready) - i
+	}
 	e.ready = append(e.ready, nil)
 	copy(e.ready[i+1:], e.ready[i:])
 	e.ready[i] = ent
@@ -636,21 +710,6 @@ func (e *Engine) trackLogicRoot(n *treeNode) {
 	}
 	n.logicQueued = true
 	e.logicLive = append(e.logicLive, n)
-}
-
-// retireLogicRoot removes one released root from logicLive exactly, keeping
-// rank order stable; retired roots never re-enter promotion scans.
-func (e *Engine) retireLogicRoot(root *treeNode) {
-	for i, r := range e.logicLive {
-		if r == root {
-			root.logicQueued = false
-			copy(e.logicLive[i:], e.logicLive[i+1:])
-			j := len(e.logicLive) - 1
-			e.logicLive[j] = nil
-			e.logicLive = e.logicLive[:j]
-			return
-		}
-	}
 }
 
 // logicRoot climbs to the tree root of n (never nil for installed nodes).

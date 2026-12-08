@@ -236,6 +236,29 @@ func BatchLogicDefinitionsMatch(image BatchLogicImage, defs []BatchLogicDefiniti
 	return len(seen) == len(stored)
 }
 
+// BatchLogicSubmitDefinitionsMatch compares the caller-carried definition
+// set of an identical Submit REPLAY against the stored definitions that the
+// ORIGINAL Submit created: definitions whose nodes were introduced by a
+// later Add (recorded in the durable Add delta) are excluded from the
+// expected set, so replaying the Submit after a logic Add succeeds instead
+// of facing the whole expanded durable image. Everything else — both
+// directions, duplicates, version, if source — is the exact comparison of
+// BatchLogicDefinitionsMatch, so a divergent Submit payload (or a caller
+// smuggling an Add leaf's definition into the Submit replay) still fails.
+func BatchLogicSubmitDefinitionsMatch(image BatchLogicImage, defs []BatchLogicDefinitionRow) bool {
+	added := make(map[string]bool, len(image.Delta))
+	for _, d := range image.Delta {
+		added[d.NodeID] = true
+	}
+	original := make([]BatchLogicDefinitionRow, 0, len(image.Definitions))
+	for _, d := range image.Definitions {
+		if !added[d.NodeID] {
+			original = append(original, d)
+		}
+	}
+	return BatchLogicDefinitionsMatch(BatchLogicImage{Definitions: original}, defs)
+}
+
 // NeedsList decodes one definition row's needs_json; an empty array returns
 // nil. Invalid JSON is a fault, never an empty list.
 func (r BatchLogicDefinitionRow) NeedsList() ([]string, error) {
