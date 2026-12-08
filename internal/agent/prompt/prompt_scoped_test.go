@@ -129,8 +129,17 @@ func TestBuild_FolderScoped_CoexistsWithOrchestratorBlock(t *testing.T) {
 	require.Contains(t, got, "Orchestrator mode", "workerActive=true must still render the orchestrator block")
 	require.Contains(t, got, "<scoped_filesystem>", "scoped hint must still render the scoped-filesystem block")
 	require.Greater(t, strings.Index(got, "</rules>"), -1)
-	require.Less(t, strings.Index(got, "<scoped_filesystem>"), strings.Index(got, "<env>"),
-		"scoped block must render between </rules> and <env>")
+	// Since the cacheprefix change (#342) the volatile <env> block renders
+	// LAST; the scoped block must stay in the static prefix, before the
+	// skills section (present whenever builtin skills exist).
+	// The first plain mention sits in the instructions text; the section
+	// itself starts on its own line.
+	if skillsIdx := strings.Index(got, "\n<available_skills>"); skillsIdx >= 0 {
+		require.Less(t, strings.Index(got, "<scoped_filesystem>"), skillsIdx,
+			"scoped block must render before the skills section")
+	}
+	require.Less(t, strings.Index(got, "<scoped_filesystem>"), strings.LastIndex(got, "<env>"),
+		"scoped block must render before the trailing <env> block")
 }
 
 // TestBuild_ExplicitFalseHint_ByteIdentical covers folderScopedFrom's false
