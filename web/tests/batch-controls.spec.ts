@@ -53,7 +53,7 @@ function mkRoot(rootID: string, ownerSessionID: string, nodes: object[]) {
 /** The batch-work tree payload with a parent task and a child batch root. */
 function treePayload() {
   const node = { nodeID: "parent-task", parentID: "", kind: "task", taskKind: "parent task", toolCallID: "t", state: "running", cause: "", ordinal: 0, depth: 0, childSessionID: "child", host: "alive", outcomeCode: "", outcomeSummary: "", outcomeRef: "", noticeSelected: false };
-  const child = { ...node, nodeID: "leaf", taskKind: "leaf task", childSessionID: "", heldQuestion: "Approve?" };
+  const child = { ...node, nodeID: "leaf", taskKind: "leaf task", childSessionID: "", heldQuestion: "Approve?", itemID: "diagnose", needs: ["check"], if: "failure()", decisionReason: "condition_false" };
   const addNode = { ...node, nodeID: "add-node", taskKind: "", kind: "batch", childSessionID: "" };
   return {
     v: 1,
@@ -82,6 +82,10 @@ test("nested node controls carry its owning session and root; stop acceptance re
   await sendMockWSMessage(page, { type: "session_batch_work", id: statusReq.id, payload: treePayload() });
   await expect(node.getByRole("status")).toContainText(/accepted/i);
   await expect(node.getByTestId("batch-state")).toHaveText("running");
+  await expect(node).toContainText("ID: diagnose");
+  await expect(node).toContainText("Needs: check");
+  await expect(node).toContainText("If: failure()");
+  await expect(node).toContainText("Decision: condition_false");
 });
 
 /** Browser-side: the types of all frames the page has sent. */
@@ -119,14 +123,14 @@ test("output/add refusals are visible and Add sends only submitted valid JSON", 
   await expect(addNode.getByRole("status")).toContainText("JSON");
   const sentTypes = await page.evaluate(readSentTypes);
   expect(sentTypes).not.toContain("batch_add");
-  await input.fill('[{"task":{"kind":"run_command","payload":{"tool":"run_command","input":{"command":"echo ok"}}}}]');
+  await input.fill('[{"task":{"kind":"controlled","payload":{"tool":"view","input":{"file_path":"README.md"}},"id":"report","needs":["check"],"if":"success()"}}]');
   await addNode.getByRole("button", { name: "Add", exact: true }).click();
   sent = await waitForWSSend(page, "batch_add");
   expect(sent.payload).toMatchObject({
     sessionID: "child",
     rootID: "child-root",
     nodeID: "add-node",
-    items: [{ task: { kind: "run_command" } }],
+    items: [{ task: { kind: "controlled", id: "report", needs: ["check"], if: "success()" } }],
   });
   await sendMockWSMessage(page, { type: "batch_control_result", id: sent.id, payload: { sessionID: "child", rootID: "child-root", nodeID: "add-node", action: "batch_add", result: "unsupported", ok: false } });
   await expect(addNode.getByRole("status")).toContainText("Refused: unsupported");

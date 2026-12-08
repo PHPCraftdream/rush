@@ -151,6 +151,31 @@ type logicDefinition struct {
 	Program *logic.Program
 }
 
+// WithTaskPayload copies a task spec and replaces its payload and timeout.
+func WithTaskPayload(spec Spec, payload []byte, timeout time.Duration) Spec {
+	if spec.Task == nil || spec.Batch != nil {
+		return Spec{}
+	}
+	task := *spec.Task
+	task.Payload = append([]byte(nil), payload...)
+	task.Timeout = timeout
+	return Spec{Task: &task}
+}
+
+// LogicMetadata returns detached P1 metadata for an accepted logic task.
+func LogicMetadata(spec Spec) (string, []string, *string, bool) {
+	if spec.Task == nil || spec.Task.logic == nil {
+		return "", nil, nil, false
+	}
+	d := spec.Task.logic
+	needs := append([]string(nil), d.Needs...)
+	var source *string
+	if value, ok := d.Program.Source(); ok {
+		source = &value
+	}
+	return d.Name, needs, source, true
+}
+
 // logicFact is one immutable terminal fact: a declared need name and its
 // frozen terminal status at gathering time.
 type logicFact struct {

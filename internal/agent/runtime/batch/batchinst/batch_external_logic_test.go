@@ -1,9 +1,12 @@
 package batchinst
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	"github.com/stretchr/testify/require"
 )
@@ -30,6 +33,28 @@ func logicDiagnostic(t *testing.T, err error) *logic.Diagnostic {
 	var d *logic.Diagnostic
 	require.True(t, errors.As(err, &d), "expected typed logic diagnostic, got %v", err)
 	return d
+}
+
+func TestTypedLogicValidationPreservesTaskSpecTimeout(t *testing.T) {
+	raw := []byte(`{"kind":"controlled","payload":{"tool":"view","input":{}},"timeout":45000000000,"id":"appended","needs":["prior"],"if":"always()"}`)
+	require.NoError(t, ValidateTypedLogicRaw(raw))
+	var task jobbatch.TaskSpec
+	require.NoError(t, json.Unmarshal(raw, &task))
+	require.Equal(t, 45*time.Second, task.Timeout)
+
+	// TaskSpec.Payload is omitempty: a typed task with `kind` but no
+	// payload is still a leaf, so kind alone passes and P1 id/needs/if
+	// remain valid on it with payload optional.
+	require.NoError(t, ValidateTypedLogicRaw([]byte(`{"kind":"controlled"}`)))
+	require.NoError(t, ValidateTypedLogicRaw([]byte(`{"kind":"controlled","id":"a","needs":["b"],"if":"always()"}`)))
+	require.NoError(t, ValidateTypedControlItem([]byte(`{"task":{"kind":"controlled","id":"a","needs":["b"],"if":"always()"}}`)))
+
+	// Later-lane-only members remain unavailable on typed task inputs.
+	for _, field := range []string{`"matrix":{}`, `"continue_on_error":true`} {
+		unsupported := []byte(`{"kind":"controlled","payload":{},` + field + `}`)
+		d := logicDiagnostic(t, ValidateTypedLogicRaw(unsupported))
+		require.Equal(t, "not_yet_available", d.Code)
+	}
 }
 
 func TestExternalLogicParseAcceptsNeedsAndIf(t *testing.T) {
@@ -348,4 +373,111 @@ func TestExternalLogicOpaqueInputNotInterpreted(t *testing.T) {
 	raw := `{"mode":"parallel","items":[{"tool":"run_command","input":{"env":{"matrix":"1"},"outputs":"x"}}]}`
 	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
 	require.NoError(t, err)
+}
+
+// The typed-control tests below cover the typed WebSocket control-item gate:
+// exactly one of task or batch per item, unknown / wrong-case / duplicate
+// members rejected at every wrapper and nested-batch level before decode,
+// P1 members confined to task leaves, and the ordinary typed timeout kept
+// working on task leaves at any depth.
+
+const typedControlTaskLeaf = `{"kind":"controlled","payload":{"tool":"view","input":{}}}`
+
+func TestTypedControlItemAcceptsTaskAndBatchShapes(t *testing.T) {
+	require.NoError(t, ValidateTypedControlItem([]byte(`{"task":`+typedControlTaskLeaf+`}`)))
+	require.NoError(t, ValidateTypedControlItem([]byte(`{"batch":{"mode":"parallel","items":[{"task":`+typedControlTaskLeaf+`}]}}`)))
+	// Nested batch containers and a leaf carrying the ordinary typed
+	// timeout are accepted at any depth.
+	nested := `{"batch":{"mode":"sequential","items":[{"batch":{"mode":"parallel","items":[{"task":{"kind":"controlled","payload":{},"timeout":45000000000}}]}}]}}`
+	require.NoError(t, ValidateTypedControlItem([]byte(nested)))
+}
+
+func TestTypedControlItemRequiresExactlyOneChild(t *testing.T) {
+	// Neither task nor batch: rejected before decode, as the prior
+	// []jobbatch.Spec boundary did, now as a typed missing_field diagnostic.
+	err := ValidateTypedControlItem([]byte(`{}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "missing_field", d.Code)
+
+	// Both task and batch: the singleton slot is filled twice; the silent
+	// task discard of the previous decoder is a rejection now.
+	both := `{"task":` + typedControlTaskLeaf + `,"batch":{"mode":"parallel","items":[]}}`
+	err = ValidateTypedControlItem([]byte(both))
+	d = logicDiagnostic(t, err)
+	require.Equal(t, "duplicate_field", d.Code)
+}
+
+func TestTypedControlItemRejectsUnknownWrapperMembers(t *testing.T) {
+	// An unknown sibling of `batch` — previously silently dropped, e.g. a
+	// second task object under another name or wrapper-level logic metadata
+	// — must be refused, never discarded.
+	for _, tc := range []struct {
+		raw, code string
+	}{
+		{`{"batch":{"mode":"parallel","items":[]},"group":"x"}`, "unknown_field"},
+		{`{"batch":{"mode":"parallel","items":[]},"needs":["a"]}`, "invalid_placement"},
+		{`{"batch":{"mode":"parallel","items":[]},"id":"w","if":"always()"}`, "invalid_placement"},
+	} {
+		err := ValidateTypedControlItem([]byte(tc.raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, tc.code, d.Code, "input %s", tc.raw)
+	}
+	// The task-beside-batch case the old decoder dropped: unknown wrapper
+	// member `task` alongside `batch` is refused before the singleton check.
+	err := ValidateTypedControlItem([]byte(`{"batch":{"mode":"parallel","items":[]},"task":` + typedControlTaskLeaf + `}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "duplicate_field", d.Code)
+}
+
+func TestTypedControlItemRejectsUnknownBatchContainerMembers(t *testing.T) {
+	for _, raw := range []string{
+		`{"batch":{"mode":"parallel","items":[],"tool":"view"}}`,
+		`{"batch":{"mode":"parallel","items":[],"on_fail":"stop","notify":"none","max_parallel":2,"group":"x"}}`,
+	} {
+		err := ValidateTypedControlItem([]byte(raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, "unknown_field", d.Code, "input %s", raw)
+	}
+	// A later-lane spelling on a batch container keeps its typed
+	// not_yet_available reservation (mirrors the external gate), and the
+	// ordinary typed `timeout` stays reserved for task leaves only.
+	err := ValidateTypedControlItem([]byte(`{"batch":{"mode":"parallel","items":[],"timeout":"45s"}}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "not_yet_available", d.Code)
+	require.Equal(t, "timeout", d.Feature)
+	// P1 keys directly on a batch container are invalid_placement, not
+	// unknown_field: they are known members that cannot live here.
+	err = ValidateTypedControlItem([]byte(`{"batch":{"mode":"parallel","needs":["a"],"items":[]}}`))
+	d = logicDiagnostic(t, err)
+	require.Equal(t, "invalid_placement", d.Code)
+	require.Equal(t, "batch.needs", d.Path)
+}
+
+func TestTypedControlItemRejectsDuplicateAndWrongCaseKeys(t *testing.T) {
+	for _, tc := range []struct {
+		raw, code, path string
+	}{
+		{`{"task":` + typedControlTaskLeaf + `,"task":` + typedControlTaskLeaf + `}`, "duplicate_field", "task"},
+		{`{"batch":{"mode":"parallel","items":[],"items":[]}}`, "duplicate_field", "batch.items"},
+		{`{"batch":{"mode":"parallel","mode":"sequential","items":[]}}`, "duplicate_field", "batch.mode"},
+		{`{"Task":` + typedControlTaskLeaf + `}`, "wrong_case_field", "Task"},
+		{`{"batch":{"Mode":"parallel","items":[]}}`, "wrong_case_field", "batch.Mode"},
+		{`{"batch":{"mode":"parallel","Items":[]}}`, "wrong_case_field", "batch.Items"},
+		{`{"batch":{"mode":"parallel","items":[{"task":{"kind":"c","ID":"x"}}]}}`, "wrong_case_field", "ID"},
+	} {
+		err := ValidateTypedControlItem([]byte(tc.raw))
+		d := logicDiagnostic(t, err)
+		require.Equal(t, tc.code, d.Code, "input %s", tc.raw)
+		require.Equal(t, tc.path, d.Path, "input %s", tc.raw)
+	}
+}
+
+func TestTypedControlItemTaskLeafKeepsLogicValidation(t *testing.T) {
+	// P1 members stay valid on the leaf and keep their dedicated diagnostics;
+	// later-lane spellings there are still not_yet_available.
+	good := `{"task":{"kind":"controlled","payload":{},"id":"a","needs":["b"],"if":"always()"}}`
+	require.NoError(t, ValidateTypedControlItem([]byte(good)))
+	err := ValidateTypedControlItem([]byte(`{"task":{"kind":"controlled","payload":{},"matrix":{}}}`))
+	d := logicDiagnostic(t, err)
+	require.Equal(t, "not_yet_available", d.Code)
 }

@@ -302,3 +302,53 @@ func TestHandleGetSessionBatchWork_UnknownSessionRefused(t *testing.T) {
 	}
 	t.Fatal("no error reply for a non-existent session")
 }
+
+// The durable author-logic image is read ONCE per root snapshot (never once
+// per node), and a read fault downgrades the snapshot to incomplete — the
+// metadata is omitted, the roots stay, and the client merges instead of
+// replacing. Revert-check: hoisting failure into complete=true fails the
+// error-path assertion; a per-node read fails the call-count assertion.
+func TestBatchWorkSnapshotLogicImageOncePerRootAndIncompleteOnError(t *testing.T) {
+	root := batchNode("r1", "r1", "s1", "running", "tc-root", 0)
+	child := batchNode("r1-c", "r1", "s1", "running", "tc-c", 1)
+	withBatchSeams(t, &fakeBatchSource{rows: []db.BatchNode{root, child}}, probeAlive, nil)
+	ifSource := "success()"
+	calls := 0
+	oldImage := batchLogicImageFor
+	batchLogicImageFor = func(_ context.Context, _ *app.App, owner, rootID string) (db.BatchLogicImage, error) {
+		calls++
+		require.Equal(t, "r1", rootID)
+		return db.BatchLogicImage{Definitions: []db.BatchLogicDefinitionRow{
+			{NodeID: "r1-c", Name: "report", NeedsJSON: `["r1"]`, IfSource: &ifSource},
+		}}, nil
+	}
+	t.Cleanup(func() { batchLogicImageFor = oldImage })
+
+	snap := buildBatchWorkSnapshot(t.Context(), nil, "s1")
+	require.True(t, snap.Complete)
+	require.Equal(t, 1, calls, "the logic image is read once per root, not once per node")
+	require.Len(t, snap.Roots, 1)
+	guarded := -1
+	for i := range snap.Roots[0].Nodes {
+		if snap.Roots[0].Nodes[i].NodeID == "r1-c" {
+			guarded = i
+		}
+	}
+	require.GreaterOrEqual(t, guarded, 0)
+	require.Equal(t, "report", snap.Roots[0].Nodes[guarded].ItemID)
+	require.Equal(t, []string{"r1"}, snap.Roots[0].Nodes[guarded].Needs)
+	require.NotNil(t, snap.Roots[0].Nodes[guarded].If)
+	require.Equal(t, "success()", *snap.Roots[0].Nodes[guarded].If)
+
+	// A logic-image read fault marks the snapshot incomplete.
+	batchLogicImageFor = func(context.Context, *app.App, string, string) (db.BatchLogicImage, error) {
+		calls++
+		return db.BatchLogicImage{}, errors.New("logic image read failed")
+	}
+	snap = buildBatchWorkSnapshot(t.Context(), nil, "s1")
+	require.False(t, snap.Complete, "a failed logic-image read must keep the snapshot incomplete")
+	require.Len(t, snap.Roots, 1, "a failed logic-image read never drops the roots")
+	for i := range snap.Roots[0].Nodes {
+		require.Empty(t, snap.Roots[0].Nodes[i].ItemID, "a failed read never serves half the metadata")
+	}
+}

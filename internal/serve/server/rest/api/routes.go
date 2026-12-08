@@ -304,6 +304,12 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 			"responses":    openAPIResponses(route.Method, route.OperationID, route.ResponseDescription),
 			"x-rush-scope": route.Scope,
 		}
+		if route.OperationID == "createBatch" {
+			operation["description"] = "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics."
+		}
+		if route.OperationID == "addBatchItems" {
+			operation["description"] = "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs and if controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings)."
+		}
 		if route.OperationID == "streamSessionEvents" {
 			operation["responses"] = openAPIStreamResponses(route.ResponseDescription)
 		}
@@ -338,7 +344,8 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 }
 
 func routeSuccessAccepted(operationID string) bool {
-	return operationID == "createRun" || operationID == "cancelRun" || operationID == "injectMessage"
+	return operationID == "createRun" || operationID == "cancelRun" ||
+		operationID == "injectMessage" || operationID == "addBatchItems"
 }
 
 func openAPIStreamResponses(description string) map[string]any {
@@ -426,6 +433,7 @@ func BatchRouteDeclarations() []APIRoute {
 		{Method: http.MethodPost, Pattern: "/tasks", Scope: "run", Summary: "Submit one agent task", OperationID: "createTask", Params: []APIParam{key}, ResponseDescription: "Task accepted as a one-item batch"},
 		{Method: http.MethodGet, Pattern: "/batches/{root}", Scope: "read", Summary: "Get batch", OperationID: "getBatch", Params: []APIParam{root}, ResponseDescription: "Batch state and nodes"},
 		{Method: http.MethodGet, Pattern: "/batches/{root}/nodes/{node}", Scope: "read", Summary: "Get batch node", OperationID: "getBatchNode", Params: []APIParam{root, node}, ResponseDescription: "Batch node"},
+		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/add", Scope: "run", Summary: "Add batch items", OperationID: "addBatchItems", Params: []APIParam{root, node}, ResponseDescription: "Fragment accepted and appended to the live batch (202)"},
 		{Method: http.MethodPost, Pattern: "/batches/{root}/stop", Scope: "run", Summary: "Stop batch", OperationID: "stopBatch", Params: []APIParam{root}, ResponseDescription: "Stop request queued"},
 		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/stop", Scope: "run", Summary: "Stop batch node", OperationID: "stopBatchNode", Params: []APIParam{root, node}, ResponseDescription: "Stop request queued"},
 		{Method: http.MethodPost, Pattern: "/batches/{root}/nodes/{node}/answer", Scope: "run", Summary: "Answer a held question", OperationID: "answerBatchQuestion", Params: []APIParam{root, node}, ResponseDescription: "Answer delivered to the existing node execution"},

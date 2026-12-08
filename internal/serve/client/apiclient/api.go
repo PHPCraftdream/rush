@@ -31,6 +31,12 @@ type BatchNode struct {
 	OutputExpired  bool    `json:"output_expired,omitempty"`
 	AwaitingAnswer bool    `json:"awaiting_answer,omitempty"`
 	Question       string  `json:"question,omitempty"`
+	// Author logic controls, present only on task nodes that carry author
+	// logic. `id` above is the physical engine node id; ItemID is the
+	// author-declared sibling name.
+	ItemID string   `json:"item_id,omitempty"`
+	Needs  []string `json:"needs,omitempty"`
+	If     *string  `json:"if,omitempty"`
 }
 
 // Batch is a batch root with all of its nodes.
@@ -152,7 +158,14 @@ func (c *Client) GetBatchNode(ctx context.Context, root, node string) (*BatchNod
 	return &out, nil
 }
 
-// StopBatch asks the server to stop a whole root, or one node when node is not empty.
+// AddBatchItems appends an external batch fragment to a live batch node.
+func (c *Client) AddBatchItems(ctx context.Context, root, node string, fragment json.RawMessage) error {
+	if !json.Valid(fragment) {
+		return &UsageError{Err: errors.New("batch Add fragment is not valid JSON")}
+	}
+	return c.mutateJSON(ctx, http.MethodPost, "/batches/"+url.PathEscape(root)+"/nodes/"+url.PathEscape(node)+"/add", fragment, "", nil)
+}
+
 func (c *Client) StopBatch(ctx context.Context, root, node string) (BatchControlAccepted, error) {
 	path := "/batches/" + url.PathEscape(root) + "/stop"
 	if node != "" {
