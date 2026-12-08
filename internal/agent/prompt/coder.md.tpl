@@ -49,13 +49,6 @@ do not carry the 0-based convention over.
 </scoped_filesystem>
 {{- end}}
 
-<env>
-Cwd: {{.WorkingDir}} | Git: {{if .IsGitRepo}}yes{{else}}no{{end}} | Platform: {{.Platform}} | Date: {{.Date}}
-{{if .GitStatus}}
-Git status (snapshot):
-{{.GitStatus}}
-{{end}}</env>
-
 {{- if .AvailSkillXML}}
 
 {{.AvailSkillXML}}
@@ -84,3 +77,10 @@ The following is personal content added by the user that they'd like you to foll
 {{end}}
 </user_preferences>
 {{end}}
+
+<env>
+Cwd: {{.WorkingDir}} | Git: {{if .IsGitRepo}}yes{{else}}no{{end}} | Platform: {{.Platform}} | Date: {{.Date}}
+{{if .GitStatus}}
+Git status (snapshot):
+{{.GitStatus}}
+{{end}}</env>
