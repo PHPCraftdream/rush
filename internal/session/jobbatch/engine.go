@@ -22,15 +22,15 @@ type Engine struct {
 	generation      map[string]uint64
 	blocked         map[string]uint64
 
-	// walkInstrument observes the size of each root-forest walk per Apply; nil in production, tests only.
-	walkInstrument  func(source string, roots int)
-	decisions       *decisionInstrument // Test-only evaluator budget override + observe hook; nil in production.
-	logicLive       []*treeNode         // Live roots carrying logic, insertion order.
-	pending         []*queueEntry       // Persistent pending-decision queue, (root rank, pre-order) sorted; lifecycle + stable order only.
-	ready           []*queueEntry       // Due subset of pending, same order; Apply evaluates exactly these.
-	pendingDue      int                 // Queue entries currently due for one evaluation (= len(ready)).
-	defBytesPending int                 // Staged definition-byte charge of the event being validated; committed only on success.
-	draining        bool                // True while drain owns the consumed ready batch (removals are flag-only).
+	walkInstrument         func(source string, roots int) // Observes each root-forest walk size per Apply; nil in production, tests only.
+	decisions              *decisionInstrument            // Test-only evaluator budget override + observe hook; nil in production.
+	logicLive              []*treeNode                    // Live roots carrying logic, insertion order.
+	pending                []*queueEntry                  // Persistent pending-decision queue, (root rank, pre-order) sorted; lifecycle + stable order only.
+	ready                  []*queueEntry                  // Due subset of pending, same order; Apply evaluates exactly these.
+	pendingDue             int                            // Queue entries currently due for one evaluation (= len(ready)).
+	defBytesPending        int                            // Staged definition-byte charge of the event being validated; committed only on success.
+	draining               bool                           // True while drain owns the consumed ready batch (removals are flag-only).
+	holeReady, holePending int                            // Lowest slot nilled by this drain pass per queue; -1 = none.
 }
 
 // NewEngine validates and takes a detached copy of the scheduling limits.
@@ -190,10 +190,10 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 }
 
 // retireSettledRoots moves terminal roots out of the live scheduling slice at
-// the end of an Apply, after their settlement transition, notices and
-// child-before-parent changed views were constructed. e.roots keeps every
-// retained root exactly as before; only the scheduling walks use live. The
-// in-place filter preserves order and translates the round-robin cursor.
+// the end of an Apply, after settlement transition, notices and changed
+// views were constructed. e.roots keeps every retained root exactly as
+// before; only the walks use live. The in-place filter preserves order and
+// translates the round-robin cursor.
 func (e *Engine) retireSettledRoots() {
 	if len(e.live) == 0 {
 		return

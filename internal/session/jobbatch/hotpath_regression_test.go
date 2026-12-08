@@ -818,3 +818,63 @@ func TestEngineAddRollbackRetainsBaselineLogicFacts(t *testing.T) {
 		t.Fatalf("baseline settle diverged: %+v %+v", v, fin.SettledRoots)
 	}
 }
+
+// P2 drainscan: compaction scans only the suffix from the lowest nilled slot. M dormant gated leaves (kept Pending by 8 never-settled (Starting) logic
+// producers, 8 roots) plus one decided leaf per phase. Head: H is
+// submitted FIRST so H.2 sits at pending[0]; finishing H.1 decides and
+// dequeues it: compactPending += M+1 (nil + M dormants), pendingMoves += M.
+// Tail: T is submitted LAST so T.2 is the last pending slot; finishing T.1
+// truncates without scanning: compactPending += 0, pendingMoves += 0.
+func TestEngineLogicDrainCompactScanBounded(t *testing.T) {
+	for _, m := range []int{64, 1024} {
+		t.Run(fmt.Sprintf("M=%d", m), func(t *testing.T) {
+			e, err := NewEngine(Limits{MaxConcurrent: 4096, MaxDepth: 8, MaxNodes: 4096})
+			if err != nil {
+				t.Fatal(err)
+			}
+			inst := &decisionInstrument{}
+			e.decisions = inst
+			coreTestSubmit(t, e, "H", coreTestBatch(ModeParallel, 0, logicTestTask("ph"), logicTestTask("hl", "ph")))
+			per := m / 8
+			for r := 1; r <= 8; r++ {
+				items := []Spec{logicTestTask("p")}
+				for i := 1; i <= per; i++ {
+					items = append(items, logicTestTask(fmt.Sprintf("d%d_%d", r, i), "p"))
+				}
+				coreTestSubmit(t, e, ID(fmt.Sprintf("D%d", r)), coreTestBatch(ModeParallel, 0, items...))
+			}
+			if len(e.pending) != m+1 || len(e.ready) != 0 {
+				t.Fatalf("queue before drain: pending %d ready %d", len(e.pending), len(e.ready))
+			}
+			if v, _ := e.View(ID(fmt.Sprintf("D8.%d", per+1))); v.State != StatePending {
+				t.Fatalf("dormant leaf not Pending: %+v", v)
+			}
+			scan0, mov0 := inst.compactPending, inst.pendingMoves
+			coreTestFinish(t, e, "H.1", StateCompleted) // H.2 ready, decided, dequeued at pending[0]
+			if got := inst.compactPending - scan0; got != m+1 {
+				t.Fatalf("head removal scanned %d pending slots, want exactly %d (nil hole + %d dormants)", got, m+1, m)
+			}
+			if got := inst.pendingMoves - mov0; got != m {
+				t.Fatalf("head removal moved %d pending entries, want exactly %d", got, m)
+			}
+			if v, _ := e.View("H.2"); v.State != StateStarting {
+				t.Fatalf("head leaf not decided/admitted: %+v", v)
+			}
+			coreTestSubmit(t, e, "T", coreTestBatch(ModeParallel, 0, logicTestTask("tp"), logicTestTask("tl", "tp")))
+			scan1, mov1 := inst.compactPending, inst.pendingMoves
+			coreTestFinish(t, e, "T.1", StateCompleted) // T.2 decided at last pending slot: tail truncation
+			if got := inst.compactPending - scan1; got != 0 {
+				t.Fatalf("tail removal scanned %d pending slots, want 0", got)
+			}
+			if got := inst.pendingMoves - mov1; got != 0 {
+				t.Fatalf("tail removal moved %d pending entries, want 0", got)
+			}
+			if v, _ := e.View("T.2"); v.State != StateStarting {
+				t.Fatalf("tail leaf not decided/admitted: %+v", v)
+			}
+			if len(e.pending) != m || e.pendingDue != 0 || len(e.ready) != 0 {
+				t.Fatalf("queue after drains: pending %d due %d ready %d", len(e.pending), e.pendingDue, len(e.ready))
+			}
+		})
+	}
+}
