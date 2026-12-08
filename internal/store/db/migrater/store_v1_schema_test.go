@@ -17,6 +17,7 @@ var storeV1Tables = []string{
 	"pending_injects", "session_run_queue", "orphan_call_outbox", "async_hosts",
 	"session_agent_depth", "session_agent_model_role", "session_agent_finalizations", "session_agent_finalization_tickets", "session_role_contracts", "session_root_role_contracts", "session_agent_finalization_continuations", "session_drivers", "session_notices", "wake_schedules", "batch_nodes",
 	"batch_control_requests", "batch_runner_checkpoints", "batch_timeout_checkins",
+	"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
 	"mcp_outputs", "mcp_output_chunks",
 }
 
@@ -210,6 +211,9 @@ func TestStoreV1FixtureStructure(t *testing.T) {
 		"batch_control_requests":      {"request_id", "owner_session_id", "root_id", "node_id", "host_id", "runner_id", "operation", "status", "answer_code", "answer_sequence", "created_at", "answered_at"},
 		"batch_runner_checkpoints":    {"host_id", "runner_id", "sequence", "event_type", "final", "created_at", "updated_at"},
 		"batch_timeout_checkins":      {"root_id", "node_id", "host_id", "token", "kind", "owner_session_id", "created_at"},
+		"batch_logic_definitions":     {"node_id", "root_id", "owner_session_id", "item_name", "needs_json", "if_source", "definition_version"},
+		"batch_logic_decisions":       {"node_id", "root_id", "owner_session_id", "outcome_state", "reason", "decision_sequence"},
+		"batch_logic_add_delta":       {"root_id", "owner_session_id", "sequence", "node_id", "ordinal"},
 	}
 	for table, want := range expectedColumns {
 		require.ElementsMatch(t, want, tableColumns(t, conn, table), table)
@@ -272,4 +276,68 @@ func TestStoreV1FixtureMatchesEmbeddedSchemaMinusOmittedObjects(t *testing.T) {
 		require.Contains(t, fixtureObjects, tableKey)
 	}
 	require.Equal(t, embeddedObjects, fixtureObjects)
+}
+
+// TestBatchLogicMigrationPreservesLegacyRowsAndLeavesNewTablesEmpty covers
+// the PLAN-TX additive migration (20261208000001_batch_logic.sql): applied
+// over a store that already carries batch rows, it must leave every
+// pre-existing row byte-identical, create the three logic tables EMPTY, and
+// add no resume-schema dependency (the new tables reference batch_nodes
+// alone).
+func TestBatchLogicMigrationPreservesLegacyRowsAndLeavesNewTablesEmpty(t *testing.T) {
+	const logicMigration = "20261208000001_batch_logic.sql"
+	// Stage 1: every fixture migration EXCEPT the logic one.
+	dir := t.TempDir()
+	entries, err := os.ReadDir("testdata/store_v1")
+	require.NoError(t, err)
+	for _, e := range entries {
+		if e.Name() != logicMigration && strings.HasSuffix(e.Name(), ".sql") {
+			b, err := os.ReadFile(filepath.Join("testdata/store_v1", e.Name()))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, e.Name()), b, 0o644))
+		}
+	}
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	conn, err := OpenDB(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	ctx := context.Background()
+	require.NoError(t, ApplyLocked(ctx, conn, path, os.DirFS(dir), MigrateOptions{MayMigrate: true}))
+	exec := func(query string) {
+		_, err := conn.ExecContext(ctx, query)
+		require.NoError(t, err)
+	}
+	exec(`INSERT INTO sessions (id, title, message_count, prompt_tokens, completion_tokens, cost, updated_at, created_at)
+		 VALUES ('legacy-owner', 'legacy', 0, 0, 0, 0, 1, 1)`)
+	exec(`INSERT INTO batch_nodes (node_id, root_id, owner_session_id, host_id, ordinal, kind, mode,
+		    tool_call_id, input_hash, state, created_at, updated_at)
+		 VALUES ('legacy-root', 'legacy-root', 'legacy-owner', 'host', 0, 'batch', 'parallel',
+		    'call', 'hash', 'completed', 1, 1)`)
+	var before []byte
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT node_id || '#' || root_id || '#' || state FROM batch_nodes WHERE node_id = 'legacy-root'`).Scan(&before))
+
+	// Stage 2: apply the additive logic migration on top.
+	up, err := os.ReadFile(filepath.Join("migrations", logicMigration))
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, strings.SplitN(string(up), "-- +goose Down", 2)[0])
+	require.NoError(t, err)
+	var after []byte
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT node_id || '#' || root_id || '#' || state FROM batch_nodes WHERE node_id = 'legacy-root'`).Scan(&after))
+	require.Equal(t, string(before), string(after), "legacy batch row unchanged")
+	for _, table := range []string{"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta"} {
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(&count), table)
+		require.Zero(t, count, table+" must be empty for old batches")
+	}
+	require.ElementsMatch(t,
+		[]string{"node_id", "root_id", "owner_session_id", "item_name", "needs_json", "if_source", "definition_version"},
+		tableColumns(t, conn, "batch_logic_definitions"))
+	require.ElementsMatch(t,
+		[]string{"node_id", "root_id", "owner_session_id", "outcome_state", "reason", "decision_sequence"},
+		tableColumns(t, conn, "batch_logic_decisions"))
+	require.ElementsMatch(t,
+		[]string{"root_id", "owner_session_id", "sequence", "node_id", "ordinal"},
+		tableColumns(t, conn, "batch_logic_add_delta"))
 }

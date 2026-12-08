@@ -118,6 +118,11 @@ type Graph struct {
 	Dependents [][]int
 	Programs   []*Program // per item; nil means "no needs and no if" (no gate)
 	Version    int
+	// WireBytes is the exact versioned wire byte size Bind measured for the
+	// submitted definitions; callers accumulate it per root against
+	// MaxDefinitionBytes and pass the consumed total back as Bind's
+	// cumulative argument on later appends.
+	WireBytes int
 }
 
 // DependentsOf returns the direct consumers of item i in ascending order.

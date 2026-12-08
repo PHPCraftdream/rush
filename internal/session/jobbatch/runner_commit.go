@@ -18,6 +18,9 @@ type runnerPublication struct {
 	request    *runnerRequest
 	answer     runnerAnswer
 	fenced     []fencedReply
+	// undo is the Add event's Engine checkpoint (nil for other events): a
+	// failed storage commit restores it before the fault is published.
+	undo *engineCheckpoint
 }
 
 // fencedReply is a recordless answer held behind an earlier queued item.
@@ -128,9 +131,11 @@ func (r *Runner) commit(t Transition) string {
 	return <-result
 }
 
-// applyDurable captures a publication at acceptance, before later Engine inputs.
-func (r *Runner) applyDurable(t Transition) (Transition, error) {
-	item := &runnerPublication{transition: t, records: r.captureRecords(t), snapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch)}
+// applyDurable captures a publication at acceptance, before later Engine
+// inputs. undo is the Add event's Engine checkpoint, attached to the
+// publication so a failed commit can restore the pre-Add Engine state.
+func (r *Runner) applyDurable(t Transition, undo *engineCheckpoint) (Transition, error) {
+	item := &runnerPublication{transition: t, records: r.captureRecords(t), snapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), undo: undo}
 	for id := range r.feed.known {
 		if v, ok := r.engine.View(id); ok && v.State.Terminal() {
 			frozen, stored := r.frozenSnapshots[id]
@@ -376,6 +381,19 @@ func (r *Runner) signalFaultError(err error) {
 }
 
 func (r *Runner) failCommit(reason string) {
+	// A failed Add must not leave the Engine advanced past its rejected
+	// storage commit: restore every still-queued Add checkpoint newest-first
+	// (commits are ordered, so the newest restore lands exactly before the
+	// oldest queued Add). Published Runner state never carried the Add, and
+	// the Runner faults irrecoverably, so no later Apply can re-diverge it.
+	r.mu.Lock() // every other Engine mutation runs under r.mu (see apply)
+	for i := len(r.publicationQueue) - 1; i >= 0; i-- {
+		if item := r.publicationQueue[i]; item.undo != nil {
+			item.undo.restore(r.engine)
+			item.undo = nil
+		}
+	}
+	r.mu.Unlock()
 	r.signalFault(reason)
 	r.containNode("")
 	for _, item := range r.publicationQueue {
@@ -571,4 +589,130 @@ func (p *commitProgress) fault(kind string, tr Transition, budget time.Duration,
 		Kind: kind, Sequence: tr.Sequence, Event: tr.Event.Type, Budget: budget,
 		Elapsed: now.Sub(p.started), Phase: p.phase, PhaseElapsed: now.Sub(p.changed),
 	}, cause: cause}
+}
+
+// engineCheckpoint is a full detached snapshot of the Engine taken before an
+// EventAdd whose storage commit may fail. Restore replaces every piece of
+// Engine state the Add could have advanced — sequence, token and admission
+// counters, the node forest (views are value copies, so public views come
+// back byte-for-byte), the pending/ready decision queues with their node
+// back-links, logicLive and the root/live slices — so a rejected storage
+// commit cannot leave quarantined in-memory state and a clean retry lands
+// on the same sequence, ordinals and IDs. Frozen logic graphs and compiled
+// programs are immutable and stay shared. Checkpoints are single-use: the
+// fault path restores exactly once and the Runner is terminal afterwards.
+type engineCheckpoint struct {
+	sequence, token                     uint64
+	active, cursor, pendingDue, defByte int
+	groups                              map[string]int
+	generation, blocked                 map[string]uint64
+	roots, live, logicLive              []*treeNode
+	pending, ready                      []*queueEntry
+	nodes                               map[ID]*treeNode
+}
+
+func copyTreeNode(n *treeNode, m map[*treeNode]*treeNode) *treeNode {
+	c := &treeNode{}
+	*c = *n
+	m[n] = c
+	c.children = nil
+	for _, child := range n.children {
+		c.children = append(c.children, copyTreeNode(child, m))
+	}
+	if n.parent != nil {
+		c.parent = m[n.parent]
+	}
+	// The logic reverse index must point at the CLONES: the shallow copies
+	// retain pointers into the speculative tree whose views the failed event
+	// already mutated, so a restored engine would read mutated sibling facts
+	// (logicNames) and never match wake identities (logicMembers). Both are
+	// rebuilt per bind, but a bind is skipped when an Add carries no logic —
+	// exactly the rollback-then-settle path this checkpoint exists for. The
+	// frozen logicGraph and its compiled Programs are immutable and stay
+	// shared.
+	if n.logicMembers != nil {
+		c.logicMembers = make([]*treeNode, len(n.logicMembers))
+		for i, mem := range n.logicMembers {
+			c.logicMembers[i] = m[mem]
+		}
+	}
+	if n.logicNames != nil {
+		c.logicNames = make(map[string]*treeNode, len(n.logicNames))
+		for name, mem := range n.logicNames {
+			c.logicNames[name] = m[mem]
+		}
+	}
+	return c
+}
+
+// checkpoint captures the complete Engine state (see engineCheckpoint).
+// known/released are only written by Submit/Release and closing/final only
+// by HostClosing/final transitions — no Add path can touch them (engine.go
+// Apply switch), so they are deliberately not checkpointed; every field an
+// Add can advance (sequence, token, active, cursor, pendingDue,
+// defBytesPending, groups, generation, blocked, roots/live/logicLive,
+// pending/ready queues, nodes and the whole node forest) is captured.
+func (e *Engine) checkpoint() *engineCheckpoint {
+	m := make(map[*treeNode]*treeNode, len(e.nodes))
+	cp := &engineCheckpoint{
+		sequence: e.sequence, token: e.token, active: e.active, cursor: e.cursor,
+		pendingDue: e.pendingDue, defByte: e.defBytesPending,
+		groups: make(map[string]int, len(e.groups)), generation: make(map[string]uint64, len(e.generation)),
+		blocked: make(map[string]uint64, len(e.blocked)), nodes: make(map[ID]*treeNode, len(e.nodes)),
+	}
+	for g, n := range e.groups {
+		cp.groups[g] = n
+	}
+	for g, n := range e.generation {
+		cp.generation[g] = n
+	}
+	for g, n := range e.blocked {
+		cp.blocked[g] = n
+	}
+	entries := make(map[*queueEntry]*queueEntry, len(e.pending))
+	cp.roots = make([]*treeNode, len(e.roots))
+	for i, r := range e.roots {
+		cp.roots[i] = copyTreeNode(r, m)
+	}
+	remap := func(src []*treeNode) []*treeNode {
+		out := make([]*treeNode, len(src))
+		for i, n := range src {
+			out[i] = m[n]
+		}
+		return out
+	}
+	cp.live, cp.logicLive = remap(e.live), remap(e.logicLive)
+	cp.pending, cp.ready = remapEntries(e.pending, m, entries), remapEntries(e.ready, m, entries)
+	for id, old := range e.nodes {
+		cp.nodes[id] = m[old]
+		if old.q != nil { // queued entries were copied by remapEntries above
+			cp.nodes[id].q = entries[old.q]
+		}
+	}
+	return cp
+}
+
+func remapEntries(src []*queueEntry, m map[*treeNode]*treeNode, entries map[*queueEntry]*queueEntry) []*queueEntry {
+	out := make([]*queueEntry, len(src))
+	for i, ent := range src {
+		c := entries[ent]
+		if c == nil {
+			cc := *ent
+			cc.n = m[ent.n]
+			c = &cc
+			entries[ent] = c
+		}
+		out[i] = c
+	}
+	return out
+}
+
+// restore puts the Engine back exactly as the checkpoint found it. It must
+// run on the owner loop with no Apply in flight and is single-use.
+func (cp *engineCheckpoint) restore(e *Engine) {
+	e.sequence, e.token, e.active, e.cursor = cp.sequence, cp.token, cp.active, cp.cursor
+	e.pendingDue, e.defBytesPending = cp.pendingDue, cp.defByte
+	e.groups, e.generation, e.blocked = cp.groups, cp.generation, cp.blocked
+	e.roots, e.live, e.logicLive = cp.roots, cp.live, cp.logicLive
+	e.pending, e.ready, e.nodes = cp.pending, cp.ready, cp.nodes
 }

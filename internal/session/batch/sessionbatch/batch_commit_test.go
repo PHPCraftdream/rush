@@ -721,3 +721,34 @@ func itoa(v uint64) string {
 	}
 	return string(buf[i:])
 }
+
+// PLAN-TX (P1c): transition logic payload mapping. Empty (legacy) payloads
+// map to nothing; decisions carry the committing sequence; a non-skip/fail
+// decision state fails closed before any write.
+func TestBatchCommitLogicRowsMapping(t *testing.T) {
+	rows, err := batchCommitLogicRows(&jobbatch.Transition{})
+	require.NoError(t, err)
+	require.Nil(t, rows, "legacy transition maps to no logic rows")
+	tr := jobbatch.Transition{Sequence: 5, Logic: jobbatch.LogicProjection{
+		Definitions: []jobbatch.LogicDefinitionRecord{
+			{Root: "r", Node: "r.1", Name: "a", Needs: []string{}},
+			{Root: "r", Node: "r.2", Name: "b", Needs: []string{"a"}, If: "failure()", HasIf: true},
+		},
+		Decisions: []jobbatch.LogicDecisionRecord{
+			{Root: "r", Node: "r.1", State: jobbatch.StateSkipped, Reason: "needs_not_successful"},
+		},
+	}}
+	rows, err = batchCommitLogicRows(&tr)
+	require.NoError(t, err)
+	require.Len(t, rows.Definitions, 2)
+	require.Equal(t, "[]", rows.Definitions[0].NeedsJSON)
+	require.Nil(t, rows.Definitions[0].IfSource)
+	require.Equal(t, `["a"]`, rows.Definitions[1].NeedsJSON)
+	require.Equal(t, "failure()", *rows.Definitions[1].IfSource)
+	require.Len(t, rows.Decisions, 1)
+	require.Equal(t, int64(5), rows.Decisions[0].DecisionSequence)
+	bad := tr
+	bad.Logic.Decisions[0].State = jobbatch.StateCancelled
+	_, err = batchCommitLogicRows(&bad)
+	require.ErrorIs(t, err, jobbatch.ErrInvalidSpec)
+}
