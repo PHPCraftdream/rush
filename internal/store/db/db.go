@@ -147,6 +147,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.batchRetentionWriterStmt, err = db.PrepareContext(ctx, batchRetentionWriter); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchRetentionWriter: %w", err)
 	}
+	if q.bumpBatchResumeAttemptQuestionSeqStmt, err = db.PrepareContext(ctx, bumpBatchResumeAttemptQuestionSeq); err != nil {
+		return nil, fmt.Errorf("error preparing query BumpBatchResumeAttemptQuestionSeq: %w", err)
+	}
 	if q.cancelAllWakeSchedulesForOwnerStmt, err = db.PrepareContext(ctx, cancelAllWakeSchedulesForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query CancelAllWakeSchedulesForOwner: %w", err)
 	}
@@ -165,8 +168,17 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.completeOnceWakeScheduleStmt, err = db.PrepareContext(ctx, completeOnceWakeSchedule); err != nil {
 		return nil, fmt.Errorf("error preparing query CompleteOnceWakeSchedule: %w", err)
 	}
+	if q.consumeBatchAnswerStmt, err = db.PrepareContext(ctx, consumeBatchAnswer); err != nil {
+		return nil, fmt.Errorf("error preparing query ConsumeBatchAnswer: %w", err)
+	}
 	if q.countActiveWakeSchedulesForOwnerStmt, err = db.PrepareContext(ctx, countActiveWakeSchedulesForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query CountActiveWakeSchedulesForOwner: %w", err)
+	}
+	if q.countBatchQuestionsForRootStmt, err = db.PrepareContext(ctx, countBatchQuestionsForRoot); err != nil {
+		return nil, fmt.Errorf("error preparing query CountBatchQuestionsForRoot: %w", err)
+	}
+	if q.countBatchQuestionsWithDebtStmt, err = db.PrepareContext(ctx, countBatchQuestionsWithDebt); err != nil {
+		return nil, fmt.Errorf("error preparing query CountBatchQuestionsWithDebt: %w", err)
 	}
 	if q.countMessagesBySessionStmt, err = db.PrepareContext(ctx, countMessagesBySession); err != nil {
 		return nil, fmt.Errorf("error preparing query CountMessagesBySession: %w", err)
@@ -176,6 +188,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.countMessagesMissingUsageInRangeStmt, err = db.PrepareContext(ctx, countMessagesMissingUsageInRange); err != nil {
 		return nil, fmt.Errorf("error preparing query CountMessagesMissingUsageInRange: %w", err)
+	}
+	if q.countOpenBatchQuestionsForOwnerStmt, err = db.PrepareContext(ctx, countOpenBatchQuestionsForOwner); err != nil {
+		return nil, fmt.Errorf("error preparing query CountOpenBatchQuestionsForOwner: %w", err)
 	}
 	if q.countSessionNoticesOlderThanStmt, err = db.PrepareContext(ctx, countSessionNoticesOlderThan); err != nil {
 		return nil, fmt.Errorf("error preparing query CountSessionNoticesOlderThan: %w", err)
@@ -200,6 +215,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.deleteAsyncHostIfNoNodesStmt, err = db.PrepareContext(ctx, deleteAsyncHostIfNoNodes); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteAsyncHostIfNoNodes: %w", err)
+	}
+	if q.deleteBatchResumeAttemptsStmt, err = db.PrepareContext(ctx, deleteBatchResumeAttempts); err != nil {
+		return nil, fmt.Errorf("error preparing query DeleteBatchResumeAttempts: %w", err)
+	}
+	if q.deleteBatchResumeEventsStmt, err = db.PrepareContext(ctx, deleteBatchResumeEvents); err != nil {
+		return nil, fmt.Errorf("error preparing query DeleteBatchResumeEvents: %w", err)
 	}
 	if q.deleteBatchRunnerCheckpointIfIdleStmt, err = db.PrepareContext(ctx, deleteBatchRunnerCheckpointIfIdle); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteBatchRunnerCheckpointIfIdle: %w", err)
@@ -255,11 +276,32 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getAverageResponseTimeStmt, err = db.PrepareContext(ctx, getAverageResponseTime); err != nil {
 		return nil, fmt.Errorf("error preparing query GetAverageResponseTime: %w", err)
 	}
+	if q.getBatchAnswerStmt, err = db.PrepareContext(ctx, getBatchAnswer); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchAnswer: %w", err)
+	}
 	if q.getBatchControlRequestStmt, err = db.PrepareContext(ctx, getBatchControlRequest); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchControlRequest: %w", err)
 	}
 	if q.getBatchNodeStmt, err = db.PrepareContext(ctx, getBatchNode); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchNode: %w", err)
+	}
+	if q.getBatchQuestionStmt, err = db.PrepareContext(ctx, getBatchQuestion); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchQuestion: %w", err)
+	}
+	if q.getBatchQuestionByCallStmt, err = db.PrepareContext(ctx, getBatchQuestionByCall); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchQuestionByCall: %w", err)
+	}
+	if q.getBatchQuestionRouteStmt, err = db.PrepareContext(ctx, getBatchQuestionRoute); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchQuestionRoute: %w", err)
+	}
+	if q.getBatchResumeAttemptStmt, err = db.PrepareContext(ctx, getBatchResumeAttempt); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchResumeAttempt: %w", err)
+	}
+	if q.getBatchResumeEventByKeyStmt, err = db.PrepareContext(ctx, getBatchResumeEventByKey); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchResumeEventByKey: %w", err)
+	}
+	if q.getBatchResumeRootStateStmt, err = db.PrepareContext(ctx, getBatchResumeRootState); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchResumeRootState: %w", err)
 	}
 	if q.getBatchRootStmt, err = db.PrepareContext(ctx, getBatchRoot); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchRoot: %w", err)
@@ -296,6 +338,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.getOldestPendingRunQueueEntryForSessionStmt, err = db.PrepareContext(ctx, getOldestPendingRunQueueEntryForSession); err != nil {
 		return nil, fmt.Errorf("error preparing query GetOldestPendingRunQueueEntryForSession: %w", err)
+	}
+	if q.getOpenBatchQuestionForNodeStmt, err = db.PrepareContext(ctx, getOpenBatchQuestionForNode); err != nil {
+		return nil, fmt.Errorf("error preparing query GetOpenBatchQuestionForNode: %w", err)
 	}
 	if q.getOrphanOutboxEntryStmt, err = db.PrepareContext(ctx, getOrphanOutboxEntry); err != nil {
 		return nil, fmt.Errorf("error preparing query GetOrphanOutboxEntry: %w", err)
@@ -351,6 +396,18 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.incrementSessionNoticeWakeAttemptsForSnapshotRowStmt, err = db.PrepareContext(ctx, incrementSessionNoticeWakeAttemptsForSnapshotRow); err != nil {
 		return nil, fmt.Errorf("error preparing query IncrementSessionNoticeWakeAttemptsForSnapshotRow: %w", err)
 	}
+	if q.insertBatchAnswerStmt, err = db.PrepareContext(ctx, insertBatchAnswer); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertBatchAnswer: %w", err)
+	}
+	if q.insertBatchQuestionStmt, err = db.PrepareContext(ctx, insertBatchQuestion); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertBatchQuestion: %w", err)
+	}
+	if q.insertBatchQuestionRouteStmt, err = db.PrepareContext(ctx, insertBatchQuestionRoute); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertBatchQuestionRoute: %w", err)
+	}
+	if q.insertBatchResumeEventStmt, err = db.PrepareContext(ctx, insertBatchResumeEvent); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertBatchResumeEvent: %w", err)
+	}
 	if q.insertSessionDriverStmt, err = db.PrepareContext(ctx, insertSessionDriver); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertSessionDriver: %w", err)
 	}
@@ -383,6 +440,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.listBatchNodesStmt, err = db.PrepareContext(ctx, listBatchNodes); err != nil {
 		return nil, fmt.Errorf("error preparing query ListBatchNodes: %w", err)
+	}
+	if q.listBatchResumeEventsStmt, err = db.PrepareContext(ctx, listBatchResumeEvents); err != nil {
+		return nil, fmt.Errorf("error preparing query ListBatchResumeEvents: %w", err)
 	}
 	if q.listCandidateInterruptedAssistantSessionsStmt, err = db.PrepareContext(ctx, listCandidateInterruptedAssistantSessions); err != nil {
 		return nil, fmt.Errorf("error preparing query ListCandidateInterruptedAssistantSessions: %w", err)
@@ -480,6 +540,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.nackRunQueueEntryNoAttemptPenaltyStmt, err = db.PrepareContext(ctx, nackRunQueueEntryNoAttemptPenalty); err != nil {
 		return nil, fmt.Errorf("error preparing query NackRunQueueEntryNoAttemptPenalty: %w", err)
 	}
+	if q.nextBatchResumeEventRevisionStmt, err = db.PrepareContext(ctx, nextBatchResumeEventRevision); err != nil {
+		return nil, fmt.Errorf("error preparing query NextBatchResumeEventRevision: %w", err)
+	}
 	if q.nextDueWakeScheduleAtStmt, err = db.PrepareContext(ctx, nextDueWakeScheduleAt); err != nil {
 		return nil, fmt.Errorf("error preparing query NextDueWakeScheduleAt: %w", err)
 	}
@@ -521,6 +584,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.sessionNoticeDebtOwnersStmt, err = db.PrepareContext(ctx, sessionNoticeDebtOwners); err != nil {
 		return nil, fmt.Errorf("error preparing query SessionNoticeDebtOwners: %w", err)
+	}
+	if q.setBatchQuestionPhaseStmt, err = db.PrepareContext(ctx, setBatchQuestionPhase); err != nil {
+		return nil, fmt.Errorf("error preparing query SetBatchQuestionPhase: %w", err)
 	}
 	if q.setParentCostAccountedStmt, err = db.PrepareContext(ctx, setParentCostAccounted); err != nil {
 		return nil, fmt.Errorf("error preparing query SetParentCostAccounted: %w", err)
@@ -599,6 +665,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.updateSessionWorkerReviewerReasoningEffortStmt, err = db.PrepareContext(ctx, updateSessionWorkerReviewerReasoningEffort); err != nil {
 		return nil, fmt.Errorf("error preparing query UpdateSessionWorkerReviewerReasoningEffort: %w", err)
+	}
+	if q.upsertBatchResumeAttemptStmt, err = db.PrepareContext(ctx, upsertBatchResumeAttempt); err != nil {
+		return nil, fmt.Errorf("error preparing query UpsertBatchResumeAttempt: %w", err)
 	}
 	if q.voidPendingSessionNoticeStmt, err = db.PrepareContext(ctx, voidPendingSessionNotice); err != nil {
 		return nil, fmt.Errorf("error preparing query VoidPendingSessionNotice: %w", err)
@@ -822,6 +891,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing batchRetentionWriterStmt: %w", cerr)
 		}
 	}
+	if q.bumpBatchResumeAttemptQuestionSeqStmt != nil {
+		if cerr := q.bumpBatchResumeAttemptQuestionSeqStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing bumpBatchResumeAttemptQuestionSeqStmt: %w", cerr)
+		}
+	}
 	if q.cancelAllWakeSchedulesForOwnerStmt != nil {
 		if cerr := q.cancelAllWakeSchedulesForOwnerStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing cancelAllWakeSchedulesForOwnerStmt: %w", cerr)
@@ -852,9 +926,24 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing completeOnceWakeScheduleStmt: %w", cerr)
 		}
 	}
+	if q.consumeBatchAnswerStmt != nil {
+		if cerr := q.consumeBatchAnswerStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing consumeBatchAnswerStmt: %w", cerr)
+		}
+	}
 	if q.countActiveWakeSchedulesForOwnerStmt != nil {
 		if cerr := q.countActiveWakeSchedulesForOwnerStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing countActiveWakeSchedulesForOwnerStmt: %w", cerr)
+		}
+	}
+	if q.countBatchQuestionsForRootStmt != nil {
+		if cerr := q.countBatchQuestionsForRootStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countBatchQuestionsForRootStmt: %w", cerr)
+		}
+	}
+	if q.countBatchQuestionsWithDebtStmt != nil {
+		if cerr := q.countBatchQuestionsWithDebtStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countBatchQuestionsWithDebtStmt: %w", cerr)
 		}
 	}
 	if q.countMessagesBySessionStmt != nil {
@@ -870,6 +959,11 @@ func (q *Queries) Close() error {
 	if q.countMessagesMissingUsageInRangeStmt != nil {
 		if cerr := q.countMessagesMissingUsageInRangeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing countMessagesMissingUsageInRangeStmt: %w", cerr)
+		}
+	}
+	if q.countOpenBatchQuestionsForOwnerStmt != nil {
+		if cerr := q.countOpenBatchQuestionsForOwnerStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing countOpenBatchQuestionsForOwnerStmt: %w", cerr)
 		}
 	}
 	if q.countSessionNoticesOlderThanStmt != nil {
@@ -910,6 +1004,16 @@ func (q *Queries) Close() error {
 	if q.deleteAsyncHostIfNoNodesStmt != nil {
 		if cerr := q.deleteAsyncHostIfNoNodesStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing deleteAsyncHostIfNoNodesStmt: %w", cerr)
+		}
+	}
+	if q.deleteBatchResumeAttemptsStmt != nil {
+		if cerr := q.deleteBatchResumeAttemptsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deleteBatchResumeAttemptsStmt: %w", cerr)
+		}
+	}
+	if q.deleteBatchResumeEventsStmt != nil {
+		if cerr := q.deleteBatchResumeEventsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deleteBatchResumeEventsStmt: %w", cerr)
 		}
 	}
 	if q.deleteBatchRunnerCheckpointIfIdleStmt != nil {
@@ -1002,6 +1106,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getAverageResponseTimeStmt: %w", cerr)
 		}
 	}
+	if q.getBatchAnswerStmt != nil {
+		if cerr := q.getBatchAnswerStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchAnswerStmt: %w", cerr)
+		}
+	}
 	if q.getBatchControlRequestStmt != nil {
 		if cerr := q.getBatchControlRequestStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getBatchControlRequestStmt: %w", cerr)
@@ -1010,6 +1119,36 @@ func (q *Queries) Close() error {
 	if q.getBatchNodeStmt != nil {
 		if cerr := q.getBatchNodeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getBatchNodeStmt: %w", cerr)
+		}
+	}
+	if q.getBatchQuestionStmt != nil {
+		if cerr := q.getBatchQuestionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchQuestionStmt: %w", cerr)
+		}
+	}
+	if q.getBatchQuestionByCallStmt != nil {
+		if cerr := q.getBatchQuestionByCallStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchQuestionByCallStmt: %w", cerr)
+		}
+	}
+	if q.getBatchQuestionRouteStmt != nil {
+		if cerr := q.getBatchQuestionRouteStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchQuestionRouteStmt: %w", cerr)
+		}
+	}
+	if q.getBatchResumeAttemptStmt != nil {
+		if cerr := q.getBatchResumeAttemptStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchResumeAttemptStmt: %w", cerr)
+		}
+	}
+	if q.getBatchResumeEventByKeyStmt != nil {
+		if cerr := q.getBatchResumeEventByKeyStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchResumeEventByKeyStmt: %w", cerr)
+		}
+	}
+	if q.getBatchResumeRootStateStmt != nil {
+		if cerr := q.getBatchResumeRootStateStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchResumeRootStateStmt: %w", cerr)
 		}
 	}
 	if q.getBatchRootStmt != nil {
@@ -1070,6 +1209,11 @@ func (q *Queries) Close() error {
 	if q.getOldestPendingRunQueueEntryForSessionStmt != nil {
 		if cerr := q.getOldestPendingRunQueueEntryForSessionStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getOldestPendingRunQueueEntryForSessionStmt: %w", cerr)
+		}
+	}
+	if q.getOpenBatchQuestionForNodeStmt != nil {
+		if cerr := q.getOpenBatchQuestionForNodeStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getOpenBatchQuestionForNodeStmt: %w", cerr)
 		}
 	}
 	if q.getOrphanOutboxEntryStmt != nil {
@@ -1162,6 +1306,26 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing incrementSessionNoticeWakeAttemptsForSnapshotRowStmt: %w", cerr)
 		}
 	}
+	if q.insertBatchAnswerStmt != nil {
+		if cerr := q.insertBatchAnswerStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertBatchAnswerStmt: %w", cerr)
+		}
+	}
+	if q.insertBatchQuestionStmt != nil {
+		if cerr := q.insertBatchQuestionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertBatchQuestionStmt: %w", cerr)
+		}
+	}
+	if q.insertBatchQuestionRouteStmt != nil {
+		if cerr := q.insertBatchQuestionRouteStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertBatchQuestionRouteStmt: %w", cerr)
+		}
+	}
+	if q.insertBatchResumeEventStmt != nil {
+		if cerr := q.insertBatchResumeEventStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertBatchResumeEventStmt: %w", cerr)
+		}
+	}
 	if q.insertSessionDriverStmt != nil {
 		if cerr := q.insertSessionDriverStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing insertSessionDriverStmt: %w", cerr)
@@ -1215,6 +1379,11 @@ func (q *Queries) Close() error {
 	if q.listBatchNodesStmt != nil {
 		if cerr := q.listBatchNodesStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listBatchNodesStmt: %w", cerr)
+		}
+	}
+	if q.listBatchResumeEventsStmt != nil {
+		if cerr := q.listBatchResumeEventsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listBatchResumeEventsStmt: %w", cerr)
 		}
 	}
 	if q.listCandidateInterruptedAssistantSessionsStmt != nil {
@@ -1377,6 +1546,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing nackRunQueueEntryNoAttemptPenaltyStmt: %w", cerr)
 		}
 	}
+	if q.nextBatchResumeEventRevisionStmt != nil {
+		if cerr := q.nextBatchResumeEventRevisionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing nextBatchResumeEventRevisionStmt: %w", cerr)
+		}
+	}
 	if q.nextDueWakeScheduleAtStmt != nil {
 		if cerr := q.nextDueWakeScheduleAtStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing nextDueWakeScheduleAtStmt: %w", cerr)
@@ -1445,6 +1619,11 @@ func (q *Queries) Close() error {
 	if q.sessionNoticeDebtOwnersStmt != nil {
 		if cerr := q.sessionNoticeDebtOwnersStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing sessionNoticeDebtOwnersStmt: %w", cerr)
+		}
+	}
+	if q.setBatchQuestionPhaseStmt != nil {
+		if cerr := q.setBatchQuestionPhaseStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing setBatchQuestionPhaseStmt: %w", cerr)
 		}
 	}
 	if q.setParentCostAccountedStmt != nil {
@@ -1577,6 +1756,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing updateSessionWorkerReviewerReasoningEffortStmt: %w", cerr)
 		}
 	}
+	if q.upsertBatchResumeAttemptStmt != nil {
+		if cerr := q.upsertBatchResumeAttemptStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing upsertBatchResumeAttemptStmt: %w", cerr)
+		}
+	}
 	if q.voidPendingSessionNoticeStmt != nil {
 		if cerr := q.voidPendingSessionNoticeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing voidPendingSessionNoticeStmt: %w", cerr)
@@ -1677,16 +1861,21 @@ type Queries struct {
 	batchResetDeleteOwnerNodesStmt                       *sql.Stmt
 	batchRetentionRootsStmt                              *sql.Stmt
 	batchRetentionWriterStmt                             *sql.Stmt
+	bumpBatchResumeAttemptQuestionSeqStmt                *sql.Stmt
 	cancelAllWakeSchedulesForOwnerStmt                   *sql.Stmt
 	cancelWakeScheduleStmt                               *sql.Stmt
 	claimWakeScheduleLeaseStmt                           *sql.Stmt
 	cleanupExpiredLeasesStmt                             *sql.Stmt
 	clearSessionNoticesReactedFailedForOwnerStmt         *sql.Stmt
 	completeOnceWakeScheduleStmt                         *sql.Stmt
+	consumeBatchAnswerStmt                               *sql.Stmt
 	countActiveWakeSchedulesForOwnerStmt                 *sql.Stmt
+	countBatchQuestionsForRootStmt                       *sql.Stmt
+	countBatchQuestionsWithDebtStmt                      *sql.Stmt
 	countMessagesBySessionStmt                           *sql.Stmt
 	countMessagesMissingUsageStmt                        *sql.Stmt
 	countMessagesMissingUsageInRangeStmt                 *sql.Stmt
+	countOpenBatchQuestionsForOwnerStmt                  *sql.Stmt
 	countSessionNoticesOlderThanStmt                     *sql.Stmt
 	createBatchControlRequestStmt                        *sql.Stmt
 	createFileStmt                                       *sql.Stmt
@@ -1695,6 +1884,8 @@ type Queries struct {
 	createSessionStmt                                    *sql.Stmt
 	createSessionPermissionStmt                          *sql.Stmt
 	deleteAsyncHostIfNoNodesStmt                         *sql.Stmt
+	deleteBatchResumeAttemptsStmt                        *sql.Stmt
+	deleteBatchResumeEventsStmt                          *sql.Stmt
 	deleteBatchRunnerCheckpointIfIdleStmt                *sql.Stmt
 	deleteBatchSubtreeStmt                               *sql.Stmt
 	deleteFileStmt                                       *sql.Stmt
@@ -1713,8 +1904,15 @@ type Queries struct {
 	finishLoopWakeScheduleStmt                           *sql.Stmt
 	getAsyncHostRowStmt                                  *sql.Stmt
 	getAverageResponseTimeStmt                           *sql.Stmt
+	getBatchAnswerStmt                                   *sql.Stmt
 	getBatchControlRequestStmt                           *sql.Stmt
 	getBatchNodeStmt                                     *sql.Stmt
+	getBatchQuestionStmt                                 *sql.Stmt
+	getBatchQuestionByCallStmt                           *sql.Stmt
+	getBatchQuestionRouteStmt                            *sql.Stmt
+	getBatchResumeAttemptStmt                            *sql.Stmt
+	getBatchResumeEventByKeyStmt                         *sql.Stmt
+	getBatchResumeRootStateStmt                          *sql.Stmt
 	getBatchRootStmt                                     *sql.Stmt
 	getBatchRootIdentityStmt                             *sql.Stmt
 	getCallTreeActivityStmt                              *sql.Stmt
@@ -1727,6 +1925,7 @@ type Queries struct {
 	getMessageStmt                                       *sql.Stmt
 	getNextFileVersionByPathStmt                         *sql.Stmt
 	getOldestPendingRunQueueEntryForSessionStmt          *sql.Stmt
+	getOpenBatchQuestionForNodeStmt                      *sql.Stmt
 	getOrphanOutboxEntryStmt                             *sql.Stmt
 	getRunQueueEntryStmt                                 *sql.Stmt
 	getSessionByIDStmt                                   *sql.Stmt
@@ -1745,6 +1944,10 @@ type Queries struct {
 	hasOutstandingRunQueueEntryForSessionStmt            *sql.Stmt
 	incrementSessionCostStmt                             *sql.Stmt
 	incrementSessionNoticeWakeAttemptsForSnapshotRowStmt *sql.Stmt
+	insertBatchAnswerStmt                                *sql.Stmt
+	insertBatchQuestionStmt                              *sql.Stmt
+	insertBatchQuestionRouteStmt                         *sql.Stmt
+	insertBatchResumeEventStmt                           *sql.Stmt
 	insertSessionDriverStmt                              *sql.Stmt
 	insertSessionNoticeStmt                              *sql.Stmt
 	insertWakeScheduleStmt                               *sql.Stmt
@@ -1756,6 +1959,7 @@ type Queries struct {
 	listAsyncHostsWithNoNodesStmt                        *sql.Stmt
 	listBatchChildrenStmt                                *sql.Stmt
 	listBatchNodesStmt                                   *sql.Stmt
+	listBatchResumeEventsStmt                            *sql.Stmt
 	listCandidateInterruptedAssistantSessionsStmt        *sql.Stmt
 	listDueWakeSchedulesStmt                             *sql.Stmt
 	listFilesBySessionStmt                               *sql.Stmt
@@ -1788,6 +1992,7 @@ type Queries struct {
 	matchSessionPermissionStmt                           *sql.Stmt
 	nackRunQueueEntryStmt                                *sql.Stmt
 	nackRunQueueEntryNoAttemptPenaltyStmt                *sql.Stmt
+	nextBatchResumeEventRevisionStmt                     *sql.Stmt
 	nextDueWakeScheduleAtStmt                            *sql.Stmt
 	projectBatchNodeStmt                                 *sql.Stmt
 	pullPendingSessionNoticeStmt                         *sql.Stmt
@@ -1802,6 +2007,7 @@ type Queries struct {
 	reserveBatchNodeStmt                                 *sql.Stmt
 	selectBatchNodeNoticeStmt                            *sql.Stmt
 	sessionNoticeDebtOwnersStmt                          *sql.Stmt
+	setBatchQuestionPhaseStmt                            *sql.Stmt
 	setParentCostAccountedStmt                           *sql.Stmt
 	setSessionNoticeMessageIDStmt                        *sql.Stmt
 	setSessionNoticesWakeZeroPendingForOwnersStmt        *sql.Stmt
@@ -1828,6 +2034,7 @@ type Queries struct {
 	updateSessionWorkerReasoningEffortStmt               *sql.Stmt
 	updateSessionWorkerReviewerModelsStmt                *sql.Stmt
 	updateSessionWorkerReviewerReasoningEffortStmt       *sql.Stmt
+	upsertBatchResumeAttemptStmt                         *sql.Stmt
 	voidPendingSessionNoticeStmt                         *sql.Stmt
 	voidUndeliveredSessionNoticesForOwnerStmt            *sql.Stmt
 	voidWakeFailedNoticesByMessageIDsStmt                *sql.Stmt
@@ -1879,16 +2086,21 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchResetDeleteOwnerNodesStmt:                       q.batchResetDeleteOwnerNodesStmt,
 		batchRetentionRootsStmt:                              q.batchRetentionRootsStmt,
 		batchRetentionWriterStmt:                             q.batchRetentionWriterStmt,
+		bumpBatchResumeAttemptQuestionSeqStmt:                q.bumpBatchResumeAttemptQuestionSeqStmt,
 		cancelAllWakeSchedulesForOwnerStmt:                   q.cancelAllWakeSchedulesForOwnerStmt,
 		cancelWakeScheduleStmt:                               q.cancelWakeScheduleStmt,
 		claimWakeScheduleLeaseStmt:                           q.claimWakeScheduleLeaseStmt,
 		cleanupExpiredLeasesStmt:                             q.cleanupExpiredLeasesStmt,
 		clearSessionNoticesReactedFailedForOwnerStmt:         q.clearSessionNoticesReactedFailedForOwnerStmt,
 		completeOnceWakeScheduleStmt:                         q.completeOnceWakeScheduleStmt,
+		consumeBatchAnswerStmt:                               q.consumeBatchAnswerStmt,
 		countActiveWakeSchedulesForOwnerStmt:                 q.countActiveWakeSchedulesForOwnerStmt,
+		countBatchQuestionsForRootStmt:                       q.countBatchQuestionsForRootStmt,
+		countBatchQuestionsWithDebtStmt:                      q.countBatchQuestionsWithDebtStmt,
 		countMessagesBySessionStmt:                           q.countMessagesBySessionStmt,
 		countMessagesMissingUsageStmt:                        q.countMessagesMissingUsageStmt,
 		countMessagesMissingUsageInRangeStmt:                 q.countMessagesMissingUsageInRangeStmt,
+		countOpenBatchQuestionsForOwnerStmt:                  q.countOpenBatchQuestionsForOwnerStmt,
 		countSessionNoticesOlderThanStmt:                     q.countSessionNoticesOlderThanStmt,
 		createBatchControlRequestStmt:                        q.createBatchControlRequestStmt,
 		createFileStmt:                                       q.createFileStmt,
@@ -1897,6 +2109,8 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		createSessionStmt:                                    q.createSessionStmt,
 		createSessionPermissionStmt:                          q.createSessionPermissionStmt,
 		deleteAsyncHostIfNoNodesStmt:                         q.deleteAsyncHostIfNoNodesStmt,
+		deleteBatchResumeAttemptsStmt:                        q.deleteBatchResumeAttemptsStmt,
+		deleteBatchResumeEventsStmt:                          q.deleteBatchResumeEventsStmt,
 		deleteBatchRunnerCheckpointIfIdleStmt:                q.deleteBatchRunnerCheckpointIfIdleStmt,
 		deleteBatchSubtreeStmt:                               q.deleteBatchSubtreeStmt,
 		deleteFileStmt:                                       q.deleteFileStmt,
@@ -1915,8 +2129,15 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		finishLoopWakeScheduleStmt:                           q.finishLoopWakeScheduleStmt,
 		getAsyncHostRowStmt:                                  q.getAsyncHostRowStmt,
 		getAverageResponseTimeStmt:                           q.getAverageResponseTimeStmt,
+		getBatchAnswerStmt:                                   q.getBatchAnswerStmt,
 		getBatchControlRequestStmt:                           q.getBatchControlRequestStmt,
 		getBatchNodeStmt:                                     q.getBatchNodeStmt,
+		getBatchQuestionStmt:                                 q.getBatchQuestionStmt,
+		getBatchQuestionByCallStmt:                           q.getBatchQuestionByCallStmt,
+		getBatchQuestionRouteStmt:                            q.getBatchQuestionRouteStmt,
+		getBatchResumeAttemptStmt:                            q.getBatchResumeAttemptStmt,
+		getBatchResumeEventByKeyStmt:                         q.getBatchResumeEventByKeyStmt,
+		getBatchResumeRootStateStmt:                          q.getBatchResumeRootStateStmt,
 		getBatchRootStmt:                                     q.getBatchRootStmt,
 		getBatchRootIdentityStmt:                             q.getBatchRootIdentityStmt,
 		getCallTreeActivityStmt:                              q.getCallTreeActivityStmt,
@@ -1929,6 +2150,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getMessageStmt:                                       q.getMessageStmt,
 		getNextFileVersionByPathStmt:                         q.getNextFileVersionByPathStmt,
 		getOldestPendingRunQueueEntryForSessionStmt:          q.getOldestPendingRunQueueEntryForSessionStmt,
+		getOpenBatchQuestionForNodeStmt:                      q.getOpenBatchQuestionForNodeStmt,
 		getOrphanOutboxEntryStmt:                             q.getOrphanOutboxEntryStmt,
 		getRunQueueEntryStmt:                                 q.getRunQueueEntryStmt,
 		getSessionByIDStmt:                                   q.getSessionByIDStmt,
@@ -1947,6 +2169,10 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		hasOutstandingRunQueueEntryForSessionStmt:            q.hasOutstandingRunQueueEntryForSessionStmt,
 		incrementSessionCostStmt:                             q.incrementSessionCostStmt,
 		incrementSessionNoticeWakeAttemptsForSnapshotRowStmt: q.incrementSessionNoticeWakeAttemptsForSnapshotRowStmt,
+		insertBatchAnswerStmt:                                q.insertBatchAnswerStmt,
+		insertBatchQuestionStmt:                              q.insertBatchQuestionStmt,
+		insertBatchQuestionRouteStmt:                         q.insertBatchQuestionRouteStmt,
+		insertBatchResumeEventStmt:                           q.insertBatchResumeEventStmt,
 		insertSessionDriverStmt:                              q.insertSessionDriverStmt,
 		insertSessionNoticeStmt:                              q.insertSessionNoticeStmt,
 		insertWakeScheduleStmt:                               q.insertWakeScheduleStmt,
@@ -1958,6 +2184,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listAsyncHostsWithNoNodesStmt:                        q.listAsyncHostsWithNoNodesStmt,
 		listBatchChildrenStmt:                                q.listBatchChildrenStmt,
 		listBatchNodesStmt:                                   q.listBatchNodesStmt,
+		listBatchResumeEventsStmt:                            q.listBatchResumeEventsStmt,
 		listCandidateInterruptedAssistantSessionsStmt:        q.listCandidateInterruptedAssistantSessionsStmt,
 		listDueWakeSchedulesStmt:                             q.listDueWakeSchedulesStmt,
 		listFilesBySessionStmt:                               q.listFilesBySessionStmt,
@@ -1990,6 +2217,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		matchSessionPermissionStmt:                           q.matchSessionPermissionStmt,
 		nackRunQueueEntryStmt:                                q.nackRunQueueEntryStmt,
 		nackRunQueueEntryNoAttemptPenaltyStmt:                q.nackRunQueueEntryNoAttemptPenaltyStmt,
+		nextBatchResumeEventRevisionStmt:                     q.nextBatchResumeEventRevisionStmt,
 		nextDueWakeScheduleAtStmt:                            q.nextDueWakeScheduleAtStmt,
 		projectBatchNodeStmt:                                 q.projectBatchNodeStmt,
 		pullPendingSessionNoticeStmt:                         q.pullPendingSessionNoticeStmt,
@@ -2004,6 +2232,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		reserveBatchNodeStmt:                                 q.reserveBatchNodeStmt,
 		selectBatchNodeNoticeStmt:                            q.selectBatchNodeNoticeStmt,
 		sessionNoticeDebtOwnersStmt:                          q.sessionNoticeDebtOwnersStmt,
+		setBatchQuestionPhaseStmt:                            q.setBatchQuestionPhaseStmt,
 		setParentCostAccountedStmt:                           q.setParentCostAccountedStmt,
 		setSessionNoticeMessageIDStmt:                        q.setSessionNoticeMessageIDStmt,
 		setSessionNoticesWakeZeroPendingForOwnersStmt:        q.setSessionNoticesWakeZeroPendingForOwnersStmt,
@@ -2030,6 +2259,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		updateSessionWorkerReasoningEffortStmt:               q.updateSessionWorkerReasoningEffortStmt,
 		updateSessionWorkerReviewerModelsStmt:                q.updateSessionWorkerReviewerModelsStmt,
 		updateSessionWorkerReviewerReasoningEffortStmt:       q.updateSessionWorkerReviewerReasoningEffortStmt,
+		upsertBatchResumeAttemptStmt:                         q.upsertBatchResumeAttemptStmt,
 		voidPendingSessionNoticeStmt:                         q.voidPendingSessionNoticeStmt,
 		voidUndeliveredSessionNoticesForOwnerStmt:            q.voidUndeliveredSessionNoticesForOwnerStmt,
 		voidWakeFailedNoticesByMessageIDsStmt:                q.voidWakeFailedNoticesByMessageIDsStmt,
