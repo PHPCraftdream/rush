@@ -534,6 +534,88 @@ type batchCommitEnvelope struct {
 	Details json.RawMessage `json:"details,omitempty"`
 }
 
+// batchFreshRootFenceTx guards the FRESH reservation insert: a caller-supplied
+// RootID that already exists as a node row — e.g. a live root reached under a
+// DIFFERENT ToolCallID, or under a DIFFERENT owner — must surface
+// ErrBatchProjectionConflict before the insert, never a raw uniqueness error.
+// Node IDs are globally unique, so the predicate is node_id alone: an
+// existing DESCENDANT id (e.g. "r1.1") is equally unusable as a fresh root.
+func batchFreshRootFenceTx(ctx context.Context, tx *sql.Tx, root string) error {
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM batch_nodes WHERE node_id = ?)`,
+		root).Scan(&exists); err != nil {
+		return err
+	}
+	if exists != 0 {
+		return session.ErrBatchProjectionConflict
+	}
+	return nil
+}
+
+// batchAttachMismatch joins the typed attach-mismatch sentinel with
+// session.ErrBatchProjectionConflict so a CHECKPOINT-BEARING attached
+// reservation satisfies both contracts via errors.Is; nil-checkpoint
+// reservations keep the bare typed sentinel (existing API behavior).
+func batchAttachMismatch(p BatchReservation, err error) error {
+	if p.Checkpoint == nil {
+		return err
+	}
+	return errors.Join(err, session.ErrBatchProjectionConflict)
+}
+
+// batchReserveCheckpointTx attempts the reservation's checkpoint write.
+// rows == 1 commits. rows == 0 is a recorded no-op ONLY for a live attach of
+// the exact same reservation — same owner/tool_call (the GetLiveBatchRoot
+// lookup keys), same host/runner/input_hash (the attach checks), the same
+// root (the p.RootID-vs-live-root replay fence below), and the checkpoint's
+// own HostID/RunnerID exactly equal to the reservation identity (fenced
+// BEFORE the statement, so a foreign-identity checkpoint can never INSERT via
+// the upsert) — whose
+// stored checkpoint sequence, read in the SAME tx, is >= the attempted one;
+// a missing stored row is a conflict, never an implicit zero. Any other row
+// count, identity mismatch, or genuine statement/read error propagates as
+// itself: the no-op path can never mask a failed UPDATE.
+func batchReserveCheckpointTx(ctx context.Context, tx *sql.Tx, q *db.Queries, p BatchReservation, live db.BatchNode, attached bool) error {
+	// Identity fence BEFORE any SQL: a checkpoint naming a different
+	// host/runner must never reach the table — the upsert would INSERT a
+	// foreign-identity row and report rows == 1.
+	if p.Checkpoint.HostID != p.Host || p.Checkpoint.RunnerID != p.RunnerID {
+		return session.ErrBatchProjectionConflict
+	}
+	// Replay root fence, also BEFORE any SQL: an attached reservation whose
+	// caller-nominated RootID is not the live root is not a replay of THIS
+	// reservation; with sequence > stored the upsert would otherwise succeed
+	// (rows == 1) and rewrite the checkpoint.
+	if attached && p.RootID != live.RootID {
+		return session.ErrBatchProjectionConflict
+	}
+	rows, err := q.UpdateBatchRunnerCheckpoint(ctx, *p.Checkpoint)
+	if err != nil {
+		return err
+	}
+	switch {
+	case rows == 1:
+		return nil
+	case rows != 0:
+		return session.ErrBatchProjectionConflict
+	case !attached || p.RootID != live.RootID || live.HostID != p.Host || live.RunnerID != p.RunnerID ||
+		live.InputHash.String != p.InputHash || live.ToolCallID.String != p.ToolCallID:
+		return session.ErrBatchProjectionConflict
+	}
+	var stored int64
+	if e := tx.QueryRowContext(ctx, `SELECT sequence FROM batch_runner_checkpoints WHERE host_id = ? AND runner_id = ?`,
+		p.Checkpoint.HostID, p.Checkpoint.RunnerID).Scan(&stored); e != nil {
+		if errors.Is(e, sql.ErrNoRows) {
+			return session.ErrBatchProjectionConflict
+		}
+		return e
+	}
+	if stored < p.Checkpoint.Sequence {
+		return session.ErrBatchProjectionConflict
+	}
+	return nil
+}
+
 /*
 Batch commit hook mapping (R11B, inert; no production caller wiring).
 
