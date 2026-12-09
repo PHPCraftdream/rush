@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 )
 
 func coreTestClausesWithoutGlobal(e *Engine, n *treeNode) bool {
@@ -441,4 +442,315 @@ func TestCoreSequentialStopOnFailWinsOverDecisionErrorSuccessor(t *testing.T) {
 	if root, _ := e.View("S"); root.State != StateFailed {
 		t.Fatal(root)
 	}
+}
+
+// TestEngineParkAdmissionBarrier pins the capacity fence between the park
+// lane and physical liveness (joint plan #263 row E, resume design §3
+// capacity choice): only Y releases the unit, a parallel competitor cannot
+// start before Y, C wins the ordinary gates before any Start, the
+// sequential order gate is never released by a parked head, work is fair
+// across roots, and the public Runner path has no park intake.
+func TestEngineParkAdmissionBarrier(t *testing.T) {
+	t.Run("competitor-starts-only-after-y", func(t *testing.T) {
+		e := parkTestEngine(t, 1, nil)
+		token := parkTestLeaf(t, e, "a", "")
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, "a.1", token, 1))
+		parkTestApply(t, e, parkTestEvent(EventAnswerAccepted, "a.1", token, 1))
+		// P and A release nothing: the queued competitor stays pending.
+		tr := parkTestApply(t, e, Event{Type: EventSubmit, Root: "b", Spec: Spec{Batch: &BatchSpec{Mode: ModeParallel, Items: []Spec{{Task: &TaskSpec{Kind: "controlled"}}}}}})
+		if len(tr.Commands) != 0 || e.active != 1 {
+			t.Fatalf("started before Y: active=%d cmds=%+v", e.active, tr.Commands)
+		}
+		// Y returns the unit and the SAME transition admits the queued root.
+		tr = parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "a.1", token, 1))
+		if len(tr.Commands) != 1 || tr.Commands[0].Node != "b.1" {
+			t.Fatalf("competitor admission after Y: cmds=%+v", tr.Commands)
+		}
+		if e.active != 1 {
+			t.Fatalf("rebalance accounting: %d", e.active)
+		}
+	})
+	t.Run("group-cap-freed-at-y-and-respected-at-c", func(t *testing.T) {
+		e := parkTestEngine(t, 4, map[string]int{"g": 1})
+		token := parkTestLeaf(t, e, "a", "g")
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, "a.1", token, 1))
+		parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "a.1", token, 1))
+		parkTestApply(t, e, parkTestEvent(EventAnswerAccepted, "a.1", token, 1))
+		// The parked leaf returned its group slot; another g leaf starts.
+		bToken := parkTestLeaf(t, e, "b", "g")
+		// C never takes the group slot back by itself (f1): the resume is
+		// deferred, A stays, no attempt increment, no dispatch.
+		tr := parkTestApply(t, e, parkTestEvent(EventAnswerConsumed, "a.1", token, 1))
+		if len(tr.Commands) != 0 || e.active != 1 || e.nodes["a.1"].park.Phase != park.PhaseAnswered || !e.nodes["a.1"].parkResume {
+			t.Fatalf("deferred resume: cmds=%d active=%d", len(tr.Commands), e.active)
+		}
+		// The same ordered scheduler admits the continuation with the slot
+		// freed by b's settle: R, charged, dispatch after the settle commit.
+		tr = parkTestApply(t, e, Event{Type: EventSettled, Node: "b.1", Token: bToken, Result: Result{State: StateCompleted}})
+		if len(tr.Commands) != 1 || tr.Commands[0].Node != "a.1" || e.active != 1 ||
+			e.nodes["a.1"].park.Phase != park.PhaseResumed || !e.nodes["a.1"].park.Charged {
+			t.Fatalf("resume dispatch/accounting: cmds=%+v active=%d", tr.Commands, e.active)
+		}
+	})
+	t.Run("sequential-order-gate-holds-through-park", func(t *testing.T) {
+		e := parkTestEngine(t, 2, nil)
+		spec := Spec{Batch: &BatchSpec{Mode: ModeSequential, OnFail: OnFailContinue, Items: []Spec{
+			{Task: &TaskSpec{Kind: "controlled"}}, {Task: &TaskSpec{Kind: "controlled"}},
+		}}}
+		coreTestApply(t, e, Event{Type: EventSubmit, Root: "s", Spec: spec})
+		v, _ := e.View("s.1")
+		coreTestApply(t, e, Event{Type: EventStarted, Node: "s.1", Token: v.Token})
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, "s.1", v.Token, 1))
+		// Free global capacity, but a parked (non-terminal) head blocks the
+		// sequential successor; Y alone does not release the order gate.
+		parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "s.1", v.Token, 1))
+		if s2, _ := e.View("s.2"); s2.State != StatePending {
+			t.Fatalf("successor started behind parked head: %s", s2.State)
+		}
+		// Expiry of the returned unit settles the head; the successor is
+		// admitted in that same transition.
+		parkTestApply(t, e, parkTestEvent(EventQuestionExpired, "s.1", v.Token, 1))
+		if s2, _ := e.View("s.2"); s2.State != StateStarting {
+			t.Fatalf("successor not admitted after head terminal: %s", s2.State)
+		}
+	})
+	t.Run("expired-head-cancels-successors", func(t *testing.T) {
+		// OnFail=stop sequential: the expired head is a failure-family
+		// terminal, so later siblings are cancelled, never started (the
+		// RC-E-Reduce revert oracle "skip cancelled successors").
+		e := parkTestEngine(t, 2, nil)
+		spec := Spec{Batch: &BatchSpec{Mode: ModeSequential, OnFail: OnFailStop, Items: []Spec{
+			{Task: &TaskSpec{Kind: "controlled"}}, {Task: &TaskSpec{Kind: "controlled"}},
+		}}}
+		coreTestApply(t, e, Event{Type: EventSubmit, Root: "q", Spec: spec})
+		v, _ := e.View("q.1")
+		coreTestApply(t, e, Event{Type: EventStarted, Node: "q.1", Token: v.Token})
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, "q.1", v.Token, 1))
+		parkTestApply(t, e, parkTestEvent(EventQuestionExpired, "q.1", v.Token, 1)) // containment hold
+		tr := parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "q.1", v.Token, 1))
+		if q2, _ := e.View("q.2"); q2.State != StateSkipped || q2.Cause != CauseStopOnFail {
+			t.Fatalf("successor not skipped: %+v", q2)
+		}
+		if len(tr.SettledRoots) != 1 || tr.SettledRoots[0].State != StateFailed ||
+			tr.SettledRoots[0].Counts.TimedOut != 1 || tr.SettledRoots[0].Counts.Skipped != 1 {
+			t.Fatalf("root summary %+v", tr.SettledRoots)
+		}
+	})
+}
+
+// TestEngineParkCorrectionSemantics pins the corrected park engine
+// semantics: whole-event strict validation, first-cause latch + containment
+// on expiry while charged, K disposition on stop and on ordinary settle,
+// ancestor MaxParallel gating of C, and the charge ledgers at C.
+func TestEngineParkCorrectionSemantics(t *testing.T) {
+	t.Run("strict-event-fields", func(t *testing.T) {
+		e := parkTestEngine(t, 2, nil)
+		token := parkTestLeaf(t, e, "a", "")
+		// Whole-event validation (L10): any field the park contract does
+		// not carry pollutes the event and rejects it whole, engine
+		// untouched, before any semantic check.
+		for _, pollute := range []func(*Event){
+			func(ev *Event) { ev.Root = "a" },
+			func(ev *Event) { ev.Group = "g" },
+			func(ev *Event) { ev.Op = ControlOpStop },
+			func(ev *Event) { ev.Reason = RejectCapacity },
+			func(ev *Event) { ev.Code = "boom" },
+			func(ev *Event) { ev.Result = Result{State: StateCompleted} },
+			func(ev *Event) { ev.Items = []Spec{{Task: &TaskSpec{Kind: "controlled"}}} },
+		} {
+			ev := parkTestEvent(EventParkPublished, "a.1", token, 1)
+			pollute(&ev)
+			parkTestReject(t, e, ev)
+		}
+		// The engine is untouched: a clean publish still allocates Seq 1.
+		tr := parkTestApply(t, e, parkTestEvent(EventParkPublished, "a.1", token, 1))
+		if len(tr.Park) != 1 || tr.Park[0].Seq != 1 || tr.Park[0].Phase != park.PhaseWaiting ||
+			tr.Park[0].Node != "a.1" || tr.Park[0].Token != token {
+			t.Fatalf("park delta %+v", tr.Park)
+		}
+		if a := e.nodes["a.1"].park; a == nil || a.Seq != 1 || a.Phase != park.PhaseWaiting || !a.Charged {
+			t.Fatalf("attempt %+v", a)
+		}
+	})
+	t.Run("expire-while-charged-latches-cause-and-contains", func(t *testing.T) {
+		e := parkTestEngine(t, 2, nil)
+		token := parkTestLeaf(t, e, "a", "")
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, "a.1", token, 1))
+		tr := parkTestApply(t, e, parkTestEvent(EventQuestionExpired, "a.1", token, 1))
+		// The cause is latched NOW and the unconfirmed activity is contained.
+		if v, _ := e.View("a.1"); v.Cause != CauseTimeout || v.State != StateCancelling || !v.ControlPending {
+			t.Fatalf("expiry latch %+v", v)
+		}
+		if len(tr.Commands) != 1 || tr.Commands[0].Type != CommandStopLeaf || tr.Commands[0].Node != "a.1" {
+			t.Fatalf("containment commands %+v", tr.Commands)
+		}
+		// A later stop cannot beat the earlier expiry (first cause wins) and
+		// must not duplicate the containment command.
+		tr = parkTestApply(t, e, Event{Type: EventStopRequested, Node: "a.1"})
+		if len(tr.Commands) != 0 {
+			t.Fatalf("duplicate containment %+v", tr.Commands)
+		}
+		if v, _ := e.View("a.1"); v.Cause != CauseTimeout {
+			t.Fatalf("first cause overwritten: %+v", v)
+		}
+		// The containment Y returns the unit exactly once and settles
+		// timed_out, never cancelled.
+		tr = parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "a.1", token, 1))
+		if v, _ := e.View("a.1"); v.State != StateTimedOut || v.Cause != CauseTimeout {
+			t.Fatalf("settlement %+v", v)
+		}
+		if e.active != 0 {
+			t.Fatalf("unit ledger after containment: %d", e.active)
+		}
+		if len(tr.SettledRoots) != 1 || tr.SettledRoots[0].State != StateFailed || tr.SettledRoots[0].Counts.TimedOut != 1 {
+			t.Fatalf("root summary %+v", tr.SettledRoots)
+		}
+	})
+	t.Run("stop-while-waiting-cancels-question", func(t *testing.T) {
+		e := parkTestEngine(t, 2, nil)
+		token := parkTestLeaf(t, e, "a", "")
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, "a.1", token, 1))
+		tr := parkTestApply(t, e, Event{Type: EventStopRequested, Node: "a.1"})
+		// K disposition recorded, charge retained (L9) until containment Y.
+		if len(tr.Park) != 1 || tr.Park[0].Phase != park.PhaseCancelled {
+			t.Fatalf("cancel delta %+v", tr.Park)
+		}
+		if c := parkTestCounts(e, "a"); c.ParkedCharged != 1 || c.WaitingForAnswer != 0 {
+			t.Fatalf("counts after stop %+v", c)
+		}
+		if v, _ := e.View("a.1"); v.Cause != CauseStop || v.State != StateCancelling {
+			t.Fatalf("stop view %+v", v)
+		}
+		tr = parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "a.1", token, 1))
+		if v, _ := e.View("a.1"); v.State != StateCancelled || v.Cause != CauseStop {
+			t.Fatalf("settlement %+v", v)
+		}
+		if len(tr.SettledRoots) != 1 || tr.SettledRoots[0].State != StateCancelled || tr.SettledRoots[0].Counts.Cancelled != 1 {
+			t.Fatalf("root summary %+v", tr.SettledRoots)
+		}
+	})
+	t.Run("ordinary-settle-disposes-unresolved-question", func(t *testing.T) {
+		// A settled leaf must not leave a stale W phase or a stale charge.
+		e := parkTestEngine(t, 2, nil)
+		token := parkTestLeaf(t, e, "a", "")
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, "a.1", token, 1))
+		tr := parkTestApply(t, e, Event{Type: EventSettled, Node: "a.1", Token: token, Result: Result{State: StateCompleted}})
+		if v, _ := e.View("a.1"); v.State != StateCompleted {
+			t.Fatalf("settle view %+v", v)
+		}
+		if c := parkTestCounts(e, "a"); c.Completed != 1 || c.WaitingForAnswer != 0 || c.ParkedCharged != 0 {
+			t.Fatalf("counts after settle %+v", c)
+		}
+		if len(tr.Park) != 1 || tr.Park[0].Phase != park.PhaseCancelled {
+			t.Fatalf("settle delta %+v", tr.Park)
+		}
+		if e.active != 0 {
+			t.Fatalf("unit ledger after settle: %d", e.active)
+		}
+	})
+	t.Run("ancestor-parallel-cap-gates-resume", func(t *testing.T) {
+		e := parkTestEngine(t, 4, nil)
+		spec := Spec{Batch: &BatchSpec{Mode: ModeParallel, MaxParallel: 1, Items: []Spec{
+			{Task: &TaskSpec{Kind: "controlled"}}, {Task: &TaskSpec{Kind: "controlled"}},
+		}}}
+		coreTestApply(t, e, Event{Type: EventSubmit, Root: "r", Spec: spec})
+		v1, _ := e.View("r.1")
+		coreTestApply(t, e, Event{Type: EventStarted, Node: "r.1", Token: v1.Token})
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, "r.1", v1.Token, 1))
+		parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "r.1", v1.Token, 1))
+		parkTestApply(t, e, parkTestEvent(EventAnswerAccepted, "r.1", v1.Token, 1))
+		// Y freed the unit, so the sibling admits and holds the ancestor
+		// parallel charge.
+		v2, _ := e.View("r.2")
+		if v2.State != StateStarting {
+			t.Fatalf("sibling not admitted after Y: %s", v2.State)
+		}
+		parkTestApply(t, e, Event{Type: EventStarted, Node: "r.2", Token: v2.Token})
+		// The ancestor MaxParallel charge defers C exactly like a fresh
+		// start: accepted, but nothing charged or dispatched.
+		tr := parkTestApply(t, e, parkTestEvent(EventAnswerConsumed, "r.1", v1.Token, 1))
+		if len(tr.Commands) != 0 || len(tr.Park) != 0 || !e.nodes["r.1"].parkResume {
+			t.Fatalf("deferred resume moved state: cmds=%+v park=%+v", tr.Commands, tr.Park)
+		}
+		if a := e.nodes["r.1"].park; a.Phase != park.PhaseAnswered || a.Charged {
+			t.Fatalf("deferred resume mutated the attempt: %+v", a)
+		}
+		// The settle that freed the ancestor slot admits the deferred
+		// continuation in the SAME ordered transition: R, charged, and the
+		// Start dispatch published only after that commit.
+		parkTestApply(t, e, Event{Type: EventSettled, Node: "r.2", Token: v2.Token, Result: Result{State: StateCompleted}})
+		if e.active != 1 || e.nodes["r.1"].park.Phase != park.PhaseResumed || !e.nodes["r.1"].park.Charged {
+			t.Fatalf("resume accounting active=%d park=%+v", e.active, e.nodes["r.1"].park)
+		}
+		if c := parkTestCounts(e, "r"); c.ParkedCharged != 1 || c.Active != 1 {
+			t.Fatalf("resumed counts %+v", c)
+		}
+	})
+}
+
+// TestEngineParkOutcomeCodesAndRejectedClaim pins the L8 outcome codes through
+// the containment Y and the transient rejection of a continuation claim.
+func TestEngineParkOutcomeCodesAndRejectedClaim(t *testing.T) {
+	waiting := func(t *testing.T, root ID) (*Engine, ID, uint64) {
+		e := parkTestEngine(t, 1, nil)
+		token := parkTestLeaf(t, e, root, "")
+		node := ID(string(root) + ".1")
+		parkTestApply(t, e, parkTestEvent(EventParkPublished, node, token, 1))
+		return e, node, token
+	}
+	t.Run("hard-deadline-keeps-task-deadline-through-containment-y", func(t *testing.T) {
+		e, node, token := waiting(t, "w")
+		parkTestApply(t, e, Event{Type: EventDeadlineExpired, Node: node, Token: token})
+		parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, node, token, 1))
+		if v, _ := e.View(node); v.State != StateTimedOut || v.Outcome.Code != "task_deadline" {
+			t.Fatalf("hard deadline outcome %+v", v)
+		}
+	})
+	t.Run("question-ttl-carries-question-expired", func(t *testing.T) {
+		e, node, token := waiting(t, "q")
+		parkTestApply(t, e, parkTestEvent(EventQuestionExpired, node, token, 1))
+		parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, node, token, 1))
+		if v, _ := e.View(node); v.State != StateTimedOut || v.Outcome.Code != "question_expired" {
+			t.Fatalf("question TTL outcome %+v", v)
+		}
+	})
+	rejected := func(t *testing.T) (*Engine, NodeView) {
+		e, node, token := waiting(t, "a")
+		for _, typ := range []EventType{EventParkAcknowledged, EventAnswerAccepted, EventAnswerConsumed} {
+			parkTestApply(t, e, parkTestEvent(typ, node, token, 1))
+		}
+		v, _ := e.View(node)
+		if v.Attempts != 2 || v.Token == token {
+			t.Fatalf("continuation admission %+v", v)
+		}
+		parkTestApply(t, e, Event{Type: EventStartRejected, Node: node, Token: v.Token, Reason: RejectCapacity})
+		return e, v
+	}
+	t.Run("rejected-claim-restores-a-without-an-attempt", func(t *testing.T) {
+		e, claim := rejected(t)
+		v, _ := e.View("a.1")
+		a := e.nodes["a.1"].park
+		if v.State != StatePending || v.Attempts != 1 || e.active != 0 ||
+			a.Phase != park.PhaseAnswered || a.Charged || !a.Quiesced || !e.nodes["a.1"].parkResume {
+			t.Fatalf("claim %+v restored to view=%+v park=%+v active=%d", claim, v, a, e.active)
+		}
+	})
+	t.Run("pending-a-hard-deadline-settles-k-task-deadline", func(t *testing.T) {
+		e, _ := rejected(t)
+		v, _ := e.View("a.1")
+		tr := parkTestApply(t, e, Event{Type: EventDeadlineExpired, Node: "a.1", Token: v.Token})
+		got, _ := e.View("a.1")
+		if got.State != StateTimedOut || got.Outcome.Code != "task_deadline" || e.nodes["a.1"].park.Phase != park.PhaseCancelled ||
+			len(tr.Park) != 1 || tr.Park[0].Phase != park.PhaseCancelled {
+			t.Fatalf("pending A deadline: view=%+v park=%+v delta=%+v", got, e.nodes["a.1"].park, tr.Park)
+		}
+	})
+	t.Run("pending-a-stop-settles-k", func(t *testing.T) {
+		e, _ := rejected(t)
+		tr := parkTestApply(t, e, Event{Type: EventStopRequested, Node: "a.1"})
+		got, _ := e.View("a.1")
+		if got.State != StateCancelled || e.nodes["a.1"].park.Phase != park.PhaseCancelled || len(tr.Park) != 1 {
+			t.Fatalf("pending A stop: view=%+v park=%+v delta=%+v", got, e.nodes["a.1"].park, tr.Park)
+		}
+	})
 }
