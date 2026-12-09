@@ -424,11 +424,13 @@ type treeNode struct {
 	// logicBytes is the root's cumulative installed definition wire bytes
 	// (bindSiblings accounting); it lives on the root node so a rejected or
 	// released tree discards its whole budget with the node.
-	logicBytes   int
-	logicGraph   *logicGraph
-	logicNames   map[string]*treeNode
-	logicMembers []*treeNode
-	q            *queueEntry // This leaf's entry in the persistent pending-decision queue.
+	logicBytes    int
+	logicGraph    *logicGraph
+	logicNames    map[string]*treeNode
+	logicMembers  []*treeNode
+	logicMemberAt []int       // logicMembers[j] -> graph item index (built per bind, immutable)
+	logicItemAt   []int       // graph item index -> logicMembers index, -1 if unnamed/order-only
+	q             *queueEntry // This leaf's entry in the persistent pending-decision queue.
 }
 
 func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, count *int) (*treeNode, error) {

@@ -40,6 +40,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/modelcontrol"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	"github.com/stretchr/testify/require"
 )
 
@@ -392,3 +393,136 @@ func TestModelControlLogicFalseBranchAndAddBind(t *testing.T) {
 
 // strPtrAgent is a local pointer helper for model logic members.
 func strPtrAgent(s string) *string { return &s }
+
+// TestModelControlSequentialParentModePreservedAndForwardNeedCycleRefused
+// drives the REAL installed batch_run/batch_add model ingress (same
+// installedBatchModelControl over the real install, engine, store and
+// executor seam as TestModelControlLogicFalseBranchAndAddBind) with a
+// sequential parent. The executor parks every launch, so the sequential
+// gate is observable behaviorally: after batch_run accepts the valid
+// sequential graph — a named seed, an ANONYMOUS order-only middle leaf, and
+// a later sibling with a back need — exactly the seed launches and the
+// persisted root view carries ModeSequential. The forward-need cycle (the
+// first appended sibling needs a later one; the sequential order edge back
+// closes the loop) is refused by the engine binder with the typed
+// dependency_cycle diagnostic on BOTH Run and Add, with no launch and no
+// appended node. Between the valid Run and the refusal, one VALID append (a
+// consumer referencing the existing `seed` with `if: always()`) is accepted
+// on the same live sequential root: its accepted ID is returned, the
+// persisted view keeps ModeSequential with exactly one new node, the
+// appended consumer stays pending behind the parked seed (sequential
+// gate), and the cycle Add loser that follows leaves no node/state/launch
+// drift.
+func TestModelControlSequentialParentModePreservedAndForwardNeedCycleRefused(t *testing.T) {
+	env := newMarkerModelControlEnv(t)
+	// release unblocks every parked execution even if an assertion fails.
+	t.Cleanup(env.executor.letGo)
+	reg, err := env.registries.Resolve(env.registryID)
+	require.NoError(t, err)
+	ctx := withCallCredentials(context.Background(), escrowTestCreds("seq-secret"))
+	inv := markerCaptureInvocation(env)
+	inv.CallID = "call-seq-run"
+
+	// Valid sequential graph through batch_run: accepted, mode persisted.
+	root, err := env.control.Run(ctx, inv, reg, modelcontrol.Spec{
+		Mode: "sequential",
+		Items: []modelcontrol.Item{
+			{ID: strPtrAgent("seed"), Tool: "agent", Input: json.RawMessage(`{"prompt":"seed"}`)},
+			{Tool: "agent", Input: json.RawMessage(`{"prompt":"order only"}`)},
+			{ID: strPtrAgent("after"), Needs: []string{"seed"}, If: strPtrAgent("always()"), Tool: "agent", Input: json.RawMessage(`{"prompt":"after"}`)},
+		},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, root)
+	require.Eventually(t, func() bool {
+		view, readErr := env.install.RunnerHandle.Snapshot(ctx, root)
+		return readErr == nil && view.Node.Mode == jobbatch.ModeSequential
+	}, 5*time.Second, time.Millisecond, "the root is persisted with sequential mode")
+	require.Eventually(t, func() bool { return len(env.executor.snapshotLaunches()) == 1 },
+		5*time.Second, time.Millisecond, "the sequential seed never launched")
+	launches := env.executor.snapshotLaunches()
+	require.Len(t, launches, 1, "the sequential gate parks the tree behind the first leaf; later siblings must not launch")
+	var payload batchLeafPayload
+	require.NoError(t, json.Unmarshal(launches[0].Task.Payload, &payload))
+	require.Equal(t, "agent", payload.Tool)
+
+	// Forward-need cycle through batch_run: typed refusal, no launch, no root.
+	cycleInv := inv
+	cycleInv.CallID = "call-seq-cycle"
+	cycleRoot, err := env.control.Run(ctx, cycleInv, reg, modelcontrol.Spec{
+		Mode: "sequential",
+		Items: []modelcontrol.Item{
+			{ID: strPtrAgent("a"), Needs: []string{"x"}, Tool: "agent", Input: json.RawMessage(`{"prompt":"a"}`)},
+			{ID: strPtrAgent("x"), Tool: "agent", Input: json.RawMessage(`{"prompt":"x"}`)},
+		},
+	})
+	require.Error(t, err)
+	require.Empty(t, cycleRoot, "a refused Run creates no root")
+	var d *logic.Diagnostic
+	require.True(t, errors.As(err, &d), "expected typed diagnostic, got %v", err)
+	require.Equal(t, "dependency_cycle", d.Code)
+	require.NotEmpty(t, d.Feature, "cycle witness must be deterministic and nonempty")
+	require.Len(t, env.executor.snapshotLaunches(), 1, "the refused cycle launched nothing")
+
+	// Read the live root view: mode, total node count, per-node states.
+	readSeq := func() (jobbatch.Mode, int, map[string]string, error) {
+		view, readErr := env.install.RunnerHandle.Snapshot(ctx, root)
+		if readErr != nil {
+			return "", 0, nil, readErr
+		}
+		states := make(map[string]string, len(view.Descendants))
+		for _, node := range view.Descendants {
+			states[string(node.ID)] = string(node.State)
+		}
+		return view.Node.Mode, len(view.Descendants) + 1, states, nil
+	}
+
+	// VALID sequential Add into the SAME live root: one appended consumer
+	// referencing the existing `seed` with `if: always()` — a backward need,
+	// so the order-only sibling graph stays acyclic and must be accepted.
+	_, baseCount, _, baseErr := readSeq()
+	require.NoError(t, baseErr)
+	validAddInv := inv
+	validAddInv.CallID = "call-seq-add-valid"
+	added, err := env.control.Add(ctx, env.sessionID, string(root), "", validAddInv, reg, []modelcontrol.Item{
+		{ID: strPtrAgent("later"), Needs: []string{"seed"}, If: strPtrAgent("always()"), Tool: "agent", Input: json.RawMessage(`{"prompt":"later"}`)},
+	})
+	require.NoError(t, err, "a backward-need append under a sequential parent must be admitted")
+	require.Len(t, added, 1, "exactly the appended consumer id is returned")
+	require.Equal(t, string(root)+".4", string(added[0]), "the appended consumer is the fourth node of the sequential root")
+	var mode jobbatch.Mode
+	var count int
+	var states map[string]string
+	require.Eventually(t, func() bool {
+		mode, count, states, err = readSeq()
+		return err == nil && count == baseCount+1 && states[string(root)+".4"] != ""
+	}, 5*time.Second, 5*time.Millisecond, "the appended consumer never became durable")
+	require.Equal(t, jobbatch.ModeSequential, mode, "the Add must preserve the parent's sequential mode")
+	require.Equal(t, "running", states[string(root)+".1"], "the seed remains parked at the executor")
+	require.Equal(t, "pending", states[string(root)+".4"], "the appended consumer waits behind the parked seed under the sequential gate")
+	require.Len(t, env.executor.snapshotLaunches(), 1, "the valid append must not launch while the seed parks")
+
+	// Forward-need cycle through batch_add into the SAME live sequential
+	// root: the Add binder compiles old + append under the parent's
+	// sequential mode and refuses with the same typed diagnostic; no node
+	// lands. The valid backward-need counterpart ran just above through the
+	// same ingress.
+	beforeCount := count
+	addInv := inv
+	addInv.CallID = "call-seq-add"
+	cycleAdded, err := env.control.Add(ctx, env.sessionID, string(root), "", addInv, reg, []modelcontrol.Item{
+		{ID: strPtrAgent("cycle_fwd"), Needs: []string{"cycle_back"}, Tool: "agent", Input: json.RawMessage(`{"prompt":"fwd"}`)},
+		{ID: strPtrAgent("cycle_back"), Tool: "agent", Input: json.RawMessage(`{"prompt":"back"}`)},
+	})
+	require.Error(t, err)
+	require.Empty(t, cycleAdded, "a refused Add appends nothing")
+	var ad *logic.Diagnostic
+	require.True(t, errors.As(err, &ad), "expected typed diagnostic, got %v", err)
+	require.Equal(t, "dependency_cycle", ad.Code)
+	require.Len(t, env.executor.snapshotLaunches(), 1, "the refused Add launched nothing")
+	modeAfter, countAfter, statesAfter, readErr := readSeq()
+	require.NoError(t, readErr)
+	require.Equal(t, beforeCount, countAfter, "the refused Add leaves no node drift")
+	require.Equal(t, jobbatch.ModeSequential, modeAfter, "the refused Add leaves the persisted mode untouched")
+	require.Equal(t, states, statesAfter, "the refused Add leaves no state drift")
+}
