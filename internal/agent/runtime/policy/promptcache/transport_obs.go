@@ -104,6 +104,45 @@ type CacheMissLog struct {
 	Idle         int64
 	IdleKnown    bool
 	PrevMessages int
+	// Cur and Prev carry the observation pair; when the cause is a history
+	// difference (history_rewritten or tail_only_rewrite), four attributes locate
+	// the first difference: rewrite_depth (previous message count minus the
+	// common prefix), first_diff_idx, first_diff_role, and first_diff_kind. They
+	// never carry content.
+	Cur, Prev *CacheRequestObs
+}
+
+// cacheMissHistoryAttrs builds the four first-difference attributes for a
+// history-difference cause (history_rewritten or tail_only_rewrite); nil for
+// any other cause or when the history does not actually differ (no previous
+// request, the previous request's digests are a pure prefix of the current
+// ones). A truncated current history keeps depth and index but never invents a
+// role or kind.
+func cacheMissHistoryAttrs(cause string, cur, prev *CacheRequestObs, common int) []any {
+	if cause != CacheMissHistoryChanged && cause != CacheMissTailOnlyRewrite {
+		return nil
+	}
+	if prev == nil || cur == nil || common >= len(prev.Digests) {
+		return nil
+	}
+	if common >= len(cur.Digests) {
+		// Truncation (for example compaction): depth and index are known, the
+		// current message at the index does not exist.
+		return []any{"rewrite_depth", len(prev.Digests) - common, "first_diff_idx", common}
+	}
+	role, kind := "", "unknown"
+	if common < len(cur.Roles) {
+		role = cur.Roles[common]
+	}
+	if common < len(cur.Kinds) {
+		kind = cur.Kinds[common]
+	}
+	return []any{
+		"rewrite_depth", len(prev.Digests) - common,
+		"first_diff_idx", common,
+		"first_diff_role", role,
+		"first_diff_kind", kind,
+	}
 }
 
 // LogCacheMiss emits the INFO `agent: prompt cache miss` record.
@@ -116,5 +155,6 @@ func LogCacheMiss(l CacheMissLog) {
 	if l.IdleKnown {
 		attrs = append(attrs, "idle_s", l.Idle, "prev_messages", l.PrevMessages)
 	}
+	attrs = append(attrs, cacheMissHistoryAttrs(l.Cause, l.Cur, l.Prev, l.Common)...)
 	slog.Info("agent: prompt cache miss", attrs...)
 }
