@@ -9,11 +9,9 @@ import (
 )
 
 // engine_logic.go closes P1b logic decisions on the owner's ordered event
-// stream: clone/validate the internal definitions into the pure component's
-// frozen graph, gather immutable sibling status facts, evaluate each
-// undecided leaf once in an open subtree, and convert decisions into
-// terminal states before capacity admission. Legacy subtrees without
-// definitions are never scanned or re-settled.
+// stream: clone definitions into the pure component's frozen graph, gather
+// sibling status facts, evaluate each undecided leaf in an open subtree, and
+// convert decisions into terminal states before admission.
 
 // decisionInstrument carries a test-only per-evaluation budget override
 // (positive budget routes through Program.EvaluateWithBudget) and an
@@ -77,9 +75,9 @@ func cloneLogic(d *logicDefinition) *logicDefinition {
 // logicState converts an engine terminal State into its status fact.
 func logicState(s State) logic.StatusValue { return logic.StatusValue(string(s)) }
 
-// logicItemOf renders a leaf's definition for the pure sibling-graph binder.
-// The Program is carried by the engine, not the wire shape; an explicit if
-// source is preserved immutably from the compiled Program.
+// logicItemOf renders a leaf's definition for the pure sibling-graph binder;
+// the Program stays engine-side and an explicit if source is preserved
+// immutably from the compiled Program.
 func logicItemOf(n *treeNode) logic.Item {
 	it := logic.Item{Name: n.logic.Name, Needs: n.logic.Needs, Path: string(n.view.ID) + ".if"}
 	if src, ok := n.logic.Program.Source(); ok {
@@ -88,12 +86,11 @@ func logicItemOf(n *treeNode) logic.Item {
 	return it
 }
 
-// logicDefinitionBytes is the engine's view of one sibling set's cumulative
-// definition size (Name plus every Needs entry plus an explicit If source).
-// It is not passed to logic.Bind: Bind already measures the exact versioned
-// wire bytes of the submitted items itself, and bindSiblings always binds the
-// full current set, so any pre-measured aggregate for the same defs would be
-// counted twice and reject valid under-limit sets.
+// logicDefinitionBytes is the engine's cumulative size of one sibling set's
+// definitions (Name plus Needs entries plus explicit If source). It is not
+// passed to logic.Bind: Bind measures the exact wire bytes itself, and
+// bindSiblings always re-binds the full set, so a pre-measured aggregate
+// would be double-counted and reject valid under-limit sets.
 func logicDefinitionBytes(defs []*logicDefinition) int {
 	total := 0
 	for _, d := range defs {
@@ -129,9 +126,28 @@ func (e *Engine) refreshLogic(n *treeNode, extra []*treeNode, direct bool) (bool
 			n.logicSubtree = subtree
 			return false, nil
 		}
-		return e.bindSiblings(n, extra)
+		// First logic-bearing bind under a previously logic-free parent:
+		// existing legacy children must join the union (P1e Add contract).
+		// bindSiblings keeps only logic-bearing members for a parallel
+		// parent, so unchanged parallel behavior holds; a sequential parent
+		// gets all direct children plus the staged append as order items.
+		children := make([]*treeNode, 0, len(n.children)+len(extra))
+		children = append(children, n.children...)
+		children = append(children, extra...)
+		return e.bindSiblings(n, children)
 	}
 	if !direct {
+		// Zero-trust fix: a sequential parent with a frozen graph must
+		// rebind even for logic-free appends - an order-only sibling joins
+		// the union per the Add contract. A legacy parent without a graph
+		// keeps the no-op fast path (no scans, no transitions), and
+		// parallel parents keep binding only logic-bearing members.
+		if n.view.Mode == ModeSequential && n.logicGraph != nil && len(extra) > 0 {
+			children := make([]*treeNode, 0, len(n.children)+len(extra))
+			children = append(children, n.children...)
+			children = append(children, extra...)
+			return e.bindSiblings(n, children)
+		}
 		return false, nil
 	}
 	for _, c := range n.children {
@@ -146,37 +162,23 @@ func (e *Engine) refreshLogic(n *treeNode, extra []*treeNode, direct bool) (bool
 	return e.bindSiblings(n, children)
 }
 
-// errSequentialLogic is the typed unavailability error for decision
-// definitions whose controlling feature (sequential position control) does
-// not exist yet.
-func errSequentialLogic(path string) error {
-	return fmt.Errorf("%w: %w", ErrInvalidSpec, &logic.Diagnostic{Code: "not_yet_available", Feature: "sequential", Path: path})
-}
-
 // refreshAddLogic validates one Add's logic impact before anything is
 // installed: a legacy parent with no staged logic impact returns with no
 // staged scan, allocation or binder; only a possibly logic-bearing Add
-// re-scans staged children (for the sequential rejection path, and to
-// bind staged definitions).
+// re-scans staged children (to bind staged definitions under the actual
+// parent mode).
 func (e *Engine) refreshAddLogic(n *treeNode, staged []*treeNode, direct, subtree bool) error {
 	if !n.logicSubtree && !direct && !subtree {
 		return nil
 	}
-	path := ""
 	for _, c := range staged {
 		if e.decisions != nil {
 			e.decisions.addScan++
 		}
 		if c.logic != nil {
 			direct = true
-			if path == "" {
-				path = string(c.view.ID) + ".if"
-			}
 		}
 		subtree = subtree || c.logicSubtree
-	}
-	if direct && n.view.Mode == ModeSequential {
-		return errSequentialLogic(path)
 	}
 	if !direct && !subtree && !n.logicSubtree {
 		return nil
@@ -187,31 +189,36 @@ func (e *Engine) refreshAddLogic(n *treeNode, staged []*treeNode, direct, subtre
 
 // bindSiblings binds children into a frozen sibling graph, compiles any
 // missing implicit guards, verifies each carried Program covers exactly its
-// declared needs, and installs the node's cache on success. Direct
-// definitions on children of a sequential batch are a typed
-// not_yet_available rejection. Definition bytes are accounted per ROOT:
+// declared needs, and installs the node's cache on success. A sequential
+// parent binds ALL direct children as graph items with the order flag set,
+// so order-only edges child[i] -> child[i+1] through unnamed siblings and
+// nested batches join the union with explicit needs; a parallel parent
+// binds only logic-bearing children. Definition bytes are accounted per ROOT:
 // the root's logicBytes holds the exact wire bytes of every installed
 // sibling graph, each (re)bind charging the delta over the previous graph,
 // so cumulative metadata can never exceed logic.MaxDefinitionBytes; a
 // failed bind charges nothing.
 func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
-	if n.view.Mode == ModeSequential {
-		for _, c := range children {
-			if c.logic != nil {
-				return false, errSequentialLogic(string(c.view.ID) + ".if")
-			}
-		}
-	}
+	seq := n.view.Mode == ModeSequential
 	items := make([]logic.Item, 0, len(children))
 	members := make([]*treeNode, 0, len(children))
+	memberAt := make([]int, 0, len(children))
+	itemAt := make([]int, 0, len(children))
 	names := make(map[string]*treeNode, len(children))
 	for _, c := range children {
 		if c.logic != nil {
-			items = append(items, logicItemOf(c))
+			it := logicItemOf(c)
+			it.Sequential = seq
+			items = append(items, it)
 			members = append(members, c)
+			memberAt = append(memberAt, len(items)-1)
+			itemAt = append(itemAt, len(members)-1)
 			if c.logic.Name != "" {
 				names[c.logic.Name] = c
 			}
+		} else if seq {
+			items = append(items, logic.Item{Path: string(c.view.ID), Sequential: true})
+			itemAt = append(itemAt, -1)
 		}
 	}
 	root := logicRoot(n)
@@ -225,8 +232,9 @@ func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 	// definition is charged exactly once against logic.MaxDefinitionBytes.
 	graph, err := logic.Bind(items, root.logicBytes+e.defBytesPending-prev)
 	if err == nil {
-		for i := range members {
-			def := members[i].logic
+		for j := range members {
+			i := memberAt[j]
+			def := members[j].logic
 			if def.Program == nil && len(def.Needs) > 0 {
 				def.Program, err = logic.CompileGuard(nil, items[i].Path, def.Needs)
 			}
@@ -243,7 +251,7 @@ func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 	if err != nil {
 		return true, fmt.Errorf("%w: %w", ErrInvalidSpec, err)
 	}
-	n.logicSubtree, n.logicGraph, n.logicNames, n.logicMembers = true, graph, names, members
+	n.logicSubtree, n.logicGraph, n.logicNames, n.logicMembers, n.logicMemberAt, n.logicItemAt = true, graph, names, members, memberAt, itemAt
 	// Rollback-safe accounting: an already-installed root is only charged
 	// after the whole validating event succeeds (defBytesPending, committed
 	// by commitDefBytes and discarded by validate's reset on rejection); a
@@ -462,10 +470,8 @@ func (e *Engine) dequeue(n *treeNode) {
 // Revert ledger — mutation "always compact the whole queue" (drop the
 // first<0 and tail early-returns, scan from 0): first failing assertion is
 // TestEngineLogicDrainCompactScanBounded's tail-phase `compactPending-tail0
-// != 0`: correct code scans 0 (tail truncation), the mutation walks all
-// M+1 slots (65 for M=64, 1025 for M=1024). Head phase is invariant on
-// pending counters: hole at index 0, both visit M+1 slots and move exactly
-// M entries. Runtime red is UNVERIFIED (go test forbidden by this task).
+// != 0` (correct code scans 0; mutation walks all M+1 slots). Head phase is
+// invariant on pending counters. Runtime red UNVERIFIED (go test forbidden).
 func (e *Engine) compactQueue(ready bool) {
 	q := &e.ready
 	hole := &e.holeReady
@@ -620,17 +626,16 @@ func (e *Engine) wake(facts []*treeNode) {
 			continue
 		}
 		if g := p.logicGraph; g != nil && f.logic != nil {
-			index := 0
-			for _, m := range p.logicMembers {
-				if m == f {
-					break
+			for j, m := range p.logicMembers {
+				if m != f {
+					continue
 				}
-				index++
-			}
-			if index < len(p.logicMembers) {
-				for _, i := range g.DependentsOf(index) {
-					e.dueLeaf(p.logicMembers[i])
+				for _, i := range g.DependentsOf(p.logicMemberAt[j]) {
+					if mi := p.logicItemAt[i]; mi >= 0 {
+						e.dueLeaf(p.logicMembers[mi])
+					}
 				}
+				break
 			}
 		}
 		for a := f; a.parent != nil; a = a.parent {
@@ -743,11 +748,9 @@ func logicRecordOf(n *treeNode) LogicDefinitionRecord {
 
 // installLogicRecords appends the leaf's durable definition record and its
 // created-node entry to the transition's logic projection, latching the
-// durable Delta bit exactly when the Add carries or targets logic (newly
-// staged logic OR a preexisting logic-bearing root branch). A wholly legacy
-// Add keeps its exact Created IDs but persists no logic rows. Called from
-// install for every installed node, so Submit and Add both carry the exact
-// engine-created identity list.
+// durable Delta bit exactly when the Add carries or targets logic. A wholly
+// legacy Add keeps its Created IDs but persists no logic rows. Called from
+// install for every installed node.
 func installLogicRecords(n *treeNode, t *coreTransition) {
 	t.Logic.Created = append(t.Logic.Created, LogicCreatedNode{
 		Root: n.view.Root, Node: n.view.ID, Parent: n.view.Parent, Ordinal: n.view.Ordinal,

@@ -169,64 +169,52 @@ func TestCoreAddNestedLogicPromotesRootInRankOrder(t *testing.T) {
 	}
 }
 
-// Sequential position control is not yet available: named needs or if
-// definitions on direct children of a sequential batch are rejected at
-// Submit, and a logic-bearing Add into a sequential parent is rejected
-// before install and without advancing the sequence. A parallel gate
-// beneath a sequential ancestor stays allowed, and legacy sequential roots
-// keep their exact structural behavior.
-func TestCoreSequentialLogicNotYetAvailable(t *testing.T) {
-	seqRejection := func(t *testing.T, err error) {
+// SEQ (lane 13): sequential parents bind every direct child into the sibling
+// graph with order-only edges child[i] -> child[i+1]; a forward need closes a
+// cycle even when statically false or always(); direct sequential leaves
+// schedule once the position opens and every need is terminal.
+func TestCoreSequentialLogicOrderGraph(t *testing.T) {
+	cycleErr := func(t *testing.T, err error) {
 		t.Helper()
 		var d *logic.Diagnostic
-		if !errors.Is(err, ErrInvalidSpec) || !errors.As(err, &d) || d.Code != "not_yet_available" || d.Feature != "sequential" || d.Path == "" {
+		if !errors.Is(err, ErrInvalidSpec) || !errors.As(err, &d) || d.Code != "dependency_cycle" || d.Path != "items" || d.Feature == "" {
 			t.Fatalf("rejection %+v: %v", err, err)
 		}
 	}
 	e := coreTestEngine(t, 4)
-	_, err := e.Apply(Event{Type: EventSubmit, Root: "S", Spec: coreTestBatch(ModeSequential, 0, logicTestTask("a"), logicTestTask("b", "a"))})
-	seqRejection(t, err)
-	if _, ok := e.View("S"); ok {
-		t.Fatal("rejected submit installed")
+	for _, spec := range []Spec{
+		coreTestBatch(ModeSequential, 0, logicTestTask("a", "b"), logicTestTask("b")),
+		coreTestBatch(ModeSequential, 0, logicTestTaskIf("a", logicTestStrptr("always()"), "b"), logicTestTask("b")),
+		coreTestBatch(ModeSequential, 0, logicTestTaskIf("a", logicTestStrptr("false"), "b"), logicTestTask("b")),
+	} {
+		_, err := e.Apply(Event{Type: EventSubmit, Root: "S", Spec: spec})
+		cycleErr(t, err)
+		if _, ok := e.View("S"); ok {
+			t.Fatal("rejected submit installed")
+		}
 	}
-	_, err = e.Apply(Event{Type: EventSubmit, Root: "S", Spec: coreTestBatch(ModeSequential, 0, logicTestTaskIf("x", logicTestStrptr("always()")))})
-	seqRejection(t, err)
-	coreTestSubmit(t, e, "P", coreTestBatch(ModeParallel, 0, coreTestTask("")))
-	coreTestSubmit(t, e, "S", coreTestBatch(ModeSequential, 0, coreTestTask(""), coreTestTask("")))
+	coreTestSubmit(t, e, "S", coreTestBatch(ModeSequential, 0,
+		logicTestTask("b"), logicTestTaskIf("r", logicTestStrptr("always()"), "b")))
+	if v, _ := e.View("S.2"); v.State != StatePending || v.Attempts != 0 {
+		t.Fatal(v)
+	}
+	coreTestFinish(t, e, "S.1", StateCompleted)
+	if v, _ := e.View("S.2"); v.State != StateStarting || v.Attempts != 1 {
+		t.Fatal(v)
+	}
+	tr := coreTestFinish(t, e, "S.2", StateCompleted)
+	if len(tr.SettledRoots) != 1 || tr.SettledRoots[0].State != StateCompleted || tr.SettledRoots[0].Counts.Skipped != 0 {
+		t.Fatal(tr.SettledRoots)
+	}
+	coreTestSubmit(t, e, "T", coreTestBatch(ModeSequential, 0, logicTestTask("b")))
 	before := e.sequence
-	_, err = e.Apply(Event{Type: EventAdd, Parent: "S", Items: []Spec{logicTestTask("a")}})
-	seqRejection(t, err)
+	_, err := e.Apply(Event{Type: EventAdd, Parent: "T", Items: []Spec{logicTestTask("x", "y"), coreTestTask(""), logicTestTask("y", "x")}})
+	cycleErr(t, err)
 	if e.sequence != before {
 		t.Fatal("rejection advanced the sequence")
 	}
-	if _, ok := e.View("S.3"); ok {
+	if _, ok := e.View("T.2"); ok {
 		t.Fatal("rejection installed")
-	}
-	// A parallel gate beneath a sequential ancestor is still allowed and
-	// its decision closes when the position opens.
-	coreTestSubmit(t, e, "N", coreTestBatch(ModeSequential, 0,
-		coreTestBatch(ModeParallel, 0, logicTestTask("g"), logicTestTask("cd", "g"))))
-	coreTestFinish(t, e, "N.1.1", StateCompleted)
-	if v, _ := e.View("N.1.2"); v.State != StateStarting || v.Attempts != 1 {
-		t.Fatal(v)
-	}
-	coreTestFinish(t, e, "N.1.2", StateCompleted)
-	if v, _ := e.View("N"); v.State != StateCompleted {
-		t.Fatal(v)
-	}
-	// Legacy sequential roots are unchanged: no definitions, ordinary
-	// structural settle and append.
-	e = coreTestEngine(t, 1)
-	coreTestSubmit(t, e, "L", coreTestBatch(ModeSequential, 0, coreTestTask(""), coreTestTask("")))
-	coreTestApply(t, e, Event{Type: EventAdd, Parent: "L", Items: []Spec{coreTestTask("")}})
-	tr := coreTestFinish(t, e, "L.1", StateFailed)
-	for _, id := range []ID{"L.2", "L.3"} {
-		if v, _ := e.View(id); v.State != StateSkipped || v.Cause != CauseStopOnFail {
-			t.Fatal(v)
-		}
-	}
-	if len(tr.SettledRoots) != 1 || tr.SettledRoots[0].State != StateFailed || tr.SettledRoots[0].Counts.Skipped != 2 {
-		t.Fatal(tr.SettledRoots)
 	}
 }
 
@@ -425,10 +413,7 @@ func TestCoreDecideNonterminalWaitBothOrders(t *testing.T) {
 					starts++
 				}
 			}
-			want := 0
-			if i == 2 {
-				want = 1
-			}
+			want := map[int]int{2: 1}[i]
 			if starts != want || calls != want {
 				t.Fatalf("order %v step %d: starts %d calls %d want %d", order, i, starts, calls, want)
 			}
@@ -582,11 +567,9 @@ func TestCoreDecideNonterminalWaitBothOrders(t *testing.T) {
 	}
 }
 
-// S2: legacy structural order and the sequential first-failure oracle. The
-// gated parallel batch at the later position holds producer a plus an
-// always() consumer x bound to it, but the legacy leaf fails before the
-// position opens: the whole subtree is skipped structurally with
-// CauseStopOnFail, empty outcome codes, zero attempts, zero decisions.
+// S2: legacy structural order and the sequential first-failure oracle:
+// stop skips whole later positions (nested or direct logic successors)
+// with CauseStopOnFail, empty codes, zero attempts and zero decisions.
 func TestCoreDecideLegacyNeighborsAndSequentialStopWins(t *testing.T) {
 	e := coreTestEngine(t, 4)
 	coreTestSubmit(t, e, "R", coreTestBatch(ModeParallel, 0,
@@ -625,6 +608,22 @@ func TestCoreDecideLegacyNeighborsAndSequentialStopWins(t *testing.T) {
 	}
 	if s, _ := e.View("S"); s.State != StateFailed {
 		t.Fatal(s)
+	}
+	// Direct logic successors: the first failure stops before a's or x's
+	// always() decision runs (calls stays 0); both later leaves skip.
+	e = coreTestEngine(t, 2)
+	calls = 0
+	e.decisions = &decisionInstrument{observe: func(ID, logic.Outcome, string) { calls++ }}
+	coreTestSubmit(t, e, "D", coreTestBatch(ModeSequential, 0,
+		coreTestTask(""), logicTestTask("a"), logicTestTaskIf("x", logicTestStrptr("always()"), "a")))
+	coreTestFinish(t, e, "D.1", StateFailed)
+	for _, id := range []ID{"D.2", "D.3"} {
+		if v, _ := e.View(id); v.State != StateSkipped || v.Cause != CauseStopOnFail || v.Attempts != 0 || v.Outcome.Code != "" {
+			t.Fatal(v)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("structural stop evaluated a decision %d times", calls)
 	}
 }
 

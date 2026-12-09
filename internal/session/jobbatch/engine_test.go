@@ -846,3 +846,34 @@ func TestEngineAnonymousLogicConsumerWakesByOrdinal(t *testing.T) {
 		t.Fatalf("root after consumer settles: %+v", r)
 	}
 }
+
+// S4/S5 sequential: an all-skipped sequential group completes with zero
+// starts while the single capacity slot is held elsewhere, and a decision
+// error is an unstarted failed consumer with no dispatch.
+func TestSequentialAllSkippedAtCapacityAndDecisionError(t *testing.T) {
+	e := coreTestEngine(t, 1)
+	coreTestSubmit(t, e, "B", coreTestBatch(ModeParallel, 0, coreTestTask("")))
+	coreTestSubmit(t, e, "S", coreTestBatch(ModeSequential, 0,
+		logicTestTaskIf("a", logicTestStrptr("false")),
+		logicTestTask("c", "a")))
+	if v, _ := e.View("S"); v.State != StateCompleted || v.Attempts != 0 {
+		t.Fatal(v)
+	}
+	if v, _ := e.View("S.1"); v.State != StateSkipped || v.Attempts != 0 || v.Outcome.Code != reasonConditionFalse {
+		t.Fatal(v)
+	}
+	if v, _ := e.View("S.2"); v.State != StateSkipped || v.Attempts != 0 || v.Outcome.Code != reasonNeedsNotSuccessful {
+		t.Fatal(v)
+	}
+	e = coreTestEngine(t, 2)
+	coreTestSubmit(t, e, "R", coreTestBatch(ModeSequential, 0,
+		logicTestTask("a"), logicTestTaskIf("cd", logicTestStrptr("true"), "a")))
+	e.decisions = &decisionInstrument{budget: 2}
+	coreTestFinish(t, e, "R.1", StateCompleted)
+	if v, _ := e.View("R.2"); v.State != StateFailed || v.Attempts != 0 || v.Outcome.Code != codeConditionError {
+		t.Fatal(v)
+	}
+	if b, _ := e.View("R"); b.State != StateFailed {
+		t.Fatal(b)
+	}
+}
