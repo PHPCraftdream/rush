@@ -17,10 +17,17 @@ import (
 )
 
 // stallUntilClientGone serves no response at all until the client gives up.
+// The 2s fallback exists for requests whose client never gives up and
+// whose r.Context().Done() never fires (observed: abandoned title-generation
+// requests keep the connection active after Client.Timeout cancels the
+// client side, so httptest.Close blocks until this fallback returns).
+// Every test here gives up client-side at <=300ms, so 2s keeps a wide margin
+// for the "server stalls past the client timeout" premise on a loaded runner
+// without holding each test ~10s in cleanup.
 func stallUntilClientGone(_ http.ResponseWriter, r *http.Request) {
 	select {
 	case <-r.Context().Done():
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Second):
 	}
 }
 
