@@ -112,8 +112,7 @@ func renderBatchValidateDiagnostic(cmd *cobra.Command, err error) error {
 // built with safe offline limits and the spec is applied as a Submit event.
 // That is the exact code path runtime admission uses — the same build walk
 // (children before parents), the same sibling binder, the same typed
-// diagnostics and paths (sequential parents refuse leaf logic at the
-// engine's own "R.<ordinal>.if" path), and the same batch mode/notify/
+// diagnostics and paths, and the same batch mode/notify/
 // on_fail/limits validation — with no App, provider, database, network or
 // executor involved: Apply of a Submit event only validates and installs
 // nodes in memory.

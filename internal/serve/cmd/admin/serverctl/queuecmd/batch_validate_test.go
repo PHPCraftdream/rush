@@ -72,6 +72,96 @@ func TestBatchValidateAcceptsFileStdinJSONAndKtav(t *testing.T) {
 	out, err = runBatchValidate(t, "-", validateJoinSpec, true)
 	require.NoError(t, err)
 	require.Contains(t, out, `"valid":true`)
+
+	// Sequential parents admit leaf logic: an explicit back need plus an
+	// always() diagnostic gate is acyclic under the order-only edges.
+	seq := `{"mode":"sequential","on_fail":"continue","items":[
+	 {"id":"build","tool":"view","input":{}},
+	 {"id":"report","needs":["build"],"if":"always()","tool":"view","input":{}}
+	]}`
+	out, err = runBatchValidate(t, "-", seq, false)
+	require.NoError(t, err)
+	require.Contains(t, out, "valid")
+}
+
+// TestBatchValidateSequentialIntakeParityFileStdinKtav drives the SAME
+// representative sequential graph through every offline surface this command
+// actually serves — file JSON, stdin JSON, and stdin Ktav — with the
+// sequential parent mode preserved all the way into the engine's Submit
+// admission (validateBatchSpecLogic builds a real jobbatch.Engine and
+// applies the spec as a Submit event, so the sibling binder runs with
+// ModeSequential and its order edges). For each surface: the valid
+// sequential graph (named seed + ANONYMOUS order-only leaf + a back need)
+// is accepted, and the forward-need cycle (first item needs a later
+// sibling; the sequential order edge back from that sibling closes the
+// loop) is refused with the typed dependency_cycle diagnostic. The
+// parallel-forward legal control pins that the same forward need WITHOUT a
+// sequential parent stays valid.
+func TestBatchValidateSequentialIntakeParityFileStdinKtav(t *testing.T) {
+	seqValidJSON := `{"mode":"sequential","on_fail":"continue","items":[
+	 {"id":"seed","tool":"view","input":{}},
+	 {"tool":"view","input":{}},
+	 {"id":"after","needs":["seed"],"if":"always()","tool":"view","input":{}}
+	]}`
+	seqCycleJSON := `{"mode":"sequential","items":[
+	 {"id":"a","needs":["x"],"tool":"view","input":{}},
+	 {"id":"x","tool":"view","input":{}}
+	]}`
+	parallelForwardControl := `{"mode":"parallel","items":[
+	 {"id":"a","needs":["x"],"tool":"view","input":{}},
+	 {"id":"x","tool":"view","input":{}}
+	]}`
+	seqValidKtav := "mode: sequential\non_fail: continue\nitems: [\n" +
+		" { id: seed, tool: view, input: { file_path: README.md } }\n" +
+		" { tool: view, input: { file_path: docs.md } }\n" +
+		" { id: after, needs: [seed], if:: always(), tool: view, input: { file_path: more.md } }\n" +
+		"]\n"
+	seqCycleKtav := "mode: sequential\nitems: [\n" +
+		" { id: a, needs: [x], tool: view, input: { file_path: README.md } }\n" +
+		" { id: x, tool: view, input: { file_path: docs.md } }\n" +
+		"]\n"
+
+	// Valid sequential graph at each surface: file JSON, stdin JSON, stdin
+	// Ktav (the Ktav valid case also carries the anonymous order-only leaf).
+	for _, tc := range []struct{ name, specFlag, body string }{
+		{"file json", "seq.json", seqValidJSON},
+		{"stdin json", "-", seqValidJSON},
+		{"stdin ktav anonymous order item", "-", seqValidKtav},
+	} {
+		t.Run("valid "+tc.name, func(t *testing.T) {
+			out, err := runBatchValidate(t, tc.specFlag, tc.body, false)
+			require.NoError(t, err)
+			require.Contains(t, out, "valid")
+			require.Contains(t, out, "structure valid; runtime admission not checked")
+		})
+	}
+
+	// Forward-need cycle at each surface: file JSON, stdin JSON and stdin
+	// Ktav, each refused with the typed diagnostic (stable code, path,
+	// witness) — so the stdin JSON surface covers the negative intake case
+	// too, not just the positive one.
+	for _, tc := range []struct{ name, specFlag, body string }{
+		{"file json", "cycle.json", seqCycleJSON},
+		{"stdin json", "-", seqCycleJSON},
+		{"stdin ktav", "-", seqCycleKtav},
+	} {
+		t.Run("cycle "+tc.name, func(t *testing.T) {
+			out, err := runBatchValidate(t, tc.specFlag, tc.body, false)
+			require.Error(t, err)
+			var d *logic.Diagnostic
+			require.True(t, errors.As(err, &d), "expected typed diagnostic, got %v (out %q)", err, out)
+			require.Equal(t, "dependency_cycle", d.Code)
+			require.Equal(t, "items", d.Path)
+			require.NotEmpty(t, d.Feature, "cycle witness must be deterministic and nonempty")
+			require.Contains(t, out, "code=dependency_cycle")
+		})
+	}
+
+	// Legal control: the same forward need under a PARALLEL parent has no
+	// order edge and must stay valid.
+	out, err := runBatchValidate(t, "-", parallelForwardControl, false)
+	require.NoError(t, err)
+	require.Contains(t, out, "valid")
 }
 
 func TestBatchValidateRejectsInvalidGraphWithTypedDiagnostic(t *testing.T) {
@@ -88,7 +178,8 @@ func TestBatchValidateRejectsInvalidGraphWithTypedDiagnostic(t *testing.T) {
 		{"cycle", `{"mode":"parallel","items":[{"id":"a","needs":["b"],"tool":"view","input":{}},{"id":"b","needs":["a"],"tool":"view","input":{}}]}`, "dependency_cycle", "items", "WITNESS"},
 		{"bad_predicate", `{"mode":"parallel","items":[{"id":"a","if":"needs.a.result == 'completed'","tool":"view","input":{}}]}`, "unknown_need", "items.a.if", "needs.a"},
 		{"wrong_case_status", `{"mode":"parallel","items":[{"id":"a","needs":["b"],"if":"needs.b.result == 'Completed'","tool":"view","input":{}},{"id":"b","tool":"view","input":{}}]}`, "type_status_literal", "items.a.if", ""},
-		{"sequential_logic", `{"mode":"sequential","items":[{"id":"a","needs":["x"],"tool":"view","input":{}},{"id":"x","tool":"view","input":{}}]}`, "not_yet_available", "R.1.if", "sequential"},
+		{"sequential forward need cycle", `{"mode":"sequential","items":[{"id":"a","needs":["x"],"tool":"view","input":{}},{"id":"x","tool":"view","input":{}}]}`, "dependency_cycle", "items", "WITNESS"},
+		{"sequential false-predicate cycle", `{"mode":"sequential","items":[{"id":"a","needs":["x"],"if":"false","tool":"view","input":{}},{"id":"x","tool":"view","input":{}}]}`, "dependency_cycle", "items", "WITNESS"},
 		{"empty_tree", `{"mode":"parallel","items":[]}`, "empty_tree", "items", ""},
 		{"later_field", `{"mode":"parallel","items":[{"id":"a","continue_on_error":true,"tool":"view","input":{}}]}`, "not_yet_available", "items[0].continue_on_error", "continue_on_error"},
 		{"empty_needs", `{"mode":"parallel","items":[{"id":"a","needs":[],"tool":"view","input":{}}]}`, "empty_needs", "items[0].needs", "logic"},
@@ -199,8 +290,9 @@ func TestBatchValidateMatchesEngineSubmitAdmission(t *testing.T) {
 		// parent binds, so the nested cycle surfaces before the outer leaf's
 		// invalid dependency would.
 		{"nested cycle plus invalid outer dependency", `{"mode":"parallel","items":[{"id":"outer","needs":["ghost"],"tool":"view","input":{}},{"mode":"parallel","items":[{"id":"x","needs":["y"],"tool":"view","input":{}},{"id":"y","needs":["x"],"tool":"view","input":{}}]}]}`, "dependency_cycle", "items"},
-		// Sequential parents refuse leaf logic at the engine's own path.
-		{"sequential parent refusal", `{"mode":"sequential","items":[{"id":"a","needs":["x"],"tool":"view","input":{}},{"id":"x","tool":"view","input":{}}]}`, "not_yet_available", "R.1.if"},
+		// Sequential parents admit leaf logic; a forward need closes a cycle
+		// against the order-only edge through the anonymous middle child.
+		{"sequential order cycle through anonymous child", `{"mode":"sequential","items":[{"id":"a","needs":["z"],"tool":"view","input":{}},{"tool":"view","input":{}},{"id":"z","needs":["a"],"tool":"view","input":{}}]}`, "dependency_cycle", "items"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, offlineErr := runBatchValidate(t, "spec.json", tc.spec, false)
