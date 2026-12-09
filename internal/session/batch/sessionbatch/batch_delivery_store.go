@@ -19,6 +19,48 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
+// batchNoticeSelectOrReplay routes one selected-node notice (#347, resolves
+// the #345 gap). A fresh selection (1 row) passes. A 0-row select is an
+// accepted exact replay - a silent no-op that writes NOTHING (no rows, no
+// sequence, no outbox, no wake, no delivery identity) - ONLY when the stored
+// row satisfies ALL of the decision table; any miss is
+// session.ErrBatchProjectionConflict (missing node row never leaks
+// sql.ErrNoRows). The immutable replay identity: root, node, owner are
+// equality keys of BOTH the select and the row read (a wrong node/missing row
+// is surfaced here as a conflict; a fully phantom root dies earlier at
+// batchProjectRoot's own root-fence read); host, runner and projection
+// sequence are compared, plus the exact notice tuple (kind, state, cause,
+// ordinal, all nine counters). Delivery must be 'pending' (selected,
+// undelivered) or 'done' (pulled), with wake equal to the replayed wake OR
+// latched to 0 while the replay carries wake=1 (a root fence zeroed it after
+// selection).
+func batchNoticeSelectOrReplay(ctx context.Context, q *db.Queries, v db.SelectBatchNodeNoticeParams, host, runner string, sequence int64) error {
+	rows, err := q.SelectBatchNodeNotice(ctx, v)
+	if err != nil || rows != 0 {
+		return err
+	}
+	node, err := q.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: v.RootID, NodeID: v.NodeID, OwnerSessionID: v.OwnerSessionID})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return session.ErrBatchProjectionConflict
+		}
+		return err
+	}
+	tuple := node.NoticeSelected == 1 && node.NoticeSequence.Valid && node.NoticeSequence.Int64 == sequence &&
+		node.HostID == host && node.RunnerID == runner &&
+		node.NoticeKind == v.NoticeKind && node.NoticeState == v.NoticeState && node.NoticeCause == v.NoticeCause &&
+		node.NoticeOrdinal == v.NoticeOrdinal &&
+		node.NoticePending == v.NoticePending && node.NoticeActive == v.NoticeActive && node.NoticeCompleted == v.NoticeCompleted &&
+		node.NoticeFailed == v.NoticeFailed && node.NoticeCancelled == v.NoticeCancelled && node.NoticeTimedOut == v.NoticeTimedOut &&
+		node.NoticeInterrupted == v.NoticeInterrupted && node.NoticeSkipped == v.NoticeSkipped
+	delivery := (node.Delivery == "pending" || node.Delivery == "done") &&
+		(node.Wake == v.Wake || (node.Wake == 0 && v.Wake == 1))
+	if !tuple || !delivery {
+		return session.ErrBatchProjectionConflict
+	}
+	return nil
+}
+
 // BatchDeliveryRootEnvelope loads the persisted settled envelope of the root
 // node, or ok=false when the root has not settled yet (or settled without an
 // envelope). Read-only: no writer, no election, no projection.
