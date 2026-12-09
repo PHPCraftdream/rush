@@ -344,8 +344,13 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 }
 
 func routeSuccessAccepted(operationID string) bool {
-	return operationID == "createRun" || operationID == "cancelRun" ||
-		operationID == "injectMessage" || operationID == "addBatchItems"
+	switch operationID {
+	case "createRun", "cancelRun", "injectMessage", "addBatchItems",
+		"createBatch", "createTask", "stopBatch", "stopBatchNode", "answerBatchQuestion":
+		return true
+	default:
+		return false
+	}
 }
 
 func openAPIStreamResponses(description string) map[string]any {

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -236,4 +237,112 @@ func (f *batchFixture) waitBatchDone(t *testing.T, token, root string) apiBatch 
 			require.FailNow(t, "batch did not finish", "state=%s nodes=%s\n%s", current.State, nodes, f.diagnostics())
 		}
 	}
+}
+
+// openAPISuccessStatusDriver answers every delegated child with one held
+// question; once the question is answered the child blocks until release, so
+// both answered and unanswered batches stay live for the stop routes.
+func openAPISuccessStatusDriver(release <-chan struct{}) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		var request struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(body, &request)
+		system, _ := "", ""
+		if len(request.Messages) > 0 {
+			system, _ = request.Messages[0].Content.(string)
+		}
+		kind := "plan"
+		if strings.Contains(system, "an agent for Rush") {
+			kind = "ask"
+		}
+		for _, message := range request.Messages {
+			if message.Role != "tool" {
+				continue
+			}
+			if answer, _ := message.Content.(string); answer != "" {
+				kind = "resume"
+			}
+		}
+		switch kind {
+		case "plan":
+			_, _ = io.WriteString(w, batchSSEText("ok"))
+		case "ask":
+			_, _ = io.WriteString(w, batchSSEToolCall("call-ask", "ask_question", `{"question":"Which port?","options":["8080"]}`))
+		default:
+			<-release
+			_, _ = io.WriteString(w, batchSSEText("child finished"))
+		}
+	}
+}
+
+// TestAPIBatchOpenAPIAcceptedStatuses sends real production-listener requests
+// for every batch operation whose declared success status is 202 and asserts
+// each actual handler status equals the status declared by the live listener's
+// OpenAPI document. The idempotent createBatch replay is also a 202.
+func TestAPIBatchOpenAPIAcceptedStatuses(t *testing.T) {
+	release := make(chan struct{})
+	f := newBatchFixture(t, openAPISuccessStatusDriver(release))
+	t.Cleanup(func() { close(release) })
+	f.grantChildQuestionTools(t)
+	token := f.token(t, "status", []string{"read", "run"}, "ask", config.APITokenBinding{})
+
+	document := struct {
+		Paths map[string]any `json:"paths"`
+	}{Paths: map[string]any{}}
+	require.NoError(t, json.Unmarshal(f.do(t, token, http.MethodGet, "/openapi.json", nil).Body, &document))
+	paths := document.Paths
+	require.NotEmpty(t, paths)
+	declared := func(path, method, operationID string) string {
+		item, ok := paths[path].(map[string]any)
+		require.True(t, ok, "missing path %s", path)
+		operation, ok := item[method].(map[string]any)
+		require.True(t, ok, "missing %s operation on %s", method, path)
+		require.Equal(t, operationID, operation["operationId"])
+		responses, ok := operation["responses"].(map[string]any)
+		require.True(t, ok, "missing responses on %s", operationID)
+		var statuses []string
+		for _, code := range []string{"200", "201", "202", "204"} {
+			if _, ok := responses[code]; ok {
+				statuses = append(statuses, code)
+			}
+		}
+		require.Len(t, statuses, 1, "operation %s must declare exactly one success status", operationID)
+		return statuses[0]
+	}
+
+	// createBatch: accepted, and an idempotent replay (same Idempotency-Key,
+	// identical body) is accepted again and reports Replayed.
+	spec := `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"ask me something"}}]}`
+	created := f.do(t, token, http.MethodPost, "/batches", spec, "Idempotency-Key", "k-status")
+	require.Equal(t, declared("/batches", "post", "createBatch"), strconv.Itoa(created.Status), string(created.Body))
+	root := created.accepted(t).RootID
+	replayed := f.do(t, token, http.MethodPost, "/batches", spec, "Idempotency-Key", "k-status")
+	require.Equal(t, declared("/batches", "post", "createBatch"), strconv.Itoa(replayed.Status), string(replayed.Body))
+	require.True(t, replayed.accepted(t).Replayed, "same key and body must replay, not create: %s", string(replayed.Body))
+	require.Equal(t, root, replayed.accepted(t).RootID)
+
+	// createTask: accepted as a one-item batch; its child holds a question.
+	task := f.do(t, token, http.MethodPost, "/tasks", `{"prompt":"ask me something"}`)
+	require.Equal(t, declared("/tasks", "post", "createTask"), strconv.Itoa(task.Status), string(task.Body))
+	taskRoot := task.accepted(t).RootID
+
+	// stopBatch: the batch root is still live (its child holds a question).
+	stopped := f.do(t, token, http.MethodPost, "/batches/"+root+"/stop", nil)
+	require.Equal(t, declared("/batches/{root}/stop", "post", "stopBatch"), strconv.Itoa(stopped.Status), string(stopped.Body))
+
+	// answerBatchQuestion: deliver an answer to the held question.
+	_, held := f.waitAwaiting(t, token, taskRoot)
+	answer := f.do(t, token, http.MethodPost, "/batches/"+taskRoot+"/nodes/"+held.ID+"/answer", `{"text":"8080"}`)
+	require.Equal(t, declared("/batches/{root}/nodes/{node}/answer", "post", "answerBatchQuestion"), strconv.Itoa(answer.Status), string(answer.Body))
+
+	// stopBatchNode: after the answer the child blocks in the driver, so the
+	// node is still live when its stop request is queued.
+	nodeStopped := f.do(t, token, http.MethodPost, "/batches/"+taskRoot+"/nodes/"+held.ID+"/stop", nil)
+	require.Equal(t, declared("/batches/{root}/nodes/{node}/stop", "post", "stopBatchNode"), strconv.Itoa(nodeStopped.Status), string(nodeStopped.Body))
 }
