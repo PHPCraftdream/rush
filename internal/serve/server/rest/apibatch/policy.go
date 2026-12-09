@@ -92,18 +92,27 @@ func (p BatchIntakePolicy) toolAllowed(name string) error {
 // is written, and it visits the whole tree, so a forbidden tool nested at any
 // depth is refused.
 func (p BatchIntakePolicy) Normalize(spec jobbatch.Spec) (jobbatch.Spec, error) {
+	out, _, _, err := p.NormalizeWithCounts(spec)
+	return out, err
+}
+
+// NormalizeWithCounts is Normalize plus the fragment's own node count and
+// depth (fragment root counted as level 1, matching walk), so the served Add
+// can add them to the live target tree's counts against the same served
+// limits instead of validating the fragment in isolation.
+func (p BatchIntakePolicy) NormalizeWithCounts(spec jobbatch.Spec) (jobbatch.Spec, int, int, error) {
 	nodes := 0
 	out, depth, err := p.walk(spec, 1, &nodes)
 	if err != nil {
-		return jobbatch.Spec{}, err
+		return jobbatch.Spec{}, 0, 0, err
 	}
 	if nodes > p.maxNodes() {
-		return jobbatch.Spec{}, fmt.Errorf("batch has %d nodes, limit is %d", nodes, p.maxNodes())
+		return jobbatch.Spec{}, 0, 0, fmt.Errorf("batch has %d nodes, limit is %d", nodes, p.maxNodes())
 	}
 	if depth > p.maxDepth() {
-		return jobbatch.Spec{}, fmt.Errorf("batch is %d levels deep, limit is %d", depth, p.maxDepth())
+		return jobbatch.Spec{}, 0, 0, fmt.Errorf("batch is %d levels deep, limit is %d", depth, p.maxDepth())
 	}
-	return out, nil
+	return out, nodes, depth, nil
 }
 
 func (p BatchIntakePolicy) walk(spec jobbatch.Spec, level int, nodes *int) (jobbatch.Spec, int, error) {
@@ -149,7 +158,7 @@ func (p BatchIntakePolicy) walk(spec jobbatch.Spec, level int, nodes *int) (jobb
 		case task2.Timeout > limit:
 			return jobbatch.Spec{}, 0, fmt.Errorf("item timeout %s exceeds the token maximum %s", task2.Timeout, limit)
 		}
-		return jobbatch.Spec{Task: &task2}, level, nil
+		return jobbatch.WithTaskPayload(spec, payload, task2.Timeout), level, nil
 	case spec.Batch != nil && spec.Task == nil:
 		batch := *spec.Batch
 		switch {

@@ -14,6 +14,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// The parse-failure problem detail carries the typed raw-walker diagnostic —
+// exact code and field path — at BOTH intake routes; the generic wording is
+// kept only for the bare non-batch shape the walker accepts without a fault.
+func TestBatchIntakeParseFailuresCarryTypedDiagnosticDetail(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := f.token(t, "parsediag", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	for _, tc := range []struct {
+		name, route, body, code, field string
+	}{
+		{"create duplicate field", "/batches", `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"p"}}],"items":[{"tool":"agent","input":{"prompt":"p"}}]}`, "duplicate_field", "items"},
+		{"create wrong case field", "/batches", `{"mode":"parallel","items":[{"ID":"a","tool":"agent","input":{"prompt":"p"}}]}`, "wrong_case_field", "items[0].ID"},
+		{"create later-lane field", "/batches", `{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"p"},"continue_on_error":true}]}`, "not_yet_available", "items[0].continue_on_error"},
+		{"add duplicate field", "/batches/r/nodes/n/add", `[{"id":"a","id":"b","tool":"agent","input":{"prompt":"p"}}]`, "duplicate_field", "items[0].id"},
+		{"add wrong case field", "/batches/r/nodes/n/add", `[{"ID":"a","tool":"agent","input":{"prompt":"p"}}]`, "wrong_case_field", "items[0].ID"},
+		{"add later-lane field", "/batches/r/nodes/n/add", `[{"tool":"agent","input":{"prompt":"p"},"continue_on_error":true}]`, "not_yet_available", "items[0].continue_on_error"},
+	} {
+		resp := f.do(t, token, http.MethodPost, tc.route, tc.body)
+		require.Equal(t, http.StatusBadRequest, resp.Status, "%s: %s", tc.name, resp.Body)
+		require.Contains(t, string(resp.Body), tc.code, "%s: the typed diagnostic code is the detail: %s", tc.name, resp.Body)
+		require.Contains(t, string(resp.Body), tc.field, "%s: the typed diagnostic path is the detail: %s", tc.name, resp.Body)
+		require.NotContains(t, string(resp.Body), "500", "%s: a parse refusal is never a server fault: %s", tc.name, resp.Body)
+	}
+	// The bare non-batch shape is the only parse failure that keeps the
+	// generic detail (the walker accepts it without any diagnostic).
+	bare := f.do(t, token, http.MethodPost, "/batches", `{"tool":"agent","input":{"prompt":"p"}}`)
+	require.Equal(t, http.StatusBadRequest, bare.Status, string(bare.Body))
+	require.Contains(t, string(bare.Body), "request body must be a batch within the trusted depth cap")
+	require.NotContains(t, string(bare.Body), "logic:")
+}
+
 func TestBatchIntakeTaskRunsToCompletionThroughProductionListener(t *testing.T) {
 	f := newBatchFixture(t, batchTextProvider("task done"))
 	token := f.token(t, "intake", []string{"read", "run"}, "ask", config.APITokenBinding{})
@@ -558,4 +588,81 @@ func TestBatchIntakeReplayDigestIsLiteralBodyPlusRoleSnapshotHash(t *testing.T) 
 	require.Equal(t, http.StatusUnprocessableEntity, respaced.Status, string(respaced.Body),
 		"whitespace-only bytes change the digest and conflict under the same key")
 	require.NotContains(t, string(respaced.Body), accepted.RootID)
+}
+
+// TestBatchIntakeReplayDigestIncludesTheLogicSnapshot pins the logic operand
+// of the replay digest. The submit reference stores
+// hashShort(literal body + BatchRoleSnapshotHash(normalized), 16); the
+// BatchRoleSnapshotHash operand MUST include the author-logic metadata of
+// every logic leaf, so the same key with a body whose needs/if differ can
+// never replay the old graph. This oracle is computed independently of the
+// production hash: the snapshot slice for the two leaves below (every leaf
+// carrying an id is a logic leaf, including the plain needs target b) marshals
+// as [{"node":"root.1","name":"a","needs":["b"],"if":"always()"},
+// {"node":"root.2","name":"b","needs":null}] (field order fixed by the struct
+// in batch_role_admission.go, not by a map).
+// Removing the LogicMetadata operand from BatchRoleSnapshotHash changes the
+// digest and turns this assertion red.
+func TestBatchIntakeReplayDigestIncludesTheLogicSnapshot(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := f.token(t, "logicdigest", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	const body = `{"mode":"parallel","items":[{"id":"a","needs":["b"],"if":"always()","tool":"agent","input":{"prompt":"logic digest"}},{"id":"b","tool":"agent","input":{"prompt":"logic digest"}}]}`
+
+	type logicSnapshotEntry struct {
+		Node  string   `json:"node"`
+		Name  string   `json:"name"`
+		Needs []string `json:"needs"`
+		If    *string  `json:"if,omitempty"`
+	}
+	ifSource := "always()"
+	snapshots := []logicSnapshotEntry{
+		{Node: "root.1", Name: "a", Needs: []string{"b"}, If: &ifSource},
+		{Node: "root.2", Name: "b"},
+	}
+	snapshotJSON, err := json.Marshal(snapshots)
+	require.NoError(t, err)
+	snapshotSum := sha256.Sum256(snapshotJSON)
+	digestSum := sha256.Sum256([]byte(body + hex.EncodeToString(snapshotSum[:])))
+	expectedDigest := hex.EncodeToString(digestSum[:])[:16]
+
+	const idempotencyKey = "logic-digest-key"
+	accepted := f.do(t, token, http.MethodPost, "/batches", body, "Idempotency-Key", idempotencyKey).accepted(t)
+	require.False(t, accepted.Replayed)
+
+	fac, err := f.app.BatchCLIStore()
+	require.NoError(t, err)
+	roots, err := fac.Store.BatchAPIRoots(t.Context(), serviceSessionID(token2ID(t, f, token)))
+	require.NoError(t, err)
+	found := false
+	for _, root := range roots {
+		if root.Root != accepted.RootID {
+			continue
+		}
+		found = true
+		rest, ok := strings.CutPrefix(root.Ref, "batch-cli:api:"+token2ID(t, f, token)+":")
+		require.True(t, ok, "submit reference keeps the token-scoped api family: %s", root.Ref)
+		parts := strings.Split(rest, ":")
+		require.Len(t, parts, 3, "ref = keyHash:bodyHash:rootID: %s", root.Ref)
+		require.Equal(t, expectedDigest, parts[1],
+			"the stored body digest includes the logic snapshot operand: if this fails, BatchRoleSnapshotHash dropped the author-logic metadata")
+	}
+	require.True(t, found, "the accepted root carries its submit reference")
+
+	// The same key with a body whose `needs` resolve differently must
+	// conflict, never replay the old graph. The third node exists only so the
+	// renamed need parses; only a's needs differ from the accepted body.
+	changed := f.do(t, token, http.MethodPost, "/batches",
+		`{"mode":"parallel","items":[{"id":"a","needs":["c"],"if":"always()","tool":"agent","input":{"prompt":"logic digest"}},{"id":"b","tool":"agent","input":{"prompt":"logic digest"}},{"id":"c","tool":"agent","input":{"prompt":"logic digest"}}]}`,
+		"Idempotency-Key", idempotencyKey)
+	require.Equal(t, http.StatusUnprocessableEntity, changed.Status, string(changed.Body))
+	require.NotContains(t, string(changed.Body), accepted.RootID)
+
+	// The same key with a body differing ONLY in `if` must also conflict —
+	// the predicate source is part of the role snapshot operand of the
+	// digest — never replay the old root.
+	changedIf := f.do(t, token, http.MethodPost, "/batches",
+		`{"mode":"parallel","items":[{"id":"a","needs":["b"],"if":"success()","tool":"agent","input":{"prompt":"logic digest"}},{"id":"b","tool":"agent","input":{"prompt":"logic digest"}}]}`,
+		"Idempotency-Key", idempotencyKey)
+	require.Equal(t, http.StatusUnprocessableEntity, changedIf.Status, string(changedIf.Body))
+	require.NotContains(t, string(changedIf.Body), accepted.RootID)
 }

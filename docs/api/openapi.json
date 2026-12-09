@@ -37,6 +37,7 @@
   "paths": {
     "/batches": {
       "post": {
+        "description": "Submit a batch. The request body is an external batch spec: {mode, items:[...]}; task leaves accept the P1 controls id, needs and if (author logic). Structural duplicates, wrong-case aliases and unsupported later-lane fields are refused with typed diagnostics (code, path, byte offset) in the problem detail; graph-level refusals (unknown_need, duplicate_name, dependency_cycle) are likewise typed 400 diagnostics.",
         "operationId": "createBatch",
         "parameters": [
           {
@@ -447,6 +448,151 @@
         ],
         "summary": "Get batch node",
         "x-rush-scope": "read"
+      }
+    },
+    "/batches/{root}/nodes/{node}/add": {
+      "post": {
+        "description": "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs and if controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings).",
+        "operationId": "addBatchItems",
+        "parameters": [
+          {
+            "description": "Batch root ID",
+            "in": "path",
+            "name": "root",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Batch node ID",
+            "in": "path",
+            "name": "node",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Fragment accepted and appended to the live batch (202)"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Add batch items",
+        "x-rush-scope": "run"
       }
     },
     "/batches/{root}/nodes/{node}/answer": {

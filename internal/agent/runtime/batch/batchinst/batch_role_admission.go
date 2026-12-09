@@ -275,8 +275,8 @@ func ValidateRolePayloads(spec jobbatch.Spec, decode func(json.RawMessage) (Role
 // BatchRoleSnapshotHash returns a stable hash of selected role contracts in one tree.
 func BatchRoleSnapshotHash(spec jobbatch.Spec) string {
 	var snapshots []any
-	var walk func(jobbatch.Spec)
-	walk = func(node jobbatch.Spec) {
+	var walk func(jobbatch.Spec, string)
+	walk = func(node jobbatch.Spec, nodeID string) {
 		if node.Task != nil {
 			var leaf struct {
 				Tool     string                `json:"tool"`
@@ -288,15 +288,23 @@ func BatchRoleSnapshotHash(spec jobbatch.Spec) string {
 					Contract *session.RoleContract `json:"contract"`
 				}{leaf.Tool, leaf.Contract})
 			}
+			if name, needs, ifSource, ok := jobbatch.LogicMetadata(node); ok {
+				snapshots = append(snapshots, struct {
+					Node  string   `json:"node"`
+					Name  string   `json:"name"`
+					Needs []string `json:"needs"`
+					If    *string  `json:"if,omitempty"`
+				}{nodeID, name, needs, ifSource})
+			}
 			return
 		}
 		if node.Batch != nil {
-			for _, child := range node.Batch.Items {
-				walk(child)
+			for i, child := range node.Batch.Items {
+				walk(child, fmt.Sprintf("%s.%d", nodeID, i+1))
 			}
 		}
 	}
-	walk(spec)
+	walk(spec, "root")
 	raw, _ := json.Marshal(snapshots)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])

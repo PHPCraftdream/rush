@@ -393,6 +393,10 @@ export interface BatchWorkNode {
   outcomeCode: string;
   outcomeSummary: string;
   outcomeRef: string;
+  itemID?: string;
+  needs?: string[];
+  if?: string;
+  decisionReason?: string;
   heldQuestion?: string;
   noticeSelected: boolean;
   noticeState?: string;

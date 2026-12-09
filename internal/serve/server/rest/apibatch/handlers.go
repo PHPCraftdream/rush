@@ -39,6 +39,13 @@ type APIBatchNode struct {
 	// AwaitingAnswer is set while the node's child holds an unanswered question.
 	AwaitingAnswer bool   `json:"awaiting_answer,omitempty"`
 	Question       string `json:"question,omitempty"`
+	// Author logic controls, read from the root's durable logic image
+	// (batch_logic_definitions via ReadBatchLogicImage). Present only on
+	// task nodes that actually carry author logic: a no-logic node omits
+	// all three members, so legacy responses stay byte-identical.
+	ItemID string   `json:"item_id,omitempty"` // the author `id`; the `id` member above is the physical engine node id
+	Needs  []string `json:"needs,omitempty"`   // author-declared sibling needs
+	If     *string  `json:"if,omitempty"`      // author-declared predicate source; nil = implicit guard
 }
 
 type APIBatch struct {
@@ -105,6 +112,16 @@ func apiBatchNodeDTO(node db.BatchNode, view apiBatchView) APIBatchNode {
 	if node.Kind == "task" {
 		if node.TaskPayload.Valid {
 			dto.Tool = batchToolName(node.TaskPayload.String)
+		}
+		// Author logic is attached only from an actually read definition
+		// row: a missing row leaves item_id/needs/if absent, which is exact
+		// for both legacy no-logic leaves and non-leaf nodes.
+		if def, ok := view.Logic[node.NodeID]; ok {
+			dto.ItemID = def.Name
+			dto.If = def.IfSource
+			if json.Unmarshal([]byte(def.NeedsJSON), &dto.Needs) != nil || len(dto.Needs) == 0 {
+				dto.Needs = nil
+			}
 		}
 		if output, ok := view.Outputs[node.NodeID]; ok {
 			dto.OutputStatus = output.Status
@@ -192,9 +209,17 @@ func (s *APIBatchService) createBatchHandler() http.HandlerFunc {
 			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "invalid request body", "", err)
 			return
 		}
-		spec, err := agent.ParseBatchExternalSpecJSONWithAgentDepth(body, apiBatchTrustedAgentDepth)
+		// The served intake accepts only P1 fields; unsupported later-lane
+		// spellings remain typed not_yet_available diagnostics. The typed
+		// walker diagnostic (code and field path) is the problem detail; the
+		// generic wording covers only the bare non-batch shape (err == nil).
+		spec, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic(body, apiBatchTrustedAgentDepth)
 		if err != nil || spec.Batch == nil {
-			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "request body must be a batch within the trusted depth cap", "", err)
+			detail := "request body must be a batch within the trusted depth cap"
+			if err != nil {
+				detail = err.Error()
+			}
+			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", detail, "", err)
 			return
 		}
 		depth := apiBatchTrustedAgentDepth
@@ -360,9 +385,75 @@ func (s *APIBatchService) answerHandler() http.HandlerFunc {
 // apiBatchRoutes wires the declarations to the service handlers.
 func (s *APIBatchService) apiBatchRoutes() []APIRoute {
 	routes := api.BatchRouteDeclarations()
-	handlers := []http.HandlerFunc{s.createBatchHandler(), s.createTaskHandler(), s.getBatchHandler(), s.getNodeHandler(), s.stopHandler(false), s.stopHandler(true), s.answerHandler()}
+	handlers := []http.HandlerFunc{s.createBatchHandler(), s.createTaskHandler(), s.getBatchHandler(), s.getNodeHandler(), s.addItemsHandler(), s.stopHandler(false), s.stopHandler(true), s.answerHandler()}
 	for i := range routes {
 		routes[i].Handler = handlers[i]
 	}
 	return routes
+}
+
+func (s *APIBatchService) addItemsHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		principal, _ := PrincipalFrom(r.Context())
+		raw, err := apiBatchBody(r)
+		if err != nil {
+			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "invalid request body", "", err)
+			return
+		}
+		var fragment []json.RawMessage
+		decoder := json.NewDecoder(strings.NewReader(string(raw)))
+		decoder.DisallowUnknownFields()
+		if err = decoder.Decode(&fragment); err != nil || len(fragment) == 0 {
+			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "request body must be a nonempty array of external batch items", "", err)
+			return
+		}
+		if decoder.Decode(new(any)) != io.EOF {
+			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "invalid request body", "", errors.New("trailing JSON value"))
+			return
+		}
+		wrapped, err := json.Marshal(struct {
+			Mode  string            `json:"mode"`
+			Items []json.RawMessage `json:"items"`
+		}{"parallel", fragment})
+		if err != nil {
+			apiReadFailure(w, r, err)
+			return
+		}
+		spec, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic(wrapped, apiBatchTrustedAgentDepth)
+		if err != nil || spec.Batch == nil {
+			// The typed walker diagnostic (code and field path) is the problem
+			// detail; the generic wording covers only a fragment that carries no
+			// batch at all (err == nil).
+			detail := "invalid Add fragment"
+			if err != nil {
+				detail = err.Error()
+			}
+			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", detail, "", err)
+			return
+		}
+		policy := batchIntakePolicyFor(principal)
+		normalized, fragmentNodes, fragmentDepth, err := policy.NormalizeWithCounts(spec)
+		if err != nil {
+			apiBatchFailure(w, r, &batchInvalidError{err})
+			return
+		}
+		normalized, err = agent.AdmitBatchRoleContracts(r.Context(), s.app.AgentCoordinator, normalized)
+		if err != nil {
+			apiBatchFailure(w, r, &batchInvalidError{err})
+			return
+		}
+		// Mark the request context after trusted admission so the Add route's
+		// TranslateItems keeps the pinned snapshots, mirroring submit.
+		ctx := agent.WithAdmittedBatchRoleContracts(r.Context())
+		items := normalized.Batch.Items
+		if err := s.add(ctx, principal.TokenID, r.PathValue("root"), r.PathValue("node"), items, policy, fragmentNodes, fragmentDepth); err != nil {
+			apiBatchFailure(w, r, err)
+			return
+		}
+		WriteAPIResponse(w, r, http.StatusAccepted, struct {
+			RootID string `json:"root_id"`
+			NodeID string `json:"node_id"`
+			Added  bool   `json:"added"`
+		}{r.PathValue("root"), r.PathValue("node"), true})
+	}
 }

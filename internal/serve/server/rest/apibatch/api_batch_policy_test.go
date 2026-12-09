@@ -25,6 +25,20 @@ func intakeBatch(items ...jobbatch.Spec) jobbatch.Spec {
 	return jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Notify: jobbatch.NotifyAll, Items: items}}
 }
 
+func TestBatchIntakePreservesLogicMetadataAndPolicy(t *testing.T) {
+	logicLeaf, err := jobbatch.LogicLeaf("report", "always()", "check")
+	require.NoError(t, err)
+	logicLeaf.Task.Payload = json.RawMessage(`{"tool":"agent","input":{"prompt":"report"}}`)
+	got, err := (BatchIntakePolicy{}).Normalize(intakeBatch(logicLeaf))
+	require.NoError(t, err)
+	name, needs, predicate, ok := jobbatch.LogicMetadata(got.Batch.Items[0])
+	require.True(t, ok)
+	require.Equal(t, "report", name)
+	require.Equal(t, []string{"check"}, needs)
+	require.NotNil(t, predicate)
+	require.Equal(t, "always()", *predicate)
+}
+
 func TestBatchIntake_AgentOnlyRejectsNestedRunCommandBeforeConstruction(t *testing.T) {
 	policy := BatchIntakePolicy{}
 	nested := intakeBatch(intakeTask(t, "agent"), intakeBatch(intakeTask(t, "run_command")))
@@ -204,6 +218,44 @@ func TestAPIBatchNodeDTOOutputStatusSemantics(t *testing.T) {
 	raw, err := json.Marshal(group)
 	require.NoError(t, err)
 	require.NotContains(t, string(raw), "output_status", "a non-task node carries no output_status: %s", raw)
+
+	// A task node whose author-logic definition was read serves the stored
+	// item_id/needs/if verbatim; a no-logic node omits all three members,
+	// so legacy response bytes are unchanged.
+	ifSource := "success()"
+	logic := apiBatchView{Live: true, Logic: map[string]db.BatchLogicDefinitionRow{
+		"guarded": {NodeID: "guarded", Name: "report", NeedsJSON: `["check"]`, IfSource: &ifSource},
+		"plain":   {NodeID: "plain", Name: "seed", NeedsJSON: `[]`},
+	}}
+	guarded := apiBatchNodeDTO(dtoTask("guarded", "running"), logic)
+	require.Equal(t, "report", guarded.ItemID)
+	require.Equal(t, []string{"check"}, guarded.Needs)
+	require.NotNil(t, guarded.If)
+	require.Equal(t, "success()", *guarded.If)
+	raw, err = json.Marshal(guarded)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"item_id":"report"`, "the author id is served as item_id: %s", raw)
+	require.Contains(t, string(raw), `"needs":["check"]`, "the declared needs are served: %s", raw)
+	require.Contains(t, string(raw), `"if":"success()"`, "the declared predicate is served: %s", raw)
+
+	plain := apiBatchNodeDTO(dtoTask("plain", "running"), logic)
+	require.Equal(t, "seed", plain.ItemID, "an id-only leaf still serves its author name")
+	require.Nil(t, plain.Needs, "empty needs stay absent from the wire")
+	require.Nil(t, plain.If, "an implicit guard stays absent from the wire")
+	raw, err = json.Marshal(plain)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "needs")
+	require.NotContains(t, string(raw), `"if"`)
+
+	legacy := apiBatchNodeDTO(dtoTask("t", "running"), apiBatchView{Live: true})
+	require.Empty(t, legacy.ItemID)
+	require.Nil(t, legacy.Needs)
+	require.Nil(t, legacy.If)
+	raw, err = json.Marshal(legacy)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "item_id", "a no-logic node carries no author id: %s", raw)
+	require.NotContains(t, string(raw), "needs", "a no-logic node carries no needs: %s", raw)
+	require.NotContains(t, string(raw), `"if"`, "a no-logic node carries no if: %s", raw)
 }
 
 // The documented 10-minute output TTL is the literal default constant.
