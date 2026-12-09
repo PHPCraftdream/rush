@@ -6,10 +6,19 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 type (
-	runtimeTestExecutor struct{ starts chan *runtimeTestAttempt }
+	runtimeTestExecutor struct {
+		starts chan *runtimeTestAttempt
+		// byNode routes attempts to their REQUESTED node: with parallel
+		// multi-start the goroutine arrival order on starts is racy, so a
+		// received attempt is not necessarily the node the caller assumed.
+		mu     sync.Mutex
+		byNode map[ID]*runtimeTestAttempt
+	}
 	runtimeTestDecision struct {
 		execution    Execution
 		err          error
@@ -27,6 +36,12 @@ type (
 
 func (e *runtimeTestExecutor) Start(ctx context.Context, l Launch, report func(Result)) (Execution, error) {
 	a := &runtimeTestAttempt{l, ctx, report, make(chan runtimeTestDecision, 1)}
+	e.mu.Lock()
+	if e.byNode == nil {
+		e.byNode = make(map[ID]*runtimeTestAttempt)
+	}
+	e.byNode[l.ID] = a
+	e.mu.Unlock()
 	e.starts <- a
 	d := <-a.decision
 	if d.early != nil {
@@ -46,6 +61,28 @@ type runtimeTestExecution struct {
 	read    func(context.Context, uint64) (OutputChunk, error)
 	inject  func(context.Context, json.RawMessage) error
 	dispose func(context.Context) error
+}
+
+// attempt returns the attempt whose launch targeted node, regardless of
+// start-return arrival order.
+func (e *runtimeTestExecutor) attempt(node ID) *runtimeTestAttempt {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.byNode[node]
+}
+
+// reportAll delivers a physical completion for every recorded attempt, as a
+// real execution does after its stop; a repeat for a retired attempt is stale.
+func (e *runtimeTestExecutor) reportAll(res Result) {
+	e.mu.Lock()
+	live := make([]*runtimeTestAttempt, 0, len(e.byNode))
+	for _, a := range e.byNode {
+		live = append(live, a)
+	}
+	e.mu.Unlock()
+	for _, a := range live {
+		a.report(res)
+	}
 }
 
 func (e *runtimeTestExecution) Stop(ctx context.Context) error {
@@ -90,6 +127,12 @@ type (
 		active bool
 	}
 )
+
+func (c *runtimeTestClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Unix(0, int64(c.now))
+}
 
 func (c *runtimeTestClock) AfterFunc(d time.Duration, f func()) runnerTimer {
 	c.mu.Lock()
@@ -147,7 +190,7 @@ func runtimeTestReceive[T any](t *testing.T, ctx context.Context, ch <-chan T) T
 func runtimeTestNew(t *testing.T, limit int, retention int, hooks *runnerRequestHooks) (*Runner, *runtimeTestExecutor, *runtimeTestClock, context.Context) {
 	t.Helper()
 	ctx := runtimeTestContext(t)
-	e := &runtimeTestExecutor{make(chan *runtimeTestAttempt, 32)}
+	e := &runtimeTestExecutor{starts: make(chan *runtimeTestAttempt, 32)}
 	c := &runtimeTestClock{armed: make(chan *runtimeTestTimer, 128)}
 	r, err := newRunnerWithClockAndHooks(context.Background(), RunnerConfig{Limits: Limits{MaxConcurrent: limit, MaxDepth: 16, MaxNodes: 128}, Executor: e, ControlTimeout: 50 * time.Second, RecordRetention: retention}, c, hooks)
 	if err != nil {
@@ -223,6 +266,24 @@ func runtimeTestView(t *testing.T, ctx context.Context, r *Runner, id ID) NodeVi
 		t.Fatal(err)
 	}
 	return v
+}
+
+// parkRetireDriverAndAck retires a parked leaf's suspended driver with a REAL
+// stale completion (dropped, handle terminated) so the Y quiescence barrier
+// passes on derived state; the caller then delivers the containment Y.
+func parkRetireDriverAndAck(t *testing.T, ctx context.Context, r *Runner, e *runtimeTestExecutor, comps chan struct{}, token uint64) {
+	t.Helper()
+	parked := e.attempt(r.attempts[token].launch.ID)
+	if parked == nil {
+		t.Fatalf("no recorded attempt for token %d", token)
+	}
+	parked.report(Result{State: StateCompleted})
+	runtimeTestReceive(t, ctx, comps)
+	h := r.attempts[token].handle
+	h.mu.Lock()
+	terminated := h.terminated
+	h.mu.Unlock()
+	require.True(t, terminated, "stale completion did not terminate the driver")
 }
 
 func runtimeTestPage(t *testing.T, ctx context.Context, r *Runner) EventPage {

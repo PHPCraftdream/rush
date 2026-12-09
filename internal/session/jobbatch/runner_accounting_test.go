@@ -414,3 +414,37 @@ func TestEngineParkDeadlineAndFairness(t *testing.T) {
 		}
 	})
 }
+
+// TestEngineParkPublishRequiresAcceptedAttempt pins Open #1: EVERY publish —
+// first contact AND the current-P branch — requires the leaf's CURRENT
+// admission to have returned Start (EventStarted, n.accepted). Between C
+// (which admits the continuation under a NEW token) and EventStarted the
+// attempt is dispatched but not accepted, so a second P must be refused
+// whole with the sequence unchanged.
+func TestEngineParkPublishRequiresAcceptedAttempt(t *testing.T) {
+	e := parkTestEngine(t, 2, nil)
+	token := parkTestLeaf(t, e, "q", "")
+	parkTestApply(t, e, parkTestEvent(EventParkPublished, "q.1", token, 1))
+	parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "q.1", token, 1))
+	parkTestApply(t, e, parkTestEvent(EventAnswerAccepted, "q.1", token, 1))
+	parkTestApply(t, e, parkTestEvent(EventAnswerConsumed, "q.1", token, 1))
+	// C with a free slot admits the continuation directly: NEW token, and
+	// the attempt is dispatched but NOT accepted yet.
+	v, _ := e.View("q.1")
+	if v.Token == token || e.nodes["q.1"].accepted {
+		t.Fatalf("continuation admission: token %d accepted %v", v.Token, e.nodes["q.1"].accepted)
+	}
+	// Revert oracle (Open #1): removing the n.accepted fence from
+	// validateParkEvent's current-P branch lets this second P through with
+	// seq+1 before EventStarted — this rejection must stand.
+	parkTestReject(t, e, parkTestEvent(EventParkPublished, "q.1", v.Token, 2))
+	if a := e.nodes["q.1"].park; a.Seq != 1 || a.Phase != park.PhaseResumed || !a.Charged {
+		t.Fatalf("rejected P mutated the attempt: %+v", a)
+	}
+	parkTestApply(t, e, Event{Type: EventStarted, Node: "q.1", Token: v.Token})
+	parkTestApply(t, e, parkTestEvent(EventParkPublished, "q.1", v.Token, 2))
+	if a := e.nodes["q.1"].park; a.Phase != park.PhaseWaiting || a.Seq != 2 || a.QuestionToken != v.Token {
+		t.Fatalf("post-Start P %+v", a)
+	}
+	parkTestCheckAccounting(t, e)
+}
