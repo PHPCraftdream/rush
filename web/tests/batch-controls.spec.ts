@@ -98,7 +98,7 @@ test("nested node controls carry its owning session and root; stop acceptance re
  * `toContainText` below (the "ID: diagnose" check immediately after the
  * partial snapshot).
  */
-test("partial same-node snapshots keep omitted itemID/needs/if/decisionReason; complete ones clear them", async ({ page }) => {
+test("partial snapshots keep omitted logic metadata; complete ones clear it", async ({ page }) => {
   await enterTree(page);
   const node = page.locator('[data-batch-node="leaf"]');
   // Complete snapshot already rendered the fields (treePayload's leaf).
@@ -114,7 +114,7 @@ test("partial same-node snapshots keep omitted itemID/needs/if/decisionReason; c
   (leaf as Record<string, unknown>).outcomeSummary = "partial applied";
   await sendMockWSMessage(page, { type: "session_batch_work", payload: partial });
 
-  // The partial frame really replaced the node (a visible field it carries), and the omitted fields retain their previous values.
+  // The partial frame really replaced the node (a visible field it carries); omitted fields keep their values.
   await expect(node).toContainText("partial applied");
   await expect(node).toContainText("ID: diagnose");
   await expect(node).toContainText("Needs: check");
