@@ -1,9 +1,8 @@
 // Package jobbatch is a standalone engine and runtime for batches of tasks.
-//
-// Every invocation is an ordinary batch; a one-task call uses OneItem. The
-// design is docs/plans/2026-10-07-job-batches-design.md (revision 4); this
-// package depends only on the standard library and the sibling pure value
-// component internal/session/jobbatch/logic (P1b decision definitions).
+// Every invocation is an ordinary batch; a one-task call uses OneItem. Design:
+// docs/plans/2026-10-07-job-batches-design.md (revision 4); this package
+// depends only on the standard library and the sibling pure value component
+// internal/session/jobbatch/logic (P1b decision definitions).
 //
 // # Frozen contract (phase A0)
 //
@@ -44,6 +43,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 )
 
 // ID names a node. Roots are caller-supplied; descendants are deterministic
@@ -67,7 +67,7 @@ const (
 	OnFailContinue OnFail = "continue"
 )
 
-// Notify selects which settlements become notices. Absent means all.
+// Notify selects which settlements become notices (absent means all).
 type Notify string
 
 const (
@@ -140,11 +140,9 @@ const (
 )
 
 // logicDefinition is the internal typed decision definition of one task
-// leaf (P1b): declared direct sibling needs plus the already compiled
-// predicate. It is private to this package; there is no public wire, intake,
-// storage or documentation surface. The engine clones Needs at ingress and
-// treats Program as immutable; later-phase definition fields stay absent and
-// rejected by the pure component.
+// leaf (P1b): declared direct sibling needs plus the compiled predicate.
+// Private to this package (no wire/intake/storage surface); the engine
+// clones Needs at ingress and treats Program as immutable.
 type logicDefinition struct {
 	Name    string
 	Needs   []string
@@ -176,18 +174,16 @@ func LogicMetadata(spec Spec) (string, []string, *string, bool) {
 	return d.Name, needs, source, true
 }
 
-// logicFact is one immutable terminal fact: a declared need name and its
-// frozen terminal status at gathering time.
+// logicFact is one immutable terminal fact: a need name and frozen status.
 type logicFact struct {
 	Name   string
 	Status logic.StatusValue
 }
 
 // logicFactSet is the immutable, ordered fact snapshot one leaf evaluation
-// consumes. Entries are gathered exactly once, after every explicit need is
-// terminal, in declaration order; the set never changes, and each
-// evaluation reads a fresh evaluator input map built from these copied
-// entries, never an ephemeral local map or a partial snapshot.
+// consumes: gathered exactly once, after every explicit need is terminal,
+// in declaration order; each evaluation reads a fresh evaluator input map
+// built from these copied entries, never an ephemeral or partial snapshot.
 type logicFactSet struct {
 	facts []logicFact
 }
@@ -308,7 +304,8 @@ type Limits struct {
 	MaxNodes      int            `json:"max_nodes"` // Per root, nested batches included.
 }
 
-// Counts are leaf counts; a nested batch is never counted, only its leaves.
+// Counts are leaf counts (nested batches never counted). The three park
+// fields count question phases; zero without park events, legacy JSON identical.
 type Counts struct {
 	Pending     int `json:"pending"`
 	Active      int `json:"active"` // Starting, running and cancelling.
@@ -318,6 +315,10 @@ type Counts struct {
 	TimedOut    int `json:"timed_out"`
 	Interrupted int `json:"interrupted"`
 	Skipped     int `json:"skipped"`
+
+	WaitingForAnswer    int `json:"waiting_for_answer,omitempty"`
+	AnsweredNotConsumed int `json:"answered_not_consumed,omitempty"`
+	ParkedCharged       int `json:"parked_charged,omitempty"`
 }
 
 // Outcome is what an executor reported (or a start failure produced) for a
@@ -366,12 +367,17 @@ type NodeView struct {
 }
 
 // BatchView is a consistent view of a batch at one transition: the batch,
-// its leaf counts and every descendant in pre-order.
+// its leaf counts and every descendant in pre-order. One walk captures the
+// counts and the actionable park refs together; an unreleased batch always
+// yields a complete pass, so incompleteness is an unknown batch, not zeros.
 type BatchView struct {
 	Sequence    uint64     `json:"sequence"`
 	Node        NodeView   `json:"node"`
 	Counts      Counts     `json:"counts"`
 	Descendants []NodeView `json:"descendants,omitempty"`
+	// ParkQuestions (dormant, internal): actionable parked leaves of the
+	// same pass; nil without park events; no public status field.
+	ParkQuestions []ParkRef `json:"park_questions,omitempty"`
 }
 
 // Summary is the small immutable aggregate returned by Batch.Wait.
@@ -430,9 +436,16 @@ const (
 	RecordDeadlineExpired   RecordType = "deadline_expired"
 	RecordHostClosing       RecordType = "host_closing"
 	RecordRelease           RecordType = "release"
-	RecordCommand           RecordType = "command"
-	RecordNotice            RecordType = "notice"
-	RecordClosed            RecordType = "closed"
+
+	// PARK lane (dormant), one per park event type.
+	RecordParkPublished    RecordType = "park_published"
+	RecordParkAcknowledged RecordType = "park_acknowledged"
+	RecordAnswerAccepted   RecordType = "answer_accepted"
+	RecordAnswerConsumed   RecordType = "answer_consumed"
+	RecordQuestionExpired  RecordType = "question_expired"
+	RecordCommand          RecordType = "command"
+	RecordNotice           RecordType = "notice"
+	RecordClosed           RecordType = "closed"
 )
 
 // Record is one public feed entry: metadata only, never a payload, Summary,
@@ -463,6 +476,9 @@ type Record struct {
 	Command  CommandType  `json:"command,omitempty"`
 	Kind     NodeKind     `json:"kind,omitempty"`
 	Counts   *Counts      `json:"counts,omitempty"`
+	// PARK lane: the question sequence and resulting phase, never answer bytes.
+	Seq       uint64     `json:"seq,omitempty"`
+	ParkPhase park.Phase `json:"park_phase,omitempty"`
 }
 
 // EventPage is one read of the public feed. Cursors start at 1. Head is the
@@ -636,6 +652,13 @@ const (
 	EventDeadlineExpired   EventType = "deadline_expired"
 	EventHostClosing       EventType = "host_closing"
 	EventRelease           EventType = "release"
+
+	// PARK lane (dormant; no production intake): accepted only for a leaf already carrying a park attempt.
+	EventParkPublished    EventType = "park_published"
+	EventParkAcknowledged EventType = "park_acknowledged"
+	EventAnswerAccepted   EventType = "answer_accepted"
+	EventAnswerConsumed   EventType = "answer_consumed"
+	EventQuestionExpired  EventType = "question_expired"
 )
 
 // RejectReason says why a start attempt did not produce an execution.
@@ -666,7 +689,8 @@ const ControlOpStop ControlOp = "stop"
 //	capacity_available Group (the empty string is the default group)
 //	deadline_expired   Node, Token
 //	host_closing       none
-//	release            Root
+//	release             Root
+//	park_*             Node, Token, Seq (1 or last+1, then exactly the current one)
 type Event struct {
 	Type   EventType    `json:"type"`
 	Root   ID           `json:"root,omitempty"`
@@ -681,6 +705,8 @@ type Event struct {
 	Code   string       `json:"code,omitempty"`
 	Result Result       `json:"result"`
 	Group  string       `json:"group,omitempty"`
+	// Seq is the park question sequence; zero (else rejected) for other events.
+	Seq uint64 `json:"seq,omitempty"`
 }
 
 // CommandType names an execution command emitted by the engine.
@@ -729,6 +755,20 @@ type Transition struct {
 	// Logic carries definitions, closed decisions and the explicit Add
 	// creation delta of this transition; empty for legacy transitions.
 	Logic LogicProjection
+	// Park: durable question-phase deltas in application order, committed with the node projection.
+	Park []ParkRecord
+}
+
+// ParkRecord is one durable question-phase delta: metadata only, never
+// question text, answer bytes, actor or receipt content.
+type ParkRecord struct {
+	Root  ID
+	Node  ID
+	Token uint64
+	Seq   uint64
+	// Kind is the accepted park event type (park_published, ...).
+	Kind  string
+	Phase park.Phase
 }
 
 // Result is what an executor reports once an execution has stopped.

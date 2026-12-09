@@ -74,7 +74,8 @@ func coreTestInvariant(t *testing.T, e *Engine, tr Transition) {
 	groups := map[string]int{}
 	for _, n := range e.nodes {
 		if n.task != nil {
-			if n.view.State.Active() {
+			// Ledgers count CHARGED leaves: an uncharged parked leaf (post-Y W/A) stays State.Active but matches no ledger entry; logical Counts.Active is unchanged - only the ledger oracle aligns with charged-unit accounting.
+			if n.view.State.Active() && (n.park == nil || n.park.Charged) {
 				active++
 				groups[n.task.Group]++
 			}

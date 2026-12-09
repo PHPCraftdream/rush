@@ -85,7 +85,7 @@ func TestCoreE8StaleDuplicateDeadlineAndCauseWinner(t *testing.T) {
 }
 
 func TestCoreEveryForbiddenEventField(t *testing.T) {
-	samples := Event{Root: "R", Parent: "R", Node: "R.1", Spec: coreTestBatch(ModeParallel, 0), Items: []Spec{coreTestTask("")}, Ref: "ref", Token: 1, Reason: RejectFailure, Op: ControlOpStop, Code: CodeStartFailed, Result: Result{State: StateCompleted}, Group: "g"}
+	samples := Event{Root: "R", Parent: "R", Node: "R.1", Spec: coreTestBatch(ModeParallel, 0), Items: []Spec{coreTestTask("")}, Ref: "ref", Token: 1, Reason: RejectFailure, Op: ControlOpStop, Code: CodeStartFailed, Result: Result{State: StateCompleted}, Group: "g", Seq: 1} // Seq nonzero so the sweep actually exercises a set park-lane field on non-park types; zero Seq is indistinguishable from omitted and would pass validly.
 	allowed := map[EventType][]string{
 		EventSubmit: {"Root", "Spec", "Ref"}, EventAdd: {"Parent", "Items", "Ref"}, EventStopRequested: {"Node"}, EventStarted: {"Node", "Token"}, EventStartRejected: {"Node", "Token", "Reason", "Code"}, EventSettled: {"Node", "Token", "Result"}, EventControlReported: {"Node", "Token", "Op", "Code"}, EventCapacityAvailable: {"Group"}, EventDeadlineExpired: {"Node", "Token"}, EventHostClosing: {}, EventRelease: {"Root"},
 	}
