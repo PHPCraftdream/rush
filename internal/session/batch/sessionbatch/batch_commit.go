@@ -11,25 +11,24 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
-// ErrBatchValueOverflow rejects uint64 Token/Sequence values at or above 2^63:
-// they cannot be stored in SQL INTEGER columns without truncation, so the
-// commit is refused before any DB write (documented sentinel).
+// ErrBatchValueOverflow rejects uint64 Token/Sequence values at or above 2^63
+// (SQL INTEGER truncation): the commit is refused before any DB write.
 var ErrBatchValueOverflow = errors.New("batch commit: uint64 value exceeds sql int64 range")
 
 // NewBatchCommitHook returns a RunnerConfig.CommitHook adapter. It maps one
 // accepted Transition into one BatchProjection per touched root inside ONE
 // store transaction (Submit: one atomic reservation-plus-view transaction).
-// It reads no unpublished Runner views, dispatches nothing, holds no locks
-// across writer I/O, never retries or reopens a faulted writer, and never
-// synthesizes terminal outcomes. Errors are returned as-is, unwrapped.
+// It reads no unpublished Runner views, dispatches nothing, never retries or
+// reopens a faulted writer, and never synthesizes terminal outcomes.
 func NewBatchCommitHook(store *BatchStore, id session.BatchCommitIdentity) func(context.Context, jobbatch.Transition) error {
 	// Closing stays sticky once a HostClosing transition has committed: later
-	// Settled settlements of interrupted tasks must also wake=0. Commits are
-	// serialized by the Runner, so a plain bool is safe.
+	// Settled settlements of interrupted tasks must also wake=0 (commits are
+	// serialized by the Runner, so a plain bool is safe).
 	closing := false
 	return func(ctx context.Context, t jobbatch.Transition) error {
 		activeIdentity, err := session.BatchFinalizationIdentityFromContext(ctx, id)
@@ -73,7 +72,6 @@ func batchCommitTransition(ctx context.Context, store *BatchStore, id session.Ba
 // exact root ID with its initial Changed views written by the same insert
 // (R5(a)). Live attach keys on (owner, tool_call_id=e.Ref) with the canonical
 // Spec hash; concurrent retries attach once, mismatches are refused.
-// Submit-closed logic rows persist in the same transaction.
 func batchCommitSubmit(ctx context.Context, store *BatchStore, id session.BatchCommitIdentity, t jobbatch.Transition) (retErr error) {
 	e := t.Event
 	// P1-1: the reservation's owner_session_id REFERENCES sessions(id), so
@@ -153,8 +151,7 @@ func batchCommitSpecHash(s jobbatch.Spec) string {
 
 // batchSpecNode maps one immutable accepted Spec onto reservation values.
 // Task kind, group, payload and timeout are reserved here because Changed
-// views never describe them (R5(e); existing columns task_kind, task_group,
-// task_payload and timeout_ns suffice — no schema change needed).
+// views never describe them (R5(e)); no schema change is needed.
 func batchSpecNode(s jobbatch.Spec) (BatchReservationNode, error) {
 	var v db.ReserveBatchNodeParams
 	var n BatchReservationNode
@@ -245,8 +242,8 @@ func batchCommitControlState(c jobbatch.ControlState) string {
 }
 
 // batchCommitProject groups Changed, Notices and the logic payload by root
-// into one BatchProjection inside one store transaction; Add appends subtrees
-// at accepted parent ordinals inside Project without a root Reserve.
+// into one BatchProjection; Add appends subtrees at accepted parent ordinals
+// inside Project without a root Reserve.
 func batchCommitProject(ctx context.Context, store *BatchStore, id session.BatchCommitIdentity, closing bool, t jobbatch.Transition) (retErr error) {
 	e := t.Event
 	groups := make(map[jobbatch.ID]*BatchRootProjection)
@@ -349,6 +346,17 @@ func batchCommitProject(ctx context.Context, store *BatchStore, id session.Batch
 		}
 		group(n.Root).Notices = append(group(n.Root).Notices, notice)
 	}
+	// Park deltas project with the node rows: every durable question-phase
+	// delta rides the SAME root group and writer transaction as the node
+	// projection and the root sequence fence. Identifiers and the phase
+	// value only; no text, bytes or receipt content.
+	for _, rec := range t.Park {
+		if rec.Root == "" || rec.Node == "" {
+			return jobbatch.ErrInvalidEvent
+		}
+		g := group(rec.Root)
+		g.ParkRecords = append(g.ParkRecords, rec)
+	}
 	p := BatchProjection{Host: id.Host, RunnerID: id.Runner, Sequence: int64(t.Sequence)}
 	p.Checkpoint = &db.UpdateBatchRunnerCheckpointParams{
 		HostID: id.Host, RunnerID: id.Runner, Sequence: int64(t.Sequence),
@@ -397,8 +405,7 @@ type batchLogicRows struct {
 
 // batchCommitLogicRows maps a transition's durable logic payload onto store
 // rows; empty (legacy) inputs map to nil. Definitions and decisions are
-// detached copies produced by the engine at accept time; caller mutation of
-// the transition after Apply cannot change what lands here.
+// detached copies from accept time; caller mutation after Apply is inert.
 func batchCommitLogicRows(t *jobbatch.Transition) (*batchLogicRows, error) {
 	if len(t.Logic.Definitions) == 0 && len(t.Logic.Decisions) == 0 {
 		return nil, nil
@@ -472,9 +479,8 @@ func batchCommitFlag(b bool) int64 {
 }
 
 // batchNodeUpdate maps a NodeView onto ProjectBatchNodeParams (outcome via
-// batchCommitOutcomeState, batch_delivery_store.go). Envelope,
-// reference and child-session fields stay NULL: the SQL COALESCEs preserve
-// facts written outside the projection.
+// batchCommitOutcomeState). Envelope, reference and child-session fields stay
+// NULL: the SQL COALESCEs preserve facts written outside the projection.
 func batchNodeUpdate(v jobbatch.NodeView) (db.ProjectBatchNodeParams, error) {
 	token, err := batchCommitUint64(v.Token)
 	if err != nil {
@@ -498,10 +504,9 @@ func batchNodeUpdate(v jobbatch.NodeView) (db.ProjectBatchNodeParams, error) {
 	return p, nil
 }
 
-// batchCommitNotice maps one selected Notice. The ordinal is the Notice's
-// position in Transition.Notices, never a structural node ordinal.
-// Host-closing notices never wake; every other selected notice is pending
-// delivery with wake=1 (exactly the Runner's selection, never reconstructed).
+// batchCommitNotice maps one selected Notice; the ordinal is the Notice's
+// position in Transition.Notices, never a structural node ordinal. Host-
+// closing notices never wake; every other selected notice is pending wake=1.
 func batchCommitNotice(n jobbatch.Notice, ordinal int, closing bool) (db.SelectBatchNodeNoticeParams, error) {
 	p := db.SelectBatchNodeNoticeParams{
 		NodeID:            string(n.Node),
@@ -538,8 +543,8 @@ type batchCommitEnvelope struct {
 // RootID that already exists as a node row — e.g. a live root reached under a
 // DIFFERENT ToolCallID, or under a DIFFERENT owner — must surface
 // ErrBatchProjectionConflict before the insert, never a raw uniqueness error.
-// Node IDs are globally unique, so the predicate is node_id alone: an
-// existing DESCENDANT id (e.g. "r1.1") is equally unusable as a fresh root.
+// Node IDs are globally unique, so node_id alone fences (a descendant id like
+// "r1.1" is equally unusable as a fresh root).
 func batchFreshRootFenceTx(ctx context.Context, tx *sql.Tx, root string) error {
 	var exists int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM batch_nodes WHERE node_id = ?)`,
@@ -555,7 +560,7 @@ func batchFreshRootFenceTx(ctx context.Context, tx *sql.Tx, root string) error {
 // batchAttachMismatch joins the typed attach-mismatch sentinel with
 // session.ErrBatchProjectionConflict so a CHECKPOINT-BEARING attached
 // reservation satisfies both contracts via errors.Is; nil-checkpoint
-// reservations keep the bare typed sentinel (existing API behavior).
+// reservations keep the bare typed sentinel.
 func batchAttachMismatch(p BatchReservation, err error) error {
 	if p.Checkpoint == nil {
 		return err
@@ -569,12 +574,10 @@ func batchAttachMismatch(p BatchReservation, err error) error {
 // lookup keys), same host/runner/input_hash (the attach checks), the same
 // root (the p.RootID-vs-live-root replay fence below), and the checkpoint's
 // own HostID/RunnerID exactly equal to the reservation identity (fenced
-// BEFORE the statement, so a foreign-identity checkpoint can never INSERT via
-// the upsert) — whose
-// stored checkpoint sequence, read in the SAME tx, is >= the attempted one;
-// a missing stored row is a conflict, never an implicit zero. Any other row
-// count, identity mismatch, or genuine statement/read error propagates as
-// itself: the no-op path can never mask a failed UPDATE.
+// BEFORE the statement) — whose stored checkpoint sequence, read in the SAME
+// tx, is >= the attempted one; a missing stored row is a conflict, never an
+// implicit zero. Any other row count, identity mismatch, or genuine error
+// propagates as itself: the no-op path can never mask a failed UPDATE.
 func batchReserveCheckpointTx(ctx context.Context, tx *sql.Tx, q *db.Queries, p BatchReservation, live db.BatchNode, attached bool) error {
 	// Identity fence BEFORE any SQL: a checkpoint naming a different
 	// host/runner must never reach the table — the upsert would INSERT a
@@ -692,8 +695,7 @@ store-generated-UUID behavior, and every existing caller's observable behavior
 is unchanged. No new tests here; the second worker owns acceptance tests.
 */
 
-// Typed bind failures. Every one fails closed: the child session must not
-// start, and the task-node row is left untouched.
+// Typed bind failures: all fail closed; the task-node row stays untouched.
 var (
 	ErrBatchBindNodeUnknown     = errors.New("batch bind: task node not found") // no task node under this (owner, root, node); covers a foreign owner
 	ErrBatchBindForeignIdentity = errors.New("batch bind: node held by another host or runner incarnation")
@@ -711,18 +713,15 @@ var (
 // immutable linkage columns child_session_id and updated_at — never state,
 // cause, outcome, admission, notices or any sequence column — so the host
 // event loop stays the single terminal authority and the projection SQL's
-// COALESCE (ProjectBatchNode) preserves the link across later NULL
-// projections instead of clearing it.
+// COALESCE preserves the link across later NULL projections.
 //
 // The write is fenced on the full reservation identity: owner session, host,
-// Runner incarnation, root, node, kind='task', incarnation token, a live
-// node state ('starting'/'running'), a live root ('pending'/'starting'/
-// 'running', not history-voided), and a child session row whose
-// parent_session_id names the owning session. The bind legitimately
-// precedes the started announcement. Rebinding the SAME child is
-// idempotent; a different child fails with ErrBatchBindChildConflict, and
-// any zero-row fenced update after a passing classification is
-// ErrBatchBindLostUpdate: both fail closed.
+// Runner incarnation, root, node, kind='task', incarnation token, a live node
+// state ('starting'/'running'), a live root ('pending'/'starting'/'running',
+// not history-voided), and a child session whose parent_session_id names the
+// owner. Rebinding the SAME child is idempotent; a different child fails with
+// ErrBatchBindChildConflict, and any zero-row fenced update after a passing
+// classification is ErrBatchBindLostUpdate: both fail closed.
 func (s *BatchStore) BatchBindChildSession(ctx context.Context, owner, host, runner, root, node string, token uint64, child string) (retErr error) {
 	if token >= batchCommitInt63 {
 		return ErrBatchValueOverflow
@@ -838,4 +837,42 @@ WHERE owner_session_id = ? AND host_id = ? AND runner_id = ?
 		return ErrBatchBindLostUpdate
 	}
 	return nil
+}
+
+// batchParkInputs maps a park record kind onto its L-table input ("expire"
+// is the engine deadline path's raw X edge).
+var batchParkInputs = map[string]park.Input{
+	string(jobbatch.EventParkPublished):    park.InputPublish,
+	string(jobbatch.EventParkAcknowledged): park.InputAck,
+	string(jobbatch.EventAnswerAccepted):   park.InputAccept,
+	string(jobbatch.EventAnswerConsumed):   park.InputConsume,
+	string(jobbatch.EventQuestionExpired):  park.InputExpire,
+	string(park.InputExpire):               park.InputExpire,
+	string(park.InputCancel):               park.InputCancel,
+}
+
+// batchParkExitClosures appends ONE exit_confirmed row per node updated
+// TERMINALLY in this transition whose derived final image is still
+// charged/unquiesced (a live C to starting never closes): the terminal node
+// row settles the held unit, reusing the node's last delta identity.
+func batchParkExitClosures(root string, terminal map[string]bool, attempts map[string]park.Attempt,
+	preTok, preSeq map[string]uint64, seed func(string) error,
+	validate func(string, string, park.Attempt) error,
+	rows []db.BatchParkImageRow,
+) ([]db.BatchParkImageRow, error) {
+	for node := range terminal {
+		if err := seed(node); err != nil {
+			return rows, err
+		}
+		a := attempts[node]
+		if !a.Charged || a.Quiesced || a.Phase == "" {
+			continue // Already a terminal-confirmed image (or no attempt).
+		}
+		a.Charged, a.Quiesced = false, true
+		if err := validate(node, "exit_confirmed", a); err != nil {
+			return rows, err
+		}
+		rows = append(rows, db.BatchParkImageRow{NodeID: node, Token: int64(preTok[node]), Seq: int64(preSeq[node]), Kind: "exit_confirmed", State: db.BatchParkImageState{Phase: string(a.Phase), QuestionToken: int64(a.QuestionToken), Charged: false, Quiesced: true}})
+	}
+	return rows, nil
 }
