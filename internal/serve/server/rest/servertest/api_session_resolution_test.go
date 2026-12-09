@@ -82,6 +82,7 @@ func TestResolvePinnedRouteVisibilityBeforeClass(t *testing.T) {
 		{"listPermissions", "", 0},
 		{"answerPermission", "", 0},
 		{"createSession", "", http.StatusForbidden},
+		{"addBatchItems", "", http.StatusForbidden},
 		{"unmapped", "pinned", http.StatusForbidden},
 	}
 	for _, tc := range cases {

@@ -5,7 +5,9 @@ is no legacy runtime and no selector variable. Active persistence is
 `.rush/rush_store_v1.db`, initialized from one embedded initial migration. A
 one-time import from untouched `.rush/rush.db` occurs before destination open.
 
-## Runtime behavior, controls, and rollout
+## Served logic intake
+
+REST batch creation, token-scoped REST Add and typed WebSocket `batch_add` accept the P1 leaf members `id`, `needs` and `if`. REST Add is `POST /batches/{root}/nodes/{node}/add` with a nonempty external item array; URL node IDs select the physical target, authored IDs are only sibling metadata. Existing definitions and appended fragment items are compiled as one sibling graph. Logic names address only siblings in the same parent. Later-lane spellings remain rejected with a typed `not_yet_available` diagnostic.
 
 Import durable history, settings, queues and schedules; discard old and
 preparation-era execution/control state rather than resuming it. Existing

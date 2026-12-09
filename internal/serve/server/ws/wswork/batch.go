@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/server/hub"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
@@ -54,23 +55,27 @@ type batchDeliveryWire struct {
 // conservative probe verdict ("alive"|"dead"|"unknown"), never a guess:
 // "unknown" keeps the whole snapshot incomplete.
 type batchNodeWire struct {
-	NodeID         string `json:"nodeID"`
-	ParentID       string `json:"parentID"`
-	Kind           string `json:"kind"`
-	TaskKind       string `json:"taskKind"`
-	ToolCallID     string `json:"toolCallID"`
-	State          string `json:"state"`
-	Cause          string `json:"cause"`
-	Ordinal        int64  `json:"ordinal"`
-	Depth          int    `json:"depth"`
-	ChildSessionID string `json:"childSessionID"`
-	Host           string `json:"host"`
-	OutcomeCode    string `json:"outcomeCode"`
-	OutcomeSummary string `json:"outcomeSummary"`
-	OutcomeRef     string `json:"outcomeRef"`
-	HeldQuestion   string `json:"heldQuestion,omitempty"`
-	NoticeSelected bool   `json:"noticeSelected"`
-	NoticeState    string `json:"noticeState,omitempty"`
+	NodeID         string   `json:"nodeID"`
+	ParentID       string   `json:"parentID"`
+	Kind           string   `json:"kind"`
+	TaskKind       string   `json:"taskKind"`
+	ToolCallID     string   `json:"toolCallID"`
+	State          string   `json:"state"`
+	Cause          string   `json:"cause"`
+	Ordinal        int64    `json:"ordinal"`
+	Depth          int      `json:"depth"`
+	ChildSessionID string   `json:"childSessionID"`
+	Host           string   `json:"host"`
+	OutcomeCode    string   `json:"outcomeCode"`
+	OutcomeSummary string   `json:"outcomeSummary"`
+	OutcomeRef     string   `json:"outcomeRef"`
+	ItemID         string   `json:"itemID,omitempty"`
+	Needs          []string `json:"needs,omitempty"`
+	If             *string  `json:"if,omitempty"`
+	DecisionReason string   `json:"decisionReason,omitempty"`
+	HeldQuestion   string   `json:"heldQuestion,omitempty"`
+	NoticeSelected bool     `json:"noticeSelected"`
+	NoticeState    string   `json:"noticeState,omitempty"`
 }
 
 // batchRootWire is one live (nonterminal) root of the requested session's
@@ -113,13 +118,10 @@ type batchCompletionWire struct {
 
 // batchWorkSnapshotWire is both the session_batch_work push and the
 // get_session_batch_work reply (V: 1). Complete=false means the read was
-// partial (host unknown, chunk failed, depth overflow, root-history read
-// failed): clients must MERGE such a snapshot into the previous one, never
-// replace. Completions are keyed by root_id (roots) or (root_id, node_id)
-// (nodes inside live roots); a terminal root is carried exactly once per
-// snapshot, and a reload re-reads it from the structured store — never
-// from message prose. Root completions carry the root's toolCallID so the
-// web can join without legacy prose metadata.
+// partial: clients must MERGE it into the previous snapshot, never replace.
+// Completions are keyed by root_id (roots) or (root_id, node_id) (nodes in
+// live roots); a terminal root is carried once per snapshot and a reload
+// re-reads it from the structured store. Root completions carry toolCallID.
 type batchWorkSnapshotWire struct {
 	V           int                   `json:"v"`
 	SessionID   string                `json:"sessionID"`
@@ -175,6 +177,25 @@ type Seams struct {
 	IsOwnHost        func() func(string) bool
 	PendingQuestions func() func(context.Context, *appPkg.App, []string) (map[string]sessionnotice.ChildQuestion, bool)
 	AddForWeb        func() func(context.Context, *appPkg.App, string, string, []jobbatch.Spec) error
+	// LogicImage overrides the durable author-logic image read; the
+	// production default reads the stored image once per root snapshot.
+	LogicImage func() func(context.Context, *appPkg.App, string, string) (db.BatchLogicImage, error)
+}
+
+// logicImageFor resolves the author-logic read: the seam override when set,
+// otherwise the production read of the stored image (a nil App reads empty).
+func (s Seams) logicImageFor() func(context.Context, *appPkg.App, string, string) (db.BatchLogicImage, error) {
+	if s.LogicImage != nil {
+		if provider := s.LogicImage(); provider != nil {
+			return provider
+		}
+	}
+	return func(ctx context.Context, a *appPkg.App, owner, root string) (db.BatchLogicImage, error) {
+		if a == nil || a.DB == nil {
+			return db.BatchLogicImage{}, nil
+		}
+		return db.New(a.DB()).ReadBatchLogicImage(ctx, owner, root)
+	}
 }
 
 // batchHostString maps a probe verdict to the wire's host vocabulary.
@@ -243,12 +264,10 @@ func batchCollectRows(ctx context.Context, src BatchNodeSource, sessionID string
 	return rowsByOwner, visited, complete
 }
 
-// buildBatchWorkSnapshot assembles the v:1 snapshot for one session's
-// delegation tree from the live-node read plus conservative host probes.
+// buildBatchWorkSnapshot assembles the v:1 snapshot for one session's tree.
 // Conservative rules mirror the session reader: an unknown host, a failed
-// chunk, a missing root row, or a depth overflow all force Complete=false
-// while still carrying whatever roots WERE read — an incomplete snapshot
-// never drops live work, it only downgrades certainty.
+// chunk, a missing root row, or a depth overflow forces Complete=false while
+// still carrying whatever roots WERE read — certainty downgrades, never drops.
 func buildBatchWorkSnapshot(ctx context.Context, a *appPkg.App, sessionID string, seams Seams) batchWorkSnapshotWire {
 	return buildBatchWorkSnapshotWith(ctx, a, sessionID, seams)
 }
@@ -378,6 +397,23 @@ func buildBatchWorkSnapshotWith(ctx context.Context, a *appPkg.App, sessionID st
 		if wire.Host == "unknown" {
 			rootComplete = false
 		}
+		// The durable author-logic image is read ONCE per root snapshot, never
+		// once per node. A read fault is conservative: the root's metadata is
+		// omitted and the snapshot is marked incomplete (the client merges,
+		// never replaces) — never silently served as unguarded.
+		logicImage, logicErr := seams.logicImageFor()(ctx, a, rootRow.OwnerSessionID, rootRow.RootID)
+		if logicErr != nil {
+			rootComplete = false
+			logicImage = db.BatchLogicImage{}
+		}
+		definitions := make(map[string]db.BatchLogicDefinitionRow, len(logicImage.Definitions))
+		for _, item := range logicImage.Definitions {
+			definitions[item.NodeID] = item
+		}
+		decisions := make(map[string]db.BatchLogicDecisionRow, len(logicImage.Decisions))
+		for _, decision := range logicImage.Decisions {
+			decisions[decision.NodeID] = decision
+		}
 		for _, n := range nodes {
 			st := statusOf(n.HostID)
 			if st == session.HostStatusUnknown {
@@ -418,6 +454,16 @@ func buildBatchWorkSnapshotWith(ctx context.Context, a *appPkg.App, sessionID st
 				NoticeState:    n.NoticeState.String,
 				HeldQuestion:   heldQuestion(question, held),
 			}
+			if item, ok := definitions[n.NodeID]; ok {
+				node.ItemID = item.Name
+				_ = json.Unmarshal([]byte(item.NeedsJSON), &node.Needs)
+				if item.IfSource != nil {
+					node.If = item.IfSource
+				}
+			}
+			if decision, ok := decisions[n.NodeID]; ok {
+				node.DecisionReason = decision.Reason
+			}
 			wire.Nodes = append(wire.Nodes, node)
 			if batchTerminal(n.State) {
 				snap.Completions = append(snap.Completions, batchCompletionWire{
@@ -450,18 +496,13 @@ func buildBatchWorkSnapshotWith(ctx context.Context, a *appPkg.App, sessionID st
 // child sessions (matches batchCollectRows's delegation depth).
 const batchHistoryDepth = 16
 
-// batchRootCompletions reads the TERMINAL root rows reachable from the
-// live walk's visited sessions and maps each to one completion keyed by
-// root_id (a reused tool_call_id is a DIFFERENT incarnation with its own
-// root_id, so two reused ids stay distinct). The live walk's SQL excludes
-// terminal roots, so a completed delegation child would never be visited —
-// the read is a bounded BFS instead: each TERMINAL root's completion is
-// added, then its node rows are read (BatchLevelNodes) and the child
-// sessions they name form the next owner frontier. Depth is capped at
-// batchHistoryDepth; owner and root_id cycle guards stop re-reads.
-// Duplicates — the same root read twice — collapse: exactly one completion
-// per root_id. ok=false when any read failed; the completions that WERE
-// read are still returned (a failure downgrades, never drops).
+// batchRootCompletions reads the TERMINAL root rows reachable from the live
+// walk's visited sessions, one completion per root_id (a reused tool_call_id
+// is a DIFFERENT incarnation). The walk's SQL excludes terminal roots, so
+// this bounded BFS adds each terminal root's completion, reads its node rows
+// (BatchLevelNodes) and uses the child sessions as the next owner frontier,
+// depth-capped at batchHistoryDepth with owner/root_id cycle guards. ok=false
+// when any read failed; completions that WERE read are still returned.
 func batchRootCompletions(ctx context.Context, src BatchNodeSource, visited []string) (comps []batchCompletionWire, ok bool) {
 	comps = []batchCompletionWire{}
 	ok = true
@@ -595,12 +636,80 @@ type batchControlResult struct {
 	OK        bool   `json:"ok"`
 }
 
+// BatchControlPayload is the public typed control envelope. Items contain
+// typed Task/Batch specs; task leaves support id, needs, and if.
 type batchControlPayload struct {
-	SessionID string          `json:"sessionID"`
-	RootID    string          `json:"rootID"`
-	NodeID    string          `json:"nodeID"`
-	WaitMS    int             `json:"waitMS,omitempty"`
-	Items     []jobbatch.Spec `json:"items,omitempty"`
+	SessionID string            `json:"sessionID"`
+	RootID    string            `json:"rootID"`
+	NodeID    string            `json:"nodeID"`
+	WaitMS    int               `json:"waitMS,omitempty"`
+	Items     []json.RawMessage `json:"items,omitempty"`
+}
+
+// parseBatchControlItems preserves the public task-item shape and compiles P1
+// logic before App.BatchAdd, recursively through nested typed batches.
+// Parent/root/ACL checks remain in batchControlAdd.
+func parseBatchControlItems(raw []json.RawMessage) ([]jobbatch.Spec, error) {
+	if len(raw) > 64 {
+		return nil, errors.New("batch add exceeds the 64-node API limit")
+	}
+	return decodeBatchControlSpecs(raw, 1)
+}
+
+// decodeBatchControlSpecs validates every raw typed shape before struct decode
+// and compiles P1 id/needs/if at every depth, so a nested batch item never
+// loses its logic to a plain jobbatch.BatchSpec decode. Each item is first
+// checked as a typed wrapper: exactly one of task or batch, no unknown,
+// wrong-case or duplicate members at the wrapper or on nested batch
+// containers, and P1 keys only on task leaves — nothing the struct decode
+// would silently drop survives validation.
+func decodeBatchControlSpecs(raw []json.RawMessage, depth int) ([]jobbatch.Spec, error) {
+	if depth > 3 {
+		return nil, errors.New("batch add exceeds the depth limit")
+	}
+	items := make([]jobbatch.Spec, 0, len(raw))
+	for _, encoded := range raw {
+		if err := agent.ValidateBatchTypedControlItem(encoded); err != nil {
+			return nil, err
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			return nil, err
+		}
+		taskFields, hasTask := fields["task"]
+		batchFields, hasBatch := fields["batch"]
+		if hasTask == hasBatch {
+			return nil, errors.New("batch add item must be exactly one task or batch")
+		}
+		if hasTask {
+			spec, err := agent.ParseBatchTypedLogicTask(taskFields)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, spec)
+			continue
+		}
+		var typed struct {
+			Mode        string            `json:"mode"`
+			OnFail      jobbatch.OnFail   `json:"on_fail,omitempty"`
+			Notify      jobbatch.Notify   `json:"notify,omitempty"`
+			MaxParallel int               `json:"max_parallel,omitempty"`
+			Items       []json.RawMessage `json:"items,omitempty"`
+		}
+		if err := json.Unmarshal(batchFields, &typed); err != nil {
+			return nil, err
+		}
+		mode := jobbatch.Mode(typed.Mode)
+		if mode != jobbatch.ModeParallel && mode != jobbatch.ModeSequential {
+			return nil, errors.New("batch add nested batch mode must be parallel or sequential")
+		}
+		children, err := decodeBatchControlSpecs(typed.Items, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: mode, OnFail: typed.OnFail, Notify: typed.Notify, MaxParallel: typed.MaxParallel, Items: children}})
+	}
+	return items, nil
 }
 
 // defaultBatchAddForWeb preserves the public App boundary while allowing focused
@@ -711,8 +820,15 @@ func batchControlStop(ctx context.Context, a *appPkg.App, c *hub.Client, msg wir
 }
 
 func batchControlAdd(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, p batchControlPayload, addProvider func() func(context.Context, *appPkg.App, string, string, []jobbatch.Spec) error) {
-	if p.RootID == "" || p.NodeID == "" || len(p.Items) == 0 {
-		batchControlReply(c, msg, p, "rootID, nodeID and nonempty items required", false)
+	// Address identity comes only from rootID/nodeID and the session ACL. The
+	// author ID in task metadata is never looked up as a target.
+	items, parseErr := parseBatchControlItems(p.Items)
+	if p.RootID == "" || p.NodeID == "" || len(items) == 0 || parseErr != nil {
+		message := "rootID, nodeID and nonempty valid items required"
+		if parseErr != nil {
+			message = parseErr.Error()
+		}
+		batchControlReply(c, msg, p, message, false)
 		return
 	}
 	fac, err := a.BatchCLIStore()
@@ -736,7 +852,7 @@ func batchControlAdd(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 			addForWeb = provider
 		}
 	}
-	if err := addForWeb(ctx, a, identity.Root, nodeID, p.Items); err != nil {
+	if err := addForWeb(ctx, a, identity.Root, nodeID, items); err != nil {
 		batchControlReply(c, msg, p, err.Error(), false)
 		return
 	}
@@ -753,18 +869,12 @@ func batchControlHostProbe(dataDir string) session.BatchHostProbe {
 	}
 }
 
-// The flat Commands/Agents live-work projection remains on its existing wire
-// and is now built from batch_nodes by handlers_livework_batch.go. Its
-// incomplete-read marker prevents replacing previously shown work with a
-// partial snapshot. H5 may retire this compatibility surface.
-//
-// Structured replacement:
-//   - Push "session_batch_work" (EventSessionBatchWork) and request
-//     "get_session_batch_work" (CmdGetSessionBatchWork), both carrying
-//     batchWorkSnapshotWire (v: 1): batch_nodes trees, counts, delivery state,
-//     and structured completions.
-//   - The web store merges incomplete snapshots and replaces complete ones.
-//
-// Left open:
-//   - R15b: hierarchy renderer, output/held-input controls on batch nodes.
+// The flat Commands/Agents live-work projection remains on its existing wire,
+// now built from batch_nodes by handlers_livework_batch.go; its incomplete-read
+// marker prevents replacing shown work with a partial snapshot (H5 may retire).
+// Structured replacement: push/request "session_batch_work" /
+// "get_session_batch_work" (batchWorkSnapshotWire v:1: trees, counts, delivery
+// state, structured completions); the web store merges incomplete and replaces
+// complete snapshots. Left open: R15b hierarchy renderer, output/held-input
+// controls on batch nodes.
 type batchDoc struct{}

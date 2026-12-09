@@ -156,11 +156,16 @@ func ParseBatchExternalSpecJSONWithAgentDepth(raw []byte, trusted int) (jobbatch
 	return parseBatchExternalSpecJSON(raw, true, trusted, false)
 }
 
-// ParseBatchExternalSpecJSONWithLogic is the CLI-LOGIC intake: it enables
-// the P1 `id`/`needs`/`if` members on task leaves for the whole-batch and
-// Add-fragment CLI entries. The served intake keeps the plain parser.
+// ParseBatchExternalSpecJSONWithLogic enables P1 structural fields for
+// CLI whole-batch and fragment intakes.
 func ParseBatchExternalSpecJSONWithLogic(raw []byte) (jobbatch.Spec, error) {
 	return parseBatchExternalSpecJSON(raw, false, DefaultAgentDepth, true)
+}
+
+// ParseBatchExternalSpecJSONWithAgentDepthAndLogic enables P1 logic fields
+// for a served intake while retaining the caller's trusted agent-depth cap.
+func ParseBatchExternalSpecJSONWithAgentDepthAndLogic(raw []byte, trusted int) (jobbatch.Spec, error) {
+	return parseBatchExternalSpecJSON(raw, true, trusted, true)
 }
 
 func parseBatchExternalSpecJSON(raw []byte, withTrustedDepth bool, trusted int, allowLogic bool) (jobbatch.Spec, error) {
@@ -273,4 +278,51 @@ func ParseTimeoutParam(toolName, input string) (*TimeoutIntent, error) {
 		Seconds:  seconds,
 		Duration: time.Duration(seconds) * time.Second,
 	}, nil
+}
+
+// typedLogicTask mirrors the typed WebSocket task leaf: the public jobbatch
+// TaskSpec shape plus the P1 id/needs/if members a struct decode would
+// silently drop.
+type typedLogicTask struct {
+	Kind    string          `json:"kind"`
+	Group   string          `json:"group,omitempty"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+	Timeout time.Duration   `json:"timeout,omitempty"`
+	ID      *string         `json:"id,omitempty"`
+	Needs   []string        `json:"needs,omitempty"`
+	If      *string         `json:"if,omitempty"`
+}
+
+// ParseTypedLogicTask validates one typed task object (P1 fields, later-lane
+// refusals as typed diagnostics; the typed timeout spelling keeps its original
+// support) and compiles id/needs/if into a logic-bearing Spec. A leaf without
+// P1 members decodes as a plain task.
+func ParseTypedLogicTask(raw []byte) (jobbatch.Spec, error) {
+	if err := ValidateTypedLogicRaw(raw); err != nil {
+		return jobbatch.Spec{}, err
+	}
+	var task typedLogicTask
+	if err := json.Unmarshal(raw, &task); err != nil {
+		return jobbatch.Spec{}, err
+	}
+	if task.Kind == "" {
+		return jobbatch.Spec{}, errors.New("typed batch task requires kind")
+	}
+	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{Kind: task.Kind, Group: task.Group, Payload: task.Payload, Timeout: task.Timeout}}
+	if task.ID != nil || task.Needs != nil || task.If != nil {
+		name, source := "", ""
+		if task.ID != nil {
+			name = *task.ID
+		}
+		if task.If != nil {
+			source = *task.If
+		}
+		logic, err := jobbatch.LogicLeaf(name, source, task.Needs...)
+		if err != nil {
+			return jobbatch.Spec{}, err
+		}
+		logic.Task.Kind, logic.Task.Group, logic.Task.Payload, logic.Task.Timeout = task.Kind, task.Group, task.Payload, task.Timeout
+		spec = logic
+	}
+	return spec, nil
 }

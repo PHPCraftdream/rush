@@ -19,7 +19,7 @@ const (
 // allowed here.
 var batchOnlyOperations = map[string]bool{
 	"createBatch": true, "createTask": true, "getBatch": true, "getBatchNode": true,
-	"stopBatch": true, "stopBatchNode": true, "answerBatchQuestion": true,
+	"stopBatch": true, "stopBatchNode": true, "addBatchItems": true, "answerBatchQuestion": true,
 }
 
 // resolveBatchOnlyRoute is the REST rule for a batch-only principal (a token
@@ -142,6 +142,7 @@ var restSessionResolution = map[string]sessionResolution{
 	// Batch intake belongs to unpinned and batch-bound tokens: a session pin never reaches it.
 	"createBatch": {"", "deny"}, "createTask": {"", "deny"}, "getBatch": {"", "deny"},
 	"getBatchNode": {"", "deny"}, "stopBatch": {"", "deny"}, "stopBatchNode": {"", "deny"}, "answerBatchQuestion": {"", "deny"},
+	"addBatchItems": {"", "deny"},
 }
 
 // resolvePinnedRoute applies the same fail-closed visibility/class ordering to

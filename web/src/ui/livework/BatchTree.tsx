@@ -249,6 +249,10 @@ class BatchNode extends AntiHookComponent<IBatchNodeProps, IBatchNodeState> {
           </button>
           <button type="button" disabled={!!busy} onClick={this.onOutput}>Output</button>
         </div>
+        {node.itemID && <div className="ml-4 text-text-subtle">ID: {node.itemID}</div>}
+        {node.needs?.length ? <div className="ml-4 text-text-subtle">Needs: {node.needs.join(", ")}</div> : null}
+        {node.if && <div className="ml-4 text-text-subtle">If: {node.if}</div>}
+        {node.decisionReason && <div className="ml-4 text-text-subtle">Decision: {node.decisionReason}</div>}
         {node.outcomeSummary && <div className="ml-4 text-text-subtle">{node.outcomeSummary}</div>}
         {node.heldQuestion && (
           <div

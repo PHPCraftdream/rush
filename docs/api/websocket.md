@@ -59,6 +59,10 @@ This table reflects every entry in `internal/serve/server/hub/scope.go` (`comman
 | `initialize_project` | admin | `add_custom_provider` | admin |
 | `update_custom_provider` | admin | | |
 
+REST batch Add is available at `POST /batches/{root}/nodes/{node}/add`; it is separate from this WebSocket `batch_add` command. A batch-only token may call the REST route, but its WebSocket `batch_add` is denied (`forbidden: batch-only`). `batch_add` takes `{sessionID, rootID, nodeID, items}`.
+
+Each item is a typed jobbatch task or batch; task leaves may carry optional `id`, `needs` and `if` fields. For example: `{"sessionID":"s","rootID":"r","nodeID":"r.1","items":[{"task":{"kind":"controlled","payload":{"tool":"view","input":{"file_path":"README.md"}},"id":"report","needs":["check"],"if":"success()"}}]}`. The author `id` is sibling metadata and never a batch-control address; `nodeID` is the physical target. Invalid graph references are rejected by batch admission.
+
 On external listeners, admin commands additionally require listener `allow_admin`. Non-admin clients do not receive `mcp_state` events; the filter permits them only when both admin scope and listener admin enablement are present. Other event types are not withheld by this specific event filter. The `get_logs` command is admin-only because logs may contain prompts. The `config` event (the `get_config` reply and every config broadcast) omits `cwd`, `contextPaths` and `skillsPaths`, which expose this machine's filesystem layout, for tokens without the `config` scope (`read` and `run`); `config` and `admin` tokens receive them.
 
 The serve connection cap is per token; token revocation/expiry closes the WebSocket with policy close code 1008. Authentication and upgrade failures use HTTP rejection (not a WebSocket close code). The UI listener is distinct and retains its existing behavior.

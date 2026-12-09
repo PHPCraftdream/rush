@@ -551,6 +551,11 @@ func wsworkSeams() wswork.Seams {
 				return batchAddForWeb(ctx, a, root, node, items)
 			}
 		},
+		LogicImage: func() func(context.Context, *appPkg.App, string, string) (db.BatchLogicImage, error) {
+			return func(ctx context.Context, a *appPkg.App, owner, root string) (db.BatchLogicImage, error) {
+				return batchLogicImageFor(ctx, a, owner, root)
+			}
+		},
 	}
 }
 
@@ -617,6 +622,15 @@ var (
 	// validation/argument tests; production always delegates to App.BatchAdd.
 	batchAddForWeb = func(ctx context.Context, a *appPkg.App, root, node string, items []jobbatch.Spec) error {
 		return a.BatchAdd(ctx, root, node, items)
+	}
+	// batchLogicImageFor is the durable author-logic read the batch-work
+	// snapshot uses ONCE per root; production reads the stored image, tests
+	// may fake it.
+	batchLogicImageFor = func(ctx context.Context, a *appPkg.App, owner, root string) (db.BatchLogicImage, error) {
+		if a == nil || a.DB == nil {
+			return db.BatchLogicImage{}, nil
+		}
+		return db.New(a.DB()).ReadBatchLogicImage(ctx, owner, root)
 	}
 )
 
