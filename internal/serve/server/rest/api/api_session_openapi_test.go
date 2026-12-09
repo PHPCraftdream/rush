@@ -31,6 +31,11 @@ func TestSessionOpenAPIContract(t *testing.T) {
 		{"/runs/{id}/cancel", "post", "cancelRun", "202", map[string]bool{"id": true}},
 		{"/sessions/{id}/inject", "post", "injectMessage", "202", map[string]bool{"id": true}},
 		{"/batches/{root}/nodes/{node}/add", "post", "addBatchItems", "202", map[string]bool{"root": true, "node": true}},
+		{"/batches", "post", "createBatch", "202", map[string]bool{"Idempotency-Key": false}},
+		{"/tasks", "post", "createTask", "202", map[string]bool{"Idempotency-Key": false}},
+		{"/batches/{root}/stop", "post", "stopBatch", "202", map[string]bool{"root": true}},
+		{"/batches/{root}/nodes/{node}/stop", "post", "stopBatchNode", "202", map[string]bool{"root": true, "node": true}},
+		{"/batches/{root}/nodes/{node}/answer", "post", "answerBatchQuestion", "202", map[string]bool{"root": true, "node": true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.operationID, func(t *testing.T) {
