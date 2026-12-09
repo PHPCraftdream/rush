@@ -261,7 +261,11 @@ func (e *Engine) validateParkEvent(ev Event) (*treeNode, error) {
 		// L4/L7: the sequence is engine-allocated and grows; no second
 		// question while one is unresolved (the L-table refuses W/A), and
 		// never after a stop intent (L9).
-		if ev.Seq != cur.Seq+1 || n.view.Cause != CauseNone {
+		// Open #1: EVERY publish requires an accepted attempt — the leaf's
+		// CURRENT admission must have returned Start (EventStarted), not
+		// merely dispatched; otherwise a second P between C and EventStarted
+		// would re-arm W under a not-yet-accepted continuation.
+		if ev.Seq != cur.Seq+1 || n.view.Cause != CauseNone || !n.accepted {
 			return invalid()
 		}
 		if e.closing {
@@ -342,6 +346,18 @@ func (e *Engine) applyPark(n *treeNode, ev Event, t *coreTransition) {
 	}
 	if effect == park.EffectReleaseUnit {
 		e.releaseUnit(n) // Y-only, exactly once (park.Release enforces it).
+	}
+	if effect == park.EffectReleaseUnit && out.Phase == park.PhaseResumed &&
+		!out.Charged && out.Quiesced && n.view.Cause != CauseNone {
+		// The containment Y of a charged R under a latched cause (stop or
+		// hard item deadline): the leaf now holds no unit and no
+		// unconfirmed physical activity, so it settles DIRECTLY to the
+		// cause state (L9/B5) — the Outcome code (e.g. task_deadline) was
+		// latched at expiry/deadline or by parkCancel — with no Cancelling
+		// wait and no extra stop command; the pending containment stop's
+		// report, if any, is stale against a terminal leaf.
+		n.parkResume = false // A stopped leaf's pending continuation never admits.
+		e.terminal(n, causeState(n.view.Cause), t)
 	}
 	if in == park.InputExpire && out.Charged {
 		// Expire while unconfirmed driver/claim activity still holds the
@@ -524,14 +540,45 @@ func (e *Engine) parkQuestionLive(id ID) bool {
 	return n != nil && n.park != nil && (n.park.Phase == park.PhaseWaiting || n.park.Phase == park.PhaseAnswered)
 }
 
-// parkAnswerSuperseded reports whether the leaf's park attempt carries an
-// unresolved W/A question: the parked attempt supersedes the suspended old
-// driver, so a completion/settlement it reports in this window is stale by
-// contract and must be ignored AND terminated by the Runner — never applied
-// as an EventSettled that would settle or overwrite the parked attempt
-// (finding 2: the gate covers BOTH W and A).
+// parkAnswerSuperseded reports whether the leaf's park attempt supersedes
+// the suspended old driver: an unresolved W/A question, or a charged X/K
+// disposition (finding: stale-completion policy extended past W/A), does.
+// A completion/settlement reported in either window is stale by contract
+// and must be ignored AND terminated by the Runner — never applied as an
+// EventSettled that would settle the parked attempt or beat the latched
+// task_deadline outcome (only the containment Y settles a charged X/K).
 func (e *Engine) parkAnswerSuperseded(id ID) bool {
-	return e.parkQuestionLive(id)
+	n := e.nodes[id]
+	if n == nil || n.park == nil {
+		return false
+	}
+	if n.park.Phase == park.PhaseWaiting || n.park.Phase == park.PhaseAnswered {
+		return true
+	}
+	// A charged R under a latched cause whose continuation Start has NOT
+	// returned (the leaf's current admission is not yet accepted) is a
+	// pre-return containment window: the continuation never began, only
+	// the containment Y may dispose it, so a completion reported here is
+	// stale by contract — dropped AND terminated, never applied as an
+	// EventSettled. Without this fence the report terminalizes the leaf
+	// before its Y (L10 then refuses the ack with ErrTerminal forever),
+	// while the Runner's Y quiescence barrier demands a physical report —
+	// the containment ack would be unreachable through real intake. An
+	// ACCEPTED continuation (Start returned) keeps the ordinary settlement:
+	// its completion is a real termination fact that settles the leaf.
+	if n.park.Phase == park.PhaseResumed && n.park.Charged && n.view.Cause != CauseNone && !n.accepted {
+		return true
+	}
+	return n.park.Phase.Disposition() && n.park.Charged
+}
+
+// parkDispositionCharged reports a charged X/K containment hold: new
+// Output/Inject pins are refused for the same reason as a live W/A — a pin
+// could keep the containment Y barrier blocked or attach to the doomed
+// execution.
+func (e *Engine) parkDispositionCharged(id ID) bool {
+	n := e.nodes[id]
+	return n != nil && n.park != nil && n.park.Phase.Disposition() && n.park.Charged
 }
 
 // parkTokenStale reports whether a completion token predates the leaf's

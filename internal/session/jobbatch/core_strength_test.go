@@ -629,6 +629,50 @@ func TestEngineParkCorrectionSemantics(t *testing.T) {
 			t.Fatalf("root summary %+v", tr.SettledRoots)
 		}
 	})
+	t.Run("containment-y-of-charged-r-under-cause-settles-directly", func(t *testing.T) {
+		// Stop latches CauseStop on the charged R (Cancelling + stop
+		// command); the containment Y then releases the unit and the
+		// uncharged, quiesced leaf settles DIRECTLY to the cause state in
+		// the SAME transition — no extra stop command, no Cancelling wait
+		// (L9/B5). The hard-deadline variant preserves task_deadline.
+		build := func(t *testing.T) (*Engine, ID, uint64, uint64) {
+			e := parkTestEngine(t, 2, nil)
+			token := parkTestLeaf(t, e, "a", "")
+			parkTestApply(t, e, parkTestEvent(EventParkPublished, "a.1", token, 1))
+			parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, "a.1", token, 1))
+			parkTestApply(t, e, parkTestEvent(EventAnswerAccepted, "a.1", token, 1))
+			tr := parkTestApply(t, e, parkTestEvent(EventAnswerConsumed, "a.1", token, 1))
+			// The admit loop armed the continuation under a NEW token.
+			if len(tr.Commands) != 1 || tr.Commands[0].Token == token {
+				t.Fatalf("continuation dispatch %+v", tr.Commands)
+			}
+			if a := e.nodes["a.1"].park; a.Phase != park.PhaseResumed || !a.Charged {
+				t.Fatalf("precondition: attempt %+v", a)
+			}
+			return e, "a.1", tr.Commands[0].Token, token
+		}
+		e, node, token, _ := build(t)
+		tr := parkTestApply(t, e, Event{Type: EventStopRequested, Node: node})
+		if v, _ := e.View(node); v.Cause != CauseStop || v.State != StateCancelling {
+			t.Fatalf("stop latch %+v", v)
+		}
+		tr = parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, node, token, 1))
+		if v, _ := e.View(node); v.State != StateCancelled || v.Cause != CauseStop || v.ControlPending {
+			t.Fatalf("direct settlement %+v", v)
+		}
+		if len(tr.Commands) != 0 {
+			t.Fatalf("extra stop command after Y: %+v", tr.Commands)
+		}
+		if e.active != 0 {
+			t.Fatalf("unit ledger after Y: %d", e.active)
+		}
+		e, node, token, _ = build(t)
+		parkTestApply(t, e, Event{Type: EventDeadlineExpired, Node: node, Token: token})
+		parkTestApply(t, e, parkTestEvent(EventParkAcknowledged, node, token, 1))
+		if v, _ := e.View(node); v.State != StateTimedOut || v.Outcome.Code != "task_deadline" {
+			t.Fatalf("hard deadline outcome %+v", v)
+		}
+	})
 	t.Run("ordinary-settle-disposes-unresolved-question", func(t *testing.T) {
 		// A settled leaf must not leave a stale W phase or a stale charge.
 		e := parkTestEngine(t, 2, nil)

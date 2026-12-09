@@ -142,6 +142,14 @@ func (r *Runner) handleRequest(q *runnerRequest) runnerAnswer {
 		return r.inspectRequest(q)
 	}
 	e := q.event
+	if isParkEvent(e.Type) {
+		// PARK physical Y barrier (owner loop, before any engine mutation):
+		// a Y whose suspended driver has not returned, or whose execution
+		// still holds pins, is refused without touching Engine state.
+		if err := r.parkBarrier(e); err != nil {
+			return runnerAnswer{err: err}
+		}
+	}
 	if e.Type == EventStopRequested {
 		v, err := r.lookup(e.Node)
 		if err != nil {
@@ -267,6 +275,20 @@ func (r *Runner) inspectRequest(q *runnerRequest) runnerAnswer {
 	if v.Kind != KindTask {
 		return runnerAnswer{err: ErrUnsupported}
 	}
+	if q.op == runnerRequestOutput || q.op == runnerRequestInject {
+		// PARK pin guard (finding 2, dormant): the guard must match the
+		// token the pin operation actually SELECTS (v above — the published
+		// view under a durable Runner). While an unresolved W/A question
+		// stands, a new pin could invalidate the Y quiescence barrier; and
+		// while a speculative C is applied but its commit/publication is
+		// still pending, the continuation's R phase is live while the
+		// selected token is still the stale pre-C published token, so the
+		// pin would attach to the OLD execution. Parked leaves refuse new
+		// pin operations; leaves without park state are byte-identical.
+		if r.engine.parkQuestionLive(q.node) || r.engine.parkTokenStale(q.node, v.Token) || r.engine.parkDispositionCharged(q.node) {
+			return runnerAnswer{err: ErrInvalidEvent}
+		}
+	}
 	if q.op == runnerRequestInject && (v.State.Terminal() || v.State == StateCancelling) {
 		return runnerAnswer{err: ErrTerminal}
 	}
@@ -296,6 +318,9 @@ func (r *Runner) inspectRequest(q *runnerRequest) runnerAnswer {
 
 func runnerCopySnapshot(s BatchView) BatchView {
 	s.Descendants = append([]NodeView(nil), s.Descendants...)
+	if len(s.ParkQuestions) > 0 {
+		s.ParkQuestions = append([]ParkRef(nil), s.ParkQuestions...)
+	}
 	return s
 }
 
