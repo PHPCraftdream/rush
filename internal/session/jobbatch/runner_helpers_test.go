@@ -214,6 +214,12 @@ func runtimeTestSubmit(t *testing.T, ctx context.Context, r *Runner, id ID, s Sp
 
 func runtimeTestRecord(t *testing.T, ctx context.Context, r *Runner, typ RecordType, id ID) Record {
 	t.Helper()
+	return runtimeTestRecordToken(t, ctx, r, typ, id, 0)
+}
+
+// runtimeTestRecordToken waits for the record of this attempt token (0: any token).
+func runtimeTestRecordToken(t *testing.T, ctx context.Context, r *Runner, typ RecordType, id ID, token uint64) Record {
+	t.Helper()
 	cursor := uint64(1)
 	for {
 		p, err := r.Events(ctx, cursor)
@@ -221,7 +227,7 @@ func runtimeTestRecord(t *testing.T, ctx context.Context, r *Runner, typ RecordT
 			t.Fatal(err)
 		}
 		for _, rec := range p.Records {
-			if rec.Type == typ && (id == "" || rec.Node == id) {
+			if rec.Type == typ && (id == "" || rec.Node == id) && (token == 0 || rec.Token == token) {
 				return rec
 			}
 		}
@@ -229,11 +235,13 @@ func runtimeTestRecord(t *testing.T, ctx context.Context, r *Runner, typ RecordT
 	}
 }
 
+// runtimeTestAccept waits for THIS attempt's started record: a continuation or retry of a
+// node that already has an earlier started record would otherwise return before its own Start applied.
 func runtimeTestAccept(t *testing.T, ctx context.Context, r *Runner, e *runtimeTestExecutor, x Execution) *runtimeTestAttempt {
 	t.Helper()
 	a := runtimeTestReceive(t, ctx, e.starts)
 	a.decision <- runtimeTestDecision{execution: x}
-	runtimeTestRecord(t, ctx, r, RecordStarted, a.launch.ID)
+	runtimeTestRecordToken(t, ctx, r, RecordStarted, a.launch.ID, a.launch.Token)
 	return a
 }
 
