@@ -88,6 +88,71 @@ test("nested node controls carry its owning session and root; stop acceptance re
   await expect(node).toContainText("Decision: condition_false");
 });
 
+/**
+ * W258 partial-webmeta revert check.
+ *
+ * Reverting the partial-merge preservation in mergeNode/mergeRoots
+ * (web/src/state/runtime/BatchWorkCarburetor.ts) — i.e. replacing the
+ * omitted-field retention with wholesale replacement of the prior node by
+ * the incoming one — must make the FIRST failing assertion be the first
+ * `toContainText` below (the "ID: diagnose" check immediately after the
+ * partial snapshot).
+ */
+test("partial same-node snapshots keep omitted itemID/needs/if/decisionReason; complete ones clear them", async ({ page }) => {
+  await enterTree(page);
+  const node = page.locator('[data-batch-node="leaf"]');
+  // Complete snapshot already rendered the fields (treePayload's leaf).
+
+  // Partial, same-node snapshot omitting itemID/needs/if/decisionReason.
+  const partial = treePayload();
+  partial.complete = false;
+  const leaf = partial.roots[1].nodes[0];
+  delete (leaf as Record<string, unknown>).itemID;
+  delete (leaf as Record<string, unknown>).needs;
+  delete (leaf as Record<string, unknown>).if;
+  delete (leaf as Record<string, unknown>).decisionReason;
+  (leaf as Record<string, unknown>).outcomeSummary = "partial applied";
+  await sendMockWSMessage(page, { type: "session_batch_work", payload: partial });
+
+  // The partial frame really replaced the node (a visible field it carries), and the omitted fields retain their previous values.
+  await expect(node).toContainText("partial applied");
+  await expect(node).toContainText("ID: diagnose");
+  await expect(node).toContainText("Needs: check");
+  await expect(node).toContainText("If: failure()");
+
+  // A COMPLETE snapshot without the fields clears them (exact replacement).
+  const cleared = treePayload();
+  const clearLeaf = cleared.roots[1].nodes[0];
+  delete (clearLeaf as Record<string, unknown>).itemID;
+  delete (clearLeaf as Record<string, unknown>).needs;
+  delete (clearLeaf as Record<string, unknown>).if;
+  delete (clearLeaf as Record<string, unknown>).decisionReason;
+  await sendMockWSMessage(page, { type: "session_batch_work", payload: cleared });
+  await expect(node).not.toContainText("ID: diagnose");
+  await expect(node).not.toContainText("Needs: check");
+  await expect(node).not.toContainText("If: failure()");
+  await expect(node).not.toContainText("Decision: condition_false");
+
+  // A new decisionReason on the incoming snapshot wins, and survives a
+  // subsequent partial omission.
+  const readd = treePayload();
+  const readdLeaf = readd.roots[1].nodes[0];
+  (readdLeaf as Record<string, unknown>).decisionReason = "gate_opened";
+  delete (readdLeaf as Record<string, unknown>).itemID;
+  delete (readdLeaf as Record<string, unknown>).needs;
+  delete (readdLeaf as Record<string, unknown>).if;
+  await sendMockWSMessage(page, { type: "session_batch_work", payload: readd });
+  await expect(node).toContainText("Decision: gate_opened");
+  const again = treePayload();
+  again.complete = false;
+  const againLeaf = again.roots[1].nodes[0];
+  delete (againLeaf as Record<string, unknown>).decisionReason;
+  (againLeaf as Record<string, unknown>).outcomeSummary = "second partial applied";
+  await sendMockWSMessage(page, { type: "session_batch_work", payload: again });
+  await expect(node).toContainText("second partial applied");
+  await expect(node).toContainText("Decision: gate_opened");
+});
+
 /** Browser-side: the types of all frames the page has sent. */
 function readSentTypes() {
   const types: string[] = [];
