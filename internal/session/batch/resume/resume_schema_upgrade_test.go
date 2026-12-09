@@ -244,15 +244,18 @@ func noFKViolations(t *testing.T, conn *sql.DB) {
 func seedPlanTxStore(t *testing.T, ctx context.Context, dir string) string {
 	t.Helper()
 	storePath := storepath.StoreV1Path(dir)
-	// Fixture set: every migration except the receipts one, copied verbatim
-	// so the migrater applies the exact frozen SQL.
+	// Fixture set: every migration EXCEPT the receipts and PARK side-table
+	// ones, copied verbatim so the migrater applies the exact frozen SQL and
+	// the production open under test really installs both tables.
 	active, err := migrater.ActiveFS()
 	require.NoError(t, err)
 	entries, err := fs.ReadDir(active, ".")
 	require.NoError(t, err)
 	subset := t.TempDir()
 	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == "20261208000002_batch_resume.sql" {
+		receipts := "20261208000002_batch_resume.sql"
+		park := "20261209000001_batch_park_images.sql"
+		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == receipts || e.Name() == park {
 			continue
 		}
 		b, err := fs.ReadFile(active, e.Name())
@@ -467,4 +470,167 @@ func TestResumeRetentionAndPurgeTreatAbortedUnconsumedAnswerAsDebt(t *testing.T)
 	require.NoError(t, conn.QueryRowContext(ctx,
 		"SELECT count(*) FROM batch_resume_attempts WHERE root_id=?", ref.RootID).Scan(&attempts))
 	require.Zero(t, attempts, "the purge removed the resume rows")
+}
+
+// TestParkSchemaUpgradeFreshAndUpgradedEmpty: the PARK migration
+// (20261209000001) is a pure additive empty-table install. A fresh store
+// gets the empty batch_park_images table; a PLAN-TX-era store upgraded
+// through the real migrater keeps every pre-existing row byte-identical and
+// gains exactly the same empty table, with foreign keys ON (an unknown node
+// is refused; nothing is backfilled).
+func TestParkSchemaUpgradeFreshAndUpgradedEmpty(t *testing.T) {
+	ctx := context.Background()
+	parkEmpty := func(t *testing.T, conn *sql.DB) {
+		t.Helper()
+		var rows int
+		require.NoError(t, conn.QueryRowContext(ctx,
+			"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='batch_park_images'").Scan(&rows))
+		require.Equal(t, 1, rows, "batch_park_images must exist")
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM batch_park_images").Scan(&rows))
+		require.Zero(t, rows, "no backfill: the park ledger starts empty")
+		// Cursor decision: the step-cursor column is NOT in the unreleased
+		// migration (adoption adds its own cursor via a future additive one).
+		info, err := conn.QueryContext(ctx, "PRAGMA table_info(batch_park_images)")
+		require.NoError(t, err)
+		var cols []string
+		for info.Next() {
+			var cid, notnull, pk int
+			var col, typ string
+			var def any
+			require.NoError(t, info.Scan(&cid, &col, &typ, &notnull, &def, &pk))
+			cols = append(cols, col)
+		}
+		require.NoError(t, info.Err())
+		require.NoError(t, info.Close())
+		require.NotContains(t, cols, "cursor", "batch_park_images must not carry a cursor column")
+	}
+	fresh, err := db.Connect(ctx, t.TempDir())
+	require.NoError(t, err)
+	parkEmpty(t, fresh)
+	foreignKeysEnabled(t, fresh)
+	noFKViolations(t, fresh)
+	require.NoError(t, db.ReleaseConn(fresh))
+
+	dir := t.TempDir()
+	before := seedPlanTxStore(t, ctx, dir)
+	pooled, err := db.Connect(ctx, dir)
+	require.NoError(t, err, "the pool open must migrate the PLAN-TX store forward including PARK")
+	defer func() { require.NoError(t, db.ReleaseConn(pooled)) }()
+	after := dumpRows(t, pooled, []string{
+		"sessions", "messages", "batch_nodes", "session_role_contracts",
+		"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
+	})
+	require.Equal(t, before, after, "old, role and PLAN-TX rows must be byte-identical across the PARK upgrade")
+	parkEmpty(t, pooled)
+	foreignKeysEnabled(t, pooled)
+	noFKViolations(t, pooled)
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_park_images
+		(root_id, node_id, owner_session_id, logical_token, question_seq, kind, phase,
+		 question_token, charged, quiesced, projection_sequence, created_at)
+		VALUES ('nope', 'nope', 'legacy', 1, 1, 'park_published', 'waiting_for_answer', 1, 1, 0, 1, 1)`)
+	require.Error(t, err, "park rows FK to batch_nodes(node_id) must hold on an upgraded store")
+}
+
+// seedReceiptsStore builds a RECEIPTS-era store at dir through the REAL
+// migrater in two stages — the frozen fixture set BEFORE the receipts lane,
+// then the receipts migration itself — and seeds representative rows in EVERY
+// receipts table (batch_resume_attempts, questions, route, answers,
+// resume_events). The pre-PARK dump of every user table is returned and the
+// handle is closed before the caller upgrades through the pool.
+func seedReceiptsStore(t *testing.T, ctx context.Context, dir string) string {
+	t.Helper()
+	storePath := storepath.StoreV1Path(dir)
+	subset := t.TempDir()
+	active, err := migrater.ActiveFS()
+	require.NoError(t, err)
+	entries, err := fs.ReadDir(active, ".")
+	require.NoError(t, err)
+	const park, receipts = "20261209000001_batch_park_images.sql", "20261208000002_batch_resume.sql"
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == park {
+			continue
+		}
+		b, err := fs.ReadFile(active, e.Name())
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(subset, e.Name()), b, 0o644))
+	}
+	// Stage 1: base fixture BEFORE receipts; stage 2: receipts re-added so the
+	// real migrater applies the receipts lane on the migrated base.
+	receiptsFile := filepath.Join(subset, receipts)
+	b, err := os.ReadFile(receiptsFile)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(receiptsFile))
+	conn := dbtest.OpenSingle(t, storePath)
+	require.NoError(t, migrater.ApplyLocked(ctx, conn, storePath, os.DirFS(subset), migrater.MigrateOptions{MayMigrate: true}))
+	require.NoError(t, conn.Close())
+	require.NoError(t, os.WriteFile(receiptsFile, b, 0o644))
+	conn = dbtest.OpenSingle(t, storePath)
+	require.NoError(t, migrater.ApplyLocked(ctx, conn, storePath, os.DirFS(subset), migrater.MigrateOptions{MayMigrate: true}))
+	// One owner session, a root and a child node, then one representative row
+	// per receipts table (all FKs satisfied against the seeded ancestry).
+	_, err = conn.ExecContext(ctx, `
+		INSERT INTO sessions (id, title, message_count, prompt_tokens, completion_tokens, cost, updated_at, created_at)
+			VALUES ('legacy', 'legacy', 0, 0, 0, 0, 1, 1);
+		INSERT INTO batch_nodes (node_id, root_id, owner_session_id, host_id, ordinal, kind, mode,
+			tool_call_id, input_hash, state, created_at, updated_at)
+			VALUES ('r1', 'r1', 'legacy', 'host-old', 0, 'batch', 'parallel', 'call', 'hash', 'completed', 1, 1);
+		INSERT INTO batch_nodes (node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind, mode,
+			state, root_sequence, created_at, updated_at)
+			VALUES ('r1.1', 'r1', 'legacy', 'host-old', 'r1', 0, 'batch', 'parallel', 'completed', 0, 1, 1);
+		INSERT INTO batch_resume_attempts (root_id, node_id, owner_session_id, logical_token, attempt_ordinal, bound_child_session_id, last_question_seq, created_at)
+			VALUES ('r1', 'r1.1', 'legacy', 1, 1, 'child', 1, 1);
+		INSERT INTO batch_questions (root_id, node_id, owner_session_id, logical_token, question_seq, child_session_id,
+			parent_key, assistant_message_id, tool_call_id, call_position, question_text, route_revision, phase, created_at)
+			VALUES ('r1', 'r1.1', 'legacy', 1, 1, 'child', 'r1', 'am', 'call1', 0, 'Which port?', 1, 'answered', 1);
+		INSERT INTO batch_question_routes (root_id, node_id, logical_token, question_seq, route_revision, principal_kind, principal_id, route_reason)
+			VALUES ('r1', 'r1.1', 1, 1, 1, 'human', 'answerer', 'initial');
+		INSERT INTO batch_answers (root_id, node_id, logical_token, question_seq, answer_text, text_sha256, actor_session_id, actor_kind, accepted_revision, accepted_at)
+			VALUES ('r1', 'r1.1', 1, 1, '8080', '`+strings.Repeat("a", 64)+`', 'legacy', 'human', 1, 1);
+		INSERT INTO batch_resume_events (root_id, owner_session_id, revision, kind, question_ref, dedupe_key, created_at)
+			VALUES ('r1', 'legacy', 1, 'question_published', 'r1:r1.1:1:1', 'question_published:r1:r1.1:1:1', 1);
+	`)
+	require.NoError(t, err)
+	tables := []string{
+		"sessions", "messages", "batch_nodes", "session_role_contracts",
+		"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
+		"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events",
+	}
+	before := dumpRows(t, conn, tables)
+	require.NoError(t, conn.Close())
+	return before
+}
+
+// TestParkSchemaUpgradeReceiptsRowsPreserved: the upgraded-flow acceptance —
+// the base fixture is migrated BEFORE receipts, the receipts migration is
+// applied by the real migrater with receipt rows seeded, and the PARK
+// migration then lands through the real production open (db.Connect): every
+// preexisting row stays byte-identical, batch_park_images is created EMPTY,
+// and foreign keys hold.
+func TestParkSchemaUpgradeReceiptsRowsPreserved(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	before := seedReceiptsStore(t, ctx, dir)
+	tables := []string{
+		"sessions", "messages", "batch_nodes", "session_role_contracts",
+		"batch_logic_definitions", "batch_logic_decisions", "batch_logic_add_delta",
+		"batch_resume_attempts", "batch_questions", "batch_question_routes", "batch_answers", "batch_resume_events",
+	}
+	pooled, err := db.Connect(ctx, dir)
+	require.NoError(t, err, "the pool open must migrate the RECEIPTS store forward to PARK")
+	defer func() { require.NoError(t, db.ReleaseConn(pooled)) }()
+	require.Equal(t, before, dumpRows(t, pooled, tables),
+		"receipt rows must be byte-identical across the PARK upgrade")
+	var rows int
+	require.NoError(t, pooled.QueryRowContext(ctx,
+		"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='batch_park_images'").Scan(&rows))
+	require.Equal(t, 1, rows, "batch_park_images must exist")
+	require.NoError(t, pooled.QueryRowContext(ctx, "SELECT count(*) FROM batch_park_images").Scan(&rows))
+	require.Zero(t, rows, "no backfill: the park ledger starts empty on the upgraded store")
+	foreignKeysEnabled(t, pooled)
+	noFKViolations(t, pooled)
+	_, err = pooled.ExecContext(ctx, `INSERT INTO batch_park_images
+		(root_id, node_id, owner_session_id, logical_token, question_seq, kind, phase,
+		 question_token, charged, quiesced, projection_sequence, created_at)
+		VALUES ('nope', 'nope', 'legacy', 1, 1, 'park_published', 'waiting_for_answer', 1, 1, 0, 1, 1)`)
+	require.Error(t, err, "park rows FK to batch_nodes(node_id) must hold on the upgraded store")
 }

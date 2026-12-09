@@ -60,18 +60,7 @@ func TestExpireDryRunRunEAndYesDeletionParity(t *testing.T) {
 		return cmd
 	}
 	capture := func(cmd *cobra.Command) string {
-		oldStderr := os.Stderr
-		r, w, pipeErr := os.Pipe()
-		require.NoError(t, pipeErr)
-		os.Stderr = w
-		err := cmd.Execute()
-		_ = w.Close()
-		os.Stderr = oldStderr
-		output, readErr := io.ReadAll(r)
-		_ = r.Close()
-		require.NoError(t, readErr)
-		require.NoError(t, err)
-		return string(output)
+		return cmdtest.CaptureStderr(t, func() { require.NoError(t, cmd.Execute()) })
 	}
 	dryOutput := capture(build(true))
 	deleteOutput := capture(build(false))
@@ -94,6 +83,14 @@ func TestExpireDryRunRunEAndYesDeletionParity(t *testing.T) {
 	var childCount int
 	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='parity-batch-child'").Scan(&childCount))
 	require.Zero(t, childCount, "batch-owned child outside parent chain is deleted with owner")
+}
+
+// expireTreeCount is the shared single-scalar COUNT probe of the expire suite.
+func expireTreeCount(t *testing.T, ctx context.Context, a *app.App, query string) int {
+	t.Helper()
+	var n int
+	require.NoError(t, a.DB().QueryRowContext(ctx, query).Scan(&n))
+	return n
 }
 
 func expireReportedRootHashes(output, action string) []string {
@@ -128,9 +125,7 @@ func TestExpireProbeBusySkipsWholeTree(t *testing.T) {
 	})
 	output := cmdtest.CaptureStderr(t, func() { require.NoError(t, expireApp(ctx, a, 30*24*time.Hour, time.Now(), "", 0, false, true)) })
 	require.Contains(t, output, "session lock unavailable", "delete-mode busy probe must report the reason to stderr")
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id IN ('probe-root','probe-child')").Scan(&count))
-	require.Equal(t, 2, count, "busy probe must leave every tree row intact")
+	require.Equal(t, 2, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id IN ('probe-root','probe-child')"), "busy probe must leave every tree row intact")
 }
 
 func TestExpireHoldsSharedProbesThroughCommit(t *testing.T) {
@@ -147,9 +142,7 @@ func TestExpireHoldsSharedProbesThroughCommit(t *testing.T) {
 	require.NoError(t, expireApp(ctx, a, 30*24*time.Hour, time.Now(), "", 0, false, true))
 	var busy *sessionlock.SessionLockBusyError
 	require.ErrorAs(t, acquireErr, &busy, "exclusive acquire must fail while shared probes span transaction")
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id IN ('held-root','held-child')").Scan(&count))
-	require.Zero(t, count)
+	require.Zero(t, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id IN ('held-root','held-child')"))
 }
 
 func TestExpirePreviewAbsentLockProbeDoesNotCreateDirectory(t *testing.T) {
@@ -294,9 +287,7 @@ func TestExpireDryRunReadOnlyRejectsWrites(t *testing.T) {
 	require.Equal(t, "unchanged", string(sentinelBytes), "dry-run must not change lock-directory contents")
 	_, err = os.Stat(candidateLockPath)
 	require.True(t, os.IsNotExist(err), "read-only preview must not create the candidate lock file")
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='readonly-root'").Scan(&count))
-	require.Equal(t, 1, count, "actual dry-run command must preserve the candidate row")
+	require.Equal(t, 1, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='readonly-root'"), "actual dry-run command must preserve the candidate row")
 }
 
 func TestExpireWorkReferenceClassificationIsExhaustive(t *testing.T) {
@@ -428,9 +419,7 @@ func TestExpireTreeIncludesBatchOwnedChildOutsideParentChain(t *testing.T) {
 	if err := expireApp(ctx, a, 30*24*time.Hour, time.Now(), "", 0, false, true); err != nil {
 		t.Fatal(err)
 	}
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id IN ('batch-owner','batch-child')").Scan(&count))
-	require.Zero(t, count, "batch owner and out-of-chain child must be removed together")
+	require.Zero(t, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id IN ('batch-owner','batch-child')"), "batch owner and out-of-chain child must be removed together")
 }
 
 func TestExpireDeletesEntireOldTreeAndPreservesUnrelatedTree(t *testing.T) {
@@ -480,14 +469,11 @@ func TestExpireDeletesEntireOldTreeAndPreservesUnrelatedTree(t *testing.T) {
 		require.NoError(t, a.DB().QueryRowContext(ctx, query).Scan(&count))
 		require.Zero(t, count, "old-tree %s rows must be removed", table)
 	}
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='unrelated-root'").Scan(&count))
-	require.Equal(t, 1, count, "unrelated rooted tree must remain")
+	require.Equal(t, 1, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='unrelated-root'"), "unrelated rooted tree must remain")
 }
 
 func TestExpireAutoTriggerBoundNotApplicable(t *testing.T) {
-	// N/A: automatic triggering was intentionally omitted, so a per-run bound
-	// cannot be behaviorally tested until a trigger exists.
+	// N/A: automatic triggering was intentionally omitted, so a per-run bound cannot be behaviorally tested until a trigger exists.
 }
 
 func TestExpireKeepsLockedTree(t *testing.T) {
@@ -499,9 +485,7 @@ func TestExpireKeepsLockedTree(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, lock.Release()) })
 	require.NoError(t, expireApp(ctx, a, 30*24*time.Hour, time.Now(), "", 0, false, true))
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='locked-root'").Scan(&count))
-	require.Equal(t, 1, count)
+	require.Equal(t, 1, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='locked-root'"))
 }
 
 func TestExpireKeepsTreeWithUnfinishedBatch(t *testing.T) {
@@ -512,9 +496,7 @@ func TestExpireKeepsTreeWithUnfinishedBatch(t *testing.T) {
 	_, err = a.DB().ExecContext(ctx, `INSERT INTO batch_nodes(node_id,root_id,owner_session_id,host_id,ordinal,kind,tool_call_id,input_hash,mode,state,created_at,updated_at) VALUES('active-node','active-node','batch-active-root','test-host',0,'batch','call','hash','parallel','running',?,?)`, old, old)
 	require.NoError(t, err)
 	require.NoError(t, expireApp(ctx, a, 30*24*time.Hour, time.Now(), "", 0, false, true))
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='batch-active-root'").Scan(&count))
-	require.Equal(t, 1, count)
+	require.Equal(t, 1, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='batch-active-root'"))
 }
 
 func TestExpireKeepsTreeForPendingBatchNoticeSummary(t *testing.T) {
@@ -539,9 +521,7 @@ func TestExpireExcludesCallerTree(t *testing.T) {
 	_, err := a.DB().ExecContext(ctx, `INSERT INTO sessions(id,title,parent_session_id,updated_at,created_at) VALUES('caller-root','root',NULL,?,?),('caller-child','child','caller-root',?,?)`, old, old, old, old)
 	require.NoError(t, err)
 	require.ErrorContains(t, expireApp(ctx, a, 30*24*time.Hour, time.Now(), "caller-child", 0, false, true), "caller is in session tree")
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id IN ('caller-root','caller-child')").Scan(&count))
-	require.Equal(t, 2, count, "caller member excludes the complete tree")
+	require.Equal(t, 2, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id IN ('caller-root','caller-child')"), "caller member excludes the complete tree")
 }
 
 func TestExpireGuardRejectsLateChildWithoutPartialDelete(t *testing.T) {
@@ -556,11 +536,8 @@ func TestExpireGuardRejectsLateChildWithoutPartialDelete(t *testing.T) {
 	t.Cleanup(func() { expireGuardTestHook = nil })
 	err = expireApp(ctx, a, 30*24*time.Hour, time.Now(), "", 0, false, true)
 	require.ErrorContains(t, err, "tree changed")
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='late-root'").Scan(&count))
-	require.Equal(t, 1, count)
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='late-child'").Scan(&count))
-	require.Zero(t, count)
+	require.Equal(t, 1, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='late-root'"))
+	require.Zero(t, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='late-child'"))
 }
 
 func TestExpirePolicyKeepsTreeForRecentDescendantActivity(t *testing.T) {
@@ -600,11 +577,8 @@ func TestExpireGuardRejectsLateWakeWithoutPartialDelete(t *testing.T) {
 	t.Cleanup(func() { expireGuardTestHook = nil })
 	err = expireApp(ctx, a, 30*24*time.Hour, time.Now(), "", 0, false, true)
 	require.ErrorContains(t, err, "pending work")
-	var count int
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE id='wake-root'").Scan(&count))
-	require.Equal(t, 1, count, "eligible root must survive the rejected transaction")
-	require.NoError(t, a.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM wake_schedules WHERE id='late-wake'").Scan(&count))
-	require.Zero(t, count, "test-only in-transaction wake insertion must roll back")
+	require.Equal(t, 1, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='wake-root'"), "eligible root must survive the rejected transaction")
+	require.Zero(t, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM wake_schedules WHERE id='late-wake'"), "test-only in-transaction wake insertion must roll back")
 }
 
 func expireTestApp(t *testing.T, dir string) (*app.App, context.Context) {
@@ -801,8 +775,8 @@ func TestPurgeCommandLegacyHintAndNoReclaim(t *testing.T) {
 	require.Contains(t, stderr, "session store: ")
 	require.Contains(t, stderr, fmt.Sprintf("run 'rush sessions compact --data-dir %q --cwd %q'", dataDir, cwd))
 
-	// Re-run on a fresh eligible legacy fixture path with --no-reclaim; the
-	// command must delete the target but emit neither a hint nor reclaim work.
+	// Re-run on a fresh eligible legacy fixture path with --no-reclaim; the command must delete the target but
+	// emit neither a hint nor reclaim work.
 	old = time.Now().Add(-40 * 24 * time.Hour).Unix()
 	_, err = seed.DB().ExecContext(ctx, "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('purge-old-none-no-reclaim','old',?,?)", old, old)
 	require.NoError(t, err)
@@ -876,4 +850,29 @@ func purgeMainFileSize(t *testing.T, dataDir string) int64 {
 	st, err := os.Stat(storepath.ActivePath(dataDir))
 	require.NoError(t, err)
 	return st.Size()
+}
+
+// batch_park_images is HISTORY, same family as the receipts tables: park rows never block session expiry, a
+// live batch node still does, and park rows cascade with their node when the expired tree is deleted.
+func TestExpireParkImagesAreHistoryAndCascadeWithTree(t *testing.T) {
+	a, ctx := expireTestApp(t, "expire-park-images")
+	old := time.Now().Add(-60 * 24 * time.Hour).Unix()
+	_, err := a.DB().ExecContext(ctx, "INSERT INTO sessions(id,title,updated_at,created_at) VALUES('park-old','old',?,?),('park-live','live',?,?)", old, old, old, old)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(ctx, fmt.Sprintf(`INSERT INTO batch_nodes(node_id,root_id,owner_session_id,host_id,ordinal,kind,tool_call_id,input_hash,mode,state,created_at,updated_at) VALUES('park-node-old','park-node-old','park-old','test-host',0,'batch','call','hash','parallel','completed',%d,%d)`, old, old))
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(ctx, `INSERT INTO batch_park_images(root_id,node_id,owner_session_id,logical_token,question_seq,kind,phase,question_token,charged,quiesced,projection_sequence,created_at) VALUES('park-node-old','park-node-old','park-old',5,1,'park_published','waiting_for_answer',5,1,0,10,?)`, old)
+	require.NoError(t, err)
+	count, err := countSessionWorkReferences(ctx, a.DB(), "park-old")
+	require.NoError(t, err)
+	require.Zero(t, count, "a parked image alone must not block session expiry (HISTORY family)")
+	_, err = a.DB().ExecContext(ctx, fmt.Sprintf(`INSERT INTO batch_nodes(node_id,root_id,owner_session_id,host_id,ordinal,kind,tool_call_id,input_hash,mode,state,created_at,updated_at) VALUES('park-node-live','park-node-live','park-live','test-host',0,'batch','call','hash','parallel','pending',%d,%d)`, old, old))
+	require.NoError(t, err)
+	count, err = countSessionWorkReferences(ctx, a.DB(), "park-live")
+	require.NoError(t, err)
+	require.NotZero(t, count, "a live batch node still blocks expiry")
+	require.NoError(t, expireApp(ctx, a, 30*24*time.Hour, time.Now(), "", 0, false, true))
+	require.Zero(t, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='park-old'"), "the expired tree is removed")
+	require.Zero(t, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM batch_park_images WHERE owner_session_id='park-old'"), "park rows cascade with the deleted tree's nodes")
+	require.Equal(t, 1, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM sessions WHERE id='park-live'"), "the live batch node keeps the tree")
 }
