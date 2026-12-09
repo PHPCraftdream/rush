@@ -52,13 +52,16 @@ type CacheRequestObs struct {
 	Tools   string
 	Model   string
 	Digests []string
-	At      time.Time
+	// Kinds and Roles mirror the digests one-for-one; they carry no content.
+	Kinds []string
+	Roles []string
+	At    time.Time
 }
 
 // NewCacheRequestObs captures a prepared request and the time its usage was observed.
 // observedAt is deliberately distinct from the request's preparation time.
 func NewCacheRequestObs(d CachePreparedDiagnostic, model string, observedAt time.Time) *CacheRequestObs {
-	return &CacheRequestObs{Prefix: d.PrefixFingerprint, Tools: d.ToolsFingerprint, Model: model, Digests: d.MessageDigests, At: observedAt}
+	return &CacheRequestObs{Prefix: d.PrefixFingerprint, Tools: d.ToolsFingerprint, Model: model, Digests: d.MessageDigests, Kinds: d.MessageKinds, Roles: d.MessageRoles, At: observedAt}
 }
 
 // CacheIdleSeconds reports seconds between the next request's preparation and
@@ -77,12 +80,13 @@ var CacheObs = struct {
 
 // Causes reported by ClassifyCacheMiss.
 const (
-	CacheMissFirstRequest   = "first_request_in_process"
-	CacheMissModelChanged   = "model_changed"
-	CacheMissPrefixChanged  = "system_prefix_changed"
-	CacheMissToolsChanged   = "tools_changed"
-	CacheMissHistoryChanged = "history_rewritten"
-	CacheMissProviderSide   = "prefix_and_history_unchanged_provider_expiry_or_eviction"
+	CacheMissFirstRequest    = "first_request_in_process"
+	CacheMissModelChanged    = "model_changed"
+	CacheMissPrefixChanged   = "system_prefix_changed"
+	CacheMissToolsChanged    = "tools_changed"
+	CacheMissHistoryChanged  = "history_rewritten"
+	CacheMissTailOnlyRewrite = "tail_only_rewrite"
+	CacheMissProviderSide    = "prefix_and_history_unchanged_provider_expiry_or_eviction"
 )
 
 // CommonPrefixLen is the number of leading equal elements of a and b.
@@ -96,7 +100,12 @@ func CommonPrefixLen(a, b []string) int {
 }
 
 // ClassifyCacheMiss names the first reason the request cur could not reuse the
-// cache of prev, and the number of leading messages the two share.
+// cache of prev, and the number of leading messages the two share. When
+// prefix, tools, and model are equal and the differences are confined to the
+// last at most two previous-request digest positions — with the current history
+// also differing at that position, i.e. not a pure truncation — the cause is
+// tail_only_rewrite; truncation and every other history difference stay
+// history_rewritten.
 func ClassifyCacheMiss(prev, cur *CacheRequestObs) (cause string, common int) {
 	if prev == nil {
 		return CacheMissFirstRequest, 0
@@ -109,6 +118,12 @@ func ClassifyCacheMiss(prev, cur *CacheRequestObs) (cause string, common int) {
 		return CacheMissPrefixChanged, common
 	case prev.Tools != cur.Tools:
 		return CacheMissToolsChanged, common
+	case common < len(prev.Digests) && common < len(cur.Digests) && len(prev.Digests)-common <= 2:
+		// Differences confined to the last one or two previous-request digest
+		// positions, where the current history has a message at the first
+		// differing position, are the ephemeral rewritten tail — not a rewrite
+		// of the shared history and not a truncation of it.
+		return CacheMissTailOnlyRewrite, common
 	case common < len(prev.Digests):
 		return CacheMissHistoryChanged, common
 	}
