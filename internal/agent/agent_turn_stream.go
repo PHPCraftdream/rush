@@ -384,6 +384,7 @@ func (ts *turnStream) noteCacheRequestAt(usage fantasy.Usage, estimated bool, me
 	promptcache.LogCacheMiss(promptcache.CacheMissLog{
 		SessionHash: sessionHash, Model: model, PromptTokens: prompt, CachedTokens: cached, Cause: cause,
 		Messages: len(cur.Digests), Common: common, Idle: idle, IdleKnown: idleKnown, PrevMessages: prev.MessageCount(),
+		Cur: cur, Prev: prev,
 	})
 }
 
