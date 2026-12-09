@@ -263,8 +263,10 @@ func TestClassifyCacheMiss(t *testing.T) {
 		{"model changed", base, obs("p/other", "pre", "tools", "a", "b", "c", "d"), promptcache.CacheMissModelChanged, 3},
 		{"system prefix changed", base, obs("p/m", "pre2", "tools", "a", "b", "c", "d"), promptcache.CacheMissPrefixChanged, 3},
 		{"tools changed", base, obs("p/m", "pre", "tools2", "a", "b", "c", "d"), promptcache.CacheMissToolsChanged, 3},
-		{"history rewritten in the middle", base, obs("p/m", "pre", "tools", "a", "x", "c", "d"), promptcache.CacheMissHistoryChanged, 1},
-		{"history truncated", base, obs("p/m", "pre", "tools", "a", "b"), promptcache.CacheMissHistoryChanged, 2},
+		{"tail rewrite at depth 2 (mid rewrite)", base, obs("p/m", "pre", "tools", "a", "x", "c", "d"), promptcache.CacheMissTailOnlyRewrite, 1},
+		{"tail rewrite at depth 1 (same-position change)", base, obs("p/m", "pre", "tools", "a", "b", "x"), promptcache.CacheMissTailOnlyRewrite, 2},
+		{"truncated tail stays history_rewritten", base, obs("p/m", "pre", "tools", "a", "b"), promptcache.CacheMissHistoryChanged, 2},
+		{"history rewritten at depth 3", obs("p/m", "pre", "tools", "a", "b", "c", "d"), obs("p/m", "pre", "tools", "a", "x", "c", "d", "e"), promptcache.CacheMissHistoryChanged, 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -715,4 +717,58 @@ func TestCacheRequestLine_FirstRequestMissKeepsFirstRequestCause(t *testing.T) {
 	require.Len(t, missRows, 1, "the first diagnostic-bearing request keeps its miss line")
 	require.Equal(t, promptcache.CacheMissFirstRequest, missRows[0]["cause"])
 	require.NotContains(t, missRows[0], "idle_s")
+}
+
+// Hand trace: two prepared diagnostics of the same session whose shared tail
+// was rewritten (the previous request's last two digest positions differ from
+// the current same-position messages) emit the miss line with cause
+// tail_only_rewrite and the four first-difference
+// attributes locating the first differing current message. Mutation revert
+// check: removing the Cur/Prev fields from the CacheMissLog literal drops the
+// four attributes and the exact-key assertion fails first; restoring
+// history_rewritten for depth <= 2 flips the cause assertion first.
+func TestCacheMissLine_TailOnlyRewriteCarriesFirstDifference(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	promptcache.ResetCacheObsForTest()
+	t.Cleanup(promptcache.ResetCacheObsForTest)
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	f := newAttemptFixture(t, "cache-miss-tail", attemptFixtureOpts{noIdle: true})
+	ts := guardPrepareStream(t, f, f.model, 0)
+	msgs := func(texts ...string) []fantasy.Message {
+		out := make([]fantasy.Message, len(texts))
+		for i, s := range texts {
+			role := fantasy.MessageRoleUser
+			if i == 0 {
+				role = fantasy.MessageRoleSystem
+			}
+			out[i] = fantasy.Message{Role: role, Content: []fantasy.MessagePart{fantasy.TextPart{Text: s}}}
+		}
+		return out
+	}
+	_, _, err := ts.prepareStep(context.Background(), fantasy.PrepareStepFunctionOptions{Messages: msgs("system-secret", "one-secret", "two-secret", "three-secret")})
+	require.NoError(t, err)
+	big := fantasy.Usage{InputTokens: 39_000, CacheReadTokens: 1_000}
+	ts.noteCacheRequest(big, false, nil)
+	_, _, err = ts.prepareStep(context.Background(), fantasy.PrepareStepFunctionOptions{Messages: msgs("system-secret", "one-secret", "two-rewritten", "three-secret")})
+	require.NoError(t, err)
+	ts.noteCacheRequest(big, false, nil)
+	var missRows []map[string]any
+	for _, line := range bytes.Split(bytes.TrimSpace(output.Bytes()), []byte("\n")) {
+		var row map[string]any
+		require.NoError(t, json.Unmarshal(line, &row))
+		if row["msg"] == "agent: prompt cache miss" {
+			missRows = append(missRows, row)
+		}
+	}
+	require.Len(t, missRows, 2)
+	last := missRows[1]
+	require.Equal(t, promptcache.CacheMissTailOnlyRewrite, last["cause"])
+	require.EqualValues(t, 2, last["rewrite_depth"])
+	require.EqualValues(t, 2, last["first_diff_idx"])
+	require.Equal(t, "user", last["first_diff_role"])
+	require.Equal(t, "text", last["first_diff_kind"])
+	require.NotContains(t, output.String(), "secret", "no message content in either miss line")
 }

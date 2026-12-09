@@ -5,7 +5,7 @@ repository means our own repository, `PHPCraftdream/rush` (git remote
 `origin`).** The project began as a fork of `charmbracelet/crush` and no
 longer follows it: that project is **not tracked** — do not add it as a
 remote, fetch from it, merge it, cherry-pick from it or port its commits.
-The CI validation fork `rmyva/rush` (git remote `rmyva`) is a separate
+The former CI validation fork `rmyva/rush` (git remote `rmyva`) is a separate
 thing, see "Remotes and Merge Workflow".
 
 ## The Golden Rule
@@ -250,27 +250,30 @@ Remotes:
 
 - `origin` = `PHPCraftdream/rush`: our repository and the authoritative
   `main` ("upstream" in this document). Pull requests are merged here.
-- `rmyva` = `rmyva/rush`: the CI validation fork. CI runs there on a
-  `validation/<slug>` branch (`workflow_dispatch`, `full=true` for a full
-  run); the CI of `origin` is disabled. Its `main` is kept level with
-  `origin/main` by fast-forward only, never forced; pushes to it can be
-  refused by a guard for two hours after a CI run there. Do not work
-  around a refusal, retry after the time it states.
+- CI runs on `origin` itself (since 2026-12-09). Only the `ci` workflow
+  is enabled there; the reusable workflows it calls through `uses` run
+  while disabled. A dispatch defaults to the affected tier (`full=false`,
+  run name `ci [quick]`); a full run (`full=true` or the `full-ci` label)
+  is reserved for the end of a feature chain.
+- `rmyva` = `rmyva/rush`: the former CI validation fork. It is no longer
+  part of the workflow; do not push `validation/*` branches there. Pushes
+  to it can be refused by a guard for two hours after a CI run there; do
+  not work around a refusal.
 - `charmbracelet/crush` is not a remote and is never fetched.
 
 Workflow for a change:
 
 1. Work on a lane branch in its own worktree under `worktrees/`.
-2. Push the exact head to `rmyva` as `validation/<slug>` and dispatch CI
-   there; wait for it with `gh run watch -i 300`.
-3. On a green run on that exact head, push the branch to `origin`, open
-   a pull request and merge it with `--merge --match-head-commit <sha>`.
-   If `origin/main` moved and shares a file with the pull request, merge
-   `origin/main` into the branch and validate again.
-4. Delete the worktree, the local branch, the `origin` branch and the
-   `validation/<slug>` branch; then bring every branch level:
-   local `main` contains `origin/main`, and the fork's `main` is
-   fast-forwarded to `origin/main`. Always keep all branches up to date.
+2. Push the branch to `origin`, dispatch CI on it
+   (`gh workflow run ci.yml --ref <branch>`) and wait with
+   `gh run watch <id> -i 300`.
+3. On a green run on that exact head, open a pull request and merge it
+   with `--merge --match-head-commit <sha>`. If `origin/main` moved and
+   shares a file with the pull request, merge `origin/main` into the
+   branch and validate again.
+4. Delete the worktree, the local branch and the `origin` branch; then
+   bring local `main` level with `origin/main`. Always keep all branches
+   up to date.
 
 ## Subagents Working on This Repo
 
@@ -358,5 +361,5 @@ lane follows these rules (full text: `docs/plans/2026-11-15-sprint0-plan.md`
 6. Folding files inside one package is allowed only where the package is
    one unit by meaning (like `mcp`), and is reported apart from extraction.
 7. A lane report is a claim. Acceptance: body comparison, tests of direct
-   consumers, revert checks, fork CI on the exact head, merge with
+   consumers, revert checks, CI on the exact head, merge with
    `--match-head-commit`.
