@@ -14,26 +14,21 @@ import (
 
 	sessionbatchread "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // batchNoticeSelectOrReplay routes one selected-node notice (#347, resolves
-// the #345 gap). A fresh selection (1 row) passes. A 0-row select is an
-// accepted exact replay - a silent no-op that writes NOTHING (no rows, no
-// sequence, no outbox, no wake, no delivery identity) - ONLY when the stored
-// row satisfies ALL of the decision table; any miss is
-// session.ErrBatchProjectionConflict (missing node row never leaks
-// sql.ErrNoRows). The immutable replay identity: root, node, owner are
-// equality keys of BOTH the select and the row read (a wrong node/missing row
-// is surfaced here as a conflict; a fully phantom root dies earlier at
-// batchProjectRoot's own root-fence read); host, runner and projection
-// sequence are compared, plus the exact notice tuple (kind, state, cause,
-// ordinal, all nine counters). Delivery must be 'pending' (selected,
-// undelivered) or 'done' (pulled), with wake equal to the replayed wake OR
-// latched to 0 while the replay carries wake=1 (a root fence zeroed it after
-// selection).
+// the #345 gap). A fresh selection (1 row) passes. A 0-row select is an accepted exact replay - a silent
+// no-op that writes NOTHING (no rows, no sequence, no outbox, no wake, no delivery identity) - ONLY when
+// the stored row satisfies ALL of the decision table; any miss is session.ErrBatchProjectionConflict
+// (missing node row never leaks sql.ErrNoRows). The immutable replay identity: root, node, owner are equality
+// keys of BOTH the select and the row read (a wrong node/missing row is surfaced here as a conflict; a fully
+// phantom root dies earlier at batchProjectRoot's own root-fence read); host, runner and
+// projection sequence are compared, plus the exact notice tuple (kind, state, cause, ordinal, all nine
+// counters). Delivery must be 'pending' or 'done' (pulled), with wake equal to the replayed wake OR latched to 0 while the replay carries wake=1 (a root fence zeroed it after selection).
 func batchNoticeSelectOrReplay(ctx context.Context, q *db.Queries, v db.SelectBatchNodeNoticeParams, host, runner string, sequence int64) error {
 	rows, err := q.SelectBatchNodeNotice(ctx, v)
 	if err != nil || rows != 0 {
@@ -61,9 +56,8 @@ func batchNoticeSelectOrReplay(ctx context.Context, q *db.Queries, v db.SelectBa
 	return nil
 }
 
-// BatchDeliveryRootEnvelope loads the persisted settled envelope of the root
-// node, or ok=false when the root has not settled yet (or settled without an
-// envelope). Read-only: no writer, no election, no projection.
+// BatchDeliveryRootEnvelope loads the persisted settled envelope of the root node, or ok=false when the root
+// has not settled yet (or settled without an envelope). Read-only: no writer, no election, no projection.
 func (s *BatchStore) BatchDeliveryRootEnvelope(ctx context.Context, owner, root string) (session.BatchDeliveryEnvelope, bool, error) {
 	snap, err := s.Read(ctx, owner, root)
 	if err != nil {
@@ -81,10 +75,9 @@ func (s *BatchStore) BatchDeliveryRootEnvelope(ctx context.Context, owner, root 
 	return e, true, nil
 }
 
-// BatchDeliveryElectInline wraps BatchAnnounceInlineResult with a typed
-// won/lost outcome: won=false means the election was lost (another consumer
-// delivered; no history inserted by the loser). A real error is a FAILED ACK,
-// not a lost election, and is returned as an error.
+// BatchDeliveryElectInline wraps BatchAnnounceInlineResult with a typed won/lost outcome: won=false means the
+// election was lost (another consumer delivered; no history inserted by the loser). A real error is a FAILED
+// ACK, not a lost election, and is returned as an error.
 func (s *BatchStore) BatchDeliveryElectInline(ctx context.Context, messages message.Service, owner, root string, params message.CreateMessageParams) (BatchInlineAnnouncement, bool, error) {
 	a, err := s.BatchAnnounceInlineResult(ctx, messages, owner, root, params)
 	if errors.Is(err, ErrBatchAnnouncementLost) {
@@ -96,8 +89,7 @@ func (s *BatchStore) BatchDeliveryElectInline(ctx context.Context, messages mess
 	return a, true, nil
 }
 
-// BatchDeliveryElectStarted wraps BatchAnnounceStarted with the same typed
-// won/lost outcome as BatchDeliveryElectInline.
+// BatchDeliveryElectStarted wraps BatchAnnounceStarted with the same typed won/lost outcome as BatchDeliveryElectInline.
 func (s *BatchStore) BatchDeliveryElectStarted(ctx context.Context, messages message.Service, owner, root string, params message.CreateMessageParams) (message.Message, bool, error) {
 	m, err := s.BatchAnnounceStarted(ctx, messages, owner, root, params)
 	if errors.Is(err, ErrBatchAnnouncementLost) {
@@ -109,12 +101,11 @@ func (s *BatchStore) BatchDeliveryElectStarted(ctx context.Context, messages mes
 	return m, true, nil
 }
 
-// ErrBatchAnnouncementLost means another ack/inline consumer won or the
-// addressed incarnation disappeared. No history is inserted by the loser.
+// ErrBatchAnnouncementLost means another ack/inline consumer won or the addressed incarnation disappeared. No history is inserted by the loser.
 var ErrBatchAnnouncementLost = errors.New("batch announcement election lost")
 
-// BatchAnnounceStarted commits started history and root announcement together.
-// It does not require a live state, delete a failed reservation, or dispatch.
+// BatchAnnounceStarted commits started history and root announcement together. It does not require a live
+// state, delete a failed reservation, or dispatch.
 func (s *BatchStore) BatchAnnounceStarted(ctx context.Context, messages message.Service, owner, root string, params message.CreateMessageParams) (message.Message, error) {
 	// See batch_delivery_store.go: prepare before the tx holds the pool's only
 	// connection.
@@ -156,10 +147,9 @@ type BatchInlineAnnouncement struct {
 	DeliveryRows int64
 }
 
-// BatchAnnounceInlineResult elects only an unannounced selected terminal root
-// with exactly one task. Ack, history and delivery consumption are atomic.
-// A pull/ack/inline loser inserts no history. Call only with the actual elected
-// completion envelope, not with a generic control/stop-intent answer.
+// BatchAnnounceInlineResult elects only an unannounced selected terminal root with exactly one task. Ack,
+// history and delivery consumption are atomic. A pull/ack/inline loser inserts no history. Call only with the
+// actual elected completion envelope, not with a generic control/stop-intent answer.
 func (s *BatchStore) BatchAnnounceInlineResult(ctx context.Context, messages message.Service, owner, root string, params message.CreateMessageParams) (BatchInlineAnnouncement, error) {
 	// See batch_delivery_store.go: prepare before the tx holds the pool's only
 	// connection.
@@ -199,21 +189,17 @@ func (s *BatchStore) BatchAnnounceInlineResult(ctx context.Context, messages mes
 
 var ErrBatchToolResultIdentity = errors.New("batch tool result: invalid delivery identity")
 
-// pdcTxQuerierMessages is the optional additive capability of message
-// services whose transactional writes can run on a caller-supplied Querier
-// (message.CreateTxQ/UpdateTxQ, PD11C). Batch call sites type-assert to it
-// and fall back to CreateTx/UpdateTx on the bare tx when it is absent, so
-// plain message.Service implementations and every existing test fake keep
-// working unchanged.
+// pdcTxQuerierMessages is the optional additive capability of message services whose transactional writes
+// can run on a caller-supplied Querier (message.CreateTxQ/UpdateTxQ, PD11C). Batch call sites type-assert
+// to it and fall back to CreateTx/UpdateTx on the bare tx when it is absent, so plain message.Service
+// implementations and every existing test fake keep working unchanged.
 type pdcTxQuerierMessages interface {
 	CreateTxQ(ctx context.Context, q db.Querier, sessionID string, params message.CreateMessageParams) (message.Message, error)
 	UpdateTxQ(ctx context.Context, q db.Querier, msg message.Message) (func(), error)
 }
 
-// pdcCreateTx runs the fused transaction's message INSERT through the
-// binder-backed Queries when the service supports it, else through the
-// legacy bare-tx CreateTx. Behavior is identical; only statement preparation
-// differs.
+// pdcCreateTx runs the fused transaction's message INSERT through the binder-backed Queries when the service
+// supports it, else through the legacy bare-tx CreateTx. Behavior is identical; only statement preparation differs.
 func pdcCreateTx(ctx context.Context, q *db.Queries, tx *sql.Tx, messages message.Service, sessionID string, params message.CreateMessageParams) (message.Message, error) {
 	if s, ok := messages.(pdcTxQuerierMessages); ok {
 		return s.CreateTxQ(ctx, q, sessionID, params)
@@ -296,17 +282,14 @@ type BatchOwnerDeleteOutcome struct {
 	SchedulesCancelled int64
 }
 
-// BatchOwnerDeleteHistory removes the owner's messages and batch node rows in
-// ONE transaction; batch_control_requests cascade by FK, and the session row
-// itself is deleted by session.Service.Delete (whose FKs cascade any
-// remainder). D-R10c-1: mirrors the old code's observed behavior — the
-// deletion refuses NOTHING, not even a live nonterminal root; a live Runner
-// writing after the commit loses its rows and fails Project with
-// session.ErrBatchProjectionConflict (containment by failure, never a synthesized
-// settlement). Contrast BatchResetOwnerHistory, which refuses live roots:
-// reset is a user-facing clean-slate operation, deletion is disposal of a
-// session that is going away regardless. DeletedEvents publish only after
-// commit.
+// BatchOwnerDeleteHistory removes the owner's messages and batch node rows in ONE transaction;
+// batch_control_requests cascade by FK, and the session row itself is deleted by session.Service.Delete
+// (whose FKs cascade any remainder). D-R10c-1: mirrors the old code's observed behavior — the deletion
+// refuses NOTHING, not even a live nonterminal root; a live Runner writing after the commit loses its rows
+// and fails Project with session.ErrBatchProjectionConflict (containment by failure, never a synthesized
+// settlement). Contrast BatchResetOwnerHistory, which refuses live roots: reset is a user-facing
+// clean-slate operation, deletion is disposal of a session that is going away regardless. DeletedEvents
+// publish only after commit.
 func (s *BatchStore) BatchOwnerDeleteHistory(ctx context.Context, messages message.Service, owner string) (BatchOwnerDeleteOutcome, error) {
 	if owner == "" {
 		return BatchOwnerDeleteOutcome{}, errors.New("batch owner delete: owner is required")
@@ -729,4 +712,169 @@ func batchCommitOutcomeState(s jobbatch.State) string {
 		return ""
 	}
 	return string(s)
+}
+
+// batchProjectParkTx persists one root's park deltas into the batch_park_images event ledger on the CALLER's transaction —
+// the same writer transaction as the node projection and the root sequence fence, so any typed failure aborts THAT node
+// projection transaction wholesale. The phase machine is the engine's own: every
+// legal edge (P/Y/A1/C/X/K) is applied with park.Transition to the EXACT predecessor attempt (the latest committed ledger
+// image, or a row produced earlier in this same ordered delta list, so a P's question token carries through its A/C rows),
+// and every image is validated with park.ValidateImage before any insert. Append-only: a committed identity with the SAME
+// phase is an exact replay classified BEFORE the terminal and token fences so a replay stays a no-op even after a C token
+// rotation; a DIFFERENT phase is a hard conflict.
+// preState carries each delta node's PERSISTED PRE-transition state (updates and record-only deltas alike): the fence must
+// judge the node as the engine saw it, not as this transition leaves it. Token fence: one
+// transition can carry deltas under TWO tokens (the old-token start_rejected, then the re-admission's
+// answer_consumed under the final Changed token); each delta's token must equal predecessor or final. Mirror
+// kinds record a confirmed release; closures go via batchParkExitClosures.
+func batchProjectParkTx(ctx context.Context, q *db.Queries, host, runner string, p BatchRootProjection, sequence int64, preState map[string]string) error {
+	owner, root, records := p.Owner, p.Root, p.ParkRecords
+	terminal := make(map[string]bool, len(p.Updates))
+	for _, u := range p.Updates {
+		if batchTerminalStates[u.State] {
+			terminal[u.NodeID] = true
+		}
+	}
+	if len(records) == 0 && len(terminal) == 0 {
+		return nil
+	}
+	attempts := make(map[string]park.Attempt, len(records)+len(terminal))
+	preTok := make(map[string]uint64, len(records)+len(terminal))
+	preSeq := make(map[string]uint64, len(records)+len(terminal))
+	seed := func(node string) error {
+		if _, ok := attempts[node]; ok {
+			return nil
+		}
+		st, ltoken, lseq, err := q.LatestBatchParkImageTx(ctx, root, node)
+		if err != nil {
+			return err
+		}
+		attempts[node] = park.Image{RootID: string(root), NodeID: node, Token: uint64(ltoken), QuestionToken: uint64(st.QuestionToken), Seq: uint64(lseq), Phase: park.Phase(st.Phase), Charged: st.Charged, Quiesced: st.Quiesced}.Attempt()
+		preTok[node], preSeq[node] = uint64(ltoken), uint64(lseq)
+		return nil
+	}
+	validate := func(node, kind string, a park.Attempt) error {
+		if err := park.ValidateImage(park.Image{RootID: string(root), NodeID: node, Token: a.Token, QuestionToken: a.QuestionToken, Seq: a.Seq, Phase: a.Phase, Charged: a.Charged, Quiesced: a.Quiesced}); err != nil {
+			return fmt.Errorf("batch park image %s/%s: %w", node, kind, err)
+		}
+		return nil
+	}
+	var rows []db.BatchParkImageRow
+	for _, rec := range records {
+		node := string(rec.Node)
+		if err := seed(node); err != nil {
+			return err
+		}
+		token, terr := batchCommitUint64(rec.Token)
+		seq, serr := batchCommitUint64(rec.Seq)
+		if terr != nil {
+			return terr
+		}
+		if serr != nil {
+			return serr
+		}
+		row, err := q.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: root, NodeID: node, OwnerSessionID: owner})
+		if err != nil {
+			return fmt.Errorf("batch park node %s: %w", rec.Node, err)
+		}
+		if row.HostID != host || row.RunnerID != runner {
+			return fmt.Errorf("batch park identity fence %s: node (%s,%s) != delta (%s,%s): %w",
+				rec.Node, row.HostID, row.RunnerID, host, runner, session.ErrBatchProjectionConflict)
+		}
+		delta := db.BatchParkDeltaRow{NodeID: node, Token: token, Seq: seq, Kind: rec.Kind, Phase: string(rec.Phase)}
+		// Exact-identity replay BEFORE the token fence (see doc comment).
+		existing, found, err := q.GetBatchParkImageTx(ctx, root, delta)
+		if err != nil {
+			return err
+		}
+		if found {
+			if existing.Phase != delta.Phase {
+				return fmt.Errorf("batch park conflicting replay %s/%s: committed phase %s != delta phase %s: %w",
+					rec.Node, rec.Kind, existing.Phase, delta.Phase, session.ErrBatchProjectionConflict)
+			}
+			continue // Exact replay: no fold movement, no second row.
+		}
+		// Terminal input fence, judged on the PERSISTED PRE-transition state (so a legal P→X→Y inside one transition
+		// is never self-rejected): a node that was ALREADY terminal accepts only the engine's own terminal-closure
+		// records (K/X, settled, start_rejected); exact replays were classified above, any other NEW input — with
+		// or without a node update in this transition — is a conflict.
+		if batchTerminalStates[preState[node]] {
+			switch rec.Kind {
+			case string(jobbatch.EventStartRejected), string(jobbatch.EventSettled),
+				string(park.InputCancel), string(park.InputExpire), string(jobbatch.EventQuestionExpired):
+			default:
+				return fmt.Errorf("batch park terminal fence %s: new %s on a terminal node: %w",
+					rec.Node, rec.Kind, session.ErrBatchProjectionConflict)
+			}
+		}
+		if token != int64(preTok[node]) && token != row.Token {
+			return fmt.Errorf("batch park token fence %s: delta token %d is neither predecessor %d nor final %d: %w",
+				rec.Node, token, preTok[node], row.Token, session.ErrBatchProjectionConflict)
+		}
+		a := attempts[node]
+		if in, ok := batchParkInputs[rec.Kind]; ok {
+			if a.Phase == park.PhaseNone {
+				// First contact: the leaf's admission charge arms the attempt.
+				a = park.Attempt{Token: uint64(token), Charged: true}
+			}
+			out, _, terr := park.Transition(a, in)
+			if terr != nil {
+				return fmt.Errorf("batch park edge %s/%s: %w", node, rec.Kind, terr)
+			}
+			if in == park.InputPublish && out.Seq != uint64(seq) {
+				return fmt.Errorf("batch park sequence divergence %s: engine %d != delta %d: %w",
+					rec.Node, out.Seq, seq, session.ErrBatchProjectionConflict)
+			}
+			if in == park.InputConsume {
+				out.Token = uint64(token) // The engine re-arms under the NEW admission token.
+			}
+			a = out
+		} else if rec.Kind == string(jobbatch.EventStartRejected) {
+			if a.Phase != park.PhaseResumed || !a.Charged || a.Quiesced || (rec.Phase != park.PhaseAnswered && rec.Phase != park.PhaseResumed) {
+				return fmt.Errorf("batch park mirror %s/%s: %w", node, rec.Kind, park.ErrEdge)
+			}
+			out, _, terr := park.Transition(a, park.InputAck)
+			if terr != nil {
+				return fmt.Errorf("batch park mirror %s/%s: %w", node, rec.Kind, park.ErrEdge)
+			}
+			a = out
+			a.Phase = park.Phase(rec.Phase) // capacity reject re-arms A; non-capacity parkMirrorRelease keeps R.
+		} else if rec.Kind == string(jobbatch.EventSettled) {
+			// Terminal settled R mirror: charged R releases through the ack edge; an uncharged quiesced R is the no-op whose Y already returned the unit (engine parkSettleLeaf tail). Nothing else is a mirror.
+			if a.Phase != park.PhaseResumed || park.Phase(rec.Phase) != park.PhaseResumed || a.Charged == a.Quiesced {
+				return fmt.Errorf("batch park mirror %s/%s: %w", node, rec.Kind, park.ErrEdge)
+			}
+			if a.Charged {
+				out, rerr := park.Release(a)
+				if rerr != nil {
+					return fmt.Errorf("batch park mirror %s/%s: %w", node, rec.Kind, park.ErrEdge)
+				}
+				a = out
+			}
+		} else {
+			return fmt.Errorf("batch park kind %s: %w", rec.Kind, session.ErrBatchProjectionConflict)
+		}
+		if (rec.Kind != string(jobbatch.EventParkPublished) && a.Seq != uint64(seq)) || a.Phase != park.Phase(rec.Phase) {
+			return fmt.Errorf("batch park divergence %s/%s: engine (%d,%s) != delta (%d,%s): %w",
+				rec.Node, rec.Kind, a.Seq, a.Phase, seq, rec.Phase, session.ErrBatchProjectionConflict)
+		}
+		// A TERMINAL node row settles a held unit without a second record (parkSettleLeaf tail).
+		if terminal[node] && a.Phase.Disposition() {
+			a.Charged, a.Quiesced = false, true
+		}
+		if err := validate(node, rec.Kind, a); err != nil {
+			return err
+		}
+		attempts[node], preTok[node], preSeq[node] = a, uint64(token), uint64(seq)
+		rows = append(rows, db.BatchParkImageRow{NodeID: node, Token: token, Seq: seq, Kind: rec.Kind, State: db.BatchParkImageState{Phase: string(a.Phase), QuestionToken: int64(a.QuestionToken), Charged: a.Charged, Quiesced: a.Quiesced}})
+	}
+	// Terminal node-row closures (see batchParkExitClosures).
+	rows, cerr := batchParkExitClosures(string(root), terminal, attempts, preTok, preSeq, seed, validate, rows)
+	if cerr != nil {
+		return cerr
+	}
+	for i := range rows {
+		rows[i].ProjectionSequence = sequence
+	}
+	return q.InsertBatchParkImagesTx(ctx, owner, root, time.Now().Unix(), rows)
 }
