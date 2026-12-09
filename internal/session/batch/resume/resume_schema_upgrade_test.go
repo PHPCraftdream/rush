@@ -492,6 +492,7 @@ func TestParkSchemaUpgradeFreshAndUpgradedEmpty(t *testing.T) {
 		// migration (adoption adds its own cursor via a future additive one).
 		info, err := conn.QueryContext(ctx, "PRAGMA table_info(batch_park_images)")
 		require.NoError(t, err)
+		defer func() { _ = info.Close() }()
 		var cols []string
 		for info.Next() {
 			var cid, notnull, pk int
@@ -501,7 +502,6 @@ func TestParkSchemaUpgradeFreshAndUpgradedEmpty(t *testing.T) {
 			cols = append(cols, col)
 		}
 		require.NoError(t, info.Err())
-		require.NoError(t, info.Close())
 		require.NotContains(t, cols, "cursor", "batch_park_images must not carry a cursor column")
 	}
 	fresh, err := db.Connect(ctx, t.TempDir())
