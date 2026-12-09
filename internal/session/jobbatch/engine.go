@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 )
 
 // Engine is a deterministic, single-owner batch state machine.
@@ -33,7 +35,6 @@ type Engine struct {
 	holeReady, holePending int                            // Lowest slot nilled by this drain pass per queue; -1 = none.
 }
 
-// NewEngine validates and takes a detached copy of the scheduling limits.
 func NewEngine(l Limits) (*Engine, error) {
 	if l.MaxConcurrent <= 0 || l.MaxDepth <= 0 || l.MaxNodes <= 0 {
 		return nil, fmt.Errorf("%w: positive limits required", ErrInvalidSpec)
@@ -65,7 +66,6 @@ func (t *coreTransition) change(n *treeNode) {
 	}
 }
 
-// Apply validates the entire event before changing any engine state.
 func (e *Engine) Apply(ev Event) (Transition, error) {
 	if e.final {
 		return Transition{}, fmt.Errorf("%w", ErrClosed)
@@ -73,6 +73,9 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 	staged, n, err := e.validate(ev)
 	if err != nil {
 		return Transition{}, err
+	}
+	if n == nil && staged == nil && isParkEvent(ev.Type) {
+		return Transition{}, nil // Idempotent park replay: zero Transition, no sequence, no settle/admit.
 	}
 	e.sequence++
 	t := &coreTransition{Transition: Transition{Sequence: e.sequence, Event: ev}, seen: map[ID]bool{}, created: map[ID]bool{}, settled: map[ID]bool{}}
@@ -109,6 +112,11 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 		t.change(n)
 	case EventStartRejected:
 		e.releaseUnit(n)
+		if ev.Reason == RejectCapacity && n.park != nil && n.park.Phase == park.PhaseResumed {
+			e.parkStartRejected(n, t)
+		} else {
+			e.parkMirrorRelease(n, t)
+		}
 		n.view.Control = ControlNone
 		n.view.ControlPending = false
 		n.view.ControlError = ""
@@ -127,7 +135,8 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 			e.terminal(n, StateFailed, t)
 		}
 	case EventSettled:
-		e.releaseUnit(n)
+		e.parkReleaseIfHeld(n) // PARK unit release is guarded; see engine_park.go.
+		e.parkSettleLeaf(n, t) // K disposition + charge mirror before terminal.
 		e.generation[n.task.Group]++
 		n.view.Outcome = Outcome{State: ev.Result.State, Code: ev.Result.Code, Summary: ev.Result.Summary}
 		state := ev.Result.State
@@ -149,6 +158,8 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 		n.released = true
 		e.remove(n)
 		e.released[ev.Root] = true
+	case EventParkPublished, EventParkAcknowledged, EventAnswerAccepted, EventAnswerConsumed, EventQuestionExpired:
+		e.applyPark(n, ev, t)
 	}
 	if e.walkInstrument != nil {
 		e.walkInstrument("settle", len(e.live))
@@ -189,11 +200,6 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 	return t.Transition, nil
 }
 
-// retireSettledRoots moves terminal roots out of the live scheduling slice at
-// the end of an Apply, after settlement transition, notices and changed
-// views were constructed. e.roots keeps every retained root exactly as
-// before; only the walks use live. The in-place filter preserves order and
-// translates the round-robin cursor.
 func (e *Engine) retireSettledRoots() {
 	if len(e.live) == 0 {
 		return
@@ -225,7 +231,6 @@ func (e *Engine) retireSettledRoots() {
 	e.logicLive = logicLive
 }
 
-// dropTaskPayloads releases Engine ownership of task payloads; Payload is never a view field.
 func (e *Engine) dropTaskPayloads() {
 	for _, n := range e.nodes {
 		if n.task != nil {
@@ -241,6 +246,10 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 	e.defBytesPending = 0 // staged byte charges never survive a rejected event
 	rest := ev
 	rest.Type = ""
+	if ev.Seq != 0 && !isParkEvent(ev.Type) { // Seq is park-lane only; park types zero it in validateParkEvent.
+		return invalid()
+	}
+	rest.Seq = 0
 	switch ev.Type {
 	case EventSubmit:
 		rest.Root = ""
@@ -271,6 +280,9 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 		rest.Code = ""
 	case EventCapacityAvailable:
 		rest.Group = ""
+	case EventParkPublished, EventParkAcknowledged, EventAnswerAccepted, EventAnswerConsumed, EventQuestionExpired:
+		n, err := e.validateParkEvent(ev)
+		return nil, n, err
 	case EventHostClosing:
 	case EventRelease:
 		rest.Root = ""
@@ -367,7 +379,7 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 	if ev.Type == EventStopRequested {
 		return nil, n, nil
 	}
-	if n.task == nil || ev.Token == 0 || ev.Token != n.view.Token || !n.view.State.Active() {
+	if n.task == nil || ev.Token == 0 || ev.Token != n.view.Token || !(n.view.State.Active() || ev.Type == EventDeadlineExpired && n.parkResume) {
 		return invalid()
 	}
 	switch ev.Type {
@@ -421,16 +433,16 @@ type treeNode struct {
 	decided, logicSubtree bool
 	logicQueued           bool
 	rootRank              int
-	// logicBytes is the root's cumulative installed definition wire bytes
-	// (bindSiblings accounting); it lives on the root node so a rejected or
-	// released tree discards its whole budget with the node.
-	logicBytes    int
-	logicGraph    *logicGraph
-	logicNames    map[string]*treeNode
-	logicMembers  []*treeNode
-	logicMemberAt []int       // logicMembers[j] -> graph item index (built per bind, immutable)
-	logicItemAt   []int       // graph item index -> logicMembers index, -1 if unnamed/order-only
-	q             *queueEntry // This leaf's entry in the persistent pending-decision queue.
+	logicBytes            int
+	logicGraph            *logicGraph
+	park                  *park.Attempt // PARK lane question phase; nil without park events.
+	parkCause             Cause
+	parkResume            bool // C accepted; awaits ordered admission.
+	logicNames            map[string]*treeNode
+	logicMembers          []*treeNode
+	logicMemberAt         []int       // logicMembers[j] -> graph item index (built per bind, immutable)
+	logicItemAt           []int       // graph item index -> logicMembers index, -1 if unnamed/order-only
+	q                     *queueEntry // This leaf's entry in the persistent pending-decision queue.
 }
 
 func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, count *int) (*treeNode, error) {
@@ -503,7 +515,7 @@ func (e *Engine) install(n *treeNode, t *coreTransition) {
 	e.nodes[n.view.ID] = n
 	t.created[n.view.ID] = true
 	t.change(n)
-	installLogicRecords(n, t) // Explicit created ID + detached definition.
+	installLogicRecords(n, t)
 	if n.logic != nil {
 		e.queueLeaf(n)
 	}
@@ -535,9 +547,6 @@ func (e *Engine) terminal(n *treeNode, s State, t *coreTransition) {
 		n.view.ControlError = ""
 	}
 	t.settled[n.view.ID] = true
-	// Legacy terminal facts of a logic-bearing root wake too: the next
-	// sequential position needs them, and wake() gates the sibling-graph
-	// reverse index on f.logic != nil, so they never evaluate a consumer.
 	root := e.nodes[n.view.Root]
 	if root != nil && root.logicSubtree {
 		if e.decisions != nil {
@@ -567,8 +576,8 @@ func (e *Engine) cancel(n *treeNode, c Cause, retry bool, t *coreTransition) {
 		}
 		return
 	}
-	if n.view.State == StatePending {
-		e.terminal(n, causeState(n.view.Cause), t)
+	if e.parkCancelQuiesced(n, t) || n.view.State == StatePending {
+		e.terminal(n, causeState(n.view.Cause), t) // L9/B5: a quiesced parked leaf (K disposition first) or a pending one settles here.
 		return
 	}
 	if n.view.State != StateCancelling {
@@ -621,10 +630,9 @@ func (e *Engine) settle(n *treeNode, t *coreTransition) {
 }
 
 func (e *Engine) releaseUnit(n *treeNode) { e.active--; e.groups[n.task.Group]-- }
-
 func (e *Engine) subtreeActive(n *treeNode) int {
 	if n.task != nil {
-		if n.view.State.Active() {
+		if n.view.State.Active() && (n.park == nil || n.park.Charged) { // a parked leaf whose unit Y returned counts zero
 			return 1
 		}
 		return 0
@@ -675,6 +683,9 @@ func (e *Engine) candidate(n *treeNode) *treeNode {
 		return nil
 	}
 	if n.task != nil {
+		if r := e.parkResumeCandidate(n); r != nil {
+			return r // PARK resume joins the SAME ordered scan as fresh work.
+		}
 		if e.eligible(n) {
 			return n
 		}
@@ -725,6 +736,9 @@ func (e *Engine) admit(t *coreTransition) {
 			}
 		}
 		t.Commands = append(t.Commands, Command{Type: CommandStartLeaf, Node: leaf.view.ID, Token: leaf.view.Token, Launch: Launch{ID: leaf.view.ID, Token: leaf.view.Token, Task: *leaf.task}})
+		if leaf.parkResume {
+			e.parkResumeCommit(leaf, t) // PARK C edge rides THIS transition.
+		}
 	}
 	if e.walkInstrument != nil {
 		e.walkInstrument("admit", visited)
@@ -775,7 +789,6 @@ func (e *Engine) View(id ID) (NodeView, bool) {
 	return n.view, true
 }
 
-// Snapshot returns an immutable pre-order snapshot of any unreleased batch.
 func (e *Engine) Snapshot(id ID) (BatchView, bool) {
 	n, ok := e.nodes[id]
 	if !ok || n.task != nil {
@@ -786,6 +799,7 @@ func (e *Engine) Snapshot(id ID) (BatchView, bool) {
 	walk = func(p *treeNode) {
 		for _, c := range p.children {
 			v.Descendants = append(v.Descendants, c.view)
+			e.parkSnapshotRef(&v, c)
 			walk(c)
 		}
 	}
@@ -821,6 +835,7 @@ func (e *Engine) counts(n *treeNode) Counts {
 		case StateSkipped:
 			counts.Skipped++
 		}
+		parkCounts(p.park, &counts)
 	}
 	walk(n)
 	return counts
