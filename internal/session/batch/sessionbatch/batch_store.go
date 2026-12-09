@@ -445,13 +445,12 @@ func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p
 		if fenced != 0 {
 			v.Wake = 0
 		}
-		// Every selected notice names a settled node, and settled nodes are
-		// always in the same transition's Changed set (engine.go), so the
-		// preceding ProjectBatchNode update already moved the row to exactly
-		// this projection_sequence. 0 rows therefore means notice_selected
-		// was already 1: a projection identity conflict, never tolerated (an
-		// exact replay of a selected notice is a known gap, #345).
-		if err := session.BatchRequireRow(q.SelectBatchNodeNotice(ctx, v)); err != nil {
+		// Settled nodes are always in the same transition's Changed set
+		// (engine.go), so 0 rows means notice_selected was already 1: an
+		// exact replay of THIS projection_sequence is a silent no-op
+		// (#347), anything else a projection identity conflict;
+		// batchNoticeSelectOrReplay (batch_delivery_store.go) decides.
+		if err := batchNoticeSelectOrReplay(ctx, q, v, host, runner, sequence); err != nil {
 			return err
 		}
 	}
