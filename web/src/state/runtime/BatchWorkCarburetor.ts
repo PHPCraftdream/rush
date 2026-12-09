@@ -57,6 +57,25 @@ const mergeCompletions = (
   return [...byKey.values()];
 };
 
+/** A node paired with its id. */
+const nodeEntry = (node: BatchWorkNode): [string, BatchWorkNode] => [node.nodeID, node];
+
+/**
+ * Merges one incoming node over its prior version: for the webmeta fields, an
+ * omitted value retains the prior one, while any incoming-present value wins
+ * (including a new decisionReason).
+ *
+ * @param prior - the prior version of the node, or undefined when new
+ * @param next - the incoming node
+ */
+const mergeNode = (prior: BatchWorkNode | undefined, next: BatchWorkNode): BatchWorkNode => ({
+  ...next,
+  itemID: "itemID" in next ? next.itemID : prior?.itemID,
+  needs: "needs" in next ? next.needs : prior?.needs,
+  if: "if" in next ? next.if : prior?.if,
+  decisionReason: "decisionReason" in next ? next.decisionReason : prior?.decisionReason,
+});
+
 /**
  * Appends the prior nodes an update left out.
  *
@@ -68,7 +87,8 @@ const keepMissingNodes = (nodes: BatchWorkNode[], prior: readonly BatchWorkNode[
 };
 
 /**
- * Merges incoming roots over the previous ones; prior nodes missing from an update are kept.
+ * Merges incoming roots over the previous ones; prior nodes missing from an update are kept
+ * and same-node webmeta fields omitted by a partial update retain their prior values.
  *
  * @param previous - roots already held
  * @param incoming - roots of the partial snapshot
@@ -84,7 +104,8 @@ const mergeRoots = (previous: readonly BatchWorkRoot[], incoming: readonly Batch
       continue;
     }
     seen.add(next.rootID);
-    const nodes = [...next.nodes];
+    const priorByID = new Map(prior.nodes.map(nodeEntry));
+    const nodes = next.nodes.map((node) => mergeNode(priorByID.get(node.nodeID), node));
     keepMissingNodes(nodes, prior.nodes);
     out.push({ ...next, nodes });
   }
