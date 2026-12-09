@@ -133,6 +133,21 @@ type BatchNode struct {
 	ResponseEnvelope    sql.NullString `json:"response_envelope"`
 }
 
+type BatchParkImage struct {
+	RootID             string `json:"root_id"`
+	NodeID             string `json:"node_id"`
+	OwnerSessionID     string `json:"owner_session_id"`
+	LogicalToken       int64  `json:"logical_token"`
+	QuestionSeq        int64  `json:"question_seq"`
+	Kind               string `json:"kind"`
+	Phase              string `json:"phase"`
+	QuestionToken      int64  `json:"question_token"`
+	Charged            int64  `json:"charged"`
+	Quiesced           int64  `json:"quiesced"`
+	ProjectionSequence int64  `json:"projection_sequence"`
+	CreatedAt          int64  `json:"created_at"`
+}
+
 type BatchQuestion struct {
 	RootID             string         `json:"root_id"`
 	NodeID             string         `json:"node_id"`
