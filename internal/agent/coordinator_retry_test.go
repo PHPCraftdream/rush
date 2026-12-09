@@ -285,8 +285,13 @@ func TestShouldRetryTurn(t *testing.T) {
 	overloadErr := providerErr(http.StatusTooManyRequests, "The service may be temporarily overloaded")
 	quotaErr := providerErr(http.StatusTooManyRequests, "Your quota has been exhausted")
 
+	// One env for the whole test: each subtest creates its own session
+	// via appendAssistant (unique IDs), so nothing observes another
+	// subtest's rows, and skipping redundant SQLite open+migrate cycles
+	// saves seconds per run. Assertions are untouched.
+	env := testEnv(t)
+
 	t.Run("stall title with nil error retries", func(t *testing.T) {
-		env := testEnv(t)
 		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{stallFinish})
 		assert.True(t, coord.shouldRetryTurn(t.Context(), sid, context.Canceled, ownMsgID /* the attempt's own assistant row */))
 	})
@@ -295,32 +300,27 @@ func TestShouldRetryTurn(t *testing.T) {
 		// `rush run --idle-timeout` (CallOptions.IdleTimeout > 0) must end
 		// the run outright instead of silently absorbing
 		// streamStallRetriesDefault extra attempts — see IdleTimeout's doc.
-		env := testEnv(t)
 		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{stallFinish})
 		ctx := WithCallOptions(t.Context(), &CallOptions{IdleTimeout: 15 * time.Minute})
 		assert.False(t, coord.shouldRetryTurn(ctx, sid, context.Canceled, ownMsgID /* the attempt's own assistant row */))
 	})
 
 	t.Run("empty-stream finish with nil error retries", func(t *testing.T) {
-		env := testEnv(t)
 		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{emptyStreamFinish})
 		assert.True(t, coord.shouldRetryTurn(t.Context(), sid, nil, ownMsgID /* the attempt's own assistant row */))
 	})
 
 	t.Run("429 overload error retries", func(t *testing.T) {
-		env := testEnv(t)
 		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{emptyStreamFinish})
 		assert.True(t, coord.shouldRetryTurn(t.Context(), sid, overloadErr, ownMsgID /* the attempt's own assistant row */))
 	})
 
 	t.Run("429 quota error does not retry", func(t *testing.T) {
-		env := testEnv(t)
 		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{emptyStreamFinish})
 		assert.False(t, coord.shouldRetryTurn(t.Context(), sid, quotaErr, ownMsgID /* the attempt's own assistant row */))
 	})
 
 	t.Run("turn with content does not retry even on transient error", func(t *testing.T) {
-		env := testEnv(t)
 		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{
 			message.TextContent{Text: "partial answer"},
 			emptyStreamFinish,
@@ -329,7 +329,6 @@ func TestShouldRetryTurn(t *testing.T) {
 	})
 
 	t.Run("clean end_turn finish does not retry", func(t *testing.T) {
-		env := testEnv(t)
 		coord, sid, ownMsgID := appendAssistant(t, env, []message.ContentPart{cleanFinish})
 		assert.False(t, coord.shouldRetryTurn(t.Context(), sid, nil, ownMsgID /* the attempt's own assistant row */))
 	})
