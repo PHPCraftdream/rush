@@ -13,6 +13,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/client/apiclient"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/apibatch"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -648,4 +649,193 @@ func TestBatchAddAnonymousRetryAppendsTwiceKnownLimitation(t *testing.T) {
 		}
 	}
 	require.Equal(t, 2, appended, "both anonymous retries appended")
+}
+
+// TestBatchSequentialCreateAndAddParentModeParity is the real REST create and
+// Add surface for sequential-mode intake parity. The provider parks the first
+// request so the live root stays open behind it. The valid sequential create
+// (named seed + ANONYMOUS order-only leaf + a later sibling with a back need)
+// is accepted; a forward-need cycle create is refused at admission with the
+// typed dependency_cycle diagnostic and writes no row; a valid Add appends
+// against the root's ACTUAL sequential parent mode, and a forward-need cycle
+// Add is refused with no appended node.
+func TestBatchSequentialCreateAndAddParentModeParity(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseProvider := func() { releaseOnce.Do(func() { close(release) }) }
+	entered := make(chan struct{}, 1)
+	provider := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, batchSSEText("ok"))
+	}
+	f := newBatchFixture(t, provider)
+	t.Cleanup(releaseProvider)
+	token := f.token(t, "seqrest", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	client := f.apiClient(t, token)
+	ctx := clientContext(t)
+
+	// Valid sequential create: accepted; the seed parks at the provider so
+	// the root stays live for Add.
+	created, err := client.CreateBatch(ctx, []byte(`{"mode":"sequential","items":[{"id":"seed","tool":"agent","input":{"prompt":"seed"}},{"tool":"agent","input":{"prompt":"order only"}},{"id":"after","needs":["seed"],"if":"always()","tool":"agent","input":{"prompt":"after"}}]}`), "")
+	require.NoError(t, err)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("provider was not entered before Add")
+	}
+
+	// Forward-need cycle create: refused at admission with the typed
+	// diagnostic and NO row for the refused root.
+	fac, ferr := f.app.BatchCLIStore()
+	require.NoError(t, ferr)
+	sess := serviceSessionID(token2ID(t, f, token))
+	before, rerr := fac.Store.BatchAPIRoots(ctx, sess)
+	require.NoError(t, rerr)
+	cycle := f.do(t, token, http.MethodPost, "/batches",
+		`{"mode":"sequential","items":[{"id":"a","needs":["x"],"tool":"agent","input":{"prompt":"a"}},{"id":"x","tool":"agent","input":{"prompt":"x"}}]}`)
+	require.Equal(t, http.StatusBadRequest, cycle.Status, string(cycle.Body))
+	require.Contains(t, string(cycle.Body), "dependency_cycle", "the typed cycle diagnostic is served: %s", string(cycle.Body))
+	require.NotContains(t, string(cycle.Body), "500", "a graph refusal is never a server fault")
+	after, rerr := fac.Store.BatchAPIRoots(ctx, sess)
+	require.NoError(t, rerr)
+	require.Len(t, after, len(before), "a refused sequential create wrote no row")
+
+	// Valid sequential Add: compiles old + append under the root's actual
+	// sequential parent mode (the anonymous order-only leaf and the back
+	// need make the order edges observable).
+	addOK := f.do(t, token, http.MethodPost, "/batches/"+created.RootID+"/nodes/"+created.RootID+"/add",
+		`[{"id":"next","needs":["seed"],"if":"always()","tool":"agent","input":{"prompt":"next"}}]`)
+	require.Equal(t, http.StatusAccepted, addOK.Status, string(addOK.Body))
+
+	// Forward-need cycle Add: the appended fragment's first sibling needs a
+	// later one, and the sequential order edge back closes the loop — the
+	// engine binder refuses with the typed diagnostic, nothing lands.
+	cycleAdd := f.do(t, token, http.MethodPost, "/batches/"+created.RootID+"/nodes/"+created.RootID+"/add",
+		`[{"id":"fwd","needs":["back"],"tool":"agent","input":{"prompt":"fwd"}},{"id":"back","tool":"agent","input":{"prompt":"back"}}]`)
+	require.Equal(t, http.StatusBadRequest, cycleAdd.Status, string(cycleAdd.Body))
+	require.Contains(t, string(cycleAdd.Body), "dependency_cycle", "the typed cycle diagnostic is served on Add: %s", string(cycleAdd.Body))
+
+	// Settle: only the valid fragment landed; the refused fragments left no
+	// node behind.
+	releaseProvider()
+	done := f.waitBatchDone(t, token, created.RootID)
+	require.Equal(t, "completed", done.State)
+	require.Len(t, done.Nodes, 5, "root plus seed, anonymous order leaf, after, and the one appended fragment sibling")
+	byItem := map[string]apibatch.APIBatchNode{}
+	for _, node := range done.Nodes {
+		byItem[node.ItemID] = node
+	}
+	require.Contains(t, byItem, "next", "the valid appended fragment landed")
+	require.Equal(t, []string{"seed"}, byItem["next"].Needs)
+	_, ok := byItem["after"]
+	require.True(t, ok, "the created back-need sibling landed")
+	for _, ghost := range []string{"fwd", "back"} {
+		_, ok := byItem[ghost]
+		require.False(t, ok, "refused fragment item %q must not appear in the tree", ghost)
+	}
+}
+
+// TestSessionWebSocketSequentialAddValidAndCycleThroughRealIntake is the
+// authenticated real-WebSocket Add surface for sequential-mode intake parity:
+// a live sequential root (created via the REST intake, its seed parked at the
+// provider) receives a valid Add over the real socket — an ANONYMOUS
+// order-only leaf plus a logic sibling with a back need — which is accepted;
+// a forward-need cycle fragment over the same socket is refused with the
+// typed dependency_cycle diagnostic and appends nothing.
+func TestSessionWebSocketSequentialAddValidAndCycleThroughRealIntake(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseProvider := func() { releaseOnce.Do(func() { close(release) }) }
+	entered := make(chan struct{}, 1)
+	provider := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, batchSSEText("ok"))
+	}
+	f := newBatchFixture(t, provider)
+	t.Cleanup(releaseProvider)
+	token := f.token(t, "wsseq", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	ctx := clientContext(t)
+	client := f.apiClient(t, token)
+	created, err := client.CreateBatch(ctx, []byte(`{"mode":"sequential","items":[{"id":"seed","tool":"agent","input":{"prompt":"hold for Add"}}]}`), "")
+	require.NoError(t, err)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("provider was not entered before Add")
+	}
+	sess := serviceSessionID(token2ID(t, f, token))
+	conn := f.dialWS(t, token)
+
+	// Valid sequential Add: anonymous order-only leaf, then a logic sibling
+	// with a back need — accepted on the real wire.
+	valid := wsRequest(t, conn, "seqok", CmdBatchAdd, map[string]any{
+		"sessionID": sess, "rootID": created.RootID, "nodeID": created.RootID,
+		"items": []any{
+			map[string]any{"task": map[string]any{
+				"kind":    "controlled",
+				"payload": map[string]any{"tool": "agent", "input": map[string]any{"prompt": "order only"}},
+			}},
+			map[string]any{"task": map[string]any{
+				"kind":    "controlled",
+				"payload": map[string]any{"tool": "agent", "input": map[string]any{"prompt": "appended"}},
+				"id":      "appended", "needs": []string{"seed"}, "if": "always()",
+			}},
+		},
+	})
+	result := wsControlResult(t, valid)
+	require.True(t, result.OK, result.Result)
+
+	// Forward-need cycle Add over the same socket: refused with the typed
+	// diagnostic; nothing is appended.
+	cycle := wsRequest(t, conn, "seqcycle", CmdBatchAdd, map[string]any{
+		"sessionID": sess, "rootID": created.RootID, "nodeID": created.RootID,
+		"items": []any{
+			map[string]any{"task": map[string]any{
+				"kind":    "controlled",
+				"payload": map[string]any{"tool": "agent", "input": map[string]any{"prompt": "fwd"}},
+				"id":      "fwd", "needs": []string{"back"},
+			}},
+			map[string]any{"task": map[string]any{
+				"kind":    "controlled",
+				"payload": map[string]any{"tool": "agent", "input": map[string]any{"prompt": "back"}},
+				"id":      "back",
+			}},
+		},
+	})
+	result = wsControlResult(t, cycle)
+	require.False(t, result.OK, result.Result)
+	require.Contains(t, result.Result, "dependency_cycle", "the typed cycle diagnostic survives the real dispatch: %s", result.Result)
+
+	// Persisted truth: only the valid fragment landed (root, seed, anonymous
+	// order leaf, appended — the cycle fragment left nothing).
+	fac, ferr := f.app.BatchCLIStore()
+	require.NoError(t, ferr)
+	snapshot, rerr := fac.Store.Read(ctx, sess, created.RootID)
+	require.NoError(t, rerr)
+	require.Len(t, snapshot.Nodes, 4, "the cycle fragment appended no node")
+
+	releaseProvider()
+	done := f.waitBatchDone(t, token, created.RootID)
+	require.Equal(t, "completed", done.State)
+	require.Len(t, done.Nodes, 4)
+	byItem := map[string]apibatch.APIBatchNode{}
+	for _, node := range done.Nodes {
+		byItem[node.ItemID] = node
+		require.NotEqual(t, "fwd", node.ItemID, "the cycle fragment must not appear in the tree")
+	}
+	appended, ok := byItem["appended"]
+	require.True(t, ok, "the valid appended sibling settled")
+	require.Equal(t, []string{"seed"}, appended.Needs)
 }

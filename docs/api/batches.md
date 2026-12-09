@@ -29,7 +29,13 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 {"mode":"parallel","items":[{"id":"check","tool":"view","input":{"file_path":"README.md"}},{"id":"report","needs":["check"],"if":"success()","tool":"view","input":{"file_path":"docs/jobbatch.md"}}]}
 ```
 
-Append leaves may use P1 logic (`id`, `needs`, `if`) and may reference existing or newly appended sibling IDs; fragments are compiled against the actual target parent's full sibling set. Logic validation returns typed diagnostics such as `not_yet_available`, `invalid_placement`, `unknown_need`, `cycle`, and `condition_type`; later-lane spellings remain unsupported. Duplicate arrays, duplicate logic keys and wrong-case P1 fields are rejected. Known limitation: Add retries are deduplicated only by author `id` — an Add fragment without author `id`s appends its items again on every retry.
+Append leaves may use P1 logic (`id`, `needs`, `if`) under parallel and sequential parents alike and may reference existing or newly appended sibling IDs; fragments are compiled against the actual target parent's full sibling set. Under a sequential parent every direct child — including unnamed leaves and nested batches — joins the sibling graph with order-only edges `child[i] → child[i+1]`; a forward `needs` reference is rejected with a deterministic cycle diagnostic even when the predicate is `always()` or statically false (parallel forward needs stay legal), a first-failure stop skips later positions structurally regardless of `always()`, and a skipped leaf is neutral, never implicitly gating legacy `continue` neighbors. Sequential example:
+
+```json
+{"mode":"sequential","items":[{"id":"check","tool":"view","input":{"file_path":"README.md"}},{"tool":"view","input":{"file_path":"main.go"}},{"id":"deploy","needs":["check"],"if":"success()","tool":"view","input":{"file_path":"docs/jobbatch.md"}}]}
+```
+
+Logic validation returns typed diagnostics such as `not_yet_available`, `invalid_placement`, `unknown_need` and `dependency_cycle`; later-lane spellings remain unsupported. Duplicate arrays, duplicate logic keys and wrong-case P1 fields are rejected. Known limitation: Add retries are deduplicated only by author `id` — an Add fragment without author `id`s appends its items again on every retry.
 
 A batch has `root_id`, `state`, `done`, `created_at`, `updated_at` and `nodes`. A node has `id`, `parent_id`, `kind` (`batch` or `task`), `ordinal`, `state`, `cause`, `tool`, the outcome fields (`outcome_state`, `outcome_code`, `outcome_summary`), `child_session_id`, `output`, `output_expired`, `awaiting_answer` and `question`. `done` is true once the root is in a terminal state (`completed`, `failed`, `cancelled`, `timed_out`, `interrupted`, `skipped`).
 
