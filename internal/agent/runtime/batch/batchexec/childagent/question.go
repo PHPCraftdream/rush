@@ -10,6 +10,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 )
 
 // QuestionNotice identifies a held question in a specific child incarnation.
@@ -27,7 +28,7 @@ type QuestionPublisher interface {
 }
 
 type questionPublishStore interface {
-	BatchPublishQuestion(context.Context, string, string, int64, string, string) error
+	BatchPublishQuestion(context.Context, string, string, int64, string, string, ...resume.Ask) error
 }
 
 type coordinatorQuestionPublisher struct {
