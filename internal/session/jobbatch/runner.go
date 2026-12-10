@@ -492,10 +492,10 @@ func (r *Runner) armNodeDeadline(node ID) {
 // over a RunnerConfig gate or public method — it crosses the exact
 // production intake (r.request → owner loop → r.apply → single Engine →
 // ordered commit publication), so ordering, fault fencing and commit
-// publication are exercised identically to legacy events, while NO public
-// intake exists: the method is unexported, so production callers (another
-// package) cannot construct or deliver a park event, and no public API
-// surface grows. The default remains dormant: zero production call sites.
+// publication are exercised identically to legacy events. This method is
+// unexported; DeliverParkEvent below is its single exported delegate and
+// grows no public API surface. The default remains dormant: zero production
+// call sites.
 func (r *Runner) parkEvent(ctx context.Context, ev Event) error {
 	if !isParkEvent(ev.Type) {
 		// Refused before the owner loop, the sequence or any engine state is
@@ -503,6 +503,15 @@ func (r *Runner) parkEvent(ctx context.Context, ev Event) error {
 		return fmt.Errorf("%w: %s", ErrUnsupported, ev.Type)
 	}
 	return r.request(ctx, &runnerRequest{event: ev}).err
+}
+
+// DeliverParkEvent delivers exactly one PARK event (P, A1, Y, C and X only)
+// through the same owner-loop intake, validation, ordering and fault fencing
+// as parkEvent. Non-park events are rejected before the owner loop with
+// ErrUnsupported. It grants no authority: the caller must prove the question,
+// the route, and the answer before delivery.
+func (r *Runner) DeliverParkEvent(ctx context.Context, ev Event) error {
+	return r.parkEvent(ctx, ev)
 }
 
 // parkBarrier verifies, ON THE OWNER LOOP (handleRequest), the physical
