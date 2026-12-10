@@ -135,6 +135,13 @@ func (r *Runner) commit(t Transition) string {
 // inputs. undo is the Add event's Engine checkpoint, attached to the
 // publication so a failed commit can restore the pre-Add Engine state.
 func (r *Runner) applyDurable(t Transition, undo *engineCheckpoint) (Transition, error) {
+	// Detach the PARK phase deltas from the Engine's transition slice: a
+	// delayed durable commit must never observe a caller mutating the
+	// caller-owned slice after acceptance (D2: the committed delta is
+	// frozen at acceptance).
+	if len(t.Park) > 0 {
+		t.Park = append([]ParkRecord(nil), t.Park...)
+	}
 	item := &runnerPublication{transition: t, records: r.captureRecords(t), snapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), undo: undo}
 	for id := range r.feed.known {
 		if v, ok := r.engine.View(id); ok && v.State.Terminal() {
@@ -223,7 +230,22 @@ func (r *Runner) applyDurable(t Transition, undo *engineCheckpoint) (Transition,
 	r.publicationQueue = append(r.publicationQueue, item)
 	r.currentPublication = item
 	if r.requestHooks != nil && r.requestHooks.transitioned != nil {
-		r.requestHooks.transitioned(t)
+		// Callback consumers get their OWN detached copy of the PARK delta:
+		// item.transition.Park is the captured commit payload, and a hook
+		// mutating tr.Park in place (it is a plain caller-visible slice)
+		// must never reach this item's commit hook or the records (D2: the
+		// capture boundary is applyDurable, not hook discipline).
+		cb := t
+		if len(t.Park) > 0 {
+			cb.Park = append([]ParkRecord(nil), t.Park...)
+		}
+		if len(t.Changed) > 0 {
+			// Detached from item.transition.Changed for the same D2 reason:
+			// item.transition is the commit payload, and a hook mutating its
+			// (aliased) Changed slice would corrupt publish's view refresh.
+			cb.Changed = append([]NodeView(nil), t.Changed...)
+		}
+		r.requestHooks.transitioned(cb)
 	}
 	return t, nil
 }
@@ -468,7 +490,16 @@ func (r *Runner) registerHandle(a *runnerAttempt, execution Execution) {
 	if a.contain {
 		r.containHandle(h)
 	}
-	if a.physicalReport && r.commitHook != nil {
+	// A physical report may already have been processed before Start
+	// returned (a completion callback firing inside Executor.Start): the
+	// completion message precedes runnerStartReturned in the inbox, and
+	// while the leaf is not yet accepted it can never be a parked W/A
+	// supersede (P requires an accepted leaf, which implies the handle is
+	// already registered), so the report here is a retained pre-acceptance
+	// report or a fault-path physical fact — either way the driver must be
+	// terminated at registration, on the durable AND the non-durable path
+	// alike, or the Y barrier could stay blocked forever.
+	if a.physicalReport {
 		h.terminate()
 	}
 	// A single fault decision owns both containment and give-up. A fault
@@ -591,19 +622,24 @@ func (p *commitProgress) fault(kind string, tr Transition, budget time.Duration,
 	}, cause: cause}
 }
 
-// engineCheckpoint is a full detached snapshot of the Engine taken before an
-// EventAdd whose storage commit may fail. Restore replaces every piece of
-// Engine state the Add could have advanced — sequence, token and admission
-// counters, the node forest (views are value copies, so public views come
-// back byte-for-byte), the pending/ready decision queues with their node
-// back-links, logicLive and the root/live slices — so a rejected storage
-// commit cannot leave quarantined in-memory state and a clean retry lands
-// on the same sequence, ordinals and IDs. Frozen logic graphs and compiled
-// programs are immutable and stay shared. Checkpoints are single-use: the
-// fault path restores exactly once and the Runner is terminal afterwards.
+// engineCheckpoint is a full detached snapshot of the Engine taken before
+// an EventAdd — or any event whose Apply can emit park deltas — whose
+// storage commit may fail. Restore replaces every piece of Engine state such
+// an event could have advanced — sequence, token and admission counters, the
+// node forest including each node's PARK phase value (views are value
+// copies, so public views come back byte-for-byte), the pending/ready
+// decision queues with their node back-links, logicLive, the root/live
+// slices and the process flags/maps (closing, final, known, released) — so
+// a rejected storage commit cannot leave quarantined in-memory state and a
+// clean retry lands on the same sequence, ordinals and IDs. Frozen logic
+// graphs and compiled programs are immutable and stay shared. Checkpoints
+// are single-use: the fault path restores exactly once and the Runner is
+// terminal afterwards.
 type engineCheckpoint struct {
 	sequence, token                     uint64
 	active, cursor, pendingDue, defByte int
+	closing, final                      bool
+	known, released                     map[ID]bool
 	groups                              map[string]int
 	generation, blocked                 map[string]uint64
 	roots, live, logicLive              []*treeNode
@@ -636,6 +672,13 @@ func copyTreeNode(n *treeNode, m map[*treeNode]*treeNode) *treeNode {
 			c.logicMembers[i] = m[mem]
 		}
 	}
+	if n.park != nil {
+		// Detach the PARK phase value: a checkpoint restored after a failed
+		// commit holds the pre-event value, and a delayed commit holding the
+		// transition's detached deltas never observes the restore's pointer.
+		p := *n.park
+		c.park = &p
+	}
 	if n.logicNames != nil {
 		c.logicNames = make(map[string]*treeNode, len(n.logicNames))
 		for name, mem := range n.logicNames {
@@ -646,19 +689,25 @@ func copyTreeNode(n *treeNode, m map[*treeNode]*treeNode) *treeNode {
 }
 
 // checkpoint captures the complete Engine state (see engineCheckpoint).
-// known/released are only written by Submit/Release and closing/final only
-// by HostClosing/final transitions — no Add path can touch them (engine.go
-// Apply switch), so they are deliberately not checkpointed; every field an
-// Add can advance (sequence, token, active, cursor, pendingDue,
-// defBytesPending, groups, generation, blocked, roots/live/logicLive,
-// pending/ready queues, nodes and the whole node forest) is captured.
+// Every field an Add or a park-capable event can advance (sequence, token,
+// active, cursor, pendingDue, defBytesPending, groups, generation, blocked,
+// roots/live/logicLive, pending/ready queues, nodes, the whole node forest,
+// closing/final and the known/released maps) is captured.
 func (e *Engine) checkpoint() *engineCheckpoint {
 	m := make(map[*treeNode]*treeNode, len(e.nodes))
 	cp := &engineCheckpoint{
 		sequence: e.sequence, token: e.token, active: e.active, cursor: e.cursor,
 		pendingDue: e.pendingDue, defByte: e.defBytesPending,
+		closing: e.closing, final: e.final,
+		known: make(map[ID]bool, len(e.known)), released: make(map[ID]bool, len(e.released)),
 		groups: make(map[string]int, len(e.groups)), generation: make(map[string]uint64, len(e.generation)),
 		blocked: make(map[string]uint64, len(e.blocked)), nodes: make(map[ID]*treeNode, len(e.nodes)),
+	}
+	for id, yes := range e.known {
+		cp.known[id] = yes
+	}
+	for id, yes := range e.released {
+		cp.released[id] = yes
 	}
 	for g, n := range e.groups {
 		cp.groups[g] = n
@@ -712,6 +761,7 @@ func remapEntries(src []*queueEntry, m map[*treeNode]*treeNode, entries map[*que
 func (cp *engineCheckpoint) restore(e *Engine) {
 	e.sequence, e.token, e.active, e.cursor = cp.sequence, cp.token, cp.active, cp.cursor
 	e.pendingDue, e.defBytesPending = cp.pendingDue, cp.defByte
+	e.closing, e.final, e.known, e.released = cp.closing, cp.final, cp.known, cp.released
 	e.groups, e.generation, e.blocked = cp.groups, cp.generation, cp.blocked
 	e.roots, e.live, e.logicLive = cp.roots, cp.live, cp.logicLive
 	e.pending, e.ready, e.nodes = cp.pending, cp.ready, cp.nodes

@@ -2,6 +2,7 @@ package jobbatch
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,12 +37,17 @@ type Runner struct {
 	host                context.Context
 	attempts            map[uint64]*runnerAttempt
 	attemptsByRoot      map[ID]map[uint64]bool
-	frozenSnapshots     map[ID]BatchView
-	batches             map[ID]*Batch
-	released            map[ID]bool
-	closing             bool
-	closeOnce           sync.Once
-	requestHooks        *runnerRequestHooks
+	// resumeDeadlines maps a parked leaf to the ABSOLUTE item deadline of
+	// its pending continuation wait (PARK lane, dormant): set when C is
+	// applied, kept across a capacity-refused claim, deleted on settlement
+	// or a non-capacity rejection. Loop-only.
+	resumeDeadlines map[ID]time.Time
+	frozenSnapshots map[ID]BatchView
+	batches         map[ID]*Batch
+	released        map[ID]bool
+	closing         bool
+	closeOnce       sync.Once
+	requestHooks    *runnerRequestHooks
 	// dispatchProbe is the instance-local synchronous dispatch-boundary
 	// oracle (test-only; nil in production). It runs inside dispatchStart on
 	// the owner loop before any executor handoff, so observations are
@@ -71,12 +77,14 @@ type Batch struct {
 type (
 	runnerClock interface {
 		AfterFunc(time.Duration, func()) runnerTimer
+		Now() time.Time
 	}
 	runnerTimer     interface{ Stop() bool }
 	runnerRealClock struct{}
 )
 
 func (runnerRealClock) AfterFunc(d time.Duration, f func()) runnerTimer { return time.AfterFunc(d, f) }
+func (runnerRealClock) Now() time.Time                                  { return time.Now() }
 
 func NewRunner(ctx context.Context, cfg RunnerConfig) (*Runner, error) {
 	return newRunnerWithClock(ctx, cfg, runnerRealClock{})
@@ -139,7 +147,7 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 		engine: engine, executor: cfg.Executor, controlTimeout: cfg.ControlTimeout, requestHooks: hooks,
 		maxDepth: cfg.Limits.MaxDepth, maxNodes: cfg.Limits.MaxNodes, clock: clock,
 		containmentRequests: make(chan *runnerRequest), requests: make(chan *runnerRequest), wake: make(chan struct{}, 1), exited: make(chan struct{}), final: make(chan struct{}), host: ctx,
-		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool),
+		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool),
 		views: make(map[ID]NodeView), snapshots: make(map[ID]BatchView), cleanupChanged: make(chan struct{}),
 	}
 	if cfg.CommitHook != nil {
@@ -315,16 +323,52 @@ func (r *Runner) apply(e Event) (Transition, error) {
 		r.mu.Unlock()
 		return Transition{}, ErrClosed
 	}
-	// An Add whose storage commit may later fail checkpoints the whole
-	// Engine so failCommit can undo it (runner_commit.go engineCheckpoint).
+	// An Add — or any event whose Apply can emit park deltas (a park input,
+	// or Settled/StartRejected/Stop/Deadline/CapacityAvailable/Release/
+	// HostClosing on a parked or resume-pending leaf) — checkpoints the whole
+	// Engine so a failed storage commit can undo it exactly like Add
+	// (runner_commit.go engineCheckpoint, D2 fence).
 	var undo *engineCheckpoint
-	if r.commitHook != nil && e.Type == EventAdd {
+	if r.commitHook != nil && r.parkCheckpointEvent(e) {
 		undo = r.engine.checkpoint()
 	}
 	t, err := r.engine.Apply(e)
 	r.mu.Unlock()
 	if err != nil {
 		return Transition{}, err
+	}
+	if t.Sequence == 0 && isParkEvent(e.Type) {
+		// Idempotent park replay (L10/f2): the Engine applied nothing — no
+		// durable commit, feed publication, view refresh, settlement side
+		// effect or deadline bookkeeping may run for a zero Transition.
+		return t, nil
+	}
+	// PARK item-deadline bookkeeping (dormant): the continuation wait keeps
+	// the FIRST Start's absolute deadline; a capacity-refused claim keeps it
+	// (and re-arms a node-keyed timer for the blocked re-admission wait);
+	// settlement or a non-capacity rejection ends it. Nothing here mutates
+	// Engine or published state; every map below is loop-only.
+	switch e.Type {
+	case EventAnswerConsumed:
+		if a := r.attempts[e.Token]; a != nil && !a.resumeDeadline.IsZero() {
+			r.resumeDeadlines[e.Node] = a.resumeDeadline
+		}
+	case EventStartRejected:
+		kept := false
+		if e.Reason == RejectCapacity {
+			if n := r.engine.nodes[e.Node]; n != nil && n.parkResume {
+				if a := r.attempts[e.Token]; a != nil && !a.resumeDeadline.IsZero() {
+					r.resumeDeadlines[e.Node] = a.resumeDeadline
+					r.armNodeDeadline(e.Node)
+					kept = true
+				}
+			}
+		}
+		if !kept {
+			delete(r.resumeDeadlines, e.Node)
+		}
+	case EventSettled:
+		delete(r.resumeDeadlines, e.Node)
 	}
 	if r.commitHook != nil {
 		return r.applyDurable(t, undo)
@@ -411,6 +455,111 @@ func (r *Runner) apply(e Event) (Transition, error) {
 		r.mu.Unlock()
 	}
 	return t, nil
+}
+
+// parkCheckpointEvent reports whether the event's Apply can emit park
+// deltas (or admit a deferred continuation), so a durable commit fault must
+// roll the Engine back exactly as for Add (D2 fence).
+func (r *Runner) parkCheckpointEvent(e Event) bool {
+	if e.Type == EventAdd || isParkEvent(e.Type) || r.engine.parkResumePending() {
+		return true
+	}
+	switch e.Type {
+	case EventSettled, EventStartRejected, EventStopRequested, EventDeadlineExpired,
+		EventCapacityAvailable, EventRelease, EventHostClosing:
+		return true
+	}
+	return false
+}
+
+// armNodeDeadline re-arms the absolute item deadline for a parked leaf whose
+// continuation claim was capacity-refused and whose re-admission is blocked
+// by a competitor holding the slot: the retired continuation attempt's timer
+// died with it, so a node-keyed deadline message keeps the FIRST Start's
+// deadline absolute. Loop-only.
+func (r *Runner) armNodeDeadline(node ID) {
+	remaining := r.resumeDeadlines[node].Sub(r.clock.Now())
+	if remaining < 0 {
+		remaining = 0
+	}
+	r.clock.AfterFunc(remaining, func() {
+		r.enqueue(runnerMessage{kind: runnerDeadline, node: node})
+	})
+}
+
+// parkEvent is the PARK lane's private same-owner dispatcher (joint plan
+// #263 row E, resume design §4). SELECTION: a private (test-only) method
+// over a RunnerConfig gate or public method — it crosses the exact
+// production intake (r.request → owner loop → r.apply → single Engine →
+// ordered commit publication), so ordering, fault fencing and commit
+// publication are exercised identically to legacy events, while NO public
+// intake exists: the method is unexported, so production callers (another
+// package) cannot construct or deliver a park event, and no public API
+// surface grows. The default remains dormant: zero production call sites.
+func (r *Runner) parkEvent(ctx context.Context, ev Event) error {
+	if !isParkEvent(ev.Type) {
+		// Refused before the owner loop, the sequence or any engine state is
+		// touched.
+		return fmt.Errorf("%w: %s", ErrUnsupported, ev.Type)
+	}
+	return r.request(ctx, &runnerRequest{event: ev}).err
+}
+
+// parkBarrier verifies, ON THE OWNER LOOP (handleRequest), the physical
+// half of Y (finding 3): the question's attempt must have NO live driver
+// and NO live pins before the engine may acknowledge quiescence. The
+// attempt's Start must have returned and the execution must have reported
+// physical completion with the handle terminated at zero pins (the
+// containment stop returned and released its pin). Every acceptance
+// additionally requires the owner-loop Start driver-return JOIN —
+// a.startReturned AND a.physicalReturn — so a report/terminated/pins state
+// can never satisfy Y without the suspended attempt's Start having
+// actually returned. A nil attempt does NOT prove quiescence: the only
+// deletions of an attempt entry (EventStartRejected retirement and the
+// post-close clear) never certify that the driver behind a live park
+// question physically returned, and Engine.validateParkEvent validates
+// bookkeeping only. With no attempt entry there is no start-returned /
+// physical-return / report evidence — the quiescence proof is derived from
+// real pin/termination/report state, never a hand-authored flag — so the
+// fence refuses rather than accepts.
+func (r *Runner) parkBarrier(ev Event) error {
+	if ev.Type != EventParkAcknowledged || r.engine == nil {
+		return nil
+	}
+	// Validate before the physical fence: malformed, stale or replayed Y
+	// cannot borrow a real completion to release capacity or settle a
+	// disposition. An exact replay (nil leaf, nil error) short-circuits in
+	// apply anyway and needs no physical fence.
+	n, err := r.engine.validateParkEvent(ev)
+	if err != nil {
+		return err
+	}
+	if n == nil || n.park == nil {
+		return nil
+	}
+	a := r.attempts[ev.Token]
+	if a == nil {
+		return fmt.Errorf("%w: %s: park Y barrier: no tracked attempt for token %d", ErrInvalidEvent, ev.Type, ev.Token)
+	}
+	// Owner-loop Start driver-return JOIN: the suspended attempt's Start
+	// must have actually returned before any acceptance (nonnil-handle or
+	// nil-handle). Derived from real dispatch evidence, never a test flag.
+	if !a.startReturned || !a.physicalReturn {
+		return fmt.Errorf("%w: %s: park Y barrier: start not returned (returned=%v physical=%v)", ErrInvalidEvent, ev.Type, a.startReturned, a.physicalReturn)
+	}
+	h := a.handle
+	if h == nil {
+		if a.physicalReturn && a.physicalReport {
+			return nil // Start returned and the execution reported physical completion.
+		}
+		return fmt.Errorf("%w: %s: park Y barrier: driver not returned", ErrInvalidEvent, ev.Type)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if a.physicalReport && h.terminated && h.pins == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %s: park Y barrier: report=%v pins=%d terminated=%v", ErrInvalidEvent, ev.Type, a.physicalReport, h.pins, h.terminated)
 }
 
 const (
