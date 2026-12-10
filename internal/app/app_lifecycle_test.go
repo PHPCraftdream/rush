@@ -70,11 +70,17 @@ func TestAppShutdown_PumpStopPrecedesBrokerEOF(t *testing.T) {
 			if !test.forced {
 				close(release)
 			}
-			pump := runq.NewRunQueuePump(runq.RunQueuePumpConfig{
+			pumpConfig := runq.RunQueuePumpConfig{
 				Sessions:    application.Sessions,
 				Coordinator: coordinator,
 				TestTick:    func() time.Duration { return time.Millisecond },
-			})
+			}
+			if test.forced {
+				// Only the forced variant waits out the stop grace; the graceful one must
+				// keep the production grace or a loaded runner forces its shutdown.
+				pumpConfig.TestStopGrace = func() time.Duration { return time.Millisecond }
+			}
+			pump := runq.NewRunQueuePump(pumpConfig)
 			application.RunQueuePump = pump
 			pump.Start()
 

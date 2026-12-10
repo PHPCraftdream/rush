@@ -125,6 +125,7 @@ func TestTwoAppScenarioE_WebJobWhileCLIDrives_RootAnswersInCLI(t *testing.T) {
 		_ = os.WriteFile(jobRelease, nil, 0o644)
 	}
 	appW, appC, sessionID := newRecoveryTwoAppHarness(t, handlerW, handlerCWithRelease)
+	wrapAgentCoordinatorForTest(t, appC)
 	// Release the sentinel before the harness's own deferred Shutdowns run
 	// (t.Cleanup is LIFO): the job either exits on its own or is killed
 	// outright, never left blocking past the TempDir removal.

@@ -50,6 +50,7 @@ func TestRunLoop_QuestionWithLiveDelegationContinuesWithHint(t *testing.T) {
 			loopText(w, "f", "done", 11, 3)
 		}
 	})
+	wrapAgentCoordinatorForTest(t, h.app)
 	ctx, cancel := context.WithTimeout(loopCtx(t), 15*time.Second)
 	t.Cleanup(cancel)
 	child, err := h.app.Sessions.Create(ctx, "child")

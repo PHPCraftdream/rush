@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -153,6 +154,10 @@ func TestFinalizationE2EFlagOnHoldsRunUntilChildResultThenSeals(t *testing.T) {
 			})
 		}
 	}, true)
+	// Skip the production 3s inline escape window; inline-window behavior is
+	// not under test here — the candidate is held by the sentinel until the
+	// child result is recorded and release is signaled explicitly.
+	agent.SetInlineWindowForTest(application.AgentCoordinator, false)
 	done := make(chan struct{})
 	var runErr error
 	var result *RunResult

@@ -15,6 +15,7 @@ func TestCLIQuotaActiveReadRetryAndHeartbeat(t *testing.T) {
 	for _, persistent := range []bool{false, true} {
 		t.Run(fmt.Sprint(persistent), func(t *testing.T) {
 			oldPause, oldLimit, oldHeartbeat := cliDBRetryPause, cliDBErrorRetryOverallLimit, cliOpenScopeWaitNoticeInterval
+			setProviderMaxRetriesForTest(t, 0)
 			cliDBRetryPause, cliDBErrorRetryOverallLimit, cliOpenScopeWaitNoticeInterval = 10*time.Millisecond, 80*time.Millisecond, 50*time.Millisecond
 			t.Cleanup(func() {
 				cliDBRetryPause, cliDBErrorRetryOverallLimit, cliOpenScopeWaitNoticeInterval = oldPause, oldLimit, oldHeartbeat
