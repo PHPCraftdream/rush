@@ -9,6 +9,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 )
 
@@ -139,8 +140,19 @@ func (t AskQuestionTool[P]) Run(ctx context.Context, call fantasy.ToolCall) (fan
 	if depth <= 0 {
 		depth = 1
 	}
-	answer, err := ask(ctx, depth, question)
+	askCtx := ctx
+	if registry, ok := agentcall.AskStepRegistryFrom(ctx); ok {
+		askCtx = agentcall.WithAskStep(ctx, registry.Snapshot())
+	}
+	answer, err := ask(askCtx, depth, question)
 	if err != nil {
+		var parked *agentcall.ParkOutcome
+		if errors.As(err, &parked) {
+			return fantasy.ToolResponse{}, err
+		}
+		if errors.Is(err, agentcall.ErrParkStepNotAlone) {
+			return fantasy.NewTextErrorResponse("Call ask_question alone in its step."), nil
+		}
 		if errors.Is(err, port.NoRouteError()) {
 			return fantasy.NewTextErrorResponse(noQuestionRoute), nil
 		}
