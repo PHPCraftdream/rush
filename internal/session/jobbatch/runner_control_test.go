@@ -75,6 +75,28 @@ func TestRuntimeCapacityRetryTimer(t *testing.T) {
 	}
 	oldTimer.f()
 	old.report(Result{State: StateFailed})
+	// Revert oracle (legacy regression, scoped deadline remap): with the
+	// unscoped node-keyed token mapping (current token substituted for ANY
+	// leaf), oldTimer.f() above is remapped onto the retried leaf's CURRENT
+	// token, wrongly expiring it. The immediate Events(ctx,1) scan below is
+	// only a best-effort early probe — it may merely return the records
+	// accumulated at that instant and not yet include the stale
+	// RecordDeadlineExpired. The FIRST assertion that deterministically
+	// observes the stale record (after the accepted CapacityAvailable fences
+	// the enqueued stale messages and runtimeTestFinish/Wait flush all
+	// publications) is the full-page scan at the end of this test; with the
+	// park-attempt-scoped remap the old message token stands, the Engine
+	// rejects the stale event, and that final scan sees no
+	// RecordDeadlineExpired or old-token RecordSettled row.
+	if p, err := r.Events(ctx, 1); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, v := range p.Records {
+			if v.Type == RecordDeadlineExpired {
+				t.Fatal(v)
+			}
+		}
+	}
 	// An accepted public request fences the enqueued stale messages via a future feed append.
 	if err := r.CapacityAvailable(ctx, ""); err != nil {
 		t.Fatal(err)

@@ -67,7 +67,8 @@ type runtimeTestImmediateCommitClock struct {
 }
 type runtimeTestImmediateTimer struct{}
 
-func (*runtimeTestImmediateTimer) Stop() bool { return false }
+func (*runtimeTestImmediateTimer) Stop() bool             { return false }
+func (c *runtimeTestImmediateCommitClock) Now() time.Time { return time.Unix(0, 0) }
 func (c *runtimeTestImmediateCommitClock) AfterFunc(_ time.Duration, callback func()) runnerTimer {
 	timer := &runtimeTestImmediateTimer{}
 	c.mu.Lock()

@@ -260,6 +260,17 @@ func TestStoreV1FixtureMatchesEmbeddedSchemaMinusOmittedObjects(t *testing.T) {
 	for _, name := range queryNames(t, embedded, `SELECT name FROM sqlite_master WHERE tbl_name='async_jobs'`) {
 		omitted[name] = true
 	}
+	// The PARK migration (20261209000001) is deliberately NOT part of the
+	// frozen fixture: omit its whole subtree from the embedded side exactly
+	// like the async_jobs omission above — the table plus both its indexes
+	// (named explicitly here so the omission contract is self-documenting;
+	// the tbl_name loop is what actually excludes them from the comparison).
+	for _, name := range queryNames(t, embedded, `SELECT name FROM sqlite_master WHERE tbl_name='batch_park_images'`) {
+		omitted[name] = true
+	}
+	omitted["batch_park_images"] = true
+	omitted["idx_batch_park_images_root_order"] = true
+	omitted["idx_batch_park_images_node_order"] = true
 	fixtureObjects := sqliteObjects(t, fixture, nil)
 	embeddedObjects := sqliteObjects(t, embedded, omitted)
 	// Column order is part of the contract: RETURNING * consumers scan positionally.
