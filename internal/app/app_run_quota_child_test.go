@@ -32,6 +32,59 @@ func TestCLIQuotaLiveChildAndBash(t *testing.T) {
 	t.Run("question", func(t *testing.T) { testCLIQuotaLiveChildAndBash(t, true) })
 }
 
+// setProviderMaxRetriesForTest pins the provider retry seam for one test and
+// restores it via t.Cleanup (cleanups run last-in-first-out, so the App shuts
+// down before the value is restored). Tests here are not parallel, so the
+// package var is not shared.
+func setProviderMaxRetriesForTest(t *testing.T, retries int) {
+	t.Helper()
+	prev := agentcall.ProviderMaxRetries
+	agentcall.ProviderMaxRetries = retries
+	t.Cleanup(func() { agentcall.ProviderMaxRetries = prev })
+}
+
+// hintPollingCoordinator wraps the real coordinator for measured tests whose
+// open-work waits only wake by DB-state polling: the production WaitForHint
+// has a bounded same-process fallback (5s) that dominates their runtime when
+// no wake-schedule timer fires. With a zero `until` (no deadline) the
+// override re-enters the embedded source on a ~20ms child context so the
+// fallback poll returns promptly; a non-zero `until` passes through with the
+// original context and deadline unchanged, because those callers depend on
+// their deadline semantics. Test-only: production defaults are untouched.
+type hintPollingCoordinator struct {
+	agent.Coordinator
+	agent.ReactionDebtSource
+	// ExternalInterruptSource is a separate coordinator surface (NOT part of
+	// the Coordinator contract): the loop's between-turns interrupt poller
+	// type-asserts on it, so the adapter must preserve it too.
+	agent.ExternalInterruptSource
+}
+
+func (c *hintPollingCoordinator) WaitForHint(ctx context.Context, sessionID string, until time.Time) {
+	if until.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancel()
+	}
+	c.ReactionDebtSource.WaitForHint(ctx, sessionID, until)
+}
+
+// wrapAgentCoordinatorForTest swaps app.AgentCoordinator for a
+// hintPollingCoordinator around the original, preserving both the Coordinator
+// and ReactionDebtSource surfaces. The restore is registered immediately
+// after the App exists, so (t.Cleanup is LIFO) it runs before the App's own
+// shutdown cleanup and every later consumer sees the original again.
+func wrapAgentCoordinatorForTest(t *testing.T, application *App) {
+	t.Helper()
+	src, ok := application.AgentCoordinator.(agent.ReactionDebtSource)
+	require.True(t, ok, "the coordinator must implement ReactionDebtSource")
+	interrupts, ok := application.AgentCoordinator.(agent.ExternalInterruptSource)
+	require.True(t, ok, "the coordinator must implement ExternalInterruptSource")
+	prev := application.AgentCoordinator
+	application.AgentCoordinator = &hintPollingCoordinator{Coordinator: prev, ReactionDebtSource: src, ExternalInterruptSource: interrupts}
+	t.Cleanup(func() { application.AgentCoordinator = prev })
+}
+
 // quotaRetryWait mirrors fantasy's exponential backoff (retry.go) over the
 // pinned retry count: 5s + 10s = 15s with ProviderMaxRetries = 2.
 func quotaRetryWait() time.Duration {
@@ -45,13 +98,14 @@ func quotaRetryWait() time.Duration {
 	return retryWait
 }
 
-// workMargin keeps the child handler alive past the quota latch.
-const workMargin = 4 * time.Second
-
 type quotaDiagnosticWriter struct {
 	out     io.Writer
 	record  func(string)
 	latched func()
+	// activeWork fires when the root prints the "still has active work
+	// after provider quota exhaustion" diagnostic; the child handler uses
+	// it as an explicit release signal instead of a fixed sleep.
+	activeWork func()
 }
 
 func (w quotaDiagnosticWriter) Write(p []byte) (int, error) {
@@ -59,6 +113,9 @@ func (w quotaDiagnosticWriter) Write(p []byte) (int, error) {
 	if strings.Contains(line, "hard provider quota exhausted") {
 		w.record("stderr latch: " + strings.TrimSpace(line))
 		w.latched()
+	}
+	if strings.Contains(line, "still has active work after provider quota exhaustion") && w.activeWork != nil {
+		w.activeWork()
 	}
 	if strings.Contains(line, "database is closed") {
 		w.record("stderr db closed: " + strings.TrimSpace(line))
@@ -85,8 +142,18 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 	origStderr := cliLoopStderr
 	latched := make(chan struct{})
 	var latchOnce sync.Once
-	cliLoopStderr = quotaDiagnosticWriter{out: origStderr, record: record, latched: func() { latchOnce.Do(func() { close(latched) }) }}
-	t.Cleanup(func() { cliLoopStderr = origStderr })
+	// childReleased closes once the root has printed the active-work
+	// diagnostic, proving the latch saw the child as live work. The cleanup
+	// closes it on failure too, so the child handler can never deadlock
+	// teardown.
+	childReleased := make(chan struct{})
+	var releaseChildOnce sync.Once
+	releaseChild := func() { releaseChildOnce.Do(func() { close(childReleased) }) }
+	cliLoopStderr = quotaDiagnosticWriter{out: origStderr, record: record, latched: func() { latchOnce.Do(func() { close(latched) }) }, activeWork: releaseChild}
+	t.Cleanup(func() {
+		releaseChild()
+		cliLoopStderr = origStderr
+	})
 	// The final 429 completes only when its handler returns, so the latch cannot
 	// be awaited inside the handler: a goroutine opens the gate after the latch line.
 	stopRelease := make(chan struct{})
@@ -110,6 +177,9 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 	})
 	var application *App
 	var sid string
+	// No provider retries: the root latches quota on its first attempt and
+	// the child is released by the active-work diagnostic, not by backoff.
+	setProviderMaxRetriesForTest(t, 0)
 	dumpFailure := func() {
 		if !t.Failed() {
 			return
@@ -156,10 +226,13 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 			childStarted.Store(true)
 			workerModel.Store(strings.Contains(string(body), `"model":"worker-probe"`))
 			childRequests.Add(1)
-			// The latch fires only after the root turn exhausts its
-			// pinned retries, so the child must outlive retryWait to be
-			// collected as live work after the latch.
-			time.Sleep(quotaRetryWait() + workMargin)
+			// Hold the child until the root has printed the active-work
+			// diagnostic, so it is collected as live work after the latch.
+			select {
+			case <-childReleased:
+			case <-r.Context().Done():
+				return
+			}
 			if question {
 				admissionWriteSSE(w, []string{
 					admissionSSEToolCall("child", "ask", "ask_question", `{"question":"which port?","options":["8080"]}`),
@@ -184,9 +257,9 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 				admissionSSEToolCall("root", "delegation", "agent", `{"prompt":"finish a child task"}`),
 				admissionSSEStop("root", "tool_calls"),
 			})
-		case 3, 4, 5:
-			// Requests 1–2 start bash/delegation; requests 3..5 = 2 setup
-			// + initial attempt + 2 pinned retries, all quota-latched.
+		case 3:
+			// Request 3 = 2 setup + the initial (and only) attempt, all
+			// quota-latched with ProviderMaxRetries = 0.
 			require.Eventually(t, childStarted.Load, 10*time.Second, 10*time.Millisecond)
 			quotaResponse(w)
 			if flusher, ok := w.(http.Flusher); ok {
@@ -205,19 +278,19 @@ func testCLIQuotaLiveChildAndBash(t *testing.T, question bool) {
 	application.config.SetSelectedModelRuntime(config.SelectedModelTypeWorker, config.SelectedModel{Provider: "openaicompat", Model: "worker-probe"})
 	grantChildBackgroundShellTools(t, application)
 	grantChildWakeTools(t, application)
-	// retryWait = InitialDelayIn * (BackoffFactor^i - 1) summed over the
-	// pinned retries = 5s+10s = 15s with ProviderMaxRetries = 2.
-	retryWait := quotaRetryWait()
-	// The gate removes bash duration from the budget; allow the child sleep,
-	// post-latch wait, and generous scheduling/cleanup margin.
-	const schedulingMargin = 30 * time.Second
-	timeout := retryWait + (retryWait + workMargin) + schedulingMargin
+	// The background bash call would otherwise pay the 3s inline escape
+	// window before returning; the quota latch and the marker-file gate
+	// drive the tested flow, so the inline wait adds only latency here.
+	agent.SetInlineWindowForTest(application.AgentCoordinator, false)
+	// The gate removes bash duration and retry backoffs from the budget;
+	// allow generous scheduling/cleanup margin.
+	timeout := quotaRetryWait() + 30*time.Second
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	res, err := application.RunNonInteractiveWithResult(ctx, &out, "delegate and run bash", RunOverrides{Origin: message.OriginCLI}, true, RunModeJSON, sid, false)
 	require.Error(t, err)
 	require.Equal(t, "provider_limit", res.ExitReason)
-	// 2 setup + initial attempt + 2 pinned retries.
+	// 2 setup + initial attempt (ProviderMaxRetries = 0).
 	require.EqualValues(t, int32(2+agentcall.ProviderMaxRetries+1), rootRequests.Load())
 	require.EqualValues(t, 1, childRequests.Load())
 	require.True(t, workerModel.Load())

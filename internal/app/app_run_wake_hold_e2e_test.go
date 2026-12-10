@@ -173,7 +173,7 @@ func TestRunNonInteractive_LoopBesideRunningJobCancelledAtClose(t *testing.T) {
 		[]string{
 			admissionSSEToolCall("t", "call-loop", "loop", `{"every_seconds":300,"message":"tick"}`),
 			sseToolCallIndex("b", "call-held", "bash",
-				`{"command":"until [ -f `+donePath+` ]; do sleep 5; done; echo W-DONE","description":"held job"}`, 1),
+				`{"command":"until [ -f `+donePath+` ]; do sleep 0.1; done; echo W-DONE","description":"held job"}`, 1),
 		},
 		90*time.Second,
 		func(n int) []string {
@@ -221,6 +221,12 @@ func TestRunNonInteractive_SessionsCancelDuringWakeWait(t *testing.T) {
 			http.Error(w, "unexpected model call: the cancel must end the wait", http.StatusBadRequest)
 		}
 	})
+
+	// Task #358: zero-until scopeActWaitOpen polling falls back to production
+	// WaitForHint's 5s timer before noticing RequestCancel; the test adapter
+	// polls zero-until waits at 20ms instead. Nonzero wake deadlines are
+	// preserved.
+	wrapAgentCoordinatorForTest(t, application)
 
 	done := make(chan error, 1)
 	var res *RunResult

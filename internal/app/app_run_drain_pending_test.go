@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,6 +38,21 @@ func TestExecuteRun_WaitsForLocalPumpTurnInsteadOfQueueing(t *testing.T) {
 		}
 	}
 	application, sessionID := newAdmissionRaceApp(t, handler)
+	// The production pump ticks every RunQueuePumpInterval (3s); without a
+	// seam this test pays a 3s next-tick wait on top of the provider's
+	// substantive 1.5s stale-turn sleep. Stop the app-owned pump (the
+	// startup tick already happened inside New) and hand the app a
+	// test-tick replacement: admission still runs through the real pump,
+	// just every 10ms. The replacement is assigned back to
+	// application.RunQueuePump so app Shutdown owns its lifecycle.
+	require.False(t, application.RunQueuePump.Stop(),
+		"the startup pump must stop gracefully before the replacement takes over")
+	application.RunQueuePump = runq.NewRunQueuePump(runq.RunQueuePumpConfig{
+		Sessions:    application.Sessions,
+		Coordinator: &coordinatorAdapterImpl{app: application},
+		TestTick:    func() time.Duration { return 10 * time.Millisecond },
+	})
+	application.RunQueuePump.Start()
 	require.NoError(t, application.Sessions.EnqueueRunQueueEntry(t.Context(), "stale-row", sessionID,
 		[]byte(`{"SessionID":"`+sessionID+`","Prompt":"STALE_ROW_MARKER previous process task"}`)))
 

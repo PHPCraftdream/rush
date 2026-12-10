@@ -103,8 +103,10 @@ func (s *chainStderr) String() string {
 // the provider handler release timer 1 after the launch turn's clean closing
 // step, timer 2 after leg 1's reaction was served, and W after leg 2's, so
 // the completions can never be drained together or consumed inside the
-// launch turn. Without W, the inline window is disabled and the 6-second
-// sleeps run for real while the chain forms.
+// launch turn. Both scenarios disable the inline window: without W the
+// 6-second sleeps run for real while the chain forms; with W the
+// production 3s inline bash escape window would otherwise re-arm before
+// every background-bash observation (~3s per sentinel drain, ~11s total).
 func chainE2E(t *testing.T, withW bool) (app *App, sessionID string, res *RunResult, stderr *chainStderr, requests int32) {
 	t.Helper()
 	defer agent.SetDrainPacingForTest(100*time.Millisecond, 50*time.Millisecond, 0)()
@@ -135,24 +137,24 @@ func chainE2E(t *testing.T, withW bool) (app *App, sessionID string, res *RunRes
 			// No W: every sleep launches for real (ownWork is false and a
 			// leg's streak never reaches S), so each leg's completion feeds the
 			// next one and #1113 counts the chain. This scenario disables the
-			// inline window. The 6s ticks give each drain several seconds of
+			// inline window. The 1s ticks give each drain several seconds of
 			// slack before completion.
 			switch {
 			case n == 1:
-				calls := []string{admissionSSEToolCall("t1", "call-tick1", "bash", `{"command":"sleep 6","run_in_background":true,"description":"tick"}`)}
+				calls := []string{admissionSSEToolCall("t1", "call-tick1", "bash", `{"command":"sleep 1","run_in_background":true,"description":"tick"}`)}
 				calls = append(calls, admissionSSEStop("turn", "tool_calls"))
 				admissionWriteSSE(w, calls)
 			case n == 2:
 				admissionWriteSSE(w, []string{admissionSSEText("a", "first answer"), admissionSSEStop("a", "stop")})
 			case n >= 3 && n <= 8:
-				// Each chain Drain is two provider steps: one detached bash `sleep 6`
+				// Each chain Drain is two provider steps: one detached bash `sleep 1`
 				// tool call, then a plain text step that ends the leg (the model
 				// has nothing to say while waiting). n=3/4 -> tick2, 5/6 -> tick3,
 				// 7/8 -> tick4.
 				step := n - 2
 				if step%2 == 1 {
 					admissionWriteSSE(w, []string{
-						admissionSSEToolCall("t", "call-tick"+itoa(int(step)/2+2), "bash", `{"command":"sleep 6","run_in_background":true,"description":"tick"}`),
+						admissionSSEToolCall("t", "call-tick"+itoa(int(step)/2+2), "bash", `{"command":"sleep 1","run_in_background":true,"description":"tick"}`),
 						admissionSSEStop("t", "tool_calls"),
 					})
 					return
@@ -256,8 +258,19 @@ func chainE2E(t *testing.T, withW bool) (app *App, sessionID string, res *RunRes
 			}
 		}
 	})
-	if !withW {
-		require.True(t, agent.SetInlineWindowForTest(application.AgentCoordinator, false))
+	// The inline bash escape window (a real 3s window per background bash
+	// call) is disabled in BOTH modes: for !withW it would stall the real
+	// sleeps, and for withW it re-arms before each sentinel drain
+	// (~3s x 4 transactions = ~11s, s358-final2.log). Same seam, both paths.
+	// Must run BEFORE wrapAgentCoordinatorForTest: the hint-polling wrapper
+	// does not implement inlineWindowSetter, so the seam would no-op on it.
+	require.True(t, agent.SetInlineWindowForTest(application.AgentCoordinator, false))
+	if withW {
+		// The with-W scenario's final drain waits on W's completion with no
+		// once schedule in play (sentinel completions only); the hint-polling
+		// wrapper preserves the nonzero deadlines, so the wait opens as soon
+		// as W's completion lands instead of burning the sleep floor.
+		wrapAgentCoordinatorForTest(t, application)
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)

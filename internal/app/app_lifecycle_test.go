@@ -71,9 +71,10 @@ func TestAppShutdown_PumpStopPrecedesBrokerEOF(t *testing.T) {
 				close(release)
 			}
 			pump := runq.NewRunQueuePump(runq.RunQueuePumpConfig{
-				Sessions:    application.Sessions,
-				Coordinator: coordinator,
-				TestTick:    func() time.Duration { return time.Millisecond },
+				Sessions:      application.Sessions,
+				Coordinator:   coordinator,
+				TestTick:      func() time.Duration { return time.Millisecond },
+				TestStopGrace: func() time.Duration { return time.Millisecond },
 			})
 			application.RunQueuePump = pump
 			pump.Start()

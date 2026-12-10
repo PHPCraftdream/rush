@@ -65,6 +65,12 @@ func hoistOnceWake(t *testing.T, application *App, sessionID string) {
 	require.NoError(t, err)
 	if n, ok := application.AgentCoordinator.(interface{ WakeSchedulerNotify() }); ok {
 		n.WakeSchedulerNotify()
+	} else if wrapped, ok := application.AgentCoordinator.(*hintPollingCoordinator); ok {
+		// The test wrapper hides the real coordinator's WakeSchedulerNotify;
+		// reach through it so the hoisted schedule is still recomputed.
+		if n, ok := wrapped.Coordinator.(interface{ WakeSchedulerNotify() }); ok {
+			n.WakeSchedulerNotify()
+		}
 	}
 }
 
@@ -138,6 +144,7 @@ func TestRunLoop_AwaitTasksAny_WakesOnFirstCompletion(t *testing.T) {
 			loopText(w, "f", "final", 11, 3)
 		}
 	})
+	wrapAgentCoordinatorForTest(t, h.app)
 	ctx := loopCtx(t)
 	child1, err := h.app.Sessions.Create(ctx, "child-1")
 	require.NoError(t, err)
@@ -197,6 +204,7 @@ func TestRunLoop_AwaitTasksAll_DefersUntilEveryTaskFinishes(t *testing.T) {
 			loopText(w, "x", "unexpected", 1, 1)
 		}
 	})
+	wrapAgentCoordinatorForTest(t, h.app)
 	ctx := loopCtx(t)
 	child1, err := h.app.Sessions.Create(ctx, "child-1")
 	require.NoError(t, err)
@@ -260,6 +268,7 @@ func TestRunLoop_AwaitTasksMaxWait_WakesHungTask(t *testing.T) {
 			loopText(w, "f", "final", 11, 3)
 		}
 	})
+	wrapAgentCoordinatorForTest(t, h.app)
 	ctx, cancel := context.WithTimeout(loopCtx(t), 30*time.Second)
 	t.Cleanup(cancel)
 	child, err := h.app.Sessions.Create(ctx, "child-1")
@@ -366,6 +375,9 @@ func TestRunLoop_AwaitTasksAll_ChildQuestionBreaksSleep(t *testing.T) {
 			loopText(w, "f", "final", 11, 3)
 		}
 	})
+	// The child-question DB notice (not a once schedule) opens the wait here,
+	// and the wrapper preserves the nonzero deadlines of that wait.
+	wrapAgentCoordinatorForTest(t, h.app)
 	ctx, cancel := context.WithTimeout(loopCtx(t), 30*time.Second)
 	t.Cleanup(cancel)
 	child1, err := h.app.Sessions.Create(ctx, "child-1")
