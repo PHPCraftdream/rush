@@ -14,6 +14,25 @@ import (
 )
 
 func TestPeakRequestGateRejectsEveryNewModelCallBeforeUpstream(t *testing.T) {
+	hbIsolate(t)
+	coord, _ := newControlCoordinator(t)
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+
+	provider, err := coord.buildProviderWithLiteralCredentials(coord.cfg.Config(), config.ProviderConfig{
+		Type: "openai", APIKey: "fixture", BaseURL: server.URL,
+		PeakHours: &config.ProviderPeakHours{Policy: &config.PeakHoursPolicy{
+			Timezone: "UTC", Windows: []config.PeakHoursWindowSpec{{Start: "00:00", End: "24:00"}},
+		}},
+	}, config.SelectedModel{Model: "fixture"}, false)
+	require.NoError(t, err)
+	model, err := provider.LanguageModel(t.Context(), "fixture")
+	require.NoError(t, err)
+
 	for _, tc := range []struct {
 		name string
 		run  func(fantasy.LanguageModel) error
@@ -30,14 +49,10 @@ func TestPeakRequestGateRejectsEveryNewModelCallBeforeUpstream(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inner := &hbFakeModel{provider: "peak-probe", model: "fixture"}
-			model := usagepolicy.NewPeakHoursRequestModel(inner, func(context.Context) error { return errProviderPeakHours })
 			require.ErrorIs(t, tc.run(model), errProviderPeakHours)
-			require.Zero(t, inner.genCalls.Load())
-			require.Zero(t, inner.streamCalls.Load())
-			require.Zero(t, inner.objCalls.Load())
 		})
 	}
+	require.Zero(t, requests.Load(), "the production provider factory must deny every method before network admission")
 }
 
 func TestPeakRequestGateDoesNotCancelAnAlreadyStartedStream(t *testing.T) {

@@ -10,19 +10,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
 )
 
 // BatchAPIRoot is one root batch of an API service session.
 type BatchAPIRoot struct{ Root, State, Ref string }
 
-// BatchAPIRoots lists the root batches an owner session holds, oldest first.
-// Ref is the submit reference the root was admitted under; the API encodes its
-// Idempotency-Key there, so the listing is the durable idempotency index.
+// BatchAPIRoots lists the root batches an owner session holds, oldest first
+// (Ref is the submit reference — the durable idempotency index).
 func (s *BatchStore) BatchAPIRoots(ctx context.Context, owner string) ([]BatchAPIRoot, error) {
 	rows, err := s.writer.QueryContext(ctx, `SELECT root_id,state,COALESCE(tool_call_id,'') FROM batch_nodes WHERE owner_session_id=? AND node_id=root_id ORDER BY created_at,root_id`, owner)
 	if err != nil {
@@ -40,8 +41,8 @@ func (s *BatchStore) BatchAPIRoots(ctx context.Context, owner string) ([]BatchAP
 	return out, rows.Err()
 }
 
-// BatchAPIRootLive reports whether a root state still occupies a slot of the
-// token's live-root budget (pending, starting, running and cancelling count).
+// BatchAPIRootLive reports whether a root state still occupies a live-root
+// budget slot (pending, starting, running, cancelling).
 func BatchAPIRootLive(state string) bool {
 	switch state {
 	case "pending", "starting", "running", "cancelling":
@@ -50,8 +51,8 @@ func BatchAPIRootLive(state string) bool {
 	return false
 }
 
-// BatchAPIHeldQuestion is one unanswered child question of an owner's batch.
-// Token and Sequence identify one question of one incarnation of the node.
+// BatchAPIHeldQuestion is one unanswered child question of an owner's batch
+// (Token/Sequence identify one question of one incarnation of the node).
 type BatchAPIHeldQuestion struct {
 	Node, Child, Question string
 	Token, Sequence       int64
@@ -59,21 +60,9 @@ type BatchAPIHeldQuestion struct {
 
 // BatchAPIHeldQuestions lists the owner's CURRENT-incarnation unresolved
 // child questions, oldest first: the wake=1 child_question notices of
-// pending-or-delivered delivery, regardless of `reacted` — the owner's
-// reaction flow marks every notice reacted without answering, so reacted
-// must never hide an unanswered question. ANSWERED questions disappear on
-// their own: both resolution paths (the sink close and
-// BatchResolveChildQuestions) set delivery='void', which the pending/done
-// predicate excludes. Per candidate the same incarnation + root fence as
-// the route reader applies: the node must be live with a matching token
-// and its root must not be durably retired. An unreadable fence read
-// returns the parsed prefix plus the error; the display consumer degrades
-// to an empty listing for that call (view.Held), while the ANSWER path
-// (answerHeld → BatchAnswerHeld) never depended on the listing, so no
-// question becomes unanswerable. markAnswered/questionAnswered stay
-// unchanged: their in-memory answered ledger remains the answer-side
-// filter; this listing shows exactly the current-incarnation unresolved
-// questions regardless of reacted.
+// pending-or-delivered delivery, regardless of `reacted`. ANSWERED questions
+// disappear on their own (delivery='void' on both resolution paths); per
+// candidate the same incarnation + root fence as the route reader applies.
 func (s *BatchStore) BatchAPIHeldQuestions(ctx context.Context, owner string) ([]BatchAPIHeldQuestion, error) {
 	rows, err := s.writer.QueryContext(ctx,
 		`SELECT text FROM session_notices WHERE owner = ?1 AND kind = ?2 AND delivery IN ('pending','done') AND wake = 1 ORDER BY id`,
@@ -158,8 +147,7 @@ func parseBatchAPIQuestion(text string) (BatchAPIHeldQuestion, bool) {
 }
 
 // BatchOwnsRows reports whether the session owns any batch row, live or
-// terminal. Deleting such a session cascades the rows away, so sessions gc keeps
-// it until the batch retention purge removes the rows.
+// terminal (sessions gc keeps it until batch retention purges the rows).
 func (s *BatchStore) BatchOwnsRows(ctx context.Context, owner string) (bool, error) {
 	var one int
 	err := s.writer.QueryRowContext(ctx, `SELECT 1 FROM batch_nodes WHERE owner_session_id=? LIMIT 1`, owner).Scan(&one)
@@ -203,8 +191,7 @@ func batchControlTarget(ctx context.Context, q *db.Queries, t BatchControlTarget
 }
 
 // BatchRequestStop rejects deleted/wrong-owner/wrong-host targets without
-// persistence: the schema's exact-incarnation FK forbids such request rows.
-// Unknown liveness writes nothing. Dead hosts use recovery, never cancellation.
+// persistence; dead hosts use recovery, never cancellation.
 func (s *BatchStore) BatchRequestStop(ctx context.Context, t BatchControlTarget, probe BatchHostProbe) (db.BatchControlRequest, error) {
 	var empty db.BatchControlRequest
 	if _, err := batchControlTarget(ctx, db.New(s.writer), t); err != nil {
@@ -269,22 +256,19 @@ func (s *BatchStore) BatchWaitControl(ctx context.Context, t BatchControlTarget,
 	}
 }
 
-// BatchControlAccepted is proof of an accepted AND committed exact-node Stop.
-// Sequence must be positive; Stop intent never synthesizes settlement.
+// BatchControlAccepted is proof of an accepted AND committed exact-node Stop
+// (Sequence must be positive; Stop intent never synthesizes settlement).
 type BatchControlAccepted struct {
 	Code     string
 	Sequence int64
 }
 
 // BatchControlCommit must fence Owner/Host/Root/Node in the owning Runner and
-// deduplicate RequestID across pump replacement or failure after callback commit.
-// It may project via this store: no writer transaction is held across callback.
-// Return only after the accepted transition commits, or an error (no answer).
+// deduplicate RequestID; return only after the accepted transition commits.
 type BatchControlCommit func(context.Context, db.BatchControlRequest) (BatchControlAccepted, error)
 
-// BatchControlPump is explicitly serial. The host boundary must retain ONE
-// pump per owning Runner incarnation; multiple requesters may use other stores.
-// Host identity is supplied by that boundary, not by requester input.
+// BatchControlPump is explicitly serial: ONE pump per owning Runner incarnation;
+// host identity is supplied by that boundary, not requester input.
 type BatchControlPump struct {
 	mu     sync.Mutex
 	store  *BatchStore
@@ -398,18 +382,27 @@ func (p *BatchControlPump) answerClosed(ctx context.Context, t BatchControlTarge
 	return tx.Commit()
 }
 
-// BatchPublishQuestion durably publishes one held batch question. The node's
-// root, incarnation token and live state are resolved in the serialized
-// writer transaction (any node id of the tree is addressable — the agent
-// family launches on child nodes like "root.1"), then the exact-header
-// idempotency insert runs into the existing session_notices outbox with
-// job_tool_call_id NULL so the pull-time void rule retains the row.
-func (s *BatchStore) BatchPublishQuestion(ctx context.Context, owner, node string, token int64, marker, text string) (retErr error) {
+// BatchPublishQuestion durably publishes one held batch question, resolving
+// the node's root, incarnation token and live state in the serialized writer
+// transaction before the exact-header idempotency insert.
+func (s *BatchStore) BatchPublishQuestion(ctx context.Context, owner, node string, token int64, marker, text string, asks ...resume.Ask) (retErr error) {
+	switch len(asks) {
+	case 0:
+		return s.batchPublishQuestionMarker(ctx, owner, node, token, marker, text)
+	case 1:
+		return s.BatchPublishQuestionExact(ctx, owner, node, token, marker, text, asks[0])
+	default:
+		return errors.New("batch store: at most one ask per question")
+	}
+}
+
+// batchPublishQuestionMarker is the legacy marker-only publish path, kept
+// byte-identically for zero-ask BatchPublishQuestion callers.
+func (s *BatchStore) batchPublishQuestionMarker(ctx context.Context, owner, node string, token int64, marker, text string) (retErr error) {
 	if owner == "" || node == "" || token <= 0 || marker == "" || !strings.HasSuffix(marker, "\n") {
 		return errors.New("batch store: invalid question identity")
 	}
-	// Refusals and duplicates are decided before admission: neither is
-	// productive work, so neither may mint a finalization revision.
+	// Refusals and duplicates are decided before admission.
 	if err := batchQuestionCheckLive(ctx, s.writer, owner, node, token); err != nil {
 		return err
 	}
@@ -436,17 +429,9 @@ func (s *BatchStore) BatchPublishQuestion(ctx context.Context, owner, node strin
 	if err := batchQuestionCheckLive(ctx, tx, owner, node, token); err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO session_notices (owner, kind, text, wake, delivery, job_tool_call_id, created_at, updated_at)
-SELECT ?, ?, ?, 1, 'pending', NULL, ?, ?
-WHERE NOT EXISTS (SELECT 1 FROM session_notices WHERE owner = ? AND kind = ? AND substr(text, 1, length(?)) = ?)`,
-		owner, sessionnotice.NoticeKindChildQuestion, text, time.Now().Unix(), time.Now().Unix(),
-		owner, sessionnotice.NoticeKindChildQuestion, marker, marker)
+	inserted, err := insertBatchQuestionMarker(ctx, tx, owner, marker, text)
 	if err != nil {
-		return fmt.Errorf("batch store: question insert: %w", err)
-	}
-	inserted, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("batch store: question insert: %w", err)
+		return err
 	}
 	if inserted == 0 {
 		// Exact identity already durably published: dedup hit, commit the
@@ -460,6 +445,179 @@ WHERE NOT EXISTS (SELECT 1 FROM session_notices WHERE owner = ? AND kind = ? AND
 		return fmt.Errorf("batch store: question commit: %w", err)
 	}
 	return nil
+}
+
+// insertBatchQuestionMarker is the exact-header idempotency insert into the
+// session_notices outbox; shared by both publish paths.
+func insertBatchQuestionMarker(ctx context.Context, tx *sql.Tx, owner, marker, text string) (int64, error) {
+	res, err := tx.ExecContext(ctx, `INSERT INTO session_notices (owner, kind, text, wake, delivery, job_tool_call_id, created_at, updated_at)
+SELECT ?, ?, ?, 1, 'pending', NULL, ?, ?
+WHERE NOT EXISTS (SELECT 1 FROM session_notices WHERE owner = ? AND kind = ? AND substr(text, 1, length(?)) = ?)`,
+		owner, sessionnotice.NoticeKindChildQuestion, text, time.Now().Unix(), time.Now().Unix(),
+		owner, sessionnotice.NoticeKindChildQuestion, marker, marker)
+	if err != nil {
+		return 0, fmt.Errorf("batch store: question insert: %w", err)
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("batch store: question insert: %w", err)
+	}
+	return inserted, nil
+}
+
+// BatchPublishQuestionExact is the exact-frame P for resumable asks: the
+// session_notices marker and the durable resume ask (resume.PublishTx) are
+// inserted in ONE writer transaction under the same fences as the marker-only
+// publish; a failure of either side rolls back both. A duplicate marker does
+// NOT short-circuit here — resume.PublishTx's own replay/conflict
+// classification decides (identical ask: success; differing body:
+// ErrConflict). Marker-only callers keep BatchPublishQuestion
+// byte-identically, including the live-only early dedupe return.
+func (s *BatchStore) BatchPublishQuestionExact(ctx context.Context, owner, node string, token int64, marker, text string, ask resume.Ask) (retErr error) {
+	if owner == "" || node == "" || token <= 0 || marker == "" || !strings.HasSuffix(marker, "\n") ||
+		ask.OwnerSessionID != owner || ask.NodeID != node || ask.Token != token { // marker and ask must be ONE question
+		return errors.New("batch store: invalid question identity")
+	}
+	if err := batchQuestionCheckLive(ctx, s.writer, owner, node, token); err != nil {
+		return err
+	}
+	if err := resume.ValidateAsk(&ask); err != nil {
+		return err
+	}
+	release, admission, err := session.AdmitFinalizationMutation(ctx, s.writer, owner)
+	if release != nil {
+		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()
+	}
+	if err != nil {
+		return session.FinalizationFenceError(err)
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("batch store: question begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+		return session.FinalizationFenceError(err)
+	}
+	if err := batchQuestionCheckLive(ctx, tx, owner, node, token); err != nil {
+		return err
+	}
+	if _, err := insertBatchQuestionMarker(ctx, tx, owner, marker, text); err != nil {
+		return err
+	}
+	q := db.PdaBatchTxQueries(ctx, s.writer, tx)
+	if _, err := resume.PublishTx(ctx, q, ask); err != nil {
+		// The marker insert (and any earlier partial write) rolls back with
+		// the transaction: marker and ask frame commit together or not at all.
+		return err
+	}
+	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+		return session.FinalizationFenceError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("batch store: question commit: %w", err)
+	}
+	return nil
+}
+
+// ErrBatchChildAnswerIdentity fences the exact-frame child-answer consume.
+var ErrBatchChildAnswerIdentity = errors.New("batch child answer: invalid consume identity")
+
+// batchChildAnswerFence fences caller owner/child against the stored question.
+func batchChildAnswerFence(question db.BatchQuestion, owner, childSessionID string) error {
+	if question.OwnerSessionID != owner {
+		return fmt.Errorf("%w: owner %q is not the question's owner %q",
+			ErrBatchChildAnswerIdentity, owner, question.OwnerSessionID)
+	}
+	if question.ChildSessionID != childSessionID {
+		return fmt.Errorf("%w: child session %q is not the question's bound child %q",
+			ErrBatchChildAnswerIdentity, childSessionID, question.ChildSessionID)
+	}
+	return nil
+}
+
+// BatchConsumeChildAnswer is the exact-frame C for a resumable batch
+// question: ONE writer transaction loads the exact committed question and
+// accepted answer (resume.StoredAnswerTx), inserts the child tool-result
+// message built from the STORED bytes into the exact child session, then
+// records the consume CAS, the answer_consumed event/revision and the phase
+// via resume.ConsumeTx. An exact replay returns the saved message
+// identity with consumed=true and writes nothing; a receipt that does not
+// match the question's frame fails. Any failure after the message insert
+// rolls the message back with the receipt.
+func (s *BatchStore) BatchConsumeChildAnswer(ctx context.Context, messages message.Service, owner, childSessionID string, ref resume.QuestionRef, routeRev int64, params message.CreateMessageParams) (msg message.Message, consumed bool, retErr error) {
+	if owner == "" || childSessionID == "" || routeRev <= 0 || params.Role != message.Tool {
+		return message.Message{}, false, ErrBatchChildAnswerIdentity
+	}
+	// Prepare the batch statement cache BEFORE the tx (one writer connection).
+	if err := db.PdaBatchEnsure(ctx, s.writer); err != nil {
+		return message.Message{}, false, err
+	}
+	// Admitted like the live-only consumer: every call writes or classifies.
+	release, admission, err := session.AdmitFinalizationMutation(ctx, s.writer, owner)
+	if release != nil {
+		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()
+	}
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	defer tx.Rollback()
+	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+		return message.Message{}, false, err
+	}
+	q := db.PdaBatchTxQueries(ctx, s.writer, tx)
+	// Exact replay first: no new identity is minted on a byte-exact receipt.
+	if messageID, ok, err := resume.ConsumedReceiptTx(ctx, q, ref); err != nil {
+		return message.Message{}, false, err
+	} else if ok {
+		question, _, err := resume.StoredAnswerTx(ctx, q, ref)
+		if err != nil {
+			return message.Message{}, false, err
+		}
+		if err := batchChildAnswerFence(question, owner, childSessionID); err != nil {
+			return message.Message{}, false, err
+		}
+		saved, err := q.GetMessage(ctx, messageID)
+		if err != nil {
+			return message.Message{}, false, err
+		}
+		// Saved message IDENTITY (decoded parts stay the stored row's).
+		return message.Message{ID: saved.ID, SessionID: saved.SessionID, Role: message.MessageRole(saved.Role)}, true, tx.Commit()
+	}
+	question, answer, err := resume.StoredAnswerTx(ctx, q, ref)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	if err := batchChildAnswerFence(question, owner, childSessionID); err != nil {
+		return message.Message{}, false, err
+	}
+	// Exact tool-call ToolResult from the STORED bytes.
+	params.Parts = []message.ContentPart{message.ToolResult{
+		ToolCallID: question.ToolCallID,
+		Name:       "question",
+		Content:    answer.AnswerText,
+		IsError:    false,
+	}}
+	msg, err = pdcCreateTx(ctx, q, tx, messages, childSessionID, params)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	if _, err := resume.ConsumeTx(ctx, q, ref, routeRev, msg.ID); err != nil {
+		// Route stale, lost CAS or any refusal rolls the message back too.
+		return message.Message{}, false, err
+	}
+	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+		return message.Message{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return message.Message{}, false, err
+	}
+	messages.PublishCreated(msg)
+	return msg, true, nil
 }
 
 type batchQuestionRower interface {
@@ -478,17 +636,14 @@ WHERE n.node_id = ? AND n.owner_session_id = ?`,
 	if err != nil {
 		return fmt.Errorf("batch store: question node lookup: %w", err)
 	}
-	// "starting" is the durable post-admission/pre-EventStarted state
-	// (engine admission.go:90); the token fence still pins the exact
-	// incarnation, and inject_agent is accepted in this state
-	// (runner_requests.go refuses only terminal/cancelling).
+	// "starting" is the durable post-admission/pre-EventStarted state; the
+	// token fence pins the exact incarnation.
 	if rowToken != token || (state != "pending" && state != "starting" && state != "running" && state != "cancelling") {
 		return errors.New("batch store: question node incarnation is not live")
 	}
-	// R12-EF fix F3: a root the rerun retired durably (delivery='void') owns
-	// no live question channel -- refusing here keeps a still-live child of
-	// the retired subtree (stop not yet delivered, or a foreign host) from
-	// publishing a question the new branch could never answer.
+	// F3: a retired root owns no live question channel — refusing keeps a
+	// still-live child of the retired subtree from publishing a question the
+	// new branch could never answer.
 	if rootDelivery == "void" {
 		return errors.New("batch store: question root is durably retired")
 	}
@@ -503,11 +658,8 @@ func batchQuestionDuplicate(ctx context.Context, q batchQuestionRower, owner, ma
 }
 
 // parseBatchQuestionMarker extracts (nodeID, token) from a child-question
-// notice text whose header line is the marker BatchPublishQuestion dedupes
-// on: "[batch-question node=X token=N sequence=S depth=D child=C]\n". The
-// identical parser on the agent side (LiveHeldQuestions' incarnation fence)
-// reads the same publisher format; the duplicate exists because session
-// cannot import agent.
+// notice marker header; mirrors the agent-side parser (session cannot
+// import agent).
 func parseBatchQuestionMarker(text string) (nodeID string, token int64, ok bool) {
 	if !strings.HasPrefix(text, "[batch-question ") {
 		return "", 0, false
@@ -539,10 +691,8 @@ func parseBatchQuestionMarker(text string) (nodeID string, token int64, ok bool)
 }
 
 // parseBatchQuestionMarkerFull extracts (node, token, sequence, child) from
-// a published question marker header; ok=false when the header is absent,
-// unparseable, or any of the identity fields is zero/empty (the publisher
-// never writes those). Mirrors the agent-side parsers; the duplicate
-// exists because session cannot import agent.
+// a published question marker header; ok=false when any field is absent or
+// zero/empty. Mirrors the agent-side parsers.
 func parseBatchQuestionMarkerFull(text string) (node string, token, sequence int64, child string, ok bool) {
 	if !strings.HasPrefix(text, "[batch-question ") {
 		return "", 0, 0, "", false
@@ -583,13 +733,8 @@ func parseBatchQuestionMarkerFull(text string) (node string, token, sequence int
 
 // BatchResolveChildQuestions durably closes (delivery='void', wake=0) every
 // pending-or-delivered child_question notice of owner whose marker names
-// EXACTLY this incarnation (node, token, child) with a sequence in
-// [1, sequence]: the notice must never outlive the hold it advertises. Rows
-// of a NEWER sequence — a question asked after this resolution began — are
-// untouched; rows naming a different child are not ours to close. Returns
-// the closed count; an unknown identity is a no-op (0, nil), never an
-// error. Runs in one serialized writer transaction like
-// BatchPublishQuestion (the writer pool has exactly ONE connection).
+// EXACTLY this incarnation with a sequence in [1, sequence]; rows of a newer
+// sequence or a different child are untouched. Unknown identity: no-op (0,nil).
 func (s *BatchStore) BatchResolveChildQuestions(ctx context.Context, owner, node, child string, token, sequence int64) (closed int64, retErr error) {
 	if owner == "" || node == "" || child == "" || token <= 0 || sequence <= 0 {
 		return 0, nil
@@ -654,8 +799,7 @@ type batchQuestionQuerier interface {
 }
 
 // batchMatchingChildQuestionIDs lists the owner's pending-or-delivered
-// question notices naming exactly this incarnation, fully drained before
-// return (the writer pool has exactly ONE connection).
+// question notices naming exactly this incarnation (fully drained).
 func batchMatchingChildQuestionIDs(ctx context.Context, q batchQuestionQuerier, owner, node, child string, token, sequence int64) ([]int64, error) {
 	rows, err := q.QueryContext(ctx,
 		`SELECT id, text FROM session_notices WHERE owner = ? AND kind = ? AND delivery IN ('pending','done') AND wake = 1 ORDER BY id`,
@@ -687,14 +831,9 @@ func batchMatchingChildQuestionIDs(ctx context.Context, q batchQuestionQuerier, 
 }
 
 // batchRerunVoidChildQuestionsOfVoidRoots voids (delivery='void', wake=0)
-// every pending-or-delivered child_question notice of owner whose marker
-// names a node of a void-delivery root (R12-EF fix F3): the question channel
-// of a subtree the rerun retired must never be delivered by the new branch.
-// Runs inside BatchRerunReconcile's transaction, after
-// BatchRerunVoidNodesOfVoidedRoots, so roots this very transaction retired
-// are matched. Notices without a parseable marker (never written by
-// BatchPublishQuestion) and questions of surviving roots are untouched; a
-// second pass is a no-op (already-void rows never enter the candidate set).
+// every pending-or-delivered child_question notice whose marker names a node
+// of a void-delivery root (R12-EF fix F3); runs inside BatchRerunReconcile's
+// transaction after BatchRerunVoidNodesOfVoidedRoots.
 func batchRerunVoidChildQuestionsOfVoidRoots(ctx context.Context, tx *sql.Tx, owner string, now int64) error {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id, text FROM session_notices WHERE owner = ? AND kind = ? AND delivery IN ('pending','done')`,

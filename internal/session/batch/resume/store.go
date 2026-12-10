@@ -162,14 +162,32 @@ func validatePublishBinding(ctx context.Context, q *db.Queries, ask Ask) (db.Bat
 // question fails with ErrOpenQuestion.
 func Publish(ctx context.Context, conn *sql.DB, ask Ask) (PublishResult, error) {
 	if err := ValidateAsk(&ask); err != nil {
-		return PublishResult{}, err
+		return PublishResult{}, err // refused before any transaction, as before the split
 	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return PublishResult{}, err
 	}
 	defer tx.Rollback()
-	q := db.New(tx)
+	res, err := PublishTx(ctx, db.New(tx), ask)
+	if err != nil {
+		return PublishResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PublishResult{}, err
+	}
+	return res, nil
+}
+
+// PublishTx is Publish's transactional core on a caller-supplied handle
+// inside the caller's own transaction (the sessionbatch exact-frame writer
+// fuses it with the session_notices marker insert). Behavior is identical to
+// the wrapper: validation, replay/conflict classification and every write
+// run here; only BeginTx/Commit stay with the wrapper.
+func PublishTx(ctx context.Context, q *db.Queries, ask Ask) (PublishResult, error) {
+	if err := ValidateAsk(&ask); err != nil {
+		return PublishResult{}, err
+	}
 	node, err := validatePublishBinding(ctx, q, ask)
 	if err != nil {
 		return PublishResult{}, err
@@ -313,7 +331,7 @@ func Publish(ctx context.Context, conn *sql.DB, ask Ask) (PublishResult, error) 
 	if _, err := appendWork(ctx, q, ask.RootID, ask.OwnerSessionID, "question_published", ref, ask.CreatedAt); err != nil {
 		return PublishResult{}, err
 	}
-	return PublishResult{Ref: ref}, tx.Commit()
+	return PublishResult{Ref: ref}, nil
 }
 
 // receiptFrom answers to a committed batch_answers row.
@@ -592,6 +610,40 @@ func Consume(ctx context.Context, conn *sql.DB, ref QuestionRef, consumedMessage
 	}
 	defer tx.Rollback()
 	q := db.New(tx)
+	// The wrapper fences on the question's CURRENT route revision, so its
+	// observable behavior is exactly the pre-split Consume's: the stale
+	// route refusal (ErrRouteStale) can only fire for the exact-frame caller
+	// that passes its own observed revision.
+	question, err := q.GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConsumeResult{}, fmt.Errorf("resume: no question for ref: %w", ErrUnknownQuestion)
+	}
+	if err != nil {
+		return ConsumeResult{}, err
+	}
+	res, err := ConsumeTx(ctx, q, ref, question.RouteRevision, consumedMessageID)
+	if err != nil {
+		return ConsumeResult{}, err
+	}
+	return res, tx.Commit()
+}
+
+// ConsumeTx is Consume's transactional core on a caller-supplied handle
+// inside the caller's own transaction (the sessionbatch child-answer
+// consumer fuses it with the tool-result message insert). The exact question
+// is reloaded here, and a route revision mismatch fails with ErrRouteStale
+// BEFORE any write (including the answer_consumed work event). The replay
+// classification still precedes the route fence, mirroring Accept: an exact
+// same-message replay returns Replayed=true even after a route reassignment.
+func ConsumeTx(ctx context.Context, q *db.Queries, ref QuestionRef, routeRev int64, consumedMessageID string) (ConsumeResult, error) {
+	if err := ValidateRef(ref); err != nil {
+		return ConsumeResult{}, err
+	}
+	if consumedMessageID == "" || routeRev <= 0 {
+		return ConsumeResult{}, fmt.Errorf("resume: consume receipt: %w", ErrValidation)
+	}
 	answer, err := q.GetBatchAnswer(ctx, db.GetBatchAnswerParams{
 		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
 	})
@@ -605,13 +657,19 @@ func Consume(ctx context.Context, conn *sql.DB, ref QuestionRef, consumedMessage
 		if answer.ConsumedMessageID.String != consumedMessageID {
 			return ConsumeResult{}, fmt.Errorf("resume: already consumed by %s: %w", answer.ConsumedMessageID.String, ErrConflict)
 		}
-		return ConsumeResult{Replayed: true}, tx.Commit()
+		return ConsumeResult{Replayed: true}, nil
 	}
 	question, err := q.GetBatchQuestion(ctx, db.GetBatchQuestionParams{
 		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
 	})
 	if err != nil {
 		return ConsumeResult{}, err
+	}
+	// Exact-frame route fence: refuses BEFORE any write (message history
+	// validation below is read-only; the first write is the work event).
+	if question.RouteRevision != routeRev {
+		return ConsumeResult{}, fmt.Errorf("resume: route revision %d != current %d: %w",
+			routeRev, question.RouteRevision, ErrRouteStale)
 	}
 	message, err := q.GetMessage(ctx, consumedMessageID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -664,7 +722,71 @@ func Consume(ctx context.Context, conn *sql.DB, ref QuestionRef, consumedMessage
 	if err != nil {
 		return ConsumeResult{}, err
 	}
-	return ConsumeResult{}, tx.Commit()
+	return ConsumeResult{}, nil
+}
+
+// StoredAnswerTx loads the exact committed question and its accepted answer
+// inside the caller's transaction, for a fused writer that must build the
+// child tool-result from the stored bytes BEFORE inserting any message.
+func StoredAnswerTx(ctx context.Context, q *db.Queries, ref QuestionRef) (db.BatchQuestion, db.BatchAnswer, error) {
+	if err := ValidateRef(ref); err != nil {
+		return db.BatchQuestion{}, db.BatchAnswer{}, err
+	}
+	question, err := q.GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return db.BatchQuestion{}, db.BatchAnswer{}, fmt.Errorf("resume: no question for ref: %w", ErrUnknownQuestion)
+	}
+	if err != nil {
+		return db.BatchQuestion{}, db.BatchAnswer{}, err
+	}
+	answer, err := q.GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+		RootID: ref.RootID, NodeID: ref.NodeID, LogicalToken: ref.Token, QuestionSeq: ref.Sequence,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return db.BatchQuestion{}, db.BatchAnswer{}, fmt.Errorf("resume: no answer for ref: %w", ErrUnknownQuestion)
+	}
+	if err != nil {
+		return db.BatchQuestion{}, db.BatchAnswer{}, err
+	}
+	return question, answer, nil
+}
+
+// ConsumedReceiptTx reports whether ref's answer is already consumed; when
+// it is, the recorded receipt message is validated against the exact
+// question (child session, tool role, exact stored answer bytes for the
+// question's tool call) before its identity is disclosed, and any mismatch
+// is a hard ErrConflict. A not-yet-consumed answer returns ok=false.
+func ConsumedReceiptTx(ctx context.Context, q *db.Queries, ref QuestionRef) (string, bool, error) {
+	question, answer, err := StoredAnswerTx(ctx, q, ref)
+	if err != nil {
+		return "", false, err
+	}
+	if !answer.ConsumedMessageID.Valid {
+		return "", false, nil
+	}
+	messageID := answer.ConsumedMessageID.String
+	message, err := q.GetMessage(ctx, messageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, fmt.Errorf("resume: consume receipt message %s is gone: %w", messageID, ErrConflict)
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if message.SessionID != question.ChildSessionID {
+		return "", false, fmt.Errorf("resume: consume receipt message %s is not in the question's child session %s: %w",
+			messageID, question.ChildSessionID, ErrConflict)
+	}
+	if message.Role != "tool" {
+		return "", false, fmt.Errorf("resume: consume receipt message %s has role %s, not a tool result: %w",
+			messageID, message.Role, ErrConflict)
+	}
+	if !toolResultCarries(message.Parts, question.ToolCallID, answer.AnswerText) {
+		return "", false, fmt.Errorf("resume: consume receipt message %s does not carry the stored answer bytes for call %s: %w",
+			messageID, question.ToolCallID, ErrConflict)
+	}
+	return messageID, true, nil
 }
 
 // PurgeRoot removes a finished root's resume rows (attempts cascade the
