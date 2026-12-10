@@ -47,7 +47,7 @@ Outputs (next to this script): sel_v3.tsv, perfield_v3.txt, field_report_v3.txt
 import re, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 AG = os.path.join(ROOT, "internal", "agent")
 
 # receiver-form -> struct
