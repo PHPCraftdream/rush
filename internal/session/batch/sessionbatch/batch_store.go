@@ -27,9 +27,7 @@ var (
 	ErrBatchRunnerMismatch = errors.New("batch store: live root held by another runner incarnation")
 )
 
-// pdcBatchRootFenceSQL is the root stop-fence probe inside the projection
-// transactions; package-level so PD11C registration and the equivalence
-// test pin the exact production text.
+// pdcBatchRootFenceSQL is the root stop-fence probe inside the projection transactions; package-level so PD11C registration and the equivalence test pin the exact production text.
 var pdcBatchRootFenceSQL = `SELECT EXISTS(SELECT 1 FROM batch_control_requests WHERE owner_session_id = ? AND host_id = ? AND root_id = ? AND node_id = ? AND runner_id = ? AND ` + psfOwnerStopSQLPredicate("") + `)`
 
 // PD11C (e): register the fixed-text statements the batch transactions
@@ -42,8 +40,7 @@ func init() {
 	db.PdbBatchRegisterSQL(batchOutboxReactNodesVoidAware)
 }
 
-// BatchStore is inert persistence: no execution, no outcome choice, no
-// store locks across I/O; the supplied DB is the single-connection writer.
+// BatchStore is inert persistence: no execution, no outcome choice, no store locks across I/O; the supplied DB is the single-connection writer.
 type BatchStore struct {
 	writer    *sql.DB
 	busyRetry batchBeginRetry
@@ -57,10 +54,9 @@ type BatchStore struct {
 
 func NewBatchStore(writer *sql.DB) *BatchStore { return &BatchStore{writer: writer} }
 
-// NewBatchStoreWithReader routes pure read snapshots to the optional read
-// pool; nil or identical-to-writer keeps writer-routed reads. The reader
-// must be a WAL handle for the same file (db.ConnectRead), ordered after
-// any writer Commit by WAL read-your-committed-write.
+// NewBatchStoreWithReader routes pure read snapshots to the optional read pool; nil or identical-to-writer keeps
+// writer-routed reads. The reader must be a WAL handle for the same file (db.ConnectRead), ordered after any
+// writer Commit by WAL read-your-committed-write.
 func NewBatchStoreWithReader(writer, reader *sql.DB) *BatchStore {
 	if reader == nil || reader == writer {
 		return &BatchStore{writer: writer}
@@ -157,9 +153,8 @@ type BatchReservationNode struct {
 	Children []BatchReservationNode
 }
 
-// BatchReservation contains accepted values; times are assigned by the store.
-// RootID empty means a fresh store-generated UUID root (legacy Reserve);
-// Updates, Notices and logic rows project in the SAME transaction (R5(a)).
+// BatchReservation contains accepted values; times are assigned by the store. RootID empty means a fresh
+// store-generated UUID root (legacy Reserve); Updates, Notices and logic rows project in the SAME transaction (R5(a)).
 type BatchReservation struct {
 	Owner, Host, RunnerID, RootID, ToolCallID, InputHash string
 	Sequence                                             int64
@@ -209,9 +204,8 @@ func (s *BatchStore) Reserve(ctx context.Context, p BatchReservation) (BatchRese
 	return s.ReserveIdentity(ctx, p)
 }
 
-// ReserveIdentity reserves the accepted tree under the caller's root ID and
-// projects views, notices and logic rows in ONE transaction; a live attach
-// compares hash/host/runner and verifies the stored logic image both ways.
+// ReserveIdentity reserves the accepted tree under the caller's root ID and projects views, notices and
+// logic rows in ONE transaction; a live attach compares hash/host/runner and verifies the stored logic image both ways.
 func (s *BatchStore) ReserveIdentity(ctx context.Context, p BatchReservation) (BatchReservationResult, error) {
 	// Prepare the batch statement cache BEFORE the tx: the writer pool's one
 	// connection would deadlock if prepared under the tx (misses → raw SQL).
@@ -331,10 +325,9 @@ type (
 		Host, RunnerID string
 		Sequence       int64
 		Roots          []BatchRootProjection
-		// Checkpoint records the (host, incarnation) transition sequence for
-		// rootless transitions and Final; optional, applied in the same tx.
-		Checkpoint *db.UpdateBatchRunnerCheckpointParams
-
+		// Checkpoint records the (host, incarnation) transition sequence for rootless transitions and
+		// Final; optional, applied in the same tx.
+		Checkpoint            *db.UpdateBatchRunnerCheckpointParams
 		finalizationAdmission *session.BatchFinalizationAdmission
 	}
 	BatchRootProjection struct {
@@ -342,16 +335,16 @@ type (
 		Updates     []db.ProjectBatchNodeParams
 		Additions   []BatchAddition
 		Notices     []db.SelectBatchNodeNoticeParams
-		// Logic rows written in the same transaction; AddDelta is the exact
-		// engine-created node list (never inferred during replay).
+		// Logic rows written in the same transaction; AddDelta is the exact engine-created node list
+		// (never inferred during replay).
 		Definitions []db.BatchLogicDefinitionRow
 		Decisions   []db.BatchLogicDecisionRow
 		AddDelta    []db.BatchLogicAddDeltaRow
+		ParkRecords []jobbatch.ParkRecord // park deltas, same-tx park ledger
 	}
 )
 
-// Project commits one accepted transition, including the (host, incarnation)
-// sequence checkpoint. Any missing update rolls everything back.
+// Project commits one accepted transition, including the (host, incarnation) sequence checkpoint. Any missing update rolls everything back.
 func (s *BatchStore) Project(ctx context.Context, p BatchProjection) error {
 	// See ReserveIdentity: prepare before the tx holds the pool's only
 	// connection.
@@ -419,6 +412,30 @@ func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p
 			return err
 		}
 	}
+	// The park terminal fence must judge each delta node's PERSISTED PRE-transition state, so capture it BEFORE the node
+	// rows below are updated; afterwards it would see the state THIS transition itself creates and reject a legal
+	// same-transition containment Y. The union covers UPDATED and RECORD-ONLY delta nodes alike.
+	var parkPreState map[string]string
+	if len(p.ParkRecords) > 0 {
+		parkPreState = make(map[string]string, len(p.Updates)+len(p.ParkRecords))
+		for _, v := range p.Updates {
+			row, err := q.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: p.Root, NodeID: v.NodeID, OwnerSessionID: p.Owner})
+			if err != nil {
+				return err
+			}
+			parkPreState[v.NodeID] = row.State
+		}
+		for _, rec := range p.ParkRecords {
+			if _, ok := parkPreState[string(rec.Node)]; ok {
+				continue
+			}
+			row, err := q.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: p.Root, NodeID: string(rec.Node), OwnerSessionID: p.Owner})
+			if err != nil {
+				return err
+			}
+			parkPreState[string(rec.Node)] = row.State
+		}
+	}
 	for _, v := range p.Updates {
 		v.RootID, v.HostID, v.OwnerSessionID, v.Sequence, v.UpdatedAt, v.RunnerID = p.Root, host, p.Owner, sequence, time.Now().Unix(), runner
 		if err := session.BatchRequireRow(q.ProjectBatchNode(ctx, v)); err != nil {
@@ -458,6 +475,10 @@ func batchProjectRoot(ctx context.Context, q *db.Queries, host, runner string, p
 	// delta are written by the SAME transaction (D1 atomicity), and only
 	// when the transition carries logic — a legacy commit performs no
 	// INSERT at all.
+	// Park deltas close with the logic rows: same transaction, same fences.
+	if err := batchProjectParkTx(ctx, q, host, runner, p, sequence, parkPreState); err != nil {
+		return err
+	}
 	if len(p.Definitions)+len(p.Decisions)+len(p.AddDelta) > 0 {
 		if err := q.ApplyBatchLogicTx(ctx, p.Owner, p.Root, sequence, p.Definitions, p.Decisions, p.AddDelta); err != nil {
 			return err
@@ -510,9 +531,7 @@ func (s *BatchStore) DeleteRoot(ctx context.Context, owner, host, root string) e
 	return session.BatchRequireRow(q.DeleteBatchSubtree(ctx, db.DeleteBatchSubtreeParams{OwnerSessionID: owner, HostID: host, RootID: root, NodeID: root}))
 }
 
-// RootOwner resolves the owning session of any projected root; cross-root
-// transitions (admission, Release) project under the row's owner, never the
-// hook identity's owner. It is a single read, not a lock across writer I/O.
+// RootOwner resolves the owning session of any projected root; cross-root transitions (admission, Release) project under the row's owner, never the hook identity's owner. It is a single read, not a lock across writer I/O.
 func (s *BatchStore) RootOwner(ctx context.Context, root string) (string, error) {
 	q, err := db.PdaBatchWriterQueries(ctx, s.writer)
 	if err != nil {
@@ -592,14 +611,9 @@ func (s *BatchStore) BatchCLIPollControl(ctx context.Context, t BatchControlTarg
 	return s.BatchWaitControl(ctx, t, id)
 }
 
-// BatchLiveProbe is one read-only live-attach lookup. The fences are exactly
-// ReserveIdentity's attach block: input hash, owning host and Runner
-// incarnation. A mismatch is an ERROR, never a resubmission. The
-// AnnounceMessageID-derived log key names the generated started-ack
-// message, not the caller's policy message id.
-//
-// SubmittedMessageID and SubmittedRegistryID are OPTIONAL probe diagnostics
-// (review 4) logged on mismatch; never matched against.
+// BatchLiveProbe is one read-only live-attach lookup. The fences are exactly ReserveIdentity's attach block: input hash, owning host and Runner incarnation. A mismatch is an ERROR, never a resubmission. The
+// AnnounceMessageID-derived log key names the generated started-ack message, not the caller's policy message id.
+// SubmittedMessageID and SubmittedRegistryID are OPTIONAL probe diagnostics (review 4) logged on mismatch; never matched against.
 type BatchLiveProbe struct {
 	Owner, Host, RunnerID, ToolCallID, InputHash string
 	// SubmittedMessageID and SubmittedRegistryID are diagnostics only.
@@ -607,11 +621,9 @@ type BatchLiveProbe struct {
 	SubmittedRegistryID string
 }
 
-// BatchProbeLive reports the live root reserved for (owner, tool call id)
-// under the caller's fences, WITHOUT inserting or projecting anything: the
-// commit hook reserves at engine Submit time, so a probe must stay read-only
-// or a first caller would create two reservations. attached=false with a nil
-// error means no live root exists; the caller submits.
+// BatchProbeLive reports the live root reserved for (owner, tool call id) under the caller's fences, WITHOUT inserting or
+// projecting anything: the commit hook reserves at engine Submit time, so a probe must stay read-only or a first caller
+// would create two reservations. attached=false with a nil error means no live root exists; the caller submits.
 func (s *BatchStore) BatchProbeLive(ctx context.Context, p BatchLiveProbe) (string, bool, error) {
 	tx, err := s.writer.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -670,8 +682,7 @@ func (s *BatchStore) BatchProbeLive(ctx context.Context, p BatchLiveProbe) (stri
 	return live.RootID, true, nil
 }
 
-// batchProbeTaskChildCount counts the root's direct task children for the
-// mismatch diagnostics; it never reads payload content.
+// batchProbeTaskChildCount counts the root's direct task children for the mismatch diagnostics; it never reads payload content.
 func batchProbeTaskChildCount(live db.BatchNode, children []db.BatchNode) int {
 	count := 0
 	for _, n := range children {
@@ -690,8 +701,7 @@ func batchProbeMatchName(d batchProbeHashes) string {
 	return "fallback"
 }
 
-// batchProbeHashes is the outcome of the probe's two hash comparisons and
-// the mismatch diagnostics.
+// batchProbeHashes is the outcome of the probe's two hash comparisons and the mismatch diagnostics.
 type batchProbeHashes struct {
 	direct   bool
 	fallback bool
@@ -701,16 +711,12 @@ type batchProbeHashes struct {
 	storedRegistryID string
 }
 
-// batchProbeHashDetail compares the probe hash against the reserved rows and
-// reports which comparison matched plus the reconstructed task hash for
-// diagnostics. The direct match covers probes carrying the commit hook's
-// canonical Spec hash; the recomputed match covers probes hashing the
-// one-item TASK spec. The task kind and payload live ONLY on the root's
-// single TASK CHILD row (a root row has task_kind NULL by schema CHECK), so
-// the spec is reconstructed from that child — never from the root; zero or
-// several task children is ambiguous and fails closed. The reconstruction
-// carries the child's stored group and timeout so callers hashing the FULL
-// task spec match.
+// batchProbeHashDetail compares the probe hash against the reserved rows and reports which comparison matched plus the
+// reconstructed task hash for diagnostics. The direct match covers probes carrying the commit hook's canonical Spec
+// hash; the recomputed match covers probes hashing the one-item TASK spec. The task kind and payload live ONLY on the
+// root's single TASK CHILD row (a root row has task_kind NULL by schema CHECK), so the spec is reconstructed from that
+// child — never from the root; zero or several task children is ambiguous and fails closed. The reconstruction carries
+// the child's stored group and timeout so callers hashing the FULL task spec match.
 func batchProbeHashDetail(live db.BatchNode, children []db.BatchNode, hash string) batchProbeHashes {
 	detail := batchProbeHashes{direct: live.InputHash.String == hash}
 	var task *db.BatchNode
@@ -747,9 +753,7 @@ func batchProbeHashDetail(live db.BatchNode, children []db.BatchNode, hash strin
 // child's; more than one child of the root with an unreadable stored envelope
 // fails CLOSED. Read-only.
 //
-// Terminal-without-envelope roots (review 5a): the completion is derived
-// from ONE consistent snapshot read: the root AND every direct child must be
-// terminal, otherwise ok=false.
+// Terminal-without-envelope roots (review 5a): the completion is derived from ONE consistent snapshot read: the root AND every direct child must be terminal, otherwise ok=false.
 func (s *BatchStore) BatchDeliveryOneItemCompletion(ctx context.Context, owner, root string) (session.BatchDeliveryEnvelope, bool, error) {
 	snap, err := s.Read(ctx, owner, root)
 	if err != nil {
@@ -801,13 +805,9 @@ func batchDeliveryEnvelopeOf(n db.BatchNode) (session.BatchDeliveryEnvelope, boo
 // batchNodeTerminal reports whether one batch node row is in a final state.
 // The set matches jobbatch's State.Terminal and the terminal-state SQL of
 // batch_stop.go; pending, starting, running and cancelling are live.
-func batchNodeTerminal(n db.BatchNode) bool {
-	switch n.State {
-	case "completed", "failed", "cancelled", "timed_out", "interrupted", "skipped":
-		return true
-	}
-	return false
-}
+var batchTerminalStates = map[string]bool{"completed": true, "failed": true, "cancelled": true, "timed_out": true, "interrupted": true, "skipped": true}
+
+func batchNodeTerminal(n db.BatchNode) bool { return batchTerminalStates[n.State] }
 
 // batchProbeStoredRegistryID extracts ONLY the registry_id metadata field
 // from the stored task payload, for mismatch diagnostics; empty when absent
