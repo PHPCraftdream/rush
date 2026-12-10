@@ -16,13 +16,14 @@ evidence; an item is closed only by a pull request that names it.
   `dm5a-diagnostics.tsv` row 2 attributes the pinned formatter body to
   `coordinator_background.go`, it is `internal/agent/background_component.go:152-179`;
   rows 1400-1401 label two MCP aliases `dm5a_moved` that already existed
-  (`installwire/tools.go:140-142`).
+  (`installwire/tools.go:140-142`). [closed: evidence: `docs/plans/2026-11-16-sprint0-agent-execution.tsv:1042,1404-1405`; `docs/plans/2026-11-16-sprint0-agent-dm5a-diagnostics.tsv:2`; `internal/agent/runtime/batch/batchexec/childagent/scope.go:48-66`; `internal/agent/runtime/batch/batchmeta/notice_glue.go:13-17,48-54`; `internal/agent/runtime/batch/batchinst/installwire/tools.go:141-142`]
 - DM5c: `execution.tsv` lines 572 and 604 name `batchNotifyAll` /
   `batchAwaitTerminalState`, live names are `BatchNotifyAll` /
   `BatchAwaitTerminalState` (`batchflow/batch_await.go:40,340`); lines 1667-1668
   point to stale declaration lines (`question_global_context.go:7,8,12`); the gate
   destination at manifest line 4250 lacks `/gate/`. The strict replay reads a
   pinned pre-edit manifest slice: correct the checked-in metadata and re-run it.
+  [partly closed: metadata corrected by `9dc9d723d` (`docs/plans/2026-11-16-sprint0-agent-execution.tsv:576,608` carry the live names in `target_symbol`, row 4239 has `/gate/`); the strict replay was not re-run]
 - finalgate P3: a later terminal of one owner can overtake a held earlier one by
   design when the seal lands between admissions.
 - Retention sweep P2: unbounded, synchronous at every run start, one big purge
@@ -41,7 +42,7 @@ evidence; an item is closed only by a pull request that names it.
 
 - docs118: `docs/jobbatch-acceptance.md:46-54,251` and
   `docs/plans/2026-11-24-session-scout.md:59-70` still describe runs through
-  `heavy.sh`/`golock.sh` (rewrite or mark historical).
+  `heavy.sh`/`golock.sh` (rewrite or mark historical). [closed: evidence: `docs/jobbatch-acceptance.md:51-56`; `docs/plans/2026-11-24-session-scout.md:62-76`]
 - cli-lock: the bash routing test checks only the exit code, not lock ownership;
   child-exit detection on Windows is not implemented (documented, test skipped);
   the progress test depends on time; no always-rules file for the
@@ -136,7 +137,7 @@ sprint (task #272) as lanes with tests, not into a separate fix round.
   cap (a smaller positive caller cap is kept,
   `internal/serve/server/rest/apibatch/policy.go:153-161`);
   `docs/batch-cli-results.md:9` says CLI batches always use `NotifyAll` (it is
-  only the default, `batchinst/batch_external_spec.go:101-105`).
+  only the default, `batchinst/batch_external_spec.go:101-105`). [closed: evidence: `docs/api/batches.md:53,78`; `docs/batch-cli-results.md:9`; `internal/serve/cmd/admin/serverctl/api/api.go:37`; `internal/serve/server/rest/apibatch/policy.go:168-170`; `internal/agent/runtime/batch/batchinst/batch_external_spec.go:109-112`]
 
 ## 6. Agent core redesign backlog 2026-12-06 (lane ownergaps, orchestrator-verified)
 
@@ -161,7 +162,7 @@ orchestrator: 65 coordinator fields, 27 non-test sources and 528 test files in
 - Tooling defect: `docs/plans/2026-12-06-agent-core-ownership-map-analysis/fields_v3.py`
   (lines 49-51) resolves its root two levels up from the script, which is
   `docs`, so it points at a non-existent `docs/internal/agent`; the stored
-  artifacts `fieldscan.sh` and `perfield_v3.txt` are not tracked.
+  artifacts `fieldscan.sh` and `perfield_v3.txt` are not tracked. [partly closed: the root is fixed in the script (`fields_v3.py:49-51`); the two artifacts are still not tracked]
 
 ## 7. README refresh review 2026-12-06 (lane readme, P2 open)
 
@@ -174,15 +175,15 @@ by the reviewer; the two P1 findings were also re-read by the orchestrator.
   `--worktree`; it is accepted and takes precedence over `--isolated-store`
   (`internal/serve/cmd/run/run_worktree.go:22-57`); empty stdout leaves the
   previous result in place (`:187-199`); the result section omits `--history`
-  (`internal/serve/cmd/admin/reports/result.go:64-92`).
+  (`internal/serve/cmd/admin/reports/result.go:64-92`). [closed: evidence: `README.md:328-395,358-364,568-606`; `internal/serve/cmd/run/run_worktree.go:22-57,184-199`; `internal/serve/cmd/admin/reports/result.go:64-92`]
 - A second application-mode SDK open falls back to a standalone MCP owner, not
-  `ErrOwnerBusy` (`sdk/client.go:197-214`), contrary to the README SDK section.
+  `ErrOwnerBusy` (`sdk/client.go:197-214`), contrary to the README SDK section. [closed: evidence: `README.md:1028-1035`; `sdk/client.go:197-214`]
 - The "WebSocket only" claim for the web server contradicts the mounted REST API
-  (`internal/serve/server/server/serve.go:345-355`).
+  (`internal/serve/server/server/serve.go:345-355`). [closed: evidence: `README.md:93,947`; `internal/serve/server/server/serve.go:345-355`; `internal/serve/cmd/admin/serverctl/serve/serve.go:191,211-212`; `internal/serve/server/server/serve.go:133-137`]
 - The source-install recipe omits building the web assets (`web/dist` holds only
   `.gitkeep` in the tree; `web/embed.go:3-14` embeds it); the upgrade section
   omits Codex's fourth refreshed skill `wcrush`
-  (`internal/serve/cmd/admin/install/cli_refresh.go:145`).
+  (`internal/serve/cmd/admin/install/cli_refresh.go:145`). [closed: evidence: `README.md:988-1008,1246-1256`; `web/embed.go:3-14`; `build.go:32-84`; `internal/serve/cmd/admin/install/cli_refresh.go:145`]
 - Ledger scope: `docs/plans/2026-12-06-readme-ledger.md` counts labels, not a
   complete inventory of README claims; catalog entries, relative links and
   remote URLs are not individually checked.
@@ -196,11 +197,11 @@ by the reviewer; the two P1 findings were also re-read by the orchestrator.
   `internal/kit/sys/machinelock/lock.go:268-274`). Soften "always" when the
   README is next touched. The ledger's SDK row should read "falls back to a
   standalone MCP owner" and its open-P2 list should carry the reviewer's source
-  citations (`docs/plans/2026-12-06-readme-ledger.md:574-579`).
+  citations (`docs/plans/2026-12-06-readme-ledger.md:574-579`). [closed: evidence: `README.md:154-178`; `internal/agent/tools/bash.go:139-162,219-238`; `internal/kit/sys/machinelock/lock.go:268-274`]
 - Terminology: `README.md` lines 54, 902 and 937 call `charmbracelet/crush`
   "upstream". Operator rule of 2026-12-06: upstream is our own repository and
   `charmbracelet/crush` is forgotten; reword those mentions (for example "the
-  original project this one was forked from") in the next README touch.
+  original project this one was forked from") in the next README touch. [closed: evidence: `README.md:53-57,944`; current repo search found no root `README.md` occurrence of "upstream"; `CLAUDE.md:1-4`]
 
 ## 8. Second-pass lane reviews 2026-12-07 (lanes docfix, texts2, readme2, lockdup; P2/P3 open)
 
@@ -300,3 +301,28 @@ Still open after the reviews of those lanes (P2/P3, not fixed in that cycle):
   host lock probe was unknown but a held lock proved the holder alive; the
   note now separates the probe state from process liveness (task #339; see
   `internal/serve/cmd/sessions/state/sessions_status.go:442-475`).
+
+## 11. Lane reviews 2026-12-10 (lanes thagent, thrun, docssweep; P2/P3 open)
+
+- thagent (#684): `internal/agent/peak_hours_request_gate_test.go` builds the
+  provider through `buildProviderWithLiteralCredentials`, which clears the
+  provider ID (`internal/agent/credentials.go:623-632`), so it takes the inline
+  policy branch and not the configured-provider lookup that real requests use
+  (`internal/agent/runtime/policy/usage/quota_peak_hours.go:221-234`). A
+  regression confined to the configured constructor would not fail it (P2).
+- thrun (lane rejected, no change merged): the wakeseam duplicate-callback
+  item was already fixed by `de4238b04` (`Stop()` joins `dispatchWG` before the
+  non-blocking read); the stoprun waits were already bounded (30 s handoff and
+  30 s poll), only the failing worst case is 60 s instead of 30 s; the titleclose
+  counter is atomic and the finalization fake panics on unexpected calls.
+  Still open (P3): `TestGenerateTitle_AbandonedFallbackDoesNotClobberLaterTitle`
+  (`internal/agent/generate_title_late_fallback_test.go`, near lines 131-162)
+  joins its goroutine only on the success path; the queue fake counts `Run` but
+  the confirmed-handoff test (`internal/agent/runtime/batch/batchcore/finalize/queue_test.go`,
+  near lines 374-398) never checks the count.
+- docssweep: the L1 ledger has no row for `NewCodexWebSocketPolicyManager`
+  (`internal/agent/runtime/exec/responsesws/codex_ws_policy.go:33`,
+  `docs/plans/2026-11-22-dm0b-l1-ledger.tsv:80-89`): still open. The
+  `handoff_check.py` item of section 1 could not be checked (the script is not in
+  the tree). The section 4 count claim about build and vet commands stays
+  unverified.
