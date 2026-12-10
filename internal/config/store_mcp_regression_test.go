@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,6 +185,10 @@ func TestConfigStoreMCPMutatorsConcurrentPublication(t *testing.T) {
 		go func() {
 			defer readers.Done()
 			for !stop.Load() {
+				// Yield so the mutating goroutines get scheduled: on two
+				// processors four busy-spin readers starve the writers
+				// without ever blocking themselves.
+				runtime.Gosched()
 				snapshot := store.Config()
 				for _, mcpConfig := range snapshot.MCP {
 					_ = mcpConfig.Args
