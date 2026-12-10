@@ -736,3 +736,90 @@ func TestRuntimeParkEarlyReportRegistrationTerminates(t *testing.T) {
 	}
 	runtimeTestClose(t, ctx, r)
 }
+
+// The exported DeliverParkEvent intake must drive the REAL Runner through the
+// identical owner-loop intake, validation, ordering and fault fencing as the
+// unexported parkEvent path: a complete legal P/Y/A1/C sequence (with the Y
+// quiescence proved by a REAL retired driver) publishes the same ordered
+// commit sequence and admits C's continuation.
+func TestRuntimeParkDeliverExportedFullSequence(t *testing.T) {
+	t.Parallel()
+	calls := make(chan EventType, 16)
+	reportDone := make(chan struct{}, 4)
+	r, e, _, ctx := runtimeTestCommitHooks(t, func(_ context.Context, tr Transition) error {
+		if isParkEvent(tr.Event.Type) {
+			calls <- tr.Event.Type
+		}
+		return nil
+	}, &runnerRequestHooks{afterMessage: func(m runnerMessage) {
+		if m.kind == runnerCompletion {
+			reportDone <- struct{}{}
+		}
+	}})
+	b := runtimeTestSubmit(t, ctx, r, "d", runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask()))
+	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	v := runtimeTestView(t, ctx, r, "d.1")
+	require.NoError(t, r.DeliverParkEvent(ctx, Event{Type: EventParkPublished, Node: "d.1", Token: v.Token, Seq: 1}))
+	require.Equal(t, EventParkPublished, runtimeTestReceive(t, ctx, calls))
+	parkRetireDriverAndAck(t, ctx, r, e, reportDone, v.Token)
+	require.NoError(t, r.DeliverParkEvent(ctx, Event{Type: EventParkAcknowledged, Node: "d.1", Token: v.Token, Seq: 1}))
+	require.Equal(t, EventParkAcknowledged, runtimeTestReceive(t, ctx, calls))
+	require.NoError(t, r.DeliverParkEvent(ctx, Event{Type: EventAnswerAccepted, Node: "d.1", Token: v.Token, Seq: 1}))
+	require.Equal(t, EventAnswerAccepted, runtimeTestReceive(t, ctx, calls))
+	require.NoError(t, r.DeliverParkEvent(ctx, Event{Type: EventAnswerConsumed, Node: "d.1", Token: v.Token, Seq: 1}))
+	require.Equal(t, EventAnswerConsumed, runtimeTestReceive(t, ctx, calls))
+	a2 := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	require.NotEqual(t, a.launch.Token, a2.launch.Token, "C admitted the continuation under a new token")
+	runtimeTestFinish(t, ctx, r, a2, StateCompleted)
+	require.Equal(t, StateCompleted, runtimeTestWait(t, ctx, b).State)
+	runtimeTestClose(t, ctx, r)
+}
+
+// A non-park event must be refused with ErrUnsupported BEFORE the owner loop:
+// the request never queues on the loop, no sequence advances, no commit runs,
+// and nothing is published.
+func TestRuntimeParkDeliverRejectsNonPark(t *testing.T) {
+	t.Parallel()
+	r, e, _, ctx := runtimeTestCommitHooks(t, func(_ context.Context, tr Transition) error {
+		if isParkEvent(tr.Event.Type) {
+			t.Errorf("park commit hook ran: %s", tr.Event.Type)
+		}
+		return nil
+	}, &runnerRequestHooks{queued: func(q *runnerRequest) {
+		if q.event.Type == EventStopRequested {
+			t.Error("rejected non-park event reached the owner loop queue")
+		}
+	}})
+	b := runtimeTestSubmit(t, ctx, r, "n", runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask()))
+	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	before := runtimeTestPage(t, ctx, r)
+	err := r.DeliverParkEvent(ctx, Event{Type: EventStopRequested, Node: "n.1"})
+	require.ErrorIs(t, err, ErrUnsupported)
+	require.Equal(t, before.Head, runtimeTestPage(t, ctx, r).Head, "rejected event moved publication")
+	runtimeTestFinish(t, ctx, r, a, StateCompleted)
+	runtimeTestWait(t, ctx, b)
+	runtimeTestClose(t, ctx, r)
+}
+
+// A stale-token refused event produces identical results through the exported
+// method and the unexported path: the same ErrInvalidEvent refusal from the
+// engine's park validation, with no state change between the two attempts.
+func TestRuntimeParkDeliverStaleTokenIdenticalToParkEvent(t *testing.T) {
+	t.Parallel()
+	r, e, _, ctx := runtimeTestCommitHooks(t, func(context.Context, Transition) error {
+		return nil
+	}, nil)
+	b := runtimeTestSubmit(t, ctx, r, "s", runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask()))
+	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	v := runtimeTestView(t, ctx, r, "s.1")
+	stale := Event{Type: EventParkAcknowledged, Node: "s.1", Token: v.Token + 1<<20, Seq: 1}
+	errUnexported := r.parkEvent(ctx, stale)
+	errExported := r.DeliverParkEvent(ctx, stale)
+	require.ErrorIs(t, errUnexported, ErrInvalidEvent)
+	require.ErrorIs(t, errExported, ErrInvalidEvent)
+	require.Equal(t, errUnexported.Error(), errExported.Error(),
+		"exported and unexported stale-token refusals differ")
+	runtimeTestFinish(t, ctx, r, a, StateCompleted)
+	runtimeTestWait(t, ctx, b)
+	runtimeTestClose(t, ctx, r)
+}
