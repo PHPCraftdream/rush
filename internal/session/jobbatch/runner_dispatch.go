@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type runnerAttempt struct {
@@ -26,7 +27,10 @@ type runnerAttempt struct {
 	stopWaiting            bool
 	stopCommandSequence    uint64
 	stopDispatchedSequence uint64
-	handle                 *runnerHandle
+	// resumeDeadline is the ABSOLUTE item deadline armed at this attempt's
+	// dispatch (PARK continuation re-arms inherit it; dormant otherwise).
+	resumeDeadline time.Time
+	handle         *runnerHandle
 }
 
 // indexAttempt records an attempt under its root so a durable Release can
@@ -85,6 +89,7 @@ const (
 type runnerMessage struct {
 	kind      runnerMessageKind
 	token     uint64
+	node      ID // deadline messages may be node-keyed (park refusal re-arm)
 	execution Execution
 	reason    RejectReason
 	code      string
@@ -117,7 +122,25 @@ func (r *Runner) dispatchStart(l Launch) {
 	token := l.Token
 	reported := &atomic.Bool{}
 	if l.Task.Timeout > 0 {
-		a.timer = r.clock.AfterFunc(l.Task.Timeout, func() { r.enqueue(runnerMessage{kind: runnerDeadline, token: token}) })
+		// The item deadline is ABSOLUTE from the first Start: a PARK
+		// continuation (or a re-admission after a capacity-refused claim)
+		// arms the REMAINING time under the continuation token, not a fresh
+		// full timeout. Dormant for every leaf without a pending park wait.
+		timeout := l.Task.Timeout
+		if deadline := r.resumeDeadlines[l.ID]; !deadline.IsZero() {
+			delete(r.resumeDeadlines, l.ID)
+			a.resumeDeadline = deadline
+			if remaining := deadline.Sub(r.clock.Now()); remaining > 0 {
+				timeout = remaining
+			} else {
+				timeout = 0
+			}
+		} else {
+			a.resumeDeadline = r.clock.Now().Add(timeout)
+		}
+		a.timer = r.clock.AfterFunc(timeout, func() {
+			r.enqueue(runnerMessage{kind: runnerDeadline, token: token, node: l.ID})
+		})
 	}
 	report := func(result Result) {
 		if !reported.CompareAndSwap(false, true) {
@@ -211,7 +234,10 @@ func (r *Runner) handleMessage(m runnerMessage) {
 		return
 	}
 	a := r.attempts[m.token]
-	if a == nil || (a.retired && !fault) {
+	if a == nil && !(m.kind == runnerDeadline && m.node != "") {
+		return
+	}
+	if a != nil && a.retired && !fault {
 		return
 	}
 	switch m.kind {
@@ -269,17 +295,57 @@ func (r *Runner) handleMessage(m runnerMessage) {
 			return
 		}
 		a.physicalReport = true
+		if r.engine.parkAnswerSuperseded(a.launch.ID) || r.engine.parkTokenStale(a.launch.ID, m.token) {
+			// Finding 2: a completion of the SUSPENDED driver arriving while
+			// the leaf holds an unresolved W/A question, or one carrying the
+			// pre-resume token after the C admission re-armed a NEW token, is
+			// stale by contract: the physical return is a termination fact
+			// (terminate the handle), and the report is dropped — never
+			// applied as an EventSettled that would settle/overwrite the
+			// parked attempt.
+			a.result, a.resultReady = Result{}, false
+			if a.handle != nil {
+				a.handle.terminate()
+			}
+			return
+		}
 		a.result = m.result
 		a.resultReady = true
 		if a.accepted {
 			r.acceptCompletion(a)
 		}
 	case runnerDeadline:
+		// deadline_expired carries the leaf's CURRENT admission token (the
+		// Engine accepts it for a Pending parked A with a refused claim): a
+		// timer armed by an earlier attempt of the same leaf still targets
+		// the leaf, not its historical token. Node-keyed messages (park
+		// refusal re-arm) carry no token at all.
+		node := m.node
+		if node == "" && a != nil {
+			node = a.launch.ID
+		}
 		if fault {
-			a.cancel()
+			if a != nil {
+				a.cancel()
+			}
 			return
 		}
-		r.apply(Event{Type: EventDeadlineExpired, Node: a.launch.ID, Token: m.token})
+		if node == "" {
+			return
+		}
+		// Legacy regression (scoped remap): only a leaf that CARRIES a park
+		// attempt may have the node-keyed current token mapped onto an old
+		// timer's message. For leaves without n.park the old message token
+		// stands, so a queued timer inherited from a deleted
+		// capacity-refused attempt stays stale and the Engine ignores it —
+		// it must never expire the leaf's CURRENT attempt.
+		token := m.token
+		if n := r.engine.nodes[node]; n != nil && n.park != nil {
+			if v, ok := r.engine.View(node); ok && v.Token != 0 {
+				token = v.Token
+			}
+		}
+		r.apply(Event{Type: EventDeadlineExpired, Node: node, Token: token})
 	case runnerStopResult:
 		if fault {
 			return
@@ -403,6 +469,14 @@ func (r *Runner) captureRecords(t Transition) []Record {
 		}
 	}
 	records := []Record{rec}
+	// PARK lane (dormant): one durable feed row per question-phase delta,
+	// committed with the node projection in the same ordered record set.
+	for _, delta := range t.Park {
+		records = append(records, Record{
+			Sequence: t.Sequence, Type: RecordType(delta.Kind), Root: delta.Root,
+			Node: delta.Node, Token: delta.Token, Seq: delta.Seq, ParkPhase: delta.Phase,
+		})
+	}
 	for _, cmd := range t.Commands {
 		node, token := cmd.Node, cmd.Token
 		if cmd.Type == CommandStartLeaf {

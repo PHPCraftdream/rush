@@ -536,6 +536,9 @@ func TestEngineResumeTransitionTable(t *testing.T) {
 		parkTestApply(t, e, parkTestEvent(EventAnswerAccepted, "a.1", token, 1))
 		parkTestApply(t, e, parkTestEvent(EventAnswerConsumed, "a.1", token, 1))
 		resumed, _ := e.View("a.1") // the continuation admission re-armed a fresh token
+		// The continuation's Start must be ACCEPTED before the next publish
+		// (production trace: a P can only come from a started driver).
+		parkTestApply(t, e, Event{Type: EventStarted, Node: "a.1", Token: resumed.Token})
 		second := parkTestApply(t, e, parkTestEvent(EventParkPublished, "a.1", resumed.Token, 2))
 		if second.Park[0].Seq != 2 || second.Park[0].Phase != park.PhaseWaiting {
 			t.Fatalf("next publish delta %+v", second.Park)
@@ -733,21 +736,23 @@ func TestEngineResumeTransitionTable(t *testing.T) {
 		if e.active != 0 {
 			t.Fatalf("containment ack did not release: %d", e.active)
 		}
+		// Round 4: the containment Y under the latched stop settles the
+		// uncharged, quiesced leaf DIRECTLY to the cause state (L9/B5) —
+		// no extra stop command, no Cancelling wait — while the R receipt
+		// and its phase stand (L7/L8) and validate as an attempt image.
 		if a := e.nodes["a.1"].park; a.Phase != park.PhaseResumed || a.Charged || !a.Quiesced {
 			t.Fatalf("R receipt mutated by ack: %+v", a)
 		}
-		// The terminal report carries the LIVE continuation token; the stale
-		// pre-resume token would be rejected by validation, never applied.
-		tr2 := parkTestApply(t, e, Event{Type: EventSettled, Node: "a.1", Token: resumed.Token, Result: Result{State: StateCompleted}})
-		if len(tr2.Park) != 1 || tr2.Park[0].Kind != string(EventSettled) || tr2.Park[0].Phase != park.PhaseResumed {
-			t.Fatalf("terminal report must carry exactly the settled R mirror delta: %+v", tr2.Park)
+		img := park.ImageOf(*e.nodes["a.1"].park, "a", "a.1")
+		if err := park.ValidateImage(img); err != nil {
+			t.Fatalf("settled R image invalid: %v", err)
 		}
-		if a := e.nodes["a.1"].park; a.Phase != park.PhaseResumed || a.Charged || !a.Quiesced {
-			t.Fatalf("R receipt not preserved through terminal: %+v", a)
-		}
-		if v, _ := e.View("a.1"); !v.State.Terminal() || v.State != StateCancelled {
+		if v, _ := e.View("a.1"); !v.State.Terminal() || v.State != StateCancelled || v.Cause != CauseStop {
 			t.Fatalf("leaf state %s", v.State)
 		}
+		// The leaf is already terminal: a later report is stale, typed
+		// ErrTerminal, no state change.
+		coreTestReject(t, e, Event{Type: EventSettled, Node: "a.1", Token: resumed.Token, Result: Result{State: StateCompleted}}, ErrTerminal)
 	})
 	t.Run("exact-replays-return-zero-transitions", func(t *testing.T) {
 		// Finding 1: an idempotent park replay is accepted but applies a
