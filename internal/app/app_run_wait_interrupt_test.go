@@ -64,6 +64,7 @@ func runLoopInterruptWhileChildLive(t *testing.T, duringWait bool) {
 		}
 		loopText(w, "unexpected", "unexpected turn", 11, 3)
 	})
+	wrapAgentCoordinatorForTest(t, h.app)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	child, err := h.app.Sessions.Create(ctx, "held child")

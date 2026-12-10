@@ -46,16 +46,16 @@ func prepareCustomRoleAdmission(t *testing.T, app *App, creds *agent.CredentialS
 }
 
 func TestPrepareExecuteRunRejectsUncoveredCustomCredentialRole(t *testing.T) {
+	app := newModelEffortApp(t)
+	require.NoError(t, app.config.SetCustomRole(config.ScopeWorkspace, admissionCustomRole, config.CustomRoleUpdate{
+		Model: config.SelectedModel{Provider: "openaicompat", Model: "configured-custom"},
+	}))
 	for name, customSlot := range map[string]string{
 		"missing":        "",
 		"wrong case":     strings.ToLower(admissionCustomRole),
 		"wrong spelling": "ResearchAnalyst",
 	} {
 		t.Run(name, func(t *testing.T) {
-			app := newModelEffortApp(t)
-			require.NoError(t, app.config.SetCustomRole(config.ScopeWorkspace, admissionCustomRole, config.CustomRoleUpdate{
-				Model: config.SelectedModel{Provider: "openaicompat", Model: "configured-custom"},
-			}))
 			before, err := app.Sessions.ListAll(t.Context())
 			require.NoError(t, err)
 

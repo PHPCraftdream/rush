@@ -111,7 +111,7 @@ func TestRunTimeoutResumeRoleExitBoundaries(t *testing.T) {
 						return nil, ctx.Err()
 					},
 				}
-				cause := &agent.RunTimeoutCause{Duration: 3 * time.Second, Source: "--timeout"}
+				cause := &agent.RunTimeoutCause{Duration: 500 * time.Millisecond, Source: "--timeout"}
 				ctx, cancel := context.WithTimeoutCause(t.Context(), cause.Duration, cause)
 				defer cancel()
 				var out bytes.Buffer

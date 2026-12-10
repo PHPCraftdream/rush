@@ -58,6 +58,7 @@ func TestRunLoop_CancelWhileWaitingOnRunningWorkEndsCanceled(t *testing.T) {
 	for name, arm := range cases {
 		t.Run(name, func(t *testing.T) {
 			h := r6HeldFirstJobHarness(t)
+			wrapAgentCoordinatorForTest(t, h.app)
 			writes := logEndedReasonWrites(t, h.app)
 			stderr := &requestCancelOnWrite{substr: "still has open work"}
 			arm(h, stderr)

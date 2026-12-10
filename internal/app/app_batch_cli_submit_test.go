@@ -235,7 +235,7 @@ func TestAppBatchAddNestedParentAcceptsDistinctRootAndNode(t *testing.T) {
 	release := filepath.ToSlash(filepath.Join(t.TempDir(), "nested-add-release"))
 	gateProgram, gateArgs := "sh", []string{"-c", `while [ ! -f "` + release + `" ]; do sleep 0.1; done`}
 	if runtime.GOOS == "windows" {
-		gateProgram, gateArgs = "cmd", []string{"/c", "ping -n 25 127.0.0.1 >nul"}
+		gateProgram, gateArgs = "cmd", []string{"/c", "ping -n 3 127.0.0.1 >nul"}
 	}
 	gate := jobbatch.Spec{Task: &jobbatch.TaskSpec{Payload: mustJSON(t, map[string]any{
 		"tool": "run_command", "input": map[string]any{"program": gateProgram, "args": gateArgs},

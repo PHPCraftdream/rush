@@ -20,6 +20,9 @@ import (
 func TestRunTimeoutWaitPhases(t *testing.T) {
 	for _, phase := range []string{"live-job", "drain", "reviewer", "quota"} {
 		t.Run(phase, func(t *testing.T) {
+			if phase == "quota" {
+				setProviderMaxRetriesForTest(t, 0)
+			}
 			block := make(chan struct{})
 			h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, body []byte, drain bool, n int) {
 				if (phase == "drain" && drain) || (phase == "reviewer" && strings.Contains(string(body), "independent reviewer")) {
@@ -46,10 +49,9 @@ func TestRunTimeoutWaitPhases(t *testing.T) {
 			}
 			duration := 3 * time.Second
 			if phase == "quota" {
-				// Allow the pinned retry waits (5s+10s = 15s over
-				// agent.ProviderMaxRetries at InitialDelayIn 5s,
-				// BackoffFactor 2) to latch quota before the wait,
-				// plus a scheduling margin.
+				// With ProviderMaxRetries pinned to 0 the quota latches on the
+				// first response with no retry waits; allow a scheduling margin
+				// on top of quotaRetryWait (now zero).
 				duration = quotaRetryWait() + 5*time.Second
 			}
 			cause := &agent.RunTimeoutCause{Duration: duration, Source: "--timeout"}

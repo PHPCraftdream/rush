@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
 	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -500,6 +501,13 @@ func readSchedulerCustomRoleFromKtav(t *testing.T, path string) config.CustomRol
 }
 
 func TestExecuteRunCustomRoleRefreshesFromForeignKtavWriteByScheduler(t *testing.T) {
+	// Shrink the config disk-sync interval through the exported pointer seam
+	// so the only measured Eventually here is driven by a ~25ms poller tick
+	// instead of the 5s production default. The restore is registered BEFORE
+	// the app's own cleanup (LIFO: App cleanup runs first, then the restore).
+	prevSyncInterval := *cfgstore.ConfigDiskSyncInterval
+	*cfgstore.ConfigDiskSyncInterval = 25 * time.Millisecond
+	t.Cleanup(func() { *cfgstore.ConfigDiskSyncInterval = prevSyncInterval })
 	h := newCustomRoleSchedulerApp(t)
 	activeRun := &schedulerRoleRunState{}
 	trace := func() { activeRun.capture(t, h) }

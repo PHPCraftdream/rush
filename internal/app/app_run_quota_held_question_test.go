@@ -29,6 +29,7 @@ func TestCLIQuotaBusyHeldChildQuestion(t *testing.T) {
 	questionReady := make(chan struct{})
 	var notified atomic.Bool
 
+	setProviderMaxRetriesForTest(t, 0)
 	application, sessionID = newAdmissionRaceApp(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		system, lastUser, _ := lastTurnParts(body)

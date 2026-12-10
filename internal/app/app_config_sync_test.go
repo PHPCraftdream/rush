@@ -18,6 +18,7 @@ import (
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
+	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -339,6 +340,14 @@ func TestAppShutdownJoinsConfigDiskSyncBeforeCleanupBatch(t *testing.T) {
 	reloadStarted := make(chan struct{})
 	var reloadOnce sync.Once
 	releaseReload := make(chan struct{})
+	// The poller's first tick waits the production 5s disk-sync interval
+	// before firing; shrink it to 25ms so the blocking Reload is reached
+	// promptly. Restore is registered FIRST so the app's Shutdown and the
+	// poller's StopConfigDiskSync cleanups run before the production
+	// interval comes back.
+	oldInterval := *cfgstore.ConfigDiskSyncInterval
+	t.Cleanup(func() { *cfgstore.ConfigDiskSyncInterval = oldInterval })
+	*cfgstore.ConfigDiskSyncInterval = 25 * time.Millisecond
 	store.StartConfigDiskSync(config.ConfigDiskSyncOptions{
 		Reload: func(context.Context) error {
 			reloadOnce.Do(func() { close(reloadStarted) })

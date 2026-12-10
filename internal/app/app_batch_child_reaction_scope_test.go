@@ -34,7 +34,7 @@ func TestBatchChildReactionScope_ParentSettlesOnlyAfterChildReaction(t *testing.
 	// drain_attempt.go). Shrink both knobs through the exported test seam
 	// and drive RecheckPass on a fast loop below, so the paced retry fires
 	// at test timescale. Production behavior is untouched.
-	restorePacing := agent.SetDrainPacingForTest(2*time.Second, 0, 500*time.Millisecond)
+	restorePacing := agent.SetDrainPacingForTest(500*time.Millisecond, 0, 500*time.Millisecond)
 	t.Cleanup(restorePacing)
 	const marker = "BUILD-MARKER-42"
 	command, release := recoveryJobCommand(t)
