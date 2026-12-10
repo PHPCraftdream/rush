@@ -828,7 +828,7 @@ func parkOracleBegin(t *testing.T, cap int) (*commitHookEnv, *jobbatch.Engine, f
 	return env, e, hook, apply, v
 }
 
-// Engine oracle: a REAL jobbatch.Engine drives the legal sequences and the hook commits the actual returned Transitions, engine sequences included. Expire containment: the containment Y rides a transition whose node update lands terminal, so the park fence must judge the persisted PRE-transition state. Settled receipt: the terminal settled R mirror rides a terminalizing transition and folds onto the uncharged quiesced R as a no-op.
+// Engine oracle: a REAL jobbatch.Engine drives the legal sequences and the hook commits the actual returned Transitions, engine sequences included. Expire containment: the containment Y rides a transition whose node update lands terminal, so the park fence must judge the persisted PRE-transition state. Settled receipt: the containment Y of a charged R under a latched stop rides the terminalizing transition and folds onto the uncharged quiesced R; the late completion is ErrTerminal.
 func TestBatchCommitParkEngineOracle(t *testing.T) {
 	t.Run("expire-containment", func(t *testing.T) {
 		env, _, hook, apply, v := parkOracleBegin(t, 2)
@@ -855,16 +855,16 @@ func TestBatchCommitParkEngineOracle(t *testing.T) {
 		resumed, _ := e.View("q.1")
 		require.NoError(t, hook(env.ctx, apply(jobbatch.Event{Type: jobbatch.EventStarted, Node: v.ID, Token: resumed.Token})))
 		require.NoError(t, hook(env.ctx, apply(jobbatch.Event{Type: jobbatch.EventStopRequested, Node: v.ID})))
+		// The containment Y of the charged R under the latched stop settles the leaf in the SAME transition.
 		require.NoError(t, hook(env.ctx, apply(jobbatch.Event{Type: jobbatch.EventParkAcknowledged, Node: v.ID, Token: resumed.Token, Seq: 1})))
-		settle := apply(jobbatch.Event{Type: jobbatch.EventSettled, Node: v.ID, Token: resumed.Token, Result: jobbatch.Result{State: jobbatch.StateCompleted}})
-		require.NoError(t, hook(env.ctx, settle))
-		require.Len(t, settle.Park, 1, "the terminal report carries exactly the settled R mirror delta")
-		require.Equal(t, "cancelled", commitHookReadNode(t, env.conn, "q.1").State, "the containment stop cancelled the leaf")
+		require.Equal(t, "cancelled", commitHookReadNode(t, env.conn, "q.1").State, "the containment Y cancelled the leaf")
+		_, late := e.Apply(jobbatch.Event{Type: jobbatch.EventSettled, Node: v.ID, Token: resumed.Token, Result: jobbatch.Result{State: jobbatch.StateCompleted}})
+		require.ErrorIs(t, late, jobbatch.ErrTerminal, "the late physical completion is stale against the terminal leaf")
 		ledger := parkLedger(t, env)
-		require.True(t, len(ledger) == 6 && ledger[3].Kind == "answer_consumed" && ledger[3].State.Charged && ledger[3].State.QuestionToken == int64(token) &&
-			ledger[4].Kind == "park_acknowledged" && ledger[4].State.Quiesced && ledger[5].Kind == "settled" && ledger[5].State.Phase == "resumed" && ledger[5].State.Quiesced && !ledger[5].State.Charged,
-			"the settled R folds onto the uncharged quiesced R as a no-op: %+v", ledger)
-		require.Equal(t, int64(token), ledger[5].State.QuestionToken, "the settled R keeps the original P question token")
+		require.True(t, len(ledger) == 5 && ledger[3].Kind == "answer_consumed" && ledger[3].State.Charged && ledger[3].State.QuestionToken == int64(token) &&
+			ledger[4].Kind == "park_acknowledged" && ledger[4].State.Phase == "resumed" && ledger[4].State.Quiesced && !ledger[4].State.Charged,
+			"the terminalizing Y folds onto the uncharged quiesced R: %+v", ledger)
+		require.Equal(t, int64(token), ledger[4].State.QuestionToken, "the containment Y keeps the original P question token")
 	})
 	t.Run("reject-noncapacity", func(t *testing.T) {
 		for _, reason := range []jobbatch.RejectReason{jobbatch.RejectFailure, jobbatch.RejectCancelled} {
