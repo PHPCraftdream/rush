@@ -79,3 +79,33 @@ go test -run '^$' -p 1 -debug-actiongraph=ag.json ./...         # per-action bui
 
 Run both under a memory cap (`capm 3g`) and `GOMAXPROCS=2`; keep the Go cache for the build
 numbers in a throwaway `GOCACHE`.
+
+## Re-measurement, 2026-12-10 (after the fixed-wait cuts)
+
+Measured through the serialized test queue (`go test -short -count=1 -p 1 -parallel 1`, `GOMAXPROCS=2`,
+Windows). Several lines above are stale: `TestExecuteRunContinuation*` and `TestRun_QuotaLimit*` are no
+longer slow (the latter take 0.05 s), the real retry backoff was already cut out of some tests by `ca80992ae`,
+and `internal/serve/cmd` is a sum of 42 sub-packages, now 701 s.
+
+| Package | Before | After | What cost the time |
+|---|---|---|---|
+| `internal/app` | 862.7 s (43 tests of 5 s or more) | 441.0 s | provider retry backoff (5 s + 10 s) and fixed child sleeps in the quota tests, the 3 s inline background-bash window, the 3 s run-queue pump tick, the 5 s config disk-sync interval and the 5 s same-process fallback of open-work waits; `TestCLIQuotaLiveChildAndBash` 45.4 s -> 1.4 s |
+| `internal/agent` | 377.5 s | about 308 s | the 10 s fallback of a stalling test handler that `httptest` cleanup waits for, a 10 s title delay, a database opened per subtest, a blind 4 s heartbeat sleep |
+| `internal/session/jobbatch` | about 130 s | about 1 s | the commit-fault harness ended its 13 subtests by the 10 s context expiry because the test executors never reported completion |
+| `internal/config` | about 539 s | about 526 s | one MCP publication test whose four busy-spin readers starved the writers on two processors (15 s -> 2.5 s); the rest is below |
+| `internal/serve/cmd/...` | 701.2 s | unchanged | real subprocess CLI runs, a real `serve` readiness wait, PBKDF2 in the lock tests; no fixed-wait cluster found |
+
+Two things deliberately left as they are, both decisions for the operator: `TestOAuthRound7_CartesianMatrix`
+keeps its Windows stride (every fifth cell; the full 2112 cells cost about 192 s on Windows, 92% of the
+samples are file syscalls, and removing the stride would add about 150 s to the native shard), and
+`TestReloadFromDisk_HungResolve_DoesNotBlockIndependentRuntimeChange` keeps its 5 s hang (a shorter hang
+under the unchanged `< 2 s` bound would let a blocked writer pass).
+
+Two lessons from the review of these cuts: a timeout shortened below the time a test needs to reach its
+wait phase can pass without ever testing that phase (the margins were kept), and a grace shortened for a
+forced-shutdown variant must not be shared with the graceful variant (a loaded Windows runner needs more
+than 1 ms to return).
+
+CI cost note: a production change under `internal/session/` or `internal/store/db/` selects the full plan
+and the native Windows job runs the selected packages sequentially; such a run took about two hours in
+2026-12 (limit 180 minutes).
