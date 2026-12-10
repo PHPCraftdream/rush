@@ -393,3 +393,119 @@ func TestAnswerReceiptConsumeLedgerCollisionRollsBack(t *testing.T) {
 		"SELECT count(*) FROM batch_answers WHERE consumed_message_id IS NOT NULL").Scan(&consumed))
 	require.Zero(t, consumed, "failed consume must roll back the whole transaction")
 }
+
+// fixtureAsk reproduces the exact ask the shared fixture published, for
+// PublishTx-vs-wrapper parity checks.
+func fixtureAsk(ref QuestionRef) Ask {
+	return Ask{
+		RootID: "root1", NodeID: "root1", OwnerSessionID: "owner", Token: 1, AttemptOrdinal: 1,
+		ChildSessionID: "child", AssistantMessageID: "assistant-1", ToolCallID: "call-1",
+		CallPosition: 0, QuestionText: "Which port?", RouteRevision: 1,
+		RoutePrincipalKind: "human", RoutePrincipalID: "answerer", RouteReason: "initial",
+		CreatedAt: 100, ExpiresAt: 0,
+	}
+}
+
+// TestPublishTxWrapperParity pins that PublishTx produces byte-identical
+// outcomes to the wrapper: an identical repeated ask replays with the same
+// ref, a differing body for the same call is a hard conflict, and a fresh
+// exact-frame publish elects the same sequence the wrapper would have.
+func TestPublishTxWrapperParityReplayAndConflict(t *testing.T) {
+	conn, ctx, ref, _ := resumeFixture(t)
+	ask := fixtureAsk(ref)
+	// Seed the second node BEFORE opening the tx: the fixture pool has one
+	// connection, so seeding while the tx holds it would deadlock.
+	seedNode(t, ctx, conn, "node5")
+	seedAssistantCallMessage(t, ctx, conn, "assistant-call-h", "call-h", 0)
+	// Fresh exact-frame publish on a second node: the wrapper Publish of the
+	// same ask replays to the exact ref PublishTx elected.
+	fresh := ask
+	fresh.NodeID = "node5"
+	fresh.AssistantMessageID = "assistant-call-h"
+	fresh.ToolCallID = "call-h"
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	q := db.New(tx)
+
+	// Identical ask: replay, same ref, nothing written.
+	res, err := PublishTx(ctx, q, ask)
+	require.NoError(t, err)
+	require.True(t, res.Replayed)
+	require.Equal(t, ref, res.Ref)
+
+	// Same call, different body: hard conflict.
+	bad := ask
+	bad.QuestionText = "Which host?"
+	_, err = PublishTx(ctx, q, bad)
+	require.ErrorIs(t, err, ErrConflict)
+
+	// Fresh exact-frame publish inside the tx elects the next sequence.
+	elected, err := PublishTx(ctx, q, fresh)
+	require.NoError(t, err)
+	require.False(t, elected.Replayed)
+	require.NoError(t, tx.Commit())
+	wrapper, err := Publish(ctx, conn, fresh)
+	require.NoError(t, err)
+	require.True(t, wrapper.Replayed)
+	require.Equal(t, elected.Ref, wrapper.Ref)
+}
+
+// TestConsumeTxStaleRouteWrongRefsAndReplay pins the exact-frame consume
+// fence: a route revision mismatch fails BEFORE any write (no work event, no
+// receipt), wrong root/node identities never reach another question's
+// receipt, an exact replay succeeds regardless of the observed route
+// revision, and a different message identity is a conflict.
+func TestConsumeTxStaleRouteWrongRefsAndReplay(t *testing.T) {
+	conn, ctx, ref, dir := resumeFixture(t)
+	_, err := Accept(ctx, conn, acceptInput(ref, "8080", "answerer"))
+	require.NoError(t, err)
+
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	q := db.New(tx)
+
+	// Stale route revision: refused before any write.
+	_, err = ConsumeTx(ctx, q, ref, 2, "tool-result-1")
+	require.ErrorIs(t, err, ErrRouteStale)
+	var events int
+	require.NoError(t, tx.QueryRowContext(ctx,
+		"SELECT count(*) FROM batch_resume_events WHERE kind='answer_consumed'").Scan(&events))
+	require.Zero(t, events, "stale-route consume must write nothing")
+	var consumed int
+	require.NoError(t, tx.QueryRowContext(ctx,
+		"SELECT count(*) FROM batch_answers WHERE consumed_message_id IS NOT NULL").Scan(&consumed))
+	require.Zero(t, consumed)
+
+	// Wrong root / wrong node identities never reach the receipt.
+	wrongRoot := ref
+	wrongRoot.RootID = "rootX"
+	_, err = ConsumeTx(ctx, q, wrongRoot, 1, "tool-result-1")
+	require.ErrorIs(t, err, ErrUnknownQuestion)
+	wrongNode := ref
+	wrongNode.NodeID = "nodeX"
+	_, err = ConsumeTx(ctx, q, wrongNode, 1, "tool-result-1")
+	require.ErrorIs(t, err, ErrUnknownQuestion)
+
+	// The exact-frame consume commits CAS + event + phase in the caller's tx.
+	done, err := ConsumeTx(ctx, q, ref, 1, "tool-result-1")
+	require.NoError(t, err)
+	require.False(t, done.Replayed)
+	require.NoError(t, tx.Commit())
+
+	other := secondWriterConn(t, dir)
+	q2 := db.New(other)
+	// Exact replay precedes the route fence: stale observed revision still
+	// replays the recorded receipt.
+	replay, err := ConsumeTx(ctx, q2, ref, 99, "tool-result-1")
+	require.NoError(t, err)
+	require.True(t, replay.Replayed)
+	// Conflicting identity fails.
+	_, err = ConsumeTx(ctx, q2, ref, 1, "tool-result-2")
+	require.ErrorIs(t, err, ErrConflict)
+
+	// The wrapper keeps its semantics: same-message replay, no route input.
+	wrapped, err := Consume(ctx, conn, ref, "tool-result-1", 5)
+	require.NoError(t, err)
+	require.True(t, wrapped.Replayed)
+}
