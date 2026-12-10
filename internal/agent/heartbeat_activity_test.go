@@ -38,8 +38,11 @@ import (
 const testHeartbeatInterval = 1 * time.Second
 
 // heartbeatMtimeAdvances reports whether lk's lock file mtime advances past
-// `before` within one heartbeat interval plus slack. Blocks for slightly
-// over testHeartbeatInterval — mustAcquireLock below is the only producer
+// `before` within one heartbeat interval plus slack. It polls instead of
+// sleeping the whole window blindly: the pass/fail verdict and its window
+// are unchanged, but a healthy heartbeat returns as soon as the first
+// mtime bump lands (~one interval) instead of always burning the full
+// window. mustAcquireLock below is the only producer
 // of *session.SessionLock in this file, and it always sets that same
 // interval via WithHeartbeatInterval, so this and every lock it's called
 // against agree.
@@ -54,12 +57,20 @@ const testHeartbeatInterval = 1 * time.Second
 // assert on the returned error themselves, on the goroutine that actually
 // owns *testing.T assertions (the main test goroutine).
 func heartbeatMtimeAdvances(lk *sessionlock.SessionLock, before time.Time) (bool, error) {
-	time.Sleep(testHeartbeatInterval + 3*time.Second)
-	info, err := os.Stat(lk.Path)
-	if err != nil {
-		return false, err
+	deadline := time.Now().Add(testHeartbeatInterval + 3*time.Second)
+	for {
+		info, err := os.Stat(lk.Path)
+		if err != nil {
+			return false, err
+		}
+		if info.ModTime().After(before) {
+			return true, nil
+		}
+		if time.Now().After(deadline) {
+			return false, nil
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	return info.ModTime().After(before), nil
 }
 
 func mustAcquireLock(t *testing.T, id string) *sessionlock.SessionLock {

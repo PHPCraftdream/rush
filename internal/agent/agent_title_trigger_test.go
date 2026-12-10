@@ -278,7 +278,10 @@ func TestRun_TitleSlowerThanTheGraceStillLandsAfterTheTurn(t *testing.T) {
 	require.NoError(t, err)
 
 	var titleCalls atomic.Int64
-	const titleDelay = 10 * time.Second
+	// The delay must stay ABOVE the turn bound asserted below: a regression
+	// that joins the whole title then holds the turn for at least titleDelay
+	// and fails the bound. 3s keeps that margin (the old 10s waited ~10s).
+	const titleDelay = 3 * time.Second
 	a, _ := newTitleTestAgent(t, env, &titleCalls, "A Slow Title", titleDelay,
 		func(o *SessionAgentOptions) { o.TitleJoinGrace = 300 * time.Millisecond })
 
@@ -291,7 +294,7 @@ func TestRun_TitleSlowerThanTheGraceStillLandsAfterTheTurn(t *testing.T) {
 	runElapsed := time.Since(start)
 	require.NoError(t, err, "a slow title must never fail the user's turn")
 	require.NotNil(t, res)
-	require.Less(t, runElapsed, 3*time.Second,
+	require.Less(t, runElapsed, 2*time.Second,
 		"the turn must not be held open past the grace for a slow title (got %v)", runElapsed)
 
 	// The title is no longer tied to the turn: it lands on its own, on the
