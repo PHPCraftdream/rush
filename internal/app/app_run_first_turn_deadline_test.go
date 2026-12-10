@@ -20,8 +20,8 @@ func TestRunNonInteractive_FirstTurnDeadline_FlushesTimeoutEnvelope(t *testing.T
 		defaultCap bool
 		wantError  string
 	}{
-		{name: "explicit", source: "--timeout", wantError: "run timeout 3s exceeded (source: --timeout)"},
-		{name: "default-cap", source: "default cap (RUSH_RUN_DEFAULT_HARD_TIMEOUT; no --timeout set)", defaultCap: true, wantError: "run timeout 3s exceeded (source: default cap (RUSH_RUN_DEFAULT_HARD_TIMEOUT; no --timeout set); pass --timeout to change the cap)"},
+		{name: "explicit", source: "--timeout", wantError: "run timeout 500ms exceeded (source: --timeout)"},
+		{name: "default-cap", source: "default cap (RUSH_RUN_DEFAULT_HARD_TIMEOUT; no --timeout set)", defaultCap: true, wantError: "run timeout 500ms exceeded (source: default cap (RUSH_RUN_DEFAULT_HARD_TIMEOUT; no --timeout set); pass --timeout to change the cap)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			block := make(chan struct{})
@@ -30,7 +30,7 @@ func TestRunNonInteractive_FirstTurnDeadline_FlushesTimeoutEnvelope(t *testing.T
 			})
 			t.Cleanup(func() { close(block) })
 
-			cause := &agent.RunTimeoutCause{Duration: 3 * time.Second, Source: tc.source, DefaultCap: tc.defaultCap}
+			cause := &agent.RunTimeoutCause{Duration: 500 * time.Millisecond, Source: tc.source, DefaultCap: tc.defaultCap}
 			ctx, cancel := context.WithTimeoutCause(t.Context(), cause.Duration, cause)
 			defer cancel()
 			res, out, err := h.run(ctx, RunOverrides{})
@@ -48,7 +48,7 @@ func TestRunNonInteractive_FirstTurnDeadline_FlushesTimeoutEnvelope(t *testing.T
 			var timeoutErr *RunTimeoutError
 			require.ErrorAs(t, err, &timeoutErr)
 			require.Same(t, cause, timeoutErr.Cause)
-			require.Equal(t, 3*time.Second, timeoutErr.Cause.Duration)
+			require.Equal(t, 500*time.Millisecond, timeoutErr.Cause.Duration)
 			require.Equal(t, tc.source, timeoutErr.Cause.Source)
 			require.Equal(t, tc.defaultCap, timeoutErr.Cause.DefaultCap)
 			require.EqualError(t, err, tc.wantError)

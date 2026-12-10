@@ -258,6 +258,7 @@ func TestRunLoop_HonouredCancelIsCleared(t *testing.T) {
 	}
 	t.Run("while waiting on running work", func(t *testing.T) {
 		h := r6HeldFirstJobHarness(t)
+		wrapAgentCoordinatorForTest(t, h.app)
 		stderr := &requestCancelOnWrite{substr: "still has open work"}
 		stderr.cancel = func() { require.NoError(t, h.app.Sessions.RequestCancel(context.Background(), h.sessionID)) }
 		cliLoopStderr = stderr

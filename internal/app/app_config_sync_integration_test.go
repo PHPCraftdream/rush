@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -414,6 +415,14 @@ func TestRoleModelHotReload_InFlightKeepsPinnedModel(t *testing.T) {
 // what the session carries without any --effort", and NotEqual("high")
 // pins that --effort high never lands on the row.
 func TestRoleModelHotReload_WorkerRoleLiveAndNotPersisted(t *testing.T) {
+	// The poller's production disk-sync interval is 5s; the second turn's
+	// adoption Eventual polls every 10ms, so shrink the interval to 25ms
+	// (restored before any new App can observe it — registered here so the
+	// newRoleModelSyncApp cleanup runs BEFORE the restore).
+	oldInterval := *cfgstore.ConfigDiskSyncInterval
+	t.Cleanup(func() { *cfgstore.ConfigDiskSyncInterval = oldInterval })
+	*cfgstore.ConfigDiskSyncInterval = 25 * time.Millisecond
+
 	h := newRoleModelSyncApp(t)
 	sess := createRoleSyncSession(t, h.app, "worker-role-live")
 

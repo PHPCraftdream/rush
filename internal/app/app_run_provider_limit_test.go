@@ -14,6 +14,7 @@ import (
 // status, reset, and classification.
 func TestCLIProviderLimit1282CodexShape(t *testing.T) {
 	// https://github.com/acmiyaguchi/fen/issues/583; not reproduced locally.
+	setProviderMaxRetriesForTest(t, 1)
 	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -27,6 +28,6 @@ func TestCLIProviderLimit1282CodexShape(t *testing.T) {
 	reset, parseErr := time.Parse(time.RFC3339, result.QuotaResetAt)
 	require.NoError(t, parseErr)
 	require.True(t, reset.After(before.Add(29*time.Minute)))
-	// initial attempt + 2 pinned retries.
+	// initial attempt + 1 pinned retry: a hard-quota response IS retried before the latch.
 	require.EqualValues(t, agentcall.ProviderMaxRetries+1, h.requests.Load())
 }

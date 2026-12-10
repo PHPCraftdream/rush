@@ -54,6 +54,7 @@ func quotaResponse(w http.ResponseWriter) {
 
 // Revert-check: removing cliLoop.latchQuota from firstTurnPhase permits a completion Drain.
 func TestCLIQuotaFirstWaitsPersistsAndResumes(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
 	defer agent.SetDrainPacingForTest(100*time.Millisecond, 50*time.Millisecond, 0)()
 	var resume bool
 	var lastQuotaAt atomic.Int64
@@ -144,6 +145,7 @@ func TestCLIQuotaFirstWaitsPersistsAndResumes(t *testing.T) {
 
 // Revert-check: removing cliLoop.quotaPhase from decidePhase waits for the future once schedule.
 func TestCLIQuotaDrainIgnoresFutureAwaitSchedule(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
 	defer agent.SetDrainPacingForTest(100*time.Millisecond, 50*time.Millisecond, 0)()
 	h := newLoopHarness(t, func(h *loopHarness, w http.ResponseWriter, _ []byte, _ bool, n int) {
 		if n == 1 {
@@ -173,6 +175,7 @@ func TestCLIQuotaDrainIgnoresFutureAwaitSchedule(t *testing.T) {
 
 // Revert-check: removing quotaPhase's durable finish metadata read drops pending child questions.
 func TestCLIQuotaPreservesPendingChildQuestion(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
 	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) { quotaResponse(w) })
 	ctx := loopCtx(t)
 	child, err := h.app.Sessions.Create(ctx, "question child")
@@ -207,6 +210,7 @@ func TestCLIQuotaPreservesPendingChildQuestion(t *testing.T) {
 // the live delegation ("still has active work") until the run deadline and
 // never report a pending question.
 func TestCLIQuotaFinishMetadataAloneDoesNotClearLiveWork(t *testing.T) {
+	setProviderMaxRetriesForTest(t, 0)
 	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) { quotaResponse(w) })
 	ctx := loopCtx(t)
 	child, err := h.app.Sessions.Create(ctx, "twin child")
@@ -216,7 +220,7 @@ func TestCLIQuotaFinishMetadataAloneDoesNotClearLiveWork(t *testing.T) {
 		message.Finish{Reason: message.FinishReasonError, Message: "Stopped: agent asked a question and is awaiting an answer", Details: agent.AwaitingAnswerGuidance("which port?", []string{"8080"}, child.ID, "smart")},
 	}})
 	require.NoError(t, err)
-	runCtx, cancel := context.WithTimeout(t.Context(), quotaRetryWait()+6*time.Second)
+	runCtx, cancel := context.WithTimeout(t.Context(), quotaRetryWait()+1*time.Second)
 	defer cancel()
 	// Capture stderr exactly like app_run_quota_boundary_test.go:25-26:
 	// the "still has active work" diagnostic goes to errOut()
