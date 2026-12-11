@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,12 +37,28 @@ type modelOverrideApp struct {
 	release  chan struct{}
 }
 
+// executeRunStacks returns the stacks of every goroutine inside ExecuteRun, so a
+// timeout names the call the run is stuck in. Failure-only: callers print it
+// after the wait already failed.
+func executeRunStacks() string {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	var found []string
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, ").ExecuteRun(") {
+			found = append(found, g)
+		}
+	}
+	return fmt.Sprintf("goroutines in ExecuteRun: %d\n%s", len(found), strings.Join(found, "\n\n"))
+}
+
 func waitModelOverrideRequest(t *testing.T, requests <-chan string) string {
 	t.Helper()
 	select {
 	case model := <-requests:
 		return model
 	case <-time.After(5 * time.Second):
+		t.Log(executeRunStacks())
 		t.Fatal("timed out waiting for provider request")
 		return ""
 	}
