@@ -106,6 +106,12 @@ wait phase can pass without ever testing that phase (the margins were kept), and
 forced-shutdown variant must not be shared with the graceful variant (a loaded Windows runner needs more
 than 1 ms to return).
 
-CI cost note: a production change under `internal/session/` or `internal/store/db/` selects the full plan
-and the native Windows job runs the selected packages sequentially; such a run took about two hours in
-2026-12 (limit 180 minutes).
+CI cost note: a production change under `internal/session/` or `internal/store/db/` does not by itself
+select the full plan. Under the exact-full contract (`.github/scripts/ci_plan/selector.py`, the note after
+the Windows-evidence check; `core_prefixes` in `.github/ci-policy.toml` is kept for documentation only),
+full mode comes only from the CI machinery (`always_run`), `go.mod`/`go.sum`, a Windows-specific Go
+file whose selection reaches the exact `internal/agent` package, and an explicit `full=true` or `full-ci`
+label. Such a change selects its owning package
+plus the reverse-dependency closure per OS, which for these prefixes is large, and the native Windows job
+runs the selected packages sequentially; such a run took about two hours in 2026-12 (limit 180 minutes).
+Shortening it is a question of the import graph, not of the full-mode rule.
