@@ -17,6 +17,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
@@ -28,12 +29,11 @@ import (
 )
 
 // prepareStep, onStepFinish and stopConditions are runTurn's remaining
-// step-lifecycle callbacks, moved onto turnStream mechanically (task
-// #933/#937): identifiers renamed to ts.* fields, no behavioral change.
-// onStepFinish is still the single ~230-line body it always was — splitting
-// it into named phases is task #940's job, kept separate so this move's
-// oracle stays a plain "identical modulo rename" comparison.
+// step-lifecycle callbacks, moved onto turnStream mechanically (task #933/#937).
+// onStepFinish phase decomposition remains task #940.
 func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
+	ts.askStepRegistry.Reset()
+	callContext = agentcall.WithAskStepRegistry(callContext, &ts.askStepRegistry)
 	if checker := toolwrap.StopCheckerFrom(callContext); checker != nil {
 		if stopped, ok := checker.Check(); ok {
 			return callContext, prepared, &toolwrap.ErrStopped{Stop: stopped}
