@@ -88,6 +88,45 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 	err error,
 	userMessageCreated bool,
 ) (*fantasy.AgentResult, agentcall.SessionAgentCall, bool, error) {
+	var parked *agentcall.ParkOutcome
+	if errors.As(err, &parked) {
+		// A parked ask is a normal tool-use boundary, not a failed stream.
+		// Persist the assistant turn with its call intact, but do not synthesize
+		// a tool result or add an error finish; the external answer will follow.
+		f.SessionLock.Lock()
+		assistant := *f.Assistant
+		if assistant == nil {
+			f.SessionLock.Unlock()
+			return result, agentcall.SessionAgentCall{}, false, err
+		}
+		assistant.FinishThinking()
+		for _, tc := range assistant.ToolCalls() {
+			if !tc.Finished {
+				tc.Finished = true
+				assistant.AddToolCall(tc)
+			}
+		}
+		assistant.AddFinish(message.FinishReasonToolUse, "", "")
+		snap := assistant.Clone()
+		f.SessionLock.Unlock()
+
+		// runTurn has already stopped the checkpoint ticker before dispatching
+		// stream errors. Flush on a detached context so a canceled request cannot
+		// leave the parked assistant unfinished. Run owns mailbox/busy cleanup.
+		flushCtx, flushCancel := context.WithTimeout(context.WithoutCancel(f.Ctx), 15*time.Second)
+		defer flushCancel()
+		if updateErr := f.Messages.Update(flushCtx, snap); updateErr != nil {
+			// Fail closed: a park without a persisted tool-use finish would leave
+			// the history unusable for the later tool-role answer.
+			slog.Error("agent: failed to persist parked assistant tool-use finish",
+				"session_id", f.Call.SessionID, "err", updateErr)
+			return nil, agentcall.SessionAgentCall{}, false, fmt.Errorf("persist parked assistant tool-use finish: %w", updateErr)
+		}
+		// In particular, do not apply userMessageCreated's retry wrapper: the
+		// original ParkOutcome is the control signal returned to the caller.
+		return nil, agentcall.SessionAgentCall{}, false, err
+	}
+
 	isHyper := f.SmartModel.ModelCfg.Provider == hyper.Name
 	var stoppedErr *toolwrap.ErrStopped
 	isStopped := errors.As(err, &stoppedErr)

@@ -1,14 +1,51 @@
 package childagent
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/stretchr/testify/require"
 )
 
-type capturedTestLeaf struct{ fantasy.AgentTool }
+type capturedTestLeaf struct {
+	fantasy.AgentTool
+	runErr error
+}
+
+func (leaf capturedTestLeaf) Run(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	return fantasy.ToolResponse{}, leaf.runErr
+}
+
+func TestRunToolPropagatesParkOutcomeAndClosesChannels(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	parkErr := &agentcall.ParkOutcome{Depth: 2, Sequence: 7}
+	leaf := capturedTestLeaf{runErr: parkErr}
+
+	turn := RunTool(ctx, cancel, leaf, fantasy.ToolCall{}, func() {}, func() {}, func() {})
+	for name, ch := range map[string]<-chan struct{}{"Done": turn.Done(), "Exit": turn.Exit()} {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s", name)
+		}
+	}
+
+	require.Same(t, parkErr, turn.Err())
+	select {
+	case <-turn.Done():
+	default:
+		t.Fatal("Done channel is not closed")
+	}
+	select {
+	case <-turn.Exit():
+	default:
+		t.Fatal("Exit channel is not closed")
+	}
+}
 
 func TestCapturedToolIdentityAndHandoff(t *testing.T) {
 	leaf := &capturedTestLeaf{}

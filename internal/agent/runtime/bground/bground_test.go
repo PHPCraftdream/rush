@@ -6,6 +6,14 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
@@ -113,6 +121,110 @@ type fakeDepthPolicy struct {
 
 func (f fakeDepthPolicy) Sessions() core.Service       { return f.sessions }
 func (f fakeDepthPolicy) ErrAgentDepthExceeded() error { return f.exceeded }
+
+// Minimal ports for exercising RunSubAgent's final error classification.
+type fakeSubAgent struct{ agentcall.SessionAgent }
+
+func (fakeSubAgent) Model() agentcall.Model {
+	return agentcall.Model{ModelCfg: config.SelectedModel{Provider: "p", Model: "m"}}
+}
+
+type fakeSubAgentSessions struct{ core.Service }
+
+func (fakeSubAgentSessions) CreateAgentToolSessionID(messageID, toolCallID string) string {
+	return messageID + "$$" + toolCallID
+}
+
+func (fakeSubAgentSessions) CreateTaskSessionWithAgentDepth(_ context.Context, id, parentID, title string, _ int) (core.Session, error) {
+	return core.Session{ID: id, ParentSessionID: parentID, Title: title}, nil
+}
+
+func (fakeSubAgentSessions) ResolveAgentDepth(context.Context, string, int) (int, error) {
+	return 2, nil
+}
+
+func (fakeSubAgentSessions) ResolveSavedAgentDepth(context.Context, string) (int, error) {
+	return 2, nil
+}
+
+func (fakeSubAgentSessions) LowerAgentDepth(context.Context, string, int) error { return nil }
+
+type fakeSubAgentDispatch struct {
+	SubDispatchPort
+	runErr error
+}
+
+func (fakeSubAgentDispatch) ReadyWait() error { return nil }
+func (f fakeSubAgentDispatch) RunAwaitingAdmission(context.Context, agentcall.SessionAgent, agentcall.SessionAgentCall) (*fantasy.AgentResult, error, bool) {
+	return nil, f.runErr, false
+}
+
+func (f fakeSubAgentDispatch) RunWithUnauthorizedRetry(_ context.Context, _ config.ProviderConfig, fn func() error, _ func() error) error {
+	return fn()
+}
+func (fakeSubAgentDispatch) IsUnauthorized(error) bool                              { return false }
+func (fakeSubAgentDispatch) NotifyPublisher() pubsub.Publisher[notify.Notification] { return nil }
+func (fakeSubAgentDispatch) Permissions() permission.Service                        { return nil }
+func (fakeSubAgentDispatch) SubAgentDrivers() *toolwrap.Registry                    { return toolwrap.NewRegistry() }
+func (fakeSubAgentDispatch) ResetConsecutiveResume(string)                          {}
+
+type fakeSubAgentModels struct {
+	SubModelPort
+	cfg *config.ConfigStore
+}
+
+func (f fakeSubAgentModels) Cfg() *config.ConfigStore { return f.cfg }
+func (fakeSubAgentModels) CallCredentialsFrom(context.Context) *agentcall.CredentialSet {
+	return &agentcall.CredentialSet{}
+}
+
+type fakeSubAgentPolicy struct {
+	SubPolicyPort
+	sessions core.Service
+}
+
+func (f fakeSubAgentPolicy) Sessions() core.Service                   { return f.sessions }
+func (fakeSubAgentPolicy) CheckPeakHours(config.ProviderConfig) error { return nil }
+
+type parkOutcomeWrapper struct{ outcome *agentcall.ParkOutcome }
+
+func (w *parkOutcomeWrapper) Error() string { return "outer: " + w.outcome.Error() }
+func (w *parkOutcomeWrapper) Unwrap() error { return w.outcome }
+
+func newSubAgentErrorTestComponent(runErr error) *SubagentsComponent {
+	cfg := config.NewTestStore(&config.Config{
+		Providers: csync.NewMapFrom(map[string]config.ProviderConfig{
+			"p": {ID: "p"},
+		}),
+	})
+	sessions := fakeSubAgentSessions{}
+	return &SubagentsComponent{
+		Dispatch: fakeSubAgentDispatch{runErr: runErr},
+		Models:   fakeSubAgentModels{cfg: cfg},
+		Policy:   fakeSubAgentPolicy{sessions: sessions},
+	}
+}
+
+func TestRunSubAgentPassesParkOutcomeThroughAndKeepsPlainFailureResponse(t *testing.T) {
+	t.Run("park outcome passes through unchanged", func(t *testing.T) {
+		parked := &agentcall.ParkOutcome{Depth: 2, Sequence: 7}
+		wrapped := &parkOutcomeWrapper{outcome: parked}
+		resp, err := newSubAgentErrorTestComponent(wrapped).RunSubAgent(context.Background(), SubAgentParams{
+			Agent: fakeSubAgent{}, SessionID: "parent", AgentMessageID: "msg", ToolCallID: "call", SessionTitle: "child",
+		})
+		require.Same(t, wrapped, err)
+		require.Equal(t, fantasy.ToolResponse{}, resp)
+	})
+
+	t.Run("ordinary error remains a failed tool response", func(t *testing.T) {
+		resp, err := newSubAgentErrorTestComponent(errors.New("provider request failed")).RunSubAgent(context.Background(), SubAgentParams{
+			Agent: fakeSubAgent{}, SessionID: "parent", AgentMessageID: "msg", ToolCallID: "call", SessionTitle: "child",
+		})
+		require.NoError(t, err)
+		require.True(t, resp.IsError)
+		require.Equal(t, "Failed to generate response: provider request failed", resp.Content)
+	})
+}
 
 // TestRunSubAgentRefusesWhenDepthIsExhausted pins the depth gate of a new
 // sub-agent dispatch: with no depth left the call returns the root's
