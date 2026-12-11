@@ -290,6 +290,7 @@ func (m *ResponsesWSManager) sweepLocked(now time.Time) {
 			// retired at Release and never reused. A policy or network change
 			// still retires a busy connection here, with the active warning.
 			if e.busy && policyCurrent {
+				e.reuse = false // Latched: a credential that turns current again before Release must not revive it.
 				continue
 			}
 			m.removeLocked(key, e)

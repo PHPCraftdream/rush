@@ -358,6 +358,40 @@ func TestResponsesWSManagerBusyCredentialRotationSurvivesSweepAndRetiresAtReleas
 	require.EqualValues(t, 2, requests.Load())
 }
 
+// A rotation seen by the sweep stays latched even if the credential turns
+// current again (A -> B -> A) before Release.
+func TestResponsesWSManagerObservedRotationRetiresAfterCredentialReverts(t *testing.T) {
+	m, options, handshakes, _ := responsesWSManagerFixture(t, 2)
+	var credential atomic.Bool
+	credential.Store(true)
+	options.CredentialCurrent = credential.Load
+	lease, err := m.Acquire(t.Context(), options, 0)
+	require.NoError(t, err)
+	require.NoError(t, lease.Conn().BeginExchange())
+	require.NoError(t, lease.Conn().SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = lease.Conn().ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	credential.Store(false)
+	m.mu.Lock()
+	m.sweepLocked(m.now())
+	_, present := m.entries[lease.key]
+	m.mu.Unlock()
+	require.True(t, present, "credential rotation must not sweep an active exchange")
+	credential.Store(true)
+	require.NoError(t, lease.Conn().MarkCompleted())
+	lease.Release()
+	m.mu.Lock()
+	entries, occupancy := len(m.entries), m.occupancy // Assert after Unlock: a failing require under m.mu would deadlock Close in Cleanup.
+	m.mu.Unlock()
+	require.Zero(t, entries, "an observed rotation retires the connection at Release")
+	require.Zero(t, occupancy)
+	fresh, err := m.Acquire(t.Context(), options, 0)
+	require.NoError(t, err)
+	require.NotSame(t, lease.Conn(), fresh.Conn(), "the rotated connection is never reused")
+	completeResponsesWSLease(t, fresh)
+	require.EqualValues(t, 2, handshakes.Load())
+}
+
 func TestResponsesWSManagerReleaseRetiresOnFailedPolicyValidity(t *testing.T) {
 	m, options, _, _ := responsesWSManagerFixture(t, 2)
 	var policy atomic.Bool
