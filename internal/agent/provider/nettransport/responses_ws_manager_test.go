@@ -1,7 +1,9 @@
 package nettransport
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -317,4 +319,112 @@ func TestResponsesWSManagerShutdownClosesActiveConnection(t *testing.T) {
 	require.Error(t, err)
 	require.EqualValues(t, 1, handshakes.Load())
 	require.EqualValues(t, 1, requests.Load())
+}
+
+func TestResponsesWSManagerBusyCredentialRotationSurvivesSweepAndRetiresAtRelease(t *testing.T) {
+	m, options, handshakes, requests := responsesWSManagerFixture(t, 2)
+	var credential, policy atomic.Bool
+	credential.Store(true)
+	policy.Store(true)
+	options.StillCurrent = policy.Load
+	options.CredentialCurrent = credential.Load
+	lease, err := m.Acquire(t.Context(), options, 0)
+	require.NoError(t, err)
+	require.NoError(t, lease.Conn().BeginExchange())
+	require.NoError(t, lease.Conn().SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = lease.Conn().ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	credential.Store(false)
+	m.mu.Lock()
+	m.sweepLocked(m.now())
+	_, present := m.entries[lease.key]
+	sweepClosed := lease.Conn().closed
+	m.mu.Unlock()
+	require.True(t, present, "credential rotation must not sweep an active exchange")
+	require.False(t, sweepClosed, "the active exchange stays open across the rotation")
+	require.NoError(t, lease.Conn().MarkCompleted())
+	lease.Release()
+	require.False(t, lease.Conn().Reusable(), "Release retires a credential-revoked connection")
+	m.mu.Lock()
+	require.Empty(t, m.entries)
+	require.Zero(t, m.occupancy)
+	m.mu.Unlock()
+	credential.Store(true)
+	fresh, err := m.Acquire(t.Context(), options, 0)
+	require.NoError(t, err)
+	require.NotSame(t, lease.Conn(), fresh.Conn(), "the retired connection is never reused")
+	completeResponsesWSLease(t, fresh)
+	require.EqualValues(t, 2, handshakes.Load())
+	require.EqualValues(t, 2, requests.Load())
+}
+
+func TestResponsesWSManagerReleaseRetiresOnFailedPolicyValidity(t *testing.T) {
+	m, options, _, _ := responsesWSManagerFixture(t, 2)
+	var policy atomic.Bool
+	policy.Store(true)
+	options.StillCurrent = policy.Load
+	lease, err := m.Acquire(t.Context(), options, 0)
+	require.NoError(t, err)
+	require.NoError(t, lease.Conn().BeginExchange())
+	require.NoError(t, lease.Conn().SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = lease.Conn().ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, lease.Conn().MarkCompleted())
+	policy.Store(false)
+	lease.Release()
+	require.False(t, lease.Conn().Reusable(), "Release retires a connection whose policy validity failed")
+	m.mu.Lock()
+	require.Empty(t, m.entries)
+	m.mu.Unlock()
+}
+
+func TestResponsesWSManagerBusyPolicyChangeRetiredBySweepWithActiveWarning(t *testing.T) {
+	m, options, _, _ := responsesWSManagerFixture(t, 2)
+	var policy atomic.Bool
+	policy.Store(true)
+	options.StillCurrent = policy.Load
+	lease, err := m.Acquire(t.Context(), options, 0)
+	require.NoError(t, err)
+	require.NoError(t, lease.Conn().BeginExchange())
+	require.NoError(t, lease.Conn().SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = lease.Conn().ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	policy.Store(false)
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	m.mu.Lock()
+	m.sweepLocked(m.now())
+	m.mu.Unlock()
+	slog.SetDefault(previous)
+	require.False(t, lease.Conn().Reusable(), "a policy change sweeps even an active exchange")
+	require.Contains(t, logs.String(), "retired during an active exchange")
+	m.mu.Lock()
+	require.Empty(t, m.entries)
+	m.mu.Unlock()
+}
+
+func TestResponsesWSManagerIdleCredentialRevokedEntrySwept(t *testing.T) {
+	m, options, _, _ := responsesWSManagerFixture(t, 2)
+	var credential, policy atomic.Bool
+	credential.Store(true)
+	policy.Store(true)
+	options.StillCurrent = policy.Load
+	options.CredentialCurrent = credential.Load
+	lease, err := m.Acquire(t.Context(), options, 0)
+	require.NoError(t, err)
+	completeResponsesWSLease(t, lease)
+	m.mu.Lock()
+	m.sweepLocked(lease.entry.used.Add(time.Second))
+	reusable := lease.Conn().Reusable()
+	m.mu.Unlock()
+	require.True(t, reusable)
+	credential.Store(false)
+	m.mu.Lock()
+	m.sweepLocked(lease.entry.used.Add(time.Second))
+	m.mu.Unlock()
+	require.False(t, lease.Conn().Reusable(), "an idle revoked entry is retired by the sweep")
+	m.mu.Lock()
+	require.Empty(t, m.entries)
+	m.mu.Unlock()
 }
