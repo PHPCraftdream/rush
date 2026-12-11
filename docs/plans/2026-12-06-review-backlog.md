@@ -381,3 +381,37 @@ The review found no P0/P1. Each finding below was checked against the code at
   an answer inside a live process (CHILD) and continuation after a process
   crash (ADOPT, #293) are different guarantees; the production question
   publisher still uses the marker-only path until RA2a lands.
+
+## 13. External review 2026-12-11 (range #687..#692; orchestrator-verified; two P2)
+
+The review found no P0/P1. Both findings were checked against the code at
+`bec83fa6a`.
+
+- **P2, a credential rotation seen during an exchange was forgotten before
+  Release (confirmed, fixed in lane WSREUSE).** `sweepLocked` skipped a busy
+  entry whose credential was no longer current without recording it
+  (`internal/agent/provider/nettransport/responses_ws_manager.go`), and
+  `Release` re-asked the credential. A source that went A -> B -> A before
+  Release kept the old connection in the pool, against the stated rule
+  "a rotation seen during an exchange retires the connection at Release".
+  Fix: the sweep latches `reuse = false` on the busy entry without failing the
+  exchange; test `TestResponsesWSManagerObservedRotationRetiresAfterCredentialReverts`.
+- **P2, the mixed-step test does not prove that a mixed step refuses to park
+  (confirmed; acceptance gap before the park handler is wired).**
+  `TestBatchChildAskStepSnapshotUsesRealToolCalls`
+  (`internal/agent/agent_turn_failure_test.go`) checks `Calls` and `Alone` of
+  the step snapshot, but its fake `Ask` returns `ParkOutcome` unconditionally
+  and the test requires the mixed step (`bash` + `ask_question`, both orders)
+  to park. The wrapper (`childagent/question.go`) passes the snapshot to the
+  host and maps `ErrParkStepNotAlone`, but does not decide by itself, so the
+  green test is also compatible with a neighbour tool that already acted while
+  the step was declared parked. Disposition: acceptance condition of RA2a
+  (task #369), recorded as item 8 of the orchestrator decisions in
+  `docs/plans/2026-12-10-child-protocol.md`: for both orders, with the REAL
+  host handler, no `ParkOutcome`, no question row and no notice written, the
+  `ask_question` call answered with the "call it alone" tool error, and the
+  neighbour tool run as an ordinary tool whose result is kept in history (a
+  counter of its action equals 1, never an action under a declared park).
+  The review asked for that counter to stay zero; that holds only if the gate
+  refuses the whole step, which the protocol does not require: a refused park
+  leaves the step an ordinary one.
