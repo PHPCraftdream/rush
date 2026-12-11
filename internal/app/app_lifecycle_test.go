@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,10 +76,13 @@ func TestAppShutdown_PumpStopPrecedesBrokerEOF(t *testing.T) {
 				Coordinator: coordinator,
 				TestTick:    func() time.Duration { return time.Millisecond },
 			}
+			var stopGrace atomic.Int64
+			stopGrace.Store(int64(time.Millisecond))
 			if test.forced {
-				// Only the forced variant waits out the stop grace; the graceful one must
-				// keep the production grace or a loaded runner forces its shutdown.
-				pumpConfig.TestStopGrace = func() time.Duration { return time.Millisecond }
+				// Only the FIRST Stop of the forced variant waits out a short grace; the
+				// graceful one keeps the production grace, and the join Stop below gets a
+				// long one (a loaded runner needs more than 1 ms to finish the worker).
+				pumpConfig.TestStopGrace = func() time.Duration { return time.Duration(stopGrace.Load()) }
 			}
 			pump := runq.NewRunQueuePump(pumpConfig)
 			application.RunQueuePump = pump
@@ -122,6 +126,7 @@ func TestAppShutdown_PumpStopPrecedesBrokerEOF(t *testing.T) {
 				// Join the worker before forcibly reclaiming the pooled DB handle.
 				// The first Stop returned forced while this worker was intentionally
 				// blocked; the second Stop is now a bounded, already-unblocked join.
+				stopGrace.Store(int64(10 * time.Second))
 				require.False(t, pump.Stop())
 				require.NoError(t, db.ReleaseAll(dataDir))
 			}
