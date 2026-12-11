@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +35,35 @@ func (c *shutdownPumpCoordinator) Run(ctx context.Context, _ coresession.Session
 	}
 	close(c.finished)
 	return nil, nil
+}
+
+// shutdownDiag keeps a timeline of the shutdown test and prints it only when
+// the test failed, so a flake brings its own evidence and a green run is silent.
+type shutdownDiag struct {
+	mu      sync.Mutex
+	start   time.Time
+	entries []map[string]any
+}
+
+func newShutdownDiag(t *testing.T) *shutdownDiag {
+	d := &shutdownDiag{start: time.Now()}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		d.note("env", map[string]any{"gomaxprocs": runtime.GOMAXPROCS(0), "numcpu": runtime.NumCPU(), "goroutines": runtime.NumGoroutine()})
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		out, _ := json.MarshalIndent(d.entries, "", "  ")
+		t.Logf("[failure diagnostics] %s", out)
+	})
+	return d
+}
+
+func (d *shutdownDiag) note(label string, v any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.entries = append(d.entries, map[string]any{"at_ms": time.Since(d.start).Milliseconds(), "label": label, "value": v})
 }
 
 // TestAppShutdown_PumpStopPrecedesBrokerEOF proves both shutdown paths leave
@@ -76,13 +107,18 @@ func TestAppShutdown_PumpStopPrecedesBrokerEOF(t *testing.T) {
 				Coordinator: coordinator,
 				TestTick:    func() time.Duration { return time.Millisecond },
 			}
+			diag := newShutdownDiag(t)
 			var stopGrace atomic.Int64
 			stopGrace.Store(int64(time.Millisecond))
 			if test.forced {
 				// Only the FIRST Stop of the forced variant waits out a short grace; the
 				// graceful one keeps the production grace, and the join Stop below gets a
 				// long one (a loaded runner needs more than 1 ms to finish the worker).
-				pumpConfig.TestStopGrace = func() time.Duration { return time.Duration(stopGrace.Load()) }
+				pumpConfig.TestStopGrace = func() time.Duration {
+					grace := time.Duration(stopGrace.Load())
+					diag.note("stop_grace_read", grace.String())
+					return grace
+				}
 			}
 			pump := runq.NewRunQueuePump(pumpConfig)
 			application.RunQueuePump = pump
@@ -104,7 +140,9 @@ func TestAppShutdown_PumpStopPrecedesBrokerEOF(t *testing.T) {
 				t.Fatal("pump did not start the test call")
 			}
 
+			shutdownStart := time.Now()
 			result := application.ShutdownWithResult()
+			diag.note("shutdown", map[string]any{"ms": time.Since(shutdownStart).Milliseconds(), "forced": result.Forced})
 			require.Equal(t, test.forced, result.Forced)
 
 			select {
@@ -117,9 +155,11 @@ func TestAppShutdown_PumpStopPrecedesBrokerEOF(t *testing.T) {
 			requireClosed(t, events)
 
 			if test.forced {
+				releasedAt := time.Now()
 				close(release)
 				select {
 				case <-coordinator.finished:
+					diag.note("worker_finished_after_release_ms", time.Since(releasedAt).Milliseconds())
 				case <-time.After(time.Second):
 					t.Fatal("forced pump worker did not finish after release")
 				}
@@ -127,7 +167,10 @@ func TestAppShutdown_PumpStopPrecedesBrokerEOF(t *testing.T) {
 				// The first Stop returned forced while this worker was intentionally
 				// blocked; the second Stop is now a bounded, already-unblocked join.
 				stopGrace.Store(int64(10 * time.Second))
-				require.False(t, pump.Stop())
+				joinStart := time.Now()
+				joinForced := pump.Stop()
+				diag.note("join_stop", map[string]any{"ms": time.Since(joinStart).Milliseconds(), "forced": joinForced})
+				require.False(t, joinForced)
 				require.NoError(t, db.ReleaseAll(dataDir))
 			}
 		})
