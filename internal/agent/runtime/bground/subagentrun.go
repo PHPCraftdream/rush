@@ -703,6 +703,10 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 		result, runErr = run()
 		return runErr
 	}, rebuildCall)
+	var parkOutcome *agentcall.ParkOutcome
+	if errors.As(err, &parkOutcome) {
+		return fantasy.ToolResponse{}, err
+	}
 	// Notify only if still unauthorized after retry.
 	if err != nil && c.Dispatch.IsUnauthorized(err) && c.Dispatch.NotifyPublisher() != nil && model.ModelCfg.Provider == hyper.Name {
 		c.Dispatch.NotifyPublisher().Publish(pubsub.CreatedEvent, notify.Notification{

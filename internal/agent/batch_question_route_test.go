@@ -663,3 +663,79 @@ func TestSessionAgentCallDataCarriesNoQuestionCapability(t *testing.T) {
 			"a rebuilt call must never carry question capability: it re-arms only from trusted intake")
 	})
 }
+
+func TestBatchAskWrapperParkOutcomePreservesIdentity(t *testing.T) {
+	parked := &agentcall.ParkOutcome{Depth: 2, Sequence: 7}
+	ctx := state.WithQuestionContext(withBatchAgentQuestionBinding(context.Background(), batchAgentQuestionBinding{
+		Ask: func(context.Context, int, string) (json.RawMessage, error) { return nil, parked },
+	}), 1)
+	tool := batchAgentAskQuestionTool{}
+	response, err := tool.Run(ctx, fantasy.ToolCall{Name: tools.AskQuestionToolName, Input: `{"question":"continue?"}`})
+	require.Same(t, parked, err, "the park outcome must be returned as the identical error value")
+	require.Equal(t, fantasy.ToolResponse{}, response, "parking must not synthesize a tool response")
+}
+
+func TestBatchAskWrapperParkStepNotAloneIsRetryable(t *testing.T) {
+	ctx := state.WithQuestionContext(withBatchAgentQuestionBinding(context.Background(), batchAgentQuestionBinding{
+		Ask: func(context.Context, int, string) (json.RawMessage, error) {
+			return nil, fmt.Errorf("wrapped: %w", agentcall.ErrParkStepNotAlone)
+		},
+	}), 1)
+	tool := batchAgentAskQuestionTool{}
+	response, err := tool.Run(ctx, fantasy.ToolCall{Name: tools.AskQuestionToolName, Input: `{"question":"continue?"}`})
+	require.NoError(t, err, "a non-alone ask is a recoverable instruction")
+	require.True(t, response.IsError)
+	require.False(t, response.StopTurn)
+	require.Contains(t, response.Content, "ask_question alone")
+}
+
+func TestBatchAskWrapperLiveAskBlocksThenAnswers(t *testing.T) {
+	entered := make(chan struct {
+		depth    int
+		question string
+	})
+	release := make(chan struct{})
+	ctx := state.WithQuestionContext(withBatchAgentQuestionBinding(context.Background(), batchAgentQuestionBinding{
+		Ask: func(_ context.Context, depth int, question string) (json.RawMessage, error) {
+			entered <- struct {
+				depth    int
+				question string
+			}{depth: depth, question: question}
+			<-release
+			return json.RawMessage(`"answered"`), nil
+		},
+	}), 1)
+	tool := batchAgentAskQuestionTool{}
+	type result struct {
+		response fantasy.ToolResponse
+		err      error
+	}
+	completed := make(chan result, 1)
+	go func() {
+		response, err := tool.Run(ctx, fantasy.ToolCall{Name: tools.AskQuestionToolName, Input: `{"question":"continue?"}`})
+		completed <- result{response: response, err: err}
+	}()
+	select {
+	case call := <-entered:
+		require.Equal(t, 1, call.depth)
+		require.Equal(t, "continue?", call.question)
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("the live ask did not reach the host")
+	}
+	select {
+	case <-completed:
+		close(release)
+		t.Fatal("the live ask must remain blocked until its answer arrives")
+	default:
+	}
+	close(release)
+	select {
+	case got := <-completed:
+		require.NoError(t, got.err)
+		require.False(t, got.response.IsError)
+		require.Equal(t, "answered", got.response.Content)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the live ask did not return after its answer arrived")
+	}
+}
