@@ -326,3 +326,58 @@ Still open after the reviews of those lanes (P2/P3, not fixed in that cycle):
   `handoff_check.py` item of section 1 could not be checked (the script is not in
   the tree). The section 4 count claim about build and vet commands stays
   unverified.
+
+## 12. External review 2026-12-10 (range #593..#686; orchestrator-verified; two P2, one P3)
+
+The review found no P0/P1. Each finding below was checked against the code at
+`2e722d1aa`; dispositions follow the Review Stop Rule.
+
+- **P2, ordinary batch pays a full Engine copy per settled leaf (confirmed).**
+  With a commit hook installed (the production install sets one:
+  `internal/agent/batch_install_adapters.go:474-489`), `Runner.apply` takes
+  `engine.checkpoint()` under the Runner mutex whenever `parkCheckpointEvent`
+  holds (`internal/session/jobbatch/runner.go:331-334`). That predicate first
+  walks every node (`parkResumePending`, `engine_park.go:525-532`) and then
+  returns true for `Settled`, `StartRejected`, `StopRequested`,
+  `DeadlineExpired`, `CapacityAvailable`, `Release` and `HostClosing`
+  unconditionally (`runner.go:463-473`), although its own comment limits the
+  need to events on a parked or resume-pending leaf. The checkpoint copies all
+  roots with descendants, maps and queues (`runner_commit.go:696-`), so a batch
+  of N independent leaves with no question makes N full copies: quadratic.
+  Before PARK only `Add` carried an undo (`failCommit`, `runner_commit.go:405-410`).
+  Disposition: planned lane **SETTLEDFAST** (`jobbatch/{runner,runner_commit,engine_park}.go`),
+  disjoint from the CHILD lanes, to land before EFFECT and in any case before
+  ADOPT, which writes the same Runner files. Acceptance: an ordinary `Settled`
+  in a tree without park state takes no checkpoint; a `Settled` of an ordinary
+  leaf next to a parked sibling still does; the existing PARK commit-fault
+  tests stay green; observed reverts fail. Not in scope, measure only:
+  `applyDurable` takes a `Snapshot` of every known non-terminal batch on every
+  transition (`runner_commit.go:146-172`).
+- **P2, the notice marker and the stored question can carry different
+  sequence numbers (confirmed; reachable once RA2a wires the exact publish).**
+  `BatchPublishQuestionExact` checks owner, node and token of the caller's
+  marker against the ask but not the sequence
+  (`internal/session/batch/sessionbatch/batch_control.go:476-521`), while
+  `resume.PublishTx` assigns `question_seq = last + 1` itself
+  (`internal/session/batch/resume/store.go:302-304`); the test helper
+  `publishExactOn` reads the stored number without comparing it
+  (`batch_control_test.go:221-245`). In the RA2a lane the host numbers
+  questions in `Scope.PublishQuestion`, increments before publishing and does
+  not roll back on failure, and sends the same number to the park events P and
+  Y; a retried publish or an earlier live question in the same scope therefore
+  diverges from the stored row. Disposition: an acceptance condition of RA2a
+  (task #369), recorded as item 7 of the orchestrator decisions in
+  `docs/plans/2026-12-10-child-protocol.md`.
+- **P3, `docs/ci-speed.md` explained the two-hour run with a full plan that
+  the selector no longer chooses (confirmed).** Under the exact-full contract a
+  production change under `internal/session/` or `internal/store/db/` keeps
+  the normal selection (`.github/scripts/ci_plan/selector.py:431-438`;
+  `core_prefixes` in `.github/ci-policy.toml` is documentation only). The note
+  is corrected in the same change as this section.
+- **Next decomposition step (recorded for #377).** Choose the cut by measured
+  CI selection and time of typical edits (changed package, selected packages,
+  reason, duration), not by the number of names left in `internal/agent`.
+- **Not a defect, recorded so it is not re-read as a claim:** recovery after
+  an answer inside a live process (CHILD) and continuation after a process
+  crash (ADOPT, #293) are different guarantees; the production question
+  publisher still uses the marker-only path until RA2a lands.
