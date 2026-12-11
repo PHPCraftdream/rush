@@ -70,6 +70,12 @@ type ResponsesWSOptions struct {
 	MaxExchangeBytes int64
 	// StillCurrent is a non-blocking, memory-only ownership check.
 	StillCurrent func() bool
+	// CredentialCurrent is an optional credential-only check. When non-nil,
+	// StillCurrent reports policy and network currency alone: a busy
+	// connection survives sweeps on credential rotation, is retired at
+	// Release, and is never reused. When nil, StillCurrent keeps its
+	// combined credential-and-policy semantics.
+	CredentialCurrent func() bool
 }
 
 type ResponsesWSHandshakeError struct {

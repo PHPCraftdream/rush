@@ -69,6 +69,9 @@ type WebSocketRequest struct {
 	AccountID, AuthRevision, ConversationID string
 	Policy                                  WebSocketPolicy
 	StillCurrent                            func() bool
+	// CredentialCurrent reports credential-only currency; a busy lease whose
+	// credential rotated survives sweeps and retires at Release.
+	CredentialCurrent func() bool
 }
 
 type websocketObjectAcceptanceKey struct{}
@@ -376,10 +379,16 @@ func (m *languageModel) webSocketConnectionOptions(options *WebSocketOptions, po
 	}
 	return WebSocketRequest{
 		Endpoint: endpoint, AuthToken: token.AccessToken, Headers: headers, Policy: policy,
+		// Credential rotation is not a policy change: StillCurrent reports
+		// transport and network-identity currency alone; CredentialCurrent
+		// sweeps/retires the lease on rotation without failing the exchange.
 		StillCurrent: func() bool {
-			current, ok := m.provider.source.Current()
 			latest, err := options.Current()
-			return ok && err == nil && reflect.DeepEqual(current, token) && latest.Transport == policy.Transport && latest.NetworkIdentity == policy.NetworkIdentity
+			return err == nil && latest.Transport == policy.Transport && latest.NetworkIdentity == policy.NetworkIdentity
+		},
+		CredentialCurrent: func() bool {
+			current, ok := m.provider.source.Current()
+			return ok && reflect.DeepEqual(current, token)
 		},
 		AccountID: account, AuthRevision: hex.EncodeToString(revision[:]) + ":" + strconv.FormatUint(policy.Revision, 10), ConversationID: conversation,
 	}

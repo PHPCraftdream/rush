@@ -40,6 +40,7 @@ type responsesWSEntry struct {
 	maxAge       time.Duration
 	cancel       context.CancelFunc
 	valid        func() bool
+	cred         func() bool
 	reuse        bool
 }
 
@@ -137,7 +138,7 @@ func (m *ResponsesWSManager) Acquire(ctx context.Context, options ResponsesWSOpt
 		m.removeLocked(oldestKey, oldest)
 	}
 	dialCtx, cancel := context.WithCancel(ctx)
-	e := &responsesWSEntry{conversation: options.Owner.ConversationID, protocol: options.Protocol, busy: true, created: now, used: now, maxAge: maxAge, cancel: cancel, valid: options.StillCurrent, reuse: options.TLSClientConfig == nil}
+	e := &responsesWSEntry{conversation: options.Owner.ConversationID, protocol: options.Protocol, busy: true, created: now, used: now, maxAge: maxAge, cancel: cancel, valid: options.StillCurrent, cred: options.CredentialCurrent, reuse: options.TLSClientConfig == nil}
 	m.entries[key] = e
 	m.occupancy++
 	m.dialWG.Add(1)
@@ -220,7 +221,7 @@ func (l *ResponsesWSLease) Release() {
 		}
 		e.busy = false
 		e.used = m.now()
-		if m.closed || !e.reuse || e.conn == nil || !e.conn.Reusable() || e.used.Sub(e.created) >= e.maxAge {
+		if m.closed || !e.reuse || e.conn == nil || !e.conn.Reusable() || e.used.Sub(e.created) >= e.maxAge || (e.cred != nil && !e.cred()) || (e.valid != nil && !e.valid()) {
 			m.removeLocked(l.key, e)
 		}
 	})
@@ -282,8 +283,19 @@ func (m *ResponsesWSManager) sweepLocked(now time.Time) {
 		}
 	}
 	for key, e := range m.entries {
-		revoked := e.valid != nil && !e.valid()
-		if revoked || (!e.busy && (now.Sub(e.used) >= responsesWSIdleRetire || now.Sub(e.created) >= e.maxAge || e.conn == nil || !e.conn.Reusable())) {
+		policyCurrent := e.valid == nil || e.valid()
+		credentialCurrent := e.cred == nil || e.cred()
+		if !policyCurrent || !credentialCurrent {
+			// A credential rotation never fails an active exchange: the entry is
+			// retired at Release and never reused. A policy or network change
+			// still retires a busy connection here, with the active warning.
+			if e.busy && policyCurrent {
+				continue
+			}
+			m.removeLocked(key, e)
+			continue
+		}
+		if !e.busy && (now.Sub(e.used) >= responsesWSIdleRetire || now.Sub(e.created) >= e.maxAge || e.conn == nil || !e.conn.Reusable()) {
 			m.removeLocked(key, e)
 		}
 	}
