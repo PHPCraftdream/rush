@@ -326,3 +326,129 @@ Still open after the reviews of those lanes (P2/P3, not fixed in that cycle):
   `handoff_check.py` item of section 1 could not be checked (the script is not in
   the tree). The section 4 count claim about build and vet commands stays
   unverified.
+
+## 12. External review 2026-12-10 (range #593..#686; orchestrator-verified; two P2, one P3)
+
+The review found no P0/P1. Each finding below was checked against the code at
+`2e722d1aa`; dispositions follow the Review Stop Rule.
+
+- **P2, ordinary batch pays a full Engine copy per settled leaf (confirmed).**
+  With a commit hook installed (the production install sets one:
+  `internal/agent/batch_install_adapters.go:474-489`), `Runner.apply` takes
+  `engine.checkpoint()` under the Runner mutex whenever `parkCheckpointEvent`
+  holds (`internal/session/jobbatch/runner.go:331-334`). That predicate first
+  walks every node (`parkResumePending`, `engine_park.go:525-532`) and then
+  returns true for `Settled`, `StartRejected`, `StopRequested`,
+  `DeadlineExpired`, `CapacityAvailable`, `Release` and `HostClosing`
+  unconditionally (`runner.go:463-473`), although its own comment limits the
+  need to events on a parked or resume-pending leaf. The checkpoint copies all
+  roots with descendants, maps and queues (`runner_commit.go:696-`), so a batch
+  of N independent leaves with no question makes N full copies: quadratic.
+  Before PARK only `Add` carried an undo (`failCommit`, `runner_commit.go:405-410`).
+  Disposition: planned lane **SETTLEDFAST** (`jobbatch/{runner,runner_commit,engine_park}.go`),
+  disjoint from the CHILD lanes, to land before EFFECT and in any case before
+  ADOPT, which writes the same Runner files. Acceptance: an ordinary `Settled`
+  in a tree without park state takes no checkpoint; a `Settled` of an ordinary
+  leaf next to a parked sibling still does; the existing PARK commit-fault
+  tests stay green; observed reverts fail. Not in scope, measure only:
+  `applyDurable` takes a `Snapshot` of every known non-terminal batch on every
+  transition (`runner_commit.go:146-172`).
+- **P2, the notice marker and the stored question can carry different
+  sequence numbers (confirmed; reachable once RA2a wires the exact publish).**
+  `BatchPublishQuestionExact` checks owner, node and token of the caller's
+  marker against the ask but not the sequence
+  (`internal/session/batch/sessionbatch/batch_control.go:476-521`), while
+  `resume.PublishTx` assigns `question_seq = last + 1` itself
+  (`internal/session/batch/resume/store.go:302-304`); the test helper
+  `publishExactOn` reads the stored number without comparing it
+  (`batch_control_test.go:221-245`). In the RA2a lane the host numbers
+  questions in `Scope.PublishQuestion`, increments before publishing and does
+  not roll back on failure, and sends the same number to the park events P and
+  Y; a retried publish or an earlier live question in the same scope therefore
+  diverges from the stored row. Disposition: an acceptance condition of RA2a
+  (task #369), recorded as item 7 of the orchestrator decisions in
+  `docs/plans/2026-12-10-child-protocol.md`.
+- **P3, `docs/ci-speed.md` explained the two-hour run with a full plan that
+  the selector no longer chooses (confirmed).** Under the exact-full contract a
+  production change under `internal/session/` or `internal/store/db/` keeps
+  the normal selection (`.github/scripts/ci_plan/selector.py:431-438`;
+  `core_prefixes` in `.github/ci-policy.toml` is documentation only). The note
+  is corrected in the same change as this section.
+- **Next decomposition step (recorded for #377).** Choose the cut by measured
+  CI selection and time of typical edits (changed package, selected packages,
+  reason, duration), not by the number of names left in `internal/agent`.
+- **Not a defect, recorded so it is not re-read as a claim:** recovery after
+  an answer inside a live process (CHILD) and continuation after a process
+  crash (ADOPT, #293) are different guarantees; the production question
+  publisher still uses the marker-only path until RA2a lands.
+
+## 13. External review 2026-12-11 (range #687..#692; orchestrator-verified; two P2)
+
+The review found no P0/P1. Both findings were checked against the code at
+`bec83fa6a`.
+
+- **P2, a credential rotation seen during an exchange was forgotten before
+  Release (confirmed, fixed in lane WSREUSE).** `sweepLocked` skipped a busy
+  entry whose credential was no longer current without recording it
+  (`internal/agent/provider/nettransport/responses_ws_manager.go`), and
+  `Release` re-asked the credential. A source that went A -> B -> A before
+  Release kept the old connection in the pool, against the stated rule
+  "a rotation seen during an exchange retires the connection at Release".
+  Fix: the sweep latches `reuse = false` on the busy entry without failing the
+  exchange; test `TestResponsesWSManagerObservedRotationRetiresAfterCredentialReverts`.
+- **P2, the mixed-step test does not prove that a mixed step refuses to park
+  (confirmed; acceptance gap before the park handler is wired).**
+  `TestBatchChildAskStepSnapshotUsesRealToolCalls`
+  (`internal/agent/agent_turn_failure_test.go`) checks `Calls` and `Alone` of
+  the step snapshot, but its fake `Ask` returns `ParkOutcome` unconditionally
+  and the test requires the mixed step (`bash` + `ask_question`, both orders)
+  to park. The wrapper (`childagent/question.go`) passes the snapshot to the
+  host and maps `ErrParkStepNotAlone`, but does not decide by itself, so the
+  green test is also compatible with a neighbour tool that already acted while
+  the step was declared parked. Disposition: acceptance condition of RA2a
+  (task #369), recorded as item 8 of the orchestrator decisions in
+  `docs/plans/2026-12-10-child-protocol.md`: for both orders, with the REAL
+  host handler, no `ParkOutcome`, no question row and no notice written, the
+  `ask_question` call answered with the "call it alone" tool error, and the
+  neighbour tool run as an ordinary tool whose result is kept in history (a
+  counter of its action equals 1, never an action under a declared park).
+  The review asked for that counter to stay zero; that holds only if the gate
+  refuses the whole step, which the protocol does not require: a refused park
+  leaves the step an ordinary one.
+
+## 14. Follow-up 2026-12-12 (ledger-docs closure: §11 item f, §8 item e; docs-only)
+
+- Closed (§11 item f): ledger row `L1-047` records `NewCodexWebSocketPolicyManager`
+  — introduced (not moved) by `e24d12b28` replacing the inline
+  `&codexWebSocketPolicyManager{host: c}` literal; current source
+  `internal/agent/runtime/exec/responsesws/codex_ws_policy.go:33-35`.
+- Closed (§8 item e): helps-ledger pointers are now current, including the
+  updated assertions in `providers_grep_test.go` and `root_help_datadir_test.go`;
+  commit `e582d69df` added 13 test files and commit `3aeecedc2` deleted 5 of
+  them; the source of the ledger's "12" figure was not located, so that note
+  remains open. A helps-ledger split was declined (it
+  carries 44 internal `§` cross-references; sections 8/9/11 are historical).
+  No code, tests, workflows, goldens or Go command were touched.
+- Closed by a second documents-only batch (same day): the lane playbook no
+  longer prescribes the fork sequence (`2026-12-07-lane-tool-design.md`), the
+  budget ledger separates the receiver-method renames from earlier usage
+  exports (`2026-12-01-budget-ledger.tsv`, 3.4b), the continuation ledger
+  separates filtering a row from meeting a boundary
+  (`2026-12-06-contprompt-ledger.md`, 4.2b), and the L4 ledger reconciles its
+  field rows with the pinned baseline (`2026-11-22-dm0b-l4-ledger.tsv`, X5).
+- Still open, two lane rounds did not close them without leaving a
+  contradiction, so their edits were dropped (P2, documents only):
+  - X6, `2026-11-26-rush-verify-design.md`: the design asks for a unique
+    dispatch request ID (near lines 95-111) while the workflow input is only
+    `full`; near line 294 it still requires replacing the manual procedure and
+    recovering the workflow toggles although dispatch stays operator-owned; the
+    landing notes (near lines 391-396) dropped the original guards-envelope
+    caveat while the shell example near line 155 still depends on it.
+  - 2.6c, `2026-11-22-dm0b-scc-cut.md`: the cycle simulation (near line 178)
+    deletes every `agentrun -> coord` edge before counting zero cycles, i.e.
+    assumes its result; the proposed `ShuttingDown` assertion belongs to
+    section 3.2, not 3.3; the command cited near lines 22-23 scans only the
+    root package and cannot show the absence of an edge between the extracted
+    packages; `batchcore/finalize/queue.go` (near lines 162 and 183) already
+    calls `ShuttingDown()` while near lines 334-335 the plan still describes
+    the old assertions as current.

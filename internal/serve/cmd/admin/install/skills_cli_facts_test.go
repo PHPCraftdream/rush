@@ -80,12 +80,12 @@ func TestSkillSourcesDoNotInventStaleCLIFacts(t *testing.T) {
 		"no unconditional same-session retry mandate for recoverable issues")
 	require.Contains(t, fallbackBody, "all of those are recoverable issues, not triggers: switch nothing, and re-run `rush run` against the same `--session` only when caller/operator-authorized",
 		"same-session retry is gated on caller/operator authorization and safe-resume rules")
-	// Full guidance ordinarily carries RFC3339 but may say `unknown` when the
-	// provider gives no usable reset time (quota_peak_hours.go PeakHoursGuidance).
-	require.Contains(t, fallbackBody, "it ordinarily carries an RFC3339 timestamp, but may say `RESUME AT: unknown` when no usable reset time exists",
-		"full guidance must not promise an unconditional RFC3339 timestamp")
-	require.NotContains(t, fallbackBody, "window`; emitted by Rush's",
-		"old full-guidance wording implied RFC3339 is always present")
+	// Full guidance gives the timestamp shape only when a reopen time is known;
+	// with no usable reset time PeakHoursGuidance emits `RESUME AT: unknown`.
+	require.Contains(t, fallbackBody, "**Full guidance:** includes `RESUME AT:` with a local date-time and RFC3339 timestamp when a reopen time is known, or `RESUME AT: unknown` when no usable reset time exists; it also includes `peak-hours window`; emitted by Rush's peak-hours guidance (`PeakHoursGuidance`) for top-level refusal.",
+		"full guidance must distinguish known and unknown reopen times")
+	require.NotContains(t, fallbackBody, "RESUME AT: (local date-time + RFC3339)",
+		"full guidance must not promise a timestamp unconditionally")
 	// `RESUME AT: unknown` (or no usable time) means NO timed cron: no
 	// CronCreate, no assumed armed cron; only /rush-fallback clear or explicit
 	// operator direction resumes rush run in that state.
@@ -127,12 +127,15 @@ func TestSkillSourcesPinCurrentCLISurface(t *testing.T) {
 	// Diagnostics (diag/ps.go, diag/logs_summary.go).
 	require.Contains(t, rushBody, "`rush ps`")
 	require.Contains(t, rushBody, "`rush logs summary` (strictly read-only)")
-	// Batch controls (queuecmd/batch_cli.go Long texts): the owner agent adds
-	// via its batch_add tool; a separate CLI process cannot add. Standalone
-	// `rush batch run` is a distinct synchronous command.
-	require.Contains(t, rushBody, "`rush batch add <root-or-parent>` — owner-process-only")
-	require.Contains(t, rushBody, "a separate CLI process cannot add; the owner agent adds via its `batch_add` tool",
-		"batch_add is the owner agent's tool, distinct from the standalone CLI")
+	// Batch controls (queuecmd/batch_cli.go Long texts): the owner agent's
+	// batch_add tool appends to an owned live root or nested parent; the
+	// standalone CLI cannot add from a separate process. `rush batch run`
+	// remains a distinct synchronous command.
+	require.Contains(t, rushBody, "the owner agent appends items with its `batch_add` tool to an owned live batch root or nested parent. Standalone `rush batch add <root-or-parent>` is owner-process-only and cannot add from a separate CLI process",
+		"batch guidance must lead with the owner agent tool and explain the standalone CLI limit")
+	require.NotContains(t, rushBody, "`rush batch add <root-or-parent>` — owner-process-only",
+		"batch guidance must not lead with the unusable standalone CLI")
+	require.Contains(t, rushBody, "The argument identifies a root or nested batch parent (not a leaf)")
 	require.Contains(t, rushBody, "synchronous and unattended")
 	require.Contains(t, rushBody, "an ack confirms acceptance, not termination")
 	// Settings lock refusal (settings/lock.go; ErrSettingsLocked refusal text):

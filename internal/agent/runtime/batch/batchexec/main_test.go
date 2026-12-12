@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync"
 	"testing"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -205,17 +207,62 @@ func TestOutputCacheRetainOverridesStorage(t *testing.T) {
 	}
 }
 
-// batchTestNoopFamily satisfies LeafFamily without running anything.
-type batchTestNoopFamily struct{}
+// batchTestCountingFamily satisfies LeafFamily and records every Start
+// call (kind, payload, launch) so the test can prove the router actually
+// dispatched into the selected family instead of only erroring.
+type batchTestCountingFamily struct {
+	mu          sync.Mutex
+	starts      int
+	lastKind    string
+	lastPayload LeafPayload
+	lastLaunch  jobbatch.Launch
+}
 
-func (batchTestNoopFamily) Start(context.Context, LeafEnv, jobbatch.Launch, LeafPayload, func(jobbatch.Result)) (jobbatch.Execution, error) {
-	return nil, nil
+func (f *batchTestCountingFamily) Start(_ context.Context, _ LeafEnv, l jobbatch.Launch, p LeafPayload, _ func(jobbatch.Result)) (jobbatch.Execution, error) {
+	f.mu.Lock()
+	f.starts++
+	f.lastKind = l.Task.Kind
+	f.lastPayload = p
+	f.lastLaunch = l
+	f.mu.Unlock()
+	return batchTestExecution{}, nil
+}
+
+func (f *batchTestCountingFamily) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts
+}
+
+// batchTestExecution is a minimal jobbatch.Execution so a family Start can
+// return a real (non-nil) execution and the router's success path completes.
+type batchTestExecution struct{}
+
+func (batchTestExecution) Stop(context.Context) error { return nil }
+
+// startErrorCode extracts the router's safe machine code from a Start error
+// (batchdispatch.StartError.Code) without asserting on the concrete error
+// type at the Executor boundary.
+func startErrorCode(t *testing.T, err error) string {
+	t.Helper()
+	require.Error(t, err)
+	var coder interface{ Code() string }
+	require.ErrorAs(t, err, &coder, "Start errors must carry a machine code")
+	return coder.Code()
 }
 
 // TestNewExecutorRoutesViaLeafPorts verifies NewExecutor builds a working
 // Executor from an injected LeafPorts env (no package-global host var) and
-// routes Start through the families map: an unknown kind errors, an
-// unknown tool in a known kind fails payload preparation.
+// routes Start through the families map: an unknown kind errors with the
+// `unknown_kind` machine code and never reaches any family, a known kind
+// with a valid LeafPayload JSON (tool + session_id) dispatches into the
+// selected family exactly once, and a payload missing tool/session_id fails
+// payload preparation with the `bad_payload` code without touching the
+// output store.
+//
+// Revert check: making the family lookup an unconditional miss (`nil, false`
+// regardless of the map) turns the valid-payload assertions red -- the
+// counting family records zero Start calls and Start reports unknown_kind.
 func TestNewExecutorRoutesViaLeafPorts(t *testing.T) {
 	store := &fakeOutputStore{}
 	env := LeafEnv{
@@ -230,16 +277,39 @@ func TestNewExecutorRoutesViaLeafPorts(t *testing.T) {
 			ErrDiskProviderUnavailable: errors.New("disk provider unavailable"),
 		},
 	}
-	exec := NewExecutor(env, map[string]LeafFamily{"generic": batchTestNoopFamily{}})
+	family := &batchTestCountingFamily{}
+	exec := NewExecutor(env, map[string]LeafFamily{"generic": family})
 	if exec == nil {
 		t.Fatal("NewExecutor returned nil")
 	}
-	if _, err := exec.Start(t.Context(), jobbatch.Launch{ID: "t1", Task: jobbatch.TaskSpec{Kind: "unknown"}}, func(jobbatch.Result) {}); err == nil {
-		t.Fatal("unknown kind must fail Start")
-	}
-	if _, err := exec.Start(t.Context(), jobbatch.Launch{ID: "t2", Task: jobbatch.TaskSpec{Kind: "generic", Payload: json.RawMessage(`{}`)}}, func(jobbatch.Result) {}); err == nil {
-		t.Fatal("payload without tool/session_id must fail Start")
-	}
+
+	// Unknown kind: specific routing code, and no family Start at all.
+	_, err := exec.Start(t.Context(), jobbatch.Launch{ID: "t1", Task: jobbatch.TaskSpec{Kind: "unknown"}}, func(jobbatch.Result) {})
+	require.Equal(t, batchdispatch.CodeUnknownKind, startErrorCode(t, err), "unknown kind must route to the unknown_kind machine code")
+	require.Equal(t, 0, family.count(), "an unknown kind must never reach a family Start")
+
+	// Known kind with a valid LeafPayload: dispatched into the selected
+	// family exactly once, with the payload the router prepared.
+	valid := jobbatch.Launch{ID: "t2", Task: jobbatch.TaskSpec{
+		Kind:    "generic",
+		Payload: json.RawMessage(`{"tool":"bash","session_id":"leaf-s1","input":{"cmd":"echo hi"}}`),
+	}}
+	execution, err := exec.Start(t.Context(), valid, func(jobbatch.Result) {})
+	require.NoError(t, err, "a known kind with tool+session_id must start cleanly")
+	require.NotNil(t, execution, "a successful start must return an execution")
+	require.Equal(t, 1, family.count(), "the selected family's Start must be called exactly once")
+	require.Equal(t, "generic", family.lastKind)
+	require.Equal(t, "bash", family.lastPayload.Tool)
+	require.Equal(t, "leaf-s1", family.lastPayload.SessionID)
+	require.Equal(t, jobbatch.ID("t2"), family.lastLaunch.ID)
+
+	// Payload without tool/session_id: bad_payload code, still no family
+	// Start beyond the one valid dispatch above.
+	_, err = exec.Start(t.Context(), jobbatch.Launch{ID: "t3", Task: jobbatch.TaskSpec{Kind: "generic", Payload: json.RawMessage(`{}`)}}, func(jobbatch.Result) {})
+	require.Equal(t, batchdispatch.CodeBadPayload, startErrorCode(t, err), "payload without tool/session_id must fail Start with bad_payload")
+	require.Equal(t, 1, family.count(), "a failed payload must never reach a family Start")
+
+	// Failed starts must not touch the output store.
 	if store.captures != 0 || store.putForContract != 0 {
 		t.Fatal("failed starts must not touch the output store")
 	}
