@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/table"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/reports"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	modelatoms "github.com/PHPCraftdream/rush/internal/serve/cmd/modelctl/models/atoms"
 	"github.com/spf13/cobra"
@@ -30,15 +31,20 @@ var modelsStateCmd = &cobra.Command{
      in both scopes they print "(not set in any scope)".
   2. SCOPES — a table of what each scope (global, local) says about each
      slot, with an "effective" / "overridden by local" / "not set" STATUS.
+     Custom roles set with ` + "`rush roles set`" + ` appear here too, per scope.
   3. The atom name (ATOM column) when the effective model matches a known atom.
   4. For a slot with no explicit effort, the known unset-default (e.g.
      "unset -> thinking on, high" for Z.AI) — silent when undocumented.
   5. RESTORE — copy-pasteable ` + "`rush models use --<role> <spec>`" + ` commands
      that re-create this state: one per slot explicitly set in a scope
-     (global before local), nothing for unset slots.
+     (global before local), nothing for unset slots, followed by one
+     ` + "`rush roles set <name> <spec>`" + ` per custom role, restrictions
+     preserved via --tools.
 
 Set worker/reviewer with ` + "`rush models use <smart> <fast> --worker <m> --reviewer <m>`" + `
 and clear them with ` + "`rush models unset worker`" + ` / ` + "`rush models unset reviewer`" + `.
+Custom roles are managed with ` + "`rush roles set/list/show/remove`" + ` and selected with
+` + "`rush run --role <exact name>`" + `; every configured custom role is shown here.
 
 ` + "`--json`" + ` emits a structured object for orchestrators.`,
 	Example: `
@@ -79,6 +85,15 @@ rush models show
 			return fmt.Errorf("read local scope: %w", lerr)
 		}
 		restore := restoreCommands(globalAll, localAll)
+		globalRoles, localRoles, rolesErr := reports.ScopedCustomRoles(store)
+		if rolesErr != nil {
+			return fmt.Errorf("read custom roles: %w", rolesErr)
+		}
+		restore = append(restore, customRoleRestoreCommands(globalRoles, localRoles)...)
+		effectiveRoleViews, viewsErr := reports.EffectiveCustomRoleViews(store)
+		if viewsErr != nil {
+			return fmt.Errorf("read custom roles: %w", viewsErr)
+		}
 
 		globalSmart, globalFast := globalAll[config.SelectedModelTypeSmart], globalAll[config.SelectedModelTypeFast]
 		localSmart, localFast := localAll[config.SelectedModelTypeSmart], localAll[config.SelectedModelTypeFast]
@@ -129,6 +144,11 @@ rush models show
 				},
 				"restore_commands": restore,
 			}
+			rolesPayload, rolesJSONErr := rolesJSONPayload(store)
+			if rolesJSONErr != nil {
+				return fmt.Errorf("read custom roles: %w", rolesJSONErr)
+			}
+			payload["roles"] = rolesPayload
 			if integrityErr != nil {
 				payload["edited_directly"] = true
 			}
@@ -141,6 +161,7 @@ rush models show
 		printEffectiveRow(tw, "fast", hasFast, effFast, textScope(fastScope, hasFast))
 		printEffectiveRow(tw, "worker", hasWorker, effWorker, textScope(workerScope, hasWorker))
 		printEffectiveRow(tw, "reviewer", hasReviewer, effReviewer, textScope(reviewerScope, hasReviewer))
+		appendEffectiveCustomRoleRows(tw, effectiveRoleViews)
 		tw.flush()
 		fmt.Println()
 		fmt.Println("SCOPES")
@@ -149,10 +170,12 @@ rush models show
 		printScopeRow(tw, "global", "fast", globalFast, localFast)
 		printScopeRow(tw, "global", "worker", globalWorker, localWorker)
 		printScopeRow(tw, "global", "reviewer", globalReviewer, localReviewer)
+		appendScopeCustomRoleRows(tw, "global", globalRoles, localRoles)
 		printScopeRow(tw, "local", "smart", localSmart, globalSmart)
 		printScopeRow(tw, "local", "fast", localFast, globalFast)
 		printScopeRow(tw, "local", "worker", localWorker, globalWorker)
 		printScopeRow(tw, "local", "reviewer", localReviewer, globalReviewer)
+		appendScopeCustomRoleRows(tw, "local", localRoles, globalRoles)
 		tw.flush()
 		fmt.Println()
 		fmt.Println("RESTORE (run these to re-create this state)")
@@ -263,6 +286,20 @@ func cellOr(v string) string {
 	return v
 }
 
+// atomCell is the ATOM column value for a slot: the "<atom>-<effort>" form
+// only when that exact string would still be accepted by `rush models use`
+// (see printEffectiveRow), else the bare atom key, else "".
+func atomCell(m config.SelectedModel) string {
+	k := modelatoms.LookupAtomForModel(m)
+	if k == "" {
+		return ""
+	}
+	if m.ReasoningEffort != "" && m.ServiceTier == "" && staleEffortNote(m) == "" {
+		return k + "-" + m.ReasoningEffort
+	}
+	return k
+}
+
 // printEffectiveRow writes one EFFECTIVE table row: role, provider, model,
 // effort, source scope, matching atom and the effort note.
 func printEffectiveRow(tw *stateTable, role string, has bool, m config.SelectedModel, scope string) {
@@ -270,17 +307,7 @@ func printEffectiveRow(tw *stateTable, role string, has bool, m config.SelectedM
 		tw.row(role, tableDash, tableDash, tableDash, tableDash, tableDash, tableDash, "not set in any scope")
 		return
 	}
-	atom := ""
-	if k := modelatoms.LookupAtomForModel(m); k != "" {
-		// The "<atom>-<effort>" form is only printed when that exact string
-		// would still be accepted by `rush models use`. A stale effort (see
-		// staleEffortNote) falls back to the bare atom key so the output
-		// never suggests a command the CLI now rejects.
-		atom = k
-		if m.ReasoningEffort != "" && m.ServiceTier == "" && staleEffortNote(m) == "" {
-			atom = k + "-" + m.ReasoningEffort
-		}
-	}
+	atom := atomCell(m)
 	if scope == "" {
 		scope = "unknown"
 	}
