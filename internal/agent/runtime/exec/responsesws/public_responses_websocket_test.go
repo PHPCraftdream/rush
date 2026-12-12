@@ -19,6 +19,7 @@ import (
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openai"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -432,4 +433,83 @@ func TestPublicResponsesFallback_TitleAndIneligibleWritesDoNotReplaceTurnNote(t 
 	require.True(t, ok)
 	require.Equal(t, transportnote.TransportHTTPFallback, note.Transport)
 	require.Equal(t, "policy_http", note.FallbackReason)
+}
+
+// Hand trace: the Codex credential validity callback must reach the manager
+// through the coordinator adapter, so a busy exchange survives a credential
+// rotation while its lease retires at Release and is never reused.
+func TestCodexTransportForwardsCredentialValidityToManager(t *testing.T) {
+	handshakes, requests := &atomic.Int32{}, &atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !websocket.IsWebSocketUpgrade(r) {
+			w.WriteHeader(http.StatusUpgradeRequired)
+			return
+		}
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		handshakes.Add(1)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			requests.Add(1)
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed"}`)); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	manager := nettransport.NewResponsesWSManager(t.Context(), 2)
+	t.Cleanup(func() { _ = manager.Close() })
+	var credential, policy atomic.Bool
+	credential.Store(true)
+	policy.Store(true)
+	policyValue := codexprovider.WebSocketPolicy{Transport: codexprovider.WebSocketTransportAuto, NetworkIdentity: "net-1"}
+	transport := NewCodexTransport(manager, func() (codexprovider.WebSocketPolicy, config.NetworkConfig, error) {
+		return policyValue, config.NetworkConfig{}, nil
+	})
+	lease, err := transport.Acquire(t.Context(), codexprovider.WebSocketRequest{
+		Endpoint: strings.Replace(server.URL, "http://", "ws://", 1),
+		Policy:   policyValue, StillCurrent: policy.Load, CredentialCurrent: credential.Load,
+		AuthToken: "tok", AccountID: "acct", AuthRevision: "rev-1", ConversationID: "conv",
+	})
+	require.NoError(t, err)
+	require.NoError(t, lease.Conn().BeginExchange())
+	require.NoError(t, lease.Conn().SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = lease.Conn().ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	credential.Store(false)
+	// Acquire runs a sweep: the busy exchange must survive the rotation.
+	sweep, err := manager.Acquire(t.Context(), nettransport.ResponsesWSOptions{
+		Protocol: "codex-responses", Endpoint: strings.Replace(server.URL, "http://", "ws://", 1),
+		ReadPolicy: nettransport.ResponsesWSReadRequestContext, AuthToken: "sweep", Network: config.NetworkConfig{}, StillCurrent: policy.Load,
+		Owner: nettransport.ResponsesWSOwner{AccountID: "acct", AuthRevision: "rev-1", ConversationID: "conv-sweep"},
+	}, 0)
+	require.NoError(t, err)
+	conn, ok := lease.Conn().(interface{ Reusable() bool })
+	require.True(t, ok)
+	require.NoError(t, lease.Conn().MarkCompleted())
+	require.True(t, conn.Reusable(), "credential rotation must not sweep the active exchange")
+	lease.Release()
+	require.False(t, conn.Reusable(), "Release retires a credential-revoked connection")
+	sweep.Release()
+	credential.Store(true)
+	fresh, err := transport.Acquire(t.Context(), codexprovider.WebSocketRequest{
+		Endpoint: strings.Replace(server.URL, "http://", "ws://", 1),
+		Policy:   policyValue, StillCurrent: policy.Load, CredentialCurrent: credential.Load,
+		AuthToken: "tok", AccountID: "acct", AuthRevision: "rev-1", ConversationID: "conv",
+	})
+	require.NoError(t, err)
+	require.NotSame(t, lease.Conn(), fresh.Conn(), "the retired connection is never reused")
+	require.NoError(t, fresh.Conn().BeginExchange())
+	require.NoError(t, fresh.Conn().SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = fresh.Conn().ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, fresh.Conn().MarkCompleted())
+	fresh.Release()
+	require.EqualValues(t, 3, handshakes.Load(), "retired leases open fresh handshakes")
+	require.EqualValues(t, 2, requests.Load())
 }

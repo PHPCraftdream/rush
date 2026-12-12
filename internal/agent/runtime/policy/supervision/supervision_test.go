@@ -32,6 +32,7 @@ type fakeHost struct {
 	drivers   map[string]toolwrap.Driver // registered delegation drivers (generation-carrying)
 
 	facts  agentcall.BatchCutoverFacts
+	probe  func() // invoked from BatchCutoverFacts when non-nil (see method below)
 	agent  agentcall.SessionAgent
 	svc    coresession.Service
 	resume bool // AutoResumeSuspended
@@ -75,8 +76,20 @@ func (f *fakeHost) HandleSupervisionDeadline(sessionID string, generation uint64
 	f.mu.Unlock()
 }
 
-func (f *fakeHost) BatchCutoverFacts() agentcall.BatchCutoverFacts { return f.facts }
-func (f *fakeHost) AgentFor(string) agentcall.SessionAgent         { return f.agent }
+func (f *fakeHost) BatchCutoverFacts() agentcall.BatchCutoverFacts {
+	// probe fires every time the supervision path actually reaches the host
+	// liveness read (HandleDeadline's WorkOpen probe); nil means the fake
+	// behaves exactly as before. Guarded by the fake's own mutex so a probe
+	// mutating host fields stays lock-safe.
+	if f.probe != nil {
+		f.mu.Lock()
+		p := f.probe
+		f.mu.Unlock()
+		p()
+	}
+	return f.facts
+}
+func (f *fakeHost) AgentFor(string) agentcall.SessionAgent { return f.agent }
 func (f *fakeHost) SessionNoticeStore() *session.SessionNoticeStore {
 	return nil
 }
@@ -363,35 +376,40 @@ func TestHandleDeadline_Decisions(t *testing.T) {
 	})
 }
 
-// TestHandleDeadline_GenerationGates pins the generation-admission gate of
-// HandleDeadline (the `stale := !ok || st.generation != generation || st.paused`
-// check at the top of the tick): (a) a fire carrying an older generation than
-// the state's current one is a full no-op (no tick, no backoff growth, no
-// generation bump, no next arm, no armed callback), (b) a fire for a state
-// that has since been removed via ClearIfPresent (the heap entry outlived the
-// session's scope) is equally a no-op -- crucially it must NOT re-create or
-// mutate anything, and (c) the matching-generation control case still ticks,
-// advances the generation and arms exactly one next deadline whose callback
-// fires once with the new generation. These assertions never rely on panic
-// behavior: every rejection path is checked through observable host/state
-// effects only. Revert checks (all in supervision.go's stale predicate):
-//   - removing the `st.generation != generation` clause makes subtest (a) red:
-//     the stale fire would tick the state (TickCount 0->1, generation 2->3)
-//     and arm/fire a next deadline (armedCount 0->1, firedGen non-empty);
-//   - permitting a fire after state removal (dropping `!ok` from the stale
-//     check or seeding a default entry when absent) makes subtest (b) red:
-//     the released state would be re-created/mutated and a deadline armed;
-//   - weakening the predicate to accept any generation (e.g. dropping the
-//     comparison entirely) is caught by subtest (a) as above;
-//   - the control case (c) fails if the matching-generation fire is ever
-//     wrongly rejected (no tick/no arm/no callback would show immediately).
+// TestHandleDeadline_GenerationGates pins BOTH generation-admission gates of
+// HandleDeadline: (1) the first stale check at the top of the tick
+// (`stale := !ok || st.generation != generation || st.paused`, before the
+// WorkOpen host probe) and (2) the second `st.generation != generation`
+// re-check under the registry lock after the probe. The subtests are
+// deliberately isolated per guard:
+//
+//   - "stale generation fire is a full no-op" pins guard (1): a fire carrying
+//     an older generation must be rejected BEFORE the host probe -- the fake
+//     host counts every BatchCutoverFacts (WorkOpen) probe, so this subtest
+//     fails under a temporary revert that removes ONLY the first
+//     comparison: the stale fire reaches the probe.
+//   - "generation bumped during the probe is rejected under lock" pins guard
+//     (2): the state's generation changes DURING the WorkOpen probe (the
+//     probe re-seeds the state at a newer generation via the registry's
+//     lock-safe test seam), so only the second under-lock comparison can
+//     reject the fire -- this subtest fails under a temporary revert that
+//     removes ONLY the second comparison: the tick proceeds (tick count,
+//     interval, generation advance, rearm, armed callback) on a fire whose
+//     generation no longer matches the live state.
+//   - the other two subtests pin the remaining stale clauses (`!ok` and
+//     `paused`) and the matching-generation control path.
+//
+// These assertions never rely on panic behavior: every rejection path is
+// checked through observable host/state effects only.
 func TestHandleDeadline_GenerationGates(t *testing.T) {
 	const root = "gen-gate-root"
 	wake := func(context.Context, string, bool) error { return nil }
 
-	t.Run("stale generation fire is a full no-op", func(t *testing.T) {
+	t.Run("stale generation fire is a full no-op before the host probe", func(t *testing.T) {
 		reg := NewRegistry()
 		host := deadlineHost(true, &fakeAgent{})
+		var probes int
+		host.probe = func() { host.mu.Lock(); probes++; host.mu.Unlock() }
 		// State sits at generation 2 (counter seeded to 2); the deadline
 		// fires for the older generation 1, as a pre-bump heap entry would.
 		idleRoot(t, reg, root, 2)
@@ -405,6 +423,39 @@ func TestHandleDeadline_GenerationGates(t *testing.T) {
 		require.Equal(t, time.Minute, st.Interval, "no backoff growth from a stale fire")
 		require.Zero(t, host.armedCount, "a stale fire must not arm a next deadline")
 		require.Empty(t, host.firedGen, "no armed callback fires for a stale generation")
+		require.Zero(t, probes, "the FIRST stale check must reject before any WorkOpen host probe "+
+			"(this fails if only the first st.generation != generation comparison is removed)")
+	})
+
+	t.Run("generation bumped during the probe is rejected under lock", func(t *testing.T) {
+		reg := NewRegistry()
+		host := deadlineHost(true, &fakeAgent{})
+		idleRoot(t, reg, root, 1)
+		// The host probe (WorkOpen liveness read) moves the state's
+		// generation forward DURING HandleDeadline, exactly as a concurrent
+		// RecordProgress/NoteWorkStarted would: the re-seed is lock-safe
+		// (the registry's own mutex) and replaces the state with a newer
+		// generation, so only the SECOND under-lock comparison can still
+		// reject this fire.
+		host.probe = func() {
+			reg.SetNextGenerationForTest(9)
+			reg.SeedStateForTest(root, func(sv *StateView) {
+				sv.Config = DefaultConfig()
+				sv.Interval = time.Minute
+				sv.Generation = 9
+			})
+		}
+
+		reg.HandleDeadline(root, 1, host, wake)
+
+		st, ok := reg.StateForTest(root)
+		require.True(t, ok, "the bumped state is kept")
+		require.Equal(t, uint64(9), st.Generation, "the bumped generation is untouched by the stale fire")
+		require.Zero(t, st.TickCount, "the SECOND under-lock stale check must reject before the tick "+
+			"(this fails if only the second st.generation != generation comparison is removed)")
+		require.Equal(t, time.Minute, st.Interval, "no backoff growth from a fire whose generation no longer matches")
+		require.Zero(t, host.armedCount, "no next deadline is armed for a fire the second check rejects")
+		require.Empty(t, host.firedGen, "no armed callback fires for a fire the second check rejects")
 	})
 
 	t.Run("fire for a released (removed) entry is a no-op", func(t *testing.T) {
