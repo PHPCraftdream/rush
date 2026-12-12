@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,7 +65,18 @@ func TestBatchWorkerAwaitHooksAndHeldQuestionGate(t *testing.T) {
 		defer routeMu.Unlock()
 		return routes
 	}
-	var captures, questionReads atomic.Int32
+	var evtMu sync.Mutex
+	var events []string
+	appendEvent := func(name string) {
+		evtMu.Lock()
+		defer evtMu.Unlock()
+		events = append(events, name)
+	}
+	// Only the FIRST completed level read belongs in the ordering log: the
+	// initialReadComplete barrier closes before the HeldQuestions callback
+	// returns, so later ordinary level refreshes may race the main
+	// goroutine's snapshot and must not be recorded.
+	var firstLevelReadOnce sync.Once
 	hintCh := make(chan struct{}) // unbuffered: send = synchronous handshake
 	hintsStopped := make(chan struct{})
 	// initialReadComplete closes only after the FIRST HeldQuestions callback
@@ -77,17 +87,20 @@ func TestBatchWorkerAwaitHooksAndHeldQuestionGate(t *testing.T) {
 	initialReadComplete := make(chan struct{})
 	rows := waitingRefRows()
 	deps := BatchWorkerAwaitDeps{
-		Live: newWaitingRefsReader(&fakeBatchLiveSource{liveRows: rows, levelRows: rows}),
+		Live: newWaitingRefsReader(&fakeBatchLiveSource{
+			liveRows: rows, levelRows: rows,
+			onLevel: func() { firstLevelReadOnce.Do(func() { appendEvent("level-read") }) },
+		}),
 		Hints: func() (<-chan struct{}, func()) {
 			return hintCh, func() { close(hintsStopped) }
 		},
-		CaptureHook: func(sessionID, mode string) { captures.Add(1) },
+		CaptureHook: func(sessionID, mode string) { appendEvent("capture-hook") },
 		// Park the poll arm; the 5s wait cap is the only other wake source.
 		PollInterval: time.Hour,
 		WaitCap:      5 * time.Second,
 		HeldQuestions: func(context.Context) ([]batchlife.BatchHeldQuestionRoute, error) {
 			result := snapshotRoutes()
-			questionReads.Add(1)
+			appendEvent("question-read")
 			initialReadOnce.Do(func() { close(initialReadComplete) })
 			return result, nil
 		},
@@ -107,8 +120,27 @@ func TestBatchWorkerAwaitHooksAndHeldQuestionGate(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the held-question read never ran for the initial evaluation")
 	}
-	waitUntil(t, 2*time.Second, func() bool { return questionReads.Load() == 1 })
-	require.EqualValues(t, 1, captures.Load(), "CaptureHook fires once after the first snapshot")
+	// initialReadComplete is a barrier: by the time it closes, the initial
+	// evaluation's capture pipeline (level read -> capture hook -> held
+	// read) has fully run, so the ordering log is final and can be asserted
+	// directly. Only capture-pipeline events belong in this ordering log;
+	// held-question reads are recorded in events but excluded here.
+	evtMu.Lock()
+	ordering := make([]string, 0, len(events))
+	questionReadCount := 0
+	for _, e := range events {
+		switch e {
+		case "level-read", "capture-hook":
+			ordering = append(ordering, e)
+		case "question-read":
+			questionReadCount++
+		}
+	}
+	evtMu.Unlock()
+	require.Equal(t, []string{"level-read", "capture-hook"}, ordering,
+		"first complete level read must precede the capture hook, exactly once each")
+	require.EqualValues(t, 1, questionReadCount,
+		"exactly one held-question read for the initial evaluation before arming the route")
 	select {
 	case err := <-done:
 		t.Fatalf("empty route set must not refuse the wait; got %v", err)
@@ -131,7 +163,15 @@ func TestBatchWorkerAwaitHooksAndHeldQuestionGate(t *testing.T) {
 	require.Contains(t, err.Error(), `held at batch node n1`)
 	require.Contains(t, err.Error(), "child-1")
 	require.Less(t, time.Since(start), 5*time.Second, "refusal must break the wait before the wait cap")
-	require.EqualValues(t, 2, questionReads.Load(),
+	evtMu.Lock()
+	totalQuestionReads := 0
+	for _, e := range events {
+		if e == "question-read" {
+			totalQuestionReads++
+		}
+	}
+	evtMu.Unlock()
+	require.EqualValues(t, 2, totalQuestionReads,
 		"exactly two reads: the initial empty evaluation plus the hint-triggered read that observed the held route and broke the wait")
 	select {
 	case <-hintsStopped:
@@ -353,6 +393,9 @@ type fakeBatchLiveSource struct {
 	liveErr   error
 	levelRows []db.BatchNode
 	levelErr  error
+	// onLevel, when set, fires synchronously at the end of each completed
+	// BatchLevelNodes call (test-observed ordering hook).
+	onLevel func()
 }
 
 func (f *fakeBatchLiveSource) BatchLiveNodesForOwners(ctx context.Context, owners []string) ([]db.BatchNode, error) {
@@ -360,7 +403,11 @@ func (f *fakeBatchLiveSource) BatchLiveNodesForOwners(ctx context.Context, owner
 }
 
 func (f *fakeBatchLiveSource) BatchLevelNodes(ctx context.Context, p db.BatchLevelNodesParams) ([]db.BatchNode, error) {
-	return f.levelRows, f.levelErr
+	rows, err := f.levelRows, f.levelErr
+	if err == nil && f.onLevel != nil {
+		f.onLevel()
+	}
+	return rows, err
 }
 
 func waitingRefRows() []db.BatchNode {

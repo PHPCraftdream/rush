@@ -53,7 +53,7 @@ On invocation, upsert `STATUS: armed` + `<agent>` and report: `fallback armed: <
 Match the literal `is in peak hours (` in failed-run stderr or `--json` `.error`; `exit_reason` alone is insufficient (`canceled`, `timeout`, and `error` can also describe non-peak-hours outcomes).
 
 Handle both observed shapes:
-- **Full guidance:** includes `RESUME AT:` (local date-time + RFC3339) and `peak-hours window`; it ordinarily carries an RFC3339 timestamp, but may say `RESUME AT: unknown` when no usable reset time exists; emitted by Rush's peak-hours guidance (`PeakHoursGuidance`) for top-level refusal.
+- **Full guidance:** includes `RESUME AT:` with a local date-time and RFC3339 timestamp when a reopen time is known, or `RESUME AT: unknown` when no usable reset time exists; it also includes `peak-hours window`; emitted by Rush's peak-hours guidance (`PeakHoursGuidance`) for top-level refusal.
 - **Short form:** `is in peak hours (HH:MM–HH:MM), refusing until HH:MM`, no `RESUME AT:` or `peak-hours window`; sub-agent stream startup path (`failed to start agent processing stream: …`). It may occur after 800+ seconds of work.
 Requiring all three markers misses short form and keeps hammering the refused provider.
 
