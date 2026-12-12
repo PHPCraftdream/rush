@@ -36,9 +36,12 @@ which only the harness sets:
 ## Legacy stored rows (documented)
 Pre-stamping rows carry `OriginUnspecified`, indistinguishable by text from
 user content with the same opening; NO prefix fallback (would reintroduce the
-bug). A legacy continuation row is treated as a turn boundary — the
-reconciliation chain walk stops there (conservative miss: no text combined
-across it), never a false continuation.
+bug). Stated precisely: an unmarked user row passed directly to
+`ContinuationChainText` stops that backward walk (conservative miss: no text
+combined across it, never a false continuation); in `ReconcileTerminalMessage`
+that same row is filtered out at the runMessages collection filter before the
+later walk, so it never reaches `ContinuationChainText` — and that filtering
+itself does not establish a turn boundary; see the P3 note below.
 
 ## Stays / blocking names / helper move (rev 4, file-ratchet)
 The production stamping moved verbatim (comment included, not shortened) from
@@ -207,12 +210,17 @@ isHumanTyped. Rev 5 selects the durable PART-BOOL marker:
 - drain_web_model_policy_test.go: interim additions REVERTED to HEAD.
 
 ### P3 (predicate asymmetry, stated precisely)
-An UNMARKED user row passed DIRECTLY to ContinuationChainText stops the walk
-(`IsContinuationPrompt` false -> `break collect`); in the
-ReconcileTerminalMessage path that same row is dropped earlier at the
-runMessages collection filter (`case message.User:` appends only when the
-predicate is true) and never reaches the walk — same end result, different
-mechanism. Both documented in reconcile.go's ContinuationChainText doc.
+An UNMARKED user row passed DIRECTLY to ContinuationChainText stops its loop
+(`IsContinuationPrompt` false -> `break collect`, `reconcile.go:212-220`):
+the walk ends there and no later rows are combined. This is a different
+mechanism from filtering, not a shared outcome. In the ReconcileTerminalMessage
+path that same unmarked user row is filtered out earlier, at
+`reconcile.go:110-115` (`case message.User:` appends only when the predicate
+is true), so it is absent from the list the walk sees: its filtering does not
+itself create a boundary, and it gives no evidence that a later backward walk
+would stop at that row — the two behaviors (walk-stop vs pre-walk filter)
+must not be conflated or described as having the same end result. Both are
+documented in reconcile.go's ContinuationChainText doc.
 
 ### Revert checks (stated intent, NOT run)
 - PREDICATE revert (back to English-prefix HasPrefix on FullText): fails
