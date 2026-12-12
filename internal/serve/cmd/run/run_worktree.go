@@ -46,7 +46,9 @@ func applyRunWorktreeDataDir(cmd *cobra.Command, mainRoot, sessionID string) err
 	if flag == nil {
 		return fmt.Errorf("--data-dir flag is unavailable for isolated worktree store")
 	}
-	return flag.Value.Set(filepath.Join(mainRoot, ".rush", "agent-dbs", sessionID, ".rush"))
+	// Shared with worktreeLiveSession's probe via this one derivation so
+	// the isolated store path cannot drift between run time and probing.
+	return flag.Value.Set(wtree.IsolatedWorktreeStorePath(mainRoot, sessionID))
 }
 
 func explicitRunDataDir(cmd *cobra.Command) bool {
