@@ -429,3 +429,26 @@ The review found no P0/P1. Both findings were checked against the code at
   remains open. A helps-ledger split was declined (it
   carries 44 internal `§` cross-references; sections 8/9/11 are historical).
   No code, tests, workflows, goldens or Go command were touched.
+- Closed by a second documents-only batch (same day): the lane playbook no
+  longer prescribes the fork sequence (`2026-12-07-lane-tool-design.md`), the
+  budget ledger separates the receiver-method renames from earlier usage
+  exports (`2026-12-01-budget-ledger.tsv`, 3.4b), the continuation ledger
+  separates filtering a row from meeting a boundary
+  (`2026-12-06-contprompt-ledger.md`, 4.2b), and the L4 ledger reconciles its
+  field rows with the pinned baseline (`2026-11-22-dm0b-l4-ledger.tsv`, X5).
+- Still open, two lane rounds did not close them without leaving a
+  contradiction, so their edits were dropped (P2, documents only):
+  - X6, `2026-11-26-rush-verify-design.md`: the design asks for a unique
+    dispatch request ID (near lines 95-111) while the workflow input is only
+    `full`; near line 294 it still requires replacing the manual procedure and
+    recovering the workflow toggles although dispatch stays operator-owned; the
+    landing notes (near lines 391-396) dropped the original guards-envelope
+    caveat while the shell example near line 155 still depends on it.
+  - 2.6c, `2026-11-22-dm0b-scc-cut.md`: the cycle simulation (near line 178)
+    deletes every `agentrun -> coord` edge before counting zero cycles, i.e.
+    assumes its result; the proposed `ShuttingDown` assertion belongs to
+    section 3.2, not 3.3; the command cited near lines 22-23 scans only the
+    root package and cannot show the absence of an edge between the extracted
+    packages; `batchcore/finalize/queue.go` (near lines 162 and 183) already
+    calls `ShuttingDown()` while near lines 334-335 the plan still describes
+    the old assertions as current.
