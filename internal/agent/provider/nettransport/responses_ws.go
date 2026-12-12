@@ -764,7 +764,7 @@ func (c *ResponsesWSConn) FrameAttrs() []any {
 
 func (c *ResponsesWSConn) frameAttrsLocked() []any {
 	info := c.frameInfo
-	return []any{
+	attrs := []any{
 		"exchange_seq", c.exchanges,
 		"conn_age_ms", time.Since(c.created).Milliseconds(),
 		"frame_mode", info.Mode,
@@ -778,6 +778,10 @@ func (c *ResponsesWSConn) frameAttrsLocked() []any {
 		"conn_full_bytes_total", c.fullBytesTotal,
 		"conn_wire_bytes_total", c.wireBytesTotal,
 	}
+	if info.Mode == ResponsesWSFrameDelta {
+		attrs = append(attrs, "delta_items", info.WireItems)
+	}
+	return attrs
 }
 
 // diagAttrsLocked adds the connection identity to the frame fields. The
