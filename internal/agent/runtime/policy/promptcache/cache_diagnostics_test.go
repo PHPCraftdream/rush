@@ -102,10 +102,27 @@ func prevObsWithDiff(cur *CacheRequestObs, prevLen, common int) *CacheRequestObs
 	}
 }
 
-// Revert check: dropping the history attributes (empty cacheMissHistoryAttrs)
-// fails the exact-key assertion first; logging content (digests, roles beyond
-// the first difference, or message text) fails the exact-key set or the
-// no-leak assertions.
+func TestLogCacheMiss_DescriptorScenarioAssertions(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	messages := []fantasy.Message{
+		fantasy.NewSystemMessage("system"),
+		{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.ReasoningPart{Text: "reason"}}},
+	}
+	cur := NewCacheRequestObs(PreparedCacheDiagnostic(messages, nil), "p/m", time.Unix(1, 0))
+	prevMessages := append([]fantasy.Message(nil), messages...)
+	prevMessages[1] = fantasy.Message{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.ReasoningPart{Text: "previous"}}}
+	prev := NewCacheRequestObs(PreparedCacheDiagnostic(prevMessages, nil), "p/m", time.Unix(0, 0))
+	LogCacheMiss(CacheMissLog{SessionHash: "s", Model: "p/m", PromptTokens: 40_000, CachedTokens: 1_000, Cause: CacheMissHistoryChanged, Messages: len(cur.Digests), Common: 1, Cur: cur, Prev: prev})
+	rows := missLogRows(t, &output)
+	require.Len(t, rows, 1)
+	require.Contains(t, rows[0], "first_diff_field")
+	require.Contains(t, rows[0], "first_diff_old")
+	require.Contains(t, rows[0], "first_diff_new")
+}
+
 func TestLogCacheMiss_HistoryAttributesAndNoContentLeakage(t *testing.T) {
 	var output bytes.Buffer
 	previous := slog.Default()
@@ -114,6 +131,8 @@ func TestLogCacheMiss_HistoryAttributesAndNoContentLeakage(t *testing.T) {
 	d := PreparedCacheDiagnostic(missMessages(), nil)
 	cur := NewCacheRequestObs(d, "p/m", time.Unix(1, 0))
 	prev := prevObsWithDiff(cur, 5, 4)
+	cur.Descriptors = nil
+	prev.Descriptors = nil
 	// History genuinely differs at index 4 of the current request: the
 	// reasoning message. Depth 1 stays a tail-only rewrite.
 	LogCacheMiss(CacheMissLog{
@@ -274,6 +293,8 @@ func TestLogCacheMiss_NonHistoryCauseHasNoHistoryAttrs(t *testing.T) {
 	cur := NewCacheRequestObs(d, "p/m", time.Unix(1, 0))
 	prev := prevObsWithDiff(cur, 4, 2)
 	prev.Model = "p/old"
+	prev.Descriptors = nil
+	cur.Descriptors = nil
 	LogCacheMiss(CacheMissLog{
 		SessionHash: "s", Model: "p/m", PromptTokens: 40000, CachedTokens: 1000,
 		Cause: CacheMissModelChanged, Messages: len(cur.Digests), Common: 2, PrevMessages: 4, Cur: cur, Prev: prev,
@@ -285,6 +306,7 @@ func TestLogCacheMiss_NonHistoryCauseHasNoHistoryAttrs(t *testing.T) {
 	require.NotContains(t, rows[0], "first_diff_idx")
 	require.NotContains(t, rows[0], "first_diff_role")
 	require.NotContains(t, rows[0], "first_diff_kind")
+	// The new descriptor keys are asserted in cache_descriptor_test.go.
 	want := []string{
 		"time", "level", "msg", "session_hash", "model", "prompt_tokens", "cached_tokens",
 		"cause", "messages", "common_prefix_messages",
@@ -294,4 +316,34 @@ func TestLogCacheMiss_NonHistoryCauseHasNoHistoryAttrs(t *testing.T) {
 		got = append(got, key)
 	}
 	require.ElementsMatch(t, want, got, "a non-history cause keeps the old exact key set")
+}
+
+// Revert check: this pins the entire non-history miss record byte-for-byte
+// (timestamp normalized via ReplaceAttr), closing user acceptance to the
+// exact current non-history output.
+func TestLogCacheMiss_NonHistoryRecordByteIdentical(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
+				return slog.String(slog.TimeKey, "2000-01-01T00:00:00Z")
+			}
+			return a
+		},
+	})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	d := PreparedCacheDiagnostic(missMessages(), nil)
+	cur := NewCacheRequestObs(d, "p/m", time.Unix(1, 0))
+	prev := prevObsWithDiff(cur, 4, 2)
+	prev.Model = "p/old"
+	prev.Descriptors = nil
+	cur.Descriptors = nil
+	LogCacheMiss(CacheMissLog{
+		SessionHash: "s", Model: "p/m", PromptTokens: 40000, CachedTokens: 1000,
+		Cause: CacheMissModelChanged, Messages: 6, Common: 2, PrevMessages: 4, Cur: cur, Prev: prev,
+	})
+	want := `{"time":"2000-01-01T00:00:00Z","level":"INFO","msg":"agent: prompt cache miss","session_hash":"s","model":"p/m","prompt_tokens":40000,"cached_tokens":1000,"cause":"model_changed","messages":6,"common_prefix_messages":2}` + "\n"
+	require.Equal(t, want, output.String())
 }

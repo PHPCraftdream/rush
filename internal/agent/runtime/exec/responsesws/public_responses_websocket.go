@@ -394,7 +394,8 @@ func logPublicResponsesFallback(ctx context.Context, conversation, reason string
 }
 
 func logPublicResponsesExchange(conversation string, conn *nettransport.ResponsesWSConn, recovered bool) {
-	transportnote.NoteTransport(session.HashID(conversation), transportnote.TransportObsFromFrameAttrs(conn.FrameAttrs(), time.Now()))
+	note := transportnote.TransportObsFromFrameAttrs(conn.FrameAttrs(), time.Now())
+	transportnote.NoteTransport(session.HashID(conversation), note)
 	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		return
 	}

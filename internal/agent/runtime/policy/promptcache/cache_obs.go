@@ -52,16 +52,17 @@ type CacheRequestObs struct {
 	Tools   string
 	Model   string
 	Digests []string
-	// Kinds and Roles mirror the digests one-for-one; they carry no content.
-	Kinds []string
-	Roles []string
-	At    time.Time
+	Kinds   []string
+	Roles   []string
+	// Descriptors are parallel to digests and populated in the diagnostic pass.
+	Descriptors []CacheMessageDescriptor
+	At          time.Time
 }
 
 // NewCacheRequestObs captures a prepared request and the time its usage was observed.
 // observedAt is deliberately distinct from the request's preparation time.
 func NewCacheRequestObs(d CachePreparedDiagnostic, model string, observedAt time.Time) *CacheRequestObs {
-	return &CacheRequestObs{Prefix: d.PrefixFingerprint, Tools: d.ToolsFingerprint, Model: model, Digests: d.MessageDigests, Kinds: d.MessageKinds, Roles: d.MessageRoles, At: observedAt}
+	return &CacheRequestObs{Prefix: d.PrefixFingerprint, Tools: d.ToolsFingerprint, Model: model, Digests: d.MessageDigests, Kinds: d.MessageKinds, Roles: d.MessageRoles, Descriptors: d.MessageDescriptors, At: observedAt}
 }
 
 // CacheIdleSeconds reports seconds between the next request's preparation and
