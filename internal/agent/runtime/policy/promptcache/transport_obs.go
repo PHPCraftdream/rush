@@ -71,9 +71,19 @@ func LogCacheRequest(l CacheRequestLog) {
 		transport = l.Transport.Transport
 	}
 	attrs = append(attrs, "transport", transport)
+	if l.HasTransport && l.Transport.Transport == transportnote.TransportWebSocket {
+		fieldMode := l.Transport.FrameMode
+		if fieldMode == transportnote.FrameModeFull || fieldMode == transportnote.FrameModeDelta {
+			attrs = append(attrs, "frame_mode", fieldMode)
+		}
+		if fieldMode == transportnote.FrameModeDelta {
+			attrs = append(attrs, "delta_items", l.Transport.DeltaItems)
+		}
+	}
 	if l.HasTransport {
-		// A websocket note always carries both counters: a known zero (first
-		// exchange, brand-new connection) is a fact, not a missing one.
+		// exchange_seq and conn_age_ms locate the request within the websocket
+		// session; the first exchange is sequence 1 and a brand-new connection
+		// reports conn_age_ms near zero — facts, not missing values.
 		if l.Transport.Transport == transportnote.TransportWebSocket {
 			attrs = append(attrs, "exchange_seq", l.Transport.ExchangeSeq, "conn_age_ms", l.Transport.ConnAgeMs)
 		}
@@ -90,9 +100,13 @@ func LogCacheRequest(l CacheRequestLog) {
 	slog.Info("agent: cache request", attrs...)
 }
 
-// CacheMissLog is one below-threshold cache read for the INFO miss line; the
-// emitted record is identical to the one the agent emitted before transport
-// facts were joined into a separate line.
+// CacheMissLog is one below-threshold cache read for the INFO miss line. For
+// history-difference causes (history_rewritten or tail_only_rewrite), when both
+// the prev and current descriptors exist for the differing index, the emitted
+// record extends the legacy locator attrs with descriptor-derived fields
+// described below; if either descriptor is absent, only the legacy fields are
+// emitted, and for the non-history cause the record is intentionally
+// byte-identical to the legacy base record.
 type CacheMissLog struct {
 	SessionHash  string
 	Model        string
@@ -105,19 +119,20 @@ type CacheMissLog struct {
 	IdleKnown    bool
 	PrevMessages int
 	// Cur and Prev carry the observation pair; when the cause is a history
-	// difference (history_rewritten or tail_only_rewrite), four attributes locate
-	// the first difference: rewrite_depth (previous message count minus the
-	// common prefix), first_diff_idx, first_diff_role, and first_diff_kind. They
-	// never carry content.
+	// difference (history_rewritten or tail_only_rewrite), rewrite_depth
+	// (previous message count minus the common prefix) and first_diff_idx are
+	// always emitted — for truncation (cur shorter than prev) those two are the
+	// only ones — while otherwise first_diff_role and first_diff_kind complete
+	// the legacy four locator attrs, plus, when both message descriptors exist
+	// for the differing position, optional descriptor-derived first_diff_field /
+	// first_diff_old / first_diff_new attrs. They never carry content.
 	Cur, Prev *CacheRequestObs
 }
 
-// cacheMissHistoryAttrs builds the four first-difference attributes for a
-// history-difference cause (history_rewritten or tail_only_rewrite); nil for
-// any other cause or when the history does not actually differ (no previous
-// request, the previous request's digests are a pure prefix of the current
-// ones). A truncated current history keeps depth and index but never invents a
-// role or kind.
+// cacheMissHistoryAttrs builds the history first-difference attributes.
+// Truncation emits only rewrite_depth and first_diff_idx. If both message descriptors
+// exist, the CLOSED first_diff_field set is the constants above and the old/new
+// shapes are strictly descriptor-derived (never message content or IDs).
 func cacheMissHistoryAttrs(cause string, cur, prev *CacheRequestObs, common int) []any {
 	if cause != CacheMissHistoryChanged && cause != CacheMissTailOnlyRewrite {
 		return nil
@@ -126,8 +141,6 @@ func cacheMissHistoryAttrs(cause string, cur, prev *CacheRequestObs, common int)
 		return nil
 	}
 	if common >= len(cur.Digests) {
-		// Truncation (for example compaction): depth and index are known, the
-		// current message at the index does not exist.
 		return []any{"rewrite_depth", len(prev.Digests) - common, "first_diff_idx", common}
 	}
 	role, kind := "", "unknown"
@@ -137,12 +150,12 @@ func cacheMissHistoryAttrs(cause string, cur, prev *CacheRequestObs, common int)
 	if common < len(cur.Kinds) {
 		kind = cur.Kinds[common]
 	}
-	return []any{
-		"rewrite_depth", len(prev.Digests) - common,
-		"first_diff_idx", common,
-		"first_diff_role", role,
-		"first_diff_kind", kind,
+	attrs := []any{"rewrite_depth", len(prev.Digests) - common, "first_diff_idx", common, "first_diff_role", role, "first_diff_kind", kind}
+	if common < len(prev.Descriptors) && common < len(cur.Descriptors) {
+		field, oldShape, newShape := cacheFirstDescriptorDiff(prev.Descriptors[common], cur.Descriptors[common])
+		attrs = append(attrs, "first_diff_field", field, "first_diff_old", oldShape, "first_diff_new", newShape)
 	}
+	return attrs
 }
 
 // LogCacheMiss emits the INFO `agent: prompt cache miss` record.
