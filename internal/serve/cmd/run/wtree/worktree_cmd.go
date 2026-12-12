@@ -40,11 +40,15 @@ var worktreeRemoveCmd = &cobra.Command{
 
 		"Live-run refusal: if a session lock for this worktree is held " +
 		"right now (the slug-named session in the main checkout's shared " +
-		"<mainRoot>/.rush data directory, or any session lock in the " +
-		"worktree's own legacy <wt>/.rush/locks store), removal refuses " +
+		"<mainRoot>/.rush data directory, that slug's isolated store " +
+		"<mainRoot>/.rush/agent-dbs/<slug>/.rush when it exists, or any " +
+		"session lock in the worktree's own legacy <wt>/.rush/locks " +
+		"store), removal refuses " +
 		"with the holding session's id. This refusal HOLDS EVEN WITH " +
-		"--force: stop the run first with `rush sessions kill <id>` or " +
-		"let it finish.\n\n" +
+		"--force: stop the run first — for the isolated store with " +
+		"`rush sessions kill <id> --data-dir <mainRoot>/.rush/agent-dbs/" +
+		"<slug>/.rush`, and for the shared main or legacy local stores " +
+		"with the bare `rush sessions kill <id>` — or let it finish.\n\n" +
 
 		"Dirty tree: a worktree with uncommitted or untracked changes is " +
 		"refused; pass --force to remove it anyway (its changes are lost).\n\n" +
@@ -74,6 +78,9 @@ var worktreeListCmd = &cobra.Command{
 		"BRANCH is its checked-out branch, or \"(detached)\"; SESSION is " +
 		"the id of a session whose lock is held right now, or \"-\" when " +
 		"no live run was detected (a finished session is not listed); " +
+		"KILL is the exact `rush sessions kill` command that stops that " +
+		"session (it carries a --data-dir only for isolated stores), or " +
+		"\"-\"; " +
 		"PATH is the worktree's absolute path.",
 }
 
@@ -118,10 +125,10 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("could not probe live sessions for worktree %s: %w",
 			slug, err)
 	}
-	if live != "" {
+	if live.SessionID != "" {
 		return fmt.Errorf("worktree %s has a live run: session %s holds a "+
-			"session lock; stop it first (`rush sessions kill %s` or let "+
-			"the run finish)", slug, live, live)
+			"session lock; stop it first (`%s` or let the run finish)",
+			slug, live.SessionID, live.KillCommand)
 	}
 
 	if !force {
@@ -166,7 +173,68 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// worktreeLiveSession reports the id of a session whose OS-level lock is
+// IsolatedWorktreeStorePath returns the isolated data directory that
+// `rush run --worktree <slug> --isolated-store` uses: the run package's
+// applyRunWorktreeDataDir sets --data-dir to exactly this path. It is
+// shared (not duplicated) so the live-session probe below and the
+// run-time derivation cannot drift apart.
+func IsolatedWorktreeStorePath(mainRoot, sessionID string) string {
+	return filepath.Join(mainRoot, ".rush", "agent-dbs", sessionID, ".rush")
+}
+
+// wtStoreKind identifies WHICH store holds the session lock:
+// the main checkout's shared store, the worktree's isolated store,
+// or the worktree's legacy local store.
+type wtStoreKind string
+
+const (
+	wtStoreSharedMain  wtStoreKind = "shared-main"
+	wtStoreIsolated    wtStoreKind = "isolated"
+	wtStoreLegacyLocal wtStoreKind = "legacy-local"
+)
+
+// worktreeLiveSessionInfo identifies a live session holding a lock for
+// the worktree, which store holds that lock, and the exact command an
+// operator must run to stop it.
+type worktreeLiveSessionInfo struct {
+	SessionID string
+	// Store identifies which store holds the lock (shared main,
+	// isolated, or legacy local). Shared main and legacy local use
+	// the same bare kill command, so this field is the only way to
+	// distinguish them.
+	Store wtStoreKind
+	// KillCommand is the full `rush sessions kill` command line. It
+	// carries `--data-dir` only for the worktree's isolated store; the
+	// shared main and legacy local stores need no --data-dir.
+	KillCommand string
+}
+
+// wtQuoteDataPath renders dataDir for pasting into a shell: paths
+// containing a space are double-quoted unless they already contain a
+// double quote, a dollar sign, or a backtick (no escaping is invented
+// for such unsafe paths — they are left plain). Space-free paths keep
+// the unquoted form.
+func wtQuoteDataPath(dataDir string) string {
+	if !strings.Contains(dataDir, " ") {
+		return dataDir
+	}
+	if strings.ContainsAny(dataDir, "`$\"") {
+		return dataDir
+	}
+	return "\"" + dataDir + "\""
+}
+
+// wtSessionKillCommand builds the operator-facing stop command for a
+// session locked in dataDir. Only isolated stores (isolated=true) make
+// the kill command name their data dir explicitly.
+func wtSessionKillCommand(sessionID, dataDir string, isolated bool) string {
+	if isolated {
+		return fmt.Sprintf("rush sessions kill %s --data-dir %s", sessionID, wtQuoteDataPath(dataDir))
+	}
+	return fmt.Sprintf("rush sessions kill %s", sessionID)
+}
+
+// worktreeLiveSession reports info on a session whose OS-level lock is
 // held right now for this worktree: the slug-named session in the MAIN
 // checkout's shared data directory (<mainRoot>/.rush — a run inside the
 // worktree resolves its data directory there), plus EVERY session lock
@@ -175,7 +243,7 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 // busy means live (the session id is returned); a successful acquisition
 // is released immediately (not live); any other error is propagated so
 // callers fail closed.
-func worktreeLiveSession(ctx context.Context, wtPath, mainRoot string) (string, error) {
+func worktreeLiveSession(ctx context.Context, wtPath, mainRoot string) (worktreeLiveSessionInfo, error) {
 	_ = ctx // Probing uses no git; ctx is kept for signature symmetry.
 
 	// The default naming of `rush run --worktree <slug>` is a session
@@ -183,47 +251,108 @@ func worktreeLiveSession(ctx context.Context, wtPath, mainRoot string) (string, 
 	probeID := filepath.Base(filepath.Clean(wtPath))
 	mainData := filepath.Join(mainRoot, ".rush")
 	if err := probeSessionLock(mainData, probeID); err != nil {
-		return "", err
+		return worktreeLiveSessionInfo{}, err
 	}
 	lock, err := sessionlock.TryAcquireSessionLock(mainData, probeID)
 	if err != nil {
 		var busy *sessionlock.SessionLockBusyError
 		if !errors.As(err, &busy) {
-			return "", fmt.Errorf("could not probe session lock for %s: %w",
+			return worktreeLiveSessionInfo{}, fmt.Errorf("could not probe session lock for %s: %w",
 				probeID, err)
 		}
-		return probeID, nil
+		return worktreeLiveSessionInfo{
+			SessionID:   probeID,
+			Store:       wtStoreSharedMain,
+			KillCommand: wtSessionKillCommand(probeID, mainData, false),
+		}, nil
 	}
 	if err := lock.Release(); err != nil {
-		return "", fmt.Errorf("could not release probe lock for %s: %w",
+		return worktreeLiveSessionInfo{}, fmt.Errorf("could not release probe lock for %s: %w",
 			probeID, err)
+	}
+
+	// Isolated store (`--isolated-store` run): applyRunWorktreeDataDir
+	// points such a run's data dir at IsolatedWorktreeStorePath, so its
+	// slug lock lives there, not in mainData. Only probe when the store
+	// already exists — never create one just to probe. REVERT-CHECK:
+	// bypassing (skipping) this isolated-store probing branch makes a
+	// held isolated lock invisible and fails
+	// TestWorktreeRemoveLiveLockInIsolatedStore (list would not show the
+	// live session nor the isolated --data-dir kill command, remove would
+	// not refuse, and remove --force would succeed).
+	isoData := IsolatedWorktreeStorePath(mainRoot, probeID)
+	exists, err := locksDirExists(isoData)
+	if err != nil {
+		return worktreeLiveSessionInfo{}, err
+	}
+	if exists {
+		if err := probeSessionLock(isoData, probeID); err != nil {
+			return worktreeLiveSessionInfo{}, err
+		}
+		lock, err := sessionlock.TryAcquireSessionLock(isoData, probeID)
+		if err != nil {
+			var busy *sessionlock.SessionLockBusyError
+			if !errors.As(err, &busy) {
+				return worktreeLiveSessionInfo{}, fmt.Errorf("could not probe isolated session "+
+					"lock for %s: %w", probeID, err)
+			}
+			return worktreeLiveSessionInfo{
+				SessionID:   probeID,
+				Store:       wtStoreIsolated,
+				KillCommand: wtSessionKillCommand(probeID, isoData, true),
+			}, nil
+		}
+		if err := lock.Release(); err != nil {
+			return worktreeLiveSessionInfo{}, fmt.Errorf("could not release isolated probe lock "+
+				"for %s: %w", probeID, err)
+		}
 	}
 
 	// Legacy-local store: probe EVERY enumerated lock stem there.
 	wtData := filepath.Join(wtPath, ".rush")
 	stems, err := lockStems(wtData)
 	if err != nil {
-		return "", err
+		return worktreeLiveSessionInfo{}, err
 	}
 	for _, stem := range stems {
 		if err := probeSessionLock(wtData, stem); err != nil {
-			return "", err
+			return worktreeLiveSessionInfo{}, err
 		}
 		lock, err := sessionlock.TryAcquireSessionLock(wtData, stem)
 		if err != nil {
 			var busy *sessionlock.SessionLockBusyError
 			if !errors.As(err, &busy) {
-				return "", fmt.Errorf("could not probe session lock %s: %w",
+				return worktreeLiveSessionInfo{}, fmt.Errorf("could not probe session lock %s: %w",
 					stem, err)
 			}
-			return stem, nil
+			return worktreeLiveSessionInfo{
+				SessionID:   stem,
+				Store:       wtStoreLegacyLocal,
+				KillCommand: wtSessionKillCommand(stem, wtData, false),
+			}, nil
 		}
 		if err := lock.Release(); err != nil {
-			return "", fmt.Errorf("could not release probe lock %s: %w",
+			return worktreeLiveSessionInfo{}, fmt.Errorf("could not release probe lock %s: %w",
 				stem, err)
 		}
 	}
-	return "", nil
+	return worktreeLiveSessionInfo{}, nil
+}
+
+// locksDirExists reports whether dataDir already has a locks directory.
+// A missing data dir or locks dir is not an error — it just means the
+// store was never created and holds no locks.
+func locksDirExists(dataDir string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dataDir, "locks"))
+	switch {
+	case err == nil:
+		return true, nil
+	case os.IsNotExist(err):
+		return false, nil
+	default:
+		return false, fmt.Errorf("could not inspect session locks in %s: %w",
+			filepath.Join(dataDir, "locks"), err)
+	}
 }
 
 // probeSessionLock verifies the locks directory of dataDir is listable
@@ -324,19 +453,22 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 	}
 
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(writer, "SLUG\tBRANCH\tSESSION\tKILL\tPATH")
 	for _, entry := range rows {
 		session := "-"
+		kill := "-"
 		if live, err := worktreeLiveSession(ctx, entry.Path, mainRoot); err != nil {
 			session = fmt.Sprintf("? (probe failed: %v)", err)
-		} else if live != "" {
-			session = live
+		} else if live.SessionID != "" {
+			session = live.SessionID
+			kill = live.KillCommand
 		}
 		branch := entry.Branch
 		if entry.Detached {
 			branch = "(detached)"
 		}
 		slug, _ := worktreeSlugOf(mainRoot, entry.Path)
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n", slug, branch, session, entry.Path)
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n", slug, branch, session, kill, entry.Path)
 	}
 	return writer.Flush()
 }
