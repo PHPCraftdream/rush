@@ -33,11 +33,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// Fork patch (#1147): models occasionally hallucinate tool names ("gash",
-// "brep", "read"). Fantasy answers with a bare "tool not found: X", and
-// the turn is a paid step that produces nothing. Rewriting that one error
-// to carry the closest real tool name (or the available list) turns the
-// same step into a self-correction.
+// Fork patch (#1147): models sometimes hallucinate tool names. Suggesting a
+// nearby real name (or listing available tools) lets them self-correct.
 
 // toolNameSuggestion returns the closest available tool name for missing,
 // or "" when nothing is close enough. "Close" means: case-insensitive
@@ -64,10 +61,8 @@ func toolNameSuggestion(missing string, available []string) string {
 	return best
 }
 
-// augmentUnknownToolResult rewrites fantasy's bare "tool not found: X"
-// error to include the closest real tool name, or the list of available
-// tools when nothing is close. Any other tool result passes through
-// unchanged.
+// augmentUnknownToolResult enriches fantasy's bare "tool not found: X"
+// with a nearby name or the available-tool list; other results pass through.
 func (a *sessionAgent) augmentUnknownToolResult(result message.ToolResult) message.ToolResult {
 	if !result.IsError {
 		return result
@@ -207,11 +202,9 @@ type turnStreamConfig struct {
 //     concurrently with EACH OTHER (same "fantasy invokes every callback
 //     sequentially from one loop" guarantee documented on recordStepFinish
 //     below), and no ticker goroutine reads either field directly; every
-//     value they hand out (scheduleCacheKeepAlive's arguments) is a plain
-//     slice-header copy, not a pointer back into these fields. The mu.Lock
-//     around the write is therefore vestigial, not load-bearing; left as
-//     mu.Lock rather than removed, since removing it would be a second,
-//     unrelated behavior change riding on a decomposition task.
+//     value handed to scheduleCacheKeepAlive is a slice-header copy, not a
+//     pointer back into these fields. The mu.Lock is vestigial but retained
+//     to avoid an unrelated change.
 type turnStream struct {
 	a      *sessionAgent
 	ctx    context.Context // outer ctx: survives genCtx's cancellation, used where a write must land even mid-cancel
@@ -222,7 +215,8 @@ type turnStream struct {
 	stall  *activeStallClock
 	att    *drainAttempt
 
-	fatalTools *toolwrap.FatalToolCollector
+	fatalTools      *toolwrap.FatalToolCollector
+	askStepRegistry agentcall.AskStepRegistry
 
 	finalization      *finalize.FinalizationExecution
 	finalizationStamp gate.Stamp
@@ -715,6 +709,7 @@ func (ts *turnStream) onWarnings(warnings []fantasy.CallWarning) error {
 }
 
 func (ts *turnStream) onToolCall(tc fantasy.ToolCallContent) error {
+	ts.askStepRegistry.RecordTool(tc.ToolName)
 	ts.bumpActivity()
 	ts.stall.RecordStreamEvent("tool_call")
 	// A tool is about to execute — pause the stall watchdog until its
@@ -756,9 +751,14 @@ func (ts *turnStream) onToolResult(result fantasy.ToolResultContent) error {
 	ts.stall.ToolExit()
 	ts.stall.MarkProgress()
 	ts.phase = phaseToolBoundary // Fork patch: batch 8
+	if fatalErr := ts.fatalTools.Current(); fatalErr != nil {
+		var park *agentcall.ParkOutcome
+		if errors.As(fatalErr, &park) {
+			return nil
+		}
+	}
 	toolResult := ts.a.convertToToolResult(result)
-	// Fork patch (#1147): hallucinated tool names get a self-correctable
-	// answer instead of a bare "tool not found".
+	// Hallucinated tool names get a self-correctable answer, not a bare error.
 	toolResult = ts.a.augmentUnknownToolResult(toolResult)
 	if ts.sanitizedToolCalls[result.ToolCallID] {
 		toolResult.Content = "Tool call failed: arguments were not valid JSON. Please check your tool call format and try again."

@@ -2,12 +2,16 @@ package turnstep
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"charm.land/fantasy"
 	"github.com/stretchr/testify/require"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -143,6 +147,109 @@ func TestPersistFailureFinishNilStoreFallsBackToPlainUpdate(t *testing.T) {
 	got, err := msgs.Get(ctx, snap.ID)
 	require.NoError(t, err)
 	require.NotNil(t, got.FinishPart())
+}
+
+func TestHandleStreamFailureParkOutcomePersistsToolUseWithoutFailureResult(t *testing.T) {
+	t.Parallel()
+	const (
+		owner      = "park-outcome-turnstep"
+		toolCallID = "parked-ask-call"
+		toolInput  = `{"question":"which option?"}`
+	)
+	_, msgs, _, ctx := newPersistTestEnv(t, owner)
+	parked := &agentcall.ParkOutcome{Depth: 2, Sequence: 7}
+	normalized := NormalizeTurnError(parked)
+	require.Same(t, parked, normalized, "normalization must not rewrite a park outcome")
+	assistant, err := msgs.Create(ctx, owner, message.CreateMessageParams{
+		Role: message.Assistant,
+		Parts: []message.ContentPart{message.ToolCall{
+			ID: toolCallID, Name: "ask_question", Input: toolInput, Finished: false,
+		}},
+	})
+	require.NoError(t, err)
+	assistantPtr := &assistant
+
+	handler := &TurnFailureHandler{
+		Call:        agentcall.SessionAgentCall{SessionID: owner},
+		Ctx:         ctx,
+		Messages:    msgs,
+		SessionLock: &sync.Mutex{},
+		Assistant:   &assistantPtr,
+	}
+	result, nextCall, continued, gotErr := handler.HandleStreamFailure(nil, parked, true)
+	require.Same(t, parked, gotErr, "parking must preserve the original error even after a user message was created")
+	require.Nil(t, result)
+	require.Equal(t, agentcall.SessionAgentCall{}, nextCall)
+	require.False(t, continued, "parking must not request a provider continuation")
+
+	persisted, err := msgs.List(ctx, owner)
+	require.NoError(t, err)
+	require.Len(t, persisted, 1, "parking must not create a failure tool-result row")
+	gotAssistant := persisted[0]
+	require.Equal(t, message.Assistant, gotAssistant.Role)
+	require.Equal(t, []message.ToolCall{{ID: toolCallID, Name: "ask_question", Input: toolInput, Finished: true}}, gotAssistant.ToolCalls())
+	finish := gotAssistant.FinishPart()
+	require.NotNil(t, finish)
+	require.Equal(t, message.FinishReasonToolUse, finish.Reason)
+	require.Empty(t, finish.Message)
+	require.Empty(t, finish.Details)
+	require.Empty(t, gotAssistant.ToolResults())
+
+	// Once the external answer arrives, the exact prompt-conversion component
+	// used by the next provider step must see assistant tool-use followed by
+	// the matching tool-role answer, not a synthetic failure result.
+	_, err = msgs.Create(ctx, owner, message.CreateMessageParams{
+		Role:  message.Tool,
+		Parts: []message.ContentPart{message.ToolResult{ToolCallID: toolCallID, Name: "ask_question", Content: `"blue"`}},
+	})
+	require.NoError(t, err)
+	persisted, err = msgs.List(ctx, owner)
+	require.NoError(t, err)
+	history, _ := (sessionprompt.PromptComponent{IsSubAgent: true}).PreparePrompt(persisted, nil, "")
+	require.Len(t, history, 2)
+	require.Equal(t, fantasy.MessageRoleAssistant, history[0].Role)
+	require.Equal(t, fantasy.MessageRoleTool, history[1].Role)
+	toolCall, ok := history[0].Content[0].(fantasy.ToolCallPart)
+	require.True(t, ok)
+	require.Equal(t, toolCallID, toolCall.ToolCallID)
+	toolResult, ok := history[1].Content[0].(fantasy.ToolResultPart)
+	require.True(t, ok)
+	require.Equal(t, toolCallID, toolResult.ToolCallID)
+}
+
+type failingUpdateMessages struct{ message.Service }
+
+func (failingUpdateMessages) Update(context.Context, message.Message) error {
+	return errors.New("update refused")
+}
+
+// A park whose tool-use finish cannot be persisted must not be reported as a
+// park: the history would lack the finish the later tool-role answer needs.
+// Revert check: logging the update error and returning the park outcome again
+// makes errors.As(*ParkOutcome) succeed and fails this test.
+func TestHandleStreamFailureParkOutcomeFailsClosedWhenFinishNotPersisted(t *testing.T) {
+	t.Parallel()
+	const owner = "park-outcome-persist-fail"
+	_, msgs, _, ctx := newPersistTestEnv(t, owner)
+	assistant, err := msgs.Create(ctx, owner, message.CreateMessageParams{
+		Role:  message.Assistant,
+		Parts: []message.ContentPart{message.ToolCall{ID: "call-1", Name: "ask_question", Input: `{"question":"q"}`}},
+	})
+	require.NoError(t, err)
+	assistantPtr := &assistant
+	handler := &TurnFailureHandler{
+		Call:        agentcall.SessionAgentCall{SessionID: owner},
+		Ctx:         ctx,
+		Messages:    failingUpdateMessages{Service: msgs},
+		SessionLock: &sync.Mutex{},
+		Assistant:   &assistantPtr,
+	}
+	_, _, continued, gotErr := handler.HandleStreamFailure(nil, &agentcall.ParkOutcome{Depth: 1, Sequence: 1}, false)
+	require.Error(t, gotErr)
+	var parked *agentcall.ParkOutcome
+	require.False(t, errors.As(gotErr, &parked), "an unpersisted park must not look like a park")
+	require.ErrorContains(t, gotErr, "update refused")
+	require.False(t, continued)
 }
 
 // A message with reaction content that is NOT awaiting an answer takes the

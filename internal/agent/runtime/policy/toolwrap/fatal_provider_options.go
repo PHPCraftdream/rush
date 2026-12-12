@@ -35,8 +35,17 @@ func (c *FatalToolCollector) Record(err error) {
 	}
 }
 
-// Take returns and clears the recorded error, so a stall-retried attempt
-// starts clean.
+// Current returns the recorded error without clearing it.
+func (c *FatalToolCollector) Current() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+// Take returns and clears the recorded error, so a stall-retried attempt starts clean.
 func (c *FatalToolCollector) Take() error {
 	if c == nil {
 		return nil

@@ -309,3 +309,33 @@ func TestCodexWebSocketCancellationClosesPeerWithoutReplay(t *testing.T) {
 		t.Fatal("cancellation did not close peer")
 	}
 }
+
+func TestCodexWebSocketStillCurrentClassifiesRotationAndPolicy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+	source := newTestSource()
+	manager := nettransport.NewResponsesWSManager(t.Context(), 2)
+	t.Cleanup(func() { _ = manager.Close() })
+	current := WebSocketPolicy{Transport: WebSocketTransportAuto, NetworkIdentity: "net-1"}
+	p, err := NewWithSource(newCodexTestClient(server), source, WebSocketOptions{
+		Manager: websocketCodexTestManager{manager}, EncodeFrame: nettransport.ResponsesWSCodexFullFrame,
+		endpoint: strings.Replace(server.URL, "http://", "ws://", 1),
+		Current:  func() (WebSocketPolicy, error) { return current, nil },
+	})
+	require.NoError(t, err)
+	model, err := p.LanguageModel(t.Context(), "gpt-5-codex")
+	require.NoError(t, err)
+	lm := model.(*languageModel)
+	token, ok := source.Current()
+	require.True(t, ok)
+	request := lm.webSocketConnectionOptions(lm.provider.websocket, current, token, "conv", "agent")
+	require.True(t, request.StillCurrent(), "a matching policy is current")
+	require.True(t, request.CredentialCurrent(), "the credential validity callback reports the live token current")
+	source.set(rotatedToken(), true)
+	require.True(t, request.StillCurrent(), "credential token rotation alone is credential-only, not a policy change")
+	require.False(t, request.CredentialCurrent(), "the credential validity callback reports the rotated token revoked")
+	current = WebSocketPolicy{Transport: WebSocketTransportHTTP, NetworkIdentity: "net-1"}
+	require.False(t, request.StillCurrent(), "a transport change is a policy change")
+	current = WebSocketPolicy{Transport: WebSocketTransportAuto, NetworkIdentity: "net-2"}
+	require.False(t, request.StillCurrent(), "a network-identity change is a policy change")
+}
