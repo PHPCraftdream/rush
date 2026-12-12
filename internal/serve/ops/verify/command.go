@@ -29,8 +29,10 @@ func NewCommand() *cobra.Command {
 		Use: "verify", Short: "Verify a worktree", SilenceErrors: true, SilenceUsage: true,
 		Long: `Group for worktree verification commands.
 
-Subcommand: guards [path] — runs the repository's guard checks against a
-directory and prints the guard envelope (see "rush verify guards --help").`,
+Subcommands: guards [path] — runs the repository's guard checks against a
+directory and prints the guard envelope (see "rush verify guards --help");
+tree <directory> — reports tracked directory capacity, ratchet state and
+file allowances (see "rush verify tree --help").`,
 	}
 	guards := &cobra.Command{
 		Use: "guards [path]", Short: "Check repository guard rules", Args: cobra.MaximumNArgs(1),
