@@ -730,10 +730,10 @@ tests touched:
 
 | Fix | Source evidence (before → after) | Test |
 |---|---|---|
-| providers show Long | providers.go:122-126 (Long absent → added; verified vs masked api_key + --json branch) | providers_show_grep_long_test.go TestProvidersShowLong_DescribesMaskingAndJSON |
-| providers grep Long | providers.go:270-274 (Long absent → added; verified vs matchesGrep + matched==0 stderr notice) | providers_show_grep_long_test.go TestProvidersGrepLong_DescribesFilterAndListTable |
+| providers show Long | providers.go:122-126 (Long absent → added; verified vs masked api_key + --json branch) | providers_grep_test.go:163-169 TestProvidersShowLong_DescribesMaskingAndJSON (folded from the since-deleted providers_show_grep_long_test.go; assertions verified in the current tree) |
+| providers grep Long | providers.go:270-274 (Long absent → added; verified vs matchesGrep + matched==0 stderr notice) | providers_grep_test.go:171-181 TestProvidersGrepLong_DescribesFilterAndListTable (folded from the since-deleted providers_show_grep_long_test.go by commit 3aeecedc2, dir-files guard; assertions verified in the current tree) |
 | logs path Long | logs_path.go:16-20 (Long absent → added; verified vs RunE path/size/does-not-exist output) | logs_path_help_test.go TestLogsPathLong_DescribesPathSizeAndMissingFile |
-| lock list Long | execute.go:304-306 (Long absent → added; verified vs holder/quarantined/waiter output rows) | lock_list_long_test.go TestLockListLong_DescribesHoldersAndReadOnly |
+| lock list Long | execute.go:304-306 (Long absent → added; verified vs holder/quarantined/waiter output rows) | root_help_datadir_test.go:208-216 TestLockListLong_DescribesHoldersAndReadOnly |
 | batch run Short | batch_cli.go:35 (Short absent → `Run a batch spec in this process and wait for it`) | batch_cli_help_test.go TestBatchSubcommandsHaveShort |
 | batch show Short | batch_cli.go:49 (Short absent → `Show the current node tree for a batch root`) | batch_cli_help_test.go TestBatchSubcommandsHaveShort |
 | batch add Short | batch_cli.go:52 (Short absent → `Add items to a batch from inside its owner process`) | batch_cli_help_test.go TestBatchSubcommandsHaveShort |
@@ -965,5 +965,4 @@ was observed in the current tree):
   `NewStopCommand().Long` (348) and requires three Contains strings
   (350-353): "Setting or lifting a stop defaults to the global scope",
   "--local targets", "the current workspace".
-- Open (backlog): the test file count in this ledger's earlier sections says
-  12; the tree holds 13 new test files. UNRESOLVED.
+- Open (backlog): the test file count in this ledger's earlier sections says 12; the tree holds 13 new test files. UNRESOLVED. Follow-up (2026-12-12): commit e582d69df added 13 test files and commit 3aeecedc2 deleted 5 of them; the source of the "12" figure was not located, so this note remains open.
