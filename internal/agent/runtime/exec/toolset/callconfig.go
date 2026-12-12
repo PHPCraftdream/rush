@@ -35,7 +35,7 @@ import (
 
 // workerToolNames is the worker sub-agent toolset layering base
 // (moved from internal/agent/coordinator_tools.go).
-var workerToolNames = modelkit.WorkerToolNames()
+var workerToolNames = slices.Clone(modelkit.WorkerToolNames())
 
 // orchestratorStrippedToolNames are REMOVED from the top-level coder's
 // AllowedTools when workerSubAgentActive(cfg) is true (worker configured AND

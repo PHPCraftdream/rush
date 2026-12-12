@@ -79,3 +79,30 @@ func TestUnknownBatchCutoverFactsHeldQuestionsFailSafe(t *testing.T) {
 	require.ErrorIs(t, err, ErrBatchFactsUnavailable)
 	require.Equal(t, []sessionnotice.PendingNoticeDebt{{Kind: session.NoticeKindChildQuestion}}, live)
 }
+
+// The sentinel is an immutable typed-string constant: two unavailable reads
+// yield the identical sentinel value, and a copy of the sentinel into an
+// error interface (exactly how the public root alias in
+// internal/agent/agent_codex_recovery.go is initialized from this leaf)
+// keeps errors.Is identity with fresh reads. Being a constant, any attempt
+// to reassign `ErrBatchFactsUnavailable` fails to compile, so the classic
+// drift bug (leaf var reassigned while a root copy still matches the old
+// value) cannot occur.
+func TestBatchFactsUnavailableSentinelStable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// rootAlias is initialized by copy-by-value into an error interface,
+	// mirroring the root package's alias assignment.
+	rootAlias := error(ErrBatchFactsUnavailable)
+
+	_, err1 := UnknownBatchCutoverFacts{}.CaptureVisibleDebt(ctx, "o")
+	_, err2 := UnknownBatchCutoverFacts{}.CaptureVisibleDebt(ctx, "o")
+	require.ErrorIs(t, err1, ErrBatchFactsUnavailable)
+	require.ErrorIs(t, err2, ErrBatchFactsUnavailable)
+	require.Equal(t, err1, err2, "both reads yield the identical sentinel value")
+
+	require.ErrorIs(t, err1, rootAlias, "fresh read matches the root-alias copy")
+	require.ErrorIs(t, err2, rootAlias)
+	require.ErrorIs(t, rootAlias, ErrBatchFactsUnavailable, "root alias matches the leaf sentinel")
+}

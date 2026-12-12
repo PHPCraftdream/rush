@@ -18,8 +18,8 @@ type runnerPublication struct {
 	request    *runnerRequest
 	answer     runnerAnswer
 	fenced     []fencedReply
-	// undo is the Add event's Engine checkpoint (nil for other events): a
-	// failed storage commit restores it before the fault is published.
+	// undo is the Engine checkpoint taken before this event: a failed storage
+	// commit restores it before the fault is published.
 	undo *engineCheckpoint
 }
 
@@ -132,8 +132,8 @@ func (r *Runner) commit(t Transition) string {
 }
 
 // applyDurable captures a publication at acceptance, before later Engine
-// inputs. undo is the Add event's Engine checkpoint, attached to the
-// publication so a failed commit can restore the pre-Add Engine state.
+// inputs. undo is the pre-event checkpoint attached to the publication so a
+// failed storage commit can restore the Engine state exactly.
 func (r *Runner) applyDurable(t Transition, undo *engineCheckpoint) (Transition, error) {
 	// Detach the PARK phase deltas from the Engine's transition slice: a
 	// delayed durable commit must never observe a caller mutating the
@@ -638,6 +638,7 @@ func (p *commitProgress) fault(kind string, tr Transition, budget time.Duration,
 type engineCheckpoint struct {
 	sequence, token                     uint64
 	active, cursor, pendingDue, defByte int
+	liveParkStates, pendingResumeCount  int
 	closing, final                      bool
 	known, released                     map[ID]bool
 	groups                              map[string]int
@@ -689,15 +690,17 @@ func copyTreeNode(n *treeNode, m map[*treeNode]*treeNode) *treeNode {
 }
 
 // checkpoint captures the complete Engine state (see engineCheckpoint).
-// Every field an Add or a park-capable event can advance (sequence, token,
-// active, cursor, pendingDue, defBytesPending, groups, generation, blocked,
-// roots/live/logicLive, pending/ready queues, nodes, the whole node forest,
-// closing/final and the known/released maps) is captured.
+// Every field an Add or a park-capable event can advance, including the O(1)
+// live park-state and pending-resume counts, is captured for exact durable-fault rollback.
 func (e *Engine) checkpoint() *engineCheckpoint {
+	if e.checkpointProbe != nil {
+		e.checkpointProbe()
+	}
 	m := make(map[*treeNode]*treeNode, len(e.nodes))
 	cp := &engineCheckpoint{
 		sequence: e.sequence, token: e.token, active: e.active, cursor: e.cursor,
 		pendingDue: e.pendingDue, defByte: e.defBytesPending,
+		liveParkStates: e.liveParkStates, pendingResumeCount: e.pendingResumeCount,
 		closing: e.closing, final: e.final,
 		known: make(map[ID]bool, len(e.known)), released: make(map[ID]bool, len(e.released)),
 		groups: make(map[string]int, len(e.groups)), generation: make(map[string]uint64, len(e.generation)),
@@ -765,4 +768,6 @@ func (cp *engineCheckpoint) restore(e *Engine) {
 	e.groups, e.generation, e.blocked = cp.groups, cp.generation, cp.blocked
 	e.roots, e.live, e.logicLive = cp.roots, cp.live, cp.logicLive
 	e.pending, e.ready, e.nodes = cp.pending, cp.ready, cp.nodes
+	e.liveParkStates = cp.liveParkStates
+	e.pendingResumeCount = cp.pendingResumeCount
 }

@@ -167,6 +167,7 @@ func TestWorktreeRemoveDirtyForceSucceeds(t *testing.T) {
 func TestWorktreeRemoveLiveLockInMainDataDir(t *testing.T) {
 	// Revert-check: drop the live-session refusal and removal yanks the
 	// worktree out from under a running session, corrupting the run.
+	// The shared main store needs the BARE kill command (no --data-dir).
 	main := makeWorktreeTestRepo(t)
 	wtAddWorktree(t, main, "task-a")
 	dataDir := filepath.Join(main, ".rush")
@@ -175,6 +176,8 @@ func TestWorktreeRemoveLiveLockInMainDataDir(t *testing.T) {
 	_, err = wtRunRemove(t, main, "task-a", nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "task-a")
+	require.Contains(t, err.Error(), "rush sessions kill task-a")
+	require.NotContains(t, err.Error(), "--data-dir")
 	// --force must NOT bypass the live-run refusal.
 	_, err = wtRunRemove(t, main, "task-a", map[string]string{"force": "true"})
 	require.Error(t, err)
@@ -202,6 +205,130 @@ func TestWorktreeRemoveLiveLockInLocalStore(t *testing.T) {
 	require.NoError(t, lock.Release())
 	_, err = wtRunRemove(t, main, "task-a", nil)
 	require.NoError(t, err)
+}
+
+// wtListRowForSlug runs `rush worktree list` in main and returns the
+// row whose SLUG is slug split into fields (a missing row fails the test).
+func wtListRowForSlug(t *testing.T, main, slug string) []string {
+	t.Helper()
+	wtRegisterCwdFlag(t, worktreeListCmd, main)
+	var out bytes.Buffer
+	worktreeListCmd.SetOut(&out)
+	worktreeListCmd.SetErr(&out)
+	worktreeListCmd.SetContext(t.Context())
+	require.NoError(t, runWorktreeList(worktreeListCmd, nil))
+	for _, line := range strings.Split(out.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && fields[0] == slug {
+			return fields
+		}
+	}
+	t.Fatalf("worktree list output has no row for %s:\n%s", slug, out.String())
+	return nil
+}
+
+// wtListSessionColumn runs `rush worktree list` in main and returns the
+// SESSION field of the row whose SLUG is slug ("" is never returned: a
+// missing row fails the test).
+func wtListSessionColumn(t *testing.T, main, slug string) string {
+	t.Helper()
+	fields := wtListRowForSlug(t, main, slug)
+	return fields[2]
+}
+
+// wtListKillColumnHasDataDir reports whether the KILL column of the row
+// whose SLUG is slug names `rush sessions kill <slug> --data-dir
+// <dataDir>` (exact absolute path).
+func wtListKillColumnHasDataDir(t *testing.T, main, slug, dataDir string) bool {
+	t.Helper()
+	fields := wtListRowForSlug(t, main, slug)
+	want := "rush sessions kill " + slug + " --data-dir " + dataDir
+	// Tab cells contain spaces, so rejoin the KILL column fields.
+	return strings.Contains(strings.Join(fields[3:], " "), want)
+}
+
+func TestWorktreeRemoveLiveLockInIsolatedStore(t *testing.T) {
+	// Revert-check: bypass the isolated-store probing branch in
+	// worktreeLiveSession (the branch guarded by locksDirExists on
+	// IsolatedWorktreeStorePath) and a run using --isolated-store becomes
+	// invisible: list reports "-" while the lock is held, and removal —
+	// even with --force — succeeds under the live run.
+	main := makeWorktreeTestRepo(t)
+	slug := "task-a"
+	wtAddWorktree(t, main, slug)
+	isoData := IsolatedWorktreeStorePath(main, slug)
+	lock, err := sessionlock.TryAcquireSessionLock(isoData, slug)
+	require.NoError(t, err)
+	require.Equal(t, slug, wtListSessionColumn(t, main, slug))
+	require.True(t, wtListKillColumnHasDataDir(t, main, slug, isoData))
+	_, err = wtRunRemove(t, main, slug, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), slug)
+	// The isolated refusal must name the isolated --data-dir kill command.
+	require.Contains(t, err.Error(), "rush sessions kill "+slug+" --data-dir "+isoData)
+	// --force must NOT bypass the live-run refusal.
+	_, err = wtRunRemove(t, main, slug, map[string]string{"force": "true"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), slug)
+	require.NoError(t, lock.Release())
+	require.Equal(t, "-", wtListSessionColumn(t, main, slug))
+	_, err = wtRunRemove(t, main, slug, nil)
+	require.NoError(t, err)
+}
+
+func TestWorktreeKillCommandQuotesSpacePath(t *testing.T) {
+	// Revert-check: make wtQuoteDataPath return the path unquoted for
+	// ALL paths (the pre-fix behavior) and the quoted assertions below
+	// fail — a data path with a space is not copy/pasteable as a shell
+	// command line.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	main := filepath.Join(base, "main repo")
+	require.NoError(t, os.MkdirAll(main, 0o755))
+	wtTestGitRun(t, main, "init", "-q")
+	wtTestGitRun(t, main, "config", "user.email", "test@example.com")
+	wtTestGitRun(t, main, "config", "user.name", "test")
+	require.NoError(t, os.WriteFile(filepath.Join(main, "README.md"), []byte("x\n"), 0o644))
+	wtTestGitRun(t, main, "add", ".")
+	wtTestGitRun(t, main, "commit", "-q", "-m", "init")
+	require.Contains(t, main, " ")
+
+	slug := "task-a"
+	wtAddWorktree(t, main, slug)
+	isoData := IsolatedWorktreeStorePath(main, slug)
+	quoted := `--data-dir "` + isoData + `"`
+	lock, err := sessionlock.TryAcquireSessionLock(isoData, slug)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, lock.Release()) }()
+
+	// Remove refusal names the isolated kill command with the QUOTED path.
+	_, err = wtRunRemove(t, main, slug, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "rush sessions kill "+slug+" "+quoted)
+	// --force must NOT bypass the live-run refusal.
+	_, err = wtRunRemove(t, main, slug, map[string]string{"force": "true"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), quoted)
+
+	// The list KILL column carries the same quoted path.
+	fields := wtListRowForSlug(t, main, slug)
+	kill := strings.Join(fields[3:], " ")
+	require.Contains(t, kill, "rush sessions kill "+slug+" "+quoted)
+}
+
+func TestWorktreeRemoveNoIsolatedStoreUnchanged(t *testing.T) {
+	// Revert-check: isolated-store probing must not fire when no isolated
+	// store exists — it must neither fail the probe nor create
+	// <mainRoot>/.rush/agent-dbs as a side effect of probing.
+	main := makeWorktreeTestRepo(t)
+	slug := "task-a"
+	wtAddWorktree(t, main, slug)
+	require.Equal(t, "-", wtListSessionColumn(t, main, slug))
+	_, err := wtRunRemove(t, main, slug, nil)
+	require.NoError(t, err)
+	_, statErr := os.Stat(filepath.Join(main, ".rush", "agent-dbs"))
+	require.True(t, os.IsNotExist(statErr),
+		"probing must not create the isolated store directory")
 }
 
 func TestWorktreeRemoveUnknownSlug(t *testing.T) {
@@ -262,7 +389,8 @@ func TestWorktreeListOutput(t *testing.T) {
 
 func TestWorktreeListLiveSession(t *testing.T) {
 	// Revert-check: break the SESSION column probing and an operator
-	// removes a worktree believing no run is live.
+	// removes a worktree believing no run is live. The shared main store
+	// must show the bare kill command (no --data-dir) in the KILL column.
 	main := makeWorktreeTestRepo(t)
 	wtAddWorktree(t, main, "task-a")
 	dataDir := filepath.Join(main, ".rush")
@@ -275,6 +403,12 @@ func TestWorktreeListLiveSession(t *testing.T) {
 	worktreeListCmd.SetContext(t.Context())
 	require.NoError(t, runWorktreeList(worktreeListCmd, nil))
 	require.Contains(t, out.String(), "task-a")
+	fields := wtListRowForSlug(t, main, "task-a")
+	// Tab cells contain spaces, so rejoin the KILL column fields.
+	kill := strings.Join(fields[3:], " ")
+	require.True(t, strings.HasPrefix(kill, "rush sessions kill task-a"),
+		"KILL column should name the bare kill command, got %q", kill)
+	require.NotContains(t, kill, "--data-dir")
 }
 
 func TestWorktreeSlugOf(t *testing.T) {
