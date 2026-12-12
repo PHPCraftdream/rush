@@ -389,6 +389,8 @@ func TestRunQueuedCallReturnsTheResultAfterAConfirmedHandoff(t *testing.T) {
 	got, err := component.RunFinalizationQueuedCall(runCtx, "row-handed", data, queuePassThroughRebuild, queueDriverRun(driver))
 	require.NoError(t, err)
 	require.Same(t, want, got, "a run whose ownership handoff was confirmed returns its own result")
+	// One confirmed handoff executes the admitted call exactly once, without retrying or skipping it.
+	require.EqualValues(t, 1, driver.runs.Load())
 	// A confirmed handoff skips ReleaseExclusive entirely (the hold cancel
 	// owns the teardown) and admits through exactly two shutdown probes,
 	// one reservation and one reserved-ownership wrap.

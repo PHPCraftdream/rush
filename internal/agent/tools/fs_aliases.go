@@ -229,5 +229,3 @@ func EditReplacementErrorResponse(err error, readRefreshed bool) fantasy.ToolRes
 func ViewAfterAnchorSeam(ctx context.Context, seam func(*toolcore.ReadAnchor)) context.Context {
 	return fs.ViewAfterAnchorSeam(ctx, seam)
 }
-
-var ErrEditOldStringNotFound, ErrEditMultipleMatches = fs.ErrEditOldStringNotFound, fs.ErrEditMultipleMatches
