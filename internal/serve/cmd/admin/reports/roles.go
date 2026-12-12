@@ -13,10 +13,109 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type customRoleView struct {
+// CustomRoleView is one row of `rush roles list`: the role name, the scope
+// its effective definition comes from, and the definition itself. Exported
+// so `rush models state` can reuse the exact same reader and precedence
+// resolution instead of reimplementing scope merging.
+type CustomRoleView struct {
 	Name   string            `json:"name"`
 	Source string            `json:"source"`
 	Role   config.CustomRole `json:"role"`
+}
+
+// customRoleView is the original unexported name, kept as an alias for
+// existing callers/references in this package's tests.
+type customRoleView = CustomRoleView
+
+// EffectiveCustomRoleViews resolves the effective merged custom-role set
+// (workspace over global) plus, for every role, whether its effective
+// definition comes from local, global, or was inherited — the same reader
+// and precedence `rush roles list`/`rush roles show` use, so `rush models
+// state` never grows a second, drifting copy of scope precedence. Views are
+// sorted by role name.
+func EffectiveCustomRoleViews(store *config.ConfigStore) ([]CustomRoleView, error) {
+	global, local, err := ScopedCustomRoles(store)
+	if err != nil {
+		return nil, err
+	}
+	roles := store.Config().Roles
+	views := make([]CustomRoleView, 0, len(roles))
+	for name, role := range roles {
+		source := "inherited"
+		switch {
+		case local[name].Model != "" && reflect.DeepEqual(local[name], role):
+			source = "local"
+		case global[name].Model != "" && reflect.DeepEqual(global[name], role):
+			source = "global"
+		}
+		views = append(views, CustomRoleView{Name: name, Source: source, Role: role})
+	}
+	slices.SortFunc(views, func(a, b CustomRoleView) int {
+		if a.Name < b.Name {
+			return -1
+		}
+		if a.Name > b.Name {
+			return 1
+		}
+		return 0
+	})
+	return views, nil
+}
+
+// customRoleViewsAtScope builds views for one explicit scope's definitions;
+// the source is always that scope.
+func customRoleViewsAtScope(store *config.ConfigStore, scope config.Scope) ([]CustomRoleView, error) {
+	roles, err := store.CustomRolesForScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	views := make([]CustomRoleView, 0, len(roles))
+	for name, role := range roles {
+		views = append(views, CustomRoleView{Name: name, Source: scope.String(), Role: role})
+	}
+	sortCustomRoleViews(views)
+	return views, nil
+}
+
+// filterCustomRoleViews keeps only the named role.
+func filterCustomRoleViews(views []CustomRoleView, name string) []CustomRoleView {
+	filtered := make([]CustomRoleView, 0, 1)
+	for _, view := range views {
+		if view.Name == name {
+			filtered = append(filtered, view)
+		}
+	}
+	return filtered
+}
+
+func sortCustomRoleViews(views []CustomRoleView) {
+	slices.SortFunc(views, func(a, b CustomRoleView) int {
+		if a.Name < b.Name {
+			return -1
+		}
+		if a.Name > b.Name {
+			return 1
+		}
+		return 0
+	})
+}
+
+// ScopedCustomRoles returns the custom roles defined at each scope; the
+// local map is empty when no workspace config exists (same guard `rush
+// roles list` applies).
+func ScopedCustomRoles(store *config.ConfigStore) (global, local map[string]config.CustomRole, err error) {
+	local = map[string]config.CustomRole{}
+	global, err = store.CustomRolesForScope(config.ScopeGlobal)
+	if err != nil {
+		return nil, nil, err
+	}
+	if store.HasWorkspaceConfig() {
+		local, err = store.CustomRolesForScope(config.ScopeWorkspace)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return global, local, nil
 }
 
 func newRolesCmd() *cobra.Command {
@@ -39,6 +138,10 @@ func newRolesCmd() *cobra.Command {
 		},
 		&cobra.Command{
 			Use: "show <name>", Short: "Show a custom role", Args: cobra.ExactArgs(1), RunE: runCustomRolesRead,
+			// Only `show` may fail on a missing name; silencing here keeps the
+			// error path of every other roles command untouched while the failed
+			// show still returns its error and prints no flag usage dump.
+			SilenceUsage: true, SilenceErrors: true,
 			Long: "Print one custom role by exact name — its model, tools restriction and effective scope.\nFails when the role is not configured.",
 		},
 		&cobra.Command{
@@ -158,7 +261,7 @@ func printCustomRoleAtScope(cmd *cobra.Command, store *config.ConfigStore, scope
 	if !exists {
 		return fmt.Errorf("custom role %q is not defined at %s scope", name, scope)
 	}
-	return printCustomRoleViews(cmd, []customRoleView{{Name: name, Source: scope.String(), Role: role}}, true)
+	return printCustomRoleViews(cmd, []CustomRoleView{{Name: name, Source: scope.String(), Role: role}}, true)
 }
 
 func runCustomRolesRead(cmd *cobra.Command, args []string) error {
@@ -176,52 +279,43 @@ func runCustomRolesRead(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	explicit := cmd.Flags().Changed("scope") || cmd.Flags().Changed("global") || cmd.Flags().Changed("local")
-	roles := store.Config().Roles
-	local := map[string]config.CustomRole{}
-	global := map[string]config.CustomRole{}
+	var views []CustomRoleView
 	if explicit {
-		roles, err = store.CustomRolesForScope(scope)
+		views, err = customRoleViewsAtScope(store, scope)
+		if err == nil && len(args) != 0 {
+			views = filterCustomRoleViews(views, args[0])
+		}
 	} else {
-		global, err = store.CustomRolesForScope(config.ScopeGlobal)
-		if err == nil && store.HasWorkspaceConfig() {
-			local, err = store.CustomRolesForScope(config.ScopeWorkspace)
+		// Same resolver/reader as `rush models state`: per-role source of
+		// local/global/inherited from the merged definitions.
+		views, err = EffectiveCustomRoleViews(store)
+		if err == nil && len(args) != 0 {
+			views = filterCustomRoleViews(views, args[0])
 		}
 	}
 	if err != nil {
 		return err
 	}
-	views := make([]customRoleView, 0, len(roles))
-	for name, role := range roles {
-		if len(args) != 0 && name != args[0] {
-			continue
-		}
-		source := "inherited"
-		switch {
-		case explicit:
-			source = scope.String()
-		case local[name].Model != "" && reflect.DeepEqual(local[name], role):
-			source = "local"
-		case global[name].Model != "" && reflect.DeepEqual(global[name], role):
-			source = "global"
-		}
-		views = append(views, customRoleView{Name: name, Source: source, Role: role})
-	}
 	if len(args) != 0 && len(views) == 0 {
 		return fmt.Errorf("custom role %q is not configured", args[0])
 	}
-	slices.SortFunc(views, func(a, b customRoleView) int {
-		if a.Name < b.Name {
-			return -1
-		}
-		if a.Name > b.Name {
-			return 1
-		}
-		return 0
-	})
 	return printCustomRoleViews(cmd, views, len(args) != 0)
 }
 
-func printCustomRoleViews(cmd *cobra.Command, views []customRoleView, single bool) error {
+// CustomRoleRestrictionSummary is the single source of the restriction
+// wording shared by `rush roles list` and `rush models state`: "unrestricted
+// within existing permissions" when the role has no tools field, otherwise
+// the JSON pattern list (an empty list means no tools at all). json.Marshal
+// of a []string cannot fail.
+func CustomRoleRestrictionSummary(role config.CustomRole) string {
+	if role.Tools == nil {
+		return "unrestricted within existing permissions"
+	}
+	encoded, _ := json.Marshal(*role.Tools)
+	return string(encoded)
+}
+
+func printCustomRoleViews(cmd *cobra.Command, views []CustomRoleView, single bool) error {
 	jsonOutput, _ := cmd.Flags().GetBool("json")
 	if jsonOutput {
 		if single {
@@ -230,14 +324,7 @@ func printCustomRoleViews(cmd *cobra.Command, views []customRoleView, single boo
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(views)
 	}
 	for _, view := range views {
-		tools := "unrestricted within existing permissions"
-		if view.Role.Tools != nil {
-			encoded, err := json.Marshal(*view.Role.Tools)
-			if err != nil {
-				return err
-			}
-			tools = string(encoded)
-		}
+		tools := CustomRoleRestrictionSummary(view.Role)
 		model := view.Role.Provider + "/" + view.Role.Model
 		if view.Role.ReasoningEffort != "" || view.Role.ServiceTier != "" {
 			model += "@" + modelatoms.EffortWithTier(view.Role.ReasoningEffort, view.Role.ServiceTier)
