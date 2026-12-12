@@ -323,11 +323,8 @@ func (r *Runner) apply(e Event) (Transition, error) {
 		r.mu.Unlock()
 		return Transition{}, ErrClosed
 	}
-	// An Add — or any event whose Apply can emit park deltas (a park input,
-	// or Settled/StartRejected/Stop/Deadline/CapacityAvailable/Release/
-	// HostClosing on a parked or resume-pending leaf) — checkpoints the whole
-	// Engine so a failed storage commit can undo it exactly like Add
-	// (runner_commit.go engineCheckpoint, D2 fence).
+	// Skipping ordinary no-live-park undo reverts to pre-D2 (only Add carried undo), safe because failed commits irrecoverably fault the Runner;
+	// Add, park inputs, pending resume, and listed live-park lifecycle events stay checkpointed.
 	var undo *engineCheckpoint
 	if r.commitHook != nil && r.parkCheckpointEvent(e) {
 		undo = r.engine.checkpoint()
@@ -457,19 +454,26 @@ func (r *Runner) apply(e Event) (Transition, error) {
 	return t, nil
 }
 
-// parkCheckpointEvent reports whether the event's Apply can emit park
-// deltas (or admit a deferred continuation), so a durable commit fault must
-// roll the Engine back exactly as for Add (D2 fence).
+// parkCheckpointEvent reports the exact checkpoint boundary for a durable
+// commit: Add and every park input always checkpoint; a pending resume makes
+// every event checkpoint; the listed park-capable lifecycle events checkpoint
+// iff liveParkStates is nonzero. Without either condition, ordinary events need
+// no undo because commit failure irrecoverably faults the Runner (Add retains
+// its pre-D2 rollback contract).
 func (r *Runner) parkCheckpointEvent(e Event) bool {
-	if e.Type == EventAdd || isParkEvent(e.Type) || r.engine.parkResumePending() {
+	if e.Type == EventAdd || isParkEvent(e.Type) {
+		return true
+	}
+	if r.engine.parkResumePending() {
 		return true
 	}
 	switch e.Type {
 	case EventSettled, EventStartRejected, EventStopRequested, EventDeadlineExpired,
 		EventCapacityAvailable, EventRelease, EventHostClosing:
-		return true
+		return r.engine.liveParkStates > 0
+	default:
+		return false
 	}
-	return false
 }
 
 // armNodeDeadline re-arms the absolute item deadline for a parked leaf whose

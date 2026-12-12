@@ -101,8 +101,20 @@ func TestGenerateTitle_AbandonedFallbackDoesNotClobberLaterTitle(t *testing.T) {
 
 	requestStarted := make(chan struct{})
 	proceed := make(chan struct{})
+	started := false
+	done := make(chan struct{})
 	smartSrv := handshakeFailSSEServer(requestStarted, proceed)
-	t.Cleanup(smartSrv.Close)
+	t.Cleanup(func() {
+		select {
+		case <-proceed:
+		default:
+			close(proceed)
+		}
+		smartSrv.Close()
+		if started {
+			<-done
+		}
+	})
 	smartProvider, err := openaicompat.New(
 		openaicompat.WithBaseURL(smartSrv.URL),
 		openaicompat.WithAPIKey("probe"),
@@ -128,7 +140,7 @@ func TestGenerateTitle_AbandonedFallbackDoesNotClobberLaterTitle(t *testing.T) {
 	}).(*sessionAgent)
 	require.True(t, ok, "test relies on the concrete *sessionAgent to call the unexported generateTitle directly")
 
-	done := make(chan struct{})
+	started = true
 	go func() {
 		defer close(done)
 		// context.Background(), mirroring the detached genCtx a truly

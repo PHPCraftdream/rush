@@ -259,10 +259,10 @@ func TestInstalledFallbackGuidanceDistinguishesContextCapacityFromQuota(t *testi
 				require.Contains(t, fallback, "When a cron was armed, the scheduled cron owns the reopen decision; with no cron (hard-limit, or peak-hours with no timed resume), no automatic resume exists")
 				require.Contains(t, fallback, "CronCreate")
 				require.NotContains(t, fallback, "The scheduled cron owns reopen decision.")
-				// Full guidance ordinarily carries RFC3339 but may say `unknown`
-				// (quota_peak_hours.go PeakHoursGuidance emits either form).
-				require.Contains(t, fallback, "it ordinarily carries an RFC3339 timestamp, but may say `RESUME AT: unknown` when no usable reset time exists")
-				require.NotContains(t, fallback, "window`; emitted by Rush's")
+				// Full guidance gives the timestamp shape only when a reopen time is
+				// known; without one PeakHoursGuidance emits `RESUME AT: unknown`.
+				require.Contains(t, fallback, "**Full guidance:** includes `RESUME AT:` with a local date-time and RFC3339 timestamp when a reopen time is known, or `RESUME AT: unknown` when no usable reset time exists; it also includes `peak-hours window`; emitted by Rush's peak-hours guidance (`PeakHoursGuidance`) for top-level refusal.")
+				require.NotContains(t, fallback, "RESUME AT: (local date-time + RFC3339)")
 				// Hard-limit section agrees with the active-state rule: clear OR
 				// explicit operator direction under authorization/safe-resume rules.
 				require.Contains(t, fallback, "Only `/rush-fallback clear` or explicit operator direction — honoring `/rush`'s caller/operator authorization and safe-resume rules — ends it")
