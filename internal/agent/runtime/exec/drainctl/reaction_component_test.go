@@ -41,7 +41,13 @@ func (f *fakeReactionHost) LiveScopeForOwners(_ context.Context, _ []string) ([]
 	return []agentcall.BatchLiveScopeEntry{{Live: f.workOpen}}, nil
 }
 func (f *fakeReactionHost) RecoverBatchScopeDeadCandidates(context.Context, string) {}
-func (f *fakeReactionHost) ReactionStore() *session.BatchStore                      { return nil }
+
+// ReactionStore is deliberately NOT part of ReactionPort (#406): keeping it on
+// the fake means a hypothetical revert that re-adds it to the interface (and
+// the root adapter) still compiles here, so TestReactionPortStaysFlat can fail
+// on its count/name assertions instead of dying in compilation.
+func (f *fakeReactionHost) ReactionStore() *session.BatchStore { return nil }
+
 func (f *fakeReactionHost) CLIScopeVerdict(context.Context, string) (Verdict, error) {
 	return Verdict{}, errors.New("not exercised: debt-free CLIScope short-circuits")
 }

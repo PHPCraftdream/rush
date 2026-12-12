@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
@@ -85,8 +86,8 @@ type ReactionNoticeStore interface {
 }
 
 // ReactionFactsPort is the batch-facts half: the pending-inclusive debt
-// predicate, the running-row scope read, scope-time dead-host recovery, the
-// retention purge store, and the launch verdict -- computed by the ROOT's
+// predicate, the running-row scope read, scope-time dead-host recovery, and
+// the launch verdict -- computed by the ROOT's
 // policy half (readTurnFacts + decide) and passed through as a Verdict.
 type ReactionFactsPort interface {
 	// SelectedDebtExists is doc sec.3.4's pending-inclusive debt predicate.
@@ -96,9 +97,6 @@ type ReactionFactsPort interface {
 	// RecoverBatchScopeDeadCandidates recovers this owner's own dead-host
 	// rows to 'interrupted' before the scope answers (best-effort).
 	RecoverBatchScopeDeadCandidates(ctx context.Context, sessionID string)
-	// ReactionStore is the node-backed BatchStore for the retention purge
-	// (nil: not bound to this coordinator).
-	ReactionStore() *session.BatchStore
 	// CLIScopeVerdict is the launch verdict for the CLI site, computed by the
 	// root's arbiterVerdict (readTurnFacts + decide).
 	CLIScopeVerdict(ctx context.Context, sessionID string) (Verdict, error)
@@ -114,10 +112,32 @@ type ReactionPort interface {
 	ReactionFactsPort
 }
 
+// ReactionMaintenanceStore is the maintenance-only dependency (the retention
+// purge half of RunMaintenanceSweep, doc sec.3.7): it lives OUTSIDE
+// ReactionPort so the reaction surface stays flat and the root adapter stays
+// free of it; the root passes its currently bound node-backed store at
+// maintenance construction (nil: not bound to this coordinator).
+type ReactionMaintenanceStore interface {
+	BatchPurgeExpired(ctx context.Context, cutoff int64) (int64, error)
+}
+
 // ReactionComponent hosts the moved reaction-chain implementations over
 // ReactionPort (the drainComponent host pattern).
 type ReactionComponent struct {
 	Port ReactionPort
+	// Maintenance is the retention-purge store RunMaintenanceSweep uses. It
+	// is set by the ROOT at maintenance construction, never through the ports.
+	Maintenance ReactionMaintenanceStore
+}
+
+// maintenanceStoreMissing reports a missing purge store: a nil interface OR
+// a typed-nil *session.BatchStore (the root's unbound case).
+func maintenanceStoreMissing(store ReactionMaintenanceStore) bool {
+	if store == nil {
+		return true
+	}
+	v := reflect.ValueOf(store)
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 // reactionChainMarkerText is the advisory marker inserted once when the guard
@@ -344,8 +364,8 @@ func (w *ReactionComponent) WaitForHint(ctx context.Context, sessionID string, u
 // retention purge halves of the 60s pass (doc sec.3.6/3.7), factored out of
 // RecheckPass so a `rush run` can run them once at its start.
 func (w *ReactionComponent) RunMaintenanceSweep(ctx context.Context) {
-	store := w.Port.ReactionStore()
-	if store == nil {
+	store := w.Maintenance
+	if maintenanceStoreMissing(store) {
 		return
 	}
 	// Retention (doc sec.3.7): old terminal batch rows, same pass,
