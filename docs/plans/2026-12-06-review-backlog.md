@@ -415,3 +415,17 @@ The review found no P0/P1. Both findings were checked against the code at
   The review asked for that counter to stay zero; that holds only if the gate
   refuses the whole step, which the protocol does not require: a refused park
   leaves the step an ordinary one.
+
+## 14. Follow-up 2026-12-12 (ledger-docs closure: §11 item f, §8 item e; docs-only)
+
+- Closed (§11 item f): ledger row `L1-047` records `NewCodexWebSocketPolicyManager`
+  — introduced (not moved) by `e24d12b28` replacing the inline
+  `&codexWebSocketPolicyManager{host: c}` literal; current source
+  `internal/agent/runtime/exec/responsesws/codex_ws_policy.go:33-35`.
+- Closed (§8 item e): helps-ledger pointers are now current, including the
+  updated assertions in `providers_grep_test.go` and `root_help_datadir_test.go`;
+  commit `e582d69df` added 13 test files and commit `3aeecedc2` deleted 5 of
+  them; the source of the ledger's "12" figure was not located, so that note
+  remains open. A helps-ledger split was declined (it
+  carries 44 internal `§` cross-references; sections 8/9/11 are historical).
+  No code, tests, workflows, goldens or Go command were touched.
