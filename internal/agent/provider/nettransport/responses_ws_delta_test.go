@@ -262,16 +262,32 @@ func TestResponsesWSDeltaRegressionSequentialNetworkContinuation(t *testing.T) {
 	conn, err := DialResponsesWebSocket(ctx, options)
 	require.NoError(t, err)
 	defer conn.Close()
+	expectedFrames := make([][]byte, 0, 2)
 	for _, frame := range [][]byte{[]byte(first), []byte(second)} {
 		require.NoError(t, conn.BeginExchange())
+		before := append([]byte(nil), frame...)
+		expectedWire := []byte(first)
+		if string(frame) == second {
+			state := responsesWSDeltaRegressionSeed(t, first, completed, false)
+			expectedWire, _ = state.prepare(before, true)
+		}
 		require.NoError(t, conn.SendRaw(ctx, frame))
+		_ = conn.FrameAttrs()
+		require.Equal(t, before, frame, "observation preserves the caller's request")
+		expectedFrames = append(expectedFrames, expectedWire)
 		_, err = conn.ReceiveRaw(ctx)
 		require.NoError(t, err)
 		require.NoError(t, conn.MarkCompleted())
 	}
-	firstWire := responsesWSDeltaRegressionReceive(t, ctx, requests)
-	secondWire := responsesWSDeltaRegressionReceive(t, ctx, requests)
+	actualFrames := make([][]byte, 0, len(expectedFrames))
+	for _, expected := range expectedFrames {
+		actual := responsesWSDeltaRegressionReceive(t, ctx, requests)
+		actualFrames = append(actualFrames, actual)
+		require.Equal(t, expected, actual, "actual wire bytes match the fixed full/delta fixture")
+	}
+	firstWire, secondWire := actualFrames[0], actualFrames[1]
 	require.Equal(t, []byte(first), firstWire)
+	require.Less(t, len(secondWire), len(second), "actual wire frame is delta, not full request")
 	responsesWSDeltaRegressionRequireID(t, secondWire, "resp-1")
 	require.Less(t, len(secondWire), len(second))
 	responsesWSDeltaRegressionAssertReconstruction(t, []byte(first), []byte(completed), []byte(second), secondWire)
