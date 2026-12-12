@@ -1,6 +1,10 @@
 package modelkit
 
-import "github.com/PHPCraftdream/rush/internal/agent/tools"
+import (
+	"slices"
+
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
+)
 
 const AgentToolName = "agent"
 
@@ -28,6 +32,9 @@ const AgentToolName = "agent"
 // on job_output.
 var workerToolNames = []string{"edit", "multiedit", "write", "bash", "todos", "download", "fetch", tools.AskQuestionToolName, tools.AwaitTasksToolName}
 
+// WorkerToolNames returns a fresh copy: callers may append/sort/mutate the
+// result without ever corrupting the package-level table (or another
+// caller's previously returned slice).
 func WorkerToolNames() []string {
-	return workerToolNames
+	return slices.Clone(workerToolNames)
 }

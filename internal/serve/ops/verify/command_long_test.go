@@ -19,6 +19,7 @@ func TestVerifyRootLong_DescribesGroupNotGuardsAction(t *testing.T) {
 	require.NotContains(t, root.Long, "machine-readable envelope")
 	require.Contains(t, root.Long, "Group for worktree verification commands")
 	require.Contains(t, root.Long, "guards [path]")
+	require.Contains(t, root.Long, "tree <directory>")
 }
 
 func TestVerifyRootHasNoRunE(t *testing.T) {
