@@ -551,3 +551,81 @@ the Review Stop Rule the series ends here.
 - Process note: the continuation needed a lane round of its own to find the
   prompt defect, which only a test through the real launch path could show; the
   lane's direct-seam test with an empty prompt passed throughout.
+
+## 17. RE-A and statusobs follow-up 2026-12-13 (pull requests #714 and #716; orchestrator-verified; P2/P3 open)
+
+Two lanes merged in this stretch, both after a rejected first round and a second
+round the orchestrator completed with its own tests. By the Review Stop Rule the
+series ends here; the items below are inputs to planned work, not to another
+round.
+
+**RE-A (exact acceptance of an answer to a parked question, store half, dormant).**
+
+- Closed in the rounds (orchestrator-verified by reading and by compilable
+  reverts that fail at an assertion): a node in `cancelling`, with any cause or
+  with `control_pending` still accepted a new answer; the park image was read
+  as the historical image of the question instead of the LATEST one; a replay
+  with the marker row gone returned a false conflict; the disarm `UPDATE` row
+  count was unchecked; the stale-question fallback did not filter by child; the
+  `Accept` wrapper validated after `BeginTx`. Four fences of the new store entry
+  had no assertion at all (`control_pending`, the persisted park `cancel` delta,
+  charged/quiesced of the latest image, the node token against the publishing
+  token); the orchestrator added the cases to the fence test and re-ran the
+  reverts.
+- Open P2 (ROUTE #291, stop order): `BatchRequestStop` commits a control request
+  row and the pump applies it later; the new live fence reads node state, cause
+  and `control_pending` but not a PENDING request row, so an answer can be
+  accepted between the durable request and its application. The order "answer,
+  then stop" is a legal interleaving and nothing becomes inconsistent (the
+  node is then cancelled with a frozen unconsumed answer), but the receipt
+  tells the caller "accepted" after a stop was already requested. The fence
+  also reports `cancelling` as the stale-incarnation sentinel, not as a stopped
+  or terminal error. ROUTE decides the order and the error taxonomy.
+- Open P2/P3, strictness of the marker disarm (reviewer, orchestrator-judged not
+  reproducible): a replay conflicts on a marker in a state no production path
+  creates (`void` with `wake=1`, `pending` with `wake=0`, duplicate canonical
+  headers). `insertBatchQuestionMarker` deduplicates and every resolver writes
+  `void`+`wake=0`, so only hand-made rows reach it; revisit if a path ever
+  produces such a row.
+- Open P3, test text: one comment in `batch_control_races_test.go` says a missing
+  marker "must fail closed on replay" while the assertion (correctly) expects
+  success; the replay-conflict case keeps its byte-conflict and duplicate-header
+  checks in one test function.
+
+**statusobs (read-only store observer for `sessions list`, `status`, `watch`).**
+
+- Closed in the rounds: `--cwd` was resolved twice (a relative path pointed at
+  the wrong project config); the workspace-password refusal and its
+  `command_denied` audit event were lost; the schema check named only three
+  tables (it now also names the columns the queries read, with the migration
+  hint); three new files broke the `internal/app`, `internal/config` and
+  `sessions/live` directory ratchets (the observer now lives in `sessobs`, the
+  integrity rules in `config/store/settings`). Reverts that first passed (the
+  models-integrity gate in the command, `mode=ro` apart from `query_only`, the
+  relative-`--cwd` regression, the password gate) got new assertions; one
+  Windows-only test cleanup (the process left standing in a deleted workspace)
+  was fixed with the chdir-and-restore pattern.
+- Open P3: `requiredColumns` in `sessobs.go` is a hand-kept list of what the
+  queries read; lanes 2 and 3 (#403, #404) add reads and must extend it, or
+  derive it from the generated queries. The explicit store-file `Stat` before the
+  open is behaviorally redundant (a missing file fails the schema check as
+  unavailable); it only supplies the clearer message and the tests do not
+  assert the text.
+- Open P3, test quality (the lane's own report): the bounded lock tests can
+  leave a blocked goroutine behind when they fail (the worker cannot be killed
+  out of the kernel lock wait); `sessions list` does not assert the derived
+  driver flag in its output. The statusobs reviewer pass ended with a stream
+  error, so this lane had no independent review; the acceptance was the
+  orchestrator's reading plus 15 compilable reverts.
+- Process note: both lanes again passed their own tests with assertions that
+  could not fail (a fence nobody tested, a `--cwd` regression the fixture
+  satisfied either way); compilable reverts caught every one, which is why the
+  procedure keeps them mandatory.
+- Flake found by the statusobs CI run and fixed in #715: `StartAPIEventFeeder`
+  took its pubsub subscriptions inside its own goroutine, so a message created
+  right after start could be published before the subscription existed (the
+  pubsub keeps no replay) and `TestServeAPIEventsProductionListenerRunReplayAndStop`
+  waited ten seconds for an event that never came. Both subscriptions are now
+  taken before the goroutine starts; the new test fails on the old code with zero
+  subscribers. The statusobs run was rerun for the failed job on the same head
+  (the branch did not touch that package).
