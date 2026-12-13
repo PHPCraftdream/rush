@@ -506,3 +506,48 @@ P0/P1 with a reproducible scenario.
   `batch_exec_agent.go` to stay under 880 lines (behaviour unchanged); the
   lanes' own `golangci-lint` cannot start (built with an older Go), so the
   orchestrator ran the linter and applied three formatter-level fixes.
+
+## 16. RA2b follow-up 2026-12-13 (pull request #711; P2/P3 open)
+
+CHILD host half B merged dormant: a process-local registry of parked scopes
+and the resumed `Start` through an internal tool-tail continuation, gated on
+`deps.Park` and `deps.ParkRegistry` (both nil in production). It took three
+lane rounds after a gate round that found the continuation needs a seam; by
+the Review Stop Rule the series ends here.
+
+- Closed in the rounds (orchestrator-verified by reading): the empty prompt was
+  refused at two places before the turn and the user row was created at a
+  third, so the continuation got a dedicated internal flag (the public `agent`
+  tool keeps refusing an empty prompt); and on the real launch path the
+  durable payload still carried the ORIGINAL task prompt, which
+  `agent_turn_stream.go` `streamCall` passed on and `fantasy` v0.48.2
+  `createPrompt` appends as a final user message, so the first provider request
+  ended with the task text after the answer; `RunSubAgent` now builds the
+  continuation call with an empty prompt and no attachments, proven by a test
+  through the real wiring with a non-empty payload prompt.
+- Open P2, confirmed by reading: the registry entry lifecycle for a parked node
+  that never resumes. `parkResume` is set only for a RESUMED Start, so the
+  parking incarnation's `finish`, `Stop` and `Dispose` have no removal handle;
+  a node that is stopped, expires or becomes terminal without a resume leaves
+  its entry, and the held scope it references, until the process exits. The
+  `Dispose` of the first incarnation can fire while the node is still parked,
+  so it is not a cleanup signal. The lane stopped without editing
+  `internal/session/jobbatch/**`; a reviewer pointer, UNVERIFIED: the
+  install-side commit hook (`batch_install_adapters.go`, near line 473) receives
+  terminal node changes and `Release` events, and a quiesced cancellation
+  bypasses execution `Stop` (`engine.go`, near line 595). A small lane before
+  `Park` is wired, or ADOPT (#293), closes it; `resume_registry.go` documents
+  what removes entries and what does not.
+- Open P2, test quality (reviewer): the nil-turn `Stop` removal test starts with
+  an empty registry, so its zero-length assertion cannot fail; the real-wiring
+  test installs a descendant reader that always reports incomplete and leaves
+  its scope watcher polling until the cleanup `Stop`; the answer text is
+  matched by substring, not by exact content.
+- Open P3: the child history tail is validated once in `RunSubAgent` while the
+  turn pulls pending notices before reloading history, so a `wake_only` notice
+  may follow the answer (the request stays well-formed); `ResumeRegistry.Resolve`
+  accepts any token once the entry is consumed instead of only a newer one
+  (engine tokens are monotonic, so this is defense in depth).
+- Process note: the continuation needed a lane round of its own to find the
+  prompt defect, which only a test through the real launch path could show; the
+  lane's direct-seam test with an empty prompt passed throughout.
