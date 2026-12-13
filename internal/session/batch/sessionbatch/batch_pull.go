@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
+	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -720,4 +724,151 @@ func (s *BatchStore) RecoverHostsOnce(ctx context.Context, probe BatchHostProbe,
 		}
 	}
 	return total, more, errors.Join(errs...)
+}
+
+// BatchAPIHeldQuestion is one unanswered child question of an owner's batch
+// (Token/Sequence identify one question of one incarnation of the node).
+type BatchAPIHeldQuestion struct {
+	Node, Child, Question string
+	Token, Sequence       int64
+}
+
+// BatchAPIHeldQuestions lists the owner's CURRENT-incarnation unresolved
+// child questions, oldest first: the wake=1 child_question notices of
+// pending-or-delivered delivery, regardless of `reacted`. ANSWERED questions
+// disappear on their own (delivery='void' on both resolution paths); per
+// candidate the same incarnation + root fence as the route reader applies.
+func (s *BatchStore) BatchAPIHeldQuestions(ctx context.Context, owner string) ([]BatchAPIHeldQuestion, error) {
+	rows, err := s.writer.QueryContext(ctx,
+		`SELECT text FROM session_notices WHERE owner = ?1 AND kind = ?2 AND delivery IN ('pending','done') AND wake = 1 ORDER BY id`,
+		owner, sessionnotice.NoticeKindChildQuestion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type questionRow struct {
+		question  BatchAPIHeldQuestion
+		node      string
+		token     int64
+		state     string
+		rowToken  int64
+		rootDeliv string
+	}
+	var pending []questionRow
+	for rows.Next() {
+		var text string
+		if err = rows.Scan(&text); err != nil {
+			return nil, err
+		}
+		if question, ok := parseBatchAPIQuestion(text); ok {
+			pending = append(pending, questionRow{question: question, node: question.Node, token: question.Token})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out []BatchAPIHeldQuestion
+	var firstErr error
+	for _, r := range pending {
+		// Incarnation + root fence per candidate, root-joined like
+		// BatchPublishQuestion. Fully drained before these reads: the writer
+		// pool has exactly ONE connection.
+		if err := s.writer.QueryRowContext(ctx,
+			`SELECT n.token, n.state, r.delivery FROM batch_nodes n JOIN batch_nodes r ON r.node_id = n.root_id WHERE n.node_id = ?1 AND n.owner_session_id = ?2`,
+			r.node, owner).Scan(&r.rowToken, &r.state, &r.rootDeliv); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // Root/node уже удалён; это не ошибка чтения.
+			}
+			// Unreadable fence is never proven absence: remember the first
+			// error and keep scanning.
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !BatchAPIRootLive(r.state) || r.rootDeliv == "void" || r.rowToken != r.token {
+			continue
+		}
+		out = append(out, r.question)
+	}
+	return out, firstErr
+}
+
+// parseBatchAPIQuestion reads the publisher's text:
+// "[batch-question node=N token=T sequence=S depth=D child=C]\nSUB-AGENT QUESTION: Q\nAnswer with ...".
+func parseBatchAPIQuestion(text string) (BatchAPIHeldQuestion, bool) {
+	head, rest, found := strings.Cut(text, "]\n")
+	if !found || !strings.HasPrefix(head, "[batch-question ") {
+		return BatchAPIHeldQuestion{}, false
+	}
+	var question BatchAPIHeldQuestion
+	for _, field := range strings.Fields(strings.TrimPrefix(head, "[batch-question ")) {
+		if value, ok := strings.CutPrefix(field, "node="); ok {
+			question.Node = value
+		}
+		if value, ok := strings.CutPrefix(field, "child="); ok {
+			question.Child = value
+		}
+		if value, ok := strings.CutPrefix(field, "token="); ok {
+			question.Token, _ = strconv.ParseInt(value, 10, 64)
+		}
+		if value, ok := strings.CutPrefix(field, "sequence="); ok {
+			question.Sequence, _ = strconv.ParseInt(value, 10, 64)
+		}
+	}
+	body, _ := strings.CutPrefix(rest, "SUB-AGENT QUESTION: ")
+	question.Question, _, _ = strings.Cut(body, "\nAnswer with inject_agent")
+	return question, question.Node != "" && question.Child != ""
+}
+
+// batchDisarmExactQuestionMarker retires EXACTLY one question's canonical
+// marker (whole header "]\n" equality, owner, kind; never LIKE, never <=, no
+// resolver). requireArmed (first accept) demands exactly one armed row and
+// UPDATE RowsAffected 1 (a RowsAffected error is unavailable, never a
+// conflict); a replay tolerates a GONE marker or the canonical void+wake=0
+// retire, refuses noncanonical states; duplicates are ambiguous. Count and
+// UPDATE share one transaction.
+func batchDisarmExactQuestionMarker(ctx context.Context, tx *sql.Tx, owner, marker string, now int64, requireArmed bool) error {
+	var total, armed int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT count(*), COALESCE(SUM(CASE WHEN wake = 1 AND delivery IN ('pending','done') THEN 1 ELSE 0 END), 0) FROM session_notices WHERE kind = ? AND owner = ? AND substr(text, 1, ?) = ?`,
+		sessionnotice.NoticeKindChildQuestion, owner, len(marker), marker).Scan(&total, &armed); err != nil {
+		return fmt.Errorf("batch store: question disarm: %w", err)
+	}
+	if armed > 1 || (armed == 0 && (requireArmed || total > 1)) {
+		return fmt.Errorf("batch store: question disarm found %d header rows, %d armed: %w", total, armed, resume.ErrConflict)
+	}
+	if armed == 0 {
+		var delivery string
+		var wake int64
+		serr := tx.QueryRowContext(ctx,
+			`SELECT delivery, wake FROM session_notices WHERE kind = ? AND owner = ? AND substr(text, 1, ?) = ?`,
+			sessionnotice.NoticeKindChildQuestion, owner, len(marker), marker).Scan(&delivery, &wake)
+		switch {
+		case serr == nil:
+		case errors.Is(serr, sql.ErrNoRows):
+			return nil // gone: an authenticated replay never requires a marker
+		default:
+			return fmt.Errorf("batch store: question disarm: %w", serr)
+		}
+		if delivery != "void" || wake != 0 {
+			return fmt.Errorf("batch store: question disarm found noncanonical marker (%s,%d): %w", delivery, wake, resume.ErrConflict)
+		}
+		return nil
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE session_notices SET delivery = 'void', wake = 0, updated_at = ? WHERE kind = ? AND owner = ? AND delivery IN ('pending','done') AND wake = 1 AND substr(text, 1, ?) = ?`,
+		now, sessionnotice.NoticeKindChildQuestion, owner, len(marker), marker)
+	if err != nil {
+		return fmt.Errorf("batch store: question disarm: %w", err)
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil {
+		// A RowsAffected driver/SQL error is unavailable, never a conflict.
+		return fmt.Errorf("batch store: question disarm: %w", aerr)
+	}
+	if affected != 1 {
+		return fmt.Errorf("batch store: question disarm affected %d armed rows, want 1: %w", affected, resume.ErrConflict)
+	}
+	return nil
 }

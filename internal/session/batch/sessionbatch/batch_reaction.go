@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	sessionbatchread "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
@@ -827,4 +828,53 @@ func (s *BatchStore) BatchRecoverOwnerScope(ctx context.Context, owner string, p
 		return map[string]BatchRecoveryOutcome{}, nil
 	}
 	return s.BatchSweepDeadHosts(ctx, owner, probe)
+}
+
+// batchAcceptLiveFence fences a NEW exact answer: the node live and NOT
+// stopping (cancelling state, ANY nonempty cause, pending control request, park
+// cancel delta) under the exact publishing token, root live and non-void,
+// and the node's LATEST committed park image exactly Q (waiting, charged,
+// not quiesced). Precedence: identity, stopping/terminal liveness, latest
+// image; SQL failures are unavailable, never stale.
+func batchAcceptLiveFence(ctx context.Context, tx *sql.Tx, q *db.Queries, owner string, in BatchAcceptAnswerInput) error {
+	var rowToken int64
+	var state, cause, rootState, rootDelivery string
+	var controlPending int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT n.token, n.state, n.cause, n.control_pending, r.state, r.delivery FROM batch_nodes n JOIN batch_nodes r ON r.node_id = n.root_id
+WHERE n.node_id = ? AND n.owner_session_id = ?`,
+		in.Ref.NodeID, owner).Scan(&rowToken, &state, &cause, &controlPending, &rootState, &rootDelivery)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) { // unavailable, never stale
+		return fmt.Errorf("batch child answer: node lookup unavailable: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("batch child answer: node lookup: %w", ErrBatchChildAnswerStaleQuestion)
+	}
+	if rowToken != in.Ref.Token {
+		return fmt.Errorf("batch child answer: node token %d != publishing %d: %w", rowToken, in.Ref.Token, ErrBatchChildAnswerStaleQuestion)
+	}
+	switch {
+	case state == "cancelling" || cause != "" || controlPending == 1:
+		return fmt.Errorf("batch child answer: node stopping (state %q cause %q control_pending %d): %w", state, cause, controlPending, ErrBatchControlStale)
+	case state != "pending" && state != "starting" && state != "running":
+		return fmt.Errorf("batch child answer: node state %q is not live: %w", state, ErrBatchControlTerminal)
+	}
+	if !BatchAPIRootLive(rootState) || rootDelivery == "void" {
+		return fmt.Errorf("batch child answer: root state %q delivery %q: %w", rootState, rootDelivery, ErrBatchControlStale)
+	}
+	var stopDelta int
+	switch cerr := tx.QueryRowContext(ctx, `SELECT 1 FROM batch_park_images WHERE root_id = ? AND node_id = ? AND kind = 'cancel' LIMIT 1`, in.Ref.RootID, in.Ref.NodeID).Scan(&stopDelta); {
+	case cerr == nil:
+		return fmt.Errorf("batch child answer: persisted park cancel delta: %w", ErrBatchControlStale)
+	case !errors.Is(cerr, sql.ErrNoRows):
+		return fmt.Errorf("batch child answer: park ledger unavailable: %w", cerr)
+	}
+	image, latestToken, latestSeq, ierr := q.LatestBatchParkImageTx(ctx, in.Ref.RootID, in.Ref.NodeID)
+	if ierr != nil {
+		return fmt.Errorf("batch child answer: park image unavailable: %w", ierr)
+	}
+	if latestToken != in.Ref.Token || latestSeq != in.Ref.Sequence || image.Phase != resume.PhaseWaiting || !image.Charged || image.Quiesced {
+		return fmt.Errorf("batch child answer: latest park image (%d:%d %s charged=%t quiesced=%t): %w", latestToken, latestSeq, image.Phase, image.Charged, image.Quiesced, ErrBatchChildAnswerStaleQuestion)
+	}
+	return nil
 }
