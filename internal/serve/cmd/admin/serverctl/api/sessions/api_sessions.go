@@ -18,12 +18,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const ApiPageCap = 10000
+const APIPageCap = 10000
 
-const ApiLeafHelp = "\n\nExit codes: 0 success, 1 network/TLS/server error, 2 usage/configuration error, 3 authentication or scope refused, 4 not found, 5 timeout, 6 paused, 130 interrupted."
+const APILeafHelp = "\n\nExit codes: 0 success, 1 network/TLS/server error, 2 usage/configuration error, 3 authentication or scope refused, 4 not found, 5 timeout, 6 paused, 130 interrupted."
 
 func NewAPISessionsCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "sessions", Short: "Manage remote API sessions", Long: "List and manage sessions on the selected API remote." + ApiLeafHelp, Example: "rush api sessions list", Args: cobra.NoArgs}
+	cmd := &cobra.Command{Use: "sessions", Short: "Manage remote API sessions", Long: "List and manage sessions on the selected API remote." + APILeafHelp, Example: "rush api sessions list", Args: cobra.NoArgs}
 	cmd.AddCommand(newAPISessionsListCmd(), newAPISessionsGetCmd(), newAPISessionsCreateCmd(), newAPISessionsForkCmd(), newAPISessionsDeleteCmd())
 	return cmd
 }
@@ -32,21 +32,21 @@ func newAPISessionsListCmd() *cobra.Command {
 	var after string
 	var limit int
 	var all bool
-	cmd := &cobra.Command{Use: "list", Short: "List remote sessions", Long: "List remote sessions. --all follows pagination up to a hard cap of 10000 sessions." + ApiLeafHelp, Example: "rush api sessions list --limit 50", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	cmd := &cobra.Command{Use: "list", Short: "List remote sessions", Long: "List remote sessions. --all follows pagination up to a hard cap of 10000 sessions." + APILeafHelp, Example: "rush api sessions list --limit 50", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		if err := validateAPIPageFlags(after, limit, all); err != nil {
-			return ApiConfigurationError(err)
+			return APIConfigurationError(err)
 		}
-		return ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			if all {
-				items, err := c.AllSessions(ctx, ApiPageCap)
+				items, err := c.AllSessions(ctx, APIPageCap)
 				if err != nil {
-					return ApiClientError(err)
+					return APIClientError(err)
 				}
 				return PrintAPIItems(cmd, items, sessionColumns)
 			}
 			page, err := c.ListSessions(ctx, apiclient.SessionsOptions{After: after, Limit: limit})
 			if err != nil {
-				return ApiClientError(err)
+				return APIClientError(err)
 			}
 			return PrintAPIItems(cmd, page.Items, sessionColumns)
 		})
@@ -58,11 +58,11 @@ func newAPISessionsListCmd() *cobra.Command {
 }
 
 func newAPISessionsGetCmd() *cobra.Command {
-	return &cobra.Command{Use: "get ID", Short: "Get a remote session", Long: "Get one remote session by ID." + ApiLeafHelp, Example: "rush api sessions get abc123", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		return ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	return &cobra.Command{Use: "get ID", Short: "Get a remote session", Long: "Get one remote session by ID." + APILeafHelp, Example: "rush api sessions get abc123", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			item, err := c.GetSession(ctx, args[0])
 			if err != nil {
-				return ApiClientError(err)
+				return APIClientError(err)
 			}
 			return PrintAPISingle(cmd, item)
 		})
@@ -71,11 +71,11 @@ func newAPISessionsGetCmd() *cobra.Command {
 
 func newAPISessionsCreateCmd() *cobra.Command {
 	var title string
-	cmd := &cobra.Command{Use: "create", Short: "Create a remote session", Long: "Create a remote session." + ApiLeafHelp, Example: "rush api sessions create --title review", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		return ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	cmd := &cobra.Command{Use: "create", Short: "Create a remote session", Long: "Create a remote session." + APILeafHelp, Example: "rush api sessions create --title review", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			item, err := c.CreateSession(ctx, title)
 			if err != nil {
-				return ApiClientError(err)
+				return APIClientError(err)
 			}
 			return PrintAPISingle(cmd, item)
 		})
@@ -86,11 +86,11 @@ func newAPISessionsCreateCmd() *cobra.Command {
 
 func newAPISessionsForkCmd() *cobra.Command {
 	var title string
-	cmd := &cobra.Command{Use: "fork ID", Short: "Fork a remote session", Long: "Fork a remote session." + ApiLeafHelp, Example: "rush api sessions fork abc123 --title experiment", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		return ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	cmd := &cobra.Command{Use: "fork ID", Short: "Fork a remote session", Long: "Fork a remote session." + APILeafHelp, Example: "rush api sessions fork abc123 --title experiment", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			item, err := c.ForkSession(ctx, args[0], title)
 			if err != nil {
-				return ApiClientError(err)
+				return APIClientError(err)
 			}
 			return PrintAPISingle(cmd, item)
 		})
@@ -100,12 +100,12 @@ func newAPISessionsForkCmd() *cobra.Command {
 }
 
 func newAPISessionsDeleteCmd() *cobra.Command {
-	return &cobra.Command{Use: "delete ID", Short: "Delete a remote session", Long: "Delete a remote session by ID." + ApiLeafHelp, Example: "rush api sessions delete abc123", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		return ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	return &cobra.Command{Use: "delete ID", Short: "Delete a remote session", Long: "Delete a remote session by ID." + APILeafHelp, Example: "rush api sessions delete abc123", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			if err := c.DeleteSession(ctx, args[0]); err != nil {
-				return ApiClientError(err)
+				return APIClientError(err)
 			}
-			if !ApiQuiet(cmd) {
+			if !APIQuiet(cmd) {
 				fmt.Fprintf(cmd.OutOrStdout(), "Deleted session %s\n", args[0])
 			}
 			return nil
@@ -114,7 +114,7 @@ func newAPISessionsDeleteCmd() *cobra.Command {
 }
 
 func validateAPIPageFlags(after string, limit int, all bool) error {
-	if limit < 0 || limit > ApiPageCap {
+	if limit < 0 || limit > APIPageCap {
 		return errors.New("--limit must be between 0 and 10000")
 	}
 	if all && after != "" {
@@ -123,8 +123,8 @@ func validateAPIPageFlags(after string, limit int, all bool) error {
 	return nil
 }
 
-func ApiWithClient(cmd *cobra.Command, action func(*apiclient.Client, context.Context) error) error {
-	ctx, cancel, err := ApiCommandContext(cmd, 60*time.Second)
+func APIWithClient(cmd *cobra.Command, action func(*apiclient.Client, context.Context) error) error {
+	ctx, cancel, err := APICommandContext(cmd, 60*time.Second)
 	if err != nil {
 		return err
 	}
@@ -136,7 +136,7 @@ func ApiWithClient(cmd *cobra.Command, action func(*apiclient.Client, context.Co
 	return action(client, ctx)
 }
 
-func ApiClientError(err error) error {
+func APIClientError(err error) error {
 	return cliout.NewExitCodeError(apiclient.ExitCodeFor(err), err)
 }
 
@@ -144,21 +144,21 @@ func NewAPIMessagesCmd() *cobra.Command {
 	var after string
 	var limit int
 	var all bool
-	cmd := &cobra.Command{Use: "messages SESSION", Short: "List messages in a remote session", Long: "List messages in a remote session. --all follows pages up to the 10000-item cap." + ApiLeafHelp, Example: "rush api messages abc123 --limit 50", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "messages SESSION", Short: "List messages in a remote session", Long: "List messages in a remote session. --all follows pages up to the 10000-item cap." + APILeafHelp, Example: "rush api messages abc123 --limit 50", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if err := validateAPIPageFlags(after, limit, all); err != nil {
-			return ApiConfigurationError(err)
+			return APIConfigurationError(err)
 		}
-		return ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			if all {
-				items, err := c.AllMessages(ctx, args[0], ApiPageCap)
+				items, err := c.AllMessages(ctx, args[0], APIPageCap)
 				if err != nil {
-					return ApiClientError(err)
+					return APIClientError(err)
 				}
 				return PrintAPIItems(cmd, items, messageColumns)
 			}
 			page, err := c.ListMessages(ctx, args[0], after, limit)
 			if err != nil {
-				return ApiClientError(err)
+				return APIClientError(err)
 			}
 			return PrintAPIItems(cmd, page.Items, messageColumns)
 		})
@@ -170,11 +170,11 @@ func NewAPIMessagesCmd() *cobra.Command {
 }
 
 func NewAPIModelsCmd() *cobra.Command {
-	return &cobra.Command{Use: "models", Short: "List remote API models", Long: "List models available from the selected remote." + ApiLeafHelp, Example: "rush api models", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		return ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	return &cobra.Command{Use: "models", Short: "List remote API models", Long: "List models available from the selected remote." + APILeafHelp, Example: "rush api models", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		return APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			items, err := c.Models(ctx)
 			if err != nil {
-				return ApiClientError(err)
+				return APIClientError(err)
 			}
 			return PrintAPIItems(cmd, items, modelColumns)
 		})
@@ -188,7 +188,7 @@ var (
 )
 
 func PrintAPIItems[T any](cmd *cobra.Command, items []T, columns []string) error {
-	if ApiJSON(cmd) {
+	if APIJSON(cmd) {
 		for _, item := range items {
 			if err := PrintAPIJSON(cmd, item); err != nil {
 				return err
@@ -201,11 +201,11 @@ func PrintAPIItems[T any](cmd *cobra.Command, items []T, columns []string) error
 	for _, item := range items {
 		data, err := json.Marshal(item)
 		if err != nil {
-			return ApiConfigurationError(err)
+			return APIConfigurationError(err)
 		}
 		var fields map[string]any
 		if err := json.Unmarshal(data, &fields); err != nil {
-			return ApiConfigurationError(err)
+			return APIConfigurationError(err)
 		}
 		cells := make([]string, len(columns))
 		for i, column := range columns {
@@ -220,12 +220,12 @@ func PrintAPIItems[T any](cmd *cobra.Command, items []T, columns []string) error
 }
 
 func PrintAPISingle(cmd *cobra.Command, item any) error {
-	if ApiJSON(cmd) {
+	if APIJSON(cmd) {
 		return PrintAPIJSON(cmd, item)
 	}
 	data, err := json.MarshalIndent(item, "", "  ")
 	if err != nil {
-		return ApiConfigurationError(err)
+		return APIConfigurationError(err)
 	}
 	_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
 	return err
@@ -234,36 +234,36 @@ func PrintAPISingle(cmd *cobra.Command, item any) error {
 func PrintAPIJSON(cmd *cobra.Command, item any) error {
 	data, err := json.Marshal(item)
 	if err != nil {
-		return ApiConfigurationError(err)
+		return APIConfigurationError(err)
 	}
 	_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
 	return err
 }
 
 func NewAPIClient(cmd *cobra.Command) (*apiclient.Client, error) {
-	_, remote, err := config.ResolveAPIRemote(ApiFlagString(cmd, "remote"), os.Getenv)
+	_, remote, err := config.ResolveAPIRemote(APIFlagString(cmd, "remote"), os.Getenv)
 	if err != nil {
-		return nil, ApiConfigurationError(err)
+		return nil, APIConfigurationError(err)
 	}
 	token, err := config.ReadAPIRemoteToken(remote, os.Getenv)
 	if err != nil {
-		return nil, ApiConfigurationError(err)
+		return nil, APIConfigurationError(err)
 	}
 	ca := remote.CA
 	if cmd.Flags().Changed("ca") {
-		ca = ApiFlagString(cmd, "ca")
+		ca = APIFlagString(cmd, "ca")
 	}
 	pin := remote.Pin
 	if cmd.Flags().Changed("pin") {
-		pin = ApiFlagString(cmd, "pin")
+		pin = APIFlagString(cmd, "pin")
 	}
 	cert := remote.ClientCert
 	if cmd.Flags().Changed("client-cert") {
-		cert = ApiFlagString(cmd, "client-cert")
+		cert = APIFlagString(cmd, "client-cert")
 	}
 	key := remote.ClientKey
 	if cmd.Flags().Changed("client-key") {
-		key = ApiFlagString(cmd, "client-key")
+		key = APIFlagString(cmd, "client-key")
 	}
 	allowCleartext := remote.AllowCleartext
 	if cmd.Flags().Changed("allow-cleartext") {
@@ -288,15 +288,15 @@ func NewAPIClient(cmd *cobra.Command) (*apiclient.Client, error) {
 	return client, nil
 }
 
-func ApiConfigurationError(err error) error {
+func APIConfigurationError(err error) error {
 	return cliout.NewExitCodeError(2, err)
 }
 
-// ApiCommandContext bounds a complete API operation, not merely its HTTP
+// APICommandContext bounds a complete API operation, not merely its HTTP
 // response-header wait. Simple REST leaf commands should pass 60*time.Second;
 // streaming and wait commands should pass 0 unless --timeout was provided.
 // A leaf must use the returned context for its client call and defer cancel.
-func ApiCommandContext(cmd *cobra.Command, defaultTimeout time.Duration) (context.Context, context.CancelFunc, error) {
+func APICommandContext(cmd *cobra.Command, defaultTimeout time.Duration) (context.Context, context.CancelFunc, error) {
 	timeout, err := apiTimeout(cmd)
 	if err != nil {
 		return nil, nil, err
@@ -322,17 +322,17 @@ func apiTimeout(cmd *cobra.Command) (time.Duration, error) {
 	return duration, nil
 }
 
-func ApiFlagString(cmd *cobra.Command, name string) string {
+func APIFlagString(cmd *cobra.Command, name string) string {
 	value, _ := cmd.Flags().GetString(name)
 	return strings.TrimSpace(value)
 }
 
-func ApiJSON(cmd *cobra.Command) bool {
+func APIJSON(cmd *cobra.Command) bool {
 	value, err := cmd.Flags().GetBool("json")
 	return err == nil && value
 }
 
-func ApiQuiet(cmd *cobra.Command) bool {
+func APIQuiet(cmd *cobra.Command) bool {
 	value, err := cmd.Flags().GetBool("quiet")
 	return err == nil && value
 }

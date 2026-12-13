@@ -18,11 +18,11 @@ import (
 func NewAPIRunCmd() *cobra.Command {
 	var role, model string
 	var noWait, stream bool
-	cmd := &cobra.Command{Use: `run SESSION "prompt"`, Short: "Run a prompt in a remote session", Long: "Create a run, waiting for its final answer by default. --stream prints events as they arrive; --no-wait returns without waiting — plain text prints the run ID, and with --json it prints the accepted run object." + apisessions.ApiLeafHelp, Example: `rush api run abc123 "Review this change" --role coder`, Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: `run SESSION "prompt"`, Short: "Run a prompt in a remote session", Long: "Create a run, waiting for its final answer by default. --stream prints events as they arrive; --no-wait returns without waiting — plain text prints the run ID, and with --json it prints the accepted run object." + apisessions.APILeafHelp, Example: `rush api run abc123 "Review this change" --role coder`, Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 		if noWait && stream {
-			return apisessions.ApiConfigurationError(errors.New("--no-wait cannot be combined with --stream"))
+			return apisessions.APIConfigurationError(errors.New("--no-wait cannot be combined with --stream"))
 		}
-		ctx, cancel, err := apisessions.ApiCommandContext(cmd, 0)
+		ctx, cancel, err := apisessions.APICommandContext(cmd, 0)
 		if err != nil {
 			return err
 		}
@@ -31,14 +31,14 @@ func NewAPIRunCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		ctx, stop, interrupted := ApiSignalContext(ctx)
+		ctx, stop, interrupted := APISignalContext(ctx)
 		defer stop()
 		accepted, err := client.CreateRun(ctx, args[0], apiclient.RunRequest{Prompt: args[1], Role: role, Model: model}, "")
 		if err != nil {
-			return apisessions.ApiClientError(err)
+			return apisessions.APIClientError(err)
 		}
 		if noWait {
-			if apisessions.ApiJSON(cmd) {
+			if apisessions.APIJSON(cmd) {
 				return apisessions.PrintAPIJSON(cmd, accepted)
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), accepted.RunID)
@@ -60,13 +60,13 @@ func NewAPIRunCmd() *cobra.Command {
 				}
 				return cliout.NewExitCodeError(6, err)
 			}
-			return apisessions.ApiClientError(err)
+			return apisessions.APIClientError(err)
 		}
 		text, err := apiRunFinalText(ctx, client, run)
 		if err != nil {
-			return apisessions.ApiClientError(err)
+			return apisessions.APIClientError(err)
 		}
-		if apisessions.ApiJSON(cmd) {
+		if apisessions.APIJSON(cmd) {
 			return apisessions.PrintAPISingle(cmd, run)
 		}
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), text)
@@ -99,7 +99,7 @@ func streamAPIRun(cmd *cobra.Command, ctx context.Context, client *apiclient.Cli
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return cliout.NewExitCodeError(5, ctx.Err())
 		}
-		return apisessions.ApiClientError(ctx.Err())
+		return apisessions.APIClientError(ctx.Err())
 	}
 	check := func() (bool, error) {
 		run, err := client.GetRun(ctx, runID, 0)
@@ -107,7 +107,7 @@ func streamAPIRun(cmd *cobra.Command, ctx context.Context, client *apiclient.Cli
 			if ctx.Err() != nil {
 				return true, endByContext()
 			}
-			return true, apisessions.ApiClientError(err)
+			return true, apisessions.APIClientError(err)
 		}
 		if !apiTerminalRun(run.State) && run.State != "awaiting_answer" {
 			return false, nil
@@ -131,14 +131,14 @@ func streamAPIRun(cmd *cobra.Command, ctx context.Context, client *apiclient.Cli
 					return endByContext()
 				}
 				if err := done(); err != nil {
-					return apisessions.ApiClientError(err)
+					return apisessions.APIClientError(err)
 				}
 				if finished, err := check(); finished {
 					return err
 				}
-				return apisessions.ApiClientError(fmt.Errorf("event stream ended before run %s reached a terminal state", runID))
+				return apisessions.APIClientError(fmt.Errorf("event stream ended before run %s reached a terminal state", runID))
 			}
-			if apisessions.ApiJSON(cmd) {
+			if apisessions.APIJSON(cmd) {
 				if err := apisessions.PrintAPIJSON(cmd, event); err != nil {
 					return err
 				}
@@ -215,7 +215,7 @@ func apiRunFinalText(ctx context.Context, client *apiclient.Client, run *apiclie
 	if run.MessageID == "" {
 		return "", nil
 	}
-	messages, err := client.AllMessages(ctx, run.SessionID, apisessions.ApiPageCap)
+	messages, err := client.AllMessages(ctx, run.SessionID, apisessions.APIPageCap)
 	if err != nil {
 		return "", err
 	}
@@ -247,10 +247,10 @@ func apiCancelRemoteRun(cmd *cobra.Command, client *apiclient.Client, runID stri
 // be delivered to a Windows test process.
 var apiNotifyContext = cliproc.CommandSignalContext
 
-// ApiSignalContext derives a context that SIGINT (Ctrl+C) cancels. interrupted
+// APISignalContext derives a context that SIGINT (Ctrl+C) cancels. interrupted
 // reports synchronously whether the cancellation came from the signal rather
 // than from the parent (deadline or caller); call it before stop.
-func ApiSignalContext(parent context.Context) (ctx context.Context, stop context.CancelFunc, interrupted func() bool) {
+func APISignalContext(parent context.Context) (ctx context.Context, stop context.CancelFunc, interrupted func() bool) {
 	ctx, stop = apiNotifyContext(parent, os.Interrupt)
 	return ctx, stop, func() bool { return parent.Err() == nil && ctx.Err() != nil }
 }

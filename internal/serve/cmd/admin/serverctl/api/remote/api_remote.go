@@ -39,14 +39,14 @@ func newAPIRemoteAddCmd() *cobra.Command {
 		Example: "rush api remote add prod --url https://api.example --token-env RUSH_PROD_TOKEN --default",
 		Args: func(_ *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(nil, args); err != nil {
-				return apisessions.ApiConfigurationError(err)
+				return apisessions.APIConfigurationError(err)
 			}
 			selectedSources := boolInt(tokenEnv != "") + boolInt(tokenFile != "") + boolInt(tokenStdin)
 			if selectedSources != 1 {
-				return apisessions.ApiConfigurationError(errors.New("choose exactly one of --token-env, --token-file, or --token-stdin"))
+				return apisessions.APIConfigurationError(errors.New("choose exactly one of --token-env, --token-file, or --token-stdin"))
 			}
 			if strings.TrimSpace(url) == "" {
-				return apisessions.ApiConfigurationError(errors.New("--url is required"))
+				return apisessions.APIConfigurationError(errors.New("--url is required"))
 			}
 			return nil
 		},
@@ -57,9 +57,9 @@ func newAPIRemoteAddCmd() *cobra.Command {
 			profile := config.APIRemote{URL: url, TokenEnv: tokenEnv, TokenFile: tokenFile, CA: ca, Pin: pin, ClientCert: clientCert, ClientKey: clientKey, AllowCleartext: allowCleartext}
 			if !replace {
 				if _, err := config.GetAPIRemote(args[0]); err == nil {
-					return apisessions.ApiConfigurationError(errors.New("API remote exists; explicit --replace required"))
+					return apisessions.APIConfigurationError(errors.New("API remote exists; explicit --replace required"))
 				} else if !strings.Contains(err.Error(), "not found") {
-					return apisessions.ApiConfigurationError(err)
+					return apisessions.APIConfigurationError(err)
 				}
 			}
 			if tokenStdin {
@@ -67,21 +67,21 @@ func newAPIRemoteAddCmd() *cobra.Command {
 				validation.TokenEnv = "RUSH_API_VALIDATION"
 				validation.TokenFile = ""
 				if err := config.ValidateAPIRemote(validation); err != nil {
-					return apisessions.ApiConfigurationError(err)
+					return apisessions.APIConfigurationError(err)
 				}
 				secret, err := readAPIRemoteToken(cmd)
 				if err != nil {
-					return apisessions.ApiConfigurationError(err)
+					return apisessions.APIConfigurationError(err)
 				}
 				if !config.LooksLikeAPIToken(string(secret)) {
-					return apisessions.ApiConfigurationError(errors.New("token input is not a valid API token; rotate the token if it was exposed"))
+					return apisessions.APIConfigurationError(errors.New("token input is not a valid API token; rotate the token if it was exposed"))
 				}
 				path, err := config.WriteAPIRemoteTokenFile(args[0], secret)
 				for i := range secret {
 					secret[i] = 0
 				}
 				if err != nil {
-					return apisessions.ApiConfigurationError(err)
+					return apisessions.APIConfigurationError(err)
 				}
 				profile.TokenFile = path
 			}
@@ -89,14 +89,14 @@ func newAPIRemoteAddCmd() *cobra.Command {
 				if tokenStdin && !replace {
 					_ = os.Remove(profile.TokenFile)
 				}
-				return apisessions.ApiConfigurationError(err)
+				return apisessions.APIConfigurationError(err)
 			}
 			if setDefault {
 				if err := config.SetDefaultAPIRemote(args[0]); err != nil {
-					return apisessions.ApiConfigurationError(err)
+					return apisessions.APIConfigurationError(err)
 				}
 			}
-			if !apisessions.ApiQuiet(cmd) {
+			if !apisessions.APIQuiet(cmd) {
 				fmt.Fprintf(cmd.OutOrStdout(), "Added remote %s\n", args[0])
 			}
 			return nil
@@ -142,7 +142,7 @@ func newAPIRemoteListCmd() *cobra.Command {
 	return &cobra.Command{Use: "list", Short: "List API remote profiles", Long: "List global remote profile metadata; credentials are not shown." + apiRemoteHelp, Example: "rush api remote list", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		profiles, defaultName, err := config.ListAPIRemotes()
 		if err != nil {
-			return apisessions.ApiConfigurationError(err)
+			return apisessions.APIConfigurationError(err)
 		}
 		type row struct {
 			Name       string `json:"name"`
@@ -157,17 +157,17 @@ func newAPIRemoteListCmd() *cobra.Command {
 			remote := profiles[name]
 			source := remoteCredentialSource(remote)
 			item := row{Name: name, URL: remote.URL, Credential: source, Default: name == defaultName}
-			if apisessions.ApiJSON(cmd) {
+			if apisessions.APIJSON(cmd) {
 				data, err := json.Marshal(item)
 				if err != nil {
-					return apisessions.ApiConfigurationError(err)
+					return apisessions.APIConfigurationError(err)
 				}
 				fmt.Fprintln(cmd.OutOrStdout(), string(data))
 			} else {
 				fmt.Fprintf(writer, "%s\t%s\t%s\t%t\n", item.Name, item.URL, item.Credential, item.Default)
 			}
 		}
-		if !apisessions.ApiJSON(cmd) {
+		if !apisessions.APIJSON(cmd) {
 			return writer.Flush()
 		}
 		return nil
@@ -177,7 +177,7 @@ func newAPIRemoteListCmd() *cobra.Command {
 func newAPIRemoteShowCmd() *cobra.Command {
 	return &cobra.Command{Use: "show NAME", Short: "Show an API remote profile", Long: "Show remote settings and credential source only; never print the credential." + apiRemoteHelp, Example: "rush api remote show prod", Args: func(_ *cobra.Command, args []string) error {
 		if err := cobra.ExactArgs(1)(nil, args); err != nil {
-			return apisessions.ApiConfigurationError(err)
+			return apisessions.APIConfigurationError(err)
 		}
 		return nil
 	}, ValidArgsFunction: CompleteAPIRemoteNames, RunE: func(cmd *cobra.Command, args []string) error {
@@ -187,13 +187,13 @@ func newAPIRemoteShowCmd() *cobra.Command {
 		}
 		_, def, err := config.ListAPIRemotes()
 		if err != nil {
-			return apisessions.ApiConfigurationError(err)
+			return apisessions.APIConfigurationError(err)
 		}
 		result := map[string]any{"name": args[0], "url": remote.URL, "credential_source": remoteCredentialSource(remote), "ca": remote.CA, "pin": remote.Pin, "client_cert": remote.ClientCert, "client_key": remote.ClientKey, "allow_cleartext": remote.AllowCleartext, "default": args[0] == def}
-		if apisessions.ApiJSON(cmd) {
+		if apisessions.APIJSON(cmd) {
 			data, err := json.Marshal(result)
 			if err != nil {
-				return apisessions.ApiConfigurationError(err)
+				return apisessions.APIConfigurationError(err)
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), string(data))
 		} else {
@@ -206,14 +206,14 @@ func newAPIRemoteShowCmd() *cobra.Command {
 func newAPIRemoteRemoveCmd() *cobra.Command {
 	return &cobra.Command{Use: "rm NAME", Short: "Remove an API remote profile", Long: "Remove a global API remote profile and its managed token file." + apiRemoteHelp, Example: "rush api remote rm prod", Args: func(_ *cobra.Command, args []string) error {
 		if err := cobra.ExactArgs(1)(nil, args); err != nil {
-			return apisessions.ApiConfigurationError(err)
+			return apisessions.APIConfigurationError(err)
 		}
 		return nil
 	}, ValidArgsFunction: CompleteAPIRemoteNames, RunE: func(cmd *cobra.Command, args []string) error {
 		if err := config.RemoveAPIRemote(args[0]); err != nil {
 			return apiRemoteConfigError(err)
 		}
-		if !apisessions.ApiQuiet(cmd) {
+		if !apisessions.APIQuiet(cmd) {
 			fmt.Fprintf(cmd.OutOrStdout(), "Removed remote %s\n", args[0])
 		}
 		return nil
@@ -223,16 +223,16 @@ func newAPIRemoteRemoveCmd() *cobra.Command {
 func newAPIRemoteTestCmd() *cobra.Command {
 	return &cobra.Command{Use: "test [NAME]", Short: "Test an API remote connection", Long: "Check the selected API remote with GET /health and GET /version; report the server version and configured TLS facts." + apiRemoteHelp, Example: "rush api remote test prod", Args: func(_ *cobra.Command, args []string) error {
 		if len(args) > 1 {
-			return apisessions.ApiConfigurationError(errors.New("accepts at most one remote name"))
+			return apisessions.APIConfigurationError(errors.New("accepts at most one remote name"))
 		}
 		return nil
 	}, ValidArgsFunction: CompleteAPIRemoteNames, RunE: func(cmd *cobra.Command, args []string) error {
 		if len(args) == 1 {
 			if err := cmd.Flags().Set("remote", args[0]); err != nil {
-				return apisessions.ApiConfigurationError(err)
+				return apisessions.APIConfigurationError(err)
 			}
 		}
-		ctx, cancel, err := apisessions.ApiCommandContext(cmd, 60*time.Second)
+		ctx, cancel, err := apisessions.APICommandContext(cmd, 60*time.Second)
 		if err != nil {
 			return err
 		}
@@ -249,11 +249,11 @@ func newAPIRemoteTestCmd() *cobra.Command {
 		if err != nil {
 			return cliout.NewExitCodeError(apiclient.ExitCodeFor(err), err)
 		}
-		name, remote, err := config.ResolveAPIRemote(apisessions.ApiFlagString(cmd, "remote"), os.Getenv)
+		name, remote, err := config.ResolveAPIRemote(apisessions.APIFlagString(cmd, "remote"), os.Getenv)
 		if err != nil {
-			return apisessions.ApiConfigurationError(err)
+			return apisessions.APIConfigurationError(err)
 		}
-		if !apisessions.ApiQuiet(cmd) {
+		if !apisessions.APIQuiet(cmd) {
 			fmt.Fprintf(cmd.OutOrStdout(), "Remote %s: healthy\nServer version: %s\nTLS: %s\nCertificate pin: %s\n", name, version, remoteTLSFact(remote.URL), pinFact(remote.Pin))
 		}
 		return nil
@@ -305,7 +305,7 @@ func apiRemoteConfigError(err error) error {
 	if strings.Contains(err.Error(), "not found") {
 		return cliout.NewExitCodeError(4, err)
 	}
-	return apisessions.ApiConfigurationError(err)
+	return apisessions.APIConfigurationError(err)
 }
 
 // RejectAPITokenArguments refuses token-shaped positional arguments and flag values.
