@@ -218,6 +218,33 @@ func StartAPIEventFeeder(app *appPkg.App, log *APIEventLog, registry *APIRunRegi
 			log.Publish(run.SessionID, "run", data)
 		})
 	}
+	// Subscribe BEFORE the goroutine starts: a subscription taken inside it
+	// can land after a fast first event (pubsub has no replay), which would
+	// then never reach the log.
+	var feedMessages, feedSessions func(gate session.FinalizationTerminalGate)
+	if app != nil && app.Messages != nil {
+		messages := app.Messages.Subscribe(ctx)
+		feedMessages = func(gate session.FinalizationTerminalGate) {
+			for event := range finalgate.FinalizationGatedMessageStream(ctx, gate, messages) {
+				if event.Type == pubsub.CreatedEvent || event.Type == pubsub.UpdatedEvent {
+					log.Publish(event.Payload.SessionID, "message", wire.APIMessageFromModel(event.Payload))
+				}
+			}
+		}
+	}
+	if app != nil && app.Sessions != nil {
+		sessions := app.Sessions.Subscribe(ctx)
+		feedSessions = func(gate session.FinalizationTerminalGate) {
+			for event := range finalgate.FinalizationGatedSessionStream(ctx, gate, sessions) {
+				switch event.Type {
+				case pubsub.CreatedEvent, pubsub.UpdatedEvent:
+					log.Publish(event.Payload.ID, "session", wire.APISessionFromModel(event.Payload))
+				case pubsub.DeletedEvent:
+					log.DeleteSession(event.Payload.ID)
+				}
+			}
+		}
+	}
 	go func() {
 		defer close(feeder.done)
 		if app == nil {
@@ -233,29 +260,18 @@ func StartAPIEventFeeder(app *appPkg.App, log *APIEventLog, registry *APIRunRegi
 			gate = finalgate.GateFor(app)
 		}
 		var wg sync.WaitGroup
-		if app.Messages != nil {
+		if feedMessages != nil {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for event := range finalgate.FinalizationGatedMessageStream(ctx, gate, app.Messages.Subscribe(ctx)) {
-					if event.Type == pubsub.CreatedEvent || event.Type == pubsub.UpdatedEvent {
-						log.Publish(event.Payload.SessionID, "message", wire.APIMessageFromModel(event.Payload))
-					}
-				}
+				feedMessages(gate)
 			}()
 		}
-		if app.Sessions != nil {
+		if feedSessions != nil {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for event := range finalgate.FinalizationGatedSessionStream(ctx, gate, app.Sessions.Subscribe(ctx)) {
-					switch event.Type {
-					case pubsub.CreatedEvent, pubsub.UpdatedEvent:
-						log.Publish(event.Payload.ID, "session", wire.APISessionFromModel(event.Payload))
-					case pubsub.DeletedEvent:
-						log.DeleteSession(event.Payload.ID)
-					}
-				}
+				feedSessions(gate)
 			}()
 		}
 		<-ctx.Done()
