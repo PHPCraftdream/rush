@@ -22,10 +22,10 @@ func NewAPITaskCmd() *cobra.Command {
 	var resume string
 	var taskTimeout time.Duration
 	var noWait bool
-	cmd := &cobra.Command{Use: `task "prompt"`, Short: "Run one prompt as a remote batch task", Long: "Submit one prompt as a one-item batch through POST /tasks and wait for its output by default; --no-wait returns after acceptance (plain mode prints the batch root id, --json prints the accepted object). --resume continues an earlier child session of your own batches. This is the work route of batch-bound tokens." + apiBatchWaitNote + apisessions.ApiLeafHelp, Example: `rush api task "Summarise the open TODOs"
+	cmd := &cobra.Command{Use: `task "prompt"`, Short: "Run one prompt as a remote batch task", Long: "Submit one prompt as a one-item batch through POST /tasks and wait for its output by default; --no-wait returns after acceptance (plain mode prints the batch root id, --json prints the accepted object). --resume continues an earlier child session of your own batches. This is the work route of batch-bound tokens." + apiBatchWaitNote + apisessions.APILeafHelp, Example: `rush api task "Summarise the open TODOs"
 rush api task --resume 4f2a9c "and now fix the first one" --no-wait`, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if taskTimeout < 0 {
-			return apisessions.ApiConfigurationError(errors.New("--task-timeout must not be negative"))
+			return apisessions.APIConfigurationError(errors.New("--task-timeout must not be negative"))
 		}
 		return apiBatchSubmitAndReport(cmd, noWait, func(ctx context.Context, client *apiclient.Client) (apiclient.BatchAccepted, error) {
 			return client.CreateTask(ctx, apiclient.TaskRequest{Prompt: args[0], ResumeSessionID: resume, TimeoutSeconds: int(taskTimeout / time.Second)}, "")
@@ -38,14 +38,14 @@ rush api task --resume 4f2a9c "and now fix the first one" --no-wait`, Args: cobr
 }
 
 func NewAPIBatchCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "batch", Short: "Submit and follow remote batches", Long: "Submit a batch in the external batch schema of rush batch run, follow it, read node output, stop it and answer held questions." + apisessions.ApiLeafHelp, Example: "rush api batch run spec.json --no-wait", Args: cobra.NoArgs}
+	cmd := &cobra.Command{Use: "batch", Short: "Submit and follow remote batches", Long: "Submit a batch in the external batch schema of rush batch run, follow it, read node output, stop it and answer held questions." + apisessions.APILeafHelp, Example: "rush api batch run spec.json --no-wait", Args: cobra.NoArgs}
 	cmd.AddCommand(newAPIBatchRunCmd(), newAPIBatchShowCmd(), newAPIBatchWaitCmd(), newAPIBatchStopCmd(), newAPIBatchOutputCmd(), newAPIBatchAnswerCmd())
 	return cmd
 }
 
 func newAPIBatchRunCmd() *cobra.Command {
 	var noWait bool
-	cmd := &cobra.Command{Use: "run [FILE]", Short: "Submit a batch spec", Long: "Read a batch spec (JSON, the external schema of rush batch run) from FILE, or from standard input when FILE is omitted or -, submit it through POST /batches and wait for it by default; --no-wait returns after acceptance (plain mode prints the batch root id, --json prints the accepted object)." + apiBatchWaitNote + apisessions.ApiLeafHelp, Example: "rush api batch run spec.json\ncat spec.json | rush api batch run --no-wait", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "run [FILE]", Short: "Submit a batch spec", Long: "Read a batch spec (JSON, the external schema of rush batch run) from FILE, or from standard input when FILE is omitted or -, submit it through POST /batches and wait for it by default; --no-wait returns after acceptance (plain mode prints the batch root id, --json prints the accepted object)." + apiBatchWaitNote + apisessions.APILeafHelp, Example: "rush api batch run spec.json\ncat spec.json | rush api batch run --no-wait", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		spec, err := readAPIBatchSpec(cmd, args)
 		if err != nil {
 			return err
@@ -63,20 +63,20 @@ func readAPIBatchSpec(cmd *cobra.Command, args []string) ([]byte, error) {
 	if len(args) == 1 && args[0] != "-" {
 		file, err := os.Open(args[0])
 		if err != nil {
-			return nil, apisessions.ApiConfigurationError(fmt.Errorf("open batch spec: %w", err))
+			return nil, apisessions.APIConfigurationError(fmt.Errorf("open batch spec: %w", err))
 		}
 		defer file.Close()
 		reader = file
 	}
 	spec, err := io.ReadAll(io.LimitReader(reader, 1<<20+1))
 	if err != nil {
-		return nil, apisessions.ApiConfigurationError(fmt.Errorf("read batch spec: %w", err))
+		return nil, apisessions.APIConfigurationError(fmt.Errorf("read batch spec: %w", err))
 	}
 	if len(spec) > 1<<20 {
-		return nil, apisessions.ApiConfigurationError(errors.New("batch spec is larger than 1 MiB"))
+		return nil, apisessions.APIConfigurationError(errors.New("batch spec is larger than 1 MiB"))
 	}
 	if strings.TrimSpace(string(spec)) == "" {
-		return nil, apisessions.ApiConfigurationError(errors.New("batch spec is empty"))
+		return nil, apisessions.APIConfigurationError(errors.New("batch spec is empty"))
 	}
 	return spec, nil
 }
@@ -84,7 +84,7 @@ func readAPIBatchSpec(cmd *cobra.Command, args []string) ([]byte, error) {
 // apiBatchSubmitAndReport submits, then (unless noWait) waits and prints the
 // task output. Ctrl+C stops the batch it submitted and exits 130.
 func apiBatchSubmitAndReport(cmd *cobra.Command, noWait bool, submit func(context.Context, *apiclient.Client) (apiclient.BatchAccepted, error)) error {
-	ctx, cancel, err := apisessions.ApiCommandContext(cmd, 0)
+	ctx, cancel, err := apisessions.APICommandContext(cmd, 0)
 	if err != nil {
 		return err
 	}
@@ -93,14 +93,14 @@ func apiBatchSubmitAndReport(cmd *cobra.Command, noWait bool, submit func(contex
 	if err != nil {
 		return err
 	}
-	ctx, stop, interrupted := ApiSignalContext(ctx)
+	ctx, stop, interrupted := APISignalContext(ctx)
 	defer stop()
 	accepted, err := submit(ctx, client)
 	if err != nil {
-		return apisessions.ApiClientError(err)
+		return apisessions.APIClientError(err)
 	}
 	if noWait {
-		if apisessions.ApiJSON(cmd) {
+		if apisessions.APIJSON(cmd) {
 			return apisessions.PrintAPIJSON(cmd, accepted)
 		}
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), accepted.RootID)
@@ -127,16 +127,16 @@ func apiBatchWaitAndReport(cmd *cobra.Command, ctx context.Context, client *apic
 		}
 		var failed *apiclient.BatchFailedError
 		if errors.As(err, &failed) {
-			if apisessions.ApiJSON(cmd) {
+			if apisessions.APIJSON(cmd) {
 				_ = apisessions.PrintAPIJSON(cmd, failed.Batch)
 			} else {
 				apiPrintBatchFailure(cmd, failed.Batch)
 			}
 			return cliout.NewExitCodeError(1, err)
 		}
-		return apisessions.ApiClientError(err)
+		return apisessions.APIClientError(err)
 	}
-	if apisessions.ApiJSON(cmd) {
+	if apisessions.APIJSON(cmd) {
 		return apisessions.PrintAPIJSON(cmd, batch)
 	}
 	return apiPrintBatchOutputs(cmd, batch, "")
@@ -215,13 +215,13 @@ func apiPrintBatchOutputs(cmd *cobra.Command, batch *apiclient.Batch, only strin
 }
 
 func newAPIBatchShowCmd() *cobra.Command {
-	return &cobra.Command{Use: "show ROOT", Short: "Show a batch and its nodes", Long: "Print the batch state and its nodes: kind, state, tool, child session and whether a node waits on a question. --json prints the batch object." + apisessions.ApiLeafHelp, Example: "rush api batch show 8d409841", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		return apisessions.ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	return &cobra.Command{Use: "show ROOT", Short: "Show a batch and its nodes", Long: "Print the batch state and its nodes: kind, state, tool, child session and whether a node waits on a question. --json prints the batch object." + apisessions.APILeafHelp, Example: "rush api batch show 8d409841", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			batch, err := c.GetBatch(ctx, args[0])
 			if err != nil {
-				return apisessions.ApiClientError(err)
+				return apisessions.APIClientError(err)
 			}
-			if apisessions.ApiJSON(cmd) {
+			if apisessions.APIJSON(cmd) {
 				return apisessions.PrintAPIJSON(cmd, batch)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "batch %s %s\n", batch.RootID, batch.State)
@@ -237,8 +237,8 @@ func apiBatchNodeRows(batch *apiclient.Batch) []apiclient.BatchNode {
 }
 
 func newAPIBatchWaitCmd() *cobra.Command {
-	return &cobra.Command{Use: "wait ROOT", Short: "Wait for a batch to finish", Long: "Poll a batch until it is terminal and print the task output; exit code 1 when it did not complete. Ctrl+C stops waiting and the remote batch is left running." + apiBatchWaitNote + apisessions.ApiLeafHelp, Example: "rush api batch wait 8d409841", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		ctx, cancel, err := apisessions.ApiCommandContext(cmd, 0)
+	return &cobra.Command{Use: "wait ROOT", Short: "Wait for a batch to finish", Long: "Poll a batch until it is terminal and print the task output; exit code 1 when it did not complete. Ctrl+C stops waiting and the remote batch is left running." + apiBatchWaitNote + apisessions.APILeafHelp, Example: "rush api batch wait 8d409841", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		ctx, cancel, err := apisessions.APICommandContext(cmd, 0)
 		if err != nil {
 			return err
 		}
@@ -247,24 +247,24 @@ func newAPIBatchWaitCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		ctx, stop, interrupted := ApiSignalContext(ctx)
+		ctx, stop, interrupted := APISignalContext(ctx)
 		defer stop()
 		return apiBatchWaitAndReport(cmd, ctx, client, args[0], interrupted, false)
 	}}
 }
 
 func newAPIBatchStopCmd() *cobra.Command {
-	return &cobra.Command{Use: "stop ROOT [NODE]", Short: "Stop a batch or one node", Long: "Ask the server to stop the whole batch, or one node of it. The stop is queued; poll with rush api batch show." + apisessions.ApiLeafHelp, Example: "rush api batch stop 8d409841\nrush api batch stop 8d409841 8d409841.1", Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
-		return apisessions.ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	return &cobra.Command{Use: "stop ROOT [NODE]", Short: "Stop a batch or one node", Long: "Ask the server to stop the whole batch, or one node of it. The stop is queued; poll with rush api batch show." + apisessions.APILeafHelp, Example: "rush api batch stop 8d409841\nrush api batch stop 8d409841 8d409841.1", Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
+		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			node := ""
 			if len(args) == 2 {
 				node = args[1]
 			}
 			accepted, err := c.StopBatch(ctx, args[0], node)
 			if err != nil {
-				return apisessions.ApiClientError(err)
+				return apisessions.APIClientError(err)
 			}
-			if apisessions.ApiJSON(cmd) {
+			if apisessions.APIJSON(cmd) {
 				return apisessions.PrintAPIJSON(cmd, accepted)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "stop %s\n", accepted.State)
@@ -274,17 +274,17 @@ func newAPIBatchStopCmd() *cobra.Command {
 }
 
 func newAPIBatchOutputCmd() *cobra.Command {
-	return &cobra.Command{Use: "output ROOT [NODE]", Short: "Print the output of a batch's task nodes", Long: "Print task output only when status is available (the payload with trailing newlines trimmed and one newline written; nothing for a known-empty output of a single node, only its header line with several nodes; the wire and --json carry the text unchanged, bytes that are not valid UTF-8 being replaced). Other nodes are reported on standard error as expired, unavailable, not started or running; these states are distinct and do not fail the command. --json returns each node's output_status." + apisessions.ApiLeafHelp, Example: "rush api batch output 8d409841", Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
-		return apisessions.ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	return &cobra.Command{Use: "output ROOT [NODE]", Short: "Print the output of a batch's task nodes", Long: "Print task output only when status is available (the payload with trailing newlines trimmed and one newline written; nothing for a known-empty output of a single node, only its header line with several nodes; the wire and --json carry the text unchanged, bytes that are not valid UTF-8 being replaced). Other nodes are reported on standard error as expired, unavailable, not started or running; these states are distinct and do not fail the command. --json returns each node's output_status." + apisessions.APILeafHelp, Example: "rush api batch output 8d409841", Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
+		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			batch, err := c.GetBatch(ctx, args[0])
 			if err != nil {
-				return apisessions.ApiClientError(err)
+				return apisessions.APIClientError(err)
 			}
 			node := ""
 			if len(args) == 2 {
 				node = args[1]
 			}
-			if apisessions.ApiJSON(cmd) {
+			if apisessions.APIJSON(cmd) {
 				return apisessions.PrintAPIJSON(cmd, apiBatchTaskNodes(batch, node))
 			}
 			return apiPrintBatchOutputs(cmd, batch, node)
@@ -293,12 +293,12 @@ func newAPIBatchOutputCmd() *cobra.Command {
 }
 
 func newAPIBatchAnswerCmd() *cobra.Command {
-	return &cobra.Command{Use: `answer ROOT NODE "text"`, Short: "Answer a question a node is held on", Long: "Deliver an answer to the node's existing execution; it continues the same run. Exit code 4 when the batch or node is unknown, 1 when the node has no current question." + apisessions.ApiLeafHelp, Example: `rush api batch answer 8d409841 8d409841.1 "yes, use the staging database"`, Args: cobra.ExactArgs(3), RunE: func(cmd *cobra.Command, args []string) error {
-		return apisessions.ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	return &cobra.Command{Use: `answer ROOT NODE "text"`, Short: "Answer a question a node is held on", Long: "Deliver an answer to the node's existing execution; it continues the same run. Exit code 4 when the batch or node is unknown, 1 when the node has no current question." + apisessions.APILeafHelp, Example: `rush api batch answer 8d409841 8d409841.1 "yes, use the staging database"`, Args: cobra.ExactArgs(3), RunE: func(cmd *cobra.Command, args []string) error {
+		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			if err := c.AnswerBatchQuestion(ctx, args[0], args[1], args[2]); err != nil {
-				return apisessions.ApiClientError(err)
+				return apisessions.APIClientError(err)
 			}
-			if apisessions.ApiJSON(cmd) {
+			if apisessions.APIJSON(cmd) {
 				return apisessions.PrintAPIJSON(cmd, map[string]any{"node_id": args[1], "delivered": true})
 			}
 			_, err := fmt.Fprintf(cmd.OutOrStdout(), "answered %s\n", args[1])
