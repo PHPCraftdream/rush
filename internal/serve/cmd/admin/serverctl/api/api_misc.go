@@ -10,11 +10,11 @@ import (
 )
 
 func newAPIOpenAPICmd() *cobra.Command {
-	return &cobra.Command{Use: "openapi", Short: "Print the remote OpenAPI document", Long: "Write the raw OpenAPI document to stdout." + apisessions.ApiLeafHelp, Example: "rush api openapi", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		return apisessions.ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+	return &cobra.Command{Use: "openapi", Short: "Print the remote OpenAPI document", Long: "Write the raw OpenAPI document to stdout." + apisessions.APILeafHelp, Example: "rush api openapi", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			data, err := c.OpenAPI(ctx)
 			if err != nil {
-				return apisessions.ApiClientError(err)
+				return apisessions.APIClientError(err)
 			}
 			_, err = cmd.OutOrStdout().Write(data)
 			return err

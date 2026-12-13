@@ -14,7 +14,7 @@ import (
 
 func newAPIRawCmd() *cobra.Command {
 	var dataFile string
-	cmd := &cobra.Command{Use: "raw METHOD PATH", Short: "Make a raw API request", Long: "Send a request to a path relative to /api/v1. The response body goes to stdout and HTTP status to stderr." + apisessions.ApiLeafHelp, Example: "rush api raw GET /sessions", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "raw METHOD PATH", Short: "Make a raw API request", Long: "Send a request to a path relative to /api/v1. The response body goes to stdout and HTTP status to stderr." + apisessions.APILeafHelp, Example: "rush api raw GET /sessions", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 		var body []byte
 		var err error
 		if dataFile == "-" {
@@ -23,16 +23,16 @@ func newAPIRawCmd() *cobra.Command {
 			body, err = os.ReadFile(dataFile)
 		}
 		if err != nil {
-			return apisessions.ApiConfigurationError(err)
+			return apisessions.APIConfigurationError(err)
 		}
 		method := strings.ToUpper(args[0])
 		if !validAPIMethod(method) {
-			return apisessions.ApiConfigurationError(fmt.Errorf("invalid HTTP method %q", args[0]))
+			return apisessions.APIConfigurationError(fmt.Errorf("invalid HTTP method %q", args[0]))
 		}
-		return apisessions.ApiWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
+		return apisessions.APIWithClient(cmd, func(c *apiclient.Client, ctx context.Context) error {
 			response, status, err := c.Raw(ctx, method, args[1], body)
 			if err != nil {
-				return apisessions.ApiClientError(err)
+				return apisessions.APIClientError(err)
 			}
 			if _, err := cmd.OutOrStdout().Write(response); err != nil {
 				return err
