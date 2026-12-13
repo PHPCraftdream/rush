@@ -30,6 +30,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	sessobs "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	session "github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
@@ -84,19 +85,19 @@ rush sessions status pr-42 --json | jq '.phase, .process.alive, .batch.terminal'
 rush sessions status 8a3f0c --json
   `,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return sessionsStatusCmdRun(cmd, args, cmdkit.SetupApp)
+		return sessionsStatusCmdRun(cmd, args)
 	},
 }
 
 var sessionsStatusFlagsOnce sync.Once
 
-func NewSessionsStatusCmd(setup func(*cobra.Command) (*app.App, error)) *cobra.Command {
+func NewSessionsStatusCmd() *cobra.Command {
 	sessionsStatusFlagsOnce.Do(func() {
 		sessionsStatusCmd.Flags().Bool("json", false, "Emit a single JSON object instead of text")
 	})
 	cmd := cmdkit.DeepFreshCmd(sessionsStatusCmd)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return sessionsStatusCmdRun(cmd, args, setup)
+		return sessionsStatusCmdRun(cmd, args)
 	}
 	return cmd
 }
@@ -176,19 +177,36 @@ type sessionStatusReport struct {
 	Notes                []string                `json:"notes,omitempty"`
 }
 
-func sessionsStatusCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Command) (*app.App, error)) error {
-	a, err := setup(cmd)
+func sessionsStatusCmdRun(cmd *cobra.Command, args []string) error {
+	// Keep the config-only models-integrity gate setupApp applied; the
+	// store is then opened by the strictly read-only observer below.
+	cwd, err := cmdkit.ResolveCwd(cmd)
 	if err != nil {
 		return err
 	}
-	defer a.Shutdown()
+	if err := cmdkit.CheckObserverGatesAt(cwd, cmd); err != nil {
+		return err
+	}
+	// Strictly read-only observer: no writer-init/migrate lock, no
+	// migration, no recovery. Missing/incompatible/locked store reports
+	// unavailable instead of being created.
+	dataDir, err := sessobs.ResolveDataDirFrom(cwd, cmd)
+	if err != nil {
+		return err
+	}
+	obs, err := sessobs.Open(cmd.Context(), dataDir)
+	if err != nil {
+		return err
+	}
+	defer obs.Close()
+	a := obs.App
 
 	sess, err := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
 	if err != nil {
 		return err
 	}
 
-	rep, err := sessionsStatusSnapshot(cmd.Context(), a, a.Config().Options.DataDirectory, sess.ID, time.Now())
+	rep, err := sessionsStatusSnapshot(cmd.Context(), a, dataDir, sess.ID, time.Now())
 	if err != nil {
 		return err
 	}

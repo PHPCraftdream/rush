@@ -810,3 +810,28 @@ func (a *App) FinalizationTerminalGate() coresession.FinalizationTerminalGate {
 func newEphemeralDiskBindings() *agent.DiskProviderRegistry {
 	return appbatch.NewEphemeralDiskBindings()
 }
+
+// NewStoreObserver hand-assembles a strictly read-only App handle over an
+// already-open read-only database connection, for the session-observation
+// commands (`sessions list` / `status` / `watch`). It never calls New: no
+// writer is opened, no migration runs, no recovery sweep happens, and the
+// only OS probes are the non-acquiring host/lock liveness probes the
+// session-activity classifier already uses.
+//
+// The handle carries the full classifier fact set on the caller's dataDir:
+// lock facts (InspectSessionLockFact), run-driver markers, live batch work
+// and reaction debt (all read over conn), open wake schedules (a
+// WakeScheduleStore over the same read-only conn), and the child-question
+// notice store (built from the DB func, as SessionQuestionReaderForApp
+// does). Callers close conn themselves; there is no Shutdown.
+func NewStoreObserver(conn *sql.DB, dataDir string) *App {
+	q := db.New(conn)
+	a := &App{
+		Sessions: coresession.NewService(q, conn),
+		Messages: message.NewService(q),
+		DB:       func() *sql.DB { return conn },
+	}
+	a.dataDir = dataDir
+	a.wakeScheduleStore = sessionwake.NewWakeScheduleStore(conn)
+	return a
+}

@@ -121,6 +121,41 @@ func SetupApp(cmd *cobra.Command) (*app.App, error) {
 	return SetupAppWithOptions(cmd, McpAppOptions(cmd))
 }
 
+// CheckObserverGatesAt runs the read-only command gates for the observer
+// commands against an already-resolved absolute working directory (resolve
+// --cwd once per command, never per helper): the same tampered-models
+// abort and the same wrong-password refusal setupApp applies — computed
+// from the raw candidate config files, with the same command_denied audit
+// event on a password refusal — and no config.Load (no provider catalogs,
+// no model setup, no config writes), no database, no locks, and the store
+// is never created.
+func CheckObserverGatesAt(cwd string, cmd *cobra.Command) error {
+	dataDirFlag, _ := cmd.Flags().GetString("data-dir")
+	dataDir, err := config.ResolveDataDirectory(cwd, dataDirFlag)
+	if err != nil {
+		return fmt.Errorf("failed to resolve data directory: %w", err)
+	}
+	if err := config.CheckModelsIntegrityReadOnly(cwd, dataDir); err != nil {
+		return err
+	}
+	password, _ := cmd.Flags().GetString("password")
+	if password == "" {
+		return nil
+	}
+	// Same rule as InitCommandConfig: the flag seeds the process password
+	// the raw lock check verifies against.
+	config.SetProcessPassword(password)
+	if err := config.CheckProcessPasswordReadOnly(password, cwd, dataDir); err != nil {
+		// Same audit event the writer path records on a refusal; the
+		// journal resolver writes to the global data dir (no config/db
+		// write).
+		journal.EnsureAuditDirFunc()
+		_ = audit.Write(audit.Event{"kind": "command_denied", "cmd": cmd.CommandPath(), "reason": "wrong password"})
+		return err
+	}
+	return nil
+}
+
 func SetupAppWithOptions(cmd *cobra.Command, opts []app.Option) (*app.App, error) {
 	ctx := cmd.Context()
 	store, cwd, debug, err := InitCommandConfig(cmd)
