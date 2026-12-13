@@ -29,7 +29,9 @@ evidence; an item is closed only by a pull request that names it.
 - Retention sweep P2: unbounded, synchronous at every run start, one big purge
   transaction (the first purge of a 10k-root store will be long).
 - `Api`-prefixed exported helpers in `admin/serverctl/api/sessions`
-  (`ApiFlagString` and others) are non-idiomatic.
+  (`ApiFlagString` and others) are non-idiomatic. [closed: pull request #707,
+  merge `051506a38`: the nine `sessions` exports and `runs.ApiSignalContext` now
+  use API casing, e.g. `APIFlagString` in `api/sessions/api_sessions.go`]
 - CI Windows steps without an explicit `-timeout` (check `ci-windows-shards.yml`).
 - DM6 second review: the strict replay fails open (body mismatch, ambiguous,
   missing or duplicate results do not fail it; changing leaf `DefaultAgentDepth`
@@ -64,7 +66,11 @@ evidence; an item is closed only by a pull request that names it.
 - `batchlife.ErrBatchFactsUnavailable` is an exported mutable variable (P3);
   `scopedCallToolsRequired` depth check duplicated in the root and `modelkit`;
   `ErrEdit*` copies in the root for one test; `APIEventsIdleTimerForTesting` test
-  seam in a production package.
+  seam in a production package [closed for the seam: pull request #707, merge
+  `051506a38`: the exported mutable hook is gone; the idle exit is tested with a
+  fake timer injected through the unexported `newAPIEventsCmd`, and the serve
+  replay test ends on the SSE `closed` frame under `--follow`, so it no longer
+  depends on the real idle timer].
 - stoprun P2: in `run_stop_inflight_test.go` the 30 s deadline starts only after
   `<-markerSeen`.
 - Day-of-2026-12-02 items: compsuper double generation gate; comptools package
@@ -76,7 +82,8 @@ evidence; an item is closed only by a pull request that names it.
 - Revert-check gaps that need a real provider stream or store: budget bu6, bu11,
   bu16; appbuild ab14; batchglue bg24; awaittasks cp24, cp25, cp25b, cp26.
   Reviewer P2s: ledger provenance of `UpdateSessionUsage`/`RecordMessageUsage`;
-  `ReactionPort` 13 methods (port limit about 12); interrupt TickOps does not
+  `ReactionPort` 13 methods (port limit about 12) [closed: pull request #706,
+  merge `e6032708a`: 12 methods]; interrupt TickOps does not
   release the `PrepareIdleContinuation` token on a disk/batch-question refusal
   (identical before the move); awaittasks hook-order test.
 - Isolated lane logs live in `.rush/agent-dbs/<session>/.rush/logs/rush.log`: do
