@@ -669,6 +669,30 @@ func ConfigureSelectedModels(cfg *Config, knownProviders []catwalk.Provider) err
 	return provresolve.ConfigureSelectedModels(cfg, knownProviders)
 }
 
+// CheckModelsIntegrityReadOnly resolves the same global and workspace
+// settings slots Load would read (identical normalization) and re-runs the
+// load-time models-integrity check over their raw bytes. It never
+// constructs a ConfigStore and never writes; the only I/O is reading the
+// config documents and their lock sources.
+func CheckModelsIntegrityReadOnly(workingDir, dataDir string) error {
+	globalDataPath := docread.NormalizeReloadPath(docread.SelectConfigSlot(GlobalConfigData()))
+	workspacePath := docread.NormalizeReloadPath(docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(dataDir)))
+	return settings.CheckModelsIntegrityReadOnly(globalDataPath, workspacePath, workingDir)
+}
+
+// CheckProcessPasswordReadOnly re-runs the load-time process-password
+// check (CheckProcessPassword's rule) over the same raw candidate slots,
+// with the same no-Load/no-write boundary as CheckModelsIntegrityReadOnly:
+// config-file reads only. It verifies the caller-supplied process password
+// against the workspace-local and global settings locks, exactly like the
+// writer commands' refusal, and reports settings.ErrWrongPassword on a
+// mismatch. A read failure fails closed (settings lock error).
+func CheckProcessPasswordReadOnly(password, workingDir, dataDir string) error {
+	globalDataPath := docread.NormalizeReloadPath(docread.SelectConfigSlot(GlobalConfigData()))
+	workspacePath := docread.NormalizeReloadPath(docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(dataDir)))
+	return settings.CheckProcessPasswordReadOnly(password, globalDataPath, workspacePath, workingDir)
+}
+
 // ---------------------------------------------------------------------------
 // cfgstore domain: the config store engine moved to
 // internal/config/store/cfgstore; the root keeps a stable facade.

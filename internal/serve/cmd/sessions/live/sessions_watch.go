@@ -13,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	sessview "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/view"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -84,17 +85,31 @@ rush sessions watch --interval 500ms
 func sessionsWatchCmdRun(cmd *cobra.Command, args []string) error {
 	interval, _ := cmd.Flags().GetDuration("interval")
 
-	a, err := cmdkit.SetupApp(cmd)
+	// Keep the config-only models-integrity gate setupApp applied; the
+	// store is then opened by the strictly read-only observer below.
+	cwd, err := cmdkit.ResolveCwd(cmd)
 	if err != nil {
 		return err
 	}
-	defer a.Shutdown()
+	if err := cmdkit.CheckObserverGatesAt(cwd, cmd); err != nil {
+		return err
+	}
+	// Strictly read-only observer: the same selected store setupApp would
+	// pick (the data-directory resolution below honors --data-dir / a
+	// configured data_directory), opened mode=ro — no writer-init/migrate
+	// lock, no migration, no recovery. A missing/incompatible/locked store
+	// reports unavailable instead of being created.
+	dataDir, err := sessobs.ResolveDataDirFrom(cwd, cmd)
+	if err != nil {
+		return err
+	}
+	obs, err := sessobs.Open(cmd.Context(), dataDir)
+	if err != nil {
+		return err
+	}
+	defer obs.Close()
+	a := obs.App
 
-	// Resolve the data directory from the already-booted app's config
-	// (honors --data-dir / a configured data_directory), not a raw
-	// cwd-based guess — same fix as `sessions locks` (task #231). See
-	// task #233. The session-activity classifier resolves its lock path
-	// from the app configuration.
 	ctx := cmd.Context()
 
 	var sessionID string

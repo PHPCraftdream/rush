@@ -2,9 +2,8 @@ package sessaudit
 
 // Everything the audit does to one database: open it strictly read-only,
 // verify its schema is a Rush schema, measure DB health, pick the sessions
-// to look at and summarise them. The driver-specific open lives in
-// sessions_audit_driver_*.go, whose build tags mirror internal/db's split so
-// the "sqlite" driver is registered exactly once per build.
+// to look at and summarise them. The driver-specific open (factored into
+// the shared session observer, sessobs) sits behind sessions_audit_driver.go.
 
 import (
 	"context"
