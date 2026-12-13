@@ -6,10 +6,14 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -121,8 +125,12 @@ func TestResponsesWSConnReportsFrameDecisionAndLogsParityFields(t *testing.T) {
 	exchange := func(frame string) ResponsesWSFrameInfo {
 		require.NoError(t, conn.BeginExchange())
 		require.False(t, conn.Chained(), "a new exchange has no frame decision yet")
-		require.NoError(t, conn.SendRaw(ctx, []byte(frame)))
+		wire := []byte(frame)
+		sent := append([]byte(nil), wire...)
+		require.NoError(t, conn.SendRaw(ctx, wire))
 		info := conn.FrameInfo()
+		_ = conn.FrameAttrs()
+		require.Equal(t, sent, wire, "send and observation preserve the caller's frame bytes")
 		_, err := conn.ReceiveRaw(ctx)
 		require.NoError(t, err)
 		require.NoError(t, conn.MarkCompleted())
@@ -131,10 +139,18 @@ func TestResponsesWSConnReportsFrameDecisionAndLogsParityFields(t *testing.T) {
 	first := exchange(diagFirst)
 	require.Equal(t, ResponsesWSFrameFull, first.Mode)
 	require.Equal(t, ResponsesWSFullFirstExchange, first.Reason)
+	firstAttrs := conn.FrameAttrs()
+	firstNote := transportnote.TransportObsFromFrameAttrs(firstAttrs, time.Now())
+	require.Equal(t, transportnote.FrameModeFull, firstNote.FrameMode)
+	require.NotContains(t, firstAttrs, "delta_items")
 	second := exchange(`{"type":"response.create","model":"m","store":false,` + diagLongTool + `,"input":[{"role":"user","content":"first"},{"type":"function_call","id":"fc-1","name":"lookup","arguments":"{}"},{"role":"user","content":"next"}]}`)
 	require.Equal(t, ResponsesWSFrameDelta, second.Mode)
 	require.True(t, conn.Chained())
 	require.Less(t, second.WireBytes, second.FullBytes)
+	attrs := conn.FrameAttrs()
+	note := transportnote.TransportObsFromFrameAttrs(attrs, time.Now())
+	require.Equal(t, transportnote.FrameModeDelta, note.FrameMode)
+	require.EqualValues(t, second.WireItems, note.DeltaItems)
 
 	var sent []map[string]any
 	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
@@ -272,4 +288,148 @@ func TestResponsesWSClosedBeforeAnyFrameNeedsAProviderCloseInsideTheWindow(t *te
 	var failed *ResponsesWSError
 	require.ErrorAs(t, err, &failed)
 	require.False(t, failed.ClosedBeforeAnyFrame(window), "a local close is not a provider close")
+}
+
+// Test-only recording wrapper around the REAL descriptor pass. When enabled,
+// the parity run invokes promptcache.PreparedCacheDiagnostic on the exact
+// message slice it is about to serialize — the same alias, never a copy and
+// never a replacement slice — mirroring the production seam where the agent
+// turn records the diagnostic over prepared.Messages before the provider
+// serializes the request. The wrapper records MessageDescriptors,
+// MessageKinds, and MessageDigests output.
+type responsesWSDiagParityObserver struct {
+	invoked     int
+	digests     [][]string
+	descriptors [][]promptcache.CacheMessageDescriptor
+	kinds       [][]string
+}
+
+func (o *responsesWSDiagParityObserver) observe(messages []fantasy.Message) {
+	o.invoked++
+	diagnostic := promptcache.PreparedCacheDiagnostic(messages, nil)
+	o.digests = append(o.digests, diagnostic.MessageDigests)
+	o.descriptors = append(o.descriptors, diagnostic.MessageDescriptors)
+	o.kinds = append(o.kinds, diagnostic.MessageKinds)
+}
+
+// responsesWSDiagParityMessages returns the prepared message lists for the
+// initial full request and the chained continuation request.
+func responsesWSDiagParityMessages() [][]fantasy.Message {
+	return [][]fantasy.Message{
+		{{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{fantasy.TextPart{Text: "first"}}}},
+		{
+			{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{fantasy.TextPart{Text: "first"}}},
+			{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.ToolCallPart{ToolCallID: "fc-1", ToolName: "lookup", Input: "{}"}}},
+			{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{fantasy.ToolResultPart{ToolCallID: "fc-1", Output: fantasy.ToolResultOutputContentText{Text: "tool result"}}}},
+			{Role: fantasy.MessageRoleUser, Content: []fantasy.MessagePart{fantasy.TextPart{Text: "follow-up"}}},
+		},
+	}
+}
+
+// responsesWSDiagParityFrame is the test-only request-producing layer: it
+// serializes the exact message slice that the enabled diagnostic pass
+// inspected into the raw response.create frame handed to the real websocket
+// SendRaw path.
+func responsesWSDiagParityFrame(messages []fantasy.Message) []byte {
+	input := make([]map[string]any, 0, len(messages))
+	for _, m := range messages {
+		for _, part := range m.Content {
+			switch p := part.(type) {
+			case fantasy.TextPart:
+				input = append(input, map[string]any{"role": string(m.Role), "content": p.Text})
+			case fantasy.ToolCallPart:
+				input = append(input, map[string]any{"type": "function_call", "id": p.ToolCallID, "name": p.ToolName, "arguments": p.Input})
+			case fantasy.ToolResultPart:
+				text := ""
+				if out, ok := p.Output.(fantasy.ToolResultOutputContentText); ok {
+					text = out.Text
+				}
+				input = append(input, map[string]any{"type": "function_call_output", "call_id": p.ToolCallID, "output": text})
+			}
+		}
+	}
+	frame, err := json.Marshal(map[string]any{
+		"type": "response.create", "model": "m", "store": false,
+		"tools": []map[string]any{{"name": "lookup", "description": strings.Repeat("A deliberately long tool description keeps the continuation frame shorter than the full request frame.", 2), "parameters": map[string]any{"type": "object"}}},
+		"input": input,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return frame
+}
+
+// responsesWSDiagParityRun sends the two requests through the real websocket
+// send path against an in-process fake server and returns the raw request
+// frames the server received. observer is the optional cache diagnostic pass
+// invoked on the exact message slice before frame serialization.
+func responsesWSDiagParityRun(t *testing.T, observer *responsesWSDiagParityObserver) [][]byte {
+	t.Helper()
+	requests := make(chan []byte, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for i := 0; i < 2; i++ {
+			_, frame, readErr := conn.ReadMessage()
+			if readErr != nil {
+				return
+			}
+			requests <- frame
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(diagDone)); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	options := responsesWSTestOptions(server.URL)
+	options.Protocol = "public-openai-responses"
+	conn, err := DialResponsesWebSocket(ctx, options)
+	require.NoError(t, err)
+	defer conn.Close()
+	received := make([][]byte, 0, 2)
+	for _, messages := range responsesWSDiagParityMessages() {
+		require.NoError(t, conn.BeginExchange())
+		if observer != nil {
+			// The real diagnostic pass runs on this exact slice; serialization
+			// below uses the same slice, never a copy or replacement.
+			observer.observe(messages)
+		}
+		require.NoError(t, conn.SendRaw(ctx, responsesWSDiagParityFrame(messages)))
+		received = append(received, responsesWSDeltaRegressionReceive(t, ctx, requests))
+		_, err = conn.ReceiveRaw(ctx)
+		require.NoError(t, err)
+		require.NoError(t, conn.MarkCompleted())
+	}
+	return received
+}
+
+// TestResponsesWSCacheDiagnosticObserverParity sends the same two requests
+// (initial full frame, then a chained delta) through the real websocket send
+// path once with the cache diagnostic observer disabled and once enabled, and
+// requires the server-received raw frames to stay byte-for-byte identical.
+func TestResponsesWSCacheDiagnosticObserverParity(t *testing.T) {
+	disabled := responsesWSDiagParityRun(t, nil)
+	observer := &responsesWSDiagParityObserver{}
+	enabled := responsesWSDiagParityRun(t, observer)
+	require.Equal(t, 2, observer.invoked, "recording observer is invoked once per exchange")
+	require.Equal(t, disabled, enabled, "cache diagnostic observer is observation-only: server-received frames must be byte-identical with the observer disabled and enabled")
+	require.Len(t, observer.digests[0], 1)
+	require.Len(t, observer.digests[1], 4)
+	require.NotEmpty(t, observer.digests[0][0], "the observer produced a message digest")
+	for run, expected := 0, 1; run < 2; run, expected = run+1, 4 {
+		require.Len(t, observer.descriptors[run], expected, "run %d: descriptor count matches enabled messages", run)
+		require.Len(t, observer.kinds[run], expected, "run %d: kind count matches enabled messages", run)
+		for i, d := range observer.descriptors[run] {
+			require.Len(t, d, 32, "run %d message %d: descriptor is 32 bytes", run, i)
+			require.False(t, d == promptcache.CacheMessageDescriptor{}, "run %d message %d: descriptor was computed, not left zero", run, i)
+			require.NotEmpty(t, observer.kinds[run][i], "run %d message %d: kind is non-empty", run, i)
+		}
+	}
+	fullSecond := len(responsesWSDiagParityFrame(responsesWSDiagParityMessages()[1]))
+	require.Less(t, len(enabled[1]), fullSecond, "second exchange travels as a chained delta, not a full frame")
 }

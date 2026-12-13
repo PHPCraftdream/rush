@@ -30,7 +30,8 @@ func (t *codexWebSocketTransport) Acquire(ctx context.Context, request codexprov
 	lease, err := t.ResponsesWSManager.Acquire(ctx, nettransport.ResponsesWSOptions{
 		Protocol: "codex-responses", Endpoint: request.Endpoint, ReadPolicy: nettransport.ResponsesWSReadRequestContext,
 		AuthToken: request.AuthToken, Headers: request.Headers, Network: network, StillCurrent: request.StillCurrent,
-		Owner: nettransport.ResponsesWSOwner{AccountID: request.AccountID, AuthRevision: request.AuthRevision, ConversationID: request.ConversationID},
+		CredentialCurrent: request.CredentialCurrent,
+		Owner:             nettransport.ResponsesWSOwner{AccountID: request.AccountID, AuthRevision: request.AuthRevision, ConversationID: request.ConversationID},
 	}, nettransport.ResponsesWSPlannedMaxAge)
 	if err != nil {
 		return nil, err

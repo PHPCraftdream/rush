@@ -886,7 +886,10 @@ rush models bump worker down --local
 
 `models state` shows the currently-effective values for all four slots and
 the per-scope breakdown so you always know whether your `--local` workspace
-overrides your global default or vice versa.
+overrides your global default or vice versa. Custom roles created with
+`rush roles set` are listed there too — effective model, tools restriction,
+defining scope — and the RESTORE block includes a `rush roles set` command
+per role so the whole state can be re-created from the output alone.
 
 **The cascade has a third level: session.** `--global`/`--local` (system/
 workspace) both live in the config file (`rush.ktav`, or legacy `rush.json`)

@@ -15,7 +15,17 @@ import (
 
 // ErrBatchFactsUnavailable marks a missing node source dependency. It is a
 // terminal condition: callers must surface it as an error, never retry it.
-var ErrBatchFactsUnavailable = errors.New("batch facts: node source unavailable")
+// It is a typed-string CONSTANT (implements error via Error()): a constant
+// cannot be reassigned, so the sentinel identity cannot be mutated by a
+// stray `ErrBatchFactsUnavailable = ...` in this package or a test. Boxing
+// into an error interface preserves the comparable value, so errors.Is
+// identity holds for copies such as the root alias
+// ErrBatchFactsSourceUnavailable in internal/agent/agent_codex_recovery.go.
+type batchFactsUnavailableError string
+
+func (e batchFactsUnavailableError) Error() string { return string(e) }
+
+const ErrBatchFactsUnavailable batchFactsUnavailableError = "batch facts: node source unavailable"
 
 // UnknownBatchCutoverFacts is the flag-ON fail-safe: no node source could be
 // constructed (no binding, no live reader). It never touches the ledger and

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/fs"
 	"github.com/PHPCraftdream/rush/internal/store/history"
 	"github.com/stretchr/testify/require"
 )
@@ -122,17 +123,23 @@ func TestEditMultipleMatchesProofRequiresSentinelAndNoRefresh(t *testing.T) {
 		err       error
 		refreshed bool
 		proof     bool
+		typed     bool
 	}{
-		{"typed", ErrEditMultipleMatches, false, true},
-		{"generic same text", errors.New(ErrEditMultipleMatches.Error()), false, false},
-		{"typed refreshed", ErrEditMultipleMatches, true, false},
-		{"generic missing same text", errors.New(ErrEditOldStringNotFound.Error()), false, false},
+		{"typed", fs.ErrEditMultipleMatches, false, true, true},
+		{"generic same text", errors.New(fs.ErrEditMultipleMatches.Error()), false, false, false},
+		{"typed refreshed", fs.ErrEditMultipleMatches, true, false, true},
+		{"generic missing same text", errors.New(fs.ErrEditOldStringNotFound.Error()), false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			response := EditReplacementErrorResponse(tc.err, tc.refreshed)
 			require.True(t, response.IsError)
 			require.Equal(t, tc.err.Error(), response.Content)
+			if tc.typed {
+				// Identity oracle: the typed input must be the real fs sentinel,
+				// not merely an error with equal text.
+				require.ErrorIs(t, tc.err, fs.ErrEditMultipleMatches)
+			}
 			if !tc.proof {
 				require.Empty(t, response.Metadata)
 				return

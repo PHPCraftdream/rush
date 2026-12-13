@@ -10,6 +10,8 @@ package drainctl
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -225,10 +227,65 @@ func TestWaitForHintIsBoundedByTheFallbackAndByUntil(t *testing.T) {
 	}
 }
 
-func TestRunMaintenanceSweepWithoutAStoreDoesNothing(t *testing.T) {
-	host := &fakeReactionHost{arb: &Arbiter{}}
-	w := &ReactionComponent{Port: host}
-	require.NotPanics(t, func() { w.RunMaintenanceSweep(context.Background()) })
+// fakeMaintenanceStore pins the retention purge: RunMaintenanceSweep must
+// call BatchPurgeExpired exactly once with the retention cutoff.
+type fakeMaintenanceStore struct {
+	purges  int
+	cutoffs []int64
+}
+
+func (f *fakeMaintenanceStore) BatchPurgeExpired(_ context.Context, cutoff int64) (int64, error) {
+	f.purges++
+	f.cutoffs = append(f.cutoffs, cutoff)
+	return 0, nil
+}
+
+// TestRunMaintenanceSweepUsesItsOwnMaintenanceStore pins the split: the purge
+// store arrives through the component's Maintenance field (never through
+// ReactionPort), a missing store (nil interface or typed-nil
+// *session.BatchStore, the root's unbound case) is a no-op, and a bound store
+// is purged exactly once with the retention cutoff.
+func TestRunMaintenanceSweepUsesItsOwnMaintenanceStore(t *testing.T) {
+	// No Maintenance set: nothing panics and no purge happens.
+	var typedNil *session.BatchStore
+	for name, store := range map[string]ReactionMaintenanceStore{
+		"nil interface": nil,
+		"typed nil":     typedNil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := &ReactionComponent{Port: &fakeReactionHost{arb: &Arbiter{}}, Maintenance: store}
+			require.NotPanics(t, func() { w.RunMaintenanceSweep(context.Background()) })
+		})
+	}
+	// A bound store: one purge, at the retention cutoff.
+	store := &fakeMaintenanceStore{}
+	w := &ReactionComponent{Port: &fakeReactionHost{arb: &Arbiter{}}, Maintenance: store}
+	before := session.BatchRetentionCutoff(time.Now())
+	w.RunMaintenanceSweep(context.Background())
+	after := session.BatchRetentionCutoff(time.Now())
+	require.Equal(t, 1, store.purges, "the retention purge runs once per sweep")
+	require.Len(t, store.cutoffs, 1)
+	// The bracket prevents a Unix-second-boundary sampling flake.
+	require.GreaterOrEqual(t, store.cutoffs[0], before)
+	require.LessOrEqual(t, store.cutoffs[0], after)
+}
+
+// TestReactionPortStaysFlat is the revert guard for #406: ReactionPort is
+// flattened and counted; if a hypothetical revert re-adds ReactionStore (or
+// any other member) to the interface (and the root adapter), the count
+// assertion fails and names every flattened method.
+func TestReactionPortStaysFlat(t *testing.T) {
+	typ := reflect.TypeFor[ReactionPort]()
+	names := make([]string, 0, typ.NumMethod())
+	for i := range typ.NumMethod() {
+		names = append(names, typ.Method(i).Name)
+	}
+	sort.Strings(names)
+	t.Logf("flattened ReactionPort methods (%d): %v", len(names), names)
+	require.LessOrEqual(t, len(names), 12,
+		"ReactionPort grew past 12 methods: %v", names)
+	require.NotContains(t, names, "ReactionStore",
+		"the maintenance store must stay outside ReactionPort (#406)")
 }
 
 func TestCLIScopePicksTheEarliestOnceWake(t *testing.T) {

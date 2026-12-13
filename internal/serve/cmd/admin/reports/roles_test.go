@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -98,6 +99,67 @@ func TestRolesCLISetShowUpdateAndRemove(t *testing.T) {
 	output, err = runRolesTestCommand(t, globalPath, "list", "--scope", "global", "--json")
 	require.NoError(t, err, output)
 	require.JSONEq(t, `[]`, output)
+}
+
+// TestRolesCLIShowFiltersAtScope proves `roles show <name>` filters by exact
+// role name in BOTH branches of runCustomRolesRead: with an explicit scope
+// (only that scope's definitions) and with the merged default view. A missing
+// name must error with "custom role ... is not configured" and print nothing;
+// a scope list without a name keeps printing every role at that scope. Two
+// roles at the same scope make any unfiltered show output visible. isolate
+// points both RUSH_GLOBAL_DATA and RUSH_GLOBAL_CONFIG at throwaway dirs.
+func TestRolesCLIShowFiltersAtScope(t *testing.T) {
+	globalDir, _, _ := isolateLockEnv(t)
+	globalPath := filepath.Join(globalDir, "rush.json")
+	output, err := runRolesTestCommand(t, globalPath, "set", "role_a", "zai/glm-5.3", "--scope", "global", "--json")
+	require.NoError(t, err, output)
+	output, err = runRolesTestCommand(t, globalPath, "set", "role_b", "zai/glm-4.6", "--scope", "global", "--json")
+	require.NoError(t, err, output)
+
+	// Explicit scope: show returns exactly one role, text and JSON.
+	output, err = runRolesTestCommand(t, globalPath, "show", "role_b", "--scope", "global", "--json")
+	require.NoError(t, err, output)
+	var shown customRoleView
+	require.NoError(t, json.Unmarshal([]byte(output), &shown))
+	require.Equal(t, "role_b", shown.Name)
+	require.Equal(t, "global", shown.Source)
+
+	output, err = runRolesTestCommand(t, globalPath, "show", "role_b", "--scope", "global")
+	require.NoError(t, err, output)
+	require.Equal(t, 1, strings.Count(output, "\n"), "explicit-scope show must print exactly one row: %q", output)
+	require.True(t, strings.HasPrefix(output, "role_b\t"), "row must be role_b: %q", output)
+
+	// Explicit scope: a missing name errors and writes nothing.
+	output, err = runRolesTestCommand(t, globalPath, "show", "role_c", "--scope", "global", "--json")
+	require.Error(t, err, output)
+	require.Contains(t, err.Error(), `custom role "role_c" is not configured`)
+	require.Empty(t, output)
+	output, err = runRolesTestCommand(t, globalPath, "show", "role_c", "--scope", "global")
+	require.Error(t, err, output)
+	require.Contains(t, err.Error(), `custom role "role_c" is not configured`)
+	require.Empty(t, output)
+
+	// Explicit scope list (no name) still shows every role at the scope.
+	output, err = runRolesTestCommand(t, globalPath, "list", "--scope", "global", "--json")
+	require.NoError(t, err, output)
+	var listed []customRoleView
+	require.NoError(t, json.Unmarshal([]byte(output), &listed))
+	require.Len(t, listed, 2)
+
+	// Same two assertions without a scope (merged view).
+	output, err = runRolesTestCommand(t, globalPath, "show", "role_a", "--json")
+	require.NoError(t, err, output)
+	shown = customRoleView{}
+	require.NoError(t, json.Unmarshal([]byte(output), &shown))
+	require.Equal(t, "role_a", shown.Name)
+	output, err = runRolesTestCommand(t, globalPath, "show", "role_a")
+	require.NoError(t, err, output)
+	require.Equal(t, 1, strings.Count(output, "\n"), "merged show must print exactly one row: %q", output)
+	require.True(t, strings.HasPrefix(output, "role_a\t"), "row must be role_a: %q", output)
+	output, err = runRolesTestCommand(t, globalPath, "show", "role_c")
+	require.Error(t, err, output)
+	require.Contains(t, err.Error(), `custom role "role_c" is not configured`)
+	require.Empty(t, output)
 }
 
 func TestRolesCLIInvalidInputDoesNotWrite(t *testing.T) {

@@ -319,18 +319,39 @@ func parkTestLeaf(t *testing.T, e *Engine, root ID, group string) uint64 {
 	t.Helper()
 	spec := Spec{Batch: &BatchSpec{Mode: ModeParallel, Notify: NotifyAll, Items: []Spec{{Task: &TaskSpec{Kind: "controlled", Group: group}}}}}
 	coreTestApply(t, e, Event{Type: EventSubmit, Root: root, Spec: spec})
+	parkTestCheckLiveStates(t, e)
 	v, ok := e.View(ID(root + ".1"))
 	if !ok {
 		t.Fatalf("leaf %s.1 missing", root)
 	}
 	if v.State == StateStarting {
-		coreTestApply(t, e, Event{Type: EventStarted, Node: v.ID, Token: v.Token})
+		parkTestApply(t, e, Event{Type: EventStarted, Node: v.ID, Token: v.Token})
 	}
 	return v.Token
 }
 
 func parkTestEvent(typ EventType, node ID, token uint64, seq uint64) Event {
 	return Event{Type: typ, Node: node, Token: token, Seq: seq}
+}
+
+func parkTestCheckLiveStates(t *testing.T, e *Engine) {
+	t.Helper()
+	want, pending := 0, 0
+	for _, n := range e.nodes {
+		if n.task != nil && !n.view.State.Terminal() &&
+			(n.parkResume || (n.park != nil && (!n.park.Phase.Disposition() || n.park.Charged))) {
+			want++
+		}
+		if n.parkResume && n.park != nil && n.park.Phase == park.PhaseAnswered {
+			pending++
+		}
+	}
+	if e.liveParkStates != want {
+		t.Fatalf("live park-state count %d, recomputed %d", e.liveParkStates, want)
+	}
+	if e.pendingResumeCount != pending {
+		t.Fatalf("pending resume count %d, recomputed %d", e.pendingResumeCount, pending)
+	}
 }
 
 // parkTestApply applies an accepted park/legacy event and re-checks the
@@ -344,6 +365,7 @@ func parkTestApply(t *testing.T, e *Engine, ev Event) Transition {
 		t.Fatalf("event %+v: %v", ev, err)
 	}
 	parkTestCheckAccounting(t, e)
+	parkTestCheckLiveStates(t, e)
 	return tr
 }
 
@@ -351,6 +373,7 @@ func parkTestReject(t *testing.T, e *Engine, ev Event) {
 	t.Helper()
 	coreTestReject(t, e, ev, ErrInvalidEvent)
 	parkTestCheckAccounting(t, e)
+	parkTestCheckLiveStates(t, e)
 }
 
 func parkTestCheckAccounting(t *testing.T, e *Engine) {

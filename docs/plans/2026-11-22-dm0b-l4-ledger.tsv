@@ -2,10 +2,17 @@
 #
 # VERDICT: this lane moves one production declaration (turnSmartServiceTier -> turnstep.TurnSmartServiceTier,
 # row L4-052, found by review: the first pass called it blocked on a false premise). The planned 10 files and
-# 104 declarations are otherwise not movable in this tree: their implementations already left the internal/agent
+# 104 declarations were examined; 84 of them have rows below (L4-001..L4-084 — the ledger has exactly 84
+# declaration rows, not 104). Their implementations already left the internal/agent
 # root, and what remains is the root retention layer plus *coordinator / *sessionAgent
-# methods this lane must not move. Every declaration of every in-scope file at HEAD has
-# one row below; the proof column carries the anchor.
+# methods this lane must not move.
+# CORRECTED BASELINE (dated 2026-12-12, read at source baseline ac195a74bf4b1e9a8b94950249fc82a4b9d9c24e,
+# parent of ledger-introducing commit a342c26f7696db89703e90208eb0e66dc00fd291; field blocks read via
+# git show of step_progress.go and turn_progress_guard.go at that revision): the 20 field declarations
+# (step_progress.go: readSpan ×2, namedSpan ×2, stepClassifyCtx ×1; turn_progress_guard.go:
+# turnProgress ×7, stepGuard ×6, progressGuardTool ×2) are NOT separately rowed — they are absent from the ledger, so NOT every
+# declaration of every in-scope file has a row. The 84 rows cover exactly the non-field declarations
+# the census rowed; rows L4-001..L4-084 stand as recorded.
 #
 # ERRATA (orchestrator, after review; P2/P3 kept as backlog, not fixed here):
 #   - the ledger omits 20 field declarations: step_progress.go:31,124-127,150-152 (5) and
