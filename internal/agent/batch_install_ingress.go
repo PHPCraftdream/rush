@@ -34,6 +34,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // R11F (M3): the exported one-authority seam between the app-owned batch
@@ -447,6 +448,19 @@ func startBatchAgentTurn(ctx context.Context, req batchAgentRunRequest, host chi
 		runCtx = WithCallOptions(runCtx, co)
 	}
 	call := fantasy.ToolCall{ID: req.ToolCallID, Name: req.Tool, Input: string(req.Input)}
+	// RA2b round 2 (task #378): a resumed attempt continues the EXISTING
+	// child session — same durable payload, the executor adds the
+	// resume_session_id (the tool-tail flag itself travels the context,
+	// never the durable payload).
+	if req.ResumeChildSessionID != "" {
+		input, inErr := state.ResumeCallInput(req.Input, req.ResumeChildSessionID)
+		if inErr != nil {
+			cancel()
+			releaseCredentials()
+			return nil, inErr
+		}
+		call.Input = input
+	}
 	return childagent.RunTool(runCtx, cancel, leaf, call, lifecycle.NoChildSelected, childScope.Close, releaseCredentials), nil
 }
 
@@ -716,6 +730,13 @@ func (h coordinatorSubAgentHost) ErrAgentRoleUnconfigured() error {
 
 func (h coordinatorSubAgentHost) ErrAgentRoleMismatch() error {
 	return ErrAgentRoleMismatch
+}
+
+// ChildMessages lists a child session's stored history through the ACTUAL
+// message service (bground.SubPolicyPort): the batch tool-tail continuation
+// admission gate validates this tail before the child runs.
+func (h coordinatorSubAgentHost) ChildMessages(ctx context.Context, sessionID string) ([]message.Message, error) {
+	return h.coordinator.messages.List(ctx, sessionID)
 }
 
 // BatchChildTools performs the *sessionAgent type assertion the moved

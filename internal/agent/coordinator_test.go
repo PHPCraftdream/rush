@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	agenttools "github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -215,6 +217,31 @@ func agentResultWithText(text string) *fantasy.AgentResult {
 			},
 		},
 	}
+}
+
+// TestAgentToolStillRejectsEmptyPrompt pins the public API contract of the
+// real agent tool: a resume call whose Prompt is empty must keep returning
+// an IsError response (the tool requires a new user prompt).
+func TestAgentToolStillRejectsEmptyPrompt(t *testing.T) {
+	env := testEnv(t)
+	coord := newToolPinningCoordinator(t, env, false)
+
+	parent, err := env.sessions.Create(t.Context(), "empty-prompt parent")
+	require.NoError(t, err)
+	child, err := env.sessions.CreateTaskSession(t.Context(), "empty-prompt child", parent.ID, "child")
+	require.NoError(t, err)
+
+	tool, err := coord.agentTool(t.Context())
+	require.NoError(t, err, "the real agent tool must build in the test coordinator")
+	ctx := t.Context()
+	ctx = context.WithValue(ctx, agenttools.SessionIDContextKey, parent.ID)
+	ctx = context.WithValue(ctx, agenttools.MessageIDContextKey, "empty-prompt-parent-msg")
+	input := fmt.Sprintf(`{"resume_session_id":%q,"prompt":""}`, child.ID)
+	resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "empty-prompt-tool-call", Input: input})
+	require.NoError(t, err)
+	require.True(t, resp.IsError,
+		"the agent tool must keep rejecting a resume with an empty Prompt")
+	require.Contains(t, resp.Content, "prompt is required")
 }
 
 func TestRunSubAgent(t *testing.T) {

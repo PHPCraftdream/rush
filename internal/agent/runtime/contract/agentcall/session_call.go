@@ -109,6 +109,15 @@ type SessionAgentCall struct {
 	Recovery             *CodexRecoveryState `json:"-"`
 	RecoverySpentTokens  int64               `json:"-"`
 
+	// BatchToolTailContinuation marks an internal batch-executor continuation
+	// of a stored child session whose history ends on a validated tool-result
+	// tail (see bground.RunSubAgent's tail gate): the empty Prompt is
+	// intentional — the turn reacts to the stored tool result, never to typed
+	// text — and runTurn must not create a user row for it. Admission refuses
+	// the flag unless the stored history validates; it is set ONLY by the
+	// batch Start caller's SubAgentParams and is never durable-queue-persisted.
+	BatchToolTailContinuation bool `json:"-"`
+
 	// InjectID, when non-empty, is the ID of a pending_injects row that
 	// must be deleted AFTER successful OS lock acquisition. Set by the
 	// cross-process interrupt inject path (startDetachedRun) to
