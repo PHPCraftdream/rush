@@ -619,3 +619,132 @@ func TestRetryBoundedUsesInjectedWaitForResolver(t *testing.T) {
 	require.Equal(t, parkSettleAttempts-1, waits, "one injected wait between each pair of attempts")
 	require.NoError(t, RetryBounded(t.Context(), nil, func() error { return nil }), "nil wait selects the default timer")
 }
+
+// RA2b round 2 (task #378) registry tests: exact parked-scope resolution,
+// refusal fail-closed semantics with hold dispositions, exactly-once
+// registration on P delivery, and removals.
+func TestResumeRegisteringParkPortRegistersOnlyAfterP(t *testing.T) {
+	reg := NewResumeRegistry()
+	delivered := ParkPortFunc(func(_ context.Context, e jobbatch.Event) error {
+		if e.Type != jobbatch.EventParkPublished {
+			return errors.New("unexpected event")
+		}
+		return nil
+	})
+	port := RegisteringParkPort(delivered, func() {
+		reg.Register(ResumeEntry{Owner: "o", Root: "r", Node: "n", QuestionToken: 5, Seq: 1, ChildSessionID: "c", Scope: NewScope()})
+	})
+	require.NoError(t, port.DeliverParkEvent(t.Context(), jobbatch.Event{Type: jobbatch.EventParkPublished}))
+	entry, verdict := reg.Resolve(ResumeRef{Owner: "o", Root: "r", Node: "n"}, 9)
+	require.Equal(t, ResumeUse, verdict)
+	require.Equal(t, uint64(9), entry.ResumedToken, "the presented admission token is the reattach")
+	require.Equal(t, int64(5), entry.QuestionToken)
+
+	// A REFUSED publish must register nothing.
+	failing := ParkPortFunc(func(context.Context, jobbatch.Event) error { return errors.New("refused") })
+	port = RegisteringParkPort(failing, func() {
+		reg.Register(ResumeEntry{Owner: "o2", Root: "r", Node: "n2"})
+	})
+	require.Error(t, port.DeliverParkEvent(t.Context(), jobbatch.Event{Type: jobbatch.EventParkPublished}))
+	_, verdict = reg.Resolve(ResumeRef{Owner: "o2", Root: "r", Node: "n2"}, 1)
+	require.Equal(t, ResumeNone, verdict, "a failed publish never registers")
+}
+
+func TestResumeRegistryRefusals(t *testing.T) {
+	heldScope := NewScope()
+	h, err := heldScope.HoldPark(1)
+	require.NoError(t, err)
+	require.NoError(t, heldScope.PublishQuestion(func(uint64) error { return nil }))
+	require.Equal(t, uint64(1), h.Sequence())
+
+	reg := NewResumeRegistry()
+	ref := ResumeRef{Owner: "owner", Root: "root", Node: "root.1"}
+	reg.Register(ResumeEntry{
+		Owner: ref.Owner, Root: ref.Root, Node: ref.Node,
+		QuestionToken: 1, Seq: 1, ChildSessionID: "child-q", RouteRevision: 1, Scope: heldScope,
+	})
+
+	// Foreign owner: fail closed, hold UNTOUCHED, entry kept.
+	_, verdict := reg.Resolve(ResumeRef{Owner: "other", Root: ref.Root, Node: ref.Node}, 2)
+	require.Equal(t, ResumeForeign, verdict)
+	_, held := heldScope.HeldSequence()
+	require.True(t, held, "a foreign refusal leaves the hold untouched")
+	require.Equal(t, 1, reg.Len())
+
+	// Wrong-token second Start: fail closed, hold released, entry removed.
+	reg2 := NewResumeRegistry()
+	reg2.Register(ResumeEntry{
+		Owner: "o", Root: "r", Node: "n", QuestionToken: 1, Seq: 1,
+		ChildSessionID: "c", Scope: heldScope, ResumedToken: 77,
+	})
+	_, verdict = reg2.Resolve(ResumeRef{Owner: "o", Root: "r", Node: "n"}, 2)
+	require.Equal(t, ResumeStale, verdict)
+	_, held = heldScope.HeldSequence()
+	require.False(t, held, "a wrong-token refusal resolves the hold — no strand")
+	require.Equal(t, 0, reg2.Len())
+
+	// Missing child session: stale, removed.
+	reg3 := NewResumeRegistry()
+	reg3.Register(ResumeEntry{Owner: "o", Root: "r", Node: "n", Scope: heldScope})
+	_, verdict = reg3.Resolve(ResumeRef{Owner: "o", Root: "r", Node: "n"}, 3)
+	require.Equal(t, ResumeStale, verdict)
+	require.Equal(t, 0, reg3.Len())
+
+	// None: fresh behavior.
+	_, verdict = reg.Resolve(ResumeRef{Owner: "owner", Root: "root", Node: "root.9"}, 1)
+	require.Equal(t, ResumeNone, verdict)
+
+	// Removal helpers: MarkConsumed latches the receipt; Remove drops.
+	reg.MarkConsumed(ref)
+	require.True(t, reg.Consumed(ref))
+	reg.Remove(ref)
+	require.Equal(t, 0, reg.Len())
+
+	// Audit item 2: the registry NEVER replaces the original held scope;
+	// removal resolves its live hold by the exact published fence.
+	reg4 := NewResumeRegistry()
+	fresh := NewScope()
+	fh, ferr := fresh.HoldPark(1)
+	require.NoError(t, ferr)
+	require.Equal(t, uint64(0), fh.Sequence())
+	require.NoError(t, fresh.PublishQuestion(func(uint64) error { return nil }))
+	reg4.Register(ResumeEntry{
+		Owner: "o", Root: "r", Node: "n", QuestionToken: 1, Seq: 1,
+		ChildSessionID: "c", Scope: fresh,
+	})
+	require.Same(t, fresh, reg4.HeldScope(ResumeRef{Owner: "o", Root: "r", Node: "n"}),
+		"the original held scope survives the reattach")
+	_, held = fresh.HeldSequence()
+	require.True(t, held, "the question stays held through the continuation")
+	reg4.Remove(ResumeRef{Owner: "o", Root: "r", Node: "n"})
+	_, held = fresh.HeldSequence()
+	require.False(t, held, "removal resolves the hold by the exact fence — no strand")
+}
+
+// Audit item 7: a consumed entry accepts a NEWER admission token (the
+// engine re-arms a fresh token on every start-rejected retry) and updates
+// the recorded resumed identity; an UNCONSUMED attached entry under a
+// different token stays a stale refusal.
+func TestResumeConsumedEntryAcceptsRetryToken(t *testing.T) {
+	reg := NewResumeRegistry()
+	ref := ResumeRef{Owner: "o", Root: "r", Node: "n"}
+	reg.Register(ResumeEntry{
+		Owner: "o", Root: "r", Node: "n", QuestionToken: 1, Seq: 1,
+		ChildSessionID: "c", Scope: NewScope(),
+	})
+	_, verdict := reg.Resolve(ref, 10)
+	require.Equal(t, ResumeUse, verdict)
+	reg.MarkConsumed(ref)
+	entry, verdict := reg.Resolve(ref, 11)
+	require.Equal(t, ResumeUse, verdict, "a consumed entry accepts the re-admitted newer token")
+	require.Equal(t, uint64(11), entry.ResumedToken)
+
+	reg2 := NewResumeRegistry()
+	reg2.Register(ResumeEntry{
+		Owner: "o", Root: "r", Node: "n", QuestionToken: 1, Seq: 1,
+		ChildSessionID: "c", Scope: NewScope(),
+	})
+	_, _ = reg2.Resolve(ref, 10)
+	_, verdict = reg2.Resolve(ref, 11)
+	require.Equal(t, ResumeStale, verdict, "an unconsumed second Start under another token is stale")
+}

@@ -64,6 +64,25 @@ func WithBridgeInvocation(ctx context.Context, inv BridgeInvocation) context.Con
 	return context.WithValue(ctx, BridgeInvocationKey{}, inv)
 }
 
+// BatchToolTailContinuationKey carries the RA2b resumed-Start launch flag
+// from the batch executor's Start (the lease-owning wrapper) to the agent
+// tool closure, bound to the EXACT resumed child session id: only the tool
+// call resuming THAT session may run as a tool-tail continuation (in-process
+// only, never durable).
+type BatchToolTailContinuationKey struct{}
+
+func WithBatchToolTailContinuation(ctx context.Context, childSessionID string) context.Context {
+	return context.WithValue(ctx, BatchToolTailContinuationKey{}, childSessionID)
+}
+
+func BatchToolTailContinuationFor(ctx context.Context, childSessionID string) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(BatchToolTailContinuationKey{}).(string)
+	return marked != "" && marked == childSessionID
+}
+
 func BridgeInvocationFrom(ctx context.Context) (BridgeInvocation, bool) {
 	inv, _ := ctx.Value(BridgeInvocationKey{}).(BridgeInvocation)
 	if ctx == nil || inv.RegistryID == "" {

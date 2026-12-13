@@ -30,28 +30,17 @@ import (
 
 type batchAgentRunRequest = state.RunRequest[*batchLeafPolicyContext, BatchWorkIngress]
 
-// Root compatibility aliases for the 2026-12-01 W152 slice: batch_exec.go
-// moved to internal/agent/runtime/batch/batchexec (child-owned ports in
-// batchexec/leaf_ports.go); these aliases and the host-port injection in
-// newBatchExecutor keep every root caller source-compatible (absorbed here
-// after review rejected a new root batch_exec_shim.go file).
+// Root compatibility aliases for the 2026-12-01 W152 slice (batch_exec.go
+// moved to batchexec; these keep every root caller source-compatible).
 type (
-	// batchLeafPayload is the moved agent.batchLeafPayload.
-	batchLeafPayload = batchexec.LeafPayload
-	// batchLeafTimeoutSpec is the moved agent.batchLeafTimeoutSpec.
-	batchLeafTimeoutSpec = batchexec.LeafTimeoutSpec
-	// batchLeafEnv is the moved agent.batchLeafEnv.
-	batchLeafEnv = batchexec.LeafEnv
-	// batchLeafFamily is the moved agent.batchLeafFamily (start -> Start).
-	batchLeafFamily = batchexec.LeafFamily
-	// batchExecutor is the moved agent.batchExecutor.
-	batchExecutor = batchexec.Executor
-	// batchLeafPolicyContext is the moved agent.batchLeafPolicyContext
-	// (definition relocated verbatim to batchexec.PolicyContext).
+	batchLeafPayload       = batchexec.LeafPayload
+	batchLeafTimeoutSpec   = batchexec.LeafTimeoutSpec
+	batchLeafEnv           = batchexec.LeafEnv
+	batchLeafFamily        = batchexec.LeafFamily
+	batchExecutor          = batchexec.Executor
 	batchLeafPolicyContext = batchexec.PolicyContext
-	// batchArgvFamily / batchShellFamily are the moved agent families.
-	batchArgvFamily  = batchexec.ArgvFamily
-	batchShellFamily = batchexec.ShellFamily
+	batchArgvFamily        = batchexec.ArgvFamily
+	batchShellFamily       = batchexec.ShellFamily
 )
 
 // newBatchExecutor keeps the historical root constructor signature; the body
@@ -164,12 +153,36 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 	}
 	req.SetHandoff(pctClaimCapturedHandoffViaIngress(env, p))
 	req.Ingress = callIngress(env)
+	// RA2b (task #378): resumed-Start consult, dormant unless BOTH the park
+	// port and the injected registry are wired (nil in production). Exact
+	// parked scope + new admission token; a hit resumes the entry's child
+	// session via the tool-tail continuation after the once-per-attempt C
+	// transaction; foreign/stale/wrong-token fails closed (hold untouched
+	// for foreign, resolved for stale — see childagent.ResumeVerdict).
+	var parkResume *parkResumeRef
+	if f.deps.Park != nil && f.deps.ParkRegistry != nil {
+		probe := childagent.ResumeRef{Owner: p.SessionID, Root: string(batchmeta.OutputRoot(l.ID)), Node: string(l.ID)}
+		entry, verdict := f.deps.ParkRegistry.Resolve(probe, l.Token)
+		switch verdict {
+		case childagent.ResumeUse:
+			if err := state.ConsumeResumedAnswer(ctx, f.deps.ParkRegistry, f.deps.ParkRetryWait, f.deps.ConsumeChildAnswer, entry, probe); err != nil {
+				return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, err)
+			}
+			req.ChildSessionID, req.ResumeChildSessionID, req.BatchToolTailContinuation = entry.ChildSessionID, entry.ChildSessionID, true
+			parkResume = &parkResumeRef{registry: f.deps.ParkRegistry, ref: probe}
+		case childagent.ResumeForeign:
+			return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, childagent.ErrResumeForeignOwner)
+		case childagent.ResumeStale:
+			return nil, batchdispatch.NewStartError(batchdispatch.CodeBadPayload, childagent.ErrResumeStale)
+		}
+	}
 	e := &batchAgentExecution{
 		cache: outputCacheOf(env.OutputCache), nodeID: l.ID, rootID: batchmeta.OutputRoot(l.ID),
 		deps:          f.deps,
 		req:           req,
 		pctHandoff:    req.Handoff(),
 		scope:         newBatchAgentScope(),
+		parkResume:    parkResume,
 		driverDone:    make(chan struct{}),
 		watcherDone:   make(chan struct{}),
 		finished:      make(chan struct{}),
@@ -187,21 +200,20 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 		}
 		return nil, ErrDiskProviderUnavailable
 	}
-	// R12-H2 P1-4: carry the App-owned binding registry into the driver so
-	// WithCallOptions/diskBinding and any re-registration resolve
-	// through the SAME instance (never a process global). env.DiskBindings
-	// is injected by the runtime's LeafEnv.
+	// R12-H2 P1-4: the App-owned binding registry (env.DiskBindings) —
+	// never a process global.
 	runCtx = withDiskProviderRegistry(runCtx, diskRegistryOf(env.DiskBindings))
 	if p.DiskProvider != nil && p.Policy != nil {
 		runCtx = WithCallOptions(runCtx, boundCallOptions(p.DiskProvider, p.Policy.DiskBindingID, diskRegistryOf(env.DiskBindings)))
-		// R12-H2 P1-4: stamp the provider the way generic leaves do
-		// (batchLeafRunContext), so batchDiskProviderFrom(runCtx) works in
-		// the driver. NOT batchLeafRunContext — it would re-stamp
-		// session/message, which the agent family sets below.
+		// R12-H2 P1-4: stamp the provider like the generic leaves (NOT
+		// batchLeafRunContext, which would re-stamp session/message).
 		runCtx = context.WithValue(runCtx, batchdispatch.DiskProviderContextKey{}, p.DiskProvider)
 	}
 	runCtx = context.WithValue(runCtx, tools.SessionIDContextKey, p.SessionID)
 	runCtx = context.WithValue(runCtx, tools.MessageIDContextKey, messageID)
+	if req.BatchToolTailContinuation {
+		runCtx = state.WithBatchToolTailContinuation(runCtx, req.ResumeChildSessionID)
+	}
 	runCtx = state.WithBridgeInvocation(runCtx, state.BridgeInvocation{
 		RegistryID: p.RegistryID, MessageID: messageID,
 		AgentDepth: func() int {
@@ -270,7 +282,8 @@ type batchAgentExecution struct {
 	turn          childagent.Turn
 	lifecycle     state.ExecutionLifecycle
 	pctHandoff    *toolwrap.PctDelegationHandoff
-	driverDone    chan struct{} // Driver goroutine exit: late kill barrier.
+	parkResume    *parkResumeRef // RA2b: registry removal on Stop/Dispose.
+	driverDone    chan struct{}  // Driver goroutine exit: late kill barrier.
 	watcherDone   chan struct{}
 	finished      chan struct{}  // Closed once, when the scope result is fixed.
 	internal      sync.WaitGroup // Adapter goroutines; zero again after Dispose.
@@ -289,12 +302,24 @@ func (e *batchAgentExecution) heldDepth() (int, bool) {
 	return e.scope.HeldDepth()
 }
 
+// parkResumeRef is the RA2b registry removal handle of one incarnation.
+type parkResumeRef struct {
+	registry *childagent.ResumeRegistry
+	ref      childagent.ResumeRef
+}
+
+// dropParkResume removes the continuation entry on Stop/Dispose.
+func (e *batchAgentExecution) dropParkResume() {
+	if e.parkResume != nil {
+		e.parkResume.registry.Remove(e.parkResume.ref)
+	}
+}
+
 // ask implements the host question channel of one incarnation.
 func (e *batchAgentExecution) askBatchQuestion(ctx context.Context, depth int, question string) (json.RawMessage, error) {
-	// Runtime guard, ahead of hold AND publish: a no-route incarnation
-	// (stale wrapper, rebuilt payload without the field, or a forged
-	// ask call) can never park the scope or emit a child_question
-	// notice, so there is no eternal await and no fake success.
+	// Runtime guard ahead of hold AND publish: a no-route incarnation can
+	// never park the scope or emit a child_question notice (no eternal
+	// await, no fake success).
 	if !e.questionRoute {
 		return nil, batchinst.ErrBatchQuestionNoRoute
 	}
@@ -306,8 +331,7 @@ func (e *batchAgentExecution) askBatchQuestion(ctx context.Context, depth int, q
 		return nil, err
 	}
 	if err := e.publishQuestion(ctx, depth, question); err != nil {
-		// Nothing was published for this question, so there is no published
-		// notice to resolve — discard WITHOUT resolution.
+		// Nothing was published: discard WITHOUT resolution.
 		e.scope.discardHold(h)
 		return nil, err
 	}
@@ -318,8 +342,7 @@ func (e *batchAgentExecution) askBatchQuestion(ctx context.Context, depth int, q
 		resolved := h.Sequence() // stamped by publishQuestion before the wait
 		resolveErr := e.resolvePublishedQuestions(ctx, resolved)
 		if resolveErr != nil {
-			// Один повтор после transient SQL failure; затем завершаем turn ошибкой.
-			resolveErr = e.resolvePublishedQuestions(ctx, resolved)
+			resolveErr = e.resolvePublishedQuestions(ctx, resolved) // Один повтор после transient SQL failure.
 		}
 		e.scope.discardHold(h)
 		return nil, errors.Join(ctx.Err(), resolveErr)
@@ -341,9 +364,23 @@ func (e *batchAgentExecution) publishQuestion(ctx context.Context, depth int, qu
 }
 
 func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childagent.Turn, report func(jobbatch.Result)) bool {
+	port := e.deps.Park
+	if e.deps.ParkRegistry != nil { // RA2b: register the entry EXACTLY once, only after P was delivered.
+		port = childagent.RegisteringParkPort(port, func() {
+			req := e.snapshotExecutionRequest()
+			if seq, held := e.scope.state.HeldParkSequence(); held {
+				e.deps.ParkRegistry.Register(childagent.ResumeEntry{
+					Owner: req.SessionID, Root: string(e.rootID), Node: string(e.nodeID),
+					QuestionToken: int64(req.Token), Seq: int64(seq),
+					ChildSessionID: req.ChildSessionID, RouteRevision: 1,
+					ToolCallID: req.ToolCallID, Scope: e.scope.state,
+				})
+			}
+		})
+	}
 	return childagent.ParkOrResolve(turn.Err(), e.deps.Park != nil,
 		func(outcome *agentcall.ParkOutcome) {
-			if err := childagent.ParkWatcher(ctx, e.deps.Park, string(e.nodeID), e.snapshotExecutionRequest().Token, outcome.Sequence, batchQuestionPersistenceTimeout, turn.Exit(), e.parkQuietImpl, func(res jobbatch.Result) { e.finish(res, report) }, e.deps.ParkRetryWait); err != nil {
+			if err := childagent.ParkWatcher(ctx, port, string(e.nodeID), e.snapshotExecutionRequest().Token, outcome.Sequence, batchQuestionPersistenceTimeout, turn.Exit(), e.parkQuietImpl, func(res jobbatch.Result) { e.finish(res, report) }, e.deps.ParkRetryWait); err != nil {
 				var packed *childagent.ParkPackedError
 				if errors.As(err, &packed) {
 					e.parkAckFailureImpl(ctx, err, report) // P exhausted: revert park, settle failed.
@@ -377,6 +414,7 @@ func (e *batchAgentExecution) watch(ctx context.Context, turn childagent.Turn, r
 
 // finish fixes the terminal result once, retains the output and reports.
 func (e *batchAgentExecution) finish(result jobbatch.Result, report func(jobbatch.Result)) {
+	e.dropParkResume() // RA2b: terminal settlement removes the continuation entry (Dispose later is a no-op removal).
 	var retain func(jobbatch.OutputChunk)
 	if e.cache != nil {
 		retain = func(chunk jobbatch.OutputChunk) { e.cache.PutFor(e.nodeID, e.rootID, chunk) }
@@ -384,8 +422,8 @@ func (e *batchAgentExecution) finish(result jobbatch.Result, report func(jobbatc
 	e.lifecycle.Finish(&e.mu, e.finished, result, retain, report)
 }
 
-// Stop cancels the run context (the addressed subtree at depth), records the
-// stop intent and returns the turn's acknowledgement. It never settles.
+// Stop cancels the run context at depth, records stop intent, returns the
+// turn ack; it never settles.
 func (e *batchAgentExecution) Stop(ctx context.Context) error {
 	e.mu.Lock()
 	first, err := e.lifecycle.BeginStopLocked()
@@ -400,6 +438,7 @@ func (e *batchAgentExecution) Stop(ctx context.Context) error {
 		e.cancel()
 	}
 	if turn == nil {
+		e.dropParkResume() // RA2b: removal precedes every early return.
 		return nil
 	}
 	return turn.Stop(ctx)
@@ -410,10 +449,9 @@ func (e *batchAgentExecution) resolvePublishedQuestions(ctx context.Context, seq
 	return state.ResolvePublishedQuestions(ctx, e.deps.QuestionResolver, e.snapshotExecutionRequest, batchQuestionPersistenceTimeout, sequence)
 }
 
-// Inject delivers an answer or message into this incarnation. It is rejected
-// deterministically when the node is stopping, finished or holds no matching
-// question, so a message is never lost silently nor delivered to a new
-// incarnation.
+// Inject delivers an answer or message; rejected deterministically when the
+// node is stopping, finished or holds no matching question (never a silent
+// loss, never delivery to a new incarnation).
 func (e *batchAgentExecution) Inject(ctx context.Context, msg json.RawMessage) error {
 	disposed, finished, stopped := e.lifecycle.Status(&e.mu)
 	if disposed {
@@ -440,11 +478,11 @@ func (e *batchAgentExecution) ReadOutput(ctx context.Context, cursor uint64) (jo
 }
 
 // Dispose waits for the late kill (driver exit) and the watcher, then
-// releases generation state. It deliberately does NOT release the
-// execution owner: the interface-preserving physical-Dispose wrapper
-// (batch_exec_binding.go) is the ONLY execution-owner releaser, and only
-// after this disposal — including the child-driver exit drain — succeeded.
+// releases generation state. It deliberately does NOT release the execution
+// owner: the physical-Dispose wrapper (batch_exec_binding.go) is the ONLY
+// execution-owner releaser, after this disposal succeeded.
 func (e *batchAgentExecution) Dispose(ctx context.Context) error {
+	defer e.dropParkResume() // RA2b: terminal settlement disposal removes the entry.
 	return e.lifecycle.Dispose(ctx, &e.mu, e.finished, e.driverDone, e.watcherDone, e.pctHandoff)
 }
 
@@ -457,9 +495,8 @@ func pscRefreshedTurnResult(facts state.BatchChildReactionFacts, req batchAgentR
 }
 
 // pctClaimCapturedHandoffViaIngress defers the batch-inst-only callIngress
-// registry resolution into the toolwrap claim: callIngress/Registry/resolve
-// run only when toolwrap.ClaimCapturedHandoff invokes the resolver, and the
-// unwrapping stays the exact pctCapturedToolFrom traversal in package agent.
+// registry resolution into the toolwrap claim (exact pctCapturedToolFrom
+// traversal in package agent).
 func pctClaimCapturedHandoffViaIngress(env batchLeafEnv, p batchLeafPayload) *toolwrap.PctDelegationHandoff {
 	return toolwrap.ClaimCapturedHandoff(func() (toolwrap.CapturedClaimer, error) {
 		ingress := callIngress(env)
@@ -484,47 +521,7 @@ func pctClaimCapturedHandoffViaIngress(env batchLeafEnv, p batchLeafPayload) *to
 	}, p.SessionID, p.ToolCallID)
 }
 
-/*
-
-batch_exec_agent_doc.go — R7c agent scope adapter: behavior mapping and
-assumed contracts. The adapter is the LIVE delegation authority: a batch
-executor runs it through the registered batchAgentFamily (the deleted
-asyncTool path is gone).
-
-The adapter is one engine leaf for a delegation (agent / agentic_fetch). Its
-driver is an injected run factory (one agent turn loop), its scope is
-batchAgentScope, and the live-descendant fact comes from an injected reader
-over the R10a live-root seam. No global state; everything is injected.
-
-Old agent behavior -> new counterpart:
-
-| Old behavior (async agent path) | New counterpart |
-| --- | --- |
-| Agent tool wraps a nested Run in a goroutine; tool response is not termination (the deleted asyncTool path) | Run factory launches one turn loop (batchAgentRunFactory); report comes only from the scope watcher, never from the tool response. |
-| Finalization parks results; release checks child work, shells, holds (the deleted ledger delegation release) | Scope closes only when the turn ended AND no question is held AND descendants are confirmed terminal; report after closure, exactly once. |
-| Live child work discovered via lag-tolerant scans (the deleted ledger) | Injected batchAgentDescendantReader over R10a; incomplete or unknown reads look live (conservative-read rule) and keep the scope open. |
-| Held question: the driver is resumed via the held-answer bridge; ask_question returns a question-shaped response | Route-ful only: a held question exists ONLY for incarnations whose durable payload carries question_route (served API intake or a parent-owned orchestrator delegation). Any depth holds via batchAgentHost.Ask; the ask_question tool returns a successful question-shaped response; the node stays live; the answer arrives by Inject and is routed to exactly the addressed depth and published question sequence. An unattended standalone batch (`rush batch run`) stamps no route, advertises no ask_question, and rejects any stale or forged ask before a hold or a child_question notice can exist. The capability travels the direct-call adapter too (invokeBatchWithCallContext stamps it like the model control) and is re-armed onto wake-driven turns from the driver call template (batchmeta.ArmBatchQuestionTurnContext in runTurn); a durable row never carries it — durable queue producers refuse capability-bearing calls fail-closed (ErrBatchQuestionCapabilityNotDurable), so nothing to re-derive exists, and a batch child's restart re-runs the durable payload. |
-| Inject via inject_agent into a child session (AgentControl) | Execution.Inject parses batchAgentInjectMessage{depth,sequence,text}; rejection is deterministic (stopped, stale generation, no matching depth/sequence) — never a silent loss, never delivery to a new incarnation. |
-| Stop/run cancel commit "stopped" before physical termination | Removed per plan correction 3: Stop records intent, cancels the run context (the addressed subtree at depth) and returns the turn acknowledgement; only confirmed closure settles (Cancelled). Siblings are separate executions and untouched. |
-| Stop ack / timeout racing settlement | Stop acknowledgement never settles; batchAgentScopeResult reports Cancelled only from confirmed closure facts. |
-| Generation-bound policy inheritance, driver registration before execution (coordinator_subagents) | Per-incarnation state (question channel, injected messages, watchers) lives in one batchAgentExecution; Dispose waits for the late kill (driver Exit) and releases it; a finished incarnation rejects Inject as stale. |
-| Stream watchdog panic containment around nested Run | Run factory panics are contained at Start (agent_start_panic) and classification happens outside the factory goroutine. |
-| Denied/failed nested runs surface as prose | A run error is Failed agent_run_error, an error response is Failed agent_error, with the envelope retained as Details and the summary readable via ReadOutput. |
-
-Contracts assumed from the engine (internal/jobbatch):
-
-- Start returns a non-nil error only when no execution exists; report states
-  the execution stopped and is called exactly once (executor.go).
-- Stop may overlap ReadOutput, Inject and report, never another Stop.
-- Messenger, OutputReader and Disposer are optional capabilities; Dispose is called once after termination is reported and the handle is given up, and is the release barrier for generation state.
-- Launch.ID/Token identify the admission attempt; Payload carries batchLeafPayload; the pinned policy leaf resolves the tool (R1) — the agent family does not resolve leaves, the run factory does.
-- Result.State must be Reportable; codes follow the Runner machine-code rule (agent_start_panic, agent_run_error, agent_error are new nonreserved codes, consistent with the sibling adapters' tool_run_error/tool_error).
-
-Open decisions (smallest choice made, per plan row R7c):
-
-- task_outcome (design 9.3): D7 says it is not introduced now. The adapter carries an optional Declared outcome on the turn result that may only reclassify a clean closure to a Reportable state, is scoped to this incarnation and can never overwrite a terminal node. Whether any tool surface will set it remains undecided upstream; nothing sets it today.
-- Descendant reads have no push event in the R10a seam, so the watcher polls at batchAgentDeps.Poll (default 10 ms) plus change signals; a push seam would remove the poll and is deferred.
-*/
+// R7c design-history comment block (behavior mapping and open decisions) removed 2026-12-13; the live contracts are the code and its tests.
 
 type batchGenericFamily struct{}
 
@@ -583,10 +580,7 @@ func (batchGenericFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 	if p.SelectedRoleContract != nil {
 		runCtx = WithSelectedRoleContract(runCtx, p.SelectedRoleContract)
 	}
-	// R12-H2 P1-4: batchLeafRunContext does NOT stamp the binding registry;
-	// carry the App-owned registry so leaf-side binding resolution /
-	// batchDiskRegistryFromContext resolve the SAME instance, never a
-	// process global.
+	// R12-H2 P1-4: carry the App-owned binding registry (never a global).
 	runCtx = withDiskProviderRegistry(runCtx, diskRegistryOf(env.DiskBindings))
 	if p.DiskProvider != nil && p.Policy != nil {
 		runCtx = WithCallOptions(runCtx, boundCallOptions(p.DiskProvider, p.Policy.DiskBindingID, diskRegistryOf(env.DiskBindings)))

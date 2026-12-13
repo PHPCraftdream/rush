@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore/finalize"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/gate"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
@@ -96,16 +97,23 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 			if depthErr != nil {
 				return fantasy.ToolResponse{}, depthErr
 			}
+			// RA2b (task #378): ONLY the batch executor's resumed Start
+			// stamps the tool-tail continuation marker, bound to the exact
+			// resumed child session id — a nested (grandchild) delegation
+			// can never match a different resume_session_id, and the public
+			// agent tool keeps refusing an empty prompt.
+			tailContinuation := state.BatchToolTailContinuationFor(childCtx, params.ResumeSessionID)
 			handoff := toolwrap.HandoffFrom(childCtx)
 			return c.runSubAgent(childCtx, subAgentParams{
-				Agent:              agent,
-				SessionID:          sessionID,
-				AgentMessageID:     agentMessageID,
-				ToolCallID:         call.ID,
-				Prompt:             params.Prompt,
-				SessionTitle:       "New Agent Session",
-				ResumeSessionID:    params.ResumeSessionID,
-				RequestedModelRole: params.Role,
+				Agent:                     agent,
+				SessionID:                 sessionID,
+				AgentMessageID:            agentMessageID,
+				ToolCallID:                call.ID,
+				Prompt:                    params.Prompt,
+				SessionTitle:              "New Agent Session",
+				ResumeSessionID:           params.ResumeSessionID,
+				RequestedModelRole:        params.Role,
+				BatchToolTailContinuation: tailContinuation,
 				// slotModel: this agent's model came from the buildAgent
 				// cascade (config role slots) — the only dispatch path the
 				// dispatch-time slot refresh may rebuild.

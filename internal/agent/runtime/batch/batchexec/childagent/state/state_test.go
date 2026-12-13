@@ -3,13 +3,17 @@ package state
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,4 +79,72 @@ func TestReactionFactsReadLateValues(t *testing.T) {
 	if _, ok := facts.ChildFinalOutcome(ctx, "child", batchdispatch.AsyncCompletion{}); !ok {
 		t.Fatal("late final outcome was not read")
 	}
+}
+
+// TestConsumeResumedAnswerReceipts pins the RA2b (task #378) C transaction:
+// a consumed receipt skips the write entirely; a fresh entry is
+// bounded-retried with the injected park wait and latches the receipt on
+// success; exhaustion removes the registry entry (no stranded hold).
+func TestConsumeResumedAnswerReceipts(t *testing.T) {
+	reg := childagent.NewResumeRegistry()
+	ref := childagent.ResumeRef{Owner: "o", Root: "r", Node: "n"}
+	entry := &childagent.ResumeEntry{
+		Owner: "o", Root: "r", Node: "n", QuestionToken: 3, Seq: 2,
+		ChildSessionID: "c", RouteRevision: 1, Consumed: true,
+	}
+	reg.Register(*entry) // the latch lives on the registered entry
+	var calls int
+	require.NoError(t, ConsumeResumedAnswer(t.Context(), reg, nil,
+		func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error) {
+			calls++
+			return message.Message{}, false, nil
+		}, entry, ref))
+	require.Zero(t, calls, "a consumed receipt skips the write entirely")
+
+	entry2 := &childagent.ResumeEntry{
+		Owner: "o", Root: "r", Node: "n", QuestionToken: 3, Seq: 2,
+		ChildSessionID: "c", RouteRevision: 1,
+	}
+	reg.Register(*entry2)
+	attempts, waits := 0, 0
+	var gotRef resume.QuestionRef
+	err := ConsumeResumedAnswer(t.Context(), reg, func(context.Context, int) { waits++ },
+		func(_ context.Context, owner, child string, qref resume.QuestionRef, rev int64, _ message.CreateMessageParams) (message.Message, bool, error) {
+			attempts++
+			gotRef = qref
+			if attempts < 3 {
+				return message.Message{}, false, errors.New("tx down")
+			}
+			require.Equal(t, "o", owner)
+			require.Equal(t, "c", child)
+			require.Equal(t, int64(1), rev)
+			return message.Message{}, false, nil
+		}, entry2, ref)
+	require.NoError(t, err)
+	require.Equal(t, 3, attempts, "the C transaction is bounded-retried with the injected wait")
+	require.Equal(t, 2, waits)
+	require.Equal(t, resume.QuestionRef{RootID: "r", NodeID: "n", Token: 3, Sequence: 2}, gotRef)
+	require.True(t, reg.Consumed(ref), "the receipt latches on success")
+
+	// Audit item 6: an exact REPLAY (consumed=true, nothing written) is
+	// equally terminal for the latch — the write is skipped from then on.
+	reg6 := childagent.NewResumeRegistry()
+	ref6 := childagent.ResumeRef{Owner: "o", Root: "r", Node: "n2"}
+	reg6.Register(childagent.ResumeEntry{
+		Owner: "o", Root: "r", Node: "n2", QuestionToken: 3, Seq: 4,
+		ChildSessionID: "c", RouteRevision: 1,
+	})
+	require.NoError(t, ConsumeResumedAnswer(t.Context(), reg6, nil,
+		func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error) {
+			return message.Message{ID: "saved"}, true, nil // exact replay
+		}, &childagent.ResumeEntry{Owner: "o", Root: "r", Node: "n2"}, ref6))
+	require.True(t, reg6.Consumed(ref6), "a consumed=true replay latches the receipt")
+
+	reg5 := childagent.NewResumeRegistry()
+	entry3 := &childagent.ResumeEntry{Owner: "o", Root: "r", Node: "n", Scope: childagent.NewScope()}
+	require.Error(t, ConsumeResumedAnswer(t.Context(), reg5, nil,
+		func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error) {
+			return message.Message{}, false, errors.New("tx refused")
+		}, entry3, ref))
+	require.Equal(t, 0, reg5.Len(), "exhaustion removes the entry — no stranded hold")
 }

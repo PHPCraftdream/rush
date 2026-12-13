@@ -109,6 +109,49 @@ func TestDeferUserMessagesPastToolRound_NoOpWithoutInjection(t *testing.T) {
 	require.Equal(t, msgs, DeferUserMessagesPastToolRound(msgs))
 }
 
+// History-shaping-layer pin (PreparePrompt): a resumed child session whose
+// history tail is the inserted tool-role answer reaches the provider request
+// intact — the tool result immediately after its tool call, nothing dropped,
+// no synthetic replacement — and an empty-prompt continuation request (no new
+// user message) ends the request with that verbatim tool-role message.
+func TestResumeToolTailShaping(t *testing.T) {
+	t.Parallel()
+	pc := PromptComponent{IsSubAgent: true} // resumed child: no root todo reminder
+	tail := []message.Message{
+		orderMsg(message.User, message.TextContent{Text: "task"}),
+		orderMsg(message.Assistant, orderToolCall("c1")),
+		orderMsg(message.Tool, orderToolResult("c1")),
+	}
+
+	t.Run("tail preserved when a resume user message follows", func(t *testing.T) {
+		t.Parallel()
+		msgs := append(append([]message.Message{}, tail...),
+			orderMsg(message.User, message.TextContent{Text: "answer prompt"}))
+		history, _ := pc.PreparePrompt(msgs, nil, "anthropic")
+		require.Len(t, history, 4)
+		require.Equal(t, fantasy.MessageRoleAssistant, history[1].Role)
+		require.Equal(t, fantasy.MessageRoleTool, history[2].Role, "tool-role tail must not be dropped or refused")
+		require.Equal(t, fantasy.MessageRoleUser, history[3].Role)
+	})
+
+	t.Run("empty-prompt continuation request ends with the tool tail", func(t *testing.T) {
+		t.Parallel()
+		// The resumed step adds no new user message: the inserted tool-role
+		// answer is the position, and it must survive verbatim.
+		history, _ := pc.PreparePrompt(tail, nil, "anthropic")
+		require.Len(t, history, 3)
+		last := history[len(history)-1]
+		require.Equal(t, fantasy.MessageRoleTool, last.Role)
+		require.Len(t, last.Content, 1)
+		tr, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](last.Content[0])
+		require.True(t, ok, "tail message must carry a tool result part")
+		require.Equal(t, "c1", tr.ToolCallID, "tool-call ID must match the assistant call exactly")
+		text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](tr.Output)
+		require.True(t, ok, "tail tool result must keep its text output")
+		require.Equal(t, "ok", text.Text, "tool result answer text must be preserved verbatim")
+	})
+}
+
 // TestDropSupersededSupervisionNotices: only the newest NoticeKind
 // "supervision" message keeps its text; older ones stay in place (role
 // alternation is preserved) with a short marker; everything else is untouched.
