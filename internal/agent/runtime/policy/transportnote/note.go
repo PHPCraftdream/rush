@@ -22,6 +22,13 @@ const (
 	TransportHTTP         = "http"
 )
 
+// Frame modes carried by websocket transport notes. They are the actual
+// frame choices made by the websocket frame planner.
+const (
+	FrameModeFull  = "full"
+	FrameModeDelta = "delta"
+)
+
 // TransportObs is the per-request transport side note a provider leaves while
 // handling one exchange, so the agent's cache usage line can join the cache
 // outcome with the transport facts of the same request.
@@ -30,6 +37,8 @@ type TransportObs struct {
 	ExchangeSeq    int64
 	ConnAgeMs      int64
 	FallbackReason string
+	FrameMode      string
+	DeltaItems     int64
 	At             time.Time
 }
 
@@ -105,12 +114,31 @@ func FrameCounter(attrs []any, key string) int64 {
 }
 
 // TransportObsFromFrameAttrs builds the websocket side note from a
-// FrameAttrs() slice, extracting exchange_seq and conn_age_ms.
+// FrameAttrs() slice, extracting exchange_seq, conn_age_ms, actual full/delta
+// frame mode, and delta-only item count.
 func TransportObsFromFrameAttrs(attrs []any, at time.Time) TransportObs {
+	mode := ""
+	for i := 0; i+1 < len(attrs); i += 2 {
+		key, _ := attrs[i].(string)
+		value, _ := attrs[i+1].(string)
+		if key == "frame_mode" && (value == FrameModeFull || value == FrameModeDelta) {
+			mode = value
+			break
+		}
+	}
+	deltaItems := int64(0)
+	if mode == FrameModeDelta {
+		deltaItems = FrameCounter(attrs, "delta_items")
+		if deltaItems == 0 {
+			deltaItems = FrameCounter(attrs, "wire_items")
+		}
+	}
 	return TransportObs{
 		Transport:   TransportWebSocket,
 		ExchangeSeq: FrameCounter(attrs, "exchange_seq"),
 		ConnAgeMs:   FrameCounter(attrs, "conn_age_ms"),
+		FrameMode:   mode,
+		DeltaItems:  deltaItems,
 		At:          at,
 	}
 }
