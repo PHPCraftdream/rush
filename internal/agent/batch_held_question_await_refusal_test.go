@@ -12,18 +12,23 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 
+	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchflow"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
@@ -616,4 +621,210 @@ func TestWorkerAwaitRefusesOnRealHeldChild(t *testing.T) {
 	env.releaseConstruction()
 	require.Eventually(t, func() bool { return env.install.DiskBindings.ownerCount() == 0 },
 		5*time.Second, time.Millisecond, "no provider owner remains")
+}
+
+// tailRecordingModel records every NON-title provider request and answers
+// with one fixed text step. Used to observe the EXACT provider request tail
+// of a batch tool-tail continuation turn.
+type tailRecordingModel struct {
+	mockModel
+	mu       sync.Mutex
+	requests []fantasy.Prompt
+}
+
+func (m *tailRecordingModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	if isTitleRequest(call.Prompt) {
+		return func(yield func(fantasy.StreamPart) bool) {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "tail-title"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "tail-title", Delta: "Tail continuation"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+		}, nil
+	}
+	m.mu.Lock()
+	m.requests = append(m.requests, call.Prompt)
+	m.mu.Unlock()
+	return func(yield func(fantasy.StreamPart) bool) {
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "tail-text"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "tail-text", Delta: "tail continuation answer"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "tail-text"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop, Usage: fantasy.Usage{InputTokens: 1, OutputTokens: 1}})
+	}, nil
+}
+
+// seedTailMessages persists a child history; every part of the RA2b tail
+// contract is exercised through REAL message-service rows.
+func seedTailMessages(t *testing.T, env fakeEnv, childID string, msgs ...message.Message) {
+	t.Helper()
+	for _, m := range msgs {
+		_, err := env.messages.Create(t.Context(), childID, message.CreateMessageParams{Role: m.Role, Parts: m.Parts})
+		require.NoError(t, err)
+	}
+}
+
+// TestBatchToolTailContinuation_Refusals pins the admission gate: a
+// BatchToolTailContinuation launch is refused with the typed
+// bground.ErrBatchToolTailRefused unless the stored child history ends on a
+// tool message whose ToolResult call id exactly matches the last assistant
+// tool call, with no later assistant/user message.
+func TestBatchToolTailContinuation_Refusals(t *testing.T) {
+	const providerID = "test-provider"
+	assistantToolCall := func(id string) message.ContentPart {
+		return message.ToolCall{ID: id, Name: "bash", Input: `{}`, Finished: true}
+	}
+
+	t.Run("empty history (fresh child, no resume)", func(t *testing.T) {
+		env := testEnv(t)
+		coord := newTestCoordinator(t, env, providerID, config.ProviderConfig{ID: providerID})
+		coord.messages = env.messages
+		parent, err := env.sessions.Create(t.Context(), "tail parent")
+		require.NoError(t, err)
+		agent := newMockAgent(providerID, 4096, func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+			return nil, errors.New("child must never run on a refused tail launch")
+		})
+		_, err = coord.runSubAgent(t.Context(), subAgentParams{
+			Agent: agent, SessionID: parent.ID, AgentMessageID: "msg-tail", ToolCallID: "call-tail",
+			Prompt: "", SessionTitle: "tail child", BatchToolTailContinuation: true,
+		})
+		require.ErrorIs(t, err, bground.ErrBatchToolTailRefused)
+	})
+
+	tests := []struct {
+		name string
+		seed func(t *testing.T, env fakeEnv, childID string)
+	}{
+		{"empty history (resumed child)", func(t *testing.T, env fakeEnv, childID string) {}},
+		{"assistant tail", func(t *testing.T, env fakeEnv, childID string) {
+			seedTailMessages(t, env, childID, message.Message{Role: message.Assistant, Parts: []message.ContentPart{assistantToolCall("c1")}})
+		}},
+		{"user tail", func(t *testing.T, env fakeEnv, childID string) {
+			seedTailMessages(t, env, childID, message.Message{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "typed text"}}})
+		}},
+		{"mismatched call id", func(t *testing.T, env fakeEnv, childID string) {
+			seedTailMessages(t, env, childID,
+				message.Message{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "task"}}},
+				message.Message{Role: message.Assistant, Parts: []message.ContentPart{assistantToolCall("c1")}},
+				message.Message{Role: message.Tool, Parts: []message.ContentPart{message.ToolResult{ToolCallID: "other-call", Name: "bash", Content: "ok"}}},
+			)
+		}},
+		{"tool result followed by assistant", func(t *testing.T, env fakeEnv, childID string) {
+			seedTailMessages(t, env, childID,
+				message.Message{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "task"}}},
+				message.Message{Role: message.Assistant, Parts: []message.ContentPart{assistantToolCall("c1")}},
+				message.Message{Role: message.Tool, Parts: []message.ContentPart{message.ToolResult{ToolCallID: "c1", Name: "bash", Content: "ok"}}},
+				message.Message{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "later text"}}},
+			)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testEnv(t)
+			coord := newTestCoordinator(t, env, providerID, config.ProviderConfig{ID: providerID})
+			coord.messages = env.messages
+			parent, err := env.sessions.Create(t.Context(), "tail parent")
+			require.NoError(t, err)
+			child, err := env.sessions.CreateTaskSession(t.Context(), "tail child", parent.ID, "tail child")
+			require.NoError(t, err)
+			tc.seed(t, env, child.ID)
+			agent := newMockAgent(providerID, 4096, func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+				return nil, errors.New("child must never run on a refused tail launch")
+			})
+			_, err = coord.runSubAgent(t.Context(), subAgentParams{
+				Agent: agent, SessionID: parent.ID, AgentMessageID: "msg-tail", ToolCallID: "call-tail",
+				Prompt: "", SessionTitle: "tail child", ResumeSessionID: child.ID, BatchToolTailContinuation: true,
+			})
+			require.ErrorIs(t, err, bground.ErrBatchToolTailRefused)
+		})
+	}
+}
+
+// TestBatchToolTailContinuation_RunsOnValidatedToolTail is the positive
+// end-to-end seam: a REAL sessionAgent child whose stored history ends on the
+// validated tool-result tail runs with the empty prompt, the FIRST provider
+// request ends with that exact tool tail (answer text + exact call ID) and no
+// appended user message, and the stored messages show NO user row added.
+func TestBatchToolTailContinuation_RunsOnValidatedToolTail(t *testing.T) {
+	const providerID = "test-provider"
+	env := testEnv(t)
+	coord := newTestCoordinator(t, env, providerID, config.ProviderConfig{
+		ID:     providerID,
+		Models: []catwalk.Model{{ID: "test-model", DefaultMaxTokens: 4096}},
+	})
+	coord.messages = env.messages
+	parent, err := env.sessions.Create(t.Context(), "tail parent")
+	require.NoError(t, err)
+	child, err := env.sessions.CreateTaskSession(t.Context(), "tail child", parent.ID, "tail child")
+	require.NoError(t, err)
+	seedTailMessages(t, env, child.ID,
+		message.Message{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "task"}}},
+		message.Message{Role: message.Assistant, Parts: []message.ContentPart{
+			message.ToolCall{ID: "tail-call-1", Name: "bash", Input: `{}`, Finished: true},
+		}},
+		message.Message{Role: message.Tool, Parts: []message.ContentPart{
+			message.ToolResult{ToolCallID: "tail-call-1", Name: "bash", Content: "tail answer text"},
+		}},
+	)
+	rowsBefore, err := env.messages.List(t.Context(), child.ID)
+	require.NoError(t, err)
+
+	model := &tailRecordingModel{}
+	childModel := Model{
+		Model:      model,
+		CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000},
+		ModelCfg:   config.SelectedModel{Provider: providerID, Model: "test-model"},
+	}
+	// Real resumed-child agent (IsSubAgent: true — no root todo-reminder user
+	// message is appended after the tool tail).
+	realChild := NewSessionAgent(SessionAgentOptions{
+		SmartModel:   childModel,
+		FastModel:    childModel,
+		SystemPrompt: "test system prompt",
+		IsYolo:       true,
+		IsSubAgent:   true,
+		Sessions:     env.sessions,
+		Messages:     env.messages,
+	}).(*sessionAgent)
+	env.cleanup(realChild.runWg.Wait)
+	realChild.SetModels(childModel, childModel)
+
+	resp, err := coord.runSubAgent(t.Context(), subAgentParams{
+		Agent: realChild, SessionID: parent.ID, AgentMessageID: "msg-tail", ToolCallID: "call-tail",
+		Prompt: "", SessionTitle: "tail child", ResumeSessionID: child.ID, BatchToolTailContinuation: true,
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError, "tail continuation must succeed, got: %s", resp.Content)
+	require.Equal(t, "tail continuation answer", resp.Content)
+
+	// The FIRST provider call's exact tail: the tool result with its exact
+	// call ID and verbatim answer text is the LAST message — no user message
+	// follows it.
+	model.mu.Lock()
+	requests := append([]fantasy.Prompt(nil), model.requests...)
+	model.mu.Unlock()
+	require.Len(t, requests, 1, "exactly one non-title provider request")
+	last := requests[0][len(requests[0])-1]
+	require.Equal(t, fantasy.MessageRoleTool, last.Role)
+	require.Len(t, last.Content, 1)
+	tr, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](last.Content[0])
+	require.True(t, ok)
+	require.Equal(t, "tail-call-1", tr.ToolCallID, "provider tail call ID must match the stored assistant tool call exactly")
+	text, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](tr.Output)
+	require.True(t, ok)
+	require.Equal(t, "tail answer text", text.Text, "provider tail answer text must be verbatim")
+
+	// Stored history: NO user row was added by the continuation turn (the
+	// turn's own terminal assistant row is expected).
+	rowsAfter, err := env.messages.List(t.Context(), child.ID)
+	require.NoError(t, err)
+	userRows := func(rows []message.Message) (n int) {
+		for _, m := range rows {
+			if m.Role == message.User {
+				n++
+			}
+		}
+		return n
+	}
+	require.Equal(t, userRows(rowsBefore), userRows(rowsAfter), "the tail continuation must not add a user row")
+	require.Equal(t, rowsBefore, rowsAfter[:len(rowsBefore)], "the pre-existing rows must be untouched")
+	require.Len(t, rowsAfter, len(rowsBefore)+1, "exactly the turn's terminal assistant row was added")
+	require.Equal(t, message.Assistant, rowsAfter[len(rowsAfter)-1].Role)
 }

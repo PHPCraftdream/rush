@@ -213,6 +213,19 @@ func ParkWatcher(ctx context.Context, port ParkPort, node string, token, sequenc
 	})
 }
 
+// RegisteringParkPort wraps a park port so the RA2b continuation entry is
+// registered EXACTLY ONCE, only after the watcher successfully delivered P
+// (EventParkPublished): a refused or failed publish registers nothing.
+func RegisteringParkPort(port ParkPort, onP func()) ParkPort {
+	return ParkPortFunc(func(ctx context.Context, e jobbatch.Event) error {
+		err := port.DeliverParkEvent(ctx, e)
+		if err == nil && e.Type == jobbatch.EventParkPublished && onP != nil {
+			onP()
+		}
+		return err
+	})
+}
+
 // ParkAskFrame builds the exact resume.Ask P frame (first-attempt RA2a values).
 func ParkAskFrame(root, owner, node, child, message, toolCallID string, token uint64, callPosition int64, question string, options []string) resume.Ask {
 	return resume.Ask{

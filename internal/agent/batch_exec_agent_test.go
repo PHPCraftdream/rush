@@ -21,8 +21,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ---- fakes -------------------------------------------------------------
-
 type batchAgentTestTurn struct {
 	done    chan struct{}
 	exit    chan struct{}
