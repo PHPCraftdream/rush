@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -29,11 +31,10 @@ import (
 type batchAgentRunRequest = state.RunRequest[*batchLeafPolicyContext, BatchWorkIngress]
 
 // Root compatibility aliases for the 2026-12-01 W152 slice: batch_exec.go
-// was physically moved to internal/agent/runtime/batch/batchexec (with the
-// child-owned ports in batchexec/leaf_ports.go). These aliases and the
-// host-port injection in newBatchExecutor keep every root caller
-// source-compatible. (Absorbed here after review rejected a new root
-// batch_exec_shim.go file.)
+// moved to internal/agent/runtime/batch/batchexec (child-owned ports in
+// batchexec/leaf_ports.go); these aliases and the host-port injection in
+// newBatchExecutor keep every root caller source-compatible (absorbed here
+// after review rejected a new root batch_exec_shim.go file).
 type (
 	// batchLeafPayload is the moved agent.batchLeafPayload.
 	batchLeafPayload = batchexec.LeafPayload
@@ -297,6 +298,9 @@ func (e *batchAgentExecution) askBatchQuestion(ctx context.Context, depth int, q
 	if !e.questionRoute {
 		return nil, batchinst.ErrBatchQuestionNoRoute
 	}
+	if e.deps.Park != nil && depth == 1 { // CHILD RA2a: durable park ask.
+		return nil, e.parkAskImpl(ctx, depth, question)
+	}
 	h, err := e.scope.hold(depth)
 	if err != nil {
 		return nil, err
@@ -336,9 +340,28 @@ func (e *batchAgentExecution) publishQuestion(ctx context.Context, depth int, qu
 	})
 }
 
+func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childagent.Turn, report func(jobbatch.Result)) bool {
+	return childagent.ParkOrResolve(turn.Err(), e.deps.Park != nil,
+		func(outcome *agentcall.ParkOutcome) {
+			if err := childagent.ParkWatcher(ctx, e.deps.Park, string(e.nodeID), e.snapshotExecutionRequest().Token, outcome.Sequence, batchQuestionPersistenceTimeout, turn.Exit(), e.parkQuietImpl, func(res jobbatch.Result) { e.finish(res, report) }, e.deps.ParkRetryWait); err != nil {
+				var packed *childagent.ParkPackedError
+				if errors.As(err, &packed) {
+					e.parkAckFailureImpl(ctx, err, report) // P exhausted: revert park, settle failed.
+					return
+				}
+				slog.Error("batch park: park watcher exhausted", "node", string(e.nodeID), "err", err)
+			}
+		}, e.scope.state.HeldParkSequence, func(sequence uint64) error { return e.resolvePublishedQuestions(ctx, sequence) }, e.scope.state.ReleaseHeld,
+		func(err error) { e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: err.Error()}, report) }, nil)
+}
+
 // watch waits for turn completion, then confirmed scope closure, and reports exactly once.
 func (e *batchAgentExecution) watch(ctx context.Context, turn childagent.Turn, report func(jobbatch.Result)) {
 	defer close(e.watcherDone)
+	state.WaitTurnDone(ctx, turn.Done())
+	if e.parkOrResolveImpl(ctx, turn, report) {
+		return
+	}
 	read := func(ctx context.Context, req batchAgentRunRequest) (bool, bool) {
 		return e.deps.Descendants.DescendantsLive(ctx, req)
 	}
@@ -493,26 +516,14 @@ Contracts assumed from the engine (internal/jobbatch):
 - Start returns a non-nil error only when no execution exists; report states
   the execution stopped and is called exactly once (executor.go).
 - Stop may overlap ReadOutput, Inject and report, never another Stop.
-- Messenger, OutputReader and Disposer are optional capabilities; Dispose is
-  called once after termination is reported and the handle is given up, and
-  is the release barrier for generation state.
-- Launch.ID/Token identify the admission attempt; Payload carries
-  batchLeafPayload; the pinned policy leaf resolves the tool (R1) — the
-  agent family does not resolve leaves, the run factory does.
-- Result.State must be Reportable; codes follow the Runner machine-code rule
-  (agent_start_panic, agent_run_error, agent_error are new nonreserved
-  codes, consistent with the sibling adapters' tool_run_error/tool_error).
+- Messenger, OutputReader and Disposer are optional capabilities; Dispose is called once after termination is reported and the handle is given up, and is the release barrier for generation state.
+- Launch.ID/Token identify the admission attempt; Payload carries batchLeafPayload; the pinned policy leaf resolves the tool (R1) — the agent family does not resolve leaves, the run factory does.
+- Result.State must be Reportable; codes follow the Runner machine-code rule (agent_start_panic, agent_run_error, agent_error are new nonreserved codes, consistent with the sibling adapters' tool_run_error/tool_error).
 
 Open decisions (smallest choice made, per plan row R7c):
 
-- task_outcome (design 9.3): D7 says it is not introduced now. The adapter
-  carries an optional Declared outcome on the turn result that may only
-  reclassify a clean closure to a Reportable state, is scoped to this
-  incarnation and can never overwrite a terminal node. Whether any tool
-  surface will set it remains undecided upstream; nothing sets it today.
-- Descendant reads have no push event in the R10a seam, so the watcher polls
-  at batchAgentDeps.Poll (default 10 ms) plus change signals; a push seam
-  would remove the poll and is deferred.
+- task_outcome (design 9.3): D7 says it is not introduced now. The adapter carries an optional Declared outcome on the turn result that may only reclassify a clean closure to a Reportable state, is scoped to this incarnation and can never overwrite a terminal node. Whether any tool surface will set it remains undecided upstream; nothing sets it today.
+- Descendant reads have no push event in the R10a seam, so the watcher polls at batchAgentDeps.Poll (default 10 ms) plus change signals; a push seam would remove the poll and is deferred.
 */
 
 type batchGenericFamily struct{}
@@ -600,12 +611,9 @@ func batchExecutionOutput(cache batchexec.OutputStore, id, root jobbatch.ID, con
 	return batchexec.ExecutionOutput(cache, id, root, contract)
 }
 
-// ---------------------------------------------------------------------------
 // Root admission helpers (moved verbatim from batch_install_adapters.go,
-// 2026-12-01 line-count correction; originally moved from
-// batch_cli_runtime.go). Temporary integration bridges for callers still
-// owned by package agent.
-// ---------------------------------------------------------------------------
+// 2026-12-01 line-count correction; originally from batch_cli_runtime.go).
+// Temporary integration bridges for callers still owned by package agent.
 
 func batchAdmissionPolicy() batchinst.AdmissionPolicy {
 	return batchinst.AdmissionPolicy{
@@ -658,11 +666,9 @@ func validateBatchOwnerPayloads(owner string, spec jobbatch.Spec) error {
 }
 
 // batch_delivery.go physically vacated root in the 2026-12-01 W152 slice:
-// its R11D delivery design comment moved to
-// internal/agent/runtime/batch/batchcore/delivery_adapters.go and the
-// remaining root compatibility names below were absorbed verbatim into this
-// existing authorized file (no new root file). All declarations are
-// byte-identical to the former batch_delivery.go bodies.
+// its R11D delivery design comment moved to batchcore/delivery_adapters.go;
+// the remaining root compatibility names below were absorbed verbatim into
+// this existing authorized file (no new root file), byte-identical bodies.
 
 type (
 	// batchDoneSource is the moved agent.batchDoneSource alias.

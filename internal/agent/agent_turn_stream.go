@@ -519,10 +519,9 @@ func (ts *turnStream) onReasoningStart(id string, reasoning fantasy.ReasoningCon
 	ts.stall.RecordStreamEvent("reasoning_start")
 	slog.Debug("agent: OnReasoningStart called", "id", id)
 	ts.mu.Lock()
-	// ReasoningStart carries the retried attempt's first reasoning text
-	// and persists immediately, so the lazy truncation fires here too —
-	// before that text lands. Its own Update below then persists the
-	// already-truncated state; no extra write is needed.
+	// ReasoningStart carries the retried attempt's first reasoning text and persists immediately, so
+	// the lazy truncation fires here too — before that text lands. Its own Update below then persists
+	// the already-truncated state; no extra write is needed.
 	ts.truncateStaleRetryContentLocked()
 	ts.currentAssistant.StartReasoningContent(reasoning.Text)
 	if anthropicData, ok := reasoning.ProviderMetadata[anthropic.Name]; ok {
@@ -630,8 +629,7 @@ func (ts *turnStream) onToolInputStart(id string, toolName string) error {
 	ts.currentAssistant.AddToolCall(toolCall)
 	snap := ts.currentAssistant.Clone()
 	ts.mu.Unlock()
-	// Use parent ctx instead of genCtx to ensure the update succeeds
-	// even if the request is canceled mid-stream
+	// Parent ctx instead of genCtx so the update succeeds even if the request is canceled mid-stream.
 	return ts.a.messages.Update(ts.ctx, snap)
 }
 
@@ -658,12 +656,10 @@ func (ts *turnStream) onRetry(err *fantasy.ProviderError, delay time.Duration) {
 	ts.bumpActivity()
 	ts.stall.RecordStreamEvent("retry")
 	slog.Warn("Provider request failed, retrying", sessionprompt.ProviderRetryLogFields(err, delay)...)
-	// fantasy re-runs the whole step on the SAME callbacks (its retry
-	// wraps Stream+processStepStream; PrepareStep is not re-run), so the
-	// cut attempt's partial text/reasoning would ride under the retry's
-	// deltas. Arming only — truncation happens lazily on the retried
-	// attempt's first content callback; if the retries fail and no delta
-	// ever follows, the partial stays for the coordinator's continuation.
+	// fantasy re-runs the whole step on the SAME callbacks (its retry wraps Stream+processStepStream;
+	// PrepareStep is not re-run), so the cut attempt's partial text/reasoning would ride under the
+	// retry's deltas. Arming only — truncation happens lazily on the retried attempt's first content
+	// callback; if the retries fail and no delta ever follows, the partial stays for the coordinator.
 	ts.mu.Lock()
 	ts.retryStale = true
 	ts.mu.Unlock()
@@ -709,15 +705,12 @@ func (ts *turnStream) onWarnings(warnings []fantasy.CallWarning) error {
 }
 
 func (ts *turnStream) onToolCall(tc fantasy.ToolCallContent) error {
-	ts.askStepRegistry.RecordTool(tc.ToolName)
 	ts.bumpActivity()
 	ts.stall.RecordStreamEvent("tool_call")
-	// A tool is about to execute — pause the stall watchdog until its
-	// result arrives (OnToolResult). fantasy fires every OnToolCall
-	// for a step before executing any tool, so the counter brackets
-	// the whole executeTools window. The same toolMaxDuration cap
-	// bounds every tool, including a sub-agent delegation (the
-	// `agent` tool) — see toolExecutionMaxDefault's doc in agent.go.
+	// Pause the stall watchdog until the tool result arrives (OnToolResult); fantasy fires every
+	// OnToolCall for a step before executing any tool, so this brackets the whole executeTools
+	// window. The same toolMaxDuration cap bounds every tool, incl. sub-agent delegation
+	// (toolExecutionMaxDefault's doc in agent.go).
 	ts.toolStarted()
 	ts.stall.ToolEnter(tc.ToolName, tc.ToolCallID)
 	ts.stall.MarkProgress()
@@ -735,18 +728,25 @@ func (ts *turnStream) onToolCall(tc fantasy.ToolCallContent) error {
 	}
 	ts.mu.Lock()
 	ts.currentAssistant.AddToolCall(toolCall)
+	// CHILD RA2a: exact Parts index of this tool call, keyed by id, feeds the park ask's CallPosition.
+	position := -1
+	for i, part := range ts.currentAssistant.Parts {
+		if c, ok := part.(message.ToolCall); ok && c.ID == tc.ToolCallID {
+			position = i
+			break
+		}
+	}
+	ts.askStepRegistry.RecordToolCall(tc.ToolName, tc.ToolCallID, position)
 	snap := ts.currentAssistant.Clone()
 	ts.mu.Unlock()
-	// Use parent ctx instead of genCtx to ensure the update succeeds
-	// even if the request is canceled mid-stream
+	// Parent ctx instead of genCtx so the update succeeds even if the request is canceled mid-stream.
 	return ts.a.messages.Update(ts.ctx, snap)
 }
 
 func (ts *turnStream) onToolResult(result fantasy.ToolResultContent) error {
 	ts.bumpActivity()
 	ts.stall.RecordStreamEvent("tool_result")
-	// Tool finished — resume the stall watchdog (and restart its idle
-	// window so the tool's runtime isn't counted against the provider).
+	// Tool finished — resume stall watchdog, restarting its idle window so tool runtime isn't counted against the provider.
 	ts.toolFinished()
 	ts.stall.ToolExit()
 	ts.stall.MarkProgress()
@@ -789,10 +789,9 @@ func (ts *turnStream) onToolResult(result fantasy.ToolResultContent) error {
 		}
 		return nil
 	}
-	// Batch-only: a batch delivery's result was persisted above through its
-	// fused receipt (the tool message IS the consumed delivery); every other
-	// result is a plain Create. The outer ctx is used so the message is
-	// created even if the request is canceled mid-stream.
+	// Batch-only: a batch delivery's result was persisted above through its fused receipt (the
+	// tool message IS the consumed delivery); every other result is a plain Create. The outer
+	// ctx is used so the message is created even if the request is canceled mid-stream.
 	_, createMsgErr := ts.a.messages.Create(ts.ctx, sessionID, params)
 	return createMsgErr
 }

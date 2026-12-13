@@ -1,11 +1,17 @@
 package childagent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
 
@@ -55,4 +61,561 @@ func TestScopeSharedPublicationSlots(t *testing.T) {
 	s.BeginStop()
 	require.True(t, s.stopped)
 	require.True(t, s.Stop())
+}
+
+// TestParkSequenceCallbackOrder (CHILD RA2a): the park settlement sequence
+// is P ack -> report -> wait exit -> quiet read -> Y ack; a P failure
+// prevents the report entirely, and a Y refusal is swallowed (it is NOT an
+// ordinary settlement or finish).
+func TestParkSequenceCallbackOrder(t *testing.T) {
+	t.Run("happy_path_order", func(t *testing.T) {
+		var order []string
+		var got jobbatch.Result
+		exit := make(chan struct{})
+		require.NoError(t, ParkSequence(t.Context(), ParkSequenceCallbacks{
+			Packed: func(context.Context) error { order = append(order, "P"); return nil },
+			Report: func(result jobbatch.Result) {
+				got = result
+				order = append(order, "report")
+				close(exit)
+			},
+			Exit:   exit,
+			Quiet:  func(context.Context) bool { order = append(order, "quiet"); return true },
+			Yacked: func(context.Context) error { order = append(order, "Y"); return nil },
+		}))
+		require.Equal(t, []string{"P", "report", "quiet", "Y"}, order)
+		require.Equal(t, jobbatch.Result{State: jobbatch.StateCompleted}, got,
+			"the report callback receives EXACTLY jobbatch.Result{State: StateCompleted}")
+	})
+	t.Run("p_fail_prevents_report", func(t *testing.T) {
+		reported := false
+		pErr := errors.New("P refused")
+		err := ParkSequence(t.Context(), ParkSequenceCallbacks{
+			Packed: func(context.Context) error { return pErr },
+			Report: func(jobbatch.Result) { reported = true },
+			Yacked: func(context.Context) error { return nil },
+		})
+		require.ErrorIs(t, err, pErr)
+		require.False(t, reported, "a P failure must prevent the report")
+	})
+	t.Run("y_refusal_retried_then_report_stands", func(t *testing.T) {
+		reported := false
+		yErr := errors.New("Y refused")
+		exit := make(chan struct{})
+		close(exit)
+		var attempts int
+		require.NoError(t, ParkSequence(t.Context(), ParkSequenceCallbacks{
+			Packed: func(context.Context) error { return nil },
+			Report: func(jobbatch.Result) { reported = true },
+			Exit:   exit,
+			Quiet:  func(context.Context) bool { return true },
+			Yacked: func(context.Context) error {
+				attempts++
+				if attempts < 3 {
+					return yErr
+				}
+				return nil
+			},
+		}))
+		require.True(t, reported, "the report stands despite the Y refusal")
+		require.Equal(t, 3, attempts, "a refusal is retried before acceptance")
+	})
+	t.Run("y_exhaustion_returns_error", func(t *testing.T) {
+		reported := false
+		yErr := errors.New("Y permanently refused")
+		exit := make(chan struct{})
+		close(exit)
+		var attempts int
+		err := ParkSequence(t.Context(), ParkSequenceCallbacks{
+			Packed: func(context.Context) error { return nil },
+			Report: func(jobbatch.Result) { reported = true },
+			Exit:   exit,
+			Quiet:  func(context.Context) bool { return true },
+			Yacked: func(context.Context) error { attempts++; return yErr },
+		})
+		require.ErrorIs(t, err, yErr, "bounded permanent refusal is propagated, not log-only")
+		require.Equal(t, parkSettleAttempts, attempts)
+		require.True(t, reported, "the report already stands")
+	})
+	t.Run("missing_quiet_skips_y", func(t *testing.T) {
+		yacked := false
+		exit := make(chan struct{})
+		go func() { time.Sleep(10 * time.Millisecond); close(exit) }()
+		require.NoError(t, ParkSequence(t.Context(), ParkSequenceCallbacks{
+			Packed: func(context.Context) error { return nil },
+			Report: func(jobbatch.Result) {},
+			Exit:   exit,
+			Yacked: func(context.Context) error { yacked = true; return nil },
+		}))
+		require.False(t, yacked, "a missing quiet read must fail closed and skip the Y ack")
+	})
+	t.Run("waits_for_exit_before_quiet_read", func(t *testing.T) {
+		exit := make(chan struct{})
+		quietAt := make(chan bool, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- ParkSequence(t.Context(), ParkSequenceCallbacks{
+				Packed: func(context.Context) error { return nil },
+				Report: func(jobbatch.Result) {},
+				Exit:   exit,
+				Quiet: func(context.Context) bool {
+					select {
+					case <-exit:
+						quietAt <- true
+					default:
+						quietAt <- false
+					}
+					return true
+				},
+				Yacked: func(context.Context) error { return nil },
+			})
+		}()
+		select {
+		case sawExit := <-quietAt:
+			require.True(t, sawExit, "Turn.Exit must be closed BEFORE the quiet read")
+		case <-time.After(500 * time.Millisecond):
+			t.Log("quiet read still blocked on Exit at deadline (baseline behavior)")
+		}
+		close(exit) // unblock the baseline; a mutant that read quiet early already failed above
+		require.NoError(t, <-done, "ParkSequence must complete once Exit closes")
+	})
+}
+
+// TestScopeHeldSequenceAndRelease (CHILD RA2a): HeldSequence reports the
+// publish fence of the published hold, and ReleaseHeld discards exactly
+// that hold.
+// ParkOrResolve tests in the host package exercise the complete durable
+// question publication and resolver integration against its fake turn harness.
+
+func TestParkOrResolveResolvesHeldParkAfterDoneWithNilOrOrdinaryError(t *testing.T) {
+	for _, turnErr := range []error{nil, errors.New("failed-finish")} {
+		s := NewScope()
+		_, err := s.HoldPark(1)
+		require.NoError(t, err)
+		require.NoError(t, s.PublishQuestionExact(func() (uint64, error) { return 7, nil }, func(uint64) error { return nil }))
+		var resolved, released uint64
+		parked := ParkOrResolve(turnErr, true, func(*agentcall.ParkOutcome) { t.Fatal("unexpected park path") },
+			s.HeldParkSequence, func(sequence uint64) error { resolved = sequence; return nil },
+			func(sequence uint64) { released = sequence; s.ReleaseHeld(sequence) }, func(error) { t.Fatal("unexpected fail") })
+		require.False(t, parked)
+		require.EqualValues(t, 7, resolved)
+		require.Equal(t, resolved, released, "release follows durable resolution")
+		_, held := s.HeldParkSequence()
+		require.False(t, held)
+	}
+}
+
+// Permanent resolution exhaustion releases the hold (no silent strand),
+// emits an explicit error through fail, and leaves marker-only live holds
+// untouched.
+func TestParkOrResolveRetainsHoldOnResolveErrorAndSkipsLiveHold(t *testing.T) {
+	s := NewScope()
+	_, err := s.HoldPark(1)
+	require.NoError(t, err)
+	require.NoError(t, s.PublishQuestionExact(func() (uint64, error) { return 9, nil }, func(uint64) error { return nil }))
+	resolveErr := errors.New("durable resolve failed")
+	var released bool
+	var failErr error
+	ParkOrResolve(nil, false, func(*agentcall.ParkOutcome) { t.Fatal("unexpected park path") },
+		s.HeldParkSequence, func(uint64) error { return resolveErr },
+		func(sequence uint64) { released = true; s.ReleaseHeld(sequence) },
+		func(err error) { failErr = err })
+	_, held := s.HeldParkSequence()
+	require.False(t, held, "permanent exhaustion must release the hold")
+	require.True(t, released)
+	require.ErrorIs(t, failErr, resolveErr)
+
+	live := NewScope()
+	_, err = live.Hold(1)
+	require.NoError(t, err)
+	require.NoError(t, live.PublishQuestion(func(uint64) error { return nil }))
+	var resolved bool
+	ParkOrResolve(nil, false, func(*agentcall.ParkOutcome) { t.Fatal("unexpected park path") }, live.HeldParkSequence,
+		func(uint64) error { resolved = true; return nil }, func(uint64) { t.Fatal("released marker-only hold") },
+		func(error) { t.Fatal("failed marker-only hold") })
+	_, held = live.HeldSequence()
+	require.True(t, held)
+	require.False(t, resolved)
+}
+
+// Transient resolution failures are retried in bounded fashion: a success
+// on a later attempt resolves, releases and reports normally without a
+// fail callback.
+func TestParkOrResolveRetriesTransientResolveFailure(t *testing.T) {
+	s := NewScope()
+	_, err := s.HoldPark(1)
+	require.NoError(t, err)
+	require.NoError(t, s.PublishQuestionExact(func() (uint64, error) { return 11, nil }, func(uint64) error { return nil }))
+	var attempts int
+	var released uint64
+	transient := errors.New("transient sql failure")
+	parked := ParkOrResolve(nil, false, func(*agentcall.ParkOutcome) { t.Fatal("unexpected park path") },
+		s.HeldParkSequence, func(uint64) error {
+			attempts++
+			if attempts < 3 {
+				return transient
+			}
+			return nil
+		},
+		func(sequence uint64) { released = sequence; s.ReleaseHeld(sequence) }, func(error) { t.Fatal("unexpected fail") })
+	require.False(t, parked)
+	require.Equal(t, 3, attempts)
+	require.EqualValues(t, 11, released)
+	_, held := s.HeldParkSequence()
+	require.False(t, held)
+}
+
+// TestParkWatcherDelayedYBarrier (CHILD RA2a, round 4 B2): the owner-queue
+// ordering race — the Y ack (park_acknowledged) is refused until the owner
+// processed the report; ParkWatcher retries in bounded fashion with the
+// per-call injected SIGNAL wait (no real sleep) and the delayed Y is then
+// accepted.
+func TestParkWatcherDelayedYBarrier(t *testing.T) {
+	var mu sync.Mutex
+	var refusals, accepted int
+	var got jobbatch.Result
+	reported := make(chan struct{})
+	gate := make(chan struct{})
+	port := ParkPortFunc(func(_ context.Context, e jobbatch.Event) error {
+		if e.Type == jobbatch.EventParkAcknowledged {
+			mu.Lock()
+			defer mu.Unlock()
+			select {
+			case <-gate:
+				accepted++
+				return nil
+			default:
+				refusals++
+				if refusals == 1 {
+					close(gate) // the delayed owner's readiness signal
+				}
+				return errors.New("owner queue not ready")
+			}
+		}
+		return nil
+	})
+	exit := make(chan struct{})
+	go func() {
+		<-reported
+		close(exit)
+	}()
+	require.NoError(t, ParkWatcher(t.Context(), port, "N", 1, 7, time.Second, exit,
+		func(context.Context) bool { return true },
+		func(res jobbatch.Result) { got = res; close(reported) },
+		func(context.Context, int) { <-gate }), // deterministic signal wait, never a timer
+	)
+	require.Equal(t, jobbatch.Result{State: jobbatch.StateCompleted}, got)
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, refusals, 1, "first Y attempts must be refused before the barrier lifts")
+	require.Equal(t, 1, accepted, "the delayed Y must be ACCEPTED by the retrying watcher")
+}
+
+// TestParkWatcherPermanentYExhaustion: a bounded permanent Y refusal is
+// propagated as an observable error from ParkWatcher.
+func TestParkWatcherPermanentYExhaustion(t *testing.T) {
+	yErr := errors.New("Y permanently refused")
+	port := ParkPortFunc(func(_ context.Context, e jobbatch.Event) error {
+		if e.Type == jobbatch.EventParkAcknowledged {
+			return yErr
+		}
+		return nil
+	})
+	exit := make(chan struct{})
+	close(exit)
+	require.ErrorIs(t, ParkWatcher(t.Context(), port, "N", 1, 7, time.Second, exit,
+		func(context.Context) bool { return true }, func(jobbatch.Result) {}), yErr)
+}
+
+func TestScopeExactPublicationUsesDurableSequence(t *testing.T) {
+	s := NewScope()
+	h, err := s.HoldPark(1)
+	require.NoError(t, err)
+	var published uint64
+	require.NoError(t, s.PublishQuestionExact(func() (uint64, error) {
+		unlocked := s.mu.TryLock()
+		if unlocked {
+			s.mu.Unlock()
+		}
+		require.False(t, unlocked, "durable sequence lookup must hold the scope publication lock")
+		return 7, nil
+	}, func(sequence uint64) error {
+		unlocked := s.mu.TryLock()
+		if unlocked {
+			s.mu.Unlock()
+		}
+		require.False(t, unlocked, "durable publication must hold the scope publication lock")
+		published = sequence
+		return nil
+	}))
+	require.EqualValues(t, 7, published, "the durable candidate is used for P publication")
+	require.EqualValues(t, 7, h.Sequence(), "the held question uses the durable P sequence")
+	require.EqualValues(t, 7, s.questionSequence, "the scope sequence is synchronized to durable P")
+	s.ReleaseHeld(7)
+
+	// Marker-only publication continues from the durable value instead of
+	// incrementing an independent counter that could reuse the same Q.
+	_, err = s.Hold(2)
+	require.NoError(t, err)
+	require.NoError(t, s.PublishQuestion(func(sequence uint64) error {
+		require.EqualValues(t, 8, sequence)
+		return nil
+	}))
+	sequence, held := s.HeldSequence()
+	require.True(t, held)
+	require.EqualValues(t, 8, sequence)
+}
+
+func TestScopeExactPublicationFailureRetriesSameDurableSequence(t *testing.T) {
+	s := NewScope()
+	first, err := s.HoldPark(2)
+	require.NoError(t, err)
+	writeErr := errors.New("exact publish failed")
+	attempts := 0
+	err = s.PublishQuestionExact(func() (uint64, error) {
+		return 7, nil
+	}, func(sequence uint64) error {
+		attempts++
+		require.EqualValues(t, 7, sequence)
+		require.EqualValues(t, 7, s.questionSequence, "scope sequence is reserved while exact publication runs")
+		require.EqualValues(t, 7, first.Sequence(), "held question is fenced during exact publication")
+		return writeErr
+	})
+	require.ErrorIs(t, err, writeErr)
+	require.Same(t, first, s.held, "a failed exact publish restores the original hold")
+	require.EqualValues(t, 0, s.questionSequence, "failed exact publication rolls back the reserved scope sequence")
+	require.EqualValues(t, 0, first.Sequence(), "a failed publication restores the hold's previous fence")
+
+	require.NoError(t, s.PublishQuestionExact(func() (uint64, error) {
+		return 7, nil
+	}, func(sequence uint64) error {
+		attempts++
+		require.EqualValues(t, 7, sequence)
+		return nil
+	}))
+	require.Equal(t, 2, attempts)
+	require.EqualValues(t, 7, first.Sequence())
+	require.EqualValues(t, 7, s.questionSequence)
+}
+
+func TestScopeExactPublicationAcceptsDurableSequenceMatchingPriorLiveMarker(t *testing.T) {
+	s := NewScope()
+	_, err := s.Hold(2)
+	require.NoError(t, err)
+	var liveSequence uint64
+	require.NoError(t, s.PublishQuestion(func(sequence uint64) error {
+		liveSequence = sequence
+		return nil
+	}))
+	require.EqualValues(t, 1, liveSequence)
+	s.ReleaseHeld(liveSequence)
+
+	_, err = s.HoldPark(1)
+	require.NoError(t, err)
+	var durableSequence uint64
+	require.NoError(t, s.PublishQuestionExact(func() (uint64, error) { return 1, nil }, func(sequence uint64) error {
+		durableSequence = sequence
+		return nil
+	}))
+	require.EqualValues(t, liveSequence, durableSequence, "the durable Q uses the marker-only sequence candidate")
+	require.EqualValues(t, durableSequence, s.questionSequence)
+	s.ReleaseHeld(durableSequence)
+	_, err = s.Hold(2)
+	require.NoError(t, err)
+	require.NoError(t, s.PublishQuestion(func(sequence uint64) error {
+		require.EqualValues(t, 2, sequence, "marker-only live sequence remains monotone above canonical durable Q1")
+		return nil
+	}))
+	liveSequence, _ = s.HeldSequence()
+	s.ReleaseHeld(liveSequence)
+	parked, err := s.HoldPark(1)
+	require.NoError(t, err)
+	writeErr := errors.New("failed exact P")
+	require.ErrorIs(t, s.PublishQuestionExact(func() (uint64, error) { return 1, nil }, func(uint64) error { return writeErr }), writeErr)
+	require.EqualValues(t, 2, s.questionSequence, "failed exact sequence restores the live marker high-water mark")
+	require.Zero(t, parked.Sequence(), "failed durable publication does not stamp the hold")
+	s.DiscardHold(parked)
+}
+
+type sequenceReaderFailurePublisher struct {
+	QuestionPublisher
+	readErr    error
+	publishErr error
+}
+
+func (p sequenceReaderFailurePublisher) NextChildQuestionSequence(context.Context, QuestionSequenceRequest) (uint64, error) {
+	if p.readErr != nil {
+		return 0, p.readErr
+	}
+	return 1, nil
+}
+
+func (p sequenceReaderFailurePublisher) PublishChildQuestion(context.Context, QuestionNotice) error {
+	return p.publishErr
+}
+
+func TestAskWithParkPublicationSequenceAndFailures(t *testing.T) {
+	readErr := errors.New("sequence read failed")
+	writeErr := errors.New("question publish failed")
+	base := NewQuestionPublisher(&recordingPublishStore{}, nil)
+	for _, tc := range []struct {
+		name string
+		pub  QuestionPublisher
+		want error
+	}{
+		{"read_error", sequenceReaderFailurePublisher{QuestionPublisher: base, readErr: readErr}, readErr},
+		{"publish_error", sequenceReaderFailurePublisher{QuestionPublisher: base, publishErr: writeErr}, writeErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := NewScope()
+			ctx := agentcall.WithAskStep(context.Background(), agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "call-1"})
+			err := AskWithParkPublication(ctx, 1, "q?", scope, tc.pub, func(context.Context) bool { return true },
+				ParkPublication{Request: QuestionSequenceRequest{Owner: "owner", RootID: "root.0", NodeID: "root.1", ChildSessionID: "child", Token: 7, AttemptOrdinal: 1}, AssistantMessage: "msg"}, time.Second)
+			if tc.name == "read_error" {
+				require.ErrorIs(t, err, tc.want)
+				_, held := scope.HeldSequence()
+				require.False(t, held, "failed sequence read must not leave a hold or advance the fence")
+				return
+			}
+			require.ErrorIs(t, err, tc.want)
+			_, held := scope.HeldSequence()
+			require.False(t, held, "failed publication must discard the hold")
+		})
+	}
+}
+
+// recordingPublishStore records the exact-ask pass-through of a publish.
+type recordingPublishStore struct {
+	asks [][]resume.Ask
+}
+
+func (s *recordingPublishStore) BatchPublishQuestion(_ context.Context, _, _ string, _ int64, _, _ string, asks ...resume.Ask) error {
+	s.asks = append(s.asks, asks)
+	return nil
+}
+
+func (*recordingPublishStore) BatchNextQuestionSequence(context.Context, string, string, string, int64, int64, string) (int64, error) {
+	return 1, nil
+}
+
+// TestPublishChildQuestionCarriesExactAsk (CHILD RA2a): a notice with an
+// Ask frame publishes through BatchPublishQuestion with EXACTLY ONE
+// resume.Ask (the exact P route); a nil Ask keeps the marker-only route.
+func TestPublishChildQuestionCarriesExactAsk(t *testing.T) {
+	store := &recordingPublishStore{}
+	publisher := NewQuestionPublisher(store, nil)
+	ask := ParkAskFrame("root.0", "owner", "root.1", "child", "msg", "call-1", 7, 3, "q?", []string{"yes"})
+	require.NoError(t, publisher.PublishChildQuestion(t.Context(), QuestionNotice{
+		Owner: "owner", ChildSessionID: "child", NodeID: "root.1", Token: 7,
+		Depth: 1, Sequence: 1, Question: "q?", Ask: &ask,
+	}))
+	require.Len(t, store.asks, 1)
+	require.Len(t, store.asks[0], 1, "exactly one exact ask frame")
+	require.Equal(t, ask, store.asks[0][0])
+	require.NoError(t, publisher.PublishChildQuestion(t.Context(), QuestionNotice{
+		Owner: "owner", ChildSessionID: "child", NodeID: "root.1", Token: 7,
+		Depth: 1, Sequence: 2, Question: "q?",
+	}))
+	require.Len(t, store.asks[1], 0, "a nil Ask keeps the marker-only route")
+	sequenceReader, ok := publisher.(QuestionSequenceReader)
+	require.True(t, ok, "the production publisher exposes the optional durable candidate reader")
+	sequence, err := sequenceReader.NextChildQuestionSequence(t.Context(), QuestionSequenceRequest{
+		Owner: "owner", RootID: "root.0", NodeID: "root.1", Token: 7, AttemptOrdinal: 1, ChildSessionID: "child",
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, sequence)
+}
+
+// ---- CHILD RA2a round 4: P-ack bounded retry, the per-call injected ----
+// ---- retry-wait seam and deterministic delayed-owner coverage      ----
+
+// TestParkSequenceTransientPAcceptedWithInjectedWait (round 4, P + B2): the
+// P ack uses the SAME bounded retry as Y; a transient refusal is accepted on
+// a later attempt, the retries are spaced by the PER-CALL injected wait
+// (callback deps, no mutable global) and the report still settles completed.
+func TestParkSequenceTransientPAcceptedWithInjectedWait(t *testing.T) {
+	var pAttempts, yAttempts, waits int
+	pErr := errors.New("P refused transiently")
+	exit := make(chan struct{})
+	require.NoError(t, ParkSequence(t.Context(), ParkSequenceCallbacks{
+		Packed: func(context.Context) error {
+			pAttempts++
+			if pAttempts <= 2 {
+				return pErr
+			}
+			return nil
+		},
+		Report: func(jobbatch.Result) { close(exit) },
+		Exit:   exit,
+		Quiet:  func(context.Context) bool { return true },
+		Yacked: func(context.Context) error { yAttempts++; return nil },
+		Wait:   func(context.Context, int) { waits++ },
+	}))
+	require.Equal(t, 3, pAttempts, "P is retried with the same bounded retry as Y")
+	require.Equal(t, 1, yAttempts)
+	require.GreaterOrEqual(t, waits, 2, "the injected wait spaced the P retries (no real sleep)")
+}
+
+// TestParkSequencePermanentPReturnsPackedError (round 4, P): permanent P
+// exhaustion fails the sequence BEFORE any report with a typed
+// *ParkPackedError the host can revert on.
+func TestParkSequencePermanentPReturnsPackedError(t *testing.T) {
+	reported, yacked := false, false
+	pErr := errors.New("P permanently refused")
+	var attempts int
+	err := ParkSequence(t.Context(), ParkSequenceCallbacks{
+		Packed: func(context.Context) error { attempts++; return pErr },
+		Report: func(jobbatch.Result) { reported = true },
+		Yacked: func(context.Context) error { yacked = true; return nil },
+		Wait:   func(context.Context, int) {},
+	})
+	var packed *ParkPackedError
+	require.ErrorAs(t, err, &packed)
+	require.ErrorIs(t, err, pErr)
+	require.Equal(t, parkSettleAttempts, attempts, "exactly the bounded attempts")
+	require.False(t, reported, "no report may stand on a permanently refused P")
+	require.False(t, yacked, "the sequence stops before the Y ack")
+}
+
+// TestParkSequenceDelayedOwnerDeterministicWithSignal (round 4, B2): the
+// owner-queue ordering race is closed WITHOUT any real sleep — the injected
+// per-call wait blocks on a signal channel that the first Y refusal closes,
+// so the retry schedule is fully deterministic.
+func TestParkSequenceDelayedOwnerDeterministicWithSignal(t *testing.T) {
+	gate := make(chan struct{})
+	var yAttempts int
+	exit := make(chan struct{})
+	close(exit)
+	require.NoError(t, ParkSequence(t.Context(), ParkSequenceCallbacks{
+		Packed: func(context.Context) error { return nil },
+		Report: func(jobbatch.Result) {},
+		Exit:   exit,
+		Quiet:  func(context.Context) bool { return true },
+		Yacked: func(context.Context) error {
+			yAttempts++
+			if yAttempts == 1 {
+				close(gate) // the delayed owner's readiness signal
+				return errors.New("owner queue not ready")
+			}
+			return nil
+		},
+		Wait: func(ctx context.Context, _ int) { <-gate }, // signal-gated, never a timer
+	}))
+	require.Equal(t, 2, yAttempts, "the delayed Y is accepted on the deterministic retry")
+}
+
+// TestRetryBoundedUsesInjectedWaitForResolver (round 4, B2): RetryBounded —
+// the resolver-side bounded retry — honors the injected per-call wait and
+// returns the LAST error on exhaustion.
+func TestRetryBoundedUsesInjectedWaitForResolver(t *testing.T) {
+	var attempts, waits int
+	rErr := errors.New("resolver refused")
+	err := RetryBounded(t.Context(), func(context.Context, int) { waits++ }, func() error {
+		attempts++
+		return rErr
+	})
+	require.ErrorIs(t, err, rErr)
+	require.Equal(t, parkSettleAttempts, attempts)
+	require.Equal(t, parkSettleAttempts-1, waits, "one injected wait between each pair of attempts")
+	require.NoError(t, RetryBounded(t.Context(), nil, func() error { return nil }), "nil wait selects the default timer")
 }

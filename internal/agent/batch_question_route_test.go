@@ -739,3 +739,44 @@ func TestBatchAskWrapperLiveAskBlocksThenAnswers(t *testing.T) {
 		t.Fatal("the live ask did not return after its answer arrived")
 	}
 }
+
+// TestBatchAskWrapperParkNotQuietIsRetryable (CHILD RA2a): a wrapped
+// ErrParkNotQuiet from the host must map to a retryable text error — no Go
+// error, no StopTurn — so the model can continue without asking.
+func TestBatchAskWrapperParkNotQuietIsRetryable(t *testing.T) {
+	ctx := state.WithQuestionContext(withBatchAgentQuestionBinding(context.Background(), batchAgentQuestionBinding{
+		Ask: func(context.Context, int, string) (json.RawMessage, error) {
+			return nil, fmt.Errorf("wrapped: %w", agentcall.ErrParkNotQuiet)
+		},
+	}), 1)
+	tool := batchAgentAskQuestionTool{}
+	response, err := tool.Run(ctx, fantasy.ToolCall{Name: tools.AskQuestionToolName, Input: `{"question":"continue?"}`})
+	require.NoError(t, err, "a not-quiet ask is a recoverable instruction")
+	require.True(t, response.IsError)
+	require.False(t, response.StopTurn)
+	require.Contains(t, response.Content, "descendants")
+}
+
+// TestBatchAskWrapperStampsAskStepIdentity (CHILD RA2a): the wrapper stamps
+// the exact ask step — including THIS call's tool call id and options —
+// onto the ask context, so a durable park ask can address the originating
+// tool call.
+func TestBatchAskWrapperStampsAskStepIdentity(t *testing.T) {
+	var got agentcall.AskStep
+	var saw bool
+	ctx := state.WithQuestionContext(withBatchAgentQuestionBinding(context.Background(), batchAgentQuestionBinding{
+		Ask: func(askCtx context.Context, _ int, _ string) (json.RawMessage, error) {
+			step, ok := agentcall.AskStepFrom(askCtx)
+			got, saw = step, ok
+			return json.RawMessage(`"answered"`), nil
+		},
+	}), 1)
+	tool := batchAgentAskQuestionTool{}
+	response, err := tool.Run(ctx, fantasy.ToolCall{ID: "call-9", Name: tools.AskQuestionToolName, Input: `{"question":"continue?","options":["yes","no"]}`})
+	require.NoError(t, err)
+	require.False(t, response.IsError)
+	require.True(t, saw, "the host must receive a stamped ask step")
+	require.Equal(t, "call-9", got.ToolCallID)
+	require.Equal(t, []string{"yes", "no"}, got.Options)
+	require.True(t, got.Alone, "a single ask_question call is alone in its step")
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -61,6 +63,13 @@ func bindBatchRunnerAdapter(runner *jobbatch.Runner, cache *batchOutputCache, cr
 }
 
 var _ batchcore.RunnerHandle = (*batchRunnerAdapter)(nil)
+
+func (a *batchRunnerAdapter) DeliverParkEvent(ctx context.Context, e jobbatch.Event) error {
+	if a.runner == nil {
+		return errors.New("batch runner unavailable")
+	}
+	return a.runner.DeliverParkEvent(ctx, e)
+}
 
 func (a *batchRunnerAdapter) OutputCache() *batchOutputCache { return a.outputCache }
 
@@ -228,14 +237,10 @@ type BatchInstallDeps struct {
 }
 
 // pwCompletionWakeHook wraps a durable batch commit hook with the ordinary
-// selected-completion wake. After a SUCCESSFUL commit whose transition
-// selected completion notices, it calls wake with the touched root; the
-// receiving dispatcher resolves the owner from the durable row. Host-closing
-// mirrors the wrapped hook's sticky closing flag: a HostClosing commit (and
-// every later interrupted settlement, whose notices persist wake=0) never
-// wakes, so shutdown and recovery launches nothing. The wake is fired
-// AFTER the commit returned nil and is nonblocking; a failed commit never
-// wakes.
+// selected-completion wake: after a SUCCESSFUL commit that selected completion
+// notices it nonblocking-calls wake with the touched root (owner resolved by
+// the dispatcher from the durable row). HostClosing (and later interrupted
+// settlements, wake=0) never wakes; a failed commit never wakes.
 func pwCompletionWakeHook(next func(context.Context, jobbatch.Transition) error, wake func(context.Context, string)) func(context.Context, jobbatch.Transition) error {
 	closing := false
 	return func(ctx context.Context, t jobbatch.Transition) error {
@@ -324,20 +329,16 @@ func InstallBatchRuntime(ctx context.Context, deps BatchInstallDeps) (*BatchInst
 }
 
 // batchDormantInstallOwner is the dormant DEFAULT commit-hook/delivery owner
-// used when an install carries no fixed owner (R11F P1-1: the flagged app
-// install no longer pins the host UUID as owner). It is NEVER written as an
-// owner_session_id: the commit hook resolves every Submit's owner from the
-// spec payload (BatchCommitIdentity.OwnerFor) and every delivery fences by
-// the invocation's session (batchDeliveryImpl.owner).
+// when an install carries no fixed owner (R11F P1-1). NEVER written as an
+// owner_session_id: Submit owners resolve from the spec payload (OwnerFor);
+// deliveries fence by the invocation's session (batchDeliveryImpl.owner).
 const batchDormantInstallOwner = "batch-install:per-invocation-owner"
 
-// batchCommitOwnerFor is the P1-1 OwnerFor resolver: the INVOKING session
-// carried in the one-item spec payload (batchLeafPayload.SessionID). The
-// runner adapter submits jobbatch.OneItem(*req.Spec.Task) — a BATCH-root
-// spec (OneItem: Mode parallel, NotifyAll, Items=[{Task}]) whose task rides
-// in spec.Batch.Items[0].Task — so the resolver walks the batch items too.
-// An unparseable spec (or a spec with neither shape) keeps the dormant
-// default: the commit hook falls back and the fixed/dormant Owner applies.
+// batchCommitOwnerFor is the P1-1 OwnerFor resolver: the INVOKING session in
+// the one-item spec payload (batchLeafPayload.SessionID). The runner adapter
+// submits jobbatch.OneItem(*req.Spec.Task) — a BATCH-root spec whose task
+// rides in spec.Batch.Items[0].Task — so the resolver walks batch items too;
+// an unparseable spec keeps the dormant default.
 func batchCommitOwnerFor(spec jobbatch.Spec) string {
 	if spec.Task != nil {
 		var p batchLeafPayload
@@ -359,10 +360,8 @@ func batchCommitOwnerFor(spec jobbatch.Spec) string {
 
 // InstallBatchRuntimeDeferred builds everything InstallBatchRuntime builds
 // EXCEPT the Runner (R11F P1-6: no engine goroutines until BatchRuntime.Start
-// constructs the Runner through BatchInstall.BuildRunner via the runtime's
-// RunnerFactory). The runner handle adapter is wired into the runtime
-// immediately; it fails closed on Submit until BuildRunner attaches the real
-// Runner.
+// constructs it via the runtime's RunnerFactory). The runner handle adapter
+// is wired immediately; Submit fails closed until BuildRunner attaches.
 func InstallBatchRuntimeDeferred(ctx context.Context, deps BatchInstallDeps) (*BatchInstall, error) {
 	return newBatchInstall(ctx, deps, false)
 }
@@ -523,15 +522,12 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 }
 
 // DrainDiskBindings closes residual construction scopes on the GRACEFUL
-// shutdown path (after calls joined and disposal drained): construction
-// records whose only remaining owners are their own Construction pins are
-// released, so unused toolsets never outlive the calls that built them.
-// R12-H2b §2.3: residual Continuation owners are dropped alongside —
-// durable rows are picked up by the next process against ITS OWN store,
-// so an in-process Continuation owner must not pin a binding forever.
-// Forced shutdown never calls this — the manager, its remaining owners and
-// the writer are retained until process exit; owners are never
-// bulk-decremented.
+// shutdown path: construction records whose only remaining owners are their
+// own Construction pins are released, so unused toolsets never outlive the
+// calls that built them. R12-H2b §2.3: residual Continuation owners are
+// dropped alongside (durable rows are picked up by the next process against
+// ITS OWN store). Forced shutdown never calls this — owners are retained
+// until process exit, never bulk-decremented.
 func (i *BatchInstall) DrainDiskBindings() {
 	if i == nil || i.DiskBindings == nil {
 		return
@@ -651,6 +647,10 @@ func (p batchCoordinatorQuestionPublisher) PublishChildQuestion(ctx context.Cont
 	return newBatchQuestionPublisher(p.store, p.wake).PublishChildQuestion(ctx, n)
 }
 
+func (p batchCoordinatorQuestionPublisher) NextChildQuestionSequence(ctx context.Context, req childagent.QuestionSequenceRequest) (uint64, error) {
+	return childagent.NewQuestionPublisher(p.store, p.wake).(childagent.QuestionSequenceReader).NextChildQuestionSequence(ctx, req)
+}
+
 func newBatchQuestionPublisher(store *session.BatchStore, wake func(context.Context, string)) childagent.QuestionPublisher {
 	if store == nil {
 		return childagent.NewQuestionPublisher(nil, wake)
@@ -662,6 +662,48 @@ type batchStoreQuestionResolver struct{ store *session.BatchStore }
 
 func (r batchStoreQuestionResolver) ResolveChildQuestions(ctx context.Context, owner, node, child string, token, sequence int64) error {
 	return childagent.NewQuestionResolver(r.store).ResolveChildQuestions(ctx, owner, node, child, token, sequence)
+}
+
+func (e *batchAgentExecution) parkQuietImpl(ctx context.Context) bool {
+	req := e.snapshotExecutionRequest()
+	if req.NoChildSelected {
+		return true
+	}
+	if e.deps.Descendants == nil {
+		return false
+	}
+	live, complete := e.deps.Descendants.DescendantsLive(ctx, req)
+	return complete && !live
+}
+
+// parkAckFailureImpl reverts a permanently refused P ack (CHILD RA2a round
+// 4, finding P): the durable question is resolved (bounded-retried with the
+// injected per-call wait) and the hold released either way — no strand, no
+// leak — and the node settles StateFailed with the P failure summary
+// through e.finish (exactly one terminal report).
+func (e *batchAgentExecution) parkAckFailureImpl(ctx context.Context, perr error, report func(jobbatch.Result)) {
+	if sequence, held := e.scope.state.HeldParkSequence(); held {
+		if err := childagent.RetryBounded(ctx, e.deps.ParkRetryWait, func() error { return e.resolvePublishedQuestions(ctx, sequence) }); err != nil {
+			slog.Error("batch park: durable question resolution failed after P-ack exhaustion", "node", string(e.nodeID), "seq", sequence, "err", err)
+		}
+		e.scope.state.ReleaseHeld(sequence)
+	}
+	e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: perr.Error()}, report)
+}
+
+func (e *batchAgentExecution) parkAskImpl(ctx context.Context, depth int, question string) error {
+	if e.deps.QuestionPublisher == nil {
+		return errors.New("batch question: publisher unavailable")
+	}
+	req := e.snapshotExecutionRequest()
+	return childagent.AskWithParkPublication(ctx, depth, question, e.scope.state, e.deps.QuestionPublisher, e.parkQuietImpl,
+		childagent.ParkPublication{
+			Request: childagent.QuestionSequenceRequest{
+				Owner: req.SessionID, RootID: string(e.rootID), NodeID: string(e.nodeID), Token: req.Token,
+				AttemptOrdinal: 1, ChildSessionID: req.ChildSessionID,
+			},
+			AssistantMessage: tools.GetMessageFromContext(ctx),
+		}, batchQuestionPersistenceTimeout)
 }
 
 func buildBatchQuestionTools(list []fantasy.AgentTool, ctx context.Context) ([]fantasy.AgentTool, error) {

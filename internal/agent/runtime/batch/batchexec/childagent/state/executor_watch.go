@@ -14,6 +14,17 @@ type ClosureScope interface {
 	MarkClosed() bool
 }
 
+// WaitTurnDone waits for the turn loop to finish, even past watcher
+// cancellation (CHILD RA2a: the pre-settlement park/error branch runs only
+// AFTER Done, never before).
+func WaitTurnDone(ctx context.Context, done <-chan struct{}) {
+	select {
+	case <-done:
+	case <-ctx.Done():
+		<-done
+	}
+}
+
 // WaitForClosure waits for the turn and confirms descendant closure even
 // after stop cancellation. Only the caller that marks closure may report.
 func WaitForClosure[P, I any](ctx context.Context, done <-chan struct{}, scope ClosureScope, poll time.Duration, snapshot func() RunRequest[P, I], read func(context.Context, RunRequest[P, I]) (bool, bool)) bool {
