@@ -465,61 +465,6 @@ WHERE NOT EXISTS (SELECT 1 FROM session_notices WHERE owner = ? AND kind = ? AND
 	return inserted, nil
 }
 
-// BatchPublishQuestionExact is the exact-frame P for resumable asks: the
-// session_notices marker and the durable resume ask (resume.PublishTx) are
-// inserted in ONE writer transaction under the same fences as the marker-only
-// publish; a failure of either side rolls back both. A duplicate marker does
-// NOT short-circuit here — resume.PublishTx's own replay/conflict
-// classification decides (identical ask: success; differing body:
-// ErrConflict). Marker-only callers keep BatchPublishQuestion
-// byte-identically, including the live-only early dedupe return.
-func (s *BatchStore) BatchPublishQuestionExact(ctx context.Context, owner, node string, token int64, marker, text string, ask resume.Ask) (retErr error) {
-	if owner == "" || node == "" || token <= 0 || marker == "" || !strings.HasSuffix(marker, "\n") ||
-		ask.OwnerSessionID != owner || ask.NodeID != node || ask.Token != token { // marker and ask must be ONE question
-		return errors.New("batch store: invalid question identity")
-	}
-	if err := batchQuestionCheckLive(ctx, s.writer, owner, node, token); err != nil {
-		return err
-	}
-	if err := resume.ValidateAsk(&ask); err != nil {
-		return err
-	}
-	release, admission, err := session.AdmitFinalizationMutation(ctx, s.writer, owner)
-	if release != nil {
-		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()
-	}
-	if err != nil {
-		return session.FinalizationFenceError(err)
-	}
-	tx, err := s.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("batch store: question begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
-		return session.FinalizationFenceError(err)
-	}
-	if err := batchQuestionCheckLive(ctx, tx, owner, node, token); err != nil {
-		return err
-	}
-	if _, err := insertBatchQuestionMarker(ctx, tx, owner, marker, text); err != nil {
-		return err
-	}
-	q := db.PdaBatchTxQueries(ctx, s.writer, tx)
-	if _, err := resume.PublishTx(ctx, q, ask); err != nil {
-		// The marker insert (and any earlier partial write) rolls back with
-		// the transaction: marker and ask frame commit together or not at all.
-		return err
-	}
-	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
-		return session.FinalizationFenceError(err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("batch store: question commit: %w", err)
-	}
-	return nil
-}
-
 // ErrBatchChildAnswerIdentity fences the exact-frame child-answer consume.
 var ErrBatchChildAnswerIdentity = errors.New("batch child answer: invalid consume identity")
 
@@ -783,6 +728,11 @@ func (s *BatchStore) BatchResolveChildQuestions(ctx context.Context, owner, node
 		}
 		if closed, err = res.RowsAffected(); err != nil {
 			return 0, fmt.Errorf("batch store: question resolve affected: %w", err)
+		}
+		for _, id := range stale {
+			if err := batchCancelExactQuestionForNotice(ctx, tx, owner, id); err != nil {
+				return 0, err
+			}
 		}
 		if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
 			return 0, session.FinalizationFenceError(err)

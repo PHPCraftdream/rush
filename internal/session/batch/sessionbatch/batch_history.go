@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	sessionbatchread "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -639,4 +642,206 @@ func psfOwnerStopSQLPredicate(alias string) string {
 		column = alias + ".request_id"
 	}
 	return column + " GLOB '" + psfOwnerStopPrefix + "*'"
+}
+
+// ErrBatchQuestionIdentity is returned when a durable question sequence read
+// does not name the current reserved child attempt.
+var ErrBatchQuestionIdentity = errors.New("batch question: invalid attempt identity")
+
+// ErrBatchQuestionMarkerMismatch classifies a marker that does not address the
+// question sequence actually assigned by resume.PublishTx.
+var ErrBatchQuestionMarkerMismatch = errors.New("batch question: marker differs from published question")
+
+type BatchQuestionMarkerMismatchError struct {
+	Node              string
+	Token             int64
+	MarkerSeq         int64
+	Child             string
+	PublishedSequence int64
+}
+
+func (e *BatchQuestionMarkerMismatchError) Error() string {
+	return fmt.Sprintf("%v: node=%q token=%d sequence=%d child=%q; published sequence=%d",
+		ErrBatchQuestionMarkerMismatch, e.Node, e.Token, e.MarkerSeq, e.Child, e.PublishedSequence)
+}
+
+func (e *BatchQuestionMarkerMismatchError) Unwrap() error { return ErrBatchQuestionMarkerMismatch }
+
+// BatchQuestionCallerMismatchError names the exact caller-tuple field that
+// does not agree inside a single exact-frame publish: the caller node/token,
+// the marker node/token/child and the ask node/token/owner must all address
+// the same attempt before any write is attempted.
+type BatchQuestionCallerMismatchError struct {
+	Field       string
+	CallerNode  string
+	CallerToken int64
+	Owner       string
+	MarkerNode  string
+	MarkerToken int64
+	MarkerChild string
+	AskNode     string
+	AskToken    int64
+	AskOwner    string
+	AskChild    string
+}
+
+func (e *BatchQuestionCallerMismatchError) Error() string {
+	return fmt.Sprintf("%v: %s mismatch: caller node=%q token=%d owner=%q; marker node=%q token=%d child=%q; ask node=%q token=%d owner=%q child=%q",
+		ErrBatchQuestionMarkerMismatch, e.Field,
+		e.CallerNode, e.CallerToken, e.Owner,
+		e.MarkerNode, e.MarkerToken, e.MarkerChild,
+		e.AskNode, e.AskToken, e.AskOwner, e.AskChild)
+}
+
+func (e *BatchQuestionCallerMismatchError) Unwrap() error { return ErrBatchQuestionMarkerMismatch }
+
+// batchQuestionCallerFence rejects, before any write, an exact publish whose
+// caller tuple (owner, node, token), marker header and ask frame do not all
+// name the same reserved child attempt.
+func batchQuestionCallerFence(owner, node string, token int64, markerNode string, markerToken int64, markerChild string, ask resume.Ask) error {
+	m := &BatchQuestionCallerMismatchError{
+		CallerNode: node, CallerToken: token, Owner: owner,
+		MarkerNode: markerNode, MarkerToken: markerToken, MarkerChild: markerChild,
+		AskNode: ask.NodeID, AskToken: ask.Token, AskOwner: ask.OwnerSessionID, AskChild: ask.ChildSessionID,
+	}
+	switch {
+	case markerNode != node:
+		m.Field = "marker_node"
+	case markerToken != token:
+		m.Field = "marker_token"
+	case ask.NodeID != node:
+		m.Field = "ask_node"
+	case ask.Token != token:
+		m.Field = "ask_token"
+	case ask.OwnerSessionID != owner:
+		m.Field = "ask_owner"
+	case markerChild != ask.ChildSessionID:
+		m.Field = "marker_child"
+	default:
+		return nil
+	}
+	return m
+}
+
+// BatchNextQuestionSequence is a value-only read of the persisted next Q
+// sequence for one exact child attempt. An absent first attempt starts at 1.
+// Callers serialize this read with publication (under the child scope's
+// publish lock); this method itself never reserves or consumes a value.
+func (s *BatchStore) BatchNextQuestionSequence(ctx context.Context, owner, root, node string, token, attemptOrdinal int64, child string) (int64, error) {
+	if owner == "" || root == "" || node == "" || token <= 0 || attemptOrdinal <= 0 || child == "" {
+		return 0, ErrBatchQuestionIdentity
+	}
+	reserved, err := db.New(s.writer).GetBatchNode(ctx, db.GetBatchNodeParams{
+		RootID: root, NodeID: node, OwnerSessionID: owner,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w: reserved node not found", ErrBatchQuestionIdentity)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if reserved.Token != token || !reserved.ChildSessionID.Valid || reserved.ChildSessionID.String != child {
+		return 0, fmt.Errorf("%w: reserved node incarnation or child differs", ErrBatchQuestionIdentity)
+	}
+	attempt, err := db.New(s.writer).GetBatchResumeAttempt(ctx, db.GetBatchResumeAttemptParams{
+		RootID: root, NodeID: node, LogicalToken: token,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		if attemptOrdinal != 1 {
+			return 0, fmt.Errorf("%w: absent attempt must have ordinal 1", ErrBatchQuestionIdentity)
+		}
+		return 1, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if attempt.OwnerSessionID != owner || attempt.AttemptOrdinal != attemptOrdinal || attempt.BoundChildSessionID != child {
+		return 0, fmt.Errorf("%w: persisted attempt differs", ErrBatchQuestionIdentity)
+	}
+	if attempt.LastQuestionSeq == math.MaxInt64 {
+		return 0, resume.ErrOverflow
+	}
+	return attempt.LastQuestionSeq + 1, nil
+}
+
+// BatchPublishQuestionExact atomically publishes a notice and its durable ask.
+// The marker must name the Q assigned by PublishTx; a mismatch aborts the
+// transaction, rolling back both the notice and all resume writes.
+func (s *BatchStore) BatchPublishQuestionExact(ctx context.Context, owner, node string, token int64, marker, text string, ask resume.Ask) (retErr error) {
+	if owner == "" || node == "" || token <= 0 || marker == "" || !strings.HasSuffix(marker, "\n") ||
+		!strings.HasPrefix(text, marker) {
+		return errors.New("batch store: invalid question identity")
+	}
+	markerNode, markerToken, markerSequence, markerChild, ok := parseBatchQuestionMarkerFull(marker)
+	if !ok {
+		return errors.New("batch store: invalid exact question marker")
+	}
+	if err := batchQuestionCallerFence(owner, node, token, markerNode, markerToken, markerChild, ask); err != nil {
+		return err
+	}
+	if err := batchQuestionCheckLive(ctx, s.writer, owner, node, token); err != nil {
+		return err
+	}
+	if err := resume.ValidateAsk(&ask); err != nil {
+		return err
+	}
+	release, admission, err := session.AdmitFinalizationMutation(ctx, s.writer, owner)
+	if release != nil {
+		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()
+	}
+	if err != nil {
+		return session.FinalizationFenceError(err)
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("batch store: question begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+		return session.FinalizationFenceError(err)
+	}
+	if err := batchQuestionCheckLive(ctx, tx, owner, node, token); err != nil {
+		return err
+	}
+	if _, err := insertBatchQuestionMarker(ctx, tx, owner, marker, text); err != nil {
+		return err
+	}
+	q := db.PdaBatchTxQueries(ctx, s.writer, tx)
+	published, err := resume.PublishTx(ctx, q, ask)
+	if err != nil {
+		return err
+	}
+	if markerNode != published.Ref.NodeID || markerToken != published.Ref.Token ||
+		markerSequence != published.Ref.Sequence || markerChild != ask.ChildSessionID {
+		return &BatchQuestionMarkerMismatchError{
+			Node: markerNode, Token: markerToken, MarkerSeq: markerSequence,
+			Child: markerChild, PublishedSequence: published.Ref.Sequence,
+		}
+	}
+	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+		return session.FinalizationFenceError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("batch store: question commit: %w", err)
+	}
+	return nil
+}
+
+func batchCancelExactQuestionForNotice(ctx context.Context, tx *sql.Tx, owner string, id int64) error {
+	var text, root string
+	if err := tx.QueryRowContext(ctx, `SELECT text FROM session_notices WHERE id=? AND owner=? AND kind=?`, id, owner, sessionnotice.NoticeKindChildQuestion).Scan(&text); err != nil {
+		return err
+	}
+	node, token, seq, child, ok := parseBatchQuestionMarkerFull(text)
+	if !ok {
+		return nil
+	}
+	err := tx.QueryRowContext(ctx, `SELECT root_id FROM batch_questions WHERE owner_session_id=? AND node_id=? AND logical_token=? AND question_seq=? AND child_session_id=? AND phase IN ('waiting_for_answer','answered')`, owner, node, token, seq, child).Scan(&root)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return db.New(tx).SetBatchQuestionPhase(ctx, db.SetBatchQuestionPhaseParams{Phase: resume.PhaseCancelled, DispositionReason: "child_turn_finished", RootID: root, NodeID: node, LogicalToken: token, QuestionSeq: seq})
 }
