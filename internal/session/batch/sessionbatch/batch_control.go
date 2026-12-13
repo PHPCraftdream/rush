@@ -51,101 +51,6 @@ func BatchAPIRootLive(state string) bool {
 	return false
 }
 
-// BatchAPIHeldQuestion is one unanswered child question of an owner's batch
-// (Token/Sequence identify one question of one incarnation of the node).
-type BatchAPIHeldQuestion struct {
-	Node, Child, Question string
-	Token, Sequence       int64
-}
-
-// BatchAPIHeldQuestions lists the owner's CURRENT-incarnation unresolved
-// child questions, oldest first: the wake=1 child_question notices of
-// pending-or-delivered delivery, regardless of `reacted`. ANSWERED questions
-// disappear on their own (delivery='void' on both resolution paths); per
-// candidate the same incarnation + root fence as the route reader applies.
-func (s *BatchStore) BatchAPIHeldQuestions(ctx context.Context, owner string) ([]BatchAPIHeldQuestion, error) {
-	rows, err := s.writer.QueryContext(ctx,
-		`SELECT text FROM session_notices WHERE owner = ?1 AND kind = ?2 AND delivery IN ('pending','done') AND wake = 1 ORDER BY id`,
-		owner, sessionnotice.NoticeKindChildQuestion)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	type questionRow struct {
-		question  BatchAPIHeldQuestion
-		node      string
-		token     int64
-		state     string
-		rowToken  int64
-		rootDeliv string
-	}
-	var pending []questionRow
-	for rows.Next() {
-		var text string
-		if err = rows.Scan(&text); err != nil {
-			return nil, err
-		}
-		if question, ok := parseBatchAPIQuestion(text); ok {
-			pending = append(pending, questionRow{question: question, node: question.Node, token: question.Token})
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	var out []BatchAPIHeldQuestion
-	var firstErr error
-	for _, r := range pending {
-		// Incarnation + root fence per candidate, root-joined like
-		// BatchPublishQuestion. Fully drained before these reads: the writer
-		// pool has exactly ONE connection.
-		if err := s.writer.QueryRowContext(ctx,
-			`SELECT n.token, n.state, r.delivery FROM batch_nodes n JOIN batch_nodes r ON r.node_id = n.root_id WHERE n.node_id = ?1 AND n.owner_session_id = ?2`,
-			r.node, owner).Scan(&r.rowToken, &r.state, &r.rootDeliv); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue // Root/node уже удалён; это не ошибка чтения.
-			}
-			// Unreadable fence is never proven absence: remember the first
-			// error and keep scanning.
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if !BatchAPIRootLive(r.state) || r.rootDeliv == "void" || r.rowToken != r.token {
-			continue
-		}
-		out = append(out, r.question)
-	}
-	return out, firstErr
-}
-
-// parseBatchAPIQuestion reads the publisher's text:
-// "[batch-question node=N token=T sequence=S depth=D child=C]\nSUB-AGENT QUESTION: Q\nAnswer with ...".
-func parseBatchAPIQuestion(text string) (BatchAPIHeldQuestion, bool) {
-	head, rest, found := strings.Cut(text, "]\n")
-	if !found || !strings.HasPrefix(head, "[batch-question ") {
-		return BatchAPIHeldQuestion{}, false
-	}
-	var question BatchAPIHeldQuestion
-	for _, field := range strings.Fields(strings.TrimPrefix(head, "[batch-question ")) {
-		if value, ok := strings.CutPrefix(field, "node="); ok {
-			question.Node = value
-		}
-		if value, ok := strings.CutPrefix(field, "child="); ok {
-			question.Child = value
-		}
-		if value, ok := strings.CutPrefix(field, "token="); ok {
-			question.Token, _ = strconv.ParseInt(value, 10, 64)
-		}
-		if value, ok := strings.CutPrefix(field, "sequence="); ok {
-			question.Sequence, _ = strconv.ParseInt(value, 10, 64)
-		}
-	}
-	body, _ := strings.CutPrefix(rest, "SUB-AGENT QUESTION: ")
-	question.Question, _, _ = strings.Cut(body, "\nAnswer with inject_agent")
-	return question, question.Node != "" && question.Child != ""
-}
-
 // BatchOwnsRows reports whether the session owns any batch row, live or
 // terminal (sessions gc keeps it until batch retention purges the rows).
 func (s *BatchStore) BatchOwnsRows(ctx context.Context, owner string) (bool, error) {
@@ -827,4 +732,142 @@ WHERE n.node_id = ? AND n.owner_session_id = ? AND n.token = ? AND r.delivery = 
 		}
 	}
 	return nil
+}
+
+// ErrBatchChildAnswerStaleQuestion: the node owns a question, but not at the
+// caller's exact sequence or publishing token.
+var ErrBatchChildAnswerStaleQuestion = errors.New("batch child answer: stale question sequence or token")
+
+// BatchAcceptAnswerInput is one exact-frame A1 payload: the exact question
+// ref (root, node, publishing token, positive sequence), child session,
+// actor, answer bytes, observed route revision and host time. Depth pins the
+// marker disarmed after the bytes are inserted.
+type BatchAcceptAnswerInput struct {
+	Ref            resume.QuestionRef
+	ChildSessionID string
+	ActorSessionID string
+	ActorKind      string
+	Text           string
+	RouteRevision  int64
+	Depth          int64
+	AcceptedAt     int64
+}
+
+// BatchAcceptChildAnswerExact is the store half of the exact child answer
+// (RE part A): ONE writer transaction fences immutable owner/child against
+// the stored question (foreign owner or child indistinguishable from
+// unknown), classifies a retained receipt through resume.AcceptTx (original
+// actor, then bytes, BEFORE any current route/token/liveness/expiry fence),
+// and for a NEW write checks what the store can prove (batchAcceptLiveFence,
+// exact committed park image, route revision, deadline vs host time,
+// stopped/terminal disposition) before inserting. Only AFTER the bytes are
+// inserted is EXACTLY this question's canonical marker disarmed (wake=0/void
+// = "no longer soliciting", never evidence consumption); exactly one armed
+// marker must match on a first accept; a replay retires an armed marker too
+// (tolerating an already disarmed one).
+func (s *BatchStore) BatchAcceptChildAnswerExact(ctx context.Context, owner string, in BatchAcceptAnswerInput) (ret resume.Receipt, retErr error) {
+	if err := errors.Join(resume.ValidateRef(in.Ref), resume.ValidateAnswerText(in.Text)); err != nil {
+		return resume.Receipt{}, err
+	}
+	if in.ChildSessionID == "" || in.ActorSessionID == "" || in.RouteRevision <= 0 ||
+		in.Depth <= 0 || in.AcceptedAt <= 0 ||
+		(in.ActorKind != "session" && in.ActorKind != "token" && in.ActorKind != "human") {
+		return resume.Receipt{}, fmt.Errorf("batch child answer: %w", resume.ErrValidation)
+	}
+	// Statement cache prepared BEFORE the tx (one writer connection).
+	if err := db.PdaBatchEnsure(ctx, s.writer); err != nil {
+		return resume.Receipt{}, err
+	}
+	release, admission, err := session.AdmitFinalizationMutation(ctx, s.writer, owner)
+	if release != nil {
+		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()
+	}
+	if err != nil {
+		return resume.Receipt{}, err
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return resume.Receipt{}, err
+	}
+	defer tx.Rollback()
+	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+		return resume.Receipt{}, err
+	}
+	q := db.PdaBatchTxQueries(ctx, s.writer, tx)
+	question, err := q.GetBatchQuestion(ctx, db.GetBatchQuestionParams{
+		RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		// A question of this owner's node at a DIFFERENT sequence or token is
+		// a typed stale question; anything else (a foreign owner's question
+		// included) is unknown.
+		var one int
+		serr := tx.QueryRowContext(ctx,
+			`SELECT 1 FROM batch_questions WHERE root_id=? AND node_id=? AND owner_session_id=? AND child_session_id=? LIMIT 1`,
+			in.Ref.RootID, in.Ref.NodeID, owner, in.ChildSessionID).Scan(&one)
+		if serr == nil {
+			return resume.Receipt{}, ErrBatchChildAnswerStaleQuestion
+		}
+		if !errors.Is(serr, sql.ErrNoRows) {
+			// A real SQL failure is unavailable, never "unknown".
+			return resume.Receipt{}, fmt.Errorf("batch child answer: stale question lookup unavailable: %w", serr)
+		}
+		return resume.Receipt{}, fmt.Errorf("batch child answer: no question for ref: %w", resume.ErrUnknownQuestion)
+	}
+	if err != nil {
+		return resume.Receipt{}, err
+	}
+	if question.OwnerSessionID != owner || question.ChildSessionID != in.ChildSessionID {
+		// Foreign owner/child: refused without disclosure, indistinguishable
+		// from unknown at an untrusted boundary.
+		return resume.Receipt{}, fmt.Errorf("batch child answer: no question for ref: %w", resume.ErrUnknownQuestion)
+	}
+	if _, aerr := q.GetBatchAnswer(ctx, db.GetBatchAnswerParams{
+		RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
+	}); errors.Is(aerr, sql.ErrNoRows) {
+		// NEW-write-only fences: a retained receipt replays past all of them.
+		if err := batchAcceptLiveFence(ctx, tx, q, owner, in); err != nil {
+			return resume.Receipt{}, err
+		}
+	} else if aerr != nil {
+		return resume.Receipt{}, aerr
+	}
+	r, err := resume.AcceptTx(ctx, q, resume.AnswerInput{
+		Ref: in.Ref, Text: in.Text, ActorSessionID: in.ActorSessionID, ActorKind: in.ActorKind,
+		// The caller-supplied revision is never persisted: AcceptTx assigns the
+		// appended A1 event revision; only positivity is checked.
+		RouteRevision: in.RouteRevision, AcceptedRevision: 1, AcceptedAt: in.AcceptedAt,
+	})
+	if err != nil {
+		var lost *resume.LostRaceReplay
+		if errors.As(err, &lost) {
+			// Roll back this transaction's partial rows (work event included);
+			// the classified receipt belongs to the committed winner.
+			_ = tx.Rollback()
+			return lost.Receipt, nil
+		}
+		return resume.Receipt{}, err
+	}
+	// Both paths retire EXACTLY this question's canonical marker only AFTER
+	// the bytes are settled: a fresh accept requires exactly one armed match;
+	// an authenticated replay (original identity/time/revision) tolerates an
+	// already disarmed marker but still retires it when armed — never another
+	// marker, never a cancellation helper.
+	if err := batchDisarmExactQuestionMarker(ctx, tx, owner,
+		batchQuestionMarkerHeader(in.Ref.NodeID, in.Ref.Token, r.Ref.Sequence, in.Depth, in.ChildSessionID),
+		time.Now().Unix(), !r.Replayed); err != nil {
+		return resume.Receipt{}, err
+	}
+	if err := session.ValidateBatchFinalizationTx(ctx, tx, []string{owner}, admission); err != nil {
+		return resume.Receipt{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return resume.Receipt{}, err
+	}
+	return r, nil
+}
+
+// batchQuestionMarkerHeader is the canonical marker header ("]\n" closed).
+func batchQuestionMarkerHeader(node string, token, sequence, depth int64, child string) string {
+	return fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=%d child=%s]\n", node, token, sequence, depth, child)
 }
