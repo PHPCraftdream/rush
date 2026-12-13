@@ -5,13 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
-
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
@@ -214,34 +214,43 @@ func newChildResumeFx(t *testing.T, extraNode bool) *childResumeFx {
 // publishExact asks one exact-frame question on fx.node and returns its ref.
 func (fx *childResumeFx) publishExact(t *testing.T, node, callID string, sequence int64) resume.QuestionRef {
 	t.Helper()
-	fx.ref = publishExactOn(t, fx.a, fx.conn, fx.ctx, "owner", fx.root, node, "child-q", callID, fx.token, sequence)
+	fx.ref = exactQuestionAsk(t, fx.a, fx.conn, fx.ctx, "owner", fx.root, node, "child-q", callID, fx.token, sequence, 1)
 	return fx.ref
 }
 
-func publishExactOn(t *testing.T, s *BatchStore, conn *sql.DB, ctx context.Context,
-	owner, root, node, child, callID string, token, sequence int64,
+func exactQuestionAsk(t *testing.T, s *BatchStore, conn *sql.DB, ctx context.Context,
+	owner, root, node, child, callID string, token, sequence int64, depth int,
 ) resume.QuestionRef {
 	t.Helper()
+	ask := exactQuestionAskFrame(t, conn, ctx, owner, root, node, child, callID, token)
+	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=%d child=%s]\n", node, token, sequence, depth, child)
+	text := marker + "SUB-AGENT QUESTION: Which port?\nAnswer with inject_agent."
+	require.NoError(t, s.BatchPublishQuestion(ctx, owner, node, token, marker, text, ask))
+	var storedSequence int64
+	require.NoError(t, conn.QueryRowContext(ctx,
+		"SELECT question_seq FROM batch_questions WHERE node_id=? AND tool_call_id=?", node, callID).Scan(&storedSequence))
+	require.Equal(t, sequence, storedSequence, "the published ref sequence must equal the requested marker sequence")
+	return resume.QuestionRef{RootID: root, NodeID: node, Token: token, Sequence: storedSequence}
+}
+
+func exactQuestionAskFrame(t *testing.T, conn *sql.DB, ctx context.Context,
+	owner, root, node, child, callID string, token int64,
+) resume.Ask {
+	t.Helper()
+	assistantMessageID := "assistant-" + callID
 	parts := `[{"type":"tool_call","data":{"id":"` + callID +
 		`","name":"question","input":"{}","provider_executed":false,"finished":true}}]`
 	_, err := db.New(conn).CreateMessage(ctx, db.CreateMessageParams{
-		ID: "assistant-" + callID, SessionID: child, Role: "assistant", Parts: parts,
+		ID: assistantMessageID, SessionID: child, Role: "assistant", Parts: parts,
 	})
 	require.NoError(t, err)
-	ask := resume.Ask{
+	return resume.Ask{
 		RootID: root, NodeID: node, OwnerSessionID: owner, Token: token, AttemptOrdinal: 1,
-		ChildSessionID: child, AssistantMessageID: "assistant-" + callID, ToolCallID: callID,
+		ChildSessionID: child, AssistantMessageID: assistantMessageID, ToolCallID: callID,
 		CallPosition: 0, QuestionText: "Which port?", RouteRevision: 1,
 		RoutePrincipalKind: "human", RoutePrincipalID: "answerer", RouteReason: "initial",
 		CreatedAt: 100,
 	}
-	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=%d child=%s]\n", node, token, sequence, 1, child)
-	text := marker + "SUB-AGENT QUESTION: Which port?\nAnswer with inject_agent."
-	require.NoError(t, s.BatchPublishQuestion(ctx, owner, node, token, marker, text, ask))
-	var seq int64
-	require.NoError(t, conn.QueryRowContext(ctx,
-		"SELECT question_seq FROM batch_questions WHERE node_id=? AND tool_call_id=?", node, callID).Scan(&seq))
-	return resume.QuestionRef{RootID: root, NodeID: node, Token: token, Sequence: seq}
 }
 
 func childResumeAccept(t *testing.T, conn *sql.DB, ctx context.Context, ref resume.QuestionRef, text string) {
@@ -354,7 +363,252 @@ VALUES ('assistant-call-9','child-q','assistant','[{"type":"tool_call","data":{"
 	require.Equal(t, ref, fx.ref)
 }
 
-// TestBatchConsumeChildAnswerStoredBytesRollbackReplay: the created
+func TestBatchResolveChildQuestionsCancelsUnansweredExactQuestion(t *testing.T) {
+	fx := newChildResumeFx(t, false)
+	ref := fx.publishExact(t, fx.node, "call-cancel", 1)
+	closed, err := fx.a.BatchResolveChildQuestions(fx.ctx, "owner", fx.node, "child-q", fx.token, ref.Sequence)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, closed)
+	question, err := db.New(fx.conn).GetBatchQuestion(fx.ctx, db.GetBatchQuestionParams{
+		RootID: fx.root, NodeID: fx.node, LogicalToken: fx.token, QuestionSeq: ref.Sequence,
+	})
+	require.NoError(t, err)
+	require.Equal(t, resume.PhaseCancelled, question.Phase)
+	require.Equal(t, "child_turn_finished", question.DispositionReason)
+	var delivery string
+	var wake int64
+	require.NoError(t, fx.conn.QueryRowContext(fx.ctx,
+		`SELECT delivery, wake FROM session_notices WHERE owner='owner' AND kind='child_question'`).Scan(&delivery, &wake))
+	require.Equal(t, "void", delivery)
+	require.Zero(t, wake)
+	debt, err := db.New(fx.conn).CountBatchQuestionsWithDebt(fx.ctx, fx.root)
+	require.NoError(t, err)
+	require.Zero(t, debt, "an unanswered exact question has no active debt after cancellation")
+}
+
+func TestBatchResolveChildQuestionsLeavesNewerExactQuestionOpen(t *testing.T) {
+	fx := newChildResumeFx(t, false)
+	first := fx.publishExact(t, fx.node, "call-first", 1)
+	closed, err := fx.a.BatchResolveChildQuestions(fx.ctx, "owner", fx.node, "child-q", fx.token, first.Sequence)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, closed)
+
+	second := exactQuestionAsk(t, fx.a, fx.conn, fx.ctx, "owner", fx.root, fx.node, "child-q", "call-second", fx.token, 2, 1)
+	closed, err = fx.a.BatchResolveChildQuestions(fx.ctx, "owner", fx.node, "child-q", fx.token, first.Sequence)
+	require.NoError(t, err)
+	require.Zero(t, closed, "resolving Q1 must not close a newer Q2")
+	question, err := db.New(fx.conn).GetBatchQuestion(fx.ctx, db.GetBatchQuestionParams{
+		RootID: fx.root, NodeID: fx.node, LogicalToken: fx.token, QuestionSeq: second.Sequence,
+	})
+	require.NoError(t, err)
+	require.Equal(t, resume.PhaseWaiting, question.Phase)
+	var delivery string
+	var wake int64
+	require.NoError(t, fx.conn.QueryRowContext(fx.ctx,
+		`SELECT delivery, wake FROM session_notices WHERE owner='owner' AND kind='child_question' AND substr(text, 1, length(?)) = ?`,
+		fmt.Sprintf("[batch-question node=%s token=%d sequence=2 depth=1 child=child-q]\n", fx.node, fx.token),
+		fmt.Sprintf("[batch-question node=%s token=%d sequence=2 depth=1 child=child-q]\n", fx.node, fx.token)).Scan(&delivery, &wake))
+	require.Equal(t, "pending", delivery)
+	require.EqualValues(t, 1, wake)
+}
+
+// TestBatchPublishQuestionExactMarkerSequenceFence pins the durable Q assigned
+// by PublishTx to all four marker identity fields. Any mismatch rolls back the
+// notice, attempt row and question, leaving the same candidate available.
+func TestBatchPublishQuestionExactMarkerSequenceFence(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		badMarker func(node, child string, token int64) string
+	}{
+		{"sequence", func(node, child string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s token=%d sequence=2 depth=1 child=%s]\n", node, token, child)
+		}},
+		{"node", func(node, child string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s.other token=%d sequence=1 depth=1 child=%s]\n", node, token, child)
+		}},
+		{"token", func(node, child string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\n", node, token+1, child)
+		}},
+		{"child", func(node, child string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s.other]\n", node, token, child)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newChildResumeFx(t, false)
+			bad := tc.badMarker(fx.node, "child-q", fx.token)
+			_, err := fx.conn.ExecContext(fx.ctx, `INSERT INTO messages (id, session_id, role, parts, created_at, updated_at)
+VALUES ('assistant-mismatch','child-q','assistant','[{"type":"tool_call","data":{"id":"mismatch","name":"question","input":"{}","provider_executed":false,"finished":true}}]',1,1)`)
+			require.NoError(t, err)
+			ask := resume.Ask{
+				RootID: fx.root, NodeID: fx.node, OwnerSessionID: "owner", Token: fx.token, AttemptOrdinal: 1,
+				ChildSessionID: "child-q", AssistantMessageID: "assistant-mismatch", ToolCallID: "mismatch",
+				CallPosition: 0, QuestionText: "Which port?", RouteRevision: 1,
+				RoutePrincipalKind: "human", RoutePrincipalID: "answerer", RouteReason: "initial", CreatedAt: 100,
+			}
+			err = fx.a.BatchPublishQuestion(fx.ctx, "owner", fx.node, fx.token, bad, bad+"SUB-AGENT QUESTION: Which port?\nAnswer with inject_agent.", ask)
+			// Only the sequence mismatch can be observed after PublishTx; the
+			// marker node/token/child fences fire pre-write as caller-tuple
+			// mismatches against the marker header.
+			switch tc.name {
+			case "sequence":
+				var mismatch *BatchQuestionMarkerMismatchError
+				require.ErrorAs(t, err, &mismatch)
+				require.ErrorIs(t, err, ErrBatchQuestionMarkerMismatch)
+				require.EqualValues(t, 1, mismatch.PublishedSequence)
+				require.Equal(t, fx.node, mismatch.Node)
+				require.EqualValues(t, fx.token, mismatch.Token)
+				require.EqualValues(t, 2, mismatch.MarkerSeq)
+			default:
+				var cm *BatchQuestionCallerMismatchError
+				require.ErrorAs(t, err, &cm)
+				require.ErrorIs(t, err, ErrBatchQuestionMarkerMismatch)
+				var wantField, wantMarker string
+				var wantMarkerToken int64
+				switch tc.name {
+				case "node":
+					wantField, wantMarker = "marker_node", fx.node+".other"
+				case "token":
+					wantField, wantMarkerToken = "marker_token", fx.token+1
+				case "child":
+					wantField, wantMarker = "marker_child", "child-q.other"
+				}
+				require.Equal(t, wantField, cm.Field)
+				switch tc.name {
+				case "token":
+					require.EqualValues(t, wantMarkerToken, cm.MarkerToken)
+				case "child":
+					require.Equal(t, wantMarker, cm.MarkerChild)
+				default:
+					require.Equal(t, wantMarker, cm.MarkerNode)
+				}
+			}
+			var notices, questions, attempts int
+			require.NoError(t, fx.conn.QueryRowContext(fx.ctx, "SELECT count(*) FROM session_notices WHERE owner='owner' AND kind='child_question'").Scan(&notices))
+			require.NoError(t, fx.conn.QueryRowContext(fx.ctx, "SELECT count(*) FROM batch_questions").Scan(&questions))
+			require.NoError(t, fx.conn.QueryRowContext(fx.ctx, "SELECT count(*) FROM batch_resume_attempts").Scan(&attempts))
+			require.Zero(t, notices)
+			require.Zero(t, questions)
+			require.Zero(t, attempts)
+			candidate, err := fx.a.BatchNextQuestionSequence(fx.ctx, "owner", fx.root, fx.node, fx.token, 1, "child-q")
+			require.NoError(t, err)
+			require.EqualValues(t, 1, candidate, "failed publication cannot consume the persisted sequence")
+			correct := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=1 child=child-q]\n", fx.node, fx.token, candidate)
+			_, err = fx.conn.ExecContext(fx.ctx, `INSERT INTO messages (id, session_id, role, parts, created_at, updated_at)
+VALUES ('assistant-mismatch-retry','child-q','assistant','[{"type":"tool_call","data":{"id":"mismatch-retry","name":"question","input":"{}","provider_executed":false,"finished":true}}]',1,1)`)
+			require.NoError(t, err)
+			ask.AssistantMessageID = "assistant-mismatch-retry"
+			ask.ToolCallID = "mismatch-retry"
+			require.NoError(t, fx.a.BatchPublishQuestion(fx.ctx, "owner", fx.node, fx.token, correct, correct+"SUB-AGENT QUESTION: Which port?\nAnswer with inject_agent.", ask))
+			var sequence int64
+			require.NoError(t, fx.conn.QueryRowContext(fx.ctx, "SELECT question_seq FROM batch_questions WHERE node_id=?", fx.node).Scan(&sequence))
+			require.EqualValues(t, 1, sequence)
+		})
+	}
+}
+
+func TestBatchPublishQuestionExactCallerIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantField string
+		badMarker func(node string, token int64) string
+		mutateAsk func(ask resume.Ask) resume.Ask
+	}{
+		{"marker-node", "marker_node", func(node string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s.other token=%d sequence=1 depth=1 child=child-q]\n", node, token)
+		}, nil},
+		{"marker-token", "marker_token", func(node string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=child-q]\n", node, token+1)
+		}, nil},
+		{"ask-node", "ask_node", func(node string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=child-q]\n", node, token)
+		}, func(ask resume.Ask) resume.Ask { ask.NodeID = ask.NodeID + ".other"; return ask }},
+		{"ask-token", "ask_token", func(node string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=child-q]\n", node, token)
+		}, func(ask resume.Ask) resume.Ask { ask.Token = ask.Token + 1; return ask }},
+		{"ask-owner", "ask_owner", func(node string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=child-q]\n", node, token)
+		}, func(ask resume.Ask) resume.Ask { ask.OwnerSessionID = "other-owner"; return ask }},
+		{"marker-child", "marker_child", func(node string, token int64) string {
+			return fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=child-q.other]\n", node, token)
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newChildResumeFx(t, false)
+			_, err := fx.conn.ExecContext(fx.ctx, `INSERT INTO messages (id, session_id, role, parts, created_at, updated_at)
+VALUES ('assistant-caller','child-q','assistant','[{"type":"tool_call","data":{"id":"caller","name":"question","input":"{}","provider_executed":false,"finished":true}}]',1,1)`)
+			require.NoError(t, err)
+			ask := resume.Ask{
+				RootID: fx.root, NodeID: fx.node, OwnerSessionID: "owner", Token: fx.token, AttemptOrdinal: 1,
+				ChildSessionID: "child-q", AssistantMessageID: "assistant-caller", ToolCallID: "caller",
+				CallPosition: 0, QuestionText: "Which port?", RouteRevision: 1,
+				RoutePrincipalKind: "human", RoutePrincipalID: "answerer", RouteReason: "initial", CreatedAt: 100,
+			}
+			if tc.mutateAsk != nil {
+				ask = tc.mutateAsk(ask)
+			}
+			marker := tc.badMarker(fx.node, fx.token)
+			err = fx.a.BatchPublishQuestion(fx.ctx, "owner", fx.node, fx.token, marker,
+				marker+"SUB-AGENT QUESTION: Which port?\nAnswer with inject_agent.", ask)
+			var cm *BatchQuestionCallerMismatchError
+			require.ErrorAs(t, err, &cm, "the caller-tuple fence must report a typed mismatch")
+			require.ErrorIs(t, err, ErrBatchQuestionMarkerMismatch)
+			require.Equal(t, tc.wantField, cm.Field)
+			require.Equal(t, fx.node, cm.CallerNode)
+			require.EqualValues(t, fx.token, cm.CallerToken)
+			require.Equal(t, "owner", cm.Owner)
+			var notices, questions, attempts int
+			require.NoError(t, fx.conn.QueryRowContext(fx.ctx, "SELECT count(*) FROM session_notices WHERE owner='owner' AND kind='child_question'").Scan(&notices))
+			require.NoError(t, fx.conn.QueryRowContext(fx.ctx, "SELECT count(*) FROM batch_questions").Scan(&questions))
+			require.NoError(t, fx.conn.QueryRowContext(fx.ctx, "SELECT count(*) FROM batch_resume_attempts").Scan(&attempts))
+			require.Zero(t, notices, "a caller-tuple mismatch must write no notice")
+			require.Zero(t, questions, "a caller-tuple mismatch must write no question")
+			require.Zero(t, attempts, "a caller-tuple mismatch must write no attempt row")
+		})
+	}
+}
+
+func TestBatchPublishQuestionExactDepthTwoMarkerMatchesDurableQuestion(t *testing.T) {
+	fx := newChildResumeFx(t, false)
+	ref := exactQuestionAsk(t, fx.a, fx.conn, fx.ctx, "owner", fx.root, fx.node, "child-q", "call-depth-2", fx.token, 1, 2)
+	require.EqualValues(t, 1, ref.Sequence)
+	var marker string
+	require.NoError(t, fx.conn.QueryRowContext(fx.ctx,
+		"SELECT text FROM session_notices WHERE owner='owner' AND kind='child_question'").Scan(&marker))
+	expected := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=2 child=child-q]\n", fx.node, fx.token, ref.Sequence)
+	require.True(t, strings.HasPrefix(marker, expected), "depth-2 notice marker must carry the persisted question sequence")
+	var questionSequence int64
+	require.NoError(t, fx.conn.QueryRowContext(fx.ctx,
+		"SELECT question_seq FROM batch_questions WHERE node_id=? AND tool_call_id='call-depth-2'", fx.node).Scan(&questionSequence))
+	require.EqualValues(t, ref.Sequence, questionSequence)
+}
+
+// read is value-only and refuses every stale or mismatched attempt identity.
+func TestBatchNextQuestionSequenceReadOnlyAndIdentity(t *testing.T) {
+	fx := newChildResumeFx(t, false)
+	candidate, err := fx.a.BatchNextQuestionSequence(fx.ctx, "owner", fx.root, fx.node, fx.token, 1, "child-q")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, candidate)
+	var attempts int
+	require.NoError(t, fx.conn.QueryRowContext(fx.ctx, "SELECT count(*) FROM batch_resume_attempts").Scan(&attempts))
+	require.Zero(t, attempts, "sequence lookup is a value-only read")
+	for _, identity := range []struct {
+		owner, root, node, child string
+		token, ordinal           int64
+	}{
+		{"wrong-owner", fx.root, fx.node, "child-q", fx.token, 1},
+		{"owner", fx.root, fx.node, "child-q", fx.token + 1, 1},
+		{"owner", fx.root, fx.node, "other-child", fx.token, 1},
+	} {
+		_, err = fx.a.BatchNextQuestionSequence(fx.ctx, identity.owner, identity.root, identity.node, identity.token, identity.ordinal, identity.child)
+		require.ErrorIs(t, err, ErrBatchQuestionIdentity)
+	}
+	ref := fx.publishExact(t, fx.node, "call-1", 1)
+	require.EqualValues(t, 1, ref.Sequence)
+	candidate, err = fx.a.BatchNextQuestionSequence(fx.ctx, "owner", fx.root, fx.node, fx.token, 1, "child-q")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, candidate)
+}
+
 // tool-result is built from the STORED answer bytes (caller text ignored), a
 // stale route revision after the message insert rolls BOTH back, and an
 // exact replay returns the saved identity without writing.
@@ -468,7 +722,7 @@ func TestBatchConsumeChildAnswerTwoNodesOneChild(t *testing.T) {
 	fx := newChildResumeFx(t, true)
 	nodeB := fx.root + ".2"
 	refA := fx.publishExact(t, fx.node, "call-a", 1)
-	refB := fx.publishExactOnB(t, nodeB, "call-b", 2)
+	refB := fx.publishExactOnB(t, nodeB, "call-b", 1)
 	childResumeAccept(t, fx.conn, fx.ctx, refA, "answer-A")
 	childResumeAccept(t, fx.conn, fx.ctx, refB, "answer-B")
 
@@ -491,7 +745,7 @@ func TestBatchConsumeChildAnswerTwoNodesOneChild(t *testing.T) {
 
 func (fx *childResumeFx) publishExactOnB(t *testing.T, node, callID string, sequence int64) resume.QuestionRef {
 	t.Helper()
-	return publishExactOn(t, fx.a, fx.conn, fx.ctx, "owner", fx.root, node, "child-q", callID, fx.token, sequence)
+	return exactQuestionAsk(t, fx.a, fx.conn, fx.ctx, "owner", fx.root, node, "child-q", callID, fx.token, sequence, 1)
 }
 
 // TestBatchConsumeChildAnswerWriterRace: two real independent writer

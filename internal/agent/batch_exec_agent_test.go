@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
@@ -117,6 +118,10 @@ type batchAgentTestQuestionRig struct {
 	mu        sync.Mutex
 	published []childagent.QuestionNotice
 	holder    atomic.Pointer[batchAgentExecution]
+}
+
+func (r *batchAgentTestQuestionRig) NextChildQuestionSequence(context.Context, childagent.QuestionSequenceRequest) (uint64, error) {
+	return 1, nil
 }
 
 func (r *batchAgentTestQuestionRig) PublishChildQuestion(_ context.Context, n childagent.QuestionNotice) error {
@@ -309,8 +314,7 @@ func TestBatchCoordinatorDescendantsUsesChildOwnerTree(t *testing.T) {
 	require.False(t, gotLive)
 }
 
-// RC1/RC13: the scope reports only after the turn ended AND descendants are
-// confirmed terminal, exactly once.
+// RC1/RC13: the scope reports only after the turn ended AND descendants are confirmed terminal, exactly once.
 func TestBatchAgentScopeWaitsForTurnAndDescendants(t *testing.T) {
 	turn := newBatchAgentTestTurn(childagent.TurnResult{Response: fantasy.NewTextResponse("done")}, nil)
 	e, _, reader, reports := batchAgentTestRun(t, batchAgentDeps{}, newBatchAgentTestFactory(turn))
@@ -503,8 +507,7 @@ func TestBatchAgentInjectRejectedAfterStop(t *testing.T) {
 	require.Equal(t, jobbatch.StateCancelled, r.State)
 }
 
-// RC5: a terminal incarnation rejects Inject as stale; a message can never
-// reach a new incarnation through the old handle.
+// RC5: a terminal incarnation rejects Inject as stale; a message can never reach a new incarnation through the old handle.
 func TestBatchAgentInjectStaleGeneration(t *testing.T) {
 	turn := newBatchAgentTestTurn(childagent.TurnResult{Response: fantasy.NewTextResponse("done")}, nil)
 	e, _, reader, reports := batchAgentTestRun(t, batchAgentDeps{}, newBatchAgentTestFactory(turn))
@@ -692,8 +695,7 @@ func TestBatchAgentDeniedOrErrorRunsFail(t *testing.T) {
 	})
 }
 
-// RC15: one terminal report per node even when the reader flickers and a
-// stop interleaves.
+// RC15: one terminal report per node even when the reader flickers and stop interleaves.
 func TestBatchAgentOneTerminalReportPerNode(t *testing.T) {
 	turn := newBatchAgentTestTurn(childagent.TurnResult{Response: fantasy.NewTextResponse("done")}, nil)
 	e, _, reader, reports := batchAgentTestRun(t, batchAgentDeps{}, newBatchAgentTestFactory(turn))
@@ -714,8 +716,7 @@ func TestBatchAgentOneTerminalReportPerNode(t *testing.T) {
 	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
 }
 
-// task_outcome: a declared outcome may reclassify a clean closure, is scoped
-// to the incarnation and cannot overwrite a terminal node.
+// task_outcome: a declared outcome may reclassify a clean closure but is scoped to the incarnation and cannot overwrite a terminal node.
 func TestBatchAgentDeclaredOutcome(t *testing.T) {
 	turn := &batchAgentTestTurn{
 		done: make(chan struct{}), exit: make(chan struct{}), stopped: make(chan struct{}),
@@ -731,8 +732,7 @@ func TestBatchAgentDeclaredOutcome(t *testing.T) {
 	r := batchAgentTestReport(t, reports)
 	require.Equal(t, jobbatch.StateFailed, r.State)
 	require.Equal(t, "task_outcome", r.Code)
-	// Terminal immutability: the old handle rejects further messages.
-	require.ErrorIs(t, jobbatch.Messenger(e).Inject(context.Background(), json.RawMessage(`{"depth":1}`)), ErrBatchAgentStaleGeneration)
+	require.ErrorIs(t, jobbatch.Messenger(e).Inject(context.Background(), json.RawMessage(`{"depth":1}`)), ErrBatchAgentStaleGeneration) // Terminal immutability: old handle rejects further messages.
 	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
 }
 
@@ -751,8 +751,7 @@ func TestBatchAgentScopeResultIgnoresUnreportableDeclaration(t *testing.T) {
 	}
 }
 
-// RC4a/RC7 backstop: the scope itself refuses delivery into a stopped or
-// closed incarnation and clears the hold exactly once.
+// RC4a/RC7 backstop: the scope refuses delivery into a stopped or closed incarnation and clears the hold exactly once.
 func TestBatchScopeDeliverRejectsStopped(t *testing.T) {
 	s := newBatchAgentScope()
 	_, err := s.hold(1)
@@ -777,4 +776,105 @@ type batchAgentStaticFactory struct{ turn childagent.Turn }
 
 func (f *batchAgentStaticFactory) StartAgentTurn(context.Context, batchAgentRunRequest, childagent.Host) (childagent.Turn, error) {
 	return f.turn, nil
+}
+
+// TestBatchAgentNilTurnErrorResolvesHeldDurableParkQuestion: a durable depth-1
+// hold is resolved after Done even when the failed-finish path leaves Err nil.
+func TestBatchAgentNilTurnErrorResolvesHeldDurableParkQuestion(t *testing.T) {
+	turn := newBatchAgentTestTurn(childagent.TurnResult{}, nil)
+	factory := newBatchAgentTestFactory(turn)
+	resolver := &batchAgentParkResolveTestResolver{}
+	var parkEvents atomic.Int32
+	proceed := make(chan struct{})
+	factory.useTurn = func(t2 *batchAgentTestTurn, host childagent.Host) {
+		go func() {
+			<-proceed
+			askCtx := agentcall.WithAskStep(context.Background(), agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "call-nil-error"})
+			_, err := host.Ask(askCtx, 1, "why failed?")
+			var outcome *agentcall.ParkOutcome
+			if !errors.As(err, &outcome) {
+				t.Errorf("durable park ask did not return ParkOutcome: %v", err)
+				t2.setRes(childagent.TurnResult{Response: fantasy.NewTextErrorResponse("park ask failed")}, nil)
+				t2.finish()
+				t2.exitNow()
+				return
+			}
+			// The durable P succeeded, but a subsequent assistant finish failure
+			// means the finished turn exposes a nil Err here.
+			t2.setRes(childagent.TurnResult{Response: fantasy.NewTextErrorResponse("assistant finish failed")}, nil)
+			t2.finish()
+			t2.exitNow()
+		}()
+	}
+	deps := batchAgentDeps{
+		QuestionResolver:  resolver,
+		QuestionPublisher: &batchParkTestPublisher{rig: factory.questionRig()},
+		Park:              childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { parkEvents.Add(1); return nil }),
+	}
+	e, factory, reader, reports := batchAgentTestRun(t, deps, factory)
+	require.NoError(t, e.bindChildSession(context.Background(), "child-1"))
+	reader.set(false, true)
+	close(proceed)
+	require.Eventually(t, func() bool { return len(factory.questionRig().publishedNotices()) == 1 }, 2*time.Second, time.Millisecond)
+	require.Equal(t, jobbatch.StateFailed, batchAgentTestReport(t, reports).State)
+	require.Equal(t, []uint64{1}, resolver.resolved())
+	require.Zero(t, parkEvents.Load(), "nil Err selects ordinary resolution, not P/Y park handling")
+	_, held := e.heldDepth()
+	require.False(t, held)
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+}
+
+// (B1): the ParkOutcome path reports through e.finish; Dispose succeeds only after Exit closes and the watcher's Y delivery fixes the lifecycle result.
+func TestBatchAgentParkWatcherReportsThroughLifecycle(t *testing.T) {
+	turn := newBatchAgentTestTurn(childagent.TurnResult{}, &agentcall.ParkOutcome{Depth: 1, Sequence: 1})
+	var parkEvents atomic.Int32
+	deps := batchAgentDeps{Park: childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { parkEvents.Add(1); return nil })}
+	e, _, reader, reports := batchAgentTestRun(t, deps, newBatchAgentTestFactory(turn))
+	reader.set(false, true)
+	turn.finish() // Done -> parkOrResolveImpl -> ParkWatcher: P ack, report, then the Exit barrier
+	require.Equal(t, jobbatch.StateCompleted, batchAgentTestReport(t, reports).State)
+	waitDeadline := func(ch <-chan struct{}, what string) {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Log(what)
+		}
+	}
+	turn.exitNow()                                                  // ends the watcher's Exit barrier; the watcher then delivers Y
+	waitDeadline(e.finished, "Y completion did not close finished") // the watcher delivered Y
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+	require.EqualValues(t, 2, parkEvents.Load(), "both P and Y acks were delivered through the park port")
+	select {
+	case <-e.finished:
+	default:
+		t.Fatal("e.finished still open after successful Dispose")
+	}
+}
+
+type batchParkTestPublisher struct{ rig *batchAgentTestQuestionRig }
+
+func (p *batchParkTestPublisher) NextChildQuestionSequence(context.Context, childagent.QuestionSequenceRequest) (uint64, error) {
+	return 1, nil
+}
+
+func (p *batchParkTestPublisher) PublishChildQuestion(ctx context.Context, notice childagent.QuestionNotice) error {
+	return p.rig.PublishChildQuestion(ctx, notice)
+}
+
+type batchAgentParkResolveTestResolver struct {
+	mu        sync.Mutex
+	sequences []uint64
+}
+
+func (r *batchAgentParkResolveTestResolver) ResolveChildQuestions(_ context.Context, _, _, _ string, _, sequence int64) error {
+	r.mu.Lock()
+	r.sequences = append(r.sequences, uint64(sequence))
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *batchAgentParkResolveTestResolver) resolved() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]uint64(nil), r.sequences...)
 }

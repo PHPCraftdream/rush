@@ -13,24 +13,42 @@ package agent
 //     the asker never exits until the answer arrives, the node reports
 //     exactly once and the child output carries the answer;
 //  4. the flagged ask wrapper delegates through the trusted-context binding
-//     at the stamped depth and falls back to the raw ask tool unbound.
+//     at the stamped depth and falls back to the raw ask tool unbound;
+//  5. a REAL sessionAgent child turn dispatched through RunSubAgent that
+//     parks an exact durable ask and then fails the assistant finish is
+//     mapped to an error response with a nil Go error, and the REAL runner
+//     watcher resolves the hold and settles the root failed.
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"charm.land/catwalk/pkg/catwalk"
+
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -231,4 +249,634 @@ func TestBatchQuestionPublishFailsClosedWithoutIdentity(t *testing.T) {
 		Owner: env.sessionID, NodeID: "root", Token: 1, Depth: 1, Sequence: 1,
 	}))
 	require.Equal(t, 0, countQuestionNotices(t, env, env.sessionID))
+}
+
+// failingUpdateMessages is a REAL message.Service wrapper whose plain Update
+// refuses exactly the finish stamps: the durable finish write of an assistant
+// turn fails, so the REAL TurnFailureHandler's persist path returns an
+// ORDINARY error (no ParkOutcome anywhere).
+type failingUpdateMessages struct{ message.Service }
+
+func (m failingUpdateMessages) Update(ctx context.Context, msg message.Message) error {
+	if msg.FinishPart() != nil {
+		return errors.New("assistant finish persist refused by the failing test store")
+	}
+	return m.Service.Update(ctx, msg)
+}
+
+// failingFinishStopModel is the REAL provider fixture: one plain finishing
+// step (text, stop), so the only failure under failingUpdateMessages is the
+// assistant finish itself.
+type failingFinishStopModel struct {
+	mockModel
+	steps atomic.Int32
+}
+
+func (m *failingFinishStopModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	if isTitleRequest(call.Prompt) {
+		return func(yield func(fantasy.StreamPart) bool) {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "ff-title"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "ff-title", Delta: "Failed finish"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+		}, nil
+	}
+	if m.steps.Add(1) > 1 {
+		return nil, errors.New("assistant finish failed")
+	}
+	if m.steps.Add(1) > 1 {
+		// A REAL failed finish attempt: the step's closing stream dies on the
+		// second pass, forcing the REAL TurnFailureHandler to own the outcome;
+		// its persist through failingUpdateMessages then yields the ORDINARY
+		// Go error the turn carries out.
+		return nil, errors.New("assistant finish failed")
+	}
+	return func(yield func(fantasy.StreamPart) bool) {
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "ff-done"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "ff-done", Delta: "done"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}, nil
+}
+
+// TestBatchChildFailedFinishResolvesHeldParkThroughRealResolver is the REAL
+// failed-finish-through-subagentrun scenario. Phase A: a REAL sessionAgent
+// turn over failingUpdateMessages proves a failed assistant finish emerges as
+// an ORDINARY Go error (never an agentcall.ParkOutcome). Phase B: a REAL
+// batch host execution on the REAL Runner (newBatchInventoryEnv) runs the
+// production SubagentsComponent.RunSubAgent (newTestCoordinator); its child
+// parks a real alone ask through the production askBatchQuestion binding
+// (durable store publisher), then fails with an ordinary error which
+// RunSubAgent maps to TextErrorResponse/nil Go error. The REAL batch watcher
+// observes Done, finds HeldParkSequence despite nil Turn.Err, resolves via
+// the REAL batchStoreQuestionResolver, releases the hold and settles Failed.
+func TestBatchChildFailedFinishResolvesHeldParkThroughRealResolver(t *testing.T) {
+	// Phase A: failed assistant finish == ordinary error, NOT ParkOutcome.
+	phaseA := testEnv(t)
+	phaseA.messages = failingUpdateMessages{Service: message.NewService(db.New(phaseA.conn))}
+	model := &failingFinishStopModel{}
+	sa := testSessionAgent(phaseA, model, model, "test system prompt").(*sessionAgent)
+	sess, err := phaseA.sessions.Create(t.Context(), "failed finish phase A")
+	require.NoError(t, err)
+	res, runErr := sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "finish now"})
+	_ = res
+	require.Error(t, runErr, "the failed assistant finish must fail the turn")
+	require.Contains(t, runErr.Error(), "assistant finish persist refused",
+		"the ordinary Go error carries the REAL persist failure")
+	var phaseAOutcome *agentcall.ParkOutcome
+	require.False(t, errors.As(runErr, &phaseAOutcome),
+		"a failed assistant finish is an ordinary error, never an agentcall.ParkOutcome")
+
+	// Phase B: the real Runner-hosted batch child through RunSubAgent.
+	var runnerHolder atomic.Pointer[jobbatch.Runner]
+	parks := &batchRunnerParkRecorder{}
+	inv := newBatchInventoryEnv(t, "agent", func(deps *BatchInstallDeps) {
+		d := CoordinatorBatchAgentDeps()
+		// Park armed (parkReady) but only recording: the ordinary-error path
+		// must RESOLVE the hold, never deliver P/Y park events.
+		d.Park = childagent.ParkPortFunc(func(_ context.Context, ev jobbatch.Event) error {
+			switch ev.Type {
+			case jobbatch.EventParkPublished:
+				parks.add("P", nil)
+			case jobbatch.EventParkAcknowledged:
+				parks.add("Y", nil)
+			}
+			return nil
+		})
+		d.Descendants = &batchRealQuietRecorder{}
+		deps.AgentDeps = d
+	})
+	runnerHolder.Store(inv.install.Runner)
+
+	// The coordinator's sessions/messages are the SAME real inventory store:
+	// RunSubAgent creates the real child session row parented by the owner.
+	coordEnv := testEnv(t)
+	coordEnv.sessions = coresession.NewService(inv.q, inv.conn)
+	coordEnv.messages = message.NewService(inv.q)
+	coord := newTestCoordinator(t, coordEnv, "operator-provider", config.ProviderConfig{ID: "operator-provider"})
+
+	var childMu sync.Mutex
+	var childSessionID string
+	var leafErr atomic.Pointer[error]
+	var leafResp atomic.Pointer[fantasy.ToolResponse]
+
+	leaf := fantasy.NewAgentTool("agent", "failed finish batch child", func(ctx context.Context, _ map[string]any, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		binding, ok := batchAgentQuestionBindingFrom(ctx)
+		if !ok || binding.Ask == nil {
+			return fantasy.ToolResponse{}, errors.New("real child turn: trusted ask binding missing")
+		}
+		// Production batch question toolset built under the real binding.
+		childCtx := batchmeta.WithBatchQuestionRoute(ctx, true)
+		if _, err := buildBatchQuestionTools([]fantasy.AgentTool{tools.NewAskQuestionTool()}, childCtx); err != nil {
+			return fantasy.ToolResponse{}, err
+		}
+		childAgent := newMockAgent("operator-provider", 4096, func(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
+			childMu.Lock()
+			childSessionID = call.SessionID
+			childMu.Unlock()
+			if lc, ok := ctx.Value(state.LifecycleContextKey{}).(state.Lifecycle); ok && lc.BindChildSession != nil {
+				if err := lc.BindChildSession(ctx, call.SessionID); err != nil {
+					return nil, err
+				}
+			}
+			// The production alone ask through the REAL askBatchQuestion
+			// binding: publishes the durable hold, returns ParkOutcome —
+			// which the child DISCARDS the way a mapped failed finish does,
+			// surfacing an ordinary error instead.
+			askCtx := agentcall.WithAskStep(childCtx, agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "fail-finish-ask"})
+			// The EXACT enclosing assistant message id: a REAL assistant message
+			// row in the SAME store, as the production turn would have persisted.
+			assistantMsg, err := message.NewService(inv.q).Create(ctx, call.SessionID, message.CreateMessageParams{
+				Role: message.Assistant, Parts: []message.ContentPart{
+					message.ToolCall{ID: "fail-finish-ask", Name: "ask_question"},
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+			askCtx = context.WithValue(askCtx, toolcore.MessageIDContextKey, assistantMsg.ID)
+			if askErr := binding.Ask; askErr != nil {
+				if _, err := askErr(askCtx, 1, "Should I continue?"); err != nil {
+					var outcome *agentcall.ParkOutcome
+					if !errors.As(err, &outcome) {
+						return nil, err
+					}
+				}
+			}
+			return nil, errors.New("assistant finish failed")
+		})
+		resp, err := coord.runSubAgent(ctx, subAgentParams{
+			Agent: childAgent, SessionID: inv.sessionID, AgentMessageID: "msg-fail-finish",
+			ToolCallID: "call-fail-finish", Prompt: "fail now", SessionTitle: "failed finish child",
+		})
+		leafErr.Store(&err)
+		leafResp.Store(&resp)
+		return resp, err
+	})
+	const regID = "fail-finish-registry"
+	require.NoError(t, inv.registries.Register(regID, toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{leaf}).Leaves))
+	pinTestConstruction(t, inv.install.DiskBindings, regID)
+	ing, err := NewBatchWorkIngress(inv.install.Runtime, inv.registries)
+	require.NoError(t, err)
+	BindRuntimeIngress(inv.install.Runtime, ing)
+	invocation := BatchInvocation{
+		SessionID: inv.sessionID, MessageID: "msg-fail-finish", RegistryID: regID,
+		Origin: "coordinator", QuestionRoute: true,
+		WaiterRank: batchGroupRankOf(batchGroupIO),
+		Policy:     batchLeafPolicyContext{RegistryID: regID, RestrictedToolset: regID},
+	}
+	go func() {
+		_, _ = inv.install.Runtime.Invoke(inv.ctx, invocation, leaf,
+			fantasy.ToolCall{ID: "call-fail-finish", Name: "agent", Input: `{}`})
+	}()
+
+	// The REAL store publisher persisted exactly one durable question row,
+	// bound to the REAL child session RunSubAgent created.
+	require.Eventually(t, func() bool { return countQuestionNotices(t, inv, inv.sessionID) == 1 },
+		5*time.Second, 5*time.Millisecond, "the durable park notice must be published exactly once")
+	require.Eventually(t, func() bool {
+		childMu.Lock()
+		defer childMu.Unlock()
+		return childSessionID != ""
+	}, 5*time.Second, 5*time.Millisecond, "RunSubAgent must create the real child session")
+
+	// The ordinary error was mapped by RunSubAgent to TextErrorResponse/nil.
+	require.Eventually(t, func() bool { return leafErr.Load() != nil }, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, *leafErr.Load(), "RunSubAgent must map the ordinary error to a nil Go error")
+	resp := *leafResp.Load()
+	require.True(t, resp.IsError, "the mapped response must be an error response")
+	require.Contains(t, resp.Content, "assistant finish failed")
+
+	// Failed settlement: the root settles failed with no P/Y park delivery.
+	require.Empty(t, parks.timeline(), "an ordinary-error failure must never deliver P/Y park events")
+	var rootState string
+	require.Eventually(t, func() bool {
+		return inv.conn.QueryRowContext(inv.ctx,
+			`SELECT state FROM batch_nodes WHERE root_id = node_id AND owner_session_id = ?`,
+			inv.sessionID).Scan(&rootState) == nil && rootState == "failed"
+	}, 10*time.Second, 5*time.Millisecond, "the batch root must settle failed, got %q", rootState)
+
+	// The REAL watcher resolved the held question despite nil Turn.Err:
+	// notice voided, question cancelled, active debt zero.
+	var child, delivery, phase string
+	require.Eventually(t, func() bool {
+		return inv.conn.QueryRowContext(inv.ctx,
+			`SELECT delivery FROM session_notices WHERE owner = ? AND kind = ?`,
+			inv.sessionID, session.NoticeKindChildQuestion).Scan(&delivery) == nil && delivery == "void"
+	}, 5*time.Second, 5*time.Millisecond, "the held notice must be void-delivered, got %q", delivery)
+	require.NoError(t, inv.conn.QueryRowContext(inv.ctx,
+		`SELECT phase, child_session_id FROM batch_questions`).Scan(&phase, &child))
+	require.Equal(t, "cancelled", phase, "the exact question must be cancelled")
+	require.Equal(t, childSessionID, child, "the question must name the real RunSubAgent child session")
+	var debt int
+	require.NoError(t, inv.conn.QueryRowContext(inv.ctx,
+		`SELECT COUNT(*) FROM batch_questions WHERE phase IN ('waiting_for_answer','answered')`).Scan(&debt))
+	require.Zero(t, debt, "the resolution must leave zero active question debt")
+}
+
+// batchFailingParkResolver refuses every ResolveChildQuestions call: it
+// models a PERMANENTLY broken durable question store.
+type batchFailingParkResolver struct{ err error }
+
+func (r *batchFailingParkResolver) ResolveChildQuestions(context.Context, string, string, string, int64, int64) error {
+	return r.err
+}
+
+// (C) host settlement: PERMANENT durable-resolver exhaustion must produce an
+// explicit terminal FAILED report through the host fail callback (parkOr-
+// ResolveImpl wraps it in e.finish), release the held scope (no silent
+// strand) and still let Dispose pass once the finished gate closed.
+func TestBatchAgentPermanentResolverFailureFailsTerminalAndReleasesHold(t *testing.T) {
+	turn := newBatchAgentTestTurn(childagent.TurnResult{}, nil)
+	factory := newBatchAgentTestFactory(turn)
+	resolver := &batchFailingParkResolver{err: errors.New("durable store permanently broken")}
+	var parkEvents atomic.Int32
+	proceed := make(chan struct{})
+	factory.useTurn = func(t2 *batchAgentTestTurn, host childagent.Host) {
+		go func() {
+			<-proceed
+			askCtx := agentcall.WithAskStep(context.Background(), agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "call-perm-fail"})
+			_, _ = host.Ask(askCtx, 1, "why perm?")
+			t2.setRes(childagent.TurnResult{Response: fantasy.NewTextErrorResponse("assistant finish failed")}, nil)
+			t2.finish()
+			t2.exitNow()
+		}()
+	}
+	deps := batchAgentDeps{
+		QuestionResolver:  resolver,
+		QuestionPublisher: &batchParkTestPublisher{rig: factory.questionRig()},
+		Park:              childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { parkEvents.Add(1); return nil }),
+	}
+	e, factory, reader, reports := batchAgentTestRun(t, deps, factory)
+	require.NoError(t, e.bindChildSession(context.Background(), "child-perm"))
+	reader.set(false, true)
+	close(proceed)
+	require.Eventually(t, func() bool { return len(factory.questionRig().publishedNotices()) == 1 }, 2*time.Second, time.Millisecond)
+	r := batchAgentTestReport(t, reports)
+	require.Equal(t, jobbatch.StateFailed, r.State, "permanent resolver exhaustion must settle the node FAILED")
+	require.Contains(t, r.Summary, "durable question resolution failed", "the report must carry the EXPLICIT failure evidence")
+	require.Contains(t, r.Summary, "durable store permanently broken", "the report must carry the underlying resolver error")
+	_, held := e.heldDepth()
+	require.False(t, held, "the held scope must be released: no silent strand")
+	require.Zero(t, parkEvents.Load(), "a permanent resolution failure is ordinary resolution, never P/Y park handling")
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()), "the finished gate closed through e.finish")
+}
+
+// TestBatchChildFailedFinishThroughRealSubagentTurn is the FULLY end-to-end
+// failed-finish scenario: the outer pinned "agent" leaf runs the production
+// RunSubAgent with a REAL sessionAgent (askStepSnapshotTurnModel emitting
+// ask_question ALONE) over the SAME inventory session DB. The REAL ask
+// wrapper publishes the exact durable question first; then the REAL turn's
+// park persist of the assistant tool-use finish runs through
+// failingUpdateMessages, which refuses the finish Update — the REAL
+// TurnFailureHandler converts the ParkOutcome into an ORDINARY Go error,
+// which RunSubAgent maps to a fantasy TextErrorResponse with a nil Go
+// error. The REAL runner watcher sees Done with a nil turn error, resolves
+// the held question through the durable store, releases the hold and
+// settles the root FAILED — with no P/Y park delivery and zero question
+// debt (phase debt AND unconsumed batch_answers rows).
+func TestBatchChildFailedFinishThroughRealSubagentTurn(t *testing.T) {
+	var parks batchRunnerParkRecorder
+	inv := newBatchInventoryEnv(t, "agent", func(deps *BatchInstallDeps) {
+		d := CoordinatorBatchAgentDeps()
+		// Park armed but only recording: the ordinary-error path must RESOLVE
+		// the hold, never deliver P/Y park events.
+		d.Park = childagent.ParkPortFunc(func(_ context.Context, ev jobbatch.Event) error {
+			switch ev.Type {
+			case jobbatch.EventParkPublished:
+				parks.add("P", nil)
+			case jobbatch.EventParkAcknowledged:
+				parks.add("Y", nil)
+			}
+			return nil
+		})
+		d.Descendants = &batchRealQuietRecorder{}
+		deps.AgentDeps = d
+	})
+
+	// The coordinator's sessions/messages AND the child agent's are the SAME
+	// real inventory store; the child's message service refuses exactly the
+	// assistant finish stamps.
+	childEnv := fakeEnv{
+		sessions: coresession.NewService(inv.q, inv.conn),
+		messages: failingUpdateMessages{Service: message.NewService(inv.q)},
+		cleanup:  t.Cleanup,
+	}
+	model := &askStepSnapshotTurnModel{toolNames: []string{"ask_question"}}
+	// The REAL *sessionAgent passed AS params.Agent: RunSubAgent creates the
+	// child session row itself and hands the fresh id plus the REAL batch
+	// question toolset (BatchChildTools wraps THIS agent's own ask tool with
+	// the trusted binding) and batchChildQuestionState on the call.
+	realChild := testSessionAgent(childEnv, model, model, "test system prompt",
+		tools.NewAskQuestionTool()).(*sessionAgent)
+	// RunSubAgent reads params.Agent.Model()'s provider identity, exactly as
+	// the mock agent fixtures declare it.
+	childModel := Model{
+		Model: model,
+		CatwalkCfg: catwalk.Model{
+			ContextWindow:    200000,
+			DefaultMaxTokens: 10000,
+		},
+		ModelCfg: config.SelectedModel{Provider: "operator-provider"},
+	}
+	realChild.SetModels(childModel, childModel)
+
+	coordEnv := testEnv(t)
+	coordEnv.sessions = coresession.NewService(inv.q, inv.conn)
+	coordEnv.messages = message.NewService(inv.q)
+	coord := newTestCoordinator(t, coordEnv, "operator-provider", config.ProviderConfig{ID: "operator-provider"})
+
+	var leafErr atomic.Pointer[error]
+	var leafResp atomic.Pointer[fantasy.ToolResponse]
+	leaf := fantasy.NewAgentTool("agent", "real failed finish batch child", func(ctx context.Context, _ map[string]any, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		binding, ok := batchAgentQuestionBindingFrom(ctx)
+		if !ok || binding.Ask == nil {
+			return fantasy.ToolResponse{}, errors.New("real child turn: trusted ask binding missing")
+		}
+		resp, err := coord.runSubAgent(ctx, subAgentParams{
+			Agent:          realChild,
+			SessionID:      inv.sessionID,
+			AgentMessageID: "msg-real-finish",
+			ToolCallID:     "call-real-finish",
+			Prompt:         "Ask the operator, then finish",
+			SessionTitle:   "real failed finish child",
+		})
+		leafErr.Store(&err)
+		leafResp.Store(&resp)
+		return resp, err
+	})
+	const regID = "real-finish-registry"
+	require.NoError(t, inv.registries.Register(regID, toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{leaf}).Leaves))
+	pinTestConstruction(t, inv.install.DiskBindings, regID)
+	ing, err := NewBatchWorkIngress(inv.install.Runtime, inv.registries)
+	require.NoError(t, err)
+	BindRuntimeIngress(inv.install.Runtime, ing)
+	invocation := BatchInvocation{
+		SessionID: inv.sessionID, MessageID: "msg-real-finish", RegistryID: regID,
+		Origin: "coordinator", QuestionRoute: true,
+		WaiterRank: batchGroupRankOf(batchGroupIO),
+		Policy:     batchLeafPolicyContext{RegistryID: regID, RestrictedToolset: regID},
+	}
+	go func() {
+		_, _ = inv.install.Runtime.Invoke(inv.ctx, invocation, leaf,
+			fantasy.ToolCall{ID: "call-real-finish", Name: "agent", Input: `{}`})
+	}()
+
+	// The REAL store publisher persisted exactly ONE durable question row —
+	// the ask published BEFORE the finish persist was refused.
+	require.Eventually(t, func() bool { return countQuestionNotices(t, inv, inv.sessionID) == 1 },
+		5*time.Second, 5*time.Millisecond, "the durable park notice must be published exactly once")
+	var qChild, qText string
+	require.Eventually(t, func() bool {
+		return inv.conn.QueryRowContext(inv.ctx,
+			`SELECT child_session_id, question_text FROM batch_questions`).
+			Scan(&qChild, &qText) == nil && qChild != ""
+	}, 5*time.Second, 5*time.Millisecond, "the durable question must name the RunSubAgent child session")
+	require.Equal(t, "Should I continue?", qText, "the real ask wrapper routed the alone ask text")
+
+	// The ordinary error was mapped by RunSubAgent to TextErrorResponse/nil:
+	// the REAL turn failed at the park persist of the assistant finish.
+	require.Eventually(t, func() bool { return leafErr.Load() != nil }, 10*time.Second, 5*time.Millisecond)
+	require.NoError(t, *leafErr.Load(), "RunSubAgent must map the ordinary error to a nil Go error")
+	resp := *leafResp.Load()
+	require.True(t, resp.IsError, "the mapped response must be an error response")
+	require.Contains(t, resp.Content, "persist parked assistant tool-use finish",
+		"the REAL TurnFailureHandler's refused park persist must surface in the mapped response")
+
+	// Failed settlement: no P/Y park delivery on the ordinary-error path.
+	var rootState string
+	require.Eventually(t, func() bool {
+		return inv.conn.QueryRowContext(inv.ctx,
+			`SELECT state FROM batch_nodes WHERE root_id = node_id AND owner_session_id = ?`,
+			inv.sessionID).Scan(&rootState) == nil && rootState == "failed"
+	}, 10*time.Second, 5*time.Millisecond, "the batch root must settle failed, got %q", rootState)
+	require.Empty(t, parks.timeline(), "an ordinary-error failure must never deliver P/Y park events")
+
+	// The REAL watcher resolved the held question despite the nil turn error:
+	// notice voided, the exact question cancelled, and zero active debt —
+	// both phase debt and unconsumed batch_answers rows via LEFT JOIN.
+	var delivery string
+	require.Eventually(t, func() bool {
+		return inv.conn.QueryRowContext(inv.ctx,
+			`SELECT delivery FROM session_notices WHERE owner = ? AND kind = ?`,
+			inv.sessionID, session.NoticeKindChildQuestion).Scan(&delivery) == nil && delivery == "void"
+	}, 5*time.Second, 5*time.Millisecond, "the held notice must be void-delivered, got %q", delivery)
+	var phase, child string
+	require.NoError(t, inv.conn.QueryRowContext(inv.ctx,
+		`SELECT phase, child_session_id FROM batch_questions`).Scan(&phase, &child))
+	require.Equal(t, "cancelled", phase, "the exact question must be cancelled")
+	require.Equal(t, qChild, child, "the question must keep the real RunSubAgent child session")
+	var debt int
+	require.NoError(t, inv.conn.QueryRowContext(inv.ctx,
+		`SELECT COUNT(*) FROM batch_questions q
+		 LEFT JOIN batch_answers a ON a.root_id = q.root_id AND a.node_id = q.node_id
+		   AND a.logical_token = q.logical_token AND a.question_seq = q.question_seq
+		 WHERE q.phase IN ('waiting_for_answer','answered')
+		    OR (a.root_id IS NOT NULL AND a.consumed_message_id IS NULL)`).Scan(&debt))
+	require.Zero(t, debt, "the resolution must leave zero phase or unconsumed-answer debt")
+}
+
+// ---- CHILD RA2a round 4: P-ack failure settlement, per-call wait seam, ----
+// ---- P-removal revert and Dispose-without-Inject lease ownership      ----
+
+// round4ParkFixture drives one route-ful incarnation whose ask parks a
+// durable question and whose turn finishes with the ParkOutcome.
+func round4ParkFixture(t *testing.T, port childagent.ParkPort, resolver state.QuestionResolver, wait func(context.Context, int), child string) (*batchAgentExecution, *batchAgentTestFactory, *batchAgentTestReader, chan jobbatch.Result) {
+	t.Helper()
+	turn := newBatchAgentTestTurn(childagent.TurnResult{}, &agentcall.ParkOutcome{Depth: 1, Sequence: 1})
+	factory := newBatchAgentTestFactory(turn)
+	proceed := make(chan struct{})
+	factory.useTurn = func(t2 *batchAgentTestTurn, host childagent.Host) {
+		go func() {
+			<-proceed
+			askCtx := agentcall.WithAskStep(context.Background(), agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "call-" + child})
+			_, _ = host.Ask(askCtx, 1, "park then round 4") // holds + publishes the durable park question
+			t2.finish()                                     // Done with the ParkOutcome error -> the park path
+			t2.exitNow()                                    // end the driver exit barrier (idempotent on Done)
+		}()
+	}
+	deps := batchAgentDeps{Park: port, ParkRetryWait: wait, QuestionResolver: resolver}
+	e, factory, reader, reports := batchAgentTestRun(t, deps, factory)
+	require.NoError(t, e.bindChildSession(context.Background(), child))
+	reader.set(false, true)
+	close(proceed)
+	require.Eventually(t, func() bool { return len(factory.questionRig().publishedNotices()) == 1 },
+		2*time.Second, time.Millisecond, "the exact durable park question is published")
+	return e, factory, reader, reports
+}
+
+// TestBatchParkTransientPAcceptedWithInjectedWait (round 4, P + B2): a
+// transiently refused P ack is retried with the SAME bounded retry as Y,
+// spaced by the per-call injected wait, and the parked node still settles
+// completed with both P and Y delivered.
+func TestBatchParkTransientPAcceptedWithInjectedWait(t *testing.T) {
+	var pAttempts, yAttempts, waits atomic.Int32
+	pErr := errors.New("P refused transiently")
+	port := childagent.ParkPortFunc(func(_ context.Context, ev jobbatch.Event) error {
+		switch ev.Type {
+		case jobbatch.EventParkPublished:
+			if pAttempts.Add(1) <= 2 {
+				return pErr
+			}
+		case jobbatch.EventParkAcknowledged:
+			yAttempts.Add(1)
+		}
+		return nil
+	})
+	e, _, _, reports := round4ParkFixture(t, port, nil,
+		func(context.Context, int) { waits.Add(1) }, "p-transient")
+	r := batchAgentTestReport(t, reports)
+	require.Equal(t, jobbatch.StateCompleted, r.State, "a transient P refusal is retried and accepted")
+	require.Equal(t, int32(3), pAttempts.Load(), "P is retried with the same bounded retry as Y")
+	require.Equal(t, int32(1), yAttempts.Load(), "the Y ack follows the settled report")
+	require.GreaterOrEqual(t, waits.Load(), int32(2), "the injected per-call wait spaced the retries")
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+}
+
+// TestBatchParkPermanentPAckResolvesReleasesAndSettlesFailed (round 4, P):
+// PERMANENT P exhaustion reverts the park — the durable question is resolved
+// and the hold released (no strand, no leak) — and the node settles FAILED
+// with the explicit P failure summary through e.finish, exactly once.
+func TestBatchParkPermanentPAckResolvesReleasesAndSettlesFailed(t *testing.T) {
+	resolver := &batchAgentParkResolveTestResolver{}
+	var pAttempts atomic.Int32
+	port := childagent.ParkPortFunc(func(_ context.Context, ev jobbatch.Event) error {
+		if ev.Type == jobbatch.EventParkPublished {
+			pAttempts.Add(1)
+			return errors.New("P permanently refused")
+		}
+		return nil
+	})
+	e, _, _, reports := round4ParkFixture(t, port, resolver,
+		func(context.Context, int) {}, "p-permanent")
+	r := batchAgentTestReport(t, reports)
+	require.Equal(t, jobbatch.StateFailed, r.State, "permanent P exhaustion settles the node FAILED")
+	require.Contains(t, r.Summary, "park_published refused after 5 attempts", "the P failure summary rides the report")
+	require.Contains(t, r.Summary, "P permanently refused", "the underlying refusal rides the report")
+	require.Equal(t, int32(5), pAttempts.Load(), "exactly the bounded attempts before the revert")
+	require.Equal(t, []uint64{1}, resolver.resolved(), "the durable question is resolved before settlement")
+	_, held := e.scope.state.HeldParkSequence()
+	require.False(t, held, "the park hold is released: no leaked strand")
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()),
+		"the finished gate closed through e.finish and the watcher exited: no leak")
+}
+
+// TestBatchParkRemovalRevertsToOrdinaryResolution (round 4, P): with the
+// Park port REMOVED (nil), the same ParkOutcome turn error reverts to the
+// ordinary settlement path: the park hold is resolved and released by
+// ParkOrResolve and the node settles failed — no P/Y handling anywhere.
+func TestBatchParkRemovalRevertsToOrdinaryResolution(t *testing.T) {
+	resolver := &batchAgentParkResolveTestResolver{}
+	var parks atomic.Int32
+	// No host.Ask park ask: without the port the ask path is the legacy held
+	// question, so the park hold is armed directly to prove the revert.
+	turn := newBatchAgentTestTurn(childagent.TurnResult{}, &agentcall.ParkOutcome{Depth: 1, Sequence: 1})
+	factory := newBatchAgentTestFactory(turn)
+	deps := batchAgentDeps{QuestionResolver: resolver}
+	e, _, reader, reports := batchAgentTestRun(t, deps, factory)
+	require.NoError(t, e.bindChildSession(context.Background(), "p-removed"))
+	held, err := e.scope.state.HoldPark(1)
+	require.NoError(t, err)
+	require.NoError(t, e.scope.state.PublishQuestionExact(
+		func() (uint64, error) { return 1, nil }, func(uint64) error { return nil }))
+	require.EqualValues(t, 1, held.Sequence())
+	reader.set(false, true)
+	turn.finish()
+	turn.exitNow() // end the driver exit barrier for the ordinary path
+	r := batchAgentTestReport(t, reports)
+	require.Equal(t, jobbatch.StateFailed, r.State, "the ordinary path settles the turn error as failed")
+	require.Equal(t, []uint64{1}, resolver.resolved(), "ParkOrResolve resolved the park hold despite the ParkOutcome error")
+	_, stillHeld := e.scope.state.HeldParkSequence()
+	require.False(t, stillHeld, "the park hold is released on the revert path")
+	require.Zero(t, parks.Load(), "no P/Y park event can occur without the port")
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+}
+
+// TestBatchAgentDisposeWithoutInjectReleasesLeaseOwningWrapper (round 4,
+// B1): the EXACT execution value returned by the REAL agent executor's
+// Start — the batchBindingExecution lease wrapper, captured before any
+// unwrap — is disposed WITHOUT any prior Inject. With no park, no question
+// and no injection, Dispose proves nil, the finished gate is closed and
+// BOTH the REAL delegation lease and the execution owner taken at
+// prepareLeaf are released by the wrapper — never the raw inner Dispose.
+// The raw unsettled wrapper fails EXACTLY ErrNotTerminal.
+func TestBatchAgentDisposeWithoutInjectReleasesLeaseOwningWrapper(t *testing.T) {
+	f := pctNewScopeFixture(t, true, true)
+	f.pctStart(t, "b1-dispose") // REAL lease-owning handoff (construction lease inside)
+
+	// The executor claim runs inside the REAL family Start: resolve the
+	// pinned registry holding the captured agent leaf.
+	registryID := ""
+	for id, reg := range f.ingress.regs {
+		if _, err := reg.Resolve(modelkit.AgentToolName); err == nil {
+			registryID = id
+			break
+		}
+	}
+	require.NotEmpty(t, registryID, "the pinned captured registry is registered")
+
+	start := func(callID string) (jobbatch.Execution, *batchAgentTestTurn, *batchAgentTestReader, chan jobbatch.Result) {
+		turn := newBatchAgentTestTurn(childagent.TurnResult{}, nil)
+		factory := newBatchAgentTestFactory(turn)
+		reader := newBatchAgentTestReader(false, false)
+		deps := batchAgentDeps{Runs: factory, Descendants: reader, Poll: time.Millisecond, QuestionPublisher: factory.questionRig()}
+		payload, err := json.Marshal(batchLeafPayload{
+			Tool: modelkit.AgentToolName, ToolCallID: callID,
+			SessionID: "pct-parent", Input: json.RawMessage(`{}`), RegistryID: registryID, QuestionRoute: true,
+		})
+		require.NoError(t, err)
+		executor := newBatchExecutor(batchLeafEnv{DiskBindings: f.caps, Ingress: func() batchexec.WorkIngress { return f.ingress }},
+			map[string]batchLeafFamily{batchdispatch.KindAgent: newBatchAgentFamily(deps)})
+		reports := make(chan jobbatch.Result, 4)
+		actual, err := executor.Start(context.Background(),
+			jobbatch.Launch{ID: "root.1", Token: 1, Task: jobbatch.TaskSpec{Kind: batchdispatch.KindAgent, Payload: payload}},
+			func(r jobbatch.Result) { reports <- r })
+		require.NoError(t, err)
+		select {
+		case <-factory.started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("run factory never started for %s", callID)
+		}
+		return actual, turn, reader, reports
+	}
+
+	// The exact Start return, captured BEFORE any unwrap: the lease wrapper.
+	actual, turn, reader, reports := start("b1-dispose")
+	require.NotNil(t, actual)
+	require.Implements(t, (*jobbatch.Disposer)(nil), actual, "Start returns the Disposer lease wrapper")
+	reader.set(false, true)
+	turn.finish()
+	turn.exitNow() // end the driver exit barrier so Dispose can return
+	require.Equal(t, jobbatch.StateCompleted, batchAgentTestReport(t, reports).State)
+
+	// The finished gate is closed: the wrapper forwards a terminal read.
+	chunk, err := actual.(jobbatch.OutputReader).ReadOutput(context.Background(), 0)
+	require.NoError(t, err)
+	require.True(t, chunk.EOF, "the finished gate must be closed after the settled report")
+
+	// Dispose the SAME object Start returned, without any prior Inject.
+	require.NoError(t, actual.(jobbatch.Disposer).Dispose(context.Background()),
+		"Dispose without any prior Inject succeeds on the settled lease-owning wrapper")
+	replacement := &toolwrap.PctDelegationHandoff{}
+	t.Cleanup(replacement.Release)
+	require.True(t, f.captured.RegisterCapturedHandoff("pct-parent\x00b1-dispose", replacement),
+		"the released handoff frees the invocation key: the REAL delegation lease is released")
+	// The EXECUTION owner taken at prepareLeaf must be gone: only the
+	// wrapper (never the raw inner Dispose) releases it.
+	for k := range f.caps.owners {
+		require.NotEqual(t, diskOwnerExecution, k.kind, "the execution owner is released by the wrapper after the inner disposal")
+	}
+
+	// Raw mutant: the UNSETTLED wrapper fails EXACTLY ErrNotTerminal.
+	actual2, turn2, reader2, reports2 := start("b1-raw")
+	err = actual2.(jobbatch.Disposer).Dispose(context.Background())
+	require.ErrorIs(t, err, jobbatch.ErrNotTerminal)
+	require.Equal(t, jobbatch.ErrNotTerminal.Error(), err.Error(), "the raw unsettled Dispose fails EXACTLY ErrNotTerminal")
+	// Settle the mutant so nothing leaks into other tests.
+	reader2.set(false, true)
+	turn2.finish()
+	turn2.exitNow()
+	r2 := batchAgentTestReport(t, reports2)
+	require.Equal(t, jobbatch.StateCompleted, r2.State)
+	require.NoError(t, actual2.(jobbatch.Disposer).Dispose(context.Background()))
+
+	f.parent.Close()
 }

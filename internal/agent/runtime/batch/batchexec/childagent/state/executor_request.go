@@ -89,6 +89,13 @@ type Deps[Request any] struct {
 	Bind ChildBinder
 	// Nil disables completion-reaction gating and final-outcome refresh.
 	ChildFacts BatchChildReactionFacts
+	// Nil (the production default) disables durable park asks: depth-1
+	// asks keep the legacy held-question path (CHILD RA2a).
+	Park childagent.ParkPort
+	// Per-call injected retry wait for the bounded park retries (P ack, Y
+	// ack, durable resolution); nil selects the default context-aware
+	// timer (CHILD RA2a round 4).
+	ParkRetryWait childagent.ParkRetryWait
 }
 
 // SnapshotRequest copies the request header under the execution lock. Its
