@@ -47,7 +47,7 @@ func TestMain(m *testing.M) {
 	}
 	cmdkit.UseCommandLoadOptions(modelatoms.CommandLoadOptions)
 	rushlog.Setup("", false)
-	_ = NewSessionsStatusCmd(cmdkit.SetupApp)
+	_ = NewSessionsStatusCmd()
 	_ = NewSessionsCacheCmd(cmdkit.SetupApp)
 	_ = NewSessionsWhyCmd(cmdkit.SetupApp)
 	cmdtest.Main(m)

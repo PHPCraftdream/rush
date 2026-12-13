@@ -5,15 +5,21 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/store/settings"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -517,4 +523,253 @@ func TestDecideWatchExit_GraceBoundaryIsInclusive(t *testing.T) {
 	st := watchState{done: true, lockAlive: false, lastActivity: time.Now().Unix()}
 	assert.Equal(t, watchExit,
 		decideWatchExit(st, false, watchStartGrace, time.Second))
+}
+
+func TestSessionsWatch_RunE_UnderHeldWriterInitLock(t *testing.T) {
+	tmp := cmdtest.IsolateConfigEnvForTests(t)
+	workDir := t.TempDir()
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workDir))
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+
+	dataDir := filepath.Join(tmp, "watch-observer-data")
+	ctx := context.Background()
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	q := db.New(conn)
+	svc := coresession.NewService(q, conn)
+	sess, err := svc.CreateWithID(ctx, "watch-observer-locked", "watch under a held writer-init lock")
+	require.NoError(t, err)
+	// One message, no lock file, no live work: the watch ends immediately
+	// with the lock_released verdict, so the run is bounded by construction.
+	_, err = message.NewService(q).Create(ctx, sess.ID, message.CreateMessageParams{
+		Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "hello"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.Release(dataDir))
+
+	watchCmd := NewSessionsWatchCmd()
+	if f := watchCmd.Flags().Lookup("debug"); f == nil {
+		watchCmd.Flags().Bool("debug", false, "")
+	}
+	if f := watchCmd.Flags().Lookup("data-dir"); f == nil {
+		watchCmd.Flags().String("data-dir", "", "")
+	}
+	require.NoError(t, watchCmd.Flags().Set("data-dir", dataDir))
+
+	// Hold the exact lock setupApp blocks on: <dataDir>/writer-init.lock.
+	lk, err := filelock.TryAcquireFileLock(filepath.Join(dataDir, "writer-init.lock"))
+	require.NoError(t, err, "test must hold the writer-init lock itself")
+	defer func() { _ = lk.Release() }()
+
+	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	watchCmd.SetContext(runCtx)
+
+	started := time.Now()
+	_, stderr := cmdtest.CaptureStdoutAndStderr(t, func() {
+		require.NoError(t, watchCmd.RunE(watchCmd, []string{sess.ID}))
+	})
+	require.Less(t, time.Since(started), 20*time.Second,
+		"the observer path must not wait on the writer-init lock")
+	require.True(t, strings.Contains(stderr, sess.ID),
+		"watch under a held writer-init lock must still resolve the seeded session; stderr:\n%s", stderr)
+	require.Contains(t, stderr, "--- session ended ---")
+}
+
+func TestSessionsWatch_RunE_RelativeCwdSelectsSameStore(t *testing.T) {
+	tmp := cmdtest.IsolateConfigEnvForTests(t)
+	base := filepath.Join(tmp, "base")
+	ws := filepath.Join(base, "ws")
+	require.NoError(t, os.MkdirAll(ws, 0o755))
+	dataDir := filepath.Join(tmp, "watch-relative-cwd-data")
+
+	ctx := context.Background()
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	q := db.New(conn)
+	svc := coresession.NewService(q, conn)
+	sess, err := svc.CreateWithID(ctx, "watch-relative-cwd", "seeded for the relative cwd run")
+	require.NoError(t, err)
+	// One message, no lock file, no live work: the watch ends immediately.
+	_, err = message.NewService(q).Create(ctx, sess.ID, message.CreateMessageParams{
+		Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "hello"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.Release(dataDir))
+
+	watchCmd := NewSessionsWatchCmd()
+	if f := watchCmd.Flags().Lookup("debug"); f == nil {
+		watchCmd.Flags().Bool("debug", false, "")
+	}
+	if f := watchCmd.Flags().Lookup("data-dir"); f == nil {
+		watchCmd.Flags().String("data-dir", "", "")
+	}
+	require.NoError(t, watchCmd.Flags().Set("data-dir", dataDir))
+	if f := watchCmd.Flags().Lookup("cwd"); f == nil {
+		watchCmd.Flags().String("cwd", "", "")
+	}
+
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(base))
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+
+	for _, tc := range []struct{ name, cwd string }{
+		{"relative cwd", "ws"},
+		{"absolute cwd", ws},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, watchCmd.Flags().Set("cwd", tc.cwd))
+			watchCmd.SetContext(context.Background())
+			_, stderr := cmdtest.CaptureStdoutAndStderr(t, func() {
+				require.NoError(t, watchCmd.RunE(watchCmd, []string{sess.ID}))
+			})
+			require.Contains(t, stderr, sess.ID,
+				"%s must resolve and watch the seeded session; stderr:\n%s", tc.name, stderr)
+			require.Contains(t, stderr, "--- session ended ---")
+			// ResolveCwd moved the process; move back for TempDir cleanup.
+			require.NoError(t, os.Chdir(base))
+		})
+	}
+}
+
+// seedLockedWorkspaceWatch plants a workspace-local settings lock
+// (sync_rev) in workDir/.rush/rush.json — the same refusal source the
+// writer path's CheckProcessPassword reads.
+func seedLockedWorkspaceWatch(t *testing.T, workDir, password string) {
+	t.Helper()
+	doc := `{"providers":{"zai":{"api_key":"k"}},"sync_rev":"` + config.HashPassword(password) + `"}`
+	require.NoError(t, os.MkdirAll(filepath.Join(workDir, ".rush"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, ".rush", "rush.json"), []byte(doc), 0o600))
+}
+
+// Task #402 lane 2: `sessions watch` applies the same workspace-local
+// process-password rule as the writer path (CheckProcessPassword), via the
+// strictly read-only gate — no config.Init, no Load, no DB, no locks.
+func TestSessionsWatch_RunE_PasswordGateReadOnly(t *testing.T) {
+	tmp := cmdtest.IsolateConfigEnvForTests(t)
+	ws := filepath.Join(tmp, "ws")
+	require.NoError(t, os.MkdirAll(ws, 0o755))
+	seedLockedWorkspaceWatch(t, ws, "wspass")
+	dataDir := filepath.Join(tmp, "watch-pw-data")
+
+	ctx := context.Background()
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	q := db.New(conn)
+	svc := coresession.NewService(q, conn)
+	sess, err := svc.CreateWithID(ctx, "watch-pw-row", "seeded for the watch password gate")
+	require.NoError(t, err)
+	// One message, no lock file, no live work: the watch ends immediately.
+	_, err = message.NewService(q).Create(ctx, sess.ID, message.CreateMessageParams{
+		Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "hello"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.Release(dataDir))
+
+	watchCmd := NewSessionsWatchCmd()
+	for _, flag := range []string{"debug", "data-dir", "cwd", "password"} {
+		if watchCmd.Flags().Lookup(flag) == nil {
+			watchCmd.Flags().String(flag, "", "")
+		}
+	}
+	require.NoError(t, watchCmd.Flags().Set("data-dir", dataDir))
+	require.NoError(t, watchCmd.Flags().Set("cwd", ws))
+
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(tmp))
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+
+	t.Run("wrong local password refused read-only", func(t *testing.T) {
+		require.NoError(t, watchCmd.Flags().Set("password", "wrong"))
+		watchCmd.SetContext(context.Background())
+		var runErr error
+		cmdtest.CaptureStdoutAndStderr(t, func() {
+			runErr = watchCmd.RunE(watchCmd, []string{sess.ID})
+		})
+		require.Error(t, runErr, "a wrong workspace-local password must refuse the command")
+		require.ErrorIs(t, runErr, settings.ErrWrongPassword,
+			"the refusal must be the same ErrWrongPassword the writer path returns")
+		matches, _ := filepath.Glob(filepath.Join(tmp, "global-data", "audit-*.jsonl"))
+		require.NotEmpty(t, matches, "the refusal must write the command_denied audit event")
+		auditBytes, rerr := os.ReadFile(matches[len(matches)-1])
+		require.NoError(t, rerr)
+		require.Contains(t, string(auditBytes), "command_denied")
+		require.Contains(t, string(auditBytes), "wrong password")
+	})
+
+	t.Run("correct password passes", func(t *testing.T) {
+		require.NoError(t, watchCmd.Flags().Set("password", "wspass"))
+		watchCmd.SetContext(context.Background())
+		_, stderr := cmdtest.CaptureStdoutAndStderr(t, func() {
+			require.NoError(t, watchCmd.RunE(watchCmd, []string{sess.ID}))
+		})
+		require.Contains(t, stderr, "--- session ended ---")
+	})
+
+	t.Run("no password passes", func(t *testing.T) {
+		require.NoError(t, watchCmd.Flags().Set("password", ""))
+		watchCmd.SetContext(context.Background())
+		_, stderr := cmdtest.CaptureStdoutAndStderr(t, func() {
+			require.NoError(t, watchCmd.RunE(watchCmd, []string{sess.ID}))
+		})
+		require.Contains(t, stderr, "--- session ended ---")
+	})
+}
+
+// Task #402 P: with no --data-dir, the store must be selected through the
+// project config found under the resolved cwd — resolved exactly once per
+// command. A path that resolves --cwd twice reads the project config from
+// <ws>/<cwd-flag>/ instead and falls back to the default data dir, where no
+// store exists, so the command fails.
+func TestSessionsWatch_RunE_RelativeCwdProjectConfigDataDir(t *testing.T) {
+	tmp := cmdtest.IsolateConfigEnvForTests(t)
+	base := filepath.Join(tmp, "base")
+	ws := filepath.Join(base, "ws")
+	require.NoError(t, os.MkdirAll(filepath.Join(ws, ".rush"), 0o755))
+	dataDir := filepath.Join(tmp, "watch-pcfg-relative-data")
+
+	ctx := context.Background()
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	q := db.New(conn)
+	svc := coresession.NewService(q, conn)
+	sess, err := svc.CreateWithID(ctx, "watch-pcfg-relative", "seeded for the project-config relative cwd run")
+	require.NoError(t, err)
+	// One message, no lock file, no live work: the watch ends immediately.
+	_, err = message.NewService(q).Create(ctx, sess.ID, message.CreateMessageParams{
+		Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "hello"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.Release(dataDir))
+
+	doc := `{"options":{"data_directory":` + strconv.Quote(dataDir) + `}}`
+	require.NoError(t, os.WriteFile(filepath.Join(ws, ".rush", "rush.json"), []byte(doc), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "rush.json"), []byte(doc), 0o600))
+
+	watchCmd := NewSessionsWatchCmd()
+	for _, flag := range []string{"debug", "data-dir", "cwd"} {
+		if watchCmd.Flags().Lookup(flag) == nil {
+			watchCmd.Flags().String(flag, "", "")
+		}
+	}
+	require.NoError(t, watchCmd.Flags().Set("data-dir", ""))
+
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(base))
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+
+	require.NoError(t, watchCmd.Flags().Set("cwd", "ws"))
+	watchCmd.SetContext(context.Background())
+	_, stderr := cmdtest.CaptureStdoutAndStderr(t, func() {
+		require.NoError(t, watchCmd.RunE(watchCmd, []string{sess.ID}),
+			"the relative --cwd must resolve once and select the store named by ws's project config")
+	})
+	require.Contains(t, stderr, "--- session ended ---")
+	// ResolveCwd moved the process; move back for TempDir cleanup.
+	require.NoError(t, os.Chdir(base))
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
@@ -40,11 +41,29 @@ rush sessions list --json | jq 'select(.message_count > 0)'
   `,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		asJSON, _ := cmd.Flags().GetBool("json")
-		a, err := cmdkit.SetupApp(cmd)
+		// Keep the config-only models-integrity gate setupApp applied; the
+		// store itself is then opened by the strictly read-only observer:
+		// the same selected store setupApp would pick, mode=ro — no
+		// writer-init/migrate lock, no migration, no recovery. A
+		// missing/incompatible/locked store is reported unavailable instead
+		// of being created.
+		cwd, err := cmdkit.ResolveCwd(cmd)
 		if err != nil {
 			return err
 		}
-		defer a.Shutdown()
+		if err := cmdkit.CheckObserverGatesAt(cwd, cmd); err != nil {
+			return err
+		}
+		dataDir, err := sessobs.ResolveDataDirFrom(cwd, cmd)
+		if err != nil {
+			return err
+		}
+		obs, err := sessobs.Open(cmd.Context(), dataDir)
+		if err != nil {
+			return err
+		}
+		defer obs.Close()
+		a := obs.App
 
 		sessions, err := a.Sessions.List(cmd.Context())
 		if err != nil {
@@ -83,7 +102,7 @@ rush sessions list --json | jq 'select(.message_count > 0)'
 		// its own live batch root, so another process sees the same
 		// verdict (decision 9).
 		ids := idsOf(sessions)
-		batchFacts := sesskit.BatchRuntimeFacts(cmd.Context(), a, a.Config().Options.DataDirectory, ids)
+		batchFacts := sesskit.BatchRuntimeFacts(cmd.Context(), a, dataDir, ids)
 		var statusByID map[string]string
 		var awaitingByID map[string]sessionnotice.ChildQuestion
 		activities, actErr := a.SessionActivityBatch(cmd.Context(), ids)
