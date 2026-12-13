@@ -509,3 +509,74 @@ func TestConsumeTxStaleRouteWrongRefsAndReplay(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, wrapped.Replayed)
 }
+
+// TestAcceptTxMatchesWrapperClassification pins the RE move (task #411 part
+// A): AcceptTx — the transactional core moved out of Accept into
+// answer_exact.go — classifies exactly like the wrapper for a fresh write
+// committed in the caller's own transaction, an authenticated replay, a
+// different-byte conflict, and the new-write fences, and validates before
+// anything else.
+func TestAcceptTxMatchesWrapperClassification(t *testing.T) {
+	conn, ctx, ref, _ := resumeFixture(t)
+
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	r1, err := AcceptTx(ctx, db.New(tx), acceptInput(ref, "8080", "answerer"))
+	require.NoError(t, err)
+	require.False(t, r1.Replayed)
+	require.NoError(t, tx.Commit())
+
+	// The wrapper replays the receipt AcceptTx committed: identical identity.
+	r2, err := Accept(ctx, conn, acceptInput(ref, "8080", "answerer"))
+	require.NoError(t, err)
+	require.True(t, r2.Replayed)
+	require.Equal(t, r1.AcceptedAt, r2.AcceptedAt)
+	require.Equal(t, r1.AcceptedRevision, r2.AcceptedRevision)
+
+	// Different bytes: conflict, classified inside the caller's transaction.
+	tx, err = conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, err = AcceptTx(ctx, db.New(tx), acceptInput(ref, "9090", "answerer"))
+	require.ErrorIs(t, err, ErrConflict)
+	require.NoError(t, tx.Rollback())
+
+	// Validation runs before anything else, wrapper or core.
+	bad := acceptInput(ref, "8080", "answerer")
+	bad.Ref.Sequence = 0
+	_, err = AcceptTx(ctx, db.New(conn), bad)
+	require.ErrorIs(t, err, ErrValidation)
+	blank := acceptInput(ref, "  ", "answerer")
+	_, err = AcceptTx(ctx, db.New(conn), blank)
+	require.ErrorIs(t, err, ErrValidation)
+
+	// New-write fences on a fresh question: stale route and expiry.
+	seedNode(t, ctx, conn, "node4")
+	stale := acceptInput(publishAsk(t, ctx, conn, "node4", "call-g", 0), "8080", "answerer")
+	stale.RouteRevision = 2
+	_, err = AcceptTx(ctx, db.New(conn), stale)
+	require.ErrorIs(t, err, ErrRouteStale)
+	seedNode(t, ctx, conn, "node2")
+	_, err = AcceptTx(ctx, db.New(conn), acceptInput(publishAsk(t, ctx, conn, "node2", "call-e", 150), "8080", "answerer"))
+	require.ErrorIs(t, err, ErrExpired)
+
+	// Unknown ref.
+	unknown := acceptInput(ref, "8080", "answerer")
+	unknown.Ref.NodeID = "nodeX"
+	_, err = AcceptTx(ctx, db.New(conn), unknown)
+	require.ErrorIs(t, err, ErrUnknownQuestion)
+}
+
+// TestAcceptWrapperValidatesBeforeBeginTx pins S (round 2): the shared A1
+// validation runs in the Accept wrapper BEFORE any transaction is opened, so
+// a malformed request returns ErrValidation even on a CLOSED database handle
+// (never a driver BeginTx error), identical to the fused AcceptTx path.
+func TestAcceptWrapperValidatesBeforeBeginTx(t *testing.T) {
+	_, ctx, ref, _ := resumeFixture(t)
+	closed, err := sql.Open("sqlite", "file:test?mode=memory")
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+	bad := acceptInput(ref, "8080", "answerer")
+	bad.Ref.Sequence = 0
+	_, err = Accept(ctx, closed, bad)
+	require.ErrorIs(t, err, ErrValidation, "malformed input fails before BeginTx on a closed handle")
+}

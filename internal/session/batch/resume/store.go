@@ -382,14 +382,6 @@ func authorizedActor(ctx context.Context, q *db.Queries, question db.BatchQuesti
 	return nil
 }
 
-// lostRaceReplay carries a receipt classified after this transaction lost
-// the batch_answers insert race. The outer caller must ROLLBACK its own
-// partial rows (including the work event appended before the loss) and
-// return the receipt WITHOUT committing anything.
-type lostRaceReplay struct{ receipt Receipt }
-
-func (e *lostRaceReplay) Error() string { return "resume: lost the answer insert race" }
-
 // Accept commits A1: the immutable authorized answer bytes, elected exactly
 // once by insert-once compare-and-set on the batch_answers primary key, the
 // W->A phase fence on the current route revision, and the consume-work
@@ -402,120 +394,23 @@ func (e *lostRaceReplay) Error() string { return "resume: lost the answer insert
 // independent writer rolls this transaction back and re-classifies against
 // the committed winner. No partial success exists.
 func Accept(ctx context.Context, conn *sql.DB, in AnswerInput) (Receipt, error) {
-	if err := ValidateRef(in.Ref); err != nil {
-		return Receipt{}, err
-	}
-	if err := ValidateAnswerText(in.Text); err != nil {
-		return Receipt{}, err
-	}
-	if !validActorKind(in.ActorKind) {
-		return Receipt{}, fmt.Errorf("resume: actor_kind: %w", ErrValidation)
-	}
-	if err := validID("actor_session_id", in.ActorSessionID, MaxIDBytes); err != nil {
-		return Receipt{}, err
-	}
-	if in.AcceptedRevision <= 0 {
-		return Receipt{}, fmt.Errorf("resume: accepted_revision: %w", ErrValidation)
-	}
-	if in.AcceptedAt <= 0 {
-		return Receipt{}, fmt.Errorf("resume: accepted_at: %w", ErrValidation)
-	}
-	if in.RouteRevision <= 0 {
-		return Receipt{}, fmt.Errorf("resume: route_revision: %w", ErrValidation)
-	}
-	accept := func(ctx context.Context, tx *sql.Tx, in AnswerInput) (Receipt, error) {
-		q := db.New(tx)
-		question, err := q.GetBatchQuestion(ctx, db.GetBatchQuestionParams{
-			RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
-		})
-		if errors.Is(err, sql.ErrNoRows) {
-			return Receipt{}, fmt.Errorf("resume: no question for ref: %w", ErrUnknownQuestion)
-		}
-		if err != nil {
-			return Receipt{}, err
-		}
-		// Receipt replay is classified BEFORE any new-write fence: an
-		// original-actor same-byte retry returns the saved receipt even after
-		// expiry, consume, a later question or a route reassignment. A
-		// different actor gets no disclosure of the receipt; a different byte
-		// payload is a conflict. Only a NEW answer is subject to the
-		// assigned-principal, stale-route and expiry fences below.
-		existing, err := q.GetBatchAnswer(ctx, db.GetBatchAnswerParams{
-			RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
-		})
-		if err == nil {
-			return replayVerdict(ctx, q, in, existing)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return Receipt{}, err
-		}
-		// New-write fences: the assigned principal at the CURRENT route
-		// revision runs before any write; a missing route row fails closed.
-		if err := authorizedActor(ctx, q, question, in); err != nil {
-			return Receipt{}, err
-		}
-		if question.RouteRevision != in.RouteRevision {
-			return Receipt{}, fmt.Errorf("resume: route revision %d != current %d: %w",
-				in.RouteRevision, question.RouteRevision, ErrRouteStale)
-		}
-		if question.ExpiresAt.Valid && in.AcceptedAt >= question.ExpiresAt.Int64 {
-			return Receipt{}, ErrExpired
-		}
-		if question.Phase != PhaseWaiting {
-			return Receipt{}, fmt.Errorf("resume: phase %s: %w", question.Phase, ErrNotWaiting)
-		}
-		// The ordered work event commits FIRST so the answer's persisted
-		// accepted_revision is exactly the appended A1 event revision, all in
-		// this one transaction; overflow (MaxInt64) is refused before any row
-		// is written and a mismatching dedupe collision aborts everything.
-		revision, err := appendWork(ctx, q, in.Ref.RootID, question.OwnerSessionID, "answer_accepted", in.Ref, in.AcceptedAt)
-		if err != nil {
-			return Receipt{}, err
-		}
-		inserted, err := q.InsertBatchAnswer(ctx, db.InsertBatchAnswerParams{
-			RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
-			AnswerText: in.Text, TextSha256: sha256Hex(in.Text),
-			ActorSessionID: in.ActorSessionID, ActorKind: in.ActorKind,
-			AcceptedRevision: revision, AcceptedAt: in.AcceptedAt,
-		})
-		if err != nil {
-			// Lost the PK CAS race against an independent writer: classify
-			// against the winner, but force a ROLLBACK so this transaction's
-			// own work-event row is never committed alongside the winner.
-			winner, rerr := q.GetBatchAnswer(ctx, db.GetBatchAnswerParams{
-				RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
-			})
-			if rerr != nil {
-				return Receipt{}, err
-			}
-			verdict, verr := replayVerdict(ctx, q, in, winner)
-			if verr != nil {
-				return Receipt{}, verr
-			}
-			return Receipt{}, &lostRaceReplay{receipt: verdict}
-		}
-		if err := q.SetBatchQuestionPhase(ctx, db.SetBatchQuestionPhaseParams{
-			Phase: PhaseAnswered, DispositionReason: "accepted",
-			RootID: in.Ref.RootID, NodeID: in.Ref.NodeID, LogicalToken: in.Ref.Token, QuestionSeq: in.Ref.Sequence,
-		}); err != nil {
-			return Receipt{}, err
-		}
-		return receiptFrom(inserted, false), nil
+	if err := validateAnswerInput(in); err != nil {
+		return Receipt{}, err // refused before any transaction is opened
 	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return Receipt{}, err
 	}
 	defer tx.Rollback()
-	r, err := accept(ctx, tx, in)
+	r, err := AcceptTx(ctx, db.New(tx), in)
 	if err != nil {
-		var lost *lostRaceReplay
+		var lost *LostRaceReplay
 		if errors.As(err, &lost) {
 			// Roll back this transaction's partial writes (including the work
 			// event appended before the CAS loss); the classified receipt
 			// belongs to the committed winner and needs no commit.
 			_ = tx.Rollback()
-			return lost.receipt, nil
+			return lost.Receipt, nil
 		}
 		return Receipt{}, err
 	}

@@ -28,7 +28,23 @@ type batchSQLLog struct {
 	invocations map[string]int
 	txEvents    []string
 	Intercept   func(query string, invocation int) bool
+	// FailPrepare, when set, makes PrepareContext fail for a matching query
+	// (fault injection at the statement-prepare layer, which prepared-stmt
+	// execution otherwise bypasses). FailExec does the same for the raw
+	// exec path (tx.ExecContext statements run unprepared on this driver).
+	// EmptyExec instead fakes a SUCCESSFUL exec with zero affected rows;
+	// ErrRows fakes a successful exec whose RowsAffected errors.
+	FailPrepare func(query string) bool
+	FailExec    func(query string) bool
+	EmptyExec   func(query string) bool
+	ErrRows     func(query string) bool
 }
+
+// batchSQLRowsResult is a driver.Result with an injectable RowsAffected.
+type batchSQLRowsResult struct{ rowsErr error }
+
+func (r batchSQLRowsResult) LastInsertId() (int64, error) { return 0, nil }
+func (r batchSQLRowsResult) RowsAffected() (int64, error) { return 0, r.rowsErr }
 
 func (l *batchSQLLog) recordTxEvent(e string) {
 	l.mu.Lock()
@@ -146,8 +162,34 @@ func (t *batchSQLLogTx) Rollback() error {
 	return t.Tx.Rollback()
 }
 
+// PrepareContext adds the FailPrepare injection point and otherwise
+// delegates (falling back to plain Prepare when the wrapped driver does not
+// implement driver.ConnPrepareContext).
+func (c *batchSQLLogConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if c.log.FailPrepare != nil && c.log.FailPrepare(query) {
+		return nil, errors.New("sqllog: injected prepare failure: " + query)
+	}
+	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
+		return pc.PrepareContext(ctx, query)
+	}
+	st, err := c.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
 func (c *batchSQLLogConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.log.add(query, args)
+	if c.log.FailExec != nil && c.log.FailExec(query) {
+		return nil, errors.New("sqllog: injected exec failure: " + query)
+	}
+	if c.log.EmptyExec != nil && c.log.EmptyExec(query) {
+		return driver.RowsAffected(0), nil
+	}
+	if c.log.ErrRows != nil && c.log.ErrRows(query) {
+		return batchSQLRowsResult{rowsErr: errors.New("sqllog: injected rowsaffected failure")}, nil
+	}
 	execer, ok := c.Conn.(driver.ExecerContext)
 	if !ok {
 		return nil, driver.ErrSkip
@@ -157,6 +199,9 @@ func (c *batchSQLLogConn) ExecContext(ctx context.Context, query string, args []
 
 func (c *batchSQLLogConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.log.add(query, args)
+	if c.log.FailExec != nil && c.log.FailExec(query) {
+		return nil, errors.New("sqllog: injected exec failure: " + query)
+	}
 	if c.log.shouldIntercept(query) {
 		return &batchSQLEmptyRows{}, nil
 	}
