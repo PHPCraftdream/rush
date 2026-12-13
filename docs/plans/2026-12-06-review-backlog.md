@@ -459,3 +459,50 @@ The review found no P0/P1. Both findings were checked against the code at
     packages; `batchcore/finalize/queue.go` (near lines 162 and 183) already
     calls `ShuttingDown()` while near lines 334-335 the plan still describes
     the old assertions as current.
+
+## 15. RA2a follow-up 2026-12-13 (pull request #709; orchestrator-verified; P2/P3 open)
+
+CHILD host half A merged dormant (`deps.Park` stays unwired). It took four lane
+rounds; the review series ends here by the Review Stop Rule: nothing below is a
+P0/P1 with a reproducible scenario.
+
+- Closed in the rounds: the exact publish compares the caller tuple (owner,
+  node, token) with the marker and the ask before any write; a park event P
+  refused before `EventStarted` (the watcher runs inside `Start`, the Runner
+  applies `EventStarted` after it returns) no longer strands the node: P shares
+  the bounded retry of Y, and a permanent refusal resolves the published
+  question and settles the node Failed through the lease-owning wrapper;
+  permanent resolution failure releases the hold and settles Failed; the
+  `sessionbatch` directory stays at its 49-file ratchet (the exact-publish code
+  was folded into `batch_history.go`).
+- Open P2, test oracles (the lane reviewer's reading; the orchestrator
+  confirmed the P1 above and the ratchet itself, and did not re-verify each
+  gap line by line; line numbers are approximate):
+  - D1: the store retry test in `sessionbatch/batch_control_test.go` (near line
+    418) calls the store directly, and the depth-2 test (near line 569) publishes
+    an exact ask; neither proves a failed host publish retried through the real
+    host with marker, P and stored row carrying one number, nor a LIVE marker
+    followed by a durable P accepted by the real strict engine.
+  - D3/D4: the real Runner test (`agent_turn_failure_test.go`) timestamps P, the
+    quiet read and Y without gating or observing `Turn.Exit`; the mixed-step
+    fixture runs `sa.Run` directly without a bound park-capable child or the
+    watcher; some host receives have no deadline.
+  - P tests: the transient fake returns a generic error, not
+    `jobbatch.ErrInvalidEvent`, and does not gate Exit; the permanent test never
+    checks for a second report after disposal; no real-Runner test forces P
+    before `EventStarted` (`newBatchInventoryEnvWithExecutor` in
+    `batch_install_inventory_test.go` can gate the return of `Start`).
+  - B1/B2: the wrapper Dispose test never enables Park (the park-path mutant is
+    caught by `TestBatchAgentParkWatcherReportsThroughLifecycle` instead); the
+    ordinary resolution receives a nil wait (the default timer); the
+    delayed-owner test opens its gate on the first Y refusal, not when the owner
+    has processed the report.
+- Open P2, inferred from code and not reproduced: if `Stop` cancels the watcher
+  context while the first durable resolution fails, the bounded retry exits at
+  once and the hold is released without resolving the question row
+  (`batch_exec_agent.go` `parkOrResolveImpl`, `childagent/park.go`
+  `ParkOrResolve`).
+- Process note: the lane reflowed unrelated block comments in
+  `batch_exec_agent.go` to stay under 880 lines (behaviour unchanged); the
+  lanes' own `golangci-lint` cannot start (built with an older Go), so the
+  orchestrator ran the linter and applied three formatter-level fixes.
