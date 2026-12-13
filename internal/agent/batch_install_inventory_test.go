@@ -17,6 +17,9 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -356,4 +359,151 @@ func TestBatchWorkTargetD1ComplementNotBatchWrapped(t *testing.T) {
 			t.Fatalf("D1 control %s must NOT be a batch work target", name)
 		}
 	}
+}
+
+// e6ParkExecutor is the E6 fake jobbatch.Executor: Start captures the REAL
+// engine launch (node id + admission token) and the exact report callback,
+// and returns a minimal execution; the report callback stays under the
+// test's control so the old-completion timing is exact.
+type e6ParkExecutor struct {
+	mu     sync.Mutex
+	report func(jobbatch.Result)
+	starts chan jobbatch.Launch
+}
+
+func newE6ParkExecutor() *e6ParkExecutor {
+	return &e6ParkExecutor{starts: make(chan jobbatch.Launch, 1)}
+}
+
+func (e *e6ParkExecutor) Start(_ context.Context, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+	e.mu.Lock()
+	e.report = report
+	e.mu.Unlock()
+	select {
+	case e.starts <- l:
+	default:
+	}
+	return e6ParkExecution{}, nil
+}
+
+type e6ParkExecution struct{}
+
+func (e6ParkExecution) Stop(context.Context) error { return nil }
+
+func (e *e6ParkExecutor) reportOnce(res jobbatch.Result) {
+	e.mu.Lock()
+	report := e.report
+	e.mu.Unlock()
+	if report != nil {
+		report(res)
+	}
+}
+
+// e6DeliverPark delivers one park event through the REAL Runner with a
+// bounded deadline, retrying only the pre-application race (the owner loop
+// applies events asynchronously, so P can arrive before EventStarted is
+// applied); it never sleeps on a timer.
+func e6DeliverPark(t *testing.T, runner *jobbatch.Runner, ev jobbatch.Event, deadline time.Duration) error {
+	t.Helper()
+	limit := time.Now().Add(deadline)
+	var err error
+	for {
+		if err = runner.DeliverParkEvent(context.Background(), ev); err == nil || time.Now().After(limit) {
+			break
+		}
+		runtime.Gosched()
+	}
+	return err
+}
+
+// TestBatchWorkInventoryParkOldDriverYJoin (E6, REAL Runner): through the
+// installed runtime over newBatchInventoryEnvWithExecutor, the suspended
+// leaf's old-completion report is DROPPED while a park question is live, the
+// first Y is REFUSED by the real Runner's physical quiescence barrier before
+// the report/terminate join, and the Y delivered after the old driver's
+// report and handle termination is ACCEPTED — with the node parked (never
+// settled by the old completion).
+func TestBatchWorkInventoryParkOldDriverYJoin(t *testing.T) {
+	exec := newE6ParkExecutor()
+	env := newBatchInventoryEnvWithExecutor(t, "bash", exec)
+	// Detached delivery: the invocation returns started; completion stays
+	// under the test's control (the node never settles in this test).
+	go func() {
+		inv := BatchInvocation{
+			SessionID: env.sessionID, MessageID: "msg-e6", RegistryID: env.registryID,
+			Origin: "coordinator", WaiterRank: batchGroupRankOf(batchGroupIO),
+			Policy:   batchLeafPolicyContext{RegistryID: env.registryID, RestrictedToolset: env.registryID},
+			Delivery: batchDeliveryChoice{Mode: batchDeliveryDetached},
+		}
+		_, _ = env.install.Runtime.Invoke(env.ctx, inv, env.leaf, fantasy.ToolCall{ID: "call-e6", Name: "bash", Input: `{"p":1}`})
+	}()
+
+	// The REAL Runner dispatches the fake executor; capture the REAL launch.
+	var launch jobbatch.Launch
+	select {
+	case launch = <-exec.starts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the real runner never dispatched the leaf")
+	}
+	if launch.ID == "" || launch.Token == 0 {
+		t.Fatalf("invalid real launch: %+v", launch)
+	}
+
+	// P: publish the park question for the accepted leaf (bounded retries
+	// only over the owner-loop application race).
+	if err := e6DeliverPark(t, env.install.Runner, jobbatch.Event{
+		Type: jobbatch.EventParkPublished, Node: launch.ID, Token: launch.Token, Seq: 1,
+	}, 2*time.Second); err != nil {
+		t.Fatalf("P refused: %v", err)
+	}
+
+	// Y BEFORE the old report/physical join: the real Runner's park barrier
+	// must refuse (no physical report, handle not terminated).
+	yerr := env.install.Runner.DeliverParkEvent(context.Background(), jobbatch.Event{
+		Type: jobbatch.EventParkAcknowledged, Node: launch.ID, Token: launch.Token, Seq: 1,
+	})
+	if yerr == nil {
+		t.Fatal("Y accepted before the old driver's report/termination join — quiescence barrier missing")
+	}
+	if !strings.Contains(yerr.Error(), "park Y barrier") {
+		t.Fatalf("Y refused for the wrong reason (want the physical barrier): %v", yerr)
+	}
+
+	// The OLD driver's completion: invoke the exact Start report callback.
+	// The leaf holds a live W question, so the REAL Runner must DROP the
+	// report (parkAnswerSuperseded) and terminate the handle — never settle.
+	exec.reportOnce(jobbatch.Result{State: jobbatch.StateCompleted, Code: "executor_done", Summary: "old driver done"})
+
+	// Y AFTER the report/termination join: the barrier is satisfied
+	// (physicalReport && terminated && pins==0) and the engine accepts.
+	limit := time.Now().Add(2 * time.Second)
+	var yerr2 error
+	for {
+		yerr2 = env.install.Runner.DeliverParkEvent(context.Background(), jobbatch.Event{
+			Type: jobbatch.EventParkAcknowledged, Node: launch.ID, Token: launch.Token, Seq: 1,
+		})
+		if yerr2 == nil || time.Now().After(limit) {
+			break
+		}
+		runtime.Gosched()
+	}
+	if yerr2 != nil {
+		t.Fatalf("Y refused after the old driver's report/termination join: %v", yerr2)
+	}
+
+	// The node is PARKED, not settled: the dropped old completion must never
+	// have settled the leaf (still running, still W in the park lane).
+	var state string
+	if err := env.conn.QueryRowContext(env.ctx,
+		`SELECT state FROM batch_nodes WHERE node_id = ?1`, launch.ID).Scan(&state); err != nil {
+		t.Fatalf("read parked node: %v", err)
+	}
+	if state != "running" {
+		t.Fatalf("parked node state %q, want running (the old dropped completion must not settle)", state)
+	}
+	// The accepted Y itself is the strongest non-settlement proof: a terminal
+	// leaf refuses every park input (ErrTerminal), so a successful Y after
+	// the dropped report shows the leaf is still live and parked (W,
+	// uncharged, quiesced) — the old completion was applied as a drop, never
+	// as an EventSettled.
 }

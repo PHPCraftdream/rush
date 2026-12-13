@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -11,8 +12,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // RunRequest identifies one incarnation attempt of the leaf.
@@ -47,6 +50,14 @@ type RunRequest[Policy, Ingress any] struct {
 	// never the process-global binding. Nil keeps the driver's flag-off
 	// fallback (tests), except on the provider path where it fails closed.
 	Ingress Ingress
+	// RA2b round 2 (task #378): the resumed-Start overlay. Same durable
+	// task payload, NEW admission identity (Launch.Token); when
+	// ResumeChildSessionID is non-empty the driver continues the EXISTING
+	// child session from its validated stored tool tail — the answer bytes
+	// were committed into the child history by the C transaction before
+	// launch (no user row is added; see SubAgentParams).
+	ResumeChildSessionID      string
+	BatchToolTailContinuation bool
 }
 
 // SetHandoff records the executor-owned captured handoff.
@@ -96,6 +107,79 @@ type Deps[Request any] struct {
 	// ack, durable resolution); nil selects the default context-aware
 	// timer (CHILD RA2a round 4).
 	ParkRetryWait childagent.ParkRetryWait
+	// RA2b round 2 (task #378): the resumed-Start continuation registry
+	// value. Nil (the production default) keeps the whole branch dormant;
+	// it is consulted ONLY when Park is also non-nil, so a registry without
+	// a park port never fires and every nil-Park path stays byte-identical.
+	ParkRegistry *childagent.ResumeRegistry
+	// ConsumeChildAnswer is the exact-frame C transaction port
+	// (sessionbatch.BatchConsumeChildAnswer shape); injected with the
+	// install's store and message service. Nil fails the resumed branch
+	// closed before any provider call.
+	ConsumeChildAnswer func(ctx context.Context, owner, childSessionID string, ref resume.QuestionRef, routeRev int64, params message.CreateMessageParams) (message.Message, bool, error)
+}
+
+// ConsumeResumedAnswer performs the exact-frame C transaction for one
+// resumed attempt BEFORE its first provider call: exactly once per attempt,
+// bounded-retried with the injected park wait, skipping the write when the
+// consumed receipt is already latched. Exact C API semantics
+// (sessionbatch.BatchConsumeChildAnswer): consumed=false means THIS call
+// committed the fresh write+CAS; consumed=true means an exact replay
+// returned the saved receipt identity and wrote nothing — BOTH outcomes
+// leave a durable consumed receipt, so the latch is set on err==nil
+// regardless of the bool, and the bool distinguishes only write-vs-replay.
+// On exhaustion the hold is resolved through registry.FailStale and the
+// caller fails the Start closed through the lease-owning wrapper — no
+// stranded hold.
+func ConsumeResumedAnswer(ctx context.Context, registry *childagent.ResumeRegistry, wait childagent.ParkRetryWait, consume func(ctx context.Context, owner, childSessionID string, ref resume.QuestionRef, routeRev int64, params message.CreateMessageParams) (message.Message, bool, error), entry *childagent.ResumeEntry, ref childagent.ResumeRef) error {
+	// Mutable entry state is read ONLY through the registry's locked
+	// getters: the entry pointer escapes Resolve under the lock, so a raw
+	// field read here could race MarkConsumed/Remove.
+	if registry.Consumed(ref) {
+		return nil // Consumed receipt: skip the write; never repeat.
+	}
+	if consume == nil {
+		registry.FailStale(ref)
+		return errors.New("batch park resume: consume transaction unavailable")
+	}
+	qref := resume.QuestionRef{
+		RootID: entry.Root, NodeID: entry.Node,
+		Token: entry.QuestionToken, Sequence: entry.Seq,
+	}
+	err := childagent.RetryBounded(ctx, wait, func() error {
+		// consumed is inspected for the write-vs-replay distinction only;
+		// both outcomes are terminal successes for the latch below.
+		_, _, err := consume(ctx, entry.Owner, entry.ChildSessionID, qref, entry.RouteRevision, message.CreateMessageParams{Role: message.Tool})
+		return err
+	})
+	if err != nil {
+		registry.FailStale(ref)
+		return fmt.Errorf("batch park resume: consume transaction failed: %w", err)
+	}
+	registry.MarkConsumed(ref)
+	return nil
+}
+
+// ResumeCallInput rewrites the delegation call input so the resumed attempt
+// continues the EXISTING child session (same durable task payload, the
+// resume_session_id field added by the executor — never by the payload).
+func ResumeCallInput(input json.RawMessage, childSessionID string) (string, error) {
+	var fields map[string]json.RawMessage
+	if len(input) > 0 {
+		if err := json.Unmarshal(input, &fields); err != nil {
+			return "", fmt.Errorf("batch park resume: payload input: %w", err)
+		}
+	}
+	raw, err := json.Marshal(childSessionID)
+	if err != nil {
+		return "", err
+	}
+	fields["resume_session_id"] = raw
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }
 
 // SnapshotRequest copies the request header under the execution lock. Its

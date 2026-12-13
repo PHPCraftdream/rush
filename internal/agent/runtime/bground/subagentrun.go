@@ -6,7 +6,7 @@
 // this child imports agentcall directly; genuinely root-only identifiers
 // (readyGate wait, coordinator model/dispatch calls, root context helpers'
 // error sentinels) are adapted through the three cohesive child-owned ports
-// below (<=12 members each). Import direction stays child <- root only.
+// below (<=13 members each). Import direction stays child <- root only.
 package bground
 
 import (
@@ -32,6 +32,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // DispatchPort is the cohesive coordinator surface for dispatching a child
@@ -84,6 +85,11 @@ type SubPolicyPort interface {
 	ErrAgentRoleUnconfigured() error
 	ErrAgentRoleMismatch() error
 	BatchChildTools(agent agentcall.SessionAgent, ctx context.Context) []fantasy.AgentTool
+	// ChildMessages lists the stored history of a child session through the
+	// ACTUAL message service — used by RunSubAgent's batch tool-tail
+	// continuation admission gate to validate the stored tail before the
+	// child runs.
+	ChildMessages(ctx context.Context, sessionID string) ([]message.Message, error)
 }
 
 // SubagentsComponent is the moved sub-agent dispatch component (the
@@ -126,6 +132,15 @@ type SubAgentParams struct {
 	SlotModel bool
 	// PctHandoff carries pct: admission-held child construction refs.
 	PctHandoff *toolwrap.PctDelegationHandoff
+	// BatchToolTailContinuation is the internal batch-executor launch flag:
+	// the child turn continues from its stored tool-result tail with an
+	// EMPTY prompt instead of typed text. It is set ONLY by the batch Start
+	// caller, admitted only after RunSubAgent validates the stored child
+	// history (validateBatchToolTailHistory), and carried onto the
+	// SessionAgentCall so admission lifts ErrEmptyPrompt and runTurn skips
+	// the user-row write for exactly this field. json:"-": in-process only,
+	// never durable-queue-persisted.
+	BatchToolTailContinuation bool `json:"-"`
 }
 
 // LoadChildRoleContract loads and validates a child's role contract. The
@@ -145,6 +160,43 @@ func LoadChildRoleContract(ctx context.Context, sessions core.Service, childID s
 		return nil, fmt.Errorf("%w: invalid child role contract: %v", errRoleUnconfigured, err)
 	}
 	return contract.Clone(), nil
+}
+
+// ErrBatchToolTailRefused is the typed refusal RunSubAgent returns when a
+// BatchToolTailContinuation launch fails stored-history validation: the
+// child's history must END on a tool message whose single ToolResult call id
+// is the exact matching ID of the last assistant tool call, with no later
+// assistant or user message. Callers branch on errors.Is.
+var ErrBatchToolTailRefused = errors.New("batch tool tail continuation refused")
+
+// validateBatchToolTailHistory checks a child session's stored history
+// against the tail contract above, using the ACTUAL message-service rows.
+func validateBatchToolTailHistory(msgs []message.Message) error {
+	if len(msgs) == 0 {
+		return errors.New("child history is empty")
+	}
+	last := msgs[len(msgs)-1]
+	if last.Role != message.Tool {
+		return fmt.Errorf("last history message role is %q, not tool", last.Role)
+	}
+	results := last.ToolResults()
+	if len(results) != 1 {
+		return fmt.Errorf("tail tool message carries %d tool results, want exactly 1", len(results))
+	}
+	for i := len(msgs) - 2; i >= 0; i-- {
+		switch m := msgs[i]; m.Role {
+		case message.Assistant:
+			for _, tc := range m.ToolCalls() {
+				if tc.ID == results[0].ToolCallID {
+					return nil
+				}
+			}
+			return fmt.Errorf("tool result call id %q does not match the last assistant tool call", results[0].ToolCallID)
+		case message.User:
+			return errors.New("a user message follows the tool result tail")
+		}
+	}
+	return errors.New("no assistant tool call precedes the tool result tail")
 }
 
 func (c *SubagentsComponent) AgentFor(sessionID string) agentcall.SessionAgent {
@@ -318,6 +370,20 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 			if err := delegation.BindDelegationRoleContract(ctx, c.Policy.Sessions(), session.ID, childRoleContract); err != nil {
 				return fantasy.ToolResponse{}, fmt.Errorf("bind child role contract: %w", err)
 			}
+		}
+	}
+	// Batch tool-tail admission gate: a tail-continuation launch must present
+	// a stored child history that ends on the validated tool-result tail
+	// BEFORE any driver registration or child turn — a fresh (empty) session,
+	// an assistant/user tail, a mismatched call id or a later assistant all
+	// refuse with the typed error instead of running an undefined turn.
+	if params.BatchToolTailContinuation {
+		storedMsgs, listErr := c.Policy.ChildMessages(ctx, session.ID)
+		if listErr != nil {
+			return fantasy.ToolResponse{}, fmt.Errorf("%w: list child history %q: %v", ErrBatchToolTailRefused, session.ID, listErr)
+		}
+		if tailErr := validateBatchToolTailHistory(storedMsgs); tailErr != nil {
+			return fantasy.ToolResponse{}, fmt.Errorf("%w: session %q: %v", ErrBatchToolTailRefused, session.ID, tailErr)
 		}
 	}
 	if err := delegation.BindDelegationRequestedRole(ctx, c.Policy.Sessions(), session.ID, requestedRole); err != nil {
@@ -670,25 +736,40 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 		runOptions.MaxAgentDepth = childRemaining
 		runOptions.AgentDepthSet = true
 		runCtx := agentcall.WithCallOptions(ctx, &runOptions)
+		// RA2b round 3 (task #378, P): a BatchToolTailContinuation launch
+		// continues from the child's stored tool-result tail. The durable
+		// payload prompt (and any attachments) must NEVER reach the provider
+		// as a user message after that tail: the prompt text was already the
+		// turn that PRODUCED the tail. Assemble the call with an empty prompt
+		// and no attachments — the empty-prompt admission lift and the
+		// skipped user-row write are keyed on the same flag, so this is the
+		// one internal seam where both stay consistent. The public agent
+		// tool's empty-prompt refusal is untouched (it sits above this seam).
+		callPrompt := params.Prompt
+		if params.BatchToolTailContinuation {
+			callPrompt = ""
+		}
 		call := agentcall.SessionAgentCall{
-			SessionID:            session.ID,
-			LogicalCallID:        callTemplate.LogicalCallID,
-			DriverGeneration:     generation,
-			Prompt:               params.Prompt,
-			MaxOutputTokens:      maxTokens,
-			ProviderOptions:      modelkit.GetProviderOptions(session.ID, model, providerCfg),
-			Temperature:          model.ModelCfg.Temperature,
-			TopP:                 model.ModelCfg.TopP,
-			TopK:                 model.ModelCfg.TopK,
-			FrequencyPenalty:     model.ModelCfg.FrequencyPenalty,
-			PresencePenalty:      model.ModelCfg.PresencePenalty,
-			NonInteractive:       true,
-			RequestedModelRole:   requestedRole,
-			RequestedModelSource: requestedSource,
-			SmartModel:           pinnedModel,
-			Credentials:          callCreds,
-			RoleContract:         agentcall.CloneRoleContractForCall(runOptions.RoleContract),
-			CallOptions:          &runOptions,
+			SessionID:                 session.ID,
+			LogicalCallID:             callTemplate.LogicalCallID,
+			DriverGeneration:          generation,
+			Prompt:                    callPrompt,
+			Attachments:               nil,
+			MaxOutputTokens:           maxTokens,
+			ProviderOptions:           modelkit.GetProviderOptions(session.ID, model, providerCfg),
+			Temperature:               model.ModelCfg.Temperature,
+			TopP:                      model.ModelCfg.TopP,
+			TopK:                      model.ModelCfg.TopK,
+			FrequencyPenalty:          model.ModelCfg.FrequencyPenalty,
+			PresencePenalty:           model.ModelCfg.PresencePenalty,
+			NonInteractive:            true,
+			RequestedModelRole:        requestedRole,
+			RequestedModelSource:      requestedSource,
+			SmartModel:                pinnedModel,
+			Credentials:               callCreds,
+			RoleContract:              agentcall.CloneRoleContractForCall(runOptions.RoleContract),
+			CallOptions:               &runOptions,
+			BatchToolTailContinuation: params.BatchToolTailContinuation,
 		}
 		if lifecycleBound {
 			call.Tools = batchChildTools
