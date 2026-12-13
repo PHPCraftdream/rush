@@ -140,12 +140,22 @@ func TestTransportNotes_ConcurrentNoteTakeSafe(t *testing.T) {
 // `require.EqualValues(t, 12000, note.ConnAgeMs)` assertion fails first.
 func TestTransportObsFromFrameAttrs(t *testing.T) {
 	attrs := []any{"exchange_seq", 3, "conn_age_ms", int64(12_000), "frame_mode", "full"}
-	note := TransportObsFromFrameAttrs(attrs, time.Unix(2, 0))
-	require.Equal(t, TransportWebSocket, note.Transport)
-	require.EqualValues(t, 3, note.ExchangeSeq)
-	require.EqualValues(t, 12_000, note.ConnAgeMs)
-	require.Equal(t, time.Unix(2, 0), note.At)
+	full := TransportObsFromFrameAttrs(attrs, time.Unix(2, 0))
+	require.Equal(t, TransportWebSocket, full.Transport)
+	require.EqualValues(t, 3, full.ExchangeSeq)
+	require.EqualValues(t, 12_000, full.ConnAgeMs)
+	require.Equal(t, FrameModeFull, full.FrameMode)
+	require.Equal(t, time.Unix(2, 0), full.At)
 	require.Zero(t, FrameCounter(attrs, "absent"))
 	require.Zero(t, FrameCounter([]any{"exchange_seq", "3"}, "exchange_seq"), "a non-numeric value reads as zero")
 	require.Zero(t, FrameCounter([]any{"exchange_seq"}, "exchange_seq"), "a dangling key reads as zero")
+	require.Zero(t, full.DeltaItems)
+	delta := TransportObsFromFrameAttrs([]any{"frame_mode", "delta", "wire_items", 2}, time.Unix(3, 0))
+	require.Equal(t, FrameModeDelta, delta.FrameMode)
+	require.EqualValues(t, 2, delta.DeltaItems)
+	fallback := TransportObs{Transport: TransportHTTPFallback, FrameMode: FrameModeDelta, DeltaItems: 2}
+	require.Equal(t, TransportHTTPFallback, fallback.Transport)
+	// Unknown websocket attrs do not open the vocabulary; the mode is absent.
+	unknown := TransportObsFromFrameAttrs([]any{"frame_mode", "reconnect"}, time.Unix(4, 0))
+	require.Empty(t, unknown.FrameMode)
 }

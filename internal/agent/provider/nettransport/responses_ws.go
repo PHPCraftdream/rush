@@ -70,6 +70,12 @@ type ResponsesWSOptions struct {
 	MaxExchangeBytes int64
 	// StillCurrent is a non-blocking, memory-only ownership check.
 	StillCurrent func() bool
+	// CredentialCurrent is an optional credential-only check. When non-nil,
+	// StillCurrent reports policy and network currency alone: a busy
+	// connection survives sweeps on credential rotation, is retired at
+	// Release, and is never reused. When nil, StillCurrent keeps its
+	// combined credential-and-policy semantics.
+	CredentialCurrent func() bool
 }
 
 type ResponsesWSHandshakeError struct {
@@ -764,7 +770,7 @@ func (c *ResponsesWSConn) FrameAttrs() []any {
 
 func (c *ResponsesWSConn) frameAttrsLocked() []any {
 	info := c.frameInfo
-	return []any{
+	attrs := []any{
 		"exchange_seq", c.exchanges,
 		"conn_age_ms", time.Since(c.created).Milliseconds(),
 		"frame_mode", info.Mode,
@@ -778,6 +784,10 @@ func (c *ResponsesWSConn) frameAttrsLocked() []any {
 		"conn_full_bytes_total", c.fullBytesTotal,
 		"conn_wire_bytes_total", c.wireBytesTotal,
 	}
+	if info.Mode == ResponsesWSFrameDelta {
+		attrs = append(attrs, "delta_items", info.WireItems)
+	}
+	return attrs
 }
 
 // diagAttrsLocked adds the connection identity to the frame fields. The

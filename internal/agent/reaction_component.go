@@ -144,10 +144,6 @@ func (p coordinatorReactionCtlPort) RecoverBatchScopeDeadCandidates(ctx context.
 	p.host().recoverBatchScopeDeadCandidates(ctx, sessionID)
 }
 
-func (p coordinatorReactionCtlPort) ReactionStore() *session.BatchStore {
-	return p.host().batchCutoverReactionStore()
-}
-
 func (p coordinatorReactionCtlPort) CLIScopeVerdict(ctx context.Context, sessionID string) (Verdict, error) {
 	v, _, err := newDrainComponent(p.coordinator).arbiterVerdict(ctx, sessionID, siteCLI)
 	return v, err
@@ -623,7 +619,12 @@ func (c *coordinator) WaitForHint(ctx context.Context, sessionID string, until t
 }
 
 func (c *coordinator) RunMaintenanceSweep(ctx context.Context) {
-	newReactionComponent(c).RunMaintenanceSweep(ctx)
+	// The maintenance half gets its own small dependency: the same node-backed
+	// store the adapter used to expose through ReactionPort, passed only at
+	// this construction site (nil: not bound -- the sweep is then a no-op).
+	rc := newReactionComponent(c)
+	rc.Maintenance = batchCutoverReactionStore(c)
+	rc.RunMaintenanceSweep(ctx)
 }
 
 func (c *coordinator) CLIScope(ctx context.Context, sessionID string) (CLIScopeState, error) {

@@ -20,11 +20,17 @@ type Engine struct {
 	cursor          int
 	closing, final  bool
 	active          int
-	groups          map[string]int
-	generation      map[string]uint64
-	blocked         map[string]uint64
+	// liveParkStates counts nonterminal nodes with park attempts or pending
+	// resume flags. Terminal park receipts remain stored but are not live.
+	liveParkStates int
+	// pendingResumeCount exactly counts nodes accepted by parkResumePendingNode.
+	pendingResumeCount int
+	groups             map[string]int
+	generation         map[string]uint64
+	blocked            map[string]uint64
 
 	walkInstrument         func(source string, roots int) // Observes each root-forest walk size per Apply; nil in production, tests only.
+	checkpointProbe        func()                         // Observes Engine.checkpoint calls; nil in production, tests only.
 	decisions              *decisionInstrument            // Test-only evaluator budget override + observe hook; nil in production.
 	logicLive              []*treeNode                    // Live roots carrying logic, insertion order.
 	pending                []*queueEntry                  // Persistent pending-decision queue, (root rank, pre-order) sorted; lifecycle + stable order only.
@@ -528,6 +534,12 @@ func (e *Engine) remove(n *treeNode) {
 	if n.q != nil {
 		e.dequeue(n) // Exact removal; no scan over dormant entries.
 	}
+	if e.parkStateLive(n) {
+		e.liveParkStates--
+	}
+	if e.parkResumePendingNode(n) {
+		e.pendingResumeCount--
+	}
 	delete(e.nodes, n.view.ID)
 	for _, c := range n.children {
 		e.remove(c)
@@ -537,7 +549,11 @@ func (e *Engine) remove(n *treeNode) {
 }
 
 func (e *Engine) terminal(n *treeNode, s State, t *coreTransition) {
+	wasParkLive := e.parkStateLive(n)
 	n.view.State = s
+	if wasParkLive {
+		e.liveParkStates-- // Terminal park receipts remain stored but are no longer live.
+	}
 	if n.q != nil {
 		e.dequeue(n)
 	}

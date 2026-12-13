@@ -343,6 +343,30 @@ func TestWorkerToolNamesFreshCopy(t *testing.T) {
 	readOnlyCheck(t)
 }
 
+// Revert-check: mutating a modelkit.WorkerToolNames() result must not
+// corrupt either toolset.WorkerToolNames() or the toolset's own retained
+// copy (which gates the tools admitted to a worker sub-agent).
+func TestWorkerToolNamesIndependentOfModelkitMutation(t *testing.T) {
+	want := slices.Clone(workerToolNames)
+
+	mutated := modelkit.WorkerToolNames()
+	if len(mutated) == 0 {
+		t.Fatal("modelkit.WorkerToolNames returned an empty slice")
+	}
+	mutated[0] = "MUTATED"
+
+	if slices.Contains(WorkerToolNames(), "MUTATED") {
+		t.Fatal("toolset.WorkerToolNames shares backing storage with modelkit.WorkerToolNames")
+	}
+	if slices.Contains(workerToolNames, "MUTATED") {
+		t.Fatal("toolset workerToolNames shares backing storage with modelkit.WorkerToolNames")
+	}
+	if !slices.Equal(workerToolNames, want) {
+		t.Fatal("toolset workerToolNames changed by modelkit mutation")
+	}
+	readOnlyCheck(t)
+}
+
 func TestOrchestratorStrippedToolNamesFreshCopy(t *testing.T) {
 	want := slices.Clone(orchestratorStrippedToolNames)
 	got := OrchestratorStrippedToolNames()

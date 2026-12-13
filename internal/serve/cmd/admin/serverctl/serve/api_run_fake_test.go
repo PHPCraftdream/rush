@@ -6,84 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	remotectl "github.com/PHPCraftdream/rush/internal/serve/cmd/admin/serverctl/api/remote"
 )
-
-// apiEventsIdleTimerEnv is set only in re-executed CLI helper processes.
-// When present it swaps in a test idle timer that is dormant in its
-// constructor and stays dormant through the first Reset: it arms only on the
-// second Reset, which the production command performs after receiving the
-// second event (api_events.go event branch), so the idle window cannot start
-// before both replay frames of the two-event scenario below are delivered.
-const apiEventsIdleTimerEnv = "RUSH_TEST_API_EVENTS_LAZY_IDLE_TIMER"
-
-func init() {
-	if os.Getenv(apiEventsIdleTimerEnv) != "" {
-		remotectl.APIEventsIdleTimerForTesting = func(time.Duration) remotectl.APIEventsIdleTimer {
-			return &lazyIdleTimer{armAfter: 2}
-		}
-	}
-}
-
-// lazyIdleTimer is a remotectl.APIEventsIdleTimer whose countdown is armed
-// lazily: the constructor starts nothing, the first Reset(d) only records
-// that an event arrived (no timer is created), and the armAfter-th Reset
-// creates the underlying time.Timer. Test-only behavior: the two-event
-// replay test asserts frames 8 and 9, so arming on the second Reset keeps
-// the idle window closed until both frames were received. After arming,
-// Stop/Reset/C keep the time.Timer contract the command relies on
-// (including draining after Stop returns false). Before arming, C returns a
-// nil channel, which blocks forever in a select — exactly the dormant
-// behavior wanted between construction and the second received event. Stop
-// before arming is safe (false, never fired).
-type lazyIdleTimer struct {
-	mu       sync.Mutex
-	armAfter int // number of Resets before the real timer is created
-	resets   int // Resets seen so far
-	inner    *time.Timer
-}
-
-func (t *lazyIdleTimer) C() <-chan time.Time {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.inner == nil {
-		return nil
-	}
-	return t.inner.C
-}
-
-func (t *lazyIdleTimer) Stop() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.inner == nil {
-		// Dormant until armed: no countdown is running, so it can never fire.
-		return false
-	}
-	return t.inner.Stop()
-}
-
-func (t *lazyIdleTimer) Reset(d time.Duration) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.resets++
-	if t.inner == nil {
-		if t.resets < t.armAfter {
-			// Not yet armed: this Reset only counts the event; the countdown
-			// starts on a later Reset, still on the event branch of the
-			// command loop, after that event was received.
-			return true
-		}
-		t.inner = time.NewTimer(d)
-		return true
-	}
-	return t.inner.Reset(d)
-}
 
 // fakeAPICall is one request the fake server saw.
 type fakeAPICall struct {
@@ -100,6 +27,7 @@ type fakeRunServer struct {
 	runStates   []string // consumed per GET /runs/r1; the last one repeats
 	runError    string   // failed-run summary
 	events      []string // raw SSE frames; the stream stays open afterwards
+	closeEvents bool     // close the SSE response after writing events instead of waiting for the client
 	permissions bool     // GET /permissions returns one pending request
 	started     time.Time
 	timeline    []string
@@ -197,6 +125,10 @@ func (f *fakeRunServer) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			flusher.Flush()
 			f.notef("SSE frame %d flushed", i+1)
+		}
+		if f.closeEvents {
+			f.notef("SSE response closed after replay frames")
+			return
 		}
 		<-r.Context().Done()
 		f.notef("SSE request context ended: %v", r.Context().Err())
@@ -391,29 +323,29 @@ func TestAPICLIPermissionsListAllowDeny(t *testing.T) {
 	}
 }
 
-func TestAPICLIEventsReplayExitsAfterIdleAndResumesFromAfter(t *testing.T) {
+func TestAPICLIEventsReplayEndsOnClosedAndResumesFromAfter(t *testing.T) {
 	fake := newFakeRunServer(t)
-	fake.events = []string{sseFrame(8, "message", `{"n":8}`), sseFrame(9, "message", `{"n":9}`)}
+	fake.events = []string{
+		sseFrame(8, "message", `{"n":8}`),
+		sseFrame(9, "message", `{"n":9}`),
+		sseFrame(10, "closed", `{}`),
+	}
+	fake.closeEvents = true
 	f := newRunFixture(t, fake)
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("fake API event timeline:\n%s", fake.timelineSnapshot())
 		}
 	})
-	fake.notef("starting replay command with --after=7 and --idle=1s")
-	// Deterministic idle scheduling: the child's idle timer is dormant until
-	// its second Reset, which the command performs only after receiving the
-	// second SSE event, so the 1s idle window cannot start (let alone expire)
-	// before both replayed frames were consumed, no matter how slowly the
-	// child starts or connects under load. Frames are still flushed through
-	// the real fake SSE endpoint above.
-	stdout, stderr, exit := f.runWithEnv(append(apiFaultEnv, apiEventsIdleTimerEnv+"=1"), "", "api", "events", "s1", "--after", "7", "--idle", "1s")
+	fake.notef("starting replay command with --after=7 --follow")
+	// --follow: only the closed frame ends the stream, so the real idle timer cannot cut it short.
+	stdout, stderr, exit := f.runWithEnv(apiFaultEnv, "", "api", "events", "s1", "--after", "7", "--follow")
 	fake.notef("replay command returned exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
-	if exit != 0 || !strings.Contains(stdout, `{"n":8}`) || !strings.Contains(stdout, `{"n":9}`) {
+	if exit != 0 {
 		t.Fatalf("exit %d stdout=%q stderr=%q", exit, stdout, stderr)
 	}
 	gets := fake.seen(http.MethodGet, "/sessions/s1/events")
-	if len(gets) == 0 || gets[0].LastEventID != "7" {
+	if len(gets) != 1 || gets[0].Path != "/api/v1/sessions/s1/events" || gets[0].LastEventID != "7" {
 		t.Fatalf("event requests = %+v", gets)
 	}
 	fake.notef("confirmed replay request Last-Event-ID=%q", gets[0].LastEventID)

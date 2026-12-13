@@ -23,12 +23,15 @@ func TestPeakRequestGateRejectsEveryNewModelCallBeforeUpstream(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider, err := coord.buildProviderWithLiteralCredentials(coord.cfg.Config(), config.ProviderConfig{
-		Type: "openai", APIKey: "fixture", BaseURL: server.URL,
-		PeakHours: &config.ProviderPeakHours{Policy: &config.PeakHoursPolicy{
-			Timezone: "UTC", Windows: []config.PeakHoursWindowSpec{{Start: "00:00", End: "24:00"}},
-		}},
-	}, config.SelectedModel{Model: "fixture"}, false)
+	providerCfg := config.ProviderConfig{
+		ID: "control-probe", Type: "openai", APIKey: "fixture", BaseURL: server.URL,
+	}
+	storedCfg := providerCfg
+	storedCfg.PeakHours = &config.ProviderPeakHours{Policy: &config.PeakHoursPolicy{
+		Timezone: "UTC", Windows: []config.PeakHoursWindowSpec{{Start: "00:00", End: "24:00"}},
+	}}
+	coord.cfg.Config().Providers.Set(storedCfg.ID, storedCfg)
+	provider, err := coord.buildProvider(coord.cfg.Config(), providerCfg, config.SelectedModel{Model: "fixture"}, false)
 	require.NoError(t, err)
 	model, err := provider.LanguageModel(t.Context(), "fixture")
 	require.NoError(t, err)
@@ -113,6 +116,47 @@ func TestPeakRequestGatePreservesExplicitAndLegacyBypassPrecedence(t *testing.T)
 	require.EqualValues(t, 2, inner.genCalls.Load())
 }
 
+func TestBuiltProviderGateUsesLiveStoredPolicy(t *testing.T) {
+	hbIsolate(t)
+	coord, _ := newControlCoordinator(t)
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+
+	providerCfg := config.ProviderConfig{
+		ID: "live-lookup-probe", Type: "openai", APIKey: "fixture", BaseURL: server.URL,
+	}
+	closed := &config.ProviderPeakHours{Policy: &config.PeakHoursPolicy{
+		Timezone: "UTC", Windows: []config.PeakHoursWindowSpec{{Start: "00:00", End: "24:00"}},
+	}}
+	openCfg := providerCfg
+	closedCfg := providerCfg
+	closedCfg.PeakHours = closed
+	coord.cfg.Config().Providers.Set(providerCfg.ID, openCfg)
+	provider, err := coord.buildProvider(coord.cfg.Config(), providerCfg, config.SelectedModel{Model: "fixture"}, false)
+	require.NoError(t, err)
+	model, err := provider.LanguageModel(t.Context(), "fixture")
+	require.NoError(t, err)
+
+	// Stored policy open: the call passes the gate and reaches upstream.
+	_, _ = model.Generate(t.Context(), fantasy.Call{})
+	require.EqualValues(t, 1, requests.Load(), "open stored policy must admit the request to upstream")
+
+	// Stored policy closed: the next call is rejected before upstream.
+	coord.cfg.Config().Providers.Set(providerCfg.ID, closedCfg)
+	_, err = model.Generate(t.Context(), fantasy.Call{})
+	require.ErrorIs(t, err, errProviderPeakHours)
+	require.EqualValues(t, 1, requests.Load(), "closed stored policy must reject before network admission")
+
+	// Reopened (no peak-hours restriction): the next call reaches upstream again.
+	coord.cfg.Config().Providers.Set(providerCfg.ID, openCfg)
+	_, _ = model.Generate(t.Context(), fantasy.Call{})
+	require.EqualValues(t, 2, requests.Load(), "reopened stored policy must admit the next request to upstream")
+}
+
 func TestBuiltProviderInstallsRequestGateBeforeHTTP(t *testing.T) {
 	hbIsolate(t)
 	coord, _ := newControlCoordinator(t)
@@ -122,12 +166,15 @@ func TestBuiltProviderInstallsRequestGateBeforeHTTP(t *testing.T) {
 		w.WriteHeader(http.StatusBadGateway)
 	}))
 	defer server.Close()
-	provider, err := coord.buildProviderWithLiteralCredentials(coord.cfg.Config(), config.ProviderConfig{
-		Type: "openai", APIKey: "fixture", BaseURL: server.URL,
-		PeakHours: &config.ProviderPeakHours{Policy: &config.PeakHoursPolicy{
-			Timezone: "UTC", Windows: []config.PeakHoursWindowSpec{{Start: "00:00", End: "24:00"}},
-		}},
-	}, config.SelectedModel{Model: "fixture"}, false)
+	providerCfg := config.ProviderConfig{
+		ID: "control-probe", Type: "openai", APIKey: "fixture", BaseURL: server.URL,
+	}
+	storedCfg := providerCfg
+	storedCfg.PeakHours = &config.ProviderPeakHours{Policy: &config.PeakHoursPolicy{
+		Timezone: "UTC", Windows: []config.PeakHoursWindowSpec{{Start: "00:00", End: "24:00"}},
+	}}
+	coord.cfg.Config().Providers.Set(providerCfg.ID, storedCfg)
+	provider, err := coord.buildProvider(coord.cfg.Config(), providerCfg, config.SelectedModel{Model: "fixture"}, false)
 	require.NoError(t, err)
 	model, err := provider.LanguageModel(t.Context(), "fixture")
 	require.NoError(t, err)

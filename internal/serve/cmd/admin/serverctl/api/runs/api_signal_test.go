@@ -123,7 +123,7 @@ func TestAPICLIEventsFollowInterruptExits130WithoutCancellingRuns(t *testing.T) 
 // exit codes rely on: a cancelled parent is never reported as an interrupt.
 func TestAPISignalContextDistinguishesSignalFromDeadline(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
-	ctx, stop, interrupted := apiruns.ApiSignalContext(parent)
+	ctx, stop, interrupted := apiruns.APISignalContext(parent)
 	defer stop()
 	if interrupted() {
 		t.Fatal("interrupted before anything happened")

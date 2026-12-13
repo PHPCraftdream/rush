@@ -127,6 +127,56 @@ func (e *Engine) parkResumeCandidate(n *treeNode) *treeNode {
 	return n
 }
 
+func (e *Engine) parkStateLive(n *treeNode) bool {
+	return n.task != nil && !n.view.State.Terminal() &&
+		(n.parkResume || (n.park != nil && (!n.park.Phase.Disposition() || n.park.Charged)))
+}
+
+// parkResumePendingNode preserves the old O(n) predicate's node test exactly.
+func (e *Engine) parkResumePendingNode(n *treeNode) bool {
+	return n.parkResume && n.park != nil && n.park.Phase == park.PhaseAnswered
+}
+
+func (e *Engine) parkSetResume(n *treeNode, resume bool) {
+	wasLive := e.parkStateLive(n)
+	wasPending := e.parkResumePendingNode(n)
+	n.parkResume = resume
+	if wasPending != e.parkResumePendingNode(n) {
+		if e.parkResumePendingNode(n) {
+			e.pendingResumeCount++
+		} else {
+			e.pendingResumeCount--
+		}
+	}
+	if wasLive != e.parkStateLive(n) {
+		if e.parkStateLive(n) {
+			e.liveParkStates++
+		} else {
+			e.liveParkStates--
+		}
+	}
+}
+
+func (e *Engine) parkSetAttempt(n *treeNode, attempt *park.Attempt) {
+	wasLive := e.parkStateLive(n)
+	wasPending := e.parkResumePendingNode(n)
+	n.park = attempt
+	if wasPending != e.parkResumePendingNode(n) {
+		if e.parkResumePendingNode(n) {
+			e.pendingResumeCount++
+		} else {
+			e.pendingResumeCount--
+		}
+	}
+	if wasLive != e.parkStateLive(n) {
+		if e.parkStateLive(n) {
+			e.liveParkStates++
+		} else {
+			e.liveParkStates--
+		}
+	}
+}
+
 // parkResumeCommit applies the deferred C edge at the moment the ordinary
 // admit loop won admission for the continuation: the value re-arms the
 // unit with the NEW admission token (charged, quiescence cleared), the R
@@ -152,8 +202,8 @@ func (e *Engine) parkResumeCommit(n *treeNode, t *coreTransition) {
 		out = o
 	}
 	out.Token = n.view.Token
-	n.park = &out
-	n.parkResume = false
+	e.parkSetAttempt(n, &out)
+	e.parkSetResume(n, false)
 	t.Park = append(t.Park, ParkRecord{
 		Root: n.view.Root, Node: n.view.ID, Token: n.view.Token, Seq: out.Seq,
 		Kind: string(EventAnswerConsumed), Phase: out.Phase,
@@ -322,7 +372,7 @@ func (e *Engine) applyPark(n *treeNode, ev Event, t *coreTransition) {
 		if _, _, err := park.Transition(cur, in); err != nil {
 			return // Unreachable after validation; never mutate on doubt.
 		}
-		n.parkResume = true
+		e.parkSetResume(n, true)
 		return
 	}
 	out, effect, err := park.Transition(cur, in)
@@ -335,7 +385,7 @@ func (e *Engine) applyPark(n *treeNode, ev Event, t *coreTransition) {
 	if in == park.InputPublish {
 		out.QuestionToken = ev.Token // P binds the replay fence to this admission.
 	}
-	n.park = &out
+	e.parkSetAttempt(n, &out)
 	t.Park = append(t.Park, ParkRecord{
 		Root: n.view.Root, Node: n.view.ID, Token: ev.Token, Seq: ev.Seq,
 		Kind: string(ev.Type), Phase: out.Phase,
@@ -356,7 +406,7 @@ func (e *Engine) applyPark(n *treeNode, ev Event, t *coreTransition) {
 		// latched at expiry/deadline or by parkCancel — with no Cancelling
 		// wait and no extra stop command; the pending containment stop's
 		// report, if any, is stale against a terminal leaf.
-		n.parkResume = false // A stopped leaf's pending continuation never admits.
+		e.parkSetResume(n, false) // A stopped leaf's pending continuation never admits.
 		e.terminal(n, causeState(n.view.Cause), t)
 	}
 	if in == park.InputExpire && out.Charged {
@@ -415,7 +465,7 @@ func (e *Engine) parkCancel(n *treeNode, t *coreTransition) {
 	if n.park.Phase.Disposition() || n.park.Phase == park.PhaseResumed {
 		return
 	}
-	n.parkResume = false // A cancelled question never resumes (L8).
+	e.parkSetResume(n, false) // A cancelled question never resumes (L8).
 	// L8: an UNANSWERED wait disposed by the item's hard deadline (the
 	// only cause the deadline path latches here) is an expiry, not a
 	// cancellation — the X receipt matches the question-TTL disposition.
@@ -430,7 +480,7 @@ func (e *Engine) parkCancel(n *treeNode, t *coreTransition) {
 	if err != nil {
 		return // Unreachable for a non-dispositioned phase; never mutate on doubt.
 	}
-	n.park = &out
+	e.parkSetAttempt(n, &out)
 	t.Park = append(t.Park, ParkRecord{
 		Root: n.view.Root, Node: n.view.ID, Token: n.view.Token, Seq: out.Seq,
 		Kind: string(in), Phase: out.Phase,
@@ -451,7 +501,7 @@ func (e *Engine) parkSettleLeaf(n *treeNode, t *coreTransition) {
 	if n.park == nil {
 		return
 	}
-	n.parkResume = false // A settled leaf's pending continuation never admits.
+	e.parkSetResume(n, false) // A settled leaf's pending continuation never admits.
 	cur := *n.park
 	if cur.Phase == park.PhaseResumed {
 		// The caller's releaseUnit already cleared the ledger; mirror it as
@@ -459,8 +509,14 @@ func (e *Engine) parkSettleLeaf(n *treeNode, t *coreTransition) {
 		// AND quiesced, so the settled R image validates. The R receipt and
 		// its phase stand (L7/L8); parkSettleLeaf entry already cleared the
 		// pending continuation admission.
-		cur.Charged, cur.Quiesced = false, true
-		n.park = &cur
+		if cur.Charged {
+			released, err := park.Release(cur)
+			if err != nil {
+				return // Unreachable after the caller's ledger release; never mutate on doubt.
+			}
+			cur = released
+		}
+		e.parkSetAttempt(n, &cur)
 		t.Park = append(t.Park, ParkRecord{
 			Root: n.view.Root, Node: n.view.ID, Token: n.view.Token, Seq: cur.Seq,
 			Kind: string(EventSettled), Phase: cur.Phase,
@@ -483,11 +539,9 @@ func (e *Engine) parkSettleLeaf(n *treeNode, t *coreTransition) {
 		// with the ledger (parkTestCheckAccounting), exactly once per unit.
 		if out, err := park.Release(cur); err == nil {
 			cur = out
-		} else {
-			cur.Charged = false
 		}
 	}
-	n.park = &cur
+	e.parkSetAttempt(n, &cur)
 }
 
 // parkCounts adds the PARK-lane leaf counts. All three fields are zero for
@@ -517,18 +571,14 @@ func parkCounts(a *park.Attempt, counts *Counts) {
 // pass), with no Cancelling hop and no stop command issued. Returns true
 // only when the caller must return immediately after the terminal.
 func (e *Engine) parkCancelQuiesced(n *treeNode, t *coreTransition) bool {
-	e.parkCancel(n, t)   // K/X disposition for a live question phase, if any.
-	n.parkResume = false // A stopped leaf's pending continuation never admits.
+	e.parkCancel(n, t)        // K/X disposition for a live question phase, if any.
+	e.parkSetResume(n, false) // A stopped leaf's pending continuation never admits.
 	return n.park != nil && n.park.Quiesced && !n.park.Charged
 }
 
+// parkResumePending reports whether any node matches the pre-change O(n) test.
 func (e *Engine) parkResumePending() bool {
-	for _, n := range e.nodes {
-		if n.parkResume && n.park != nil && n.park.Phase == park.PhaseAnswered {
-			return true
-		}
-	}
-	return false
+	return e.pendingResumeCount > 0
 }
 
 // parkQuestionLive reports whether the leaf holds an UNRESOLVED question
@@ -644,8 +694,8 @@ func (e *Engine) parkStartRejected(n *treeNode, t *coreTransition) {
 		return
 	}
 	out.Phase = park.PhaseAnswered
-	n.park = &out
-	n.parkResume = true
+	e.parkSetAttempt(n, &out)
+	e.parkSetResume(n, true)
 	n.view.Attempts-- // A refused transient claim is not an attempt.
 	t.Park = append(t.Park, ParkRecord{
 		Root: n.view.Root, Node: n.view.ID, Token: n.view.Token, Seq: out.Seq,
@@ -668,8 +718,8 @@ func (e *Engine) parkMirrorRelease(n *treeNode, t *coreTransition) {
 	if err != nil {
 		return // Unreachable for a charged, unquiesced R; never mutate on doubt.
 	}
-	n.park = &out
-	n.parkResume = out.Phase == park.PhaseResumed
+	e.parkSetAttempt(n, &out)
+	e.parkSetResume(n, out.Phase == park.PhaseResumed)
 	t.Park = append(t.Park, ParkRecord{
 		Root: n.view.Root, Node: n.view.ID, Token: n.view.Token, Seq: out.Seq,
 		Kind: string(EventStartRejected), Phase: out.Phase,
