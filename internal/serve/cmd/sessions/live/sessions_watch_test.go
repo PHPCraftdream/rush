@@ -773,3 +773,74 @@ func TestSessionsWatch_RunE_RelativeCwdProjectConfigDataDir(t *testing.T) {
 	// ResolveCwd moved the process; move back for TempDir cleanup.
 	require.NoError(t, os.Chdir(base))
 }
+
+func watchTestActivity(state sesskit.DelegationActivityState, worker, wait string) *sesskit.DelegationActivity {
+	a := &sesskit.DelegationActivity{State: state, WaitKind: wait}
+	if worker != "" {
+		a.Worker = &sesskit.DelegationActivityWorker{Hash: worker}
+	}
+	return a
+}
+
+// TestWatchActivityDue_AttachAndThrottle pins the refresh cadence: attach,
+// then at most one refresh per 30s tick, never per transcript line.
+func TestWatchActivityDue_AttachAndThrottle(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(2_000_000_000, 0)
+	require.True(t, watchActivityDue(time.Time{}, now, false), "a zero last refresh is the attach")
+	require.True(t, watchActivityDue(now.Add(-time.Second), now, true), "attach always refreshes")
+	require.False(t, watchActivityDue(now.Add(-29*time.Second), now, false), "29s is inside the 30s tick")
+	require.True(t, watchActivityDue(now.Add(-30*time.Second), now, false), "the named 30s tick refreshes")
+}
+
+// TestWatchActivityKey_DeduplicatesRenderedAge pins that a growing age alone
+// does not change the key; state, worker and wait kind do.
+func TestWatchActivityKey_DeduplicatesRenderedAge(t *testing.T) {
+	t.Parallel()
+	base := watchTestActivity(sesskit.DelegationActive, "91ad2c07", "tool:read")
+	same := watchTestActivity(sesskit.DelegationActive, "91ad2c07", "tool:read")
+	same.Worker.ActivityAgeS = agePtrWatch(600)
+	same.Reason = "worker active (view 10m ago)"
+	require.Equal(t, watchActivityKey(base), watchActivityKey(same),
+		"a rendered age change must not repeat the line")
+
+	require.NotEqual(t, watchActivityKey(base),
+		watchActivityKey(watchTestActivity(sesskit.DelegationStalled, "91ad2c07", "tool:read")),
+		"crossing the silence threshold is a state change")
+	require.NotEqual(t, watchActivityKey(base),
+		watchActivityKey(watchTestActivity(sesskit.DelegationActive, "deadbeef", "tool:read")),
+		"a different named worker is a change")
+	require.NotEqual(t, watchActivityKey(base),
+		watchActivityKey(watchTestActivity(sesskit.DelegationActive, "91ad2c07", "answer")),
+		"a different wait kind is a change")
+}
+
+func agePtrWatch(v int64) *int64 { return &v }
+
+// TestWatchActivityEmitter_OneSilenceTransition proves the loop's emit path:
+// active -> stalled prints one silence-transition line, and age-only updates
+// print nothing.
+func TestWatchActivityEmitter_OneSilenceTransition(t *testing.T) {
+	t.Parallel()
+	mk := func(state sesskit.DelegationActivityState, reason string, age int64) *sesskit.DelegationActivity {
+		a := watchTestActivity(state, "91ad2c07", "tool:read")
+		a.Reason = reason
+		a.Worker.ActivityAgeS = agePtrWatch(age)
+		return a
+	}
+	var emitter watchActivityEmitter
+	var lines []string
+	for _, act := range []*sesskit.DelegationActivity{
+		mk(sesskit.DelegationActive, "worker active (view 6s ago)", 6),
+		mk(sesskit.DelegationActive, "worker active (view 1m6s ago)", 66),
+		mk(sesskit.DelegationStalled, "no recorded worker activity for 20m; process alive", 1200),
+		mk(sesskit.DelegationStalled, "no recorded worker activity for 21m; process alive", 1260),
+	} {
+		if line := emitter.line(act); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	require.Len(t, lines, 2, "one line at attach plus one transition; no age-only repeats")
+	require.Contains(t, lines[0], "active")
+	require.Contains(t, lines[1], "stalled?")
+}

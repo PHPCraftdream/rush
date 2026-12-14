@@ -65,6 +65,83 @@ live in `between_turns`, not `ended`), so none is printed.
 | `sources`                    | array               | Snapshots that contributed evidence, fixed order.                           |
 | `notes`                      | array               | Degraded/failed reads; omitted when none.                                   |
 
+## Delegation activity
+
+When the classifier's verdict is `delegating` and the parent holds a batch
+root, all three surfaces add one worker-activity summary: what the workers
+last recorded, how recently, and whether the evidence is complete.
+
+| Word      | What it means                                                                 |
+| --------- | ----------------------------------------------------------------------------- |
+| `waiting` | A known wait is named: a question, cancellation, scheduled wake or an outstanding tool (`command awaiting result`). A named wait is never turned into a stall. |
+| `unknown` | The evidence cannot support a verdict: membership is incomplete, a linked child is missing, the time baseline is missing, or liveness is unavailable. The reason names the missing fact. It is never "hung". |
+| `stalled?`| Every live worker has had no recorded activity for the named 15m window **since its task was assigned**, every worker's own process is confirmed alive, and no wait or fresh process pulse explains the silence. With complete evidence and no message rows at all, a known assignment at or beyond 15m and an alive child still support this word. The question mark is deliberate: a display word, not a verdict. A missing assignment or capped message baseline is `unknown`, never `stalled?`. |
+| `reading` | Recent activity, and the last 60m holds only read-type calls: reads above zero and write, command, delegation and other all exactly zero. Existing calls are described, not productivity. |
+| `slow`    | Recent activity plus a confirmed model step at or beyond one 30s watchdog tick, or the named worker's latest completed result-to-call gap of at least 30s. A display threshold, never a timeout. |
+| `active`  | Recent worker evidence, named by the newest tool and its age or the recorded step when newer. |
+
+Thresholds are named constants: 15m recent-activity window, 30s display tick,
+30m gap window, 60m call-count window and 10m message-count window. Nothing
+here kills, retries, or ends a watch.
+
+### Evidence
+
+- Workers are the distinct bound children of nonterminal tasks in
+  nonterminal roots, including nested owners. A settled task inside a still
+  live root is followed for nested work but is not counted as a live worker.
+- The named worker is the live worker with the newest recorded assistant or
+  tool row (parent pulses, user injections and notices are not evidence).
+  Times come from `max(created_at, updated_at)`. The silence baseline starts at
+  the task node's existing `created_at` (assignment); messages older than that
+  are not post-assignment progress. A fresh child lock mtime pulse on a
+  confirmed-alive worker (read nonblocking and passed to the reducer
+  separately) defeats a stale-message stall.
+- Message counts are new rows of every role in the 10m and 60m windows.
+- Tool counts are distinct issued assistant calls in the hour, by exact name
+  bucket (read, write, command, delegation, other). Attempted calls count;
+  error results still count. Unlisted names are `other`.
+- A finished assistant step whose issued call has no later result row is an
+  outstanding-tool wait (`command awaiting result`), not evidence of model
+  work; canceled calls are never outstanding.
+- Gaps pair the last result of one step's parallel calls with the first
+  issued call of the next step. Both endpoints must be inside 30m, the
+  interval must contain only that step's tool results (call ids can repeat
+  across steps), canceled steps are excluded, and an unfinished or
+  unstamped interval is unknown rather than zero.
+
+### Caps and unknown
+
+The reader is bounded before aggregation: depth 16, 256 batch rows, 64
+hierarchy rows, 64 workers, 512 message rows per worker, 4,096 message rows
+overall, a shared 4,500-row rollup budget and 4 MiB of projected part bytes.
+These are cost limits. Hitting one marks the affected field unknown: null in
+JSON, `unknown` in text, never an exact zero and never "reading only". When
+membership is incomplete, `live`, the message counts, the call mix and the gap
+fields are all unknown/null; a complete read with no assigned workers reports
+state `unknown` and an exact `live` of 0.
+
+`alive` is `true` or `false` only from a separately sourced, nonblocking probe
+of that child session's own lock. An absent, released or unreadable lock means
+`alive: "unknown"`; a live batch host does not prove its child is in a turn.
+
+### Stamps
+
+New rows stamp `issued_at` when a tool call is delivered and `result_at` when
+its result is stored. `last_tool.basis` is `issued` for a stamped call and
+`recorded` for a legacy row's message time. Gaps between two steps need both
+stamps; without them the gap is unknown, never derived from message spacing.
+No backfill is performed.
+
+### Surfaces
+
+`rush sessions status` prints `<label>: <reason>` — `waiting` for the
+waiting, active, reading and slow words, while `stalled?` and `unknown` name
+themselves — plus one worker line and one descendants line; the same object is
+additive `delegation_activity` in `--json`. `rush sessions list` appends ` · <word> <age>` to the existing
+STATUS column without changing its meaning. `rush sessions watch` prints the
+reason to stderr on attach and only when (state, worker, wait kind) changes,
+refreshing at most once per 30s tick.
+
 ## What this does NOT prove
 
 - A recorded `ended_reason` is a database fact, **not** proof that a process

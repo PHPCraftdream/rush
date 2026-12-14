@@ -27,7 +27,7 @@ const EvidenceHeldRootsQuery = `
 // EvidenceHierarchyQuery seeks one batch node's children through the parent
 // index, in task ordinal order.
 const EvidenceHierarchyQuery = `
-	SELECT node_id, parent_id, kind, state, child_session_id
+	SELECT node_id, parent_id, kind, state, child_session_id, created_at
 	FROM batch_nodes INDEXED BY idx_batch_nodes_parent
 	WHERE root_id = ? AND parent_id = ?
 	ORDER BY ordinal, node_id
@@ -76,12 +76,13 @@ const EvidenceMessagePageQuery = `
 // an oversized parts value before it reaches Go.
 const EvidenceLatestAssistantMessageQuery = `
 	SELECT id, role, created_at, updated_at, finished_at,
-	       is_summary_message, origin, notice_kind, parts_len,
+	       is_summary_message, origin, notice_kind, parts_len, rid,
 	       CASE WHEN parts_len <= ? THEN parts END AS parts
 	FROM (
 		SELECT id, role, created_at, updated_at, finished_at,
 		       is_summary_message, origin, notice_kind,
 		       length(CAST(parts AS BLOB)) AS parts_len,
+		       rowid AS rid,
 		       parts
 		FROM messages
 		WHERE session_id = ? AND role = 'assistant' AND is_summary_message = 0
@@ -139,7 +140,7 @@ func (w *evidenceWalk) readHierarchy(ctx context.Context, rootID, parentID strin
 		seen++
 		var row hierarchyRow
 		var parentID, childSessionID sql.NullString
-		if err := rows.Scan(&row.nodeID, &parentID, &row.kind, &row.state, &childSessionID); err != nil {
+		if err := rows.Scan(&row.nodeID, &parentID, &row.kind, &row.state, &childSessionID, &row.createdAt); err != nil {
 			return out, overflow, seen, err
 		}
 		row.parentID = parentID.String
@@ -224,7 +225,7 @@ func scanLatestAssistantRow(scan func(...any) error) (messageRow, error) {
 	var summary int
 	var parts sql.NullString
 	if err := scan(&row.id, &row.role, &row.createdAt, &row.updatedAt, &finished,
-		&summary, &row.origin, &row.noticeKind, &row.partsLen, &parts); err != nil {
+		&summary, &row.origin, &row.noticeKind, &row.partsLen, &row.sortRowID, &parts); err != nil {
 		return messageRow{}, err
 	}
 	row.finishedAt = finished.Int64
@@ -245,6 +246,7 @@ type partProjection struct {
 		ToolCallID string `json:"tool_call_id"`
 		Finished   bool   `json:"finished"`
 		Partial    bool   `json:"partial"`
+		Reason     string `json:"reason"`
 		IssuedAt   int64  `json:"issued_at"`
 		ResultAt   int64  `json:"result_at"`
 		StartedAt  int64  `json:"started_at"`
@@ -272,6 +274,7 @@ func projectEvidenceParts(raw string) ([]EvidencePart, bool) {
 			part.ResultAt = wrapper.Data.ResultAt
 		case "finish":
 			part.Partial = wrapper.Data.Partial
+			part.FinishReason = wrapper.Data.Reason
 		case "reasoning":
 			part.ReasoningStartedAt = wrapper.Data.StartedAt
 			part.ReasoningFinishedAt = wrapper.Data.FinishedAt

@@ -133,3 +133,37 @@ func TestReadDelegationEvidence_DanglingWorkerChild(t *testing.T) {
 		"one existence row for each distinct child plus the other bounded reads are charged")
 	require.Equal(t, EvidenceWorkerCap-2, walk.budget.workers)
 }
+
+// TestReadDelegationEvidence_CarriesRowIDForOrdering pins that both the page
+// and the separate newest-assistant query project SQLite rowid into evidence.
+func TestReadDelegationEvidence_CarriesRowIDForOrdering(t *testing.T) {
+	conn := evidenceDB(t)
+	ids := []string{"call-uuid-z", "result-uuid-a", "assistant-latest"}
+	roles := []string{"assistant", "tool", "assistant"}
+	times := []int64{10, 10, 20}
+	for i, id := range ids {
+		insertMessage(t, conn, id, "worker-a", roles[i], times[i], times[i], "[]")
+	}
+	wantRowID := map[string]int64{}
+	for _, id := range ids {
+		var rowID int64
+		require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT rowid FROM messages WHERE id = ?`, id).Scan(&rowID))
+		wantRowID[id] = rowID
+	}
+	walk := evidenceWalkWithLimits(t, conn, EvidenceRollupRowCap, EvidencePartByteCap)
+	worker := &EvidenceWorker{SessionID: "worker-a"}
+	walk.readWorkerMessages(t.Context(), worker)
+	require.Len(t, worker.Messages, 3)
+	byID := map[string]EvidenceMessage{}
+	for _, msg := range worker.Messages {
+		byID[msg.ID] = msg
+		require.Equal(t, wantRowID[msg.ID], msg.RowID, "message %s must carry its rowid", msg.ID)
+	}
+	require.Greater(t, byID["result-uuid-a"].RowID, byID["call-uuid-z"].RowID,
+		"rowid, not UUID order, gives the same-second call/result order")
+	latest, err := walk.readLatestAssistant(t.Context(), "worker-a")
+	require.NoError(t, err)
+	require.Equal(t, "assistant-latest", latest.id)
+	require.Equal(t, wantRowID["assistant-latest"], latest.sortRowID,
+		"the separate newest-assistant query must carry rowid")
+}

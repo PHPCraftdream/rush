@@ -130,14 +130,14 @@ func sessionsWatchCmdRun(cmd *cobra.Command, args []string) error {
 		sessionID = picked
 	}
 
-	return liveTailSession(ctx, a, sessionID, interval)
+	return liveTailSession(ctx, a, obs, dataDir, sessionID, interval)
 }
 
 // liveTailSession prints every existing message in a session and then
 // polls for new messages until the session ends. See the command Long
 // description for the end-detection signals. On exit it prints a final
 // summary block (duration, cost, tokens, ended_reason).
-func liveTailSession(ctx context.Context, a *app.App, sessionID string, interval time.Duration) error {
+func liveTailSession(ctx context.Context, a *app.App, obs *sessobs.Observer, dataDir, sessionID string, interval time.Duration) error {
 	if interval <= 0 {
 		interval = time.Second
 	}
@@ -183,6 +183,7 @@ func liveTailSession(ctx context.Context, a *app.App, sessionID string, interval
 	sawLiveLock := false
 	warnedWaiting := false
 	workNoted := "" // last live-work note printed (one line per change)
+	var activityLoop watchActivityLoop
 
 	for {
 		// Ctrl+C wins over everything. fang wraps the root command's
@@ -207,7 +208,13 @@ func liveTailSession(ctx context.Context, a *app.App, sessionID string, interval
 			fmt.Fprintf(os.Stderr, "(between turns — %s; still watching)\n", st.liveWork)
 			workNoted = st.liveWork
 		}
+		// One summary per attach and 30s tick; age-only changes never repeat.
 		tickAt := time.Now()
+		if line := activityLoop.refresh(tickAt, func() *sesskit.DelegationActivity {
+			return watchDelegationActivity(ctx, a, obs, dataDir, sessionID)
+		}); line != "" {
+			fmt.Fprint(os.Stderr, line)
+		}
 		lastActivityAge := time.Duration(0)
 		if st.lastActivity > 0 {
 			lastActivityAge = tickAt.Sub(time.Unix(st.lastActivity, 0))

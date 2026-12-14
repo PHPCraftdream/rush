@@ -10,12 +10,16 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
+	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -767,4 +771,64 @@ func TestReadDelegationEvidence_SingleSnapshotTransaction(t *testing.T) {
 	require.Equal(t, 1, begins, "the reader must begin exactly one snapshot transaction")
 	require.Empty(t, outside, "no reader query may run outside that transaction")
 	require.Greater(t, inside, 0, "the reader's queries must actually use the transaction")
+}
+
+// TestReadDelegationEvidence_WorkerAssignedAt proves the task node's existing
+// created_at is projected as the assignment baseline.
+func TestReadDelegationEvidence_WorkerAssignedAt(t *testing.T) {
+	t.Parallel()
+	conn := evidenceDB(t)
+	insertRootRow(t, conn, "owner", "root", "call", "running")
+	insertNode(t, conn, "owner", "root", "task", "root", "task", "running", "child", 1)
+	_, err := conn.ExecContext(t.Context(), `UPDATE batch_nodes SET created_at = 12345 WHERE node_id = 'task'`)
+	require.NoError(t, err)
+	ev := ReadDelegationEvidence(t.Context(), evidenceObserver(conn), []string{"owner"})["owner"]
+	require.Len(t, ev.Roots, 1)
+	require.Len(t, ev.Roots[0].Workers, 1)
+	require.EqualValues(t, 12345, ev.Roots[0].Workers[0].AssignedAt)
+}
+
+// TestReadDelegationEvidence_AssignedAtOnlyFromLiveLinks pins that a later
+// terminal duplicate link cannot reset a live worker's assignment baseline.
+func TestReadDelegationEvidence_AssignedAtOnlyFromLiveLinks(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		liveOrdinal    int
+		settledOrdinal int
+	}{
+		{"live first, terminal second", 1, 2},
+		{"terminal first, live second", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conn := evidenceDB(t)
+			insertRootRow(t, conn, "owner", "root", "call", "running")
+			insertNode(t, conn, "owner", "root", "live-task", "root", "task", "running", "child", tc.liveOrdinal)
+			insertNode(t, conn, "owner", "root", "settled-task", "root", "task", "completed", "child", tc.settledOrdinal)
+			_, err := conn.ExecContext(t.Context(), `
+				UPDATE batch_nodes SET created_at = 100 WHERE node_id = 'live-task';
+				UPDATE batch_nodes SET created_at = 200 WHERE node_id = 'settled-task'`)
+			require.NoError(t, err)
+			ev := ReadDelegationEvidence(t.Context(), evidenceObserver(conn), []string{"owner"})["owner"]
+			require.Len(t, ev.Roots, 1)
+			require.Len(t, ev.Roots[0].Workers, 1)
+			require.Equal(t, "running", ev.Roots[0].Workers[0].NodeState)
+			require.EqualValues(t, 100, ev.Roots[0].Workers[0].AssignedAt)
+		})
+	}
+}
+
+// TestDelegationWorkerPulses reads the nonblocking lock mtime pulse.
+func TestDelegationWorkerPulses(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := sessionlock.SessionLockPath(dir, "worker-pulse")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte("1234\n"), 0o644))
+	want := time.Unix(1_700_000_000, 0)
+	require.NoError(t, os.Chtimes(path, want, want))
+	got := DelegationWorkerPulses(dir, []string{"worker-pulse", "missing"})
+	require.Equal(t, want.Unix(), got["worker-pulse"])
+	require.NotContains(t, got, "missing")
 }
