@@ -567,6 +567,9 @@ func (e *CloseTimeoutError) Is(target error) bool { return target == ErrCloseTim
 
 // Reserved runtime machine codes. A raw code from an executor that equals one
 // of these is replaced by CodeInvalid before it reaches the engine.
+// CodeEffectUnknown is an additive result code: interrupted state, allowed cause.
+const CodeEffectUnknown = "effect_unknown"
+
 const (
 	CodeStartFailed          = "start_failed"
 	CodeStartNilExecution    = "start_nil_execution"

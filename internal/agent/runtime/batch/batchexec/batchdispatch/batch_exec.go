@@ -25,6 +25,13 @@ func (e *StartError) Error() string { return e.code + ": " + e.err.Error() }
 func (e *StartError) Code() string  { return e.code }
 func (e *StartError) Unwrap() error { return e.err }
 
+// Guard is the optional durable operation boundary of one start (EFFECT
+// #290). start runs the ordinary prepare/family path with the report function
+// it is given; a nil Guard keeps Start byte-identical to the pre-EFFECT path.
+type Guard func(ctx context.Context, l jobbatch.Launch, report func(jobbatch.Result),
+	start func(func(jobbatch.Result)) (jobbatch.Execution, error),
+) (jobbatch.Execution, error)
+
 // Executor dispatches a launch through typed host adapters.
 type Executor[E, P any] struct {
 	env                E
@@ -34,6 +41,11 @@ type Executor[E, P any] struct {
 	WithLease          func(jobbatch.Execution, func()) jobbatch.Execution
 	StartError         func(string, error) error
 	BindingUnavailable error
+	Guard              Guard
+	// PreExecute runs after the family lookup and Prepare validated the
+	// payload, role and binding, and before the family starts. handled=true
+	// short-circuits the family and returns execution as the accepted result.
+	PreExecute func(ctx context.Context, env E, l jobbatch.Launch, payload P, report func(jobbatch.Result)) (jobbatch.Execution, bool, error)
 }
 
 // LeafFamily starts one kind; a start error means no execution was accepted.
@@ -61,31 +73,55 @@ func NewExecutor[E, P any](
 var _ jobbatch.Executor = Executor[struct{}, struct{}]{}
 
 func (e Executor[E, P]) Start(ctx context.Context, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
-	family, ok := e.Family(l.Task.Kind)
-	if !ok {
-		return nil, e.StartError(CodeUnknownKind, errors.New("no family for kind"))
-	}
-	payload, release, err := e.Prepare(ctx, e.env, l.Task.Payload)
-	if err != nil {
-		return nil, err
-	}
-	execution, err := family(ctx, e.env, l, payload, report)
-	if err != nil || execution == nil {
-		if release != nil {
-			release()
+	start := func(report func(jobbatch.Result)) (jobbatch.Execution, error) {
+		family, ok := e.Family(l.Task.Kind)
+		if !ok {
+			return nil, e.StartError(CodeUnknownKind, errors.New("no family for kind"))
 		}
+		payload, release, err := e.Prepare(ctx, e.env, l.Task.Payload)
 		if err != nil {
 			return nil, err
 		}
-		return nil, e.StartError(CodeNoBinding, e.BindingUnavailable)
+		if e.PreExecute != nil {
+			execution, handled, perr := e.PreExecute(ctx, e.env, l, payload, report)
+			if perr != nil {
+				if release != nil {
+					release()
+				}
+				return nil, perr
+			}
+			if handled {
+				if release != nil {
+					release()
+				}
+				if e.DecorateExecution != nil {
+					execution = e.DecorateExecution(execution)
+				}
+				return execution, nil
+			}
+		}
+		execution, err := family(ctx, e.env, l, payload, report)
+		if err != nil || execution == nil {
+			if release != nil {
+				release()
+			}
+			if err != nil {
+				return nil, err
+			}
+			return nil, e.StartError(CodeNoBinding, e.BindingUnavailable)
+		}
+		if e.DecorateExecution != nil {
+			execution = e.DecorateExecution(execution)
+		}
+		if release != nil {
+			execution = e.WithLease(execution, release)
+		}
+		return execution, nil
 	}
-	if e.DecorateExecution != nil {
-		execution = e.DecorateExecution(execution)
+	if e.Guard == nil {
+		return start(report)
 	}
-	if release != nil {
-		execution = e.WithLease(execution, release)
-	}
-	return execution, nil
+	return e.Guard(ctx, l, report, start)
 }
 
 func LeafLookupID(registryID, sessionID string) string {

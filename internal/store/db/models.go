@@ -45,6 +45,69 @@ type BatchControlRequest struct {
 	RunnerID       string        `json:"runner_id"`
 }
 
+type BatchDelegationJoin struct {
+	OwnerSessionID            string         `json:"owner_session_id"`
+	AssistantMessageID        string         `json:"assistant_message_id"`
+	ToolCallID                string         `json:"tool_call_id"`
+	RootID                    string         `json:"root_id"`
+	NodeID                    string         `json:"node_id"`
+	LogicalToken              int64          `json:"logical_token"`
+	CallPosition              int64          `json:"call_position"`
+	ChildSessionID            string         `json:"child_session_id"`
+	ChildRootID               string         `json:"child_root_id"`
+	HistoryCursor             int64          `json:"history_cursor"`
+	DeliveryReceiptMessageID  sql.NullString `json:"delivery_receipt_message_id"`
+	DeliveryRevision          sql.NullInt64  `json:"delivery_revision"`
+	ReceiptAssistantMessageID sql.NullString `json:"receipt_assistant_message_id"`
+	ReceiptToolCallID         sql.NullString `json:"receipt_tool_call_id"`
+	ReceiptCallPosition       sql.NullInt64  `json:"receipt_call_position"`
+	CreatedAt                 int64          `json:"created_at"`
+}
+
+type BatchEffectDecision struct {
+	RootID           string `json:"root_id"`
+	NodeID           string `json:"node_id"`
+	LogicalToken     int64  `json:"logical_token"`
+	StepOrdinal      int64  `json:"step_ordinal"`
+	OperationOrdinal int64  `json:"operation_ordinal"`
+	DecisionID       string `json:"decision_id"`
+	DecisionKind     string `json:"decision_kind"`
+	AdapterName      string `json:"adapter_name"`
+	AdapterVersion   string `json:"adapter_version"`
+	CreatedAt        int64  `json:"created_at"`
+}
+
+type BatchEffectOperation struct {
+	RootID           string         `json:"root_id"`
+	NodeID           string         `json:"node_id"`
+	OwnerSessionID   string         `json:"owner_session_id"`
+	LogicalToken     int64          `json:"logical_token"`
+	StepOrdinal      int64          `json:"step_ordinal"`
+	OperationOrdinal int64          `json:"operation_ordinal"`
+	PlanDigest       string         `json:"plan_digest"`
+	InputDigest      string         `json:"input_digest"`
+	AdapterName      string         `json:"adapter_name"`
+	AdapterVersion   string         `json:"adapter_version"`
+	IdempotencyKey   string         `json:"idempotency_key"`
+	State            string         `json:"state"`
+	RetryCount       int64          `json:"retry_count"`
+	ResultJson       sql.NullString `json:"result_json"`
+	CreatedAt        int64          `json:"created_at"`
+	UpdatedAt        int64          `json:"updated_at"`
+}
+
+type BatchEffectStep struct {
+	RootID         string `json:"root_id"`
+	NodeID         string `json:"node_id"`
+	OwnerSessionID string `json:"owner_session_id"`
+	LogicalToken   int64  `json:"logical_token"`
+	StepOrdinal    int64  `json:"step_ordinal"`
+	PlanDigest     string `json:"plan_digest"`
+	Budget         int64  `json:"budget"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
+}
+
 type BatchLogicAddDeltum struct {
 	RootID         string `json:"root_id"`
 	OwnerSessionID string `json:"owner_session_id"`

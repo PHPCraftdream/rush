@@ -30,8 +30,6 @@ import (
 
 type batchAgentRunRequest = state.RunRequest[*batchLeafPolicyContext, BatchWorkIngress]
 
-// Root compatibility aliases for the 2026-12-01 W152 slice (batch_exec.go
-// moved to batchexec; these keep every root caller source-compatible).
 type (
 	batchLeafPayload       = batchexec.LeafPayload
 	batchLeafTimeoutSpec   = batchexec.LeafTimeoutSpec
@@ -43,15 +41,11 @@ type (
 	batchShellFamily       = batchexec.ShellFamily
 )
 
-// newBatchExecutor keeps the historical root constructor signature; the body
-// moved to batchexec.NewExecutor. It stamps the injected host port set onto
-// the env (no package-global host var in the child).
 func newBatchExecutor(env batchLeafEnv, families map[string]batchLeafFamily) *batchExecutor {
 	env.Ports = leafHostPorts()
 	return batchexec.NewExecutor(env, families)
 }
 
-// leafHostPorts builds the host capability set consumed through env.Ports.
 func leafHostPorts() batchexec.LeafPorts {
 	return batchexec.LeafPorts{
 		ValidateAgentRoleInput:     validateAgentRoleInput,
@@ -74,13 +68,11 @@ func leafHostPorts() batchexec.LeafPorts {
 	}
 }
 
-// outputCacheOf unwraps the host output cache from the child OutputStore port.
 func outputCacheOf(store batchexec.OutputStore) *batchOutputCache {
 	cache, _ := store.(*batchOutputCache)
 	return cache
 }
 
-// diskRegistryOf unwraps the host registry from the child port value.
 func diskRegistryOf(reg batchexec.DiskBindingRegistry) *DiskProviderRegistry {
 	m, _ := reg.(*DiskProviderRegistry)
 	return m
@@ -527,7 +519,7 @@ type batchGenericFamily struct{}
 
 func newBatchGenericFamily() batchLeafFamily { return batchGenericFamily{} }
 
-func (batchGenericFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+func validateGenericStart(ctx context.Context, env batchLeafEnv, p batchLeafPayload) (fantasy.AgentTool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -557,6 +549,22 @@ func (batchGenericFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return leaf, nil
+}
+
+func batchValidateReceiver(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload) error {
+	if l.Task.Kind == batchdispatch.KindGeneric || l.Task.Kind == batchdispatch.KindMCP {
+		_, err := validateGenericStart(context.WithoutCancel(ctx), env, p)
+		return err
+	}
+	return nil
+}
+
+func (batchGenericFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatch.Launch, p batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+	leaf, err := validateGenericStart(ctx, env, p)
+	if err != nil {
 		return nil, err
 	}
 	runCtx, cancel := context.WithCancel(context.Background())

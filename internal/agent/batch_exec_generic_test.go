@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	modelmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -331,4 +333,111 @@ type batchGenericExecution struct {
 func (e *batchGenericExecution) run(ctx context.Context, tool fantasy.AgentTool, call fantasy.ToolCall, report func(jobbatch.Result)) {
 	e.GenericExecution = batchexec.NewGeneric(e.cancel, batchExecutionOutput(e.cache, e.nodeID, e.rootID, batchmeta.OutputCursorClamp))
 	e.Run(ctx, tool, call, report)
+}
+
+type receiverLedger struct {
+	mu        sync.Mutex
+	unknown   bool
+	decisions int
+	recorded  *jobbatch.Result
+}
+
+func (l *receiverLedger) PrepareEffect(_ context.Context, op resume.Operation) (resume.EffectRecord, error) {
+	return resume.EffectRecord{Operation: op, State: resume.EffectPrepared}, nil
+}
+func (l *receiverLedger) DispatchEffect(context.Context, resume.Operation) error { return nil }
+func (l *receiverLedger) RecordEffect(_ context.Context, _ resume.Operation, r jobbatch.Result) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.recorded = &r
+	return nil
+}
+
+func (l *receiverLedger) RecordEffectUnknown(_ context.Context, op resume.Operation) (resume.EffectRecord, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.unknown = true
+	l.decisions++
+	return resume.EffectRecord{Operation: op, State: resume.EffectUnknown, DecisionID: "decision"}, nil
+}
+
+func (l *receiverLedger) ReconcileEffect(context.Context, resume.Operation, jobbatch.Result) error {
+	return nil
+}
+
+func (l *receiverLedger) RetryEffect(context.Context, resume.Operation) error { return nil }
+
+func (l *receiverLedger) RecordStepPlanWithJoins(context.Context, resume.StepPlanRecord, []resume.Join) ([]resume.JoinRecord, error) {
+	return nil, nil
+}
+
+func (l *receiverLedger) RecordJoin(_ context.Context, j resume.Join) (resume.JoinRecord, error) {
+	return resume.JoinRecord{Join: j}, nil
+}
+
+func (l *receiverLedger) DeliverJoin(context.Context, resume.JoinKey, string, int64, resume.JoinKey) (bool, error) {
+	return false, nil
+}
+
+func TestBatchGenericReceiverValidationBeforeCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		resolve     bool
+		cancelled   bool
+		wantCalls   int
+		wantUnknown bool
+	}{
+		{"unresolved-never-calls-receiver", false, false, 0, false},
+		{"cancelled-context-observed", true, true, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ledger := &receiverLedger{}
+			registry := batchexec.NewAdapterRegistry()
+			calls := 0
+			var sawErr error
+			require.NoError(t, registry.Register(batchexec.AdapterRegistration{
+				Family: batchdispatch.KindGeneric, Tool: "view", Version: batchexec.BuiltinAdapterVersion, Replay: batchexec.EffectReceiverDedup,
+				Lookup: func(context.Context, string, string) (jobbatch.Result, bool, error) {
+					return jobbatch.Result{}, false, nil
+				},
+				Execute: func(ctx context.Context, _, _ string) (jobbatch.Result, error) {
+					calls++
+					sawErr = ctx.Err()
+					return jobbatch.Result{}, errors.New("receiver failed")
+				},
+				Retry: func(context.Context, string, string) (jobbatch.Result, error) {
+					return jobbatch.Result{}, errors.New("no retry")
+				},
+			}))
+			env := batchLeafEnv{Effects: batchexec.NewEffectGate(ledger, registry)}
+			env.Leaves = func(string) (*toolwrap.PolicyLeafRegistry, error) {
+				if !tc.resolve {
+					return nil, errors.New("pinned leaf unavailable")
+				}
+				return newTestPolicyLeafRegistry(map[string]testPolicyLeaf{"view": {Tool: &batchGenericTestTool{name: "view", run: func(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+					return fantasy.NewTextResponse("ok"), nil
+				}}}}), nil
+			}
+			env.ValidateReceiver = func(ctx context.Context, l jobbatch.Launch, p batchLeafPayload) error {
+				return batchValidateReceiver(ctx, env, l, p)
+			}
+			e := newBatchExecutor(env, map[string]batchLeafFamily{batchdispatch.KindGeneric: newBatchGenericFamily()})
+			payload, err := json.Marshal(batchLeafPayload{Tool: "view", ToolCallID: "call", SessionID: "owner", Input: json.RawMessage(`{}`)})
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			_, _ = e.Start(ctx, jobbatch.Launch{Task: jobbatch.TaskSpec{Kind: batchdispatch.KindGeneric, Payload: payload}}, func(jobbatch.Result) {})
+			require.Equal(t, tc.wantCalls, calls)
+			require.Equal(t, tc.wantUnknown, ledger.unknown)
+			if tc.cancelled {
+				require.ErrorIs(t, sawErr, context.Canceled)
+			}
+			if !tc.resolve {
+				require.NotNil(t, ledger.recorded, "an unresolved leaf is a definitive refused start")
+			}
+		})
+	}
 }
