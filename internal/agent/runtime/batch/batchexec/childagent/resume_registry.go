@@ -205,6 +205,92 @@ func (r *ResumeRegistry) releaseLocked(entry *ResumeEntry) {
 	}
 }
 
+// ProbeVerdict classifies one non-mutating exact-answer probe (RE part B,
+// task #412). Unlike Resolve, a Probe NEVER attaches a resumed token, never
+// deletes an entry and never releases a hold: it is a pure read.
+type ProbeVerdict uint8
+
+const (
+	// ProbeReady: the entry matches the presented address exactly and its
+	// held park hold is armed; the detached snapshot carries the drive facts.
+	ProbeReady ProbeVerdict = iota
+	// ProbeNone: no entry for (root, node). For an exact accept this is
+	// RETRYABLE not-ready: a notice seen before the watcher's P registration
+	// lands here — never a live fallback.
+	ProbeNone
+	// ProbeNotReady: an entry exists but its held park scope is missing or
+	// its hold is not armed (e.g. not yet reattached). Retryable, like
+	// ProbeNone; never a live fallback.
+	ProbeNotReady
+	// ProbeMismatch: an entry exists but disagrees with the address (owner,
+	// original question token/sequence, child, route revision or park
+	// depth). Refusal — the answer must never drive a different question.
+	ProbeMismatch
+)
+
+// ProbeSnapshot is the DETACHED copy of one entry's drive facts. The Scope
+// pointer is deliberately NOT copied: consumers never deliver through it —
+// the drive crosses the injected ParkPort only.
+type ProbeSnapshot struct {
+	Owner          string
+	Root, Node     string
+	QuestionToken  int64
+	Seq            int64
+	ChildSessionID string
+	RouteRevision  int64
+	ResumedToken   uint64
+	Consumed       bool
+	// ParkDepth is the armed held park depth of the entry's ORIGINAL scope
+	// (0 with ParkArmed=false when the hold is not armed).
+	ParkDepth  int
+	ParkArmed  bool
+	ToolCallID string
+}
+
+// Probe compares the presented exact address against the registry entry
+// WITHOUT mutating anything (Resolve mutates, HeldScope ignores owner and is
+// NOT authorization). owner, root, node, the ORIGINAL token (QuestionToken)
+// and sequence, child, route revision AND the armed held park depth are all
+// compared; any disagreement is ProbeMismatch. Detached snapshot returned
+// only with ProbeReady.
+func (r *ResumeRegistry) Probe(owner, root, node string, token, seq int64, child string, routeRevision int64, depth int) (*ProbeSnapshot, ProbeVerdict) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.entries[keyOf(root, node)]
+	if !ok {
+		return nil, ProbeNone
+	}
+	switch {
+	case entry.Owner != owner, entry.QuestionToken != token, entry.Seq != seq,
+		entry.ChildSessionID != child, entry.RouteRevision != routeRevision:
+		return nil, ProbeMismatch
+	case entry.Scope == nil:
+		return nil, ProbeNotReady
+	}
+	depthArmed := false
+	var armedDepth int
+	if depth, ok := entry.Scope.HeldDepth(); ok {
+		depthArmed, armedDepth = true, depth
+	}
+	if !depthArmed {
+		return nil, ProbeNotReady // entry registered, hold not (yet) armed
+	}
+	if armedDepth != depth {
+		// The answer addresses exactly the HELD depth; a different depth is
+		// a different question frame.
+		return nil, ProbeMismatch
+	}
+	snap := &ProbeSnapshot{
+		Owner: entry.Owner, Root: entry.Root, Node: entry.Node,
+		QuestionToken: entry.QuestionToken, Seq: entry.Seq,
+		ChildSessionID: entry.ChildSessionID, RouteRevision: entry.RouteRevision,
+		ResumedToken: entry.ResumedToken, Consumed: entry.Consumed,
+		ParkDepth: armedDepth, ParkArmed: true,
+		ToolCallID: entry.ToolCallID,
+	}
+	return snap, ProbeReady
+}
+
 // FailStale is the caller-driven stale refusal path (C-transaction
 // exhaustion): the hold is released and the entry removed — no stranded
 // hold, and the Start fails closed.
