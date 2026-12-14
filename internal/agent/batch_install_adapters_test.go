@@ -464,7 +464,6 @@ func TestBatchUnknownEffectStartPersistsInterrupted(t *testing.T) {
 }
 
 func TestBatchInstallEffectLedgerRefusesCustomExecutor(t *testing.T) {
-	t.Parallel()
 	t.Run("nil-gate-custom-executor-still-installs", func(t *testing.T) {
 		store, conn, ctx := newTestBatchStore(t)
 		_, err := InstallBatchRuntimeDeferred(ctx, installTestDeps(t, store, conn, "ok"))
