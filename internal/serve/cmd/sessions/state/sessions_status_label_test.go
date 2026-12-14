@@ -17,6 +17,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
@@ -272,4 +273,157 @@ func TestSessionsListJSONStatusAnnotatesRecordedEndUnderLiveWork(t *testing.T) {
 		}
 	}
 	require.True(t, found, "the seeded session must be listed")
+}
+
+// TestRenderDelegationActivity_UnknownCounts pins that incomplete membership
+// renders unknown live/message/call/gap fields and JSON nulls, never zero or
+// "none".
+func TestRenderDelegationActivity_UnknownCounts(t *testing.T) {
+	t.Parallel()
+	ev := sesskit.DelegationEvidence{
+		Owner:    "owner",
+		Complete: false,
+		Unknown:  []string{sesskit.EvidenceUnknownHierarchyRows},
+	}
+	act := sesskit.ReduceDelegationActivity(sesskit.DelegationActivityInput{
+		Evidence: ev,
+		Now:      2_000_000_000,
+	})
+	require.False(t, act.Complete, "incomplete evidence is never complete")
+	for _, field := range []string{"hierarchy_rows", "messages", "calls_60m", "gap_30m"} {
+		require.Contains(t, act.UnknownFields, field)
+	}
+	var buf bytes.Buffer
+	renderDelegationActivity(&buf, &act)
+	want := "unknown: evidence incomplete: hierarchy_rows\n" +
+		"worker: (none)\n" +
+		"descendants: unknown live / (unknown) total; messages 10m/60m: unknown/unknown; calls 60m: unknown; gap 30m last/max: unknown/unknown\n"
+	require.Equal(t, want, buf.String())
+	raw, err := json.Marshal(&act)
+	require.NoError(t, err)
+	for _, field := range []string{`"live":null`, `"messages_10m":null`, `"messages_60m":null`, `"calls_60m":null`, `"last_gap_30m_s":null`, `"max_gap_30m_s":null`} {
+		require.Contains(t, string(raw), field)
+	}
+}
+
+// End-to-end renderer test for legacy delegation evidence: a tool result
+// stored without result_at must reach the real status renderer as an unknown
+// 30m gap, never as "none", and must keep the summary incomplete.
+// TestSessionsStatusReport_LegacyUnstampedGapRendersUnknown builds the legacy
+// evidence by hand, reduces it, and renders the real sessionStatusReport.
+func TestSessionsStatusReport_LegacyUnstampedGapRendersUnknown(t *testing.T) {
+	t.Parallel()
+	const now = int64(2_000_000_000)
+	worker := sesskit.EvidenceWorker{
+		SessionID: "w1", NodeState: "running", AssignedAt: 1, Complete: true,
+		Messages: []sesskit.EvidenceMessage{
+			{
+				ID: "a1", Role: "assistant", CreatedAt: now - 320, UpdatedAt: now - 320,
+				FinishedAt: now - 320, HasFinishedAt: true,
+				Parts: []sesskit.EvidencePart{{Kind: "tool_call", ToolName: "view", CallID: "c1", Finished: true, IssuedAt: now - 320}},
+			},
+			{
+				ID: "t1", Role: "tool", CreatedAt: now - 300, UpdatedAt: now - 300,
+				// Legacy row: result_at was never stamped (zero).
+				Parts: []sesskit.EvidencePart{{Kind: "tool_result", CallID: "c1", ResultAt: 0}},
+			},
+			{
+				ID: "a2", Role: "assistant", CreatedAt: now - 50, UpdatedAt: now - 50,
+				FinishedAt: now - 50, HasFinishedAt: true,
+				Parts: []sesskit.EvidencePart{{Kind: "tool_call", ToolName: "edit", CallID: "c2", Finished: true, IssuedAt: now - 50}},
+			},
+			{
+				ID: "t2", Role: "tool", CreatedAt: now - 50, UpdatedAt: now - 50,
+				Parts: []sesskit.EvidencePart{{Kind: "tool_result", CallID: "c2", ResultAt: now - 50}},
+			},
+		},
+	}
+	ev := sesskit.DelegationEvidence{
+		Owner: "owner",
+		Roots: []sesskit.DelegationRootEvidence{{
+			RootID: "root", State: "running", Workers: []sesskit.EvidenceWorker{worker}, Complete: true,
+		}},
+		Complete: true,
+	}
+	act := sesskit.ReduceDelegationActivity(sesskit.DelegationActivityInput{
+		Evidence: ev,
+		Now:      now,
+		Alive:    map[string]bool{"w1": true},
+	})
+	require.Contains(t, act.UnknownFields, "gap_30m",
+		"an unstamped legacy result must mark the gap unknown")
+	require.False(t, act.Complete, "unknown gap fields keep the summary incomplete")
+	require.Nil(t, act.LastGap30mS)
+	require.Nil(t, act.MaxGap30mS)
+
+	var buf bytes.Buffer
+	renderSessionsStatusReport(&buf, sessionStatusReport{
+		SessionID:          "session-legacy",
+		DelegationActivity: &act,
+	})
+	require.Contains(t, buf.String(), "gap 30m last/max: unknown/unknown",
+		"the real renderer must print unknown, never none, for an unstamped gap")
+}
+
+// TestSessionsStatusJSON_DelegationActivitySchema pins the additive JSON
+// object, including its unknown shape, and that every existing key survives.
+func TestSessionsStatusJSON_DelegationActivitySchema(t *testing.T) {
+	t.Parallel()
+
+	rep := sessionStatusReport{
+		SessionID: "unknown-shape",
+		Phase:     "waiting",
+		Process:   sessionStatusProcess{Alive: "unknown", Evidence: "no probe"},
+		Children:  sessionStatusChildren{Live: 1},
+		Batch:     sessionStatusBatch{Terminal: false},
+		Sources:   []string{"session_db", "delegation_evidence"},
+		DelegationActivity: &sesskit.DelegationActivity{
+			State:         sesskit.DelegationUnknown,
+			Reason:        "evidence incomplete: message_rows",
+			Complete:      false,
+			Live:          statusIntPtr(1),
+			UnknownFields: []string{"message_rows"},
+			Worker: &sesskit.DelegationActivityWorker{
+				ID: "child", Hash: "12345678", Phase: "unknown", Alive: "unknown",
+				ModelStep: &sesskit.DelegationModelStep{State: "unknown", Seconds: 3},
+			},
+		},
+	}
+	data, err := json.Marshal(rep)
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(data, &got))
+	for _, key := range []string{
+		"session_id", "phase", "process", "last_tool", "model_step",
+		"seconds_since_activity", "children", "batch", "delegation_activity", "sources",
+	} {
+		require.Contains(t, got, key, "existing JSON key must survive")
+	}
+	activity, ok := got["delegation_activity"].(map[string]any)
+	require.True(t, ok)
+	for _, key := range []string{
+		"state", "reason", "complete", "live", "total", "worker",
+		"messages_10m", "messages_60m", "calls_60m", "last_gap_30m_s", "max_gap_30m_s", "unknown_fields",
+	} {
+		require.Contains(t, activity, key)
+	}
+	require.Equal(t, "unknown", activity["state"])
+	require.Equal(t, false, activity["complete"])
+	require.Nil(t, activity["total"], "unknown totals are null, never zero")
+	require.Nil(t, activity["messages_10m"])
+	require.Nil(t, activity["messages_60m"])
+	require.Nil(t, activity["calls_60m"])
+	require.Nil(t, activity["last_gap_30m_s"])
+	require.Nil(t, activity["max_gap_30m_s"])
+	require.Contains(t, activity["unknown_fields"], "message_rows")
+	worker := activity["worker"].(map[string]any)
+	require.Equal(t, "unknown", worker["alive"])
+	require.Nil(t, worker["activity_age_s"])
+	require.Nil(t, worker["last_tool"])
+	require.Equal(t, "unknown", worker["model_step"].(map[string]any)["state"])
+
+	plain, err := json.Marshal(sessionStatusReport{SessionID: "plain"})
+	require.NoError(t, err)
+	require.NotContains(t, string(plain), "delegation_activity",
+		"confirmed nondelegation omits the object")
 }
