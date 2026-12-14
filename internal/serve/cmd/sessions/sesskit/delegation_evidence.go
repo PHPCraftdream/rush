@@ -20,9 +20,13 @@ package sesskit
 import (
 	"context"
 	"database/sql"
+	"os"
 	"sort"
 
+	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
+	"github.com/PHPCraftdream/rush/internal/session"
+	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 )
 
 // Engineering cost caps. These bound the additional read (not just its
@@ -83,19 +87,25 @@ type EvidenceWorker struct {
 	NodeID       string
 	ParentNodeID string
 	NodeState    string
-	Depth        int
-	Messages     []EvidenceMessage
-	Complete     bool
-	Unknown      []string
+	// AssignedAt is the task node's existing created_at (Unix seconds): when
+	// this worker was assigned. 0 means the assignment baseline is unknown.
+	AssignedAt int64
+	Depth      int
+	Messages   []EvidenceMessage
+	Complete   bool
+	Unknown    []string
 }
 
 // EvidenceMessage keeps only timing/identity metadata and a redacted part
 // projection. It has no field capable of carrying text, tool input, tool
 // result bodies or reasoning.
 type EvidenceMessage struct {
-	ID            string
-	Role          string
-	CreatedAt     int64
+	ID        string
+	Role      string
+	CreatedAt int64
+	// RowID is SQLite's monotonic insertion rowid: the reducer orders
+	// same-second rows by (CreatedAt, RowID), never by the non-monotonic ID.
+	RowID         int64
 	UpdatedAt     int64
 	FinishedAt    int64
 	HasFinishedAt bool
@@ -116,6 +126,7 @@ type EvidencePart struct {
 	CallID              string
 	Finished            bool
 	Partial             bool
+	FinishReason        string
 	IssuedAt            int64
 	ResultAt            int64
 	ReasoningStartedAt  int64
@@ -255,6 +266,7 @@ type batchRootRow struct {
 
 type hierarchyRow struct {
 	nodeID, parentID, kind, state, childSessionID string
+	createdAt                                     int64
 }
 
 type messageRow struct {
@@ -497,6 +509,9 @@ func (w *evidenceWalk) addWorker(ctx context.Context, rev *DelegationRootEvidenc
 		if !w.budget.chargeLookup() {
 			addEvidenceUnknown(&rev.Unknown, EvidenceUnknownRollupRows)
 		}
+		if !batchStateTerminal(row.state) && row.createdAt > worker.AssignedAt {
+			worker.AssignedAt = row.createdAt
+		}
 		if batchStateTerminal(worker.NodeState) && !batchStateTerminal(row.state) {
 			worker.NodeState = row.state
 			worker.NodeID = row.nodeID
@@ -510,11 +525,16 @@ func (w *evidenceWalk) addWorker(ctx context.Context, rev *DelegationRootEvidenc
 		return
 	}
 	w.budget.workers--
+	assignedAt := int64(0)
+	if !batchStateTerminal(row.state) {
+		assignedAt = row.createdAt
+	}
 	worker := &EvidenceWorker{
 		SessionID:    row.childSessionID,
 		NodeID:       row.nodeID,
 		ParentNodeID: row.parentID,
 		NodeState:    row.state,
+		AssignedAt:   assignedAt,
 		Depth:        depth,
 	}
 	w.workers[worker.SessionID] = worker
@@ -658,6 +678,7 @@ func (w *evidenceWalk) projectMessage(worker *EvidenceWorker, row messageRow) Ev
 		ID:            row.id,
 		Role:          row.role,
 		CreatedAt:     row.createdAt,
+		RowID:         row.sortRowID,
 		UpdatedAt:     row.updatedAt,
 		FinishedAt:    row.finishedAt,
 		HasFinishedAt: row.hasFinishedAt,
@@ -704,4 +725,47 @@ func (w *evidenceWalk) latestAssistantID(ctx context.Context, worker *EvidenceWo
 		return ""
 	}
 	return id
+}
+
+// DelegationWorkerLiveness reads the separately sourced, nonblocking session
+// lock facts of the named workers. Only a held or dead lock is a liveness
+// fact; an absent, released or unreadable lock leaves the worker out of the
+// map, which the reducer reports as unknown, never dead. A batch host being
+// alive is deliberately not consulted: it does not prove its child is in a
+// turn.
+// DelegationWorkerPulses reads the nonblocking session-lock mtime pulse of
+// each worker. An absent or unreadable lock contributes no pulse.
+func DelegationWorkerPulses(dataDir string, ids []string) map[string]int64 {
+	out := make(map[string]int64, len(ids))
+	for _, id := range ids {
+		st, err := os.Stat(sessionlock.SessionLockPath(dataDir, id))
+		if err == nil {
+			out[id] = st.ModTime().Unix()
+		}
+	}
+	return out
+}
+
+func DelegationWorkerLiveness(ctx context.Context, a *app.App, ids []string) map[string]bool {
+	out := make(map[string]bool, len(ids))
+	if a == nil || len(ids) == 0 {
+		return out
+	}
+	acts, err := a.SessionActivityBatch(ctx, ids)
+	if err != nil {
+		return out
+	}
+	for _, id := range ids {
+		act, ok := acts.ByID[id]
+		if !ok {
+			continue
+		}
+		switch act.Facts.Lock.Kind {
+		case session.LockHeld:
+			out[id] = true
+		case session.LockDead:
+			out[id] = false
+		}
+	}
+	return out
 }

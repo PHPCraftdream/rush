@@ -7,6 +7,11 @@ package sessstate
 // presented (task FIX-STATUS (a)/(c): one source of truth).
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 )
@@ -27,4 +32,32 @@ func endedStatusLabel(reason string) string {
 
 func knownEndedReason(reason string) bool {
 	return sesskit.KnownEndedReason(reason)
+}
+
+func delegationSpan(seconds int64) string {
+	return sesskit.FormatDelegationSpan(time.Duration(seconds) * time.Second)
+}
+
+func delegationCount(n *int) string {
+	if n == nil {
+		return "unknown"
+	}
+	return strconv.Itoa(*n)
+}
+
+func delegationCallMixLine(mix *sesskit.DelegationCallMix) string {
+	if mix == nil {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d read, %d write, %d command, %d delegation, %d other", mix.Read, mix.Write, mix.Command, mix.Delegation, mix.Other)
+}
+
+func delegationGapLine(gap *int64, a *sesskit.DelegationActivity) string {
+	if gap != nil {
+		return delegationSpan(*gap)
+	}
+	if strings.Contains(strings.Join(a.UnknownFields, ","), "gap_30m") {
+		return "unknown"
+	}
+	return "none"
 }
