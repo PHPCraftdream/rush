@@ -3,13 +3,23 @@ package sesslive
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	locks "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live/locks"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	sessview "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/view"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -306,4 +316,183 @@ func splitNonEmptyLines(s string) []string {
 		out = append(out, s[start:])
 	}
 	return out
+}
+
+// Tests for the watch loop's delegation-activity refresh/emit operation.
+// They drive the same watchActivityLoop.refresh the liveTailSession loop
+// calls, injecting tick times and activity outputs, and assert the loop call
+// site itself is wired.
+// TestWatchActivityLoop_RefreshCadenceAndTransitions pins the actual loop
+// operation: one refresh on attach, at most one per 30s tick, one printed
+// line per state/worker/wait-kind transition and never an age-only repeat.
+func TestWatchActivityLoop_RefreshCadenceAndTransitions(t *testing.T) {
+	t.Parallel()
+	start := time.Unix(2_000_000_000, 0)
+	mk := func(state sesskit.DelegationActivityState, worker, wait string, age int64) *sesskit.DelegationActivity {
+		a := &sesskit.DelegationActivity{
+			State:    state,
+			Reason:   fmt.Sprintf("%s %ds", state, age),
+			WaitKind: wait,
+		}
+		a.Worker = &sesskit.DelegationActivityWorker{Hash: worker, ActivityAgeS: &age}
+		return a
+	}
+	// One output item per 30s refresh, starting with the attach at t=0.
+	outputs := []*sesskit.DelegationActivity{
+		mk(sesskit.DelegationActive, "91ad2c07", "tool:read", 6),     // t=0 attach -> line
+		mk(sesskit.DelegationActive, "91ad2c07", "tool:read", 36),    // t=30 age only -> silent
+		mk(sesskit.DelegationStalled, "91ad2c07", "tool:read", 1200), // t=60 state change -> line
+		mk(sesskit.DelegationActive, "deadbeef", "tool:read", 5),     // t=90 worker change -> line
+		mk(sesskit.DelegationActive, "deadbeef", "answer", 5),        // t=120 wait-kind change -> line
+		mk(sesskit.DelegationStalled, "deadbeef", "answer", 1300),    // t=150 state change -> line
+		mk(sesskit.DelegationStalled, "deadbeef", "answer", 1360),    // t=180 age only -> silent
+	}
+	reads := 0
+	read := func() *sesskit.DelegationActivity {
+		require.Less(t, reads, len(outputs), "refresh must not read more than once per 30s tick")
+		a := outputs[reads]
+		reads++
+		return a
+	}
+
+	var loop watchActivityLoop
+	var lines []string
+	for tick := 0; tick <= 36; tick++ { // 5s loop ticks over 180s
+		now := start.Add(time.Duration(tick) * 5 * time.Second)
+		if line := loop.refresh(now, read); line != "" {
+			lines = append(lines, line)
+		}
+		wantReads := 1 + tick*5/30
+		if wantReads > len(outputs) {
+			wantReads = len(outputs)
+		}
+		require.Equal(t, wantReads, reads, "tick %d (t=%ds): refresh cadence", tick, tick*5)
+	}
+	require.Equal(t, len(outputs), reads, "every 30s tick refreshed exactly once")
+	require.Len(t, lines, 5, "attach + state + worker + wait-kind + state transitions only")
+	require.Contains(t, lines[0], "active:", "attach prints the active line")
+	require.Contains(t, lines[1], "stalled?:", "state transition prints stalled?")
+	require.Contains(t, lines[4], "stalled?:", "later state transition prints again")
+}
+
+// TestLiveTailSession_WiresActivityLoopRefresh pins that the production loop
+// in liveTailSession calls watchActivityLoop.refresh with the injected
+// activity read and prints the returned line. Deleting that block fails here.
+func TestLiveTailSession_WiresActivityLoopRefresh(t *testing.T) {
+	t.Parallel()
+	src, err := os.ReadFile("sessions_watch.go")
+	require.NoError(t, err)
+	f, err := parser.ParseFile(token.NewFileSet(), "sessions_watch.go", src, 0)
+	require.NoError(t, err)
+	var body *ast.BlockStmt
+	for _, d := range f.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "liveTailSession" {
+			body = fn.Body
+			break
+		}
+	}
+	require.NotNil(t, body, "liveTailSession must exist in sessions_watch.go")
+	var refreshCall, readCall, printLine bool
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				if id.Name == "activityLoop" && sel.Sel.Name == "refresh" {
+					refreshCall = true
+				}
+				if id.Name == "fmt" && sel.Sel.Name == "Fprint" {
+					for _, arg := range call.Args {
+						if ident, ok := arg.(*ast.Ident); ok && ident.Name == "line" {
+							printLine = true
+						}
+					}
+				}
+			}
+		}
+		if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "watchDelegationActivity" {
+			readCall = true
+		}
+		return true
+	})
+	require.True(t, refreshCall, "liveTailSession must call activityLoop.refresh")
+	require.True(t, readCall, "liveTailSession must pass the activity read to refresh")
+	require.True(t, printLine, "liveTailSession must print the refresh line")
+}
+
+// TestIsSessionFinished_HonorsConfiguredDataDir is the regression test for
+// task #233 finding 3: `sessions watch` used to look for the session lock at
+// filepath.Join(cwd, ".rush", "locks"), ignoring --data-dir / a configured
+// data_directory. The lock lookup now comes from the app's own configuration
+// (App.SessionActivity), so the property is pinned where it lives: an app
+// booted with a data directory outside the cwd must see a live lock seeded
+// ONLY there, and must not report the session finished although its
+// ended_reason is set.
+//
+// The earlier version of this test drove the whole command and cancelled it
+// after 10 s; the watch start grace (watchStartGrace, 15 s) holds a
+// finished-looking session open for just as long when the lock is missed, so
+// that test also passed with the lock lookup pointed at the wrong directory.
+//
+// Revert-check: pointing session.InspectSessionLockFact in
+// internal/app/app_session_activity.go at another directory makes lockAlive
+// false and this test fail.
+func TestIsSessionFinished_HonorsConfiguredDataDir(t *testing.T) {
+	tmp := cmdtest.IsolateConfigEnvForTests(t)
+
+	workDir := t.TempDir()
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(workDir))
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+
+	// Deliberately outside workDir entirely, so filepath.Join(cwd, ".rush")
+	// (the pre-fix hardcoded guess) can never accidentally coincide with it.
+	configuredDataDir := filepath.Join(tmp, "elsewhere-data")
+	cmd := NewSessionsWatchCmd()
+	cmd.Flags().String("data-dir", "", "")
+	cmd.Flags().Bool("debug", false, "")
+	cmd.Flags().StringP("cwd", "c", "", "")
+	require.NoError(t, cmd.Flags().Set("data-dir", configuredDataDir))
+	require.NoError(t, cmd.Flags().Set("cwd", ""))
+
+	ctx := context.Background()
+	cmd.SetContext(ctx)
+
+	built, err := cmdkit.SetupApp(cmd)
+	require.NoError(t, err)
+	require.Equal(t, configuredDataDir, built.Config().Options.DataDirectory,
+		"test setup assumption: resolved DataDirectory must equal the --data-dir we configured")
+	t.Cleanup(func() {
+		dataDir := built.Config().Options.DataDirectory
+		built.Shutdown()
+		_ = db.Release(dataDir)
+		waitResetSQLiteHandleRelease(t, dataDir)
+	})
+
+	sess, err := built.Sessions.CreateWithID(ctx, "watch-configured-datadir-id", "regression title")
+	require.NoError(t, err)
+	require.NoError(t, built.Sessions.SetEndedReason(ctx, sess.ID, "max_cost"))
+
+	// Sanity: with no lock anywhere the ended_reason alone ends the watch.
+	st, reason := isSessionFinished(ctx, built, sess.ID)
+	require.False(t, st.lockAlive)
+	require.True(t, st.done, "setup assumption: a set ended_reason without a live lock is finished")
+	require.Equal(t, "max_cost", reason)
+
+	// Live-looking lock ONLY at the configured (non-cwd) data dir.
+	lockPath := cmdtest.WriteLockFileAt(t, configuredDataDir, sess.ID, os.Getpid())
+	now := time.Now()
+	require.NoError(t, os.Chtimes(lockPath, now, now))
+
+	// The WRONG (pre-fix) path must not exist.
+	wrongPath := filepath.Join(workDir, ".rush", "locks", "session-"+locks.SanitiseSessionIDForFilename(sess.ID)+".lock")
+	_, wrongStatErr := os.Stat(wrongPath)
+	require.True(t, os.IsNotExist(wrongStatErr))
+
+	st, _ = isSessionFinished(ctx, built, sess.ID)
+	require.True(t, st.lockAlive, "the lock at the configured data dir must be seen as alive")
+	require.False(t, st.done, "an alive lock at the configured data dir must keep the watch running despite ended_reason")
 }

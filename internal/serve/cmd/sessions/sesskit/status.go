@@ -2,6 +2,9 @@ package sesskit
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -103,6 +106,151 @@ func SessionQuestionReaderForApp(a *app.App) PendingChildQuestionReader {
 	return session.NewSessionNoticeStore(conn)
 }
 
+// DelegationWait maps the classifier's wait list and a held question onto the
+// reducer's known-wait input. It only names a wait: the reducer never
+// diagnoses a stall from one.
+func DelegationWait(waits []string, hasQuestion bool) (kind, detail string) {
+	if hasQuestion {
+		return "answer", ""
+	}
+	for _, w := range waits {
+		switch w {
+		case sessionfacts.WaitAnswer:
+			return "answer", ""
+		case sessionfacts.WaitTasks:
+			// The live delegation's own batch work is what the activity
+			// summary describes, not a separate wait.
+		case sessionfacts.WaitSchedule:
+			return "schedule", ""
+		case sessionfacts.WaitRetry:
+			return "retry", ""
+		}
+	}
+	return "", ""
+}
+
+// DelegationWaitForBatch prefers a cancelling root's wait, then the
+// classifier wait list and a held question.
+func DelegationWaitForBatch(waits []string, hasQuestion bool, roots []BatchRootFact) (kind, detail string) {
+	for _, root := range roots {
+		if root.State == "cancelling" {
+			return "cancellation", ""
+		}
+	}
+	return DelegationWait(waits, hasQuestion)
+}
+
+// DelegationReason carries the facts of one operator-facing reason line.
+type DelegationReason struct {
+	State   DelegationActivityState
+	Wait    string
+	Missing []string
+	Span    string
+	Reads   int
+	Step    string
+	Gap     string
+	Tool    string
+}
+
+// DelegationActivityLabel is the line prefix for an activity word: stalled?
+// and unknown name themselves; waiting/active/reading/slow describe what the
+// delegating parent is waiting for.
+func DelegationActivityLabel(state DelegationActivityState) string {
+	switch state {
+	case DelegationStalled:
+		return "stalled?"
+	case DelegationUnknown:
+		return "unknown"
+	}
+	return "waiting"
+}
+
+// workerMessagesKnown reports whether every live worker's message evidence is
+// complete (a capped read is never treated as zero rows).
+func workerMessagesKnown(analyses []delegationWorkerAnalysis) bool {
+	for i := range analyses {
+		if !analyses[i].knownMessages {
+			return false
+		}
+	}
+	return true
+}
+
+// delegationPulseFresh reports a fresh process pulse on a confirmed-alive
+// worker; it defeats a stale-message stall without inventing message evidence.
+func delegationPulseFresh(in DelegationActivityInput, analyses []delegationWorkerAnalysis) bool {
+	for i := range analyses {
+		id := analyses[i].worker.SessionID
+		if v, ok := in.Alive[id]; !ok || !v {
+			continue
+		}
+		if p := in.Pulse[id]; p > 0 && in.Now-p < int64(DelegationActivityWindow/time.Second) {
+			return true
+		}
+	}
+	return false
+}
+
+// quietestSinceAssignment returns the shortest quiet span across live workers,
+// measured from max(assignment, recorded activity). ok is false when any
+// assignment baseline is missing.
+func quietestSinceAssignment(analyses []delegationWorkerAnalysis, now int64) (int64, bool) {
+	if len(analyses) == 0 {
+		return 0, false
+	}
+	quietest := int64(-1)
+	for i := range analyses {
+		assigned := analyses[i].worker.AssignedAt
+		if assigned <= 0 {
+			return 0, false
+		}
+		start := assigned
+		if analyses[i].hasActivity && analyses[i].activity > start {
+			start = analyses[i].activity
+		}
+		q := max(now-start, 0)
+		if quietest < 0 || q < quietest {
+			quietest = q
+		}
+	}
+	return quietest, true
+}
+
+// FormatDelegationReason is the one reason formatter for the activity words.
+func FormatDelegationReason(r DelegationReason) string {
+	switch r.State {
+	case DelegationWaiting:
+		return r.Wait
+	case DelegationUnknown:
+		if len(r.Missing) > 0 {
+			return "evidence incomplete: " + strings.Join(r.Missing, ", ")
+		}
+		if r.Wait != "" {
+			return r.Wait
+		}
+		return "quiet " + r.Span + "; process unknown"
+	case DelegationStalled:
+		return "no recorded worker activity for " + r.Span + "; process alive"
+	case DelegationReading:
+		return fmt.Sprintf("worker reading only (%d read calls, 0 write calls in last 60m)", r.Reads)
+	case DelegationSlow:
+		if r.Gap != "" {
+			return "last result→call gap " + r.Gap
+		}
+		return "model step " + r.Step
+	case DelegationActive:
+		switch {
+		case r.Step != "":
+			return "worker active (model step " + r.Step + ")"
+		case r.Tool != "":
+			return "worker active (" + r.Tool + ")"
+		default:
+			return "worker active (" + r.Span + " ago)"
+		}
+	}
+	return ""
+}
+
 // ListStatusesWithAwaiting maps the classifier's verdicts to the STATUS
 // column, adding the awaiting-answer substate (#1158): each listed root's
 // pending child_question notices re-classify its verdict (read-only; a
@@ -134,4 +282,21 @@ func ListStatusesWithAwaiting(ctx context.Context, store PendingChildQuestionRea
 		statusByID[id] = st
 	}
 	return statusByID, awaitingByID
+}
+
+// knownWait is the first matching known wait: the caller's wait fact, else a
+// leaf being cancelled (a stop of one leaf keeps its binding and is not a stall).
+func knownWait(in DelegationActivityInput, analyses []delegationWorkerAnalysis) (reason, kind string) {
+	if reason = knownInputWait(in); reason != "" {
+		if kind = in.WaitKind; kind == "" {
+			kind = "wait"
+		}
+		return reason, kind
+	}
+	for i := range analyses {
+		if analyses[i].worker.NodeState == "cancelling" {
+			return "waiting for cancellation", "cancellation"
+		}
+	}
+	return "", ""
 }

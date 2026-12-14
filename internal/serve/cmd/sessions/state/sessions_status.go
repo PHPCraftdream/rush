@@ -164,17 +164,18 @@ type sessionStatusBatch struct {
 // sessionStatusReport is the snapshot: the JSON wire shape of
 // `rush sessions status <id> --json` and the struct the text renderer reads.
 type sessionStatusReport struct {
-	SessionID            string                  `json:"session_id"`
-	Phase                string                  `json:"phase"`
-	Process              sessionStatusProcess    `json:"process"`
-	LastTool             *sessionStatusLastTool  `json:"last_tool"`
-	ModelStep            *sessionStatusModelStep `json:"model_step"`
-	SecondsSinceActivity *int64                  `json:"seconds_since_activity"`
-	Children             sessionStatusChildren   `json:"children"`
-	Batch                sessionStatusBatch      `json:"batch"`
-	ExitReason           string                  `json:"exit_reason,omitempty"`
-	Sources              []string                `json:"sources"`
-	Notes                []string                `json:"notes,omitempty"`
+	SessionID            string                      `json:"session_id"`
+	Phase                string                      `json:"phase"`
+	Process              sessionStatusProcess        `json:"process"`
+	LastTool             *sessionStatusLastTool      `json:"last_tool"`
+	ModelStep            *sessionStatusModelStep     `json:"model_step"`
+	SecondsSinceActivity *int64                      `json:"seconds_since_activity"`
+	Children             sessionStatusChildren       `json:"children"`
+	Batch                sessionStatusBatch          `json:"batch"`
+	DelegationActivity   *sesskit.DelegationActivity `json:"delegation_activity,omitempty"`
+	ExitReason           string                      `json:"exit_reason,omitempty"`
+	Sources              []string                    `json:"sources"`
+	Notes                []string                    `json:"notes,omitempty"`
 }
 
 func sessionsStatusCmdRun(cmd *cobra.Command, args []string) error {
@@ -206,7 +207,7 @@ func sessionsStatusCmdRun(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	rep, err := sessionsStatusSnapshot(cmd.Context(), a, dataDir, sess.ID, time.Now())
+	rep, err := sessionsStatusSnapshotObserved(cmd.Context(), a, dataDir, sess.ID, time.Now(), obs)
 	if err != nil {
 		return err
 	}
@@ -231,6 +232,12 @@ func sessionsStatusCmdRun(cmd *cobra.Command, args []string) error {
 // panic and never a fabricated fact. The returned error is always nil — a
 // failed read is a reported unknown, not a command failure.
 func sessionsStatusSnapshot(ctx context.Context, a *app.App, dataDir, sessionID string, now time.Time) (sessionStatusReport, error) {
+	return sessionsStatusSnapshotObserved(ctx, a, dataDir, sessionID, now, nil)
+}
+
+// sessionsStatusSnapshotObserved adds the lane-1 read-only observer handle
+// delegation evidence is read through; nil keeps the old snapshot shape.
+func sessionsStatusSnapshotObserved(ctx context.Context, a *app.App, dataDir, sessionID string, now time.Time, obs *sessobs.Observer) (sessionStatusReport, error) {
 	rep := sessionStatusReport{SessionID: sessionID}
 	var notes []string
 
@@ -328,6 +335,27 @@ func sessionsStatusSnapshot(ctx context.Context, a *app.App, dataDir, sessionID 
 	}
 	rep.Batch = batch
 
+	// Gated on the delegating verdict and held batch evidence; facts are separate.
+	if obs != nil && rep.Phase == "waiting" && (f.Live || len(f.Roots) > 0) {
+		ev := sesskit.ReadDelegationEvidence(ctx, obs, []string{sessionID})[sessionID]
+		workers := sesskit.DelegationLiveWorkerIDs(ev)
+		hasQuestion := f.AwaitingAnswer()
+		if children.HeldQuestions != nil && *children.HeldQuestions > 0 {
+			hasQuestion = true
+		}
+		kind, detail := sesskit.DelegationWaitForBatch(act.Verdict.WaitingOn, hasQuestion, f.Roots)
+		activity := sesskit.ReduceDelegationActivity(sesskit.DelegationActivityInput{
+			Evidence:   ev,
+			Now:        now.Unix(),
+			Alive:      sesskit.DelegationWorkerLiveness(ctx, a, workers),
+			Pulse:      sesskit.DelegationWorkerPulses(dataDir, workers),
+			Total:      children.Total,
+			WaitKind:   kind,
+			WaitDetail: detail,
+		})
+		rep.DelegationActivity = &activity
+	}
+
 	// Exit reason: a recorded database fact only. It never feeds the
 	// process verdict; EndUnreadable is a note, never an end fact.
 	rep.ExitReason = facts.EndedReason
@@ -345,6 +373,7 @@ func sessionsStatusSnapshot(ctx context.Context, a *app.App, dataDir, sessionID 
 		TreeHasActivity: tree.LatestUnix > 0,
 		QuestionsRead:   questionsRead,
 		WalkOK:          walkOK,
+		DelegationRead:  rep.DelegationActivity != nil,
 	})
 	rep.Notes = notes
 	return rep, nil
@@ -364,6 +393,7 @@ type sessionStatusSourceFlags struct {
 	TreeHasActivity bool
 	QuestionsRead   bool
 	WalkOK          bool
+	DelegationRead  bool
 }
 
 // sessionsStatusSources assembles the sources list in the fixed order the
@@ -396,6 +426,9 @@ func sessionsStatusSources(f sessionStatusSourceFlags) []string {
 	}
 	if f.WalkOK {
 		out = append(out, "sub_sessions")
+	}
+	if f.DelegationRead {
+		out = append(out, "delegation_evidence")
 	}
 	return out
 }
@@ -744,6 +777,7 @@ func renderSessionsStatusReport(w io.Writer, rep sessionStatusReport) {
 		fmt.Fprintf(w, "; %s", strings.Join(parts, ", "))
 	}
 	fmt.Fprintln(w)
+	renderDelegationActivity(w, rep.DelegationActivity)
 	if rep.ExitReason != "" {
 		if label := endedStatusLabel(rep.ExitReason); label != rep.ExitReason {
 			fmt.Fprintf(w, "exit reason: %s (%s)\n", rep.ExitReason, label)
@@ -763,7 +797,41 @@ func renderSessionsStatusReport(w io.Writer, rep sessionStatusReport) {
 	}
 }
 
-// modelStepLine renders the step in flight for the text output.
+func renderDelegationActivity(w io.Writer, a *sesskit.DelegationActivity) {
+	if a == nil {
+		return
+	}
+	fmt.Fprintf(w, "%s: %s\n", sesskit.DelegationActivityLabel(a.State), a.Reason)
+	if a.Worker == nil {
+		fmt.Fprintln(w, "worker: (none)")
+	} else {
+		parts := []string{a.Worker.Phase + ", process " + aliveWord(a.Worker.Alive)}
+		if a.Worker.ActivityAgeS != nil {
+			parts = append(parts, "activity "+delegationSpan(*a.Worker.ActivityAgeS)+" ago")
+		} else {
+			parts = append(parts, "activity unknown")
+		}
+		if a.Worker.LastTool != nil && !(a.State == sesskit.DelegationActive && a.Worker.ModelStep != nil) {
+			parts = append(parts, "last tool "+a.Worker.LastTool.Name+" "+delegationSpan(a.Worker.LastTool.AgeS)+" ago")
+		}
+		if a.Worker.ModelStep != nil {
+			parts = append(parts, "model step "+a.Worker.ModelStep.State+" "+delegationSpan(a.Worker.ModelStep.Seconds))
+		} else {
+			parts = append(parts, "no model step in flight")
+		}
+		fmt.Fprintf(w, "worker %s: %s\n", a.Worker.Hash, strings.Join(parts, "; "))
+	}
+	fmt.Fprintf(w, "descendants: %s live / %s total; messages 10m/60m: %s/%s; calls 60m: %s; gap 30m last/max: %s/%s\n",
+		delegationCount(a.Live),
+		intOrUnknown(a.Total),
+		delegationCount(a.Messages10m),
+		delegationCount(a.Messages60m),
+		delegationCallMixLine(a.Calls60m),
+		delegationGapLine(a.LastGap30mS, a),
+		delegationGapLine(a.MaxGap30mS, a),
+	)
+}
+
 func modelStepLine(step *sessionStatusModelStep) string {
 	if step == nil {
 		return "(none in flight)"

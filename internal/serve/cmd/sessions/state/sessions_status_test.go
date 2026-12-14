@@ -19,6 +19,8 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
@@ -681,4 +683,139 @@ func TestSessionsStatus_LastToolFromCanceledStep(t *testing.T) {
 	last = sessionsStatusLastTool([]message.Message{canceled, ran}, now)
 	require.Equal(t, "bash", last.Name)
 	require.False(t, last.StepCanceled)
+}
+
+func statusIntPtr(v int) *int       { return &v }
+func statusInt64Ptr(v int64) *int64 { return &v }
+
+// TestRenderDelegationActivity_Goldens pins the three operator-facing text
+// blocks from the design: active, reading and stalled?. Each golden is the
+// exact output of the status renderer.
+func TestRenderDelegationActivity_Goldens(t *testing.T) {
+	t.Parallel()
+
+	active := &sesskit.DelegationActivity{
+		State: sesskit.DelegationActive, Reason: "worker active (edit 27s ago)",
+		Complete: true, Live: statusIntPtr(1), Total: statusIntPtr(1),
+		Worker: &sesskit.DelegationActivityWorker{
+			ID: "demo$$call_A", Hash: "91ad2c07", Phase: "turn", Alive: true,
+			ActivityAgeS: statusInt64Ptr(6),
+			LastTool:     &sesskit.DelegationToolRef{Name: "edit", AgeS: 27, Basis: "issued"},
+			ModelStep:    &sesskit.DelegationModelStep{State: "reasoning", Seconds: 8},
+		},
+		Messages10m: statusIntPtr(12), Messages60m: statusIntPtr(84),
+		Calls60m:    &sesskit.DelegationCallMix{Read: 30, Write: 8, Command: 2},
+		LastGap30mS: statusInt64Ptr(12), MaxGap30mS: statusInt64Ptr(24),
+	}
+	reading := &sesskit.DelegationActivity{
+		State: sesskit.DelegationReading, Reason: "worker reading only (73 read calls, 0 write calls in last 60m)",
+		Complete: true, Live: statusIntPtr(1), Total: statusIntPtr(1),
+		Worker: &sesskit.DelegationActivityWorker{
+			ID: "demo$$call_A", Hash: "91ad2c07", Phase: "turn", Alive: true,
+			ActivityAgeS: statusInt64Ptr(20),
+			LastTool:     &sesskit.DelegationToolRef{Name: "grep", AgeS: 20, Basis: "issued"},
+		},
+		Messages10m: statusIntPtr(14), Messages60m: statusIntPtr(152),
+		Calls60m:    &sesskit.DelegationCallMix{Read: 73},
+		LastGap30mS: statusInt64Ptr(120), MaxGap30mS: statusInt64Ptr(250),
+	}
+	unknown := &sesskit.DelegationActivity{
+		State: sesskit.DelegationUnknown, Reason: "evidence incomplete: message_rows", Complete: false, Live: statusIntPtr(1),
+		Worker:        &sesskit.DelegationActivityWorker{ID: "demo$$call_A", Hash: "91ad2c07", Phase: "unknown", Alive: "unknown"},
+		UnknownFields: []string{"message_rows", "gap_30m"},
+	}
+	stalled := &sesskit.DelegationActivity{
+		State: sesskit.DelegationStalled, Reason: "no recorded worker activity for 20m; process alive",
+		Complete: true, Live: statusIntPtr(1), Total: statusIntPtr(1),
+		Worker: &sesskit.DelegationActivityWorker{
+			ID: "demo$$call_A", Hash: "91ad2c07", Phase: "turn", Alive: true,
+			ActivityAgeS: statusInt64Ptr(1200),
+			LastTool:     &sesskit.DelegationToolRef{Name: "grep", AgeS: 1205, Basis: "issued"},
+			ModelStep:    &sesskit.DelegationModelStep{State: "waiting", Seconds: 1200},
+		},
+		Messages10m: statusIntPtr(0), Messages60m: statusIntPtr(68),
+		Calls60m:    &sesskit.DelegationCallMix{Read: 30, Write: 2},
+		LastGap30mS: statusInt64Ptr(18), MaxGap30mS: statusInt64Ptr(45),
+	}
+	tests := []struct {
+		name string
+		act  *sesskit.DelegationActivity
+		want string
+	}{
+		{
+			name: "active",
+			act:  active,
+			want: "waiting: worker active (edit 27s ago)\n" +
+				"worker 91ad2c07: turn, process alive; activity 6s ago; model step reasoning 8s\n" +
+				"descendants: 1 live / 1 total; messages 10m/60m: 12/84; calls 60m: 30 read, 8 write, 2 command, 0 delegation, 0 other; gap 30m last/max: 12s/24s\n",
+		},
+		{
+			name: "reading",
+			act:  reading,
+			want: "waiting: worker reading only (73 read calls, 0 write calls in last 60m)\n" +
+				"worker 91ad2c07: turn, process alive; activity 20s ago; last tool grep 20s ago; no model step in flight\n" +
+				"descendants: 1 live / 1 total; messages 10m/60m: 14/152; calls 60m: 73 read, 0 write, 0 command, 0 delegation, 0 other; gap 30m last/max: 2m/4m10s\n",
+		},
+		{
+			name: "unknown",
+			act:  unknown,
+			want: "unknown: evidence incomplete: message_rows\n" +
+				"worker 91ad2c07: unknown, process unknown; activity unknown; no model step in flight\n" +
+				"descendants: 1 live / (unknown) total; messages 10m/60m: unknown/unknown; calls 60m: unknown; gap 30m last/max: unknown/unknown\n",
+		},
+		{
+			name: "stalled",
+			act:  stalled,
+			want: "stalled?: no recorded worker activity for 20m; process alive\n" +
+				"worker 91ad2c07: turn, process alive; activity 20m ago; last tool grep 20m5s ago; model step waiting 20m\n" +
+				"descendants: 1 live / 1 total; messages 10m/60m: 0/68; calls 60m: 30 read, 2 write, 0 command, 0 delegation, 0 other; gap 30m last/max: 18s/45s\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			renderDelegationActivity(&buf, tc.act)
+			require.Equal(t, tc.want, buf.String())
+		})
+	}
+}
+
+// TestSessionsStatus_ObservedDelegationActivity wires the reducer to the
+// read-only observer handle: a delegating parent with a recent child row gets
+// an active summary, and a nil handle leaves the object absent.
+func TestSessionsStatus_ObservedDelegationActivity(t *testing.T) {
+	t.Parallel()
+
+	a, _, m, _, dataDir := cmdtest.NewWhyDescendantTestApp(t)
+	ctx := t.Context()
+	parent, err := a.Sessions.Create(ctx, "status activity root")
+	require.NoError(t, err)
+	child, err := a.Sessions.CreateTaskSession(ctx, "status-activity-child", parent.ID, "worker")
+	require.NoError(t, err)
+	cmdtest.SeedCmdBatchDelegation(t, a.DB(), parent.ID, "status-activity-host", "status-activity-1", child.ID)
+	cmdtest.AddFinishedAssistant(t, m, child.ID, message.FinishReasonEndTurn)
+
+	obs, err := sessobs.Open(ctx, dataDir)
+	require.NoError(t, err)
+	defer obs.Close()
+
+	rep, err := sessionsStatusSnapshotObserved(ctx, a, dataDir, parent.ID, time.Now(), obs)
+	require.NoError(t, err)
+	require.NotNil(t, rep.DelegationActivity, "the read-only observer must feed the delegating summary")
+	require.Equal(t, sesskit.DelegationActive, rep.DelegationActivity.State)
+	require.Equal(t, statusIntPtr(1), rep.DelegationActivity.Live)
+	require.NotNil(t, rep.DelegationActivity.Worker)
+	require.Equal(t, child.ID, rep.DelegationActivity.Worker.ID)
+	require.Equal(t, "unknown", rep.DelegationActivity.Worker.Alive,
+		"the child has no lock fact: alive is unknown, never guessed")
+	require.Contains(t, rep.Sources, "delegation_evidence")
+	var rendered bytes.Buffer
+	renderSessionsStatusReport(&rendered, rep)
+	require.Contains(t, rendered.String(), "waiting: worker active",
+		"status text must print the new delegation lines")
+
+	plain, err := sessionsStatusSnapshot(ctx, a, dataDir, parent.ID, time.Now())
+	require.NoError(t, err)
+	require.Nil(t, plain.DelegationActivity, "a nil observer keeps the old snapshot shape")
 }

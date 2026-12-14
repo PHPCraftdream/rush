@@ -128,6 +128,37 @@ rush sessions list --json | jq 'select(.message_count > 0)'
 			statusByID[id] = st
 		}
 
+		// Additive delegation-activity annotation on delegating rows only:
+		// the same word status/watch print. Column meanings stay as they
+		// are; a row with no held batch evidence is untouched.
+		nowUnix := time.Now().Unix()
+		delegatingIDs := make([]string, 0)
+		for _, id := range ids {
+			bf := batchFacts[id]
+			if !strings.HasPrefix(statusByID[id], "delegating") || (!bf.Live && len(bf.Roots) == 0) {
+				continue
+			}
+			delegatingIDs = append(delegatingIDs, id)
+		}
+		delegationSuffix := map[string]string{}
+		if len(delegatingIDs) > 0 {
+			evidence := sesskit.ReadDelegationEvidence(cmd.Context(), obs, delegatingIDs)
+			for _, id := range delegatingIDs {
+				ev := evidence[id]
+				workers := sesskit.DelegationLiveWorkerIDs(ev)
+				kind, detail := sesskit.DelegationWaitForBatch(activities.ByID[id].Verdict.WaitingOn, batchFacts[id].AwaitingAnswer(), batchFacts[id].Roots)
+				act := sesskit.ReduceDelegationActivity(sesskit.DelegationActivityInput{
+					Evidence:   ev,
+					Now:        nowUnix,
+					Alive:      sesskit.DelegationWorkerLiveness(cmd.Context(), a, workers),
+					Pulse:      sesskit.DelegationWorkerPulses(dataDir, workers),
+					WaitKind:   kind,
+					WaitDetail: detail,
+				})
+				delegationSuffix[id] = delegationStatusAnnotation(act)
+			}
+		}
+
 		if asJSON {
 			enc := json.NewEncoder(os.Stdout)
 			for _, s := range sessions {
@@ -166,19 +197,8 @@ rush sessions list --json | jq 'select(.message_count > 0)'
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "HASH\tID\tTITLE\tMSGS\tSTATUS\tUPDATED\tTOKENS\tCOST")
 		for _, s := range sessions {
-			fmt.Fprintf(
-				tw, "%s\t%s\t%s\t%d\t%s\t%s\t%d\t$%.4f\n",
-				cliout.Short(coresession.HashID(s.ID)),
-				s.ID,
-				cliout.Truncate(s.Title, 40),
-				s.MessageCount,
-				statusOrDash(statusByID[s.ID]),
-				time.Unix(s.UpdatedAt, 0).Format("2006-01-02 15:04"),
-				s.PromptTokens+s.CompletionTokens,
-				// COST matches --json cost_usd: the subtree budget, delegated
-				// spend included.
-				sesskit.SessionBudget(cmd.Context(), a.Sessions, s),
-			)
+			cost := sesskit.SessionBudget(cmd.Context(), a.Sessions, s)
+			fmt.Fprint(tw, formatSessionRow(s, statusOrDash(statusByID[s.ID]+delegationSuffix[s.ID]), cost))
 		}
 		return tw.Flush()
 	},
@@ -212,6 +232,33 @@ func idsOf(sessions []coresession.Session) []string {
 // is annotated instead of hidden (FIX-STATUS (a)).
 func listStatus(v sessionfacts.ActivityVerdict) string {
 	return sesskit.SessionStatusLabel(v, "")
+}
+
+// delegationStatusAnnotation renders the additive STATUS suffix for a
+// delegating row: state plus the named worker's activity age when known.
+func delegationStatusAnnotation(a sesskit.DelegationActivity) string {
+	if a.State == "" {
+		return ""
+	}
+	if a.Worker != nil && a.Worker.ActivityAgeS != nil {
+		return " · " + string(a.State) + " " +
+			sesskit.FormatDelegationSpan(time.Duration(*a.Worker.ActivityAgeS)*time.Second)
+	}
+	return " · " + string(a.State)
+}
+
+// formatSessionRow is the one table-row formatter (tab-separated fields).
+func formatSessionRow(s coresession.Session, status string, cost float64) string {
+	return fmt.Sprintf("%s\t%s\t%s\t%d\t%s\t%s\t%d\t$%.4f\n",
+		cliout.Short(coresession.HashID(s.ID)),
+		s.ID,
+		cliout.Truncate(s.Title, 40),
+		s.MessageCount,
+		status,
+		time.Unix(s.UpdatedAt, 0).Format("2006-01-02 15:04"),
+		s.PromptTokens+s.CompletionTokens,
+		cost,
+	)
 }
 
 func statusOrDash(s string) string {
