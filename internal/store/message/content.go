@@ -193,6 +193,11 @@ type ToolCall struct {
 	Input            string `json:"input"`
 	ProviderExecuted bool   `json:"provider_executed"`
 	Finished         bool   `json:"finished"`
+	// IssuedAt is when the provider stream delivered this call (Unix
+	// seconds), stamped by the streaming callback that persists it. 0 on
+	// rows written before stamps existed; never derived from message
+	// created_at/updated_at.
+	IssuedAt int64 `json:"issued_at,omitempty"`
 }
 
 func (ToolCall) isPart() {}
@@ -205,6 +210,10 @@ type ToolResult struct {
 	MIMEType   string `json:"mime_type"`
 	Metadata   string `json:"metadata"`
 	IsError    bool   `json:"is_error"`
+	// ResultAt is when the tool returned and its row was persisted (Unix
+	// seconds). 0 on rows written before stamps existed; ResultAt-IssuedAt
+	// is tool runtime, not model time.
+	ResultAt int64 `json:"result_at,omitempty"`
 }
 
 func (ToolResult) isPart() {}
@@ -578,6 +587,7 @@ func (m *Message) FinishToolCall(toolCallID string) {
 					Input:            c.Input,
 					ProviderExecuted: c.ProviderExecuted,
 					Finished:         true,
+					IssuedAt:         c.IssuedAt,
 				}
 				return
 			}
@@ -594,6 +604,7 @@ func (m *Message) AppendToolCallInput(toolCallID string, inputDelta string) {
 					Name:     c.Name,
 					Input:    c.Input + inputDelta,
 					Finished: c.Finished,
+					IssuedAt: c.IssuedAt,
 				}
 				return
 			}
@@ -605,6 +616,9 @@ func (m *Message) AddToolCall(tc ToolCall) {
 	for i, part := range m.Parts {
 		if c, ok := part.(ToolCall); ok {
 			if c.ID == tc.ID {
+				if tc.IssuedAt == 0 {
+					tc.IssuedAt = c.IssuedAt
+				}
 				m.Parts[i] = tc
 				return
 			}

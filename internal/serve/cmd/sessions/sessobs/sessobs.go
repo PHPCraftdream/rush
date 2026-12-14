@@ -51,10 +51,14 @@ var requiredColumns = map[string][]string{
 		"completion_tokens", "created_at", "updated_at", "ended_reason",
 		"yolo_enabled", "workspace_root", "git_branch", "budget_max_cost", "cost",
 	},
-	"messages": {"id", "session_id", "role", "parts", "created_at", "updated_at"},
+	"messages": {
+		"id", "session_id", "role", "parts", "created_at", "updated_at",
+		"finished_at", "is_summary_message", "origin", "notice_kind",
+	},
 	"batch_nodes": {
 		"node_id", "root_id", "owner_session_id", "child_session_id", "state",
-		"kind", "tool_call_id", "announced",
+		"kind", "tool_call_id", "announced", "parent_id", "ordinal",
+		"created_at", "updated_at",
 	},
 }
 

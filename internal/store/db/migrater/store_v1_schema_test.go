@@ -240,6 +240,7 @@ func TestStoreV1FixtureStructure(t *testing.T) {
 		"idx_sessions_created_at", "idx_sessions_cost_parent", "idx_sessions_parent_session_id_updated_at", "idx_sessions_parent_session_id_created_at", "idx_sessions_updated_at", "idx_sessions_workspace_updated",
 		"idx_files_created_at", "idx_files_path", "idx_files_session_id_created_at",
 		"idx_messages_created_at", "idx_messages_session_id_created_at", "idx_messages_usage_session", "idx_messages_unfinished_assistant",
+		"idx_messages_session_freshness", "idx_messages_session_assistant_created",
 		"idx_read_files_session_id", "idx_read_files_path", "idx_session_permissions_session_id", "idx_session_permissions_uniq", "idx_session_permissions_match",
 		"idx_queue_status", "idx_pending_injects_session_id", "idx_session_run_queue_status", "idx_session_run_queue_session_id", "idx_session_run_queue_lease_expiry",
 		"idx_orphan_call_outbox_status", "idx_orphan_call_outbox_session_id", "idx_session_drivers_host_id",
