@@ -629,3 +629,42 @@ round.
   taken before the goroutine starts; the new test fails on the old code with zero
   subscribers. The statusobs run was rerun for the failed job on the same head
   (the branch did not touch that package).
+
+## 18. RE-B, fence fix and flake follow-up 2026-12-14 (pull requests #718, #719 and #720; orchestrator-verified; P2/P3 open)
+
+By the Review Stop Rule the series ends here; the items below are inputs to
+planned work, not to another round.
+
+**Fence fix (#718), a mistake of the RE-A acceptance.** The orchestrator's own
+RE-A acceptance had accepted a wrong live fence ("charged and not quiesced") and
+even a test for it; the RE-B lane found it. The store now needs only phase
+`waiting` of the latest park image, like the park machine's A1 edge, so the exact
+answer is accepted before and after Y. `ConsumedMessageID` stays the only proof
+of consumption.
+
+**RE-B (host half of the exact answer to a parked question, dormant, #720).**
+
+- Closed in the rounds and by the orchestrator: the replay abort proof (the
+  images are read on every replay, not only on a mismatch), the replay actor
+  check, the refusal while a Stop is pending, and the trusted host passed to the
+  stop probe; 15 compilable reverts fail at an assertion.
+- Open P2: no end-to-end test goes through the real commit hook. The lane stopped
+  at `jobbatch: commit failed`, then at a park-image UNIQUE violation, and the
+  Runner test inserts the P, Y, A1 and R images by hand. The state machine is
+  proven edge by edge, the wiring through the hook is not.
+- Open P2 (ROUTE #291): the pending-Stop order is decided there; RE-B only
+  refuses while a request is pending.
+- Open P3: `requiredColumns` of the statusobs observer must grow with lanes 2 and
+  3 (#403, #404).
+
+**Flakes (#719, failure-only diagnostics).**
+
+- `TestServeAPIEventsProductionListenerRunReplayAndStop`: the run handler
+  publishes "running" only after it started the backend, so the message event can
+  arrive first. The 362 streamed bytes equal exactly the run frame plus the
+  message frame; a 300 ms pause in the test reproduced it (message frame at
+  +2 ms, run frame at +303 ms). The test now waits order-independently. The #715
+  subscription change was harmless but was not the cause.
+- `TestExecuteRunModelOverrideSurvivesFreshAppContinuation` (#385): the mechanism
+  is unproven. The test now carries a failure-only report (`modelOverrideDiag`);
+  the next failure must name the mechanism from it.
