@@ -5,7 +5,7 @@ repository means our own repository, `PHPCraftdream/rush` (git remote
 `origin`).** The project began as a fork of `charmbracelet/crush` and no
 longer follows it: that project is **not tracked** — do not add it as a
 remote, fetch from it, merge it, cherry-pick from it or port its commits.
-The former CI validation fork `rmyva/rush` (git remote `rmyva`) is a separate
+The CI validation fork `rmyva/rush` (git remote `rmyva`) is a separate
 thing, see "Remotes and Merge Workflow".
 
 ## The Golden Rule
@@ -250,30 +250,38 @@ Remotes:
 
 - `origin` = `PHPCraftdream/rush`: our repository and the authoritative
   `main` ("upstream" in this document). Pull requests are merged here.
-- CI runs on `origin` itself (since 2026-12-09). Only the `ci` workflow
-  is enabled there; the reusable workflows it calls through `uses` run
-  while disabled. A dispatch defaults to the affected tier (`full=false`,
-  run name `ci [quick]`); a full run (`full=true` or the `full-ci` label)
-  is reserved for the end of a feature chain.
-- `rmyva` = `rmyva/rush`: the former CI validation fork. It is no longer
-  part of the workflow; do not push `validation/*` branches there. Pushes
-  to it can be refused by a guard for two hours after a CI run there; do
-  not work around a refusal.
+- `rmyva` = `rmyva/rush`: the CI validation fork. CI runs there first, on
+  a `validation/<slug>` branch (`workflow_dispatch`), for as long as the
+  guard allows it. Its `main` is kept level with `origin/main` by
+  fast-forward only, never forced. The guard can refuse a push for two
+  hours after a CI run there; do not work around a refusal. While it
+  refuses, CI runs on `origin` instead.
+- CI also runs on `origin` itself (since 2026-12-09): the fallback while
+  the fork refuses, and the run for a head that touches the workflows.
+  Only the `ci` workflow is enabled there; the reusable workflows it
+  calls through `uses` run while disabled. A dispatch defaults to the
+  affected tier (`full=false`, run name `ci [quick]`); a full run
+  (`full=true` or the `full-ci` label) is reserved for the end of a
+  feature chain.
 - `charmbracelet/crush` is not a remote and is never fetched.
 
 Workflow for a change:
 
 1. Work on a lane branch in its own worktree under `worktrees/`.
-2. Push the branch to `origin`, dispatch CI on it
-   (`gh workflow run ci.yml --ref <branch>`) and wait with
-   `gh run watch <id> -i 300`.
-3. On a green run on that exact head, open a pull request and merge it
-   with `--merge --match-head-commit <sha>`. If `origin/main` moved and
+2. Push the exact head to `rmyva` as `validation/<slug>` and dispatch CI
+   there (`gh workflow run ci.yml --repo rmyva/rush --ref
+   validation/<slug>`); wait with `gh run watch <id> -i 300`. If the
+   guard refuses the push, push the branch to `origin` and dispatch there
+   instead (`gh workflow run ci.yml --ref <branch>`).
+3. On a green run on that exact head, push the branch to `origin` (if
+   not there yet), open a pull request and merge it with
+   `--merge --match-head-commit <sha>`. If `origin/main` moved and
    shares a file with the pull request, merge `origin/main` into the
    branch and validate again.
-4. Delete the worktree, the local branch and the `origin` branch; then
-   bring local `main` level with `origin/main`. Always keep all branches
-   up to date.
+4. Delete the worktree, the local branch, the `origin` branch and the
+   `validation/<slug>` branch; then bring every branch level: local
+   `main` contains `origin/main`, and the fork's `main` is fast-forwarded
+   to `origin/main`. Always keep all branches up to date.
 
 ## Subagents Working on This Repo
 
