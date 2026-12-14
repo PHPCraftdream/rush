@@ -271,6 +271,16 @@ func TestStoreV1FixtureMatchesEmbeddedSchemaMinusOmittedObjects(t *testing.T) {
 	omitted["batch_park_images"] = true
 	omitted["idx_batch_park_images_root_order"] = true
 	omitted["idx_batch_park_images_node_order"] = true
+	// The EFFECT migration (20261214000002) is the same kind of additive
+	// install and is likewise absent from the frozen fixture.
+	for _, table := range []string{
+		"batch_effect_operations", "batch_effect_decisions", "batch_effect_steps", "batch_delegation_joins",
+	} {
+		for _, name := range queryNames(t, embedded, `SELECT name FROM sqlite_master WHERE tbl_name='`+table+`'`) {
+			omitted[name] = true
+		}
+		omitted[table] = true
+	}
 	fixtureObjects := sqliteObjects(t, fixture, nil)
 	embeddedObjects := sqliteObjects(t, embedded, omitted)
 	// Column order is part of the contract: RETURNING * consumers scan positionally.

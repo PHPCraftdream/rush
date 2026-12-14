@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -422,4 +424,57 @@ func TestNewBatchExecutorFamiliesRegistersAllKinds(t *testing.T) {
 		require.Contains(t, families, kind, kind)
 	}
 	require.Equal(t, families[batchdispatch.KindGeneric], families[batchdispatch.KindMCP], "MCP leaves run through the pinned generic leaf path")
+}
+
+type effectUnknownExecutor struct{}
+
+func (effectUnknownExecutor) Start(context.Context, jobbatch.Launch, func(jobbatch.Result)) (jobbatch.Execution, error) {
+	return nil, batchdispatch.NewStartError(jobbatch.CodeEffectUnknown, errors.New("effect unknown"))
+}
+
+func TestBatchUnknownEffectStartPersistsInterrupted(t *testing.T) {
+	t.Parallel()
+	store, conn, ctx := newTestBatchStore(t)
+	deps := installTestDeps(t, store, conn, "ok")
+	deps.Executor = effectUnknownExecutor{}
+	install := installRunnerForTest(t, ctx, deps)
+	root := installSubmit(t, install, installOneItemSpec(t, ""))
+	var nodeID string
+	require.Eventually(t, func() bool {
+		view, err := store.Read(ctx, "owner", string(root))
+		if err != nil {
+			return false
+		}
+		for _, n := range view.Nodes {
+			if n.Kind == "task" && n.State == string(jobbatch.StateInterrupted) {
+				nodeID = n.NodeID
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond)
+	var state, cause, outcomeState, outcomeCode string
+	require.NoError(t, conn.QueryRowContext(ctx,
+		`SELECT state, cause, outcome_state, outcome_code FROM batch_nodes WHERE node_id = ?`, nodeID).
+		Scan(&state, &cause, &outcomeState, &outcomeCode))
+	require.Equal(t, string(jobbatch.StateInterrupted), state)
+	require.Empty(t, cause, "base cause vocabulary is unchanged")
+	require.Equal(t, string(jobbatch.StateInterrupted), outcomeState)
+	require.Equal(t, "effect_unknown", outcomeCode)
+}
+
+func TestBatchInstallEffectLedgerRefusesCustomExecutor(t *testing.T) {
+	t.Parallel()
+	t.Run("nil-gate-custom-executor-still-installs", func(t *testing.T) {
+		store, conn, ctx := newTestBatchStore(t)
+		_, err := InstallBatchRuntimeDeferred(ctx, installTestDeps(t, store, conn, "ok"))
+		require.NoError(t, err)
+	})
+	t.Run("effect-ledger-custom-executor-refused", func(t *testing.T) {
+		store, conn, ctx := newTestBatchStore(t)
+		deps := installTestDeps(t, store, conn, "ok")
+		deps.EffectLedger = resume.EffectRecorder{Conn: conn}
+		_, err := InstallBatchRuntimeDeferred(ctx, deps)
+		require.ErrorContains(t, err, "EFFECT requires the built-in executor")
+	})
 }

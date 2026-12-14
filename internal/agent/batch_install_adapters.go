@@ -30,13 +30,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// R11F adapters: production implementations of every R11C/R11D/R11E seam
-// over the real engine and the session store. Adapters only; nothing here is
-// wired into a session or the App (flagged installation stays in M2/M3).
-
-// batchRunnerAdapter adapts *jobbatch.Runner onto the batchRunnerHandle
-// seam. Direct calls submit ONE-item task specs; the engine requires a batch
-// root, so the adapter wraps the task with jobbatch.OneItem (NotifyAll, D10)
 // and keeps the returned Batch for the done source. The durable reservation
 // is written by the commit hook during engine Submit.
 type batchRunnerAdapter struct {
@@ -146,8 +139,6 @@ func (a *batchRunnerAdapter) credentialRegistrations(ctx context.Context, root s
 	return result, err
 }
 
-// batchFor returns the in-process Batch of a root started by THIS adapter,
-// or nil (a root attached after a restart is polled durably instead).
 func (a *batchRunnerAdapter) batchFor(root jobbatch.ID) *jobbatch.Batch {
 	return a.state.BatchFor(root)
 }
@@ -163,8 +154,6 @@ func (a batchAttachAdapter) ProbeLive(ctx context.Context, p batchcore.AttachPro
 	return (batchadapter.StoreAttach{Store: a.store}).ProbeLive(ctx, p)
 }
 
-// Runner's router: generic and MCP leaves through the pinned policy leaf,
-// shell/argv with their retained handles, agent delegation via R7c.
 func newBatchExecutorFamilies(agentDeps batchAgentDeps) map[string]batchLeafFamily {
 	generic := newBatchGenericFamily()
 	return map[string]batchLeafFamily{
@@ -190,8 +179,10 @@ type BatchInstallDeps struct {
 	// retention is the capability manager's owner set, never refs).
 	Registries *BatchLeafRegistryStore
 	// Store and Messages are the persistence and history services.
-	Store    *session.BatchStore
-	Messages message.Service
+	Store        *session.BatchStore
+	Messages     message.Service
+	EffectLedger batchexec.EffectLedger
+	Adapters     *batchexec.AdapterRegistry
 	// Executor optionally replaces the default R7 router; nil builds the
 	// default generic/MCP/shell/argv/agent registration with the AgentDeps
 	// below (zero deps keep the M1 fail-closed agent family).
@@ -443,6 +434,12 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		return nil, err
 	}
 	env := batchLeafEnv{OutputCache: cache, Leaves: deps.Registries.Resolve, DiskBindings: deps.DiskBindings, Ingress: func() batchexec.WorkIngress { return runtime.ingress() }}
+	if deps.EffectLedger != nil {
+		env.Effects = batchexec.NewEffectGate(deps.EffectLedger, deps.Adapters)
+		env.ValidateReceiver = func(ctx context.Context, l jobbatch.Launch, p batchLeafPayload) error {
+			return batchValidateReceiver(ctx, env, l, p)
+		}
+	}
 	if deps.AgentDeps.Runs != nil {
 		deps.AgentDeps.QuestionPublisher = batchCoordinatorQuestionPublisher{store: deps.Store, wake: deps.QuestionWake}
 		// The store is the durable half of the question lifecycle: accepted
@@ -451,6 +448,9 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		deps.AgentDeps.Host = deps.Host
 		deps.AgentDeps.RunnerID = deps.RunnerID
 		deps.AgentDeps.Bind = batchStoreChildBind(deps.Store, deps.Host, deps.RunnerID)
+	}
+	if deps.EffectLedger != nil && deps.Executor != nil {
+		return nil, errors.New("batch install: EFFECT requires the built-in executor")
 	}
 	executor := deps.Executor
 	if executor == nil {
