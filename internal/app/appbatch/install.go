@@ -9,16 +9,26 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/google/uuid"
 )
 
+// EffectInstall is the explicit typed opt-in for the EFFECT gate. Zero means
+// OFF; there is no config/env knob.
+type EffectInstall struct {
+	Enable   bool
+	Adapters *batchexec.AdapterRegistry
+}
+
 // InstallParams is the explicit input of the Sh5 install port:
 // InstallRuntime, ReleaseBatchRuntimeGate and their release seams.
 type InstallParams struct {
 	CLI                    BatchCLIParams
+	Effects                EffectInstall
 	HostEnsure             func(context.Context) (string, error)
 	HostRelease            func(context.Context) error
 	HostReleaseKeepLock    func()
@@ -49,6 +59,27 @@ type InstallParams struct {
 // the caller must exit its process. 5s matches the per-cleanup shutdownCtx
 // budget of releaseResources.
 const BatchDrainTimeout = 5 * time.Second
+
+// applyEffectWiring installs the durable EFFECT ledger ONLY for an explicit
+// typed opt-in, using the App DB writer. Default off passes no ledger.
+func applyEffectWiring(p InstallParams, deps *agent.BatchInstallDeps) error {
+	if !p.Effects.Enable {
+		if deps.EffectLedger != nil {
+			return errors.New("batch install: effect ledger requires the typed opt-in")
+		}
+		return nil
+	}
+	if deps.EffectLedger != nil {
+		return errors.New("batch install: effect ledger already set")
+	}
+	writer := p.CLI.DB()
+	if writer == nil {
+		return errors.New("batch runtime factory: no db writer")
+	}
+	deps.EffectLedger = resume.EffectRecorder{Conn: writer}
+	deps.Adapters = p.Effects.Adapters
+	return nil
+}
 
 // arms its fault watcher. It fails closed: any missing resource surfaces as
 // a New error — the process never silently continues with a half-installed
@@ -87,6 +118,9 @@ func InstallRuntime(p InstallParams, ctx context.Context) error {
 	}
 	if p.InstallDepsHook != nil {
 		p.InstallDepsHook(&deps)
+	}
+	if err := applyEffectWiring(p, &deps); err != nil {
+		return err
 	}
 	factory, err := NewBatchRuntimeFactory(p, deps)
 	if err != nil {

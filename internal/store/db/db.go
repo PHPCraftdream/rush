@@ -264,6 +264,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.deleteSessionMessagesByIDsStmt, err = db.PrepareContext(ctx, deleteSessionMessagesByIDs); err != nil {
 		return nil, fmt.Errorf("error preparing query DeleteSessionMessagesByIDs: %w", err)
 	}
+	if q.deliverBatchDelegationJoinStmt, err = db.PrepareContext(ctx, deliverBatchDelegationJoin); err != nil {
+		return nil, fmt.Errorf("error preparing query DeliverBatchDelegationJoin: %w", err)
+	}
+	if q.dispatchBatchEffectOperationStmt, err = db.PrepareContext(ctx, dispatchBatchEffectOperation); err != nil {
+		return nil, fmt.Errorf("error preparing query DispatchBatchEffectOperation: %w", err)
+	}
 	if q.enqueueRunQueueEntryStmt, err = db.PrepareContext(ctx, enqueueRunQueueEntry); err != nil {
 		return nil, fmt.Errorf("error preparing query EnqueueRunQueueEntry: %w", err)
 	}
@@ -281,6 +287,18 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.getBatchControlRequestStmt, err = db.PrepareContext(ctx, getBatchControlRequest); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchControlRequest: %w", err)
+	}
+	if q.getBatchDelegationJoinStmt, err = db.PrepareContext(ctx, getBatchDelegationJoin); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchDelegationJoin: %w", err)
+	}
+	if q.getBatchEffectDecisionStmt, err = db.PrepareContext(ctx, getBatchEffectDecision); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchEffectDecision: %w", err)
+	}
+	if q.getBatchEffectOperationStmt, err = db.PrepareContext(ctx, getBatchEffectOperation); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchEffectOperation: %w", err)
+	}
+	if q.getBatchEffectStepStmt, err = db.PrepareContext(ctx, getBatchEffectStep); err != nil {
+		return nil, fmt.Errorf("error preparing query GetBatchEffectStep: %w", err)
 	}
 	if q.getBatchNodeStmt, err = db.PrepareContext(ctx, getBatchNode); err != nil {
 		return nil, fmt.Errorf("error preparing query GetBatchNode: %w", err)
@@ -398,6 +416,18 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.insertBatchAnswerStmt, err = db.PrepareContext(ctx, insertBatchAnswer); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertBatchAnswer: %w", err)
+	}
+	if q.insertBatchDelegationJoinStmt, err = db.PrepareContext(ctx, insertBatchDelegationJoin); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertBatchDelegationJoin: %w", err)
+	}
+	if q.insertBatchEffectDecisionStmt, err = db.PrepareContext(ctx, insertBatchEffectDecision); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertBatchEffectDecision: %w", err)
+	}
+	if q.insertBatchEffectOperationStmt, err = db.PrepareContext(ctx, insertBatchEffectOperation); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertBatchEffectOperation: %w", err)
+	}
+	if q.insertBatchEffectStepStmt, err = db.PrepareContext(ctx, insertBatchEffectStep); err != nil {
+		return nil, fmt.Errorf("error preparing query InsertBatchEffectStep: %w", err)
 	}
 	if q.insertBatchQuestionStmt, err = db.PrepareContext(ctx, insertBatchQuestion); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertBatchQuestion: %w", err)
@@ -528,6 +558,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listWakeSchedulesForOwnerStmt, err = db.PrepareContext(ctx, listWakeSchedulesForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query ListWakeSchedulesForOwner: %w", err)
 	}
+	if q.markBatchEffectOperationUnknownStmt, err = db.PrepareContext(ctx, markBatchEffectOperationUnknown); err != nil {
+		return nil, fmt.Errorf("error preparing query MarkBatchEffectOperationUnknown: %w", err)
+	}
 	if q.markSessionNoticesReactedForOwnerStmt, err = db.PrepareContext(ctx, markSessionNoticesReactedForOwner); err != nil {
 		return nil, fmt.Errorf("error preparing query MarkSessionNoticesReactedForOwner: %w", err)
 	}
@@ -555,6 +588,12 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.purgeSessionNoticesOlderThanStmt, err = db.PrepareContext(ctx, purgeSessionNoticesOlderThan); err != nil {
 		return nil, fmt.Errorf("error preparing query PurgeSessionNoticesOlderThan: %w", err)
 	}
+	if q.reconcileBatchEffectOperationStmt, err = db.PrepareContext(ctx, reconcileBatchEffectOperation); err != nil {
+		return nil, fmt.Errorf("error preparing query ReconcileBatchEffectOperation: %w", err)
+	}
+	if q.recordBatchEffectOperationStmt, err = db.PrepareContext(ctx, recordBatchEffectOperation); err != nil {
+		return nil, fmt.Errorf("error preparing query RecordBatchEffectOperation: %w", err)
+	}
 	if q.recordFileReadStmt, err = db.PrepareContext(ctx, recordFileRead); err != nil {
 		return nil, fmt.Errorf("error preparing query RecordFileRead: %w", err)
 	}
@@ -578,6 +617,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.reserveBatchNodeStmt, err = db.PrepareContext(ctx, reserveBatchNode); err != nil {
 		return nil, fmt.Errorf("error preparing query ReserveBatchNode: %w", err)
+	}
+	if q.retryBatchEffectOperationStmt, err = db.PrepareContext(ctx, retryBatchEffectOperation); err != nil {
+		return nil, fmt.Errorf("error preparing query RetryBatchEffectOperation: %w", err)
 	}
 	if q.selectBatchNodeNoticeStmt, err = db.PrepareContext(ctx, selectBatchNodeNotice); err != nil {
 		return nil, fmt.Errorf("error preparing query SelectBatchNodeNotice: %w", err)
@@ -1086,6 +1128,16 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing deleteSessionMessagesByIDsStmt: %w", cerr)
 		}
 	}
+	if q.deliverBatchDelegationJoinStmt != nil {
+		if cerr := q.deliverBatchDelegationJoinStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing deliverBatchDelegationJoinStmt: %w", cerr)
+		}
+	}
+	if q.dispatchBatchEffectOperationStmt != nil {
+		if cerr := q.dispatchBatchEffectOperationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing dispatchBatchEffectOperationStmt: %w", cerr)
+		}
+	}
 	if q.enqueueRunQueueEntryStmt != nil {
 		if cerr := q.enqueueRunQueueEntryStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing enqueueRunQueueEntryStmt: %w", cerr)
@@ -1114,6 +1166,26 @@ func (q *Queries) Close() error {
 	if q.getBatchControlRequestStmt != nil {
 		if cerr := q.getBatchControlRequestStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getBatchControlRequestStmt: %w", cerr)
+		}
+	}
+	if q.getBatchDelegationJoinStmt != nil {
+		if cerr := q.getBatchDelegationJoinStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchDelegationJoinStmt: %w", cerr)
+		}
+	}
+	if q.getBatchEffectDecisionStmt != nil {
+		if cerr := q.getBatchEffectDecisionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchEffectDecisionStmt: %w", cerr)
+		}
+	}
+	if q.getBatchEffectOperationStmt != nil {
+		if cerr := q.getBatchEffectOperationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchEffectOperationStmt: %w", cerr)
+		}
+	}
+	if q.getBatchEffectStepStmt != nil {
+		if cerr := q.getBatchEffectStepStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getBatchEffectStepStmt: %w", cerr)
 		}
 	}
 	if q.getBatchNodeStmt != nil {
@@ -1309,6 +1381,26 @@ func (q *Queries) Close() error {
 	if q.insertBatchAnswerStmt != nil {
 		if cerr := q.insertBatchAnswerStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing insertBatchAnswerStmt: %w", cerr)
+		}
+	}
+	if q.insertBatchDelegationJoinStmt != nil {
+		if cerr := q.insertBatchDelegationJoinStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertBatchDelegationJoinStmt: %w", cerr)
+		}
+	}
+	if q.insertBatchEffectDecisionStmt != nil {
+		if cerr := q.insertBatchEffectDecisionStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertBatchEffectDecisionStmt: %w", cerr)
+		}
+	}
+	if q.insertBatchEffectOperationStmt != nil {
+		if cerr := q.insertBatchEffectOperationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertBatchEffectOperationStmt: %w", cerr)
+		}
+	}
+	if q.insertBatchEffectStepStmt != nil {
+		if cerr := q.insertBatchEffectStepStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing insertBatchEffectStepStmt: %w", cerr)
 		}
 	}
 	if q.insertBatchQuestionStmt != nil {
@@ -1526,6 +1618,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listWakeSchedulesForOwnerStmt: %w", cerr)
 		}
 	}
+	if q.markBatchEffectOperationUnknownStmt != nil {
+		if cerr := q.markBatchEffectOperationUnknownStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing markBatchEffectOperationUnknownStmt: %w", cerr)
+		}
+	}
 	if q.markSessionNoticesReactedForOwnerStmt != nil {
 		if cerr := q.markSessionNoticesReactedForOwnerStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing markSessionNoticesReactedForOwnerStmt: %w", cerr)
@@ -1571,6 +1668,16 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing purgeSessionNoticesOlderThanStmt: %w", cerr)
 		}
 	}
+	if q.reconcileBatchEffectOperationStmt != nil {
+		if cerr := q.reconcileBatchEffectOperationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing reconcileBatchEffectOperationStmt: %w", cerr)
+		}
+	}
+	if q.recordBatchEffectOperationStmt != nil {
+		if cerr := q.recordBatchEffectOperationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing recordBatchEffectOperationStmt: %w", cerr)
+		}
+	}
 	if q.recordFileReadStmt != nil {
 		if cerr := q.recordFileReadStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing recordFileReadStmt: %w", cerr)
@@ -1609,6 +1716,11 @@ func (q *Queries) Close() error {
 	if q.reserveBatchNodeStmt != nil {
 		if cerr := q.reserveBatchNodeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing reserveBatchNodeStmt: %w", cerr)
+		}
+	}
+	if q.retryBatchEffectOperationStmt != nil {
+		if cerr := q.retryBatchEffectOperationStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing retryBatchEffectOperationStmt: %w", cerr)
 		}
 	}
 	if q.selectBatchNodeNoticeStmt != nil {
@@ -1900,12 +2012,18 @@ type Queries struct {
 	deleteSessionFilesStmt                               *sql.Stmt
 	deleteSessionMessagesStmt                            *sql.Stmt
 	deleteSessionMessagesByIDsStmt                       *sql.Stmt
+	deliverBatchDelegationJoinStmt                       *sql.Stmt
+	dispatchBatchEffectOperationStmt                     *sql.Stmt
 	enqueueRunQueueEntryStmt                             *sql.Stmt
 	finishLoopWakeScheduleStmt                           *sql.Stmt
 	getAsyncHostRowStmt                                  *sql.Stmt
 	getAverageResponseTimeStmt                           *sql.Stmt
 	getBatchAnswerStmt                                   *sql.Stmt
 	getBatchControlRequestStmt                           *sql.Stmt
+	getBatchDelegationJoinStmt                           *sql.Stmt
+	getBatchEffectDecisionStmt                           *sql.Stmt
+	getBatchEffectOperationStmt                          *sql.Stmt
+	getBatchEffectStepStmt                               *sql.Stmt
 	getBatchNodeStmt                                     *sql.Stmt
 	getBatchQuestionStmt                                 *sql.Stmt
 	getBatchQuestionByCallStmt                           *sql.Stmt
@@ -1945,6 +2063,10 @@ type Queries struct {
 	incrementSessionCostStmt                             *sql.Stmt
 	incrementSessionNoticeWakeAttemptsForSnapshotRowStmt *sql.Stmt
 	insertBatchAnswerStmt                                *sql.Stmt
+	insertBatchDelegationJoinStmt                        *sql.Stmt
+	insertBatchEffectDecisionStmt                        *sql.Stmt
+	insertBatchEffectOperationStmt                       *sql.Stmt
+	insertBatchEffectStepStmt                            *sql.Stmt
 	insertBatchQuestionStmt                              *sql.Stmt
 	insertBatchQuestionRouteStmt                         *sql.Stmt
 	insertBatchResumeEventStmt                           *sql.Stmt
@@ -1988,6 +2110,7 @@ type Queries struct {
 	listSubSessionsStmt                                  *sql.Stmt
 	listUserMessagesBySessionStmt                        *sql.Stmt
 	listWakeSchedulesForOwnerStmt                        *sql.Stmt
+	markBatchEffectOperationUnknownStmt                  *sql.Stmt
 	markSessionNoticesReactedForOwnerStmt                *sql.Stmt
 	matchSessionPermissionStmt                           *sql.Stmt
 	nackRunQueueEntryStmt                                *sql.Stmt
@@ -1997,6 +2120,8 @@ type Queries struct {
 	projectBatchNodeStmt                                 *sql.Stmt
 	pullPendingSessionNoticeStmt                         *sql.Stmt
 	purgeSessionNoticesOlderThanStmt                     *sql.Stmt
+	reconcileBatchEffectOperationStmt                    *sql.Stmt
+	recordBatchEffectOperationStmt                       *sql.Stmt
 	recordFileReadStmt                                   *sql.Stmt
 	recordOrphanOutboxFailureStmt                        *sql.Stmt
 	recoverExpiredWakeLeasesStmt                         *sql.Stmt
@@ -2005,6 +2130,7 @@ type Queries struct {
 	renewRunQueueLeaseStmt                               *sql.Stmt
 	rependSessionNoticesByMessageIDsStmt                 *sql.Stmt
 	reserveBatchNodeStmt                                 *sql.Stmt
+	retryBatchEffectOperationStmt                        *sql.Stmt
 	selectBatchNodeNoticeStmt                            *sql.Stmt
 	sessionNoticeDebtOwnersStmt                          *sql.Stmt
 	setBatchQuestionPhaseStmt                            *sql.Stmt
@@ -2125,12 +2251,18 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		deleteSessionFilesStmt:                               q.deleteSessionFilesStmt,
 		deleteSessionMessagesStmt:                            q.deleteSessionMessagesStmt,
 		deleteSessionMessagesByIDsStmt:                       q.deleteSessionMessagesByIDsStmt,
+		deliverBatchDelegationJoinStmt:                       q.deliverBatchDelegationJoinStmt,
+		dispatchBatchEffectOperationStmt:                     q.dispatchBatchEffectOperationStmt,
 		enqueueRunQueueEntryStmt:                             q.enqueueRunQueueEntryStmt,
 		finishLoopWakeScheduleStmt:                           q.finishLoopWakeScheduleStmt,
 		getAsyncHostRowStmt:                                  q.getAsyncHostRowStmt,
 		getAverageResponseTimeStmt:                           q.getAverageResponseTimeStmt,
 		getBatchAnswerStmt:                                   q.getBatchAnswerStmt,
 		getBatchControlRequestStmt:                           q.getBatchControlRequestStmt,
+		getBatchDelegationJoinStmt:                           q.getBatchDelegationJoinStmt,
+		getBatchEffectDecisionStmt:                           q.getBatchEffectDecisionStmt,
+		getBatchEffectOperationStmt:                          q.getBatchEffectOperationStmt,
+		getBatchEffectStepStmt:                               q.getBatchEffectStepStmt,
 		getBatchNodeStmt:                                     q.getBatchNodeStmt,
 		getBatchQuestionStmt:                                 q.getBatchQuestionStmt,
 		getBatchQuestionByCallStmt:                           q.getBatchQuestionByCallStmt,
@@ -2170,6 +2302,10 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		incrementSessionCostStmt:                             q.incrementSessionCostStmt,
 		incrementSessionNoticeWakeAttemptsForSnapshotRowStmt: q.incrementSessionNoticeWakeAttemptsForSnapshotRowStmt,
 		insertBatchAnswerStmt:                                q.insertBatchAnswerStmt,
+		insertBatchDelegationJoinStmt:                        q.insertBatchDelegationJoinStmt,
+		insertBatchEffectDecisionStmt:                        q.insertBatchEffectDecisionStmt,
+		insertBatchEffectOperationStmt:                       q.insertBatchEffectOperationStmt,
+		insertBatchEffectStepStmt:                            q.insertBatchEffectStepStmt,
 		insertBatchQuestionStmt:                              q.insertBatchQuestionStmt,
 		insertBatchQuestionRouteStmt:                         q.insertBatchQuestionRouteStmt,
 		insertBatchResumeEventStmt:                           q.insertBatchResumeEventStmt,
@@ -2213,6 +2349,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listSubSessionsStmt:                                  q.listSubSessionsStmt,
 		listUserMessagesBySessionStmt:                        q.listUserMessagesBySessionStmt,
 		listWakeSchedulesForOwnerStmt:                        q.listWakeSchedulesForOwnerStmt,
+		markBatchEffectOperationUnknownStmt:                  q.markBatchEffectOperationUnknownStmt,
 		markSessionNoticesReactedForOwnerStmt:                q.markSessionNoticesReactedForOwnerStmt,
 		matchSessionPermissionStmt:                           q.matchSessionPermissionStmt,
 		nackRunQueueEntryStmt:                                q.nackRunQueueEntryStmt,
@@ -2222,6 +2359,8 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		projectBatchNodeStmt:                                 q.projectBatchNodeStmt,
 		pullPendingSessionNoticeStmt:                         q.pullPendingSessionNoticeStmt,
 		purgeSessionNoticesOlderThanStmt:                     q.purgeSessionNoticesOlderThanStmt,
+		reconcileBatchEffectOperationStmt:                    q.reconcileBatchEffectOperationStmt,
+		recordBatchEffectOperationStmt:                       q.recordBatchEffectOperationStmt,
 		recordFileReadStmt:                                   q.recordFileReadStmt,
 		recordOrphanOutboxFailureStmt:                        q.recordOrphanOutboxFailureStmt,
 		recoverExpiredWakeLeasesStmt:                         q.recoverExpiredWakeLeasesStmt,
@@ -2230,6 +2369,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		renewRunQueueLeaseStmt:                               q.renewRunQueueLeaseStmt,
 		rependSessionNoticesByMessageIDsStmt:                 q.rependSessionNoticesByMessageIDsStmt,
 		reserveBatchNodeStmt:                                 q.reserveBatchNodeStmt,
+		retryBatchEffectOperationStmt:                        q.retryBatchEffectOperationStmt,
 		selectBatchNodeNoticeStmt:                            q.selectBatchNodeNoticeStmt,
 		sessionNoticeDebtOwnersStmt:                          q.sessionNoticeDebtOwnersStmt,
 		setBatchQuestionPhaseStmt:                            q.setBatchQuestionPhaseStmt,

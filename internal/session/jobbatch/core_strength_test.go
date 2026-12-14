@@ -798,3 +798,17 @@ func TestEngineParkOutcomeCodesAndRejectedClaim(t *testing.T) {
 		}
 	})
 }
+
+func TestCoreStartRejectedEffectUnknownMapsToInterrupted(t *testing.T) {
+	e := coreTestEngine(t, 2)
+	coreTestSubmit(t, e, "R", coreTestBatch(ModeParallel, 0, coreTestTask("g")))
+	n, _ := e.View("R.1")
+	coreTestApply(t, e, Event{
+		Type: EventStartRejected, Node: n.ID, Token: n.Token,
+		Reason: RejectFailure, Code: CodeEffectUnknown,
+	})
+	got, _ := e.View("R.1")
+	if got.State != StateInterrupted || got.Cause != CauseNone || got.Outcome.Code != CodeEffectUnknown {
+		t.Fatalf("effect unknown start must settle interrupted with allowed cause and code: %+v", got)
+	}
+}
