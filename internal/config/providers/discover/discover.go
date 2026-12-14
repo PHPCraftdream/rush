@@ -277,7 +277,7 @@ func DiscoverProviderCatalog(ctx context.Context, cfg Config, resolver Resolver)
 		if len(levels) > 0 && !containsLevel(levels, defaultEffort) {
 			defaultEffort = ""
 		}
-		contextWindow := codexPositiveInt(fields["context_window"])
+		contextWindow := catalogContextWindow(fields)
 		models = append(models, catwalk.Model{
 			ID:                     id,
 			Name:                   name,
@@ -300,4 +300,25 @@ func containsLevel(levels []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// catalogContextWindow reads a model's window from the shapes providers use:
+// context_window, limit.context (models.dev style, opencode), context_length
+// (OpenRouter style) and max_model_len (vLLM style). First positive value wins.
+func catalogContextWindow(fields map[string]json.RawMessage) int64 {
+	if v := codexPositiveInt(fields["context_window"]); v > 0 {
+		return v
+	}
+	var limit map[string]json.RawMessage
+	if json.Unmarshal(fields["limit"], &limit) == nil {
+		if v := codexPositiveInt(limit["context"]); v > 0 {
+			return v
+		}
+	}
+	for _, key := range []string{"context_length", "max_model_len"} {
+		if v := codexPositiveInt(fields[key]); v > 0 {
+			return v
+		}
+	}
+	return 0
 }
