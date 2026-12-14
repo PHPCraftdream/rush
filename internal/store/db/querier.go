@@ -294,6 +294,8 @@ type Querier interface {
 	// set of rows this statement removed (an id someone else already deleted is
 	// simply absent), which the caller reconciles its batch state against.
 	DeleteSessionMessagesByIDs(ctx context.Context, arg DeleteSessionMessagesByIDsParams) ([]Message, error)
+	DeliverBatchDelegationJoin(ctx context.Context, arg DeliverBatchDelegationJoinParams) (int64, error)
+	DispatchBatchEffectOperation(ctx context.Context, arg DispatchBatchEffectOperationParams) (int64, error)
 	// ON CONFLICT DO NOTHING makes this idempotent on id (P2-1): a caller that
 	// retries with the same, stable idempotency key must not error just because
 	// its own earlier attempt already committed the row. Returns zero rows on
@@ -308,6 +310,10 @@ type Querier interface {
 	GetAverageResponseTime(ctx context.Context) (int64, error)
 	GetBatchAnswer(ctx context.Context, arg GetBatchAnswerParams) (BatchAnswer, error)
 	GetBatchControlRequest(ctx context.Context, arg GetBatchControlRequestParams) (BatchControlRequest, error)
+	GetBatchDelegationJoin(ctx context.Context, arg GetBatchDelegationJoinParams) (BatchDelegationJoin, error)
+	GetBatchEffectDecision(ctx context.Context, arg GetBatchEffectDecisionParams) (BatchEffectDecision, error)
+	GetBatchEffectOperation(ctx context.Context, arg GetBatchEffectOperationParams) (BatchEffectOperation, error)
+	GetBatchEffectStep(ctx context.Context, arg GetBatchEffectStepParams) (BatchEffectStep, error)
 	GetBatchNode(ctx context.Context, arg GetBatchNodeParams) (BatchNode, error)
 	GetBatchQuestion(ctx context.Context, arg GetBatchQuestionParams) (BatchQuestion, error)
 	GetBatchQuestionByCall(ctx context.Context, arg GetBatchQuestionByCallParams) (BatchQuestion, error)
@@ -444,6 +450,10 @@ type Querier interface {
 	// notice_message_id (a Rerun re-pend/re-pull changes it), wake=1, reacted=0.
 	IncrementSessionNoticeWakeAttemptsForSnapshotRow(ctx context.Context, arg IncrementSessionNoticeWakeAttemptsForSnapshotRowParams) (int64, error)
 	InsertBatchAnswer(ctx context.Context, arg InsertBatchAnswerParams) (BatchAnswer, error)
+	InsertBatchDelegationJoin(ctx context.Context, arg InsertBatchDelegationJoinParams) (int64, error)
+	InsertBatchEffectDecision(ctx context.Context, arg InsertBatchEffectDecisionParams) (int64, error)
+	InsertBatchEffectOperation(ctx context.Context, arg InsertBatchEffectOperationParams) (int64, error)
+	InsertBatchEffectStep(ctx context.Context, arg InsertBatchEffectStepParams) (int64, error)
 	InsertBatchQuestion(ctx context.Context, arg InsertBatchQuestionParams) (BatchQuestion, error)
 	InsertBatchQuestionRoute(ctx context.Context, arg InsertBatchQuestionRouteParams) (int64, error)
 	// ON CONFLICT (root_id, dedupe_key) DO NOTHING makes a repeated work item a
@@ -658,6 +668,7 @@ type Querier interface {
 	// deterministic newest-first total order.
 	ListUserMessagesBySession(ctx context.Context, sessionID string) ([]Message, error)
 	ListWakeSchedulesForOwner(ctx context.Context, ownerSessionID string) ([]WakeSchedule, error)
+	MarkBatchEffectOperationUnknown(ctx context.Context, arg MarkBatchEffectOperationUnknownParams) (int64, error)
 	// Same reaction rule as MarkAsyncJobsReactedForOwner, for the notices table.
 	MarkSessionNoticesReactedForOwner(ctx context.Context, arg MarkSessionNoticesReactedForOwnerParams) (int64, error)
 	// Returns the row id of an enabled "always allow" rule that matches the
@@ -705,6 +716,14 @@ type Querier interface {
 	// the A5 "never purge unreacted debt" guard, scoped to delivery='done'
 	// exactly like the async_jobs twin -- see that query's doc.
 	PurgeSessionNoticesOlderThan(ctx context.Context, updatedAt int64) (int64, error)
+	// The trusted receiver-lookup result for an operation that may already have
+	// run. It records the found bytes directly (dispatched or unknown) WITHOUT
+	// consuming the replay retry budget; the caller must have obtained it from
+	// the registered adapter's lookup for exactly this key and input digest.
+	ReconcileBatchEffectOperation(ctx context.Context, arg ReconcileBatchEffectOperationParams) (int64, error)
+	// A result is accepted from dispatched, and from unknown ONLY after a durable
+	// safe retry/reconciliation intent (retry_count > 0) was committed.
+	RecordBatchEffectOperation(ctx context.Context, arg RecordBatchEffectOperationParams) (int64, error)
 	RecordFileRead(ctx context.Context, arg RecordFileReadParams) error
 	// Count one failed drain attempt and quarantine the row at max_attempts.
 	// See this file's header for why this is a separate write, why a double
@@ -747,6 +766,9 @@ type Querier interface {
 	RependSessionNoticesByMessageIDs(ctx context.Context, arg RependSessionNoticesByMessageIDsParams) (int64, error)
 	// Reserve every accepted node in one caller-owned transaction before dispatch.
 	ReserveBatchNode(ctx context.Context, arg ReserveBatchNodeParams) (BatchNode, error)
+	// The ONE durable safe-adapter retry/reconciliation intent for an operation
+	// that may already have run. Same key + digests, bounded by @max_retries.
+	RetryBatchEffectOperation(ctx context.Context, arg RetryBatchEffectOperationParams) (int64, error)
 	// Same transaction as settlement; announcement/history is deferred to R8.
 	SelectBatchNodeNotice(ctx context.Context, arg SelectBatchNodeNoticeParams) (int64, error)
 	// The session_notices half of the reaction-debt check (the table has no

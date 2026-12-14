@@ -127,7 +127,11 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 		n.view.ControlPending = false
 		n.view.ControlError = ""
 		if ev.Reason != RejectCapacity {
-			n.view.Outcome = Outcome{State: StateFailed, Code: ev.Code}
+			if ev.Code == CodeEffectUnknown {
+				n.view.Outcome = Outcome{State: StateInterrupted, Code: ev.Code}
+			} else {
+				n.view.Outcome = Outcome{State: StateFailed, Code: ev.Code}
+			}
 		}
 		if n.view.Cause != CauseNone {
 			e.terminal(n, causeState(n.view.Cause), t)
@@ -137,6 +141,8 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 				e.blocked[n.task.Group] = n.authorized
 			}
 			t.change(n)
+		} else if ev.Code == CodeEffectUnknown {
+			e.terminal(n, StateInterrupted, t)
 		} else {
 			e.terminal(n, StateFailed, t)
 		}

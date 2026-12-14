@@ -87,6 +87,14 @@ type LeafEnv struct {
 	// leaf_ports.go); the host stamps it before handing the env to
 	// NewExecutor. There is deliberately no package-global host var.
 	Ports LeafPorts
+	// Effects is the optional EFFECT (#290) durable operation gate. Nil
+	// keeps every start byte-identical to the pre-EFFECT path; a host that
+	// sets it gets the prepared/dispatched/recorded ledger, saved-result
+	// application and the single unknown-outcome decision.
+	Effects *EffectGate
+	// ValidateReceiver runs the ordinary family validation and pinned leaf
+	// resolution before a receiver callback. Nil skips it.
+	ValidateReceiver func(context.Context, jobbatch.Launch, LeafPayload) error
 }
 
 // LeafFamily executes one kind. Start follows jobbatch.Executor.Start:
@@ -101,6 +109,7 @@ type LeafFamily interface {
 type Executor struct {
 	router            batchdispatch.Executor[LeafEnv, LeafPayload]
 	DecorateExecution func(jobbatch.Execution) jobbatch.Execution
+	effects           *EffectGate
 }
 
 var _ jobbatch.Executor = (*Executor)(nil)
@@ -120,12 +129,16 @@ func NewExecutor(env LeafEnv, families map[string]LeafFamily) *Executor {
 		func(code string, err error) error { return batchdispatch.NewStartError(code, err) },
 		env.Ports.ErrDiskProviderUnavailable,
 	)
-	return &Executor{router: router}
+	return &Executor{router: router, effects: env.Effects}
 }
 
 func (e *Executor) Start(ctx context.Context, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
 	router := e.router
 	router.DecorateExecution = e.DecorateExecution
+	if e.effects != nil {
+		router.Guard = e.effects.Guard()
+		router.PreExecute = e.effects.PreExecute
+	}
 	return router.Start(ctx, l, report)
 }
 
