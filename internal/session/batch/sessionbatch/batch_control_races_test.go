@@ -564,14 +564,16 @@ delivery = 'void', wake = 0 WHERE node_id = ?`, fx.root)
 	require.ErrorIs(t, err, ErrBatchControlStale, "a persisted park cancel delta refuses a new answer")
 	_, err = fx.conn.ExecContext(fx.ctx, "DELETE FROM batch_park_images WHERE node_id=? AND kind='cancel'", fx.node)
 	require.NoError(t, err)
-	// The latest image must be waiting, charged and not quiesced.
-	for name, set := range map[string]string{"uncharged": "charged=0", "quiesced": "charged=0, quiesced=1"} {
-		_, err = fx.conn.ExecContext(fx.ctx, "UPDATE batch_park_images SET "+set+" WHERE node_id=? AND question_seq=?", fx.node, ref.Sequence)
+	// The latest image must be in the waiting phase: the park machine's A1
+	// edge needs only the phase (the charge is held before Y and returned
+	// after it, so neither value decides whether an answer may be taken).
+	for _, phase := range []string{"answered", "resumed", "expired", "cancelled"} {
+		_, err = fx.conn.ExecContext(fx.ctx, "UPDATE batch_park_images SET phase=? WHERE node_id=? AND question_seq=?", phase, fx.node, ref.Sequence)
 		require.NoError(t, err)
 		_, err = fx.a.BatchAcceptChildAnswerExact(fx.ctx, "owner", acceptExactInput(ref, "8080"))
-		require.ErrorIs(t, err, ErrBatchChildAnswerStaleQuestion, "a %s latest image refuses", name)
+		require.ErrorIs(t, err, ErrBatchChildAnswerStaleQuestion, "a %s latest image refuses", phase)
 	}
-	_, err = fx.conn.ExecContext(fx.ctx, "UPDATE batch_park_images SET charged=1, quiesced=0 WHERE node_id=? AND question_seq=?", fx.node, ref.Sequence)
+	_, err = fx.conn.ExecContext(fx.ctx, "UPDATE batch_park_images SET phase='waiting_for_answer' WHERE node_id=? AND question_seq=?", fx.node, ref.Sequence)
 	require.NoError(t, err)
 	requireNoExactAnswer(t, fx.conn, fx.ctx, ref)
 	// A non-live ROOT state (same BatchAPIRootLive vocabulary) refuses.
@@ -630,4 +632,33 @@ delivery = 'void', wake = 0 WHERE node_id = ?`, fx.root)
 		require.ErrorIs(t, err, resume.ErrValidation, name)
 	}
 	requireNoExactAnswer(t, fx.conn, fx.ctx, ref)
+}
+
+// The normal case of a parked question: the human answers AFTER Y, when the
+// park ack has returned the unit (charged=0, quiesced=1) and the question is
+// still waiting. The park machine's A1 edge needs only the waiting phase.
+func TestBatchAcceptChildAnswerExactAcceptsAfterParkRelease(t *testing.T) {
+	fx := newChildResumeFx(t, false)
+	ask := exactQuestionAskFrame(t, fx.conn, fx.ctx, "owner", fx.root, fx.node, "child-q", "call-after-y", fx.token)
+	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=child-q]\n", fx.node, fx.token)
+	require.NoError(t, fx.a.BatchPublishQuestion(fx.ctx, "owner", fx.node, fx.token, marker,
+		marker+"SUB-AGENT QUESTION: Which port?\nAnswer with inject_agent.", ask))
+	ref := resume.QuestionRef{RootID: fx.root, NodeID: fx.node, Token: fx.token, Sequence: 1}
+	seedParkImage(t, fx.conn, fx.ctx, fx.root, fx.node, fx.token, ref.Sequence)
+	_, err := fx.conn.ExecContext(fx.ctx,
+		"UPDATE batch_park_images SET charged=0, quiesced=1 WHERE node_id=? AND question_seq=?", fx.node, ref.Sequence)
+	require.NoError(t, err)
+
+	receipt, err := fx.a.BatchAcceptChildAnswerExact(fx.ctx, "owner", acceptExactInput(ref, "8080"))
+	require.NoError(t, err, "an answer taken after Y is the normal case of a parked question")
+	require.False(t, receipt.Replayed)
+	delivery, wake := noticeState(t, fx.conn, fx.ctx, marker)
+	require.Equal(t, "void", delivery, "the accepted answer retires its own marker")
+	require.Zero(t, wake)
+
+	// Same bytes again replay the receipt (the image no longer matters).
+	again, err := fx.a.BatchAcceptChildAnswerExact(fx.ctx, "owner", acceptExactInput(ref, "8080"))
+	require.NoError(t, err)
+	require.True(t, again.Replayed)
+	require.Equal(t, receipt.AcceptedRevision, again.AcceptedRevision)
 }
