@@ -833,8 +833,8 @@ func (s *BatchStore) BatchRecoverOwnerScope(ctx context.Context, owner string, p
 // batchAcceptLiveFence fences a NEW exact answer: the node live and NOT
 // stopping (cancelling state, ANY nonempty cause, pending control request, park
 // cancel delta) under the exact publishing token, root live and non-void,
-// and the node's LATEST committed park image exactly Q (waiting, charged,
-// not quiesced). Precedence: identity, stopping/terminal liveness, latest
+// and the node's LATEST committed park image exactly Q (phase waiting: charged
+// before Y, quiesced after it). Precedence: identity, stopping/terminal liveness, latest
 // image; SQL failures are unavailable, never stale.
 func batchAcceptLiveFence(ctx context.Context, tx *sql.Tx, q *db.Queries, owner string, in BatchAcceptAnswerInput) error {
 	var rowToken int64
@@ -873,7 +873,7 @@ WHERE n.node_id = ? AND n.owner_session_id = ?`,
 	if ierr != nil {
 		return fmt.Errorf("batch child answer: park image unavailable: %w", ierr)
 	}
-	if latestToken != in.Ref.Token || latestSeq != in.Ref.Sequence || image.Phase != resume.PhaseWaiting || !image.Charged || image.Quiesced {
+	if latestToken != in.Ref.Token || latestSeq != in.Ref.Sequence || image.Phase != resume.PhaseWaiting {
 		return fmt.Errorf("batch child answer: latest park image (%d:%d %s charged=%t quiesced=%t): %w", latestToken, latestSeq, image.Phase, image.Charged, image.Quiesced, ErrBatchChildAnswerStaleQuestion)
 	}
 	return nil
