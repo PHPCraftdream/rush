@@ -150,6 +150,139 @@ func TestToAIMessage_ASCIIButInvalidBase64(t *testing.T) {
 	require.Equal(t, mediaLoadFailedPlaceholder, textContent.Text)
 }
 
+func TestToolEventStampsOmittedFromLegacyJSON(t *testing.T) {
+	t.Parallel()
+
+	legacy, err := marshalParts([]ContentPart{
+		ToolCall{ID: "c1", Name: "bash", Input: "{}", Finished: true},
+		ToolResult{ToolCallID: "c1", Name: "bash", Content: "ok"},
+	})
+	require.NoError(t, err)
+	require.NotContains(t, string(legacy), "issued_at",
+		"a call without a stamp must not grow a zero field in the stored row")
+	require.NotContains(t, string(legacy), "result_at",
+		"a result without a stamp must not grow a zero field in the stored row")
+
+	stamped, err := marshalParts([]ContentPart{
+		ToolCall{ID: "c1", Name: "bash", Input: "{}", Finished: true, IssuedAt: 1700},
+		ToolResult{ToolCallID: "c1", Name: "bash", Content: "ok", ResultAt: 1705},
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(stamped), `"issued_at":1700`)
+	require.Contains(t, string(stamped), `"result_at":1705`)
+}
+
+func TestLegacyToolRowWithoutStampsReadsZero(t *testing.T) {
+	t.Parallel()
+
+	sqlDB, q := newTestMessageDB(t)
+	svc := NewService(q)
+	ctx := t.Context()
+
+	legacy := `[{"type":"tool_call","data":{"id":"call_old","name":"bash","input":"{}","provider_executed":false,"finished":true}},` +
+		`{"type":"tool_result","data":{"tool_call_id":"call_old","name":"bash","content":"ok","data":"","mime_type":"","metadata":"","is_error":false}}]`
+	_, err := sqlDB.ExecContext(ctx,
+		`INSERT INTO messages (id, session_id, role, parts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		"legacy-stamp-msg", "legacy-stamp-session", string(Assistant), legacy, 1700000000, 1700000001)
+	require.NoError(t, err)
+
+	got, err := svc.Get(ctx, "legacy-stamp-msg")
+	require.NoError(t, err)
+	calls := got.ToolCalls()
+	results := got.ToolResults()
+	require.Len(t, calls, 1)
+	require.Len(t, results, 1)
+	require.Zero(t, calls[0].IssuedAt,
+		"an unstamped row must read as unknown, never backfilled from created_at/updated_at")
+	require.Zero(t, results[0].ResultAt,
+		"an unstamped row must read as unknown, never backfilled from created_at/updated_at")
+}
+
+func TestToolEventStampsSurviveCheckpointAndFinish(t *testing.T) {
+	t.Parallel()
+
+	_, q := newTestMessageDB(t)
+	svc := NewService(q)
+	ctx := t.Context()
+
+	created, err := svc.Create(ctx, "stamp-session", CreateMessageParams{
+		Role: Assistant,
+		Parts: []ContentPart{
+			ToolCall{ID: "call_a", Name: "bash", Input: "{}", Finished: true, IssuedAt: 1000},
+			ToolCall{ID: "call_b", Name: "bash", Input: "{}", Finished: true, IssuedAt: 1001},
+		},
+	})
+	require.NoError(t, err)
+
+	checkpoint := created.Clone()
+	checkpoint.CheckpointGeneration = 1
+	checkpoint.AddFinish(FinishReasonUnknown, "", "")
+	for i := len(checkpoint.Parts) - 1; i >= 0; i-- {
+		if f, ok := checkpoint.Parts[i].(Finish); ok {
+			f.Partial = true
+			checkpoint.Parts[i] = f
+			break
+		}
+	}
+	require.NoError(t, svc.Update(ctx, checkpoint))
+
+	afterCheckpoint, err := svc.Get(ctx, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, []ToolCall{
+		{ID: "call_a", Name: "bash", Input: "{}", Finished: true, IssuedAt: 1000},
+		{ID: "call_b", Name: "bash", Input: "{}", Finished: true, IssuedAt: 1001},
+	}, afterCheckpoint.ToolCalls())
+
+	finished := afterCheckpoint.Clone()
+	for i := len(finished.Parts) - 1; i >= 0; i-- {
+		if _, ok := finished.Parts[i].(Finish); ok {
+			finished.Parts[i] = Finish{Reason: FinishReasonToolUse, Time: 1010}
+			break
+		}
+	}
+	require.NoError(t, svc.Update(ctx, finished))
+
+	afterFinish, err := svc.Get(ctx, created.ID)
+	require.NoError(t, err)
+	require.True(t, afterFinish.IsFinished())
+	require.Equal(t, []ToolCall{
+		{ID: "call_a", Name: "bash", Input: "{}", Finished: true, IssuedAt: 1000},
+		{ID: "call_b", Name: "bash", Input: "{}", Finished: true, IssuedAt: 1001},
+	}, afterFinish.ToolCalls())
+}
+
+func TestAddToolCallReplacementPreservesIssuedAt(t *testing.T) {
+	t.Parallel()
+
+	msg := &Message{Role: Assistant}
+	msg.AddToolCall(ToolCall{ID: "call_a", Name: "bash", IssuedAt: 111})
+	msg.AddToolCall(ToolCall{ID: "call_a", Name: "bash", Input: `{"command":"true"}`, Finished: true})
+	require.EqualValues(t, 111, msg.ToolCalls()[0].IssuedAt,
+		"a replacement that carries no stamp must not erase the one already recorded")
+
+	msg.AddToolCall(ToolCall{ID: "call_a", Name: "bash", Input: `{"command":"true"}`, Finished: true, IssuedAt: 222})
+	require.EqualValues(t, 222, msg.ToolCalls()[0].IssuedAt,
+		"a stamped replacement is a new issuance and wins")
+	require.Len(t, msg.ToolCalls(), 1, "a reused call ID replaces, never duplicates")
+}
+
+func TestAppendToolCallInputAndFinishToolCallPreserveIssuedAt(t *testing.T) {
+	t.Parallel()
+
+	msg := &Message{Role: Assistant}
+	msg.AddToolCall(ToolCall{ID: "call_a", Name: "bash", IssuedAt: 111})
+	msg.AppendToolCallInput("call_a", `{"command":`)
+	msg.AppendToolCallInput("call_a", `"true"}`)
+	msg.FinishToolCall("call_a")
+
+	calls := msg.ToolCalls()
+	require.Len(t, calls, 1)
+	require.Equal(t, `{"command":"true"}`, calls[0].Input)
+	require.True(t, calls[0].Finished)
+	require.EqualValues(t, 111, calls[0].IssuedAt,
+		"argument deltas and the finish marker are not new issuances")
+}
+
 func BenchmarkPromptWithTextAttachments(b *testing.B) {
 	cases := []struct {
 		name        string

@@ -725,6 +725,7 @@ func (ts *turnStream) onToolCall(tc fantasy.ToolCallContent) error {
 		Input:            input,
 		ProviderExecuted: false,
 		Finished:         true,
+		IssuedAt:         time.Now().Unix(),
 	}
 	ts.mu.Lock()
 	ts.currentAssistant.AddToolCall(toolCall)
@@ -758,6 +759,7 @@ func (ts *turnStream) onToolResult(result fantasy.ToolResultContent) error {
 		}
 	}
 	toolResult := ts.a.convertToToolResult(result)
+	toolResult.ResultAt = time.Now().Unix()
 	// Hallucinated tool names get a self-correctable answer, not a bare error.
 	toolResult = ts.a.augmentUnknownToolResult(toolResult)
 	if ts.sanitizedToolCalls[result.ToolCallID] {
@@ -858,22 +860,5 @@ func (a *sessionAgent) drainDueInjects(sessionID string, genID uint64, historyID
 	return turnstep.DedupInjects(due, historyIDs,
 		func(inj mailboxpkg.PendingInject) string { return inj.Msg.ID },
 		func(inj mailboxpkg.PendingInject) message.Message { return inj.Msg },
-	)
-}
-
-// handleWatchdogFire is the EX-0H root route: the real fire-handler body
-// lives in the turnstep leaf as turnstep.HandleWatchdogFire (no state
-// instantiated there — everything is a parameter). This delegate forwards
-// the cause/durations/model snapshot unchanged and passes a.timeoutHardCapCfg
-// as a method value, so the config read still happens only in the leaf's
-// watchdog.CauseHardCap branch, at the original point. See the leaf doc for the
-// full invariant commentary (first synchronous Store, sync capture, async
-// write, per-cause logs — all preserved verbatim).
-func (a *sessionAgent) handleWatchdogFire(cause watchdog.Cause, elapsed time.Duration, sessionID string, watchdogCauseVal *atomic.Int32, toolMaxDuration, idleTimeout time.Duration, smartModel Model) {
-	turnstep.HandleWatchdogFire(
-		cause, elapsed, sessionID, watchdogCauseVal,
-		toolMaxDuration, idleTimeout,
-		agentcall.Model(smartModel), // Model = agentcall.Model alias
-		a.timeoutHardCapCfg,
 	)
 }
