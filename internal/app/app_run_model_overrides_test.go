@@ -35,6 +35,7 @@ type modelOverrideApp struct {
 	requests chan string
 	bodies   chan []byte
 	release  chan struct{}
+	diag     *modelOverrideDiag
 }
 
 // executeRunStacks returns the stacks of every goroutine inside ExecuteRun, so a
@@ -52,13 +53,118 @@ func executeRunStacks() string {
 	return fmt.Sprintf("goroutines in ExecuteRun: %d\n%s", len(found), strings.Join(found, "\n\n"))
 }
 
+// modelOverrideDiag is failure-only evidence for the waits of these tests
+// (the provider request that sometimes never arrives): a green test prints
+// nothing, a failed wait or a failed test prints ONE JSON report with the
+// timeline of the steps, every request the fake provider saw and the live
+// state the probes read (session, messages), plus the ExecuteRun stacks.
+type modelOverrideDiag struct {
+	mu       sync.Mutex
+	started  time.Time
+	entries  []modelOverrideDiagEntry
+	probes   []modelOverrideDiagProbe
+	reported bool
+}
+
+type modelOverrideDiagEntry struct {
+	AtMs  int64  `json:"at_ms"`
+	Label string `json:"label"`
+	Value any    `json:"value,omitempty"`
+}
+
+type modelOverrideDiagProbe struct {
+	label string
+	read  func() any
+}
+
+// modelOverrideDiags maps a running test to its diag so the shared wait
+// helpers can print the report without a changed signature.
+var modelOverrideDiags sync.Map
+
+func (d *modelOverrideDiag) note(label string, value any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.entries = append(d.entries, modelOverrideDiagEntry{AtMs: time.Since(d.started).Milliseconds(), Label: label, Value: value})
+}
+
+func (d *modelOverrideDiag) probe(label string, read func() any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.probes = append(d.probes, modelOverrideDiagProbe{label: label, read: read})
+}
+
+func modelOverrideErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// modelOverrideSessionProbe reads the stored model slots and the message roles
+// of one session; a read failure is recorded, never thrown.
+func modelOverrideSessionProbe(application *App, id string) func() any {
+	return func() any {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sess, serr := application.Sessions.Get(ctx, id)
+		msgs, merr := application.Messages.List(ctx, id)
+		roles := make([]string, 0, len(msgs))
+		for _, m := range msgs {
+			roles = append(roles, string(m.Role))
+		}
+		return map[string]any{
+			"session_error": modelOverrideErrText(serr), "smart_model_id": sess.SmartModelID, "fast_model_id": sess.FastModelID,
+			"messages_error": modelOverrideErrText(merr), "message_roles": roles,
+		}
+	}
+}
+
+func (d *modelOverrideDiag) report(t *testing.T, why string) {
+	d.mu.Lock()
+	if d.reported {
+		d.mu.Unlock()
+		return
+	}
+	d.reported = true
+	entries := append([]modelOverrideDiagEntry(nil), d.entries...)
+	probes := append([]modelOverrideDiagProbe(nil), d.probes...)
+	started := d.started
+	d.mu.Unlock()
+	state := map[string]any{}
+	for _, p := range probes {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					state[p.label] = map[string]any{"probeError": fmt.Sprint(r)}
+				}
+			}()
+			state[p.label] = p.read()
+		}()
+	}
+	body, err := json.MarshalIndent(map[string]any{
+		"test": t.Name(), "why": why, "elapsed_ms": time.Since(started).Milliseconds(),
+		"gomaxprocs": runtime.GOMAXPROCS(0), "num_cpu": runtime.NumCPU(), "goroutines": runtime.NumGoroutine(),
+		"entries": entries, "state": state,
+	}, "", "  ")
+	if err != nil {
+		body = []byte(err.Error())
+	}
+	t.Logf("[failure diagnostics] %s\n%s", body, executeRunStacks())
+}
+
+func reportModelOverrideDiag(t *testing.T, why string) {
+	if d, ok := modelOverrideDiags.Load(t); ok {
+		d.(*modelOverrideDiag).report(t, why)
+	}
+}
+
 func waitModelOverrideRequest(t *testing.T, requests <-chan string) string {
 	t.Helper()
 	select {
 	case model := <-requests:
 		return model
 	case <-time.After(5 * time.Second):
-		t.Log(executeRunStacks())
+		reportModelOverrideDiag(t, "timed out waiting for the provider request")
 		t.Fatal("timed out waiting for provider request")
 		return ""
 	}
@@ -70,6 +176,7 @@ func waitModelOverrideResult(t *testing.T, result <-chan error) error {
 	case err := <-result:
 		return err
 	case <-time.After(5 * time.Second):
+		reportModelOverrideDiag(t, "timed out waiting for the run result")
 		t.Fatal("timed out waiting for run result")
 		return nil
 	}
@@ -89,11 +196,20 @@ func newModelOverrideApp(t *testing.T) modelOverrideApp {
 	requests := make(chan string, 8)
 	bodies := make(chan []byte, 32)
 	release := make(chan struct{})
+	diag := &modelOverrideDiag{started: time.Now()}
+	modelOverrideDiags.Store(t, diag)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req modelOverrideRequest
 		body, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
 		require.NoError(t, json.Unmarshal(body, &req))
+		released := false
+		select {
+		case <-release:
+			released = true
+		default:
+		}
+		diag.note("provider request", map[string]any{"model": req.Model, "body_bytes": len(body), "release_closed": released, "queued_before": len(requests)})
 		requests <- req.Model
 		bodies <- body
 		select {
@@ -153,6 +269,12 @@ func newModelOverrideApp(t *testing.T) modelOverrideApp {
 			close(release)
 		}
 	})
+	t.Cleanup(func() {
+		if t.Failed() {
+			diag.report(t, "the test failed")
+		}
+		modelOverrideDiags.Delete(t)
+	})
 
 	return modelOverrideApp{
 		app:      application,
@@ -161,6 +283,7 @@ func newModelOverrideApp(t *testing.T) modelOverrideApp {
 		requests: requests,
 		bodies:   bodies,
 		release:  release,
+		diag:     diag,
 	}
 }
 
@@ -422,8 +545,10 @@ func TestExecuteRunModelOverrideSurvivesFreshAppContinuation(t *testing.T) {
 	require.Equal(t, "smart-a", waitModelOverrideRequest(t, h.requests))
 	close(h.release)
 	require.NoError(t, waitModelOverrideResult(t, resultCh))
+	h.diag.note("first run finished", nil)
 	oldDB := h.app.DB()
 	h.app.Shutdown()
+	h.diag.note("old app shut down", nil)
 	freshStore, err := config.Init(h.dataDir, h.dataDir, false)
 	require.NoError(t, err)
 	require.NotSame(t, h.store, freshStore)
@@ -436,6 +561,8 @@ func TestExecuteRunModelOverrideSurvivesFreshAppContinuation(t *testing.T) {
 	}
 	require.NoError(t, err)
 	t.Cleanup(fresh.Shutdown)
+	h.diag.note("fresh app ready", nil)
+	h.diag.probe("fresh app session", modelOverrideSessionProbe(fresh, sess.ID))
 	after, err := fresh.Sessions.Get(t.Context(), sess.ID)
 	require.NoError(t, err)
 	require.Empty(t, after.SmartModelID)
@@ -448,6 +575,13 @@ func TestExecuteRunModelOverrideSurvivesFreshAppContinuation(t *testing.T) {
 		Stderr:            io.Discard,
 		HideSpinner:       true,
 		FailIfSessionBusy: true,
+	})
+	// The provider request must exist by the time ExecuteRun returned: record
+	// what came back, so a missing request can be told from a run that never
+	// reached the provider.
+	h.diag.note("continuation returned", map[string]any{
+		"err": modelOverrideErrText(err), "result_type": fmt.Sprintf("%T", continuation),
+		"result": truncateModelOverrideText(fmt.Sprintf("%+v", continuation), 600), "requests_queued": len(h.requests),
 	})
 	require.NoError(t, err)
 	require.NotNil(t, continuation)
@@ -589,4 +723,11 @@ func TestExecuteRunBusyModelOverrideDoesNotMutateSession(t *testing.T) {
 
 	close(h.release)
 	require.NoError(t, <-firstDone)
+}
+
+func truncateModelOverrideText(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	return s[:limit] + "..."
 }
