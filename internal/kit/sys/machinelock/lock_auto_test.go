@@ -20,7 +20,7 @@ func TestForceSafeCommand(t *testing.T) {
 		want bool
 	}{
 		"go test":            {[]string{"go", "test", "./..."}, true},
-		"go exe path":        {[]string{`C:\Go\bin\go.exe`, "build"}, true},
+		"go exe path":        {[]string{filepath.Join("opt", "go", "bin", "go.exe"), "build"}, true},
 		"capm wrapper":       {[]string{"capm", "2g", "go", "test"}, true},
 		"env and capm":       {[]string{"env", "GOMEMLIMIT=700MiB", "capm", "3g", "go", "vet"}, true},
 		"golangci-lint":      {[]string{"golangci-lint", "run"}, true},
