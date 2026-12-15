@@ -609,7 +609,11 @@ func newAuthaRun(t *testing.T, roles bool) *authaRun {
 		}, map[string]batchLeafFamily{batchdispatch.KindAgent: newBatchAgentFamily(r.install.AgentDeps)})
 		// Token 2 is one attempt redelivered: a refused Start leaves the parked
 		// entry in place and the same attempt is started again.
-		_, err = executor.Start(context.Background(), jobbatch.Launch{ID: jobbatch.ID(node), Token: 2, Task: jobbatch.TaskSpec{Kind: batchdispatch.KindAgent, Payload: payload}}, func(jobbatch.Result) {})
+		started, err := executor.Start(context.Background(), jobbatch.Launch{ID: jobbatch.ID(node), Token: 2, Task: jobbatch.TaskSpec{Kind: batchdispatch.KindAgent, Payload: payload}}, func(jobbatch.Result) {})
+		if err == nil {
+			// An unstopped execution keeps polling for the rest of the package run.
+			t.Cleanup(func() { _ = started.Stop(context.Background()) })
+		}
 		return err
 	}
 	r.phase = func() string {
