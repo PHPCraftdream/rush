@@ -21,10 +21,10 @@ import (
 )
 
 func TestStateEffectiveModelWithAPIPreservesLargeJSONIntegers(t *testing.T) {
-	model := json.RawMessage(`{"large":9007199254740993,"nested":{"value":18446744073709551615}}`)
+	model := json.RawMessage(`{"big":9007199254740993,"nested":{"value":18446744073709551615}}`)
 	got, err := (stateEffectiveModelWithAPI{Model: model, API: apimode.Responses, APISource: "learned"}).MarshalJSON()
 	require.NoError(t, err)
-	assert.Contains(t, string(got), `"large":9007199254740993`)
+	assert.Contains(t, string(got), `"big":9007199254740993`)
 	assert.Contains(t, string(got), `"value":18446744073709551615`)
 }
 
