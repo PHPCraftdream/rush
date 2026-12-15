@@ -41,6 +41,8 @@ reductions are implied. Detailed rollout is also summarized in the
 
 ## Durable question receipts (storage only, dormant)
 
+Question controls consult the durable resume ledger before ordinary inject, await, or resume/new-generation actions. Child-addressed controls (model and CLI `sessions inject`, inject_agent with or without interrupt, `resume_session_id`) use exact child scoping, while `await_tasks` uses owner scoping for its own children. A waiting/answered row or an answer without a consumed-message receipt blocks those actions, even if notices are absent or stale; unreadable ledger state refuses. Read-only inspect reports the durable hold as `awaiting_answer`, and finalization treats an outstanding durable question as a held-question pause (unreadable state fails closed before sealing); neither claims to answer it. The exact parked-question answer path and the legacy held-notice bridge when no durable question row exists keep their existing behavior.
+
 The second additive migration (`20261208000002_batch_resume.sql`) installs
 empty side tables for resumable batch questions; nothing writes them from a
 user-facing mode yet and no question behavior changes. `batch_resume_attempts`
@@ -86,6 +88,22 @@ failure have separate `question_expired` and `resume_unavailable` receipts.
 An `effect_unknown` decision uses the same route chain and accepts typed defer,
 stop, or a verifiable result reference; plain yes is neither a receipt nor
 permission to retry a command. No dormant route mutation wakes a live runtime.
+
+## Continuation authority recheck (dormant)
+
+A resumed agent start rechecks the frozen continuation before its answer
+receipt (C) is written; production does not wire the park registry yet, so the
+hook is dormant. The recheck compares the launch identity with the parked entry,
+resolves the pinned registry and delegated tool live, looks the disk binding up
+live, and compares the frozen ceiling with the owner's current role and the
+admitted child role with the child's bound role. A missing or unreadable role
+source refuses; a session with no bound role is a known "no role". Any
+difference refuses (narrowing is not arbitrated). A continuation that carries
+call credentials refuses, and no validator wired also refuses, both with
+`ErrContinuationAuthority`. A refusal leaves the question `answered`, the answer
+unconsumed and the child history untouched; the same attempt may be started
+again. Not covered yet: a scoped credential rebind, and tenant ownership of a
+disk binding (it is looked up by id only).
 
 
 `rush batch run` executes the root synchronously and waits for it to settle. Its JSON result is `{root_id, owner_session_id, state, leaves}`; each task leaf includes `node_id`, `state`, `code`, `summary`, `output`, `output_status`, and optional `details`. `output_status` is always present and is `available` when the leaf's output was read (including a successful read of zero bytes), `not_started` when the leaf never ran (e.g. a sequential stop skip), or `expired` when a released leaf's cached output is no longer retained; `not_started` and `expired` leaves have empty `output`. Text output lists the root state and each leaf in the legacy line shape; only `not_started` and `expired` leaves append ` output_status=<value>`. `details` is JSON-only. See [batch CLI results and lifecycle](batch-cli-results.md) for output capture, disposal, retention, and safe recovery guidance.
