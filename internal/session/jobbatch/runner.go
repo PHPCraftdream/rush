@@ -612,6 +612,7 @@ type runnerRequest struct {
 	event         Event
 	node          ID
 	adopt         *AdoptedRoot
+	probe         func()
 	reply         chan runnerAnswer
 }
 type runnerRequestOp uint8
@@ -623,6 +624,7 @@ const (
 	runnerRequestOutput
 	runnerRequestInject
 	runnerRequestAdopt
+	runnerRequestProbe // test-only: run probe on the owner loop
 	runnerRequestClose
 )
 

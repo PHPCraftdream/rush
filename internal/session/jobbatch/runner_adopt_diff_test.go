@@ -20,6 +20,30 @@ import (
 // (one transition may append several feed records).
 func exportAdopted(t *testing.T, r *Runner) AdoptedRoot {
 	t.Helper()
+	var image AdoptedRoot
+	r.onLoop(t, runtimeTestContext(t), func() { image = exportAdoptedOnLoop(r) })
+	return image
+}
+
+// onLoop runs fn on the owner loop and returns when it finished, so Runner
+// internals are read without racing the loop.
+func (r *Runner) onLoop(t *testing.T, ctx context.Context, fn func()) {
+	t.Helper()
+	require.NoError(t, r.request(ctx, &runnerRequest{op: runnerRequestProbe, probe: fn}).err)
+}
+
+// identityOf returns the physical identity the live attempt of token carries.
+func (r *Runner) identityOf(t *testing.T, ctx context.Context, token uint64) runnerIdentity {
+	t.Helper()
+	var id runnerIdentity
+	r.onLoop(t, ctx, func() {
+		a := r.attempts[token]
+		id = runnerIdentity{epoch: a.epoch, dispatchID: a.dispatchID, node: a.launch.ID}
+	})
+	return id
+}
+
+func exportAdoptedOnLoop(r *Runner) AdoptedRoot {
 	rootID := r.engine.roots[0].view.ID
 	image := AdoptedRoot{RootID: rootID, Epoch: 4, DispatchID: "source-export", SeqFloor: r.engine.sequence, TokenFloor: r.engine.token, ProjectionFloor: r.engine.sequence, DispatchFloor: r.nextDispatchID}
 	nodes := make([]ID, 0, len(r.engine.nodes))
@@ -187,7 +211,7 @@ func adoptDiffMixed(t *testing.T, s *adoptSide) *Batch {
 	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventParkPublished, Node: "dr.2", Token: token, Seq: 1}))
 	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventAnswerAccepted, Node: "dr.2", Token: token, Seq: 1}))
 	l2.report(Result{State: StateCompleted}) // a stale completion retires the suspended driver
-	s.waitMessage(t, runnerCompletion, runnerIdentity{epoch: s.r.attempts[token].epoch, dispatchID: s.r.attempts[token].dispatchID, node: "dr.2"})
+	s.waitMessage(t, runnerCompletion, s.r.identityOf(t, s.ctx, token))
 	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventParkAcknowledged, Node: "dr.2", Token: token, Seq: 1}))
 	l4.decision <- runtimeTestDecision{err: ErrCapacity}
 	waitRecordAfter(t, s.ctx, s.r, RecordStartRejected, "dr.4", 1)
@@ -358,8 +382,7 @@ func adoptLiveLeaf(t *testing.T, s *adoptSide, img AdoptedRoot) (*runtimeTestAtt
 	a := s.start(t)
 	require.Equal(t, ID("ar.4"), a.launch.ID)
 	s.accept(t, a)
-	att := s.r.attempts[a.launch.Token]
-	return a, runnerIdentity{epoch: att.epoch, dispatchID: att.dispatchID, node: a.launch.ID}
+	return a, s.r.identityOf(t, s.ctx, a.launch.Token)
 }
 
 // adoptInjectStale sends every stale variant of every callback kind through the
