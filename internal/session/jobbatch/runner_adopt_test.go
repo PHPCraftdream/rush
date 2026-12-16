@@ -452,62 +452,38 @@ func TestAdoptAtomicityUnderFault(t *testing.T) {
 	runtimeTestClose(t, ctx, r)
 }
 
-// TestAdoptParkPhaseDifferential captures a real Runner W/A/Y sequence and
-// imports values observed from its engine, rather than constructing the
-// parked node's flags or receipt by hand.
+// TestAdoptParkPhaseDifferential drives a real Runner through W/A/Y and imports
+// the image read from its engine (never a hand-built receipt).
 func TestAdoptParkPhaseDifferential(t *testing.T) {
 	t.Parallel()
-	reportDone := make(chan struct{}, 2)
-	r, exec, _, runctx := runtimeTestNew(t, 1, 64, &runnerRequestHooks{afterMessage: func(m runnerMessage) {
-		if m.kind == runnerCompletion {
-			reportDone <- struct{}{}
-		}
-	}})
-	batch := runtimeTestSubmit(t, runctx, r, "phase", OneItem(TaskSpec{Kind: "controlled"}))
-	attempt := runtimeTestAccept(t, runctx, r, exec, &runtimeTestExecution{})
-	nodeID := attempt.launch.ID
-	require.NoError(t, r.parkEvent(runctx, Event{Type: EventParkPublished, Node: nodeID, Token: attempt.launch.Token, Seq: 1}))
+	s := adoptSideNew(t)
+	runtimeTestSubmit(t, s.ctx, s.r, "phase", OneItem(TaskSpec{Kind: "controlled"}))
+	attempt := s.start(t)
+	s.accept(t, attempt)
+	nodeID, token := attempt.launch.ID, attempt.launch.Token
+	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventParkPublished, Node: nodeID, Token: token, Seq: 1}))
 	// A1 is allowed while the original Start still owns its slot.
-	require.NoError(t, r.parkEvent(runctx, Event{Type: EventAnswerAccepted, Node: nodeID, Token: attempt.launch.Token, Seq: 1}))
-	attempt.report(Result{State: StateCompleted}) // real stale completion retires the driver
-	runtimeTestReceive(t, runctx, reportDone)
-	require.NoError(t, r.parkEvent(runctx, Event{Type: EventParkAcknowledged, Node: nodeID, Token: attempt.launch.Token, Seq: 1}))
+	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventAnswerAccepted, Node: nodeID, Token: token, Seq: 1}))
+	attempt.report(Result{State: StateCompleted}) // a stale completion retires the driver
+	s.waitMessage(t, runnerCompletion, s.r.identityOf(t, s.ctx, token))
+	require.NoError(t, s.r.parkEvent(s.ctx, Event{Type: EventParkAcknowledged, Node: nodeID, Token: token, Seq: 1}))
 
-	// Freeze actual Engine state and projection; the park receipt is created
-	// from the Engine attempt, and ResumePending is the actual engine latch.
-	n := r.engine.nodes[nodeID]
-	require.NotNil(t, n)
-	require.Equal(t, StateRunning, n.view.State)
-	require.False(t, n.parkResume)
-	saved := park.ImageOf(*n.park, string(n.view.Root), string(nodeID))
-	saved.Cursor = 1
-	parkImage := &park.SavedImage{Version: park.AdoptImageVersion, Image: saved, Cursor: 1, Steps: 1, Epoch: 4, ClaimHostID: "phase-host", DispatchID: "phase-dispatch", ProjectionSeq: r.engine.sequence}
-	adopted := AdoptedRoot{
-		RootID: n.view.Root, Epoch: 4, DispatchID: "adopt-dispatch", SeqFloor: r.engine.sequence, TokenFloor: r.engine.token, ProjectionFloor: r.engine.sequence, ParkSeqFloor: saved.Seq,
-		Nodes: []AdoptedNode{
-			{ID: n.view.Root, Ordinal: 0, Spec: runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask()), State: r.engine.nodes[n.view.Root].view.State},
-			{ID: nodeID, Parent: n.parent.view.ID, Ordinal: n.view.Ordinal, Spec: runtimeTestTask(), State: n.view.State, Token: n.view.Token, Attempts: n.view.Attempts, Park: parkImage, ResumePending: n.parkResume},
-		},
-	}
-	_ = batch
-
-	fresh, freshExec, seen, freshctx := adoptTestNew(t)
-	require.NoError(t, fresh.importAdopted(freshctx, adopted))
-	v := runtimeTestView(t, freshctx, fresh, nodeID)
-	snap, err := fresh.Snapshot(freshctx, adopted.RootID)
+	image := exportAdopted(t, s.r)
+	require.False(t, image.Nodes[idToIndex(image, nodeID)].ResumePending, "the answer is accepted but not consumed")
+	fresh, _ := adoptDiffClone(t, s)
+	require.Equal(t, StateRunning, runtimeTestView(t, fresh.ctx, fresh.r, nodeID).State)
+	snap, err := fresh.r.Snapshot(fresh.ctx, image.RootID)
 	require.NoError(t, err)
-	require.Equal(t, StateRunning, v.State)
 	require.Len(t, snap.ParkQuestions, 1)
 	require.Equal(t, park.PhaseAnswered, snap.ParkQuestions[0].Phase)
-	require.False(t, adopted.Nodes[1].ResumePending)
-	require.NoError(t, fresh.CapacityAvailable(freshctx, ""))
-	require.Empty(t, *seen, "unconsumed A is not admitted by capacity notification")
+	require.NoError(t, fresh.r.CapacityAvailable(fresh.ctx, ""))
 	select {
-	case <-freshExec.starts:
-		t.Fatal("unconsumed answered continuation dispatched")
+	case <-fresh.exec.starts:
+		t.Fatal("an unconsumed answered continuation was dispatched")
 	default:
 	}
-	runtimeTestClose(t, freshctx, fresh)
+	runtimeTestClose(t, fresh.ctx, fresh.r)
+	runtimeTestClose(t, s.ctx, s.r)
 }
 
 func TestAdoptAcceptsSkippedAndRunningConsumedLatch(t *testing.T) {
@@ -568,86 +544,46 @@ func TestAdoptDormantWaitingParkDoesNotBlockRoot(t *testing.T) {
 	runtimeTestClose(t, runctx, r)
 }
 
+// TestAdoptCapacityRefusalDifferential imports a consumed answer whose
+// continuation was refused for capacity (Pending with the resume latch) and
+// compares it with the source step by step.
 func TestAdoptCapacityRefusalDifferential(t *testing.T) {
 	t.Parallel()
-	reportDone := make(chan struct{}, 2)
-	source, exec, _, sourceCtx := runtimeTestNew(t, 1, 64, &runnerRequestHooks{afterMessage: func(m runnerMessage) {
-		if m.kind == runnerCompletion {
-			reportDone <- struct{}{}
-		}
-	}})
-	runtimeTestSubmit(t, sourceCtx, source, "diff", OneItem(TaskSpec{Kind: "controlled"}))
-	first := runtimeTestAccept(t, sourceCtx, source, exec, &runtimeTestExecution{})
-	nodeID := first.launch.ID
-	require.NoError(t, source.parkEvent(sourceCtx, Event{Type: EventParkPublished, Node: nodeID, Token: first.launch.Token, Seq: 1}))
-	require.NoError(t, source.parkEvent(sourceCtx, Event{Type: EventAnswerAccepted, Node: nodeID, Token: first.launch.Token, Seq: 1}))
+	src := adoptSideNew(t)
+	batch := runtimeTestSubmit(t, src.ctx, src.r, "diff", OneItem(TaskSpec{Kind: "controlled"}))
+	first := src.start(t)
+	src.accept(t, first)
+	nodeID, token := first.launch.ID, first.launch.Token
+	require.NoError(t, src.r.parkEvent(src.ctx, Event{Type: EventParkPublished, Node: nodeID, Token: token, Seq: 1}))
+	require.NoError(t, src.r.parkEvent(src.ctx, Event{Type: EventAnswerAccepted, Node: nodeID, Token: token, Seq: 1}))
 	first.report(Result{State: StateCompleted})
-	runtimeTestReceive(t, sourceCtx, reportDone)
-	require.NoError(t, source.parkEvent(sourceCtx, Event{Type: EventParkAcknowledged, Node: nodeID, Token: first.launch.Token, Seq: 1}))
-	require.NoError(t, source.parkEvent(sourceCtx, Event{Type: EventAnswerConsumed, Node: nodeID, Token: first.launch.Token, Seq: 1}))
-	refused := runtimeTestReceive(t, sourceCtx, exec.starts)
+	src.waitMessage(t, runnerCompletion, src.r.identityOf(t, src.ctx, token))
+	require.NoError(t, src.r.parkEvent(src.ctx, Event{Type: EventParkAcknowledged, Node: nodeID, Token: token, Seq: 1}))
+	require.NoError(t, src.r.parkEvent(src.ctx, Event{Type: EventAnswerConsumed, Node: nodeID, Token: token, Seq: 1}))
+	refused := src.start(t)
 	refused.decision <- runtimeTestDecision{err: ErrCapacity}
-	waitRecordAfter(t, sourceCtx, source, RecordStartRejected, nodeID, 1)
-	actual := source.engine.nodes[nodeID]
-	require.Equal(t, StatePending, actual.view.State)
-	require.True(t, actual.parkResume)
-	require.Nil(t, source.attempts[refused.launch.Token], "capacity refusal retires/un-charges the continuation attempt")
-	image := exportAdopted(t, source)
-	image.Epoch = 4
-	for i := range image.Nodes {
-		if image.Nodes[i].Park != nil {
-			image.Nodes[i].Park.Epoch = 4
-		}
-	}
-	fresh, freshExec, seen, freshCtx := adoptTestNew(t)
-	require.NoError(t, fresh.importAdopted(freshCtx, image))
-	require.Equal(t, StatePending, runtimeTestView(t, freshCtx, fresh, nodeID).State)
-	require.True(t, fresh.engine.nodes[nodeID].parkResume)
-	// The source's earlier history is intentionally not imported. Compare the
-	// post-checkpoint feed suffixes, which is the shared observable interval.
-	sourceFloor, freshFloor := source.feed.head, fresh.feed.head
-	require.NoError(t, source.CapacityAvailable(sourceCtx, ""))
-	require.NoError(t, fresh.CapacityAvailable(freshCtx, ""))
-	sourceAgain := runtimeTestReceive(t, sourceCtx, exec.starts)
-	freshAgain := runtimeTestReceive(t, freshCtx, freshExec.starts)
-	require.Equal(t, sourceAgain.launch.ID, freshAgain.launch.ID)
-	require.Equal(t, sourceAgain.launch.Token, freshAgain.launch.Token)
-	require.Len(t, *seen, 1)
-	for _, id := range []ID{"diff", nodeID} {
-		sv := runtimeTestView(t, sourceCtx, source, id)
-		fv := runtimeTestView(t, freshCtx, fresh, id)
-		require.Equal(t, sv, fv)
-	}
-	ss, err := source.Snapshot(sourceCtx, "diff")
-	require.NoError(t, err)
-	fs, err := fresh.Snapshot(freshCtx, "diff")
-	require.NoError(t, err)
-	ss.Sequence, fs.Sequence = 0, 0 // imported history is intentionally not replayed
-	require.Equal(t, ss, fs)
-	sourcePage := runtimeTestPage(t, sourceCtx, source)
-	freshPage := runtimeTestPage(t, freshCtx, fresh)
-	filterObservable := func(records []Record, floor uint64) []Record {
-		var out []Record
-		for _, rec := range records {
-			if rec.Cursor <= floor {
-				continue
-			}
-			if rec.Type == RecordNotice || rec.Type == RecordCommand || rec.Type == RecordStarted || rec.Type == RecordStartRejected {
-				rec.Cursor, rec.Sequence = 0, 0 // receiver cursors/sequences restart; checkpoint history is not imported
-				out = append(out, rec)
-			}
-		}
-		return out
-	}
-	require.Equal(t, filterObservable(sourcePage.Records, sourceFloor), filterObservable(freshPage.Records, freshFloor), "notices and feed lifecycle records after checkpoint agree")
-	sourceAgain.decision <- runtimeTestDecision{execution: &runtimeTestExecution{}}
-	freshAgain.decision <- runtimeTestDecision{execution: &runtimeTestExecution{}}
-	sourceAgain.report(Result{State: StateCompleted})
-	freshAgain.report(Result{State: StateCompleted})
-	runtimeTestRecordToken(t, sourceCtx, source, RecordSettled, nodeID, sourceAgain.launch.Token)
-	runtimeTestRecordToken(t, freshCtx, fresh, RecordSettled, nodeID, freshAgain.launch.Token)
-	runtimeTestClose(t, sourceCtx, source)
-	runtimeTestClose(t, freshCtx, fresh)
+	waitRecordAfter(t, src.ctx, src.r, RecordStartRejected, nodeID, 1)
+	var pending, latched bool
+	src.r.onLoop(t, src.ctx, func() {
+		n := src.r.engine.nodes[nodeID]
+		pending, latched = n.view.State == StatePending, n.parkResume
+	})
+	require.True(t, pending)
+	require.True(t, latched)
+
+	dst, ids := adoptDiffClone(t, src)
+	adoptDiffCompare(t, "checkpoint", src, dst, "diff", ids)
+	require.Equal(t, StatePending, runtimeTestView(t, dst.ctx, dst.r, nodeID).State)
+	require.NoError(t, src.r.CapacityAvailable(src.ctx, ""))
+	require.NoError(t, dst.r.CapacityAvailable(dst.ctx, ""))
+	a, b := adoptDiffBothStart(t, src, dst, nodeID)
+	adoptDiffCompare(t, "continuation started", src, dst, "diff", ids)
+	src.settle(t, a, StateCompleted)
+	dst.settle(t, b, StateCompleted)
+	require.Equal(t, runtimeTestWait(t, src.ctx, batch), runtimeTestWait(t, dst.ctx, dst.r.batches["diff"]))
+	adoptDiffCompare(t, "root settled", src, dst, "diff", ids)
+	runtimeTestClose(t, src.ctx, src.r)
+	runtimeTestClose(t, dst.ctx, dst.r)
 }
 
 func TestAdoptImportDoesNotPublishOrCallCommitHook(t *testing.T) {
