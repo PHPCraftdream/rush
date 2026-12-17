@@ -66,7 +66,10 @@ func TestModelsState_NestedProjectContextWindowNearestWins(t *testing.T) {
 	workDir, err := os.Getwd()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.Chdir(workDir)) })
-	projectRoot := t.TempDir()
+	// projectBoundary keys its cache on the canonical (symlink and 8.3
+	// resolved) directory, so the seam key must be canonical too.
+	projectRoot, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	childDir := filepath.Join(projectRoot, "child")
 	require.NoError(t, os.MkdirAll(childDir, 0o755))
 	// projectBoundary has no dotGitRoot fallback (it uses the cached git
