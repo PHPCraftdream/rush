@@ -334,8 +334,10 @@ func seedLocalParkedRoot(t *testing.T, dir string, seedConn *sql.DB, owner, chil
 // ---- deterministic full-store dump ------------------------------------------
 
 // localDumpStore renders EVERY column of EVERY row of EVERY user table
-// deterministically; equal strings = byte-identical store.
-func localDumpStore(t *testing.T, conn *sql.DB) string {
+// deterministically; equal strings = byte-identical store. Rows that mention
+// an exclude marker are skipped: a live Runner under test (the busy-runner case)
+// keeps committing its OWN root's lifecycle (starting -> running) asynchronously.
+func localDumpStore(t *testing.T, conn *sql.DB, exclude ...string) string {
 	t.Helper()
 	ctx := t.Context()
 	names, err := conn.QueryContext(ctx,
@@ -367,22 +369,36 @@ func localDumpStore(t *testing.T, conn *sql.DB) string {
 			}
 			for rows.Next() {
 				require.NoError(t, rows.Scan(ptrs...))
+				var rb strings.Builder
 				for i, v := range vals {
 					if i > 0 {
-						b.WriteString("\x1f")
+						rb.WriteString("\x1f")
 					}
 					if bb, ok := v.([]byte); ok {
-						b.Write(bb)
+						rb.Write(bb)
 					} else {
-						fmt.Fprintf(&b, "%v", v)
+						fmt.Fprintf(&rb, "%v", v)
 					}
 				}
-				b.WriteString("\x1e")
+				rb.WriteString("\x1e")
+				if !localRowExcluded(rb.String(), exclude) {
+					b.WriteString(rb.String())
+				}
 			}
 			require.NoError(t, rows.Err())
 		}()
 	}
 	return b.String()
+}
+
+// localRowExcluded reports whether a rendered row mentions an exclude marker.
+func localRowExcluded(row string, exclude []string) bool {
+	for _, marker := range exclude {
+		if strings.Contains(row, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // localAdoptionRow reads the adoption claim of one root.
