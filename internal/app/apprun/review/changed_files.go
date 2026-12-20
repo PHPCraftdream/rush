@@ -74,12 +74,15 @@ func (b ChangedFilesBaseline) AttachTo(ctx context.Context, r *RunResult) {
 // workingDir, slash-separated.
 func ChangedFilesBetween(ctx context.Context, before, after GitSnapshot, workingDir string) []ChangedFile {
 	out := make([]ChangedFile, 0)
-	// Resolve the repo top ONCE: hoisting this out of the loop keeps a
-	// 500-file run at one git process instead of 500. Empty on failure.
-	var top string
+	// Resolve workingDir's offset below the repo top ONCE: hoisting this out of
+	// the loop keeps a 500-file run at one git process instead of 500. A
+	// repo-relative prefix (not the absolute toplevel) is immune to 8.3 short
+	// names, case and symlink spellings of the same directory. Empty at the
+	// top and on failure.
+	var prefix string
 	if strings.TrimSpace(workingDir) != "" {
-		if out0, err := EvidenceGit(ctx, workingDir, "rev-parse", "--show-toplevel"); err == nil {
-			top = strings.TrimSpace(out0)
+		if out0, err := EvidenceGit(ctx, workingDir, "rev-parse", "--show-prefix"); err == nil {
+			prefix = strings.TrimRight(out0, "\r\n")
 		}
 	}
 	// Sources of renames the after snapshot already reports: the numstat
@@ -135,9 +138,9 @@ func ChangedFilesBetween(ctx context.Context, before, after GitSnapshot, working
 				entry = ChangedFile{Path: path, Status: "deleted"}
 			}
 		}
-		entry.Path = relativeToWorkingDir(workingDir, top, entry.Path)
+		entry.Path = relativeToWorkingDir(prefix, entry.Path)
 		if entry.From != "" {
-			entry.From = relativeToWorkingDir(workingDir, top, entry.From)
+			entry.From = relativeToWorkingDir(prefix, entry.From)
 		}
 		out = append(out, entry)
 	}
@@ -145,29 +148,20 @@ func ChangedFilesBetween(ctx context.Context, before, after GitSnapshot, working
 	return out
 }
 
-// relativeToWorkingDir converts a git-reported path (repo-root relative, or
-// already cwd-relative depending on git) to one relative to workingDir and
-// slash-separated, tolerating every failure by keeping the raw path. It makes
-// NO git calls: top is resolved once by the caller ("" when unavailable).
-func relativeToWorkingDir(workingDir, top, p string) string {
+// relativeToWorkingDir converts a git-reported repo-root-relative path to one
+// relative to the working directory and slash-separated, tolerating every
+// failure by keeping the raw path. prefix is the working directory's
+// repo-relative offset ("sub/dir/", "" at the top or when unknown), resolved
+// once by the caller: this makes NO git calls and touches no absolute path.
+func relativeToWorkingDir(prefix, p string) string {
 	p = filepath.ToSlash(p)
-	if strings.TrimSpace(workingDir) == "" || top == "" {
+	prefix = strings.TrimSuffix(filepath.ToSlash(prefix), "/")
+	if prefix == "" {
 		return p
 	}
-	if sameDir(top, workingDir) {
-		return p
-	}
-	abs := filepath.Join(top, filepath.FromSlash(p))
-	rel, err := filepath.Rel(workingDir, abs)
+	rel, err := filepath.Rel(filepath.FromSlash(prefix), filepath.FromSlash(p))
 	if err != nil {
 		return p
 	}
 	return filepath.ToSlash(rel)
-}
-
-// sameDir reports whether a and b name the same directory. Windows paths may
-// differ only in case, so the comparison falls back to case-insensitive.
-func sameDir(a, b string) bool {
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	return ca == cb || strings.EqualFold(ca, cb)
 }
