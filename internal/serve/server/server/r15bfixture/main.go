@@ -297,7 +297,7 @@ func seedQuestion(w http.ResponseWriter, r *http.Request, a *app.App) {
 		}
 	}
 	if leaf.NodeID == "" {
-		http.Error(w, "the batch has no live task leaf yet", 409)
+		http.Error(w, "the batch has no live task leaf yet", http.StatusConflict)
 		return
 	}
 	childSession, err := a.Sessions.CreateTaskSession(ctx, callID, owner, "r15b fixture question")
