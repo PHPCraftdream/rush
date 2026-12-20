@@ -96,9 +96,10 @@ var (
 	localAttachHooks  = map[string]func(stage string) error{}
 )
 
-// setLocalAttachTestHook registers a per-root stage hook; returns the
-// restore func. The hook fires once per stage name.
-func setLocalAttachTestHook(root string, hook func(stage string) error) func() {
+// setLocalAttachTestHook registers a stage hook for one root in one data
+// directory (concurrent tests reusing a root id must not share a hook).
+func setLocalAttachTestHook(dir, root string, hook func(stage string) error) func() {
+	root = dir + "\x00" + root
 	localAttachHookMu.Lock()
 	defer localAttachHookMu.Unlock()
 	prev, had := localAttachHooks[root]
@@ -115,9 +116,9 @@ func setLocalAttachTestHook(root string, hook func(stage string) error) func() {
 }
 
 // localAttachStage fires the root's hook at one named stage.
-func localAttachStage(root, stage string) error {
+func localAttachStage(dir, root, stage string) error {
 	localAttachHookMu.Lock()
-	hook := localAttachHooks[root]
+	hook := localAttachHooks[dir+"\x00"+root]
 	localAttachHookMu.Unlock()
 	if hook == nil {
 		return nil
@@ -163,6 +164,7 @@ type localAttachRun struct {
 	writer   *sql.DB
 	hs       *sessionhosts.HostStore
 	host     string
+	dir      string // data directory: part of the test-hook key
 	root     string
 	epoch    int64 // claimed epoch; 0 (and no-op release) before the claim
 	children []string
@@ -172,7 +174,7 @@ type localAttachRun struct {
 // generation's writes (except after "after_register": registration cannot be
 // undone); a crash error is returned with NO compensation.
 func (a *localAttachRun) fire(ctx context.Context, stage string) error {
-	err := localAttachStage(a.root, stage)
+	err := localAttachStage(a.dir, a.root, stage)
 	if err == nil {
 		return nil
 	}
@@ -283,7 +285,7 @@ func AttachLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string) 
 		}
 	}
 
-	run := &localAttachRun{writer: writer, hs: hs, host: host, root: root}
+	run := &localAttachRun{writer: writer, hs: hs, host: host, dir: DataDirectory(p), root: root}
 
 	// 7. Dead claimant recovery: hand the row back to the reserved owner first.
 	if deadHost != "" {
