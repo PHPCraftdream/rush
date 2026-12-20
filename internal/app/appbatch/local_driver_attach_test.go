@@ -328,12 +328,12 @@ func TestLocalAttachRefusalsLeaveStoreByteIdentical(t *testing.T) {
 	}
 	// zero for every refusal except busy-runner, whose own submit
 	// legitimately started one leaf on the executor.
-	assertRefused := func(t *testing.T, host *localHost, want error, wantStarts int32) string {
+	assertRefused := func(t *testing.T, host *localHost, want error, wantStarts int32, exclude ...string) string {
 		t.Helper()
-		before := localDumpStore(t, host.conn)
+		before := localDumpStore(t, host.conn, exclude...)
 		_, err := AttachLocalRoot(t.Context(), host.cli, "owner", "r1")
 		require.ErrorIs(t, err, want)
-		require.Equal(t, before, localDumpStore(t, host.conn), "refusal wrote NOTHING")
+		require.Equal(t, before, localDumpStore(t, host.conn, exclude...), "refusal wrote NOTHING")
 		requireUnclaimed(t, host, "r1")
 		require.Equal(t, wantStarts, host.exec.starts.Load())
 		var cursors int
@@ -409,7 +409,8 @@ func TestLocalAttachRefusalsLeaveStoreByteIdentical(t *testing.T) {
 			Root: "busy-root", Spec: jobbatch.OneItem(jobbatch.TaskSpec{Kind: batchdispatch.KindGeneric, Payload: payload}),
 		})
 		require.NoError(t, err)
-		assertRefused(t, host, ErrLocalAttachRunnerBusy, 1)
+		// The busy root's own leaf goes starting -> running asynchronously: those rows are not the attach's.
+		assertRefused(t, host, ErrLocalAttachRunnerBusy, 1, "busy-root")
 	})
 	t.Run("no handoff row", func(t *testing.T) {
 		t.Parallel()
