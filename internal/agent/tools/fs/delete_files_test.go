@@ -10,13 +10,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
 
@@ -188,7 +188,7 @@ func TestDeleteFilesSymlinkInsideRemovedAsLinkNotTarget(t *testing.T) {
 
 func TestDeleteFilesGitPathsRefused(t *testing.T) {
 	dir := t.TempDir()
-	cmd := exec.CommandContext(t.Context(), "git", "init")
+	cmd := platform.Command(t.Context(), "git", "init")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	require.NoError(t, cmd.Run())
