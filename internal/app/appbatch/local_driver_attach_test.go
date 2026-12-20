@@ -169,7 +169,7 @@ func TestLocalAttachCrashRecovery(t *testing.T) {
 			host1 := newLocalHost(t, dir, "owner", "reg-1")
 			role := localRole(t, "coder")
 			leafID := seedLocalParkedRoot(t, dir, seedConn, "owner", "child", "r1", "host-old", "runner-old", "", role, localSeedOpts{})
-			restore := setLocalAttachTestHook("r1", func(s string) error {
+			restore := setLocalAttachTestHook(DataDirectory(host1.cli), "r1", func(s string) error {
 				if s == stage {
 					return errLocalAttachCrash
 				}
@@ -409,7 +409,15 @@ func TestLocalAttachRefusalsLeaveStoreByteIdentical(t *testing.T) {
 			Root: "busy-root", Spec: jobbatch.OneItem(jobbatch.TaskSpec{Kind: batchdispatch.KindGeneric, Payload: payload}),
 		})
 		require.NoError(t, err)
-		// The busy root's own leaf goes starting -> running asynchronously: those rows are not the attach's.
+		// The busy root's own leaf goes starting -> running asynchronously. Wait until the
+		// live Runner's checkpoint records the start, so the byte comparison starts quiet;
+		// the busy root's own rows are not the attach's and stay out of it.
+		require.Eventually(t, func() bool {
+			var kind string
+			err := host.conn.QueryRowContext(t.Context(),
+				"SELECT event_type FROM batch_runner_checkpoints WHERE host_id = ?", host.hostStore.HostID()).Scan(&kind)
+			return err == nil && kind == "started"
+		}, 10*time.Second, 5*time.Millisecond, "the busy leaf's start must be committed")
 		assertRefused(t, host, ErrLocalAttachRunnerBusy, 1, "busy-root")
 	})
 	t.Run("no handoff row", func(t *testing.T) {
@@ -470,7 +478,7 @@ func TestLocalAttachChildClaimFailureReleasesGeneration(t *testing.T) {
 	var other *sessionhosts.HostStore
 	var hookErr error
 	var once sync.Once
-	restore := setLocalAttachTestHook("r1", func(string) error {
+	restore := setLocalAttachTestHook(DataDirectory(host.cli), "r1", func(string) error {
 		once.Do(func() {
 			other = sessionhosts.NewHostStore(host.conn, dir, os.Getpid(), "other")
 			_, hookErr = other.EnsureHost(ctx)
@@ -574,7 +582,7 @@ func TestLocalAttachCanceledAfterClaimReleasesAndRetries(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			restore := setLocalAttachTestHook(root, func(s string) error {
+			restore := setLocalAttachTestHook(DataDirectory(host.cli), root, func(s string) error {
 				if s != stage {
 					return nil
 				}
