@@ -396,9 +396,7 @@ func TestDefaultJobTimeout_ExplicitWallPrintingJobSurvivesIdleUntilWall(t *testi
 	sh, _ := jobTimeoutBashBackground(t, env, sess.ID, command, wall, idle)
 	// The start response waits up to 1s; another 2.2s puts total elapsed past
 	// the idle fire window (~2s) while still inside the 4s wall.
-	select {
-	case <-time.After(2200 * time.Millisecond):
-	}
+	<-time.After(2200 * time.Millisecond)
 	require.False(t, sh.IsDone(), "printing job must not be idle-killed")
 	require.Eventually(t, sh.IsDone, 10*time.Second, 20*time.Millisecond,
 		"explicit wall deadline did not terminate the printing job")
@@ -425,8 +423,6 @@ func TestDefaultJobTimeout_OffEndsNeitherLimit(t *testing.T) {
 	require.Zero(t, idle)
 
 	sh, _ := jobTimeoutBashBackground(t, env, sess.ID, command, wall, idle)
-	select {
-	case <-time.After(2500 * time.Millisecond):
-	}
+	<-time.After(2500 * time.Millisecond)
 	require.False(t, sh.IsDone(), "explicit off must disable both wall and idle limits")
 }
