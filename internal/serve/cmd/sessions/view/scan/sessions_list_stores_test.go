@@ -31,6 +31,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/spf13/cobra"
@@ -667,6 +669,24 @@ func TestSessionsListAllStores_LiveDriverBetweenTurnsIsRunning(t *testing.T) {
 			"a live driver marker with outstanding batch work must classify running, got row: %s", row)
 		require.NotContains(t, row, "finished")
 	}
+}
+
+// Work held open only by a killed driver is not a running lane: a store kept
+// for a month listed every crashed session as running.
+func TestSessionsListAllStores_DeadDriverIsNotRunning(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []sessionfacts.ActivityKind{sessionfacts.ActivityBetweenTurns, sessionfacts.ActivityDelegating} {
+		v := sessionfacts.ActivityVerdict{Kind: kind}
+		require.Equal(t, "running", crossStoreState(v, coresession.Session{ID: "s"}, nil, time.Now()))
+		v.DriverDead = true
+		require.Equal(t, "finished (driver died)", crossStoreState(v, coresession.Session{ID: "s"}, nil, time.Now()))
+	}
+	scheduled := sessionfacts.ActivityVerdict{Kind: sessionfacts.ActivityBetweenTurns, WaitingOn: []string{sessionfacts.WaitSchedule}}
+	ended := coresession.Session{ID: "s", EndedReason: "timeout"}
+	require.Equal(t, "finished (exit timeout)", crossStoreState(scheduled, ended, nil, time.Now()),
+		"an open schedule without a driver runs nothing")
+	scheduled.PID = 42
+	require.Equal(t, "running", crossStoreState(scheduled, ended, nil, time.Now()))
 }
 
 // TestSessionsListAllStores_DiscoveredWorktreeWithoutStoreOmitted pins the
