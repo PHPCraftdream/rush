@@ -121,6 +121,11 @@ type RunResult struct {
 	DeletedFilesTruncated bool `json:"deleted_files_truncated,omitempty"`
 	DeletedFilesTotal     int  `json:"deleted_files_total,omitempty"`
 
+	// SlotWaitMs is how long the run waited for a machine-wide run slot
+	// before its clocks started. Additive, stable envelope field; omitted
+	// when there was no wait.
+	SlotWaitMs int64 `json:"slot_wait_ms,omitempty"`
+
 	// finalTextWarnings is the subset of Warnings that describes THIS turn's
 	// final_text (empty, truncated, reduced). Not on the wire: the `rush run`
 	// loop drops it for a turn another turn superseded as the answer.
