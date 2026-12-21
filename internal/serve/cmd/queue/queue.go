@@ -53,6 +53,7 @@ type Task struct {
 	Worktree       string
 	WorktreeBase   string
 	WorktreeBranch string
+	WorktreeFetch  bool
 	Attempts       int64
 	RetryCount     int64
 	WaitReason     string
@@ -83,7 +84,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 		&t.MaxCost, &t.MaxTokens, &t.TimeoutSec, &t.Status,
 		&t.Cost, &t.Tokens, &t.ExitReason,
 		&t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.WorkspaceRoot,
-		&t.Worktree, &t.WorktreeBase, &t.WorktreeBranch,
+		&t.Worktree, &t.WorktreeBase, &t.WorktreeBranch, &t.WorktreeFetch,
 		&t.Attempts, &t.RetryCount, &t.WaitReason, &t.DueAt,
 	); err != nil {
 		return Task{}, err
@@ -96,7 +97,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 // ("SELECT *" style expansion, matching internal/db/sql). workspace_root is
 // part of it since WS-1 (#1142 step C): an operator listing the queue must
 // see which checkout a task belongs to.
-const taskColumns = `id, COALESCE(session_id,''), prompt, COALESCE(role,''), COALESCE(max_cost,0), COALESCE(max_tokens,0), COALESCE(timeout_sec,0), status, cost, tokens, COALESCE(exit_reason,''), created_at, started_at, finished_at, workspace_root, COALESCE(worktree,''), COALESCE(worktree_base,''), COALESCE(worktree_branch,''), COALESCE(attempts,0), COALESCE(retry_count,0), COALESCE(wait_reason,''), COALESCE(due_at,0)`
+const taskColumns = `id, COALESCE(session_id,''), prompt, COALESCE(role,''), COALESCE(max_cost,0), COALESCE(max_tokens,0), COALESCE(timeout_sec,0), status, cost, tokens, COALESCE(exit_reason,''), created_at, started_at, finished_at, workspace_root, COALESCE(worktree,''), COALESCE(worktree_base,''), COALESCE(worktree_branch,''), COALESCE(worktree_fetch,0), COALESCE(attempts,0), COALESCE(retry_count,0), COALESCE(wait_reason,''), COALESCE(due_at,0)`
 
 // Service provides CRUD for the queue_tasks table.
 type Service struct {
@@ -188,6 +189,7 @@ func ensureQueueColumns(ctx context.Context, db *sql.DB) error {
 		{"worktree", "ALTER TABLE queue_tasks ADD COLUMN worktree TEXT NOT NULL DEFAULT ''"},
 		{"worktree_base", "ALTER TABLE queue_tasks ADD COLUMN worktree_base TEXT NOT NULL DEFAULT ''"},
 		{"worktree_branch", "ALTER TABLE queue_tasks ADD COLUMN worktree_branch TEXT NOT NULL DEFAULT ''"},
+		{"worktree_fetch", "ALTER TABLE queue_tasks ADD COLUMN worktree_fetch INTEGER NOT NULL DEFAULT 0"},
 		{"attempts", "ALTER TABLE queue_tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"},
 		{"retry_count", "ALTER TABLE queue_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"},
 		{"wait_reason", "ALTER TABLE queue_tasks ADD COLUMN wait_reason TEXT NOT NULL DEFAULT ''"},
@@ -293,12 +295,12 @@ func (s *Service) AddTask(ctx context.Context, t Task) (string, error) {
 			return "", fmt.Errorf(dup, t.Worktree)
 		}
 		_, err = rx.ExecContext(ctx,
-			`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+			`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch, worktree_fetch)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
 			id, sql.NullString{String: t.SessionID, Valid: t.SessionID != ""},
 			t.Prompt, sql.NullString{String: t.Role, Valid: t.Role != ""},
 			t.MaxCost, t.MaxTokens, t.TimeoutSec, now, s.workspaceRoot,
-			t.Worktree, t.WorktreeBase, t.WorktreeBranch,
+			t.Worktree, t.WorktreeBase, t.WorktreeBranch, t.WorktreeFetch,
 		)
 		if err != nil {
 			rx.Rollback()
@@ -314,12 +316,12 @@ func (s *Service) AddTask(ctx context.Context, t Task) (string, error) {
 	}
 
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+		`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch, worktree_fetch)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
 		id, sql.NullString{String: t.SessionID, Valid: t.SessionID != ""},
 		t.Prompt, sql.NullString{String: t.Role, Valid: t.Role != ""},
 		t.MaxCost, t.MaxTokens, t.TimeoutSec, now, s.workspaceRoot,
-		t.Worktree, t.WorktreeBase, t.WorktreeBranch,
+		t.Worktree, t.WorktreeBase, t.WorktreeBranch, t.WorktreeFetch,
 	)
 	if err != nil {
 		return "", fmt.Errorf("queue add: %w", err)
