@@ -675,7 +675,7 @@ func TestSessionsListAllStores_LiveDriverBetweenTurnsIsRunning(t *testing.T) {
 // while a store that exists but cannot be read is still reported unreadable.
 func TestSessionsListAllStores_DiscoveredWorktreeWithoutStoreOmitted(t *testing.T) {
 	cmdtest.IsolateConfigEnvForTests(t)
-	mainRoot, err := os.MkdirTemp("", "rush-cross-store-nostore-*")
+	mainRoot, err := os.MkdirTemp("", "rush-cross-store-absent-*")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(mainRoot) })
 	t.Cleanup(func() { waitForSQLiteHandleRelease(t, mainRoot) })
