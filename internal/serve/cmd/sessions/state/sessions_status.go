@@ -148,9 +148,12 @@ type sessionStatusChildren struct {
 // observed state (the why renderer's vocabulary, cancelling and
 // disappeared included), and whether it is nonterminal held work.
 type sessionStatusBatchRoot struct {
-	RootID string `json:"root_id"`
-	State  string `json:"state"`
-	Held   bool   `json:"held"`
+	RootID         string                       `json:"root_id"`
+	State          string                       `json:"state"`
+	Held           bool                         `json:"held"`
+	ToolCallID     string                       `json:"tool_call_id,omitempty"`
+	AgeSeconds     int64                        `json:"age_seconds"`
+	OutstandingJob *sessionStatusOutstandingJob `json:"outstanding_job,omitempty"`
 }
 
 // sessionStatusBatch answers "is the batch work terminal" with the same
@@ -331,7 +334,22 @@ func sessionsStatusSnapshotObserved(ctx context.Context, a *app.App, dataDir, se
 		batch.Terminal = true
 	}
 	for _, r := range f.Roots {
-		batch.Roots = append(batch.Roots, sessionStatusBatchRoot{RootID: r.RootID, State: r.State, Held: r.Held})
+		br := sessionStatusBatchRoot{RootID: r.RootID, State: r.State, Held: r.Held, ToolCallID: r.ToolCallID}
+		if !r.StartedAt.IsZero() {
+			if age := int64(now.Sub(r.StartedAt).Seconds()); age > 0 {
+				br.AgeSeconds = age
+			}
+		}
+		if r.JobNodeID != "" {
+			var jobAge int64
+			if !r.JobStartedAt.IsZero() {
+				if age := int64(now.Sub(r.JobStartedAt).Seconds()); age > 0 {
+					jobAge = age
+				}
+			}
+			br.OutstandingJob = &sessionStatusOutstandingJob{NodeID: r.JobNodeID, Kind: r.JobKind, AgeSeconds: jobAge}
+		}
+		batch.Roots = append(batch.Roots, br)
 	}
 	rep.Batch = batch
 
@@ -772,7 +790,11 @@ func renderSessionsStatusReport(w io.Writer, rep sessionStatusReport) {
 			if r.Held {
 				state += " (held)"
 			}
-			parts = append(parts, fmt.Sprintf("root %s %s", cliout.Short(r.RootID), state))
+			part := fmt.Sprintf("root %s %s", cliout.Short(r.RootID), state)
+			if extra := batchRootJobText(r); extra != "" {
+				part += "; " + extra
+			}
+			parts = append(parts, part)
 		}
 		fmt.Fprintf(w, "; %s", strings.Join(parts, ", "))
 	}

@@ -12,9 +12,41 @@ import (
 	"strings"
 	"time"
 
+	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 )
+
+// sessionStatusOutstandingJob names one nonterminal task node under a live
+// batch root and how long it has been running.
+type sessionStatusOutstandingJob struct {
+	NodeID     string `json:"node_id"`
+	Kind       string `json:"kind,omitempty"`
+	AgeSeconds int64  `json:"age_seconds"`
+}
+
+// batchRootJobText names the root's tool call/job ("outstanding job") and
+// age for the plain-text status line (empty when no job data exists).
+func batchRootJobText(r sessionStatusBatchRoot) string {
+	parts := make([]string, 0, 3)
+	if r.ToolCallID != "" {
+		parts = append(parts, "job "+cliout.Short(r.ToolCallID))
+	}
+	if r.AgeSeconds > 0 {
+		parts = append(parts, "age "+sesskit.FormatDurationShort(time.Duration(r.AgeSeconds)*time.Second))
+	}
+	if r.OutstandingJob != nil && r.OutstandingJob.NodeID != "" {
+		job := "outstanding " + cliout.Short(r.OutstandingJob.NodeID)
+		if r.OutstandingJob.Kind != "" {
+			job += " (" + r.OutstandingJob.Kind + ")"
+		}
+		if r.OutstandingJob.AgeSeconds > 0 {
+			job += " age " + sesskit.FormatDurationShort(time.Duration(r.OutstandingJob.AgeSeconds)*time.Second)
+		}
+		parts = append(parts, job)
+	}
+	return strings.Join(parts, ", ")
+}
 
 const endedReasonPeakHours = sesskit.EndedReasonPeakHours
 
