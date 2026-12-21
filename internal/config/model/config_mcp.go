@@ -139,6 +139,10 @@ type WorktreeOptions struct {
 	// from when --base is not passed. An unresolvable ref refuses the
 	// run. Empty means the main checkout's HEAD.
 	DefaultBase string `json:"default_base,omitempty" jsonschema:"description=Git ref a new --worktree branch is created from when --base is not passed (example: origin/main); an unresolvable ref refuses the run. Default: the main checkout's HEAD.,example=origin/main"`
+
+	// Fetch opts `rush run --worktree` into fetching the resolved
+	// <remote>/<ref> base before creating a NEW branch. Off by default.
+	Fetch bool `json:"fetch,omitempty" jsonschema:"description=Fetch the remote of the resolved --worktree base (only <remote>/<ref> bases) before creating a new branch; the base ref itself is unchanged and the fetch never runs when the branch already exists. Off by default; --fetch wins.,default=false"`
 }
 
 type TUIOptions struct {
@@ -277,19 +281,24 @@ type Options struct {
 	// the SQLite database and workspace overrides. Relative paths are
 	// resolved against the working directory; absolute paths are used
 	// verbatim. After defaulting the stored value is always absolute.
+	DataDirectory string `json:"data_directory,omitempty" jsonschema:"description=Directory for storing application data. Relative paths are resolved against the working directory; absolute paths are used as-is.,default=.rush,example=.rush"`
 	// Worktree holds options for `rush run --worktree` worktree creation.
 	// Pointer so nil means "no worktree options configured".
-	Worktree                  *WorktreeOptions `json:"worktree,omitempty" jsonschema:"description=Options for rush run --worktree worktree creation"`
-	DataDirectory             string           `json:"data_directory,omitempty" jsonschema:"description=Directory for storing application data. Relative paths are resolved against the working directory; absolute paths are used as-is.,default=.rush,example=.rush"`
-	DisabledTools             []string         `json:"disabled_tools,omitempty" jsonschema:"description=List of built-in tools to disable and hide from the agent,example=bash,example=sourcegraph"`
-	DisableProviderAutoUpdate bool             `json:"disable_provider_auto_update,omitempty" jsonschema:"description=Disable providers auto-update,default=false"`
-	DisableDefaultProviders   bool             `json:"disable_default_providers,omitempty" jsonschema:"description=Ignore all default/embedded providers. When enabled\\, providers must be fully specified in the config file with base_url\\, models\\, and api_key - no merging with defaults occurs,default=false"`
-	Attribution               *Attribution     `json:"attribution,omitempty" jsonschema:"description=Attribution settings for generated content"`
-	DisableMetrics            bool             `json:"disable_metrics,omitempty" jsonschema:"description=Disable sending metrics,default=false"`
-	InitializeAs              string           `json:"initialize_as,omitempty" jsonschema:"description=Name of the context file to create/update during project initialization,default=AGENTS.md,example=AGENTS.md,example=RUSH.md,example=CLAUDE.md,example=docs/LLMs.md"`
-	Progress                  *bool            `json:"progress,omitempty" jsonschema:"description=Show indeterminate progress updates during long operations,default=true"`
-	DisableNotifications      bool             `json:"disable_notifications,omitempty" jsonschema:"description=Disable desktop notifications,default=false"`
-	DisabledSkills            []string         `json:"disabled_skills,omitempty" jsonschema:"description=List of skill names to disable and hide from the agent,example=rush-config"`
+	Worktree *WorktreeOptions `json:"worktree,omitempty" jsonschema:"description=Options for rush run --worktree worktree creation"`
+	// MaxConcurrentRuns caps how many `rush run` processes may run at once on
+	// this machine; 0, the default, is unlimited and the run gate is never
+	// touched. Global-only: read from the global config slots, never from a
+	// workspace config. RUSH_MAX_RUNS overrides it per invocation.
+	MaxConcurrentRuns         int          `json:"max_concurrent_runs,omitempty" jsonschema:"description=Machine-wide ceiling on simultaneous rush run processes\\, which then wait in FIFO order for a free slot. Global-only key. 0 = unlimited (default). The RUSH_MAX_RUNS environment variable overrides it.,default=0,example=3"`
+	DisabledTools             []string     `json:"disabled_tools,omitempty" jsonschema:"description=List of built-in tools to disable and hide from the agent,example=bash,example=sourcegraph"`
+	DisableProviderAutoUpdate bool         `json:"disable_provider_auto_update,omitempty" jsonschema:"description=Disable providers auto-update,default=false"`
+	DisableDefaultProviders   bool         `json:"disable_default_providers,omitempty" jsonschema:"description=Ignore all default/embedded providers. When enabled\\, providers must be fully specified in the config file with base_url\\, models\\, and api_key - no merging with defaults occurs,default=false"`
+	Attribution               *Attribution `json:"attribution,omitempty" jsonschema:"description=Attribution settings for generated content"`
+	DisableMetrics            bool         `json:"disable_metrics,omitempty" jsonschema:"description=Disable sending metrics,default=false"`
+	InitializeAs              string       `json:"initialize_as,omitempty" jsonschema:"description=Name of the context file to create/update during project initialization,default=AGENTS.md,example=AGENTS.md,example=RUSH.md,example=CLAUDE.md,example=docs/LLMs.md"`
+	Progress                  *bool        `json:"progress,omitempty" jsonschema:"description=Show indeterminate progress updates during long operations,default=true"`
+	DisableNotifications      bool         `json:"disable_notifications,omitempty" jsonschema:"description=Disable desktop notifications,default=false"`
+	DisabledSkills            []string     `json:"disabled_skills,omitempty" jsonschema:"description=List of skill names to disable and hide from the agent,example=rush-config"`
 	// AllowPrivateNetworkFetch disables the SSRF guard (see
 	// internal/agent/tools/ssrf_guard.go) on download/fetch/agentic_fetch/
 	// web_fetch/web_search/sourcegraph, letting the model reach
