@@ -30,6 +30,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
@@ -687,6 +688,24 @@ func TestSessionsListAllStores_DeadDriverIsNotRunning(t *testing.T) {
 		"an open schedule without a driver runs nothing")
 	scheduled.PID = 42
 	require.Equal(t, "running", crossStoreState(scheduled, ended, nil, time.Now()))
+}
+
+// An expired liveness read proves nothing: 210 of 391 sessions once read as
+// running because their facts were not read in time.
+func TestSessionsListAllStores_UnreadLivenessIsNotRunning(t *testing.T) {
+	t.Parallel()
+	s := coresession.Session{ID: "s", EndedReason: "done"}
+	v := sessionfacts.ClassifySessionActivity(sessionfacts.ActivityFacts{
+		EndedReason: "done", Unreadable: []string{"the session's own jobs", "the session's wake schedules"},
+	})
+	require.Equal(t, "unreadable: the session's own jobs, the session's wake schedules", crossStoreState(v, s, nil, time.Now()))
+	beats := map[string]heartbeat.Entry{"s": {Session: "s", Alive: true}}
+	require.Equal(t, "running", crossStoreState(v, s, beats, time.Now()), "a live heartbeat is evidence of its own")
+
+	proven := sessionfacts.ClassifySessionActivity(sessionfacts.ActivityFacts{
+		OwnRunningJobs: 1, Unreadable: []string{"the session's wake schedules"},
+	})
+	require.Equal(t, "running", crossStoreState(proven, s, nil, time.Now()), "a running job was read")
 }
 
 // TestSessionsListAllStores_DiscoveredWorktreeWithoutStoreOmitted pins the
