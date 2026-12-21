@@ -186,7 +186,9 @@ func busyChildCommand() string {
 	if runtime.GOOS == "windows" {
 		return `powershell -NoProfile -Command 'while ($true) { }'`
 	}
-	return "yes > /dev/null"
+	// User-CPU bound: the idle classifier counts user-CPU growth, never
+	// kernel-only time, and `yes > /dev/null` spends almost all of it in write(2).
+	return "sh -c 'while :; do :; done'"
 }
 
 // TestJobWallTimeoutDefaultAndOverride proves the per-job wall-clock deadline
