@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -73,6 +75,13 @@ var queueAddCmd = &cobra.Command{
 		base, _ := cmd.Flags().GetString("base")
 		branch, _ := cmd.Flags().GetString("branch")
 		fetch, _ := cmd.Flags().GetBool("fetch")
+		// Fork patch (verify): forward the `rush run --verify*` flags verbatim
+		// to the spawned rush run.
+		verifyCommand, _ := cmd.Flags().GetString("verify")
+		verifyRounds, _ := cmd.Flags().GetInt("verify-rounds")
+		verifyLock, _ := cmd.Flags().GetString("verify-lock")
+		verifyEnvPairs, _ := cmd.Flags().GetStringArray("verify-env")
+		verifyTimeout, _ := cmd.Flags().GetDuration("verify-timeout")
 
 		// Flag-shape validation happens BEFORE any stdin read or app setup so a
 		// malformed invocation fails fast instead of blocking on a pipe.
@@ -86,6 +95,14 @@ var queueAddCmd = &cobra.Command{
 			if err := wtree.ValidateWorktreeSlug(worktree); err != nil {
 				return err
 			}
+		}
+		if verifyRounds < 0 {
+			return fmt.Errorf("--verify-rounds: must be zero or greater")
+		}
+		// Same KEY=VAL validation as `rush run --verify-env` so a malformed
+		// pair fails at add time, not in the spawned child hours later.
+		if _, err := apprun.ParseVerifyEnv(verifyEnvPairs); err != nil {
+			return err
 		}
 
 		var prompt string
@@ -123,7 +140,11 @@ var queueAddCmd = &cobra.Command{
 		if timeout > 0 {
 			timeoutSec = int64(timeout.Seconds())
 		}
-		id, err := q.AddTask(cmd.Context(), queue.Task{
+		// Fork patch (verify): store the verify flags on the row; the runner
+		// forwards them verbatim to the spawned rush run (appendVerifyTaskArgs).
+		// VerifyRounds is stored as a non-NULL int whenever --verify is set so an
+		// explicit 0 (verify once, no fix turn) survives the round trip.
+		task := queue.Task{
 			SessionID:      sessionID,
 			Prompt:         prompt,
 			Role:           role,
@@ -134,7 +155,25 @@ var queueAddCmd = &cobra.Command{
 			WorktreeBase:   base,
 			WorktreeBranch: branch,
 			WorktreeFetch:  fetch,
-		})
+		}
+		if verifyCommand != "" {
+			task.VerifyCommand = verifyCommand
+			// Explicitly-passed rounds/lock are stored and forwarded; an
+			// unpassed flag is left unset so the spawned run's own default
+			// applies (cobra Changed distinguishes "not passed" from an
+			// explicit 0 / non-default value).
+			if cmd.Flags().Changed("verify-rounds") || verifyRounds != 3 {
+				task.VerifyRounds = sql.NullInt64{Int64: int64(verifyRounds), Valid: true}
+			}
+			if cmd.Flags().Changed("verify-lock") || (verifyLock != "verify" && verifyLock != "") {
+				task.VerifyLock = verifyLock
+			}
+			task.VerifyEnv = strings.Join(verifyEnvPairs, "\n")
+			if verifyTimeout > 0 {
+				task.VerifyTimeout = verifyTimeout.String()
+			}
+		}
+		id, err := q.AddTask(cmd.Context(), task)
 		if err != nil {
 			return err
 		}
@@ -611,14 +650,6 @@ type queueTaskResult struct {
 	outcome queueTaskOutcome
 }
 
-// roleOrDefault maps an empty task role to the runner default.
-func roleOrDefault(role string) string {
-	if role == "" {
-		return "smart"
-	}
-	return role
-}
-
 // runQueueTask is the legacy tuple-shaped wrapper around runQueueTaskOutcome.
 func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (string, float64, int64, string, error) {
 	out := runQueueTaskOutcome(ctx, cwd, dataDir, task)
@@ -664,18 +695,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 		"--role", role,
 		"--data-dir", dataDir,
 	}
-	if task.Worktree != "" {
-		cmdArgs = append(cmdArgs, "--worktree", task.Worktree)
-		if task.WorktreeFetch {
-			cmdArgs = append(cmdArgs, "--fetch")
-		}
-	}
-	if task.WorktreeBase != "" {
-		cmdArgs = append(cmdArgs, "--base", task.WorktreeBase)
-	}
-	if task.WorktreeBranch != "" {
-		cmdArgs = append(cmdArgs, "--branch", task.WorktreeBranch)
-	}
+	cmdArgs = appendWorktreeTaskArgs(cmdArgs, task)
 	if task.MaxCost > 0 {
 		cmdArgs = append(cmdArgs, "--max-cost", fmt.Sprintf("%.4f", task.MaxCost))
 	}
@@ -685,6 +705,8 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	if task.TimeoutSec > 0 {
 		cmdArgs = append(cmdArgs, "--timeout", fmt.Sprintf("%ds", task.TimeoutSec))
 	}
+	// Fork patch (verify): forward the stored --verify* flags verbatim.
+	cmdArgs = appendVerifyTaskArgs(cmdArgs, task)
 
 	// A retried task continues the SAME session prompt-less: the claimed task
 	// carries its original WaitReason ("retry"/"quota"), and `rush run
@@ -832,6 +854,12 @@ func NewQueueCmd() *cobra.Command {
 		queueAddCmd.Flags().String("base", "", "Base ref forwarded verbatim to `rush run --base <ref>`; requires --worktree")
 		queueAddCmd.Flags().Bool("fetch", false, "Forwarded as `rush run --fetch`: fetch the remote of the resolved --worktree base before creating a new branch; requires --worktree")
 		queueAddCmd.Flags().String("branch", "", "Branch forwarded verbatim to `rush run --branch <branch>`; requires --worktree")
+		// Fork patch (verify): forwarded verbatim to the spawned `rush run`.
+		queueAddCmd.Flags().String("verify", "", "After the queued run's agent turn ends cleanly, run this shell command (same semantics as `rush run --verify`); the output tail of a failing round feeds a fix turn")
+		queueAddCmd.Flags().Int("verify-rounds", 3, "Fix-turn budget for --verify (0 = verify once); default 3, matching `rush run`")
+		queueAddCmd.Flags().String("verify-lock", "verify", "Machine lock name for --verify rounds; default verify, matching `rush run`")
+		queueAddCmd.Flags().StringArray("verify-env", nil, "Extra KEY=VAL environment entries for the --verify command (repeatable)")
+		queueAddCmd.Flags().Duration("verify-timeout", 0, "Per-round wall-clock deadline for the --verify command (e.g. 5m, 300ms)")
 
 		queueListCmd.Flags().String("status", "", "Filter by status: pending|waiting_retry|waiting_quota|running|done|failed|cancelled")
 		queueListCmd.Flags().Bool("json", false, "Emit NDJSON (one object per line)")
