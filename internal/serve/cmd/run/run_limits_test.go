@@ -748,54 +748,61 @@ func childEnvelope(t *testing.T, child *slotChild) string {
 }
 
 func TestRunSlotRealProcessesPeakTwoNoDeadlock(t *testing.T) {
-	// Provider: counts in-flight, records the peak, signals the FIRST time
-	// in-flight reaches 2 in each wave, then blocks the two requests of that
-	// wave until the test closes the matching proceed channel.
-	const waves = 2
+	// The ceiling is on RUNS, and one run may hold several provider requests at
+	// once (the first turn also asks for a title), so the provider counts
+	// DISTINCT CHILDREN with a request in flight, never raw requests. Every
+	// request body carries its child's prompt ("prompt-<index>").
 	var mu sync.Mutex
-	inFlight, peak := 0, 0
-	requests := atomic.Int32{}
-	twoSignals := make([]chan struct{}, waves)
-	for i := range twoSignals {
-		twoSignals[i] = make(chan struct{}, 1)
-	}
-	proceed := make([]chan struct{}, waves)
-	for i := range proceed {
-		proceed[i] = make(chan struct{})
-	}
-	fx := newSlotFixture(t, func(w http.ResponseWriter, _ *http.Request) {
-		n := int(requests.Add(1))
-		wave := (n - 1) / 2
+	active := map[string]int{}
+	seen := map[string]bool{}
+	peakChildren := 0
+	var trace []string
+	// Copy under the lock and release it BEFORE any assertion: a FailNow that
+	// left mu held froze every handler on its second Lock and so hung
+	// httptest.Server.Close for the whole package timeout.
+	snapshot := func() (peak, distinctSeen int, tr string) {
 		mu.Lock()
-		inFlight++
-		if inFlight > peak {
-			peak = inFlight
+		defer mu.Unlock()
+		return peakChildren, len(seen), strings.Join(trace, "\n")
+	}
+	twoChildren := make(chan struct{}, 1)
+	proceed := make(chan struct{})
+	requests := atomic.Int32{}
+	fx := newSlotFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		n := int(requests.Add(1))
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		who := "?"
+		if i := bytes.Index(body, []byte("prompt-")); i >= 0 && i+7 < len(body) {
+			who = string(body[i+7 : i+8])
 		}
-		nowInFlight := inFlight
+		mu.Lock()
+		active[who]++
+		seen[who] = true
+		if len(active) > peakChildren {
+			peakChildren = len(active)
+		}
+		distinct := len(active)
+		trace = append(trace, fmt.Sprintf("req %d child=%s enter children=%d", n, who, distinct))
 		mu.Unlock()
-		if nowInFlight == 2 && wave < waves {
+		if distinct == 2 {
 			select {
-			case twoSignals[wave] <- struct{}{}:
+			case twoChildren <- struct{}{}:
 			default:
 			}
 		}
-		if wave < waves {
-			// The timeout bound exists so a flaky wave can never hang Server.Close.
-			timer := time.NewTimer(90 * time.Second)
-			select {
-			case <-proceed[wave]:
-			case <-timer.C:
-			}
-			timer.Stop()
+		// The timeout bound exists so a flaky run can never hang Server.Close.
+		timer := time.NewTimer(90 * time.Second)
+		select {
+		case <-proceed:
+		case <-timer.C:
 		}
+		timer.Stop()
 		mu.Lock()
-		inFlight--
-		if inFlight > 2 {
-			mu.Unlock()
-			t.Errorf("in-flight %d exceeded ceiling 2", inFlight)
-		} else {
-			mu.Unlock()
+		if active[who]--; active[who] == 0 {
+			delete(active, who)
 		}
+		trace = append(trace, fmt.Sprintf("req %d child=%s leave children=%d", n, who, len(active)))
+		mu.Unlock()
 		http.Error(w, `{"error":{"message":"fake provider"}}`, http.StatusBadRequest)
 	})
 	t.Setenv("RUSH_MAX_RUNS", "2")
@@ -817,43 +824,25 @@ func TestRunSlotRealProcessesPeakTwoNoDeadlock(t *testing.T) {
 		go func(c *slotChild) { defer wg.Done(); <-c.done; allDone <- struct{}{} }(child)
 	}
 
-	// Wave 1: children 0 and 1 take the two slots and hit the provider.
+	// Two children take the two slots and hold the provider.
 	select {
-	case <-twoSignals[0]:
+	case <-twoChildren:
 	case <-time.After(120 * time.Second):
 		for i, c := range children {
 			t.Logf("child %d done=%v stdout=%q stderr=%q", i, c.isDone(), c.stdout.String(), c.stderr.String())
 		}
-		t.Fatalf("wave 1 never reached two in-flight requests")
+		t.Fatalf("two children never reached the provider together")
 	}
-	// Load-tolerant: poll briefly for in-flight to reach 2 rather than asserting
-	// an exact count at the instant the parent looks; the ceiling is enforced
-	// by the handler guard and the peak assertions below.
+	// The other two must be QUEUED for a slot, not at the provider: wait until
+	// both have written their waiter record, then check no third child showed up.
+	waiters := filepath.Join(fx.gateDir, "waiters")
 	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return inFlight >= 2
-	}, 10*time.Second, 50*time.Millisecond, "wave 1 in-flight never reached 2")
-	mu.Lock()
-	require.Equal(t, 2, peak, "ceiling 2 must cap in-flight at exactly 2")
-	mu.Unlock()
-	close(proceed[0]) // children 0,1 finish, respond 400 and release their slots
-
-	// Wave 2: children 2 and 3 queue, then acquire and hit the provider.
-	select {
-	case <-twoSignals[1]:
-	case <-time.After(120 * time.Second):
-		t.Fatalf("wave 2 never reached two in-flight requests: the queue deadlocked")
-	}
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return inFlight >= 2
-	}, 10*time.Second, 50*time.Millisecond, "wave 2 in-flight never reached 2")
-	mu.Lock()
-	require.Equal(t, 2, peak, "peak must stay exactly 2 across both waves")
-	mu.Unlock()
-	close(proceed[1])
+		entries, err := os.ReadDir(waiters)
+		return err == nil && len(entries) >= 2
+	}, 60*time.Second, 50*time.Millisecond, "the two surplus children never queued for a slot")
+	peak, _, tr := snapshot()
+	require.Equal(t, 2, peak, "ceiling 2 must cap the children at the provider at exactly 2; trace:\n%s", tr)
+	close(proceed) // the first two finish and release their slots; the queued two run next
 
 	// All four children exit within the deadline.
 	deadline := time.After(120 * time.Second)
@@ -871,10 +860,7 @@ func TestRunSlotRealProcessesPeakTwoNoDeadlock(t *testing.T) {
 		require.NotEqual(t, "slot_wait_timeout", reason,
 			"child %d must not time out waiting for a slot (stderr=%s)", i, child.stderr.String())
 	}
-	mu.Lock()
-	require.Equal(t, 2, peak, "final peak across the whole run must be exactly 2")
-	mu.Unlock()
-	// The provider answers 400, so the agent retries a few times per child;
-	// the load-bearing contract is that every child reached the provider.
-	require.GreaterOrEqual(t, requests.Load(), int32(4), "every child must have reached the provider")
+	peak, distinctSeen, tr := snapshot()
+	require.Equal(t, 2, peak, "peak children across the whole run must be exactly 2; trace:\n%s", tr)
+	require.Equal(t, 4, distinctSeen, "every child must have reached the provider; trace:\n%s", tr)
 }
