@@ -57,11 +57,13 @@ With --all-stores or --store, ONE table is printed across all discovered
 stores, ordered by last activity (newest first), with columns SESSION,
 WORKTREE, BRANCH, STATE, LAST ACTIVITY, ELAPSED, STORE. STATE is one of
 running (the same live evidence ` + "`sessions status`" + ` reads: a held session
-lock, a live ` + "`rush run`" + ` driver marker, running batch work or an open wake
-schedule), waiting (its heartbeat reports a future provider rate-limit
+lock, a live ` + "`rush run`" + ` driver marker or running
+batch work), waiting (its heartbeat reports a future provider rate-limit
 deadline), finished (optionally "finished (exit <reason>)" when an exit
-state is recorded), or "unreadable: <reason>" for a store that exists
-but could not be read (the listing never aborts on such a store).
+state is recorded, or "finished (driver died)" when the driver process is
+gone and left work open: continue the session to resume it), or
+"unreadable: <reason>" for a store that exists but could not be read (the
+listing never aborts on such a store).
 --since <duration> omits rows whose last activity is older; --state
 (repeatable) filters by the classified state
 (running/waiting/finished/unreadable).
@@ -419,6 +421,9 @@ func makeSessionListItem(s coresession.Session, costUSD float64) sessionListItem
 // cannot hang the listing.
 const crossStoreOpenBudget = 3 * time.Second
 
+// crossStoreActivityBudget bounds the separate liveness read of one store.
+const crossStoreActivityBudget = 10 * time.Second
+
 // crossStoreRow is one output row of the cross-store table / NDJSON stream.
 type crossStoreRow struct {
 	session      string
@@ -579,7 +584,11 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 	}
 	// The same activity reader `sessions status` uses: lock, run-driver
 	// markers, batch work, wake schedules and the shared classifier.
-	activities, err := obs.App.SessionActivityBatch(openCtx, ids)
+	// It gets its own budget: a slow open must not turn a store whose
+	// sessions were already read into an unreadable one.
+	actCtx, cancelAct := context.WithTimeout(ctx, crossStoreActivityBudget)
+	defer cancelAct()
+	activities, err := obs.App.SessionActivityBatch(actCtx, ids)
 	if err != nil {
 		return []crossStoreRow{{
 			state: "unreadable: session activity failed: " + strings.ReplaceAll(err.Error(), cand.Path, storeCell),
@@ -639,14 +648,23 @@ func crossStoreRowWorktree(s coresession.Session, cand datadir.StoreCandidate, w
 //     rate-limit deadline (the reliable signal; it outranks running for a
 //     live process currently rate-limit-waiting);
 //   - "running" when the shared classifier reports live work (a held
-//     session lock, a live `rush run` driver marker, running batch work or
-//     an open wake schedule);
+//     session lock, a live `rush run` driver marker or running batch work;
+//     an open wake schedule alone runs nothing);
+//   - "finished (driver died)" when that work is held only by a provably dead
+//     driver;
 //   - "finished" otherwise, with the recorded exit reason as a suffix.
 func crossStoreState(v sessionfacts.ActivityVerdict, s coresession.Session, beats map[string]heartbeat.Entry, now time.Time) string {
 	if e, ok := beats[s.ID]; ok && e.Alive && crossStoreRateLimitedUntilFuture(e, now) {
 		return "waiting"
 	}
-	if sesskit.KindIsLive(v.Kind) {
+	// An open wake schedule with no driver is a plan, not a running process.
+	scheduleOnly := v.Kind == sessionfacts.ActivityBetweenTurns && v.PID == 0 &&
+		len(v.WaitingOn) == 1 && v.WaitingOn[0] == sessionfacts.WaitSchedule
+	if sesskit.KindIsLive(v.Kind) && !scheduleOnly {
+		// Work left by a killed driver stays open on paper; nothing runs it.
+		if v.DriverDead {
+			return "finished (driver died)"
+		}
 		return "running"
 	}
 	if s.EndedReason != "" {
