@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -592,6 +594,65 @@ func NewBatchCmd() *cobra.Command {
 		batchCmd.AddCommand(batchRunCmd, batchShowCmd, batchAddCmd, batchStopCmd, batchValidateCmd)
 	})
 	return cmdkit.DeepFreshCmd(batchCmd)
+}
+
+// roleOrDefault maps an empty task role to the runner default. Moved from
+// queue.go (pure move) to keep that file under its 880-line cap.
+func roleOrDefault(role string) string {
+	if role == "" {
+		return "smart"
+	}
+	return role
+}
+
+// appendWorktreeTaskArgs appends the stored worktree flags (--worktree,
+// --fetch, --base, --branch) to the spawned rush run argv (fork patch
+// (worktree-fetch)). --fetch is emitted only when the row carries it and only
+// after --worktree. Lives next to appendVerifyTaskArgs instead of queue.go to
+// keep that file under its 880-line cap.
+func appendWorktreeTaskArgs(args []string, t queue.Task) []string {
+	if t.Worktree != "" {
+		args = append(args, "--worktree", t.Worktree)
+		if t.WorktreeFetch {
+			args = append(args, "--fetch")
+		}
+	}
+	if t.WorktreeBase != "" {
+		args = append(args, "--base", t.WorktreeBase)
+	}
+	if t.WorktreeBranch != "" {
+		args = append(args, "--branch", t.WorktreeBranch)
+	}
+	return args
+}
+
+// appendVerifyTaskArgs appends the `rush run --verify*` flags stored on a
+// queue task to the spawned rush run argv, verbatim (fork patch (verify)).
+// Mirrors the append style of --max-cost/--max-tokens/--timeout in
+// runQueueTaskOutcome: entries are added only when the row actually carries
+// them, and an explicit --verify-rounds 0 survives the round trip (it is
+// stored as a non-NULL 0). Lives here instead of queue.go to keep that file
+// under its 880-line cap.
+func appendVerifyTaskArgs(args []string, t queue.Task) []string {
+	if t.VerifyCommand == "" {
+		return args
+	}
+	args = append(args, "--verify", t.VerifyCommand)
+	if t.VerifyRounds.Valid {
+		args = append(args, "--verify-rounds", strconv.FormatInt(t.VerifyRounds.Int64, 10))
+	}
+	if t.VerifyLock != "" {
+		args = append(args, "--verify-lock", t.VerifyLock)
+	}
+	for _, pair := range t.VerifyEnvPairs() {
+		if pair != "" {
+			args = append(args, "--verify-env", pair)
+		}
+	}
+	if t.VerifyTimeout != "" {
+		args = append(args, "--verify-timeout", t.VerifyTimeout)
+	}
+	return args
 }
 
 // ---- LOCAL-Q-D: dormant `batch resume ROOT` (fixture composition only;
