@@ -121,6 +121,15 @@ type RunResult struct {
 	DeletedFilesTruncated bool `json:"deleted_files_truncated,omitempty"`
 	DeletedFilesTotal     int  `json:"deleted_files_total,omitempty"`
 
+	// LastText is the newest assistant message WITH non-empty text of the
+	// TOP-LEVEL session (never a child/sub-session), read from the same
+	// message store `rush sessions last` uses. It is emitted ONLY when
+	// final_text is empty (e.g. the run timed out or ended on a tool_call
+	// before the model composed a reply), so the orchestrator still gets
+	// the model's last written words. Capped at 4000 runes with a
+	// truncation marker suffix. Additive, stable envelope field.
+	LastText string `json:"last_text,omitempty"`
+
 	// finalTextWarnings is the subset of Warnings that describes THIS turn's
 	// final_text (empty, truncated, reduced). Not on the wire: the `rush run`
 	// loop drops it for a turn another turn superseded as the answer.
