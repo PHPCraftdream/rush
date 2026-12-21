@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	"github.com/PHPCraftdream/rush/internal/config/io/slotmigrate"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
@@ -151,6 +152,9 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 	if err := validateAutoPurgeOptions(cfg.Options); err != nil {
 		return nil, err
 	}
+	if err := validateMaxConcurrentRuns(cfg.Options); err != nil {
+		return nil, err
+	}
 	sharedDataDir := dataDirIsSharedOfLinkedWorktree(workingDir, dataDirResolved, dataDirSource)
 	datadir.SetWorkspaceHome(!sharedDataDir)
 
@@ -227,6 +231,9 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			*cfg = *merged
 			setDefaults(cfg, workingDir, dataDir)
 			if err := validateAutoPurgeOptions(cfg.Options); err != nil {
+				return nil, err
+			}
+			if err := validateMaxConcurrentRuns(cfg.Options); err != nil {
 				return nil, err
 			}
 			loadedPaths = append(loadedPaths, docread.NormalizeReloadPath(workspacePath))
@@ -409,12 +416,23 @@ func ResolveDataDirectory(workingDir, dataDir string) (string, error) {
 // migration, no disk writes. Empty string means the default: the main
 // checkout's HEAD.
 func ResolveWorktreeDefaultBase(workingDir, dataDir string) (string, error) {
+	wo, err := ResolveWorktreeOptions(workingDir, dataDir)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(wo.DefaultBase), nil
+}
+
+// ResolveWorktreeOptions resolves the whole options.worktree block by
+// replaying the pure, local, pre-network part of Load (see
+// ResolveWorktreeDefaultBase).
+func ResolveWorktreeOptions(workingDir, dataDir string) (cfgmodel.WorktreeOptions, error) {
 	groups := docread.LookupConfigCandidateGroups(workingDir)
 	configPaths := append(groups.Global, groups.Project...)
 
 	cfg, loadedPaths, _, _, err := loadConfigCandidateStableForWorkingDir(configPaths, workingDir)
 	if err != nil {
-		return "", fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
+		return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
 	}
 
 	// Same ordered data-directory resolution Load performs, so the
@@ -431,22 +449,22 @@ func ResolveWorktreeDefaultBase(workingDir, dataDir string) (string, error) {
 	if !docread.PathAlreadyLoaded(loadedPaths, workspacePath) && workingDir != "" {
 		expectedOwner, enforceOwner, ownerErr := docread.ConfigOwnerForWorkingDir(workingDir)
 		if ownerErr != nil {
-			return "", fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
+			return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
 		}
 		wsData, _, readErr := docread.ReadStableConfigFileOwned(workspaceDiscoveryPath, expectedOwner, enforceOwner)
 		if readErr == nil {
 			wsData, err = docread.DecodeConfigDocument(workspaceDiscoveryPath, wsData)
 			if err != nil {
-				return "", fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, err)
+				return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, err)
 			}
 		}
 		if readErr == nil && len(wsData) > 0 {
 			if !json.Valid(wsData) {
-				return "", fmt.Errorf("invalid JSON in config file %s", workspacePath)
+				return cfgmodel.WorktreeOptions{}, fmt.Errorf("invalid JSON in config file %s", workspacePath)
 			}
 			merged, mergeErr := loadFromBytes(append([][]byte{mustMarshalConfig(cfg)}, wsData))
 			if mergeErr != nil {
-				return "", fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
+				return cfgmodel.WorktreeOptions{}, fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
 			}
 			// Preserve defaults that setDefaults already applied.
 			setDefaults(merged, workingDir, cfg.Options.DataDirectory)
@@ -455,9 +473,9 @@ func ResolveWorktreeDefaultBase(workingDir, dataDir string) (string, error) {
 	}
 
 	if cfg.Options == nil || cfg.Options.Worktree == nil {
-		return "", nil
+		return cfgmodel.WorktreeOptions{}, nil
 	}
-	return strings.TrimSpace(cfg.Options.Worktree.DefaultBase), nil
+	return *cfg.Options.Worktree, nil
 }
 
 // mustMarshalConfig marshals the config to JSON bytes, returning empty JSON on
@@ -520,6 +538,70 @@ func validateAutoPurgeOptions(options *Options) error {
 		return fmt.Errorf("options.auto_purge_max_age: invalid duration %q; must be a valid duration of at least 1d (for example 30d)", value)
 	}
 	return nil
+}
+
+func validateMaxConcurrentRuns(options *Options) error {
+	if options == nil {
+		return nil
+	}
+	if options.MaxConcurrentRuns < 0 {
+		return fmt.Errorf("options.max_concurrent_runs: must be a non-negative integer (got %d)", options.MaxConcurrentRuns)
+	}
+	return nil
+}
+
+const maxConcurrentRunsEnv = "RUSH_MAX_RUNS"
+
+// ParseMaxConcurrentRunsEnv parses one RUSH_MAX_RUNS value. Invalid values
+// are a clear error, never silently unlimited.
+func ParseMaxConcurrentRunsEnv(raw string) (int, error) {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s: invalid value %q: must be a non-negative integer", maxConcurrentRunsEnv, raw)
+	}
+	return n, nil
+}
+
+// ResolveMaxConcurrentRuns resolves the machine-wide run ceiling: the
+// global config slots only (the key is global-only, so a workspace config
+// can never raise or lower the ceiling), then the RUSH_MAX_RUNS override.
+// Unset everywhere resolves to 0 = unlimited.
+func ResolveMaxConcurrentRuns() (int, error) {
+	groups := docread.LookupConfigCandidateGroups("")
+	cfg, _, _, _, err := loadConfigCandidateStableForWorkingDir(groups.Global, "")
+	if err != nil {
+		return 0, fmt.Errorf("failed to load global config for options.max_concurrent_runs: %w", err)
+	}
+	value := 0
+	if cfg.Options != nil {
+		if err := validateMaxConcurrentRuns(cfg.Options); err != nil {
+			return 0, err
+		}
+		value = cfg.Options.MaxConcurrentRuns
+	}
+	if raw := strings.TrimSpace(os.Getenv(maxConcurrentRunsEnv)); raw != "" {
+		return ParseMaxConcurrentRunsEnv(raw)
+	}
+	return value, nil
+}
+
+// GlobalMaxConcurrentRuns reads the raw global-only key: the configured
+// value and a validation error for an invalid one. Set reports a non-zero
+// configured value; an explicit 0 and an absent key are indistinguishable
+// after decoding and both mean unlimited.
+func GlobalMaxConcurrentRuns() (value int, set bool, err error) {
+	groups := docread.LookupConfigCandidateGroups("")
+	cfg, _, _, _, err := loadConfigCandidateStableForWorkingDir(groups.Global, "")
+	if err != nil {
+		return 0, false, fmt.Errorf("failed to load global config for options.max_concurrent_runs: %w", err)
+	}
+	if cfg.Options == nil {
+		return 0, false, nil
+	}
+	if err := validateMaxConcurrentRuns(cfg.Options); err != nil {
+		return 0, true, err
+	}
+	return cfg.Options.MaxConcurrentRuns, cfg.Options.MaxConcurrentRuns != 0, nil
 }
 
 func ParseAutoPurgeDuration(value string) (time.Duration, error) {
