@@ -63,7 +63,8 @@ deadline), finished (optionally "finished (exit <reason>)" when an exit
 state is recorded, or "finished (driver died)" when the driver process is
 gone and left work open: continue the session to resume it), or
 "unreadable: <reason>" for a store that exists but could not be read (the
-listing never aborts on such a store).
+listing never aborts on such a store) or for a session whose liveness facts
+could not be read in time.
 --since <duration> omits rows whose last activity is older; --state
 (repeatable) filters by the classified state
 (running/waiting/finished/unreadable).
@@ -652,25 +653,45 @@ func crossStoreRowWorktree(s coresession.Session, cand datadir.StoreCandidate, w
 //     an open wake schedule alone runs nothing);
 //   - "finished (driver died)" when that work is held only by a provably dead
 //     driver;
+//   - "unreadable: <facts>" when liveness facts could not be read and nothing
+//     else proves live work;
 //   - "finished" otherwise, with the recorded exit reason as a suffix.
 func crossStoreState(v sessionfacts.ActivityVerdict, s coresession.Session, beats map[string]heartbeat.Entry, now time.Time) string {
 	if e, ok := beats[s.ID]; ok && e.Alive && crossStoreRateLimitedUntilFuture(e, now) {
 		return "waiting"
 	}
-	// An open wake schedule with no driver is a plan, not a running process.
-	scheduleOnly := v.Kind == sessionfacts.ActivityBetweenTurns && v.PID == 0 &&
-		len(v.WaitingOn) == 1 && v.WaitingOn[0] == sessionfacts.WaitSchedule
-	if sesskit.KindIsLive(v.Kind) && !scheduleOnly {
+	if sesskit.KindIsLive(v.Kind) && !crossStoreNoWorkProven(v) {
 		// Work left by a killed driver stays open on paper; nothing runs it.
 		if v.DriverDead {
 			return "finished (driver died)"
 		}
 		return "running"
 	}
+	// Facts that were not read prove neither running nor finished.
+	if len(v.Unreadable) > 0 && !v.DriverDead {
+		if beats[s.ID].Alive {
+			return "running"
+		}
+		return "unreadable: " + strings.Join(v.Unreadable, ", ")
+	}
 	if s.EndedReason != "" {
 		return "finished (exit " + s.EndedReason + ")"
 	}
 	return "finished"
+}
+
+// crossStoreNoWorkProven reports a "live" verdict without a driver that rests
+// only on an open wake schedule (a plan, not a process) or on unread facts.
+func crossStoreNoWorkProven(v sessionfacts.ActivityVerdict) bool {
+	if v.Kind != sessionfacts.ActivityBetweenTurns || v.PID != 0 || v.DriverDead || len(v.WaitingOn) == 0 {
+		return false
+	}
+	for _, w := range v.WaitingOn {
+		if w != sessionfacts.WaitSchedule && w != sessionfacts.WaitUnknown {
+			return false
+		}
+	}
+	return true
 }
 
 // crossStoreRateLimitedUntilFuture reports whether the entry's
