@@ -25,6 +25,32 @@ type sessionStatusOutstandingJob struct {
 	AgeSeconds int64  `json:"age_seconds"`
 }
 
+// statusBatchRoot builds one batch-root entry with the root's age and its
+// earliest outstanding job (zero ages are left out).
+func statusBatchRoot(r sesskit.BatchRootFact, now time.Time) sessionStatusBatchRoot {
+	br := sessionStatusBatchRoot{RootID: r.RootID, State: r.State, Held: r.Held, ToolCallID: r.ToolCallID}
+	if !r.StartedAt.IsZero() {
+		br.AgeSeconds = max(int64(now.Sub(r.StartedAt).Seconds()), 0)
+	}
+	if r.JobNodeID != "" {
+		job := &sessionStatusOutstandingJob{NodeID: r.JobNodeID, Kind: r.JobKind}
+		if !r.JobStartedAt.IsZero() {
+			job.AgeSeconds = max(int64(now.Sub(r.JobStartedAt).Seconds()), 0)
+		}
+		br.OutstandingJob = job
+	}
+	return br
+}
+
+// batchRootPart renders one root of the plain-text batch line.
+func batchRootPart(r sessionStatusBatchRoot, state string) string {
+	part := fmt.Sprintf("root %s %s", cliout.Short(r.RootID), state)
+	if extra := batchRootJobText(r); extra != "" {
+		part += "; " + extra
+	}
+	return part
+}
+
 // batchRootJobText names the root's tool call/job ("outstanding job") and
 // age for the plain-text status line (empty when no job data exists).
 func batchRootJobText(r sessionStatusBatchRoot) string {

@@ -56,11 +56,10 @@ schedules, messages and tool calls, call-tree activity across
 sub-agent descendants, pending child-question notices, and the
 sub-session tree.
 
-If the id is not in the selected store, the known stores are searched
-(--store, repeatable, adds candidates; a store another run created with its
-own --data-dir is only reachable via --store <path>). When found elsewhere the report is
-produced from that store strictly read-only, after a
-"found in store <path>" line naming it relative to the main checkout.
+If the id is not in the selected store, the known stores are searched (--store,
+repeatable, adds candidates; a store another run created with its own --data-dir
+is only reachable via --store <path>). When found elsewhere the report comes
+read-only from that store, after a "found in store <path>" line (relative to the main checkout).
 Honesty rule: any state the evidence could not establish is reported
 as the literal value "unknown" -- never a guess. A recorded
 ended_reason is a database fact, NOT proof that a process exited, so
@@ -217,8 +216,7 @@ func sessionsStatusCmdRun(cmd *cobra.Command, args []string) error {
 	}
 	sess, sessErr := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
 	if sessErr != nil {
-		// Fallback: search the other known stores read-only before giving
-		// up (selected-store output stays byte-identical).
+		// Fallback: search the other stores read-only (selected-store output is unchanged).
 		hit, probes, ferr := sessobs.FindSessionInStores(cmd.Context(), cwd, cmd, sessobs.StoreFlag(cmd), args[0])
 		if ferr != nil {
 			return ferr
@@ -356,22 +354,7 @@ func sessionsStatusSnapshotObserved(ctx context.Context, a *app.App, dataDir, se
 		batch.Terminal = true
 	}
 	for _, r := range f.Roots {
-		br := sessionStatusBatchRoot{RootID: r.RootID, State: r.State, Held: r.Held, ToolCallID: r.ToolCallID}
-		if !r.StartedAt.IsZero() {
-			if age := int64(now.Sub(r.StartedAt).Seconds()); age > 0 {
-				br.AgeSeconds = age
-			}
-		}
-		if r.JobNodeID != "" {
-			var jobAge int64
-			if !r.JobStartedAt.IsZero() {
-				if age := int64(now.Sub(r.JobStartedAt).Seconds()); age > 0 {
-					jobAge = age
-				}
-			}
-			br.OutstandingJob = &sessionStatusOutstandingJob{NodeID: r.JobNodeID, Kind: r.JobKind, AgeSeconds: jobAge}
-		}
-		batch.Roots = append(batch.Roots, br)
+		batch.Roots = append(batch.Roots, statusBatchRoot(r, now))
 	}
 	rep.Batch = batch
 
@@ -812,11 +795,7 @@ func renderSessionsStatusReport(w io.Writer, rep sessionStatusReport) {
 			if r.Held {
 				state += " (held)"
 			}
-			part := fmt.Sprintf("root %s %s", cliout.Short(r.RootID), state)
-			if extra := batchRootJobText(r); extra != "" {
-				part += "; " + extra
-			}
-			parts = append(parts, part)
+			parts = append(parts, batchRootPart(r, state))
 		}
 		fmt.Fprintf(w, "; %s", strings.Join(parts, ", "))
 	}
