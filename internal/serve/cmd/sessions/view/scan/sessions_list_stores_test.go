@@ -58,6 +58,11 @@ func crossStoreEnv(t *testing.T) (mainRoot, mainData, isoData, extraData string)
 	// releases shortly after close; retry the removal like the other
 	// session-test lanes do, so TempDir cleanup does not race them.
 	t.Cleanup(func() { waitForSQLiteHandleRelease(t, mainRoot) })
+	// The command moves the process into --cwd; restore it before the temp
+	// tree goes away, or a Linux run leaves a dangling cwd for the next test.
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chdir(orig) })
 	return mainRoot, mainData, isoData, extraData
 }
 
@@ -487,6 +492,10 @@ func TestSessionsListAllStores_IsolatedStoreMapsWorktreeBySessionID(t *testing.T
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(mainRoot) })
 	t.Cleanup(func() { waitForSQLiteHandleRelease(t, mainRoot) })
+	// The command moves the process into --cwd; restore it before removal.
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chdir(orig) })
 
 	ctx := context.Background()
 	git := func(args ...string) string {
