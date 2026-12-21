@@ -108,7 +108,8 @@ func TestRunVerifyRound(t *testing.T) {
 		require.Equal(t, 0, round.RC)
 		require.Equal(t, 1, round.Round)
 		require.Contains(t, round.Tail, "ok")
-		require.Positive(t, round.DurationMS)
+		// A fast command legitimately measures 0 ms; the field is a duration, not a presence flag.
+		require.GreaterOrEqual(t, round.DurationMS, int64(0))
 	})
 	t.Run("non-zero exit is a failing round, not an error", func(t *testing.T) {
 		round, err := RunVerifyRound(context.Background(), VerifyConfig{Command: "echo bad && exit 3", Lock: uniqueLockName(t)}, cwd, 2)
