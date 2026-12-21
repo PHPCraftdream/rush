@@ -414,7 +414,20 @@ func fallbackStoresEnv(t *testing.T) (mainRoot, mainData, isoData string) {
 		require.NoError(t, os.MkdirAll(d, 0o755))
 	}
 	t.Cleanup(func() { waitForSQLiteHandleRelease(t, mainRoot) })
+	restoreCwdOnCleanup(t)
 	return mainRoot, mainData, isoData
+}
+
+// restoreCwdOnCleanup puts the process back into the directory it started in
+// before the temp tree is removed. The commands move the process into --cwd
+// (cmdkit.ResolveCwd), and a Linux run that deletes that directory leaves a
+// dangling cwd, so the next test's os.Getwd fails ("no such file or
+// directory"). Registered last, it runs first.
+func restoreCwdOnCleanup(t *testing.T) {
+	t.Helper()
+	orig, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chdir(orig) })
 }
 
 // seedStoreSessionRow creates one session row via the store package's
