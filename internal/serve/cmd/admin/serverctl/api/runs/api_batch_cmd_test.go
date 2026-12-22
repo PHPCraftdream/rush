@@ -516,6 +516,9 @@ func TestAPICLIBatchAnswerReportsTheServerDelivery(t *testing.T) {
 				wantCode, wantErr = 8, "r1.1: "+lost
 			}
 			code, stdout, stderr := runInProcess(t, server.URL, args...)
+			if code != 0 { // The bare api tree, unlike rush itself, prints its usage on an error.
+				stdout, _, _ = strings.Cut(stdout, "Usage:")
+			}
 			if code != wantCode || stdout != tc.stdout || !strings.Contains(stderr, wantErr) {
 				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
 			}
@@ -523,7 +526,7 @@ func TestAPICLIBatchAnswerReportsTheServerDelivery(t *testing.T) {
 			var printed struct {
 				Delivered bool `json:"delivered"`
 			}
-			if err := json.Unmarshal([]byte(stdout), &printed); code != wantCode || err != nil || printed.Delivered != tc.delivered {
+			if err := json.NewDecoder(strings.NewReader(stdout)).Decode(&printed); code != wantCode || err != nil || printed.Delivered != tc.delivered {
 				t.Fatalf("code=%d stdout=%q stderr=%q err=%v", code, stdout, stderr, err)
 			}
 			want := "/api/v1/batches/r1/nodes/r1.1" + tc.path + "?" + tc.query + " " + tc.body
