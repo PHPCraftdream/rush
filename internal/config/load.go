@@ -239,6 +239,12 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			loadedPaths = append(loadedPaths, docread.NormalizeReloadPath(workspacePath))
 		}
 	}
+	if err := validateWorktreePublishOptions(cfg.Options); err != nil {
+		return nil, err
+	}
+	if err := rejectNonGlobalWorktreePublish(configDocuments, groups.Global); err != nil {
+		return nil, err
+	}
 	// store is constructed with a placeholder snapshot only because
 	// configureProviders and mergeExternalMCPServers need a *ConfigStore to
 	// call scope-aware helpers (RemoveConfigField, HasConfigField) that
