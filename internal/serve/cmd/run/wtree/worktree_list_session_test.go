@@ -181,6 +181,14 @@ func TestWorktreeListShowsTheRunBetweenTurnsNotItsSubAgent(t *testing.T) {
 	defer wtMergeMu.Unlock()
 	require.Equal(t, "z-run", wtListSessionColumn(t, main, "task-a"))
 
+	// `worktree commit` shares the check: no commit under a running lane.
+	require.NoError(t, os.WriteFile(filepath.Join(lane, "new.txt"), []byte("x\n"), 0o644))
+	tree := NewWorktreeCmd()
+	tree.PersistentFlags().String("cwd", "", "")
+	tree.SilenceUsage, tree.SilenceErrors = true, true
+	tree.SetArgs([]string{"commit", "task-a", "--cwd", main, "--all", "-m", "x"})
+	require.ErrorContains(t, tree.ExecuteContext(t.Context()), "live run: session z-run")
+
 	require.NoError(t, host.ReleaseSessionDriver(t.Context(), "z-run"))
 	require.Equal(t, "-", wtListSessionColumn(t, main, "task-a"), "a released driver ends the run")
 	require.NoError(t, child.Release())

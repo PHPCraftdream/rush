@@ -590,6 +590,17 @@ web|--host|H|string|localhost
 web|--no-open||bool|false
 web|--port|p|int|0
 web|web
+worktree commit|--allow-empty-never||bool|false
+worktree commit|--all||bool|false
+worktree commit|--exclude||stringArray|[]
+worktree commit|--force||bool|false
+worktree commit|--from-last-run||bool|false
+worktree commit|--json||bool|false
+worktree commit|--message-file||string|
+worktree commit|--message|m|string|
+worktree commit|--paths||stringArray|[]
+worktree commit|--trailer||stringArray|[]
+worktree commit|commit <slug>
 worktree diff|--base||string|
 worktree diff|--name-only||bool|false
 worktree diff|--stat||bool|false
