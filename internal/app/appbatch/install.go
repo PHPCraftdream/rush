@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/google/uuid"
 )
@@ -103,9 +104,37 @@ func (c attachedDurableCaps) DurableStore(ctx context.Context) (*sql.DB, *Capabi
 	return writer, nil
 }
 
-// CompatibleWriters names this build only; there is no version fence against
-// older binaries yet.
-func (attachedDurableCaps) CompatibleWriters(context.Context) ([]string, *CapabilityRefusal) {
+// Host labels in async_hosts. Older builds register unfencedHostLabel, so a
+// running one is told apart from a build that obeys the writer fence.
+const (
+	unfencedHostLabel = "app"
+	appHostLabel      = "app/fenced"
+)
+
+// CompatibleWriters refuses while a process of an older build runs on the data
+// directory: it passed its store check before any fence existed. One started
+// after the first durable batch is refused by the store itself
+// (migrater.FenceOlderWritersSQL).
+func (c attachedDurableCaps) CompatibleWriters(ctx context.Context) ([]string, *CapabilityRefusal) {
+	writer, ref := c.DurableStore(ctx)
+	if ref != nil {
+		return nil, ref
+	}
+	hosts, err := db.New(writer).ListAsyncHostRows(ctx)
+	if err != nil {
+		return nil, newCapabilityRefusal(CapsReasonWritersIncompatible, err)
+	}
+	probe := session.BatchSharedHostProbe(DataDirectory(c.p))
+	for _, h := range hosts {
+		if h.Label != unfencedHostLabel {
+			continue
+		}
+		// An unreadable lock counts as running.
+		if status, _ := probe(h.ID); status != sessionhosts.HostStatusDead {
+			return nil, newCapabilityRefusal(CapsReasonWritersIncompatible, fmt.Errorf(
+				"a process of an older Rush build (pid %d) uses this data directory; stop it and retry", h.Pid))
+		}
+	}
 	return []string{version.Version}, nil
 }
 

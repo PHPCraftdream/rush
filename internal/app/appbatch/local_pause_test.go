@@ -6,8 +6,10 @@ package appbatch
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -750,4 +753,56 @@ func TestOrdinaryBatchWithAnUnstartedLeafIsNotHandedOff(t *testing.T) {
 	requireStillWaiting(t, wait)
 	requireNotHandedOff(t, host, "p1")
 	require.False(t, exec.launched("p1.2"))
+}
+
+// writerFenced reports whether the store shuts older builds out.
+func writerFenced(t *testing.T, conn *sql.DB) bool {
+	t.Helper()
+	var n int
+	require.NoError(t, conn.QueryRowContext(t.Context(),
+		"SELECT count(*) FROM goose_db_version WHERE version_id = 20261022000001").Scan(&n))
+	return n == 0
+}
+
+func TestOnlyADurableBatchFencesOlderWriters(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	role := seedPauseSessions(t, dir)
+	host, exec := newPauseHost(t, dir)
+	submitPauseBatch(t, host, exec, "o1", role, jobbatch.ModeParallel, false, pauseItem{script: pauseDone})
+	require.NoError(t, receivePause(t, startPauseWait(t, t.Context(), host, "o1")).err)
+	require.False(t, writerFenced(t, host.conn), "an ordinary batch must leave rollback possible")
+	submitPauseRoot(t, host, exec, "p1", role, pauseDone)
+	require.True(t, writerFenced(t, host.conn))
+	require.NoError(t, receivePause(t, startPauseWait(t, t.Context(), host, "p1")).err)
+}
+
+func TestCompatibleWritersRefusesARunningOlderBuild(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedPauseSessions(t, dir)
+	host, _ := newPauseHost(t, dir)
+	caps := attachedDurableCaps{host.cli}
+	compatible := func() *CapabilityRefusal {
+		_, ref := caps.CompatibleWriters(t.Context())
+		return ref
+	}
+	// This build's own host, and a second one, share the store.
+	second, _ := newPauseHost(t, dir)
+	require.Nil(t, compatible())
+	_, ref := attachedDurableCaps{second.cli}.CompatibleWriters(t.Context())
+	require.Nil(t, ref)
+
+	// "app" is what every build before the fence registers.
+	older := sessionhosts.NewHostStore(host.conn, dir, os.Getpid(), "app")
+	_, err := older.EnsureHost(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = older.SimulateCrashForTest() })
+	ref = compatible()
+	require.NotNil(t, ref)
+	require.Equal(t, CapsReasonWritersIncompatible, ref.Reason)
+
+	// Its row survives a crash; a dead host blocks nothing.
+	require.NoError(t, older.SimulateCrashForTest())
+	require.Nil(t, compatible())
 }
