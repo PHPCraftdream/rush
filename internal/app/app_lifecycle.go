@@ -11,7 +11,7 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"

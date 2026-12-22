@@ -23,7 +23,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
-	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
@@ -489,13 +489,13 @@ func TestRunNonInteractive_FormerDelegationChildReacts(t *testing.T) {
 // a real App, an httptest openaicompat provider, mutate hooks that write
 // inside the handler goroutine before the guard runs.
 
-func scopeAppRun(t *testing.T, h *changedFilesHarness, sessionID string, overrides RunOverrides) (*RunResult, error, string) {
+func scopeAppRun(t *testing.T, h *changedFilesHarness, sessionID string, overrides RunOverrides) (*RunResult, string, error) {
 	t.Helper()
 	var out bytes.Buffer
 	res, err := h.app.RunNonInteractiveWithResult(
 		context.Background(), &out, "do it", overrides, true, RunModeJSON, sessionID, false,
 	)
-	return res, err, out.String()
+	return res, out.String(), err
 }
 
 func TestRunScopeViolationPostRunEnvelope(t *testing.T) {
@@ -508,7 +508,7 @@ func TestRunScopeViolationPostRunEnvelope(t *testing.T) {
 	})
 	sess := createModelOverrideSession(t, h.app, "scope-postrun")
 
-	res, runErr, stdout := scopeAppRun(t, h, sess.ID, RunOverrides{
+	res, stdout, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
 		Origin:     message.OriginCLI,
 		ModelRole:  config.SelectedModelTypeFast,
 		WriteScope: []string{"allowed.txt"},
@@ -538,7 +538,7 @@ func TestRunScopeRevertAndPreDirtyRefusal(t *testing.T) {
 		})
 		sess := createModelOverrideSession(t, h.app, "scope-revert")
 
-		res, runErr, _ := scopeAppRun(t, h, sess.ID, RunOverrides{
+		res, _, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
 			Origin:      message.OriginCLI,
 			ModelRole:   config.SelectedModelTypeFast,
 			WriteScope:  []string{"allowed.txt"},
@@ -569,7 +569,7 @@ func TestRunScopeRevertAndPreDirtyRefusal(t *testing.T) {
 		})
 		sess := createModelOverrideSession(t, h.app, "scope-predirty")
 
-		res, runErr, _ := scopeAppRun(t, h, sess.ID, RunOverrides{
+		res, _, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
 			Origin:      message.OriginCLI,
 			ModelRole:   config.SelectedModelTypeFast,
 			WriteScope:  []string{"allowed.txt"},
@@ -598,7 +598,7 @@ func TestRunScopeVerifyChangesExcluded(t *testing.T) {
 		h := newChangedFilesTestApp(t, dir, false, nil)
 		sess := createModelOverrideSession(t, h.app, "scope-verify")
 
-		res, runErr, _ := scopeAppRun(t, h, sess.ID, RunOverrides{
+		res, _, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
 			Origin:     message.OriginCLI,
 			ModelRole:  config.SelectedModelTypeFast,
 			WriteScope: []string{"allowed/**"},
@@ -618,7 +618,7 @@ func TestRunScopeVerifyChangesExcluded(t *testing.T) {
 		h := newChangedFilesTestApp(t, dir, false, nil)
 		sess := createModelOverrideSession(t, h.app, "scope-verify-deny")
 
-		res, runErr, _ := scopeAppRun(t, h, sess.ID, RunOverrides{
+		res, _, runErr := scopeAppRun(t, h, sess.ID, RunOverrides{
 			Origin:     message.OriginCLI,
 			ModelRole:  config.SelectedModelTypeFast,
 			WriteScope: []string{"allowed/**"},

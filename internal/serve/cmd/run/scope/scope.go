@@ -4,7 +4,7 @@
 package runscope
 
 import (
-	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/spf13/cobra"
 )
 
