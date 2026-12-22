@@ -10,7 +10,8 @@ package appbatch
 // this App (CLI, server, SDK): it runs at composition, not behind the
 // web-only recheck ticker. Recovery semantics are the store's: only a
 // (Dead, nil probe error) verdict writes, each root commits separately,
-// and recovery never wakes a paid turn (wake=0).
+// and recovery never wakes a paid turn (wake=0). The same pass then
+// expires handoffs nobody took (portable.ExpireHandoffs).
 
 import (
 	"context"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
 )
 
 // MaintenanceBounds is a value snapshot of the limits used by batch
@@ -67,6 +69,7 @@ type batchMaintenanceLoop struct {
 	baseCtx context.Context
 	cancel  context.CancelFunc
 	cursor  session.BatchRecoveryCursor
+	expiry  string // portable.ExpireHandoffs cursor
 	stop    chan struct{}
 	done    chan struct{}
 }
@@ -107,9 +110,9 @@ func StartBatchMaintenance(p BatchCLIParams) {
 	}()
 }
 
-// BatchMaintenancePass is ONE bounded recovery pass: a fresh timeout on
-// the loop's cancelable base context, at most the provider's MaxRoots
-// root attempts, probing each distinct host at most once, with the keyset
+// BatchMaintenancePass is ONE bounded recovery pass, then handoff expiry.
+// Recovery takes a fresh timeout on the loop's cancelable base context, at
+// most the provider's MaxRoots root attempts, probing each distinct host at most once, with the keyset
 // cursor carried across passes. A failed or expired pass leaves the
 // cursor resumable — the next pass continues where this one stopped.
 // Best-effort: the pass never fails its caller.
@@ -136,6 +139,14 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	_ = done
 	if err != nil {
 		slog.Debug("app: batch maintenance pass finished with errors", "err", err)
+	}
+	// After recovery, on its own budget so recovery cannot starve it.
+	expiryCtx, cancelExpiry := context.WithTimeout(loop.baseCtx, passBudget)
+	defer cancelExpiry()
+	loop.expiry, err = portable.ExpireHandoffs(expiryCtx, CutoverWriter(p), time.Now().Unix(),
+		session.AsyncDataRetentionAge, loop.expiry, limits.MaxRoots)
+	if err != nil {
+		slog.Debug("app: batch handoff expiry finished with errors", "err", err)
 	}
 }
 

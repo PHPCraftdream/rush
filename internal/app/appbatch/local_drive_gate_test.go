@@ -17,6 +17,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
 )
@@ -101,7 +102,7 @@ func TestLocalDriveGateAllExpiredZeroStartsTypedResult(t *testing.T) {
 	phase, _ := driveQuestionPhase(t, c.host.conn, c.root)
 	require.Equal(t, "answered", phase)
 	fingerprint := driveFingerprint(t, c.host.conn, "r1")
-	res, err := DriveLocalRoot(t.Context(), c.host.cli, "owner", "r1", func() int64 { return 86500 })
+	res, err := DriveLocalRoot(t.Context(), c.host.cli, "owner", "r1", func() int64 { return 100 + resume.ResumeWindowSeconds })
 	require.NoError(t, err)
 	require.Equal(t, portable.GateAllExpired, res.Verdict)
 	require.False(t, res.Enabled)
@@ -123,7 +124,7 @@ func TestLocalDriveGateAllExpiredZeroStartsTypedResult(t *testing.T) {
 	driveParkProbe(t, c)
 	require.Zero(t, c.exec.startCount())
 
-	res2, err := DriveLocalRoot(t.Context(), c.host.cli, "owner", "r1", func() int64 { return 86501 })
+	res2, err := DriveLocalRoot(t.Context(), c.host.cli, "owner", "r1", func() int64 { return 101 + resume.ResumeWindowSeconds })
 	require.NoError(t, err)
 	require.Equal(t, portable.GateAllExpired, res2.Verdict)
 	require.False(t, res2.Enabled)

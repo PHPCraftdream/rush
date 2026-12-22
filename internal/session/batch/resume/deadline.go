@@ -50,7 +50,7 @@ func ReconcileRootDeadlines(ctx context.Context, conn *sql.DB, rootID, owner str
 		return false, err
 	}
 	defer tx.Rollback()
-	open, err := reconcileRootDeadlinesTx(ctx, tx, rootID, owner, now)
+	open, err := ReconcileRootDeadlinesTx(ctx, tx, rootID, owner, now)
 	if err != nil {
 		return false, err
 	}
@@ -60,9 +60,9 @@ func ReconcileRootDeadlines(ctx context.Context, conn *sql.DB, rootID, owner str
 	return open, nil
 }
 
-// reconcileRootDeadlinesTx is the transactional core of
-// ReconcileRootDeadlines on a caller-supplied transaction.
-func reconcileRootDeadlinesTx(ctx context.Context, tx *sql.Tx, rootID, owner string, now int64) (bool, error) {
+// ReconcileRootDeadlinesTx is ReconcileRootDeadlines on the caller's
+// transaction; the caller validates the address.
+func ReconcileRootDeadlinesTx(ctx context.Context, tx *sql.Tx, rootID, owner string, now int64) (bool, error) {
 	q := db.New(tx)
 	var rolledBack int64
 	if err := tx.QueryRowContext(ctx,
