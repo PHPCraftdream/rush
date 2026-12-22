@@ -14,6 +14,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtland"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -507,6 +508,9 @@ func NewWorktreeCmd() *cobra.Command {
 		worktreeMergeCmd.Flags().Bool("json", false, "Print the merge result as JSON")
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
 			worktreeMergeCmd)
+		worktreeCmd.AddCommand(wtland.NewPushCmd())
+		worktreeCmd.AddCommand(wtland.NewPRCmd())
+		worktreeCmd.AddCommand(wtland.NewLandCmd())
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }

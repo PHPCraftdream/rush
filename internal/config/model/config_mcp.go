@@ -143,6 +143,21 @@ type WorktreeOptions struct {
 	// Fetch opts `rush run --worktree` into fetching the resolved
 	// <remote>/<ref> base before creating a NEW branch. Off by default.
 	Fetch bool `json:"fetch,omitempty" jsonschema:"description=Fetch the remote of the resolved --worktree base (only <remote>/<ref> bases) before creating a new branch; the base ref itself is unchanged and the fetch never runs when the branch already exists. Off by default; --fetch wins.,default=false"`
+
+	// Publish is the policy for the publish commands (rush worktree
+	// push/pr/land). Global config only: a project or workspace config
+	// cannot set or widen it. Nil = all three commands refuse.
+	Publish *WorktreePublishOptions `json:"publish,omitempty" jsonschema:"description=Policy for the publish commands (rush worktree push/pr/land). Global config only: a project or workspace config cannot set or widen it. Absent = push, pr and land all refuse."`
+}
+
+// WorktreePublishOptions is the options.worktree.publish policy for
+// `rush worktree push`, `pr` and `land`. Global config only. Tags are
+// never pushed and there is no key to allow them.
+type WorktreePublishOptions struct {
+	Remotes        []string `json:"remotes,omitempty" jsonschema:"description=Allowed git remote names for push, pr and land; every command resolves the remote URL and refuses names not listed. At least one is required when publish is set.,example=origin"`
+	BranchPatterns []string `json:"branch_patterns,omitempty" jsonschema:"description=Allowed lane branch globs matched with path.Match (for example numeric-fk-*); a lane branch matching none is refused. At least one is required when publish is set.,example=numeric-fk-*"`
+	LandInto       []string `json:"land_into,omitempty" jsonschema:"description=Allowed PR target branches for land. Omitted or empty means the repository's non-default branches only: main, master and the repository default branch are refused unless listed here."`
+	AuditFile      string   `json:"audit_file,omitempty" jsonschema:"description=Path of the JSONL audit file; a relative path is resolved against the main checkout root. Default: <main>/.rush/audit/publish.jsonl.,example=.rush/audit/publish.jsonl"`
 }
 
 type TUIOptions struct {
