@@ -598,7 +598,8 @@ func reconstructLocalResumeScope(ctx context.Context, writer *sql.DB, p BatchCLI
 		qu, ok := latestQuestion[n.NodeID]
 		if !ok || qu.ChildSessionID == "" || qu.ToolCallID == "" || qu.RouteRevision <= 0 ||
 			qu.Token != r.Token ||
-			(qu.Phase != "waiting_for_answer" && qu.Phase != "answered") {
+			// An expired row under a waiting park: time closed it and the step is not settled yet.
+			(qu.Phase != resume.PhaseWaiting && qu.Phase != resume.PhaseAnswered && qu.Phase != resume.PhaseExpired) {
 			return scope, ErrLocalAttachScope
 		}
 		leaf, leafRegistry := entry.payload, entry.payload.RegistryID

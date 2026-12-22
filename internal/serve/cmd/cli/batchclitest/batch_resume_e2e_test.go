@@ -54,6 +54,8 @@ type durableMessage struct {
 // the turn is the number of tool results already in its history.
 type durableProvider struct {
 	scripts map[string][]durableTurn
+	// before, when set, runs on a delegated request before it is answered.
+	before func(step string, results int)
 
 	mu       sync.Mutex
 	requests map[string][][]durableMessage
@@ -100,6 +102,9 @@ func (p *durableProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.requests[step] = append(p.requests[step], request.Messages)
 	p.mu.Unlock()
+	if p.before != nil {
+		p.before(step, len(results))
+	}
 	script := p.scripts[step]
 	if len(results) >= len(script) {
 		writeDurableText(w, "script exhausted")
