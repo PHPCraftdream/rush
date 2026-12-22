@@ -829,3 +829,44 @@ func TestBatchWorkSnapshotReportsLostAnswer(t *testing.T) {
 	require.False(t, ended.Answers[0].Answer.Delivered)
 	require.Equal(t, apiclient.BatchAnswerLostDetail, ended.Answers[0].Answer.Detail)
 }
+
+// A typed batch_add leaf may declare env beside its if; without a predicate, or
+// on a wrapper or batch container, it is refused before the owner is reached.
+// Fails if ParseTypedLogicTask drops env or the wrapper walker admits it.
+func TestBatchAddTypedLeafEnv(t *testing.T) {
+	a, owner, root, node := controlFixture(t)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	var captured []jobbatch.Spec
+	old := batchAddForWeb
+	batchAddForWeb = func(_ context.Context, _ *app.App, _, _ string, items []jobbatch.Spec) error {
+		captured = items
+		return nil
+	}
+	t.Cleanup(func() { batchAddForWeb = old })
+	send := func(raw string) BatchControlResult {
+		got := controlRequest(t, a, client, CmdBatchAdd, EventBatchControlResult, batchControlPayload{
+			SessionID: owner.ID, RootID: root, NodeID: node, Items: []json.RawMessage{json.RawMessage(raw)},
+		})
+		var result BatchControlResult
+		require.NoError(t, json.Unmarshal(got.Payload, &result))
+		return result
+	}
+	result := send(`{"task":{"kind":"controlled","if":"env.a == 'b'","env":{"a":"b"}}}`)
+	require.True(t, result.OK, result.Result)
+	require.Len(t, captured, 1)
+	require.Equal(t, `{"a":"b"}`, captured[0].Task.Env)
+	captured = nil
+	for raw, code := range map[string]string{
+		`{"task":{"kind":"controlled","env":{"a":"b"}}}`:                 "env_without_if",
+		`{"task":{"kind":"controlled","if":"always()","env":{"a":1}}}`:   "invalid_type",
+		`{"batch":{"mode":"parallel","env":{"a":"b"},"items":[]}}`:       "invalid_placement",
+		`{"env":{"a":"b"},"task":{"kind":"controlled","if":"always()"}}`: "invalid_placement",
+	} {
+		result = send(raw)
+		require.False(t, result.OK, raw)
+		require.Contains(t, result.Result, code, raw)
+	}
+	require.Empty(t, captured)
+}

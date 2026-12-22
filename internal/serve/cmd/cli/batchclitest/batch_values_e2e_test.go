@@ -186,7 +186,6 @@ items: [
 		"input null":        {`"inputs":{"a":null},`, producer, "code=invalid_null path=inputs.a"},
 		"input fraction":    {`"inputs":{"a":1.5},`, producer, "code=invalid_number"},
 		"input twice":       {`"inputs":{"a":1,"a":2},`, producer, "code=duplicate_field"},
-		"env is later":      {"", leaf(`"env":{"a":"b"}`), "code=not_yet_available"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := `{"mode":"parallel",` + tc.root + `"items":[` + tc.items + `]}`

@@ -263,3 +263,60 @@ func TestBatchIntakeMatrixAdd(t *testing.T) {
 		require.Equal(t, "completed", nodes[key].State, "%s: %+v", key, done.Nodes)
 	}
 }
+
+// The served parser stops at the node ceiling's worth of rows, on create and on
+// Add, instead of expanding the whole document, and stores nothing. Fails if
+// SpecWithAgentDepth passes logic.MaxItems again (the refusal then comes from
+// the node policy, after every row was built).
+func TestBatchIntakeMatrixStopsExpandingAtTheNodeCeiling(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := matrixToken(t, f)
+	two := matrixWide(8, 8) + "," + strings.Replace(matrixWide(8, 8), `"wide"`, `"wider"`, 1)
+	for route, body := range map[string]string{
+		"/batches":               `{"mode":"parallel","items":[` + two + `]}`,
+		"/batches/r/nodes/n/add": "[" + two + "]",
+	} {
+		over := f.do(t, token, http.MethodPost, route, body)
+		require.Equal(t, http.StatusBadRequest, over.Status, "%s: %s", route, over.Body)
+		require.Contains(t, string(over.Body), "limit_items", route)
+		require.Contains(t, string(over.Body), "items[1].matrix", route)
+	}
+	var stored int
+	require.NoError(t, f.app.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM batch_nodes`).Scan(&stored))
+	require.Zero(t, stored)
+}
+
+// The served intake takes env on the batch and on a leaf, an appended item
+// reads the root's, and an unknown key is the request's fault. Fails if the
+// intake policy or the Add route drops an env.
+func TestBatchIntakeEnv(t *testing.T) {
+	provider, release := gatedBatchProvider()
+	f := newBatchFixture(t, provider)
+	t.Cleanup(release)
+	token := matrixToken(t, f)
+	view := func(id, condition, extra string) string {
+		return `{"id":"` + id + `","if":"` + condition + `",` + extra + `"tool":"view","input":{"file_path":"notes.txt"}}`
+	}
+	root := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","env":{"target":"staging"},"items":[`+
+		`{"tool":"agent","input":{"prompt":"hold for Add"}},`+
+		view("root_default", "env.target == 'staging'", "")+`,`+
+		view("shadowed", "env.target == 'prod'", `"env":{"target":"prod"},`)+`]}`).accepted(t).RootID
+	add := func(items string) batchResponse {
+		return f.do(t, token, http.MethodPost, "/batches/"+root+"/nodes/"+root+"/add", "["+items+"]")
+	}
+	added := add(view("added", "env.target == 'staging'", "") + "," +
+		view("added_shadow", "env.target == 'staging'", `"env":{"target":"dev"},`))
+	require.Equal(t, http.StatusAccepted, added.Status, string(added.Body))
+	unknown := add(view("lost", "env.absent == ''", ""))
+	require.Equal(t, http.StatusBadRequest, unknown.Status, string(unknown.Body))
+	require.Contains(t, string(unknown.Body), "unknown_env")
+
+	release()
+	done := f.waitBatchDone(t, token, root)
+	nodes := matrixNodes(done)
+	for key, state := range map[string]string{
+		"root_default": "completed", "shadowed": "completed", "added": "completed", "added_shadow": "skipped",
+	} {
+		require.Equal(t, state, nodes[key].State, "%s: %+v", key, done.Nodes)
+	}
+}

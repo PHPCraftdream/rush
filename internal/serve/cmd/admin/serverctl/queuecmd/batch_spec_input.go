@@ -529,4 +529,9 @@ outputs: {kind: {source: resource_type, type: string}}; after it succeeds a
 sibling that needs it reads needs.<id>.outputs.kind, "skill" or "". A producer
 that did not succeed, or whose failure was tolerated, publishes nothing: the
 value is null, which differs from "". if also has contains(a, b),
-startsWith(a, b) and fromJSON(text).`
+startsWith(a, b) and fromJSON(text).
+
+The root, and a task leaf that has its own if, may declare env: {name:
+string}, which if reads as env.<name>; a leaf's names shadow the root's. The
+values are literal text: nothing is read from the environment of this
+process, and nothing is passed to a tool or a child process.`

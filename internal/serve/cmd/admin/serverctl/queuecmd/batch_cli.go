@@ -501,6 +501,9 @@ func batchAdd(cmd *cobra.Command, args []string) error {
 	if spec.Batch != nil && spec.Batch.Inputs != "" { // An append reads the root's inputs.
 		return &logic.Diagnostic{Code: "invalid_placement", Path: "inputs", Feature: "inputs"}
 	}
+	if spec.Batch != nil && spec.Batch.Env != "" { // And the root's env.
+		return &logic.Diagnostic{Code: "invalid_placement", Path: "env", Feature: "env"}
+	}
 	if owner, ok := cmd.Context().Value(batchCLIAppContextKey{}).(*app.App); ok && owner != nil {
 		if !owner.BatchOwnerRuntime() {
 			return errors.New("batch add is owner-process-only; use 'rush batch stop' from another process")

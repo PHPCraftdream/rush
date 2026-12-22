@@ -265,7 +265,6 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 	}{
 		{"answers.review[1].text == 'approve'", "answers"},
 		{"matrix_bind.limit == 1", "matrix_bind"},
-		{"env.target == 'staging'", "env"},
 		{"outputs.kind == 'skill'", "outputs"},
 		{"exports.kind == 'skill'", "exports"}, // the label follows the spelling; the design pins neither
 	}
@@ -282,15 +281,12 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		})
 	}
 	for _, f := range []struct{ name, field, feature string }{
-		{"env", "env", "env"},
 		{"inputs", "inputs", "inputs"},
 		{"exports", "exports", "outputs"}, // presence feature is outputs; path stays .exports
 	} {
 		t.Run("field-"+f.name, func(t *testing.T) {
 			it := Item{Name: "x", Path: "items[0]"}
 			switch f.field {
-			case "env":
-				it.Env = true
 			case "inputs":
 				it.Inputs = true
 			case "exports":

@@ -91,7 +91,7 @@ func TestExternalLogicRefusesLaterLaneFields(t *testing.T) {
 	for _, tc := range []struct {
 		raw, feature string
 	}{
-		{`{"mode":"parallel","items":[{"id":"a","env":{"x":"y"},"tool":"view","input":{}}]}`, "env"},
+		{`{"mode":"parallel","items":[{"id":"a","answers":{"x":"y"},"tool":"view","input":{}}]}`, "answers"},
 	} {
 		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))
 		d := logicDiagnostic(t, err)
@@ -186,11 +186,11 @@ func TestExternalLogicRejectsBadPredicate(t *testing.T) {
 }
 
 func TestExternalLogicNestedDiagnosticPath(t *testing.T) {
-	raw := `{"mode":"parallel","items":[{"tool":"view","input":{}},{"mode":"parallel","items":[{"id":"x","if":"failure()","tool":"view","input":{}},{"id":"y","env":{},"tool":"view","input":{}}]}]}`
+	raw := `{"mode":"parallel","items":[{"tool":"view","input":{}},{"mode":"parallel","items":[{"id":"x","if":"failure()","tool":"view","input":{}},{"id":"y","answers":{},"tool":"view","input":{}}]}]}`
 	_, err := ParseBatchExternalSpecJSONWithLogic([]byte(raw))
 	d := logicDiagnostic(t, err)
 	require.Equal(t, "not_yet_available", d.Code)
-	require.Contains(t, d.Path, "items[1].items[1].env")
+	require.Contains(t, d.Path, "items[1].items[1].answers")
 	require.Greater(t, d.Offset, 0, "byte offset relative to the enclosing object")
 }
 

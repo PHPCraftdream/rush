@@ -1,6 +1,6 @@
 package logic
 
-// functions.go types and evaluates the data side of a predicate: inputs,
+// functions.go types and evaluates the data side of a predicate: inputs, env,
 // needs.<x>.outputs.<k>, fromJSON, contains and startsWith. All work is charged
 // to the evaluation budget; data is only ever data, never source.
 
@@ -14,8 +14,9 @@ import (
 // scope is what a predicate may read besides its needs' results.
 type scope struct {
 	matrix, inputs map[string]Value
+	env            map[string]Value             // Effective env: the leaf's keys over the root's.
 	outputs        map[string]map[string]string // need -> declared alias -> source
-	open           bool                         // Inputs and outputs are not bound yet.
+	open           bool                         // Inputs, env and outputs are not bound yet.
 }
 
 // Open reports a program compiled before its root inputs and producer
@@ -75,6 +76,19 @@ func (p *parser) input(t token, key string) *ast {
 		return nil
 	}
 	return p.constant(t, "inputs."+key, v)
+}
+
+// environment reads env.<key>: a declared literal, never the process's.
+func (p *parser) environment(t token, key string) *ast {
+	if p.open {
+		return p.deferred(t)
+	}
+	v, ok := p.env[key]
+	if !ok {
+		p.err = diag("unknown_env", p.path, "env."+key, t.off)
+		return nil
+	}
+	return p.constant(t, "env."+key, v)
 }
 
 // output reads the rest of needs.<need>.outputs.<key>.

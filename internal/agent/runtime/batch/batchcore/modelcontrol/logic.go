@@ -37,7 +37,6 @@ import (
 // logic.Bind exactly (exports shares the outputs
 // feature).
 var laterModelLogicFields = map[string]string{
-	"env":            "env",
 	"answers":        "answers",
 	"exports_answer": "exports_answer",
 	"answer_id":      "answer_id",
@@ -48,8 +47,8 @@ var laterModelLogicFields = map[string]string{
 var matrixModelFields = map[string]bool{"matrix": true, "matrix_bind": true}
 
 // valueModelFields declare frozen values: outputs on a leaf, inputs on the
-// batch_run spec root; logic.ParseOutputs/ParseInputs validate the members.
-var valueModelFields = map[string]bool{"inputs": true, "outputs": true}
+// batch_run spec root, env on either; the logic parsers validate the members.
+var valueModelFields = map[string]bool{"inputs": true, "outputs": true, "env": true}
 
 // logicModelFields are the leaf-only logic members.
 var logicModelFields = map[string]bool{"id": true, "needs": true, "if": true, "continue_on_error": true}
@@ -214,7 +213,8 @@ func walkModelLogicNode(raw []byte, path string) error {
 			switch trimmed := jsonTrimSpace(value); {
 			case string(trimmed) == "null":
 				code = "invalid_null"
-			case key == "inputs" && (leaf || path != ""), key != "inputs" && !leaf:
+			case key == "inputs" && (leaf || path != ""), key == "env" && !leaf && path != "",
+				key != "inputs" && key != "env" && !leaf:
 				code = "invalid_placement"
 			case trimmed[0] != '{':
 				code = "invalid_type"

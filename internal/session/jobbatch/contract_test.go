@@ -305,3 +305,53 @@ func TestCoreOutputContract(t *testing.T) {
 		})
 	}
 }
+
+// The engine reads a leaf's env for its predicate and hands none of it to the
+// executor; a typed submit cannot declare an env nothing reads, or put a root
+// env on a nested batch. Fails if build stops stripping TaskSpec.Env (the
+// launch carries it) or if declareValues stops requiring a predicate.
+func TestCoreEnvStaysInThePredicate(t *testing.T) {
+	leaf, err := LogicLeaf("a", "env.who == 'leaf' && env.where == 'root'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := LogicLeaf("b", "env.who == 'leaf'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf.Task.Env = `{"who":"leaf"}`
+	spec := coreTestBatch(ModeParallel, 0, leaf, other)
+	spec.Batch.Env = `{"where":"root","who":"root"}`
+	tr := coreTestSubmit(t, coreTestEngine(t, 2), "R", spec)
+	launched := 0
+	for _, c := range tr.Commands {
+		if c.Type != CommandStartLeaf {
+			continue
+		}
+		launched++
+		if c.Launch.ID != "R.1" || c.Launch.Task.Env != "" {
+			t.Fatalf("launch %s env %q", c.Launch.ID, c.Launch.Task.Env)
+		}
+	}
+	if launched != 1 || leaf.Task.Env == "" {
+		t.Fatalf("launched %d, caller env %q", launched, leaf.Task.Env)
+	}
+	stored := map[ID]string{}
+	for _, d := range tr.Logic.Definitions {
+		stored[d.Node] = d.Env
+	}
+	if stored["R"] != spec.Batch.Env || stored["R.1"] != leaf.Task.Env || stored["R.2"] != "" {
+		t.Fatalf("definitions %v", stored)
+	}
+
+	unread := coreTestTask("")
+	unread.Task.Env = `{"a":"b"}`
+	nested := coreTestBatch(ModeParallel, 0, coreTestTask(""))
+	nested.Batch.Env = `{"a":"b"}`
+	for code, item := range map[string]Spec{"env_without_if": unread, "invalid_placement": nested} {
+		_, err := coreTestEngine(t, 2).Apply(Event{Type: EventSubmit, Root: "R", Spec: coreTestBatch(ModeParallel, 0, item)})
+		if err == nil || !strings.Contains(err.Error(), code) {
+			t.Fatalf("want %s, got %v", code, err)
+		}
+	}
+}

@@ -17,7 +17,7 @@ func bindConsumer(t *testing.T, inputs, predicate string) *Program {
 	g, err := BindWith([]Item{
 		{Name: "p", Outputs: testDeclared},
 		{Name: "c", Needs: []string{"p"}, If: &predicate},
-	}, 0, inputs)
+	}, 0, inputs, "")
 	require.NoError(t, err, predicate)
 	return g.Programs[1]
 }
@@ -195,7 +195,7 @@ func TestOpenProgramIsTypedAtBind(t *testing.T) {
 		`{"wanted":1}`:     "type_equality",
 		`{"wanted":"yes"}`: "",
 	} {
-		_, err := BindWith(items, 0, inputs)
+		_, err := BindWith(items, 0, inputs, "")
 		if want == "" {
 			require.NoError(t, err, inputs)
 			continue
@@ -205,8 +205,63 @@ func TestOpenProgramIsTypedAtBind(t *testing.T) {
 		require.Equal(t, want, d.Code, inputs)
 	}
 	items[0].Outputs = ""
-	_, err = BindWith(items, 0, `{"wanted":"yes"}`)
+	_, err = BindWith(items, 0, `{"wanted":"yes"}`, "")
 	var d *Diagnostic
 	require.ErrorAs(t, err, &d)
 	require.Equal(t, "output_not_declared", d.Code)
+}
+
+// An env is 1 to 32 literal strings; a leaf shadows the root by key only for
+// itself, expression-looking text stays text, and every leaf byte is charged.
+// Fails if shadowEnv overwrites the leaf with the root or writes into the
+// root's map (the neighbor reads the leaf's value), if a limit moves, or if
+// definitionDocBytes stops charging env.
+func TestEnvLiteralsShadowAndBounds(t *testing.T) {
+	entries := func(n int) []byte {
+		members := make([]string, n)
+		for i := range members {
+			members[i] = fmt.Sprintf("%q:%q", fmt.Sprintf("k%d", i), "v")
+		}
+		return []byte("{" + strings.Join(members, ",") + "}")
+	}
+	_, err := ParseEnv(entries(MaxValueEntries), "env")
+	require.NoError(t, err)
+	_, err = ParseEnv([]byte(`{"a":"`+strings.Repeat("v", MaxStringBytes)+`"}`), "env")
+	require.NoError(t, err)
+	for raw, want := range map[string][2]string{
+		string(entries(MaxValueEntries + 1)):                    {"limit_env", "env"},
+		`{"a":"` + strings.Repeat("v", MaxStringBytes+1) + `"}`: {"limit_value_bytes", "env.a"},
+		`{}`:                {"empty_env", "env"},
+		`null`:              {"invalid_null", "env"},
+		`[]`:                {"invalid_type", "env"},
+		`{"a":1}`:           {"invalid_type", "env.a"},
+		`{"a":true}`:        {"invalid_type", "env.a"},
+		`{"a":{"b":"c"}}`:   {"invalid_type", "env.a"},
+		`{"a":null}`:        {"invalid_null", "env.a"},
+		`{"a-b":"c"}`:       {"invalid_env_name", "env.a-b"},
+		`{"a":"b","a":"c"}`: {"duplicate_field", "env"},
+	} {
+		_, err := ParseEnv([]byte(raw), "env")
+		var d *Diagnostic
+		require.ErrorAs(t, err, &d, raw)
+		require.Equal(t, want, [2]string{d.Code, d.Path}, raw)
+	}
+
+	shadow, neighbor := "env.who == 'leaf' && env.tier == 'root' && env.text == '${{ env.who }}'", "env.who == 'root'"
+	root := `{"text":"${{ env.who }}","tier":"root","who":"root"}`
+	items := []Item{{Name: "a", If: &shadow, Env: `{"who":"leaf"}`}, {Name: "b", If: &neighbor}}
+	g, err := BindWith(items, 0, "", root)
+	require.NoError(t, err)
+	require.Equal(t, Ready, g.Programs[0].Evaluate(nil).Outcome)
+	require.Equal(t, Ready, g.Programs[1].Evaluate(nil).Outcome)
+
+	bare, err := BindWith([]Item{{Name: "a", If: &shadow}, items[1]}, 0, "", root)
+	require.NoError(t, err)
+	require.Equal(t, len(`,"env":`)+len(items[0].Env), g.WireBytes-bare.WireBytes)
+
+	missing := "env.absent == ''"
+	_, err = BindWith([]Item{{Name: "c", If: &missing}}, 0, "", root)
+	var d *Diagnostic
+	require.ErrorAs(t, err, &d)
+	require.Equal(t, "unknown_env", d.Code)
 }

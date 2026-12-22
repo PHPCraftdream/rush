@@ -41,11 +41,11 @@ func validName(s string) bool {
 // together exceed the ceiling. Input slices and If strings are cloned: the
 // graph never aliases caller memory.
 func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
-	return BindWith(items, cumulativeDefinitionBytes, "")
+	return BindWith(items, cumulativeDefinitionBytes, "", "")
 }
 
-// BindWith is Bind for siblings of a root that declares inputs.
-func BindWith(items []Item, cumulativeDefinitionBytes int, inputs string) (*Graph, error) {
+// BindWith is Bind for siblings of a root that declares inputs and env.
+func BindWith(items []Item, cumulativeDefinitionBytes int, inputs, env string) (*Graph, error) {
 	// Pass 0: structural ceilings before any Needs iteration or copying, so
 	// no unbounded walk can start on hostile input.
 	if len(items) > MaxItems {
@@ -198,9 +198,13 @@ func BindWith(items []Item, cumulativeDefinitionBytes int, inputs string) (*Grap
 	})
 
 	// Per-item gating: compile every If against the item's direct needs, the
-	// root inputs and the needs' declarations, and apply the implicit success
+	// root inputs, the effective env and the needs' declarations, and apply the implicit success
 	// guard. A nil program means no needs and no if, i.e. no gate at all.
 	values, err := DecodeInputs(inputs)
+	if err != nil {
+		return nil, err
+	}
+	rootEnv, err := DecodeEnv(env)
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +217,9 @@ func BindWith(items []Item, cumulativeDefinitionBytes int, inputs string) (*Grap
 	programs := make([]*Program, len(cloned))
 	for i := range cloned {
 		sc := scope{inputs: values, outputs: map[string]map[string]string{}}
+		if sc.env, err = shadowEnv(rootEnv, cloned[i].Env); err != nil {
+			return nil, err
+		}
 		if f := cloned[i].Family; f != nil {
 			sc.matrix = f.Values
 		}
@@ -297,7 +304,6 @@ type laterFieldFlag struct {
 // slice is stack-sized and rebuilt per item, bounded by MaxItems iterations.
 func laterFieldFlags(it *Item) []laterFieldFlag {
 	return []laterFieldFlag{
-		{"env", "env", it.Env},
 		{"inputs", "inputs", it.Inputs}, // Inputs belong to the root only.
 		// Exports labels the `outputs` feature per design §3 (producer/
 		// consumer outputs, one feature); its field path stays `.exports`,

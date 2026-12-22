@@ -164,7 +164,7 @@ func TestBatchLogicFamilyRowRoundTrip(t *testing.T) {
 	other.Family = `{"row":1,"rows":1,"values":{"n":2}}`
 	require.False(t, BatchLogicDefinitionsMatch(image, []BatchLogicDefinitionRow{other}))
 
-	for version, want := range map[int64]bool{5: true, 6: true, 7: false, 8: false, 9: true, 10: true, 11: false, 13: false, 17: false} {
+	for version, want := range map[int64]bool{5: true, 6: true, 7: false, 8: false, 9: true, 10: true, 11: false, 13: false, 15: false, 17: true, 21: true, 25: true, 29: false, 33: false} {
 		_, _, known := BatchLogicDefinitionFlags(version)
 		require.Equal(t, want, known, "version %d", version)
 	}
@@ -194,5 +194,33 @@ func TestBatchLogicValuesRowRoundTrip(t *testing.T) {
 	require.True(t, BatchLogicDefinitionsMatch(image, rows))
 	changed := append([]BatchLogicDefinitionRow(nil), rows...)
 	changed[0].Inputs = `{"empty":"","zero":1}`
+	require.False(t, BatchLogicDefinitionsMatch(image, changed))
+}
+
+// A declared environment is stored under versions above 16, which older readers
+// refuse, stacked on the matrix and values steps, and reads back split; a
+// changed environment is not the same definition. Fails if the env is not
+// written, not split on read, or left out of the replay comparison.
+func TestBatchLogicEnvRowRoundTrip(t *testing.T) {
+	ctx, conn, owner, root := openBatchLogicTxTest(t)
+	require.NoError(t, seedBatchLogicLeaf(ctx, conn, owner, root, root+".1", 1))
+	rows := []BatchLogicDefinitionRow{
+		BatchLogicDefinitionRow{NodeID: root, NeedsJSON: "[]", DefinitionVersion: 1}.WithValues("", `{"a":1}`).WithEnv(`{"target":"prod"}`),
+		BatchLogicDefinitionRow{NodeID: root + ".1", Name: "s", NeedsJSON: "[]", DefinitionVersion: 1}.
+			InFamily(`{"row":1,"rows":1,"values":{"n":1}}`).WithEnv(`{"target":""}`),
+	}
+	require.EqualValues(t, 25, rows[0].DefinitionVersion)
+	require.EqualValues(t, 21, rows[1].DefinitionVersion)
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, New(tx).ApplyBatchLogicTx(ctx, owner, root, 1, rows, nil, nil))
+	require.NoError(t, tx.Commit())
+
+	image, err := New(conn).ReadBatchLogicImage(ctx, owner, root)
+	require.NoError(t, err)
+	require.ElementsMatch(t, rows, image.Definitions)
+	require.True(t, BatchLogicDefinitionsMatch(image, rows))
+	changed := append([]BatchLogicDefinitionRow(nil), rows...)
+	changed[1].Env = `{"target":"x"}`
 	require.False(t, BatchLogicDefinitionsMatch(image, changed))
 }
