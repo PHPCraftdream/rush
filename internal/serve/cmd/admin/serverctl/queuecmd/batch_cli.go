@@ -70,7 +70,9 @@ rush batch show.
 When the process that ran the batch is provably dead there is nobody to
 acknowledge: the whole root is settled at once as interrupted (host_lost),
 the owning session is told, and the command exits 0 with "stop settled"
-(--json: state "settled").
+(--json: state "settled"). A paused durable root (exit 6 of run or resume)
+is not stopped: the command reports a stale control. Answer and resume it, or
+let maintenance end it after 7 days.
 
 --remove deletes a finished batch instead: its nodes, its questions and any
 accepted answer that was never used, which nothing else ever removes. It

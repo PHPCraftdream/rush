@@ -205,7 +205,9 @@ type BatchTextAnswer struct {
 	Detail    string `json:"detail,omitempty"`
 }
 
-// AnswerBatchQuestion answers the question a node is held on.
+// AnswerBatchQuestion answers, by text only, a question that has no identity.
+// A server that stores the node's question refuses it with a 428 APIError:
+// use AnswerBatchQuestionExact.
 func (c *Client) AnswerBatchQuestion(ctx context.Context, root, node, text string) (BatchTextAnswer, error) {
 	var answer BatchTextAnswer
 	err := c.mutateJSON(ctx, http.MethodPost, "/batches/"+url.PathEscape(root)+"/nodes/"+url.PathEscape(node)+"/answer", struct {

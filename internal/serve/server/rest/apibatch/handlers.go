@@ -400,27 +400,18 @@ func (s *APIBatchService) answerHandler() http.HandlerFunc {
 			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "invalid request body", "", err)
 			return
 		}
-		delivered, parked, err := s.answerParked(r.Context(), principal.TokenID, root, node, payload.Text)
-		switch {
-		case parked && err != nil:
+		if err := s.textAnswerRefusal(r.Context(), principal.TokenID, root, node); err != nil {
 			answerExactFailure(w, r, err)
 			return
-		case !parked:
-			if err := s.answerHeld(r.Context(), principal.TokenID, root, node, payload.Text); err != nil {
-				apiBatchFailure(w, r, err)
-				return
-			}
-			delivered = true
 		}
-		detail := ""
-		if parked && !delivered {
-			detail = s.lostAnswerDetail(r.Context(), principal.TokenID, root, node)
+		if err := s.answerHeld(r.Context(), principal.TokenID, root, node, payload.Text); err != nil {
+			apiBatchFailure(w, r, err)
+			return
 		}
 		WriteAPIResponse(w, r, http.StatusAccepted, struct {
 			NodeID    string `json:"node_id"`
 			Delivered bool   `json:"delivered"`
-			Detail    string `json:"detail,omitempty"`
-		}{node, delivered, detail})
+		}{node, true})
 	}
 }
 

@@ -312,11 +312,12 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 			operation["description"] = "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs, if, continue_on_error and timeout controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings). The fragment may append a new matrix family under a parallel target; a family is sealed, so reusing its id is duplicate_name, and a sequential target refuses a matrix with invalid_placement."
 		}
 		if route.OperationID == "answerBatchQuestion" {
-			operation["description"] = "Answer the question a node is held on by text only. A server that stores exact questions resolves the node's single waiting question, marks the route with the Deprecation header and a Link to its successor and reports delivered only when the consumption is recorded. 409: no current question, or the question cannot be answered now."
+			operation["description"] = "Answer the question a node is held on by text only. A server that stores exact questions marks the route with the Deprecation header and a Link to its successor, and answers 428 when the node's question is stored: text names no question, so answer it on the successor. A question held in the running turn (asked by a sub-agent of a task) has no identity and is still delivered by text. 409: no current question, or the question was already answered."
 		}
 		switch route.OperationID {
 		case "answerBatchQuestion":
 			operation["deprecated"] = true
+			addOpenAPIResponses(operation, "428")
 		case "answerBatchQuestionExact":
 			addOpenAPIResponses(operation, "200", "428", "503")
 		case "listBatchQuestions", "getBatchAnswerExact":

@@ -598,7 +598,7 @@
     "/batches/{root}/nodes/{node}/answer": {
       "post": {
         "deprecated": true,
-        "description": "Answer the question a node is held on by text only. A server that stores exact questions resolves the node's single waiting question, marks the route with the Deprecation header and a Link to its successor and reports delivered only when the consumption is recorded. 409: no current question, or the question cannot be answered now.",
+        "description": "Answer the question a node is held on by text only. A server that stores exact questions marks the route with the Deprecation header and a Link to its successor, and answers 428 when the node's question is stored: text names no question, so answer it on the successor. A question held in the running turn (asked by a sub-agent of a task) has no identity and is still delivered by text. 409: no current question, or the question was already answered.",
         "operationId": "answerBatchQuestion",
         "parameters": [
           {
@@ -710,6 +710,16 @@
               }
             },
             "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Precondition Required"
           },
           "429": {
             "content": {
