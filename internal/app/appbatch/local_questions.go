@@ -626,6 +626,13 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 			return res, fmt.Errorf("batch drive: enable dispatch: %w", err)
 		}
 		state.gateOpen = true
+		// A never-started leaf that only capacity held back gets no other
+		// event: run the engine's ordinary scheduling pass once.
+		if len(attached.Scope.FreshLeaves) > 0 {
+			if err := install.Runner.CapacityAvailable(ctx, ""); err != nil {
+				return res, fmt.Errorf("batch drive: schedule: %w", err)
+			}
+		}
 	} else {
 		res.Verdict = portable.GateOpen
 	}

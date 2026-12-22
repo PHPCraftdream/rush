@@ -14,11 +14,17 @@ enabling step; a decision can still be revised before that step.
    handed-off root. `portable-handoff` is never a real host id (those are
    UUIDs), so the row always means "handed off, not yet taken". A writer
    version fence against older binaries is still required before RELEASE.
-2. **Which roots are portable.** Both conditions together: the root carries
-   the root profile stamp (it was started as resumable), and every live task
+2. **Which roots are portable (revised 2026-12-22).** The root carries the
+   root profile stamp (it was started as resumable), at least one live task
    leaf of its subtree is parked on a question with a quiesced, uncharged
-   park image. Anything else keeps the legacy behaviour on host loss
-   (interrupt the live nodes).
+   park image, and every other live task leaf is parked the same way or never
+   started (state pending, no attempts, no token, no child session). A leaf
+   that started and is not parked forbids the handoff. A running host also
+   refuses while a never-started leaf could still start without an answer
+   (only capacity holds it). After the answer the resuming host starts the
+   never-started leaves by the ordinary rules: sequential order, `needs` and
+   `if` are evaluated then. Anything else keeps the legacy behaviour on host
+   loss (interrupt the live nodes).
 3. **Question deadlines.** Deadlines stay wall-clock and keep running while
    a root is handed off. A question whose deadline passed is reported as
    `expired` on resume and the ordinary timeout policy applies. No pause.

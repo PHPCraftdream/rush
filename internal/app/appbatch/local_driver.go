@@ -75,6 +75,8 @@ type LocalResumeScope struct {
 	ChildSessions       []string
 	LiveLeaves          []LocalParkedLeaf
 	RegistryLeaves      []childagent.AdoptedLeaf
+	// FreshLeaves are the live task leaves that never started.
+	FreshLeaves []string
 	// registryPolicies maps the registry of every unfinished leaf to its stored policy.
 	registryPolicies map[string]*batchexec.PolicyContext
 }
@@ -411,7 +413,7 @@ func AttachLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string) 
 	}
 
 	// 12. Registry: rebuild and seal the parked leaves' continuation scopes.
-	if err := install.ParkResumeRegistry().AdoptRoot(root, scope.RegistryLeaves); err != nil {
+	if err := install.ParkResumeRegistry().AdoptRoot(root, scope.RegistryLeaves, scope.FreshLeaves...); err != nil {
 		return nil, run.release(ctx, fmt.Errorf("%w: %v", ErrLocalAttachScope, err))
 	}
 	if err := run.fire(ctx, "after_registry"); err != nil {
@@ -563,6 +565,15 @@ func reconstructLocalResumeScope(ctx context.Context, writer *sql.DB, p BatchCLI
 		payloads = append(payloads, localAttachPayload{node: n, payload: &leaf})
 	}
 
+	// Never-started leaves carry no park scope; the engine starts them later.
+	for _, n := range img.Nodes {
+		r := latest[n.NodeID]
+		if n.Kind == "task" && !hasChildren[n.NodeID] && resume.ClassifyLeaf(n.State, n.Attempts, n.Token,
+			n.ChildSessionID.String, r.State, r.Seq) == resume.LeafNeverStarted {
+			scope.FreshLeaves = append(scope.FreshLeaves, n.NodeID)
+		}
+	}
+
 	// Live parked leaves: pending/running task leaves without children.
 	// Latest question per node from img.Questions (max QuestionSeq).
 	latestQuestion := make(map[string]portable.QuestionImage, len(img.Questions))
@@ -576,10 +587,12 @@ func reconstructLocalResumeScope(ctx context.Context, writer *sql.DB, p BatchCLI
 		if n.State != "pending" && n.State != "running" || hasChildren[n.NodeID] {
 			continue
 		}
-		r, ok := latest[n.NodeID]
-		if !ok || r.Token <= 0 ||
-			(r.State.Phase != "waiting_for_answer" && r.State.Phase != "answered") ||
-			r.State.Charged || !r.State.Quiesced {
+		r := latest[n.NodeID]
+		class := resume.ClassifyLeaf(n.State, n.Attempts, n.Token, n.ChildSessionID.String, r.State, r.Seq)
+		if class == resume.LeafNeverStarted {
+			continue
+		}
+		if class == resume.LeafBlocks || r.Token <= 0 {
 			return scope, ErrLocalAttachScope
 		}
 		qu, ok := latestQuestion[n.NodeID]
