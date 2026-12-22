@@ -30,15 +30,17 @@ const (
 	batchAnswerWaitPoll = 100 * time.Millisecond
 	// textAnswerDeprecation dates the text-only answer route (RFC 9745).
 	textAnswerDeprecation = "@1797897600"
-	// textAnswerWait bounds the delivery wait of the text route below the
-	// client's 30-second response-header timeout.
-	textAnswerWait = 20 * time.Second
+	// answerIdentityDetail words the 428 of an answer that names no question.
+	answerIdentityDetail = "the answer text carries no exact question identity"
 	// answerLostDetail words an accepted answer whose batch ended with its
 	// server process; a served batch is never started as resumable.
 	answerLostDetail = "saved, not delivered: the batch cannot be resumed (its process ended and it was not started as resumable)"
 )
 
-var errBatchAnswerLost = errors.New(answerLostDetail)
+var (
+	errBatchAnswerLost     = errors.New(answerLostDetail)
+	errBatchAnswerIdentity = errors.New(answerIdentityDetail)
+)
 
 // exactQuestionRoutes wires the exact-question declarations to their handlers,
 // in the declaration order.
@@ -122,33 +124,25 @@ func deprecateTextAnswer(w http.ResponseWriter, root, node string) {
 	w.Header().Set("Link", "<"+successor+`>; rel="successor-version"`)
 }
 
-// answerParked answers, by its exact identity, the question the node's step
-// is parked on. parked is false when the node has none: a live hold keeps the
-// text-only delivery.
-func (s *APIBatchService) answerParked(ctx context.Context, tokenID, root, node, text string) (delivered, parked bool, err error) {
+// textAnswerRefusal refuses a text answer where the node's question is stored:
+// text names no question, so a late one could answer a newer question. nil: the
+// node has none, and a question held in the running turn takes the text.
+func (s *APIBatchService) textAnswerRefusal(ctx context.Context, tokenID, root, node string) error {
 	if s.app == nil || !s.app.BatchExactQuestions() || s.app.DB == nil {
-		return false, false, nil
+		return nil
 	}
 	question, found, err := resume.OpenNodeQuestion(ctx, s.app.DB(), ServiceSessionID(tokenID), root, node)
 	switch {
 	case err != nil:
-		return false, true, fmtUnavailable(err)
+		return fmtUnavailable(err)
 	case !found:
-		return false, false, nil
-	case question.Phase != resume.PhaseWaiting: // already answered
-		if s.lostAnswerDetail(ctx, tokenID, root, node) != "" {
-			return false, true, errBatchAnswerLost
-		}
-		return false, true, errBatchNoQuestion
+		return nil
+	case question.Phase == resume.PhaseWaiting:
+		return errBatchAnswerIdentity
+	case s.lostAnswerDetail(ctx, tokenID, root, node) != "": // already answered
+		return errBatchAnswerLost
 	}
-	receipt, err := s.answerExact(ctx, tokenID, root, node, question.Token, question.Sequence, question.RouteRevision, text)
-	if err != nil {
-		return false, true, err
-	}
-	// The answer is committed: a failed or cut wait only leaves delivery unclaimed.
-	status, _ := s.waitAnswerStatus(ctx, tokenID, root, node, receipt.Ref,
-		appbatch.BatchOwnerAnswerStatus{Delivered: receipt.Delivered}, textAnswerWait)
-	return status.Delivered, true, nil
+	return errBatchNoQuestion
 }
 
 // SubmitWithPrincipalForTest runs the production intake with an explicit
@@ -218,7 +212,7 @@ func (s *APIBatchService) answerExactHandler() http.HandlerFunc {
 		// Text without the exact identity is a precondition failure, not a
 		// generic malformed body.
 		if payload.Token == "" || payload.Sequence == "" || payload.RouteRevision == "" {
-			WriteAPIProblem(w, r, http.StatusPreconditionRequired, "Precondition Required", "the answer text carries no exact question identity", "", nil)
+			WriteAPIProblem(w, r, http.StatusPreconditionRequired, "Precondition Required", answerIdentityDetail, "", nil)
 			return
 		}
 		token, tokenErr := resume.ParsePositiveDecimal(payload.Token)
@@ -300,6 +294,8 @@ func answerExactFailure(w http.ResponseWriter, r *http.Request, err error) {
 		WriteAPIProblem(w, r, http.StatusConflict, "Conflict", detail, "", nil)
 	}
 	switch {
+	case errors.Is(err, errBatchAnswerIdentity):
+		WriteAPIProblem(w, r, http.StatusPreconditionRequired, "Precondition Required", answerIdentityDetail, "", nil)
 	case errors.Is(err, errBatchAnswerLost):
 		conflict(answerLostDetail)
 	case errors.Is(err, errBatchNoQuestion):
