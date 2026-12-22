@@ -40,6 +40,16 @@ func TestCreateBatchHandlerRejectsDuplicateItemsWithHiddenLogic(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "not_yet_available", "a later-lane spelling stays a typed not_yet_available diagnostic")
 }
 
+func TestCreateBatchHandlerRejectsResumableAsCLIOnly(t *testing.T) {
+	handler := (&APIBatchService{}).createBatchHandler()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/batches", strings.NewReader(`{"mode":"parallel","resumable":true,"items":[{"tool":"view","input":{}}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "resumable batches are CLI-only")
+}
+
 // The /tasks convenience route keeps its own strict, mode-less DTO: a
 // resumable declaration is an unknown field there, refused with 400 before
 // any batch intake runs.
