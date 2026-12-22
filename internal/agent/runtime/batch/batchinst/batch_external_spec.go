@@ -10,6 +10,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 )
 
 const (
@@ -34,6 +35,8 @@ type BatchExternalSpec struct {
 	If    *string  `json:"if,omitempty"`
 	// ContinueOnError is the leaf-only tolerance declaration.
 	ContinueOnError bool `json:"continue_on_error,omitempty"`
+	// Timeout is the leaf-only duration string, e.g. "45s".
+	Timeout *string `json:"timeout,omitempty"`
 	// Resumable is a dormant root-level mode declaration. The walker accepts
 	// it only at the top-level batch root; specAt stamps it only there.
 	Resumable bool `json:"resumable,omitempty"`
@@ -99,6 +102,13 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 			return jobbatch.Spec{}, err
 		}
 		base.ContinueOnError = x.ContinueOnError
+		if x.Timeout != nil {
+			timeout, code := parseLeafTimeout(*x.Timeout)
+			if code != "" {
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: code, Path: "timeout", Feature: "timeout"}
+			}
+			base.Timeout = timeout
+		}
 		if x.ID != nil || x.Needs != nil || x.If != nil {
 			// Logic-bearing leaf: compile the predicate with the declared
 			// needs through the typed P1 ingress. Graph resolution (unknown
@@ -116,6 +126,7 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 				return jobbatch.Spec{}, err
 			}
 			leafSpec.Task.Payload, leafSpec.Task.ContinueOnError = base.Payload, base.ContinueOnError
+			leafSpec.Task.Timeout = base.Timeout
 			return leafSpec, nil
 		}
 		return jobbatch.Spec{Task: base}, nil
@@ -217,6 +228,44 @@ type ExternalDepthPayload struct {
 	AgentDepth int             `json:"agent_depth"`
 }
 
+// parseLeafTimeout reads a declared leaf timeout; a nonempty code refuses it.
+// A value too large for a duration is invalid_duration.
+func parseLeafTimeout(value string) (time.Duration, string) {
+	if value == "" {
+		return 0, "empty_timeout"
+	}
+	d, err := time.ParseDuration(value)
+	switch {
+	case err != nil:
+		return 0, "invalid_duration"
+	case d <= 0:
+		return 0, "non_positive_duration"
+	}
+	return d, ""
+}
+
+// typedLeafTimeout reads the typed task member: a duration string, or the
+// original number of nanoseconds.
+func typedLeafTimeout(raw json.RawMessage) (time.Duration, error) {
+	var d time.Duration
+	if len(raw) == 0 {
+		return d, nil
+	}
+	if raw[0] == '"' {
+		var text string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return 0, err
+		}
+		d, code := parseLeafTimeout(text)
+		if code != "" {
+			return 0, &logic.Diagnostic{Code: code, Path: "timeout", Feature: "timeout"}
+		}
+		return d, nil
+	}
+	err := json.Unmarshal(raw, &d)
+	return d, err
+}
+
 type TimeoutIntent struct {
 	Kind     string
 	Seconds  int
@@ -307,7 +356,7 @@ type typedLogicTask struct {
 	Kind            string          `json:"kind"`
 	Group           string          `json:"group,omitempty"`
 	Payload         json.RawMessage `json:"payload,omitempty"`
-	Timeout         time.Duration   `json:"timeout,omitempty"`
+	Timeout         json.RawMessage `json:"timeout,omitempty"`
 	ID              *string         `json:"id,omitempty"`
 	Needs           []string        `json:"needs,omitempty"`
 	If              *string         `json:"if,omitempty"`
@@ -315,8 +364,8 @@ type typedLogicTask struct {
 }
 
 // ParseTypedLogicTask validates one typed task object (P1 fields, later-lane
-// refusals as typed diagnostics; the typed timeout spelling keeps its original
-// support) and compiles id/needs/if into a logic-bearing Spec. A leaf without
+// refusals as typed diagnostics; timeout also keeps its original nanosecond
+// number) and compiles id/needs/if into a logic-bearing Spec. A leaf without
 // P1 members decodes as a plain task.
 func ParseTypedLogicTask(raw []byte) (jobbatch.Spec, error) {
 	if err := ValidateTypedLogicRaw(raw); err != nil {
@@ -329,7 +378,11 @@ func ParseTypedLogicTask(raw []byte) (jobbatch.Spec, error) {
 	if task.Kind == "" {
 		return jobbatch.Spec{}, errors.New("typed batch task requires kind")
 	}
-	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{Kind: task.Kind, Group: task.Group, Payload: task.Payload, Timeout: task.Timeout}}
+	timeout, err := typedLeafTimeout(task.Timeout)
+	if err != nil {
+		return jobbatch.Spec{}, err
+	}
+	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{Kind: task.Kind, Group: task.Group, Payload: task.Payload, Timeout: timeout}}
 	if task.ID != nil || task.Needs != nil || task.If != nil {
 		name, source := "", ""
 		if task.ID != nil {
@@ -338,12 +391,12 @@ func ParseTypedLogicTask(raw []byte) (jobbatch.Spec, error) {
 		if task.If != nil {
 			source = *task.If
 		}
-		logic, err := jobbatch.LogicLeaf(name, source, task.Needs...)
+		gated, err := jobbatch.LogicLeaf(name, source, task.Needs...)
 		if err != nil {
 			return jobbatch.Spec{}, err
 		}
-		logic.Task.Kind, logic.Task.Group, logic.Task.Payload, logic.Task.Timeout = task.Kind, task.Group, task.Payload, task.Timeout
-		spec = logic
+		gated.Task.Kind, gated.Task.Group, gated.Task.Payload, gated.Task.Timeout = task.Kind, task.Group, task.Payload, timeout
+		spec = gated
 	}
 	spec.Task.ContinueOnError = task.ContinueOnError
 	return spec, nil

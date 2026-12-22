@@ -29,6 +29,8 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 {"mode":"parallel","items":[{"id":"check","tool":"view","input":{"file_path":"README.md"}},{"id":"report","needs":["check"],"if":"success()","tool":"view","input":{"file_path":"docs/jobbatch.md"}}]}
 ```
 
+A task leaf may also declare `continue_on_error` and `timeout` (see [batch spec formats](../batch-spec-formats.md)). A leaf that runs past its timeout has `state` `timed_out` and `cause` `timeout`.
+
 Append leaves may use P1 logic (`id`, `needs`, `if`) under parallel and sequential parents alike and may reference existing or newly appended sibling IDs; fragments are compiled against the actual target parent's full sibling set. Under a sequential parent every direct child — including unnamed leaves and nested batches — joins the sibling graph with order-only edges `child[i] → child[i+1]`; a forward `needs` reference is rejected with a deterministic cycle diagnostic even when the predicate is `always()` or statically false (parallel forward needs stay legal), a first-failure stop skips later positions structurally regardless of `always()`, and a skipped leaf is neutral, never implicitly gating legacy `continue` neighbors. Sequential example:
 
 ```json
@@ -51,7 +53,7 @@ Availability is watched vs unwatched. Each submitted root is watched by a server
 - A `readonly` token may submit only read-only tools. It cannot submit `agent`, `agentic_fetch` or `mcp_*` tools, because the read-only filter does not reach sub-agents.
 - At most 64 nodes and a depth of 3 per submission.
 - Parallelism: a sequential batch is forced to run one item at a time. For a parallel batch, a positive caller `max_parallel` at or below the binding's cap is kept as requested (equal included); a missing, zero, negative or larger value is replaced with the binding's `max_parallel` (default 2).
-- Every item has a timeout: the default and the ceiling are 30 minutes.
+- Every item has a timeout: the default and the ceiling are 30 minutes. A task may declare a shorter `timeout` (a Go duration string such as `"45s"`); a longer one is refused.
 - `resume_session_id` continues an existing child of this token's batches. A session of another token, the service session itself, an unrelated session or a missing one is refused with `400` (`not a child of this token's batches`).
 - A token in `auto` permission mode runs its batch children without a prompt.
 

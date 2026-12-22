@@ -101,7 +101,7 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 		messageID = p.Policy.MessageID
 	}
 	req := batchAgentRunRequest{
-		NodeID: l.ID, Token: l.Token, SessionID: p.SessionID,
+		NodeID: l.ID, Token: l.Token, Deadline: l.Deadline, SessionID: p.SessionID,
 		ToolCallID: p.ToolCallID, Input: p.Input,
 		RegistryID: p.RegistryID, MessageID: messageID,
 		DiskBindingID: func() string {

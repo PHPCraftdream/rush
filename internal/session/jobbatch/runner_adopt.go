@@ -37,6 +37,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 )
@@ -81,6 +82,9 @@ type AdoptedNode struct {
 	// accepted but unconsumed A (Running); phase alone cannot do so.
 	ResumePending bool
 	Announced     bool
+	// Deadline is when a started leaf's Task.Timeout ends; zero without one.
+	// A continuation arms the remaining time, never a fresh timeout.
+	Deadline time.Time
 	// ParkSeqFloor and ProjectionFloor are this node's own floors for its park
 	// receipt; zero uses the root's. Question sequences are per node, and a
 	// sibling settling later moves only the root-wide projection.
@@ -688,6 +692,9 @@ func (r *Runner) publishAdopted(image *AdoptedRoot) {
 		n := &image.Nodes[i]
 		if n.Announced {
 			r.adoptAnnounced[n.ID] = true
+		}
+		if !n.Deadline.IsZero() && !n.State.Terminal() {
+			r.resumeDeadlines[n.ID] = n.Deadline
 		}
 	}
 	r.mu.Lock()

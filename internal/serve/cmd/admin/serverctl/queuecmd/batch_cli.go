@@ -79,7 +79,13 @@ is rejected; use rush batch validate -f to check structure offline.
 A task leaf with continue_on_error: true counts its own ordinary
 failure as success for needs, sequential order and the root; the leaf
 is reported completed with outcome_state failed and tolerated. Stop,
-timeout and start faults are never covered.`,
+timeout and start faults are never covered.
+
+A task leaf with timeout: "45s" (a positive Go duration string) is stopped
+when one attempt runs that long and ends timed_out. Waiting for needs, for
+capacity or for the first start costs nothing; after a question and a resume
+the first deadline still applies. For bash and run_command it replaces their
+own wall and idle limits. A timeout in the tool input beside it is refused.`,
 	}
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a

@@ -697,6 +697,7 @@ func (e *batchAgentExecution) parkAskImpl(ctx context.Context, depth int, questi
 			AssistantMessage: tools.GetMessageFromContext(ctx),
 			RouteRevision:    e.deps.ParkRouteRevision, // PORT-A: 0 keeps the first-attempt value 1.
 			Principal:        e.deps.ParkPrincipal,
+			Deadline:         req.Deadline,
 		}, batchQuestionPersistenceTimeout)
 }
 

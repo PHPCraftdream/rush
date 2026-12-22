@@ -73,6 +73,8 @@ type ParkPublication struct {
 	RouteRevision int64
 	// Principal is the first assignee of the question; zero keeps the owner session.
 	Principal resume.RoutePrincipal
+	// Deadline is the leaf timeout's end; the question cannot outlive it.
+	Deadline time.Time
 }
 
 // AskWithParkPublication applies the ask guards, holds, publishes, discards on failure.
@@ -111,6 +113,10 @@ func PublishParkQuestion(ctx context.Context, scope *Scope, publisher QuestionPu
 	}
 	if p.Principal != (resume.RoutePrincipal{}) {
 		ask.RoutePrincipalKind, ask.RoutePrincipalID = p.Principal.Kind, p.Principal.ID
+	}
+	if !p.Deadline.IsZero() {
+		// Whole seconds, rounded up and after publication, as the store requires.
+		ask.HardDeadlineAt = max(p.Deadline.Add(time.Second-1).Unix(), ask.CreatedAt+1)
 	}
 	err := scope.PublishQuestionExact(func() (uint64, error) {
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
