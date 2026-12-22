@@ -536,9 +536,8 @@ func (l *cliLoop) endedReasonFor(final *RunResult, err error) string {
 	case exitedCanceled(nil, err) || l.ctx.Err() != nil:
 		return "canceled"
 	}
-	var incomplete *retrycls.IncompleteStreamError
-	if errors.As(err, &incomplete) {
-		return "incomplete_stream"
+	if cut := retrycls.StreamExitReason(err, ""); cut != "" {
+		return cut
 	}
 	var inc *runIncompleteError
 	if errors.As(err, &inc) && inc.Reason != "" {
@@ -868,9 +867,8 @@ func incompleteExitReason(err error) string {
 	if errors.As(err, &rateLimited) {
 		return "rate_limited"
 	}
-	var incomplete *retrycls.IncompleteStreamError
-	if errors.As(err, &incomplete) {
-		return "incomplete_stream"
+	if cut := retrycls.StreamExitReason(err, ""); cut != "" {
+		return cut
 	}
 	var inc *runIncompleteError
 	if errors.As(err, &inc) && inc.Reason != "" {

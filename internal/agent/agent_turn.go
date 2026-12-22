@@ -690,11 +690,11 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	stallRetryFiles := files
 	stallRetryReady := false
 	var stallRetryErr error
-	err = drainctl.RunStallRetried(stall, func() error {
+	attempt := func() (*fantasy.AgentResult, error) {
 		attemptHistory := history
 		attemptFiles := files
 		if stallRetryErr != nil {
-			return stallRetryErr
+			return nil, stallRetryErr
 		}
 		if stallRetryReady {
 			attemptHistory, attemptFiles = stallRetryHistory, stallRetryFiles
@@ -713,9 +713,10 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		if fatal := fatalTools.Take(); fatal != nil {
 			streamErr = fatal
 		}
-		return streamErr
-	}, func(retry int) {
-		slog.Warn("turn-stall policy: re-issuing stalled provider step", "session_id", call.SessionID, "retry", retry)
+		return result, streamErr
+	}
+	reissue := func(retry int) {
+		slog.Warn("re-issuing a cut provider step", "session_id", call.SessionID, "retry", retry)
 		// A stalled Stream re-enters fantasy from its initial Messages, not
 		// from responseMessages accumulated by earlier completed steps. Reload
 		// persisted history so completed tool calls/results are not replayed.
@@ -725,21 +726,31 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		} else {
 			stallRetryHistory, stallRetryFiles = a.preparePrompt(persisted, currentSession.Todos, smartModel.Model.Provider(), call.Attachments...)
 			stallRetryReady = true
-			if call.IsDrain && call.Prompt == "" {
+			// The reloaded history already holds this turn's user message.
+			if userMessageCreated && !call.RecoveryContinuation {
+				ts.promptInHistory, stallRetryFiles = true, nil
+			}
+			if ts.promptInHistory || (call.IsDrain && call.Prompt == "") {
 				last := len(stallRetryHistory) - 1
 				if last < 0 || (stallRetryHistory[last].Role != fantasy.MessageRoleUser && stallRetryHistory[last].Role != fantasy.MessageRoleTool) {
 					nudge := "Continue based on the notice(s) above."
-					if call.DrainTurnCommitted {
+					if ts.promptInHistory {
+						nudge = "The previous response was cut off. Continue."
+					} else if call.DrainTurnCommitted {
 						nudge = "The conversation was summarized; continue reacting to the notice(s) above."
 					}
 					stallRetryHistory = append(stallRetryHistory, fantasy.NewUserMessage(nudge))
 				}
 			}
+			if hint := ts.toolInput.RetryHint(); hint != "" {
+				stallRetryHistory = append(stallRetryHistory, fantasy.NewUserMessage(hint))
+			}
 		}
-		ts.mu.Lock()
-		ts.retryStale = true
-		ts.mu.Unlock()
-	})
+		ts.markRetryStale()
+	}
+	err = drainctl.RunStallRetried(stall, func() error {
+		return ts.toolInput.Run(attempt, ts.discardCutToolCalls, func() { reissue(1) })
+	}, reissue)
 	// Defensive: normally OnStepFinish stops the checkpoint ticker (via
 	// stopCheckpoint()) before its own final write. But if agent.Stream
 	// returned an error before any step completed (e.g. the very first

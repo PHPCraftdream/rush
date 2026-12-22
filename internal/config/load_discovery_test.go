@@ -579,6 +579,10 @@ func TestValidateMaxConcurrentRuns(t *testing.T) {
 	require.NoError(t, validateMaxConcurrentRuns(nil))
 	require.NoError(t, validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: 0}))
 	require.NoError(t, validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: 3}))
+	zero, negative := 0, -1
+	require.NoError(t, validateMaxConcurrentRuns(&Options{StreamToolInputMaxBytes: &zero, StreamToolInputMaxSeconds: &zero}))
+	require.ErrorContains(t, validateMaxConcurrentRuns(&Options{StreamToolInputMaxBytes: &negative}), "stream_tool_input_max_bytes")
+	require.ErrorContains(t, validateMaxConcurrentRuns(&Options{StreamToolInputMaxSeconds: &negative}), "stream_tool_input_max_seconds")
 	err := validateMaxConcurrentRuns(&Options{MaxConcurrentRuns: -1})
 	require.ErrorContains(t, err, "options.max_concurrent_runs")
 }
