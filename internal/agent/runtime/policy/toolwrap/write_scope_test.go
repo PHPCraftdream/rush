@@ -335,3 +335,22 @@ func TestWriteScopeBatchLeafRefused(t *testing.T) {
 		})
 	}
 }
+
+// Only file-writing tools carry the scope layer, and decorating a stack twice
+// must neither add a second scope check nor a second restriction check.
+func TestWriteScopeWrapsOnlyWritersAndOnce(t *testing.T) {
+	t.Parallel()
+	require.False(t, writeScopeWrapped(wrapToolsWithWriteScope([]fantasy.AgentTool{namedTool("view")})[0]))
+	require.False(t, writeScopeWrapped(wrapToolsWithWriteScope([]fantasy.AgentTool{namedTool("agent")})[0]))
+
+	once := wrapToolsWithWriteScope([]fantasy.AgentTool{restrictedTool{AgentTool: namedTool("write")}})
+	require.True(t, writeScopeWrapped(once[0]))
+	require.True(t, restrictedRunWrapped(once[0]), "the restriction below the scope layer stays visible")
+	require.Equal(t, once, wrapToolsWithWriteScope(once))
+}
+
+func namedTool(name string) fantasy.AgentTool {
+	return fantasy.NewAgentTool(name, name, func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		return fantasy.NewTextResponse("ok"), nil
+	})
+}
