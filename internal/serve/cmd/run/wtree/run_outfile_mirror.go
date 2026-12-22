@@ -318,7 +318,8 @@ func (o *OutFiles) Start() error {
 // Runs on its own goroutine and is the only writer of the fields its
 // caller passes pointers to.
 func (o *OutFiles) pump(r, orig, dst *os.File, tail *tailBuffer, done chan struct{},
-	counter *int64, firstErr *error) {
+	counter *int64, firstErr *error,
+) {
 	defer close(done)
 	defer func() { _ = r.Close() }()
 	buf := make([]byte, 32*1024)
