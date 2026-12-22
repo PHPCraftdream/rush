@@ -223,3 +223,42 @@ func TestRunLoop_AwaitTasksMaxWait_ChildHostLostReleasesRun(t *testing.T) {
 	require.Equal(t, "cancelled", rows[0].State, "no timer is left for a later host to fire")
 	require.Contains(t, strings.Join(res.Warnings, "\n"), "max_wait timer(s) cancelled")
 }
+
+// The child finished but its notice can never be loaded: the launch gate
+// allows three turn-less Drains, then the run exits and keeps the notice.
+// Revert-check: not counting a turn-less Drain that left debt behind (the
+// PaceFreeNoTurn case) relaunches until the deadline.
+func TestRunLoop_AwaitTasksMaxWait_UnloadableNoticeExitsStuck(t *testing.T) {
+	defer agent.SetDrainPacingForTest(100*time.Millisecond, 0, 0)()
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, n int) {
+		switch n {
+		case 1:
+			admissionWriteSSE(w, []string{
+				admissionSSEToolCall("aw", "call_aw", "await_tasks", `{"until":"all","max_wait_seconds":3600}`),
+				admissionSSEStop("aw", "tool_calls"),
+			})
+		default:
+			loopText(w, "x", "unexpected", 1, 1)
+		}
+	})
+	ctx, cancel := context.WithTimeout(loopCtx(t), 30*time.Second)
+	defer cancel()
+	child, err := h.app.Sessions.Create(ctx, "child-1")
+	require.NoError(t, err)
+	claimDelegation(t, ctx, h.app, h.sessionID, "deleg-1", child.ID)
+	_, err = h.app.DB().ExecContext(ctx, `CREATE TRIGGER fx_block_batch_pull BEFORE UPDATE OF delivery ON batch_nodes
+		WHEN NEW.delivery = 'done' BEGIN SELECT RAISE(ABORT, 'fx: pull blocked'); END`)
+	require.NoError(t, err)
+	h.afterFirstTurn(func() {
+		completeDelegation(t, context.Background(), h.app, h.sessionID, "deleg-1", "done", true)
+	})
+
+	res, _, runErr := h.run(ctx, RunOverrides{})
+
+	require.ErrorContains(t, runErr, "a notice could not be reacted to")
+	require.NoError(t, ctx.Err(), "the loop gives up on its own")
+	require.NotNil(t, res)
+	require.Equal(t, "error", res.ExitReason)
+	require.EqualValues(t, 1, h.requests.Load(), "no provider turn without the notice")
+	require.True(t, h.debtOpen(), "the notice stays for a later run")
+}

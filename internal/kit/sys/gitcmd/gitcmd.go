@@ -1,5 +1,6 @@
-// Package gitcmd runs the git child processes of the `rush worktree`
-// commands. It is a leaf so every worktree package can import it.
+// Package gitcmd runs git child processes: the helpers of the `rush worktree`
+// commands, and the hook-variable stripping every repository probe shares. It
+// is a leaf so any layer can import it.
 package gitcmd
 
 import (

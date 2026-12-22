@@ -74,7 +74,12 @@ sibling ids, and an if predicate string (for example failure() or
 needs.guide.result == 'failed'). A leaf with needs waits until every
 named sibling is terminal and runs only when its predicate holds; an
 unmet predicate skips the leaf. JSON "if":false is not an expression and
-is rejected; use rush batch validate -f to check structure offline.`,
+is rejected; use rush batch validate -f to check structure offline.
+
+A task leaf with continue_on_error: true counts its own ordinary
+failure as success for needs, sequential order and the root; the leaf
+is reported completed with outcome_state failed and tolerated. Stop,
+timeout and start faults are never covered.`,
 	}
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a
@@ -133,6 +138,9 @@ type batchRunLeafResult struct {
 	Output       string          `json:"output"`
 	OutputStatus string          `json:"output_status"`
 	Details      json.RawMessage `json:"details,omitempty"`
+	// Set only for a continue_on_error leaf whose failure was covered.
+	OutcomeState string `json:"outcome_state,omitempty"`
+	Tolerated    bool   `json:"tolerated,omitempty"`
 }
 
 func batchLeafResults(nodes []db.BatchNode, outputByNode, statusByNode map[string]string) []batchRunLeafResult {
@@ -149,7 +157,11 @@ func batchLeafResults(nodes []db.BatchNode, outputByNode, statusByNode map[strin
 			_ = json.Unmarshal([]byte(node.ResponseEnvelope.String), &envelope)
 			details = envelope.Details
 		}
-		results = append(results, batchRunLeafResult{NodeID: node.NodeID, State: node.State, Code: node.OutcomeCode, Summary: node.OutcomeSummary, Output: outputByNode[node.NodeID], OutputStatus: statusByNode[node.NodeID], Details: details})
+		leaf := batchRunLeafResult{NodeID: node.NodeID, State: node.State, Code: node.OutcomeCode, Summary: node.OutcomeSummary, Output: outputByNode[node.NodeID], OutputStatus: statusByNode[node.NodeID], Details: details}
+		if jobbatch.Tolerated(node.State, node.OutcomeState) {
+			leaf.OutcomeState, leaf.Tolerated = node.OutcomeState, true
+		}
+		results = append(results, leaf)
 	}
 	return results
 }
@@ -288,6 +300,9 @@ func batchDurableError(cmd *cobra.Command, err error) error {
 	return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
 }
 
+// toleratedSuffix ends the text line of a tolerated leaf or node.
+const toleratedSuffix = " outcome_state=failed tolerated=true"
+
 // batchLeafLine renders one text leaf line. Available leaves keep the exact
 // legacy shape; only not_started and expired append ` output_status=<value>`
 // (their output is always empty).
@@ -295,6 +310,9 @@ func batchLeafLine(leaf batchRunLeafResult) string {
 	line := fmt.Sprintf("%s %s code=%s summary=%s output=%s", leaf.NodeID, leaf.State, leaf.Code, leaf.Summary, leaf.Output)
 	if leaf.OutputStatus == appbatch.BatchOutputNotStarted || leaf.OutputStatus == appbatch.BatchOutputExpired {
 		line += fmt.Sprintf(" output_status=%s", leaf.OutputStatus)
+	}
+	if leaf.Tolerated {
+		line += toleratedSuffix
 	}
 	return line
 }
@@ -329,6 +347,9 @@ type (
 		Depth    int    `json:"depth"`
 		Kind     string `json:"kind"`
 		State    string `json:"state"`
+		// Set only for a tolerated leaf.
+		OutcomeState string `json:"outcome_state,omitempty"`
+		Tolerated    bool   `json:"tolerated,omitempty"`
 	}
 	batchShowTree struct {
 		RootID         string          `json:"root_id"`
@@ -365,7 +386,11 @@ func renderBatchShow(identity session.BatchCLIIdentity, level session.BatchLevel
 	}
 	tree := batchShowTree{RootID: identity.Root, OwnerSessionID: identity.Owner, HostID: identity.Host, Incarnation: identity.Runner, Complete: level.Complete}
 	for _, node := range level.Subtree {
-		tree.Nodes = append(tree.Nodes, batchShowNode{NodeID: node.NodeID, ParentID: node.ParentID, Depth: node.Depth, Kind: node.Kind, State: node.State})
+		shown := batchShowNode{NodeID: node.NodeID, ParentID: node.ParentID, Depth: node.Depth, Kind: node.Kind, State: node.State}
+		if node.Tolerated {
+			shown.OutcomeState, shown.Tolerated = string(jobbatch.StateFailed), true
+		}
+		tree.Nodes = append(tree.Nodes, shown)
 	}
 	return tree, nil
 }
@@ -449,7 +474,11 @@ func batchShow(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	for _, node := range tree.Nodes {
-		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s%s %s %s\n", strings.Repeat("  ", node.Depth), node.NodeID, node.Kind, node.State); err != nil {
+		suffix := ""
+		if node.Tolerated {
+			suffix = toleratedSuffix
+		}
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "%s%s %s %s%s\n", strings.Repeat("  ", node.Depth), node.NodeID, node.Kind, node.State, suffix); err != nil {
 			return err
 		}
 	}
