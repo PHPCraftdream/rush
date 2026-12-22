@@ -143,6 +143,7 @@ func (p BatchIntakePolicy) walk(spec jobbatch.Spec, level int, nodes *int) (jobb
 				return jobbatch.Spec{}, 0, agent.ErrAgentDepthExceeded
 			}
 		}
+		task.DefaultTimeout = spec.Task.Timeout == 0
 		payload, err := json.Marshal(task)
 		if err != nil {
 			return jobbatch.Spec{}, 0, err

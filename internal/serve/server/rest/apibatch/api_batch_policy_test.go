@@ -279,3 +279,24 @@ func TestBatchIntakeKeepsContinueOnErrorAndReportsTolerated(t *testing.T) {
 	node.State = "failed"
 	require.False(t, apiBatchNodeDTO(node, apiBatchView{}).Tolerated)
 }
+
+// The served ceiling stays authoritative over a declared timeout, and only a
+// timeout the intake filled in is marked so.
+func TestBatchIntakeDeclaredTimeoutBelowTheCeiling(t *testing.T) {
+	policy := BatchIntakePolicy{MaxItemTimeout: time.Hour}
+	spec, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(
+		`{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"a"},"timeout":"45s"},{"tool":"agent","input":{"prompt":"b"}}]}`), 2)
+	require.NoError(t, err)
+	out, err := policy.Normalize(spec)
+	require.NoError(t, err)
+	require.Equal(t, 45*time.Second, out.Batch.Items[0].Task.Timeout)
+	require.Equal(t, time.Hour, out.Batch.Items[1].Task.Timeout)
+	require.NotContains(t, string(out.Batch.Items[0].Task.Payload), "default_timeout")
+	require.Contains(t, string(out.Batch.Items[1].Task.Payload), `"default_timeout":true`)
+
+	over, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(
+		`{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"a"},"timeout":"2h"}]}`), 2)
+	require.NoError(t, err)
+	_, err = policy.Normalize(over)
+	require.ErrorContains(t, err, "exceeds the token maximum")
+}
