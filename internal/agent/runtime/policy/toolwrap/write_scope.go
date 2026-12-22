@@ -90,14 +90,25 @@ func writeScopePaths(name, input string) []string {
 	}
 }
 
-// wrapToolsWithWriteScope wraps every tool with the write-scope check,
-// skipping tools that already carry the wrapper anywhere in their stack
+// writesFiles reports whether writeScopePaths knows the tool's paths.
+func writesFiles(name string) bool {
+	switch name {
+	case tools.EditToolName, tools.MultiEditToolName, tools.WriteToolName, tools.DownloadToolName,
+		tools.DeleteFilesToolName, tools.FSWriteToolName, tools.FSReplaceToolName,
+		tools.FSWriteLinesToolName, tools.FSDeleteToolName:
+		return true
+	}
+	return false
+}
+
+// wrapToolsWithWriteScope wraps the file-writing tools with the write-scope
+// check; every other tool keeps its identity. It skips tools that already carry the wrapper anywhere in their stack
 // (re-decoration of an already-decorated stack must keep the check
 // innermost, not add a second outer copy).
 func wrapToolsWithWriteScope(list []fantasy.AgentTool) []fantasy.AgentTool {
 	wrapped := make([]fantasy.AgentTool, 0, len(list))
 	for _, tool := range list {
-		if writeScopeWrapped(tool) {
+		if !writesFiles(tool.Info().Name) || writeScopeWrapped(tool) {
 			wrapped = append(wrapped, tool)
 			continue
 		}
@@ -125,6 +136,8 @@ func writeScopeWrapped(tool fantasy.AgentTool) bool {
 			tool = wrapped.AgentTool
 		case *loggedTool:
 			tool = wrapped.inner
+		case *PrivateFetchIngressTool:
+			tool = wrapped.AgentTool
 		default:
 			return false
 		}
