@@ -115,7 +115,8 @@ Forwarding never resets the original 24-hour TTL; recipient grace is at most
 five minutes, and the 72-hour resume-by window begins at acceptance. All absolute
 deadlines are capped by the hard deadline, and equality counts as elapsed.
 A root handed off and not taken for seven days is stopped by maintenance and its
-nodes carry the outcome `handoff_expired`.
+nodes carry the outcome `handoff_expired`; its undelivered delegation joins are
+deleted with that stop.
 
 A pending stop request is a write fence, not proof of termination. A stop that
 wins first rejects new answers with `stop requested`; an answer that commits
@@ -179,6 +180,8 @@ rush batch resume <root-id>        # exit 0 when completed, 6 when a question wa
 - No model turn of the owner session starts for a question or a completion of a durable batch.
 - Exit codes: 3 denied, 6 paused, 7 stale or conflicting question, 8 the batch cannot be saved or resumed (`unavailable: <reason>`, refused before the batch is created).
 - Limits: a custom disk provider or a changed set of tool names refuses a resume; a question expires 24 hours after it was asked; a root paused for 7 days is expired by maintenance. Older Rush binaries are shut out of the data directory, see [older writers](#older-writers).
+- `rush batch show` marks a paused root nobody has resumed as `handed off, not taken` (`handoff` with `since` and `expires_after` in `--json`); its nodes still read as running.
+- A root that keeps an unused answer is never purged by retention. `rush batch stop <root-id> --remove` deletes a finished root with its questions and answers, and prints what it deleted; sessions and their messages are kept. It cannot be undone, never runs by itself, and refuses a live root, a root a running process holds, and a root that still owes a result.
 
 ### Older writers
 
