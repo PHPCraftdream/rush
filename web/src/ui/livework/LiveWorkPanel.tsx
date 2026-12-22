@@ -1,6 +1,6 @@
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
-import type { Todo, WakeScheduleItem } from "../../domain/types";
+import type { BatchWorkSnapshot, Todo, WakeScheduleItem } from "../../domain/types";
 import { countBatchRoots, countWaitingQuestions, hasLiveAgent } from "../../backend/batch";
 import { batchWorkCarburetor } from "../../state/runtime/batchWork";
 import { wakeSchedulesCarburetor } from "../../state/live/wakeSchedules";
@@ -9,6 +9,7 @@ import { LiveWorkTabBar, type LiveWorkTabKey } from "./LiveWorkTabBar";
 import { WakeScheduleList } from "./WakeScheduleList";
 import { BatchTree } from "./BatchTree";
 import { startBatchPoll } from "./batchControl/startBatchPoll";
+import { awaitsDelivery } from "./batchControl/batchControls";
 
 /** Shared empty list for a session without schedules. */
 const EMPTY_SCHEDULES: TReadonly<WakeScheduleItem[]> = [];
@@ -34,21 +35,22 @@ export class LiveWorkPanel extends AntiHookComponent<ILiveWorkPanelProps, ILiveW
     (data) => data.bySession[this.props.sessionID] ?? EMPTY_SCHEDULES,
   );
 
-  /** Whether a sub-agent step is live: it may ask a question. */
-  private readonly liveAgentView = this.connectSelection(batchWorkCarburetor, (data) =>
-    hasLiveAgent(data.bySession[this.props.sessionID]?.lastGood),
-  );
+  /** Whether a background re-read is needed for a live step or delivery receipt. */
+  private readonly pollNeededView = this.connectSelection(batchWorkCarburetor, (data) => {
+    const snapshot = data.bySession[this.props.sessionID]?.lastGood;
+    return hasLiveAgent(snapshot) || awaitsDelivery(snapshot as BatchWorkSnapshot | null | undefined);
+  });
 
   /** Declares the live-step poll, restarted when the session or the state changes. */
   protected useEffects(): void {
     super.useEffects();
-    this.useEffect(this.pollLiveSteps, [this.props.sessionID, this.liveAgentView()]);
+    this.useEffect(this.pollLiveSteps, [this.props.sessionID, this.pollNeededView()]);
   }
 
-  /** Re-reads the status while a sub-agent step is live; returns the cleanup. */
+  /** Re-reads status while an agent may ask or an answer awaits delivery. */
   @bind
   protected pollLiveSteps(): (() => void) | undefined {
-    return this.liveAgentView() ? startBatchPoll(this.props.sessionID) : undefined;
+    return this.pollNeededView() ? startBatchPoll(this.props.sessionID) : undefined;
   }
 
   /**
