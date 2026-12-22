@@ -175,6 +175,12 @@ type RunResult struct {
 	// run). Omitted when empty.
 	ScopeRevertRefused []writescope.RevertRefusal `json:"scope_revert_refused,omitempty"`
 
+	// Attempts lists every attempt of a `rush run --until-review-pass`
+	// invocation in order. Additive, stable envelope field; omitted
+	// (omitempty) when --until-review-pass did not drive the run, which
+	// keeps every non-retry envelope byte-identical.
+	Attempts []RunAttempt `json:"attempts,omitempty"`
+
 	// finalTextWarnings is the subset of Warnings that describes THIS turn's
 	// final_text (empty, truncated, reduced). Not on the wire: the `rush run`
 	// loop drops it for a turn another turn superseded as the answer.
@@ -193,6 +199,16 @@ type VerifyRound struct {
 	Name string `json:"name,omitempty"`
 	Row  int    `json:"row,omitempty"`
 	Cmd  string `json:"cmd,omitempty"`
+}
+
+// RunAttempt is one attempt of a `rush run --until-review-pass`
+// invocation in the envelope. Every entry carries all five fields.
+type RunAttempt struct {
+	Attempt       int     `json:"attempt"`
+	ExitReason    string  `json:"exit_reason"`
+	ReviewVerdict string  `json:"review_verdict"`
+	DurationMS    int64   `json:"duration_ms"`
+	CostUSD       float64 `json:"cost_usd"`
 }
 
 // FinishedWork preserves durable results without consuming their pending notices.
