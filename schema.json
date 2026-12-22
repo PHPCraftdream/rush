@@ -697,6 +697,22 @@
             3
           ]
         },
+        "stream_tool_input_max_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max bytes of tool-call arguments one model step may stream (all its calls together) before the step is cancelled and retried once with a hint. Omit for the default (262144 = 256 KB). 0 = off.",
+          "examples": [
+            524288
+          ]
+        },
+        "stream_tool_input_max_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Max seconds one tool call may keep streaming its arguments, counted from its first chunk, before the step is cancelled and retried once with a hint. Omit for the default (600 = 10 minutes). 0 = off.",
+          "examples": [
+            1200
+          ]
+        },
         "checkpoint_interval_seconds": {
           "type": "integer",
           "description": "Mid-stream auto-checkpoint interval in seconds. Flushes in-progress assistant text to DB so SIGTERM during final composition does not lose work. Default 2. 0 = use default. -1 = disable.",
