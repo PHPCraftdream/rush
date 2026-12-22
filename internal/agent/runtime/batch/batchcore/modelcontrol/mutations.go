@@ -442,7 +442,7 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 					needs = string(b)
 				}
 			}
-			row := db.BatchLogicDefinitionRow{NodeID: id, Name: name, NeedsJSON: needs, DefinitionVersion: db.BatchLogicDefinitionVersion(it.ContinueOnError)}
+			row := db.BatchLogicDefinitionRow{NodeID: id, Name: name, NeedsJSON: needs, DefinitionVersion: db.BatchLogicDefinitionVersion(it.ContinueOnError, false)}
 			if it.If != nil {
 				src := *it.If
 				row.IfSource = &src

@@ -40,52 +40,7 @@ rush batch resume <root-id>
 rush batch validate -f spec.json`,
 	}
 	batchRunCmd = &cobra.Command{
-		Use: "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: `Run a batch spec (JSON or Ktav, from a file or standard input) in this
-process. A .ktav file is parsed as Ktav; standard input is parsed as JSON
-when it is a JSON document, otherwise as Ktav.
-
-By default the batch runs standalone and unattended: the owner session has no
-answering surface, so agent leaves are submitted WITHOUT a held-question
-answer route. ask_question is not advertised to them and any stale or
-forged ask call is rejected without a hold or a notice. For an answerable
-question route, declare the batch durable or use the served intake (rush api
-batch run / POST /batches) and answer with rush api batch answer.
-
-A spec with "resumable": true, or --questions durable, makes the batch
-durable. When every unfinished task waits for an answer the command prints
-the questions with the answer and resume commands and exits 6; rush batch
-answer stores an answer and rush batch resume continues the batch in a new
-process. Only a task's own agent can ask, with a step that calls nothing
-else. In a durable batch it has the ask_question tool with or without a
-worker model; without one it stays read-only. A batch that cannot be saved
-for a resume is refused with exit code 8 before it is created.
-
-This command waits for the batch. There is no detached execution; --detach
-is unsupported.
-
-Every task leaf reports an output_status: available (output was read,
-including a successful read of zero bytes), not_started (the leaf never
-ran, e.g. a sequential stop skip), or expired (a released leaf whose
-cached output is gone). --json always includes output_status; text lines
-append " output_status=<value>" only for not_started and expired.
-
-Task leaves may declare P1 logic: an author id, a nonempty needs array of
-sibling ids, and an if predicate string (for example failure() or
-needs.guide.result == 'failed'). A leaf with needs waits until every
-named sibling is terminal and runs only when its predicate holds; an
-unmet predicate skips the leaf. JSON "if":false is not an expression and
-is rejected; use rush batch validate -f to check structure offline.
-
-A task leaf with continue_on_error: true counts its own ordinary
-failure as success for needs, sequential order and the root; the leaf
-is reported completed with outcome_state failed and tolerated. Stop,
-timeout and start faults are never covered.
-
-A task leaf with timeout: "45s" (a positive Go duration string) is stopped
-when one attempt runs that long and ends timed_out. Waiting for needs, for
-capacity or for the first start costs nothing; after a question and a resume
-the first deadline still applies. For bash and run_command it replaces their
-own wall and idle limits. A timeout in the tool input beside it is refused.`,
+		Use: "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: batchRunLong,
 	}
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a
@@ -182,7 +137,7 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	// Refusals of the profile happen BEFORE any App or store is opened.
-	durable, err := resolveBatchQuestionsProfile(cmd, decl)
+	durable, err := resolveBatchRunProfile(cmd, decl, spec)
 	if err != nil {
 		return err
 	}

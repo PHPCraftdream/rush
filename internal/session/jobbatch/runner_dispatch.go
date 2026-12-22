@@ -448,6 +448,11 @@ func (r *Runner) handleMessage(m runnerMessage) {
 }
 
 func (r *Runner) acceptCompletion(a *runnerAttempt) {
+	if a.launch.Task.ExportsAnswer { // Consumed answers are stored before the leaf finishes.
+		if n := r.engine.nodes[a.launch.ID]; n != nil {
+			n.answer = r.readAnswer(a.launch.ID)
+		}
+	}
 	if r.requestHooks != nil && r.requestHooks.beforeSettlementApply != nil {
 		r.requestHooks.beforeSettlementApply()
 	}

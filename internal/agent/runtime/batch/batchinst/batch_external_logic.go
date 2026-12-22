@@ -19,6 +19,9 @@ import (
 // Sharing the translator therefore never implicitly enables the new fields
 // on a not-yet-ready ingress (lane 12 gates served admission itself).
 //
+// The CLI entries also accept `exports_answer` on a task leaf; the served and
+// typed entries have no answer route yet and reject it.
+//
 // Later-lane spellings (matrix, outputs,
 // inputs, env, answers) are rejected on BOTH entries with the same typed
 // diagnostic, so a future lane cannot silently start accepting its wire
@@ -92,14 +95,14 @@ func ValidateTypedLogicRaw(raw []byte) error {
 }
 
 func walkTypedTaskLogicNode(raw []byte) (bool, error) {
-	return walkExternalLogicNodeMode(raw, "", true, true)
+	return walkExternalLogicNodeMode(raw, "", true, true, false)
 }
 
 // rejectUnavailableExternalFields returns a typed *logic.Diagnostic for the
 // first later-lane field, or for P1 fields while logic is disabled. Offsets are
 // byte offsets of the key; input values are not inspected.
-func rejectUnavailableExternalFields(raw []byte, allowLogic bool) error {
-	_, err := walkExternalLogicNode(raw, "", allowLogic)
+func rejectUnavailableExternalFields(raw []byte, allowLogic, allowAnswers bool) error {
+	_, err := walkExternalLogicNodeMode(raw, "", allowLogic, false, allowAnswers)
 	return err
 }
 
@@ -107,10 +110,10 @@ func rejectUnavailableExternalFields(raw []byte, allowLogic bool) error {
 // map[string]json.RawMessage / []json.RawMessage, so it never allocates for
 // opaque values beyond their raw slices.
 func walkExternalLogicNode(raw []byte, path string, allowLogic bool) (bool, error) {
-	return walkExternalLogicNodeMode(raw, path, allowLogic, false)
+	return walkExternalLogicNodeMode(raw, path, allowLogic, false, false)
 }
 
-func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bool) (bool, error) {
+func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask, allowAnswers bool) (bool, error) {
 	var node map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &node); err != nil {
 		return false, nil // not a schema object; the strict decoder reports it
@@ -170,7 +173,7 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bo
 				if path != "" {
 					childPath = path + "." + childPath
 				}
-				if _, err := walkExternalLogicNode(child, childPath, allowLogic); err != nil {
+				if _, err := walkExternalLogicNodeMode(child, childPath, allowLogic, false, allowAnswers); err != nil {
 					return false, err
 				}
 			}
@@ -188,6 +191,20 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask bo
 			case "true", "false":
 			default:
 				return true, &logic.Diagnostic{Code: "invalid_type", Path: fieldPath, Feature: "mode", Offset: keyOff(key)}
+			}
+			continue
+		}
+		if key == "exports_answer" && allowAnswers && leaf {
+			code := ""
+			switch string(bytes.TrimSpace(value)) {
+			case "true", "false":
+			case "null":
+				code = "invalid_null"
+			default:
+				code = "invalid_type"
+			}
+			if code != "" {
+				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
 			}
 			continue
 		}
@@ -356,7 +373,7 @@ func checkExternalKeySpellings(raw []byte, path string) error {
 		if path != "" {
 			fieldPath = path + "." + k.name
 		}
-		if logicExternalFields[k.name] {
+		if logicExternalFields[k.name] || k.name == "exports_answer" {
 			if seenLogic[k.name] {
 				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: logicFeature(k.name), Offset: k.off}
 			}

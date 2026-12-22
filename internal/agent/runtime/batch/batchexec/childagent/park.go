@@ -75,6 +75,8 @@ type ParkPublication struct {
 	Principal resume.RoutePrincipal
 	// Deadline is the leaf timeout's end; the question cannot outlive it.
 	Deadline time.Time
+	// ExportID binds the question's answer to the step; empty keeps it private.
+	ExportID string
 }
 
 // AskWithParkPublication applies the ask guards, holds, publishes, discards on failure.
@@ -90,6 +92,7 @@ func AskWithParkPublication(ctx context.Context, depth int, question string, sco
 			}
 			publication.Depth, publication.Question = depth, question
 			publication.ToolCallID, publication.CallPosition, publication.Options = step.ToolCallID, int64(step.CallPosition), step.Options
+			publication.ExportID = step.AnswerID
 			sequence, err := PublishParkQuestion(ctx, scope, publisher, held, publication, timeout)
 			if err != nil {
 				scope.DiscardHold(held)
@@ -108,6 +111,7 @@ func PublishParkQuestion(ctx context.Context, scope *Scope, publisher QuestionPu
 	}
 	ask := ParkAskFrame(p.Request.RootID, p.Request.Owner, p.Request.NodeID, p.Request.ChildSessionID,
 		p.AssistantMessage, p.ToolCallID, p.Request.Token, p.CallPosition, p.Question, p.Options)
+	ask.ExportID = p.ExportID
 	if p.RouteRevision > 0 { // PORT-A: real revision, never the constant 1.
 		ask.RouteRevision = p.RouteRevision
 	}

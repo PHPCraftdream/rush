@@ -80,6 +80,7 @@ func logicState(s State) logic.StatusValue { return logic.StatusValue(string(s))
 // immutably from the compiled Program.
 func logicItemOf(n *treeNode) logic.Item {
 	it := logic.Item{Name: n.logic.Name, Needs: n.logic.Needs, Path: string(n.view.ID) + ".if"}
+	it.ExportsAnswer = n.task.ExportsAnswer
 	if src, ok := n.logic.Program.Source(); ok {
 		it.If = &src
 	}
@@ -736,7 +737,7 @@ func logicRoot(n *treeNode) *treeNode {
 // mutation of the returned Transition can never alias engine memory or
 // change what persistence stores.
 func logicRecordOf(n *treeNode) LogicDefinitionRecord {
-	rec := LogicDefinitionRecord{Root: n.view.Root, Node: n.view.ID, ContinueOnError: n.task.ContinueOnError}
+	rec := LogicDefinitionRecord{Root: n.view.Root, Node: n.view.ID, ContinueOnError: n.task.ContinueOnError, ExportsAnswer: n.task.ExportsAnswer}
 	if n.logic == nil {
 		return rec // Tolerance alone: no name, needs or predicate.
 	}
@@ -806,11 +807,12 @@ func (e *Engine) decideLeaf(n *treeNode, t *coreTransition) bool {
 		return logicState(n.parent.logicNames[name].view.State), true
 	})
 	input := facts.evaluatorInput()
+	program := n.logic.Program.WithAnswers(sealedAnswers(n))
 	var d logic.Decision
 	if e.decisions != nil && e.decisions.budget > 0 {
-		d = n.logic.Program.EvaluateWithBudget(input, e.decisions.budget)
+		d = program.EvaluateWithBudget(input, e.decisions.budget)
 	} else {
-		d = n.logic.Program.Evaluate(input)
+		d = program.Evaluate(input)
 	}
 	if e.decisions != nil && e.decisions.observe != nil {
 		e.decisions.observe(n.view.ID, d.Outcome, d.Reason)
@@ -824,7 +826,7 @@ func (e *Engine) decideLeaf(n *treeNode, t *coreTransition) bool {
 	case logic.Skip:
 		n.decided = true
 		r := d.Reason
-		if r != reasonNeedsNotSuccessful && r != reasonConditionFalse {
+		if r != reasonNeedsNotSuccessful && r != reasonConditionFalse && r != logic.ReasonAnswerMissing {
 			r = reasonConditionFalse
 		}
 		n.view.Outcome = Outcome{State: StateSkipped, Code: r}

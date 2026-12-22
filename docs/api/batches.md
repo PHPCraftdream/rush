@@ -31,6 +31,8 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 
 A task leaf may also declare `continue_on_error` and `timeout` (see [batch spec formats](../batch-spec-formats.md)). A leaf that runs past its timeout has `state` `timed_out` and `cause` `timeout`.
 
+`exports_answer`, `answer_id` and `answers` belong to durable local batches only; this API refuses them with `not_yet_available`.
+
 Append leaves may use P1 logic (`id`, `needs`, `if`) under parallel and sequential parents alike and may reference existing or newly appended sibling IDs; fragments are compiled against the actual target parent's full sibling set. Under a sequential parent every direct child — including unnamed leaves and nested batches — joins the sibling graph with order-only edges `child[i] → child[i+1]`; a forward `needs` reference is rejected with a deterministic cycle diagnostic even when the predicate is `always()` or statically false (parallel forward needs stay legal), a first-failure stop skips later positions structurally regardless of `always()`, and a skipped leaf is neutral, never implicitly gating legacy `continue` neighbors. Sequential example:
 
 ```json

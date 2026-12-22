@@ -34,12 +34,33 @@ func ptrOrNull(v sql.NullString) *string {
 // version 1 refuses it rather than dropping the declaration.
 const BatchLogicContinueOnErrorVersion = 2
 
+// batchLogicExportsAnswerStep is added to the version of a definition that
+// exports an answer: 3, or 4 with continue_on_error. Older readers refuse both.
+const batchLogicExportsAnswerStep = 2
+
 // BatchLogicDefinitionVersion is the definition_version of one definition.
-func BatchLogicDefinitionVersion(continueOnError bool) int64 {
+func BatchLogicDefinitionVersion(continueOnError, exportsAnswer bool) int64 {
+	version := int64(1)
 	if continueOnError {
-		return BatchLogicContinueOnErrorVersion
+		version = BatchLogicContinueOnErrorVersion
 	}
-	return 1
+	if exportsAnswer {
+		version += batchLogicExportsAnswerStep
+	}
+	return version
+}
+
+// BatchLogicDefinitionFlags reverses BatchLogicDefinitionVersion; known is
+// false for a version this reader does not understand.
+func BatchLogicDefinitionFlags(version int64) (continueOnError, exportsAnswer, known bool) {
+	for _, c := range []bool{false, true} {
+		for _, e := range []bool{false, true} {
+			if BatchLogicDefinitionVersion(c, e) == version {
+				return c, e, true
+			}
+		}
+	}
+	return false, false, false
 }
 
 // BatchLogicDefinitionRow is one durable logic leaf definition: the exact

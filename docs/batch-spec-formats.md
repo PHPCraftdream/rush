@@ -125,9 +125,27 @@ Use `rush batch run -f jobs.ktav` to run a root specification. A spec for `rush 
 {"items":[{"id":"follow_up","needs":["guide"],"if":"always()","tool":"view","input":{"file_path":"CHANGELOG.md"}}]}
 ```
 
+## A later step on a person's answer (`exports_answer`, `answers.<id>`)
+
+A durable local batch (`"resumable": true`, or `--questions durable`) may let a step branch on what a person answered:
+
+```json
+{"mode":"parallel","resumable":true,"items":[
+ {"id":"review","exports_answer":true,"tool":"agent","input":{"prompt":"Check the release notes, then ask whether to publish."}},
+ {"id":"publish","needs":["review"],"if":"answers.review == 'yes'","tool":"agent","input":{"prompt":"Publish the release notes."}}
+]}
+```
+
+- `exports_answer: true` is allowed on a task leaf of tool `agent` that has an `id`. Its agent is told to ask the one question that matters with `answer_id` equal to that `id`. Its other questions stay private, and a second question with `answer_id` is refused.
+- `answers.<id>` is a string. `<id>` must be a direct member of `needs` and must declare `exports_answer`. It is compared only with a quoted literal (`==`, `!=`); there is no index, text field, time or other member.
+- The comparison is exact and case-sensitive, except that trailing line breaks of the answer are ignored. Prefer `==`: with `!=`, any other wording runs the step.
+- Accepting an answer starts nothing. The asking agent consumes it and finishes; then the dependant is decided once, also when that happens in a later process.
+- A step that did not complete skips its dependants as usual (`needs_not_successful`), including one whose question expired. A step that completed without an answered `answer_id` question skips them with `answer_missing`, whatever the predicate says. A stored answer that cannot be read fails the dependant with `condition_error`.
+- Refused: an unattended run (`no_answer_route`), `batch add` items, the served intake, typed WebSocket input and the model tools.
+
 ## Model tools (batch_run / batch_add)
 
-The model-facing `batch_run` and `batch_add` tools accept the same P1 logic members — `id`, `needs` and `if` — on task items, using the item schema `{tool,input,timeout}` or `{batch:{...}}`. Logic semantics and compile rules match the CLI form, but raw-walker typed diagnostics apply only to raw shapes the Params decoder accepts; wrong JSON types (for example boolean `if`) may be rejected earlier as a generic invalid-parameters decode failure. Later-lane fields, null/empty logic members, duplicate keys/arrays/batches and wrong-case gate cases accepted by Params are reported as typed diagnostics. The tools are not literally the same checker as `rush batch validate`: the model entry adds a raw-arguments gate that runs before the spec is built, and CLI validate does not see the model tool envelope. The graph (needs resolution, duplicates, cycles) is bound once against the whole sibling set of the target parent, so a `batch_add` fragment may reference existing sibling ids and later members of its own append. Items without logic members keep the previous lenient decode semantics on the model entry (case-insensitive legacy presentation aliases, last-wins duplicate structural keys); `timeout` keeps its model-tool rules (it replaces only the shell wall limit, the idle limit stays); `matrix`, `matrix_bind`, `outputs`, `inputs`, `env` and `answers` are rejected with a `not_yet_available` diagnostic when the raw shape reaches the gate. The served REST intake accepts `id`/`needs`/`if` on task children of parallel and sequential parents alike (see `docs/jobbatch.md`, "Served logic intake").
+The model-facing `batch_run` and `batch_add` tools accept the same P1 logic members — `id`, `needs` and `if` — on task items, using the item schema `{tool,input,timeout}` or `{batch:{...}}`. Logic semantics and compile rules match the CLI form, but raw-walker typed diagnostics apply only to raw shapes the Params decoder accepts; wrong JSON types (for example boolean `if`) may be rejected earlier as a generic invalid-parameters decode failure. Later-lane fields, null/empty logic members, duplicate keys/arrays/batches and wrong-case gate cases accepted by Params are reported as typed diagnostics. The tools are not literally the same checker as `rush batch validate`: the model entry adds a raw-arguments gate that runs before the spec is built, and CLI validate does not see the model tool envelope. The graph (needs resolution, duplicates, cycles) is bound once against the whole sibling set of the target parent, so a `batch_add` fragment may reference existing sibling ids and later members of its own append. Items without logic members keep the previous lenient decode semantics on the model entry (case-insensitive legacy presentation aliases, last-wins duplicate structural keys); `timeout` keeps its model-tool rules (it replaces only the shell wall limit, the idle limit stays); `matrix`, `matrix_bind`, `outputs`, `inputs`, `env`, `answers`, `exports_answer` and `answer_id` are rejected with a `not_yet_available` diagnostic when the raw shape reaches the gate. The served REST intake accepts `id`/`needs`/`if` on task children of parallel and sequential parents alike (see `docs/jobbatch.md`, "Served logic intake").
 
 Example `batch_add` arguments appending a gated follow-up that needs the existing `guide` and an earlier member of its own append (one outer bind; `root_id` selects the live root):
 

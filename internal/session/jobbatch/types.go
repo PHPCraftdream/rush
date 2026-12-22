@@ -219,8 +219,8 @@ type LogicDefinitionRecord struct {
 	// predicate from an explicit empty one.
 	If    string
 	HasIf bool
-	// ContinueOnError is the leaf's tolerance declaration.
-	ContinueOnError bool
+	// ContinueOnError and ExportsAnswer are the leaf's declarations.
+	ContinueOnError, ExportsAnswer bool
 }
 
 // LogicDecisionRecord is the durable snapshot of one closed decision: the
@@ -250,10 +250,9 @@ type LogicCreatedNode struct {
 // LogicProjection carries the durable logic payload of one accepted
 // transition. Legacy transitions leave all fields nil/empty/false; no-logic
 // commits then write nothing and read nothing new. Created lists EVERY
-// engine-created node (pre-order, memory/exclusion use); AddRoots lists only
-// the direct appended roots of an EventAdd; Delta is the explicit durable
-// bit that gates delta persistence — a wholly legacy Add carries the exact
-// Created IDs but writes no logic rows.
+// engine-created node (pre-order, memory/exclusion use); AddRoots only the
+// direct appended roots of an EventAdd; Delta is the explicit durable bit
+// that gates delta persistence: a legacy Add writes no logic rows.
 type LogicProjection struct {
 	Definitions []LogicDefinitionRecord
 	Decisions   []LogicDecisionRecord
@@ -274,6 +273,8 @@ type TaskSpec struct {
 	// ContinueOnError makes the leaf's own ordinary failure settle completed;
 	// the outcome stays failed.
 	ContinueOnError bool `json:"continue_on_error,omitempty"`
+	// ExportsAnswer lets consumers read the leaf's answered question.
+	ExportsAnswer bool `json:"exports_answer,omitempty"`
 
 	// logic is the internal decision definition; nil for legacy leaves. It
 	// is never serialized and never part of any view.
@@ -306,11 +307,10 @@ const (
 )
 
 // AdmissionStamp is the detached, value-only local-question admission stamp
-// of one durable batch submission (LOCAL-Q phase 2, dormant). It is NEVER a
-// field of Spec or BatchSpec and is never serialized (JSON/Ktav) or derived
-// from context: it is carried separately onto the frozen submission by the
-// ingress, and the store records it once per fresh root. No production code
-// constructs one; only tests do.
+// of one durable batch submission. It is NEVER a field of Spec or BatchSpec
+// and is never serialized (JSON/Ktav) or derived from context: the ingress
+// carries it separately onto the frozen submission, and the store records it
+// once per fresh root.
 type AdmissionStamp struct {
 	EndpointKind   string `json:"-"`
 	PrincipalKind  string `json:"-"`
@@ -432,6 +432,7 @@ type RunnerConfig struct {
 	Executor        Executor
 	ControlTimeout  time.Duration // Per physical Stop/Dispose call, from dispatch; positive.
 	RecordRetention int           // Records kept for Events; positive.
+	Answers         AnswerReader  // Nil: no exported answer is ever found.
 }
 
 // SubmitRequest submits a root. Root must be a batch.

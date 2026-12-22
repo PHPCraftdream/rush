@@ -607,3 +607,30 @@ func TestTypedLeafTimeoutIntake(t *testing.T) {
 	_, err := ParseTypedLogicTask([]byte(`{"kind":"controlled","payload":{"tool":"bash","input":{"command":"x","timeout":30}},"timeout":"45s"}`))
 	require.Equal(t, "conflicting_timeout", logicDiagnostic(t, err).Code)
 }
+
+// Fails if a CLI entry drops exports_answer or accepts it outside a named
+// agent leaf, or if the served entry starts accepting it.
+func TestExternalExportsAnswerEntries(t *testing.T) {
+	t.Parallel()
+	const spec = `{"mode":"parallel","items":[
+ {"id":"review","exports_answer":true,"tool":"agent","input":{"prompt":"x"}},
+ {"id":"publish","needs":["review"],"if":"answers.review == 'yes'","tool":"view","input":{}}]}`
+	parsed, err := ParseBatchExternalSpecJSONWithLogic([]byte(spec))
+	require.NoError(t, err)
+	require.True(t, parsed.Batch.Items[0].Task.ExportsAnswer)
+	require.False(t, parsed.Batch.Items[1].Task.ExportsAnswer)
+
+	_, err = ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(spec), DefaultAgentDepth)
+	require.Equal(t, "not_yet_available", logicDiagnostic(t, err).Code)
+
+	for _, tc := range []struct{ item, code string }{
+		{`{"id":"a","exports_answer":true,"tool":"view","input":{}}`, "invalid_placement"},
+		{`{"exports_answer":true,"tool":"agent","input":{"prompt":"x"}}`, "missing_id"},
+		{`{"id":"a","exports_answer":"yes","tool":"agent","input":{"prompt":"x"}}`, "invalid_type"},
+		{`{"id":"a","exports_answer":true,"exports_answer":false,"tool":"agent","input":{"prompt":"x"}}`, "duplicate_field"},
+		{`{"id":"a","answer_id":"a","tool":"agent","input":{"prompt":"x"}}`, "not_yet_available"},
+	} {
+		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(`{"mode":"parallel","items":[` + tc.item + `]}`))
+		require.Equal(t, tc.code, logicDiagnostic(t, err).Code, tc.item)
+	}
+}

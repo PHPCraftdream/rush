@@ -109,7 +109,7 @@ func batchValidate(cmd *cobra.Command, args []string) error {
 			fixture.DurableRequested = true
 		}
 	}
-	return renderBatchValidateDiagnostic(cmd, validateBatchSpecLogic(spec))
+	return renderBatchValidateDiagnostic(cmd, validateBatchSpecLogic(spec, durable))
 }
 
 func renderBatchValidateDiagnostic(cmd *cobra.Command, err error) error {
@@ -156,7 +156,7 @@ func renderBatchValidateDiagnostic(cmd *cobra.Command, err error) error {
 // on_fail/limits validation — with no App, provider, database, network or
 // executor involved: Apply of a Submit event only validates and installs
 // nodes in memory.
-func validateBatchSpecLogic(spec jobbatch.Spec) error {
+func validateBatchSpecLogic(spec jobbatch.Spec, durable bool) error {
 	if spec.Batch == nil {
 		return errors.New("batch validate: spec must contain a batch root")
 	}
@@ -168,7 +168,11 @@ func validateBatchSpecLogic(spec jobbatch.Spec) error {
 	if err != nil {
 		return err
 	}
-	_, err = eng.Apply(jobbatch.Event{Type: jobbatch.EventSubmit, Root: "R", Spec: spec})
+	submit := jobbatch.Event{Type: jobbatch.EventSubmit, Root: "R", Spec: spec}
+	if durable {
+		submit.Stamp = &jobbatch.AdmissionStamp{} // Marks the answer route only.
+	}
+	_, err = eng.Apply(submit)
 	return err
 }
 

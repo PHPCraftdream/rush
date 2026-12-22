@@ -16,6 +16,7 @@ import (
 type Runner struct {
 	commitHook          func(context.Context, Transition) error
 	commitTimeout       time.Duration
+	answers             AnswerReader
 	faulted             chan struct{}
 	faultErr            error
 	faultHandled        bool
@@ -180,7 +181,8 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 	}
 	r := &Runner{
 		commitHook: cfg.CommitHook, commitTimeout: cfg.CommitTimeout, faulted: make(chan struct{}),
-		engine: engine, executor: cfg.Executor, controlTimeout: cfg.ControlTimeout, requestHooks: hooks,
+		answers: cfg.Answers,
+		engine:  engine, executor: cfg.Executor, controlTimeout: cfg.ControlTimeout, requestHooks: hooks,
 		maxDepth: cfg.Limits.MaxDepth, maxNodes: cfg.Limits.MaxNodes, clock: clock,
 		containmentRequests: make(chan *runnerRequest), requests: make(chan *runnerRequest), wake: make(chan struct{}, 1), exited: make(chan struct{}), final: make(chan struct{}), host: ctx,
 		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool), detached: make(map[ID]bool), rootSequences: make(map[ID]uint64),
@@ -849,4 +851,15 @@ func (r *Runner) adoptReadyOnLoop() error {
 // EMPTY Runner (no roots, nodes or handles). It writes and dispatches nothing.
 func (r *Runner) AdoptReady(ctx context.Context) error {
 	return r.request(ctx, &runnerRequest{op: runnerRequestAdoptReady}).err
+}
+
+// readAnswer reads a finished exporter's value. Loop-only.
+func (r *Runner) readAnswer(node ID) *sealedAnswer {
+	if r.answers == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.host), r.controlTimeout)
+	defer cancel()
+	value, found, err := r.answers(ctx, node)
+	return &sealedAnswer{value: value, found: found, err: err}
 }
