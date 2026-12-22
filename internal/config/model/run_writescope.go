@@ -1,7 +1,7 @@
 package cfgmodel
 
 import (
-	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 )
 
 // ValidateRunWriteScope validates the permissions.run write-scope globs,
