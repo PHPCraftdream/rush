@@ -55,6 +55,10 @@ type APIBatchNode struct {
 	ItemID string   `json:"item_id,omitempty"` // the author `id`; the `id` member above is the physical engine node id
 	Needs  []string `json:"needs,omitempty"`   // author-declared sibling needs
 	If     *string  `json:"if,omitempty"`      // author-declared predicate source; nil = implicit guard
+	// Set for a row of a static matrix: the rows share item_id. MatrixRow
+	// counts from 1; MatrixValues maps each axis to the row's value.
+	MatrixRow    int             `json:"matrix_row,omitempty"`
+	MatrixValues json.RawMessage `json:"matrix_values,omitempty"`
 }
 
 type APIBatch struct {
@@ -135,6 +139,13 @@ func apiBatchNodeDTO(node db.BatchNode, view apiBatchView) APIBatchNode {
 			dto.If = def.IfSource
 			if json.Unmarshal([]byte(def.NeedsJSON), &dto.Needs) != nil || len(dto.Needs) == 0 {
 				dto.Needs = nil
+			}
+			var family struct {
+				Row    int             `json:"row"`
+				Values json.RawMessage `json:"values"`
+			}
+			if def.Family != "" && json.Unmarshal([]byte(def.Family), &family) == nil {
+				dto.MatrixRow, dto.MatrixValues = family.Row, family.Values
 			}
 		}
 		if output, ok := view.Outputs[node.NodeID]; ok {

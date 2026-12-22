@@ -3,6 +3,10 @@ package server
 import (
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -112,4 +116,150 @@ func TestBatchIntakeWatcherReleasesATerminalRootWithoutAClient(t *testing.T) {
 	done := f.do(t, token, http.MethodGet, "/batches/"+accepted.RootID, nil).batch(t)
 	require.True(t, done.Done, "the durable read still answers after the release")
 	require.Equal(t, "completed", done.State)
+}
+
+const (
+	matrixScanItem = `{"id":"scan","matrix":{"lines":[1,3]},"matrix_bind":{"limit":"matrix.lines"},"tool":"view","input":{"file_path":"notes.txt"}}`
+	matrixJoinItem = `{"id":"joined","needs":["scan"],"tool":"view","input":{"file_path":"notes.txt"}}`
+)
+
+func matrixToken(t *testing.T, f *batchFixture) string {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(f.workspace, "notes.txt"),
+		[]byte("alpha-line\nbravo-line\ncharlie-line\ndelta-line\n"), 0o600))
+	return f.token(t, "matrix", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"view"}, MaxRoots: 2, MaxParallel: 2}})
+}
+
+// matrixWide is one template of a times b rows.
+func matrixWide(a, b int) string {
+	axis := func(n int) string {
+		values := make([]string, n)
+		for i := range values {
+			values[i] = strconv.Itoa(i + 1)
+		}
+		return "[" + strings.Join(values, ",") + "]"
+	}
+	return `{"id":"wide","matrix":{"a":` + axis(a) + `,"b":` + axis(b) + `},"tool":"view","input":{"file_path":"notes.txt"}}`
+}
+
+// matrixNodes indexes task nodes by item_id, and by item_id#row for a family.
+func matrixNodes(batch apiBatch) map[string]apiBatchNode {
+	nodes := map[string]apiBatchNode{}
+	for _, node := range batch.Nodes {
+		if node.Kind != "task" {
+			continue
+		}
+		key := node.ItemID
+		if node.MatrixRow > 0 {
+			key += "#" + strconv.Itoa(node.MatrixRow)
+		}
+		nodes[key] = node
+	}
+	return nodes
+}
+
+// A family whose rows all complete joins; one with a skipped row does not.
+// Fails if apiBatchNodeDTO stops setting MatrixRow/MatrixValues, or if the
+// submit body hash in APIBatchService.submit drops `body+`.
+func TestBatchIntakeMatrixJoinedAndMixedFamilies(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := matrixToken(t, f)
+	body := `{"mode":"parallel","items":[` + matrixScanItem + `,` + matrixJoinItem + `,
+		{"id":"pick","matrix":{"flag":[true,false]},"if":"matrix.flag","tool":"view","input":{"file_path":"notes.txt"}},
+		{"id":"after","needs":["pick"],"tool":"view","input":{"file_path":"notes.txt"}},
+		{"id":"report","needs":["pick"],"if":"needs.pick.result == 'skipped'","tool":"view","input":{"file_path":"notes.txt"}}]}`
+	accepted := f.do(t, token, http.MethodPost, "/batches", body, "Idempotency-Key", "matrix-key").accepted(t)
+
+	replay := f.do(t, token, http.MethodPost, "/batches", body, "Idempotency-Key", "matrix-key").accepted(t)
+	require.True(t, replay.Replayed)
+	require.Equal(t, accepted.RootID, replay.RootID)
+	other := f.do(t, token, http.MethodPost, "/batches", strings.Replace(body, `[1,3]`, `[1,2]`, 1), "Idempotency-Key", "matrix-key")
+	require.Equal(t, http.StatusUnprocessableEntity, other.Status, "another matrix is another body: %s", other.Body)
+
+	done := f.waitBatchDone(t, token, accepted.RootID)
+	require.Len(t, done.Nodes, 8, "root, two rows of scan, two of pick, three consumers")
+	nodes := matrixNodes(done)
+	for key, state := range map[string]string{
+		"scan#1": "completed", "scan#2": "completed", "joined": "completed",
+		"pick#1": "completed", "pick#2": "skipped", "after": "skipped", "report": "completed",
+	} {
+		require.Equal(t, state, nodes[key].State, "%s: %+v", key, done.Nodes)
+	}
+	require.JSONEq(t, `{"lines":1}`, string(nodes["scan#1"].MatrixValues))
+	require.JSONEq(t, `{"lines":3}`, string(nodes["scan#2"].MatrixValues))
+	require.JSONEq(t, `{"flag":false}`, string(nodes["pick#2"].MatrixValues))
+	require.Zero(t, nodes["joined"].MatrixRow)
+	for key, lines := range map[string][2]string{"scan#1": {"alpha-line", "bravo-line"}, "scan#2": {"charlie-line", "delta-line"}} {
+		require.NotNil(t, nodes[key].Output, key)
+		require.Contains(t, *nodes[key].Output, lines[0], key)
+		require.NotContains(t, *nodes[key].Output, lines[1], key)
+	}
+
+	// Every row got the server's limit, and the typed client sees the rows.
+	var unlimited int
+	require.NoError(t, f.app.DB().QueryRowContext(t.Context(),
+		`SELECT count(*) FROM batch_nodes WHERE kind = 'task' AND timeout_ns != ?`, int64(30*time.Minute)).Scan(&unlimited))
+	require.Zero(t, unlimited)
+	typed, err := f.apiClient(t, token).GetBatch(t.Context(), accepted.RootID)
+	require.NoError(t, err)
+	rows := 0
+	for _, node := range typed.Nodes {
+		if node.MatrixRow > 0 {
+			rows++
+			require.NotEmpty(t, node.MatrixValues)
+		}
+	}
+	require.Equal(t, 4, rows)
+}
+
+// 64 rows and the root are one node over the served limit. Fails if
+// BatchIntakeMaxNodes is raised.
+func TestBatchIntakeMatrixOverTheNodeLimitStoresNothing(t *testing.T) {
+	f := newBatchFixture(t, batchTextProvider("ok"))
+	token := matrixToken(t, f)
+	over := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[`+matrixWide(8, 8)+`]}`)
+	require.Equal(t, http.StatusBadRequest, over.Status, string(over.Body))
+	require.Contains(t, string(over.Body), "more than 64 nodes")
+	var stored int
+	require.NoError(t, f.app.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM batch_nodes`).Scan(&stored))
+	require.Zero(t, stored)
+}
+
+// Add appends a whole new family, counts its rows against the live tree, never
+// grows a sealed one and refuses a sequential target. Fails if add stops adding
+// fragmentNodes to the live node count, or bindSiblings stops marking the items
+// of a sequential parent.
+func TestBatchIntakeMatrixAdd(t *testing.T) {
+	provider, release := gatedBatchProvider()
+	f := newBatchFixture(t, provider)
+	t.Cleanup(release)
+	token := matrixToken(t, f)
+	hold := `{"tool":"agent","input":{"prompt":"hold for Add"}}`
+	root := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[`+hold+`]}`).accepted(t).RootID
+	sequential := f.do(t, token, http.MethodPost, "/batches", `{"mode":"sequential","items":[`+hold+`]}`).accepted(t).RootID
+	add := func(target, fragment string) batchResponse {
+		return f.do(t, token, http.MethodPost, "/batches/"+target+"/nodes/"+target+"/add", "["+fragment+"]")
+	}
+
+	first := add(root, matrixScanItem+","+matrixJoinItem)
+	require.Equal(t, http.StatusAccepted, first.Status, string(first.Body))
+	for name, tc := range map[string]struct{ target, fragment, want string }{
+		"sealed family":     {root, matrixScanItem, "duplicate_name"},
+		"over the limit":    {root, matrixWide(6, 10), "would reach 65 nodes, limit is 64"},
+		"sequential parent": {sequential, matrixScanItem, "invalid_placement"},
+	} {
+		refused := add(tc.target, tc.fragment)
+		require.Equal(t, http.StatusBadRequest, refused.Status, "%s: %s", name, refused.Body)
+		require.Contains(t, string(refused.Body), tc.want, name)
+	}
+	require.Len(t, f.do(t, token, http.MethodGet, "/batches/"+sequential, nil).batch(t).Nodes, 2)
+
+	release()
+	f.waitBatchDone(t, token, sequential)
+	done := f.waitBatchDone(t, token, root)
+	require.Len(t, done.Nodes, 5, "root, the held step, two rows and the consumer")
+	nodes := matrixNodes(done)
+	for _, key := range []string{"scan#1", "scan#2", "joined"} {
+		require.Equal(t, "completed", nodes[key].State, "%s: %+v", key, done.Nodes)
+	}
 }
