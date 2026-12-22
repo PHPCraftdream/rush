@@ -590,6 +590,9 @@ web|--host|H|string|localhost
 web|--no-open||bool|false
 web|--port|p|int|0
 web|web
+whatsnew|--json||bool|false
+whatsnew|--since||string|
+whatsnew|whatsnew
 worktree exec|exec <slug> -- <command> [args...]
 worktree list|list
 worktree merge|--dry-run||bool|false
@@ -600,6 +603,12 @@ worktree merge|--json||bool|false
 worktree merge|--keep-conflicts||bool|false
 worktree merge|--message||string|
 worktree merge|merge <slug> --into <branch>
+worktree prune|--dry-run||bool|false
+worktree prune|--json||bool|false
+worktree prune|--keep-branch||bool|false
+worktree prune|--merged-into||string|
+worktree prune|--older-than||string|
+worktree prune|prune --merged-into <branch> [--older-than <duration>] [--dry-run] [--keep-branch] [--json]
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false
 worktree remove|remove <slug>
