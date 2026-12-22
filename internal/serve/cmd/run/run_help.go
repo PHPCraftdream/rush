@@ -92,16 +92,27 @@ model selector), that override wins over
 the config default — same precedence as the smart/fast per-session pin.
 
 == Prompt input ==
-Flags: positional args, stdin, --session for stable ids, --findings-from
+Flags: positional args, stdin, --prompt-file, --session for stable ids, --findings-from
 
-Prompt sources (combined as "<stdin>\n\n<args>"):
+Prompt sources (combined in this order: --prompt-file files, then stdin/args):
+  - --prompt-file <file>: repeatable. Files are concatenated IN ORDER,
+                         separated by one blank line, then the
+                         stdin/argument prompt below is appended if
+                         present. Example: rush run --role smart
+                         --prompt-file context.md --prompt-file task.md
+                         "apply it"
   - positional args:   rush run --role smart "your prompt"
   - stdin pipe:         echo "hello" | rush run --role smart
   - stdin redir:        rush run --role smart < prompt.md
   - both (stdin = context, args = question)
 
+--prompt-file refuses BEFORE the run starts, changing nothing, when a file
+is unreadable, is not valid UTF-8, or the concatenated total exceeds the
+100000-byte prompt size limit (the HTTP run API's prompt field limit,
+ApiRunMaxFieldBytes); the error names the file and the byte counts.
+
 == Session ==
-Flags: --session, --continue, --system-prompt, --system-prompt-file; also "rush sessions cancel"
+Flags: --session, --continue, --system-prompt, --system-prompt-file, --system-prompt-include; also "rush sessions cancel"
 
 Sessions: --session takes either an existing session id (or hash prefix)
 to continue, OR an arbitrary new id to start a fresh session with that
@@ -116,10 +127,23 @@ total cap with no provider calls, then continues the same session with
 that same continuation prompt; a quota without a known reset instant, a
 reset past the cap, or no flag exits as before.
 
-System prompt: --system-prompt / --system-prompt-file persists the prompt
-on the session so subsequent runs with the same --session pick it up.
-If neither is passed and .rush/system-prompts/default.md exists, it is
-loaded automatically (see "rush claude-init" for a starter template).
+System prompt: --system-prompt / --system-prompt-file overrides the
+session's system prompt and persists it on the session so subsequent runs
+with the same --session pick it up. If neither is passed and
+.rush/system-prompts/default.md exists, it is loaded automatically (see
+"rush claude-init" for a starter template). --system-prompt-include <file>
+(repeatable) appends each file's contents, in the order given, to that
+effective system prompt — it never replaces the base. The base is the
+explicit --system-prompt/--system-prompt-file value when passed, else
+.rush/system-prompts/default.md when present, else empty; each include is
+appended after one blank line, and the combined result is persisted on the
+session exactly like --system-prompt. A resume with neither
+--system-prompt nor --system-prompt-file nor --system-prompt-include keeps
+the stored prompt (includes survive a resume). A resume that passes
+--system-prompt-include recomputes the effective prompt from the newly
+resolved base plus the NEW includes and overwrites the stored prompt:
+earlier includes are replaced, not merged. Unreadable or non-UTF-8 include
+files refuse before the run starts.
 
 Session title: if the session title is empty or "Untitled Session", the
 first 60 characters of the user prompt are used as the title. This makes
@@ -128,6 +152,44 @@ first 60 characters of the user prompt are used as the title. This makes
 External cancellation: use "rush sessions cancel <id>" from another
 terminal to set a DB flag; the running agent checks it after each step
 and stops gracefully.
+
+== Reviewer pass retry loop ==
+Flags: --until-review-pass, --max-attempts
+
+  --until-review-pass   When this run's automatic reviewer pass ends with
+                        the verdict "fail", continue the SAME session
+                        automatically with the reviewer's findings
+                        appended (the same findings block --findings-from
+                        appends, through the same formatter) until the
+                        verdict is pass or the attempt budget is spent.
+                        ONLY "fail" retries: "error" is not a verdict and
+                        never triggers a retry, and neither do unparsed,
+                        unverified, pass_with_notes or pass. Any other run
+                        exit (timeout, provider_limit, rate_limited,
+                        peak_hours, canceled, verify_failed, stopped,
+                        queued) stops the loop immediately with that
+                        outcome. Each attempt is a complete run: --verify
+                        (if given) runs inside each attempt BEFORE its
+                        reviewer pass, as today. Requires --role smart and
+                        a configured reviewer model; the run is refused
+                        BEFORE anything runs, naming the missing reviewer,
+                        for --role reviewer, for any other role, or when
+                        models.reviewer is unset. The TOTAL --timeout and
+                        --max-cost bound ALL attempts: no attempt starts
+                        once the deadline has passed or the session's cost
+                        has reached --max-cost. --on-finish runs once at
+                        the end with the last attempt's values, and
+                        --fail-on-review applies to the last attempt's
+                        verdict (exit code 3 when it is "fail"). The final
+                        --json envelope describes the LAST attempt and
+                        additionally carries attempts: [{attempt,
+                        exit_reason, review_verdict, duration_ms,
+                        cost_usd}] (attempt is 1-based; duration_ms is the
+                        attempt's wall clock; cost_usd is the attempt's
+                        usage delta).
+  --max-attempts N      Total attempts for --until-review-pass (default 3;
+                        allowed 1..10, hard cap 10). Requires
+                        --until-review-pass.
 
 == Sub-agents ==
 Flags: --agents, --aggregation, --max-agent-depth
@@ -198,6 +260,10 @@ Output modes (mutually exclusive --stream / --json):
                      a "fail" verdict to code 3. Tool-call
                      heartbeat still goes to stderr so wrappers can show
                      progress.
+                     With --until-review-pass the envelope also carries
+                     attempts: [{attempt, exit_reason, review_verdict,
+                     duration_ms, cost_usd}] and every top-level field
+                     describes the LAST attempt.
 
 Shaping the model's output:
   --format <preset|string>  Appends an in-prompt hint that asks the model
@@ -430,6 +496,15 @@ unaffected and always starts every non-disabled server.
   --all-mcp   start every configured, non-disabled MCP server for this
               run, ignoring enabled_in_cli. Use when this specific run
               genuinely needs an MCP server rush would otherwise skip.
+
+== Exit codes ==
+  0    success (including any reviewer verdict other than "fail")
+  1    run error, usage/input refusal, budget refusal, or a timeout exit
+       (a process still alive 60s past a --timeout deadline is force-killed
+       with 124)
+  3    --fail-on-review and the (last attempt's) reviewer verdict is "fail"
+  75   stop refusal (before run setup)
+  124  process force-killed after the --timeout grace period
 `
 
 const runExample = `
@@ -556,4 +631,15 @@ rush run --role smart --worktree "task-a" --json "refactor the parser" \
           > /tmp/out.json 2>/tmp/out.err
 rush worktree list
 rush worktree remove "task-a"
+
+# Repeatable prompt files, then the positional/stdin prompt
+rush run --role smart --prompt-file context.md --prompt-file task.md "apply it"
+
+# Append rules files to the effective system prompt (persisted on the session)
+rush run --role smart --system-prompt-include .rush/team-rules.md \
+          --session "pr-42" "review the diff"
+
+# Retry the same session automatically while the reviewer verdict is "fail"
+rush run --role smart --until-review-pass --max-attempts 5 \
+          --verify "go test ./..." "implement X"
   `

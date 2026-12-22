@@ -335,12 +335,15 @@ ps|ps
 queue add|--base||string|
 queue add|--branch||string|
 queue add|--fetch||bool|false
+queue add|--max-attempts||int|3
 queue add|--max-cost||float64|0
 queue add|--max-tokens||int64|0
-queue add|--prompt-file||string|
+queue add|--prompt-file||stringArray|[]
 queue add|--role||string|
 queue add|--session||string|
+queue add|--system-prompt-include||stringArray|[]
 queue add|--timeout||duration|0s
+queue add|--until-review-pass||bool|false
 queue add|--verify-env||stringArray|[]
 queue add|--verify-lock||string|verify
 queue add|--verify-rounds||int|3
@@ -399,11 +402,13 @@ run|--isolated-store||bool|false
 run|--job-timeout||string|
 run|--json||bool|false
 run|--max-agent-depth||int|2
+run|--max-attempts||int|3
 run|--max-cost||string|
 run|--max-tokens||string|
 run|--model|m|string|
 run|--no-supervision||bool|false
 run|--on-finish||string|
+run|--prompt-file||stringArray|[]
 run|--quiet|q|bool|false
 run|--report-retry||int|1
 run|--role||string|
@@ -413,10 +418,12 @@ run|--stall-timeout||duration|30m0s
 run|--stream||bool|false
 run|--supervision-interval||string|
 run|--system-prompt-file||string|
+run|--system-prompt-include||stringArray|[]
 run|--system-prompt||string|
 run|--timeout-extends-on-progress||bool|false
 run|--timeout-hard-cap||string|0
 run|--timeout||string|0
+run|--until-review-pass||bool|false
 run|--verbose|v|bool|false
 run|--verify-env||stringArray|[]
 run|--verify-lock||string|verify
