@@ -16,7 +16,9 @@
 #   e. a malformed registry row fails loudly;
 #   f. a missing docs/modules.md fails with a clear message;
 #   g. a nested path attributes to the LONGEST matching prefix
-#      (internal/store stable, internal/store/db frozen).
+#      (internal/store stable, internal/store/db frozen);
+#   h. backtick prose outside the "## Registry" section is not read;
+#   i. a registry file without that section fails.
 #
 # mktemp -d is used with an explicit directory template built from the
 # standard environment variables: this repository's Windows shells hand
@@ -80,6 +82,7 @@ write_registry() {
 	shift
 	mkdir -p "$w_repo/docs" || return 1
 	{
+		printf '# Module Registry\n\n- `internal/` holds the layers.\n\n## Registry\n\n'
 		printf '| module | status | purpose | public API | layer |\n'
 		printf '|---|---|---|---|---|\n'
 		printf '`internal/frozenmod` | frozen | untouchable core | none | core\n'
@@ -88,6 +91,8 @@ write_registry() {
 		for row in "$@"; do
 			printf '%s\n' "$row"
 		done
+		printf '\n## Notes\n\n1. **Folding.** `internal/frozenmod` was folded.\n'
+		printf '`internal/notamod` | 3 | a table outside the registry | - | x\n'
 	} >"$w_repo/docs/modules.md"
 }
 
@@ -259,6 +264,34 @@ Unfreeze: internal/store - vague reason" || printf 'FAIL: case g2: commit failed
 		expect_status "case g: Unfreeze naming the shorter prefix does not cover the file" 1 "$status"
 		expect_output_contains "case g: still names the real owner" "$out" "internal/store/db"
 	fi
+fi
+
+# Case h: prose and tables outside "## Registry" are not read; only the
+# three registry rows count.
+repo="$(new_repo h)" || repo=""
+if [ -z "$repo" ]; then
+	printf 'FAIL: case h: could not create the throwaway repo\n'
+	failures=$((failures + 1))
+else
+	write_registry "$repo" || printf 'FAIL: case h: cannot write registry\n'
+	add_commit "$repo" "internal/activemod/h.go" "add active file" || printf 'FAIL: case h: commit failed\n'
+	run_guard "$repo"
+	expect_status "case h: text outside the Registry section is ignored" 0 "$status"
+	expect_output_contains "case h: counts only registry rows" "$out" "3 registered module(s)"
+fi
+
+# Case i: rows without the section heading are not a registry.
+repo="$(new_repo i)" || repo=""
+if [ -z "$repo" ]; then
+	printf 'FAIL: case i: could not create the throwaway repo\n'
+	failures=$((failures + 1))
+else
+	mkdir -p "$repo/docs"
+	printf '`internal/frozenmod` | frozen | untouchable core | none | core\n' >"$repo/docs/modules.md"
+	add_commit "$repo" "internal/frozenmod/i.go" "add file, no section" || printf 'FAIL: case i: commit failed\n'
+	run_guard "$repo"
+	expect_status "case i: missing Registry section fails" 1 "$status"
+	expect_output_contains "case i: says no rows were found" "$out" "no parseable module rows"
 fi
 
 if [ "$failures" -gt 0 ]; then

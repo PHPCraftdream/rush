@@ -69,7 +69,13 @@ rush batch show.
 When the process that ran the batch is provably dead there is nobody to
 acknowledge: the whole root is settled at once as interrupted (host_lost),
 the owning session is told, and the command exits 0 with "stop settled"
-(--json: state "settled").`}
+(--json: state "settled").
+
+--remove deletes a finished batch instead: its nodes, its questions and any
+accepted answer that was never used, which nothing else ever removes. It
+cannot be undone and prints what it deleted; sessions and their messages are
+kept. A batch that is live, held by a running process or still owes a result
+is refused and nothing is written.`}
 )
 
 func batchApp(cmd *cobra.Command, owner bool, opts ...app.Option) (*app.App, error) {
@@ -328,6 +334,8 @@ type (
 		Incarnation    string          `json:"incarnation"`
 		Complete       bool            `json:"complete"`
 		Nodes          []batchShowNode `json:"nodes"`
+		// Set only while a handed-off root waits for somebody to take it.
+		Handoff *batchShowHandoff `json:"handoff,omitempty"`
 		// Questions carries the whitelisted local-question projection and is
 		// set ONLY when the authenticated scope may read at least one
 		// persisted question; omitempty keeps the bytes otherwise identical.
@@ -426,6 +434,9 @@ func batchShow(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if tree.Handoff, err = batchShowHandoffOf(cmd.Context(), readConn, identity); err != nil {
+		return err
+	}
 	// Read-only question inbox: the read handle only (never the writer, no
 	// migration), zero scope renders nothing at all.
 	if scope := batchCLIQuestionScope(); !scope.IsZero() {
@@ -442,6 +453,12 @@ func batchShow(cmd *cobra.Command, args []string) error {
 	}
 	if _, err = fmt.Fprintf(cmd.OutOrStdout(), "owner_session_id=%s host_id=%s incarnation=%s\n", identity.Owner, identity.Host, identity.Runner); err != nil {
 		return err
+	}
+	if h := tree.Handoff; h != nil {
+		if _, err = fmt.Fprintf(cmd.OutOrStdout(), "handed off, not taken: since=%d expires_after=%d; continue with: rush batch resume %s\n",
+			h.Since, h.ExpiresAfter, identity.Root); err != nil {
+			return err
+		}
 	}
 	for _, node := range tree.Nodes {
 		suffix := ""
@@ -587,6 +604,12 @@ func batchStop(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if remove, _ := cmd.Flags().GetBool("remove"); remove {
+		if nodeID != identity.Root || wait != 0 {
+			return errors.New("batch stop --remove takes a root id or root prefix and no --wait")
+		}
+		return batchRemove(cmd, store, identity, session.BatchSharedHostProbe(reader.DataDir))
+	}
 	target := session.BatchControlTarget{Owner: identity.Owner, Host: identity.Host, Root: identity.Root, Node: nodeID}
 	req, err := store.BatchRequestStop(cmd.Context(), target, session.BatchSharedHostProbe(reader.DataDir))
 	if errors.Is(err, session.ErrBatchControlHostDeadSettled) {
@@ -641,6 +664,7 @@ func NewBatchCmd() *cobra.Command {
 		batchStopCmd.Flags().Duration("wait", 0, "Wait up to 30s for owner acknowledgement; zero reports queued")
 		batchShowCmd.Flags().Bool("json", false, "Emit structured JSON")
 		batchStopCmd.Flags().Bool("json", false, "Emit structured JSON")
+		batchStopCmd.Flags().Bool("remove", false, "Delete a finished batch from the store instead of stopping it")
 		batchValidateCmd.Flags().StringP("spec", "f", "-", "BatchSpec JSON or Ktav file (default stdin)")
 		batchValidateCmd.Flags().Bool("json", false, "Emit structured JSON")
 		batchCmd.AddCommand(batchRunCmd, batchShowCmd, batchAddCmd, batchStopCmd, batchValidateCmd,
