@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -131,6 +132,15 @@ func hasCommandSubstitution(value string) bool {
 	return shell.HasCommandSubstitution(value)
 }
 
+// WorktreeHook is one configured command hook for a lane worktree
+// lifecycle phase (options.worktree.after_sync / before_commit). Cmd is
+// an argv vector run directly in the lane directory (no shell); Paths are
+// lane-relative paths staged with `git add` (never -f) after Cmd exits 0.
+type WorktreeHook struct {
+	Cmd   []string `json:"cmd,omitempty" jsonschema:"description=Command argv run directly in the lane worktree directory with no shell (list form [prog arg ...]); the program name must be non-empty.,example=cargo"`
+	Paths []string `json:"paths,omitempty" jsonschema:"description=Lane-relative paths staged with git add (never -f; respects .gitignore) after the command succeeds; staged changes are amended into the sync merge commit.,example=Cargo.lock"`
+}
+
 // WorktreeOptions holds options for `rush run --worktree` worktree
 // creation. DefaultBase is empty by default, meaning the new branch is
 // created from the main checkout's HEAD.
@@ -148,6 +158,62 @@ type WorktreeOptions struct {
 	// push/pr/land). Global config only: a project or workspace config
 	// cannot set or widen it. Nil = all three commands refuse.
 	Publish *WorktreePublishOptions `json:"publish,omitempty" jsonschema:"description=Policy for the publish commands (rush worktree push/pr/land). Global config only: a project or workspace config cannot set or widen it. Absent = push, pr and land all refuse."`
+
+	// AfterSync holds hooks run by `rush worktree sync` after a
+	// successful merge.
+	AfterSync []WorktreeHook `json:"after_sync,omitempty" jsonschema:"description=Hooks run by rush worktree sync after a successful merge; each entry runs cmd (argv list with no shell) in the lane worktree directory then stages its paths with git add (never -f) and amends staged changes into the merge commit."`
+
+	// BeforeCommit holds hooks for `rush worktree commit`: declared and
+	// validated here; rush worktree commit runs them (not sync).
+	BeforeCommit []WorktreeHook `json:"before_commit,omitempty" jsonschema:"description=Hooks run by rush worktree commit before committing; each entry runs cmd (argv list with no shell) in the lane worktree directory then stages its paths with git add (never -f). Declared and validated here; rush worktree sync does not run them."`
+}
+
+// Validate checks the options.worktree hook lists. Every error names the
+// offending config key.
+func (w *WorktreeOptions) Validate() error {
+	if w == nil {
+		return nil
+	}
+	if err := validateWorktreeHooks("options.worktree.after_sync", w.AfterSync); err != nil {
+		return err
+	}
+	return validateWorktreeHooks("options.worktree.before_commit", w.BeforeCommit)
+}
+
+func validateWorktreeHooks(key string, hooks []WorktreeHook) error {
+	for i, h := range hooks {
+		if len(h.Cmd) == 0 || strings.TrimSpace(h.Cmd[0]) == "" {
+			return fmt.Errorf("%s[%d].cmd: command is required (list form [prog, arg, ...])", key, i)
+		}
+		for j, arg := range h.Cmd {
+			if strings.ContainsRune(arg, 0) {
+				return fmt.Errorf("%s[%d].cmd[%d]: must not contain NUL", key, i, j)
+			}
+		}
+		for j, p := range h.Paths {
+			if err := validateWorktreeHookPath(p); err != nil {
+				return fmt.Errorf("%s[%d].paths[%d]: %w", key, i, j, err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateWorktreeHookPath(p string) error {
+	if p == "" {
+		return fmt.Errorf("path must not be empty")
+	}
+	if strings.ContainsRune(p, 0) {
+		return fmt.Errorf("path must not contain NUL")
+	}
+	if filepath.IsAbs(p) || filepath.VolumeName(p) != "" {
+		return fmt.Errorf("path %q must be relative to the lane worktree", p)
+	}
+	clean := filepath.Clean(filepath.FromSlash(p))
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q escapes the lane worktree", p)
+	}
+	return nil
 }
 
 // WorktreePublishOptions is the options.worktree.publish policy for
