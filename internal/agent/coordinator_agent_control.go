@@ -640,9 +640,8 @@ func coordinatorExactAnswerSinkFor(c *coordinator) batchlife.BatchExactQuestionA
 
 // AnswerBatchQuestionExact answers ONE parked question addressed by its
 // FULL address (root, node, publishing token, positive sequence, child,
-// depth, route revision). Internal/no public surface: nothing in production
-// calls it, deps.Park and deps.ParkRegistry stay nil, and the exact
-// capability is only installed by the exact-profile fixture.
+// depth, route revision). The capability is installed only under a
+// park-resume profile (`rush serve`, durable batches).
 //
 // Owner is the trusted call context, never part of the address. Only Parked
 // is supported: LiveHeld/unknown → typed unsupported, no change (no notice

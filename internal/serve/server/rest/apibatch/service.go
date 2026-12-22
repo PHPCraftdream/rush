@@ -491,6 +491,10 @@ func (s *APIBatchService) read(ctx context.Context, tokenID, root string) (apiBa
 		if exact, _, exactErr := s.app.BatchOwnerQuestions(ctx, owner, root); exactErr == nil {
 			view.HeldExact = make(map[string]appbatch.LocalQuestion, len(exact))
 			for _, question := range exact {
+				// Open questions come first: a closed one must not replace it.
+				if previous, ok := view.HeldExact[question.NodeID]; ok && questionOpen(previous) {
+					continue
+				}
 				// Not parked yet: the node does not await an answer so far.
 				if !s.app.BatchQuestionAnswerable(owner, question) {
 					delete(view.Held, question.NodeID)
@@ -797,17 +801,15 @@ func (s *APIBatchService) questionAnswered(question session.BatchAPIHeldQuestion
 }
 
 // WiredRoutes is the exported entry point of the wired batch route table;
-// the composer's route builder calls it (design §3 S6). The dormant
-// exact-questions route is appended only when the App opted into it via
-// app.WithBatchExactQuestions; otherwise the table is exactly today's eight.
-// The dormant exact-question routes (list, answer, status) are appended only
-// with the option.
+// the composer's route builder calls it (design §3 S6). The exact-question
+// routes (list, answer, status) are appended only when the App opted in via
+// app.WithBatchExactQuestions; otherwise the table is the eight batch routes.
 func WiredRoutes(a *appPkg.App) []APIRoute {
-	routes := retainAPIBatchService(a).apiBatchRoutes()
+	// One reference per wiring: the listener releases exactly one.
+	service := retainAPIBatchService(a)
+	routes := service.apiBatchRoutes()
 	if a.BatchExactQuestions() {
-		routes = append(routes, listBatchQuestionsRoute(a))
-		routes = append(routes, answerBatchQuestionExactRoute(a))
-		routes = append(routes, answerStatusRoute(a))
+		routes = append(routes, service.exactQuestionRoutes()...)
 	}
 	return routes
 }

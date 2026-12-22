@@ -20,3 +20,4 @@
 - A batch task may declare `continue_on_error: true`: its ordinary failure no longer stops the sequence or fails the root, and stays visible as `tolerated`.
 - In a durable batch a person's answer can decide a later step: an `agent` task declares `exports_answer: true`, its question carries `answer_id`, and a task that needs it uses `if: "answers.<id> == 'yes'"`.
 - A batch task may declare `timeout: "45s"`: the step is stopped and ends `timed_out` when it runs that long; a resume keeps the first deadline. A `bash` or `run_command` step ended by its own wall or idle limit is no longer covered by `continue_on_error`.
+- `rush serve` pauses a REST batch on a sub-agent's question and frees its slot: `GET /batches/{root}/questions`, `answer-exact`, and `rush api batch answer --token --sequence --route-revision`. The text-only answer route is deprecated. A server restart ends such a batch as interrupted.

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
@@ -31,26 +30,30 @@ const (
 	batchAnswerWaitPoll = 100 * time.Millisecond
 	// textAnswerDeprecation dates the text-only answer route (RFC 9745).
 	textAnswerDeprecation = "@1797897600"
+	// textAnswerWait bounds the delivery wait of the text route below the
+	// client's 30-second response-header timeout.
+	textAnswerWait = 20 * time.Second
+	// answerLostDetail words an accepted answer whose batch ended with its
+	// server process; a served batch is never started as resumable.
+	answerLostDetail = "saved, not delivered: the batch cannot be resumed (its process ended and it was not started as resumable)"
 )
 
-// listBatchQuestionsRoute is the dormant opt-in route declaration appended to
-// the wired batch table only when the App built itself with
-// app.WithBatchExactQuestions. Everything else about the batch route table
-// stays byte-identical.
-func listBatchQuestionsRoute(a *appPkg.App) api.APIRoute {
-	root := api.APIParam{Name: "root", In: "path", Required: true, Description: "Batch root ID"}
-	return api.APIRoute{
-		Method:  http.MethodGet,
-		Pattern: "/batches/{root}/questions",
-		Scope:   "read",
-		Summary: "List exact questions",
-		// OperationID listBatchQuestions: the OpenAPI identity of the exact
-		// questions read.
-		OperationID:         "listBatchQuestions",
-		Handler:             retainAPIBatchService(a).listQuestionsHandler(),
-		Params:              []api.APIParam{root},
-		ResponseDescription: "Exact questions of the batch the token was reached by",
+var errBatchAnswerLost = errors.New(answerLostDetail)
+
+// exactQuestionRoutes wires the exact-question declarations to their handlers,
+// in the declaration order.
+func (s *APIBatchService) exactQuestionRoutes() []APIRoute {
+	routes := api.ExactQuestionRouteDeclarations()
+	handlers := []http.HandlerFunc{s.listQuestionsHandler(), s.answerExactHandler(), s.answerStatusHandler()}
+	for i := range routes {
+		routes[i].Handler = handlers[i]
 	}
+	return routes
+}
+
+// questionOpen reports a question not yet consumed or closed.
+func questionOpen(q appbatch.LocalQuestion) bool {
+	return q.Phase == resume.PhaseWaiting || q.Phase == resume.PhaseAnswered
 }
 
 // questionsResponse is the exact-questions document of one root. Each item is
@@ -133,6 +136,9 @@ func (s *APIBatchService) answerParked(ctx context.Context, tokenID, root, node,
 	case !found:
 		return false, false, nil
 	case question.Phase != resume.PhaseWaiting: // already answered
+		if s.lostAnswerDetail(ctx, tokenID, root, node) != "" {
+			return false, true, errBatchAnswerLost
+		}
 		return false, true, errBatchNoQuestion
 	}
 	receipt, err := s.answerExact(ctx, tokenID, root, node, question.Token, question.Sequence, question.RouteRevision, text)
@@ -141,7 +147,7 @@ func (s *APIBatchService) answerParked(ctx context.Context, tokenID, root, node,
 	}
 	// The answer is committed: a failed or cut wait only leaves delivery unclaimed.
 	status, _ := s.waitAnswerStatus(ctx, tokenID, root, node, receipt.Ref,
-		appbatch.BatchOwnerAnswerStatus{Delivered: receipt.Delivered}, batchAnswerWaitCap*time.Second)
+		appbatch.BatchOwnerAnswerStatus{Delivered: receipt.Delivered}, textAnswerWait)
 	return status.Delivered, true, nil
 }
 
@@ -153,28 +159,6 @@ func (s *APIBatchService) answerParked(ctx context.Context, tokenID, root, node,
 func (s *APIBatchService) SubmitWithPrincipalForTest(ctx context.Context, principal Principal, spec jobbatch.Spec, key, body string) (string, error) {
 	result, err := s.submit(ctx, principal, spec, key, body)
 	return result.Root, err
-}
-
-// answerBatchQuestionExactRoute is the dormant opt-in answer route
-// declaration appended to the wired batch table only when the App built
-// itself with app.WithBatchExactQuestions. The owner is always the token's
-// hidden service session; the route never reads one from the body.
-func answerBatchQuestionExactRoute(a *appPkg.App) api.APIRoute {
-	root := api.APIParam{Name: "root", In: "path", Required: true, Description: "Batch root ID"}
-	node := api.APIParam{Name: "node", In: "path", Required: true, Description: "Node ID"}
-	wait := api.APIParam{Name: "wait", In: "query", Description: "Wait up to 30 seconds for the consumption receipt; 0 or omitted returns immediately"}
-	return api.APIRoute{
-		Method:  http.MethodPost,
-		Pattern: "/batches/{root}/nodes/{node}/answer-exact",
-		Scope:   "run",
-		Summary: "Answer an exact question",
-		// OperationID answerBatchQuestionExact: the OpenAPI identity of the
-		// exact served answer.
-		OperationID:         "answerBatchQuestionExact",
-		Handler:             retainAPIBatchService(a).answerExactHandler(),
-		Params:              []api.APIParam{root, node, wait},
-		ResponseDescription: "Exact answer receipt with its delivery-status ref; delivered only from the consumption receipt",
-	}
 }
 
 // apiBatchAnswerExactRequest is the exact answer body: the three identity
@@ -196,6 +180,7 @@ type apiBatchAnswerExactResponse struct {
 	AcceptedRevision int64  `json:"accepted_revision"`
 	ConsumedRevision int64  `json:"consumed_revision,omitempty"`
 	Ref              string `json:"ref"`
+	Detail           string `json:"detail,omitempty"`
 }
 
 func (s *APIBatchService) answerExactHandler() http.HandlerFunc {
@@ -274,10 +259,14 @@ func (s *APIBatchService) answerExactHandler() http.HandlerFunc {
 				code = http.StatusAccepted
 			}
 		}
+		detail := ""
+		if !status.Delivered {
+			detail = s.lostAnswerDetail(r.Context(), principal.TokenID, r.PathValue("root"), r.PathValue("node"))
+		}
 		WriteAPIResponse(w, r, code, apiBatchAnswerExactResponse{
 			Accepted: true, Delivered: status.Delivered, Replayed: receipt.Replayed,
 			AcceptedAt: receipt.AcceptedAt, AcceptedRevision: receipt.AcceptedRevision,
-			ConsumedRevision: status.ConsumedRevision, Ref: receipt.Ref,
+			ConsumedRevision: status.ConsumedRevision, Ref: receipt.Ref, Detail: detail,
 		})
 	}
 }
@@ -311,6 +300,8 @@ func answerExactFailure(w http.ResponseWriter, r *http.Request, err error) {
 		WriteAPIProblem(w, r, http.StatusConflict, "Conflict", detail, "", nil)
 	}
 	switch {
+	case errors.Is(err, errBatchAnswerLost):
+		conflict(answerLostDetail)
 	case errors.Is(err, errBatchNoQuestion):
 		apiBatchFailure(w, r, err)
 	case errors.Is(err, errBatchNotFound), errors.Is(err, resume.ErrUnknownQuestion):
@@ -339,32 +330,33 @@ func answerExactFailure(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
-// answerStatusRoute is the dormant opt-in delivery-status read: the opaque ref
-// an exact accept returned, resolved by the store's consumption receipt.
-func answerStatusRoute(a *appPkg.App) api.APIRoute {
-	root := api.APIParam{Name: "root", In: "path", Required: true, Description: "Batch root ID"}
-	node := api.APIParam{Name: "node", In: "path", Required: true, Description: "Node ID"}
-	ref := api.APIParam{Name: "ref", In: "path", Required: true, Description: "Accepted answer reference"}
-	return api.APIRoute{
-		Method:  http.MethodGet,
-		Pattern: "/batches/{root}/nodes/{node}/answer-exact/{ref}",
-		Scope:   "read",
-		Summary: "Get exact answer delivery status",
-		// OperationID getBatchAnswerExact: the OpenAPI identity of the
-		// delivery status read.
-		OperationID:         "getBatchAnswerExact",
-		Handler:             retainAPIBatchService(a).answerStatusHandler(),
-		Params:              []api.APIParam{root, node, ref},
-		ResponseDescription: "Answer status from the store's consumption receipt",
-	}
-}
-
 // apiBatchAnswerStatusResponse is the status read body: delivered is true only
 // when the answer's consumption receipt exists.
 type apiBatchAnswerStatusResponse struct {
 	State            string `json:"state"`
 	Delivered        bool   `json:"delivered"`
 	ConsumedRevision int64  `json:"consumed_revision,omitempty"`
+	Detail           string `json:"detail,omitempty"`
+}
+
+// lostAnswerDetail is answerLostDetail when the step of an accepted, unconsumed
+// answer was interrupted: only the end of the server process does that. An
+// unreadable store words nothing.
+func (s *APIBatchService) lostAnswerDetail(ctx context.Context, tokenID, root, node string) string {
+	fac, err := s.app.BatchCLIStore()
+	if err != nil {
+		return ""
+	}
+	snapshot, err := fac.Store.Read(ctx, ServiceSessionID(tokenID), root)
+	if err != nil {
+		return ""
+	}
+	for _, n := range snapshot.Nodes {
+		if n.NodeID == node && n.State == string(jobbatch.StateInterrupted) {
+			return answerLostDetail
+		}
+	}
+	return ""
 }
 
 // parseAnswerWait parses the optional wait query: integer seconds, default 0,
@@ -403,8 +395,12 @@ func (s *APIBatchService) answerStatusHandler() http.HandlerFunc {
 			answerExactFailure(w, r, err)
 			return
 		}
+		detail := ""
+		if !status.Delivered {
+			detail = s.lostAnswerDetail(r.Context(), principal.TokenID, r.PathValue("root"), r.PathValue("node"))
+		}
 		WriteAPIResponse(w, r, http.StatusOK, apiBatchAnswerStatusResponse{
-			State: status.State, Delivered: status.Delivered, ConsumedRevision: status.ConsumedRevision,
+			State: status.State, Delivered: status.Delivered, ConsumedRevision: status.ConsumedRevision, Detail: detail,
 		})
 	}
 }
@@ -443,7 +439,8 @@ func (s *APIBatchService) waitAnswerStatus(ctx context.Context, tokenID, root, n
 		events = s.app.Messages.Subscribe(ctx)
 	}
 	for {
-		if status.Delivered {
+		// Any state but accepted is final: waiting longer changes nothing.
+		if status.Delivered || status.State != "" && status.State != "accepted" {
 			return status, nil
 		}
 		if !now.Before(deadline) {
