@@ -14,6 +14,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtsync"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -506,7 +507,7 @@ func NewWorktreeCmd() *cobra.Command {
 			"Merge even when a live session lock is held for the lane worktree")
 		worktreeMergeCmd.Flags().Bool("json", false, "Print the merge result as JSON")
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
-			worktreeMergeCmd)
+			worktreeMergeCmd, wtsync.NewSyncCmd())
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }
