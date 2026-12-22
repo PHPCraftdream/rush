@@ -741,7 +741,7 @@ func TestSDKScriptedModelBatchMatrix(t *testing.T) {
 	args := map[string]any{"spec": map[string]any{"mode": "parallel", "items": []map[string]any{
 		leaf("gate", map[string]any{"id": "gate", "matrix": map[string]any{"n": []int{1, 2}}, "if": "matrix.n == 2"}),
 		leaf("joined", map[string]any{"needs": []string{"gate"}}),
-		leaf("report", map[string]any{"needs": []string{"gate"}, "if": "needs.gate.result == 'skipped'"}),
+		leaf("report", map[string]any{"needs": []string{"gate"}, "if": "always() && needs.gate.result == 'skipped'"}),
 		leaf("one", map[string]any{"id": "one", "matrix": map[string]any{"n": []int{1}}}),
 		leaf("after", map[string]any{"needs": []string{"one"}}),
 	}}}

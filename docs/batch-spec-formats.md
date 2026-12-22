@@ -153,7 +153,7 @@ Expansion happens before admission. Each combination becomes an ordinary task at
 - `matrix_bind` writes a row's value into the tool input. The only slot is `limit` of tool `view`, bound as `"matrix.<axis>"` to an integer axis within view's range. The input must not set that slot itself. Without a binding all rows have the same input.
 - `if` may read the row's own `matrix.<axis>`; it is a constant of that type.
 - The template needs an `id`. Its rows form a sealed family: nothing can be appended to it, and a row cannot be named. A later `batch add` may append another family under a new name.
-- `needs: ["scan"]` waits for every row. `needs.scan.result` is `failed` when any row failed, timed out or was interrupted; otherwise `cancelled` when any was cancelled; otherwise `skipped` when any was skipped; otherwise `completed`. A dependant without `if` runs only after `completed`. A tolerated row counts as completed. The root result reads the rows themselves.
+- `needs: ["scan"]` waits for every row. `needs.scan.result` is `failed` when any row failed, timed out or was interrupted; otherwise `cancelled` when any was cancelled; otherwise `skipped` when any was skipped; otherwise `completed`. A dependant without `if` runs only after `completed`, and so does one whose `if` has no status function: to run after another result write it in, for example `always() && needs.scan.result == 'skipped'`. A tolerated row counts as completed. The root result reads the rows themselves.
 - A family has no answer: `exports_answer` on a template is rejected (`invalid_placement`), and `answers.<family>` is `answer_not_exported`.
 
 Refusals are typed: `invalid_placement` (not a task leaf under a parallel parent, `exports_answer`), `missing_id`, `missing_matrix`, `empty_matrix`, `empty_matrix_axis`, `invalid_axis_name`, `limit_matrix_axes`, `limit_matrix_values`, `limit_matrix_rows`, `limit_items`, `limit_value_bytes`, `invalid_matrix_value`, `mixed_matrix_values`, `duplicate_matrix_value`, `empty_matrix_bind`, `unsupported_bind_slot`, `invalid_bind_reference`, `unknown_matrix_axis`, `bind_type_mismatch`, `bind_out_of_range`, `bind_slot_conflict`, and the usual `invalid_type`, `invalid_null`, `duplicate_field` and `wrong_case_field`.
@@ -164,7 +164,7 @@ A step can publish a typed result and a later step's `if` can read it:
 
 ```json
 {"mode":"parallel","inputs":{"wanted":"skill","allowed":"[\"skill\"]"},"items":[
- {"id":"check","tool":"view","input":{"file_path":"rush:rush-config/SKILL.md"},
+ {"id":"check","tool":"view","input":{"file_path":"rush://skills/rush-config/SKILL.md"},
   "outputs":{"kind":{"source":"resource_type","type":"string"}}},
  {"id":"use","needs":["check"],"if":"needs.check.outputs.kind == inputs.wanted","tool":"view","input":{"file_path":"README.md"}},
  {"id":"listed","needs":["check"],"if":"contains(fromJSON(inputs.allowed), needs.check.outputs.kind)","tool":"view","input":{"file_path":"main.go"}}

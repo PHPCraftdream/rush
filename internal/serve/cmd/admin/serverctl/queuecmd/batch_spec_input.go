@@ -493,8 +493,9 @@ append " output_status=<value>" only for not_started and expired.
 
 Task leaves may declare P1 logic: an author id, a nonempty needs array of
 sibling ids, and an if predicate string (for example failure() or
-needs.guide.result == 'failed'). A leaf with needs waits until every
-named sibling is terminal and runs only when its predicate holds; an
+always() && needs.guide.result == 'skipped'). A leaf with needs waits until
+every named sibling is terminal and runs only when its predicate holds; an
+if without a status function also requires every need to succeed, and an
 unmet predicate skips the leaf. JSON "if":false is not an expression and
 is rejected; use rush batch validate -f to check structure offline.
 

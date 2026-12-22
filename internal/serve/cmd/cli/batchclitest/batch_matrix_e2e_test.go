@@ -65,17 +65,18 @@ func TestBatchMatrixRunExpandsAndJoinsFamilies(t *testing.T) {
 	items := []any{
 		scan,
 		matrixCommand(map[string]any{"id": "joined", "needs": []string{"scan"}}, "echo", "JOINED"),
-		// Exactly one of the two rows fails: the directory exists for the other.
+		// Exactly one of the two rows fails: the directory exists for the second.
 		matrixCommand(matrixOf("once", map[string]any{"n": []int{1, 2}}), "mkdir", "once-dir"),
 		matrixCommand(map[string]any{"id": "after_once", "needs": []string{"once"}}, "echo", "AFTER"),
-		matrixCommand(map[string]any{"needs": []string{"once"}, "if": "needs.once.result == 'failed'"}, "echo", "REPORT"),
+		matrixCommand(map[string]any{"needs": []string{"once"}, "if": "failure() && needs.once.result == 'failed'"}, "echo", "REPORT"),
 		matrixCommand(picked, "echo", "PICKED"),
 		matrixCommand(map[string]any{"needs": []string{"pick"}}, "echo", "AFTER"),
-		matrixCommand(map[string]any{"needs": []string{"pick"}, "if": "needs.pick.result == 'skipped'"}, "echo", "SKIPPED"),
+		matrixCommand(map[string]any{"needs": []string{"pick"}, "if": "always() && needs.pick.result == 'skipped'"}, "echo", "SKIPPED"),
 		matrixCommand(tolerated, "mkdir", "tol-dir"),
 		matrixCommand(map[string]any{"needs": []string{"tol"}}, "echo", "TOLERATED"),
 	}
-	raw, err := json.Marshal(map[string]any{"mode": "parallel", "items": items})
+	// One row at a time: two concurrent `mkdir` of one directory can both succeed.
+	raw, err := json.Marshal(map[string]any{"mode": "parallel", "max_parallel": 1, "items": items})
 	require.NoError(t, err)
 
 	code, stdout, stderr := c.run(t, "", "batch", "run", "-f", c.writeSpec(t, "spec.json", string(raw)), "--json")
@@ -128,7 +129,7 @@ func TestBatchMatrixRunRefusesLimitsBeforeAnyWork(t *testing.T) {
 		items      []any
 	}{
 		{"product", "limit_matrix_rows", []any{marker("m", map[string]any{"a": sixteen, "b": sixteen[:5]})}},
-		{"nodes", "invalid spec", overNodes},
+		{"nodes", "node count exceeds the budget", overNodes},
 		{"duplicate_combination", "duplicate_matrix_value", []any{marker("m", map[string]any{"a": []int{1, 1}})}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,7 +204,7 @@ func TestBatchMatrixFamilySurvivesHandoff(t *testing.T) {
 		agentStep("gated", "STEP-LEG", with(gatedOn("matrix.n != 2", "review"), map[string]any{"matrix": map[string]any{"n": []int{1, 2, 3}}})),
 		agentStep("both", "STEP-BOTH", map[string]any{"needs": []string{"early", "review"}}),
 		agentStep("joined", "STEP-JOINED", map[string]any{"needs": []string{"gated"}}),
-		agentStep("report", "STEP-REPORT", gatedOn("needs.gated.result == 'skipped'", "gated")))...)[0]
+		agentStep("report", "STEP-REPORT", gatedOn("always() && needs.gated.result == 'skipped'", "gated")))...)[0]
 	node := func(n int) string { return fmt.Sprintf("%s.%d", hint.root, n) }
 	for _, n := range []int{1, 2} {
 		require.Equal(t, "completed", c.state(t, node(n)))
