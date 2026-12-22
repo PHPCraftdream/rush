@@ -94,12 +94,9 @@ type cliLoop struct {
 	verifyEligible  bool
 	verifyRoundsAll []review.VerifyRound // every round across fix turns (each turn replaces l.final); re-attached by attachVerifyRounds
 
-	// Write-scope enforcement: writeScope is nil when unrestricted;
-	// verifyChanged records paths changed by --verify rounds (excluded
-	// unless deny-matched); scopeViolated marks an already-reported violation.
-	writeScope    *writescope.Scope
-	scopeRevert   bool
-	verifyChanged map[string]bool
+	// scope checks the worktree against --write-scope/--write-deny (nil when
+	// unrestricted); scopeViolated marks an already reported violation.
+	scope         *writescope.Guard
 	scopeViolated bool
 
 	// firstSubmitted: the user's own turn was launched (every setup step that
@@ -235,9 +232,9 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		return nil, scopeErr
 	}
 	l := &cliLoop{
-		writeScope: writeScope, scopeRevert: overrides.ScopeRevert,
-		env:  env,
-		host: newLoopHost(env), source: source, ctx: ctx, output: output, mode: mode,
+		scope: writescope.NewGuard(ctx, writeScope, env.Config.Config().Options.DataDirectory),
+		env:   env,
+		host:  newLoopHost(env), source: source, ctx: ctx, output: output, mode: mode,
 		hideSpinner: hideSpinner, overrides: overrides, turnOverrides: turnOverrides,
 		prompt: prompt, continueSessionID: continueSessionID, useLast: useLast,
 		started: started, sessionID: continueSessionID, lastBuffered: &bytes.Buffer{},
@@ -350,33 +347,6 @@ func (l *cliLoop) runReportRecoveryTurn() (*RunResult, *bytes.Buffer, error) {
 		LoopTurn:          true,
 		ReportTurn:        true,
 		DeferReviewer:     true,
-		OnSessionResolved: l.claim,
-	})
-	result, err := l.host.executeRun(l.ctx, req)
-	if cliLoopTurnDoneSeam != nil {
-		cliLoopTurnDoneSeam()
-	}
-	return result, buffered, err
-}
-
-// runReviewerTurn runs the reviewer pass: a plain turn on the claimed session,
-// no Drain marker on its ctx.
-func (l *cliLoop) runReviewerTurn() (*RunResult, *bytes.Buffer, error) {
-	buffered, turnOutput := l.turnSink()
-	// The loop-private controls travel through the exported control API
-	// (design §3.3).
-	req := RunRequest{
-		Overrides: l.turnOverrides, Mode: l.mode,
-		ContinueSessionID: l.sessionID,
-		Origin:            l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
-		HideSpinner: l.hideSpinner,
-	}
-	req.SetLoopControls(RunLoopControls{
-		CaptureResult:     true,
-		LoopTurn:          true,
-		ReviewerTurn:      true,
-		ReviewerReport:    l.final.FinalText,
-		ReviewBasis:       l.reviewBasis,
 		OnSessionResolved: l.claim,
 	})
 	result, err := l.host.executeRun(l.ctx, req)
@@ -768,10 +738,6 @@ const (
 	stepCanceled
 )
 
-// cliOpenScopeWaitNoticeInterval bounds how often the loop prints its "still
-// waiting on open work" stderr heartbeat (C17 fix): the first line comes when
-// the loop starts waiting, then at most one per interval over the WHOLE run
-// (the cadence is not restarted by a Drain). An `Unknown` host-liveness
 // nextStep implements doc sec.3.5's CLI-loop decision through the
 // coordinator's single CLIScope answer, waiting as long as it must: Owed --
 // run a Drain (the pre-launch caps are checked by the caller); Paced -- wait

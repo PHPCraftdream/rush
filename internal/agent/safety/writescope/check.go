@@ -1,7 +1,6 @@
 package writescope
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -447,17 +446,9 @@ func (s *Scope) CheckChanges(changes []Change, verifyExcluded map[string]bool) [
 
 		if !verifyExcluded[rel] || s.MatchesDeny(rel) {
 			if err := s.CheckRel(rel); err != nil {
-				var denied *DeniedError
-
-				status := change.Status
-				if errors.As(err, &denied) {
-					// Keep the change status on the violation.
-					_ = denied
-				}
-
 				violations = append(violations, Violation{
 					Path:   rel,
-					Status: status,
+					Status: change.Status,
 				})
 			}
 		}

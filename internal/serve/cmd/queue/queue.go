@@ -6,6 +6,7 @@ package queue
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -78,6 +79,12 @@ type Task struct {
 	WriteScope  string
 	WriteDeny   string
 	ScopeRevert bool
+	// VerifyCommands is a JSON array of additional --verify commands (2nd
+	// onward) when more than one --verify was given; VerifyRows is a JSON
+	// array of raw --verify-row specs; VerifyWrap is --verify-wrap.
+	VerifyCommands string
+	VerifyRows     string
+	VerifyWrap     string
 }
 
 // deriveState maps (status, wait_reason) to the public State value: a pending
@@ -106,6 +113,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 		&t.Worktree, &t.WorktreeBase, &t.WorktreeBranch, &t.WorktreeFetch,
 		&t.Attempts, &t.RetryCount, &t.WaitReason, &t.DueAt,
 		&t.VerifyCommand, &t.VerifyRounds, &t.VerifyLock, &t.VerifyEnv, &t.VerifyTimeout,
+		&t.VerifyCommands, &t.VerifyRows, &t.VerifyWrap,
 		&t.WriteScope, &t.WriteDeny, &t.ScopeRevert,
 	); err != nil {
 		return Task{}, err
@@ -122,7 +130,37 @@ const taskColumns = `id, COALESCE(session_id,''), prompt, COALESCE(role,''), COA
 
 // verifyColumnsSuffix is the additive `rush run --verify*` persistence suffix
 // (fork patch (verify)): one entry per Task verify field, in scanTask order.
-const verifyColumnsSuffix = `, COALESCE(verify_command,''), verify_rounds, COALESCE(verify_lock,''), COALESCE(verify_env,''), COALESCE(verify_timeout,'')`
+const verifyColumnsSuffix = `, COALESCE(verify_command,''), verify_rounds, COALESCE(verify_lock,''), COALESCE(verify_env,''), COALESCE(verify_timeout,''), COALESCE(verify_commands,''), COALESCE(verify_rows,''), COALESCE(verify_wrap,'')`
+
+// EncodeVerifyList encodes a string list for storage on a queue row
+// ("" for an empty list).
+func EncodeVerifyList(vals []string) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(vals)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func decodeVerifyList(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// VerifyCommandList decodes the additional --verify commands on the row.
+func (t Task) VerifyCommandList() []string { return decodeVerifyList(t.VerifyCommands) }
+
+// VerifyRowSpecs decodes the raw --verify-row specs stored on the row.
+func (t Task) VerifyRowSpecs() []string { return decodeVerifyList(t.VerifyRows) }
 
 // scopeColumnsSuffix is the additive `rush run --write-scope*` persistence
 // suffix (fork patch (write scope)): one entry per Task scope field, in
@@ -232,6 +270,9 @@ func ensureQueueColumns(ctx context.Context, db *sql.DB) error {
 		{"write_scope", "ALTER TABLE queue_tasks ADD COLUMN write_scope TEXT NOT NULL DEFAULT ''"},
 		{"write_deny", "ALTER TABLE queue_tasks ADD COLUMN write_deny TEXT NOT NULL DEFAULT ''"},
 		{"scope_revert", "ALTER TABLE queue_tasks ADD COLUMN scope_revert INTEGER NOT NULL DEFAULT 0"},
+		{"verify_commands", "ALTER TABLE queue_tasks ADD COLUMN verify_commands TEXT NOT NULL DEFAULT ''"},
+		{"verify_rows", "ALTER TABLE queue_tasks ADD COLUMN verify_rows TEXT NOT NULL DEFAULT ''"},
+		{"verify_wrap", "ALTER TABLE queue_tasks ADD COLUMN verify_wrap TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, c := range wanted {
 		if existing[c.name] {
@@ -302,7 +343,7 @@ func (s *Service) Add(ctx context.Context, sessionID, prompt, role string, maxCo
 
 // verifyInsertCols is the additive verify_* column list shared by both
 // AddTask INSERT statements (fork patch (verify)).
-const verifyInsertCols = `, verify_command, verify_rounds, verify_lock, verify_env, verify_timeout`
+const verifyInsertCols = `, verify_command, verify_rounds, verify_lock, verify_env, verify_timeout, verify_commands, verify_rows, verify_wrap`
 
 // scopeInsertCols is the additive write-scope column list shared by both
 // AddTask INSERT statements (fork patch (write scope)).
@@ -311,6 +352,7 @@ const scopeInsertCols = `, write_scope, write_deny, scope_revert`
 // verifyInsertArgs appends the matching argument values to args.
 func verifyInsertArgs(args []any, t Task) []any {
 	return append(args, t.VerifyCommand, t.VerifyRounds, t.VerifyLock, t.VerifyEnv, t.VerifyTimeout,
+		t.VerifyCommands, t.VerifyRows, t.VerifyWrap,
 		t.WriteScope, t.WriteDeny, t.ScopeRevert)
 }
 
@@ -375,7 +417,7 @@ func (s *Service) AddTask(ctx context.Context, t Task) (string, error) {
 		}
 		_, err = rx.ExecContext(ctx,
 			`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch, worktree_fetch`+verifyInsertCols+scopeInsertCols+`)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			verifyInsertArgs([]any{
 				id,
 				sql.NullString{String: t.SessionID, Valid: t.SessionID != ""},
@@ -400,7 +442,7 @@ func (s *Service) AddTask(ctx context.Context, t Task) (string, error) {
 
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch, worktree_fetch`+verifyInsertCols+scopeInsertCols+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		verifyInsertArgs([]any{
 			id,
 			sql.NullString{String: t.SessionID, Valid: t.SessionID != ""},

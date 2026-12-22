@@ -1,13 +1,11 @@
 package queuecmd
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +15,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
-	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -597,68 +594,6 @@ func NewBatchCmd() *cobra.Command {
 	return cmdkit.DeepFreshCmd(batchCmd)
 }
 
-// roleOrDefault maps an empty task role to the runner default. Moved from
-// queue.go (pure move) to keep that file under its 880-line cap.
-func roleOrDefault(role string) string {
-	if role == "" {
-		return "smart"
-	}
-	return role
-}
-
-// appendWorktreeTaskArgs appends the stored worktree flags (--worktree,
-// --fetch, --base, --branch) to the spawned rush run argv (fork patch
-// (worktree-fetch)). --fetch is emitted only when the row carries it and only
-// after --worktree. Lives next to appendVerifyTaskArgs instead of queue.go to
-// keep that file under its 880-line cap.
-func appendWorktreeTaskArgs(args []string, t queue.Task) []string {
-	if t.Worktree != "" {
-		args = append(args, "--worktree", t.Worktree)
-		if t.WorktreeFetch {
-			args = append(args, "--fetch")
-		}
-	}
-	if t.WorktreeBase != "" {
-		args = append(args, "--base", t.WorktreeBase)
-	}
-	if t.WorktreeBranch != "" {
-		args = append(args, "--branch", t.WorktreeBranch)
-	}
-	return args
-}
-
-// appendVerifyTaskArgs appends the `rush run --verify*` flags stored on a
-// queue task to the spawned rush run argv, verbatim (fork patch (verify)).
-// Mirrors the append style of --max-cost/--max-tokens/--timeout in
-// runQueueTaskOutcome: entries are added only when the row actually carries
-// them, and an explicit --verify-rounds 0 survives the round trip (it is
-// stored as a non-NULL 0). Lives here instead of queue.go to keep that file
-// under its 880-line cap.
-func appendVerifyTaskArgs(args []string, t queue.Task) []string {
-	if t.VerifyCommand == "" {
-		return args
-	}
-	args = append(args, "--verify", t.VerifyCommand)
-	if t.VerifyRounds.Valid {
-		args = append(args, "--verify-rounds", strconv.FormatInt(t.VerifyRounds.Int64, 10))
-	}
-	if t.VerifyLock != "" {
-		args = append(args, "--verify-lock", t.VerifyLock)
-	}
-	for _, pair := range t.VerifyEnvPairs() {
-		if pair != "" {
-			args = append(args, "--verify-env", pair)
-		}
-	}
-	if t.VerifyTimeout != "" {
-		args = append(args, "--verify-timeout", t.VerifyTimeout)
-	}
-	return args
-}
-
-// ---- LOCAL-Q-D: dormant `batch resume ROOT` (fixture composition only;
-// never registered in the default tree). -------------------------------
-
 // batchResumeFixtureKey carries the fixture's capabilities and clock into
 // the resume command. Only NewBatchResumeCmd sets it; the default tree never
 // does.
@@ -806,60 +741,4 @@ func batchResumeOutcomeError(res appbatch.LocalResumeResult) error {
 		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", res.State))
 	}
 	return nil
-}
-
-// queueRunEnvelope is the subset of the child `rush run --json` envelope the
-// queue runner consumes (see internal/app/app_run_result.go for the producer).
-type queueRunEnvelope struct {
-	SessionID  string `json:"session_id"`
-	ExitReason string `json:"exit_reason"`
-	// Quota diagnostics: provider-reported reset instant and a suggested
-	// resume command, present when the child hit a hard provider quota.
-	Error         string `json:"error"`
-	QuotaResetAt  string `json:"quota_reset_at"`
-	ResumeCommand string `json:"resume_command"`
-	Usage         struct {
-		DeltaTokens  int64   `json:"delta_tokens"`
-		DeltaCostUSD float64 `json:"delta_cost_usd"`
-		Session      *struct {
-			TotalTokens int64   `json:"total_tokens"`
-			CostUSD     float64 `json:"cost_usd"`
-		} `json:"session"`
-	} `json:"usage"`
-	// parseErr is non-nil only when decoding failed.
-	parseErr error
-}
-
-// decodeRunEnvelope decodes the child's full buffered stdout so large
-// final_text fields cannot hide usage fields later in the envelope.
-func decodeRunEnvelope(output []byte) (queueRunEnvelope, bool) {
-	var env queueRunEnvelope
-	if len(bytes.TrimSpace(output)) == 0 {
-		env.parseErr = fmt.Errorf("child stdout is empty")
-		return env, false
-	}
-	if jsonErr := json.Unmarshal(output, &env); jsonErr != nil {
-		env.parseErr = jsonErr
-		return env, false
-	}
-	return env, true
-}
-
-// appendScopeTaskArgs appends the stored write-scope flags to the spawned
-// rush run argv.
-func appendScopeTaskArgs(args []string, t queue.Task) []string {
-	for _, p := range t.WriteScopePatterns() {
-		if p != "" {
-			args = append(args, "--write-scope", p)
-		}
-	}
-	for _, p := range t.WriteDenyPatterns() {
-		if p != "" {
-			args = append(args, "--write-deny", p)
-		}
-	}
-	if t.ScopeRevert {
-		args = append(args, "--scope-revert")
-	}
-	return args
 }

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -691,6 +691,18 @@ func (app *App) installAgentFinalizationWiring() error {
 	return appbatch.InstallAgentFinalizationWiring(app.finalizationHost())
 }
 
+// attachVerifyRounds re-attaches the accumulated verify rounds to a freshly
+// produced turn result: every turn replaces l.final, so without this only
+// the last round would survive into the envelope (fork patch (verify)).
+// The rounds are copied into the new slice, never aliased, so a later turn
+// cannot mutate them.
+func (l *cliLoop) attachVerifyRounds(result *RunResult) {
+	if result == nil || len(l.verifyRoundsAll) == 0 || result.Verify != nil {
+		return
+	}
+	result.Verify = append(result.Verify, l.verifyRoundsAll...)
+}
+
 // verifyCloseStep is the `rush run --verify` hook of the close phase: it
 // runs BEFORE the reviewer pass, only when the agent's turn ended cleanly.
 // A passing round (or a skipped pass) returns (_, true) and the close phase
@@ -723,31 +735,39 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 	if !apprun.VerifyRoleEligible(l.overrides.ModelRole) {
 		return cliStepResult{}, true
 	}
-	if res, ended := l.scopeGuard(); ended {
-		return res, false
-	}
 	usageBefore := l.sessionUsage()
-	dir := l.env.Config.WorkingDir()
-	preVerify := review.ReadGitSnapshot(l.ctx, dir)
-	round, verifyErr := apprun.RunVerifyRound(l.ctx, *cfg, dir, l.verifyRoundsRun+1)
+	var (
+		entries   []apprun.VerifyRound
+		failed    bool
+		verifyErr error
+	)
+	l.scope.AroundVerify(l.ctx, func() {
+		entries, failed, verifyErr = apprun.RunVerifyRoundRows(l.ctx, *cfg, l.env.Config.WorkingDir(), l.verifyRoundsRun+1)
+	})
 	// A cancelled or deadline-expired run NEVER looks successful: the
 	// classification is checked before any other handling, including a
 	// lock error (a cancelled lock wait is a cancellation, not a failure).
-	if res, ended := l.verifyCanceledExit(usageBefore, &round); ended {
+	if res, ended := l.verifyCanceledExit(usageBefore, entries); ended {
 		return res, false
+	}
+	last := apprun.VerifyRound{Round: l.verifyRoundsRun + 1, RC: -1}
+	if len(entries) > 0 {
+		last = entries[len(entries)-1]
 	}
 	if verifyErr != nil {
 		// Fail-closed: the lock could not be acquired within the wait (or
 		// another setup error hit) — the run ends verify_failed with the
 		// reason in the verify entry, never as a survived warning.
-		round.Tail = verifyErr.Error()
-		l.recordVerifyRound(round)
-		verifyFail := fmt.Errorf("verify command failed after %d round(s): %s: lock: %v", l.verifyRoundsRun, cfg.Command, verifyErr)
+		if len(entries) == 0 {
+			entries = []apprun.VerifyRound{last}
+		}
+		entries[len(entries)-1].Tail = verifyErr.Error()
+		l.recordVerifyRounds(entries)
+		verifyFail := apprun.VerifyLockError(*cfg, l.verifyRoundsRun, entries[len(entries)-1], verifyErr)
 		final, exitErr := l.exit(verifyFail, "verify_failed")
 		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
 	}
-	l.recordVerifyRound(round)
-	l.recordVerifyChanges(preVerify, review.ReadGitSnapshot(l.ctx, dir))
+	l.recordVerifyRounds(entries)
 	if res, ended := l.scopeGuard(); ended {
 		return res, false
 	}
@@ -757,16 +777,18 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 		final, exitErr := l.exitPrecheck(stopErr)
 		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
 	}
-	if round.RC == 0 {
+	if !failed {
 		return cliStepResult{}, true
 	}
+	// The first failing row is the last executed entry.
+	failing := entries[len(entries)-1]
 	if l.verifyRoundsRun <= cfg.Rounds {
 		// A fix turn remains: the tail goes back into the SAME session
 		// as a new agent turn, then the loop verifies again.
-		l.prompt, l.continueSessionID, l.useLast = apprun.VerifyFixPrompt(*cfg, round), l.sessionID, false
+		l.prompt, l.continueSessionID, l.useLast = apprun.VerifyFixPrompt(*cfg, failing), l.sessionID, false
 		return cliStepResult{ev: evVerifyFix}, false
 	}
-	verifyFail := fmt.Errorf("verify command failed after %d round(s): %s", l.verifyRoundsRun, cfg.Command)
+	verifyFail := apprun.VerifyFailureError(*cfg, l.verifyRoundsRun, failing)
 	if l.final != nil {
 		l.final.ExitReason = "verify_failed"
 		l.final.Error = verifyFail.Error()
@@ -783,13 +805,13 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 // branch: the round's usage deltas are kept). The partial round (RC -1), if
 // one came back, stays in the envelope; a success is never invented. Returns
 // ended=false when the ctx is still alive.
-func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, round *apprun.VerifyRound) (cliStepResult, bool) {
+func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, entries []apprun.VerifyRound) (cliStepResult, bool) {
 	ctxErr := l.ctx.Err()
 	if ctxErr == nil {
 		return cliStepResult{}, false
 	}
-	if round != nil {
-		l.recordVerifyRound(*round)
+	if len(entries) > 0 {
+		l.recordVerifyRounds(entries)
 	}
 	if errors.Is(ctxErr, context.DeadlineExceeded) {
 		final, timeoutErr := classifyRunTimeout(l.ctx, l.final, ctxErr, l.sessionID, l.resumeRole())
@@ -802,66 +824,59 @@ func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, round *apprun.Verify
 	return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
 }
 
-// recordVerifyRound keeps a round (a completed one or the interrupted
-// partial) in the loop's accumulated list and the current envelope: every
-// turn replaces l.final, and attachVerifyRounds carries the list forward.
-// scopeGuard checks the run's write scope against the working tree. It
-// returns ended=true when the run must exit with exit_reason scope_violation.
+// scopeGuard ends the run with exit_reason scope_violation when the worktree
+// changed outside the write scope.
 func (l *cliLoop) scopeGuard() (cliStepResult, bool) {
-	if l.writeScope == nil || l.final == nil {
+	if l.scope == nil || l.final == nil {
 		return cliStepResult{}, false
 	}
 	reportCtx, cancel := review.DetachedReportContext(l.ctx)
 	defer cancel()
-	violations := apprun.RunScopeCheck(reportCtx, l.writeScope, l.changedFiles, l.env.Sessions(), l.env.Messages(), l.sessionID, l.started, l.verifyChanged)
-	if len(violations) == 0 {
+	err := l.checkScope(reportCtx)
+	if err == nil {
 		return cliStepResult{}, false
 	}
-	return l.scopeViolationStep(reportCtx, violations)
-}
-
-func (l *cliLoop) scopeViolationStep(ctx context.Context, violations []writescope.Violation) (cliStepResult, bool) {
-	l.scopeViolated = true
-	var reverted []string
-	var refused []writescope.RevertRefusal
-	if l.scopeRevert {
-		reverted, refused = apprun.RevertScopeViolations(ctx, l.changedFiles, violations)
-	}
-	err := apprun.ApplyScopeViolations(l.final, violations, reverted, refused)
 	final, exitErr := l.exit(err, "scope_violation")
 	return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
 }
 
-// finishScopeGuard is the final safety net for exits that bypassed the
-// close phase: it checks the already-attached envelope fields.
-func (l *cliLoop) finishScopeGuard(ctx context.Context) error {
-	if l.writeScope == nil || l.final == nil || l.scopeViolated {
+// checkScope reports a write-scope violation once: on the envelope and as the
+// returned error. A worktree that cannot be compared (not a git repository,
+// git failed) is a warning, never a silent pass.
+func (l *cliLoop) checkScope(ctx context.Context) error {
+	if l.scope == nil || l.final == nil || l.scopeViolated {
 		return nil
 	}
-	violations := apprun.ScopeViolationsFromEnvelope(l.writeScope, l.final, l.verifyChanged)
+	violations, err := l.scope.Check(ctx)
+	if err != nil {
+		warning := "write scope: changes made outside the file tools were NOT checked: " + err.Error()
+		if !slices.Contains(l.final.Warnings, warning) {
+			l.final.Warnings = append(l.final.Warnings, warning)
+		}
+		return nil
+	}
 	if len(violations) == 0 {
 		return nil
 	}
 	l.scopeViolated = true
 	var reverted []string
 	var refused []writescope.RevertRefusal
-	if l.scopeRevert {
-		reverted, refused = apprun.RevertScopeViolations(ctx, l.changedFiles, violations)
+	if l.overrides.ScopeRevert {
+		reverted, refused = l.scope.Revert(ctx, violations)
 	}
 	return apprun.ApplyScopeViolations(l.final, violations, reverted, refused)
 }
 
-// recordVerifyChanges marks paths changed between the pre- and post-round
-// snapshots as verify-made, so the scope check excludes them unless a deny
-// glob matches.
-func (l *cliLoop) recordVerifyChanges(pre, post review.GitSnapshot) {
-	if l.writeScope == nil || !pre.OK || !post.OK {
+// recordVerifyRounds keeps the round's entries (completed or the interrupted
+// partial) in the loop's accumulated list and the current envelope: every
+// turn replaces l.final, and attachVerifyRounds carries the list forward.
+func (l *cliLoop) recordVerifyRounds(entries []apprun.VerifyRound) {
+	if len(entries) == 0 {
 		return
 	}
-	if l.verifyChanged == nil {
-		l.verifyChanged = map[string]bool{}
-	}
-	for _, p := range review.ChangedDuringRun(pre, post) {
-		l.verifyChanged[filepath.ToSlash(p)] = true
+	l.verifyRoundsRun++
+	l.verifyRoundsAll = append(l.verifyRoundsAll, entries...)
+	if l.final != nil {
+		l.final.Verify = append(l.final.Verify, entries...)
 	}
 }

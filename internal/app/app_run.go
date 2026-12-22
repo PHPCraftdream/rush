@@ -1,9 +1,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"slices"
 	"strings"
@@ -844,22 +847,24 @@ func resolveRunRole(env RunEnv, overrides *RunOverrides) error {
 	return nil
 }
 
-// attachVerifyRounds re-attaches the accumulated verify rounds to a freshly
-// produced turn result: every turn replaces l.final, so without this only
-// the last round would survive into the envelope (fork patch (verify)).
-// The rounds are copied into the new slice, never aliased, so a later turn
-// cannot mutate them.
-func (l *cliLoop) attachVerifyRounds(result *RunResult) {
-	if result == nil || len(l.verifyRoundsAll) == 0 || result.Verify != nil {
-		return
+// flushLoopExit renders final's envelope through output exactly the way the
+// loop's normal "scope closed" exit always did: every exit from the loop --
+// refusal give-up, ctx cancellation, a wait error, a stuck debt, or the
+// ordinary scope-closed end -- flushes a REAL prior turn's terse text or JSON
+// envelope through the SAME path. final == nil is a no-op.
+func flushLoopExit(output io.Writer, mode RunMode, final *RunResult, lastBuffered *bytes.Buffer) error {
+	if final == nil {
+		return nil
 	}
-	result.Verify = append(result.Verify, l.verifyRoundsAll...)
-}
-
-func (l *cliLoop) recordVerifyRound(round apprun.VerifyRound) {
-	l.verifyRoundsRun++
-	l.verifyRoundsAll = append(l.verifyRoundsAll, round)
-	if l.final != nil {
-		l.final.Verify = append(l.final.Verify, round)
+	switch mode {
+	case RunModeTerse:
+		if _, err := io.Copy(output, lastBuffered); err != nil {
+			return err
+		}
+	case RunModeJSON:
+		if err := json.NewEncoder(output).Encode(final); err != nil {
+			return fmt.Errorf("failed to encode JSON result: %w", err)
+		}
 	}
+	return nil
 }

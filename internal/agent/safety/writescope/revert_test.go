@@ -53,7 +53,7 @@ func TestRevertTrackedRestoredToHEAD(t *testing.T) {
 	tracked := filepath.Join(root, "tracked.txt")
 	require.NoError(t, os.WriteFile(tracked, []byte("changed\n"), 0o600))
 
-	reverted, refused := Revert(ctx, root, []Violation{
+	reverted, refused := Revert(ctx, root, "HEAD", []Violation{
 		{Path: "tracked.txt", Status: "modified"},
 	}, nil)
 
@@ -75,7 +75,7 @@ func TestRevertUntrackedRemoved(t *testing.T) {
 	added := filepath.Join(root, "added.txt")
 	require.NoError(t, os.WriteFile(added, []byte("new\n"), 0o600))
 
-	reverted, refused := Revert(ctx, root, []Violation{
+	reverted, refused := Revert(ctx, root, "HEAD", []Violation{
 		{Path: "added.txt", Status: "added"},
 	}, nil)
 
@@ -93,7 +93,7 @@ func TestRevertUntrackedDeletionNotReverted(t *testing.T) {
 
 	root := initRepo(t, t.TempDir())
 
-	reverted, refused := Revert(ctx, root, []Violation{
+	reverted, refused := Revert(ctx, root, "HEAD", []Violation{
 		{Path: "gone.txt", Status: "deleted"},
 	}, nil)
 
@@ -111,7 +111,7 @@ func TestRevertPreDirtyRefused(t *testing.T) {
 	tracked := filepath.Join(root, "tracked.txt")
 	require.NoError(t, os.WriteFile(tracked, []byte("dirty\n"), 0o600))
 
-	reverted, refused := Revert(ctx, root, []Violation{
+	reverted, refused := Revert(ctx, root, "HEAD", []Violation{
 		{Path: "tracked.txt", Status: "modified"},
 	}, map[string]bool{"tracked.txt": true})
 
@@ -136,7 +136,7 @@ func TestRevertEscapeRefused(t *testing.T) {
 
 	root := initRepo(t, t.TempDir())
 
-	reverted, refused := Revert(ctx, root, []Violation{
+	reverted, refused := Revert(ctx, root, "HEAD", []Violation{
 		{Path: "../escaped.txt", Status: "modified"},
 	}, nil)
 
@@ -155,7 +155,7 @@ func TestRevertDeduplicatesPaths(t *testing.T) {
 	added := filepath.Join(root, "added.txt")
 	require.NoError(t, os.WriteFile(added, []byte("new\n"), 0o600))
 
-	reverted, refused := Revert(ctx, root, []Violation{
+	reverted, refused := Revert(ctx, root, "HEAD", []Violation{
 		{Path: "added.txt", Status: "added"},
 		{Path: "./added.txt", Status: "added"},
 	}, nil)
