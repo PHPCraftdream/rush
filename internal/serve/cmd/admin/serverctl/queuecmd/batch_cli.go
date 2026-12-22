@@ -699,9 +699,10 @@ func newBatchResumeCmd() *cobra.Command {
 		RunE:         batchResume,
 		SilenceUsage: true,
 		Long: `Continue a paused durable batch in this process: answered questions are
-delivered to the original sub-agents and the batch runs on. Run it from the
-workspace and data directory of the batch. A process never resumes a root it
-paused itself.
+delivered to the original sub-agents and the batch runs on. A step whose
+question passed its deadline ends as timed out and the batch runs on by its
+ordinary rules. Run it from the workspace and data directory of the batch. A
+process never resumes a root it paused itself.
 
 Exit codes: 0 completed, 1 ended without completing or refused, 3 denied,
 6 paused again (a question waits), 7 stale question, 8 resuming is
@@ -727,13 +728,14 @@ func NewBatchResumeCmd(result *batchResumeFixtureResult) *cobra.Command {
 
 // batchResumeResult is the JSON shape of one resume: finished renders the
 // same root/owner/state/leaves object as batch run (questions omitted);
-// paused/expired adds the local question projection.
+// paused adds the local question projection.
 type batchResumeResult struct {
 	RootID         string                   `json:"root_id"`
 	OwnerSessionID string                   `json:"owner_session_id"`
 	State          string                   `json:"state"`
 	Leaves         []batchRunLeafResult     `json:"leaves"`
 	Questions      []appbatch.LocalQuestion `json:"questions,omitempty"`
+	UnusedAnswers  []string                 `json:"unused_answers,omitempty"`
 }
 
 // batchResumeError maps the typed appbatch resume refusal onto the command
@@ -792,8 +794,8 @@ func batchResume(cmd *cobra.Command, args []string) error {
 }
 
 // renderBatchResume prints the resume result: finished renders the batch
-// run lines (root/state + leaf lines); paused/expired also prints the local
-// question projection and the answer hint for each actionable question.
+// run lines (root/state + leaf lines); paused also prints the local question
+// projection and the answer hint for each actionable question.
 func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error {
 	out := batchResumeResult{
 		RootID:         res.Root,
@@ -801,6 +803,7 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 		State:          string(res.State),
 		Leaves:         batchLeafResults(res.Nodes, res.Outputs, res.Statuses),
 		Questions:      res.Questions,
+		UnusedAnswers:  res.UnusedAnswers,
 	}
 	if j, _ := cmd.Flags().GetBool("json"); j {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
@@ -815,6 +818,12 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 	}
 	for _, line := range batchShowQuestionLines(out.Questions) {
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", line); err != nil {
+			return err
+		}
+	}
+	for _, node := range out.UnusedAnswers {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(),
+			"unused answer: node=%s was accepted but can no longer be delivered; it is kept\n", node); err != nil {
 			return err
 		}
 	}
@@ -837,18 +846,15 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 }
 
 // batchResumeOutcomeError maps the typed resume outcome onto the exit codes:
-// paused is 6, an expired or non-completed root is the incomplete error, and
-// a completed root is success.
+// paused is 6, a non-completed root is the incomplete error, and a completed
+// root is success.
 func batchResumeOutcomeError(res appbatch.LocalResumeResult) error {
-	switch res.Outcome {
-	case appbatch.LocalResumePaused:
+	if res.Outcome == appbatch.LocalResumePaused {
 		reason := "paused: batch " + res.Root + " awaits an answer"
 		if res.Answered {
 			reason = "paused: batch " + res.Root + " is answered and awaits resume"
 		}
 		return &batchQuestionsError{reason: reason, code: 6}
-	case appbatch.LocalResumeExpired:
-		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", res.State))
 	}
 	if res.State != jobbatch.StateCompleted {
 		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", res.State))

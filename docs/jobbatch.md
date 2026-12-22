@@ -145,12 +145,14 @@ rush batch resume <root-id>        # exit 0 when completed, 6 when a question wa
 
 - `run` waits until every unfinished task that started waits for an answer, then pauses the root and exits 6. A sequential step that has not started does not block the pause; it starts in the resuming process.
 - `answer` only stores the answer. Nothing runs until `resume`, which continues the original sub-agent with that answer as the result of its `ask_question` call. An answer that arrives while the asking turn is still stopping is consumed by `run` itself.
+- A question that passed its deadline ends its step as timed out (`question_expired`), as in a live process, and `resume` runs the rest of the batch by its ordinary rules: later sequential steps and `on_fail`, `needs` and `if`, the root result and exit code. `continue_on_error` does not cover this timeout. The same applies to a question whose deadline passes while `resume` is running. A root nobody resumes stays as it was until maintenance expires it.
+- An accepted answer is not bound by the question deadline: it can be delivered for 72 hours after it was accepted (less if the step's own deadline is earlier). After that the step ends as timed out too, `resume` prints `unused answer: node=<id>` (`unused_answers` with `--json`), and the answer stays stored.
 - `resume` runs in a new process (a process never resumes a root it paused itself), from the same workspace and data directory, and approves the tools of the batch's session as `run` does.
 - The answer belongs to the local operator. Agents cannot run `answer` or `resume`: the sub-agent guard refuses every `rush` command they are not explicitly allowed.
 - Only a task's own agent can ask, at delegation depth 1, with a step that calls nothing else, and only if it has `ask_question`. In a durable batch it has it with or without a configured `worker` model; without one it stays read-only. A tool disabled by `disabled_tools` stays disabled, and a role that does not allow it cannot ask.
 - No model turn of the owner session starts for a question or a completion of a durable batch.
 - Exit codes: 3 denied, 6 paused, 7 stale or conflicting question, 8 the batch cannot be saved or resumed (`unavailable: <reason>`, refused before the batch is created).
-- Limits: a custom disk provider or a changed set of tool names refuses a resume; a question expires after 24 hours; a root paused for 7 days is expired by maintenance. There is no writer version fence against older Rush binaries sharing the data directory.
+- Limits: a custom disk provider or a changed set of tool names refuses a resume; a question expires 24 hours after it was asked; a root paused for 7 days is expired by maintenance. There is no writer version fence against older Rush binaries sharing the data directory.
 
 ## Layout and ownership
 
