@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
@@ -436,6 +437,10 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 			if it.ID == nil && it.Needs == nil && it.If == nil && !it.ContinueOnError {
 				continue
 			}
+			outputs := ""
+			if it.Outputs != nil {
+				outputs, _ = logic.ParseOutputs(it.Outputs) // Build validated it.
+			}
 			name := ""
 			if it.ID != nil {
 				name = *it.ID
@@ -451,9 +456,14 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 				src := *it.If
 				row.IfSource = &src
 			}
-			defs = append(defs, row.InFamily(it.family))
+			defs = append(defs, row.InFamily(it.family).WithValues(outputs, ""))
 		}
 	}
 	walk(raw.Items, root)
+	if raw.Inputs != nil {
+		inputs, _ := logic.ParseInputs(raw.Inputs)
+		row := db.BatchLogicDefinitionRow{NodeID: root, NeedsJSON: "[]", DefinitionVersion: db.BatchLogicDefinitionVersion(false, false)}
+		defs = append(defs, row.WithValues("", inputs))
+	}
 	return defs
 }

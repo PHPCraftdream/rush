@@ -187,6 +187,8 @@ type LogicDefinitionRecord struct {
 	Family string
 	// ContinueOnError and ExportsAnswer are the leaf's declarations.
 	ContinueOnError, ExportsAnswer bool
+	// Outputs is a producer's declaration; Inputs belongs to the root's record.
+	Outputs, Inputs string
 }
 
 // LogicDecisionRecord is the durable snapshot of one closed decision: the
@@ -242,6 +244,8 @@ type TaskSpec struct {
 	ContinueOnError bool `json:"continue_on_error,omitempty"`
 	// ExportsAnswer lets consumers read the leaf's answered question.
 	ExportsAnswer bool `json:"exports_answer,omitempty"`
+	// Outputs is the canonical declaration of what a success publishes.
+	Outputs string `json:"outputs,omitempty"`
 
 	// logic is the internal decision definition; nil for legacy leaves. It
 	// is never serialized and never part of any view.
@@ -255,8 +259,10 @@ type BatchSpec struct {
 	Notify      Notify `json:"notify,omitempty"`
 	MaxParallel int    `json:"max_parallel,omitempty"` // 0: no cap of its own.
 	// Resumable is a dormant intake declaration; it only participates in spec hashes.
-	Resumable bool   `json:"resumable,omitempty"`
-	Items     []Spec `json:"items,omitempty"`
+	Resumable bool `json:"resumable,omitempty"`
+	// Inputs is the canonical immutable inputs object; root batches only.
+	Inputs string `json:"inputs,omitempty"`
+	Items  []Spec `json:"items,omitempty"`
 }
 
 // Spec is exactly one of a task or a batch.
@@ -801,6 +807,9 @@ type Result struct {
 	// Fault marks an interruption, timeout or host fault reported as failed:
 	// continue_on_error never covers it. Never serialized.
 	Fault bool `json:"-"`
+	// Facts are the adapter's typed, non-secret facts, apart from Details; on a
+	// committed settlement, the outputs the Engine published.
+	Facts string `json:"facts,omitempty"`
 }
 
 // Launch is one admission attempt of a leaf. It is read-only shared data: an

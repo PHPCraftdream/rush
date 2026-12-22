@@ -108,7 +108,7 @@ func needResult(rows []*treeNode) (logic.StatusValue, bool) {
 // immutably from the compiled Program.
 func logicItemOf(n *treeNode) logic.Item {
 	it := logic.Item{Name: n.logic.Name, Needs: n.logic.Needs, Path: string(n.view.ID) + ".if"}
-	it.ExportsAnswer, it.Family = n.task.ExportsAnswer, n.logic.Family
+	it.ExportsAnswer, it.Family, it.Outputs = n.task.ExportsAnswer, n.logic.Family, n.task.Outputs
 	if src, ok := n.logic.Program.Source(); ok {
 		it.If = &src
 	}
@@ -237,17 +237,12 @@ func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 	// (committed plus staged in this still-validating event) minus this
 	// parent's previous graph (the complete set is re-bound below), so each
 	// definition is charged exactly once against logic.MaxDefinitionBytes.
-	graph, err := logic.Bind(items, root.logicBytes+e.defBytesPending-prev)
+	graph, err := logic.BindWith(items, root.logicBytes+e.defBytesPending-prev, root.inputs)
 	if err == nil {
 		for j := range members {
 			i := memberAt[j]
 			def := members[j].logic
-			if def.Program == nil && len(def.Needs) > 0 {
-				def.Program, err = logic.CompileGuard(nil, items[i].Path, def.Needs)
-			}
-			if err != nil {
-				break
-			}
+			def.Program = def.Program.Bound(graph.Programs[i]) // Typed against the whole scope.
 			if !def.Program.MatchesNeeds(def.Needs) {
 				err = errProgramNeedsMismatch
 				break
@@ -743,9 +738,9 @@ func logicRoot(n *treeNode) *treeNode {
 // mutation of the returned Transition can never alias engine memory or
 // change what persistence stores.
 func logicRecordOf(n *treeNode) LogicDefinitionRecord {
-	rec := LogicDefinitionRecord{Root: n.view.Root, Node: n.view.ID, ContinueOnError: n.task.ContinueOnError, ExportsAnswer: n.task.ExportsAnswer}
+	rec := declarationRecord(n)
 	if n.logic == nil {
-		return rec // Tolerance alone: no name, needs or predicate.
+		return rec // Tolerance or root inputs alone: no name, needs or predicate.
 	}
 	rec.Name, rec.Family = n.logic.Name, n.logic.Family.Encode()
 	if n.logic.Needs != nil {
@@ -766,8 +761,8 @@ func installLogicRecords(n *treeNode, t *coreTransition) {
 	t.Logic.Created = append(t.Logic.Created, LogicCreatedNode{
 		Root: n.view.Root, Node: n.view.ID, Parent: n.view.Parent, Ordinal: n.view.Ordinal,
 	})
-	// A tolerance declaration persists with the logic rows: resume reads it.
-	declares := n.logic != nil || n.task != nil && n.task.ContinueOnError
+	// Tolerance and root inputs persist with the logic rows: resume reads them.
+	declares := n.logic != nil || n.inputs != "" || n.task != nil && n.task.ContinueOnError
 	if declares {
 		t.Logic.Definitions = append(t.Logic.Definitions, logicRecordOf(n))
 	}
@@ -812,7 +807,7 @@ func (e *Engine) decideLeaf(n *treeNode, t *coreTransition) bool {
 		}
 		input[need] = status
 	}
-	program := n.logic.Program.WithAnswers(sealedAnswers(n))
+	program := n.logic.Program.WithAnswers(sealedAnswers(n)).WithOutputs(publishedOutputs(n))
 	var d logic.Decision
 	if e.decisions != nil && e.decisions.budget > 0 {
 		d = program.EvaluateWithBudget(input, e.decisions.budget)
