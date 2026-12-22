@@ -34,6 +34,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions"
+	wait "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/wait"
 	"github.com/PHPCraftdream/rush/internal/serve/ops/verify"
 	"github.com/PHPCraftdream/rush/internal/serve/server/server"
 	rushweb "github.com/PHPCraftdream/rush/web"
@@ -274,6 +275,7 @@ authenticate — it is never transmitted as part of the URL.
 		tokensCmd,
 		apiCmd,
 		sessions.NewSessionsCmd(),
+		wait.NewWaitCmd(),
 		serveCmd,
 		models.NewModelsCmd(),
 		ping.NewPingCmd(),
