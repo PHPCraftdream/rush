@@ -384,7 +384,8 @@ jobs:
     needs: plan
     # Full tier only: the affected (quick) tier never runs the browser suite.
     if: (github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci') && needs.plan.outputs.heavy_allowed == 'true' && needs.plan.outputs.mode == 'full'
-    runs-on: ubuntu-latest
+    # The locked Playwright has no browsers for ubuntu 26.04 (ubuntu-latest).
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
