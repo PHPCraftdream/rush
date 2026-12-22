@@ -168,6 +168,11 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 		if err != nil {
 			return nil, err
 		}
+		for _, ref := range p.AnswerRefs() {
+			if !cloned[index[ref]].ExportsAnswer {
+				return nil, diag("answer_not_exported", cloned[i].Path+".if", "answers."+ref, 0)
+			}
+		}
 		programs[i] = p
 	}
 

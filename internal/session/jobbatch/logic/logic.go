@@ -24,6 +24,9 @@ const (
 	MaxIdentifierLength = 64
 	logicVersion        = 1
 
+	// ReasonAnswerMissing skips a gate that reads an answer nobody gave.
+	ReasonAnswerMissing = "answer_missing"
+
 	// maxEvalWork is the design's per-evaluation budget (§5): every visited
 	// AST node and every UTF-8 byte inspected or compared is charged. The
 	// later dynamic-data work dimensions (JSON decode, output/answer byte
@@ -100,6 +103,8 @@ type Item struct {
 	Inputs     bool
 	Outputs    bool
 	Exports    bool
+	// ExportsAnswer lets consumers read this item as answers.<Name>.
+	ExportsAnswer bool
 }
 
 // Edge is one normalized, deduplicated dependency edge.
@@ -188,6 +193,29 @@ type Program struct {
 	implicit  bool // implicit success guard applies
 	path      string
 	source    string // original predicate source; empty for implicit guards
+
+	answerRefs []string
+	answers    map[string]string // Bound by WithAnswers.
+	unreadable bool
+}
+
+// AnswerRefs lists the producers the predicate reads as answers.<id>.
+func (p *Program) AnswerRefs() []string {
+	if p == nil {
+		return nil
+	}
+	return append([]string(nil), p.answerRefs...)
+}
+
+// WithAnswers returns a copy evaluated against these answers. A read error
+// makes the evaluation a decision error, never a missing answer.
+func (p *Program) WithAnswers(answers map[string]string, readErr error) *Program {
+	if p == nil || len(p.answerRefs) == 0 {
+		return p
+	}
+	c := *p
+	c.answers, c.unreadable = answers, readErr != nil
+	return &c
 }
 
 // Outcome is the result of one evaluation against supplied statuses.
@@ -223,7 +251,7 @@ const (
 type Decision struct {
 	Outcome Outcome
 	Value   bool
-	Reason  string // needs_pending, needs_not_successful, condition_false, condition_error
+	Reason  string // needs_pending, needs_not_successful, answer_missing, condition_false, condition_error
 	Err     error
 }
 
@@ -277,7 +305,7 @@ func Compile(source, path string, needs []string) (*Program, error) {
 	if root.kind != Bool {
 		return nil, diag("type_boolean_required", path, "", root.offset)
 	}
-	return &Program{root: root, needs: append([]string(nil), needs...), hasStatus: p.hasStatus, path: path, source: source}, nil
+	return &Program{root: root, needs: append([]string(nil), needs...), hasStatus: p.hasStatus, path: path, source: source, answerRefs: p.answerRefs}, nil
 }
 
 // Source returns the original, immutable predicate source when the program

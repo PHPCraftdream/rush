@@ -37,6 +37,9 @@ type BatchExternalSpec struct {
 	ContinueOnError bool `json:"continue_on_error,omitempty"`
 	// Timeout is the leaf-only duration string, e.g. "45s".
 	Timeout *string `json:"timeout,omitempty"`
+	// ExportsAnswer is the leaf-only declaration of an `agent` step with an
+	// `id` whose answered question later steps may read.
+	ExportsAnswer bool `json:"exports_answer,omitempty"`
 	// Resumable is a dormant root-level mode declaration. The walker accepts
 	// it only at the top-level batch root; specAt stamps it only there.
 	Resumable bool `json:"resumable,omitempty"`
@@ -102,6 +105,15 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 			return jobbatch.Spec{}, err
 		}
 		base.ContinueOnError = x.ContinueOnError
+		if x.ExportsAnswer {
+			switch {
+			case x.Tool != agentToolName:
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: "exports_answer", Feature: "exports_answer"}
+			case x.ID == nil:
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "missing_id", Path: "id", Feature: "exports_answer"}
+			}
+			base.ExportsAnswer = true
+		}
 		if x.Timeout != nil {
 			timeout, code := parseLeafTimeout(*x.Timeout)
 			if code != "" {
@@ -126,7 +138,7 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 				return jobbatch.Spec{}, err
 			}
 			leafSpec.Task.Payload, leafSpec.Task.ContinueOnError = base.Payload, base.ContinueOnError
-			leafSpec.Task.Timeout = base.Timeout
+			leafSpec.Task.Timeout, leafSpec.Task.ExportsAnswer = base.Timeout, base.ExportsAnswer
 			return leafSpec, nil
 		}
 		return jobbatch.Spec{Task: base}, nil
@@ -200,7 +212,8 @@ func ParseBatchExternalSpecJSONWithAgentDepthAndLogic(raw []byte, trusted int) (
 }
 
 func parseBatchExternalSpecJSON(raw []byte, withTrustedDepth bool, trusted int, allowLogic bool) (jobbatch.Spec, error) {
-	if err := rejectUnavailableExternalFields(raw, allowLogic); err != nil {
+	// The served entry carries a trusted depth and has no answer route yet.
+	if err := rejectUnavailableExternalFields(raw, allowLogic, allowLogic && !withTrustedDepth); err != nil {
 		return jobbatch.Spec{}, err
 	}
 	var input BatchExternalSpec

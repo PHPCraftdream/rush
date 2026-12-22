@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 )
 
@@ -323,6 +324,11 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 		if ev.Spec.Batch == nil || ev.Spec.Task != nil {
 			return nil, nil, fmt.Errorf("%w: root must be batch", ErrInvalidSpec)
 		}
+		if ev.Stamp == nil { // Only a durable submit can receive an answer.
+			if err := RequireNoExportedAnswer(ev.Spec, ""); err != nil {
+				return nil, nil, err
+			}
+		}
 		count := 0
 		root, err := e.build(ev.Spec, ev.Root, nil, 0, 1, &count)
 		if err != nil {
@@ -359,6 +365,9 @@ func (e *Engine) validate(ev Event) ([]*treeNode, *treeNode, error) {
 		staged := make([]*treeNode, 0, len(ev.Items))
 		direct, subtree := false, false
 		for i, spec := range ev.Items {
+			if err := RequireNoExportedAnswer(spec, fmt.Sprintf("items[%d]", i)); err != nil {
+				return nil, nil, err // Add never creates an export.
+			}
 			ordinal := len(n.children) + i + 1
 			child, err := e.build(spec, ID(fmt.Sprintf("%s.%d", id, ordinal)), n, ordinal, n.depth+1, &count)
 			if err != nil {
@@ -446,7 +455,8 @@ type treeNode struct {
 	logicGraph            *logicGraph
 	park                  *park.Attempt // PARK lane question phase; nil without park events.
 	parkCause             Cause
-	parkResume            bool // C accepted; awaits ordered admission.
+	answer                *sealedAnswer // A finished exporter's value, read by the owner.
+	parkResume            bool          // C accepted; awaits ordered admission.
 	logicNames            map[string]*treeNode
 	logicMembers          []*treeNode
 	logicMemberAt         []int       // logicMembers[j] -> graph item index (built per bind, immutable)
@@ -646,6 +656,26 @@ func (e *Engine) settle(n *treeNode, t *coreTransition) {
 	if n.parent == nil {
 		t.SettledRoots = append(t.SettledRoots, Summary{Root: n.view.ID, State: state, Counts: e.counts(n), Sequence: e.sequence})
 	}
+}
+
+// RequireNoExportedAnswer refuses a spec that declares exports_answer where no
+// answer can arrive; path names the spec inside its document.
+func RequireNoExportedAnswer(s Spec, path string) error {
+	if s.Task != nil && s.Task.ExportsAnswer {
+		return fmt.Errorf("%w: %w", ErrInvalidSpec, &logic.Diagnostic{Code: "no_answer_route", Path: path, Feature: "exports_answer"})
+	}
+	if s.Batch != nil {
+		for i, item := range s.Batch.Items {
+			child := fmt.Sprintf("items[%d]", i)
+			if path != "" {
+				child = path + "." + child
+			}
+			if err := RequireNoExportedAnswer(item, child); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (e *Engine) releaseUnit(n *treeNode) { e.active--; e.groups[n.task.Group]-- }

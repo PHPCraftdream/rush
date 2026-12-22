@@ -426,7 +426,7 @@ func batchCommitLogicRows(t *jobbatch.Transition) (*batchLogicRows, error) {
 		rows.defRoots = append(rows.defRoots, d.Root)
 		rows.Definitions = append(rows.Definitions, db.BatchLogicDefinitionRow{
 			NodeID: string(d.Node), Name: d.Name, NeedsJSON: needs,
-			IfSource: ifSource, DefinitionVersion: db.BatchLogicDefinitionVersion(d.ContinueOnError),
+			IfSource: ifSource, DefinitionVersion: db.BatchLogicDefinitionVersion(d.ContinueOnError, d.ExportsAnswer),
 		})
 	}
 	for _, d := range t.Logic.Decisions {

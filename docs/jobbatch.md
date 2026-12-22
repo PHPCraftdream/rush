@@ -55,6 +55,18 @@ The deadline is absolute from the first start. A question published by the leaf 
 
 An external leaf that declares `timeout` runs `bash` and `run_command` without their own wall and idle limits. The model tools' item timers are unchanged.
 
+## Answers in `if` (`exports_answer`)
+
+The spec is in [batch spec formats](batch-spec-formats.md#a-later-step-on-a-persons-answer-exports_answer-answersid). Where the value lives and when it is read:
+
+- The declaration is stored in `batch_logic_definitions` as `definition_version` 3, or 4 with `continue_on_error`. An older binary refuses to adopt such a root. No migration was needed.
+- The question asked with `answer_id` stores it in `batch_questions.export_id`, once per (root, parent, id). The accepted text stays in `batch_answers`; only that question's answer is ever exported.
+- The Runner reads the value when the exporting leaf settles, and again for finished exporters when it adopts a root. It counts only an answer the leaf's child session consumed. A failed read at adoption refuses the resume; at settlement it fails the dependant.
+- The value is held in memory only. Node rows, decisions, notices, events and views carry the reason code (`answer_missing`, `condition_false`), never the answer. The predicate source, with its literals, is stored like any other `if`.
+- A submit without the durable admission stamp refuses the declaration, and so does Add. An Add fragment may read an export that already exists.
+
+A process that dies while the asking step continues leaves that step interrupted by the ordinary recovery rules; nothing is decided from the accepted answer alone.
+
 ## Durable question receipts
 
 Question controls consult the durable resume ledger before ordinary inject, await, or resume/new-generation actions. Child-addressed controls (model and CLI `sessions inject`, inject_agent with or without interrupt, `resume_session_id`) use exact child scoping, while `await_tasks` uses owner scoping for its own children. A waiting/answered row or an answer without a consumed-message receipt blocks those actions, even if notices are absent or stale; unreadable ledger state refuses. Read-only inspect reports the durable hold as `awaiting_answer`, and finalization treats an outstanding durable question as a held-question pause (unreadable state fails closed before sealing); neither claims to answer it. The exact parked-question answer path and the legacy held-notice bridge when no durable question row exists keep their existing behavior.

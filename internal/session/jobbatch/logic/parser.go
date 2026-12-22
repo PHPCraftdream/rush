@@ -1,6 +1,7 @@
 package logic
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -48,6 +49,7 @@ type parser struct {
 	err                     error
 	needSet                 map[string]bool
 	hasStatus               bool
+	answerRefs              []string // Distinct producers read as answers.<id>.
 }
 
 func isSpace(c byte) bool  { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
@@ -381,6 +383,8 @@ func (p *parser) parseEq(d int) *ast {
 func (p *parser) typeEq(off int, a, b *ast) {
 	x, y := a.kind, b.kind
 	switch {
+	case a.op == "answer" && b.op != "string", b.op == "answer" && a.op != "string":
+		p.fail(off, "type_answer_literal")
 	case x == Null || y == Null:
 		// Design: null equals null only; no cross-kind null comparisons.
 		if x != y {
@@ -492,9 +496,9 @@ func (p *parser) primary(d int) *ast {
 	}
 }
 
-// identifier handles calls and context paths. The P1 allowlist is the four
-// status calls and needs.<direct>.result; everything else is a typed static
-// failure with a distinct feature label.
+// identifier handles calls and context paths. The allowlist is the four
+// status calls, needs.<direct>.result and answers.<direct>; everything else is
+// a typed static failure with a distinct feature label.
 func (p *parser) identifier(d int) *ast {
 	if !p.enter(d) {
 		return nil
@@ -565,6 +569,9 @@ func (p *parser) identifier(d int) *ast {
 		p.fail(p.tok.off-len(prop)-1, "syntax_property")
 		return nil
 	}
+	if name == "answers" {
+		return p.answer(t, field)
+	}
 	feat, known := contextFeature(name)
 	if !known {
 		if p.err == nil {
@@ -618,6 +625,25 @@ func (p *parser) call(t token, name string, d int) *ast {
 			p.err = diag("unknown_function", p.path, name, t.off)
 		}
 	}
+	return n
+}
+
+// answer reads answers.<id>: one string of a direct need. Indexed, nested and
+// other forms stay unavailable.
+func (p *parser) answer(t token, id string) *ast {
+	if p.tok.kind == tDot || p.tok.kind == tLBracket {
+		p.err = diag("not_yet_available", p.path, "answers", t.off)
+		return nil
+	}
+	if !p.needSet[id] {
+		p.err = diag("unknown_need", p.path, "answers."+id, t.off)
+		return nil
+	}
+	if !slices.Contains(p.answerRefs, id) {
+		p.answerRefs = append(p.answerRefs, id)
+	}
+	n := p.node("answer", t.off)
+	n.name, n.kind = id, String
 	return n
 }
 

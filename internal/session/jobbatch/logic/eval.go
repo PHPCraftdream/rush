@@ -50,6 +50,7 @@ func terminal(s StatusValue) bool { return validStatus(string(s)) }
 // context directly with just statuses.
 type evalctx struct {
 	statuses map[string]StatusValue
+	answers  map[string]string
 	path     string
 	budget   int
 	work     int
@@ -136,6 +137,17 @@ func (p *Program) EvaluateWithBudget(statuses map[string]StatusValue, budget int
 	if p.root == nil {
 		return Decision{Outcome: Ready, Value: true}
 	}
+	// An absent answer never reaches the predicate: != would read it as true.
+	if p.unreadable {
+		err := diag("condition_error", c.path, "answers", 0)
+		return Decision{Outcome: DecisionError, Reason: "condition_error", Err: err}
+	}
+	for _, ref := range p.answerRefs {
+		if _, ok := p.answers[ref]; !ok {
+			return Decision{Outcome: Skip, Reason: ReasonAnswerMissing}
+		}
+	}
+	c.answers = p.answers
 	v, err := eval(p.root, c)
 	if err != nil {
 		return Decision{Outcome: DecisionError, Reason: "condition_error", Err: err}
@@ -199,6 +211,12 @@ func eval(a *ast, c *evalctx) (Value, error) {
 		return a.value, nil
 	case "need":
 		return evalNeed(a, c)
+	case "answer":
+		v, ok := c.answers[a.name]
+		if !ok || len(a.args) != 0 {
+			return Value{}, diag("condition_error", c.path, "answers."+a.name, a.offset)
+		}
+		return Value{Kind: String, String: v}, nil // Billed by the comparison.
 	case "!":
 		if len(a.args) != 1 {
 			return Value{}, diag("condition_error", c.path, "", a.offset)

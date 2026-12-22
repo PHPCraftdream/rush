@@ -272,8 +272,8 @@ func adoptSpec(n *NodeImage, defs map[string]Requirement) (jobbatch.Spec, error)
 }
 
 func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
-	tolerant := d.DefinitionVersion == db.BatchLogicContinueOnErrorVersion
-	if d.DefinitionVersion != 1 && !tolerant {
+	tolerant, exports, known := db.BatchLogicDefinitionFlags(d.DefinitionVersion)
+	if !known {
 		return jobbatch.Spec{}, fmt.Errorf("definition version %d", d.DefinitionVersion)
 	}
 	needs, err := db.BatchLogicDefinitionRow{NeedsJSON: d.NeedsJSON}.NeedsList()
@@ -291,7 +291,7 @@ func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
 			return jobbatch.Spec{}, err
 		}
 	}
-	spec.Task.ContinueOnError = tolerant
+	spec.Task.ContinueOnError, spec.Task.ExportsAnswer = tolerant, exports
 	return spec, nil
 }
 

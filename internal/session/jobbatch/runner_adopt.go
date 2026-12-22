@@ -172,6 +172,10 @@ func (r *Runner) importAdoptedOnLoop(image *AdoptedRoot) (*Batch, error) {
 	if err := r.validateAdopted(image); err != nil {
 		return nil, err
 	}
+	answers, err := r.readAdoptedAnswers(image)
+	if err != nil {
+		return nil, err
+	}
 	undo := r.engine.checkpoint()
 	priorSeq, hadSeq := r.rootSequences[image.RootID]
 	priorEpoch, hadEpoch := r.adoptEpochs[image.RootID]
@@ -217,6 +221,9 @@ func (r *Runner) importAdoptedOnLoop(image *AdoptedRoot) (*Batch, error) {
 			}
 		}
 		return nil, err
+	}
+	for id, a := range answers {
+		r.engine.nodes[id].answer = a
 	}
 	r.publishAdopted(image)
 	return r.batches[image.RootID], nil
@@ -836,4 +843,32 @@ func (r *Runner) handoffAdvanceRevision(item *runnerPublication) {
 	for _, s := range t.SettledRoots {
 		credit(s.Root)
 	}
+}
+
+// AnswerReader reads the sealed exported answer of one node: the value its
+// exported question was answered with and the node consumed.
+type AnswerReader func(ctx context.Context, node ID) (value string, found bool, err error)
+
+type sealedAnswer struct {
+	value string
+	found bool
+	err   error
+}
+
+// readAdoptedAnswers reads the values of the imported roots' finished
+// exporters. A failed read refuses the import: it is never a missing answer.
+func (r *Runner) readAdoptedAnswers(image *AdoptedRoot) (map[ID]*sealedAnswer, error) {
+	out := map[ID]*sealedAnswer{}
+	for i := range image.Nodes {
+		n := &image.Nodes[i]
+		if n.Spec.Task == nil || !n.Spec.Task.ExportsAnswer || n.State != StateCompleted {
+			continue
+		}
+		a := r.readAnswer(n.ID)
+		if a != nil && a.err != nil {
+			return nil, fmt.Errorf("jobbatch: adopt: answer of %s: %w", n.ID, a.err)
+		}
+		out[n.ID] = a
+	}
+	return out, nil
 }

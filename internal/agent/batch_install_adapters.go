@@ -513,7 +513,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 	}
 	runnerCfg := jobbatch.RunnerConfig{
 		CommitHook: commitHook, CommitTimeout: deps.CommitTimeout,
-		Limits: deps.Limits, Executor: executor,
+		Limits: deps.Limits, Executor: executor, Answers: deps.Store.BatchExportedAnswer,
 		ControlTimeout: deps.ControlTimeout, RecordRetention: deps.RecordRetention,
 	}
 	if withRunner {
@@ -711,6 +711,12 @@ func (batchQuestionContextPort) AskFrom(ctx context.Context) (func(context.Conte
 	binding, ok := batchAgentQuestionBindingFrom(ctx)
 	return binding.Ask, ok
 }
+
+func (batchQuestionContextPort) ExportID(ctx context.Context) string {
+	binding, _ := batchAgentQuestionBindingFrom(ctx)
+	return binding.ExportID
+}
+
 func (batchQuestionContextPort) Depth(ctx context.Context) int { return state.QuestionDepth(ctx) }
 func (batchQuestionContextPort) NoRouteError() error           { return batchinst.ErrBatchQuestionNoRoute }
 
