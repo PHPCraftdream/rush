@@ -67,7 +67,7 @@ A row that declares it is stored in `batch_logic_definitions` with 16 added to i
 
 ## Leaf timeout (`timeout`)
 
-The deadline belongs to the active attempt: the Runner arms it when it starts the leaf, so waiting in `needs`, for capacity or before the first start is free. Expiry latches the `timeout` cause, the leaf goes to `cancelling` and then `timed_out`; dependents read it only once the leaf is terminal. A wake-only check-in from a tool input never stops anything. A park on a question does not stop a declared timeout. The limit that the served intake fills in for a leaf without one does stop: it counts again, with the time left, when the continuation starts, and it does not bound the question.
+The deadline belongs to the active attempt: the Runner arms it when it starts the leaf, so waiting in `needs`, for capacity or before the first start is free. Expiry latches the `timeout` cause, the leaf goes to `cancelling` and then `timed_out`; dependents read it only once the leaf is terminal. A wake-only check-in from a tool input never stops anything. A park on a question does not stop a declared timeout. The limit that the served intake fills in for a leaf without one does stop: it counts again, with the time left, once the answer is accepted (a wait for capacity included), and it does not bound the question.
 
 Otherwise the deadline is absolute from the first start. A question published by the leaf stores it as `hard_deadline` (whole seconds, rounded up), which also caps the answer window and resume-by. A process that adopts the root reads it back and arms only the remaining time; no migration was needed.
 

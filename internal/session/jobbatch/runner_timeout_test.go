@@ -451,6 +451,54 @@ func TestRuntimeAdoptedLeafKeepsItsDeadline(t *testing.T) {
 	runtimeTestClose(t, ctx, r)
 }
 
+func TestRuntimePausedTimeoutRearmsAtAnswerAcceptance(t *testing.T) {
+	reportDone := make(chan struct{}, 4)
+	r, e, c, ctx := runtimeTestNew(t, 1, 64, &runnerRequestHooks{afterMessage: func(m runnerMessage) {
+		if m.kind == runnerCompletion {
+			reportDone <- struct{}{}
+		}
+	}})
+	b := runtimeTestSubmit(t, ctx, r, "answer-timeout", OneItem(TaskSpec{Kind: "controlled", Timeout: 5 * time.Second, PauseTimeoutWhenParked: true}))
+	first := runtimeTestReceive(t, ctx, c.armed)
+	a := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	v := runtimeTestView(t, ctx, r, "answer-timeout.1")
+	// The original timeout runs until park publication; only the parked interval is paused.
+	c.advance(2 * time.Second)
+	require.NoError(t, r.DeliverParkEvent(ctx, Event{Type: EventParkPublished, Node: v.ID, Token: v.Token, Seq: 1}))
+	c.mu.Lock()
+	firstActive := first.active
+	c.mu.Unlock()
+	require.False(t, firstActive, "park publication must stop the original timer")
+	// The answer is accepted, but Y repeatedly fails while the suspended
+	// physical execution is still live. The timeout must nevertheless be
+	// restored and bound this post-answer containment wait.
+	require.NoError(t, r.DeliverParkEvent(ctx, Event{Type: EventAnswerAccepted, Node: v.ID, Token: v.Token, Seq: 1}))
+	for i := 0; i < 2; i++ {
+		require.ErrorIs(t, r.DeliverParkEvent(ctx, Event{Type: EventParkAcknowledged, Node: v.ID, Token: v.Token, Seq: 1}), ErrInvalidEvent, "Y must remain refused while the physical attempt is live")
+	}
+	answerTimer := runtimeTestReceive(t, ctx, c.armed)
+	require.Equal(t, 3*time.Second, answerTimer.at-time.Duration(c.Now().UnixNano()))
+	c.advance(3 * time.Second)
+	deadline := runtimeTestRecord(t, ctx, r, RecordDeadlineExpired, v.ID)
+	view := runtimeTestView(t, ctx, r, v.ID)
+	require.Equal(t, CauseTimeout, view.Cause)
+	require.Equal(t, "task_deadline", view.Outcome.Code)
+	require.Equal(t, StateCancelling, view.State, "timeout cannot settle before physical Y")
+	require.NotZero(t, deadline.Sequence)
+
+	// Physical completion retires the driver; the real Y path then settles
+	// the already-latched timeout rather than continuing the answer.
+	a.report(Result{State: StateCompleted})
+	runtimeTestReceive(t, ctx, reportDone)
+	require.NoError(t, r.DeliverParkEvent(ctx, Event{Type: EventParkAcknowledged, Node: v.ID, Token: v.Token, Seq: 1}))
+	view = runtimeTestView(t, ctx, r, v.ID)
+	require.Equal(t, StateTimedOut, view.State)
+	require.Equal(t, CauseTimeout, view.Cause)
+	require.Equal(t, "task_deadline", view.Outcome.Code)
+	require.Equal(t, StateFailed, runtimeTestWait(t, ctx, b).State, "parallel root aggregates timed-out child as failed")
+	runtimeTestClose(t, ctx, r)
+}
+
 // A timeout with PauseTimeoutWhenParked counts only outside the park and does
 // not bound the question; without the flag it keeps running through the park.
 func TestRuntimeParkPausesFlaggedTimeoutOnly(t *testing.T) {
@@ -501,30 +549,15 @@ func TestRuntimeParkPausesFlaggedTimeoutOnly(t *testing.T) {
 		answer(t, ctx, r, token, 1)
 		require.Equal(t, 3*time.Second, remaining(c, runtimeTestReceive(t, ctx, c.armed)))
 
-		// A capacity-refused continuation ran nothing: no timer, same remainder.
+		// The post-answer deadline also bounds a capacity-refused continuation; it is node-keyed until re-admission.
 		refused := runtimeTestReceive(t, ctx, e.starts)
 		refused.decision <- runtimeTestDecision{err: &runtimeTestCodeError{capacity: true}}
 		runtimeTestRecord(t, ctx, r, RecordStartRejected, "t.1")
-		require.Empty(t, c.armed, "a blocked paused leaf has no deadline")
+		answerDeadline := runtimeTestReceive(t, ctx, c.armed)
+		require.Equal(t, 3*time.Second, remaining(c, answerDeadline))
 		c.advance(time.Hour)
-		requireNoParkErr(t, r.CapacityAvailable(ctx, ""))
-		require.Equal(t, 3*time.Second, remaining(c, runtimeTestReceive(t, ctx, c.armed)))
-
-		// A second question pauses the remainder again.
-		a2 := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
-		require.True(t, a2.launch.Deadline.IsZero())
-		c.advance(time.Second)
-		token = parkLeaf(t, ctx, r, a2, 2, done)
-		c.advance(time.Hour)
-		answer(t, ctx, r, token, 2)
-		require.Equal(t, 2*time.Second, remaining(c, runtimeTestReceive(t, ctx, c.armed)))
-
-		// The remainder is still a limit on execution.
-		a3 := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
-		c.advance(2 * time.Second)
 		runtimeTestRecord(t, ctx, r, RecordDeadlineExpired, "t.1")
-		require.Equal(t, "task_deadline", runtimeTestView(t, ctx, r, "t.1").Outcome.Code)
-		runtimeTestFinish(t, ctx, r, a3, StateCompleted)
+		require.Equal(t, CauseTimeout, runtimeTestView(t, ctx, r, "t.1").Cause)
 		runtimeTestClose(t, ctx, r)
 	})
 

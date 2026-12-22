@@ -160,6 +160,23 @@ func DefaultParkRetryWait(ctx context.Context, _ int) {
 	}
 }
 
+// parkRetryDelayMax caps the pause of the retries that outlive the bounded group.
+const parkRetryDelayMax = 2 * time.Second
+
+// backoffPause doubles the pause between calls, so a lasting write fault does
+// not spin; an injected wait replaces it.
+func backoffPause(wait ParkRetryWait) func(context.Context) {
+	delay := parkSettleRetryDelay
+	return func(ctx context.Context) {
+		if wait != nil {
+			wait(ctx, 0)
+			return
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, parkRetryDelayMax)
+	}
+}
+
 func waitOf(wait ParkRetryWait) ParkRetryWait {
 	if wait == nil {
 		return DefaultParkRetryWait
@@ -232,18 +249,35 @@ func ParkWatcher(ctx context.Context, port ParkPort, node string, token, sequenc
 	exit <-chan struct{}, quiet func(context.Context) bool, report func(jobbatch.Result), wait ...ParkRetryWait,
 ) error {
 	retryWait := waitArg(wait)
-	parkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancel()
+	parkCtx := context.WithoutCancel(ctx)
 	ack := func(t jobbatch.EventType) error {
-		return port.DeliverParkEvent(parkCtx, jobbatch.Event{Type: t, Node: jobbatch.ID(node), Token: token, Seq: sequence})
+		ackCtx, cancel := context.WithTimeout(parkCtx, timeout)
+		defer cancel()
+		return port.DeliverParkEvent(ackCtx, jobbatch.Event{Type: t, Node: jobbatch.ID(node), Token: token, Seq: sequence})
 	}
+	pause := backoffPause(retryWait)
 	return ParkSequence(parkCtx, ParkSequenceCallbacks{
 		Packed: func(context.Context) error { return ack(jobbatch.EventParkPublished) },
 		Report: report,
 		Exit:   exit,
-		Quiet:  quiet,
-		Yacked: func(context.Context) error { return ack(jobbatch.EventParkAcknowledged) },
-		Wait:   retryWait,
+		// Without Y an accepted answer never continues the step, so the watcher
+		// waits for quiet and keeps delivering until the runner takes it or closes.
+		Quiet: func(ctx context.Context) bool {
+			for quiet != nil && !quiet(ctx) {
+				pause(ctx)
+			}
+			return quiet != nil
+		},
+		Yacked: func(ctx context.Context) error {
+			for {
+				err := ack(jobbatch.EventParkAcknowledged)
+				if err == nil || errors.Is(err, jobbatch.ErrClosed) {
+					return err
+				}
+				pause(ctx)
+			}
+		},
+		Wait: retryWait,
 	})
 }
 
