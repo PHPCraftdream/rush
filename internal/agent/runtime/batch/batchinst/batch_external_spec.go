@@ -40,6 +40,11 @@ type BatchExternalSpec struct {
 	// ExportsAnswer is the leaf-only declaration of an `agent` step with an
 	// `id` whose answered question later steps may read.
 	ExportsAnswer bool `json:"exports_answer,omitempty"`
+	// Matrix and MatrixBind expand one leaf under a parallel batch into rows.
+	Matrix     json.RawMessage `json:"matrix,omitempty"`
+	MatrixBind json.RawMessage `json:"matrix_bind,omitempty"`
+	// family is the encoded family of an expanded row.
+	family string
 	// Resumable is a dormant root-level mode declaration. The walker accepts
 	// it only at the top-level batch root; specAt stamps it only there.
 	Resumable bool `json:"resumable,omitempty"`
@@ -76,7 +81,11 @@ func (x BatchExternalSpec) Spec() (jobbatch.Spec, error) {
 // Resumable declaration onto the root batch; nested batches never carry it
 // (the walker rejects them before decode).
 func (x BatchExternalSpec) specRoot(depth int) (jobbatch.Spec, error) {
-	spec, err := x.specAt(depth)
+	if x.Matrix != nil || x.MatrixBind != nil {
+		return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: "matrix", Feature: "matrix"}
+	}
+	rows := logic.MaxItems // Matrix rows the whole document may expand.
+	spec, err := x.specAt(depth, "", &rows)
 	if err != nil {
 		return jobbatch.Spec{}, err
 	}
@@ -86,7 +95,7 @@ func (x BatchExternalSpec) specRoot(depth int) (jobbatch.Spec, error) {
 	return spec, nil
 }
 
-func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
+func (x BatchExternalSpec) specAt(depth int, path string, rows *int) (jobbatch.Spec, error) {
 	if depth < 0 || depth > 32 {
 		return jobbatch.Spec{}, errors.New("max_agent_depth must be between 0 and 32")
 	}
@@ -133,7 +142,7 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 			if x.If != nil {
 				ifSrc = *x.If
 			}
-			leafSpec, err := jobbatch.LogicLeaf(name, ifSrc, x.Needs...)
+			leafSpec, err := jobbatch.MatrixLeaf(name, ifSrc, x.family, x.Needs...)
 			if err != nil {
 				return jobbatch.Spec{}, err
 			}
@@ -156,14 +165,45 @@ func (x BatchExternalSpec) specAt(depth int) (jobbatch.Spec, error) {
 	if b.Mode == jobbatch.ModeParallel && b.OnFail != "" {
 		return jobbatch.Spec{}, errors.New("on_fail is only valid for sequential batches")
 	}
-	for _, child := range x.Items {
-		item, err := child.specAt(depth)
+	for i, child := range x.Items {
+		at := fmt.Sprintf("%sitems[%d]", path, i)
+		legs, err := child.matrixRows(at, x.Mode, rows)
 		if err != nil {
 			return jobbatch.Spec{}, err
 		}
-		b.Items = append(b.Items, item)
+		for _, leg := range legs {
+			item, err := leg.specAt(depth, at+".", rows)
+			if err != nil {
+				return jobbatch.Spec{}, err
+			}
+			b.Items = append(b.Items, item)
+		}
 	}
 	return jobbatch.Spec{Batch: b}, nil
+}
+
+// matrixRows splices a matrix template into its ordinary rows, each with its
+// own tool input; any other item is returned as it is.
+func (x BatchExternalSpec) matrixRows(path, mode string, budget *int) ([]BatchExternalSpec, error) {
+	if x.Matrix == nil && x.MatrixBind == nil {
+		return []BatchExternalSpec{x}, nil
+	}
+	rows, err := logic.Expand(logic.Template{
+		Tool: x.Tool, ID: x.ID, Mode: mode, ExportsAnswer: x.ExportsAnswer,
+		Input: x.Input, Matrix: x.Matrix, Bind: x.MatrixBind,
+		Path: path, Budget: *budget, MaxViewLimit: tools.MaxReadLines,
+	})
+	if err != nil {
+		return nil, err
+	}
+	*budget -= len(rows)
+	legs := make([]BatchExternalSpec, len(rows))
+	for i, row := range rows {
+		legs[i] = x
+		legs[i].Matrix, legs[i].MatrixBind = nil, nil
+		legs[i].Input, legs[i].family = row.Input, row.Family
+	}
+	return legs, nil
 }
 
 func externalLeafTask(x BatchExternalSpec, depth int) (*jobbatch.TaskSpec, error) {
@@ -212,7 +252,7 @@ func ParseBatchExternalSpecJSONWithAgentDepthAndLogic(raw []byte, trusted int) (
 }
 
 func parseBatchExternalSpecJSON(raw []byte, withTrustedDepth bool, trusted int, allowLogic bool) (jobbatch.Spec, error) {
-	// The served entry carries a trusted depth and has no answer route yet.
+	// The served entry carries a trusted depth: no answer route or matrix yet.
 	if err := rejectUnavailableExternalFields(raw, allowLogic, allowLogic && !withTrustedDepth); err != nil {
 		return jobbatch.Spec{}, err
 	}

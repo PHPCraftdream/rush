@@ -514,4 +514,11 @@ agent asks the question whose answer later steps need with answer_id set to
 that id, and a sibling that needs it reads the text as answers.<id> in if,
 compared with a quoted string, for example answers.review == 'yes'. The
 decision is made once, after the asking step completed; without an answer the
-dependant is skipped. Only a durable batch accepts the declaration.`
+dependant is skipped. Only a durable batch accepts the declaration.
+
+A task leaf with an id under a parallel batch may declare matrix, up to 4
+axes of up to 16 distinct strings, booleans or integers each and at most 64
+combinations; it runs once per combination. matrix_bind: {limit:
+matrix.<axis>} sets view's limit per combination and if may read
+matrix.<axis>. needs on the id waits for every combination and reads failed,
+else cancelled, else skipped, else completed.`

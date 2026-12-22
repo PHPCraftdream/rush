@@ -284,10 +284,11 @@ func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
 	if d.IfSource != nil {
 		source = *d.IfSource
 	}
-	// A tolerance-only row is a plain leaf, as it was in the live engine.
+	// A tolerance-only row is a plain leaf, as it was in the live engine. A
+	// matrix row always has a name, so its family is restored here.
 	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{}}
 	if !tolerant || d.Name != "" || len(needs) > 0 || source != "" {
-		if spec, err = jobbatch.LogicLeaf(d.Name, source, needs...); err != nil {
+		if spec, err = jobbatch.MatrixLeaf(d.Name, source, d.Family, needs...); err != nil {
 			return jobbatch.Spec{}, err
 		}
 	}

@@ -855,7 +855,7 @@ func (e *Engine) parkAwaitsAnswer(n *treeNode) bool {
 func sealedAnswers(n *treeNode) (map[string]string, error) {
 	var values map[string]string // Allocated only for a found answer.
 	for _, id := range n.logic.Program.AnswerRefs() {
-		producer := n.parent.logicNames[id]
+		producer := n.parent.logicNames[id][0] // A family never exports.
 		a := producer.answer
 		if a == nil || producer.view.State != StateCompleted {
 			continue
