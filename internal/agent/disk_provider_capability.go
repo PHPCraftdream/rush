@@ -854,7 +854,8 @@ func (b *BatchCLIBuilder) RestoreRegistry(ctx context.Context, sessionID, regist
 	}
 	if !bind.registry.HasToolset(policy.RestrictedToolset) {
 		bind.scope.Close()
-		return nil, fmt.Errorf("%w: the available tools changed since the work was started", ErrStoredToolsetUnavailable)
+		return nil, fmt.Errorf("%w: the available tools changed since the work was started (%s)",
+			ErrStoredToolsetUnavailable, toolwrap.ToolsetChange(policy.RestrictedToolset, bind.toolset))
 	}
 	if err := ingress.registries.Register(registryID, bind.registry); err != nil {
 		bind.scope.Close()
