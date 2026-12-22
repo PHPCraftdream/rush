@@ -37,15 +37,17 @@ func runMaintenance(host *localHost) {
 	BatchMaintenancePass(cli)
 }
 
-// earlyAnswer answers one second before an early question's deadline.
+// earlyAnswer answers one second before the question's deadline.
 func earlyAnswer(t *testing.T, conn *sql.DB, root string, op resume.RoutePrincipal) resume.AnswerInput {
 	t.Helper()
 	ref := resume.QuestionRef{RootID: root, NodeID: root + ".1"}
+	var deadline int64
 	require.NoError(t, conn.QueryRowContext(t.Context(),
-		`SELECT logical_token, question_seq FROM batch_questions WHERE root_id = ?`, root).Scan(&ref.Token, &ref.Sequence))
+		`SELECT logical_token, question_seq, expires_at FROM batch_questions WHERE root_id = ?`, root).
+		Scan(&ref.Token, &ref.Sequence, &deadline))
 	return resume.AnswerInput{
 		Ref: ref, Text: "8080", ActorSessionID: op.ID, ActorKind: op.Kind,
-		RouteRevision: 7, AcceptedRevision: 1, AcceptedAt: 20 + resume.RouteTTLSeconds - 1,
+		RouteRevision: 7, AcceptedRevision: 1, AcceptedAt: deadline - 1,
 	}
 }
 
@@ -163,6 +165,9 @@ func TestAnswerAndExpiryRaceHasOneWinner(t *testing.T) {
 	role := seedPauseSessions(t, dir)
 	other := openRawWriter(t, dir) // the answerer's own connection
 	host, exec := newPauseHost(t, dir)
+	// Just expired: an answer dated long ago would be past its resume window
+	// too, and maintenance would rightly close it.
+	exec.askedAt = time.Now().Unix() - resume.RouteTTLSeconds - 5
 	for i := range 6 {
 		root := fmt.Sprintf("r%d", i)
 		submitPauseRoot(t, host, exec, root, role, pauseAsk)
