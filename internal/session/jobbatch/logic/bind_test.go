@@ -700,7 +700,7 @@ func TestAnswerReferenceStaticRules(t *testing.T) {
 	for source, code := range map[string]string{
 		"answers.review":                        "type_boolean_required",
 		"answers.review == answers.review":      "type_answer_literal",
-		"answers.review == null":                "type_equality",
+		"answers.review == null":                "type_answer_literal",
 		"answers.review == 1":                   "type_answer_literal",
 		"answers.review == needs.review.result": "type_answer_literal",
 		"answers.review.text == 'yes'":          "not_yet_available",
