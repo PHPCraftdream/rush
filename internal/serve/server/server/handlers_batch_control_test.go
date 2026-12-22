@@ -12,6 +12,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/client/apiclient"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -19,6 +20,7 @@ import (
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -681,4 +683,105 @@ func TestBatchQuestionsDormantWithoutOption(t *testing.T) {
 	result := batchAnswerRequest(t, a, client, owner.ID, root, node, 1, 1, 1, "8080")
 	require.Equal(t, "not_enabled", result["result"], result)
 	require.Equal(t, false, result["ok"])
+}
+
+type snapshotAnswerWire struct {
+	State     string `json:"state"`
+	Delivered bool   `json:"delivered"`
+	Detail    string `json:"detail"`
+}
+
+type snapshotAnsweredWire struct {
+	RootID string              `json:"rootID"`
+	NodeID string              `json:"nodeID"`
+	Answer *snapshotAnswerWire `json:"answer"`
+}
+
+// answeredSnapshotWire is the part of the snapshot that reports answers: on a
+// live root's nodes and, for ended roots, in the top-level list.
+type answeredSnapshotWire struct {
+	Roots []struct {
+		RootID string `json:"rootID"`
+		Nodes  []struct {
+			Question *snapshotAnsweredWire `json:"question"`
+		} `json:"nodes"`
+	} `json:"roots"`
+	Answers []snapshotAnsweredWire `json:"answers"`
+}
+
+func (s answeredSnapshotWire) nodeAnswer(t *testing.T) snapshotAnswerWire {
+	t.Helper()
+	for _, root := range s.Roots {
+		for _, node := range root.Nodes {
+			if node.Question != nil {
+				require.NotNil(t, node.Question.Answer, "the accepted answer is reported")
+				return *node.Question.Answer
+			}
+		}
+	}
+	require.FailNow(t, "no node carries the question")
+	return snapshotAnswerWire{}
+}
+
+func readAnsweredSnapshot(t *testing.T, a *app.App, c *Client, sessionID string) answeredSnapshotWire {
+	t.Helper()
+	got := controlRequest(t, a, c, CmdGetSessionBatchWork, EventSessionBatchWork, map[string]any{"sessionID": sessionID})
+	var snap answeredSnapshotWire
+	require.NoError(t, json.Unmarshal(got.Payload, &snap))
+	return snap
+}
+
+// Delivery is claimed only from the consumption receipt, and stays readable
+// after the root ended. The consume is the production store writer; the engine
+// that calls it, and the root's settlement, are substituted.
+func TestBatchWorkSnapshotReportsAnswerDelivery(t *testing.T) {
+	a, owner, root, node, child := controlExactFixture(t)
+	leaf := seedExactQuestionWS(t, a, owner.ID, root, true)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	result := batchAnswerRequest(t, a, client, owner.ID, root, node, leaf.Token, 1, 1, "8080")
+	require.Equal(t, "saved", result["result"], result)
+
+	saved := readAnsweredSnapshot(t, a, client, owner.ID).nodeAnswer(t)
+	require.Equal(t, snapshotAnswerWire{State: "accepted"}, saved, "saved is not delivered")
+
+	fac, err := a.BatchCLIStore()
+	require.NoError(t, err)
+	_, consumed, err := fac.Store.BatchConsumeChildAnswer(t.Context(), a.Messages, owner.ID, child,
+		resume.QuestionRef{RootID: root, NodeID: node, Token: leaf.Token, Sequence: 1}, 1,
+		message.CreateMessageParams{Role: message.Tool})
+	require.NoError(t, err)
+	require.True(t, consumed)
+	delivered := snapshotAnswerWire{State: "delivered", Delivered: true}
+	require.Equal(t, delivered, readAnsweredSnapshot(t, a, client, owner.ID).nodeAnswer(t))
+
+	_, err = a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='completed' WHERE root_id=?`, root)
+	require.NoError(t, err)
+	ended := readAnsweredSnapshot(t, a, client, owner.ID)
+	require.Empty(t, ended.Roots, "the ended root left the live tree")
+	require.Len(t, ended.Answers, 1)
+	require.Equal(t, root, ended.Answers[0].RootID)
+	require.Equal(t, node, ended.Answers[0].NodeID)
+	require.Equal(t, &delivered, ended.Answers[0].Answer)
+}
+
+// An answer whose step was interrupted before consuming it can never be
+// delivered. The interruption is written directly, not produced by a dead host.
+func TestBatchWorkSnapshotReportsLostAnswer(t *testing.T) {
+	a, owner, root, node, _ := controlExactFixture(t)
+	leaf := seedExactQuestionWS(t, a, owner.ID, root, true)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	result := batchAnswerRequest(t, a, client, owner.ID, root, node, leaf.Token, 1, 1, "8080")
+	require.Equal(t, "saved", result["result"], result)
+	_, err := a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='interrupted' WHERE root_id=?`, root)
+	require.NoError(t, err)
+
+	ended := readAnsweredSnapshot(t, a, client, owner.ID)
+	require.Len(t, ended.Answers, 1)
+	require.NotNil(t, ended.Answers[0].Answer)
+	require.False(t, ended.Answers[0].Answer.Delivered)
+	require.Equal(t, apiclient.BatchAnswerLostDetail, ended.Answers[0].Answer.Detail)
 }
