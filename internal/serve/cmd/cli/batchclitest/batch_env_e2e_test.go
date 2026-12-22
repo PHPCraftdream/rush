@@ -16,12 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func envRef(name string) string {
-	if runtime.GOOS == "windows" {
-		return "%" + name + "%"
-	}
-	return "$" + name
-}
+// printEnvironment lists the child's environment without a shell expansion,
+// which the command policy refuses.
+var printEnvironment = map[bool]string{true: "set", false: "printenv"}[runtime.GOOS == "windows"]
 
 // Root defaults, leaf shadowing and every neighbor of them decide as declared.
 // The process has its own SENTINEL_306: it never decides a branch, a child
@@ -60,7 +57,7 @@ func TestBatchEnvRunDecidesAndStaysInPredicates(t *testing.T) {
 			matrixCommand(map[string]any{
 				"if": "env.target == 'staging'", "continue_on_error": true, "timeout": "90s",
 				"env": map[string]any{"DECLARED_306": "from-spec"},
-			}, "echo", "host="+envRef("SENTINEL_306"), "declared="+envRef("DECLARED_306")),
+			}, printEnvironment),
 		},
 	})
 	require.NoError(t, err)
@@ -85,7 +82,7 @@ func TestBatchEnvRunDecidesAndStaysInPredicates(t *testing.T) {
 	} {
 		require.Equal(t, want, leaves[node].State, "node %s: %+v", node, leaves[node])
 	}
-	require.Contains(t, leaves["13"].Output, "host=from-host")
+	require.Contains(t, leaves["13"].Output, "SENTINEL_306=from-host")
 	require.NotContains(t, leaves["13"].Output, "from-spec")
 	require.Equal(t, "0", c.query(t,
 		`SELECT count(*) FROM batch_nodes WHERE instr(COALESCE(task_payload, ''), 'from-spec') > 0`))
