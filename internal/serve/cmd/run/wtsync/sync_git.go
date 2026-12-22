@@ -384,42 +384,52 @@ func isAncestor(ctx context.Context, dir, a, b string) (bool, error) {
 	return true, nil
 }
 
-// readStage reads one index stage of a conflicted path. exists=false means the
-// index has no such stage (that side deleted the file); a git failure is an
-// error, never "deleted".
-func readStage(ctx context.Context, dir, path string, stage int) (data []byte, exists bool, err error) {
+// stageEntry finds one index stage of a conflicted path. An empty object means
+// the index has no such stage: that side deleted the file.
+func stageEntry(ctx context.Context, dir, path string, stage int) (mode, object string, err error) {
 	entries, err := gitInBytes(ctx, dir, "--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path)
 	if err != nil {
-		return nil, false, err
+		return "", "", err
 	}
 	for _, entry := range strings.Split(string(entries), "\x00") {
 		// "<mode> <object> <stage>\t<path>"
 		meta, name, _ := strings.Cut(entry, "\t")
 		fields := strings.Fields(meta)
-		if name != path || len(fields) != 3 || fields[2] != strconv.Itoa(stage) {
-			continue
+		if name == path && len(fields) == 3 && fields[2] == strconv.Itoa(stage) {
+			return fields[0], fields[1], nil
 		}
-		data, err = gitInBytes(ctx, dir, "cat-file", "blob", fields[1])
-		return data, err == nil, err
 	}
-	return nil, false, nil
+	return "", "", nil
 }
 
-// takeSide resolves a conflicted path to one side of the merge as git itself
-// would, so the file mode and symlinks survive.
-func takeSide(ctx context.Context, dir, path, side string, stage int) error {
-	_, exists, err := readStage(ctx, dir, path, stage)
+// readStage reads one index stage of a conflicted path; exists=false means that
+// side deleted the file. A git failure is an error, never "deleted".
+func readStage(ctx context.Context, dir, path string, stage int) (data []byte, exists bool, err error) {
+	_, object, err := stageEntry(ctx, dir, path, stage)
+	if err != nil || object == "" {
+		return nil, false, err
+	}
+	data, err = gitInBytes(ctx, dir, "cat-file", "blob", object)
+	return data, err == nil, err
+}
+
+// takeSide resolves a conflicted path to one side of the merge. The entry goes
+// into the index as that side has it, so the file mode and symlinks survive
+// also where the file system cannot hold them.
+func takeSide(ctx context.Context, dir, path string, stage int) error {
+	mode, object, err := stageEntry(ctx, dir, path, stage)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if object == "" {
 		_, err = GitIn(ctx, dir, "--literal-pathspecs", "rm", "-q", "-f", "--", path)
 		return err
 	}
-	if _, err := GitIn(ctx, dir, "--literal-pathspecs", "checkout", side, "--", path); err != nil {
+	if _, err := GitIn(ctx, dir, "update-index", "--add", "--cacheinfo", mode+","+object+","+path); err != nil {
 		return err
 	}
-	return stageResolved(ctx, dir, path)
+	_, err = GitIn(ctx, dir, "checkout-index", "-q", "-f", "-u", "--", path)
+	return err
 }
 
 // isMergeCommit reports whether HEAD in dir has a second parent.

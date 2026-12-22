@@ -652,6 +652,14 @@ worktree diff|--name-only||bool|false
 worktree diff|--stat||bool|false
 worktree diff|diff <slug> [--stat] [--name-only] [--base <ref>] [-- <paths>...]
 worktree exec|exec <slug> -- <command> [args...]
+worktree land|--allow-fail||stringArray|[]
+worktree land|--json||bool|false
+worktree land|--match-head||string|
+worktree land|--merge||bool|false
+worktree land|--pr||int|0
+worktree land|--require-checks||bool|false
+worktree land|--squash||bool|false
+worktree land|land <slug>
 worktree list|list
 worktree log|--base||string|
 worktree log|--json||bool|false
@@ -672,9 +680,24 @@ worktree prune|--keep-branch||bool|false
 worktree prune|--merged-into||string|
 worktree prune|--older-than||string|
 worktree prune|prune --merged-into <branch> [--older-than <duration>] [--dry-run] [--keep-branch] [--json]
+worktree pr|--base||string|
+worktree pr|--body-file||string|
+worktree pr|--body||string|
+worktree pr|--draft||bool|false
+worktree pr|--json||bool|false
+worktree pr|--title||string|
+worktree pr|pr <slug>
+worktree push|--json||bool|false
+worktree push|--remote||string|
+worktree push|--set-upstream||bool|false
+worktree push|push <slug>
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false
 worktree remove|remove <slug>
+worktree status|--all||bool|false
+worktree status|--base||string|
+worktree status|--json||bool|false
+worktree status|status [<slug>] [--all]
 worktree sync|--fetch||bool|false
 worktree sync|--force||bool|false
 worktree sync|--from||string|
@@ -682,8 +705,4 @@ worktree sync|--json||bool|false
 worktree sync|--keep-conflicts||bool|false
 worktree sync|--strategy||stringArray|[]
 worktree sync|sync <slug>
-worktree status|--all||bool|false
-worktree status|--base||string|
-worktree status|--json||bool|false
-worktree status|status [<slug>] [--all]
 worktree|worktree

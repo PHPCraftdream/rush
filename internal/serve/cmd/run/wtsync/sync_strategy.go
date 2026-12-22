@@ -87,21 +87,21 @@ func parseStrategyFlags(values []string) ([]SyncRule, error) {
 			return nil, fmt.Errorf("--strategy %q: expected <glob>=<strategy>", raw)
 		}
 		glob := strings.TrimSpace(raw[:idx])
-		strat := strings.TrimSpace(raw[idx+1:])
-		if glob == "" || strat == "" {
+		strategy := strings.TrimSpace(raw[idx+1:])
+		if glob == "" || strategy == "" {
 			return nil, fmt.Errorf("--strategy %q: expected <glob>=<strategy>", raw)
 		}
 		if err := validateStrategyGlob(glob); err != nil {
 			return nil, err
 		}
-		if err := validateStrategyName(strat); err != nil {
+		if err := validateStrategyName(strategy); err != nil {
 			return nil, err
 		}
-		if strat == StrategyCmd {
+		if strategy == StrategyCmd {
 			return nil, fmt.Errorf("--strategy %q: the cmd strategy is only available from "+
 				".rush/sync.toml (a flag cannot supply a command)", raw)
 		}
-		rules = append(rules, SyncRule{Glob: glob, Strategy: strat, Source: "--strategy"})
+		rules = append(rules, SyncRule{Glob: glob, Strategy: strategy, Source: "--strategy"})
 	}
 	return rules, nil
 }
@@ -251,9 +251,10 @@ func stripTOMLComment(line string) string {
 				inSingle = false
 			}
 		case inDouble:
-			if c == '\\' {
+			switch c {
+			case '\\':
 				i++
-			} else if c == '"' {
+			case '"':
 				inDouble = false
 			}
 		case c == '"':
@@ -370,12 +371,12 @@ func parseTOMLStringArray(path string, lineNo int, value string) ([]string, erro
 		case inDouble:
 			if c == '\\' {
 				escape = true
-			} else if c == '"' {
-				inDouble = false
-				cur.WriteByte(c)
-			} else {
-				cur.WriteByte(c)
+				continue
 			}
+			if c == '"' {
+				inDouble = false
+			}
+			cur.WriteByte(c)
 		case c == '"':
 			inDouble = true
 			cur.WriteByte(c)
@@ -482,10 +483,10 @@ func resolveConflictWithRule(
 	case StrategyManual:
 		return false, nil
 	case StrategyTheirs:
-		err := takeSide(ctx, dir, path, "--theirs", 3)
+		err := takeSide(ctx, dir, path, 3)
 		return err == nil, err
 	case StrategyOurs:
-		err := takeSide(ctx, dir, path, "--ours", 2)
+		err := takeSide(ctx, dir, path, 2)
 		return err == nil, err
 	case StrategyUnionLines, StrategyUnionBlocks:
 		ours, haveOurs, err := readStage(ctx, dir, path, 2)
