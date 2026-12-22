@@ -46,6 +46,8 @@ These apply to every `rush api` command.
 - `4`: not found.
 - `5`: timeout.
 - `6`: run paused for a human decision.
+- `7`: `batch answer` only: the question is stale or conflicting.
+- `8`: `batch answer` only: the server cannot take the answer.
 - `130`: interrupted (Ctrl+C). For `run` the remote run is cancelled best effort first.
 
 ## Commands
@@ -185,7 +187,7 @@ Print the output of every task node of a batch, or of one node. The wire respons
 
 ### rush api batch answer
 
-Answer the question a node is held on. The answer continues the node's existing execution rather than starting another one. Exit 4 when the batch or node is unknown, exit 1 when the node has no current question.
+Answer the question a node is held on. The answer continues the node's existing execution rather than starting another one. Exit 4 when the batch or node is unknown, exit 1 when the node has no current question, exit 7 when the question is stale or conflicting (including one that cannot be answered now), exit 8 when the server cannot take the answer (`503`).
 
 ### rush api runs
 

@@ -310,6 +310,9 @@ func BuildOpenAPIDocument(routes []APIRoute) map[string]any {
 		if route.OperationID == "addBatchItems" {
 			operation["description"] = "Append task-leaf items to a live batch node. The request body is a fragment: a JSON array of external task-leaf items ({tool, input, ...}) with the same P1 id, needs, if and continue_on_error controls as create. The fragment is validated with the same walker and node/depth budgets as create — counted against the live target tree in one snapshot — and returns the same typed diagnostics for structural and graph refusals (400 problem detail) plus would-reach-limit refusals. Accepted appends return 202; appended leaves become ordinary engine nodes (anonymous Add is not idempotent — repeat appends create new nodes, and author `id` only names siblings)."
 		}
+		if route.OperationID == "answerBatchQuestion" {
+			operation["description"] = "Answer the question a node is held on by text only. A server that stores exact questions resolves the node's single waiting question, marks the route with the Deprecation and Link headers (the successor is answer-exact) and reports delivered only when the consumption is recorded. 409: no current question, or the question cannot be answered now."
+		}
 		if route.OperationID == "streamSessionEvents" {
 			operation["responses"] = openAPIStreamResponses(route.ResponseDescription)
 		}

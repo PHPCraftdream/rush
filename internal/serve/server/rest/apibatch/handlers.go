@@ -380,19 +380,31 @@ type apiBatchAnswerRequest struct {
 func (s *APIBatchService) answerHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		principal, _ := PrincipalFrom(r.Context())
+		root, node := r.PathValue("root"), r.PathValue("node")
+		if s.app != nil && s.app.BatchExactQuestions() {
+			deprecateTextAnswer(w, root, node)
+		}
 		var payload apiBatchAnswerRequest
 		if err := apiDecodeStrictBody(r, &payload); err != nil || strings.TrimSpace(payload.Text) == "" || len(payload.Text) > apiRunMaxFieldBytes {
 			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "invalid request body", "", err)
 			return
 		}
-		if err := s.answerHeld(r.Context(), principal.TokenID, r.PathValue("root"), r.PathValue("node"), payload.Text); err != nil {
-			apiBatchFailure(w, r, err)
+		delivered, parked, err := s.answerParked(r.Context(), principal.TokenID, root, node, payload.Text)
+		switch {
+		case parked && err != nil:
+			answerExactFailure(w, r, err)
 			return
+		case !parked:
+			if err := s.answerHeld(r.Context(), principal.TokenID, root, node, payload.Text); err != nil {
+				apiBatchFailure(w, r, err)
+				return
+			}
+			delivered = true
 		}
 		WriteAPIResponse(w, r, http.StatusAccepted, struct {
 			NodeID    string `json:"node_id"`
 			Delivered bool   `json:"delivered"`
-		}{r.PathValue("node"), true})
+		}{node, delivered})
 	}
 }
 
