@@ -590,8 +590,17 @@ web|--host|H|string|localhost
 web|--no-open||bool|false
 web|--port|p|int|0
 web|web
+worktree diff|--base||string|
+worktree diff|--name-only||bool|false
+worktree diff|--stat||bool|false
+worktree diff|diff <slug> [--stat] [--name-only] [--base <ref>] [-- <paths>...]
 worktree exec|exec <slug> -- <command> [args...]
 worktree list|list
+worktree log|--base||string|
+worktree log|--json||bool|false
+worktree log|--n|n|int|20
+worktree log|--range||string|
+worktree log|log <slug>
 worktree merge|--dry-run||bool|false
 worktree merge|--ff||bool|false
 worktree merge|--force||bool|false
@@ -603,4 +612,8 @@ worktree merge|merge <slug> --into <branch>
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false
 worktree remove|remove <slug>
+worktree status|--all||bool|false
+worktree status|--base||string|
+worktree status|--json||bool|false
+worktree status|status [<slug>] [--all]
 worktree|worktree
