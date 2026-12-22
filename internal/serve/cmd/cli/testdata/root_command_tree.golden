@@ -89,6 +89,7 @@ batch run|run
 batch show|--json||bool|false
 batch show|show <root-id|prefix>
 batch stop|--json||bool|false
+batch stop|--remove||bool|false
 batch stop|--wait||duration|0s
 batch stop|stop <root-id|node-id>
 batch validate|--json||bool|false

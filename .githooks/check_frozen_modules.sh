@@ -2,8 +2,9 @@
 # check_frozen_modules.sh: module guard enforcing the frozen-module rule
 # recorded in docs/modules.md.
 #
-# docs/modules.md holds the module registry table. Its rows are table
-# lines whose first cell is a module path in backticks, with the
+# docs/modules.md holds the module registry table in its "## Registry"
+# section; the rest of the file is prose and is not read. The table's
+# rows are lines whose first cell is a module path in backticks, with the
 # columns: `module` | `status` | `purpose` | `public API` | `layer`.
 # Parsing is strict and fail-closed:
 #   - a backtick line that is not a valid table row fails;
@@ -79,8 +80,14 @@ fi
 # with the offending line. (mod_n/module/status arrays stay in sync.)
 mod_n=0
 bad=0
+in_registry=0
 while IFS= read -r line || [ -n "$line" ]; do
 	line="${line%$'\r'}"
+	case "$line" in
+		"## Registry") in_registry=1; continue ;;
+		"## "*) in_registry=0 ;;
+	esac
+	[ "$in_registry" -eq 1 ] || continue
 	case "$line" in
 		*'`'*)
 			;;
