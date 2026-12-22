@@ -195,7 +195,8 @@ One exception, measured on 2026-12-14: linking the app-sized test binaries
 more than 2 GB. Under `capm 2g` the linker climbs to the cap and then
 freezes without exiting (CPU flat for 8+ minutes, no error), so the
 caller hangs; the same test passes in 8-14 s under `capm 3g`. Run those
-packages under `capm 3g`. A frozen command under `rush lock run` is now
+packages under `capm 3g`. The same freeze was measured on 2026-12-22 for
+`internal/agent` and `internal/app`. A frozen command under `rush lock run` is now
 stopped by default after the idle window (`--on-stuck=auto`).
 
 ## Removed Subsystems — Do NOT Re-add
