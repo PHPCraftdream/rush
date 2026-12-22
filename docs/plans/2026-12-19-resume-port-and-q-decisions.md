@@ -23,10 +23,16 @@ enabling step; a decision can still be revised before that step.
    a root is handed off. A question whose deadline passed is reported as
    `expired` on resume and the ordinary timeout policy applies. No pause.
    Reconciliation belongs to PORT-D.
-4. **Retention.** A handed-off root follows the ordinary retention period,
-   counted from the handoff (`batch_adoptions.updated_at`). When it expires
-   unclaimed, it is treated as lost the legacy way (interrupt, then purge).
-   Until then, diagnostics show it as handed off and unclaimed. PORT-D.
+4. **Expiry of an unclaimed handoff (revised 2026-12-22).** A root handed off
+   and not taken for the ordinary retention period (7 days), counted from
+   `batch_adoptions.updated_at`, is expired by the maintenance pass: deadlines
+   are reconciled, then the driverless stop and projection run in one
+   transaction fenced on the observed epoch and `updated_at`, so exactly one of
+   a claim and the expiry wins. Nodes end `cancelled` with cause `stop` and
+   outcome code `handoff_expired`; no paid turn is woken. An accepted, unused
+   answer is never written off, so such a root stays until manual cleanup.
+   Showing a root as handed off and unclaimed in diagnostics is not built yet.
+   PORT-D4.
 5. **What blocks a handoff.** Only the root's own subtree: a node that is
    starting, running a non-parked step, cancelling, a live delegated child,
    or a pending control request. Other roots of the same owner session do
