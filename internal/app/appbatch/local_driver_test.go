@@ -339,7 +339,8 @@ func seedLocalParkedRoot(t *testing.T, dir string, seedConn *sql.DB, owner, chil
 			"SELECT root_sequence FROM batch_nodes WHERE node_id = ?", root).Scan(&seq))
 		_, err = resume.CommitHandoff(ctx, seedConn, resume.Handoff{
 			RootID: root, Owner: owner, Host: oldHost, Runner: oldRunner,
-			ObservedRevision: seq, Now: 50,
+			// Fresh: the host's maintenance pass expires week-old handoffs.
+			ObservedRevision: seq, Now: nowUnix(),
 		})
 		require.NoError(t, err)
 	}
