@@ -78,8 +78,10 @@ assignment revision; the route rows retain the traversed ownership hops for
 read authority. Only a reached principal whose current grants still permit
 access may read, while a new answer must match the current assignee and revision.
 Forwarding never resets the original 24-hour TTL; recipient grace is at most
-five minutes, and the 24-hour resume-by window begins at acceptance. All absolute
+five minutes, and the 72-hour resume-by window begins at acceptance. All absolute
 deadlines are capped by the hard deadline, and equality counts as elapsed.
+A root handed off and not taken for seven days is stopped by maintenance and its
+nodes carry the outcome `handoff_expired`.
 
 A pending stop request is a write fence, not proof of termination. A stop that
 wins first rejects new answers with `stop requested`; an answer that commits

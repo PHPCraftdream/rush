@@ -597,7 +597,7 @@ func TestResumeLocalRootExpiredAnswerReconcilesDeadlines(t *testing.T) {
 	c := newResumeCase(t)
 	answerConn := openSeedDB(t, c.dir)
 	resumeAccept(t, answerConn, c, 100, "8080")
-	res, err := ResumeLocalRoot(t.Context(), c.host.cli, c.root, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 86500 })
+	res, err := ResumeLocalRoot(t.Context(), c.host.cli, c.root, &resumeTestCaps{conn: c.host.conn}, func() int64 { return 100 + resume.ResumeWindowSeconds })
 	require.NoError(t, err)
 	require.Equal(t, LocalResumeExpired, res.Outcome)
 	require.Equal(t, portable.GateAllExpired, res.Verdict)
