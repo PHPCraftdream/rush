@@ -1,6 +1,7 @@
 package queuecmd
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -805,4 +806,60 @@ func batchResumeOutcomeError(res appbatch.LocalResumeResult) error {
 		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", res.State))
 	}
 	return nil
+}
+
+// queueRunEnvelope is the subset of the child `rush run --json` envelope the
+// queue runner consumes (see internal/app/app_run_result.go for the producer).
+type queueRunEnvelope struct {
+	SessionID  string `json:"session_id"`
+	ExitReason string `json:"exit_reason"`
+	// Quota diagnostics: provider-reported reset instant and a suggested
+	// resume command, present when the child hit a hard provider quota.
+	Error         string `json:"error"`
+	QuotaResetAt  string `json:"quota_reset_at"`
+	ResumeCommand string `json:"resume_command"`
+	Usage         struct {
+		DeltaTokens  int64   `json:"delta_tokens"`
+		DeltaCostUSD float64 `json:"delta_cost_usd"`
+		Session      *struct {
+			TotalTokens int64   `json:"total_tokens"`
+			CostUSD     float64 `json:"cost_usd"`
+		} `json:"session"`
+	} `json:"usage"`
+	// parseErr is non-nil only when decoding failed.
+	parseErr error
+}
+
+// decodeRunEnvelope decodes the child's full buffered stdout so large
+// final_text fields cannot hide usage fields later in the envelope.
+func decodeRunEnvelope(output []byte) (queueRunEnvelope, bool) {
+	var env queueRunEnvelope
+	if len(bytes.TrimSpace(output)) == 0 {
+		env.parseErr = fmt.Errorf("child stdout is empty")
+		return env, false
+	}
+	if jsonErr := json.Unmarshal(output, &env); jsonErr != nil {
+		env.parseErr = jsonErr
+		return env, false
+	}
+	return env, true
+}
+
+// appendScopeTaskArgs appends the stored write-scope flags to the spawned
+// rush run argv.
+func appendScopeTaskArgs(args []string, t queue.Task) []string {
+	for _, p := range t.WriteScopePatterns() {
+		if p != "" {
+			args = append(args, "--write-scope", p)
+		}
+	}
+	for _, p := range t.WriteDenyPatterns() {
+		if p != "" {
+			args = append(args, "--write-deny", p)
+		}
+	}
+	if t.ScopeRevert {
+		args = append(args, "--scope-revert")
+	}
+	return args
 }

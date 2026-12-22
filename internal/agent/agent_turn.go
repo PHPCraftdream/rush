@@ -26,7 +26,6 @@ import (
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
-	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -60,18 +59,6 @@ var runTurnToolsSnapshotSeam func()
 // the preamble above and the tail below are deliberately NOT moved there,
 // since neither is fantasy callback state.
 
-// providerStreamModel stamps each live provider stream, per fantasy step.
-type providerStreamModel struct {
-	fantasy.LanguageModel
-	stall *drainctl.StallClock
-}
-
-func (m providerStreamModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
-	m.stall.MarkStreamOpened()
-	diagCtx := codexprovider.WithStreamDiagnostics(ctx, m.stall.RecordStreamEvent, m.stall.RecordWebSocketConnectionAge)
-	return m.LanguageModel.Stream(diagCtx, call)
-}
-
 func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *sessionlock.SessionLock, epoch uint64, runCancel context.CancelFunc, att *drainAttempt) (res *fantasy.AgentResult, next SessionAgentCall, hasNext bool, resErr error) {
 	restoredCtx, authorityErr := a.restoreFinalizationCallContext(ctx, &call)
 	if authorityErr != nil {
@@ -103,6 +90,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// may publish new tools, but cannot grant them to this invocation.
 	if call.CallOptions != nil && call.CallOptions.RoleContract != nil {
 		ctx = WithCallRoleContract(ctx, call.CallOptions.RoleContract)
+	}
+	if call.CallOptions != nil {
+		ctx = WithCallOptions(ctx, call.CallOptions)
 	}
 	if len(toolwrap.RoleToolContractsFrom(ctx)) > 0 {
 		agentTools = toolwrap.FilterRoleContractTools(ctx, agentTools)

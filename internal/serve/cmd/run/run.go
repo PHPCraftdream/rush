@@ -25,6 +25,7 @@ import (
 	clijournal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	cliproc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
 	runfinish "github.com/PHPCraftdream/rush/internal/serve/cmd/run/finish"
+	runscope "github.com/PHPCraftdream/rush/internal/serve/cmd/run/scope"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -126,6 +127,10 @@ var runCmd = &cobra.Command{
 		verifyCfg, err := resolveVerifyFlags(apprun.VerifyConfig{
 			Command: verifyCommand, Rounds: verifyRounds, Lock: verifyLock, Env: verifyEnvPairs,
 		}, verifyTimeout)
+		if err != nil {
+			return err
+		}
+		scopeCfg, err := runscope.ParseFlags(cmd)
 		if err != nil {
 			return err
 		}
@@ -461,6 +466,9 @@ var runCmd = &cobra.Command{
 			Origin:                      message.OriginCLI,        // Fork patch: entry-channel origin
 			SlotWaitMs:                  slotWaitMs,
 			Verify:                      verifyCfg, // Fork patch (verify)
+			WriteScope:                  scopeCfg.Scope,
+			WriteDeny:                   scopeCfg.Deny,
+			ScopeRevert:                 scopeCfg.Revert,
 		}
 		if err := applyReportRetryOverride(cmd, &overrides); err != nil {
 			return err
@@ -500,34 +508,6 @@ var runCmd = &cobra.Command{
 	},
 }
 
-// parseJobTimeoutFlag parses --job-timeout into the per-call wall/idle
-// sentinel consumed by CallOptions.BackgroundJobDefaultTimeout:
-//   - "" = unset (no per-call override; config/safe defaults apply);
-//   - "off" (case-insensitive/trimmed) or any zero duration ("0", "0s") =
-//     explicit off sentinel -1 (disables both wall and idle defaults);
-//   - positive duration = wall override (idle default survives);
-//   - negative or otherwise invalid = error.
-func parseJobTimeoutFlag(raw string) (time.Duration, error) {
-	trimmed := strings.ToLower(strings.TrimSpace(raw))
-	if trimmed == "" {
-		return 0, nil
-	}
-	if trimmed == "off" {
-		return -1, nil
-	}
-	d, err := parseDurationFlexible(trimmed)
-	if err != nil {
-		return 0, err
-	}
-	if d < 0 {
-		return 0, fmt.Errorf("must be a positive duration, 0, 0s or off (got %q)", raw)
-	}
-	if d == 0 {
-		return -1, nil
-	}
-	return d, nil
-}
-
 // applyReportRetryOverride validates and applies the parsed CLI flag to the run options.
 func applyReportRetryOverride(cmd *cobra.Command, overrides *app.RunOverrides) error {
 	retries, err := cmd.Flags().GetInt("report-retry")
@@ -549,6 +529,7 @@ var newRunCmdOnce sync.Once
 
 func NewRunCmd() *cobra.Command {
 	newRunCmdOnce.Do(func() {
+		runscope.Register(runCmd)
 		// A failed/incomplete run returns an error to drive a non-zero exit code
 		// (see app.RunNonInteractive / runIncompleteError). That is a runtime
 		// outcome, not a usage mistake — don't dump the (very long) help text on

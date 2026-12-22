@@ -339,6 +339,7 @@ queue add|--max-cost||float64|0
 queue add|--max-tokens||int64|0
 queue add|--prompt-file||string|
 queue add|--role||string|
+queue add|--scope-revert||bool|false
 queue add|--session||string|
 queue add|--timeout||duration|0s
 queue add|--verify-env||stringArray|[]
@@ -347,6 +348,8 @@ queue add|--verify-rounds||int|3
 queue add|--verify-timeout||duration|0s
 queue add|--verify||string|
 queue add|--worktree||string|
+queue add|--write-deny||stringArray|[]
+queue add|--write-scope||stringArray|[]
 queue add|add
 queue clear|--status||string|
 queue clear|clear
@@ -407,6 +410,7 @@ run|--on-finish||string|
 run|--quiet|q|bool|false
 run|--report-retry||int|1
 run|--role||string|
+run|--scope-revert||bool|false
 run|--session|s|string|
 run|--slot-wait||string|4h
 run|--stall-timeout||duration|30m0s
@@ -425,6 +429,8 @@ run|--verify-timeout||string|20m0s
 run|--verify||string|
 run|--wait-quota-reset||bool|false
 run|--worktree||string|
+run|--write-deny||stringArray|[]
+run|--write-scope||stringArray|[]
 run|run [prompt...]
 schema|schema
 serve|--allow-cleartext||bool|false

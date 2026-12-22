@@ -15,10 +15,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // DefaultVerifyRounds is the fix-turn budget without --verify-rounds.
@@ -206,4 +208,92 @@ func VerifyFixPrompt(cfg VerifyConfig, round VerifyRound) string {
 // reviewer-only role edits nothing, so there is nothing to verify.
 func VerifyRoleEligible(role config.SelectedModelType) bool {
 	return role != config.SelectedModelTypeReviewer
+}
+
+// ScopeViolationsFromEnvelope checks an envelope's already-attached
+// changed_files and deleted_files against scope. verifyExcluded paths are
+// skipped unless they match a deny glob.
+func ScopeViolationsFromEnvelope(scope *writescope.Scope, r *review.RunResult, verifyExcluded map[string]bool) []writescope.Violation {
+	if scope == nil || r == nil {
+		return nil
+	}
+	changes := make([]writescope.Change, 0)
+	if r.ChangedFiles != nil {
+		for _, f := range *r.ChangedFiles {
+			changes = append(changes, writescope.Change{Path: f.Path, Status: f.Status})
+		}
+	}
+	for _, p := range r.DeletedFiles {
+		changes = append(changes, writescope.Change{Path: p, Status: "deleted"})
+	}
+	return scope.CheckChanges(changes, verifyExcluded)
+}
+
+// RunScopeCheck recomputes the run's changed and deleted files from the
+// pre-run baseline and a fresh snapshot and returns the scope violations.
+func RunScopeCheck(ctx context.Context, scope *writescope.Scope, baseline review.ChangedFilesBaseline, sessions review.SubSessionLister, msgs message.Service, sessionID string, since time.Time, verifyExcluded map[string]bool) []writescope.Violation {
+	if scope == nil {
+		return nil
+	}
+	changes := make([]writescope.Change, 0)
+	if strings.TrimSpace(baseline.Dir) != "" {
+		after := review.ReadGitSnapshot(context.WithoutCancel(ctx), baseline.Dir)
+		if baseline.Before.OK && after.OK {
+			for _, f := range review.ChangedFilesBetween(context.WithoutCancel(ctx), baseline.Before, after, baseline.Dir) {
+				changes = append(changes, writescope.Change{Path: f.Path, Status: f.Status})
+			}
+		}
+	}
+	scratch := &review.RunResult{}
+	review.AttachDeletedFiles(ctx, scratch, sessions, msgs, sessionID, since)
+	for _, p := range scratch.DeletedFiles {
+		changes = append(changes, writescope.Change{Path: p, Status: "deleted"})
+	}
+	return scope.CheckChanges(changes, verifyExcluded)
+}
+
+// RevertScopeViolations restores violating paths from HEAD or removes
+// untracked ones, refusing paths that had uncommitted changes in the
+// pre-run snapshot (baseline.Before).
+func RevertScopeViolations(ctx context.Context, baseline review.ChangedFilesBaseline, violations []writescope.Violation) ([]string, []writescope.RevertRefusal) {
+	preDirty := map[string]bool{}
+	prefix := ""
+	if strings.TrimSpace(baseline.Dir) != "" {
+		if out, err := review.EvidenceGit(ctx, baseline.Dir, "rev-parse", "--show-prefix"); err == nil {
+			prefix = strings.TrimRight(out, "\r\n")
+		}
+	}
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		preDirty[p] = true
+		if prefix != "" {
+			preDirty[strings.TrimPrefix(p, prefix)] = true
+		}
+	}
+	for p := range baseline.Before.Status {
+		add(p)
+	}
+	for p := range baseline.Before.Numstat {
+		add(p)
+	}
+	return writescope.Revert(ctx, baseline.Dir, violations, preDirty)
+}
+
+// ApplyScopeViolations records the violation on the envelope and returns
+// the typed error (exit code 1) that drives the non-zero process exit.
+func ApplyScopeViolations(r *review.RunResult, violations []writescope.Violation, reverted []string, refused []writescope.RevertRefusal) error {
+	err := &writescope.ViolationError{Violations: violations}
+	if r == nil {
+		return err
+	}
+	r.ScopeViolations = violations
+	r.ScopeReverted = reverted
+	r.ScopeRevertRefused = refused
+	r.ExitReason = "scope_violation"
+	if r.Error == "" {
+		r.Error = err.Error()
+	}
+	return err
 }

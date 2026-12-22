@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
+	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
@@ -688,18 +691,6 @@ func (app *App) installAgentFinalizationWiring() error {
 	return appbatch.InstallAgentFinalizationWiring(app.finalizationHost())
 }
 
-// attachVerifyRounds re-attaches the accumulated verify rounds to a freshly
-// produced turn result: every turn replaces l.final, so without this only
-// the last round would survive into the envelope (fork patch (verify)).
-// The rounds are copied into the new slice, never aliased, so a later turn
-// cannot mutate them.
-func (l *cliLoop) attachVerifyRounds(result *RunResult) {
-	if result == nil || len(l.verifyRoundsAll) == 0 || result.Verify != nil {
-		return
-	}
-	result.Verify = append(result.Verify, l.verifyRoundsAll...)
-}
-
 // verifyCloseStep is the `rush run --verify` hook of the close phase: it
 // runs BEFORE the reviewer pass, only when the agent's turn ended cleanly.
 // A passing round (or a skipped pass) returns (_, true) and the close phase
@@ -732,8 +723,13 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 	if !apprun.VerifyRoleEligible(l.overrides.ModelRole) {
 		return cliStepResult{}, true
 	}
+	if res, ended := l.scopeGuard(); ended {
+		return res, false
+	}
 	usageBefore := l.sessionUsage()
-	round, verifyErr := apprun.RunVerifyRound(l.ctx, *cfg, l.env.Config.WorkingDir(), l.verifyRoundsRun+1)
+	dir := l.env.Config.WorkingDir()
+	preVerify := review.ReadGitSnapshot(l.ctx, dir)
+	round, verifyErr := apprun.RunVerifyRound(l.ctx, *cfg, dir, l.verifyRoundsRun+1)
 	// A cancelled or deadline-expired run NEVER looks successful: the
 	// classification is checked before any other handling, including a
 	// lock error (a cancelled lock wait is a cancellation, not a failure).
@@ -751,6 +747,10 @@ func (l *cliLoop) verifyCloseStep() (cliStepResult, bool) {
 		return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, false
 	}
 	l.recordVerifyRound(round)
+	l.recordVerifyChanges(preVerify, review.ReadGitSnapshot(l.ctx, dir))
+	if res, ended := l.scopeGuard(); ended {
+		return res, false
+	}
 	// An operator stop recorded between rounds is honored before the
 	// outcome decision — including before a passing round returns success.
 	if stopErr := l.stopError(); stopErr != nil {
@@ -805,10 +805,63 @@ func (l *cliLoop) verifyCanceledExit(usageBefore usageMark, round *apprun.Verify
 // recordVerifyRound keeps a round (a completed one or the interrupted
 // partial) in the loop's accumulated list and the current envelope: every
 // turn replaces l.final, and attachVerifyRounds carries the list forward.
-func (l *cliLoop) recordVerifyRound(round apprun.VerifyRound) {
-	l.verifyRoundsRun++
-	l.verifyRoundsAll = append(l.verifyRoundsAll, round)
-	if l.final != nil {
-		l.final.Verify = append(l.final.Verify, round)
+// scopeGuard checks the run's write scope against the working tree. It
+// returns ended=true when the run must exit with exit_reason scope_violation.
+func (l *cliLoop) scopeGuard() (cliStepResult, bool) {
+	if l.writeScope == nil || l.final == nil {
+		return cliStepResult{}, false
+	}
+	reportCtx, cancel := review.DetachedReportContext(l.ctx)
+	defer cancel()
+	violations := apprun.RunScopeCheck(reportCtx, l.writeScope, l.changedFiles, l.env.Sessions(), l.env.Messages(), l.sessionID, l.started, l.verifyChanged)
+	if len(violations) == 0 {
+		return cliStepResult{}, false
+	}
+	return l.scopeViolationStep(reportCtx, violations)
+}
+
+func (l *cliLoop) scopeViolationStep(ctx context.Context, violations []writescope.Violation) (cliStepResult, bool) {
+	l.scopeViolated = true
+	var reverted []string
+	var refused []writescope.RevertRefusal
+	if l.scopeRevert {
+		reverted, refused = apprun.RevertScopeViolations(ctx, l.changedFiles, violations)
+	}
+	err := apprun.ApplyScopeViolations(l.final, violations, reverted, refused)
+	final, exitErr := l.exit(err, "scope_violation")
+	return cliStepResult{ev: evCloseEnded, final: final, err: exitErr}, true
+}
+
+// finishScopeGuard is the final safety net for exits that bypassed the
+// close phase: it checks the already-attached envelope fields.
+func (l *cliLoop) finishScopeGuard(ctx context.Context) error {
+	if l.writeScope == nil || l.final == nil || l.scopeViolated {
+		return nil
+	}
+	violations := apprun.ScopeViolationsFromEnvelope(l.writeScope, l.final, l.verifyChanged)
+	if len(violations) == 0 {
+		return nil
+	}
+	l.scopeViolated = true
+	var reverted []string
+	var refused []writescope.RevertRefusal
+	if l.scopeRevert {
+		reverted, refused = apprun.RevertScopeViolations(ctx, l.changedFiles, violations)
+	}
+	return apprun.ApplyScopeViolations(l.final, violations, reverted, refused)
+}
+
+// recordVerifyChanges marks paths changed between the pre- and post-round
+// snapshots as verify-made, so the scope check excludes them unless a deny
+// glob matches.
+func (l *cliLoop) recordVerifyChanges(pre, post review.GitSnapshot) {
+	if l.writeScope == nil || !pre.OK || !post.OK {
+		return
+	}
+	if l.verifyChanged == nil {
+		l.verifyChanged = map[string]bool{}
+	}
+	for _, p := range review.ChangedDuringRun(pre, post) {
+		l.verifyChanged[filepath.ToSlash(p)] = true
 	}
 }

@@ -1,7 +1,6 @@
 package queuecmd
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -18,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
@@ -82,6 +82,11 @@ var queueAddCmd = &cobra.Command{
 		verifyLock, _ := cmd.Flags().GetString("verify-lock")
 		verifyEnvPairs, _ := cmd.Flags().GetStringArray("verify-env")
 		verifyTimeout, _ := cmd.Flags().GetDuration("verify-timeout")
+		// Fork patch (write scope): forward the `rush run --write-scope*`
+		// flags verbatim to the spawned rush run.
+		writeScope, _ := cmd.Flags().GetStringArray("write-scope")
+		writeDeny, _ := cmd.Flags().GetStringArray("write-deny")
+		scopeRevert, _ := cmd.Flags().GetBool("scope-revert")
 
 		// Flag-shape validation happens BEFORE any stdin read or app setup so a
 		// malformed invocation fails fast instead of blocking on a pipe.
@@ -102,6 +107,12 @@ var queueAddCmd = &cobra.Command{
 		// Same KEY=VAL validation as `rush run --verify-env` so a malformed
 		// pair fails at add time, not in the spawned child hours later.
 		if _, err := apprun.ParseVerifyEnv(verifyEnvPairs); err != nil {
+			return err
+		}
+		if err := writescope.ValidateGlobs(writeScope, "--write-scope"); err != nil {
+			return err
+		}
+		if err := writescope.ValidateGlobs(writeDeny, "--write-deny"); err != nil {
 			return err
 		}
 
@@ -155,6 +166,9 @@ var queueAddCmd = &cobra.Command{
 			WorktreeBase:   base,
 			WorktreeBranch: branch,
 			WorktreeFetch:  fetch,
+			WriteScope:     strings.Join(writeScope, "\n"),
+			WriteDeny:      strings.Join(writeDeny, "\n"),
+			ScopeRevert:    scopeRevert,
 		}
 		if verifyCommand != "" {
 			task.VerifyCommand = verifyCommand
@@ -707,6 +721,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	}
 	// Fork patch (verify): forward the stored --verify* flags verbatim.
 	cmdArgs = appendVerifyTaskArgs(cmdArgs, task)
+	cmdArgs = appendScopeTaskArgs(cmdArgs, task)
 
 	// A retried task continues the SAME session prompt-less: the claimed task
 	// carries its original WaitReason ("retry"/"quota"), and `rush run
@@ -799,43 +814,6 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	}
 }
 
-// queueRunEnvelope is the subset of the child `rush run --json` envelope the
-// queue runner consumes (see internal/app/app_run_result.go for the producer).
-type queueRunEnvelope struct {
-	SessionID  string `json:"session_id"`
-	ExitReason string `json:"exit_reason"`
-	// Quota diagnostics: provider-reported reset instant and a suggested
-	// resume command, present when the child hit a hard provider quota.
-	Error         string `json:"error"`
-	QuotaResetAt  string `json:"quota_reset_at"`
-	ResumeCommand string `json:"resume_command"`
-	Usage         struct {
-		DeltaTokens  int64   `json:"delta_tokens"`
-		DeltaCostUSD float64 `json:"delta_cost_usd"`
-		Session      *struct {
-			TotalTokens int64   `json:"total_tokens"`
-			CostUSD     float64 `json:"cost_usd"`
-		} `json:"session"`
-	} `json:"usage"`
-	// parseErr is non-nil only when decoding failed.
-	parseErr error
-}
-
-// decodeRunEnvelope decodes the child's full buffered stdout so large
-// final_text fields cannot hide usage fields later in the envelope.
-func decodeRunEnvelope(output []byte) (queueRunEnvelope, bool) {
-	var env queueRunEnvelope
-	if len(bytes.TrimSpace(output)) == 0 {
-		env.parseErr = fmt.Errorf("child stdout is empty")
-		return env, false
-	}
-	if jsonErr := json.Unmarshal(output, &env); jsonErr != nil {
-		env.parseErr = jsonErr
-		return env, false
-	}
-	return env, true
-}
-
 // NewQueueCmd returns the rush queueCmd command tree, registering its flags and children
 // exactly once (former package init body; lane K2 of the sprint0 cmd split
 // removed package init registration). The command object itself is a package
@@ -844,6 +822,9 @@ var newQueueCmdOnce sync.Once
 
 func NewQueueCmd() *cobra.Command {
 	newQueueCmdOnce.Do(func() {
+		queueAddCmd.Flags().StringArray("write-scope", nil, "Restrict file writes for the queued run to paths matching this glob (repeatable; same syntax and semantics as `rush run --write-scope`)")
+		queueAddCmd.Flags().StringArray("write-deny", nil, "Deny file writes to paths matching this glob (repeatable; deny beats --write-scope; same as `rush run --write-deny`)")
+		queueAddCmd.Flags().Bool("scope-revert", false, "Revert violating paths after a scope violation (same as `rush run --scope-revert`)")
 		queueAddCmd.Flags().String("session", "", "Session ID for the run (default: auto-generated from task ID)")
 		queueAddCmd.Flags().String("role", "", "Model role forwarded verbatim to the spawned `rush run --role <role>` (queue run): smart | fast | worker | reviewer (default: smart)")
 		queueAddCmd.Flags().Float64("max-cost", 0, "Abort if cost exceeds this value (USD)")

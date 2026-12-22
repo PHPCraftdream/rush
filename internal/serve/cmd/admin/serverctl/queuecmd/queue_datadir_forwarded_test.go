@@ -346,3 +346,34 @@ func TestQueueTaskVerifyPersistenceRoundTrip(t *testing.T) {
 	require.Equal(t, []string{"run"}, appendVerifyTaskArgs([]string{"run"}, storedPlain),
 		"a task without --verify forwards no verify flags")
 }
+
+// TestQueueAddWriteScope checks the write-scope lane (fork patch (write
+// scope)): `queue add` validates the globs, stores them on the row, and
+// appendScopeTaskArgs forwards them verbatim to the spawned rush run.
+func TestQueueAddWriteScope(t *testing.T) {
+	env := newQueueTestEnv(t)
+	addPrompt(t, env, "hi", map[string]string{
+		"write-scope":  "src/**",
+		"write-deny":   "src/gen/**",
+		"scope-revert": "true",
+	})
+	stored := singleTask(t, env)
+	assert.Equal(t, "src/**", stored.WriteScope)
+	assert.Equal(t, "src/gen/**", stored.WriteDeny)
+	assert.True(t, stored.ScopeRevert, "--scope-revert must be persisted")
+	assert.Equal(t,
+		[]string{"run", "--write-scope", "src/**", "--write-deny", "src/gen/**", "--scope-revert"},
+		appendScopeTaskArgs([]string{"run"}, stored),
+		"the stored scope flags must be forwarded verbatim to the spawned rush run")
+
+	env2 := newQueueTestEnv(t)
+	addPrompt(t, env2, "plain lane", nil)
+	assert.Equal(t, []string{"run"}, appendScopeTaskArgs([]string{"run"}, singleTask(t, env2)),
+		"a plain task forwards no scope flags")
+
+	env3 := newQueueTestEnv(t)
+	err := addPromptErr(t, env3, "p", map[string]string{"write-scope": "../x"})
+	require.ErrorContains(t, err, "--write-scope",
+		"an invalid write-scope glob must be rejected at add time, before stdin is read")
+	assert.Empty(t, listJSON(t, env3))
+}
