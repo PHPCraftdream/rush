@@ -17,7 +17,7 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 | POST | `/batches/{root}/stop` | run | stop the whole root |
 | POST | `/batches/{root}/nodes/{node}/stop` | run | stop one node |
 | POST | `/batches/{root}/nodes/{node}/add` | run | `202` `{ "root_id", "node_id", "added": true }` |
-| POST | `/batches/{root}/nodes/{node}/answer` | run | `202` `{ "node_id", "delivered" }` |
+| POST | `/batches/{root}/nodes/{node}/answer` | run | deprecated [text answer](#text-only-answer-deprecated): `202` `{ "node_id", "delivered" }`, or `428` |
 
 `POST /tasks` takes `{"prompt": "…", "resume_session_id"?: "…", "timeout_seconds"?: n}` (unknown fields are refused). `POST /batches` takes the external batch schema of `rush batch run` (see `rush batch run --help`) and must be a batch, not a bare task.
 
@@ -31,7 +31,7 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 
 A task leaf may also declare `continue_on_error` and `timeout` (see [batch spec formats](../batch-spec-formats.md)). A leaf that runs past its timeout has `state` `timed_out` and `cause` `timeout`.
 
-`exports_answer`, `answer_id` and `answers` belong to durable local batches only; this API refuses them with `not_yet_available`.
+`exports_answer`, `answer_id` and `answers` belong to durable local batches only, and `inputs` and `outputs` are not taken here yet; this API refuses all of them with `not_yet_available`. `resumable` has no effect: a served batch is never durable.
 
 `POST /batches` accepts `env` on the batch and on a task leaf, and REST Add accepts it on an appended leaf, which also reads the batch's own. The rules are those of the [predicate environment](../batch-spec-formats.md#predicate-environment-env): literal strings read only by `if`, never taken from the server's environment and never given to a tool.
 
@@ -114,11 +114,11 @@ A question is listed, and its node reports `awaiting_answer`, only once it can b
 
 ### Text-only answer (deprecated)
 
-`POST /batches/{root}/nodes/{node}/answer` with `{"text": "…"}` still works: it answers the node's single waiting question and replies `{ "node_id", "delivered", "detail"? }`, waiting up to 20 seconds for the consumption. It sends `Deprecation` and a `Link` header with `rel="successor-version"` naming `answer-exact`. A node holds at most one open question; with none it is `409`. It names no question, so a late answer can reach a newer question of the same node; use `answer-exact`.
+`POST /batches/{root}/nodes/{node}/answer` with `{"text": "…"}` names no question, so a late answer could reach a newer question of the same node. `rush serve` answers `428` when the node's question is stored (it has a `token`, `sequence` and `route_revision`): answer it with `answer-exact`. A question held in the running turn (asked by a sub-agent of a task) has no identity; this route still delivers it and replies `202` `{ "node_id", "delivered" }`. Every reply of `rush serve` on this route sends `Deprecation` and a `Link` header with `rel="successor-version"` naming `answer-exact`. With no question it is `409`.
 
 ## Statuses
 
-`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep, a refused matrix; `404` unknown or foreign root/node; `409` no question to answer (more answer statuses: [Questions from a running node](#questions-from-a-running-node)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
+`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep, a refused matrix; `404` unknown or foreign root/node; `409` no question to answer; `428` a text answer to a stored question (more answer statuses: [Questions from a running node](#questions-from-a-running-node)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
 
 ## Not in this version
 

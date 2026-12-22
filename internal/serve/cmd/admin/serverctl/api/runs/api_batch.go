@@ -316,7 +316,7 @@ const apiBatchAnswerWait = 20
 
 func newAPIBatchAnswerCmd() *cobra.Command {
 	var ref apiclient.BatchAnswerExactRef
-	cmd := &cobra.Command{Use: `answer ROOT NODE "text"`, Short: "Answer a question a node is held on", Long: "Deliver an answer to the node's existing execution; it continues the same run. With --token, --sequence and --route-revision (all three, as `rush api batch show ROOT --json` reports them on the node, or none) the answer goes to exactly that question, so a late answer cannot reach a newer one of the same node. It prints \"answered NODE\" once the node has consumed the answer; --json reports the server's delivered value. Exit code 4 when the batch or node is unknown, 1 when the node has no current question, 7 when the question is stale or conflicting, 8 when the server cannot take the answer or can never deliver it." + apisessions.APILeafHelp, Example: "rush api batch answer 8d409841 8d409841.1 \"yes, use the staging database\"\nrush api batch answer 8d409841 8d409841.1 \"8080\" --token 1 --sequence 1 --route-revision 2", Args: cobra.ExactArgs(3), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: `answer ROOT NODE "text"`, Short: "Answer a question a node is held on", Long: "Deliver an answer to the node's existing execution; it continues the same run. A question the server stores is named by --token, --sequence and --route-revision (all three, as `rush api batch show ROOT --json` reports them on the node): the answer goes to exactly that question, so a late answer cannot reach a newer one of the same node, and without them the server refuses (exit 2). A question held in the running turn (asked by a sub-agent of a task) shows no identity: give none. It prints \"answered NODE\" once the node has consumed the answer; --json reports the server's delivered value. Exit code 4 when the batch or node is unknown, 1 when the node has no current question, 7 when the question is stale or conflicting, 8 when the server cannot take the answer or can never deliver it." + apisessions.APILeafHelp, Example: "rush api batch answer 8d409841 8d409841.1 \"8080\" --token 1 --sequence 1 --route-revision 2\nrush api batch answer 8d409841 8d409841.1 \"yes, use the staging database\"", Args: cobra.ExactArgs(3), RunE: func(cmd *cobra.Command, args []string) error {
 		given := 0
 		for _, value := range []string{ref.Token, ref.Sequence, ref.RouteRevision} {
 			if value != "" {
@@ -331,13 +331,13 @@ func newAPIBatchAnswerCmd() *cobra.Command {
 			if given == 3 {
 				receipt, err := c.AnswerBatchQuestionExact(ctx, args[0], args[1], ref, args[2], apiclient.WithBatchAnswerWait(apiBatchAnswerWait))
 				if err != nil {
-					return apiBatchAnswerError(err)
+					return apiBatchAnswerError(args[0], err)
 				}
 				answer.Delivered, answer.Detail = receipt.Delivered, receipt.Detail
 			} else {
 				reply, err := c.AnswerBatchQuestion(ctx, args[0], args[1], args[2])
 				if err != nil {
-					return apiBatchAnswerError(err)
+					return apiBatchAnswerError(args[0], err)
 				}
 				answer.Delivered, answer.Detail = reply.Delivered, reply.Detail
 			}
@@ -367,11 +367,14 @@ func newAPIBatchAnswerCmd() *cobra.Command {
 }
 
 // apiBatchAnswerError adds the codes of the local batch answer: 7 for a stale
-// or conflicting question, 8 when the answer cannot be taken.
-func apiBatchAnswerError(err error) error {
+// or conflicting question, 8 when the answer cannot be taken. A missing
+// question identity (428) is a usage error.
+func apiBatchAnswerError(root string, err error) error {
 	var apiErr *apiclient.APIError
 	if errors.As(err, &apiErr) {
 		switch {
+		case apiErr.Status == http.StatusPreconditionRequired:
+			return apisessions.APIConfigurationError(fmt.Errorf("%w: give --token, --sequence and --route-revision of the question, as `rush api batch show %s --json` reports them on the node", err, root))
 		case apiErr.Status == http.StatusServiceUnavailable, apiErr.Detail == apiclient.BatchAnswerLostDetail:
 			return cliout.NewExitCodeError(8, err)
 		case apiErr.Status == http.StatusConflict && apiErr.Detail != apiclient.BatchNoQuestionDetail:
