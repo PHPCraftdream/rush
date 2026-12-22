@@ -56,11 +56,14 @@ type ParkResumeInstall struct {
 	// NoOwnerTurns stops batch events from starting model turns of owner
 	// sessions: the questions go to a person, not to the owner's model.
 	NoOwnerTurns bool
+	// ServiceOwnersOnly parks only leaves owned by an API service session;
+	// every other session keeps the live hold.
+	ServiceOwnersOnly bool
 }
 
-// localRouteRevision is the route fence of a parked question under the local
-// profile; 1 is the first-attempt value.
-const localRouteRevision = 2
+// parkRouteRevision is the route fence of a parked question under the built-in
+// profiles; 1 is the first-attempt value.
+const parkRouteRevision = 2
 
 // LocalParkResume is the profile of a one-shot CLI process that runs or resumes
 // a durable batch: the local operator answers.
@@ -74,10 +77,24 @@ func LocalParkResume() (ParkResumeInstall, error) {
 		Endpoint: childagent.ResumeEndpoint{
 			Kind: jobbatch.StampEndpointInvokingProcess, Address: "local", Authenticated: true,
 		},
-		RouteRevision: localRouteRevision,
+		RouteRevision: parkRouteRevision,
 		Principal:     principal,
 		NoOwnerTurns:  true,
 	}, nil
+}
+
+// ServedParkResume is the profile of a server process. Only batches of API
+// service sessions park: the token holder answers, as that session, and no
+// model turn runs for it (the default of apiServiceOwner).
+func ServedParkResume() ParkResumeInstall {
+	return ParkResumeInstall{
+		Enable: true,
+		Endpoint: childagent.ResumeEndpoint{
+			Kind: jobbatch.StampEndpointInvokingProcess, Address: "local", Authenticated: true,
+		},
+		RouteRevision:     parkRouteRevision,
+		ServiceOwnersOnly: true,
+	}
 }
 
 // DurableCapabilities is the durable-batch port of one App: real with the
@@ -614,6 +631,9 @@ func applyParkResumeWiring(p InstallParams, deps *agent.BatchInstallDeps) error 
 		RouteRevision: p.ParkResume.RouteRevision, Registry: childagent.NewResumeRegistry(),
 		Principal: p.ParkResume.Principal,
 	}
+	if p.ParkResume.ServiceOwnersOnly {
+		deps.ParkResume.ParkOwner = apiServiceOwner(p.CLI)
+	}
 	return nil
 }
 
@@ -687,8 +707,50 @@ func newExactCapableSink(writer *sql.DB, runner batchlife.BatchInjectRunner, dep
 			return false, nil
 		},
 		Host: deps.Host, Park: deps.AgentDeps.Park, Registry: deps.AgentDeps.ParkRegistry,
-		Wait: deps.AgentDeps.ParkRetryWait,
+		Wait: deps.AgentDeps.ParkRetryWait, DurableOnly: deps.ParkResume.ParkOwner != nil,
 	})
+}
+
+// exactAnswerer is the coordinator's exact answer of one parked question.
+type exactAnswerer interface {
+	AnswerBatchQuestionExact(context.Context, string, agent.ExactQuestionAddress, string) (agent.ExactAnswerResult, error)
+}
+
+const answerDriveTimeout = 30 * time.Second
+
+// DrivenAccept is the accept of a park-resume App: the installed exact answer,
+// which also continues the parked leaf in this process. Nil (no profile or no
+// coordinator) keeps the store-only accept.
+func DrivenAccept(profile ParkResumeInstall, coord agent.Coordinator) AnswerAccept {
+	exact, ok := coord.(exactAnswerer)
+	if !profile.Enable || !ok {
+		return nil
+	}
+	return func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
+		// A caller that hangs up must not strand an accepted answer.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), answerDriveTimeout)
+		defer cancel()
+		res, err := exact.AnswerBatchQuestionExact(ctx, owner, agent.ExactQuestionAddress{
+			Kind: agent.ExactQuestionParked, Ref: in.Ref, ChildSessionID: in.ChildSessionID,
+			Depth: int(in.Depth), RouteRevision: in.RouteRevision,
+		}, in.Text)
+		return res.Receipt, typedAnswerError(err)
+	}
+}
+
+// typedAnswerError gives the sink's refusals the store sentinels that callers
+// already map.
+func typedAnswerError(err error) error {
+	for _, m := range []struct{ sink, store error }{
+		{batchlife.ErrBatchExactNotReady, resume.ErrNotWaiting}, // not parked yet or gone: retry reads again
+		{batchlife.ErrBatchExactStaleAddress, resume.ErrRouteStale},
+		{batchlife.ErrBatchExactAnswerStopPending, resume.ErrStopRequested},
+	} {
+		if errors.Is(err, m.sink) {
+			return fmt.Errorf("%w: %w", m.store, err)
+		}
+	}
+	return err
 }
 
 // parkReaders are the read-only answer and park-image reads of an answer drive.

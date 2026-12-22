@@ -394,7 +394,8 @@ func (app *App) BatchOwnerAnswerExact(ctx context.Context, owner, root, node str
 	if app == nil || app.DB == nil {
 		return appbatch.BatchOwnerAnswerReceipt{}, errors.New("appbatch: exact answer: no database handle")
 	}
-	return appbatch.BatchOwnerAnswerExact(ctx, app.DB(), owner, root, node, token, sequence, routeRevision, text)
+	return appbatch.BatchOwnerAnswerExact(ctx, app.DB(), owner, root, node, token, sequence, routeRevision, text,
+		appbatch.DrivenAccept(app.batchParkResume, app.AgentCoordinator))
 }
 
 // BatchOwnerAnswerStatus reports the truthful state of one accepted exact

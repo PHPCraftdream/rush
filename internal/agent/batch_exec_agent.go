@@ -121,10 +121,8 @@ func (f batchAgentFamily) Start(ctx context.Context, env batchLeafEnv, l jobbatc
 	}
 	req.SetHandoff(pctClaimCapturedHandoffViaIngress(env, p))
 	req.Ingress = callIngress(env)
-	// RA2b (#378): resumed-Start consult, dormant unless the park port AND
-	// registry are wired. Exact parked scope + token; a hit resumes the
-	// child via the tool-tail continuation; foreign/stale/wrong-token fails
-	// closed (see childagent.ResumeVerdict).
+	// RA2b: resumed-Start consult of the exact parked scope (needs park port
+	// and registry); foreign or stale fails closed (childagent.ResumeVerdict).
 	var parkResume *parkResumeRef
 	if f.deps.Park != nil && f.deps.ParkRegistry != nil {
 		probe := childagent.ResumeRef{Owner: p.SessionID, Root: string(batchmeta.OutputRoot(l.ID)), Node: string(l.ID)}
@@ -297,16 +295,18 @@ func (e *batchAgentExecution) disownParkResume() {
 
 // ask implements the host question channel of one incarnation.
 func (e *batchAgentExecution) askBatchQuestion(ctx context.Context, depth int, question string) (json.RawMessage, error) {
-	// Runtime guard ahead of hold AND publish: a no-route incarnation can
-	// never park the scope or emit a child_question notice (no eternal
-	// await, no fake success).
+	// Guard ahead of hold AND publish: a no-route incarnation never parks or
+	// notifies (no eternal await, no fake success).
 	if !e.questionRoute {
 		return nil, batchinst.ErrBatchQuestionNoRoute
 	}
-	if e.deps.ParkResumeAttached && depth != 1 { // PORT-A: not portable, typed refusal.
+	parks := e.deps.Park != nil && depth == 1
+	if e.deps.ParkOwner != nil { // only named owners park; the rest keep the live hold.
+		parks = parks && e.deps.ParkOwner(ctx, e.snapshotExecutionRequest().SessionID)
+	} else if e.deps.ParkResumeAttached && depth != 1 { // PORT-A: not portable, typed refusal.
 		return nil, fmt.Errorf("%w (depth %d)", childagent.ErrParkAskNotPortable, depth)
 	}
-	if e.deps.Park != nil && depth == 1 { // CHILD RA2a: durable park ask.
+	if parks { // CHILD RA2a: durable park ask.
 		return nil, e.parkAskImpl(ctx, depth, question)
 	}
 	h, err := e.scope.hold(depth)
@@ -517,8 +517,6 @@ func pctClaimCapturedHandoffViaIngress(env batchLeafEnv, p batchLeafPayload) *to
 	}, p.SessionID, p.ToolCallID)
 }
 
-// R7c design-history comment block (behavior mapping and open decisions) removed 2026-12-13; the live contracts are the code and its tests.
-
 type batchGenericFamily struct{}
 
 func newBatchGenericFamily() batchLeafFamily { return batchGenericFamily{} }
@@ -686,9 +684,6 @@ func validateBatchOwnerPayloads(owner string, spec jobbatch.Spec) error {
 		}, nil
 	})
 }
-
-// W152: former batch_delivery.go root compatibility names were absorbed
-// verbatim into this authorized file (no new root file).
 
 type (
 	// batchDoneSource is the moved agent.batchDoneSource alias.
