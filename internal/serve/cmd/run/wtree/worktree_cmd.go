@@ -15,6 +15,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	wtcommit "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtcommit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtprune"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -31,12 +32,16 @@ var worktreeCmd = &cobra.Command{
 		"                 Merge a rush-managed worktree's branch into a target branch.\n" +
 		"  exec <slug> -- <cmd> [args...]\n" +
 		"                 Run a read-only allow-listed command in the worktree (no shell).\n" +
+		"  commit <slug> (--all | --paths <p>... | --from-last-run) -m <text>\n" +
+		"                 Commit a lane's changes from the parent; never pushes.\n" +
 		"  status <slug> [--json] [--base <ref>]\n" +
 		"                 Show a lane's read-only git status; --all for every lane.\n" +
 		"  diff <slug> [--stat] [--name-only] [--base <ref>] [-- <paths>...]\n" +
 		"                 Show a lane's read-only diff.\n" +
 		"  log <slug> [-n N] [--range <a>..<b>] [--json]\n" +
-		"                 Show a lane's read-only commit log.",
+		"                 Show a lane's read-only commit log.\n" +
+		"  prune --merged-into <branch> [--older-than <duration>] [--dry-run]\n" +
+		"                 Remove every rush-managed worktree fully merged into a target branch.",
 }
 
 var worktreeRemoveCmd = &cobra.Command{
@@ -528,6 +533,44 @@ func commitLiveProbe(ctx context.Context, wtPath, mainRoot string) (sessionID, k
 	return live.SessionID, live.KillCommand, err
 }
 
+// pruneDeps wires wtprune to wtree's real implementations, which keeps
+// wtprune free of any wtree import (wtree imports wtprune to register
+// the command, so the reverse import would cycle).
+func pruneDeps() wtprune.Deps {
+	// One read of the stores per listing; each removal checks again on its own.
+	var recorded func() ([]recordedLiveRun, error)
+	return wtprune.Deps{
+		MainRoot: MainCheckoutRoot,
+		List: func(ctx context.Context, mainRoot string) ([]wtprune.Entry, error) {
+			entries, err := ListGitWorktrees(ctx, mainRoot)
+			if err != nil {
+				return nil, err
+			}
+			recorded = sync.OnceValues(func() ([]recordedLiveRun, error) { return recordedLiveRuns(ctx, mainRoot) })
+			out := make([]wtprune.Entry, 0, len(entries))
+			for _, e := range entries {
+				slug, ok := worktreeSlugOf(mainRoot, e.Path)
+				if !ok || slug == "" {
+					continue
+				}
+				out = append(out, wtprune.Entry{
+					Slug: slug, Path: e.Path, Branch: e.Branch,
+					Head: e.Head, Detached: e.Detached,
+				})
+			}
+			return out, nil
+		},
+		LiveSession: func(_ context.Context, wtPath, mainRoot string) (string, error) {
+			live, err := worktreeLiveSessionIn(wtPath, mainRoot, recorded)
+			if err != nil {
+				return "", err
+			}
+			return live.SessionID, nil
+		},
+		IsDirty: worktreeIsDirty,
+	}
+}
+
 // NewWorktreeCmd returns the rush worktreeCmd command tree, registering its flags and children
 // exactly once (former package init body; lane K2 of the sprint0 cmd split
 // removed package init registration). The command object itself is a package
@@ -575,8 +618,8 @@ func NewWorktreeCmd() *cobra.Command {
 				"options.worktree.default_base, else origin/main when it exists)")
 		worktreeLogCmd.Flags().Bool("json", false, "Print the log as a JSON array")
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
-			worktreeMergeCmd, worktreeStatusCmd, worktreeDiffCmd, worktreeLogCmd)
-		worktreeCmd.AddCommand(wtcommit.NewCommitCmd(commitLiveProbe))
+			worktreeMergeCmd, worktreeStatusCmd, worktreeDiffCmd, worktreeLogCmd,
+			wtcommit.NewCommitCmd(commitLiveProbe), wtprune.NewPruneCmd(pruneDeps()))
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }
