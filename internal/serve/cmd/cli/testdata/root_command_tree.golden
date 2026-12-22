@@ -675,6 +675,13 @@ worktree prune|prune --merged-into <branch> [--older-than <duration>] [--dry-run
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false
 worktree remove|remove <slug>
+worktree sync|--fetch||bool|false
+worktree sync|--force||bool|false
+worktree sync|--from||string|
+worktree sync|--json||bool|false
+worktree sync|--keep-conflicts||bool|false
+worktree sync|--strategy||stringArray|[]
+worktree sync|sync <slug>
 worktree status|--all||bool|false
 worktree status|--base||string|
 worktree status|--json||bool|false

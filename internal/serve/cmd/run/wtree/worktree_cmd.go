@@ -17,6 +17,7 @@ import (
 	wtcommit "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtcommit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtland"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtprune"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtsync"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -621,7 +622,8 @@ func NewWorktreeCmd() *cobra.Command {
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
 			worktreeMergeCmd, worktreeStatusCmd, worktreeDiffCmd, worktreeLogCmd,
 			wtcommit.NewCommitCmd(commitLiveProbe), wtprune.NewPruneCmd(pruneDeps()),
-			wtland.NewPushCmd(commitLiveProbe), wtland.NewPRCmd(), wtland.NewLandCmd(commitLiveProbe))
+			wtland.NewPushCmd(commitLiveProbe), wtland.NewPRCmd(), wtland.NewLandCmd(commitLiveProbe),
+			wtsync.NewSyncCmd(commitLiveProbe))
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }

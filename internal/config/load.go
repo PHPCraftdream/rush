@@ -285,6 +285,12 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 		return nil, fmt.Errorf("invalid permissions.run write scope: %w", err)
 	}
 
+	if cfg.Options != nil && cfg.Options.Worktree != nil {
+		if err := cfg.Options.Worktree.Validate(); err != nil {
+			return nil, err
+		}
+	}
+
 	// The no-repo walk limits must key on the working directory Load was
 	// given, not the process CWD: an SDK host (sdk.Open +
 	// Options.WorkingDir) runs with its process CWD somewhere else
@@ -443,6 +449,9 @@ func ResolveWorktreeOptions(workingDir, dataDir string) (cfgmodel.WorktreeOption
 	}
 	if cfg.Options == nil || cfg.Options.Worktree == nil {
 		return cfgmodel.WorktreeOptions{}, nil
+	}
+	if err := cfg.Options.Worktree.Validate(); err != nil {
+		return cfgmodel.WorktreeOptions{}, err
 	}
 	return *cfg.Options.Worktree, nil
 }
