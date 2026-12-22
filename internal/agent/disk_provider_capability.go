@@ -845,6 +845,9 @@ func (b *BatchCLIBuilder) RestoreRegistry(ctx context.Context, sessionID, regist
 	if policy.FolderScope != nil {
 		ctx = WithFolderScopeSpec(ctx, policy.FolderScope)
 	}
+	if policy.ChildAsk {
+		ctx = batchmeta.WithChildAsk(ctx)
+	}
 	bind, err := b.bind(ctx, sessionID, policy.MessageID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStoredToolsetUnavailable, err)

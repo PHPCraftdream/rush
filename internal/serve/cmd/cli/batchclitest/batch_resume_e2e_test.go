@@ -57,6 +57,7 @@ type durableProvider struct {
 
 	mu       sync.Mutex
 	requests map[string][][]durableMessage
+	offered  map[string][][]string // Tool names of each request.
 }
 
 func (p *durableProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -70,9 +71,9 @@ func (p *durableProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} `json:"tools"`
 	}
 	_ = json.Unmarshal(body, &request)
-	delegated := false
+	var names []string
 	for _, tool := range request.Tools {
-		delegated = delegated || tool.Function.Name == "ask_question"
+		names = append(names, tool.Function.Name)
 	}
 	prompts := ""
 	var results []durableMessage
@@ -93,12 +94,13 @@ func (p *durableProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	// Title requests and other side calls carry no tools.
-	if !delegated || step == "" {
+	if len(names) == 0 || step == "" {
 		writeDurableText(w, "ok")
 		return
 	}
 	p.mu.Lock()
 	p.requests[step] = append(p.requests[step], request.Messages)
+	p.offered[step] = append(p.offered[step], names)
 	p.mu.Unlock()
 	script := p.scripts[step]
 	if len(results) >= len(script) {
@@ -126,6 +128,12 @@ func (p *durableProvider) seen(step string) [][]durableMessage {
 	return slices.Clone(p.requests[step])
 }
 
+func (p *durableProvider) tools(step string) [][]string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.offered[step])
+}
+
 const durableChunk = `{"id":"q","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":%s,"finish_reason":%s}],"usage":%s}`
 
 const durableUsage = `{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}`
@@ -149,23 +157,34 @@ type durableCLI struct {
 	provider                      *durableProvider
 }
 
+// newDurableCLI configures a worker slot: its delegated agent can write.
 func newDurableCLI(t *testing.T, scripts map[string][]durableTurn) *durableCLI {
+	t.Helper()
+	return newDurableCLIModels(t, scripts, true)
+}
+
+func newDurableCLIModels(t *testing.T, scripts map[string][]durableTurn, worker bool) *durableCLI {
 	t.Helper()
 	root := t.TempDir()
 	c := &durableCLI{
 		project: filepath.Join(root, "project"), data: filepath.Join(root, "data"),
 		config: filepath.Join(root, "config"), global: filepath.Join(root, "global"),
-		provider: &durableProvider{scripts: scripts, requests: map[string][][]durableMessage{}},
+		provider: &durableProvider{
+			scripts: scripts, requests: map[string][][]durableMessage{}, offered: map[string][][]string{},
+		},
 	}
 	for _, dir := range []string{c.project, c.data, c.config, c.global} {
 		require.NoError(t, os.MkdirAll(dir, 0o700))
 	}
 	srv := httptest.NewServer(c.provider)
 	t.Cleanup(srv.Close)
-	// The worker slot is what gives a delegated agent ask_question and write.
 	model := `{"provider":"local","model":"probe"}`
-	cfg := fmt.Sprintf(`{"options":{"disable_default_providers":true},"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[{"id":"probe","name":"Probe","context_window":200000,"default_max_tokens":1000}]}},"models":{"smart":%s,"fast":%s,"worker":%s}}`,
-		srv.URL, model, model, model)
+	models := fmt.Sprintf(`"smart":%s,"fast":%s`, model, model)
+	if worker {
+		models += `,"worker":` + model
+	}
+	cfg := fmt.Sprintf(`{"options":{"disable_default_providers":true},"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[{"id":"probe","name":"Probe","context_window":200000,"default_max_tokens":1000}]}},"models":{%s}}`,
+		srv.URL, models)
 	require.NoError(t, os.WriteFile(filepath.Join(c.project, "rush.json"), []byte(cfg), 0o600))
 	return c
 }
@@ -380,4 +399,45 @@ func TestBatchDurableParallelQuestionsAnsweredOneByOne(t *testing.T) {
 	c.requireOneResult(t, c.childSession(t, two.node), "call-STEP-TWO-0")
 	require.Len(t, c.provider.seen("STEP-ONE"), 2)
 	require.Len(t, c.provider.seen("STEP-TWO"), 2)
+}
+
+// Without a worker slot the delegated agent of a durable batch gets
+// ask_question and nothing else, in the first process and after a resume.
+// Fails if BatchSubmitDurable stops marking the tool build (the first run exits
+// 0), or if RestoreRegistry drops the stored mark (the second question is lost).
+func TestBatchDurableWithoutWorkerAsksAndStaysReadOnly(t *testing.T) {
+	c := newDurableCLIModels(t, map[string][]durableTurn{
+		"STEP-PLAIN": {sayTurn("plain done")},
+		"STEP-ONE":   {askTurn("Which port?"), askTurn("Which host?"), sayTurn("step one done")},
+	}, false)
+
+	// The baseline: the tools of the same agent in a batch that is not durable.
+	spec := filepath.Join(c.project, "plain.json")
+	require.NoError(t, os.WriteFile(spec, []byte(
+		`{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"STEP-PLAIN: do your part"}}]}`), 0o600))
+	code, stdout, stderr := c.run(t, "", "batch", "run", "-f", spec)
+	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	require.NotEmpty(t, c.provider.tools("STEP-PLAIN"))
+	plain := c.provider.tools("STEP-PLAIN")[0]
+	require.Contains(t, plain, "view")
+	require.NotContains(t, plain, "ask_question")
+	for _, name := range []string{
+		"agent", "bash", "run_command", "edit", "multiedit", "write", "delete_files", "download",
+		"fs_write", "fs_replace", "fs_write_lines", "fs_delete",
+	} {
+		require.NotContains(t, plain, name)
+	}
+
+	first := c.paused(t, []string{"Which port?"}, c.submit(t, "parallel", "STEP-ONE")...)[0]
+	c.answer(t, first, "8080")
+	second := c.paused(t, []string{"Which host?"}, "batch", "resume", first.root)[0]
+	c.answer(t, second, "db.local")
+	out := c.finished(t, first.root)
+	require.Contains(t, out, "step one done 8080 db.local")
+
+	offered := c.provider.tools("STEP-ONE")
+	require.Len(t, offered, 3)
+	for _, names := range offered {
+		require.ElementsMatch(t, append(slices.Clone(plain), "ask_question"), names)
+	}
 }

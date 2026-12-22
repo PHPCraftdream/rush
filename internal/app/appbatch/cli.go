@@ -13,6 +13,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -435,6 +436,9 @@ func batchAddRoute(p BatchCLIParams, ctx context.Context, root, node string, ite
 			return ref
 		}
 		route = inherited
+		if inherited { // Only a durable root inherits a route.
+			ctx = batchmeta.WithChildAsk(ctx)
+		}
 	}
 	// Keep the caller-selected question route while retaining owner-process Add checks.
 	b, err := agent.NewBatchCLIBuilderWithQuestionRoute(p.Coord(), p.BatchWorkIngress(), route)
@@ -767,7 +771,7 @@ func BatchSubmitDurable(p BatchCLIParams, ctx context.Context, owner string, spe
 		ProfileVersion: jobbatch.StampProfileVersionV1,
 		CreatedAt:      createdAt,
 	}
-	translated, release, err := BatchCLISpecWithQuestionRoute(p, ctx, owner, uuid.NewString(), spec, true)
+	translated, release, err := BatchCLISpecWithQuestionRoute(p, batchmeta.WithChildAsk(ctx), owner, uuid.NewString(), spec, true)
 	if err != nil {
 		return "", err
 	}
