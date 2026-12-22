@@ -243,8 +243,9 @@ func TestMaintenanceClosesStuckQuestion(t *testing.T) {
 				require.NoError(t, err)
 			}
 			// The store an older binary left: nodes settled, question open.
-			_, err := seed.ExecContext(t.Context(), `UPDATE batch_nodes
-				SET state = 'interrupted', announced = 1, announce_message_id = 'ack' WHERE root_id = 'r1'`)
+			_, err := seed.ExecContext(t.Context(), `UPDATE batch_nodes SET state = 'interrupted',
+				announced = (node_id = root_id), announce_message_id = CASE WHEN node_id = root_id THEN 'ack' END
+				WHERE root_id = 'r1'`)
 			require.NoError(t, err)
 
 			host, _ := newPauseHost(t, dir)
