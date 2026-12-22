@@ -842,6 +842,8 @@ type Launch struct {
 	ID    ID       `json:"id"`
 	Token uint64   `json:"token"` // Unique within one Runner.
 	Task  TaskSpec `json:"task"`
+	// Deadline is when Task.Timeout ends for this leaf; zero without one.
+	Deadline time.Time `json:"-"`
 }
 
 // Executor owns actual execution and its output.

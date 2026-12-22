@@ -179,8 +179,16 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 		}
 	}
 	nodeSeq := make(map[string]uint64, len(latest))
+	// The latest question of a step carries its leaf deadline.
+	deadlines := make(map[string]time.Time, len(latest))
 	for _, qu := range img.Questions {
-		nodeSeq[qu.NodeID] = max(nodeSeq[qu.NodeID], uint64(qu.QuestionSeq))
+		if uint64(qu.QuestionSeq) < nodeSeq[qu.NodeID] {
+			continue
+		}
+		nodeSeq[qu.NodeID] = uint64(qu.QuestionSeq)
+		if qu.HardDeadline.Valid && qu.HardDeadline.Int64 > 0 {
+			deadlines[qu.NodeID] = time.Unix(qu.HardDeadline.Int64, 0)
+		}
 	}
 	for _, r := range ledger {
 		nodeSeq[r.NodeID] = max(nodeSeq[r.NodeID], uint64(r.Seq))
@@ -219,6 +227,9 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			ControlPending: n.ControlPending == 1,
 			Announced:      n.Announced == 1,
 			Spec:           spec,
+		}
+		if spec.Task != nil && spec.Task.Timeout > 0 {
+			an.Deadline = deadlines[n.NodeID]
 		}
 		if live[n.NodeID] && n.Kind == "task" {
 			p, err := adoptPark(img, latest[n.NodeID], cursors[n.NodeID], ad)

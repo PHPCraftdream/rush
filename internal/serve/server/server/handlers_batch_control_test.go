@@ -273,9 +273,8 @@ func TestBatchAddTypedWrapperRejectionsBeforeDecode(t *testing.T) {
 		{`{"batch":{"mode":"parallel","items":[],"items":[]}}`, "duplicate_field"},
 		{`{"batch":{"Mode":"parallel","items":[]}}`, "wrong_case_field"},
 		{`{"Task":{"kind":"c"}}`, "wrong_case_field"},
-		// A nested batch container refuses a later-lane `timeout` (task
-		// leaves only) with its typed reservation.
-		{`{"batch":{"mode":"parallel","items":[{"batch":{"mode":"parallel","items":[],"timeout":"45s"}}]}}`, "not_yet_available"},
+		// `timeout` is a leaf member: a nested batch container cannot carry it.
+		{`{"batch":{"mode":"parallel","items":[{"batch":{"mode":"parallel","items":[],"timeout":"45s"}}]}}`, "invalid_placement"},
 		// P1 on a nested batch container is invalid_placement.
 		{`{"batch":{"mode":"parallel","items":[{"batch":{"mode":"parallel","needs":["a"],"items":[]}}]}}`, "invalid_placement"},
 	} {
@@ -326,7 +325,7 @@ func TestBatchAddTypedLeafKeepsTimeoutAndNestedLogic(t *testing.T) {
 		batchControlPayload{
 			SessionID: owner.ID, RootID: root, NodeID: node,
 			Items: []json.RawMessage{json.RawMessage(
-				`{"task":{"kind":"controlled","payload":{"tool":"view"},"timeout":45000000000,"id":"a","needs":["root"],"if":"always()"}}`)},
+				`{"task":{"kind":"controlled","payload":{"tool":"view"},"timeout":"45s","id":"a","needs":["root"],"if":"always()"}}`)},
 		})
 	var result BatchControlResult
 	require.NoError(t, json.Unmarshal(got.Payload, &result))
