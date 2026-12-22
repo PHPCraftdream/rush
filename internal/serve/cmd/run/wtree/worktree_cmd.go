@@ -14,6 +14,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	wtcommit "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtcommit"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -520,6 +521,13 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 	return writer.Flush()
 }
 
+// commitLiveProbe gives `rush worktree commit` the same live-run check merge
+// and remove use.
+func commitLiveProbe(ctx context.Context, wtPath, mainRoot string) (sessionID, killCommand string, err error) {
+	live, err := worktreeLiveSession(ctx, wtPath, mainRoot)
+	return live.SessionID, live.KillCommand, err
+}
+
 // NewWorktreeCmd returns the rush worktreeCmd command tree, registering its flags and children
 // exactly once (former package init body; lane K2 of the sprint0 cmd split
 // removed package init registration). The command object itself is a package
@@ -568,6 +576,7 @@ func NewWorktreeCmd() *cobra.Command {
 		worktreeLogCmd.Flags().Bool("json", false, "Print the log as a JSON array")
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
 			worktreeMergeCmd, worktreeStatusCmd, worktreeDiffCmd, worktreeLogCmd)
+		worktreeCmd.AddCommand(wtcommit.NewCommitCmd(commitLiveProbe))
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }
