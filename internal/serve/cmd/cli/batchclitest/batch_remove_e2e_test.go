@@ -124,15 +124,13 @@ func TestBatchDurableLiveResumeStopUsesOwnerControlNotParkedSettlement(t *testin
 		t.Fatalf("resume provider barrier was not reached: %v", ctx.Err())
 	}
 
+	// The resumed process owns the claim, so the stop must go to it and not to
+	// the parked settlement; it may end the root before this test looks again.
+	require.NotEqual(t, portable.HandoffClaimHost, c.query(t, `SELECT claim_host_id FROM batch_adoptions WHERE root_id = ?`, hint.root))
 	code, stopOut, stopErr := c.run(t, "", "batch", "stop", hint.root)
 	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stopOut, stopErr)
 	require.Contains(t, stopOut, "stop queued:")
 	require.NotContains(t, stopOut, "stop settled")
-	// The claim is owned by the resumed process, so the parked branch must not settle it.
-	require.Equal(t, "0", c.query(t, `SELECT count(*) FROM batch_nodes WHERE node_id = ? AND state IN ('completed','failed','cancelled','timed_out','interrupted','skipped')`, hint.root))
-	require.Equal(t, "claimed", c.query(t, `SELECT state FROM batch_adoptions WHERE root_id = ?`, hint.root))
-	require.NotEqual(t, portable.HandoffClaimHost, c.query(t, `SELECT claim_host_id FROM batch_adoptions WHERE root_id = ?`, hint.root))
-
 	close(release)
 	<-done
 }
@@ -143,7 +141,8 @@ func TestBatchDurableResumedRootIsRemovedAfterSuccessfulResume(t *testing.T) {
 	hint := c.paused(t, []string{"Which port?"}, c.submit(t, "parallel", "STEP-ONE")...)[0]
 	c.answer(t, hint, "8080")
 	c.finished(t, hint.root)
-	require.Equal(t, "released", c.query(t, `SELECT state FROM batch_adoptions WHERE root_id = ?`, hint.root))
+	require.Equal(t, "released", c.query(t, `SELECT state FROM batch_adoptions WHERE root_id = ?`, hint.root),
+		"adoption row: %s", c.query(t, `SELECT state || ' claim=' || claim_host_id || ' epoch=' || epoch || ' dispatch=' || dispatch_host_id FROM batch_adoptions WHERE root_id = ?`, hint.root))
 
 	out := c.ok(t, "batch", "stop", hint.root, "--remove")
 

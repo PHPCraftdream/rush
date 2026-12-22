@@ -21,7 +21,7 @@ func TestProjectStoreCLIEntry(t *testing.T) {
 	}{
 		{
 			name: "default unchanged",
-			args: []string{"sessions", "list"},
+			args: []string{"sessions", "locks"},
 			want: func(t *testing.T, cwd, root string) {
 				// Removing the opt-in guard would divert default data from <cwd>/.rush.
 				require.FileExists(t, filepath.Join(cwd, ".rush", "rush_store_v1.db"))
@@ -32,7 +32,7 @@ func TestProjectStoreCLIEntry(t *testing.T) {
 		},
 		{
 			name: "opt in",
-			args: []string{"sessions", "list"},
+			args: []string{"sessions", "locks"},
 			env:  map[string]string{"RUSH_PROJECT_STORE": "1"},
 			want: func(t *testing.T, cwd, root string) {
 				// Removing userProjectDataDir routing would leave the opt-in store uncreated.
@@ -58,7 +58,7 @@ func TestProjectStoreCLIEntry(t *testing.T) {
 		},
 		{
 			name: "fallback",
-			args: []string{"sessions", "list"},
+			args: []string{"sessions", "locks"},
 			env:  map[string]string{"RUSH_PROJECT_STORE": "1", "RUSH_PROJECT_DATA_DIR": "__BLOCKED_PATH__"},
 			want: func(t *testing.T, cwd, _ string) {
 				// Returning the local fallback when the configured store cannot be created preserves startup.
@@ -92,17 +92,17 @@ func TestProjectStoreCLIEntry(t *testing.T) {
 				args = []string{"projects", "relink", old, moved}
 			}
 			if tc.name == "relink" {
-				_, stderr, err := runCLIProcess(t, old, cliE2EChild, []string{"sessions", "list"}, extra)
+				_, stderr, err := runCLIProcess(t, old, cliE2EDispatch, []string{"sessions", "locks"}, extra)
 				require.NoError(t, err, stderr)
 			}
-			_, stderr, err := runCLIProcess(t, cwd, cliE2EChild, args, extra)
+			_, stderr, err := runCLIProcess(t, cwd, cliE2EDispatch, args, extra)
 			require.NoError(t, err, stderr)
 			if tc.name == "default unchanged" {
-				_, _, err = runCLIProcess(t, cwd, cliE2EChild, []string{"projects"}, extra)
+				_, _, err = runCLIProcess(t, cwd, cliE2EDispatch, []string{"projects"}, extra)
 				require.NoError(t, err)
 			}
 			if tc.name == "opt in" {
-				_, _, err = runCLIProcess(t, cwd, cliE2EChild, []string{"projects"}, extra)
+				_, _, err = runCLIProcess(t, cwd, cliE2EDispatch, []string{"projects"}, extra)
 				require.NoError(t, err)
 			}
 			wantRoot := root
@@ -116,7 +116,7 @@ func TestProjectStoreCLIEntry(t *testing.T) {
 				return cwd
 			}(), wantRoot)
 			if tc.name == "relink" {
-				_, stderr, err = runCLIProcess(t, moved, cliE2EChild, []string{"sessions", "list"}, extra)
+				_, stderr, err = runCLIProcess(t, moved, cliE2EDispatch, []string{"sessions", "locks"}, extra)
 				require.NoError(t, err, stderr)
 				require.NoFileExists(t, filepath.Join(moved, ".rush", "rush_store_v1.db"))
 			}
@@ -137,10 +137,10 @@ func TestProjectStoreOptInKeepsExistingSessions(t *testing.T) {
 		"RUSH_GLOBAL_CONFIG":    filepath.Join(base, "global-config"),
 		"RUSH_PROJECT_DATA_DIR": root,
 	}
-	_, stderr, err := runCLIProcess(t, cwd, cliE2EChild, []string{"sessions", "list"}, env)
+	_, stderr, err := runCLIProcess(t, cwd, cliE2EDispatch, []string{"sessions", "locks"}, env)
 	require.NoError(t, err, stderr)
 	env["RUSH_PROJECT_STORE"] = "1"
-	_, stderr, err = runCLIProcess(t, cwd, cliE2EChild, []string{"sessions", "list"}, env)
+	_, stderr, err = runCLIProcess(t, cwd, cliE2EDispatch, []string{"sessions", "locks"}, env)
 	require.NoError(t, err, stderr)
 	require.NoFileExists(t, filepath.Join(cwd, ".rush", "project-store.json"))
 	entries, err := os.ReadDir(root)
@@ -180,7 +180,7 @@ func TestLinkedWorktreeUsesMainProjectStoreCLI(t *testing.T) {
 		"RUSH_PROJECT_STORE":    "1",
 		"RUSH_PROJECT_DATA_DIR": dataRoot,
 	}
-	_, stderr, err := runCLIProcess(t, main, cliE2EChild, []string{"sessions", "list"}, env)
+	_, stderr, err := runCLIProcess(t, main, cliE2EDispatch, []string{"sessions", "locks"}, env)
 	require.NoError(t, err, stderr)
 	store, ok := readPointer(filepath.Join(main, ".rush", "project-store.json"))
 	require.True(t, ok)
@@ -191,7 +191,7 @@ func TestLinkedWorktreeUsesMainProjectStoreCLI(t *testing.T) {
 		}
 	}
 	// Removing linked-main resolution would create a local linked-worktree database.
-	_, stderr, err = runCLIProcess(t, worktree, cliE2EChild, []string{"sessions", "list"}, env)
+	_, stderr, err = runCLIProcess(t, worktree, cliE2EDispatch, []string{"sessions", "locks"}, env)
 	require.NoError(t, err, stderr)
 	require.FileExists(t, filepath.Join(store, "rush_store_v1.db"))
 	require.NoFileExists(t, filepath.Join(worktree, ".rush", "rush_store_v1.db"))
