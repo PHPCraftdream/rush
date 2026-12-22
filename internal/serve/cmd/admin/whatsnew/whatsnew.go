@@ -300,7 +300,7 @@ func runWhatsnew(cmd *cobra.Command, args []string) error {
 			Sections       []jsec `json:"sections"`
 		}{CurrentVersion: current, Since: since, Sections: []jsec{}}
 		for _, s := range selected {
-			payload.Sections = append(payload.Sections, jsec{Version: s.Version, Notes: s.Notes})
+			payload.Sections = append(payload.Sections, jsec(s))
 		}
 		b, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
