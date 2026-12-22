@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -329,6 +330,26 @@ func TestParkWatcherRetriesYBeyondBoundedAttempts(t *testing.T) {
 		func(context.Context) bool { return true }, func(jobbatch.Result) {},
 		func(context.Context, int) {}))
 	require.Equal(t, int32(parkSettleAttempts+2), attempts.Load())
+}
+
+// A faulted or closed runner and an ended step refuse Y for good: the watcher
+// gives up, or disposal would wait for it forever. Fails without the error in
+// parkRefusalFinal (the call then never returns).
+func TestParkWatcherStopsOnFinalRefusal(t *testing.T) {
+	for _, final := range []error{jobbatch.ErrCommitFailed, jobbatch.ErrTerminal, jobbatch.ErrClosed} {
+		port := ParkPortFunc(func(_ context.Context, e jobbatch.Event) error {
+			if e.Type == jobbatch.EventParkAcknowledged {
+				return fmt.Errorf("%w: refused", final)
+			}
+			return nil
+		})
+		exit := make(chan struct{})
+		close(exit)
+		err := ParkWatcher(t.Context(), port, "N", 1, 7, time.Second, exit,
+			func(context.Context) bool { return true }, func(jobbatch.Result) {},
+			func(context.Context, int) {})
+		require.ErrorIs(t, err, final)
+	}
 }
 
 func TestScopeExactPublicationUsesDurableSequence(t *testing.T) {

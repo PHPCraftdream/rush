@@ -160,6 +160,20 @@ func DefaultParkRetryWait(ctx context.Context, _ int) {
 	}
 }
 
+// parkRefusalFinal reports refusals no retry can change: the runner closed or
+// faulted, or the step is already over. Disposal waits for the watcher.
+func parkRefusalFinal(err error) bool {
+	for _, final := range []error{
+		jobbatch.ErrClosed, jobbatch.ErrClosing, jobbatch.ErrCommitFailed,
+		jobbatch.ErrTerminal, jobbatch.ErrUnknownNode, jobbatch.ErrReleased,
+	} {
+		if errors.Is(err, final) {
+			return true
+		}
+	}
+	return false
+}
+
 // parkRetryDelayMax caps the pause of the retries that outlive the bounded group.
 const parkRetryDelayMax = 2 * time.Second
 
@@ -261,7 +275,8 @@ func ParkWatcher(ctx context.Context, port ParkPort, node string, token, sequenc
 		Report: report,
 		Exit:   exit,
 		// Without Y an accepted answer never continues the step, so the watcher
-		// waits for quiet and keeps delivering until the runner takes it or closes.
+		// waits for quiet and keeps delivering until the runner takes it or the
+		// refusal is final.
 		Quiet: func(ctx context.Context) bool {
 			for quiet != nil && !quiet(ctx) {
 				pause(ctx)
@@ -271,7 +286,7 @@ func ParkWatcher(ctx context.Context, port ParkPort, node string, token, sequenc
 		Yacked: func(ctx context.Context) error {
 			for {
 				err := ack(jobbatch.EventParkAcknowledged)
-				if err == nil || errors.Is(err, jobbatch.ErrClosed) {
+				if err == nil || parkRefusalFinal(err) {
 					return err
 				}
 				pause(ctx)
