@@ -3,6 +3,7 @@ package jobbatch
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
@@ -776,16 +777,15 @@ func (e *Engine) Detach(root ID) {
 }
 
 // HasAdmittableWork reports whether any node of the root could still be
-// admitted once capacity frees (PORT-C2 handoff, dormant). It mirrors
+// admitted WITHOUT a parked leaf being answered (PORT-C2 handoff). It mirrors
 // candidate() over parkResumeCandidate()/eligible() WITHOUT the capacity
-// gates and WITHOUT the temporal sibling gates (ancestor MaxParallel and
-// sequential order clear as the tree settles, like capacity): the question
-// is "could admission EVER start this leaf", not "can it start now". Only
-// non-temporal impossibility refuses: a released, terminal or cause-held
+// gates (global, group and ancestor MaxParallel clear as work settles). The
+// sequential order gate counts only behind a head that waits for an answer;
+// a running head will clear it by itself. A released, terminal or cause-held
 // ancestor gets the leaf SKIPPED, never started. A consumed answer latched
-// for resume (parkResume) is admittable exactly like a fresh PENDING leaf;
-// a leaf holding an unconsumed park receipt (open question, or answer
-// accepted but not yet consumed) is dormant and admission never restarts it.
+// for resume (parkResume) is admittable; a leaf holding an unconsumed park
+// receipt (open question, or answer accepted but not yet consumed) is dormant
+// and admission never restarts it.
 func (e *Engine) HasAdmittableWork(root ID) bool {
 	for _, n := range e.nodes {
 		if n.view.Root != root || n.released || n.view.State.Terminal() || n.view.Cause != CauseNone {
@@ -815,15 +815,36 @@ func (e *Engine) HasAdmittableWork(root ID) bool {
 	return false
 }
 
-// parkAncestorsAdmittable reports whether every ancestor still allows the
-// leaf to EVER be admitted: no released, terminal or cause-held ancestor.
-// The temporal sibling gates (MaxParallel, sequential order) are deliberately
-// omitted — they clear as the tree settles, exactly like global capacity.
+// parkAncestorsAdmittable reports whether every ancestor allows the leaf to
+// be admitted without an answer: no released, terminal or cause-held ancestor,
+// and no earlier sequential sibling waiting for one.
 func (e *Engine) parkAncestorsAdmittable(n *treeNode) bool {
+	child := n
 	for p := n.parent; p != nil; p = p.parent {
 		if p.released || p.view.State.Terminal() || p.view.Cause != CauseNone {
 			return false
 		}
+		if p.view.Mode == ModeSequential {
+			for _, c := range p.children {
+				if !c.view.State.Terminal() {
+					if c != child && e.parkAwaitsAnswer(c) {
+						return false
+					}
+					break
+				}
+			}
+		}
+		child = p
 	}
 	return true
+}
+
+// parkAwaitsAnswer reports a subtree holding a leaf parked on an unconsumed
+// question: it cannot settle without an answer.
+func (e *Engine) parkAwaitsAnswer(n *treeNode) bool {
+	if n.task != nil {
+		return n.park != nil && !n.view.State.Terminal() && !n.parkResume && n.park.Quiesced &&
+			!n.park.Charged && (n.park.Phase == park.PhaseWaiting || n.park.Phase == park.PhaseAnswered)
+	}
+	return slices.ContainsFunc(n.children, e.parkAwaitsAnswer)
 }
