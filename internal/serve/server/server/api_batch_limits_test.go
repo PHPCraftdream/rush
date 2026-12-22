@@ -167,7 +167,7 @@ func TestBatchIntakeMatrixJoinedAndMixedFamilies(t *testing.T) {
 	body := `{"mode":"parallel","items":[` + matrixScanItem + `,` + matrixJoinItem + `,
 		{"id":"pick","matrix":{"flag":[true,false]},"if":"matrix.flag","tool":"view","input":{"file_path":"notes.txt"}},
 		{"id":"after","needs":["pick"],"tool":"view","input":{"file_path":"notes.txt"}},
-		{"id":"report","needs":["pick"],"if":"needs.pick.result == 'skipped'","tool":"view","input":{"file_path":"notes.txt"}}]}`
+		{"id":"report","needs":["pick"],"if":"always() && needs.pick.result == 'skipped'","tool":"view","input":{"file_path":"notes.txt"}}]}`
 	accepted := f.do(t, token, http.MethodPost, "/batches", body, "Idempotency-Key", "matrix-key").accepted(t)
 
 	replay := f.do(t, token, http.MethodPost, "/batches", body, "Idempotency-Key", "matrix-key").accepted(t)
