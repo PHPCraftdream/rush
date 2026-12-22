@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const builtinSkillFile = "rush:rush-config/SKILL.md"
+const builtinSkillFile = "rush://skills/rush-config/SKILL.md"
 
 var kindOutputs = map[string]any{"kind": map[string]any{"source": "resource_type", "type": "string"}}
 
