@@ -47,8 +47,10 @@ type pauseExec struct {
 	again    map[jobbatch.ID]bool
 	launches map[jobbatch.ID]jobbatch.Launch
 	reports  map[jobbatch.ID]func(jobbatch.Result)
-	seqs     []uint64 // published question sequences
-	block    func()   // consumed by the next ReadOutput
+	seqs     []uint64      // published question sequences
+	askedAt  int64         // question CreatedAt; an old one is past its TTL
+	timeout  time.Duration // item deadline of submitted leaves
+	block    func()        // consumed by the next ReadOutput
 	asks     sync.WaitGroup
 }
 
@@ -157,7 +159,7 @@ func (e *pauseExec) ask(node jobbatch.ID) {
 			AttemptOrdinal: 1, ChildSessionID: "child", AssistantMessageID: call,
 			ToolCallID: call, QuestionText: "which port?", RouteRevision: 7,
 			RoutePrincipalKind: e.op.Kind, RoutePrincipalID: e.op.ID, RouteReason: "local test",
-			EndpointKind: "invoking_process", EndpointID: e.op.ID, CreatedAt: 20,
+			EndpointKind: "invoking_process", EndpointID: e.op.ID, CreatedAt: e.askedAt,
 		})
 		if err != nil {
 			e.t.Errorf("pause fixture: publish: %v", err)
@@ -219,7 +221,7 @@ func newPauseHost(t *testing.T, dir string) (*localHost, *pauseExec) {
 	op, err := LocalOperatorPrincipalChecked()
 	require.NoError(t, err)
 	exec := &pauseExec{
-		t: t, op: op,
+		t: t, op: op, askedAt: 20,
 		scripts: map[jobbatch.ID]pauseScript{}, again: map[jobbatch.ID]bool{},
 		launches: map[jobbatch.ID]jobbatch.Launch{}, reports: map[jobbatch.ID]func(jobbatch.Result){},
 	}
@@ -265,7 +267,9 @@ func submitPauseRoot(t *testing.T, host *localHost, exec *pauseExec, root string
 			QuestionRoute: true,
 		})
 		require.NoError(t, err)
-		items = append(items, jobbatch.Spec{Task: &jobbatch.TaskSpec{Kind: batchdispatch.KindGeneric, Payload: payload}})
+		items = append(items, jobbatch.Spec{Task: &jobbatch.TaskSpec{
+			Kind: batchdispatch.KindGeneric, Payload: payload, Timeout: exec.timeout,
+		}})
 	}
 	exec.mu.Unlock()
 	scopeKey, err := durableScopeKey(host.dir)
