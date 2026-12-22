@@ -179,6 +179,7 @@ func TestLinkedWorktreeUsesMainProjectStoreCLI(t *testing.T) {
 		"RUSH_GLOBAL_CONFIG":    filepath.Join(base, "global-config"),
 		"RUSH_PROJECT_STORE":    "1",
 		"RUSH_PROJECT_DATA_DIR": dataRoot,
+		cliE2EDeployedEnv:       "1",
 	}
 	_, stderr, err := runCLIProcess(t, main, cliE2EDispatch, []string{"sessions", "locks"}, env)
 	require.NoError(t, err, stderr)
@@ -190,7 +191,7 @@ func TestLinkedWorktreeUsesMainProjectStoreCLI(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
-	// Removing linked-main resolution would create a local linked-worktree database.
+	// Without the main checkout's pointer the store is created in <main>/.rush.
 	_, stderr, err = runCLIProcess(t, worktree, cliE2EDispatch, []string{"sessions", "locks"}, env)
 	require.NoError(t, err, stderr)
 	require.FileExists(t, filepath.Join(store, "rush_store_v1.db"))
