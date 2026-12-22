@@ -40,6 +40,11 @@ type (
 		If    *string  `json:"if,omitempty"`
 		// ContinueOnError is the leaf-only tolerance declaration.
 		ContinueOnError bool `json:"continue_on_error,omitempty"`
+		// Matrix and MatrixBind expand a leaf under a parallel batch into rows.
+		Matrix     json.RawMessage `json:"matrix,omitempty"`
+		MatrixBind json.RawMessage `json:"matrix_bind,omitempty"`
+		// family is the encoded family of an expanded row.
+		family string
 	}
 	Control[I any] interface {
 		Run(context.Context, I, *toolwrap.PolicyLeafRegistry, Spec) (jobbatch.ID, error)
@@ -102,7 +107,7 @@ func NewTools[I any](c Control[I], reg *toolwrap.PolicyLeafRegistry, atCall func
 		})
 	}
 	return []fantasy.AgentTool{
-		mk("batch_run", "Run explicit recursive batch spec: {mode,on_fail,notify,max_parallel,items}; item is {tool,input,timeout} or {batch:{...}}. A task item may carry sibling-logic members: an optional author id (unique among siblings of the same batch), an optional nonempty needs array of sibling ids, and an optional if predicate string, e.g. {\"id\":\"guide\",\"tool\":\"view\",\"input\":{...}},{\"needs\":[\"guide\"],\"if\":\"failure()\",\"tool\":\"view\",\"input\":{...}} — the second item waits for guide and runs only if it fails; with needs and no if the predicate is success(), and the named siblings must exist and be admitted even when the predicate is statically false. A task item with continue_on_error: true counts its own ordinary failure as success for needs, sequential order and the root; its outcome stays failed (stop, timeout and start faults are never covered). Omitted notify defaults all; each is explicit. Tool names resolve only in this calling toolset.", func(ctx context.Context, p Params, call fantasy.ToolCall) (any, error) {
+		mk("batch_run", "Run explicit recursive batch spec: {mode,on_fail,notify,max_parallel,items}; item is {tool,input,timeout} or {batch:{...}}. A task item may carry sibling-logic members: an optional author id (unique among siblings of the same batch), an optional nonempty needs array of sibling ids, and an optional if predicate string, e.g. {\"id\":\"guide\",\"tool\":\"view\",\"input\":{...}},{\"needs\":[\"guide\"],\"if\":\"failure()\",\"tool\":\"view\",\"input\":{...}} — the second item waits for guide and runs only if it fails; with needs and no if the predicate is success(), and the named siblings must exist and be admitted even when the predicate is statically false. A task item with continue_on_error: true counts its own ordinary failure as success for needs, sequential order and the root; its outcome stays failed (stop, timeout and start faults are never covered). A task item with an id under a parallel batch may declare matrix, an object of up to 4 axes with up to 16 distinct strings, booleans or integers each (at most 64 combinations): it becomes one task per combination. matrix_bind {\"limit\":\"matrix.<axis>\"} sets view's limit per combination; if may read matrix.<axis>; needs on the id waits for every combination and reads failed, else cancelled, else skipped, else completed. Omitted notify defaults all; each is explicit. Tool names resolve only in this calling toolset.", func(ctx context.Context, p Params, call fantasy.ToolCall) (any, error) {
 			callInv, _, err := atCall(ctx, call)
 			if err != nil {
 				return nil, err

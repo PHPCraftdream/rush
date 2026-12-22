@@ -97,14 +97,14 @@ type Item struct {
 	If         *string
 	Path       string
 	Sequential bool
-	Matrix     bool
-	MatrixBind bool
 	Env        bool
 	Inputs     bool
 	Outputs    bool
 	Exports    bool
 	// ExportsAnswer lets consumers read this item as answers.<Name>.
 	ExportsAnswer bool
+	// Family marks one row of a static matrix; rows share Name.
+	Family *Family
 }
 
 // Edge is one normalized, deduplicated dependency edge.
@@ -259,6 +259,11 @@ type Decision struct {
 // needs. Unknown needs, later features, arity and type errors are static
 // failures even inside operands a short-circuit would never visit.
 func Compile(source, path string, needs []string) (*Program, error) {
+	return compile(source, path, needs, nil)
+}
+
+// compile resolves matrix.<axis> to the row's literal value in matrix.
+func compile(source, path string, needs []string, matrix map[string]Value) (*Program, error) {
 	if len(source) > MaxExpressionBytes {
 		return nil, diag("limit_expression_bytes", path, "", MaxExpressionBytes)
 	}
@@ -284,7 +289,7 @@ func Compile(source, path string, needs []string) (*Program, error) {
 	for _, n := range needs {
 		needSet[n] = true
 	}
-	p := parser{src: source, path: path, needSet: needSet}
+	p := parser{src: source, path: path, needSet: needSet, matrix: matrix}
 	p.next()
 	root := p.parseOr(0)
 	if p.err != nil {
@@ -336,6 +341,16 @@ func isEmptyExpression(s string) bool {
 // if without any status call is success() && (if); a status call anywhere in
 // the AST means the expression is used exactly.
 func CompileGuard(source *string, path string, needs []string) (*Program, error) {
+	return CompileRowGuard(source, path, needs, nil)
+}
+
+// CompileRowGuard is CompileGuard for one matrix row, whose predicate may read
+// its own matrix.<axis> values; family is nil for an ordinary leaf.
+func CompileRowGuard(source *string, path string, needs []string, family *Family) (*Program, error) {
+	var matrix map[string]Value
+	if family != nil {
+		matrix = family.Values
+	}
 	// Enforce the needs ceiling even when source is nil (no expression to
 	// route through Compile), so the implicit guard cannot bypass the limit.
 	if len(needs) > MaxNeeds {
@@ -352,7 +367,7 @@ func CompileGuard(source *string, path string, needs []string) (*Program, error)
 		}
 		return &Program{needs: append([]string(nil), needs...), implicit: true, path: path}, nil
 	}
-	p, err := Compile(*source, path, needs)
+	p, err := compile(*source, path, needs, matrix)
 	if err != nil {
 		return nil, err
 	}
@@ -470,6 +485,9 @@ func definitionDocBytes(items []Item) (int, wireStatus) {
 		}
 		if it.Sequential {
 			n = step(n, len(`,"seq":true`), wireOK)
+		}
+		if it.Family != nil {
+			n = step(n, len(`,"family":`)+len(it.Family.Encode()), wireOK)
 		}
 		n = step(n, len("}"), wireOK)
 	}

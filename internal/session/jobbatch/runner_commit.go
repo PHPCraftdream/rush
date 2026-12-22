@@ -681,9 +681,11 @@ func copyTreeNode(n *treeNode, m map[*treeNode]*treeNode) *treeNode {
 		c.park = &p
 	}
 	if n.logicNames != nil {
-		c.logicNames = make(map[string]*treeNode, len(n.logicNames))
-		for name, mem := range n.logicNames {
-			c.logicNames[name] = m[mem]
+		c.logicNames = make(map[string][]*treeNode, len(n.logicNames))
+		for name, rows := range n.logicNames {
+			for _, mem := range rows {
+				c.logicNames[name] = append(c.logicNames[name], m[mem])
+			}
 		}
 	}
 	return c

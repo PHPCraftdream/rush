@@ -125,6 +125,39 @@ Use `rush batch run -f jobs.ktav` to run a root specification. A spec for `rush 
 {"items":[{"id":"follow_up","needs":["guide"],"if":"always()","tool":"view","input":{"file_path":"CHANGELOG.md"}}]}
 ```
 
+## Static matrix (`matrix`, `matrix_bind`)
+
+One task leaf under a `parallel` batch can stand for a fixed set of tasks:
+
+```json
+{"mode":"parallel","items":[
+ {"id":"scan","matrix":{"lines":[1,3]},"matrix_bind":{"limit":"matrix.lines"},"tool":"view","input":{"file_path":"CHANGELOG.md"}},
+ {"id":"after","needs":["scan"],"tool":"view","input":{"file_path":"README.md"}}
+]}
+```
+
+```ktav
+mode: parallel
+items: [
+    { id: scan, matrix: { lines: [1, 3] }, matrix_bind: { limit: matrix.lines }, tool: view, input: { file_path: CHANGELOG.md } }
+    { id: after, needs: [scan], tool: view, input: { file_path: README.md } }
+]
+```
+
+Accepted by `rush batch run`, `validate`, `add` and the model tools `batch_run`/`batch_add`. The served REST intake and typed WebSocket `batch_add` reject both members with `not_yet_available`.
+
+Expansion happens before admission. Each combination becomes an ordinary task at the template's place, so it is counted, authorized and shown as its own node, including rows that `if` will skip. Axis names are sorted, and the last axis changes fastest. `needs`, `if`, `timeout`, `continue_on_error` and the model tools' item `timeout` apply to every row.
+
+- `matrix` is an object of 1 to 4 axes. An axis name follows the `id` rules; its value is a nonempty array of at most 16 distinct values of one type: string (at most 4096 bytes), boolean or integer.
+- One template expands to at most 64 rows, one document to at most 256, and the batch's node limit (256, the root included) still applies. A dependency on a family counts one edge per row (a family that needs a family counts rows times rows), and one batch node holds at most 1024 edges (`limit_edges`).
+- `matrix_bind` writes a row's value into the tool input. The only slot is `limit` of tool `view`, bound as `"matrix.<axis>"` to an integer axis within view's range. The input must not set that slot itself. Without a binding all rows have the same input.
+- `if` may read the row's own `matrix.<axis>`; it is a constant of that type.
+- The template needs an `id`. Its rows form a sealed family: nothing can be appended to it, and a row cannot be named. A later `batch add` may append another family under a new name.
+- `needs: ["scan"]` waits for every row. `needs.scan.result` is `failed` when any row failed, timed out or was interrupted; otherwise `cancelled` when any was cancelled; otherwise `skipped` when any was skipped; otherwise `completed`. A dependant without `if` runs only after `completed`. A tolerated row counts as completed. The root result reads the rows themselves.
+- A family has no answer: `exports_answer` on a template is rejected (`invalid_placement`), and `answers.<family>` is `answer_not_exported`.
+
+Refusals are typed: `invalid_placement` (not a task leaf under a parallel parent, `exports_answer`), `missing_id`, `missing_matrix`, `empty_matrix`, `empty_matrix_axis`, `invalid_axis_name`, `limit_matrix_axes`, `limit_matrix_values`, `limit_matrix_rows`, `limit_items`, `limit_value_bytes`, `invalid_matrix_value`, `mixed_matrix_values`, `duplicate_matrix_value`, `empty_matrix_bind`, `unsupported_bind_slot`, `invalid_bind_reference`, `unknown_matrix_axis`, `bind_type_mismatch`, `bind_out_of_range`, `bind_slot_conflict`, and the usual `invalid_type`, `invalid_null`, `duplicate_field` and `wrong_case_field`.
+
 ## A later step on a person's answer (`exports_answer`, `answers.<id>`)
 
 A durable local batch (`"resumable": true`, or `--questions durable`) may let a step branch on what a person answered:
@@ -145,7 +178,7 @@ A durable local batch (`"resumable": true`, or `--questions durable`) may let a 
 
 ## Model tools (batch_run / batch_add)
 
-The model-facing `batch_run` and `batch_add` tools accept the same P1 logic members — `id`, `needs` and `if` — on task items, using the item schema `{tool,input,timeout}` or `{batch:{...}}`. Logic semantics and compile rules match the CLI form, but raw-walker typed diagnostics apply only to raw shapes the Params decoder accepts; wrong JSON types (for example boolean `if`) may be rejected earlier as a generic invalid-parameters decode failure. Later-lane fields, null/empty logic members, duplicate keys/arrays/batches and wrong-case gate cases accepted by Params are reported as typed diagnostics. The tools are not literally the same checker as `rush batch validate`: the model entry adds a raw-arguments gate that runs before the spec is built, and CLI validate does not see the model tool envelope. The graph (needs resolution, duplicates, cycles) is bound once against the whole sibling set of the target parent, so a `batch_add` fragment may reference existing sibling ids and later members of its own append. Items without logic members keep the previous lenient decode semantics on the model entry (case-insensitive legacy presentation aliases, last-wins duplicate structural keys); `timeout` keeps its model-tool rules (it replaces only the shell wall limit, the idle limit stays); `matrix`, `matrix_bind`, `outputs`, `inputs`, `env`, `answers`, `exports_answer` and `answer_id` are rejected with a `not_yet_available` diagnostic when the raw shape reaches the gate. The served REST intake accepts `id`/`needs`/`if` on task children of parallel and sequential parents alike (see `docs/jobbatch.md`, "Served logic intake").
+The model-facing `batch_run` and `batch_add` tools accept the same P1 logic members — `id`, `needs` and `if` — and `matrix`/`matrix_bind` (see "Static matrix") on task items, using the item schema `{tool,input,timeout}` or `{batch:{...}}`. Logic semantics and compile rules match the CLI form, but raw-walker typed diagnostics apply only to raw shapes the Params decoder accepts; wrong JSON types (for example boolean `if`) may be rejected earlier as a generic invalid-parameters decode failure. Later-lane fields, null/empty logic members, duplicate keys/arrays/batches and wrong-case gate cases accepted by Params are reported as typed diagnostics. The tools are not literally the same checker as `rush batch validate`: the model entry adds a raw-arguments gate that runs before the spec is built, and CLI validate does not see the model tool envelope. The graph (needs resolution, duplicates, cycles) is bound once against the whole sibling set of the target parent, so a `batch_add` fragment may reference existing sibling ids and later members of its own append. Items without logic members keep the previous lenient decode semantics on the model entry (case-insensitive legacy presentation aliases, last-wins duplicate structural keys); `timeout` keeps its model-tool rules (it replaces only the shell wall limit, the idle limit stays); `outputs`, `inputs`, `env`, `answers`, `exports_answer` and `answer_id` are rejected with a `not_yet_available` diagnostic when the raw shape reaches the gate. The served REST intake accepts `id`/`needs`/`if` on task children of parallel and sequential parents alike (see `docs/jobbatch.md`, "Served logic intake").
 
 Example `batch_add` arguments appending a gated follow-up that needs the existing `guide` and an earlier member of its own append (one outer bind; `root_id` selects the live root):
 

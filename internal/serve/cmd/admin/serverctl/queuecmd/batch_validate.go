@@ -28,7 +28,8 @@ var batchValidateCmd = &cobra.Command{
 	SilenceUsage: true,
 	Long: `Validate a complete batch spec (JSON or Ktav, from a file or standard
 input) offline: encoding, schema shape, task-leaf presence, P1 logic
-members (id, needs, if) and the sibling dependency graph — the same
+members (id, needs, if), matrix expansion and the sibling dependency graph
+— the same
 structural admission the engine applies to a Submit event (its sibling
 binder, mode/notify/on_fail validation and node limits), with the same
 typed diagnostics (stable code, field path) and the same paths.
