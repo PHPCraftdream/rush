@@ -262,6 +262,26 @@ async function enterQuestionTree(page: import("@playwright/test").Page, token?: 
   return page.locator('[data-batch-node="leaf"]');
 }
 
+test("Batches tab keeps one status poll when a live agent and an answer delivery both need it", async ({ page }) => {
+  await select(page);
+  const request = await waitForWSSend(page, "get_session_batch_work");
+  const payload = questionPayload();
+  const parent = payload.roots[0].nodes[0] as Record<string, unknown>;
+  parent.taskKind = "agent";
+  const leaf = payload.roots[1].nodes[0] as Record<string, unknown>;
+  (leaf.question as Record<string, unknown>).phase = "answered";
+  await sendMockWSMessage(page, { type: "session_batch_work", id: request.id, payload });
+  await page.getByTestId("live-work-tab-batches").click();
+  await waitForWSSend(page, "batch_status");
+  // Ticks come every 2 s. From the first one this window holds exactly one more
+  // per poll owner, so one owner sends 2 frames and two owners send 4.
+  await page.waitForTimeout(3000);
+  const polls = await page.evaluate(
+    () => (window as unknown as { __wsSent: { type: string }[] }).__wsSent.filter((frame) => frame.type === "batch_status").length,
+  );
+  expect(polls).toBe(2);
+});
+
 test("WEB-Q-1 question form renders and submit sends the exact displayed batch_answer payload", async ({ page }) => {
   const node = await enterQuestionTree(page);
   const form = node.getByTestId("batch-question");
