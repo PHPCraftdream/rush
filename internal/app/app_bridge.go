@@ -796,6 +796,12 @@ func (app *App) BatchSubmitDurable(ctx context.Context, owner string, spec jobba
 	return appbatch.BatchSubmitDurable(app.batchCLIParams(), ctx, owner, spec, caps)
 }
 
+// BatchWaitDurable waits for a durable root until it settles or pauses on
+// human questions (appbatch.BatchWaitDurable).
+func (app *App) BatchWaitDurable(ctx context.Context, owner, root string) (db.BatchNode, *appbatch.LocalResumeResult, error) {
+	return appbatch.BatchWaitDurable(app.batchCLIParams(), ctx, owner, root)
+}
+
 // BatchResumeLocal drives one handed-off durable local root from this
 // process (appbatch.ResumeLocalRoot): exact root resolution, owner-principal
 // check, old-host probe, claim/attach and drive. caps and clock are caller
