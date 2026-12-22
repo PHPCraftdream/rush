@@ -17,7 +17,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
-	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -141,7 +140,7 @@ func (b *BatchCLIBuilder) bind(ctx context.Context, sessionID, messageID string)
 		folder = &copy
 	}
 	return batchCLIBinding{
-		registry: built.Leaves, id: id, toolset: installwire.ToolsetFingerprint(built.Tools), session: sessionID, message: messageID,
+		registry: built.Leaves, id: id, toolset: built.Leaves.ToolsetFingerprint(), session: sessionID, message: messageID,
 		allow: allow, scope: scope, folder: folder, roleContract: cloneRoleContractForCall(parentRoleContractFrom(ctx)), config: cfg,
 	}, nil
 }

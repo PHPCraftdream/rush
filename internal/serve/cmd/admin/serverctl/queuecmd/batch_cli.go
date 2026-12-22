@@ -300,10 +300,10 @@ func batchDurableError(cmd *cobra.Command, err error) error {
 	return &batchQuestionsError{reason: unavailableReason(refusal.Reason, refusal.Cause), code: batchQuestionsExitUnavailable}
 }
 
-// unavailableReason names the refused capability. An older running build adds
-// its cause: only the operator can stop it.
+// unavailableReason names the refused capability. An older running build and a
+// toolset that cannot be rebuilt add their cause: only the operator can act.
 func unavailableReason(reason string, cause error) string {
-	if reason == appbatch.CapsReasonWritersIncompatible && cause != nil {
+	if cause != nil && (reason == appbatch.CapsReasonWritersIncompatible || reason == appbatch.CapsReasonBindingsUnavailable) {
 		return "unavailable: " + reason + ": " + cause.Error()
 	}
 	return "unavailable: " + reason
