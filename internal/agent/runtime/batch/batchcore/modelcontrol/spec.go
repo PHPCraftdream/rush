@@ -82,7 +82,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			// Logic members are leaf controls: on a nested batch container
 			// they are a typed placement error, mirroring the external
 			// walker's invalid_placement diagnostic.
-			if it.ID != nil || it.Needs != nil || it.If != nil || it.ContinueOnError {
+			if it.ID != nil || it.Needs != nil || it.If != nil || it.ContinueOnError || it.Outputs != nil {
 				return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: fmt.Sprintf("items[%s%d]", path, index), Feature: "logic"}
 			}
 			nestedCap := inherited
@@ -108,6 +108,18 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			return jobbatch.Spec{}, err
 		}
 		task.ContinueOnError = it.ContinueOnError
+		if it.Outputs != nil {
+			at := fmt.Sprintf("items[%s%d]", path, index)
+			switch {
+			case it.Tool != tools.ViewToolName:
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: at + ".outputs", Feature: "outputs"}
+			case it.ID == nil:
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "missing_id", Path: at + ".id", Feature: "outputs"}
+			}
+			if task.Outputs, err = logic.ParseOutputs(it.Outputs); err != nil {
+				return jobbatch.Spec{}, err
+			}
+		}
 		if it.ID != nil || it.Needs != nil || it.If != nil {
 			// Logic-bearing model leaf: compile the predicate with the
 			// declared needs through the same typed P1 ingress the CLI uses
@@ -143,7 +155,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			// model-only item timeout all stay exactly as built above; only
 			// the internal decision definition is added.
 			t.Payload, t.Kind, t.Group, t.Timeout = task.Payload, task.Kind, task.Group, task.Timeout
-			t.ContinueOnError = task.ContinueOnError
+			t.ContinueOnError, t.Outputs = task.ContinueOnError, task.Outputs
 			// The logic leaf joins the ordered Batch.Items exactly like a plain
 			// leaf: returning it whole here would drop every later sibling from
 			// the submitted tree and yield a task-shaped root the engine's
@@ -164,6 +176,16 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 	batch := &jobbatch.BatchSpec{Mode: mode, OnFail: onFail, Notify: notify, MaxParallel: raw.MaxParallel, Items: items}
 	if path == "" {
 		batch.Resumable = raw.Resumable
+	}
+	if raw.Inputs != nil {
+		if path != "" {
+			return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: "inputs", Feature: "inputs"}
+		}
+		inputs, err := logic.ParseInputs(raw.Inputs)
+		if err != nil {
+			return jobbatch.Spec{}, err
+		}
+		batch.Inputs = inputs
 	}
 	return jobbatch.Spec{Batch: batch}, nil
 }

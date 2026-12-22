@@ -521,4 +521,12 @@ axes of up to 16 distinct strings, booleans or integers each and at most 64
 combinations; it runs once per combination. matrix_bind: {limit:
 matrix.<axis>} sets view's limit per combination and if may read
 matrix.<axis>. needs on the id waits for every combination and reads failed,
-else cancelled, else skipped, else completed.`
+else cancelled, else skipped, else completed.
+
+The root may declare inputs, an object of immutable strings, booleans and
+integers, which if reads as inputs.<key>. A "view" leaf with an id may declare
+outputs: {kind: {source: resource_type, type: string}}; after it succeeds a
+sibling that needs it reads needs.<id>.outputs.kind, "skill" or "". A producer
+that did not succeed, or whose failure was tolerated, publishes nothing: the
+value is null, which differs from "". if also has contains(a, b),
+startsWith(a, b) and fromJSON(text).`

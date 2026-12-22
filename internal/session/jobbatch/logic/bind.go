@@ -41,6 +41,11 @@ func validName(s string) bool {
 // together exceed the ceiling. Input slices and If strings are cloned: the
 // graph never aliases caller memory.
 func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
+	return BindWith(items, cumulativeDefinitionBytes, "")
+}
+
+// BindWith is Bind for siblings of a root that declares inputs.
+func BindWith(items []Item, cumulativeDefinitionBytes int, inputs string) (*Graph, error) {
 	// Pass 0: structural ceilings before any Needs iteration or copying, so
 	// no unbounded walk can start on hostile input.
 	if len(items) > MaxItems {
@@ -54,6 +59,15 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 			// Design §2: a present needs is a nonempty array; nil stays
 			// "absent", an explicitly empty slice gets its own diagnostic.
 			return nil, diag("invalid_needs_empty", fmt.Sprintf("items[%d].needs", i), "", 0)
+		}
+		if items[i].Outputs != "" {
+			path := fmt.Sprintf("items[%d].outputs", i)
+			switch {
+			case items[i].Name == "":
+				return nil, diag("missing_id", fmt.Sprintf("items[%d].id", i), "outputs", 0)
+			case items[i].Family != nil:
+				return nil, diag("invalid_placement", path, "outputs", 0)
+			}
 		}
 		if f := items[i].Family; f != nil {
 			path := fmt.Sprintf("items[%d].matrix", i)
@@ -183,12 +197,29 @@ func Bind(items []Item, cumulativeDefinitionBytes int) (*Graph, error) {
 		return x.Kind < y.Kind
 	})
 
-	// Per-item gating: compile every If against the item's direct needs and
-	// apply the implicit success guard. A nil program means no needs and no
-	// if, i.e. no gate at all.
+	// Per-item gating: compile every If against the item's direct needs, the
+	// root inputs and the needs' declarations, and apply the implicit success
+	// guard. A nil program means no needs and no if, i.e. no gate at all.
+	values, err := DecodeInputs(inputs)
+	if err != nil {
+		return nil, err
+	}
+	declared := make([]map[string]string, len(cloned))
+	for i := range cloned {
+		if declared[i], err = OutputSources(cloned[i].Outputs); err != nil {
+			return nil, err
+		}
+	}
 	programs := make([]*Program, len(cloned))
 	for i := range cloned {
-		p, err := CompileRowGuard(cloned[i].If, cloned[i].Path+".if", cloned[i].Needs, cloned[i].Family)
+		sc := scope{inputs: values, outputs: map[string]map[string]string{}}
+		if f := cloned[i].Family; f != nil {
+			sc.matrix = f.Values
+		}
+		for _, need := range cloned[i].Needs {
+			sc.outputs[need] = declared[index[need][0]]
+		}
+		p, err := compileGuard(cloned[i].If, cloned[i].Path+".if", cloned[i].Needs, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -267,8 +298,7 @@ type laterFieldFlag struct {
 func laterFieldFlags(it *Item) []laterFieldFlag {
 	return []laterFieldFlag{
 		{"env", "env", it.Env},
-		{"inputs", "inputs", it.Inputs},
-		{"outputs", "outputs", it.Outputs},
+		{"inputs", "inputs", it.Inputs}, // Inputs belong to the root only.
 		// Exports labels the `outputs` feature per design §3 (producer/
 		// consumer outputs, one feature); its field path stays `.exports`,
 		// and `needs.x.exports.k` likewise carries the outputs feature.

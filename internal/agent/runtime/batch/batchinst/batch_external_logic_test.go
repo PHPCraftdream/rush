@@ -91,8 +91,6 @@ func TestExternalLogicRefusesLaterLaneFields(t *testing.T) {
 	for _, tc := range []struct {
 		raw, feature string
 	}{
-		{`{"mode":"parallel","items":[{"id":"a","outputs":{},"tool":"view","input":{}}]}`, "outputs"},
-		{`{"mode":"parallel","items":[{"id":"a","inputs":{},"tool":"view","input":{}}]}`, "inputs"},
 		{`{"mode":"parallel","items":[{"id":"a","env":{"x":"y"},"tool":"view","input":{}}]}`, "env"},
 	} {
 		_, err := ParseBatchExternalSpecJSONWithLogic([]byte(tc.raw))

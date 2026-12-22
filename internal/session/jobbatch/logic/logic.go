@@ -63,6 +63,8 @@ const (
 	String
 	Null
 	Status
+	JSON    // Decoded by fromJSON; never truthy.
+	Unknown // A reference an open scope has not typed yet.
 )
 
 type Value struct {
@@ -70,6 +72,7 @@ type Value struct {
 	Bool   bool
 	Int    int64
 	String string
+	Box    any // The decoded value of a JSON Kind.
 }
 
 // StatusValue enumerates the six terminal sibling results.
@@ -99,8 +102,9 @@ type Item struct {
 	Sequential bool
 	Env        bool
 	Inputs     bool
-	Outputs    bool
 	Exports    bool
+	// Outputs is the canonical declaration of what a success publishes.
+	Outputs string
 	// ExportsAnswer lets consumers read this item as answers.<Name>.
 	ExportsAnswer bool
 	// Family marks one row of a static matrix; rows share Name.
@@ -197,6 +201,9 @@ type Program struct {
 	answerRefs []string
 	answers    map[string]string // Bound by WithAnswers.
 	unreadable bool
+
+	open      bool              // Compiled without its outer scope.
+	published map[string]string // Bound by WithOutputs.
 }
 
 // AnswerRefs lists the producers the predicate reads as answers.<id>.
@@ -259,11 +266,11 @@ type Decision struct {
 // needs. Unknown needs, later features, arity and type errors are static
 // failures even inside operands a short-circuit would never visit.
 func Compile(source, path string, needs []string) (*Program, error) {
-	return compile(source, path, needs, nil)
+	return compile(source, path, needs, scope{})
 }
 
-// compile resolves matrix.<axis> to the row's literal value in matrix.
-func compile(source, path string, needs []string, matrix map[string]Value) (*Program, error) {
+// compile resolves matrix.<axis>, inputs.<key> and declared outputs in sc.
+func compile(source, path string, needs []string, sc scope) (*Program, error) {
 	if len(source) > MaxExpressionBytes {
 		return nil, diag("limit_expression_bytes", path, "", MaxExpressionBytes)
 	}
@@ -289,7 +296,7 @@ func compile(source, path string, needs []string, matrix map[string]Value) (*Pro
 	for _, n := range needs {
 		needSet[n] = true
 	}
-	p := parser{src: source, path: path, needSet: needSet, matrix: matrix}
+	p := parser{src: source, path: path, needSet: needSet, scope: sc}
 	p.next()
 	root := p.parseOr(0)
 	if p.err != nil {
@@ -307,10 +314,10 @@ func compile(source, path string, needs []string, matrix map[string]Value) (*Pro
 	if root == nil {
 		return nil, diag("syntax_empty_expression", path, "", 0)
 	}
-	if root.kind != Bool {
+	if !boolKind(root.kind) {
 		return nil, diag("type_boolean_required", path, "", root.offset)
 	}
-	return &Program{root: root, needs: append([]string(nil), needs...), hasStatus: p.hasStatus, path: path, source: source, answerRefs: p.answerRefs}, nil
+	return &Program{root: root, needs: append([]string(nil), needs...), hasStatus: p.hasStatus, path: path, source: source, answerRefs: p.answerRefs, open: p.usedOpen}, nil
 }
 
 // Source returns the original, immutable predicate source when the program
@@ -345,12 +352,18 @@ func CompileGuard(source *string, path string, needs []string) (*Program, error)
 }
 
 // CompileRowGuard is CompileGuard for one matrix row, whose predicate may read
-// its own matrix.<axis> values; family is nil for an ordinary leaf.
+// its own matrix.<axis> values; family is nil for an ordinary leaf. Root inputs
+// and producer outputs are not known to one leaf: a reference to them leaves
+// the program open until Bind types it.
 func CompileRowGuard(source *string, path string, needs []string, family *Family) (*Program, error) {
-	var matrix map[string]Value
+	sc := scope{open: true}
 	if family != nil {
-		matrix = family.Values
+		sc.matrix = family.Values
 	}
+	return compileGuard(source, path, needs, sc)
+}
+
+func compileGuard(source *string, path string, needs []string, sc scope) (*Program, error) {
 	// Enforce the needs ceiling even when source is nil (no expression to
 	// route through Compile), so the implicit guard cannot bypass the limit.
 	if len(needs) > MaxNeeds {
@@ -367,7 +380,7 @@ func CompileRowGuard(source *string, path string, needs []string, family *Family
 		}
 		return &Program{needs: append([]string(nil), needs...), implicit: true, path: path}, nil
 	}
-	p, err := compile(*source, path, needs, matrix)
+	p, err := compile(*source, path, needs, sc)
 	if err != nil {
 		return nil, err
 	}
@@ -488,6 +501,9 @@ func definitionDocBytes(items []Item) (int, wireStatus) {
 		}
 		if it.Family != nil {
 			n = step(n, len(`,"family":`)+len(it.Family.Encode()), wireOK)
+		}
+		if it.Outputs != "" {
+			n = step(n, len(`,"outputs":`)+len(it.Outputs), wireOK)
 		}
 		n = step(n, len("}"), wireOK)
 	}
