@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/kit/text/ktavcodec"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/runopts"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/spf13/cobra"
@@ -422,6 +423,33 @@ func appendScopeTaskArgs(args []string, t queue.Task) []string {
 	}
 	if t.ScopeRevert {
 		args = append(args, "--scope-revert")
+	}
+	return args
+}
+
+// applyRunFlagsToTask stores the shared run-input flags on a queue task:
+// --until-review-pass, --max-attempts when the retry loop is armed, and the
+// --system-prompt-include paths as a JSON array.
+func applyRunFlagsToTask(t *queue.Task, f runopts.Flags) {
+	t.UntilReviewPass = f.UntilReviewPass
+	if f.UntilReviewPass {
+		t.MaxAttempts = sql.NullInt64{Int64: int64(f.MaxAttempts), Valid: true}
+	}
+	t.SystemPromptIncludes = queue.EncodeSystemPromptIncludes(f.SystemPromptIncludes)
+}
+
+// appendRunOptsTaskArgs appends the stored shared run-input flags
+// (--until-review-pass, --max-attempts, --system-prompt-include) to the
+// spawned rush run argv, verbatim.
+func appendRunOptsTaskArgs(args []string, t queue.Task) []string {
+	if t.UntilReviewPass {
+		args = append(args, "--until-review-pass")
+		if t.MaxAttempts.Valid {
+			args = append(args, "--max-attempts", strconv.FormatInt(t.MaxAttempts.Int64, 10))
+		}
+	}
+	for _, path := range t.SystemPromptIncludePaths() {
+		args = append(args, "--system-prompt-include", path)
 	}
 	return args
 }

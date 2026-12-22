@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/runopts"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
 )
@@ -90,7 +91,7 @@ var queueAddCmd = &cobra.Command{
 		maxCost, _ := cmd.Flags().GetFloat64("max-cost")
 		maxTokens, _ := cmd.Flags().GetInt64("max-tokens")
 		timeout, _ := cmd.Flags().GetDuration("timeout")
-		promptFile, _ := cmd.Flags().GetString("prompt-file")
+		runFlags, runFlagsErr := runopts.Read(cmd, role)
 		worktree, _ := cmd.Flags().GetString("worktree")
 		base, _ := cmd.Flags().GetString("base")
 		branch, _ := cmd.Flags().GetString("branch")
@@ -127,22 +128,18 @@ var queueAddCmd = &cobra.Command{
 		if err := writescope.ValidateGlobs(writeDeny, "--write-deny"); err != nil {
 			return err
 		}
+		if runFlagsErr != nil {
+			return runFlagsErr
+		}
 
-		var prompt string
-		if promptFile != "" {
-			bts, err := os.ReadFile(promptFile)
-			if err != nil {
-				return fmt.Errorf("failed to read prompt file: %w", err)
-			}
-			prompt = string(bts)
-		} else {
+		prompt := strings.TrimSpace(runFlags.PromptFileText)
+		if prompt == "" && !cmd.Flags().Changed("prompt-file") {
 			bts, err := io.ReadAll(os.Stdin)
 			if err != nil {
 				return fmt.Errorf("failed to read stdin: %w", err)
 			}
-			prompt = string(bts)
+			prompt = strings.TrimSpace(string(bts))
 		}
-		prompt = strings.TrimSpace(prompt)
 		if prompt == "" {
 			return fmt.Errorf("no prompt provided (pipe to stdin or use --prompt-file)")
 		}
@@ -183,6 +180,7 @@ var queueAddCmd = &cobra.Command{
 			ScopeRevert:    scopeRevert,
 		}
 		applyQueueAddVerifyFlags(cmd, &task, verifyFlags)
+		applyRunFlagsToTask(&task, runFlags)
 		id, err := q.AddTask(cmd.Context(), task)
 		if err != nil {
 			return err
@@ -718,6 +716,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	// Fork patch (verify): forward the stored --verify* flags verbatim.
 	cmdArgs = appendVerifyTaskArgs(cmdArgs, task)
 	cmdArgs = appendScopeTaskArgs(cmdArgs, task)
+	cmdArgs = appendRunOptsTaskArgs(cmdArgs, task)
 
 	// A retried task continues the SAME session prompt-less: the claimed task
 	// carries its original WaitReason ("retry"/"quota"), and `rush run
@@ -826,7 +825,7 @@ func NewQueueCmd() *cobra.Command {
 		queueAddCmd.Flags().Float64("max-cost", 0, "Abort if cost exceeds this value (USD)")
 		queueAddCmd.Flags().Int64("max-tokens", 0, "Abort if tokens exceed this value")
 		queueAddCmd.Flags().Duration("timeout", 0, "Timeout for the run (e.g. 10m)")
-		queueAddCmd.Flags().String("prompt-file", "", "Read prompt from this file instead of stdin")
+		runopts.Register(queueAddCmd)
 		queueAddCmd.Flags().String("worktree", "", "Worktree slug forwarded verbatim to the spawned `rush run --worktree <slug>` (queue run); defaults the session to the slug")
 		queueAddCmd.Flags().String("base", "", "Base ref forwarded verbatim to `rush run --base <ref>`; requires --worktree")
 		queueAddCmd.Flags().Bool("fetch", false, "Forwarded as `rush run --fetch`: fetch the remote of the resolved --worktree base before creating a new branch; requires --worktree")
