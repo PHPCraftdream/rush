@@ -1,6 +1,7 @@
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import type { Todo, WakeScheduleItem } from "../../domain/types";
+import { countBatchRoots } from "../../backend/batch";
 import { batchWorkCarburetor } from "../../state/runtime/batchWork";
 import { wakeSchedulesCarburetor } from "../../state/live/wakeSchedules";
 import { TodoList } from "./TodoList";
@@ -46,7 +47,7 @@ export class LiveWorkPanel extends AntiHookComponent<ILiveWorkPanelProps, ILiveW
   public render() {
     const { sessionID, todos } = this.props;
     const { bySession } = this.useCarburetor(batchWorkCarburetor);
-    const batchCount = bySession[sessionID]?.lastGood?.roots.length ?? 0;
+    const batchCount = countBatchRoots(bySession[sessionID]?.lastGood);
     const schedules = this.schedulesView();
     const { tab } = this.state;
     const effectiveTab = tab === "schedules" && schedules.length === 0 ? "tasks" : tab;
