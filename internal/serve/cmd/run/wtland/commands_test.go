@@ -31,12 +31,12 @@ func TestPublishDefaultOffRefusesAllThree(t *testing.T) {
 
 	before := wlSnapshot(t, main, bare)
 
-	_, pushErr := wlRun(t, NewPushCmd(), main, "numeric-fk-1")
+	_, pushErr := wlRun(t, NewPushCmd(wlProbe), main, "numeric-fk-1")
 	require.Error(t, pushErr)
 	_, prErr := wlRun(t, NewPRCmd(), main,
 		"numeric-fk-1", "--title", "T", "--body", "B")
 	require.Error(t, prErr)
-	_, landErr := wlRun(t, NewLandCmd(), main, "numeric-fk-1", "--pr", "7")
+	_, landErr := wlRun(t, NewLandCmd(wlProbe), main, "numeric-fk-1", "--pr", "7")
 	require.Error(t, landErr)
 
 	for _, err := range []error{pushErr, prErr, landErr} {
@@ -60,7 +60,7 @@ func TestPushHappyPathRecordsArgvAndAudit(t *testing.T) {
 	wlWriteGlobalConfig(t, wlStandardDoc())
 	cmdtest.RestoreWorkingDir(t)
 
-	out, err := wlRun(t, NewPushCmd(), main, "numeric-fk-1")
+	out, err := wlRun(t, NewPushCmd(wlProbe), main, "numeric-fk-1")
 	require.NoError(t, err)
 	require.Contains(t, out, "pushed numeric-fk-1 to origin")
 	require.Contains(t, out, laneHead)
@@ -114,7 +114,7 @@ func TestPushSetUpstreamJSON(t *testing.T) {
 	wlWriteGlobalConfig(t, wlStandardDoc())
 	cmdtest.RestoreWorkingDir(t)
 
-	out, err := wlRun(t, NewPushCmd(), main,
+	out, err := wlRun(t, NewPushCmd(wlProbe), main,
 		"numeric-fk-1", "--set-upstream", "--json")
 	require.NoError(t, err)
 	var payload map[string]any
@@ -222,7 +222,7 @@ func TestPushRefusalsChangeNothing(t *testing.T) {
 			cmdtest.RestoreWorkingDir(t)
 
 			before := wlSnapshot(t, main, bare)
-			_, err := wlRun(t, NewPushCmd(), main,
+			_, err := wlRun(t, NewPushCmd(wlProbe), main,
 				append([]string{tc.argSlug}, tc.args...)...)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.fragment)
@@ -394,8 +394,10 @@ func TestPRRefusalsChangeNothing(t *testing.T) {
 		},
 		{
 			name: "unreadable body-file", laneSlug: "numeric-fk-1",
-			args: []string{"--title", "T",
-				"--body-file", filepath.Join("definitely", "missing.md")},
+			args: []string{
+				"--title", "T",
+				"--body-file", filepath.Join("definitely", "missing.md"),
+			},
 			doc:      wlStandardDoc(),
 			fragment: "cannot read --body-file",
 			setup: func(t *testing.T, main, bare string) {
@@ -478,7 +480,7 @@ const wlFakeTip = "1234567890abcdef1234567890abcdef12345678"
 func TestLandHappyPath(t *testing.T) {
 	f := wlNewLandBed(t, wlStandardDoc())
 
-	out, err := wlRun(t, NewLandCmd(), f.main, "numeric-fk-1",
+	out, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1",
 		"--pr", "7", "--merge", "--require-checks", "--allow-fail", "slow")
 	require.NoError(t, err)
 	require.Contains(t, out, "target develop tip "+wlFakeTip)
@@ -522,7 +524,7 @@ func TestLandHappyPath(t *testing.T) {
 func TestLandSquashMatchHeadAndJSON(t *testing.T) {
 	t.Run("squash", func(t *testing.T) {
 		f := wlNewLandBed(t, wlStandardDoc())
-		_, err := wlRun(t, NewLandCmd(), f.main, "numeric-fk-1",
+		_, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1",
 			"--pr", "7", "--squash")
 		require.NoError(t, err)
 		var mergeLine string
@@ -537,7 +539,7 @@ func TestLandSquashMatchHeadAndJSON(t *testing.T) {
 
 	t.Run("match-head", func(t *testing.T) {
 		f := wlNewLandBed(t, wlStandardDoc())
-		_, err := wlRun(t, NewLandCmd(), f.main, "numeric-fk-1",
+		_, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1",
 			"--pr", "7", "--match-head", f.laneHead)
 		require.NoError(t, err)
 		var mergeLine string
@@ -551,7 +553,7 @@ func TestLandSquashMatchHeadAndJSON(t *testing.T) {
 
 	t.Run("json", func(t *testing.T) {
 		f := wlNewLandBed(t, wlStandardDoc())
-		out, err := wlRun(t, NewLandCmd(), f.main, "numeric-fk-1",
+		out, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1",
 			"--pr", "7", "--json")
 		require.NoError(t, err)
 		var payload map[string]any
@@ -574,7 +576,7 @@ func TestLandNeverTrustsExitCodeOrState(t *testing.T) {
 		f.gh.setMergeExit(t, "0")
 		before := wlSnapshot(t, f.main, f.bare)
 
-		_, err := wlRun(t, NewLandCmd(), f.main, "numeric-fk-1", "--pr", "7")
+		_, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1", "--pr", "7")
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "not MERGED")
 
@@ -603,7 +605,7 @@ func TestLandNeverTrustsExitCodeOrState(t *testing.T) {
 	t.Run("exit 1 with verified MERGED", func(t *testing.T) {
 		f := wlNewLandBed(t, wlStandardDoc())
 		f.gh.setMergeExit(t, "1")
-		_, err := wlRun(t, NewLandCmd(), f.main, "numeric-fk-1",
+		_, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1",
 			"--pr", "7", "--require-checks", "--allow-fail", "slow")
 		require.NoError(t, err)
 		require.Contains(t,
@@ -652,6 +654,14 @@ func TestLandRefusalsChangeNothing(t *testing.T) {
 			setup: func(t *testing.T, f *wlLandBed) {
 				require.NoError(t, os.WriteFile(
 					filepath.Join(f.lane, "untracked.txt"), []byte("x\n"), 0o644))
+			},
+		},
+		{
+			name: "default branch unknown", laneSlug: "numeric-fk-1",
+			args: []string{"--pr", "7"}, doc: noLandIntoDoc,
+			fragment: "land_into",
+			setup: func(t *testing.T, f *wlLandBed) {
+				wlGit(t, f.main, "remote", "set-head", "origin", "--delete")
 			},
 		},
 		{
@@ -765,7 +775,7 @@ func TestLandRefusalsChangeNothing(t *testing.T) {
 			}
 			before := wlSnapshot(t, f.main, f.bare)
 
-			_, err := wlRun(t, NewLandCmd(), f.main,
+			_, err := wlRun(t, NewLandCmd(wlProbe), f.main,
 				append([]string{tc.laneSlug}, tc.args...)...)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.fragment)
@@ -811,7 +821,7 @@ func TestAuditWrittenBeforeSuccessOutput(t *testing.T) {
 	cmdtest.RestoreWorkingDir(t)
 
 	probe := &auditProbeWriter{t: t, main: main}
-	_, err := wlRunWithOut(t, NewPushCmd(), main, probe, "numeric-fk-1")
+	_, err := wlRunWithOut(t, NewPushCmd(wlProbe), main, probe, "numeric-fk-1")
 	require.NoError(t, err)
 	require.Empty(t, probe.violation)
 	require.Len(t, wlAuditLines(t, main), 1)
@@ -830,7 +840,7 @@ func TestProjectConfigCannotEnablePublish(t *testing.T) {
 	cmdtest.RestoreWorkingDir(t)
 
 	before := wlSnapshot(t, main, bare)
-	_, err := wlRun(t, NewPushCmd(), main, "numeric-fk-1")
+	_, err := wlRun(t, NewPushCmd(wlProbe), main, "numeric-fk-1")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "publishing is disabled")
 	require.Contains(t, err.Error(), "options.worktree.publish")

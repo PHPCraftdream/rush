@@ -13,12 +13,14 @@ import (
 
 // NewPushCmd builds the `rush worktree push` command fresh on every
 // call so tests can construct independent instances.
-func NewPushCmd() *cobra.Command {
+func NewPushCmd(probe LiveProbe) *cobra.Command {
 	pushCmd := &cobra.Command{
 		Use:   "push <slug>",
 		Short: "Push a lane worktree branch to an allowed remote (never force, never tags)",
 		Args:  cobra.MaximumNArgs(1),
-		RunE:  runPush,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runPush(cmd, args, probe)
+		},
 		Long: "Push the branch of the rush-managed worktree " +
 			"<mainRoot>/worktrees/<slug> to a remote allowed by the publish " +
 			"policy.\n\n" +
@@ -68,7 +70,7 @@ func NewPushCmd() *cobra.Command {
 }
 
 // runPush implements `rush worktree push <slug>`.
-func runPush(cmd *cobra.Command, args []string) error {
+func runPush(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	ctx := cmd.Context()
 	if len(args) != 1 {
 		return fmt.Errorf(
@@ -129,16 +131,8 @@ func runPush(cmd *cobra.Command, args []string) error {
 			"rush worktree push: worktree %s has uncommitted or untracked "+
 				"changes; commit or clean them before pushing", slug)
 	}
-	live, err := worktreeLiveSession(ctx, lane.Path, mainRoot)
-	if err != nil {
-		return fmt.Errorf("could not probe live sessions for worktree %s: %w",
-			slug, err)
-	}
-	if live.SessionID != "" {
-		return fmt.Errorf(
-			"rush worktree push: worktree %s has a live run: session %s holds "+
-				"a session lock; stop it first (%s or let the run finish)",
-			slug, live.SessionID, live.KillCommand)
+	if err := refuseLive(ctx, probe, "push", slug, lane.Path, mainRoot); err != nil {
+		return err
 	}
 	remoteName, _, err := resolveRemote(ctx, mainRoot, policy, explicitRemote, "push")
 	if err != nil {

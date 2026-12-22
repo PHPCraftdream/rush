@@ -6,6 +6,7 @@ package wtland
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -21,8 +22,7 @@ import (
 var landShaRE = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 
 // landDefaultBranch resolves the repository default branch from
-// refs/remotes/<remote>/HEAD; ok=false on any failure (the caller
-// ignores it).
+// refs/remotes/<remote>/HEAD; ok=false on any failure.
 func landDefaultBranch(ctx context.Context, mainRoot, remoteName string) (string, bool) {
 	out, err := gitIn(ctx, mainRoot,
 		"symbolic-ref", "--short", "refs/remotes/"+remoteName+"/HEAD")
@@ -39,7 +39,7 @@ func landDefaultBranch(ctx context.Context, mainRoot, remoteName string) (string
 // targetAllowed decides whether baseRefName is an allowed PR target:
 // with land_into set, only listed branches are allowed; without it,
 // main, master and the repository default branch are refused and every
-// other branch is allowed.
+// other branch is allowed, provided the default branch is known.
 func targetAllowed(
 	ctx context.Context, mainRoot, remoteName string,
 	policy *config.WorktreePublishOptions, baseRefName string,
@@ -55,12 +55,9 @@ func targetAllowed(
 	if baseRefName == "main" || baseRefName == "master" {
 		return false, nil
 	}
-	if defaultBranch, ok := landDefaultBranch(ctx, mainRoot, remoteName); ok {
-		if baseRefName == defaultBranch {
-			return false, nil
-		}
-	}
-	return true, nil
+	// An unknown default branch might be this one: refuse.
+	defaultBranch, ok := landDefaultBranch(ctx, mainRoot, remoteName)
+	return ok && baseRefName != defaultBranch, nil
 }
 
 // landViewRecord is the parsed `gh pr view --json
@@ -93,12 +90,14 @@ type landVerifyRecord struct {
 
 // NewLandCmd builds the `rush worktree land` command fresh on every
 // call so tests can construct independent instances.
-func NewLandCmd() *cobra.Command {
+func NewLandCmd(probe LiveProbe) *cobra.Command {
 	landCmd := &cobra.Command{
 		Use:   "land <slug>",
 		Short: "Merge a lane PR, verify it is MERGED, then remove the worktree and branches",
 		Args:  cobra.MaximumNArgs(1),
-		RunE:  runLand,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runLand(cmd, args, probe)
+		},
 		Long: "Land the rush-managed worktree <mainRoot>/worktrees/<slug>: " +
 			"merge its PR with `gh pr merge <n> --merge|--squash " +
 			"--match-head-commit <sha>`, then VERIFY from the API (`gh pr " +
@@ -116,11 +115,13 @@ func NewLandCmd() *cobra.Command {
 			"options.worktree.publish.land_into. By default (land_into " +
 			"empty) only NON-default branches are allowed: main, master " +
 			"and the branch named by refs/remotes/<remote>/HEAD are " +
-			"refused; listing a branch in land_into allows it.\n\n" +
+			"refused, and every branch is refused while that ref is unknown; listing a branch in land_into allows it.\n\n" +
 
 			"Refusals (each changes nothing): a dirty lane, a live " +
 			"session, a detached HEAD, an unknown slug, a missing policy, " +
-			"a branch the policy does not allow, PR state not OPEN, the PR " +
+			"a branch the policy does not allow, PR state not OPEN (a MERGED " +
+			"PR only finishes the cleanup of an interrupted land), lane " +
+			"commits missing from the PR head, the PR " +
 			"head branch differing from the lane branch, the PR head " +
 			"commit differing from the expected sha (--match-head or the " +
 			"lane HEAD), checks not green under --require-checks (allowed " +
@@ -176,7 +177,7 @@ func NewLandCmd() *cobra.Command {
 }
 
 // runLand implements `rush worktree land <slug>`.
-func runLand(cmd *cobra.Command, args []string) error {
+func runLand(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	ctx := cmd.Context()
 	if len(args) != 1 {
 		return fmt.Errorf(
@@ -273,16 +274,8 @@ func runLand(cmd *cobra.Command, args []string) error {
 			"rush worktree land: worktree %s has uncommitted or untracked "+
 				"changes; commit or clean them before landing", slug)
 	}
-	live, err := worktreeLiveSession(ctx, lane.Path, mainRoot)
-	if err != nil {
-		return fmt.Errorf("could not probe live sessions for worktree %s: %w",
-			slug, err)
-	}
-	if live.SessionID != "" {
-		return fmt.Errorf(
-			"rush worktree land: worktree %s has a live run: session %s holds "+
-				"a session lock; stop it first (%s or let the run finish)",
-			slug, live.SessionID, live.KillCommand)
+	if err := refuseLive(ctx, probe, "land", slug, lane.Path, mainRoot); err != nil {
+		return err
 	}
 
 	laneHead, err := revParseCommit(ctx, lane.Path, "HEAD")
@@ -317,7 +310,9 @@ func runLand(cmd *cobra.Command, args []string) error {
 			prNum, jsonErr)
 	}
 
-	if view.State != "OPEN" {
+	// MERGED finishes the cleanup of an earlier land that stopped half-way.
+	alreadyMerged := view.State == "MERGED"
+	if view.State != "OPEN" && !alreadyMerged {
 		return fmt.Errorf(
 			"rush worktree land: PR #%d state is %s, not OPEN; "+
 				"land merges only an open PR", prNum, view.State)
@@ -332,6 +327,14 @@ func runLand(cmd *cobra.Command, args []string) error {
 			"rush worktree land: PR #%d head commit %s does not match expected %s; "+
 				"push the lane branch or pass --match-head with the PR head commit",
 			prNum, view.HeadRefOid, expected)
+	}
+	// The cleanup deletes the lane branch, so every lane commit must be in
+	// the PR head: --match-head must not hide unpushed work.
+	if laneHead != expected && !isAncestor(ctx, lane.Path, laneHead, expected) {
+		return fmt.Errorf(
+			"rush worktree land: worktree %s has commits that are not in PR #%d "+
+				"(lane HEAD %s, PR head %s); push them first, landing would delete them",
+			slug, prNum, laneHead, expected)
 	}
 	targetOK, err := targetAllowed(ctx, mainRoot, remoteName, policy, view.BaseRefName)
 	if err != nil {
@@ -351,7 +354,7 @@ func runLand(cmd *cobra.Command, args []string) error {
 			prNum, view.BaseRefName, allowed)
 	}
 
-	if requireChecks {
+	if requireChecks && !alreadyMerged {
 		if err := landVerifyChecks(ctx, mainRoot, repo, prNum, allowFail); err != nil {
 			return err
 		}
@@ -371,11 +374,15 @@ func runLand(cmd *cobra.Command, args []string) error {
 		mergeArgv = append(mergeArgv, "--merge")
 	}
 	mergeArgv = append(mergeArgv, "--match-head-commit", expected)
-	_, mergeStderr, mergeCode, mergeStartErr := runProcess(
-		ctx, mainRoot, "gh", mergeArgv...)
-	if mergeStartErr != nil {
-		mergeCode = -1
-		mergeStderr = mergeStartErr.Error()
+	mergeStderr, mergeCode := "", 0
+	if !alreadyMerged {
+		var mergeStartErr error
+		_, mergeStderr, mergeCode, mergeStartErr = runProcess(
+			ctx, mainRoot, "gh", mergeArgv...)
+		if mergeStartErr != nil {
+			mergeCode = -1
+			mergeStderr = mergeStartErr.Error()
+		}
 	}
 
 	// Verify from the API; never trust the merge exit code.
@@ -424,20 +431,31 @@ func runLand(cmd *cobra.Command, args []string) error {
 		entry.PR = &prNum
 		entry.Result = "merged_cleanup_failed"
 		_ = audit.write(entry)
-		return fmt.Errorf("rush worktree land: %s: %w", step, cleanupErr)
+		return fmt.Errorf("rush worktree land: PR #%d is merged, but the cleanup is not finished: %s: %w; "+
+			"while the worktree exists, the same command finishes it", prNum, step, cleanupErr)
 	}
 
-	if err := removeGitWorktree(ctx, mainRoot, lane.Path); err != nil {
-		return cleanupFail(fmt.Sprintf("could not remove worktree %s", lane.Path), err)
+	// The merge took time: a run or a commit may have appeared in the lane.
+	if err := refuseLive(ctx, probe, "land", slug, lane.Path, mainRoot); err != nil {
+		return cleanupFail("the lane is in use", err)
 	}
-	if err := deleteLocalBranch(ctx, mainRoot, branch); err != nil {
-		return cleanupFail(fmt.Sprintf("could not delete local branch %s", branch), err)
+	if now, err := revParseCommit(ctx, lane.Path, "HEAD"); err != nil || now != laneHead {
+		return cleanupFail("the lane HEAD moved during the merge", errors.Join(err, fmt.Errorf("was %s, now %s", laneHead, now)))
 	}
-	deletedRemote, err := deleteRemoteBranch(ctx, mainRoot, remoteName, branch)
+
+	// A repeated land finds the lane by its worktree, so that goes after the remote.
+	deletedRemote, err := deleteRemoteBranch(ctx, mainRoot, remoteName, branch, expected)
 	if err != nil {
 		return cleanupFail(
 			fmt.Sprintf("could not delete remote branch %s/%s", remoteName, branch),
 			err)
+	}
+	if err := removeGitWorktree(ctx, mainRoot, lane.Path); err != nil {
+		return cleanupFail(fmt.Sprintf("could not remove worktree %s", lane.Path), err)
+	}
+	if err := deleteLocalBranch(ctx, mainRoot, branch); err != nil {
+		// The lane is gone, so a repeated land would not find it.
+		return cleanupFail(fmt.Sprintf("could not delete local branch %s (delete it with git branch -D)", branch), err)
 	}
 
 	entry := newAuditEntry()
