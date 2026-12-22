@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
-	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/config"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
 	"github.com/spf13/cobra"
 )
 
@@ -171,13 +171,7 @@ func (e StopError) ExitCode() int { return 75 }
 // parseDurationFlexible parses a duration string that can be a plain integer
 // (interpreted as seconds) or a Go duration string (e.g. "30s", "5m", "1h").
 func parseDurationFlexible(s string) (time.Duration, error) {
-	if s == "" || s == "0" {
-		return 0, nil
-	}
-	if n, err := strconv.Atoi(s); err == nil {
-		return time.Duration(n) * time.Second, nil
-	}
-	return time.ParseDuration(s)
+	return verifyrows.ParseDurationFlexible(s)
 }
 
 // defaultHardKillTimeout is the default wall-clock cap of `rush run` when the
@@ -235,32 +229,4 @@ func parseTokenCount(s string) (int64, error) {
 		return 0, fmt.Errorf("invalid token count %q", s)
 	}
 	return n * multiplier, nil
-}
-
-// resolveVerifyFlags validates the --verify* flags into the run's
-// VerifyConfig: nil (feature off) without --verify, otherwise defaults
-// applied and --verify-env / --verify-timeout / --verify-rounds checked.
-func resolveVerifyFlags(cfg apprun.VerifyConfig, timeoutFlag string) (*apprun.VerifyConfig, error) {
-	if cfg.Command == "" {
-		return nil, nil
-	}
-	env, err := apprun.ParseVerifyEnv(cfg.Env)
-	if err != nil {
-		return nil, err
-	}
-	cfg.Env = env
-	if cfg.Rounds < 0 {
-		return nil, fmt.Errorf("--verify-rounds: must be zero or greater")
-	}
-	if cfg.Lock == "" {
-		cfg.Lock = apprun.DefaultVerifyLock
-	}
-	if timeoutFlag != "" {
-		d, err := parseDurationFlexible(timeoutFlag)
-		if err != nil {
-			return nil, fmt.Errorf("--verify-timeout: %w", err)
-		}
-		cfg.PerRound = d
-	}
-	return &cfg, nil
 }
