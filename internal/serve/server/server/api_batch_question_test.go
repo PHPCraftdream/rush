@@ -805,3 +805,46 @@ func TestAPIBatchParkedQuestion_AnswerResumesAndReportsDelivered(t *testing.T) {
 	require.True(t, replay.Replayed)
 	require.Equal(t, http.StatusConflict, f.do(t, token, http.MethodPost, path, answer("9090")).Status)
 }
+
+// A question outlives the step limit the server filled in and the step still
+// completes; an author's timeout_seconds keeps running while parked.
+func TestAPIBatchParkedQuestionOutlivesTheServerStepLimit(t *testing.T) {
+	// Not parallel: the fixture uses t.Setenv.
+	const limit = 15 * time.Second // Both steps must ask within it on a slow runner.
+	f := newBatchFixtureWith(t, questionProvider(), nil,
+		appPkg.WithBatchExactQuestions(), appPkg.WithBatchParkResume(appbatch.ServedParkResume()))
+	f.service.ItemTimeout = limit
+	f.grantChildQuestionTools(t)
+	token := f.token(t, "limit", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	client := f.apiClient(t, token)
+	served := f.do(t, token, http.MethodPost, "/tasks", map[string]any{"prompt": "ask me something"}).accepted(t).RootID
+	f.stopOnCleanup(t, token, served)
+	declared := f.do(t, token, http.MethodPost, "/tasks",
+		map[string]any{"prompt": "ask me too", "timeout_seconds": int(limit / time.Second)}).accepted(t).RootID
+	f.stopOnCleanup(t, token, declared)
+
+	question := f.waitListed(t, client, served)
+	require.Greater(t, question.Deadline, time.Now().Add(23*time.Hour).Unix(), "the question has its own deadline")
+	require.LessOrEqual(t, f.waitListed(t, client, declared).Deadline, time.Now().Add(limit+time.Second).Unix())
+
+	// Both steps started before their questions were listed, so this outlives both limits.
+	<-time.After(limit + time.Second)
+
+	response := f.do(t, token, http.MethodPost, "/batches/"+served+"/nodes/"+question.NodeID+"/answer-exact?wait=15",
+		map[string]any{"token": question.Token, "sequence": question.Sequence, "route_revision": question.RouteRevision, "text": "8080"})
+	require.True(t, decodeExactReceipt(t, response, http.StatusOK).Delivered)
+	leafOf := func(root string) apiBatchNode {
+		for _, node := range f.waitBatchDone(t, token, root).Nodes {
+			if node.Kind == "task" {
+				return node
+			}
+		}
+		require.FailNow(t, "no task node", root)
+		return apiBatchNode{}
+	}
+	completed := leafOf(served)
+	require.Equal(t, "completed", completed.State, completed.Cause)
+	require.NotNil(t, completed.Output)
+	require.Contains(t, *completed.Output, "child finished: 8080")
+	require.Equal(t, "timed_out", leafOf(declared).State)
+}

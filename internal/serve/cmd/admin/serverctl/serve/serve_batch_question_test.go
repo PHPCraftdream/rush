@@ -198,6 +198,8 @@ func TestServeBatchParkedQuestion(t *testing.T) {
 	root := submitOneSlot(t, ctx, client, "ASK-PORT", "HOLD-SLOT")
 	question := waitQuestion(t, ctx, client, root, "Which port?", "waiting_for_answer")
 	require.True(t, question.Actionable)
+	// The server's own step limit does not bound the question.
+	require.Greater(t, question.Deadline, time.Now().Add(23*time.Hour).Unix())
 	waitHeld(t, model)
 
 	receipt, err := client.AnswerBatchQuestionExact(ctx, root, question.NodeID, exactRef(question), "8080")

@@ -270,8 +270,9 @@ type TaskSpec struct {
 	Group   string          `json:"group,omitempty"`   // Empty: the default group "".
 	Payload json.RawMessage `json:"payload,omitempty"` // Opaque to the engine; read-only once accepted.
 	Timeout time.Duration   `json:"timeout,omitempty"` // Zero means no item timeout.
-	// ContinueOnError makes the leaf's own ordinary failure settle completed;
-	// the outcome stays failed.
+	// PauseTimeoutWhenParked stops Timeout while the leaf is parked on a question.
+	PauseTimeoutWhenParked bool `json:"pause_timeout_when_parked,omitempty"`
+	// ContinueOnError settles the leaf's own ordinary failure as completed; the outcome stays failed.
 	ContinueOnError bool `json:"continue_on_error,omitempty"`
 	// ExportsAnswer lets consumers read the leaf's answered question.
 	ExportsAnswer bool `json:"exports_answer,omitempty"`
@@ -287,8 +288,7 @@ type BatchSpec struct {
 	OnFail      OnFail `json:"on_fail,omitempty"`
 	Notify      Notify `json:"notify,omitempty"`
 	MaxParallel int    `json:"max_parallel,omitempty"` // 0: no cap of its own.
-	// Resumable is a dormant root-level intake declaration (mode lane). No
-	// execution path reads it; it only participates in spec hashes.
+	// Resumable is a dormant intake declaration; it only participates in spec hashes.
 	Resumable bool   `json:"resumable,omitempty"`
 	Items     []Spec `json:"items,omitempty"`
 }
@@ -843,7 +843,7 @@ type Launch struct {
 	ID    ID       `json:"id"`
 	Token uint64   `json:"token"` // Unique within one Runner.
 	Task  TaskSpec `json:"task"`
-	// Deadline is when Task.Timeout ends for this leaf; zero without one.
+	// Deadline bounds a question of this leaf: Task.Timeout's end, zero if none or if it pauses.
 	Deadline time.Time `json:"-"`
 }
 

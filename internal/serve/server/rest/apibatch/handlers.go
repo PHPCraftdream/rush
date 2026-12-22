@@ -463,6 +463,7 @@ func (s *APIBatchService) addItemsHandler() http.HandlerFunc {
 			return
 		}
 		policy := batchIntakePolicyFor(principal)
+		policy.MaxItemTimeout = s.ItemTimeout
 		normalized, fragmentNodes, fragmentDepth, err := policy.NormalizeWithCounts(spec)
 		if err != nil {
 			apiBatchFailure(w, r, &batchInvalidError{err})
