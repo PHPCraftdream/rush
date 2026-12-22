@@ -551,8 +551,8 @@ func (app *App) releaseBatchRuntimeGate(ctx context.Context, stillBusy bool, rec
 // implementation. Unexported by design; package-app tests may use it.
 type LoopHost interface {
 	executeRun(ctx context.Context, req RunRequest) (*RunResult, error)
-	drainPendingBeforeRun(ctx context.Context, sessionID string) error
-	waitLocalOwnerReleased(ctx context.Context, sessionID string) error
+	drainPendingBeforeRun(ctx context.Context, sessionID string, stderr io.Writer) error
+	waitLocalOwnerReleased(ctx context.Context, sessionID string, stderr io.Writer) error
 	captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis
 	attachReview(ctx context.Context, final *RunResult, sessionID, reviewText string, stderr io.Writer)
 	reconcileTerminalMessage(ctx context.Context, sessionID string, baselineIDs map[string]struct{}, baselineKnown bool, runStart time.Time, ownID string, ownIDs map[string]struct{}) (terminalReconciliation, error)
@@ -583,12 +583,30 @@ func (h *loopHost) executeRun(ctx context.Context, req RunRequest) (*RunResult, 
 	return executeRun(h.env, ctx, req)
 }
 
-func (h *loopHost) drainPendingBeforeRun(ctx context.Context, sessionID string) error {
-	return apprun.DrainPendingBeforeRun(runGateParams(h.env), ctx, sessionID)
+func (h *loopHost) drainPendingBeforeRun(ctx context.Context, sessionID string, stderr io.Writer) error {
+	return apprun.DrainPendingBeforeRun(waitingGateParams(h.env, stderr), ctx, sessionID)
 }
 
-func (h *loopHost) waitLocalOwnerReleased(ctx context.Context, sessionID string) error {
-	return apprun.WaitLocalOwnerReleased(runGateParams(h.env), ctx, sessionID)
+func (h *loopHost) waitLocalOwnerReleased(ctx context.Context, sessionID string, stderr io.Writer) error {
+	return apprun.WaitLocalOwnerReleased(waitingGateParams(h.env, stderr), ctx, sessionID)
+}
+
+// cliWaitNoticeFirst delays the first line of a silent in-process wait; a var
+// so a test can shrink it.
+var cliWaitNoticeFirst = apprun.WaitNoticeFirst
+
+// waitingGateParams is runGateParams plus the sink of those lines.
+func waitingGateParams(env RunEnv, stderr io.Writer) apprun.GateParams {
+	p := runGateParams(env)
+	p.Stderr, p.WaitNoticeFirst = stderr, cliWaitNoticeFirst
+	return p
+}
+
+// tickQueuedWait counts one Drain that queued behind another turn.
+func (l *cliLoop) tickQueuedWait() {
+	l.queuedWait.Out, l.queuedWait.SessionID, l.queuedWait.First = l.errOut(), l.sessionID, cliWaitNoticeFirst
+	l.queuedWait.What = "the reaction turn queued behind another turn of this process"
+	l.queuedWait.Tick()
 }
 
 func (h *loopHost) captureReviewBasis(ctx context.Context, role config.SelectedModelType, prompt string, start time.Time) *review.ReviewBasis {
