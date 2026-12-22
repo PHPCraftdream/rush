@@ -680,7 +680,7 @@ func (e *batchAgentExecution) parkAckFailureImpl(ctx context.Context, perr error
 		}
 		e.scope.state.ReleaseHeld(sequence)
 	}
-	e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: perr.Error()}, report)
+	e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: perr.Error(), Fault: true}, report)
 }
 
 func (e *batchAgentExecution) parkAskImpl(ctx context.Context, depth int, question string) error {

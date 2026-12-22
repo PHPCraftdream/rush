@@ -260,7 +260,8 @@ func adoptSpec(n *NodeImage, defs map[string]Requirement) (jobbatch.Spec, error)
 }
 
 func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
-	if d.DefinitionVersion != 1 {
+	tolerant := d.DefinitionVersion == db.BatchLogicContinueOnErrorVersion
+	if d.DefinitionVersion != 1 && !tolerant {
 		return jobbatch.Spec{}, fmt.Errorf("definition version %d", d.DefinitionVersion)
 	}
 	needs, err := db.BatchLogicDefinitionRow{NeedsJSON: d.NeedsJSON}.NeedsList()
@@ -271,7 +272,15 @@ func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
 	if d.IfSource != nil {
 		source = *d.IfSource
 	}
-	return jobbatch.LogicLeaf(d.Name, source, needs...)
+	// A tolerance-only row is a plain leaf, as it was in the live engine.
+	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{}}
+	if !tolerant || d.Name != "" || len(needs) > 0 || source != "" {
+		if spec, err = jobbatch.LogicLeaf(d.Name, source, needs...); err != nil {
+			return jobbatch.Spec{}, err
+		}
+	}
+	spec.Task.ContinueOnError = tolerant
+	return spec, nil
 }
 
 func nsDuration(ns int64) time.Duration { return time.Duration(ns) }
