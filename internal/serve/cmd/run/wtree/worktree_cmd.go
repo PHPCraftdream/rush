@@ -14,6 +14,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtprune"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -29,7 +30,9 @@ var worktreeCmd = &cobra.Command{
 		"  merge <slug> --into <branch>\n" +
 		"                 Merge a rush-managed worktree's branch into a target branch.\n" +
 		"  exec <slug> -- <cmd> [args...]\n" +
-		"                 Run a read-only allow-listed command in the worktree (no shell).",
+		"                 Run a read-only allow-listed command in the worktree (no shell).\n" +
+		"  prune --merged-into <branch> [--older-than <duration>] [--dry-run]\n" +
+		"                 Remove every rush-managed worktree fully merged into a target branch.",
 }
 
 var worktreeRemoveCmd = &cobra.Command{
@@ -477,6 +480,41 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 	return writer.Flush()
 }
 
+// pruneDeps wires wtprune to wtree's real implementations, which keeps
+// wtprune free of any wtree import (wtree imports wtprune to register
+// the command, so the reverse import would cycle).
+func pruneDeps() wtprune.Deps {
+	return wtprune.Deps{
+		MainRoot: MainCheckoutRoot,
+		List: func(ctx context.Context, mainRoot string) ([]wtprune.Entry, error) {
+			entries, err := ListGitWorktrees(ctx, mainRoot)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]wtprune.Entry, 0, len(entries))
+			for _, e := range entries {
+				slug, ok := worktreeSlugOf(mainRoot, e.Path)
+				if !ok || slug == "" {
+					continue
+				}
+				out = append(out, wtprune.Entry{
+					Slug: slug, Path: e.Path, Branch: e.Branch,
+					Head: e.Head, Detached: e.Detached,
+				})
+			}
+			return out, nil
+		},
+		LiveSession: func(ctx context.Context, wtPath, mainRoot string) (string, error) {
+			live, err := worktreeLiveSession(ctx, wtPath, mainRoot)
+			if err != nil {
+				return "", err
+			}
+			return live.SessionID, nil
+		},
+		IsDirty: worktreeIsDirty,
+	}
+}
+
 // NewWorktreeCmd returns the rush worktreeCmd command tree, registering its flags and children
 // exactly once (former package init body; lane K2 of the sprint0 cmd split
 // removed package init registration). The command object itself is a package
@@ -506,7 +544,7 @@ func NewWorktreeCmd() *cobra.Command {
 			"Merge even when a live session lock is held for the lane worktree")
 		worktreeMergeCmd.Flags().Bool("json", false, "Print the merge result as JSON")
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
-			worktreeMergeCmd)
+			worktreeMergeCmd, wtprune.NewPruneCmd(pruneDeps()))
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }
