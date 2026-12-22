@@ -120,6 +120,8 @@ type cliLoop struct {
 	// iteration began (see afterDrain); flushQueuedUsage adds what the session
 	// spent since.
 	queuedMark *usageMark
+	// queuedWait reports a run of Drains queued behind another turn.
+	queuedWait apprun.WaitNotice
 	// lastOpenScopeNotice paces the wait heartbeat across the WHOLE run, not
 	// per nextStep call (which restarts after every Drain).
 	lastOpenScopeNotice time.Time
@@ -536,6 +538,7 @@ func (l *cliLoop) run() (*RunResult, error) {
 		}
 		phase = transition(phase, res.ev)
 	}
+	l.queuedWait.End(l.ctx.Err())
 	return res.final, res.err
 }
 
@@ -654,6 +657,10 @@ func (l *cliLoop) drainPhase() cliStepResult {
 	if cliLoopBeforeDrainSeam != nil {
 		cliLoopBeforeDrainSeam()
 	}
+	// The other turn released the session: say so before this Drain runs.
+	if coord := l.env.Coord(); coord != nil && !coord.IsSessionBusy(l.sessionID) {
+		l.queuedWait.End(nil)
+	}
 	result, buffered, err := l.runTurn(false)
 	if l.ctx.Err() != nil {
 		final, exitErr := l.turnCanceled(result, buffered, err, usageBefore)
@@ -682,7 +689,11 @@ func (l *cliLoop) afterDrain(result *RunResult, err error, buffered *bytes.Buffe
 	if errors.As(err, &stopped) {
 		return true, err
 	}
-	switch verdict := classifyDrainOutcome(result, err); verdict {
+	verdict := classifyDrainOutcome(result, err)
+	if verdict != drainQueued {
+		l.queuedWait.End(nil)
+	}
+	switch verdict {
 	case drainQueued:
 		// It queued behind another owner (or the Drain found nothing visible to
 		// react to): no turn of ours to account for the debt -- the owner's loop
@@ -693,6 +704,7 @@ func (l *cliLoop) afterDrain(result *RunResult, err error, buffered *bytes.Buffe
 		if l.queuedMark == nil {
 			l.queuedMark = &usageBefore
 		}
+		l.tickQueuedWait()
 		l.source.WaitForHint(l.ctx, l.sessionID, time.Now().Add(cliQueuedDrainPause))
 		return false, nil
 	case drainRefused, drainSetupFailed:
@@ -824,7 +836,11 @@ func (l *cliLoop) nextStep() (step cliStep, why string, err error) {
 			fmt.Fprintf(l.errOut(), "rush run: %s\n", chainText)
 			l.tot.extraWarnings = append(l.tot.extraWarnings, chainText)
 		}
-		switch classifyScope(state) {
+		action := classifyScope(state)
+		if action != scopeActDrain {
+			l.queuedWait.End(nil)
+		}
+		switch action {
 		case scopeActDrain:
 			return stepDrain, "", nil
 		case scopeActWaitPaced:
