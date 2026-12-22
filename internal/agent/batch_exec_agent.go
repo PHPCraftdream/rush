@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -278,9 +279,20 @@ type parkResumeRef struct {
 
 // dropParkResume removes the continuation entry on Stop/Dispose.
 func (e *batchAgentExecution) dropParkResume() {
-	if e.parkResume != nil {
-		e.parkResume.registry.Remove(e.parkResume.ref)
+	e.mu.Lock()
+	ref := e.parkResume
+	e.mu.Unlock()
+	if ref != nil {
+		ref.registry.Remove(ref.ref)
 	}
+}
+
+// disownParkResume gives the registry entry up: a resumed incarnation that
+// parks again replaces it, and its own settlement must not remove the new one.
+func (e *batchAgentExecution) disownParkResume() {
+	e.mu.Lock()
+	e.parkResume = nil
+	e.mu.Unlock()
 }
 
 // ask implements the host question channel of one incarnation.
@@ -337,6 +349,7 @@ func (e *batchAgentExecution) publishQuestion(ctx context.Context, depth int, qu
 func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childagent.Turn, report func(jobbatch.Result)) bool {
 	port := e.deps.Park
 	if e.deps.ParkRegistry != nil { // RA2b: register the entry EXACTLY once, only after P was delivered.
+		var parked childagent.ExactDriveAddress
 		port = childagent.RegisteringParkPort(port, func() {
 			req := e.snapshotExecutionRequest()
 			if seq, held := e.scope.state.HeldParkSequence(); held {
@@ -346,14 +359,22 @@ func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childa
 				if e.deps.ParkResumeAttached && e.deps.ParkRouteRevision > 0 {
 					routeRev = e.deps.ParkRouteRevision
 				}
+				e.disownParkResume()
 				e.deps.ParkRegistry.Register(childagent.ResumeEntry{
 					Owner: req.SessionID, Root: string(e.rootID), Node: string(e.nodeID),
 					QuestionToken: int64(req.Token), Seq: int64(seq),
 					ChildSessionID: req.ChildSessionID, RouteRevision: routeRev,
 					ToolCallID: req.ToolCallID, Scope: e.scope.state,
 				})
+				parked = childagent.ExactDriveAddress{
+					Owner: req.SessionID, ChildSessionID: req.ChildSessionID, Depth: 1, RouteRevision: routeRev,
+					Ref: resume.QuestionRef{RootID: string(e.rootID), NodeID: string(e.nodeID), Token: int64(req.Token), Sequence: int64(seq)},
+				}
 			}
 		})
+		port = childagent.DriveOnAck(port, childagent.ExactDriveDeps{
+			Park: e.deps.Park, Registry: e.deps.ParkRegistry, ReadAnswer: e.deps.ReadParkAnswer, ReadImages: e.deps.ReadParkImages,
+		}, func() childagent.ExactDriveAddress { return parked })
 	}
 	return childagent.ParkOrResolve(turn.Err(), e.deps.Park != nil,
 		func(outcome *agentcall.ParkOutcome) {

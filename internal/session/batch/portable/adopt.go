@@ -178,15 +178,15 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			out.ProjectionFloor = uint64(r.ProjectionSequence)
 		}
 	}
+	nodeSeq := make(map[string]uint64, len(latest))
 	for _, qu := range img.Questions {
-		if uint64(qu.QuestionSeq) > out.ParkSeqFloor {
-			out.ParkSeqFloor = uint64(qu.QuestionSeq)
-		}
+		nodeSeq[qu.NodeID] = max(nodeSeq[qu.NodeID], uint64(qu.QuestionSeq))
 	}
 	for _, r := range ledger {
-		if uint64(r.Seq) > out.ParkSeqFloor {
-			out.ParkSeqFloor = uint64(r.Seq)
-		}
+		nodeSeq[r.NodeID] = max(nodeSeq[r.NodeID], uint64(r.Seq))
+	}
+	for _, seq := range nodeSeq {
+		out.ParkSeqFloor = max(out.ParkSeqFloor, seq)
 	}
 	defs := make(map[string]Requirement, len(img.Requirements))
 	for _, d := range img.Requirements {
@@ -228,6 +228,7 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			if p != nil {
 				an.Park = p
 				an.ResumePending = an.State == jobbatch.StatePending
+				an.ParkSeqFloor, an.ProjectionFloor = nodeSeq[n.NodeID], uint64(n.ProjectionSequence)
 			}
 		}
 		out.Nodes = append(out.Nodes, an)

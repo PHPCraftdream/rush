@@ -232,6 +232,7 @@ func (app *App) batchInstallParams() appbatch.InstallParams {
 	cli := app.batchCLIParams()
 	return appbatch.InstallParams{
 		CLI:                    cli,
+		ParkResume:             app.batchParkResume,
 		HostEnsure:             func(ctx context.Context) (string, error) { return appbatch.BatchHostEnsure(cli, ctx) },
 		HostRelease:            func(ctx context.Context) error { return appbatch.BatchHostRelease(cli, ctx) },
 		HostReleaseKeepLock:    func() { appbatch.BatchHostReleaseKeepLock(cli) },
@@ -786,12 +787,14 @@ func (app *App) finalizationAuthorityRegistry() *agent.FinalizationAuthorityRegi
 	return appbatch.FinalizationAuthorityRegistry(app.finalizationHost())
 }
 
+// BatchDurableCapabilities is this App's durable-batch port: it works only
+// with WithBatchParkResume.
+func (app *App) BatchDurableCapabilities() appbatch.DurableBatchCapabilities {
+	return appbatch.DurableCapabilities(app.batchCLIParams())
+}
+
 // BatchSubmitDurable is the stamped durable submit behind the fail-closed
-// capability port (LOCAL-Q durable lane). caps are a caller-supplied
-// PARAMETER: production never calls it, and the production-default port
-// value (appbatch.ProductionDurableCapabilities) refuses everything with
-// park_unavailable. BatchSubmitRefUnattended and every other submit entry
-// stay byte for byte.
+// capability port; nil caps refuse with park_unavailable.
 func (app *App) BatchSubmitDurable(ctx context.Context, owner string, spec jobbatch.Spec, caps appbatch.DurableBatchCapabilities) (string, error) {
 	return appbatch.BatchSubmitDurable(app.batchCLIParams(), ctx, owner, spec, caps)
 }
@@ -805,7 +808,7 @@ func (app *App) BatchWaitDurable(ctx context.Context, owner, root string) (db.Ba
 // BatchResumeLocal drives one handed-off durable local root from this
 // process (appbatch.ResumeLocalRoot): exact root resolution, owner-principal
 // check, old-host probe, claim/attach and drive. caps and clock are caller
-// parameters; the production default caps refuse with park_unavailable.
+// parameters; nil caps refuse with park_unavailable.
 func (app *App) BatchResumeLocal(ctx context.Context, target string, caps appbatch.DurableBatchCapabilities, clock func() int64) (appbatch.LocalResumeResult, error) {
 	return appbatch.ResumeLocalRoot(ctx, app.batchCLIParams(), target, caps, clock)
 }

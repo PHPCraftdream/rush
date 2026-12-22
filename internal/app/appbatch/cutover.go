@@ -395,6 +395,7 @@ const (
 	ResumeReasonRunnerBusy         = "runner_busy"
 	ResumeReasonDriverBusy         = "driver_busy"
 	ResumeReasonClaimLost          = "claim_lost"
+	ResumeReasonForeignWorkspace   = "foreign_workspace"
 )
 
 // ResumeRefusal is the typed refusal of one local resume: a stable reason
@@ -525,9 +526,14 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 	if jobbatch.State(identity.State).Terminal() {
 		return res, resumeRefuse(ResumeReasonFinished, nil)
 	}
+	if err := resumeWorkspaceGate(ctx, p, identity.Owner); err != nil {
+		return res, err
+	}
 	if err := resumeAdoptionGate(ctx, p, root, identity.Host); err != nil {
 		return res, err
 	}
+	// As `batch run` does: an unattended leaf has nobody to approve its tools.
+	BatchAutoApproveOwner(p, identity.Owner)
 	if _, err := AttachLocalRoot(ctx, p, identity.Owner, root); err != nil {
 		return res, resumeAttachRefusal(ctx, writer, root, err)
 	}
@@ -699,8 +705,11 @@ func resumeBatchResult(p BatchCLIParams, ctx context.Context, owner, root string
 		case oerr == nil:
 			outputs[node.NodeID] = string(chunk.Data)
 			statuses[node.NodeID] = BatchOutputAvailable
-		case errors.Is(oerr, jobbatch.ErrNotStarted):
+		case errors.Is(oerr, jobbatch.ErrNotStarted) && node.Attempts == 0:
 			statuses[node.NodeID] = BatchOutputNotStarted
+		// Parked by an earlier process: nothing printed yet, as in that process.
+		case errors.Is(oerr, jobbatch.ErrNotStarted) && !jobbatch.State(node.State).Terminal():
+			statuses[node.NodeID] = BatchOutputAvailable
 		default:
 			statuses[node.NodeID] = BatchOutputExpired
 		}
@@ -729,6 +738,22 @@ func resumeCapabilityGate(ctx context.Context, caps DurableBatchCapabilities) er
 	}
 	if ports.Consume == nil {
 		return resumeRefuse(CapsReasonRestoreUnavailable, nil)
+	}
+	return nil
+}
+
+// resumeWorkspaceGate refuses a root of another checkout: its leaves would run
+// their tools in this process's working directory.
+func resumeWorkspaceGate(ctx context.Context, p BatchCLIParams, owner string) error {
+	if p.Sessions == nil || p.Sessions() == nil || p.ProcessHome == nil {
+		return nil
+	}
+	sess, err := p.Sessions().Get(ctx, owner)
+	if err != nil {
+		return resumeRefuse(ResumeReasonUnavailable, err)
+	}
+	if _, err := ValidateResolvedSession(sess, owner, p.WorkspaceRoot, p.ProcessHome()); err != nil {
+		return resumeRefuse(ResumeReasonForeignWorkspace, err)
 	}
 	return nil
 }

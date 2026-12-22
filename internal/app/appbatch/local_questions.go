@@ -641,27 +641,12 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	if err := localAttachStage(dir, root, "drive_before_consume"); err != nil {
 		return res, err
 	}
+	readAnswer, readImages := parkReaders(writer)
 	deps := childagent.ExactDriveDeps{
-		Park:     install.ParkResumePort(),
-		Registry: install.ParkResumeRegistry(),
-		ReadAnswer: func(ctx context.Context, ref resume.QuestionRef) (db.BatchAnswer, bool, error) {
-			answer, err := db.New(writer).GetBatchAnswer(ctx, db.GetBatchAnswerParams{
-				RootID:       ref.RootID,
-				NodeID:       ref.NodeID,
-				LogicalToken: ref.Token,
-				QuestionSeq:  ref.Sequence,
-			})
-			if errors.Is(err, sql.ErrNoRows) {
-				return db.BatchAnswer{}, false, nil
-			}
-			if err != nil {
-				return db.BatchAnswer{}, false, err
-			}
-			return answer, true, nil
-		},
-		ReadImages: func(ctx context.Context, o, r string) ([]db.BatchParkImageRow, error) {
-			return db.New(writer).ReadBatchParkImages(ctx, o, r)
-		},
+		Park:       install.ParkResumePort(),
+		Registry:   install.ParkResumeRegistry(),
+		ReadAnswer: readAnswer,
+		ReadImages: readImages,
 	}
 	for _, leaf := range attached.Scope.LiveLeaves {
 		ref := resume.QuestionRef{
