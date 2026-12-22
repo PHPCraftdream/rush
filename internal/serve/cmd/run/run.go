@@ -25,6 +25,7 @@ import (
 	clijournal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	cliproc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
 	runfinish "github.com/PHPCraftdream/rush/internal/serve/cmd/run/finish"
+	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -110,22 +111,12 @@ var runCmd = &cobra.Command{
 			worktreeBranch, _ = cmd.Flags().GetString("branch")
 			slotWaitFlag, _   = cmd.Flags().GetString("slot-wait")
 			worktreeFetch, _  = cmd.Flags().GetBool("fetch")
-			// Fork patch (verify): --verify runs the command after the
-			// agent's turn ends cleanly; a failing round feeds its tail
-			// back as a fix turn. See apprun.VerifyConfig.
-			verifyCommand, _  = cmd.Flags().GetString("verify")
-			verifyRounds, _   = cmd.Flags().GetInt("verify-rounds")
-			verifyLock, _     = cmd.Flags().GetString("verify-lock")
-			verifyEnvPairs, _ = cmd.Flags().GetStringArray("verify-env")
-			verifyTimeout, _  = cmd.Flags().GetString("verify-timeout")
 		)
 
 		if maxAgentDepth < 0 || maxAgentDepth > 32 {
 			return fmt.Errorf("--max-agent-depth: must be between 0 and 32")
 		}
-		verifyCfg, err := resolveVerifyFlags(apprun.VerifyConfig{
-			Command: verifyCommand, Rounds: verifyRounds, Lock: verifyLock, Env: verifyEnvPairs,
-		}, verifyTimeout)
+		verifyCfg, err := verifyrows.FromFlags(cmd)
 		if err != nil {
 			return err
 		}
@@ -613,12 +604,7 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().String("base", "", "With --worktree: the ref the worktree's branch is created from (default: options.worktree.default_base, or the main checkout's HEAD when unset). An unresolvable options.worktree.default_base refuses the run instead of falling back; when the base used lags or is not contained in its locally known upstream, a stderr warning names how far and the fix (no network). Ignored when the branch already exists. Requires --worktree.")
 		runCmd.Flags().Bool("fetch", false, "Fetch the remote of the resolved --worktree base before creating a new branch; the base ref itself is unchanged (default remains the main checkout's HEAD when no --base/default_base is set). Never fetches when the branch already exists. Requires --worktree.")
 		runCmd.Flags().String("branch", "", "With --worktree: the branch the worktree uses, created when missing (default: the slug). Required to match when reusing a worktree that sits on a different branch. Requires --worktree.")
-		// Fork patch (verify): the harness, not the agent, runs the check.
-		runCmd.Flags().String("verify", "", "After the agent's turn ends cleanly, run this shell command in the run's working directory under the machine lock --verify-lock names (exit 0 = verified). On failure the output tail is fed back to the SAME session as a fix turn, then verified again, up to --verify-rounds fix rounds. The last failing round sets exit_reason=verify_failed and a non-zero exit. Example: rush run --role smart --verify \"go test ./...\" \"implement X\"")
-		runCmd.Flags().Int("verify-rounds", apprun.DefaultVerifyRounds, "Fix-turn budget for --verify: how many failing rounds get a fix turn before the run exits verify_failed. Default 3; 0 verifies once with no fix turn.")
-		runCmd.Flags().String("verify-lock", apprun.DefaultVerifyLock, "Machine-wide lock name serializing --verify rounds (same namespace as `rush lock run <name>`). Default: verify.")
-		runCmd.Flags().StringArray("verify-env", nil, "Extra KEY=VAL environment entries for the --verify command (repeatable). Example: --verify-env GOFLAGS=-count=1")
-		runCmd.Flags().String("verify-timeout", apprun.DefaultVerifyTimeout.String(), "Per-round wall-clock deadline for the --verify command (e.g. 5m, 300 — plain number = seconds). A timed-out round counts as failing. Default 20m.")
+		verifyrows.RegisterFlags(runCmd)
 		runCmd.MarkFlagsMutuallyExclusive("session", "continue")
 		runCmd.Flags().String("slot-wait", "4h", "Maximum wait for a machine-wide run slot when options.max_concurrent_runs (or RUSH_MAX_RUNS) sets a ceiling, e.g. 4h, 30m, 90 (bare number = minutes), 0 = no bound. The wait is NOT counted in --timeout: the run's clocks start when the slot is granted. Default 4h.")
 		runCmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")
