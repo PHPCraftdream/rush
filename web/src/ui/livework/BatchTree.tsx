@@ -5,7 +5,6 @@ import type { BatchTreeNode, BatchTreeRoot } from "../../backend/batch";
 import { buildBatchTree } from "../../backend/batch";
 import { batchWorkCarburetor } from "../../state/runtime/batchWork";
 import {
-  awaitsDelivery,
   batchNodeNotice,
   batchNodeStatus,
   batchResultMessage,
@@ -18,7 +17,6 @@ import {
   type BatchControlResult,
   type BatchControlTarget,
 } from "./batchControl/batchControls";
-import { startBatchPoll } from "./batchControl/startBatchPoll";
 import { BatchQuestionForm, type QuestionAnswerPayload } from "./BatchQuestionForm";
 import type { BatchQuestion, BatchWorkRoot, BatchWorkSnapshot } from "../../domain/types";
 
@@ -411,28 +409,11 @@ export class BatchTree extends AntiHookComponent<IBatchTreeProps, IBatchTreeStat
     (data) => data.bySession[this.props.sessionID]?.lastGood?.complete ?? false,
   );
 
-  /** Whether an accepted answer still waits for its delivery receipt. */
-  private readonly awaitingView = this.connectSelection(batchWorkCarburetor, (data) =>
-    awaitsDelivery(data.bySession[this.props.sessionID]?.lastGood as BatchWorkSnapshot | null | undefined),
-  );
-
   /** Answered questions of the roots that already ended. */
   private readonly answersView = this.connectSelection(
     batchWorkCarburetor,
     (data) => data.bySession[this.props.sessionID]?.lastGood?.answers ?? EMPTY_ANSWERS,
   );
-
-  /** Declares the delivery poll, restarted when the waiting state changes. */
-  protected useEffects(): void {
-    super.useEffects();
-    this.useEffect(this.pollDelivery, [this.props.sessionID, this.awaitingView()]);
-  }
-
-  /** Re-reads the status while an answer waits; returns the cleanup. */
-  @bind
-  protected pollDelivery(): (() => void) | undefined {
-    return this.awaitingView() ? startBatchPoll(this.props.sessionID) : undefined;
-  }
 
   /** Fetches a fresh status snapshot and applies it; resolves with it, or null on failure. */
   @bind
