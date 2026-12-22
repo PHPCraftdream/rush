@@ -603,4 +603,11 @@ worktree merge|merge <slug> --into <branch>
 worktree remove|--force||bool|false
 worktree remove|--keep-branch||bool|false
 worktree remove|remove <slug>
+worktree sync|--fetch||bool|false
+worktree sync|--force||bool|false
+worktree sync|--from||string|
+worktree sync|--json||bool|false
+worktree sync|--keep-conflicts||bool|false
+worktree sync|--strategy||stringArray|[]
+worktree sync|sync <slug>
 worktree|worktree
