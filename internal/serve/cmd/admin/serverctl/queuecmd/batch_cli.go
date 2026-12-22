@@ -56,9 +56,9 @@ durable. When every unfinished task waits for an answer the command prints
 the questions with the answer and resume commands and exits 6; rush batch
 answer stores an answer and rush batch resume continues the batch in a new
 process. Only a task's own agent can ask, with a step that calls nothing
-else, and only if it has the ask_question tool (a configured worker model
-gives it). A batch that cannot be saved for a resume is refused with exit
-code 8 before it is created.
+else. In a durable batch it has the ask_question tool with or without a
+worker model; without one it stays read-only. A batch that cannot be saved
+for a resume is refused with exit code 8 before it is created.
 
 This command waits for the batch. There is no detached execution; --detach
 is unsupported.
