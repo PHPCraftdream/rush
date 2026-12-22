@@ -165,6 +165,10 @@ const batchAnsweredRootCap = 8
 // does not import the client package.
 const batchAnswerLostDetail = "saved, not delivered: the batch cannot be resumed (its process ended and it was not started as resumable)"
 
+// batchAnswerUnusedDetail words an answer whose step ended some other way,
+// such as a refused continuation.
+const batchAnswerUnusedDetail = "saved, not delivered: the step ended before it could use the answer"
+
 // answeredRootsSQL lists one owner's roots holding an accepted answer, the
 // latest answered first.
 const answeredRootsSQL = `SELECT q.root_id FROM batch_questions q
@@ -206,6 +210,8 @@ func attachBatchQuestions(ctx context.Context, a *appPkg.App, snap *batchWorkSna
 				continue
 			}
 			question := batchQuestionWire(ctx, a, root.OwnerSessionID, root.RootID, q)
+			// The row is written before the park: no form until an answer can drive it.
+			question.Actionable = question.Actionable && a.BatchQuestionAnswerable(root.OwnerSessionID, q)
 			root.Nodes[j].Question = &question
 		}
 	}
@@ -290,16 +296,21 @@ func batchAnswerStatus(ctx context.Context, a *appPkg.App, owner, root string, q
 		return nil
 	}
 	ref := appbatch.BatchOwnerAnswerRef(root, q.NodeID, token, sequence, answer.AcceptedRevision)
+	// Read before the receipt: a step that ended here has consumed it or never will.
+	node, nodeErr := queries.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: root, NodeID: q.NodeID, OwnerSessionID: owner})
 	status, err := a.BatchOwnerAnswerStatus(ctx, owner, root, q.NodeID, ref)
 	if err != nil {
 		return nil
 	}
 	out := &batchAnswerStatusWire{State: status.State, Delivered: status.Delivered}
 	if !status.Delivered {
-		// Same rule as the REST status route: an interrupted step is final.
-		node, err := queries.GetBatchNode(ctx, db.GetBatchNodeParams{RootID: root, NodeID: q.NodeID, OwnerSessionID: owner})
-		if err == nil && node.State == string(jobbatch.StateInterrupted) {
+		// An ended step is final; interrupted has the REST status route's words.
+		switch {
+		case nodeErr != nil:
+		case node.State == string(jobbatch.StateInterrupted):
 			out.Detail = batchAnswerLostDetail
+		case batchTerminal(node.State):
+			out.Detail = batchAnswerUnusedDetail
 		}
 	}
 	return out

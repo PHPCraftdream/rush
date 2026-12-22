@@ -11,6 +11,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/app"
+	appbatch "github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/client/apiclient"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
@@ -413,7 +414,7 @@ func TestBatchAddTypedWrapperRejectsResumableOnTaskLeaf(t *testing.T) {
 // carries its delegation child session, so the exact question seed has a
 // child to name. Returns the app, owner session, root, leaf node id and
 // child session id.
-func controlExactFixture(t *testing.T) (*app.App, coresession.Session, string, string, string) {
+func controlExactFixture(t *testing.T, opts ...app.Option) (*app.App, coresession.Session, string, string, string) {
 	t.Helper()
 	isolateAllGlobalConfigPaths(t)
 	store, err := config.Init(t.TempDir(), t.TempDir(), false, config.WithCLIModels(cliprovider.AvailableCLIModels))
@@ -424,7 +425,7 @@ func controlExactFixture(t *testing.T) (*app.App, coresession.Session, string, s
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.ReleaseAll(resolvedDataDir) })
 	t.Cleanup(func() { sessionhosts.ReleaseRetainedHostLocksForTest() })
-	a, err := app.New(t.Context(), conn, store, app.WithBatchExactQuestions())
+	a, err := app.New(t.Context(), conn, store, append([]app.Option{app.WithBatchExactQuestions()}, opts...)...)
 	require.NoError(t, err)
 	t.Cleanup(a.Shutdown)
 	owner, err := a.Sessions.Create(t.Context(), "exact questions owner")
@@ -764,6 +765,49 @@ func TestBatchWorkSnapshotReportsAnswerDelivery(t *testing.T) {
 	require.Equal(t, root, ended.Answers[0].RootID)
 	require.Equal(t, node, ended.Answers[0].NodeID)
 	require.Equal(t, &delivered, ended.Answers[0].Answer)
+}
+
+// Under a serving profile a question is offered only once its step is parked:
+// the seeded row has no parked step.
+func TestBatchWorkSnapshotOffersOnlyParkedQuestion(t *testing.T) {
+	a, owner, root, _, _ := controlExactFixture(t, app.WithBatchParkResume(appbatch.WebParkResume()))
+	seedExactQuestionWS(t, a, owner.ID, root, false)
+	hub := newHub()
+	go hub.Run(t.Context())
+	got := controlRequest(t, a, controlClient(hub), CmdGetSessionBatchWork, EventSessionBatchWork, map[string]any{"sessionID": owner.ID})
+	var snap snapshotWire
+	require.NoError(t, json.Unmarshal(got.Payload, &snap))
+	var questions []*snapshotQuestionWire
+	for _, r := range snap.Roots {
+		for _, n := range r.Nodes {
+			if n.Question != nil {
+				questions = append(questions, n.Question)
+			}
+		}
+	}
+	require.Len(t, questions, 1)
+	require.Equal(t, "waiting_for_answer", questions[0].Phase)
+	require.False(t, questions[0].Actionable, "an early answer would be refused")
+}
+
+// An answer whose step failed before consuming it says so. The state is written
+// directly, not produced by a refused continuation.
+func TestBatchWorkSnapshotReportsUnusedAnswer(t *testing.T) {
+	a, owner, root, node, _ := controlExactFixture(t)
+	leaf := seedExactQuestionWS(t, a, owner.ID, root, true)
+	hub := newHub()
+	go hub.Run(t.Context())
+	client := controlClient(hub)
+	result := batchAnswerRequest(t, a, client, owner.ID, root, node, leaf.Token, 1, 1, "8080")
+	require.Equal(t, "saved", result["result"], result)
+	_, err := a.DB().ExecContext(t.Context(), `UPDATE batch_nodes SET state='failed' WHERE root_id=?`, root)
+	require.NoError(t, err)
+
+	ended := readAnsweredSnapshot(t, a, client, owner.ID)
+	require.Len(t, ended.Answers, 1)
+	require.NotNil(t, ended.Answers[0].Answer)
+	require.False(t, ended.Answers[0].Answer.Delivered)
+	require.Contains(t, ended.Answers[0].Answer.Detail, "the step ended before it could use the answer")
 }
 
 // An answer whose step was interrupted before consuming it can never be
