@@ -83,6 +83,14 @@ batch validate|--json||bool|false
 batch validate|--spec|f|string|-
 batch validate|validate [FILE|-]
 batch|batch
+ci wait|--allow-fail||stringArray|[]
+ci wait|--interval||duration|5m0s
+ci wait|--json||bool|false
+ci wait|--repo||string|
+ci wait|--rerun-unacquired||int|0
+ci wait|--timeout||duration|0s
+ci wait|wait <pr-number | run-id | head-sha>
+ci|ci
 claude-del|--global||bool|false
 claude-del|--local||bool|false
 claude-del|claude-del
