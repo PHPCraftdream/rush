@@ -57,6 +57,9 @@ type APIBatchService struct {
 	wg        sync.WaitGroup
 	OutputTTL time.Duration
 	refs      int
+	// ItemTimeout replaces BatchIntakeDefaultTimeout when positive; only
+	// tests set it, to reach the server's step limit quickly.
+	ItemTimeout time.Duration
 	// AnswerWaitPoll is the fallback poll interval of the answer-status
 	// wait; zero selects batchAnswerWaitPoll. An in-process message event
 	// wakes the wait sooner on the same host.
@@ -242,6 +245,7 @@ func (s *APIBatchService) submit(ctx context.Context, principal Principal, spec 
 		return apiBatchSubmitResult{}, errBatchUnavailable
 	}
 	policy := batchIntakePolicyFor(principal)
+	policy.MaxItemTimeout = s.ItemTimeout
 	normalized, err := policy.Normalize(spec)
 	if err != nil {
 		return apiBatchSubmitResult{}, &batchInvalidError{err}
