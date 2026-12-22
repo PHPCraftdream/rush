@@ -49,7 +49,7 @@ var (
 	// ownership verdict is not handed off, or batch_adoptions does not hold
 	// state 'claimed' with claim_host_id = HandoffClaimHost.
 	ErrStopOwned = errors.New("portable stop: root is not a parked handoff")
-	// ErrStopContainment: a live task leaf of the subtree lacks a latest
+	// ErrStopContainment: a started live task leaf of the subtree lacks a latest
 	// park image with quiesced=1 and charged=0 — the subtree is not fully
 	// parked on confirmed questions, so a driverless stop is unsafe.
 	ErrStopContainment = errors.New("portable stop: subtree not fully parked")
@@ -118,7 +118,7 @@ func validStopRequest(r StopRequest) error {
 // and write on the same handle. Authorization runs in order: root row for
 // the owner (else ErrStopUnknown), target membership (else
 // ErrStopUnknown), handed-off adoption (else ErrStopOwned), confirmed park
-// images on every live task leaf of the subtree (else ErrStopContainment).
+// images on every started live task leaf of the subtree (else ErrStopContainment).
 // The actor is the owner session: the request's OwnerSessionID is both
 // actor and authority; a route assignee of a question is never one.
 // Idempotency: a request id already answered for the same owner, root,
