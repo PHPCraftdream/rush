@@ -95,11 +95,14 @@ func (p coordinatorQuestionPublisher) PublishChildQuestion(ctx context.Context, 
 		return errors.New("batch question: incomplete identity")
 	}
 	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=%d depth=%d child=%s]\n", n.NodeID, n.Token, n.Sequence, n.Depth, n.ChildSessionID)
-	text := marker + "SUB-AGENT QUESTION: " + n.Question + "\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation."
+	// Readers cut the question at "\nAnswer with inject_agent".
+	guidance := "\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation."
 	var asks []resume.Ask
-	if n.Ask != nil {
+	if n.Ask != nil { // a stored question: a person can answer it too.
 		asks = []resume.Ask{*n.Ask}
+		guidance = fmt.Sprintf("\nAnswer with inject_agent only if this conversation already settles the answer, taking the exact_* fields from inspect_agent's held_question for child_session_id %q; otherwise tell the person what is asked and end your turn.", n.ChildSessionID)
 	}
+	text := marker + "SUB-AGENT QUESTION: " + n.Question + guidance
 	if err := p.store.BatchPublishQuestion(ctx, n.Owner, n.NodeID, int64(n.Token), marker, text, asks...); err != nil {
 		return err
 	}
