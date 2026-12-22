@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	childstate "github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
+	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -250,14 +251,47 @@ func seedPauseSessions(t *testing.T, dir string) *coresession.RoleContract {
 	return role
 }
 
-// submitPauseRoot submits one stamped parallel root and registers it with the
-// CLI owner, as the durable submit does.
+// setScript sets what node does when this host starts it.
+func (e *pauseExec) setScript(node jobbatch.ID, script pauseScript) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.scripts[node] = script
+}
+
+// launched reports whether this host ever started node.
+func (e *pauseExec) launched(node jobbatch.ID) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.reports[node] != nil
+}
+
+// pauseItem is one leaf; a named one carries a logic definition.
+type pauseItem struct {
+	script     pauseScript
+	name, cond string
+	needs      []string
+}
+
+// submitPauseRoot submits one stamped parallel root.
 func submitPauseRoot(t *testing.T, host *localHost, exec *pauseExec, root string, role *coresession.RoleContract, scripts ...pauseScript) {
 	t.Helper()
-	items := make([]jobbatch.Spec, 0, len(scripts))
-	exec.mu.Lock()
+	leaves := make([]pauseItem, len(scripts))
 	for i, script := range scripts {
-		exec.scripts[jobbatch.ID(fmt.Sprintf("%s.%d", root, i+1))] = script
+		leaves[i] = pauseItem{script: script}
+	}
+	submitPauseBatch(t, host, exec, root, role, jobbatch.ModeParallel, true, leaves...)
+}
+
+// submitPauseBatch submits one root and registers it with the CLI owner, as
+// the submit does; only a durable one is stamped.
+func submitPauseBatch(t *testing.T, host *localHost, exec *pauseExec, root string, role *coresession.RoleContract,
+	mode jobbatch.Mode, durable bool, leaves ...pauseItem,
+) {
+	t.Helper()
+	items := make([]jobbatch.Spec, 0, len(leaves))
+	exec.mu.Lock()
+	for i, leaf := range leaves {
+		exec.scripts[jobbatch.ID(fmt.Sprintf("%s.%d", root, i+1))] = leaf.script
 		payload, err := json.Marshal(batchexec.LeafPayload{
 			Tool: "view", ToolCallID: fmt.Sprintf("call-%d", i+1), SessionID: "owner",
 			Input: json.RawMessage(`{"path":"x"}`), RegistryID: "reg-1",
@@ -265,20 +299,29 @@ func submitPauseRoot(t *testing.T, host *localHost, exec *pauseExec, root string
 			QuestionRoute: true,
 		})
 		require.NoError(t, err)
-		items = append(items, jobbatch.Spec{Task: &jobbatch.TaskSpec{Kind: batchdispatch.KindGeneric, Payload: payload}})
+		spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{}}
+		if leaf.name != "" {
+			spec, err = jobbatch.LogicLeaf(leaf.name, leaf.cond, leaf.needs...)
+			require.NoError(t, err)
+		}
+		spec.Task.Kind, spec.Task.Payload = batchdispatch.KindGeneric, payload
+		items = append(items, spec)
 	}
 	exec.mu.Unlock()
-	scopeKey, err := durableScopeKey(host.dir)
-	require.NoError(t, err)
-	batch, err := host.install.Runner.Submit(t.Context(), jobbatch.SubmitRequest{
+	req := jobbatch.SubmitRequest{
 		Root: jobbatch.ID(root), Ref: "batch-cli:" + root,
-		Spec: jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: jobbatch.ModeParallel, Notify: jobbatch.NotifyAll, Items: items}},
-		Stamp: &jobbatch.AdmissionStamp{
+		Spec: jobbatch.Spec{Batch: &jobbatch.BatchSpec{Mode: mode, Notify: jobbatch.NotifyAll, Items: items}},
+	}
+	if durable {
+		scopeKey, err := durableScopeKey(host.dir)
+		require.NoError(t, err)
+		req.Stamp = &jobbatch.AdmissionStamp{
 			EndpointKind: jobbatch.StampEndpointInvokingProcess, PrincipalKind: exec.op.Kind,
 			PrincipalID: exec.op.ID, ScopeKey: scopeKey,
 			ProfileVersion: jobbatch.StampProfileVersionV1, CreatedAt: 42,
-		},
-	})
+		}
+	}
+	batch, err := host.install.Runner.Submit(t.Context(), req)
 	require.NoError(t, err)
 	require.NoError(t, host.install.AttachCLIRoot(t.Context(), "owner", batch))
 }
@@ -552,4 +595,156 @@ func TestDurableWaitStopsOnCancel(t *testing.T) {
 	require.ErrorIs(t, out.err, context.Canceled)
 	require.Nil(t, out.paused)
 	requireNotHandedOff(t, host, "p1")
+}
+
+// pauseSequential runs a durable [ask, done] sequential root to its handoff.
+func pauseSequential(t *testing.T) (dir string, host *localHost, exec *pauseExec) {
+	t.Helper()
+	dir = t.TempDir()
+	role := seedPauseSessions(t, dir)
+	host, exec = newPauseHost(t, dir)
+	submitPauseBatch(t, host, exec, "p1", role, jobbatch.ModeSequential, true,
+		pauseItem{script: pauseAsk}, pauseItem{script: pauseDone})
+	out := receivePause(t, startPauseWait(t, t.Context(), host, "p1"))
+	require.NoError(t, out.err)
+	require.NotNil(t, out.paused)
+	require.Equal(t, BatchOutputNotStarted, out.paused.Statuses["p1.2"])
+	requireHandedOff(t, host, "p1", 1)
+	require.False(t, exec.launched("p1.2"))
+	return dir, host, exec
+}
+
+func TestSequentialBatchPausesAndTheNextLeafRunsAfterResume(t *testing.T) {
+	t.Parallel()
+	dir, host, exec := pauseSequential(t)
+	require.NoError(t, acceptPauseAnswer(t, dir, LocalQuestion{RootID: "p1", NodeID: "p1.1"}, exec.op))
+
+	next, nextExec := newPauseHost(t, dir)
+	nextExec.setScript("p1.2", pauseDone)
+	_, err := AttachLocalRoot(t.Context(), next.cli, "owner", "p1")
+	require.NoError(t, err)
+	require.False(t, nextExec.launched("p1.2"), "attach dispatches nothing")
+	res, err := DriveLocalRoot(t.Context(), next.cli, "owner", "p1", func() int64 { return 120 })
+	require.NoError(t, err)
+	require.True(t, res.Completed)
+	require.Equal(t, jobbatch.StateCompleted, res.RootState)
+	require.Equal(t, "completed", driveNodeState(t, next.conn, "p1", "p1.1"))
+	require.Equal(t, "completed", driveNodeState(t, next.conn, "p1", "p1.2"))
+	require.True(t, nextExec.launched("p1.2"))
+	require.False(t, exec.launched("p1.2"), "the host that handed off never starts it")
+	_, err = host.install.Runner.View(t.Context(), "p1.2")
+	require.ErrorIs(t, err, jobbatch.ErrUnknownNode)
+}
+
+func TestNeedsAndIfAreDecidedAfterTheResumedAnswer(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	role := seedPauseSessions(t, dir)
+	host, exec := newPauseHost(t, dir)
+	submitPauseBatch(t, host, exec, "p1", role, jobbatch.ModeParallel, true,
+		pauseItem{script: pauseAsk, name: "ask"},
+		pauseItem{script: pauseDone, name: "yes", cond: "true", needs: []string{"ask"}},
+		pauseItem{script: pauseDone, name: "no", cond: "false", needs: []string{"ask"}})
+	out := receivePause(t, startPauseWait(t, t.Context(), host, "p1"))
+	require.NoError(t, out.err)
+	require.NotNil(t, out.paused)
+	requireHandedOff(t, host, "p1", 1)
+	decisions := func() (n int) {
+		require.NoError(t, host.conn.QueryRowContext(t.Context(),
+			"SELECT count(*) FROM batch_logic_decisions WHERE root_id = 'p1'").Scan(&n))
+		return n
+	}
+	require.Zero(t, decisions(), "nothing is decided before the answer")
+	require.NoError(t, acceptPauseAnswer(t, dir, LocalQuestion{RootID: "p1", NodeID: "p1.1"}, exec.op))
+
+	next, nextExec := newPauseHost(t, dir)
+	nextExec.setScript("p1.2", pauseDone)
+	nextExec.setScript("p1.3", pauseDone)
+	_, err := AttachLocalRoot(t.Context(), next.cli, "owner", "p1")
+	require.NoError(t, err)
+	res, err := DriveLocalRoot(t.Context(), next.cli, "owner", "p1", func() int64 { return 120 })
+	require.NoError(t, err)
+	require.True(t, res.Completed)
+	require.Equal(t, jobbatch.StateCompleted, res.RootState)
+	require.Equal(t, "completed", driveNodeState(t, next.conn, "p1", "p1.2"))
+	require.Equal(t, "skipped", driveNodeState(t, next.conn, "p1", "p1.3"))
+	require.True(t, nextExec.launched("p1.2"))
+	require.False(t, nextExec.launched("p1.3"))
+	require.Equal(t, 1, decisions())
+}
+
+func TestStartedLeafForbidsHandoffAndExpirySettlesUnstartedOnes(t *testing.T) {
+	t.Parallel()
+	_, host, _ := pauseSequential(t)
+	ctx := t.Context()
+	setLeaf := func(set string) {
+		_, err := host.conn.ExecContext(ctx, "UPDATE batch_nodes SET "+set+" WHERE node_id = 'p1.2'")
+		require.NoError(t, err)
+	}
+	const age = 7 * 24 * time.Hour
+	now := time.Now().Add(age + 24*time.Hour).Unix()
+	list, err := portable.ListExpiredHandoffs(ctx, host.conn, now-int64(age/time.Second), "", 10)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+
+	for _, started := range []string{"attempts = 1", "token = 9", "child_session_id = 'child'", "state = 'running'"} {
+		setLeaf(started)
+		paused, err := resume.RootPaused(ctx, host.conn, "p1", "owner")
+		require.NoError(t, err, started)
+		require.False(t, paused, started)
+		_, err = portable.ExpireHandoff(ctx, host.conn, list[0], now)
+		require.ErrorIs(t, err, portable.ErrStopContainment, started)
+		setLeaf("state = 'pending', attempts = 0, token = 0, child_session_id = NULL")
+	}
+
+	paused, err := resume.RootPaused(ctx, host.conn, "p1", "owner")
+	require.NoError(t, err)
+	require.True(t, paused)
+	expired, err := portable.ExpireHandoff(ctx, host.conn, list[0], now)
+	require.NoError(t, err)
+	require.True(t, expired)
+	for _, node := range []string{"p1", "p1.1", "p1.2"} {
+		require.Equal(t, "cancelled", driveNodeState(t, host.conn, "p1", node), node)
+	}
+	var code string
+	require.NoError(t, host.conn.QueryRowContext(ctx,
+		"SELECT outcome_code FROM batch_nodes WHERE node_id = 'p1.2'").Scan(&code))
+	require.Equal(t, portable.ExpiredOutcomeCode, code)
+}
+
+// A leaf only capacity held back (modelled by turning the stored root
+// parallel) gets no event of its own after a resume.
+func TestResumeSchedulesAnUnstartedLeafWithoutAnAnswer(t *testing.T) {
+	t.Parallel()
+	dir, host, _ := pauseSequential(t)
+	_, err := host.conn.ExecContext(t.Context(),
+		"UPDATE batch_nodes SET mode = 'parallel', on_fail = NULL WHERE node_id = 'p1'")
+	require.NoError(t, err)
+
+	next, nextExec := newPauseHost(t, dir)
+	nextExec.setScript("p1.2", pauseDone)
+	_, err = AttachLocalRoot(t.Context(), next.cli, "owner", "p1")
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	res, err := driveLocalRoot(ctx, next.cli, "owner", "p1", func() int64 { return 120 }, true)
+	require.NoError(t, err)
+	require.NotNil(t, res.Paused)
+	require.True(t, nextExec.launched("p1.2"))
+	require.Equal(t, "completed", driveNodeState(t, next.conn, "p1", "p1.2"))
+	requireHandedOff(t, next, "p1", 3)
+}
+
+func TestOrdinaryBatchWithAnUnstartedLeafIsNotHandedOff(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	role := seedPauseSessions(t, dir)
+	host, exec := newPauseHost(t, dir)
+	submitPauseBatch(t, host, exec, "p1", role, jobbatch.ModeSequential, false,
+		pauseItem{script: pauseAsk}, pauseItem{script: pauseDone})
+	exec.awaitParked(1)
+	wait := startPauseWait(t, t.Context(), host, "p1")
+	requireStillWaiting(t, wait)
+	requireNotHandedOff(t, host, "p1")
+	require.False(t, exec.launched("p1.2"))
 }

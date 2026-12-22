@@ -566,14 +566,15 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 	return res, nil
 }
 
-// ---- durable pause: hand off a root whose live leaves all await a human ----
+// ---- durable pause: hand off a root whose started leaves all await a human ----
 
 // batchPausePollInterval paces the pause check: parking notifies no waiter.
 const batchPausePollInterval = 200 * time.Millisecond
 
-// waitRootOrPause waits until the root settles (nil result) or every
-// unfinished leaf waits for a human answer; a paused root is handed off and
-// its stored result returned. Queued controls are pumped meanwhile.
+// waitRootOrPause waits until the root settles (nil result) or every started
+// unfinished leaf waits for a human answer and no other can start without one.
+// A paused root is handed off and its stored result returned. Queued controls
+// are pumped meanwhile.
 func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string) (*LocalResumeResult, error) {
 	install := p.BatchInstall()
 	waitCtx, cancel := context.WithCancel(ctx)

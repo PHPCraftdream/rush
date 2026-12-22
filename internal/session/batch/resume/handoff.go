@@ -28,6 +28,37 @@ var (
 	ErrHandoffNotPortable = errors.New("resume: handoff root not portable")
 )
 
+// LeafHandoff is what one live task leaf means for a handoff.
+type LeafHandoff uint8
+
+const (
+	// LeafBlocks: the leaf started and is not parked; no handoff.
+	LeafBlocks LeafHandoff = iota
+	// LeafParked: quiesced and uncharged on a question.
+	LeafParked
+	// LeafNeverStarted: nothing to resume, the taker's engine starts it.
+	LeafNeverStarted
+)
+
+// ClassifyLeaf is the one definition of leaf portability, over the node row
+// and its latest park image (parkSeq 0: no park history). The query
+// CountBatchStopUnparkedLeaves repeats the never-started test.
+func ClassifyLeaf(state string, attempts, token int64, childSession string,
+	image db.BatchParkImageState, parkSeq int64,
+) LeafHandoff {
+	if parkSeq == 0 {
+		if state == "pending" && attempts == 0 && token == 0 && childSession == "" {
+			return LeafNeverStarted
+		}
+		return LeafBlocks
+	}
+	if (image.Phase != "waiting_for_answer" && image.Phase != "answered") ||
+		image.Charged || !image.Quiesced {
+		return LeafBlocks
+	}
+	return LeafParked
+}
+
 // PortableOwner is the reserved claim_host_id of a handed-off root. It is
 // never a real host id. A handoff is exactly one batch_adoptions row
 // (root, epoch, PortableOwner, "claimed"); the nodes stay on the old
@@ -131,8 +162,9 @@ func handoffRootCAS(ctx context.Context, q *db.Queries, h Handoff) error {
 	return nil
 }
 
-// RootPaused reports, read-only, that a stamped root has live task leaves and
-// every one of them is parked on a question and quiesced.
+// RootPaused reports, read-only, that a stamped root is portable: at least one
+// live task leaf is parked on a question, and every other live one is parked
+// too or never started.
 func RootPaused(ctx context.Context, conn *sql.DB, rootID, owner string) (bool, error) {
 	if conn == nil {
 		return false, fmt.Errorf("resume: paused read: %w", ErrValidation)
@@ -219,11 +251,9 @@ func recoverPortableReads(ctx context.Context, q *db.Queries,
 		return false, nil
 	}
 	// Live task leaves: pending/running nodes with no child nodes, scoped
-	// to the owner session. Each must park at its latest image in an
-	// phase; the predicates mirror the park-image fields of
-	// internal/session/batch/portable/image.go (charged/quiesced ledger
-	// columns, CHECK charged + quiesced <= 1).
-	rows, err := q.PdbBatchRawQuery(ctx, `SELECT node_id FROM batch_nodes
+	// to the owner session, each classified by ClassifyLeaf.
+	rows, err := q.PdbBatchRawQuery(ctx, `SELECT node_id, state, attempts, token,
+		  COALESCE(child_session_id, '') FROM batch_nodes
 		WHERE root_id = ?1 AND owner_session_id = ?2 AND kind = 'task'
 		  AND state IN ('pending', 'running')
 		  AND NOT EXISTS (SELECT 1 FROM batch_nodes c
@@ -233,32 +263,36 @@ func recoverPortableReads(ctx context.Context, q *db.Queries,
 		return false, err
 	}
 	defer rows.Close()
-	var leaves []string
+	type leafRow struct {
+		node, state, child string
+		attempts, token    int64
+	}
+	var leaves []leafRow
 	for rows.Next() {
-		var node string
-		if err := rows.Scan(&node); err != nil {
+		var l leafRow
+		if err := rows.Scan(&l.node, &l.state, &l.attempts, &l.token, &l.child); err != nil {
 			return false, err
 		}
-		leaves = append(leaves, node)
+		leaves = append(leaves, l)
 	}
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	if len(leaves) == 0 {
-		return false, nil // nothing parked: a handoff would carry nothing to resume
-	}
-	for _, node := range leaves {
-		img, _, seq, err := q.LatestBatchParkImageTx(ctx, rootID, node)
+	parked := 0
+	for _, l := range leaves {
+		img, _, seq, err := q.LatestBatchParkImageTx(ctx, rootID, l.node)
 		if err != nil {
 			return false, err
 		}
-		if seq == 0 {
-			return false, nil // no park history: never transfer
-		}
-		if (img.Phase != "waiting_for_answer" && img.Phase != "answered") ||
-			img.Charged || !img.Quiesced {
+		switch ClassifyLeaf(l.state, l.attempts, l.token, l.child, img, seq) {
+		case LeafBlocks:
 			return false, nil
+		case LeafParked:
+			parked++
 		}
+	}
+	if parked == 0 {
+		return false, nil // nothing parked: a handoff would carry nothing to resume
 	}
 	// No node may sit in a transitional state.
 	var transitioning int64
@@ -284,9 +318,9 @@ func recoverPortableReads(ctx context.Context, q *db.Queries,
 
 // RecoverPortableRootTx probes one root's portability inside the caller's
 // transaction and, when every precondition holds, moves ONLY the adoption
-// row to the reserved PortableOwner claim: the stamp must exist, every
-// live task leaf must park at an answerable/uncharged/quiesced latest
-// image, no node may be starting or cancelling, and no pending control
+// row to the reserved PortableOwner claim: the stamp must exist, at least one
+// live task leaf must be parked and every other one parked or never started
+// (ClassifyLeaf), no node may be starting or cancelling, and no pending control
 // request may exist. An unreadable part returns (false, err) -- a partial
 // snapshot must never transfer; a failed precondition returns (false, nil)
 // so the caller keeps the legacy interrupt path. The write is one
