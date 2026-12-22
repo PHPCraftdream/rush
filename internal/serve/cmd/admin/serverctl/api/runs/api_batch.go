@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -230,7 +231,11 @@ func newAPIBatchShowCmd() *cobra.Command {
 				return apisessions.PrintAPIJSON(cmd, batch)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "batch %s %s\n", batch.RootID, batch.State)
-			return apisessions.PrintAPIItems(cmd, apiBatchNodeRows(batch), []string{"id", "kind", "state", "tool", "child_session_id", "awaiting_answer"})
+			columns := []string{"id", "kind", "state", "tool", "child_session_id", "awaiting_answer"}
+			if slices.ContainsFunc(batch.Nodes, func(n apiclient.BatchNode) bool { return n.MatrixRow > 0 }) {
+				columns = append(columns, "item_id")
+			}
+			return apisessions.PrintAPIItems(cmd, apiBatchNodeRows(batch), columns)
 		})
 	}}
 }
@@ -241,6 +246,9 @@ func apiBatchNodeRows(batch *apiclient.Batch) []apiclient.BatchNode {
 	for i := range rows {
 		if rows[i].Tolerated {
 			rows[i].State += " (failed, tolerated)"
+		}
+		if rows[i].MatrixRow > 0 { // Rows share item_id: name the row and its values.
+			rows[i].ItemID = fmt.Sprintf("%s#%d %s", rows[i].ItemID, rows[i].MatrixRow, rows[i].MatrixValues)
 		}
 	}
 	return rows

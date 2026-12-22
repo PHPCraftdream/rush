@@ -19,8 +19,9 @@ import (
 // Sharing the translator therefore never implicitly enables the new fields
 // on a not-yet-ready ingress (lane 12 gates served admission itself).
 //
-// The CLI entries also accept `exports_answer`, `matrix` and `matrix_bind` on
-// a task leaf; the served and typed entries reject them as not yet available.
+// `matrix` and `matrix_bind` follow the logic gate on the external schema (CLI
+// and served REST), never the typed entry. Only the CLI entries accept
+// `exports_answer`; the served and typed ones have no answer route.
 //
 // Later-lane spellings (outputs,
 // inputs, env, answers) are rejected on BOTH entries with the same typed
@@ -194,7 +195,7 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask, l
 			}
 			continue
 		}
-		if (key == "matrix" || key == "matrix_bind") && local {
+		if (key == "matrix" || key == "matrix_bind") && allowLogic && !typedTask {
 			code := ""
 			switch trimmed := bytes.TrimSpace(value); {
 			case string(trimmed) == "null":

@@ -33,6 +33,19 @@ A task leaf may also declare `continue_on_error` and `timeout` (see [batch spec 
 
 `exports_answer`, `answer_id` and `answers` belong to durable local batches only; this API refuses them with `not_yet_available`.
 
+## Static matrix
+
+`POST /batches` and REST Add accept `matrix` and `matrix_bind` on a task leaf that has an `id` and a `parallel` parent; the rules, ceilings and diagnostics are those of [static matrix](../batch-spec-formats.md#static-matrix-matrix-matrix_bind).
+
+```json
+{"mode":"parallel","items":[{"id":"scan","matrix":{"lines":[1,3]},"matrix_bind":{"limit":"matrix.lines"},"tool":"view","input":{"file_path":"README.md"}},{"id":"report","needs":["scan"],"tool":"view","input":{"file_path":"docs/jobbatch.md"}}]}
+```
+
+- The rows are ordinary nodes, expanded before admission. The tool allow-list, node and depth limits and item timeout apply to every row, so a matrix that would put the tree over 64 nodes is refused with `400` (`batch has more than 64 nodes`, or `would reach N nodes` on Add) and no batch is stored.
+- Rows share `item_id`. Each also reports `matrix_row` (from 1) and `matrix_values`, an object of axis name to value.
+- `Idempotency-Key` covers the matrix, because it is part of the body.
+- Add may append a new family. A family is sealed: reusing its `id` is `duplicate_name`. A `sequential` target refuses a matrix with `invalid_placement`.
+
 Append leaves may use P1 logic (`id`, `needs`, `if`) under parallel and sequential parents alike and may reference existing or newly appended sibling IDs; fragments are compiled against the actual target parent's full sibling set. Under a sequential parent every direct child — including unnamed leaves and nested batches — joins the sibling graph with order-only edges `child[i] → child[i+1]`; a forward `needs` reference is rejected with a deterministic cycle diagnostic even when the predicate is `always()` or statically false (parallel forward needs stay legal), a first-failure stop skips later positions structurally regardless of `always()`, and a skipped leaf is neutral, never implicitly gating legacy `continue` neighbors. Sequential example:
 
 ```json
@@ -101,7 +114,7 @@ A question is listed, and its node reports `awaiting_answer`, only once it can b
 
 ## Statuses
 
-`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep; `404` unknown or foreign root/node; `409` no question to answer (more answer statuses: [Questions from a running node](#questions-from-a-running-node)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
+`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep, a refused matrix; `404` unknown or foreign root/node; `409` no question to answer (more answer statuses: [Questions from a running node](#questions-from-a-running-node)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
 
 ## Not in this version
 
