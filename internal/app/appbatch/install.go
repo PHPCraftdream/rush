@@ -50,6 +50,8 @@ type ParkResumeInstall struct {
 	Enable        bool
 	Endpoint      childagent.ResumeEndpoint
 	RouteRevision int64 // must be > 1: the constant 1 is the first-attempt value.
+	// Principal is the human who answers parked questions; zero keeps the owner session.
+	Principal resume.RoutePrincipal
 }
 
 // ErrParkResumeIncomplete is the typed refusal for an incomplete attached
@@ -521,12 +523,16 @@ func applyParkResumeWiring(p InstallParams, deps *agent.BatchInstallDeps) error 
 	if p.ParkResume.Endpoint.Kind == "" || p.ParkResume.Endpoint.Address == "" || !p.ParkResume.Endpoint.Authenticated || p.ParkResume.RouteRevision <= 1 {
 		return fmt.Errorf("%w: authenticated endpoint and route revision above 1 are required", ErrParkResumeIncomplete)
 	}
+	if pr := p.ParkResume.Principal; pr != (resume.RoutePrincipal{}) && (pr.Kind != "human" || pr.ID == "") {
+		return fmt.Errorf("%w: question principal must be an identified human", ErrParkResumeIncomplete)
+	}
 	if deps.ParkResume.Registry != nil {
 		return errors.New("batch install: park-resume registry already set")
 	}
 	deps.ParkResume = agent.BatchParkResumeWiring{
 		Enable: true, Endpoint: p.ParkResume.Endpoint,
 		RouteRevision: p.ParkResume.RouteRevision, Registry: childagent.NewResumeRegistry(),
+		Principal: p.ParkResume.Principal,
 	}
 	return nil
 }
