@@ -18,10 +18,12 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
@@ -175,7 +177,11 @@ func newLocalHostExec(t *testing.T, dir, ownerSession, registryID string, exec j
 		InstallDepsHook: func(deps *agent.BatchInstallDeps) {
 			deps.Registries = agent.NewBatchLeafRegistryStore()
 			if registryID != "" {
-				_ = registryID // registries stay empty: attach never dispatches
+				// The fixture host has no coordinator, so its toolset is pre-pinned.
+				leaf := fantasy.NewAgentTool("view", "", func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+					return fantasy.NewTextResponse("ok"), nil
+				})
+				_ = deps.Registries.Register(registryID, toolwrap.NewPolicyToolBuild([]fantasy.AgentTool{leaf}).Leaves)
 			}
 			deps.Executor = exec
 		},
