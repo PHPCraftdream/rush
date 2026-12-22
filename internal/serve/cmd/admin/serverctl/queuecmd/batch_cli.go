@@ -297,7 +297,16 @@ func batchDurableError(cmd *cobra.Command, err error) error {
 	if fixture := batchQuestionsFixtureFrom(cmd); fixture != nil {
 		fixture.RefusalReason = refusal.Reason
 	}
-	return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
+	return &batchQuestionsError{reason: unavailableReason(refusal.Reason, refusal.Cause), code: batchQuestionsExitUnavailable}
+}
+
+// unavailableReason names the refused capability. An older running build adds
+// its cause: only the operator can stop it.
+func unavailableReason(reason string, cause error) string {
+	if reason == appbatch.CapsReasonWritersIncompatible && cause != nil {
+		return "unavailable: " + reason + ": " + cause.Error()
+	}
+	return "unavailable: " + reason
 }
 
 // toleratedSuffix ends the text line of a tolerated leaf or node.
@@ -750,7 +759,7 @@ func batchResumeError(err error) error {
 		appbatch.CapsReasonIdentityUnavailable, appbatch.CapsReasonScopeUnavailable,
 		appbatch.CapsReasonStoreNotPersistent, appbatch.CapsReasonWritersIncompatible,
 		appbatch.CapsReasonBindingsUnavailable:
-		return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
+		return &batchQuestionsError{reason: unavailableReason(refusal.Reason, refusal.Cause), code: batchQuestionsExitUnavailable}
 	case appbatch.ResumeReasonPrincipalMismatch, appbatch.ResumeReasonScopeMismatch:
 		return &batchQuestionsError{reason: "denied: " + refusal.Reason, code: 3}
 	case appbatch.ResumeReasonStaleQuestion:
