@@ -391,6 +391,7 @@ run|--base||string|
 run|--branch||string|
 run|--continue|C|bool|false
 run|--effort||string|
+run|--err||string|
 run|--fail-on-review||bool|false
 run|--fast-model||string|
 run|--fetch||bool|false
@@ -406,6 +407,7 @@ run|--max-tokens||string|
 run|--model|m|string|
 run|--no-supervision||bool|false
 run|--on-finish||string|
+run|--out||string|
 run|--quiet|q|bool|false
 run|--report-retry||int|1
 run|--role||string|
@@ -599,6 +601,12 @@ verify guards|guards [path]
 verify tree|--json||bool|false
 verify tree|tree <directory>
 verify|verify
+wait|--all||bool|false
+wait|--any||bool|false
+wait|--json||bool|false
+wait|--store||stringSlice|[]
+wait|--timeout||string|0
+wait|wait <session-id>...
 web|--allow-cleartext||bool|false
 web|--host|H|string|localhost
 web|--no-open||bool|false

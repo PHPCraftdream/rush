@@ -26,6 +26,7 @@ import (
 	cliproc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
 	runfinish "github.com/PHPCraftdream/rush/internal/serve/cmd/run/finish"
 	verifyrows "github.com/PHPCraftdream/rush/internal/serve/cmd/run/verifyrows"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -272,6 +273,14 @@ var runCmd = &cobra.Command{
 			return err
 		}
 
+		// Fork patch (out/err files): pure --out/--err validation runs
+		// before the machine run-slot gate and before any worktree
+		// creation, so a refusal changes nothing.
+		outFiles, err := wtree.ResolveOutFiles(cmd)
+		if err != nil {
+			return err
+		}
+
 		ctx, cancel := cliproc.CommandSignalContext(context.Background(), cliproc.CancelSignals()...)
 		defer cancel()
 
@@ -336,6 +345,20 @@ var runCmd = &cobra.Command{
 				return err
 			}
 		}
+
+		// Fork patch (out/err files): start the file mirror after the
+		// worktree swap so both mirrors nest; the deferred Finish runs
+		// before wt.finishWithExit (LIFO), draining the nested pipes in
+		// order. Both Start and Finish are nil-safe when neither flag
+		// is set; the closure reads runErr/wtExitRes/sessionID at return
+		// time.
+		if err := outFiles.Start(); err != nil {
+			return err
+		}
+		defer func() {
+			ex := runWorktreeExitFromResult(wtExitRes, runErr)
+			outFiles.Finish(sessionID, ex.reason, ex.code, ex.codeKnown)
+		}()
 
 		a, err := setupRunApp(cmd, asJSON, sessionID)
 		if err != nil {
@@ -491,34 +514,6 @@ var runCmd = &cobra.Command{
 	},
 }
 
-// parseJobTimeoutFlag parses --job-timeout into the per-call wall/idle
-// sentinel consumed by CallOptions.BackgroundJobDefaultTimeout:
-//   - "" = unset (no per-call override; config/safe defaults apply);
-//   - "off" (case-insensitive/trimmed) or any zero duration ("0", "0s") =
-//     explicit off sentinel -1 (disables both wall and idle defaults);
-//   - positive duration = wall override (idle default survives);
-//   - negative or otherwise invalid = error.
-func parseJobTimeoutFlag(raw string) (time.Duration, error) {
-	trimmed := strings.ToLower(strings.TrimSpace(raw))
-	if trimmed == "" {
-		return 0, nil
-	}
-	if trimmed == "off" {
-		return -1, nil
-	}
-	d, err := parseDurationFlexible(trimmed)
-	if err != nil {
-		return 0, err
-	}
-	if d < 0 {
-		return 0, fmt.Errorf("must be a positive duration, 0, 0s or off (got %q)", raw)
-	}
-	if d == 0 {
-		return -1, nil
-	}
-	return d, nil
-}
-
 // applyReportRetryOverride validates and applies the parsed CLI flag to the run options.
 func applyReportRetryOverride(cmd *cobra.Command, overrides *app.RunOverrides) error {
 	retries, err := cmd.Flags().GetInt("report-retry")
@@ -605,6 +600,10 @@ func NewRunCmd() *cobra.Command {
 		runCmd.Flags().Bool("fetch", false, "Fetch the remote of the resolved --worktree base before creating a new branch; the base ref itself is unchanged (default remains the main checkout's HEAD when no --base/default_base is set). Never fetches when the branch already exists. Requires --worktree.")
 		runCmd.Flags().String("branch", "", "With --worktree: the branch the worktree uses, created when missing (default: the slug). Required to match when reusing a worktree that sits on a different branch. Requires --worktree.")
 		verifyrows.RegisterFlags(runCmd)
+		// Fork patch (out/err files): mirror stdout/stderr into named files
+		// without shell redirection. See wtree/run_outfile_mirror.go.
+		runCmd.Flags().String("out", "", "Mirror stdout into this file WITHOUT shell redirection. Created/truncated by rush and written live as output is produced (tail -f works). Relative paths resolve against the invocation cwd; the parent directory must exist (the run is refused before it starts otherwise). Previous content is archived as <name>.<stamp><ext> before truncation. If the run's stdout is empty, the file is replaced by a synthesized envelope {exit_reason, exit_code, stderr_tail, session_id, synthesized}. --out and --err may not name the same file. Works with or without --worktree (with --worktree both these files and <main>/.rush/stdin/<session>.{out,err} are written); without --worktree this replaces '> file' shell redirection. Does not affect the process exit code.")
+		runCmd.Flags().String("err", "", "Mirror stderr into this file live (written as output is produced, so tail -f works), with the same truncation, relative-path, parent-directory and same-file rules as --out. --err alone never synthesizes an envelope; when only --out is set, stderr is still observed to fill the synthesized envelope's stderr_tail.")
 		runCmd.MarkFlagsMutuallyExclusive("session", "continue")
 		runCmd.Flags().String("slot-wait", "4h", "Maximum wait for a machine-wide run slot when options.max_concurrent_runs (or RUSH_MAX_RUNS) sets a ceiling, e.g. 4h, 30m, 90 (bare number = minutes), 0 = no bound. The wait is NOT counted in --timeout: the run's clocks start when the slot is granted. Default 4h.")
 		runCmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")
