@@ -3,12 +3,12 @@ package clie2etest
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,7 +165,7 @@ func TestLinkedWorktreeUsesMainProjectStoreCLI(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd := platform.Command(ctx, "git", args...)
 		cmd.Dir = main
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(out))
