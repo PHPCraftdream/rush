@@ -10,18 +10,24 @@ package appbatch
 // this App (CLI, server, SDK): it runs at composition, not behind the
 // web-only recheck ticker. Recovery semantics are the store's: only a
 // (Dead, nil probe error) verdict writes, each root commits separately,
-// and recovery never wakes a paid turn (wake=0). The same pass then
-// expires handoffs nobody took (portable.ExpireHandoffs).
+// and recovery never wakes a paid turn (wake=0). The same pass then closes
+// questions left open on settled nodes, fails parked steps whose question
+// passed its deadline, and expires handoffs nobody took
+// (portable.ExpireHandoffs).
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 )
 
 // MaintenanceBounds is a value snapshot of the limits used by batch
@@ -110,7 +116,8 @@ func StartBatchMaintenance(p BatchCLIParams) {
 	}()
 }
 
-// BatchMaintenancePass is ONE bounded recovery pass, then handoff expiry.
+// BatchMaintenancePass is ONE bounded recovery pass, then question upkeep and
+// handoff expiry.
 // Recovery takes a fresh timeout on the loop's cancelable base context, at
 // most the provider's MaxRoots root attempts, probing each distinct host at most once, with the keyset
 // cursor carried across passes. A failed or expired pass leaves the
@@ -140,7 +147,12 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	if err != nil {
 		slog.Debug("app: batch maintenance pass finished with errors", "err", err)
 	}
-	// After recovery, on its own budget so recovery cannot starve it.
+	// Each later step has its own budget so an earlier one cannot starve it.
+	questionCtx, cancelQuestions := context.WithTimeout(loop.baseCtx, passBudget)
+	defer cancelQuestions()
+	if err := maintainQuestions(questionCtx, p, time.Now().Unix(), limits.MaxRoots); err != nil {
+		slog.Debug("app: batch question maintenance finished with errors", "err", err)
+	}
 	expiryCtx, cancelExpiry := context.WithTimeout(loop.baseCtx, passBudget)
 	defer cancelExpiry()
 	loop.expiry, err = portable.ExpireHandoffs(expiryCtx, CutoverWriter(p), time.Now().Unix(),
@@ -148,6 +160,35 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	if err != nil {
 		slog.Debug("app: batch handoff expiry finished with errors", "err", err)
 	}
+}
+
+// maintainQuestions closes questions left open on settled nodes and fails the
+// parked steps of this Runner whose question passed its deadline. The row is
+// decided first, so only one of answer and expiry wins; node, slot and park
+// then settle through the engine, retried next pass if it refuses.
+func maintainQuestions(ctx context.Context, p BatchCLIParams, now int64, limit int) error {
+	conn := CutoverWriter(p)
+	_, closeErr := resume.CloseSettledQuestions(ctx, conn, now, limit)
+	if p.BatchInstall == nil || p.BatchInstall() == nil || p.BatchInstall().Runner == nil {
+		return closeErr
+	}
+	install := p.BatchInstall()
+	host, runner := install.BatchIdentity()
+	due, err := resume.ExpireDueQuestions(ctx, conn, host, runner, now, limit)
+	errs := []error{closeErr, err}
+	for _, d := range due {
+		if err := install.Runner.DeliverParkEvent(ctx, jobbatch.Event{
+			Type: jobbatch.EventQuestionExpired, Node: jobbatch.ID(d.Ref.NodeID),
+			Token: uint64(d.Ref.Token), Seq: uint64(d.Ref.Sequence),
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("expire question of %s: %w", d.Ref.NodeID, err))
+			continue
+		}
+		if registry := install.ParkResumeRegistry(); registry != nil {
+			registry.Remove(childagent.ResumeRef{Owner: d.Owner, Root: d.Ref.RootID, Node: d.Ref.NodeID})
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // StopBatchMaintenance signals the periodic pass goroutine, cancels any
