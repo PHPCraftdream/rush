@@ -108,7 +108,7 @@ func needResult(rows []*treeNode) (logic.StatusValue, bool) {
 // immutably from the compiled Program.
 func logicItemOf(n *treeNode) logic.Item {
 	it := logic.Item{Name: n.logic.Name, Needs: n.logic.Needs, Path: string(n.view.ID) + ".if"}
-	it.ExportsAnswer, it.Family, it.Outputs = n.task.ExportsAnswer, n.logic.Family, n.task.Outputs
+	it.ExportsAnswer, it.Family, it.Outputs, it.Env = n.task.ExportsAnswer, n.logic.Family, n.task.Outputs, n.env
 	if src, ok := n.logic.Program.Source(); ok {
 		it.If = &src
 	}
@@ -237,7 +237,7 @@ func (e *Engine) bindSiblings(n *treeNode, children []*treeNode) (bool, error) {
 	// (committed plus staged in this still-validating event) minus this
 	// parent's previous graph (the complete set is re-bound below), so each
 	// definition is charged exactly once against logic.MaxDefinitionBytes.
-	graph, err := logic.BindWith(items, root.logicBytes+e.defBytesPending-prev, root.inputs)
+	graph, err := logic.BindWith(items, root.logicBytes+e.defBytesPending-prev, root.inputs, root.env)
 	if err == nil {
 		for j := range members {
 			i := memberAt[j]
@@ -740,7 +740,7 @@ func logicRoot(n *treeNode) *treeNode {
 func logicRecordOf(n *treeNode) LogicDefinitionRecord {
 	rec := declarationRecord(n)
 	if n.logic == nil {
-		return rec // Tolerance or root inputs alone: no name, needs or predicate.
+		return rec // Tolerance or root declarations alone: no name, needs or predicate.
 	}
 	rec.Name, rec.Family = n.logic.Name, n.logic.Family.Encode()
 	if n.logic.Needs != nil {
@@ -761,8 +761,8 @@ func installLogicRecords(n *treeNode, t *coreTransition) {
 	t.Logic.Created = append(t.Logic.Created, LogicCreatedNode{
 		Root: n.view.Root, Node: n.view.ID, Parent: n.view.Parent, Ordinal: n.view.Ordinal,
 	})
-	// Tolerance and root inputs persist with the logic rows: resume reads them.
-	declares := n.logic != nil || n.inputs != "" || n.task != nil && n.task.ContinueOnError
+	// Tolerance, root inputs and env persist with the logic rows: resume reads them.
+	declares := n.logic != nil || n.inputs+n.env != "" || n.task != nil && n.task.ContinueOnError
 	if declares {
 		t.Logic.Definitions = append(t.Logic.Definitions, logicRecordOf(n))
 	}

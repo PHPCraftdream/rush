@@ -484,7 +484,7 @@ func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, coun
 		if s.Task.Kind == "" || s.Task.Timeout < 0 {
 			return bad()
 		}
-		task := *s.Task
+		task := s.Task.withoutEnv()
 		n.task = &task
 		n.logic = cloneLogic(task.logic)
 		n.logicSubtree = n.logic != nil

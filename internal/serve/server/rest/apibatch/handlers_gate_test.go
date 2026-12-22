@@ -34,7 +34,7 @@ func TestCreateBatchHandlerRejectsDuplicateItemsWithHiddenLogic(t *testing.T) {
 	require.NotEqual(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 
 	// Later-lane fields remain closed at this served boundary.
-	later := `{"mode":"parallel","items":[{"env":{},"tool":"view","input":{}}]}`
+	later := `{"mode":"parallel","items":[{"answers":{},"tool":"view","input":{}}]}`
 	rec = do(t, later)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), "not_yet_available", "a later-lane spelling stays a typed not_yet_available diagnostic")

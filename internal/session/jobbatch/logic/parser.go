@@ -508,7 +508,7 @@ func (p *parser) primary(d int) *ast {
 
 // identifier handles calls and context paths. The allowlist is the status and
 // data calls, needs.<direct>.result and .outputs.<key>, inputs.<key>,
-// answers.<direct> and the row's own matrix.<axis>; everything else is a typed
+// env.<key>, answers.<direct> and the row's own matrix.<axis>; everything else is a typed
 // static failure with a distinct feature label.
 func (p *parser) identifier(d int) *ast {
 	if !p.enter(d) {
@@ -590,6 +590,9 @@ func (p *parser) identifier(d int) *ast {
 	}
 	if name == "inputs" {
 		return p.input(t, field)
+	}
+	if name == "env" {
+		return p.environment(t, field)
 	}
 	feat, known := contextFeature(name)
 	if !known {
@@ -686,8 +689,6 @@ func contextFeature(name string) (string, bool) {
 		return "outputs", true
 	case "exports":
 		return "exports", true
-	case "env":
-		return "env", true
 	case "matrix_bind":
 		return name, true
 	default:

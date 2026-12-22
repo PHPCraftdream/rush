@@ -456,14 +456,24 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 				src := *it.If
 				row.IfSource = &src
 			}
-			defs = append(defs, row.InFamily(it.family).WithValues(outputs, ""))
+			env := ""
+			if it.Env != nil {
+				env, _ = logic.ParseEnv(it.Env, "env")
+			}
+			defs = append(defs, row.InFamily(it.family).WithValues(outputs, "").WithEnv(env))
 		}
 	}
 	walk(raw.Items, root)
-	if raw.Inputs != nil {
-		inputs, _ := logic.ParseInputs(raw.Inputs)
+	if raw.Inputs != nil || raw.Env != nil {
+		inputs, env := "", ""
+		if raw.Inputs != nil {
+			inputs, _ = logic.ParseInputs(raw.Inputs)
+		}
+		if raw.Env != nil {
+			env, _ = logic.ParseEnv(raw.Env, "env")
+		}
 		row := db.BatchLogicDefinitionRow{NodeID: root, NeedsJSON: "[]", DefinitionVersion: db.BatchLogicDefinitionVersion(false, false)}
-		defs = append(defs, row.WithValues("", inputs))
+		defs = append(defs, row.WithValues("", inputs).WithEnv(env))
 	}
 	return defs
 }

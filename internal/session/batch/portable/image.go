@@ -71,6 +71,7 @@ type Requirement struct {
 	Family            string  `json:"family,omitempty"`
 	Outputs           string  `json:"outputs,omitempty"`
 	Inputs            string  `json:"inputs,omitempty"`
+	Env               string  `json:"env,omitempty"`
 }
 
 // Grant is one declared permission grant of the root's owning session
@@ -233,7 +234,7 @@ func buildImageTx(ctx context.Context, tx *sql.Tx, owner, root string) (Image, [
 		img.Requirements = append(img.Requirements, Requirement{
 			NodeID: d.NodeID, Name: d.Name, NeedsJSON: d.NeedsJSON,
 			IfSource: d.IfSource, DefinitionVersion: d.DefinitionVersion, Family: d.Family,
-			Outputs: d.Outputs, Inputs: d.Inputs,
+			Outputs: d.Outputs, Inputs: d.Inputs, Env: d.Env,
 		})
 	}
 	sort.Slice(img.Requirements, func(i, j int) bool {

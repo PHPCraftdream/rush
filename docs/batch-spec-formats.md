@@ -204,6 +204,37 @@ Accepted by `rush batch run`, `validate` and the model tool `batch_run`; `batch 
 
 Refusals are typed: `invalid_placement`, `missing_id`, `empty_inputs`, `empty_outputs`, `limit_inputs`, `limit_outputs`, `limit_value_bytes`, `invalid_input_name`, `invalid_output_name`, `invalid_output`, `unknown_output_source`, `output_type_mismatch`, `invalid_number`, `unknown_input`, `output_not_declared`, `type_argument`, `type_arity`, `invalid_json`, `limit_json_bytes`, `limit_json_depth`, `limit_json_nodes`, and the usual `invalid_type`, `invalid_null`, `duplicate_field` and `wrong_case_field`.
 
+## Predicate environment (`env`)
+
+`env` is a map of literal strings that only `if` reads, as `env.<name>`. The batch root declares the defaults; a task leaf may shadow them by name for its own `if`.
+
+```json
+{"mode":"parallel","env":{"target":"staging"},"items":[
+ {"if":"env.target == 'staging'","tool":"view","input":{"file_path":"README.md"}},
+ {"env":{"target":"prod"},"if":"env.target == 'prod'","tool":"view","input":{"file_path":"main.go"}}
+]}
+```
+
+```ktav
+mode: parallel
+env: { target: staging }
+items: [
+    { if:: env.target == 'staging', tool: view, input: { file_path: README.md } }
+    { env: { target: prod }, if:: env.target == 'prod', tool: view, input: { file_path: main.go } }
+]
+```
+
+- It is not the process environment. Nothing is read from the environment of the `rush` process, and nothing is written into a tool input or a child process. A child process keeps inheriting the process environment as it always did.
+- An `env` is an object of 1 to 32 members. Each name follows the `id` rules and is case-sensitive; each value is a string of at most 4096 bytes, and `""` is a value. Text such as `${{ env.other }}` is just text.
+- The root's `env` belongs to the root: a nested batch is `invalid_placement`. A leaf's `env` is read only by that leaf's `if`, so a leaf without `if` is `env_without_if`. A neighbor never sees it.
+- A name declared neither by the leaf nor by the root is refused before anything runs (`unknown_env`). A value is a string, so `env.n == 1` is `type_equality`. `answers.<id>` compares with a quoted literal only.
+- The values are frozen at admission. `batch add` cannot declare a root `env`; an appended leaf reads the root's and may declare its own. A resume in another process reads the stored values.
+- Every matrix row has the template's `env`. A root's `env` and `inputs` together are at most 256 KiB; a leaf's `env` counts against the 256 KiB of logic definitions.
+
+Accepted by `rush batch run`, `validate` and `add`, the model tools, the served REST create and Add, and the typed WebSocket `batch_add` (on a task leaf). Refusals are typed: `empty_env`, `limit_env`, `invalid_env_name`, `env_without_if`, `unknown_env`, `limit_value_bytes`, and the usual `invalid_type`, `invalid_null`, `invalid_placement`, `duplicate_field` and `wrong_case_field`.
+
+The values are stored in clear text with the batch. Do not put secrets in them.
+
 ## A later step on a person's answer (`exports_answer`, `answers.<id>`)
 
 A durable local batch (`"resumable": true`, or `--questions durable`) may let a step branch on what a person answered:
@@ -224,7 +255,7 @@ A durable local batch (`"resumable": true`, or `--questions durable`) may let a 
 
 ## Model tools (batch_run / batch_add)
 
-The model-facing `batch_run` and `batch_add` tools accept the same P1 logic members — `id`, `needs` and `if` — and `matrix`/`matrix_bind` (see "Static matrix") on task items, using the item schema `{tool,input,timeout}` or `{batch:{...}}`. Logic semantics and compile rules match the CLI form, but raw-walker typed diagnostics apply only to raw shapes the Params decoder accepts; wrong JSON types (for example boolean `if`) may be rejected earlier as a generic invalid-parameters decode failure. Later-lane fields, null/empty logic members, duplicate keys/arrays/batches and wrong-case gate cases accepted by Params are reported as typed diagnostics. The tools are not literally the same checker as `rush batch validate`: the model entry adds a raw-arguments gate that runs before the spec is built, and CLI validate does not see the model tool envelope. The graph (needs resolution, duplicates, cycles) is bound once against the whole sibling set of the target parent, so a `batch_add` fragment may reference existing sibling ids and later members of its own append. Items without logic members keep the previous lenient decode semantics on the model entry (case-insensitive legacy presentation aliases, last-wins duplicate structural keys); `timeout` keeps its model-tool rules (it replaces only the shell wall limit, the idle limit stays). `inputs` on the `batch_run` spec and `outputs` on a `view` item work as in "Typed values"; `env`, `answers`, `exports_answer` and `answer_id` are rejected with a `not_yet_available` diagnostic when the raw shape reaches the gate. The served REST intake accepts `id`/`needs`/`if` on task children of parallel and sequential parents alike (see `docs/jobbatch.md`, "Served logic intake").
+The model-facing `batch_run` and `batch_add` tools accept the same P1 logic members — `id`, `needs` and `if` — and `matrix`/`matrix_bind` (see "Static matrix") on task items, using the item schema `{tool,input,timeout}` or `{batch:{...}}`. Logic semantics and compile rules match the CLI form, but raw-walker typed diagnostics apply only to raw shapes the Params decoder accepts; wrong JSON types (for example boolean `if`) may be rejected earlier as a generic invalid-parameters decode failure. Later-lane fields, null/empty logic members, duplicate keys/arrays/batches and wrong-case gate cases accepted by Params are reported as typed diagnostics. The tools are not literally the same checker as `rush batch validate`: the model entry adds a raw-arguments gate that runs before the spec is built, and CLI validate does not see the model tool envelope. The graph (needs resolution, duplicates, cycles) is bound once against the whole sibling set of the target parent, so a `batch_add` fragment may reference existing sibling ids and later members of its own append. Items without logic members keep the previous lenient decode semantics on the model entry (case-insensitive legacy presentation aliases, last-wins duplicate structural keys); `timeout` keeps its model-tool rules (it replaces only the shell wall limit, the idle limit stays). `inputs` on the `batch_run` spec and `outputs` on a `view` item work as in "Typed values", and `env` on the spec or an item as in "Predicate environment"; `answers`, `exports_answer` and `answer_id` are rejected with a `not_yet_available` diagnostic when the raw shape reaches the gate. The served REST intake accepts `id`/`needs`/`if` on task children of parallel and sequential parents alike (see `docs/jobbatch.md`, "Served logic intake").
 
 Example `batch_add` arguments appending a gated follow-up that needs the existing `guide` and an earlier member of its own append (one outer bind; `root_id` selects the live root):
 

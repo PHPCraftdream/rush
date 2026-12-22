@@ -59,6 +59,12 @@ The spec is in [batch spec formats](batch-spec-formats.md#typed-values-inputs-ou
 
 The declarations are stored in `batch_logic_definitions`: a producer's row, and one row for the root node holding the inputs, both with `definition_version` 9 (10 with `continue_on_error`) and `needs_json` holding `{"needs":[...],"outputs":{...}}` or `{"needs":[],"inputs":{...}}`. The published values are the `outputs` member of the node's `response_envelope`, written with the settlement. A resume reads them from there and refuses to adopt a root whose successful producer has none. An older binary refuses versions 9 and 10. No migration was needed. The stored envelope that status surfaces return includes `outputs`.
 
+## Predicate environment (`env`)
+
+The spec is in [batch spec formats](batch-spec-formats.md#predicate-environment-env). `env` is part of the root batch spec and of a task spec as canonical JSON, so it takes part in the spec hash. The engine keeps it for the predicates and launches every task without it. A leaf's own keys shadow the root's when the sibling graph is bound; nothing reads the process environment.
+
+A row that declares it is stored in `batch_logic_definitions` with 16 added to its `definition_version` (17 for a plain row, 21 for a matrix row, 25 for a row that also holds `inputs` or `outputs`) and `env` inside `needs_json`. Older builds refuse to adopt such a root. No migration.
+
 ## Leaf timeout (`timeout`)
 
 The deadline belongs to the active attempt: the Runner arms it when it starts the leaf, so waiting in `needs`, for capacity or before the first start is free. Expiry latches the `timeout` cause, the leaf goes to `cancelling` and then `timed_out`; dependents read it only once the leaf is terminal. A wake-only check-in from a tool input never stops anything. A park on a question does not stop a declared timeout. The limit that the served intake fills in for a leaf without one does stop: it counts again, with the time left, when the continuation starts, and it does not bound the question.

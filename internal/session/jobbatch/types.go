@@ -187,8 +187,9 @@ type LogicDefinitionRecord struct {
 	Family string
 	// ContinueOnError and ExportsAnswer are the leaf's declarations.
 	ContinueOnError, ExportsAnswer bool
-	// Outputs is a producer's declaration; Inputs belongs to the root's record.
-	Outputs, Inputs string
+	// Outputs is a producer's declaration, Inputs the root's; Env is the
+	// node's own predicate environment.
+	Outputs, Inputs, Env string
 }
 
 // LogicDecisionRecord is the durable snapshot of one closed decision: the
@@ -246,6 +247,8 @@ type TaskSpec struct {
 	ExportsAnswer bool `json:"exports_answer,omitempty"`
 	// Outputs is the canonical declaration of what a success publishes.
 	Outputs string `json:"outputs,omitempty"`
+	// Env is the leaf's canonical predicate environment; no launch carries it.
+	Env string `json:"env,omitempty"`
 
 	// logic is the internal decision definition; nil for legacy leaves. It
 	// is never serialized and never part of any view.
@@ -262,7 +265,9 @@ type BatchSpec struct {
 	Resumable bool `json:"resumable,omitempty"`
 	// Inputs is the canonical immutable inputs object; root batches only.
 	Inputs string `json:"inputs,omitempty"`
-	Items  []Spec `json:"items,omitempty"`
+	// Env is the canonical default predicate environment; root batches only.
+	Env   string `json:"env,omitempty"`
+	Items []Spec `json:"items,omitempty"`
 }
 
 // Spec is exactly one of a task or a batch.

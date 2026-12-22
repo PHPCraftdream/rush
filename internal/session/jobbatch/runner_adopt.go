@@ -509,7 +509,7 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 			Control: n.Control, ControlError: n.ControlError, ControlPending: n.ControlPending,
 		}}
 		if s := n.Spec.Task; s != nil {
-			task := *s
+			task := s.withoutEnv()
 			t.task = &task
 			t.logic = cloneLogic(task.logic)
 			t.logicSubtree = t.logic != nil

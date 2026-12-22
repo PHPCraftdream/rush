@@ -100,9 +100,10 @@ type Item struct {
 	If         *string
 	Path       string
 	Sequential bool
-	Env        bool
 	Inputs     bool
 	Exports    bool
+	// Env is the leaf's canonical env, shadowing the root's by key.
+	Env string
 	// Outputs is the canonical declaration of what a success publishes.
 	Outputs string
 	// ExportsAnswer lets consumers read this item as answers.<Name>.
@@ -504,6 +505,9 @@ func definitionDocBytes(items []Item) (int, wireStatus) {
 		}
 		if it.Outputs != "" {
 			n = step(n, len(`,"outputs":`)+len(it.Outputs), wireOK)
+		}
+		if it.Env != "" {
+			n = step(n, len(`,"env":`)+len(it.Env), wireOK)
 		}
 		n = step(n, len("}"), wireOK)
 	}

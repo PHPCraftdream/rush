@@ -2,11 +2,14 @@ package logic
 
 // values.go holds the frozen data of one root. Inputs are immutable literals
 // declared by the root; outputs are the declared, typed values a successful
-// producer publishes. Both are kept as canonical compact JSON, so an absent
-// value (no key) and an empty one ("") stay different.
+// producer publishes; env is the literal string map only predicates read,
+// declared by the root and shadowed by a leaf. All are kept as canonical
+// compact JSON, so an absent value (no key) and an empty one ("") stay
+// different. Nothing here reads the process environment.
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"slices"
@@ -83,6 +86,80 @@ func DecodeInputs(encoded string) (map[string]Value, error) {
 			out[key] = Value{Kind: Int, Int: v}
 		case string:
 			out[key] = Value{Kind: String, String: v}
+		}
+	}
+	return out, nil
+}
+
+// ParseEnv validates an env object, a map of literal strings, and returns its
+// canonical form; path is where it was declared.
+func ParseEnv(raw []byte, path string) (string, error) {
+	object, err := valueObject(raw, "env")
+	if err != nil {
+		var d *Diagnostic
+		if errors.As(err, &d) {
+			d.Path = path
+		}
+		return "", err
+	}
+	for _, key := range slices.Sorted(maps.Keys(object)) {
+		at := path + "." + key
+		if !validName(key) {
+			return "", diag("invalid_env_name", at, "env", 0)
+		}
+		switch v := object[key].(type) {
+		case string:
+			if len(v) > MaxStringBytes {
+				return "", diag("limit_value_bytes", at, "env", 0)
+			}
+		case nil:
+			return "", diag("invalid_null", at, "env", 0)
+		default:
+			return "", diag("invalid_type", at, "env", 0)
+		}
+	}
+	return canonicalJSON(object, "env")
+}
+
+// ParseLeafEnv is ParseEnv for a task leaf. Only its own `if` reads a leaf's
+// env, so one without a predicate is refused.
+func ParseLeafEnv(raw []byte, predicate *string, path string) (string, error) {
+	if predicate == nil {
+		return "", diag("env_without_if", path, "env", 0)
+	}
+	return ParseEnv(raw, path)
+}
+
+// DecodeEnv reads a canonical env as typed constants; "" has none.
+func DecodeEnv(encoded string) (map[string]Value, error) {
+	if encoded == "" {
+		return nil, nil
+	}
+	if _, err := ParseEnv([]byte(encoded), "env"); err != nil {
+		return nil, err
+	}
+	object, err := valueObject([]byte(encoded), "env")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Value, len(object))
+	for key, raw := range object {
+		text, _ := raw.(string)
+		out[key] = Value{Kind: String, String: text}
+	}
+	return out, nil
+}
+
+// shadowEnv is the effective env of one leaf: its own keys over the root's.
+func shadowEnv(root map[string]Value, leaf string) (map[string]Value, error) {
+	own, err := DecodeEnv(leaf)
+	if err != nil || own == nil {
+		return root, err
+	}
+	out := maps.Clone(own)
+	for key, value := range root {
+		if _, shadowed := out[key]; !shadowed {
+			out[key] = value
 		}
 	}
 	return out, nil

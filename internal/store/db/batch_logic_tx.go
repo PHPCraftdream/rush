@@ -48,6 +48,25 @@ const batchLogicFamilyStep = 4
 // Its needs_json is the object form; older readers refuse the version.
 const batchLogicValuesStep = 8
 
+// batchLogicEnvStep is added to the version of a row that declares a predicate
+// environment: a leaf's own, or the root's default on the root's row. It stacks
+// on the other steps; older readers refuse every version above 16.
+const batchLogicEnvStep = 16
+
+// batchLogicSteps removes the additive steps of a version.
+func batchLogicSteps(version int64) (base int64, family, values, env bool) {
+	if env = version > batchLogicEnvStep; env {
+		version -= batchLogicEnvStep
+	}
+	if values = version > batchLogicValuesStep; values {
+		version -= batchLogicValuesStep
+	}
+	if family = version > batchLogicFamilyStep; family {
+		version -= batchLogicFamilyStep
+	}
+	return version, family, values, env
+}
+
 // BatchLogicDefinitionVersion is the definition_version of one definition.
 func BatchLogicDefinitionVersion(continueOnError, exportsAnswer bool) int64 {
 	version := int64(1)
@@ -63,17 +82,10 @@ func BatchLogicDefinitionVersion(continueOnError, exportsAnswer bool) int64 {
 // BatchLogicDefinitionFlags reverses BatchLogicDefinitionVersion; known is
 // false for a version this reader does not understand.
 func BatchLogicDefinitionFlags(version int64) (continueOnError, exportsAnswer, known bool) {
-	values := version > batchLogicValuesStep
-	if values {
-		version -= batchLogicValuesStep
-	}
-	family := version > batchLogicFamilyStep
-	if family {
-		version -= batchLogicFamilyStep
-	}
+	base, family, values, _ := batchLogicSteps(version)
 	for _, c := range []bool{false, true} {
 		for _, e := range []bool{false, true} {
-			if BatchLogicDefinitionVersion(c, e) == version {
+			if BatchLogicDefinitionVersion(c, e) == base {
 				// A row with values is never a matrix row nor an exporter.
 				return c, e, (!family || !e) && (!values || !family && !e)
 			}
@@ -97,8 +109,9 @@ type BatchLogicDefinitionRow struct {
 	// Family is the encoded matrix family of one row; "" otherwise.
 	Family string
 	// Outputs is a producer's canonical declaration; Inputs is the root's
-	// canonical inputs, on the root's own row.
-	Outputs, Inputs string
+	// canonical inputs, on the root's own row. Env is the row's own predicate
+	// environment.
+	Outputs, Inputs, Env string
 }
 
 // WithValues returns the row declaring frozen values; "" for both changes
@@ -107,6 +120,16 @@ func (r BatchLogicDefinitionRow) WithValues(outputs, inputs string) BatchLogicDe
 	if outputs != "" || inputs != "" {
 		r.Outputs, r.Inputs = outputs, inputs
 		r.DefinitionVersion += batchLogicValuesStep
+	}
+	return r
+}
+
+// WithEnv returns the row declaring a predicate environment; "" changes
+// nothing.
+func (r BatchLogicDefinitionRow) WithEnv(env string) BatchLogicDefinitionRow {
+	if env != "" {
+		r.Env = env
+		r.DefinitionVersion += batchLogicEnvStep
 	}
 	return r
 }
@@ -126,20 +149,16 @@ type batchLogicParts struct {
 	Family  json.RawMessage `json:"family,omitempty"`
 	Outputs json.RawMessage `json:"outputs,omitempty"`
 	Inputs  json.RawMessage `json:"inputs,omitempty"`
+	Env     json.RawMessage `json:"env,omitempty"`
 }
 
 // splitParts separates a stored object-form needs_json into its parts.
 func (r *BatchLogicDefinitionRow) splitParts() error {
-	version := r.DefinitionVersion
-	if _, _, known := BatchLogicDefinitionFlags(version); !known {
+	if _, _, known := BatchLogicDefinitionFlags(r.DefinitionVersion); !known {
 		return nil // An unknown version stays as stored: its readers refuse it.
 	}
-	values := version > batchLogicValuesStep
-	if values {
-		version -= batchLogicValuesStep
-	}
-	family := version > batchLogicFamilyStep
-	if !family && !values {
+	_, family, values, env := batchLogicSteps(r.DefinitionVersion)
+	if !family && !values && !env {
 		return nil
 	}
 	var stored batchLogicParts
@@ -147,11 +166,11 @@ func (r *BatchLogicDefinitionRow) splitParts() error {
 		return fmt.Errorf("batch logic: parts of %s: %w", r.NodeID, err)
 	}
 	hasValues := len(stored.Outputs) > 0 || len(stored.Inputs) > 0
-	if len(stored.Needs) == 0 || family != (len(stored.Family) > 0) || values != hasValues {
+	if len(stored.Needs) == 0 || family != (len(stored.Family) > 0) || values != hasValues || env != (len(stored.Env) > 0) {
 		return fmt.Errorf("batch logic: parts of %s: needs_json does not match version %d", r.NodeID, r.DefinitionVersion)
 	}
 	r.NeedsJSON, r.Family = string(stored.Needs), string(stored.Family)
-	r.Outputs, r.Inputs = string(stored.Outputs), string(stored.Inputs)
+	r.Outputs, r.Inputs, r.Env = string(stored.Outputs), string(stored.Inputs), string(stored.Env)
 	return nil
 }
 
@@ -222,10 +241,11 @@ func (q *Queries) ApplyBatchLogicTx(ctx context.Context, owner, root string, seq
 		if needs == "" {
 			needs = "[]"
 		}
-		if d.Family != "" || d.Outputs != "" || d.Inputs != "" {
+		if d.Family != "" || d.Outputs != "" || d.Inputs != "" || d.Env != "" {
 			raw, err := json.Marshal(batchLogicParts{
 				Needs: json.RawMessage(needs), Family: json.RawMessage(d.Family),
 				Outputs: json.RawMessage(d.Outputs), Inputs: json.RawMessage(d.Inputs),
+				Env: json.RawMessage(d.Env),
 			})
 			if err != nil {
 				return fmt.Errorf("batch logic: definition %s: %w", d.NodeID, err)
@@ -353,7 +373,7 @@ func BatchLogicDefinitionsMatch(image BatchLogicImage, defs []BatchLogicDefiniti
 		s, ok := stored[d.NodeID]
 		if !ok || s.Name != d.Name || s.NeedsJSON != d.NeedsJSON ||
 			s.DefinitionVersion != d.DefinitionVersion || s.Family != d.Family ||
-			s.Outputs != d.Outputs || s.Inputs != d.Inputs ||
+			s.Outputs != d.Outputs || s.Inputs != d.Inputs || s.Env != d.Env ||
 			(s.IfSource == nil) != (d.IfSource == nil) ||
 			(d.IfSource != nil && *s.IfSource != *d.IfSource) {
 			return false

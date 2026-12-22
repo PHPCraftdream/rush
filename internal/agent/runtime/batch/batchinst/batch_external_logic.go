@@ -19,12 +19,15 @@ import (
 // Sharing the translator therefore never implicitly enables the new fields
 // on a not-yet-ready ingress (lane 12 gates served admission itself).
 //
+// `env` follows the logic gate on every entry, the typed one included: on the
+// batch root or a task leaf, never a nested batch. logic validates its members.
+//
 // `matrix` and `matrix_bind` follow the logic gate on the external schema (CLI
 // and served REST), never the typed entry. Only the CLI entries accept
 // `exports_answer`, `outputs` on a task leaf and `inputs` on the root; the
 // served and typed entries reject them as not yet available.
 //
-// Later-lane spellings (env, answers) are rejected on BOTH entries with the
+// Later-lane spellings (answers, answer_id) are rejected on BOTH entries with the
 // same typed diagnostic, so a future lane cannot silently start accepting its
 // wire shape through this parser. Duplicate P1 logic members are rejected by a
 // bounded byte-level key scan; opaque legacy structural keys keep legacy
@@ -41,7 +44,6 @@ var laterExternalLogicFields = map[string]string{
 	"matrix_bind":    "matrix_bind",
 	"outputs":        "outputs",
 	"inputs":         "inputs",
-	"env":            "env",
 	"answers":        "answers",
 	"exports_answer": "exports_answer",
 	"answer_id":      "answer_id",
@@ -52,8 +54,8 @@ var logicExternalFields = map[string]bool{"id": true, "needs": true, "if": true,
 
 // logicFeature labels one leaf member's diagnostics.
 func logicFeature(key string) string {
-	if key == "timeout" {
-		return "timeout"
+	if key == "timeout" || key == "env" {
+		return key
 	}
 	return "logic"
 }
@@ -67,7 +69,7 @@ var canonicalExternalKeys = func() map[string]bool {
 	m := map[string]bool{
 		"mode": true, "notify": true, "on_fail": true, "max_parallel": true,
 		"max_agent_depth": true, "items": true, "tool": true, "input": true,
-		"resumable": true,
+		"resumable": true, "env": true,
 	}
 	for k := range logicExternalFields {
 		m[k] = true
@@ -209,6 +211,24 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask, l
 				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
 			}
 			continue // logic.Expand validates the members.
+		}
+		if key == "env" && allowLogic {
+			code := ""
+			switch trimmed := bytes.TrimSpace(value); {
+			case string(trimmed) == "null":
+				code = "invalid_null"
+			case !leaf && path != "":
+				code = "invalid_placement"
+			case trimmed[0] != '{':
+				code = "invalid_type"
+			}
+			if code != "" {
+				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
+			}
+			continue // logic.ParseEnv validates the members.
+		}
+		if key == "env" {
+			return true, &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: key, Offset: keyOff(key)}
 		}
 		if (key == "inputs" || key == "outputs") && local {
 			code := ""
@@ -405,7 +425,7 @@ func checkExternalKeySpellings(raw []byte, path string) error {
 			fieldPath = path + "." + k.name
 		}
 		if logicExternalFields[k.name] || k.name == "exports_answer" || k.name == "matrix" || k.name == "matrix_bind" ||
-			k.name == "inputs" || k.name == "outputs" {
+			k.name == "inputs" || k.name == "outputs" || k.name == "env" {
 			if seenLogic[k.name] {
 				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: logicFeature(k.name), Offset: k.off}
 			}
@@ -666,8 +686,8 @@ func walkTypedControlNode(raw []byte, path string, mode typedControlMode) (bool,
 	taskSeen, batchSeen := false, false
 	for _, key := range sortedExternalKeys(node) {
 		fieldPath := joinTypedControlPath(path, key)
-		if logicExternalFields[key] {
-			// P1 members live only on task leaves: on a wrapper they sit
+		if logicExternalFields[key] || key == "env" {
+			// P1 members and env live only on task leaves: on a wrapper they sit
 			// beside the leaf (the leaf's own validation never sees them)
 			// and on a batch container they have no meaning at all.
 			return true, &logic.Diagnostic{Code: "invalid_placement", Path: fieldPath, Feature: logicFeature(key), Offset: keyOff(key)}

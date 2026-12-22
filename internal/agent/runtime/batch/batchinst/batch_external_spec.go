@@ -16,6 +16,9 @@ import (
 const (
 	agentToolName     = "agent"
 	DefaultAgentDepth = 2
+	// servedMatrixRows is the served intake's node ceiling: more rows than
+	// that can never be admitted, so they are not expanded.
+	servedMatrixRows = 64
 )
 
 type BatchExternalSpec struct {
@@ -47,6 +50,8 @@ type BatchExternalSpec struct {
 	Inputs json.RawMessage `json:"inputs,omitempty"`
 	// Outputs declares what a successful `view` leaf publishes.
 	Outputs json.RawMessage `json:"outputs,omitempty"`
+	// Env is the predicate-only literal environment of the root or one leaf.
+	Env json.RawMessage `json:"env,omitempty"`
 	// family is the encoded family of an expanded row.
 	family string
 	// Resumable is a dormant root-level mode declaration. The walker accepts
@@ -70,7 +75,7 @@ func (x BatchExternalSpec) SpecWithAgentDepth(trusted int) (jobbatch.Spec, error
 	if feature := x.declaredValues(); feature != "" {
 		return jobbatch.Spec{}, &logic.Diagnostic{Code: "not_yet_available", Path: feature, Feature: feature}
 	}
-	return x.specRoot(depth)
+	return x.specRoot(depth, servedMatrixRows)
 }
 
 // declaredValues names the first value declaration of the tree; "" is none.
@@ -98,17 +103,17 @@ func (x BatchExternalSpec) Spec() (jobbatch.Spec, error) {
 			return jobbatch.Spec{}, errors.New("max_agent_depth must be between 0 and 32")
 		}
 	}
-	return x.specRoot(depth)
+	return x.specRoot(depth, logic.MaxItems)
 }
 
 // specRoot translates the top-level document and stamps the root-only
 // Resumable declaration onto the root batch; nested batches never carry it
-// (the walker rejects them before decode).
-func (x BatchExternalSpec) specRoot(depth int) (jobbatch.Spec, error) {
+// (the walker rejects them before decode). rows bounds the matrix rows the
+// whole document may expand.
+func (x BatchExternalSpec) specRoot(depth, rows int) (jobbatch.Spec, error) {
 	if x.Matrix != nil || x.MatrixBind != nil {
 		return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: "matrix", Feature: "matrix"}
 	}
-	rows := logic.MaxItems // Matrix rows the whole document may expand.
 	spec, err := x.specAt(depth, "", &rows)
 	if err != nil {
 		return jobbatch.Spec{}, err
@@ -121,6 +126,11 @@ func (x BatchExternalSpec) specRoot(depth int) (jobbatch.Spec, error) {
 			return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: "inputs", Feature: "inputs"}
 		}
 		if spec.Batch.Inputs, err = logic.ParseInputs(x.Inputs); err != nil {
+			return jobbatch.Spec{}, err
+		}
+	}
+	if x.Env != nil && spec.Batch != nil {
+		if spec.Batch.Env, err = logic.ParseEnv(x.Env, "env"); err != nil {
 			return jobbatch.Spec{}, err
 		}
 	}
@@ -166,6 +176,11 @@ func (x BatchExternalSpec) specAt(depth int, path string, rows *int) (jobbatch.S
 				return jobbatch.Spec{}, err
 			}
 		}
+		if x.Env != nil {
+			if base.Env, err = logic.ParseLeafEnv(x.Env, x.If, path+"env"); err != nil {
+				return jobbatch.Spec{}, err
+			}
+		}
 		if x.Timeout != nil {
 			timeout, code := parseLeafTimeout(*x.Timeout)
 			if code != "" {
@@ -191,10 +206,13 @@ func (x BatchExternalSpec) specAt(depth int, path string, rows *int) (jobbatch.S
 			}
 			leafSpec.Task.Payload, leafSpec.Task.ContinueOnError = base.Payload, base.ContinueOnError
 			leafSpec.Task.Timeout, leafSpec.Task.ExportsAnswer = base.Timeout, base.ExportsAnswer
-			leafSpec.Task.Outputs = base.Outputs
+			leafSpec.Task.Outputs, leafSpec.Task.Env = base.Outputs, base.Env
 			return leafSpec, nil
 		}
 		return jobbatch.Spec{Task: base}, nil
+	}
+	if x.Env != nil && path != "" {
+		return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: path + "env", Feature: "env"}
 	}
 	if x.Mode == "" {
 		x.Mode = string(jobbatch.ModeParallel)
@@ -458,6 +476,7 @@ type typedLogicTask struct {
 	Needs           []string        `json:"needs,omitempty"`
 	If              *string         `json:"if,omitempty"`
 	ContinueOnError bool            `json:"continue_on_error,omitempty"`
+	Env             json.RawMessage `json:"env,omitempty"`
 }
 
 // ParseTypedLogicTask validates one typed task object (P1 fields, later-lane
@@ -496,5 +515,10 @@ func ParseTypedLogicTask(raw []byte) (jobbatch.Spec, error) {
 		spec = gated
 	}
 	spec.Task.ContinueOnError = task.ContinueOnError
+	if task.Env != nil {
+		if spec.Task.Env, err = logic.ParseLeafEnv(task.Env, task.If, "env"); err != nil {
+			return jobbatch.Spec{}, err
+		}
+	}
 	return spec, nil
 }

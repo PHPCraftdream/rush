@@ -273,7 +273,7 @@ func adoptSpec(n *NodeImage, defs map[string]Requirement) (jobbatch.Spec, error)
 			if _, _, known := db.BatchLogicDefinitionFlags(d.DefinitionVersion); !known {
 				return jobbatch.Spec{}, &CorruptError{Part: "logic", Detail: fmt.Sprintf("%s: definition version %d", n.NodeID, d.DefinitionVersion)}
 			}
-			batch.Inputs = d.Inputs
+			batch.Inputs, batch.Env = d.Inputs, d.Env
 		}
 		return jobbatch.Spec{Batch: batch}, nil
 	}
@@ -314,6 +314,7 @@ func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
 		}
 	}
 	spec.Task.ContinueOnError, spec.Task.ExportsAnswer, spec.Task.Outputs = tolerant, exports, d.Outputs
+	spec.Task.Env = d.Env
 	return spec, nil
 }
 

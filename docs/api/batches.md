@@ -33,6 +33,10 @@ A task leaf may also declare `continue_on_error` and `timeout` (see [batch spec 
 
 `exports_answer`, `answer_id` and `answers` belong to durable local batches only; this API refuses them with `not_yet_available`.
 
+`POST /batches` accepts `env` on the batch and on a task leaf, and REST Add accepts it on an appended leaf, which also reads the batch's own. The rules are those of the [predicate environment](../batch-spec-formats.md#predicate-environment-env): literal strings read only by `if`, never taken from the server's environment and never given to a tool.
+
+This API expands at most 64 matrix rows per request: a document whose templates need more is refused with `limit_items` before the rows are built.
+
 ## Static matrix
 
 `POST /batches` and REST Add accept `matrix` and `matrix_bind` on a task leaf that has an `id` and a `parallel` parent; the rules, ceilings and diagnostics are those of [static matrix](../batch-spec-formats.md#static-matrix-matrix-matrix_bind).
