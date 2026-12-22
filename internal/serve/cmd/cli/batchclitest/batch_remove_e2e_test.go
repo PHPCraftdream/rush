@@ -4,6 +4,7 @@ package clibatchtest
 // person removes it, through the production binary.
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -72,19 +73,80 @@ func TestBatchDurableHandedOffRootIsShownExpiredAndRemoved(t *testing.T) {
 	require.Equal(t, "1", c.query(t, `SELECT count(*) FROM sessions WHERE id = ?`, owner))
 }
 
-// A finished resume leaves its adoption claimed. Fails if removal refuses the
-// claim of a process that has exited.
-func TestBatchDurableResumedRootWithUnusedAnswerIsRemoved(t *testing.T) {
+func TestBatchDurablePausedRootCanBeStoppedAndRemoved(t *testing.T) {
+	c := newDurableCLI(t, oneAsker())
+	hint := c.paused(t, []string{"Which port?"}, c.submit(t, "parallel", "STEP-ONE")...)[0]
+	root := hint.root
+
+	out := c.ok(t, "batch", "stop", root)
+	require.Contains(t, out, "paused root "+root+" was safely stopped")
+	require.Equal(t, "cancelled", c.query(t, `SELECT state FROM batch_nodes WHERE node_id = ?`, root))
+	c.ok(t, "batch", "stop", root, "--remove")
+	require.Equal(t, "0", c.query(t, countNodesSQL, root))
+}
+
+func TestBatchDurableLiveResumeStopUsesOwnerControlNotParkedSettlement(t *testing.T) {
+	c := newDurableCLI(t, map[string][]durableTurn{
+		"STEP-ONE": {askTurn("Which port?"), sayTurn("step one done")},
+	})
+	hint := c.paused(t, []string{"Which port?"}, c.submit(t, "parallel", "STEP-ONE")...)[0]
+	c.answer(t, hint, "8080")
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	c.provider.before = func(step string, results int) {
+		if step == "STEP-ONE" && results > 0 {
+			close(entered)
+			<-release
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	resumeCmd := c.command(ctx, t, "batch", "resume", hint.root)
+	var stdout, stderr bytes.Buffer
+	resumeCmd.Stdout, resumeCmd.Stderr = &stdout, &stderr
+	require.NoError(t, resumeCmd.Start())
+	done := make(chan struct{})
+	go func() {
+		_ = resumeCmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		<-done
+	})
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatalf("resume provider barrier was not reached: %v", ctx.Err())
+	}
+
+	code, stopOut, stopErr := c.run(t, "", "batch", "stop", hint.root)
+	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stopOut, stopErr)
+	require.Contains(t, stopOut, "stop queued:")
+	require.NotContains(t, stopOut, "stop settled")
+	// The claim is owned by the resumed process, so the parked branch must not settle it.
+	require.Equal(t, "0", c.query(t, `SELECT count(*) FROM batch_nodes WHERE node_id = ? AND state IN ('completed','failed','cancelled','timed_out','interrupted','skipped')`, hint.root))
+	require.Equal(t, "claimed", c.query(t, `SELECT state FROM batch_adoptions WHERE root_id = ?`, hint.root))
+	require.NotEqual(t, portable.HandoffClaimHost, c.query(t, `SELECT claim_host_id FROM batch_adoptions WHERE root_id = ?`, hint.root))
+
+	close(release)
+	<-done
+}
+
+// A finished resume releases its adoption so retention can remove it.
+func TestBatchDurableResumedRootIsRemovedAfterSuccessfulResume(t *testing.T) {
 	c := newDurableCLI(t, oneAsker())
 	hint := c.paused(t, []string{"Which port?"}, c.submit(t, "parallel", "STEP-ONE")...)[0]
 	c.answer(t, hint, "8080")
-	c.move(t, closeWindowSQL, hint.node)
-	c.endedFailed(t, hint.root)
-	require.Equal(t, "claimed", c.query(t, `SELECT state FROM batch_adoptions WHERE root_id = ?`, hint.root))
+	c.finished(t, hint.root)
+	require.Equal(t, "released", c.query(t, `SELECT state FROM batch_adoptions WHERE root_id = ?`, hint.root))
 
 	out := c.ok(t, "batch", "stop", hint.root, "--remove")
 
-	require.Contains(t, out, "removed batch "+hint.root+" (failed)")
-	require.Contains(t, out, "removed unused answer: node="+hint.node)
+	require.Contains(t, out, "removed batch "+hint.root+" (completed)")
 	require.Equal(t, "0", c.query(t, countNodesSQL, hint.root))
 }

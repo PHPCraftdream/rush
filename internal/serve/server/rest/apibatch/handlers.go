@@ -247,6 +247,10 @@ func (s *APIBatchService) createBatchHandler() http.HandlerFunc {
 			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", detail, "", err)
 			return
 		}
+		if spec.Batch.Resumable {
+			WriteAPIProblem(w, r, http.StatusBadRequest, "Bad Request", "resumable batches are CLI-only; use rush batch run", "", nil)
+			return
+		}
 		depth := apiBatchTrustedAgentDepth
 		var external agent.BatchExternalSpec
 		if err := json.Unmarshal(body, &external); err != nil {

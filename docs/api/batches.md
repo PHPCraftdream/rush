@@ -31,7 +31,7 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 
 A task leaf may also declare `continue_on_error` and `timeout` (see [batch spec formats](../batch-spec-formats.md)). A leaf that runs past its timeout has `state` `timed_out` and `cause` `timeout`.
 
-`exports_answer`, `answer_id` and `answers` belong to durable local batches only, and `inputs` and `outputs` are not taken here yet; this API refuses all of them with `not_yet_available`. `resumable` has no effect: a served batch is never durable.
+`exports_answer`, `answer_id` and `answers` belong to durable local batches only, and `inputs` and `outputs` are not taken here yet; this API refuses all of them with `not_yet_available`. `resumable: true` is rejected with `400` and the message `resumable batches are CLI-only; use rush batch run`; durable batches are available only through the local CLI.
 
 `POST /batches` accepts `env` on the batch and on a task leaf, and REST Add accepts it on an appended leaf, which also reads the batch's own. The rules are those of the [predicate environment](../batch-spec-formats.md#predicate-environment-env): literal strings read only by `if`, never taken from the server's environment and never given to a tool.
 
