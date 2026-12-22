@@ -433,3 +433,34 @@ func TestSymlinkInsideRootGlobMatching(t *testing.T) {
 		require.NoError(t, s.CheckPath("allowed/linkok/x.txt"))
 	})
 }
+
+// A link anywhere above a file that does not exist yet must be resolved: it
+// may lead out of the worktree, or the worktree itself may lie under one
+// (a Windows short name such as RUNNER~1 behaves the same way).
+func TestNewFileBelowALinkIsResolved(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(real, "tree", "src"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, "sub"), 0o755))
+	for link, target := range map[string]string{
+		filepath.Join(base, "alias"):                      real,
+		filepath.Join(real, "tree", "src", "evil"):        outside,
+		filepath.Join(real, "tree", "src", "danglingdir"): filepath.Join(base, "missing"),
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Skip("os.Symlink unavailable:", err)
+		}
+	}
+
+	for _, root := range []string{filepath.Join(real, "tree"), filepath.Join(base, "alias", "tree")} {
+		s, err := Compile(root, []string{"src/**"}, nil)
+		require.NoError(t, err)
+		require.NoError(t, s.CheckPath("src/new/a.go"), root)
+		require.Error(t, s.CheckPath("src/evil/sub/new.go"), root)
+		require.Error(t, s.CheckPath("src/evil/sub/deeper/new.go"), root)
+		require.Error(t, s.CheckPath("src/danglingdir/new.go"), root)
+	}
+}

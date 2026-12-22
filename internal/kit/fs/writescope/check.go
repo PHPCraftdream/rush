@@ -18,6 +18,10 @@ type Scope struct {
 	// evalRoot is the symlink-resolved root used for containment checks.
 	evalRoot string
 
+	// rootUnresolved marks a volume EvalSymlinks cannot handle; paths on it
+	// are compared lexically.
+	rootUnresolved bool
+
 	// allow holds compiled allow pattern segment lists.
 	allow [][]string
 
@@ -52,15 +56,17 @@ func Compile(root string, allow, deny []string) (*Scope, error) {
 	abs = filepath.Clean(abs)
 
 	evalRoot := abs
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+	resolved, evalErr := filepath.EvalSymlinks(abs)
+	if evalErr == nil {
 		evalRoot = filepath.Clean(resolved)
 	}
 
 	scope := &Scope{
-		root:     abs,
-		evalRoot: evalRoot,
-		allowRaw: make([]string, 0, len(allow)),
-		denyRaw:  make([]string, 0, len(deny)),
+		root:           abs,
+		evalRoot:       evalRoot,
+		rootUnresolved: evalErr != nil,
+		allowRaw:       make([]string, 0, len(allow)),
+		denyRaw:        make([]string, 0, len(deny)),
 	}
 
 	for _, pattern := range allow {
@@ -321,14 +327,15 @@ func (s *Scope) realPath(target string) (string, string) {
 	tail := make([]string, 0, 4)
 
 	for {
-		info, err := os.Lstat(ancestor)
-		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				ev, evErr := filepath.EvalSymlinks(ancestor)
-				if evErr != nil {
-					return "", "path resolves outside the worktree"
-				}
+		if info, err := os.Lstat(ancestor); err == nil {
+			// Always resolved: a link (or a Windows short name) may sit
+			// anywhere above the ancestor.
+			ev, evErr := filepath.EvalSymlinks(ancestor)
+			switch {
+			case evErr == nil:
 				ancestor = ev
+			case !s.rootUnresolved || info.Mode()&os.ModeSymlink != 0:
+				return "", "path resolves outside the worktree"
 			}
 			break
 		}

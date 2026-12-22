@@ -260,8 +260,7 @@ func TestPRHappyPathAndExistingPR(t *testing.T) {
 		require.Equal(t,
 			"pr list --repo acme/demo --head numeric-fk-1 --state open "+
 				"--json number,url", lines[0])
-		// Windows batch echo %* keeps the quotes around multi-word
-		// arguments, so the expected line carries them.
+		// The fake gh logs multi-word arguments in quotes.
 		require.Equal(t,
 			`pr create --repo acme/demo --head numeric-fk-1 --base main `+
 				`--title "Add FK" --body "Body text"`, lines[1])

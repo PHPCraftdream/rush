@@ -244,7 +244,13 @@ func wlGhCmdScript() string {
 func wlGhShScript() string {
 	return strings.Join([]string{
 		"#!/bin/sh",
-		"printf '%s\\n' \"$*\" >> \"$FAKE_GH_LOG\"",
+		// Quote arguments with spaces the way the batch variant logs them.
+		"line=",
+		"for a in \"$@\"; do",
+		"  case \"$a\" in *' '*) a=\"\\\"$a\\\"\";; esac",
+		"  line=\"$line${line:+ }$a\"",
+		"done",
+		"printf '%s\\n' \"$line\" >> \"$FAKE_GH_LOG\"",
 		"case \"$1 $2\" in",
 		"\"pr list\")",
 		"  cat \"$FAKE_GH_DIR/list.json\"",
