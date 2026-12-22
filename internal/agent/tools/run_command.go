@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/lockwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
@@ -259,6 +260,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			}
 			cmd := platform.Command(commandCtx, params.Program, params.Args...)
 			cmd.Dir = execDir
+			gitcmd.StripHookEnv(cmd)
 			buf := newRunCommandOutputBuffer(0)
 			buf.onWrite = BackgroundJobOutputFrom(ctx)
 			cmd.Stdout = buf
