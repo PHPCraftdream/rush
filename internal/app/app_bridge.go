@@ -367,8 +367,8 @@ func (app *App) BatchAddWithQuestionRoute(ctx context.Context, root, node string
 }
 
 // BatchOwnerQuestions lists the exact questions of one owned root that the
-// owner session principal was reached by (appbatch.ReadOwnerRootQuestions).
-// It reads through the App's read pool: it opens no connection and runs no
+// actor (appbatch.QuestionActor: the owner session, or the local operator a
+// park-resume profile declares) was reached by. It reads through the App's read pool: it opens no connection and runs no
 // migration. A store fault is an error, never an empty list.
 func (app *App) BatchOwnerQuestions(ctx context.Context, owner, root string) ([]appbatch.LocalQuestion, bool, error) {
 	conn := app.readDB
@@ -378,12 +378,23 @@ func (app *App) BatchOwnerQuestions(ctx context.Context, owner, root string) ([]
 	if conn == nil {
 		return nil, false, errors.New("appbatch: exact questions: no database handle")
 	}
-	return appbatch.ReadOwnerRootQuestions(ctx, conn, owner, root, appbatch.BatchQuestionListCap)
+	actor, err := appbatch.QuestionActor(ctx, conn, app.batchParkResume.Principal, owner, root)
+	if err != nil {
+		return nil, false, err
+	}
+	if actor.Kind == "session" {
+		return appbatch.ReadOwnerRootQuestions(ctx, conn, owner, root, appbatch.BatchQuestionListCap)
+	}
+	scope, err := appbatch.NewLocalQuestionScopeFromPrincipal(actor)
+	if err != nil {
+		return nil, false, err
+	}
+	return appbatch.ReadLocalRootQuestions(ctx, conn, scope, root, appbatch.BatchQuestionListCap)
 }
 
 // BatchOwnerAnswerExact accepts one exact served answer for a root the owner
-// session owns (appbatch.BatchOwnerAnswerExact). The owner is a parameter,
-// never read from a request body, and the actor is the owner session itself;
+// session owns (appbatch.BatchActorAnswerExact). The owner is a parameter,
+// never read from a request body, and the actor is appbatch.QuestionActor's;
 // the receipt carries the deterministic answer ref and the consumption
 // receipt read after the accept (delivered is true only when the answer row's
 // consumed_message_id exists). Typed refusals surface the resume and
@@ -394,7 +405,11 @@ func (app *App) BatchOwnerAnswerExact(ctx context.Context, owner, root, node str
 	if app == nil || app.DB == nil {
 		return appbatch.BatchOwnerAnswerReceipt{}, errors.New("appbatch: exact answer: no database handle")
 	}
-	return appbatch.BatchOwnerAnswerExact(ctx, app.DB(), owner, root, node, token, sequence, routeRevision, text,
+	actor, err := appbatch.QuestionActor(ctx, app.DB(), app.batchParkResume.Principal, owner, root)
+	if err != nil {
+		return appbatch.BatchOwnerAnswerReceipt{}, err
+	}
+	return appbatch.BatchActorAnswerExact(ctx, app.DB(), actor, owner, root, node, token, sequence, routeRevision, text,
 		appbatch.DrivenAccept(app.batchParkResume, app.AgentCoordinator))
 }
 
@@ -830,4 +845,22 @@ func (app *App) BatchWaitDurable(ctx context.Context, owner, root string) (db.Ba
 // parameters; nil caps refuse with park_unavailable.
 func (app *App) BatchResumeLocal(ctx context.Context, target string, caps appbatch.DurableBatchCapabilities, clock func() int64) (appbatch.LocalResumeResult, error) {
 	return appbatch.ResumeLocalRoot(ctx, app.batchCLIParams(), target, caps, clock)
+}
+
+// BatchResumeOwned is BatchResumeLocal for one root the owner session holds,
+// with this App's capabilities and the wall clock. A missing root and another
+// session's root are the same unknown_root refusal.
+func (app *App) BatchResumeOwned(ctx context.Context, owner, root string) (appbatch.LocalResumeResult, error) {
+	var none appbatch.LocalResumeResult
+	if app == nil || app.DB == nil {
+		return none, &appbatch.ResumeRefusal{Reason: appbatch.ResumeReasonUnavailable}
+	}
+	owned, err := appbatch.OwnsBatchRoot(ctx, app.DB(), owner, root)
+	if err != nil {
+		return none, &appbatch.ResumeRefusal{Reason: appbatch.ResumeReasonUnavailable, Cause: err}
+	}
+	if !owned {
+		return none, &appbatch.ResumeRefusal{Reason: appbatch.ResumeReasonUnknownRoot}
+	}
+	return app.BatchResumeLocal(ctx, root, app.BatchDurableCapabilities(), nil)
 }

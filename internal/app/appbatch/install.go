@@ -747,12 +747,13 @@ type exactAnswerer interface {
 
 const answerDriveTimeout = 30 * time.Second
 
-// DrivenAccept is the accept of a park-resume App: the installed exact answer,
-// which also continues the parked leaf in this process. Nil (no profile or no
-// coordinator) keeps the store-only accept.
+// DrivenAccept is the accept of a serving App: the installed exact answer,
+// which also continues the parked leaf in this process. Nil keeps the
+// store-only accept: under any other profile the answered root is paused, and
+// only a resume runs it.
 func DrivenAccept(profile ParkResumeInstall, coord agent.Coordinator) AnswerAccept {
 	exact, ok := coord.(exactAnswerer)
-	if !profile.Enable || !ok {
+	if !profile.Enable || !profile.ServiceOwnersOnly || !ok {
 		return nil
 	}
 	return func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
