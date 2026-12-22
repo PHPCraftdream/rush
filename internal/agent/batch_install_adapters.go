@@ -168,7 +168,8 @@ type BatchParkResumeWiring struct {
 	Endpoint      childagent.ResumeEndpoint
 	RouteRevision int64
 	Registry      *childagent.ResumeRegistry
-	Principal     resume.RoutePrincipal // first question assignee; zero = owner session
+	Principal     resume.RoutePrincipal              // first question assignee; zero = owner session
+	ParkOwner     func(context.Context, string) bool // whose leaves park; nil = every owner
 }
 
 // BatchInstallDeps carries everything one flagged install needs. All fields
@@ -471,7 +472,7 @@ func newBatchInstall(_ context.Context, deps BatchInstallDeps, withRunner bool) 
 		}
 		deps.AgentDeps.Park, deps.AgentDeps.ParkRegistry, deps.AgentDeps.ConsumeChildAnswer = parkResumePort, deps.ParkResume.Registry, parkResumeConsume // PORT-A: one tuple, mutant-visible.
 		deps.AgentDeps.ParkResumeAttached, deps.AgentDeps.ParkRouteRevision = true, deps.ParkResume.RouteRevision
-		deps.AgentDeps.ParkPrincipal = deps.ParkResume.Principal
+		deps.AgentDeps.ParkPrincipal, deps.AgentDeps.ParkOwner = deps.ParkResume.Principal, deps.ParkResume.ParkOwner
 	}
 	if deps.AgentDeps.Runs != nil {
 		deps.AgentDeps.QuestionPublisher = batchCoordinatorQuestionPublisher{store: deps.Store, wake: deps.QuestionWake}

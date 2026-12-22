@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,9 +20,12 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
+	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -271,4 +275,73 @@ func TestBatchResumedAgentParkingAgainKeepsItsEntry(t *testing.T) {
 	}, 5*time.Second, 5*time.Millisecond)
 	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
 	require.Equal(t, 1, registry.Len(), "the second question stays resumable")
+}
+
+// An owner the profile does not name keeps the live hold and its answer, at
+// any depth. Fails if askBatchQuestion stops consulting ParkOwner, or still
+// refuses depth 2 when it is set.
+func TestBatchParkOwnerGateKeepsTheLiveHold(t *testing.T) {
+	for _, depth := range []int{1, 2} {
+		t.Run(strconv.Itoa(depth), func(t *testing.T) {
+			factory := newBatchAgentTestFactory(newBatchAgentTestTurn(childagent.TurnResult{}, nil))
+			factory.useTurn = func(turn *batchAgentTestTurn, host childagent.Host) {
+				askAndShape(turn, host, depth, "which port?")
+			}
+			deps := batchAgentDeps{
+				Park: childagent.ParkPortFunc(func(_ context.Context, e jobbatch.Event) error {
+					t.Errorf("an unnamed owner parked: %v", e.Type)
+					return nil
+				}),
+				ParkResumeAttached: true, ParkRouteRevision: 2,
+				ParkOwner: func(context.Context, string) bool { return false },
+			}
+			e, _, reader, reports := batchAgentTestRun(t, deps, factory)
+			reader.set(false, true)
+			rig := factory.questionRig()
+			require.Eventually(t, func() bool { return len(rig.publishedNotices()) == 1 },
+				5*time.Second, 5*time.Millisecond)
+			notice := rig.publishedNotices()[0]
+			require.Nil(t, notice.Ask, "a live hold writes no durable question")
+			require.NoError(t, rig.inject(depth, notice.Sequence, `"8080"`))
+			report := batchAgentTestReport(t, reports)
+			require.Equal(t, jobbatch.StateCompleted, report.State)
+			require.Contains(t, report.Summary, "8080")
+			require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+		})
+	}
+}
+
+// The served profile's exact sink leaves a live hold to the child-only answer.
+// Fails if ExactOnly ignores DurableOnly in InjectAgent or in the delivery.
+func TestServedExactSinkKeepsTheLiveHoldAnswer(t *testing.T) {
+	t.Parallel()
+	env, childID, node, _ := heldQuestionChild(t)
+	coord := &coordinator{sessions: env.sessions, messages: env.messages}
+	coord.subAgentDrivers = toolwrap.NewRegistry()
+	bindBatchNodeFacts(t, coord, env.conn, t.TempDir())
+	sink, err := batchlife.NewBatchHeldAnswerSinkExact(env.conn, env.install.Runner, batchlife.ExactAnswerDeps{
+		Accept: func(context.Context, string, sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error) {
+			return resume.Receipt{}, errors.New("accept must not run")
+		},
+		Park:     childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
+		Registry: childagent.NewResumeRegistry(),
+		ReplayRead: func(context.Context, string, string, resume.QuestionRef) (db.BatchAnswer, bool, error) {
+			return db.BatchAnswer{}, false, nil
+		},
+		ReadImages: func(context.Context, string, string) ([]db.BatchParkImageRow, error) { return nil, nil },
+		StopProbe:  func(context.Context, string, string, string, string) (bool, error) { return false, nil },
+		Host:       "host-served", DurableOnly: true,
+	})
+	require.NoError(t, err)
+	SetCoordinatorBatchHeldAnswerSink(coord, sink)
+	t.Cleanup(func() { SetCoordinatorBatchHeldAnswerSink(coord, nil) })
+
+	out, err := coord.InjectAgent(t.Context(), env.sessionID, childID, "8080", false)
+	require.NoError(t, err)
+	require.Contains(t, out, "SAME batch execution")
+	require.Eventually(t, func() bool {
+		var state string
+		return env.conn.QueryRowContext(context.Background(),
+			`SELECT state FROM batch_nodes WHERE node_id = ?1`, node).Scan(&state) == nil && state == "completed"
+	}, 5*time.Second, 5*time.Millisecond, "the live hold was released")
 }

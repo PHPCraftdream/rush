@@ -131,6 +131,9 @@ type Deps[Request any] struct {
 	ParkRouteRevision  int64
 	// ParkPrincipal is who answers depth-1 park asks; zero keeps the owner session.
 	ParkPrincipal resume.RoutePrincipal
+	// ParkOwner names the owners whose leaves park; every other ask keeps the
+	// live hold. Nil parks every owner.
+	ParkOwner func(ctx context.Context, owner string) bool
 	// ReadParkAnswer and ReadParkImages serve the drive run once a park is
 	// acknowledged; nil skips it.
 	ReadParkAnswer func(context.Context, resume.QuestionRef) (db.BatchAnswer, bool, error)

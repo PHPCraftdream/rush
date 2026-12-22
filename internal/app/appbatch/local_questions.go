@@ -255,16 +255,20 @@ func BatchOwnerAnswerRef(rootID, nodeID string, token, sequence, acceptedRevisio
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
+// AnswerAccept commits one exact answer and returns its receipt.
+type AnswerAccept func(ctx context.Context, owner string, in sessionbatch.BatchAcceptAnswerInput) (resume.Receipt, error)
+
 // BatchOwnerAnswerExact is the ONE owner-scoped exact answer behind the App:
 // the owner session, the question reference and the bytes all arrive as
 // parameters, never from request bodies. It resolves the child session and
 // the marker depth from the persisted state exactly like the offline answer
-// command, then runs the store's exact writer (BatchAcceptChildAnswerExact).
+// command, then runs the store's exact writer (BatchAcceptChildAnswerExact),
+// or driven, which also continues the parked leaf.
 // The receipt carries the deterministic answer ref and the consumption
 // receipt read after the accept: delivered is true only when the answer row's
 // consumed_message_id exists. Typed refusals surface the resume and
 // sessionbatch sentinels; any other error is a store fault, never a receipt.
-func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {
+func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string, driven ...AnswerAccept) (BatchOwnerAnswerReceipt, error) {
 	if conn == nil || owner == "" {
 		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: %w", resume.ErrValidation)
 	}
@@ -314,7 +318,13 @@ func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nod
 	if err != nil {
 		return BatchOwnerAnswerReceipt{}, err
 	}
-	receipt, err := sessionbatch.NewBatchStore(conn).BatchAcceptChildAnswerExact(ctx, owner, sessionbatch.BatchAcceptAnswerInput{
+	accept := AnswerAccept(sessionbatch.NewBatchStore(conn).BatchAcceptChildAnswerExact)
+	// A closed or consumed question stays with the store, which names why.
+	open := question.Phase == resume.PhaseWaiting || question.Phase == resume.PhaseAnswered
+	if open && len(driven) > 0 && driven[0] != nil {
+		accept = driven[0]
+	}
+	receipt, err := accept(ctx, owner, sessionbatch.BatchAcceptAnswerInput{
 		Ref: ref, ChildSessionID: question.ChildSessionID, ActorSessionID: owner, ActorKind: "session",
 		Text: text, RouteRevision: routeRevision, Depth: depth, AcceptedAt: time.Now().Unix(),
 	})
