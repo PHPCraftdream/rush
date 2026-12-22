@@ -47,6 +47,25 @@ items: [
 ]
 ```
 
+A task leaf may declare `timeout`, a positive Go duration string (`"45s"`, `"1h30m"`), on the CLI, REST batch create and Add, and typed WebSocket `batch_add`. It limits one active attempt: waiting in `needs`, for capacity or before the first start is free. At the deadline the leaf is cancelled and ends `timed_out`; dependents see that only when it has stopped. A park, handoff and resume keep the first deadline, so a durable batch answered or resumed too late ends the leaf as timed out. There is no batch-level timeout.
+
+For `bash` and `run_command` leaves the declared timeout replaces the default wall (30 minutes) and idle (10 minutes) limits. Served intake also keeps its ceiling: a longer value is refused, and a leaf without one gets the ceiling and keeps the shell defaults.
+
+Refused with a typed diagnostic (feature `timeout`): `null` (`invalid_null`), `""` (`empty_timeout`), a non-string (`invalid_type`), a malformed or too large value (`invalid_duration`), zero or negative (`non_positive_duration`), on a batch (`invalid_placement`), repeated (`duplicate_field`), `Timeout` (`wrong_case_field`), and beside a `timeout` or `timeout_seconds` in the input of `agent`, `bash` or `run_command` (`conflicting_timeout`). The typed WebSocket task also keeps its original numeric `timeout` in nanoseconds.
+
+```json
+{"mode":"parallel","items":[
+ {"tool":"run_command","timeout":"45s","input":{"program":"git","args":["fetch"]}}
+]}
+```
+
+```ktav
+mode: parallel
+items: [
+    { tool: run_command, timeout: 45s, input: { program: git, args: [fetch] } }
+]
+```
+
 Example JSON (both checks run; `join_checks` waits for both and skips if either fails; `diagnose` runs only on failure; `report` runs whatever happened):
 
 ```json
@@ -108,7 +127,7 @@ Use `rush batch run -f jobs.ktav` to run a root specification. A spec for `rush 
 
 ## Model tools (batch_run / batch_add)
 
-The model-facing `batch_run` and `batch_add` tools accept the same P1 logic members — `id`, `needs` and `if` — on task items, using the item schema `{tool,input,timeout}` or `{batch:{...}}`. Logic semantics and compile rules match the CLI form, but raw-walker typed diagnostics apply only to raw shapes the Params decoder accepts; wrong JSON types (for example boolean `if`) may be rejected earlier as a generic invalid-parameters decode failure. Later-lane fields, null/empty logic members, duplicate keys/arrays/batches and wrong-case gate cases accepted by Params are reported as typed diagnostics. The tools are not literally the same checker as `rush batch validate`: the model entry adds a raw-arguments gate that runs before the spec is built, and CLI validate does not see the model tool envelope. The graph (needs resolution, duplicates, cycles) is bound once against the whole sibling set of the target parent, so a `batch_add` fragment may reference existing sibling ids and later members of its own append. Items without logic members keep the previous lenient decode semantics on the model entry (case-insensitive legacy presentation aliases, last-wins duplicate structural keys); `timeout` stays a model-only duration; `matrix`, `matrix_bind`, `outputs`, `inputs`, `env` and `answers` are rejected with a `not_yet_available` diagnostic when the raw shape reaches the gate. The served REST intake accepts `id`/`needs`/`if` on task children of parallel and sequential parents alike (see `docs/jobbatch.md`, "Served logic intake").
+The model-facing `batch_run` and `batch_add` tools accept the same P1 logic members — `id`, `needs` and `if` — on task items, using the item schema `{tool,input,timeout}` or `{batch:{...}}`. Logic semantics and compile rules match the CLI form, but raw-walker typed diagnostics apply only to raw shapes the Params decoder accepts; wrong JSON types (for example boolean `if`) may be rejected earlier as a generic invalid-parameters decode failure. Later-lane fields, null/empty logic members, duplicate keys/arrays/batches and wrong-case gate cases accepted by Params are reported as typed diagnostics. The tools are not literally the same checker as `rush batch validate`: the model entry adds a raw-arguments gate that runs before the spec is built, and CLI validate does not see the model tool envelope. The graph (needs resolution, duplicates, cycles) is bound once against the whole sibling set of the target parent, so a `batch_add` fragment may reference existing sibling ids and later members of its own append. Items without logic members keep the previous lenient decode semantics on the model entry (case-insensitive legacy presentation aliases, last-wins duplicate structural keys); `timeout` keeps its model-tool rules (it replaces only the shell wall limit, the idle limit stays); `matrix`, `matrix_bind`, `outputs`, `inputs`, `env` and `answers` are rejected with a `not_yet_available` diagnostic when the raw shape reaches the gate. The served REST intake accepts `id`/`needs`/`if` on task children of parallel and sequential parents alike (see `docs/jobbatch.md`, "Served logic intake").
 
 Example `batch_add` arguments appending a gated follow-up that needs the existing `guide` and an earlier member of its own append (one outer bind; `root_id` selects the live root):
 

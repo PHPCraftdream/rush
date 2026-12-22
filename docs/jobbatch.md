@@ -43,9 +43,17 @@ reductions are implied. Detailed rollout is also summarized in the
 
 The engine keeps two facts for a tolerated leaf. The node state is the effective result, `completed`; it is what `needs`, `if`, counts, sequential order, parent and root results read. The outcome (`outcome_state`, code, summary and the stored response envelope) is what the executor reported, `failed`. Nothing else produces `completed` over a failed outcome, so every view derives `tolerated` from those two columns and no column was added.
 
-Only a reported failure with no latched cause is covered. A stop, deadline, host closing, question expiry, host loss or skip latches a cause or writes another state; a start rejection never reaches settlement. Also excluded are failures that the engine or an executor marks as not the task's own: invalid state or code, unknown effect, a child stopped by the operator, a tool panic, payload, kind, tool or binding faults, a cancelled or timed-out run context, and a failed question publication. A tool's own limit that the tool reports as an error response (for example the background wall or idle limit of a shell command) is an ordinary failure and is covered.
+Only a reported failure with no latched cause is covered. A stop, deadline, host closing, question expiry, host loss or skip latches a cause or writes another state; a start rejection never reaches settlement. Also excluded are failures that the engine or an executor marks as not the task's own: invalid state or code, unknown effect, a child stopped by the operator, a tool panic, payload, kind, tool or binding faults, a cancelled or timed-out run context, and a failed question publication. A `bash` or `run_command` leaf ended by its own background wall or idle limit is not covered: the shell executor marks that end as the host's. Any other limit that a tool reports as an error response is an ordinary failure and is covered.
 
 The declaration is stored in `batch_logic_definitions` as `definition_version` 2 (version 1 plus `continue_on_error`), so it survives handoff, adoption and Add without a migration. A binary that knows only version 1 refuses to adopt such a root instead of dropping the declaration.
+
+## Leaf timeout (`timeout`)
+
+The deadline belongs to the active attempt: the Runner arms it when it starts the leaf, so waiting in `needs`, for capacity or before the first start is free. Expiry latches the `timeout` cause, the leaf goes to `cancelling` and then `timed_out`; dependents read it only once the leaf is terminal. A wake-only check-in from a tool input never stops anything.
+
+The deadline is absolute from the first start. A question published by the leaf stores it as `hard_deadline` (whole seconds, rounded up), which also caps the answer window and resume-by. A process that adopts the root reads it back and arms only the remaining time; no migration was needed.
+
+An external leaf that declares `timeout` runs `bash` and `run_command` without their own wall and idle limits. The model tools' item timers are unchanged.
 
 ## Durable question receipts
 

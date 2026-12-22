@@ -288,6 +288,9 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					if wd != nil {
 						if reason := wd.Stop(); reason != "" {
 							watchdogReason = reason
+							if leaf.OnLimit != nil {
+								leaf.OnLimit()
+							}
 							if execErr == nil {
 								execErr = errors.New(reason)
 							}
@@ -514,8 +517,12 @@ func truncateReason(command string) string {
 // ArgvLeaf opts a guarded run_command call into retained process ownership.
 // OnStart runs after Start succeeds and before Wait begins. It must return
 // promptly; it may publish the handle, but must not wait for Done itself.
+// OnLimit, when set, reports that the leaf's wall or idle limit ended it.
 type (
-	ArgvLeaf           struct{ OnStart func(*ArgvProcess) }
+	ArgvLeaf struct {
+		OnStart func(*ArgvProcess)
+		OnLimit func()
+	}
 	argvLeafContextKey struct{}
 )
 

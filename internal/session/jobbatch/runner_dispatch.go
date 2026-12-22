@@ -180,6 +180,7 @@ func (r *Runner) dispatchStart(l Launch) {
 		} else {
 			a.resumeDeadline = r.clock.Now().Add(timeout)
 		}
+		l.Deadline = a.resumeDeadline
 		a.timer = r.clock.AfterFunc(timeout, func() {
 			r.enqueue(runnerMessage{kind: runnerDeadline, token: token, node: l.ID, identity: identity})
 		})

@@ -354,3 +354,98 @@ func requireNoParkErr(t *testing.T, err error) {
 		t.Fatalf("park event: %v", err)
 	}
 }
+
+// T1 DeadlineNotWake: a leaf's timeout runs only while its attempt does. The
+// capacity wait and the needs wait are free, and dependents see timed_out only
+// once the cancelled attempt has stopped.
+func TestRuntimeLeafTimeoutRunsOnlyWhileDispatched(t *testing.T) {
+	r, e, c, ctx := runtimeTestNew(t, 1, 64, nil)
+	queued := logicTestTask("queued")
+	after := logicTestTaskIf("after", logicTestStrptr("failure() && needs.queued.result == 'timed_out'"), "queued")
+	queued.Task.Timeout, after.Task.Timeout = 5*time.Second, 5*time.Second
+	b := runtimeTestSubmit(t, ctx, r, "R", runtimeTestBatch(ModeParallel, NotifyAll, runtimeTestTask(), queued, after))
+	holder := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	c.advance(time.Hour)
+	if len(c.armed) != 0 {
+		t.Fatal("a deadline was armed before the first dispatch")
+	}
+	runtimeTestFinish(t, ctx, r, holder, StateCompleted)
+
+	stopped := make(chan struct{}, 1)
+	timer := runtimeTestReceive(t, ctx, c.armed)
+	if timer.at != time.Hour+5*time.Second {
+		t.Fatalf("deadline %s, want the full budget from the dispatch", timer.at)
+	}
+	attempt := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{stop: func(context.Context) error {
+		stopped <- struct{}{}
+		return nil
+	}})
+	if !attempt.launch.Deadline.Equal(time.Unix(0, int64(timer.at))) {
+		t.Fatalf("launch deadline %s", attempt.launch.Deadline)
+	}
+	c.advance(5 * time.Second)
+	runtimeTestRecord(t, ctx, r, RecordDeadlineExpired, "R.2")
+	runtimeTestReceive(t, ctx, stopped)
+	runtimeTestReceive(t, ctx, c.armed) // The stop's own control timer.
+	if v := runtimeTestView(t, ctx, r, "R.2"); v.State != StateCancelling || v.Cause != CauseTimeout {
+		t.Fatalf("expired leaf %+v", v)
+	}
+	if v := runtimeTestView(t, ctx, r, "R.3"); v.State != StatePending {
+		t.Fatalf("dependent saw the timeout before the leaf stopped: %+v", v)
+	}
+	attempt.report(Result{State: StateCancelled})
+	dependent := runtimeTestReceive(t, ctx, c.armed)
+	if dependent.at != time.Hour+10*time.Second {
+		t.Fatalf("dependent deadline %s, want the full budget after its needs wait", dependent.at)
+	}
+	last := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+	if v := runtimeTestView(t, ctx, r, "R.2"); v.State != StateTimedOut {
+		t.Fatalf("leaf %+v", v)
+	}
+	runtimeTestFinish(t, ctx, r, last, StateCompleted)
+	runtimeTestWait(t, ctx, b)
+	runtimeTestClose(t, ctx, r)
+}
+
+// An adopted continuation arms what is left of the first deadline, never a
+// fresh timeout.
+func TestRuntimeAdoptedLeafKeepsItsDeadline(t *testing.T) {
+	r, e, c, ctx := runtimeTestNew(t, 4, 64, nil)
+	img := adoptTestImage()
+	img.Nodes[3].Park.ProjectionSeq = 65
+	node := &img.Nodes[3]
+	node.State, node.ResumePending = StatePending, true
+	node.Spec = Spec{Task: &TaskSpec{Kind: "controlled", Timeout: 10 * time.Second}}
+	node.Deadline = time.Unix(10, 0)
+	c.advance(7 * time.Second)
+	if err := r.importAdopted(ctx, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CapacityAvailable(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	timer := runtimeTestReceive(t, ctx, c.armed)
+	if timer.at != 10*time.Second {
+		t.Fatalf("continuation deadline %s, want the first one (10s)", timer.at)
+	}
+	attempts := map[ID]*runtimeTestAttempt{}
+	for range 2 {
+		a := runtimeTestReceive(t, ctx, e.starts)
+		a.decision <- runtimeTestDecision{execution: &runtimeTestExecution{}}
+		runtimeTestRecordToken(t, ctx, r, RecordStarted, a.launch.ID, a.launch.Token)
+		attempts[a.launch.ID] = a
+	}
+	if !attempts["ar.3"].launch.Deadline.Equal(node.Deadline) {
+		t.Fatalf("launch deadline %s", attempts["ar.3"].launch.Deadline)
+	}
+	c.advance(3 * time.Second)
+	runtimeTestRecord(t, ctx, r, RecordDeadlineExpired, "ar.3")
+	attempts["ar.3"].report(Result{State: StateCancelled})
+	runtimeTestRecordToken(t, ctx, r, RecordSettled, "ar.3", attempts["ar.3"].launch.Token)
+	if v := runtimeTestView(t, ctx, r, "ar.3"); v.State != StateTimedOut {
+		t.Fatalf("adopted leaf %+v", v)
+	}
+	attempts["ar.4"].report(Result{State: StateCompleted})
+	runtimeTestRecordToken(t, ctx, r, RecordSettled, "ar.4", attempts["ar.4"].launch.Token)
+	runtimeTestClose(t, ctx, r)
+}

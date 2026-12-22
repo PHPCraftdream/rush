@@ -282,7 +282,6 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		})
 	}
 	for _, f := range []struct{ name, field, feature string }{
-		{"timeout", "timeout", "timeout"},
 		{"matrix", "matrix", "matrix"},
 		{"bind", "matrix_bind", "matrix_bind"},
 		{"env", "env", "env"},
@@ -293,8 +292,6 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		t.Run("field-"+f.name, func(t *testing.T) {
 			it := Item{Name: "x", Path: "items[0]"}
 			switch f.field {
-			case "timeout":
-				it.Timeout = true
 			case "matrix":
 				it.Matrix = true
 			case "matrix_bind":

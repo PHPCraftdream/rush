@@ -94,7 +94,6 @@ type Item struct {
 	If         *string
 	Path       string
 	Sequential bool
-	Timeout    bool
 	Matrix     bool
 	MatrixBind bool
 	Env        bool
