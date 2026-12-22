@@ -337,8 +337,9 @@ func WithBatchExactQuestions() Option {
 
 // WithBatchParkResume attaches the park-resume profile to the batch runtime: a
 // question of a batch leaf is stored and the turn ends until it is answered. It
-// refuses asks below the leaf and asks beside other tool calls, so only a
-// process that drives durable batches may set it.
+// refuses asks beside other tool calls (and, under LocalParkResume, asks below
+// the leaf), so only a process that drives durable batches may set it. Under
+// ServedParkResume only leaves of API service sessions park.
 func WithBatchParkResume(profile appbatch.ParkResumeInstall) Option {
 	return func(o *newOptions) { o.batchParkResume = profile }
 }
