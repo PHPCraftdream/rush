@@ -199,6 +199,18 @@ func QuestionActor(ctx context.Context, conn *sql.DB, operator resume.RoutePrinc
 	return operator, nil
 }
 
+// QuestionAnswerable is false only under the served profile, for a waiting
+// question whose step is not parked yet: its row is written before the park.
+func QuestionAnswerable(profile ParkResumeInstall, install *agent.BatchInstall, owner string, q LocalQuestion) bool {
+	if !profile.Enable || !profile.ServiceOwnersOnly || q.Phase != resume.PhaseWaiting {
+		return true
+	}
+	token, terr := resume.ParsePositiveDecimal(q.Token)
+	sequence, serr := resume.ParsePositiveDecimal(q.Sequence)
+	registry := install.ParkResumeRegistry()
+	return terr == nil && serr == nil && registry != nil && registry.Parked(owner, q.RootID, q.NodeID, token, sequence)
+}
+
 // BatchOwnerAnswerExact is BatchActorAnswerExact with the owner session as the
 // actor.
 func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {

@@ -17,7 +17,7 @@ Each token owns one hidden service session (`api-<token id>-<hash>`, origin `api
 | POST | `/batches/{root}/stop` | run | stop the whole root |
 | POST | `/batches/{root}/nodes/{node}/stop` | run | stop one node |
 | POST | `/batches/{root}/nodes/{node}/add` | run | `202` `{ "root_id", "node_id", "added": true }` |
-| POST | `/batches/{root}/nodes/{node}/answer` | run | `202` `{ "node_id", "delivered": true }` |
+| POST | `/batches/{root}/nodes/{node}/answer` | run | `202` `{ "node_id", "delivered" }` |
 
 `POST /tasks` takes `{"prompt": "…", "resume_session_id"?: "…", "timeout_seconds"?: n}` (unknown fields are refused). `POST /batches` takes the external batch schema of `rush batch run` (see `rush batch run --help`) and must be a batch, not a bare task.
 
@@ -69,9 +69,33 @@ Availability is watched vs unwatched. Each submitted root is watched by a server
 
 When a child asks a question, its node shows `awaiting_answer: true` and the `question` text. Answer it with `POST /batches/{root}/nodes/{node}/answer` and `{"text": "…"}`. The answer continues the same node execution; it does not start another one. Answering a node that has no current question is `409`.
 
+### Exact questions
+
+`rush serve` does not switch this on yet: the routes below answer `404` and the text route above behaves as described. A server that stores exact questions pauses the asking step (it frees its execution slot until the answer) and adds three routes:
+
+| Method | Path | Scope | Success |
+|---|---|---|---|
+| GET | `/batches/{root}/questions` | read | `200` `{ "root_id", "questions", "truncated" }` |
+| POST | `/batches/{root}/nodes/{node}/answer-exact` | run | `202` accepted, `200` delivered or replayed |
+| GET | `/batches/{root}/nodes/{node}/answer-exact/{ref}` | read | `200` `{ "state", "delivered", "consumed_revision"? }` |
+
+A question is listed, and its node reports `awaiting_answer`, only once it can be answered: the asking step has to finish pausing first. An item carries `node_id`, `token`, `sequence`, `route_revision`, `question_text`, `options`, `deadline`, `phase` and `actionable`. Answer with `{"token", "sequence", "route_revision", "text"}`, copying the three decimal strings; `?wait=n` (at most 30) waits for the delivery. `delivered` is true only once the node's child has consumed the answer. Repeating the same answer is a `200` with `replayed: true`. An unanswered question fails its step after 24 hours. A server restart ends the batch as interrupted and closes its question.
+
+| Status | Meaning on an answer |
+|---|---|
+| `400` | malformed body, or a number that is not a canonical decimal |
+| `403` | the token lacks `run`, or the question is not routed to it |
+| `404` | unknown or foreign root, node, question or `ref` |
+| `409` | stale identity, not answerable now, expired, step stopping or ended, or a different answer already accepted; the `detail` says which |
+| `413` | body over the limit |
+| `428` | the text carries no question identity |
+| `503` | the answer cannot be taken now |
+
+The text route keeps working there: it answers the node's single waiting question and reports `delivered` from the consumption (it waits for it up to 30 seconds). It sends `Deprecation` and a `Link` header with `rel="successor-version"` naming `answer-exact`. A node holds at most one open question; with none it is `409`.
+
 ## Statuses
 
-`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep; `404` unknown or foreign root/node; `409` no question to answer; `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
+`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep; `404` unknown or foreign root/node; `409` no question to answer (more answer statuses: [Exact questions](#exact-questions)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
 
 ## Not in this version
 

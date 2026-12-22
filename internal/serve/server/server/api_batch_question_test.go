@@ -117,6 +117,10 @@ func TestAPIBatchQuestion_AnswerContinuesExistingIncarnation(t *testing.T) {
 
 	delivered := f.do(t, token, http.MethodPost, answerPath, map[string]any{"text": "8080"})
 	require.Equal(t, http.StatusAccepted, delivered.Status, string(delivered.Body))
+	// Without the exact-questions option the response is the original one.
+	require.Equal(t, `{"node_id":"`+held.ID+`","delivered":true}`+"\n", string(delivered.Body))
+	require.Empty(t, delivered.Header.Get("Deprecation"))
+	require.Empty(t, delivered.Header.Get("Link"))
 
 	done := f.waitBatchDone(t, token, accepted.RootID)
 	require.Equal(t, "completed", done.State, "the same execution continued after the answer")
@@ -743,39 +747,10 @@ func TestAPIBatchParkedQuestion_AnswerResumesAndReportsDelivered(t *testing.T) {
 	token := f.token(t, "park", []string{"read", "run"}, "ask", config.APITokenBinding{})
 	accepted := f.do(t, token, http.MethodPost, "/tasks", map[string]any{"prompt": "ask me something"}).accepted(t)
 	root := accepted.RootID
-	// A parked leaf must not block shutdown when an assertion fails.
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.base+"/api/v1/batches/"+root+"/stop", nil)
-		if err != nil {
-			return
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			_ = resp.Body.Close()
-		}
-	})
+	f.stopOnCleanup(t, token, root)
 
 	client := f.apiClient(t, token)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.NewTimer(40 * time.Second)
-	defer deadline.Stop()
-	var question apiclient.BatchQuestion
-	for question.NodeID == "" {
-		listed, err := client.ListBatchQuestions(clientContext(t), root)
-		require.NoError(t, err)
-		if len(listed.Questions) == 1 {
-			question = listed.Questions[0]
-			break
-		}
-		select {
-		case <-ticker.C:
-		case <-deadline.C:
-			require.FailNow(t, "no question was ever stored", f.diagnostics())
-		}
-	}
+	question := f.waitListed(t, client, root)
 	require.True(t, question.Actionable)
 	require.Equal(t, "waiting_for_answer", question.Phase)
 	var childSession string
@@ -790,21 +765,8 @@ func TestAPIBatchParkedQuestion_AnswerResumesAndReportsDelivered(t *testing.T) {
 	answer := func(text string) map[string]any {
 		return map[string]any{"token": question.Token, "sequence": question.Sequence, "route_revision": question.RouteRevision, "text": text}
 	}
-	// The question is listed before its step is parked, so a 409 is retried.
-	var response batchResponse
-	answerDeadline := time.NewTimer(40 * time.Second)
-	defer answerDeadline.Stop()
-	for {
-		response = f.do(t, token, http.MethodPost, path+"?wait=15", answer("8080"))
-		if response.Status != http.StatusConflict {
-			break
-		}
-		select {
-		case <-ticker.C:
-		case <-answerDeadline.C:
-			require.FailNow(t, "the answer was never accepted", f.diagnostics())
-		}
-	}
+	// A listed question is answerable: one attempt, no retry on 409.
+	response := f.do(t, token, http.MethodPost, path+"?wait=15", answer("8080"))
 	receipt := decodeExactReceipt(t, response, http.StatusOK)
 	require.True(t, receipt.Delivered)
 	require.Greater(t, receipt.ConsumedRevision, int64(0))

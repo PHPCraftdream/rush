@@ -186,6 +186,10 @@ func (c *Client) StopBatch(ctx context.Context, root, node string) (BatchControl
 	return accepted, nil
 }
 
+// BatchNoQuestionDetail is the 409 detail of an answer to a node that has no
+// current question; any other 409 is a stale or conflicting one.
+const BatchNoQuestionDetail = "the node has no current question to answer"
+
 // AnswerBatchQuestion answers the question a node is held on.
 func (c *Client) AnswerBatchQuestion(ctx context.Context, root, node, text string) error {
 	return c.mutateJSON(ctx, http.MethodPost, "/batches/"+url.PathEscape(root)+"/nodes/"+url.PathEscape(node)+"/answer", struct {
