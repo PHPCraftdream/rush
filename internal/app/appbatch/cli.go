@@ -347,7 +347,7 @@ func BatchWaitDurable(p BatchCLIParams, ctx context.Context, owner, root string)
 	if p.BatchInstall().CLIOwner(jobbatch.ID(root)) != owner {
 		return db.BatchNode{}, nil, errors.New("batch CLI: root is not owned by this session")
 	}
-	paused, err := waitRootOrPause(ctx, p, owner, root)
+	paused, err := waitRootOrPause(ctx, p, owner, root, nil)
 	if err != nil || paused != nil {
 		return db.BatchNode{}, paused, err
 	}

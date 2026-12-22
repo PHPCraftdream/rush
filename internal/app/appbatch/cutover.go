@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -432,12 +433,11 @@ type LocalResumeOutcome uint8
 const (
 	LocalResumeFinished LocalResumeOutcome = iota
 	LocalResumePaused
-	LocalResumeExpired
 )
 
 // LocalResumeResult is the typed observation of one ResumeLocalRoot call:
-// finished (nodes/output/status like the batch run result), paused again
-// (the operator's questions) or expired (the gate reconciled the deadlines).
+// finished (nodes/output/status like the batch run result) or paused again
+// (the operator's questions).
 type LocalResumeResult struct {
 	Owner     string
 	Root      string
@@ -451,6 +451,8 @@ type LocalResumeResult struct {
 	Returns   int
 	// Answered: paused, but no question waits any more; only a resume is left.
 	Answered bool
+	// UnusedAnswers: steps whose accepted answer can no longer be delivered.
+	UnusedAnswers []string
 }
 
 // ResumeLocalRoot drives one handed-off durable local root from THIS host:
@@ -547,6 +549,7 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 	if drive.Paused != nil {
 		res = *drive.Paused
 		res.Verdict, res.Returns = drive.Verdict, drive.Returns
+		res.UnusedAnswers = unusedAnswers(ctx, writer, root)
 		return res, nil
 	}
 	nodes, outputs, statuses, rerr := resumeBatchResult(p, ctx, identity.Owner, root)
@@ -556,17 +559,14 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 	res = LocalResumeResult{
 		Owner: identity.Owner, Root: root, State: drive.RootState,
 		Nodes: nodes, Outputs: outputs, Statuses: statuses,
-		Verdict: drive.Verdict, Returns: drive.Returns,
+		Verdict: drive.Verdict, Returns: drive.Returns, UnusedAnswers: unusedAnswers(ctx, writer, root),
 	}
-	switch {
-	case drive.Completed:
+	if drive.Completed {
 		res.Outcome = LocalResumeFinished
 		if relErr := BatchRelease(p, ctx, identity.Owner, root); relErr != nil {
 			return res, resumeRefuse(ResumeReasonUnavailable, relErr)
 		}
-	case drive.Verdict == portable.GateAllExpired:
-		res.Outcome = LocalResumeExpired
-	default:
+	} else {
 		res.Outcome = LocalResumePaused
 	}
 	return res, nil
@@ -580,8 +580,9 @@ const batchPausePollInterval = 200 * time.Millisecond
 // waitRootOrPause waits until the root settles (nil result) or every started
 // unfinished leaf waits for a human answer and no other can start without one.
 // A paused root is handed off and its stored result returned. Queued controls
-// are pumped meanwhile.
-func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string) (*LocalResumeResult, error) {
+// are pumped meanwhile. A resuming process passes its time in now and ends the
+// steps whose question time closes while it waits; nil leaves that to maintenance.
+func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string, now func() int64) (*LocalResumeResult, error) {
 	install := p.BatchInstall()
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -602,6 +603,11 @@ func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string) 
 				return nil, err
 			}
 		case <-pause.C:
+			if now != nil {
+				if _, err := endClosedQuestions(ctx, p, owner, root, now()); err != nil {
+					slog.Debug("app: batch question expiry will be retried", "err", err)
+				}
+			}
 			paused, err := handoffPausedRoot(ctx, p, owner, root)
 			if err != nil || paused != nil {
 				return paused, err

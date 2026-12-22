@@ -513,11 +513,13 @@ type LocalDriveResult struct {
 	Paused *LocalResumeResult
 }
 
-// localDriveState is the per-root drive memory: mutual exclusion and the
-// gate-open latch (the gate runs before the FIRST dispatch only).
+// localDriveState is the per-root drive memory: mutual exclusion, the
+// gate-open latch (the gate runs before the FIRST dispatch only) and the time
+// running on from the gate's observation.
 type localDriveState struct {
 	mu       sync.Mutex
 	gateOpen bool
+	observed func() int64
 }
 
 var (
@@ -537,7 +539,8 @@ func localDriveStateFor(key string) *localDriveState {
 }
 
 // DriveLocalRoot gates one attached root (claimant host time via clock), then
-// enables adopted dispatch, drives every parked live leaf to consumption and,
+// enables adopted dispatch, ends the steps whose question time has closed,
+// drives every other parked live leaf to consumption and,
 // once the root settled, delivers the owner return points. A driven root that
 // pauses again is handed off. Test hooks at the drive_* stages abort on error;
 // errLocalDriveCrash models process death.
@@ -610,22 +613,14 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 			return res, gerr
 		}
 		res.Verdict = verdict
-		if verdict == portable.GateAllExpired {
-			// Dispatch stays disabled and NO timeout policy applies.
-			rs, rerr := localDriveRootState(ctx, writer, owner, root)
-			if rerr != nil {
-				return res, rerr
-			}
-			res.RootState = rs
-			return res, nil
-		}
 		if err := localAttachStage(dir, root, "drive_after_gate"); err != nil {
 			return res, err
 		}
 		if err := install.Runner.EnableAdoptedDispatch(ctx, jobbatch.ID(root)); err != nil {
 			return res, fmt.Errorf("batch drive: enable dispatch: %w", err)
 		}
-		state.gateOpen = true
+		started := time.Now()
+		state.gateOpen, state.observed = true, func() int64 { return now + int64(time.Since(started)/time.Second) }
 		// A never-started leaf that only capacity held back gets no other
 		// event: run the engine's ordinary scheduling pass once.
 		if len(attached.Scope.FreshLeaves) > 0 {
@@ -638,6 +633,13 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	}
 
 	res.Enabled = true
+	if err := localAttachStage(dir, root, "drive_before_expiry"); err != nil {
+		return res, err
+	}
+	ended, err := endClosedQuestions(ctx, p, owner, root, state.observed())
+	if err != nil {
+		return res, fmt.Errorf("batch drive: %w", err)
+	}
 	if err := localAttachStage(dir, root, "drive_before_consume"); err != nil {
 		return res, err
 	}
@@ -649,6 +651,9 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 		ReadImages: readImages,
 	}
 	for _, leaf := range attached.Scope.LiveLeaves {
+		if ended[leaf.NodeID] {
+			continue
+		}
 		ref := resume.QuestionRef{
 			RootID: root, NodeID: leaf.NodeID,
 			Token: leaf.QuestionToken, Sequence: leaf.QuestionSeq,
@@ -693,7 +698,7 @@ func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	}
 	res.RootState = rootState
 	if !rootState.Terminal() && (moved || releaseUntouched) {
-		paused, werr := waitRootOrPause(ctx, p, owner, root)
+		paused, werr := waitRootOrPause(ctx, p, owner, root, state.observed)
 		if werr != nil {
 			return res, fmt.Errorf("batch drive: wait: %w", werr)
 		}
