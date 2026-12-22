@@ -210,6 +210,18 @@ func validatePublishBinding(ctx context.Context, q *db.Queries, ask Ask) (db.Bat
 	return node, nil
 }
 
+// NodeQuestionHighWater is the node's highest question sequence across all its
+// logical tokens: a resumed continuation asks under a new token, and the
+// engine requires the sequence to keep growing.
+func NodeQuestionHighWater(ctx context.Context, q *db.Queries, rootID, nodeID string) (int64, error) {
+	var high int64
+	if err := q.PdbBatchRawQueryRow(ctx, `SELECT COALESCE(MAX(question_seq), 0) FROM batch_questions
+		WHERE root_id = ?1 AND node_id = ?2`, rootID, nodeID).Scan(&high); err != nil {
+		return 0, fmt.Errorf("resume: question high-water: %w", err)
+	}
+	return high, nil
+}
+
 // Publish commits P: the attempt row, the immutable ask at the next monotone
 // sequence, the attempt high-water mark and the ordered work event, together.
 // An identical repeated P for the same (child, assistant message, tool call)
@@ -333,14 +345,18 @@ func PublishTx(ctx context.Context, q *db.Queries, ask Ask) (PublishResult, erro
 	attemptExisted := true
 	if errors.Is(err, sql.ErrNoRows) {
 		attemptExisted = false
+		high, herr := NodeQuestionHighWater(ctx, q, ask.RootID, ask.NodeID)
+		if herr != nil {
+			return PublishResult{}, herr
+		}
 		attempt = db.BatchResumeAttempt{
 			OwnerSessionID: ask.OwnerSessionID, AttemptOrdinal: ask.AttemptOrdinal,
-			BoundChildSessionID: ask.ChildSessionID, LastQuestionSeq: 0,
+			BoundChildSessionID: ask.ChildSessionID, LastQuestionSeq: high,
 		}
 		if err := q.UpsertBatchResumeAttempt(ctx, db.UpsertBatchResumeAttemptParams{
 			RootID: ask.RootID, NodeID: ask.NodeID, OwnerSessionID: ask.OwnerSessionID,
 			LogicalToken: ask.Token, AttemptOrdinal: ask.AttemptOrdinal,
-			BoundChildSessionID: ask.ChildSessionID, LastQuestionSeq: 0, CreatedAt: ask.CreatedAt,
+			BoundChildSessionID: ask.ChildSessionID, LastQuestionSeq: high, CreatedAt: ask.CreatedAt,
 		}); err != nil {
 			return PublishResult{}, err
 		}

@@ -337,6 +337,31 @@ completed:
 	return snapshot.Root, nil
 }
 
+// BatchWaitDurable is BatchWait for a durable root: it also ends when every
+// unfinished leaf waits for a human answer. The root is then handed off and
+// paused carries its stored result.
+func BatchWaitDurable(p BatchCLIParams, ctx context.Context, owner, root string) (db.BatchNode, *LocalResumeResult, error) {
+	if p.BatchInstall() == nil || p.BatchInstall().Runner == nil {
+		return db.BatchNode{}, nil, errors.New("batch runtime unavailable")
+	}
+	if p.BatchInstall().CLIOwner(jobbatch.ID(root)) != owner {
+		return db.BatchNode{}, nil, errors.New("batch CLI: root is not owned by this session")
+	}
+	paused, err := waitRootOrPause(ctx, p, owner, root)
+	if err != nil || paused != nil {
+		return db.BatchNode{}, paused, err
+	}
+	fac, err := NewBatchCLIStore(p)
+	if err != nil {
+		return db.BatchNode{}, nil, err
+	}
+	snapshot, err := fac.Store.Read(ctx, owner, root)
+	if err != nil {
+		return db.BatchNode{}, nil, err
+	}
+	return snapshot.Root, nil, nil
+}
+
 func BatchAdd(p BatchCLIParams, ctx context.Context, root, node string, items []jobbatch.Spec) error {
 	return batchAddRoute(p, ctx, root, node, items, false, true)
 }
