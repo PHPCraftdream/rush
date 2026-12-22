@@ -586,9 +586,13 @@ func validateAutoPurgeOptions(options *Options) error {
 	return nil
 }
 
+// validateMaxConcurrentRuns checks the numeric run and stream limits.
 func validateMaxConcurrentRuns(options *Options) error {
 	if options == nil {
 		return nil
+	}
+	if err := options.ValidateToolInputLimits(); err != nil {
+		return err
 	}
 	if options.MaxConcurrentRuns < 0 {
 		return fmt.Errorf("options.max_concurrent_runs: must be a non-negative integer (got %d)", options.MaxConcurrentRuns)
