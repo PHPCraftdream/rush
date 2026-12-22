@@ -206,15 +206,29 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 			fixture.RootID = durableRoot
 		}
 	}
-	if root == "" {
+	stamped := root != ""
+	if !stamped {
 		root, err = a.BatchSubmitRefUnattended(ctx, sess.ID, spec)
 		if err != nil {
 			return err
 		}
 	}
-	stored, waitErr := a.BatchWait(cmd.Context(), sess.ID, root)
-	if waitErr != nil {
-		return waitErr
+	var stored db.BatchNode
+	if stamped {
+		var paused *appbatch.LocalResumeResult
+		stored, paused, err = a.BatchWaitDurable(cmd.Context(), sess.ID, root)
+		if err == nil && paused != nil {
+			// Handed off: not released, `batch resume` continues it.
+			if err := renderBatchResume(cmd, *paused); err != nil {
+				return err
+			}
+			return batchResumeOutcomeError(*paused)
+		}
+	} else {
+		stored, err = a.BatchWait(cmd.Context(), sess.ID, root)
+	}
+	if err != nil {
+		return err
 	}
 	nodes, outputs, statuses, err := a.BatchResult(cmd.Context(), sess.ID, root)
 	if err != nil {
@@ -736,6 +750,11 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 			return err
 		}
 	}
+	if res.Outcome == appbatch.LocalResumePaused {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "resume with: rush batch resume %s\n", res.Root); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -745,7 +764,11 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 func batchResumeOutcomeError(res appbatch.LocalResumeResult) error {
 	switch res.Outcome {
 	case appbatch.LocalResumePaused:
-		return &batchQuestionsError{reason: "paused: batch " + res.Root + " awaits an answer", code: 6}
+		reason := "paused: batch " + res.Root + " awaits an answer"
+		if res.Answered {
+			reason = "paused: batch " + res.Root + " is answered and awaits resume"
+		}
+		return &batchQuestionsError{reason: reason, code: 6}
 	case appbatch.LocalResumeExpired:
 		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", res.State))
 	}
