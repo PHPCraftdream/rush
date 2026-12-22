@@ -150,7 +150,15 @@ rush batch resume <root-id>        # exit 0 when completed, 6 when a question wa
 - Only a task's own agent can ask, at delegation depth 1, with a step that calls nothing else, and only if it has `ask_question`; a configured `worker` model gives it, the read-only task agent lacks it.
 - No model turn of the owner session starts for a question or a completion of a durable batch.
 - Exit codes: 3 denied, 6 paused, 7 stale or conflicting question, 8 the batch cannot be saved or resumed (`unavailable: <reason>`, refused before the batch is created).
-- Limits: a custom disk provider or a changed set of tool names refuses a resume; a question expires after 24 hours; a root paused for 7 days is expired by maintenance. There is no writer version fence against older Rush binaries sharing the data directory.
+- Limits: a custom disk provider or a changed set of tool names refuses a resume; a question expires after 24 hours; a root paused for 7 days is expired by maintenance. Older Rush binaries are shut out of the data directory, see [older writers](#older-writers).
+
+### Older writers
+
+An older Rush build would damage durable batches: its dead-host recovery interrupts a paused root, its `sessions inject` and resume actions write into a parked child, its retention and session deletion remove questions and accepted answers (which of these applies depends on its age).
+
+- The transaction that creates the first durable batch of a store renames the initial row of `goose_db_version` (`20261022000001`) to `99999999999999`. Every build that ever opened `rush_store_v1.db` refuses such a store at open, before writing, with `schema diverged: unknown versions [99999999999999] ... pending versions [20261022000001]`. This build reads the renamed row as the initial migration; builds that have the fence share the store as before.
+- A process of an older build that is already running passed that check. A durable run or resume is refused with `writers_incompatible` while its host is alive.
+- A store without a durable batch is not changed, so rolling back stays possible. After the first durable batch it is not, and the fence stays when the batch is purged. To roll back anyway, stop every Rush process and run `UPDATE goose_db_version SET version_id = 20261022000001 WHERE version_id = 99999999999999;`: the older build can then damage whatever durable batches remain.
 
 ## Layout and ownership
 

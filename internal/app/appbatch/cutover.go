@@ -268,7 +268,7 @@ func BatchHostStore(p BatchCLIParams) *sessionhosts.HostStore {
 	if writer == nil {
 		return nil
 	}
-	s := sessionhosts.NewHostStore(writer, p.DataDir(), os.Getpid(), "app")
+	s := sessionhosts.NewHostStore(writer, p.DataDir(), os.Getpid(), appHostLabel)
 	actual, loaded := batchHostStores.LoadOrStore(p.Owner(), s)
 	if loaded {
 		// A concurrent caller won: one store per App.
