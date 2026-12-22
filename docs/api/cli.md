@@ -189,6 +189,10 @@ Print the output of every task node of a batch, or of one node. The wire respons
 
 Answer the question a node is held on. The answer continues the node's existing execution rather than starting another one. Exit 4 when the batch or node is unknown, exit 1 when the node has no current question, exit 7 when the question is stale or conflicting (including one that cannot be answered now), exit 8 when the server cannot take the answer (`503`).
 
+Plain output is `answered NODE` once the node has consumed the answer, otherwise it says that the answer is saved and not delivered. `--json` prints `node_id`, the server's `delivered` and, when the answer can never be delivered, `detail`; that case is exit 8.
+
+- `--token`, `--sequence`, `--route-revision`: the identity of one question, as `rush api batch show ROOT --json` reports it on the node. Give all three (the answer goes to exactly that question, so a late answer cannot reach a newer one of the same node) or none; a partial set is exit 2.
+
 ### rush api runs
 
 Run commands.

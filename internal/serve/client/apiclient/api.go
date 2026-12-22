@@ -190,11 +190,25 @@ func (c *Client) StopBatch(ctx context.Context, root, node string) (BatchControl
 // current question; any other 409 is a stale or conflicting one.
 const BatchNoQuestionDetail = "the node has no current question to answer"
 
+// BatchAnswerLostDetail words an accepted answer whose batch ended with its
+// server process: it is saved and will never be delivered.
+const BatchAnswerLostDetail = "saved, not delivered: the batch cannot be resumed (its process ended and it was not started as resumable)"
+
+// BatchTextAnswer is the reply to a text-only answer. Delivered is false when
+// the server did not see the node consume it.
+type BatchTextAnswer struct {
+	NodeID    string `json:"node_id"`
+	Delivered bool   `json:"delivered"`
+	Detail    string `json:"detail,omitempty"`
+}
+
 // AnswerBatchQuestion answers the question a node is held on.
-func (c *Client) AnswerBatchQuestion(ctx context.Context, root, node, text string) error {
-	return c.mutateJSON(ctx, http.MethodPost, "/batches/"+url.PathEscape(root)+"/nodes/"+url.PathEscape(node)+"/answer", struct {
+func (c *Client) AnswerBatchQuestion(ctx context.Context, root, node, text string) (BatchTextAnswer, error) {
+	var answer BatchTextAnswer
+	err := c.mutateJSON(ctx, http.MethodPost, "/batches/"+url.PathEscape(root)+"/nodes/"+url.PathEscape(node)+"/answer", struct {
 		Text string `json:"text"`
-	}{text}, "", nil)
+	}{text}, "", &answer)
+	return answer, err
 }
 
 // BatchPollInterval is how often WaitBatch reads the root; the API has no long wait for batches.

@@ -314,6 +314,22 @@ func TestLocalInboxCapTruncated(t *testing.T) {
 	require.Error(t, err, "cap must be positive")
 }
 
+// A closed question never takes the place of a waiting one under the cap.
+func TestLocalInboxCapKeepsOpenQuestions(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	seedChild(t, ctx, conn, "n2")
+	seedChild(t, ctx, conn, "n3")
+	closed := publishQuestion(t, ctx, conn, "n2", "call-2", "closed", nil, 0)
+	publishQuestion(t, ctx, conn, "n3", "call-3", "open", nil, 0)
+	_, err := resume.StopQuestion(ctx, conn, closed, 200)
+	require.NoError(t, err)
+	qs, truncated, err := ReadLocalRootQuestions(ctx, conn, localScope(t, "session", "owner"), root, 1)
+	require.NoError(t, err)
+	require.True(t, truncated)
+	require.Len(t, qs, 1)
+	require.Equal(t, "open", qs[0].QuestionText)
+}
+
 // TestLocalInboxDBErrorIsError: a database failure is an error, never an
 // empty inbox.
 func TestLocalInboxDBErrorIsError(t *testing.T) {
