@@ -158,6 +158,10 @@ func attachBatchQuestions(ctx context.Context, a *appPkg.App, snap *batchWorkSna
 		}
 		byNode := make(map[string]appbatch.LocalQuestion, len(questions))
 		for _, q := range questions {
+			// Open questions come first: a closed one must not replace it.
+			if previous, ok := byNode[q.NodeID]; ok && (previous.Phase == resume.PhaseWaiting || previous.Phase == resume.PhaseAnswered) {
+				continue
+			}
 			byNode[q.NodeID] = q
 		}
 		for j := range root.Nodes {

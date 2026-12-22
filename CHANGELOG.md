@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `rush serve` now pauses a REST batch on a sub-agent's question instead of holding its execution slot, and adds `GET /batches/{root}/questions`, `POST .../answer-exact` and its status read. The text-only `.../answer` route keeps working and is deprecated; its `delivered` is true only once the answer was consumed, and `rush api batch answer --json` prints that value. `rush api batch answer` takes `--token --sequence --route-revision`. A server restart does not survive such a batch: it ends as interrupted. See `docs/api/batches.md`.
+
 - Added the opt-in `options.finalization.enabled` config flag for agent finalization of batch agents: when enabled, a batch agent's final answer is drafted first and sealed only once its children finish, reaction debts settle, and there is no cancellation and no open mutation, so clients see "done" only after the seal. Off by default — without the flag behavior is byte-for-byte unchanged; in this sprint the flag is being wired to the runtime in stages, so it does not change behavior yet. Documented in `docs/agent-finalization.md`, schema updated.
 
 - The `rush run --help` long text is organized into labeled sections (roles and models, prompt input, session, sub-agents, output and results, limits and timeouts, hooks, worktree, permissions and MCP) with a per-section flag index; no existing description was dropped, and the per-flag usage strings are unchanged.

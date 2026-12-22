@@ -401,10 +401,15 @@ func (s *APIBatchService) answerHandler() http.HandlerFunc {
 			}
 			delivered = true
 		}
+		detail := ""
+		if parked && !delivered {
+			detail = s.lostAnswerDetail(r.Context(), principal.TokenID, root, node)
+		}
 		WriteAPIResponse(w, r, http.StatusAccepted, struct {
 			NodeID    string `json:"node_id"`
 			Delivered bool   `json:"delivered"`
-		}{node, delivered})
+			Detail    string `json:"detail,omitempty"`
+		}{node, delivered, detail})
 	}
 }
 

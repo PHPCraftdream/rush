@@ -71,19 +71,17 @@ Availability is watched vs unwatched. Each submitted root is watched by a server
 
 ## Questions from a running node
 
-When a child asks a question, its node shows `awaiting_answer: true` and the `question` text. Answer it with `POST /batches/{root}/nodes/{node}/answer` and `{"text": "…"}`. The answer continues the same node execution; it does not start another one. Answering a node that has no current question is `409`.
+When a child asks a question, its node shows `awaiting_answer: true`, the `question` text and the question's `token`, `sequence` and `route_revision`. The delegated agent of a served batch has `ask_question` when a `worker` model is configured; without one it cannot ask.
 
-### Exact questions
-
-`rush serve` does not switch this on yet: the routes below answer `404` and the text route above behaves as described. A server that stores exact questions pauses the asking step (it frees its execution slot until the answer) and adds three routes:
+`rush serve` pauses the asking step: its turn ends and its execution slot is free until the answer, then the same child continues. This applies to a task's own agent asking in a step that calls nothing else (an ask beside other tool calls is refused and the model retries). A question asked deeper, by a sub-agent of a task, is held in the running turn instead and keeps its slot.
 
 | Method | Path | Scope | Success |
 |---|---|---|---|
 | GET | `/batches/{root}/questions` | read | `200` `{ "root_id", "questions", "truncated" }` |
 | POST | `/batches/{root}/nodes/{node}/answer-exact` | run | `202` accepted, `200` delivered or replayed |
-| GET | `/batches/{root}/nodes/{node}/answer-exact/{ref}` | read | `200` `{ "state", "delivered", "consumed_revision"? }` |
+| GET | `/batches/{root}/nodes/{node}/answer-exact/{ref}` | read | `200` `{ "state", "delivered", "consumed_revision"?, "detail"? }` |
 
-A question is listed, and its node reports `awaiting_answer`, only once it can be answered: the asking step has to finish pausing first. An item carries `node_id`, `token`, `sequence`, `route_revision`, `question_text`, `options`, `deadline`, `phase` and `actionable`. Answer with `{"token", "sequence", "route_revision", "text"}`, copying the three decimal strings; `?wait=n` (at most 30) waits for the delivery. `delivered` is true only once the node's child has consumed the answer. Repeating the same answer is a `200` with `replayed: true`. An unanswered question fails its step after 24 hours. A server restart ends the batch as interrupted and closes its question.
+A question is listed, and its node reports `awaiting_answer`, only once it can be answered: the asking step has to finish pausing first. The list holds at most 64 questions of a batch, waiting ones first, so closed ones never push an open one out; `truncated` says there are more. An item carries `node_id`, `token`, `sequence`, `route_revision`, `question_text`, `options`, `deadline`, `phase` and `actionable`. Answer with `{"token", "sequence", "route_revision", "text"}`, copying the three decimal strings; `?wait=n` (at most 30) waits for the delivery. `delivered` is true only once the node's child has consumed the answer. Repeating the same answer is a `200` with `replayed: true`. The step's timeout keeps running while it waits, so an unanswered question fails with its step.
 
 | Status | Meaning on an answer |
 |---|---|
@@ -95,11 +93,15 @@ A question is listed, and its node reports `awaiting_answer`, only once it can b
 | `428` | the text carries no question identity |
 | `503` | the answer cannot be taken now |
 
-The text route keeps working there: it answers the node's single waiting question and reports `delivered` from the consumption (it waits for it up to 30 seconds). It sends `Deprecation` and a `Link` header with `rel="successor-version"` naming `answer-exact`. A node holds at most one open question; with none it is `409`.
+**Restart.** A batch does not survive the server process: it ends as `interrupted` and its questions close. An answer that was accepted and not consumed reports `delivered: false` and `detail: "saved, not delivered: the batch cannot be resumed (its process ended and it was not started as resumable)"` on the status read and on a repeated answer.
+
+### Text-only answer (deprecated)
+
+`POST /batches/{root}/nodes/{node}/answer` with `{"text": "…"}` still works: it answers the node's single waiting question and replies `{ "node_id", "delivered", "detail"? }`, waiting up to 20 seconds for the consumption. It sends `Deprecation` and a `Link` header with `rel="successor-version"` naming `answer-exact`. A node holds at most one open question; with none it is `409`. It names no question, so a late answer can reach a newer question of the same node; use `answer-exact`.
 
 ## Statuses
 
-`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep; `404` unknown or foreign root/node; `409` no question to answer (more answer statuses: [Exact questions](#exact-questions)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
+`400` invalid body, forbidden tool, bad resume target, too many nodes or too deep; `404` unknown or foreign root/node; `409` no question to answer (more answer statuses: [Questions from a running node](#questions-from-a-running-node)); `422` idempotency key reused with another body, or with the same body after the admitted role snapshot changed; `429` capacity (see above); `503` batch service unavailable.
 
 ## Not in this version
 
