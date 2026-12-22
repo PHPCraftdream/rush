@@ -344,8 +344,10 @@ queue add|--timeout||duration|0s
 queue add|--verify-env||stringArray|[]
 queue add|--verify-lock||string|verify
 queue add|--verify-rounds||int|3
+queue add|--verify-row||stringArray|[]
 queue add|--verify-timeout||duration|0s
-queue add|--verify||string|
+queue add|--verify-wrap||string|
+queue add|--verify||stringArray|[]
 queue add|--worktree||string|
 queue add|add
 queue clear|--status||string|
@@ -421,8 +423,10 @@ run|--verbose|v|bool|false
 run|--verify-env||stringArray|[]
 run|--verify-lock||string|verify
 run|--verify-rounds||int|3
+run|--verify-row||stringArray|[]
 run|--verify-timeout||string|20m0s
-run|--verify||string|
+run|--verify-wrap||string|
+run|--verify||stringArray|[]
 run|--wait-quota-reset||bool|false
 run|--worktree||string|
 run|run [prompt...]
@@ -541,6 +545,16 @@ sessions tail|tail <id>
 sessions tree|--depth||int|0
 sessions tree|--json||bool|false
 sessions tree|tree [<root-id>]
+sessions verify|--json||bool|false
+sessions verify|--rounds||int|0
+sessions verify|--verify-env||stringArray|[]
+sessions verify|--verify-lock||string|verify
+sessions verify|--verify-rounds||int|0
+sessions verify|--verify-row||stringArray|[]
+sessions verify|--verify-timeout||string|20m0s
+sessions verify|--verify-wrap||string|
+sessions verify|--verify||stringArray|[]
+sessions verify|verify <session-id>
 sessions watch|--interval||duration|1s
 sessions watch|watch [session-id]
 sessions why|--store||stringSlice|[]

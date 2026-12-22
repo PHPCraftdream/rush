@@ -67,7 +67,8 @@ Companion CLI subcommands for scripting and CI:
   - ` + "`rush sessions`" + `        list / show / delete / reset / last / tail / locks /
                           watch / pick / status / why / jobs / audit / grep /
                           diff / cost / cache / fork / cancel / inject /
-                          tree / gc / expire / purge / kill / reap / compact.
+                          verify / tree / gc / expire / purge / kill / reap /
+                          compact.
   - ` + "`rush queue`" + `           batch task queue — add / list / run / rm / clear / show.
   - ` + "`rush models`" + `          use / list / state / unset / bump / efforts /
                           cache — atom-based model selection with
