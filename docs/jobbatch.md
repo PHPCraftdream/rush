@@ -90,8 +90,9 @@ A process that dies while the asking step continues leaves that step interrupted
 Question controls consult the durable resume ledger before ordinary inject, await, or resume/new-generation actions. Child-addressed controls (model and CLI `sessions inject`, inject_agent with or without interrupt, `resume_session_id`) use exact child scoping, while `await_tasks` uses owner scoping for its own children. A waiting/answered row or an answer without a consumed-message receipt blocks those actions, even if notices are absent or stale; unreadable ledger state refuses. Read-only inspect reports the durable hold as `awaiting_answer`, and finalization treats an outstanding durable question as a held-question pause (unreadable state fails closed before sealing); neither claims to answer it. The exact parked-question answer path and the legacy held-notice bridge when no durable question row exists keep their existing behavior.
 
 The second additive migration (`20261208000002_batch_resume.sql`) installs
-side tables for resumable batch questions; only [durable local
-batches](#durable-local-batches) write them. `batch_resume_attempts`
+side tables for stored batch questions; [durable local
+batches](#durable-local-batches) and the parked questions of `rush serve` and
+`rush web` write them. `batch_resume_attempts`
 keys a logical attempt `(root_id, node_id, logical_token)`; `batch_questions`
 keys each exact ask `Q = (root_id, node_id, logical_token, question_seq)`
 with an immutable ask frame (its `parent_key` scopes export uniqueness to
@@ -115,11 +116,12 @@ repository convention) that drops only these additive tables for a clean
 teardown of the dormant storage; old and logic-table rows
 are untouched by this migration.
 
-## Durable question routes (storage only, dormant)
+## Durable question routes
 
 Migration `20261215000001_batch_question_routes.sql` extends the existing
-question and effect-decision records without enabling a service wake or client
-surface. Each question carries one current assignee and monotonically increasing
+question and effect-decision records. Exact answers are checked against the
+current assignment; forwarding and effect decisions have no client surface.
+Each question carries one current assignee and monotonically increasing
 assignment revision; the route rows retain the traversed ownership hops for
 read authority. Only a reached principal whose current grants still permit
 access may read, while a new answer must match the current assignee and revision.
@@ -136,12 +138,13 @@ first has an immutable receipt. Expiry and accepted-but-unconsumed resume
 failure have separate `question_expired` and `resume_unavailable` receipts.
 An `effect_unknown` decision uses the same route chain and accepts typed defer,
 stop, or a verifiable result reference; plain yes is neither a receipt nor
-permission to retry a command. No dormant route mutation wakes a live runtime.
+permission to retry a command. Neither wakes a live runtime.
 
 ## Continuation authority recheck
 
 A resumed agent start rechecks the frozen continuation before its answer
-receipt (C) is written; only a durable local batch wires the park registry. The
+receipt (C) is written, in a durable local batch and for a parked question of
+`rush serve` and `rush web`. The
 recheck compares the launch identity with the parked entry,
 resolves the pinned registry and delegated tool live, looks the disk binding up
 live, and compares the frozen ceiling with the owner's current role and the
@@ -192,6 +195,7 @@ rush batch resume <root-id>        # exit 0 when completed, 6 when a question wa
 - No model turn of the owner session starts for a question or a completion of a durable batch.
 - Exit codes: 3 denied, 6 paused, 7 stale or conflicting question, 8 the batch cannot be saved or resumed (`unavailable: <reason>`, refused before the batch is created).
 - Limits: a custom disk provider or a changed set of tool names refuses a resume; a question expires 24 hours after it was asked; a root paused for 7 days is expired by maintenance. Older Rush binaries are shut out of the data directory, see [older writers](#older-writers).
+- `rush batch stop` does not end a paused root: it reports a stale control. Answer and `resume` it, or let maintenance expire it.
 - `rush batch show` marks a paused root nobody has resumed as `handed off, not taken` (`handoff` with `since` and `expires_after` in `--json`); its nodes still read as running.
 - A root that keeps an unused answer is never purged by retention. `rush batch stop <root-id> --remove` deletes a finished root with its questions and answers, and prints what it deleted; sessions and their messages are kept. It cannot be undone, never runs by itself, and refuses a live root, a root a running process holds, and a root that still owes a result.
 
@@ -202,6 +206,41 @@ An older Rush build would damage durable batches: its dead-host recovery interru
 - The transaction that creates the first durable batch of a store renames the initial row of `goose_db_version` (`20261022000001`) to `99999999999999`. Every build that ever opened `rush_store_v1.db` refuses such a store at open, before writing, with `schema diverged: unknown versions [99999999999999] ... pending versions [20261022000001]`. This build reads the renamed row as the initial migration; builds that have the fence share the store as before.
 - A process of an older build that is already running passed that check. A durable run or resume is refused with `writers_incompatible` while its host is alive.
 - A store without a durable batch is not changed, so rolling back stays possible. After the first durable batch it is not, and the fence stays when the batch is purged. To roll back anyway, stop every Rush process and run `UPDATE goose_db_version SET version_id = 20261022000001 WHERE version_id = 99999999999999;`: the older build can then damage whatever durable batches remain.
+
+## Rollout and rollback
+
+### Upgrade
+
+1. Stop every Rush process on the data directory, including automatic restarts.
+2. Copy the data directory. This copy is the only way back to exactly the old state.
+3. Start the new build. It applies the pending migrations (`20261208000001` to `20261217000002`) at the first open. They add tables, columns and indexes and change no existing batch, session or message row. A batch that uses none of the new members is stored and run as before.
+
+`rush serve` and `rush web` store a sub-agent's question without any opt-in; a [durable local batch](#durable-local-batches) is chosen per batch.
+
+### What an older build does with the upgraded store
+
+- **After the first durable batch** it refuses the store at open, before writing ([older writers](#older-writers)).
+- **Without one** it opens the store; a build that lacks some of the migrations logs `Database contains unknown migration versions, opening without migrating`. It never resumes a served or web batch and refuses to adopt a root whose definition version it does not know. Its dead-host recovery interrupts live steps as before; a stored question it leaves open is closed by the next maintenance pass of this build.
+- A development build older than the guard on durable questions does not refuse `rush sessions inject` or `resume_session_id` into a child that waits on a stored question. Do not run an older binary against a data directory while a served or web question waits.
+- Releases that use `rush.db` never open `rush_store_v1.db`.
+
+### Rollback
+
+Prefer fixing forward with this build. To go back:
+
+1. Submit no new durable batch (`resumable`, `--questions durable`).
+2. Drain. Answer and `resume` paused durable roots. `rush batch stop` does not end a paused root (it reports a stale control); one nobody resumes is ended by maintenance after 7 days. Stop `rush serve` and `rush web`: their parked steps end interrupted and their questions close, at the latest when this build next starts.
+3. Check what is left. Both queries must return nothing (start `rush serve` again if a stopped server left rows):
+
+   ```sql
+   SELECT root_id, state FROM batch_nodes
+    WHERE node_id = root_id AND state IN ('pending', 'starting', 'running', 'cancelling');
+   SELECT q.root_id, q.node_id, q.phase FROM batch_questions q
+    WHERE q.phase IN ('waiting_for_answer', 'answered');
+   ```
+
+   A finished root that kept an unused answer stays listed until `rush batch stop <root-id> --remove`.
+4. Stop every Rush process. If the store never held a durable batch, start the older build. If it did, either restore the copy from step 2 of the upgrade (work done since is lost), or remove the fence as in [older writers](#older-writers) after removing every durable root (`rush batch stop <root-id> --remove`).
 
 ## Layout and ownership
 
@@ -364,7 +403,7 @@ Each entry expires at `finished_at + 10m` (the exact boundary is expired). It re
 
 The WebUI's Batches view renders the session's structured `session_batch_work` snapshot as an ordered tree of roots and nodes, including state, outcome summaries/references, held questions, and notice selection/delivery state (including delayed or suppressed notices). It refreshes from the server on session load/reconnect or explicit status refresh; the browser store is in-memory only, not local persistence. Incomplete snapshots merge conservatively so they do not erase previously seen work. The server refuses controls outside the owner runtime's supported roots; refusal is not success. Stop expresses cancellation intent, not confirmed termination. Add works only for roots owned by this process's CLI runtime: `App.BatchAdd` refuses model-created roots with the owner-process-only error, surfaced verbatim as a refusal in the UI. A live output stream is not exposed to the server: only retained outcome summary/reference is available. Drain is nonblocking, but currently refused because no public session-scoped drain API exists; the drain button never blocks other UI, and its refusal must not be treated as accepted or completed.
 
-An accepted answer is reported separately from the question. This needs the exact-question option (`app.WithBatchExactQuestions`); `rush web` does not set it, so its Batches view shows a held question's text but has no answer form today. With the option, a snapshot question carries `answer` = `{state, delivered, detail?}`, read the same way as `GET /batches/{root}/nodes/{node}/answer-exact/{ref}`: `delivered` comes only from the consumption receipt. Answered questions of roots that already ended arrive in the top-level `answers` list (searched in the 8 latest answered roots of each session). The view tells apart "Saved, waiting to be delivered", "Resumed" and "Saved, cannot be delivered" (with the server's `detail` when it gives one), and reports a refused answer on the node. Consumption is not pushed to the owner session, so while an answer waits the open Batches view re-reads status every 2 seconds.
+An accepted answer is reported separately from the question. This needs the exact-question option (`app.WithBatchExactQuestions`), which `rush web` sets: a question of a sub-agent of a chat session is stored, its step frees its execution slot, and the Batches view has an answer form. The chat model can answer it too; the first stored answer wins. A restart ends the step as interrupted. With the option, a snapshot question carries `answer` = `{state, delivered, detail?}`, read the same way as `GET /batches/{root}/nodes/{node}/answer-exact/{ref}`: `delivered` comes only from the consumption receipt. Answered questions of roots that already ended arrive in the top-level `answers` list (searched in the 8 latest answered roots of each session). The view tells apart "Saved, waiting to be delivered", "Resumed" and "Saved, cannot be delivered" (with the server's `detail` when it gives one), and reports a refused answer on the node. Consumption is not pushed to the owner session, so while an answer waits the open Batches view re-reads status every 2 seconds.
 
 ## Journal and replay limits
 

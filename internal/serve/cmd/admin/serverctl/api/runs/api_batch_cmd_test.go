@@ -556,6 +556,20 @@ func TestAPICLIBatchAnswerReportsTheServerDelivery(t *testing.T) {
 	}
 }
 
+// Fails if the 428 of a stored question loses its usage exit code and the
+// hint that names the flags.
+func TestAPICLIBatchAnswerWithoutIdentityOnAStoredQuestion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		writeFakeJSON(w, http.StatusPreconditionRequired, `{"type":"about:blank","title":"Precondition Required","status":428,"detail":"the answer text carries no exact question identity"}`)
+	}))
+	t.Cleanup(server.Close)
+	code, _, stderr := runInProcess(t, server.URL, "batch", "answer", "r1", "r1.1", "8080")
+	if code != 2 || !strings.Contains(stderr, "--route-revision") || !strings.Contains(stderr, "rush api batch show r1 --json") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+}
+
 func TestAPICLIBatchAnswerRefusesAPartialIdentity(t *testing.T) {
 	f := newFakeBatchServer(t)
 	code, _, stderr := runBatchInProcess(t, f, "batch", "answer", "r1", "r1.1", "8080", "--token", "1", "--sequence", "1")

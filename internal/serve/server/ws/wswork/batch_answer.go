@@ -131,7 +131,7 @@ type batchWorkSnapshotWire struct {
 
 // BatchQuestionWire is the whitelisted projection of one held exact question
 // attached to a snapshot node (WEB-Q-1). Token, sequence and routeRevision
-// are strings mirroring the REST wire; the client echoes them back verbatim
+// are strings mirroring the REST wire; the client sends them back as numbers
 // on batch_answer.
 type BatchQuestionWire struct {
 	RootID        string   `json:"rootID"`
@@ -317,7 +317,7 @@ func batchAnswerStatus(ctx context.Context, a *appPkg.App, owner, root string, q
 }
 
 // batchAnswerPayload is the inbound batch_answer envelope; token, sequence
-// and routeRevision echo the strings the snapshot question carried.
+// and routeRevision are the numbers of the snapshot question's strings.
 type batchAnswerPayload struct {
 	SessionID     string `json:"sessionID"`
 	RootID        string `json:"rootID"`

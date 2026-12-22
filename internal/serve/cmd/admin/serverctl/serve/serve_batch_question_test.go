@@ -224,6 +224,53 @@ func TestServeBatchParkedQuestion(t *testing.T) {
 	require.Empty(t, status.Detail)
 }
 
+// One served batch holds the logic REST accepts beside a parked question: env,
+// a matrix family, a tolerated failure, a declared timeout and needs/if. Text
+// alone is refused. Fails if the text route answers a stored question (the
+// first answer is then accepted), or a declaration is lost across the park.
+func TestServeBatchParkedQuestionWithLogic(t *testing.T) {
+	f, _, _ := newParkedServe(t)
+	require.NoError(t, os.WriteFile(filepath.Join(f.workspace, "notes.txt"), []byte("alpha-line\nbravo-line\n"), 0o600))
+	token, _, err := config.GlobalAPITokenStore().CreateAPITokenWithBinding("logic", []string{"read", "run"}, "ask", nil,
+		config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"view"}}})
+	require.NoError(t, err)
+	client := parkedClient(t, f.startServe(t), token)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+
+	accepted, err := client.CreateBatch(ctx, json.RawMessage(`{"mode":"parallel","env":{"target":"staging"},"items":[
+		{"id":"scan","matrix":{"lines":[1,2]},"matrix_bind":{"limit":"matrix.lines"},"tool":"view","input":{"file_path":"notes.txt"}},
+		{"id":"missing","continue_on_error":true,"tool":"view","input":{"file_path":"absent.txt"}},
+		{"id":"ask","timeout":"20m","tool":"agent","input":{"prompt":"ASK-PORT"}},
+		{"id":"after","needs":["scan","missing","ask"],"if":"env.target == 'staging' && needs.missing.result == 'completed'","tool":"view","input":{"file_path":"notes.txt"}},
+		{"id":"skip","needs":["ask"],"if":"env.target == 'prod'","tool":"view","input":{"file_path":"notes.txt"}}
+	]}`), "")
+	require.NoError(t, err)
+	root := accepted.RootID
+	question := waitQuestion(t, ctx, client, root, "Which port?", "waiting_for_answer")
+
+	_, err = client.AnswerBatchQuestion(ctx, root, question.NodeID, "8080")
+	var apiErr *apiclient.APIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusPreconditionRequired, apiErr.Status, "%v", err)
+	_, err = client.AnswerBatchQuestionExact(ctx, root, question.NodeID, exactRef(question), "8080")
+	require.NoError(t, err)
+
+	batch := waitTerminal(t, ctx, client, root)
+	require.Equal(t, "completed", batch.State)
+	nodes := map[string][]apiclient.BatchNode{}
+	for _, node := range batch.Nodes {
+		nodes[node.ItemID] = append(nodes[node.ItemID], node)
+	}
+	require.Len(t, nodes["scan"], 2)
+	require.True(t, nodes["missing"][0].Tolerated)
+	require.Equal(t, "skipped", nodes["skip"][0].State)
+	require.Equal(t, "condition_false", nodes["skip"][0].OutcomeCode)
+	require.Equal(t, "completed", nodes["after"][0].State)
+	require.NotNil(t, nodes["ask"][0].Output)
+	require.Contains(t, *nodes["ask"][0].Output, "child finished: 8080")
+}
+
 // A restart is not survived: the batch ends as interrupted, its questions close
 // and an accepted, unused answer says so.
 func TestServeBatchParkedQuestionAcrossRestart(t *testing.T) {
