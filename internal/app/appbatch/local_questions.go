@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	park "github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -508,6 +509,8 @@ type LocalDriveResult struct {
 	Completed bool
 	RootState jobbatch.State
 	Returns   int
+	// Paused is set when the drive handed the paused root off.
+	Paused *LocalResumeResult
 }
 
 // localDriveState is the per-root drive memory: mutual exclusion and the
@@ -535,9 +538,16 @@ func localDriveStateFor(key string) *localDriveState {
 
 // DriveLocalRoot gates one attached root (claimant host time via clock), then
 // enables adopted dispatch, drives every parked live leaf to consumption and,
-// once the root settled, delivers the owner return points. Test hooks at the
-// drive_* stages abort on error; errLocalDriveCrash models process death.
+// once the root settled, delivers the owner return points. A driven root that
+// pauses again is handed off. Test hooks at the drive_* stages abort on error;
+// errLocalDriveCrash models process death.
 func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, clock func() int64) (LocalDriveResult, error) {
+	return driveLocalRoot(ctx, p, owner, root, clock, false)
+}
+
+// driveLocalRoot is DriveLocalRoot; releaseUntouched also hands off a root on
+// which this drive moved no question.
+func driveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, clock func() int64, releaseUntouched bool) (LocalDriveResult, error) {
 	res := LocalDriveResult{Owner: owner, Root: root}
 	install := p.BatchInstall()
 	unavailable := func(detail string) error {
@@ -575,7 +585,14 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	}
 	writer := CutoverWriter(p)
 
-	// Only a root attached on THIS host by THIS runner is drivable.
+	// Per-root serialization for the whole call.
+	dir := DataDirectory(p)
+	state := localDriveStateFor(dir + "\x00" + host + "\x00" + root)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	// Only a root attached on THIS host by THIS runner is drivable. Read under
+	// the drive lock: an earlier drive may have handed the root off.
 	driver := localAttachDriverFor(host)
 	driver.mu.Lock()
 	attached := driver.attached[root]
@@ -584,12 +601,6 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 		attached.Host != host || attached.RunnerID != iRunner || attached.Batch == nil {
 		return res, fmt.Errorf("%w: %s", ErrLocalDriveNotAttached, root)
 	}
-
-	// Per-root serialization for the whole call.
-	dir := DataDirectory(p)
-	state := localDriveStateFor(dir + "\x00" + host + "\x00" + root)
-	state.mu.Lock()
-	defer state.mu.Unlock()
 
 	// Gate before the FIRST dispatch only; the clock is read exactly here.
 	if !state.gateOpen {
@@ -666,9 +677,8 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 		return res, err
 	}
 
-	// Wait only when a continuation is actually in flight: the latest park
-	// image of a live leaf shows the resumed phase and the root is not yet
-	// settled.
+	// Wait when this drive moved a question (or the caller gives the root
+	// back): the root then settles or pauses again.
 	rootState, err := localDriveRootState(ctx, writer, owner, root)
 	if err != nil {
 		return res, err
@@ -677,28 +687,35 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 	if ierr != nil {
 		return res, fmt.Errorf("batch drive: park images: %w", ierr)
 	}
-	latestPhase := map[string]string{}
+	latest := map[string]db.BatchParkImageRow{}
 	for i := range images {
-		latestPhase[images[i].NodeID] = images[i].State.Phase
+		latest[images[i].NodeID] = images[i]
 	}
-	resumed := false
+	moved := false
 	for _, leaf := range attached.Scope.LiveLeaves {
-		if latestPhase[leaf.NodeID] == string(park.PhaseResumed) {
-			resumed = true
+		image := latest[leaf.NodeID]
+		if image.State.Phase != string(park.PhaseWaiting) || image.Seq != leaf.QuestionSeq {
+			moved = true
 			break
 		}
 	}
-	if !rootState.Terminal() && resumed {
-		summary, werr := attached.Batch.Wait(ctx)
+	res.RootState = rootState
+	if !rootState.Terminal() && (moved || releaseUntouched) {
+		paused, werr := waitRootOrPause(ctx, p, owner, root)
 		if werr != nil {
 			return res, fmt.Errorf("batch drive: wait: %w", werr)
 		}
-		res.RootState = summary.State
+		if paused != nil {
+			releaseDrivenRoot(ctx, hs, driver, root, attached.Scope.ChildSessions)
+			res.RootState, res.Paused = paused.State, paused
+			return res, nil
+		}
+		if res.RootState, err = localDriveRootState(ctx, writer, owner, root); err != nil {
+			return res, err
+		}
 		if err := localAttachStage(dir, root, "drive_after_done"); err != nil {
 			return res, err
 		}
-	} else {
-		res.RootState = rootState
 	}
 
 	res.Completed = res.RootState.Terminal()
@@ -713,6 +730,19 @@ func DriveLocalRoot(ctx context.Context, p BatchCLIParams, owner, root string, c
 		}
 	}
 	return res, nil
+}
+
+// releaseDrivenRoot forgets a handed-off root. The child drivers are released
+// so the next host can claim them while this process is still alive.
+func releaseDrivenRoot(ctx context.Context, hs *sessionhosts.HostStore, driver *localAttachHostDriver, root string, children []string) {
+	driver.mu.Lock()
+	delete(driver.attached, root)
+	driver.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	for _, child := range children {
+		_ = hs.ReleaseSessionDriver(ctx, child)
+	}
 }
 
 // localDriveRootState reads the committed root state.

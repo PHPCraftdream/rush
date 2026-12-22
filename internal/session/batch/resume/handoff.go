@@ -73,20 +73,8 @@ func CommitHandoffTx(ctx context.Context, q *db.Queries, h Handoff) (Adoption, e
 	if err := validHandoffInput(h); err != nil {
 		return Adoption{}, err
 	}
-	// Root CAS: the observed root_sequence on the root batch_nodes row is
-	// the fence; zero affected rows means a concurrent writer moved the
-	// root past the caller's snapshot.
-	res, err := q.PdbBatchRawExec(ctx, `UPDATE batch_nodes
-		SET root_sequence = ?1 + 1, updated_at = ?2
-		WHERE node_id = ?3 AND root_id = ?3 AND owner_session_id = ?4
-		  AND host_id = ?5 AND runner_id = ?6 AND root_sequence = ?1`,
-		h.ObservedRevision, h.Now, h.RootID, h.Owner, h.Host, h.Runner)
-	if err != nil {
-		return Adoption{}, fmt.Errorf("resume: handoff root cas: %w", err)
-	}
-	if n, aerr := res.RowsAffected(); aerr != nil || n == 0 {
-		return Adoption{}, fmt.Errorf("resume: root %s at revision %d: %w",
-			h.RootID, h.ObservedRevision, ErrHandoffStale)
+	if err := handoffRootCAS(ctx, q, h); err != nil {
+		return Adoption{}, err
 	}
 	// The portable stamp must exist in the SAME transaction.
 	if _, found, err := ReadRootProfileTx(ctx, q, h.RootID); err != nil {
@@ -122,6 +110,74 @@ func CommitHandoffTx(ctx context.Context, q *db.Queries, h Handoff) (Adoption, e
 		CreatedAt:   h.Now,
 		UpdatedAt:   h.Now,
 	}, nil
+}
+
+// handoffRootCAS fences the observed root_sequence on the root batch_nodes
+// row; zero affected rows means a concurrent writer moved the root past the
+// caller's snapshot.
+func handoffRootCAS(ctx context.Context, q *db.Queries, h Handoff) error {
+	res, err := q.PdbBatchRawExec(ctx, `UPDATE batch_nodes
+		SET root_sequence = ?1 + 1, updated_at = ?2
+		WHERE node_id = ?3 AND root_id = ?3 AND owner_session_id = ?4
+		  AND host_id = ?5 AND runner_id = ?6 AND root_sequence = ?1`,
+		h.ObservedRevision, h.Now, h.RootID, h.Owner, h.Host, h.Runner)
+	if err != nil {
+		return fmt.Errorf("resume: handoff root cas: %w", err)
+	}
+	if n, aerr := res.RowsAffected(); aerr != nil || n == 0 {
+		return fmt.Errorf("resume: root %s at revision %d: %w",
+			h.RootID, h.ObservedRevision, ErrHandoffStale)
+	}
+	return nil
+}
+
+// RootPaused reports, read-only, that a stamped root has live task leaves and
+// every one of them is parked on a question and quiesced.
+func RootPaused(ctx context.Context, conn *sql.DB, rootID, owner string) (bool, error) {
+	if conn == nil {
+		return false, fmt.Errorf("resume: paused read: %w", ErrValidation)
+	}
+	return recoverPortableReads(ctx, db.New(conn), rootID, owner)
+}
+
+// CommitPauseHandoff is the running host's own handoff of a paused root, in
+// one transaction: the root CAS, then RecoverPortableRootTx with h.Host as the
+// only named claimer it may replace. It serves both a root that was never
+// adopted and one this host resumed. ErrHandoffNotPortable means not paused.
+func CommitPauseHandoff(ctx context.Context, conn *sql.DB, h Handoff) error {
+	if err := validHandoffInput(h); err != nil {
+		return err
+	}
+	if conn == nil {
+		return fmt.Errorf("resume: pause handoff: %w", ErrValidation)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("resume: pause handoff begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	q := db.New(tx)
+	if err := handoffRootCAS(ctx, q, h); err != nil {
+		return err
+	}
+	paused, err := recoverPortableReads(ctx, q, h.RootID, h.Owner)
+	if err != nil {
+		return err
+	}
+	if !paused {
+		return fmt.Errorf("resume: root %s is not paused: %w", h.RootID, ErrHandoffNotPortable)
+	}
+	moved, err := RecoverPortableRootTx(ctx, q, h.RootID, h.Owner, h.Host, h.Now)
+	if err != nil {
+		return err
+	}
+	if !moved {
+		return fmt.Errorf("resume: root %s is claimed elsewhere: %w", h.RootID, ErrClaimLost)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("resume: pause handoff commit: %w", err)
+	}
+	return nil
 }
 
 // CommitHandoff is the transactional wrapper of CommitHandoffTx on conn:

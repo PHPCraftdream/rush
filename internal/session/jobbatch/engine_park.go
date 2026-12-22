@@ -642,6 +642,13 @@ func (e *Engine) parkTokenStale(id ID, token uint64) bool {
 	return n != nil && n.park != nil && n.park.Phase == park.PhaseResumed && n.view.Token != token
 }
 
+// parkDriverDone reports a leaf whose Runner attempt never retires by itself:
+// parked on a quiesced question, or settled by the Engine while parked.
+func (e *Engine) parkDriverDone(id ID) bool {
+	n := e.nodes[id]
+	return n != nil && n.park != nil && (n.view.State.Terminal() || n.park.Quiesced && !n.park.Charged)
+}
+
 // parkReleaseIfHeld releases the unit ledger only while the leaf still
 // holds it: a park attempt whose unit Y already returned (uncharged) must
 // not release again, so the mirror stays exact. Legacy leaves (no park

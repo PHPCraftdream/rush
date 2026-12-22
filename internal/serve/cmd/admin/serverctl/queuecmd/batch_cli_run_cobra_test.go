@@ -634,7 +634,13 @@ func TestBatchResumePausedOutputAndExit6(t *testing.T) {
 	var qe *batchQuestionsError
 	require.ErrorAs(t, err, &qe)
 	require.Equal(t, 6, qe.ExitCode())
-	require.Contains(t, qe.Error(), "paused")
+	require.Contains(t, qe.Error(), "awaits an answer")
+	require.Contains(t, out.String(), "resume with: rush batch resume r1")
+	answered := res
+	answered.Questions, answered.Answered = nil, true
+	require.ErrorAs(t, batchResumeOutcomeError(answered), &qe)
+	require.Equal(t, 6, qe.ExitCode())
+	require.Contains(t, qe.Error(), "answered and awaits resume")
 
 	jsonCmd := NewBatchResumeCmd(nil)
 	require.NoError(t, jsonCmd.Flags().Set("json", "true"))
