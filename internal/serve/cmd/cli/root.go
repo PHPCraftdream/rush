@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/serverctl/queuecmd"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/serverctl/serve"
 	settingsctl "github.com/PHPCraftdream/rush/internal/serve/cmd/admin/settings"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/ci"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	journal "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/journal"
 	out "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
@@ -277,6 +278,7 @@ authenticate — it is never transmitted as part of the URL.
 		apiCmd,
 		sessions.NewSessionsCmd(),
 		wait.NewWaitCmd(),
+		ci.NewCICmd(),
 		serveCmd,
 		models.NewModelsCmd(),
 		ping.NewPingCmd(),
