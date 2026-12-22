@@ -312,6 +312,26 @@ queue. These rules follow from that.
   files and regenerate the command-tree golden once, and validate once.
 - **An accepted lane is finished before a new one starts.** Merging and
   cleanup come before launching.
+- **No nested pull requests.** Never keep two open pull requests where one
+  contains the other. On 2026-12-22 three nested ones ran together: their
+  jobs waited 754 job-minutes and ran 572, and the middle one could not be
+  merged once the first had landed. One train is one pull request.
+- **One run for the merge and for the deploy.** The last train before a
+  deploy gets the `full-ci` label before its final push, so the run that
+  validates it is also the full run; no second full run on `main` follows.
+- **A dormant step is done only when the real path reaches it.** A test that
+  replaces the executor, the question's assignee or the tool registry proves
+  everything except what it replaced. An enabling task begins with an
+  end-to-end test through the public entry, written first and failing.
+  LOCAL-Q looked ready to switch on and needed six more fixes because every
+  earlier step was tested with a substitute.
+- **Lanes are written by `sh` sub-agents** (operator's decision of
+  2026-12-22), one worktree each. They write code and tests and do not run
+  or commit them; the orchestrator reads the diff, runs the tests and the
+  one-line mutants, and commits.
+- **The task list shows real execution.** `in_progress` means somebody works
+  on it now. A finished lane waiting for its merge is `completed`; the train
+  task carries the merge. Completed tasks are deleted once merged.
 
 ## Subagents Working on This Repo
 
