@@ -174,54 +174,78 @@ func TestRunLoop_AwaitTasksMaxWaitStartSessionResolution(t *testing.T) {
 	}
 }
 
-// #461: the child's host dies while the parent sleeps. Real dead-host handling
-// leaves no live work and no wake debt, so no Drain ever cancels the max_wait
-// timer. The seeded rows stand in for the delegation executor.
+// #461: the child's host dies while the parent sleeps. The run's own scope
+// check settles the lost root and owes the model one turn that tells it so.
+// Another process's maintenance may settle it first: that leaves no live work
+// and no wake debt, so no Drain ever cancels the max_wait timer. Neither may
+// hold the run until max_wait. The seeded rows stand in for the delegation
+// executor.
 func TestRunLoop_AwaitTasksMaxWait_ChildHostLostReleasesRun(t *testing.T) {
-	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, n int) {
-		switch n {
-		case 1:
-			admissionWriteSSE(w, []string{
-				admissionSSEToolCall("aw", "call_aw", "await_tasks", `{"until":"all","max_wait_seconds":3600}`),
-				admissionSSEStop("aw", "tool_calls"),
+	for _, tc := range []struct {
+		name        string
+		maintenance bool
+		requests    int32
+	}{
+		{"settled by the scope check", false, 2},
+		{"settled by maintenance", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, n int) {
+				switch n {
+				case 1:
+					admissionWriteSSE(w, []string{
+						admissionSSEToolCall("aw", "call_aw", "await_tasks", `{"until":"all","max_wait_seconds":3600}`),
+						admissionSSEStop("aw", "tool_calls"),
+					})
+				default:
+					loopText(w, "x", "the child was lost", 11, 3)
+				}
 			})
-		default:
-			loopText(w, "x", "unexpected", 1, 1)
-		}
-	})
-	ctx, cancel := context.WithTimeout(loopCtx(t), 20*time.Second)
-	defer cancel()
-	const host = "t461-child-host"
-	lock, err := filelock.TryAcquireFileLock(sessionhosts.HostLockPath(h.dataDir, host))
-	require.NoError(t, err)
-	die := sync.OnceValue(lock.Release)
-	t.Cleanup(func() { _ = die() })
-	root, _ := pt2ReserveLiveRoot(t, h.app, h.sessionID, host, "deleg-lost", "agent")
-	_, err = session.NewBatchStore(h.app.DB()).BatchAnnounceStarted(ctx, h.app.Messages, h.sessionID, root,
-		message.CreateMessageParams{
-			Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "started"}},
-			BackgroundJobNotice: true,
+			ctx, cancel := context.WithTimeout(loopCtx(t), 20*time.Second)
+			defer cancel()
+			const host = "t461-child-host"
+			lock, err := filelock.TryAcquireFileLock(sessionhosts.HostLockPath(h.dataDir, host))
+			require.NoError(t, err)
+			die := sync.OnceValue(lock.Release)
+			t.Cleanup(func() { _ = die() })
+			root, _ := pt2ReserveLiveRoot(t, h.app, h.sessionID, host, "deleg-lost", "agent")
+			_, err = session.NewBatchStore(h.app.DB()).BatchAnnounceStarted(ctx, h.app.Messages, h.sessionID, root,
+				message.CreateMessageParams{
+					Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "started"}},
+					BackgroundJobNotice: true,
+				})
+			require.NoError(t, err)
+			h.afterFirstTurn(func() {
+				rows, err := h.app.WakeScheduleStore().ListSchedules(context.Background(), h.sessionID)
+				require.NoError(t, err)
+				require.Len(t, rows, 1, "await_tasks saw the live child and armed max_wait")
+				require.Equal(t, "active", rows[0].State)
+				require.NoError(t, die())
+				if tc.maintenance {
+					out, err := session.NewBatchStore(h.app.DB()).BatchRecoverDeadHost(context.Background(), host,
+						session.BatchSharedHostProbe(h.dataDir))
+					require.NoError(t, err)
+					require.Positive(t, out.Interrupted)
+				}
+			})
+
+			res, _, runErr := h.run(ctx, RunOverrides{})
+
+			require.NoError(t, runErr, "the run must not wait out max_wait for work that is gone")
+			require.NotNil(t, res)
+			require.Equal(t, "end_turn", res.ExitReason)
+			require.EqualValues(t, tc.requests, h.requests.Load())
+			rows, err := h.app.WakeScheduleStore().ListSchedules(context.Background(), h.sessionID)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, "cancelled", rows[0].State, "no timer is left for a later host to fire")
+			if tc.maintenance {
+				require.Contains(t, strings.Join(res.Warnings, "\n"), "max_wait timer(s) cancelled")
+			} else {
+				require.Equal(t, "the child was lost", res.FinalText)
+			}
 		})
-	require.NoError(t, err)
-	h.afterFirstTurn(func() {
-		rows, err := h.app.WakeScheduleStore().ListSchedules(context.Background(), h.sessionID)
-		require.NoError(t, err)
-		require.Len(t, rows, 1, "await_tasks saw the live child and armed max_wait")
-		require.Equal(t, "active", rows[0].State)
-		require.NoError(t, die())
-	})
-
-	res, _, runErr := h.run(ctx, RunOverrides{})
-
-	require.NoError(t, runErr, "the run must not wait out max_wait for work that is gone")
-	require.NotNil(t, res)
-	require.Equal(t, "end_turn", res.ExitReason)
-	require.EqualValues(t, 1, h.requests.Load(), "recovery never wakes a paid turn")
-	rows, err := h.app.WakeScheduleStore().ListSchedules(context.Background(), h.sessionID)
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.Equal(t, "cancelled", rows[0].State, "no timer is left for a later host to fire")
-	require.Contains(t, strings.Join(res.Warnings, "\n"), "max_wait timer(s) cancelled")
+	}
 }
 
 // The child finished but its notice can never be loaded: the launch gate
