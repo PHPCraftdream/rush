@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
+	"github.com/stretchr/testify/require"
 )
 
 // §§3.1.2/4.5: timeout must claim the one-shot result before cancellation
@@ -448,4 +449,97 @@ func TestRuntimeAdoptedLeafKeepsItsDeadline(t *testing.T) {
 	attempts["ar.4"].report(Result{State: StateCompleted})
 	runtimeTestRecordToken(t, ctx, r, RecordSettled, "ar.4", attempts["ar.4"].launch.Token)
 	runtimeTestClose(t, ctx, r)
+}
+
+// A timeout with PauseTimeoutWhenParked counts only outside the park and does
+// not bound the question; without the flag it keeps running through the park.
+func TestRuntimeParkPausesFlaggedTimeoutOnly(t *testing.T) {
+	// park publishes and acknowledges question seq of t.1's current attempt.
+	parkLeaf := func(t *testing.T, ctx context.Context, r *Runner, a *runtimeTestAttempt, seq uint64, done chan struct{}) uint64 {
+		t.Helper()
+		token := runtimeTestView(t, ctx, r, "t.1").Token
+		requireNoParkErr(t, r.parkEvent(ctx, Event{Type: EventParkPublished, Node: "t.1", Token: token, Seq: seq}))
+		waitProcessedParkedCompletion(t, ctx, r, a, done)
+		requireNoParkErr(t, r.parkEvent(ctx, Event{Type: EventParkAcknowledged, Node: "t.1", Token: token, Seq: seq}))
+		return token
+	}
+	answer := func(t *testing.T, ctx context.Context, r *Runner, token, seq uint64) {
+		t.Helper()
+		requireNoParkErr(t, r.parkEvent(ctx, Event{Type: EventAnswerAccepted, Node: "t.1", Token: token, Seq: seq}))
+		requireNoParkErr(t, r.parkEvent(ctx, Event{Type: EventAnswerConsumed, Node: "t.1", Token: token, Seq: seq}))
+	}
+	start := func(t *testing.T, pauses bool) (*Runner, *runtimeTestExecutor, *runtimeTestClock, context.Context, chan struct{}) {
+		t.Helper()
+		done := make(chan struct{}, 8)
+		r, e, c, ctx := runtimeTestNew(t, 1, 64, &runnerRequestHooks{afterMessage: func(m runnerMessage) {
+			if m.kind == runnerCompletion {
+				done <- struct{}{}
+			}
+		}})
+		runtimeTestSubmit(t, ctx, r, "t", OneItem(TaskSpec{Kind: "controlled", Timeout: 5 * time.Second, PauseTimeoutWhenParked: pauses}))
+		return r, e, c, ctx, done
+	}
+	armed := func(timer *runtimeTestTimer) bool {
+		timer.clock.mu.Lock()
+		defer timer.clock.mu.Unlock()
+		return timer.active
+	}
+	remaining := func(c *runtimeTestClock, timer *runtimeTestTimer) time.Duration {
+		return timer.at - time.Duration(c.Now().UnixNano())
+	}
+
+	t.Run("remainder-after-the-answer", func(t *testing.T) {
+		r, e, c, ctx, done := start(t, true)
+		first := runtimeTestReceive(t, ctx, c.armed)
+		a1 := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+		require.True(t, a1.launch.Deadline.IsZero(), "a pausing timeout must not bound the question")
+		c.advance(2 * time.Second)
+		token := parkLeaf(t, ctx, r, a1, 1, done)
+		require.False(t, armed(first), "the timeout kept running while parked")
+		c.advance(time.Hour)
+		require.Equal(t, StateRunning, runtimeTestView(t, ctx, r, "t.1").State)
+		answer(t, ctx, r, token, 1)
+		require.Equal(t, 3*time.Second, remaining(c, runtimeTestReceive(t, ctx, c.armed)))
+
+		// A capacity-refused continuation ran nothing: no timer, same remainder.
+		refused := runtimeTestReceive(t, ctx, e.starts)
+		refused.decision <- runtimeTestDecision{err: &runtimeTestCodeError{capacity: true}}
+		runtimeTestRecord(t, ctx, r, RecordStartRejected, "t.1")
+		require.Empty(t, c.armed, "a blocked paused leaf has no deadline")
+		c.advance(time.Hour)
+		requireNoParkErr(t, r.CapacityAvailable(ctx, ""))
+		require.Equal(t, 3*time.Second, remaining(c, runtimeTestReceive(t, ctx, c.armed)))
+
+		// A second question pauses the remainder again.
+		a2 := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+		require.True(t, a2.launch.Deadline.IsZero())
+		c.advance(time.Second)
+		token = parkLeaf(t, ctx, r, a2, 2, done)
+		c.advance(time.Hour)
+		answer(t, ctx, r, token, 2)
+		require.Equal(t, 2*time.Second, remaining(c, runtimeTestReceive(t, ctx, c.armed)))
+
+		// The remainder is still a limit on execution.
+		a3 := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+		c.advance(2 * time.Second)
+		runtimeTestRecord(t, ctx, r, RecordDeadlineExpired, "t.1")
+		require.Equal(t, "task_deadline", runtimeTestView(t, ctx, r, "t.1").Outcome.Code)
+		runtimeTestFinish(t, ctx, r, a3, StateCompleted)
+		runtimeTestClose(t, ctx, r)
+	})
+
+	t.Run("declared-timeout-runs-while-parked", func(t *testing.T) {
+		r, e, c, ctx, done := start(t, false)
+		first := runtimeTestReceive(t, ctx, c.armed)
+		a1 := runtimeTestAccept(t, ctx, r, e, &runtimeTestExecution{})
+		require.Equal(t, int64(5*time.Second), a1.launch.Deadline.UnixNano())
+		parkLeaf(t, ctx, r, a1, 1, done)
+		require.True(t, armed(first), "a declared timeout stopped at the park")
+		c.advance(5 * time.Second)
+		runtimeTestRecord(t, ctx, r, RecordDeadlineExpired, "t.1")
+		view := runtimeTestView(t, ctx, r, "t.1")
+		require.Equal(t, StateTimedOut, view.State)
+		require.Equal(t, "task_deadline", view.Outcome.Code)
+		runtimeTestClose(t, ctx, r)
+	})
 }
