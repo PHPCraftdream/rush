@@ -529,10 +529,10 @@ func (l *cliLoop) runWaitingInterrupt(messageID string) error {
 		return fmt.Errorf("rush run: interrupt requires the durable run queue")
 	}
 	before := l.sessionUsage()
-	if err := l.host.drainPendingBeforeRun(l.ctx, l.sessionID); err != nil {
+	if err := l.host.drainPendingBeforeRun(l.ctx, l.sessionID, l.errOut()); err != nil {
 		return err
 	}
-	if err := l.host.waitLocalOwnerReleased(l.ctx, l.sessionID); err != nil {
+	if err := l.host.waitLocalOwnerReleased(l.ctx, l.sessionID, l.errOut()); err != nil {
 		return err
 	}
 	msgs, err := l.env.Messages().List(l.ctx, l.sessionID)
