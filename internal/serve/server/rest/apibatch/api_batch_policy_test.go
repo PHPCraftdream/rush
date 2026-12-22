@@ -304,3 +304,33 @@ func TestBatchIntakeDeclaredTimeoutBelowTheCeiling(t *testing.T) {
 	_, err = policy.Normalize(over)
 	require.ErrorContains(t, err, "exceeds the token maximum")
 }
+
+// Matrix rows are ordinary leaves to the token policy: allow-list, node and
+// depth limits and the served item limit. Fails if walk stops visiting a task
+// through toolAllowed, stops counting it, or drops PauseTimeoutWhenParked.
+func TestBatchIntakeMatrixRowsCarryTheServedLimits(t *testing.T) {
+	spec, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(
+		`{"mode":"parallel","items":[{"id":"s","matrix":{"n":[1,2]},"tool":"view","input":{}}]}`), 2)
+	require.NoError(t, err)
+	_, err = (BatchIntakePolicy{}).Normalize(spec)
+	require.ErrorContains(t, err, `"view" is not allowed`)
+
+	policy := BatchIntakePolicy{Tools: []string{"view"}, MaxItemTimeout: time.Hour}
+	out, err := policy.Normalize(spec)
+	require.NoError(t, err)
+	require.Len(t, out.Batch.Items, 2)
+	for _, row := range out.Batch.Items {
+		require.Equal(t, time.Hour, row.Task.Timeout)
+		require.True(t, row.Task.PauseTimeoutWhenParked)
+		name, _, _, ok := jobbatch.LogicMetadata(row)
+		require.True(t, ok)
+		require.Equal(t, "s", name)
+	}
+
+	policy.MaxNodes = 2
+	_, err = policy.Normalize(spec)
+	require.ErrorContains(t, err, "more than 2 nodes")
+	policy.MaxNodes, policy.MaxDepth = 0, 1
+	_, err = policy.Normalize(spec)
+	require.ErrorContains(t, err, "more than 1 levels deep")
+}

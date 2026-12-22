@@ -252,7 +252,7 @@ func ParseBatchExternalSpecJSONWithAgentDepthAndLogic(raw []byte, trusted int) (
 }
 
 func parseBatchExternalSpecJSON(raw []byte, withTrustedDepth bool, trusted int, allowLogic bool) (jobbatch.Spec, error) {
-	// The served entry carries a trusted depth: no answer route or matrix yet.
+	// The served entry carries a trusted depth and has no answer route yet.
 	if err := rejectUnavailableExternalFields(raw, allowLogic, allowLogic && !withTrustedDepth); err != nil {
 		return jobbatch.Spec{}, err
 	}

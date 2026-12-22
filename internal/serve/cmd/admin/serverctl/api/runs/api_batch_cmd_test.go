@@ -334,6 +334,23 @@ func TestAPICLIBatchShowOutputStopAnswer(t *testing.T) {
 	}
 }
 
+// Matrix rows share item_id, so the table names row and values; --json keeps
+// the wire fields. Fails if apiBatchNodeRows stops renaming the row, or the
+// client type drops matrix_values.
+func TestAPICLIBatchShowTellsMatrixRowsApart(t *testing.T) {
+	f := newFakeBatchServer(t, batchJSON("completed", true,
+		taskNodeJSON("r1.1", 1, "completed", `"item_id":"scan","matrix_row":1,"matrix_values":{"lines":1}`),
+		taskNodeJSON("r1.2", 2, "completed", `"item_id":"scan","matrix_row":2,"matrix_values":{"lines":3}`)))
+	code, stdout, stderr := runBatchInProcess(t, f, "batch", "show", "r1")
+	if code != 0 || !strings.Contains(stdout, "ITEM_ID") || !strings.Contains(stdout, `scan#1 {"lines":1}`) || !strings.Contains(stdout, `scan#2 {"lines":3}`) {
+		t.Fatalf("show code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, _ = runBatchInProcess(t, f, "batch", "show", "r1", "--json")
+	if code != 0 || !strings.Contains(stdout, `"item_id":"scan"`) || !strings.Contains(stdout, `"matrix_row":2,"matrix_values":{"lines":3}`) {
+		t.Fatalf("show --json code=%d stdout=%q", code, stdout)
+	}
+}
+
 func TestAPICLIBatchUnknownRootExitsFour(t *testing.T) {
 	f := newFakeBatchServer(t)
 	code, _, _ := runBatchInProcess(t, f, "batch", "show", "ghost")
