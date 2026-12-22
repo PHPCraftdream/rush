@@ -6,6 +6,7 @@ package wtsync
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -298,4 +299,101 @@ func TestSyncGlobRulesAllOrNothingAndFlagPrecedence(t *testing.T) {
 		syncAssertBlob(t, lane, "config/policy.json", "lane side")
 		syncAssertClean(t, lane)
 	})
+}
+
+// syncNamedConflictRepo makes both sides change one file called name.
+func syncNamedConflictRepo(t *testing.T, name string) (main, lane string) {
+	t.Helper()
+	main = makeSyncTestRepo(t)
+	syncWriteFile(t, filepath.Join(main, name), "base\n")
+	syncGit(t, main, "add", "-A")
+	syncGit(t, main, "commit", "-q", "-m", "base file")
+	lane = addSyncWorktree(t, main, "task-a")
+	syncWriteFile(t, filepath.Join(main, name), "main line\n")
+	syncGit(t, main, "commit", "-qam", "main edit")
+	syncWriteFile(t, filepath.Join(lane, name), "lane line\n")
+	syncGit(t, lane, "commit", "-qam", "lane edit")
+	return main, lane
+}
+
+// Git quotes unusual names in its default output; brackets are glob characters.
+func TestSyncStrategiesHandleUnusualNames(t *testing.T) {
+	for _, name := range []string{"файл с пробелом.txt", "[a].txt"} {
+		for _, strategy := range []string{"theirs", "union-lines"} {
+			t.Run(name+" "+strategy, func(t *testing.T) {
+				main, lane := syncNamedConflictRepo(t, name)
+				stdout, _, err := runSync(t, main, "task-a", syncCall{
+					From: "main", FromSet: true, JSON: true, Strategies: []string{"*.txt=" + strategy},
+				})
+				require.NoError(t, err)
+				want := "main line\n"
+				if strategy == "union-lines" {
+					want = "lane line\nmain line\n"
+				}
+				require.Equal(t, want, readSyncFile(t, filepath.Join(lane, name)))
+				require.Contains(t, decodeOneSyncJSON(t, stdout).Files, SyncFile{Path: name, Status: "M"})
+				syncAssertClean(t, lane)
+			})
+		}
+	}
+}
+
+func TestSyncStrategiesOnADeletedSide(t *testing.T) {
+	repo := func(t *testing.T) (main, lane string) {
+		main = makeSyncTestRepo(t)
+		lane = addSyncWorktree(t, main, "task-a")
+		syncGit(t, main, "rm", "-q", "shared.txt")
+		syncGit(t, main, "commit", "-q", "-m", "delete")
+		syncWriteFile(t, filepath.Join(lane, "shared.txt"), "lane line\n")
+		syncGit(t, lane, "commit", "-qam", "lane edit")
+		return main, lane
+	}
+	run := func(t *testing.T, main, strategy string) error {
+		_, _, err := runSync(t, main, "task-a", syncCall{From: "main", FromSet: true, Strategies: []string{"*=" + strategy}})
+		return err
+	}
+	t.Run("theirs deletes", func(t *testing.T) {
+		main, lane := repo(t)
+		require.NoError(t, run(t, main, "theirs"))
+		require.NoFileExists(t, filepath.Join(lane, "shared.txt"))
+		syncAssertClean(t, lane)
+	})
+	t.Run("ours keeps", func(t *testing.T) {
+		main, lane := repo(t)
+		require.NoError(t, run(t, main, "ours"))
+		require.Equal(t, "lane line\n", readSyncFile(t, filepath.Join(lane, "shared.txt")))
+		syncAssertClean(t, lane)
+	})
+	t.Run("a union never brings a deleted file back", func(t *testing.T) {
+		main, lane := repo(t)
+		before := syncFingerprint(t, lane)
+		var conflict *SyncConflictError
+		require.ErrorAs(t, run(t, main, "union-lines"), &conflict)
+		require.Equal(t, before, syncFingerprint(t, lane))
+	})
+}
+
+// The executable bit comes from the side that was taken.
+func TestSyncTheirsKeepsTheFileMode(t *testing.T) {
+	main, lane := syncContentConflictRepo(t)
+	syncGit(t, main, "update-index", "--chmod=+x", "shared.txt")
+	syncGit(t, main, "commit", "-q", "-m", "executable")
+	_, _, err := runSync(t, main, "task-a", syncCall{From: "main", FromSet: true, Strategies: []string{"shared.txt=theirs"}})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(syncGit(t, lane, "ls-tree", "HEAD", "shared.txt"), "100755"))
+}
+
+// A failure after some conflicts were resolved restores the lane.
+func TestSyncFailureInTheMiddleRestoresTheLane(t *testing.T) {
+	main, lane := syncContentConflictRepo(t)
+	hooks := filepath.Join(syncGit(t, main, "rev-parse", "--absolute-git-dir"), "hooks")
+	require.NoError(t, os.MkdirAll(hooks, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	before := syncFingerprint(t, lane)
+	_, _, err := runSync(t, main, "task-a", syncCall{From: "main", FromSet: true, Strategies: []string{"shared.txt=theirs"}})
+	require.ErrorContains(t, err, "the worktree is restored")
+	require.Equal(t, before, syncFingerprint(t, lane))
+	merging, err := mergeInProgress(t.Context(), lane)
+	require.NoError(t, err)
+	require.False(t, merging)
 }

@@ -562,12 +562,12 @@ func TestSyncRefusals(t *testing.T) {
 
 	t.Run("wrong argument count", func(t *testing.T) {
 		for _, args := range [][]string{nil, {"task-a", "extra"}} {
-			cmd := NewSyncCmd()
+			cmd := NewSyncCmd(syncProbe)
 			cmd.SetContext(t.Context())
 			var out, errBuf bytes.Buffer
 			cmd.SetOut(&out)
 			cmd.SetErr(&errBuf)
-			err := runWorktreeSync(cmd, args)
+			err := runWorktreeSync(cmd, args, syncProbe)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "usage: rush worktree sync")
 		}
@@ -575,7 +575,7 @@ func TestSyncRefusals(t *testing.T) {
 }
 
 func TestSyncCommandHelpAndFlags(t *testing.T) {
-	cmd := NewSyncCmd()
+	cmd := NewSyncCmd(syncProbe)
 	for _, tc := range []struct{ name, typ string }{
 		{"from", "string"},
 		{"fetch", "bool"},
@@ -617,4 +617,23 @@ func TestSyncCommandHelpAndFlags(t *testing.T) {
 	} {
 		require.Contains(t, help, want)
 	}
+}
+
+// After a fast-forward HEAD is the base's own commit: a hook's files go into a
+// commit of their own.
+func TestSyncHookAfterFastForwardKeepsTheBaseCommit(t *testing.T) {
+	main := makeSyncTestRepo(t)
+	lane := addSyncWorktree(t, main, "task-a")
+	syncWriteFile(t, filepath.Join(main, "main.txt"), "main\n")
+	syncGit(t, main, "add", "main.txt")
+	syncGit(t, main, "commit", "-q", "-m", "add main.txt")
+	base := syncGit(t, main, "rev-parse", "HEAD")
+	writeSyncProjectConfig(t, main, syncHookConfig(t, map[string]any{
+		"after_sync": []any{syncDebugHook("hook-marker.txt")},
+	}))
+	_, _, err := runSync(t, main, "task-a", syncCall{From: "main", FromSet: true})
+	require.NoError(t, err)
+	require.Equal(t, base, syncGit(t, lane, "rev-parse", "HEAD~1"), "the base commit is not rewritten")
+	require.Equal(t, "ran", syncGit(t, lane, "show", "HEAD:hook-marker.txt"))
+	syncAssertClean(t, lane)
 }

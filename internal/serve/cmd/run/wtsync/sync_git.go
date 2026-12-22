@@ -12,11 +12,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
-	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 )
 
 // WorktreeDirName is the subdirectory of the main checkout holding all
@@ -384,213 +384,65 @@ func isAncestor(ctx context.Context, dir, a, b string) (bool, error) {
 	return true, nil
 }
 
-// readStage reads the blob content of path at the given merge index
-// stage (2 = ours, 3 = theirs) in dir. exists=false means the stage has
-// no entry; an empty blob is exists=true with empty data.
-func readStage(ctx context.Context, dir, path string, stage int) (data []byte, exists bool) {
-	data, err := gitInBytes(ctx, dir, "cat-file", "-p",
-		fmt.Sprintf(":%d:%s", stage, path))
+// readStage reads one index stage of a conflicted path. exists=false means the
+// index has no such stage (that side deleted the file); a git failure is an
+// error, never "deleted".
+func readStage(ctx context.Context, dir, path string, stage int) (data []byte, exists bool, err error) {
+	entries, err := gitInBytes(ctx, dir, "--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path)
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
-	return data, true
+	for _, entry := range strings.Split(string(entries), "\x00") {
+		// "<mode> <object> <stage>\t<path>"
+		meta, name, _ := strings.Cut(entry, "\t")
+		fields := strings.Fields(meta)
+		if name != path || len(fields) != 3 || fields[2] != strconv.Itoa(stage) {
+			continue
+		}
+		data, err = gitInBytes(ctx, dir, "cat-file", "blob", fields[1])
+		return data, err == nil, err
+	}
+	return nil, false, nil
 }
 
-// liveSessionInfo identifies a live session holding a lock for the
-// worktree, which store holds that lock, and the exact command an
-// operator must run to stop it.
-type liveSessionInfo struct {
-	SessionID string
-	// Store identifies which store holds the lock (shared main,
-	// isolated, or legacy local). Shared main and legacy local use
-	// the same bare kill command, so this field is the only way to
-	// distinguish them.
-	Store string
-	// KillCommand is the full `rush sessions kill` command line. It
-	// carries `--data-dir` only for the worktree's isolated store; the
-	// shared main and legacy local stores need no --data-dir.
-	KillCommand string
+// takeSide resolves a conflicted path to one side of the merge as git itself
+// would, so the file mode and symlinks survive.
+func takeSide(ctx context.Context, dir, path, side string, stage int) error {
+	_, exists, err := readStage(ctx, dir, path, stage)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		_, err = GitIn(ctx, dir, "--literal-pathspecs", "rm", "-q", "-f", "--", path)
+		return err
+	}
+	if _, err := GitIn(ctx, dir, "--literal-pathspecs", "checkout", side, "--", path); err != nil {
+		return err
+	}
+	return stageResolved(ctx, dir, path)
 }
 
-// quoteDataPath renders dataDir for pasting into a shell: paths
-// containing a space are double-quoted unless they already contain a
-// double quote, a dollar sign, or a backtick (no escaping is invented
-// for such unsafe paths — they are left plain). Space-free paths keep
-// the unquoted form.
-func quoteDataPath(dataDir string) string {
-	if !strings.Contains(dataDir, " ") {
-		return dataDir
-	}
-	if strings.ContainsAny(dataDir, "`$\"") {
-		return dataDir
-	}
-	return "\"" + dataDir + "\""
-}
-
-// syncLiveSession reports info on a session whose OS-level lock is held
-// right now for this worktree: the slug-named session in the MAIN
-// checkout's shared data directory (<mainRoot>/.rush — a run inside the
-// worktree resolves its data directory there), that slug's isolated
-// store (<mainRoot>/.rush/agent-dbs/<slug>/.rush when it exists), plus
-// EVERY session lock in the worktree's own local <wt>/.rush/locks when
-// that legacy-local store exists. Probing is a real OS lock attempt
-// (TryAcquireSessionLock): busy means live (the session id is returned);
-// a successful acquisition is released immediately (not live); any other
-// error is propagated so callers fail closed. Probing never creates
-// directories or lock files: each store is probed only when its locks
-// directory already exists.
-func syncLiveSession(ctx context.Context, wtPath, mainRoot string) (liveSessionInfo, error) {
-	_ = ctx // Probing uses no git; ctx is kept for signature symmetry.
-
-	// The default naming of `rush run --worktree <slug>` is a session
-	// named after the slug, in the MAIN checkout's shared data dir.
-	probeID := filepath.Base(filepath.Clean(wtPath))
-	mainData := filepath.Join(mainRoot, ".rush")
-	mainHasLocks, err := locksDirExists(mainData)
-	if err != nil {
-		return liveSessionInfo{}, err
-	}
-	if mainHasLocks {
-		lock, err := sessionlock.TryAcquireSessionLock(mainData, probeID)
-		if err != nil {
-			var busy *sessionlock.SessionLockBusyError
-			if !errors.As(err, &busy) {
-				return liveSessionInfo{}, fmt.Errorf("could not probe session lock for %s: %w",
-					probeID, err)
-			}
-			return liveSessionInfo{
-				SessionID:   probeID,
-				Store:       "shared-main",
-				KillCommand: fmt.Sprintf("rush sessions kill %s", probeID),
-			}, nil
-		}
-		if err := lock.Release(); err != nil {
-			return liveSessionInfo{}, fmt.Errorf("could not release probe lock for %s: %w",
-				probeID, err)
-		}
-	}
-
-	// Isolated store (`--isolated-store` run): such a run's data dir
-	// points at <mainRoot>/.rush/agent-dbs/<slug>/.rush, so its slug
-	// lock lives there, not in the shared main store. Only probe when
-	// the store already exists — never create one just to probe.
-	isoData := filepath.Join(mainRoot, ".rush", "agent-dbs", probeID, ".rush")
-	isoHasLocks, err := locksDirExists(isoData)
-	if err != nil {
-		return liveSessionInfo{}, err
-	}
-	if isoHasLocks {
-		lock, err := sessionlock.TryAcquireSessionLock(isoData, probeID)
-		if err != nil {
-			var busy *sessionlock.SessionLockBusyError
-			if !errors.As(err, &busy) {
-				return liveSessionInfo{}, fmt.Errorf("could not probe isolated session "+
-					"lock for %s: %w", probeID, err)
-			}
-			return liveSessionInfo{
-				SessionID: probeID,
-				Store:     "isolated",
-				KillCommand: fmt.Sprintf("rush sessions kill %s --data-dir %s",
-					probeID, quoteDataPath(isoData)),
-			}, nil
-		}
-		if err := lock.Release(); err != nil {
-			return liveSessionInfo{}, fmt.Errorf("could not release isolated probe lock "+
-				"for %s: %w", probeID, err)
-		}
-	}
-
-	// Legacy-local store: probe EVERY enumerated lock stem there.
-	wtData := filepath.Join(wtPath, ".rush")
-	stems, err := lockStems(wtData)
-	if err != nil {
-		return liveSessionInfo{}, err
-	}
-	for _, stem := range stems {
-		lock, err := sessionlock.TryAcquireSessionLock(wtData, stem)
-		if err != nil {
-			var busy *sessionlock.SessionLockBusyError
-			if !errors.As(err, &busy) {
-				return liveSessionInfo{}, fmt.Errorf("could not probe session lock %s: %w",
-					stem, err)
-			}
-			return liveSessionInfo{
-				SessionID:   stem,
-				Store:       "legacy-local",
-				KillCommand: fmt.Sprintf("rush sessions kill %s", stem),
-			}, nil
-		}
-		if err := lock.Release(); err != nil {
-			return liveSessionInfo{}, fmt.Errorf("could not release probe lock %s: %w",
-				stem, err)
-		}
-	}
-	return liveSessionInfo{}, nil
-}
-
-// locksDirExists reports whether dataDir already has a locks directory.
-// A missing data dir or locks dir is not an error — it just means the
-// store was never created and holds no locks.
-func locksDirExists(dataDir string) (bool, error) {
-	_, err := os.Stat(filepath.Join(dataDir, "locks"))
-	switch {
-	case err == nil:
-		return true, nil
-	case os.IsNotExist(err):
-		return false, nil
-	default:
-		return false, fmt.Errorf("could not inspect session locks in %s: %w",
-			filepath.Join(dataDir, "locks"), err)
-	}
-}
-
-// lockStems lists every lock-file stem in dataDir's locks directory. A
-// missing data dir or locks dir simply means "no locks"; a data dir copy
-// that exists but has no locks is fine too.
-func lockStems(dataDir string) ([]string, error) {
-	hasLocks, err := locksDirExists(dataDir)
-	if err != nil {
-		return nil, err
-	}
-	if !hasLocks {
-		return nil, nil
-	}
-	locksDir := filepath.Join(dataDir, "locks")
-	matches, err := filepath.Glob(filepath.Join(locksDir, "session-*.lock"))
-	if err != nil {
-		return nil, fmt.Errorf("could not glob session locks in %s: %w",
-			locksDir, err)
-	}
-	stems := make([]string, 0, len(matches))
-	for _, path := range matches {
-		base := filepath.Base(path)
-		stem := strings.TrimSuffix(strings.TrimPrefix(base, "session-"), ".lock")
-		stems = append(stems, stem)
-	}
-	return stems, nil
+// isMergeCommit reports whether HEAD in dir has a second parent.
+func isMergeCommit(ctx context.Context, dir string) (bool, error) {
+	parents, err := GitIn(ctx, dir, "rev-list", "--parents", "-n", "1", "HEAD")
+	return len(strings.Fields(parents)) > 2, err
 }
 
 // syncNameStatus runs `git diff --name-status <from> <to>` in dir and
 // parses each record into a SyncFile. Rename/copy records keep both
 // paths as "old -> new". The result is never nil.
 func syncNameStatus(ctx context.Context, dir, from, to string) []SyncFile {
-	out, err := GitIn(ctx, dir, "diff", "--name-status", from, to)
+	out, err := gitInBytes(ctx, dir, "diff", "--name-status", "-z", from, to)
 	if err != nil {
 		return []SyncFile{}
 	}
 	files := make([]SyncFile, 0, 8)
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Split(line, "\t")
-		status := fields[0]
-		path := ""
-		if len(fields) >= 3 && (strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C")) {
-			path = fields[1] + " -> " + fields[2]
-		} else if len(fields) >= 2 {
-			path = fields[1]
+	fields := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		status, path := fields[i], fields[i+1]
+		if (strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C")) && i+2 < len(fields) {
+			path += " -> " + fields[i+2]
+			i++
 		}
 		files = append(files, SyncFile{Path: path, Status: status})
 	}
@@ -620,7 +472,7 @@ func hasStagedChanges(ctx context.Context, dir string) (bool, error) {
 // stageGitPaths stages each path in dir with `git add -A -- <path>`.
 func stageGitPaths(ctx context.Context, dir string, paths []string) error {
 	for _, path := range paths {
-		if _, err := GitIn(ctx, dir, "add", "-A", "--", path); err != nil {
+		if _, err := GitIn(ctx, dir, "--literal-pathspecs", "add", "-A", "--", path); err != nil {
 			return fmt.Errorf("failed to stage %s in %s: %w", path, dir, err)
 		}
 	}
