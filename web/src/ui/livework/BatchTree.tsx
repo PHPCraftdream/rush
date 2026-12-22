@@ -18,6 +18,7 @@ import {
   type BatchControlResult,
   type BatchControlTarget,
 } from "./batchControl/batchControls";
+import { startBatchPoll } from "./batchControl/startBatchPoll";
 import { BatchQuestionForm, type QuestionAnswerPayload } from "./BatchQuestionForm";
 import type { BatchQuestion, BatchWorkRoot, BatchWorkSnapshot } from "../../domain/types";
 
@@ -30,9 +31,6 @@ const EMPTY_ROOTS: TReadonly<BatchWorkRoot[]> = [];
 
 /** Shared empty list of answers of ended roots. */
 const EMPTY_ANSWERS: TReadonly<BatchQuestion[]> = [];
-
-/** How often the status is re-read while an answer waits for its receipt. */
-const DELIVERY_POLL_MS = 2000;
 
 /** Refreshes the session's batch snapshot; resolves with it, or null on failure. */
 type RefreshFn = () => Promise<BatchWorkSnapshot | null>;
@@ -424,8 +422,6 @@ export class BatchTree extends AntiHookComponent<IBatchTreeProps, IBatchTreeStat
     (data) => data.bySession[this.props.sessionID]?.lastGood?.answers ?? EMPTY_ANSWERS,
   );
 
-  private pollTimer = 0;
-
   /** Declares the delivery poll, restarted when the waiting state changes. */
   protected useEffects(): void {
     super.useEffects();
@@ -435,33 +431,7 @@ export class BatchTree extends AntiHookComponent<IBatchTreeProps, IBatchTreeStat
   /** Re-reads the status while an answer waits; returns the cleanup. */
   @bind
   protected pollDelivery(): (() => void) | undefined {
-    if (!this.awaitingView()) return undefined;
-    this.pollTimer = window.setInterval(this.onPollTick, DELIVERY_POLL_MS);
-    return this.stopPolling;
-  }
-
-  /** Stops the delivery poll. */
-  @bind
-  protected stopPolling(): void {
-    window.clearInterval(this.pollTimer);
-  }
-
-  /** One quiet re-read: it leaves the shown control message alone. */
-  @bind
-  protected onPollTick(): void {
-    void this.pollStatus();
-  }
-
-  /** Applies a fresh snapshot; a failed read is retried on the next tick. */
-  protected async pollStatus(): Promise<void> {
-    const { sessionID } = this.props;
-    try {
-      const reply = await requestBatchControl("status", { sessionID });
-      const next = reply.payload as BatchWorkSnapshot;
-      if (reply.type === "session_batch_work" && next.sessionID === sessionID) batchWorkCarburetor.applySnapshot(next);
-    } catch {
-      // Offline or slow: the reconnect or the next tick reads again.
-    }
+    return this.awaitingView() ? startBatchPoll(this.props.sessionID) : undefined;
   }
 
   /** Fetches a fresh status snapshot and applies it; resolves with it, or null on failure. */

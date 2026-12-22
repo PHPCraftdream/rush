@@ -10,7 +10,8 @@ Paths: `A` = `internal/agent`, `AB` = `internal/app/appbatch`, `WS` = `internal/
 Add the two options to the `rush web` App with its own park profile: park only asks of a
 top-level chat session's sub-agents, keep the chat model able to answer, first answer wins.
 It is not a flag flip: with `ServedParkResume` nothing would park, with `LocalParkResume` chat
-sessions would never be woken, and four defects below would break what works today.
+sessions would never be woken, and the defects in §7 would break what works today.
+**Implemented (step 2)**; §7 and §9 below are corrected to what the code showed.
 
 ## 1. Today
 
@@ -39,9 +40,11 @@ sessions would never be woken, and four defects below would break what works tod
 - [F] Person and model can race. Both are recorded as the same actor (the owner session). The first
   stored answer wins; a different second text is a conflict, the same text is a replay. [I] The model
   usually wins: it is woken at once. The page then shows "Resumed" without saying who answered.
-- [I] An exact answer does not void the notice, and the route read ignores the row's phase
-  (`BL/held_question.go:196`): after a person answers, `await_tasks` and `inspect_agent` can still
-  report a waiting question. Fix: void the notice in the accept transaction.
+- [F] The exact accept already disarms the question's notice, matched by its full header including
+  the sequence (`sessionbatch/batch_pull.go`, `batchDisarmExactQuestionMarker`), so an answered
+  question stops being reported and a newer one of the same child stays.
+- [F] The model reads the question before the step is parked: an exact answer in that gap is
+  refused as not parked yet, and the refusal says to call again.
 - [F] While a question is open the chat session cannot `await_tasks` or resume that child.
 
 ## 3. Park profile
@@ -99,14 +102,20 @@ service (web starts none) and refused tokens (no scoped tokens) have no web equi
 
 | # | Break | Evidence | Fix |
 |---|---|---|---|
-| B1 | Answer saved, step never runs | `AB/install.go:756` | profile split (§3) |
-| B2 | Delegations of a CLI-provider chat model (claude, codex) fail on continuation: registry id stored as toolset fingerprint | [F] `A/batch_install_bridge.go:62`; [I] effect | `ToolsetFingerprint()` |
-| B3 | Chat model cannot answer | §2 [F] | exact fields, notice and hint text |
-| B4 | Stale "question waiting" after an answer | §2 [I] | void the notice |
-| B5 | Listed before answerable: an early click says "conflict" | [F] `BatchOwnerQuestions` has no filter | apply `BatchQuestionAnswerable` in `WS` |
-| B6 | [I] No push when the step parks; the form may stay absent until Refresh | push marks only the session with a new message | poll while a root is live |
-| B7 | The form is only in the Batches tab | [F] `LiveWorkPanel.tsx:64` | count on the tab |
-| B8 | [I] A refused continuation may read "saved, not delivered" with no reason | detail only for `interrupted` (`WS/batch_answer.go:301`) | detail for failed steps too |
+| B1 | Answer saved, step never runs | [F] driving was tied to `ServiceOwnersOnly` | `Owners` in the profile |
+| B3 | Chat model cannot answer | §2 [F] | exact fields, notice, refusal texts |
+| B5 | Listed before answerable: an early click says "conflict" | [F] `BatchOwnerQuestions` has no filter | `BatchQuestionAnswerable` in `WS` |
+| B6 | No push when the step parks; the form may stay absent until Refresh | [I] push marks only the session with a new message | poll while a sub-agent step is live |
+| B7 | The form is only in the Batches tab | [F] `LiveWorkPanel.tsx` | count on the tab |
+| B8 | A refused continuation reads "saved, not delivered" with no reason | [F] detail only for `interrupted` | detail for every ended step |
+
+Two earlier entries were wrong.
+- B2 (CLI-provider continuation). [F] The CLI bridge advertises only `bash`, `view`, `write`,
+  `glob`, `grep`, `todos` and external MCP tools, and exists only inside a batch leaf. So a
+  CLI-provider chat model has no rush `agent` tool and a CLI-provider sub-agent has no
+  `ask_question`: **with CLI providers no question can arise**. The bridge did store the registry id
+  as the toolset fingerprint; it is fixed, with no user-visible effect.
+- B4 (stale "question waiting"): see §2; nothing to change.
 
 ## Decisions
 
@@ -126,45 +135,31 @@ label, no setting).
 6. **Show who answered?** Recommend not now.
 7. **Setting to turn it off?** Recommend none, as in serve.
 
-## Lanes (one pull request; the option in `root.go` lands last)
+## Lanes (one pull request)
 
-| Lane | Does | Owns | Needs |
-|---|---|---|---|
-| L0 test | failing end-to-end test, one CI run to confirm it fails on "no question" | two new files in `internal/serve/cmd/cli/clie2etest` | - |
-| L1 enable | B1, B2, `WebParkResume`, the two options | `AB/{install,cli}.go`, `internal/app/app.go` (comment), `A/batch_install_bridge.go`, `internal/serve/cmd/cli/root.go` | L0 |
-| L2 model | B3, B4 | `CA`, `BL/held_question.go`, `childagent/question.go`, `session/batch/sessionbatch/batch_control.go` | L0; parallel with L1 |
-| L3 page | B5-B8, decision 5 | `WS/{batch,batch_answer}.go`, `web/src/ui/livework/**` | L0; parallel |
+| Lane | Does | Owns |
+|---|---|---|
+| L0 test | end-to-end tests through `rush web` | `internal/serve/cmd/cli/clie2etest/web_question_*_test.go` |
+| L1 enable | B1, `WebParkResume`, the two options | `AB/{install,cli}.go`, `cmd/cli/root.go` |
+| L2 model | B3 | `CA`, `childagent/question.go`, `batchflow/batch_glue.go` |
+| L3 page | B5-B8, decision 5 | `WS/batch_answer.go`, `web/src/{backend/batch,ui/livework}` |
 
-Room: `CA` 876, `held_question.go` 872, `batch_control.go` 868, `app.go` 868 of 880 lines: compact
-in the same lane. `sessionbatch` is at its file ratchet and `internal/serve/cmd/cli` holds 21 files:
-no new files there. `clie2etest` holds 17.
+## Tests and the change that breaks each
 
-## First test (write first, expect red)
+The end-to-end tests run a real `rush web` child process (reusing `TestExecuteHelperProcess`) and
+talk over its WebSocket. Only the model is fake; what the browser renders is **not** proven by them.
 
-`TestWebBatchQuestionAnsweredByPerson`, a real `rush web` child process. Reuse:
-- process: `TestExecuteHelperProcess` + `cleanExecuteHelperEnv` in `clie2etest` (isolated
-  `RUSH_GLOBAL_*` and HOME); args `web --no-open --port 0 --cwd <workspace>`; URL and token from the
-  stdout banner. On a developer machine the command also writes the token to the clipboard.
-- model: copy `parkedModel` from `serverctl/serve/serve_batch_question_test.go` (that directory is
-  full and serve-only) and add a smart-model branch that calls `agent` with `ASK-PORT`. `rush.json`
-  configures `smart`, `fast` and `worker`.
-- client: gorilla dialer with a bearer header, as `ws_serve_integration_test.go`.
-
-Steps: `create_session`, `send_message`; poll `get_session_batch_work` until a node's question is
-`actionable`; send `batch_answer`; expect `saved`; poll until the answer is `delivered`, the phase
-`consumed` and the root completed with `child finished: 8080`; the model saw two child requests.
-Stop with `shutdown_server`. Only the model is fake; the browser rendering is **not** proven by it.
-
-Breaks it: drop `WithBatchParkResume` (no question); `DrivenAccept` returns nil (never delivered).
-
-| Further test | One-line change that breaks it |
+| Test | One-line change that breaks it |
 |---|---|
-| second ask answered by the chat model (`inspect_agent`, exact `inject_agent`) | restore the `ExactOnly` condition at `CA:226` |
-| after a person's answer `inspect_agent` no longer says awaiting | drop the notice void |
-| kill mid-question, restart: root interrupted, no actionable question | skip question closing in maintenance |
-| CLI-bridge delegation parks and continues (fake `claude` binary) | restore the registry id at `batch_install_bridge.go:62` |
-| `WS` snapshot: not actionable before the step is parked | remove the answerable filter |
-| web unit and mock-browser: tab count, form appears without Refresh | stop the live-root poll |
+| `TestWebBatchQuestionAnsweredByPerson` | drop `WithBatchParkResume` (no form); `DrivenAccept` returns nil (never delivered) |
+| `TestWebBatchQuestionPersonThenModel` | restore the `ExactOnly` condition on `inspect_agent`'s address |
+| `TestWebBatchQuestionRestartInterrupts` | skip the root interrupt in dead-host recovery |
+| `TestInspectAgentReportsStoredQuestionAddressUnderDurableOnlySink` | the same condition |
+| `TestCoordinatorBridgeBindsToStampedInvocation` | store `inv.RegistryID` as the bridge's toolset |
+| `TestBatchWorkSnapshotOffersOnlyParkedQuestion` | remove the answerable filter |
+| `TestBatchWorkSnapshotReportsUnusedAnswer` | keep the detail for `interrupted` only |
+| `batchWork.test.ts` (count, live step) | drop the `complete` check; count any task kind |
+| `batch-controls.spec.ts` (live step) | do not start the live-step poll |
 
 ## Acceptance
 
@@ -176,9 +171,12 @@ Breaks it: drop `WithBatchParkResume` (no question); `DrivenAccept` returns nil 
 5. `run`, `serve`, SDK and nested asks behave as before; their existing tests stay green.
 6. CI green on the exact head; one manual pass in a browser by the operator.
 
+Not covered: nested asks (unchanged code path, existing tests), a model-set step `timeout`, and
+`options.finalization.enabled`, under which the chat turn pauses while a question is open.
+
 ## Riskiest assumption
 
 [I] That a step started by the chat model's `agent` call can be continued in process: the frozen
-checks (registry by id, toolset fingerprint, current roles, `A/disk_provider_capability.go:621`)
-were found tested only for CLI and REST intakes, and B2 is one place where they already cannot pass.
-L0 proves it for an HTTP provider; the CLI-bridge test must prove it for CLI providers.
+checks (registry by id, toolset fingerprint, current roles, `A/disk_provider_capability.go`) were
+found tested only for CLI and REST intakes. The end-to-end tests are the proof, and only for an
+HTTP provider, which is the only kind a question can come from.

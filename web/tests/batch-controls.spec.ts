@@ -372,6 +372,24 @@ test("WEB-Q-1 double click on Answer sends at most one batch_answer frame", asyn
   expect(sentTypes).not.toContain("send_message");
 });
 
+test("a live sub-agent step is re-read, and its question is counted on the tab", async ({ page }) => {
+  await select(page);
+  const request = await waitForWSSend(page, "get_session_batch_work");
+  const running = treePayload();
+  const step = running.roots[1].nodes[0] as Record<string, unknown>;
+  step.taskKind = "agent";
+  delete step.heldQuestion;
+  await sendMockWSMessage(page, { type: "session_batch_work", id: request.id, payload: running });
+  // No push reports that the step parked: the page asks again by itself.
+  const poll = await waitForWSSend(page, "batch_status");
+  const asking = questionPayload();
+  (asking.roots[1].nodes[0] as Record<string, unknown>).taskKind = "agent";
+  await sendMockWSMessage(page, { type: "session_batch_work", id: poll.id, payload: asking });
+  await expect(page.getByTestId("live-work-question-count")).toHaveText("1 to answer");
+  await page.getByTestId("live-work-tab-batches").click();
+  await expect(page.getByRole("textbox", { name: "Answer for leaf" })).toBeVisible();
+});
+
 // ── Delivery of an accepted answer ───────────────────────────────────────────
 
 const LOST_DETAIL =
