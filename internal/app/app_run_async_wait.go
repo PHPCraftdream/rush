@@ -464,7 +464,8 @@ func (l *cliLoop) runTodoNudgeTurn() (*RunResult, *bytes.Buffer, error) {
 
 // Stage 5a: the wake-schedule side of the CLI lifetime (operator decisions,
 // docs/plans/2026-09-24-agent-wakes-and-async-job-control.md sec.5): an
-// ACTIVE once schedule holds the run open (CLIScopeState.OnceWakeOpen ->
+// ACTIVE once schedule (await_tasks' max_wait timer only beside live work)
+// holds the run open (CLIScopeState.OnceWakeOpen ->
 // WorkOpen), an ACTIVE loop schedule never does -- when the loop's scope
 // closes with nothing else open, the session's loop schedules are cancelled
 // so the process cannot be kept alive by, or leave behind, an endless timer.
