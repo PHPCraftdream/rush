@@ -97,7 +97,8 @@ function realWireEffortMaxMessage(): Record<string, any> {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     throw new Error(
       `go wire probe failed — cannot generate the real message_created payload. ` +
-        `Is the Go toolchain available and does internal/serve/server/wire compile?\n${e.stdout ?? ""}\n${e.stderr ?? ""}`,
+        `Is the Go toolchain available and does internal/serve/server/wire compile?\n` +
+        `${e.stdout ?? ""}\n${e.stderr ?? ""}`,
       { cause: err },
     );
   }
