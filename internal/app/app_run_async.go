@@ -15,6 +15,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -45,28 +47,6 @@ var (
 	// bounded by cliLockBusyRetryOverallLimit).
 	cliSetupRetryPause = 500 * time.Millisecond
 )
-
-// flushLoopExit renders final's envelope through output exactly the way the
-// loop's normal "scope closed" exit always did: every exit from the loop --
-// refusal give-up, ctx cancellation, a wait error, a stuck debt, or the
-// ordinary scope-closed end -- flushes a REAL prior turn's terse text or JSON
-// envelope through the SAME path. final == nil is a no-op.
-func flushLoopExit(output io.Writer, mode RunMode, final *RunResult, lastBuffered *bytes.Buffer) error {
-	if final == nil {
-		return nil
-	}
-	switch mode {
-	case RunModeTerse:
-		if _, err := io.Copy(output, lastBuffered); err != nil {
-			return err
-		}
-	case RunModeJSON:
-		if err := json.NewEncoder(output).Encode(final); err != nil {
-			return fmt.Errorf("failed to encode JSON result: %w", err)
-		}
-	}
-	return nil
-}
 
 // loopTotals accumulates what EVERY real turn of one invocation did, so any
 // exit path reports the whole run and not only its last turn: usage, tool
@@ -113,6 +93,14 @@ type cliLoop struct {
 	verifyRoundsRun int // `rush run --verify` state; see verifyCloseStep (app_lifecycle.go)
 	verifyEligible  bool
 	verifyRoundsAll []review.VerifyRound // every round across fix turns (each turn replaces l.final); re-attached by attachVerifyRounds
+
+	// Write-scope enforcement: writeScope is nil when unrestricted;
+	// verifyChanged records paths changed by --verify rounds (excluded
+	// unless deny-matched); scopeViolated marks an already-reported violation.
+	writeScope    *writescope.Scope
+	scopeRevert   bool
+	verifyChanged map[string]bool
+	scopeViolated bool
 
 	// firstSubmitted: the user's own turn was launched (every setup step that
 	// can fail before it had passed). A failure before that ends the run.
@@ -242,7 +230,12 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 				final.Usage.DeltaCostUSD, final.Usage.DeltaTokens, time.Since(started))
 		}
 	}()
+	writeScope, scopeErr := apprun.ResolveWriteScope(env.Config.Config().Permissions, overrides, env.Config.WorkingDir())
+	if scopeErr != nil {
+		return nil, scopeErr
+	}
 	l := &cliLoop{
+		writeScope: writeScope, scopeRevert: overrides.ScopeRevert,
 		env:  env,
 		host: newLoopHost(env), source: source, ctx: ctx, output: output, mode: mode,
 		hideSpinner: hideSpinner, overrides: overrides, turnOverrides: turnOverrides,
@@ -406,6 +399,9 @@ func (l *cliLoop) runReviewerTurn() (*RunResult, *bytes.Buffer, error) {
 // the run keeps its answer (R6C-4), and a cancelled run keeps its last
 // completed answer.
 func (l *cliLoop) closePhase() cliStepResult {
+	if res, ended := l.scopeGuard(); ended {
+		return res
+	}
 	if res, stop := l.verifyCloseStep(); !stop {
 		return res
 	}
@@ -776,15 +772,6 @@ const (
 // waiting on open work" stderr heartbeat (C17 fix): the first line comes when
 // the loop starts waiting, then at most one per interval over the WHOLE run
 // (the cadence is not restarted by a Drain). An `Unknown` host-liveness
-// verdict keeps a session's scope reported open for up to `sessions gc`'s 6h
-// horizon with NO observable signal otherwise. A var so a test can shrink it.
-var cliOpenScopeWaitNoticeInterval = 60 * time.Second
-
-// cliDBErrorRetryOverallLimit bounds the DB-read-error retry loop (C17 fix): a
-// persistent DB failure (disk issue, corruption) was previously retried
-// forever with only a slog.Warn line. A var so a test can shrink it.
-var cliDBErrorRetryOverallLimit = 30 * time.Second
-
 // nextStep implements doc sec.3.5's CLI-loop decision through the
 // coordinator's single CLIScope answer, waiting as long as it must: Owed --
 // run a Drain (the pre-launch caps are checked by the caller); Paced -- wait

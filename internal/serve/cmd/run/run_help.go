@@ -245,7 +245,7 @@ extra runs wait in FIFO order for a slot; the wait is visible on stderr every 60
 bounded by --slot-wait (default 4h; a slot_wait_timeout exit names the holders), and it
 is not counted in --timeout.
 
-A stop refusal exits with code 75 before run setup; exit 124 is used when the process is force-killed after the timeout grace period.
+A stop refusal exits with code 75 before run setup; exit 124 is used when the process is force-killed after the timeout grace period. A write-scope violation exits with code 1 and exit_reason scope_violation.
 A provider 429 that exhausts its retry budget (or a run with
 stream_stall_retries=0 on a 429) exits non-zero (code 1, like other failed
 runs) with exit_reason "rate_limited", additive retry_after_seconds and a
@@ -324,6 +324,58 @@ Flags: --verify, --verify-rounds, --verify-lock, --verify-env, --verify-timeout
                       harness runs the command — the agent never does.
                       Each round is bounded by --verify-timeout (default
                       20m); --verify-env adds KEY=VAL entries.
+
+== Write scope ==
+Flags: --write-scope, --write-deny, --scope-revert; config:
+permissions.run.write_paths, permissions.run.write_deny_paths
+
+  --write-scope <glob>  Restrict file writes for this run to paths matching
+                        the glob (repeatable). Paths are relative to the
+                        worktree root and slash-separated. Glob rules:
+                        '*' matches within one path segment (never '/'),
+                        '?' matches one character in a segment, and '**'
+                        as a whole path segment matches any number of
+                        segments ('src/**' matches 'src' and everything
+                        below it). A trailing '/' means the directory
+                        subtree ('src/' == 'src/**'). With neither scope
+                        nor deny configured nothing changes (default =
+                        unrestricted).
+  --write-deny <glob>   Deny writes to paths matching this glob
+                        (repeatable, same syntax); deny beats
+                        --write-scope, and a bare directory name also
+                        denies everything beneath it.
+  --scope-revert        After a post-run scope violation, restore
+                        violating tracked paths from HEAD and delete
+                        violating untracked paths; a path that already had
+                        uncommitted changes before the run started is
+                        refused and left untouched.
+
+  Config equivalent (rush.json):
+    "permissions": { "run": { "write_paths": ["crates/server/**"],
+      "write_deny_paths": ["crates/server/gen/**"] } }
+  CLI flags are merged with the config lists.
+
+  Layer 1 — file-writing tools refuse BEFORE writing: edit, multiedit,
+  write, delete_files, fs_write, fs_replace, fs_write_lines, fs_delete and
+  download (and every delegated sub-agent inherits the same scope). The
+  tool returns a typed error to the model: "path outside the allowed write
+  scope: <path>; allowed: <globs>" (plus "; denied by: <globs>" for a deny
+  match) and writes nothing. A path whose real location leaves the
+  worktree (symlink escape) is outside every scope. Paths are normalized
+  (slashes, no '..' escapes; case sensitivity follows the platform
+  filesystem).
+
+  Layer 2 — shell-made changes are checked AFTER the run and after every
+  --verify round: the run's changed_files and deleted_files are compared
+  with the masks. On a violation the --json envelope carries
+  exit_reason "scope_violation" and
+  scope_violations: [{"path": "...", "status": "added|modified|deleted|renamed"}],
+  and the run exits with code 1 (the same non-zero code verify_failed
+  uses); the work stays on disk unless --scope-revert is given. With
+  --scope-revert the envelope also carries scope_reverted and
+  scope_revert_refused. Changes made by --verify rounds are excluded from
+  the check by default (e.g. a clippy run rewriting Cargo.lock) unless the
+  path matches a deny glob, which is still checked.
 
 == Git-worktree isolation ==
 Flags: --worktree, --base, --branch; also "rush worktree list" / "rush worktree remove"
@@ -556,4 +608,9 @@ rush run --role smart --worktree "task-a" --json "refactor the parser" \
           > /tmp/out.json 2>/tmp/out.err
 rush worktree list
 rush worktree remove "task-a"
+
+# Restrict writes to one crate; shell changes outside it fail the run
+rush run --role smart --write-scope 'crates/server/**' --write-deny 'crates/server/gen/**' "fix the handler"
+
+# Same via config: permissions.run.write_paths / write_deny_paths
   `

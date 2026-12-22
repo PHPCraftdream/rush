@@ -240,6 +240,16 @@ type RunPermissions struct {
 	// LockWrap opts matching foreground commands into a machine-wide lock.
 	// Background (&) commands and retained sessions are deliberately not wrapped.
 	LockWrap []string `json:"lock_wrap,omitempty" jsonschema:"description=Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies only to foreground commands; background (&) commands and retained sessions are never wrapped.,default=false,example=go build,example=exact:go test ./...,example=glob:go build *"`
+	// WritePaths lists glob patterns, relative to the run's working
+	// directory (slash-separated; '*' matches within one path segment, '?'
+	// matches one character, '**' as a whole segment matches any number of
+	// segments; deny beats scope) of paths the run may write. Empty means
+	// writes are unrestricted.
+	WritePaths []string `json:"write_paths,omitempty" jsonschema:"description=Glob patterns relative to the run's working directory (slash-separated; '*' matches within one path segment, '?' matches one character, '**' as a whole segment matches any number of segments; deny beats scope) of paths the run may write. Empty = unrestricted.,example=src/**"`
+
+	// WriteDenyPaths lists glob patterns (same syntax as write_paths) of
+	// paths the run may never write or change; deny beats write_paths.
+	WriteDenyPaths []string `json:"write_deny_paths,omitempty" jsonschema:"description=Glob patterns (same syntax as write_paths) of paths the run may never write or change; deny beats write_paths.,example=.rush/**"`
 }
 
 type TrailerStyle string

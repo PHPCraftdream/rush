@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -42,6 +43,9 @@ type RunResult struct {
 	//       peak-hours refusal (docs/peak-hours.md §6): a deliberate,
 	//       resumable pause, not a crash; the exit code stays non-zero
 	//       and final_text names the window and the RESUME AT time.
+	//   "scope_violation" (fork-only)                        — write-scope
+	//       enforcement found changed/deleted paths outside the run's
+	//       configured write scope (see scope_violations);
 	//   "rate_limited" (fork-only)                           — provider
 	//       non-quota 429 retry budget exhausted (or retries
 	//       disabled); retry_after_seconds carries the wait before
@@ -159,6 +163,17 @@ type RunResult struct {
 	// the wire) when --verify was not passed — the envelope is then
 	// byte-identical to a run without it. Additive, stable envelope field.
 	Verify []VerifyRound `json:"verify,omitempty"`
+	// ScopeViolations lists the changed/deleted paths outside the run's
+	// configured write scope. Omitted when no scope was configured or the
+	// run stayed inside it. Additive envelope field.
+	ScopeViolations []writescope.Violation `json:"scope_violations,omitempty"`
+	// ScopeReverted lists violating paths restored from HEAD or deleted by
+	// --scope-revert. Omitted when --scope-revert did not run.
+	ScopeReverted []string `json:"scope_reverted,omitempty"`
+	// ScopeRevertRefused lists violating paths --scope-revert refused to
+	// touch (e.g. a path that already had uncommitted changes before the
+	// run). Omitted when empty.
+	ScopeRevertRefused []writescope.RevertRefusal `json:"scope_revert_refused,omitempty"`
 
 	// finalTextWarnings is the subset of Warnings that describes THIS turn's
 	// final_text (empty, truncated, reduced). Not on the wire: the `rush run`

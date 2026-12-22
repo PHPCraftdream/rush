@@ -275,6 +275,10 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 		return nil, fmt.Errorf("invalid hook configuration: %w", err)
 	}
 
+	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
+		return nil, fmt.Errorf("invalid permissions.run write scope: %w", err)
+	}
+
 	// The no-repo walk limits must key on the working directory Load was
 	// given, not the process CWD: an SDK host (sdk.Open +
 	// Options.WorkingDir) runs with its process CWD somewhere else

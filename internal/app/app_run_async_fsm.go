@@ -747,6 +747,9 @@ func (l *cliLoop) finish(err error) (*RunResult, error) {
 	// assigns), so the CLI loop's final envelope always carries the
 	// whole-invocation, in-order list.
 	review.AttachDeletedFiles(reportCtx, l.final, l.env.Sessions(), l.env.Messages(), l.sessionID, l.started)
+	if scopeErr := l.finishScopeGuard(reportCtx); scopeErr != nil && err == nil {
+		err = scopeErr
+	}
 	// last_text: only when final_text is empty (the attach itself skips).
 	review.AttachLastText(reportCtx, l.final, l.env.Messages(), l.sessionID, l.started)
 	l.clearHonouredCancel(l.final, err)

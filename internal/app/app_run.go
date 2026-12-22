@@ -843,3 +843,23 @@ func resolveRunRole(env RunEnv, overrides *RunOverrides) error {
 	overrides.SetRoleContract(contract.Clone())
 	return nil
 }
+
+// attachVerifyRounds re-attaches the accumulated verify rounds to a freshly
+// produced turn result: every turn replaces l.final, so without this only
+// the last round would survive into the envelope (fork patch (verify)).
+// The rounds are copied into the new slice, never aliased, so a later turn
+// cannot mutate them.
+func (l *cliLoop) attachVerifyRounds(result *RunResult) {
+	if result == nil || len(l.verifyRoundsAll) == 0 || result.Verify != nil {
+		return
+	}
+	result.Verify = append(result.Verify, l.verifyRoundsAll...)
+}
+
+func (l *cliLoop) recordVerifyRound(round apprun.VerifyRound) {
+	l.verifyRoundsRun++
+	l.verifyRoundsAll = append(l.verifyRoundsAll, round)
+	if l.final != nil {
+		l.final.Verify = append(l.final.Verify, round)
+	}
+}

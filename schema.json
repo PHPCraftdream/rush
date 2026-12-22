@@ -791,6 +791,26 @@
           },
           "type": "array",
           "description": "Bash command patterns permitted in restricted run mode. Forms: 'cmd args' (word-boundary prefix), 'exact:cmd', 'glob:pat' (only * and ? are special, cross-platform), 'regex:pat'. Every form except regex rejects compound commands (chaining, backgrounding, or substitution), so a permissive pattern cannot smuggle a second command."
+        },
+        "write_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "Glob patterns relative to the run's working directory (slash-separated; '*' matches within one path segment, '?' matches one character, '**' as a whole segment matches any number of segments; deny beats scope) of paths the run may write. Empty = unrestricted.",
+          "examples": [
+            "src/**"
+          ]
+        },
+        "write_deny_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "Glob patterns (same syntax as write_paths) of paths the run may never write or change; deny beats write_paths.",
+          "examples": [
+            ".rush/**"
+          ]
         }
       },
       "additionalProperties": false,

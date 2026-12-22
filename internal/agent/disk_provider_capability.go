@@ -7,13 +7,19 @@ import (
 	"reflect"
 	"sync"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/diskport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	sessionowner "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionowner"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/writescope"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/google/uuid"
@@ -32,6 +38,18 @@ import (
 // Lookup fails closed with ErrDiskProviderUnavailable; a missing binding
 // never falls back to OS disk.
 type diskBindingID string
+
+// providerStreamModel stamps each live provider stream, per fantasy step.
+type providerStreamModel struct {
+	fantasy.LanguageModel
+	stall *drainctl.StallClock
+}
+
+func (m providerStreamModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	m.stall.MarkStreamOpened()
+	diagCtx := codexprovider.WithStreamDiagnostics(ctx, m.stall.RecordStreamEvent, m.stall.RecordWebSocketConnectionAge)
+	return m.LanguageModel.Stream(diagCtx, call)
+}
 
 // diskBindingEntry is one immutable registration: opaque ID, borrowed
 // provider (Rush NEVER closes it), App/host/Runner generation marker, and
@@ -668,4 +686,51 @@ func wireContinuationAuthority(deps *BatchInstallDeps) {
 	deps.AgentDeps.ValidateResumeAuthority = func(ctx context.Context, req batchAgentRunRequest, entry *childagent.ResumeEntry) error {
 		return batchContinuationAuthority(ctx, *deps, req, entry)
 	}
+}
+
+func outputCacheOf(store batchexec.OutputStore) *batchOutputCache {
+	cache, _ := store.(*batchOutputCache)
+	return cache
+}
+
+func diskRegistryOf(reg batchexec.DiskBindingRegistry) *DiskProviderRegistry {
+	m, _ := reg.(*DiskProviderRegistry)
+	return m
+}
+
+// ingressOf recovers the full host BatchWorkIngress from the child port.
+func ingressOf(ing batchexec.WorkIngress) BatchWorkIngress {
+	work, _ := ing.(BatchWorkIngress)
+	return work
+}
+
+// withPolicyWriteScope re-attaches the enclosing run's write scope to a
+// batch leaf's call options. The leaf's runner context is not derived from
+// the caller's, so the serialized spec in the batch policy is the only
+// carrier; a compiled scope replaces (never merges with) any existing one.
+func withPolicyWriteScope(ctx context.Context, policy *batchLeafPolicyContext) context.Context {
+	if policy == nil || policy.WriteScope == nil {
+		return ctx
+	}
+	scope, err := writescope.CompileSpec(policy.WriteScope)
+	if err != nil || scope == nil {
+		return ctx
+	}
+	var opts *CallOptions
+	if existing := callOptionsFrom(ctx); existing != nil {
+		cp := *existing
+		opts = &cp
+	} else {
+		opts = &CallOptions{}
+	}
+	opts.WriteScope = scope
+	return WithCallOptions(ctx, opts)
+}
+
+// promptHash delegates to sessionowner.PromptHash (task #114 pure move:
+// the safe-log prompt hashing helper lives with the durable-enqueue
+// producer; the agent root's orphan-outbox regression test reaches it by
+// the original unexported name).
+func promptHash(prompt string) string {
+	return sessionowner.PromptHash(prompt)
 }
