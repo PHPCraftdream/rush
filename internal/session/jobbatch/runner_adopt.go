@@ -82,6 +82,8 @@ type AdoptedNode struct {
 	// accepted but unconsumed A (Running); phase alone cannot do so.
 	ResumePending bool
 	Announced     bool
+	// Outputs is what a successful producer published.
+	Outputs string
 	// Deadline is when a started leaf's Task.Timeout ends; zero without one.
 	// A continuation arms the remaining time, never a fresh timeout.
 	Deadline time.Time
@@ -521,6 +523,9 @@ func (r *Runner) seedAdopted(image *AdoptedRoot) error {
 				b.OnFail = OnFailStop
 			}
 			t.view.Kind, t.view.Mode, t.view.OnFail, t.view.Notify, t.view.MaxParallel = KindBatch, b.Mode, b.OnFail, b.Notify, b.MaxParallel
+		}
+		if err := t.adoptValues(n); err != nil {
+			return err
 		}
 		switch {
 		case n.State.Terminal(), n.State == StatePending && n.Park == nil:

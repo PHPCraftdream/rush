@@ -21,12 +21,12 @@ import (
 //
 // `matrix` and `matrix_bind` follow the logic gate on the external schema (CLI
 // and served REST), never the typed entry. Only the CLI entries accept
-// `exports_answer`; the served and typed ones have no answer route.
+// `exports_answer`, `outputs` on a task leaf and `inputs` on the root; the
+// served and typed entries reject them as not yet available.
 //
-// Later-lane spellings (outputs,
-// inputs, env, answers) are rejected on BOTH entries with the same typed
-// diagnostic, so a future lane cannot silently start accepting its wire
-// shape through this parser. Duplicate P1 logic members are rejected by a
+// Later-lane spellings (env, answers) are rejected on BOTH entries with the
+// same typed diagnostic, so a future lane cannot silently start accepting its
+// wire shape through this parser. Duplicate P1 logic members are rejected by a
 // bounded byte-level key scan; opaque legacy structural keys keep legacy
 // duplicate semantics. Wrong-case aliases of known members are rejected.
 // `input` payloads stay opaque: only the check that a declared `timeout` has
@@ -210,6 +210,21 @@ func walkExternalLogicNodeMode(raw []byte, path string, allowLogic, typedTask, l
 			}
 			continue // logic.Expand validates the members.
 		}
+		if (key == "inputs" || key == "outputs") && local {
+			code := ""
+			switch trimmed := bytes.TrimSpace(value); {
+			case string(trimmed) == "null":
+				code = "invalid_null"
+			case key == "outputs" && !leaf, key == "inputs" && (leaf || path != ""):
+				code = "invalid_placement"
+			case trimmed[0] != '{':
+				code = "invalid_type"
+			}
+			if code != "" {
+				return true, &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
+			}
+			continue // logic.ParseInputs/ParseOutputs validate the members.
+		}
 		if key == "exports_answer" && local && leaf {
 			code := ""
 			switch string(bytes.TrimSpace(value)) {
@@ -389,7 +404,8 @@ func checkExternalKeySpellings(raw []byte, path string) error {
 		if path != "" {
 			fieldPath = path + "." + k.name
 		}
-		if logicExternalFields[k.name] || k.name == "exports_answer" || k.name == "matrix" || k.name == "matrix_bind" {
+		if logicExternalFields[k.name] || k.name == "exports_answer" || k.name == "matrix" || k.name == "matrix_bind" ||
+			k.name == "inputs" || k.name == "outputs" {
 			if seenLogic[k.name] {
 				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: logicFeature(k.name), Offset: k.off}
 			}
