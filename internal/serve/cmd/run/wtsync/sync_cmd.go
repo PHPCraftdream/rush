@@ -13,7 +13,6 @@ var syncCmd = &cobra.Command{
 	Use:   "sync <slug>",
 	Short: "Sync a rush-managed worktree with its base ref",
 	Args:  cobra.MaximumNArgs(1),
-	RunE:  runWorktreeSync,
 	Long: "Sync the rush-managed worktree <mainRoot>/worktrees/<slug> with its " +
 		"base ref by running a real `git merge --no-edit <from>` inside the lane " +
 		"worktree. Rush never rebases, never resets, never pushes, and never " +
@@ -67,7 +66,8 @@ var syncCmd = &cobra.Command{
 		"  ours          keep the lane side, git stage 2.\n" +
 		"  union-lines   take the lane side's lines first, then the base side's " +
 		"lines, preserving order and dropping duplicate lines (exact match, " +
-		"including blank lines; output newline-terminated).\n" +
+		"including blank lines; output newline-terminated). A file one side " +
+		"deleted stays a conflict for both union strategies.\n" +
 		"  union-blocks  treat blank-line separated blocks as units, lane blocks " +
 		"first then base blocks, dropping duplicate blocks (exact match; blocks " +
 		"joined by one blank line, newline-terminated).\n" +
@@ -142,7 +142,8 @@ var syncCmd = &cobra.Command{
 		"  }\n" +
 		"after_sync is run by this command only after a real successful merge " +
 		"(clean or fully auto-resolved) and never on up_to_date, conflict, or " +
-		"refusal; its staged changes are amended into the merge commit. " +
+		"refusal; its staged changes are amended into the merge commit, or " +
+		"committed separately when the merge was a fast-forward. " +
 		"before_commit is declared, validated (errors name the key, e.g. " +
 		"options.worktree.after_sync[0].cmd or options.worktree.after_sync[0]." +
 		"paths[0]) and documented here, and is run by `rush worktree commit`, " +
@@ -165,8 +166,9 @@ var syncCmdOnce sync.Once
 
 // NewSyncCmd returns a fresh deep copy of the sync command with its flags
 // registered exactly once.
-func NewSyncCmd() *cobra.Command {
+func NewSyncCmd(probe LiveProbe) *cobra.Command {
 	syncCmdOnce.Do(func() {
+		syncCmd.RunE = func(cmd *cobra.Command, args []string) error { return runWorktreeSync(cmd, args, probe) }
 		f := syncCmd.Flags()
 		f.String("from", "", "Base ref to merge into the lane worktree "+
 			"(default: options.worktree.default_base, else origin/main if it "+

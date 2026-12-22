@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,7 +139,7 @@ func runSync(t *testing.T, mainRoot, slug string, c syncCall) (stdout, stderr st
 	require.NoError(t, wdErr)
 	defer func() { _ = os.Chdir(wd) }()
 
-	cmd := NewSyncCmd()
+	cmd := NewSyncCmd(syncProbe)
 	if cmd.Flags().Lookup("cwd") == nil {
 		cmd.Flags().StringP("cwd", "c", "", "")
 	}
@@ -165,7 +166,7 @@ func runSync(t *testing.T, mainRoot, slug string, c syncCall) (stdout, stderr st
 	var out, errBuf bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&errBuf)
-	err = runWorktreeSync(cmd, []string{slug})
+	err = runWorktreeSync(cmd, []string{slug}, syncProbe)
 	return out.String(), errBuf.String(), err
 }
 
@@ -298,4 +299,26 @@ func TestSyncStrategyHelper(t *testing.T) {
 	default:
 		os.Exit(6)
 	}
+}
+
+// syncProbe is a minimal live check: every lock of the main store and of the
+// slug's isolated store.
+func syncProbe(_ context.Context, wtPath, mainRoot string) (string, string, error) {
+	id := filepath.Base(wtPath)
+	for _, dataDir := range []string{
+		filepath.Join(mainRoot, ".rush"),
+		filepath.Join(mainRoot, ".rush", "agent-dbs", id, ".rush"),
+	} {
+		if _, err := os.Stat(filepath.Join(dataDir, "locks")); err != nil {
+			continue
+		}
+		lock, err := sessionlock.TryAcquireSessionLock(dataDir, id)
+		if err != nil {
+			return id, "rush sessions kill " + id, nil
+		}
+		if err := lock.Release(); err != nil {
+			return "", "", err
+		}
+	}
+	return "", "", nil
 }

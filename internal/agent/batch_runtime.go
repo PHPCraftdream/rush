@@ -227,7 +227,18 @@ func (c *installedBatchModelControl) modelAccess() modelcontrol.Access {
 	if c.live != nil {
 		live = c.live
 	}
-	return modelcontrol.NewAccess(store, live, c.sessions, c.runner, c.outputCache.ReadWithMetadata, c.host, c.runnerID)
+	access := modelcontrol.NewAccess(store, live, c.sessions, c.runner, c.outputCache.ReadWithMetadata, c.host, c.runnerID)
+	if c.store != nil && c.live != nil && c.live.DataDir != "" && c.live.ProbeHost != nil {
+		dir, probe, st := c.live.DataDir, c.live.ProbeHost, c.store
+		access.HostStatus = func(host string) (sessionhosts.HostLockStatus, error) { return probe(dir, host) }
+		access.SettleDeadHostRoot = func(ctx context.Context, owner, root string) (bool, error) {
+			out, err := st.BatchSettleDeadHostRoot(ctx, owner, root, func(host string) (sessionhosts.HostLockStatus, error) {
+				return probe(dir, host)
+			}, true)
+			return out.Interrupted > 0 || out.DeletedRoots > 0, err
+		}
+	}
+	return access
 }
 
 func (c *installedBatchModelControl) StatusNode(ctx context.Context, caller, root, node string) (any, error) {
@@ -598,22 +609,6 @@ func (s *batchAgentScope) deliverWithCommit(msg batchinst.AgentInjectMessage, co
 	return s.state.DeliverWithCommit(msg, commit)
 }
 
-// Scope-time batch recovery budgets (H4 W2, review item 1c): ONE total
-// recovery budget and at most ONE candidate root attempt per scope call.
-// On budget exhaustion or any failure the caller's answer stays
-// conservatively live; the App-owned background maintenance pass
-// (internal/app/app_batch_maintenance.go) completes the rest later.
-// batchScopeRecoveryBudget: a 500ms best-effort watchdog around at most ONE
-// candidate root attempt per scope call (raised from 10ms in the store-v1
-// composition, where CI showed the recovery write not completing inside the
-// old bound; a failure is now logged, see recoverDeadCandidates). Var only so
-// tests can zero it for a deterministic budget-exhaustion run; production
-// never writes it.
-var (
-	batchScopeRecoveryBudget   = 500 * time.Millisecond
-	batchScopeRecoveryMaxRoots = 1
-)
-
 // batchScopeRecoverySource is the store-and-probe pair extracted from the
 // coordinator's bound node-backed fact source. The zero source recovers
 // nothing: no binding, a conservative unknown source, a nil store or a nil
@@ -646,40 +641,29 @@ func (c *coordinator) scopeRecoverySource() batchScopeRecoverySource {
 	}
 }
 
-// recoverDeadCandidates recovers the dead hosts this owner's live scope
-// just observed, outside any read transaction: dedupe the hosts whose
-// observed verdict is Dead, then ONE bounded RecoverHostsOnce with a
-// single-root budget. Dead hosts stay live until recovery commits, so a
-// failed, cancelled or budget-exhausted attempt is simply retried by the
-// background maintenance pass; it never changes the caller's answer by
-// itself. Best-effort: errors are dropped, never propagated.
+// recoverDeadCandidates settles every live root of this owner whose host is
+// provably dead through the store's shared dead-host settlement, waking the
+// owning session's model for each settled root. It runs on the caller's
+// context (no watchdog: a cancelled write must never read as open work).
+// Errors are logged, never propagated: the scope decision already treats a
+// dead host's root as settleable, never open work.
 func (s batchScopeRecoverySource) recoverDeadCandidates(ctx context.Context, owner string) {
 	if s.store == nil || s.probe == nil || owner == "" {
 		return
 	}
 	nodes, err := s.facts.LiveNodes(ctx, owner)
-	if err != nil {
-		// An unreadable scope read must not select recovery targets.
+	if err != nil && len(nodes) == 0 {
 		return
 	}
 	seen := make(map[string]bool)
-	var hosts []string
 	for _, n := range nodes {
-		if n.HostID == "" || seen[n.HostID] || n.HostStatus != session.HostStatusDead {
+		if n.Ref.RootID == "" || seen[n.Ref.RootID] || n.HostID == "" || n.HostStatus != session.HostStatusDead {
 			continue
 		}
-		seen[n.HostID] = true
-		hosts = append(hosts, n.HostID)
-	}
-	if len(hosts) == 0 {
-		return
-	}
-	recCtx, cancel := context.WithTimeout(ctx, batchScopeRecoveryBudget)
-	defer cancel()
-	if _, _, err := s.store.RecoverHostsOnce(recCtx, s.probe, hosts, batchScopeRecoveryMaxRoots); err != nil {
-		// Best-effort: the caller's answer is unchanged and the background
-		// maintenance pass retries; the failure is only made visible.
-		slog.Warn("scope-time batch recovery failed", "owner", owner, "hosts", hosts, "err", err)
+		seen[n.Ref.RootID] = true
+		if _, err := s.store.BatchSettleDeadHostRoot(ctx, owner, n.Ref.RootID, s.probe, true); err != nil {
+			slog.Warn("scope-time batch recovery failed", "owner", owner, "root", n.Ref.RootID, "err", err)
+		}
 	}
 }
 
@@ -727,55 +711,6 @@ var (
 	ErrFinalizationHoldsUnattributable     = finalize.FinalizationHoldsUnattributableError()
 	ErrFinalizationHoldsRegistryUnreadable = finalize.FinalizationHoldsRegistryUnreadableError()
 )
-
-// diskOwnerKeysOfKind snapshots the manager's owner keys of the given kinds
-// under one lock acquisition, releasing the lock before attribution runs.
-func diskOwnerKeysOfKind(m *diskCapabilityManager, kinds ...diskOwnerKind) []diskOwnerKey {
-	if m == nil {
-		return nil
-	}
-	selected := make(map[diskOwnerKind]struct{}, len(kinds))
-	for _, kind := range kinds {
-		selected[kind] = struct{}{}
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	keys := make([]diskOwnerKey, 0, len(m.owners))
-	for key := range m.owners {
-		if _, ok := selected[key.kind]; ok {
-			keys = append(keys, key)
-		}
-	}
-	return keys
-}
-
-// batchRootLeaseRoots snapshots the lease ledger's root ids under one lock
-// acquisition — delegated to the lease's Roots read (batchflow port via
-// batchRootLeaseStore.roots), one independent observation beside the caps
-// owners snapshot in the caller.
-func batchRootLeaseRoots(s *batchRootLeaseStore) map[jobbatch.ID]struct{} {
-	if s == nil {
-		return nil
-	}
-	return s.Roots()
-}
-
-// NewFinalizationBatchRootHoldsProvider counts the batch-root physical holds
-// owned by one session from the live capability owner set and the lease
-// ledger. The attribution body is child-owned by
-// runtime/batch/batchcore/finalize.NewFinalizationBatchRootHoldsProviderFromSource
-// behind the finalize.BatchRootHoldSource port (task 225 finalwiring lane);
-// this agent-root function keeps the outside-package identity and adapts the
-// disk cluster (BatchRootLeaseStore, DiskProviderRegistry) to the port.
-func NewFinalizationBatchRootHoldsProvider(
-	leases *BatchRootLeaseStore,
-	caps *DiskProviderRegistry,
-) session.FinalizationHoldsProvider {
-	if caps == nil || leases == nil {
-		return finalize.NewFinalizationBatchRootHoldsProviderFromSource(nil)
-	}
-	return finalize.NewFinalizationBatchRootHoldsProviderFromSource(batchRootHoldSourceAdapter{leases: leases, caps: caps})
-}
 
 // ---------------------------------------------------------------------------
 // Interrupt-inject polling constants and the cancellation/shutdown half of

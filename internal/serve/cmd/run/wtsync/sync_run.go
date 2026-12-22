@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
@@ -71,8 +72,12 @@ type syncMergeParams struct {
 	asJSON        bool
 }
 
+// LiveProbe reports a session that is running in the worktree right now (empty
+// sessionID when none) and the command that stops it; wtree supplies it.
+type LiveProbe func(ctx context.Context, wtPath, mainRoot string) (sessionID, killCommand string, err error)
+
 // runWorktreeSync implements `rush worktree sync <slug>`.
-func runWorktreeSync(cmd *cobra.Command, args []string) error {
+func runWorktreeSync(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	ctx := cmd.Context()
 	if len(args) != 1 {
 		return fmt.Errorf(syncUsageLine)
@@ -125,7 +130,7 @@ func runWorktreeSync(cmd *cobra.Command, args []string) error {
 	}
 	rules := append(append([]SyncRule{}, flagRules...), fileRules...)
 
-	wo, err := config.ResolveWorktreeOptions(startDir, syncDataDirFlag(cmd))
+	wo, err := config.ResolveWorktreeOptions(mainRoot, syncDataDirFlag(cmd))
 	if err != nil {
 		return err
 	}
@@ -155,15 +160,15 @@ func runWorktreeSync(cmd *cobra.Command, args []string) error {
 			"commit or clean them before syncing", slug)
 	}
 	if !force {
-		live, err := syncLiveSession(ctx, plan.Path, mainRoot)
+		sessionID, killCommand, err := probe(ctx, plan.Path, mainRoot)
 		if err != nil {
 			return fmt.Errorf("could not probe live sessions for worktree %s: %w",
 				slug, err)
 		}
-		if live.SessionID != "" {
+		if sessionID != "" {
 			return fmt.Errorf("worktree %s has a live run: session %s holds a "+
 				"session lock; stop it first (`%s`) or pass --force",
-				slug, live.SessionID, live.KillCommand)
+				slug, sessionID, killCommand)
 		}
 	}
 
@@ -247,12 +252,15 @@ func runSyncMerge(cmd *cobra.Command, ctx context.Context, params syncMergeParam
 	code, ok := gitExitCode(mergeErr)
 	if !ok || code != 1 {
 		// A genuine git failure (not a conflict exit).
-		return mergeErr
+		return undoMerge(ctx, params, mergeErr)
 	}
-	conflicts := syncConflictsFromStatus(ctx, params.lanePath)
+	conflicts, err := syncConflictsFromStatus(ctx, params.lanePath)
+	if err != nil {
+		return undoMerge(ctx, params, err)
+	}
 	if len(conflicts) == 0 {
 		// Exit 1 without unmerged entries is not a resolvable conflict.
-		return mergeErr
+		return undoMerge(ctx, params, mergeErr)
 	}
 
 	resolvedByRule := make([][]string, len(params.rules))
@@ -266,7 +274,8 @@ func runSyncMerge(cmd *cobra.Command, ctx context.Context, params syncMergeParam
 		ok, err := resolveConflictWithRule(ctx, params.lanePath, params.rules[idx],
 			c.Path, cmd.ErrOrStderr())
 		if err != nil {
-			return err
+			return undoMerge(ctx, params, fmt.Errorf("could not resolve %s with strategy %s: %w",
+				c.Path, params.rules[idx].Strategy, err))
 		}
 		if !ok {
 			unresolved = append(unresolved, c)
@@ -280,8 +289,8 @@ func runSyncMerge(cmd *cobra.Command, ctx context.Context, params syncMergeParam
 
 	// Every conflict was resolved by a strategy: finalize the merge.
 	if _, err := GitIn(ctx, params.lanePath, "commit", "--no-edit"); err != nil {
-		return fmt.Errorf("could not finalize the resolved merge commit in %s: %w",
-			params.lanePath, err)
+		return undoMerge(ctx, params, fmt.Errorf("could not finalize the resolved merge commit in %s: %w",
+			params.lanePath, err))
 	}
 	for i, rule := range params.rules {
 		paths := resolvedByRule[i]
@@ -301,8 +310,26 @@ func runSyncMerge(cmd *cobra.Command, ctx context.Context, params syncMergeParam
 	return finishSyncMerged(cmd, ctx, params, pre)
 }
 
-// finishSyncMerged runs after_sync hooks, amends any staged changes into
-// the merge commit, and emits the merged report.
+// undoMerge restores the lane after a failure in the middle of the merge. The
+// caller's context may be the reason (Ctrl-C), so the abort does not use it.
+func undoMerge(ctx context.Context, params syncMergeParams, cause error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	merging, err := mergeInProgress(ctx, params.lanePath)
+	if err == nil && !merging {
+		return cause
+	}
+	if err == nil {
+		_, err = GitIn(ctx, params.lanePath, "merge", "--abort")
+	}
+	if err != nil {
+		return fmt.Errorf("%w; the merge could not be undone, run git merge --abort in %s: %w", cause, params.lanePath, err)
+	}
+	return fmt.Errorf("%w; the merge was aborted and the worktree is restored", cause)
+}
+
+// finishSyncMerged runs after_sync hooks, commits any staged changes (into the
+// merge commit when there is one), and emits the merged report.
 func finishSyncMerged(
 	cmd *cobra.Command, ctx context.Context, params syncMergeParams, pre string,
 ) error {
@@ -318,9 +345,18 @@ func finishSyncMerged(
 		return err
 	}
 	if staged {
-		if _, err := GitIn(ctx, params.lanePath, "commit", "--amend", "--no-edit"); err != nil {
-			return fmt.Errorf("could not amend staged hook/post changes into the "+
-				"merge commit in %s: %w", params.lanePath, err)
+		// After a fast-forward HEAD is the base's own commit: never rewrite it.
+		args := []string{"commit", "-m", "chore: update files after sync"}
+		merge, err := isMergeCommit(ctx, params.lanePath)
+		if err != nil {
+			return err
+		}
+		if merge {
+			args = []string{"commit", "--amend", "--no-edit"}
+		}
+		if _, err := GitIn(ctx, params.lanePath, args...); err != nil {
+			return fmt.Errorf("could not commit staged hook/post changes in "+
+				"%s: %w", params.lanePath, err)
 		}
 	}
 	head, err := GitIn(ctx, params.lanePath, "rev-parse", "HEAD")

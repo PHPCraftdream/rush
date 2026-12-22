@@ -441,21 +441,19 @@ func matchRuleIndex(rules []SyncRule, path string) int {
 
 // syncConflictsFromStatus parses `git status --porcelain` in dir and
 // returns every unmerged path with its conflict kind: add-add (AA),
-// delete-modify (DD, AU, UA, DU, UD), and content (UU). The result is
-// never nil; a git failure returns an empty list.
-func syncConflictsFromStatus(ctx context.Context, dir string) []SyncConflict {
-	out, err := GitIn(ctx, dir, "status", "--porcelain")
+// delete-modify (DD, AU, UA, DU, UD), and content (UU). Paths are
+// read NUL-separated: git quotes unusual names otherwise.
+func syncConflictsFromStatus(ctx context.Context, dir string) ([]SyncConflict, error) {
+	out, err := gitInBytes(ctx, dir, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames")
 	if err != nil {
-		return []SyncConflict{}
+		return nil, err
 	}
 	conflicts := []SyncConflict{}
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if len(line) < 3 {
+	for _, line := range strings.Split(string(out), "\x00") {
+		if len(line) < 4 {
 			continue
 		}
-		xy := line[:2]
-		path := strings.TrimSpace(line[3:])
+		xy, path := line[:2], line[3:]
 		kind := ""
 		switch xy {
 		case "AA":
@@ -470,7 +468,7 @@ func syncConflictsFromStatus(ctx context.Context, dir string) []SyncConflict {
 		}
 		conflicts = append(conflicts, SyncConflict{Path: path, Kind: kind})
 	}
-	return conflicts
+	return conflicts, nil
 }
 
 // resolveConflictWithRule resolves one conflicted path in dir using the
@@ -484,37 +482,28 @@ func resolveConflictWithRule(
 	case StrategyManual:
 		return false, nil
 	case StrategyTheirs:
-		data, exists := readStage(ctx, dir, path, 3)
-		if err := writeResolvedFile(dir, path, data, exists); err != nil {
-			return false, err
-		}
-		if err := stageResolved(ctx, dir, path); err != nil {
-			return false, err
-		}
-		return true, nil
+		err := takeSide(ctx, dir, path, "--theirs", 3)
+		return err == nil, err
 	case StrategyOurs:
-		data, exists := readStage(ctx, dir, path, 2)
-		if err := writeResolvedFile(dir, path, data, exists); err != nil {
+		err := takeSide(ctx, dir, path, "--ours", 2)
+		return err == nil, err
+	case StrategyUnionLines, StrategyUnionBlocks:
+		ours, haveOurs, err := readStage(ctx, dir, path, 2)
+		if err != nil {
 			return false, err
 		}
-		if err := stageResolved(ctx, dir, path); err != nil {
+		theirs, haveTheirs, err := readStage(ctx, dir, path, 3)
+		if err != nil {
 			return false, err
 		}
-		return true, nil
-	case StrategyUnionLines:
-		ours, _ := readStage(ctx, dir, path, 2)
-		theirs, _ := readStage(ctx, dir, path, 3)
-		if err := writeResolvedFile(dir, path, unionLines(ours, theirs), true); err != nil {
-			return false, err
+		if !haveOurs || !haveTheirs {
+			return false, nil // one side deleted the file: a union would bring it back
 		}
-		if err := stageResolved(ctx, dir, path); err != nil {
-			return false, err
+		merged := unionLines(ours, theirs)
+		if rule.Strategy == StrategyUnionBlocks {
+			merged = unionBlocks(ours, theirs)
 		}
-		return true, nil
-	case StrategyUnionBlocks:
-		ours, _ := readStage(ctx, dir, path, 2)
-		theirs, _ := readStage(ctx, dir, path, 3)
-		if err := writeResolvedFile(dir, path, unionBlocks(ours, theirs), true); err != nil {
+		if err := writeResolvedFile(dir, path, merged); err != nil {
 			return false, err
 		}
 		if err := stageResolved(ctx, dir, path); err != nil {
@@ -532,7 +521,7 @@ func resolveConflictWithRule(
 		if !ok {
 			return false, nil
 		}
-		if err := writeResolvedFile(dir, path, data, true); err != nil {
+		if err := writeResolvedFile(dir, path, data); err != nil {
 			return false, err
 		}
 		if err := stageResolved(ctx, dir, path); err != nil {
@@ -544,10 +533,9 @@ func resolveConflictWithRule(
 	}
 }
 
-// writeResolvedFile writes data to the resolved path inside dir (or
-// removes the file when exists=false, e.g. a theirs-delete resolution).
+// writeResolvedFile writes data to the resolved path inside dir.
 // The path must be relative and stay inside dir.
-func writeResolvedFile(dir, path string, data []byte, exists bool) error {
+func writeResolvedFile(dir, path string, data []byte) error {
 	if path == "" || filepath.IsAbs(path) || filepath.VolumeName(path) != "" {
 		return fmt.Errorf("invalid conflict path %q", path)
 	}
@@ -555,12 +543,6 @@ func writeResolvedFile(dir, path string, data []byte, exists bool) error {
 	rel, err := filepath.Rel(dir, abs)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("conflict path %q escapes %q", path, dir)
-	}
-	if !exists {
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("could not remove resolved path %s: %w", abs, err)
-		}
-		return nil
 	}
 	parent := filepath.Dir(abs)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
@@ -574,7 +556,7 @@ func writeResolvedFile(dir, path string, data []byte, exists bool) error {
 
 // stageResolved stages one resolved path with `git add -A -- <path>`.
 func stageResolved(ctx context.Context, dir, path string) error {
-	if _, err := GitIn(ctx, dir, "add", "-A", "--", path); err != nil {
+	if _, err := GitIn(ctx, dir, "--literal-pathspecs", "add", "-A", "--", path); err != nil {
 		return fmt.Errorf("failed to stage resolved path %s in %s: %w", path, dir, err)
 	}
 	return nil
@@ -668,7 +650,10 @@ func runCmdDriver(
 
 	writeStage := func(name string, stage int) (string, error) {
 		p := filepath.Join(tmp, name)
-		payload, _ := readStage(ctx, dir, path, stage)
+		payload, _, err := readStage(ctx, dir, path, stage)
+		if err != nil {
+			return "", err
+		}
 		if err := os.WriteFile(p, payload, 0o644); err != nil {
 			return "", err
 		}
