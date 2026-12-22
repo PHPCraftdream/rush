@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config/model/envresolve"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
@@ -449,6 +450,10 @@ type Options struct {
 	// built-in default") from 0 ("explicitly disable retries — surface on
 	// first occurrence"). Built-in default is 2 retries (3 total attempts).
 	StreamStallRetries *int `json:"stream_stall_retries,omitempty" jsonschema:"description=Number of automatic retries after a transient provider failure (stream stall\\, empty stream\\, overload\\, 5xx\\, network). Omit to use the default (2 retries\\, 3 total attempts). 0 = disabled. Operator-actionable failures (quota\\, auth\\, context overflow) always surface immediately. Exponential backoff: 10s\\, 30s\\, 90s.,example=3"`
+	// StreamToolInputMaxBytes and StreamToolInputMaxSeconds bound the tool-call
+	// arguments one model step may stream; nil = the built-in default, 0 = off.
+	StreamToolInputMaxBytes   *int `json:"stream_tool_input_max_bytes,omitempty" jsonschema:"description=Max bytes of tool-call arguments one model step may stream (all its calls together) before the step is cancelled and retried once with a hint. Omit for the default (262144 = 256 KB). 0 = off.,minimum=0,example=524288"`
+	StreamToolInputMaxSeconds *int `json:"stream_tool_input_max_seconds,omitempty" jsonschema:"description=Max seconds one tool call may keep streaming its arguments\\, counted from its first chunk\\, before the step is cancelled and retried once with a hint. Omit for the default (600 = 10 minutes). 0 = off.,minimum=0,example=1200"`
 	// Fork patch: batch 8 — mid-stream auto-checkpoint interval.
 	// When > 0, the agent flushes in-progress streaming Parts to DB
 	// at most once per this interval, bounding text lost to SIGTERM
@@ -856,4 +861,32 @@ func MCPConfigHasDynamicResolution(m MCPConfig) bool {
 // validateResponsesTransportWrite for the cfgstore component.
 func ValidateResponsesTransportWrite(raw []byte, keys []string) error {
 	return validateResponsesTransportWrite(raw, keys)
+}
+
+const (
+	defaultToolInputMaxBytes = 256 << 10
+	defaultToolInputMaxTime  = 10 * time.Minute
+)
+
+// ToolInputLimits resolves the stream_tool_input_* limits (0 = off).
+func (o *Options) ToolInputLimits() (maxBytes int64, maxTime time.Duration) {
+	maxBytes, maxTime = defaultToolInputMaxBytes, defaultToolInputMaxTime
+	if o != nil && o.StreamToolInputMaxBytes != nil {
+		maxBytes = int64(*o.StreamToolInputMaxBytes)
+	}
+	if o != nil && o.StreamToolInputMaxSeconds != nil {
+		maxTime = time.Duration(*o.StreamToolInputMaxSeconds) * time.Second
+	}
+	return maxBytes, maxTime
+}
+
+// ValidateToolInputLimits refuses negative stream_tool_input_* limits.
+func (o *Options) ValidateToolInputLimits() error {
+	if o.StreamToolInputMaxBytes != nil && *o.StreamToolInputMaxBytes < 0 {
+		return fmt.Errorf("options.stream_tool_input_max_bytes: must be a non-negative integer (got %d)", *o.StreamToolInputMaxBytes)
+	}
+	if o.StreamToolInputMaxSeconds != nil && *o.StreamToolInputMaxSeconds < 0 {
+		return fmt.Errorf("options.stream_tool_input_max_seconds: must be a non-negative integer (got %d)", *o.StreamToolInputMaxSeconds)
+	}
+	return nil
 }

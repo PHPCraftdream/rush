@@ -325,6 +325,11 @@ within the same stream_stall_retries budget as a stalled stream. When
 that budget is exhausted (or retries are off) the run exits non-zero
 (code 1) with exit_reason "incomplete_stream" and an error naming the
 provider, the model and the retry count.
+A step whose tool-call arguments pass 256 KB in total, or one call that keeps
+streaming its arguments for over 10 minutes, is cancelled before any of its
+calls runs and retried once with a hint to the model. A second hit in the same
+turn exits non-zero (code 1) with exit_reason "runaway_tool_input". Limits:
+options.stream_tool_input_max_bytes and stream_tool_input_max_seconds (0 = off).
 
 Runaway protection:
   --max-cost 0.50     abort when session cost (USD) crosses the threshold
@@ -342,6 +347,7 @@ when the run ends and equals its exit_reason (the --json envelope's): the
 model's finish (end_turn, stop, max_tokens, ...), "error" (a failed run; also
 a --max-cost/--max-tokens exit), "incomplete_stream" (provider stream ended
 without a finish reason and stayed incomplete after its retries),
+"runaway_tool_input" (degenerate tool-call arguments, twice in one turn),
 "timeout" (--timeout or the default 6h cap),
 or "canceled" (Ctrl-C, caller cancellation, "sessions cancel"; an early
 cancel can leave the older spelling "cancelled"). It is empty while a run is in progress

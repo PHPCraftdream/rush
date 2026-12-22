@@ -15,3 +15,4 @@
 - `rush wait <session>...`, `rush ci wait <pr|run|sha>`, `rush sessions verify <session>`.
 - `rush run --write-scope`, `--write-deny`, `--scope-revert`; `--until-review-pass` with `--max-attempts`; repeatable `--prompt-file` and `--system-prompt-include`; `--out` and `--err`; `--verify-row` and `--verify-wrap`.
 - `rush whatsnew`.
+- A runaway stream of tool-call arguments is cut and retried once (`exit_reason: "runaway_tool_input"`).

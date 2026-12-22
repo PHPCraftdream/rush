@@ -54,6 +54,9 @@ type RunResult struct {
 	//   "incomplete_stream" (fork-only)                      — provider
 	//       stream ended without a finish reason; the step was retried
 	//       within stream_stall_retries and stayed incomplete.
+	//   "runaway_tool_input" (fork-only)                     — the model
+	//       streamed tool-call arguments past the size or time limit twice
+	//       in one turn; none of those calls ran.
 	ExitReason string `json:"exit_reason"`
 	FinalText  string `json:"final_text"`
 	// Review carries the automatic reviewer pass's verdict when one ran
@@ -432,11 +435,8 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 	if rateLimitErr != nil && reason == "rate_limited" {
 		retryAfterSeconds = retryAfterSecondsValue(rateLimitErr.RetryAfter)
 	}
-	var incompleteErr *retrycls.IncompleteStreamError
-	if errors.As(err, &incompleteErr) && (reason == "" || reason == "error") {
-		reason = "incomplete_stream"
-	} else if reason == "error" && finalErrTitle == retrycls.IncompleteStreamFinishTitle {
-		reason = "incomplete_stream"
+	if cut := retrycls.StreamExitReason(err, finalErrTitle); cut != "" && (reason == "" || reason == "error") {
+		reason = cut
 	}
 	calls := make([]ToolCallStat, 0, len(toolCounts))
 	for name, count := range toolCounts {
@@ -516,7 +516,7 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 		errMsg = err.Error()
 	case unconfirmedCanceledTerminal:
 		errMsg = err.Error()
-	case reason == "error" || reason == "incomplete_stream":
+	case reason == "error" || reason == retrycls.ExitIncompleteStream || reason == retrycls.ExitRunawayToolInput:
 		// In-band error: the agent finished its turn but the model's
 		// Finish part says reason=error (e.g. watchdog stall, provider
 		// error, empty stream). Surface title + details so wrappers
