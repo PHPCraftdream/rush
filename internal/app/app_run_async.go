@@ -610,14 +610,36 @@ func (l *cliLoop) decidePhase() cliStepResult {
 	case step == stepExit:
 		// Stage 5a: the close is the one exit that cancels the session's loop
 		// schedules -- before the exit flush, so the warning lands in the
-		// envelope. Once schedules never reach here (WorkOpen).
+		// envelope. Model once schedules never reach here (WorkOpen).
 		l.cancelLoopSchedulesAtClose()
+		l.cancelAwaitTimersAtClose()
 		if l.todoNudgeDue() {
 			return cliStepResult{ev: evTodosNudge}
 		}
 		return cliStepResult{ev: evScopeClosed}
 	}
 	return cliStepResult{ev: evScopeDrain}
+}
+
+// cancelAwaitTimersAtClose cancels the await_tasks max_wait timers a closed
+// scope left active: a later host would fire them with nothing to wait for.
+func (l *cliLoop) cancelAwaitTimersAtClose() {
+	store := l.env.WakeStore()
+	if store == nil || l.sessionID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), cleanupTimeout)
+	defer cancel()
+	n, err := store.CancelAwaitTasksMaxWait(ctx, l.sessionID, time.Now())
+	if err != nil {
+		fmt.Fprintf(l.errOut(), "rush run: session %q: cancelling the await_tasks max_wait timers at run end failed: %v\n", l.sessionID, err)
+	}
+	if n == 0 {
+		return
+	}
+	text := fmt.Sprintf("%d await_tasks max_wait timer(s) cancelled at run end: nothing was left to wait for", n)
+	fmt.Fprintf(l.errOut(), "rush run: session %q: %s\n", l.sessionID, text)
+	l.tot.extraWarnings = append(l.tot.extraWarnings, text)
 }
 
 // drainPhase runs one Drain iteration: the pre-launch checks, the turn, the
