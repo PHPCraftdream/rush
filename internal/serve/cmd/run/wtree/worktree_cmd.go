@@ -14,6 +14,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
+	wtcommit "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtcommit"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 )
@@ -507,6 +508,7 @@ func NewWorktreeCmd() *cobra.Command {
 		worktreeMergeCmd.Flags().Bool("json", false, "Print the merge result as JSON")
 		worktreeCmd.AddCommand(worktreeRemoveCmd, worktreeListCmd, worktreeExecCmd,
 			worktreeMergeCmd)
+		worktreeCmd.AddCommand(wtcommit.NewCommitCmd())
 	})
 	return cmdkit.DeepFreshCmd(worktreeCmd)
 }
