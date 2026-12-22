@@ -38,6 +38,11 @@ const BatchLogicContinueOnErrorVersion = 2
 // exports an answer: 3, or 4 with continue_on_error. Older readers refuse both.
 const batchLogicExportsAnswerStep = 2
 
+// batchLogicFamilyStep is added to the version of a matrix row: 5, or 6 with
+// continue_on_error. Its needs_json is {"needs":[...],"family":{...}}; older
+// readers refuse the version. A matrix row exports no answer.
+const batchLogicFamilyStep = 4
+
 // BatchLogicDefinitionVersion is the definition_version of one definition.
 func BatchLogicDefinitionVersion(continueOnError, exportsAnswer bool) int64 {
 	version := int64(1)
@@ -53,10 +58,14 @@ func BatchLogicDefinitionVersion(continueOnError, exportsAnswer bool) int64 {
 // BatchLogicDefinitionFlags reverses BatchLogicDefinitionVersion; known is
 // false for a version this reader does not understand.
 func BatchLogicDefinitionFlags(version int64) (continueOnError, exportsAnswer, known bool) {
+	family := version > batchLogicFamilyStep
+	if family {
+		version -= batchLogicFamilyStep
+	}
 	for _, c := range []bool{false, true} {
 		for _, e := range []bool{false, true} {
 			if BatchLogicDefinitionVersion(c, e) == version {
-				return c, e, true
+				return c, e, !family || !e
 			}
 		}
 	}
@@ -75,6 +84,38 @@ type BatchLogicDefinitionRow struct {
 	// predicate (implicit guard only).
 	IfSource          *string
 	DefinitionVersion int64
+	// Family is the encoded matrix family of one row; "" otherwise.
+	Family string
+}
+
+// InFamily returns the row as a member of family; "" changes nothing.
+func (r BatchLogicDefinitionRow) InFamily(family string) BatchLogicDefinitionRow {
+	if family != "" {
+		r.Family = family
+		r.DefinitionVersion += batchLogicFamilyStep
+	}
+	return r
+}
+
+type batchLogicFamilyNeeds struct {
+	Needs  json.RawMessage `json:"needs"`
+	Family json.RawMessage `json:"family"`
+}
+
+// splitFamily separates a stored matrix row's needs_json into its parts.
+func (r *BatchLogicDefinitionRow) splitFamily() error {
+	if _, _, known := BatchLogicDefinitionFlags(r.DefinitionVersion); !known || r.DefinitionVersion <= batchLogicFamilyStep {
+		return nil // An unknown version stays as stored: its readers refuse it.
+	}
+	var stored batchLogicFamilyNeeds
+	if err := json.Unmarshal([]byte(r.NeedsJSON), &stored); err != nil {
+		return fmt.Errorf("batch logic: family of %s: %w", r.NodeID, err)
+	}
+	if len(stored.Needs) == 0 || len(stored.Family) == 0 {
+		return fmt.Errorf("batch logic: family of %s: missing needs or family", r.NodeID)
+	}
+	r.NeedsJSON, r.Family = string(stored.Needs), string(stored.Family)
+	return nil
 }
 
 // BatchLogicDecisionRow is one closed decision: terminal outcome state
@@ -144,6 +185,9 @@ func (q *Queries) ApplyBatchLogicTx(ctx context.Context, owner, root string, seq
 		if needs == "" {
 			needs = "[]"
 		}
+		if d.Family != "" {
+			needs = `{"needs":` + needs + `,"family":` + d.Family + `}`
+		}
 		if _, err := q.PdbBatchRawExec(ctx, batchLogicInsertDefinitionSQL,
 			d.NodeID, root, owner, d.Name, needs, d.IfSource, d.DefinitionVersion); err != nil {
 			return fmt.Errorf("batch logic: definition %s: %w", d.NodeID, err)
@@ -186,6 +230,9 @@ func (q *Queries) ReadBatchLogicImage(ctx context.Context, owner, root string) (
 			return image, err
 		}
 		d.IfSource = ptrOrNull(ifSource)
+		if err := d.splitFamily(); err != nil {
+			return image, err
+		}
 		image.Definitions = append(image.Definitions, d)
 	}
 	if err := rows.Err(); err != nil {
@@ -261,7 +308,7 @@ func BatchLogicDefinitionsMatch(image BatchLogicImage, defs []BatchLogicDefiniti
 		seen[d.NodeID] = true
 		s, ok := stored[d.NodeID]
 		if !ok || s.Name != d.Name || s.NeedsJSON != d.NeedsJSON ||
-			s.DefinitionVersion != d.DefinitionVersion ||
+			s.DefinitionVersion != d.DefinitionVersion || s.Family != d.Family ||
 			(s.IfSource == nil) != (d.IfSource == nil) ||
 			(d.IfSource != nil && *s.IfSource != *d.IfSource) {
 			return false

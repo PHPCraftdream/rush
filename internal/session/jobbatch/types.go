@@ -141,6 +141,7 @@ type logicDefinition struct {
 	Name    string
 	Needs   []string
 	Program *logic.Program
+	Family  *logic.Family // Set for one row of a static matrix.
 }
 
 // WithTaskPayload copies a task spec and replaces its payload and timeout.
@@ -168,43 +169,6 @@ func LogicMetadata(spec Spec) (string, []string, *string, bool) {
 	return d.Name, needs, source, true
 }
 
-// logicFact is one immutable terminal fact: a need name and frozen status.
-type logicFact struct {
-	Name   string
-	Status logic.StatusValue
-}
-
-// logicFactSet is the immutable, ordered fact snapshot one leaf evaluation
-// consumes: gathered exactly once, after every explicit need is terminal,
-// in declaration order; each evaluation reads a fresh evaluator input map
-// built from these copied entries.
-type logicFactSet struct {
-	facts []logicFact
-}
-
-// newLogicFactSet gathers the facts of needs via status; ok=false (a need
-// with no recorded terminal result) yields a nil set.
-func newLogicFactSet(needs []string, status func(string) (logic.StatusValue, bool)) *logicFactSet {
-	fs := &logicFactSet{facts: make([]logicFact, 0, len(needs))}
-	for _, name := range needs {
-		s, ok := status(name)
-		if !ok {
-			return nil
-		}
-		fs.facts = append(fs.facts, logicFact{Name: name, Status: s})
-	}
-	return fs
-}
-
-// evaluatorInput returns a fresh evaluator input map over the frozen facts.
-func (f *logicFactSet) evaluatorInput() map[string]logic.StatusValue {
-	m := make(map[string]logic.StatusValue, len(f.facts))
-	for _, fact := range f.facts {
-		m[fact.Name] = fact.Status
-	}
-	return m
-}
-
 // LogicDefinitionRecord is the durable snapshot of one logic leaf's
 // definition at install time. It is built detached from the engine's own
 // cloned state: Needs is copied and If is a string copy, so caller mutation
@@ -219,6 +183,8 @@ type LogicDefinitionRecord struct {
 	// predicate from an explicit empty one.
 	If    string
 	HasIf bool
+	// Family is the encoded matrix family of one row; "" otherwise.
+	Family string
 	// ContinueOnError and ExportsAnswer are the leaf's declarations.
 	ContinueOnError, ExportsAnswer bool
 }

@@ -34,11 +34,9 @@ import (
 // feature label carried by their not_yet_available diagnostic. The model
 // item's legacy `timeout` member is NOT later-lane: it predates the logic
 // lanes and keeps its existing semantics (E8). The labels mirror
-// logic.Bind exactly (matrix_bind labels itself; exports shares the outputs
+// logic.Bind exactly (exports shares the outputs
 // feature).
 var laterModelLogicFields = map[string]string{
-	"matrix":         "matrix",
-	"matrix_bind":    "matrix_bind",
 	"outputs":        "outputs",
 	"inputs":         "inputs",
 	"env":            "env",
@@ -46,6 +44,10 @@ var laterModelLogicFields = map[string]string{
 	"exports_answer": "exports_answer",
 	"answer_id":      "answer_id",
 }
+
+// matrixModelFields are the leaf-only matrix members; logic.Expand validates
+// what they hold.
+var matrixModelFields = map[string]bool{"matrix": true, "matrix_bind": true}
 
 // logicModelFields are the leaf-only logic members.
 var logicModelFields = map[string]bool{"id": true, "needs": true, "if": true, "continue_on_error": true}
@@ -64,6 +66,9 @@ var canonicalModelKeys = func() map[string]bool {
 		m[k] = true
 	}
 	for k := range laterModelLogicFields {
+		m[k] = true
+	}
+	for k := range matrixModelFields {
 		m[k] = true
 	}
 	return m
@@ -199,6 +204,21 @@ func walkModelLogicNode(raw []byte, path string) error {
 			}
 			continue
 		}
+		if matrixModelFields[key] {
+			code := ""
+			switch trimmed := jsonTrimSpace(value); {
+			case string(trimmed) == "null":
+				code = "invalid_null"
+			case !leaf:
+				code = "invalid_placement"
+			case trimmed[0] != '{':
+				code = "invalid_type"
+			}
+			if code != "" {
+				return &logic.Diagnostic{Code: code, Path: fieldPath, Feature: key, Offset: keyOff(key)}
+			}
+			continue
+		}
 		if feature, later := laterModelLogicFields[key]; later {
 			return &logic.Diagnostic{Code: "not_yet_available", Path: fieldPath, Feature: feature, Offset: keyOff(key)}
 		}
@@ -312,7 +332,7 @@ func checkModelKeySpellings(raw []byte, path string) error {
 			seenSpec = true
 			continue
 		}
-		if logicModelFields[k.name] {
+		if logicModelFields[k.name] || matrixModelFields[k.name] {
 			if seenLogic[k.name] {
 				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "logic", Offset: k.off}
 			}

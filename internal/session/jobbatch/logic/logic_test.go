@@ -262,7 +262,6 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		{"contains('abc','b')", "contains"},
 		{"startsWith('abc','a')", "startsWith"},
 		{"fromJSON('true') == true", "fromJSON"},
-		{"matrix.axis == 1", "matrix"},
 		{"matrix_bind.limit == 1", "matrix_bind"},
 		{"env.target == 'staging'", "env"},
 		{"outputs.kind == 'skill'", "outputs"},
@@ -282,8 +281,6 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		})
 	}
 	for _, f := range []struct{ name, field, feature string }{
-		{"matrix", "matrix", "matrix"},
-		{"bind", "matrix_bind", "matrix_bind"},
 		{"env", "env", "env"},
 		{"inputs", "inputs", "inputs"},
 		{"outputs", "outputs", "outputs"},
@@ -292,10 +289,6 @@ func TestV5LaterFeaturesDistinctTypedAvailability(t *testing.T) {
 		t.Run("field-"+f.name, func(t *testing.T) {
 			it := Item{Name: "x", Path: "items[0]"}
 			switch f.field {
-			case "matrix":
-				it.Matrix = true
-			case "matrix_bind":
-				it.MatrixBind = true
 			case "env":
 				it.Env = true
 			case "inputs":

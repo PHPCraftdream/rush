@@ -391,7 +391,11 @@ func (c Mutations[I]) Add(ctx context.Context, caller, root, parent string, invo
 // before, while a logic-free retry of a logic root is refused. The probe
 // InputHash is never diverged from the reservation hash.
 func (c Mutations[I]) verifyAttachedLogic(ctx context.Context, inv MutationInvocation, raw Spec, root jobbatch.ID) error {
-	requested := requestedSubmitLogicDefs(string(root), raw)
+	expanded, err := expandSpec(raw)
+	if err != nil {
+		return err
+	}
+	requested := requestedSubmitLogicDefs(string(root), expanded)
 	snap, err := c.Access.ReadAuthorized(ctx, inv.SessionID, string(root))
 	if err != nil {
 		if len(requested) == 0 {
@@ -447,7 +451,7 @@ func requestedSubmitLogicDefs(root string, raw Spec) []db.BatchLogicDefinitionRo
 				src := *it.If
 				row.IfSource = &src
 			}
-			defs = append(defs, row)
+			defs = append(defs, row.InFamily(it.family))
 		}
 	}
 	walk(raw.Items, root)
