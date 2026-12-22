@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
 )
@@ -20,6 +21,10 @@ type SpecDeps struct {
 func BuildSpec(raw Spec, inherited int, deps SpecDeps) (jobbatch.Spec, error) {
 	if inherited < 0 || inherited > 32 {
 		return jobbatch.Spec{}, errors.New("agent depth must be between 0 and 32")
+	}
+	raw, err := expandSpec(raw)
+	if err != nil {
+		return jobbatch.Spec{}, err
 	}
 	return buildSpecAt(raw, inherited, "", deps)
 }
@@ -128,7 +133,7 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 			if it.If != nil {
 				ifSrc = *it.If
 			}
-			leafSpec, err := jobbatch.LogicLeaf(name, ifSrc, it.Needs...)
+			leafSpec, err := jobbatch.MatrixLeaf(name, ifSrc, it.family, it.Needs...)
 			if err != nil {
 				return jobbatch.Spec{}, err
 			}
@@ -163,6 +168,53 @@ func buildSpecAt(raw Spec, inherited int, path string, deps SpecDeps) (jobbatch.
 	return jobbatch.Spec{Batch: batch}, nil
 }
 
+// expandSpec splices every matrix template of the tree into its ordinary rows.
+// An expanded tree has none left, so expanding twice changes nothing.
+func expandSpec(raw Spec) (Spec, error) {
+	budget := logic.MaxItems
+	items, err := expandItems(raw.Items, raw.Mode, "", &budget)
+	raw.Items = items
+	return raw, err
+}
+
+func expandItems(items []Item, mode, path string, budget *int) ([]Item, error) {
+	out := make([]Item, 0, len(items))
+	for i, it := range items {
+		at := fmt.Sprintf("%sitems[%d]", path, i)
+		if it.Matrix == nil && it.MatrixBind == nil {
+			if it.Batch != nil {
+				nested := *it.Batch
+				var err error
+				if nested.Items, err = expandItems(nested.Items, nested.Mode, at+".batch.", budget); err != nil {
+					return nil, err
+				}
+				it.Batch = &nested
+			}
+			out = append(out, it)
+			continue
+		}
+		tool := it.Tool
+		if it.Batch != nil {
+			tool = ""
+		}
+		rows, err := logic.Expand(logic.Template{
+			Tool: tool, ID: it.ID, Mode: mode, Input: it.Input, Matrix: it.Matrix, Bind: it.MatrixBind,
+			Path: at, Budget: *budget, MaxViewLimit: tools.MaxReadLines,
+		})
+		if err != nil {
+			return nil, err
+		}
+		*budget -= len(rows)
+		for _, row := range rows {
+			leg := it
+			leg.Matrix, leg.MatrixBind = nil, nil
+			leg.Input, leg.family = row.Input, row.Family
+			out = append(out, leg)
+		}
+	}
+	return out, nil
+}
+
 // RewriteLeaf preserves the host payload codec while assigning trusted call IDs.
 // A non-nil maxDepth additionally checks the cap for a top-level Add leaf.
 type RewriteLeaf func(task *jobbatch.TaskSpec, callID string, maxDepth *int) error
@@ -186,6 +238,12 @@ func assignModelBatchCallIDs(spec *jobbatch.Spec, base, path string, rewrite Rew
 }
 
 func BuildAddNodes(items []Item, trustedDepth int, callID string, build func(Spec, int) (jobbatch.Spec, error), rewrite RewriteLeaf) ([]jobbatch.Spec, error) {
+	// The engine refuses a family whose target parent is not parallel.
+	expanded, err := expandSpec(Spec{Mode: string(jobbatch.ModeParallel), Items: items})
+	if err != nil {
+		return nil, err
+	}
+	items = expanded.Items
 	out := make([]jobbatch.Spec, 0, len(items))
 	for i, item := range items {
 		var spec jobbatch.Spec

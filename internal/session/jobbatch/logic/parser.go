@@ -48,6 +48,7 @@ type parser struct {
 	tok                     token
 	err                     error
 	needSet                 map[string]bool
+	matrix                  map[string]Value // This row's axes; nil outside a matrix.
 	hasStatus               bool
 	answerRefs              []string // Distinct producers read as answers.<id>.
 }
@@ -382,8 +383,9 @@ func (p *parser) parseEq(d int) *ast {
 
 func (p *parser) typeEq(off int, a, b *ast) {
 	x, y := a.kind, b.kind
+	literal := func(n *ast) bool { return n.op == "string" && n.name == "" }
 	switch {
-	case a.op == "answer" && b.op != "string", b.op == "answer" && a.op != "string":
+	case a.op == "answer" && !literal(b), b.op == "answer" && !literal(a):
 		p.fail(off, "type_answer_literal")
 	case x == Null || y == Null:
 		// Design: null equals null only; no cross-kind null comparisons.
@@ -497,8 +499,9 @@ func (p *parser) primary(d int) *ast {
 }
 
 // identifier handles calls and context paths. The allowlist is the four
-// status calls, needs.<direct>.result and answers.<direct>; everything else is
-// a typed static failure with a distinct feature label.
+// status calls, needs.<direct>.result, answers.<direct> and the row's own
+// matrix.<axis>; everything else is a typed static failure with a distinct
+// feature label.
 func (p *parser) identifier(d int) *ast {
 	if !p.enter(d) {
 		return nil
@@ -571,6 +574,9 @@ func (p *parser) identifier(d int) *ast {
 	}
 	if name == "answers" {
 		return p.answer(t, field)
+	}
+	if name == "matrix" {
+		return p.matrixValue(t, field)
 	}
 	feat, known := contextFeature(name)
 	if !known {
@@ -647,6 +653,26 @@ func (p *parser) answer(t token, id string) *ast {
 	return n
 }
 
+// matrixValue is matrix.<axis>: a constant of this row, so it types and
+// evaluates as a literal. The name keeps it apart from a written literal.
+func (p *parser) matrixValue(t token, axis string) *ast {
+	v, ok := p.matrix[axis]
+	if !ok {
+		p.err = diag("unknown_matrix_axis", p.path, "matrix."+axis, t.off)
+		return nil
+	}
+	op := "string"
+	switch v.Kind {
+	case Bool:
+		op = "bool"
+	case Int:
+		op = "int"
+	}
+	n := p.node(op, t.off)
+	n.name, n.value, n.kind = "matrix."+axis, v, v.Kind
+	return n
+}
+
 // contextFeature reports whether name is a recognized (future) context
 // namespace and its feature label; unknown namespaces are rejected with a
 // distinct unknown_context diagnostic.
@@ -660,7 +686,7 @@ func contextFeature(name string) (string, bool) {
 		return "exports", true
 	case "env":
 		return "env", true
-	case "matrix", "matrix_bind":
+	case "matrix_bind":
 		return name, true
 	case "inputs":
 		return "inputs", true

@@ -455,9 +455,9 @@ type treeNode struct {
 	logicGraph            *logicGraph
 	park                  *park.Attempt // PARK lane question phase; nil without park events.
 	parkCause             Cause
-	answer                *sealedAnswer // A finished exporter's value, read by the owner.
-	parkResume            bool          // C accepted; awaits ordered admission.
-	logicNames            map[string]*treeNode
+	answer                *sealedAnswer          // A finished exporter's value, read by the owner.
+	parkResume            bool                   // C accepted; awaits ordered admission.
+	logicNames            map[string][]*treeNode // A family name lists its rows.
 	logicMembers          []*treeNode
 	logicMemberAt         []int       // logicMembers[j] -> graph item index (built per bind, immutable)
 	logicItemAt           []int       // graph item index -> logicMembers index, -1 if unnamed/order-only
