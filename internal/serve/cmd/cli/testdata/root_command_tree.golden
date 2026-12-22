@@ -267,6 +267,7 @@ ping|--timeout||duration|1m0s
 ping|ping [--role smart|fast|worker|reviewer|<custom role>] [--model <atom-or-provider/model>] [--json] [--timeout 1m] [--prompt "<custom>"]
 projects|--json||bool|false
 projects|projects
+projects relink|relink <old-root> <new-root>
 providers add|--api-key||string|
 providers add|--base-url||string|
 providers add|--enable||bool|true
