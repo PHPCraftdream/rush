@@ -13,7 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
-// settled states, mirroring the engine's causeState (engine_logic.go:868);
+// settled states, mirroring the engine's causeState (jobbatch/engine.go);
 // D1's stop intent latches 'stop' unless a cause was already recorded.
 func causeTerminalState(cause string) string {
 	switch jobbatch.Cause(cause) {

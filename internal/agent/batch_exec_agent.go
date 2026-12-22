@@ -366,7 +366,9 @@ func (e *batchAgentExecution) parkOrResolveImpl(ctx context.Context, turn childa
 				slog.Error("batch park: park watcher exhausted", "node", string(e.nodeID), "err", err)
 			}
 		}, e.scope.state.HeldParkSequence, func(sequence uint64) error { return e.resolvePublishedQuestions(ctx, sequence) }, e.scope.state.ReleaseHeld,
-		func(err error) { e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: err.Error()}, report) }, nil)
+		func(err error) {
+			e.finish(jobbatch.Result{State: jobbatch.StateFailed, Summary: err.Error(), Fault: true}, report)
+		}, nil)
 }
 
 // watch waits for turn completion, then confirmed scope closure, and reports exactly once.

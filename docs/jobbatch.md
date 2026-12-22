@@ -39,6 +39,14 @@ Historical transcript display and presentation promises remain; no signoff
 reductions are implied. Detailed rollout is also summarized in the
 [README](../README.md#batch-runtime-rollout-and-data).
 
+## Tolerated failures (`continue_on_error`)
+
+The engine keeps two facts for a tolerated leaf. The node state is the effective result, `completed`; it is what `needs`, `if`, counts, sequential order, parent and root results read. The outcome (`outcome_state`, code, summary and the stored response envelope) is what the executor reported, `failed`. Nothing else produces `completed` over a failed outcome, so every view derives `tolerated` from those two columns and no column was added.
+
+Only a reported failure with no latched cause is covered. A stop, deadline, host closing, question expiry, host loss or skip latches a cause or writes another state; a start rejection never reaches settlement. Also excluded are failures that the engine or an executor marks as not the task's own: invalid state or code, unknown effect, a child stopped by the operator, a tool panic, payload, kind, tool or binding faults, a cancelled or timed-out run context, and a failed question publication. A tool's own limit that the tool reports as an error response (for example the background wall or idle limit of a shell command) is an ordinary failure and is covered.
+
+The declaration is stored in `batch_logic_definitions` as `definition_version` 2 (version 1 plus `continue_on_error`), so it survives handoff, adoption and Add without a migration. A binary that knows only version 1 refuses to adopt such a root instead of dropping the declaration.
+
 ## Durable question receipts (storage only, dormant)
 
 Question controls consult the durable resume ledger before ordinary inject, await, or resume/new-generation actions. Child-addressed controls (model and CLI `sessions inject`, inject_agent with or without interrupt, `resume_session_id`) use exact child scoping, while `await_tasks` uses owner scoping for its own children. A waiting/answered row or an answer without a consumed-message receipt blocks those actions, even if notices are absent or stale; unreadable ledger state refuses. Read-only inspect reports the durable hold as `awaiting_answer`, and finalization treats an outstanding durable question as a held-question pause (unreadable state fails closed before sealing); neither claims to answer it. The exact parked-question answer path and the legacy held-notice bridge when no durable question row exists keep their existing behavior.
