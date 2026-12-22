@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,20 +312,23 @@ func TestParkWatcherDelayedYBarrier(t *testing.T) {
 	require.Equal(t, 1, accepted, "the delayed Y must be ACCEPTED by the retrying watcher")
 }
 
-// TestParkWatcherPermanentYExhaustion: a bounded permanent Y refusal is
-// propagated as an observable error from ParkWatcher.
-func TestParkWatcherPermanentYExhaustion(t *testing.T) {
-	yErr := errors.New("Y permanently refused")
+// TestParkWatcherRetriesYBeyondBoundedAttempts verifies that persistent Y
+// refusals do not abandon the park; the watcher retries until delivery succeeds.
+func TestParkWatcherRetriesYBeyondBoundedAttempts(t *testing.T) {
+	yErr := errors.New("Y temporarily refused")
+	var attempts atomic.Int32
 	port := ParkPortFunc(func(_ context.Context, e jobbatch.Event) error {
-		if e.Type == jobbatch.EventParkAcknowledged {
+		if e.Type == jobbatch.EventParkAcknowledged && attempts.Add(1) <= parkSettleAttempts+1 {
 			return yErr
 		}
 		return nil
 	})
 	exit := make(chan struct{})
 	close(exit)
-	require.ErrorIs(t, ParkWatcher(t.Context(), port, "N", 1, 7, time.Second, exit,
-		func(context.Context) bool { return true }, func(jobbatch.Result) {}), yErr)
+	require.NoError(t, ParkWatcher(t.Context(), port, "N", 1, 7, time.Second, exit,
+		func(context.Context) bool { return true }, func(jobbatch.Result) {},
+		func(context.Context, int) {}))
+	require.Equal(t, int32(parkSettleAttempts+2), attempts.Load())
 }
 
 func TestScopeExactPublicationUsesDurableSequence(t *testing.T) {
