@@ -6,6 +6,7 @@ package queue
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -71,6 +72,13 @@ type Task struct {
 	VerifyLock    string
 	VerifyEnv     string
 	VerifyTimeout string
+	// Fork patch (runopts): the shared run-input flags stored on the row
+	// and forwarded verbatim to the spawned rush run:
+	// --until-review-pass, --max-attempts (NULL when not stored) and the
+	// --system-prompt-include paths as a JSON array ('' = none).
+	UntilReviewPass      bool
+	MaxAttempts          sql.NullInt64
+	SystemPromptIncludes string
 }
 
 // deriveState maps (status, wait_reason) to the public State value: a pending
@@ -99,6 +107,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 		&t.Worktree, &t.WorktreeBase, &t.WorktreeBranch, &t.WorktreeFetch,
 		&t.Attempts, &t.RetryCount, &t.WaitReason, &t.DueAt,
 		&t.VerifyCommand, &t.VerifyRounds, &t.VerifyLock, &t.VerifyEnv, &t.VerifyTimeout,
+		&t.UntilReviewPass, &t.MaxAttempts, &t.SystemPromptIncludes,
 	); err != nil {
 		return Task{}, err
 	}
@@ -110,7 +119,11 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 // ("SELECT *" style expansion, matching internal/db/sql). workspace_root is
 // part of it since WS-1 (#1142 step C): an operator listing the queue must
 // see which checkout a task belongs to.
-const taskColumns = `id, COALESCE(session_id,''), prompt, COALESCE(role,''), COALESCE(max_cost,0), COALESCE(max_tokens,0), COALESCE(timeout_sec,0), status, cost, tokens, COALESCE(exit_reason,''), created_at, started_at, finished_at, workspace_root, COALESCE(worktree,''), COALESCE(worktree_base,''), COALESCE(worktree_branch,''), COALESCE(worktree_fetch,0), COALESCE(attempts,0), COALESCE(retry_count,0), COALESCE(wait_reason,''), COALESCE(due_at,0)` + verifyColumnsSuffix
+const taskColumns = `id, COALESCE(session_id,''), prompt, COALESCE(role,''), COALESCE(max_cost,0), COALESCE(max_tokens,0), COALESCE(timeout_sec,0), status, cost, tokens, COALESCE(exit_reason,''), created_at, started_at, finished_at, workspace_root, COALESCE(worktree,''), COALESCE(worktree_base,''), COALESCE(worktree_branch,''), COALESCE(worktree_fetch,0), COALESCE(attempts,0), COALESCE(retry_count,0), COALESCE(wait_reason,''), COALESCE(due_at,0)` + verifyColumnsSuffix + runOptsColumnsSuffix
+
+// runOptsColumnsSuffix is the additive shared run-input flag persistence
+// suffix, in scanTask order.
+const runOptsColumnsSuffix = `, COALESCE(until_review_pass,0), max_attempts, COALESCE(system_prompt_includes,'')`
 
 // verifyColumnsSuffix is the additive `rush run --verify*` persistence suffix
 // (fork patch (verify)): one entry per Task verify field, in scanTask order.
@@ -216,6 +229,9 @@ func ensureQueueColumns(ctx context.Context, db *sql.DB) error {
 		{"verify_lock", "ALTER TABLE queue_tasks ADD COLUMN verify_lock TEXT NOT NULL DEFAULT ''"},
 		{"verify_env", "ALTER TABLE queue_tasks ADD COLUMN verify_env TEXT NOT NULL DEFAULT ''"},
 		{"verify_timeout", "ALTER TABLE queue_tasks ADD COLUMN verify_timeout TEXT NOT NULL DEFAULT ''"},
+		{"until_review_pass", "ALTER TABLE queue_tasks ADD COLUMN until_review_pass INTEGER NOT NULL DEFAULT 0"},
+		{"max_attempts", "ALTER TABLE queue_tasks ADD COLUMN max_attempts INTEGER"},
+		{"system_prompt_includes", "ALTER TABLE queue_tasks ADD COLUMN system_prompt_includes TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, c := range wanted {
 		if existing[c.name] {
@@ -293,6 +309,15 @@ func verifyInsertArgs(args []any, t Task) []any {
 	return append(args, t.VerifyCommand, t.VerifyRounds, t.VerifyLock, t.VerifyEnv, t.VerifyTimeout)
 }
 
+// runOptsInsertCols is the additive shared run-input flag column list
+// shared by both AddTask INSERT statements.
+const runOptsInsertCols = `, until_review_pass, max_attempts, system_prompt_includes`
+
+// runOptsInsertArgs appends the matching argument values to args.
+func runOptsInsertArgs(args []any, t Task) []any {
+	return append(args, t.UntilReviewPass, t.MaxAttempts, t.SystemPromptIncludes)
+}
+
 // VerifyEnvPairs splits the stored newline-joined --verify-env pairs back
 // into KEY=VAL entries (empty when the task carries no verify env).
 func (t Task) VerifyEnvPairs() []string {
@@ -300,6 +325,32 @@ func (t Task) VerifyEnvPairs() []string {
 		return nil
 	}
 	return strings.Split(t.VerifyEnv, "\n")
+}
+
+// SystemPromptIncludePaths decodes the stored JSON array of
+// --system-prompt-include paths; nil when empty or malformed.
+func (t Task) SystemPromptIncludePaths() []string {
+	if t.SystemPromptIncludes == "" {
+		return nil
+	}
+	var paths []string
+	if err := json.Unmarshal([]byte(t.SystemPromptIncludes), &paths); err != nil {
+		return nil
+	}
+	return paths
+}
+
+// EncodeSystemPromptIncludes encodes --system-prompt-include paths for
+// storage (” when none).
+func EncodeSystemPromptIncludes(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(paths)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // AddTask inserts a new pending task, storing lane worktree metadata
@@ -335,16 +386,16 @@ func (s *Service) AddTask(ctx context.Context, t Task) (string, error) {
 			return "", fmt.Errorf(dup, t.Worktree)
 		}
 		_, err = rx.ExecContext(ctx,
-			`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch, worktree_fetch`+verifyInsertCols+`)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			verifyInsertArgs([]any{
+			`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch, worktree_fetch`+verifyInsertCols+runOptsInsertCols+`)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			runOptsInsertArgs(verifyInsertArgs([]any{
 				id,
 				sql.NullString{String: t.SessionID, Valid: t.SessionID != ""},
 				t.Prompt,
 				sql.NullString{String: t.Role, Valid: t.Role != ""},
 				t.MaxCost, t.MaxTokens, t.TimeoutSec, now, s.workspaceRoot,
 				t.Worktree, t.WorktreeBase, t.WorktreeBranch, t.WorktreeFetch,
-			}, t)...,
+			}, t), t)...,
 		)
 		if err != nil {
 			rx.Rollback()
@@ -360,16 +411,16 @@ func (s *Service) AddTask(ctx context.Context, t Task) (string, error) {
 	}
 
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch, worktree_fetch`+verifyInsertCols+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		verifyInsertArgs([]any{
+		`INSERT INTO queue_tasks (id, session_id, prompt, role, max_cost, max_tokens, timeout_sec, status, created_at, workspace_root, worktree, worktree_base, worktree_branch, worktree_fetch`+verifyInsertCols+runOptsInsertCols+`)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runOptsInsertArgs(verifyInsertArgs([]any{
 			id,
 			sql.NullString{String: t.SessionID, Valid: t.SessionID != ""},
 			t.Prompt,
 			sql.NullString{String: t.Role, Valid: t.Role != ""},
 			t.MaxCost, t.MaxTokens, t.TimeoutSec, now, s.workspaceRoot,
 			t.Worktree, t.WorktreeBase, t.WorktreeBranch, t.WorktreeFetch,
-		}, t)...,
+		}, t), t)...,
 	)
 	if err != nil {
 		return "", fmt.Errorf("queue add: %w", err)
