@@ -43,6 +43,10 @@ type BatchExternalSpec struct {
 	// Matrix and MatrixBind expand one leaf under a parallel batch into rows.
 	Matrix     json.RawMessage `json:"matrix,omitempty"`
 	MatrixBind json.RawMessage `json:"matrix_bind,omitempty"`
+	// Inputs is the root-only object of immutable typed literals.
+	Inputs json.RawMessage `json:"inputs,omitempty"`
+	// Outputs declares what a successful `view` leaf publishes.
+	Outputs json.RawMessage `json:"outputs,omitempty"`
 	// family is the encoded family of an expanded row.
 	family string
 	// Resumable is a dormant root-level mode declaration. The walker accepts
@@ -62,7 +66,27 @@ func (x BatchExternalSpec) SpecWithAgentDepth(trusted int) (jobbatch.Spec, error
 		}
 		depth = *x.MaxAgentDepth
 	}
+	// The served entry: values stay closed however the walker is configured.
+	if feature := x.declaredValues(); feature != "" {
+		return jobbatch.Spec{}, &logic.Diagnostic{Code: "not_yet_available", Path: feature, Feature: feature}
+	}
 	return x.specRoot(depth)
+}
+
+// declaredValues names the first value declaration of the tree; "" is none.
+func (x BatchExternalSpec) declaredValues() string {
+	switch {
+	case x.Inputs != nil:
+		return "inputs"
+	case x.Outputs != nil:
+		return "outputs"
+	}
+	for _, child := range x.Items {
+		if feature := child.declaredValues(); feature != "" {
+			return feature
+		}
+	}
+	return ""
 }
 
 // Spec translates the external schema using the CLI default cap.
@@ -91,6 +115,14 @@ func (x BatchExternalSpec) specRoot(depth int) (jobbatch.Spec, error) {
 	}
 	if spec.Batch != nil {
 		spec.Batch.Resumable = x.Resumable
+	}
+	if x.Inputs != nil {
+		if spec.Batch == nil {
+			return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: "inputs", Feature: "inputs"}
+		}
+		if spec.Batch.Inputs, err = logic.ParseInputs(x.Inputs); err != nil {
+			return jobbatch.Spec{}, err
+		}
 	}
 	return spec, nil
 }
@@ -123,6 +155,17 @@ func (x BatchExternalSpec) specAt(depth int, path string, rows *int) (jobbatch.S
 			}
 			base.ExportsAnswer = true
 		}
+		if x.Outputs != nil {
+			switch {
+			case x.Tool != tools.ViewToolName:
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "invalid_placement", Path: path + "outputs", Feature: "outputs"}
+			case x.ID == nil:
+				return jobbatch.Spec{}, &logic.Diagnostic{Code: "missing_id", Path: path + "id", Feature: "outputs"}
+			}
+			if base.Outputs, err = logic.ParseOutputs(x.Outputs); err != nil {
+				return jobbatch.Spec{}, err
+			}
+		}
 		if x.Timeout != nil {
 			timeout, code := parseLeafTimeout(*x.Timeout)
 			if code != "" {
@@ -148,6 +191,7 @@ func (x BatchExternalSpec) specAt(depth int, path string, rows *int) (jobbatch.S
 			}
 			leafSpec.Task.Payload, leafSpec.Task.ContinueOnError = base.Payload, base.ContinueOnError
 			leafSpec.Task.Timeout, leafSpec.Task.ExportsAnswer = base.Timeout, base.ExportsAnswer
+			leafSpec.Task.Outputs = base.Outputs
 			return leafSpec, nil
 		}
 		return jobbatch.Spec{Task: base}, nil

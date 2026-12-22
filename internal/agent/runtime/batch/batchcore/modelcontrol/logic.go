@@ -37,8 +37,6 @@ import (
 // logic.Bind exactly (exports shares the outputs
 // feature).
 var laterModelLogicFields = map[string]string{
-	"outputs":        "outputs",
-	"inputs":         "inputs",
 	"env":            "env",
 	"answers":        "answers",
 	"exports_answer": "exports_answer",
@@ -48,6 +46,10 @@ var laterModelLogicFields = map[string]string{
 // matrixModelFields are the leaf-only matrix members; logic.Expand validates
 // what they hold.
 var matrixModelFields = map[string]bool{"matrix": true, "matrix_bind": true}
+
+// valueModelFields declare frozen values: outputs on a leaf, inputs on the
+// batch_run spec root; logic.ParseOutputs/ParseInputs validate the members.
+var valueModelFields = map[string]bool{"inputs": true, "outputs": true}
 
 // logicModelFields are the leaf-only logic members.
 var logicModelFields = map[string]bool{"id": true, "needs": true, "if": true, "continue_on_error": true}
@@ -69,6 +71,9 @@ var canonicalModelKeys = func() map[string]bool {
 		m[k] = true
 	}
 	for k := range matrixModelFields {
+		m[k] = true
+	}
+	for k := range valueModelFields {
 		m[k] = true
 	}
 	return m
@@ -204,12 +209,12 @@ func walkModelLogicNode(raw []byte, path string) error {
 			}
 			continue
 		}
-		if matrixModelFields[key] {
+		if matrixModelFields[key] || valueModelFields[key] {
 			code := ""
 			switch trimmed := jsonTrimSpace(value); {
 			case string(trimmed) == "null":
 				code = "invalid_null"
-			case !leaf:
+			case key == "inputs" && (leaf || path != ""), key != "inputs" && !leaf:
 				code = "invalid_placement"
 			case trimmed[0] != '{':
 				code = "invalid_type"
@@ -332,7 +337,7 @@ func checkModelKeySpellings(raw []byte, path string) error {
 			seenSpec = true
 			continue
 		}
-		if logicModelFields[k.name] || matrixModelFields[k.name] {
+		if logicModelFields[k.name] || matrixModelFields[k.name] || valueModelFields[k.name] {
 			if seenLogic[k.name] {
 				return &logic.Diagnostic{Code: "duplicate_field", Path: fieldPath, Feature: "logic", Offset: k.off}
 			}

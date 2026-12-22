@@ -53,6 +53,12 @@ The spec is in [batch spec formats](batch-spec-formats.md#static-matrix-matrix-m
 
 A matrix row is stored in `batch_logic_definitions` as `definition_version` 5, or 6 with `continue_on_error`, with `needs_json` holding `{"needs":[...],"family":{...}}`. An older binary refuses to adopt such a root. No migration was needed. Status views show each row as a node of its own, with the template's `id`; the REST node adds `matrix_row` and `matrix_values`.
 
+## Typed values (`inputs`, `outputs`)
+
+The spec is in [batch spec formats](batch-spec-formats.md#typed-values-inputs-outputs-data-functions). `inputs` is part of the root batch spec and `outputs` part of a task spec, both as canonical JSON, so they take part in the spec hash. The `view` executor reports only its resource classification; the engine checks it against the declaration when it accepts the settlement and either publishes every value or fails the leaf `output_contract`.
+
+The declarations are stored in `batch_logic_definitions`: a producer's row, and one row for the root node holding the inputs, both with `definition_version` 9 (10 with `continue_on_error`) and `needs_json` holding `{"needs":[...],"outputs":{...}}` or `{"needs":[],"inputs":{...}}`. The published values are the `outputs` member of the node's `response_envelope`, written with the settlement. A resume reads them from there and refuses to adopt a root whose successful producer has none. An older binary refuses versions 9 and 10. No migration was needed. The stored envelope that status surfaces return includes `outputs`.
+
 ## Leaf timeout (`timeout`)
 
 The deadline belongs to the active attempt: the Runner arms it when it starts the leaf, so waiting in `needs`, for capacity or before the first start is free. Expiry latches the `timeout` cause, the leaf goes to `cancelling` and then `timed_out`; dependents read it only once the leaf is terminal. A wake-only check-in from a tool input never stops anything. A park on a question does not stop a declared timeout. The limit that the served intake fills in for a leaf without one does stop: it counts again, with the time left, when the continuation starts, and it does not bound the question.

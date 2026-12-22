@@ -220,6 +220,7 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 			Outcome: jobbatch.Outcome{
 				State: jobbatch.State(n.OutcomeState), Code: n.OutcomeCode, Summary: n.OutcomeSummary,
 			},
+			Outputs:        committedOutputs(n),
 			Token:          uint64(n.Token),
 			Attempts:       int(n.Attempts),
 			Control:        jobbatch.ControlState(n.ControlState),
@@ -247,14 +248,34 @@ func buildAdopted(img *Image, ledger []db.BatchParkImageRow, ad adoptionRow) (*j
 	return out, nil
 }
 
+// committedOutputs reads the values one settlement committed beside its
+// response envelope. An unreadable envelope reads as none; the import then
+// refuses a producer that promised them.
+func committedOutputs(n *NodeImage) string {
+	var envelope struct {
+		Outputs json.RawMessage `json:"outputs"`
+	}
+	if !n.ResponseEnvelope.Valid || json.Unmarshal([]byte(n.ResponseEnvelope.String), &envelope) != nil {
+		return ""
+	}
+	return string(envelope.Outputs)
+}
+
 // adoptSpec rebuilds the stored specification verbatim; a leaf with a stored
 // logic definition gets its needs/if gate back.
 func adoptSpec(n *NodeImage, defs map[string]Requirement) (jobbatch.Spec, error) {
 	if n.Kind != "task" {
-		return jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		batch := &jobbatch.BatchSpec{
 			Mode: jobbatch.Mode(n.Mode.String), OnFail: jobbatch.OnFail(n.OnFail.String),
 			Notify: jobbatch.Notify(n.Notify.String), MaxParallel: int(n.MaxParallel),
-		}}, nil
+		}
+		if d, ok := defs[n.NodeID]; ok {
+			if _, _, known := db.BatchLogicDefinitionFlags(d.DefinitionVersion); !known {
+				return jobbatch.Spec{}, &CorruptError{Part: "logic", Detail: fmt.Sprintf("%s: definition version %d", n.NodeID, d.DefinitionVersion)}
+			}
+			batch.Inputs = d.Inputs
+		}
+		return jobbatch.Spec{Batch: batch}, nil
 	}
 	spec := jobbatch.Spec{Task: &jobbatch.TaskSpec{}}
 	if d, ok := defs[n.NodeID]; ok {
@@ -292,7 +313,7 @@ func adoptLogicLeaf(d Requirement) (jobbatch.Spec, error) {
 			return jobbatch.Spec{}, err
 		}
 	}
-	spec.Task.ContinueOnError, spec.Task.ExportsAnswer = tolerant, exports
+	spec.Task.ContinueOnError, spec.Task.ExportsAnswer, spec.Task.Outputs = tolerant, exports, d.Outputs
 	return spec, nil
 }
 

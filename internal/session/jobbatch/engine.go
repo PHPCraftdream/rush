@@ -151,8 +151,9 @@ func (e *Engine) Apply(ev Event) (Transition, error) {
 		e.parkReleaseIfHeld(n) // PARK unit release is guarded; see engine_park.go.
 		e.parkSettleLeaf(n, t) // K disposition + charge mirror before terminal.
 		e.generation[n.task.Group]++
-		n.view.Outcome = Outcome{State: ev.Result.State, Code: ev.Result.Code, Summary: ev.Result.Summary}
-		e.terminal(n, settledState(n, ev.Result), t)
+		t.Event.Result = n.publish(ev.Result) // The committed event carries published values.
+		n.view.Outcome = Outcome{State: t.Event.Result.State, Code: t.Event.Result.Code, Summary: t.Event.Result.Summary}
+		e.terminal(n, settledState(n, t.Event.Result), t)
 	case EventControlReported:
 		n.view.ControlPending = false
 		n.view.ControlError = ev.Code
@@ -462,6 +463,7 @@ type treeNode struct {
 	logicMemberAt         []int       // logicMembers[j] -> graph item index (built per bind, immutable)
 	logicItemAt           []int       // graph item index -> logicMembers index, -1 if unnamed/order-only
 	q                     *queueEntry // This leaf's entry in the persistent pending-decision queue.
+	nodeValues
 }
 
 func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, count *int) (*treeNode, error) {
@@ -474,6 +476,9 @@ func (e *Engine) build(s Spec, id ID, parent *treeNode, ordinal, depth int, coun
 	if parent != nil {
 		n.view.Parent = parent.view.ID
 		n.view.Root = parent.view.Root
+	}
+	if err := n.declareValues(s); err != nil {
+		return nil, err
 	}
 	if s.Task != nil {
 		if s.Task.Kind == "" || s.Task.Timeout < 0 {
