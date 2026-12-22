@@ -233,6 +233,11 @@ func newAPIBatchShowCmd() *cobra.Command {
 func apiBatchNodeRows(batch *apiclient.Batch) []apiclient.BatchNode {
 	rows := append([]apiclient.BatchNode(nil), batch.Nodes...)
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Ordinal < rows[j].Ordinal })
+	for i := range rows {
+		if rows[i].Tolerated {
+			rows[i].State += " (failed, tolerated)"
+		}
+	}
 	return rows
 }
 

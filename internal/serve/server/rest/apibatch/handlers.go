@@ -22,16 +22,18 @@ const (
 
 // APIBatchNode is the explicit DTO of one batch node: never a raw row.
 type APIBatchNode struct {
-	ID             string  `json:"id"`
-	ParentID       string  `json:"parent_id,omitempty"`
-	Kind           string  `json:"kind"`
-	Ordinal        int64   `json:"ordinal"`
-	State          string  `json:"state"`
-	Cause          string  `json:"cause,omitempty"`
-	Tool           string  `json:"tool,omitempty"`
-	OutcomeState   string  `json:"outcome_state,omitempty"`
-	OutcomeCode    string  `json:"outcome_code,omitempty"`
-	OutcomeSummary string  `json:"outcome_summary,omitempty"`
+	ID             string `json:"id"`
+	ParentID       string `json:"parent_id,omitempty"`
+	Kind           string `json:"kind"`
+	Ordinal        int64  `json:"ordinal"`
+	State          string `json:"state"`
+	Cause          string `json:"cause,omitempty"`
+	Tool           string `json:"tool,omitempty"`
+	OutcomeState   string `json:"outcome_state,omitempty"`
+	OutcomeCode    string `json:"outcome_code,omitempty"`
+	OutcomeSummary string `json:"outcome_summary,omitempty"`
+	// Tolerated marks a completed leaf whose outcome_state stays failed.
+	Tolerated      bool    `json:"tolerated,omitempty"`
 	ChildSessionID string  `json:"child_session_id,omitempty"`
 	Output         *string `json:"output,omitempty"`
 	OutputStatus   string  `json:"output_status,omitempty"`
@@ -107,6 +109,7 @@ func apiBatchDTO(view apiBatchView) APIBatch {
 
 func apiBatchNodeDTO(node db.BatchNode, view apiBatchView) APIBatchNode {
 	dto := APIBatchNode{ID: node.NodeID, Kind: node.Kind, Ordinal: node.Ordinal, State: node.State, Cause: node.Cause, OutcomeState: node.OutcomeState, OutcomeCode: node.OutcomeCode, OutcomeSummary: node.OutcomeSummary}
+	dto.Tolerated = jobbatch.Tolerated(node.State, node.OutcomeState)
 	if node.ParentID.Valid {
 		dto.ParentID = node.ParentID.String
 	}
