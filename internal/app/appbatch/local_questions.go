@@ -255,8 +255,8 @@ func BatchOwnerAnswerRef(rootID, nodeID string, token, sequence, acceptedRevisio
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-// BatchOwnerAnswerExact is the ONE owner-scoped exact answer behind the App:
-// the owner session, the question reference and the bytes all arrive as
+// BatchActorAnswerExact is the ONE owner-scoped exact answer behind the App:
+// the actor, the owner session, the question reference and the bytes all arrive as
 // parameters, never from request bodies. It resolves the child session and
 // the marker depth from the persisted state exactly like the offline answer
 // command, then runs the store's exact writer (BatchAcceptChildAnswerExact).
@@ -264,7 +264,7 @@ func BatchOwnerAnswerRef(rootID, nodeID string, token, sequence, acceptedRevisio
 // receipt read after the accept: delivered is true only when the answer row's
 // consumed_message_id exists. Typed refusals surface the resume and
 // sessionbatch sentinels; any other error is a store fault, never a receipt.
-func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {
+func BatchActorAnswerExact(ctx context.Context, conn *sql.DB, actor resume.RoutePrincipal, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {
 	if conn == nil || owner == "" {
 		return BatchOwnerAnswerReceipt{}, fmt.Errorf("appbatch: exact answer: %w", resume.ErrValidation)
 	}
@@ -315,7 +315,7 @@ func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nod
 		return BatchOwnerAnswerReceipt{}, err
 	}
 	receipt, err := sessionbatch.NewBatchStore(conn).BatchAcceptChildAnswerExact(ctx, owner, sessionbatch.BatchAcceptAnswerInput{
-		Ref: ref, ChildSessionID: question.ChildSessionID, ActorSessionID: owner, ActorKind: "session",
+		Ref: ref, ChildSessionID: question.ChildSessionID, ActorSessionID: actor.ID, ActorKind: actor.Kind,
 		Text: text, RouteRevision: routeRevision, Depth: depth, AcceptedAt: time.Now().Unix(),
 	})
 	if err != nil {

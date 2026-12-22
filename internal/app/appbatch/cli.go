@@ -168,6 +168,44 @@ func BatchCLISpecWithQuestionRoute(p BatchCLIParams, ctx context.Context, owner,
 	return b.TranslateSpec(ctx, owner, messageID, spec)
 }
 
+// OwnsBatchRoot reports whether root is exactly a batch root of the owner
+// session.
+func OwnsBatchRoot(ctx context.Context, conn *sql.DB, owner, root string) (bool, error) {
+	var stored string
+	err := conn.QueryRowContext(ctx,
+		`SELECT owner_session_id FROM batch_nodes WHERE node_id = ? AND root_id = ?`, root, root).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && stored == owner, err
+}
+
+// QuestionActor is who lists and answers the owner's questions of root: the
+// declared operator for a root the owner holds that was stamped for that
+// operator, else the owner session. A zero operator declares nobody.
+func QuestionActor(ctx context.Context, conn *sql.DB, operator resume.RoutePrincipal, owner, root string) (resume.RoutePrincipal, error) {
+	session := resume.RoutePrincipal{Kind: "session", ID: owner}
+	if operator == (resume.RoutePrincipal{}) {
+		return session, nil
+	}
+	owned, err := OwnsBatchRoot(ctx, conn, owner, root)
+	if err != nil || !owned {
+		return session, err
+	}
+	profile, found, err := resume.ReadRootProfileTx(ctx, db.New(conn), root)
+	if err != nil || !found || profile.PrincipalKind != operator.Kind || profile.PrincipalID != operator.ID {
+		return session, err
+	}
+	return operator, nil
+}
+
+// BatchOwnerAnswerExact is BatchActorAnswerExact with the owner session as the
+// actor.
+func BatchOwnerAnswerExact(ctx context.Context, conn *sql.DB, owner, rootID, nodeID string, token, sequence, routeRevision int64, text string) (BatchOwnerAnswerReceipt, error) {
+	return BatchActorAnswerExact(ctx, conn, resume.RoutePrincipal{Kind: "session", ID: owner}, owner,
+		rootID, nodeID, token, sequence, routeRevision, text)
+}
+
 func BatchAutoApproveOwner(p BatchCLIParams, owner string) {
 	if p.Perms == nil || p.Perms() == nil {
 		return
