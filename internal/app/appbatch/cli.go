@@ -665,9 +665,8 @@ type DurableBatchCapabilities interface {
 	LeafBindings(ctx context.Context, spec jobbatch.Spec) *CapabilityRefusal
 }
 
-// refusingDurableCaps is the production-default port value: every capability
-// is refused with park_unavailable. No production path reaches
-// BatchSubmitDurable with anything else.
+// refusingDurableCaps is the port of an App without the park-resume profile:
+// every capability is refused with park_unavailable.
 type refusingDurableCaps struct{}
 
 func (refusingDurableCaps) DurableStore(context.Context) (*sql.DB, *CapabilityRefusal) {
@@ -686,7 +685,7 @@ func (refusingDurableCaps) LeafBindings(context.Context, jobbatch.Spec) *Capabil
 	return newCapabilityRefusal(CapsReasonParkUnavailable, nil)
 }
 
-// ProductionDurableCapabilities is THE production-default port value.
+// ProductionDurableCapabilities is the fail-closed default port value.
 var ProductionDurableCapabilities DurableBatchCapabilities = refusingDurableCaps{}
 
 // durableScopeKey derives the durable scope key from the authenticated local
@@ -707,10 +706,36 @@ func durableScopeKey(dataDir string) (string, error) {
 	return hex.EncodeToString(sum[:16]), nil
 }
 
+// CheckDurableCapabilities refuses, before anything is written, a batch that
+// could not be saved for a resume. The refusal is a *CapabilityRefusal.
+func CheckDurableCapabilities(ctx context.Context, spec jobbatch.Spec, caps DurableBatchCapabilities) error {
+	if caps == nil {
+		caps = ProductionDurableCapabilities
+	}
+	if _, ref := caps.DurableStore(ctx); ref != nil {
+		return ref
+	}
+	if _, ref := caps.CompatibleWriters(ctx); ref != nil {
+		return ref
+	}
+	ports, ref := caps.ParkRestore(ctx)
+	if ref != nil {
+		return ref
+	}
+	if ports.Park == nil {
+		return newCapabilityRefusal(CapsReasonParkUnavailable, nil)
+	}
+	if ports.Consume == nil {
+		return newCapabilityRefusal(CapsReasonRestoreUnavailable, nil)
+	}
+	if ref := caps.LeafBindings(ctx, spec); ref != nil {
+		return ref
+	}
+	return nil
+}
+
 // BatchSubmitDurable is the stamped durable submit behind the fail-closed
-// capability port (LOCAL-Q durable lane). caps are a PARAMETER: production
-// never calls this with a capable implementation, and the production-default
-// port value refuses everything with park_unavailable. Gate order: owner
+// capability port: nil caps refuse with park_unavailable. Gate order: owner
 // runtime and batch-root checks, identity, scope key, every capability
 // method, translation with the question route enabled, stamp composition,
 // stamped submit. A refusal at any gate happens BEFORE translation and
@@ -730,27 +755,8 @@ func BatchSubmitDurable(p BatchCLIParams, ctx context.Context, owner string, spe
 	if err != nil {
 		return "", newCapabilityRefusal(CapsReasonScopeUnavailable, err)
 	}
-	if caps == nil {
-		caps = ProductionDurableCapabilities
-	}
-	if _, ref := caps.DurableStore(ctx); ref != nil {
-		return "", ref
-	}
-	if _, ref := caps.CompatibleWriters(ctx); ref != nil {
-		return "", ref
-	}
-	ports, ref := caps.ParkRestore(ctx)
-	if ref != nil {
-		return "", ref
-	}
-	if ports.Park == nil {
-		return "", newCapabilityRefusal(CapsReasonParkUnavailable, nil)
-	}
-	if ports.Consume == nil {
-		return "", newCapabilityRefusal(CapsReasonRestoreUnavailable, nil)
-	}
-	if ref := caps.LeafBindings(ctx, spec); ref != nil {
-		return "", ref
+	if err := CheckDurableCapabilities(ctx, spec, caps); err != nil {
+		return "", err
 	}
 	createdAt := time.Now().Unix()
 	stamp := jobbatch.AdmissionStamp{

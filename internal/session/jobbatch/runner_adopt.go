@@ -30,6 +30,7 @@ package jobbatch
 // Receipts of terminal leaves are history: never validated, never seeding floors.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -80,6 +81,11 @@ type AdoptedNode struct {
 	// accepted but unconsumed A (Running); phase alone cannot do so.
 	ResumePending bool
 	Announced     bool
+	// ParkSeqFloor and ProjectionFloor are this node's own floors for its park
+	// receipt; zero uses the root's. Question sequences are per node, and a
+	// sibling settling later moves only the root-wide projection.
+	ParkSeqFloor    uint64
+	ProjectionFloor uint64
 }
 
 // AdoptedRoot is the complete import image of one adopted root.
@@ -373,7 +379,10 @@ func (r *Runner) validateAdopted(image *AdoptedRoot) error {
 		if n.ResumePending && n.Park.Image.Phase != park.PhaseAnswered {
 			return fmt.Errorf("%w: invalid pending continuation %q", ErrAdoptInFlight, n.ID)
 		}
-		floor := park.AdoptFloor{Epoch: image.Epoch, Seq: image.ParkSeqFloor, Projection: image.ProjectionFloor}
+		floor := park.AdoptFloor{
+			Epoch: image.Epoch, Seq: cmp.Or(n.ParkSeqFloor, image.ParkSeqFloor),
+			Projection: cmp.Or(n.ProjectionFloor, image.ProjectionFloor),
+		}
 		if err := park.ValidateSavedImage(*n.Park, floor); err != nil {
 			return fmt.Errorf("jobbatch: adopt: node %s: %w", n.ID, err)
 		}

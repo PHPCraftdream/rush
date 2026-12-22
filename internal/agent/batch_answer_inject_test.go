@@ -10,15 +10,22 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	"github.com/PHPCraftdream/rush/internal/session/jobbatch/park"
+	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -144,4 +151,124 @@ func TestAWa5AgentChildAnswerViaRunnerInject(t *testing.T) {
 	require.Zero(t, env.asyncJobsCount())
 	env.logDebtRows(t)
 	env.logNodeRows(t, root)
+}
+
+// parkingTurn asks one durable question once proceed closes and ends the turn
+// with the park outcome, as the real agent run does.
+func parkingTurn(t *testing.T, proceed <-chan struct{}) *batchAgentTestFactory {
+	t.Helper()
+	factory := newBatchAgentTestFactory(newBatchAgentTestTurn(childagent.TurnResult{}, nil))
+	factory.useTurn = func(turn *batchAgentTestTurn, host childagent.Host) {
+		go func() {
+			<-proceed
+			ctx := agentcall.WithAskStep(context.Background(), agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "call-ask"})
+			_, err := host.Ask(ctx, 1, "which port?")
+			var outcome *agentcall.ParkOutcome
+			if !errors.As(err, &outcome) {
+				t.Errorf("durable ask did not park: %v", err)
+			}
+			turn.setRes(childagent.TurnResult{}, err)
+			turn.finish()
+			turn.exitNow()
+		}()
+	}
+	return factory
+}
+
+// An answer accepted before the park is acknowledged is consumed by the
+// acknowledgement. Fails if parkOrResolveImpl stops wrapping the port with
+// childagent.DriveOnAck.
+func TestBatchParkAckDrivesAnEarlyAnswer(t *testing.T) {
+	proceed := make(chan struct{})
+	factory := parkingTurn(t, proceed)
+	var (
+		mu     sync.Mutex
+		events []jobbatch.EventType
+		node   string
+		token  int64
+		phase  = park.PhaseWaiting
+	)
+	deps := batchAgentDeps{
+		Park: childagent.ParkPortFunc(func(_ context.Context, e jobbatch.Event) error {
+			mu.Lock()
+			defer mu.Unlock()
+			events = append(events, e.Type)
+			if e.Type == jobbatch.EventAnswerAccepted {
+				phase = park.PhaseAnswered
+			}
+			return nil
+		}),
+		ParkRegistry: childagent.NewResumeRegistry(), ParkResumeAttached: true, ParkRouteRevision: 2,
+		QuestionPublisher: &batchParkTestPublisher{rig: factory.questionRig()},
+		ReadParkAnswer: func(context.Context, resume.QuestionRef) (db.BatchAnswer, bool, error) {
+			return db.BatchAnswer{AnswerText: "8080"}, true, nil
+		},
+		ReadParkImages: func(context.Context, string, string) ([]db.BatchParkImageRow, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return []db.BatchParkImageRow{{
+				NodeID: node, Token: token, Seq: 1,
+				State: db.BatchParkImageState{Phase: string(phase), QuestionToken: token, Quiesced: true},
+			}}, nil
+		},
+	}
+	e, _, reader, reports := batchAgentTestRun(t, deps, factory)
+	require.NoError(t, e.bindChildSession(context.Background(), "child-1"))
+	reader.set(false, true)
+	mu.Lock()
+	node, token = string(e.nodeID), int64(e.snapshotExecutionRequest().Token)
+	mu.Unlock()
+	close(proceed)
+
+	require.Equal(t, jobbatch.StateCompleted, batchAgentTestReport(t, reports).State)
+	want := []jobbatch.EventType{
+		jobbatch.EventParkPublished, jobbatch.EventParkAcknowledged,
+		jobbatch.EventAnswerAccepted, jobbatch.EventAnswerConsumed,
+	}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) == len(want)
+	}, 5*time.Second, 5*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, want, events)
+	mu.Unlock()
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+}
+
+// A resumed incarnation that asks again keeps the new continuation entry
+// after its own settlement. Fails if the registration stops calling
+// disownParkResume.
+func TestBatchResumedAgentParkingAgainKeepsItsEntry(t *testing.T) {
+	proceed := make(chan struct{})
+	factory := parkingTurn(t, proceed)
+	registry := childagent.NewResumeRegistry()
+	require.NoError(t, registry.AdoptRoot("root", []childagent.AdoptedLeaf{{
+		Owner: t.Name(), Root: "root", Node: "root.1", QuestionToken: 1, Seq: 1,
+		ChildSessionID: "child-1", RouteRevision: 2, ToolCallID: "call-before", Depth: 1,
+	}}))
+	deps := batchAgentDeps{
+		Park:         childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }),
+		ParkRegistry: registry, ParkResumeAttached: true, ParkRouteRevision: 2,
+		QuestionPublisher:       &batchParkTestPublisher{rig: factory.questionRig()},
+		ValidateResumeAuthority: func(context.Context, batchAgentRunRequest, *childagent.ResumeEntry) error { return nil },
+		ConsumeChildAnswer: func(context.Context, string, string, resume.QuestionRef, int64, message.CreateMessageParams) (message.Message, bool, error) {
+			return message.Message{}, true, nil
+		},
+	}
+	e, _, reader, reports := batchAgentTestRun(t, deps, factory)
+	reader.set(false, true)
+	close(proceed)
+
+	require.Equal(t, jobbatch.StateCompleted, batchAgentTestReport(t, reports).State)
+	require.Eventually(t, func() bool {
+		select {
+		case <-e.finished:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+	require.Equal(t, 1, registry.Len(), "the second question stays resumable")
 }

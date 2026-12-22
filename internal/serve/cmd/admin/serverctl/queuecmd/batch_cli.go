@@ -30,10 +30,13 @@ var (
 
 Commands: run (execute a spec file or stdin and wait), show (node tree for
 a batch root), add (owner-process-only item addition), stop (queue a stop
-request), validate (offline structural check, no authority attestation).
+request), validate (offline structural check, no authority attestation),
+answer (store a person's answer to a question of a durable batch), resume
+(continue a paused durable batch in a new process).
 Served, answerable batches go through "rush api batch run".`,
 		Example: `rush batch run < spec.json
 rush batch show <root-id>
+rush batch resume <root-id>
 rush batch validate -f spec.json`,
 	}
 	batchRunCmd = &cobra.Command{
@@ -41,12 +44,21 @@ rush batch validate -f spec.json`,
 process. A .ktav file is parsed as Ktav; standard input is parsed as JSON
 when it is a JSON document, otherwise as Ktav.
 
-The batch runs standalone and unattended: the owner session has no
+By default the batch runs standalone and unattended: the owner session has no
 answering surface, so agent leaves are submitted WITHOUT a held-question
 answer route. ask_question is not advertised to them and any stale or
-forged ask call is rejected without a hold or a notice. If tasks need an
-answerable question route, use the served intake (rush api batch run / POST
-/batches) and answer with rush api batch answer.
+forged ask call is rejected without a hold or a notice. For an answerable
+question route, declare the batch durable or use the served intake (rush api
+batch run / POST /batches) and answer with rush api batch answer.
+
+A spec with "resumable": true, or --questions durable, makes the batch
+durable. When every unfinished task waits for an answer the command prints
+the questions with the answer and resume commands and exits 6; rush batch
+answer stores an answer and rush batch resume continues the batch in a new
+process. Only a task's own agent can ask, with a step that calls nothing
+else, and only if it has the ask_question tool (a configured worker model
+gives it). A batch that cannot be saved for a resume is refused with exit
+code 8 before it is created.
 
 This command waits for the batch. There is no detached execution; --detach
 is unsupported.
@@ -94,8 +106,8 @@ the owning session is told, and the command exits 0 with "stop settled"
 (--json: state "settled").`}
 )
 
-func batchApp(cmd *cobra.Command, owner bool) (*app.App, error) {
-	a, err := cmdkit.SetupApp(cmd)
+func batchApp(cmd *cobra.Command, owner bool, opts ...app.Option) (*app.App, error) {
+	a, err := cmdkit.SetupAppWithOptions(cmd, append(cmdkit.McpAppOptions(cmd), opts...))
 	if err != nil {
 		return nil, err
 	}
@@ -151,27 +163,41 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	// Fixture-only questions-profile resolution: refusals happen BEFORE any
-	// App or store is opened; a durable request is recorded ONLY in the
-	// fixture's result struct (absent without the fixture context) and never
-	// changes submission, routing or execution. The default tree registers no
-	// --questions flag, so resolveBatchQuestionsProfile is a no-op there.
+	// Refusals of the profile happen BEFORE any App or store is opened.
 	durable, err := resolveBatchQuestionsProfile(cmd, decl)
 	if err != nil {
 		return err
 	}
+	fixture := batchQuestionsFixtureFrom(cmd)
+	var options []app.Option
 	if durable {
-		if fixture, ok := cmd.Context().Value(batchQuestionsFixtureKey{}).(*batchQuestionsFixtureResult); ok && fixture != nil {
+		if fixture != nil {
 			fixture.DurableRequested = true
 		}
+		profile, err := batchParkResumeProfile()
+		if err != nil {
+			return batchDurableError(cmd, err)
+		}
+		options = append(options, app.WithBatchParkResume(profile))
 	}
-	a, err := batchApp(cmd, false)
+	a, err := batchApp(cmd, false, options...)
 	if err != nil {
 		return err
 	}
 	defer a.Shutdown()
 	if !a.BatchOwnerRuntime() {
 		return errors.New("batch run requires an owning runtime; detached execution is unavailable")
+	}
+	var caps appbatch.DurableBatchCapabilities
+	if durable {
+		caps = a.BatchDurableCapabilities()
+		if fixture != nil && fixture.Capabilities != nil {
+			caps = fixture.Capabilities
+		}
+		// Before the owner session is written.
+		if err := appbatch.CheckDurableCapabilities(cmd.Context(), spec, caps); err != nil {
+			return batchDurableError(cmd, err)
+		}
 	}
 	id, _ := cmd.Flags().GetString("session")
 	sess, err := a.BatchCLISession(cmd.Context(), id)
@@ -188,33 +214,21 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 	}
 	var root string
 	if durable {
-		// Fixture-only durable request: the OS-identity principal and the
-		// data-dir scope key are derived inside BatchSubmitDurable (never
-		// --session); a refusal happens there before any reservation or
-		// provider call, so no root id is printed.
-		if fixture := batchQuestionsFixtureFrom(cmd); fixture != nil {
-			durableRoot, err := a.BatchSubmitDurable(ctx, sess.ID, spec, fixture.Capabilities)
-			if err != nil {
-				var refusal *appbatch.CapabilityRefusal
-				if errors.As(err, &refusal) {
-					fixture.RefusalReason = refusal.Reason
-					return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
-				}
-				return err
-			}
-			root = durableRoot
-			fixture.RootID = durableRoot
+		root, err = a.BatchSubmitDurable(ctx, sess.ID, spec, caps)
+		if err != nil {
+			return batchDurableError(cmd, err)
 		}
-	}
-	stamped := root != ""
-	if !stamped {
+		if fixture != nil {
+			fixture.RootID = root
+		}
+	} else {
 		root, err = a.BatchSubmitRefUnattended(ctx, sess.ID, spec)
 		if err != nil {
 			return err
 		}
 	}
 	var stored db.BatchNode
-	if stamped {
+	if durable {
 		var paused *appbatch.LocalResumeResult
 		stored, paused, err = a.BatchWaitDurable(cmd.Context(), sess.ID, root)
 		if err == nil && paused != nil {
@@ -256,6 +270,22 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 		return app.NewRunIncompleteError("batch", fmt.Sprintf("root state %s", stored.State))
 	}
 	return nil
+}
+
+// batchParkResumeProfile is the test seam for the profile of a durable run or
+// resume; production always uses appbatch.LocalParkResume.
+var batchParkResumeProfile = appbatch.LocalParkResume
+
+// batchDurableError maps a refused capability of a durable request onto exit 8.
+func batchDurableError(cmd *cobra.Command, err error) error {
+	var refusal *appbatch.CapabilityRefusal
+	if !errors.As(err, &refusal) {
+		return err
+	}
+	if fixture := batchQuestionsFixtureFrom(cmd); fixture != nil {
+		fixture.RefusalReason = refusal.Reason
+	}
+	return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
 }
 
 // batchLeafLine renders one text leaf line. Available leaves keep the exact
@@ -498,13 +528,13 @@ func mapBatchAddRouteRefusal(err error) error {
 	}
 }
 
-// batchQuestionsFixtureKey carries the fixture's result struct into the
-// shared RunE implementations. Only the fixture command constructors below
-// set it; the default NewBatchCmd tree never does.
+// batchQuestionsFixtureKey carries a test's result struct into the shared
+// RunE implementations. Only the fixture command constructors below set it;
+// the default NewBatchCmd tree never does.
 type batchQuestionsFixtureKey struct{}
 
 // batchQuestionsFixtureResult records the resolved durable-questions request
-// for tests. Nothing in production writes or reads it.
+// for tests and may replace the App's capability port.
 type batchQuestionsFixtureResult struct {
 	DurableRequested bool
 	Capabilities     appbatch.DurableBatchCapabilities
@@ -523,10 +553,8 @@ func batchQuestionsFixtureFrom(cmd *cobra.Command) *batchQuestionsFixtureResult 
 }
 
 // NewBatchRunCmdWithQuestions composes the fixture `run` command used ONLY
-// by tests: a fresh command that reuses the production batchRun with the
-// fixture-only --questions flag registered. The DEFAULT NewBatchCmd tree is
-// untouched: batchRun reads the flag by lookup, and commands without it
-// resolve nothing.
+// by tests: a fresh command that reuses the production batchRun and carries
+// the test's result struct.
 func NewBatchRunCmdWithQuestions(result *batchQuestionsFixtureResult) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "run", Short: "Run a batch spec in this process and wait for it (fixture)",
@@ -609,48 +637,62 @@ func NewBatchCmd() *cobra.Command {
 		batchRunCmd.Flags().String("session", "", "Owner session ID (created when omitted)")
 		batchRunCmd.Flags().Bool("json", false, "Emit structured JSON")
 		batchRunCmd.Flags().Bool("detach", false, "Unsupported: detached execution is unavailable")
+		batchRunCmd.Flags().String("questions", "", "Questions profile; only the value durable is accepted")
 		batchAddCmd.Flags().StringP("spec", "f", "-", "Items JSON or Ktav file (default stdin)")
 		batchStopCmd.Flags().Duration("wait", 0, "Wait up to 30s for owner acknowledgement; zero reports queued")
 		batchShowCmd.Flags().Bool("json", false, "Emit structured JSON")
 		batchStopCmd.Flags().Bool("json", false, "Emit structured JSON")
 		batchValidateCmd.Flags().StringP("spec", "f", "-", "BatchSpec JSON or Ktav file (default stdin)")
 		batchValidateCmd.Flags().Bool("json", false, "Emit structured JSON")
-		batchCmd.AddCommand(batchRunCmd, batchShowCmd, batchAddCmd, batchStopCmd, batchValidateCmd)
+		batchCmd.AddCommand(batchRunCmd, batchShowCmd, batchAddCmd, batchStopCmd, batchValidateCmd,
+			NewBatchAnswerCmd(), newBatchResumeCmd())
 	})
 	return cmdkit.DeepFreshCmd(batchCmd)
 }
 
-// batchResumeFixtureKey carries the fixture's capabilities and clock into
-// the resume command. Only NewBatchResumeCmd sets it; the default tree never
-// does.
+// batchResumeFixtureKey carries a test's capabilities and clock into the
+// resume command. Only NewBatchResumeCmd sets it.
 type batchResumeFixtureKey struct{}
 
 // batchResumeFixtureResult carries the caller-supplied capability port and
-// controllable clock for the fixture resume command. A nil Capabilities
-// uses appbatch.ProductionDurableCapabilities (park_unavailable).
+// controllable clock for the fixture resume command. A nil Capabilities uses
+// the App's own.
 type batchResumeFixtureResult struct {
 	Capabilities appbatch.DurableBatchCapabilities
 	Clock        func() int64
 }
 
-// NewBatchResumeCmd composes the fixture `resume` command used ONLY by
-// tests: a fresh command that reuses the production batchResume with the
-// fixture capabilities and clock carried in its context. The DEFAULT
-// NewBatchCmd tree is untouched.
-func NewBatchResumeCmd(result *batchResumeFixtureResult) *cobra.Command {
+func newBatchResumeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "resume <root-id|prefix>",
-		Short:        "Resume a handed-off durable local batch root",
+		Short:        "Continue a paused durable batch in this process",
 		Args:         cobra.ExactArgs(1),
+		RunE:         batchResume,
 		SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if result != nil {
-				cmd.SetContext(context.WithValue(cmd.Context(), batchResumeFixtureKey{}, result))
-			}
-			return batchResume(cmd, args)
-		},
+		Long: `Continue a paused durable batch in this process: answered questions are
+delivered to the original sub-agents and the batch runs on. Run it from the
+workspace and data directory of the batch. A process never resumes a root it
+paused itself.
+
+Exit codes: 0 completed, 1 ended without completing or refused, 3 denied,
+6 paused again (a question waits), 7 stale question, 8 resuming is
+unavailable.`,
 	}
 	cmd.Flags().Bool("json", false, "Emit structured JSON")
+	return cmd
+}
+
+// NewBatchResumeCmd composes the fixture `resume` command used ONLY by
+// tests: the production command with the test's capabilities and clock
+// carried in its context.
+func NewBatchResumeCmd(result *batchResumeFixtureResult) *cobra.Command {
+	cmd := newBatchResumeCmd()
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		if result != nil {
+			cmd.SetContext(context.WithValue(cmd.Context(), batchResumeFixtureKey{}, result))
+		}
+		return batchResume(cmd, args)
+	}
 	return cmd
 }
 
@@ -666,7 +708,7 @@ type batchResumeResult struct {
 }
 
 // batchResumeError maps the typed appbatch resume refusal onto the command
-// exit codes: park/restore unavailable is 8, principal/scope denials are 3,
+// exit codes: an unavailable capability is 8, principal/scope denials are 3,
 // a stale or consumed question is 7, any other refusal is 1. Non-refusal
 // errors pass through unchanged.
 func batchResumeError(err error) error {
@@ -675,7 +717,10 @@ func batchResumeError(err error) error {
 		return err
 	}
 	switch refusal.Reason {
-	case appbatch.CapsReasonParkUnavailable, appbatch.CapsReasonRestoreUnavailable:
+	case appbatch.CapsReasonParkUnavailable, appbatch.CapsReasonRestoreUnavailable,
+		appbatch.CapsReasonIdentityUnavailable, appbatch.CapsReasonScopeUnavailable,
+		appbatch.CapsReasonStoreNotPersistent, appbatch.CapsReasonWritersIncompatible,
+		appbatch.CapsReasonBindingsUnavailable:
 		return &batchQuestionsError{reason: "unavailable: " + refusal.Reason, code: batchQuestionsExitUnavailable}
 	case appbatch.ResumeReasonPrincipalMismatch, appbatch.ResumeReasonScopeMismatch:
 		return &batchQuestionsError{reason: "denied: " + refusal.Reason, code: 3}
@@ -687,7 +732,11 @@ func batchResumeError(err error) error {
 }
 
 func batchResume(cmd *cobra.Command, args []string) error {
-	a, err := batchApp(cmd, false)
+	profile, err := batchParkResumeProfile()
+	if err != nil {
+		return batchDurableError(cmd, err)
+	}
+	a, err := batchApp(cmd, false, app.WithBatchParkResume(profile))
 	if err != nil {
 		return err
 	}
@@ -695,7 +744,7 @@ func batchResume(cmd *cobra.Command, args []string) error {
 	if !a.BatchOwnerRuntime() {
 		return errors.New("batch resume requires an owning runtime")
 	}
-	caps := appbatch.ProductionDurableCapabilities
+	caps := a.BatchDurableCapabilities()
 	var clock func() int64
 	if fixture, ok := cmd.Context().Value(batchResumeFixtureKey{}).(*batchResumeFixtureResult); ok && fixture != nil {
 		if fixture.Capabilities != nil {

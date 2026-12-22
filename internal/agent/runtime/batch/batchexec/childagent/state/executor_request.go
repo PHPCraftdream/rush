@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/batch/resume"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -130,6 +131,10 @@ type Deps[Request any] struct {
 	ParkRouteRevision  int64
 	// ParkPrincipal is who answers depth-1 park asks; zero keeps the owner session.
 	ParkPrincipal resume.RoutePrincipal
+	// ReadParkAnswer and ReadParkImages serve the drive run once a park is
+	// acknowledged; nil skips it.
+	ReadParkAnswer func(context.Context, resume.QuestionRef) (db.BatchAnswer, bool, error)
+	ReadParkImages func(ctx context.Context, owner, root string) ([]db.BatchParkImageRow, error)
 }
 
 // ConsumeResumedAnswer performs the exact-frame C transaction for one
