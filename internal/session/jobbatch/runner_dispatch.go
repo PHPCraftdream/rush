@@ -179,6 +179,7 @@ func (r *Runner) dispatchStart(l Launch) {
 			a.resumeDeadline = r.clock.Now().Add(left)
 		} else if deadline := r.resumeDeadlines[l.ID]; !deadline.IsZero() {
 			delete(r.resumeDeadlines, l.ID)
+			r.stopNodeDeadline(l.ID)
 			a.resumeDeadline = deadline
 			if remaining := deadline.Sub(r.clock.Now()); remaining > 0 {
 				timeout = remaining
