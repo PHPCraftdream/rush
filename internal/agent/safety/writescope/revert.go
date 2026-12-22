@@ -3,10 +3,8 @@ package writescope
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -19,14 +17,13 @@ type RevertRefusal struct {
 	Reason string `json:"reason"`
 }
 
-// Revert restores violating paths: tracked paths are restored from HEAD
-// with `git checkout HEAD -- <path>`, untracked paths are removed with
-// os.Remove. A path present in preDirty (it had uncommitted changes
+// Revert restores violating paths to the commit head: a path that commit
+// has is checked out from it, any other path is removed with os.Remove. A path present in preDirty (it had uncommitted changes
 // before the run started) is not touched and is reported in refused.
 // It returns the paths actually restored or removed.
 func Revert(
 	ctx context.Context,
-	root string,
+	root, head string,
 	violations []Violation,
 	preDirty map[string]bool,
 ) (reverted []string, refused []RevertRefusal) {
@@ -64,7 +61,7 @@ func Revert(
 			continue
 		}
 
-		if tracked, err := isTracked(ctx, root, rel); err != nil {
+		if tracked, err := isTracked(ctx, root, head, rel); err != nil {
 			refused = append(refused, RevertRefusal{
 				Path:   rel,
 				Reason: err.Error(),
@@ -72,7 +69,7 @@ func Revert(
 
 			continue
 		} else if tracked {
-			if err := checkoutHEAD(ctx, root, rel); err != nil {
+			if err := checkoutFrom(ctx, root, head, rel); err != nil {
 				refused = append(refused, RevertRefusal{
 					Path:   rel,
 					Reason: err.Error(),
@@ -117,9 +114,10 @@ func Revert(
 	return reverted, refused
 }
 
-// gitOut runs a git command in root and returns trimmed stdout.
-func gitOut(ctx context.Context, root string, args ...string) (string, error) {
-	cmd := platform.Command(ctx, "git", args...)
+// gitRaw runs a git command in root and returns its stdout unchanged.
+func gitRaw(ctx context.Context, root string, args ...string) (string, error) {
+	// Paths are passed literally: a file name may contain glob characters.
+	cmd := platform.Command(ctx, "git", append([]string{"--literal-pathspecs"}, args...)...)
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 
@@ -138,41 +136,24 @@ func gitOut(ctx context.Context, root string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), reason)
 	}
 
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.String(), nil
 }
 
-// isTracked reports whether rel exists in HEAD.
-func isTracked(ctx context.Context, root, rel string) (bool, error) {
-	cmd := platform.Command(ctx, "git", "cat-file", "-e", "HEAD:"+rel)
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
-
-	var stderr bytes.Buffer
-
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	if err == nil {
-		return true, nil
-	}
-
-	var exitErr *exec.ExitError
-
-	if errors.As(err, &exitErr) {
-		// Exit status 1 means the object does not exist: untracked.
+// isTracked reports whether the commit head has rel. A git failure is an
+// error, never "untracked": the caller deletes untracked paths.
+func isTracked(ctx context.Context, root, head, rel string) (bool, error) {
+	if head == "" {
 		return false, nil
 	}
 
-	return false, fmt.Errorf(
-		"git cat-file -e HEAD:%s: %s",
-		rel,
-		strings.TrimSpace(stderr.String()),
-	)
+	out, err := gitRaw(ctx, root, "ls-tree", "-z", "--name-only", head, "--", rel)
+
+	return out != "", err
 }
 
-// checkoutHEAD restores rel from HEAD.
-func checkoutHEAD(ctx context.Context, root, rel string) error {
-	_, err := gitOut(ctx, root, "checkout", "HEAD", "--", rel)
+// checkoutFrom restores rel from the commit head.
+func checkoutFrom(ctx context.Context, root, head, rel string) error {
+	_, err := gitRaw(ctx, root, "checkout", head, "--", rel)
 
 	return err
 }

@@ -50,26 +50,15 @@ func newBatchExecutor(env batchLeafEnv, families map[string]batchLeafFamily) *ba
 	return batchexec.NewExecutor(env, families)
 }
 
-func leafHostPorts() batchexec.LeafPorts {
-	return batchexec.LeafPorts{
-		ValidateAgentRoleInput:     validateAgentRoleInput,
-		RoleContractAllowsTool:     roleContractAllowsTool,
-		WithSelectedRoleContract:   WithSelectedRoleContract,
-		LeafRunContext:             batchLeafRunContext,
-		ErrDiskProviderUnavailable: ErrDiskProviderUnavailable,
-		AcquireExecutionOwner: func(reg batchexec.DiskBindingRegistry, key batchexec.ExecutionOwnerKey) error {
-			m, ok := reg.(*DiskProviderRegistry)
-			if !ok || m == nil {
-				return ErrDiskProviderUnavailable
-			}
-			return m.acquire(diskOwnerKey{kind: diskOwnerExecution, instance: key.Instance, bindingID: key.BindingID, registryID: key.RegistryID})
-		},
-		ReleaseExecutionOwner: func(reg batchexec.DiskBindingRegistry, key batchexec.ExecutionOwnerKey) {
-			if m, ok := reg.(*DiskProviderRegistry); ok && m != nil {
-				m.release(diskOwnerKey{kind: diskOwnerExecution, instance: key.Instance, bindingID: key.BindingID, registryID: key.RegistryID})
-			}
-		},
-	}
+func outputCacheOf(store batchexec.OutputStore) *batchOutputCache {
+	cache, _ := store.(*batchOutputCache)
+	return cache
+}
+
+// ingressOf recovers the full host BatchWorkIngress from the child port.
+func ingressOf(ing batchexec.WorkIngress) BatchWorkIngress {
+	work, _ := ing.(BatchWorkIngress)
+	return work
 }
 
 type (

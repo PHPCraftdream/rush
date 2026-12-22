@@ -3,7 +3,6 @@ package app
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -840,28 +839,10 @@ func normalizeAppRunOrigin(o message.Origin) message.Origin {
 	return o
 }
 
-// flushLoopExit renders final's envelope through output exactly the way the
-// loop's normal "scope closed" exit always did: every exit from the loop --
-// refusal give-up, ctx cancellation, a wait error, a stuck debt, or the
-// ordinary scope-closed end -- flushes a REAL prior turn's terse text or JSON
-// envelope through the SAME path. final == nil is a no-op.
-func flushLoopExit(output io.Writer, mode RunMode, final *RunResult, lastBuffered *bytes.Buffer) error {
-	if final == nil {
-		return nil
-	}
-	switch mode {
-	case RunModeTerse:
-		if _, err := io.Copy(output, lastBuffered); err != nil {
-			return err
-		}
-	case RunModeJSON:
-		if err := json.NewEncoder(output).Encode(final); err != nil {
-			return fmt.Errorf("failed to encode JSON result: %w", err)
-		}
-	}
-	return nil
-}
-
+// cliOpenScopeWaitNoticeInterval bounds how often the loop prints its "still
+// waiting on open work" stderr heartbeat (C17 fix): the first line comes when
+// the loop starts waiting, then at most one per interval over the WHOLE run
+// (the cadence is not restarted by a Drain). An `Unknown` host-liveness
 // verdict keeps a session's scope reported open for up to `sessions gc`'s 6h
 // horizon with NO observable signal otherwise. A var so a test can shrink it.
 var cliOpenScopeWaitNoticeInterval = 60 * time.Second
@@ -870,3 +851,30 @@ var cliOpenScopeWaitNoticeInterval = 60 * time.Second
 // persistent DB failure (disk issue, corruption) was previously retried
 // forever with only a slog.Warn line. A var so a test can shrink it.
 var cliDBErrorRetryOverallLimit = 30 * time.Second
+
+// runReviewerTurn runs the reviewer pass: a plain turn on the claimed session,
+// no Drain marker on its ctx.
+func (l *cliLoop) runReviewerTurn() (*RunResult, *bytes.Buffer, error) {
+	buffered, turnOutput := l.turnSink()
+	// The loop-private controls travel through the exported control API
+	// (design §3.3).
+	req := RunRequest{
+		Overrides: l.turnOverrides, Mode: l.mode,
+		ContinueSessionID: l.sessionID,
+		Origin:            l.overrides.Origin, Stdout: turnOutput, Stderr: l.errOut(),
+		HideSpinner: l.hideSpinner,
+	}
+	req.SetLoopControls(RunLoopControls{
+		CaptureResult:     true,
+		LoopTurn:          true,
+		ReviewerTurn:      true,
+		ReviewerReport:    l.final.FinalText,
+		ReviewBasis:       l.reviewBasis,
+		OnSessionResolved: l.claim,
+	})
+	result, err := l.host.executeRun(l.ctx, req)
+	if cliLoopTurnDoneSeam != nil {
+		cliLoopTurnDoneSeam()
+	}
+	return result, buffered, err
+}
