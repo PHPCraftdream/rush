@@ -354,6 +354,19 @@ type ProbeSnapshot struct {
 	ToolCallID string
 }
 
+// Parked reports that the exact question is registered with its hold armed,
+// so an answer can drive it.
+func (r *ResumeRegistry) Parked(owner, root, node string, token, seq int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.entries[keyOf(root, node)]
+	if !ok || entry.Owner != owner || entry.QuestionToken != token || entry.Seq != seq || entry.Scope == nil {
+		return false
+	}
+	_, armed := entry.Scope.HeldDepth()
+	return armed
+}
+
 // Probe compares the presented exact address against the registry entry
 // WITHOUT mutating anything (Resolve mutates, HeldScope ignores owner and is
 // NOT authorization). owner, root, node, the ORIGINAL token (QuestionToken)

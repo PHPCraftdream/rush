@@ -392,6 +392,12 @@ func (app *App) BatchOwnerQuestions(ctx context.Context, owner, root string) ([]
 	return appbatch.ReadLocalRootQuestions(ctx, conn, scope, root, appbatch.BatchQuestionListCap)
 }
 
+// BatchQuestionAnswerable reports whether a listed question of owner can be
+// answered now (appbatch.QuestionAnswerable).
+func (app *App) BatchQuestionAnswerable(owner string, q appbatch.LocalQuestion) bool {
+	return appbatch.QuestionAnswerable(app.batchParkResume, app.batchInstall, owner, q)
+}
+
 // BatchOwnerAnswerExact accepts one exact served answer for a root the owner
 // session owns (appbatch.BatchActorAnswerExact). The owner is a parameter,
 // never read from a request body, and the actor is appbatch.QuestionActor's;
