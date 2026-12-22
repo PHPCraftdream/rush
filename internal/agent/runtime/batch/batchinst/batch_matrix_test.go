@@ -39,16 +39,25 @@ func TestExternalMatrixExpandsInPlace(t *testing.T) {
 	}
 }
 
-// Fails if the served or the typed entry starts accepting a matrix.
-func TestExternalMatrixLocalEntriesOnly(t *testing.T) {
-	leaf := `{"id":"s","matrix":{"n":[1]},"tool":"view","input":{}}`
-	raw := []byte(`{"mode":"parallel","items":[` + leaf + `]}`)
-	_, err := ParseBatchExternalSpecJSONWithAgentDepthAndLogic(raw, 2)
+// The served entry expands a matrix and still has no answer route. Fails if the
+// walker's matrix case goes back to `local`, drops its `!typedTask`, or the
+// exports_answer case opens on the served entry.
+func TestExternalMatrixServedEntry(t *testing.T) {
+	spec, err := ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(matrixScanSpec), 2)
+	require.NoError(t, err)
+	require.Len(t, spec.Batch.Items, 4)
+
+	raw := []byte(`{"mode":"parallel","items":[{"id":"s","exports_answer":true,"tool":"agent","input":{"prompt":"p"}}]}`)
+	_, err = ParseBatchExternalSpecJSONWithAgentDepthAndLogic(raw, 2)
 	d := logicDiagnostic(t, err)
 	require.Equal(t, "not_yet_available", d.Code)
-	require.Equal(t, "matrix", d.Feature)
+	require.Equal(t, "exports_answer", d.Feature)
+
 	d = logicDiagnostic(t, ValidateTypedLogicRaw([]byte(`{"kind":"controlled","matrix_bind":{}}`)))
 	require.Equal(t, "not_yet_available", d.Code)
+	require.Equal(t, "matrix_bind", d.Feature)
+	_, err = ParseBatchExternalSpecJSONWithAgentDepth([]byte(matrixScanSpec), 2)
+	require.Equal(t, "not_yet_available", logicDiagnostic(t, err).Code)
 }
 
 // Each case fails when its own check is removed from the walker or from the

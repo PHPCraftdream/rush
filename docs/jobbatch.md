@@ -51,7 +51,7 @@ The declaration is stored in `batch_logic_definitions` as `definition_version` 2
 
 The spec is in [batch spec formats](batch-spec-formats.md#static-matrix-matrix-matrix_bind). The intake expands the template, so the engine only sees ordinary leaves that share one name and carry their row number, row count and values. The engine checks on submit, Add and adoption that a name holds exactly its rows 1 to N under a parallel parent. `needs` on the name adds no node: the consumer is evaluated once all rows are terminal and reads one reduced result.
 
-A matrix row is stored in `batch_logic_definitions` as `definition_version` 5, or 6 with `continue_on_error`, with `needs_json` holding `{"needs":[...],"family":{...}}`. An older binary refuses to adopt such a root. No migration was needed. Status views show each row as a node of its own, with the template's `id`.
+A matrix row is stored in `batch_logic_definitions` as `definition_version` 5, or 6 with `continue_on_error`, with `needs_json` holding `{"needs":[...],"family":{...}}`. An older binary refuses to adopt such a root. No migration was needed. Status views show each row as a node of its own, with the template's `id`; the REST node adds `matrix_row` and `matrix_values`.
 
 ## Leaf timeout (`timeout`)
 

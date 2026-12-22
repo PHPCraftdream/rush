@@ -144,7 +144,7 @@ items: [
 ]
 ```
 
-Accepted by `rush batch run`, `validate`, `add` and the model tools `batch_run`/`batch_add`. The served REST intake and typed WebSocket `batch_add` reject both members with `not_yet_available`.
+Accepted by `rush batch run`, `validate`, `add`, the model tools `batch_run`/`batch_add` and the served REST intake (`POST /batches` and REST Add, with its own lower node limit, see [batch intake](api/batches.md#static-matrix)). Typed WebSocket `batch_add` rejects both members with `not_yet_available`.
 
 Expansion happens before admission. Each combination becomes an ordinary task at the template's place, so it is counted, authorized and shown as its own node, including rows that `if` will skip. Axis names are sorted, and the last axis changes fastest. `needs`, `if`, `timeout`, `continue_on_error` and the model tools' item `timeout` apply to every row.
 

@@ -45,6 +45,9 @@ type BatchNode struct {
 	ItemID string   `json:"item_id,omitempty"`
 	Needs  []string `json:"needs,omitempty"`
 	If     *string  `json:"if,omitempty"`
+	// Set for a row of a static matrix: the rows share ItemID.
+	MatrixRow    int             `json:"matrix_row,omitempty"`
+	MatrixValues json.RawMessage `json:"matrix_values,omitempty"`
 }
 
 // Batch is a batch root with all of its nodes.
