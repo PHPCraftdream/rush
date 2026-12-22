@@ -6,6 +6,7 @@ package wtsync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -80,7 +81,7 @@ type LiveProbe func(ctx context.Context, wtPath, mainRoot string) (sessionID, ki
 func runWorktreeSync(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	ctx := cmd.Context()
 	if len(args) != 1 {
-		return fmt.Errorf(syncUsageLine)
+		return errors.New(syncUsageLine)
 	}
 	slug := args[0]
 	if err := ValidateWorktreeSlug(slug); err != nil {
