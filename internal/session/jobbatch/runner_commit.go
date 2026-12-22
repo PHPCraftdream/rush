@@ -835,6 +835,26 @@ func (e *Engine) counts(n *treeNode) Counts {
 	return counts
 }
 
+// resumeAfterAnswer restarts a paused timeout once the answer is accepted, so a
+// park that never finishes stays bounded. Loop-only.
+func (r *Runner) resumeAfterAnswer(node ID) {
+	left, ok := r.pausedTimeouts[node]
+	if !ok {
+		return
+	}
+	delete(r.pausedTimeouts, node)
+	r.resumeDeadlines[node] = r.clock.Now().Add(left)
+	r.armNodeDeadline(node)
+}
+
+// stopNodeDeadline stops the node-keyed timer, if any. Loop-only.
+func (r *Runner) stopNodeDeadline(node ID) {
+	if timer := r.nodeDeadlineTimers[node]; timer != nil {
+		timer.Stop()
+		delete(r.nodeDeadlineTimers, node)
+	}
+}
+
 // pauseTimeout stops a pausing timeout at park publication and keeps the time
 // left for the continuation. A deadline already reached is left to expire.
 // Loop-only.
