@@ -276,9 +276,7 @@ test("Batches tab keeps one status poll when a live agent and an answer delivery
   // Ticks come every 2 s. From the first one this window holds exactly one more
   // per poll owner, so one owner sends 2 frames and two owners send 4.
   await page.waitForTimeout(3000);
-  const polls = await page.evaluate(
-    () => (window as unknown as { __wsSent: { type: string }[] }).__wsSent.filter((frame) => frame.type === "batch_status").length,
-  );
+  const polls = await page.evaluate<number>("window.__wsSent.filter((frame) => frame.type === 'batch_status').length");
   expect(polls).toBe(2);
 });
 
