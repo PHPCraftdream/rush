@@ -151,6 +151,7 @@ func (p BatchIntakePolicy) walk(spec jobbatch.Spec, level int, nodes *int) (jobb
 		task2 := *spec.Task
 		task2.Payload = payload
 		limit := p.itemTimeout()
+		serverLimit := task2.Timeout == 0 // only an author's timeout runs while parked
 		switch {
 		case task2.Timeout < 0:
 			return jobbatch.Spec{}, 0, errors.New("item timeout must not be negative")
@@ -159,7 +160,9 @@ func (p BatchIntakePolicy) walk(spec jobbatch.Spec, level int, nodes *int) (jobb
 		case task2.Timeout > limit:
 			return jobbatch.Spec{}, 0, fmt.Errorf("item timeout %s exceeds the token maximum %s", task2.Timeout, limit)
 		}
-		return jobbatch.WithTaskPayload(spec, payload, task2.Timeout), level, nil
+		out := jobbatch.WithTaskPayload(spec, payload, task2.Timeout)
+		out.Task.PauseTimeoutWhenParked = serverLimit
+		return out, level, nil
 	case spec.Batch != nil && spec.Task == nil:
 		batch := *spec.Batch
 		switch {

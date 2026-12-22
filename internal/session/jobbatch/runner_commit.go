@@ -832,3 +832,20 @@ func (e *Engine) counts(n *treeNode) Counts {
 	walk(n)
 	return counts
 }
+
+// pauseTimeout stops a pausing timeout at park publication and keeps the time
+// left for the continuation. A deadline already reached is left to expire.
+// Loop-only.
+func (r *Runner) pauseTimeout(node ID, token uint64) {
+	a := r.attempts[token]
+	if a == nil || !a.launch.Task.PauseTimeoutWhenParked || a.timer == nil {
+		return
+	}
+	left := a.resumeDeadline.Sub(r.clock.Now())
+	if left <= 0 {
+		return
+	}
+	a.timer.Stop()
+	a.timer, a.resumeDeadline = nil, time.Time{}
+	r.pausedTimeouts[node] = left
+}

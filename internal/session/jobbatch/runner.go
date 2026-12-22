@@ -47,6 +47,8 @@ type Runner struct {
 	// applied, kept across a capacity-refused claim, deleted on settlement
 	// or a non-capacity rejection. Loop-only.
 	resumeDeadlines map[ID]time.Time
+	// pausedTimeouts is the time left of a timeout that pauses while parked. Loop-only.
+	pausedTimeouts  map[ID]time.Duration
 	frozenSnapshots map[ID]BatchView
 	batches         map[ID]*Batch
 	released        map[ID]bool
@@ -185,7 +187,7 @@ func newRunnerWithClockAndHooks(ctx context.Context, cfg RunnerConfig, clock run
 		engine:  engine, executor: cfg.Executor, controlTimeout: cfg.ControlTimeout, requestHooks: hooks,
 		maxDepth: cfg.Limits.MaxDepth, maxNodes: cfg.Limits.MaxNodes, clock: clock,
 		containmentRequests: make(chan *runnerRequest), requests: make(chan *runnerRequest), wake: make(chan struct{}, 1), exited: make(chan struct{}), final: make(chan struct{}), host: ctx,
-		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool), detached: make(map[ID]bool), rootSequences: make(map[ID]uint64),
+		attempts: make(map[uint64]*runnerAttempt), attemptsByRoot: make(map[ID]map[uint64]bool), resumeDeadlines: make(map[ID]time.Time), pausedTimeouts: make(map[ID]time.Duration), frozenSnapshots: make(map[ID]BatchView), batches: make(map[ID]*Batch), released: make(map[ID]bool), detached: make(map[ID]bool), rootSequences: make(map[ID]uint64),
 		adoptEpochs: make(map[ID]uint64), adoptDispatchFloors: make(map[ID]uint64), adoptOpen: make(map[ID]bool),
 		adoptAnnounced: make(map[ID]bool),
 		views:          make(map[ID]NodeView), snapshots: make(map[ID]BatchView), cleanupChanged: make(chan struct{}),
@@ -462,6 +464,8 @@ func (r *Runner) apply(e Event) (Transition, error) {
 	// settlement or a non-capacity rejection ends it. Nothing here mutates
 	// Engine or published state; every map below is loop-only.
 	switch e.Type {
+	case EventParkPublished:
+		r.pauseTimeout(e.Node, e.Token)
 	case EventAnswerConsumed:
 		if a := r.attempts[e.Token]; a != nil && !a.resumeDeadline.IsZero() {
 			r.resumeDeadlines[e.Node] = a.resumeDeadline
@@ -471,17 +475,22 @@ func (r *Runner) apply(e Event) (Transition, error) {
 		if e.Reason == RejectCapacity {
 			if n := r.engine.nodes[e.Node]; n != nil && n.parkResume {
 				if a := r.attempts[e.Token]; a != nil && !a.resumeDeadline.IsZero() {
-					r.resumeDeadlines[e.Node] = a.resumeDeadline
-					r.armNodeDeadline(e.Node)
+					// A paused timeout keeps its time left: nothing ran.
+					if !a.launch.Task.PauseTimeoutWhenParked {
+						r.resumeDeadlines[e.Node] = a.resumeDeadline
+						r.armNodeDeadline(e.Node)
+					}
 					kept = true
 				}
 			}
 		}
 		if !kept {
 			delete(r.resumeDeadlines, e.Node)
+			delete(r.pausedTimeouts, e.Node)
 		}
 	case EventSettled:
 		delete(r.resumeDeadlines, e.Node)
+		delete(r.pausedTimeouts, e.Node)
 	}
 	// Imported announcements are historical: omit them from the transition
 	// handed to both the durable hook and feed, not merely at feed capture.

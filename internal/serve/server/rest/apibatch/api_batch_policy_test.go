@@ -120,6 +120,7 @@ func TestBatchIntakeForcesParallelismAndTimeouts(t *testing.T) {
 	out, err = policy.Normalize(explicit)
 	require.NoError(t, err)
 	require.Equal(t, 10*time.Minute, out.Task.Timeout)
+	require.False(t, out.Task.PauseTimeoutWhenParked, "an author's timeout runs while parked")
 
 	explicit.Task.Timeout = 2 * time.Hour
 	_, err = policy.Normalize(explicit)
@@ -131,6 +132,7 @@ func TestBatchIntakeForcesParallelismAndTimeouts(t *testing.T) {
 	out, err = (BatchIntakePolicy{}).Normalize(intakeTask(t, "agent"))
 	require.NoError(t, err)
 	require.Equal(t, BatchIntakeDefaultTimeout, out.Task.Timeout, "the default timeout is 30 minutes")
+	require.True(t, out.Task.PauseTimeoutWhenParked, "the server's own limit pauses while parked")
 }
 
 func TestBatchIntakeNodeAndDepthLimits(t *testing.T) {
@@ -293,6 +295,8 @@ func TestBatchIntakeDeclaredTimeoutBelowTheCeiling(t *testing.T) {
 	require.Equal(t, time.Hour, out.Batch.Items[1].Task.Timeout)
 	require.NotContains(t, string(out.Batch.Items[0].Task.Payload), "default_timeout")
 	require.Contains(t, string(out.Batch.Items[1].Task.Payload), `"default_timeout":true`)
+	require.False(t, out.Batch.Items[0].Task.PauseTimeoutWhenParked)
+	require.True(t, out.Batch.Items[1].Task.PauseTimeoutWhenParked)
 
 	over, err := agent.ParseBatchExternalSpecJSONWithAgentDepthAndLogic([]byte(
 		`{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"a"},"timeout":"2h"}]}`), 2)

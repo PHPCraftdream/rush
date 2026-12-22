@@ -49,7 +49,7 @@ items: [
 
 A task leaf may declare `timeout`, a positive Go duration string (`"45s"`, `"1h30m"`), on the CLI, REST batch create and Add, and typed WebSocket `batch_add`. It limits one active attempt: waiting in `needs`, for capacity or before the first start is free. At the deadline the leaf is cancelled and ends `timed_out`; dependents see that only when it has stopped. A park, handoff and resume keep the first deadline, so a durable batch answered or resumed too late ends the leaf as timed out. There is no batch-level timeout.
 
-For `bash` and `run_command` leaves the declared timeout replaces the default wall (30 minutes) and idle (10 minutes) limits. Served intake also keeps its ceiling: a longer value is refused, and a leaf without one gets the ceiling and keeps the shell defaults.
+For `bash` and `run_command` leaves the declared timeout replaces the default wall (30 minutes) and idle (10 minutes) limits. Served intake also keeps its ceiling: a longer value is refused, and a leaf without one gets the ceiling and keeps the shell defaults. Unlike a declared timeout, this filled-in limit does not count while the leaf is parked on a question.
 
 Refused with a typed diagnostic (feature `timeout`): `null` (`invalid_null`), `""` (`empty_timeout`), a non-string (`invalid_type`), a malformed or too large value (`invalid_duration`), zero or negative (`non_positive_duration`), on a batch (`invalid_placement`), repeated (`duplicate_field`), `Timeout` (`wrong_case_field`), and beside a `timeout` or `timeout_seconds` in the input of `agent`, `bash` or `run_command` (`conflicting_timeout`). The typed WebSocket task also keeps its original numeric `timeout` in nanoseconds.
 
