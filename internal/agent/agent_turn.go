@@ -649,6 +649,8 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		idleTimeout:      idleTimeout,
 	})
 
+	ts.toolInput = turnstep.NewToolInputGuard(a.config, smartModel.ModelCfg)
+
 	// The peak-hours gate is pre-flight only (task #56): a window opening
 	// mid-turn never aborts a running stream.
 

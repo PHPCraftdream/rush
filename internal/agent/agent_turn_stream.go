@@ -419,7 +419,6 @@ func newTurnStream(cfg turnStreamConfig) *turnStream {
 		phase:              phaseToolBoundary,
 		sanitizedToolCalls: make(map[string]bool),
 		runTotalTokens:     cfg.call.RecoverySpentTokens,
-		toolInput:          turnstep.NewToolInputGuard(cfg.a.config, cfg.smartModel.ModelCfg),
 	}
 }
 
