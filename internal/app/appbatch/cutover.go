@@ -679,6 +679,8 @@ func resumeAttachRefusal(ctx context.Context, writer *sql.DB, root string, err e
 		return resumeRefuse(ResumeReasonRunnerBusy, err)
 	case errors.Is(err, ErrLocalAttachDriver):
 		return resumeRefuse(ResumeReasonDriverBusy, err)
+	case errors.Is(err, ErrLocalAttachTools):
+		return resumeRefuse(CapsReasonBindingsUnavailable, err)
 	case errors.Is(err, ErrLocalAttachBinding):
 		return resumeRefuse(ResumeReasonProfileUnsupported, err)
 	case errors.Is(err, ErrLocalAttachScope):

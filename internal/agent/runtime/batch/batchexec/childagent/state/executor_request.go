@@ -128,6 +128,8 @@ type Deps[Request any] struct {
 	// this increment — checked at install time, not forwarded here.
 	ParkResumeAttached bool
 	ParkRouteRevision  int64
+	// ParkPrincipal is who answers depth-1 park asks; zero keeps the owner session.
+	ParkPrincipal resume.RoutePrincipal
 }
 
 // ConsumeResumedAnswer performs the exact-frame C transaction for one
