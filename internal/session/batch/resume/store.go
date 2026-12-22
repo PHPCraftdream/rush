@@ -57,6 +57,9 @@ func hasOutstandingQuestion(ctx context.Context, conn *sql.DB, childSessionID, o
 				  AND a.consumed_message_id IS NULL
 			)
 		)
+		-- closed at settlement: the kept answer no longer blocks anything
+		AND NOT (q.disposition_reason = 'resume_unavailable' AND EXISTS (SELECT 1 FROM batch_nodes n
+			WHERE n.root_id = q.root_id AND n.node_id = q.node_id AND `+settledNodeSQL+`))
 	)`, childSessionID, ownerSessionID, PhaseWaiting, PhaseAnswered).Scan(&outstanding)
 	if err != nil {
 		return false, fmt.Errorf("resume: child question lookup: %w", err)

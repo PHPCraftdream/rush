@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
@@ -152,6 +153,8 @@ func newLocalHostExec(t *testing.T, dir, ownerSession, registryID string, exec j
 		BatchWorkIngress:    func() agent.BatchWorkIngress { return ingress },
 		BatchTimeoutWake:    func() *TimeoutWakeDispatcher { return wake },
 		SetBatchTimeoutWake: func(w *TimeoutWakeDispatcher) { wake = w },
+		// Fixture questions are dated 1970: only an explicit pass may expire them.
+		MaintenanceBounds: func() MaintenanceBounds { return MaintenanceBounds{Interval: time.Hour} },
 	}
 	params := InstallParams{
 		CLI: cli,
