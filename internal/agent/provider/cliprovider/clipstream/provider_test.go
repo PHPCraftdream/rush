@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
@@ -13,7 +14,10 @@ import (
 // fastExitHelperEnv turns this test binary into the fast-exiting child process
 // used by TestStreamFastExitNoLastLineLoss. See that test for why the child is
 // the test binary rather than a shell.
-const fastExitHelperEnv = "RUSH_TEST_FAST_EXIT_FILE"
+const (
+	fastExitHelperEnv   = "RUSH_TEST_FAST_EXIT_FILE"
+	gitHookEnvHelperEnv = "RUSH_TEST_GIT_HOOK_ENV_FILE"
+)
 
 func TestMain(m *testing.M) {
 	cleanup, err := testguard.Isolate()
@@ -31,6 +35,21 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		os.Stdout.Write(data)
+		os.Exit(0)
+	}
+	if path := os.Getenv(gitHookEnvHelperEnv); path != "" {
+		var result []string
+		if runtime.GOOS != "windows" {
+			if info, err := os.Stdout.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+				result = append(result, "PTY")
+			}
+		}
+		for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+			if value := os.Getenv(name); value != "" {
+				result = append(result, name+"="+value)
+			}
+		}
+		_ = os.WriteFile(path, []byte(strings.Join(result, "\n")), 0o600)
 		os.Exit(0)
 	}
 	// go-pty's Windows ConPTY path has an internal data race that the -race
