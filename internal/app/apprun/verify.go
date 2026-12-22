@@ -150,7 +150,9 @@ func ValidateVerifyRowCwd(cwd string) error {
 	if cwd == "" {
 		return nil
 	}
-	if filepath.IsAbs(cwd) || strings.HasPrefix(cwd, "/") || strings.HasPrefix(cwd, "\\") || filepath.VolumeName(cwd) != "" {
+	// A drive prefix ("C:") is refused on every platform: a queued row may run elsewhere.
+	hasDrive := len(cwd) > 1 && cwd[1] == ':'
+	if filepath.IsAbs(cwd) || strings.HasPrefix(cwd, "/") || strings.HasPrefix(cwd, "\\") || hasDrive || filepath.VolumeName(cwd) != "" {
 		return fmt.Errorf("cwd %q: must be a relative path inside the run root (no absolute path, no %q)", cwd, "..")
 	}
 	for _, seg := range strings.Split(strings.ReplaceAll(cwd, "\\", "/"), "/") {
