@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
-	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 )
 
 // wtRemoveAttempts is how many times removeGitWorktree retries a
@@ -245,160 +244,24 @@ func worktreeIsDirty(ctx context.Context, wtPath string) (bool, error) {
 	return out != "", nil
 }
 
-// liveSession identifies a live session holding a lock for the
-// worktree and the exact command an operator must run to stop it.
-type liveSession struct {
-	SessionID   string
-	KillCommand string
-}
+// LiveProbe reports a session that is running in the worktree right now (empty
+// sessionID when none) and the command that stops it. wtree supplies the check
+// that worktree remove and merge use.
+type LiveProbe func(ctx context.Context, wtPath, mainRoot string) (sessionID, killCommand string, err error)
 
-// wtQuoteDataPath renders dataDir for pasting into a shell: paths
-// containing a space are double-quoted unless they already contain a
-// double quote, a dollar sign, or a backtick (unsafe paths are left
-// plain); space-free paths keep the unquoted form.
-func wtQuoteDataPath(dataDir string) string {
-	if !strings.Contains(dataDir, " ") {
-		return dataDir
-	}
-	if strings.ContainsAny(dataDir, "`$\"") {
-		return dataDir
-	}
-	return "\"" + dataDir + "\""
-}
-
-// wtSessionKillCommand builds the operator-facing stop command for a
-// session locked in dataDir. Only isolated stores (isolated=true)
-// make the kill command name their data dir explicitly.
-func wtSessionKillCommand(sessionID, dataDir string, isolated bool) string {
-	if isolated {
-		return fmt.Sprintf("rush sessions kill %s --data-dir %s",
-			sessionID, wtQuoteDataPath(dataDir))
-	}
-	return fmt.Sprintf("rush sessions kill %s", sessionID)
-}
-
-// wtLocksDirExists reports whether dataDir already has a locks
-// directory; a missing store simply means "no locks" and is not an
-// error.
-func wtLocksDirExists(dataDir string) (bool, error) {
-	_, err := os.Stat(filepath.Join(dataDir, "locks"))
-	switch {
-	case err == nil:
-		return true, nil
-	case os.IsNotExist(err):
-		return false, nil
-	default:
-		return false, fmt.Errorf("could not inspect session locks in %s: %w",
-			filepath.Join(dataDir, "locks"), err)
-	}
-}
-
-// wtLockStems lists every lock-file stem in dataDir's locks directory.
-// A missing data dir or locks dir simply means "no locks".
-func wtLockStems(dataDir string) ([]string, error) {
-	locksDir := filepath.Join(dataDir, "locks")
-	if _, err := os.Stat(locksDir); err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("could not inspect session locks in %s: %w",
-			locksDir, err)
-	}
-	matches, err := filepath.Glob(filepath.Join(locksDir, "session-*.lock"))
+// refuseLive is the shared refusal of a worktree with a live run.
+func refuseLive(ctx context.Context, probe LiveProbe, command, slug, wtPath, mainRoot string) error {
+	sessionID, killCommand, err := probe(ctx, wtPath, mainRoot)
 	if err != nil {
-		return nil, fmt.Errorf("could not glob session locks in %s: %w",
-			locksDir, err)
+		return fmt.Errorf("could not probe live sessions for worktree %s: %w", slug, err)
 	}
-	stems := make([]string, 0, len(matches))
-	for _, path := range matches {
-		base := filepath.Base(path)
-		stem := strings.TrimSuffix(strings.TrimPrefix(base, "session-"), ".lock")
-		stems = append(stems, stem)
+	if sessionID != "" {
+		return fmt.Errorf(
+			"rush worktree %s: worktree %s has a live run: session %s holds "+
+				"a session lock; stop it first (%s or let the run finish)",
+			command, slug, sessionID, killCommand)
 	}
-	return stems, nil
-}
-
-// wtProbeLock verifies the locks directory of dataDir is listable
-// without creating anything.
-func wtProbeLock(dataDir, sessionID string) error {
-	locksDir := filepath.Join(dataDir, "locks")
-	if _, err := os.Stat(locksDir); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("could not inspect session locks in %s: %w",
-			locksDir, err)
-	}
-	_ = sessionID
 	return nil
-}
-
-// wtTryLock attempts one real OS lock probe: busy means live (the
-// session id and kill command are returned); a successful acquisition
-// is released immediately (not live); any other error is propagated.
-func wtTryLock(dataDir, sessionID string, isolated bool) (liveSession, error) {
-	if err := wtProbeLock(dataDir, sessionID); err != nil {
-		return liveSession{}, err
-	}
-	lock, err := sessionlock.TryAcquireSessionLock(dataDir, sessionID)
-	if err != nil {
-		var busy *sessionlock.SessionLockBusyError
-		if !errors.As(err, &busy) {
-			return liveSession{}, fmt.Errorf("could not probe session lock for %s in %s: %w",
-				sessionID, dataDir, err)
-		}
-		return liveSession{
-			SessionID:   sessionID,
-			KillCommand: wtSessionKillCommand(sessionID, dataDir, isolated),
-		}, nil
-	}
-	if err := lock.Release(); err != nil {
-		return liveSession{}, fmt.Errorf("could not release probe lock for %s in %s: %w",
-			sessionID, dataDir, err)
-	}
-	return liveSession{}, nil
-}
-
-// worktreeLiveSession reports a session whose OS-level lock is held
-// right now for this worktree: the slug-named session in the main
-// checkout's shared data directory, the slug's isolated store when it
-// exists, and every lock stem in the worktree's legacy local store.
-func worktreeLiveSession(
-	ctx context.Context, wtPath, mainRoot string,
-) (liveSession, error) {
-	_ = ctx
-	probeID := filepath.Base(filepath.Clean(wtPath))
-
-	mainData := filepath.Join(mainRoot, ".rush")
-	found, err := wtTryLock(mainData, probeID, false)
-	if err != nil || found.SessionID != "" {
-		return found, err
-	}
-
-	isoData := filepath.Join(mainRoot, ".rush", "agent-dbs", probeID, ".rush")
-	exists, err := wtLocksDirExists(isoData)
-	if err != nil {
-		return liveSession{}, err
-	}
-	if exists {
-		found, err := wtTryLock(isoData, probeID, true)
-		if err != nil || found.SessionID != "" {
-			return found, err
-		}
-	}
-
-	wtData := filepath.Join(wtPath, ".rush")
-	stems, err := wtLockStems(wtData)
-	if err != nil {
-		return liveSession{}, err
-	}
-	for _, stem := range stems {
-		found, err := wtTryLock(wtData, stem, false)
-		if err != nil || found.SessionID != "" {
-			return found, err
-		}
-	}
-	return liveSession{}, nil
 }
 
 // removeGitWorktree removes a linked worktree at path with
@@ -470,31 +333,36 @@ func revParseCommit(ctx context.Context, dir, ref string) (string, error) {
 	return gitIn(ctx, dir, "rev-parse", "--verify", ref)
 }
 
-// remoteBranchExists reports whether refs/heads/<branch> exists on
-// remote, via `git ls-remote --heads`.
-func remoteBranchExists(
+// remoteBranchTip returns the commit of refs/heads/<branch> on remote, "" when
+// the branch does not exist there.
+func remoteBranchTip(
 	ctx context.Context, mainRoot, remote, branch string,
-) (bool, error) {
+) (string, error) {
 	out, err := gitIn(ctx, mainRoot, "ls-remote", "--heads", remote,
 		"refs/heads/"+branch)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	return strings.TrimSpace(out) != "", nil
+	tip, _, _ := strings.Cut(strings.TrimSpace(out), "\t")
+	return tip, nil
 }
 
 // deleteRemoteBranch deletes refs/heads/<branch> on remote with an
 // argv-guarded `git push <remote> --delete refs/heads/<branch>`; it
-// reports deleted=false when the branch is already absent.
+// reports deleted=false when the branch is already absent and refuses when
+// the branch moved past the landed commit.
 func deleteRemoteBranch(
-	ctx context.Context, mainRoot, remote, branch string,
+	ctx context.Context, mainRoot, remote, branch, landed string,
 ) (bool, error) {
-	exists, err := remoteBranchExists(ctx, mainRoot, remote, branch)
+	tip, err := remoteBranchTip(ctx, mainRoot, remote, branch)
 	if err != nil {
 		return false, err
 	}
-	if !exists {
+	if tip == "" {
 		return false, nil
+	}
+	if tip != landed {
+		return false, fmt.Errorf("it is at %s, not at the landed commit %s; someone pushed to it", tip, landed)
 	}
 	argv := []string{remote, "--delete", "refs/heads/" + branch}
 	if err := validateDeleteRemoteArgv(argv, remote, branch); err != nil {
@@ -505,6 +373,13 @@ func deleteRemoteBranch(
 		return false, err
 	}
 	return true, nil
+}
+
+// isAncestor reports whether commit is contained in tip; an unknown tip is
+// not an ancestor relation git can confirm.
+func isAncestor(ctx context.Context, dir, commit, tip string) bool {
+	_, err := gitIn(ctx, dir, "merge-base", "--is-ancestor", commit, tip)
+	return err == nil
 }
 
 // deleteLocalBranch deletes a local branch with an argv-guarded

@@ -7,7 +7,9 @@ package wtland
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -495,4 +498,25 @@ func wlAuditLines(t *testing.T, main string) []string {
 		}
 	}
 	return lines
+}
+
+// wlProbe is a minimal live check: the slug-named session lock of the main store.
+func wlProbe(_ context.Context, wtPath, mainRoot string) (string, string, error) {
+	id := filepath.Base(wtPath)
+	lock, err := sessionlock.TryAcquireSessionLock(filepath.Join(mainRoot, ".rush"), id)
+	if err != nil {
+		var busy *sessionlock.SessionLockBusyError
+		if errors.As(err, &busy) {
+			return id, "rush sessions kill " + id, nil
+		}
+		return "", "", err
+	}
+	return "", "", lock.Release()
+}
+
+func wlReadFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return string(data)
 }

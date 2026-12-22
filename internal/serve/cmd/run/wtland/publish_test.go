@@ -1,10 +1,13 @@
 // Pure unit tests for the publish policy argv guards, remote URL
-// parsing and the missing-policy refusal text. No git, no processes,
-// no environment: safe to run fully parallel.
+// parsing and the missing-policy refusal text, plus the land cases that
+// protect unpushed and foreign work (real git, fake gh).
 package wtland
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,8 +21,10 @@ func TestValidatePushArgvAllowsOnlyExactShape(t *testing.T) {
 		branch = "numeric-fk-1"
 	)
 	require.Equal(t,
-		[]string{"-c", "push.followTags=false", "push", remote,
-			"refs/heads/numeric-fk-1:refs/heads/numeric-fk-1"},
+		[]string{
+			"-c", "push.followTags=false", "push", remote,
+			"refs/heads/numeric-fk-1:refs/heads/numeric-fk-1",
+		},
 		buildPushArgv(remote, branch, false))
 	for _, setUpstream := range []bool{false, true} {
 		argv := buildPushArgv(remote, branch, setUpstream)
@@ -215,4 +220,62 @@ func TestPublishPolicyMissingErrorNamesExactSetting(t *testing.T) {
 		require.Contains(t, text, want)
 	}
 	require.True(t, strings.HasPrefix(text, "rush worktree push: "))
+}
+
+// --match-head names the pushed commit, but the lane has one more: landing
+// would delete it together with the branch.
+func TestLandRefusesUnpushedLaneCommits(t *testing.T) {
+	f := wlNewLandBed(t, wlStandardDoc())
+	require.NoError(t, os.WriteFile(filepath.Join(f.lane, "more.txt"), []byte("x\n"), 0o644))
+	wlGit(t, f.lane, "add", ".")
+	wlGit(t, f.lane, "commit", "-q", "-m", "unpushed")
+	before := wlSnapshot(t, f.main, f.bare)
+
+	_, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1",
+		"--pr", "7", "--match-head", f.laneHead)
+	require.ErrorContains(t, err, "commits that are not in PR #7")
+	require.Zero(t, f.gh.callsWith(t, "pr merge"))
+	require.Equal(t, before, wlSnapshot(t, f.main, f.bare))
+}
+
+// A land that stopped after the merge is finished by the same command.
+func TestLandFinishesTheCleanupOfAMergedPR(t *testing.T) {
+	f := wlNewLandBed(t, wlStandardDoc())
+	f.gh.setView(t, "MERGED", "numeric-fk-1", "develop", f.laneHead,
+		"https://github.com/acme/demo/pull/7")
+	f.gh.setFile(t, "view.json", strings.TrimSuffix(strings.TrimSpace(wlReadFile(t, filepath.Join(f.gh.dir, "view.json"))), "}")+
+		`,"mergeCommit":{"oid":"`+wlFakeTip+`"}}`)
+
+	_, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1", "--pr", "7")
+	require.NoError(t, err)
+	require.Zero(t, f.gh.callsWith(t, "pr merge"))
+	require.NoDirExists(t, f.lane)
+}
+
+// Someone pushed to the lane branch after the landed commit: their work stays.
+func TestLandKeepsARemoteBranchThatMoved(t *testing.T) {
+	f := wlNewLandBed(t, wlStandardDoc())
+	wlGit(t, f.main, "push", "-q", "--force", "origin", "develop:refs/heads/numeric-fk-1")
+
+	_, err := wlRun(t, NewLandCmd(wlProbe), f.main, "numeric-fk-1", "--pr", "7")
+	require.ErrorContains(t, err, "someone pushed to it")
+	require.NotEmpty(t, wlGit(t, f.bare, "for-each-ref", "refs/heads/numeric-fk-1"))
+	require.DirExists(t, f.lane)
+	require.Contains(t, wlAuditLines(t, f.main)[0], "merged_cleanup_failed")
+}
+
+// A run that starts while the merge is in progress keeps its worktree.
+func TestLandChecksForALiveRunAgainBeforeCleanup(t *testing.T) {
+	f := wlNewLandBed(t, wlStandardDoc())
+	calls := 0
+	probe := func(context.Context, string, string) (string, string, error) {
+		calls++
+		if calls > 1 {
+			return "late", "rush sessions kill late", nil
+		}
+		return "", "", nil
+	}
+	_, err := wlRun(t, NewLandCmd(probe), f.main, "numeric-fk-1", "--pr", "7")
+	require.ErrorContains(t, err, "has a live run: session late")
+	require.DirExists(t, f.lane)
 }
