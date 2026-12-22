@@ -195,7 +195,7 @@ rush batch resume <root-id>        # exit 0 when completed, 6 when a question wa
 - No model turn of the owner session starts for a question or a completion of a durable batch.
 - Exit codes: 3 denied, 6 paused, 7 stale or conflicting question, 8 the batch cannot be saved or resumed (`unavailable: <reason>`, refused before the batch is created).
 - Limits: a custom disk provider or a changed set of tool names refuses a resume; a question expires 24 hours after it was asked; a root paused for 7 days is expired by maintenance. Older Rush binaries are shut out of the data directory, see [older writers](#older-writers).
-- `rush batch stop` does not end a paused root: it reports a stale control. Answer and `resume` it, or let maintenance expire it.
+- `rush batch stop` safely stops a paused root whose started leaves are confirmed parked; live or unconfirmed leaves are refused. The root becomes terminal and can then be removed with `--remove`.
 - `rush batch show` marks a paused root nobody has resumed as `handed off, not taken` (`handoff` with `since` and `expires_after` in `--json`); its nodes still read as running.
 - A root that keeps an unused answer is never purged by retention. `rush batch stop <root-id> --remove` deletes a finished root with its questions and answers, and prints what it deleted; sessions and their messages are kept. It cannot be undone, never runs by itself, and refuses a live root, a root a running process holds, and a root that still owes a result.
 
@@ -229,7 +229,7 @@ An older Rush build would damage durable batches: its dead-host recovery interru
 Prefer fixing forward with this build. To go back:
 
 1. Submit no new durable batch (`resumable`, `--questions durable`).
-2. Drain. Answer and `resume` paused durable roots. `rush batch stop` does not end a paused root (it reports a stale control); one nobody resumes is ended by maintenance after 7 days. Stop `rush serve` and `rush web`: their parked steps end interrupted and their questions close, at the latest when this build next starts.
+2. Drain. Answer and `resume` paused durable roots, or safely stop a root whose leaves are all confirmed parked with `rush batch stop <root-id>`, then remove finished roots with `--remove`. A stop refuses if a process may still be running. One nobody resumes is ended by maintenance after 7 days. Stop `rush serve` and `rush web`: their parked steps end interrupted and their questions close, at the latest when this build next starts.
 3. Check what is left. Both queries must return nothing (start `rush serve` again if a stopped server left rows):
 
    ```sql
