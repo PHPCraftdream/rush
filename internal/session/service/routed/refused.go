@@ -3,7 +3,6 @@ package routed
 import (
 	"context"
 	"database/sql"
-	"time"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 )
@@ -63,48 +62,6 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	return s.store.Delete(ctx, id)
 }
 
-func (s *Service) ConsumeInterruptInjectAndEnqueue(ctx context.Context, id, injectID, key string, callData []byte) (*coresession.PendingInject, error) {
-	if err := s.refuse(ctx, id); err != nil {
-		return nil, err
-	}
-	return s.store.ConsumeInterruptInjectAndEnqueue(ctx, id, injectID, key, callData)
-}
-
-func (s *Service) ReconcileInterruptInjectEnqueue(ctx context.Context, inject coresession.PendingInject, key string) error {
-	if err := s.refuse(ctx, inject.SessionID); err != nil {
-		return err
-	}
-	return s.store.ReconcileInterruptInjectEnqueue(ctx, inject, key)
-}
-
-func (s *Service) EnqueueRunQueueEntry(ctx context.Context, key, id string, callData []byte) error {
-	if err := s.refuse(ctx, id); err != nil {
-		return err
-	}
-	return s.store.EnqueueRunQueueEntry(ctx, key, id, callData)
-}
-
-func (s *Service) LeaseRunQueueEntry(ctx context.Context, id, leasedBy string, ttl time.Duration) (*coresession.RunQueueEntry, error) {
-	if err := s.refuse(ctx, id); err != nil {
-		return nil, err
-	}
-	return s.store.LeaseRunQueueEntry(ctx, id, leasedBy, ttl)
-}
-
-func (s *Service) PurgeQueuedWorkForSession(ctx context.Context, id string) (coresession.PurgedQueuedWork, error) {
-	if err := s.refuse(ctx, id); err != nil {
-		return coresession.PurgedQueuedWork{}, err
-	}
-	return s.store.PurgeQueuedWorkForSession(ctx, id)
-}
-
-func (s *Service) WriteToOrphanOutbox(ctx context.Context, rowID, id string, callData []byte) error {
-	if err := s.refuse(ctx, id); err != nil {
-		return err
-	}
-	return s.store.WriteToOrphanOutbox(ctx, rowID, id, callData)
-}
-
 func (s *Service) WithFinalizationTx(ctx context.Context, id string, accept func(*sql.Tx) error) error {
 	if err := s.refuse(ctx, id); err != nil {
 		return err
@@ -117,13 +74,6 @@ func (s *Service) BindAgentFinalization(ctx context.Context, identity coresessio
 		return nil, err
 	}
 	return s.store.BindAgentFinalization(ctx, identity)
-}
-
-func (s *Service) RestoreAgentFinalizationQueue(ctx context.Context, rowID string, data coresession.SessionAgentCallData) (coresession.AgentFinalizationContext, error) {
-	if err := s.refuse(ctx, data.SessionID); err != nil {
-		return coresession.AgentFinalizationContext{}, err
-	}
-	return s.store.RestoreAgentFinalizationQueue(ctx, rowID, data)
 }
 
 func (s *Service) PrepareAgentFinalizationQueue(ctx context.Context, rowID string, data coresession.SessionAgentCallData) (*coresession.AgentFinalizationQueuePreparation, error) {
