@@ -136,19 +136,24 @@ func TestPausedBatchStopsAndIsRemovedInTree(t *testing.T) {
 	})
 }
 
-// Fails without the CheckTreeTool call in BatchCLIBuilder.translate: bash then
-// runs in a tree session.
-func TestBatchRunRefusesUnroutedLeafInTreeSession(t *testing.T) {
+// `batch run` of a tree owner runs a bash leaf. Fails if
+// BatchCLIBuilder.translate again refuses bash for a tree session.
+func TestBatchRunExecutesBashLeafInTreeSession(t *testing.T) {
 	f := newFixture(t)
 	path := f.spec(t, map[string]any{"items": []any{
-		map[string]any{"tool": "bash", "input": map[string]any{"command": "echo leaked", "description": "leaf"}},
+		map[string]any{"tool": "bash", "input": map[string]any{"command": "echo output-of-leaf", "description": "leaf"}},
 	}})
 
-	code, stdout, stderr := f.exit(t, "", "batch", "run", "-f", path)
+	code, stdout, stderr := f.exit(t, "", "batch", "run", "--json", "-f", path)
 
-	require.NotZero(t, code, stdout)
-	require.Contains(t, strings.Join(strings.Fields(stderr), " "), `item "bash" refused`)
+	require.Equal(t, 0, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	var done batchJSON
+	require.NoError(t, json.NewDecoder(strings.NewReader(stdout)).Decode(&done), stdout)
+	require.Equal(t, "completed", done.State)
 	f.requireNothingShared(t)
+	f.inTree(t, done.Owner, func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_nodes WHERE node_id != root_id AND state = 'completed'`))
+	})
 }
 
 // An API batch: its service session, replay, sub-agent and notice debt are in
