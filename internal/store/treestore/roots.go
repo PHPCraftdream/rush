@@ -77,6 +77,19 @@ func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conn
 	return next, &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
 }
 
+// ReadTreesInTurn is ReadTreesAfter continuing where the previous call of this
+// Store stopped.
+func (s *Store) ReadTreesInTurn(ctx context.Context, read func(Conns) error) error {
+	s.mu.Lock()
+	after := s.turn
+	s.mu.Unlock()
+	next, err := s.ReadTreesAfter(ctx, after, read)
+	s.mu.Lock()
+	s.turn = next
+	s.mu.Unlock()
+	return err
+}
+
 func (s *Store) readTree(ctx context.Context, treeID string, read func(Conns) error) error {
 	conns, err := s.Open(ctx, treeID)
 	if err != nil {
