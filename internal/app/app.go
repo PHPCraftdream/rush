@@ -490,7 +490,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	// started by InitCoderAgent's SetWakeScheduleStore (a config-only App
 	// never needs the timer).
 	if !o.skipAgentSetup && dataDir != "" {
-		app.wakeScheduleStore = sessionwake.NewWakeScheduleStoreWithWorkspace(conn, workspaceRoot, workingDir, home)
+		app.wakeScheduleStore = sessionwake.NewWakeScheduleStoreWithWorkspace(conn, workspaceRoot, workingDir, home).Routed(treeStore)
 	} else if !o.skipAgentSetup && dataDir == "" {
 		// Ephemeral library-mode App (sdk.ModeLibrary with no WorkingDir):
 		// no persisted batch install runs here, hence no
