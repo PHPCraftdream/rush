@@ -13,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/spf13/cobra"
@@ -393,6 +394,11 @@ func doInject(
 				return coresession.Session{}, message.Message{}, err
 			}
 		}
+	}
+
+	// pending_injects are not routed yet: refuse before the message is saved.
+	if err := routed.RequireShared(ctx, sessions, sess.ID); err != nil {
+		return coresession.Session{}, message.Message{}, err
 	}
 
 	// Mirrors sessionAgent.createUserMessage's CreateMessageParams shape so

@@ -12,6 +12,57 @@ import (
 // ResidencyTree marks a tree whose session data is in its own database.
 const ResidencyTree = "tree"
 
+// ErrNotRouted refuses a write that cannot yet reach a tree database: in the
+// shared store it would change nothing and report success.
+var ErrNotRouted = errors.New("session data is in its tree database and this write is not supported yet")
+
+// RouteRead is Route for a read: with a registry that cannot be used it stays
+// on shared, where an absent row is simply not found.
+func (s *Store) RouteRead(ctx context.Context, sessionID string, shared Conns) (Conns, func(), error) {
+	if s.Reserving() && s.unavailable != nil {
+		return shared, func() {}, nil
+	}
+	return s.Route(ctx, sessionID, shared)
+}
+
+// RefuseResident returns ErrNotRouted if a session's data is in its tree
+// database. It never touches shared, so it is safe inside a shared transaction;
+// a registry that cannot be used refuses nothing.
+func (s *Store) RefuseResident(ctx context.Context, sessionIDs ...string) error {
+	if !s.Reserving() || s.unavailable != nil {
+		return nil
+	}
+	for _, id := range sessionIDs {
+		resident, err := s.TreeResident(ctx, id)
+		if err != nil {
+			return err
+		}
+		if resident {
+			return fmt.Errorf("session %q: %w", id, ErrNotRouted)
+		}
+	}
+	return nil
+}
+
+// RefuseTree is RefuseResident for a write outside a transaction: with a
+// registry that cannot be used, only a session found in shared passes.
+func (s *Store) RefuseTree(ctx context.Context, shared Conns, sessionIDs ...string) error {
+	if !s.Reserving() || s.unavailable == nil {
+		return s.RefuseResident(ctx, sessionIDs...)
+	}
+	for _, id := range sessionIDs {
+		if id == "" {
+			continue
+		}
+		_, release, err := s.Route(ctx, id, shared)
+		if err != nil {
+			return err
+		}
+		release()
+	}
+	return nil
+}
+
 // Route returns the handles holding a session's data: shared, or a lease on its
 // tree database. Call release once done and keep no handle after it. With a
 // registry that cannot be used, only a session found in shared is served.
