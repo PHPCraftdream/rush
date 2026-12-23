@@ -116,7 +116,11 @@ func (s *Store) lease(ctx context.Context, treeID string) (Conns, <-chan struct{
 	if _, err := os.Stat(filepath.Join(dir, treeDBName)); err != nil {
 		return Conns{}, nil, fmt.Errorf("registered tree %q has no database: %w", treeID, err)
 	}
-	conns, err := openConns(ctx, dir)
+	open := openConns
+	if s.readOnly {
+		open = openReadConns
+	}
+	conns, err := open(ctx, dir)
 	if err != nil {
 		return Conns{}, nil, err
 	}

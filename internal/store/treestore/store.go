@@ -51,6 +51,7 @@ type Store struct {
 	reserve     bool
 	sharedRoots bool // the layout is not per_tree: new roots join no tree
 	unavailable error
+	readOnly    bool // OpenReadOnly: nothing is created or migrated
 }
 
 // OpenForLayout returns the router for per_tree and nil for any other layout.
@@ -109,6 +110,9 @@ func (s *Store) Create(ctx context.Context, rootID string) error {
 	}
 	if s.isClosed() {
 		return ErrClosed
+	}
+	if s.readOnly {
+		return errors.New("tree store is read-only")
 	}
 	if s.sharedRoots {
 		return s.forget(ctx, rootID)
