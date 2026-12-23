@@ -797,7 +797,7 @@ func TestBatchParkQuestionPrincipal(t *testing.T) {
 			proceed := make(chan struct{})
 			parkAskTurn(factory, nil, agentcall.AskStep{Calls: 1, Alone: true, ToolCallID: "call-who"}, 1, "who answers", proceed)
 			deps := batchAgentDeps{Park: childagent.ParkPortFunc(func(context.Context, jobbatch.Event) error { return nil }), ParkRetryWait: func(context.Context, int) {}, ParkRegistry: childagent.NewResumeRegistry(), ParkResumeAttached: true, ParkRouteRevision: 7, ParkPrincipal: tc.set}
-			e, factory, reader, _ := batchAgentTestRun(t, deps, factory)
+			e, factory, reader, reports := batchAgentTestRun(t, deps, factory)
 			require.NoError(t, e.bindChildSession(context.Background(), "who-child"))
 			reader.set(false, true)
 			close(proceed)
@@ -809,6 +809,8 @@ func TestBatchParkQuestionPrincipal(t *testing.T) {
 				want = resume.RoutePrincipal{Kind: "session", ID: notice.Owner}
 			}
 			require.Equal(t, want, resume.RoutePrincipal{Kind: notice.Ask.RoutePrincipalKind, ID: notice.Ask.RoutePrincipalID})
+			// Dispose is allowed only after the park report; the published question comes earlier.
+			require.Equal(t, jobbatch.StateCompleted, batchAgentTestReport(t, reports).State)
 			require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
 		})
 	}
