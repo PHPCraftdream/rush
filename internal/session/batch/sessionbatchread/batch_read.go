@@ -28,6 +28,8 @@ type BatchLiveReader struct {
 	// single-statement join fallback — consistent by construction at the
 	// same scan-class cost. Nil falls back to the single-statement join.
 	TxStarter BatchLiveTxStarter
+	// Split, when set, answers BatchLiveForSessions across several databases.
+	Split     func(context.Context, []string) map[string]BatchLiveResult
 	DataDir   string
 	IsOwnHost func(string) bool
 	ProbeHost func(string, string) (sessionhosts.HostLockStatus, error)
