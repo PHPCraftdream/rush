@@ -5,10 +5,18 @@
 package app
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -16,9 +24,79 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// runFlagDelegation runs one `rush run`-shaped ExecuteRun whose model delegates
+// once with role, and returns the model the child's provider request named.
+func runFlagDelegation(t *testing.T, role string, ov RunOverrides) string {
+	t.Helper()
+	var rootTurns atomic.Int32
+	var childModel atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &req)
+		system, lastUser, _ := lastTurnParts(body)
+		switch {
+		case strings.Contains(lastUser, "Generate a concise title"):
+			admissionWriteSSE(w, []string{admissionSSEText("title", "flags"), admissionSSEStop("title", "stop")})
+		case strings.Contains(system, "an agent for Rush"):
+			childModel.Store(req.Model)
+			admissionWriteSSE(w, []string{admissionSSEText("child", "child done"), admissionSSEStop("child", "stop")})
+		case rootTurns.Add(1) == 1:
+			admissionWriteSSE(w, []string{
+				admissionSSEToolCall("delegate", "call-agent", "agent", fmt.Sprintf(`{"prompt":"check","role":%q}`, role)),
+				admissionSSEStop("delegate", "tool_calls"),
+			})
+		default:
+			admissionWriteSSE(w, []string{admissionSSEText("root", "root done"), admissionSSEStop("root", "stop")})
+		}
+	}))
+	t.Cleanup(srv.Close)
+	application := newModelEffortAppAt(t, srv.URL)
+
+	ov.ModelRole, ov.RoleSmart = config.SelectedModelTypeSmart, true
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	result, err := application.ExecuteRun(ctx, RunRequest{
+		Prompt: "delegate", Overrides: ov, Mode: RunModeJSON,
+		Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	sess, err := application.Sessions.Get(t.Context(), result.SessionID)
+	require.NoError(t, err)
+	saved := []string{sess.SmartModelID, sess.FastModelID}
+	require.NotContains(t, saved, "smart-b", "a one-off flag must not be saved on the session")
+	require.NotContains(t, saved, "fast-b", "a one-off flag must not be saved on the session")
+
+	model, _ := childModel.Load().(string)
+	require.NotEmpty(t, model, "the delegation never reached the provider")
+	return model
+}
+
+// REVERT CHECK: dropping the WithRunDelegationModels line in
+// batchAgentFamily.Start sends the child to fast-default.
+func TestExecuteRun_FastModelFlagReachesFastDelegation(t *testing.T) {
+	require.Equal(t, "fast-b", runFlagDelegation(t, "fast", RunOverrides{FastModel: "openaicompat/fast-b"}))
+}
+
+// REVERT CHECK: dropping the RunModels stamp in invokeBatchWithCallContext
+// sends the child to smart-default.
+func TestExecuteRun_ModelFlagReachesSmartDelegation(t *testing.T) {
+	require.Equal(t, "smart-b", runFlagDelegation(t, "smart", RunOverrides{SmartModel: "openaicompat/smart-b"}))
+}
+
 // newModelEffortApp builds a real App over a throwaway data dir with one
 // provider offering a default and an alternative model per slot.
 func newModelEffortApp(t *testing.T) *App {
+	t.Helper()
+	return newModelEffortAppAt(t, "http://127.0.0.1:1")
+}
+
+// newModelEffortAppAt is newModelEffortApp with a live provider address.
+func newModelEffortAppAt(t *testing.T, baseURL string) *App {
 	t.Helper()
 	isolationTmp := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", isolationTmp)
@@ -48,7 +126,7 @@ func newModelEffortApp(t *testing.T) *App {
     "smart": {"provider":"openaicompat","model":"smart-default"},
     "fast": {"provider":"openaicompat","model":"fast-default"}
   }
-}`, "http://127.0.0.1:1")
+}`, baseURL)
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), []byte(rushJSON), 0o644))
 	store, err := config.Init(dataDir, dataDir, false)
 	require.NoError(t, err)
