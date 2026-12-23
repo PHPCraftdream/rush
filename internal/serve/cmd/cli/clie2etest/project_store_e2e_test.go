@@ -400,12 +400,21 @@ func TestStoreLayoutRejectsUnknownValue(t *testing.T) {
 	require.Contains(t, stderr, "store.layout must be single or per_tree")
 }
 
-// With a registry that cannot be opened, an id the shared store does not know
+// With a registry that is damaged or lost, an id the shared store does not know
 // may live in a tree: a run that names it is refused and writes nothing. Fails
-// if openByState returns nil for an unopenable registry.
-func TestStoreTreeDataDamagedRegistryRefusesUnknownSession(t *testing.T) {
-	for _, layout := range []string{"per_tree", "single"} {
-		t.Run(layout, func(t *testing.T) {
+// if openByState returns nil for an unopenable registry, or (missing) creates an
+// empty one over the tree folders.
+func TestStoreTreeDataUnusableRegistryRefusesUnknownSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, layout string
+		missing      bool
+	}{
+		{name: "damaged per_tree", layout: "per_tree"},
+		{name: "damaged single", layout: "single"},
+		{name: "missing per_tree", layout: "per_tree", missing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := tc.layout
 			f := newLayoutFixture(t)
 			f.env[treestore.SwitchEnv] = "1"
 			f.layout(t, layout)
@@ -419,7 +428,12 @@ func TestStoreTreeDataDamagedRegistryRefusesUnknownSession(t *testing.T) {
 					require.NoError(t, err)
 				}
 			}
-			require.NoError(t, os.WriteFile(registry, []byte(strings.Repeat("not a database\n", 512)), 0o600))
+			if tc.missing {
+				require.NotEmpty(t, f.trees(t))
+				require.NoError(t, os.Remove(registry))
+			} else {
+				require.NoError(t, os.WriteFile(registry, []byte(strings.Repeat("not a database\n", 512)), 0o600))
+			}
 
 			conn, err := db.Connect(context.Background(), dataDir)
 			require.NoError(t, err)
@@ -447,6 +461,9 @@ func TestStoreTreeDataDamagedRegistryRefusesUnknownSession(t *testing.T) {
 				[]string{"run", "--role", "smart", "--json", "--timeout", "45s", "hello"}, f.env)
 			require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
 			require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id IS NULL AND id != 'old'`))
+			if tc.missing {
+				require.NoFileExists(t, registry)
+			}
 		})
 	}
 }

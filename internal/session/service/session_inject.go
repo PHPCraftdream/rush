@@ -803,8 +803,9 @@ func (s *service) reserveTree(ctx context.Context, id, parentID string, explicit
 		slog.Warn("Tree registry is unavailable, creating the session in the shared store", "session_id", id, "error", cause)
 		return func() {}, nil
 	}
-	if s.indexTree(ctx, id, parentID) {
-		return func() {}, nil
+	if !s.indexTree(ctx, id, parentID) && explicit {
+		return nil, fmt.Errorf("refusing new session %q: its tree registry entry could not be written", id)
 	}
-	return index, nil
+	// A generated id that failed stays in the shared store; indexTree has warned.
+	return func() {}, nil
 }
