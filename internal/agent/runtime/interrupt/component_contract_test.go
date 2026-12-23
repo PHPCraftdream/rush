@@ -45,7 +45,7 @@ func (s *recordingSessions) ConsumeInterruptInjectAndEnqueue(context.Context, st
 	return s.consumeRet, s.consumeErr
 }
 
-func (s *recordingSessions) DeleteInterruptInject(context.Context, string) error {
+func (s *recordingSessions) DeleteInterruptInject(context.Context, string, string) error {
 	s.deletes++
 	return nil
 }

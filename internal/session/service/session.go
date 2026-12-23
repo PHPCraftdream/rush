@@ -349,7 +349,7 @@ type Service interface {
 	// Used by detached interrupt runs to delete the durable pending row AFTER
 	// they have confirmed execution (acquired OS lock). P0-2 fix. It returns
 	// sql.ErrNoRows when another consumer already removed the row.
-	DeleteInterruptInject(ctx context.Context, injectID string) error
+	DeleteInterruptInject(ctx context.Context, sessionID, injectID string) error
 
 	// Agent tool session management
 	CreateAgentToolSessionID(messageID, toolCallID string) string

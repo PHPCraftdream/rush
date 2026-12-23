@@ -78,13 +78,6 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	return s.store.Delete(ctx, id)
 }
 
-func (s *Service) CreatePendingInject(ctx context.Context, inject coresession.PendingInject) error {
-	if err := s.refuse(ctx, inject.SessionID); err != nil {
-		return err
-	}
-	return s.store.CreatePendingInject(ctx, inject)
-}
-
 func (s *Service) ConsumeInterruptInjectAndEnqueue(ctx context.Context, id, injectID, key string, callData []byte) (*coresession.PendingInject, error) {
 	if err := s.refuse(ctx, id); err != nil {
 		return nil, err

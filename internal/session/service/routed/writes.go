@@ -74,6 +74,21 @@ func (s *Service) ClearCancelRequest(ctx context.Context, id string) error {
 	return s.write(ctx, id, func(t store) error { return t.ClearCancelRequest(ctx, id) })
 }
 
+// CreatePendingInject refuses an interrupt inject of a tree session: the
+// ticker moves it to the run queue, which is not routed yet.
+func (s *Service) CreatePendingInject(ctx context.Context, inject coresession.PendingInject) error {
+	if inject.Interrupt {
+		if err := s.refuse(ctx, inject.SessionID); err != nil {
+			return err
+		}
+	}
+	return s.write(ctx, inject.SessionID, func(t store) error { return t.CreatePendingInject(ctx, inject) })
+}
+
+func (s *Service) DeleteInterruptInject(ctx context.Context, sessionID, injectID string) error {
+	return s.write(ctx, sessionID, func(t store) error { return t.DeleteInterruptInject(ctx, sessionID, injectID) })
+}
+
 // DrainPendingInjects consumes the session database's own rows.
 func (s *Service) DrainPendingInjects(ctx context.Context, id string) (out []coresession.PendingInject, interrupt bool, err error) {
 	err = s.write(ctx, id, func(t store) error {
