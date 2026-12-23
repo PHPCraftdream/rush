@@ -873,9 +873,7 @@ func TestBatchParkResumeAttachedRealRevision(t *testing.T) {
 	snap, verdict := reg.Probe(notice.Owner, notice.Ask.RootID, notice.Ask.NodeID, notice.Ask.Token, int64(notice.Sequence), "rev-child", 7, 1)
 	require.Equal(t, childagent.ProbeReady, verdict)
 	require.Equal(t, int64(7), snap.RouteRevision, "the registry entry carries the REAL revision")
-	// Dispose is allowed only after the park report; the published question comes earlier.
-	require.Equal(t, jobbatch.StateCompleted, batchAgentTestReport(t, reports).State)
-	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+	disposeParked(t, e, reports)
 }
 
 func TestBatchParkResumeOffProfileLegacyHold(t *testing.T) {
