@@ -358,14 +358,18 @@ func TestStoreLayoutPerTreeCreatesATreePerRoot(t *testing.T) {
 	f.run(t, "tree-case", "hello")
 	require.Len(t, f.trees(t), 2)
 
+	ids := []string{"Tree-Case", "tree-case"}
+	// Before the store is opened: releasing the shared database closes it.
+	for _, id := range ids {
+		require.Empty(t, sharedRows(t, filepath.Join(f.cwd, ".rush"), id))
+	}
 	store, err := treestore.New(context.Background(), filepath.Join(f.cwd, ".rush"), 1)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, store.Close()) }()
-	for _, id := range []string{"Tree-Case", "tree-case"} {
+	for _, id := range ids {
 		tree, err := store.Resolve(context.Background(), id)
 		require.NoError(t, err)
 		require.Equal(t, id, tree)
-		require.Empty(t, sharedRows(t, filepath.Join(f.cwd, ".rush"), id))
 	}
 }
 
