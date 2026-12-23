@@ -47,8 +47,8 @@ func (s *service) SetSummaryCreatedAt(ctx context.Context, sessionID, messageID 
 	return n == 1, err
 }
 
-func (s *service) Delete(ctx context.Context, id string) error {
-	message, err := s.Get(ctx, id)
+func (s *service) Delete(ctx context.Context, sessionID, id string) error {
+	message, err := s.Get(ctx, sessionID, id)
 	if err != nil {
 		return err
 	}
@@ -124,8 +124,8 @@ func (s *service) Delete(ctx context.Context, id string) error {
 //
 // Implementation: Get the message (for the event payload; propagate error),
 // then call the unconditional DeleteMessage query, then publish DeletedEvent.
-func (s *service) ForceDelete(ctx context.Context, id string) error {
-	message, err := s.Get(ctx, id)
+func (s *service) ForceDelete(ctx context.Context, sessionID, id string) error {
+	message, err := s.Get(ctx, sessionID, id)
 	if err != nil {
 		return err
 	}
@@ -391,12 +391,24 @@ func (s *service) publishUpdate(ctx context.Context, message Message, rowsAffect
 	}
 }
 
-func (s *service) Get(ctx context.Context, id string) (Message, error) {
-	dbMessage, err := s.qRead.GetMessage(ctx, id)
+func (s *service) Get(ctx context.Context, sessionID, id string) (Message, error) {
+	dbMessage, err := ownedMessage(ctx, s.qRead, sessionID, id)
 	if err != nil {
 		return Message{}, err
 	}
 	return s.fromDBItem(dbMessage)
+}
+
+// ownedMessage reads row id of sessionID; another session's row is sql.ErrNoRows.
+func ownedMessage(ctx context.Context, q db.Querier, sessionID, id string) (db.Message, error) {
+	row, err := q.GetMessage(ctx, id)
+	if err != nil {
+		return db.Message{}, err
+	}
+	if row.SessionID != sessionID {
+		return db.Message{}, sql.ErrNoRows
+	}
+	return row, nil
 }
 
 func (s *service) List(ctx context.Context, sessionID string) ([]Message, error) {
@@ -678,7 +690,10 @@ func usageFromDBItem(item db.Message) *TokenUsage {
 	}
 }
 
-func (s *service) SetPinned(ctx context.Context, id string, pinned bool) error {
+func (s *service) SetPinned(ctx context.Context, sessionID, id string, pinned bool) error {
+	if _, err := ownedMessage(ctx, s.q, sessionID, id); err != nil {
+		return err
+	}
 	pinnedVal := int64(0)
 	if pinned {
 		pinnedVal = 1
@@ -690,7 +705,7 @@ func (s *service) SetPinned(ctx context.Context, id string, pinned bool) error {
 	if err != nil {
 		return err
 	}
-	msg, err := s.Get(ctx, id)
+	msg, err := s.Get(ctx, sessionID, id)
 	if err != nil {
 		return err
 	}

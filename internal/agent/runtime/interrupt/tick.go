@@ -64,7 +64,7 @@ func HandleTickObserved(tree Tree, durable Durable, ops TickOps, ctx context.Con
 	}
 
 	// Load the message to build call data
-	injMsg, getErr := ops.Messages().Get(ctx, pi.MessageID)
+	injMsg, getErr := ops.Messages().Get(ctx, sessionID, pi.MessageID)
 	if getErr != nil {
 		return false, fmt.Errorf("interrupt inject references missing message %q: %w", pi.MessageID, getErr)
 	}
