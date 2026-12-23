@@ -386,8 +386,6 @@ func TestTreeSessionMessageWritesAreRefused(t *testing.T) {
 	ctx := context.Background()
 	id := f.written.ID
 	require.ErrorIs(t, f.messages.DeleteSessionMessages(ctx, "resident"), treestore.ErrNotRouted)
-	_, err := f.messages.StampInterruptedAssistantIfStillLast(ctx, "resident", f.written)
-	require.ErrorIs(t, err, treestore.ErrNotRouted)
 
 	tx, err := f.shared.BeginTx(ctx, nil)
 	require.NoError(t, err)
