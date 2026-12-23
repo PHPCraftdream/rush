@@ -20,13 +20,6 @@ func (s *Service) refuseNew(ctx context.Context, sessionIDs ...string) error {
 	return s.tree.RefuseResident(ctx, sessionIDs...)
 }
 
-func (s *Service) ResetCostBase(ctx context.Context, id string) error {
-	if err := s.refuse(ctx, id); err != nil {
-		return err
-	}
-	return s.store.ResetCostBase(ctx, id)
-}
-
 func (s *Service) WithFinalizationTx(ctx context.Context, id string, accept func(*sql.Tx) error) error {
 	if err := s.refuse(ctx, id); err != nil {
 		return err
