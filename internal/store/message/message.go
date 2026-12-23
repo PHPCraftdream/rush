@@ -23,6 +23,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 type CreateMessageParams struct {
@@ -232,6 +233,50 @@ type service struct {
 	// resurrection, only an occasional unnecessary merge. Do NOT persist
 	// this counter to the DB to "fix" that; it is not broken.
 	deleteGen map[string]int64
+
+	// tree and shared are set by Routed; a nil tree means shared only.
+	tree   *treestore.Store
+	shared treestore.Conns
+}
+
+// Routed makes svc read a tree session's messages from its tree database and
+// refuse to write them. Without the tree data switch svc is unchanged.
+func Routed(svc Service, tree *treestore.Store, write, read *sql.DB) Service {
+	s, ok := svc.(*service)
+	if !ok || !tree.Reserving() {
+		return svc
+	}
+	if read == nil {
+		read = write
+	}
+	s.tree, s.shared = tree, treestore.Conns{Write: write, Read: read}
+	return s
+}
+
+// on returns the service that reads sessionID's messages; call release once
+// done with it.
+func (s *service) on(ctx context.Context, sessionID string) (*service, func(), error) {
+	if s.tree == nil {
+		return s, func() {}, nil
+	}
+	conns, release, err := s.tree.RouteRead(ctx, sessionID, s.shared)
+	if err != nil {
+		return nil, nil, err
+	}
+	if conns.Write == s.shared.Write {
+		return s, release, nil
+	}
+	return &service{Broker: s.Broker, q: db.New(conns.Write), qRead: db.New(conns.Read)}, release, nil
+}
+
+// refuse rejects a write to a tree session; refuseTx is its form for a caller
+// that holds a shared transaction.
+func (s *service) refuse(ctx context.Context, sessionID string) error {
+	return s.tree.RefuseTree(ctx, s.shared, sessionID)
+}
+
+func (s *service) refuseTx(ctx context.Context, sessionID string) error {
+	return s.tree.RefuseResident(ctx, sessionID)
 }
 
 func NewService(q db.Querier) Service {

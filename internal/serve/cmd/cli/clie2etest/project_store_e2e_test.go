@@ -17,6 +17,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -466,4 +467,96 @@ func TestStoreTreeDataUnusableRegistryRefusesUnknownSession(t *testing.T) {
 			}
 		})
 	}
+}
+
+// moveToTree moves the session and its messages into its tree database, which
+// no rush command does yet.
+func moveToTree(t *testing.T, dataDir, sessionID string) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := treestore.New(ctx, dataDir, 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	treeID, err := store.Resolve(ctx, sessionID)
+	require.NoError(t, err)
+	trees, err := store.Open(ctx, treeID)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Release(treeID)) }()
+	var seq int
+	var name, treePath string
+	require.NoError(t, trees.Write.QueryRowContext(ctx, `PRAGMA database_list`).Scan(&seq, &name, &treePath))
+
+	shared, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(shared)) }()
+	conn, err := shared.Conn(ctx)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close()) }()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := conn.ExecContext(ctx, query, args...)
+		require.NoError(t, err, query)
+	}
+	columns := func(table string) string {
+		t.Helper()
+		var list string
+		require.NoError(t, conn.QueryRowContext(ctx, `SELECT group_concat(name, ',') FROM pragma_table_info(?)`, table).Scan(&list))
+		return list
+	}
+	var count int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT message_count FROM sessions WHERE id = ?`, sessionID).Scan(&count))
+	exec(`ATTACH DATABASE ? AS tree`, treePath)
+	defer exec(`DETACH DATABASE tree`)
+	for _, table := range []struct{ name, key string }{{"sessions", "id"}, {"messages", "session_id"}} {
+		list := columns(table.name)
+		exec(fmt.Sprintf(`INSERT INTO tree.%[1]s (%[2]s) SELECT %[2]s FROM main.%[1]s WHERE %[3]s = ?`,
+			table.name, list, table.key), sessionID)
+	}
+	// Deleting the session cascades to its messages.
+	exec(`DELETE FROM main.sessions WHERE id = ?`, sessionID)
+	// The tree's triggers counted the moved messages again.
+	exec(`UPDATE tree.sessions SET message_count = ? WHERE id = ?`, count, sessionID)
+
+	registry, err := migrater.OpenWriter(ctx, filepath.Join(dataDir, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, registry.Close()) }()
+	_, err = registry.ExecContext(ctx, `UPDATE trees SET residency = ? WHERE tree_id = ?`, treestore.ResidencyTree, treeID)
+	require.NoError(t, err)
+}
+
+// A session whose rows are only in its tree database is still read, and a run in
+// it is refused. Fails if app.New stops wrapping the two services (show, last),
+// sessobs.Open does (status), or result_reconstruct reads conn (result).
+func TestStoreTreeDataReadsTranscriptFromTree(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.env[treestore.SwitchEnv] = "1"
+	f.layout(t, "per_tree")
+	f.run(t, "moved", "hello from the tree")
+	dataDir := filepath.Join(f.cwd, ".rush")
+	moveToTree(t, dataDir, "moved")
+
+	rush := func(args ...string) string {
+		t.Helper()
+		stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, args, f.env)
+		require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+		return string(stdout)
+	}
+	for _, args := range [][]string{{"sessions", "show", "moved", "--with-messages"}, {"sessions", "last", "moved"}} {
+		out := rush(args...)
+		require.Contains(t, out, "hello from the tree", args)
+		require.Contains(t, out, "waiting", args)
+	}
+	rush("sessions", "status", "moved")
+	require.Contains(t, rush("result", "moved", "--reconstruct", "--json"), `"last_text":"waiting"`)
+
+	stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch,
+		[]string{"run", "--role", "smart", "--session", "moved", "--timeout", "45s", "again"}, f.env)
+	require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
+	var rows int
+	require.NoError(t, conn.QueryRowContext(context.Background(),
+		`SELECT (SELECT COUNT(*) FROM sessions WHERE id = 'moved') + (SELECT COUNT(*) FROM messages WHERE session_id = 'moved')`).Scan(&rows))
+	require.Zero(t, rows)
 }
