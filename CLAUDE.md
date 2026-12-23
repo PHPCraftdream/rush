@@ -338,6 +338,10 @@ queue. These rules follow from that.
 - **The `.githooks/check_*.sh` guards run before a probe.** Lint and tests do
   not check file sizes, directories or layers: on 2026-12-23 a lane with clean
   lint and a green probe was two lines over the 900-line guard.
+- **One merge base before the full run.** If `git merge-base --all origin/main
+  HEAD` names more than one commit, merge `origin/main` into the train first.
+  On 2026-12-23 GitHub refused PR 831 as conflicting although git merged it
+  cleanly, and the validated head could not land.
 - **No nested pull requests.** Never keep two open pull requests where one
   contains the other. On 2026-12-22 three nested ones ran together: their
   jobs waited 754 job-minutes and ran 572, and the middle one could not be
