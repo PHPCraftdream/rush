@@ -396,5 +396,6 @@ func TestStoreLayoutRejectsUnknownValue(t *testing.T) {
 	f.layout(t, "per-tree")
 	_, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, []string{"sessions", "locks"}, f.env)
 	require.Error(t, err)
-	require.Contains(t, stderr, "options.store.layout must be single or per_tree")
+	// The CLI error renderer capitalises the first word.
+	require.Contains(t, stderr, "store.layout must be single or per_tree")
 }
