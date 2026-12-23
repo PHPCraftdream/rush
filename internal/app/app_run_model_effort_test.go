@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,15 +23,19 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
-// runFlagDelegation runs one `rush run`-shaped ExecuteRun whose model delegates
-// once with role, and returns the model the child's provider request named.
-func runFlagDelegation(t *testing.T, role string, ov RunOverrides) string {
+// runFlagDelegation drives the `rush run` loop, which waits for delegated work,
+// with a model that delegates once with role. It returns the models the child's
+// request and the root's requests (follow-up turns included) named.
+func runFlagDelegation(t *testing.T, role string, ov RunOverrides) (string, []string) {
 	t.Helper()
 	var rootTurns atomic.Int32
 	var childModel atomic.Value
+	var mu sync.Mutex
+	var rootModels []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var req struct {
@@ -43,25 +49,27 @@ func runFlagDelegation(t *testing.T, role string, ov RunOverrides) string {
 		case strings.Contains(system, "an agent for Rush"):
 			childModel.Store(req.Model)
 			admissionWriteSSE(w, []string{admissionSSEText("child", "child done"), admissionSSEStop("child", "stop")})
-		case rootTurns.Add(1) == 1:
+		default:
+			mu.Lock()
+			rootModels = append(rootModels, req.Model)
+			mu.Unlock()
+			if rootTurns.Add(1) > 1 {
+				admissionWriteSSE(w, []string{admissionSSEText("root", "root done"), admissionSSEStop("root", "stop")})
+				return
+			}
 			admissionWriteSSE(w, []string{
 				admissionSSEToolCall("delegate", "call-agent", "agent", fmt.Sprintf(`{"prompt":"check","role":%q}`, role)),
 				admissionSSEStop("delegate", "tool_calls"),
 			})
-		default:
-			admissionWriteSSE(w, []string{admissionSSEText("root", "root done"), admissionSSEStop("root", "stop")})
 		}
 	}))
 	t.Cleanup(srv.Close)
 	application := newModelEffortAppAt(t, srv.URL)
 
-	ov.ModelRole, ov.RoleSmart = config.SelectedModelTypeSmart, true
+	ov.ModelRole, ov.RoleSmart, ov.Origin = config.SelectedModelTypeSmart, true, message.OriginCLI
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	result, err := application.ExecuteRun(ctx, RunRequest{
-		Prompt: "delegate", Overrides: ov, Mode: RunModeJSON,
-		Stdout: io.Discard, Stderr: io.Discard, HideSpinner: true,
-	})
+	result, err := application.RunNonInteractiveWithResult(ctx, io.Discard, "delegate", ov, true, RunModeJSON, "", false)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
@@ -73,19 +81,34 @@ func runFlagDelegation(t *testing.T, role string, ov RunOverrides) string {
 
 	model, _ := childModel.Load().(string)
 	require.NotEmpty(t, model, "the delegation never reached the provider")
-	return model
+	mu.Lock()
+	defer mu.Unlock()
+	return model, slices.Clone(rootModels)
+}
+
+// requireEveryModel checks that each root turn of the run used want.
+func requireEveryModel(t *testing.T, want string, models []string) {
+	t.Helper()
+	require.GreaterOrEqual(t, len(models), 2)
+	for _, got := range models {
+		require.Equal(t, want, got, "root requests: %v", models)
+	}
 }
 
 // REVERT CHECK: dropping the WithRunDelegationModels line in
 // batchAgentFamily.Start sends the child to fast-default.
 func TestExecuteRun_FastModelFlagReachesFastDelegation(t *testing.T) {
-	require.Equal(t, "fast-b", runFlagDelegation(t, "fast", RunOverrides{FastModel: "openaicompat/fast-b"}))
+	child, root := runFlagDelegation(t, "fast", RunOverrides{FastModel: "openaicompat/fast-b"})
+	require.Equal(t, "fast-b", child)
+	requireEveryModel(t, "smart-default", root)
 }
 
 // REVERT CHECK: dropping the RunModels stamp in invokeBatchWithCallContext
 // sends the child to smart-default.
 func TestExecuteRun_ModelFlagReachesSmartDelegation(t *testing.T) {
-	require.Equal(t, "smart-b", runFlagDelegation(t, "smart", RunOverrides{SmartModel: "openaicompat/smart-b"}))
+	child, root := runFlagDelegation(t, "smart", RunOverrides{SmartModel: "openaicompat/smart-b"})
+	require.Equal(t, "smart-b", child)
+	requireEveryModel(t, "smart-b", root)
 }
 
 // newModelEffortApp builds a real App over a throwaway data dir with one
