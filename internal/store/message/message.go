@@ -239,8 +239,9 @@ type service struct {
 	shared treestore.Conns
 }
 
-// Routed makes svc read a tree session's messages from its tree database and
-// refuse to write them. Without the tree data switch svc is unchanged.
+// Routed makes svc read and write a tree session's messages in its tree
+// database; writes not routed yet are refused. Without the tree data switch svc
+// is unchanged.
 func Routed(svc Service, tree *treestore.Store, write, read *sql.DB) Service {
 	s, ok := svc.(*service)
 	if !ok || !tree.Reserving() {
@@ -267,6 +268,22 @@ func (s *service) on(ctx context.Context, sessionID string) (*service, func(), e
 		return s, release, nil
 	}
 	return &service{Broker: s.Broker, q: db.New(conns.Write), qRead: db.New(conns.Read)}, release, nil
+}
+
+// writer returns the Querier that writes sessionID's messages; call release once
+// done with it.
+func (s *service) writer(ctx context.Context, sessionID string) (db.Querier, func(), error) {
+	if s.tree == nil {
+		return s.q, func() {}, nil
+	}
+	conns, release, err := s.tree.Route(ctx, sessionID, s.shared)
+	if err != nil {
+		return nil, nil, err
+	}
+	if conns.Write == s.shared.Write {
+		return s.q, release, nil
+	}
+	return db.New(conns.Write), release, nil
 }
 
 // refuse rejects a write to a tree session; refuseTx is its form for a caller

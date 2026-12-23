@@ -43,17 +43,21 @@ func (s *service) currentDeleteGeneration(sessionID string) int64 {
 }
 
 func (s *service) SetSummaryCreatedAt(ctx context.Context, sessionID, messageID string, createdAt int64) (bool, error) {
-	if err := s.refuse(ctx, sessionID); err != nil {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
 		return false, err
 	}
-	n, err := s.q.SetSummaryMessageCreatedAt(ctx, db.SetSummaryMessageCreatedAtParams{CreatedAt: createdAt, ID: messageID, SessionID: sessionID})
+	defer release()
+	n, err := q.SetSummaryMessageCreatedAt(ctx, db.SetSummaryMessageCreatedAtParams{CreatedAt: createdAt, ID: messageID, SessionID: sessionID})
 	return n == 1, err
 }
 
 func (s *service) Delete(ctx context.Context, sessionID, id string) error {
-	if err := s.refuse(ctx, sessionID); err != nil {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
 		return err
 	}
+	defer release()
 	message, err := s.Get(ctx, sessionID, id)
 	if err != nil {
 		return err
@@ -89,7 +93,7 @@ func (s *service) Delete(ctx context.Context, sessionID, id string) error {
 	// abandoned draft. Gating that case too caused a real regression
 	// (internal/agent's TestP1_4_CleanupUsesCancelImmuneContext) that this
 	// exemption fixes.
-	rowsAffected, err := s.q.DeleteMessageIfTerminal(ctx, message.ID)
+	rowsAffected, err := q.DeleteMessageIfTerminal(ctx, message.ID)
 	if err != nil {
 		return err
 	}
@@ -131,14 +135,16 @@ func (s *service) Delete(ctx context.Context, sessionID, id string) error {
 // Implementation: Get the message (for the event payload; propagate error),
 // then call the unconditional DeleteMessage query, then publish DeletedEvent.
 func (s *service) ForceDelete(ctx context.Context, sessionID, id string) error {
-	if err := s.refuse(ctx, sessionID); err != nil {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
 		return err
 	}
+	defer release()
 	message, err := s.Get(ctx, sessionID, id)
 	if err != nil {
 		return err
 	}
-	if err := s.q.DeleteMessage(ctx, message.ID); err != nil {
+	if err := q.DeleteMessage(ctx, message.ID); err != nil {
 		return err
 	}
 	// See the identical bump in Delete above -- same mechanism, same
@@ -149,10 +155,12 @@ func (s *service) ForceDelete(ctx context.Context, sessionID, id string) error {
 }
 
 func (s *service) Create(ctx context.Context, sessionID string, params CreateMessageParams) (Message, error) {
-	if err := s.refuse(ctx, sessionID); err != nil {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
 		return Message{}, err
 	}
-	message, err := s.createWith(ctx, s.q, sessionID, params)
+	defer release()
+	message, err := s.createWith(ctx, q, sessionID, params)
 	if err != nil {
 		return Message{}, err
 	}
@@ -289,10 +297,12 @@ func (s *service) Notify(message Message) {
 }
 
 func (s *service) Update(ctx context.Context, message Message) error {
-	if err := s.refuse(ctx, message.SessionID); err != nil {
+	q, release, err := s.writer(ctx, message.SessionID)
+	if err != nil {
 		return err
 	}
-	rowsAffected, partialCheckpoint, err := s.updateWith(ctx, s.q, message)
+	defer release()
+	rowsAffected, partialCheckpoint, err := s.updateWith(ctx, q, message)
 	if err != nil {
 		return err
 	}
@@ -745,17 +755,19 @@ func usageFromDBItem(item db.Message) *TokenUsage {
 }
 
 func (s *service) SetPinned(ctx context.Context, sessionID, id string, pinned bool) error {
-	if err := s.refuse(ctx, sessionID); err != nil {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
 		return err
 	}
-	if _, err := ownedMessage(ctx, s.q, sessionID, id); err != nil {
+	defer release()
+	if _, err := ownedMessage(ctx, q, sessionID, id); err != nil {
 		return err
 	}
 	pinnedVal := int64(0)
 	if pinned {
 		pinnedVal = 1
 	}
-	err := s.q.UpdateMessagePinned(ctx, db.UpdateMessagePinnedParams{
+	err = q.UpdateMessagePinned(ctx, db.UpdateMessagePinnedParams{
 		ID:     id,
 		Pinned: pinnedVal,
 	})

@@ -1,11 +1,12 @@
-// Package routed wraps session.Service for the per-tree store: reads by session
-// id go to the database holding the session, and writes that cannot reach a tree
-// database yet are refused with treestore.ErrNotRouted.
+// Package routed wraps session.Service for the per-tree store: reads and turn
+// writes by session id go to the database holding the session, and writes that
+// cannot reach a tree database yet are refused with treestore.ErrNotRouted.
 package routed
 
 import (
 	"context"
 	"database/sql"
+	"fmt"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
@@ -47,9 +48,45 @@ func Wrap(svc coresession.Service, tree *treestore.Store) coresession.Service {
 // Unwrap returns the shared-store Service.
 func (s *Service) Unwrap() coresession.Service { return s.store }
 
+// TreeResident reports whether sessionID's data is in its tree database. With an
+// unusable registry only sessions found in shared are served, so none is.
+func (s *Service) TreeResident(ctx context.Context, sessionID string) (bool, error) {
+	if s.tree.Unavailable() != nil {
+		return false, nil
+	}
+	return s.tree.TreeResident(ctx, sessionID)
+}
+
+// RequireShared refuses, with treestore.ErrNotRouted, an operation that cannot
+// reach a tree database yet. svc is a Service, wrapped or not.
+func RequireShared(ctx context.Context, svc any, sessionID string) error {
+	t, ok := svc.(interface {
+		TreeResident(context.Context, string) (bool, error)
+	})
+	if !ok {
+		return nil
+	}
+	resident, err := t.TreeResident(ctx, sessionID)
+	if err == nil && resident {
+		return fmt.Errorf("session %q: %w", sessionID, treestore.ErrNotRouted)
+	}
+	return err
+}
+
+type router func(context.Context, string, treestore.Conns) (treestore.Conns, func(), error)
+
 // on returns the Service reading sessionID; call release once done with it.
 func (s *Service) on(ctx context.Context, sessionID string) (store, func(), error) {
-	conns, release, err := s.tree.RouteRead(ctx, sessionID, s.shared)
+	return s.routed(ctx, sessionID, s.tree.RouteRead)
+}
+
+// onWrite is on for a write: an unusable registry passes only a shared session.
+func (s *Service) onWrite(ctx context.Context, sessionID string) (store, func(), error) {
+	return s.routed(ctx, sessionID, s.tree.Route)
+}
+
+func (s *Service) routed(ctx context.Context, sessionID string, route router) (store, func(), error) {
+	conns, release, err := route(ctx, sessionID, s.shared)
 	if err != nil {
 		return nil, nil, err
 	}
