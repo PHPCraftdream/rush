@@ -39,7 +39,8 @@ type leftoverReport struct {
 // What the fields tell apart: a goroutine writing late (modifiedAfterBodyMs,
 // goroutines), a child process (childProcesses), a writer left by an earlier
 // test through env-derived paths (dirs, goroutines), and an entry that simply
-// cannot be removed (mode, a negative modifiedAfterBodyMs).
+// cannot be removed (mode, a negative modifiedAfterBodyMs). File times are
+// coarse: a few ms either side of zero says nothing. childProcesses needs /proc.
 func reportLeftovers(t *testing.T) (note func(label, path string)) {
 	t.Helper()
 	dirs := map[string]string{}
