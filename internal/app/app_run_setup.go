@@ -136,7 +136,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	req.Overrides = overrides
 	req.Overrides.SetRoleContract(overrides.RoleContract().Clone())
 	hideSpinner := req.HideSpinner
-	smartModel := overrides.SmartModel
+	smartModel := apprun.OwnModel(overrides)
 	fastModel := overrides.FastModel
 
 	stdout := io.Writer(io.Discard)
@@ -235,7 +235,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	modelOverrideRequested := smartOverride != nil || fastOverride != nil
 
 	// #1221: no effort across a model switch unless explicit for that slot.
-	if overrides.ReasoningEffort != "" && overrides.RoleSmart && smartOverride != nil {
+	if overrides.ReasoningEffort != "" && (overrides.RoleSmart || overrides.ModelRole != "") && smartOverride != nil {
 		smartOverride.ReasoningEffort = overrides.ReasoningEffort
 	}
 	if fastOverride != nil {
