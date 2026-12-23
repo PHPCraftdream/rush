@@ -22,7 +22,8 @@ func TestTimeoutCheckInReachesTreeSession(t *testing.T) {
 	t.Cleanup(free)
 	f.model.scripts["slow"] = []step{func([]string) toolCall {
 		item := f.program("held", filepath.Join(dir, "started"), release)
-		item["input"].(map[string]any)["timeout"] = map[string]any{"seconds": 1, "kind": "wake_only"}
+		// 5 seconds is the smallest deadline the tool accepts.
+		item["input"].(map[string]any)["timeout"] = map[string]any{"seconds": 5, "kind": "wake_only"}
 		return batchRun(item)
 	}}
 	f.model.hold = func(users string) bool {
