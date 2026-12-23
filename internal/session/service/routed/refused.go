@@ -21,20 +21,6 @@ func (s *Service) refuseNew(ctx context.Context, sessionIDs ...string) error {
 	return s.tree.RefuseResident(ctx, sessionIDs...)
 }
 
-func (s *Service) CreateTaskSession(ctx context.Context, toolCallID, parentID, title string) (coresession.Session, error) {
-	if err := s.refuseNew(ctx, toolCallID, parentID); err != nil {
-		return coresession.Session{}, err
-	}
-	return s.store.CreateTaskSession(ctx, toolCallID, parentID, title)
-}
-
-func (s *Service) CreateTaskSessionWithAgentDepth(ctx context.Context, callID, parentID, title string, remaining int) (coresession.Session, error) {
-	if err := s.refuseNew(ctx, callID, parentID); err != nil {
-		return coresession.Session{}, err
-	}
-	return s.store.CreateTaskSessionWithAgentDepth(ctx, callID, parentID, title, remaining)
-}
-
 func (s *Service) ForkSession(ctx context.Context, srcID, title string) (coresession.Session, error) {
 	if err := s.refuse(ctx, srcID); err != nil {
 		return coresession.Session{}, err
