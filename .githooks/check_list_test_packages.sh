@@ -19,6 +19,8 @@ trap cleanup EXIT
 if ! mock_dir="$(mktemp -d)"; then
 	exit 1
 fi
+# A "C:/..." form would split PATH at the colon.
+mock_dir="$(cd "$mock_dir" && pwd)"
 cat >"$mock_dir/go" <<'EOF'
 #!/usr/bin/env bash
 case "${CHECK_LIST_PACKAGES_MODE:-valid}" in
