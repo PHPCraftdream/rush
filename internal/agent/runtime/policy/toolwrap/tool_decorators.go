@@ -392,9 +392,21 @@ func mergeHookMetadata(existing string, result hooks.AggregateResult) string {
 	return merged
 }
 
-// RefuseTreeTools makes every tool of a tree session but run_command answer with
-// a refusal before anything runs: the others, and delegation, are not routed
-// yet. ok is false, and list unused, for any other session.
+// treeTools keep their data in the tree database of a tree session.
+var treeTools = map[string]bool{
+	tools.RunCommandToolName: true,
+	tools.WriteToolName:      true,
+	tools.EditToolName:       true,
+	tools.ViewToolName:       true,
+	tools.LSToolName:         true,
+	tools.GlobToolName:       true,
+	tools.GrepToolName:       true,
+	tools.TodosToolName:      true,
+}
+
+// RefuseTreeTools makes every tool of a tree session outside treeTools answer
+// with a refusal before anything runs: the others, and delegation, are not
+// routed yet. ok is false, and list unused, for any other session.
 func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list []fantasy.AgentTool) (out []fantasy.AgentTool, ok bool) {
 	err := routed.RequireShared(ctx, sessions, sessionID)
 	if err == nil {
@@ -402,7 +414,7 @@ func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list [
 	}
 	out = make([]fantasy.AgentTool, len(list))
 	for i, inner := range list {
-		if inner.Info().Name == tools.RunCommandToolName {
+		if treeTools[inner.Info().Name] {
 			out[i] = inner
 			continue
 		}

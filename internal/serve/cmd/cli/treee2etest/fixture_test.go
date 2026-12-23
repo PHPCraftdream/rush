@@ -23,12 +23,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// model answers a prompt "CALL-<name>" with a run_command call and, once its
-// result arrives, with "answered: <result>".
+// model answers a prompt "CALL-<name>" with the call registered under name (in
+// calls a run_command one) and, once its result arrives, with
+// "answered: <result>".
 type model struct {
 	mu    sync.Mutex
 	calls map[string][]string // name -> program arguments after programArg
+	tools map[string]toolCall
 	exe   string
+}
+
+type toolCall struct {
+	tool  string
+	input map[string]any
 }
 
 type chatMessage struct {
@@ -70,8 +77,9 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Lock()
 	args, known := m.calls[name]
+	call, custom := m.tools[name]
 	m.mu.Unlock()
-	if len(request.Tools) == 0 || !known {
+	if len(request.Tools) == 0 || !known && !custom {
 		text(w, "ok")
 		return
 	}
@@ -81,10 +89,13 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	input, _ := json.Marshal(map[string]any{"program": m.exe, "args": append([]string{programArg}, args...)})
+	if !custom {
+		call = toolCall{"run_command", map[string]any{"program": m.exe, "args": append([]string{programArg}, args...)}}
+	}
+	input, _ := json.Marshal(call.input)
 	chunk(w, map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
 		"index": 0, "id": "call-" + name, "type": "function",
-		"function": map[string]any{"name": "run_command", "arguments": string(input)},
+		"function": map[string]any{"name": call.tool, "arguments": string(input)},
 	}}}, nil)
 	chunk(w, map[string]any{}, "tool_calls")
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
@@ -116,7 +127,7 @@ func newFixture(t *testing.T) *fixture {
 	base := t.TempDir()
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	f := &fixture{cwd: filepath.Join(base, "workspace"), model: &model{exe: exe, calls: map[string][]string{}}}
+	f := &fixture{cwd: filepath.Join(base, "workspace"), model: &model{exe: exe, calls: map[string][]string{}, tools: map[string]toolCall{}}}
 	f.data = filepath.Join(f.cwd, ".rush")
 	require.NoError(t, os.MkdirAll(f.cwd, 0o700))
 	server := httptest.NewServer(f.model)
@@ -188,7 +199,7 @@ func counter(t *testing.T, conn *sql.DB) func(string) int {
 	}
 }
 
-// requireNothingShared fails on any batch or message row in the shared store:
+// requireNothingShared fails on any batch, message or file row in the shared store:
 // the fixtures hold one session, a tree one.
 func (f *fixture) requireNothingShared(t *testing.T) {
 	t.Helper()
@@ -200,6 +211,8 @@ func (f *fixture) requireNothingShared(t *testing.T) {
 	require.Zero(t, count(`SELECT COUNT(*) FROM sessions`))
 	require.Zero(t, count(`SELECT COUNT(*) FROM messages`))
 	require.Zero(t, count(`SELECT COUNT(*) FROM session_notices`))
+	require.Zero(t, count(`SELECT COUNT(*) FROM files`))
+	require.Zero(t, count(`SELECT COUNT(*) FROM read_files`))
 	rows, err := conn.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'batch\_%' ESCAPE '\' AND name != 'batch_runner_checkpoints'`)
 	require.NoError(t, err)
 	defer rows.Close()
