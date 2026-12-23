@@ -126,3 +126,13 @@ func EachTreeWriter(ctx context.Context, sessions any, f func(*sql.DB) error) er
 	}
 	return tree.ReadTrees(ctx, func(conns treestore.Conns) error { return f(conns.Write) })
 }
+
+// EachTreeWriterAfter is EachTreeWriter rotating past the tree after; see
+// treestore.ReadTreesAfter.
+func EachTreeWriterAfter(ctx context.Context, sessions any, after string, f func(*sql.DB) error) (string, error) {
+	tree := treesOf(sessions)
+	if tree == nil {
+		return after, nil
+	}
+	return tree.ReadTreesAfter(ctx, after, func(conns treestore.Conns) error { return f(conns.Write) })
+}
