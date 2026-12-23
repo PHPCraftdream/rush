@@ -573,6 +573,9 @@ var _ AgentModelRoleStore = (*service)(nil)
 // Service; ok is false for any other implementation (run-queue pump
 // deadline diagnostics).
 func WriterPoolStats(svc Service) (st sql.DBStats, ok bool) {
+	if w, wrapped := svc.(interface{ Unwrap() Service }); wrapped {
+		svc = w.Unwrap()
+	}
 	s, isSvc := svc.(*service)
 	if !isSvc || s.DB == nil {
 		return sql.DBStats{}, false
