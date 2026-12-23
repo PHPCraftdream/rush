@@ -411,11 +411,15 @@ var treeTools = map[string]bool{
 	"inject_agent":            true,
 }
 
-// treeControls read and control those batches.
-var treeControls = map[string]bool{"batch_status": true, "batch_output": true, "batch_stop": true}
+// treeControls control those batches and wake schedules; no batch runs them.
+var treeControls = map[string]bool{
+	"batch_status": true, "batch_output": true, "batch_stop": true,
+	tools.WakeinToolName: true, tools.WakeonToolName: true, tools.WakeLoopToolName: true,
+	tools.WakeListToolName: true, tools.WakeCancelToolName: true,
+}
 
 // RefuseTreeTools makes every tool of a tree session outside treeTools and the
-// batch controls answer with a refusal before anything runs: the others are not
+// controls answer with a refusal before anything runs: the others are not
 // routed yet. batch_run, batch_add and await_tasks refuse
 // only the unrouted part of a call. ok is false, and list unused, for any other
 // session.
