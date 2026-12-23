@@ -164,7 +164,7 @@ func NewBatchStoreWithReader(writer, reader *sql.DB) *BatchStore {
 }
 
 func NewBatchControlPump(s *BatchStore, owningHost string, commit BatchControlCommit) *BatchControlPump {
-	return sessionbatch.NewBatchControlPump(s.BatchStore, owningHost, commit)
+	return sessionbatch.NewBatchControlPump(s.Unrouted(), owningHost, commit)
 }
 
 func NewBatchCommitHook(store *BatchStore, id session.BatchCommitIdentity) func(context.Context, jobbatch.Transition) error {
