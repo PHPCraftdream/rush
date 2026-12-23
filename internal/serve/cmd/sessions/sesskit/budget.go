@@ -6,9 +6,12 @@ package sesskit
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"sort"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // SessionBudget returns the session's subtree budget (own + delegation
@@ -47,4 +50,13 @@ func OrderBySubtreeActivity(ctx context.Context, svc session.Service, sessions [
 	sort.SliceStable(sessions, func(i, j int) bool {
 		return active[sessions[i].ID] > active[sessions[j].ID]
 	})
+}
+
+// WarnIncomplete turns unreadable trees into a warning; other errors pass.
+func WarnIncomplete(w io.Writer, err error) error {
+	if !treestore.IsUnreadable(err) {
+		return err
+	}
+	fmt.Fprintln(w, "warning: the totals are incomplete:", err)
+	return nil
 }

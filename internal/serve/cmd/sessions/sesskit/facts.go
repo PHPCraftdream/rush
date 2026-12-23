@@ -6,12 +6,14 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // BatchRootFact is one root incarnation's read-side summary: identity, the
@@ -277,8 +279,44 @@ func BatchRuntimeFacts(ctx context.Context, a *app.App, dataDir string, ids []st
 	if conn == nil {
 		return UnavailableBatchFacts(ids)
 	}
-	reader := session.NewBatchLiveReader(db.New(conn), dataDir)
-	return ReduceBatchSessionFacts(ctx, reader, session.NewBatchStore(conn), db.New(conn), ids)
+	reduce := func(write, read *sql.DB, ids []string) map[string]BatchSessionFacts {
+		reader := session.NewBatchLiveReader(db.New(read), dataDir)
+		return ReduceBatchSessionFacts(ctx, reader, session.NewBatchStore(write), db.New(read), ids)
+	}
+	trees := SessionTrees(a)
+	if !trees.Reserving() {
+		return reduce(conn, conn, ids)
+	}
+	out := make(map[string]BatchSessionFacts, len(ids))
+	var shared []string
+	for _, id := range ids {
+		conns, release, err := trees.RouteRead(ctx, id, treestore.Conns{Write: conn, Read: conn})
+		if err != nil {
+			out[id] = BatchSessionFacts{Unknown: true, Live: true}
+			continue
+		}
+		if conns.Write == conn {
+			shared = append(shared, id)
+		} else {
+			maps.Copy(out, reduce(conns.Write, conns.Read, []string{id}))
+		}
+		release()
+	}
+	if len(shared) > 0 {
+		maps.Copy(out, reduce(conn, conn, shared))
+	}
+	return out
+}
+
+// SessionTrees is the tree store a.Sessions routes through, or nil.
+func SessionTrees(a *app.App) *treestore.Store {
+	if a == nil {
+		return nil
+	}
+	if routed, ok := a.Sessions.(interface{ Trees() *treestore.Store }); ok {
+		return routed.Trees()
+	}
+	return nil
 }
 
 // ReclaimBatchLiveSessions is the shared store-wide reclaim gate. Any held,
