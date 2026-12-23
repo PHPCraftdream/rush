@@ -12,7 +12,6 @@ package sessbatch
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"time"
@@ -119,21 +118,18 @@ func batchOwnsRows(ctx context.Context, a *app.App, owner string) (bool, error) 
 // cutoff policy, in the shared store and in every tree. An unreadable tree is
 // reported and skipped. Returns the expired root/node count.
 func GcBatchRetention(ctx context.Context, a *app.App, dryRun bool, age time.Duration) (int64, error) {
-	var total int64
-	one := func(conn *sql.DB) error {
-		bs := session.NewBatchStore(conn)
-		run := bs.BatchPurgeJobsOlderThan
+	run := func(bs *session.BatchStore) (int64, error) {
 		if dryRun {
-			run = bs.BatchCountJobsOlderThan
+			return bs.BatchCountJobsOlderThan(ctx, age)
 		}
-		n, err := run(ctx, age)
-		total += n
-		return err
+		return bs.BatchPurgeJobsOlderThan(ctx, age)
 	}
-	if err := one(a.DB()); err != nil {
+	total, err := run(session.NewBatchStore(a.DB()))
+	if err != nil {
 		return total, err
 	}
-	err := routed.EachTreeWriter(ctx, a.Sessions, one)
+	n, err := routed.PurgeEachTree(ctx, a.Sessions, run)
+	total += n
 	if treestore.IsUnreadable(err) {
 		fmt.Fprintf(os.Stderr, "warning: batch retention skipped: %v\n", err)
 		return total, nil
