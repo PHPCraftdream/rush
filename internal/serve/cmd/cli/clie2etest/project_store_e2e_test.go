@@ -216,7 +216,10 @@ const layoutChildReport = "layout-child-report-7f3a"
 type layoutModel struct {
 	mu             sync.Mutex
 	parentSawChild bool
+	sawInjected    bool
 }
+
+const layoutInjected = "INJECTED-7c1"
 
 func (m *layoutModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
@@ -239,6 +242,11 @@ func (m *layoutModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	read, wasRead := false, false
 	for _, message := range request.Messages {
 		text := message.text()
+		if message.Role == "user" && strings.Contains(text, layoutInjected) {
+			m.mu.Lock()
+			m.sawInjected = true
+			m.mu.Unlock()
+		}
 		delegate = delegate || message.Role == "user" && strings.Contains(text, "DELEGATE")
 		delegated = delegated || message.ToolCallID == "call-delegate"
 		read = read || message.Role == "user" && strings.Contains(text, "READ")
@@ -649,12 +657,59 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions`))
 	})
 
-	// Fails if doInject or BatchResetSessionHistory drops RequireShared.
-	for _, args := range [][]string{{"sessions", "inject", "moved", "-m", "later"}, {"sessions", "reset", "moved"}} {
+	// Fails if BatchResetSessionHistory drops RequireShared.
+	for _, args := range [][]string{{"sessions", "reset", "moved"}} {
 		stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, args, f.env)
 		require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
 		// The error renderer wraps long lines.
 		require.Contains(t, strings.Join(strings.Fields(stderr), ""), "treedatabase", args)
 	}
+	require.Empty(t, sharedRows(t, dataDir, "moved"))
+}
+
+// An inject into a tree session is queued in its tree database and the next run
+// consumes it. Fails if routed.CreatePendingInject writes s.store (the shared
+// foreign key fails). --interrupt writes nothing: fails if doInject drops its
+// RequireShared (the message is saved before the service refuses).
+func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.env[treestore.SwitchEnv] = "1"
+	f.layout(t, "per_tree")
+	f.run(t, "moved", "hello from the tree")
+	dataDir := filepath.Join(f.cwd, ".rush")
+	moveToTree(t, dataDir, "moved")
+
+	rows := func() (messages, injects int) {
+		t.Helper()
+		inTree(t, dataDir, "moved", func(tree *sql.DB) {
+			require.NoError(t, tree.QueryRowContext(context.Background(),
+				`SELECT (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM pending_injects)`).Scan(&messages, &injects))
+		})
+		return messages, injects
+	}
+	before, _ := rows()
+
+	stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch,
+		[]string{"sessions", "inject", "moved", "-m", "now", "--interrupt"}, f.env)
+	require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	require.Contains(t, strings.Join(strings.Fields(stderr), ""), "treedatabase")
+	messages, injects := rows()
+	require.Equal(t, before, messages)
+	require.Zero(t, injects)
+
+	stdout, stderr, err = runCLIProcess(t, f.cwd, cliE2EDispatch,
+		[]string{"sessions", "inject", "moved", "-m", layoutInjected}, f.env)
+	require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	messages, injects = rows()
+	require.Equal(t, before+1, messages)
+	require.Equal(t, 1, injects)
+
+	f.run(t, "moved", "again")
+	f.model.mu.Lock()
+	saw := f.model.sawInjected
+	f.model.mu.Unlock()
+	require.True(t, saw, "the model never received the injected text")
+	_, injects = rows()
+	require.Zero(t, injects)
 	require.Empty(t, sharedRows(t, dataDir, "moved"))
 }

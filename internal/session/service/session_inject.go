@@ -210,8 +210,9 @@ func (s *service) PeekInterruptInject(ctx context.Context, sessionID string) (*P
 // DeleteInterruptInject removes a specific pending inject row by ID.
 // Used by detached interrupt runs to delete the durable pending row AFTER
 // they have confirmed execution (acquired OS lock). P0-2 fix. It returns
-// sql.ErrNoRows when another consumer already removed the row.
-func (s *service) DeleteInterruptInject(ctx context.Context, injectID string) (retErr error) {
+// sql.ErrNoRows when another consumer already removed the row. The session id
+// selects the database (see routed).
+func (s *service) DeleteInterruptInject(ctx context.Context, _, injectID string) (retErr error) {
 	var scopedOwner string
 	var admission *BatchFinalizationAdmission
 	if FinalizationScoped(ctx) {
