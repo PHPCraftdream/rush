@@ -699,8 +699,7 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 
 // An inject into a tree session is queued in its tree database and the next run
 // consumes it. Fails if routed.CreatePendingInject writes s.store (the shared
-// foreign key fails). --interrupt writes nothing: fails if doInject drops its
-// RequireShared (the message is saved before the service refuses).
+// foreign key fails).
 func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 	f := newLayoutFixture(t)
 	f.env[treestore.SwitchEnv] = "1"
@@ -720,17 +719,9 @@ func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 	before, _ := rows()
 
 	stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch,
-		[]string{"sessions", "inject", "moved", "-m", "now", "--interrupt"}, f.env)
-	require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
-	require.Contains(t, strings.Join(strings.Fields(stderr), ""), "treedatabase")
-	messages, injects := rows()
-	require.Equal(t, before, messages)
-	require.Zero(t, injects)
-
-	stdout, stderr, err = runCLIProcess(t, f.cwd, cliE2EDispatch,
 		[]string{"sessions", "inject", "moved", "-m", layoutInjected}, f.env)
 	require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
-	messages, injects = rows()
+	messages, injects := rows()
 	require.Equal(t, before+1, messages)
 	require.Equal(t, 1, injects)
 

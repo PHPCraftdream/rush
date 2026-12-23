@@ -33,11 +33,7 @@ var (
 	// Shared: no session id, a row id, pure, or the broker.
 	sharedMethods = []string{
 		"CreateAgentToolSessionID", "ParseAgentToolSessionID", "IsAgentToolSession",
-		"RenewRunQueueLease", "AckRunQueueEntry", "NackRunQueueEntry",
-		"NackRunQueueEntryNoAttemptPenalty", "TerminalFailRunQueueEntry", "ListPendingRunQueueEntries",
-		"ListStaleLeasedRunQueueEntries", "CleanupExpiredLeases", "GetRunQueueEntry",
-		"ListPendingOrphanOutboxEntries", "DrainOrphanOutboxEntry", "GetOrphanOutboxEntry",
-		"RecordOrphanOutboxFailure", "WithAgentFinalizationAuthorities",
+		"WithAgentFinalizationAuthorities",
 		"Subscribe", "Shutdown",
 	}
 	// Broker methods outside the Service interface; the wrapper has none of them.
@@ -58,10 +54,18 @@ var (
 	}
 	refusedMethods = []string{
 		"ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
-		"ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
-		"EnqueueRunQueueEntry", "LeaseRunQueueEntry", "PurgeQueuedWorkForSession", "WriteToOrphanOutbox",
-		"WithFinalizationTx", "BindAgentFinalization", "RestoreAgentFinalizationQueue",
+		"WithFinalizationTx", "BindAgentFinalization",
 		"PrepareAgentFinalizationQueue", "DeleteTree", "DeleteTreeGuarded",
+	}
+	// Run queue and orphan outbox (queue.go): by session, by row id, or a scan.
+	queueMethods = []string{
+		"EnqueueRunQueueEntry", "ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
+		"LeaseRunQueueEntry", "RenewRunQueueLease", "AckRunQueueEntry", "NackRunQueueEntry",
+		"NackRunQueueEntryNoAttemptPenalty", "TerminalFailRunQueueEntry", "ListPendingRunQueueEntries",
+		"ListStaleLeasedRunQueueEntries", "CleanupExpiredLeases", "GetRunQueueEntry",
+		"RestoreAgentFinalizationQueue", "PurgeQueuedWorkForSession", "WriteToOrphanOutbox",
+		"ListPendingOrphanOutboxEntries", "DrainOrphanOutboxEntry", "GetOrphanOutboxEntry",
+		"RecordOrphanOutboxFailure",
 	}
 )
 
@@ -152,7 +156,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 	f := newFixture(t)
 	require.IsType(t, &routed.Service{}, f.sessions)
 	base, wrapper := reflect.TypeOf(f.base), reflect.TypeOf(f.sessions)
-	listed := slices.Concat(routedMethods, routedWrites, createMethods, sharedMethods, refusedMethods)
+	listed := slices.Concat(routedMethods, routedWrites, createMethods, sharedMethods, refusedMethods, queueMethods)
 	for i := range base.NumMethod() {
 		name := base.Method(i).Name
 		if slices.Contains(brokerMethods, name) {
@@ -162,7 +166,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 		_, ok := wrapper.MethodByName(name)
 		require.True(t, ok, "the wrapper lost %s", name)
 	}
-	for _, name := range slices.Concat(routedMethods, routedWrites, createMethods, refusedMethods) {
+	for _, name := range slices.Concat(routedMethods, routedWrites, createMethods, refusedMethods, queueMethods) {
 		method, ok := wrapper.MethodByName(name)
 		require.True(t, ok, name)
 		pc := method.Func.Pointer()
@@ -315,7 +319,8 @@ func TestTreeSessionWritesReachTheTree(t *testing.T) {
 	require.NoError(t, f.sessions.CreatePendingInject(ctx, inject))
 	require.NoError(t, f.sessions.DeleteInterruptInject(ctx, "resident", inject.ID))
 	inject.Interrupt = true
-	require.ErrorIs(t, f.sessions.CreatePendingInject(ctx, inject), treestore.ErrNotRouted)
+	require.NoError(t, f.sessions.CreatePendingInject(ctx, inject))
+	require.NoError(t, f.sessions.DeleteInterruptInject(ctx, "resident", inject.ID))
 
 	added, err := f.messages.Create(ctx, "resident", message.CreateMessageParams{Role: message.User})
 	require.NoError(t, err)
