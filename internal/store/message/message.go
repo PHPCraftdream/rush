@@ -80,11 +80,14 @@ type Service interface {
 	// nil; it publishes nothing when the update affected 0 rows (e.g. the
 	// message was concurrently deleted). On error it is nil.
 	UpdateTx(ctx context.Context, tx *sql.Tx, message Message) (publish func(), err error)
+	// Every by-id operation below takes the owning session: a row of another
+	// session is sql.ErrNoRows and stays untouched.
+
 	// Notify publishes a message update to the UI without writing to the database.
 	// Use this for high-frequency streaming updates where DB durability is not
 	// required on every token; call Update at the end to persist the final state.
 	Notify(message Message)
-	Get(ctx context.Context, id string) (Message, error)
+	Get(ctx context.Context, sessionID, id string) (Message, error)
 	List(ctx context.Context, sessionID string) ([]Message, error)
 	// ListWithWatermark is List plus the session's delete-generation
 	// watermark as of the same read (task #737): a per-session counter
@@ -156,14 +159,14 @@ type Service interface {
 	// 0-rows-affected contract. See StampInterruptedAssistantIfStillLast
 	// (messages.sql) for the full rationale.
 	StampInterruptedAssistantIfStillLast(ctx context.Context, sessionID string, msg Message) (applied bool, err error)
-	Delete(ctx context.Context, id string) error
+	Delete(ctx context.Context, sessionID, id string) error
 	// ForceDelete unconditionally deletes a message, bypassing the
 	// DeleteMessageIfTerminal streaming guard. This is ONLY for callers that
 	// have verified no live agent turn owns the row (session cancelled + idle,
 	// or crash recovery after holder death). The caller must ensure the row
 	// is truly orphaned before calling this method; otherwise it can corrupt
 	// the transcript by deleting a message a live turn is still writing to.
-	ForceDelete(ctx context.Context, id string) error
+	ForceDelete(ctx context.Context, sessionID, id string) error
 	// DeleteTx is Rerun truncation's batch delete: it removes the given rows
 	// of sessionID on tx, UNCONDITIONALLY (no streaming guard -- the caller
 	// must hold the same proofs as for ForceDelete), and returns exactly the
@@ -172,7 +175,7 @@ type Service interface {
 	// bumps the delete generation and publishes one DeletedEvent per row).
 	DeleteTx(ctx context.Context, tx *sql.Tx, sessionID string, ids []string) (deleted []Message, publish func(), err error)
 	DeleteSessionMessages(ctx context.Context, sessionID string) error
-	SetPinned(ctx context.Context, id string, pinned bool) error
+	SetPinned(ctx context.Context, sessionID, id string, pinned bool) error
 	// SetUsage records this message's token accounting and prompt-cache
 	// breakdown (task #469). Called by the agent right after the step's cost
 	// delta is computed; separate from Update because the Finish part is
@@ -180,7 +183,7 @@ type Service interface {
 	//
 	// Callers should treat a failure as non-fatal: statistics must never
 	// abort a turn.
-	SetUsage(ctx context.Context, id string, usage TokenUsage) error
+	SetUsage(ctx context.Context, sessionID, id string, usage TokenUsage) error
 	// UsageBySession returns per-model token/cache/cost aggregates for a
 	// session, together with the number of assistant messages that carry no
 	// usage at all, so a caller can state what its numbers were computed

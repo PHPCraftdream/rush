@@ -35,7 +35,12 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		return
 	}
 
-	targetMsg, err := a.Messages.Get(ctx, p.MessageID)
+	if p.SessionID == "" {
+		c.Reply(msg.ID, wire.EventError, nil, errSessionIDRequired)
+		return
+	}
+
+	targetMsg, err := a.Messages.Get(ctx, p.SessionID, p.MessageID)
 	if err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, "message not found")
 		return

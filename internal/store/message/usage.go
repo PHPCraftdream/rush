@@ -238,12 +238,16 @@ func (r UsageReport) Coverage() (ratio float64, ok bool) {
 	return float64(covered) / float64(total), true
 }
 
-func (s *service) SetUsage(ctx context.Context, id string, usage TokenUsage) error {
+func (s *service) SetUsage(ctx context.Context, sessionID, id string, usage TokenUsage) error {
 	// Refuse to write an all-zero row: it would be stored as a measured zero
 	// and become indistinguishable from a real reading, quietly inflating
 	// coverage while contributing nothing.
 	if usage.IsZero() {
 		return nil
+	}
+
+	if _, err := ownedMessage(ctx, s.q, sessionID, id); err != nil {
+		return fmt.Errorf("record usage for message %s: %w", id, err)
 	}
 
 	estimated := int64(0)
