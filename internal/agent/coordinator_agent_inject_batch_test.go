@@ -540,22 +540,14 @@ func (s *exactCapableCountingSink) AnswerExact(context.Context, string, batchlif
 // (the shared HappyPath shape), returning the fixture pieces.
 func heldQuestionChild(t *testing.T) (env *questionInstall, childID, node string, token int64) {
 	t.Helper()
-	env = newQuestionInstall(t)
-	// Flake log: a faulted Runner never publishes "completed".
+	// Registered before the install, so it runs after Runner.Close: a fault
+	// raised while closing keeps its cause.
 	t.Cleanup(func() {
-		if !t.Failed() {
-			return
-		}
-		var fault *jobbatch.CommitFault
-		if !errors.As(env.install.Runner.FaultErr(), &fault) {
-			t.Logf("runner fault: %v", env.install.Runner.FaultErr())
-			return
-		}
-		t.Logf("commit fault: %+v", fault.Details())
-		for _, cause := range fault.Unwrap() {
-			t.Logf("commit fault cause: %T: %v", cause, cause)
+		if t.Failed() && env != nil {
+			t.Log(describeRunnerFault(env))
 		}
 	})
+	env = newQuestionInstall(t)
 	env.submitAgentRoot()
 	ctx := context.Background()
 	var text string
