@@ -227,7 +227,7 @@ type RunOverrides struct {
 
 // OwnModel is the run's own model flag; on a fast run FastModel stands in
 // for a missing SmartModel.
-func (o RunOverrides) OwnModel() string {
+func OwnModel(o RunOverrides) string {
 	if o.SmartModel == "" && o.ModelRole == config.SelectedModelTypeFast {
 		return o.FastModel
 	}

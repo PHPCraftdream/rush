@@ -136,7 +136,7 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	req.Overrides = overrides
 	req.Overrides.SetRoleContract(overrides.RoleContract().Clone())
 	hideSpinner := req.HideSpinner
-	smartModel := overrides.OwnModel()
+	smartModel := apprun.OwnModel(overrides)
 	fastModel := overrides.FastModel
 
 	stdout := io.Writer(io.Discard)
