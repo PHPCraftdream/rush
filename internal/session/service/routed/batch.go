@@ -35,12 +35,21 @@ func NewBatchStore(writer, reader *sql.DB) *BatchStore {
 // Routed returns s routing through the tree store of sessions, a Service.
 func (s *BatchStore) Routed(sessions any) *BatchStore {
 	tree := treesOf(sessions)
-	if tree == nil {
+	if tree == nil || s == nil {
 		return s
 	}
 	c := *s
 	c.tree = tree
 	return &c
+}
+
+// Unrouted is the shared store of s; nil for a nil s, which callers without a
+// store pass.
+func (s *BatchStore) Unrouted() *sessionbatch.BatchStore {
+	if s == nil {
+		return nil
+	}
+	return s.BatchStore
 }
 
 func treesOf(sessions any) *treestore.Store {

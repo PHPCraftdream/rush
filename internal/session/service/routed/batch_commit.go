@@ -14,8 +14,8 @@ import (
 // rows to the database of its owner: one transaction per database, in tree id
 // order, shared first. A failure faults the Runner as any hook error does.
 func NewBatchCommitHook(store *BatchStore, id coresession.BatchCommitIdentity) func(context.Context, jobbatch.Transition) error {
-	if !store.tree.Reserving() {
-		return sessionbatch.NewBatchCommitHook(store.BatchStore, id)
+	if store == nil || !store.tree.Reserving() {
+		return sessionbatch.NewBatchCommitHook(store.Unrouted(), id)
 	}
 	// Commits are serialized by the Runner.
 	closing := false
