@@ -782,6 +782,14 @@ func TestBatchAskWrapperStampsAskStepIdentity(t *testing.T) {
 	require.True(t, got.Alone, "a single ask_question call is alone in its step")
 }
 
+// disposeParked waits for the park report first: the published question comes
+// earlier than the finished gate Dispose requires.
+func disposeParked(t *testing.T, e *batchAgentExecution, reports chan jobbatch.Result) {
+	t.Helper()
+	require.Equal(t, jobbatch.StateCompleted, batchAgentTestReport(t, reports).State)
+	require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+}
+
 // The real executor must address the question to the configured human, or
 // `batch answer` is refused; the zero principal keeps the owner session.
 func TestBatchParkQuestionPrincipal(t *testing.T) {
@@ -809,9 +817,7 @@ func TestBatchParkQuestionPrincipal(t *testing.T) {
 				want = resume.RoutePrincipal{Kind: "session", ID: notice.Owner}
 			}
 			require.Equal(t, want, resume.RoutePrincipal{Kind: notice.Ask.RoutePrincipalKind, ID: notice.Ask.RoutePrincipalID})
-			// Dispose is allowed only after the park report; the published question comes earlier.
-			require.Equal(t, jobbatch.StateCompleted, batchAgentTestReport(t, reports).State)
-			require.NoError(t, jobbatch.Disposer(e).Dispose(context.Background()))
+			disposeParked(t, e, reports)
 		})
 	}
 }
