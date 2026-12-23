@@ -469,7 +469,8 @@ func (panicTitleModel) Model() string    { return "fake-model" }
 func TestRun_TitlePanicLeavesRunAndSessionUsable(t *testing.T) {
 	env := testEnv(t)
 
-	sess, err := env.sessions.Create(t.Context(), "New Session")
+	// Only the default name is asked for again; the web placeholder is not.
+	sess, err := env.sessions.Create(t.Context(), DefaultSessionName)
 	require.NoError(t, err)
 
 	var titleCalls atomic.Int64
@@ -488,7 +489,7 @@ func TestRun_TitlePanicLeavesRunAndSessionUsable(t *testing.T) {
 	}
 	a.(*sessionAgent).runWg.Wait()
 
-	// The default name still counts as untitled, so both turns tried.
+	// The session is still untitled, so both turns tried.
 	require.Equal(t, int64(2), titleCalls.Load())
 	updated, err := env.sessions.Get(t.Context(), sess.ID)
 	require.NoError(t, err)
