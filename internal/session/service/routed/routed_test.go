@@ -51,11 +51,9 @@ var (
 		"BindRootRoleContract", "StoreSessionExecutionRequirement", "DeleteSessionExecutionRequirement",
 		"StoreSessionCredentialRequirement", "CreatePendingInject", "DeleteInterruptInject",
 		"CreateTaskSession", "CreateTaskSessionWithAgentDepth",
+		"WithFinalizationTx", "BindAgentFinalization", "PrepareAgentFinalizationQueue",
 	}
-	refusedMethods = []string{
-		"ResetCostBase", "WithFinalizationTx", "BindAgentFinalization",
-		"PrepareAgentFinalizationQueue",
-	}
+	refusedMethods = []string{"ResetCostBase"}
 	// Fork reads one database and writes another; delete spans three.
 	forkDeleteMethods = []string{"ForkSession", "ForkSessionTx", "Delete", "DeleteTree", "DeleteTreeGuarded"}
 	// Run queue and orphan outbox (queue.go): by session, by row id, or a scan.

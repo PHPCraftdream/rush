@@ -363,6 +363,15 @@ func (s *SessionNoticeStore) Routed(sessions any) *SessionNoticeStore {
 	return s
 }
 
+// TreeWriter leases the tree writer holding sessionID, nil for shared. Call
+// release once done.
+func (s *SessionNoticeStore) TreeWriter(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
+	if s.treeWriter == nil {
+		return nil, func() {}, nil
+	}
+	return s.treeWriter(ctx, sessionID)
+}
+
 // on returns the store holding owner's notices; call release once done.
 func (s *SessionNoticeStore) on(ctx context.Context, owner string) (*SessionNoticeStore, func(), error) {
 	if s.treeWriter == nil {

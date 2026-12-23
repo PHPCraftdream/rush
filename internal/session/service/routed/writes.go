@@ -410,3 +410,42 @@ func (s *Service) replayDelete(ctx context.Context, treeID string, ids []string)
 	}
 	return err
 }
+
+// Finalization of a tree session: its records are in the tree, and authorities
+// lease it per operation.
+
+func (s *Service) lease(sessionID string) coresession.TreeLease {
+	return func(ctx context.Context) (*sql.DB, func(), error) {
+		conns, release, err := s.tree.Route(ctx, sessionID, s.shared)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conns.Write, release, nil
+	}
+}
+
+func (s *Service) WithFinalizationTx(ctx context.Context, id string, accept func(*sql.Tx) error) error {
+	return s.write(ctx, id, func(t store) error { return t.WithFinalizationTx(ctx, id, accept) })
+}
+
+func (s *Service) BindAgentFinalization(ctx context.Context, identity coresession.AgentFinalizationIdentity) (out *coresession.AgentFinalizationAuthority, err error) {
+	err = s.write(ctx, identity.SessionID, func(t store) error {
+		out, err = t.BindAgentFinalization(ctx, identity)
+		if err == nil && t != s.store {
+			out = out.InTree(s.lease(identity.SessionID))
+		}
+		return err
+	})
+	return out, err
+}
+
+func (s *Service) PrepareAgentFinalizationQueue(ctx context.Context, rowID string, data coresession.SessionAgentCallData) (out *coresession.AgentFinalizationQueuePreparation, err error) {
+	err = s.write(ctx, data.SessionID, func(t store) error {
+		out, err = t.PrepareAgentFinalizationQueue(ctx, rowID, data)
+		if err == nil && t != s.store {
+			out.Through(s)
+		}
+		return err
+	})
+	return out, err
+}
