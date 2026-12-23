@@ -713,3 +713,82 @@ func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 	require.Zero(t, injects)
 	require.Empty(t, sharedRows(t, dataDir, "moved"))
 }
+
+// The session lists and --continue see both stores. Fails if routed.List drops
+// addTreeRoots (moved is not listed) or routed.GetLast drops eachTree (--continue
+// writes to kept).
+func TestStoreTreeDataListsAndContinuesBothStores(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.env[treestore.SwitchEnv] = "1"
+	f.layout(t, "per_tree")
+	f.run(t, "kept", "hello from shared")
+	f.run(t, "moved", "hello from the tree")
+	dataDir := filepath.Join(f.cwd, ".rush")
+	// updated_at has one second resolution, and the move touches the row.
+	time.Sleep(1100 * time.Millisecond)
+	moveToTree(t, dataDir, "moved")
+
+	rush := func(args ...string) (string, string, error) {
+		t.Helper()
+		stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, args, f.env)
+		return string(stdout), string(stderr), err
+	}
+	continueLast := func(prompt string) {
+		t.Helper()
+		stdout, stderr, err := rush("run", "--role", "smart", "--json", "--continue", "--timeout", "45s", prompt)
+		require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	}
+	transcript := func(id string) string {
+		t.Helper()
+		stdout, stderr, err := rush("sessions", "show", id, "--with-messages")
+		require.NoError(t, err, stderr)
+		return stdout
+	}
+
+	stdout, stderr, err := rush("sessions", "list", "--json")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, `"id":"kept"`)
+	require.Contains(t, stdout, `"id":"moved"`)
+
+	continueLast("CONTINUE-TREE")
+	require.Contains(t, transcript("moved"), "CONTINUE-TREE")
+	require.NotContains(t, transcript("kept"), "CONTINUE-TREE")
+
+	// Fails if GetLast lets a tree session win regardless of its activity.
+	time.Sleep(1100 * time.Millisecond)
+	f.run(t, "kept", "again")
+	continueLast("CONTINUE-SHARED")
+	require.Contains(t, transcript("kept"), "CONTINUE-SHARED")
+
+	// A tree that cannot be opened is named. Fails if sessions list drops the
+	// warning, or ResolveSession reports "no sessions found" instead.
+	var tree string
+	for _, dir := range f.trees(t) {
+		conn, err := migrater.OpenReadDB(filepath.Join(dataDir, "trees", dir, "tree.db"))
+		require.NoError(t, err)
+		var n int
+		require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sessions`).Scan(&n))
+		require.NoError(t, conn.Close())
+		if n > 0 {
+			tree = filepath.Join(dataDir, "trees", dir, "tree.db")
+		}
+	}
+	require.NotEmpty(t, tree)
+	for _, side := range []string{"-wal", "-shm"} {
+		if err := os.Remove(tree + side); !os.IsNotExist(err) {
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, os.WriteFile(tree, []byte(strings.Repeat("not a database\n", 512)), 0o600))
+
+	stdout, stderr, err = rush("sessions", "list", "--json")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, `"id":"kept"`)
+	require.Contains(t, strings.Join(strings.Fields(stderr), ""), "treesession(s)moved")
+
+	before := transcript("kept")
+	stdout, stderr, err = rush("run", "--role", "smart", "--continue", "--timeout", "45s", "lost")
+	require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	require.Contains(t, strings.Join(strings.Fields(stderr), ""), "whichsessionisthelast")
+	require.Equal(t, before, transcript("kept"))
+}

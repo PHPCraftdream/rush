@@ -26,10 +26,11 @@ var (
 		"HasOutstandingRunQueueEntriesForSession", "GetSessionRoleContract", "GetRootRoleContract",
 		"GetAgentModelRole", "ResolveAgentDepth", "ResolveSavedAgentDepth",
 		"LoadSessionExecutionRequirement", "HasSessionCredentialRequirement",
+		"GetLast", "List", "ListAll",
 	}
-	// Shared: no session id, a row id, pure, the broker, or lists (part E).
+	// Shared: no session id, a row id, pure, or the broker.
 	sharedMethods = []string{
-		"Create", "CreateWithOrigin", "GetLast", "List", "ListAll",
+		"Create", "CreateWithOrigin",
 		"CreateAgentToolSessionID", "ParseAgentToolSessionID", "IsAgentToolSession",
 		"RenewRunQueueLease", "AckRunQueueEntry", "NackRunQueueEntry",
 		"NackRunQueueEntryNoAttemptPenalty", "TerminalFailRunQueueEntry", "ListPendingRunQueueEntries",
