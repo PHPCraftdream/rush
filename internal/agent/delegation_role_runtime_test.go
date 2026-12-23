@@ -2,8 +2,11 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,19 +56,27 @@ func TestAgentToolEmptyRoleUsesConfiguredWorker(t *testing.T) {
 	fake := &tailFakeRecordingProvider{}
 	srv := httptest.NewServer(fake.handler())
 	t.Cleanup(srv.Close)
-	cfg, err := config.Init(env.workingDir, "", false)
-	require.NoError(t, err)
-	cfg.Config().Providers.Set("role-fake", config.ProviderConfig{
-		ID: "role-fake", Type: openai.Name, APIKey: "test-key", BaseURL: srv.URL,
-		Models: []catwalk.Model{
-			{ID: "test-model", ContextWindow: 200000, DefaultMaxTokens: 4096},
-			{ID: "worker-model", ContextWindow: 200000, DefaultMaxTokens: 4096},
+	// On disk: a config reload mid-test drops in-memory providers.
+	smart := config.SelectedModel{Provider: "role-fake", Model: "test-model"}
+	raw, err := json.Marshal(map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"providers": map[string]config.ProviderConfig{"role-fake": {
+			ID: "role-fake", Type: openai.Name, APIKey: "test-key", BaseURL: srv.URL,
+			Models: []catwalk.Model{
+				{ID: "test-model", ContextWindow: 200000, DefaultMaxTokens: 4096},
+				{ID: "worker-model", ContextWindow: 200000, DefaultMaxTokens: 4096},
+			},
+		}},
+		"models": map[config.SelectedModelType]config.SelectedModel{
+			config.SelectedModelTypeSmart:  smart,
+			config.SelectedModelTypeFast:   smart,
+			config.SelectedModelTypeWorker: {Provider: "role-fake", Model: "worker-model"},
 		},
 	})
-	smart := config.SelectedModel{Provider: "role-fake", Model: "test-model"}
-	cfg.Config().Models[config.SelectedModelTypeSmart] = smart
-	cfg.Config().Models[config.SelectedModelTypeFast] = smart
-	cfg.Config().Models[config.SelectedModelTypeWorker] = config.SelectedModel{Provider: "role-fake", Model: "worker-model"}
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(env.workingDir, "rush.json"), raw, 0o600))
+	cfg, err := config.Init(env.workingDir, "", false)
+	require.NoError(t, err)
 	cfg.SetupAgents()
 	coderPrompt, err := prompt.CoderPrompt(prompt.WithWorkingDir(env.workingDir))
 	require.NoError(t, err)
