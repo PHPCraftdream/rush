@@ -2,7 +2,9 @@ package treee2etest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -78,6 +81,47 @@ func TestDelegationInTreeSession(t *testing.T) {
 	})
 }
 
+// logTree prints the tree rows of session for a failed test.
+func (f *fixture) logTree(t *testing.T, session string) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := treestore.New(ctx, f.data, 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	treeID, err := store.Resolve(ctx, session)
+	require.NoError(t, err)
+	conns, release, err := store.Lease(ctx, treeID)
+	require.NoError(t, err)
+	defer release()
+	for _, table := range []string{"sessions", "messages", "batch_nodes"} {
+		logRows(t, conns.Write, table)
+	}
+}
+
+func logRows(t *testing.T, conn *sql.DB, table string) {
+	t.Helper()
+	rows, err := conn.QueryContext(context.Background(), "SELECT * FROM "+table)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rows.Close()) }()
+	columns, err := rows.Columns()
+	require.NoError(t, err)
+	for rows.Next() {
+		values, targets := make([]any, len(columns)), make([]any, len(columns))
+		for i := range values {
+			targets[i] = &values[i]
+		}
+		require.NoError(t, rows.Scan(targets...))
+		var line strings.Builder
+		for i, column := range columns {
+			if value := fmt.Sprint(values[i]); value != "" && value != "0" && value != "<nil>" {
+				fmt.Fprintf(&line, " %s=%.200s", column, value)
+			}
+		}
+		t.Logf("%s:%s", table, line.String())
+	}
+	require.NoError(t, rows.Err())
+}
+
 // A parent stops its running child and then reads the child's transcript. Fails
 // if agent_turn.go again refuses stop_agent or read_delegation_transcript for a
 // tree session.
@@ -88,6 +132,23 @@ func TestStopAndReadChildInTreeSession(t *testing.T) {
 	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
 	f.model.calls["kid"] = []string{"hold", started, release}
 	var sawStart atomic.Bool
+	var mu sync.Mutex
+	var asked []string
+	begin := time.Now()
+	f.model.hold = func(users string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, fmt.Sprintf("%s %.300q", time.Since(begin).Round(time.Millisecond), users))
+		return false
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			mu.Lock()
+			defer mu.Unlock()
+			t.Logf("model requests:\n%s", strings.Join(asked, "\n"))
+			f.logTree(t, "t")
+		}
+	})
 	f.model.scripts["halt"] = []step{
 		func([]string) toolCall { return toolCall{"agent", map[string]any{"prompt": "CALL-kid"}} },
 		func([]string) toolCall {
