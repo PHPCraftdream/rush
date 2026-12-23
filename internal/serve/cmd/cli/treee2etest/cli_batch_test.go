@@ -152,7 +152,7 @@ func TestBatchRunExecutesBashLeafInTreeSession(t *testing.T) {
 	require.Equal(t, "completed", done.State)
 	f.requireNothingShared(t)
 	f.inTree(t, done.Owner, func(count func(string) int) {
-		require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_nodes WHERE state = 'completed'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM batch_nodes WHERE node_id != root_id AND state = 'completed'`))
 	})
 }
 
