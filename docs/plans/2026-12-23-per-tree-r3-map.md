@@ -197,3 +197,5 @@ R3-4 и R3-5 — самые крупные; перед запуском прой
 | `message.Update`, `UpdateTx`, `UpdateTxQ`, `StoreFinalizationCandidateTx` (после R3-2a) | SQL ищет только по id; сессия есть внутри `Message` | маршрутизатор берёт её из `Message.SessionID`; `AND session_id` в запросы не добавлять без причины |
 | `GetFinalizationCandidateTx` | берёт только id | получить `sessionID` в R3-2 |
 | `db.GetMessage` по id в `session/batch/resume` и `sessionbatch` | не менялось в R3-2a | R3-4 вместе с остальным batch |
+
+Пул деревьев (первая часть R3-2): `treestore.Open` ждёт свободный дескриптор, а не отказывает. Поэтому одна операция держит не больше одной аренды дерева; операция, которой нужны два дерева, обязана идти с дедлайном. Аренда двух деревьев одним шагом — вопрос R3-6 (`fork`).
