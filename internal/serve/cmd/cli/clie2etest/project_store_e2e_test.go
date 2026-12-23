@@ -346,7 +346,9 @@ func TestStoreLayoutSingleCreatesNoTreeFiles(t *testing.T) {
 	}
 }
 
-// Fails if createWithOrigin drops its indexTree call.
+// The setting alone moves the data: no environment switch. Fails if
+// OpenForLayout again needs one (the rows are shared) or createWithOrigin drops
+// its reservation.
 func TestStoreLayoutPerTreeCreatesATreePerRoot(t *testing.T) {
 	f := newLayoutFixture(t)
 	f.layout(t, "per_tree")
@@ -363,6 +365,7 @@ func TestStoreLayoutPerTreeCreatesATreePerRoot(t *testing.T) {
 		tree, err := store.Resolve(context.Background(), id)
 		require.NoError(t, err)
 		require.Equal(t, id, tree)
+		require.Empty(t, sharedRows(t, filepath.Join(f.cwd, ".rush"), id))
 	}
 }
 
@@ -418,7 +421,7 @@ func TestStoreLayoutRejectsUnknownValue(t *testing.T) {
 
 // With a registry that is damaged or lost, an id the shared store does not know
 // may live in a tree: a run that names it is refused and writes nothing. Fails
-// if openByState returns nil for an unopenable registry, or (missing) creates an
+// if OpenForLayout returns nil for an unopenable registry, or (missing) creates an
 // empty one over the tree folders, or (missing single) ignores them.
 func TestStoreTreeDataUnusableRegistryRefusesUnknownSession(t *testing.T) {
 	for _, tc := range []struct {
@@ -433,17 +436,18 @@ func TestStoreTreeDataUnusableRegistryRefusesUnknownSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			layout := tc.layout
 			f := newLayoutFixture(t)
-			f.env[treestore.SwitchEnv] = "1"
 			// "old" is a shared session; a lost registry needs tree folders.
-			if tc.missing {
-				f.layout(t, "per_tree")
-			} else {
-				f.layout(t, layout)
-			}
 			f.runShared(t, "old", "hello")
+			dataDir := filepath.Join(f.cwd, ".rush")
+			if tc.missing {
+				// The shared tree of "old", as the index-only step left it.
+				store, err := treestore.New(context.Background(), dataDir, 1)
+				require.NoError(t, err)
+				require.NoError(t, store.Create(context.Background(), "old"))
+				require.NoError(t, store.Close())
+			}
 			f.layout(t, layout)
 
-			dataDir := filepath.Join(f.cwd, ".rush")
 			registry := filepath.Join(dataDir, "trees", "tree_registry.db")
 			require.NoError(t, os.MkdirAll(filepath.Dir(registry), 0o700))
 			for _, side := range []string{"-wal", "-shm"} {
@@ -491,14 +495,13 @@ func TestStoreTreeDataUnusableRegistryRefusesUnknownSession(t *testing.T) {
 	}
 }
 
-// runShared runs with the tree data switch off: the session is created in the
-// shared store.
+// runShared runs under the single layout, where a new session is shared, and
+// leaves the config at per_tree.
 func (f *layoutFixture) runShared(t *testing.T, session, prompt string) {
 	t.Helper()
-	on := f.env[treestore.SwitchEnv]
-	f.env[treestore.SwitchEnv] = ""
-	defer func() { f.env[treestore.SwitchEnv] = on }()
+	f.layout(t, "single")
 	f.run(t, session, prompt)
+	f.layout(t, "per_tree")
 }
 
 // A new root session lives only in its tree database. Fails if routed drops
@@ -506,7 +509,6 @@ func (f *layoutFixture) runShared(t *testing.T, session, prompt string) {
 // run without --session leaves a shared row).
 func TestStoreTreeDataCreatesRootInTree(t *testing.T) {
 	f := newLayoutFixture(t)
-	f.env[treestore.SwitchEnv] = "1"
 	f.layout(t, "per_tree")
 	f.run(t, "fresh", "hello from the new tree")
 	dataDir := filepath.Join(f.cwd, ".rush")
@@ -549,7 +551,6 @@ func TestStoreTreeDataCreatesRootInTree(t *testing.T) {
 // keeps it in the shared store.
 func TestStoreTreeDataBatchOwnerLivesInTree(t *testing.T) {
 	f := newLayoutFixture(t)
-	f.env[treestore.SwitchEnv] = "1"
 	f.layout(t, "per_tree")
 	program, args := "sh", `["-c","printf OWNED"]`
 	if runtime.GOOS == "windows" {
@@ -574,7 +575,6 @@ func TestStoreTreeDataBatchOwnerLivesInTree(t *testing.T) {
 // sessobs.Open does (status), or result_reconstruct reads conn (result).
 func TestStoreTreeDataReadsTranscriptFromTree(t *testing.T) {
 	f := newLayoutFixture(t)
-	f.env[treestore.SwitchEnv] = "1"
 	f.layout(t, "per_tree")
 	f.run(t, "moved", "hello from the tree")
 	dataDir := filepath.Join(f.cwd, ".rush")
@@ -657,7 +657,6 @@ func inTree(t *testing.T, dataDir, sessionID string, f func(*sql.DB)) {
 // routed.SetBudget writes the shared store.
 func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 	f := newLayoutFixture(t)
-	f.env[treestore.SwitchEnv] = "1"
 	f.layout(t, "per_tree")
 	f.run(t, "moved", "hello from the tree")
 	dataDir := filepath.Join(f.cwd, ".rush")
@@ -694,7 +693,6 @@ func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
 // foreign key fails).
 func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 	f := newLayoutFixture(t)
-	f.env[treestore.SwitchEnv] = "1"
 	f.layout(t, "per_tree")
 	f.run(t, "moved", "hello from the tree")
 	dataDir := filepath.Join(f.cwd, ".rush")
@@ -732,7 +730,6 @@ func TestStoreTreeDataInjectReachesNextRun(t *testing.T) {
 // writes to kept).
 func TestStoreTreeDataListsAndContinuesBothStores(t *testing.T) {
 	f := newLayoutFixture(t)
-	f.env[treestore.SwitchEnv] = "1"
 	f.layout(t, "per_tree")
 	f.runShared(t, "kept", "hello from shared")
 	// updated_at has one second resolution.

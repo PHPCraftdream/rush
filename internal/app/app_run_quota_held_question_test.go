@@ -17,7 +17,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/message"
-	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,7 +27,6 @@ func TestCLIQuotaBusyHeldChildQuestion(t *testing.T) {
 // The held question of a tree session is in its tree. Fails if
 // appbatch.HeldQuestionNotice reads the shared writer.
 func TestCLIQuotaBusyHeldChildQuestionOfTreeSession(t *testing.T) {
-	t.Setenv(treestore.SwitchEnv, "1")
 	runCLIQuotaBusyHeldChildQuestion(t, func(store *config.ConfigStore) {
 		store.Config().Options.Store.Layout = "per_tree"
 	})

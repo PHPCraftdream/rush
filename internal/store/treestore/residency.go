@@ -12,18 +12,17 @@ import (
 	"syscall"
 )
 
-// SwitchEnv set to "1" turns on the unfinished step R3 behaviour.
-const SwitchEnv = "RUSH_STORE_TREE_DATA"
-
 const registryName = "tree_registry.db"
 
 // ResidencyShared marks a tree whose session data is in the shared store.
 const ResidencyShared = "shared"
 
-// openByState is OpenForLayout under SwitchEnv: an existing registry is opened
-// whatever the layout says. One that cannot be opened, or is missing while tree
-// folders exist, is reported by Unavailable instead of being ignored.
-func openByState(ctx context.Context, dataDir, layout string) *Store {
+// OpenForLayout returns the router of the data directory, nil when every session
+// is in the shared store. An existing registry is opened whatever the layout
+// says; only per_tree creates one and puts new roots in trees. A registry that
+// cannot be opened, or is missing while tree folders exist, is reported by
+// Unavailable instead of being ignored.
+func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
 	perTree := layout == "per_tree"
 	if dataDir == "" {
 		return nil

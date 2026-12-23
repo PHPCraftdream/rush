@@ -225,7 +225,6 @@ func wtSeedTreeSession(t *testing.T, dataDir, id, workspaceRoot string) {
 // The check made before a worktree is removed sees a live run whose session is
 // in a tree. Revert-check: drop treeRecordedSessions from recordedSessions.
 func TestWorktreeLiveCheckSeesATreeSession(t *testing.T) {
-	t.Setenv(treestore.SwitchEnv, "1")
 	main := makeWorktreeTestRepo(t)
 	t.Cleanup(func() { wtWaitRemove(t, filepath.Dir(main)) })
 	lane := wtAddWorktree(t, main, "task-a")

@@ -20,7 +20,8 @@ import (
 // EachTreeWriterAfter recovery walk in BatchMaintenancePass (the nodes stay
 // live); if that walk's probe answers dead for every host (the live run's nodes
 // are interrupted); or if it answers dead on a probe error (the unprobeable
-// host's nodes are).
+// host's nodes are). The next run of the session is told once; fails if
+// BatchPullNotices stays on the shared store.
 func TestKilledRunBatchIsRecoveredInTree(t *testing.T) {
 	f := newFixture(t)
 	dir := t.TempDir()
@@ -104,6 +105,15 @@ func TestKilledRunBatchIsRecoveredInTree(t *testing.T) {
 		require.Zero(t, count(live))
 		require.Equal(t, 2, count(interrupted))
 	})
+
+	// The session hears of the interruption, once.
+	const told = `SELECT COUNT(*) FROM messages WHERE session_id = 'moved' AND parts LIKE '%was interrupted: its host process ended%'`
+	f.run(t, "moved", "AFTER-TEXT")
+	first := 0
+	f.inTree(t, "moved", func(count func(string) int) { first = count(told) })
+	require.Positive(t, first)
+	f.run(t, "moved", "AGAIN-TEXT")
+	f.inTree(t, "moved", func(count func(string) int) { require.Equal(t, first, count(told)) })
 	f.requireNothingShared(t)
 }
 

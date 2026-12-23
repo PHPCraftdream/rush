@@ -60,11 +60,7 @@ func mixedStore(t *testing.T) *fixture {
 	}}
 	f.model.tools["write"] = toolCall{"write", map[string]any{"file_path": "note.txt", "content": "alpha\n"}}
 
-	// The last value of a repeated variable wins.
-	on := f.env
-	f.env = append(append([]string(nil), on...), treestore.SwitchEnv+"=")
-	f.run(t, "s", "CALL-plain needle-shared")
-	f.env = on
+	f.runShared(t, "s", "CALL-plain needle-shared")
 	f.run(t, "t", "CALL-deleg needle-tree")
 	// A smart run with a worker configured is not offered write.
 	f.rush(t, "run", "--role", "worker", "--json", "--session", "w", "--timeout", "45s", "CALL-write")
@@ -177,7 +173,6 @@ func TestObserverReadsLiveDelegationInTreeSession(t *testing.T) {
 
 	require.Contains(t, f.rush(t, "sessions", "list"), "(batch live)")
 
-	t.Setenv(treestore.SwitchEnv, "1")
 	obs, err := sessobs.Open(ctx, f.data)
 	require.NoError(t, err)
 	evidence := sesskit.ReadDelegationEvidence(ctx, obs, []string{"t"})["t"]

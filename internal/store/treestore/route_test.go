@@ -54,7 +54,6 @@ func countSessions(t *testing.T, conn *sql.DB) (n int) {
 // Each block names its own breaking change.
 func TestRouteFollowsResidency(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(SwitchEnv, "1")
 	shared := sharedConns(t)
 	s := residentAndShared(t, t.TempDir())
 
@@ -83,7 +82,6 @@ func TestRouteFollowsResidency(t *testing.T) {
 		require.Equal(t, want, got, id)
 	}
 	// Fails if Route stops checking Reserving.
-	t.Setenv(SwitchEnv, "")
 	off := newStore(t, t.TempDir(), 1)
 	require.NoError(t, off.Create(ctx, "resident"))
 	_, err = off.registry.ExecContext(ctx, `UPDATE trees SET residency = ?`, ResidencyTree)
@@ -93,7 +91,6 @@ func TestRouteFollowsResidency(t *testing.T) {
 
 func TestLostRegistryServesOnlySharedSessions(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(SwitchEnv, "1")
 	shared := sharedConns(t)
 	_, err := shared.Write.ExecContext(ctx, `INSERT INTO sessions(id, title, updated_at, created_at) VALUES('known', 't', 0, 0)`)
 	require.NoError(t, err)
@@ -105,8 +102,8 @@ func TestLostRegistryServesOnlySharedSessions(t *testing.T) {
 	registry := filepath.Join(dataDir, "trees", registryName)
 	require.NoError(t, os.Remove(registry))
 
-	// Fails if openByState or OpenReadOnly ignores the tree folders, or
-	// openByState looks at the layout before them.
+	// Fails if OpenForLayout or OpenReadOnly ignores the tree folders, or
+	// OpenForLayout looks at the layout before them.
 	for _, s := range []*Store{OpenForLayout(ctx, dataDir, "single"), OpenForLayout(ctx, dataDir, "per_tree"), OpenReadOnly(ctx, dataDir)} {
 		require.NotNil(t, s)
 		require.ErrorContains(t, s.Unavailable(), registryName)
@@ -123,7 +120,6 @@ func TestLostRegistryServesOnlySharedSessions(t *testing.T) {
 
 func TestOpenReadOnlyReadsAndWritesNothing(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(SwitchEnv, "1")
 	shared := sharedConns(t)
 
 	// Fails if OpenReadOnly creates the trees folder.
@@ -153,7 +149,6 @@ func TestOpenReadOnlyReadsAndWritesNothing(t *testing.T) {
 // Fails if OpenReadOnly opens the registry through openRegistry (migrates it).
 func TestOpenReadOnlyDoesNotMigrate(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(SwitchEnv, "1")
 	dataDir := t.TempDir()
 	dir := filepath.Join(dataDir, "trees")
 	require.NoError(t, os.MkdirAll(dir, 0o700))
@@ -175,7 +170,6 @@ func TestOpenReadOnlyDoesNotMigrate(t *testing.T) {
 // Each block names its own breaking change.
 func TestReserveTreeRoot(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(SwitchEnv, "1")
 	s := OpenForLayout(ctx, t.TempDir(), "per_tree")
 	require.NotNil(t, s)
 	defer func() { require.NoError(t, s.Close()) }()
