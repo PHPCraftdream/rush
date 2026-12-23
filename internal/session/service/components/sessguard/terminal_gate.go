@@ -54,7 +54,8 @@ func NewRoutedTerminalGate(store *finterm.AgentFinalizationStore, tree func(cont
 	if poll <= 0 {
 		poll = gatePollInterval
 	}
-	return pollingTerminalGate{store: store, tree: tree, poll: poll}
+	// A pointer: the func field would make the value uncomparable.
+	return &pollingTerminalGate{store: store, tree: tree, poll: poll}
 }
 
 // hasActiveFinalization holds a lease for one query only, never across polls.
