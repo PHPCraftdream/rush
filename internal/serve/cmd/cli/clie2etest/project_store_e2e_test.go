@@ -525,6 +525,14 @@ func TestStoreTreeDataCreatesRootInTree(t *testing.T) {
 	rush("run", "--role", "smart", "--json", "--continue", "--timeout", "45s", "CONTINUE-NEW")
 	require.Contains(t, rush("sessions", "show", "fresh", "--with-messages"), "CONTINUE-NEW")
 	require.Empty(t, sharedRows(t, dataDir, "fresh"))
+	// Fails if the step finish is written through the shared store.
+	inTree(t, dataDir, "fresh", func(tree *sql.DB) {
+		var answers, open int
+		require.NoError(t, tree.QueryRowContext(context.Background(), `SELECT COUNT(*), COUNT(*) - COUNT(finished_at)
+			FROM messages WHERE session_id = 'fresh' AND role = 'assistant'`).Scan(&answers, &open))
+		require.Positive(t, answers)
+		require.Zero(t, open)
+	})
 
 	rush("run", "--role", "smart", "--json", "--timeout", "45s", "generated")
 	conn, err := db.Connect(context.Background(), dataDir)
