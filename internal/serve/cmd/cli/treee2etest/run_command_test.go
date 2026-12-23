@@ -127,7 +127,8 @@ func TestNetworkToolsInTreeSession(t *testing.T) {
 	}}
 	run := func(prompt string) string {
 		t.Helper()
-		return f.rush(t, "run", "--role", "worker", "--json", "--session", "t", "--timeout", "45s", prompt)
+		// agentic_fetch is a sub-agent tool: a run has none without the flag.
+		return f.rush(t, "run", "--role", "worker", "--agents", "agent-allow", "--json", "--session", "t", "--timeout", "45s", prompt)
 	}
 
 	require.Contains(t, run("CALL-get"), "output-of-page")
@@ -157,7 +158,7 @@ func TestExternalMCPToolInTreeSession(t *testing.T) {
 	remote := httptest.NewServer(mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
 	t.Cleanup(remote.Close)
-	f.configure(t, `"permissions":`, fmt.Sprintf(`"mcp":{"ext":{"type":"http","url":%q}},"permissions":`, remote.URL))
+	f.configure(t, `"permissions":`, fmt.Sprintf(`"mcp":{"ext":{"type":"http","url":%q,"enabled_in_cli":true}},"permissions":`, remote.URL))
 	f.model.tools["ping"] = toolCall{"mcp_ext_ping", map[string]any{}}
 
 	require.Contains(t, f.run(t, "t", "CALL-ping"), "output-of-mcp")

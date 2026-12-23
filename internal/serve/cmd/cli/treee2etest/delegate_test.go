@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,11 +87,13 @@ func TestStopAndReadChildInTreeSession(t *testing.T) {
 	started, release := filepath.Join(dir, "started"), filepath.Join(dir, "release")
 	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
 	f.model.calls["kid"] = []string{"hold", started, release}
+	var sawStart atomic.Bool
 	f.model.scripts["halt"] = []step{
 		func([]string) toolCall { return toolCall{"agent", map[string]any{"prompt": "CALL-kid"}} },
 		func([]string) toolCall {
 			for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 				if _, err := os.Stat(started); err == nil {
+					sawStart.Store(true)
 					break
 				}
 			}
@@ -107,8 +110,9 @@ func TestStopAndReadChildInTreeSession(t *testing.T) {
 
 	f.run(t, "t", "CALL-halt")
 
-	require.Len(t, f.model.results["halt"], 3)
-	require.Contains(t, f.model.results["halt"][2], "stopped. Its history is preserved")
+	results := f.model.results["halt"]
+	require.Len(t, results, 3, "results: %q", results)
+	require.Contains(t, results[2], "stopped. Its history is preserved", "child started: %v\nresults: %q", sawStart.Load(), results)
 	child := f.treeText(t, "t", `SELECT id FROM sessions WHERE parent_session_id = 't' AND id LIKE '%$$call-halt-0'`)
 	f.model.tools["read"] = toolCall{"read_delegation_transcript", map[string]any{"session_id": child}}
 	require.Contains(t, f.run(t, "t", "CALL-read"), "CALL-kid")
