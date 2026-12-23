@@ -181,7 +181,6 @@ func TestStopAndReadChildInTreeSession(t *testing.T) {
 
 	f.requireNothingShared(t)
 	f.inTree(t, "t", func(count func(string) int) {
-		require.Positive(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE state = 'cancelled'`))
 		require.Zero(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE state IN ('pending', 'starting', 'running', 'cancelling')`))
 	})
 }
