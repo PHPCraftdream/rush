@@ -91,7 +91,6 @@ func (f *fixture) turnPointers(t *testing.T) []string {
 // What no run reaches without a kill: a child session, and the pointer around
 // each step of the sweep.
 func TestTurnPointerOfTreeSession(t *testing.T) {
-	t.Setenv(treestore.SwitchEnv, "1")
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	conn, err := db.Connect(ctx, dataDir)
@@ -187,4 +186,51 @@ func TestSingleLayoutKeepsOlderBuilds(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
 	require.Zero(t, counter(t, conn)(`SELECT COUNT(*) FROM goose_db_version WHERE version_id IN (99999999999998, 99999999999999)`))
+}
+
+// Back on single the tree session goes on in its tree and a new one is shared.
+// Fails if OpenForLayout stops opening an existing registry under single, or
+// Store.Create drops its sharedRoots branch.
+func TestSingleAfterPerTreeKeepsOldTreeSession(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "old", "FIRST-TEXT")
+	f.setLayout(t, "per_tree", "single")
+
+	f.run(t, "old", "SECOND-TEXT")
+	f.run(t, "new", "THIRD-TEXT")
+
+	f.inTree(t, "old", func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'user' AND parts LIKE '%SECOND-TEXT%'`))
+	})
+	require.Zero(t, f.sharedCount(t, `SELECT COUNT(*) FROM messages WHERE session_id = 'old'`))
+	require.Equal(t, 1, f.sharedCount(t, `SELECT COUNT(*) FROM sessions WHERE id = 'new'`))
+	require.Len(t, f.treeDatabases(t), 1)
+	listed := f.rush(t, "sessions", "list", "--json")
+	require.Contains(t, listed, `"id":"old"`)
+	require.Contains(t, listed, `"id":"new"`)
+}
+
+// A tree the index-only step registered keeps its data shared under per_tree,
+// its children too. Fails if routed.CreateWithIDAndOrigin drops its shared-row
+// lookup, or createChild ignores the parent's residency.
+func TestIndexOnlyTreeStaysShared(t *testing.T) {
+	f := newFixture(t)
+	f.runShared(t, "old", "FIRST-TEXT")
+	ctx := context.Background()
+	store, err := treestore.New(ctx, f.data, 1)
+	require.NoError(t, err)
+	require.NoError(t, store.Create(ctx, "old"))
+	require.NoError(t, store.Close())
+	f.model.scripts["deleg"] = []step{func([]string) toolCall {
+		return toolCall{"agent", map[string]any{"prompt": "CALL-kid"}}
+	}}
+
+	f.run(t, "old", "CALL-deleg")
+
+	require.Equal(t, 1, f.sharedCount(t, `SELECT COUNT(*) FROM sessions WHERE parent_session_id = 'old' AND id LIKE '%$$call-deleg-0'`))
+	require.Equal(t, 1, f.sharedCount(t, `SELECT COUNT(*) FROM messages WHERE session_id = 'old' AND parts LIKE '%CALL-deleg%' AND role = 'user'`))
+	f.inTree(t, "old", func(count func(string) int) {
+		require.Zero(t, count(`SELECT COUNT(*) FROM sessions`))
+		require.Zero(t, count(`SELECT COUNT(*) FROM messages`))
+	})
 }

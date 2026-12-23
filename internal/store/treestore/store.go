@@ -1,8 +1,7 @@
 // Package treestore is the router of the per-tree store layout: the registry of
 // session trees, the session-to-tree index and a bounded pool of tree database
-// handles. Session and query data stay in the shared store until step R3 of
-// docs/plans/2026-11-15-per-tree-store-plan.md, so the registry is a rebuildable
-// catalogue and never a source of truth.
+// handles. A tree's residency says whether its session data is in its own
+// database or in the shared store.
 package treestore
 
 import (
@@ -12,7 +11,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -48,29 +46,11 @@ type Store struct {
 	unhook func() // drops the release hook
 	onWait func() // test seam: Open is about to wait
 
-	// Set only under SwitchEnv.
+	// Set by OpenForLayout and OpenReadOnly; a bare New store only indexes.
 	reserve     bool
 	sharedRoots bool // the layout is not per_tree: new roots join no tree
 	unavailable error
 	readOnly    bool // OpenReadOnly: nothing is created or migrated
-}
-
-// OpenForLayout returns the router for per_tree and nil for any other layout.
-// An unusable registry also yields nil: it must not stop the process while the
-// shared store holds all the data. SwitchEnv replaces these rules.
-func OpenForLayout(ctx context.Context, dataDir, layout string) *Store {
-	if os.Getenv(SwitchEnv) == "1" {
-		return openByState(ctx, dataDir, layout)
-	}
-	if layout != "per_tree" {
-		return nil
-	}
-	s, err := New(ctx, dataDir, DefaultMaxOpen)
-	if err != nil {
-		slog.Warn("Per-tree registry is unavailable, sessions stay unindexed", "error", err)
-		return nil
-	}
-	return s
 }
 
 // New opens <dataDir>/trees and its registry.

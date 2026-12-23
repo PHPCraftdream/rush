@@ -160,7 +160,6 @@ func (c *cancelRecordingCoordinator) CancelTurn(sessionID string) {
 // a.DB() to batchRerunReconcile (the target is "not found" there).
 func TestRerunOfTreeSessionTruncatesInTree(t *testing.T) {
 	// No t.Parallel: t.Setenv.
-	t.Setenv(treestore.SwitchEnv, "1")
 	cwd := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(cwd, "rush.json"), []byte(`{"options":{"store":{"layout":"per_tree"}}}`), 0o600))
 	a := newAttachmentsTestApp(t, cwd, t.TempDir())

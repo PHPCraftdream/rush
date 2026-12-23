@@ -12,7 +12,6 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
-	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -159,7 +158,6 @@ func TestActivityBatchSkipsUnreadableTree(t *testing.T) {
 	require.Equal(t, "done", statuses["s"])
 	require.Equal(t, "done", statuses["t"])
 
-	t.Setenv(treestore.SwitchEnv, "1")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	obs, err := sessobs.Open(ctx, f.data)
@@ -251,5 +249,37 @@ func TestWebSocketRerunsTreeSession(t *testing.T) {
 		require.Zero(t, count(`SELECT COUNT(*) FROM messages WHERE parts LIKE '%THIRD-TEXT%'`))
 		require.Zero(t, count(orphaned))
 	})
+	f.requireNothingShared(t)
+}
+
+// The web fork and delete reach a tree session. Fails if handleForkSession's
+// ForkSession or handleDeleteSession's Delete stays on the shared store.
+func TestWebSocketForksAndDeletesTreeSession(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "t", "FIRST-TEXT")
+	_, ws := f.serveWeb(t)
+
+	ws.send(t, wire.CmdForkSession, wire.ForkSessionPayload{SessionID: "t", Title: "copy"})
+	require.NoError(t, ws.conn.SetReadDeadline(time.Now().Add(30*time.Second)))
+	var fork struct{ ID string }
+	for fork.ID == "" {
+		var reply wire.WSMessage
+		require.NoError(t, ws.conn.ReadJSON(&reply))
+		require.NotEqual(t, wire.EventError, reply.Type, reply.Error)
+		if reply.Type == wire.EventSessionCreated {
+			require.NoError(t, json.Unmarshal(reply.Payload, &fork))
+		}
+	}
+	f.inTree(t, fork.ID, func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'user' AND parts LIKE '%FIRST-TEXT%'`))
+	})
+
+	var deleted map[string]string
+	ws.request(t, wire.CmdDeleteSession, wire.DeleteSessionPayload{SessionID: "t"}, wire.EventResponse, &deleted)
+
+	listed := f.rush(t, "sessions", "list", "--json")
+	require.NotContains(t, listed, `"id":"t"`)
+	require.Contains(t, listed, `"id":"`+fork.ID+`"`)
+	f.requireUnregistered(t, "t")
 	f.requireNothingShared(t)
 }

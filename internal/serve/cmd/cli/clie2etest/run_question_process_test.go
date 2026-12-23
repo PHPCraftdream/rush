@@ -156,7 +156,6 @@ func (f *webQuestionFixture) storeInTrees(t *testing.T) {
 	require.Contains(t, string(raw), options)
 	raw = []byte(strings.Replace(string(raw), options, options+`,"store":{"layout":"per_tree"}`, 1))
 	require.NoError(t, os.WriteFile(path, raw, 0o600))
-	f.env = append(f.env, treestore.SwitchEnv+"=1")
 }
 
 // onlyInTree fails on any session, message, notice or batch row in the shared

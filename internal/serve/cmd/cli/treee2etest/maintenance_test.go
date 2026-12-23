@@ -195,7 +195,6 @@ func (f *fixture) batchRoot(t *testing.T, session string) (root string) {
 // indexedTree is the registry's tree of a batch root, "" without an entry.
 func (f *fixture) indexedTree(t *testing.T, root string) string {
 	t.Helper()
-	t.Setenv(treestore.SwitchEnv, "1")
 	ctx := context.Background()
 	store := treestore.OpenForLayout(ctx, f.data, "per_tree")
 	require.NotNil(t, store)

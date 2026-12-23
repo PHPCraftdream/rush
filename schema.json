@@ -499,6 +499,9 @@
     },
     "Options": {
       "properties": {
+        "store": {
+          "$ref": "#/$defs/StoreOptions"
+        },
         "auto_purge_enabled": {
           "type": "boolean",
           "description": "Reserved; automatic session-tree cleanup is not currently triggered. Off by default.",
@@ -1072,6 +1075,21 @@
         "model",
         "provider"
       ]
+    },
+    "StoreOptions": {
+      "properties": {
+        "layout": {
+          "type": "string",
+          "enum": [
+            "single",
+            "per_tree"
+          ],
+          "description": "single (default) keeps one store. per_tree keeps the data of each new session tree in its own database under trees/ in the data directory; existing sessions stay in the shared store. Once the first tree holds data older rush builds can no longer open that data directory and this cannot be undone.",
+          "default": "single"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
     },
     "TUIOptions": {
       "properties": {
