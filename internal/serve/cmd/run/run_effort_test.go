@@ -242,7 +242,23 @@ func TestRunEFastSuffixBesideRunEffort(t *testing.T) {
 
 func TestRunEFastSuffixDrivesAFastRun(t *testing.T) {
 	root, child := runFastEffortDelegation(t, map[string]string{"role": "fast", "fast-model": "local/f@high"})
-	// Which model the run's own turns use is not this test's claim.
-	require.True(t, strings.HasSuffix(root, " high"), root)
+	require.Equal(t, "f high", root)
 	require.Equal(t, "f high", child)
+}
+
+func TestRunEFastModelDrivesAFastRun(t *testing.T) {
+	root, child := runFastEffortDelegation(t, map[string]string{"role": "fast", "fast-model": "local/f"})
+	require.True(t, strings.HasPrefix(root, "f "), root)
+	require.True(t, strings.HasPrefix(child, "f "), child)
+}
+
+func TestRunEModelBeatsFastModelOnAFastRun(t *testing.T) {
+	root, child := runFastEffortDelegation(t, map[string]string{"role": "fast", "model": "local/m", "fast-model": "local/f"})
+	require.True(t, strings.HasPrefix(root, "m "), root)
+	require.True(t, strings.HasPrefix(child, "f "), child)
+}
+
+func TestRunEEffortReachesAModelChosenForAFastRun(t *testing.T) {
+	root, _ := runFastEffortDelegation(t, map[string]string{"role": "fast", "model": "local/f", "effort": "high"})
+	require.Equal(t, "f high", root)
 }
