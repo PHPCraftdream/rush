@@ -63,6 +63,7 @@ type (
 	BatchCapturedRoots  = sessionbatchread.BatchCapturedRoots
 	BatchCapturedLevels = sessionbatchread.BatchCapturedLevels
 	BatchTimeoutCheckin = sessionbatchread.BatchTimeoutCheckin
+	BatchTreeWalk       = sessionbatchread.TreeWalk
 )
 
 const (
