@@ -396,9 +396,12 @@ func doInject(
 		}
 	}
 
-	// pending_injects are not routed yet: refuse before the message is saved.
-	if err := routed.RequireShared(ctx, sessions, sess.ID); err != nil {
-		return coresession.Session{}, message.Message{}, err
+	// An interrupt cannot reach a tree session yet: refuse before the message
+	// is saved.
+	if interrupt {
+		if err := routed.RequireShared(ctx, sessions, sess.ID); err != nil {
+			return coresession.Session{}, message.Message{}, err
+		}
 	}
 
 	// Mirrors sessionAgent.createUserMessage's CreateMessageParams shape so

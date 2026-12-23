@@ -31,7 +31,7 @@ var (
 	sharedMethods = []string{
 		"Create", "CreateWithOrigin", "GetLast", "List", "ListAll",
 		"CreateAgentToolSessionID", "ParseAgentToolSessionID", "IsAgentToolSession",
-		"DeleteInterruptInject", "RenewRunQueueLease", "AckRunQueueEntry", "NackRunQueueEntry",
+		"RenewRunQueueLease", "AckRunQueueEntry", "NackRunQueueEntry",
 		"NackRunQueueEntryNoAttemptPenalty", "TerminalFailRunQueueEntry", "ListPendingRunQueueEntries",
 		"ListStaleLeasedRunQueueEntries", "CleanupExpiredLeases", "GetRunQueueEntry",
 		"ListPendingOrphanOutboxEntries", "DrainOrphanOutboxEntry", "GetOrphanOutboxEntry",
@@ -51,12 +51,12 @@ var (
 		"UpdateWorkerReasoningEffort", "UpdateReviewerReasoningEffort", "UpdateSystemPrompt", "Rename",
 		"SetEndedReason", "SetBudget", "LowerAgentDepth", "BindAgentModelRole", "BindSessionRoleContract",
 		"BindRootRoleContract", "StoreSessionExecutionRequirement", "DeleteSessionExecutionRequirement",
-		"StoreSessionCredentialRequirement",
+		"StoreSessionCredentialRequirement", "CreatePendingInject", "DeleteInterruptInject",
 	}
 	refusedMethods = []string{
 		"CreateWithID", "CreateWithIDAndOrigin", "CreateTaskSession",
 		"CreateTaskSessionWithAgentDepth", "ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
-		"CreatePendingInject", "ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
+		"ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
 		"EnqueueRunQueueEntry", "LeaseRunQueueEntry", "PurgeQueuedWorkForSession", "WriteToOrphanOutbox",
 		"WithFinalizationTx", "BindAgentFinalization", "RestoreAgentFinalizationQueue",
 		"PrepareAgentFinalizationQueue", "DeleteTree", "DeleteTreeGuarded",
@@ -265,6 +265,12 @@ func TestTreeSessionWritesReachTheTree(t *testing.T) {
 	child, err := f.sessions.Get(ctx, title.ID)
 	require.NoError(t, err)
 	require.Equal(t, "resident", child.ParentSessionID)
+
+	inject := coresession.PendingInject{ID: "inject", SessionID: "resident", MessageID: f.written.ID}
+	require.NoError(t, f.sessions.CreatePendingInject(ctx, inject))
+	require.NoError(t, f.sessions.DeleteInterruptInject(ctx, "resident", inject.ID))
+	inject.Interrupt = true
+	require.ErrorIs(t, f.sessions.CreatePendingInject(ctx, inject), treestore.ErrNotRouted)
 
 	added, err := f.messages.Create(ctx, "resident", message.CreateMessageParams{Role: message.User})
 	require.NoError(t, err)

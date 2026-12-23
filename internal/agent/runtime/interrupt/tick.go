@@ -337,7 +337,7 @@ func handleActiveNonDurableInterrupt(
 	// Consume the signal before handing off the in-process replacement. If the
 	// owner disappeared in the narrow window, recreate it so the next normal
 	// run remains the durable owner rather than silently losing the inject.
-	if err := ops.Sessions().DeleteInterruptInject(ctx, pi.ID); err != nil {
+	if err := ops.Sessions().DeleteInterruptInject(ctx, pi.SessionID, pi.ID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
