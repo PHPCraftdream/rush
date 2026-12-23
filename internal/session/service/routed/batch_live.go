@@ -16,9 +16,25 @@ func RouteLiveReader(r *sessionbatchread.BatchLiveReader, sessions any) *session
 	if r == nil || tree == nil {
 		return r
 	}
+	r.SplitLevel = func(ctx context.Context, ref sessionbatchread.BatchLiveRef, nodeID string) sessionbatchread.BatchLevelResult {
+		one := *r
+		one.Split, one.SplitLevel = nil, nil
+		if tree.Unavailable() != nil {
+			return one.BatchLevel(ctx, ref, nodeID)
+		}
+		conns, release, err := tree.Route(ctx, ref.OwnerSessionID, treestore.Conns{})
+		if err != nil {
+			return sessionbatchread.BatchLevelResult{Ref: ref, Err: err}
+		}
+		defer release()
+		if conns.Write != nil {
+			one.Source = db.New(conns.Read)
+		}
+		return one.BatchLevel(ctx, ref, nodeID)
+	}
 	r.Split = func(ctx context.Context, owners []string) map[string]sessionbatchread.BatchLiveResult {
 		unrouted := *r
-		unrouted.Split = nil
+		unrouted.Split, unrouted.SplitLevel = nil, nil
 		if tree.Unavailable() != nil {
 			return unrouted.BatchLiveForSessions(ctx, owners)
 		}
