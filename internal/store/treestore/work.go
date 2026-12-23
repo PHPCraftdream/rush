@@ -18,6 +18,7 @@ type WorkKind string
 const (
 	WorkQueue  WorkKind = "queue"  // session_run_queue
 	WorkOutbox WorkKind = "outbox" // orphan_call_outbox
+	WorkTurn   WorkKind = "turn"   // unfinished assistant messages
 )
 
 const (
