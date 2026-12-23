@@ -43,17 +43,20 @@ var (
 		"Publish", "PublishMustDeliver", "SetMustDeliverTimeout",
 		"GetSubscriberCount", "DropCount", "MustDeliverDropCount",
 	}
+	routedWrites = []string{
+		"CreateTitleSession", "SetUsage", "SetSummaryAndUsage", "SetTodos", "IncrementCost",
+		"IncrementCostIfUnderMax", "RequestCancel", "ClearCancelRequest", "DrainPendingInjects",
+		"UpdateModels", "UpdateWorkerReviewerModels", "UpdateReasoningEffort",
+		"UpdateWorkerReviewerReasoningEffort", "UpdateSmartReasoningEffort", "UpdateFastReasoningEffort",
+		"UpdateWorkerReasoningEffort", "UpdateReviewerReasoningEffort", "UpdateSystemPrompt", "Rename",
+		"SetEndedReason", "SetBudget", "LowerAgentDepth", "BindAgentModelRole", "BindSessionRoleContract",
+		"BindRootRoleContract", "StoreSessionExecutionRequirement", "DeleteSessionExecutionRequirement",
+		"StoreSessionCredentialRequirement",
+	}
 	refusedMethods = []string{
-		"CreateWithID", "CreateWithIDAndOrigin", "CreateTitleSession", "CreateTaskSession",
-		"CreateTaskSessionWithAgentDepth", "ForkSession", "ForkSessionTx", "SetUsage", "SetSummaryAndUsage",
-		"SetTodos", "IncrementCost", "IncrementCostIfUnderMax", "ResetCostBase", "UpdateModels",
-		"UpdateWorkerReviewerModels", "UpdateReasoningEffort", "UpdateWorkerReviewerReasoningEffort",
-		"UpdateSmartReasoningEffort", "UpdateFastReasoningEffort", "UpdateWorkerReasoningEffort",
-		"UpdateReviewerReasoningEffort", "UpdateSystemPrompt", "Rename", "Delete", "RequestCancel",
-		"ClearCancelRequest", "SetEndedReason", "SetBudget", "LowerAgentDepth", "BindAgentModelRole",
-		"BindSessionRoleContract", "BindRootRoleContract", "StoreSessionExecutionRequirement",
-		"DeleteSessionExecutionRequirement", "StoreSessionCredentialRequirement", "CreatePendingInject",
-		"DrainPendingInjects", "ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
+		"CreateWithID", "CreateWithIDAndOrigin", "CreateTaskSession",
+		"CreateTaskSessionWithAgentDepth", "ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
+		"CreatePendingInject", "ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
 		"EnqueueRunQueueEntry", "LeaseRunQueueEntry", "PurgeQueuedWorkForSession", "WriteToOrphanOutbox",
 		"WithFinalizationTx", "BindAgentFinalization", "RestoreAgentFinalizationQueue",
 		"PrepareAgentFinalizationQueue", "DeleteTree", "DeleteTreeGuarded",
@@ -147,7 +150,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 	f := newFixture(t)
 	require.IsType(t, &routed.Service{}, f.sessions)
 	base, wrapper := reflect.TypeOf(f.base), reflect.TypeOf(f.sessions)
-	listed := slices.Concat(routedMethods, sharedMethods, refusedMethods)
+	listed := slices.Concat(routedMethods, routedWrites, sharedMethods, refusedMethods)
 	for i := range base.NumMethod() {
 		name := base.Method(i).Name
 		if slices.Contains(brokerMethods, name) {
@@ -157,7 +160,7 @@ func TestEveryMethodIsClassified(t *testing.T) {
 		_, ok := wrapper.MethodByName(name)
 		require.True(t, ok, "the wrapper lost %s", name)
 	}
-	for _, name := range slices.Concat(routedMethods, refusedMethods) {
+	for _, name := range slices.Concat(routedMethods, routedWrites, refusedMethods) {
 		method, ok := wrapper.MethodByName(name)
 		require.True(t, ok, name)
 		pc := method.Func.Pointer()
@@ -233,20 +236,66 @@ func TestTreeSessionMessagesAreReadFromTheTree(t *testing.T) {
 	require.Zero(t, usage.MissingUsage) // the only message is a user's
 }
 
+// Each step fails if that write stays on the shared store.
+func TestTreeSessionWritesReachTheTree(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	require.NoError(t, f.sessions.SetSummaryAndUsage(ctx, "resident", f.written.ID, 11, 7))
+	require.NoError(t, f.sessions.Rename(ctx, "resident", "renamed"))
+	require.NoError(t, f.sessions.SetEndedReason(ctx, "resident", "done"))
+	require.NoError(t, f.sessions.SetBudget(ctx, "resident", 1, 2, 3))
+	require.NoError(t, f.sessions.RequestCancel(ctx, "resident"))
+	cancelled, err := f.sessions.IsCancelRequested(ctx, "resident")
+	require.NoError(t, err)
+	require.True(t, cancelled)
+	require.NoError(t, f.sessions.ClearCancelRequest(ctx, "resident"))
+	charged, err := f.sessions.IncrementCost(ctx, "resident", 1)
+	require.NoError(t, err)
+	require.InDelta(t, 3, charged.OwnCost, 1e-9)
+	title, err := f.sessions.CreateTitleSession(ctx, "resident")
+	require.NoError(t, err)
+
+	got, err := f.sessions.Get(ctx, "resident")
+	require.NoError(t, err)
+	require.Equal(t, "renamed", got.Title)
+	require.Equal(t, "done", got.EndedReason)
+	require.EqualValues(t, 11, got.PromptTokens)
+	require.EqualValues(t, 3, got.BudgetTimeoutSec)
+	require.False(t, got.CancelRequested)
+	child, err := f.sessions.Get(ctx, title.ID)
+	require.NoError(t, err)
+	require.Equal(t, "resident", child.ParentSessionID)
+
+	added, err := f.messages.Create(ctx, "resident", message.CreateMessageParams{Role: message.User})
+	require.NoError(t, err)
+	added.Parts = []message.ContentPart{message.TextContent{Text: "edited"}}
+	require.NoError(t, f.messages.Update(ctx, added))
+	require.NoError(t, f.messages.SetPinned(ctx, "resident", added.ID, true))
+	require.NoError(t, f.messages.SetUsage(ctx, "resident", added.ID, message.TokenUsage{TotalTokens: 1}))
+	stored, err := f.messages.Get(ctx, "resident", added.ID)
+	require.NoError(t, err)
+	require.Equal(t, "edited", stored.Content().Text)
+	require.True(t, stored.Pinned)
+	require.NotNil(t, stored.Usage)
+	require.NoError(t, f.messages.Delete(ctx, "resident", added.ID))
+	require.NoError(t, f.messages.ForceDelete(ctx, "resident", f.written.ID))
+	count, err := f.messages.Count(ctx, "resident")
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	var rows int
+	require.NoError(t, f.shared.QueryRowContext(ctx,
+		`SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM messages)`).Scan(&rows))
+	require.Zero(t, rows)
+}
+
 // Each call fails if that message write drops its refusal.
 func TestTreeSessionMessageWritesAreRefused(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	id := f.written.ID
-	_, err := f.messages.Create(ctx, "resident", message.CreateMessageParams{Role: message.User})
-	require.ErrorIs(t, err, treestore.ErrNotRouted)
-	require.ErrorIs(t, f.messages.Update(ctx, f.written), treestore.ErrNotRouted)
-	require.ErrorIs(t, f.messages.Delete(ctx, "resident", id), treestore.ErrNotRouted)
-	require.ErrorIs(t, f.messages.ForceDelete(ctx, "resident", id), treestore.ErrNotRouted)
 	require.ErrorIs(t, f.messages.DeleteSessionMessages(ctx, "resident"), treestore.ErrNotRouted)
-	require.ErrorIs(t, f.messages.SetPinned(ctx, "resident", id, true), treestore.ErrNotRouted)
-	require.ErrorIs(t, f.messages.SetUsage(ctx, "resident", id, message.TokenUsage{TotalTokens: 1}), treestore.ErrNotRouted)
-	_, err = f.messages.StampInterruptedAssistantIfStillLast(ctx, "resident", f.written)
+	_, err := f.messages.StampInterruptedAssistantIfStillLast(ctx, "resident", f.written)
 	require.ErrorIs(t, err, treestore.ErrNotRouted)
 
 	tx, err := f.shared.BeginTx(ctx, nil)

@@ -239,9 +239,11 @@ func (r UsageReport) Coverage() (ratio float64, ok bool) {
 }
 
 func (s *service) SetUsage(ctx context.Context, sessionID, id string, usage TokenUsage) error {
-	if err := s.refuse(ctx, sessionID); err != nil {
+	q, release, err := s.writer(ctx, sessionID)
+	if err != nil {
 		return err
 	}
+	defer release()
 	// Refuse to write an all-zero row: it would be stored as a measured zero
 	// and become indistinguishable from a real reading, quietly inflating
 	// coverage while contributing nothing.
@@ -249,7 +251,7 @@ func (s *service) SetUsage(ctx context.Context, sessionID, id string, usage Toke
 		return nil
 	}
 
-	if _, err := ownedMessage(ctx, s.q, sessionID, id); err != nil {
+	if _, err := ownedMessage(ctx, q, sessionID, id); err != nil {
 		return fmt.Errorf("record usage for message %s: %w", id, err)
 	}
 
@@ -258,7 +260,7 @@ func (s *service) SetUsage(ctx context.Context, sessionID, id string, usage Toke
 		estimated = 1
 	}
 
-	err := s.q.UpdateMessageUsage(ctx, db.UpdateMessageUsageParams{
+	err = q.UpdateMessageUsage(ctx, db.UpdateMessageUsageParams{
 		ID:                  id,
 		InputTokens:         nullInt64(usage.InputTokens),
 		OutputTokens:        nullInt64(usage.OutputTokens),

@@ -2,6 +2,7 @@ package clie2etest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -235,10 +236,13 @@ func (m *layoutModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delegate, delegated, reported := false, false, false
+	read, wasRead := false, false
 	for _, message := range request.Messages {
 		text := message.text()
 		delegate = delegate || message.Role == "user" && strings.Contains(text, "DELEGATE")
 		delegated = delegated || message.ToolCallID == "call-delegate"
+		read = read || message.Role == "user" && strings.Contains(text, "READ")
+		wasRead = wasRead || message.ToolCallID == "call-read"
 		reported = reported || message.Role != "system" && strings.Contains(text, layoutChildReport)
 	}
 	switch {
@@ -249,6 +253,8 @@ func (m *layoutModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		webText(w, "parent done")
 	case delegate && !delegated:
 		webToolCall(w, "call-delegate", "agent", map[string]any{"prompt": "report back"})
+	case read && !wasRead:
+		webToolCall(w, "call-read", "view", map[string]any{"file_path": "rush.json"})
 	default:
 		webText(w, "waiting")
 	}
@@ -524,8 +530,7 @@ func moveToTree(t *testing.T, dataDir, sessionID string) {
 	require.NoError(t, err)
 }
 
-// A session whose rows are only in its tree database is still read, and a run in
-// it is refused. Fails if app.New stops wrapping the two services (show, last),
+// A session whose rows are only in its tree database is still read. Fails if app.New stops wrapping the two services (show, last),
 // sessobs.Open does (status), or result_reconstruct reads conn (result).
 func TestStoreTreeDataReadsTranscriptFromTree(t *testing.T) {
 	f := newLayoutFixture(t)
@@ -548,15 +553,108 @@ func TestStoreTreeDataReadsTranscriptFromTree(t *testing.T) {
 	}
 	rush("sessions", "status", "moved")
 	require.Contains(t, rush("result", "moved", "--reconstruct", "--json"), `"last_text":"waiting"`)
+}
 
-	stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch,
-		[]string{"run", "--role", "smart", "--session", "moved", "--timeout", "45s", "again"}, f.env)
-	require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
-	conn, err := db.Connect(context.Background(), dataDir)
+// sharedRows lists the shared tables holding a row that names the session.
+func sharedRows(t *testing.T, dataDir, sessionID string) []string {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := db.Connect(ctx, dataDir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
-	var rows int
-	require.NoError(t, conn.QueryRowContext(context.Background(),
-		`SELECT (SELECT COUNT(*) FROM sessions WHERE id = 'moved') + (SELECT COUNT(*) FROM messages WHERE session_id = 'moved')`).Scan(&rows))
-	require.Zero(t, rows)
+	query := func(q string, each func([]any)) {
+		t.Helper()
+		rows, err := conn.QueryContext(ctx, q)
+		require.NoError(t, err, q)
+		defer func() { require.NoError(t, rows.Close()) }()
+		columns, err := rows.Columns()
+		require.NoError(t, err)
+		values, targets := make([]any, len(columns)), make([]any, len(columns))
+		for i := range values {
+			targets[i] = &values[i]
+		}
+		for rows.Next() {
+			require.NoError(t, rows.Scan(targets...))
+			each(values)
+		}
+		require.NoError(t, rows.Err())
+	}
+	var tables, found []string
+	query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`, func(row []any) {
+		tables = append(tables, fmt.Sprintf("%s", row[0]))
+	})
+	for _, table := range tables {
+		query(fmt.Sprintf(`SELECT * FROM %q`, table), func(row []any) {
+			for _, value := range row {
+				if text, ok := value.(string); ok && (text == sessionID || text == "title-"+sessionID) {
+					found = append(found, table)
+					return
+				}
+			}
+		})
+	}
+	return found
+}
+
+// inTree runs f on the tree database of the session.
+func inTree(t *testing.T, dataDir, sessionID string, f func(*sql.DB)) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := treestore.New(ctx, dataDir, 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	treeID, err := store.Resolve(ctx, sessionID)
+	require.NoError(t, err)
+	conns, err := store.Open(ctx, treeID)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Release(treeID)) }()
+	f(conns.Write)
+}
+
+// A turn of a tree session is written to its tree database only, and every tool
+// call and delegation in it is refused. Fails if RefuseTreeTools reports ok=false
+// (tools run), MarkersFor returns the store unchanged (the run fails on the
+// driver marker), or routed.SetBudget writes the shared store.
+func TestStoreTreeDataRunsTurnInTree(t *testing.T) {
+	f := newLayoutFixture(t)
+	f.env[treestore.SwitchEnv] = "1"
+	f.layout(t, "per_tree")
+	f.run(t, "moved", "hello from the tree")
+	dataDir := filepath.Join(f.cwd, ".rush")
+	moveToTree(t, dataDir, "moved")
+	require.Empty(t, sharedRows(t, dataDir, "moved"))
+	inTree(t, dataDir, "moved", func(tree *sql.DB) {
+		_, err := tree.ExecContext(context.Background(), `UPDATE sessions SET budget_timeout_sec = 0, ended_reason = ''`)
+		require.NoError(t, err)
+	})
+
+	f.run(t, "moved", "again")
+	f.run(t, "moved", "DELEGATE this")
+	f.run(t, "moved", "READ the config")
+
+	require.Empty(t, sharedRows(t, dataDir, "moved"))
+	inTree(t, dataDir, "moved", func(tree *sql.DB) {
+		count := func(query string) (n int) {
+			t.Helper()
+			require.NoError(t, tree.QueryRowContext(context.Background(), query).Scan(&n), query)
+			return n
+		}
+		messages := count(`SELECT COUNT(*) FROM messages WHERE session_id = 'moved'`)
+		require.GreaterOrEqual(t, messages, 8)
+		require.Equal(t, messages, count(`SELECT message_count FROM sessions WHERE id = 'moved'`))
+		require.Equal(t, 45, count(`SELECT budget_timeout_sec FROM sessions WHERE id = 'moved'`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE id = 'moved' AND ended_reason != ''`))
+		require.Equal(t, 2, count(`SELECT COUNT(*) FROM messages WHERE role = 'tool' AND parts LIKE '%tools and delegation are unavailable%'`))
+		require.Zero(t, count(`SELECT COUNT(*) FROM batch_nodes`))
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions`))
+	})
+
+	// Fails if doInject or BatchResetSessionHistory drops RequireShared.
+	for _, args := range [][]string{{"sessions", "inject", "moved", "-m", "later"}, {"sessions", "reset", "moved"}} {
+		stdout, stderr, err := runCLIProcess(t, f.cwd, cliE2EDispatch, args, f.env)
+		require.Error(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+		// The error renderer wraps long lines.
+		require.Contains(t, strings.Join(strings.Fields(stderr), ""), "treedatabase", args)
+	}
+	require.Empty(t, sharedRows(t, dataDir, "moved"))
 }
