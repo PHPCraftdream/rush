@@ -29,3 +29,21 @@ func TestReadTreesAfterContinuesPastTheDeadline(t *testing.T) {
 	}
 	require.Equal(t, []string{"a", "b", "c", "a"}, seen)
 }
+
+// Short walks still reach every tree. Fails if ReadTreesInTurn drops the
+// assignment of s.turn.
+func TestReadTreesInTurnContinuesBetweenCalls(t *testing.T) {
+	s := newStore(t, t.TempDir(), 1)
+	s.reserve = true
+	for _, id := range []string{"a", "b"} {
+		require.NoError(t, s.ReserveTreeRoot(context.Background(), id))
+	}
+	for range 3 {
+		ctx, cancel := context.WithCancel(context.Background())
+		require.ErrorIs(t, s.ReadTreesInTurn(ctx, func(Conns) error {
+			cancel()
+			return nil
+		}), context.Canceled)
+	}
+	require.Equal(t, "a", s.turn)
+}
