@@ -121,7 +121,8 @@ func TestSessionsCancelCancelsTreeWake(t *testing.T) {
 
 // A supervision check-in of a tree session reaches the model while its job
 // runs. Fails if BatchNoticeStore is not Routed: the insert then breaks the
-// shared store's foreign key and is only logged.
+// shared store's foreign key and is only logged. No await_tasks here: its
+// "all" sleep holds check-ins until the job ends, which voids them.
 func TestSupervisionCheckInReachesTreeSession(t *testing.T) {
 	const checkIn = "Supervision check-in"
 	f := newFixture(t)
@@ -133,7 +134,6 @@ func TestSupervisionCheckInReachesTreeSession(t *testing.T) {
 		func([]string) toolCall {
 			return batchRun(f.program("held", filepath.Join(dir, "started"), release))
 		},
-		func([]string) toolCall { return toolCall{"await_tasks", map[string]any{"until": "all"}} },
 	}
 	f.model.hold = func(users string) bool {
 		if strings.Contains(users, checkIn) {
