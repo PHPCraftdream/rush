@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
 	"github.com/spf13/cobra"
 )
@@ -584,6 +585,10 @@ func sessionsPurgeCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Co
 			if !ok {
 				continue
 			}
+		}
+		// purge leaves tree sessions.
+		if routed.RequireShared(cmd.Context(), a.Sessions, s.ID) != nil {
+			continue
 		}
 		victims = append(victims, s)
 	}
