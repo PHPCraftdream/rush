@@ -344,7 +344,7 @@ func BatchNoticeStore(p BatchCLIParams) *session.SessionNoticeStore {
 	if writer == nil {
 		return nil
 	}
-	s := session.NewSessionNoticeStore(writer)
+	s := session.NewSessionNoticeStore(writer).Routed(cutoverSessions(p))
 	s.SetReadConn(db.New(CutoverReader(p, writer)))
 	if hs := BatchHostStore(p); hs != nil {
 		s.SetHostIDFunc(hs.HostID)
