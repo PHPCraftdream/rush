@@ -15,6 +15,7 @@ import (
 	sessbatch "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/batch"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
 	"github.com/spf13/cobra"
 )
@@ -159,7 +160,8 @@ func sessionsGcCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Comma
 	for _, s := range sessions {
 		age := now.Sub(time.Unix(s.CreatedAt, 0))
 		reason := classifyForGC(s, age, existingIDs, olderThan)
-		if reason == "" {
+		// gc leaves tree sessions.
+		if reason == "" || routed.RequireShared(cmd.Context(), a.Sessions, s.ID) != nil {
 			continue
 		}
 		toDelete = append(toDelete, sessbatch.GcItem{
