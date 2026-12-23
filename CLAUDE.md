@@ -305,9 +305,11 @@ queue. These rules follow from that.
   every older instruction here to run a test locally.
 - **CI starts as soon as the diff is read and lint is clean.** Read test code
   as carefully as production code: CI is its first run. Read the log of a
-  failed job as soon as that job ends, not when the run ends, and collect
-  every failure before the next dispatch: a new dispatch on the same branch
-  cancels the run.
+  failed job as soon as that job ends, not when the run ends: a watcher that
+  waits for the whole run hides it. A new head goes to a new
+  `validation/<slug>-r<n>` branch, because only a dispatch on the same branch
+  cancels the old run. On 2026-12-23 a green fix waited 45 minutes for an old
+  run to finish under the shared name.
 - **A fix explains every line of the failure.** Match each distinct assertion
   and each logged error of all failed jobs to a cause before calling it
   fixed. On 2026-12-23 a fix silenced one symptom, while the refused tool
@@ -329,6 +331,10 @@ queue. These rules follow from that.
   and dispatch the full run when it is green. Measured on 2026-12-23: 7 of the
   last 10 full runs failed after 59 to 114 minutes each, and in all 5 pairs
   the probe gave the same verdict in 20 to 38 minutes.
+- **Every lane is probed alone, right after its commit.** Do not wait for the
+  train, and do not start a lane on top of one whose probe is not green yet.
+  A defect found only by reading the code also needs its fix removed in the
+  probe: the new test must fail there, or the defect is not proved.
 - **No nested pull requests.** Never keep two open pull requests where one
   contains the other. On 2026-12-22 three nested ones ran together: their
   jobs waited 754 job-minutes and ran 572, and the middle one could not be
@@ -351,7 +357,8 @@ queue. These rules follow from that.
   lane's report go into the plan or a task before the lane is accepted.
 - **The task list shows real execution.** `in_progress` means somebody works
   on it now. A finished lane waiting for its merge is `completed`; the train
-  task carries the merge. Completed tasks are deleted once merged.
+  task lists the lane and carries the merge, so a completed lane task may be
+  deleted at any time. A lane whose probe fails goes back to `in_progress`.
 
 ## Subagents Working on This Repo
 
