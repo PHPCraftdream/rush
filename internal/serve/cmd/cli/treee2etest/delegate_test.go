@@ -2,6 +2,10 @@ package treee2etest
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,8 +15,8 @@ import (
 )
 
 // A tree session delegates; the child writes and reads a file in the parent's
-// tree and the report reaches the parent. Fails if RefuseTreeTools refuses
-// agent, CreateTaskSessionWithAgentDepth is refused, BatchBindChildSession
+// tree and the report reaches the parent. Fails if
+// CreateTaskSessionWithAgentDepth is refused, BatchBindChildSession
 // stays on the shared store, or HostStore ignores its session router.
 func TestDelegationInTreeSession(t *testing.T) {
 	f := newFixture(t)
@@ -70,5 +74,48 @@ func TestDelegationInTreeSession(t *testing.T) {
 		require.Positive(t, count(`SELECT COUNT(*) FROM read_files WHERE session_id `+child))
 		require.Positive(t, count(`SELECT COUNT(*) FROM messages WHERE session_id = 't' AND role != 'assistant' AND parts LIKE '%output-of-childfile%'`))
 		require.Zero(t, count(`SELECT COUNT(*) FROM session_drivers`))
+	})
+}
+
+// A parent stops its running child and then reads the child's transcript. Fails
+// if agent_turn.go again refuses stop_agent or read_delegation_transcript for a
+// tree session.
+func TestStopAndReadChildInTreeSession(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	started, release := filepath.Join(dir, "started"), filepath.Join(dir, "release")
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
+	f.model.calls["kid"] = []string{"hold", started, release}
+	f.model.scripts["halt"] = []step{
+		func([]string) toolCall { return toolCall{"agent", map[string]any{"prompt": "CALL-kid"}} },
+		func([]string) toolCall {
+			for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				if _, err := os.Stat(started); err == nil {
+					break
+				}
+			}
+			return toolCall{"inspect_agent", map[string]any{}}
+		},
+		func(r []string) toolCall {
+			var child struct {
+				ID string `json:"child_session_id"`
+			}
+			_ = json.NewDecoder(strings.NewReader(r[1])).Decode(&child)
+			return toolCall{"stop_agent", map[string]any{"child_session_id": child.ID}}
+		},
+	}
+
+	f.run(t, "t", "CALL-halt")
+
+	require.Len(t, f.model.results["halt"], 3)
+	require.Contains(t, f.model.results["halt"][2], "stopped. Its history is preserved")
+	child := f.treeText(t, "t", `SELECT id FROM sessions WHERE parent_session_id = 't' AND id LIKE '%$$call-halt-0'`)
+	f.model.tools["read"] = toolCall{"read_delegation_transcript", map[string]any{"session_id": child}}
+	require.Contains(t, f.run(t, "t", "CALL-read"), "CALL-kid")
+
+	f.requireNothingShared(t)
+	f.inTree(t, "t", func(count func(string) int) {
+		require.Positive(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE state = 'cancelled'`))
+		require.Zero(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE state IN ('pending', 'starting', 'running', 'cancelling')`))
 	})
 }
