@@ -13,7 +13,8 @@ package appbatch
 // and recovery never wakes a paid turn (wake=0). The same pass then closes
 // questions left open on settled nodes, fails parked steps whose question
 // passed its deadline, and expires handoffs nobody took
-// (portable.ExpireHandoffs).
+// (portable.ExpireHandoffs). Question upkeep and handoff expiry also walk the
+// tree databases; recovery reads the shared store only.
 
 import (
 	"context"
@@ -83,9 +84,11 @@ type batchMaintenanceLoop struct {
 	baseCtx context.Context
 	cancel  context.CancelFunc
 	cursor  session.BatchRecoveryCursor
-	expiry  string // portable.ExpireHandoffs cursor
-	stop    chan struct{}
-	done    chan struct{}
+	expiry  string // portable.ExpireHandoffs cursor of the shared store
+	// expiryTree is the last tree whose handoffs were expired.
+	expiryTree string
+	stop       chan struct{}
+	done       chan struct{}
 }
 
 // batchMaintenanceLoops memoizes each App's maintenance loop (one
@@ -167,6 +170,27 @@ func BatchMaintenancePass(p BatchCLIParams) {
 		session.AsyncDataRetentionAge, loop.expiry, limits.MaxRoots)
 	if err != nil {
 		slog.Debug("app: batch handoff expiry finished with errors", "err", err)
+	}
+	// The trees have their own budget: a slow shared store must not starve them.
+	treeCtx, cancelTrees := context.WithTimeout(loop.baseCtx, passBudget)
+	defer cancelTrees()
+	loop.expiryTree, err = routed.EachTreeWriterAfter(treeCtx, cutoverSessions(p), loop.expiryTree,
+		func(conn *sql.DB) error { return expireAllHandoffs(treeCtx, conn, time.Now().Unix(), limits.MaxRoots) })
+	if err != nil {
+		slog.Debug("app: batch tree handoff expiry finished with errors", "err", err)
+	}
+}
+
+// expireAllHandoffs walks every page of one tree's handed-off roots.
+func expireAllHandoffs(ctx context.Context, conn *sql.DB, now int64, limit int) error {
+	var errs []error
+	for after := ""; ; {
+		next, err := portable.ExpireHandoffs(ctx, conn, now, session.AsyncDataRetentionAge, after, limit)
+		errs = append(errs, err)
+		if next == "" || next == after {
+			return errors.Join(errs...)
+		}
+		after = next
 	}
 }
 
