@@ -234,12 +234,13 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	}
 	modelOverrideRequested := smartOverride != nil || fastOverride != nil
 
-	// Apply explicit effort to the override of the targeted slot. #1221 prohibits
-	// inheriting effort across a model switch unless given explicitly here.
-	if overrides.ReasoningEffort != "" {
-		if overrides.RoleSmart && smartOverride != nil {
-			smartOverride.ReasoningEffort = overrides.ReasoningEffort
-		} else if !overrides.RoleSmart && fastOverride != nil {
+	// #1221: no effort across a model switch unless explicit for that slot.
+	if overrides.ReasoningEffort != "" && overrides.RoleSmart && smartOverride != nil {
+		smartOverride.ReasoningEffort = overrides.ReasoningEffort
+	}
+	if fastOverride != nil {
+		fastOverride.ReasoningEffort = overrides.FastReasoningEffort
+		if !overrides.RoleSmart && overrides.ReasoningEffort != "" {
 			fastOverride.ReasoningEffort = overrides.ReasoningEffort
 		}
 	}
@@ -258,7 +259,6 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		spinner.Start()
 	}
 
-	// Helper function to stop spinner once.
 	stopSpinner := func() {
 		if !hideSpinner && spinner != nil {
 			spinner.Stop()
