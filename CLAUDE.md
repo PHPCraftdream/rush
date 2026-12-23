@@ -335,6 +335,9 @@ queue. These rules follow from that.
   train, and do not start a lane on top of one whose probe is not green yet.
   A defect found only by reading the code also needs its fix removed in the
   probe: the new test must fail there, or the defect is not proved.
+- **The `.githooks/check_*.sh` guards run before a probe.** Lint and tests do
+  not check file sizes, directories or layers: on 2026-12-23 a lane with clean
+  lint and a green probe was two lines over the 900-line guard.
 - **No nested pull requests.** Never keep two open pull requests where one
   contains the other. On 2026-12-22 three nested ones ran together: their
   jobs waited 754 job-minutes and ran 572, and the middle one could not be
