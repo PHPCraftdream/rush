@@ -101,7 +101,7 @@ type (
 	BatchControlTarget      = sessionbatch.BatchControlTarget
 	BatchControlAccepted    = sessionbatch.BatchControlAccepted
 	BatchControlCommit      = sessionbatch.BatchControlCommit
-	BatchControlPump        = sessionbatch.BatchControlPump
+	BatchControlPump        = routed.BatchControlPump
 	BatchInlineAnnouncement = sessionbatch.BatchInlineAnnouncement
 	BatchToolResultIdentity = sessionbatch.BatchToolResultIdentity
 	BatchRerunVoidedNode    = sessionbatch.BatchRerunVoidedNode
@@ -164,7 +164,7 @@ func NewBatchStoreWithReader(writer, reader *sql.DB) *BatchStore {
 }
 
 func NewBatchControlPump(s *BatchStore, owningHost string, commit BatchControlCommit) *BatchControlPump {
-	return sessionbatch.NewBatchControlPump(s.Unrouted(), owningHost, commit)
+	return routed.NewBatchControlPump(s, owningHost, commit)
 }
 
 func NewBatchCommitHook(store *BatchStore, id session.BatchCommitIdentity) func(context.Context, jobbatch.Transition) error {

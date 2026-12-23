@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -25,13 +26,21 @@ import (
 
 // model answers a prompt "CALL-<name>" with the call registered under name (in
 // calls a run_command one) and, once its result arrives, with
-// "answered: <result>".
+// "answered: <result>". A script makes one call per step instead. Once job
+// notices are in the history, the answer is "noticed: <their outputs>".
 type model struct {
-	mu    sync.Mutex
-	calls map[string][]string // name -> program arguments after programArg
-	tools map[string]toolCall
-	exe   string
+	mu      sync.Mutex
+	calls   map[string][]string // name -> program arguments after programArg
+	tools   map[string]toolCall
+	scripts map[string][]step
+	results map[string][]string // name -> tool results of its script, latest
+	exe     string
 }
+
+// step makes the next call of a script from the results so far.
+type step func(results []string) toolCall
+
+var noticedOutput = regexp.MustCompile(`output-of-[0-9a-z]+`)
 
 type toolCall struct {
 	tool  string
@@ -78,9 +87,40 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	args, known := m.calls[name]
 	call, custom := m.tools[name]
+	script, scripted := m.scripts[name]
 	m.mu.Unlock()
-	if len(request.Tools) == 0 || !known && !custom {
+	if len(request.Tools) == 0 || !known && !custom && !scripted {
 		text(w, "ok")
+		return
+	}
+	var noticed, results []string
+	for _, message := range request.Messages {
+		if message.Role == "user" && strings.Contains(message.text(), "Async job ") {
+			noticed = append(noticed, noticedOutput.FindAllString(message.text(), -1)...)
+		}
+		if strings.HasPrefix(message.ToolCallID, "call-"+name+"-") {
+			results = append(results, message.text())
+		}
+	}
+	// A turn woken by notices keeps the results of the turn that launched.
+	if scripted && len(noticed) == 0 {
+		m.mu.Lock()
+		m.results[name] = results
+		m.mu.Unlock()
+	}
+	if len(noticed) > 0 {
+		text(w, "noticed: "+strings.Join(noticed, " "))
+		return
+	}
+	id := "call-" + name
+	if scripted {
+		if len(results) >= len(script) {
+			text(w, "answered: "+results[len(results)-1])
+			return
+		}
+		id = fmt.Sprintf("call-%s-%d", name, len(results))
+		call = script[len(results)](results)
+		respondCall(w, id, call)
 		return
 	}
 	for _, message := range request.Messages {
@@ -92,9 +132,13 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !custom {
 		call = toolCall{"run_command", map[string]any{"program": m.exe, "args": append([]string{programArg}, args...)}}
 	}
+	respondCall(w, id, call)
+}
+
+func respondCall(w io.Writer, id string, call toolCall) {
 	input, _ := json.Marshal(call.input)
 	chunk(w, map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
-		"index": 0, "id": "call-" + name, "type": "function",
+		"index": 0, "id": id, "type": "function",
 		"function": map[string]any{"name": call.tool, "arguments": string(input)},
 	}}}, nil)
 	chunk(w, map[string]any{}, "tool_calls")
@@ -127,12 +171,15 @@ func newFixture(t *testing.T) *fixture {
 	base := t.TempDir()
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	f := &fixture{cwd: filepath.Join(base, "workspace"), model: &model{exe: exe, calls: map[string][]string{}, tools: map[string]toolCall{}}}
+	f := &fixture{cwd: filepath.Join(base, "workspace"), model: &model{
+		exe: exe, calls: map[string][]string{}, tools: map[string]toolCall{},
+		scripts: map[string][]step{}, results: map[string][]string{},
+	}}
 	f.data = filepath.Join(f.cwd, ".rush")
 	require.NoError(t, os.MkdirAll(f.cwd, 0o700))
 	server := httptest.NewServer(f.model)
 	t.Cleanup(server.Close)
-	config := fmt.Sprintf(`{"options":{"disable_default_providers":true,"store":{"layout":"per_tree"}},`+
+	config := fmt.Sprintf(`{"options":{"disable_default_providers":true,"store":{"layout":"per_tree"}},"permissions":{"allowed_tools":["run_command"]},`+
 		`"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,`+
 		`"models":[{"id":"chat","name":"chat","context_window":200000,"default_max_tokens":1000},{"id":"probe","name":"probe","context_window":200000,"default_max_tokens":1000}]}},`+
 		`"models":{"smart":{"provider":"local","model":"chat"},"fast":{"provider":"local","model":"probe"},"worker":{"provider":"local","model":"probe"}}}`, server.URL)
@@ -200,7 +247,7 @@ func counter(t *testing.T, conn *sql.DB) func(string) int {
 }
 
 // requireNothingShared fails on any batch, message or file row in the shared store:
-// the fixtures hold one session, a tree one.
+// the fixtures hold tree sessions only.
 func (f *fixture) requireNothingShared(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()

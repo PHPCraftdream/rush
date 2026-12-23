@@ -1,5 +1,5 @@
-// Package treee2etest drives `rush run` of a session whose data is in its tree
-// database. Only the model provider is replaced.
+// Package treee2etest drives `rush run` and `rush serve` with sessions whose
+// data is in their tree databases. Only the model provider is replaced.
 package treee2etest
 
 import (
@@ -32,8 +32,11 @@ func TestMain(m *testing.M) {
 }
 
 // runProgram prints "output-of-<name>". With a started and a release file it
-// first creates the former and waits for the latter.
+// first creates the former and waits for the latter; with "sleep" it sleeps.
 func runProgram(args []string) {
+	if len(args) == 2 && args[1] == "sleep" {
+		time.Sleep(3 * time.Second)
+	}
 	if len(args) == 3 {
 		_ = os.WriteFile(args[1], nil, 0o600)
 		for deadline := time.Now().Add(40 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
