@@ -574,10 +574,15 @@ func PublishCreated(svc Service, sess Session) {
 	svc.(*service).Publish(pubsub.CreatedEvent, sess)
 }
 
-// DeleteTreeSessions is DeleteTree on a tree database; beforeCommit runs in its
-// transaction after the adoption fence, and may run again.
-func DeleteTreeSessions(ctx context.Context, svc Service, ids []string, beforeCommit func(context.Context) error) error {
+// DeleteTreeSessions is DeleteTree on a tree database; guard (may be nil) and,
+// after the adoption fence, beforeCommit run in its transaction and may run again.
+func DeleteTreeSessions(ctx context.Context, svc Service, ids []string, guard func(context.Context, *sql.Tx) error, beforeCommit func(context.Context) error) error {
 	return svc.(*service).DeleteTreeGuarded(ctx, ids, func(ctx context.Context, tx *sql.Tx) error {
+		if guard != nil {
+			if err := guard(ctx, tx); err != nil {
+				return err
+			}
+		}
 		root, err := activeAdoptionRootForSessions(ctx, tx, ids)
 		if err != nil {
 			return err
