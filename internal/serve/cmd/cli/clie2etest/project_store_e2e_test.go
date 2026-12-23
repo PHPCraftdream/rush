@@ -263,7 +263,7 @@ func (m *layoutModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case delegate && !delegated:
 		webToolCall(w, "call-delegate", "agent", map[string]any{"prompt": "report back"})
 	case read && !wasRead:
-		webToolCall(w, "call-read", "bash", map[string]any{"command": "echo refused"})
+		webToolCall(w, "call-read", "bash", map[string]any{"description": "echo", "command": "echo refused"})
 	default:
 		webText(w, "waiting")
 	}
