@@ -107,10 +107,11 @@ func TestKilledRunBatchIsRecoveredInTree(t *testing.T) {
 	f.requireNothingShared(t)
 }
 
-// The question of a killed run's sub-agent is closed by the next rush, its step
-// interrupted, and the session runs again. Fails without the EachTreeWriter walk
-// in maintainQuestions (the question stays open).
-func TestKilledRunQuestionIsClosedInTree(t *testing.T) {
+// A run killed while its sub-agent's question waits leaves no live step after the
+// next rush, and the session runs again. A CLI run keeps such a question as a
+// notice, not a batch_questions row. Fails without the tree recovery walk in
+// BatchMaintenancePass (the step stays live).
+func TestKilledRunAskingChildIsSettledInTree(t *testing.T) {
 	f := newFixture(t)
 	f.model.scripts["ask"] = []step{func([]string) toolCall {
 		return toolCall{"agent", map[string]any{"prompt": "CALL-child"}}
@@ -153,24 +154,17 @@ func TestKilledRunQuestionIsClosedInTree(t *testing.T) {
 	<-exited
 
 	const (
-		open        = `SELECT COUNT(*) FROM batch_questions WHERE phase = 'waiting_for_answer'`
-		closed      = `SELECT COUNT(*) FROM batch_questions WHERE phase = 'cancelled' AND disposition_reason = 'stop_requested'`
-		live        = `SELECT COUNT(*) FROM batch_nodes WHERE state IN ('pending', 'starting', 'running', 'cancelling')`
-		interrupted = `SELECT COUNT(*) FROM batch_nodes WHERE state = 'interrupted'`
+		stored = `SELECT COUNT(*) FROM batch_questions`
+		live   = `SELECT COUNT(*) FROM batch_nodes WHERE state IN ('pending', 'starting', 'running', 'cancelling')`
 	)
 	f.inTree(t, "t", func(count func(string) int) {
-		require.Equal(t, 1, count(open))
+		require.Zero(t, count(stored))
 		require.Positive(t, count(live))
 	})
 
 	f.run(t, "later", "LATER-TEXT")
 
-	f.inTree(t, "t", func(count func(string) int) {
-		require.Zero(t, count(open))
-		require.Equal(t, 1, count(closed))
-		require.Zero(t, count(live))
-		require.Positive(t, count(interrupted))
-	})
+	f.inTree(t, "t", func(count func(string) int) { require.Zero(t, count(live)) })
 	f.run(t, "t", "AFTER-TEXT")
 	f.requireNothingShared(t)
 }
