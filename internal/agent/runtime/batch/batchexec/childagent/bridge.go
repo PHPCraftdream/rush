@@ -50,10 +50,15 @@ func NewCLIBridge(ctx context.Context, registry *toolwrap.PolicyLeafRegistry, in
 	route, routed := batchmeta.BatchQuestionRouteFrom(ctx)
 	askAdvertised := askErr == nil && routed && route && toolwrap.RoleToolAllowed(ctx, tools.AskQuestionToolName)
 	if askAdvertised {
-		inputSchema, _ := json.Marshal(askLeaf.Info().Parameters)
+		// Parameters holds only the properties; MCP needs the whole object schema.
+		info := askLeaf.Info()
+		inputSchema, err := json.Marshal(map[string]any{"type": "object", "properties": info.Parameters, "required": append([]string{}, info.Required...)})
+		if err != nil {
+			return nil, err
+		}
 		bridge.advertised = append(bridge.advertised, cliprovider.BridgeTool{
 			WireName: tools.AskQuestionToolName, CanonicalName: tools.AskQuestionToolName,
-			Description: askLeaf.Info().Description, InputSchema: inputSchema,
+			Description: info.Description, InputSchema: inputSchema,
 		})
 		bridge.builtin[tools.AskQuestionToolName] = ""
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipstream"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent/state"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
@@ -165,9 +166,19 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 		result <- invokeResult{response: resp, err: callErr}
 	}()
 	var notice string
+	var early *invokeResult // a child that failed shows why, not a bare timeout
 	require.Eventually(t, func() bool {
+		select {
+		case got := <-result:
+			early = &got
+			return true
+		default:
+		}
 		return inv.conn.QueryRowContext(inv.ctx, `SELECT text FROM session_notices WHERE owner=? AND kind=?`, inv.sessionID, session.NoticeKindChildQuestion).Scan(&notice) == nil
 	}, 30*time.Second, 5*time.Millisecond, "the real CLI MCP ask must publish its batch question")
+	if early != nil {
+		require.FailNow(t, "the CLI child ended without publishing its question", "response=%+v err=%v", early.response, early.err)
+	}
 	node, token, ok := parseBatchQuestionMarker(notice)
 	require.True(t, ok, "question notice carries the exact durable batch identity: %q", notice)
 	require.Equal(t, fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\nSUB-AGENT QUESTION: Can I proceed?"+
@@ -236,6 +247,10 @@ func TestCLIToolBridgeAskOnlyForRoutedDelegatedChild(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 	require.Len(t, bridge.Tools(), 1)
+	// The MCP host refuses a schema that is not a whole object schema.
+	srv := mcp.NewServer(&mcp.Implementation{Name: "bridge-schema"}, nil)
+	require.NoError(t, cliptool.RegisterBridgeTools(ctx, srv, bridge, cliptool.BridgeEmitters{}))
+	require.JSONEq(t, `["question"]`, string(requiredOf(t, bridge.Tools()[0].InputSchema)))
 	result := make(chan fantasy.ToolResponse, 1)
 	go func() {
 		resp, callErr := bridge.Call(ctx, fantasy.ToolCall{ID: "ask", Name: tools.AskQuestionToolName, Input: `{"question":"which?"}`})
@@ -253,6 +268,15 @@ func TestCLIToolBridgeAskOnlyForRoutedDelegatedChild(t *testing.T) {
 	}
 	answer <- json.RawMessage(`"blue"`)
 	require.Equal(t, "blue", (<-result).Content)
+}
+
+func requiredOf(t *testing.T, schema json.RawMessage) json.RawMessage {
+	t.Helper()
+	var parsed struct {
+		Required json.RawMessage `json:"required"`
+	}
+	require.NoError(t, json.Unmarshal(schema, &parsed))
+	return parsed.Required
 }
 
 func TestCLIToolBridgePinnedMappingAndMissing(t *testing.T) {
