@@ -213,6 +213,12 @@ func TestCLIProviderDelegationInTreeSession(t *testing.T) {
 		return toolCall{"agent", map[string]any{"prompt": "CALL-standin"}}
 	}}
 
+	t.Cleanup(func() {
+		if t.Failed() {
+			f.logTree(t, "t")
+		}
+	})
+
 	out := f.run(t, "t", "CALL-cli")
 
 	require.Contains(t, out, "output-of-clifile")

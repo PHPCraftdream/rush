@@ -228,7 +228,7 @@ func TestIndexOnlyTreeStaysShared(t *testing.T) {
 	f.run(t, "old", "CALL-deleg")
 
 	require.Equal(t, 1, f.sharedCount(t, `SELECT COUNT(*) FROM sessions WHERE parent_session_id = 'old' AND id LIKE '%$$call-deleg-0'`))
-	require.Equal(t, 1, f.sharedCount(t, `SELECT COUNT(*) FROM messages WHERE session_id = 'old' AND parts LIKE '%CALL-deleg%' AND role = 'user'`))
+	require.Equal(t, 1, f.sharedCount(t, `SELECT COUNT(*) FROM messages WHERE session_id = 'old' AND parts LIKE '%"CALL-deleg"%' AND role = 'user'`))
 	f.inTree(t, "old", func(count func(string) int) {
 		require.Zero(t, count(`SELECT COUNT(*) FROM sessions`))
 		require.Zero(t, count(`SELECT COUNT(*) FROM messages`))

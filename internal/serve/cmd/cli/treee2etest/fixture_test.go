@@ -231,9 +231,15 @@ func (f *fixture) rush(t *testing.T, args ...string) string {
 	return stdout.String()
 }
 
-// setLayout rewrites options.store.layout of the fixture's rush.json.
+// setLayout rewrites options.store.layout of the fixture's rush.json. A run
+// migrates it to rush.ktav, which would win over the rewrite.
 func (f *fixture) setLayout(t *testing.T, from, to string) {
 	t.Helper()
+	err := os.Remove(filepath.Join(f.cwd, "rush.ktav"))
+	if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
+	t.Logf("layout %s: rush.ktav existed=%t", to, err == nil)
 	path := filepath.Join(f.cwd, "rush.json")
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
