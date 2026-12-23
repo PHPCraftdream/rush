@@ -94,16 +94,6 @@ func usageModel(m *model) http.Handler {
 	})
 }
 
-// output is rush with its stderr.
-func (f *fixture) output(t *testing.T, args ...string) (string, string) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	cmd, stdout, stderr := f.command(t, ctx, args...)
-	require.NoError(t, cmd.Run(), "stdout: %s\nstderr: %s", stdout, stderr)
-	return stdout.String(), stderr.String()
-}
-
 func decode[T any](t *testing.T, raw string) T {
 	t.Helper()
 	var out T
