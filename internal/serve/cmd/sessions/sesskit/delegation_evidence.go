@@ -27,6 +27,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // Engineering cost caps. These bound the additional read (not just its
@@ -168,13 +169,35 @@ func ReadDelegationEvidence(ctx context.Context, obs *sessobs.Observer, owners [
 	}
 	defer func() { _ = tx.Rollback() }()
 	w := &evidenceWalk{tx: tx, budget: newEvidenceBudget(), owners: map[string]bool{}, workers: map[string]*EvidenceWorker{}}
+	trees := SessionTrees(obs.App)
 	for _, owner := range unique {
 		if owner == "" {
 			continue
 		}
-		out[owner] = w.walkOwner(ctx, owner, 0)
+		out[owner] = w.walkRouted(ctx, trees, obs.DB, owner)
 	}
 	return out
+}
+
+// walkRouted walks owner in the database holding it: w's snapshot of shared, or
+// one of its tree, on the same budget.
+func (w *evidenceWalk) walkRouted(ctx context.Context, trees *treestore.Store, shared *sql.DB, owner string) DelegationEvidence {
+	unread := DelegationEvidence{Owner: owner, Unknown: []string{EvidenceUnknownRead}}
+	conns, release, err := trees.RouteRead(ctx, owner, treestore.Conns{Write: shared, Read: shared})
+	if err != nil {
+		return unread
+	}
+	defer release()
+	if conns.Write == shared {
+		return w.walkOwner(ctx, owner, 0)
+	}
+	tx, err := conns.Read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return unread
+	}
+	defer func() { _ = tx.Rollback() }()
+	tree := &evidenceWalk{tx: tx, budget: w.budget, owners: map[string]bool{}, workers: map[string]*EvidenceWorker{}}
+	return tree.walkOwner(ctx, owner, 0)
 }
 
 // evidenceBudget is the one shared budget of a read. All counters are rows;
