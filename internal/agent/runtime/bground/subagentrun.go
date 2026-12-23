@@ -86,7 +86,7 @@ type SubPolicyPort interface {
 	ErrAgentDepthExceeded() error
 	ErrAgentRoleUnconfigured() error
 	ErrAgentRoleMismatch() error
-	BatchChildTools(agent agentcall.SessionAgent, ctx context.Context) ([]fantasy.AgentTool, string, error)
+	BatchChildTools(agent agentcall.SessionAgent, ctx context.Context, providerID string) ([]fantasy.AgentTool, string, error)
 	// ChildMessages lists the stored history of a child session through the
 	// ACTUAL message service — used by RunSubAgent's batch tool-tail
 	// continuation admission gate to validate the stored tail before the
@@ -648,7 +648,7 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 	var batchQuestionState *agentcall.BatchChildQuestionState
 	if lifecycleBound {
 		var toolErr error
-		batchChildTools, batchChildRegistryID, toolErr = c.Policy.BatchChildTools(params.Agent, ctx)
+		batchChildTools, batchChildRegistryID, toolErr = c.Policy.BatchChildTools(params.Agent, ctx, model.ModelCfg.Provider)
 		if toolErr != nil {
 			return fantasy.ToolResponse{}, toolErr
 		}

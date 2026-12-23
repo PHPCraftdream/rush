@@ -826,7 +826,9 @@ func (p *externalMCPProxy) CallTool(ctx context.Context, serverName, toolName, i
 // BatchChildTools shapes a batch child's question toolset. A CLI child also
 // gets its own pinned registry, which the CLI bridge resolves through the
 // trusted invocation; the registry id is empty for other children.
-func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context.Context) ([]fantasy.AgentTool, string, error) {
+// providerID is that of the model this call runs on, which may override the
+// agent's own.
+func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context.Context, providerID string) ([]fantasy.AgentTool, string, error) {
 	sa, ok := agent.(*sessionAgent)
 	if !ok {
 		return nil, "", nil
@@ -835,7 +837,7 @@ func (h coordinatorSubAgentHost) BatchChildTools(agent SessionAgent, ctx context
 	if err != nil {
 		return nil, "", err
 	}
-	if sa.smartModel.Get().ModelCfg.Provider != cliprovider.ProviderID {
+	if providerID != cliprovider.ProviderID {
 		return tools, "", nil
 	}
 	if _, ok := state.BridgeInvocationFrom(ctx); !ok {

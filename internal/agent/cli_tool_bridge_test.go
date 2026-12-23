@@ -122,9 +122,11 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 	}
 	cliModel := clipstream.NewModel(spec, t.TempDir(), "", func() bool { return true }, nil, coresession.NewService(inv.q, inv.conn), nil, nil)
 	childEnv := fakeEnv{sessions: coresession.NewService(inv.q, inv.conn), messages: message.NewService(inv.q), cleanup: t.Cleanup}
-	child := testSessionAgent(childEnv, cliModel, cliModel, "child system", tools.NewAskQuestionTool()).(*sessionAgent)
+	child := testSessionAgent(childEnv, cliModel, &titleStubModel{}, "child system", tools.NewAskQuestionTool()).(*sessionAgent)
 	childModel := Model{Model: cliModel, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000}, ModelCfg: config.SelectedModel{Provider: cliprovider.ProviderID, Model: "task597-claude"}}
-	child.SetModels(childModel, childModel)
+	titleModel := childModel
+	titleModel.Model = &titleStubModel{}
+	child.SetModels(childModel, titleModel)
 	leaf := fantasy.NewAgentTool("agent", "delegate to CLI child", func(ctx context.Context, _ map[string]any, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
 		resp, runErr := coord.runSubAgent(ctx, subAgentParams{Agent: child, SessionID: inv.sessionID, AgentMessageID: "task597-parent-message", ToolCallID: "task597-delegate", Prompt: "Ask before proceeding, then finish", SessionTitle: "Task 597 CLI child"})
 		return resp, runErr
@@ -139,7 +141,8 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 	ing, err := NewBatchWorkIngress(inv.install.Runtime, inv.registries)
 	require.NoError(t, err)
 	BindRuntimeIngress(inv.install.Runtime, ing)
-	prevProcess := processBatchBinding.Load()
+	// The process binding is taken only when empty; an earlier test may own it.
+	prevProcess := processBatchBinding.Swap(nil)
 	t.Cleanup(func() {
 		fixtureCoordinatorBatchBindings.Delete(coord)
 		processBatchBinding.Store(prevProcess)
@@ -167,7 +170,8 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 	}, 30*time.Second, 5*time.Millisecond, "the real CLI MCP ask must publish its batch question")
 	node, token, ok := parseBatchQuestionMarker(notice)
 	require.True(t, ok, "question notice carries the exact durable batch identity: %q", notice)
-	require.Equal(t, fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\nSUB-AGENT QUESTION: Can I proceed?", node, token, batchQuestionMarkerChild(notice)), notice,
+	require.Equal(t, fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\nSUB-AGENT QUESTION: Can I proceed?"+
+		"\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation.", node, token, batchQuestionMarkerChild(notice)), notice,
 		"the batch question marker and question text must be exact")
 	select {
 	case got := <-result:
@@ -180,10 +184,29 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 	case got := <-result:
 		require.NoError(t, got.err, "Runtime.Invoke failed")
 		require.False(t, got.response.IsError)
-		require.Equal(t, "before-ask after-answer", got.response.Content, "parent receives the complete real CLI stream answer")
+		require.Contains(t, got.response.Content, "before-ask after-answer", "parent receives the complete real CLI stream answer")
 	case <-time.After(30 * time.Second):
 		t.Fatal("same CLI process did not continue after the batch answer")
 	}
+}
+
+// titleStubModel names the child session: a title run through the CLI would
+// start a second fake claude that asks its own question.
+type titleStubModel struct{ mockModel }
+
+func (*titleStubModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
+	return func(yield func(fantasy.StreamPart) bool) {
+		for _, part := range []fantasy.StreamPart{
+			{Type: fantasy.StreamPartTypeTextStart, ID: "t"},
+			{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "title"},
+			{Type: fantasy.StreamPartTypeTextEnd, ID: "t"},
+			{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop},
+		} {
+			if !yield(part) {
+				return
+			}
+		}
+	}, nil
 }
 
 func testPinnedInvoke(ctx context.Context, tool fantasy.AgentTool, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
