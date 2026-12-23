@@ -54,10 +54,10 @@ var (
 		"SetEndedReason", "SetBudget", "LowerAgentDepth", "BindAgentModelRole", "BindSessionRoleContract",
 		"BindRootRoleContract", "StoreSessionExecutionRequirement", "DeleteSessionExecutionRequirement",
 		"StoreSessionCredentialRequirement", "CreatePendingInject", "DeleteInterruptInject",
+		"CreateTaskSession", "CreateTaskSessionWithAgentDepth",
 	}
 	refusedMethods = []string{
-		"CreateTaskSession",
-		"CreateTaskSessionWithAgentDepth", "ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
+		"ForkSession", "ForkSessionTx", "ResetCostBase", "Delete",
 		"ConsumeInterruptInjectAndEnqueue", "ReconcileInterruptInjectEnqueue",
 		"EnqueueRunQueueEntry", "LeaseRunQueueEntry", "PurgeQueuedWorkForSession", "WriteToOrphanOutbox",
 		"WithFinalizationTx", "BindAgentFinalization", "RestoreAgentFinalizationQueue",
@@ -334,10 +334,45 @@ func TestTreeSessionWritesReachTheTree(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, count)
 
+	// Fails if createChild creates a tree parent's child in shared.
+	task, err := f.sessions.CreateTaskSession(ctx, "task", "resident", "task")
+	require.NoError(t, err)
+	require.Equal(t, "resident", task.ParentSessionID)
+	depths := f.sessions.(coresession.AgentDepthStore)
+	_, err = depths.CreateTaskSessionWithAgentDepth(ctx, "deep", "resident", "deep", 1)
+	require.NoError(t, err)
+	depth, err := depths.ResolveSavedAgentDepth(ctx, "deep")
+	require.NoError(t, err)
+	require.Equal(t, 1, depth)
+	// Fails if createChild does not index the child.
+	for _, id := range []string{"task", "deep"} {
+		_, err = f.sessions.Get(ctx, id)
+		require.NoError(t, err, id)
+	}
+
 	var rows int
 	require.NoError(t, f.shared.QueryRowContext(ctx,
 		`SELECT (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM messages)`).Scan(&rows))
 	require.Zero(t, rows)
+}
+
+// Fails if SessionDriverRows reads the shared store only.
+func TestSessionDriverRowsReadTheTrees(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	tree := f.sessions.(*routed.Service).Trees()
+	conns, err := tree.Open(ctx, "resident")
+	require.NoError(t, err)
+	_, err = db.New(conns.Write).InsertSessionDriver(ctx, db.InsertSessionDriverParams{
+		SessionID: "resident", HostID: "host", Pid: 1, ClaimedAt: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, tree.Release("resident"))
+
+	rows, err := routed.SessionDriverRows(ctx, f.sessions, db.New(f.shared))
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "resident", rows[0].SessionID)
 }
 
 // Each call fails if that message write drops its refusal.
