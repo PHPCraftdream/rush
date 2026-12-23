@@ -83,6 +83,10 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		return
 	}
 
+	if refuseChildRun(ctx, a, c, msg.ID, sessionID) {
+		return
+	}
+
 	if a.AgentCoordinator == nil {
 		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")
 		return

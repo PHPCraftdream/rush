@@ -51,6 +51,14 @@ func HasIncompleteTodos(todos []Todo) bool {
 	return false
 }
 
+// ChildRunRefusal refuses a new chat-toolset turn in a child session.
+func ChildRunRefusal(sess Session) error {
+	if sess.ParentSessionID == "" {
+		return nil
+	}
+	return fmt.Errorf("cannot continue a child session: %s", sess.ID)
+}
+
 type Session struct {
 	ID              string
 	ParentSessionID string
