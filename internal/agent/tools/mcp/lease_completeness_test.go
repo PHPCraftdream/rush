@@ -37,9 +37,9 @@ func TestSuccessfulAddRemoveReclaimsEveryLeaseReference(t *testing.T) {
 	}
 
 	require.NoError(t, addServerWithInitializer(context.Background(), store, name, mcpConfig, initialize))
-	require.Zero(t, leases.Len(), "a successful add must release its initialization identity reference")
+	requireNoLeases(t, "a successful add must release its initialization identity reference")
 	require.NoError(t, RemoveServer(store, name))
-	require.Zero(t, leases.Len(), "add followed by remove must reclaim the lease registry entry")
+	requireNoLeases(t, "add followed by remove must reclaim the lease registry entry")
 }
 
 func TestDisableReleasesServerLeaseBeforeClosingDetachedTransport(t *testing.T) {
@@ -73,7 +73,9 @@ func TestDisableReleasesServerLeaseBeforeClosingDetachedTransport(t *testing.T) 
 	awaitMCPSignal(t, disableLeaseHeld)
 
 	waiterAcquired := make(chan *serverLease, 1)
+	waiterReleased := make(chan struct{})
 	go func() {
+		defer close(waiterReleased)
 		lease := serverLeaseFor(name)
 		lease.Lock()
 		waiterAcquired <- lease
@@ -94,6 +96,7 @@ func TestDisableReleasesServerLeaseBeforeClosingDetachedTransport(t *testing.T) 
 	}
 	close(releaseClose)
 	require.NoError(t, <-disableDone)
+	awaitMCPSignal(t, waiterReleased)
 }
 
 func TestAddRollbackConsumesItsLastLeaseReferenceOnce(t *testing.T) {
@@ -124,6 +127,7 @@ func TestAddRollbackConsumesItsLastLeaseReferenceOnce(t *testing.T) {
 			waiterRetained := make(chan struct{})
 			waiterAcquired := make(chan struct{})
 			releaseWaiter := make(chan struct{})
+			waiterReleased := make(chan struct{})
 			initialize := func(
 				_ context.Context,
 				_ *config.ConfigStore,
@@ -142,6 +146,7 @@ func TestAddRollbackConsumesItsLastLeaseReferenceOnce(t *testing.T) {
 					close(waiterAcquired)
 					<-releaseWaiter
 					waiter.Unlock()
+					close(waiterReleased)
 				}()
 				<-waiterRetained
 				close(initializerReady)
@@ -171,12 +176,14 @@ func TestAddRollbackConsumesItsLastLeaseReferenceOnce(t *testing.T) {
 			close(releaseWaiter)
 
 			got := <-addDone
+			// Unlock frees the mutex before it drops the reference.
+			waitForRequest(t, waiterReleased)
 			if test.cancelBeforeReacquire {
 				require.ErrorIs(t, got, context.Canceled)
 			} else {
 				require.ErrorIs(t, got, test.want)
 			}
-			require.Zero(t, leases.Len())
+			requireNoLeases(t)
 			_, exists := store.MCPConfig(serverName)
 			require.False(t, exists)
 		})
@@ -311,7 +318,7 @@ func TestLockContextRejectsCanceledContextWithoutAcquisition(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			require.False(t, lease.lockContext(ctx, write))
-			require.Zero(t, leases.Len())
+			requireNoLeases(t)
 		})
 	}
 }
