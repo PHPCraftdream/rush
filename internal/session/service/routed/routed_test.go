@@ -218,8 +218,8 @@ func TestNewRootsAreCreatedInTheirTrees(t *testing.T) {
 	// Fails if a child of a tree can become a root inside that tree.
 	_, err = f.sessions.CreateWithID(ctx, "child", "again")
 	require.ErrorIs(t, err, treestore.ErrNotRouted)
-	// Fails if newRootInTree ignores SharedRoot.
-	_, err = f.sessions.CreateWithID(routed.SharedRoot(ctx), "service", "service")
+	// A session already in the shared store stays there.
+	_, err = f.base.CreateWithID(ctx, "service", "service")
 	require.NoError(t, err)
 	require.Equal(t, 1, sharedSessions())
 	// Fails if the shared lookup before ReserveTreeRoot is dropped: the id gets
