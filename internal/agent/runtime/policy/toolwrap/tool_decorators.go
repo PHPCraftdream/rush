@@ -444,6 +444,14 @@ func RefuseTreeTools(ctx context.Context, sessions any, sessionID string, list [
 	return out, true
 }
 
+// CheckTreeTool refuses, for a tree session, a batch leaf outside treeTools.
+func CheckTreeTool(ctx context.Context, sessions any, sessionID, tool string) error {
+	if treeTools[tool] || routed.RequireShared(ctx, sessions, sessionID) == nil {
+		return nil
+	}
+	return fmt.Errorf("batch item %q refused: it is unavailable in a session stored in its tree", tool)
+}
+
 type treeGatedTool struct {
 	fantasy.AgentTool
 	check func(input string) error

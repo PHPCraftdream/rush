@@ -15,24 +15,12 @@ import (
 
 // A new root session keeps its data in its own tree database.
 
-type sharedRootKey struct{}
-
-// SharedRoot keeps a root created under ctx in the shared store: it owns batch
-// work, which is not routed to trees yet.
-func SharedRoot(ctx context.Context) context.Context {
-	return context.WithValue(ctx, sharedRootKey{}, true)
-}
-
-func (s *Service) newRootInTree(ctx context.Context) bool {
-	return s.tree.NewRootsInTrees() && ctx.Value(sharedRootKey{}) == nil
-}
-
 func (s *Service) Create(ctx context.Context, title string) (coresession.Session, error) {
 	return s.CreateWithOrigin(ctx, title, message.OriginUnspecified)
 }
 
 func (s *Service) CreateWithOrigin(ctx context.Context, title string, origin message.Origin) (coresession.Session, error) {
-	if s.newRootInTree(ctx) {
+	if s.tree.NewRootsInTrees() {
 		id := uuid.New().String()
 		err := s.tree.ReserveTreeRoot(ctx, id)
 		if err == nil {
@@ -68,7 +56,7 @@ func (s *Service) CreateWithIDAndOrigin(ctx context.Context, id, title string, o
 		if treeID != id || !s.tree.NewRootsInTrees() {
 			return none, fmt.Errorf("session %q: %w", id, treestore.ErrNotRouted)
 		}
-	case !s.newRootInTree(ctx):
+	case !s.tree.NewRootsInTrees():
 		return s.store.CreateWithIDAndOrigin(ctx, id, title, origin)
 	default:
 		var one int
@@ -183,7 +171,7 @@ func (s *Service) ForkSessionTx(ctx context.Context, srcID string, o coresession
 	if id == "" {
 		id = uuid.New().String()
 	}
-	inTree := parentTree != "" || o.ParentID == "" && s.newRootInTree(ctx)
+	inTree := parentTree != "" || o.ParentID == "" && s.tree.NewRootsInTrees()
 	if o.NewID != "" {
 		s.finishDeletes(ctx)
 		// Checked before the registry changes: it must not move a live id.

@@ -48,7 +48,7 @@ func TestForkSessionOfTreeSessionPublishes(t *testing.T) {
 func TestForkDoesNotTakeASharedID(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	_, err := f.sessions.CreateWithID(routed.SharedRoot(ctx), "taken", "kept")
+	_, err := f.base.CreateWithID(ctx, "taken", "kept")
 	require.NoError(t, err)
 
 	_, _, err = f.sessions.ForkSessionTx(ctx, "resident", coresession.ForkOptions{NewID: "taken"})
