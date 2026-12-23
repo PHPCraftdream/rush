@@ -456,6 +456,9 @@ func startBatchAgentTurn(ctx context.Context, req batchAgentRunRequest, host chi
 		co.BuildScope = newBuildResourceScope()
 		childScope = co.BuildScope
 		runCtx = WithCallOptions(runCtx, co)
+	} else {
+		// Private tool builds pinned during the leaf die with it.
+		runCtx, childScope = ownDeferredCallScope(runCtx)
 	}
 	call := fantasy.ToolCall{ID: req.ToolCallID, Name: req.Tool, Input: string(req.Input)}
 	// RA2b round 2 (task #378): a resumed attempt continues the EXISTING
