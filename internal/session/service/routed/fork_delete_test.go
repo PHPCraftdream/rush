@@ -3,6 +3,7 @@ package routed_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -94,4 +95,42 @@ func TestRecordedDeleteIsFinishedByTheNextProcess(t *testing.T) {
 	pending, err := trees.PendingDeletes(ctx)
 	require.NoError(t, err)
 	require.Empty(t, pending)
+}
+
+// A refusing guard and a queued task both leave everything in place.
+func TestGuardedDeleteOfResidentSession(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	seedSharedRows(t, f.shared)
+	service := f.sessions.(*routed.Service)
+	trees := service.Trees()
+	intents := -1
+
+	// Fails if the guard is not run in the tree transaction, or the intent is
+	// recorded before it passes.
+	refused := errors.New("refused")
+	err := service.DeleteResidentGuarded(ctx, []string{"resident"}, func(ctx context.Context, _ *sql.Tx) error {
+		pending, err := trees.PendingDeletes(ctx)
+		intents = len(pending)
+		return errors.Join(refused, err)
+	})
+	require.ErrorIs(t, err, refused)
+	require.Zero(t, intents)
+
+	// Fails if deleteSharedRows drops keepQueued.
+	pass := func(context.Context, *sql.Tx) error { return nil }
+	require.ErrorContains(t, service.DeleteResidentGuarded(ctx, []string{"resident"}, pass), "queued task")
+	require.Equal(t, 2, sharedRows(t, f.shared))
+	_, err = f.sessions.Get(ctx, "resident")
+	require.NoError(t, err)
+	pending, err := trees.PendingDeletes(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+
+	_, err = f.shared.ExecContext(ctx, `UPDATE queue_tasks SET status = 'done'`)
+	require.NoError(t, err)
+	require.NoError(t, service.DeleteResidentGuarded(ctx, []string{"resident"}, pass))
+	_, err = f.sessions.Get(ctx, "resident")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	require.Zero(t, sharedRows(t, f.shared))
 }

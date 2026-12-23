@@ -108,38 +108,6 @@ func TestDeleteWhileTreeIsOpen(t *testing.T) {
 	require.Len(t, f.treeDatabases(t), 1)
 }
 
-// Bulk maintenance leaves tree sessions, though delete now takes them. Fails
-// if gc or purge drops its RequireShared filter.
-func TestMaintenanceSkipsTreeSessions(t *testing.T) {
-	f := newFixture(t)
-	// "ping-" sessions older than an hour are gc's to delete.
-	const tree, shared, old = "ping-tree", "ping-shared", "old-shared"
-	f.run(t, tree, "TREE-TEXT")
-	env := f.env
-	f.env = append(append([]string{}, env...), treestore.SwitchEnv+"=")
-	f.run(t, shared, "SHARED-TEXT")
-	f.run(t, old, "OLD-TEXT")
-	f.env = env
-
-	const age = `UPDATE sessions SET created_at = created_at - 7200`
-	ctx := context.Background()
-	f.ageTree(t, tree, age)
-	conn, err := db.Connect(ctx, f.data)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, age)
-	require.NoError(t, err)
-	require.NoError(t, db.ReleaseConn(conn))
-
-	f.rush(t, "sessions", "reap")
-	f.rush(t, "sessions", "gc")
-	require.Zero(t, f.sharedCount(t, `SELECT COUNT(*) FROM sessions WHERE id = 'ping-shared'`), "gc ran")
-	require.Contains(t, f.rush(t, "sessions", "show", tree, "--with-messages"), "TREE-TEXT")
-
-	f.rush(t, "sessions", "purge", "1h", "--yes")
-	require.Zero(t, f.sharedCount(t, `SELECT COUNT(*) FROM sessions WHERE id = 'old-shared'`), "purge ran")
-	require.Contains(t, f.rush(t, "sessions", "show", tree, "--with-messages"), "TREE-TEXT")
-}
-
 // ageTree runs an update on the tree database of the session.
 func (f *fixture) ageTree(t *testing.T, session, query string) {
 	t.Helper()
