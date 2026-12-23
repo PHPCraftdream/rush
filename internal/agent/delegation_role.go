@@ -173,6 +173,10 @@ func (c *coordinator) refreshRequestedDelegationCall(ctx context.Context, parent
 			call.CallOptions = callOptionsFrom(ctx)
 		}
 	}
+	// A model pinned by a run flag survives a wake that lost the run's context.
+	if call.RequestedModelRole.Builtin() && call.RequestedModelSource == callbeat.HbSourcePerCall && call.Credentials == nil && call.SmartModel != nil {
+		return call, nil
+	}
 	cfg, _ := c.cfg.Snapshot()
 	selected, err := c.resolveRequestedDelegationModel(ctx, cfg, parentID, call.RequestedModelRole)
 	if err != nil {
@@ -359,6 +363,9 @@ func (c *coordinator) resolveRequestedDelegationModel(ctx context.Context, cfg *
 		return delegationRoleModel{}, fmt.Errorf("resolve requested role parent: %w", err)
 	}
 	selected, source, err := requestedRoleSlot(cfg, parent, role)
+	if flagged, ok := agentcall.ApplyRunDelegationModel(ctx, config.SelectedModelType(role), selected); ok {
+		selected, source, err = flagged, callbeat.HbSourcePerCall, nil
+	}
 	if err != nil {
 		return delegationRoleModel{}, err
 	}
