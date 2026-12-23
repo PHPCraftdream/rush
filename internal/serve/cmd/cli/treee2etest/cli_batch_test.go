@@ -81,7 +81,7 @@ func (f *fixture) requireFenced(t *testing.T) {
 	conn, err := db.Connect(ctx, f.data)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
-	require.Equal(t, 1, counter(t, conn)(`SELECT COUNT(*) FROM goose_db_version WHERE version_id = 99999999999999`))
+	require.Equal(t, 2, counter(t, conn)(`SELECT COUNT(*) FROM goose_db_version WHERE version_id IN (99999999999998, 99999999999999)`))
 }
 
 // Three processes: run up to a question, answer, resume. The batch and its
