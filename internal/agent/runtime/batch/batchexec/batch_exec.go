@@ -328,10 +328,11 @@ func (ArgvFamily) Start(ctx context.Context, env LeafEnv, l jobbatch.Launch, p L
 
 // lockWaitProgress keeps a machine-lock wait out of the leaf's idle time: the
 // node is untracked while it waits and starts afresh with the lock.
-func lockWaitProgress(id string) func(bool) {
-	return func(waiting bool) {
-		if waiting {
+func lockWaitProgress(id string) func(string) {
+	return func(lock string) {
+		if lock != "" {
 			batchmeta.ForgetJobProgress(id)
+			batchmeta.NoteJobLockWait(id, lock)
 			return
 		}
 		batchmeta.NoteJobStarted(id, time.Now())

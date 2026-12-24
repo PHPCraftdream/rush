@@ -209,8 +209,23 @@ type JobProgressTimes struct {
 
 var jobProgressTracker = struct {
 	sync.Mutex
-	m map[string]JobProgressTimes
-}{m: make(map[string]JobProgressTimes)}
+	m     map[string]JobProgressTimes
+	locks map[string]string // node -> machine lock it waits for
+}{m: make(map[string]JobProgressTimes), locks: make(map[string]string)}
+
+// NoteJobLockWait records that nodeID waits for a machine lock.
+func NoteJobLockWait(nodeID, lock string) {
+	jobProgressTracker.Lock()
+	defer jobProgressTracker.Unlock()
+	jobProgressTracker.locks[nodeID] = lock
+}
+
+// JobLockWaitFor returns the lock nodeID waits for, or "".
+func JobLockWaitFor(nodeID string) string {
+	jobProgressTracker.Lock()
+	defer jobProgressTracker.Unlock()
+	return jobProgressTracker.locks[nodeID]
+}
 
 const jobProgressTTL = 24 * time.Hour
 
@@ -227,6 +242,7 @@ func NoteJobStarted(nodeID string, at time.Time) {
 			delete(jobProgressTracker.m, id)
 		}
 	}
+	delete(jobProgressTracker.locks, nodeID)
 	jobProgressTracker.m[nodeID] = JobProgressTimes{Started: at}
 }
 
@@ -264,4 +280,5 @@ func ForgetJobProgress(nodeID string) {
 	jobProgressTracker.Lock()
 	defer jobProgressTracker.Unlock()
 	delete(jobProgressTracker.m, nodeID)
+	delete(jobProgressTracker.locks, nodeID)
 }

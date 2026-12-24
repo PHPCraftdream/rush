@@ -544,6 +544,7 @@ func TestBatchMachineLockWaitIsNotIdle(t *testing.T) {
 				}, 30*time.Second, 20*time.Millisecond, "leaf never waited for the lock")
 				_, tracked := batchmeta.JobProgressFor(id)
 				require.False(t, tracked, "a lock wait must not count as idle time")
+				require.Equal(t, lockName, batchmeta.JobLockWaitFor(id))
 
 				want := jobbatch.StateCompleted
 				if stop {
@@ -553,6 +554,7 @@ func TestBatchMachineLockWaitIsNotIdle(t *testing.T) {
 					require.NoError(t, held.Release())
 				}
 				require.Equal(t, want, batchShellResult(t, reports).State)
+				require.Empty(t, batchmeta.JobLockWaitFor(id), "the wait is over")
 				if !stop {
 					_, tracked = batchmeta.JobProgressFor(id)
 					require.True(t, tracked, "progress must be tracked once the lock is held")

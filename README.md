@@ -186,8 +186,11 @@ outside a batch task is never wrapped.
 `bash` and `run_command` calls of an agent turn run as batch tasks. Every
 matching one takes the lock, `run_in_background: true` included, and then
 runs as usual (`bash` stays in the shell). Waiting for the lock (up to 2 hours) does not count
-toward the task's wall or idle limit, and `batch_stop` cancels it. A
+toward the task's wall or idle limit, and `batch_stop` cancels it;
+meanwhile `batch_output` names the lock (`waiting_for_lock`). A
 locked task always has an idle limit (10 minutes if it was switched off).
+The lock record names the command's process, so the lock stays held while
+that process runs even if `rush` itself dies.
 
 ## Security — `rush run` permissions
 
