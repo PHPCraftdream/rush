@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -18,8 +19,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/bground"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/lockwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -486,4 +489,75 @@ func TestWallTimeoutBackgroundJobWakesModelWithReason(t *testing.T) {
 	}
 	require.True(t, found, "no bg_shell_done notice naming shell %s", sh.ID)
 	require.GreaterOrEqual(t, runs.runs.Load(), int32(1))
+}
+
+func TestBatchMachineLockWaitIsNotIdle(t *testing.T) {
+	argvInput := batchArgvPayload(t, "output")
+	var argv tools.RunCommandParams
+	require.NoError(t, json.Unmarshal(argvInput.Input, &argv))
+	shellInput, err := json.Marshal(tools.BashParams{Command: "echo lockbatch"})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, pattern, command string
+		payload                batchLeafPayload
+		start                  func(*testing.T, batchLeafPayload, jobbatch.Launch, func(jobbatch.Result)) (jobbatch.Execution, error)
+	}{
+		{
+			name: "shell", pattern: "exact:echo lockbatch", command: "echo lockbatch",
+			payload: batchLeafPayload{Tool: "bash", SessionID: "shell-test", ToolCallID: "c", Input: shellInput},
+			start: func(t *testing.T, p batchLeafPayload, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+				return (batchShellFamily{}).Start(t.Context(), batchShellEnv(t), l, p, report)
+			},
+		},
+		{
+			name: "argv", pattern: "regex:.*batch-argv-helper.*",
+			command: tools.RunCommandPermissionsParams{Program: argv.Program, Args: argv.Args}.RunAllowlistCommand(),
+			payload: argvInput,
+			start: func(t *testing.T, p batchLeafPayload, l jobbatch.Launch, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+				return (batchArgvFamily{}).Start(t.Context(), batchArgvEnv(batchArgvTool(t, true)), l, p, report)
+			},
+		},
+	} {
+		for _, stop := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stop=%v", tc.name, stop), func(t *testing.T) {
+				dir := t.TempDir()
+				t.Setenv("TMPDIR", dir)
+				t.Setenv("TMP", dir)
+				t.Setenv("TEMP", dir)
+				wrap, lockName := lockwrap.Decision([]string{tc.pattern}, tc.command, false)
+				require.True(t, wrap)
+				lockwrap.SetLockWrapPatterns([]string{tc.pattern})
+				t.Cleanup(func() { lockwrap.SetLockWrapPatterns(nil) })
+				held, err := machinelock.Acquire(t.Context(), lockName, machinelock.Record{Command: "other"}, time.Minute)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = held.Release() })
+
+				id := "lockwait-" + tc.name
+				t.Cleanup(func() { batchmeta.ForgetJobProgress(id) })
+				reports := make(chan jobbatch.Result, 2)
+				e, err := tc.start(t, tc.payload, jobbatch.Launch{ID: jobbatch.ID(id)}, func(r jobbatch.Result) { reports <- r })
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = e.Stop(context.Background()) })
+				require.Eventually(t, func() bool {
+					entries, err := machinelock.List()
+					return err == nil && len(entries) == 1 && len(entries[0].Waiters) == 1
+				}, 30*time.Second, 20*time.Millisecond, "leaf never waited for the lock")
+				_, tracked := batchmeta.JobProgressFor(id)
+				require.False(t, tracked, "a lock wait must not count as idle time")
+
+				want := jobbatch.StateCompleted
+				if stop {
+					want = jobbatch.StateCancelled
+					require.NoError(t, e.Stop(t.Context()))
+				} else {
+					require.NoError(t, held.Release())
+				}
+				require.Equal(t, want, batchShellResult(t, reports).State)
+				if !stop {
+					_, tracked = batchmeta.JobProgressFor(id)
+					require.True(t, tracked, "progress must be tracked once the lock is held")
+				}
+			})
+		}
+	}
 }

@@ -102,12 +102,12 @@ func TestRunLockedCommandExitCode(t *testing.T) {
 }
 
 func TestLockWrapCommandEligibility(t *testing.T) {
-	wrap, name := Decision([]string{"exact:cmd /c exit 0"}, "cmd /c exit 0", false, false)
+	wrap, name := Decision([]string{"exact:cmd /c exit 0"}, "cmd /c exit 0", false)
 	require.True(t, wrap)
 	require.Equal(t, "cmd-c-exit-0", name)
-	wrap, _ = Decision([]string{"cmd"}, "cmd /c exit 0", true, false)
+	wrap, _ = Decision([]string{"cmd"}, "cmd /c exit 0", true)
 	require.False(t, wrap)
-	wrap, _ = Decision([]string{"cmd"}, "cmd /c exit 0", false, false)
+	wrap, _ = Decision([]string{"cmd"}, "cmd /c exit 0", false)
 	require.True(t, wrap)
 }
 

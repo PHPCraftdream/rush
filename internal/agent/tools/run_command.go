@@ -233,9 +233,8 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			}
 			if leaf == nil {
 				commandString := RunCommandPermissionsParams(params).RunAllowlistCommand()
-				if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), commandString, false, false); wrap {
+				if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), commandString, false); wrap {
 					fmt.Fprintf(os.Stderr, "wrapped by machine lock %s\n", lockName)
-					startTime := time.Now()
 					stdout, stderr, code, lockErr := lockwrap.RunLockedCommand(runCtx, lockName, commandString, execDir, argv)
 					if lockErr != nil {
 						if errors.Is(lockErr, context.DeadlineExceeded) || runCtx.Err() == context.DeadlineExceeded {
@@ -257,6 +256,10 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					metadata := RunCommandResponseMetadata{StartTime: startTime.UnixMilli(), EndTime: time.Now().UnixMilli(), Output: text, Description: params.Description, WorkingDirectory: execDir}
 					return fantasy.WithResponseMetadata(fantasy.NewTextResponse(text), metadata), nil
 				}
+			} else if release, err := holdLeafLock(&ctx, RunCommandPermissionsParams(params).RunAllowlistCommand()); err != nil {
+				return leafLockFailure(ctx, err)
+			} else {
+				defer release()
 			}
 			cmd := platform.Command(commandCtx, params.Program, params.Args...)
 			cmd.Dir = execDir
@@ -302,11 +305,10 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					}
 				}
 			}
-			endTime := time.Now()
 
 			metadata := RunCommandResponseMetadata{
 				StartTime:        startTime.UnixMilli(),
-				EndTime:          endTime.UnixMilli(),
+				EndTime:          time.Now().UnixMilli(),
 				Output:           truncateOutput(buf.String()),
 				Description:      params.Description,
 				WorkingDirectory: execDir,
