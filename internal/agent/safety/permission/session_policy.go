@@ -6,6 +6,9 @@ import "slices"
 type SessionPolicyManager interface {
 	SetSessionReadonly(sessionID, ownerToken string)
 	SetSessionAuto(sessionID, ownerToken string)
+	// SetSessionAsk marks a run whose every tool call is prompted for; it
+	// decides nothing itself.
+	SetSessionAsk(sessionID, ownerToken string)
 	ReleaseSessionPolicy(sessionID, ownerToken string)
 	SessionPolicyDecision(sessionID, toolName, action string) (active, allowed bool)
 	InheritSessionPolicy(parentID, childID string)
@@ -16,6 +19,7 @@ type sessionPolicyMode uint8
 const (
 	sessionPolicyReadonly sessionPolicyMode = iota + 1
 	sessionPolicyAuto
+	sessionPolicyAsk
 )
 
 type sessionPolicyEntry struct {
@@ -44,6 +48,10 @@ func (s *permissionService) SetSessionReadonly(sessionID, ownerToken string) {
 
 func (s *permissionService) SetSessionAuto(sessionID, ownerToken string) {
 	s.setSessionPolicy(sessionID, ownerToken, sessionPolicyAuto)
+}
+
+func (s *permissionService) SetSessionAsk(sessionID, ownerToken string) {
+	s.setSessionPolicy(sessionID, ownerToken, sessionPolicyAsk)
 }
 
 func (s *permissionService) setSessionPolicy(sessionID, ownerToken string, mode sessionPolicyMode) {
@@ -78,17 +86,22 @@ func (s *permissionService) ReleaseSessionPolicy(sessionID, ownerToken string) {
 }
 
 func (s *permissionService) SessionPolicyDecision(sessionID, toolName, action string) (active, allowed bool) {
-	state := &s.sessionDenies
-	state.mu.RLock()
-	entry, active := state.policies[sessionID]
-	state.mu.RUnlock()
-	if !active {
+	entry, active := s.sessionPolicy(sessionID)
+	if !active || entry.mode == sessionPolicyAsk {
 		return false, false
 	}
 	if entry.mode == sessionPolicyAuto {
 		return true, true
 	}
 	return true, slices.Contains(ReadonlySessionTools, toolName) && actionReadOnly(action)
+}
+
+func (s *permissionService) sessionPolicy(sessionID string) (sessionPolicyEntry, bool) {
+	state := &s.sessionDenies
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	entry, ok := state.policies[sessionID]
+	return entry, ok
 }
 
 func actionReadOnly(action string) bool {

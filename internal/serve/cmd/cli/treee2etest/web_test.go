@@ -22,7 +22,8 @@ type webSocket struct{ conn *websocket.Conn }
 // serveWeb starts `rush serve` and connects the web socket the UI uses.
 func (f *fixture) serveWeb(t *testing.T) (restAPI, webSocket) {
 	t.Helper()
-	api := f.serve(t, strings.TrimSpace(f.rush(t, "tokens", "create", "--name", "web", "--scope", "read,run")))
+	// Agent work over WebSocket needs a token that may auto-approve.
+	api := f.serve(t, strings.TrimSpace(f.rush(t, "tokens", "create", "--name", "web", "--scope", "admin,read,run", "--permission", "auto")))
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second, Subprotocols: []string{"rush.v1", "rush.bearer." + api.token}}
 	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(api.base, "http")+"/ws", nil) //nolint:bodyclose // gorilla upgrade responses carry no body
 	require.NoError(t, err)
