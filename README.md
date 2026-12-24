@@ -1542,6 +1542,14 @@ provider such as Anthropic, OpenAI, Groq, OpenRouter, or Vercel AI Gateway,
 then set it in the environment (see the table below) or in the provider
 settings of the web UI, and start Rush.
 
+A `.env` file in the current directory is loaded too; a variable already set in
+the environment wins. Because that file belongs to the repository you are in,
+Rush ignores, and names on stderr, the variables in it that choose
+configuration locations or the network path (in any letter case): `RUSH_*`,
+`CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`,
+`APPDATA`, `LOCALAPPDATA`, `*_PROXY`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` and
+`NODE_TLS_REJECT_UNAUTHORIZED`. Set those in your shell or system environment.
+
 That said, you can also set environment variables for preferred providers.
 Rows tagged `(catalog)` are supplied by fetched provider-catalog data
 (Catwalk/Hyper), not hard-coded by this fork; the Hyper, Z.AI/Zhipu,
@@ -2068,6 +2076,10 @@ or an API run with an `ask` or `readonly` token therefore refuses `codex`,
 `gemini` and `qwen` models before starting them. `claude` CLI models then skip
 the MCP servers of their own settings, and, except for a write scope alone,
 run without their built-in tools.
+
+`agentic_fetch` runs its helper auto-approved over untrusted web content, so it
+refuses `codex`, `gemini` and `qwen` as the helper's model: the `fast` role, or
+a web session's worker override.
 
 There are no CLI flags for this: the former `rush run` permission flags
 (`--restrict-run`, `--allow-bash`, `--allow-tool`) were removed, so the
