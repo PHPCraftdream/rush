@@ -39,11 +39,15 @@ func ProjectConsentGate(cmd *cobra.Command, cwd string) error {
 	}
 	out := cmd.ErrOrStderr()
 	fmt.Fprintf(out, "This project's config files ask for commands or provider settings:\n%s", config.ListProjectCommands(pending.Commands))
+	if err := config.CheckProjectGrantAllowed(cwd, dataDir); err != nil {
+		fmt.Fprintf(out, "%v\nStarting without them.\n", err)
+		return nil
+	}
 	yes, err := Confirm(cmd.InOrStdin(), out, "Allow them for this project? [y/N] (N starts without them): ")
 	if err != nil || !yes {
 		return err
 	}
-	return config.ApproveProjectCommands(cwd, pending.Commands)
+	return config.ApproveProjectCommands(cwd, dataDir, pending.Commands)
 }
 
 // EarlyProjectConsentGate runs the gate before the command changes directory

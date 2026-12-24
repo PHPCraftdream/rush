@@ -421,7 +421,7 @@ func (s *ConfigStore) persistConsent(path []string, value any) {
 	if len(keys) == 0 {
 		return
 	}
-	if err := approveCommands(s.workingDir, keys); err != nil {
+	if err := approveCommands(s.workingDir, s.loadSnapshot().workspacePath, keys); err != nil {
 		slog.Warn("Cannot record consent; rush will ask again", "error", err)
 	}
 }

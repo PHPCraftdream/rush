@@ -25,6 +25,9 @@ consent in the global data directory; a new or changed command needs it again.
 Linked git worktrees share the consent of their main checkout. Global config
 needs no consent.
 
+While a settings lock is set (rush lock), allowing needs the settings password
+in --password, with or without --yes.
+
 Consent covers the command as written, not the scripts it starts.`,
 		Example: `
 # Review and allow, on a terminal
@@ -32,6 +35,9 @@ rush trust
 
 # Allow without a prompt, after reviewing the files
 rush trust --yes --cwd ./project
+
+# While settings are locked
+rush trust --password <password>
 `,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -50,6 +56,9 @@ rush trust --yes --cwd ./project
 				return nil
 			}
 			fmt.Fprintf(out, "This project's config files ask for:\n%s", config.ListProjectCommands(pending))
+			if err := config.CheckProjectGrantAllowed(cwd, dataDir); err != nil {
+				return err
+			}
 			if yes, _ := cmd.Flags().GetBool("yes"); !yes {
 				if !stdinIsTerminal() {
 					return errors.New("nothing allowed: non-interactive consent requires --yes")
@@ -62,7 +71,7 @@ rush trust --yes --cwd ./project
 					return errors.New("nothing allowed")
 				}
 			}
-			if err := config.ApproveProjectCommands(cwd, pending); err != nil {
+			if err := config.ApproveProjectCommands(cwd, dataDir, pending); err != nil {
 				return fmt.Errorf("record consent: %w", err)
 			}
 			fmt.Fprintf(out, "Allowed %d command(s).\n", len(pending))

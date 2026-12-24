@@ -409,6 +409,10 @@ func (s *Store) approveMCPFields(files *LockedFiles, path, name string, keys []s
 	for _, key := range keys {
 		switch key {
 		case "type", "command", "args", "env", "url", "headers":
+			// This runs before the write: trust nothing the settings lock refuses.
+			if _, err := s.port.SettingsGuard().GuardWrite(path, files.MCPData(path), []string{MCPContainerName(path)}, SettingsAuthorityGuarded); err != nil {
+				return
+			}
 			s.port.ApproveMCPEntry(files.MCPData(path), name)
 			return
 		}
