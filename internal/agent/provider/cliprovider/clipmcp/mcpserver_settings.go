@@ -7,11 +7,14 @@ package clipmcp
 // parallel rush runs.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -37,6 +40,42 @@ func acquireMCPConfigLock(lockPath string) (*filelock.FileLock, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), mcpConfigLockTimeout)
 	defer cancel()
 	return filelock.AcquireFileLockContext(ctx, lockPath)
+}
+
+// readCLISettings reads a qwen or gemini settings file. Only a missing or blank
+// file is empty; anything else that is not a JSON object is an error, so the
+// user's file is never overwritten. mode is the file's own, or 0600 for a new
+// one: it holds the bridge token.
+func readCLISettings(path string) (map[string]any, os.FileMode, error) {
+	settings := map[string]any{}
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return settings, 0o600, nil
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("cliprovider: stat %s: %w", path, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("cliprovider: read %s: %w", path, err)
+	}
+	// Windows editors may prepend a byte order mark.
+	data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+	if len(data) == 0 {
+		return settings, info.Mode().Perm(), nil
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return nil, 0, fmt.Errorf("cliprovider: %s is not plain JSON, left untouched: %w", path, err)
+	}
+	if settings == nil {
+		settings = map[string]any{}
+	}
+	if servers := settings["mcpServers"]; servers != nil {
+		if _, ok := servers.(map[string]any); !ok {
+			return nil, 0, fmt.Errorf("cliprovider: mcpServers in %s is not an object, left untouched", path)
+		}
+	}
+	return settings, info.Mode().Perm(), nil
 }
 
 // ── qwen MCP registration ─────────────────────────────────────────────────────
@@ -115,7 +154,7 @@ func RegisterQwenMCP(serverName, addr, token string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("cliprovider: mkdir qwen settings dir: %w", err)
 	}
 	lock, err := acquireMCPConfigLock(path + ".lock")
@@ -123,12 +162,9 @@ func RegisterQwenMCP(serverName, addr, token string) error {
 		return fmt.Errorf("cliprovider: lock qwen settings: %w", err)
 	}
 	defer lock.Release()
-	var settings map[string]any
-	if data, rerr := os.ReadFile(path); rerr == nil {
-		_ = json.Unmarshal(data, &settings)
-	}
-	if settings == nil {
-		settings = map[string]any{}
+	settings, mode, err := readCLISettings(path)
+	if err != nil {
+		return err
 	}
 	mcpServers, _ := settings["mcpServers"].(map[string]any)
 	if mcpServers == nil {
@@ -146,7 +182,7 @@ func RegisterQwenMCP(serverName, addr, token string) error {
 		return err
 	}
 	slog.Info("cliprovider: registered qwen MCP server", "name", serverName, "addr", addr)
-	return fsext.AtomicWriteFile(path, data, 0o644)
+	return fsext.AtomicWriteFile(path, data, mode)
 }
 
 // deregisterQwenMCP removes the rush MCP entry from ~/.qwen/settings.json,
@@ -168,12 +204,8 @@ func DeregisterQwenMCP(serverName, expectedAddr string) {
 		return
 	}
 	defer lock.Release()
-	data, err := os.ReadFile(path)
+	settings, mode, err := readCLISettings(path)
 	if err != nil {
-		return
-	}
-	var settings map[string]any
-	if json.Unmarshal(data, &settings) != nil {
 		return
 	}
 	mcpServers, _ := settings["mcpServers"].(map[string]any)
@@ -194,10 +226,11 @@ func DeregisterQwenMCP(serverName, expectedAddr string) {
 	} else {
 		settings["mcpServers"] = mcpServers
 	}
-	if data, err = json.MarshalIndent(settings, "", "  "); err != nil {
+	data, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
 		return
 	}
-	_ = fsext.AtomicWriteFile(path, data, 0o644)
+	_ = fsext.AtomicWriteFile(path, data, mode)
 	slog.Info("cliprovider: deregistered qwen MCP server", "name", serverName)
 }
 
@@ -257,7 +290,7 @@ func RegisterGeminiMCP(serverName, addr, token string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	lock, err := acquireMCPConfigLock(path + ".lock")
@@ -265,12 +298,9 @@ func RegisterGeminiMCP(serverName, addr, token string) error {
 		return fmt.Errorf("cliprovider: lock gemini settings: %w", err)
 	}
 	defer lock.Release()
-	var settings map[string]any
-	if data, rerr := os.ReadFile(path); rerr == nil {
-		_ = json.Unmarshal(data, &settings)
-	}
-	if settings == nil {
-		settings = map[string]any{}
+	settings, mode, err := readCLISettings(path)
+	if err != nil {
+		return err
 	}
 	mcpServers, _ := settings["mcpServers"].(map[string]any)
 	if mcpServers == nil {
@@ -290,7 +320,7 @@ func RegisterGeminiMCP(serverName, addr, token string) error {
 		return err
 	}
 	slog.Info("cliprovider: registered gemini MCP server", "name", serverName, "addr", addr)
-	return fsext.AtomicWriteFile(path, data, 0o644)
+	return fsext.AtomicWriteFile(path, data, mode)
 }
 
 // deregisterGeminiMCP removes the rush MCP entry from
@@ -310,12 +340,8 @@ func DeregisterGeminiMCP(serverName, expectedAddr string) {
 		return
 	}
 	defer lock.Release()
-	data, err := os.ReadFile(path)
+	settings, mode, err := readCLISettings(path)
 	if err != nil {
-		return
-	}
-	var settings map[string]any
-	if json.Unmarshal(data, &settings) != nil {
 		return
 	}
 	mcpServers, _ := settings["mcpServers"].(map[string]any)
@@ -336,9 +362,10 @@ func DeregisterGeminiMCP(serverName, expectedAddr string) {
 	} else {
 		settings["mcpServers"] = mcpServers
 	}
-	if data, err = json.MarshalIndent(settings, "", "  "); err != nil {
+	data, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
 		return
 	}
-	_ = fsext.AtomicWriteFile(path, data, 0o644)
+	_ = fsext.AtomicWriteFile(path, data, mode)
 	slog.Info("cliprovider: deregistered gemini MCP server", "name", serverName)
 }

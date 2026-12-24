@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: running a `cli-qwen` or `cli-gemini-*` model no longer replaces a `settings.json` it cannot read as plain JSON (a comment, a trailing comma, a sharing violation) with only rush's MCP entry: the turn fails with the reason and the file stays as it was. A new file is created `0600`, an existing one keeps its mode.
+
+- Security: `rush serve` WebSocket no longer auto-approves tool calls for API tokens that may not auto-approve (`ask`, `readonly`): commands that start or steer agent work are refused, and session create and fork arm nothing. A session-pinned token can no longer act on another session through a case variant or duplicate `sessionID` key.
+
+- Security: with `permissions.run.restrict`, a write scope, or an API run with an `ask` or `readonly` token, `codex`, `gemini` and `qwen` CLI models are refused before they start, because their own shell and file tools never reach rush. `claude` CLI models then ignore the MCP servers of their own settings and, except for a write scope alone, run without their built-in tools.
+
+- Security: commands with backslash escapes, brace expansions or character classes are no longer treated as read-only or matched by `allow_bash`; `run_command` quotes the program name before matching; a model-supplied `working_dir` can no longer lift the git-write ban of a linked-worktree run; the ban now sees git inside loops, conditions, groups and after `&`, and also covers `switch`, `update-index`, `read-tree` and `checkout-index`.
+
 - `rush web`: when a sub-agent of a chat session asks a question, the step is stored and frees its execution slot, and the Batches tab offers an answer form (the tab counts the questions). The chat model can still answer it too; the first stored answer wins. A restart ends such a step as interrupted, and an unanswered question fails it after 24 hours. As under `rush serve`, the question must be alone in its step and the sub-agent must have no running work of its own.
 
 - `rush serve` now pauses a REST batch on a sub-agent's question instead of holding its execution slot, and adds `GET /batches/{root}/questions`, `POST .../answer-exact` and its status read. Breaking: the text-only `.../answer` route, now deprecated, answers `428` for a stored question, so answer it on `answer-exact`; it still delivers to a question held in a sub-agent's running turn. `rush api batch answer` takes `--token --sequence --route-revision` and needs them for a stored question; `--json` prints the server's `delivered`. A server restart does not survive such a batch: it ends as interrupted. See `docs/api/batches.md`.

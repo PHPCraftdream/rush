@@ -295,7 +295,7 @@ var safeNoArgCommands = map[string]struct{}{
 // command and option is explicitly classified; unknown forms require a
 // permission request.
 func IsSafeReadOnlyCommand(command string) bool {
-	args, ok := shell.ParseSimpleCommand(command)
+	args, ok := shell.ParseVerbatimCommand(command)
 	if !ok {
 		return false
 	}
