@@ -365,6 +365,10 @@ func (s *Store) mutateMCPWithMode(operation string, scope Scope, oldName, newNam
 				return err
 			}
 			writeErr := s.writeMCPFileChanges(files, &audit, authority)
+			// The operator supplied this definition; a toggle keeps the file's.
+			if (operation == "add" || operation == "replace") && (writeErr == nil || MCPCommitWasReconciled(writeErr)) {
+				s.port.ApproveMCPEntry(files.MCPData(path), newName)
+			}
 			after, err := s.EvaluateMCPFiles(files)
 			if err != nil {
 				return err
@@ -398,6 +402,17 @@ func (s *Store) mutateMCPWithMode(operation string, scope Scope, oldName, newNam
 		return MCPMutationResult{}, err
 	}
 	return result, err
+}
+
+// approveMCPFields admits the edited entry when the edit names its process.
+func (s *Store) approveMCPFields(files *LockedFiles, path, name string, keys []string) {
+	for _, key := range keys {
+		switch key {
+		case "type", "command", "args", "env":
+			s.port.ApproveMCPEntry(files.MCPData(path), name)
+			return
+		}
+	}
 }
 
 func validateMCPMutation(operation string, scope Scope, oldName, newName string, oldOK bool, oldOrigin MCPOrigin, configs map[string]MCPConfig) error {
@@ -443,7 +458,7 @@ func (s *Store) PrepareMCPFileMutation(files *LockedFiles, path, operation, oldN
 func (s *Store) EvaluateMCPFiles(files *LockedFiles) (Evaluation, error) {
 	paths := s.orderedMCPPaths()
 	externalPaths := uniqueMCPPaths(docread.McpJSONCandidatePaths(s.port.WorkingDir()))
-	input := make([][]byte, 0, len(paths))
+	var inputDocs []int // rushDocuments that take part in the merge
 	fingerprints := make(map[string]docread.Fingerprint, len(paths)+len(externalPaths))
 	origins := make(map[string]MCPOrigin)
 	rushDocuments := make([]docread.StableConfigDocument, 0, len(paths))
@@ -473,11 +488,17 @@ func (s *Store) EvaluateMCPFiles(files *LockedFiles) (Evaluation, error) {
 					return Evaluation{}, fmt.Errorf("invalid MCP configuration in config file %s: %w", path, err)
 				}
 				if !duplicate {
-					input = append(input, data)
+					inputDocs = append(inputDocs, len(rushDocuments)-1)
 				}
 				EntryOrigins(origins, path, s.workspacePathValue(), s.port.GlobalDataPath(), s.systemConfigPathValue(), data)
 			}
 		}
+	}
+	// The result is published past a reload, so it gets the reload's hold.
+	screened := s.port.ScreenProjectDocuments(rushDocuments)
+	input := make([][]byte, 0, len(inputDocs))
+	for _, i := range inputDocs {
+		input = append(input, screened[i].Data)
 	}
 	cfg, err := cfgmerge.LoadFromBytes(input)
 	if err != nil {
@@ -514,7 +535,7 @@ func (s *Store) EvaluateMCPFiles(files *LockedFiles) (Evaluation, error) {
 			}
 			seenExternalRecords[record.Key] = struct{}{}
 		}
-		external, err := docread.LoadMCPJSONBytes(data)
+		external, err := docread.LoadMCPJSONBytes(s.port.ScreenProjectDocuments([]docread.StableConfigDocument{document})[0].Data)
 		if err != nil {
 			return Evaluation{}, err
 		}

@@ -12,7 +12,7 @@ import (
 )
 
 func TestConfigStoreExternalMCPDisabledOverlayPreservesDefinitionAcrossReloadAndRestart(t *testing.T) {
-	store, root := isolatedMCPConfigStore(t)
+	_, root := isolatedMCPConfigStore(t)
 	name := `literal.foo\bar#*?`
 	external := map[string]any{
 		"mcpServers": map[string]any{
@@ -45,7 +45,9 @@ func TestConfigStoreExternalMCPDisabledOverlayPreservesDefinitionAcrossReloadAnd
 		require.Equal(t, 60, mcpConfig.Timeout)
 	}
 
-	require.NoError(t, store.ReloadFromDisk(context.Background()))
+	// A server added to a project file applies after a restart, not on reload.
+	store, err := Init(root, root, false)
+	require.NoError(t, err)
 	assertExternalMCPDefinition(false, store)
 	for _, disabled := range []bool{true, false} {
 		require.NoError(t, store.PersistMCPDisabledOverride(ScopeWorkspace, name, disabled))

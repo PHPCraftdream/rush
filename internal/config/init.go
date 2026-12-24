@@ -19,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/io/cfghooks"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
+	cfgmerge "github.com/PHPCraftdream/rush/internal/config/model/merge"
 	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
@@ -651,6 +652,25 @@ func ResolveWorktreePublishPolicy() (*WorktreePublishOptions, error) {
 		return nil, err
 	}
 	return cfg.Options.Worktree.Publish, nil
+}
+
+// applyGlobalFloor applies the floor of the global documents.
+func applyGlobalFloor(cfg *Config, documents []stableConfigDocument, globalPaths []string) error {
+	var globals [][]byte
+	projects := map[string][]byte{}
+	for _, doc := range documents {
+		isGlobal := slices.ContainsFunc(globalPaths, func(p string) bool {
+			return docread.NormalizeDiscoveryPath(p) == docread.NormalizeDiscoveryPath(doc.Path)
+		})
+		switch {
+		case !doc.Present:
+		case isGlobal:
+			globals = append(globals, doc.Data)
+		default:
+			projects[doc.Path] = doc.Data
+		}
+	}
+	return cfgmerge.ApplyGlobalFloor(cfg, globals, projects)
 }
 
 // rejectNonGlobalWorktreePublish refuses options.worktree.publish in

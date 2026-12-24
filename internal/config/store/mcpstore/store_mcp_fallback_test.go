@@ -83,6 +83,12 @@ func (p *fallbackTestPort) NoteInitialLoadWrite(path string, data []byte) {
 func (p *fallbackTestPort) SettingsGuard() *settings.Store { return settings.NewStore(nil) }
 func (p *fallbackTestPort) CommitDiskWrite()               { p.unexpected("CommitDiskWrite") }
 
+func (p *fallbackTestPort) ScreenProjectDocuments(docs []docread.StableConfigDocument) []docread.StableConfigDocument {
+	return docs
+}
+
+func (p *fallbackTestPort) ApproveMCPEntry([]byte, string) { p.unexpected("ApproveMCPEntry") }
+
 func newFallbackLockedFiles() *LockedFiles {
 	return &LockedFiles{
 		Data:         make(map[string][]byte),

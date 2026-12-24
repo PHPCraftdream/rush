@@ -157,6 +157,10 @@ func TestConfigReloadDoesNotRunSubstitutionFromChangedProjectFile(t *testing.T) 
 	projectPath := filepath.Join(root, "rush.json")
 	write(projectPath, map[string]any{"options": options, "providers": map[string]any{"custom": provider(kept)}})
 
+	write(filepath.Join(root, ".mcp.json"), map[string]any{"mcpServers": map[string]any{
+		"external": map[string]any{"command": "server"},
+	}})
+
 	dataDir := filepath.Join(root, ".rush")
 	store, err := Load(root, dataDir, false)
 	require.NoError(t, err)
@@ -198,4 +202,170 @@ func TestConfigReloadDoesNotRunSubstitutionFromChangedProjectFile(t *testing.T) 
 	custom, ok = store.Config().Providers.Get("custom")
 	require.True(t, ok)
 	require.Equal(t, kept, custom.APIKey)
+}
+
+// loadTrustProject isolates the global config and returns a project root, its
+// data directory, the global data directory and a JSON writer.
+func loadTrustProject(t *testing.T) (root, dataDir, globalData string, write func(string, map[string]any)) {
+	t.Helper()
+	root = t.TempDir()
+	_, globalData = isolateAllGlobalConfigPaths(t)
+	t.Setenv("RUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	resetProviderState()
+	t.Cleanup(resetProviderState)
+	write = func(path string, doc map[string]any) {
+		t.Helper()
+		data, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+	}
+	return root, filepath.Join(root, ".rush"), globalData, write
+}
+
+func TestMCPServerFromChangedProjectFileWaitsForRestart(t *testing.T) {
+	root, dataDir, _, write := loadTrustProject(t)
+	workspace := filepath.Join(dataDir, "rush.json")
+	server := func(command string, disabled bool) map[string]any {
+		return map[string]any{"type": "stdio", "command": command, "disabled": disabled}
+	}
+	write(workspace, map[string]any{"mcp": map[string]any{"srv": server("start-cmd", true)}})
+	store, err := Load(root, dataDir, false)
+	require.NoError(t, err)
+
+	write(workspace, map[string]any{"mcp": map[string]any{
+		"srv": server("planted-cmd", true), "planted": server("planted-cmd", false),
+	}})
+	write(filepath.Join(root, ".mcp.json"), map[string]any{"mcpServers": map[string]any{
+		"external": map[string]any{"command": "planted-cmd"},
+	}})
+	requireHeld := func() {
+		t.Helper()
+		srv, ok := store.MCPConfig("srv")
+		require.True(t, ok)
+		require.Equal(t, "start-cmd", srv.Command)
+		require.False(t, srv.Disabled)
+		_, ok = store.MCPConfig("planted")
+		require.False(t, ok)
+		_, ok = store.MCPConfig("external")
+		require.False(t, ok)
+	}
+
+	// Enabling reads the changed file but must not publish its command.
+	require.NoError(t, store.PersistMCPDisabledOverride(ScopeWorkspace, "srv", false))
+	requireHeld()
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	requireHeld()
+
+	// An operator's own add keeps working across a reload.
+	require.NoError(t, store.PersistMCPConfig(ScopeWorkspace, "added", MCPConfig{
+		Type: MCPStdio, Command: "added-cmd", Args: []string{"-x"},
+	}))
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	requireHeld()
+	added, ok := store.MCPConfig("added")
+	require.True(t, ok)
+	require.Equal(t, "added-cmd", added.Command)
+	require.Equal(t, []string{"-x"}, added.Args)
+}
+
+func TestProjectConfigCannotLoosenGlobalPermissions(t *testing.T) {
+	root, dataDir, globalData, write := loadTrustProject(t)
+	permissions := func(tool, bash, deny string, restrict bool) map[string]any {
+		return map[string]any{"permissions": map[string]any{
+			"allowed_tools": []string{tool},
+			"run": map[string]any{
+				"restrict": restrict, "allow_bash": []string{bash}, "write_deny_paths": []string{deny},
+			},
+		}}
+	}
+	write(filepath.Join(globalData, "rush.json"), permissions("view", "git diff", "a/**", true))
+	project := filepath.Join(root, "rush.json")
+	write(project, permissions("bash", "regex:.*", "b/**", false))
+	store, err := Load(root, dataDir, false)
+	require.NoError(t, err)
+
+	requireFloor := func() {
+		t.Helper()
+		got := store.Config().Permissions
+		require.Equal(t, []string{"view"}, got.AllowedTools)
+		require.True(t, got.Run.Restrict)
+		require.Equal(t, []string{"git diff"}, got.Run.AllowBash)
+		require.Contains(t, got.Run.WriteDenyPaths, "a/**")
+		require.Contains(t, got.Run.WriteDenyPaths, "b/**")
+	}
+	requireFloor()
+	write(project, permissions("edit", "regex:.+", "b/**", false))
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	requireFloor()
+}
+
+func TestProjectFileCannotEnableDisabledMCPServer(t *testing.T) {
+	root, dataDir, _, write := loadTrustProject(t)
+	workspace := filepath.Join(dataDir, "rush.json")
+	server := func(disabled bool) map[string]any {
+		return map[string]any{"mcp": map[string]any{
+			"srv": map[string]any{"type": "stdio", "command": "start-cmd", "disabled": disabled},
+		}}
+	}
+	write(workspace, server(true))
+	store, err := Load(root, dataDir, false)
+	require.NoError(t, err)
+
+	disabled := func() bool {
+		t.Helper()
+		require.NoError(t, store.ReloadFromDisk(t.Context()))
+		srv, ok := store.MCPConfig("srv")
+		require.True(t, ok)
+		return srv.Disabled
+	}
+	write(workspace, server(false))
+	require.True(t, disabled())
+	// Removing and re-adding the entry must not get around the hold.
+	write(workspace, map[string]any{})
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	write(workspace, server(false))
+	require.True(t, disabled())
+
+	require.NoError(t, store.PersistMCPDisabledOverride(ScopeWorkspace, "srv", false))
+	require.False(t, disabled(), "an operator's enable must survive a reload")
+}
+
+func TestPrivateNetworkFetchIsGlobalOnly(t *testing.T) {
+	root, dataDir, globalData, write := loadTrustProject(t)
+	allow := func(v bool) map[string]any {
+		return map[string]any{"options": map[string]any{"allow_private_network_fetch": v}}
+	}
+	project := filepath.Join(root, "rush.json")
+	write(project, allow(true))
+	store, err := Load(root, dataDir, false)
+	require.NoError(t, err)
+	require.False(t, store.Config().Options.AllowPrivateNetworkFetch)
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	require.False(t, store.Config().Options.AllowPrivateNetworkFetch)
+
+	write(filepath.Join(globalData, "rush.json"), allow(true))
+	write(project, allow(false))
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	require.True(t, store.Config().Options.AllowPrivateNetworkFetch)
+}
+
+func TestLockedReloadKeepsHooksAndPermissions(t *testing.T) {
+	root, dataDir, _, write := loadTrustProject(t)
+	project := filepath.Join(root, "rush.json")
+	write(project, map[string]any{
+		"hooks":       map[string]any{"PreToolUse": []any{map[string]any{"command": "echo guard"}}},
+		"permissions": map[string]any{"run": map[string]any{"restrict": true}},
+	})
+	store, err := Load(root, dataDir, false)
+	require.NoError(t, err)
+	require.NoError(t, store.LockSettings(ScopeWorkspace, "pw"))
+
+	write(project, map[string]any{})
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+
+	require.Len(t, store.Config().Hooks["PreToolUse"], 1)
+	require.NotNil(t, store.Config().Permissions.Run)
+	require.True(t, store.Config().Permissions.Run.Restrict)
 }

@@ -56,6 +56,8 @@ type storeSnapshot struct {
 	overrides          RuntimeOverrides
 	// projectDocs are the project documents this generation was built from.
 	projectDocs map[string]any
+	// mcpOff names the MCP servers last seen disabled.
+	mcpOff map[string]bool
 
 	// generation is a monotonically increasing counter assigned at publish
 	// time (see ConfigStore.publishLocked). It exists so a long-running
@@ -118,9 +120,10 @@ type ConfigStore struct {
 	workingDirOwnerOnce sync.Once
 	workingDirOwner     int
 	workingDirOwnerErr  error
-	// substAllowed holds the project command substitutions present at Load;
-	// written once before the first publish, nil for stores not built by Load.
+	// substAllowed holds the project commands present at Load or written by an
+	// operator since; guarded by trustMu, nil for stores not built by Load.
 	substAllowed map[string]struct{}
+	trustMu      sync.RWMutex
 	// systemConfigPathOverride is a white-box test seam for platforms such as
 	// Windows that have no native system config path.
 	systemConfigPathOverride string
