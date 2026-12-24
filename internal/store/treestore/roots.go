@@ -2,6 +2,7 @@ package treestore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -114,4 +115,87 @@ func (s *Store) treeRoots(ctx context.Context) ([]string, error) {
 		roots = append(roots, id)
 	}
 	return roots, rows.Err()
+}
+
+// SessionSummary is the registry copy of a session without parent.
+type SessionSummary struct {
+	SessionID     string
+	WorkspaceRoot string
+	UpdatedAt     int64
+	ActiveAt      int64   // newest update of the delegation subtree
+	Spent         float64 // own cost summed over that subtree
+	Row           []byte  // the session, encoded by the SummaryFunc
+}
+
+// TreeSummary is a summary that can be believed: no writer marks the tree.
+type TreeSummary struct {
+	TreeID   string
+	Work     WorkBits
+	Sessions []SessionSummary
+}
+
+// Summaries returns the trusted summaries of the resident trees and the trees
+// that have to be opened instead.
+func (s *Store) Summaries(ctx context.Context) (trusted []TreeSummary, open []string, err error) {
+	if !s.Reserving() {
+		return nil, nil, nil
+	}
+	if s.unavailable != nil {
+		return nil, nil, s.unavailable
+	}
+	if s.readOnly {
+		// An observer does not migrate: an older registry has no summaries.
+		var tables int
+		if err := s.registry.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+			AND name IN ('tree_summaries', 'session_summaries', 'tree_dirty')`).Scan(&tables); err != nil {
+			return nil, nil, err
+		}
+		if tables != 3 {
+			open, err = s.treeRoots(ctx)
+			return nil, open, err
+		}
+	}
+	// One statement, so marks and rows belong to the same moment.
+	rows, err := s.registry.QueryContext(ctx, `SELECT t.tree_id, m.work,
+			EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = t.tree_id),
+			r.session_id, r.workspace_root, r.updated_at, r.active_at, r.spent, r."row"
+		FROM trees t
+		LEFT JOIN tree_summaries m ON m.tree_id = t.tree_id AND m.format = ?
+		LEFT JOIN session_summaries r ON r.tree_id = m.tree_id
+		WHERE t.residency = ? ORDER BY t.tree_id, r.session_id`, summaryFormat, ResidencyTree)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	last := ""
+	for rows.Next() {
+		var treeID string
+		var work, updated, active sql.NullInt64
+		var dirty bool
+		var id, workspace sql.NullString
+		var spent sql.NullFloat64
+		var row []byte
+		if err := rows.Scan(&treeID, &work, &dirty, &id, &workspace, &updated, &active, &spent, &row); err != nil {
+			return nil, nil, err
+		}
+		first := treeID != last
+		last = treeID
+		if dirty || !work.Valid {
+			if first {
+				open = append(open, treeID)
+			}
+			continue
+		}
+		if first {
+			trusted = append(trusted, TreeSummary{TreeID: treeID, Work: WorkBits(work.Int64)})
+		}
+		if id.Valid {
+			tree := &trusted[len(trusted)-1]
+			tree.Sessions = append(tree.Sessions, SessionSummary{
+				SessionID: id.String, WorkspaceRoot: workspace.String,
+				UpdatedAt: updated.Int64, ActiveAt: active.Int64, Spent: spent.Float64, Row: row,
+			})
+		}
+	}
+	return trusted, open, rows.Err()
 }

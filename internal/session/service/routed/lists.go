@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 
@@ -84,6 +86,35 @@ func (s *Service) addTrees(ctx context.Context, out []coresession.Session, list 
 	}
 	slices.SortStableFunc(out, func(a, b coresession.Session) int { return cmp.Compare(b.UpdatedAt, a.UpdatedAt) })
 	return out, err
+}
+
+// summarize builds the registry rows of one tree for the tree store.
+func (s *Service) summarize(ctx context.Context, conns treestore.Conns) ([]treestore.SessionSummary, error) {
+	t := coresession.OnHandles(s.store, conns.Write, conns.Read).(store)
+	roots, err := t.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]treestore.SessionSummary, 0, len(roots))
+	for _, root := range roots {
+		active, err := t.SubtreeUpdatedAt(ctx, root.ID)
+		if err != nil {
+			return nil, err
+		}
+		spent, err := t.SubtreeSpent(ctx, root.ID)
+		if err != nil {
+			return nil, err
+		}
+		row, err := json.Marshal(root)
+		if err != nil {
+			return nil, fmt.Errorf("encode session %q: %w", root.ID, err)
+		}
+		out = append(out, treestore.SessionSummary{
+			SessionID: root.ID, WorkspaceRoot: root.WorkspaceRoot,
+			UpdatedAt: root.UpdatedAt, ActiveAt: active, Spent: spent, Row: row,
+		})
+	}
+	return out, nil
 }
 
 // ReadableSessions drops from ids the tree sessions whose database cannot be

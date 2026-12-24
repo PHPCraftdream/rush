@@ -94,16 +94,30 @@
 | `tree_dirty` | `tree_id`, `writer_id`, PK по обоим | этот процесс может писать в дерево |
 
 - `row` — копия всей строки: web отдаёт `Session` целиком, и выборка колонок стёрла бы у клиента todos и модели. `format` — число в сборке; чужой формат — сводки нет.
-- `active_at` и `spent` считаются теми же запросами, что `GetSubtreeUpdatedAt` и `GetSubtreeSpent`. Бюджет = `max(spent − cost_base, 0)`. Что `cost_parent_id` никогда не выходит за дерево, **не проверено**.
-- Признаки `work` обязаны быть не уже всех запросов фактов (`app/appbatch`, `app_accessors.go`, условия фоновых проходов): лишний бит стоит одного открытия, пропущенный даёт ложное «покой» или пропущенный срок. Точные условия по каждому биту дорожка выписывает до кода; здесь они **не проверены**.
+- `active_at` и `spent` считаются теми же запросами, что `GetSubtreeUpdatedAt` и `GetSubtreeSpent`. Бюджет = `max(spent − cost_base, 0)`. `cost_parent_id` за дерево не выходит: его ставят только два создания дочерней сессии (`session/service/finalization_compat.go`), равным родителю, а `routed.createChild` пишет ребёнка в базу родителя; у форка он пуст.
+- Признаки `work` обязаны быть не уже всех запросов фактов (`app/appbatch`, `app_accessors.go`, условия фоновых проходов): лишний бит стоит одного открытия, пропущенный даёт ложное «покой» или пропущенный срок.
+
+Условия битов (`workBitsSQL` в `store/treestore/work.go`; выписаны по запросам читателей, каждое не уже их):
+
+| Бит | Есть хотя бы одна строка | Кого покрывает |
+|---|---|---|
+| `driver` | `session_drivers`, любая | `ListSessionDrivers` |
+| `debt` | `batch_nodes` с `notice_selected = 1`, `delivery != 'void'` и (`delivery = 'pending'` или `wake = 1 AND reacted = 0`); либо `session_notices` с тем же условием на `delivery`/`wake`/`reacted` | `batchDebtNodesVoidAwareSQL`, `BatchOutboxDebtNotices`, `SessionNoticeDebtOwners`, `ListPendingSessionNoticesForOwner` |
+| `batch_live` | `batch_nodes.state IN ('pending','starting','running','cancelling')`; корень с `announced = 0 AND origin_cli = 0`; `batch_control_requests.status = 'pending'`; `batch_adoptions.state IN ('claimed','imported')` | `BatchLiveNodesForOwners`, `ListLiveBatchRootsForHost`, `batchTimeoutCheckinSelect`, `BatchRecoveryRoots`, `dueQuestionsSQL`, `ListExpiredHandoffs` |
+| `batch_done` | `batch_nodes`, любая | `BatchRetentionRoots`, `BatchCLIFind`, `BatchCLIIdentities` |
+| `question` | `batch_questions.phase IN ('waiting_for_answer','answered')`; `batch_answers.consumed_message_id IS NULL`; `session_notices` вида `child_question` с условием `debt` | `openSettledSQL`, вопросы ребёнка (`PendingChildQuestions`), retention |
+| `wake` | `wake_schedules.state = 'active'` | `ListOpenOnceWakeSchedulesForOwners`, `hasActive` |
+| `queue` | `session_run_queue.status IN ('pending','leased')`; `orphan_call_outbox.status IN ('pending','processing')`; `pending_injects`, любая | насос очереди и outbox |
+
+Незавершённые ответы в биты не входят: у них указатель `tree_work` (`WorkTurn`), и в факты активности они не идут.
 
 ### 3.2 Кто и когда пишет
 
 1. **Пометка.** `Open` записываемого `Store` до выдачи соединения добавляет `tree_dirty` (один раз на открытие в пуле). Read-only `Store` не помечает и не сводит.
-2. **`writer_id`.** UUID на `Store`; пока `Store` жив, он держит файловый замок `trees/writers/<id>.lock` (`kit/fs/filelock`). Замок взять удалось или файла нет — писатель мёртв.
+2. **`writer_id`.** UUID на `Store`; пока `Store` жив, он держит файловый замок `trees/writer-<id>.lock` (файл, не папка: каждая папка в `trees/` — это дерево) (`kit/fs/filelock`). Замок взять удалось или файла нет — писатель мёртв.
 3. **Сведение.** Перед закрытием соединений дерева (вытеснение, `Close`, `forceClose`, простой дольше минуты в фоновом проходе): прочитать дерево, записать `tree_summaries` и `session_summaries`, снять свою пометку — одной транзакцией реестра. Не вышло — пометка остаётся.
 4. **Замок.** Пометка и сведение идут под новым `trees/<hash>/summary.lock`. `work.lock` брать нельзя: `WithWork` держит его и внутри берёт аренду (`work.go:31-47`) — самоблокировка. Порядок: `work.lock` → `summary.lock` → `s.mu`. Сведение не выполняется под `s.mu` (сегодня `closeIdleLocked` вызывается под ним, `pool.go`, — это придётся разделить).
-5. **Содержимое** считает функция, которую `routed.Wrap` передаёт в `treestore` (там есть тип `Session`; `treestore` его импортировать не может). Что все пишущие процессы проходят через `Wrap`, **не проверено**: без функции `Store` обязан пометку не снимать.
+5. **Содержимое** считает функция, которую `routed.Wrap` передаёт в `treestore` (там есть тип `Session`; `treestore` его импортировать не может). Не все пишущие процессы проходят через `Wrap`: офлайновые `rush batch …` открывают записываемый `Store` без него (`serve/cmd/admin/serverctl/queuecmd/batch_questions.go`, `batchStores`). Поэтому без функции `Store` пометку не снимает: она остаётся мёртвой и снимается восстановлением.
 
 Пометка на уровне соединения, а не `Route`/`RouteRead`, потому что читающие пути тоже берут `Route` (`batch_live.go:28,83`, `lists.go:110`), а `EachTreeWriter` отдаёт писателя всем.
 
@@ -122,7 +136,7 @@
 
 **Путь восстановления:** `treestore.RepairSummaries(ctx, budget)` — берёт деревья с пометкой мёртвого писателя и деревья без сводки, по одному под `summary.lock`, сводит, снимает мёртвые пометки. Вызывается в фоновом проходе (60 с) и на старте записываемого `App`, с бюджетом и по кругу, как `ReadTreesAfter`. Read-only читатель ничего не чинит: он просто открывает такое дерево.
 
-Не покрыто: отключение питания, при котором пометка реестра потерялась, а фиксация дерева в другом файле сохранилась. Значение `synchronous` у этих файлов **не проверено**; если не `FULL`, реестру поставить `FULL` (записи в него редки).
+Не покрыто: отключение питания, при котором пометка реестра потерялась, а фиксация дерева в другом файле сохранилась. Общее значение `synchronous` — `NORMAL` (`store/db/migrater/migrate_policy.go`), поэтому реестру ставится `FULL`. Остаётся обратный случай: сводка в реестре пережила, а фиксация дерева нет; его лечит `reindex`.
 
 ## 4. Чтение
 
