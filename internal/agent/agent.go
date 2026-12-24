@@ -26,6 +26,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
@@ -594,6 +595,17 @@ func (a *sessionAgent) Model() Model {
 // provider media workarounds, context-window trimming, and input sanitisation.
 func (a *sessionAgent) getCacheControlOptions() fantasy.ProviderOptions {
 	return (sessionprompt.PromptComponent{}).GetCacheControlOptions()
+}
+
+// rememberPrefix keeps this request's prefix for compaction (explicit cache only).
+func (a *sessionAgent) rememberPrefix(call SessionAgentCall, model Model, sent fantasy.PrepareStepResult) {
+	marker := a.getCacheControlOptions()
+	if model.Model == nil {
+		return
+	}
+	if _, ok := marker[model.Model.Provider()]; ok {
+		a.turnBudget.RememberPrefix(call.SessionID, promptcache.CapturePrefix(model.ModelCfg.Provider, model.ModelCfg.Model, sent.Messages, sent.Tools, call.ProviderOptions, marker))
+	}
 }
 
 func (a *sessionAgent) createUserMessage(ctx context.Context, call SessionAgentCall) (message.Message, error) {

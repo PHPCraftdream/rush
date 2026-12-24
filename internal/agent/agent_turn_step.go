@@ -224,7 +224,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	ts.cacheDiagnostic = promptcache.PreparedCacheDiagnostic(prepared.Messages, prepared.Tools)
 	ts.cachePreparedAt = time.Now()
 	ts.cachePrepareDuration = ts.cachePreparedAt.Sub(prepareStarted)
-
+	ts.a.rememberPrefix(ts.call, ts.smartModel, prepared)
 	ts.mu.Lock()
 	ts.stepMessages = usagepolicy.CloneFantasyMessages(prepared.Messages)
 	ts.stepTools = append([]fantasy.AgentTool(nil), prepared.Tools...)

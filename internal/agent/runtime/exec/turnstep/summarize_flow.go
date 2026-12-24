@@ -18,7 +18,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	mailboxpkg "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
@@ -92,6 +94,92 @@ type TurnBudget struct {
 	// ensuring the entire summarize operation uses consistent configuration
 	// regardless of concurrent SetModels calls (task #341, P1-1).
 	summarizeQueue *csync.Map[string, *agentcall.SummarizeSnapshot]
+	// prefixes holds each session's last turn request prefix (explicit cache).
+	prefixes *csync.Map[string, promptcache.SessionPrefix]
+}
+
+// prefixMaxAge is the longest any provider keeps a prompt cached.
+const prefixMaxAge = time.Hour
+
+// RememberPrefix keeps a turn request's prefix for the next compaction and
+// drops those no cache can still serve, so ended sessions do not pile up.
+func (t *TurnBudget) RememberPrefix(sessionID string, prefix promptcache.SessionPrefix) {
+	if t.prefixes == nil { // zero value in bare fixtures
+		return
+	}
+	for id, old := range t.prefixes.Seq2() {
+		if time.Since(old.At) > prefixMaxAge {
+			t.prefixes.Del(id)
+		}
+	}
+	t.prefixes.Set(sessionID, prefix)
+}
+
+// cachedPrefix returns the session's prefix while it can still hit the cache:
+// same model, inside the TTL, history not trimmed or rewritten.
+func (t *TurnBudget) cachedPrefix(sessionID string, model agentcall.Model, history []fantasy.Message) (promptcache.SessionPrefix, []fantasy.Message, bool) {
+	if t.prefixes == nil {
+		return promptcache.SessionPrefix{}, nil, false
+	}
+	prefix, ok := t.prefixes.Get(sessionID)
+	if !ok || prefix.Provider != model.ModelCfg.Provider || prefix.Model != model.ModelCfg.Model ||
+		time.Since(prefix.At) > provauth.PromptCacheTTL(model.Model.Provider()) {
+		return prefix, nil, false
+	}
+	history = (sessionprompt.PromptComponent{}).WorkaroundProviderMediaLimitations(history, model)
+	return prefix, history, prefix.Continues(history)
+}
+
+const noSummaryTools = "Do not call any tool in this reply: tools are disabled and a call is discarded. Answer with plain text only.\n\n"
+
+// streamCachedSummary asks for the summary behind the session's own request
+// prefix, with the instruction as the last message. A nil response and nil
+// error mean the standalone request must run; tried says one already streamed.
+func streamCachedSummary(deps SummarizeBodyDeps, ctx context.Context, sessionID string, model agentcall.Model, history []fantasy.Message, instruction string, call fantasy.AgentStreamCall) (resp *fantasy.AgentResult, tried bool, err error) {
+	if deps.CachedPrefix == nil {
+		return nil, false, nil
+	}
+	prefix, history, ok := deps.CachedPrefix(sessionID, model, history)
+	if !ok {
+		return nil, false, nil
+	}
+	call.Messages = history
+	call.Prompt = noSummaryTools + deps.SummaryPrompt() + "\n\n" + instruction
+	call.ProviderOptions = prefix.Options
+	call.StopWhen = []fantasy.StopCondition{fantasy.StepCountIs(1)}
+	call.PrepareStep = func(stepCtx context.Context, options fantasy.PrepareStepFunctionOptions) (context.Context, fantasy.PrepareStepResult, error) {
+		return stepCtx, fantasy.PrepareStepResult{Messages: prefix.Request(options.Messages)}, nil
+	}
+	resp, err = fantasy.NewAgent(
+		model.Model,
+		fantasy.WithTools(prefix.Tools...),
+		fantasy.WithUserAgent(agentcall.UserAgent),
+	).Stream(ctx, call)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, true, err
+		}
+		slog.Warn("summarise: cached-prefix request failed, using the standalone one", "session_id", sessionID, "err", err)
+		return nil, true, nil
+	}
+	calls := len(resp.Response.Content.ToolCalls())
+	if calls == 0 && strings.TrimSpace(resp.Response.Content.Text()) != "" {
+		return resp, true, nil
+	}
+	slog.Warn("summarise: cached-prefix reply unusable, using the standalone request", "session_id", sessionID, "tool_calls", calls)
+	// The discarded reply was still billed.
+	usage := deps.NormalizeUsage(model.Model.Provider(), resp.TotalUsage)
+	var scratch session.Session
+	cost := deps.UpdateSessionUsage(model, &scratch, usage, nil)
+	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usage, cost)
+	if cost != 0 {
+		costCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deps.CommitMaxDuration)
+		defer cancel()
+		if _, err := deps.Sessions().IncrementCost(costCtx, sessionID, cost); err != nil {
+			return nil, true, err
+		}
+	}
+	return nil, true, nil
 }
 
 func (t *TurnBudget) SummarizeQueue() *csync.Map[string, *agentcall.SummarizeSnapshot] {
@@ -101,7 +189,10 @@ func (t *TurnBudget) SummarizeQueue() *csync.Map[string, *agentcall.SummarizeSna
 // NewTurnBudget builds the component state formerly constructed inline in
 // the agent root's sessionAgent literal (task #114).
 func NewTurnBudget() TurnBudget {
-	return TurnBudget{summarizeQueue: csync.NewMap[string, *agentcall.SummarizeSnapshot]()}
+	return TurnBudget{
+		summarizeQueue: csync.NewMap[string, *agentcall.SummarizeSnapshot](),
+		prefixes:       csync.NewMap[string, promptcache.SessionPrefix](),
+	}
 }
 
 // SummarizeRequested admits the manual /compact through the queue path:
@@ -276,6 +367,7 @@ func (t *TurnBudget) RunSummarizeBody(u SummarizeUsagePort, ctx context.Context,
 		OpenrouterCost:     u.OpenrouterCost,
 		UpdateSessionUsage: u.UpdateSessionUsage,
 		RecordMessageUsage: u.RecordMessageUsage,
+		CachedPrefix:       t.cachedPrefix,
 	}, ctx, sessionID, opts, smartModel, systemPromptPrefix)
 }
 

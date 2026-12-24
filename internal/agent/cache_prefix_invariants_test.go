@@ -2,19 +2,26 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"charm.land/fantasy"
+	"charm.land/fantasy/providers/anthropic"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -174,4 +181,130 @@ func TestCachePrefix_ToolOrderStableAndMarkerPreservesPinnedSlices(t *testing.T)
 	require.Same(t, customOrder[0], customMarked[0])
 	require.Empty(t, customOrder[1].ProviderOptions())
 	require.Equal(t, cacheOpts(), customMarked[1].ProviderOptions())
+}
+
+type summaryWireRequest struct {
+	Model    string            `json:"model"`
+	System   json.RawMessage   `json:"system"`
+	Tools    json.RawMessage   `json:"tools"`
+	Messages []json.RawMessage `json:"messages"`
+}
+
+func summaryWireReply(block, delta, stop string) string {
+	return "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-smart\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":" + block + "}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":" + delta + "}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" + stop + "\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+}
+
+func summaryWireText(text string) string {
+	return summaryWireReply(`{"type":"text","text":""}`, `{"type":"text_delta","text":"`+text+`"}`, "end_turn")
+}
+
+type renamedProviderModel struct{ fantasy.LanguageModel }
+
+func (renamedProviderModel) Provider() string { return "implicit-cache" }
+
+// compactAfterTurn runs one real turn and then a compaction against a fake
+// Anthropic API. It returns the smart model's requests, the saved summary and
+// how often the tool ran.
+func compactAfterTurn(t *testing.T, explicitCache bool, summaryReplies ...string) ([]summaryWireRequest, string, int) {
+	t.Helper()
+	isolateAllGlobalConfigPaths(t)
+	t.Setenv("RUSH_DISABLE_ANTHROPIC_CACHE", "")
+	env := testEnv(t)
+
+	var mu sync.Mutex
+	var requests []summaryWireRequest
+	replies := append([]string{summaryWireText("turn answer")}, summaryReplies...)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req summaryWireRequest
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		reply := summaryWireText("a title")
+		if req.Model == "claude-smart" {
+			mu.Lock()
+			reply = replies[min(len(requests), len(replies)-1)]
+			requests = append(requests, req)
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(reply))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := anthropic.New(anthropic.WithBaseURL(server.URL), anthropic.WithAPIKey("test"))
+	require.NoError(t, err)
+	smart, err := provider.LanguageModel(t.Context(), "claude-smart")
+	require.NoError(t, err)
+	fast, err := provider.LanguageModel(t.Context(), "claude-fast")
+	require.NoError(t, err)
+	if !explicitCache {
+		smart = renamedProviderModel{smart}
+	}
+
+	var toolRuns atomic.Int32
+	probe := fantasy.NewAgentTool("probe", "Probe the workspace.",
+		func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+			toolRuns.Add(1)
+			return fantasy.NewTextResponse("probed"), nil
+		})
+	sa := testSessionAgent(env, smart, fast, "session system prompt", probe).(*sessionAgent)
+	sess, err := env.sessions.Create(t.Context(), "compaction-prefix")
+	require.NoError(t, err)
+	_, err = sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "hello", MaxOutputTokens: 1000})
+	require.NoError(t, err)
+	require.NoError(t, sa.SummarizeNow(t.Context(), sess.ID, sa.testBuildSummarizeSnapshot()))
+
+	saved, err := env.sessions.Get(t.Context(), sess.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, saved.SummaryMessageID)
+	summary, err := env.messages.Get(t.Context(), sess.ID, saved.SummaryMessageID)
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	return slices.Clone(requests), summary.Content().Text, int(toolRuns.Load())
+}
+
+// Breaks if RunSummarizeDeps lose `CachedPrefix: t.cachedPrefix`.
+func TestCachePrefix_CompactionSendsTheTurnPrefix(t *testing.T) {
+	requests, summary, _ := compactAfterTurn(t, true, summaryWireText("cached summary"))
+
+	require.Len(t, requests, 2)
+	turn, compact := requests[0], requests[1]
+	require.NotEmpty(t, turn.Tools)
+	require.Equal(t, string(turn.System), string(compact.System))
+	require.Equal(t, string(turn.Tools), string(compact.Tools))
+	require.Len(t, compact.Messages, len(turn.Messages)+2)
+	for i, sent := range turn.Messages {
+		require.Equal(t, string(sent), string(compact.Messages[i]))
+	}
+	require.Contains(t, string(compact.Messages[len(compact.Messages)-1]), "Do not call any tool")
+	require.Equal(t, "cached summary", summary)
+}
+
+// Breaks if streamCachedSummary drops its `calls == 0` condition; the tool
+// count breaks if CapturePrefix keeps `tool` instead of definitionTool.
+func TestCachePrefix_CompactionToolCallRunsNothingAndFallsBack(t *testing.T) {
+	call := summaryWireReply(`{"type":"tool_use","id":"toolu_1","name":"probe","input":{}}`,
+		`{"type":"input_json_delta","partial_json":"{}"}`, "tool_use")
+	requests, summary, toolRuns := compactAfterTurn(t, true, call, summaryWireText("standalone summary"))
+
+	require.Zero(t, toolRuns)
+	require.Len(t, requests, 3)
+	require.Empty(t, requests[2].Tools)
+	require.NotContains(t, string(requests[2].System), "session system prompt")
+	require.Equal(t, "standalone summary", summary)
+}
+
+// Breaks if rememberPrefix drops its `marker[...]` provider check.
+func TestCachePrefix_CompactionWithoutExplicitCacheKeepsStandaloneRequest(t *testing.T) {
+	requests, summary, _ := compactAfterTurn(t, false, summaryWireText("standalone summary"))
+
+	require.Len(t, requests, 2)
+	require.Empty(t, requests[1].Tools)
+	require.NotContains(t, string(requests[1].System), "session system prompt")
+	require.Equal(t, "standalone summary", summary)
 }
