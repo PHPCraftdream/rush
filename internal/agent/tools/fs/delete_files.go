@@ -15,6 +15,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 )
 
 // delete_files is the guarded, all-or-nothing sibling of fs_delete: many
@@ -201,6 +202,10 @@ func resolveOneDeleteTarget(ctx context.Context, workingDir, dataDir, rootResolv
 
 	if strings.TrimSpace(raw) == "" {
 		return nil, refuse("empty", ""), nil
+	}
+	// Refused here, before resolving the parent opens a network target.
+	if _, network := fsext.LinkTarget(workingDir, filepath.Dir(filepathext.SmartJoin(workingDir, raw))); network {
+		return nil, refuse("outside_worktree", ""), nil
 	}
 
 	// Resolve the parent chain; the final element stays unresolved so a

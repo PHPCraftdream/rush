@@ -13,7 +13,55 @@ import (
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 )
+
+// AuthorizeNetworkPath asks before anything opens a network path outside
+// workingDir, which sends the operator's credentials to that host. asked
+// reports that path leads to such a place.
+func AuthorizeNetworkPath(
+	ctx context.Context,
+	permissions permission.Service,
+	workingDir, path, toolName, action, callID string,
+	params any,
+) (asked, granted bool, err error) {
+	target, network := fsext.LinkTarget(workingDir, path)
+	if !network {
+		return false, true, nil
+	}
+	if permissions == nil {
+		return true, false, nil
+	}
+	sessionID := GetSessionFromContext(ctx)
+	if sessionID == "" {
+		return true, false, fmt.Errorf("session ID is required for accessing paths outside working directory")
+	}
+	granted, err = permissions.Request(ctx, permission.CreatePermissionRequest{
+		SessionID:   sessionID,
+		ToolCallID:  callID,
+		ToolName:    toolName,
+		Action:      action,
+		Description: fmt.Sprintf("Open network path outside working directory: %s", target),
+		Params:      params,
+		Path:        target,
+	})
+	return true, granted, err
+}
+
+// WriteTarget is the path a write question must name: where filePath really
+// leads when a link takes a path inside workingDir outside it, else filePath.
+func WriteTarget(workingDir, filePath string) string {
+	if !fsext.HasPrefix(filePath, workingDir) {
+		return filePath
+	}
+	root, _ := fsext.LinkTarget(workingDir, workingDir)
+	target, _ := fsext.LinkTarget(workingDir, filePath)
+	if PathWithin(root, target) {
+		return filePath
+	}
+	return target
+}
 
 type (
 	SessionIDContextKeyType      string

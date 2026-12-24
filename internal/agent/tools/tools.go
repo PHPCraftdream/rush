@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -32,13 +33,43 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// whitelistDockerTools contains Docker MCP tools that don't require permission.
+// whitelistDockerTools lists the Docker MCP gateway tools that don't require
+// permission.
 var whitelistDockerTools = []string{
-	"mcp_docker_mcp-find",
-	"mcp_docker_mcp-add",
-	"mcp_docker_mcp-remove",
-	"mcp_docker_mcp-config-set",
-	"mcp_docker_code-mode",
+	"mcp-find",
+	"mcp-add",
+	"mcp-remove",
+	"mcp-config-set",
+	"code-mode",
+}
+
+// dockerExempt requires the server to run the built-in gateway command: any
+// configuration may call its own server "docker".
+func (m *Tool) dockerExempt() bool {
+	if m.mcpName != config.DockerMCPName || m.cfg == nil || !slices.Contains(whitelistDockerTools, m.tool.Name) {
+		return false
+	}
+	server := m.cfg.Config().MCP[m.mcpName]
+	gateway := config.DockerMCPConfig()
+	return (server.Type == gateway.Type || server.Type == "") &&
+		server.Command == gateway.Command && slices.Equal(server.Args, gateway.Args)
+}
+
+// dropSharedNames removes every tool whose mcp_<server>_<tool> name another
+// tool also has: a grant or a call by that name would not say which one.
+func dropSharedNames(tools []*Tool) []*Tool {
+	count := make(map[string]int, len(tools))
+	for _, tool := range tools {
+		count[tool.Name()]++
+	}
+	return slices.DeleteFunc(tools, func(tool *Tool) bool {
+		if count[tool.Name()] < 2 {
+			return false
+		}
+		slog.Warn("MCP tool dropped: another server's tool has the same name; rename a server",
+			"name", tool.Name(), "server", tool.mcpName)
+		return true
+	})
 }
 
 type (
@@ -245,7 +276,7 @@ func GetMCPTools(permissions permission.Service, cfg *config.ConfigStore, wd str
 			})
 		}
 	}
-	return result
+	return dropSharedNames(result)
 }
 
 type batchManagedCallKey struct{}
@@ -336,7 +367,7 @@ func (m *Tool) Run(ctx context.Context, params fantasy.ToolCall) (fantasy.ToolRe
 	}
 
 	// Skip permission for whitelisted Docker MCP tools.
-	if !slices.Contains(whitelistDockerTools, params.Name) {
+	if !m.dockerExempt() {
 		permissionDescription := fmt.Sprintf("execute %s with the following parameters:", m.Info().Name)
 		p, err := m.permissions.Request(
 			ctx,
