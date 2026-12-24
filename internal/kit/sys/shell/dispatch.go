@@ -208,7 +208,7 @@ func dispatchShebang(ctx context.Context, scriptPath string, probe []byte, args 
 	cmd.Stderr = hc.Stderr
 	if launcher := shexec.RetainedLauncherFrom(ctx); launcher != nil {
 		shexec.IsolateProcess(cmd)
-		_, err := launcher.Launch(ctx, cmd, func() error { return shexec.KillRetainedProcess(cmd.Process.Pid) }, registerProcess, nil)
+		_, err := shexec.LaunchRetained(ctx, launcher, cmd, registerProcess)
 		return shexec.RetainedCommandResult(ctx, hc.Stderr, err)
 	}
 	cmd.WaitDelay = shexec.OutputWaitDelay

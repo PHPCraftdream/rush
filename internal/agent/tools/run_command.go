@@ -267,10 +267,12 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			cmd.Stderr = buf
 			// Tree-kill on ctx cancellation (batch_stop, terminate_and_wake
 			// timeout -- task #1023 §3), not just the direct process.
-			regularopen.ConfigureRunCommandProcess(cmd)
+			guard := regularopen.ConfigureRunCommandProcess(cmd)
 			execErr := cmd.Start()
 			watchdogReason := ""
 			if execErr == nil {
+				guard.Attach(cmd)
+				defer guard.Detach()
 				if leaf == nil {
 					// Registers buf via the context sink WHILE the process
 					// is still running, so the batch output cache can read
@@ -279,7 +281,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					if sink := LiveOutputSinkFromContext(ctx); sink != nil {
 						sink(buf)
 					}
-					execErr = cmd.Wait()
+					execErr = guard.Wait(commandCtx, cmd)
 				} else {
 					var wd *argvJobWatchdog
 					if limits, ok := BackgroundJobLimitsFrom(ctx); ok && (limits.WallTimeout > 0 || limits.IdleQuiet > 0) {

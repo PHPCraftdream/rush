@@ -245,12 +245,12 @@ func codexSpec(modelID, modelName, modelArg string, effortLevels []string) CLISp
 // cap, so constrained role calls are rejected rather than widened.
 func geminiSpec(modelID, modelName, modelArg string) CLISpec {
 	if modelID == "cli-qwen" {
-		// Qwen supports per-invocation --allowed-tools with --exclude-tools.
+		// Qwen's --allowed-tools only pre-approves: its own tools stay.
 		return CLISpec{
 			ModelID: modelID, ModelName: modelName, ContextWindow: 1_000_000,
 			Binary: "qwen", BuildArgs: qwenArgs(), NewPartParser: claudePartParser,
 			ParseUsageLine: claudeParseUsageLine, AlwaysStdin: true,
-			QwenMCPIntegration: true, SupportsRestrictedTools: true,
+			QwenMCPIntegration: true,
 		}
 	}
 	return CLISpec{
@@ -318,16 +318,15 @@ var All = append([]CLISpec{
 	geminiSpec("cli-gemini-flash-lite", "Gemini 3.1 Flash-Lite (CLI)", "gemini-3.1-flash-lite"),
 	geminiSpec("cli-gemini-pro", "Gemini 3.1 Pro (CLI)", "gemini-3.1-pro-preview"),
 	{
-		ModelID:                 "cli-qwen",
-		ModelName:               "Qwen 3.5 Plus (CLI)",
-		ContextWindow:           1_000_000,
-		Binary:                  "qwen",
-		BuildArgs:               qwenArgs(),
-		NewPartParser:           claudePartParser,
-		ParseUsageLine:          claudeParseUsageLine,
-		AlwaysStdin:             true,
-		QwenMCPIntegration:      true,
-		SupportsRestrictedTools: true,
+		ModelID:            "cli-qwen",
+		ModelName:          "Qwen 3.5 Plus (CLI)",
+		ContextWindow:      1_000_000,
+		Binary:             "qwen",
+		BuildArgs:          qwenArgs(),
+		NewPartParser:      claudePartParser,
+		ParseUsageLine:     claudeParseUsageLine,
+		AlwaysStdin:        true,
+		QwenMCPIntegration: true,
 	},
 	// OpenAI's `codex` CLI. Context windows and effort levels come from the
 	// model registry embedded in codex.exe itself (codex-cli 0.147.0), which

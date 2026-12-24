@@ -110,6 +110,9 @@ type permissionService struct {
 	// UI that isn't there. See runallowlist.go.
 	runAllowlistGate runAllowlistGate
 
+	// configFile names the files a limited run may not write.
+	configFile func(path string) bool
+
 	// runAllowlistBySession is the per-session restricted-run gate
 	// (R1-1): the process-wide runAllowlistGate above is ONE value for
 	// the whole service, so two concurrent non-interactive runs with
@@ -739,7 +742,7 @@ func (s *permissionService) ClearSessionRunAllowlistForGeneration(childID string
 	}
 }
 
-func NewPermissionService(ctx context.Context, workingDir string, skip bool, allowedTools []string, q *db.Queries) Service {
+func NewPermissionService(ctx context.Context, workingDir string, skip bool, allowedTools []string, q *db.Queries, opts ...Option) Service {
 	svc := &permissionService{
 		Broker:                        pubsub.NewBroker[PermissionRequest](),
 		notificationBroker:            pubsub.NewBroker[PermissionNotification](),
@@ -762,6 +765,9 @@ func NewPermissionService(ctx context.Context, workingDir string, skip bool, all
 	// grants from other processes are immediately visible. See
 	// CHANGELOG.fork.md.
 
+	for _, opt := range opts {
+		opt(svc)
+	}
 	return svc
 }
 

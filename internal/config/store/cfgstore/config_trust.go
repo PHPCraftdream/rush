@@ -1,0 +1,292 @@
+// Project config is writable by the agent: this file keeps a reload from
+// running its new commands (substitutions and hooks) and names the files that
+// hold config.
+
+package cfgstore
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
+	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/home"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
+)
+
+// globalConfigFile reports whether path is outside the project's trust level.
+func (s *ConfigStore) globalConfigFile(path string) bool {
+	for _, slot := range []string{datadir.GlobalConfig(), datadir.GlobalConfigData(), datadir.SystemConfigSlot(), s.globalDataPath} {
+		if slot != "" && docread.MatchesLogicalSlot(path, slot) {
+			return true
+		}
+	}
+	return docread.NormalizeReloadPath(path) == docread.NormalizeReloadPath(filepath.Join(home.Dir(), ".claude", ".mcp.json"))
+}
+
+// substitutionHold screens one generation of project documents.
+type substitutionHold struct {
+	store *ConfigStore
+	prev  map[string]any // accepted documents of the previous generation
+	next  map[string]any
+}
+
+func (s *ConfigStore) newSubstitutionHold(prev map[string]any) *substitutionHold {
+	return &substitutionHold{store: s, prev: prev, next: map[string]any{}}
+}
+
+// documents returns docs with every refused value restored or removed.
+func (h *substitutionHold) documents(docs []stableConfigDocument) []stableConfigDocument {
+	out := slices.Clone(docs)
+	for i := range out {
+		if out[i].Present {
+			out[i].Data = h.document(out[i].Path, out[i].Data)
+		}
+	}
+	return out
+}
+
+func (h *substitutionHold) document(path string, data []byte) []byte {
+	// A store not built by Load has no start-up state to compare with.
+	if h.store.substAllowed == nil || h.store.globalConfigFile(path) {
+		return data
+	}
+	doc, ok := decodeDocument(data)
+	if !ok {
+		return data
+	}
+	slot := docread.LegacySlotOf(docread.NormalizeReloadPath(path))
+	screened, _ := h.screen(path, nil, doc, h.prev[slot])
+	h.next[slot] = screened
+	// Always re-encode: duplicate keys must not reach a later decoder.
+	encoded, err := json.Marshal(screened)
+	if err != nil {
+		return []byte("{}")
+	}
+	return encoded
+}
+
+// screen returns the value to use for cur; keep is false to drop it.
+func (h *substitutionHold) screen(file string, path []string, cur, prev any) (any, bool) {
+	switch v := cur.(type) {
+	case map[string]any:
+		prevMap, _ := prev.(map[string]any)
+		out := make(map[string]any, len(v))
+		for k, child := range v {
+			if got, keep := h.screen(file, append(slices.Clip(path), k), child, prevMap[k]); keep {
+				out[k] = got
+			}
+		}
+		return out, true
+	case []any:
+		out := make([]any, len(v))
+		elem := append(slices.Clip(path), "[]")
+		for i, child := range v {
+			if h.refuses(elem, child) {
+				// Positions shift, so the whole list stays as it was.
+				h.warn(file, path)
+				old, ok := prev.([]any)
+				return old, ok
+			}
+			out[i], _ = h.screen(file, elem, child, nil)
+		}
+		return out, true
+	case string:
+		if !h.refuses(path, v) {
+			return v, true
+		}
+		h.warn(file, path)
+		old, ok := prev.(string)
+		return old, ok
+	default:
+		return cur, true
+	}
+}
+
+// refuses reports whether value holds a substitution that start-up did not.
+func (h *substitutionHold) refuses(path []string, value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for k, child := range v {
+			if h.refuses(append(slices.Clip(path), k), child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if h.refuses(append(slices.Clip(path), "[]"), child) {
+				return true
+			}
+		}
+	case string:
+		if isSubstitution(path, v) {
+			_, ok := h.store.substAllowed[substitutionKey(path, v)]
+			return !ok
+		}
+	}
+	return false
+}
+
+func (h *substitutionHold) warn(file string, path []string) {
+	slog.Warn("New command in a project config file is not applied; restart rush to apply it",
+		"path", file, "field", strings.Join(path, "."))
+}
+
+// isSubstitution reports whether value at path would run a command: a hook's
+// command, or a substitution in a field the shell resolver expands.
+func isSubstitution(path []string, value string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	top := strings.ToLower(path[0])
+	if top == "hooks" {
+		return strings.EqualFold(path[len(path)-1], "command")
+	}
+	if !strings.ContainsAny(value, "$`") {
+		return false
+	}
+	switch top {
+	case "providers", "mcp", "mcpservers":
+	case "options":
+		if len(path) < 2 || !slices.Contains([]string{"context_paths", "global_context_paths", "skills_paths"}, strings.ToLower(path[1])) {
+			return false
+		}
+	default:
+		return false
+	}
+	return shell.HasCommandSubstitution(value)
+}
+
+func substitutionKey(path []string, value string) string {
+	return strings.Join(path, "\x00") + "\x00" + value
+}
+
+func decodeDocument(data []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var doc any
+	if len(data) == 0 || dec.Decode(&doc) != nil {
+		return nil, false
+	}
+	return doc, true
+}
+
+// startSubstitutions records what the project documents held at start-up.
+func (s *ConfigStore) startSubstitutions(docs []stableConfigDocument) map[string]any {
+	s.substAllowed = map[string]struct{}{}
+	accepted := map[string]any{}
+	var record func(path []string, value any)
+	record = func(path []string, value any) {
+		switch v := value.(type) {
+		case map[string]any:
+			for k, child := range v {
+				record(append(slices.Clip(path), k), child)
+			}
+		case []any:
+			for _, child := range v {
+				record(append(slices.Clip(path), "[]"), child)
+			}
+		case string:
+			if isSubstitution(path, v) {
+				s.substAllowed[substitutionKey(path, v)] = struct{}{}
+			}
+		}
+	}
+	for _, document := range docs {
+		if !document.Present || s.globalConfigFile(document.Path) {
+			continue
+		}
+		if doc, ok := decodeDocument(document.Data); ok {
+			record(nil, doc)
+			accepted[docread.LegacySlotOf(docread.NormalizeReloadPath(document.Path))] = doc
+		}
+	}
+	return accepted
+}
+
+// IsConfigFile reports whether path (relative to the working directory) is one
+// of Rush's config files or an .mcp.json, existing or not.
+func (s *ConfigStore) IsConfigFile(path string) bool {
+	target := filepathext.SmartJoin(s.workingDir, path)
+	folded := foldConfigPath(target)
+	info, statErr := os.Stat(target)
+	for _, candidate := range s.configFiles() {
+		if folded == foldConfigPath(candidate) {
+			return true
+		}
+		// Hard links and short names.
+		if statErr == nil {
+			if other, err := os.Stat(candidate); err == nil && os.SameFile(info, other) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *ConfigStore) configFiles() []string {
+	var files []string
+	both := func(path string) {
+		if path != "" {
+			stem := strings.TrimSuffix(strings.TrimSuffix(path, ".json"), ".ktav")
+			files = append(files, stem+".json", stem+".ktav")
+		}
+	}
+	both(datadir.GlobalConfig())
+	both(datadir.GlobalConfigData())
+	both(datadir.SystemConfigSlot())
+	both(s.globalDataPath)
+	both(s.loadSnapshot().workspacePath)
+	if cfg := s.Config(); cfg != nil && cfg.Options != nil && cfg.Options.DataDirectory != "" {
+		both(filepath.Join(cfg.Options.DataDirectory, appName+".json"))
+	}
+	files = append(files, filepath.Join(home.Dir(), ".claude", ".mcp.json"))
+	if s.workingDir == "" {
+		return files
+	}
+	abs := datadir.CanonicalConfigPath(s.workingDir)
+	files = append(files, filepath.Join(abs, ".mcp.json"))
+	boundary := datadir.CanonicalConfigPath(datadir.ProjectBoundary(abs))
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		both(filepath.Join(dir, appName+".json"))
+		both(filepath.Join(dir, "."+appName+".json"))
+		if datadir.SameDir(dir, boundary) || filepath.Dir(dir) == dir {
+			return files
+		}
+	}
+}
+
+// foldConfigPath makes spellings the filesystem treats as one file compare equal.
+func foldConfigPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	if runtime.GOOS == "windows" {
+		// "name. " and "name::$DATA" open "name".
+		base, _, _ := strings.Cut(filepath.Base(abs), ":")
+		abs = filepath.Join(filepath.Dir(abs), strings.TrimRight(base, ". "))
+	}
+	for prefix := abs; ; prefix = filepath.Dir(prefix) {
+		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+			if tail, err := filepath.Rel(prefix, abs); err == nil {
+				abs = filepath.Join(resolved, tail)
+			}
+			break
+		}
+		if filepath.Dir(prefix) == prefix {
+			break
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(abs)
+	}
+	return abs
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/titlegen"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/toolset"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
@@ -133,11 +134,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	smartModel := cfg.smartModel
 	systemPrompt := cfg.systemPrompt
 	promptPrefix := cfg.promptPrefix
-	if toolwrap.RoleToolsConstrained(ctx) {
-		allowed := make([]string, 0, len(agentTools))
-		for _, tool := range agentTools {
-			allowed = append(allowed, tool.Info().Name)
-		}
+	if allowed, capped := toolset.CLIToolCeiling(ctx, agentTools); capped {
 		ctx = cliprovider.WithToolPolicy(ctx, cliprovider.ToolPolicy{Allowed: allowed, Constrained: true})
 	}
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
