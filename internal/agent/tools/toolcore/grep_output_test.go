@@ -19,72 +19,33 @@ func TestMultipleMatchesPerFile(t *testing.T) {
 	t.Parallel()
 	tempDir := t.TempDir()
 
-	// "world" appears on lines 1 and 3, but not line 2. Both grep
-	// implementations must report every matching line, not just the first.
+	// "world" appears on lines 1 and 3, but not line 2: every matching line
+	// must be reported, not just the first.
 	content := "Hello world.\nHello.\nHello world.\n"
 	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "file.txt"), []byte(content), 0o644))
 
-	for name, fn := range map[string]func(pattern, path, include string) ([]grepMatch, error){
-		"regex": func(pattern, path, include string) ([]grepMatch, error) {
-			return searchFilesWithRegex(t.Context(), pattern, path, include)
-		},
-		"rg": func(pattern, path, include string) ([]grepMatch, error) {
-			matches, _, err := searchWithRipgrep(t.Context(), pattern, path, include, 100)
-			return matches, err
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	matches := searchDir(t, "world", tempDir)
+	require.Len(t, matches, 2, "should report both matching lines")
 
-			if name == "rg" && GetRg() == "" {
-				t.Skip("rg is not in $PATH")
-			}
-
-			matches, err := fn("world", tempDir, "")
-			require.NoError(t, err)
-			require.Len(t, matches, 2, "should report both matching lines")
-
-			lines := make([]int, len(matches))
-			for i, match := range matches {
-				lines[i] = match.lineNum
-				require.Equal(t, 7, match.charNum)
-				require.Equal(t, "Hello world.", match.lineText)
-			}
-			require.ElementsMatch(t, []int{1, 3}, lines)
-		})
+	lines := make([]int, len(matches))
+	for i, match := range matches {
+		lines[i] = match.LineNum
+		require.Equal(t, 7, match.CharNum)
+		require.Equal(t, "Hello world.", match.LineText)
 	}
+	require.ElementsMatch(t, []int{1, 3}, lines)
 }
 
 func TestColumnMatch(t *testing.T) {
 	t.Parallel()
 
-	// Test both implementations
-	for name, fn := range map[string]func(pattern, path, include string) ([]grepMatch, error){
-		"regex": func(pattern, path, include string) ([]grepMatch, error) {
-			return searchFilesWithRegex(t.Context(), pattern, path, include)
-		},
-		"rg": func(pattern, path, include string) ([]grepMatch, error) {
-			matches, _, err := searchWithRipgrep(t.Context(), pattern, path, include, 100)
-			return matches, err
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			if name == "rg" && GetRg() == "" {
-				t.Skip("rg is not in $PATH")
-			}
-
-			matches, err := fn("THIS", "./testdata/", "")
-			require.NoError(t, err)
-			require.Len(t, matches, 1)
-			match := matches[0]
-			require.Equal(t, 2, match.lineNum)
-			require.Equal(t, 14, match.charNum)
-			require.Equal(t, "I wanna grep THIS particular word", match.lineText)
-			require.Equal(t, "testdata/grep.txt", filepath.ToSlash(filepath.Clean(match.path)))
-		})
-	}
+	matches := searchDir(t, "THIS", "testdata")
+	require.Len(t, matches, 1)
+	match := matches[0]
+	require.Equal(t, 2, match.LineNum)
+	require.Equal(t, 14, match.CharNum)
+	require.Equal(t, "I wanna grep THIS particular word", match.LineText)
+	require.Equal(t, "testdata/grep.txt", filepath.ToSlash(filepath.Clean(match.Path)))
 }
 
 // TestBoundedMatchHeapRetainsNewest verifies the bounded heap keeps exactly the
