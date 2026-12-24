@@ -45,9 +45,10 @@ func searchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displ
 	}
 	var seq int64
 	var totalMatches int64
-	var visited int
+	var visited, unreadable int
 	reason, err := fsext.WalkDirBounded(ctx, root, start, fsext.BoundedWalkOptions{Visited: &visited}, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			unreadable++
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -73,6 +74,7 @@ func searchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displ
 		}
 		info, infoErr := entry.Info()
 		if infoErr != nil {
+			unreadable++
 			return nil
 		}
 		displayPath := filepath.Join(displayRoot, filepath.FromSlash(path))
@@ -103,7 +105,10 @@ func searchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displ
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return nil
+			// A link or a pipe is not a file ripgrep would search either.
+			if entry.Type().IsRegular() {
+				unreadable++
+			}
 		}
 		return nil
 	})
@@ -113,6 +118,10 @@ func searchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displ
 	note := ""
 	if reason == fsext.WalkStoppedEntries || reason == fsext.WalkStoppedTime {
 		note = fsext.PartialNote(visited, fsext.BoundedWalkTimeout, filepath.ToSlash(start))
+	}
+	if unreadable > 0 {
+		skipped := fmt.Sprintf("(%d files or directories could not be read and were skipped)", unreadable)
+		note = strings.TrimPrefix(note+"\n"+skipped, "\n")
 	}
 	matches := []grepMatch(*h)
 	sort.SliceStable(matches, func(i, j int) bool {

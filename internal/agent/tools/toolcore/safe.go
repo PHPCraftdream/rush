@@ -32,15 +32,6 @@ import (
 
 // The ripgrep backend: process invocation, its JSON stream decoding and the typed errors that wrap a malformed or oversized stream. Split out of grep.go when the 1000-line file limit landed.
 
-func searchWithRipgrep(ctx context.Context, pattern, path, include string, limit int) ([]grepMatch, bool, error) {
-	cmd := GetRgSearchCmd(ctx, pattern, path, include, 0)
-	if cmd == nil {
-		return nil, false, fmt.Errorf("ripgrep not found in $PATH")
-	}
-	AppendRgIgnoreFiles(cmd, path)
-	return searchWithRipgrepCommand(cmd, limit, maxRipgrepJSONLineBytes)
-}
-
 // ErrRipgrepJSONOutput identifies output that could not be consumed as a
 // complete JSON stream. Callers must not silently switch search engines after
 // this error: doing so can miss data beyond the parser's line limit.

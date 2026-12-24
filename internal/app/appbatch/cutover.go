@@ -456,6 +456,8 @@ type LocalResumeResult struct {
 	Returns   int
 	// Answered: paused, but no question waits any more; only a resume is left.
 	Answered bool
+	// QuestionsErr: Questions could not be read, so empty means nothing.
+	QuestionsErr error
 	// UnusedAnswers: steps whose accepted answer can no longer be delivered.
 	UnusedAnswers []string
 }
@@ -678,36 +680,40 @@ func handoffPausedRoot(ctx context.Context, p BatchCLIParams, owner, root string
 			res.State = jobbatch.State(node.State)
 		}
 	}
-	res.Questions, res.Answered = pausedQuestions(ctx, writer, root)
+	res.Questions, res.Answered, res.QuestionsErr = pausedQuestions(ctx, writer, root)
 	return res, nil
 }
 
-// pausedQuestions lists the operator's still unanswered questions (best
-// effort); answered reports that no question of the root waits any more.
-func pausedQuestions(ctx context.Context, writer *sql.DB, root string) (out []LocalQuestion, answered bool) {
+// pausedQuestions lists the operator's still unanswered questions; answered
+// reports that no question of the root waits any more. A failed read is an
+// error, not an empty list.
+func pausedQuestions(ctx context.Context, writer *sql.DB, root string) (out []LocalQuestion, answered bool, err error) {
 	var waiting int
-	err := writer.QueryRowContext(ctx,
+	err = writer.QueryRowContext(ctx,
 		`SELECT count(*) FROM batch_questions WHERE root_id = ? AND phase = ?`,
 		root, resume.PhaseWaiting).Scan(&waiting)
-	answered = err == nil && waiting == 0
+	if err != nil {
+		return nil, false, err
+	}
+	answered = waiting == 0
 	principal, err := LocalOperatorPrincipalChecked()
 	if err != nil {
-		return nil, answered
+		return nil, answered, err
 	}
 	scope, err := LocalQuestionScopeFromOperator(principal.ID)
 	if err != nil {
-		return nil, answered
+		return nil, answered, err
 	}
 	qs, _, err := ReadLocalRootQuestions(ctx, writer, scope, root, resume.LocalInboxMax)
 	if err != nil {
-		return nil, answered
+		return nil, answered, err
 	}
 	for _, q := range qs {
 		if q.Phase == resume.PhaseWaiting {
 			out = append(out, q)
 		}
 	}
-	return out, answered
+	return out, answered, nil
 }
 
 // resumeBatchResult reads the stored result of a resumed root: the nodes come
