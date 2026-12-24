@@ -338,10 +338,10 @@ func (q *Queries) BatchRecoveryRoots(ctx context.Context) ([]BatchNode, error) {
 	return items, nil
 }
 
-const batchRetentionRoots = `-- name: BatchRetentionRoots :many
+const batchRetentionRoot = `-- name: BatchRetentionRoot :many
 SELECT r.node_id, r.root_id, r.owner_session_id, r.host_id, r.parent_id, r.ordinal, r.kind, r.tool_call_id, r.input_hash, r.announced, r.announce_message_id, r.origin_cli, r.mode, r.on_fail, r.notify, r.max_parallel, r.task_kind, r.task_group, r.task_payload, r.timeout_ns, r.child_session_id, r.state, r.cause, r.token, r.attempts, r.control_state, r.control_error, r.control_pending, r.outcome_state, r.outcome_code, r.outcome_summary, r.response_envelope_ref, r.root_sequence, r.projection_sequence, r.notice_selected, r.notice_kind, r.notice_state, r.notice_cause, r.notice_sequence, r.notice_ordinal, r.notice_pending, r.notice_active, r.notice_completed, r.notice_failed, r.notice_cancelled, r.notice_timed_out, r.notice_interrupted, r.notice_skipped, r.delivery, r.notice_message_id, r.wake, r.reacted, r.wake_attempts, r.reacted_failed, r.created_at, r.updated_at, r.runner_id, r.response_envelope FROM batch_nodes r
 WHERE r.node_id = r.root_id AND r.updated_at < ?1
-  AND (?2 = '' OR r.root_id = ?2)
+  AND r.root_id = ?2
   AND NOT EXISTS (SELECT 1 FROM batch_control_requests c WHERE c.root_id = r.root_id AND c.status = 'pending')
   -- Resume-debt guard: an unresolved ask ('waiting_for_answer'/'answered')
   -- OR an answer row with no consume receipt yet (consumed_message_id IS
@@ -393,15 +393,152 @@ WHERE r.node_id = r.root_id AND r.updated_at < ?1
 ORDER BY r.root_id
 `
 
-type BatchRetentionRootsParams struct {
-	Cutoff     int64       `json:"cutoff"`
-	OnlyRootID interface{} `json:"only_root_id"`
+type BatchRetentionRootParams struct {
+	Cutoff int64  `json:"cutoff"`
+	RootID string `json:"root_id"`
 }
 
-// Count and purge both consume this exact whole-root predicate. A non-empty
-// only_root_id re-evaluates it for ONE root (the purge re-check under the writer).
-func (q *Queries) BatchRetentionRoots(ctx context.Context, arg BatchRetentionRootsParams) ([]BatchNode, error) {
-	rows, err := q.query(ctx, q.batchRetentionRootsStmt, batchRetentionRoots, arg.Cutoff, arg.OnlyRootID)
+// BatchRetentionRoots for ONE root (the re-check under the writer). A separate
+// query: an optional-root OR term cannot seek and scans every node.
+func (q *Queries) BatchRetentionRoot(ctx context.Context, arg BatchRetentionRootParams) ([]BatchNode, error) {
+	rows, err := q.query(ctx, q.batchRetentionRootStmt, batchRetentionRoot, arg.Cutoff, arg.RootID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BatchNode{}
+	for rows.Next() {
+		var i BatchNode
+		if err := rows.Scan(
+			&i.NodeID,
+			&i.RootID,
+			&i.OwnerSessionID,
+			&i.HostID,
+			&i.ParentID,
+			&i.Ordinal,
+			&i.Kind,
+			&i.ToolCallID,
+			&i.InputHash,
+			&i.Announced,
+			&i.AnnounceMessageID,
+			&i.OriginCli,
+			&i.Mode,
+			&i.OnFail,
+			&i.Notify,
+			&i.MaxParallel,
+			&i.TaskKind,
+			&i.TaskGroup,
+			&i.TaskPayload,
+			&i.TimeoutNs,
+			&i.ChildSessionID,
+			&i.State,
+			&i.Cause,
+			&i.Token,
+			&i.Attempts,
+			&i.ControlState,
+			&i.ControlError,
+			&i.ControlPending,
+			&i.OutcomeState,
+			&i.OutcomeCode,
+			&i.OutcomeSummary,
+			&i.ResponseEnvelopeRef,
+			&i.RootSequence,
+			&i.ProjectionSequence,
+			&i.NoticeSelected,
+			&i.NoticeKind,
+			&i.NoticeState,
+			&i.NoticeCause,
+			&i.NoticeSequence,
+			&i.NoticeOrdinal,
+			&i.NoticePending,
+			&i.NoticeActive,
+			&i.NoticeCompleted,
+			&i.NoticeFailed,
+			&i.NoticeCancelled,
+			&i.NoticeTimedOut,
+			&i.NoticeInterrupted,
+			&i.NoticeSkipped,
+			&i.Delivery,
+			&i.NoticeMessageID,
+			&i.Wake,
+			&i.Reacted,
+			&i.WakeAttempts,
+			&i.ReactedFailed,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RunnerID,
+			&i.ResponseEnvelope,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const batchRetentionRoots = `-- name: BatchRetentionRoots :many
+SELECT r.node_id, r.root_id, r.owner_session_id, r.host_id, r.parent_id, r.ordinal, r.kind, r.tool_call_id, r.input_hash, r.announced, r.announce_message_id, r.origin_cli, r.mode, r.on_fail, r.notify, r.max_parallel, r.task_kind, r.task_group, r.task_payload, r.timeout_ns, r.child_session_id, r.state, r.cause, r.token, r.attempts, r.control_state, r.control_error, r.control_pending, r.outcome_state, r.outcome_code, r.outcome_summary, r.response_envelope_ref, r.root_sequence, r.projection_sequence, r.notice_selected, r.notice_kind, r.notice_state, r.notice_cause, r.notice_sequence, r.notice_ordinal, r.notice_pending, r.notice_active, r.notice_completed, r.notice_failed, r.notice_cancelled, r.notice_timed_out, r.notice_interrupted, r.notice_skipped, r.delivery, r.notice_message_id, r.wake, r.reacted, r.wake_attempts, r.reacted_failed, r.created_at, r.updated_at, r.runner_id, r.response_envelope FROM batch_nodes r
+WHERE r.node_id = r.root_id AND r.updated_at < ?1
+  AND NOT EXISTS (SELECT 1 FROM batch_control_requests c WHERE c.root_id = r.root_id AND c.status = 'pending')
+  -- Resume-debt guard: an unresolved ask ('waiting_for_answer'/'answered')
+  -- OR an answer row with no consume receipt yet (consumed_message_id IS
+  -- NULL, phase-independent: an aborted question's unconsumed answer is
+  -- still debt) keeps the root out of retention (RECEIPTS phase fence).
+  AND NOT EXISTS (SELECT 1 FROM batch_questions q WHERE q.root_id = r.root_id
+    AND (q.phase IN ('waiting_for_answer', 'answered')
+      OR EXISTS (SELECT 1 FROM batch_answers a
+        WHERE a.root_id = q.root_id AND a.node_id = q.node_id
+          AND a.logical_token = q.logical_token AND a.question_seq = q.question_seq
+          AND a.consumed_message_id IS NULL)))
+  AND NOT EXISTS (SELECT 1 FROM batch_nodes n WHERE n.root_id = r.root_id
+    AND (n.updated_at >= ?1 OR n.state IN ('pending', 'starting', 'running', 'cancelling')
+      -- Debt of an unannounced CLI root is inert (every reader requires
+      -- announced = 1; only the live CLI settles it), so once the root is old
+      -- enough it must not keep the row alive.
+      OR (NOT (r.origin_cli = 1 AND r.announced = 0) AND n.notice_selected = 1 AND (n.delivery = 'pending'
+        OR (n.delivery != 'void' AND n.wake = 1 AND n.reacted = 0)))))
+  AND NOT EXISTS (SELECT 1 FROM batch_nodes delegation
+    JOIN batch_nodes child ON child.owner_session_id = delegation.child_session_id
+    WHERE delegation.root_id = r.root_id
+      AND (child.state IN ('pending', 'starting', 'running', 'cancelling')
+        OR (child.notice_selected = 1 AND (child.delivery = 'pending'
+          OR (child.delivery != 'void' AND child.wake = 1 AND child.reacted = 0)))))
+  AND NOT EXISTS (SELECT 1 FROM batch_nodes delegation
+    JOIN session_notices child ON child.owner = delegation.child_session_id
+    WHERE delegation.root_id = r.root_id AND child.delivery != 'void'
+      AND (child.delivery = 'pending' OR (child.wake = 1 AND child.reacted = 0)))
+  -- ADOPT/JOIN/EFFECT retention fence: a root is NOT a retention candidate
+  -- while ANY of these holds:
+  -- (a) an adoption still active (claimed/imported): the adopter owns the
+  --     root's lifecycle until it releases it;
+  -- (b) a delegation join with no delivery receipt yet (join/effect debt,
+  --     RECEIPTS phase fence);
+  -- (c) an effect operation not settled to 'recorded' (prepared, dispatched
+  --     or unknown): a durable external effect may still be in flight.
+  -- Every term is a correlated EXISTS driven by the root's own keys, so the
+  -- planner uses the adoption primary key, the join primary key (owner,
+  -- root) and idx_batch_effect_operations_owner.
+  AND NOT EXISTS (SELECT 1 FROM batch_adoptions a WHERE a.root_id = r.root_id
+    AND a.state IN ('claimed', 'imported'))
+  AND NOT EXISTS (SELECT 1 FROM batch_delegation_joins j
+    WHERE j.owner_session_id = r.owner_session_id AND j.root_id = r.root_id
+      AND j.delivery_receipt_message_id IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM batch_nodes n
+    JOIN batch_effect_operations e ON e.node_id = n.node_id
+    WHERE n.root_id = r.root_id AND e.owner_session_id = r.owner_session_id
+      AND e.state IN ('prepared', 'dispatched', 'unknown'))
+ORDER BY r.root_id
+`
+
+// Count and the purge candidate scan. BatchRetentionRoot repeats this predicate.
+func (q *Queries) BatchRetentionRoots(ctx context.Context, cutoff int64) ([]BatchNode, error) {
+	rows, err := q.query(ctx, q.batchRetentionRootsStmt, batchRetentionRoots, cutoff)
 	if err != nil {
 		return nil, err
 	}
