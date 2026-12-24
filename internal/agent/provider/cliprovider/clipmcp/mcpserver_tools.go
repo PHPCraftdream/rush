@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -169,6 +170,7 @@ func registerBashTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			Action:      "run",
 			Params:      input,
 			Path:        wd,
+			RunDir:      workingDir,
 		})
 		if err != nil {
 			slog.Debug("cliprovider: MCP Bash permission error", "err", err)
@@ -267,6 +269,9 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		defer emitToolEnd(toolCh, id)
 
 		path := resolvePath(input.Path, workingDir)
+		if err := toolcore.CheckForbiddenWriteResolved(path); err != nil {
+			return toolError(err.Error()), nil, nil
+		}
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,

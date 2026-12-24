@@ -286,7 +286,7 @@ func AppendRgIgnoreFiles(cmd *exec.Cmd, rootPath string) {
 
 var safeNoArgCommands = map[string]struct{}{
 	"cal": {}, "date": {}, "df": {}, "du": {}, "free": {}, "groups": {},
-	"hostname": {}, "id": {}, "printenv": {}, "ps": {}, "pwd": {}, "top": {},
+	"hostname": {}, "id": {}, "ps": {}, "pwd": {}, "top": {},
 	"type": {}, "uname": {}, "uptime": {}, "whatis": {}, "whereis": {},
 	"which": {}, "whoami": {},
 }
@@ -425,21 +425,25 @@ func safeGitBranchArgs(args []string) bool {
 }
 
 func safeGitConfigArgs(args []string) bool {
-	read := false
+	read, scoped := false, false
 	for _, arg := range args {
 		lower := strings.ToLower(arg)
 		switch {
 		case lower == "--get", lower == "--get-all", lower == "--get-regexp", lower == "--get-urlmatch", lower == "--list", lower == "-l":
 			read = true
-		case lower == "--global", lower == "--system", lower == "--local", lower == "--worktree", lower == "--null", lower == "-z", lower == "--name-only", lower == "--show-origin", lower == "--show-scope", lower == "--fixed-value":
-		case strings.HasPrefix(lower, "--type="), strings.HasPrefix(lower, "--file="), strings.HasPrefix(lower, "--blob="):
+		case lower == "--local", lower == "--worktree":
+			scoped = true
+		// --global, --system and --file= read outside the project.
+		case lower == "--null", lower == "-z", lower == "--name-only", lower == "--show-origin", lower == "--show-scope", lower == "--fixed-value":
+		case strings.HasPrefix(lower, "--type="), strings.HasPrefix(lower, "--blob="):
 		case strings.HasPrefix(lower, "-"):
 			return false
 		case !read:
 			return false
 		}
 	}
-	return read
+	// Without a scope git also reads the global config, tokens included.
+	return read && scoped
 }
 
 func safeGitRemoteArgs(args []string) bool {

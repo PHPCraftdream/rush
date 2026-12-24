@@ -2,7 +2,60 @@ package toolcore
 
 // Wrapper commands are excluded because they can execute arbitrary subcommands.
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestSafeCommands_ReadsOutsideTheRunRootAsk(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	nested := filepath.Join(root, "nested")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	abs := filepath.ToSlash(outside)
+	for _, command := range []string{"ls", "ls -la nested", "git status", "git diff HEAD~1", "git show HEAD:file", "du", "pwd"} {
+		if !IsSafeReadOnlyIn(command, root, root) {
+			t.Errorf("IsSafeReadOnlyIn(%q) = false, want true", command)
+		}
+	}
+	for _, command := range []string{
+		"printenv",
+		"ls '" + abs + "'",
+		"ls ..",
+		"ls ~",
+		"ls -- ../x",
+		"git diff '" + abs + "/a' '" + abs + "/b'",
+		"git config --global --list",
+		"git config --file=x --list",
+	} {
+		if IsSafeReadOnlyIn(command, root, root) {
+			t.Errorf("IsSafeReadOnlyIn(%q) = true, want false", command)
+		}
+	}
+	for _, command := range []string{"ls", "git log", "du"} {
+		if IsSafeReadOnlyIn(command, root, outside) {
+			t.Errorf("IsSafeReadOnlyIn(%q) in a foreign directory = true, want false", command)
+		}
+	}
+	if !IsSafeReadOnlyIn("git status", root, nested) {
+		t.Error("a directory inside the root must stay safe")
+	}
+}
+
+func TestSafeCommands_GitConfigReadNeedsAProjectScope(t *testing.T) {
+	for _, command := range []string{"git config --list", "git config -l", "git config --get user.name"} {
+		if IsSafeReadOnlyCommand(command) {
+			t.Errorf("IsSafeReadOnlyCommand(%q) = true, want false", command)
+		}
+	}
+	for _, command := range []string{"git config --local --list", "git config --worktree --get user.name"} {
+		if !IsSafeReadOnlyCommand(command) {
+			t.Errorf("IsSafeReadOnlyCommand(%q) = false, want true", command)
+		}
+	}
+}
 
 func TestSafeCommands_WrapperUtilitiesAreNotSafe(t *testing.T) {
 	dangerous := []string{
@@ -27,7 +80,6 @@ func TestSafeCommands_GenuinelySafeCommandsStillFast(t *testing.T) {
 	safe := []string{
 		"ls -la",
 		"pwd",
-		"printenv",
 		"git status",
 		"git diff HEAD~1",
 		"git show stash@{0}",

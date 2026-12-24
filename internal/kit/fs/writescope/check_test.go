@@ -434,6 +434,20 @@ func TestSymlinkInsideRootGlobMatching(t *testing.T) {
 	})
 }
 
+func TestDenyCoversTrailingDotsAndSpacesOfANewFile(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows drops trailing dots and spaces")
+	}
+
+	s, err := Compile(t.TempDir(), nil, []string{"gen/new.go", ".rush/**"})
+	require.NoError(t, err)
+	for _, path := range []string{"gen/new.go.", "gen/new.go ", "gen./new.go", ".rush./x", ".rush /x"} {
+		require.Error(t, s.CheckPath(path), "%q", path)
+	}
+	require.NoError(t, s.CheckPath("gen/other.go"))
+}
+
 // A link anywhere above a file that does not exist yet must be resolved: it
 // may lead out of the worktree, or the worktree itself may lie under one
 // (a Windows short name such as RUNNER~1 behaves the same way).

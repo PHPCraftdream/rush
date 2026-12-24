@@ -98,6 +98,7 @@ var worktreeExecAllow = []worktreeExecRule{
 	{Program: "tail"},
 	{Program: "find", ForbiddenFlags: []string{
 		"-exec", "-execdir", "-delete", "-ok", "-okdir",
+		"-fprint", "-fprint0", "-fprintf", "-fls",
 	}},
 }
 
@@ -144,7 +145,7 @@ func worktreeExecAllowListText() string {
 		"git worktree list, rush (result; sessions " +
 		strings.Join(worktreeExecSessionsSubcommands, "/") +
 		"; worktree list), and the viewers ls, dir, cat, type, wc, " +
-		"head, tail, find (find without -exec/-execdir/-delete/-ok/-okdir)"
+		"head, tail, find (find without -exec/-execdir/-delete/-ok/-okdir/-fprint*/-fls)"
 }
 
 var worktreeExecCmd = &cobra.Command{
@@ -169,7 +170,7 @@ var worktreeExecCmd = &cobra.Command{
 		"  git stash list; git worktree list\n" +
 		"  rush result; rush sessions status|last|why|show|watch|jobs|list; rush worktree list\n" +
 		"  ls, dir, cat, type, wc, head, tail\n" +
-		"  find without -exec, -execdir, -delete, -ok, -okdir\n\n" +
+		"  find without -exec, -execdir, -delete, -ok, -okdir, -fprint, -fprint0, -fprintf, -fls\n\n" +
 
 		"Path-qualified programs (/bin/git, ./git, C:/...) are refused; " +
 		"only the bare names above may run. Git options BEFORE the " +
@@ -465,8 +466,17 @@ func worktreeExecContains(list []string, s string) bool {
 	return false
 }
 
+// abbreviatesGitFlag reports whether git may read arg as the long flag bad.
+// --text and --filter are options of their own.
+func abbreviatesGitFlag(arg, bad string) bool {
+	name, _, _ := strings.Cut(arg, "=")
+	return len(name) > 2 && strings.HasPrefix(name, "--") && strings.HasPrefix(bad, name) &&
+		name != "--text" && name != "--filter"
+}
+
 // worktreeExecCheckForbiddenFlags refuses the rule's forbidden flags as
-// exact tokens anywhere in the tail (plus a `-flag=...` spelling).
+// exact tokens anywhere in the tail (plus a `-flag=...` spelling). Git also
+// takes a long option by any unambiguous prefix.
 func worktreeExecCheckForbiddenFlags(rule *worktreeExecRule, program string, args []string) error {
 	for _, arg := range args {
 		for _, bad := range rule.ForbiddenFlags {
@@ -482,7 +492,8 @@ func worktreeExecCheckForbiddenFlags(rule *worktreeExecRule, program string, arg
 				}
 				continue
 			}
-			if arg == bad || strings.HasPrefix(arg, bad+"=") {
+			if arg == bad || strings.HasPrefix(arg, bad+"=") ||
+				program == "git" && abbreviatesGitFlag(arg, bad) {
 				return &WorktreeExecRefusedError{
 					Program: program, Arg: arg,
 					Reason: fmt.Sprintf("the flag %s is forbidden here", bad),

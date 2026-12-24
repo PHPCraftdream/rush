@@ -13,9 +13,8 @@ const runLongHelp = `Run a single prompt in non-interactive mode and exit.
   invoking user has permission. There is no per-tool confirmation. Use
   ` + "`rush run`" + ` only in workspaces you can afford to lose; if you need
   real isolation, wrap the invocation in an OS-level sandbox (Sandboxie
-  Plus, Windows Sandbox, WSL2 + landlock, Docker, etc.). Interactive
-  sessions (TUI / web) keep the normal permission flow — this WARNING
-  applies only to ` + "`rush run`" + `.
+  Plus, Windows Sandbox, WSL2 + landlock, Docker, etc.). The web UI does
+  not ask either: it approves every tool call of its sessions.
 
 == Roles and models ==
 Flags: --role, --model, --fast-model, --effort
@@ -571,8 +570,14 @@ Restricted-run allowlist (scoped permissions, configured in rush.json):
                                          'git diff HEAD~1' but refuses
                                          'ls && rm -rf /')
                              exact:cmd   whole-string equality
-                             glob:pat    filepath.Match glob
-                             regex:pat   regexp on the command
+                             glob:pat    * any characters, ? one;
+                                         covers the whole command
+                             regex:pat   regexp on the command; a
+                                         chained command must be
+                                         covered whole
+                           A command is approved only in the run's
+                           working directory, not under another
+                           working_dir.
 
   Config equivalent (rush.json):
     "permissions": {
@@ -586,7 +591,7 @@ Restricted-run allowlist (scoped permissions, configured in rush.json):
   wins over both lists (it is checked before the gate). Listing 'bash'
   there approves EVERY bash command; for command-level control, leave
   allowed_tools empty for bash and use run.allow_bash.
-  Restricted mode never affects interactive TUI / web sessions.
+  Restricted mode never limits web sessions: they approve everything.
 
 Peak-hours override:
   --allow-peak-hours  bypass a provider's configured peak_hours refusal for
