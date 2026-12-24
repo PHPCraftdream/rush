@@ -5,7 +5,7 @@ import { sitterCarburetor } from "../../../../state/runtime/sitter";
 
 /** Disarms the sitter loop. */
 const stopSitter = (): void => {
-  sitterLoop.stop();
+  sitterLoop.off();
 };
 
 /**

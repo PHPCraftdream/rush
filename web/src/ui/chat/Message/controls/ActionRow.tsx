@@ -123,16 +123,6 @@ export class ActionRow extends AntiHookComponent<IActionRowProps, IActionRowStat
     else this.setState({ override: true });
   }
 
-  /**
-   * Keeps clicks on the action cluster from toggling the row.
-   *
-   * @param e - the click event
-   */
-  @bind
-  protected stopPropagation(e: MouseEvent): void {
-    e.stopPropagation();
-  }
-
   // The row body (including EditForm) is gated on `open`; editing a collapsed
   // row implies wanting to see it, so force it open (mirrors ThinkingPart.tsx's
   // openEditEv) — otherwise the click sets state but renders nothing (the
@@ -214,24 +204,30 @@ export class ActionRow extends AntiHookComponent<IActionRowProps, IActionRowStat
     const partIndex = item.partIndex ?? -1;
     return (
       <div data-test-id="action-row" className="action-row group">
-        <button
-          type="button"
-          onClick={this.toggle}
-          aria-expanded={open}
-          data-test-id="action-row-toggle"
-          className="action-row-head"
-          title={preview || "thinking"}
-        >
-          <span className="text-accent/70 shrink-0"><BrainCircuit size={13} /></span>
-          <span className="text-accent/80 font-semibold text-sm shrink-0">thinking</span>
-          {model && <span className="text-xs text-text-subtle font-mono shrink-0">{model}</span>}
-          <EffortBadge effort={effort} extraClass="shrink-0" />
-          <span className="text-text font-mono text-sm truncate flex-1 min-w-0">
-            {preview || "—"}
-          </span>
-          <TimeBadge epochSec={item.createdAt} />
+        {/* The action buttons sit beside the toggle: a button cannot contain buttons. */}
+        <div className="action-row-head">
+          <button
+            type="button"
+            onClick={this.toggle}
+            aria-expanded={open}
+            data-test-id="action-row-toggle"
+            className="flex flex-1 min-w-0 items-center gap-2 text-left"
+            title={preview || "thinking"}
+          >
+            <span className="text-accent/70 shrink-0"><BrainCircuit size={13} /></span>
+            <span className="text-accent/80 font-semibold text-sm shrink-0">thinking</span>
+            {model && <span className="text-xs text-text-subtle font-mono shrink-0">{model}</span>}
+            <EffortBadge effort={effort} extraClass="shrink-0" />
+            <span className="text-text font-mono text-sm truncate flex-1 min-w-0">
+              {preview || "—"}
+            </span>
+            <TimeBadge epochSec={item.createdAt} />
+            <span className="text-text-subtle shrink-0">
+              {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            </span>
+          </button>
           {messageID && partIndex >= 0 && (
-            <div className="flex items-center gap-0.5 hover-reveal shrink-0" onClick={this.stopPropagation}>
+            <div className="flex items-center gap-0.5 hover-reveal shrink-0">
               <CopyButton text={item.text} className="px-1.5 py-1 text-xs" />
               <button onClick={this.startEditThinking} title="Edit thinking" className="btn-icon-sm">
                 <Pencil size={13} />
@@ -241,10 +237,7 @@ export class ActionRow extends AntiHookComponent<IActionRowProps, IActionRowStat
               </button>
             </div>
           )}
-          <span className="text-text-subtle shrink-0">
-            {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-          </span>
-        </button>
+        </div>
         {open && (
           <div className="action-row-body">
             {editingThinking ? (

@@ -50,6 +50,8 @@ test("navigates to app on valid token", async ({ page }) => {
   // Block WS connection from erroring out visibly
   await page.goto("/");
   await page.locator('input[type="password"]').fill("valid-token");
+  // Once logged in the cookie is accepted; a later 401 would bring the login back.
+  await page.route("/auth/check", fulfillValidToken);
   await page.getByText("Connect").click();
   // After successful auth, login page should disappear
   await expect(page.locator('input[type="password"]')).not.toBeVisible({ timeout: 3000 });

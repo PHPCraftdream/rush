@@ -60,6 +60,7 @@ var commandScopes = map[string]string{
 	"batch_answer":               "run",    // Answers held batch questions.
 	"cancel_wake_schedule":       "run",    // Cancels scheduled work.
 	"shutdown_server":            "admin",  // Shuts down the service.
+	"ping":                       "read",   // Confirms the frames before it arrived.
 	"set_debug":                  "config", // Changes diagnostic configuration.
 	"remove_context_path":        "admin",  // Removes an exposed filesystem path.
 	"get_skills":                 "read",   // Reads available skills.

@@ -129,6 +129,9 @@ const (
 	// (task #714). The handler acks first, then triggers the same shutdown path
 	// a SIGINT takes.
 	CmdShutdownServer = "shutdown_server"
+	// CmdPing is answered from the read loop, so its reply proves that the
+	// frames sent before it were read.
+	CmdPing = "ping"
 )
 
 // Payload structs for inbound commands.
