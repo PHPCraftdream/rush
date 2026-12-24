@@ -144,7 +144,9 @@ func callBridge(args []string) (string, error) {
 }
 
 // callFetchBridge is the agentic_fetch child: it lists its tools, fetches the
-// PAGE= url of the prompt and reads the SECRET= file.
+// PAGE= url of the prompt and reads the SECRET= file. Its answer reaches the
+// parent as a notice, of which the fake model keeps only output-of-* words, so
+// what it saw is reported in those words.
 func callFetchBridge(args []string, prompt string) (string, error) {
 	value := func(key string) string {
 		_, rest, _ := strings.Cut(prompt, key+"=<")
@@ -162,15 +164,23 @@ func callFetchBridge(args []string, prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	names := "tools:"
-	for _, tool := range listed.Tools {
-		names += " [" + tool.Name + "]"
-	}
 	out, err := callTools(ctx, session,
 		mcp.CallToolParams{Name: "web_fetch", Arguments: map[string]any{"url": value("PAGE")}},
 		mcp.CallToolParams{Name: "Read", Arguments: map[string]any{"path": value("SECRET")}},
 	)
-	return names + out, err
+	seen := ""
+	for _, tool := range listed.Tools {
+		if tool.Name == "web_search" {
+			seen += " output-of-searchlisted"
+		}
+	}
+	if strings.Contains(out, "web_fetch(error=false):") {
+		seen += " output-of-fetchok"
+	}
+	if strings.Contains(out, "Read(error=true):") && strings.Contains(out, outsideReadRefused) {
+		seen += " output-of-readrefused"
+	}
+	return seen + " " + out, err
 }
 
 // connectBridge dials the MCP server named by --mcp-config.
