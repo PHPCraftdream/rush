@@ -18,6 +18,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 )
 
 // pollInterval is a variable so tests can shorten the acquisition poll.
@@ -288,6 +289,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	if err := cmd.Start(); err != nil {
 		return 1, err
 	}
+	defer proctrack.TrackCommandGroup(cmd.Process.Pid)()
 	_ = updateRecord(h, func(r *Record) { recordChildPID(r, cmd.Process.Pid) })
 	started := time.Now()
 	result := make(chan error, 1)
