@@ -220,16 +220,19 @@ func wsCreatedSession(t *testing.T, a *appPkg.App, conn *websocket.Conn, msg WSM
 		known[s.ID] = true
 	}
 	sendCommand(t, conn, msg)
-	awaitType(t, conn, EventSessionCreated)
-	after, err := a.Sessions.List(t.Context())
-	require.NoError(t, err)
-	for _, s := range after {
-		if !known[s.ID] {
-			return s.ID
+	// Each new session is announced twice (event relay and handler), so a
+	// frame left over from the previous one may come first. awaitType fails the
+	// test when no further frame arrives.
+	for {
+		awaitType(t, conn, EventSessionCreated)
+		after, err := a.Sessions.List(t.Context())
+		require.NoError(t, err)
+		for _, s := range after {
+			if !known[s.ID] {
+				return s.ID
+			}
 		}
 	}
-	t.Fatalf("%s created no session", msg.Type)
-	return ""
 }
 
 // requireWSArmsAndRuns is the unchanged path: create, fork and send auto-approve.
