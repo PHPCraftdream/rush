@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -795,6 +796,11 @@ func TestStoreTreeDataListsAndContinuesBothStores(t *testing.T) {
 		}
 	}
 	require.NoError(t, os.WriteFile(tree, []byte(strings.Repeat("not a database\n", 512)), 0o600))
+	// A writer that died unsummarized: the tree itself has to be read.
+	registry, err := migrater.OpenWriter(context.Background(), filepath.Join(dataDir, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	_, err = registry.ExecContext(context.Background(), `INSERT INTO tree_dirty(tree_id, writer_id) SELECT tree_id, 'killed' FROM trees WHERE tree_id = 'moved'`)
+	require.NoError(t, errors.Join(err, registry.Close()))
 
 	stdout, stderr, err = rush("sessions", "list", "--json")
 	require.NoError(t, err, stderr)

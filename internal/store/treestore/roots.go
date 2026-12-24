@@ -78,6 +78,44 @@ func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conn
 	return next, &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
 }
 
+// ReadNamed is ReadTrees over the given trees only.
+func (s *Store) ReadNamed(ctx context.Context, treeIDs []string, read func(string, Conns) error) error {
+	var failed []string
+	var errs []error
+	for _, id := range treeIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.readTree(ctx, id, func(conns Conns) error { return read(id, conns) }); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			failed, errs = append(failed, id), append(errs, err)
+		}
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	return &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
+}
+
+// SummaryOf returns the summary of a session without parent, if it has one that
+// can be believed.
+func (s *Store) SummaryOf(ctx context.Context, sessionID string) (SessionSummary, bool) {
+	if !s.Reserving() || s.unavailable != nil {
+		return SessionSummary{}, false
+	}
+	out := SessionSummary{SessionID: sessionID}
+	// Any error, a registry without the tables included, means "read the tree".
+	err := s.registry.QueryRowContext(ctx, `SELECT r.workspace_root, r.updated_at, r.active_at, r.spent, r."row"
+		FROM session_summaries r
+		JOIN tree_summaries m ON m.tree_id = r.tree_id AND m.format = ?
+		JOIN trees t ON t.tree_id = r.tree_id AND t.residency = ?
+		WHERE r.session_id = ? AND NOT EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = r.tree_id)`,
+		summaryFormat, ResidencyTree, sessionID).Scan(&out.WorkspaceRoot, &out.UpdatedAt, &out.ActiveAt, &out.Spent, &out.Row)
+	return out, err == nil
+}
+
 // ReadTreesInTurn is ReadTreesAfter continuing where the previous call of this
 // Store stopped.
 func (s *Store) ReadTreesInTurn(ctx context.Context, read func(Conns) error) error {

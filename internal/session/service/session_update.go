@@ -453,6 +453,12 @@ func Handles(svc Service) (write, read *sql.DB, ok bool) {
 	return s.DB, s.readDB, true
 }
 
+// OwnershipArgs returns what a Service that Handles accepts passes to Owns.
+func OwnershipArgs(svc Service) (workspaceRoot string, home bool) {
+	s := svc.(*service)
+	return s.workspaceRoot, s.home
+}
+
 // OnHandles copies a Service that Handles accepts onto other handles.
 func OnHandles(svc Service, write, read *sql.DB) Service {
 	c := *svc.(*service)
