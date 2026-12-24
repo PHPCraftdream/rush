@@ -18,7 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
-	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -214,7 +214,7 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 
 		logical := resolvePath(input.Path, workingDir)
 		// The question names, and the call opens, where links really lead.
-		path := toolcore.WriteTarget(workingDir, logical)
+		path := writescope.WriteTarget(workingDir, logical)
 		asked, shown := input, input.Path
 		if path != logical {
 			asked.Path, shown = path, path
@@ -276,11 +276,11 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		defer emitToolEnd(toolCh, id)
 
 		logical := resolvePath(input.Path, workingDir)
-		if err := toolcore.CheckForbiddenWriteResolved(logical); err != nil {
+		if err := writescope.CheckForbiddenWriteResolved(logical); err != nil {
 			return toolError(err.Error()), nil, nil
 		}
 		// The question names, and the call writes, where links really lead.
-		path := toolcore.WriteTarget(workingDir, logical)
+		path := writescope.WriteTarget(workingDir, logical)
 		asked, shown := input, input.Path
 		if path != logical {
 			asked.Path, shown = path, path
@@ -304,7 +304,7 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		}
 
 		// After the question: resolving may open a network path.
-		if err := toolcore.CheckForbiddenWriteResolved(path); err != nil {
+		if err := writescope.CheckForbiddenWriteResolved(path); err != nil {
 			return toolError(err.Error()), nil, nil
 		}
 		if err := os.WriteFile(path, []byte(input.Content), 0o644); err != nil {
