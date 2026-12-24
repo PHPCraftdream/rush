@@ -104,17 +104,6 @@ func TestP0_2_FaultInjection_InterruptTickAtomicTransaction(t *testing.T) {
 	})
 }
 
-// TestP0_2_FaultInjection_BoundedContextTimeout verifies that idle-interrupt
-// from the web path uses a bounded context with timeout.
-// This is verified by code inspection (handlers.go now uses context.WithTimeout).
-func TestP0_2_FaultInjection_BoundedContextTimeout(t *testing.T) {
-	t.Parallel()
-	// Verified by code inspection: handlers.go line 376 now uses
-	// context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	// This test documents the expectation.
-	t.Skip("verified by code inspection: handlers.go uses bounded context with timeout")
-}
-
 // TestP0_2_FaultInjection_RecreateRowReturnsError verifies that
 // recreatePendingInjectRow returns errors (not just logs them).
 func TestP0_2_FaultInjection_RecreateRowReturnsError(t *testing.T) {

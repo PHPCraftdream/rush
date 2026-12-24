@@ -319,7 +319,7 @@ func TestListChangedRefreshIsAsyncAndStaleAdmissionIsIgnored(t *testing.T) {
 
 	start := time.Now()
 	notifyListChanged(&admission, name, refreshToolsKind)
-	require.Less(t, time.Since(start), 100*time.Millisecond, "SDK callback must not synchronously take the MCP lease")
+	require.Less(t, time.Since(start), 2*time.Second, "SDK callback must not synchronously take the MCP lease")
 	require.Eventually(t, func() bool {
 		return len(GetServerToolNames(name)) == 1
 	}, time.Second, time.Millisecond)

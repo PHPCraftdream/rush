@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	_ "github.com/ncruces/go-sqlite3/driver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,25 +16,10 @@ func setupTestDB(t *testing.T) *sql.DB {
 	db, err := sql.Open("sqlite3", ":memory:")
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
+	// One connection: each further one would be another empty ":memory:".
+	db.SetMaxOpenConns(1)
 
-	_, err = db.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS queue_tasks (
-		id TEXT PRIMARY KEY,
-		session_id TEXT,
-		prompt TEXT NOT NULL,
-		role TEXT,
-		max_cost REAL,
-		max_tokens INTEGER,
-		timeout_sec INTEGER,
-		status TEXT NOT NULL CHECK(status IN ('pending','running','done','failed','cancelled')),
-		cost REAL DEFAULT 0,
-		tokens INTEGER DEFAULT 0,
-		exit_reason TEXT,
-		created_at INTEGER NOT NULL,
-		started_at INTEGER,
-		finished_at INTEGER,
-		workspace_root TEXT NOT NULL DEFAULT ''
-	)`)
-	require.NoError(t, err)
+	require.NoError(t, migrater.Migrate(context.Background(), db))
 	return db
 }
 

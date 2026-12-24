@@ -115,6 +115,12 @@ func TestPingCmd_JSONExitCodes(t *testing.T) {
 		require.Equal(t, []int{3}, codes)
 	})
 
+	t.Run("wrong case is degraded", func(t *testing.T) {
+		result, codes := runPingJSON(t, pingReply("ok"))
+		require.Equal(t, "degraded", result.Status)
+		require.Equal(t, []int{3}, codes)
+	})
+
 	t.Run("unconfigured slot exits 1", func(t *testing.T) {
 		result, codes := runPingJSON(t, pingReply("OK"), "--role", "reviewer")
 		require.Equal(t, "error", result.Status)

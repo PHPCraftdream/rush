@@ -23,8 +23,17 @@ import (
 // is pinned to zero so contention surfaces immediately instead of waiting.
 // No journal_mode pragma is set here either — it would need a write the
 // read-only connection cannot perform.
-func OpenRO(ctx context.Context, dbPath string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?_txlock=deferred&mode=ro&_busy_timeout=0", dbPath)
+func OpenRO(_ context.Context, dbPath string) (*sql.DB, error) {
+	return openRO(fmt.Sprintf("file:%s?_txlock=deferred&mode=ro&_busy_timeout=0", dbPath))
+}
+
+// OpenImmutable is OpenRO with immutable=1; same caller duties as the modernc
+// twin.
+func OpenImmutable(_ context.Context, dbPath string) (*sql.DB, error) {
+	return openRO(fmt.Sprintf("file:%s?_txlock=deferred&mode=ro&immutable=1&_busy_timeout=0", dbPath))
+}
+
+func openRO(dsn string) (*sql.DB, error) {
 	db, err := driver.Open(dsn, func(c *sqlite3.Conn) error {
 		// query_only is defence in depth on top of mode=ro, set per
 		// connection because ncruces opens one per pool slot.

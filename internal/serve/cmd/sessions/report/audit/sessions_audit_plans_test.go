@@ -4,7 +4,7 @@ package sessaudit
 // scans must rest on the production message indexes rather than full scans
 // and sorts. EXPLAIN QUERY PLAN never executes a statement, so this is
 // proved against the read-only handle the audit itself would use, over a
-// fixture that carries the same indexes a real rush.db has.
+// migrated store.
 
 import (
 	"context"
@@ -17,14 +17,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/stretchr/testify/require"
 )
-
-// auditPlanFixtureSchema is the rules fixture schema plus the two production
-// message indexes (internal/db/migrations/20261022000001_store_v1_initial.sql):
-// the plan proof is only meaningful against the indexes a real rush.db has.
-const auditPlanFixtureSchema = auditSchemaCore + `
-CREATE INDEX idx_messages_session_id_created_at ON messages (session_id, created_at);
-CREATE INDEX idx_messages_created_at ON messages (created_at);
-` + auditBatchProjectionDDL
 
 // seedAuditPlanDB builds the plan fixture: one session ('audit-plan-1') with
 // messages both inside and far outside a one-day window, written with a
@@ -40,8 +32,7 @@ func seedAuditPlanDB(t *testing.T, dataDir string) string {
 	t.Cleanup(func() { _ = db.Close() })
 
 	ctx := context.Background()
-	_, err = db.ExecContext(ctx, auditPlanFixtureSchema)
-	require.NoError(t, err)
+	migrateAuditStore(t, db)
 
 	now := timeNowUnix()
 	_, err = db.ExecContext(ctx,

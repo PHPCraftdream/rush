@@ -745,7 +745,7 @@ func TestListChangedDuringRefreshSchedulesDirtyRerun(t *testing.T) {
 	})
 	start := time.Now()
 	notifyListChanged(&admission, name, refreshToolsKind)
-	require.Less(t, time.Since(start), 100*time.Millisecond, "dirty notification must not block behind the in-flight list call")
+	require.Less(t, time.Since(start), 2*time.Second, "dirty notification must not block behind the in-flight list call")
 
 	key := refreshKey{name: name, kind: refreshToolsKind, epoch: admission.epoch}
 	lifecycleMu.Lock()

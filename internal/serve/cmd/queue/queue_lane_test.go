@@ -303,10 +303,9 @@ func TestBackoffDelay(t *testing.T) {
 	assert.Equal(t, RetryBackoffMax, BackoffDelay(1000))
 }
 
-// TestEnsureQueueColumnsConcurrentProcesses pins that two processes upgrading a
-// legacy queue table at the same moment both succeed: the loser of a column
-// race gets "duplicate column name" and must treat it as done. Revert-check:
-// returning that error fails one of the concurrent callers.
+// TestEnsureQueueColumnsConcurrentProcesses pins that processes upgrading a
+// legacy queue table at the same moment all succeed. Revert-check: without
+// BEGIN IMMEDIATE a caller fails with "database is locked".
 func TestEnsureQueueColumnsConcurrentProcesses(t *testing.T) {
 	for round := 0; round < 15; round++ {
 		path := filepath.Join(t.TempDir(), "q.db")

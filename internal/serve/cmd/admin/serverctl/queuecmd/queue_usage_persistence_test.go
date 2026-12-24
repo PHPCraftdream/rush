@@ -15,6 +15,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
@@ -28,14 +29,9 @@ func setupTestDB(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite3", ":memory:")
 	require.NoError(t, err)
-	_, err = db.ExecContext(context.Background(), `CREATE TABLE queue_tasks (
-		id TEXT PRIMARY KEY, session_id TEXT, prompt TEXT NOT NULL, role TEXT,
-		max_cost REAL, max_tokens INTEGER, timeout_sec INTEGER,
-		status TEXT NOT NULL, cost REAL DEFAULT 0, tokens INTEGER DEFAULT 0,
-		exit_reason TEXT, created_at INTEGER NOT NULL, started_at INTEGER,
-		finished_at INTEGER, workspace_root TEXT NOT NULL DEFAULT ''
-	)`)
-	require.NoError(t, err)
+	// One connection: each further one would be another empty ":memory:".
+	db.SetMaxOpenConns(1)
+	require.NoError(t, migrater.Migrate(context.Background(), db))
 	return db
 }
 

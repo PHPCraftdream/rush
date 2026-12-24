@@ -30,7 +30,17 @@ import (
 // capped at one connection: a database/sql pool hands out arbitrary
 // connections, and a pragma set on one of them guards only that one.
 func OpenRO(ctx context.Context, dbPath string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_txlock=deferred&_busy_timeout=0", dbPath)
+	return openRO(ctx, fmt.Sprintf("file:%s?mode=ro&_txlock=deferred&_busy_timeout=0", dbPath))
+}
+
+// OpenImmutable is OpenRO with immutable=1: no locks, no -wal or -shm. The WAL
+// is ignored and concurrent writes are not detected, so the caller must check
+// that there is no pending WAL and that the store did not change.
+func OpenImmutable(ctx context.Context, dbPath string) (*sql.DB, error) {
+	return openRO(ctx, fmt.Sprintf("file:%s?mode=ro&immutable=1&_txlock=deferred&_busy_timeout=0", dbPath))
+}
+
+func openRO(ctx context.Context, dsn string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database read-only: %w", err)

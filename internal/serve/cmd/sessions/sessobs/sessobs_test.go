@@ -7,7 +7,6 @@ package sessobs
 
 import (
 	"context"
-	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -108,18 +107,19 @@ func TestOpen_MissingColumnIsUnavailableWithMigrationHint(t *testing.T) {
 	dataDir := t.TempDir()
 	t.Cleanup(func() { releaseStore(t, dataDir) })
 
-	// Build a store whose sessions table predates a migration: present,
-	// but missing columns the observer's queries touch. Created directly
-	// over the raw sqlite driver — no writer, no migration.
-	dbPath := storepath.ActivePath(dataDir)
-	require.NoError(t, os.MkdirAll(filepath.Dir(dbPath), 0o755))
-	old, err := sql.Open("sqlite", "file:"+dbPath)
+	// The migrated store minus one column the observer's queries touch.
+	conn, err := db.Connect(context.Background(), dataDir)
 	require.NoError(t, err)
-	_, err = old.ExecContext(context.Background(), `CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, message_count INTEGER);
-		CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, parts TEXT, created_at INTEGER, updated_at INTEGER);
-		CREATE TABLE batch_nodes (node_id TEXT PRIMARY KEY, root_id TEXT, owner_session_id TEXT, child_session_id TEXT, state TEXT, kind TEXT, tool_call_id TEXT, announced INTEGER);`)
-	require.NoError(t, err)
-	require.NoError(t, old.Close())
+	for _, stmt := range []string{
+		"DROP INDEX idx_sessions_parent_session_id_updated_at",
+		"DROP INDEX idx_sessions_parent_session_id_created_at",
+		"DROP INDEX idx_sessions_workspace_updated",
+		"ALTER TABLE sessions DROP COLUMN parent_session_id",
+	} {
+		_, err = conn.ExecContext(context.Background(), stmt)
+		require.NoError(t, err, stmt)
+	}
+	require.NoError(t, db.Release(dataDir))
 
 	_, err = Open(context.Background(), dataDir)
 	require.ErrorIs(t, err, ErrStoreUnavailable)
