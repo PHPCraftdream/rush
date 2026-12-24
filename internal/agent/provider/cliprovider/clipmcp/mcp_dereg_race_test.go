@@ -19,6 +19,7 @@ package clipmcp
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -80,25 +81,59 @@ func TestQwenMCP_SameProjectSessionsHaveIsolatedRegistrations(t *testing.T) {
 	sessionAName := sessionMCPName(projectID, sessionA)
 	sessionBName := sessionMCPName(projectID, sessionB)
 	require.NotEqual(t, sessionAName, sessionBName)
-	require.NoError(t, registerQwenMCP(sessionAName, "127.0.0.1:5001", "token-a"))
-	require.NoError(t, registerQwenMCP(sessionBName, "127.0.0.1:5002", "token-b"))
+	// Live servers: registration drops entries with nothing listening.
+	addrA, addrB := liveAddr(t), liveAddr(t)
+	require.NoError(t, registerQwenMCP(sessionAName, addrA, "token-a"))
+	require.NoError(t, registerQwenMCP(sessionBName, addrB, "token-b"))
 
 	url, ok := readQwenMCPServerURL(t, home, sessionAName)
 	require.True(t, ok, "session B registration must not replace session A")
-	require.Equal(t, "http://127.0.0.1:5001/mcp", url)
+	require.Equal(t, "http://"+addrA+"/mcp", url)
 	require.Equal(t, "Bearer token-a", readMCPAuthorization(t, home, ".qwen", sessionAName))
 	url, ok = readQwenMCPServerURL(t, home, sessionBName)
 	require.True(t, ok)
-	require.Equal(t, "http://127.0.0.1:5002/mcp", url)
+	require.Equal(t, "http://"+addrB+"/mcp", url)
 	require.Equal(t, "Bearer token-b", readMCPAuthorization(t, home, ".qwen", sessionBName))
 
-	deregisterQwenMCP(sessionAName, "127.0.0.1:5001")
+	deregisterQwenMCP(sessionAName, addrA)
 	_, ok = readQwenMCPServerURL(t, home, sessionAName)
 	require.False(t, ok, "session A cleanup must remove only A")
 	url, ok = readQwenMCPServerURL(t, home, sessionBName)
 	require.True(t, ok, "session A cleanup must preserve B")
-	require.Equal(t, "http://127.0.0.1:5002/mcp", url)
-	deregisterQwenMCP(sessionBName, "127.0.0.1:5002")
+	require.Equal(t, "http://"+addrB+"/mcp", url)
+	deregisterQwenMCP(sessionBName, addrB)
+}
+
+func liveAddr(t *testing.T) string {
+	t.Helper()
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	return l.Addr().String()
+}
+
+// An entry left by a killed rush goes with the next registration; a live one and
+// the user's own stay.
+func TestRegisterGeminiMCP_DropsDeadRushEntries(t *testing.T) {
+	home := isolateHomeDir(t)
+	dead, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	deadAddr := dead.Addr().String()
+	require.NoError(t, dead.Close())
+	deadName := sessionMCPName("rush-0123abcd", "killed")
+	aliveName := sessionMCPName("rush-0123abcd", "alive")
+
+	require.NoError(t, registerGeminiMCP("mine", deadAddr, "t"))
+	require.NoError(t, registerGeminiMCP(aliveName, liveAddr(t), "t"))
+	require.NoError(t, registerGeminiMCP(deadName, deadAddr, "t"))
+	require.NoError(t, registerGeminiMCP(sessionMCPName("rush-0123abcd", "next"), liveAddr(t), "t"))
+
+	_, ok := readGeminiMCPServerURL(t, home, deadName)
+	require.False(t, ok, "the dead rush entry must be gone")
+	_, ok = readGeminiMCPServerURL(t, home, aliveName)
+	require.True(t, ok, "a live session's entry must stay")
+	_, ok = readGeminiMCPServerURL(t, home, "mine")
+	require.True(t, ok, "an entry that is not rush's must stay")
 }
 
 func TestGeminiMCP_SameProjectSessionsHaveIsolatedRegistrations(t *testing.T) {
@@ -113,25 +148,26 @@ func TestGeminiMCP_SameProjectSessionsHaveIsolatedRegistrations(t *testing.T) {
 	sessionBName := sessionMCPName(projectID, sessionB)
 	require.NotEqual(t, sessionAName, sessionBName)
 
-	require.NoError(t, registerGeminiMCP(sessionAName, "127.0.0.1:5001", "token-a"))
-	require.NoError(t, registerGeminiMCP(sessionBName, "127.0.0.1:5002", "token-b"))
+	addrA, addrB := liveAddr(t), liveAddr(t)
+	require.NoError(t, registerGeminiMCP(sessionAName, addrA, "token-a"))
+	require.NoError(t, registerGeminiMCP(sessionBName, addrB, "token-b"))
 
 	url, ok := readGeminiMCPServerURL(t, home, sessionAName)
 	require.True(t, ok, "session B registration must not replace session A")
-	require.Equal(t, "http://127.0.0.1:5001/mcp", url)
+	require.Equal(t, "http://"+addrA+"/mcp", url)
 	require.Equal(t, "Bearer token-a", readMCPAuthorization(t, home, ".gemini", sessionAName))
 	url, ok = readGeminiMCPServerURL(t, home, sessionBName)
 	require.True(t, ok)
-	require.Equal(t, "http://127.0.0.1:5002/mcp", url)
+	require.Equal(t, "http://"+addrB+"/mcp", url)
 	require.Equal(t, "Bearer token-b", readMCPAuthorization(t, home, ".gemini", sessionBName))
 
-	deregisterGeminiMCP(sessionAName, "127.0.0.1:5001")
+	deregisterGeminiMCP(sessionAName, addrA)
 	_, ok = readGeminiMCPServerURL(t, home, sessionAName)
 	require.False(t, ok, "session A cleanup must remove only A")
 	url, ok = readGeminiMCPServerURL(t, home, sessionBName)
 	require.True(t, ok, "session A cleanup must preserve B")
-	require.Equal(t, "http://127.0.0.1:5002/mcp", url)
-	deregisterGeminiMCP(sessionBName, "127.0.0.1:5002")
+	require.Equal(t, "http://"+addrB+"/mcp", url)
+	deregisterGeminiMCP(sessionBName, addrB)
 }
 
 func TestDeregisterQwenMCP_DoesNotClobberNewerSession(t *testing.T) {

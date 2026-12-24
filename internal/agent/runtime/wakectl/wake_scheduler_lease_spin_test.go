@@ -22,6 +22,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// A database that reads but refuses writes (full disk) must not spin the loop.
+func TestWakeScheduler_ClaimFailureWaits(t *testing.T) {
+	fx := newSchedFx(t)
+	_, err := fx.store.CreateSchedule(fx.ctx, fx.createOnce("sess-1", 5*time.Second), fx.now())
+	require.NoError(t, err)
+	_, err = fx.conn.ExecContext(fx.ctx, `CREATE TRIGGER refuse_claim BEFORE UPDATE ON wake_schedules
+		BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`)
+	require.NoError(t, err)
+	fx.start("w1")
+
+	fx.fire(10 * time.Second)
+	require.Equal(t, wakeSchedulerMaxWait, <-fx.armed,
+		"a failed claim must be followed by a pause, not an immediate retry")
+}
+
 func TestWakeScheduler_LiveForeignLeaseSetsNonzeroWait(t *testing.T) {
 	fx := newSchedFx(t)
 	s := fx.start("w1")

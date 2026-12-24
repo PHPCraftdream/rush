@@ -18,12 +18,16 @@ func (t Task) RunSessionID() string {
 // ReclaimAbandoned is ReclaimRunning for the rows whose run is really gone: a
 // runner can die and leave its `rush run` working. A row whose session lock is
 // held, or cannot be probed, stays running; kept lists those ids.
-func (s *Service) ReclaimAbandoned(ctx context.Context, dataDir string) (reclaimed int64, kept []string, err error) {
+//
+// A row abandoned more than maxReclaims times in a row is failed. A reclaimed
+// row for which promptStored is true resumes its session without the prompt.
+func (s *Service) ReclaimAbandoned(ctx context.Context, dataDir string, promptStored func(context.Context, Task) bool) (reclaimed int64, kept []string, err error) {
 	running, err := s.List(ctx, StatusRunning)
 	if err != nil {
 		return 0, nil, fmt.Errorf("list running tasks: %w", err)
 	}
 	ws, home := s.ownershipArgs()
+	var dead []Task
 	for _, task := range running {
 		if task.WorkspaceRoot != ws && (task.WorkspaceRoot != "" || home != 1) {
 			continue // another checkout's row
@@ -31,10 +35,51 @@ func (s *Service) ReclaimAbandoned(ctx context.Context, dataDir string) (reclaim
 		status, _ := filelock.ProbeShared(sessionlock.SessionLockPath(dataDir, task.RunSessionID()))
 		if status != filelock.LockStatusDead {
 			kept = append(kept, task.ID)
+			continue
 		}
+		if reclaimCount(task.ExitReason) >= maxReclaims {
+			reason := fmt.Sprintf("abandoned by %d runs in a row", maxReclaims+1)
+			if err := s.UpdateStatus(ctx, task.ID, StatusFailed, task.Cost, task.Tokens, reason); err != nil {
+				return 0, kept, fmt.Errorf("fail abandoned task %s: %w", task.ID, err)
+			}
+			continue
+		}
+		dead = append(dead, task)
 	}
 	reclaimed, err = s.ReclaimRunning(ctx, kept...)
-	return reclaimed, kept, err
+	if err != nil {
+		return reclaimed, kept, err
+	}
+	for _, task := range dead {
+		wait := ""
+		if promptStored != nil && promptStored(ctx, task) {
+			wait = waitReasonResume
+		}
+		// The count survives the next claim in exit_reason.
+		if _, err := s.db.ExecContext(ctx,
+			"UPDATE queue_tasks SET exit_reason = ?, wait_reason = ? WHERE id = ? AND status = 'pending'",
+			fmt.Sprintf(reclaimedFormat, reclaimCount(task.ExitReason)+1), wait, task.ID,
+		); err != nil {
+			return reclaimed, kept, fmt.Errorf("mark reclaimed task %s: %w", task.ID, err)
+		}
+	}
+	return reclaimed, kept, nil
+}
+
+const (
+	maxReclaims      = 3
+	reclaimedFormat  = "reclaimed %d"
+	waitReasonResume = "resume"
+)
+
+// reclaimCount parses the marker ReclaimAbandoned leaves; a finished attempt
+// overwrites it, which resets the count.
+func reclaimCount(exitReason string) int {
+	var n int
+	if _, err := fmt.Sscanf(exitReason, reclaimedFormat, &n); err != nil {
+		return 0
+	}
+	return n
 }
 
 // ReclaimRunning resets every task stuck in 'running' back to 'pending' so a
