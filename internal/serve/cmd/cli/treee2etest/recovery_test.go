@@ -203,6 +203,93 @@ func TestDurableQuestionStaysAnswerableInTree(t *testing.T) {
 	f.requireNothingShared(t)
 }
 
+// A run killed after its answer leaves an older summary of its tree behind: the
+// list and --continue see the answer. Fails if Summaries or SummaryOf believe a
+// marked tree's summary ("moved" is listed second with its old message count),
+// or RepairSummaries is no longer called (the dead writer's mark stays).
+func TestKilledRunAnswerIsListedAndContinued(t *testing.T) {
+	f := newFixture(t)
+	// updated_at has one second resolution.
+	f.run(t, "moved", "CALL-plain")
+	time.Sleep(1100 * time.Millisecond)
+	f.run(t, "other", "CALL-plain")
+	time.Sleep(1100 * time.Millisecond)
+
+	// The detached job keeps the run alive after its answer.
+	dir := t.TempDir()
+	release := filepath.Join(dir, "release")
+	f.model.scripts["job"] = []step{func([]string) toolCall {
+		return batchRun(f.program("outlast", filepath.Join(dir, "started"), release))
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	t.Cleanup(cancel)
+	cmd, stdout, stderr := f.command(t, ctx, "run", "--role", "smart", "--json", "--session", "moved", "--timeout", "60s", "CALL-job")
+	require.NoError(t, cmd.Start())
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() {
+		_ = os.WriteFile(release, nil, 0o600)
+		_ = cmd.Process.Kill()
+		<-exited
+		time.Sleep(500 * time.Millisecond)
+	})
+	require.Eventually(t, func() bool { return f.storedAnswers("moved") > 0 }, 45*time.Second, 200*time.Millisecond,
+		"no stored answer")
+	select {
+	case <-exited:
+		t.Fatalf("the run ended by itself: %s\n%s", stdout, stderr)
+	default:
+	}
+	require.NoError(t, cmd.Process.Kill())
+	<-exited
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
+	require.Equal(t, []string{"moved"}, f.unsummarized(t))
+
+	type item struct {
+		ID       string `json:"id"`
+		Messages int64  `json:"message_count"`
+	}
+	lines := strings.Split(strings.TrimSpace(f.rush(t, "sessions", "list", "--json")), "\n")
+	require.Len(t, lines, 2)
+	first := decode[item](t, lines[0])
+	require.Equal(t, "moved", first.ID)
+	f.inTree(t, "moved", func(count func(string) int) {
+		require.EqualValues(t, count(`SELECT message_count FROM sessions WHERE id = 'moved'`), first.Messages)
+	})
+	require.Contains(t, f.rush(t, "sessions", "show", "moved", "--with-messages"), "answered: ")
+
+	f.rush(t, "run", "--role", "smart", "--json", "--continue", "--timeout", "45s", "CALL-plain CONTINUED")
+	f.inTree(t, "moved", func(count func(string) int) {
+		require.Positive(t, count(`SELECT COUNT(*) FROM messages WHERE session_id = 'moved' AND parts LIKE '%CONTINUED%'`))
+	})
+	// inTree left marks of its own dead writer; the runs' repair removes them.
+	f.settle(t)
+	f.requireNothingShared(t)
+}
+
+// storedAnswers counts the finished answers to tool results of the session,
+// reading beside a live run without marking its tree.
+func (f *fixture) storedAnswers(session string) (n int) {
+	ctx := context.Background()
+	store := treestore.OpenReadOnly(ctx, f.data)
+	if store == nil {
+		return 0
+	}
+	defer func() { _ = store.Close() }()
+	treeID, err := store.Resolve(ctx, session)
+	if err != nil {
+		return 0
+	}
+	conns, err := store.Open(ctx, treeID)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = store.Release(treeID) }()
+	_ = conns.Read.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages
+		WHERE session_id = ? AND role = 'assistant' AND finished_at IS NOT NULL AND parts LIKE '%answered: %'`, session).Scan(&n)
+	return n
+}
+
 // treeText reads one text value from the tree database of the session.
 func (f *fixture) treeText(t *testing.T, session, query string) (out string) {
 	t.Helper()

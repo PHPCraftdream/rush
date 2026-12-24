@@ -145,6 +145,11 @@ func RepairSummaries(ctx context.Context, sessions any, budget time.Duration) er
 	return treesOf(sessions).RepairSummaries(ctx, budget)
 }
 
+// Reindex is treestore.Reindex on the trees of sessions.
+func Reindex(ctx context.Context, sessions any) (summarized, busy int, err error) {
+	return treesOf(sessions).Reindex(ctx)
+}
+
 // RetentionStore is the periodic purge of finished batch work.
 type RetentionStore interface {
 	BatchPurgeExpiredWithin(ctx context.Context, cutoff int64, budget time.Duration) (int64, error)

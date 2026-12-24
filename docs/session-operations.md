@@ -18,6 +18,16 @@ Lock listings are read-only by default. Heartbeat age alone does not prove death
 
 `end_turn` finishes an assistant turn, not the session or every task it started. `between_turns` means live work still holds the session open. An `unknown` batch/session read is incomplete evidence, not proof of absence, idleness, or completion. In batch state, `cancelling` is nonterminal until termination is confirmed; a stop request or accepted acknowledgement is not that confirmation. Check the batch tree with `rush batch show <root-id>` and use terminal node/root states and their outcomes to determine task completion.
 
+## Per-tree session store
+
+`options.store.layout` is `single` by default. With `per_tree`, each new top-level session and its sub-agents keep their data (messages, batch work, questions, wake timers, queued runs) in a database of their own under `trees/` in the data directory. Existing sessions are not migrated and stay in the shared store; both kinds are listed, continued and managed by the same commands.
+
+This cannot be undone for a data directory: once the first tree holds data, older rush builds refuse to open that directory, and setting the layout back to `single` only keeps new sessions in the shared store. Do not run a build without tree summaries against the same directory, even one that can open it: its writes would leave the listed data out of date.
+
+`sessions list`, `run --continue` and the background passes read a summary of each tree from the tree registry instead of opening every database. A tree that a process has open, or that holds unfinished work, is still opened. Rush refreshes the summaries by itself, also after a killed process. One consequence: a damaged database of a finished session stays in the list, and the error appears when the session is opened. `grep`, `stats`, `audit`, `cache`, `gc`, `reap` and `tree` still open every tree.
+
+Run `rush sessions reindex` when the summaries cannot be trusted: after a power failure, or after copying or restoring files of the data directory by hand. It rebuilds them all without a time limit and changes no session data. It is safe while other rush processes run; a tree one of them has open is left to that process. A tree that cannot be read is named, stays without a summary, and the command exits with an error.
+
 ## Checkout ownership
 
 Sessions belong to the workspace root that created them; a run from a different checkout/worktree cannot drive that session. `git_branch` is audit attribution, not an ownership test. This ownership boundary does not serialize concurrent edits to the same files, so use separate worktrees when independent work overlaps.

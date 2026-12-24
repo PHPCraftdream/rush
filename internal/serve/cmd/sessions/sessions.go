@@ -40,7 +40,8 @@ Orchestrate: cancel <id> (graceful DB-flag stop), fork <id> [--at N],
              tree (parent-child hierarchy), gc (garbage-collect stale)
 Cleanup:     expire [--dry-run] [--age <duration>] [--yes] (finished inactive trees), purge <age> [--matching <glob>] [--no-reclaim], kill <id> (force-unlock),
              reap (remove all orphan locks), gc [--no-reclaim],
-             compact (convert legacy store and VACUUM; reclaim threshold: >20% or >256 MiB)`,
+             compact (convert legacy store and VACUUM; reclaim threshold: >20% or >256 MiB),
+             reindex (rebuild the registry summaries of per-tree sessions)`,
 }
 
 var (
@@ -78,6 +79,7 @@ func NewSessionsCmd() *cobra.Command {
 		sessionsTreeCmd := sessview.NewSessionsTreeCmd(cmdkit.SetupApp)
 		sessionsCompactCmd := sessclean.NewSessionsCompactCmd()
 		sessionsInjectCmd := sesslive.NewSessionsInjectCmd()
+		sessionsReindexCmd := sessclean.NewSessionsReindexCmd(cmdkit.SetupAppLite)
 		sessionsCmd.AddCommand(
 			sessionsListCmd,
 			sessionsDeleteCmd,
@@ -104,6 +106,7 @@ func NewSessionsCmd() *cobra.Command {
 			sessionsTreeCmd,
 			sessionsAuditCmd,
 			sessionsCompactCmd,
+			sessionsReindexCmd,
 			sessverify.NewSessionsVerifyCmd(cmdkit.SetupAppLite),
 		)
 		// Keep Inject and Jobs appended after the existing sessions command set.
