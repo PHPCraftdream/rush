@@ -230,8 +230,8 @@ func (s *Service) ensure(ctx context.Context) error {
 
 // queueColumns lists the current column names of queue_tasks (empty when the
 // table does not exist yet).
-func queueColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
-	rows, err := db.QueryContext(ctx, "PRAGMA table_info(queue_tasks)")
+func queueColumns(ctx context.Context, conn *sql.Conn) (map[string]bool, error) {
+	rows, err := conn.QueryContext(ctx, "PRAGMA table_info(queue_tasks)")
 	if err != nil {
 		return nil, err
 	}
@@ -255,13 +255,31 @@ func queueColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
 // creates the active-worktree uniqueness index. If PRAGMA table_info returns
 // no rows (table not created yet), it returns nil and lets the normal
 // queries fail naturally.
-func ensureQueueColumns(ctx context.Context, db *sql.DB) error {
-	existing, err := queueColumns(ctx, db)
+//
+// The upgrade runs under BEGIN IMMEDIATE: a bare ALTER TABLE starts as a read
+// and, when another process writes meanwhile, fails with "database is locked"
+// at once, without waiting busy_timeout.
+func ensureQueueColumns(ctx context.Context, db *sql.DB) (err error) {
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	if len(existing) == 0 {
-		return nil
+	defer conn.Close()
+	if existing, err := queueColumns(ctx, conn); err != nil || len(existing) == 0 {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("queue ensure columns: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+		}
+	}()
+	// Read under the write lock: another process may have upgraded meanwhile.
+	existing, err := queueColumns(ctx, conn)
+	if err != nil {
+		return err
 	}
 
 	type colDef struct{ name, ddl string }
@@ -293,18 +311,17 @@ func ensureQueueColumns(ctx context.Context, db *sql.DB) error {
 		if existing[c.name] {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, c.ddl); err != nil {
-			// A concurrent process added it between our PRAGMA read and this ALTER.
-			if strings.Contains(err.Error(), "duplicate column name") {
-				continue
-			}
+		if _, err := conn.ExecContext(ctx, c.ddl); err != nil {
 			return fmt.Errorf("queue ensure column %s: %w", c.name, err)
 		}
 	}
-	_, err = db.ExecContext(ctx,
+	_, err = conn.ExecContext(ctx,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_worktree_active ON queue_tasks(workspace_root, worktree) WHERE worktree != '' AND status IN ('pending','running')`)
 	if err != nil {
 		return fmt.Errorf("queue ensure worktree index: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("queue ensure columns: %w", err)
 	}
 	return nil
 }
