@@ -16,15 +16,10 @@ cleanup() {
 	fi
 }
 trap cleanup EXIT
+# pwd turns a drive-letter path into one without a colon, which would split PATH.
 if ! mock_dir="$(mktemp -d)" || ! mock_dir="$(cd "$mock_dir" && pwd)"; then
 	exit 1
 fi
-# A drive-letter path would split PATH at its colon, and the real go would run.
-if command -v cygpath >/dev/null 2>&1; then
-	mock_dir="$(cygpath -u "$mock_dir")"
-fi
-# A drive-letter path holds a colon, which would split PATH.
-mock_dir="$(cd "$mock_dir" && pwd)" || exit 1
 cat >"$mock_dir/go" <<'EOF'
 #!/usr/bin/env bash
 case "${CHECK_LIST_PACKAGES_MODE:-valid}" in
