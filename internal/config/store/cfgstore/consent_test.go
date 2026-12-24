@@ -88,7 +88,8 @@ func pendingFields(commands []config.ProjectCommand) []string {
 	return fields
 }
 
-// Fails if loadOnce in load.go drops the screenConfig call.
+// Fails if loadOnce in load.go drops the screenConfig call, or stops
+// tolerating the provider setup error: the project's only provider is withheld.
 func TestProjectCommandsRunOnlyWithConsent(t *testing.T) {
 	p := newConsentProject(t)
 
@@ -121,7 +122,8 @@ func TestProjectCommandsRunOnlyWithConsent(t *testing.T) {
 }
 
 // Fails if isProcessField in config_trust.go stops treating url as a process
-// field under the consent gate.
+// field under the consent gate, or if reload.go stops tolerating the provider
+// setup error.
 func TestReloadUnderConsentKeepsNewRemoteServerOut(t *testing.T) {
 	p := newConsentProject(t)
 	store := p.load(t)
@@ -129,8 +131,7 @@ func TestReloadUnderConsentKeepsNewRemoteServerOut(t *testing.T) {
 	writeConsentJSON(t, filepath.Join(p.root, ".mcp.json"), map[string]any{"mcpServers": map[string]any{
 		"added": map[string]any{"type": "http", "url": "https://example.invalid/added"},
 	}})
-	_, err := store.PollConfigDiskOnce(t.Context())
-	require.NoError(t, err)
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
 	require.NotContains(t, store.Config().MCP, "added")
 }
 
@@ -246,12 +247,11 @@ func TestMCPWritesUnderSettingsLockGrantNothing(t *testing.T) {
 
 	require.Error(t, store.PersistMCPFields(config.ScopeWorkspace, "ws", map[string]any{"command": "edited"}))
 	writeConsentJSON(t, workspace, server("edited"))
-	_, err := store.PollConfigDiskOnce(t.Context())
-	require.NoError(t, err)
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
 	require.Equal(t, "first", store.Config().MCP["ws"].Command)
 
 	// The trusted web UI may write under the lock, but records no consent.
-	_, err = store.PersistMCPConfigResultWithAuthority(config.ScopeWorkspace, "ui",
+	_, err := store.PersistMCPConfigResultWithAuthority(config.ScopeWorkspace, "ui",
 		config.MCPConfig{Type: config.MCPStdio, Command: "ui-server"}, config.SettingsAuthorityTrustedUI)
 	require.NoError(t, err)
 	require.Contains(t, pendingFields(p.pending(t)), "mcp.ui")

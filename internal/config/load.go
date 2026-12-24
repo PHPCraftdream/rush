@@ -359,7 +359,7 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			}
 		}
 
-		if err := provresolve.ConfigureProvidersWithScope(context.Background(), cfg, env, valueResolver, knownProviders, store.RemoveConfigFieldBestEffort, cliModels, discoveryProviders); err != nil {
+		if err := provresolve.ConfigureProvidersWithScope(context.Background(), cfg, env, valueResolver, knownProviders, store.RemoveConfigFieldBestEffort, cliModels, discoveryProviders); err != nil && !consent.Tolerates(err) {
 			return fmt.Errorf("failed to configure providers: %w", err)
 		}
 
