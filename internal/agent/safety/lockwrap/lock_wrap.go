@@ -41,13 +41,10 @@ func lockedOptions() machinelock.Options {
 }
 
 // Hold waits for the named lock for a caller that supervises its own process.
-// release must run only after that process has really exited.
-func Hold(ctx context.Context, name, rawCommand string) (release func(), err error) {
-	h, err := machinelock.Acquire(ctx, name, machinelock.Record{Command: rawCommand}, lockedOptions().Wait)
-	if err != nil {
-		return nil, err
-	}
-	return func() { _ = h.Release() }, nil
+// The caller retargets the handle to that process and releases it only after
+// the process has really exited.
+func Hold(ctx context.Context, name, rawCommand string) (*machinelock.Handle, error) {
+	return machinelock.Acquire(ctx, name, machinelock.Record{Command: rawCommand}, lockedOptions().Wait)
 }
 
 func runLocked(ctx context.Context, name string, record machinelock.Record, argv []string, stdout, stderr *os.File) (int, error) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -239,6 +241,90 @@ func TestRetainedLeafRunsUnderMachineLock(t *testing.T) {
 				require.Empty(t, entries, "lock was not released")
 			})
 		}
+	}
+}
+
+func TestRetainedLeafLockHolderIsChildProcess(t *testing.T) {
+	argv := argvParams(t, "pid")
+	shellCommand := fmt.Sprintf("%q %s pid", filepath.ToSlash(argv.Program), argvHelper)
+	// read returns the leaf's first output.
+	type read func(context.Context) ([]byte, error)
+	for _, tc := range []struct {
+		tool, command string
+		params        any
+		build         func(*testing.T) fantasy.AgentTool
+		leaf          func(context.Context, chan<- read) context.Context
+	}{
+		{
+			tool: BashToolName, command: shellCommand,
+			params: BashParams{Command: shellCommand},
+			build:  func(t *testing.T) fantasy.AgentTool { return newBashToolForTest(t.TempDir()) },
+			leaf: func(ctx context.Context, started chan<- read) context.Context {
+				return WithShellLeaf(ctx, ShellLeaf{OnStart: func(e *shellbg.BackgroundExecution) {
+					started <- func(ctx context.Context) ([]byte, error) {
+						out, err := e.ReadOutput(ctx, 0)
+						return out.Data, err
+					}
+				}})
+			},
+		},
+		{
+			tool:    RunCommandToolName,
+			command: RunCommandPermissionsParams{Program: argv.Program, Args: argv.Args}.RunAllowlistCommand(),
+			params:  argv,
+			build:   func(t *testing.T) fantasy.AgentTool { return newRunCommandToolForTest(t, t.TempDir()) },
+			leaf: func(ctx context.Context, started chan<- read) context.Context {
+				return WithArgvLeaf(ctx, &ArgvLeaf{OnStart: func(p *ArgvProcess) {
+					started <- func(ctx context.Context) ([]byte, error) {
+						out, err := p.ReadOutput(ctx, 0)
+						return out.Data, err
+					}
+				}})
+			},
+		},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			isolateLockWrap(t, "regex:.*argv_leaf_helper.*", tc.command)
+			tool := tc.build(t)
+			input, err := json.Marshal(tc.params)
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), SessionIDContextKey, "leaf-holder"))
+			defer cancel()
+			started := make(chan read, 1)
+			ctx = tc.leaf(ctx, started)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = tool.Run(ctx, fantasy.ToolCall{ID: "leaf", Name: tc.tool, Input: string(input)})
+			}()
+			defer func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(30 * time.Second):
+					t.Error("leaf did not return")
+				}
+			}()
+
+			var output read
+			select {
+			case output = <-started:
+			case <-time.After(30 * time.Second):
+				t.Fatal("leaf did not start")
+			}
+			readCtx, readCancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer readCancel()
+			data, err := output(readCtx)
+			require.NoError(t, err)
+			var pid int
+			_, err = fmt.Sscanf(string(data), "pid=%d", &pid)
+			require.NoError(t, err, string(data))
+
+			require.Eventually(t, func() bool {
+				entry, ok := onlyLock()
+				return ok && entry.Holder != nil && entry.Holder.PID == pid && entry.Holder.OwnerPID == os.Getpid()
+			}, 30*time.Second, 20*time.Millisecond, "holder record does not name the command's process")
+		})
 	}
 }
 

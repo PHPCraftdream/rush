@@ -597,8 +597,8 @@ func applyBackgroundJobLimits(ctx context.Context) context.Context {
 type lockWaitKey struct{}
 
 // WithLockWaitProgress reports a retained leaf starting to wait for a machine
-// lock (true) and obtaining it (false).
-func WithLockWaitProgress(ctx context.Context, fn func(waiting bool)) context.Context {
+// lock (its name) and the wait ending ("").
+func WithLockWaitProgress(ctx context.Context, fn func(lock string)) context.Context {
 	return context.WithValue(ctx, lockWaitKey{}, fn)
 }
 
@@ -611,22 +611,24 @@ func holdLeafLock(ctx *context.Context, command string) (release func(), err err
 	if !wrap {
 		return func() {}, nil
 	}
-	progress, _ := (*ctx).Value(lockWaitKey{}).(func(bool))
-	if progress != nil {
-		progress(true)
+	progress, ok := (*ctx).Value(lockWaitKey{}).(func(string))
+	if !ok {
+		progress = func(string) {}
 	}
+	progress(lockName)
 	fmt.Fprintf(os.Stderr, "wrapped by machine lock %s\n", lockName)
-	release, err = lockwrap.Hold(*ctx, lockName, command)
+	held, err := lockwrap.Hold(*ctx, lockName, command)
+	progress("")
 	if err != nil {
 		return nil, fmt.Errorf("machine lock %s failed: %w", lockName, err)
 	}
+	release = func() { _ = held.Release() }
 	if err := (*ctx).Err(); err != nil {
 		release()
 		return nil, err
 	}
-	if progress != nil {
-		progress(false)
-	}
+	// Best effort: an unwritten retarget leaves this process as the holder.
+	*ctx = shellbg.WithJobProcessStarted(*ctx, func(pid int) { _ = held.Retarget(pid) })
 	limits, ok := BackgroundJobLimitsFrom(*ctx)
 	if !ok {
 		limits.WallTimeout = shellbg.DefaultJobWallTimeout
@@ -637,6 +639,9 @@ func holdLeafLock(ctx *context.Context, command string) (release func(), err err
 	*ctx = WithBackgroundJobLimits(*ctx, limits.WallTimeout, limits.IdleQuiet)
 	return release, nil
 }
+
+// noteLeafProcess reports an argv leaf's process to its lock holder.
+func noteLeafProcess(ctx context.Context, pid int) { shellbg.JobProcessStarted(ctx, pid) }
 
 // leafLockFailure keeps a canceled wait fatal and any other failure model-visible.
 func leafLockFailure(ctx context.Context, err error) (fantasy.ToolResponse, error) {

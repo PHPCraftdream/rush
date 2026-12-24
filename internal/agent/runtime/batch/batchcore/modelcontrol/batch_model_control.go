@@ -190,6 +190,12 @@ func (c *Access) Output(ctx context.Context, caller, root, node string, cursor u
 	}
 	readCtx, readCancel := context.WithTimeout(ctx, batchOutputReadWait)
 	chunk, err := c.runner.Output(readCtx, jobbatch.ID(node), cursor)
+	// A shell leaf waiting for a machine lock has no handle yet and refuses at
+	// once; pace it like any other silent job.
+	if errors.Is(err, jobbatch.ErrNotStarted) && ctx.Err() == nil && batchmeta.JobLockWaitFor(node) != "" {
+		<-readCtx.Done()
+		err = readCtx.Err()
+	}
 	waitTimedOut := err != nil && ctx.Err() == nil && readCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded)
 	readCancel()
 	if err != nil {
@@ -266,6 +272,9 @@ func (c *Access) runningBatchOutput(ctx context.Context, owner, root, node strin
 				if idle, ok := nodeIdleSeconds(n.NodeID, n.StartedAt); ok {
 					job["idle_seconds"] = idle
 				}
+				if lock := batchmeta.JobLockWaitFor(n.NodeID); lock != "" {
+					job["waiting_for_lock"] = lock
+				}
 				jobs = append(jobs, job)
 			}
 		}
@@ -311,7 +320,10 @@ func (c *Access) runningBatchOutput(ctx context.Context, owner, root, node strin
 		"running_jobs": jobs,
 		"cancel":       cancel,
 	}
-	if hasIdle {
+	if lock := batchmeta.JobLockWaitFor(node); lock != "" {
+		out["waiting_for_lock"] = lock
+		out["message"] = fmt.Sprintf("batch job %s has not started: it waits for machine lock %q (age %ds). Cancel it with batch_stop {\"root_id\":%q,\"node_id\":%q}; call batch_output again with cursor %d to keep waiting.", node, lock, age, root, node, cursor)
+	} else if hasIdle {
 		out["idle_seconds"] = idle
 		out["message"] = fmt.Sprintf("batch job %s is still running (age %ds, idle %ds, no new output within %s). Cancel it with batch_stop {\"root_id\":%q,\"node_id\":%q}; call batch_output again with cursor %d to keep waiting.", node, age, idle, batchOutputReadWait, root, node, cursor)
 	} else {

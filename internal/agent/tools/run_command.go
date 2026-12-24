@@ -268,8 +268,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			buf.onWrite = BackgroundJobOutputFrom(ctx)
 			cmd.Stdout = buf
 			cmd.Stderr = buf
-			// Tree-kill on ctx cancellation (batch_stop, terminate_and_wake
-			// timeout -- task #1023 §3), not just the direct process.
+			// Tree-kill on cancel (batch_stop, task #1023 §3), not only the child.
 			guard := regularopen.ConfigureRunCommandProcess(cmd)
 			execErr := cmd.Start()
 			watchdogReason := ""
@@ -585,6 +584,7 @@ func runArgvLeaf(ctx context.Context, leaf *ArgvLeaf, cmd *exec.Cmd, buf *runCom
 			panic(v)
 		}
 	}()
+	noteLeafProcess(ctx, cmd.Process.Pid)
 	if leaf.OnStart != nil {
 		leaf.OnStart(p)
 	}

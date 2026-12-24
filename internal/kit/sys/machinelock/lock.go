@@ -65,6 +65,9 @@ type Record struct {
 	Stuck       bool      `json:"stuck,omitempty"`
 	Snapshot    string    `json:"snapshot,omitempty"`
 	Quarantined bool      `json:"quarantined,omitempty"`
+	// OwnerPID is set by Retarget: the acquirer also keeps the lock alive.
+	OwnerPID      int    `json:"owner_pid,omitempty"`
+	OwnerStartKey string `json:"owner_start_key,omitempty"`
 }
 
 // Waiter describes a process waiting for a named lock.
@@ -603,11 +606,29 @@ func recordAlive(pid int, key string) bool {
 	return got == key
 }
 
-// recordAliveFrom is recordAlive over a full record. A legacy record (empty
-// start key) whose live PID was created after the record was written is
-// dead: the PID was reused by a younger process. A zero StartedAt or
-// unreadable creation info cannot prove reuse and stays conservatively alive.
+// Retarget moves the holder record to pid, the process doing the work, so the
+// lock outlives the acquirer while pid runs. The acquirer, while alive, still
+// holds it: it may start further processes.
+func (h *Handle) Retarget(pid int) error {
+	return updateRecord(h, func(r *Record) {
+		if r.OwnerPID == 0 {
+			r.OwnerPID, r.OwnerStartKey = r.PID, r.StartKey
+		}
+		recordChildPID(r, pid)
+	})
+}
+
+// recordAliveFrom is recordAlive over a full record: its PID or its owner.
 func recordAliveFrom(r Record) bool {
+	return pidAliveFrom(r) || (r.OwnerPID > 0 &&
+		pidAliveFrom(Record{PID: r.OwnerPID, StartKey: r.OwnerStartKey, StartedAt: r.StartedAt}))
+}
+
+// pidAliveFrom checks r.PID. A legacy record (empty start key) whose live PID
+// was created after the record was written is dead: the PID was reused by a
+// younger process. A zero StartedAt or unreadable creation info cannot prove
+// reuse and stays conservatively alive.
+func pidAliveFrom(r Record) bool {
 	if !processAliveOf(r.PID) {
 		return false
 	}
