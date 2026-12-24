@@ -109,7 +109,23 @@ export class SitterRunner {
     this.timer = window.setInterval(this.tick, mins * 60 * 1000);
   }
 
-  /** Stops the sitter. */
+  /** Stops this tab's sitter when another tab switches the same session's off. */
+  private onStorage = (event: StorageEvent): void => {
+    const s = sitterCarburetor.getData().sitter;
+    if (s.running && s.sessionID && SitterCarburetor.isOff(event, s.sessionID)) this.stop();
+  };
+
+  /**
+   * The operator's "off": stops the sitter here and in the other tabs of the session.
+   *
+   * @param sessionID - the session; this tab's watched one by default
+   */
+  public off(sessionID = sitterCarburetor.getData().sitter.sessionID): void {
+    if (sessionID) SitterCarburetor.announceOff(sessionID);
+    this.stop();
+  }
+
+  /** Stops this tab's sitter. */
   public stop(): void {
     if (this.timer !== undefined) {
       clearInterval(this.timer);
@@ -124,6 +140,8 @@ export class SitterRunner {
    * If the saved session no longer exists on the server, the first tick quietly drops the sitter.
    */
   public restore(): void {
+    // The same listener is registered once, however often this is called.
+    window.addEventListener("storage", this.onStorage);
     try {
       const saved = SitterCarburetor.readSaved();
       if (saved?.sessionID && saved.intervalMin && saved.intervalMin > 0) {
@@ -154,11 +172,11 @@ export class SitterRunner {
     const targetSession = sitterCarburetor.getData().sitter.sessionID || sessionsCarburetor.getData().activeSessionID;
     if (!targetSession) return true; // nothing to attach to, swallow silently
     if (arg === "off" || arg === "stop" || arg === "0") {
-      this.stop();
+      this.off(targetSession);
       return true;
     }
     if (!arg) {
-      if (sitterCarburetor.getData().sitter.running) this.stop();
+      if (sitterCarburetor.getData().sitter.running) this.off(targetSession);
       else this.start(targetSession, DEFAULT_MINUTES);
       return true;
     }

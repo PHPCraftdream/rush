@@ -170,3 +170,22 @@ for (const otherTab of [false, true]) {
     await expect.poll(() => page.evaluate(countSent, "send_message")).toBe(otherTab ? 0 : 1);
   });
 }
+
+test("/sitter off in one tab stops the sitter in another", async ({ page }) => {
+  await page.addInitScript(armSitter, SESSION);
+  await page.goto("/");
+  await listSession(page, { Todos: [{ content: "x", status: "pending" }] });
+  const pill = page.getByTestId("header-sitter-pill");
+  await expect(pill).toBeVisible();
+
+  // Same context: shared localStorage and clock.
+  const other = await page.context().newPage();
+  await setupMockWS(other);
+  await other.route("/auth/check", fulfillAuthOk);
+  await openSession(other);
+  await send(other, "/sitter off");
+
+  await expect(pill).toHaveCount(0);
+  await page.clock.fastForward(61_000);
+  expect(await page.evaluate(countSent, "send_message")).toBe(0);
+});
