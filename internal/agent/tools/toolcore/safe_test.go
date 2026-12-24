@@ -30,6 +30,9 @@ func TestSafeCommands_GenuinelySafeCommandsStillFast(t *testing.T) {
 		"printenv",
 		"git status",
 		"git diff HEAD~1",
+		"git show stash@{0}",
+		"git log HEAD@{1}",
+		"git diff @{u}..HEAD",
 		"whoami",
 	}
 	for _, cmd := range safe {

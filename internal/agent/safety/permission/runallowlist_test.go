@@ -399,3 +399,20 @@ func TestAllowsRequest_ParamsWithoutCommandProviderUseToolTable(t *testing.T) {
 		ToolName: "othertool", Action: "run", Params: plainParams{Path: "/tmp"},
 	}))
 }
+
+func TestBashCommandAllowed_RefusesWordsTheShellRewrites(t *testing.T) {
+	patterns := []string{"git log", "git grep", "go test"}
+	compiled, err := BuildRunAllowlist(RunAllowlistSpec{Restrict: true, AllowBash: patterns})
+	require.NoError(t, err)
+
+	for _, command := range []string{
+		`git grep \-O needle`,
+		"git log {--output=changed.txt,HEAD}",
+		"git log [-]-output=changed.txt",
+	} {
+		assert.False(t, bashCommandAllowed(compiled.bashPatterns, command), command)
+	}
+	assert.True(t, bashCommandAllowed(compiled.bashPatterns, "git log HEAD@{1}"))
+	// Lock matching runs literal argv and keeps Windows paths.
+	assert.True(t, MatchBashCommand(patterns, `go test .\pkg`))
+}
