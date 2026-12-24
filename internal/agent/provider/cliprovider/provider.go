@@ -49,6 +49,9 @@ var (
 // CL-A facade aliases for the spec catalog and CLI spec type (design §3.5).
 var All = clipspec.All
 
+// ApplyLastRequestContext: see clipspec.
+var ApplyLastRequestContext = clipspec.ApplyLastRequestContext
+
 type CLISpec = clipspec.CLISpec
 
 // streamEvent is the Claude CLI stream-json envelope; moved to clipspec in CL-A.
