@@ -465,18 +465,6 @@ func MarkSharedWorkspace(mainDataDir, wsRoot string) error {
 	return nil
 }
 
-// workspaceHomeFlag is the process-wide "owns its own data directory"
-// flag behind WorkspaceHome. It defaults to true (every pre-SD-D process
-// is home) and Load stores !dataDirIsSharedOfLinkedWorktree exactly once;
-// reload never touches it (WS-3).
-var workspaceHomeFlag atomic.Bool
-
-func init() { workspaceHomeFlag.Store(true) }
-
-// setDataDirHomeForTest overrides the process home flag from white-box
-// tests. Tests using it must restore true.
-func setDataDirHomeForTest(v bool) { workspaceHomeFlag.Store(v) }
-
 // setDataDirRedirectionOverride sets the under-test guard override and
 // returns a restore function for defer.
 func setDataDirRedirectionOverride(v int) func() {
@@ -507,8 +495,8 @@ func setOSExecutablePathForTest(path string) func() {
 // below is a one-line forwarder added per the boundary rule (≤15 local
 // copies allowed; this cluster uses ZERO copies — every need is closed
 // with an exported forwarder here plus a facade forwarder in the root
-// package). Mutable state is never exported directly: workspaceHomeFlag
-// and worktreeRootCache are reached only through these functions.
+// package). Mutable state is never exported directly: worktreeRootCache
+// is reached only through these functions.
 
 // ResolveDataDirectory forwards resolveDataDirectory.
 func ResolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (string, DataDirSource) {
@@ -548,13 +536,6 @@ func CachePathFor(name string) string { return cachePathFor(name) }
 
 // SystemConfigPath re-exports the GOOS-selected systemConfigPath const.
 const SystemConfigPath = systemConfigPath
-
-// SetWorkspaceHome stores the process home flag (workspaceHomeFlag) for
-// staying-root load.go, which previously wrote the variable directly.
-func SetWorkspaceHome(v bool) { workspaceHomeFlag.Store(v) }
-
-// SetDataDirHomeForTest forwards setDataDirHomeForTest.
-func SetDataDirHomeForTest(v bool) { setDataDirHomeForTest(v) }
 
 // SetOSExecutablePathForTest forwards setOSExecutablePathForTest.
 func SetOSExecutablePathForTest(path string) func() { return setOSExecutablePathForTest(path) }

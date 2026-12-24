@@ -153,10 +153,10 @@ var queueAddCmd = &cobra.Command{
 
 		// WS-1 (#1142 step C): stamp the row with THIS checkout's workspace so
 		// its own `queue run` claims it and another checkout's runner does not.
-		// home is the single-source flag (config.WorkspaceHome(); false only for a
+		// home is the store's flag (ConfigStore.WorkspaceHome; false only for a
 		// linked worktree on the shared data directory, SD-D #1143), never a
 		// function of the root.
-		q := queue.NewServiceWithWorkspace(a.DB(), config.WorkspaceRoot(a.Store().WorkingDir()), config.WorkspaceHome())
+		q := queue.NewServiceWithWorkspace(a.DB(), config.WorkspaceRoot(a.Store().WorkingDir()), a.Store().WorkspaceHome())
 		var timeoutSec int64
 		if timeout > 0 {
 			timeoutSec = int64(timeout.Seconds())
@@ -368,7 +368,7 @@ with a due_at backoff and is skipped by later claims until it is due.`,
 		}
 		defer release()
 
-		q := queue.NewServiceWithWorkspace(a.DB(), ws, config.WorkspaceHome())
+		q := queue.NewServiceWithWorkspace(a.DB(), ws, a.Store().WorkspaceHome())
 		ctx := cmd.Context()
 
 		// Reclaim tasks orphaned in 'running' by a previous runner that
