@@ -150,9 +150,11 @@ type Querier interface {
 	BatchResetDeleteOwnerNodes(ctx context.Context, ownerSessionID string) (int64, error)
 	BatchResumeRootByRootID(ctx context.Context, rootID string) (BatchResumeRoot, error)
 	BatchResumeRootInsert(ctx context.Context, arg BatchResumeRootInsertParams) error
-	// Count and purge both consume this exact whole-root predicate. A non-empty
-	// only_root_id re-evaluates it for ONE root (the purge re-check under the writer).
-	BatchRetentionRoots(ctx context.Context, arg BatchRetentionRootsParams) ([]BatchNode, error)
+	// BatchRetentionRoots for ONE root (the re-check under the writer). A separate
+	// query: an optional-root OR term cannot seek and scans every node.
+	BatchRetentionRoot(ctx context.Context, arg BatchRetentionRootParams) ([]BatchNode, error)
+	// Count and the purge candidate scan. BatchRetentionRoot repeats this predicate.
+	BatchRetentionRoots(ctx context.Context, cutoff int64) ([]BatchNode, error)
 	// Acquire write ownership before evaluating retention; no history is deleted.
 	BatchRetentionWriter(ctx context.Context) error
 	BumpBatchResumeAttemptQuestionSeq(ctx context.Context, arg BumpBatchResumeAttemptQuestionSeqParams) error
