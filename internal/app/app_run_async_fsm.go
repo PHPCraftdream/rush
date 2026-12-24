@@ -572,7 +572,7 @@ func (l *cliLoop) exit(err error, reason string) (*RunResult, error) {
 		}
 	}
 	if final != nil {
-		review.ApplyExitCarryOver(final, err, l.lastFailed, reason, l.runErr)
+		review.ApplyExitCarryOver(final, err, l.lastFailed, reason, l.runErr, runRoleName(l.overrides))
 	}
 	return l.finish(err)
 }

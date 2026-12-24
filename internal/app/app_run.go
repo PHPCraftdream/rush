@@ -794,17 +794,7 @@ func runRoleName(overrides RunOverrides) string {
 
 // shellQuoteRunRole quotes an exact role name for the POSIX resume command.
 func shellQuoteRunRole(role string) string {
-	if role == "" {
-		return "smart"
-	}
-	for _, r := range role {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
-			r == '-' || r == '_' || r == '.' || r == '@' || r == '/' || r == ':' || r == '+' {
-			continue
-		}
-		return "'" + strings.ReplaceAll(role, "'", `'\''`) + "'"
-	}
-	return role
+	return review.ShellQuoteRole(role)
 }
 
 // resolveRunRole freezes a custom role for one logical execution. A caller

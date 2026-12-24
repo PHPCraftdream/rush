@@ -1,6 +1,6 @@
 // Fork patch: batch 13 — `rush models unset [smart|fast|both] [--global|--local]`
 // removes a model override from the chosen scope so the other scope takes
-// effect, without having to hand-edit rush.json or `rm` the whole file.
+// effect, without having to hand-edit rush.ktav or `rm` the whole file.
 package modelopts
 
 import (
@@ -17,7 +17,7 @@ var modelsUnsetCmd = &cobra.Command{
 	Use:   "unset [smart|fast|worker|reviewer|both|all]",
 	Short: "Remove a model override from the chosen scope (defaults to smart+fast, global scope)",
 	Long: `Delete the models.<slot> entry (or entries) from the chosen scope's
-rush.json so the OTHER scope's value becomes effective again.
+rush.ktav so the OTHER scope's value becomes effective again.
 
 Positional arg (optional):
   smart     — only the smart slot
@@ -28,8 +28,8 @@ Positional arg (optional):
   all       — all four slots, including worker/reviewer
 
 Scope flags (mutually exclusive):
-  --global  (default) ~/.local/share/rush/rush.json
-  --local             ./.rush/rush.json
+  --global  (default) ~/.local/share/rush/rush.ktav
+  --local             ./.rush/rush.ktav
 
 Missing keys are a no-op (exit 0). After the deletion, an empty
 "models" object is also stripped so the file stays clean.`,
@@ -39,7 +39,7 @@ Missing keys are a no-op (exit 0). After the deletion, an empty
 # Clear the smart+fast workspace override so the global config takes effect again.
 rush models unset --local
 
-# Same but globally — wipes smart+fast from ~/.local/share/rush/rush.json.
+# Same but globally — wipes smart+fast from ~/.local/share/rush/rush.ktav.
 rush models unset --global
 
 # Drop just the smart slot in the workspace; keep the fast one.
@@ -151,7 +151,7 @@ rush models state
 func NewUnsetCmd() *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(modelsUnsetCmd)
 	cmd.Flags().Bool("global", false, "Target the global config (default when neither --global nor --local is given)")
-	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json)")
+	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav)")
 	cmd.MarkFlagsMutuallyExclusive("global", "local")
 
 	return cmd
