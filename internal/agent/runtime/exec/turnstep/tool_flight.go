@@ -3,6 +3,10 @@ package turnstep
 import (
 	"context"
 	"sync"
+
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 )
 
 // turnToolFlightCount keeps the stream generation alive until every parallel
@@ -40,4 +44,22 @@ func (f *ToolFlightCount) Finished(cancel context.CancelFunc) {
 	if shouldCancel {
 		cancel()
 	}
+}
+
+// WithCLIToolActivity lets a CLI-provider stream, which runs its tools itself,
+// keep the turn's watchdogs informed. stall may be nil.
+func WithCLIToolActivity(ctx context.Context, alive func(), wd watchdog.StreamWatchdog, stall *drainctl.StallClock) context.Context {
+	return cliprovider.WithToolActivity(ctx, cliprovider.ToolActivity{
+		Alive: alive,
+		Started: func(id, name string) {
+			wd.ToolStarted()
+			stall.ToolEnter(name, id)
+			stall.MarkProgress()
+		},
+		Finished: func() {
+			wd.ToolFinished()
+			stall.ToolExit()
+			stall.MarkProgress()
+		},
+	})
 }

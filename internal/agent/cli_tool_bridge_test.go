@@ -440,3 +440,79 @@ func TestCLIToolBridgeRestrictedPinnedGenerations(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+const cliUsageTestName = "TestFakeClaudeUsageProcess"
+
+// TestFakeClaudeUsageProcess is a claude run of two model requests: the result
+// event carries the run's sum, far over the window.
+func TestFakeClaudeUsageProcess(t *testing.T) {
+	var launches string
+	for i, arg := range os.Args {
+		if arg == "fake-claude-usage" && i+1 < len(os.Args) {
+			launches = os.Args[i+1]
+		}
+	}
+	if launches == "" {
+		return
+	}
+	file, err := os.OpenFile(launches, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = file.WriteString("launch\n")
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	for _, line := range []string{
+		`{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":2000,"cache_read_input_tokens":18000,"output_tokens":1}}}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":40}}}`,
+		`{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":30000,"output_tokens":1}}}}`,
+		`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"done"}}}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":5,"cache_read_input_tokens":30000,"output_tokens":1}}}`,
+		`{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":50}}}`,
+		`{"type":"assistant","parent_tool_use_id":"toolu_sub","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":900000,"output_tokens":7}}}`,
+		`{"type":"result","usage":{"input_tokens":15,"cache_creation_input_tokens":2000,"cache_read_input_tokens":3000000,"output_tokens":90}}`,
+	} {
+		fmtJSONLine(t, line)
+	}
+}
+
+func TestCLIRunSumIsNotTakenAsContextSize(t *testing.T) {
+	env := testEnv(t)
+	self, err := os.Executable()
+	require.NoError(t, err)
+	launches := filepath.Join(t.TempDir(), "launches")
+	spec := clipspec.CLISpec{
+		ModelID: "usage-claude", ModelName: "Usage Claude", Binary: self,
+		NewPartParser: clipspec.ClaudePartParser, ParseUsageLine: clipspec.ClaudeParseUsageLine,
+		BuildArgs: func(bool) []string {
+			return []string{"-test.run=" + cliUsageTestName, "--", "fake-claude-usage", launches}
+		},
+	}
+	cliModel := clipstream.NewModel(spec, t.TempDir(), "", func() bool { return true }, nil, env.sessions, nil, nil)
+	agent := testSessionAgent(env, cliModel, &titleStubModel{}, "system")
+	smart := Model{
+		Model: cliModel,
+		CatwalkCfg: catwalk.Model{
+			ContextWindow: 200000, DefaultMaxTokens: 10000,
+			CostPer1MIn: 1, CostPer1MOut: 2, CostPer1MInCached: 3, CostPer1MOutCached: 4,
+		},
+		ModelCfg: config.SelectedModel{Provider: cliprovider.ProviderID, Model: "usage-claude"},
+	}
+	title := smart
+	title.Model = &titleStubModel{}
+	agent.SetModels(smart, title)
+	sess, err := env.sessions.Create(t.Context(), "cli usage")
+	require.NoError(t, err)
+
+	_, err = agent.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "go", NonInteractive: true})
+	require.NoError(t, err)
+
+	got, err := env.sessions.Get(t.Context(), sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(30005), got.PromptTokens, "context of the last request")
+	require.Equal(t, int64(50), got.CompletionTokens)
+	require.Empty(t, got.SummaryMessageID, "no compaction")
+	// Cost stays on the run's sum: 15*1 + 2000*3 + 3000000*4 + 90*2 per 1M.
+	require.InDelta(t, 12.006195, got.OwnCost, 1e-9)
+	ran, err := os.ReadFile(launches)
+	require.NoError(t, err)
+	require.Equal(t, "launch\n", string(ran))
+}

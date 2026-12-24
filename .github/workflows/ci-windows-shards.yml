@@ -211,6 +211,12 @@ jobs:
           echo "${{ matrix.shard }}|test: internal/serve/server, internal/session|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
 
+      # These suites skip their real-second-process tests under -short.
+      - name: "test: session lock suites (no -short)"
+        if: matrix.shard == 'C'
+        shell: bash
+        run: go test -failfast -timeout 20m ./internal/session/proc/sessionlock ./internal/serve/cmd/sessions/live ./internal/serve/cmd/sessions/live/locks ./internal/serve/cmd/sessions/state
+
       - name: "test: sdk"
         if: matrix.shard == 'A'
         shell: bash

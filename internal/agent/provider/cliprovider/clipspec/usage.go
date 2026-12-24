@@ -1,6 +1,8 @@
 package clipspec
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 
@@ -157,4 +159,106 @@ func logUsage(binary string, r rawUsage, u fantasy.Usage) {
 			fmt.Sprintf("%.1f%%", float64(u.CacheReadTokens)/float64(total)*100))
 	}
 	slog.Info("cliprovider: token usage", attrs...)
+}
+
+// contextUsageKey keys ContextUsage in a finish part's ProviderMetadata.
+const contextUsageKey = "cliprovider.context"
+
+// ContextUsage is the context size of a CLI run's LAST model request. The run's
+// fantasy.Usage sums all its requests: right for cost, wrong for size.
+type ContextUsage struct {
+	PromptTokens int64 `json:"prompt_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+}
+
+// Options implements fantasy.ProviderOptionsData.
+func (*ContextUsage) Options() {}
+
+// MarshalJSON implements json.Marshaler.
+func (c *ContextUsage) MarshalJSON() ([]byte, error) {
+	type wire ContextUsage
+	return json.Marshal((*wire)(c))
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (c *ContextUsage) UnmarshalJSON(data []byte) error {
+	type wire ContextUsage
+	return json.Unmarshal(data, (*wire)(c))
+}
+
+// RunUsage collects one CLI run's usage from its output lines.
+type RunUsage struct {
+	Total fantasy.Usage
+	last  ContextUsage
+}
+
+type requestUsage struct {
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+}
+
+// Observe reads one output line: parse gives the run total, claude's
+// per-request events give the last request's context.
+func (r *RunUsage) Observe(parse func([]byte) (fantasy.Usage, bool), line []byte) {
+	if parse != nil {
+		if u, ok := parse(line); ok {
+			r.Total = u
+		}
+	}
+	if !bytes.Contains(line, []byte(`"usage"`)) {
+		return
+	}
+	var ev struct {
+		Type            string `json:"type"`
+		ParentToolUseID string `json:"parent_tool_use_id"`
+		Message         struct {
+			Usage requestUsage `json:"usage"`
+		} `json:"message"`
+		Event struct {
+			Type    string       `json:"type"`
+			Usage   requestUsage `json:"usage"`
+			Message struct {
+				Usage requestUsage `json:"usage"`
+			} `json:"message"`
+		} `json:"event"`
+	}
+	// A built-in sub-agent's requests have their own context.
+	if json.Unmarshal(line, &ev) != nil || ev.ParentToolUseID != "" {
+		return
+	}
+	var u requestUsage
+	switch {
+	case ev.Type == "assistant":
+		u = ev.Message.Usage
+	case ev.Type == "stream_event" && ev.Event.Type == "message_start":
+		u = ev.Event.Message.Usage
+	case ev.Type == "stream_event" && ev.Event.Type == "message_delta":
+		if ev.Event.Usage.OutputTokens > 0 {
+			r.last.OutputTokens = ev.Event.Usage.OutputTokens
+		}
+		return
+	}
+	if prompt := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens; prompt > 0 {
+		r.last = ContextUsage{PromptTokens: prompt, OutputTokens: u.OutputTokens}
+	}
+}
+
+// Metadata is the finish part's ProviderMetadata; nil when the CLI reported no
+// per-request usage.
+func (r *RunUsage) Metadata() fantasy.ProviderMetadata {
+	if r.last.PromptTokens == 0 {
+		return nil
+	}
+	last := r.last
+	return fantasy.ProviderMetadata{contextUsageKey: &last}
+}
+
+// ApplyLastRequestContext overwrites a session's context snapshot with the last
+// request's, when the finish metadata carries one.
+func ApplyLastRequestContext(promptTokens, completionTokens *int64, metadata fantasy.ProviderMetadata) {
+	if last, ok := metadata[contextUsageKey].(*ContextUsage); ok {
+		*promptTokens, *completionTokens = last.PromptTokens, last.OutputTokens
+	}
 }

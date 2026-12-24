@@ -20,3 +20,17 @@ func TestAvailableCLIModelsProjectsAvailableSpecs(t *testing.T) {
 	require.Equal(t, catalog.LocalCLIProviderID, ProviderID)
 	require.Equal(t, catalog.LocalCLIProviderType, ProviderType)
 }
+
+// Fails if CheckFetchModel returns nil for every model.
+func TestCheckFetchModel(t *testing.T) {
+	p := New(t.TempDir(), "", func() bool { return true }, nil, nil, nil)
+	for _, spec := range All {
+		model, err := p.LanguageModel(t.Context(), spec.ModelID)
+		require.NoError(t, err)
+		if spec.Binary == "claude" {
+			require.NoError(t, CheckFetchModel(model), spec.ModelID)
+		} else {
+			require.ErrorContains(t, CheckFetchModel(model), "agentic_fetch refused", spec.ModelID)
+		}
+	}
+}

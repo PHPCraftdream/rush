@@ -297,8 +297,7 @@ type cliModel struct {
 }
 
 // checkRunPolicy refuses a limited run on a CLI whose own tools cannot be
-// removed: they never reach Rush. Only claude can; qwen's --allowed-tools
-// merely pre-approves. restricted: the session's tool calls are restricted
+// removed (CLISpec.Confinable): they never reach Rush. restricted: the session's tool calls are restricted
 // (see RunRestrictionReporter); limited: that, or a write scope.
 func (m *cliModel) checkRunPolicy(ctx context.Context) (restricted, limited bool, err error) {
 	sessionID, _ := ctx.Value(SessionIDContextKey).(string)
@@ -306,7 +305,7 @@ func (m *cliModel) checkRunPolicy(ctx context.Context) (restricted, limited bool
 		restricted = reporter.RunRestricted(sessionID)
 	}
 	limited = restricted || cliptool.WriteScoped(ctx)
-	if !limited || (m.spec.SupportsRestrictedTools && m.spec.Binary == "claude") {
+	if !limited || m.spec.Confinable() {
 		return restricted, limited, nil
 	}
 	return restricted, limited, fmt.Errorf("cliprovider: %s refused: this run's tools are limited (permissions.run.restrict, "+

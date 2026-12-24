@@ -4,6 +4,7 @@ package shexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -17,6 +18,9 @@ import (
 // defaultKillTimeout matches mvdan's DefaultExecHandler default. Extracted
 // so the coupling to upstream is explicit rather than a buried literal.
 const DefaultKillTimeout = 2 * time.Second
+
+// OutputWaitDelay bounds Wait on output held open after the process exited.
+const OutputWaitDelay = 5 * time.Second
 
 // isolateProcess sets SysProcAttr so the child runs in its own session,
 // fully detached from Rush's controlling terminal and process group.
@@ -142,29 +146,40 @@ func ProcessGroupExecHandler(killTimeout time.Duration, registerProcess func(int
 				return RetainedCommandResult(ctx, hc.Stderr, err)
 			}
 		}
-		err = cmd.Start()
-		if err == nil {
-			if registerProcess != nil && cmd.Process != nil {
-				registerProcess(cmd.Process.Pid)
-			}
-			stopf := context.AfterFunc(ctx, func() {
-				if killTimeout <= 0 {
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-					return
-				}
-				// Signal the child's process group (negative PID) so
-				// grandchildren also receive it.
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
-				time.Sleep(killTimeout)
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			})
-			defer stopf()
-
-			err = cmd.Wait()
-		}
-
-		return exitStatusFromError(ctx, hc.Stderr, err)
+		return RunTree(ctx, hc.Stderr, &cmd, killTimeout, registerProcess)
 	}
+}
+
+// RunTree runs cmd in its own session and kills its process group when ctx is
+// done. cmd must not carry a cancel of its own.
+func RunTree(ctx context.Context, stderr io.Writer, cmd *exec.Cmd, killTimeout time.Duration, registerProcess func(int)) error {
+	IsolateProcess(cmd)
+	err := cmd.Start()
+	if err == nil {
+		if registerProcess != nil && cmd.Process != nil {
+			registerProcess(cmd.Process.Pid)
+		}
+		stopf := context.AfterFunc(ctx, func() {
+			if killTimeout <= 0 {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				return
+			}
+			// Signal the child's process group (negative PID) so
+			// grandchildren also receive it.
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
+			time.Sleep(killTimeout)
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		})
+		defer stopf()
+
+		err = cmd.Wait()
+		// Success with leftover output holders (only under WaitDelay).
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
+	}
+
+	return exitStatusFromError(ctx, stderr, err)
 }
 
 func KillRetainedProcess(pid int) error {

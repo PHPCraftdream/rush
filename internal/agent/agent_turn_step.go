@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
@@ -165,7 +166,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 				// prompt appended since (e.g. large tool results).
 				remaining := inputBudget - usedTokens - provauth.UnreportedTailTokens(prepared.Messages, sessionprompt.EstimateMsgChars)
 				threshold := provauth.ContextAutoSummarizeThreshold(cw, inputBudget)
-				if remaining <= threshold {
+				if remaining <= threshold || ts.silentCompactNeeded { // later usage reflects the trimmed prompt
 					targetTokens := min(int64(float64(inputBudget)*contextSlideRatio), inputBudget)
 					prepared.Messages = sessionprompt.TrimMessagesToWindow(prepared.Messages, targetTokens)
 
@@ -645,6 +646,7 @@ func (ts *turnStream) applyStepUsage(stepResult fantasy.StepResult) (session.Ses
 		ts.recovery.Spent.Add(provauth.AddStepUsageTokens(0, usage))
 	}
 	costDelta := ts.a.updateSessionUsage(ts.smartModel, &updatedSession, usage, ts.a.openrouterCost(stepResult.ProviderMetadata))
+	cliprovider.ApplyLastRequestContext(&updatedSession.PromptTokens, &updatedSession.CompletionTokens, stepResult.ProviderMetadata)
 	// Heartbeat usage: one add per accounted step, executing model identity (design pt. 4).
 	callbeat.AddHeartbeatUsage(ts.genCtx, ts.smartModel.Model.Provider(), ts.smartModel.Model.Model(), usage, costDelta)
 	if costDelta != 0 {

@@ -1,0 +1,72 @@
+package apprun
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// leftoverDir is a temp dir whose removal tolerates a process still exiting in it.
+func leftoverDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "leftover")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// delayedWriter returns a shell command of a child process that holds the
+// output and creates marker after about delay seconds.
+func delayedWriter(t *testing.T, dir, marker string, delay int) string {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return fmt.Sprintf("bash -c 'sleep %d; echo x > %s'", delay, marker)
+	}
+	// A batch file: cmd /c cannot take the quoting inline.
+	script := filepath.Join(dir, "child.cmd")
+	body := fmt.Sprintf("@ping -n %d 127.0.0.1\r\n@echo x> %s\r\n@exit\r\n", delay+1, marker)
+	require.NoError(t, os.WriteFile(script, []byte(body), 0o755))
+	return "cmd /c " + script
+}
+
+func TestRunOnFinishHook_TimeoutKillsGrandchild(t *testing.T) {
+	prev := onFinishHookTimeout
+	onFinishHookTimeout = 2 * time.Second
+	t.Cleanup(func() { onFinishHookTimeout = prev })
+	dir := leftoverDir(t)
+	marker := filepath.Join(dir, "survived")
+	// The trailing command keeps the hook shell from exec-ing into the child.
+	hook := delayedWriter(t, dir, marker, 10) + "&& echo done"
+
+	start := time.Now()
+	RunOnFinishHook(hook, "s", "stop", 0, 0, 0)
+	require.Less(t, time.Since(start), 6*time.Second)
+	// Past the child's own deadline: a survivor would have written by now.
+	time.Sleep(time.Until(start.Add(14 * time.Second)))
+	require.NoFileExists(t, marker)
+}
+
+func TestRunOnFinishHook_BackgroundChildHoldingOutputDoesNotBlock(t *testing.T) {
+	dir := leftoverDir(t)
+	marker := filepath.Join(dir, "survived")
+	child := delayedWriter(t, dir, marker, 15)
+	hook := child + " &"
+	if runtime.GOOS == "windows" {
+		hook = "start /b " + child
+	}
+
+	start := time.Now()
+	RunOnFinishHook(hook, "s", "stop", 0, 0, 0)
+	require.Less(t, time.Since(start), 12*time.Second)
+	require.NoFileExists(t, marker, "the child must still be holding the output when the hook returns")
+	// The background child is not killed on normal completion.
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	}, 30*time.Second, 200*time.Millisecond)
+}
