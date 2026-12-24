@@ -32,7 +32,7 @@ func bridgeTestTool() BridgeTool {
 type bridgeLegacyProxySpy struct{}
 
 func (bridgeLegacyProxySpy) ListTools() []ExternalMCPTool { panic("legacy proxy list") }
-func (bridgeLegacyProxySpy) CallTool(context.Context, string, string, string) (string, error) {
+func (bridgeLegacyProxySpy) CallTool(context.Context, string, string, string) (fantasy.ToolResponse, error) {
 	panic("legacy proxy call")
 }
 

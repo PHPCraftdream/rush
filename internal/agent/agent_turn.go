@@ -140,6 +140,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if toolset.SubAgentsBanned(ctx, agentTools) {
 		ctx = cliprovider.WithoutNativeAgents(ctx)
 	}
+	ctx = cliprovider.WithTurnTools(ctx, agentTools)
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
 		ctx = cliprovider.WithWriteScoped(ctx)
 	}

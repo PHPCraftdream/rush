@@ -4,7 +4,28 @@ import (
 	"context"
 	"slices"
 	"strings"
+
+	"charm.land/fantasy"
 )
+
+type turnToolsKey struct{}
+
+// WithTurnTools records the tools of the turn, already filtered by the agent's
+// AllowedMCP.
+func WithTurnTools(ctx context.Context, tools []fantasy.AgentTool) context.Context {
+	names := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		names[tool.Info().Name] = true
+	}
+	return context.WithValue(ctx, turnToolsKey{}, names)
+}
+
+// TurnAllowsTool reports whether the turn holds the canonical tool. A call made
+// outside a turn has no list and allows every tool.
+func TurnAllowsTool(ctx context.Context, name string) bool {
+	names, ok := ctx.Value(turnToolsKey{}).(map[string]bool)
+	return !ok || names[name]
+}
 
 // ToolPolicy is a call-scoped capability ceiling for CLI-backed providers.
 // Allowed contains canonical Rush tool names actually present in the turn's
