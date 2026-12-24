@@ -263,6 +263,10 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	if reloadModelsIntegrityMismatch(s, configDocuments) {
 		cfg.Models = prevModelsSelections(prev)
 	}
+	// Refused whole, before any provider value is expanded by the shell.
+	if reloadSectionsMismatch(s, configDocuments) {
+		return cfgmodel.ErrProvidersEditedDirectly
+	}
 
 	// Keep .mcp.json discovery and the literal disabled-override merge
 	// consistent with the initial Load path. A reload after the external file
@@ -425,27 +429,46 @@ func prevModelsSelections(prev *storeSnapshot) map[SelectedModelType]SelectedMod
 func reloadModelsIntegrityMismatch(s *ConfigStore, docs []stableConfigDocument) bool {
 	lockExists := s.settings.AnyLockExists()
 	mismatch := false
+	for _, doc := range settingsDocumentsOf(s, docs) {
+		if modelsIntegrityOf(doc.Data, lockExists) != nil {
+			mismatch = true
+			warnModelsIntegrityFingerprintOnce(doc.Path, doc.Fingerprint.Digest)
+		}
+	}
+	return mismatch
+}
+
+// reloadSectionsMismatch reports a locked settings document whose providers
+// or mcp blocks no longer match their signature. A missing signature refuses
+// only under a confirmed lock: an unreadable file is not one.
+func reloadSectionsMismatch(s *ConfigStore, docs []stableConfigDocument) bool {
+	if !s.settings.AnyLockExists() {
+		return false
+	}
+	acceptUnsigned := !s.settings.LockConfirmed()
+	return slices.ContainsFunc(settingsDocumentsOf(s, docs), func(doc stableConfigDocument) bool {
+		return cfgmodel.SectionsIntegrityOf(doc.Data, acceptUnsigned) != nil
+	})
+}
+
+// settingsDocumentsOf picks the present global-data and workspace documents.
+func settingsDocumentsOf(s *ConfigStore, docs []stableConfigDocument) []stableConfigDocument {
+	var found []stableConfigDocument
 	for _, path := range []string{s.globalDataPath, s.loadSnapshot().workspacePath} {
 		if path == "" {
 			continue
 		}
 		canonical := docread.NormalizeReloadPath(path)
-		var doc *stableConfigDocument
 		for i := range docs {
 			if docread.NormalizeReloadPath(docs[i].Path) == canonical || docread.MatchesLogicalSlot(docs[i].Path, canonical) {
-				doc = &docs[i]
+				if docs[i].Present {
+					found = append(found, docs[i])
+				}
 				break
 			}
 		}
-		if doc == nil || !doc.Present {
-			continue
-		}
-		if modelsIntegrityOf(doc.Data, lockExists) != nil {
-			mismatch = true
-			warnModelsIntegrityFingerprintOnce(path, doc.Fingerprint.Digest)
-		}
 	}
-	return mismatch
+	return found
 }
 
 var (
