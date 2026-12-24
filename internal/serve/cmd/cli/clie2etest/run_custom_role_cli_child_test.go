@@ -36,6 +36,7 @@ var (
 	runRoleChildDisallowedFlag = flag.String("disallowedTools", "", "fake CLI denied tools")
 	runRoleChildMCPConfigFlag  = flag.String("mcp-config", "", "fake CLI MCP configuration")
 	runRoleChildYoloFlag       = flag.Bool("dangerously-skip-permissions", false, "fake CLI bypass flag")
+	_                          = flag.Bool("strict-mcp-config", false, "fake CLI own-MCP-servers switch")
 )
 
 type runRoleChildEvidence struct {
@@ -211,8 +212,8 @@ func TestRunCustomRoleCLIChildDispatch(t *testing.T) {
 			require.Equal(t, "high", root.Effort)
 			require.True(t, root.Yolo)
 			require.Empty(t, root.Tools)
-			require.GreaterOrEqual(t, len(root.Args), 6)
-			require.Equal(t, []string{"--tools", "", "--allowedTools", "mcp__rush__Read", "--disallowedTools", "TodoWrite"}, root.Args[len(root.Args)-6:])
+			require.GreaterOrEqual(t, len(root.Args), 7)
+			require.Equal(t, []string{"--tools", "", "--allowedTools", "mcp__rush__Read", "--disallowedTools", "TodoWrite", "--strict-mcp-config"}, root.Args[len(root.Args)-7:])
 			require.Equal(t, []string{"mcp__rush__Read"}, root.Allowed)
 			require.Equal(t, "TodoWrite", root.Disallowed)
 		})
