@@ -30,8 +30,8 @@ func (stubBridge) Call(context.Context, fantasy.ToolCall) (fantasy.ToolResponse,
 type stubProxy struct{ tools []ExternalMCPTool }
 
 func (p stubProxy) ListTools() []ExternalMCPTool { return p.tools }
-func (stubProxy) CallTool(context.Context, string, string, string) (string, error) {
-	return "", nil
+func (stubProxy) CallTool(context.Context, string, string, string) (fantasy.ToolResponse, error) {
+	return fantasy.ToolResponse{}, nil
 }
 
 // Under --dangerously-skip-permissions, --allowedTools blocks nothing: the

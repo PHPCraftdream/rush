@@ -194,8 +194,8 @@ func (ceilingProxy) ListTools() []cliptool.ExternalMCPTool {
 	return []cliptool.ExternalMCPTool{{ServerName: "srv", Name: "ext"}}
 }
 
-func (ceilingProxy) CallTool(context.Context, string, string, string) (string, error) {
-	return "", nil
+func (ceilingProxy) CallTool(context.Context, string, string, string) (fantasy.ToolResponse, error) {
+	return fantasy.ToolResponse{}, nil
 }
 
 // Under Rush's sub-agent ban claude gets none of its own helper tools.
