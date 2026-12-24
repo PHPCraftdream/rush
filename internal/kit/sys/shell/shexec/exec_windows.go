@@ -66,30 +66,8 @@ func ProcessGroupExecHandler(killTimeout time.Duration, registerProcess func(int
 		}
 		platform.HideConsoleWindow(&cmd)
 
-		// The afterStart callback, used only on the retained launch route,
-		// is called with the same command immediately after Start succeeds
-		// and returns a release function invoked once the retained Wait
-		// has returned. The Windows implementation uses it to create and
-		// assign the per-command Job Object (see job_windows.go) and to
-		// close its handle after the wait.
 		if launcher := RetainedLauncherFrom(ctx); launcher != nil {
-			var job commandJob
-			if handled, err := launcher.Launch(ctx, &cmd,
-				// Terminate the job first: TerminateJobObject reaches
-				// orphaned descendants whose parents already exited, which
-				// taskkill /T cannot (its tree walk needs live parents).
-				// KillRetainedProcess stays as the fallback for the case
-				// where the job could not be created or assigned.
-				func() error {
-					job.terminate()
-					return KillRetainedProcess(cmd.Process.Pid)
-				}, registerProcess,
-				func(c *exec.Cmd) func() {
-					// Ignore the error: on failure the kill closure falls
-					// back to KillRetainedProcess, matching today's behavior.
-					_ = assignProcessJob(c, &job)
-					return job.close
-				}); handled {
+			if handled, err := LaunchRetained(ctx, launcher, &cmd, registerProcess); handled {
 				return RetainedCommandResult(ctx, hc.Stderr, err)
 			}
 		}

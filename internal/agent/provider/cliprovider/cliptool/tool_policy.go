@@ -3,6 +3,7 @@ package cliptool
 import (
 	"context"
 	"slices"
+	"strings"
 )
 
 // ToolPolicy is a call-scoped capability ceiling for CLI-backed providers.
@@ -11,6 +12,13 @@ import (
 type ToolPolicy struct {
 	Allowed     []string
 	Constrained bool
+}
+
+// AllowsExternalMCP reports a capped policy that grants an external MCP tool.
+func (p ToolPolicy) AllowsExternalMCP() bool {
+	return p.Constrained && slices.ContainsFunc(p.Allowed, func(name string) bool {
+		return strings.HasPrefix(name, "mcp_")
+	})
 }
 
 type toolPolicyContextKey struct{}

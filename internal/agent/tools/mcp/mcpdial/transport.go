@@ -19,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/home"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -83,6 +84,14 @@ func MaybeStdioErr(err error, transport mcp.Transport) error {
 		err = errors.Join(err, err2)
 	}
 	return err
+}
+
+// TrackStdio makes a started stdio server's group die with a stopped CLI.
+func TrackStdio(transport mcp.Transport) {
+	if ct, ok := transport.(*mcp.CommandTransport); ok && ct.Command.Process != nil {
+		// Never released: an empty group is pruned by a later start.
+		_ = proctrack.TrackCommandGroup(ct.Command.Process.Pid)
+	}
 }
 
 func CreateTransport(ctx context.Context, m config.MCPConfig, resolver config.VariableResolver) (mcp.Transport, error) {
