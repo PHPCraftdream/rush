@@ -261,3 +261,20 @@ func TestP1_5_GenerationMultipleSequentialReleases(t *testing.T) {
 	// Verify we have 5 distinct generations.
 	require.Len(t, generations, 5, "should have 5 distinct generations")
 }
+
+// An owner that acquires while a stale cleanup is inside its fsync keeps its
+// sidecars: they are removed before the fsync, not after it.
+func TestP1_5_OwnerAcquiringDuringCleanupSyncKeepsSidecars(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.lock")
+	require.NoError(t, os.WriteFile(path, []byte("111"), 0o644))
+	writeGenerationSidecar(path, "old-owner")
+
+	clearHolderMetadataSynced(path, "old-owner", func(f *os.File) error {
+		writeGenerationSidecar(path, "new-owner")
+		require.NoError(t, os.WriteFile(pidSidecarPath(path), []byte("222"), 0o644))
+		return f.Sync()
+	})
+
+	require.Equal(t, "new-owner", ReadLockGeneration(path))
+	require.FileExists(t, pidSidecarPath(path))
+}
