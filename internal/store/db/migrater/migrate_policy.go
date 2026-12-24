@@ -6,6 +6,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"math/rand/v2"
@@ -183,6 +184,26 @@ func IsBusy(err error) bool {
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy")
 }
 
+// Variables so a test can shorten the silent wait and read the notice.
+var (
+	storeLockNoticeAfter           = 5 * time.Second
+	storeLockNotice      io.Writer = os.Stderr
+)
+
+// acquireStoreLock waits for a store file lock as long as ctx allows: a
+// migration or `sessions compact` may hold it for minutes, so the wait is
+// announced instead of being bounded.
+func acquireStoreLock(ctx context.Context, path string) (*filelock.FileLock, error) {
+	short, cancel := context.WithTimeout(ctx, storeLockNoticeAfter)
+	lock, err := filelock.AcquireFileLockContext(short, path)
+	cancel()
+	if err == nil || ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+		return lock, err
+	}
+	fmt.Fprintf(storeLockNotice, "rush: waiting for another rush process to release %s\n", path)
+	return filelock.AcquireFileLockContext(ctx, path)
+}
+
 // OpenWriter opens and proves the single-connection writer usable, retrying
 // transient busy failures for up to BusyTimeout.
 func OpenWriter(ctx context.Context, dbPath string) (*sql.DB, error) {
@@ -190,7 +211,7 @@ func OpenWriter(ctx context.Context, dbPath string) (*sql.DB, error) {
 	// cross-process lock across both the stat-based pragma decision (inside
 	// OpenDB) and Ping, which forces the driver to apply those pragmas. Do not
 	// reuse migrate.lock: Connect acquires that only after OpenWriter returns.
-	initLock, err := filelock.AcquireFileLock(filepath.Join(filepath.Dir(dbPath), "writer-init.lock"))
+	initLock, err := acquireStoreLock(ctx, filepath.Join(filepath.Dir(dbPath), "writer-init.lock"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire writer initialization lock: %w", err)
 	}
@@ -381,7 +402,7 @@ func ApplyLocked(ctx context.Context, conn *sql.DB, dbPath string, fsys fs.FS, o
 	if opts.MigrationLockPath == "" {
 		return migrate(ctx, conn, dbPath, fsys, opts)
 	}
-	lock, err := filelock.AcquireFileLock(opts.MigrationLockPath)
+	lock, err := acquireStoreLock(ctx, opts.MigrationLockPath)
 	if err != nil {
 		return fmt.Errorf("failed to acquire migration lock: %w", err)
 	}

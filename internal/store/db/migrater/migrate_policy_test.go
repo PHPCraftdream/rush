@@ -1,6 +1,7 @@
 package migrater
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -284,4 +286,34 @@ func mustEmbeddedVersions(t *testing.T) []int64 {
 	v, err := embeddedVersions(embeddedMigrationsFS(t, nil))
 	require.NoError(t, err)
 	return v
+}
+
+// Breaks when acquireStoreLock drops the notice, or waits without ctx.
+func TestStoreLockWaitIsAnnouncedAndCancellable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "migrate.lock")
+	held, err := filelock.AcquireFileLock(path)
+	require.NoError(t, err)
+	var release sync.Once
+	unlock := func() { release.Do(func() { require.NoError(t, held.Release()) }) }
+	defer unlock()
+
+	var notice bytes.Buffer
+	previousAfter, previousOut := storeLockNoticeAfter, storeLockNotice
+	storeLockNoticeAfter, storeLockNotice = 50*time.Millisecond, &notice
+	defer func() { storeLockNoticeAfter, storeLockNotice = previousAfter, previousOut }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ApplyLocked(ctx, nil, "", nil, MigrateOptions{MigrationLockPath: path})
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(20 * time.Second):
+		unlock()
+		t.Fatal("the lock wait ignored its context")
+	}
+	require.Contains(t, notice.String(), path)
 }

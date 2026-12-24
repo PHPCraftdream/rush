@@ -141,5 +141,17 @@ func forceStop(cmd *exec.Cmd) {
 	}
 }
 
+// cancelStop ends the whole group: SIGTERM, up to grace, then SIGKILL.
+func cancelStop(cmd *exec.Cmd, grace time.Duration) {
+	if cmd.Process == nil {
+		return
+	}
+	gracefulStop(cmd)
+	for deadline := time.Now().Add(grace); syscall.Kill(-cmd.Process.Pid, 0) == nil && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	forceStop(cmd)
+}
+
 // forceStopPID kills the process group of pid (also used by tests to clean up a holder).
 func forceStopPID(pid int) { _ = syscall.Kill(-pid, syscall.SIGKILL) }
