@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 )
@@ -24,8 +25,9 @@ type cliEffortSource struct {
 }
 
 var (
-	effortCacheMu sync.Mutex
-	effortCache   = map[string][]string{}
+	effortCacheMu     sync.Mutex
+	effortCache       = map[string][]string{}
+	effortHelpTimeout = 15 * time.Second
 )
 
 func (s *cliEffortSource) Levels() []string {
@@ -37,7 +39,11 @@ func (s *cliEffortSource) Levels() []string {
 	if v, ok := effortCache[s.Binary]; ok {
 		return v
 	}
-	helpCmd := platform.Command(context.Background(), s.Binary, s.HelpArg)
+	// Bounded: effortCacheMu is held, so a hung binary would block every caller.
+	ctx, cancel := context.WithTimeout(context.Background(), effortHelpTimeout)
+	defer cancel()
+	helpCmd := platform.Command(ctx, s.Binary, s.HelpArg)
+	helpCmd.WaitDelay = time.Second
 	out, err := helpCmd.CombinedOutput()
 	if err != nil {
 		slog.Warn("could not detect effort levels — falling back", "binary", s.Binary, "err", err)

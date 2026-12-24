@@ -5,7 +5,6 @@
 package datadir
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -21,7 +20,6 @@ import (
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 )
 
@@ -304,9 +302,7 @@ func probeLinkedWorktree(wtRoot string) *linkedWorktree {
 // dir. gitcmd strips the hook variables, so a hook-invoked rush sees the
 // real repository geometry, not the hook's.
 func revParseGitDirs(dir string) (string, string, error) {
-	cmd := gitcmd.Command(context.Background(), dir,
-		"rev-parse", "--git-dir", "--git-common-dir")
-	out, err := cmd.Output()
+	out, err := gitProbe(dir, "rev-parse", "--git-dir", "--git-common-dir")
 	if err != nil {
 		return "", "", err
 	}
@@ -323,9 +319,7 @@ func revParseGitDirs(dir string) (string, string, error) {
 // manually and slash paths are converted; bare main repositories are
 // rejected (`bare` line), as is any probe error.
 func mainWorktreeRoot(dir string) (string, error) {
-	cmd := gitcmd.Command(context.Background(), dir,
-		"worktree", "list", "--porcelain")
-	out, err := cmd.Output()
+	out, err := gitProbe(dir, "worktree", "list", "--porcelain")
 	if err != nil {
 		return "", err
 	}

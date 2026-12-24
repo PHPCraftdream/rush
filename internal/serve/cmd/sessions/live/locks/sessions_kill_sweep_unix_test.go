@@ -744,3 +744,28 @@ func TestAcquireSessionLockForReset_SweepsOrphanedGroupAfterCrash(t *testing.T) 
 	_, statErr := os.Stat(sweepTestRegistryPath(dataDir, sessionID))
 	require.True(t, os.IsNotExist(statErr), "the registry file must be cleared once its only entry is confirmed killed")
 }
+
+// A holder must get SIGTERM before SIGKILL, so rush can stop its own commands.
+func TestForceKillHolder_HolderSeesSIGTERM(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "term")
+	cmd := platform.Command(t.Context(), "sh", "-c",
+		`trap 'echo > "$1"; exit 0' TERM; echo ready; while :; do sleep 0.05; done`, "sh", marker)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "ready\n", line)
+	waited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waited) }()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-waited
+	})
+
+	kr := forceKillHolder(t.TempDir(), "term-session", cmd.Process.Pid, 10*time.Second)
+
+	require.True(t, kr.ConfirmedDead, kr.Report)
+	require.FileExists(t, marker, "the holder was killed without a chance to run its stop handler")
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 )
 
 // IsProcessAlive is the exported variant of isProcessAlive, used by
@@ -90,6 +91,29 @@ func KillProcess(pid int) error {
 		return fmt.Errorf("KillProcess: SIGKILL %d: %w", pid, err)
 	}
 	return nil
+}
+
+// StopProcess sends SIGTERM, so a rush can stop its own commands (they live in
+// other groups), and falls back to KillProcess after grace.
+func StopProcess(pid int, grace time.Duration) error {
+	if pid <= 0 {
+		return fmt.Errorf("StopProcess: invalid pid %d", pid)
+	}
+	pgid, pgidErr := syscall.Getpgid(pid)
+	leader := pgidErr == nil && pgid == pid
+	if err := syscall.Kill(pid, syscall.SIGTERM); err == nil {
+		for deadline := time.Now().Add(grace); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if isProcessAlive(pid) {
+				continue
+			}
+			if leader {
+				// Whatever the leader left in its group.
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+			return nil
+		}
+	}
+	return KillProcess(pid)
 }
 
 // isErrno reports whether err is one of the raw syscall.Errno values in
