@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"charm.land/fantasy"
@@ -330,17 +331,21 @@ func wireServiceTier(tier string) (string, bool) {
 	return "", false
 }
 
+// wireEfforts is both what a request may send and what its echo may carry.
+var wireEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
 func normalizeEffort(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "off", "none", "disabled":
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	switch effort {
+	case "off", "disabled":
 		return "none"
-	case "minimal", "low", "medium", "high", "xhigh", "max":
-		return strings.ToLower(strings.TrimSpace(effort))
 	case "ultra":
 		return "max"
-	default:
-		return ""
 	}
+	if slices.Contains(wireEfforts, effort) {
+		return effort
+	}
+	return ""
 }
 
 func encodeToolOutput(output fantasy.ToolResultOutputContent) (any, error) {

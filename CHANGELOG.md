@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: `grep` without ripgrep returns what it found when it runs out of time.
+
+- Fixed: public OpenAI over WebSocket reports the server's error code and message instead of a generic exchange failure, and Codex API with reasoning effort `max` recovers from a context overflow again.
+
+- Fixed: `rush sessions why` names the tool that is still running instead of "no open tool calls".
+
+- Fixed: a slow cleanup after a released session lock no longer deletes the next holder's PID and generation files, which `rush sessions kill` needs.
+
 - Security: a config write can no longer become command execution. A config reload does not run `$(...)` substitutions or hook commands that are new or changed in project config files since start (restart rush to apply them), and a run with limited tools may not write Rush config files or `.mcp.json` with the file tools.
 
 - Security: a reviewer-role call on a CLI model is limited to the read-only tools: `codex`, `gemini` and `qwen` are refused before the process starts, and `claude` gets neither shell, write tools nor its own MCP servers. A role's tool list now refuses `cli-qwen` too, whose `--allowed-tools` never removed its own tools. `options.disabled_tools` now applies to the tools added for a worker sub-agent. A capped `claude` call no longer fails just because external MCP servers are configured.
