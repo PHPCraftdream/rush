@@ -119,6 +119,12 @@ func NewEditTool(
 			if err := toolcore.CheckForbiddenWrite(params.FilePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
+			if _, granted, err := toolcore.AuthorizeNetworkPath(ctx, permissions, workingDir, params.FilePath, EditToolName, "write", call.ID,
+				EditPermissionsParams{FilePath: params.FilePath}); err != nil {
+				return fantasy.ToolResponse{}, err
+			} else if !granted {
+				return toolcore.NewPermissionDeniedResponse(), nil
+			}
 
 			var response fantasy.ToolResponse
 			var err error
@@ -175,17 +181,18 @@ func CreateNewFile(edit EditContext, filePath, content string, call fantasy.Tool
 		content,
 		strings.TrimPrefix(filePath, edit.WorkingDir),
 	)
+	shown := toolcore.WriteTarget(edit.WorkingDir, filePath)
 	p, err := edit.Permissions.Request(
 		edit.Ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.WorkingDir),
+			Path:        fsext.PathOrPrefix(shown, edit.WorkingDir),
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
-			Description: fmt.Sprintf("Create file %s", filePath),
+			Description: fmt.Sprintf("Create file %s", shown),
 			Params: EditPermissionsParams{
-				FilePath:   filePath,
+				FilePath:   shown,
 				OldContent: "",
 				NewContent: content,
 			},
@@ -417,17 +424,18 @@ func DeleteContent(edit EditContext, filePath, oldString string, replaceAll bool
 		strings.TrimPrefix(filePath, edit.WorkingDir),
 	)
 
+	shown := toolcore.WriteTarget(edit.WorkingDir, filePath)
 	p, err := edit.Permissions.Request(
 		edit.Ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.WorkingDir),
+			Path:        fsext.PathOrPrefix(shown, edit.WorkingDir),
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
-			Description: fmt.Sprintf("Delete content from file %s", filePath),
+			Description: fmt.Sprintf("Delete content from file %s", shown),
 			Params: EditPermissionsParams{
-				FilePath:   filePath,
+				FilePath:   shown,
 				OldContent: oldContent,
 				NewContent: newContent,
 			},
@@ -497,17 +505,18 @@ func ReplaceContent(edit EditContext, filePath, oldString, newString string, rep
 		strings.TrimPrefix(filePath, edit.WorkingDir),
 	)
 
+	shown := toolcore.WriteTarget(edit.WorkingDir, filePath)
 	p, err := edit.Permissions.Request(
 		edit.Ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.WorkingDir),
+			Path:        fsext.PathOrPrefix(shown, edit.WorkingDir),
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
-			Description: fmt.Sprintf("Replace content in file %s", filePath),
+			Description: fmt.Sprintf("Replace content in file %s", shown),
 			Params: EditPermissionsParams{
-				FilePath:   filePath,
+				FilePath:   shown,
 				OldContent: oldContent,
 				NewContent: result,
 			},
