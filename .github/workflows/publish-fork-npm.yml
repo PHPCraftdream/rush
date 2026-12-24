@@ -44,6 +44,9 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read # ci-gate lookup
     env:
       SCOPE: "@phpcraftdream"
     steps:
@@ -72,6 +75,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.ver.outputs.tag }}
+          fetch-depth: 0 # origin/main for the guard below
+
+      # A tag push publishes; CI runs live here or in the validation fork.
+      - name: Require a commit on main with a green ci-gate
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check_release_commit.py \
+            --sha "$(git rev-parse HEAD)" \
+            --repo "$GITHUB_REPOSITORY" --repo rmyva/rush
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -92,8 +107,13 @@ jobs:
           # the real work (npm publish) had already succeeded, turning a
           # green release into a red one for no functional reason.
 
-      - name: Refresh model shortcodes
-        run: go run ./internal/kit/dev/cahsync -mode refresh -strict
+      # Pinned to the version the commit records; fails on drift, writes nothing.
+      - name: Check model shortcodes against the recorded catalog
+        run: |
+          set -euo pipefail
+          CAH_VERSION="$(sed -n 's/^const cahVersion = "\(.*\)"$/\1/p' internal/serve/cmd/modelctl/models/atoms/models_cah_gen.go)"
+          [ -n "$CAH_VERSION" ] || { echo "::error::no recorded cc-arch-hands version"; exit 1; }
+          go run ./internal/kit/dev/cahsync -mode check -strict -version "$CAH_VERSION"
 
       - name: Build the embedded web UI
         working-directory: web
@@ -179,6 +199,25 @@ jobs:
               process.exit(1);
             }
           '
+
+      - name: Collect third-party license texts
+        run: |
+          set -euo pipefail
+          ROW='{{if .Module}}{{if not .Module.Main}}{{.Module.Path}}{{"\t"}}{{if .Module.Replace}}{{.Module.Replace.Version}}{{else}}{{.Module.Version}}{{end}}{{"\t"}}{{.Module.Dir}}{{"\t"}}{{.Dir}}{{end}}{{end}}'
+          # Same GOOS/GOARCH set as TARGETS above.
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
+              go list -deps -f "$ROW" . >> "$RUNNER_TEMP/go-deps.tsv"
+          done
+          (cd web && pnpm licenses list --prod --json > "$RUNNER_TEMP/pnpm-licenses.json")
+          python3 -I .github/scripts/collect_notices.py \
+            --go-list "$RUNNER_TEMP/go-deps.tsv" \
+            --goroot "$(go env GOROOT)" \
+            --pnpm-json "$RUNNER_TEMP/pnpm-licenses.json" \
+            --out "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt"
+          for pkg in staging/rush-*; do
+            cp "$RUNNER_TEMP/THIRD_PARTY_NOTICES.txt" "$pkg/"
+          done
 
       - name: Verify binary reports the expected version
         # Defense-in-depth against a silent version mismatch: Go's -ldflags -X
