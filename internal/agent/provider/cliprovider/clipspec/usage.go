@@ -199,12 +199,18 @@ type requestUsage struct {
 	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 }
 
-// Observe reads one output line: parse gives the run total, claude's
-// per-request events give the last request's context.
+// Observe reads one output line: parse gives a part of the run total (claude
+// may end one run with several result events), claude's per-request events give
+// the last request's context.
 func (r *RunUsage) Observe(parse func([]byte) (fantasy.Usage, bool), line []byte) {
 	if parse != nil {
 		if u, ok := parse(line); ok {
-			r.Total = u
+			r.Total.InputTokens += u.InputTokens
+			r.Total.OutputTokens += u.OutputTokens
+			r.Total.ReasoningTokens += u.ReasoningTokens
+			r.Total.CacheCreationTokens += u.CacheCreationTokens
+			r.Total.CacheReadTokens += u.CacheReadTokens
+			r.Total.TotalTokens += u.TotalTokens
 		}
 	}
 	if !bytes.Contains(line, []byte(`"usage"`)) {

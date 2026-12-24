@@ -338,7 +338,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 // OnStepFinish to fix it. See turnStream's doc for the ordering rationale.
 func (ts *turnStream) recordStepHistory(stepResult fantasy.StepResult) {
 	ts.stepHistory = append(ts.stepHistory, stepResult)
-	ts.loopDetected, ts.loopDetail = hasRepeatedToolCalls(ts.stepHistory, loopDetectionWindowSize, loopDetectionMaxRepeats)
+	ts.loopDetected, ts.loopDetail = drainctl.StepLoop(ts.stepHistory)
 	ts.recordChainEvidence(stepResult)
 	ts.recordStepProgress(stepResult)
 }

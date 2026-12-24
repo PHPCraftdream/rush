@@ -466,3 +466,18 @@ func TestUnrelatedBadRequestIsNotRetriedWithANewerVersion(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, 1, requests)
 }
+
+// Revert-check: provider_stream.go: report readErr even after
+// response.completed.
+func TestReadErrorAfterCompletedKeepsTheAnswer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		// The body ends short of the declared length: io.ErrUnexpectedEOF.
+		w.Header().Set("Content-Length", "100000")
+		writeCodexEvent(w, `{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+	}))
+	t.Cleanup(server.Close)
+	response, err := codexProviderForTest(t, server).Generate(t.Context(), fantasy.Call{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", response.Content.Text())
+}

@@ -185,6 +185,7 @@ func (m *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 			event     string
 			dataBuf   bytes.Buffer
 			sawFinish bool
+			sawError  bool
 			dispatch  = func() bool {
 				if dataBuf.Len() == 0 || event == "" {
 					dataBuf.Reset()
@@ -193,10 +194,14 @@ func (m *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 				}
 				var part fantasy.StreamPart
 				if err := json.Unmarshal(dataBuf.Bytes(), &part); err != nil {
+					sawError = true
 					return yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: err})
 				}
-				if part.Type == fantasy.StreamPartTypeFinish {
+				switch part.Type {
+				case fantasy.StreamPartTypeFinish:
 					sawFinish = true
+				case fantasy.StreamPartTypeError:
+					sawError = true
 				}
 				ok := yield(part)
 				dataBuf.Reset()
@@ -241,9 +246,12 @@ func (m *languageModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.
 			return
 		}
 		// flush any pending data
-		_ = dispatch()
-		if !sawFinish {
-			_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish})
+		if !dispatch() {
+			return
+		}
+		// Without an end event the answer is cut off.
+		if !sawFinish && !sawError {
+			_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: fantasy.NewIncompleteStreamError()})
 		}
 	}, nil
 }

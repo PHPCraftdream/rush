@@ -172,7 +172,7 @@ func TestStartStreamRunPolicyOnCLI(t *testing.T) {
 				require.Empty(t, args[toolsAt+1], "no native tool under a restricted run")
 			} else {
 				require.Contains(t, args[toolsAt+1], "WebSearch")
-				require.NotContains(t, args[toolsAt+1], "WebFetch")
+				require.NotContains(t, args[toolsAt+1], "WebFetch") // claude's own bypasses the SSRF guard
 			}
 		})
 	}

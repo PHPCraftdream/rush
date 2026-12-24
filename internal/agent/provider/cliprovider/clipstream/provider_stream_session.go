@@ -1,7 +1,6 @@
 package clipstream
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -191,6 +190,7 @@ func (s *StreamSession) next(ctx context.Context, index int) (scanResult, bool) 
 		s.mu.Lock()
 		if index < len(s.lines) {
 			line := s.lines[index]
+			s.lines[index].raw = nil // one consumer: do not hold the whole turn
 			s.mu.Unlock()
 			return line, true
 		}
@@ -207,22 +207,17 @@ func (s *StreamSession) next(ctx context.Context, index int) (scanResult, bool) 
 func newStreamSession(proc procHandle) *StreamSession {
 	s := &StreamSession{done: make(chan struct{}), notify: make(chan struct{}), stopDone: make(chan struct{}), proc: proc}
 	go func() {
-		scanner := bufio.NewScanner(io.TeeReader(proc.stdout, streamCapture{s}))
-		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		for scanner.Scan() {
-			raw := append([]byte(nil), scanner.Bytes()...)
+		publish := func(line scanResult) {
 			s.mu.Lock()
-			s.lines = append(s.lines, scanResult{raw: raw})
+			s.lines = append(s.lines, line)
 			close(s.notify)
 			s.notify = make(chan struct{})
 			s.mu.Unlock()
 		}
-		s.mu.Lock()
-		s.lines = append(s.lines, scanResult{done: true, err: scanner.Err()})
-		close(s.notify)
-		s.notify = make(chan struct{})
-		s.mu.Unlock()
-		if scanner.Err() != nil && !proc.usingPTY {
+		scanErr := scanLines(io.TeeReader(proc.stdout, streamCapture{s}), maxStreamLine,
+			func(raw []byte) { publish(scanResult{raw: raw}) })
+		publish(scanResult{done: true, err: scanErr})
+		if scanErr != nil && !proc.usingPTY {
 			s.kill()
 			if closer, ok := proc.stdout.(io.Closer); ok {
 				_ = closer.Close()
@@ -237,7 +232,7 @@ func newStreamSession(proc procHandle) *StreamSession {
 			s.appendOutput(proc.stderrRaw())
 			s.mu.Unlock()
 		}
-		s.result = StreamResult{Stderr: stderr, Err: err, ScanErr: scanner.Err()}
+		s.result = StreamResult{Stderr: stderr, Err: err, ScanErr: scanErr}
 		if proc.cleanup != nil {
 			proc.cleanup()
 		}
@@ -342,6 +337,20 @@ func banNativeAgents(args []string) []string {
 		args = append(args, "--disallowedTools", strings.Join(helpers, ","))
 	}
 	return args
+}
+
+// banUnbridgedWebFetch: without the Rush bridge nothing else limits claude's
+// built-in tools.
+func banUnbridgedWebFetch(spec CLISpec, args []string, bridged bool) []string {
+	if bridged || cliFailureName(spec) != "claude" {
+		return args
+	}
+	// A second flag of the same name would replace the first value.
+	if i := slices.Index(args, "--disallowedTools"); i >= 0 && i+1 < len(args) {
+		args[i+1] += ",WebFetch"
+		return args
+	}
+	return append(args, "--disallowedTools", "WebFetch")
 }
 
 func (m *cliModel) Provider() string { return providerID }

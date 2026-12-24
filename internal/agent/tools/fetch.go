@@ -21,6 +21,7 @@ import (
 
 	"charm.land/fantasy"
 	md "github.com/JohannesKaufmann/html-to-markdown"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
@@ -767,6 +768,11 @@ func NewWebFetchTool(workingDir string, client *http.Client) fantasy.AgentTool {
 			return fantasy.NewTextResponse(result.String()), nil
 		},
 	)
+}
+
+// The CLI bridge takes web_fetch from here; large pages go to the temp dir.
+func init() {
+	cliptool.SetWebFetch(func() fantasy.AgentTool { return NewWebFetchTool("", nil) })
 }
 
 //go:embed web_search.md.tpl
