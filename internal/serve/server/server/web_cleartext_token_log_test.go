@@ -48,7 +48,7 @@ func TestWebListenerDoesNotLogPlaintextToken(t *testing.T) {
 	}
 	cookies := response.Cookies()
 	response.Body.Close()
-	if response.StatusCode != http.StatusOK || len(cookies) == 0 || cookies[0].Name != cookieName {
+	if response.StatusCode != http.StatusOK || len(cookies) == 0 || !strings.HasPrefix(cookies[0].Name, cookieName) {
 		cancel()
 		t.Fatalf("POST /auth = %d, cookies=%v; want 200 and session cookie", response.StatusCode, cookies)
 	}

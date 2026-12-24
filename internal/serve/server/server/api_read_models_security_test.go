@@ -44,6 +44,8 @@ func (s apiReadModelSecurityStore) ListMessages(context.Context, string) ([]mess
 	return nil, nil
 }
 
+func (apiReadModelSecurityStore) OwnsSession(session.Session) bool { return true }
+
 func (s apiReadModelSecurityStore) ListModels(context.Context) ([]APIModel, error) {
 	models := make([]APIModel, 0, len(s.models))
 	for _, model := range s.models {

@@ -20,7 +20,7 @@ func sessionCookieFor(t *testing.T, a *Auth, withTLS bool) *http.Cookie {
 	a.HandleAuth(w, r)
 	require.Equal(t, http.StatusOK, w.Code)
 	for _, c := range w.Result().Cookies() {
-		if c.Name == cookieName {
+		if c.Name == sessionCookieName(r) {
 			return c
 		}
 	}
