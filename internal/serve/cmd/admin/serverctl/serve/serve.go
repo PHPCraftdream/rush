@@ -66,8 +66,9 @@ func serveAppOptions() []app.Option {
 }
 
 var serveCmd = &cobra.Command{
-	Use:   "serve",
-	Short: "Start the authenticated headless API server",
+	Use:         "serve",
+	Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentRefuse},
+	Short:       "Start the authenticated headless API server",
 	Long: `Start the headless API server for the explicitly selected workspace.
 No UI, browser, clipboard, or transient UI token is used.
 

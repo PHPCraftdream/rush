@@ -298,9 +298,10 @@ var queueShowCmd = &cobra.Command{
 }
 
 var queueRunCmd = &cobra.Command{
-	Use:   "run",
-	Args:  cobra.NoArgs,
-	Short: "Process pending queue tasks by spawning rush run subprocesses",
+	Use:         "run",
+	Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentRefuse},
+	Args:        cobra.NoArgs,
+	Short:       "Process pending queue tasks by spawning rush run subprocesses",
 	Long: `Acquire an exclusive lock and process pending tasks from the queue.
 
 Each task is executed by spawning a ` + "`rush run`" + ` subprocess with the
