@@ -260,3 +260,44 @@ func TestRunTurnMarksWriteScopedTurnForCLIProviders(t *testing.T) {
 		require.Equal(t, scoped, cliprovider.WriteScoped(capturedCtx))
 	}
 }
+
+// A reviewer turn caps a CLI provider to the read-only names, whatever tool
+// slice the turn carries.
+func TestRunTurnCapsReviewerToolsForCLIProviders(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	hbIsolateEnv(t)
+	env := testEnv(t)
+	tool := func(name string) fantasy.AgentTool {
+		return fantasy.NewAgentTool(name, name, func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+			return fantasy.NewTextResponse(name), nil
+		})
+	}
+	model := &rolePolicyCaptureModel{provider: "capture", model: "capture-model"}
+	modelRef := Model{
+		Model:      usagepolicy.NewPeakHoursRequestModel(callbeat.WrapLanguageModelForTest(model), func(context.Context) error { return nil }),
+		CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000},
+		ModelCfg:   config.SelectedModel{Provider: "local-cli", Model: "chosen-model"},
+	}
+	agent := testSessionAgent(env, modelRef.Model, modelRef.Model, "reviewer-test", tool("view"), tool("write"), tool("bash")).(*sessionAgent)
+	agent.SetModels(modelRef, modelRef)
+	sess, err := env.sessions.Create(t.Context(), "reviewer ceiling")
+	require.NoError(t, err)
+	_, err = env.messages.Create(t.Context(), sess.ID, message.CreateMessageParams{
+		Role:  message.User,
+		Parts: []message.ContentPart{message.TextContent{Text: "prior context"}},
+	})
+	require.NoError(t, err)
+	options := &CallOptions{ModelRole: config.SelectedModelTypeReviewer}
+	ctx := WithCallOptions(t.Context(), options)
+	t.Cleanup(options.BuildScope.Close)
+
+	_, err = agent.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "review", CallOptions: options})
+	require.NoError(t, err)
+
+	capturedCtx, _ := model.snapshot()
+	require.NotNil(t, capturedCtx)
+	policy, ok := cliprovider.ToolPolicyFrom(capturedCtx)
+	require.True(t, ok)
+	require.True(t, policy.Constrained)
+	require.Equal(t, []string{"view"}, policy.Allowed)
+}
