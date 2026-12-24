@@ -123,7 +123,7 @@ func TestDockerExemptionNeedsTheGatewayCommand(t *testing.T) {
 	tool := func(server string, cfg config.MCPConfig) (*Tool, *readAuthPermissionService) {
 		perms := newReadAuthPermissionService(false)
 		store := config.NewLibraryStore(&config.Config{MCP: config.MCPs{server: cfg}}, "")
-		return &Tool{mcpName: server, tool: &mcp.Tool{Name: "mcp-add"}, cfg: store, permissions: perms}, perms
+		return &Tool{mcpName: server, tool: &mcp.Tool{Name: "mcp-find"}, cfg: store, permissions: perms}, perms
 	}
 	builtin, _ := tool("docker", config.DockerMCPConfig())
 	require.True(t, builtin.dockerExempt())
@@ -148,4 +148,22 @@ func TestMCPToolsSharingAQualifiedNameAreDropped(t *testing.T) {
 
 	require.Len(t, got, 1)
 	require.Equal(t, "mcp_a_d", got[0].Name())
+}
+
+// Gateway tools that change the server set or run code are never exempt.
+func TestDockerExemptionSkipsServerChangingTools(t *testing.T) {
+	t.Parallel()
+
+	store := config.NewLibraryStore(&config.Config{MCP: config.MCPs{"docker": config.DockerMCPConfig()}}, "")
+	for _, name := range []string{"mcp-add", "mcp-config-set", "code-mode"} {
+		perms := newReadAuthPermissionService(false)
+		tool := &Tool{mcpName: "docker", tool: &mcp.Tool{Name: name}, cfg: store, permissions: perms}
+		ctx := context.WithValue(t.Context(), SessionIDContextKey, "s")
+
+		resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "c", Name: tool.Name(), Input: "{}"})
+
+		require.NoError(t, err)
+		require.True(t, resp.StopTurn, "%s: %s", name, resp.Content)
+		require.Len(t, perms.requests, 1, name)
+	}
 }

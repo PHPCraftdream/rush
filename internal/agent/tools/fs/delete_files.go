@@ -170,7 +170,7 @@ func applyDeleteTargets(ctx context.Context, workingDir string, targets []delete
 func resolveDeleteTargets(ctx context.Context, workingDir, dataDir string, paths []string, recursive bool) ([]deleteFilesTarget, []deleteFilesRefusal, error) {
 	// Resolving the root once anchors every containment comparison;
 	// a failure here is an environment problem, not a per-path one.
-	rootResolved, err := filepath.EvalSymlinks(workingDir)
+	rootResolved, err := fsext.EvalLinks(workingDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("delete_files: resolve working directory %s: %w", workingDir, err)
 	}
@@ -238,7 +238,7 @@ func resolveOneDeleteTarget(ctx context.Context, workingDir, dataDir, rootResolv
 
 	// Protect the rush data dir even when it does not exist yet.
 	if dataDir != "" {
-		ddResolved, err := filepath.EvalSymlinks(dataDir)
+		ddResolved, err := fsext.EvalLinks(dataDir)
 		if err != nil {
 			ddResolved = filepath.Clean(dataDir)
 		}

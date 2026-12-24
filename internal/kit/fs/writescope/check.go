@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 )
 
 // Scope is a compiled write scope. It is immutable after Compile and
@@ -56,7 +58,7 @@ func Compile(root string, allow, deny []string) (*Scope, error) {
 	abs = filepath.Clean(abs)
 
 	evalRoot := abs
-	resolved, evalErr := filepath.EvalSymlinks(abs)
+	resolved, evalErr := fsext.EvalLinks(abs)
 	if evalErr == nil {
 		evalRoot = filepath.Clean(resolved)
 	}
@@ -317,7 +319,7 @@ func (s *Scope) resolve(input string) (display string, refused bool, reason stri
 // remaining non-existent segments. It returns a non-empty reason when
 // the resolved location escapes the worktree.
 func (s *Scope) realPath(target string) (string, string) {
-	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+	if resolved, err := fsext.EvalLinks(target); err == nil {
 		return s.contain(resolved)
 	}
 
@@ -330,11 +332,11 @@ func (s *Scope) realPath(target string) (string, string) {
 		if info, err := os.Lstat(ancestor); err == nil {
 			// Always resolved: a link (or a Windows short name) may sit
 			// anywhere above the ancestor.
-			ev, evErr := filepath.EvalSymlinks(ancestor)
+			ev, evErr := fsext.EvalLinks(ancestor)
 			switch {
 			case evErr == nil:
 				ancestor = ev
-			case !s.rootUnresolved || info.Mode()&os.ModeSymlink != 0:
+			case !s.rootUnresolved || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0:
 				return "", "path resolves outside the worktree"
 			}
 			break
