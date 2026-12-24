@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	_ "github.com/PHPCraftdream/rush/internal/agent/tools" // installs web_fetch, as in production
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
