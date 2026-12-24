@@ -316,10 +316,10 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 			fetchTools := []fantasy.AgentTool{
 				webFetchTool,
 				webSearchTool,
-				tools.NewGlobTool(tmpDir, c.permissions),
-				tools.NewGrepTool(tmpDir, c.cfg.Config().Tools.Grep, c.permissions),
+				tools.NewGlobTool(tmpDir, tools.OutsideReadRefusal()),
+				tools.NewGrepTool(tmpDir, c.cfg.Config().Tools.Grep, tools.OutsideReadRefusal()),
 				tools.NewSourcegraphTool(client),
-				tools.NewViewTool(c.permissions, c.filetracker, nil, tmpDir),
+				tools.NewViewTool(tools.OutsideReadRefusal(), c.filetracker, nil, tmpDir),
 			}
 
 			// R12-H2a round 2: the private build pins its construction in an

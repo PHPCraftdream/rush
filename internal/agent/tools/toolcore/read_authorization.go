@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -207,6 +208,17 @@ func AuthorizeWorkspaceRead(
 	}
 	return anchor, true, nil
 }
+
+type outsideReadRefusal struct{ permission.Service }
+
+func (outsideReadRefusal) Request(context.Context, permission.CreatePermissionRequest) (bool, error) {
+	return false, errors.New("only the tool's own temporary directory is readable")
+}
+
+// OutsideReadRefusal refuses, without prompting, every read outside the working
+// directory. Only for read tools: they call nothing but Request. The refusal is
+// an error so the model's turn goes on.
+func OutsideReadRefusal() permission.Service { return outsideReadRefusal{} }
 
 func CanonicalizePath(path string) (string, error) {
 	path = filepath.Clean(path)
