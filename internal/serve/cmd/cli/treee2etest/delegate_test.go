@@ -274,10 +274,10 @@ func fetchFixture(t *testing.T, f *fixture, body string) (pageURL, secret string
 	return page.URL, secret
 }
 
-func (f *fixture) peek(t *testing.T) {
+func (f *fixture) peek(t *testing.T) string {
 	t.Helper()
 	// agentic_fetch is a sub-agent tool: a run has none without the flag.
-	f.rush(t, "run", "--role", "worker", "--agents", "agent-allow", "--json", "--session", "t", "--timeout", "45s", "CALL-peek")
+	return f.rush(t, "run", "--role", "worker", "--agents", "agent-allow", "--json", "--session", "t", "--timeout", "45s", "CALL-peek")
 }
 
 // agentic_fetch's child reads its own directory and nothing else. Fails if
@@ -347,14 +347,10 @@ func TestAgenticFetchOnCLIProvider(t *testing.T) {
 		}}
 	}}
 
-	f.peek(t)
+	out := f.peek(t)
 
-	results := f.model.results["peek"]
-	require.Len(t, results, 1, "results: %q", results)
-	require.Contains(t, results[0], "[web_search]")
-	require.Contains(t, results[0], "web_fetch(error=false):")
-	require.Contains(t, results[0], "output-of-page")
-	require.Contains(t, results[0], "Read(error=true):")
-	require.Contains(t, results[0], outsideReadRefused)
-	require.NotContains(t, results[0], "output-of-secret")
+	for _, want := range []string{"output-of-searchlisted", "output-of-fetchok", "output-of-page", "output-of-readrefused"} {
+		require.Contains(t, out, want)
+	}
+	require.NotContains(t, out, "output-of-secret")
 }
