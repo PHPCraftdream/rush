@@ -316,6 +316,7 @@ var (
 	WithToolBridge     = cliptool.WithToolBridge
 	WithToolPolicy     = cliptool.WithToolPolicy
 	WithWriteScoped    = cliptool.WithWriteScoped
+	WithTurnTools      = cliptool.WithTurnTools
 	WriteScoped        = cliptool.WriteScoped
 	ToolPolicyFrom     = cliptool.ToolPolicyFrom
 	BuiltinBridgeTools = cliptool.BuiltinBridgeTools

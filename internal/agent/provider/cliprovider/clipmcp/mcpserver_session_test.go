@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/google/uuid"
@@ -62,8 +63,8 @@ func (testExternalMCPProxy) ListTools() []ExternalMCPTool {
 	}}
 }
 
-func (testExternalMCPProxy) CallTool(context.Context, string, string, string) (string, error) {
-	return "external result", nil
+func (testExternalMCPProxy) CallTool(context.Context, string, string, string) (fantasy.ToolResponse, error) {
+	return fantasy.NewTextResponse("external result"), nil
 }
 
 func newMCPTestPermissionService(t *testing.T, workingDir string) permission.Service {

@@ -822,12 +822,15 @@ func (p *externalMCPProxy) ListTools() []cliprovider.ExternalMCPTool {
 	return result
 }
 
-func (p *externalMCPProxy) CallTool(ctx context.Context, serverName, toolName, inputJSON string) (string, error) {
+func (p *externalMCPProxy) CallTool(ctx context.Context, serverName, toolName, inputJSON string) (fantasy.ToolResponse, error) {
 	result, err := p.owner.RunTool(ctx, p.cfg, serverName, toolName, inputJSON)
 	if err != nil {
-		return "", err
+		return fantasy.ToolResponse{}, err
 	}
-	return result.Content, nil
+	return fantasy.ToolResponse{
+		Type: result.Type, Content: result.Content, Data: result.Data,
+		MediaType: result.MediaType, IsError: result.IsError,
+	}, nil
 }
 
 // BatchChildTools shapes a batch child's question toolset. A CLI child also

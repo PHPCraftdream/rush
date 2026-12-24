@@ -34,6 +34,9 @@ import (
 func registerExternalMCPTools(ctx context.Context, srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, proxy ExternalMCPProxy, toolCh chan mcpToolEvent) {
 	for _, ext := range proxy.ListTools() {
 		ext := ext // capture
+		if !cliptool.TurnAllowsTool(ctx, "mcp_"+ext.ServerName+"_"+ext.Name) {
+			continue
+		}
 		toolName := ext.ServerName + "__" + ext.Name
 
 		// Build the InputSchema as json.RawMessage from the external tool's schema.
@@ -85,16 +88,14 @@ func registerExternalMCPTools(ctx context.Context, srv *mcp.Server, perms permis
 				}
 			}
 
-			result, err := proxy.CallTool(reqCtx, ext.ServerName, ext.Name, inputJSON)
+			response, err := proxy.CallTool(reqCtx, ext.ServerName, ext.Name, inputJSON)
 			if err != nil {
 				return &mcp.CallToolResult{
 					Content: []mcp.Content{&mcp.TextContent{Text: "error: " + err.Error()}},
 					IsError: true,
 				}, nil
 			}
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{&mcp.TextContent{Text: result}},
-			}, nil
+			return bridgeMCPResult(response)
 		})
 
 		slog.Info("cliprovider: registered external MCP tool", "tool", toolName, "server", ext.ServerName)
