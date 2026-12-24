@@ -236,3 +236,25 @@ func TestCLIFailureFields(t *testing.T) {
 		t.Fatal("name selection")
 	}
 }
+
+// Revert-check: provider_failure.go:add sets unresolved, not seen, for a codex
+// "error"; setting seen fails the recovered case.
+func TestCLIFailureCodexReconnect(t *testing.T) {
+	const reconnect = `{"type":"error","message":"Reconnecting... 1/5 (stream disconnected)"}` + "\n"
+	const answer = `{"type":"item.completed","item":{"type":"agent_message","text":"done"}}` + "\n"
+	const completed = `{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}`
+	got, finish := runFailureScript(t, "codex", reconnect+answer+completed, "", 0, false)
+	if got != nil || !finish {
+		t.Fatalf("recovered turn failed: finish=%v error=%v", finish, got)
+	}
+	for name, lines := range map[string]string{
+		"no completion": reconnect + answer,
+		"turn failed":   reconnect + failureEvent("codex", "stream disconnected"),
+		"late error":    answer + completed + "\n" + reconnect,
+	} {
+		got, finish = runFailureScript(t, "codex", lines, "", 0, false)
+		if got == nil || finish {
+			t.Fatalf("%s: finish=%v error=%v", name, finish, got)
+		}
+	}
+}

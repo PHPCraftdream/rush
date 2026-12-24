@@ -3,9 +3,11 @@ package clipmcp
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
@@ -64,4 +66,24 @@ func TestToolBridgeMediaEndToEnd(t *testing.T) {
 			require.Equal(t, expected.StructuredContent, result.StructuredContent)
 		})
 	}
+}
+
+// Revert-check: mcpserver.go's trackToolCalls call; without it the bridge call
+// runs unreported.
+func TestToolBridgeCallIsReportedToTheWatchdog(t *testing.T) {
+	var running atomic.Int32
+	ctx, tracker := clipspec.TrackTools(clipspec.WithToolActivity(t.Context(), clipspec.ToolActivity{
+		Started:  func(string, string) { running.Add(1) },
+		Finished: func() { running.Add(-1) },
+	}))
+	require.NotNil(t, tracker)
+	var during atomic.Int32
+	bridge := testToolBridge{tools: []BridgeTool{bridgeTestTool()}, call: func(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		during.Store(running.Load())
+		return fantasy.NewTextResponse("ok"), nil
+	}}
+	client := connectMCPTestClient(t, newBridgeTestServer(t, ctx, bridge))
+	callMCPTool(t, client, "Bash", map[string]any{"command": "x"})
+	require.Equal(t, int32(1), during.Load())
+	require.Zero(t, running.Load())
 }

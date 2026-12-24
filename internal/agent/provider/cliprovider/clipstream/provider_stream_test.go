@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 )
 
@@ -611,5 +613,86 @@ func TestClaudeSpecKeepsStdinPrintFlag(t *testing.T) {
 	spec := clipspec.ClaudeSpec("cli-claude-test", "test", "haiku", 1)
 	if spec.StdinPrintFlag != "-p" {
 		t.Fatalf("claude StdinPrintFlag = %q, want -p", spec.StdinPrintFlag)
+	}
+}
+
+// Revert-check: provider_stream.go's tracker.Line(line); without it every case
+// that expects no stall is killed.
+func TestStreamCLIToolsAndWatchdog(t *testing.T) {
+	t.Parallel()
+	shell, err := resolveBinary("bash")
+	if err != nil {
+		t.Skipf("bash not found: %v", err)
+	}
+	const (
+		idle = 4 * time.Second
+		long = "sleep 6"
+		hang = "sleep 60"
+
+		codexStart = `{"type":"item.started","item":{"id":"i1","type":"command_execution"}}`
+		codexEnd   = `{"type":"item.completed","item":{"id":"i1","type":"command_execution"}}`
+		reasoning  = `{"type":"item.completed","item":{"id":"r","type":"reasoning"}}`
+	)
+	for _, tc := range []struct {
+		name    string
+		parser  func() func([]byte) (fantasy.StreamPart, bool)
+		steps   []string
+		stalled bool
+	}{
+		{"codex command", clipspec.CodexPartParser, []string{codexStart, long, codexEnd}, false},
+		{"claude tool", clipspec.ClaudePartParser, []string{
+			`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Task"}]}}`,
+			long,
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}`,
+		}, false},
+		{"gemini tool", clipspec.GeminiPartParser, []string{
+			`{"type":"tool_use","tool_name":"run_shell_command","tool_id":"g1"}`,
+			long,
+			`{"type":"tool_result","tool_id":"g1"}`,
+		}, false},
+		{"codex silent events", clipspec.CodexPartParser, []string{reasoning, "sleep 2", reasoning, "sleep 2", reasoning, "sleep 2", reasoning}, false},
+		{"hung", clipspec.CodexPartParser, []string{reasoning, hang}, true},
+		{"hung after tool", clipspec.CodexPartParser, []string{codexStart, codexEnd, hang}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var script strings.Builder
+			for _, step := range tc.steps {
+				if strings.HasPrefix(step, "{") {
+					script.WriteString("printf '%s\\n' '" + step + "'\n")
+				} else {
+					script.WriteString(step + "\n")
+				}
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "fake-cli.sh")
+			if err := os.WriteFile(path, []byte(script.String()), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			m := &cliModel{workingDir: dir, spec: CLISpec{
+				ModelID: "cli-test", Binary: shell, AlwaysStdin: true, NewPartParser: tc.parser,
+				BuildArgs: func(bool) []string { return []string{filepath.ToSlash(path)} },
+			}}
+			ctx, cancel := context.WithCancel(context.Background())
+			wd := watchdog.StartStreamWatchdog(ctx, cancel, idle, 100*time.Millisecond, nil, false, 0, time.Minute, 0, nil)
+			defer func() { <-wd.Done }()
+			defer cancel()
+			stream, err := m.Stream(clipspec.WithToolActivity(ctx, clipspec.ToolActivity{
+				Alive:    wd.Bump,
+				Started:  func(string, string) { wd.ToolStarted() },
+				Finished: wd.ToolFinished,
+			}), fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("test")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var finished bool
+			for part := range stream {
+				wd.Bump()
+				finished = finished || part.Type == fantasy.StreamPartTypeFinish
+			}
+			if wd.Stalled.Load() != tc.stalled || finished == tc.stalled {
+				t.Fatalf("stalled=%v finished=%v, want stalled=%v", wd.Stalled.Load(), finished, tc.stalled)
+			}
+		})
 	}
 }
