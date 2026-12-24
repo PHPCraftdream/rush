@@ -95,6 +95,7 @@ var sessionResolutionTable = map[string]sessionResolution{
 	"set_provider_peak_hours": {"", "deny"}, "update_todos": {"sessionID", "work"},
 	wire.CmdPauseProviderPeakHours: {"", "deny"}, wire.CmdResumeProviderPeakHours: {"", "deny"},
 	wire.CmdGetPeakHoursStatus: {"", "deny"},
+	wire.CmdPing:               {"", "read"}, // Liveness only.
 	"log_client_event":         {"", "deny"}, "log_client_error": {"", "deny"},
 	"set_mcp_disabled": {"", "deny"}, "remove_mcp_server": {"", "deny"},
 	"set_provider_key": {"", "deny"}, "remove_provider_key": {"", "deny"},
