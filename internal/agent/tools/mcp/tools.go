@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp/textadmission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -741,4 +742,80 @@ func updateResources(name string, resources []*Resource) int {
 	}
 	allResources.Set(name, resources)
 	return len(resources)
+}
+
+var (
+	errNoSession = errors.New("not available")
+	errTimedOut  = errors.New("timed out")
+)
+
+// reconnectPause spaces attempts to restore a server that has no session.
+const reconnectPause = 10 * time.Second
+
+type reconnectAttempt struct {
+	done     chan struct{}
+	finished time.Time
+}
+
+// countCall counts a lease in s.calls until the returned release runs.
+func (s *ClientSession) countCall(release func()) func() {
+	s.calls.Add(1)
+	return func() {
+		s.calls.Add(-1)
+		release()
+	}
+}
+
+// busyUnanswered reports a ping that got no answer while calls are running,
+// which does not mean the server is dead.
+func (s *ClientSession) busyUnanswered(pingErr error) bool {
+	return errors.Is(pingErr, errTimedOut) && s.calls.Load() > 0
+}
+
+// reconnect initializes a failed server that has no session, one attempt at a
+// time per name. It reports whether the caller should look for a session again.
+func (o *Owner) reconnect(ctx context.Context, cfg *config.ConfigStore, name string) bool {
+	if o == nil {
+		return false
+	}
+	lifecycleMu.Lock()
+	attempt := o.reconnects[name]
+	if attempt != nil {
+		select {
+		case <-attempt.done:
+		default:
+			lifecycleMu.Unlock()
+			select {
+			case <-attempt.done:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+	}
+	info, _ := states.Get(name)
+	if info.State != StateError || (attempt != nil && time.Since(attempt.finished) < reconnectPause) {
+		lifecycleMu.Unlock()
+		return false
+	}
+	attempt = &reconnectAttempt{done: make(chan struct{})}
+	if o.reconnects == nil {
+		o.reconnects = make(map[string]*reconnectAttempt)
+	}
+	o.reconnects[name] = attempt
+	lifecycleMu.Unlock()
+
+	err := initializeSingleForOwner(o, ctx, name, cfg)
+
+	lifecycleMu.Lock()
+	// A canceled caller says nothing about the server, so it starts no pause.
+	if ctx.Err() == nil {
+		attempt.finished = time.Now()
+	}
+	close(attempt.done)
+	lifecycleMu.Unlock()
+	if err != nil {
+		slog.Warn("MCP reconnect failed", "name", name, "error", err)
+	}
+	return err == nil
 }
