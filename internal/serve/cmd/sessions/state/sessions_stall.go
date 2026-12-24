@@ -60,9 +60,10 @@ type openToolCall struct {
 	Age    time.Duration
 }
 
-// openToolCallsForWhy lists open tool calls for a session: ToolCall parts
-// of assistant messages whose ID never got a matching ToolResult part in
-// any persisted message. A read failure means no evidence, so none.
+// openToolCallsForWhy lists the latest assistant message's tool calls that
+// have no persisted ToolResult. ToolCall.Finished only means the arguments
+// arrived. Earlier steps cannot still be running: the next assistant message
+// is created after their tools return. A read failure means none.
 func openToolCallsForWhy(ctx context.Context, a *app.App, sessionID string, now time.Time) []openToolCall {
 	msgs, err := a.Messages.List(ctx, sessionID)
 	if err != nil {
@@ -75,7 +76,8 @@ func openToolCallsForWhy(ctx context.Context, a *app.App, sessionID string, now 
 		}
 	}
 	var out []openToolCall
-	for _, m := range msgs {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
 		if m.Role != message.Assistant {
 			continue
 		}
@@ -85,11 +87,12 @@ func openToolCallsForWhy(ctx context.Context, a *app.App, sessionID string, now 
 		}
 		age := now.Sub(time.Unix(base, 0))
 		for _, c := range m.ToolCalls() {
-			if c.Finished || results[c.ID] {
+			if results[c.ID] {
 				continue
 			}
 			out = append(out, openToolCall{CallID: c.ID, Name: c.Name, Input: c.Input, Age: age})
 		}
+		break
 	}
 	return out
 }
