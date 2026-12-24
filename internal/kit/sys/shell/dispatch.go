@@ -198,43 +198,21 @@ func dispatchShebang(ctx context.Context, scriptPath string, probe []byte, args 
 	cmdArgs = append(cmdArgs, scriptPath)
 	cmdArgs = append(cmdArgs, args[1:]...)
 
-	commandCtx := ctx
-	launcher := shexec.RetainedLauncherFrom(ctx)
-	retained := launcher != nil
-	if retained {
-		commandCtx = context.WithoutCancel(ctx)
-	}
-	cmd := platform.Command(commandCtx, interpreter, cmdArgs...)
+	// Cancellation belongs to the tree kill, not to os/exec.
+	cmd := platform.Command(context.WithoutCancel(ctx), interpreter, cmdArgs...)
 	hc := interp.HandlerCtx(ctx)
 	cmd.Dir = hc.Dir
 	cmd.Env = shexec.ExecEnvList(hc.Env)
 	cmd.Stdin = hc.Stdin
 	cmd.Stdout = hc.Stdout
 	cmd.Stderr = hc.Stderr
-	shexec.IsolateProcess(cmd)
-
-	if retained {
+	if launcher := shexec.RetainedLauncherFrom(ctx); launcher != nil {
+		shexec.IsolateProcess(cmd)
 		_, err := launcher.Launch(ctx, cmd, func() error { return shexec.KillRetainedProcess(cmd.Process.Pid) }, registerProcess, nil)
 		return shexec.RetainedCommandResult(ctx, hc.Stderr, err)
 	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	if registerProcess != nil {
-		registerProcess(cmd.Process.Pid)
-	}
-	if err := cmd.Wait(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			code := exitErr.ExitCode()
-			if code < 0 {
-				code = 1
-			}
-			return interp.ExitStatus(uint8(code))
-		}
-		return err
-	}
-	return nil
+	cmd.WaitDelay = shexec.OutputWaitDelay
+	return shexec.RunTree(ctx, hc.Stderr, cmd, shexec.DefaultKillTimeout, registerProcess)
 }
 
 // resolveInterpreter tries the literal shebang path first, then falls back

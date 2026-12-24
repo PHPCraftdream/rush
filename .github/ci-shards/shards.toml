@@ -63,6 +63,7 @@ groups = [
 [windows_leg]
 "test: internal/app" = "A/test: internal/app"
 "test: internal/serve/server, internal/session" = "C/test: internal/serve/server, internal/session"
+"test: session lock suites (no -short)" = "C/test: internal/serve/server, internal/session"
 "test: sdk" = "A/test: sdk"
 "test: internal/serve/cmd" = "B/test: internal/serve/cmd"
 "test: internal/agent subpackages" = "C/test: internal/agent subpackages"

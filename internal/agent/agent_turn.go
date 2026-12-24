@@ -504,9 +504,8 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// the existing watchdog fire path (watchdog.CauseStall → finish part) and then
 	// cancels genCtx. See turn_stall_policy.go.
 	stall.ArmStallAbort(a.stallAbortClosure(call.SessionID, &watchdogCauseVal, toolMaxDuration, idleTimeout, smartModel, cancel, wd.ForceStall))
-	// Store wd.Bump in genCtx so runSummarizeBody and runSummarizeSilent
-	// can report LLM streaming progress during compaction (task #310).
-	genCtx = withWatchdogBump(genCtx, wd.Bump)
+	// Compaction (task #310) and CLI-provider streams report progress through genCtx.
+	genCtx = turnstep.WithCLIToolActivity(withWatchdogBump(genCtx, wd.Bump), bumpActivity, wd, stall)
 	// toolStarted/toolFinished bracket tool execution so the watchdog pauses
 	// its idle timer while a (possibly long) tool runs — see watchdog.StreamWatchdog.
 	toolStarted := func() {

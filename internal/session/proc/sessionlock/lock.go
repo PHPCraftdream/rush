@@ -529,6 +529,11 @@ func (l *SessionLock) RecordActivity() {
 // microsecond gap is the optimal trade-off: it protects the fast-retry
 // invariant while making clobber astronomically unlikely.
 func clearHolderMetadata(path string, expectedGeneration string) {
+	clearHolderMetadataSynced(path, expectedGeneration, (*os.File).Sync)
+}
+
+// clearHolderMetadataSynced takes the fsync so a test can act during it.
+func clearHolderMetadataSynced(path, expectedGeneration string, syncFile func(*os.File) error) {
 	// ACCEPTED RISK (2026-08-12, docs/reviews/2026-08-12-post-fix-release-readiness-review.md, P2-1):
 	// This is a TOCTOU check; see the function's doc comment for why this
 	// microsecond window is accepted as the optimal trade-off.
@@ -563,17 +568,19 @@ func clearHolderMetadata(path string, expectedGeneration string) {
 	// Either the generation matched, the sidecar was missing (no positive
 	// evidence of a new owner), or reading it failed for a reason other
 	// than not-exist (also no positive evidence) — proceed with cleanup.
+	// The sidecars go first, right after the check: the fsync below can
+	// outlast releaseMetadataCleanupBound, and an owner that acquired
+	// meanwhile must keep its own sidecars.
+	if err := os.Remove(pidSidecarPath(path)); err != nil && !os.IsNotExist(err) {
+		slog.Warn("session lock: failed to remove PID sidecar on release", "path", path, "err", err)
+	}
+	if err := os.Remove(generationSidecarPath(path)); err != nil && !os.IsNotExist(err) {
+		slog.Warn("session lock: failed to remove generation sidecar on release", "path", path, "err", err)
+	}
 	// Reopen the file just for metadata operations.
 	f, err := os.OpenFile(path, os.O_RDWR, 0o644)
 	if err != nil {
 		slog.Warn("session lock: failed to reopen lock file for metadata clear", "path", path, "err", err)
-		// Still try to remove the sidecars even if we can't open the main file
-		if sidecarErr := os.Remove(pidSidecarPath(path)); sidecarErr != nil && !os.IsNotExist(sidecarErr) {
-			slog.Warn("session lock: failed to remove PID sidecar on release", "path", path, "err", sidecarErr)
-		}
-		if genErr := os.Remove(generationSidecarPath(path)); genErr != nil && !os.IsNotExist(genErr) {
-			slog.Warn("session lock: failed to remove generation sidecar on release", "path", path, "err", genErr)
-		}
 		return
 	}
 	defer f.Close()
@@ -583,13 +590,7 @@ func clearHolderMetadata(path string, expectedGeneration string) {
 	} else if _, err := f.Seek(0, 0); err != nil {
 		slog.Warn("session lock: failed to seek lock file to start on release", "path", path, "err", err)
 	} else {
-		_ = f.Sync()
-	}
-	if err := os.Remove(pidSidecarPath(path)); err != nil && !os.IsNotExist(err) {
-		slog.Warn("session lock: failed to remove PID sidecar on release", "path", path, "err", err)
-	}
-	if err := os.Remove(generationSidecarPath(path)); err != nil && !os.IsNotExist(err) {
-		slog.Warn("session lock: failed to remove generation sidecar on release", "path", path, "err", err)
+		_ = syncFile(f)
 	}
 }
 

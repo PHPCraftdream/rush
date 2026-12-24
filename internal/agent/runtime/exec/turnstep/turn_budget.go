@@ -671,7 +671,7 @@ func RunSummarize(deps RunSummarizeDeps, ctx context.Context, genCtx context.Con
 		func() { deps.NotifyActivity(genCtx) },
 	)
 	// Wrap genCtx so notifyWatchdog calls reach this watchdog
-	genCtx = deps.WithWatchdogBump(genCtx, wd.Bump)
+	genCtx = WithCLIToolActivity(deps.WithWatchdogBump(genCtx, wd.Bump), wd.Bump, wd, nil)
 	// Defer order matters: <-wd.Done first so it runs after cancel()
 	defer func() { <-wd.Done }()
 	defer cancel()
