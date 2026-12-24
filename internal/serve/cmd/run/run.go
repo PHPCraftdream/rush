@@ -509,14 +509,9 @@ var runCmd = &cobra.Command{
 		if errors.As(runErr, &stoppedErr) {
 			return StopError{Message: stoppedErr.Error()}
 		}
-		// Fork patch: --fail-on-review maps a "fail" reviewer verdict
-		// to a dedicated exit code. Guarded by runErr == nil so a run
-		// that itself failed keeps its own error exit code, and by
-		// res != nil for defensive symmetry with the result contract.
-		if runErr == nil && res != nil {
-			if _, hit := runfinish.ReviewVerdictExitCode(res.ReviewVerdict, failOnReview); hit {
-				return &runfinish.ReviewFailError{Verdict: res.ReviewVerdict, SessionID: res.SessionID}
-			}
+		// A run that itself failed keeps its own error exit code.
+		if runErr == nil {
+			return runfinish.ResultExitError(res, failOnReview)
 		}
 		return runErr
 	},

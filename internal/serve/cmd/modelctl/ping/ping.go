@@ -63,7 +63,7 @@ Text output reports the effective context window and source.
 optional cheap delegated-work slot) | reviewer (the optional strongest
 slot). worker/reviewer ping as "not configured" unless already set via
 "rush models use --worker/--reviewer <model>" (or the web UI /
-rush.json directly). Any custom role from 'rush roles list' is accepted
+rush.ktav directly). Any custom role from 'rush roles list' is accepted
 by its exact name and pings the model (and effort) that role maps to.
 
 --model pings an ad-hoc model directly instead of a persisted slot — accepts

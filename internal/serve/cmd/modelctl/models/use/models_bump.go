@@ -182,7 +182,7 @@ rush models state   # see the full picture afterward
 func NewBumpCmd() *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(modelsBumpCmd)
 	cmd.Flags().Bool("global", false, "Target the global config (default when neither --global nor --local is given)")
-	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json)")
+	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav)")
 	cmd.MarkFlagsMutuallyExclusive("global", "local")
 
 	return cmd

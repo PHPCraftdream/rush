@@ -499,6 +499,9 @@
     },
     "Options": {
       "properties": {
+        "store": {
+          "$ref": "#/$defs/StoreOptions"
+        },
         "auto_purge_enabled": {
           "type": "boolean",
           "description": "Reserved; automatic session-tree cleanup is not currently triggered. Off by default.",
@@ -1072,6 +1075,21 @@
         "model",
         "provider"
       ]
+    },
+    "StoreOptions": {
+      "properties": {
+        "layout": {
+          "type": "string",
+          "enum": [
+            "single",
+            "per_tree"
+          ],
+          "description": "single (default) keeps one store. per_tree also registers each new session tree under trees/ in the data directory; session data stays in the shared store and nothing is migrated.",
+          "default": "single"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
     },
     "TUIOptions": {
       "properties": {

@@ -211,6 +211,29 @@ func TestLoad_LegacyLocalRushDB_Rules(t *testing.T) {
 	})
 }
 
+// Revert-check: validating options.store only before the workspace merge in
+// loadOnce, or dropping the check from the reload path.
+func TestStoreLayoutFromWorkspaceConfigIsValidated(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, ".rush")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	workspace := filepath.Join(dataDir, "rush.json")
+	require.NoError(t, os.WriteFile(workspace, []byte(`{}`), 0o600))
+	store, err := Load(dir, "", false)
+	require.NoError(t, err)
+
+	bad := []byte(`{"options":{"store":{"layout":"per-tree"}}}`)
+	// The first load may have migrated the workspace file to Ktav.
+	require.NoError(t, os.Remove(workspace))
+	_ = os.Remove(filepath.Join(dataDir, "rush.ktav"))
+	require.NoError(t, os.WriteFile(workspace, bad, 0o600))
+
+	require.ErrorContains(t, store.ReloadFromDisk(t.Context()), "options.store.layout")
+	_, err = Load(dir, "", false)
+	require.ErrorContains(t, err, "options.store.layout")
+}
+
 // TestLoad_Classification_NoRedirection: main checkout, bare+worktree and
 // plain non-git directories resolve exactly as before SD-D.
 //

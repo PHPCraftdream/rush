@@ -26,14 +26,14 @@ func TestBuildRunResult_RateLimitedEnvelope(t *testing.T) {
 		RetryAt:    retryAt,
 	}
 	res := BuildRunResult("sess-rl", "", "", "error", err, false, map[string]int{"bash": 1}, 0, 0, time.Second,
-		"Rate limit exceeded", "Rate limit reached for requests", 0, "", "", nil, "")
+		"Rate limit exceeded", "Rate limit reached for requests", 0, "", "", nil, "", "Research Analyst")
 	require.Equal(t, "rate_limited", res.ExitReason)
 	require.Equal(t, int64(90), res.RetryAfterSeconds)
 	require.Contains(t, res.Error, "Rate limit reached for requests")
 	require.Contains(t, res.FinalText, "openaicompat")
 	require.Contains(t, res.FinalText, "retry at")
 	require.Contains(t, res.FinalText, "15:04:05")
-	require.Contains(t, res.FinalText, "rush run --session sess-rl")
+	require.Contains(t, res.FinalText, "rush run --role 'Research Analyst' --session sess-rl")
 	raw, mErr := json.Marshal(res)
 	require.NoError(t, mErr)
 	var decoded map[string]any

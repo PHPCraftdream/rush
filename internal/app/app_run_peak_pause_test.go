@@ -40,7 +40,7 @@ func TestBuildRunResult_PeakRefusalIsPeakHoursPause(t *testing.T) {
 			assert.Equal(t, "peak_hours", res.ExitReason)
 			assert.Contains(t, res.FinalText, "peak hours 07:00–11:00")
 			assert.Contains(t, res.FinalText, "RESUME AT:")
-			assert.Contains(t, res.FinalText, "rush run --session s1")
+			assert.Contains(t, res.FinalText, "rush run --role smart --session s1")
 			assert.Contains(t, res.Error, "is in peak hours (")
 			assert.Contains(t, res.Error, "RESUME AT:")
 			assert.Contains(t, res.Error, pe.Message)
