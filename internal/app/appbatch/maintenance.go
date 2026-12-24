@@ -15,7 +15,8 @@ package appbatch
 // questions left open on settled nodes, fails parked steps whose question
 // passed its deadline, and expires handoffs nobody took
 // (portable.ExpireHandoffs). Question upkeep and handoff expiry walk the tree
-// databases too.
+// databases too. Every walk opens only the trees that may hold its work; the
+// pass first repairs the summaries that say so.
 
 import (
 	"context"
@@ -39,6 +40,7 @@ import (
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
 // MaintenanceBounds is a value snapshot of the limits used by batch
@@ -146,6 +148,12 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	loop.mu.Lock()
 	defer loop.mu.Unlock()
 	passBudget := maintenanceBounds(p).PassBudget
+	// First, so the walks below skip what a dead writer left idle.
+	if err := routed.RepairSummaries(loop.baseCtx, cutoverSessions(p), passBudget); treestore.IsUnreadable(err) {
+		slog.Warn("app: tree summaries cannot be repaired", "err", err)
+	} else if err != nil {
+		slog.Debug("app: tree summary repair finished with errors", "err", err)
+	}
 	ctx, cancel := context.WithTimeout(loop.baseCtx, passBudget)
 	defer cancel()
 	cursor := loop.cursor
@@ -169,7 +177,7 @@ func BatchMaintenancePass(p BatchCLIParams) {
 		func(conn *sql.DB) error {
 			return recoverAllRoots(recoveryCtx, conn, probe,
 				session.BatchRecoveryLimits{MaxRoots: limits.MaxRoots, PageSize: limits.PageSize})
-		})
+		}, treestore.HasLiveBatch)
 	if err != nil {
 		slog.Debug("app: batch tree recovery finished with errors", "err", err)
 	}
@@ -189,7 +197,8 @@ func BatchMaintenancePass(p BatchCLIParams) {
 	treeCtx, cancelTrees := context.WithTimeout(loop.baseCtx, passBudget)
 	defer cancelTrees()
 	loop.expiryTree, err = routed.EachTreeWriterAfter(treeCtx, cutoverSessions(p), loop.expiryTree,
-		func(conn *sql.DB) error { return expireAllHandoffs(treeCtx, conn, time.Now().Unix(), limits.MaxRoots) })
+		func(conn *sql.DB) error { return expireAllHandoffs(treeCtx, conn, time.Now().Unix(), limits.MaxRoots) },
+		treestore.HasLiveBatch)
 	if err != nil {
 		slog.Debug("app: batch tree handoff expiry finished with errors", "err", err)
 	}
@@ -227,10 +236,11 @@ func recoverAllRoots(ctx context.Context, conn *sql.DB, probe session.BatchHostP
 	}
 }
 
-// treeWalk walks the tree databases of sessions, a Service.
+// treeWalk walks, for the check-in scan, the trees of sessions, a Service, that
+// may hold a live batch node.
 func treeWalk(sessions any) session.BatchTreeWalk {
 	return func(ctx context.Context, after string, scan func(*sql.DB) error) (string, error) {
-		return routed.EachTreeWriterAfter(ctx, sessions, after, scan)
+		return routed.EachTreeWriterAfter(ctx, sessions, after, scan, treestore.HasLiveBatch)
 	}
 }
 
@@ -247,10 +257,12 @@ func expireAllHandoffs(ctx context.Context, conn *sql.DB, now int64, limit int) 
 	}
 }
 
-// maintainQuestions is maintainQuestionsOn for the shared store and every tree.
+// maintainQuestions is maintainQuestionsOn for the shared store and the trees.
+// An expired question of a live node is due too, hence HasLiveBatch.
 func maintainQuestions(ctx context.Context, p BatchCLIParams, now int64, limit int) error {
 	one := func(conn *sql.DB) error { return maintainQuestionsOn(ctx, p, conn, now, limit) }
-	return errors.Join(one(CutoverWriter(p)), routed.EachTreeWriter(ctx, cutoverSessions(p), one))
+	return errors.Join(one(CutoverWriter(p)),
+		routed.EachTreeWriter(ctx, cutoverSessions(p), one, treestore.HasQuestion, treestore.HasLiveBatch))
 }
 
 // maintainQuestionsOn closes questions left open on settled nodes and fails the
