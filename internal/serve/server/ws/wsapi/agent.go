@@ -223,7 +223,7 @@ func handleSendMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 	}
 
 	// A human re-entering the loop re-arms Phase 4 autonomy for this session.
-	autoApproveWebSession(a, p.SessionID)
+	autoApproveWebSession(a, c, p.SessionID)
 	a.AgentCoordinator.ResetAutoResumeCounter(p.SessionID)
 
 	// Priority:
@@ -318,7 +318,7 @@ func handleInterruptAndSend(ctx context.Context, a *appPkg.App, c *hub.Client, m
 	}
 
 	// A human re-entering the loop re-arms Phase 4 autonomy for this session.
-	autoApproveWebSession(a, p.SessionID)
+	autoApproveWebSession(a, c, p.SessionID)
 	a.AgentCoordinator.ResetAutoResumeCounter(p.SessionID)
 
 	// Same attachments path as handleSendMessage: save to disk, append paths
@@ -397,7 +397,7 @@ func handleInjectMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 	}
 
 	// A human re-entering the loop re-arms Phase 4 autonomy for this session.
-	autoApproveWebSession(a, p.SessionID)
+	autoApproveWebSession(a, c, p.SessionID)
 	a.AgentCoordinator.ResetAutoResumeCounter(p.SessionID)
 
 	// Same attachments path as handleSendMessage.
@@ -566,9 +566,10 @@ func handleInitializeProject(ctx context.Context, a *appPkg.App, c *hub.Client, 
 // non-interactive `rush run` path (app.RunNonInteractive →
 // Permissions.AutoApproveSession). It is idempotent: re-arming an
 // already-approved session is a no-op. The restricted-run allowlist is NOT
-// armed here (unlike `rush run`), so approval is unconditional.
-func autoApproveWebSession(a *appPkg.App, sessionID string) {
-	if a == nil || a.Permissions == nil || sessionID == "" {
+// armed here (unlike `rush run`), so approval is unconditional. A token client
+// that may not auto-approve arms nothing.
+func autoApproveWebSession(a *appPkg.App, c *hub.Client, sessionID string) {
+	if a == nil || a.Permissions == nil || sessionID == "" || !c.MayAutoApprove() {
 		return
 	}
 	a.Permissions.AutoApproveSession(sessionID)

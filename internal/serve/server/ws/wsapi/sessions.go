@@ -129,7 +129,7 @@ func handleCreateSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 		return
 	}
 	// Web sessions never prompt for permissions — arm auto-approve at birth.
-	autoApproveWebSession(a, sess.ID)
+	autoApproveWebSession(a, c, sess.ID)
 
 	// Deliberately do NOT seed the new session's smart/fast model columns
 	// from config here. A session is created with no override
@@ -180,7 +180,7 @@ func handleForkSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 		return
 	}
 	// Web sessions never prompt for permissions — arm auto-approve at birth.
-	autoApproveWebSession(a, fork.ID)
+	autoApproveWebSession(a, c, fork.ID)
 
 	// Broadcast so all tabs see the fork and switch to it
 	c.Hub().Broadcast(wire.EventSessionCreated, fork)

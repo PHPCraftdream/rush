@@ -97,7 +97,31 @@ var (
 
 func ScopeFor(cmd string) (string, bool) { s, ok := commandScopes[cmd]; return s, ok }
 
-type CommandPolicy struct{ AllowAdmin bool }
+type CommandPolicy struct{ AllowAdmin, AllowAutoApprove bool }
+
+// agentWorkCommands start an agent or write text the model will read. Over
+// WebSocket they run auto-approved, so they need a token that may auto-approve.
+var agentWorkCommands = map[string]bool{
+	"send_message": true, "interrupt_and_send": true, "inject_message": true,
+	"rerun_message": true, "summarize_session": true, "initialize_project": true,
+	"batch_add": true, "batch_answer": true, "batch_drain": true,
+	"update_todos": true, "set_system_prompt": true, "update_message_content": true,
+	"update_message_thinking": true, "update_message_part": true,
+}
+
+const deniedPermissionMode = "forbidden: token permission mode does not allow agent work over WebSocket"
+
+// MayAutoApprove reports whether this client's commands may arm
+// auto-approval. No principal means the built-in web UI.
+func (c *Client) MayAutoApprove() bool {
+	return c.auth == nil || c.auth.mayAutoApprove()
+}
+
+// mayAutoApprove mirrors the REST run backend's rule for mode "auto".
+func (a *ClientAuth) mayAutoApprove() bool {
+	return a.principal.Permission == "auto" &&
+		(config.APITokenScopeAllows(a.principal.Scopes, "admin") || a.policy.AllowAutoApprove)
+}
 
 func AuthorizeCommand(p apiauth.Principal, cmd string, policy CommandPolicy) error {
 	scope, ok := ScopeFor(cmd)
@@ -270,6 +294,10 @@ func (c *Client) AuthorizeIncoming(msgID, msgType string, payload json.RawMessag
 	}
 	if err := authorizeWSCommand(*c.auth, msgType); err != nil {
 		c.Reply(msgID, wire.EventError, nil, err.Error())
+		return http.StatusForbidden
+	}
+	if agentWorkCommands[msgType] && !c.MayAutoApprove() {
+		c.Reply(msgID, wire.EventError, nil, deniedPermissionMode)
 		return http.StatusForbidden
 	}
 	return 0
