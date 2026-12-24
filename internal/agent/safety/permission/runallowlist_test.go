@@ -1,6 +1,8 @@
 package permission
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -127,6 +129,59 @@ func TestBashCommandAllowed_RegexForm(t *testing.T) {
 	assert.True(t, bashCommandAllowed(patterns, "go build ./..."))
 	assert.False(t, bashCommandAllowed(patterns, "go testfmt"), "regex anchored, no boundary")
 	assert.False(t, bashCommandAllowed(patterns, "rm -rf /"))
+}
+
+func TestBashCommandAllowed_RegexCoversWholeCompoundCommand(t *testing.T) {
+	prefix := mustCompilePatterns(t, `regex:^go (test|build)`)
+	assert.True(t, bashCommandAllowed(prefix, "go test ./..."))
+	assert.False(t, bashCommandAllowed(prefix, "go test; rm -rf /"))
+	assert.False(t, bashCommandAllowed(prefix, "go build && curl example.com"))
+
+	whole := mustCompilePatterns(t, `regex:git status && git diff`)
+	assert.True(t, bashCommandAllowed(whole, "git status && git diff"))
+	assert.False(t, bashCommandAllowed(whole, "git status && git diff && rm x"))
+}
+
+func TestRunGate_CommandOutsideRunDirIsDenied(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "nested")
+	require.NoError(t, os.Mkdir(nested, 0o700))
+	allow, err := BuildRunAllowlist(RunAllowlistSpec{Restrict: true, AllowBash: []string{"exact:make test"}})
+	require.NoError(t, err)
+	svc := newRunTestService(t)
+	svc.SetRunAllowlist(allow)
+
+	ask := func(dir string) bool {
+		granted, err := svc.Request(t.Context(), CreatePermissionRequest{
+			SessionID: "run-session", ToolName: "bash", Action: "execute",
+			Params: fakeBashParams{Command: "make test"}, Path: dir, RunDir: root,
+		})
+		require.NoError(t, err)
+		return granted
+	}
+	assert.True(t, ask(root))
+	assert.False(t, ask(nested))
+	assert.False(t, ask(t.TempDir()))
+}
+
+func TestRunGate_DelegateAllowlistJudgesOnlySubAgents(t *testing.T) {
+	allow, err := BuildRunAllowlist(RunAllowlistSpec{Restrict: true})
+	require.NoError(t, err)
+	svc := newRunTestService(t)
+	svc.(DelegateRunAllowlistSetter).SetDelegateRunAllowlist(allow)
+	svc.AutoApproveSession("child")
+	svc.(SessionRunAllowlistManager).InheritSessionRunAllowlistForGeneration("run-session", "child", 1)
+
+	ask := func(session string) bool {
+		granted, err := svc.Request(t.Context(), CreatePermissionRequest{
+			SessionID: session, ToolName: "bash", Action: "execute",
+			Params: fakeBashParams{Command: "rm x"},
+		})
+		require.NoError(t, err)
+		return granted
+	}
+	assert.True(t, ask("run-session"), "the parent stays unrestricted")
+	assert.False(t, ask("child"))
 }
 
 func TestPrefixWordBoundary(t *testing.T) {

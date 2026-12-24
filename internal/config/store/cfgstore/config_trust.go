@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/home"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 )
@@ -471,7 +472,7 @@ func foldConfigPath(path string) string {
 		abs = filepath.Join(filepath.Dir(abs), strings.TrimRight(base, ". "))
 	}
 	for prefix := abs; ; prefix = filepath.Dir(prefix) {
-		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+		if resolved, err := fsext.EvalLinks(prefix); err == nil {
 			if tail, err := filepath.Rel(prefix, abs); err == nil {
 				abs = filepath.Join(resolved, tail)
 			}

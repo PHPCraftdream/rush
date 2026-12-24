@@ -473,6 +473,10 @@ forged ask call is rejected without a hold or a notice. For an answerable
 question route, declare the batch durable or use the served intake (rush api
 batch run / POST /batches) and answer with rush api batch answer.
 
+permissions.run.restrict limits the agent leaves (and their sub-agents) to
+permissions.run.allow_tools and allow_bash, as in rush run. The other leaves
+are commands you wrote into the spec and run as written.
+
 A spec with "resumable": true, or --questions durable, makes the batch
 durable. When every unfinished task waits for an answer the command prints
 the questions with the answer and resume commands and exits 6; rush batch
