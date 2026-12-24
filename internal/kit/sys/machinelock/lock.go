@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -204,7 +205,7 @@ func removeRetry(path string) error {
 
 // List returns current machine-wide locks and their waiters.
 func List() ([]Entry, error) {
-	root := filepath.Join(os.TempDir(), "rush-locks")
+	root := lockRoot()
 	dirs, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -398,7 +399,19 @@ func updateRecord(h *Handle, fn func(*Record)) error {
 
 func lockDir(name string) string {
 	sum := sha256.Sum256([]byte(name))
-	return filepath.Join(os.TempDir(), "rush-locks", hex.EncodeToString(sum[:]))
+	return filepath.Join(lockRoot(), hex.EncodeToString(sum[:]))
+}
+
+var currentUID = os.Getuid // test seam
+
+// lockRoot is shared by every user unless another one already owns it: that
+// directory is not writable for us, so locks then become per user.
+func lockRoot() string {
+	root := filepath.Join(os.TempDir(), "rush-locks")
+	if uid := currentUID(); ownedByOtherUser(root, uid) {
+		root += "-" + strconv.Itoa(uid)
+	}
+	return root
 }
 
 func firstWaiter(dir string) (string, error) {
