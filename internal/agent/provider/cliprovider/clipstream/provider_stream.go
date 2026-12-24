@@ -27,6 +27,11 @@ import (
 )
 
 func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamSession, error) {
+	restricted, limited, policyErr := m.checkRunPolicy(ctx)
+	if policyErr != nil {
+		return nil, policyErr
+	}
+
 	binaryPath, resolveErr := resolveLaunchBinary(m.spec.Binary)
 	if resolveErr != nil {
 		return nil, fmt.Errorf("resolve %s: %w", m.spec.Binary, resolveErr)
@@ -314,6 +319,10 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			return nil, fmt.Errorf("cliprovider: configured permission MCP server is unavailable for %s: %w", m.spec.ModelID, mcpSetupErr)
 		}
 		return nil, fmt.Errorf("cliprovider: configured permission MCP server is unavailable for %s", m.spec.ModelID)
+	}
+
+	if limited {
+		args = confineToRush(args, restricted)
 	}
 
 	noPTY := m.spec.NoPTY || testDisablePTY
