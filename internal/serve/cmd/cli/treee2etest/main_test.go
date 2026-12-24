@@ -111,7 +111,11 @@ func standInSpec(t *testing.T) cliprovider.CLISpec {
 func standIn(args []string) {
 	prompt, err := io.ReadAll(os.Stdin)
 	answer := "ok"
-	if err == nil && strings.Contains(string(prompt), "CALL-standin") {
+	switch {
+	case err != nil:
+	case strings.Contains(string(prompt), "CALL-standinfetch"):
+		answer, err = callFetchBridge(args, string(prompt))
+	case strings.Contains(string(prompt), "CALL-standin"):
 		answer, err = callBridge(args)
 	}
 	if err != nil {
@@ -123,16 +127,61 @@ func standIn(args []string) {
 	fmt.Println(string(line))
 }
 
-// callBridge writes and reads a file and runs a shell command through the MCP
-// server named by --mcp-config.
+// callBridge writes and reads a file and runs a shell command.
 func callBridge(args []string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session, err := connectBridge(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	return callTools(ctx, session,
+		mcp.CallToolParams{Name: "Write", Arguments: map[string]any{"path": "cli.txt", "content": "output-of-clifile"}},
+		mcp.CallToolParams{Name: "Read", Arguments: map[string]any{"path": "cli.txt"}},
+		mcp.CallToolParams{Name: "Bash", Arguments: map[string]any{"command": "echo output-of-clibash", "description": "echo"}},
+	)
+}
+
+// callFetchBridge is the agentic_fetch child: it lists its tools, fetches the
+// PAGE= url of the prompt and reads the SECRET= file.
+func callFetchBridge(args []string, prompt string) (string, error) {
+	value := func(key string) string {
+		_, rest, _ := strings.Cut(prompt, key+"=<")
+		found, _, _ := strings.Cut(rest, ">")
+		return found
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session, err := connectBridge(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	names := "tools:"
+	for _, tool := range listed.Tools {
+		names += " [" + tool.Name + "]"
+	}
+	out, err := callTools(ctx, session,
+		mcp.CallToolParams{Name: "web_fetch", Arguments: map[string]any{"url": value("PAGE")}},
+		mcp.CallToolParams{Name: "Read", Arguments: map[string]any{"path": value("SECRET")}},
+	)
+	return names + out, err
+}
+
+// connectBridge dials the MCP server named by --mcp-config.
+func connectBridge(ctx context.Context, args []string) (*mcp.ClientSession, error) {
 	at := slices.Index(args, "--mcp-config")
 	if at < 0 || at+1 >= len(args) {
-		return "", fmt.Errorf("no --mcp-config in %q", args)
+		return nil, fmt.Errorf("no --mcp-config in %q", args)
 	}
 	raw, err := os.ReadFile(args[at+1])
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var config struct {
 		Servers map[string]struct {
@@ -141,25 +190,18 @@ func callBridge(args []string) (string, error) {
 		} `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {
-		return "", err
+		return nil, err
 	}
 	server := config.Servers["rush"]
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "stand-in"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+	return client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: server.URL + "?token=" + strings.TrimPrefix(server.Headers["Authorization"], "Bearer "),
 	}, nil)
-	if err != nil {
-		return "", err
-	}
-	defer session.Close()
+}
+
+func callTools(ctx context.Context, session *mcp.ClientSession, calls ...mcp.CallToolParams) (string, error) {
 	var out strings.Builder
-	for _, call := range []mcp.CallToolParams{
-		{Name: "Write", Arguments: map[string]any{"path": "cli.txt", "content": "output-of-clifile"}},
-		{Name: "Read", Arguments: map[string]any{"path": "cli.txt"}},
-		{Name: "Bash", Arguments: map[string]any{"command": "echo output-of-clibash", "description": "echo"}},
-	} {
+	for _, call := range calls {
 		result, err := session.CallTool(ctx, &call)
 		if err != nil {
 			return out.String(), fmt.Errorf("%s: %w", call.Name, err)
