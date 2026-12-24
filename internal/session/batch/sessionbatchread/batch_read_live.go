@@ -62,17 +62,19 @@ func (r *BatchLiveReader) BatchLiveForSessions(ctx context.Context, sessions []s
 	if r.TxStarter == nil {
 		return r.batchLiveForSessions(ctx, sessions, func(chunk []string) ([]db.BatchNode, error) {
 			return r.Source.BatchLiveNodesForOwners(ctx, chunk)
-		})
+		})()
 	}
 	for attempt := 0; ; attempt++ {
 		tx, err := r.TxStarter.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			return batchLiveResultsUnavailable(sessions, err)
 		}
-		out := r.batchLiveForSessions(ctx, sessions, func(chunk []string) ([]db.BatchNode, error) {
+		replay := r.batchLiveForSessions(ctx, sessions, func(chunk []string) ([]db.BatchNode, error) {
 			return batchLiveNodesForOwnersServed(ctx, db.New(tx), chunk)
 		})
 		_ = tx.Rollback()
+		// Host probes touch lock files: run them without the connection.
+		out := replay()
 		if attempt == 0 {
 			vanished := false
 			for _, res := range out {
@@ -107,7 +109,9 @@ func batchLiveResultsUnavailable(sessions []string, errs ...error) map[string]Ba
 	return out
 }
 
-func (r *BatchLiveReader) batchLiveForSessions(ctx context.Context, sessions []string, fetch func([]string) ([]db.BatchNode, error)) map[string]BatchLiveResult {
+// batchLiveForSessions fetches the rows; the returned replay probes hosts and
+// builds the results without reading the database.
+func (r *BatchLiveReader) batchLiveForSessions(ctx context.Context, sessions []string, fetch func([]string) ([]db.BatchNode, error)) func() map[string]BatchLiveResult {
 	out := make(map[string]BatchLiveResult)
 	var frontier []string
 	for _, owner := range sessions {
@@ -155,7 +159,6 @@ func (r *BatchLiveReader) batchLiveForSessions(ctx context.Context, sessions []s
 			}
 			for _, n := range rows {
 				rowsByOwner[n.OwnerSessionID] = append(rowsByOwner[n.OwnerSessionID], n)
-				statusOf(n.HostID)
 				if n.ChildSessionID.Valid && n.ChildSessionID.String != "" {
 					next = append(next, n.ChildSessionID.String)
 				}
@@ -163,10 +166,12 @@ func (r *BatchLiveReader) batchLiveForSessions(ctx context.Context, sessions []s
 		}
 		frontier = next
 	}
-	for owner := range out {
-		out[owner] = batchLiveReplay(owner, rowsByOwner, failures, fetched, statusOf)
+	return func() map[string]BatchLiveResult {
+		for owner := range out {
+			out[owner] = batchLiveReplay(owner, rowsByOwner, failures, fetched, statusOf)
+		}
+		return out
 	}
-	return out
 }
 
 func batchLiveReplay(owner string, rows map[string][]db.BatchNode, failures map[string]error, fetched map[string]bool, statusOf func(string) sessionhosts.HostLockStatus) BatchLiveResult {

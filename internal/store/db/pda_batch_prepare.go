@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -54,7 +55,7 @@ type pdaBatchStmts struct {
 
 // pdcRegisteredBatchSQL holds fixed-text statements that the batch write
 // paths execute OUTSIDE the generated layer (raw tx calls), registered once
-// at package init by internal/session so pdaBatchPrepareLocked prepares them
+// at package init by internal/session so pdaBatchPrepare prepares them
 // together with the generated set. Registration is idempotent and only
 // affects caches built AFTER it: a cache that already exists (Ensure already
 // ran) keeps executing an unlisted query through the raw-SQL fallback, which
@@ -81,23 +82,39 @@ func PdbBatchRegisterSQL(query string) {
 func PdbBatchCacheHasSQL(writer *sql.DB, query string) bool {
 	pdaBatchStmtsMu.Lock()
 	defer pdaBatchStmtsMu.Unlock()
-	c, ok := pdaBatchStmtsByDB[writer]
-	if !ok || c.closed {
+	c, ok := pdaBatchCachedLocked(writer)
+	if !ok {
 		return false
 	}
 	_, ok = c.byQuery[query]
 	return ok
 }
 
+// pdaBatchSlot is one writer's registry entry. prepare serializes building
+// its statements; stmts is guarded by pdaBatchStmtsMu.
+type pdaBatchSlot struct {
+	prepare sync.Mutex
+	stmts   *pdaBatchStmts
+}
+
+// pdaBatchStmtsMu is never held across database calls: preparing waits for
+// the writer's only connection, and one busy pool must not stall the others.
 var (
 	pdaBatchStmtsMu   sync.Mutex
-	pdaBatchStmtsByDB = make(map[*sql.DB]*pdaBatchStmts)
+	pdaBatchStmtsByDB = make(map[*sql.DB]*pdaBatchSlot)
 )
 
-// pdaBatchPrepareLocked prepares the whole batch statement set once for the
-// given writer. The caller must hold pdaBatchStmtsMu. On any error, every
-// statement opened so far is closed and the partial registry entry removed.
-func pdaBatchPrepareLocked(ctx context.Context, writer *sql.DB) (*pdaBatchStmts, error) {
+func pdaBatchCachedLocked(writer *sql.DB) (*pdaBatchStmts, bool) {
+	slot, ok := pdaBatchStmtsByDB[writer]
+	if !ok || slot.stmts == nil || slot.stmts.closed {
+		return nil, false
+	}
+	return slot.stmts, true
+}
+
+// pdaBatchPrepare prepares the whole batch statement set for the given
+// writer. On any error, every statement opened so far is closed.
+func pdaBatchPrepare(ctx context.Context, writer *sql.DB, registered []string) (*pdaBatchStmts, error) {
 	c := &pdaBatchStmts{owner: writer, byQuery: make(map[string]*sql.Stmt, 22)}
 	type pending struct {
 		field **sql.Stmt
@@ -131,10 +148,8 @@ func pdaBatchPrepareLocked(ctx context.Context, writer *sql.DB) (*pdaBatchStmts,
 	for _, p := range order {
 		stmt, err := writer.PrepareContext(ctx, p.query) //nolint:sqlclosecheck // owned by the cache; closed in pdaDropBatchStmts
 		if err != nil {
-			// Close what was opened, drop the half-built entry, wrap the
-			// error the same way the generated code does. The caller holds
-			// pdaBatchStmtsMu, so close inline instead of via
-			// pdaDropBatchStmts (which takes the mutex).
+			// Close what was opened and wrap the error the same way the
+			// generated code does.
 			c.closed = true
 			for _, stmt := range c.all {
 				_ = stmt.Close() //nolint:errcheck
@@ -145,7 +160,7 @@ func pdaBatchPrepareLocked(ctx context.Context, writer *sql.DB) (*pdaBatchStmts,
 		c.byQuery[p.query] = stmt
 		c.all = append(c.all, stmt)
 	}
-	for i, query := range pdcRegisteredBatchSQL {
+	for i, query := range registered {
 		stmt, err := writer.PrepareContext(ctx, query) //nolint:sqlclosecheck // owned by the cache; closed in pdaDropBatchStmts
 		if err != nil {
 			c.closed = true
@@ -167,28 +182,62 @@ func pdaBatchPrepareLocked(ctx context.Context, writer *sql.DB) (*pdaBatchStmts,
 func pdaBatchStmtsLookup(writer *sql.DB) (*pdaBatchStmts, bool) {
 	pdaBatchStmtsMu.Lock()
 	defer pdaBatchStmtsMu.Unlock()
-	c, ok := pdaBatchStmtsByDB[writer]
-	if !ok || c.closed {
-		return nil, false
-	}
-	return c, true
+	return pdaBatchCachedLocked(writer)
 }
 
 // pdaBatchStmtsEnsure returns the prepared set for writer, creating it
-// lazily. Preparation happens under pdaBatchStmtsMu and only once per
-// *sql.DB. Only call this from paths that hold NO open transaction on the
-// writer pool (autocommit sites, or before BeginTx) — see PdaBatchEnsure.
+// lazily, once per *sql.DB. Only call this from paths that hold NO open
+// transaction on the writer pool (autocommit sites, or before BeginTx) — see
+// PdaBatchEnsure.
 func pdaBatchStmtsEnsure(ctx context.Context, writer *sql.DB) (*pdaBatchStmts, error) {
+	var slot *pdaBatchSlot
+	var registered []string
+	for {
+		pdaBatchStmtsMu.Lock()
+		var ok bool
+		if slot, ok = pdaBatchStmtsByDB[writer]; !ok {
+			slot = &pdaBatchSlot{}
+			pdaBatchStmtsByDB[writer] = slot
+		}
+		pdaBatchStmtsMu.Unlock()
+
+		slot.prepare.Lock()
+		pdaBatchStmtsMu.Lock()
+		// A slot removed while we waited (failed preparation) is not ours.
+		if pdaBatchStmtsByDB[writer] != slot {
+			pdaBatchStmtsMu.Unlock()
+			slot.prepare.Unlock()
+			continue
+		}
+		if cached, ok := pdaBatchCachedLocked(writer); ok {
+			pdaBatchStmtsMu.Unlock()
+			slot.prepare.Unlock()
+			return cached, nil
+		}
+		registered = slices.Clone(pdcRegisteredBatchSQL)
+		pdaBatchStmtsMu.Unlock()
+		break
+	}
+	defer slot.prepare.Unlock()
+	c, err := pdaBatchPrepare(ctx, writer, registered)
+
 	pdaBatchStmtsMu.Lock()
 	defer pdaBatchStmtsMu.Unlock()
-	if c, ok := pdaBatchStmtsByDB[writer]; ok && !c.closed {
-		return c, nil
-	}
-	c, err := pdaBatchPrepareLocked(ctx, writer)
+	current := pdaBatchStmtsByDB[writer] == slot
 	if err != nil {
+		if current {
+			delete(pdaBatchStmtsByDB, writer)
+		}
 		return nil, err
 	}
-	pdaBatchStmtsByDB[writer] = c
+	if !current {
+		// Dropped while preparing: the set must not be published.
+		for _, stmt := range c.all {
+			_ = stmt.Close() //nolint:errcheck
+		}
+		return nil, fmt.Errorf("batch statement cache dropped during preparation")
+	}
+	slot.stmts = c
 	return c, nil
 }
 
@@ -375,18 +424,14 @@ func PdaBatchDrop(writer *sql.DB) error { return pdaDropBatchStmts(writer) }
 // *sql.Stmt is a no-op returning nil, and nil stmts fall back to raw SQL.
 func pdaDropBatchStmts(writer *sql.DB) error {
 	pdaBatchStmtsMu.Lock()
-	c, ok := pdaBatchStmtsByDB[writer]
-	if !ok || c.closed {
-		// Mark a missing entry too so a concurrently half-built entry cannot
-		// be published after the drop; a nil entry is nothing to clean.
-		if c != nil {
-			c.closed = true
-		}
+	c, ok := pdaBatchCachedLocked(writer)
+	// Removing the slot also keeps an in-flight preparation from publishing.
+	delete(pdaBatchStmtsByDB, writer)
+	if !ok {
 		pdaBatchStmtsMu.Unlock()
 		return nil
 	}
 	c.closed = true
-	delete(pdaBatchStmtsByDB, writer)
 	pdaBatchStmtsMu.Unlock()
 	var errs []error
 	for _, stmt := range c.all {

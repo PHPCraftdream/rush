@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
@@ -27,7 +28,19 @@ var pollInterval = 150 * time.Millisecond
 const (
 	removeRetryWindow = 2 * time.Second
 	removeRetryStep   = 10 * time.Millisecond
+	recordGuardWait   = 5 * time.Second
+	forceStopWait     = 5 * time.Second
 )
+
+// recordGuardPath names the file lock that makes each read-then-write of a
+// holder record atomic across processes.
+func recordGuardPath(holder string) string { return holder + ".guard" }
+
+func guardRecord(holder string) (*filelock.FileLock, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), recordGuardWait)
+	defer cancel()
+	return filelock.AcquireFileLockContext(ctx, recordGuardPath(holder))
+}
 
 // StuckAction controls what a waiter does when a holder is diagnosed as stuck.
 type StuckAction string
@@ -52,6 +65,9 @@ type Record struct {
 	Stuck       bool      `json:"stuck,omitempty"`
 	Snapshot    string    `json:"snapshot,omitempty"`
 	Quarantined bool      `json:"quarantined,omitempty"`
+	// OwnerPID is set by Retarget: the acquirer also keeps the lock alive.
+	OwnerPID      int    `json:"owner_pid,omitempty"`
+	OwnerStartKey string `json:"owner_start_key,omitempty"`
 }
 
 // Waiter describes a process waiting for a named lock.
@@ -124,14 +140,12 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 				record.Checkout, _ = os.Getwd()
 			}
 			lockPath := filepath.Join(base, "holder.json")
-			if err := createHolderRecord(lockPath, record); err == nil {
-				return &Handle{path: lockPath, token: record.Token}, nil
-			} else if !errors.Is(err, os.ErrExist) && !transientCreateError(err) {
+			taken, err := takeHolder(lockPath, record)
+			if err != nil {
 				return nil, err
 			}
-			var held Record
-			if readJSON(lockPath, &held) == nil && !recordAliveFrom(held) {
-				_ = os.Remove(lockPath)
+			if taken {
+				return &Handle{path: lockPath, token: record.Token}, nil
 			}
 		}
 		select {
@@ -142,6 +156,30 @@ func Acquire(ctx context.Context, name string, record Record, wait time.Duration
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+// takeHolder creates the holder record, or removes a dead one for the next
+// poll. A contended guard also means: poll again.
+func takeHolder(path string, record Record) (bool, error) {
+	guard, err := filelock.TryAcquireFileLock(recordGuardPath(path))
+	var contended *filelock.ErrLockContended
+	if errors.As(err, &contended) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = guard.Release() }()
+	if err := createHolderRecord(path, record); err == nil {
+		return true, nil
+	} else if !errors.Is(err, os.ErrExist) && !transientCreateError(err) {
+		return false, err
+	}
+	var held Record
+	if readJSON(path, &held) == nil && !recordAliveFrom(held) {
+		_ = os.Remove(path)
+	}
+	return false, nil
 }
 
 // createHolderRecord creates the holder record; a variable so a test can make
@@ -169,6 +207,11 @@ func transientCreateError(err error) bool {
 
 // Release releases the lock if this handle still owns it.
 func (h *Handle) Release() error {
+	guard, err := guardRecord(h.path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = guard.Release() }()
 	var r Record
 	if err := readJSON(h.path, &r); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -281,7 +324,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	if options.OnStuck == StuckAuto {
 		options.OnStuck, options.ForceSafe = StuckStop, options.ForceSafe || forceSafeCommand(argv)
 	}
-	// The lock owns termination (graceful, diagnosed, opt-in force), so the command must not die with ctx.
+	// The lock owns termination, so exec must not kill the command on ctx.
 	cmd := platform.Command(context.WithoutCancel(ctx), argv[0], argv[1:]...)
 	cmd.Dir = requestedCheckout
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = stdout, stderr, os.Stdin
@@ -345,6 +388,7 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 		case err := <-result:
 			return commandExit(err)
 		case <-ctx.Done():
+			stopCancelled(h, cmd, result, options.Grace)
 			return 1, ctx.Err()
 		case <-time.After(pollInterval):
 		}
@@ -362,7 +406,23 @@ func commandExit(err error) (int, error) {
 	return 1, err
 }
 
+// stopCancelled ends the command before its lock can be released. A command
+// that survives the kill keeps the lock.
+func stopCancelled(h *Handle, cmd *exec.Cmd, result <-chan error, grace time.Duration) {
+	cancelStop(cmd, grace)
+	select {
+	case <-result:
+	case <-time.After(forceStopWait):
+		_ = updateRecord(h, func(r *Record) { r.Stuck = true })
+	}
+}
+
 func quarantineRecord(h *Handle) error {
+	guard, err := guardRecord(h.path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = guard.Release() }()
 	var r Record
 	if err := readJSON(h.path, &r); err != nil {
 		return err
@@ -381,6 +441,11 @@ func quarantineRecord(h *Handle) error {
 }
 
 func updateRecord(h *Handle, fn func(*Record)) error {
+	guard, err := guardRecord(h.path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = guard.Release() }()
 	var r Record
 	if err := readJSON(h.path, &r); err != nil {
 		return err
@@ -541,11 +606,29 @@ func recordAlive(pid int, key string) bool {
 	return got == key
 }
 
-// recordAliveFrom is recordAlive over a full record. A legacy record (empty
-// start key) whose live PID was created after the record was written is
-// dead: the PID was reused by a younger process. A zero StartedAt or
-// unreadable creation info cannot prove reuse and stays conservatively alive.
+// Retarget moves the holder record to pid, the process doing the work, so the
+// lock outlives the acquirer while pid runs. The acquirer, while alive, still
+// holds it: it may start further processes.
+func (h *Handle) Retarget(pid int) error {
+	return updateRecord(h, func(r *Record) {
+		if r.OwnerPID == 0 {
+			r.OwnerPID, r.OwnerStartKey = r.PID, r.StartKey
+		}
+		recordChildPID(r, pid)
+	})
+}
+
+// recordAliveFrom is recordAlive over a full record: its PID or its owner.
 func recordAliveFrom(r Record) bool {
+	return pidAliveFrom(r) || (r.OwnerPID > 0 &&
+		pidAliveFrom(Record{PID: r.OwnerPID, StartKey: r.OwnerStartKey, StartedAt: r.StartedAt}))
+}
+
+// pidAliveFrom checks r.PID. A legacy record (empty start key) whose live PID
+// was created after the record was written is dead: the PID was reused by a
+// younger process. A zero StartedAt or unreadable creation info cannot prove
+// reuse and stays conservatively alive.
+func pidAliveFrom(r Record) bool {
 	if !processAliveOf(r.PID) {
 		return false
 	}
