@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 
@@ -171,7 +172,10 @@ func TestToolBridgeNilPreservesLegacy(t *testing.T) {
 	client := connectMCPTestClient(t, srv)
 	listed, err := client.ListTools(t.Context(), nil)
 	require.NoError(t, err)
-	require.Len(t, listed.Tools, 6)
+	// The five bridged built-ins, web_fetch in place of claude's own WebFetch,
+	// and the external tool.
+	require.Len(t, listed.Tools, 7)
+	require.True(t, slices.ContainsFunc(listed.Tools, func(tool *mcp.Tool) bool { return tool.Name == "web_fetch" }))
 	result := callMCPTool(t, client, "external__ping", map[string]any{})
 	require.False(t, result.IsError)
 	require.Equal(t, "external result", result.Content[0].(*mcp.TextContent).Text)
