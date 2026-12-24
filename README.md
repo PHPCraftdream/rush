@@ -271,7 +271,7 @@ jq -r '.error' "$out"         # error.message if non-success
   `max_tokens`), `error`, `canceled`, `timeout`, `stalled`,
   `invalid_json`, `awaiting_answer`, `provider_limit`, `peak_hours`,
   `verify_failed`, `rate_limited`, `incomplete_stream`,
-  `slot_wait_timeout`, `queued` or `stopped`.
+  `slot_wait_timeout`, `scope_violation`, `queued` or `stopped`.
 - **`--format json | json-schema:<f> | @<f> | <any text>`** — appends a
   per-turn output-shape hint to the prompt AND post-validates `final_text`.
   With `json` or `json-schema:`, the envelope is also post-processed:
@@ -319,8 +319,24 @@ jq -r '.error' "$out"         # error.message if non-success
   agent's own initiative** — only when a human operator has explicitly
   asked, in that specific request, to override peak hours.
 - **`--system-prompt[-file]`** — persists onto the session so follow-up
-  runs inherit it.
+  runs inherit it. `--system-prompt-include <file>` (repeatable) appends a
+  file to that prompt without replacing it.
 - **`--stream`** — streams every token to stdout for live wrappers.
+- **`--err <file>`** — mirrors stderr into a file as it is written.
+- **`--stall-timeout <duration>`** (default `30m`, `0` disables) — aborts a
+  turn that has made no durable progress (tool call or result, step finish,
+  checkpoint) for this long.
+- **`--all-mcp`** — starts every configured, non-disabled MCP server for this
+  run, ignoring `enabled_in_cli`.
+- **`--max-agent-depth <n>`** (default `2`, `0..32`) — remaining agent
+  delegation levels.
+- **`--report-retry <n>`** (default `1`, `0` disables) — fresh turns that
+  compose the report after an empty final answer from a provider stream
+  failure.
+- **`--verify-row <spec>`** (repeatable, instead of `--verify`) and
+  **`--verify-wrap <prefix>`** — verification rows with their own timeout,
+  directory and environment, and a shell prefix for every row command;
+  `rush run --help` gives the row syntax.
 - **`--idle-timeout <duration>`** (default `15m`) — ends the run if the
   agent goes quiet for this long during a turn (no streamed output, no
   tool call/result; a long-running tool call is not "quiet"). Terminal —
@@ -1475,7 +1491,7 @@ and related workflows.
 - **Flexible:** switch LLMs mid-session while preserving context
 - **Session-Based:** maintain multiple work sessions and contexts per project
 - **Extensible:** add capabilities via MCPs (`http`, `stdio`, and `sse`)
-- **Works Everywhere:** first-class support in every terminal on macOS, Linux, Windows (PowerShell and WSL), Android, FreeBSD, OpenBSD, and NetBSD
+- **Platforms:** tested in CI on Linux and Windows. macOS tests are currently switched off; Android and the BSDs are not tested.
 
 ## Installation
 
@@ -2576,6 +2592,17 @@ options: {
 }
 ```
 
+`rush logs prune` empties the log and deletes hang dumps older than 7 days.
+
+Environment variables for diagnosis and limits:
+
+| Variable | Effect |
+|---|---|
+| `RUSH_LOG_HTTP_BODIES=1` | With `--debug`, also logs HTTP request and response bodies (known secret fields are redacted; prompts and file contents are not) |
+| `RUSH_CLIPROVIDER_LOG_RAW_PROMPT=1` | Logs CLI provider arguments unredacted, prompts included |
+| `RUSH_MAX_BACKGROUND_JOBS` | Concurrent background jobs per process (default 50) |
+| `RUSH_BIN_CACHE` | Directory where the npm wrapper caches the binary |
+
 ## Provider Auto-Updates
 
 By default, Rush automatically checks for the latest and greatest list of
@@ -2656,7 +2683,7 @@ rush providers add local-llm --name "Local LLM" --type openai-compat \
 
 # Add but don't enable
 rush providers add myProvider --name "My Provider" --type openai \
-  --api-key $KEY --no-enable
+  --api-key $KEY --enable=false
 ```
 
 ### Peak-hours refusal window and message

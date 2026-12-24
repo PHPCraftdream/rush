@@ -107,7 +107,7 @@ func RetrySQLiteBusyTransaction(ctx context.Context, policy SQLiteBusyRetryPolic
 				}
 				continue
 			}
-			slog.Info("SQLite transaction retry result", "outcome", "failed", "attempt", attempt, "attempt_count", policy.Attempts)
+			logSQLiteRetryResult(attempt, policy.Attempts, err)
 			return attempt, err
 		}
 		committed := false
@@ -119,25 +119,31 @@ func RetrySQLiteBusyTransaction(ctx context.Context, policy SQLiteBusyRetryPolic
 		if policy.AfterBegin != nil {
 			if err := policy.AfterBegin(tx); err != nil {
 				_ = tx.Rollback()
-				slog.Info("SQLite transaction retry result", "outcome", "failed", "attempt", attempt, "attempt_count", policy.Attempts)
+				logSQLiteRetryResult(attempt, policy.Attempts, err)
 				return attempt, err
 			}
 		}
 		if err := body(tx); err != nil {
 			_ = tx.Rollback()
-			slog.Info("SQLite transaction retry result", "outcome", "failed", "attempt", attempt, "attempt_count", policy.Attempts)
+			logSQLiteRetryResult(attempt, policy.Attempts, err)
 			return attempt, err
 		}
 		err = tx.Commit()
 		committed = true
-		outcome := "succeeded"
-		if err != nil {
-			outcome = "failed"
-		}
-		slog.Info("SQLite transaction retry result", "outcome", outcome, "attempt", attempt, "attempt_count", policy.Attempts)
+		logSQLiteRetryResult(attempt, policy.Attempts, err)
 		return attempt, err
 	}
 	return policy.Attempts, errors.New("SQLite transaction retry exhausted")
+}
+
+// logSQLiteRetryResult is silent on a first-attempt success, the normal case.
+func logSQLiteRetryResult(attempt, attempts int, err error) {
+	switch {
+	case err != nil:
+		slog.Info("SQLite transaction retry result", "outcome", "failed", "attempt", attempt, "attempt_count", attempts, "error", err)
+	case attempt > 1:
+		slog.Info("SQLite transaction retry result", "outcome", "succeeded", "attempt", attempt, "attempt_count", attempts)
+	}
 }
 
 func pauseSQLiteBusyRetry(ctx context.Context, policy SQLiteBusyRetryPolicy, attempt int) error {

@@ -388,7 +388,7 @@ func (s *RunLoop) RunTurnPhase(prompt string, runFn turnRunFunc) (*review.RunRes
 				return s.finish(result.Err)
 			default:
 				s.stopSpinner()
-				*s.hookExitReason = "cancelled"
+				*s.hookExitReason = "canceled"
 				return nil, s.ctx.Err()
 			}
 		}

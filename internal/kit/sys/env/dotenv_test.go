@@ -20,6 +20,7 @@ func TestLoadDotenv(t *testing.T) {
 	const ordinary, present = "DOTENV_TEST_API_KEY", "DOTENV_TEST_PRESENT"
 	content := ordinary + "=from-file\n" + present + "=from-file\n"
 	before := map[string]string{}
+	t.Setenv(dotenvNamesVar, "")
 	for _, name := range refused {
 		content += name + "=from-file\n"
 		t.Setenv(name, "")
@@ -52,4 +53,21 @@ func TestLoadDotenv(t *testing.T) {
 	})
 	require.Equal(t, []string{present + "=real", ordinary + "=changed", "OTHER=x"}, kept)
 	require.Equal(t, []string{ordinary}, withheld)
+	// Fails if LoadDotenv stops publishing the names it set.
+	require.Equal(t, ordinary, os.Getenv(dotenvNamesVar))
+}
+
+// A child rush has no .env of its own, only the parent's variables and list.
+func TestLoadDotenvInheritsNames(t *testing.T) {
+	const inherited = "DOTENV_TEST_INHERITED"
+	t.Setenv(inherited, "secret")
+	t.Setenv(dotenvNamesVar, inherited+",DOTENV_TEST_GONE")
+	require.Empty(t, LoadDotenv(filepath.Join(t.TempDir(), "absent")))
+
+	// Fails if LoadDotenv ignores the list, or WithoutDotenv keeps it.
+	kept, withheld := WithoutDotenv([]string{
+		inherited + "=secret", dotenvNamesVar + "=" + inherited, "OTHER=x",
+	})
+	require.Equal(t, []string{"OTHER=x"}, kept)
+	require.Equal(t, []string{inherited}, withheld)
 }

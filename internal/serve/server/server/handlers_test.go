@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
@@ -270,4 +273,17 @@ func TestAttachmentsDataDir_DefaultsToWorkingDirRushWhenUnconfigured(t *testing.
 
 	want := filepath.Join(workingDir, ".rush")
 	require.Equal(t, want, attachmentsDataDir(a))
+}
+
+// Not parallel: swaps slog.Default.
+func TestHandleLogClientError_KeepsCallSite(t *testing.T) {
+	var out bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&out, &slog.HandlerOptions{AddSource: true})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	handleLogClientError(nil, WSMessage{Payload: []byte(`{"message":"boom","source":"app.js:10"}`)})
+
+	require.Contains(t, out.String(), `"client_source":"app.js:10"`)
+	require.Equal(t, 1, strings.Count(out.String(), `"source":`))
 }

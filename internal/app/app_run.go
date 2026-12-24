@@ -515,7 +515,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// handler's): the turn must not run under holdCtx, since the handoff
 	// deliberately retires it.
 	if err := checkHoldCanceled(); err != nil {
-		hookExitReason = "cancelled"
+		hookExitReason = "canceled"
 		return nil, err
 	}
 	if controls.ReviewerConfig {

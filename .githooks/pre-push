@@ -150,7 +150,8 @@ else
 		|| fail "lint failed (ran via 'go run'; install golangci-lint for speed)"
 fi
 
-# Cross-GOOS lint. lint.yml runs on ubuntu, macos AND windows, but the pass
+# Cross-GOOS lint. CI lints ubuntu and windows (macOS is switched off, see
+# .github/scripts/README.md), but the pass
 # above only ever sees the HOST's build tags — a file behind //go:build
 # !windows is invisible from Windows, and vice versa. That is not
 # hypothetical: a noctx finding in internal/session/track_unix_test.go
@@ -170,7 +171,7 @@ if [ -n "$gcl" ]; then
 	for goos in linux darwin windows; do
 		[ "$goos" = "$host_goos" ] && continue
 		step "golangci-lint run — GOOS=$goos"
-		GOOS="$goos" "$gcl" run || fail "lint failed for GOOS=$goos (CI lints all three)"
+		GOOS="$goos" "$gcl" run || fail "lint failed for GOOS=$goos"
 	done
 
 	# One GOARCH pass, and it is not paranoia: internal/store/db picks its SQLite
@@ -185,7 +186,7 @@ if [ -n "$gcl" ]; then
 		|| fail "lint failed for the ncruces SQLite driver branch"
 else
 	cross_goos_skipped="yes"
-	printf '\033[33m⚠ skipping the cross-GOOS lint passes — they need a native golangci-lint (go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@%s); CI still lints linux/macos/windows\033[0m\n' "$GOLANGCI_VERSION"
+	printf '\033[33m⚠ skipping the cross-GOOS lint passes — they need a native golangci-lint (go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@%s); CI still lints linux/windows, not macOS\033[0m\n' "$GOLANGCI_VERSION"
 fi
 
 # ASCII-only guard for the sqlc query sources.

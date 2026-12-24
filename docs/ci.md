@@ -4,11 +4,13 @@
 
 ## Active lanes
 
+The macOS lane is switched off while hosted macOS runners are unavailable (`MACOS_LANE_ENABLED = False`); every macOS job named below is skipped. See `.github/scripts/README.md`, "macOS lane".
+
 - `plan` validates base/head identity, selects work from `.github/ci-policy.toml`, and publishes a plan artifact. PR base/head come from the event; main pushes use before/SHA; dispatch and shadow pushes use the `origin/main` merge-base.
 - `checks` runs selector/gate unit tests and cheap guards on eligible events; heavy-authorized runs add tidy, sqlc consistency, compilation, vet, Ubuntu Go lint, mips64 ncruces lint, and advisory shortcode drift.
 - `native-lint` runs the actual golangci-lint matrix on macOS and Windows when heavy work is authorized. Native-required Windows prefixes require a real Windows test receipt, through selected packages or the full Windows shard; cross-compilation is not a substitute.
 - `tests` calls `ci-tests.yml` for selected Ubuntu tests, macOS native tests, Windows native tests or full Windows shards, agent normal/race, package race, npm wrapper cache tests, and Linux process-group/lock-fence suites. Full Windows work uses `ci-windows-shards.yml`.
-- The macOS whole-agent step runs only when `matrix.os == macos-latest`, `macos_needed`, and (`mode == full` or the exact `github.com/PHPCraftdream/rush/internal/agent` token is in `darwin_packages`). `.github/ci-policy.toml` `native_required_prefixes` governs native lanes; unrelated tier1 scopes do not force this heavy agent step. Full main/main-bound `full-ci` selects all OSes. It extracts test names into eight sequential batches using `-short -failfast -parallel 2`; there is no macOS race, explicit timeout, or `-p` flag.
+- The macOS whole-agent step runs only when `matrix.os == macos-latest`, `macos_needed`, and (`mode == full` or the exact `github.com/PHPCraftdream/rush/internal/agent` token is in `darwin_packages`). `.github/ci-policy.toml` `native_required_prefixes` governs native lanes; unrelated tier1 scopes do not force this heavy agent step. Full mode selects all enabled OSes. It extracts test names into eight sequential batches using `-short -failfast -parallel 2`; there is no macOS race, explicit timeout, or `-p` flag.
 - npm runs both wrapper scripts on Ubuntu `test-ubuntu`, selected macOS native, and Windows tier1 native/full shard A. Windows shard regression tests run alongside selector/gate and shard tests in checks, including eligible cheap plans. Linux process-group/lock-fence tests are a separate full-mode Ubuntu step.
 - `web` installs dependencies, typechecks, lints, runs unit tests, and builds when selected.
 - `security` calls `ci-security.yml`: CodeQL Go/Actions, govulncheck and Grype as selected; dependency-review is retained for PR full/dependency selections. GitHub Dependency graph must be enabled externally.
@@ -56,7 +58,7 @@ These are historical names for mapping old required checks, not active workflows
 
 ## Selection and required checks
 
-`ci-gate` is the single aggregate verdict for CI. The `full-ci` label requests promoted full validation; without it the gate reports that full validation was not requested for this revision. Drafts do not bypass this rule. Main pushes are full; other PRs use selector tier1/full-fallback work. The `ci.yml` pull-request trigger is limited to base branch `main`. The `main` branch has no branch protection or rulesets, so there is no required-check switch or compatibility gate to configure. Open PRs receive the new CI on their next push. The hosted check name is not asserted here.
+`ci-gate` is the single aggregate verdict for CI. The `full-ci` label requests promoted full validation; without it the gate reports that full validation was not requested for this revision. Drafts do not bypass this rule. A dispatch with `full=true` requests it too; main pushes and other PRs use selector tier1 (see `.github/scripts/README.md`, "Mode contracts"). The `ci.yml` pull-request trigger is limited to base branch `main`. The `main` branch has no branch protection or rulesets, so there is no required-check switch or compatibility gate to configure. Open PRs receive the new CI on their next push. The hosted check name is not asserted here.
 
 The duplicate shadow selector is retired; selector/gate unit tests are now checks. The obsolete integration shadow has been deleted. Mutation-check (`mut/**`) remains, with no PR overlap. The historical mapping for dependency-review distinguishes the current main workflow, which has no dependency-review job, from predecessor `3eb`, which did; retaining it preserves that original requirement. `full-ci` instructions above describe requested work, not a guarantee that label guards will permit every run.
 

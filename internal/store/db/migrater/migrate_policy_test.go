@@ -1,9 +1,12 @@
 package migrater
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -277,6 +280,29 @@ func TestMigrate_NotAllowedRefusesPending(t *testing.T) {
 
 	requireTableExists(t, context.Background(), conn, "r12a_gate_probe", false)
 	require.Len(t, dbVersionSet(t, conn), len(mustEmbeddedVersions(t)))
+}
+
+// Not parallel: swaps slog.Default.
+func TestRetrySQLiteBusyTransaction_LogsOnlyFailures(t *testing.T) {
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "rush.db"))
+	var out bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&out, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	run := func(bodyErr error) error {
+		_, err := RetrySQLiteBusyTransaction(context.Background(), SQLiteBusyRetryPolicy{Attempts: 1},
+			func() (*sql.Tx, error) { return conn.BeginTx(context.Background(), nil) },
+			func(*sql.Tx) error { return bodyErr })
+		return err
+	}
+
+	require.NoError(t, run(nil))
+	require.Empty(t, out.String())
+
+	require.Error(t, run(errors.New("body broke")))
+	require.Contains(t, out.String(), "outcome=failed")
+	require.Contains(t, out.String(), "body broke")
 }
 
 func mustEmbeddedVersions(t *testing.T) []int64 {

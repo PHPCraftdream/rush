@@ -624,6 +624,24 @@ func TestParseKVPairs(t *testing.T) {
 	}
 }
 
+func TestMakeMCPListItem_MasksURLAndArgs(t *testing.T) {
+	item := makeMCPListItem("s", config.MCPConfig{
+		URL: "https://user:password1@example.com/a@b?api_key=sk-12345678&ref=$REF#f",
+		Args: []string{
+			"server.js", "--token", "tok-abcdefgh", "--api-key=key-abcdefgh",
+			"DB_PASSWORD=pass-abcdefgh", "Authorization: Bearer abcdefgh",
+			"postgres://bob:pass-wxyz@db:5432/app", `C:\dir\file`, "--verbose",
+		},
+	})
+
+	assert.Equal(t, "https://****:****ord1@example.com/a@b?api_key=****5678&ref=$REF#f", item.URL)
+	assert.Equal(t, []string{
+		"server.js", "--token", "****efgh", "--api-key=****efgh",
+		"DB_PASSWORD=****efgh", "Authorization: ****efgh",
+		"postgres://****:****wxyz@db:5432/app", `C:\dir\file`, "--verbose",
+	}, item.Args)
+}
+
 // TestMCPSet_UpdatesFields verifies that set operations update individual
 // fields without removing others.
 func TestMCPSet_UpdatesFields(t *testing.T) {
