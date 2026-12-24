@@ -14,6 +14,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/prompt"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst/installwire"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
@@ -219,6 +220,15 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 				description = "Search the web and analyze results"
 			}
 
+			// Resolved first: a refused model must not prompt or fetch.
+			_, fast, err := c.buildAgentModels(ctx, true)
+			if err != nil {
+				return fantasy.ToolResponse{}, fmt.Errorf("error building models: %s", err)
+			}
+			if err := cliprovider.CheckFetchModel(fast.Model); err != nil {
+				return fantasy.NewTextErrorResponse(err.Error()), nil
+			}
+
 			p, err := c.permissions.Request(
 				ctx,
 				permission.CreatePermissionRequest{
@@ -290,13 +300,7 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 				return fantasy.ToolResponse{}, fmt.Errorf("error creating prompt: %s", err)
 			}
 
-			_, fast, err := c.buildAgentModels(ctx, true)
-			if err != nil {
-				return fantasy.ToolResponse{}, fmt.Errorf("error building models: %s", err)
-			}
-
-			// Pinned explicitly: this tool resolves its model just above, and
-			// the prompt must come from the same generation.
+			// Pinned: the prompt and the model come from one generation.
 			systemPrompt, err := promptTemplate.Build(ctx, fast.Model.Provider(), fast.Model.Model(), c.cfg, c.cfg.Config(), false)
 			if err != nil {
 				return fantasy.ToolResponse{}, fmt.Errorf("error building system prompt: %s", err)
@@ -309,10 +313,7 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 
 			webFetchTool := tools.NewWebFetchTool(tmpDir, client)
 			webSearchTool := tools.NewWebSearchTool(client)
-			// Not wrapped for error logging here: NewSessionAgent wraps
-			// whatever it is handed, so this slice is covered by
-			// construction rather than by remembering to do it at each
-			// site. See logged_tool.go.
+			// No error logging here: NewSessionAgent wraps it (logged_tool.go).
 			fetchTools := []fantasy.AgentTool{
 				webFetchTool,
 				webSearchTool,
@@ -375,6 +376,8 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 				SessionSetup: func(sessionID string) {
 					c.permissions.AutoApproveSession(sessionID)
 				},
+				// A session worker override can replace the fast model.
+				CheckModel: cliprovider.CheckFetchModel,
 			})
 		},
 	), nil

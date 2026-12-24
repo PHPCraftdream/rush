@@ -31,6 +31,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	if policyErr != nil {
 		return nil, policyErr
 	}
+	ctx, tracker := clipspec.TrackTools(ctx)
 
 	binaryPath, resolveErr := resolveLaunchBinary(m.spec.Binary)
 	if resolveErr != nil {
@@ -680,6 +681,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	retained.stream = func(yield func(fantasy.StreamPart) bool) {
 		iterStartedOnce.Do(func() { close(iterStarted) })
 		defer visibleCleanup()
+		defer tracker.Close()
 		defer func() { _, _ = legacyWait() }()
 		killDone := make(chan struct{})
 		defer close(killDone)
@@ -704,7 +706,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			toolCh = mcpSrv.ToolCh()
 		}
 
-		var finalUsage fantasy.Usage
+		var usage clipspec.RunUsage
 		var diagnostics exitDiagnostics
 		var failure cliFailureEvidence
 		failureName := cliFailureName(m.spec)
@@ -766,6 +768,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 				line := bytes.TrimSpace(ansiEscape.ReplaceAll(raw, nil))
 				diagnostics.add(line)
 				failure.add(failureName, line)
+				tracker.Line(line)
 
 				// Capture CLI session ID from the system init event for --resume.
 				if m.spec.SupportsResume && cliSessionKey != "" && ctx.Value(TitleGenerationContextKey) != true {
@@ -776,11 +779,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 					}
 				}
 
-				if m.spec.ParseUsageLine != nil {
-					if u, ok := m.spec.ParseUsageLine(line); ok {
-						finalUsage = u
-					}
-				}
+				usage.Observe(m.spec.ParseUsageLine, line)
 
 				var part fantasy.StreamPart
 				if parsePart != nil {
@@ -843,36 +842,22 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			"linesSeen", linesSeen,
 		)
 		// If resume failed, clear the stale CLI session mapping so next call starts fresh.
-		if (waitErr != nil || failure.seen) && resuming && cliSessionKey != "" {
+		if (waitErr != nil || failure.failed()) && resuming && cliSessionKey != "" {
 			m.cliSessions.Del(cliSessionKey)
 			slog.Warn("cliprovider: resume failed, cleared CLI session mapping", "key", cliSessionKey)
 		}
-		if waitErr != nil || failure.seen {
-			var exitErr error
-			if waitErr == nil {
-				exitErr = fmt.Errorf("%s failed: CLI failure event", m.spec.Binary)
-			} else if stderr != "" {
-				exitErr = fmt.Errorf("%s failed: %w\nstderr: %s", m.spec.Binary, waitErr, stderr)
-			} else if merged := strings.TrimSpace(diagnostics.text); merged != "" {
-				// Merged (NoPTY) mode has no separate stderr; the bounded,
-				// sanitized non-JSON output is the only explanation of the exit.
-				exitErr = fmt.Errorf("%s failed: %w\noutput: %s", m.spec.Binary, waitErr, tailString(merged, 1000))
-			} else {
-				exitErr = fmt.Errorf("%s failed: %w", m.spec.Binary, waitErr)
-			}
-			if failure.text != "" {
-				exitErr = fmt.Errorf("%w\nfailure: %s", exitErr, failure.text)
-			}
-			exitErr = mapCLIExitError(exitErr, stderr, diagnostics, failure)
+		if waitErr != nil || failure.failed() {
+			exitErr := cliExitError(m.spec.Binary, waitErr, stderr, diagnostics, failure)
 			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: exitErr}) //nolint:errcheck
 			return
 		}
 
 		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: textID}) //nolint:errcheck
 		yield(fantasy.StreamPart{                                                  //nolint:errcheck
-			Type:         fantasy.StreamPartTypeFinish,
-			FinishReason: fantasy.FinishReasonStop,
-			Usage:        finalUsage,
+			Type:             fantasy.StreamPartTypeFinish,
+			FinishReason:     fantasy.FinishReasonStop,
+			Usage:            usage.Total,
+			ProviderMetadata: usage.Metadata(),
 		})
 	}
 	return retained, nil

@@ -142,7 +142,8 @@ type SubAgentParams struct {
 	// SessionAgentCall so admission lifts ErrEmptyPrompt and runTurn skips
 	// the user-row write for exactly this field. json:"-": in-process only,
 	// never durable-queue-persisted.
-	BatchToolTailContinuation bool `json:"-"`
+	BatchToolTailContinuation bool                              `json:"-"`
+	CheckModel                func(fantasy.LanguageModel) error `json:"-"` // may refuse the resolved model
 }
 
 // LoadChildRoleContract loads and validates a child's role contract. The
@@ -596,6 +597,12 @@ func (c *SubagentsComponent) RunSubAgent(ctx context.Context, params SubAgentPar
 			slog.Error("Failed to refresh OAuth2 token before sub-agent run. Proceeding with existing token.", "error", err)
 		} else if err := rebuildCall(); err != nil {
 			return fantasy.ToolResponse{}, err
+		}
+	}
+
+	if params.CheckModel != nil {
+		if err := params.CheckModel(model.Model); err != nil {
+			return fantasy.NewTextErrorResponse(err.Error()), nil
 		}
 	}
 
