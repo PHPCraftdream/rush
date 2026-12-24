@@ -313,14 +313,15 @@ type (
 )
 
 var (
-	WithToolBridge     = cliptool.WithToolBridge
-	WithToolPolicy     = cliptool.WithToolPolicy
-	WithWriteScoped    = cliptool.WithWriteScoped
-	WriteScoped        = cliptool.WriteScoped
-	ToolPolicyFrom     = cliptool.ToolPolicyFrom
-	BuiltinBridgeTools = cliptool.BuiltinBridgeTools
-	FilterBridgeRead   = cliptool.FilterBridgeRead
-	SetBridgeFallback  = cliptool.SetBridgeFallback
+	WithToolBridge      = cliptool.WithToolBridge
+	WithToolPolicy      = cliptool.WithToolPolicy
+	WithWriteScoped     = cliptool.WithWriteScoped
+	WriteScoped         = cliptool.WriteScoped
+	WithoutNativeAgents = cliptool.WithoutNativeAgents
+	ToolPolicyFrom      = cliptool.ToolPolicyFrom
+	BuiltinBridgeTools  = cliptool.BuiltinBridgeTools
+	FilterBridgeRead    = cliptool.FilterBridgeRead
+	SetBridgeFallback   = cliptool.SetBridgeFallback
 )
 
 // New creates a CLI provider that runs all specs from [All].

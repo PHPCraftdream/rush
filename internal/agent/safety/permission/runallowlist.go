@@ -24,6 +24,8 @@ package permission
 //     command, or an unmatched request all fall through to "not allowed".
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -69,6 +71,7 @@ type compiledBashPattern struct {
 	kind  bashPatternKind
 	value string         // exact / prefix / glob body
 	re    *regexp.Regexp // regex body (compiled)
+	whole *regexp.Regexp // regex body anchored at both ends
 }
 
 // RunAllowlist is the compiled, concurrency-safe, ready-to-query form
@@ -114,6 +117,10 @@ func (a RunAllowlist) allowsRequest(opts CreatePermissionRequest) bool {
 	// command-executing tool wholesale must use permissions.allowed_tools
 	// (the pre-gate fast-path), not run.allow_tools.
 	if provider, ok := opts.Params.(runAllowlistCommandProvider); ok {
+		// The same command means another Makefile in another directory.
+		if opts.RunDir != "" && !sameDir(opts.RunDir, opts.Path) {
+			return false
+		}
 		cmd := provider.RunAllowlistCommand()
 		if cmd == "" {
 			// Request with no inspectable command — deny. We refuse
@@ -123,6 +130,21 @@ func (a RunAllowlist) allowsRequest(opts CreatePermissionRequest) bool {
 		return bashCommandAllowed(a.bashPatterns, cmd)
 	}
 	return a.toolAllowed(opts.ToolName, opts.Action)
+}
+
+// sameDir reports whether two paths name one directory.
+func sameDir(a, b string) bool {
+	ai, aErr := os.Stat(a)
+	bi, bErr := os.Stat(b)
+	if aErr == nil && bErr == nil {
+		return os.SameFile(ai, bi)
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// SetDelegateRunAllowlist implements DelegateRunAllowlistSetter.
+func (s *permissionService) SetDelegateRunAllowlist(allowlist RunAllowlist) {
+	s.delegateGate.store(allowlist)
 }
 
 // toolAllowed reports whether the tool (or tool:action) is in the
@@ -200,7 +222,8 @@ func MergeRunAllowlistSpecs(a, b RunAllowlistSpec) RunAllowlistSpec {
 //
 // The prefix, exact, and glob forms are syntax-guarded at match time, not at
 // compile time — the pattern itself is always valid even if it would never
-// match a compound or nonliteral command. Only regex is exempt.
+// match a compound or nonliteral command. A regex matches such a command only
+// when it matches the whole of it.
 func compileBashPattern(raw string) (compiledBashPattern, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -217,7 +240,11 @@ func compileBashPattern(raw string) (compiledBashPattern, error) {
 		if err != nil {
 			return compiledBashPattern{}, errBadPattern(raw, err)
 		}
-		return compiledBashPattern{raw: raw, kind: bashPatternRegex, re: re}, nil
+		whole, err := regexp.Compile(`\A(?:` + body + `)\z`)
+		if err != nil {
+			return compiledBashPattern{}, errBadPattern(raw, err)
+		}
+		return compiledBashPattern{raw: raw, kind: bashPatternRegex, re: re, whole: whole}, nil
 
 	case strings.HasPrefix(raw, "glob:"):
 		body := strings.TrimPrefix(raw, "glob:")
@@ -283,17 +310,18 @@ func MatchBashCommand(patterns []string, command string) bool {
 		}
 	}
 	// Lock matching only: it runs the literal argv, so escapes stay literal.
-	return matchBashPatterns(compiled, command, shell.ParseSimpleCommand)
+	return matchBashPatterns(compiled, command, shell.ParseSimpleCommand, false)
 }
 
 // bashCommandAllowed reports whether cmd satisfies any of the compiled
 // patterns. An empty pattern list denies everything (restricted mode is
 // deny-by-default).
 func bashCommandAllowed(patterns []compiledBashPattern, cmd string) bool {
-	return matchBashPatterns(patterns, cmd, shell.ParseVerbatimCommand)
+	return matchBashPatterns(patterns, cmd, shell.ParseVerbatimCommand, true)
 }
 
-func matchBashPatterns(patterns []compiledBashPattern, cmd string, parse func(string) ([]string, bool)) bool {
+// approving makes a regex cover a whole compound or nonliteral command.
+func matchBashPatterns(patterns []compiledBashPattern, cmd string, parse func(string) ([]string, bool), approving bool) bool {
 	command := strings.TrimSpace(cmd)
 	if command == "" {
 		return false
@@ -320,7 +348,7 @@ func matchBashPatterns(patterns []compiledBashPattern, cmd string, parse func(st
 			// A glob is a convenience form, so — like prefix/exact — it
 			// must not authorise a compound command (`glob:ls *` cannot
 			// approve "ls && rm -rf /"). Operators who genuinely need to
-			// match a compound command must use an explicit regex.
+			// match a compound command must use a regex covering all of it.
 			if compound || !simple {
 				continue
 			}
@@ -328,7 +356,11 @@ func matchBashPatterns(patterns []compiledBashPattern, cmd string, parse func(st
 				return true
 			}
 		case bashPatternRegex:
-			if p.re != nil && p.re.MatchString(command) {
+			re := p.re
+			if approving && (compound || !simple) {
+				re = p.whole
+			}
+			if re != nil && re.MatchString(command) {
 				return true
 			}
 		}

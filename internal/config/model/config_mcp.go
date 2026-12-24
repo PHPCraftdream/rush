@@ -300,8 +300,8 @@ type Permissions struct {
 //     prefix form, so a glob cannot authorise a chained
 //     command either (e.g. "glob:git *").
 //     "regex:pat"  → regexp.MatchString against the raw command string.
-//     No compound guard — the full-control escape hatch for
-//     operators who need to match a compound command.
+//     A compound command is approved only when the match covers
+//     all of it.
 type RunPermissions struct {
 	// Restrict enables the restricted permission model for `rush run`.
 	// When false (the default) `rush run` auto-approves every permission
@@ -317,7 +317,7 @@ type RunPermissions struct {
 
 	// AllowBash lists bash command patterns permitted in restricted run
 	// mode. See the RunPermissions doc comment for the pattern syntax.
-	AllowBash []string `json:"allow_bash,omitempty" jsonschema:"description=Bash command patterns permitted in restricted run mode. Forms: 'cmd args' (word-boundary prefix)\\, 'exact:cmd'\\, 'glob:pat' (only * and ? are special\\, cross-platform)\\, 'regex:pat'. Every form except regex rejects compound commands (chaining\\, backgrounding\\, or substitution)\\, so a permissive pattern cannot smuggle a second command.,example=git diff,example=glob:ls *,example=regex:^go (test|build)"`
+	AllowBash []string `json:"allow_bash,omitempty" jsonschema:"description=Bash command patterns permitted in restricted run mode. Forms: 'cmd args' (word-boundary prefix)\\, 'exact:cmd'\\, 'glob:pat' (only * and ? are special\\, cross-platform)\\, 'regex:pat'. Compound commands (chaining\\, backgrounding\\, or substitution) are rejected\\, except by a regex that matches the whole command.,example=git diff,example=glob:ls *,example=regex:^go (test|build)"`
 
 	// LockWrap opts matching foreground commands into a machine-wide lock.
 	// Background (&) commands and retained sessions are deliberately not wrapped.

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -109,6 +110,8 @@ type permissionService struct {
 	// allowlist instead, or it is denied cleanly without waiting for a
 	// UI that isn't there. See runallowlist.go.
 	runAllowlistGate runAllowlistGate
+	// delegateGate judges sub-agents of a parent that has no policy itself.
+	delegateGate runAllowlistGate
 
 	// configFile names the files a limited run may not write.
 	configFile func(path string) bool
@@ -333,12 +336,10 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 		return true, nil
 	}
 
-	fileInfo, err := os.Stat(opts.Path)
 	dir := opts.Path
-	if err == nil {
-		if fileInfo.IsDir() {
-			dir = opts.Path
-		} else {
+	// Stat of a network path would open it before the question.
+	if !fsext.IsNetworkPath(opts.Path) {
+		if info, err := os.Stat(opts.Path); err == nil && !info.IsDir() {
 			dir = filepath.Dir(opts.Path)
 		}
 	}
@@ -695,6 +696,8 @@ func (s *permissionService) InheritSessionRunAllowlist(parentID, childID string)
 		// their parents carry per-call entries, and the entry copy above
 		// already keeps the child under the parent's own declared policy.
 		s.runAllowlistBySession[childID] = sessionRunAllowlistEntry{allowlist: baseline}
+	} else if gate := s.delegateGate.load(); gate.IsRestricted() {
+		s.runAllowlistBySession[childID] = sessionRunAllowlistEntry{allowlist: gate}
 	}
 	s.runAllowlistBySessionMu.Unlock()
 }
@@ -723,6 +726,10 @@ func (s *permissionService) InheritSessionRunAllowlistForGeneration(parentID, ch
 	if baseline, ok := s.runAllowlistBaselineBySession[parentID]; ok {
 		// R4-2's legacy-window half, same as InheritSessionRunAllowlist.
 		s.runAllowlistBySession[childID] = sessionRunAllowlistEntry{allowlist: baseline, ownerDriverGen: generation}
+		return
+	}
+	if gate := s.delegateGate.load(); gate.IsRestricted() {
+		s.runAllowlistBySession[childID] = sessionRunAllowlistEntry{allowlist: gate, ownerDriverGen: generation}
 	}
 }
 
