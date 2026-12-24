@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: secrets and prompts stay out of logs, process lists and URLs: the web server logs only the prompt's size, stdio MCP servers no longer inherit `.env` variables (list them in the server's `env` to pass them), `mcp show`/`list` mask env values, headers, URL credentials and secret arguments, the Google key travels in a header, the debug HTTP log masks OAuth secrets and cookies, the data directory, logs and attachments are private on Unix, and `RUSH_PASSWORD` and `--api-key -` keep secrets off the command line.
+
+- Fixed: quieter logs with one name per field (`error`, `session_id`); `rush logs prune` also removes old hang dumps; a cancelled run reports `canceled`.
+
+- Security: under a settings lock, direct edits of `providers` and `mcp` in the config files are detected and refused; files locked earlier are signed on the next start.
+
+- MCP: CLI models receive an external tool's error flag, images and audio and see only the turn's tools; a reply with only structured content is no longer empty; a failed stdio server start reports its stderr and the command is not run a second time.
+
 - Security: built with Go 1.27.5 and `golang.org/x/net` 0.64.0, which fix known vulnerabilities; CI now fails on a reachable vulnerability.
 
 - Security: in `ask` mode `printenv`, reads outside the project and global git config now ask; `allow_bash` rules also judge `working_dir`, a pattern can no longer approve a chained command by its start, batch leaves follow the run's restriction, and deny rules cover the CLI bridge's writes and names with trailing dots.
