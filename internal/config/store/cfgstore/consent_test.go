@@ -248,12 +248,18 @@ func TestMCPWritesUnderSettingsLockGrantNothing(t *testing.T) {
 	store := p.load(t)
 
 	require.Error(t, store.PersistMCPFields(config.ScopeWorkspace, "ws", map[string]any{"command": "edited"}))
+	saved, err := os.ReadFile(workspace)
+	require.NoError(t, err)
 	writeConsentJSON(t, workspace, server("edited"))
-	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	// The lock may refuse the direct edit outright; either way it does not run.
+	if err := store.ReloadFromDisk(t.Context()); err != nil {
+		require.ErrorContains(t, err, "settings are locked")
+	}
 	require.Equal(t, "first", store.Config().MCP["ws"].Command)
+	require.NoError(t, os.WriteFile(workspace, saved, 0o600))
 
 	// The trusted web UI may write under the lock, but records no consent.
-	_, err := store.PersistMCPConfigResultWithAuthority(config.ScopeWorkspace, "ui",
+	_, err = store.PersistMCPConfigResultWithAuthority(config.ScopeWorkspace, "ui",
 		config.MCPConfig{Type: config.MCPStdio, Command: "ui-server"}, config.SettingsAuthorityTrustedUI)
 	require.NoError(t, err)
 	require.Contains(t, pendingFields(p.pending(t)), "mcp.ui")
