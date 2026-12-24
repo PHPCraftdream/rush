@@ -7,6 +7,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"log/slog"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -292,4 +295,50 @@ func TestSessionAgent_HandleWatchdogFire_UsesPassedSmartModelSnapshot(t *testing
 		"the live a.largeModel.Provider (current-provider) must NOT appear — it reflects a model switch that happened AFTER the turn started, not the model that actually hung")
 	assert.NotContains(t, logged, "current-model",
 		"the live a.largeModel.Model (current-model) must NOT appear in the diagnostic")
+}
+
+// cliToolModel stands for a CLI provider that runs a tool itself: the stream
+// is silent meanwhile and reports only through the ToolActivity of its ctx.
+type cliToolModel struct {
+	erroringModel
+	toolFor time.Duration
+}
+
+func (m cliToolModel) Stream(ctx context.Context, _ fantasy.Call) (fantasy.StreamResponse, error) {
+	_, tracker := cliprovider.TrackTools(ctx)
+	return func(yield func(fantasy.StreamPart) bool) {
+		done := tracker.Call("Bash")
+		select {
+		case <-time.After(m.toolFor):
+		case <-ctx.Done():
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: ctx.Err()})
+			return
+		}
+		done()
+		_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "0"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "done"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "0"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}, nil
+}
+
+// Revert-check: agent_turn.go's turnstep.WithCLIToolActivity line.
+func TestRunTurn_CLIToolPausesStreamWatchdog(t *testing.T) {
+	env := testEnv(t)
+	model := cliToolModel{toolFor: 6 * time.Second}
+	agentIface := testSessionAgent(env, model, erroringModel{}, "test system prompt")
+	sa := agentIface.(*sessionAgent)
+	sa.streamIdleTimeout = 3 * time.Second
+	sa.streamWatchdogTick = 100 * time.Millisecond
+
+	sess, err := env.sessions.Create(t.Context(), "Named session")
+	require.NoError(t, err)
+
+	_, err = agentIface.Run(t.Context(), SessionAgentCall{
+		Prompt:          "hello",
+		SessionID:       sess.ID,
+		MaxOutputTokens: 100,
+	})
+	require.NoError(t, err)
+	sa.runWg.Wait()
 }
