@@ -234,3 +234,29 @@ func TestUnreportedTailTokens(t *testing.T) {
 	require.Equal(t, int64(300), provauth.UnreportedTailTokens(headroomToolTail(900, false), sessionprompt.EstimateMsgChars))
 	require.Equal(t, int64(301), provauth.UnreportedTailTokens(headroomToolTail(901, false), sessionprompt.EstimateMsgChars))
 }
+
+// A trimmed step reports smaller usage, while the next step's history is whole
+// again: the trim has to stay on for the rest of the turn.
+func TestPrepareStepKeepsTrimmingAfterSmallerUsage(t *testing.T) {
+	t.Setenv("RUSH_GLOBAL_DATA", t.TempDir())
+	t.Setenv("RUSH_GLOBAL_CONFIG", t.TempDir())
+	f := newAttemptFixture(t, "trim-sticky", attemptFixtureOpts{noIdle: true})
+	f.sa.disableAutoSummarize = false
+	model := f.model
+	model.CatwalkCfg.ContextWindow = 100_000
+	model.CatwalkCfg.DefaultMaxTokens = 10_000
+	ts := guardPrepareStream(t, f, model, 80_000)
+
+	first := headroomToolTail(200_000, false)
+	msgs := append([]fantasy.Message{fantasy.NewSystemMessage("rules")}, first...)
+	msgs = append(msgs, headroomToolTail(200_000, false)[1:]...)
+
+	for step, reported := range []int64{80_000, 1_000} {
+		ts.currentSession.PromptTokens = reported
+		ts.currentSession.CompletionTokens = 0
+		_, prepared, err := ts.prepareStep(context.Background(), fantasy.PrepareStepFunctionOptions{Messages: msgs})
+		require.NoError(t, err)
+		require.Len(t, prepared.Messages, 4, "step %d: system, task, newest exchange", step)
+		require.Equal(t, fantasy.MessageRoleSystem, prepared.Messages[0].Role, "step %d", step)
+	}
+}
