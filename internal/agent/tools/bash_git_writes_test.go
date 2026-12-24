@@ -47,6 +47,13 @@ func TestBashTool_GitWritesBlockedInLinkedWorktree(t *testing.T) {
 	roResponse := runBashTool(t, tool, ctx, BashParams{Command: "git status --short"})
 	require.NotContains(t, roResponse.Content, "git writes are not allowed")
 
+	// working_dir pointing at a main checkout does not lift the ban.
+	mainRepo := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(mainRepo, ".git"), 0o755))
+	escaped := runBashTool(t, tool, ctx, BashParams{Command: "git checkout -- file.txt", WorkingDir: mainRepo})
+	require.Contains(t, escaped.Content, "git writes are not allowed")
+	require.Zero(t, perms.requestCount)
+
 	// Same command in a NON-worktree directory: guard silent, permission
 	// flow decides as before (existing scenarios unchanged).
 	plainTool, plainPerms := newBashToolWithRecordingPerms(t.TempDir(), false)

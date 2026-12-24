@@ -445,6 +445,11 @@ func TestRunCommandPermissionsParams_Quoting(t *testing.T) {
 		RunCommandPermissionsParams{Program: "go"}.RunAllowlistCommand())
 	assert.Equal(t, "",
 		RunCommandPermissionsParams{}.RunAllowlistCommand())
+
+	// A program name with spaces must not pass as a matching command prefix.
+	spoof := RunCommandPermissionsParams{Program: "git diff x/run"}.RunAllowlistCommand()
+	assert.Equal(t, "'git diff x/run'", spoof)
+	assert.False(t, permission.MatchBashCommand([]string{"git diff"}, spoof))
 }
 
 func foreignGitHookEnvironment(t *testing.T) {
