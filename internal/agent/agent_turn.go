@@ -137,6 +137,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if allowed, capped := toolset.CLIToolCeiling(ctx, agentTools); capped {
 		ctx = cliprovider.WithToolPolicy(ctx, cliprovider.ToolPolicy{Allowed: allowed, Constrained: true})
 	}
+	ctx = cliprovider.WithTurnTools(ctx, agentTools)
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
 		ctx = cliprovider.WithWriteScoped(ctx)
 	}

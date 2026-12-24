@@ -193,8 +193,8 @@ func (ceilingProxy) ListTools() []cliptool.ExternalMCPTool {
 	return []cliptool.ExternalMCPTool{{ServerName: "srv", Name: "ext"}}
 }
 
-func (ceilingProxy) CallTool(context.Context, string, string, string) (string, error) {
-	return "", nil
+func (ceilingProxy) CallTool(context.Context, string, string, string) (fantasy.ToolResponse, error) {
+	return fantasy.ToolResponse{}, nil
 }
 
 // A CLI that keeps its own tools never starts under a tool ceiling, with or

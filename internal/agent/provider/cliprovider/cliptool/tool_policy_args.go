@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 )
 
@@ -101,6 +102,7 @@ type ExternalMCPTool struct {
 type ExternalMCPProxy interface {
 	// ListTools returns all enabled external MCP tools.
 	ListTools() []ExternalMCPTool
-	// CallTool invokes a tool on the named MCP server and returns the text result.
-	CallTool(ctx context.Context, serverName, toolName, inputJSON string) (string, error)
+	// CallTool invokes a tool on the named MCP server; the response keeps the
+	// error flag and any image or audio.
+	CallTool(ctx context.Context, serverName, toolName, inputJSON string) (fantasy.ToolResponse, error)
 }

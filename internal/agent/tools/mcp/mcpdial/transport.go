@@ -11,7 +11,6 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -23,28 +22,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const (
-	stdioDiagnosticTimeout   = 5 * time.Second
-	stdioDiagnosticMaxOutput = 32 << 10
-)
-
-// ErrStdioDiagnosticTooLarge reports that a diagnostic rerun exceeded its
-// bounded output budget.
-var ErrStdioDiagnosticTooLarge = errors.New("MCP stdio diagnostic output exceeded limit")
-
-// StdioDiagnosticOutputLimitError reports the byte budget exceeded by a
-// diagnostic rerun.
-type StdioDiagnosticOutputLimitError struct {
-	Limit int
-}
-
-func (e *StdioDiagnosticOutputLimitError) Error() string {
-	return fmt.Sprintf("MCP stdio diagnostic output exceeded %d-byte limit", e.Limit)
-}
-
-func (e *StdioDiagnosticOutputLimitError) Unwrap() error {
-	return ErrStdioDiagnosticTooLarge
-}
+const stdioStderrLimit = 32 << 10
 
 func Cleanup(transport mcp.Transport) func() {
 	var roundTripper http.RoundTripper
@@ -65,13 +43,9 @@ func Cleanup(transport mcp.Transport) func() {
 	return owned.CloseIdleConnections
 }
 
-// so, if we got an EOF err, and the transport is STDIO, we try to exec it
-// again with a timeout and collect the output so we can add details to the
-// error.
-// this happens particularly when starting things with npx, e.g. if node can't
-// be found or some other error like that.
-// MaybeStdioErr if a stdio mcp prints an error in non-json format, it'll fail
-// to parse, and the cli will then close it, causing the EOF error.
+// MaybeStdioErr adds the server's stderr to an EOF error (node not found under
+// npx and the like). The command is never run a second time: it may have side
+// effects.
 func MaybeStdioErr(err error, transport mcp.Transport) error {
 	if !errors.Is(err, io.EOF) {
 		return err
@@ -80,8 +54,12 @@ func MaybeStdioErr(err error, transport mcp.Transport) error {
 	if !ok {
 		return err
 	}
-	if err2 := stdioCheck(ct.Command); err2 != nil {
-		err = errors.Join(err, err2)
+	capture, ok := ct.Command.Stderr.(*stderrCapture)
+	if !ok {
+		return err
+	}
+	if out := capture.String(); out != "" {
+		err = errors.Join(err, fmt.Errorf("stderr: %s", out))
 	}
 	return err
 }
@@ -120,6 +98,7 @@ func CreateTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 		}
 		cmd := platform.Command(ctx, home.Long(command), args...)
 		cmd.Env = append(os.Environ(), envs...)
+		cmd.Stderr = &stderrCapture{}
 		// Run the child in its own process group and kill the whole group when
 		// the session context is cancelled. A stdio server often spawns its own
 		// children (signal-mcp launches signal-cli); os/exec's default
@@ -346,126 +325,37 @@ func Timeout(m config.MCPConfig) time.Duration {
 	return time.Duration(cmp.Or(m.Timeout, 15)) * time.Second
 }
 
-// stdioDiagnosticWriter retains a bounded prefix while allowing stdout and
-// stderr to write concurrently. The first write beyond the limit cancels the
-// diagnostic command through onLimit.
-type stdioDiagnosticWriter struct {
-	mu       sync.Mutex
-	limit    int
-	buf      []byte
-	onLimit  func()
-	exceeded bool
-	limitErr error
-	once     sync.Once
+// stderrCapture keeps a bounded prefix of a stdio server's stderr. Write never
+// fails: a failed write would break the pipe of a live server.
+type stderrCapture struct {
+	mu        sync.Mutex
+	buf       []byte
+	truncated bool
 }
 
-func newStdioDiagnosticWriter(limit int, onLimit func()) *stdioDiagnosticWriter {
-	return &stdioDiagnosticWriter{limit: limit, onLimit: onLimit}
+func (c *stderrCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	keep := min(len(p), stdioStderrLimit-len(c.buf))
+	c.buf = append(c.buf, p[:keep]...)
+	c.truncated = c.truncated || keep < len(p)
+	return len(p), nil
 }
 
-func (w *stdioDiagnosticWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	if w.exceeded {
-		err := w.limitErr
-		w.mu.Unlock()
-		return 0, err
-	}
-	remaining := w.limit - len(w.buf)
-	if len(p) <= remaining {
-		w.buf = append(w.buf, p...)
-		w.mu.Unlock()
-		return len(p), nil
-	}
-	if remaining > 0 {
-		w.buf = append(w.buf, p[:remaining]...)
-	}
-	w.exceeded = true
-	w.limitErr = &StdioDiagnosticOutputLimitError{Limit: w.limit}
-	err := w.limitErr
-	w.mu.Unlock()
-	w.once.Do(func() {
-		if w.onLimit != nil {
-			w.onLimit()
-		}
-	})
-	return remaining, err
-}
-
-func (w *stdioDiagnosticWriter) Bytes() []byte {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return append([]byte(nil), w.buf...)
-}
-
-func (w *stdioDiagnosticWriter) Exceeded() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.exceeded
-}
-
-func (w *stdioDiagnosticWriter) LimitError() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.limitErr
-}
-
-func sanitizeStdioDiagnosticPrefix(output []byte) string {
-	if len(output) > stdioDiagnosticMaxOutput {
-		output = output[:stdioDiagnosticMaxOutput]
-	}
-	sanitized := make([]byte, len(output))
-	for i, b := range output {
+// String returns the kept output with control bytes replaced.
+func (c *stderrCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]byte, len(c.buf))
+	for i, b := range c.buf {
 		if b == '\t' || b == '\r' || b == '\n' || (b >= 0x20 && b != 0x7f) {
-			sanitized[i] = b
+			out[i] = b
 			continue
 		}
-		sanitized[i] = '?'
+		out[i] = '?'
 	}
-	return string(sanitized)
-}
-
-func diagnosticCommand(ctx context.Context, old *exec.Cmd) *exec.Cmd {
-	args := old.Args
-	if len(args) > 0 {
-		args = args[1:]
+	if c.truncated {
+		return string(out) + " [truncated]"
 	}
-	cmd := platform.Command(ctx, old.Path, args...)
-	if len(old.Args) > 0 {
-		// platform.Command gives the new process the correct argument count;
-		// restore a custom argv[0] when the original command supplied one.
-		cmd.Args = append([]string(nil), old.Args...)
-	}
-	if old.Env != nil {
-		cmd.Env = append([]string{}, old.Env...)
-	}
-	cmd.Dir = old.Dir
-	if old.ExtraFiles != nil {
-		cmd.ExtraFiles = append([]*os.File{}, old.ExtraFiles...)
-	}
-	if old.SysProcAttr != nil {
-		attrs := *old.SysProcAttr
-		cmd.SysProcAttr = &attrs
-	}
-	configureStdioProcess(cmd)
-	return cmd
-}
-
-func stdioCheck(old *exec.Cmd) error {
-	if old == nil {
-		return errors.New("MCP stdio diagnostic command unavailable")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), stdioDiagnosticTimeout)
-	defer cancel()
-	writer := newStdioDiagnosticWriter(stdioDiagnosticMaxOutput, cancel)
-	cmd := diagnosticCommand(ctx, old)
-	cmd.Stdout = writer
-	cmd.Stderr = writer
-	err := cmd.Run()
-	if writer.Exceeded() {
-		return fmt.Errorf("%w: %s", writer.LimitError(), sanitizeStdioDiagnosticPrefix(writer.Bytes()))
-	}
-	if err == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return nil
-	}
-	return fmt.Errorf("%w: %s", err, sanitizeStdioDiagnosticPrefix(writer.Bytes()))
+	return string(out)
 }

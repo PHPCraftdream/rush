@@ -3,8 +3,10 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"charm.land/fantasy"
@@ -113,4 +115,37 @@ func TestMCPToolInfoInlinesSchemaRefs(t *testing.T) {
 	original, err := json.Marshal(schema["properties"])
 	require.NoError(t, err)
 	require.Contains(t, string(original), "#/$defs/User", "the server schema must not be changed")
+}
+
+func TestMCPStructuredOnlyReplyReachesModel(t *testing.T) {
+	server := modelmcp.NewServer(&modelmcp.Implementation{Name: "structured"}, nil)
+	server.AddTool(&modelmcp.Tool{Name: "call", InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *modelmcp.CallToolRequest) (*modelmcp.CallToolResult, error) {
+			return &modelmcp.CallToolResult{StructuredContent: map[string]any{"answer": 42}}, nil
+		})
+	httpServer := httptest.NewServer(modelmcp.NewStreamableHTTPHandler(func(*http.Request) *modelmcp.Server { return server }, nil))
+	defer httpServer.Close()
+	owner, err := mcp.AcquireStandalone()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	cfg := config.NewLibraryStore(&config.Config{MCP: config.MCPs{"structured": {Type: config.MCPHttp, URL: httpServer.URL}}}, "")
+	owner.Initialize(context.Background(), nil, cfg, false)
+	require.NoError(t, owner.WaitForInit(context.Background()))
+
+	result, err := owner.RunTool(t.Context(), cfg, "structured", "call", `{}`)
+	require.NoError(t, err)
+	require.Equal(t, "text", result.Type)
+	require.JSONEq(t, `{"answer":42}`, result.Content)
+
+	// The text also passes through output admission, which bounds its size.
+	ctx := mcp.WithTextAdmission(t.Context(), func(_ context.Context, render func(io.Writer) error, _ bool) (string, error) {
+		var text strings.Builder
+		if err := render(&text); err != nil {
+			return "", err
+		}
+		return "admitted " + text.String(), nil
+	})
+	result, err = owner.RunTool(ctx, cfg, "structured", "call", `{}`)
+	require.NoError(t, err)
+	require.Equal(t, `admitted {"answer":42}`, result.Content)
 }
