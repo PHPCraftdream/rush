@@ -448,8 +448,7 @@ func FSGrepSearchContext(ctx context.Context, pattern, rootPath, include string,
 	if err == nil {
 		return nil
 	}
-	// A given-up caller must not trigger the heavier walk (same rule as
-	// grep.go's searchFiles).
+	// A given-up caller must not trigger the heavier walk.
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
@@ -506,8 +505,8 @@ func searchWithRipgrepContext(ctx context.Context, pattern, rootPath, include st
 // tests can run a real rg binary (resolved via exec.LookPath, bypassing
 // the toolcore.GetRg testing guard) through the identical start/parse/drain/wait
 // sequence. Early stops — budget spent or a scan error — drain the pipe
-// before Wait, per os/exec's contract (see searchWithRipgrep in
-// grep.go for the deadlock this prevents).
+// before Wait, per os/exec's contract (see searchWithRipgrepCommand in
+// toolcore/safe.go for the deadlock this prevents).
 // RunRipgrepContextSearch consumes and validates a ripgrep JSON context stream.
 func RunRipgrepContextSearch(ctx context.Context, cmd *exec.Cmd, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
 	stdout, err := cmd.StdoutPipe()
@@ -621,9 +620,8 @@ func ParseRipgrepContextStream(r io.Reader, files map[string]*FSGrepFileHits, bu
 	return nil
 }
 
-// searchFilesWithRegexContext walks rootPath with the same skip rules as
-// the legacy searchFilesWithRegex (ignore files, hidden files, include
-// glob, text-file detection) and scans every file with the radius-aware
+// searchFilesWithRegexContext walks rootPath, skipping ignored, hidden,
+// non-included and non-text files, and scans every file with the radius-aware
 // scanner, filling the shared collectors until the budget is spent.
 func searchFilesWithRegexContext(ctx context.Context, pattern, rootPath, include string, contextLines int, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
 	regex, err := toolcore.SearchRegex(pattern)
@@ -722,7 +720,7 @@ func ScanFSGrepReader(ctx context.Context, source io.Reader, regex *regexp.Regex
 		truncated, rerr := toolcore.ReadBoundedLine(ctx, reader, &lineBuf, toolcore.MaxFallbackLineBytes)
 		lineNum++
 		// A non-EOF error means lineBuf holds a partial line that must
-		// not be matched (see fileMatches in grep.go); EOF with an empty
+		// not be matched (see fileMatchesReader in grep.go); EOF with an empty
 		// buffer is the clean end of a newline-terminated file.
 		if rerr != nil && rerr != io.EOF {
 			return rerr

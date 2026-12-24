@@ -1,4 +1,4 @@
-// Regex-fallback engine tests for the grep tool: fileMatches/readBoundedLine
+// Line-scanner tests for the grep tool: fileMatchesFS/readBoundedLine
 // callbacks, oversized-line truncation, cancellation, phantom-line edges,
 // and the scan-then-drain-then-Wait pipe contract with a real rg process.
 
@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -24,9 +23,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestFileMatchesCallbackStopsEarly verifies fileMatches stops reading the file
+// scanFile runs fileMatchesFS on a file on disk.
+func scanFile(ctx context.Context, path string, re *regexp.Regexp, onMatch func(lineMatch) bool) error {
+	return fileMatchesFS(ctx, os.DirFS(filepath.Dir(path)), filepath.Base(path), re, onMatch)
+}
+
+// TestFileMatchesCallbackStopsEarly verifies the scanner stops reading the file
 // immediately when the callback returns false, rather than scanning the entire
-// file. This tests the regex fallback path (no ripgrep dependency).
+// file.
 func TestFileMatchesCallbackStopsEarly(t *testing.T) {
 	t.Parallel()
 	tempDir := t.TempDir()
@@ -41,7 +45,7 @@ func TestFileMatchesCallbackStopsEarly(t *testing.T) {
 
 	re := regexp.MustCompile("match")
 	callCount := 0
-	err := fileMatches(t.Context(), path, re, func(lm lineMatch) bool {
+	err := scanFile(t.Context(), path, re, func(lm lineMatch) bool {
 		callCount++
 		return false // stop immediately after first match
 	})
@@ -62,7 +66,7 @@ func TestFileMatchesCallbackCollectsAll(t *testing.T) {
 
 	re := regexp.MustCompile("match")
 	var collected []lineMatch
-	err := fileMatches(t.Context(), path, re, func(lm lineMatch) bool {
+	err := scanFile(t.Context(), path, re, func(lm lineMatch) bool {
 		collected = append(collected, lm)
 		return true
 	})
@@ -75,7 +79,7 @@ func TestFileMatchesCallbackCollectsAll(t *testing.T) {
 
 // TestScanThenWaitPattern_DrainsOnScanErrorInsteadOfHanging is a regression
 // test for a deadlock confirmed by direct reproduction against the exact
-// scan-then-Wait shape searchWithRipgrep uses.
+// scan-then-Wait shape searchWithRipgrepCommand uses.
 //
 // rg --json emits one JSON object per line, and that line embeds the ENTIRE
 // matched source line. A single matched line long enough to exceed the
@@ -89,23 +93,14 @@ func TestFileMatchesCallbackCollectsAll(t *testing.T) {
 // reproduction of this exact pattern (scan loop, then bare cmd.Wait() with
 // no drain-on-error): Wait() hung indefinitely (well past an 8s timeout)
 // against a real `rg --json` invocation over a ~6 MiB single-line file.
-// searchWithRipgrep's fix drains the pipe (io.Copy to io.Discard) when
+// The fix drains the pipe (io.Copy to io.Discard) when
 // scanner.Err() is non-nil, before calling Wait — this test proves that
 // exact pattern is deadlock-free using the SAME real `rg` binary and the
 // SAME oversized-line scenario.
 //
-// This test does NOT call searchWithRipgrep directly: getRgSearchCmd goes
-// through GetRg(), which is a sync.OnceValue that unconditionally returns
-// "" whenever testing.Testing() is true (see rg.go) — a pre-existing,
-// deliberate test-time guard that means searchWithRipgrep can never
-// actually invoke a real rg process under `go test`, by design. Bypassing
-// that package-wide memoized guard just for this one test would be a
-// larger, riskier change than the deadlock fix itself, so this test
-// exercises the identical scan-then-drain-then-Wait sequence standalone
-// against a real rg process resolved via exec.LookPath, which is exactly
-// what triggers and then resolves the deadlock — the file-format/JSON
-// parsing differences between this and searchWithRipgrep are immaterial to
-// what's being proven (the pipe-draining contract).
+// GetRg() returns "" under testing.Testing(), so this test runs the identical
+// scan-then-drain-then-Wait sequence standalone against a real rg process
+// resolved via exec.LookPath.
 func TestScanThenWaitPattern_DrainsOnScanErrorInsteadOfHanging(t *testing.T) {
 	t.Parallel()
 	rgPath, lookErr := exec.LookPath("rg")
@@ -169,38 +164,6 @@ func TestScanThenWaitPattern_DrainsOnScanErrorInsteadOfHanging(t *testing.T) {
 	})
 }
 
-// TestSearchFilesCancelledContextSkipsFallback verifies that when the context
-// is already cancelled before SearchFiles is called, the regex fallback walk is
-// NOT launched: the ripgrep "not found" error is returned as-is rather than the
-// walk running and surfacing context.Canceled.
-func TestSearchFilesCancelledContextSkipsFallback(t *testing.T) {
-	t.Parallel()
-	// A tree large enough that a full fallback walk would be observably slow.
-	tempDir := t.TempDir()
-	for i := range 4000 {
-		p := filepath.Join(tempDir, fmt.Sprintf("d%d", i/100), fmt.Sprintf("f%d.txt", i))
-		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
-		require.NoError(t, os.WriteFile(p, []byte("needle line\n"), 0o644))
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // cancelled before the call
-
-	start := time.Now()
-	matches, truncated, err := SearchFiles(ctx, "needle", tempDir, "", 100)
-	elapsed := time.Since(start)
-
-	require.Error(t, err)
-	// The guard short-circuits: the ripgrep "not found" error is returned
-	// as-is. Had the fallback run, it would surface context.Canceled instead.
-	require.False(t, errors.Is(err, context.Canceled), "fallback must not run, got %v", err)
-	require.False(t, errors.Is(err, context.DeadlineExceeded), "fallback must not run, got %v", err)
-	require.Contains(t, err.Error(), "ripgrep", "the ripgrep error must be returned directly, proving the fallback was skipped")
-	require.Empty(t, matches)
-	require.False(t, truncated)
-	t.Logf("cancelled SearchFiles returned in %s (err=%v)", elapsed, err)
-}
-
 // TestFileMatchesBoundedLineTruncatesHugeLine verifies that a single line with
 // no newline, several MiB long, does not force an unbounded allocation: it is
 // truncated to the cap, marked, and matched without crashing or hanging.
@@ -219,7 +182,7 @@ func TestFileMatchesBoundedLineTruncatesHugeLine(t *testing.T) {
 
 	re := regexp.MustCompile("NEEDLE")
 	var got []lineMatch
-	require.NoError(t, fileMatches(t.Context(), path, re, func(lm lineMatch) bool {
+	require.NoError(t, scanFile(t.Context(), path, re, func(lm lineMatch) bool {
 		got = append(got, lm)
 		return true
 	}))
@@ -252,7 +215,7 @@ func TestFileMatchesBoundedLineContinuesAfterTruncation(t *testing.T) {
 
 	re := regexp.MustCompile("NEEDLE")
 	var got []lineMatch
-	require.NoError(t, fileMatches(t.Context(), path, re, func(lm lineMatch) bool {
+	require.NoError(t, scanFile(t.Context(), path, re, func(lm lineMatch) bool {
 		got = append(got, lm)
 		return true
 	}))
@@ -264,84 +227,9 @@ func TestFileMatchesBoundedLineContinuesAfterTruncation(t *testing.T) {
 	require.Equal(t, "NEEDLE on a short line", got[1].lineText)
 }
 
-// TestSearchFilesWithRegexRespectsMidWalkCancellation verifies that cancelling
-// the context while the fallback walk is in progress aborts it promptly
-// (surfacing context.Canceled) instead of grinding through the whole tree. The
-// searched pattern does NOT match the file content, so the 200-match cap never
-// triggers an early stop. The cancellation barrier below supplies the
-// in-progress event directly.
-func TestSearchFilesWithRegexRespectsMidWalkCancellation(t *testing.T) {
-	tempDir := t.TempDir()
-	const files = 400
-	content := "filler line\n"
-	for i := range files {
-		p := filepath.Join(tempDir, fmt.Sprintf("d%d", i/100), fmt.Sprintf("f%d.txt", i))
-		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
-		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
-	}
-	const missingPattern = "ZZQ_NO_SUCH_NEEDLE_ZZQ"
-
-	// Warm-up: an untimed, discarded walk so the OS file cache (and any
-	// on-access antivirus scan) has already touched every file once. The
-	// first walk over 4000 freshly-written files can be measurably slower
-	// than every subsequent one -- observed on a Windows CI runner, where
-	// a cold walk took 2.1s but the very next (still-cold-baseline'd, but
-	// now-warm) walk finished well under fullElapsed/4 before the
-	// cancellation below ever fired, so the test raced itself into "no
-	// error" instead of exercising cancellation at all. Warming the cache
-	// before measuring the baseline keeps the baseline and the cancelled
-	// walk under comparable conditions.
-	_, warmErr := searchFilesWithRegex(context.Background(), missingPattern, tempDir, "")
-	require.NoError(t, warmErr)
-
-	// Baseline: a full, uninterrupted (now warm-cache) walk over the whole
-	// tree.
-	fullStart := time.Now()
-	_, fullErr := searchFilesWithRegex(context.Background(), missingPattern, tempDir, "")
-	fullElapsed := time.Since(fullStart)
-	require.NoError(t, fullErr)
-	t.Logf("full walk of %d files took %s", files, fullElapsed)
-
-	// Cancel at an observed walk event rather than deriving a delay from a
-	// measured baseline. The hook blocks the first file callback, so the
-	// cancellation ordering is independent of cache and scheduler speed.
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	hook := func(string) {
-		once.Do(func() {
-			close(entered)
-			<-release
-		})
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	ctx = context.WithValue(ctx, regexWalkHookKey{}, hook)
-	t.Cleanup(cancel)
-	done := make(chan error, 1)
-	go func() {
-		_, err := searchFilesWithRegex(ctx, missingPattern, tempDir, "")
-		done <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("regex walk did not reach the cancellation barrier")
-	}
-	cancel()
-	close(release)
-
-	select {
-	case err := <-done:
-		require.Error(t, err)
-		require.True(t, errors.Is(err, context.Canceled), "expected context.Canceled, got %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("searchFilesWithRegex did not return within 5s after cancellation")
-	}
-}
-
-// TestFileMatchesHonoursDeadlineMidHugeLine proves the regex fallback aborts a
+// TestFileMatchesHonoursDeadlineMidHugeLine proves the scanner aborts a
 // single multi-MiB line (no '\n') promptly when the context deadline passes,
-// rather than reading the whole line and returning nil. fileMatches checks ctx
+// rather than reading the whole line and returning nil. fileMatchesFS checks ctx
 // only between lines, so with one line that check never fires — the fix lives
 // inside readBoundedLine. Timing is measured relative to a full-read baseline
 // on this machine, so the assertion is machine-independent.
@@ -359,7 +247,7 @@ func TestFileMatchesHonoursDeadlineMidHugeLine(t *testing.T) {
 	// a since-warmed file cache lets the second read finish comfortably
 	// inside it, returning nil instead of context.DeadlineExceeded. Both
 	// are measurement noise, not a production regression -- a REAL
-	// regression (fileMatches never honouring the deadline) fails
+	// regression (fileMatchesFS never honouring the deadline) fails
 	// identically on every attempt, so a bounded retry cannot mask it,
 	// same philosophy as the "known rare Windows flakiness" retry already
 	// accepted in .githooks/pre-push.
@@ -382,7 +270,7 @@ func fileMatchesHonoursDeadlineMidHugeLineAttempt(t *testing.T, attempt, attempt
 
 	// A single line, no newline, several MiB. The pattern never matches, so
 	// the entire line is scanned (capped at maxFallbackLineBytes, then bytes
-	// discarded) before fileMatches can move on.
+	// discarded) before fileMatchesFS can move on.
 	huge := strings.Repeat("x", 16*1024*1024) // 16 MiB
 	path := filepath.Join(tempDir, "huge.txt")
 	require.NoError(t, os.WriteFile(path, []byte(huge), 0o644))
@@ -391,7 +279,7 @@ func fileMatchesHonoursDeadlineMidHugeLineAttempt(t *testing.T, attempt, attempt
 
 	// Baseline: an uninterrupted full read of the single huge line.
 	fullStart := time.Now()
-	require.NoError(t, fileMatches(context.Background(), path, re, func(lineMatch) bool { return true }))
+	require.NoError(t, scanFile(context.Background(), path, re, func(lineMatch) bool { return true }))
 	fullElapsed := time.Since(fullStart)
 	t.Logf("attempt %d/%d: full read of 16 MiB single-line file took %s", attempt, attempts, fullElapsed)
 
@@ -406,7 +294,7 @@ func fileMatchesHonoursDeadlineMidHugeLineAttempt(t *testing.T, attempt, attempt
 	done := make(chan error, 1)
 	start := time.Now()
 	go func() {
-		done <- fileMatches(ctx, path, re, func(lineMatch) bool { return true })
+		done <- scanFile(ctx, path, re, func(lineMatch) bool { return true })
 	}()
 
 	select {
@@ -420,13 +308,13 @@ func fileMatchesHonoursDeadlineMidHugeLineAttempt(t *testing.T, attempt, attempt
 		}
 		require.Error(t, err)
 		require.ErrorIs(t, err, context.DeadlineExceeded,
-			"fileMatches must honour the deadline mid-line, got %v", err)
+			"fileMatchesFS must honour the deadline mid-line, got %v", err)
 		require.Less(t, elapsed, fullElapsed,
-			"fileMatches should abort near the deadline (%s), not after a full read (%s)", deadline, fullElapsed)
+			"fileMatchesFS should abort near the deadline (%s), not after a full read (%s)", deadline, fullElapsed)
 		t.Logf("attempt %d/%d: aborted %s after start (deadline %s, full read %s)", attempt, attempts, elapsed, deadline, fullElapsed)
 		return true
 	case <-time.After(10 * time.Second):
-		t.Fatal("fileMatches did not return within 10s")
+		t.Fatal("fileMatchesFS did not return within 10s")
 		return true // unreachable, t.Fatal stops the goroutine
 	}
 }
@@ -449,7 +337,7 @@ func (r *slowEndlessLineReader) Read(p []byte) (int, error) {
 // TestReadBoundedLineHonoursContextCancellation proves readBoundedLine reacts
 // to a cancelled context mid-line (every ~64 KiB) rather than only between
 // lines. Against a single pathological line with no newline — which never lets
-// fileMatches' per-line check fire — the in-line cadence is the only thing
+// fileMatchesFS's per-line check fire — the in-line cadence is the only thing
 // that bounds cancellation latency.
 func TestReadBoundedLineHonoursContextCancellation(t *testing.T) {
 	t.Parallel()
@@ -484,9 +372,9 @@ func TestReadBoundedLineHonoursContextCancellation(t *testing.T) {
 
 // TestFileMatchesDoesNotReportSpuriousMatchOnCancelledPartialLine proves that
 // when readBoundedLine surfaces a non-EOF error (context cancellation fired
-// mid-line by its in-line ~64 KiB cadence, see #135), fileMatches must not
+// mid-line by its in-line ~64 KiB cadence, see #135), fileMatchesFS must not
 // call onMatch against the partial line buffered so far — even when a real
-// pattern match sits in the bytes already read. Before the fix, fileMatches
+// pattern match sits in the bytes already read. Before the fix, the scanner
 // ran pattern.FindStringIndex on the partial line before checking rerr, so a
 // match in the already-read prefix of a huge, never-terminated line was
 // reported right before the cancellation error was returned.
@@ -512,13 +400,13 @@ func TestFileMatchesDoesNotReportSpuriousMatchOnCancelledPartialLine(t *testing.
 
 	// Sanity check: an uncancelled read must find the needle for real.
 	var baselineCalls int
-	require.NoError(t, fileMatches(context.Background(), path, re, func(lineMatch) bool {
+	require.NoError(t, scanFile(context.Background(), path, re, func(lineMatch) bool {
 		baselineCalls++
 		return true
 	}))
 	require.Equal(t, 1, baselineCalls, "sanity check: the needle must be a real, findable match")
 
-	// Cancel BEFORE calling fileMatches, rather than racing a timer against
+	// Cancel BEFORE calling fileMatchesFS, rather than racing a timer against
 	// the read: readBoundedLine checks ctx.Err() every 64 KiB, and the
 	// needle sits in the first bytes of a line with 256 KiB of filler behind
 	// it, so the already-cancelled context is guaranteed to be observed at
@@ -529,7 +417,7 @@ func TestFileMatchesDoesNotReportSpuriousMatchOnCancelledPartialLine(t *testing.
 	var onMatchCalls int
 	done := make(chan error, 1)
 	go func() {
-		done <- fileMatches(ctx, path, re, func(lineMatch) bool {
+		done <- scanFile(ctx, path, re, func(lineMatch) bool {
 			onMatchCalls++
 			return true
 		})
@@ -539,12 +427,12 @@ func TestFileMatchesDoesNotReportSpuriousMatchOnCancelledPartialLine(t *testing.
 	case err := <-done:
 		require.Error(t, err)
 		require.ErrorIs(t, err, context.Canceled,
-			"fileMatches must surface the cancellation error, got %v", err)
+			"fileMatchesFS must surface the cancellation error, got %v", err)
 		require.Equal(t, 0, onMatchCalls,
 			"a match found only in a partial, not-fully-read line must not reach onMatch "+
 				"when the read was aborted by context cancellation")
 	case <-time.After(10 * time.Second):
-		t.Fatal("fileMatches did not return within 10s of the cancelled context")
+		t.Fatal("fileMatchesFS did not return within 10s of the cancelled context")
 	}
 }
 
@@ -576,7 +464,7 @@ func TestFileMatchesTrailingNewlineDoesNotProduceEmptyPhantomLine(t *testing.T) 
 	re := regexp.MustCompile("a*")
 
 	var lines []int
-	require.NoError(t, fileMatches(t.Context(), path, re, func(lm lineMatch) bool {
+	require.NoError(t, scanFile(t.Context(), path, re, func(lm lineMatch) bool {
 		lines = append(lines, lm.lineNum)
 		return true
 	}))
@@ -589,7 +477,7 @@ func TestFileMatchesTrailingNewlineDoesNotProduceEmptyPhantomLine(t *testing.T) 
 // TestFileMatchesEmptyFileReportsNoMatches is a related edge case: a
 // completely empty file (0 bytes) must report zero matches even for a
 // pattern that matches the empty string, since there are no lines at all -
-// not even one. Before the fix, the single fileMatches iteration would see
+// not even one. Before the fix, the single fileMatchesFS iteration would see
 // io.EOF with an empty lineBuf and still call FindStringIndex against "",
 // reporting a phantom line 1.
 func TestFileMatchesEmptyFileReportsNoMatches(t *testing.T) {
@@ -602,7 +490,7 @@ func TestFileMatchesEmptyFileReportsNoMatches(t *testing.T) {
 	re := regexp.MustCompile("a*")
 
 	var calls int
-	require.NoError(t, fileMatches(t.Context(), path, re, func(lineMatch) bool {
+	require.NoError(t, scanFile(t.Context(), path, re, func(lineMatch) bool {
 		calls++
 		return true
 	}))
