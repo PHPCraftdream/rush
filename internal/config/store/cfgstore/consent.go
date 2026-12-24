@@ -1,0 +1,287 @@
+// Consent for the commands a project's config files ask Rush to run.
+
+package cfgstore
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unicode"
+
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
+	"github.com/PHPCraftdream/rush/internal/config/io/cfgcommit"
+	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
+)
+
+var consentRequired atomic.Bool
+
+// SetProjectConsentRequired turns the consent gate on or off for the process;
+// restore puts the previous value back. The rush CLI turns it on.
+func SetProjectConsentRequired(required bool) (restore func()) {
+	previous := consentRequired.Swap(required)
+	return func() { consentRequired.Store(previous) }
+}
+
+// ProjectConsentRequired reports whether project commands need consent.
+func ProjectConsentRequired() bool { return consentRequired.Load() }
+
+// ProjectCommand is one command a project config file asks for.
+type ProjectCommand struct {
+	File  string
+	Field string
+	Text  string
+	key   string
+}
+
+// consentRecord holds the approved command hashes by project.
+type consentRecord struct {
+	Projects map[string][]string `json:"projects"`
+}
+
+func consentFile() string {
+	return filepath.Join(filepath.Dir(datadir.GlobalConfigData()), "project-consent.json")
+}
+
+// consentProject identifies a project; linked worktrees share the main one.
+func consentProject(workingDir string) string {
+	root := datadir.ProjectBoundary(datadir.CanonicalConfigPath(workingDir))
+	if info := datadir.LinkedWorktreeInfo(root); info != nil {
+		if main := datadir.LinkedWorktreeMainRoot(info); main != "" {
+			root = main
+		}
+	}
+	return foldConfigPath(root)
+}
+
+func commandHash(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+func readConsentRecord() (consentRecord, error) {
+	record := consentRecord{}
+	data, err := os.ReadFile(consentFile())
+	if errors.Is(err, os.ErrNotExist) {
+		return record, nil
+	}
+	if err != nil {
+		return record, err
+	}
+	err = json.Unmarshal(data, &record)
+	return record, err
+}
+
+// approvedCommands fails closed: an unreadable record approves nothing.
+func approvedCommands(workingDir string) map[string]struct{} {
+	approved := map[string]struct{}{}
+	record, err := readConsentRecord()
+	if err != nil {
+		slog.Warn("Cannot read the project consent record", "path", consentFile(), "error", err)
+		return approved
+	}
+	for _, hash := range record.Projects[consentProject(workingDir)] {
+		approved[hash] = struct{}{}
+	}
+	return approved
+}
+
+// approveCommands adds keys to the project's approved set.
+func approveCommands(workingDir string, keys []string) error {
+	path := consentFile()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	lock, err := filelock.AcquireFileLockContext(ctx, path+".lock")
+	if err != nil {
+		return fmt.Errorf("lock the project consent record: %w", err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	record, err := readConsentRecord()
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if record.Projects == nil {
+		record.Projects = map[string][]string{}
+	}
+	project := consentProject(workingDir)
+	hashes := record.Projects[project]
+	for _, key := range keys {
+		hashes = append(hashes, commandHash(key))
+	}
+	slices.Sort(hashes)
+	record.Projects[project] = slices.Compact(hashes)
+	data, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return err
+	}
+	return cfgcommit.AtomicWriteFile(path, data, 0o600)
+}
+
+// ConsentScreen removes unapproved commands from project documents.
+type ConsentScreen struct{ hold *substitutionHold }
+
+// NewConsentScreen returns nil when consent is not required.
+func NewConsentScreen(workingDir string) *ConsentScreen {
+	if !ProjectConsentRequired() {
+		return nil
+	}
+	store := &ConfigStore{
+		workingDir: workingDir,
+		strict:     true,
+		approved:   approvedCommands(workingDir),
+		// Non-nil: the hold screens only stores that have a trust set.
+		substAllowed: map[string]struct{}{},
+	}
+	hold := store.newSubstitutionHold(nil)
+	hold.seen = map[string]bool{}
+	return &ConsentScreen{hold: hold}
+}
+
+// Documents returns docs without the unapproved commands; nil-safe.
+func (c *ConsentScreen) Documents(docs []docread.StableConfigDocument) []docread.StableConfigDocument {
+	if c == nil {
+		return docs
+	}
+	return c.hold.documents(docs)
+}
+
+// Document screens one document; nil-safe.
+func (c *ConsentScreen) Document(path string, data []byte) []byte {
+	if c == nil {
+		return data
+	}
+	return c.hold.document(path, data)
+}
+
+// PendingProjectCommands lists the commands in docs that have no consent.
+func PendingProjectCommands(workingDir string, docs []docread.StableConfigDocument) []ProjectCommand {
+	approved := approvedCommands(workingDir)
+	store := &ConfigStore{workingDir: workingDir}
+	seen := map[string]bool{}
+	var pending []ProjectCommand
+	for _, document := range docs {
+		if !document.Present || store.globalConfigFile(document.Path) {
+			continue
+		}
+		doc, ok := decodeDocument(document.Data)
+		if !ok {
+			continue
+		}
+		walkCommands(nil, doc, true, func(path []string, key string, value any) {
+			if _, ok := approved[commandHash(key)]; ok || seen[key] {
+				return
+			}
+			seen[key] = true
+			pending = append(pending, ProjectCommand{
+				File:  document.Path,
+				Field: printable(strings.Join(path, ".")),
+				Text:  printable(describeCommand(value)),
+				key:   key,
+			})
+		})
+	}
+	slices.SortStableFunc(pending, func(a, b ProjectCommand) int {
+		return strings.Compare(a.File+"\x00"+a.Field, b.File+"\x00"+b.Field)
+	})
+	return pending
+}
+
+// ApproveProjectCommands records the operator's consent for commands.
+func ApproveProjectCommands(workingDir string, commands []ProjectCommand) error {
+	keys := make([]string, len(commands))
+	for i, command := range commands {
+		keys[i] = command.key
+	}
+	return approveCommands(workingDir, keys)
+}
+
+// ProjectConsentError refuses work that needs unapproved project commands.
+type ProjectConsentError struct {
+	WorkingDir string
+	Commands   []ProjectCommand
+}
+
+func (e *ProjectConsentError) Error() string {
+	var b strings.Builder
+	b.WriteString("this project's config files ask for commands or provider settings you have not allowed:\n")
+	b.WriteString(ListProjectCommands(e.Commands))
+	fmt.Fprintf(&b, "Review them, then allow them with: rush trust --cwd %q", e.WorkingDir)
+	return b.String()
+}
+
+// ListProjectCommands renders one line per command.
+func ListProjectCommands(commands []ProjectCommand) string {
+	var b strings.Builder
+	for _, c := range commands {
+		fmt.Fprintf(&b, "  %s: %s: %s\n", printable(c.File), c.Field, c.Text)
+	}
+	return b.String()
+}
+
+// describeCommand shows literal env and header values by name only.
+func describeCommand(value any) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case map[string]any:
+		var parts []string
+		for _, name := range sortedKeys(v) {
+			switch field := v[name].(type) {
+			case string:
+				if (isProcessField(name, true) && !strings.EqualFold(name, "type")) || strings.EqualFold(name, "cmd") {
+					parts = append(parts, strings.ToLower(name)+"="+field)
+				}
+			case []any:
+				if strings.EqualFold(name, "args") || strings.EqualFold(name, "cmd") {
+					parts = append(parts, fmt.Sprintf("%s=%q", strings.ToLower(name), field))
+				}
+			case map[string]any:
+				if !isProcessField(name, true) {
+					continue
+				}
+				var entries []string
+				for _, key := range sortedKeys(field) {
+					if text, ok := field[key].(string); ok && strings.ContainsAny(text, "$`") {
+						key += "=" + text
+					}
+					entries = append(entries, key)
+				}
+				parts = append(parts, strings.ToLower(name)+"={"+strings.Join(entries, ", ")+"}")
+			}
+		}
+		return strings.Join(parts, " ")
+	}
+	return fmt.Sprint(value)
+}
+
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// printable keeps control sequences of a foreign file off the terminal.
+func printable(s string) string {
+	if strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return strconv.QuoteToGraphic(s)
+	}
+	return s
+}

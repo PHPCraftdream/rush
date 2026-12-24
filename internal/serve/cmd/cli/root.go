@@ -55,6 +55,7 @@ import (
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:          "rush",
+		Annotations:  map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentAsk},
 		Short:        "Run the Rush coding agent with a browser-based UI",
 		SilenceUsage: true,
 		Long: `Rush is an AI coding assistant. Running ` + "`rush`" + ` (or ` + "`rush web`" + `)
@@ -218,9 +219,10 @@ rush claude-init --global
 
 	// Build a fresh web command per root construction (fresh-tree contract; former cmd/web.go, design §2.2 row 162).
 	web := &cobra.Command{
-		Use:   "web",
-		Args:  cobra.NoArgs,
-		Short: "Start the Rush web UI (same as running 'rush' with no subcommand)",
+		Use:         "web",
+		Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentAsk},
+		Args:        cobra.NoArgs,
+		Short:       "Start the Rush web UI (same as running 'rush' with no subcommand)",
 		Long: `Start the Rush web UI.
 
 Launches an HTTP server with a React UI and a WebSocket endpoint for
@@ -270,6 +272,7 @@ authenticate — it is never transmitted as part of the URL.
 		settingsctl.NewUnlockCmd(),
 		run.NewRunCmd(),
 		settingsctl.NewDirsCmd(),
+		settingsctl.NewTrustCmd(),
 		reports.NewProjectsCmd(),
 		settingsctl.NewUpdateProvidersCmd(),
 		diag.NewLogsCmd(),

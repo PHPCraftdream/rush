@@ -408,7 +408,7 @@ func (s *Store) mutateMCPWithMode(operation string, scope Scope, oldName, newNam
 func (s *Store) approveMCPFields(files *LockedFiles, path, name string, keys []string) {
 	for _, key := range keys {
 		switch key {
-		case "type", "command", "args", "env":
+		case "type", "command", "args", "env", "url", "headers":
 			s.port.ApproveMCPEntry(files.MCPData(path), name)
 			return
 		}
