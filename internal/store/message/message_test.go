@@ -21,15 +21,46 @@ import (
 
 func TestMain(m *testing.M) { testguard.Main(m) }
 
+// testSessionIDs are the sessions this package's tests write messages into.
+var testSessionIDs = []string{
+	"child", "legacy-stamp-session", "owner", "p469-coverage", "p469-empty",
+	"p469-historical-zero", "p469-null-dilution", "p469-session",
+	"p469-zero-cache", "parent", "s1", "s2", "sess", "sess-a", "sess-b",
+	"stamp-session", "summary-timestamp", "test-api-origin-session",
+	"test-origin-default-session", "test-origin-session", "test-session-123",
+	"test-session-auto-resumed", "test-session-bg-job-notice",
+	"test-session-checkpoint-edit", "test-session-checkpoint-fence",
+	"test-session-checkpoint-same-gen", "test-session-checkpoint-terminal",
+	"test-session-concurrent-snapshot", "test-session-delete-finished",
+	"test-session-delete-nofinish", "test-session-delete-partial",
+	"test-session-delete-session-empty",
+	"test-session-delete-session-unfinished", "test-session-delete-summary",
+	"test-session-delete-user", "test-session-force-delete",
+	"test-session-force-delete-partial", "test-session-list",
+	"test-session-mustdeliver", "test-session-nil-reader-fallback",
+	"test-session-nonpositive-limit", "test-session-paging-no-gaps",
+	"test-session-partial-checkpoint",
+	"test-session-single-call-consistency",
+	"test-session-terminal-vs-deleted", "test-session-terminal-vs-existing",
+	"test-session-validation", "test-session-watermark-delete",
+	"test-session-watermark-force-delete",
+	"test-session-watermark-non-tail-delete", "test-session-watermark-order",
+	"test-session-watermark-ordering",
+}
+
 func newTestMessageDB(t *testing.T) (*sql.DB, *db.Queries) {
 	t.Helper()
-	// Foreign keys stay off: these tests write messages without session rows.
-	sqlDB, err := dbtest.Open(filepath.Join(t.TempDir(), "message.db"))
+	sqlDB, err := dbtest.OpenFK(filepath.Join(t.TempDir(), "message.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { sqlDB.Close() })
 	// One connection, as the production writer.
 	sqlDB.SetMaxOpenConns(1)
 	require.NoError(t, migrater.Migrate(context.Background(), sqlDB))
+	for _, id := range testSessionIDs {
+		_, err = sqlDB.ExecContext(context.Background(),
+			`INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, 0, 0)`, id, id)
+		require.NoError(t, err)
+	}
 
 	return sqlDB, db.New(sqlDB)
 }

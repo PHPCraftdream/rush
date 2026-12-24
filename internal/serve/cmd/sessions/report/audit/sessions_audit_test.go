@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,12 +31,13 @@ import (
 )
 
 // migrateAuditStore applies the production migrations over a one-connection
-// handle. The journal stays in rollback mode (no WAL), so a read leaves no
-// sidecar behind; production stores are in WAL mode.
+// handle, in WAL mode as production stores are.
 func migrateAuditStore(t *testing.T, db *sql.DB) {
 	t.Helper()
+	_, err := db.ExecContext(context.Background(), `PRAGMA journal_mode=WAL`)
+	require.NoError(t, err)
 	require.NoError(t, migrater.Migrate(context.Background(), db))
-	_, err := db.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+	_, err = db.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
 	require.NoError(t, err)
 }
 
@@ -148,11 +150,12 @@ func auditDirNames(t *testing.T, dir string) []string {
 // running it against a data directory changes NOTHING in it — not a byte of
 // the store file, not the file list (no -wal/-shm/journal/migrate.lock appears).
 //
-// Revert-check: with the fixture above the audit only ever reads, so the
-// assertions are also what makes a regression visible — the run is repeated
-// once to catch a write that a first pass merely left open, and the output
-// must still contain the seeded session (otherwise an empty run would pass
-// vacuously).
+// The store is a cleanly closed WAL database, where a plain mode=ro open
+// creates -wal and -shm. The run is repeated once to catch a write that a first
+// pass merely left open, and the output must still contain the seeded session
+// (otherwise an empty run would pass vacuously).
+//
+// Revert-check: `immutable := false` in auditReadStable.
 func TestSessionsAudit_IsStrictlyReadOnly(t *testing.T) {
 	isolateConfigEnvForTests(t)
 
@@ -161,6 +164,9 @@ func TestSessionsAudit_IsStrictlyReadOnly(t *testing.T) {
 
 	require.Equal(t, []string{storeBaseName()}, auditDirNames(t, dataDir),
 		"precondition: the fixture must leave a clean, sidecar-free database")
+	header, err := os.ReadFile(dbPath)
+	require.NoError(t, err)
+	require.Equal(t, []byte{2, 2}, header[18:20], "precondition: a WAL database")
 	beforeHash := auditFileSHA256(t, dbPath)
 
 	for pass := 1; pass <= 2; pass++ {
@@ -236,10 +242,6 @@ func seedAuditWALFixtureDB(t *testing.T, dataDir string) string {
 	})
 
 	migrateAuditStore(t, db)
-	// journal_mode must be set before the inserts for the data to land in
-	// the -wal rather than being checkpointed straight into the store file.
-	_, err = db.ExecContext(context.Background(), `PRAGMA journal_mode=WAL;`)
-	require.NoError(t, err)
 
 	now := timeNowUnix()
 	_, err = db.ExecContext(context.Background(), `INSERT INTO sessions (id, title, created_at, updated_at, message_count) VALUES
@@ -255,6 +257,74 @@ func seedAuditWALFixtureDB(t *testing.T, dataDir string) string {
 		t.Skipf("could not preserve a pending WAL on %s (%v); the sidecar-blocking mechanism is platform-specific", runtime.GOOS, err)
 	}
 	return dbPath
+}
+
+// TestAuditReadStable_RereadsWhenAWriterArrives: an immutable read ignores the
+// WAL, so one that a writer overlapped is repeated as an ordinary read.
+//
+// Revert-check: `return err` unconditionally after read in auditReadStable.
+func TestAuditReadStable_RereadsWhenAWriterArrives(t *testing.T) {
+	t.Parallel()
+
+	dbPath := seedAuditFixtureDB(t, t.TempDir())
+	var writer *sql.DB
+	t.Cleanup(func() {
+		if writer != nil {
+			_ = writer.Close()
+		}
+	})
+
+	var modes []bool
+	require.NoError(t, auditReadStable(dbPath, func(immutable bool) error {
+		modes = append(modes, immutable)
+		if writer != nil {
+			return nil
+		}
+		var err error
+		if writer, err = sql.Open("sqlite", dbPath); err != nil {
+			return err
+		}
+		_, err = writer.ExecContext(context.Background(), `UPDATE sessions SET title = 'renamed'`)
+		return err
+	}))
+	require.Equal(t, []bool{true, false}, modes)
+}
+
+// TestSessionsAudit_EqualTimesAreOrderedByID: updated_at has one-second
+// granularity, so ties are broken by id.
+//
+// Revert-check: drop ", id" from either ORDER BY in auditMatchSessions.
+func TestSessionsAudit_EqualTimesAreOrderedByID(t *testing.T) {
+	isolateConfigEnvForTests(t)
+
+	dataDir := t.TempDir()
+	db, err := sql.Open("sqlite", storepath.ActivePath(dataDir))
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	migrateAuditStore(t, db)
+	// Neither insertion order nor its reverse is the id order.
+	_, err = db.ExecContext(context.Background(), `INSERT INTO sessions (id, title, created_at, updated_at) VALUES
+		('tie-b', 'b', 100, 100), ('tie-c', 'c', 100, 100), ('tie-a', 'a', 100, 100)`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	stdout, stderr, err := runAuditCmd(t, "--data-dir", dataDir, "--all", "--json")
+	require.NoError(t, err, "stderr: %s", stderr)
+	var reports []auditDBReport
+	require.NoError(t, json.Unmarshal([]byte(stdout), &reports))
+	require.Len(t, reports, 1)
+	var ids []string
+	for _, row := range reports[0].Sessions {
+		ids = append(ids, row.ID)
+	}
+	require.Equal(t, []string{"tie-a", "tie-b", "tie-c"}, ids)
+
+	// The ambiguous-prefix list comes from the other query.
+	stdout, stderr, err = runAuditCmd(t, "--data-dir", dataDir, "tie-")
+	require.NoError(t, err, "stderr: %s", stderr)
+	a, b, c := strings.Index(stdout, "tie-a"), strings.Index(stdout, "tie-b"), strings.Index(stdout, "tie-c")
+	require.True(t, a >= 0 && a < b && b < c, "prefix matches must be listed by id:\n%s", stdout)
 }
 
 // holdAuditSidecars makes it impossible to delete the WAL sidecars for as
