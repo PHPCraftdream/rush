@@ -136,9 +136,7 @@ rush models state
 		}
 		defer a.Shutdown()
 
-		if a.Store().ModelsIntegrity() != nil {
-			modelatoms.WarnModelsEditedDirectly()
-		}
+		modelatoms.WarnModelsEditedDirectly(a.Store().ModelsIntegrity())
 
 		resolve := func(modelPart string) (string, string, bool, error) {
 			provider, modelID, known, rerr := a.ResolveModel(modelPart)

@@ -95,6 +95,53 @@ func TestF8GlobalLockRefusesUnauthorizedLockWhenOnlyLocalLockExists(t *testing.T
 	require.Equal(t, before, fileBytes(t, global))
 }
 
+func TestSettingsLockKeepsUnsignedProvidersAndMCPOnReload(t *testing.T) {
+	restore := cheapPasswordIterationsForTest()
+	defer restore()
+	pinKtavAutoMigrateOffForLegacyTest(t)
+	isolateAllGlobalConfigPaths(t)
+	t.Setenv("RUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	resetProviderState()
+	t.Cleanup(resetProviderState)
+	t.Cleanup(func() { SetProcessPassword("") })
+	work := t.TempDir()
+	write := func(path, data string) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+	}
+	global := func(host, mcp string) string {
+		return `{"providers":{"acme":{"type":"openai-compat","base_url":"http://` + host + `","api_key":"k","discover_models":false,` +
+			`"models":[{"id":"m1","name":"m1","context_window":1000,"default_max_tokens":500}]}},"mcp":{` + mcp + `}}`
+	}
+	project := filepath.Join(work, "rush.json")
+	write(GlobalConfig(), global("acme.example", ""))
+	write(project, `{"mcp":{"proj":{"type":"http","url":"http://proj.example"}}}`)
+	store, err := Load(work, "", false)
+	require.NoError(t, err)
+	SetProcessPassword("")
+	require.NoError(t, store.LockSettings(ScopeGlobal, "pw"))
+
+	write(GlobalConfig(), global("other.example", `"added":{"type":"stdio","command":"added-cmd"}`))
+	write(filepath.Join(work, ".mcp.json"), `{"mcpServers":{"ext":{"type":"http","url":"http://ext.example"}}}`)
+	require.NoError(t, os.Remove(project))
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+
+	provider, ok := store.Config().Providers.Get("acme")
+	require.True(t, ok)
+	require.Equal(t, "http://acme.example", provider.BaseURL)
+	require.NotContains(t, store.Config().MCP, "added")
+	require.NotContains(t, store.Config().MCP, "ext")
+	require.Equal(t, "http://proj.example", store.Config().MCP["proj"].URL)
+
+	require.NoError(t, store.UnlockSettings(ScopeGlobal, "pw"))
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	provider, _ = store.Config().Providers.Get("acme")
+	require.Equal(t, "http://other.example", provider.BaseURL)
+	require.Contains(t, store.Config().MCP, "added")
+	require.NotContains(t, store.Config().MCP, "proj")
+}
+
 func TestF8LocalLockRefusesMCPWorkspaceAndGlobalPersistence(t *testing.T) {
 	store, workspace := isolatedMCPConfigStore(t)
 	projectPath := filepath.Join(workspace, ".mcp.json")
