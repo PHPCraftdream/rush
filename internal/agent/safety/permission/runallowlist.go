@@ -282,19 +282,24 @@ func MatchBashCommand(patterns []string, command string) bool {
 			compiled = append(compiled, pattern)
 		}
 	}
-	return bashCommandAllowed(compiled, command)
+	// Lock matching only: it runs the literal argv, so escapes stay literal.
+	return matchBashPatterns(compiled, command, shell.ParseSimpleCommand)
 }
 
 // bashCommandAllowed reports whether cmd satisfies any of the compiled
 // patterns. An empty pattern list denies everything (restricted mode is
 // deny-by-default).
 func bashCommandAllowed(patterns []compiledBashPattern, cmd string) bool {
+	return matchBashPatterns(patterns, cmd, shell.ParseVerbatimCommand)
+}
+
+func matchBashPatterns(patterns []compiledBashPattern, cmd string, parse func(string) ([]string, bool)) bool {
 	command := strings.TrimSpace(cmd)
 	if command == "" {
 		return false
 	}
 	compound := shell.IsCompoundCommand(command)
-	_, simple := shell.ParseSimpleCommand(command)
+	_, simple := parse(command)
 	for _, p := range patterns {
 		switch p.kind {
 		case bashPatternPrefix:

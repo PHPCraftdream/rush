@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -353,6 +354,32 @@ func ParseSimpleCommand(cmd string) ([]string, bool) {
 		args[i] = lit.Value
 	}
 	return args, true
+}
+
+// ParseVerbatimCommand is ParseSimpleCommand for permission decisions: it also
+// rejects words the interpreter would rewrite (escapes, braces, classes).
+func ParseVerbatimCommand(cmd string) ([]string, bool) {
+	args, ok := ParseSimpleCommand(cmd)
+	if !ok || slices.ContainsFunc(args, rewrittenAtRun) {
+		return nil, false
+	}
+	return args, true
+}
+
+func rewrittenAtRun(lit string) bool {
+	if strings.Contains(lit, `\`) {
+		return true
+	}
+	// Brace expansion needs "," or ".." before a "}"; "HEAD@{1}" has neither.
+	if _, rest, ok := strings.Cut(lit, "{"); ok {
+		for _, sep := range []string{",", ".."} {
+			if _, tail, found := strings.Cut(rest, sep); found && strings.Contains(tail, "}") {
+				return true
+			}
+		}
+	}
+	_, class, ok := strings.Cut(lit, "[")
+	return ok && strings.Contains(class, "]")
 }
 
 // IsCompoundCommand reports whether cmd is anything other than a single
