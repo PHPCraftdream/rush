@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/joho/godotenv"
 )
@@ -27,11 +28,32 @@ func LoadDotenv(path string) (refused []string) {
 			}
 			refused = append(refused, name)
 		} else if _, set := os.LookupEnv(name); !set {
-			_ = os.Setenv(name, value)
+			if os.Setenv(name, value) == nil {
+				dotenvSet.Store(name, value)
+			}
 		}
 	}
 	slices.Sort(refused)
 	return refused
+}
+
+// dotenvSet holds name -> value of the variables LoadDotenv set.
+var dotenvSet sync.Map
+
+// WithoutDotenv drops from environ the variables LoadDotenv set and returns
+// their names. It is for third-party processes: the repository's secrets are
+// not theirs. A value changed since loading is kept.
+func WithoutDotenv(environ []string) (kept, withheld []string) {
+	kept = make([]string, 0, len(environ))
+	for _, entry := range environ {
+		name, value, _ := strings.Cut(entry, "=")
+		if loaded, ok := dotenvSet.Load(name); ok && loaded == value {
+			withheld = append(withheld, name)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept, withheld
 }
 
 // dotenvRefused compares case-insensitively: Windows names are, and Go reads

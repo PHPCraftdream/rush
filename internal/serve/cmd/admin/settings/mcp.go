@@ -578,13 +578,28 @@ func makeMCPListItem(id string, m config.MCPConfig) mcpListItem {
 		URL:           m.URL,
 		Disabled:      m.Disabled,
 		EnabledInCLI:  m.EnabledInCLI,
-		Env:           m.Env,
-		Headers:       m.Headers,
+		Env:           maskMCPValues(m.Env),
+		Headers:       maskMCPValues(m.Headers),
 		DisabledTools: m.DisabledTools,
 		EnabledTools:  m.EnabledTools,
 		Timeout:       m.Timeout,
 		Source:        string(m.Source),
 	}
+}
+
+// maskMCPValues masks env and header values like provider keys are masked.
+func maskMCPValues(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	masked := make(map[string]string, len(values))
+	for name, value := range values {
+		if value != "" {
+			value = cliout.MaskKey(value)
+		}
+		masked[name] = value
+	}
+	return masked
 }
 
 func writeMCPDisabledMutationMessage(w io.Writer, id string, scope config.Scope, disabled bool, result config.MCPMutationResult) {

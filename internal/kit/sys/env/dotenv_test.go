@@ -44,4 +44,12 @@ func TestLoadDotenv(t *testing.T) {
 	// Fails if LoadDotenv overwrites a variable of the real environment.
 	require.Equal(t, "real", os.Getenv(present))
 	require.Empty(t, LoadDotenv(filepath.Join(t.TempDir(), "absent")))
+
+	// Fails if WithoutDotenv stops matching name and value, or LoadDotenv
+	// records a variable it did not set.
+	kept, withheld := WithoutDotenv([]string{
+		ordinary + "=from-file", present + "=real", ordinary + "=changed", "OTHER=x",
+	})
+	require.Equal(t, []string{present + "=real", ordinary + "=changed", "OTHER=x"}, kept)
+	require.Equal(t, []string{ordinary}, withheld)
 }

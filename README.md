@@ -146,7 +146,7 @@ global root. NEVER copy an OAuth refresh token from the stable instance into the
 
 ## Protecting settings
 
-Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command. Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
+Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command. Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. The `RUSH_PASSWORD` environment variable does the same without putting the value on the command line; rush removes it from its own environment before it starts any child process, and an explicit `--password` wins over it. For provider keys, `--api-key -` reads the key from standard input. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
 
 When a command reports an unrecognized or legacy settings lock, it names the settings file that holds it: remove the `sync_rev` entry from that file by hand, then run `rush lock` again.
 
@@ -1549,6 +1549,11 @@ configuration locations or the network path (in any letter case): `RUSH_*`,
 `CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`,
 `APPDATA`, `LOCALAPPDATA`, `*_PROXY`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` and
 `NODE_TLS_REJECT_UNAUTHORIZED`. Set those in your shell or system environment.
+
+Stdio MCP servers are third-party programs, so they do not inherit the variables
+that came from `.env`. To pass one on, name it in the server's `env`, for
+example `"env": {"GITHUB_TOKEN": "$GITHUB_TOKEN"}`. CLI providers, hooks and
+shell commands still get the whole environment.
 
 That said, you can also set environment variables for preferred providers.
 Rows tagged `(catalog)` are supplied by fetched provider-catalog data
