@@ -564,6 +564,7 @@ sessions reap|--all||bool|false
 sessions reap|--dry-run||bool|false
 sessions reap|--idle-older-than||string|168h
 sessions reap|reap
+sessions reindex|reindex
 sessions reset|--force||bool|false
 sessions reset|reset <id>
 sessions show|--full||bool|false
