@@ -179,7 +179,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 		return err
 	}
 	externalPaths := docread.McpJSONCandidatePaths(s.workingDir)
-	cfg, loadedPaths, fingerprints, configDocuments, err := loadConfigCandidateStableForWorkingDir(configPaths, s.workingDir)
+	_, loadedPaths, fingerprints, configDocuments, err := loadConfigCandidateStableForWorkingDir(configPaths, s.workingDir)
 	if err != nil {
 		return fmt.Errorf("failed to reload config: %w", err)
 	}
@@ -193,6 +193,12 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	var dataDir string
 	if prev.config != nil && prev.config.Options != nil {
 		dataDir = prev.config.Options.DataDirectory
+	}
+	hold := s.newSubstitutionHold(prev.projectDocs)
+	screened, _, _ := docread.ConfigDocumentBytes(hold.documents(configDocuments))
+	cfg, err := loadFromBytes(screened)
+	if err != nil {
+		return fmt.Errorf("failed to reload config: %w", err)
 	}
 	setDefaults(cfg, s.workingDir, dataDir)
 
@@ -235,7 +241,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 			if !json.Valid(wsData) {
 				return fmt.Errorf("invalid JSON in config file %s", workspacePath)
 			}
-			merged, mergeErr := loadFromBytes([][]byte{mustMarshalConfig(cfg), wsData})
+			merged, mergeErr := loadFromBytes([][]byte{mustMarshalConfig(cfg), hold.document(workspaceDiscoveryPath, wsData)})
 			if mergeErr != nil {
 				return fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
 			}
@@ -265,7 +271,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	if err != nil {
 		return fmt.Errorf("failed to load external MCP config during reload: %w", err)
 	}
-	docread.MergeExternalMCPServersFromDocuments(cfg, configDocuments, externalDocuments)
+	docread.MergeExternalMCPServersFromDocuments(cfg, configDocuments, hold.documents(externalDocuments))
 	if hook := s.reloadAfterExternalRead; hook != nil {
 		hook()
 	}
@@ -346,6 +352,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 		loadedPaths:         loadedPaths,
 		workspacePath:       workspacePath,
 		overrides:           prev.overrides,
+		projectDocs:         hold.next,
 	}
 	stalenessPaths := docread.ConfigAndMCPStalenessPaths(docread.LookupConfigCandidates(s.workingDir), s.workingDir)
 	stalenessPaths = append(stalenessPaths, workspacePath, s.globalDataPath)

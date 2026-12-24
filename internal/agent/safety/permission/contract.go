@@ -2,6 +2,7 @@ package permission
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -235,4 +236,27 @@ type sessionRunAllowlistEntry struct {
 	ownerEpoch     uint64
 	ownerCallID    string
 	ownerDriverGen uint64
+}
+
+// Option configures NewPermissionService.
+type Option func(*permissionService)
+
+// WithConfigFiles names Rush's config files for ConfigWriteGuard.
+func WithConfigFiles(isConfigFile func(path string) bool) Option {
+	return func(s *permissionService) { s.configFile = isConfigFile }
+}
+
+// ConfigWriteGuard refuses a limited run's writes to Rush's config files,
+// whose command substitutions and policy Rush itself acts on.
+type ConfigWriteGuard interface {
+	GuardConfigWrite(sessionID string, writeScoped bool, path string) error
+}
+
+// GuardConfigWrite implements ConfigWriteGuard.
+func (s *permissionService) GuardConfigWrite(sessionID string, writeScoped bool, path string) error {
+	if s.configFile == nil || !(writeScoped || s.RunRestricted(sessionID)) || !s.configFile(path) {
+		return nil
+	}
+	return fmt.Errorf("write to %q refused: it is a Rush config file, which a run with limited tools "+
+		"(permissions.run.restrict, a write scope, or an API token that may not auto-approve) may not change", path)
 }

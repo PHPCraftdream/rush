@@ -1,7 +1,13 @@
 package app
 
 import (
+	"context"
+	"encoding/json"
+	"path/filepath"
 	"testing"
+
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -284,4 +290,46 @@ func requestAllowed(t *testing.T, allowlist permission.RunAllowlist, req permiss
 	allowed, err := svc.Request(t.Context(), req)
 	require.NoError(t, err)
 	return allowed
+}
+
+// A limited run must not write the files Rush takes commands and policy from.
+func TestRestrictedRunRefusesWritesToConfigFiles(t *testing.T) {
+	configHome, dataHome := t.TempDir(), t.TempDir()
+	t.Setenv("RUSH_GLOBAL_CONFIG", configHome)
+	t.Setenv("RUSH_GLOBAL_DATA", dataHome)
+	t.Setenv("RUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	root := t.TempDir()
+	store, err := config.Load(root, filepath.Join(root, ".rush"), false, config.WithDiscoveryProviders())
+	require.NoError(t, err)
+
+	allowlist, err := permission.BuildRunAllowlist(permission.RunAllowlistSpec{Restrict: true, AllowTools: []string{"edit"}})
+	require.NoError(t, err)
+	service := permission.NewPermissionService(t.Context(), root, false, nil, nil, permission.WithConfigFiles(store.IsConfigFile))
+	gate, ok := service.(interface {
+		SetSessionRunAllowlist(string, permission.RunAllowlist)
+	})
+	require.True(t, ok)
+	gate.SetSessionRunAllowlist("limited", allowlist)
+	edit := toolwrap.DecorateSessionTools(
+		[]fantasy.AgentTool{tools.NewEditTool(service, nil, nil, root)},
+		toolwrap.RestrictedRunAuthorizer(service),
+	)[0]
+	ctx := context.WithValue(t.Context(), tools.SessionIDContextKey, "limited")
+
+	for _, path := range []string{"rush.ktav", ".rush/rush.json", ".mcp.json", filepath.Join(dataHome, "rush.json")} {
+		input, err := json.Marshal(tools.EditParams{FilePath: path, NewString: "x"})
+		require.NoError(t, err)
+		response, err := edit.Run(ctx, fantasy.ToolCall{ID: "call", Name: tools.EditToolName, Input: string(input)})
+		require.NoError(t, err)
+		require.True(t, response.IsError, path)
+		require.Contains(t, response.Content, "Rush config file", path)
+	}
+	require.NoFileExists(t, filepath.Join(root, "rush.ktav"))
+
+	guard, ok := service.(permission.ConfigWriteGuard)
+	require.True(t, ok)
+	require.NoError(t, guard.GuardConfigWrite("limited", false, "main.go"))
+	require.NoError(t, guard.GuardConfigWrite("free", false, "rush.ktav"), "unrestricted runs keep editing config")
+	require.Error(t, guard.GuardConfigWrite("free", true, "rush.ktav"), "a write scope limits the run")
 }
