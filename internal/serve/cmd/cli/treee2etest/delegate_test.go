@@ -193,31 +193,6 @@ func TestStopAndReadChildInTreeSession(t *testing.T) {
 // bridge in the parent's tree. Fails if CLIBridge.Call again refuses a tree
 // session, or the bridge's leaf keeps its rows in the shared store.
 func TestCLIProviderDelegationInTreeSession(t *testing.T) {
-	f := cliStandInFixture(t)
-	t.Cleanup(func() {
-		if t.Failed() {
-			f.logTree(t, "t")
-		}
-	})
-
-	out := f.run(t, "t", "CALL-cli")
-
-	require.Contains(t, out, "output-of-clifile")
-	require.Contains(t, out, "output-of-clibash")
-	written, err := os.ReadFile(filepath.Join(f.cwd, "cli.txt"))
-	require.NoError(t, err)
-	require.Equal(t, "output-of-clifile", string(written))
-	f.requireNothingShared(t)
-	f.inTree(t, "t", func(count func(string) int) {
-		const child = `LIKE '%$$call-cli-0'`
-		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id = 't' AND id `+child))
-		require.Positive(t, count(`SELECT COUNT(*) FROM files WHERE session_id `+child))
-		require.Positive(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE state = 'completed' AND owner_session_id `+child))
-	})
-}
-
-func cliStandInFixture(t *testing.T) *fixture {
-	t.Helper()
 	f := newFixture(t)
 	dir := t.TempDir()
 	name := "claude"
@@ -238,14 +213,24 @@ func cliStandInFixture(t *testing.T) *fixture {
 		return toolCall{"agent", map[string]any{"prompt": "CALL-standin"}}
 	}}
 
-	return f
-}
+	t.Cleanup(func() {
+		if t.Failed() {
+			f.logTree(t, "t")
+		}
+	})
 
-// Temporary: the same run under the single layout.
-func TestCLIProviderDelegationInSharedSession(t *testing.T) {
-	f := cliStandInFixture(t)
-	f.setLayout(t, "per_tree", "single")
 	out := f.run(t, "t", "CALL-cli")
+
 	require.Contains(t, out, "output-of-clifile")
 	require.Contains(t, out, "output-of-clibash")
+	written, err := os.ReadFile(filepath.Join(f.cwd, "cli.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "output-of-clifile", string(written))
+	f.requireNothingShared(t)
+	f.inTree(t, "t", func(count func(string) int) {
+		const child = `LIKE '%$$call-cli-0'`
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id = 't' AND id `+child))
+		require.Positive(t, count(`SELECT COUNT(*) FROM files WHERE session_id `+child))
+		require.Positive(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE state = 'completed' AND owner_session_id `+child))
+	})
 }
