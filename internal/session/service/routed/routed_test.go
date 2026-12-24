@@ -448,6 +448,6 @@ func TestNoTreeWithoutTheTreeFence(t *testing.T) {
 	require.True(t, resident)
 	var marks int
 	require.NoError(t, f.shared.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM goose_db_version WHERE version_id = 99999999999998`).Scan(&marks))
+		`SELECT COUNT(*) FROM goose_db_version WHERE version_id = 99999999999997`).Scan(&marks))
 	require.Equal(t, 1, marks)
 }

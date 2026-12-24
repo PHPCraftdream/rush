@@ -243,7 +243,9 @@ const FenceOlderWritersSQL = "UPDATE goose_db_version SET version_id = 999999999
 // agent_depth row.
 const (
 	agentDepthVersion int64 = 20261107000001
-	treeFenceVersion  int64 = 99999999999998
+	treeFenceVersion  int64 = 99999999999997
+	// Written by builds that do not read trees themselves, so they accept it.
+	oldTreeFenceVersion int64 = 99999999999998
 )
 
 // FenceTreelessBuilds shuts out every build that does not read trees; run it
@@ -251,13 +253,13 @@ const (
 // statement renames both rows, so neither fence can stand alone.
 func FenceTreelessBuilds(ctx context.Context, conn *sql.DB) error {
 	if _, err := conn.ExecContext(ctx, `UPDATE goose_db_version
-		SET version_id = CASE version_id WHEN 20261022000001 THEN 99999999999999 ELSE 99999999999998 END
-		WHERE version_id IN (20261022000001, 20261107000001)`); err != nil {
+		SET version_id = CASE version_id WHEN 20261022000001 THEN 99999999999999 ELSE 99999999999997 END
+		WHERE version_id IN (20261022000001, 20261107000001, 99999999999998)`); err != nil {
 		return fmt.Errorf("fence builds without trees: %w", err)
 	}
 	var marks int
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(DISTINCT version_id) FROM goose_db_version
-		WHERE is_applied = 1 AND version_id IN (99999999999998, 99999999999999)`).Scan(&marks); err != nil {
+		WHERE is_applied = 1 AND version_id IN (99999999999997, 99999999999999)`).Scan(&marks); err != nil {
 		return fmt.Errorf("fence builds without trees: %w", err)
 	}
 	if marks != 2 {
@@ -444,7 +446,7 @@ func appliedVersions(ctx context.Context, conn *sql.DB, provider *goose.Provider
 		switch v {
 		case writerFenceVersion:
 			v = initialVersion
-		case treeFenceVersion:
+		case treeFenceVersion, oldTreeFenceVersion:
 			v = agentDepthVersion
 		}
 		add(v)

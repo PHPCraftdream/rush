@@ -185,7 +185,7 @@ func TestSingleLayoutKeepsOlderBuilds(t *testing.T) {
 	conn, err := db.Connect(t.Context(), f.data)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
-	require.Zero(t, counter(t, conn)(`SELECT COUNT(*) FROM goose_db_version WHERE version_id IN (99999999999998, 99999999999999)`))
+	require.Zero(t, counter(t, conn)(`SELECT COUNT(*) FROM goose_db_version WHERE version_id IN (99999999999997, 99999999999998, 99999999999999)`))
 }
 
 // Back on single the tree session goes on in its tree and a new one is shared.
