@@ -90,7 +90,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: stable
+          go-version-file: go.mod
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@latest
       - name: Run govulncheck
@@ -99,6 +99,9 @@ jobs:
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: results.sarif
+      # SARIF output always exits 0: this run fails the job on a reachable vulnerability.
+      - name: Fail on reachable vulnerabilities
+        run: govulncheck -C . ./...
 
   # the former security workflow `grype` job. Full runs or dependency changes.
   grype:
