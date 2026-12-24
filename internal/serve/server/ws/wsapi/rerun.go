@@ -104,7 +104,7 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 	defer releaseDB()
 
 	// Web sessions never prompt for permissions.
-	autoApproveWebSession(a, sessionID)
+	autoApproveWebSession(a, c, sessionID)
 
 	// Automatic (Drain) turns stay off the session from the moment the live
 	// turn is cancelled until the replacement turn takes over: the cancelled

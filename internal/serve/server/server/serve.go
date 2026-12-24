@@ -314,14 +314,15 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener, onReady fun
 		// listeners); the composer's OnIncoming closure keeps the dispatch
 		// switch in package server until S5/L5.
 		ws := hub.NewGate(hub.GateOptions{
-			Hub:         s.hub,
-			Ctx:         runCtx,
-			CheckOrigin: s.checkOrigin,
-			UIAuth:      s.uiAuth,
-			AllowAdmin:  s.policy.AllowAdmin,
-			OnIncoming:  func(ctx context.Context, c *Client, raw []byte) { handleIncoming(ctx, s, c, raw) },
-			BeforeWrite: beforeClientWrite,
-			Workers:     &s.wsWorkers,
+			Hub:              s.hub,
+			Ctx:              runCtx,
+			CheckOrigin:      s.checkOrigin,
+			UIAuth:           s.uiAuth,
+			AllowAdmin:       s.policy.AllowAdmin,
+			AllowAutoApprove: s.policy.AllowAutoApprove,
+			OnIncoming:       func(ctx context.Context, c *Client, raw []byte) { handleIncoming(ctx, s, c, raw) },
+			BeforeWrite:      beforeClientWrite,
+			Workers:          &s.wsWorkers,
 		})
 		if !s.uiAuth {
 			gated := ws
