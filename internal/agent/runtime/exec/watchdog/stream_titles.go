@@ -40,7 +40,7 @@ func WatchdogResumeGuidance(sessionID, timeoutFlag string) string {
 			"on its own.\n\n"+
 			"If an orchestrating agent is driving this session: resume with a "+
 			"larger timeout:\n\n"+
-			"  rush run --session %s %s <larger-value> \"continue\"\n\n"+
+			"  rush run --role <this run's role> --session %s %s <larger-value> \"continue\"\n\n"+
 			"This is a normal continuation, not a retry from scratch — the "+
 			"session's context is intact.",
 		sessionID, timeoutFlag,

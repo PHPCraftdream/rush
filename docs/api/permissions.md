@@ -4,7 +4,7 @@ API token permission mode controls tool calls made during API-originated runs. T
 
 | Mode | Behavior |
 |---|---|
-| `ask` | Default. A tool permission request is surfaced as a `permission_request` event. The caller can allow that request once or deny it. If no decision arrives within five minutes, the broker denies it. |
+| `ask` | Default. A tool permission request is listed by `GET /api/v1/permissions` and published as a `permission_request` event. The caller can allow that request once or deny it. If no decision arrives within five minutes, the broker denies it. |
 | `readonly` | Does not prompt. Allows only the fixed read-only tool list and read-like actions; other tool/action combinations are denied. |
 | `auto` | Automatically allows tool calls for the run. Token creation requires `admin` scope for this mode; the run backend also permits it for a non-admin token only when the listener sets `allow_auto_approve`. Use with care. |
 
@@ -17,6 +17,10 @@ WebSocket has no permission prompts and no readonly policy: agent work started t
 ## Permission broker and REST endpoints
 
 The API permission broker observes requests registered to an active API run, emits permission requests, and applies the decision through the existing permission service. Pending requests are scoped to the owning token, unless the caller has `admin` scope.
+
+Requests of the run's sub-agents belong to the run too: `session_id` is then the sub-agent's session and `run_id` the run. Batches (`POST /tasks`, `POST /batches`) of an `ask` token are registered under the token's service session with `run_id` `batch-ask:<token id>`; if no broker can take them the submission is refused.
+
+The `permission_request` event is sent on the SSE stream of the run's session (`GET /api/v1/sessions/{id}/events`, `read` scope), also for sub-agent requests; its data is the same object `GET /api/v1/permissions` returns. It is not sent over WebSocket, where no run uses `ask`.
 
 - `GET /api/v1/permissions` lists pending requests visible to the caller. Optional `?session=<id>` filters by session; it must occur no more than once.
 - `POST /api/v1/permissions/{id}` accepts JSON `{"decision":"allow"}` or `{"decision":"deny"}`. Both routes require `run` scope.

@@ -1,17 +1,14 @@
+# Retired: it only called an upstream reusable workflow on a moving ref.
 name: lint-sync
+
 on:
-  # schedule:
-  #   # every Sunday at midnight
-  #   - cron: "0 0 * * 0"
-  workflow_dispatch: # allows manual triggering
+  workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
-  lint:
-    # Fork: upstream-only — syncs Charm's golangci config and opens PRs.
-    # Manual-only anyway; skipped on forks.
-    if: github.repository == 'charmbracelet/crush'
-    uses: charmbracelet/meta/.github/workflows/lint-sync.yml@main
+  retired:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Retired." && exit 1

@@ -185,7 +185,7 @@ rush claude-init --global
 	root.PersistentFlags().String("global-dir", "",
 		"Relocate ALL Rush-owned global state under DIR so an experimental build "+
 			"runs side by side with a production install. Fixed layout: DIR/config "+
-			"(rush.json config, Rush-owned skills/commands), DIR/data (data file, "+
+			"(rush.ktav config, Rush-owned skills/commands), DIR/data (data file, "+
 			"oauth journals, provider/model-catalog caches, projects.json, audit "+
 			"logs, heartbeat, bin), DIR/cache. When set, RUSH_GLOBAL_CONFIG, "+
 			"RUSH_GLOBAL_DATA, RUSH_CACHE_DIR and XDG_* are ignored for Rush-owned "+

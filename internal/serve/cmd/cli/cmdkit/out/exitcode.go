@@ -5,6 +5,7 @@ package cliout
 import (
 	"context"
 	"errors"
+	"os/exec"
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/spf13/cobra"
@@ -111,14 +112,33 @@ func TokenStoreError(err error) error {
 	return &TokenCLIError{code: 1, err: err}
 }
 
-func TokensExitCode(args []string, err error) (int, bool) {
-	// Typed exit codes: any error carrying an explicit process exit
-	// code is honored for every subcommand, not just tokens/api/serve.
-	// Today only reviewFailError (rush run --fail-on-review) implements
-	// this; keep the interface anonymous and local to this check.
-	var coder interface{ ExitCode() int }
-	if err != nil && errors.As(err, &coder) {
+// OwnExitCode returns the first exit code rush itself put into err's tree.
+// *exec.ExitError also has ExitCode(), but that code is the child's.
+func OwnExitCode(err error) (int, bool) {
+	if _, child := err.(*exec.ExitError); child { //nolint:errorlint // the tree is walked here
+		return 0, false
+	}
+	if coder, ok := err.(interface{ ExitCode() int }); ok { //nolint:errorlint // the tree is walked here
 		return coder.ExitCode(), true
+	}
+	switch wrapped := err.(type) { //nolint:errorlint // the tree is walked here
+	case interface{ Unwrap() error }:
+		return OwnExitCode(wrapped.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, inner := range wrapped.Unwrap() {
+			if code, ok := OwnExitCode(inner); ok {
+				return code, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func TokensExitCode(args []string, err error) (int, bool) {
+	// Typed exit codes are honored for every subcommand, not just
+	// tokens/api/serve.
+	if code, ok := OwnExitCode(err); ok {
+		return code, true
 	}
 	if code, ok := ErrorExitCode(err, "api"); ok && isAPIInvocation(args) {
 		return code, true
