@@ -27,7 +27,7 @@ func batchRecoveryInterrupt(ctx context.Context, q *db.Queries, p db.BatchRecove
 
 // Use the same explicit cutoff for dry-run and purge to avoid clock drift.
 func (s *BatchStore) BatchCountExpired(ctx context.Context, cutoff int64) (int64, error) {
-	roots, err := db.New(s.retentionReadPool()).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: cutoff, OnlyRootID: ""})
+	roots, err := db.New(s.retentionReadPool()).BatchRetentionRoots(ctx, cutoff)
 	return int64(len(roots)), err
 }
 
@@ -54,7 +54,7 @@ func (s *BatchStore) BatchPurgeExpired(ctx context.Context, cutoff int64) (int64
 // budget (<= 0: no limit). The deletes are chunked either way; the next pass
 // continues where this one stopped.
 func (s *BatchStore) BatchPurgeExpiredWithin(ctx context.Context, cutoff int64, budget time.Duration) (int64, error) {
-	candidates, err := db.New(s.retentionReadPool()).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: cutoff, OnlyRootID: ""})
+	candidates, err := db.New(s.retentionReadPool()).BatchRetentionRoots(ctx, cutoff)
 	if err != nil || len(candidates) == 0 {
 		return 0, err
 	}
@@ -127,11 +127,10 @@ func (s *BatchStore) purgeRetentionChunk(ctx context.Context, cutoff int64, cand
 		return 0, 0, err
 	}
 	started := time.Now()
-	var purged []db.BatchNode
 	for consumed < len(candidates) {
 		c := candidates[consumed]
 		consumed++
-		still, e := q.BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: cutoff, OnlyRootID: c.RootID})
+		still, e := q.BatchRetentionRoot(ctx, db.BatchRetentionRootParams{Cutoff: cutoff, RootID: c.RootID})
 		if e != nil {
 			return 0, 0, e
 		}
@@ -141,15 +140,13 @@ func (s *BatchStore) purgeRetentionChunk(ctx context.Context, cutoff int64, cand
 				return 0, 0, e
 			}
 			count += n
-			purged = append(purged, r)
+			// Inside the loop: it can scan every node, so the budget counts it.
+			if e := q.DeleteBatchRunnerCheckpointIfIdle(ctx, db.DeleteBatchRunnerCheckpointIfIdleParams{HostID: r.HostID, RunnerID: r.RunnerID}); e != nil {
+				return 0, 0, e
+			}
 		}
 		if time.Since(started) >= retentionChunkBudget {
 			break
-		}
-	}
-	for _, r := range purged {
-		if err = q.DeleteBatchRunnerCheckpointIfIdle(ctx, db.DeleteBatchRunnerCheckpointIfIdleParams{HostID: r.HostID, RunnerID: r.RunnerID}); err != nil {
-			return 0, 0, err
 		}
 	}
 	if err = tx.Commit(); err != nil {
@@ -238,7 +235,7 @@ func (s *BatchStore) BatchRemoveFinishedRoot(ctx context.Context, owner, root st
 	if err := q.DeleteBatchResumeAttempts(ctx, root); err != nil {
 		return out, err
 	}
-	removable, err := q.BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: math.MaxInt64, OnlyRootID: root})
+	removable, err := q.BatchRetentionRoot(ctx, db.BatchRetentionRootParams{Cutoff: math.MaxInt64, RootID: root})
 	if err != nil {
 		return out, err
 	}
