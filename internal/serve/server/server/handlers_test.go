@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +12,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/hub"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
@@ -270,4 +274,25 @@ func TestAttachmentsDataDir_DefaultsToWorkingDirRushWhenUnconfigured(t *testing.
 
 	want := filepath.Join(workingDir, ".rush")
 	require.Equal(t, want, attachmentsDataDir(a))
+}
+
+// Not parallel: swaps the default logger.
+func TestLogClientErrorIgnoresTokenClients(t *testing.T) {
+	logs := &syncBuffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	send := func(client *Client, text string) {
+		payload, err := json.Marshal(LogClientErrorPayload{Message: text})
+		require.NoError(t, err)
+		handleLogClientError(client, WSMessage{Type: CmdLogClientError, Payload: payload})
+	}
+	token := newClient(newHub(), nil)
+	token.SetAuth(hub.NewClientAuth(apiauth.Principal{Scopes: []string{"run"}}, hub.CommandPolicy{}))
+	send(token, "forged-by-token")
+	send(newClient(newHub(), nil), "from-the-ui")
+
+	require.NotContains(t, logs.String(), "forged-by-token")
+	require.Contains(t, logs.String(), "from-the-ui")
 }

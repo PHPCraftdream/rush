@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"charm.land/fantasy"
@@ -175,50 +176,80 @@ func saveFileParts(msgs fantasy.Prompt) (tempDir string, filePaths map[int][]str
 	return tempDir, filePaths, nil
 }
 
-// hashPromptPrefix returns a hash of all messages except the last user message.
-// Used to detect conversation edits/deletes that would make a CLI session stale.
-func hashPromptPrefix(msgs fantasy.Prompt) uint64 {
-	h := fnv.New64a()
-	// Find the last user message index.
-	lastUser := -1
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == fantasy.MessageRoleUser {
-			lastUser = i
-			break
+// messageKey identifies what a message tells the model; "" for nothing.
+// Whitespace is ignored: stored history splits and trims the streamed text.
+func messageKey(msg fantasy.Message) string {
+	text := strings.Join(strings.Fields(extractText(msg)), "")
+	var files strings.Builder
+	for _, part := range msg.Content {
+		if fp, ok := fantasy.AsMessagePart[fantasy.FilePart](part); ok {
+			h := fnv.New64a()
+			_, _ = h.Write(fp.Data)
+			fmt.Fprintf(&files, ":%x", h.Sum64())
 		}
 	}
-	// Hash everything before the last user message.
-	for i := 0; i < len(msgs); i++ {
-		if i == lastUser {
-			break
-		}
-		fmt.Fprintf(h, "%d:%s:%s\n", i, msgs[i].Role, extractText(msgs[i]))
+	if text == "" && files.Len() == 0 {
+		return ""
 	}
-	return h.Sum64()
+	return fmt.Sprintf("%s:%d:%s%s\n", msg.Role, len(text), text, files.String())
 }
 
-// extractLatestUserMessage returns only the text of the last user message
-// from the prompt, for use with --resume where the CLI already has history.
-func extractLatestUserMessage(msgs fantasy.Prompt, filePaths map[int][]string) string {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == fantasy.MessageRoleUser {
-			text := extractText(msgs[i])
-			files := filePaths[i]
-			if len(files) > 0 {
-				var sb strings.Builder
-				sb.WriteString(text)
-				for _, f := range files {
-					sb.WriteString("\n[Attached file: ")
-					sb.WriteString(f)
-					sb.WriteString("]")
-				}
-				return sb.String()
-			}
-			return text
+// newCLISessionEntry records what the CLI session holds after a completed
+// turn: the request and its answer.
+func newCLISessionEntry(id string, request fantasy.Prompt, answer string) CLISessionEntry {
+	entry := CLISessionEntry{CLISessionID: id}
+	h := fnv.New64a()
+	reply := fantasy.Message{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.TextPart{Text: answer}}}
+	for _, msg := range append(slices.Clip(request), reply) {
+		if key := messageKey(msg); key != "" {
+			_, _ = h.Write([]byte(key))
+			entry.Messages++
 		}
 	}
-	// Fallback: full prompt if no user message found.
-	return formatPrompt(msgs, filePaths)
+	entry.HistoryHash = h.Sum64()
+	return entry
+}
+
+// resumeFrom reports whether msgs is exactly the history of entry followed by
+// new user messages only, and returns the index where those start.
+func resumeFrom(msgs fantasy.Prompt, entry CLISessionEntry) (int, bool) {
+	h := fnv.New64a()
+	known, from := 0, -1
+	for i, msg := range msgs {
+		key := messageKey(msg)
+		switch {
+		case key == "":
+		case known < entry.Messages:
+			_, _ = h.Write([]byte(key))
+			known++
+		case msg.Role != fantasy.MessageRoleUser:
+			return 0, false
+		case from < 0:
+			from = i
+		}
+	}
+	return from, from >= 0 && known == entry.Messages && h.Sum64() == entry.HistoryHash
+}
+
+// resumeText is the new user messages alone: the CLI session has the rest.
+func resumeText(msgs fantasy.Prompt, from int, filePaths map[int][]string) string {
+	var texts []string
+	for i := from; i < len(msgs); i++ {
+		if msgs[i].Role != fantasy.MessageRoleUser {
+			continue
+		}
+		var sb strings.Builder
+		sb.WriteString(extractText(msgs[i]))
+		for _, f := range filePaths[i] {
+			sb.WriteString("\n[Attached file: ")
+			sb.WriteString(f)
+			sb.WriteString("]")
+		}
+		if sb.Len() > 0 {
+			texts = append(texts, sb.String())
+		}
+	}
+	return strings.Join(texts, "\n\n")
 }
 
 // formatPrompt converts a fantasy.Prompt into a single text string for the CLI.

@@ -21,14 +21,14 @@ import (
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
-// CLISessionEntry stores a CLI session ID along with a hash of the conversation
-// prefix (all messages except the last), so we can detect edits/deletes that
-// would make the CLI session's history stale. Exported (renamed from the
-// facade's cliSessionEntry) because the facade's cliProvider owns the shared
-// cliSessions map and passes it into NewModel (design §3.3 S3).
+// CLISessionEntry is a CLI session ID with the history that session holds (the
+// last completed request and its answer): it resumes only a request that
+// starts with exactly that. Exported because the facade's cliProvider owns the
+// shared cliSessions map and passes it into NewModel (design §3.3 S3).
 type CLISessionEntry struct {
 	CLISessionID string
-	PrefixHash   uint64
+	Messages     int
+	HistoryHash  uint64
 }
 
 // CLISpec aliases the spec type from clipspec; the stream cluster touches it

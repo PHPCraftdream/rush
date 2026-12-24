@@ -232,6 +232,9 @@ func probeThenKillHolder(dataDir, sessionID string, pid int, wait time.Duration)
 	}
 }
 
+// stopGrace is how long a SIGTERMed holder gets before SIGKILL (Unix).
+const stopGrace = 2 * time.Second
+
 // forceKillHolder kills the PID (no-op for pid<=0) and waits up to `wait` for
 // it to actually exit. Returns a structured killResult; ConfirmedDead is true
 // only when the PID is observed to be gone. Safe to call when the process is
@@ -275,8 +278,9 @@ func forceKillHolder(dataDir, sessionID string, pid int, wait time.Duration) kil
 		fmt.Fprintf(&sb, "PID %d already gone\n", pid)
 		return killResult{State: holderAlreadyDead, KilledPID: pid, ConfirmedDead: true, Report: sb.String()}
 	}
-	if err := procinfo.KillProcess(pid); err != nil {
-		// KillProcess itself errored. The PID may yet exit asynchronously
+	// SIGTERM first: rush stops the agent's commands from its stop handler.
+	if err := procinfo.StopProcess(pid, min(wait, stopGrace)); err != nil {
+		// The kill itself errored. The PID may yet exit asynchronously
 		// (kill is async on Windows), so still poll the wait budget — but if
 		// it is alive at the end, ConfirmedDead stays false.
 		fmt.Fprintf(&sb, "kill PID %d: %v\n", pid, err)

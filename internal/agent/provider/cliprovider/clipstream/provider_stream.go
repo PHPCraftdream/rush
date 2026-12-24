@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipmcp"
 
@@ -25,6 +26,12 @@ import (
 	sessioncgroup "github.com/PHPCraftdream/rush/internal/session/proc/sessioncgroup"
 	gopty "github.com/aymanbagabas/go-pty"
 )
+
+// cliExitGrace is how long a CLI may stay silent after its final event before
+// it is stopped. A var for tests.
+var cliExitGrace = 30 * time.Second
+
+var errNoFinalEvent = errors.New("exited without its final event, the answer is incomplete")
 
 func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamSession, error) {
 	restricted, limited, policyErr := m.checkRunPolicy(ctx)
@@ -58,10 +65,37 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		slog.Info("cliprovider: saved attachments to temp dir", "dir", attachTmpDir, "count", len(filePaths))
 	}
 
-	prompt := formatPrompt(call.Prompt, filePaths)
+	// Everything made for this run. Released when the stream ends, or right
+	// away when this function fails before there is a stream.
+	var mcpSrv *rushMCPServer
+	var mcpTmpCfg string     // path to temp MCP config file (claude-style); "" if not used
+	var qwenMCPName string   // registered name in ~/.qwen/settings.json; "" if not used
+	var geminiMCPName string // registered name in ~/.gemini/settings.json; "" if not used
+	releaseRunFiles := func() {
+		if geminiMCPName != "" {
+			deregisterGeminiMCP(geminiMCPName, mcpSrv.Addr())
+		}
+		if qwenMCPName != "" {
+			deregisterQwenMCP(qwenMCPName, mcpSrv.Addr())
+		}
+		if attachTmpDir != "" {
+			_ = os.RemoveAll(attachTmpDir)
+		}
+		if mcpTmpCfg != "" {
+			_ = os.Remove(mcpTmpCfg)
+		}
+		if mcpSrv != nil {
+			mcpSrv.Stop()
+		}
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			releaseRunFiles()
+		}
+	}()
 
-	// Will be overridden below if resuming (only the new user message is needed).
-	var resumePrompt string
+	prompt := formatPrompt(call.Prompt, filePaths)
 
 	args := m.spec.BuildArgs(yolo)
 	var err error
@@ -72,18 +106,12 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	}
 	if hasToolPolicy && policy.Constrained {
 		if !m.spec.SupportsRestrictedTools {
-			if attachTmpDir != "" {
-				_ = os.RemoveAll(attachTmpDir)
-			}
 			return nil, fmt.Errorf("cliprovider: selected CLI %s cannot enforce this invocation's restricted tool policy "+
 				"(reviewer role or a role's tool list): it runs its own shell and file tools outside Rush; "+
 				"select an API or claude CLI model for this role", m.spec.ModelID)
 		}
 		args, err = applyRestrictedToolArgs(args, m.spec, bridge, m.mcpProxy, policy)
 		if err != nil {
-			if attachTmpDir != "" {
-				_ = os.RemoveAll(attachTmpDir)
-			}
 			return nil, err
 		}
 	}
@@ -101,30 +129,21 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 
 	// Resume a previous CLI session if available, to leverage API prompt caching.
 	// The key includes the model ID so switching models starts a fresh session.
-	// We also hash the conversation prefix (all messages except the last user
-	// message) and only resume if the hash matches — this detects edits/deletes
-	// that would make the CLI session's history stale.
-	var resuming bool
+	// Only a request that extends exactly what that session holds resumes it: an
+	// edited, deleted or repeated message starts a fresh one.
 	var cliSessionKey string
-	var prefixHash uint64
 	if m.spec.SupportsResume && sessionID != "" && ctx.Value(TitleGenerationContextKey) != true {
 		cliSessionKey = sessionID + ":" + m.spec.ModelID
-		prefixHash = hashPromptPrefix(call.Prompt)
-		if entry, ok := m.cliSessions.Get(cliSessionKey); ok {
-			if entry.PrefixHash == prefixHash {
+		// Taken for this turn: only a completed turn puts a session back.
+		if entry, ok := m.cliSessions.Take(cliSessionKey); ok {
+			if from, ok := resumeFrom(call.Prompt, entry); ok {
 				args = append(args, "--resume", entry.CLISessionID)
-				resuming = true
-				resumePrompt = extractLatestUserMessage(call.Prompt, filePaths)
-				slog.Info("cliprovider: resuming CLI session", "rushSession", sessionID, "cliSession", entry.CLISessionID, "resumePromptLen", len(resumePrompt))
+				prompt = resumeText(call.Prompt, from, filePaths)
+				slog.Info("cliprovider: resuming CLI session", "rushSession", sessionID, "cliSession", entry.CLISessionID, "resumePromptLen", len(prompt))
 			} else {
-				// History was edited/deleted — start fresh CLI session.
-				m.cliSessions.Del(cliSessionKey)
-				slog.Info("cliprovider: conversation prefix changed, starting fresh CLI session", "rushSession", sessionID)
+				slog.Info("cliprovider: conversation history changed, starting fresh CLI session", "rushSession", sessionID)
 			}
 		}
-	}
-	if resuming {
-		prompt = resumePrompt
 	}
 
 	// When running in non-yolo mode with a spec that opts into rush's MCP
@@ -135,10 +154,6 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	// via defer here — defer in Stream() would fire when Stream() returns
 	// (before the closure runs), deleting the config file before claude CLI
 	// can read it.
-	var mcpSrv *rushMCPServer
-	var mcpTmpCfg string     // path to temp MCP config file (claude-style); "" if not used
-	var qwenMCPName string   // registered name in ~/.qwen/settings.json; "" if not used
-	var geminiMCPName string // registered name in ~/.gemini/settings.json; "" if not used
 	var mcpSetupErr error
 	// Fork patch: batch 20 — keep the MCP bridge active even in yolo/bypass mode.
 	// Before this fix, `!yolo` here meant that `rush run` (which sets yolo=true via
@@ -153,38 +168,22 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		var err error
 		mcpSrv, err = newRushMCPServer(ctx, m.perms, m.sessions, sessionID, m.workingDir, "", m.mcpProxy)
 		if err != nil {
-			if attachTmpDir != "" {
-				_ = os.RemoveAll(attachTmpDir)
-			}
 			return nil, fmt.Errorf("cliprovider: required MCP server failed to start: %w", err)
 		}
 		cfgJSON, jsonErr := mcpSrv.MCPConfigJSON()
 		if jsonErr != nil {
-			mcpSrv.Stop()
-			if attachTmpDir != "" {
-				_ = os.RemoveAll(attachTmpDir)
-			}
 			return nil, fmt.Errorf("cliprovider: required MCP config failed: %w", jsonErr)
 		}
 		tmpFile, tmpErr := os.CreateTemp("", "rush-mcp-*.json")
 		if tmpErr != nil {
-			mcpSrv.Stop()
-			if attachTmpDir != "" {
-				_ = os.RemoveAll(attachTmpDir)
-			}
 			return nil, fmt.Errorf("cliprovider: required MCP config file failed: %w", tmpErr)
 		}
+		mcpTmpCfg = tmpFile.Name()
 		if _, werr := tmpFile.Write(cfgJSON); werr != nil {
 			_ = tmpFile.Close()
-			_ = os.Remove(tmpFile.Name())
-			mcpSrv.Stop()
-			if attachTmpDir != "" {
-				_ = os.RemoveAll(attachTmpDir)
-			}
 			return nil, fmt.Errorf("cliprovider: required MCP config write failed: %w", werr)
 		}
 		_ = tmpFile.Close()
-		mcpTmpCfg = tmpFile.Name()
 		args = append(args, "--mcp-config", mcpTmpCfg)
 		slog.Info("cliprovider: MCP config written", "path", mcpTmpCfg, "addr", mcpSrv.Addr())
 	}
@@ -193,10 +192,6 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		if policy.Constrained {
 			args, err = applyRestrictedToolArgs(args, m.spec, bridge, m.mcpProxy, policy)
 			if err != nil {
-				mcpSrv.Stop()
-				if attachTmpDir != "" {
-					_ = os.RemoveAll(attachTmpDir)
-				}
 				return nil, err
 			}
 		} else {
@@ -297,9 +292,6 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	}
 
 	if mcpSrv == nil && (hasToolPolicy && policy.Constrained || bridge != nil || (m.perms != nil && (m.spec.UseRushMCP || m.spec.QwenMCPIntegration || m.spec.GeminiMCPIntegration || m.spec.CodexMCPIntegration))) {
-		if attachTmpDir != "" {
-			_ = os.RemoveAll(attachTmpDir)
-		}
 		if bridge != nil {
 			return nil, fmt.Errorf("cliprovider: configured tool bridge is unavailable for %s", m.spec.ModelID)
 		}
@@ -636,21 +628,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		visibleOnce.Do(func() {
 			proctrack.UntrackProcessTree(childPid)
 			sessioncgroup.UnregisterChildGroup(m.dataDir, sessionID, childPid)
-			if geminiMCPName != "" {
-				deregisterGeminiMCP(geminiMCPName, mcpSrv.Addr())
-			}
-			if qwenMCPName != "" {
-				deregisterQwenMCP(qwenMCPName, mcpSrv.Addr())
-			}
-			if attachTmpDir != "" {
-				_ = os.RemoveAll(attachTmpDir)
-			}
-			if mcpTmpCfg != "" {
-				_ = os.Remove(mcpTmpCfg)
-			}
-			if mcpSrv != nil {
-				mcpSrv.Stop()
-			}
+			releaseRunFiles()
 			if m.streamVisibleCleanup != nil {
 				m.streamVisibleCleanup()
 			}
@@ -670,7 +648,12 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		iterStartedOnce.Do(func() { close(iterStarted) })
 		defer visibleCleanup()
 		defer tracker.Close()
-		defer func() { _, _ = legacyWait() }()
+		abandoned := false // the output never closed; waiting would block
+		defer func() {
+			if !abandoned {
+				_, _ = legacyWait()
+			}
+		}()
 		killDone := make(chan struct{})
 		defer close(killDone)
 		go func() {
@@ -701,8 +684,38 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		scanDone := false
 		var scanErr error
 		var linesSeen int
+		var cliSessionID string
+		var answer strings.Builder
+		endName := turnEndName(m.spec)
+		// hung: killed because the output stayed open after the final event.
+		var turnEnded, hung bool
+		var exitGrace <-chan time.Time
 		for !scanDone {
+			if turnEnded && !hung {
+				exitGrace = time.After(cliExitGrace) // measures silence only
+			}
 			select {
+			case <-exitGrace:
+				if !hung {
+					if tracker.Busy() {
+						continue // background work after the result
+					}
+					hung = true
+					slog.Warn("cliprovider: CLI did not exit after its final event, stopping it", "binary", m.spec.Binary)
+					retained.legacyKill()
+					exitGrace = time.After(cliExitGrace)
+					continue
+				}
+				// Something outside the tree still holds the output.
+				abandoned, scanDone = true, true
+				closeIO := proc.closeIO
+				if c, ok := proc.stdout.(io.Closer); ok && closeIO == nil {
+					closeIO = func() { _ = c.Close() }
+				}
+				if closeIO != nil {
+					go closeIO()
+				}
+
 			case <-ctx.Done():
 				retained.legacyKill()
 				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: ctx.Err()}) //nolint:errcheck
@@ -757,13 +770,14 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 				diagnostics.add(line)
 				failure.add(failureName, line)
 				tracker.Line(line)
+				turnEnded = turnEnded || isTurnEnd(endName, line)
 
 				// Capture CLI session ID from the system init event for --resume.
-				if m.spec.SupportsResume && cliSessionKey != "" && ctx.Value(TitleGenerationContextKey) != true {
+				if cliSessionKey != "" {
 					var initEv streamEvent
 					if json.Unmarshal(line, &initEv) == nil && initEv.Type == "system" && initEv.Subtype == "init" && initEv.SessionID != "" {
-						m.cliSessions.Set(cliSessionKey, CLISessionEntry{CLISessionID: initEv.SessionID, PrefixHash: prefixHash})
-						slog.Info("cliprovider: captured CLI session ID", "key", cliSessionKey, "cliSession", initEv.SessionID)
+						cliSessionID = initEv.SessionID
+						slog.Info("cliprovider: captured CLI session ID", "key", cliSessionKey, "cliSession", cliSessionID)
 					}
 				}
 
@@ -788,6 +802,9 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 					}
 				}
 
+				if part.Type == fantasy.StreamPartTypeTextDelta && cliSessionKey != "" {
+					answer.WriteString(part.Delta)
+				}
 				if !yield(part) {
 					retained.legacyKill()
 					return
@@ -805,7 +822,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		// error as part of normal teardown once the child has exited. Treat
 		// it like EOF and fall through to the normal legacyWait() path, which
 		// still surfaces a genuine error if the child exited non-zero.
-		if scanErr != nil && !errors.Is(scanErr, io.EOF) && !errors.Is(scanErr, os.ErrClosed) {
+		if !hung && scanErr != nil && !errors.Is(scanErr, io.EOF) && !errors.Is(scanErr, os.ErrClosed) {
 			// PTY master returns EIO (Unix) or similar when child exits.
 			// Treat any scanner error in PTY mode as normal end-of-stream.
 			if !proc.usingPTY {
@@ -815,7 +832,14 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			}
 		}
 
-		stderr, waitErr := legacyWait()
+		var stderr string
+		var waitErr error
+		if !abandoned {
+			stderr, waitErr = legacyWait()
+		}
+		if hung {
+			waitErr = nil // our own kill, after the turn had ended
+		}
 		// Fork patch (operator UX): also log stderr content (clipped) and
 		// total lines seen on stdout. The original log said "err=null
 		// stderrLen=0" for the silent-claude-exit bug which gave the
@@ -829,10 +853,8 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			"stderrTail", tailString(stderr, 500),
 			"linesSeen", linesSeen,
 		)
-		// If resume failed, clear the stale CLI session mapping so next call starts fresh.
-		if (waitErr != nil || failure.failed()) && resuming && cliSessionKey != "" {
-			m.cliSessions.Del(cliSessionKey)
-			slog.Warn("cliprovider: resume failed, cleared CLI session mapping", "key", cliSessionKey)
+		if waitErr == nil && !failure.failed() && endName != "" && !turnEnded {
+			waitErr = errNoFinalEvent
 		}
 		if waitErr != nil || failure.failed() {
 			exitErr := cliExitError(m.spec.Binary, waitErr, stderr, diagnostics, failure)
@@ -840,6 +862,9 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			return
 		}
 
+		if cliSessionID != "" {
+			m.cliSessions.Set(cliSessionKey, newCLISessionEntry(cliSessionID, call.Prompt, answer.String()))
+		}
 		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: textID}) //nolint:errcheck
 		yield(fantasy.StreamPart{                                                  //nolint:errcheck
 			Type:             fantasy.StreamPartTypeFinish,
@@ -848,5 +873,6 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			ProviderMetadata: usage.Metadata(),
 		})
 	}
+	launched = true
 	return retained, nil
 }

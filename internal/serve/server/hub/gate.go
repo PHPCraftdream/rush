@@ -97,13 +97,18 @@ func (g *gate) handleWS(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}
 
 	if !g.uiAuth {
-		if principal, ok := apiauth.PrincipalFrom(r.Context()); ok {
-			if err := conn.WriteJSON(wire.WSMessage{Type: wire.EventHello, Payload: wire.MustJSONRaw(wire.HelloPayload{Protocol: "rush.v1", TokenID: principal.TokenID, Scopes: principal.Scopes})}); err != nil {
-				_ = conn.Close()
-				return
-			}
-			startServeRevocationWatch(r.Context(), conn, principal)
+		principal, ok := apiauth.PrincipalFrom(r.Context())
+		if !ok {
+			// A client without a principal would be treated as the trusted UI.
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "unauthorized"), time.Now().Add(time.Second))
+			_ = conn.Close()
+			return
 		}
+		if err := conn.WriteJSON(wire.WSMessage{Type: wire.EventHello, Payload: wire.MustJSONRaw(wire.HelloPayload{Protocol: "rush.v1", TokenID: principal.TokenID, Scopes: principal.Scopes})}); err != nil {
+			_ = conn.Close()
+			return
+		}
+		startServeRevocationWatch(r.Context(), conn, principal)
 	}
 	c := newClient(g.hub, conn)
 	c.beforeWrite = g.beforeWrite

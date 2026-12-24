@@ -2,6 +2,7 @@ package toolcore
 
 import (
 	"bufio"
+	"bytes"
 	"container/heap"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -567,10 +569,11 @@ func init() {
 		"255.255.255.255/32", // Limited broadcast, not a valid HTTP target
 
 		// IPv6 Special-Purpose Address Registry ranges not covered by stdlib:
-		"100::/64",      // Discard-Only Address Block, RFC 6666
-		"2001:db8::/32", // Documentation, RFC 3849
-		"3fff::/20",     // Documentation, RFC 9637
-		"2001:20::/28",  // ORCHIDv2, RFC 7343
+		"100::/64",       // Discard-Only Address Block, RFC 6666
+		"2001:db8::/32",  // Documentation, RFC 3849
+		"3fff::/20",      // Documentation, RFC 9637
+		"2001:20::/28",   // ORCHIDv2, RFC 7343
+		"64:ff9b:1::/48", // Local-use NAT64, RFC 8215
 	}
 
 	reservedSpecialPurposeCIDRs = make([]net.IPNet, 0, len(ciders))
@@ -592,6 +595,24 @@ func isReservedSpecialPurposeAddress(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// embeddedIPv4 returns the IPv4 addresses an IPv6 transition address leads to:
+// NAT64 (64:ff9b::/96), 6to4 (2002::/16) and Teredo (2001::/32, server and
+// obfuscated client).
+func embeddedIPv4(ip net.IP) []net.IP {
+	if ip.To4() != nil || len(ip) != net.IPv6len {
+		return nil
+	}
+	switch {
+	case bytes.HasPrefix(ip, []byte{0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0}):
+		return []net.IP{net.IP(ip[12:16])}
+	case ip[0] == 0x20 && ip[1] == 0x02:
+		return []net.IP{net.IP(ip[2:6])}
+	case bytes.HasPrefix(ip, []byte{0x20, 0x01, 0, 0}):
+		return []net.IP{net.IP(ip[4:8]), net.IPv4(^ip[12], ^ip[13], ^ip[14], ^ip[15])}
+	}
+	return nil
 }
 
 // errSSRFBlocked is the sentinel a forbidden dial resolves to. It is
@@ -626,6 +647,7 @@ func IsForbiddenSSRFAddress(ip net.IP) bool {
 //     192.0.0.0/24 (Protocol Assignments, RFC 6890), 192.0.2.0/24 (TEST-NET-1, RFC 5737),
 //     198.51.100.0/24 (TEST-NET-2, RFC 5737), 203.0.113.0/24 (TEST-NET-3, RFC 5737),
 //     240.0.0.0/4 (Reserved, RFC 1112), 255.255.255.255/32 (Limited broadcast).
+//   - IPv6 transition addresses (see embeddedIPv4) whose IPv4 is forbidden.
 //   - IPv6: 100::/64 (Discard-Only, RFC 6666), 2001:db8::/32 (Documentation, RFC 3849),
 //     3fff::/20 (Documentation, RFC 9637), 2001:20::/28 (ORCHIDv2, RFC 7343).
 //
@@ -641,7 +663,8 @@ func isForbiddenSSRFAddress(ip net.IP) bool {
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
 		ip.IsUnspecified() ||
-		isReservedSpecialPurposeAddress(ip)
+		isReservedSpecialPurposeAddress(ip) ||
+		slices.ContainsFunc(embeddedIPv4(ip), isForbiddenSSRFAddress)
 }
 
 // ssrfControlHook is the net.Dialer.Control callback. For "tcp"/"udp"

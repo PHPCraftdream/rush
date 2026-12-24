@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -21,14 +22,29 @@ const maxAuthBodyBytes = 4 << 10
 // supplied by the browser user before a session cookie is issued.
 type Auth struct {
 	token string // hex-encoded random token
+	// session is the cookie value: never the token itself.
+	session string
 }
 
 func NewAuth() *Auth {
+	return &Auth{token: randomHex(), session: randomHex()}
+}
+
+func randomHex() string {
 	b := make([]byte, 20)
 	if _, err := rand.Read(b); err != nil {
 		panic("server: cannot generate auth token: " + err.Error())
 	}
-	return &Auth{token: hex.EncodeToString(b)}
+	return hex.EncodeToString(b)
+}
+
+// sessionCookieName carries the port: cookies are not isolated by port, so two
+// servers on one host would otherwise overwrite each other's login.
+func sessionCookieName(r *http.Request) string {
+	if _, port, err := net.SplitHostPort(r.Host); err == nil && port != "" {
+		return cookieName + "_" + port
+	}
+	return cookieName
 }
 
 // Token returns the human-visible token string to print in the terminal.
@@ -85,8 +101,8 @@ func (a *Auth) HandleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     cookieName,
-		Value:    a.token,
+		Name:     sessionCookieName(r),
+		Value:    a.session,
 		Path:     "/",
 		HttpOnly: true,
 		// Secure only over TLS: cleartext loopback listeners are allowed and a
@@ -127,7 +143,7 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 //   - ?token=<token> query parameter (for WebSocket clients)
 func (a *Auth) isValid(r *http.Request) bool {
 	// Cookie (primary method for browser clients).
-	if c, err := r.Cookie(cookieName); err == nil && secureCompare(c.Value, a.token) {
+	if c, err := r.Cookie(sessionCookieName(r)); err == nil && secureCompare(c.Value, a.session) {
 		return true
 	}
 	// Authorization header (Bearer token).

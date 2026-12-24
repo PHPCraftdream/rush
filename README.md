@@ -2025,6 +2025,20 @@ permissions: {
 }
 ```
 
+The global config is a floor: when it sets `allowed_tools`, or
+`run.restrict: true`, a project config cannot extend the allowed lists or turn
+the restriction off. A project may only tighten it.
+
+`options.allow_private_network_fetch` is read from the global config only.
+
+A project file that enables a disabled MCP server while Rush is running takes
+effect after a restart too; enabling it in the web UI works at once.
+
+A command that appears or changes in a project file while Rush is running (a
+`$(...)` substitution, a hook, or an MCP server's `type`, `command`, `args` or
+`env`) is applied only after a restart. A server added in the web UI starts at
+once.
+
 ### Restricting `rush run`
 
 Non-interactive `rush run` invocations auto-approve every permission request

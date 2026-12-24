@@ -128,7 +128,7 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 			return nil, err
 		}
 	} else {
-		registerMCPTools(srv, perms, sessions, sessionID, workingDir, toolCh, policy, constrained)
+		registerMCPTools(srv, perms, sessions, sessionID, workingDir, toolCh, policy, constrained, cliptool.WriteScoped(ctx))
 		if mcpProxy != nil && !constrained {
 			registerExternalMCPTools(ctx, srv, perms, sessionID, workingDir, mcpProxy, toolCh)
 		}
@@ -193,7 +193,7 @@ func trackToolCalls(srv *mcp.Server, tracker *clipspec.ToolTracker) {
 
 // registerMCPTools adds Rush native MCP tools. The constrained path includes
 // only the canonical names present in the invocation allowlist.
-func registerMCPTools(srv *mcp.Server, perms permission.Service, sessions session.Service, sessionID string, workingDir string, toolCh chan MCPToolEvent, policy ToolPolicy, constrained bool) {
+func registerMCPTools(srv *mcp.Server, perms permission.Service, sessions session.Service, sessionID string, workingDir string, toolCh chan MCPToolEvent, policy ToolPolicy, constrained, writeScoped bool) {
 	if !constrained || policyHasMCPTool(policy, "bash") {
 		registerBashTool(srv, perms, sessionID, workingDir, toolCh)
 	}
@@ -201,7 +201,7 @@ func registerMCPTools(srv *mcp.Server, perms permission.Service, sessions sessio
 		registerViewTool(srv, perms, sessionID, workingDir, toolCh)
 	}
 	if !constrained || policyHasMCPTool(policy, "write") {
-		registerWriteTool(srv, perms, sessionID, workingDir, toolCh)
+		registerWriteTool(srv, perms, sessionID, workingDir, toolCh, writeScoped)
 	}
 	if !constrained || policyHasMCPTool(policy, "glob") {
 		registerGlobTool(srv, perms, sessionID, workingDir, toolCh)
@@ -270,9 +270,9 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 		"mcp__rush__Glob",
 		"mcp__rush__Grep",
 		"mcp__rush__todos",
-		// CLI built-ins rush doesn't replicate.
+		// CLI built-ins rush doesn't replicate. Not WebFetch: it dials from
+		// this machine past the SSRF guard.
 		"WebSearch",
-		"WebFetch",
 		"Task",
 		"Agent",
 	}
@@ -303,7 +303,7 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 	return []string{
 		"--tools", strings.Join(builtins, ","),
 		"--allowedTools", strings.Join(allowed, ","),
-		"--disallowedTools", "TodoWrite",
+		"--disallowedTools", "TodoWrite,WebFetch",
 	}
 }
 

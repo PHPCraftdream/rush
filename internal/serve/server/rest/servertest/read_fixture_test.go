@@ -20,7 +20,10 @@ type apiReadFixture struct {
 	sessions []session.Session
 	messages []message.Message
 	models   []api.APIModel
+	foreign  string // ID of another checkout's session
 }
+
+func (f apiReadFixture) OwnsSession(item session.Session) bool { return item.ID != f.foreign }
 
 func (f apiReadFixture) ListSessions(context.Context) ([]session.Session, error) {
 	return append([]session.Session(nil), f.sessions...), nil
