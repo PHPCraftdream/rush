@@ -1,13 +1,23 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
+	"time"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	appPkg "github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -162,4 +172,146 @@ func TestServeWSControlPlaneIsGuarded(t *testing.T) {
 	if list, _ := exchange(t, conn, WSMessage{ID: "still-alive", Type: CmdListSessions}); list.Type != EventSessionsList {
 		t.Fatalf("server stopped serving after a refused shutdown_server: %+v", list)
 	}
+}
+
+// wsToolCoordinator runs one "tool call" per turn and reports the decision.
+type wsToolCoordinator struct {
+	*apiPermissionListenerCoordinator
+}
+
+func (c wsToolCoordinator) Run(_ context.Context, sessionID, _ string, _ ...message.Attachment) (*fantasy.AgentResult, error) {
+	c.results <- wsToolGranted(c.app, sessionID)
+	return nil, nil
+}
+
+func (wsToolCoordinator) BuildSystemPromptForSession(context.Context, string) (string, error) {
+	return "", nil
+}
+
+// wsToolGranted asks for a tool call nobody answers: nil only if auto-approved.
+func wsToolGranted(a *appPkg.App, sessionID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	granted, err := a.Permissions.Request(ctx, permission.CreatePermissionRequest{
+		SessionID: sessionID, ToolCallID: "ws-mode-" + sessionID, ToolName: "edit", Action: "write", Description: "write",
+	})
+	if err == nil && !granted {
+		err = errors.New("tool permission denied")
+	}
+	return err
+}
+
+func newWSToolApp(t *testing.T) (*appPkg.App, chan error) {
+	t.Helper()
+	isolateAPIGlobals(t)
+	app := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	results := make(chan error, 8)
+	app.AgentCoordinator = wsToolCoordinator{&apiPermissionListenerCoordinator{Coordinator: app.AgentCoordinator, app: app, results: results}}
+	return app, results
+}
+
+// wsCreatedSession sends create_session or fork_session and returns the new id.
+func wsCreatedSession(t *testing.T, a *appPkg.App, conn *websocket.Conn, msg WSMessage) string {
+	t.Helper()
+	known := map[string]bool{}
+	before, err := a.Sessions.List(t.Context())
+	require.NoError(t, err)
+	for _, s := range before {
+		known[s.ID] = true
+	}
+	sendCommand(t, conn, msg)
+	awaitType(t, conn, EventSessionCreated)
+	after, err := a.Sessions.List(t.Context())
+	require.NoError(t, err)
+	for _, s := range after {
+		if !known[s.ID] {
+			return s.ID
+		}
+	}
+	t.Fatalf("%s created no session", msg.Type)
+	return ""
+}
+
+// requireWSArmsAndRuns is the unchanged path: create, fork and send auto-approve.
+func requireWSArmsAndRuns(t *testing.T, a *appPkg.App, results chan error, conn *websocket.Conn) {
+	t.Helper()
+	created := wsCreatedSession(t, a, conn, WSMessage{ID: "create", Type: CmdCreateSession})
+	require.NoError(t, wsToolGranted(a, created), "create_session must auto-approve")
+	forked := wsCreatedSession(t, a, conn, WSMessage{ID: "fork", Type: CmdForkSession, Payload: json.RawMessage(`{"sessionID":"` + created + `"}`)})
+	require.NoError(t, wsToolGranted(a, forked), "fork_session must auto-approve")
+	sess, err := a.Sessions.Create(t.Context(), "send target")
+	require.NoError(t, err)
+	sendCommand(t, conn, WSMessage{ID: "send", Type: CmdSendMessage, Payload: json.RawMessage(`{"sessionID":"` + sess.ID + `","content":"go"}`)})
+	select {
+	case got := <-results:
+		require.NoError(t, got, "send_message must run auto-approved")
+	case <-time.After(10 * time.Second):
+		t.Fatal("send_message did not reach the agent")
+	}
+}
+
+func serveWSModeConn(t *testing.T, app *appPkg.App, scopes []string, mode string) *websocket.Conn {
+	t.Helper()
+	store := config.GlobalAPITokenStore()
+	token, _, err := store.CreateAPIToken("ws mode "+mode, scopes, mode, nil)
+	require.NoError(t, err)
+	policy := ListenerPolicy{
+		Address: "127.0.0.1:0", Surfaces: []ListenerSurface{SurfaceREST, SurfaceWS}, AllowAdmin: true,
+		Limits: ListenerLimits{MaxConnsPerToken: 10, RPS: 100000, Burst: 100000},
+	}
+	api, err := NewServeAPI(policy, app, store, nil)
+	require.NoError(t, err)
+	api.Configure(&policy)
+	base := startPolicyServer(t, NewWithPolicy(app, policy, nil))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, api.Stop(ctx))
+	})
+	f := &scopeFixture{endpoint: "ws" + strings.TrimPrefix(base, "http"), tokens: map[string]string{mode: token}}
+	return f.dial(t, mode)
+}
+
+func TestServeWSRefusesAgentWorkWithoutAutoApprove(t *testing.T) {
+	for _, mode := range []string{"ask", "readonly"} {
+		t.Run(mode, func(t *testing.T) {
+			app, results := newWSToolApp(t)
+			// admin scope: only the permission mode can refuse.
+			conn := serveWSModeConn(t, app, []string{"admin"}, mode)
+			created := wsCreatedSession(t, app, conn, WSMessage{ID: "create", Type: CmdCreateSession})
+			require.Error(t, wsToolGranted(app, created), "create_session armed auto-approval")
+			forked := wsCreatedSession(t, app, conn, WSMessage{ID: "fork", Type: CmdForkSession, Payload: json.RawMessage(`{"sessionID":"` + created + `"}`)})
+			require.Error(t, wsToolGranted(app, forked), "fork_session armed auto-approval")
+
+			payload := json.RawMessage(`{"sessionID":"` + created + `","content":"go"}`)
+			for _, command := range []string{
+				"send_message", "interrupt_and_send", "inject_message", "rerun_message", "summarize_session",
+				"initialize_project", "batch_add", "batch_answer", "batch_drain", "update_todos",
+				"set_system_prompt", "update_message_content", "update_message_thinking", "update_message_part",
+			} {
+				reply, _ := exchange(t, conn, WSMessage{ID: command, Type: command, Payload: payload})
+				require.Equal(t, EventError, reply.Type, command)
+				require.Equal(t, "forbidden: token permission mode does not allow agent work over WebSocket", reply.Error, command)
+			}
+			require.Empty(t, results, "a refused command reached the agent")
+			require.Error(t, wsToolGranted(app, created), "a refused command armed auto-approval")
+		})
+	}
+}
+
+func TestServeWSAutoTokenStillRunsAutoApproved(t *testing.T) {
+	app, results := newWSToolApp(t)
+	requireWSArmsAndRuns(t, app, results, serveWSModeConn(t, app, []string{"admin"}, "auto"))
+}
+
+// The built-in web UI has no principal.
+func TestWebUIWSStillRunsAutoApproved(t *testing.T) {
+	app, results := newWSToolApp(t)
+	srv := New(app, "127.0.0.1:0", nil)
+	srv.updateNotice = func(context.Context, *Hub) {}
+	base := startPolicyServer(t, srv)
+	conn, _, err := dialServeWS(t, "ws"+strings.TrimPrefix(base, "http"), srv.Token()) //nolint:bodyclose // gorilla upgrade responses carry no body
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	requireWSArmsAndRuns(t, app, results, conn)
 }

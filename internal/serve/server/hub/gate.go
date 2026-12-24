@@ -30,9 +30,11 @@ type GateOptions struct {
 	CheckOrigin func(*http.Request) bool
 	UIAuth      bool
 	AllowAdmin  bool
-	OnIncoming  func(ctx context.Context, c *Client, raw []byte)
-	BeforeWrite func([]byte)
-	Workers     *sync.WaitGroup
+	// AllowAutoApprove is the listener's allow_auto_approve.
+	AllowAutoApprove bool
+	OnIncoming       func(ctx context.Context, c *Client, raw []byte)
+	BeforeWrite      func([]byte)
+	Workers          *sync.WaitGroup
 }
 
 // gate serves the "/ws" endpoint: upgrade, hello, revocation watch, client
@@ -43,6 +45,7 @@ type gate struct {
 	checkOrigin func(*http.Request) bool
 	uiAuth      bool
 	allowAdmin  bool
+	allowAuto   bool
 	onIncoming  func(context.Context, *Client, []byte)
 	beforeWrite func([]byte)
 	workers     *sync.WaitGroup
@@ -56,6 +59,7 @@ func NewGate(opts GateOptions) http.Handler {
 		checkOrigin: opts.CheckOrigin,
 		uiAuth:      opts.UIAuth,
 		allowAdmin:  opts.AllowAdmin,
+		allowAuto:   opts.AllowAutoApprove,
 		onIncoming:  opts.OnIncoming,
 		beforeWrite: opts.BeforeWrite,
 		workers:     opts.Workers,
@@ -112,7 +116,7 @@ func (g *gate) handleWS(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}
 	if !g.uiAuth {
 		if principal, ok := apiauth.PrincipalFrom(r.Context()); ok {
-			c.auth = NewClientAuth(principal, CommandPolicy{AllowAdmin: g.allowAdmin})
+			c.auth = NewClientAuth(principal, CommandPolicy{AllowAdmin: g.allowAdmin, AllowAutoApprove: g.allowAuto})
 		}
 	}
 	g.workers.Add(1)
