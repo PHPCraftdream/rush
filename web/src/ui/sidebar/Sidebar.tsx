@@ -2,7 +2,7 @@ import type { KeyboardEvent } from "react";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import { setActiveSession, removeSession } from "../../actions";
-import { wsRequest, ownSessions, sendLoadMessages } from "../../backend";
+import { ws, wsRequest, ownSessions, sendLoadMessages } from "../../backend";
 import type { Session } from "../../domain/types";
 import { configCarburetor } from "../../state/config/config";
 import { sessionsCarburetor } from "../../state/sessions/sessions";

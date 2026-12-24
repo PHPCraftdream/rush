@@ -33,9 +33,10 @@
  *  - delete_other_sessions full success removes every non-kept row and closes the dialog
  *  - a rejected delete of the operator's only session does not cascade into a
  *    spurious create_session
+ *  - Enter on a focused dialog button does what that button does
  */
 
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { setupMockWS } from "./helpers";
 import { sendMockWSMessage } from "./helpers";
 import { waitForWSSend } from "./helpers";
@@ -216,4 +217,44 @@ test("a rejected delete of the operator's only session does not spuriously creat
   await page.waitForTimeout(500);
   const sent = await page.evaluate(pickSentFrames, "create_session");
   expect(sent, "a rejected delete of the only session must not trigger a spurious create_session").toEqual([]);
+});
+
+// ── Enter on the confirm dialog ─────────────────────────────────────────
+
+/** Browser-side: how many delete_session frames the page has sent. */
+function countDeletes() {
+  const sent = (window as unknown as Record<string, unknown>).__wsSent as Array<{ type: string }>;
+  let count = 0;
+  for (const m of sent) if (m.type === "delete_session") count += 1;
+  return count;
+}
+
+/** Opens the delete confirmation of one session. */
+async function openDeleteDialog(page: Page) {
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "enter-die", Title: "Doomed" })],
+  });
+  await page.getByTestId("session-enter-die").hover();
+  await page.getByTestId("session-delete-enter-die").click();
+  await expect(page.getByTestId("confirm-dialog")).toBeVisible();
+}
+
+test("Enter on the focused Cancel button cancels without deleting", async ({ page }) => {
+  await openDeleteDialog(page);
+  await page.getByTestId("confirm-dialog").getByRole("button", { name: "Cancel" }).press("Enter");
+
+  await expect(page.getByTestId("confirm-dialog")).toBeHidden();
+  expect(await page.evaluate(countDeletes)).toBe(0);
+});
+
+test("Enter right after opening confirms once", async ({ page }) => {
+  await openDeleteDialog(page);
+  const confirm = page.getByTestId("confirm-dialog").getByRole("button", { name: "Delete", exact: true });
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Enter");
+
+  await waitForWSSend(page, "delete_session");
+  expect(await page.evaluate(countDeletes)).toBe(1);
 });
