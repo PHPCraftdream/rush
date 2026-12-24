@@ -16,6 +16,16 @@ type CreatePermissionRequest struct {
 	Action      string `json:"action"`
 	Params      any    `json:"params"`
 	Path        string `json:"path"`
+	// RunDir is a command tool's run root: allow_bash approves a command only
+	// when Path is that directory. Empty means no check.
+	RunDir string `json:"-"`
+}
+
+// DelegateRunAllowlistSetter limits the sub-agents of sessions that carry no
+// restricted-run policy themselves (`rush batch`: the operator's own leaves
+// stay unrestricted, the agent leaves do not).
+type DelegateRunAllowlistSetter interface {
+	SetDelegateRunAllowlist(allowlist RunAllowlist)
 }
 
 type PermissionNotification struct {

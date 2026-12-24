@@ -123,6 +123,23 @@ func TestCheckForbiddenWrite_CaseInsensitiveOnWindows(t *testing.T) {
 		"on Windows, paths must match case-insensitively")
 }
 
+func TestCheckForbiddenWrite_TrailingDotsAndSpacesOfANewFile(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows drops trailing dots and spaces")
+	}
+	root := t.TempDir()
+	t.Setenv(toolcore.ForbiddenWritesEnv, filepath.Join(root, "gen", "out.json"))
+
+	for _, path := range []string{
+		filepath.Join(root, "gen", "out.json."),
+		filepath.Join(root, "gen", "out.json "),
+		filepath.Join(root, "gen ", "out.json"),
+	} {
+		require.Error(t, toolcore.CheckForbiddenWrite(path), "%q", path)
+		require.Error(t, toolcore.CheckForbiddenWriteResolved(path), "%q", path)
+	}
+}
+
 func TestCheckForbiddenWrite_EnvVarConst(t *testing.T) {
 	// Document the exact env var name as a stable contract for
 	// orchestrators that set it before exec'ing rush.

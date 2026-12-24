@@ -918,7 +918,7 @@ Resuming in that case queues a new run behind the held ask. See
 #### Env-vars to know
 
 - **`RUSH_FORBID_WRITES`** — comma-separated paths the `write`/`edit`/
-  `multiedit` tools must NOT touch. **Set this to the stdout-redirect
+  `multiedit`/`download` tools (and the CLI models' `Write`) must NOT touch. **Set this to the stdout-redirect
   target before every `rush run`** — otherwise the model can pick the
   same filename it sees in the prompt and overwrite your envelope
   output. Tool calls to forbidden paths fail visibly to the model;
@@ -2009,9 +2009,10 @@ in the root of your project or in subdirectories.
 
 ### Allowing Tools
 
-By default, Rush will ask you for permission before running tool calls. If
-you'd like, you can allow tools to be executed without prompting you for
-permissions. Use this with care.
+The web UI has no permission dialog: like `rush run`, it approves every tool
+call of its sessions without asking (an access token may forbid this).
+`allowed_tools` lists the tools that are approved without a prompt wherever a
+session does ask. Use this with care.
 
 ```ktav
 permissions: {
@@ -2044,7 +2045,9 @@ once.
 Non-interactive `rush run` invocations auto-approve every permission request
 by default (no human is on the keyboard). The `permissions.run` block flips
 that to deny-by-default so an unattended run can be scoped to a known-safe
-allowlist. Interactive sessions (TUI / web) are never affected.
+allowlist. Web sessions are not limited by it: they keep approving everything.
+In `rush batch run` and `rush batch resume` it limits the `agent` leaves and
+their sub-agents; the other leaves are your own commands and run as written.
 
 Set `permissions.run.restrict` to `true`, then list the non-bash tools
 (`allow_tools`, same `tool` / `tool:action` syntax as `allowed_tools`) and
@@ -2076,10 +2079,15 @@ permissions: {
   `"ls && rm -rf /"`.
 - `exact:cmd` — whole-string equality after trimming whitespace; same
   chaining guard.
-- `glob:pat` — `filepath.Match` against the raw command string. No chaining
-  guard (explicit user wildcard).
-- `regex:pat` — regexp match against the raw command string. No chaining
-  guard (explicit user pattern).
+- `glob:pat` — `*` matches any run of characters (`/` included), `?` one
+  character; the pattern covers the whole command. Same chaining guard.
+- `regex:pat` — regexp match against the command string. A chained command
+  (or one with escapes or brace expansion) is approved only when the match
+  covers all of it, so `regex:^go (test|build)` approves `go test ./...` but
+  not `go test; rm -rf /`.
+
+A command is approved only when it runs in the run's working directory: a
+`working_dir` that points anywhere else, a subfolder included, is denied.
 
 `allow_tools` entries for `"bash"` / `"bash:execute"` are intentionally
 ignored by the run gate — bash is governed solely by `allow_bash`, so an

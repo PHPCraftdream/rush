@@ -170,6 +170,7 @@ func registerBashTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			Action:      "run",
 			Params:      input,
 			Path:        wd,
+			RunDir:      workingDir,
 		})
 		if err != nil {
 			slog.Debug("cliprovider: MCP Bash permission error", "err", err)
@@ -274,7 +275,7 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		defer emitToolEnd(toolCh, id)
 
 		logical := resolvePath(input.Path, workingDir)
-		if err := toolcore.CheckForbiddenWrite(logical); err != nil {
+		if err := toolcore.CheckForbiddenWriteResolved(logical); err != nil {
 			return toolError(err.Error()), nil, nil
 		}
 		// The question names, and the call writes, where links really lead.

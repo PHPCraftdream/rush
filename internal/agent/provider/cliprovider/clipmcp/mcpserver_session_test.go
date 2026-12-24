@@ -248,6 +248,20 @@ func TestMCPServerWriteRefusesConfigFileInLimitedRun(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(workingDir, "rush.json"))
 }
 
+func TestMCPWriteHonoursForbiddenWrites(t *testing.T) {
+	workingDir := t.TempDir()
+	t.Setenv("RUSH_FORBID_WRITES", filepath.Join(workingDir, "out.json"))
+	perms := newMCPTestPermissionService(t, workingDir)
+	perms.AutoApproveSession("owner-session")
+	client := connectMCPTestClient(t, newMCPTestServer(t, perms, "owner-session", workingDir, nil))
+
+	denied := callMCPTool(t, client, "Write", mcpWriteInput{Path: "out.json", Content: "nope"})
+	require.True(t, denied.IsError)
+	require.NoFileExists(t, filepath.Join(workingDir, "out.json"))
+	allowed := callMCPTool(t, client, "Write", mcpWriteInput{Path: "other.json", Content: "ok"})
+	require.False(t, allowed.IsError)
+}
+
 func TestMCPServerRestrictedSessionAllowlistUsesBashInput(t *testing.T) {
 	workingDir := t.TempDir()
 	path := filepath.Join(workingDir, "read.txt")

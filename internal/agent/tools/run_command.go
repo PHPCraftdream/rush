@@ -161,9 +161,11 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 				if msg := pathInsideWorkingDir(workingDir, params.WorkingDir); msg != "" {
 					return fantasy.NewTextErrorResponse(msg), nil
 				}
-				// Join (validated above) so execDir is absolute — cmd.Dir
-				// is resolved against THIS process's cwd, not workingDir.
-				execDir = filepath.Join(workingDir, params.WorkingDir)
+				// A relative cmd.Dir would resolve against this process's cwd.
+				execDir = params.WorkingDir
+				if !filepath.IsAbs(execDir) {
+					execDir = filepath.Join(workingDir, execDir)
+				}
 			}
 
 			// A17: same orchestrator-commits rule as the bash tool — git
@@ -199,12 +201,11 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for executing commands")
 			}
 
-			// Every run_command call executes a program — there is no
-			// safe-read-only fast path, so a permission request is ALWAYS
-			// raised.
+			// No safe-read-only fast path: every program asks.
 			p, err := permissions.Request(ctx, permission.CreatePermissionRequest{
 				SessionID:   sessionID,
 				Path:        execDir,
+				RunDir:      workingDir,
 				ToolCallID:  call.ID,
 				ToolName:    RunCommandToolName,
 				Action:      "execute",

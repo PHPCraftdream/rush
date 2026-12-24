@@ -176,7 +176,7 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				}
 			}
 
-			isSafeReadOnly := toolcore.IsSafeReadOnlyCommand(params.Command)
+			isSafeReadOnly := toolcore.IsSafeReadOnlyIn(params.Command, workingDir, execWorkingDir)
 
 			sessionID := toolcore.GetSessionFromContext(ctx)
 			if sessionID == "" {
@@ -185,6 +185,7 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 			permissionRequest := permission.CreatePermissionRequest{
 				SessionID:   sessionID,
 				Path:        execWorkingDir,
+				RunDir:      workingDir,
 				ToolCallID:  call.ID,
 				ToolName:    BashToolName,
 				Action:      "execute",

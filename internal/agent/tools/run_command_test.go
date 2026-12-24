@@ -328,6 +328,35 @@ func (m *recordingRunCommandPermissionService) Request(ctx context.Context, req 
 	return m.recordingPermissionService.Request(ctx, req)
 }
 
+func TestRunCommand_AbsoluteWorkingDirIsUsedAsIs(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	perms := &recordingRunCommandPermissionService{
+		recordingPermissionService: &recordingPermissionService{
+			Broker: pubsub.NewBroker[permission.PermissionRequest](),
+		},
+	}
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+
+	runRunCommandTool(t, NewRunCommandTool(perms, root), ctx, RunCommandParams{
+		Program: "go", Args: []string{"version"}, WorkingDir: sub,
+	})
+	require.Equal(t, sub, perms.lastParams.Path)
+	require.Equal(t, root, perms.lastParams.RunDir)
+}
+
+func TestBashTool_ListingOutsideTheRunRootAsks(t *testing.T) {
+	root := t.TempDir()
+	tool, perms := newBashToolWithRecordingPerms(root, false)
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+
+	resp := runBashTool(t, tool, ctx, BashParams{Command: "ls", WorkingDir: t.TempDir()})
+
+	require.Equal(t, 1, perms.requestCount)
+	require.Contains(t, resp.Content, "User denied permission")
+}
+
 func TestRunCommand_PermissionRequested(t *testing.T) {
 	dir := t.TempDir()
 	perms := &recordingRunCommandPermissionService{

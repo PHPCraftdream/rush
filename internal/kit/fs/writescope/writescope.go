@@ -7,6 +7,7 @@ package writescope
 import (
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
 )
 
@@ -231,7 +232,17 @@ func matchSegsAt(pattern, segs []string, pi, si int) bool {
 	return si == len(segs)
 }
 
-// splitRel splits a slash-separated relative path into segments.
+// splitRel splits a slash-separated relative path into segments. Windows
+// drops trailing dots and spaces of a name, so they are dropped here too.
 func splitRel(rel string) []string {
-	return strings.Split(path.Clean(strings.ReplaceAll(rel, "\\", "/")), "/")
+	segs := strings.Split(path.Clean(strings.ReplaceAll(rel, "\\", "/")), "/")
+	if runtime.GOOS != "windows" {
+		return segs
+	}
+	for i, seg := range segs {
+		if name := strings.TrimRight(seg, ". "); name != "" {
+			segs[i] = name
+		}
+	}
+	return segs
 }
