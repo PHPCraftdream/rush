@@ -19,7 +19,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
-	agenttools "github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -253,22 +252,31 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 
 // ── web_fetch ────────────────────────────────────────────────────────────────
 
+const webFetchToolName = "web_fetch"
+
+type webFetchInput struct {
+	URL string `json:"url" description:"The URL to fetch content from"`
+}
+
 // registerWebFetchTool exposes Rush's SSRF-guarded web_fetch.
 func registerWebFetchTool(srv *mcp.Server, perms permission.Service, sessionID, workingDir string, toolCh chan mcpToolEvent) {
-	fetch := agenttools.NewWebFetchTool("", nil) // large pages go to the temp dir
+	fetch := cliptool.WebFetch()
+	if fetch == nil {
+		return
+	}
 	mcp.AddTool(srv, &mcp.Tool{
-		Name:        agenttools.WebFetchToolName,
+		Name:        webFetchToolName,
 		Description: "Fetch the content of a URL.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input agenttools.WebFetchParams) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input webFetchInput) (*mcp.CallToolResult, any, error) {
 		id := uuid.New().String()
 		inputJSON, _ := json.Marshal(input)
-		emitToolStart(toolCh, id, agenttools.WebFetchToolName, string(inputJSON))
+		emitToolStart(toolCh, id, webFetchToolName, string(inputJSON))
 		defer emitToolEnd(toolCh, id)
 
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,
-			ToolName:    agenttools.WebFetchToolName,
+			ToolName:    webFetchToolName,
 			Description: "Fetch URL: " + input.URL,
 			Action:      "fetch",
 			Path:        workingDir,
@@ -277,7 +285,7 @@ func registerWebFetchTool(srv *mcp.Server, perms permission.Service, sessionID, 
 		if err != nil || !granted {
 			return toolError("fetch denied"), nil, nil
 		}
-		response, err := fetch.Run(ctx, fantasy.ToolCall{ID: id, Name: agenttools.WebFetchToolName, Input: string(inputJSON)})
+		response, err := fetch.Run(ctx, fantasy.ToolCall{ID: id, Name: webFetchToolName, Input: string(inputJSON)})
 		if err != nil {
 			return toolError(err.Error()), nil, nil
 		}
