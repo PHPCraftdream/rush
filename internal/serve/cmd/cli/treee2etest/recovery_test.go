@@ -11,6 +11,7 @@ import (
 	"time"
 
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -215,6 +216,17 @@ func TestKilledRunAnswerIsListedAndContinued(t *testing.T) {
 	f.run(t, "other", "CALL-plain")
 	time.Sleep(1100 * time.Millisecond)
 
+	// Why a killed run leaves a tree marked: print the registry on the way.
+	logRegistry := func(when string) {
+		conn, err := migrater.OpenReadDB(filepath.Join(f.data, "trees", "tree_registry.db"))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, conn.Close()) }()
+		t.Log(when)
+		for _, table := range []string{"tree_summaries", "tree_dirty", "tree_work"} {
+			logRows(t, conn, table)
+		}
+	}
+	logRegistry("before the killed run")
 	// The detached job keeps the run alive after its answer.
 	dir := t.TempDir()
 	release := filepath.Join(dir, "release")
@@ -243,6 +255,7 @@ func TestKilledRunAnswerIsListedAndContinued(t *testing.T) {
 	require.NoError(t, cmd.Process.Kill())
 	<-exited
 	require.NoError(t, os.WriteFile(release, nil, 0o600))
+	logRegistry("after the kill")
 	require.Equal(t, []string{"moved"}, f.unsummarized(t))
 
 	type item struct {
