@@ -4,6 +4,7 @@ package shexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -18,6 +19,9 @@ import (
 
 // defaultKillTimeout matches mvdan's DefaultExecHandler default.
 const DefaultKillTimeout = 2 * time.Second
+
+// OutputWaitDelay bounds Wait on output held open after the process exited.
+const OutputWaitDelay = 5 * time.Second
 
 // isolateProcess on Windows just hides the console window (session
 // isolation via Setsid is a Unix-only concept; Windows process-group
@@ -89,81 +93,92 @@ func ProcessGroupExecHandler(killTimeout time.Duration, registerProcess func(int
 				return RetainedCommandResult(ctx, hc.Stderr, err)
 			}
 		}
-		// The small window between Start and AssignProcessToJobObject is
-		// accepted: children created inside it escape the job and remain
-		// reachable only via the taskkill /T fallback. CREATE_SUSPENDED was
-		// considered and deliberately NOT used because it would change
-		// observable behavior (pipe/exit-status timing and potential
-		// deadlocks on resume), which is not proven behavior-preserving
-		// here.
-		err = cmd.Start()
-		if err == nil {
-			var job commandJob
-			// A failed job never fails the command; teardown then relies
-			// on the taskkill /T fallback below, exactly as before.
-			_ = assignProcessJob(&cmd, &job)
-			if registerProcess != nil && cmd.Process != nil {
-				registerProcess(cmd.Process.Pid)
-			}
-			var waitMu sync.Mutex
-			waitFinished := false
-			cancellationWon := false
-			cancelStarted := make(chan struct{})
-			cancelDone := make(chan struct{})
-			stopf := context.AfterFunc(ctx, func() {
-				close(cancelStarted)
-				defer close(cancelDone)
-				waitMu.Lock()
-				if waitFinished {
-					waitMu.Unlock()
-					return
-				}
-				cancellationWon = true
-				pid := cmd.Process.Pid
-				waitMu.Unlock()
-				// cmd.Stdout/Stderr here are plain io.Writers (our
-				// boundedBuffer, not *os.File), so os/exec backs them with an
-				// OS pipe and a copy-goroutine that cmd.Wait() joins. That
-				// goroutine only sees EOF once EVERY process holding the
-				// pipe's write end closes it. A plain Process.Signal —
-				// Go doesn't support sending Interrupt on Windows anyway,
-				// so this was always a hard kill — only terminates this
-				// DIRECT child; any grandchild it spawned (a dev-server or
-				// proxy forking a worker process is a common real case)
-				// keeps its inherited copy of the handle open, so
-				// cmd.Wait() then hangs indefinitely instead of returning
-				// once the direct child is gone. Tree-kill via taskkill /T
-				// instead, matching procinfo.KillProcess's approach to the
-				// exact same class of problem in `rush sessions kill` —
-				// it kills the direct process AND everything Windows
-				// recorded as its descendant.
-				// TerminateJobObject first: unlike taskkill /T it reaches
-				// orphaned descendants whose parents already exited. The
-				// direct-child kill below stays as the fallback for when
-				// the job could not be created or assigned.
-				job.terminate()
-				if pid > 0 {
-					_ = procinfo.KillProcess(pid)
-				}
-			})
-			err = cmd.Wait()
-			waitMu.Lock()
-			waitFinished = true
-			waitMu.Unlock()
-			if !stopf() {
-				<-cancelStarted
-				<-cancelDone
-			}
-			// Close only after the kill callback is fully joined, so the
-			// terminate inside it always sees a live handle.
-			job.close()
-			waitMu.Lock()
-			canceled := cancellationWon
-			waitMu.Unlock()
-			return windowsCommandResult(ctx, hc.Stderr, err, canceled)
-		}
-		return windowsCommandResult(ctx, hc.Stderr, err, false)
+		return RunTree(ctx, hc.Stderr, &cmd, killTimeout, registerProcess)
 	}
+}
+
+// RunTree runs cmd in a per-command job and kills its process tree when ctx is
+// done. cmd must not carry a cancel of its own; killTimeout is unused here.
+func RunTree(ctx context.Context, stderr io.Writer, cmd *exec.Cmd, _ time.Duration, registerProcess func(int)) error {
+	IsolateProcess(cmd)
+	// The small window between Start and AssignProcessToJobObject is
+	// accepted: children created inside it escape the job and remain
+	// reachable only via the taskkill /T fallback. CREATE_SUSPENDED was
+	// considered and deliberately NOT used because it would change
+	// observable behavior (pipe/exit-status timing and potential
+	// deadlocks on resume), which is not proven behavior-preserving
+	// here.
+	err := cmd.Start()
+	if err == nil {
+		var job commandJob
+		// A failed job never fails the command; teardown then relies
+		// on the taskkill /T fallback below, exactly as before.
+		_ = assignProcessJob(cmd, &job)
+		if registerProcess != nil && cmd.Process != nil {
+			registerProcess(cmd.Process.Pid)
+		}
+		var waitMu sync.Mutex
+		waitFinished := false
+		cancellationWon := false
+		cancelStarted := make(chan struct{})
+		cancelDone := make(chan struct{})
+		stopf := context.AfterFunc(ctx, func() {
+			close(cancelStarted)
+			defer close(cancelDone)
+			waitMu.Lock()
+			if waitFinished {
+				waitMu.Unlock()
+				return
+			}
+			cancellationWon = true
+			pid := cmd.Process.Pid
+			waitMu.Unlock()
+			// cmd.Stdout/Stderr here are plain io.Writers (not
+			// *os.File), so os/exec backs them with an
+			// OS pipe and a copy-goroutine that cmd.Wait() joins. That
+			// goroutine only sees EOF once EVERY process holding the
+			// pipe's write end closes it. A plain Process.Signal —
+			// Go doesn't support sending Interrupt on Windows anyway,
+			// so this was always a hard kill — only terminates this
+			// DIRECT child; any grandchild it spawned (a dev-server or
+			// proxy forking a worker process is a common real case)
+			// keeps its inherited copy of the handle open, so
+			// cmd.Wait() then hangs indefinitely instead of returning
+			// once the direct child is gone. Tree-kill via taskkill /T
+			// instead, matching procinfo.KillProcess's approach to the
+			// exact same class of problem in `rush sessions kill` —
+			// it kills the direct process AND everything Windows
+			// recorded as its descendant.
+			// TerminateJobObject first: unlike taskkill /T it reaches
+			// orphaned descendants whose parents already exited. The
+			// direct-child kill below stays as the fallback for when
+			// the job could not be created or assigned.
+			job.terminate()
+			if pid > 0 {
+				_ = procinfo.KillProcess(pid)
+			}
+		})
+		err = cmd.Wait()
+		// Success with leftover output holders (only under WaitDelay).
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
+		waitMu.Lock()
+		waitFinished = true
+		waitMu.Unlock()
+		if !stopf() {
+			<-cancelStarted
+			<-cancelDone
+		}
+		// Close only after the kill callback is fully joined, so the
+		// terminate inside it always sees a live handle.
+		job.close()
+		waitMu.Lock()
+		canceled := cancellationWon
+		waitMu.Unlock()
+		return windowsCommandResult(ctx, stderr, err, canceled)
+	}
+	return windowsCommandResult(ctx, stderr, err, false)
 }
 
 func KillRetainedProcess(pid int) error { return procinfo.KillProcess(pid) }
