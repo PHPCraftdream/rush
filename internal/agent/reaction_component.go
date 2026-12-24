@@ -173,7 +173,7 @@ func batchCutoverReactionStore(c agentcall.CoordinatorBatchReactionStore) *sessi
 	if c == nil {
 		return nil
 	}
-	v, ok := coordinatorBatchCutoverFactsBindings.Load(c.BatchReactionStoreBindingKey())
+	v, ok := boundBatchCutoverFacts(c.BatchReactionStoreBindingKey())
 	if !ok {
 		return nil
 	}

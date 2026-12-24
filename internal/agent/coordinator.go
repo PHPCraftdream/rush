@@ -208,6 +208,9 @@ type coordinator struct {
 	// each provider rate-limit wait; see coordinator_rate_limit.go.
 	rateLimitNotify atomic.Pointer[func(sessionID string, until time.Time, attempt int)]
 
+	// batchCutoverFacts is set by BindCoordinatorBatchCutoverFacts.
+	batchCutoverFacts atomic.Pointer[BatchCutoverFacts]
+
 	// Phase 4 autonomous idle-resume guardrails.
 	// persistentMode: true only for the long-lived web server; false for
 	// rush run. Currently written exactly once at process start (no real

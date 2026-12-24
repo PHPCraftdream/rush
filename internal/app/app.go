@@ -192,8 +192,8 @@ type App struct {
 
 	// home is the explicit "this process owns its own data directory" flag
 	// (WS-1, #1142 step C) -- the one input that decides whether legacy
-	// unbound ('') rows are drivable here. It comes from the single source
-	// config.WorkspaceHome() (false only for a linked worktree on the shared data
+	// unbound ('') rows are drivable here. It comes from this App's
+	// ConfigStore.WorkspaceHome (false only for a linked worktree on the shared data
 	// directory, SD-D #1143), NEVER from the
 	// workspace root: a git checkout has a non-empty root and is still a
 	// home process today, so deriving home from the root would refuse every
@@ -390,8 +390,8 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	// process's workspace is the canonical checkout root of the ConfigStore's
 	// working directory -- deliberately ConfigStore.WorkingDir() and not
 	// os.Getwd(), which differ for an SDK host that built its config against
-	// another directory. Home/not-home is a SEPARATE flag from the same
-	// single source, config.WorkspaceHome() (false only for a linked
+	// another directory. Home/not-home is a SEPARATE flag of the same store,
+	// ConfigStore.WorkspaceHome (false only for a linked
 	// worktree on the shared data directory -- every other process owns its
 	// data directory, so every pre-existing legacy row stays drivable); it is handed alongside the root to the session
 	// service and the wake-schedule store, and the agent guard and the
@@ -399,7 +399,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	// taken against a different notion of either value.
 	workingDir := store.WorkingDir()
 	workspaceRoot := config.WorkspaceRoot(workingDir)
-	home := config.WorkspaceHome()
+	home := store.WorkspaceHome()
 
 	// Heartbeat attribution: snapshots land next to the global settings file,
 	// and the startup slot models are what STALE-MODEL comparisons read.
