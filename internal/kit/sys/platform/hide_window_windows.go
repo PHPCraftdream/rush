@@ -9,6 +9,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// SetCommandLine passes line to the child verbatim: cmd.exe does not
+// understand the \" escaping Go applies to arguments.
+func SetCommandLine(cmd *exec.Cmd, line string) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CmdLine = line
+}
+
 // HideConsoleWindow suppresses the console window of a spawned
 // console-subsystem child (rg, npm.cmd, node, git, taskkill, ...).
 // Needed whenever rush itself may have no console of its own to share —

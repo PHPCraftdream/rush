@@ -30,6 +30,8 @@ func RunOnFinishHook(hook, sessionID, exitReason string, cost float64, tokens in
 	switch runtime.GOOS {
 	case "windows":
 		cmd = platform.Command(context.Background(), "cmd", "/c", hook)
+		// /s strips only the outer quotes, so the hook's own quotes survive.
+		platform.SetCommandLine(cmd, `cmd /s /c "`+hook+`"`)
 	default:
 		cmd = platform.Command(context.Background(), "bash", "-c", hook)
 	}
