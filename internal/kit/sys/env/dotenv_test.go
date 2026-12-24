@@ -1,0 +1,47 @@
+package env
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestLoadDotenv(t *testing.T) {
+	// Each fails if its case or prefix leaves dotenvRefused.
+	refused := []string{
+		"APPDATA", "CRUSH_GLOBAL_DATA", "HOME", "HOMEDRIVE", "HOMEPATH",
+		"HTTPS_PROXY", "LOCALAPPDATA", "NODE_EXTRA_CA_CERTS",
+		"NODE_TLS_REJECT_UNAUTHORIZED", "RUSH_GLOBAL_DATA", "RUSH_GLOBAL_DIR",
+		"SSL_CERT_FILE", "USERPROFILE", "Xdg_Data_Home", "http_proxy",
+		"rush_global_config",
+	}
+	const ordinary, present = "DOTENV_TEST_API_KEY", "DOTENV_TEST_PRESENT"
+	content := ordinary + "=from-file\n" + present + "=from-file\n"
+	before := map[string]string{}
+	for _, name := range refused {
+		content += name + "=from-file\n"
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	// Set after the unsets: Windows folds the case of names.
+	t.Setenv("HOME", "real-home")
+	before["HOME"] = "real-home"
+	t.Setenv(ordinary, "")
+	require.NoError(t, os.Unsetenv(ordinary))
+	t.Setenv(present, "real")
+	path := filepath.Join(t.TempDir(), ".env")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+	require.Equal(t, refused, LoadDotenv(path))
+
+	for _, name := range refused {
+		require.Equal(t, before[name], os.Getenv(name), name)
+	}
+	// Fails if LoadDotenv stops setting ordinary keys.
+	require.Equal(t, "from-file", os.Getenv(ordinary))
+	// Fails if LoadDotenv overwrites a variable of the real environment.
+	require.Equal(t, "real", os.Getenv(present))
+	require.Empty(t, LoadDotenv(filepath.Join(t.TempDir(), "absent")))
+}
