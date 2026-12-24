@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -569,7 +570,7 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 		driversFailed = driversErr != nil
 	}
 
-	// A tree that cannot be read marks only its own sessions unreadable.
+	// Calm trees have no facts to read; an unreadable one marks its own only.
 	readable, broken := routed.ReadableSessions(ctx, app.Sessions, ids)
 
 	// Fact kind 2: reaction debt, one statement (same predicates as the
@@ -594,7 +595,7 @@ func (app *App) SessionActivityBatch(ctx context.Context, ids []string) (Session
 	var ends map[string]string
 	var endErr error
 	if app.activityConn() != nil {
-		ends, endErr = app.sessionEndReasons(ctx, readable)
+		ends, endErr = app.sessionEndReasons(ctx, slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return broken[id] }))
 	}
 
 	for _, id := range ids {

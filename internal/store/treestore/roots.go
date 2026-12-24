@@ -100,20 +100,20 @@ func (s *Store) ReadNamed(ctx context.Context, treeIDs []string, read func(strin
 	return &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
 }
 
-// SummaryOf returns the summary of a session without parent, if it has one that
-// can be believed.
+// SummaryOf returns the summary of a session without parent, with the work of
+// its tree, if it has one that can be believed.
 func (s *Store) SummaryOf(ctx context.Context, sessionID string) (SessionSummary, bool) {
 	if !s.Reserving() || s.unavailable != nil {
 		return SessionSummary{}, false
 	}
 	out := SessionSummary{SessionID: sessionID}
 	// Any error, a registry without the tables included, means "read the tree".
-	err := s.registry.QueryRowContext(ctx, `SELECT r.workspace_root, r.updated_at, r.active_at, r.spent, r."row"
+	err := s.registry.QueryRowContext(ctx, `SELECT r.workspace_root, r.updated_at, r.active_at, r.spent, r."row", m.work
 		FROM session_summaries r
 		JOIN tree_summaries m ON m.tree_id = r.tree_id AND m.format = ?
 		JOIN trees t ON t.tree_id = r.tree_id AND t.residency = ?
 		WHERE r.session_id = ? AND NOT EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = r.tree_id)`,
-		summaryFormat, ResidencyTree, sessionID).Scan(&out.WorkspaceRoot, &out.UpdatedAt, &out.ActiveAt, &out.Spent, &out.Row)
+		summaryFormat, ResidencyTree, sessionID).Scan(&out.WorkspaceRoot, &out.UpdatedAt, &out.ActiveAt, &out.Spent, &out.Row, &out.Work)
 	return out, err == nil
 }
 
@@ -208,9 +208,10 @@ type SessionSummary struct {
 	SessionID     string
 	WorkspaceRoot string
 	UpdatedAt     int64
-	ActiveAt      int64   // newest update of the delegation subtree
-	Spent         float64 // own cost summed over that subtree
-	Row           []byte  // the session, encoded by the SummaryFunc
+	ActiveAt      int64    // newest update of the delegation subtree
+	Spent         float64  // own cost summed over that subtree
+	Row           []byte   // the session, encoded by the SummaryFunc
+	Work          WorkBits // of the whole tree; set by SummaryOf
 }
 
 // TreeSummary is a summary that can be believed: no writer marks the tree.
