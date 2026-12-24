@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -50,6 +52,89 @@ func (f *fixture) breakTree(t *testing.T, session string) {
 	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("not a database ", 512)), 0o600))
 }
 
+// markTree records a writer that died without summarizing the tree, so readers
+// have to open it.
+func (f *fixture) markTree(t *testing.T, session string) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := treestore.New(ctx, f.data, 1)
+	require.NoError(t, err)
+	treeID, err := store.Resolve(ctx, session)
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+	registry, err := migrater.OpenWriter(ctx, filepath.Join(f.data, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	_, err = registry.ExecContext(ctx, `INSERT INTO tree_dirty(tree_id, writer_id) VALUES(?, 'killed')`, treeID)
+	require.NoError(t, errors.Join(err, registry.Close()))
+}
+
+// Calm trees are listed from the registry. Fails if: routed.List opens every
+// tree again (the broken one is dropped with a warning); GetLast takes the
+// root's updated_at instead of the summary's active_at, or a failed open leaves
+// its mark (--continue picks or reads the broken tree).
+func TestListAndContinueReadSummaries(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.cwd, "rush.json")
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	priced := strings.ReplaceAll(string(raw), `"default_max_tokens":1000`, `"default_max_tokens":1000,"cost_per_1m_in":1000000`)
+	require.NoError(t, os.WriteFile(path, []byte(priced), 0o600))
+	f.model.scripts["deleg"] = []step{func([]string) toolCall {
+		return toolCall{"agent", map[string]any{"prompt": "CALL-kid"}}
+	}}
+	// updated_at has one second resolution.
+	f.run(t, "busy-child", "CALL-deleg")
+	time.Sleep(1100 * time.Millisecond)
+	f.run(t, "busy-root", "CALL-deleg")
+	time.Sleep(1100 * time.Millisecond)
+
+	type node struct {
+		ID       string  `json:"id"`
+		Title    string  `json:"title"`
+		Cost     float64 `json:"cost"`
+		Children []struct {
+			ID   string  `json:"id"`
+			Cost float64 `json:"cost"`
+		} `json:"children"`
+	}
+	trees := map[string]node{}
+	for _, id := range []string{"busy-child", "busy-root"} {
+		root := decode[node](t, f.rush(t, "sessions", "tree", id, "--json"))
+		require.Len(t, root.Children, 1)
+		require.Positive(t, root.Children[0].Cost)
+		trees[id] = root
+	}
+	// Touches only the child's row: its root becomes the most recently active.
+	f.rush(t, "sessions", "reset", trees["busy-child"].Children[0].ID)
+	f.breakTree(t, "busy-root")
+
+	type item struct {
+		ID        string  `json:"id"`
+		Title     string  `json:"title"`
+		UpdatedAt int64   `json:"updated_at"`
+		Cost      float64 `json:"cost_usd"`
+	}
+	stdout, stderr := f.output(t, "sessions", "list", "--json")
+	require.NotContains(t, stderr, "the list is incomplete")
+	var listed []item
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		listed = append(listed, decode[item](t, line))
+	}
+	require.Len(t, listed, 2)
+	require.Equal(t, "busy-child", listed[0].ID)
+	require.Greater(t, listed[1].UpdatedAt, listed[0].UpdatedAt, "only the child is newer")
+	for _, got := range listed {
+		want := trees[got.ID]
+		require.Equal(t, want.Title, got.Title)
+		require.InDelta(t, want.Cost+want.Children[0].Cost, got.Cost, 1e-9)
+	}
+
+	f.rush(t, "run", "--role", "smart", "--json", "--continue", "--timeout", "45s", "CALL-plain CONTINUED")
+	f.inTree(t, "busy-child", func(count func(string) int) {
+		require.Positive(t, count(`SELECT COUNT(*) FROM messages WHERE session_id = 'busy-child' AND parts LIKE '%CONTINUED%'`))
+	})
+}
+
 // mixedStore makes a shared session "s", a tree session "t" with a child, a tree
 // session "w" with a written file, and a tree session "gone" that is then broken.
 func mixedStore(t *testing.T) *fixture {
@@ -60,16 +145,13 @@ func mixedStore(t *testing.T) *fixture {
 	}}
 	f.model.tools["write"] = toolCall{"write", map[string]any{"file_path": "note.txt", "content": "alpha\n"}}
 
-	// The last value of a repeated variable wins.
-	on := f.env
-	f.env = append(append([]string(nil), on...), treestore.SwitchEnv+"=")
-	f.run(t, "s", "CALL-plain needle-shared")
-	f.env = on
+	f.runShared(t, "s", "CALL-plain needle-shared")
 	f.run(t, "t", "CALL-deleg needle-tree")
 	// A smart run with a worker configured is not offered write.
 	f.rush(t, "run", "--role", "worker", "--json", "--session", "w", "--timeout", "45s", "CALL-write")
 	f.run(t, "gone", "CALL-plain needle-gone")
 	f.breakTree(t, "gone")
+	f.markTree(t, "gone")
 	return f
 }
 
@@ -177,7 +259,6 @@ func TestObserverReadsLiveDelegationInTreeSession(t *testing.T) {
 
 	require.Contains(t, f.rush(t, "sessions", "list"), "(batch live)")
 
-	t.Setenv(treestore.SwitchEnv, "1")
 	obs, err := sessobs.Open(ctx, f.data)
 	require.NoError(t, err)
 	evidence := sesskit.ReadDelegationEvidence(ctx, obs, []string{"t"})["t"]

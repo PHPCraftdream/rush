@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -17,7 +16,7 @@ import (
 // nothing. Nil means every session is in the shared store; a registry that
 // cannot be used is reported by Unavailable.
 func OpenReadOnly(ctx context.Context, dataDir string) *Store {
-	if os.Getenv(SwitchEnv) != "1" || dataDir == "" {
+	if dataDir == "" {
 		return nil
 	}
 	dir := filepath.Join(dataDir, "trees")

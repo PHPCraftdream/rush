@@ -80,7 +80,6 @@ type fixture struct {
 // newFixture holds session "resident" and its child only in a tree database.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	t.Setenv(treestore.SwitchEnv, "1")
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	conn, err := db.Connect(ctx, dataDir)
@@ -413,21 +412,6 @@ func TestTreeSessionMessageWritesAreRefused(t *testing.T) {
 	require.ErrorIs(t, err, treestore.ErrNotRouted)
 	_, _, err = f.messages.DeleteTx(ctx, tx, "resident", []string{id})
 	require.ErrorIs(t, err, treestore.ErrNotRouted)
-}
-
-// Fails if Wrap or Routed install themselves without the switch.
-func TestSwitchOffInstallsNothing(t *testing.T) {
-	ctx := context.Background()
-	t.Setenv(treestore.SwitchEnv, "")
-	dataDir := t.TempDir()
-	conn, err := db.Connect(ctx, dataDir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
-	tree := treestore.OpenForLayout(ctx, dataDir, "per_tree")
-	require.NotNil(t, tree)
-	defer func() { require.NoError(t, tree.Close()) }()
-	base := coresession.NewService(db.New(conn), conn)
-	require.Same(t, base, routed.Wrap(base, tree))
 }
 
 // A tree holds data only behind the tree fence; without it the session stays

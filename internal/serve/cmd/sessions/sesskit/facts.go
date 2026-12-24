@@ -11,6 +11,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
@@ -267,8 +268,13 @@ func UnavailableBatchFacts(ids []string) map[string]BatchSessionFacts {
 // BatchRuntimeFacts is the production entry point. A nil App or a nil/absent
 // database handle → explicit unknown facts from UnavailableBatchFacts — never
 // nil, never a panic, and never an "at rest" verdict on unreadable evidence.
-// Otherwise the live batch facts of the requested sessions.
+// Otherwise the live batch facts of the requested sessions; a calm tree
+// session (routed.CalmSession) has none and is not opened.
 func BatchRuntimeFacts(ctx context.Context, a *app.App, dataDir string, ids []string) map[string]BatchSessionFacts {
+	return batchRuntimeFacts(ctx, a, dataDir, ids, true)
+}
+
+func batchRuntimeFacts(ctx context.Context, a *app.App, dataDir string, ids []string, skipCalm bool) map[string]BatchSessionFacts {
 	if a == nil || a.DB == nil {
 		return UnavailableBatchFacts(ids)
 	}
@@ -290,6 +296,12 @@ func BatchRuntimeFacts(ctx context.Context, a *app.App, dataDir string, ids []st
 	out := make(map[string]BatchSessionFacts, len(ids))
 	var shared []string
 	for _, id := range ids {
+		if skipCalm {
+			if _, calm := routed.CalmSession(ctx, trees, id); calm {
+				out[id] = BatchSessionFacts{}
+				continue
+			}
+		}
 		conns, release, err := trees.RouteRead(ctx, id, treestore.Conns{Write: conn, Read: conn})
 		if err != nil {
 			out[id] = BatchSessionFacts{Unknown: true, Live: true}
@@ -313,8 +325,8 @@ func SessionTrees(a *app.App) *treestore.Store {
 	if a == nil {
 		return nil
 	}
-	if routed, ok := a.Sessions.(interface{ Trees() *treestore.Store }); ok {
-		return routed.Trees()
+	if s, ok := a.Sessions.(interface{ Trees() *treestore.Store }); ok {
+		return s.Trees()
 	}
 	return nil
 }
@@ -333,7 +345,8 @@ func ReclaimBatchLiveSessions(ctx context.Context, a *app.App, dataDir string) (
 	for _, s := range sessions {
 		ids = append(ids, s.ID)
 	}
-	facts := BatchRuntimeFacts(ctx, a, dataDir, ids)
+	// Reclaim deletes data: every tree is read.
+	facts := batchRuntimeFacts(ctx, a, dataDir, ids, false)
 	var offenders []string
 	for _, s := range sessions {
 		f := facts[s.ID]

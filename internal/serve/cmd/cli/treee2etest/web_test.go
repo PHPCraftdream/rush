@@ -12,6 +12,10 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
+	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
@@ -150,6 +154,117 @@ func TestSessionsListSeesWakeOfTreeSession(t *testing.T) {
 	require.True(t, strings.HasPrefix(status, "running"), "status %q", status)
 }
 
+// A calm tree answers from its summary: it is not opened, so the broken file
+// does not show. Fails if ReadableSessions or BatchRuntimeFacts opens a calm
+// tree (the status is no longer "done"), or SessionEndReasonRows drops the
+// summary's ended_reason.
+func TestCalmTreeIsListedFromItsSummary(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "t", "CALL-plain FIRST-TEXT")
+	f.breakTree(t, "t")
+	_, ws := f.serveWeb(t)
+
+	var listed []struct {
+		ID          string
+		EndedReason string
+	}
+	ws.request(t, "list_sessions", map[string]any{}, wire.EventSessionsList, &listed)
+	require.Len(t, listed, 1)
+	require.Equal(t, "t", listed[0].ID)
+	require.NotEmpty(t, listed[0].EndedReason)
+
+	require.Equal(t, map[string]string{"t": "done"}, f.listStatuses(t))
+	facts := f.activityFacts(t, "t")
+	require.Empty(t, facts.Unreadable)
+	require.False(t, facts.EndUnreadable)
+	require.Equal(t, listed[0].EndedReason, facts.EndedReason)
+}
+
+func (f *fixture) activityFacts(t *testing.T, session string) sessionfacts.ActivityFacts {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	obs, err := sessobs.Open(ctx, f.data)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, obs.Close()) }()
+	batch, err := obs.App.SessionActivityBatch(ctx, []string{session})
+	require.NoError(t, err)
+	return batch.ByID[session].Facts
+}
+
+// seedTree runs query on the tree of the session and closes it summarized, so
+// that readers believe the registry.
+func (f *fixture) seedTree(t *testing.T, session, query string, want treestore.WorkBits) {
+	t.Helper()
+	ctx := context.Background()
+	shared, err := db.Connect(ctx, f.data)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.ReleaseConn(shared)) }()
+	tree := treestore.OpenForLayout(ctx, f.data, "per_tree")
+	require.NotNil(t, tree)
+	// Gives the store its summarizer.
+	routed.Wrap(coresession.NewServiceWithWorkspace(db.New(shared), shared, nil, nil, "", "", true, coresession.WithTreeStore(tree)), tree)
+	treeID, err := tree.Resolve(ctx, session)
+	require.NoError(t, err)
+	conns, err := tree.Open(ctx, treeID)
+	require.NoError(t, err)
+	_, err = conns.Write.ExecContext(ctx, query)
+	require.NoError(t, err, query)
+	require.NoError(t, tree.Release(treeID))
+	require.NoError(t, tree.Close())
+
+	observer := treestore.OpenReadOnly(ctx, f.data)
+	require.NotNil(t, observer)
+	defer func() { require.NoError(t, observer.Close()) }()
+	summary, ok := observer.SummaryOf(ctx, session)
+	require.True(t, ok, "%s: the summary is not trusted", session)
+	require.NotZero(t, summary.Work&want, session)
+}
+
+// A tree with work of one kind reads the same from a trusted summary as from a
+// direct read. Each case fails if workBitsSQL no longer sets its bit; "debt",
+// "wake" and "batch" also if factWork drops it ("question" only without both
+// HasDebt and HasQuestion).
+func TestSummarizedWorkReadsAsDirectly(t *testing.T) {
+	f := newFixture(t)
+	cases := []struct {
+		session, query string
+		bit            treestore.WorkBits
+	}{
+		{"driver", `INSERT INTO session_drivers(session_id, host_id, pid, claimed_at) VALUES('driver', 'host', 1, 1)`, treestore.HasDriver},
+		{"debt", `INSERT INTO session_notices(owner, kind, text, wake, delivery, reacted, created_at, updated_at)
+			VALUES('debt', 'wake_failed', 'owed', 1, 'done', 0, 1, 1)`, treestore.HasDebt},
+		{"question", `INSERT INTO session_notices(owner, kind, text, wake, delivery, reacted, created_at, updated_at)
+			VALUES('question', 'child_question', '[batch-question node=n token=1 sequence=1 depth=1 child=c]
+SUB-AGENT QUESTION: Which port?
+Answer it.', 1, 'pending', 0, 1, 1)`, treestore.HasQuestion},
+		{"wake", `INSERT INTO wake_schedules(id, owner_session_id, kind, message, next_run_at, state, created_at, updated_at)
+			VALUES('wake-1', 'wake', 'once', 'tea', 4000000000, 'active', 1, 1)`, treestore.HasWake},
+		{"batch", `INSERT INTO batch_nodes (node_id, root_id, owner_session_id, host_id, ordinal, kind, tool_call_id, input_hash, mode, origin_cli, state, created_at, updated_at)
+			VALUES ('batch-root', 'batch-root', 'batch', 'host', 0, 'batch', 'call', 'hash', 'parallel', 1, 'running', 1, 1)`, treestore.HasLiveBatch},
+	}
+	for _, c := range cases {
+		f.run(t, c.session, "CALL-plain")
+	}
+	// After the last run: a run's background passes settle seeded work.
+	for _, c := range cases {
+		f.seedTree(t, c.session, c.query, c.bit)
+	}
+
+	calm := f.listStatuses(t)
+	require.True(t, f.activityFacts(t, "debt").DriverOwes)
+	for _, c := range cases {
+		f.markTree(t, c.session)
+	}
+	direct := f.listStatuses(t)
+
+	require.Equal(t, direct, calm)
+	require.NotEqual(t, "done", direct["driver"])
+	require.Contains(t, direct["question"], "awaiting answer")
+	require.True(t, strings.HasPrefix(direct["wake"], "running"), direct["wake"])
+	require.Contains(t, direct["batch"], "(batch live)")
+}
+
 // A finished tree session reads "done", and a broken tree asked for together
 // with others marks only itself. Fails if sessionEndReasons reads shared only,
 // or SessionActivityBatch reads the facts of all ids instead of the readable ones.
@@ -159,7 +274,6 @@ func TestActivityBatchSkipsUnreadableTree(t *testing.T) {
 	require.Equal(t, "done", statuses["s"])
 	require.Equal(t, "done", statuses["t"])
 
-	t.Setenv(treestore.SwitchEnv, "1")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	obs, err := sessobs.Open(ctx, f.data)
@@ -251,5 +365,37 @@ func TestWebSocketRerunsTreeSession(t *testing.T) {
 		require.Zero(t, count(`SELECT COUNT(*) FROM messages WHERE parts LIKE '%THIRD-TEXT%'`))
 		require.Zero(t, count(orphaned))
 	})
+	f.requireNothingShared(t)
+}
+
+// The web fork and delete reach a tree session. Fails if handleForkSession's
+// ForkSession or handleDeleteSession's Delete stays on the shared store.
+func TestWebSocketForksAndDeletesTreeSession(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "t", "FIRST-TEXT")
+	_, ws := f.serveWeb(t)
+
+	ws.send(t, wire.CmdForkSession, wire.ForkSessionPayload{SessionID: "t", Title: "copy"})
+	require.NoError(t, ws.conn.SetReadDeadline(time.Now().Add(30*time.Second)))
+	var fork struct{ ID string }
+	for fork.ID == "" {
+		var reply wire.WSMessage
+		require.NoError(t, ws.conn.ReadJSON(&reply))
+		require.NotEqual(t, wire.EventError, reply.Type, reply.Error)
+		if reply.Type == wire.EventSessionCreated {
+			require.NoError(t, json.Unmarshal(reply.Payload, &fork))
+		}
+	}
+	f.inTree(t, fork.ID, func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'user' AND parts LIKE '%FIRST-TEXT%'`))
+	})
+
+	var deleted map[string]string
+	ws.request(t, wire.CmdDeleteSession, wire.DeleteSessionPayload{SessionID: "t"}, wire.EventResponse, &deleted)
+
+	listed := f.rush(t, "sessions", "list", "--json")
+	require.NotContains(t, listed, `"id":"t"`)
+	require.Contains(t, listed, `"id":"`+fork.ID+`"`)
+	f.requireUnregistered(t, "t")
 	f.requireNothingShared(t)
 }

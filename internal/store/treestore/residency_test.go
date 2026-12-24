@@ -91,11 +91,10 @@ func TestRecordsWrittenByR2AreShared(t *testing.T) {
 }
 
 // Each block names its own breaking change.
-func TestSwitchOpensAnExistingRegistry(t *testing.T) {
+func TestOpensAnExistingRegistry(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	t.Setenv(SwitchEnv, "1")
-	// Fails if openByState opens single without a registry.
+	// Fails if OpenForLayout opens single without a registry.
 	require.Nil(t, OpenForLayout(ctx, dataDir, "single"))
 	require.NoDirExists(t, filepath.Join(dataDir, "trees"))
 
@@ -104,7 +103,7 @@ func TestSwitchOpensAnExistingRegistry(t *testing.T) {
 	require.NoError(t, first.Create(ctx, "tree"))
 	require.NoError(t, first.Close())
 
-	// Fails if openByState looks at the layout before the registry file.
+	// Fails if OpenForLayout looks at the layout before the registry file.
 	single := OpenForLayout(ctx, dataDir, "single")
 	require.NotNil(t, single)
 	require.NoError(t, single.AddChild(ctx, "child", "tree"))
@@ -113,17 +112,12 @@ func TestSwitchOpensAnExistingRegistry(t *testing.T) {
 	require.NoError(t, single.Create(ctx, "child"))
 	requireUnindexed(t, single, "child")
 	require.NoError(t, single.Close())
-
-	// Fails if OpenForLayout stops reading the switch.
-	t.Setenv(SwitchEnv, "")
-	require.Nil(t, OpenForLayout(ctx, dataDir, "single"))
 }
 
-// Fails if openByState returns nil for a registry that exists and cannot be
+// Fails if OpenForLayout returns nil for a registry that exists and cannot be
 // opened.
-func TestSwitchReportsAnUnopenableRegistry(t *testing.T) {
+func TestReportsAnUnopenableRegistry(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv(SwitchEnv, "1")
 	for _, layout := range []string{"single", "per_tree"} {
 		dataDir := t.TempDir()
 		dir := filepath.Join(dataDir, "trees")
