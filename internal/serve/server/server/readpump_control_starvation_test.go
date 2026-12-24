@@ -148,6 +148,8 @@ func dialTestWS(t *testing.T, s *Server) (*websocket.Conn, <-chan struct{}) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); close(done) })
 
+	// These tests speak as the built-in web UI, which has no principal.
+	s.uiAuth = true
 	srv := httptest.NewServer(ServeWSGate(s, ctx))
 	t.Cleanup(srv.Close)
 

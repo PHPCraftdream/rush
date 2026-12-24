@@ -62,11 +62,14 @@ func TestServeWSForeignSessionIsNotReachable(t *testing.T) {
 	conn := f.dial(t, "run")
 	payload, err := json.Marshal(map[string]string{"sessionID": foreign.ID, "title": "taken", "messageID": "m"})
 	require.NoError(t, err)
-	for _, command := range []string{CmdLoadMessages, CmdRenameSession, CmdForkSession, CmdDeleteMessage, CmdUpdateMessageContent} {
+	for _, command := range []string{CmdLoadMessages, CmdRenameSession, CmdForkSession, CmdDeleteMessage} {
 		reply, _ := exchange(t, conn, WSMessage{ID: command, Type: command, Payload: payload})
 		require.Equal(t, EventError, reply.Type, command)
 		require.Equal(t, "session not found", reply.Error, command)
 	}
+	// Model-visible edits are refused for an ask token before the ownership check.
+	edited, _ := exchange(t, conn, WSMessage{ID: CmdUpdateMessageContent, Type: CmdUpdateMessageContent, Payload: payload})
+	require.Equal(t, EventError, edited.Type)
 	kept, err := f.app.Sessions.Get(ctx, foreign.ID)
 	require.NoError(t, err)
 	require.Equal(t, "foreign", kept.Title)
