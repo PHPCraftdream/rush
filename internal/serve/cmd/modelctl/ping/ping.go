@@ -53,6 +53,8 @@ as ok because the local CLI injects its own system context).
 
 Auth/quota errors set status=error with exit code 1.
 Timeouts set status=timeout with exit code 2.
+A degraded reply exits with code 3. --json prints the result and exits
+with the same codes.
 
 Text output reports the effective context window and source.
 
@@ -223,7 +225,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 				Error:  &msg,
 			}
 			if asJSON {
-				return json.NewEncoder(os.Stdout).Encode(result)
+				return writePingJSON(result)
 			}
 			return fmt.Errorf("%s", msg)
 		}
@@ -240,7 +242,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 			Error:    &msg,
 		}
 		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(result)
+			return writePingJSON(result)
 		}
 		return fmt.Errorf("%s", msg)
 	}
@@ -278,7 +280,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 			Error:    &msg,
 		}
 		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(result)
+			return writePingJSON(result)
 		}
 		return err
 	}
@@ -294,7 +296,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 			Error:    &msg,
 		}
 		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(result)
+			return writePingJSON(result)
 		}
 		return err
 	}
@@ -342,7 +344,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 				Error:     stringPtr("request timeout"),
 			}
 			if asJSON {
-				return json.NewEncoder(os.Stdout).Encode(result)
+				return writePingJSON(result)
 			}
 			printPingTextError(result, time.Time{})
 			journal.ExitWithAudit(2)
@@ -360,7 +362,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 			Error:     &msg,
 		}
 		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(result)
+			return writePingJSON(result)
 		}
 		resetAt, _ := usage.QuotaLimitResetTime(err, time.Now())
 		printPingTextError(result, resetAt)
@@ -380,7 +382,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 			Error:     &msg,
 		}
 		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(result)
+			return writePingJSON(result)
 		}
 		printPingTextError(result, time.Time{})
 		journal.ExitWithAudit(1)
@@ -427,7 +429,7 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 	}
 
 	if asJSON {
-		return json.NewEncoder(os.Stdout).Encode(result)
+		return writePingJSON(result)
 	}
 
 	// Text output
@@ -458,16 +460,30 @@ func runPing(cmd *cobra.Command, a *app.App, modelType config.SelectedModelType,
 		fmt.Printf("tokens:    %d in, %d out\n", promptTokens, completionTokens)
 	}
 
-	// Exit codes
+	exitForPingStatus(status)
+	return nil
+}
+
+// writePingJSON writes the result, then exits with its status code.
+func writePingJSON(result PingResult) error {
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		return err
+	}
+	exitForPingStatus(result.Status)
+	return nil
+}
+
+// exitForPingStatus exits non-zero for every status but "ok".
+func exitForPingStatus(status string) {
 	switch status {
 	case "ok":
-		return nil
+	case "timeout":
+		journal.ExitWithAudit(2)
 	case "degraded":
 		journal.ExitWithAudit(3)
 	default:
 		journal.ExitWithAudit(1)
 	}
-	return nil
 }
 
 // buildPingProvider builds the provider a ping talks to, wrapped so its
