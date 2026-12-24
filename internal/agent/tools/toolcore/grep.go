@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
-	"container/heap"
 	"container/list"
 	"context"
 	_ "embed"
@@ -337,15 +336,26 @@ func NewGrepTool(workingDir string, config config.ToolGrep, permissionServices .
 			defer cancel()
 
 			matches, truncated, note, err := SearchFilesFS(searchCtx, searchPattern, anchor.FS(), anchor.RootPath(), anchor.Path(), anchor.Path(), params.Include, 100)
-			if err != nil {
+			// Only our own time limit yields a partial answer; a done caller context is an error.
+			timedOut := errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil
+			if err != nil && !timedOut {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error searching files: %v", err)), nil
+			}
+			if timedOut {
+				note = grepTimeoutNote(config.GetTimeout())
 			}
 
 			var output strings.Builder
-			if len(matches) == 0 {
+			if len(matches) == 0 && timedOut {
+				output.WriteString("No matches found before the time limit")
+			} else if len(matches) == 0 {
 				output.WriteString("No files found")
 			} else {
-				fmt.Fprintf(&output, "Found %d matches\n", len(matches))
+				if timedOut {
+					fmt.Fprintf(&output, "Found %d matches (incomplete search)\n", len(matches))
+				} else {
+					fmt.Fprintf(&output, "Found %d matches\n", len(matches))
+				}
 
 				currentFile := ""
 				for _, match := range matches {
@@ -383,7 +393,7 @@ func NewGrepTool(workingDir string, config config.ToolGrep, permissionServices .
 				fantasy.NewTextResponse(output.String()),
 				GrepResponseMetadata{
 					NumberOfMatches: len(matches),
-					Truncated:       truncated,
+					Truncated:       truncated || timedOut,
 				},
 			), nil
 		},
@@ -428,119 +438,6 @@ func exportGrepMatches(matches []grepMatch) []GrepMatch {
 	}
 	return out
 }
-
-// SearchFilesFS performs the bounded fallback search through an anchored FS.
-// Ripgrep cannot consume fs.FS, so rooted searches deliberately use this
-// equivalent bounded walker instead of reopening a path by name.
-func SearchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displayRoot, anchorPath string, include string, limit int) ([]GrepMatch, bool, string, error) {
-	internalMatches, truncated, note, err := searchFilesFS(ctx, pattern, root, start, displayRoot, anchorPath, include, limit)
-	return exportGrepMatches(internalMatches), truncated, note, err
-}
-
-func searchFilesFS(ctx context.Context, pattern string, root fs.FS, start, displayRoot, anchorPath string, include string, limit int) ([]grepMatch, bool, string, error) {
-	regex, err := searchRegexCache.Get(pattern)
-	if err != nil {
-		return nil, false, "", fmt.Errorf("invalid regex pattern: %w", err)
-	}
-	var includePattern *regexp.Regexp
-	if include != "" {
-		includePattern, err = globRegexCache.Get(GlobToRegex(include))
-		if err != nil {
-			return nil, false, "", fmt.Errorf("invalid include pattern: %w", err)
-		}
-	}
-
-	walker := fsext.NewFastGlobWalkerFSAt(root, start)
-	h := &boundedMatchHeap{}
-	capacity := limit
-	if capacity < 1 {
-		capacity = 1
-	}
-	var seq int64
-	var totalMatches int64
-	var visited int
-	reason, err := fsext.WalkDirBounded(ctx, root, start, fsext.BoundedWalkOptions{Visited: &visited}, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if entry.IsDir() {
-			if walker.ShouldSkipDir(path) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if walker.ShouldSkip(path) || fsext.SkipHidden(path) {
-			return nil
-		}
-		relPath := path
-		if start != "." {
-			relPath, _ = filepath.Rel(start, path)
-		}
-		if includePattern != nil && !includePattern.MatchString(filepath.ToSlash(relPath)) {
-			return nil
-		}
-		info, infoErr := entry.Info()
-		if infoErr != nil {
-			return nil
-		}
-		displayPath := filepath.Join(displayRoot, filepath.FromSlash(path))
-		if path == start {
-			displayPath = anchorPath
-		} else if start != "." {
-			displayPath = filepath.Join(displayRoot, filepath.FromSlash(relPath))
-		}
-		if hook, ok := ctx.Value(regexWalkHookKey{}).(func(string)); ok {
-			hook(displayPath)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-		}
-		matchErr := fileMatchesFS(ctx, root, path, regex, func(lm lineMatch) bool {
-			seq++
-			totalMatches++
-			candidate := newGrepMatch(displayPath, info.ModTime(), lm.lineNum, lm.charNum, lm.lineText, seq)
-			if h.Len() < capacity {
-				heap.Push(h, candidate)
-			} else if !evictFirst(candidate, (*h)[0]) {
-				(*h)[0] = candidate
-				heap.Fix(h, 0)
-			}
-			return true
-		})
-		if matchErr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return nil
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, false, "", err
-	}
-	note := ""
-	if reason == fsext.WalkStoppedEntries || reason == fsext.WalkStoppedTime {
-		note = fsext.PartialNote(visited, fsext.BoundedWalkTimeout, filepath.ToSlash(start))
-	}
-	matches := []grepMatch(*h)
-	sort.SliceStable(matches, func(i, j int) bool {
-		if !matches[i].modTime.Equal(matches[j].modTime) {
-			return matches[i].modTime.After(matches[j].modTime)
-		}
-		return matches[i].seq < matches[j].seq
-	})
-	if limit < 1 {
-		matches = nil
-	}
-	return matches, totalMatches > int64(limit), note, nil
-}
-
-// regexWalkHookKey is a test-only context seam. Production callers never put
-// a value under this key, so the walk remains allocation-free in normal use.
-type regexWalkHookKey struct{}
 
 func searchFilesWithRegex(ctx context.Context, pattern, rootPath, include string) ([]grepMatch, error) {
 	matches := []grepMatch{}
