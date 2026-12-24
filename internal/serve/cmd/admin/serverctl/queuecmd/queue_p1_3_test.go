@@ -415,24 +415,6 @@ func TestQueueRunCmdRun_DoesNotReclaimTaskFromLiveRunner(t *testing.T) {
 	// returns, i.e. strictly after that call, which would make the probe
 	// spin its full budget for nothing.
 
-	_, err = liveConn.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS queue_tasks (
-		id TEXT PRIMARY KEY,
-		session_id TEXT,
-		prompt TEXT NOT NULL,
-		role TEXT,
-		max_cost REAL,
-		max_tokens INTEGER,
-		timeout_sec INTEGER,
-		status TEXT NOT NULL CHECK(status IN ('pending','running','done','failed','cancelled')),
-		cost REAL DEFAULT 0,
-		tokens INTEGER DEFAULT 0,
-		exit_reason TEXT,
-		created_at INTEGER NOT NULL,
-		started_at INTEGER,
-		finished_at INTEGER
-	)`)
-	require.NoError(t, err)
-
 	liveQ := queue.NewService(liveConn)
 	claimed, err := liveQ.ClaimPending(context.Background(), 1)
 	require.NoError(t, err)
