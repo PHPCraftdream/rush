@@ -231,3 +231,49 @@ func TestWorkBits(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+// Fails if workRoots ignores only, drops a marked tree (this Store's included)
+// or one without a summary.
+func TestFilteredWalkSkipsOnlyTrustedTreesWithoutTheBit(t *testing.T) {
+	ctx := context.Background()
+	s := summaryStore(t, newSummarized(t), titles)
+	walked := func(only ...WorkBits) (n int) {
+		t.Helper()
+		require.NoError(t, s.ReadTrees(ctx, func(Conns) error { n++; return nil }, only...))
+		return n
+	}
+	require.Zero(t, walked(HasDriver))
+
+	_, err := s.Open(ctx, "root")
+	require.NoError(t, err)
+	require.NoError(t, s.Release("root"))
+	require.Equal(t, 1, walked(HasDriver))
+
+	require.NoError(t, s.evict(ctx, "root"))
+	require.Zero(t, walked(HasDriver))
+	_, err = s.registry.ExecContext(ctx, `DELETE FROM tree_summaries`)
+	require.NoError(t, err)
+	require.Equal(t, 1, walked(HasDriver))
+}
+
+// Fails if readTree releases with used=true (the second repair leaves the tree
+// pooled), or a tree a walk opened has no idle time (the first one closes it).
+func TestWalksDoNotKeepATreeFromSettling(t *testing.T) {
+	ctx := context.Background()
+	s := summaryStore(t, newSummarized(t), titles)
+	walk := func() {
+		t.Helper()
+		require.NoError(t, s.ReadTrees(ctx, func(Conns) error { return nil }))
+	}
+
+	walk()
+	require.NoError(t, s.RepairSummaries(ctx, 0))
+	requireUntrusted(t, s)
+
+	s.mu.Lock()
+	s.entries["root"].idle = time.Now().Add(-2 * idleSummaryAfter)
+	s.mu.Unlock()
+	walk()
+	require.NoError(t, s.RepairSummaries(ctx, 0))
+	requireTrusted(t, s, "old")
+}

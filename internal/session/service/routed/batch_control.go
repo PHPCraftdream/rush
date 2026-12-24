@@ -148,7 +148,7 @@ func (s *BatchStore) BatchCLIFind(ctx context.Context, prefix string) (sessionba
 	unread := s.tree.ReadTrees(ctx, func(conns treestore.Conns) error {
 		find(s.at(conns))
 		return nil
-	})
+	}, treestore.HasBatch)
 	for i, node := range nodes {
 		if node == prefix {
 			return identities[i], node, nil
@@ -177,7 +177,7 @@ func (s *BatchStore) BatchCLIIdentities(ctx context.Context) ([]sessionbatch.Bat
 		part, err := s.at(conns).BatchCLIIdentities(ctx)
 		out = append(out, part...)
 		return err
-	})
+	}, treestore.HasBatch)
 	if err != nil && !treestore.IsUnreadable(err) {
 		return nil, err
 	}
