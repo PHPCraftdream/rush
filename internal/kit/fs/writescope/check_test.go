@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
 
@@ -434,6 +435,20 @@ func TestSymlinkInsideRootGlobMatching(t *testing.T) {
 	})
 }
 
+func TestDenyCoversTrailingDotsAndSpacesOfANewFile(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows drops trailing dots and spaces")
+	}
+
+	s, err := Compile(t.TempDir(), nil, []string{"gen/new.go", ".rush/**"})
+	require.NoError(t, err)
+	for _, path := range []string{"gen/new.go.", "gen/new.go ", "gen./new.go", ".rush./x", ".rush /x"} {
+		require.Error(t, s.CheckPath(path), "%q", path)
+	}
+	require.NoError(t, s.CheckPath("gen/other.go"))
+}
+
 // A link anywhere above a file that does not exist yet must be resolved: it
 // may lead out of the worktree, or the worktree itself may lie under one
 // (a Windows short name such as RUNNER~1 behaves the same way).
@@ -463,4 +478,26 @@ func TestNewFileBelowALinkIsResolved(t *testing.T) {
 		require.Error(t, s.CheckPath("src/evil/sub/deeper/new.go"), root)
 		require.Error(t, s.CheckPath("src/danglingdir/new.go"), root)
 	}
+}
+
+// A deny glob holds when the path reaches the denied directory through a
+// junction (a symlink outside Windows).
+func TestDenyGlobHoldsThroughLinkedDirectory(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	target, link := filepath.Join(root, "real"), filepath.Join(root, "alias")
+	require.NoError(t, os.Mkdir(target, 0o755))
+	if runtime.GOOS == "windows" {
+		out, err := platform.Command(t.Context(), "cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		require.NoError(t, err, string(out))
+	} else {
+		require.NoError(t, os.Symlink(target, link))
+	}
+	s, err := Compile(root, []string{"**"}, []string{"real/**"})
+	require.NoError(t, err)
+
+	var denied *DeniedError
+	require.ErrorAs(t, s.CheckPath("alias/new.txt"), &denied)
+	require.Equal(t, "path matches a deny glob", denied.Reason)
 }

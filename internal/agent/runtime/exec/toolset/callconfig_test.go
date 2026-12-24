@@ -12,6 +12,7 @@ import (
 	"slices"
 	"testing"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
@@ -468,6 +469,23 @@ func TestFolderScopeOpForToolFreshCopy(t *testing.T) {
 		t.Fatal("FolderScopeOpForTool leaked the underlying map")
 	}
 	readOnlyCheck(t)
+}
+
+func TestSubAgentsBannedFollowsTheAgentTool(t *testing.T) {
+	named := func(name string) []fantasy.AgentTool {
+		return []fantasy.AgentTool{fantasy.NewAgentTool(name, "d",
+			func(context.Context, struct{}, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+				return fantasy.ToolResponse{}, nil
+			})}
+	}
+	single := callCtx(&agentcall.CallOptions{DisableSubAgents: true})
+	spent, err := delegation.WithAgentDepth(context.Background(), 0)
+	require.NoError(t, err)
+
+	require.True(t, SubAgentsBanned(single, named(tools.ViewToolName)))
+	require.True(t, SubAgentsBanned(spent, named(tools.ViewToolName)))
+	require.False(t, SubAgentsBanned(single, named(modelkit.AgentToolName)), "delegation stays")
+	require.False(t, SubAgentsBanned(context.Background(), named(tools.ViewToolName)), "no ban")
 }
 
 // Fails if ApplyChildAsk ignores disabled_tools, the sub-agent flag or the

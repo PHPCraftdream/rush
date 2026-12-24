@@ -213,9 +213,10 @@ func TestRunCustomRoleCLIChildDispatch(t *testing.T) {
 			require.True(t, root.Yolo)
 			require.Empty(t, root.Tools)
 			require.GreaterOrEqual(t, len(root.Args), 7)
-			require.Equal(t, []string{"--tools", "", "--allowedTools", "mcp__rush__Read", "--disallowedTools", "TodoWrite", "--strict-mcp-config"}, root.Args[len(root.Args)-7:])
+			require.Equal(t, []string{"--tools", "", "--allowedTools", "mcp__rush__Read", "--disallowedTools", "TodoWrite,Task,Agent", "--strict-mcp-config"}, root.Args[len(root.Args)-7:])
 			require.Equal(t, []string{"mcp__rush__Read"}, root.Allowed)
-			require.Equal(t, "TodoWrite", root.Disallowed)
+			// A custom role run has no sub-agents, so claude gets no helpers either.
+			require.Equal(t, "TodoWrite,Task,Agent", root.Disallowed)
 		})
 	}
 }
