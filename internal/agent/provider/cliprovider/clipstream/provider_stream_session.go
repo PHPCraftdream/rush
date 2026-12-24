@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -316,6 +317,48 @@ func confineToRush(args []string, restricted bool) []string {
 		args[i+1] = ""
 	}
 	return append(args, "--strict-mcp-config")
+}
+
+// followTurn makes claude's pre-approvals match what the server serves: no
+// built-in the turn lacks, and Rush's `agent` when it holds it.
+func followTurn(ctx context.Context, args []string, srv *rushMCPServer) []string {
+	i := slices.Index(args, "--allowedTools")
+	if i < 0 || i+1 >= len(args) {
+		return args
+	}
+	allowed := slices.DeleteFunc(strings.Split(args[i+1], ","), func(name string) bool {
+		wire, ours := strings.CutPrefix(name, "mcp__rush__")
+		return name == "" || ours && !cliptool.TurnServes(ctx, wire)
+	})
+	if srv.Delegates() {
+		allowed = append(allowed, "mcp__rush__"+cliptool.DelegationToolName)
+	}
+	args[i+1] = strings.Join(allowed, ",")
+	return args
+}
+
+// turnBuiltins is qwen's pre-approval list of the fixed bridge tools.
+func turnBuiltins(ctx context.Context) []BridgeTool {
+	builtins, _ := BuiltinBridgeTools()
+	return slices.DeleteFunc(builtins, func(tool BridgeTool) bool { return !cliptool.TurnServes(ctx, tool.WireName) })
+}
+
+// delegationTools is the qwen pre-approval of Rush's `agent` tool.
+func delegationTools(srv *rushMCPServer) []BridgeTool {
+	if !srv.Delegates() {
+		return nil
+	}
+	return []BridgeTool{{WireName: cliptool.DelegationToolName}}
+}
+
+// qwenToolIdleEnv raises qwen's 5-minute idle limit on an MCP call to its
+// one-hour maximum, unless the user set one.
+func qwenToolIdleEnv(env []string, spec CLISpec) []string {
+	const name = "QWEN_CODE_MCP_TOOL_IDLE_TIMEOUT_MS"
+	if _, set := os.LookupEnv(name); set || !spec.QwenMCPIntegration {
+		return env
+	}
+	return append(env, name+"=3600000")
 }
 
 // banNativeAgents removes claude's helper tools (Task, Agent).

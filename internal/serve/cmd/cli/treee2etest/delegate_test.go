@@ -232,9 +232,53 @@ func TestCLIProviderDelegationInSharedSession(t *testing.T) {
 	require.Contains(t, out, "output-of-clibash")
 }
 
-func cliStandInFixture(t *testing.T) *fixture {
-	t.Helper()
+// An orchestrator on a CLI provider delegates with rush's `agent` tool and gets
+// the child's report. Fails if NewRushMCPServer stops serving
+// cliptool.TurnDelegation, or delegationBridge.Call keeps the await_tasks
+// sentence.
+func TestCLIOrchestratorDelegates(t *testing.T) {
 	f := newFixture(t)
+	installStandIn(t, f)
+	f.configure(t, `"smart":{"provider":"local","model":"chat"}`, `"smart":{"provider":"local-cli","model":"`+standInModel+`"}`)
+	f.model.scripts["kid"] = []step{
+		func([]string) toolCall {
+			return toolCall{"write", map[string]any{"file_path": "kid.txt", "content": "output-of-kidfile"}}
+		},
+		func([]string) toolCall { return toolCall{"view", map[string]any{"file_path": "kid.txt"}} },
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			f.logTree(t, "t")
+		}
+	})
+
+	out := f.run(t, "t", "CALL-standinorch")
+
+	require.Contains(t, out, "noticed output-of-kidfile")
+	f.requireNothingShared(t)
+	f.inTree(t, "t", func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id = 't'`))
+		require.Positive(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE owner_session_id = 't' AND child_session_id != ''`))
+		// The CLI got the "started" reply without the tool it does not have.
+		const reply = `SELECT COUNT(*) FROM messages WHERE session_id = 't' AND role = 'assistant' AND parts LIKE `
+		require.Positive(t, count(reply+`'%started; completions arrive as selected notices.%'`))
+		require.Zero(t, count(reply+`'%Call await_tasks to wait%'`))
+	})
+}
+
+// `--agents single` withholds the tool from a CLI model as from an API one.
+// Fails if the bridge builds its own `agent` tool instead of taking the turn's.
+func TestCLIAgentsSingleHasNoAgentTool(t *testing.T) {
+	f := cliStandInFixture(t)
+
+	out := f.rush(t, "run", "--role", "worker", "--agents", "single", "--json", "--session", "t", "--timeout", "45s", "CALL-standinorch")
+
+	require.Contains(t, out, "output-of-noagent")
+}
+
+// installStandIn puts this binary on PATH as claude.
+func installStandIn(t *testing.T, f *fixture) {
+	t.Helper()
 	dir := t.TempDir()
 	name := "claude"
 	if runtime.GOOS == "windows" {
@@ -248,8 +292,14 @@ func cliStandInFixture(t *testing.T) *fixture {
 	_, err = io.Copy(target, source)
 	require.NoError(t, err)
 	require.NoError(t, target.Close())
-	f.configure(t, `"worker":{"provider":"local","model":"probe"}`, `"worker":{"provider":"local-cli","model":"`+standInModel+`"}`)
 	f.env = append(f.env, standInEnv+"=1", "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func cliStandInFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	installStandIn(t, f)
+	f.configure(t, `"worker":{"provider":"local","model":"probe"}`, `"worker":{"provider":"local-cli","model":"`+standInModel+`"}`)
 	f.model.scripts["cli"] = []step{func([]string) toolCall {
 		return toolCall{"agent", map[string]any{"prompt": "CALL-standin"}}
 	}}

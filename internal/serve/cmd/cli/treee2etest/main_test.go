@@ -115,6 +115,8 @@ func standIn(args []string) {
 	case err != nil:
 	case strings.Contains(string(prompt), "CALL-standinfetch"):
 		answer, err = callFetchBridge(args, string(prompt))
+	case strings.Contains(string(prompt), "CALL-standinorch"):
+		answer, err = callDelegation(args, string(prompt))
 	case strings.Contains(string(prompt), "CALL-standin"):
 		answer, err = callBridge(args)
 	}
@@ -141,6 +143,40 @@ func callBridge(args []string) (string, error) {
 		mcp.CallToolParams{Name: "Read", Arguments: map[string]any{"path": "cli.txt"}},
 		mcp.CallToolParams{Name: "Bash", Arguments: map[string]any{"command": "echo output-of-clibash", "description": "echo"}},
 	)
+}
+
+// callDelegation is the orchestrator: it delegates through rush's `agent` tool,
+// and on the turn woken by the child's notice reports the child's output.
+func callDelegation(args []string, prompt string) (string, error) {
+	if strings.Contains(prompt, "output-of-kidfile") {
+		return "noticed output-of-kidfile", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session, err := connectBridge(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	if !slices.ContainsFunc(listed.Tools, func(tool *mcp.Tool) bool { return tool.Name == "agent" }) {
+		return "output-of-noagent", nil
+	}
+	// The orchestrator of a worker run has no write, and no helpers but rush's.
+	at := slices.Index(args, "--allowedTools")
+	if at < 0 || at+1 >= len(args) {
+		return "", fmt.Errorf("no --allowedTools in %q", args)
+	}
+	allowed := strings.Split(args[at+1], ",")
+	if !slices.Contains(allowed, "mcp__rush__agent") || slices.Contains(allowed, "mcp__rush__Write") ||
+		slices.Contains(allowed, "Task") || slices.Contains(allowed, "Agent") ||
+		slices.ContainsFunc(listed.Tools, func(tool *mcp.Tool) bool { return tool.Name == "Write" }) {
+		return "", fmt.Errorf("not the orchestrator's tools: %q", args)
+	}
+	return callTools(ctx, session, mcp.CallToolParams{Name: "agent", Arguments: map[string]any{"prompt": "CALL-kid"}})
 }
 
 // callFetchBridge is the agentic_fetch child: it lists its tools, fetches the
