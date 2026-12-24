@@ -238,10 +238,15 @@ func wsCreatedSession(t *testing.T, a *appPkg.App, conn *websocket.Conn, msg WSM
 // requireWSArmsAndRuns is the unchanged path: create, fork and send auto-approve.
 func requireWSArmsAndRuns(t *testing.T, a *appPkg.App, results chan error, conn *websocket.Conn) {
 	t.Helper()
+	// The relayed session_created can arrive before the handler arms the new
+	// session, so the first permission request may still be left waiting.
+	armed := func(id, what string) {
+		require.Eventually(t, func() bool { return wsToolGranted(a, id) == nil }, 15*time.Second, 10*time.Millisecond, what)
+	}
 	created := wsCreatedSession(t, a, conn, WSMessage{ID: "create", Type: CmdCreateSession})
-	require.NoError(t, wsToolGranted(a, created), "create_session must auto-approve")
+	armed(created, "create_session must auto-approve")
 	forked := wsCreatedSession(t, a, conn, WSMessage{ID: "fork", Type: CmdForkSession, Payload: json.RawMessage(`{"sessionID":"` + created + `"}`)})
-	require.NoError(t, wsToolGranted(a, forked), "fork_session must auto-approve")
+	armed(forked, "fork_session must auto-approve")
 	sess, err := a.Sessions.Create(t.Context(), "send target")
 	require.NoError(t, err)
 	sendCommand(t, conn, WSMessage{ID: "send", Type: CmdSendMessage, Payload: json.RawMessage(`{"sessionID":"` + sess.ID + `","content":"go"}`)})
