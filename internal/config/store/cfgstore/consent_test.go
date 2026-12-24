@@ -36,6 +36,8 @@ func newConsentProject(t *testing.T) consentProject {
 		t.Setenv(name, value)
 	}
 	t.Cleanup(config.SetProjectConsentRequired(true))
+	// A migrated rush.ktav would shadow the rush.json the tests rewrite.
+	t.Cleanup(config.SetKtavAutoMigrateForTest(false))
 	writeConsentJSON(t, filepath.Join(global, "rush.json"), map[string]any{
 		"mcp": map[string]any{"mine": map[string]any{"type": "stdio", "command": "global-server"}},
 	})
