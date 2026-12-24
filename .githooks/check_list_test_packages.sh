@@ -19,6 +19,8 @@ trap cleanup EXIT
 if ! mock_dir="$(mktemp -d)"; then
 	exit 1
 fi
+# A drive-letter path holds a colon, which would split PATH.
+mock_dir="$(cd "$mock_dir" && pwd)" || exit 1
 cat >"$mock_dir/go" <<'EOF'
 #!/usr/bin/env bash
 case "${CHECK_LIST_PACKAGES_MODE:-valid}" in
