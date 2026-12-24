@@ -52,9 +52,7 @@ This table reflects every entry in `internal/serve/server/hub/scope.go` (`comman
 | `remove_custom_provider` | admin | `set_provider_peak_hours` | admin |
 | `update_todos` | run | `log_client_event` | run |
 | `log_client_error` | run | `set_mcp_disabled` | admin |
-| `remove_mcp_server` | admin | `set_lsp_disabled` | admin |
-| `add_lsp_server` | admin | `remove_lsp_server` | admin |
-| `update_lsp_server` | admin | `set_provider_key` | admin |
+| `remove_mcp_server` | admin | `set_provider_key` | admin |
 | `remove_provider_key` | admin | `add_mcp_server` | admin |
 | `update_mcp_server` | admin | `add_context_path` | admin |
 | `initialize_project` | admin | `add_custom_provider` | admin |
