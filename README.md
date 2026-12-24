@@ -2062,6 +2062,13 @@ the tool name. To bypass the gate for bash wholesale, use the global
 `permissions.allowed_tools` (which is checked before the gate); otherwise
 leave `bash` out of `allowed_tools` and use `run.allow_bash`.
 
+CLI models run their own shell and file tools, which these lists cannot see.
+A restricted run, one with `write_paths` / `write_deny_paths` / `--write-scope`,
+or an API run with an `ask` or `readonly` token therefore refuses `codex`,
+`gemini` and `qwen` models before starting them. `claude` CLI models then skip
+the MCP servers of their own settings, and, except for a write scope alone,
+run without their built-in tools.
+
 There are no CLI flags for this: the former `rush run` permission flags
 (`--restrict-run`, `--allow-bash`, `--allow-tool`) were removed, so the
 `permissions.run` block in `rush.json` is the only way to arm and scope

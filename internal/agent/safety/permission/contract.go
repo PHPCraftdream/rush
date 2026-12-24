@@ -76,6 +76,13 @@ type RestrictedRunContextAuthorizer interface {
 	AuthorizeRestrictedRunContext(ctx context.Context, opts CreatePermissionRequest) (restricted bool, allowed bool)
 }
 
+// RunRestrictionReporter tells a tool executor Rush cannot mediate (a CLI
+// provider) whether sessionID's tool calls are restricted: run allowlist,
+// deny gate, or a readonly or ask policy.
+type RunRestrictionReporter interface {
+	RunRestricted(sessionID string) bool
+}
+
 // RestrictedRunToolAuthorizer checks the coarse tool gate before dispatch.
 // Tool-specific permission requests still enforce their action and path.
 type RestrictedRunToolAuthorizer interface {

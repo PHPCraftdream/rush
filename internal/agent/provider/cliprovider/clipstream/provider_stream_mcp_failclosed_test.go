@@ -1,12 +1,19 @@
 package clipstream
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/stretchr/testify/require"
 )
 
@@ -97,4 +104,72 @@ func isolateHomeDir(t *testing.T) string {
 	t.Setenv("HOMEDRIVE", "")     // avoid HOMEDRIVE+HOMEPATH overriding USERPROFILE on some Windows Go versions
 	t.Setenv("HOMEPATH", "")
 	return home
+}
+
+func TestStartStreamRunPolicyOnCLI(t *testing.T) {
+	const sessionID = "run-policy-session"
+	for _, tc := range []struct {
+		modelID              string
+		restrict, writeScope bool
+		refused              bool
+	}{
+		{modelID: "cli-codex-gpt-5-5", restrict: true, refused: true},
+		{modelID: "cli-gemini-pro", restrict: true, refused: true},
+		{modelID: "cli-qwen", restrict: true, refused: true},
+		{modelID: "cli-codex-gpt-5-5", writeScope: true, refused: true},
+		{modelID: "cli-codex-gpt-5-5"},
+		{modelID: "cli-claude-sonnet", restrict: true},
+		{modelID: "cli-claude-sonnet", writeScope: true},
+		{modelID: "cli-claude-sonnet"},
+	} {
+		name := fmt.Sprintf("%s restrict=%t writeScope=%t", tc.modelID, tc.restrict, tc.writeScope)
+		t.Run(name, func(t *testing.T) {
+			isolateHomeDir(t)
+			i := slices.IndexFunc(clipspec.All, func(s CLISpec) bool { return s.ModelID == tc.modelID })
+			require.GreaterOrEqual(t, i, 0)
+			wd := t.TempDir()
+			perms := permission.NewPermissionService(t.Context(), wd, false, nil, nil)
+			if tc.restrict {
+				allowlist, err := permission.BuildRunAllowlist(permission.RunAllowlistSpec{Restrict: true})
+				require.NoError(t, err)
+				perms.(permission.SessionRunAllowlistManager).SetSessionRunAllowlist(sessionID, allowlist)
+			}
+			var args []string
+			started := false
+			model := &cliModel{
+				spec: clipspec.All[i], perms: perms, workingDir: wd,
+				cliSessions: csync.NewMap[string, CLISessionEntry](),
+				streamProcess: func(_ bool, got []string) procHandle {
+					started, args = true, slices.Clone(got)
+					return procHandle{stdout: strings.NewReader(""), kill: func() {}, wait: func() (string, error) { return "", nil }}
+				},
+			}
+			ctx := context.WithValue(t.Context(), SessionIDContextKey, sessionID)
+			ctx = context.WithValue(ctx, NonInteractiveContextKey, true)
+			if tc.writeScope {
+				ctx = cliptool.WithWriteScoped(ctx)
+			}
+			stream, err := model.StartStream(ctx, fantasy.Call{})
+			if tc.refused {
+				require.ErrorContains(t, err, "this run's tools are limited")
+				require.False(t, started, "the CLI process must not start")
+				return
+			}
+			require.NoError(t, err)
+			stream.Stream()(func(fantasy.StreamPart) bool { return true })
+			require.True(t, started)
+			if tc.modelID != "cli-claude-sonnet" {
+				require.Contains(t, args, "--dangerously-bypass-approvals-and-sandbox")
+				return
+			}
+			require.Equal(t, tc.restrict || tc.writeScope, slices.Contains(args, "--strict-mcp-config"))
+			toolsAt := slices.Index(args, "--tools")
+			require.GreaterOrEqual(t, toolsAt, 0)
+			if tc.restrict {
+				require.Empty(t, args[toolsAt+1], "no native tool under a restricted run")
+			} else {
+				require.Contains(t, args[toolsAt+1], "WebFetch")
+			}
+		})
+	}
 }

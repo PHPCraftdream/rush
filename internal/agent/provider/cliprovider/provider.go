@@ -287,6 +287,8 @@ type (
 var (
 	WithToolBridge     = cliptool.WithToolBridge
 	WithToolPolicy     = cliptool.WithToolPolicy
+	WithWriteScoped    = cliptool.WithWriteScoped
+	WriteScoped        = cliptool.WriteScoped
 	ToolPolicyFrom     = cliptool.ToolPolicyFrom
 	BuiltinBridgeTools = cliptool.BuiltinBridgeTools
 	FilterBridgeRead   = cliptool.FilterBridgeRead

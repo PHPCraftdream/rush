@@ -3,8 +3,10 @@ package clipstream
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -292,6 +294,33 @@ type cliModel struct {
 	yoloFn               func() bool
 	perms                permission.Service
 	sessions             session.Service
+}
+
+// checkRunPolicy refuses a limited run on a CLI whose own tools cannot be
+// removed: they never reach Rush. Only claude can; qwen's --allowed-tools
+// merely pre-approves. restricted: the session's tool calls are restricted
+// (see RunRestrictionReporter); limited: that, or a write scope.
+func (m *cliModel) checkRunPolicy(ctx context.Context) (restricted, limited bool, err error) {
+	sessionID, _ := ctx.Value(SessionIDContextKey).(string)
+	if reporter, ok := m.perms.(permission.RunRestrictionReporter); ok {
+		restricted = reporter.RunRestricted(sessionID)
+	}
+	limited = restricted || cliptool.WriteScoped(ctx)
+	if !limited || (m.spec.SupportsRestrictedTools && m.spec.Binary == "claude") {
+		return restricted, limited, nil
+	}
+	return restricted, limited, fmt.Errorf("cliprovider: %s refused: this run's tools are limited (permissions.run.restrict, "+
+		"a write scope, or an ask or readonly API token) and this CLI runs its own shell and file tools outside Rush; "+
+		"select an API or claude CLI model for this role, or remove the limit", m.spec.ModelID)
+}
+
+// confineToRush drops the MCP servers of claude's own settings and, for a
+// restricted session, its built-in tools (--tools).
+func confineToRush(args []string, restricted bool) []string {
+	if i := slices.Index(args, "--tools"); restricted && i >= 0 && i+1 < len(args) {
+		args[i+1] = ""
+	}
+	return append(args, "--strict-mcp-config")
 }
 
 func (m *cliModel) Provider() string { return providerID }
