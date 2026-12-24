@@ -1,0 +1,32 @@
+package cfgmodel
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"charm.land/catwalk/pkg/catwalk"
+	"github.com/PHPCraftdream/rush/internal/config/model/envresolve"
+	"github.com/stretchr/testify/require"
+)
+
+func TestTestConnectionGoogleKeyStaysOutOfURL(t *testing.T) {
+	var query, header string
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		query, header = r.URL.RawQuery, r.Header.Get("x-goog-api-key")
+	}))
+	t.Cleanup(server.Close)
+	p := ProviderConfig{ID: "my-google", Type: catwalk.TypeGoogle, BaseURL: server.URL, APIKey: "google-key"}
+
+	require.NoError(t, p.TestConnection(envresolve.IdentityResolver()))
+
+	// Fails if the key goes back into testURL.
+	require.Empty(t, query)
+	require.Equal(t, "google-key", header)
+
+	// A network error carries the URL.
+	server.Close()
+	err := p.TestConnection(envresolve.IdentityResolver())
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "google-key")
+}

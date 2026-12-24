@@ -352,8 +352,8 @@ a --max-cost/--max-tokens exit), "incomplete_stream" (provider stream ended
 without a finish reason and stayed incomplete after its retries),
 "runaway_tool_input" (degenerate tool-call arguments, twice in one turn),
 "timeout" (--timeout or the default 6h cap),
-or "canceled" (Ctrl-C, caller cancellation, "sessions cancel"; an early
-cancel can leave the older spelling "cancelled"). It is empty while a run is in progress
+or "canceled" (Ctrl-C, caller cancellation, "sessions cancel"; sessions
+recorded by older versions may say "cancelled"). It is empty while a run is in progress
 and appears in "sessions show" and "sessions list --json" (ended_reason).
 
 Time limits (usually leave both alone): --timeout bounds the WHOLE run's total

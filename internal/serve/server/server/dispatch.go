@@ -98,7 +98,8 @@ func handleLogClientError(c *Client, msg WSMessage) {
 	if err := json.Unmarshal(msg.Payload, &p); err != nil {
 		return
 	}
-	slog.Error("client error", "message", p.Message, "source", p.Source, "stack", p.Stack)
+	// "source" is the handler's own call-site key.
+	slog.Error("client error", "message", p.Message, "client_source", p.Source, "stack", p.Stack)
 }
 
 // WS-triggered graceful shutdown of the whole server process (task #714).
