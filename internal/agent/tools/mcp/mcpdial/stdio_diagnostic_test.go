@@ -3,7 +3,6 @@ package mcpdial
 import (
 	"bufio"
 	"context"
-	"io"
 	"os"
 	"strings"
 	"sync"
@@ -56,10 +55,10 @@ func TestMaybeStdioErrReportsStderrWithoutRerun(t *testing.T) {
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "diagnostic"}, nil)
 	_, err = client.Connect(ctx, transport, nil)
-	require.ErrorIs(t, err, io.EOF)
+	require.ErrorIs(t, err, mcp.ErrConnectionClosed)
 
 	got := MaybeStdioErr(err, transport)
-	require.ErrorIs(t, got, io.EOF)
+	require.ErrorIs(t, got, mcp.ErrConnectionClosed)
 	require.Contains(t, got.Error(), "MCPDIAG failure")
 
 	starts, err := os.ReadFile(startsPath)

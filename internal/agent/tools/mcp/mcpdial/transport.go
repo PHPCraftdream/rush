@@ -47,7 +47,9 @@ func Cleanup(transport mcp.Transport) func() {
 // npx and the like). The command is never run a second time: it may have side
 // effects.
 func MaybeStdioErr(err error, transport mcp.Transport) error {
-	if !errors.Is(err, io.EOF) {
+	// The SDK reports a server that exited as a closed connection and keeps
+	// the EOF only in the text.
+	if !errors.Is(err, io.EOF) && !errors.Is(err, mcp.ErrConnectionClosed) {
 		return err
 	}
 	ct, ok := transport.(*mcp.CommandTransport)
