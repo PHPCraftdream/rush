@@ -4,8 +4,7 @@
 // Contract seam for the SA1 lane of the agent split (design
 // docs/plans/2026-11-15-sprint0-split-agent.md §2.3/§3.1): the call
 // contract lives in agentcall (a leaf that imports nothing from package
-// agent); this file re-exports it under the historical agent names until
-// the DM8 lane requalifies the importers.
+// agent); this file re-exports it under the historical agent names.
 package agent
 
 import (
@@ -59,8 +58,7 @@ func (c *coordinator) armAwait(ctx context.Context, sid string, all bool, create
 }
 
 // Type aliases: the contract declarations now live in agentcall; every
-// agent-qualified name keeps working unchanged (design §2.7; importers are
-// requalified in DM8, not here).
+// agent-qualified name keeps working unchanged (design §2.7).
 type (
 	Coordinator             = agentcall.Coordinator
 	SessionAgent            = agentcall.SessionAgent
@@ -127,41 +125,41 @@ var (
 	ErrCallOptionsSpecVersionUnsupported = agentcall.ErrCallOptionsSpecVersionUnsupported
 )
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WebModelPolicy(ctx context.Context) bool { return agentcall.WebModelPolicy(ctx) }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WithCallOptions(ctx context.Context, o *CallOptions) context.Context {
 	return agentcall.WithCallOptions(ctx, o)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func callOptionsFrom(ctx context.Context) *CallOptions { return agentcall.CallOptionsFrom(ctx) }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func EnsureCallBuildScope(opts *CallOptions) *buildResourceScope {
 	return agentcall.EnsureCallBuildScope(opts)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func newBuildResourceScope() *buildResourceScope { return agentcall.NewBuildResourceScope() }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WithRateLimitNotifySink(ctx context.Context, w io.Writer) context.Context {
 	return agentcall.WithRateLimitNotifySink(ctx, w)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func RateLimitNotifySinkFrom(ctx context.Context) io.Writer {
 	return agentcall.RateLimitNotifySinkFrom(ctx)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WithSessionModelPersistence(ctx context.Context, smart, fast *session.ModelSlotUpdate) context.Context {
 	return agentcall.WithSessionModelPersistence(ctx, smart, fast)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WithRoleReasoningEffort(ctx context.Context, effort string) context.Context {
 	return agentcall.WithRoleReasoningEffort(ctx, effort)
 }
@@ -171,62 +169,62 @@ func WithRunModelOverrides(ctx context.Context, runRole config.SelectedModelType
 	return agentcall.WithRunModelOverrides(ctx, runRole, fastEffort, smart, fast)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WithModelOverrides(ctx context.Context, smart, fast *ModelOverride) context.Context {
 	return agentcall.WithModelOverrides(ctx, smart, fast)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WithFolderScopeSpec(ctx context.Context, spec *permission.FolderScopeSpec) context.Context {
 	return agentcall.WithFolderScopeSpec(ctx, spec)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WithRunAllowlist(ctx context.Context, a *permission.RunAllowlist) context.Context {
 	return agentcall.WithRunAllowlist(ctx, a)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func WithRunAllowlistSpec(ctx context.Context, spec *permission.RunAllowlistSpec) context.Context {
 	return agentcall.WithRunAllowlistSpec(ctx, spec)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func withReadyGate(ctx context.Context, gate *readyGate) context.Context {
 	return agentcall.WithReadyGate(ctx, gate)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func readyGateFor(ctx context.Context, fallback *readyGate) *readyGate {
 	return agentcall.ReadyGateFor(ctx, fallback)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func AwaitingAnswerGuidance(question string, options []string, sessionID string, role string) string {
 	return agentcall.AwaitingAnswerGuidance(question, options, sessionID, role)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func awaitingAnswerGuidance(question string, options []string, sessionID string, role string, windowsShell bool) string {
 	return agentcall.AwaitingAnswerGuidanceShell(question, options, sessionID, role, windowsShell)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func quoteResumeSessionID(sessionID string, windowsShell bool) (string, bool) {
 	return agentcall.QuoteResumeSessionID(sessionID, windowsShell)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func ToSessionAgentCallData(call SessionAgentCall) session.SessionAgentCallData {
 	return agentcall.ToSessionAgentCallData(call)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func FromSessionAgentCallData(callData session.SessionAgentCallData) (SessionAgentCall, error) {
 	return agentcall.FromSessionAgentCallData(callData)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func BuildSessionExecutionRequirement(bindingID, owner string, epoch int64, folderScopeSpec *permission.FolderScopeSpec, runAllowlistSpec permission.RunAllowlistSpec, opts *CallOptions) *session.SessionExecutionRequirement {
 	return agentcall.BuildSessionExecutionRequirement(bindingID, owner, epoch, folderScopeSpec, runAllowlistSpec, opts)
 }
@@ -254,87 +252,87 @@ func callBuildScopeFrom(ctx context.Context) *buildResourceScope {
 	return nil
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func folderScopeSpecFrom(ctx context.Context) *permission.FolderScopeSpec {
 	return agentcall.FolderScopeSpecFrom(ctx)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func runAllowlistFrom(ctx context.Context) *permission.RunAllowlist {
 	return agentcall.RunAllowlistFrom(ctx)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func runAllowlistSpecFrom(ctx context.Context) *permission.RunAllowlistSpec {
 	return agentcall.RunAllowlistSpecFrom(ctx)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func modelOverridesFrom(ctx context.Context) (smart, fast *ModelOverride) {
 	return agentcall.ModelOverridesFrom(ctx)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func sessionModelPersistenceFrom(ctx context.Context) (smart, fast *session.ModelSlotUpdate) {
 	return agentcall.SessionModelPersistenceFrom(ctx)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func roleReasoningEffortFrom(ctx context.Context) string {
 	return agentcall.RoleReasoningEffortFrom(ctx)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func inheritWebPolicyCallOptions(ctx context.Context) *CallOptions {
 	return agentcall.InheritWebPolicyCallOptions(ctx)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func awaitingAnswerStoppedFinishText(err error, role string) (msg, details string) {
 	return agentcall.AwaitingAnswerStoppedFinishText(err, role)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func fromSessionFolderScopeSpec(spec *session.FolderScopeSpec) *permission.FolderScopeSpec {
 	return agentcall.FromSessionFolderScopeSpec(spec)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func toSessionFolderScopeSpec(spec *permission.FolderScopeSpec) *session.FolderScopeSpec {
 	return agentcall.ToSessionFolderScopeSpec(spec)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func fromSessionRunAllowlistSpec(spec *session.RunAllowlistSpec) *permission.RunAllowlistSpec {
 	return agentcall.FromSessionRunAllowlistSpec(spec)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func toSessionRunAllowlistSpec(spec *permission.RunAllowlistSpec) *session.RunAllowlistSpec {
 	return agentcall.ToSessionRunAllowlistSpec(spec)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func toSessionModelCfg(cfg config.SelectedModel) session.ModelCfg {
 	return agentcall.ToSessionModelCfg(cfg)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func fromSessionModelCfg(cfg session.ModelCfg) config.SelectedModel {
 	return agentcall.FromSessionModelCfg(cfg)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func toSessionModelSlotUpdate(update *session.ModelSlotUpdate) *session.ModelSlotUpdate {
 	return agentcall.ToSessionModelSlotUpdate(update)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func toSessionCallOptionsSpec(o *CallOptions) *session.CallOptionsSpec {
 	return agentcall.ToSessionCallOptionsSpec(o)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func fromSessionCallOptionsSpec(spec *session.CallOptionsSpec) (*CallOptions, error) {
 	return agentcall.FromSessionCallOptionsSpec(spec)
 }
@@ -342,27 +340,27 @@ func fromSessionCallOptionsSpec(spec *session.CallOptionsSpec) (*CallOptions, er
 // aliases under the historical unexported names for the staying package-agent code
 type callOptionsContextKey = agentcall.CallOptionsContextKey
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func subAgentQuestionText(childSessionID string, ae *AwaitingAnswerError) string {
 	return agentcall.SubAgentQuestionText(childSessionID, ae)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func subAgentQuestionWithPreamble(preamble, frame string) string {
 	return agentcall.SubAgentQuestionWithPreamble(preamble, frame)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func subAgentQuestionFromFinish(childSessionID string, fp *message.Finish) (string, bool) {
 	return agentcall.SubAgentQuestionFromFinish(childSessionID, fp)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func subAgentQuestionBlockFromFinish(fp *message.Finish) (string, bool) {
 	return agentcall.SubAgentQuestionBlockFromFinish(fp)
 }
 
-// thin delegate to agentcall (name kept for staying/external callers; requalified in DM8).
+// thin delegate to agentcall (name kept for staying/external callers).
 func diskRequirementForCall(call SessionAgentCall) *session.SessionExecutionRequirement {
 	return agentcall.DiskRequirementForCall(call)
 }

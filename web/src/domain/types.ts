@@ -268,7 +268,6 @@ export interface ConfigPayload {
   providers?: Record<string, ProviderInfo>;
   yolo?: boolean;
   debug?: boolean;
-  debugLsp?: boolean;
   theme?: string;
   recentSmartModels?: Array<{ Provider: string; Model: string }>;
   recentFastModels?: Array<{ Provider: string; Model: string }>;

@@ -2280,36 +2280,21 @@ git clone https://github.com/anthropics/skills.git _temp
 mv _temp/skills/* . ; rm -r -force _temp
 ```
 
-#### User-Invocable Skills
+#### Hiding a Skill from the Model
 
-Skills can be made invocable as commands from the commands palette (Ctrl+P). Add `user-invocable: true` to the skill's YAML frontmatter:
-
-```yaml
----
-name: my-skill
-description: A skill that can be invoked as a command.
-user-invocable: true
----
-```
-
-User-invocable skills appear in the commands palette with a `user:` or `project:` prefix:
-- Skills from global directories show as `user:skill-name`
-- Skills from project directories show as `project:skill-name`
-
-When invoked, the skill's instructions are loaded into the conversation context.
-
-To prevent the model from auto-triggering a skill (while still allowing user invocation), add `disable-model-invocation: true`:
+Add `disable-model-invocation: true` to the skill's YAML frontmatter to keep it
+out of the model's available skills list:
 
 ```yaml
 ---
 name: my-skill
-description: Only invocable by users, not the model.
-user-invocable: true
+description: Not offered to the model.
 disable-model-invocation: true
 ---
 ```
 
-Skills with `disable-model-invocation` won't appear in the model's available skills list but can still be invoked manually by users.
+The `user-invocable` frontmatter key is still parsed but has no effect: there
+is no command palette that invokes skills.
 
 ### Desktop notifications
 
@@ -2853,9 +2838,9 @@ rush update-providers --help
 ## Metrics
 
 In this fork the telemetry client is never initialized, so **no usage metrics are collected or
-sent**. The device hash survives only as an `x-rush-id` header on Codex
-Responses WebSocket requests. The `disable_metrics` key still exists in the
-config schema but nothing reads it.
+sent**. Requests to the Hyper provider carry an `x-rush-id` header, which is
+empty because no device ID is ever computed. The `disable_metrics` key still
+exists in the config schema but nothing reads it.
 
 ## Q&A
 

@@ -28,7 +28,7 @@ var eventClasses = map[string]eventClass{
 	wire.EventMessageCreated: eventSession, wire.EventMessageUpdated: eventSession,
 	wire.EventMessageDeleted: eventSession, wire.EventSessionCreated: eventSession,
 	wire.EventSessionUpdated: eventSession, wire.EventSessionDeleted: eventSession,
-	wire.EventMCPState: eventSensitiveGlobal, wire.EventLSPState: eventNeverPinned,
+	wire.EventMCPState:  eventSensitiveGlobal,
 	wire.EventAgentBusy: eventSession, wire.EventSessionsList: eventSession,
 	wire.EventMessagesList: eventSession, wire.EventConfig: eventSensitiveGlobal,
 	wire.EventLogs: eventSensitiveGlobal, wire.EventUpdateAvailable: eventSafeGlobal,
