@@ -120,3 +120,21 @@ func TestAPIReadEmptyAndOrdering(t *testing.T) {
 		}
 	})
 }
+
+// Another checkout's session must be invisible to every REST read.
+func TestAPIReadHidesForeignSession(t *testing.T) {
+	fixture := apiReadFixture{
+		sessions: []session.Session{{ID: "own", UpdatedAt: 1}, {ID: "other", UpdatedAt: 2}},
+		foreign:  "other",
+	}
+	handler := api.NewAPIHandler(api.APIRoutesWithDeps(fixture))
+	for _, path := range []string{"/api/v1/sessions/other", "/api/v1/sessions/other/messages"} {
+		if response := apiReadRequest(t, handler, path, []string{"read"}); response.Code != http.StatusNotFound {
+			t.Errorf("%s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+	}
+	list := apiReadRequest(t, handler, "/api/v1/sessions", []string{"read"})
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), `"other"`) || !strings.Contains(list.Body.String(), `"own"`) {
+		t.Fatalf("list status=%d body=%s", list.Code, list.Body.String())
+	}
+}

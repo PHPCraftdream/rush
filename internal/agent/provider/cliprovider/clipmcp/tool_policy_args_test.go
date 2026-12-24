@@ -61,9 +61,9 @@ func TestRestrictedToolArgsPinnedBridgeUsesCanonicalPolicyNames(t *testing.T) {
 
 func TestRushMCPToolArgsUnconstrainedRetainsLegacyAllowlist(t *testing.T) {
 	require.Equal(t, []string{
-		"--tools", "WebSearch,WebFetch,Task,Agent",
-		"--allowedTools", "mcp__rush__Bash,mcp__rush__Read,mcp__rush__Write,mcp__rush__Glob,mcp__rush__Grep,mcp__rush__todos,WebSearch,WebFetch,Task,Agent",
-		"--disallowedTools", "TodoWrite",
+		"--tools", "WebSearch,Task,Agent",
+		"--allowedTools", "mcp__rush__Bash,mcp__rush__Read,mcp__rush__Write,mcp__rush__Glob,mcp__rush__Grep,mcp__rush__todos,WebSearch,Task,Agent",
+		"--disallowedTools", "TodoWrite,WebFetch",
 	}, rushMCPToolArgsWithPolicy(nil, nil, ToolPolicy{}))
 }
 

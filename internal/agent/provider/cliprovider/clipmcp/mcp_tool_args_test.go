@@ -39,11 +39,11 @@ func (stubProxy) CallTool(context.Context, string, string, string) (string, erro
 // and the run policy. --tools must confine the built-in set.
 func TestRushMCPToolArgsConfineCLIBuiltins(t *testing.T) {
 	args := rushMCPToolArgs(nil, stubProxy{tools: []ExternalMCPTool{{ServerName: "gh", Name: "issues"}}})
-	require.Equal(t, "WebSearch,WebFetch,Task,Agent", flagValue(t, args, "--tools"))
+	require.Equal(t, "WebSearch,Task,Agent", flagValue(t, args, "--tools"))
 	allowed := flagValue(t, args, "--allowedTools")
 	require.Contains(t, allowed, "mcp__rush__Write")
 	require.Contains(t, allowed, "mcp__rush__gh__issues")
-	require.Equal(t, "TodoWrite", flagValue(t, args, "--disallowedTools"))
+	require.Equal(t, "TodoWrite,WebFetch", flagValue(t, args, "--disallowedTools"))
 
 	// A tool bridge exposes only its own tools: no CLI built-in at all.
 	args = rushMCPToolArgs(stubBridge{tools: []BridgeTool{{WireName: "view"}}}, nil)
