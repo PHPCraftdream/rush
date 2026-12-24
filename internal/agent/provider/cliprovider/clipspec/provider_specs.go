@@ -147,6 +147,8 @@ func CodexMCPConfigArgs(addr string) []string {
 	return []string{
 		"-c", fmt.Sprintf("mcp_servers.rush.url=%q", urlNoToken),
 		"-c", "mcp_servers.rush.bearer_token_env_var=" + CodexMCPTokenEnvVar,
+		// codex's short default cuts long commands and questions to the user.
+		"-c", "mcp_servers.rush.tool_timeout_sec=86400",
 	}
 }
 

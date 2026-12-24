@@ -219,8 +219,6 @@ func TestCodexWebSocketPreOutputProviderFailureIsVisibleButNotReplayable(t *test
 		context bool
 	}{
 		{"usage limit", `{"type":"error","error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`, "usage_limit_reached", false},
-		{"rate limit", `{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}}`, "rate_limit_exceeded", false},
-		{"overloaded", `{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"busy"}}}`, "server_is_overloaded", false},
 		{"uncertified context rejection", `{"type":"error","error":{"code":"context_length_exceeded","message":"too long"},"extra":1}`, "context_length_exceeded", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -238,6 +236,38 @@ func TestCodexWebSocketPreOutputProviderFailureIsVisibleButNotReplayable(t *test
 			require.True(t, terminal.NoReplay())
 			require.EqualValues(t, 1, peer.requests.Load())
 			require.Zero(t, peer.httpRequests.Load())
+		})
+	}
+}
+
+// Revert-check: provider_failure.go webSocketStreamFailure: drop the refusal
+// branch.
+func TestCodexWebSocketPreOutputRefusalIsRetried(t *testing.T) {
+	for _, tc := range []struct{ name, event string }{
+		{"rate limit", `{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}}`},
+		{"overloaded", `{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"busy"}}}`},
+		{"server error", `{"type":"error","error":{"code":"server_error","message":"boom"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, peer := newWSFailurePeer(t, func(n int) []string {
+				if n == 1 {
+					return []string{wsFailureLifecycle, tc.event}
+				}
+				return []string{wsFailureCompleted}
+			})
+			model := websocketCodexModel(t, server, newTestSource())
+			require.NoError(t, wsFailureRetry(wsFailureContext(t), model, wsFailureCall()))
+			require.EqualValues(t, 2, peer.requests.Load())
+			require.EqualValues(t, 2, peer.upgrades.Load(), "the refused connection must be retired")
+			require.Zero(t, peer.httpRequests.Load())
+		})
+		t.Run(tc.name+" after output", func(t *testing.T) {
+			server, peer := newWSFailurePeer(t, func(int) []string {
+				return []string{`{"type":"response.output_text.delta","delta":"partial"}`, tc.event}
+			})
+			model := websocketCodexModel(t, server, newTestSource())
+			requireNoReplayWithoutMarker(t, wsFailureRetry(wsFailureContext(t), model, wsFailureCall()))
+			require.EqualValues(t, 1, peer.requests.Load())
 		})
 	}
 }

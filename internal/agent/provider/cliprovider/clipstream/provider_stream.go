@@ -124,7 +124,6 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		args = clipspec.ApplyEffort(m.spec, args, effort)
 	}
 
-	// Extract session ID from context (set by agent.go before calling Stream).
 	sessionID, _ := ctx.Value(SessionIDContextKey).(string)
 
 	// Resume a previous CLI session if available, to leverage API prompt caching.
@@ -305,6 +304,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	if limited || policy.Constrained {
 		args = confineToRush(args, restricted)
 	}
+	args = banUnbridgedWebFetch(m.spec, args, mcpSrv != nil)
 
 	noPTY := m.spec.NoPTY || testDisablePTY
 	useStdin := usePromptStdin(m.spec, noPTY, prompt)
@@ -686,7 +686,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		var linesSeen int
 		var cliSessionID string
 		var answer strings.Builder
-		endName := turnEndName(m.spec)
+		endName := failureName
 		// hung: killed because the output stayed open after the final event.
 		var turnEnded, hung bool
 		var exitGrace <-chan time.Time
@@ -865,13 +865,14 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		if cliSessionID != "" {
 			m.cliSessions.Set(cliSessionKey, newCLISessionEntry(cliSessionID, call.Prompt, answer.String()))
 		}
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: textID}) //nolint:errcheck
-		yield(fantasy.StreamPart{                                                  //nolint:errcheck
-			Type:             fantasy.StreamPartTypeFinish,
-			FinishReason:     fantasy.FinishReasonStop,
-			Usage:            usage.Total,
-			ProviderMetadata: usage.Metadata(),
-		})
+		if yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: textID}) {
+			yield(fantasy.StreamPart{ //nolint:errcheck
+				Type:             fantasy.StreamPartTypeFinish,
+				FinishReason:     fantasy.FinishReasonStop,
+				Usage:            usage.Total,
+				ProviderMetadata: usage.Metadata(),
+			})
+		}
 	}
 	launched = true
 	return retained, nil
