@@ -441,6 +441,22 @@ def plan(
     closure_imports = golist.reverse_closure(list(graphs.values()), production_seeds)
     selected_imports = set(seeds) | closure_imports
 
+    # Source guards: tests that read code they do not import. Selected
+    # directly, without their own importers.
+    guard_hits_by_import: dict[str, str] = {}
+    changed_go = [
+        pth
+        for ch in repo.changes
+        for pth in (ch.path, ch.old_path)
+        if pth and pth.endswith(".go")
+    ]
+    for guard in polobj.source_guards:
+        hit = next((f for f in changed_go if pol.under_prefix(f, guard.watch)), None)
+        owner = resolve_owner(guard.package) if hit else None
+        if owner is not None and owner not in selected_imports:
+            guard_hits_by_import[owner] = hit
+    selected_imports |= set(guard_hits_by_import)
+
     for os_name in TARGET_OSES:
         g = graphs[os_name]
         entries: list[PkgSelection] = []
@@ -462,6 +478,8 @@ def plan(
                         "changed package"
                         + (" (test-only edit)" if ch.test_only else "")
                     )
+            elif imp in guard_hits_by_import:
+                reasons.append(f"source guard: reads {guard_hits_by_import[imp]}")
             else:
                 reasons.append("reverse dependency of changed package")
             entries.append(PkgSelection(imp, reasons))
