@@ -20,3 +20,6 @@ func StopTrackedProcessTrees() {
 	processTreesStopping.Store(true)
 	stopTrackedProcessTrees()
 }
+
+// Stopping reports that the CLI is stopping its trees and about to exit.
+func Stopping() bool { return processTreesStopping.Load() }

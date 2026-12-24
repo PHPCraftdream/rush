@@ -393,6 +393,9 @@ func getOrRenewClient(ctx context.Context, cfg *config.ConfigStore, name string)
 
 func getOrRenewClientForOwner(o *Owner, ctx context.Context, cfg *config.ConfigStore, name string) (*clientLease, error) {
 	lease, err := getOrRenewClientOnceForOwner(o, ctx, cfg, name)
+	if errors.Is(err, errNoSession) && o.reconnect(ctx, cfg, name) {
+		lease, err = getOrRenewClientOnceForOwner(o, ctx, cfg, name)
+	}
 	for attempt := 0; errors.Is(err, config.ErrMCPMutationStale) && attempt < maxRenewalRecoveryAttempts; attempt++ {
 		lease, err = recoverStaleRenewalForOwner(o, ctx, cfg, name)
 	}
@@ -556,7 +559,7 @@ func getOrRenewClientOnceForOwner(o *Owner, ctx context.Context, cfg *config.Con
 			if o != nil {
 				o.endInit()
 			}
-			return nil, fmt.Errorf("mcp '%s' not available", name)
+			return nil, fmt.Errorf("mcp '%s' %w", name, errNoSession)
 		}
 		var usable bool
 		sessionCtx, releaseSession, usable = sess.acquireOperation(operationCtx)
@@ -611,7 +614,7 @@ func getOrRenewClientOnceForOwner(o *Owner, ctx context.Context, cfg *config.Con
 	}
 
 	current, currentOK := sessions.Get(name)
-	if currentOK && current != sess {
+	if currentOK && (current != sess || sess.busyUnanswered(err)) {
 		currentCtx, releaseCurrent, usable := current.acquireOperation(operationCtx)
 		lease.Unlock()
 		if !usable {
@@ -860,7 +863,7 @@ func currentClientLeaseFor(ctx context.Context, name string, admission *serverAd
 	return &clientLease{
 		session:    session,
 		ctx:        sessionCtx,
-		release:    releaseSession,
+		release:    session.countCall(releaseSession),
 		owner:      admission.owner,
 		name:       name,
 		generation: admission.generation,

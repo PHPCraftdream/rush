@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: a config write can no longer become command execution. A config reload does not run `$(...)` substitutions or hook commands that are new or changed in project config files since start (restart rush to apply them), and a run with limited tools may not write Rush config files or `.mcp.json` with the file tools.
+
+- Security: a reviewer-role call on a CLI model is limited to the read-only tools: `codex`, `gemini` and `qwen` are refused before the process starts, and `claude` gets neither shell, write tools nor its own MCP servers. A role's tool list now refuses `cli-qwen` too, whose `--allowed-tools` never removed its own tools. `options.disabled_tools` now applies to the tools added for a worker sub-agent. A capped `claude` call no longer fails just because external MCP servers are configured.
+
+- Fixed: on Windows a job now stops even when the command has exited and a child still holds its output. On Unix Ctrl-C, SIGTERM, SIGHUP and the forced deadline exit end the commands the agent started. Stopping `rush queue run` stops its runs, and a task whose run is still alive is not reclaimed and run again.
+
+- Fixed: MCP tool schemas keep the types referenced through `$defs`/`definitions`. A health check that times out no longer restarts an MCP server while other calls run on it, and a server that failed to reconnect or start is retried on the next call.
+
 - Security: a `.env` file in the current directory can no longer set `RUSH_*`, `CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, proxy, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` or `NODE_TLS_REJECT_UNAUTHORIZED`; rush names the ignored ones on stderr. Breaking if you kept any of them there: set them in the environment.
 
 - Security: `agentic_fetch` refuses a `codex`, `gemini` or `qwen` model (the `fast` role or a web session's worker override), because their own shell and file tools never reach rush.
