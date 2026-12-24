@@ -175,6 +175,11 @@ func (s *Service) GetCallTreeActivityBatch(ctx context.Context, rootIDs []string
 }
 
 func (s *Service) SubtreeBudget(ctx context.Context, id string) (float64, error) {
+	if summary, ok := s.tree.SummaryOf(ctx, id); ok {
+		if roots, err := decodeRoots([]treestore.SessionSummary{summary}); err == nil {
+			return max(0, summary.Spent-roots[0].session.CostBase), nil
+		}
+	}
 	return read(ctx, s, id, func(t store) (float64, error) { return t.SubtreeBudget(ctx, id) })
 }
 
@@ -183,6 +188,9 @@ func (s *Service) SubtreeSpent(ctx context.Context, id string) (float64, error) 
 }
 
 func (s *Service) SubtreeUpdatedAt(ctx context.Context, id string) (int64, error) {
+	if summary, ok := s.tree.SummaryOf(ctx, id); ok {
+		return summary.ActiveAt, nil
+	}
 	return read(ctx, s, id, func(t store) (int64, error) { return t.SubtreeUpdatedAt(ctx, id) })
 }
 

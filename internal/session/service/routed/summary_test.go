@@ -50,3 +50,65 @@ func TestCloseSummarizesARoutedTree(t *testing.T) {
 	require.NoError(t, json.Unmarshal(summary.Row, &row))
 	require.Equal(t, "summarized", row.Title)
 }
+
+// Fails if List, GetLast or the subtree reads open a tree whose summary is
+// trusted, or SubtreeBudget ignores cost_base; then, once a writer marks the
+// tree, if Summaries or SummaryOf believe the summary.
+func TestSummaryIsReadOnlyWhileTheTreeIsUnmarked(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	conn, err := db.Connect(ctx, dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	open := func() (*treestore.Store, coresession.Service) {
+		tree := treestore.OpenForLayout(ctx, dataDir, "per_tree")
+		require.NotNil(t, tree)
+		t.Cleanup(func() { require.NoError(t, tree.Close()) })
+		base := coresession.NewServiceWithWorkspace(db.New(conn), conn, nil, nil, "", "", true, coresession.WithTreeStore(tree))
+		return tree, routed.Wrap(base, tree)
+	}
+	tree, sessions := open()
+	root, err := sessions.Create(ctx, "before")
+	require.NoError(t, err)
+	_, err = sessions.CreateTaskSession(ctx, "budget-child", root.ID, "child")
+	require.NoError(t, err)
+	_, err = sessions.IncrementCost(ctx, "budget-child", 2)
+	require.NoError(t, err)
+	require.NoError(t, sessions.ResetCostBase(ctx, root.ID))
+	_, err = sessions.IncrementCost(ctx, "budget-child", 3)
+	require.NoError(t, err)
+	treeID, err := tree.Resolve(ctx, root.ID)
+	require.NoError(t, err)
+	require.NoError(t, tree.Close())
+
+	observer, observed := open()
+	requireRead := func(title string, budget float64) {
+		t.Helper()
+		listed, err := observed.List(ctx)
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		require.Equal(t, title, listed[0].Title)
+		last, err := observed.GetLast(ctx)
+		require.NoError(t, err)
+		require.Equal(t, title, last.Title)
+		got, err := observed.SubtreeBudget(ctx, root.ID)
+		require.NoError(t, err)
+		require.InDelta(t, budget, got, 1e-9)
+	}
+	requireRead("before", 3)
+	trusted, unsettled, err := observer.Summaries(ctx)
+	require.NoError(t, err)
+	require.Len(t, trusted, 1)
+	require.Empty(t, unsettled, "reading a trusted tree opened and marked it")
+
+	writer, _ := open()
+	conns, err := writer.Open(ctx, treeID)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, writer.Release(treeID)) }()
+	inTree := coresession.NewService(db.New(conns.Write), conns.Write)
+	require.NoError(t, inTree.Rename(ctx, root.ID, "after"))
+	_, err = inTree.IncrementCost(ctx, "budget-child", 4)
+	require.NoError(t, err)
+
+	requireRead("after", 7)
+}

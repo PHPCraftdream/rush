@@ -2,6 +2,8 @@ package treestore
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -230,4 +232,21 @@ func TestWorkBits(t *testing.T) {
 		_, err = conns.Write.ExecContext(ctx, `DELETE FROM `+c.table)
 		require.NoError(t, err)
 	}
+}
+
+// Fails if Open keeps the mark it added for a tree it then cannot open.
+func TestFailedOpenKeepsTheSummaryTrusted(t *testing.T) {
+	ctx := context.Background()
+	dataDir := newSummarized(t)
+	writer := summaryStore(t, dataDir, titles)
+	path := filepath.Join(writer.treeDir("root"), treeDBName)
+	for _, side := range []string{"-wal", "-shm"} {
+		if err := os.Remove(path + side); err != nil {
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+	}
+	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("not a database ", 512)), 0o600))
+	_, err := writer.Open(ctx, "root")
+	require.Error(t, err)
+	requireTrusted(t, writer, "old")
 }

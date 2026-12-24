@@ -85,6 +85,7 @@ func (s *Store) Open(ctx context.Context, treeID string) (Conns, error) {
 		return Conns{}, fmt.Errorf("unknown tree %q: %w", treeID, err)
 	}
 	var unlock func()
+	added := false // this call marked the tree and no handle was issued since
 	drop := func() {
 		if unlock != nil {
 			unlock()
@@ -96,9 +97,14 @@ func (s *Store) Open(ctx context.Context, treeID string) (Conns, error) {
 		conns, next, err := s.lease(ctx, treeID, marked, unlock != nil)
 		switch {
 		case err != nil:
+			// Nothing could write: a tree that fails to open keeps its summary.
+			if added && unlock != nil {
+				s.unmark(ctx, treeID)
+			}
 			return Conns{}, err
 		case next.mark:
-			if unlock, err = s.markTree(ctx, treeID); err != nil {
+			unlock, added, err = s.markTree(ctx, treeID)
+			if err != nil {
 				return Conns{}, err
 			}
 		case next.evict != "":
@@ -134,27 +140,42 @@ func (s *Store) registered(ctx context.Context, treeID string) (marked bool, err
 }
 
 // markTree takes the summary lock and records that this Store may write to the
-// tree. The caller releases the lock once it holds the lease.
-func (s *Store) markTree(ctx context.Context, treeID string) (func(), error) {
+// tree. The caller releases the lock once it holds the lease. fresh reports that
+// the mark was not there before.
+func (s *Store) markTree(ctx context.Context, treeID string) (_ func(), fresh bool, _ error) {
 	if _, err := os.Stat(filepath.Join(s.treeDir(treeID), treeDBName)); err != nil {
-		return nil, fmt.Errorf("registered tree %q has no database: %w", treeID, err)
+		return nil, false, fmt.Errorf("registered tree %q has no database: %w", treeID, err)
 	}
 	unlock, err := s.lockSummary(ctx, treeID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	s.mu.Lock()
 	err = s.holdWriterLocked()
 	s.mu.Unlock()
+	var added int64
 	if err == nil {
-		_, err = s.registry.ExecContext(ctx, `INSERT INTO tree_dirty(tree_id, writer_id) VALUES(?, ?) ON CONFLICT(tree_id, writer_id) DO NOTHING`,
+		var result sql.Result
+		result, err = s.registry.ExecContext(ctx, `INSERT INTO tree_dirty(tree_id, writer_id) VALUES(?, ?) ON CONFLICT(tree_id, writer_id) DO NOTHING`,
 			treeID, s.writerID)
+		if err == nil {
+			added, err = result.RowsAffected()
+		}
 	}
 	if err != nil {
 		unlock()
-		return nil, fmt.Errorf("mark tree %q: %w", treeID, err)
+		return nil, false, fmt.Errorf("mark tree %q: %w", treeID, err)
 	}
-	return unlock, nil
+	return unlock, added > 0, nil
+}
+
+// unmark removes this Store's mark of a tree it could not open; the caller holds
+// the summary lock.
+func (s *Store) unmark(ctx context.Context, treeID string) {
+	if _, err := s.registry.ExecContext(context.WithoutCancel(ctx), `DELETE FROM tree_dirty WHERE tree_id = ? AND writer_id = ?`,
+		treeID, s.writerID); err != nil {
+		slog.Warn("Failed to unmark a tree", "tree_id", treeID, "error", err)
+	}
 }
 
 func (s *Store) lockSummary(ctx context.Context, treeID string) (func(), error) {

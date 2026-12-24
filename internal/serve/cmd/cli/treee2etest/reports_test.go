@@ -255,6 +255,8 @@ func TestReportsWarnAboutUnreadableTree(t *testing.T) {
 	_ = os.Remove(path + "-wal")
 	_ = os.Remove(path + "-shm")
 	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("not a database ", 1000)), 0o600))
+	// Untrusted summary: cost reads the tree.
+	f.markTree(t, "tree-s")
 
 	warned := func(stderr string) {
 		t.Helper()

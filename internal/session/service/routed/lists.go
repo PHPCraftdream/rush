@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -15,14 +16,32 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
 
-// List merges shared and tree roots. With a tree that cannot be read it returns
-// the rest together with a *treestore.UnreadableError.
+// List merges shared and tree roots. With a tree that cannot be read and has no
+// trusted summary it returns the rest together with a *treestore.UnreadableError.
 func (s *Service) List(ctx context.Context) ([]coresession.Session, error) {
-	shared, err := s.store.List(ctx)
+	out, err := s.store.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.addTrees(ctx, shared, store.List)
+	trees, err := s.treeRoots(ctx, func(t store) ([]treeRoot, error) {
+		sessions, err := t.List(ctx)
+		roots := make([]treeRoot, len(sessions))
+		for i, session := range sessions {
+			roots[i] = treeRoot{session: session}
+		}
+		return roots, err
+	})
+	if err != nil && !treestore.IsUnreadable(err) {
+		return nil, err
+	}
+	// Tree order, so equal timestamps keep their places.
+	for _, id := range slices.Sorted(maps.Keys(trees)) {
+		for _, root := range trees[id] {
+			out = append(out, root.session)
+		}
+	}
+	sortNewestFirst(out)
+	return out, err
 }
 
 // ListAll is List plus the child sessions.
@@ -35,38 +54,108 @@ func (s *Service) ListAll(ctx context.Context) ([]coresession.Session, error) {
 }
 
 // GetLast picks the most recently active root anywhere. An unreadable tree
-// fails it: that tree may hold the newest one.
+// without a trusted summary fails it: that tree may hold the newest one.
 func (s *Service) GetLast(ctx context.Context) (coresession.Session, error) {
-	var last coresession.Session
-	var active int64
+	var last treeRoot
 	found := false
-	consider := func(svc store) error {
+	consider := func(root treeRoot) {
+		if !found || root.active > last.active {
+			last, found = root, true
+		}
+	}
+	newest := func(svc store) ([]treeRoot, error) {
 		candidate, err := svc.GetLast(ctx)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return nil, nil
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		at, err := svc.SubtreeUpdatedAt(ctx, candidate.ID)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if !found || at > active {
-			last, active, found = candidate, at, true
-		}
-		return nil
+		return []treeRoot{{session: candidate, active: at}}, nil
 	}
-	if err := consider(s.store); err != nil {
+	shared, err := newest(s.store)
+	if err != nil {
 		return coresession.Session{}, err
 	}
-	if err := s.eachTree(ctx, consider); err != nil {
+	for _, root := range shared {
+		consider(root)
+	}
+	trees, err := s.treeRoots(ctx, newest)
+	if err != nil {
 		return coresession.Session{}, err
+	}
+	workspaceRoot, home := coresession.OwnershipArgs(s.store)
+	for _, id := range slices.Sorted(maps.Keys(trees)) {
+		for _, root := range trees[id] {
+			// A summary holds every root; a tree read returned an owned one.
+			if coresession.Owns(root.session.WorkspaceRoot, workspaceRoot, home) {
+				consider(root)
+			}
+		}
 	}
 	if !found {
 		return coresession.Session{}, sql.ErrNoRows
 	}
-	return last, nil
+	return last.session, nil
+}
+
+// treeRoot is a session without parent of one tree.
+type treeRoot struct {
+	session coresession.Session
+	active  int64 // newest update of its delegation subtree
+}
+
+// treeRoots returns the roots of every tree by tree id: from the registry where
+// its summary can be believed, else by running read on the tree.
+func (s *Service) treeRoots(ctx context.Context, read func(store) ([]treeRoot, error)) (map[string][]treeRoot, error) {
+	out := map[string][]treeRoot{}
+	fromTree := func(treeID string, conns treestore.Conns) error {
+		roots, err := read(coresession.OnHandles(s.store, conns.Write, conns.Read).(store))
+		if err == nil {
+			out[treeID] = roots
+		}
+		return err
+	}
+	trusted, open, err := s.tree.Summaries(ctx)
+	if err != nil {
+		// Without the registry rows every tree is read, which reports its state.
+		slog.Warn("Tree summaries cannot be read", "error", err)
+		// Keys in read order, which is tree order.
+		n := 0
+		return out, s.tree.ReadTrees(ctx, func(conns treestore.Conns) error {
+			n++
+			return fromTree(fmt.Sprintf("%08d", n), conns)
+		})
+	}
+	for _, tree := range trusted {
+		roots, err := decodeRoots(tree.Sessions)
+		if err != nil {
+			slog.Warn("Tree summary cannot be decoded", "tree_id", tree.TreeID, "error", err)
+			open = append(open, tree.TreeID)
+			continue
+		}
+		out[tree.TreeID] = roots
+	}
+	return out, s.tree.ReadNamed(ctx, open, fromTree)
+}
+
+func decodeRoots(summaries []treestore.SessionSummary) ([]treeRoot, error) {
+	roots := make([]treeRoot, len(summaries))
+	for i, summary := range summaries {
+		if err := json.Unmarshal(summary.Row, &roots[i].session); err != nil {
+			return nil, fmt.Errorf("decode session %q: %w", summary.SessionID, err)
+		}
+		roots[i].active = summary.ActiveAt
+	}
+	return roots, nil
+}
+
+func sortNewestFirst(sessions []coresession.Session) {
+	slices.SortStableFunc(sessions, func(a, b coresession.Session) int { return cmp.Compare(b.UpdatedAt, a.UpdatedAt) })
 }
 
 func (s *Service) eachTree(ctx context.Context, f func(store) error) error {
@@ -84,7 +173,7 @@ func (s *Service) addTrees(ctx context.Context, out []coresession.Session, list 
 	if err != nil && !treestore.IsUnreadable(err) {
 		return nil, err
 	}
-	slices.SortStableFunc(out, func(a, b coresession.Session) int { return cmp.Compare(b.UpdatedAt, a.UpdatedAt) })
+	sortNewestFirst(out)
 	return out, err
 }
 
