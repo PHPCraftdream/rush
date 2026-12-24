@@ -114,7 +114,7 @@ var providerEffortDocs = []providerEffortDoc{
 			"  Think=false -> reasoning.effort = \"none\"",
 			"The ReasoningEffort string (low/high/xhigh/...) is not read at all.",
 			"No CLI flag sets Think today; edit the model's \"think\" field directly",
-			"in rush.json.",
+			"in rush.ktav.",
 		},
 	},
 	{

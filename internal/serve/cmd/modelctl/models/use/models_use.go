@@ -20,9 +20,9 @@ var modelsUseCmd = &cobra.Command{
 name (e.g. "opus-high", "glm5_turbo") OR a raw "provider/model[@level]"
 string for models not in the atom registry.
 
-The chosen scope is written to rush.json:
-  --global (default)  ~/.local/share/rush/rush.json
-  --local             ./.rush/rush.json
+The chosen scope is written to rush.ktav:
+  --global (default)  ~/.local/share/rush/rush.ktav
+  --local             ./.rush/rush.ktav
 
 The current value in the OTHER scope is preserved; effective resolution
 remains "local if set, else global".
@@ -80,7 +80,7 @@ rush models use o3x h1l --reviewer glm5_3-max
 # Set worker and reviewer together with smart/fast
 rush models use o3x h1l --worker h1l --reviewer oxx
 
-# Workspace-only override (writes ./.rush/rush.json, leaves global untouched).
+# Workspace-only override (writes ./.rush/rush.ktav, leaves global untouched).
 rush models use --local o3x h1l
 
 # Raw "provider/model[@level]" syntax for models not in the registry.
@@ -267,7 +267,7 @@ rush models state
 func NewUseCmd() *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(modelsUseCmd)
 	cmd.Flags().Bool("global", false, "Target the global config (default when neither --global nor --local is given)")
-	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json)")
+	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav)")
 	cmd.MarkFlagsMutuallyExclusive("global", "local")
 	cmd.Flags().String("smart", "", "Set only the smart slot (atom or provider/model[@level]) — cannot combine with positional args")
 	cmd.Flags().String("fast", "", "Set only the fast slot (atom or provider/model[@level]) — cannot combine with positional args")

@@ -280,8 +280,8 @@ jq -r '.error' "$out"         # error.message if non-success
   (e.g. forgot a `]` somewhere), `exit_reason="invalid_json"` is set,
   the original (unstripped) text is preserved in `final_text`, the
   failed strip attempt goes to `assistant_notes`, and `error` carries
-  a `json.SyntaxError` with a byte offset. Wrappers can branch on
-  `exit_reason` instead of trusting the model's optimistic `"stop"`.
+  a `json.SyntaxError` with a byte offset. The process exits 1. Wrappers can
+  branch on `exit_reason` instead of trusting the model's optimistic `"stop"`.
 - **`--agents single | with-agents | agent-allow`** — sub-agent fan-out
   policy. Unset or `single` normally removes `agent` and `agentic_fetch`.
   A configured worker model on a `--role smart` run overrides that ban
@@ -1034,8 +1034,10 @@ envelope is byte-identical either way. Without the flag nothing changes.
 | Code | Meaning |
 | --- | --- |
 | 0 | success (including review-fail without the flag, and `pass`/`pass_with_notes` with `--fail-on-review`) |
-| 1 | generic run error (also `rate_limited`, `incomplete_stream`, `verify_failed`, `slot_wait_timeout`, `provider_limit`) |
+| 1 | generic run error (also `rate_limited`, `incomplete_stream`, `verify_failed`, `slot_wait_timeout`, `provider_limit`, `invalid_json`) |
 | 3 | review verdict `"fail"` with `--fail-on-review` (public contract for wrapper scripts; `rush ping` uses its own separate code 3 for "degraded") |
+| 70 | batch runtime fault (a batch record could not be written) |
+| 75 | stop refusal (before run setup) |
 | 124 | timeout hard backstop force-kill |
 
 ### 3. Parallel processes against one `.rush/`
@@ -1166,7 +1168,9 @@ tail-reading `.err` files.
   `retry_count`). A hard quota with an unknown or unparseable reset
   marks that task failed and makes `queue run` exit with an error
   naming the task and its resume command. Any other failure is final;
-  `--stop-on-fail` cancels remaining in-flight work.
+  `--stop-on-fail` cancels remaining in-flight work. Without
+  `--stop-on-fail`, `queue run` exits 0 even when tasks failed: read the
+  outcome from `rush queue list`.
 - **`rush queue list [--status pending|waiting_retry|waiting_quota|running|done|failed|cancelled] [--json]`**
   — prints columns ID / STATE / SESSION / WORKTREE / ATTEMPTS / DUE /
   COST / TOKENS / CREATED (NDJSON with `--json`; `--status` is an exact
@@ -1330,11 +1334,11 @@ rush models use ox hl --reviewer xxs
 ```
 
 Plain `go build`, `go install`, and `go test` consume committed generated
-files only, without refreshing the catalog. Artifact entrypoints
-(`go run build.go`, npm publishing, and GoReleaser) refresh automatically
-before compilation. Local refresh failures warn and keep committed outputs;
-`CI=true` implies strict failure, and release pipelines explicitly refresh
-with `-mode refresh -strict` (not check-only).
+files only, without refreshing the catalog. `go run build.go` and
+GoReleaser refresh automatically before compilation. Local refresh failures
+warn and keep committed outputs; `CI=true` implies strict failure. npm
+publishing does not refresh: it verifies the committed tables against the
+cah version they record (`-mode check -strict -version`) and fails on drift.
 Manual refresh: `go run ./internal/kit/dev/cahsync`; `-strict` makes failures
 fatal, `-check -strict` detects drift without writing, and `-offline` skips
 network and output I/O. Refresh never downgrades below the committed cah version. Successful refresh logs the source version and
@@ -1725,9 +1729,9 @@ handle automatically, then follow its final report for anything it can't.
 > `rush.ktav` — never merely rename a `rush.json` to `rush.ktav` (a `.ktav`
 > file is decoded as Ktav, and JSON bytes under that name are an error with
 > no fallback). If `rush.json` is a symbolic link (a dotfiles-managed
-> repository), migration publishes `rush.ktav` beside the link and removes
-> only the link — the physical target is left untouched and acts as the
-> backup (no `.bak`). See [docs/ktav-config.md](./docs/ktav-config.md).
+> repository), migration publishes `rush.ktav` beside the link and leaves
+> both the link and its target untouched (no
+> `.bak`). See [docs/ktav-config.md](./docs/ktav-config.md).
 
 By default it operates on the current working directory (or `--cwd` if set)
 and always attempts the global/system locations above; `--recursive` walks
@@ -1780,18 +1784,18 @@ Rush runs great with no configuration. That said, if you do need or want to
 customize Rush, configuration can be added either local to the project itself,
 or globally, with the following priority:
 
-1. `rush.ktav` / `.rush.ktav` (Ktav; preferred)
-2. `$HOME/.config/rush/rush.ktav`
+1. `./.rush/rush.ktav` (the workspace config that `--local` writes)
+2. `rush.ktav` / `.rush.ktav` (Ktav; preferred)
+3. `$HOME/.config/rush/rush.ktav`
 
-Items in group 1 are searched by name in the project root, walking up the
-directory tree from `cwd` — a file at `./.rush/rush.ktav` (inside the
-`.rush/` subdirectory) is not discovered; that directory holds ephemeral
-data, not config. At a single directory, the visible `rush.ktav` beats the
+The workspace file `./.rush/rush.ktav` is loaded last and wins. Items in
+group 2 are searched by name in the project root, walking up the directory
+tree from `cwd`. At a single directory, the visible `rush.ktav` beats the
 hidden `.rush.ktav`.
 
 Rush prefers `rush.ktav` per location: when both `rush.ktav` and
-`rush.json` exist in the same place, the Ktav file wins and one warning is
-logged. The legacy JSON spelling (`rush.json` / `.rush.json`, including
+`rush.json` exist in the same place, the Ktav file wins and the JSON one is
+ignored; a warning is logged only while the JSON file is newer. The legacy JSON spelling (`rush.json` / `.rush.json`, including
 `$HOME/.config/rush/rush.json`) is still valid input and is read when no
 Ktav sibling exists — but an invalid `rush.ktav` is an error with no
 fallback to `rush.json`.
@@ -2614,7 +2618,7 @@ rush providers list
 rush providers list --grep zai
 
 # Emit JSON for further processing
-rush providers list --json | jq '.[] | select(.type=="openai")'
+rush providers list --json | jq 'select(.type=="openai")'
 ```
 
 Output shows ID, name, type, status (enabled/disabled), model count, and (masked) API key.
@@ -2651,7 +2655,7 @@ rush providers add local-llm --name "Local LLM" --type openai-compat \
 
 # Add but don't enable
 rush providers add myProvider --name "My Provider" --type openai \
-  --api-key $KEY --no-enable
+  --api-key $KEY --enable=false
 ```
 
 ### Peak-hours refusal window and message
@@ -2689,11 +2693,8 @@ Notes:
 ### Remove a provider
 
 ```bash
-# Remove a provider with confirmation
+# Remove a provider entry (alias of `unset`; no confirmation prompt)
 rush providers remove openai
-
-# Remove without prompting (required in non-interactive mode)
-rush providers remove openai --yes
 ```
 
 ### Update provider models

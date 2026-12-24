@@ -335,6 +335,10 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 		if s.overrides.AggregationMode == "attach" {
 			subOutputs = s.host.CollectSubAgentOutputs(finalCtx, s.sess.ID)
 		}
+		resumeRole := s.overrides.RequestedRole
+		if resumeRole == "" {
+			resumeRole = string(s.overrides.ModelRole)
+		}
 		summary := review.BuildRunResult(
 			s.sess.ID, finalTextOut, assistantNotes, s.finalReason, runErr, isCanceled,
 			s.toolCallCounts,
@@ -343,7 +347,7 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 			time.Since(s.runStart),
 			s.finalErrTitle, s.finalErrDetails,
 			strippedBytes, stripErr, stripErrReason,
-			subOutputs, reductionWarning,
+			subOutputs, reductionWarning, resumeRole,
 		)
 		if s.reconciliationDiagnostic != "" {
 			summary.Warnings = append(summary.Warnings, s.reconciliationDiagnostic)

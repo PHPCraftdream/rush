@@ -222,7 +222,7 @@ func TestRun_RunTimeoutFinishNamesItsSource(t *testing.T) {
 				assert.Equal(t, "Run timeout exceeded", finish.Message)
 				assert.Contains(t, finish.Details, tc.want)
 				assert.NotContains(t, finish.Details, tc.notWant)
-				assert.Contains(t, finish.Details, "rush run --session "+sess.ID+" --timeout <larger-value>", "the resume command is the same for both")
+				assert.Contains(t, finish.Details, "rush run --role <this run's role> --session "+sess.ID+" --timeout <larger-value>", "the resume command is the same for both")
 			})
 		}
 	}

@@ -173,43 +173,51 @@ func TestP0_3_DBAckSucceedsAfterStop(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, svc.EnqueueRunQueueEntry(ctx, idempotencyKey, sess.ID, callDataJSON))
 
-	// Create a coordinator that will complete quickly
+	// Keep Run in flight until Stop() has canceled the pump context.
 	coord := newBlockingCoordinator()
+	blockCh := make(chan struct{})
+	coord.mu.Lock()
+	coord.blockCh = blockCh
+	coord.mu.Unlock()
 
-	// Start pump with short tick interval
+	// Default lease TTL: a stalled renewal must not abandon the row.
 	pump := NewRunQueuePump(RunQueuePumpConfig{
 		Sessions:       svc,
 		Coordinator:    coord,
 		PumpInstanceID: "p0-3-db-ack-pump",
 		TestTick:       func() time.Duration { return 10 * time.Millisecond },
-		TestLeaseTTL:   100 * time.Millisecond,
 	})
 	pump.Start()
 
-	// Wait for the coordinator to be called AND complete
 	require.Eventually(t, func() bool {
 		return coord.entryCount.Load() > 0
 	}, 5*time.Second, 20*time.Millisecond)
 
-	// Wait for coordinator.Run to complete (should be fast, no blocking)
+	stopReturned := make(chan bool, 1)
+	go func() {
+		stopReturned <- pump.Stop()
+	}()
+
 	select {
-	case <-coord.completedCh:
-		// Coordinator completed
+	case <-pump.ctx.Done():
 	case <-time.After(5 * time.Second):
-		t.Fatal("coordinator.Run did not complete")
+		t.Fatal("Stop() did not cancel the pump context")
 	}
 
-	// Wait a bit for the worker to write its Ack
-	time.Sleep(200 * time.Millisecond)
+	// Run returns now, so the Ack is written after the cancel.
+	close(blockCh)
 
-	// Stop the pump - this should NOT cause any pending DB writes to fail
-	stillBusy := pump.Stop()
-	require.False(t, stillBusy, "Stop should return false (graceful)")
+	select {
+	case stillBusy := <-stopReturned:
+		require.False(t, stillBusy, "Stop should return false (graceful)")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop() did not return after worker completed")
+	}
 
-	// Verify the row was Acked (deleted from the queue)
-	pending, err := svc.ListPendingRunQueueEntries(ctx)
+	// Verify the row was Acked: neither pending nor leased.
+	gone, err := runQueueGoneEverywhere(ctx, svc)
 	require.NoError(t, err)
-	require.Empty(t, pending, "row should be Acked (deleted) after successful execution")
+	require.True(t, gone, "row should be Acked (deleted) after successful execution")
 }
 
 // TestP0_3_ForcedShutdownReturnsTrue verifies that Stop() returns true (forced)
@@ -294,13 +302,12 @@ func TestP0_3_AddConcurrentlyWithWait_Race(t *testing.T) {
 	coord.blockCh = blockCh
 	coord.mu.Unlock()
 
-	// Start pump with short tick interval
+	// Default lease TTL: a stalled renewal must not abandon the row.
 	pump := NewRunQueuePump(RunQueuePumpConfig{
 		Sessions:       svc,
 		Coordinator:    coord,
 		PumpInstanceID: "p0-3-add-race-pump",
 		TestTick:       func() time.Duration { return 10 * time.Millisecond },
-		TestLeaseTTL:   100 * time.Millisecond,
 	})
 	pump.Start()
 
@@ -317,10 +324,12 @@ func TestP0_3_AddConcurrentlyWithWait_Race(t *testing.T) {
 		close(stopReturned)
 	}()
 
-	// Wait a bit to ensure Stop() has been called and context canceled
-	time.Sleep(100 * time.Millisecond)
-
-	// Now unblock the coordinator
+	// Unblock only after Stop() has canceled the pump context.
+	select {
+	case <-pump.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop() did not cancel the pump context")
+	}
 	close(blockCh)
 
 	// Verify the worker completes
@@ -339,10 +348,10 @@ func TestP0_3_AddConcurrentlyWithWait_Race(t *testing.T) {
 		t.Fatal("Stop() did not return after worker completed")
 	}
 
-	// Verify the row was Acked
-	pending, err := svc.ListPendingRunQueueEntries(ctx)
+	// Verify the row was Acked: neither pending nor leased.
+	gone, err := runQueueGoneEverywhere(ctx, svc)
 	require.NoError(t, err)
-	require.Empty(t, pending, "row should be Acked after successful execution")
+	require.True(t, gone, "row should be Acked after successful execution")
 }
 
 // TestP0_3_NewWorkersRejectedAfterShutdown verifies that once Stop() has been

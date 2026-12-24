@@ -120,6 +120,8 @@ the verdict and the code, and points at `rush result <session> --review`.
 | Code | Meaning |
 | --- | --- |
 | 0 | success (including review-fail without the flag, and `pass`/`pass_with_notes` with it) |
-| 1 | generic run error |
+| 1 | generic run error (also `exit_reason: "invalid_json"`) |
 | 3 | review verdict `"fail"` with `--fail-on-review` (public contract for wrapper scripts; `rush ping` uses its own separate code 3 for "degraded" — different subcommand) |
+| 70 | batch runtime fault (a batch record could not be written) |
+| 75 | stop refusal (before run setup) |
 | 124 | timeout hard backstop force-kill |

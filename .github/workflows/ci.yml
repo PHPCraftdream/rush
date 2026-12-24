@@ -352,7 +352,6 @@ jobs:
       windows_needed: ${{ needs.plan.outputs.windows_needed == 'true' }}
       agent_selected: ${{ needs.plan.outputs.agent_selected == 'true' }}
       race_needed: ${{ needs.plan.outputs.race_needed == 'true' }}
-    secrets: inherit
   web:
     needs: plan
     if: (github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci') && needs.plan.outputs.heavy_allowed == 'true' && needs.plan.outputs.web_changed == 'true'
@@ -489,7 +488,6 @@ jobs:
       security_full: ${{ needs.plan.outputs.security_full == 'true' }}
       security_deps: ${{ needs.plan.outputs.security_deps == 'true' }}
       security_actions: ${{ needs.plan.outputs.security_actions == 'true' }}
-    secrets: inherit
   cancel-full-on-unlabel:
     if: github.event_name == 'pull_request' && github.event.action == 'unlabeled' && github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest

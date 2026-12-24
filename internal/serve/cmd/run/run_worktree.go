@@ -7,7 +7,6 @@ package run
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
+	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	wtree "github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
 	"github.com/spf13/cobra"
 )
@@ -193,15 +193,14 @@ type runWorktreeExit struct {
 }
 
 // runWorktreeExitFromResult maps the RunE return site's (result, error) to
-// the exit info for the synthesized envelope. A non-nil error wins: typed
-// exit-coder errors (StopError, ReviewFailError, exec exit errors) carry
-// their real exit code, any other error exits 1. Otherwise the run
-// result's ExitReason ("end_turn", "stopped", ...) is used with code 0.
+// the exit info for the synthesized envelope. A non-nil error wins: rush's
+// own exit-coder errors (StopError, ReviewFailError) carry their exit code,
+// any other error exits 1. Otherwise the run result's ExitReason
+// ("end_turn", "stopped", ...) is used with code 0.
 func runWorktreeExitFromResult(res *app.RunResult, runErr error) runWorktreeExit {
 	if runErr != nil {
-		var coder interface{ ExitCode() int }
-		if errors.As(runErr, &coder) {
-			return runWorktreeExit{reason: "error", code: coder.ExitCode(), codeKnown: true}
+		if code, ok := cliout.OwnExitCode(runErr); ok {
+			return runWorktreeExit{reason: "error", code: code, codeKnown: true}
 		}
 		return runWorktreeExit{reason: "error", code: 1, codeKnown: true}
 	}

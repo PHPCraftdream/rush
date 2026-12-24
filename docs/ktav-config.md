@@ -174,9 +174,10 @@ because the legacy journal name anchors on the legacy `rush.json` spelling.
 
 ## 5. Formatting contract
 
-- **Rush rewrites a `rush.ktav` document through
+- **When Rush regenerates a whole document (migration, cache writes, or a
+  settings update the in-place editor cannot patch, see §9), it goes through
   `ConvertJSONToKtav`, which re-parses and refuses anything it cannot
-  represent losslessly.** As a consequence, Rush writes lose:
+  represent losslessly.** Such a rewrite loses:
   - `##` comments,
   - blank lines,
   - key order (the in-memory model's order is used),

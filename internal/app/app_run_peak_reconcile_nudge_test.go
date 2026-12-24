@@ -151,7 +151,7 @@ func TestRunLoop_PeakRefusedFirstTurnEnvelopeIsPeakHours(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	res, _, err := h.run(ctx, RunOverrides{})
+	res, _, err := h.run(ctx, RunOverrides{ModelRole: config.SelectedModelTypeFast})
 
 	require.NoError(t, ctx.Err())
 	var peak *usage.PeakHoursError
@@ -160,7 +160,7 @@ func TestRunLoop_PeakRefusedFirstTurnEnvelopeIsPeakHours(t *testing.T) {
 	require.Equal(t, "peak_hours", res.ExitReason)
 	require.NotEqual(t, "", strings.TrimSpace(res.FinalText))
 	require.Contains(t, res.FinalText, "RESUME AT:")
-	require.Contains(t, res.FinalText, "rush run --session")
+	require.Contains(t, res.FinalText, "rush run --role fast --session "+h.sessionID)
 	require.Contains(t, res.Error, "is in peak hours (")
 	require.Zero(t, h.requests.Load())
 
