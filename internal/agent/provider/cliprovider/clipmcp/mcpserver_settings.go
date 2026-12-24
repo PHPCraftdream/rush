@@ -202,6 +202,7 @@ func RegisterQwenMCP(serverName, addr, token string) error {
 	dropDeadRushEntries(mcpServers, "httpUrl")
 	mcpServers[serverName] = map[string]any{
 		"httpUrl": "http://" + addr + "/mcp",
+		"timeout": mcpToolTimeoutMS,
 		"headers": map[string]string{
 			"Authorization": "Bearer " + token,
 		},
@@ -338,8 +339,9 @@ func RegisterGeminiMCP(serverName, addr, token string) error {
 	}
 	dropDeadRushEntries(mcpServers, "url")
 	mcpServers[serverName] = map[string]any{
-		"url":  "http://" + addr + "/mcp",
-		"type": "http",
+		"url":     "http://" + addr + "/mcp",
+		"type":    "http",
+		"timeout": mcpToolTimeoutMS,
 		"headers": map[string]string{
 			"Authorization": "Bearer " + token,
 		},

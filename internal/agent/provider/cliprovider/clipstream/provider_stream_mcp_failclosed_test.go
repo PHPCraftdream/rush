@@ -233,6 +233,71 @@ func TestStartStreamSubAgentBanRemovesClaudeHelpers(t *testing.T) {
 	require.Subset(t, values("--disallowedTools"), []string{"Task", "Agent", "TodoWrite"})
 }
 
+type turnTool struct {
+	fantasy.AgentTool
+	name string
+}
+
+func (t turnTool) Info() fantasy.ToolInfo {
+	return fantasy.ToolInfo{Name: t.name, Parameters: map[string]any{}}
+}
+
+// claude's bridge and pre-approvals follow the turn's tools. "delegating" fails
+// if followTurn or registerMCPTools ignores TurnServes, or the helper ban
+// ignores Delegates; "no agent" fails if the ban no longer depends on either.
+func TestStartStreamClaudeFollowsTurnTools(t *testing.T) {
+	isolateHomeDir(t)
+	i := slices.IndexFunc(clipspec.All, func(s CLISpec) bool { return s.ModelID == "cli-claude-sonnet" })
+	require.GreaterOrEqual(t, i, 0)
+	for _, test := range []struct {
+		name            string
+		tools           []string
+		served, helpers []string
+	}{
+		{"delegating", []string{"agent", "bash", "view"}, []string{"Bash", "Read", "agent"}, nil},
+		{"no agent", []string{"bash", "write"}, []string{"Bash", "Write"}, []string{"Task", "Agent"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			wd := t.TempDir()
+			var args, served []string
+			var listErr error
+			model := &cliModel{
+				spec: clipspec.All[i], workingDir: wd,
+				perms:       permission.NewPermissionService(t.Context(), wd, false, nil, nil),
+				cliSessions: csync.NewMap[string, CLISessionEntry](),
+				streamProcess: func(_ bool, got []string) procHandle {
+					args = slices.Clone(got)
+					served, listErr = listConfiguredMCPTools(t.Context(), got)
+					return procHandle{stdout: strings.NewReader(""), kill: func() {}, wait: func() (string, error) { return "", nil }}
+				},
+			}
+			var turn []fantasy.AgentTool
+			var offered []fantasy.Tool
+			for _, name := range test.tools {
+				turn = append(turn, turnTool{name: name})
+				offered = append(offered, fantasy.FunctionTool{Name: name})
+			}
+			ctx := context.WithValue(t.Context(), SessionIDContextKey, "turn-tools-session")
+			ctx = context.WithValue(ctx, NonInteractiveContextKey, true)
+
+			stream, err := model.StartStream(cliptool.WithTurnTools(ctx, turn), fantasy.Call{Tools: offered})
+			require.NoError(t, err)
+			stream.Stream()(func(fantasy.StreamPart) bool { return true })
+
+			require.NoError(t, listErr)
+			require.ElementsMatch(t, test.served, served)
+			at := slices.Index(args, "--allowedTools")
+			require.GreaterOrEqual(t, at, 0)
+			want := []string{"WebSearch"}
+			want = append(want, test.helpers...)
+			for _, name := range test.served {
+				want = append(want, "mcp__rush__"+name)
+			}
+			require.ElementsMatch(t, want, strings.Split(args[at+1], ","))
+		})
+	}
+}
+
 // A CLI that keeps its own tools never starts under a tool ceiling, with or
 // without a pinned bridge.
 func TestStartStreamToolCeilingRefusesUnconfinableCLI(t *testing.T) {
