@@ -7,13 +7,10 @@ package cfgstore
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -172,135 +169,52 @@ func (s *ConfigStore) releaseReloadLock() {
 // autoReload can call it directly after its own TryLock(reloadMu) without
 // double-locking reloadMu (sync.Mutex is not reentrant).
 func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncertainty map[string]uint64) error {
-	configPaths := docread.LookupConfigCandidates(s.workingDir)
-	// Mirror the initial-load fail-closed rule: an authoritative slot that
-	// holds only a backup must never reload into an unlocked, empty config.
-	if err := docread.CheckAuthoritativeBackupOnly(s.workingDir); err != nil {
-		return err
-	}
-	externalPaths := docread.McpJSONCandidatePaths(s.workingDir)
-	_, loadedPaths, fingerprints, configDocuments, err := loadConfigCandidateStableForWorkingDir(configPaths, s.workingDir)
-	if err != nil {
-		return fmt.Errorf("failed to reload config: %w", err)
-	}
-	// prev is read WITHOUT publishMu: it is only used to seed defaults
-	// (dataDir) and as the starting point for the rebase-on-publish
-	// below. Reading it unlocked is safe because storeSnapshot is
-	// immutable once published — loadSnapshot() always returns either
-	// this value or a strictly newer one, never a torn/partial view.
+	// prev is read WITHOUT publishMu: it is only used to seed the candidate
+	// and for the rebase-on-publish below. A published storeSnapshot is
+	// immutable, so this is never a torn view.
 	prev := s.loadSnapshot()
 
 	var dataDir string
 	if prev.config != nil && prev.config.Options != nil {
 		dataDir = prev.config.Options.DataDirectory
 	}
-	hold := s.newSubstitutionHold(prev.projectDocs)
-	screened, _, _ := docread.ConfigDocumentBytes(hold.documents(configDocuments))
-	cfg, err := loadFromBytes(screened)
+	hold := s.newReloadHold(prev)
+	screen := &ConsentScreen{hold: hold}
+	assembled, err := AssembleCandidate(CandidateSpec{
+		WorkingDir:     s.workingDir,
+		GlobalDataPath: s.globalDataPath,
+		Debug:          s.debug,
+		Screen:         screen,
+		// Selected once by Load.
+		DataDirectory: func(string) string { return dataDir },
+		AfterWorkspace: func(c *Candidate) error {
+			if hook := s.reloadAfterDiskRead; hook != nil {
+				hook()
+			}
+			// On a models-integrity mismatch (operator decision D4) the
+			// candidate keeps the previous role models.
+			if reloadModelsIntegrityMismatch(s, c.Documents) {
+				c.Config.Models = prevModelsSelections(prev)
+			}
+			// Refused whole, before any provider value is expanded by the shell.
+			if reloadSectionsMismatch(s, c.Documents) {
+				return cfgmodel.ErrProvidersEditedDirectly
+			}
+			return nil
+		},
+		AfterExternal: func() {
+			if hook := s.reloadAfterExternalRead; hook != nil {
+				hook()
+			}
+		},
+	})
 	if err != nil {
-		return fmt.Errorf("failed to reload config: %w", err)
-	}
-	setDefaults(cfg, s.workingDir, dataDir)
-
-	workspaceDiscoveryPath := docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))
-	workspacePath := docread.NormalizeReloadPath(workspaceDiscoveryPath)
-	if err := docread.CheckBackupOnlySlot(filepath.Join(cfg.Options.DataDirectory, appName+".json")); err != nil {
 		return err
 	}
-	if !docread.PathAlreadyLoaded(loadedPaths, workspacePath) && s.workingDir != "" {
-		expectedOwner, enforceOwner, ownerErr := docread.ConfigOwnerForWorkingDir(s.workingDir)
-		if ownerErr != nil {
-			return fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
-		}
-		wsData, fingerprint, readErr := docread.ReadStableConfigFileOwned(workspaceDiscoveryPath, expectedOwner, enforceOwner)
-		if readErr == nil {
-			var decodeErr error
-			wsData, decodeErr = docread.DecodeConfigDocument(workspaceDiscoveryPath, wsData)
-			if decodeErr != nil {
-				return fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, decodeErr)
-			}
-		}
-		if readErr == nil {
-			fingerprints[workspaceDiscoveryPath] = fingerprint
-			configDocuments = append(configDocuments, stableConfigDocument{
-				Path: workspaceDiscoveryPath, Data: wsData,
-				Fingerprint: fingerprint, Present: fingerprint.Exists,
-				Aliases: []stableConfigAlias{{Path: workspaceDiscoveryPath, Fingerprint: fingerprint}},
-			})
-		} else if !os.IsNotExist(readErr) {
-			return fmt.Errorf("failed to read workspace config for reload: %w", readErr)
-		}
-		if readErr != nil {
-			fingerprints[workspaceDiscoveryPath] = fingerprint
-			configDocuments = append(configDocuments, stableConfigDocument{
-				Path:    workspaceDiscoveryPath,
-				Aliases: []stableConfigAlias{{Path: workspaceDiscoveryPath, Fingerprint: fingerprint}},
-			})
-		}
-		if readErr == nil && len(wsData) > 0 {
-			if !json.Valid(wsData) {
-				return fmt.Errorf("invalid JSON in config file %s", workspacePath)
-			}
-			merged, mergeErr := loadFromBytes([][]byte{mustMarshalConfig(cfg), hold.document(workspaceDiscoveryPath, wsData)})
-			if mergeErr != nil {
-				return fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
-			}
-			dataDir := cfg.Options.DataDirectory
-			*cfg = *merged
-			setDefaults(cfg, s.workingDir, dataDir)
-			loadedPaths = append(loadedPaths, docread.NormalizeReloadPath(workspacePath))
-		}
-	}
-	if hook := s.reloadAfterDiskRead; hook != nil {
-		hook()
-	}
-	// Re-verify the models-integrity rule on the candidate's stable bytes
-	// (plan §3.8, P1: without this a running process systematically adopts
-	// a hand-edited models block within one poll interval). On a mismatch
-	// (operator decision D4) the candidate keeps the PREVIOUS role models
-	// while the rest of it still publishes. This lives in
-	// buildAndPublishReload, so every reload path is covered.
-	if reloadModelsIntegrityMismatch(s, configDocuments) {
-		cfg.Models = prevModelsSelections(prev)
-	}
-	// Refused whole, before any provider value is expanded by the shell.
-	if reloadSectionsMismatch(s, configDocuments) {
-		return cfgmodel.ErrProvidersEditedDirectly
-	}
-
-	// Keep .mcp.json discovery and the literal disabled-override merge
-	// consistent with the initial Load path. A reload after the external file
-	// appears must not silently drop those servers from the new snapshot.
-	externalDocuments, _, err := docread.LoadExternalMCPDocumentsStableForWorkingDir(externalPaths, fingerprints, s.workingDir)
-	if err != nil {
-		return fmt.Errorf("failed to load external MCP config during reload: %w", err)
-	}
-	docread.MergeExternalMCPServersFromDocuments(cfg, configDocuments, hold.documents(externalDocuments))
-	if hook := s.reloadAfterExternalRead; hook != nil {
-		hook()
-	}
-	// The candidate is only publishable if every input still has the exact
-	// bytes that were parsed. This content check, rather than mtime alone,
-	// rejects an ABA edit that returns to the original metadata after the
-	// candidate parsed an intermediate version.
-	if candidateInputsChanged(s.workingDir, configPaths, externalPaths, fingerprints) {
-		return errReloadDiskChanged
-	}
-
-	if err := cfg.ValidateHooks(); err != nil {
-		return fmt.Errorf("invalid hook configuration on reload: %w", err)
-	}
-
-	globalDocs, projectDocs := s.splitDocuments(configDocuments)
-	if err := cfgmerge.ApplyGlobalFloor(cfg, globalDocs, projectDocs); err != nil {
-		return fmt.Errorf("failed to apply global restrictions on reload: %w", err)
-	}
-	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
-		return fmt.Errorf("invalid permissions.run write scope: %w", err)
-	}
-	if err := cfg.Options.Store.Validate(); err != nil {
-		return err
-	}
+	cfg, providers, fingerprints := assembled.Config, assembled.KnownProviders, assembled.Fingerprints
+	configPaths, externalPaths := assembled.ConfigPaths, assembled.ExternalPaths
+	configDocuments, externalDocuments := assembled.Documents, assembled.External
+	loadedPaths, workspacePath := assembled.LoadedPaths, assembled.WorkspacePath
 	s.keepLockedPolicy(cfg, prev.config)
 	mcpOff := s.holdEnables(cfg, prev, slices.Concat(configDocuments, externalDocuments))
 
@@ -315,40 +229,14 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	}
 	candidateResolver := NewShellVariableResolver(baseEnv, candidateResolverOpts...)
 	runtimeResolver := NewShellVariableResolver(baseEnv)
-	providers, err := Providers(cfg)
-	if err != nil {
-		return fmt.Errorf("failed to load providers during reload: %w", err)
-	}
 
-	// This is the expensive step this refactor is about: configureProviders
-	// resolves every provider's API key/headers (and MCP discovery),
-	// each ResolveValue call bounded by resolveTimeout. It runs under
-	// reloadMu (serialising it against other reload attempts) but NOT
-	// publishMu — a hung shell substitution here no longer blocks
-	// SetSkipPermissionRequests/SetProviderRuntimeConfig/other readers.
-	if err := provresolve.ConfigureProvidersWithScope(ctx, cfg, baseEnv, candidateResolver, providers, s.removeConfigFieldBestEffort, s.cliModels, s.discoveryProviders); err != nil && !hold.toleratesNoProviders(err) {
-		return fmt.Errorf("failed to configure providers during reload: %w", err)
-	}
-
-	// Reject a candidate that would silently drop a live custom provider
-	// because its base_url is missing or empty (see
-	// store_reload_providers.go): publishing such a snapshot would leave
-	// role pins resolving to a provider that no longer exists. On error
-	// nothing below runs, so the previous snapshot, models, provider map
-	// and generation stay untouched. The initial Load keeps the
-	// warn-and-skip behaviour.
-	if err := rejectLiveProviderEndpointDrops(prev.config, cfg, providers); err != nil {
-		return fmt.Errorf("failed to configure providers during reload: %w", err)
-	}
-
-	if !cfg.IsConfigured() {
-		slog.Warn("No providers configured after reload")
-	} else {
-		// ConfigureSelectedModels no longer takes store/persist; this reload runs without publishMu held.
-		if err := ConfigureSelectedModels(cfg, providers); err != nil {
-			return fmt.Errorf("failed to configure selected models during reload: %w", err)
-		}
-		cfg.SetupAgents()
+	// The expensive step (shell substitutions, discovery) runs under
+	// reloadMu but NOT publishMu. A candidate that would silently drop a
+	// live custom provider is refused here; the initial Load only skips it.
+	if err := ConfigureCandidate(ctx, assembled, baseEnv, candidateResolver, s.removeConfigFieldBestEffort, s.cliModels, s.discoveryProviders, screen, func() error {
+		return rejectLiveProviderEndpointDrops(prev.config, cfg, providers)
+	}); err != nil {
+		return err
 	}
 
 	// Every fallible step has succeeded. Build the candidate snapshot from
@@ -366,6 +254,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 		workspacePath:       workspacePath,
 		overrides:           prev.overrides,
 		projectDocs:         hold.next,
+		unsignedSections:    hold.sections,
 		mcpOff:              mcpOff,
 	}
 	stalenessPaths := docread.ConfigAndMCPStalenessPaths(docread.LookupConfigCandidates(s.workingDir), s.workingDir)
