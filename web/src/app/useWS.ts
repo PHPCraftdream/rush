@@ -1,5 +1,5 @@
 import type { TReadonly } from "@react-carburetor/core";
-import { ws, requestTracker, sendLoadMessages, sendListSessions } from "../backend";
+import { ws, requestTracker, ownSessions, sendLoadMessages, sendListSessions } from "../backend";
 import {
   applyWakeSchedulesSnapshot,
   flushQueuedMessagesOnIdle,
@@ -214,11 +214,12 @@ const onConnected = (): void => {
  */
 const onDisconnected = (): void => {
   connectionCarburetor.setConnected(false);
+  ownSessions.clear();
   if (keepAliveRuntime.isRunning()) keepAliveRuntime.stop();
 };
 
 /**
- * A session was created: add it, then activate it unless it is a sub-agent session.
+ * A session was created: add it; activate it only if this tab asked for it.
  *
  * @param msg - the session_created frame
  */
@@ -232,6 +233,8 @@ const onSessionCreated = (msg: WSMessage): void => {
     sendLoadMessages(s.ID);
     return;
   }
+  // Switching on a foreign or replayed one would move the unsent draft there.
+  if (!ownSessions.claim(s)) return;
   setActiveSession(s.ID);
   sendLoadMessages(s.ID);
 };
@@ -350,7 +353,7 @@ const onSessionsList = (msg: WSMessage): void => {
 
   const topLevelSessions = sessions.filter(isTopLevel);
   if (topLevelSessions.length === 0) {
-    ws.send("create_session");
+    ownSessions.create();
     return;
   }
   routeAfterSessionsList(sessions);
@@ -623,6 +626,7 @@ const onBatchWork = (msg: WSMessage): void => {
  * @param msg - the error frame
  */
 const onError = (msg: WSMessage): void => {
+  ownSessions.refuse(msg.id);
   if (isLiveWorkRequestID(msg.id) || isWakeSchedulesGetRequestID(msg.id)) return;
   if (isWakeSchedulesCancelRequestID(msg.id)) {
     wakeCancelCarburetor.setError((msg.error as string) || "Failed to cancel the schedule");
