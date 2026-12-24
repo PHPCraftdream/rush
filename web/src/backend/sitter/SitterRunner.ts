@@ -75,6 +75,11 @@ export class SitterRunner {
       sitterCarburetor.setStatus({ ...s, lastTickAt: Date.now() });
       return;
     }
+    // Every tab runs its own timer; only one nudges per interval.
+    if (!SitterCarburetor.claimNudge(s.sessionID, (s.intervalMin ?? DEFAULT_MINUTES) * 54_000)) {
+      sitterCarburetor.setStatus({ ...s, lastTickAt: Date.now() });
+      return;
+    }
     // Idle + has work: send a resume prompt as a regular user message.
     ws.send("send_message", { sessionID: s.sessionID, content: RESUME_PROMPT });
     sitterCarburetor.setStatus({ ...s, lastTickAt: Date.now(), lastNudgeAt: Date.now() });

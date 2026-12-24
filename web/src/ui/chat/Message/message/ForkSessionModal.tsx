@@ -1,6 +1,7 @@
 import { createRef } from "react";
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from "react";
 import { createPortal } from "react-dom";
+import { dialogProps } from "../../../shared/dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import { GitFork } from "lucide-react";
 import { ownSessions } from "../../../../backend";
@@ -81,7 +82,11 @@ export class ForkSessionModal extends AntiHookComponent<IForkSessionModalProps, 
     const { onClose } = this.props;
     return createPortal(
       <div className="modal-overlay z-[9999]" onClick={onClose}>
-        <div className="modal-panel chat-font p-6 w-full max-w-md mx-4" onClick={this.stopPropagation}>
+        <div
+          {...dialogProps("Fork session")}
+          className="modal-panel chat-font p-6 w-full max-w-md mx-4"
+          onClick={this.stopPropagation}
+        >
           <div className="flex items-center gap-2.5 mb-5">
             <GitFork size={18} className="text-accent shrink-0" />
             <h2 className="font-bold text-text">Fork session</h2>

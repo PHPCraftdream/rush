@@ -94,6 +94,9 @@ export class ChatScroller extends AntiHookComponent<IChatScrollerProps> {
         onScroll={this.handleScroll}
         onWheel={this.handleWheel}
         data-test-id="chat-scroll-container"
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions"
         className="flex-1 overflow-y-auto overflow-x-hidden py-8 flex flex-col"
       >
         {this.props.children}

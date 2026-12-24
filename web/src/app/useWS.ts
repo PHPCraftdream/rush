@@ -32,6 +32,7 @@ import type {
 } from "../domain/types";
 import { keepAliveRuntime } from "../backend/keepAlive/keepAliveRuntime";
 import { reloadReconnectTranscript } from "../backend/ws/reconnectTranscript";
+import { checkSession } from "../backend/ws/checkSession";
 import { sitterLoop } from "../backend/sitter/sitterLoop";
 import type { IUpdateInfo } from "../state/status/NoticesCarburetor";
 import type { ISessionsState } from "../state/sessions/SessionsCarburetor";
@@ -188,19 +189,14 @@ const onConnected = (): void => {
   }
   sendReconnectHousekeeping("get_config");
   sendReconnectHousekeeping("get_skills");
-  // Sync theme from localStorage to server on every (re)connect
-  // so the server state always matches what the client has saved locally.
-  const localTheme = localStorage.getItem("rush_theme");
-  if (localTheme) {
-    sendReconnectHousekeeping("set_theme", { theme: localTheme });
-  }
   const activeID = sessionsCarburetor.getData().activeSessionID;
-  reloadReconnectTranscript(activeID, sendLoadMessages);
+  reloadReconnectTranscript(activeID, sendLoadMessages, messagesCarburetor.getData().subAgentSessions);
   // Live-work snapshot (task #1059): a reconnect can have missed pushes for
   // whatever session is active, so re-request it fresh, mirroring the
   // OwnedExternal messages_list refresh.
   if (activeID) {
     sendGetSessionLiveWork(activeID);
+    sendGetSessionWakeSchedules(activeID);
     ws.send("get_session_batch_work", { sessionID: activeID });
   }
 };
@@ -215,6 +211,7 @@ const onConnected = (): void => {
 const onDisconnected = (): void => {
   connectionCarburetor.setConnected(false);
   ownSessions.clear();
+  checkSession();
   if (keepAliveRuntime.isRunning()) keepAliveRuntime.stop();
 };
 

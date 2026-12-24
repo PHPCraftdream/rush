@@ -1,0 +1,172 @@
+import { test, expect, type Page, type Route } from "@playwright/test";
+import { setupMockWS } from "./helpers";
+import { sendMockWSMessage } from "./helpers";
+import { waitForWSSend } from "./helpers";
+import { makeSession } from "./helpers";
+import { makeMessage } from "./helpers";
+import { fulfillAuthOk } from "./helpers";
+
+const SESSION = "audit-sess";
+const TITLE = "Audit Session";
+
+test.beforeEach(async ({ page }) => {
+  await page.clock.install();
+  await setupMockWS(page);
+  await page.route("/auth/check", fulfillAuthOk);
+});
+
+/** Delivers the session list holding the test session. */
+async function listSession(page: Page, overrides: Record<string, unknown> = {}) {
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: SESSION, Title: TITLE, ...overrides })],
+  });
+}
+
+/** Opens the app with the test session selected. */
+async function openSession(page: Page) {
+  await page.goto("/");
+  await listSession(page);
+  await page.getByText(TITLE).first().click();
+  await expect(page.getByTestId("chat-input-textarea")).toBeEnabled();
+}
+
+/** Types a message and sends it. */
+async function send(page: Page, text: string) {
+  await page.getByTestId("chat-input-textarea").fill(text);
+  await page.getByTestId("chat-input-send-button").click();
+}
+
+/** Browser-side: how many frames of the type were sent. */
+function countSent(type: string) {
+  const sent = (window as unknown as { __wsSent: Array<{ type: string }> }).__wsSent;
+  return sent.filter((m) => m.type === type).length;
+}
+
+/** Browser-side: drops the mock socket through its onclose path. */
+function closeMockSocket() {
+  const mock = (window as unknown as Record<string, unknown>)["__mockWS"] as { close: () => void };
+  mock.close();
+}
+
+test("an unanswered send is offered back and can be sent again", async ({ page }) => {
+  await openSession(page);
+  await send(page, "lost words");
+  const sent = await waitForWSSend(page, "send_message");
+  const ping = await waitForWSSend(page, "ping");
+  expect(ping.id).toBe(sent.id);
+
+  await page.clock.fastForward(16_000);
+  await expect(page.getByTestId("unconfirmed-message")).toContainText("lost words");
+  // Never resent without the operator.
+  expect(await page.evaluate(countSent, "send_message")).toBe(1);
+
+  await page.clock.runFor(2_000);
+  await expect.poll(() => page.evaluate(countSent, "get_config")).toBeGreaterThan(1);
+  await page.getByRole("button", { name: "Send again" }).click();
+  await expect.poll(() => page.evaluate(countSent, "send_message")).toBe(2);
+  await expect(page.getByTestId("unconfirmed-message")).toHaveCount(0);
+});
+
+test("an answered ping confirms the send", async ({ page }) => {
+  await openSession(page);
+  await send(page, "arrived");
+  const ping = await waitForWSSend(page, "ping");
+  await sendMockWSMessage(page, { type: "response", id: ping.id });
+  await page.clock.fastForward(16_000);
+  await expect(page.getByTestId("unconfirmed-message")).toHaveCount(0);
+});
+
+/** Route handler answering with 401. */
+function fulfillUnauthorized(route: Route) {
+  return route.fulfill({ status: 401 });
+}
+
+test("a refused cookie after a lost link brings the login screen back", async ({ page }) => {
+  await openSession(page);
+  await page.route("/auth/check", fulfillUnauthorized);
+  await page.evaluate(closeMockSocket);
+  await expect(page.locator('input[type="password"]')).toBeVisible();
+});
+
+test("a reconnect re-reads the wake schedules", async ({ page }) => {
+  await openSession(page);
+  await waitForWSSend(page, "get_session_wake_schedules");
+  const before = await page.evaluate(countSent, "get_session_wake_schedules");
+  await page.evaluate(closeMockSocket);
+  await page.clock.runFor(2_000);
+  await expect.poll(() => page.evaluate(countSent, "get_session_wake_schedules")).toBeGreaterThan(before);
+});
+
+/** Browser-side: a theme cached by an earlier visit. */
+function cacheDarkTheme() {
+  localStorage.setItem("rush_theme", "dark");
+}
+
+test("connecting does not push the cached theme over the server's", async ({ page }) => {
+  await page.addInitScript(cacheDarkTheme);
+  await openSession(page);
+  await waitForWSSend(page, "get_config");
+  expect(await page.evaluate(countSent, "set_theme")).toBe(0);
+});
+
+test("a markdown image is a link, not a request", async ({ page }) => {
+  await openSession(page);
+  await sendMockWSMessage(page, {
+    type: "messages_list",
+    payload: [
+      makeMessage({
+        ID: "a1",
+        SessionID: SESSION,
+        Role: "assistant",
+        Parts: [{ type: "text", Text: "![chart](https://example.invalid/x.png?d=secret)" }],
+      }),
+    ],
+  });
+  await expect(page.getByRole("link", { name: /Image: chart/ })).toHaveAttribute(
+    "href",
+    "https://example.invalid/x.png?d=secret",
+  );
+  await expect(page.locator(".md img")).toHaveCount(0);
+});
+
+test("a session is selectable from the keyboard", async ({ page }) => {
+  await page.goto("/");
+  await listSession(page);
+  await page.getByRole("button", { name: TITLE }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("chat-input-textarea")).toBeEnabled();
+});
+
+test("Tab stays inside an open dialog", async ({ page }) => {
+  await openSession(page);
+  await page.getByTestId(`session-delete-${SESSION}`).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  // The confirm button is last: one more Tab would leave the dialog.
+  await page.keyboard.press("Tab");
+  await expect(dialog.locator(":focus")).toHaveCount(1);
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog.locator(":focus")).toHaveCount(1);
+});
+
+/** Browser-side: a sitter armed before the page loaded. */
+function armSitter(sessionID: string) {
+  localStorage.setItem("rushSitter", JSON.stringify({ sessionID, intervalMin: 1 }));
+}
+
+/** Browser-side: another tab nudged just before this tab's tick. */
+function markNudgedByOtherTab(sessionID: string) {
+  localStorage.setItem(`rushSitterNudge:${sessionID}`, String(Date.now() + 40_000));
+}
+
+for (const otherTab of [false, true]) {
+  test(`sitter ${otherTab ? "skips a nudge another tab sent" : "nudges a stalled session"}`, async ({ page }) => {
+    await page.addInitScript(armSitter, SESSION);
+    await page.goto("/");
+    await listSession(page, { Todos: [{ content: "x", status: "pending" }] });
+    if (otherTab) await page.evaluate(markNudgedByOtherTab, SESSION);
+    await page.clock.fastForward(61_000);
+    await expect.poll(() => page.evaluate(countSent, "send_message")).toBe(otherTab ? 0 : 1);
+  });
+}

@@ -209,6 +209,7 @@ const (
 	CmdBatchDrain              = wire.CmdBatchDrain
 	CmdCancelWakeSchedule      = wire.CmdCancelWakeSchedule
 	CmdShutdownServer          = wire.CmdShutdownServer
+	CmdPing                    = wire.CmdPing
 	ReasoningEffortClear       = wire.ReasoningEffortClear
 	CmdSetDebug                = wire.CmdSetDebug
 	CmdAddContextPath          = wire.CmdAddContextPath
