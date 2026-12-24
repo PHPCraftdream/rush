@@ -64,6 +64,7 @@ var (
 	applyRestrictedToolArgs = cliptool.ApplyRestrictedToolArgs
 	policyBridgeTools       = cliptool.PolicyBridgeTools
 	invocationToolBridge    = cliptool.InvocationToolBridge
+	nativeAgentsBanned      = cliptool.NativeAgentsBanned
 
 	SessionIDContextKey       = clipspec.SessionIDContextKey
 	TitleGenerationContextKey = clipspec.TitleGenerationContextKey
@@ -320,6 +321,27 @@ func confineToRush(args []string, restricted bool) []string {
 		args[i+1] = ""
 	}
 	return append(args, "--strict-mcp-config")
+}
+
+// banNativeAgents removes claude's helper tools (Task, Agent).
+func banNativeAgents(args []string) []string {
+	helpers := []string{"Task", "Agent"}
+	denied := false
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--tools", "--allowedTools":
+			args[i+1] = strings.Join(slices.DeleteFunc(strings.Split(args[i+1], ","), func(name string) bool {
+				return slices.Contains(helpers, name)
+			}), ",")
+		case "--disallowedTools":
+			args[i+1] += "," + strings.Join(helpers, ",")
+			denied = true
+		}
+	}
+	if !denied {
+		args = append(args, "--disallowedTools", strings.Join(helpers, ","))
+	}
+	return args
 }
 
 func (m *cliModel) Provider() string { return providerID }

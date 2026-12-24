@@ -313,6 +313,9 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	if limited || policy.Constrained {
 		args = confineToRush(args, restricted)
 	}
+	if nativeAgentsBanned(ctx) && m.spec.Binary == "claude" {
+		args = banNativeAgents(args)
+	}
 
 	noPTY := m.spec.NoPTY || testDisablePTY
 	useStdin := usePromptStdin(m.spec, noPTY, prompt)

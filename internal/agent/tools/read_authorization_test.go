@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -435,5 +436,41 @@ func TestWorkspaceRootIdentityBindingRejectsWrongOpenedRoot(t *testing.T) {
 		require.False(t, allowed)
 		require.Nil(t, anchor)
 		require.Empty(t, permissions.requests)
+	}
+}
+
+// A network path is asked about before anything resolves it, and once only.
+func TestReadOfANetworkPathAsksBeforeResolvingIt(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("UNC paths exist on Windows only")
+	}
+	t.Parallel()
+
+	remote := `\\rush-test.invalid\share\f.txt`
+	for _, granted := range []bool{false, true} {
+		perms := newReadAuthPermissionService(granted)
+		var resolved []string
+		ctx := toolcore.WithReadCanonicalizer(context.WithValue(t.Context(), SessionIDContextKey, "s"),
+			func(path string) (string, error) {
+				asked := len(perms.requests)
+				if path != remote {
+					return toolcore.CanonicalizePath(path)
+				}
+				resolved = append(resolved, fmt.Sprintf("after %d questions", asked))
+				return path, nil
+			})
+		input, err := json.Marshal(ViewParams{FilePath: remote})
+		require.NoError(t, err)
+
+		view := NewViewTool(perms, mockFileTracker{}, nil, t.TempDir())
+		runReadAuthToolWithContext(t, view, ctx, ViewToolName, string(input))
+
+		require.Len(t, perms.requests, 1, "granted=%t", granted)
+		require.Equal(t, remote, perms.requests[0].Path)
+		if granted {
+			require.Equal(t, []string{"after 1 questions"}, resolved)
+		} else {
+			require.Empty(t, resolved)
+		}
 	}
 }

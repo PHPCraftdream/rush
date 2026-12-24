@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
 )
 
@@ -487,6 +488,10 @@ func SniffImageMimeType(data []byte, fallback string) string {
 // symbolic links.
 func isInSkillsPath(filePath string, skillsPaths []string) bool {
 	if len(skillsPaths) == 0 {
+		return false
+	}
+	// EvalSymlinks below would open a network target before the question.
+	if _, network := fsext.LinkTarget("", filePath); network {
 		return false
 	}
 

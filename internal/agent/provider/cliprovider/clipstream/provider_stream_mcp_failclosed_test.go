@@ -197,6 +197,41 @@ func (ceilingProxy) CallTool(context.Context, string, string, string) (string, e
 	return "", nil
 }
 
+// Under Rush's sub-agent ban claude gets none of its own helper tools.
+func TestStartStreamSubAgentBanRemovesClaudeHelpers(t *testing.T) {
+	isolateHomeDir(t)
+	i := slices.IndexFunc(clipspec.All, func(s CLISpec) bool { return s.ModelID == "cli-claude-sonnet" })
+	require.GreaterOrEqual(t, i, 0)
+	wd := t.TempDir()
+	var args []string
+	model := &cliModel{
+		spec: clipspec.All[i], workingDir: wd,
+		perms:       permission.NewPermissionService(t.Context(), wd, false, nil, nil),
+		cliSessions: csync.NewMap[string, CLISessionEntry](),
+		streamProcess: func(_ bool, got []string) procHandle {
+			args = slices.Clone(got)
+			return procHandle{stdout: strings.NewReader(""), kill: func() {}, wait: func() (string, error) { return "", nil }}
+		},
+	}
+	ctx := context.WithValue(t.Context(), SessionIDContextKey, "no-helpers-session")
+	ctx = context.WithValue(ctx, NonInteractiveContextKey, true)
+
+	stream, err := model.StartStream(cliptool.WithoutNativeAgents(ctx), fantasy.Call{})
+	require.NoError(t, err)
+	stream.Stream()(func(fantasy.StreamPart) bool { return true })
+
+	values := func(flag string) []string {
+		at := slices.Index(args, flag)
+		require.GreaterOrEqual(t, at, 0, flag)
+		return strings.Split(args[at+1], ",")
+	}
+	for _, flag := range []string{"--tools", "--allowedTools"} {
+		require.NotContains(t, values(flag), "Task", flag)
+		require.NotContains(t, values(flag), "Agent", flag)
+	}
+	require.Subset(t, values("--disallowedTools"), []string{"Task", "Agent", "TodoWrite"})
+}
+
 // A CLI that keeps its own tools never starts under a tool ceiling, with or
 // without a pinned bridge.
 func TestStartStreamToolCeilingRefusesUnconfinableCLI(t *testing.T) {
