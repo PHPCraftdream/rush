@@ -243,6 +243,7 @@ func (s *Store) PersistMCPFields(scope Scope, name string, fields map[string]any
 			}); err != nil {
 				return err
 			}
+			s.approveMCPFields(files, path, name, keys)
 			if err := s.verifyMCPReadOnlyInputs(before.Fingerprints, path); err != nil {
 				return err
 			}
@@ -320,6 +321,7 @@ func (s *Store) PersistMCPFieldsExact(scope Scope, name string, fields map[strin
 			}); err != nil {
 				return err
 			}
+			s.approveMCPFields(files, path, name, keys)
 			if err := s.verifyMCPReadOnlyInputs(before.Fingerprints, path); err != nil {
 				return err
 			}
@@ -673,6 +675,10 @@ type Port interface {
 	// a committed config write. The caller must already hold diskWriteMu
 	// (i.e. run inside DiskWrite).
 	CommitDiskWrite()
+	// ScreenProjectDocuments returns docs as a reload would apply them.
+	ScreenProjectDocuments(docs []docread.StableConfigDocument) []docread.StableConfigDocument
+	// ApproveMCPEntry admits the entry an operator's own write put into document.
+	ApproveMCPEntry(document []byte, name string)
 }
 
 // Store is the MCP persistence component over one core store port.
