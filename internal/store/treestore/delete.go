@@ -129,6 +129,13 @@ func (s *Store) CommitDelete(ctx context.Context, treeID string, sessionIDs []st
 			if _, err := tx.ExecContext(ctx, `DELETE FROM pending_deletes WHERE session_id = ?`, id); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM session_summaries WHERE session_id = ? AND tree_id = ?`, id, treeID); err != nil {
+				return err
+			}
+		}
+		// The rest of the summary counted the deleted sessions.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tree_summaries WHERE tree_id = ?`, treeID); err != nil {
+			return err
 		}
 		if !empty {
 			return nil
@@ -138,6 +145,8 @@ func (s *Store) CommitDelete(ctx context.Context, treeID string, sessionIDs []st
 			`DELETE FROM root_index WHERE tree_id = ?`,
 			`DELETE FROM tree_work WHERE tree_id = ?`,
 			`DELETE FROM pending_deletes WHERE tree_id = ?`,
+			`DELETE FROM session_summaries WHERE tree_id = ?`,
+			`DELETE FROM tree_dirty WHERE tree_id = ?`,
 			`DELETE FROM trees WHERE tree_id = ?`,
 			`INSERT OR IGNORE INTO tree_drops(tree_id) VALUES(?)`,
 		} {

@@ -50,6 +50,8 @@ func Wrap(svc coresession.Service, tree *treestore.Store) coresession.Service {
 		return svc
 	}
 	s := &Service{store: base, tree: tree, shared: treestore.Conns{Write: write, Read: reader}}
+	// Before anything opens a tree that would then close without a summary.
+	tree.SetSummarizer(s.summarize)
 	s.finishDeletes(context.Background())
 	return s
 }

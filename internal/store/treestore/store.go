@@ -16,7 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbconn"
+	"github.com/google/uuid"
 )
 
 // DefaultMaxOpen bounds the tree databases held open at once.
@@ -42,6 +44,11 @@ type Store struct {
 	freed   chan struct{} // closed when a lease ends or the store closes
 	closed  bool
 	turn    string // last tree ReadTreesInTurn reached
+
+	writerID   string             // names this Store in tree_dirty
+	writerLock *filelock.FileLock // held from the first mark until Close
+	summarizer SummaryFunc        // nil: marks are never removed
+	repairTurn string             // last tree RepairSummaries reached
 
 	unhook func() // drops the release hook
 	onWait func() // test seam: Open is about to wait
@@ -69,7 +76,7 @@ func New(ctx context.Context, dataDir string, maxOpen int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry)}
+	s := &Store{dir: dir, registry: registry, maxOpen: maxOpen, entries: make(map[string]*entry), writerID: uuid.NewString()}
 	s.unhook = dbconn.OnClose(dataDir, s.forceClose)
 	return s, nil
 }
@@ -155,6 +162,10 @@ func (s *Store) register(ctx context.Context, rootID string, resident bool, befo
 		if _, err := tx.ExecContext(ctx, `UPDATE trees SET residency = ? WHERE tree_id = ?`, ResidencyTree, rootID); err != nil {
 			return err
 		}
+	}
+	// A summary left from an earlier tree of this id is stale.
+	if err := dropSummaries(ctx, tx, rootID); err != nil {
+		return err
 	}
 	// The caller has just inserted the session, so an older entry is stale.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO session_index(session_id, tree_id) VALUES(?, ?) ON CONFLICT(session_id) DO UPDATE SET tree_id = excluded.tree_id`,
