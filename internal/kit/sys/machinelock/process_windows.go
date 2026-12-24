@@ -297,6 +297,10 @@ func forceStop(cmd *exec.Cmd) {
 	}
 }
 
+// cancelStop kills the tree at once: a graceful taskkill does not end console
+// programs, and ending only the root would hide its descendants from /T.
+func cancelStop(cmd *exec.Cmd, _ time.Duration) { forceStop(cmd) }
+
 // forceStopPID kills the process tree of pid (also used by tests to clean up a holder).
 func forceStopPID(pid int) {
 	_ = platform.Command(context.Background(), "taskkill", "/F", "/T", "/PID", fmt.Sprint(pid)).Run()

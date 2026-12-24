@@ -179,9 +179,18 @@ re-routed before execution: when the config sets
 through the machine-lock executor instead of the shell — the command is
 parsed into a simple literal argv and executed directly
 (`lockwrap.RunLockedCommand` → `platform.Command`), with no interpreter
-in between. Retained-shell and explicitly backgrounded commands stay
-unwrapped; a command that is not parseable as a simple literal command
-is refused rather than silently unwrapped.
+in between. A command that is not parseable as a simple literal command
+is refused rather than silently unwrapped. A background job detached
+outside a batch task is never wrapped.
+
+`bash` and `run_command` calls of an agent turn run as batch tasks. Every
+matching one takes the lock, `run_in_background: true` included, and then
+runs as usual (`bash` stays in the shell). Waiting for the lock (up to 2 hours) does not count
+toward the task's wall or idle limit, and `batch_stop` cancels it;
+meanwhile `batch_output` names the lock (`waiting_for_lock`). A
+locked task always has an idle limit (10 minutes if it was switched off).
+The lock record names the command's process, so the lock stays held while
+that process runs even if `rush` itself dies.
 
 ## Security — `rush run` permissions
 

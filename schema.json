@@ -961,7 +961,7 @@
             ]
           },
           "type": "array",
-          "description": "Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies only to foreground commands; background (\u0026) commands and retained sessions are never wrapped.",
+          "description": "Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies to foreground commands and to every bash and run_command call an agent turn runs as a batch task, run_in_background included; a background job detached outside a batch task is never wrapped.",
           "default": [
             "false"
           ]

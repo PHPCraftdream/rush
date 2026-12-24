@@ -321,7 +321,7 @@ type RunPermissions struct {
 
 	// LockWrap opts matching foreground commands into a machine-wide lock.
 	// Background (&) commands and retained sessions are deliberately not wrapped.
-	LockWrap []string `json:"lock_wrap,omitempty" jsonschema:"description=Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies only to foreground commands; background (&) commands and retained sessions are never wrapped.,default=false,example=go build,example=exact:go test ./...,example=glob:go build *"`
+	LockWrap []string `json:"lock_wrap,omitempty" jsonschema:"description=Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies to foreground commands and to every bash and run_command call an agent turn runs as a batch task, run_in_background included; a background job detached outside a batch task is never wrapped.,default=false,example=go build,example=exact:go test ./...,example=glob:go build *"`
 	// WritePaths lists glob patterns, relative to the run's working
 	// directory (slash-separated; '*' matches within one path segment, '?'
 	// matches one character, '**' as a whole segment matches any number of

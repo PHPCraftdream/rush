@@ -657,3 +657,101 @@ func lockDirState(name string) string {
 	}
 	return b.String()
 }
+
+// Breaks when the cancellation branch of RunWithOptions returns without
+// stopCancelled.
+func TestCancelStopsCommandBeforeReleasingLock(t *testing.T) {
+	isolateLockEnv(t)
+	name := "cancel-kills-" + uniqueSuffix(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	argv := []string{os.Args[0], "-test.run=TestMachinelockFixtureIdle$", "-test.timeout=2m"}
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunWithOptions(ctx, name, Record{Command: "long command"}, Options{Wait: time.Second, Grace: time.Second}, argv, os.Stdout, os.Stderr)
+		done <- err
+	}()
+	var holder Record
+	require.Eventually(t, func() bool {
+		var r Record
+		if readJSON(filepath.Join(lockDir(name), "holder.json"), &r) != nil || r.PID == os.Getpid() {
+			return false
+		}
+		holder = r
+		return true
+	}, 30*time.Second, 20*time.Millisecond)
+	t.Cleanup(func() { forceStopPID(holder.PID) })
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the run did not return after cancellation")
+	}
+	require.False(t, recordAliveFrom(holder), "the lock was released while its command was alive")
+	h, err := Acquire(context.Background(), name, Record{Command: "next"}, 5*time.Second)
+	require.NoError(t, err)
+	require.NoError(t, h.Release())
+}
+
+// onFirstDeadCheck runs fn inside the first liveness check of deadPID.
+func onFirstDeadCheck(t *testing.T, deadPID int, fn func()) {
+	t.Helper()
+	previous := processAliveOf
+	t.Cleanup(func() { processAliveOf = previous })
+	fired := false
+	processAliveOf = func(pid int) bool {
+		if pid != deadPID {
+			return previous(pid)
+		}
+		if !fired {
+			fired = true
+			fn()
+		}
+		return false
+	}
+}
+
+// Breaks when takeHolder drops its guard: the competitor takes over the dead
+// record that the first waiter is about to remove.
+func TestDeadHolderTakeoverIsExclusive(t *testing.T) {
+	isolateLockEnv(t)
+	name := "takeover-race-" + uniqueSuffix(t)
+	base := lockDir(name)
+	require.NoError(t, os.MkdirAll(base, 0o755))
+	require.NoError(t, writeJSONExclusive(filepath.Join(base, "holder.json"), Record{PID: 99999999, Token: "dead"}))
+	var competitorErr error
+	ran := false
+	onFirstDeadCheck(t, 99999999, func() {
+		ran = true
+		// Drop the first waiter's record so the competitor heads the queue.
+		files, err := os.ReadDir(filepath.Join(base, "waiters"))
+		require.NoError(t, err)
+		for _, f := range files {
+			require.NoError(t, os.Remove(filepath.Join(base, "waiters", f.Name())))
+		}
+		_, competitorErr = Acquire(context.Background(), name, Record{Command: "competitor"}, 500*time.Millisecond)
+	})
+	_, _ = Acquire(context.Background(), name, Record{Command: "first"}, time.Second)
+	require.True(t, ran)
+	require.Error(t, competitorErr, "two waiters judged the same dead record at once")
+}
+
+// Breaks when Release drops its guard: a waiter replaces the record between
+// Release's ownership check and its remove.
+func TestReleaseExcludesTakeover(t *testing.T) {
+	isolateLockEnv(t)
+	name := "release-race-" + uniqueSuffix(t)
+	h, err := Acquire(context.Background(), name, Record{Command: "owner"}, time.Second)
+	require.NoError(t, err)
+	require.NoError(t, updateRecord(h, func(r *Record) { r.PID, r.StartKey, r.Stuck = 99999999, "", true }))
+	var competitorErr error
+	ran := false
+	onFirstDeadCheck(t, 99999999, func() {
+		ran = true
+		_, competitorErr = Acquire(context.Background(), name, Record{Command: "competitor"}, 500*time.Millisecond)
+	})
+	require.NoError(t, h.Release())
+	require.True(t, ran)
+	require.Error(t, competitorErr, "the record was taken over while its owner was releasing it")
+}
