@@ -4,9 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
@@ -676,4 +680,37 @@ func TestBatchIntakeReplayDigestIncludesTheLogicSnapshot(t *testing.T) {
 		"Idempotency-Key", idempotencyKey)
 	require.Equal(t, http.StatusUnprocessableEntity, changedIf.Status, string(changedIf.Body))
 	require.NotContains(t, string(changedIf.Body), accepted.RootID)
+}
+
+// An ask batch's delegated child prompts under its own session; the token
+// that submitted the batch must see and answer it.
+func TestBatchIntakeAskChildPermissionIsAnswerable(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	require.NoError(t, os.WriteFile(outside, []byte("outside the workspace\n"), 0o600))
+	args, err := json.Marshal(map[string]string{"file_path": outside})
+	require.NoError(t, err)
+	f := newBatchFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(string(body), "an agent for Rush") && !strings.Contains(string(body), `"role":"tool"`) {
+			_, _ = io.WriteString(w, batchSSEToolCall("call-view", "view", string(args)))
+			return
+		}
+		_, _ = io.WriteString(w, batchSSEText("done"))
+	})
+	token := f.token(t, "ask-child", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	owner := serviceSessionID(token2ID(t, f, token))
+	accepted := f.do(t, token, http.MethodPost, "/tasks", `{"prompt":"read the file"}`).accepted(t)
+
+	var pending []APIPermissionRequest
+	require.Eventually(t, func() bool {
+		response := f.do(t, token, http.MethodGet, "/permissions", nil)
+		return response.Status == http.StatusOK && json.Unmarshal(response.Body, &pending) == nil && len(pending) > 0
+	}, 30*time.Second, 50*time.Millisecond, "the child's prompt never became visible")
+	require.NotEqual(t, owner, pending[0].SessionID)
+	require.Equal(t, "batch-ask:"+token2ID(t, f, token), pending[0].RunID)
+
+	answer := f.do(t, token, http.MethodPost, "/permissions/"+pending[0].ID, `{"decision":"deny"}`)
+	require.Equal(t, http.StatusOK, answer.Status, string(answer.Body))
+	f.waitBatchDone(t, token, accepted.RootID)
 }
