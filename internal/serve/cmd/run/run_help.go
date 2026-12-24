@@ -71,7 +71,9 @@ configured (--role <exact name>):
                       read_delegation_transcript and the fs_* read tools; no
                       write, no shell, no sub-agents, no network, no
                       questions), so a reviewer pass can never mutate the
-                      workspace it audits, and it is bounded by a 60-minute
+                      workspace it audits. A reviewer on a CLI model must be a
+                      claude one: codex, gemini and qwen are refused, because
+                      their own shell cannot be turned off. The pass is bounded by a 60-minute
                       hang-guard on top of the run's own --timeout. An error
                       in the review turn does not change the run's outcome:
                       the executor's answer and its exit code are kept. Runs
