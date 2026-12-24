@@ -5,15 +5,48 @@ package toolcore
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
+
+// deniedFS refuses to open the named paths.
+type deniedFS struct {
+	inner  fs.FS
+	denied map[string]bool
+}
+
+func (d deniedFS) Open(name string) (fs.File, error) {
+	if d.denied[name] {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+	}
+	return d.inner.Open(name)
+}
+
+// Revert-check: stop counting skipped entries in searchFilesFS.
+func TestSearchFilesFSNotesUnreadableEntries(t *testing.T) {
+	t.Parallel()
+	tree := fstest.MapFS{
+		"ok.txt":          {Data: []byte("needle\n")},
+		"secret.txt":      {Data: []byte("needle\n")},
+		"locked/deep.txt": {Data: []byte("needle\n")},
+	}
+
+	matches, _, note, err := SearchFilesFS(t.Context(), "needle",
+		deniedFS{inner: tree, denied: map[string]bool{"secret.txt": true, "locked": true}},
+		".", ".", ".", "", 100)
+
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
+	require.Contains(t, note, "2 files or directories could not be read")
+}
 
 func writeGrepTree(t *testing.T, files map[string]string) string {
 	t.Helper()

@@ -67,6 +67,18 @@ func wtLaneCommit(t *testing.T, lane, name, content, subject string) {
 	wtTestGitRun(t, lane, "commit", "-q", "-m", subject)
 }
 
+// Revert-check: return (nil, nil) on a git error in any of the three.
+func TestWorktreeGitListFailuresAreErrors(t *testing.T) {
+	t.Parallel()
+	gone := filepath.Join(t.TempDir(), "gone")
+	_, err := untrackedPaths(t.Context(), gone, nil)
+	require.Error(t, err)
+	_, err = wtMergeConflictsFromStatus(t.Context(), gone)
+	require.Error(t, err)
+	_, err = wtMergeNameStatus(t.Context(), gone, "HEAD", "HEAD")
+	require.Error(t, err)
+}
+
 func TestWorktreeDiffWithoutBaseIncludesStagedAndListsUntrackedNameOnly(t *testing.T) {
 	t.Parallel()
 	// Revert-check: drop the untracked listing in --stat/--name-only mode

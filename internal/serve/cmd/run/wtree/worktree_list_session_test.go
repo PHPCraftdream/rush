@@ -17,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
+	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -158,6 +159,25 @@ func TestRecordedSessionsReportsAnUnfinishedRead(t *testing.T) {
 	found, err := recordedSessions(t.Context(), dataDir)
 	require.NoError(t, err)
 	require.Equal(t, []recordedSession{{id: "s", root: "/lane"}}, found)
+}
+
+// Revert-check: return no sessions on a failed query and an unreadable store
+// lets the worktree be removed.
+func TestRecordedSessionsReportsAnUnreadableStore(t *testing.T) {
+	t.Parallel()
+	dataDir := filepath.Join(t.TempDir(), ".rush")
+	t.Cleanup(func() { wtWaitRemove(t, dataDir) })
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	store := storepath.ActivePath(dataDir)
+	require.NoError(t, os.WriteFile(store, []byte(strings.Repeat("not a database ", 512)), 0o600))
+	_, err := recordedSessions(t.Context(), dataDir)
+	require.ErrorContains(t, err, "could not read the sessions")
+
+	// A store with no schema yet records nothing.
+	require.NoError(t, os.WriteFile(store, nil, 0o600))
+	found, err := recordedSessions(t.Context(), dataDir)
+	require.NoError(t, err)
+	require.Empty(t, found)
 }
 
 // Between turns a run holds no session lock, only its driver marker, while its

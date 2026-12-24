@@ -9,9 +9,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -456,7 +458,12 @@ func registerGrepTool(srv *mcp.Server, perms permission.Service, sessionID strin
 		var buf bytes.Buffer
 		cmd.Stdout = &buf
 		cmd.Stderr = &buf
-		_ = cmd.Run() // grep exits 1 when no matches — not an error
+		// A non-zero exit is grep's own answer (1: no matches); anything else
+		// means it never gave one.
+		var exit *exec.ExitError
+		if err := cmd.Run(); err != nil && (!errors.As(err, &exit) || ctx.Err() != nil) {
+			return toolError(fmt.Sprintf("grep could not run: %v", err)), nil, nil
+		}
 
 		// Cap total output size to avoid flooding the model context.
 		const maxGrepBytes = 200 * 1024
