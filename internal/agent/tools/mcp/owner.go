@@ -65,6 +65,7 @@ type Owner struct {
 	trackedEmpty        chan struct{}
 	closer              *sessionCloser
 	fallbackWorker      *fallbackWorker
+	reconnects          map[string]*reconnectAttempt // guarded by lifecycleMu
 }
 
 type serverCancel struct {
