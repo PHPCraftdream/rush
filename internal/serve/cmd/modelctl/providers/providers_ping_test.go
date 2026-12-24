@@ -1,12 +1,32 @@
 package providers
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestPingProviderGeminiKeyStaysOutOfURL(t *testing.T) {
+	var query, header string
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		query, header = r.URL.RawQuery, r.Header.Get("x-goog-api-key")
+	}))
+	t.Cleanup(server.Close)
+
+	res := pingProvider(t.Context(), &config.Config{}, "g", config.ProviderConfig{
+		Type: catwalk.Type("gemini"), BaseURL: server.URL, APIKey: "gemini-key",
+	})
+
+	assert.True(t, res.OK, res.Error)
+	// Fails if the key goes back into the endpoint.
+	assert.Equal(t, server.URL+"/models", res.Endpoint)
+	assert.Empty(t, query)
+	assert.Equal(t, "gemini-key", header)
+}
 
 func TestDefaultBaseURLFor(t *testing.T) {
 	cases := []struct {
