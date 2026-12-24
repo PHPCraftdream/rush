@@ -4,12 +4,34 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+// The lock code may be the first to create the data directory.
+func TestSessionLockCreatesPrivateDataDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits")
+	}
+	acquired := filepath.Join(t.TempDir(), ".rush")
+	lk, err := TryAcquireSessionLock(acquired, "perm")
+	require.NoError(t, err)
+	lk.Release()
+	probed := filepath.Join(t.TempDir(), ".rush")
+	probe, err := TryHoldSessionLockShared(probed, "perm")
+	require.NoError(t, err)
+	probe.Release()
+	// Each fails if its MkdirAll goes back to 0o755.
+	for _, dir := range []string{acquired, probed} {
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		require.Zero(t, info.Mode().Perm()&0o077, dir)
+	}
+}
 
 // writeReuseLock shapes a lock file plus an optional .gen sidecar token for
 // PID-reuse tests.

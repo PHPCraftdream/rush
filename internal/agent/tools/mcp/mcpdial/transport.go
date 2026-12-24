@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/home"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -119,7 +121,13 @@ func CreateTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 			return nil, err
 		}
 		cmd := platform.Command(ctx, home.Long(command), args...)
-		cmd.Env = append(os.Environ(), envs...)
+		// .env secrets reach a server only through its own "env" entries.
+		inherited, withheld := env.WithoutDotenv(os.Environ())
+		if len(withheld) > 0 {
+			slog.Info("MCP stdio server does not inherit .env variables; list them in its \"env\" to pass them",
+				"command", command, "names", withheld)
+		}
+		cmd.Env = append(inherited, envs...)
 		// Run the child in its own process group and kill the whole group when
 		// the session context is cancelled. A stdio server often spawns its own
 		// children (signal-mcp launches signal-cli); os/exec's default

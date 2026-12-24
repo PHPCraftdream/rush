@@ -385,7 +385,7 @@ func NewProvidersCmd() *cobra.Command {
 			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json).")
 			c.MarkFlagsMutuallyExclusive("global", "local")
 		}
-		providersSetCmd.Flags().String("api-key", "", "API key for the provider (literal or $VAR — the latter expands at config-load time)")
+		providersSetCmd.Flags().String("api-key", "", "API key for the provider (literal, $VAR — expanded at config-load time, or '-' to read it from stdin)")
 		providersSetCmd.Flags().String("base-url", "", "Base URL for the provider's API")
 		providersSetCmd.Flags().String("type", "", "Provider type: openai|openai-compat|anthropic|gemini|azure|vertexai")
 		providersSetCmd.Flags().String("name", "", "Human-readable display name shown in the WUI")
@@ -402,7 +402,7 @@ func NewProvidersCmd() *cobra.Command {
 		providersAddCmd.Flags().String("name", "", "Human-readable name for the provider (required)")
 		providersAddCmd.Flags().String("type", "", "Provider type: openai|openai-compat|anthropic|gemini|azure|vertexai|bedrock|xai|zai|groq|openrouter|synthetic|huggingface|copilot|vercel (required)")
 		providersAddCmd.Flags().String("base-url", "", "Base URL for the provider's API (optional for catwalk-known providers)")
-		providersAddCmd.Flags().String("api-key", "", "API key for the provider (optional, can be set later)")
+		providersAddCmd.Flags().String("api-key", "", "API key for the provider (optional, can be set later; '-' reads it from stdin)")
 		providersAddCmd.Flags().Bool("enable", true, "Enable the provider after creation (default: true)")
 		providersAddCmd.Flags().String("peak-hours", "", "Optional peak-hours window as HH:MM-HH:MM (local time). Provider is refused during this window.")
 		providersAddCmd.Flags().String("peak-hours-message", "", "Optional custom text shown when a request is refused during the peak-hours window. Requires --peak-hours.")

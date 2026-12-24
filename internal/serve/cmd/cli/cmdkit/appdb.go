@@ -42,6 +42,12 @@ func createDotRushDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("failed to create data directory: %q %w", dir, err)
 	}
+	// Narrow an older, wider ".rush"; a directory the user named is left alone.
+	if info, err := os.Stat(dir); err == nil && filepath.Base(dir) == ".rush" && info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			slog.Warn("Failed to restrict data directory permissions", "path", dir, "error", err)
+		}
+	}
 
 	gitIgnorePath := filepath.Join(dir, ".gitignore")
 	content, err := os.ReadFile(gitIgnorePath)

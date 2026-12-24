@@ -29,7 +29,8 @@ The exact endpoint depends on the provider type:
   - openai / openai-compat / hyper / local-cli : GET <base_url>/models
   - anthropic                                  : GET https://api.anthropic.com/v1/models
                                                  (uses x-api-key header)
-  - gemini                                     : GET <base_url>/models?key=<api_key>
+  - gemini                                     : GET <base_url>/models
+                                                 (uses x-goog-api-key header)
   - everything else (azure, vertex…)           : GET <base_url>/models, best effort
 
 No tokens are spent — these are catalog endpoints, not completions.`,
@@ -111,14 +112,6 @@ func pingProvider(ctx context.Context, cfg *config.Config, id string, p config.P
 		baseURL = defaultBaseURLFor(p)
 	}
 	endpoint := baseURL + "/models"
-	if strings.EqualFold(string(p.Type), "gemini") {
-		// Gemini wants the key as a query param.
-		sep := "?"
-		if strings.Contains(endpoint, "?") {
-			sep = "&"
-		}
-		endpoint = endpoint + sep + "key=" + p.APIKey
-	}
 	res.Endpoint = endpoint
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -133,7 +126,8 @@ func pingProvider(ctx context.Context, cfg *config.Config, id string, p config.P
 		req.Header.Set("x-api-key", p.APIKey)
 		req.Header.Set("anthropic-version", "2023-06-01")
 	case "gemini":
-		// Key already in URL; no header needed.
+		// A header, so the key never reaches the printed endpoint or an error.
+		req.Header.Set("x-goog-api-key", p.APIKey)
 	default:
 		if p.APIKey != "" {
 			req.Header.Set("Authorization", "Bearer "+p.APIKey)

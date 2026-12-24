@@ -40,7 +40,7 @@ func TryAcquireSessionLockWithOptions(dataDir, sessionID string, opts ...LockOpt
 		return nil, fmt.Errorf("TryAcquireSessionLock: sessionID is empty")
 	}
 	locksDir := filepath.Join(dataDir, "locks")
-	if err := os.MkdirAll(locksDir, 0o755); err != nil {
+	if err := os.MkdirAll(locksDir, 0o700); err != nil {
 		return nil, fmt.Errorf("TryAcquireSessionLock: create locks dir: %w", err)
 	}
 	path := filepath.Join(locksDir, "session-"+sanitiseSessionID(sessionID)+".lock")
@@ -119,7 +119,7 @@ func TryHoldSessionLockShared(dataDir, sessionID string) (*SharedLockProbe, erro
 		return nil, fmt.Errorf("TryHoldSessionLockShared: sessionID is empty")
 	}
 	locksDir := filepath.Join(dataDir, "locks")
-	if err := os.MkdirAll(locksDir, 0o755); err != nil {
+	if err := os.MkdirAll(locksDir, 0o700); err != nil {
 		return nil, fmt.Errorf("TryHoldSessionLockShared: create locks dir: %w", err)
 	}
 	path := SessionLockPath(dataDir, sessionID)

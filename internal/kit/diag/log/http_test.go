@@ -536,6 +536,45 @@ func TestRedactRequestURL_PreservesQuerySemantics(t *testing.T) {
 	}
 }
 
+func TestHTTPRoundTripLogger_RedactsOAuthAndCookies(t *testing.T) {
+	prevLogger, prevBodies := slog.Default(), LogHTTPBodies
+	t.Cleanup(func() { slog.SetDefault(prevLogger); LogHTTPBodies = prevBodies })
+	var logBuf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	LogHTTPBodies = true
+
+	logger := &HTTPRoundTripLogger{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Set-Cookie": {"sid=cookie-sentinel"}},
+			Body:       io.NopCloser(strings.NewReader("{}")),
+		}, nil
+	})}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		"http://127.0.0.1:1/token?client_secret=query-secret-sentinel&refresh_token=query-refresh-sentinel&code=query-code-sentinel",
+		strings.NewReader("grant_type=refresh_token&refresh_token=form-refresh-sentinel&client_secret=form-secret-sentinel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := logger.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	// Each sentinel fails if its key leaves redactURLQuery, the form branch
+	// goes, or "cookie" leaves formatHeaders.
+	logged := logBuf.String()
+	if strings.Contains(logged, "sentinel") {
+		t.Errorf("secret leaked in debug log:\n%s", logged)
+	}
+	if !strings.Contains(logged, "grant_type=refresh_token") {
+		t.Errorf("harmless form field was lost:\n%s", logged)
+	}
+}
+
 // TestRetryTransport_NoRetryForPost locks the idempotency guard: a POST that
 // gets a 5xx hits the server exactly once with no backoff delay.
 func TestRetryTransport_NoRetryForPost(t *testing.T) {

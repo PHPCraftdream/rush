@@ -351,7 +351,7 @@ func TestMCPShow_FullConfig(t *testing.T) {
 		Type:          config.MCPStdio,
 		Command:       "node",
 		Args:          []string{"server.js", "--verbose"},
-		Env:           map[string]string{"NODE_ENV": "development"},
+		Env:           map[string]string{"NODE_ENV": "development", "TOKEN": "$TOKEN"},
 		Headers:       map[string]string{"Authorization": "Bearer token"},
 		Disabled:      false,
 		DisabledTools: []string{"bad-tool"},
@@ -364,8 +364,9 @@ func TestMCPShow_FullConfig(t *testing.T) {
 	assert.Equal(t, "stdio", item.Type)
 	assert.Equal(t, "node", item.Command)
 	assert.Equal(t, []string{"server.js", "--verbose"}, item.Args)
-	assert.Equal(t, map[string]string{"NODE_ENV": "development"}, item.Env)
-	assert.Equal(t, map[string]string{"Authorization": "Bearer token"}, item.Headers)
+	// Fails if makeMCPListItem copies m.Env or m.Headers unmasked.
+	assert.Equal(t, map[string]string{"NODE_ENV": "****ment", "TOKEN": "$TOKEN"}, item.Env)
+	assert.Equal(t, map[string]string{"Authorization": "****oken"}, item.Headers)
 	assert.False(t, item.Disabled)
 	assert.Equal(t, []string{"bad-tool"}, item.DisabledTools)
 	assert.Equal(t, []string{"good-tool"}, item.EnabledTools)

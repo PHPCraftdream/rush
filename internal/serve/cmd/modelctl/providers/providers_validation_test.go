@@ -4,11 +4,14 @@
 package providers
 
 import (
+	"strings"
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestProvidersDisable_WarnsIfPreferred(t *testing.T) {
@@ -39,6 +42,27 @@ func TestProvidersAdd_DuplicateID(t *testing.T) {
 
 	_, exists = providers["new-provider"]
 	assert.False(t, exists, "new ID should not be detected as duplicate")
+}
+
+func TestAPIKeyFlagReadsStdin(t *testing.T) {
+	t.Parallel()
+	read := func(flag, stdin string) (string, error) {
+		cmd := &cobra.Command{}
+		cmd.Flags().String("api-key", "", "")
+		require.NoError(t, cmd.Flags().Set("api-key", flag))
+		cmd.SetIn(strings.NewReader(stdin))
+		return apiKeyFlag(cmd)
+	}
+
+	// Fails if apiKeyFlag returns "-" instead of reading stdin.
+	key, err := read("-", "from-stdin\r\nignored\n")
+	require.NoError(t, err)
+	require.Equal(t, "from-stdin", key)
+	key, err = read("$KEY", "unused")
+	require.NoError(t, err)
+	require.Equal(t, "$KEY", key)
+	_, err = read("-", "")
+	require.Error(t, err)
 }
 
 func TestProvidersAdd_UnknownType(t *testing.T) {
