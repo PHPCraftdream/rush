@@ -453,3 +453,28 @@ func TestGitRead_LogMaxCountClamped(t *testing.T) {
 	require.False(t, resp.IsError, resp.Content)
 	assert.NotContains(t, gitReadOutput(resp), "clamped")
 }
+
+// The repository's own config must not run programs: diff.external and
+// textconv stay off for every operation that renders content.
+func TestGitReadRunsNoRepositoryDiffPrograms(t *testing.T) {
+	t.Parallel()
+
+	dir := newGitReadRepoForTest(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("*.txt diff=evil\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("modified\n"), 0o644))
+	gitReadRunGit(t, dir, "config", "diff.evil.textconv", "sed -e s/^/CONVERTED:/")
+	gitReadRunGit(t, dir, "config", "diff.external", "echo EXTERNAL_DIFF #")
+
+	for _, params := range []GitReadParams{
+		{Operation: "diff"},
+		{Operation: "log", Patch: true},
+		{Operation: "show", Ref: "HEAD~1"},
+		{Operation: "blame", Path: "a.txt", Ref: "HEAD"},
+	} {
+		resp := runGitReadTool(t, NewGitReadTool(dir), params)
+		require.False(t, resp.IsError, "%s: %s", params.Operation, resp.Content)
+		assert.Contains(t, gitReadOutput(resp), "hello world", params.Operation)
+		assert.NotContains(t, gitReadOutput(resp), "CONVERTED:", params.Operation)
+		assert.NotContains(t, gitReadOutput(resp), "EXTERNAL_DIFF", params.Operation)
+	}
+}

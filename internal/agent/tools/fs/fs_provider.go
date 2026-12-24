@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
 	"runtime"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/libraryroot"
@@ -379,7 +378,7 @@ func (osDisk) Lstat(_ context.Context, name string) (fs.FileInfo, error) {
 }
 
 func (osDisk) EvalSymlinks(_ context.Context, name string) (string, error) {
-	return filepath.EvalSymlinks(name)
+	return fsext.EvalLinks(name)
 }
 
 func (osDisk) Open(_ context.Context, name string) (io.ReadCloser, error) {

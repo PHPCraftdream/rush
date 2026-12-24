@@ -52,6 +52,20 @@ func WriteScoped(ctx context.Context) bool {
 	return scoped
 }
 
+type noNativeAgentsContextKey struct{}
+
+// WithoutNativeAgents marks an invocation under Rush's sub-agent ban: the CLI
+// must not start helpers of its own.
+func WithoutNativeAgents(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noNativeAgentsContextKey{}, true)
+}
+
+// NativeAgentsBanned reports the WithoutNativeAgents mark.
+func NativeAgentsBanned(ctx context.Context) bool {
+	banned, _ := ctx.Value(noNativeAgentsContextKey{}).(bool)
+	return banned
+}
+
 func toolPolicyAllows(ctx context.Context, name string) bool {
 	policy, ok := ToolPolicyFrom(ctx)
 	return !ok || !policy.Constrained || slices.Contains(policy.Allowed, name)

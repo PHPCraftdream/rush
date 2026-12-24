@@ -949,7 +949,7 @@
             ]
           },
           "type": "array",
-          "description": "Bash command patterns permitted in restricted run mode. Forms: 'cmd args' (word-boundary prefix), 'exact:cmd', 'glob:pat' (only * and ? are special, cross-platform), 'regex:pat'. Every form except regex rejects compound commands (chaining, backgrounding, or substitution), so a permissive pattern cannot smuggle a second command."
+          "description": "Bash command patterns permitted in restricted run mode. Forms: 'cmd args' (word-boundary prefix), 'exact:cmd', 'glob:pat' (only * and ? are special, cross-platform), 'regex:pat'. Compound commands (chaining, backgrounding, or substitution) are rejected, except by a regex that matches the whole command."
         },
         "lock_wrap": {
           "items": {
