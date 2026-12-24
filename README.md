@@ -1486,7 +1486,7 @@ npm install -g @phpcraftdream/rush
 rush run --role smart "your prompt here"
 ```
 
-Or build from source (requires Go 1.27.4+, matching `go.mod`, plus Node
+Or build from source (requires Go 1.27.5+, matching `go.mod`, plus Node
 and pnpm for the embedded web assets):
 
 ```bash

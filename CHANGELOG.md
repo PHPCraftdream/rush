@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: built with Go 1.27.5 and `golang.org/x/net` 0.64.0, which fix known vulnerabilities; CI now fails on a reachable vulnerability.
+
 - Security: a config write can no longer become command execution. A config reload does not run `$(...)` substitutions or hook commands that are new or changed in project config files since start (restart rush to apply them), and a run with limited tools may not write Rush config files or `.mcp.json` with the file tools.
 
 - Security: a reviewer-role call on a CLI model is limited to the read-only tools: `codex`, `gemini` and `qwen` are refused before the process starts, and `claude` gets neither shell, write tools nor its own MCP servers. A role's tool list now refuses `cli-qwen` too, whose `--allowed-tools` never removed its own tools. `options.disabled_tools` now applies to the tools added for a worker sub-agent. A capped `claude` call no longer fails just because external MCP servers are configured.
