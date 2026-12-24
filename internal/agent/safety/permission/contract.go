@@ -33,6 +33,9 @@ type PermissionRequest struct {
 	Action      string
 	Params      any
 	Path        string
+	// PolicyOwner is the owner token of the ask policy the session is under,
+	// inherited by sub-agent sessions.
+	PolicyOwner string
 }
 
 type Service interface {

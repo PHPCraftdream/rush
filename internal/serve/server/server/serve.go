@@ -607,6 +607,11 @@ func newServeAPI(policy ListenerPolicy, app *appPkg.App, store *config.APITokenS
 		}
 	}
 	routes, eventLog, runRegistry := serveAPIRoutes(app, broker, policy.AllowAutoApprove)
+	if broker != nil && eventLog != nil {
+		broker.SetEmitter(func(event apiPermissionEvent) {
+			eventLog.Publish(event.StreamSessionID, event.Type, event.Request)
+		})
+	}
 	public, protected := NewAPIHandlerSplit(routes)
 	limits := policy.Limits
 	rps, burst := limits.RPS, limits.Burst
