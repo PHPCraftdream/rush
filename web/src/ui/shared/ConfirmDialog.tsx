@@ -1,3 +1,4 @@
+import { createRef } from "react";
 import type { MouseEvent } from "react";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import { AlertTriangle, Trash2, X } from "lucide-react";
@@ -26,13 +27,22 @@ const CONFIRM_BASE =
   "px-4 py-2 text-sm font-semibold text-white/90 rounded-xl transition-all active:scale-[0.97] shadow-sm " +
   "disabled:opacity-40 disabled:cursor-not-allowed";
 
-/** Modal confirm/cancel dialog; Enter confirms and Escape cancels unless busy. */
+/** Confirm/cancel dialog: Enter confirms (a focused button keeps its own), Escape cancels, neither while busy. */
 export class ConfirmDialog extends AntiHookComponent<Props> {
+  private readonly confirmRef = createRef<HTMLButtonElement>();
+
   /** Subscribes the keyboard handler; re-subscribes when its inputs change. */
   protected useEffects(): void {
     super.useEffects();
     const { onConfirm, onCancel, busy = false } = this.props;
     this.useEffect(this.bindKeyHandler, [onConfirm, onCancel, busy]);
+    this.useEffect("focusConfirm", this.focusConfirm, []);
+  }
+
+  /** Takes focus off the button that opened the dialog, so Enter confirms. */
+  @bind
+  protected focusConfirm(): void {
+    this.confirmRef.current?.focus();
   }
 
   /** Attaches the document key handler; returns its detach function. */
@@ -58,7 +68,11 @@ export class ConfirmDialog extends AntiHookComponent<Props> {
     const { onConfirm, onCancel, busy = false } = this.props;
     if (busy) return;
     if (e.key === "Escape") onCancel();
-    if (e.key === "Enter") { e.preventDefault(); onConfirm(); }
+    // A focused button's Enter is its own click.
+    if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement)) {
+      e.preventDefault();
+      onConfirm();
+    }
   }
 
   /** Backdrop click cancels, with the same busy guard as the buttons and the key handler. */
@@ -138,6 +152,7 @@ export class ConfirmDialog extends AntiHookComponent<Props> {
               Cancel
             </button>
             <button
+              ref={this.confirmRef}
               onClick={onConfirm}
               disabled={busy}
               className={`${CONFIRM_BASE} ${

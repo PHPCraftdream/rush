@@ -162,6 +162,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.batchResumeRootInsertStmt, err = db.PrepareContext(ctx, batchResumeRootInsert); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchResumeRootInsert: %w", err)
 	}
+	if q.batchRetentionRootStmt, err = db.PrepareContext(ctx, batchRetentionRoot); err != nil {
+		return nil, fmt.Errorf("error preparing query BatchRetentionRoot: %w", err)
+	}
 	if q.batchRetentionRootsStmt, err = db.PrepareContext(ctx, batchRetentionRoots); err != nil {
 		return nil, fmt.Errorf("error preparing query BatchRetentionRoots: %w", err)
 	}
@@ -1043,6 +1046,11 @@ func (q *Queries) Close() error {
 	if q.batchResumeRootInsertStmt != nil {
 		if cerr := q.batchResumeRootInsertStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing batchResumeRootInsertStmt: %w", cerr)
+		}
+	}
+	if q.batchRetentionRootStmt != nil {
+		if cerr := q.batchRetentionRootStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing batchRetentionRootStmt: %w", cerr)
 		}
 	}
 	if q.batchRetentionRootsStmt != nil {
@@ -2210,6 +2218,7 @@ type Queries struct {
 	batchResetDeleteOwnerNodesStmt                       *sql.Stmt
 	batchResumeRootByRootIDStmt                          *sql.Stmt
 	batchResumeRootInsertStmt                            *sql.Stmt
+	batchRetentionRootStmt                               *sql.Stmt
 	batchRetentionRootsStmt                              *sql.Stmt
 	batchRetentionWriterStmt                             *sql.Stmt
 	bumpBatchResumeAttemptQuestionSeqStmt                *sql.Stmt
@@ -2478,6 +2487,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		batchResetDeleteOwnerNodesStmt:                       q.batchResetDeleteOwnerNodesStmt,
 		batchResumeRootByRootIDStmt:                          q.batchResumeRootByRootIDStmt,
 		batchResumeRootInsertStmt:                            q.batchResumeRootInsertStmt,
+		batchRetentionRootStmt:                               q.batchRetentionRootStmt,
 		batchRetentionRootsStmt:                              q.batchRetentionRootsStmt,
 		batchRetentionWriterStmt:                             q.batchRetentionWriterStmt,
 		bumpBatchResumeAttemptQuestionSeqStmt:                q.bumpBatchResumeAttemptQuestionSeqStmt,

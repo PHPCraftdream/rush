@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,7 +23,7 @@ import (
 func TestBatchRetentionRootsJoinUsesOwnerActiveIndex(t *testing.T) {
 	t.Parallel()
 	conn, _ := newCallTreeTestDB(t)
-	rows, err := conn.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+batchRetentionRoots, time.Now().Unix(), "")
+	rows, err := conn.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+batchRetentionRoots, time.Now().Unix())
 	require.NoError(t, err)
 	defer rows.Close()
 	var plan []string
@@ -76,6 +77,31 @@ func TestBatchRetentionRootsFenceTermsUseRootKeys(t *testing.T) {
 		require.NotContains(t, line, "SCAN e", "plan:\n%s", joined)
 		require.NotContains(t, line, "SCAN a ", "plan:\n%s", joined)
 	}
+}
+
+// The purge re-checks each expired root under the writer: it must seek that
+// root, never walk all of batch_nodes.
+func TestBatchRetentionRootRecheckSeeksOneRoot(t *testing.T) {
+	t.Parallel()
+	conn, _ := newCallTreeTestDB(t)
+	plan := explainQueryPlan(t, conn, batchRetentionRoot, time.Now().Unix(), "root")
+	joined := strings.Join(plan, "\n")
+	seek := regexp.MustCompile(`^SEARCH r USING .*\((root_id|node_id)=\?`)
+	require.True(t, slices.ContainsFunc(plan, seek.MatchString), "plan:\n%s", joined)
+}
+
+// The candidate scan and the re-check must delete by the same predicate.
+func TestBatchRetentionRootMatchesCandidatePredicate(t *testing.T) {
+	t.Parallel()
+	body := func(query string) string {
+		_, after, found := strings.Cut(query, "\n") // drop the sqlc name line
+		require.True(t, found)
+		return after
+	}
+	const rootTerm = "  AND r.root_id = ?2\n"
+	require.Equal(t, 1, strings.Count(batchRetentionRoot, rootTerm))
+	require.Equal(t, body(batchRetentionRoots),
+		body(strings.Replace(batchRetentionRoot, rootTerm, "", 1)))
 }
 
 // oldBatchOutboxConsumeWithToolResultSQL and oldBatchOutboxInlineElectSQL are

@@ -3,7 +3,7 @@ import type { ChangeEvent, KeyboardEvent, MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import { GitFork } from "lucide-react";
-import { ws } from "../../../../backend";
+import { ownSessions } from "../../../../backend";
 
 /** Props of the fork-session dialog. */
 interface IForkSessionModalProps {
@@ -41,7 +41,7 @@ export class ForkSessionModal extends AntiHookComponent<IForkSessionModalProps, 
   protected confirm(): void {
     const { sessionID, defaultTitle, onClose } = this.props;
     const t = this.state.title.trim() || defaultTitle;
-    ws.send("fork_session", { sessionID, title: t });
+    ownSessions.fork(sessionID, t);
     onClose();
   }
 
