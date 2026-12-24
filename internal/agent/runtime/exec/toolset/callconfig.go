@@ -23,12 +23,14 @@ import (
 	"fmt"
 	"slices"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/delegation"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchinst"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -131,6 +133,23 @@ var reviewerReadOnlyToolNames = []string{
 	tools.FSReadToolName, tools.FSListToolName, tools.FSFindToolName, tools.FSGrepToolName,
 }
 
+// CLIToolCeiling returns the tool names a CLI provider may expose for this
+// call, and false when neither a role's tool list nor the reviewer role caps it.
+func CLIToolCeiling(ctx context.Context, turnTools []fantasy.AgentTool) ([]string, bool) {
+	opts := agentcall.CallOptionsFrom(ctx)
+	reviewer := opts != nil && opts.ModelRole == config.SelectedModelTypeReviewer
+	if !reviewer && !toolwrap.RoleToolsConstrained(ctx) {
+		return nil, false
+	}
+	allowed := make([]string, 0, len(turnTools))
+	for _, tool := range turnTools {
+		if name := tool.Info().Name; !reviewer || slices.Contains(reviewerReadOnlyToolNames, name) {
+			allowed = append(allowed, name)
+		}
+	}
+	return allowed, true
+}
+
 // Fresh-copy accessors over the moved tables (task #114: the root package
 // reads the data back through these; no mutable data is exported -- every
 // call returns a new slice/map the caller cannot use to mutate the table).
@@ -182,8 +201,12 @@ func BuildToolsAgentConfigForCall(h CallPolicyPort, ctx context.Context, cfg *co
 	if isSubAgent {
 		allowed := make([]string, len(agent.AllowedTools), len(agent.AllowedTools)+len(workerToolNames))
 		copy(allowed, agent.AllowedTools)
+		var disabled []string
+		if cfg.Options != nil {
+			disabled = cfg.Options.DisabledTools
+		}
 		for _, name := range batchinst.WorkerToolNames(workerToolNames) {
-			if !slices.Contains(allowed, name) {
+			if !slices.Contains(allowed, name) && !slices.Contains(disabled, name) {
 				allowed = append(allowed, name)
 			}
 		}
