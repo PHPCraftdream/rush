@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Breaking (security): commands from project config files (MCP servers, hooks, `$(...)` substitutions, worktree hooks, provider redirections) run only with your consent: `rush trust` lists and allows them, and under a settings lock granting consent needs the password. A project `.env` no longer sets variables that make other programs run code.
+
+- Fixed: detached sub-agent and batch work keeps its API run's permission mode until it ends, so its permission prompts still reach the caller.
+
+- Fixed: the weekly retention of notices and dead hosts runs again, each client reads its own store's home flag, and per-coordinator and per-owner maps no longer leak.
+
 - CLI models: cost, token and loop limits now act inside a turn; `claude` uses rush's SSRF-guarded `web_fetch` through the bridge and has no built-in WebFetch without it.
 
 - Fixed: provider streams report gemini errors, cut an oversized output line instead of ending the turn, add up several result events, keep long Codex tool calls, retry refusals that arrive before any output (WebSocket included), and treat a hyper stream without an end event as incomplete.

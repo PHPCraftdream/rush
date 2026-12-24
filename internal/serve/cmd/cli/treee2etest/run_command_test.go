@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 )
@@ -169,6 +170,15 @@ func TestExternalMCPToolInTreeSession(t *testing.T) {
 	t.Cleanup(remote.Close)
 	f.configure(t, `"permissions":`, fmt.Sprintf(`"mcp":{"ext":{"type":"http","url":%q,"enabled_in_cli":true}},"permissions":`, remote.URL))
 	f.model.tools["ping"] = toolCall{"mcp_ext_ping", map[string]any{}}
+	// A project MCP server needs consent. Fails if execute.go stops requiring
+	// it or run.go loses its consent annotation.
+	f.env = append(f.env, cmdtest.NoTrustEnv+"=1")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	refused, stdout, stderr := f.command(t, ctx, "run", "--role", "smart", "--session", "t", "CALL-ping")
+	require.Error(t, refused.Run(), "stdout: %s", stdout)
+	require.Contains(t, strings.Join(strings.Fields(stderr.String()), " "), "rush trust")
+	f.rush(t, "trust", "--yes")
 
 	require.Contains(t, f.run(t, "t", "CALL-ping"), "output-of-mcp")
 

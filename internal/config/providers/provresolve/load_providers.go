@@ -7,6 +7,7 @@ package provresolve
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -25,6 +26,9 @@ import (
 )
 
 var DiscoverZAIEffortDocs = discover.DiscoverZAIEffortDocs
+
+// ErrNoProviders means the defaults are disabled and no custom provider is left.
+var ErrNoProviders = errors.New("default providers are disabled and there are no custom providers are configured")
 
 func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, baseEnv env.Env, resolver envresolve.VariableResolver, knownProviders []catwalk.Provider, dropField func(cfgmodel.Scope, string), cliModels func() []catalog.LocalCLIModel, discoveryScope map[string]bool) error {
 	// Reset the endpoint-drop record from any previous run (see
@@ -624,7 +628,7 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 	}
 
 	if cfg.Providers.Len() == 0 && cfg.Options.DisableDefaultProviders {
-		return fmt.Errorf("default providers are disabled and there are no custom providers are configured")
+		return ErrNoProviders
 	}
 
 	// Model metadata overlay: the single point where the documented facts
