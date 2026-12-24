@@ -361,7 +361,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener, onReady fun
 	}
 	if s.policyHasSurface(SurfaceUI) {
 		if s.static != nil {
-			mux.Handle("/", spaHandler(s.static))
+			mux.Handle("/", uiSecurityHeaders(spaHandler(s.static)))
 		} else {
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, "http://localhost:3000"+r.RequestURI, http.StatusTemporaryRedirect)
@@ -523,6 +523,23 @@ func listenerHost(addr net.Addr) string {
 		return ""
 	}
 	return host
+}
+
+// uiContentSecurityPolicy allows only the embedded bundle; React and the
+// highlighter need inline styles, attachment previews need data: and blob:.
+const uiContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; " +
+	"form-action 'self'; frame-ancestors 'none'"
+
+func uiSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := w.Header()
+		header.Set("Content-Security-Policy", uiContentSecurityPolicy)
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // spaHandler serves static files and falls back to index.html for any path

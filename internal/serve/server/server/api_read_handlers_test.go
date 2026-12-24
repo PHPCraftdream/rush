@@ -43,6 +43,8 @@ func (f apiReadFixture) ListMessages(context.Context, string) ([]message.Message
 	return append([]message.Message(nil), f.messages...), nil
 }
 
+func (apiReadFixture) OwnsSession(session.Session) bool { return true }
+
 func (f apiReadFixture) ListModels(context.Context) ([]APIModel, error) {
 	return append([]APIModel(nil), f.models...), nil
 }

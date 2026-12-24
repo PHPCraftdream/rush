@@ -270,9 +270,9 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 		"mcp__rush__Glob",
 		"mcp__rush__Grep",
 		"mcp__rush__todos",
-		// CLI built-ins rush doesn't replicate.
+		// CLI built-ins rush doesn't replicate. Not WebFetch: it dials from
+		// this machine past the SSRF guard.
 		"WebSearch",
-		"WebFetch",
 		"Task",
 		"Agent",
 	}
@@ -303,7 +303,7 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 	return []string{
 		"--tools", strings.Join(builtins, ","),
 		"--allowedTools", strings.Join(allowed, ","),
-		"--disallowedTools", "TodoWrite",
+		"--disallowedTools", "TodoWrite,WebFetch",
 	}
 }
 

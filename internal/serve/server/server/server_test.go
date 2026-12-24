@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -88,4 +89,18 @@ func TestCheckOriginHttpsRejected(t *testing.T) {
 
 	s := &Server{port: "8080"}
 	require.False(t, s.checkOrigin(newOriginRequest("https://localhost:8080")))
+}
+
+func TestUIResponsesCarrySecurityHeaders(t *testing.T) {
+	srv := New(nil, "127.0.0.1:0", fstest.MapFS{"index.html": {Data: []byte("<html></html>")}})
+	base := startPolicyServer(t, srv)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/", nil)
+	require.NoError(t, err)
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	require.Equal(t, uiContentSecurityPolicy, response.Header.Get("Content-Security-Policy"))
+	require.Equal(t, "DENY", response.Header.Get("X-Frame-Options"))
+	require.Equal(t, "nosniff", response.Header.Get("X-Content-Type-Options"))
 }

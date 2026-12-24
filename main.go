@@ -7,6 +7,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"strings"
 
+	rushlog "github.com/PHPCraftdream/rush/internal/kit/diag/log"
 	_ "github.com/PHPCraftdream/rush/internal/kit/sys/dns"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
@@ -44,9 +46,11 @@ func main() {
 	}
 
 	if os.Getenv("RUSH_PROFILE") != "" {
+		password := rand.Text()
+		fmt.Fprintf(os.Stderr, "rush: pprof at http://pprof:%s@localhost:6060/debug/pprof/\n", password)
 		go func() {
-			slog.Info("Serving pprof at localhost:6060")
-			if httpErr := http.ListenAndServe("localhost:6060", nil); httpErr != nil {
+			handler := rushlog.GuardPprof(password, http.DefaultServeMux)
+			if httpErr := http.ListenAndServe("localhost:6060", handler); httpErr != nil {
 				slog.Error("Failed to pprof listen", "error", httpErr)
 			}
 		}()

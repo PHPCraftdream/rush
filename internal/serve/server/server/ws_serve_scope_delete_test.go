@@ -47,6 +47,39 @@ func TestServeWSDeleteSessionOwnership(t *testing.T) {
 	require.Error(t, err, "the own session must be gone")
 }
 
+// TestServeWSForeignSessionIsNotReachable: a serve client can neither read nor
+// change another checkout's session, and does not see it in the list.
+func TestServeWSForeignSessionIsNotReachable(t *testing.T) {
+	f := newServeWSScopeFixture(t, false, map[string][]string{"run": {"run"}})
+	ctx := t.Context()
+	own, err := f.app.Sessions.Create(ctx, "own")
+	require.NoError(t, err)
+	foreignRoot := filepath.Join(t.TempDir(), "other-checkout")
+	foreignSvc := session.NewServiceWithWorkspace(db.New(f.app.DB()), f.app.DB(), nil, nil, foreignRoot, foreignRoot, false)
+	foreign, err := foreignSvc.Create(ctx, "foreign")
+	require.NoError(t, err)
+
+	conn := f.dial(t, "run")
+	payload, err := json.Marshal(map[string]string{"sessionID": foreign.ID, "title": "taken", "messageID": "m"})
+	require.NoError(t, err)
+	for _, command := range []string{CmdLoadMessages, CmdRenameSession, CmdForkSession, CmdDeleteMessage, CmdUpdateMessageContent} {
+		reply, _ := exchange(t, conn, WSMessage{ID: command, Type: command, Payload: payload})
+		require.Equal(t, EventError, reply.Type, command)
+		require.Equal(t, "session not found", reply.Error, command)
+	}
+	kept, err := f.app.Sessions.Get(ctx, foreign.ID)
+	require.NoError(t, err)
+	require.Equal(t, "foreign", kept.Title)
+
+	reply, _ := exchange(t, conn, WSMessage{ID: "list", Type: CmdListSessions})
+	require.Equal(t, EventSessionsList, reply.Type)
+	require.Contains(t, string(reply.Payload), own.ID)
+	require.NotContains(t, string(reply.Payload), foreign.ID)
+
+	reply, _ = exchange(t, conn, WSMessage{ID: "load-own", Type: CmdLoadMessages, Payload: deletePayload(own.ID)})
+	require.Equal(t, EventMessagesList, reply.Type, "own session stays readable: %+v", reply)
+}
+
 // TestUIDeleteSessionKeepsLegacyBehaviour documents that the loopback UI
 // path (client without a serve identity) is deliberately unchanged by the
 // serve-only ownership check: it still deletes whatever id it is given.
