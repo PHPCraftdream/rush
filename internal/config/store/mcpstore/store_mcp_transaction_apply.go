@@ -33,6 +33,19 @@ func (s *Store) writeMCPFileChanges(files *LockedFiles, audit *settingsWriteAudi
 		// rush.ktav target, byte-identical JSON for everything else. The
 		// commit expectation stays the ORIGINAL raw fingerprint.
 		doc := docread.SettingsDocument{Path: record.SelectedPath, RawBytes: record.RawBytes, Format: docread.SettingsDocumentFormatOf(record.SelectedPath)}
+		before := []byte("{}")
+		if len(record.RawBytes) > 0 {
+			decoded, decodeErr := docread.DecodeConfigDocument(record.SelectedPath, record.RawBytes)
+			if decodeErr != nil {
+				return fmt.Errorf("failed to decode config file %s: %w", record.SelectedPath, decodeErr)
+			}
+			before = decoded
+		}
+		sealed, sealErr := s.port.SettingsGuard().SealSections(record.CommitPath, before, string(record.Data))
+		if sealErr != nil {
+			return sealErr
+		}
+		record.Data = []byte(sealed)
 		physicalData, encodeErr := doc.EncodeUpdate(record.Data)
 		if encodeErr != nil {
 			return fmt.Errorf("failed to encode config file %s: %w", record.SelectedPath, encodeErr)

@@ -72,6 +72,8 @@ type Port interface {
 	// NoteInitialLoadWrite requires diskWriteMu to be held and may be called
 	// only from inside a write-lock callback.
 	NoteInitialLoadWrite(path string, data []byte)
+	// SealSections keeps the providers/mcp signature of a locked document.
+	SealSections(path string, before []byte, after string) (string, error)
 	// AutoReload reconciles memory after a committed disk write.
 	AutoReload(ctx context.Context) error
 	HasConfigField(scope cfgmodel.Scope, key string) bool
