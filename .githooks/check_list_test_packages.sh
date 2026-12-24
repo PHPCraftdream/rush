@@ -16,7 +16,7 @@ cleanup() {
 	fi
 }
 trap cleanup EXIT
-if ! mock_dir="$(mktemp -d)"; then
+if ! mock_dir="$(mktemp -d)" || ! mock_dir="$(cd "$mock_dir" && pwd)"; then
 	exit 1
 fi
 # A drive-letter path would split PATH at its colon, and the real go would run.

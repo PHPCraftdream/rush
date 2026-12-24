@@ -85,5 +85,58 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
         self.assertIn('license-ok-v2-', workflow)
 
 
+class CoverageWorkflowTests(unittest.TestCase):
+    def read(self, name):
+        return (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+
+    # Revert-check: dropping -count=1 from any Windows test command fails this.
+    def test_windows_tests_skip_the_result_cache(self):
+        commands = [
+            line for line in self.read("ci-windows-shards.yml").splitlines()
+            if line.strip().startswith(("go test ", "run: go test "))
+        ]
+        self.assertTrue(commands)
+        for line in commands:
+            self.assertIn("-count=1", line)
+
+    # Revert-check: restoring `if: inputs.mode == 'full'` alone fails this.
+    def test_lock_suites_run_in_the_quick_tier_when_selected(self):
+        for name, source in (("ci-tests.yml", "inputs.linux_packages"),
+                             ("ci-windows-shards.yml", "inputs.selection")):
+            workflow = self.read(name)
+            for package in ("internal/session/proc/sessionlock", "internal/serve/cmd/sessions/live",
+                            "internal/serve/cmd/sessions/live/locks", "internal/serve/cmd/sessions/state"):
+                self.assertIn(
+                    f"contains(format(' {{0}} ', {source}), ' github.com/PHPCraftdream/rush/{package} ')",
+                    workflow, name)
+
+    # Revert-check: deleting the darwin step from ci.yml fails this.
+    def test_darwin_is_cross_compiled_and_vetted(self):
+        ci = self.read("ci.yml")
+        self.assertIn('GOOS=darwin GOARCH="$arch" go build ./...', ci)
+        self.assertIn('GOOS=darwin GOARCH="$arch" go vet ./...', ci)
+        self.assertIn("for arch in amd64 arm64; do", ci)
+
+    # Revert-check: removing the agent `continue` from test-ubuntu fails this.
+    def test_ubuntu_groups_leave_agent_to_its_job(self):
+        job = self.read("ci-tests.yml").split("\n  test-ubuntu:\n", 1)[1]
+        job = job.split("\n  agent-ubuntu:\n", 1)[0]
+        self.assertIn('if p == "github.com/PHPCraftdream/rush/internal/agent":', job)
+
+    # Revert-check: renaming a matrix part without the gate fails this.
+    def test_race_matrix_matches_gate_job_names(self):
+        self.assertIn("part: [core, app-config]", self.read("ci-tests.yml"))
+        gate = (ROOT / ".github/scripts/ci_gate_decide.py").read_text(encoding="utf-8")
+        for part in ("core", "app-config"):
+            self.assertIn(f'"tests / race-ubuntu ({part})"', gate)
+
+    # Revert-check: deleting any of these steps fails this.
+    def test_hook_selftests_run_in_ci(self):
+        ci = self.read("ci.yml")
+        for script in ("check_list_test_packages.sh", "check_run_test_segment_retry_flags.sh",
+                       "check_pre_push_fast_selftest.sh", "run_capped.ps1"):
+            self.assertIn(f".githooks/{script}", ci)
+
+
 if __name__ == "__main__":
     unittest.main()
