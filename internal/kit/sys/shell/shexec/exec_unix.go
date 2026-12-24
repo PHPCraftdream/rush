@@ -159,20 +159,28 @@ func RunTree(ctx context.Context, stderr io.Writer, cmd *exec.Cmd, killTimeout t
 		if registerProcess != nil && cmd.Process != nil {
 			registerProcess(cmd.Process.Pid)
 		}
+		killed := make(chan struct{})
 		stopf := context.AfterFunc(ctx, func() {
-			if killTimeout <= 0 {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				return
+			defer close(killed)
+			group := -cmd.Process.Pid
+			if killTimeout > 0 {
+				// Signal the child's process group (negative PID) so
+				// grandchildren also receive it.
+				_ = syscall.Kill(group, syscall.SIGINT)
+				for deadline := time.Now().Add(killTimeout); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					if errors.Is(syscall.Kill(group, 0), syscall.ESRCH) {
+						return
+					}
+				}
 			}
-			// Signal the child's process group (negative PID) so
-			// grandchildren also receive it.
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
-			time.Sleep(killTimeout)
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = syscall.Kill(group, syscall.SIGKILL)
 		})
-		defer stopf()
 
 		err = cmd.Wait()
+		// The escalation must finish before rush can exit.
+		if !stopf() {
+			<-killed
+		}
 		// Success with leftover output holders (only under WaitDelay).
 		if errors.Is(err, exec.ErrWaitDelay) {
 			err = nil

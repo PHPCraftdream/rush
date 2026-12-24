@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -201,5 +203,38 @@ func TestProcessIsolation_GrandchildHoldingStdoutDoesNotWedgeForever(t *testing.
 	if elapsed > 4*time.Second {
 		t.Fatalf("Run took %v; expected the process-group kill to reach the "+
 			"backgrounded grandchild holding stdout open, not hang for its full sleep", elapsed)
+	}
+}
+
+// The SIGKILL escalation must be over when Run returns: a background child
+// ignores SIGINT and holds no output, so nothing else waits for it.
+func TestProcessIsolation_CancelReturnsAfterSIGKILL(t *testing.T) {
+	t.Parallel()
+
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	_ = Run(ctx, RunOptions{
+		Command: `sh -c 'sleep 53.19 >/dev/null 2>&1 & echo $! > pid; exec sleep 53.21'`,
+		Cwd:     filepath.Dir(pidFile),
+		Env:     os.Environ(),
+	})
+
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+
+	// Shorter than the escalation delay: init only has to reap it.
+	for deadline := time.Now().Add(500 * time.Millisecond); syscall.Kill(pid, 0) == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("background child still alive after Run returned")
+		}
 	}
 }

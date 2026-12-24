@@ -16,8 +16,11 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -76,6 +79,32 @@ func readCLISettings(path string) (map[string]any, os.FileMode, error) {
 		}
 	}
 	return settings, info.Mode().Perm(), nil
+}
+
+// rushEntryName matches the names rush registers, per project or per session.
+var rushEntryName = regexp.MustCompile(`^rush-[0-9a-f]{8}(-[0-9a-f]{64})?$`)
+
+// dropDeadRushEntries removes entries left by a rush that was stopped before it
+// could deregister: ours by name, on loopback, with nothing listening.
+func dropDeadRushEntries(servers map[string]any, urlKey string) {
+	for name, raw := range servers {
+		if !rushEntryName.MatchString(name) {
+			continue
+		}
+		entry, _ := raw.(map[string]any)
+		stored, _ := entry[urlKey].(string)
+		u, err := url.Parse(stored)
+		if err != nil || u.Hostname() != "127.0.0.1" {
+			continue
+		}
+		dialer := net.Dialer{Timeout: 500 * time.Millisecond}
+		conn, err := dialer.DialContext(context.Background(), "tcp", u.Host)
+		if err == nil {
+			_ = conn.Close()
+			continue
+		}
+		delete(servers, name)
+	}
 }
 
 // ── qwen MCP registration ─────────────────────────────────────────────────────
@@ -170,6 +199,7 @@ func RegisterQwenMCP(serverName, addr, token string) error {
 	if mcpServers == nil {
 		mcpServers = map[string]any{}
 	}
+	dropDeadRushEntries(mcpServers, "httpUrl")
 	mcpServers[serverName] = map[string]any{
 		"httpUrl": "http://" + addr + "/mcp",
 		"headers": map[string]string{
@@ -306,6 +336,7 @@ func RegisterGeminiMCP(serverName, addr, token string) error {
 	if mcpServers == nil {
 		mcpServers = map[string]any{}
 	}
+	dropDeadRushEntries(mcpServers, "url")
 	mcpServers[serverName] = map[string]any{
 		"url":  "http://" + addr + "/mcp",
 		"type": "http",

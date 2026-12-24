@@ -361,7 +361,7 @@ with a due_at backoff and is skipped by later claims until it is due.`,
 		if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 			return err
 		}
-		release, err := acquireSpawnLock(lockPath)
+		release, err := acquireQueueLock(cmd.ErrOrStderr(), lockPath)
 		if err != nil {
 			return fmt.Errorf("queue lock: %w (another runner may be active)", err)
 		}
@@ -381,7 +381,7 @@ with a due_at backoff and is skipped by later claims until it is due.`,
 		// alive, so ReclaimAbandoned also checks the session lock. See
 		// ReclaimRunning for why queue.lock itself needs no lease,
 		// heartbeat or PID-liveness threshold (task #269's lesson).
-		reclaimed, alive, rerr := q.ReclaimAbandoned(ctx, dataDir)
+		reclaimed, alive, rerr := q.ReclaimAbandoned(ctx, dataDir, promptStored(a.Messages))
 		for _, id := range alive {
 			fmt.Fprintf(os.Stderr, "task %s: its run is still alive; left running\n", id)
 		}
@@ -713,7 +713,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	cmdArgs = appendRunOptsTaskArgs(cmdArgs, task)
 
 	// A retried task continues the SAME session prompt-less: the claimed task
-	// carries its original WaitReason ("retry"/"quota"), and `rush run
+	// carries its WaitReason ("retry"/"quota"/"resume"), and `rush run
 	// --session <existing>` uses the built-in continuation text.
 	prompt := task.Prompt
 	if task.WaitReason != "" {

@@ -470,6 +470,10 @@ func TestQueueRunCmdRun_DoesNotReclaimTaskFromLiveRunner(t *testing.T) {
 	}
 	t.Cleanup(func() { queueTaskExecOverride = nil })
 
+	var secondStderr lockedBuffer
+	queueRunCmd.SetErr(&secondStderr)
+	t.Cleanup(func() { queueRunCmd.SetErr(nil) })
+
 	secondRunDone := make(chan error, 1)
 	go func() {
 		secondRunDone <- queueRunCmd.RunE(queueRunCmd, nil)
@@ -486,6 +490,8 @@ func TestQueueRunCmdRun_DoesNotReclaimTaskFromLiveRunner(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		// Expected: still blocked.
 	}
+	assert.Contains(t, secondStderr.String(), "waiting for it to finish",
+		"a second runner must say why it is not doing anything")
 
 	// While still blocked, confirm the task is still exactly where the live
 	// runner left it: 'running', untouched.
