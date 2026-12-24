@@ -8,7 +8,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-- Added the opt-in `options.store.layout: "per_tree"`: each new session tree keeps its data in its own database under `trees/` in the data directory; existing sessions stay in the shared store. It cannot be undone for a data directory: once the first tree holds data, older rush builds can no longer open it. Lists and `rush run --continue` read per-tree summaries from the tree registry; `rush sessions reindex` rebuilds them after a power failure or a manual copy of the data directory. See `docs/session-operations.md`.
+- Added the opt-in `options.store.layout: "per_tree"`: each new session tree keeps its data in its own database under `trees/` in the data directory; existing sessions stay in the shared store. It cannot be undone for a data directory: once the first tree holds data, older rush builds can no longer open it. Lists and `rush run --continue` read per-tree summaries from the tree registry; `rush sessions reindex` rebuilds them after a power failure or a manual copy of the data directory. See `docs/session-operations.md`. Stop every rush process using the data directory before the first tree is created: a process already running does not check the barrier again.
 
 - `rush web`: when a sub-agent of a chat session asks a question, the step is stored and frees its execution slot, and the Batches tab offers an answer form (the tab counts the questions). The chat model can still answer it too; the first stored answer wins. A restart ends such a step as interrupted, and an unanswered question fails it after 24 hours. As under `rush serve`, the question must be alone in its step and the sub-agent must have no running work of its own.
 

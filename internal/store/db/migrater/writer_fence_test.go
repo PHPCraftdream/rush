@@ -94,6 +94,51 @@ func TestTreeFence(t *testing.T) {
 	assert.True(t, dbVersionSet(t, conn)[treeFenceVersion], "migrating must keep the fence")
 }
 
+// Build 8c9d1681 reads 99999999999998 as agent_depth and ignores trees, so it
+// must be refused. Fails if FenceTreelessBuilds writes that marker again, or
+// stops renaming it on a marked store; the marked case also fails without
+// oldTreeFenceVersion in appliedVersions.
+func TestTreeFenceStopsBuildsThatReadTheOldMarker(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, marked := range map[string]bool{"fresh": false, "marked by that build": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dbPath := filepath.Join(t.TempDir(), "rush.db")
+			conn := openTestDB(t, dbPath)
+			require.NoError(t, Migrate(ctx, conn))
+			fsys, err := ActiveFS()
+			require.NoError(t, err)
+			if marked {
+				_, err := conn.ExecContext(ctx, `UPDATE goose_db_version
+					SET version_id = CASE version_id WHEN 20261022000001 THEN 99999999999999 ELSE 99999999999998 END
+					WHERE version_id IN (20261022000001, 20261107000001)`)
+				require.NoError(t, err)
+				require.NoError(t, ApplyLocked(ctx, conn, dbPath, fsys, MigrateOptions{}))
+			}
+			require.NoError(t, FenceTreelessBuilds(ctx, conn))
+			require.NoError(t, ApplyLocked(ctx, conn, dbPath, fsys, MigrateOptions{}))
+
+			// The reading rules of 8c9d1681.
+			var applied []int64
+			for v := range dbVersionSet(t, conn) {
+				switch {
+				case v == 99999999999999:
+					applied = append(applied, 20261022000001)
+				case v == 99999999999998:
+					applied = append(applied, 20261107000001)
+				case v > 0:
+					applied = append(applied, v)
+				}
+			}
+			embedded, err := embeddedVersions(fsys)
+			require.NoError(t, err)
+			assert.Equal(t, []int64{99999999999997}, subtractVersions(applied, embedded))
+			assert.Equal(t, []int64{20261107000001}, subtractVersions(embedded, applied))
+		})
+	}
+}
+
 // Fails if FenceTreelessBuilds stops counting the markers it left.
 func TestTreeFenceReportsAMissingMarker(t *testing.T) {
 	t.Parallel()
