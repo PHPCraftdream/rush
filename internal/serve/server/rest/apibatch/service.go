@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -308,6 +309,9 @@ func (s *APIBatchService) submit(ctx context.Context, principal Principal, spec 
 	}
 	if principal.Permission == "auto" {
 		s.app.BatchAutoApproveOwner(owner)
+	} else if policies, ok := s.app.Permissions.(permission.SessionPolicyManager); ok && principal.Permission != "readonly" {
+		// Never released: the service session belongs to this one token.
+		policies.SetSessionAsk(owner, "batch-ask:"+principal.TokenID)
 	}
 	// The served intake carries the answer endpoint, so its roots keep working held questions.
 	root, err := s.app.BatchSubmitRefWithQuestionRoute(ctx, owner, normalized, batchRef(principal.TokenID, key, bodyHash), true)
