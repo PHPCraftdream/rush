@@ -50,8 +50,9 @@ type Store struct {
 	summarizer SummaryFunc        // nil: marks are never removed
 	repairTurn string             // last tree RepairSummaries reached
 
-	unhook func() // drops the release hook
-	onWait func() // test seam: Open is about to wait
+	unhook func()              // drops the release hook
+	onWait func()              // test seam: Open is about to wait
+	onOpen func(treeID string) // test seam: Open returns a lease
 
 	// Set by OpenForLayout and OpenReadOnly; a bare New store only indexes.
 	reserve     bool

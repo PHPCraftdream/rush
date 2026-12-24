@@ -202,7 +202,7 @@ func (s *BatchStore) RootOwner(ctx context.Context, root string) (string, error)
 	return onRoot(ctx, s, root, func(t *sessionbatch.BatchStore) (string, error) { return t.RootOwner(ctx, root) })
 }
 
-// LiveRootsForHost reads shared and every readable tree.
+// LiveRootsForHost reads shared and every readable tree that may hold one.
 func (s *BatchStore) LiveRootsForHost(ctx context.Context, host string) ([]db.BatchNode, error) {
 	out, err := s.BatchStore.LiveRootsForHost(ctx, host)
 	if err != nil {
@@ -212,7 +212,7 @@ func (s *BatchStore) LiveRootsForHost(ctx context.Context, host string) ([]db.Ba
 		part, err := s.at(conns).LiveRootsForHost(ctx, host)
 		out = append(out, part...)
 		return err
-	})
+	}, treestore.HasLiveBatch)
 	if err != nil && !treestore.IsUnreadable(err) {
 		return nil, err
 	}

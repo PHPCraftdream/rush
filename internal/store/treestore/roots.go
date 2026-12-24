@@ -32,22 +32,23 @@ func IsUnreadable(err error) bool {
 
 // ReadTrees calls read for every tree holding session data, one lease at a
 // time. It reads past a tree that fails and reports it in an *UnreadableError.
-func (s *Store) ReadTrees(ctx context.Context, read func(Conns) error) error {
-	_, err := s.ReadTreesAfter(ctx, "", read)
+// With only, it skips a tree whose trusted summary has none of those bits.
+func (s *Store) ReadTrees(ctx context.Context, read func(Conns) error, only ...WorkBits) error {
+	_, err := s.ReadTreesAfter(ctx, "", read, only...)
 	return err
 }
 
 // ReadTreesAfter is ReadTrees starting past the tree after and wrapping around,
 // so callers with a deadline reach every tree over several calls. next is the
 // last tree visited, or after if none was.
-func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conns) error) (next string, err error) {
+func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conns) error, only ...WorkBits) (next string, err error) {
 	if !s.Reserving() {
 		return after, nil
 	}
 	if s.unavailable != nil {
 		return after, &UnreadableError{Err: s.unavailable}
 	}
-	roots, err := s.treeRoots(ctx)
+	roots, err := s.workRoots(ctx, only)
 	if err != nil {
 		return after, &UnreadableError{Err: err}
 	}
@@ -80,11 +81,11 @@ func (s *Store) ReadTreesAfter(ctx context.Context, after string, read func(Conn
 
 // ReadTreesInTurn is ReadTreesAfter continuing where the previous call of this
 // Store stopped.
-func (s *Store) ReadTreesInTurn(ctx context.Context, read func(Conns) error) error {
+func (s *Store) ReadTreesInTurn(ctx context.Context, read func(Conns) error, only ...WorkBits) error {
 	s.mu.Lock()
 	after := s.turn
 	s.mu.Unlock()
-	next, err := s.ReadTreesAfter(ctx, after, read)
+	next, err := s.ReadTreesAfter(ctx, after, read, only...)
 	s.mu.Lock()
 	s.turn = next
 	s.mu.Unlock()
@@ -96,7 +97,7 @@ func (s *Store) readTree(ctx context.Context, treeID string, read func(Conns) er
 	if err != nil {
 		return err
 	}
-	return errors.Join(read(conns), s.Release(treeID))
+	return errors.Join(read(conns), s.release(treeID, false))
 }
 
 // treeRoots returns the roots whose session data is in their tree database.
@@ -115,6 +116,53 @@ func (s *Store) treeRoots(ctx context.Context) ([]string, error) {
 		roots = append(roots, id)
 	}
 	return roots, rows.Err()
+}
+
+// workRoots are the trees that may hold work of the only kinds: all of
+// treeRoots but those whose trusted summary has none of the bits.
+func (s *Store) workRoots(ctx context.Context, only []WorkBits) ([]string, error) {
+	var mask WorkBits
+	for _, bits := range only {
+		mask |= bits
+	}
+	if mask == 0 {
+		return s.treeRoots(ctx)
+	}
+	if ok, err := s.hasSummaryTables(ctx); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return s.treeRoots(ctx)
+	}
+	// One statement, so marks and bits belong to the same moment.
+	return s.registryStrings(ctx, `SELECT tree_id FROM trees t WHERE residency = ? AND (
+		EXISTS(SELECT 1 FROM tree_dirty d WHERE d.tree_id = t.tree_id)
+		OR NOT EXISTS(SELECT 1 FROM tree_summaries m WHERE m.tree_id = t.tree_id AND m.format = ? AND m.work & ? = 0))
+		ORDER BY tree_id`, ResidencyTree, summaryFormat, int64(mask))
+}
+
+// hasSummaryTables is false only for an observer of an older registry, which it
+// does not migrate.
+func (s *Store) hasSummaryTables(ctx context.Context) (bool, error) {
+	if !s.readOnly {
+		return true, nil
+	}
+	var tables int
+	err := s.registry.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+		AND name IN ('tree_summaries', 'session_summaries', 'tree_dirty')`).Scan(&tables)
+	return tables == 3, err
+}
+
+// HasTrees reports, from the registry alone, a tree holding session data.
+func (s *Store) HasTrees(ctx context.Context) (bool, error) {
+	if !s.Reserving() {
+		return false, nil
+	}
+	if s.unavailable != nil {
+		return false, s.unavailable
+	}
+	roots, err := s.treeRoots(ctx)
+	return len(roots) > 0, err
 }
 
 // SessionSummary is the registry copy of a session without parent.
@@ -143,17 +191,11 @@ func (s *Store) Summaries(ctx context.Context) (trusted []TreeSummary, open []st
 	if s.unavailable != nil {
 		return nil, nil, s.unavailable
 	}
-	if s.readOnly {
-		// An observer does not migrate: an older registry has no summaries.
-		var tables int
-		if err := s.registry.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
-			AND name IN ('tree_summaries', 'session_summaries', 'tree_dirty')`).Scan(&tables); err != nil {
-			return nil, nil, err
-		}
-		if tables != 3 {
-			open, err = s.treeRoots(ctx)
-			return nil, open, err
-		}
+	if ok, err := s.hasSummaryTables(ctx); err != nil {
+		return nil, nil, err
+	} else if !ok {
+		open, err = s.treeRoots(ctx)
+		return nil, open, err
 	}
 	// One statement, so marks and rows belong to the same moment.
 	rows, err := s.registry.QueryContext(ctx, `SELECT t.tree_id, m.work,
