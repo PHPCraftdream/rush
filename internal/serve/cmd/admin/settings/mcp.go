@@ -24,11 +24,11 @@ var mcpCmd = &cobra.Command{
 	Long: `Manage the MCP server entries rush will connect to. MCP servers
 provide additional tools that extend the agent's capabilities.
 
-MCP server config lives under "mcp.<id>" in rush.json. Two scopes
+MCP server config lives under "mcp.<id>" in rush.ktav. Two scopes
 exist and rush merges them at load time, workspace overriding global:
 
-  --global   ~/.local/share/rush/rush.json   (or %LocalAppData%\rush on Windows)
-  --local    ./.rush/rush.json               (next to the project)
+  --global   ~/.local/share/rush/rush.ktav   (or %LocalAppData%\rush on Windows)
+  --local    ./.rush/rush.ktav               (next to the project)
 
 If --global / --local is omitted the default is --global for write
 operations and "both" for read operations.`,
@@ -658,8 +658,8 @@ func NewMcpCmd() *cobra.Command {
 		mcpTestCmd.Flags().String("timeout", "10s", "Timeout for the connectivity test")
 
 		for _, c := range []*cobra.Command{mcpEnableCmd, mcpDisableCmd, mcpAddCmd, mcpRemoveCmd, mcpSetCmd} {
-			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.json). Default when neither --global nor --local is given.")
-			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json).")
+			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.ktav). Default when neither --global nor --local is given.")
+			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav).")
 			c.MarkFlagsMutuallyExclusive("global", "local")
 		}
 

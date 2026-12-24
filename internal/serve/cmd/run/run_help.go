@@ -80,7 +80,7 @@ configured (--role <exact name>):
                       invocation is never extended. Unconfigure the reviewer
                       to disable the pass.
 worker/reviewer are configured with "rush models use <smart> <fast>
---worker <model> --reviewer <model>" (or the web UI / rush.json's
+--worker <model> --reviewer <model>" (or the web UI / rush.ktav's
 models.worker / models.reviewer directly). The actual model id behind
 each role comes from "rush models show"; --model overrides it for one
 invocation. Append @low, @medium, or @high to --model or --fast-model to
@@ -471,9 +471,17 @@ permissions.run.write_paths, permissions.run.write_deny_paths
                         uncommitted changes before the run started is
                         refused and left untouched.
 
-  Config equivalent (rush.json):
-    "permissions": { "run": { "write_paths": ["crates/server/**"],
-      "write_deny_paths": ["crates/server/gen/**"] } }
+  Config equivalent (rush.ktav; rush.json is ignored once rush.ktav exists):
+    permissions: {
+      run: {
+        write_paths: [
+          crates/server/**
+        ]
+        write_deny_paths: [
+          crates/server/gen/**
+        ]
+      }
+    }
   CLI flags are merged with the config lists.
 
   Layer 1 — file-writing tools refuse BEFORE writing: edit, multiedit,
@@ -549,12 +557,12 @@ set with no prompting. This is fast but irreversible — only run
 "rush run"" in a workspace whose contents you can afford to lose, and
 prefer --cwd /some/sandbox-or-temp-dir for one-shot scripts.
 
-Restricted-run allowlist (scoped permissions, configured in rush.json):
+Restricted-run allowlist (scoped permissions, configured in rush.ktav):
   permissions.run          flip from auto-approve-everything to
                            deny-by-default: only allowlist matches are
                            approved, everything else is denied cleanly.
                            Arm it with permissions.run.restrict=true in
-                           rush.json. There are no CLI flags for this —
+                           rush.ktav. There are no CLI flags for this —
                            per-run permission flags were removed, and
                            further run-permission management is planned
                            through roles, not the command line.
@@ -572,12 +580,17 @@ Restricted-run allowlist (scoped permissions, configured in rush.json):
                              glob:pat    filepath.Match glob
                              regex:pat   regexp on the command
 
-  Config equivalent (rush.json):
-    "permissions": {
-      "run": {
-        "restrict": true,
-        "allow_tools": ["view"],
-        "allow_bash": ["git diff", "glob:ls *"]
+  Config equivalent (rush.ktav):
+    permissions: {
+      run: {
+        restrict: true
+        allow_tools: [
+          view
+        ]
+        allow_bash: [
+          git diff
+          glob:ls *
+        ]
       }
     }
   Precedence: permissions.allowed_tools is a global bypass that still
@@ -599,7 +612,7 @@ Peak-hours override:
                       instruction is violating the operator's intent.
 
 MCP servers: by default only servers with mcp.<id>.enabled_in_cli=true
-in rush.json are started for "rush run"" (and every other non-web CLI
+in rush.ktav are started for "rush run"" (and every other non-web CLI
 subcommand) — most MCP servers add nothing to an unattended agent while
 still paying real startup cost (a stdio server spawns its own child
 process every invocation). Interactive "rush"" (the web UI) is
@@ -610,10 +623,11 @@ unaffected and always starts every non-disabled server.
 
 == Exit codes ==
   0    success (including any reviewer verdict other than "fail")
-  1    run error, usage/input refusal, budget refusal, or a timeout exit
-       (a process still alive 60s past a --timeout deadline is force-killed
-       with 124)
+  1    run error, usage/input refusal, budget refusal, exit_reason
+       invalid_json (--format json not met), or a timeout exit (a process
+       still alive 60s past a --timeout deadline is force-killed with 124)
   3    --fail-on-review and the (last attempt's) reviewer verdict is "fail"
+  70   batch runtime fault (a batch record could not be written)
   75   stop refusal (before run setup)
   124  process force-killed after the --timeout grace period
 `
@@ -722,11 +736,10 @@ rush run --role reviewer --session "pr-42-review" "review this diff"
 rush run --role smart --json --agents with-agents --aggregation concat \
           --session "flat-audit" < /tmp/p.txt > /tmp/audit.json
 
-# Scope an unattended CI run via rush.json (there are no CLI flags for
-# this): "permissions": { "run": { "restrict": true, "allow_tools":
-# ["view"], "allow_bash": ["git diff", "glob:go *"] } } — only view and
-# the listed bash commands are approved; the rest is denied cleanly
-# (no UI to hang on).
+# Scope an unattended CI run via rush.ktav (there are no CLI flags for
+# this): permissions.run with restrict: true plus allow_tools and
+# allow_bash (see "Restricted-run allowlist" above) — only listed tools and
+# bash commands are approved; the rest is denied cleanly (no UI to hang on).
 rush run --role fast --session "ci-123" "summarize the diff"
 
 # Rarely needed: a run has no --timeout deadline by default (--idle-timeout ends

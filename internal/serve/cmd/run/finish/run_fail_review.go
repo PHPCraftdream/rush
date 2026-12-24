@@ -3,6 +3,8 @@
 // run`'s behavior.
 package runfinish
 
+import "github.com/PHPCraftdream/rush/internal/app"
+
 // reviewFailExitCode is the dedicated exit code for `rush run
 // --fail-on-review` when the run completed but the reviewer verdict is
 // exactly "fail". `rush run`'s existing exit-code vocabulary is 0
@@ -39,6 +41,22 @@ func (e *ReviewFailError) Error() string {
 // framework; it is what turns this error into exit code 3.
 func (e *ReviewFailError) ExitCode() int {
 	return reviewFailExitCode
+}
+
+// ResultExitError maps a successfully returned envelope onto the error that
+// still makes the process exit non-zero: a broken JSON output contract
+// (code 1), or a "fail" verdict under --fail-on-review (code 3).
+func ResultExitError(res *app.RunResult, failOnReview bool) error {
+	if res == nil {
+		return nil
+	}
+	if res.ExitReason == "invalid_json" {
+		return &app.RunIncompleteError{Reason: res.ExitReason, Detail: res.Error}
+	}
+	if _, hit := ReviewVerdictExitCode(res.ReviewVerdict, failOnReview); hit {
+		return &ReviewFailError{Verdict: res.ReviewVerdict, SessionID: res.SessionID}
+	}
+	return nil
 }
 
 // ReviewVerdictExitCode maps a run envelope's review verdict to a process
