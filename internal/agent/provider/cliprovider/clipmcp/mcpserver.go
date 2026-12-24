@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -117,6 +118,8 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 		Version: "1.0",
 	}, nil)
 
+	trackToolCalls(srv, clipspec.ToolTrackerFrom(ctx))
+
 	toolCh := make(chan MCPToolEvent, 32)
 	if bridge != nil {
 		emitters := cliptool.BridgeEmitters{
@@ -176,6 +179,18 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 		httpSrv: httpSrv,
 		toolCh:  toolCh,
 	}, nil
+}
+
+// trackToolCalls reports every running tool call to the turn watchdog.
+func trackToolCalls(srv *mcp.Server, tracker *clipspec.ToolTracker) {
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if call, ok := req.(*mcp.CallToolRequest); ok {
+				defer tracker.Call(call.Params.Name)()
+			}
+			return next(ctx, method, req)
+		}
+	})
 }
 
 func mcpToolsCanBeScoped(proxy ExternalMCPProxy) bool {

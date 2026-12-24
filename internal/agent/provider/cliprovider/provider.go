@@ -54,6 +54,17 @@ var ApplyLastRequestContext = clipspec.ApplyLastRequestContext
 
 type CLISpec = clipspec.CLISpec
 
+// Turn watchdog hook for tools a CLI runs itself.
+type (
+	ToolActivity = clipspec.ToolActivity
+	ToolTracker  = clipspec.ToolTracker
+)
+
+var (
+	WithToolActivity = clipspec.WithToolActivity
+	TrackTools       = clipspec.TrackTools
+)
+
 // streamEvent is the Claude CLI stream-json envelope; moved to clipspec in CL-A.
 type streamEvent = clipspec.StreamEvent
 
