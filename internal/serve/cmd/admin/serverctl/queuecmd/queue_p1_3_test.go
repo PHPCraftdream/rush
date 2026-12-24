@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -482,19 +483,17 @@ func TestQueueRunCmdRun_DoesNotReclaimTaskFromLiveRunner(t *testing.T) {
 		secondRunDone <- queueRunCmd.RunE(queueRunCmd, nil)
 	}()
 
-	// Give the second invocation ample time to reach (and block on)
-	// acquireSpawnLock. If it were able to proceed past the lock, it would
-	// finish almost instantly (there's nothing else to wait on) — 500ms is
-	// generous slack for a local sqlite file, nowhere near the minutes-long
-	// legitimate busy windows this test is guarding against.
+	// The notice proves the second invocation reached the lock; how long that
+	// takes depends on the machine, so wait for it instead of for a time.
+	require.Eventually(t, func() bool {
+		return strings.Contains(secondStderr.String(), "waiting for it to finish")
+	}, 30*time.Second, 20*time.Millisecond, "a second runner must say why it is not doing anything")
 	select {
 	case err := <-secondRunDone:
 		t.Fatalf("second `queue run` completed (err=%v) while the first runner still held queue.lock — it must block until the lock is released, not race ahead and reclaim a live runner's task", err)
 	case <-time.After(500 * time.Millisecond):
 		// Expected: still blocked.
 	}
-	assert.Contains(t, secondStderr.String(), "waiting for it to finish",
-		"a second runner must say why it is not doing anything")
 
 	// While still blocked, confirm the task is still exactly where the live
 	// runner left it: 'running', untouched.
