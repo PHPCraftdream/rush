@@ -34,6 +34,15 @@ func delayedWriter(t *testing.T, dir, marker string, delay int) string {
 	return "cmd /c " + script
 }
 
+func TestRunOnFinishHook_QuotedPathWithSpaces(t *testing.T) {
+	dir := filepath.Join(leftoverDir(t), "with space")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	marker := filepath.Join(dir, "ran")
+
+	RunOnFinishHook(`echo x > "`+marker+`"`, "s", "stop", 0, 0, 0)
+	require.FileExists(t, marker)
+}
+
 func TestRunOnFinishHook_TimeoutKillsGrandchild(t *testing.T) {
 	prev := onFinishHookTimeout
 	onFinishHookTimeout = 2 * time.Second

@@ -299,16 +299,15 @@ func TestChildGroupRegistryPath_IsUnderLocksDirNextToTheLockFile(t *testing.T) {
 }
 
 // TestStartTimeToken_SelfProcess is a smoke check on THIS test binary's
-// own pid: two reads must agree, and availability must not flap. Does not
-// assert true unconditionally -- this codebase also runs on macOS
-// (starttime_other_unix.go), where it is correctly always false; on Linux
-// (starttime_linux.go) it is expected true, UNVERIFIED from this Windows
-// development machine -- see the task notes for the Linux run that would
-// confirm it.
+// own pid: two reads must agree. Linux and macOS must provide it; BSD
+// (starttime_other_unix.go) never does.
 func TestStartTimeToken_SelfProcess(t *testing.T) {
 	t1, ok1 := startTimeToken(os.Getpid())
 	t2, ok2 := startTimeToken(os.Getpid())
 	require.Equal(t, ok1, ok2)
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		require.True(t, ok1)
+	}
 	if ok1 {
 		require.Equal(t, t1, t2)
 		require.NotEmpty(t, t1)

@@ -4,9 +4,9 @@
 // Minimal platform-binary launcher for the @phpcraftdream/rush npm
 // package. Zero dependencies — Node builtins only. It resolves the
 // prebuilt binary shipped by the matching optional platform package, then
-// re-execs it with argv passthrough (spawnSync, argv array, never shell).
+// re-execs it with argv passthrough (spawn, argv array, never shell).
 
-const { spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -130,8 +130,9 @@ try {
     for (const entry of fs.readdirSync(binCacheDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       if (entry.name === key) continue;
-      if (entry.name.startsWith('.tmp-launch-')) {
-        const match = /^\.tmp-launch-(\d+)-/.exec(entry.name);
+      // Launch dirs and cache staging dirs both carry their owner's PID.
+      if (entry.name.startsWith('.tmp-')) {
+        const match = /^\.tmp-(?:launch-)?(\d+)-/.exec(entry.name);
         // Unknown names and unverifiable PIDs are retained. Only ESRCH is
         // proof that an owner is gone; EPERM and other errors mean live/unknown.
         if (!match || isProcessAlive(Number(match[1]))) continue;
@@ -142,7 +143,6 @@ try {
         }
         continue;
       }
-      if (entry.name.startsWith('.tmp-')) continue; // cache staging by another process
       try {
         fs.rmSync(path.join(binCacheDir, entry.name), { recursive: true, force: true });
       } catch (_) {
@@ -163,27 +163,45 @@ try {
   launchTarget = binary;
 }
 
-var result;
+// A caller that signals only this PID must still stop rush. On Windows there
+// is nothing to forward: killing node takes its job's children with it.
+const forwardedSignals = process.platform === 'win32' ? [] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+let child;
+let finished = false;
+const forward = (signal) => {
+  if (child) child.kill(signal);
+};
+// Listen before spawning so no signal falls between the two.
+for (const signal of forwardedSignals) process.on(signal, forward);
+
 try {
-  result = spawnSync(launchTarget, process.argv.slice(2), { stdio: 'inherit' });
-} finally {
+  child = spawn(launchTarget, process.argv.slice(2), { stdio: 'inherit' });
+  child.on('error', (err) => {
+    if (child.pid === undefined) finish(err);
+  });
+  child.on('exit', (status, signal) => finish(null, status, signal));
+} catch (err) {
+  finish(err);
+}
+
+function finish(error, status, signal) {
+  if (finished) return;
+  finished = true;
+  for (const name of forwardedSignals) process.removeListener(name, forward);
   releasePrivateLaunchDir(privateLaunchDir);
-}
 
-// Spawn-time failure (ENOENT/EACCES) — the binary couldn't be launched.
-if (result.error) {
-  process.stderr.write('rush: failed to launch ' + launchTarget + ': ' + result.error.message + '\n');
-  process.exit(1);
+  if (error) {
+    // Spawn-time failure (ENOENT/EACCES) — the binary couldn't be launched.
+    process.stderr.write('rush: failed to launch ' + launchTarget + ': ' + error.message + '\n');
+    process.exit(1);
+  } else if (signal) {
+    // Die by the same signal so the exit matches a native exec.
+    process.kill(process.pid, signal);
+    process.exit(1); // Fallback if the signal is not delivered synchronously.
+  } else {
+    process.exit(status == null ? 1 : status);
+  }
 }
-
-// Forward a fatal signal to the launcher so the exit behaviour matches a
-// native exec as closely as possible.
-if (result.signal) {
-  process.kill(process.pid, result.signal);
-  process.exit(1); // Fallback if the signal is not delivered synchronously.
-}
-
-process.exit(result.status == null ? 1 : result.status);
 
 // --- helpers -------------------------------------------------------------
 
@@ -247,8 +265,8 @@ function releasePrivateLaunchDir(privateDir) {
   if (!privateDir) return;
   try {
     // Windows keeps the just-exited child's image locked briefly after
-    // spawnSync returns (EBUSY/EPERM); retry, since the sweep above skips
-    // .tmp-* and a lost race here would leak the directory for good.
+    // its exit (EBUSY/EPERM); retry, since the sweep above only removes
+    // the directory after this process is gone.
     fs.rmSync(privateDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   } catch (_) {
     // Best-effort cleanup only.

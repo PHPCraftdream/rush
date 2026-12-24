@@ -92,16 +92,15 @@
 // silently losing the only record of an unreached child tree.
 //
 // KNOWN LIMITATION (2026-10-19 review, P2-4): on platforms without a
-// start-time/member-enumeration facility (macOS, BSD -- see
+// start-time/member-enumeration facility (BSD -- see
 // starttime_other_unix.go) registration records NO witnesses, so a
 // registered group whose leader has been reaped is RETAINED and NEVER
 // signalled by the leader-gone branch of verifyGroupStillPlausibleOutcome:
 // descendants of a vanished leader are NOT cleaned by the sweep there (they
 // rely on their own parent-death handling). This is accepted conservative
-// behaviour ("inconclusive, do not kill"), not a bug. Per-OS behaviour:
-// Linux records and re-checks witnesses via /proc
-// (starttime_linux.go's startTimeToken/groupMemberPIDs); macOS/BSD are
-// inert in this branch (retained, never signalled).
+// behaviour ("inconclusive, do not kill"), not a bug. Linux records and
+// re-checks witnesses via /proc, macOS via sysctl; BSD is inert in this
+// branch (retained, never signalled).
 package sessioncgroup
 
 import (
@@ -173,13 +172,13 @@ type childGroupEntry struct {
 	// registration time (Linux: /proc/pid/stat field 22, the process's
 	// start time in clock ticks since boot -- monotonic per-pid until reuse,
 	// see startTimeToken). Empty when the platform has no such facility
-	// (macOS) or the capture failed. A non-empty value must still match at
+	// (BSD) or the capture failed. A non-empty value must still match at
 	// signal time -- see verifyGroupStillPlausible.
 	StartTime string
 	// Witnesses are (pid, start-time) pairs of non-leader group members
 	// captured at registration time, while the pgid was still a verified
 	// live leader. Nil/empty when the platform cannot enumerate members
-	// (macOS) or the group had no other members at registration. Entries
+	// (BSD) or the group had no other members at registration. Entries
 	// persisted by older versions carry none; for those the leader-gone
 	// branch is inconclusive and the entry is retained, not signalled.
 	Witnesses []childGroupWitness
