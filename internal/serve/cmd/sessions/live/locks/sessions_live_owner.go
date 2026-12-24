@@ -65,11 +65,7 @@ func sessionTrees(a *app.App) *treestore.Store {
 
 // HasTreeSessions is true also when tree data cannot be read.
 func HasTreeSessions(ctx context.Context, a *app.App) bool {
-	found := false
-	err := sessionTrees(a).ReadTrees(ctx, func(treestore.Conns) error {
-		found = true
-		return nil
-	})
+	found, err := sessionTrees(a).HasTrees(ctx)
 	return found || err != nil
 }
 

@@ -44,7 +44,7 @@ type entry struct {
 	file    os.FileInfo // of the database when it was opened
 	refs    int
 	used    uint64
-	idle    time.Time // when the last lease ended
+	idle    time.Time // when the last ordinary lease ended, else when opened
 	closing bool      // being summarized and closed: not leasable
 }
 
@@ -123,10 +123,17 @@ func (s *Store) Open(ctx context.Context, treeID string) (Conns, error) {
 				return Conns{}, ctx.Err()
 			}
 		default:
+			if s.onOpen != nil {
+				s.onOpen(treeID)
+			}
 			return conns, nil
 		}
 	}
 }
+
+// OnOpen calls f with every tree Open leases: a seam for tests of the walks.
+// Set it before the Store is shared.
+func (s *Store) OnOpen(f func(treeID string)) { s.onOpen = f }
 
 // registered fails for an unknown tree; marked reports this writer's mark.
 func (s *Store) registered(ctx context.Context, treeID string) (marked bool, err error) {
@@ -281,7 +288,7 @@ func (s *Store) lease(ctx context.Context, treeID string, marked, locked bool) (
 	if err != nil {
 		return Conns{}, step{}, err
 	}
-	s.entries[treeID] = &entry{conns: conns, file: file, refs: 1, used: s.clock}
+	s.entries[treeID] = &entry{conns: conns, file: file, refs: 1, used: s.clock, idle: time.Now()}
 	return conns, step{}, nil
 }
 
@@ -370,7 +377,11 @@ func (s *Store) idleTrees(before time.Time) []string {
 }
 
 // Release returns one Open lease. After the store has closed it does nothing.
-func (s *Store) Release(treeID string) error {
+func (s *Store) Release(treeID string) error { return s.release(treeID, true) }
+
+// release is Release; a walk passes used=false, so that a tree only walks
+// re-read still counts as idle and gets summarized.
+func (s *Store) release(treeID string, used bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -381,8 +392,10 @@ func (s *Store) Release(treeID string) error {
 		return errors.New("tree store is not leased")
 	}
 	e.refs--
-	if e.refs == 0 {
+	if used {
 		e.idle = time.Now()
+	}
+	if e.refs == 0 {
 		s.wakeLocked()
 	}
 	return nil
