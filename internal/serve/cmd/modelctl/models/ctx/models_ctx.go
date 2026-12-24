@@ -37,7 +37,7 @@ func NewContextCmd() *cobra.Command {
 
 The override is stored in the chosen config scope:
   --global (default)  the user config
-  --local             the project config (./.rush/rush.json)
+  --local             the project config (./.rush/rush.ktav)
 
 The effective window is resolved in one place for the agent, the web UI,
 and these commands: a project override wins over a global override, which
@@ -93,7 +93,7 @@ rush models context set glm5_turbo 1M
 # Raw provider/model form
 rush models context set zai/glm-5-turbo 200k
 
-# Project-only override (./.rush/rush.json)
+# Project-only override (./.rush/rush.ktav)
 rush models context set --local glm5_turbo 300k`,
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -149,7 +149,7 @@ rush models context set --local glm5_turbo 300k`,
 func NewContextSetCmd() *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(contextSetCmd)
 	cmd.Flags().Bool("global", false, "Target the global config (default when neither --global nor --local is given)")
-	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json)")
+	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav)")
 	cmd.MarkFlagsMutuallyExclusive("global", "local")
 	return cmd
 }
@@ -304,7 +304,7 @@ rush models context show glm5_turbo`,
 func NewContextUnsetCmd() *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(contextUnsetCmd)
 	cmd.Flags().Bool("global", false, "Target the global config (default when neither --global nor --local is given)")
-	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json)")
+	cmd.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav)")
 	cmd.MarkFlagsMutuallyExclusive("global", "local")
 	return cmd
 }

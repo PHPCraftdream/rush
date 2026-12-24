@@ -164,3 +164,22 @@ func TestAPIPermissionBrokerDecidedTombstoneIsOwnerScoped(t *testing.T) {
 		t.Fatalf("admin repeat: err = %v, want already decided", err)
 	}
 }
+
+// A sub-agent may still be waiting when its run ends.
+func TestAPIPermissionBrokerReleaseDeniesOutstandingRequests(t *testing.T) {
+	permissionTestEnv(t)
+	service := newAPIPermissionTestService()
+	broker, cancel := newTestPermissionBroker(t, service, "")
+	defer func() { cancel(); broker.Stop() }()
+	if err := broker.Register("run", "sess", "token"); err != nil {
+		t.Fatal(err)
+	}
+	sendPermissionEvent(service, permission.PermissionRequest{ID: "p1", SessionID: "sess$$child", PolicyOwner: "run"})
+	awaitPermission(t, service, broker, "token", "p1")
+	broker.Release("run")
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.denies != 1 || service.grants != 0 {
+		t.Fatalf("after Release: denies=%d grants=%d, want the pending request denied", service.denies, service.grants)
+	}
+}

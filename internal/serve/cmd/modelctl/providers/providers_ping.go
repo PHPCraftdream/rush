@@ -61,7 +61,13 @@ rush providers test ollama   # works with a local openai-compat server too
 
 		result := pingProvider(ctx, a.Config(), args[0], p)
 		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(result)
+			if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+				return err
+			}
+			if !result.OK {
+				journal.ExitWithAudit(1)
+			}
+			return nil
 		}
 		fmt.Fprintf(os.Stdout, "id:        %s\n", result.ID)
 		fmt.Fprintf(os.Stdout, "endpoint:  %s\n", result.Endpoint)

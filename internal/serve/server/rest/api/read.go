@@ -93,7 +93,7 @@ func APIRoutesWithDeps(deps APIReadStore) []APIRoute {
 }
 
 // APIRoutesWithBroker also returns the event log and run registry the routes share.
-func APIRoutesWithBroker(a *appPkg.App, broker *APIPermissionBroker, allowAutoApprove bool, wiredBatchRoutes func(*appPkg.App) []APIRoute) ([]APIRoute, *APIEventLog, *APIRunRegistry) {
+func APIRoutesWithBroker(a *appPkg.App, broker *APIPermissionBroker, allowAutoApprove bool, wiredBatchRoutes func(*appPkg.App, *APIPermissionBroker) []APIRoute) ([]APIRoute, *APIEventLog, *APIRunRegistry) {
 	log := NewAPIEventLog(nil)
 	registry := NewAPIRunRegistry(nil)
 	routes := APIRoutesWithDeps(apiAppReadStore{app: a})
@@ -102,7 +102,7 @@ func APIRoutesWithBroker(a *appPkg.App, broker *APIPermissionBroker, allowAutoAp
 	permissionRoutes := APIPermissionRoutes(broker)
 	batchRoutes := batchRoutePlaceholders()
 	if a != nil && wiredBatchRoutes != nil {
-		batchRoutes = wiredBatchRoutes(a)
+		batchRoutes = wiredBatchRoutes(a, broker)
 	}
 	// Cut what APIRoutesWithDeps appended, not the wired table: that one is longer
 	// with exact questions, and cutting by it would drop read routes.

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,29 @@ import (
 )
 
 const modelsCLIHelperEnv = "RUSH_TEST_MODELS_CLI_HELPER"
+
+// Revert-check: dropping the ExitWithAudit(1) in the --json branch of
+// providersTestCmd makes the failed ping exit 0.
+func TestProvidersTestJSONExitsNonZeroOnFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+	fixture := newModelsCLIFixture(t)
+	seed := `{"providers":{"local":{"name":"Local","type":"openai-compat","base_url":"` + server.URL +
+		`","api_key":"test-only","discover_models":false,"models":[{"id":"m","name":"M"}]}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(fixture.globalData, "rush.json"), []byte(seed), 0o600))
+
+	got := runModelsCLI(t, fixture, false, "providers", "test", "local", "--json")
+	require.Equal(t, 1, got.ExitCode, "stderr: %s", got.Stderr)
+	var result struct {
+		OK     bool   `json:"ok"`
+		Status string `json:"status"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(got.Stdout), &result), "stdout: %s", got.Stdout)
+	require.False(t, result.OK)
+	require.Equal(t, "unauthorized", result.Status)
+}
 
 type modelsCLIRequest struct {
 	Args              []string `json:"args"`

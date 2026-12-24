@@ -290,6 +290,9 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
 		return fmt.Errorf("invalid permissions.run write scope: %w", err)
 	}
+	if err := cfg.Options.Store.Validate(); err != nil {
+		return err
+	}
 
 	// env/resolvers are built fresh from the real process environment on
 	// every reload. The candidate resolver carries ctx so cancellation can

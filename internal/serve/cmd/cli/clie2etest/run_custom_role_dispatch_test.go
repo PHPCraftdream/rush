@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -177,6 +178,44 @@ func TestRunCustomRoleProviderDispatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Revert-check: dropping the invalid_json branch of
+// runfinish.ResultExitError makes the process exit 0.
+func TestRunBrokenJSONContractExitsOne(t *testing.T) {
+	cmdtest.KtavGateOn(t)
+	cmdtest.KtavIsolateGlobalEnv(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = writeRunCustomRoleSSE(w) // plain prose, never JSON
+	}))
+	t.Cleanup(server.Close)
+	base := t.TempDir()
+	dataDir := filepath.Join(base, ".rush")
+	globalData, globalConfig := filepath.Join(base, "global-data"), filepath.Join(base, "global-config")
+	for _, dir := range []string{dataDir, globalData, globalConfig} {
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+	}
+	fixture := fmt.Sprintf(`{"options":{"disable_default_providers":true},"providers":{"local":{"id":"local","name":"Local","type":"openai-compat","base_url":%q,"api_key":"test-only","discover_models":false,"models":[{"id":"m","name":"M","context_window":200000,"default_max_tokens":128}]}},"models":{"smart":{"provider":"local","model":"m"},"fast":{"provider":"local","model":"m"}}}`, server.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "rush.json"), []byte(fixture), 0o600))
+
+	args := []string{"--cwd", base, "--data-dir", dataDir, "run", "--role", "smart", "--json", "--format", "json", "--timeout", "30s", "answer in json"}
+	stdout, stderr, runErr := runCLIProcess(t, base, cliE2EDispatch, args, map[string]string{
+		"RUSH_GLOBAL_DIR": "", "RUSH_GLOBAL_DATA": globalData, "RUSH_GLOBAL_CONFIG": globalConfig,
+		"XDG_DATA_HOME": globalData, "XDG_CONFIG_HOME": globalConfig, "RUSH_PROVIDER_CACHE_ONLY": "1",
+	})
+	var exit *exec.ExitError
+	require.ErrorAs(t, runErr, &exit, "stdout: %s stderr: %s", stdout, stderr)
+	require.Equal(t, 1, exit.ExitCode(), "stderr: %s", stderr)
+	var result struct {
+		ExitReason string `json:"exit_reason"`
+	}
+	require.NoError(t, json.Unmarshal(stdout, &result), "stdout: %s stderr: %s", stdout, stderr)
+	require.Equal(t, "invalid_json", result.ExitReason)
 }
 
 func runCLIEndpointClass(path string) string {

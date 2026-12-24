@@ -20,16 +20,20 @@ var schemaCmd = &cobra.Command{
 	Long:   "Generate JSON schema for the rush configuration file",
 	Hidden: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		reflector := new(jsonschema.Reflector)
-		schema := reflector.Reflect(&config.Config{})
-		setProviderTypeEnum(schema)
-		bts, err := json.MarshalIndent(schema, "", "  ")
+		bts, err := json.MarshalIndent(configSchema(), "", "  ")
 		if err != nil {
 			return fmt.Errorf("failed to marshal schema: %w", err)
 		}
 		fmt.Println(string(bts))
 		return nil
 	},
+}
+
+// configSchema builds what `rush schema` prints and schema.json commits.
+func configSchema() *jsonschema.Schema {
+	schema := new(jsonschema.Reflector).Reflect(&config.Config{})
+	setProviderTypeEnum(schema)
+	return schema
 }
 
 // setProviderTypeEnum overwrites the provider `type` enum with the live set

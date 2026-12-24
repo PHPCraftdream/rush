@@ -49,6 +49,26 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
         self.assertIn('EXPECTED="${VERSION}"', workflow)
         self.assertNotIn('forkBaseVersion plus a', workflow)
 
+    def test_publish_is_guarded_before_any_build(self):
+        workflow = (ROOT / ".github/workflows/publish-fork-npm.yml").read_text()
+        guard = workflow.index("check_release_commit.py")
+        self.assertIn("fetch-depth: 0", workflow[:guard])
+        self.assertIn("checks: read", workflow[:guard])
+        step = workflow[workflow.index("- name: Require a commit on main"):guard]
+        self.assertIn("if: github.event_name == 'push'", step)
+        self.assertLess(guard, workflow.index("go build "))
+
+    def test_license_notices_cover_every_built_target(self):
+        workflow = (ROOT / ".github/workflows/publish-fork-npm.yml").read_text()
+        table = workflow.split('TARGETS="', 1)[1].split('"', 1)[0]
+        built = {f"{row.split()[2]}/{row.split()[3]}" for row in table.splitlines() if row.strip()}
+        collect = workflow.split("- name: Collect third-party license texts", 1)[1]
+        collect = collect.split("- name: Verify binary", 1)[0]
+        listed = set(collect.split("for target in ", 1)[1].split(";", 1)[0].split())
+        self.assertEqual(built, listed)
+        template = (ROOT / "npm/platform/package.json.tmpl").read_text()
+        self.assertIn('"THIRD_PARTY_NOTICES.txt"', template)
+
     def test_license_cache_includes_go_import_graph_after_setup_go(self):
         workflow = (ROOT / ".github/workflows/licenses.yml").read_text()
         setup = workflow.index('uses: actions/setup-go@')

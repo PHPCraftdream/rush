@@ -24,11 +24,11 @@ var providersCmd = &cobra.Command{
 	Short: "Inspect and edit LLM-provider configuration",
 	Long: `Manage the provider entries rush will use for chat completions.
 
-Provider config lives under "providers.<id>" in rush.json. Two scopes
+Provider config lives under "providers.<id>" in rush.ktav. Two scopes
 exist and rush merges them at load time, workspace overriding global:
 
-  --global   ~/.local/share/rush/rush.json   (or %LocalAppData%\rush on Windows)
-  --local    ./.rush/rush.json               (next to the project)
+  --global   ~/.local/share/rush/rush.ktav   (or %LocalAppData%\rush on Windows)
+  --local    ./.rush/rush.ktav               (next to the project)
 
 If --global / --local is omitted the default is --global for write
 operations and "both" for read operations.
@@ -381,8 +381,8 @@ func NewProvidersCmd() *cobra.Command {
 		providersShowCmd.Flags().Bool("json", false, "Emit a JSON object instead of human-readable lines")
 
 		for _, c := range []*cobra.Command{providersSetCmd, providersUnsetCmd} {
-			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.json). Default when neither --global nor --local is given.")
-			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json).")
+			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.ktav). Default when neither --global nor --local is given.")
+			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav).")
 			c.MarkFlagsMutuallyExclusive("global", "local")
 		}
 		providersSetCmd.Flags().String("api-key", "", "API key for the provider (literal or $VAR — the latter expands at config-load time)")
@@ -394,8 +394,8 @@ func NewProvidersCmd() *cobra.Command {
 		providersSetCmd.Flags().String("peak-hours-message", "", "Custom text shown when a request is refused during the peak-hours window. Empty string clears it. Requires an existing --peak-hours window.")
 
 		for _, c := range []*cobra.Command{providersEnableCmd, providersDisableCmd, providersAddCmd} {
-			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.json). Default when neither --global nor --local is given.")
-			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json).")
+			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.ktav). Default when neither --global nor --local is given.")
+			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav).")
 			c.MarkFlagsMutuallyExclusive("global", "local")
 		}
 
