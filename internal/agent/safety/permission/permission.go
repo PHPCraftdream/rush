@@ -355,6 +355,7 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 		Description: opts.Description,
 		Action:      opts.Action,
 		Params:      opts.Params,
+		PolicyOwner: s.askOwner(opts.SessionID),
 	}
 
 	// Fork patch (concurrency): query the persistent-grant table directly

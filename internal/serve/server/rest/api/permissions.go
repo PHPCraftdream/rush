@@ -46,6 +46,8 @@ type APIPermissionRequest struct {
 type APIPermissionEvent struct {
 	Type    string               `json:"type"`
 	Request APIPermissionRequest `json:"request"`
+	// StreamSessionID is the registered session; Request.SessionID may be its sub-agent.
+	StreamSessionID string `json:"-"`
 }
 
 type APIPermissionTimer interface {
@@ -185,6 +187,13 @@ func (b *APIPermissionBroker) Register(runID, sessionID, tokenID string) error {
 
 // Release ends a run's registration and cancels its outstanding request timers.
 func (b *APIPermissionBroker) Release(runID string) {
+	var denied []permission.PermissionRequest
+	// Deferred first, so it runs after the unlock: a sub-agent may outlive the run.
+	defer func() {
+		for _, request := range denied {
+			b.service.Deny(request)
+		}
+	}()
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	r, ok := b.Registrations[runID]
@@ -199,6 +208,7 @@ func (b *APIPermissionBroker) Release(runID string) {
 			p.timer.Stop()
 			close(p.done)
 			delete(b.pending, id)
+			denied = append(denied, p.request)
 		}
 	}
 	for id, r := range b.decided {
@@ -218,8 +228,11 @@ func (b *APIPermissionBroker) Release(runID string) {
 func (b *APIPermissionBroker) accept(req permission.PermissionRequest) {
 	b.Mu.Lock()
 	runID, registered := b.bySession[req.SessionID]
+	if !registered {
+		runID = req.PolicyOwner // a sub-agent of a registered run
+	}
 	r, active := b.Registrations[runID]
-	if !registered || !active || b.stopped {
+	if !active || b.stopped {
 		b.Mu.Unlock()
 		return
 	}
@@ -240,7 +253,7 @@ func (b *APIPermissionBroker) accept(req permission.PermissionRequest) {
 	emit := b.emit
 	b.Mu.Unlock()
 	if emit != nil {
-		emit(APIPermissionEvent{Type: "permission_request", Request: p.public})
+		emit(APIPermissionEvent{Type: "permission_request", Request: p.public, StreamSessionID: r.sessionID})
 	}
 	go b.watch(p)
 }
@@ -321,7 +334,7 @@ func (b *APIPermissionBroker) Answer(id, tokenID, decision string, admin bool) e
 		b.Mu.Unlock()
 		return ErrAPIPermissionUnknown
 	}
-	if reg, active := b.Registrations[p.registration.runID]; !active || reg.sessionID != p.public.SessionID {
+	if reg, active := b.Registrations[p.registration.runID]; !active || reg != p.registration {
 		b.Mu.Unlock()
 		return ErrAPIPermissionUnknown
 	}
