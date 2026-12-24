@@ -8,6 +8,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: a `.env` file in the current directory can no longer set `RUSH_*`, `CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, proxy, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` or `NODE_TLS_REJECT_UNAUTHORIZED`; rush names the ignored ones on stderr. Breaking if you kept any of them there: set them in the environment.
+
+- Security: `agentic_fetch` refuses a `codex`, `gemini` or `qwen` model (the `fast` role or a web session's worker override), because their own shell and file tools never reach rush.
+
+- Fixed: for local `claude` models the context size now comes from the last request, not the sum over the run, so long turns no longer trigger needless compaction. Window trimming keeps the system prompt, also trims single-prompt runs by whole tool exchanges, and stays on for the rest of the turn.
+
+- Fixed: a long tool call of a CLI-provider model no longer ends the turn as "Stream stalled", and a Codex CLI reconnect notice no longer fails a turn that then completes.
+
+- Fixed: `rush run --on-finish` and `--verify "./script.sh"` no longer hang when a child process keeps the output open. A timeout now kills the whole process tree, and output left open after a normal exit is dropped after 5 seconds.
+
 - Security: the `agentic_fetch` sub-agent can now read only its own temporary directory; reads elsewhere are refused. Fixed: on a CLI-provider fast model it now has working `web_fetch` and `web_search` tools.
 
 - Breaking: `rush ping --json` and `ping-fast --json` now exit with the same codes as the text output: 1 on an error, 2 on a timeout, 3 on a degraded reply (they always exited 0 before). The JSON result is still written to stdout.
