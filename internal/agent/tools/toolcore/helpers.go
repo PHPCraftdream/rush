@@ -223,10 +223,18 @@ func normalizeForbiddenPath(p string) string {
 		abs = p
 	}
 	abs = filepath.Clean(abs)
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(abs)
+	if runtime.GOOS != "windows" {
+		return abs
 	}
-	return abs
+	// Trailing dots and spaces of a name are dropped, as in write_deny_paths.
+	volume := filepath.VolumeName(abs)
+	segs := strings.Split(abs[len(volume):], `\`)
+	for i, seg := range segs {
+		if name := strings.TrimRight(seg, ". "); name != "" {
+			segs[i] = name
+		}
+	}
+	return strings.ToLower(volume + strings.Join(segs, `\`))
 }
 
 // RenderTemplate renders a Go template with the given data.
