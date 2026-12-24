@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 
@@ -19,6 +20,20 @@ func (s *Store) AnyLockExists() bool {
 	})
 }
 
+// LockConfirmed reports a lock actually read. Unlike AnyLockExists, which
+// fails closed, a source that cannot be read does not count.
+func (s *Store) LockConfirmed() bool {
+	for _, path := range []string{s.port.GlobalDataPath(), s.workspacePath(), naturalWorkspaceSettingsPath(s.port.WorkingDir())} {
+		if path == "" {
+			continue
+		}
+		if hash, err := freshSettingsHash(path); err == nil && hash != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // VerifyModelsIntegrityAtLoad performs the one-time startup check. It never
 // fails Load and never writes anything; it only records the result.
 func (s *Store) VerifyModelsIntegrityAtLoad() {
@@ -31,7 +46,11 @@ func (s *Store) VerifyModelsIntegrityAtLoad() {
 		workingDir:     s.port.WorkingDir(),
 	}); err != nil {
 		s.port.SetModelsIntegrity(err)
-		slog.Warn("settings were changed outside rush", "error", err)
+		if errors.Is(err, cfgmodel.ErrProvidersEditedDirectly) {
+			slog.Warn("provider or MCP settings were changed outside rush")
+		} else {
+			slog.Warn("model settings were changed outside rush")
+		}
 	}
 }
 

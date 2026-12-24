@@ -436,13 +436,15 @@ func reloadModelsIntegrityMismatch(s *ConfigStore, docs []stableConfigDocument) 
 }
 
 // reloadSectionsMismatch reports a locked settings document whose providers
-// or mcp blocks no longer match their signature.
+// or mcp blocks no longer match their signature. A missing signature refuses
+// only under a confirmed lock: an unreadable file is not one.
 func reloadSectionsMismatch(s *ConfigStore, docs []stableConfigDocument) bool {
 	if !s.settings.AnyLockExists() {
 		return false
 	}
+	acceptUnsigned := !s.settings.LockConfirmed()
 	return slices.ContainsFunc(settingsDocumentsOf(s, docs), func(doc stableConfigDocument) bool {
-		return cfgmodel.SectionsIntegrityOf(doc.Data, false) != nil
+		return cfgmodel.SectionsIntegrityOf(doc.Data, acceptUnsigned) != nil
 	})
 }
 
