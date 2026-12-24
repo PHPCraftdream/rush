@@ -150,6 +150,20 @@ func CLIToolCeiling(ctx context.Context, turnTools []fantasy.AgentTool) ([]strin
 	return allowed, true
 }
 
+// SubAgentsBanned reports a call whose sub-agent ban (`--agents single` or a
+// spent depth limit) left the turn without the `agent` tool: a CLI's own
+// helpers must be off too.
+func SubAgentsBanned(ctx context.Context, turnTools []fantasy.AgentTool) bool {
+	opts := agentcall.CallOptionsFrom(ctx)
+	remaining, err := delegation.MaxAgentDepthFrom(ctx)
+	if err == nil && remaining != 0 && (opts == nil || !opts.DisableSubAgents) {
+		return false
+	}
+	return !slices.ContainsFunc(turnTools, func(tool fantasy.AgentTool) bool {
+		return tool.Info().Name == modelkit.AgentToolName
+	})
+}
+
 // Fresh-copy accessors over the moved tables (task #114: the root package
 // reads the data back through these; no mutable data is exported -- every
 // call returns a new slice/map the caller cannot use to mutate the table).

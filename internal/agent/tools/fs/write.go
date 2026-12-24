@@ -94,6 +94,12 @@ func NewMultiEditTool(
 			if err := validateEdits(params.Edits); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
+			if _, granted, err := toolcore.AuthorizeNetworkPath(ctx, permissions, workingDir, params.FilePath, MultiEditToolName, "write", call.ID,
+				MultiEditPermissionsParams{FilePath: params.FilePath}); err != nil {
+				return fantasy.ToolResponse{}, err
+			} else if !granted {
+				return toolcore.NewPermissionDeniedResponse(), nil
+			}
 
 			var response fantasy.ToolResponse
 			var err error
@@ -197,21 +203,22 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 	_, additions, removals := diff.GenerateDiff("", currentContent, strings.TrimPrefix(params.FilePath, edit.WorkingDir))
 
 	editsApplied := len(params.Edits) - len(failedEdits)
+	shown := toolcore.WriteTarget(edit.WorkingDir, params.FilePath)
 	var description string
 	if len(failedEdits) > 0 {
-		description = fmt.Sprintf("Create file %s with %d of %d edits (%d failed)", params.FilePath, editsApplied, len(params.Edits), len(failedEdits))
+		description = fmt.Sprintf("Create file %s with %d of %d edits (%d failed)", shown, editsApplied, len(params.Edits), len(failedEdits))
 	} else {
-		description = fmt.Sprintf("Create file %s with %d edits", params.FilePath, editsApplied)
+		description = fmt.Sprintf("Create file %s with %d edits", shown, editsApplied)
 	}
 	p, err := edit.Permissions.Request(edit.Ctx, permission.CreatePermissionRequest{
 		SessionID:   sessionID,
-		Path:        fsext.PathOrPrefix(params.FilePath, edit.WorkingDir),
+		Path:        fsext.PathOrPrefix(shown, edit.WorkingDir),
 		ToolCallID:  call.ID,
 		ToolName:    MultiEditToolName,
 		Action:      "write",
 		Description: description,
 		Params: MultiEditPermissionsParams{
-			FilePath:   params.FilePath,
+			FilePath:   shown,
 			OldContent: "",
 			NewContent: currentContent,
 		},
@@ -317,21 +324,22 @@ func ProcessMultiEditExistingFile(edit EditContext, params MultiEditParams, call
 	_, additions, removals := diff.GenerateDiff(oldContent, currentContent, strings.TrimPrefix(params.FilePath, edit.WorkingDir))
 
 	editsApplied := len(params.Edits) - len(failedEdits)
+	shown := toolcore.WriteTarget(edit.WorkingDir, params.FilePath)
 	var description string
 	if len(failedEdits) > 0 {
-		description = fmt.Sprintf("Apply %d of %d edits to file %s (%d failed)", editsApplied, len(params.Edits), params.FilePath, len(failedEdits))
+		description = fmt.Sprintf("Apply %d of %d edits to file %s (%d failed)", editsApplied, len(params.Edits), shown, len(failedEdits))
 	} else {
-		description = fmt.Sprintf("Apply %d edits to file %s", editsApplied, params.FilePath)
+		description = fmt.Sprintf("Apply %d edits to file %s", editsApplied, shown)
 	}
 	p, err := edit.Permissions.Request(edit.Ctx, permission.CreatePermissionRequest{
 		SessionID:   sessionID,
-		Path:        fsext.PathOrPrefix(params.FilePath, edit.WorkingDir),
+		Path:        fsext.PathOrPrefix(shown, edit.WorkingDir),
 		ToolCallID:  call.ID,
 		ToolName:    MultiEditToolName,
 		Action:      "write",
 		Description: description,
 		Params: MultiEditPermissionsParams{
-			FilePath:   params.FilePath,
+			FilePath:   shown,
 			OldContent: oldContent,
 			NewContent: currentContent,
 		},
@@ -448,6 +456,12 @@ func NewWriteTool(
 			if err := toolcore.CheckForbiddenWrite(filePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
+			if _, granted, err := toolcore.AuthorizeNetworkPath(ctx, permissions, workingDir, filePath, WriteToolName, "write", call.ID,
+				WritePermissionsParams{FilePath: filePath}); err != nil {
+				return fantasy.ToolResponse{}, err
+			} else if !granted {
+				return toolcore.NewPermissionDeniedResponse(), nil
+			}
 
 			fileInfo, err := os.Stat(filePath)
 			if err == nil {
@@ -498,17 +512,18 @@ func NewWriteTool(
 				strings.TrimPrefix(filePath, workingDir),
 			)
 
+			shown := toolcore.WriteTarget(workingDir, filePath)
 			p, err := permissions.Request(
 				ctx,
 				permission.CreatePermissionRequest{
 					SessionID:   sessionID,
-					Path:        fsext.PathOrPrefix(filePath, workingDir),
+					Path:        fsext.PathOrPrefix(shown, workingDir),
 					ToolCallID:  call.ID,
 					ToolName:    WriteToolName,
 					Action:      "write",
-					Description: fmt.Sprintf("Create file %s", filePath),
+					Description: fmt.Sprintf("Create file %s", shown),
 					Params: WritePermissionsParams{
-						FilePath:   filePath,
+						FilePath:   shown,
 						OldContent: oldContent,
 						NewContent: params.Content,
 					},

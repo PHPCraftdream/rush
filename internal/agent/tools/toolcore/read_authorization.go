@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -149,6 +150,11 @@ func AuthorizeWorkspaceRead(
 	if err != nil {
 		return nil, false, fmt.Errorf("error resolving working directory root: %w", err)
 	}
+	// A network target is asked about before anything below opens it.
+	asked, granted, err := AuthorizeNetworkPath(ctx, permissions, absWorkingDir, absPath, toolName, action, callID, params)
+	if err != nil || !granted {
+		return nil, false, err
+	}
 	canonicalPath, err := canonicalizeReadPath(ctx, absPath)
 	if err != nil {
 		return nil, false, fmt.Errorf("error resolving read path: %w", err)
@@ -187,20 +193,19 @@ func AuthorizeWorkspaceRead(
 	if PathWithin(canonicalWorkingDir, readPath) {
 		permissionPath = absPath
 	}
-	granted, err := permissions.Request(ctx, permission.CreatePermissionRequest{
-		SessionID:   sessionID,
-		ToolCallID:  callID,
-		ToolName:    toolName,
-		Action:      action,
-		Description: fmt.Sprintf("Read path outside working directory: %s", permissionPath),
-		Params:      params,
-		Path:        permissionPath,
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	if !granted {
-		return nil, false, nil
+	if !asked {
+		granted, err = permissions.Request(ctx, permission.CreatePermissionRequest{
+			SessionID:   sessionID,
+			ToolCallID:  callID,
+			ToolName:    toolName,
+			Action:      action,
+			Description: fmt.Sprintf("Read path outside working directory: %s", permissionPath),
+			Params:      params,
+			Path:        permissionPath,
+		})
+		if err != nil || !granted {
+			return nil, false, err
+		}
 	}
 	anchor, err := AnchorExternalPath(readPath)
 	if err != nil {
@@ -224,7 +229,7 @@ func CanonicalizePath(path string) (string, error) {
 	path = filepath.Clean(path)
 	var suffix []string
 	for {
-		resolved, err := filepath.EvalSymlinks(path)
+		resolved, err := fsext.EvalLinks(path)
 		if err == nil {
 			resolved, err = filepath.Abs(resolved)
 			if err != nil {
