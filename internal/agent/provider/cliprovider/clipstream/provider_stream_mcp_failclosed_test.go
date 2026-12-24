@@ -2,6 +2,8 @@ package clipstream
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -172,4 +175,131 @@ func TestStartStreamRunPolicyOnCLI(t *testing.T) {
 			}
 		})
 	}
+}
+
+type ceilingBridge struct{}
+
+func (ceilingBridge) Tools() []cliptool.BridgeTool {
+	return []cliptool.BridgeTool{{WireName: "Read", CanonicalName: "view", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+}
+
+func (ceilingBridge) Call(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	return fantasy.NewTextResponse("ok"), nil
+}
+
+type ceilingProxy struct{}
+
+func (ceilingProxy) ListTools() []cliptool.ExternalMCPTool {
+	return []cliptool.ExternalMCPTool{{ServerName: "srv", Name: "ext"}}
+}
+
+func (ceilingProxy) CallTool(context.Context, string, string, string) (string, error) {
+	return "", nil
+}
+
+// A CLI that keeps its own tools never starts under a tool ceiling, with or
+// without a pinned bridge.
+func TestStartStreamToolCeilingRefusesUnconfinableCLI(t *testing.T) {
+	for _, modelID := range []string{"cli-qwen", "cli-gemini-pro", "cli-codex-gpt-5-5"} {
+		for _, bridged := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s bridged=%t", modelID, bridged), func(t *testing.T) {
+				isolateHomeDir(t)
+				i := slices.IndexFunc(clipspec.All, func(s CLISpec) bool { return s.ModelID == modelID })
+				require.GreaterOrEqual(t, i, 0)
+				wd := t.TempDir()
+				require.NoError(t, os.MkdirAll(filepath.Join(wd, ".rush"), 0o755))
+				started := false
+				model := &cliModel{
+					spec: clipspec.All[i], workingDir: wd,
+					cliSessions: csync.NewMap[string, CLISessionEntry](),
+					streamProcess: func(bool, []string) procHandle {
+						started = true
+						return procHandle{stdout: strings.NewReader(""), kill: func() {}, wait: func() (string, error) { return "", nil }}
+					},
+				}
+				ctx := cliptool.WithToolPolicy(t.Context(), cliptool.ToolPolicy{Allowed: []string{"view"}, Constrained: true})
+				if bridged {
+					ctx = cliptool.WithToolBridge(ctx, ceilingBridge{})
+				}
+				_, err := model.StartStream(ctx, fantasy.Call{})
+				require.ErrorContains(t, err, "cannot enforce this invocation's restricted tool policy")
+				require.False(t, started, "the CLI process must not start")
+			})
+		}
+	}
+}
+
+// claude under the reviewer's ceiling: no shell, no write, no external MCP,
+// even with external servers configured.
+func TestStartStreamToolCeilingConfinesClaude(t *testing.T) {
+	isolateHomeDir(t)
+	i := slices.IndexFunc(clipspec.All, func(s CLISpec) bool { return s.ModelID == "cli-claude-sonnet" })
+	require.GreaterOrEqual(t, i, 0)
+	var args, served []string
+	var listErr error
+	model := &cliModel{
+		spec: clipspec.All[i], workingDir: t.TempDir(), mcpProxy: ceilingProxy{},
+		cliSessions: csync.NewMap[string, CLISessionEntry](),
+		streamProcess: func(_ bool, got []string) procHandle {
+			args = slices.Clone(got)
+			served, listErr = listConfiguredMCPTools(t.Context(), got)
+			return procHandle{stdout: strings.NewReader(""), kill: func() {}, wait: func() (string, error) { return "", nil }}
+		},
+	}
+	ctx := cliptool.WithToolPolicy(t.Context(), cliptool.ToolPolicy{Allowed: []string{"view", "glob", "grep"}, Constrained: true})
+	ctx = context.WithValue(ctx, NonInteractiveContextKey, true)
+
+	stream, err := model.StartStream(ctx, fantasy.Call{})
+	require.NoError(t, err)
+	stream.Stream()(func(fantasy.StreamPart) bool { return true })
+
+	require.NoError(t, listErr)
+	require.ElementsMatch(t, []string{"Read", "Glob", "Grep"}, served)
+	require.Contains(t, args, "--strict-mcp-config")
+	toolsAt := slices.Index(args, "--tools")
+	require.GreaterOrEqual(t, toolsAt, 0)
+	require.Empty(t, args[toolsAt+1], "no native tool")
+	allowedAt := slices.Index(args, "--allowedTools")
+	require.GreaterOrEqual(t, allowedAt, 0)
+	require.ElementsMatch(t, []string{"mcp__rush__Read", "mcp__rush__Glob", "mcp__rush__Grep"},
+		strings.Split(args[allowedAt+1], ","))
+}
+
+// listConfiguredMCPTools asks the server named by --mcp-config for its tools,
+// as the CLI would.
+func listConfiguredMCPTools(ctx context.Context, args []string) ([]string, error) {
+	at := slices.Index(args, "--mcp-config")
+	if at < 0 || at+1 >= len(args) {
+		return nil, errors.New("no --mcp-config argument")
+	}
+	raw, err := os.ReadFile(args[at+1])
+	if err != nil {
+		return nil, err
+	}
+	var cfg struct {
+		Servers map[string]struct {
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, err
+	}
+	server := cfg.Servers["rush"]
+	token := strings.TrimPrefix(server.Headers["Authorization"], "Bearer ")
+	client := mcp.NewClient(&mcp.Implementation{Name: "ceiling-test"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: server.URL + "?token=" + token}, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer session.Close()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, tool := range listed.Tools {
+		names = append(names, tool.Name)
+	}
+	return names, nil
 }

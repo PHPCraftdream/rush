@@ -760,3 +760,16 @@ func TestFolderScope_StripsAgenticFetchEvenWhenSubAgentsAllowed(t *testing.T) {
 	assert.Contains(t, names, modelkit.AgentToolName, "the agent delegation tool stays: the sub-agent inherits the same scoped context")
 	assert.Contains(t, names, "fs_read")
 }
+
+// options.disabled_tools also binds the tools layered on a worker sub-agent.
+func TestBuildTools_WorkerSubAgentRespectsDisabledTools(t *testing.T) {
+	env := testEnv(t)
+	coord := newWorkerToolTestCoordinator(t, env, true)
+	coord.cfg.Config().Options.DisabledTools = []string{tools.BashToolName}
+	coord.cfg.SetupAgents()
+
+	names := buildSubAgentToolNames(t, coord)
+
+	assert.NotContains(t, names, tools.BashToolName)
+	assert.Contains(t, names, tools.EditToolName, "the worker layering itself must stay active")
+}

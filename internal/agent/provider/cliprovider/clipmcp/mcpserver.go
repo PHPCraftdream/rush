@@ -96,11 +96,9 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 	if bridge == nil && perms != nil && sessionID == "" {
 		return nil, fmt.Errorf("cliprovider: MCP server requires a session ID when permissions are enabled")
 	}
-	if constrained && bridge == nil && mcpProxy != nil && len(mcpProxy.ListTools()) > 0 {
+	// A constrained call without a bridge registers no external tool.
+	if bridge == nil && policy.AllowsExternalMCP() && mcpProxy != nil && len(mcpProxy.ListTools()) > 0 {
 		return nil, errors.New("cliprovider: constrained external MCP tools are unavailable without a pinned bridge")
-	}
-	if constrained && bridge == nil && !mcpToolsCanBeScoped(mcpProxy) {
-		return nil, errors.New("cliprovider: unscoped MCP tools cannot be enabled for a constrained call")
 	}
 
 	if token == "" {
@@ -191,10 +189,6 @@ func trackToolCalls(srv *mcp.Server, tracker *clipspec.ToolTracker) {
 			return next(ctx, method, req)
 		}
 	})
-}
-
-func mcpToolsCanBeScoped(proxy ExternalMCPProxy) bool {
-	return proxy == nil || len(proxy.ListTools()) == 0
 }
 
 // registerMCPTools adds Rush native MCP tools. The constrained path includes
