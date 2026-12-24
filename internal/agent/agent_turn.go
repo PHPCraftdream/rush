@@ -388,6 +388,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// Heartbeat attribution: root run entry or inherited sub-agent root (design pt. 1/2).
 	hb := heartbeat.FromContext(ctx)
 	ctx = callbeat.WithHeartbeat(ctx, call.SessionID, heartbeat.PurposeTurn, callbeat.HbTurnRole(call, hb), callbeat.HbTurnSource(ctx, hb))
+	ctx = drainctl.WithCLIRunGuard(ctx, a.sessions, call) // a CLI turn is one step
 	// Compose this turn's activity-notify callback with any ancestor's (see
 	// withActivityNotify) BEFORE deriving genCtx, so every fantasy stream
 	// callback below — via bumpActivity -> notifyActivity(genCtx) — records

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,8 +38,11 @@ func runFailureScript(t *testing.T, name, lines, stderr string, code int, merged
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 	script := "printf '%s\\n' " + quote(lines) + "; printf '%s\\n' " + quote(stderr) + " >&2; exit " + fmt.Sprint(code)
 	parser := clipspec.ClaudePartParser
-	if name == "codex" {
+	switch name {
+	case "codex":
 		parser = clipspec.CodexPartParser
+	case "gemini":
+		parser = clipspec.GeminiPartParser
 	}
 	dir := t.TempDir()
 	scriptPath := filepath.Join(dir, "fake-cli.sh")
@@ -275,5 +279,166 @@ func TestCLIFailureCodexReconnect(t *testing.T) {
 		if got == nil || finish {
 			t.Fatalf("%s: finish=%v error=%v", name, finish, got)
 		}
+	}
+}
+
+// Revert-check: provider_failure.go: drop the "gemini" case of cliFailureText.
+func TestCLIFailureGemini(t *testing.T) {
+	const answer = `{"type":"message","role":"assistant","content":"ok","delta":true}` + "\n"
+	const success = `{"type":"result","status":"success"}`
+	got, finish := runFailureScript(t, "gemini", answer+`{"type":"result","status":"error","error":{"type":"ApiError","message":"backend exploded"}}`, "", 0, false)
+	if finish || got == nil || !strings.Contains(got.Error(), "backend exploded") {
+		t.Fatalf("result error: finish=%v error=%v", finish, got)
+	}
+	for _, severity := range []string{"warning", "error"} {
+		recovered := `{"type":"error","severity":"` + severity + `","message":"hiccup"}` + "\n"
+		got, finish = runFailureScript(t, "gemini", recovered+answer+success, "", 0, false)
+		if got != nil || !finish {
+			t.Fatalf("%s then success: finish=%v error=%v", severity, finish, got)
+		}
+	}
+	got, finish = runFailureScript(t, "gemini", answer+`{"type":"error","severity":"error","message":"gave up"}`, "", 0, false)
+	if finish || got == nil || !strings.Contains(got.Error(), "gave up") {
+		t.Fatalf("error without a result: finish=%v error=%v", finish, got)
+	}
+}
+
+// shellModel runs script as a claude CLI without the Rush bridge.
+func shellModel(t *testing.T, script string, merged bool) *cliModel {
+	t.Helper()
+	shell, err := resolveBinary("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &cliModel{workingDir: t.TempDir(), spec: CLISpec{
+		ModelID: "cli-claude", Binary: shell, AlwaysStdin: true, NoPTY: merged,
+		NewPartParser: clipspec.ClaudePartParser,
+		BuildArgs:     func(bool) []string { return []string{"-c", script} },
+	}}
+}
+
+const okEvents = `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}}` + "\n" +
+	`{"type":"result"}` + "\n"
+
+// Revert-check: provider_stream_session.go: read the output with a bufio.Scanner
+// capped at 4 MiB again.
+func TestStreamLineOverFourMiB(t *testing.T) {
+	payload := filepath.Join(t.TempDir(), "output.jsonl")
+	image := `{"type":"user","message":{"content":"` + strings.Repeat("A", 5*1024*1024) + `"}}` + "\n"
+	if err := os.WriteFile(payload, []byte(image+okEvents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, merged := range []bool{false, true} {
+		response, err := shellModel(t, "cat '"+filepath.ToSlash(payload)+"'", merged).Generate(context.Background(), fantasy.Call{})
+		if err != nil || response.Content.Text() != "ok" {
+			t.Fatalf("merged=%v: response=%+v error=%v", merged, response, err)
+		}
+	}
+}
+
+// Revert-check: merge_lines.go scanLines: drop the cut of a line over limit.
+func TestScanLinesCutsAnOversizedLine(t *testing.T) {
+	var got []string
+	input := "head" + strings.Repeat("x", 200*1024) + "\nnext\r\n\nlast"
+	if err := scanLines(strings.NewReader(input), 8, func(line []byte) { got = append(got, string(line)) }); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"headxxxx", "next", "", "last"}; !slices.Equal(got, want) {
+		t.Fatalf("lines = %.80q, want %q", got, want)
+	}
+}
+
+// Revert-check: provider_stream.go: yield Finish without checking the TextEnd
+// yield (the range loop then panics).
+func TestStreamStopsAtTextEnd(t *testing.T) {
+	payload := filepath.Join(t.TempDir(), "output.jsonl")
+	if err := os.WriteFile(payload, []byte(okEvents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := shellModel(t, "cat '"+filepath.ToSlash(payload)+"'", false).Stream(context.Background(), fantasy.Call{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ended bool
+	for part := range stream {
+		if part.Type == fantasy.StreamPartTypeTextEnd {
+			ended = true
+			break
+		}
+	}
+	if !ended {
+		t.Fatal("no TextEnd part")
+	}
+}
+
+// Revert-check: provider_stream.go: drop the banUnbridgedWebFetch call.
+func TestStreamBansWebFetchWithoutBridge(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	script := `printf '%s\n' "$0" "$@" > '` + filepath.ToSlash(argsFile) + `'; printf '%s\n' '{"type":"result"}'`
+	if _, err := shellModel(t, script, false).Generate(context.Background(), fantasy.Call{}); err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(args) != "--disallowedTools\nWebFetch\n" {
+		t.Fatalf("claude arguments = %q", args)
+	}
+}
+
+// guardedRun streams output through claude's spec under guard.
+func guardedRun(t *testing.T, guard clipspec.RunGuard, output string, waitErr error) (args []string, finish fantasy.StreamPart) {
+	t.Helper()
+	model := &cliModel{
+		spec: clipspec.ClaudeSpec("cli-claude-sonnet", "Claude", "sonnet", 1), workingDir: t.TempDir(),
+		streamProcess: func(_ bool, a []string) procHandle {
+			args = a
+			return procHandle{
+				stdout: strings.NewReader(output), kill: func() {},
+				wait: func() (string, error) { return "", waitErr },
+			}
+		},
+	}
+	stream, err := model.Stream(clipspec.WithRunGuard(context.Background(), guard), fantasy.Call{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for part := range stream {
+		switch part.Type {
+		case fantasy.StreamPartTypeError:
+			t.Fatalf("stream error: %v", part.Error)
+		case fantasy.StreamPartTypeFinish:
+			finish = part
+		}
+	}
+	return args, finish
+}
+
+// Revert-check: provider_stream.go: drop the guard.Line block (the killed
+// process then fails the stream).
+func TestStreamStopsOverMaxTokens(t *testing.T) {
+	output := `{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":70,"cache_read_input_tokens":20}}}}` + "\n" +
+		`{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":30}}}` + "\n"
+	_, finish := guardedRun(t, clipspec.RunGuard{MaxTokens: 100}, output, errors.New("killed"))
+	if finish.Usage.TotalTokens != 120 {
+		t.Fatalf("finish usage = %+v, want 120 tokens", finish.Usage)
+	}
+}
+
+// Revert-check: provider_stream.go: drop guard.Args.
+func TestStreamPassesBudgetToClaude(t *testing.T) {
+	args, _ := guardedRun(t, clipspec.RunGuard{BudgetUSD: 1.5}, `{"type":"result"}`+"\n", nil)
+	if i := slices.Index(args, "--max-budget-usd"); i < 0 || args[i+1] != "1.5000" {
+		t.Fatalf("claude arguments = %q", args)
+	}
+}
+
+// Revert-check: provider_failure.go: drop the error_max_budget_usd branch.
+func TestStreamBudgetStopFailsTheTurn(t *testing.T) {
+	script := `printf '%s\n' '{"type":"result","subtype":"error_max_budget_usd","is_error":false}'`
+	_, err := shellModel(t, script, false).Generate(context.Background(), fantasy.Call{})
+	if err == nil || !strings.Contains(err.Error(), "error_max_budget_usd") {
+		t.Fatalf("error = %v, want the spent cap", err)
 	}
 }
