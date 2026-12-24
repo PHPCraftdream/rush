@@ -271,6 +271,8 @@ func policyLeafExecution(tool fantasy.AgentTool) (fantasy.AgentTool, []string) {
 	// An armed tool enters the batch authority again: the leaf is what it arms.
 	case *BatchIngressTool:
 		return policyLeafExecution(t.AgentTool)
+	case *PrivateFetchIngressTool:
+		return policyLeafExecution(t.AgentTool)
 	case roleGuardTool:
 		leaf, layers := policyLeafExecution(t.AgentTool)
 		t.AgentTool = leaf

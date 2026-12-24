@@ -88,6 +88,9 @@ func NewSSRFGuardedClient(timeout time.Duration, allowPrivate bool) *http.Client
 	return toolcore.NewSSRFGuardedClient(timeout, allowPrivate)
 }
 
+// OutsideReadRefusal preserves the tools package API.
+func OutsideReadRefusal() permission.Service { return toolcore.OutsideReadRefusal() }
+
 // NewPermissionDeniedResponse preserves the tools package API while the implementation lives in toolcore.
 func NewPermissionDeniedResponse() fantasy.ToolResponse {
 	return toolcore.NewPermissionDeniedResponse()
