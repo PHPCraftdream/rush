@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -207,9 +208,8 @@ func TestRun_ForeignSessionIsRefusedOnEveryRunEntryPoint(t *testing.T) {
 }
 
 // TestRun_LinkedProcessRefusesForeignAndLegacyRows: the guard's workspace
-// comes from the config store and its home flag from the single source
-// config.WorkspaceHome(). Today that flag is true everywhere (until SD-D
-// #1143), so an agent whose config store names a real checkout is a HOME
+// and home flag both come from the config store. The flag is true for an
+// ordinary checkout, so an agent whose config store names a real checkout is a HOME
 // process with a non-empty workspace: a foreign row is refused, a legacy
 // unbound row is DRIVEN (it is this checkout's pre-WS-1 history), and a row
 // bound to its own workspace is driven. The genuinely shared-from-linked
@@ -251,7 +251,7 @@ func TestRun_LinkedProcessRefusesForeignAndLegacyRows(t *testing.T) {
 	})
 
 	t.Run("legacy row is driven by today's git-checkout process", func(t *testing.T) {
-		// No override: home comes from config.WorkspaceHome() == true, so the
+		// No override: the store's WorkspaceHome is true, so the
 		// legacy row (every pre-WS-1 row's shape) stays drivable.
 		svc := newWsSessionService(coresession.Session{ID: wsForeignSession}, nil)
 		a := newWsGuardAgent(dataDir, svc)
@@ -335,6 +335,54 @@ func TestRun_LinkedProcessRefusesForeignAndLegacyRows(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for Run to return")
 		}
+	})
+}
+
+// TestRun_HomeFlagBelongsToTheAgentsStore: two config stores in one process,
+// the main checkout's and a linked worktree's on the shared data directory.
+// Loading the second must not change what the first may drive.
+//
+// Revert-check: replacing `a.config.WorkspaceHome()` in processWorkspace with
+// `true` fails the linked sub-test; a process-wide last-Load-wins flag fails
+// the main one.
+func TestRun_HomeFlagBelongsToTheAgentsStore(t *testing.T) {
+	// Long paths: Windows runners hand out 8.3 temp names, git reports long ones.
+	mainRoot, err := filepath.EvalSymlinks(wsGitRepo(t))
+	require.NoError(t, err)
+	linked := filepath.Join(t.TempDir(), "linked")
+	for _, args := range [][]string{
+		{"-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "init"},
+		{"worktree", "add", "-q", linked, "-b", "linked"},
+	} {
+		cmd := platform.Command(t.Context(), "git", args...)
+		cmd.Dir = mainRoot
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "git %v: %s", args, out)
+	}
+	mainStore, err := config.Init(mainRoot, t.TempDir(), false)
+	require.NoError(t, err)
+	linkedStore, err := config.Init(linked, filepath.Join(mainRoot, ".rush"), false)
+	require.NoError(t, err)
+
+	t.Run("main checkout still drives its legacy row", func(t *testing.T) {
+		svc := newWsSessionService(coresession.Session{ID: wsForeignSession}, nil)
+		close(svc.release2)
+		a := newWsGuardAgent(t.TempDir(), svc)
+		a.config = mainStore
+
+		_, runErr := a.Run(context.Background(), SessionAgentCall{SessionID: wsForeignSession, Prompt: "p"})
+		require.Error(t, runErr)
+		assert.NotErrorIs(t, runErr, runq.ErrForeignWorkspace)
+	})
+
+	t.Run("linked worktree on the shared directory refuses it", func(t *testing.T) {
+		svc := newWsSessionService(coresession.Session{ID: wsForeignSession}, nil)
+		close(svc.release2)
+		a := newWsGuardAgent(t.TempDir(), svc)
+		a.config = linkedStore
+
+		_, runErr := a.Run(context.Background(), SessionAgentCall{SessionID: wsForeignSession, Prompt: "p"})
+		require.ErrorIs(t, runErr, runq.ErrForeignWorkspace)
 	})
 }
 
