@@ -140,7 +140,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if toolset.SubAgentsBanned(ctx, agentTools) {
 		ctx = cliprovider.WithoutNativeAgents(ctx)
 	}
-	ctx = cliprovider.WithTurnTools(ctx, agentTools)
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
 		ctx = cliprovider.WithWriteScoped(ctx)
 	}
@@ -158,6 +157,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	agentTools = toolwrap.WithProviderOptionsOnLast(agentTools, a.getCacheControlOptions())
 	fatalTools := &toolwrap.FatalToolCollector{}
 	agentTools = toolwrap.WithFatalToolErrors(agentTools, fatalTools)
+	ctx = cliprovider.WithTurnTools(ctx, agentTools) // the bridge runs these very objects
 
 	agent := fantasy.NewAgent(
 		providerStreamModel{LanguageModel: smartModel.Model, stall: stall},
