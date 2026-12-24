@@ -9,6 +9,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
@@ -127,6 +128,9 @@ type treeQuestionReader struct {
 }
 
 func (r treeQuestionReader) PendingChildQuestions(ctx context.Context, owner string) ([]sessionnotice.ChildQuestion, error) {
+	if _, calm := routed.CalmSession(ctx, r.trees, owner); calm {
+		return nil, nil
+	}
 	conns, release, err := r.trees.RouteRead(ctx, owner, treestore.Conns{Write: r.shared, Read: r.shared})
 	if err != nil {
 		return nil, err
