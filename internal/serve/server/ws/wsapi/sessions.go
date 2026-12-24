@@ -411,20 +411,16 @@ func handleListSessions(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		sessions = slices.DeleteFunc(sessions, func(s coresession.Session) bool { return !appOwnsSession(a, s) })
 	}
 	annotateSessionActivity(ctx, a, sessions)
-	c.Reply(msg.ID, wire.EventSessionsList, sessions, "")
-
-	// Correct any stale agent_busy and summarize_queued state in the replay
-	// buffer by sending the server's authoritative state for every session
-	// to this client only (not broadcast — other clients already have accurate
-	// live state).
+	// Turn state rides on the rows: two frames per session overflowed the
+	// client's send buffer and dropped live events with them.
 	if a.AgentCoordinator != nil {
-		for _, s := range sessions {
-			busy := a.AgentCoordinator.IsSessionBusy(s.ID)
-			queued := a.AgentCoordinator.SummarizeQueued(s.ID)
-			c.Reply("", wire.EventAgentBusy, wire.AgentBusyPayload{SessionID: s.ID, Busy: busy}, "")
-			c.Reply("", wire.EventSummarizeQueued, wire.SummarizeQueuedPayload{SessionID: s.ID, Queued: queued}, "")
+		for i := range sessions {
+			busy := a.AgentCoordinator.IsSessionBusy(sessions[i].ID)
+			queued := a.AgentCoordinator.SummarizeQueued(sessions[i].ID)
+			sessions[i].AgentBusy, sessions[i].SummarizeQueued = &busy, &queued
 		}
 	}
+	c.Reply(msg.ID, wire.EventSessionsList, sessions, "")
 }
 
 func handleRenameSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) {

@@ -707,6 +707,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		return result, streamErr
 	}
 	reissue := func(retry int) {
+		ts.accountAbandonedStep()
 		slog.Warn("re-issuing a cut provider step", "session_id", call.SessionID, "retry", retry)
 		// A stalled Stream re-enters fantasy from its initial Messages, not
 		// from responseMessages accumulated by earlier completed steps. Reload
@@ -740,7 +741,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		ts.markRetryStale()
 	}
 	err = drainctl.RunStallRetried(stall, func() error {
-		return ts.toolInput.Run(attempt, ts.discardCutToolCalls, func() { reissue(1) })
+		return ts.toolInput.Run(attempt, ts.discardCutStep, func() { reissue(1) })
 	}, reissue)
 	// Defensive: normally OnStepFinish stops the checkpoint ticker (via
 	// stopCheckpoint()) before its own final write. But if agent.Stream
@@ -759,6 +760,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	}
 	err = turnstep.NormalizeTurnError(err)
 	if err != nil {
+		ts.accountAbandonedStep()
 		return ts.handleStreamFailure(result, err, userMessageCreated)
 	}
 
