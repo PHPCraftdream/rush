@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
@@ -543,6 +544,26 @@ func TestWorktreeCommitBeforeCommitHooks(t *testing.T) {
 		require.ErrorContains(t, err, "options.worktree.before_commit[0].cmd")
 		require.Empty(t, wtcGit(t, lane, "diff", "--cached", "--name-only"))
 	})
+}
+
+// Fails if commit_cmd.go drops the CheckProjectConsent call. Not parallel:
+// the consent gate is process-wide.
+func TestWorktreeCommitProjectHookNeedsConsent(t *testing.T) {
+	t.Cleanup(config.SetProjectConsentRequired(true))
+	main, lane := wtcFixture(t)
+	wtcWrite(t, filepath.Join(lane, "a.txt"), "a2\n")
+	wtcWrite(t, filepath.Join(main, "rush.json"), `{"options":{"worktree":{"before_commit":`+
+		`[{"cmd":["git","config","--file","generated.txt","x.y","1"],"paths":["generated.txt"]}]}}}`)
+
+	_, _, err := runCommit(t, main, "task-a", "--paths", "a.txt", "-m", "with hook")
+	var refused *config.ProjectConsentError
+	require.ErrorAs(t, err, &refused)
+	require.NoFileExists(t, filepath.Join(lane, "generated.txt"))
+	require.Empty(t, wtcGit(t, lane, "diff", "--cached", "--name-only"))
+
+	require.NoError(t, config.ApproveProjectCommands(main, "", refused.Commands))
+	_, _, err = runCommit(t, main, "task-a", "--paths", "a.txt", "-m", "with hook")
+	require.NoError(t, err)
 }
 
 // wtcReadLaneFile reads a worktree file byte-exact.

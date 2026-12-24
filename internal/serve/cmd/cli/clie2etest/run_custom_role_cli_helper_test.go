@@ -56,6 +56,9 @@ func runCLIExecuteHelper(t *testing.T) {
 	}
 	// App setup can happen during Execute; establish the isolated logger first.
 	log.Setup("", false)
+	if err := cmdtest.TrustProject(args); err != nil {
+		t.Fatal(err)
+	}
 	os.Args = append([]string{"rush"}, args...)
 	cli.Execute()
 	os.Exit(0)
