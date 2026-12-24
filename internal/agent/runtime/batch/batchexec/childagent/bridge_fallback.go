@@ -3,6 +3,7 @@ package childagent
 import (
 	"context"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
@@ -16,8 +17,21 @@ type BridgeInvocation struct {
 	AgentDepthSet bool
 }
 
+// refusedBridge fails the CLI call: a nil bridge would hand the child the
+// legacy toolset instead of its pinned one.
+type refusedBridge struct{ err error }
+
+func (b refusedBridge) Refusal() error { return b.err }
+
+func (refusedBridge) Tools() []cliprovider.BridgeTool { return nil }
+
+func (b refusedBridge) Call(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	return fantasy.ToolResponse{}, b.err
+}
+
 // CoordinatorBridgeFallback resolves the registry and pin factory from one
-// provider. A nil factory means no coordinator binding is available.
+// provider. A nil factory means no coordinator binding is available; an error
+// yields a bridge that refuses the call.
 func CoordinatorBridgeFallback(
 	ctx context.Context,
 	invocationFrom func(context.Context) (BridgeInvocation, bool),
@@ -31,7 +45,10 @@ func CoordinatorBridgeFallback(
 		return nil
 	}
 	registry, pin, err := provider(inv)
-	if err != nil || pin == nil {
+	if err != nil {
+		return refusedBridge{err}
+	}
+	if pin == nil {
 		return nil
 	}
 	roleContract := agentcall.CloneRoleContractForCall(toolwrap.RoleContractFromContext(ctx))
@@ -40,7 +57,7 @@ func CoordinatorBridgeFallback(
 	}
 	bridge, err := NewCLIBridge(ctx, registry, pin(roleContract), nil)
 	if err != nil {
-		return nil
+		return refusedBridge{err}
 	}
 	return bridge
 }

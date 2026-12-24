@@ -842,3 +842,13 @@ func TestReadOwnerAnswerStatusIsOneSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, status.Delivered)
 }
+
+// Revert-check: return (nil, answered, nil) when the read fails.
+func TestPausedQuestionsReportsAFailedRead(t *testing.T) {
+	conn, ctx, root := localFixture(t)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, answered, err := pausedQuestions(cancelled, conn, root)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, answered)
+}

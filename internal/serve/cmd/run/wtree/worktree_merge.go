@@ -290,8 +290,12 @@ func wtMergeReal(
 		return mergeErr
 	}
 
-	conflicts := wtMergeConflictsFromStatus(ctx, targetPath)
+	conflicts, listErr := wtMergeConflictsFromStatus(ctx, targetPath)
 	if keepConflicts {
+		if listErr != nil {
+			return fmt.Errorf("merge conflicted and listing the conflicts failed: %w "+
+				"(the conflict in %s is still in place)", listErr, targetPath)
+		}
 		if len(conflicts) == 0 {
 			return mergeErr
 		}
@@ -331,6 +335,9 @@ func wtMergeReal(
 		return fmt.Errorf("merge conflicted and `git merge --abort` failed: %w "+
 			"(the conflict in %s is still in place)", abortErr, targetPath)
 	}
+	if listErr != nil {
+		return fmt.Errorf("merge conflicted (aborted), but listing the conflicts failed: %w", listErr)
+	}
 	return wtMergePrint(cmd, &worktreeMergeReport{
 		Slug: slug, LaneBranch: laneBranch, Target: into,
 		Result: "conflict", Files: []WorktreeMergeFile{}, Conflicts: conflicts,
@@ -341,10 +348,10 @@ func wtMergeReal(
 // conflicted merge into typed conflicts. ONLY unmerged codes count:
 // git also stages auto-merged files (porcelain "M "/"A " lines) during
 // a conflicted merge, and those are merged changes, not conflicts.
-func wtMergeConflictsFromStatus(ctx context.Context, targetPath string) []WorktreeMergeConflict {
+func wtMergeConflictsFromStatus(ctx context.Context, targetPath string) ([]WorktreeMergeConflict, error) {
 	out, err := GitIn(ctx, targetPath, "status", "--porcelain")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	unmergedKinds := map[string]string{
 		"AA": "add-add",
@@ -367,7 +374,7 @@ func wtMergeConflictsFromStatus(ctx context.Context, targetPath string) []Worktr
 		}
 		conflicts = append(conflicts, WorktreeMergeConflict{Path: path, Kind: kind})
 	}
-	return conflicts
+	return conflicts, nil
 }
 
 // wtMergeReportMerged prints the success report after a real merge.
@@ -378,7 +385,11 @@ func wtMergeReportMerged(
 	if err != nil {
 		return err
 	}
-	files := wtMergeNameStatus(ctx, targetPath, pre, head)
+	files, err := wtMergeNameStatus(ctx, targetPath, pre, head)
+	if err != nil {
+		return fmt.Errorf("merged %s into %s as %s, but listing the changed files failed: %w",
+			laneBranch, into, head, err)
+	}
 	report := worktreeMergeReport{
 		Slug: slug, LaneBranch: laneBranch, Target: into,
 		Result: "merged", MergeCommit: head,
@@ -388,10 +399,10 @@ func wtMergeReportMerged(
 }
 
 // wtMergeNameStatus returns the name-status list between two commits.
-func wtMergeNameStatus(ctx context.Context, dir, from, to string) []WorktreeMergeFile {
+func wtMergeNameStatus(ctx context.Context, dir, from, to string) ([]WorktreeMergeFile, error) {
 	out, err := GitIn(ctx, dir, "diff", "--name-status", from, to)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var files []WorktreeMergeFile
 	for _, line := range strings.Split(out, "\n") {
@@ -401,7 +412,7 @@ func wtMergeNameStatus(ctx context.Context, dir, from, to string) []WorktreeMerg
 		status, path, _ := strings.Cut(line, "\t")
 		files = append(files, WorktreeMergeFile{Path: path, Status: status})
 	}
-	return files
+	return files, nil
 }
 
 // wtMergeDryRun computes the merge outcome with git merge-tree
@@ -421,7 +432,11 @@ func wtMergeDryRun(
 		// same view a real merge would produce (diff pre..head).
 		lines := strings.Split(out, "\n")
 		if len(lines) > 0 && strings.TrimSpace(lines[0]) != "" {
-			report.Files = wtMergeNameStatus(ctx, targetPath, into, strings.TrimSpace(lines[0]))
+			files, listErr := wtMergeNameStatus(ctx, targetPath, into, strings.TrimSpace(lines[0]))
+			if listErr != nil {
+				return listErr
+			}
+			report.Files = files
 		}
 		return wtMergePrint(cmd, &report, asJSON, "")
 	}

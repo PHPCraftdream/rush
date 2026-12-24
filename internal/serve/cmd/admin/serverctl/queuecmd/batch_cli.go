@@ -672,6 +672,7 @@ type batchResumeResult struct {
 	Leaves         []batchRunLeafResult     `json:"leaves"`
 	Questions      []appbatch.LocalQuestion `json:"questions,omitempty"`
 	UnusedAnswers  []string                 `json:"unused_answers,omitempty"`
+	QuestionsError string                   `json:"questions_error,omitempty"`
 }
 
 // batchResumeError maps the typed appbatch resume refusal onto the command
@@ -739,6 +740,9 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 		Questions:      res.Questions,
 		UnusedAnswers:  res.UnusedAnswers,
 	}
+	if res.QuestionsErr != nil {
+		out.QuestionsError = res.QuestionsErr.Error()
+	}
 	if j, _ := cmd.Flags().GetBool("json"); j {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
 	}
@@ -752,6 +756,11 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 	}
 	for _, line := range batchShowQuestionLines(out.Questions) {
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", line); err != nil {
+			return err
+		}
+	}
+	if out.QuestionsError != "" {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "open questions could not be listed: %s\n", out.QuestionsError); err != nil {
 			return err
 		}
 	}

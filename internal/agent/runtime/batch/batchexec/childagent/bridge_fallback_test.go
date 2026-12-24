@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,12 +25,18 @@ func TestCoordinatorBridgeFallback(t *testing.T) {
 		require.Equal(t, inv, got)
 		return nil, nil, nil
 	}))
-	require.Nil(t, CoordinatorBridgeFallback(ctx, read, func(BridgeInvocation) (*toolwrap.PolicyLeafRegistry, func(*session.RoleContract) PinnedInvoke, error) {
+	// Revert-check: return nil on an error and the CLI gets the legacy tools.
+	noRegistry := errors.New("no registry")
+	refused := CoordinatorBridgeFallback(ctx, read, func(BridgeInvocation) (*toolwrap.PolicyLeafRegistry, func(*session.RoleContract) PinnedInvoke, error) {
 		return nil, func(*session.RoleContract) PinnedInvoke {
 			t.Fatal("registry error must stop before pinning")
 			return nil
-		}, errors.New("no registry")
-	}))
+		}, noRegistry
+	})
+	require.NotNil(t, refused)
+	require.Empty(t, refused.Tools())
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	require.ErrorIs(t, cliptool.RegisterBridgeTools(ctx, server, refused, cliptool.BridgeEmitters{}), noRegistry)
 
 	allowed := []string{"view"}
 	contract := &session.RoleContract{Tools: &allowed}

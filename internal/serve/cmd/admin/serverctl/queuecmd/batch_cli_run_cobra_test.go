@@ -656,6 +656,15 @@ func TestBatchResumePausedOutputAndExit6(t *testing.T) {
 	require.Equal(t, 6, qe.ExitCode())
 	require.Contains(t, qe.Error(), "answered and awaits resume")
 
+	// Revert-check: drop QuestionsError in renderBatchResume.
+	unread := res
+	unread.Questions, unread.QuestionsErr = nil, fmt.Errorf("store gone")
+	var uout bytes.Buffer
+	cmd.SetOut(&uout)
+	require.NoError(t, renderBatchResume(cmd, unread))
+	require.Contains(t, uout.String(), "open questions could not be listed: store gone")
+	cmd.SetOut(&out)
+
 	jsonCmd := NewBatchResumeCmd(nil)
 	require.NoError(t, jsonCmd.Flags().Set("json", "true"))
 	var jout bytes.Buffer

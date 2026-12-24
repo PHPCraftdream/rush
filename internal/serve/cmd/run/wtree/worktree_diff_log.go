@@ -106,7 +106,11 @@ func runWorktreeDiff(cmd *cobra.Command, args []string) error {
 	fmt.Fprint(out, outText)
 
 	if stat || nameOnly {
-		for _, untracked := range untrackedPaths(ctx, wtPath, paths) {
+		list, err := untrackedPaths(ctx, wtPath, paths)
+		if err != nil {
+			return fmt.Errorf("listing untracked files failed: %w", err)
+		}
+		for _, untracked := range list {
 			fmt.Fprintln(out, untracked)
 		}
 	}
@@ -116,7 +120,7 @@ func runWorktreeDiff(cmd *cobra.Command, args []string) error {
 // untrackedPaths lists the untracked paths of the worktree (optionally
 // restricted to paths), sorted, via a read-only porcelain status. The
 // rename/copy second-record skip follows the porcelain -z record shape.
-func untrackedPaths(ctx context.Context, wtPath string, paths []string) []string {
+func untrackedPaths(ctx context.Context, wtPath string, paths []string) ([]string, error) {
 	statusArgs := []string{
 		"-c", "core.quotepath=false", "status",
 		"--porcelain=v1", "-z", "--untracked-files=all",
@@ -127,7 +131,7 @@ func untrackedPaths(ctx context.Context, wtPath string, paths []string) []string
 	}
 	out, err := gitReadOnly(ctx, wtPath, statusArgs...)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var untracked []string
 	skipNext := false
@@ -148,7 +152,7 @@ func untrackedPaths(ctx context.Context, wtPath string, paths []string) []string
 		}
 	}
 	sort.Strings(untracked)
-	return untracked
+	return untracked, nil
 }
 
 var worktreeLogCmd = &cobra.Command{

@@ -92,6 +92,10 @@ type BridgeEmitters struct {
 }
 
 func RegisterBridgeTools(invocation context.Context, srv *mcp.Server, bridge ToolBridge, emitters BridgeEmitters) error {
+	// A bridge that could not be built fails the server start.
+	if refused, ok := bridge.(interface{ Refusal() error }); ok {
+		return fmt.Errorf("cliprovider: tool bridge refused: %w", refused.Refusal())
+	}
 	tools := bridge.Tools()
 	seen := make(map[string]bool, len(tools))
 	// Validate the whole advertisement before registering any callbacks.
