@@ -326,14 +326,15 @@ func pinnedSessionsOnly(sessions []core.Session, pin string) []core.Session {
 // method on Server: the composer (server.go) qualifies hub.NewGate directly.
 func ServeWSGate(s *Server, ctx context.Context) http.Handler {
 	return hub.NewGate(hub.GateOptions{
-		Hub:         s.hub,
-		Ctx:         ctx,
-		CheckOrigin: s.checkOrigin,
-		UIAuth:      s.uiAuth,
-		AllowAdmin:  s.policy.AllowAdmin,
-		OnIncoming:  func(ctx context.Context, c *Client, raw []byte) { handleIncoming(ctx, s, c, raw) },
-		BeforeWrite: beforeClientWrite,
-		Workers:     &s.wsWorkers,
+		Hub:              s.hub,
+		Ctx:              ctx,
+		CheckOrigin:      s.checkOrigin,
+		UIAuth:           s.uiAuth,
+		AllowAdmin:       s.policy.AllowAdmin,
+		AllowAutoApprove: s.policy.AllowAutoApprove,
+		OnIncoming:       func(ctx context.Context, c *Client, raw []byte) { handleIncoming(ctx, s, c, raw) },
+		BeforeWrite:      beforeClientWrite,
+		Workers:          &s.wsWorkers,
 	})
 }
 

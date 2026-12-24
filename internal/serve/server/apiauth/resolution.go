@@ -1,6 +1,7 @@
 package apiauth
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -115,13 +116,7 @@ func ResolvePinnedCommand(pin, command string, raw json.RawMessage) int {
 		return http.StatusForbidden
 	}
 	if rule.field != "" {
-		var payload map[string]json.RawMessage
-		if json.Unmarshal(raw, &payload) != nil {
-			return http.StatusNotFound
-		}
-		var target string
-		_ = json.Unmarshal(payload[rule.field], &target)
-		if target != pin {
+		if target, ok := payloadTarget(raw, rule.field); !ok || target != pin {
 			return http.StatusNotFound
 		}
 	}
@@ -129,6 +124,36 @@ func ResolvePinnedCommand(pin, command string, raw json.RawMessage) int {
 		return http.StatusForbidden
 	}
 	return 0
+}
+
+// payloadTarget reads the string under field. Handlers decode into structs,
+// which match keys case-insensitively and let the last one win, so any
+// case-variant or duplicate of field is refused.
+func payloadTarget(raw json.RawMessage, field string) (string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return "", false
+	}
+	target, found := "", false
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return "", false
+		}
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return "", false
+		}
+		name, _ := key.(string)
+		if !strings.EqualFold(name, field) {
+			continue
+		}
+		if found || name != field || json.Unmarshal(value, &target) != nil {
+			return "", false
+		}
+		found = true
+	}
+	return target, found
 }
 
 var restSessionResolution = map[string]sessionResolution{

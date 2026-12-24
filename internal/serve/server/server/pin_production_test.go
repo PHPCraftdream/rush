@@ -192,8 +192,21 @@ func TestPinnedWSCommandsConfinementThroughProductionListener(t *testing.T) {
 		require.Equal(t, EventError, reply.Type, command)
 		require.Equal(t, "forbidden: pinned-token", reply.Error, command)
 	}
-	for _, id := range []string{f.own.ID, f.other.ID} {
-		_, err := f.app.Sessions.Get(t.Context(), id)
+	// Handlers match keys case-insensitively: the pin check must not be
+	// satisfied by one spelling while the handler acts on another.
+	for name, keys := range map[string]string{
+		"case variant":      `"sessionID":"` + f.own.ID + `","SessionID":"` + f.other.ID + `"`,
+		"unicode fold":      `"sessionID":"` + f.own.ID + `","\u017fessionID":"` + f.other.ID + `"`,
+		"duplicate own":     `"sessionID":"` + f.other.ID + `","sessionID":"` + f.own.ID + `"`,
+		"duplicate foreign": `"sessionID":"` + f.own.ID + `","sessionID":"` + f.other.ID + `"`,
+	} {
+		reply, _ := exchange(t, conn, WSMessage{ID: name, Type: CmdRenameSession, Payload: json.RawMessage(`{` + keys + `,"title":"hijacked"}`)})
+		require.Equal(t, EventError, reply.Type, name)
+		require.Equal(t, "not found", reply.Error, name)
+	}
+	for _, want := range []session.Session{f.own, f.other} {
+		got, err := f.app.Sessions.Get(t.Context(), want.ID)
 		require.NoError(t, err, "a refused command changed a session")
+		require.Equal(t, want.Title, got.Title, "a refused command renamed a session")
 	}
 }

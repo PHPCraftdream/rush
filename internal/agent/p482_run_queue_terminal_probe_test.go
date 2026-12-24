@@ -2,7 +2,6 @@ package agent
 
 import (
 	"encoding/json"
-	"math"
 	"testing"
 	"time"
 
@@ -65,27 +64,12 @@ func TestRunQueueTerminalProbe_PendingEmptyIsNotTerminal(t *testing.T) {
 		"after terminal-fail the row is gone from both states")
 }
 
-// entryQueuedAnywhere mirrors the wait predicate used by
-// TestReleaseGate_9_DoubleFailureNoDuplicate: an entry counts as still queued
-// while it is pending OR leased. math.MaxInt64 as the staleness cutoff turns
-// ListStaleLeasedRunQueueEntries into "every leased entry".
+// entryQueuedAnywhere is the wait predicate of the queue pump tests: the row
+// still exists, pending or leased. One query on purpose: listing pending rows
+// and then leased ones misses a row that moves back to pending in between.
 func entryQueuedAnywhere(t *testing.T, env fakeEnv, entryID string) bool {
 	t.Helper()
-	ctx := t.Context()
-
-	pending, err := env.sessions.ListPendingRunQueueEntries(ctx)
+	entry, err := env.sessions.GetRunQueueEntry(t.Context(), entryID)
 	require.NoError(t, err)
-	for _, e := range pending {
-		if e.ID == entryID {
-			return true
-		}
-	}
-	leased, err := env.sessions.ListStaleLeasedRunQueueEntries(ctx, math.MaxInt64)
-	require.NoError(t, err)
-	for _, e := range leased {
-		if e.ID == entryID {
-			return true
-		}
-	}
-	return false
+	return entry != nil
 }
