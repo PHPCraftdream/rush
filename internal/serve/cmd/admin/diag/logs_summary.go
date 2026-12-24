@@ -13,6 +13,7 @@ package diag
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -175,11 +176,13 @@ func parseLogLine(line string) (logEntry, bool) {
 	entry.Msg, _ = raw["msg"].(string)
 	for k, v := range raw {
 		switch k {
-		case "time", "level", "msg", "source":
-			// The call site is noise here: the level and msg carry the
-			// event, and a nested source object does not read well as a
-			// "key=value" field.
+		case "time", "level", "msg":
 			continue
+		case "source":
+			// The call site is noise here; a string "source" is a field.
+			if _, callSite := v.(map[string]any); callSite {
+				continue
+			}
 		}
 		entry.Fields = append(entry.Fields, fmt.Sprintf("%s=%v", k, v))
 	}
@@ -256,8 +259,9 @@ func (a *logAccumulator) addStart(entry logEntry) {
 		Command:   logFieldValue(entry.Fields, "command"),
 		Version:   logFieldValue(entry.Fields, "version"),
 		Workspace: logFieldValue(entry.Fields, "ws"),
-		Session:   logFieldValue(entry.Fields, "session"),
-		DataDir:   logFieldValue(entry.Fields, "data_dir"),
+		// "session" is what older lines say.
+		Session: cmp.Or(logFieldValue(entry.Fields, "session_id"), logFieldValue(entry.Fields, "session")),
+		DataDir: logFieldValue(entry.Fields, "data_dir"),
 	})
 }
 

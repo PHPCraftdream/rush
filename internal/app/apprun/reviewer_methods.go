@@ -392,7 +392,7 @@ func (s *RunLoop) finish(runErr error) (*review.RunResult, error) {
 		}
 		if isCanceled {
 			slog.Debug("Non-interactive: agent processing cancelled", "session_id", s.sess.ID)
-			*s.hookExitReason = "cancelled"
+			*s.hookExitReason = "canceled"
 			return nil, review.CancelledRunError(runErr, s.finalReason, s.finalErrTitle, s.finalErrDetails)
 		}
 		*s.hookExitReason = "error"
