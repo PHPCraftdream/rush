@@ -23,8 +23,9 @@ var sessionsKillCmd = &cobra.Command{
 	Short: "Kill the process holding a session's lock and remove the lock file",
 	Long: `Force-release a session that is stuck behind a live or orphan
 rush process. Reads the holder PID from .rush/locks/session-<id>.lock,
-forcibly kills it (SIGKILL on POSIX, taskkill /F /T on Windows so the
-whole subprocess tree dies), waits for the OS to release the file
+kills it (on POSIX SIGTERM, so rush can stop the agent's commands, then
+SIGKILL after 2s; taskkill /F /T on Windows so the whole subprocess tree
+dies), waits for the OS to release the file
 handle, then removes the lock file.
 
 Use this when:
