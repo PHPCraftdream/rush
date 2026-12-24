@@ -17,6 +17,9 @@ import (
 
 const stillActive = 259
 
+// The temp directory is per user on Windows.
+func ownedByOtherUser(string, int) bool { return false }
+
 type windowsProcessValue struct {
 	user   uint64
 	kernel uint64

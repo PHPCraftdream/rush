@@ -38,10 +38,10 @@ const BIN_NAME = process.platform === 'win32' ? 'rush.exe' : 'rush';
 
 let failures = 0;
 
-function section(name, fn) {
+async function section(name, fn) {
   process.stdout.write('--- ' + name + ' ---\n');
   try {
-    fn();
+    await fn();
     process.stdout.write('PASS: ' + name + '\n');
   } catch (err) {
     failures++;
@@ -91,14 +91,15 @@ function makeFixture(prefix, opts) {
   return { root, nodeModules, pkgDir, binPath, cacheDir };
 }
 
-class LauncherExit extends Error {
-  constructor(code) {
-    super('launcher exited');
-    this.code = code;
-  }
-}
-
+// Resolves with the launcher's exit code. The launcher runs synchronously up to
+// its spawn, so hooks may start a nested launcher and await it later.
 function runLauncherInVm(fixture, hooks) {
+  let resolveExit;
+  let rejectExit;
+  const exited = new Promise((resolve, reject) => {
+    resolveExit = resolve;
+    rejectExit = reject;
+  });
   hooks = typeof hooks === 'function' ? { beforeSpawn: hooks } : (hooks || {});
   const source = fs.readFileSync(RUSH_JS, 'utf8');
   const realRequire = require;
@@ -106,10 +107,16 @@ function runLauncherInVm(fixture, hooks) {
     if (request === 'node:child_process') {
       const childProcess = realRequire(request);
       return Object.assign({}, childProcess, {
-        spawnSync(...args) {
-          if (hooks.beforeSpawn) hooks.beforeSpawn(args[0]);
-          if (hooks.captureExecution) hooks.captureExecution(args[0]);
-          return childProcess.spawnSync(...args);
+        spawn(...args) {
+          try {
+            if (hooks.beforeSpawn) hooks.beforeSpawn(args[0]);
+            if (hooks.captureExecution) hooks.captureExecution(args[0]);
+          } catch (err) {
+            // The launcher catches spawn errors; keep the assertion visible.
+            rejectExit(err);
+            throw err;
+          }
+          return childProcess.spawn(...args);
         },
       });
     }
@@ -163,7 +170,10 @@ function runLauncherInVm(fixture, hooks) {
       return process.kill(pid, signal);
     };
   }
-  launchProcess.exit = (code) => { throw new LauncherExit(code); };
+  // Keep the launcher's signal listeners off the real test process.
+  launchProcess.on = () => launchProcess;
+  launchProcess.removeListener = () => launchProcess;
+  launchProcess.exit = (code) => { resolveExit(code); };
 
   try {
     vm.runInNewContext(source, {
@@ -172,10 +182,9 @@ function runLauncherInVm(fixture, hooks) {
       require: launchRequire,
     }, { filename: RUSH_JS });
   } catch (err) {
-    if (!(err instanceof LauncherExit)) throw err;
-    return err.code;
+    rejectExit(err);
   }
-  throw new Error('launcher returned without calling process.exit');
+  return exited;
 }
 
 // Runs rush.js as a child process against a fixture. Returns the spawnSync
@@ -474,20 +483,21 @@ async function testConcurrentFirstLaunch() {
 // 4. Eviction before pin: an older cache key may disappear before linking,
 //    so the launcher must recover by copying the installed executable.
 // ---------------------------------------------------------------------
-function testConcurrentDifferentBuildLaunches() {
+async function testConcurrentDifferentBuildLaunches() {
   const fxA = makeFixture('rush-live-a', { realBinary: true });
   const fxB = makeFixture('rush-live-b', { realBinary: true, binSuffix: 'build-b' });
   try {
     fxB.cacheDir = fxA.cacheDir;
 
-    const nestedExitCodes = [];
+    const nested = [];
     let evictedKey;
-    const exitA = runLauncherInVm(fxA, {
+    const exitA = await runLauncherInVm(fxA, {
       beforePin: () => {
         evictedKey = listCacheDirs(path.join(fxA.cacheDir, 'rush', 'bin'))[0];
-        nestedExitCodes.push(runLauncherInVm(fxB));
+        nested.push(runLauncherInVm(fxB));
       },
     });
+    const nestedExitCodes = await Promise.all(nested);
 
     assert.deepStrictEqual(
       nestedExitCodes,
@@ -518,7 +528,7 @@ function testConcurrentDifferentBuildLaunches() {
   }
 }
 
-function testAbandonedLaunchDirectorySweep() {
+async function testAbandonedLaunchDirectorySweep() {
   const fx = makeFixture('rush-launch-sweep', { realBinary: true });
   try {
     const binCacheDir = path.join(fx.cacheDir, 'rush', 'bin');
@@ -531,13 +541,21 @@ function testAbandonedLaunchDirectorySweep() {
     fs.writeFileSync(path.join(liveDir, BIN_NAME), 'in-use');
     const staleTime = new Date(Date.now() - 25 * 60 * 60 * 1000);
     fs.utimesSync(liveDir, staleTime, staleTime);
+    // Cache staging directories left by an interrupted copy.
+    const deadStaging = path.join(binCacheDir, '.tmp-2147483647-dead');
+    const liveStaging = path.join(binCacheDir, '.tmp-' + process.pid + '-live');
+    fs.mkdirSync(deadStaging);
+    fs.writeFileSync(path.join(deadStaging, BIN_NAME), 'partial');
+    fs.mkdirSync(liveStaging);
 
     let launchPath;
     const deadPid = 2147483647;
-    const exitCode = runLauncherInVm(fx, {
+    const exitCode = await runLauncherInVm(fx, {
       deadPid,
       onLink: (target) => { launchPath = target; },
       beforeSpawn: () => {
+        assert.ok(!fs.existsSync(deadStaging), 'abandoned staging directory was not swept');
+        assert.ok(fs.existsSync(liveStaging), 'staging directory of a live process was swept');
         assert.ok(!fs.existsSync(deadDir), 'abandoned launch directory was not swept');
         assert.ok(fs.existsSync(liveDir), 'directory owned by a live process was swept');
         assert.ok(Date.now() - fs.statSync(liveDir).mtimeMs > 24 * 60 * 60 * 1000, 'live stale directory timestamp was unexpectedly refreshed');
@@ -553,18 +571,18 @@ function testAbandonedLaunchDirectorySweep() {
   }
 }
 
-function testWarmCacheLaunchDoesNotCopy() {
+async function testWarmCacheLaunchDoesNotCopy() {
   const fx = makeFixture('rush-warm-cache', { realBinary: true });
   try {
     let firstCopy = false;
-    const firstExit = runLauncherInVm(fx, {
+    const firstExit = await runLauncherInVm(fx, {
       beforeSourceCopy: () => { firstCopy = true; },
     });
     assert.strictEqual(firstExit, 0, 'first launch failed');
     assert.strictEqual(firstCopy, true, 'first cold-cache launch did not copy the installed binary');
 
     let secondCopy = false;
-    const secondExit = runLauncherInVm(fx, {
+    const secondExit = await runLauncherInVm(fx, {
       beforeSourceCopy: () => { secondCopy = true; },
     });
     assert.strictEqual(secondExit, 0, 'second launch failed');
@@ -574,7 +592,7 @@ function testWarmCacheLaunchDoesNotCopy() {
   }
 }
 
-function testCopyReplacementUsesPublishedHash() {
+async function testCopyReplacementUsesPublishedHash() {
   const fx = makeFixture('rush-copy-replacement', { realBinary: true });
   try {
     let replacementApplied = false;
@@ -607,8 +625,8 @@ function testCopyReplacementUsesPublishedHash() {
       },
     });
 
-    assert.strictEqual(launch(), 0, 'first launch failed after source replacement');
-    assert.strictEqual(launch(), 0, 'repeat launch failed for the genuine replacement build');
+    assert.strictEqual(await launch(), 0, 'first launch failed after source replacement');
+    assert.strictEqual(await launch(), 0, 'repeat launch failed for the genuine replacement build');
     assert.strictEqual(replacementApplied, true, 'source-copy hook did not replace the installed build');
     assert.strictEqual(executedBytes.length, 2, 'both launches should reach the executable');
     for (const bytes of executedBytes) {
@@ -620,10 +638,10 @@ function testCopyReplacementUsesPublishedHash() {
   }
 }
 
-function testHardlinkFallback() {
+async function testHardlinkFallback() {
   const fx = makeFixture('rush-link-fallback', { realBinary: true });
   try {
-    const exitCode = runLauncherInVm(fx, {
+    const exitCode = await runLauncherInVm(fx, {
       failLink: true,
       beforePin: () => fs.writeFileSync(fx.binPath, 'replaced-after-cache-publish'),
     });
@@ -641,20 +659,21 @@ function testHardlinkFallback() {
   }
 }
 
-function testHardlinkPinSurvivesEviction() {
+async function testHardlinkPinSurvivesEviction() {
   const fxA = makeFixture('rush-pinned-a', { realBinary: true });
   const fxB = makeFixture('rush-pinned-b', { realBinary: true, binSuffix: 'build-b' });
   try {
     fxB.cacheDir = fxA.cacheDir;
 
-    const nestedExitCodes = [];
+    const nested = [];
     let evictedKey;
-    const exitA = runLauncherInVm(fxA, {
+    const exitA = await runLauncherInVm(fxA, {
       beforeSpawn: () => {
         evictedKey = listCacheDirs(path.join(fxA.cacheDir, 'rush', 'bin'))[0];
-        nestedExitCodes.push(runLauncherInVm(fxB));
+        nested.push(runLauncherInVm(fxB));
       },
     });
+    const nestedExitCodes = await Promise.all(nested);
 
     assert.deepStrictEqual(nestedExitCodes, [0], 'newer build failed during cache eviction');
     assert.strictEqual(exitA, 0, 'hardlinked older build failed after cache eviction');
@@ -728,10 +747,54 @@ function testCacheUnavailableFallback() {
   }
 }
 
+// ---------------------------------------------------------------------
+// A caller that signals only the wrapper's PID must reach rush (Unix).
+// ---------------------------------------------------------------------
+async function testSignalIsForwarded() {
+  if (process.platform === 'win32') return;
+  const fx = makeFixture('rush-signal', { realBinary: true });
+  try {
+    fs.writeFileSync(
+      fx.binPath,
+      '#!/usr/bin/env node\n' +
+        "const fs = require('node:fs');\n" +
+        "process.on('SIGTERM', () => { fs.writeFileSync(process.env.SIGNAL_MARKER, 'SIGTERM'); process.exit(43); });\n" +
+        "process.stdout.write('ready\\n');\n" +
+        'setTimeout(() => process.exit(0), 10000);\n',
+    );
+    fs.chmodSync(fx.binPath, 0o755);
+    const marker = path.join(fx.root, 'signal-marker');
+    const env = Object.assign({}, process.env, {
+      NODE_PATH: fx.nodeModules,
+      RUSH_BIN_CACHE: fx.cacheDir,
+      SIGNAL_MARKER: marker,
+    });
+    const wrapper = spawn(process.execPath, [RUSH_JS], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+    let stdout = '';
+    let signalled = false;
+    const code = await new Promise((resolve, reject) => {
+      wrapper.on('error', reject);
+      wrapper.stdout.on('data', (data) => {
+        stdout += data;
+        if (!signalled && stdout.includes('ready')) {
+          signalled = true;
+          wrapper.kill('SIGTERM');
+        }
+      });
+      wrapper.on('close', (status) => resolve(status));
+    });
+    assert.ok(signalled, 'the fixture binary never started: ' + stdout);
+    assert.ok(fs.existsSync(marker), 'SIGTERM sent to the wrapper did not reach the binary');
+    assert.strictEqual(code, 43, "wrapper did not exit with the binary's status");
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  }
+}
+
 (async () => {
-  section('0. content-hash regression (same size+mtime, swapped content)', testContentHashCatchesSameSizeSameMtimeSwap);
-  section('1. key regression (size/mtime change without version bump)', testKeyRegression);
-  section('2. cache reuse (no re-copy on unchanged binary)', testCacheReuse);
+  await section('0. content-hash regression (same size+mtime, swapped content)', testContentHashCatchesSameSizeSameMtimeSwap);
+  await section('1. key regression (size/mtime change without version bump)', testKeyRegression);
+  await section('2. cache reuse (no re-copy on unchanged binary)', testCacheReuse);
   await (async () => {
     process.stdout.write('--- 3. concurrent first-launch race ---\n');
     try {
@@ -743,13 +806,14 @@ function testCacheUnavailableFallback() {
       process.stdout.write((err && err.stack ? err.stack : String(err)) + '\n');
     }
   })();
-  section('4. concurrent different-build launch', testConcurrentDifferentBuildLaunches);
-  section('5. abandoned launch directory sweep and basename', testAbandonedLaunchDirectorySweep);
-  section('6. warm-cache launch does not copy installed binary', testWarmCacheLaunchDoesNotCopy);
-  section('7. copy replacement uses published-byte hash', testCopyReplacementUsesPublishedHash);
-  section('8. hardlink fallback', testHardlinkFallback);
-  section('9. hardlink pin survives eviction', testHardlinkPinSurvivesEviction);
-  section('10. fallback when cache is unavailable', testCacheUnavailableFallback);
+  await section('4. concurrent different-build launch', testConcurrentDifferentBuildLaunches);
+  await section('5. abandoned launch directory sweep and basename', testAbandonedLaunchDirectorySweep);
+  await section('6. warm-cache launch does not copy installed binary', testWarmCacheLaunchDoesNotCopy);
+  await section('7. copy replacement uses published-byte hash', testCopyReplacementUsesPublishedHash);
+  await section('8. hardlink fallback', testHardlinkFallback);
+  await section('9. hardlink pin survives eviction', testHardlinkPinSurvivesEviction);
+  await section('10. fallback when cache is unavailable', testCacheUnavailableFallback);
+  await section('11. signal forwarding', testSignalIsForwarded);
 
   if (failures > 0) {
     process.stderr.write('\n' + failures + ' section(s) FAILED\n');
