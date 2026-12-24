@@ -1,4 +1,5 @@
 import type { ChangeEvent, MouseEvent } from "react";
+import { dialogProps } from "../../../shared/dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import { wsRequest } from "../../../../backend";
 import { SystemPromptFetch } from "./SystemPromptFetch";
@@ -181,6 +182,7 @@ export class SystemPromptModal extends AntiHookComponent<ISystemPromptModalProps
         onClick={this.props.onClose}
       >
         <div
+          {...dialogProps("System prompt")}
           className={
             "bg-canvas border border-surface rounded-2xl shadow-xl flex flex-col w-full max-w-3xl mx-4 max-h-[85vh]"
           }

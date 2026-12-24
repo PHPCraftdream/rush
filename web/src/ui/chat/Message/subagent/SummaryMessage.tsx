@@ -11,6 +11,7 @@ import { EditForm } from "../../../shared/edit/EditForm";
 import { EffortBadge } from "../badges/EffortBadge";
 import { MD_REMARK } from "../../../shared/markdown/mdRemarkPlugins";
 import { MD_REHYPE } from "../../../shared/markdown/mdRehypePlugins";
+import { MD_COMPONENTS } from "../../../shared/markdown/mdComponents";
 import { watchCollapseAllSignal } from "../../../shared/watchCollapseAllSignal";
 import { extractText } from "../content/extractText";
 import { isTerminallyFinished } from "../states/isTerminallyFinished";
@@ -123,7 +124,9 @@ export class SummaryMessage extends AntiHookComponent<ISummaryMessageProps, ISum
               </div>
             ) : text ? (
               <div className="summary-body md">
-                <ReactMarkdown remarkPlugins={MD_REMARK} rehypePlugins={MD_REHYPE}>{text}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={MD_REMARK} rehypePlugins={MD_REHYPE} components={MD_COMPONENTS}>
+                  {text}
+                </ReactMarkdown>
               </div>
             ) : null)}
           </div>

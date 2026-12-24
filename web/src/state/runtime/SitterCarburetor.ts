@@ -18,6 +18,9 @@ export interface ISitterState {
 /** localStorage key under which a running sitter survives a page reload. */
 const LS_KEY = "rushSitter";
 
+/** localStorage key prefix of the last nudge, shared by the tabs watching a session. */
+const NUDGE_KEY = "rushSitterNudge:";
+
 /**
  * Replaces the status in the draft.
  *
@@ -34,6 +37,20 @@ export class SitterCarburetor extends Carburetor<ISitterState> {
   public static readSaved(): { sessionID?: string; intervalMin?: number } | null {
     const raw = localStorage.getItem(LS_KEY);
     return raw ? (JSON.parse(raw) as { sessionID?: string; intervalMin?: number }) : null;
+  }
+
+  /**
+   * Takes the nudge of this interval, unless another tab already sent one.
+   *
+   * @param sessionID - the watched session
+   * @param windowMs - how long one nudge counts for
+   */
+  public static claimNudge(sessionID: string, windowMs: number): boolean {
+    const key = NUDGE_KEY + sessionID;
+    const last = Number(localStorage.getItem(key));
+    if (Date.now() - last < windowMs) return false;
+    localStorage.setItem(key, String(Date.now()));
+    return true;
   }
 
   /** Forgets the saved sitter. */

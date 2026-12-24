@@ -1,5 +1,6 @@
 import { createRef } from "react";
 import type { MouseEvent } from "react";
+import { dialogProps } from "./dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import { AlertTriangle, Trash2, X } from "lucide-react";
 
@@ -112,6 +113,7 @@ export class ConfirmDialog extends AntiHookComponent<Props> {
         onClick={this.onOverlayClick}
       >
         <div
+          {...dialogProps(title)}
           data-test-id="confirm-dialog"
           className="modal-panel w-full max-w-sm overflow-hidden chat-font"
           onClick={this.stopPropagation}

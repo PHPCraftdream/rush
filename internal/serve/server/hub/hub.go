@@ -185,6 +185,7 @@ func (h *Hub) Run(ctx context.Context) {
 			}
 			// Then replay buffered events, applying the same per-client filter
 			// as live delivery so retained sensitive state cannot leak.
+			var replay [][]byte
 			h.buffer.forEach(func(msg []byte) {
 				meta := newLazyMeta(msg)
 				if c.auth != nil {
@@ -193,12 +194,17 @@ func (h *Hub) Run(ctx context.Context) {
 						return
 					}
 				}
+				replay = append(replay, msg)
+			})
+			// Drop the oldest, not the newest; keep 1/8 free for live traffic.
+			room := max(cap(c.send)-len(c.send)-cap(c.send)/8, 0)
+			for _, msg := range replay[max(len(replay)-room, 0):] {
 				select {
 				case c.send <- msg:
 				default:
-					// Client buffer full; skip older replayed events rather than block.
+					// Client buffer full; never block the hub.
 				}
-			})
+			}
 
 		case c := <-h.unregister:
 			if _, ok := h.clients[c]; ok {
@@ -341,8 +347,12 @@ func (h *Hub) TryRegister(ctx context.Context, c *Client) bool {
 }
 
 func (h *Hub) deliver(msg []byte) {
-	_ = h.buffer.push(msg)
 	meta := newLazyMeta(msg)
+	// A replayed busy=false would flush a client's queue early; list_sessions
+	// answers with the current state.
+	if meta.typ() != wire.EventAgentBusy {
+		_ = h.buffer.push(msg)
+	}
 	for c := range h.clients {
 		send := msg
 		if c.auth != nil {

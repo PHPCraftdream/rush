@@ -58,6 +58,9 @@ func handleIncoming(ctx context.Context, s *Server, c *Client, raw []byte) {
 	}
 
 	switch msg.Type {
+	case CmdPing:
+		// Not queued: busy workers must not look like a dead link.
+		c.Reply(msg.ID, EventResponse, nil, "")
 	case CmdLogClientEvent:
 		c.Dispatch("handleLogClientEvent", msg.ID, func() { handleLogClientEvent(a, c, msg) })
 	case CmdLogClientError:

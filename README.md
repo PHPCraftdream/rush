@@ -215,6 +215,16 @@ A long-lived process. Sessions live in `.rush/rush_store_v1.db`; the UI loads
 the React bundle from inside the binary, and the WebSocket is local-only +
 token-authed.
 
+The login is kept in a cookie named after the port, so two servers on one host
+do not overwrite each other. It holds a session id, not the token, and dies with
+the process. **Remaining risk:** browsers do not separate cookies by port, so any
+other server on the same host receives this cookie when you visit it and could
+use it against the running `rush web`. Do not run it next to local services you
+do not trust, or use a separate browser profile for it.
+
+The UI never loads external images (its Content-Security-Policy forbids them);
+an image in a reply is shown as a link.
+
 ### 2. `rush run` — the orchestration CLI (the main thing)
 
 The canonical pattern an orchestrator should be writing:
