@@ -37,6 +37,7 @@ import (
 	core "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
@@ -58,145 +59,7 @@ func setupTestSessionWithDB(t *testing.T, title string) (*core.Session, core.Ser
 	sqlDB.SetMaxOpenConns(1) // SQLite only supports one writer
 	sqlDB.SetMaxIdleConns(1)
 
-	// Run migrations (copied from session_test.go newTestDB)
-	_, err = sqlDB.ExecContext(context.Background(), `
-		CREATE TABLE sessions (
-			id TEXT PRIMARY KEY,
-			parent_session_id TEXT,
-			title TEXT NOT NULL,
-			message_count INTEGER NOT NULL DEFAULT 0,
-			prompt_tokens INTEGER NOT NULL DEFAULT 0,
-			completion_tokens INTEGER NOT NULL DEFAULT 0,
-			cost REAL NOT NULL DEFAULT 0.0,
-			updated_at INTEGER NOT NULL,
-			created_at INTEGER NOT NULL,
-			summary_message_id TEXT,
-			todos TEXT,
-			smart_model_provider TEXT,
-			smart_model_id TEXT,
-			smart_model_reasoning_effort TEXT DEFAULT 'medium',
-			fast_model_provider TEXT,
-			fast_model_id TEXT,
-			fast_model_reasoning_effort TEXT DEFAULT 'medium',
-			worker_model_provider TEXT,
-			worker_model_id TEXT,
-			worker_model_reasoning_effort TEXT,
-			reviewer_model_provider TEXT,
-			reviewer_model_id TEXT,
-			reviewer_model_reasoning_effort TEXT,
-			system_prompt TEXT DEFAULT '',
-			yolo_enabled INTEGER NOT NULL DEFAULT 0,
-			deleted_todos TEXT NOT NULL DEFAULT '[]',
-			cancel_requested INTEGER NOT NULL DEFAULT 0,
-			ended_reason TEXT NOT NULL DEFAULT '',
-			budget_max_cost REAL NOT NULL DEFAULT 0,
-			budget_max_tokens INTEGER NOT NULL DEFAULT 0,
-			budget_timeout_sec INTEGER NOT NULL DEFAULT 0,
-			usage_updated_at INTEGER NOT NULL DEFAULT 0,
-			parent_cost_accounted REAL NOT NULL DEFAULT 0,
-			cost_checksum INTEGER NOT NULL DEFAULT 0,
-			origin TEXT DEFAULT '' NOT NULL,
-			cost_self REAL NOT NULL DEFAULT 0,
-			cost_base REAL NOT NULL DEFAULT 0,
-			cost_parent_id TEXT NOT NULL DEFAULT '',
-			workspace_root TEXT NOT NULL DEFAULT '',
-			git_branch TEXT NOT NULL DEFAULT '',
-			FOREIGN KEY (parent_session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-
-		CREATE TABLE session_permissions (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			tool_name TEXT NOT NULL,
-			action TEXT NOT NULL,
-			path TEXT NOT NULL,
-			enabled INTEGER NOT NULL DEFAULT 1,
-			created_at INTEGER NOT NULL
-		);
-
-		CREATE TABLE messages (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			role TEXT NOT NULL,
-			parts TEXT NOT NULL DEFAULT '[]',
-			model TEXT,
-			provider TEXT,
-			reasoning_effort TEXT DEFAULT 'medium',
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL,
-			finished_at INTEGER,
-			is_summary_message INTEGER NOT NULL DEFAULT 0,
-			pinned INTEGER NOT NULL DEFAULT 0,
-			hidden INTEGER NOT NULL DEFAULT 0,
-			auto_resumed INTEGER NOT NULL DEFAULT 0,
-			background_job_notice INTEGER NOT NULL DEFAULT 0,
-			input_tokens INTEGER,
-			output_tokens INTEGER,
-			reasoning_tokens INTEGER,
-			cache_creation_tokens INTEGER,
-			cache_read_tokens INTEGER,
-			total_tokens INTEGER,
-			cost_usd REAL,
-			usage_provider TEXT,
-			usage_model TEXT,
-			cache_support TEXT,
-			usage_estimated INTEGER,
-			origin TEXT DEFAULT '' NOT NULL,
-			checkpoint_generation INTEGER NOT NULL DEFAULT 0,
-			notice_kind TEXT NOT NULL DEFAULT '',
-
-			FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-
-		CREATE TABLE files (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			path TEXT NOT NULL,
-			content TEXT NOT NULL,
-			version INTEGER NOT NULL DEFAULT 0,
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL,
-			UNIQUE(path, session_id, version),
-			FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-
-		CREATE TABLE read_files (
-			session_id TEXT NOT NULL,
-			path TEXT NOT NULL,
-			read_at INTEGER NOT NULL,
-			PRIMARY KEY (session_id, path),
-			FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-
-		CREATE TABLE pending_injects (
-			session_id TEXT NOT NULL,
-			path TEXT NOT NULL,
-			UNIQUE(session_id, path),
-			FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-
-		CREATE TABLE session_run_queue (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			call_data TEXT NOT NULL,
-			status TEXT NOT NULL DEFAULT 'pending',
-			leased_by TEXT,
-			leased_at INTEGER,
-			lease_expires_at INTEGER,
-			attempts INTEGER NOT NULL DEFAULT 0,
-			last_error TEXT,
-			terminal_failure INTEGER NOT NULL DEFAULT 0,
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL,
-			FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-
-		CREATE INDEX idx_session_run_queue_status ON session_run_queue(status, created_at);
-		CREATE INDEX idx_session_run_queue_session_id ON session_run_queue(session_id);
-		CREATE INDEX idx_session_run_queue_leased ON session_run_queue(status, lease_expires_at);
-	`)
-	require.NoError(t, err)
-	require.NoError(t, dbtest.ApplyFinalizationFencingSchema(context.Background(), sqlDB))
+	require.NoError(t, migrater.Migrate(context.Background(), sqlDB))
 
 	// Create service
 	dbq := db.New(sqlDB)

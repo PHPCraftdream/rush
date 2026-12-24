@@ -250,30 +250,6 @@ func TestPingResult_PeakHoursField(t *testing.T) {
 	})
 }
 
-func TestPingResult_DegradedStatus(t *testing.T) {
-	t.Parallel()
-
-	// Response must be exactly "OK" for ok status
-	responses := []struct {
-		response string
-		expected string
-	}{
-		{"OK", "ok"},
-		{"ok", "degraded"},
-		{"OK\n", "degraded"},
-		{"", "degraded"},
-		{"YES", "degraded"},
-	}
-
-	for _, tc := range responses {
-		status := "ok"
-		if tc.response != "OK" {
-			status = "degraded"
-		}
-		require.Equal(t, tc.expected, status)
-	}
-}
-
 func TestResolvePingRole(t *testing.T) {
 	t.Parallel()
 

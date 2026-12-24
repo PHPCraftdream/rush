@@ -58,9 +58,9 @@ func TestAbandonOwnershipWithHandoff_MailboxLevel(t *testing.T) {
 	require.Equal(t, 0, sessionAgent.QueuedPrompts(sessionID), "queue must be cleared")
 }
 
-// TestAbandonOwnershipWithHandoff_DetachedRunStarts verifies P0-1:
-// when restartOrphaned is called with queued calls, it starts detached runs.
-func TestAbandonOwnershipWithHandoff_DetachedRunStarts(t *testing.T) {
+// TestAbandonOwnershipWithHandoff_OrphanedCallEnqueued: restartOrphaned
+// hands orphaned calls to the durable run queue.
+func TestAbandonOwnershipWithHandoff_OrphanedCallEnqueued(t *testing.T) {
 	t.Parallel()
 
 	env := testEnv(t)
@@ -87,25 +87,15 @@ func TestAbandonOwnershipWithHandoff_DetachedRunStarts(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Track Run() invocations.
-	runInvoked := make(chan struct{}, 1)
+	require.NoError(t, sessionAgent.restartOrphaned([]SessionAgentCall{
+		{SessionID: sess.ID, Prompt: "orphaned call"},
+	}))
 
-	// Create queued calls.
-	calls := []SessionAgentCall{
-		{SessionID: sessionID, Prompt: "orphaned call"},
-	}
-
-	// Call restartOrphaned.
-	sessionAgent.restartOrphaned(calls)
-
-	// Give the detached goroutine time to start.
-	select {
-	case <-runInvoked:
-		// Good - detached run was invoked.
-	case <-time.After(500 * time.Millisecond):
-		// Timeout is OK for this test - we're just verifying that
-		// restartOrphaned doesn't panic and the code path is exercised.
-	}
+	entries, err := env.sessions.ListPendingRunQueueEntries(ctx)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, sess.ID, entries[0].SessionID)
+	require.Contains(t, string(entries[0].CallData), "orphaned call")
 }
 
 // TestAbandonOwnershipWithHandoff_ManualCompactionError pins session
