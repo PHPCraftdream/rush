@@ -193,7 +193,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-app.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-app.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/app|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -206,16 +206,17 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-serve-server-internal-session.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-serve-server-internal-session.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/serve/server, internal/session|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
 
       # These suites skip their real-second-process tests under -short.
+      # Selection mode: only when one of them is selected, on the first part.
       - name: "test: session lock suites (no -short)"
-        if: matrix.shard == 'C'
+        if: (inputs.mode != 'selection' && matrix.shard == 'C') || (inputs.mode == 'selection' && matrix.shard == fromJSON(needs.plan-shards.outputs.parts)[0] && (contains(format(' {0} ', inputs.selection), ' github.com/PHPCraftdream/rush/internal/session/proc/sessionlock ') || contains(format(' {0} ', inputs.selection), ' github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live ') || contains(format(' {0} ', inputs.selection), ' github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live/locks ') || contains(format(' {0} ', inputs.selection), ' github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/state ')))
         shell: bash
-        run: go test -failfast -timeout 20m ./internal/session/proc/sessionlock ./internal/serve/cmd/sessions/live ./internal/serve/cmd/sessions/live/locks ./internal/serve/cmd/sessions/state
+        run: go test -count=1 -failfast -timeout 20m ./internal/session/proc/sessionlock ./internal/serve/cmd/sessions/live ./internal/serve/cmd/sessions/live/locks ./internal/serve/cmd/sessions/state
 
       - name: "test: sdk"
         if: matrix.shard == 'A'
@@ -225,7 +226,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-sdk.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-sdk.json"
           rc=$?
           echo "${{ matrix.shard }}|test: sdk|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -263,7 +264,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-serve-cmd.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-serve-cmd.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/serve/cmd|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -276,7 +277,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-agent-subpackages.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-agent-subpackages.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/agent subpackages|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -289,7 +290,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-kit-sys-shell.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-kit-sys-shell.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/kit/sys/shell|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -302,7 +303,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-cmd-batchlab.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-cmd-batchlab.json"
           rc=$?
           echo "${{ matrix.shard }}|test: cmd/batchlab|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -315,7 +316,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-agent-safety-permission-internal-config-internal-kit-sync-csync.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-agent-safety-permission-internal-config-internal-kit-sync-csync.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/agent/safety/permission, internal/config, internal/kit/sync/csync|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -328,7 +329,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-store-db-internal-store-message-internal-kit-sync-pubsub-internal-store-history.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-store-db-internal-store-message-internal-kit-sync-pubsub-internal-store-history.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/store/db, internal/store/message, internal/kit/sync/pubsub, internal/store/history|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -341,7 +342,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-serve-ops-deploy-internal-serve-ops-update-internal-kit-diag-version.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-internal-serve-ops-deploy-internal-serve-ops-update-internal-kit-diag-version.json"
           rc=$?
           echo "${{ matrix.shard }}|test: internal/serve/ops/deploy, internal/serve/ops/update, internal/kit/diag/version|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -354,7 +355,7 @@ jobs:
           [ -s "$f" ] || exit 0
           set -o pipefail
           t0=$(date +%s)
-          go test -short -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-everything-else-computed-catch-all.json"
+          go test -short -count=1 -failfast -p 2 -timeout 20m -json $(tr -d '\r' < "$f") 2>&1 | tee "$LOG_DIR/test-everything-else-computed-catch-all.json"
           rc=$?
           echo "${{ matrix.shard }}|test: everything else (computed catch-all)|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
           exit $rc
@@ -476,7 +477,7 @@ jobs:
             # sequential, disjoint -run-filtered slices of the same package,
             # so each invocation gets a fresh 20m budget; the serial 8-batch
             # structure is bounded by the 75m job-level runaway backstop.
-            go test -short -failfast -parallel "$parallel" -timeout 20m -json -run "$pattern" ./internal/agent/ 2>&1 | tee "$log"
+            go test -short -count=1 -failfast -parallel "$parallel" -timeout 20m -json -run "$pattern" ./internal/agent/ 2>&1 | tee "$log"
             rc=$?
             echo "::endgroup::"
             echo "agent|agent batch $((i + 1))/${batches}|$t0|$(date +%s)" >> "$LOG_DIR/timings.txt"
