@@ -408,8 +408,8 @@ permissions: {
 By default `rush run` is non-interactive and auto-approves every
 permission request (no one is at the keyboard). For unattended / CI use
 you can flip to a deny-by-default model and carve out exactly what the
-run may do. This only affects `rush run`; interactive TUI / web
-sessions keep the normal permission flow.
+run may do. It limits `rush run` and the `agent` leaves of `rush batch run`.
+Web sessions are not limited: they approve every tool call without asking.
 
 Rush-style config can also be written as rush.json-style JSON when a
 `rush.ktav` does not exist — the next example mixes `\`-escapes (a `\s` in a
@@ -448,10 +448,12 @@ regex), so it is shown in JSON to stay unambiguous:
     `"ls && rm -rf /"`.
   - `"exact:cmd"` — whole-string equality after trimming whitespace.
     Same chaining guard.
-  - `"glob:pat"` — `filepath.Match` against the raw command. No
-    chaining guard (the wildcard is the user's explicit choice).
-  - `"regex:pat"` — `regexp.MatchString` against the raw command. No
-    chaining guard.
+  - `"glob:pat"` — `*` matches any run of characters, `?` one; covers the
+    whole command. Same chaining guard.
+  - `"regex:pat"` — regexp against the command. A chained command is
+    approved only when the match covers all of it.
+
+  A command is approved only when it runs in the run's working directory.
 
 Precedence: `permissions.allowed_tools` is a global bypass that is
 checked **before** the run gate and still wins — if `bash` is listed
