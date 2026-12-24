@@ -1,6 +1,7 @@
 package apprun
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -11,14 +12,16 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shexec"
 )
 
 // Fork patch: batch 24 (run --on-finish hook), review-fix (30s timeout to prevent hangs).
-const onFinishHookTimeout = 30 * time.Second
+var onFinishHookTimeout = 30 * time.Second // var: tests shorten it
 
 // RunOnFinishHook executes a shell command after the agent run completes.
 // Errors from the hook are printed to stderr but don't affect the exit code.
-// Uses CommandContext with 30s timeout so a misbehaving hook cannot hang rush.
+// The whole process tree is killed after 30s; output held open by a background
+// child is abandoned after shexec.OutputWaitDelay.
 func RunOnFinishHook(hook, sessionID, exitReason string, cost float64, tokens int64, duration time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), onFinishHookTimeout)
 	defer cancel()
@@ -26,9 +29,9 @@ func RunOnFinishHook(hook, sessionID, exitReason string, cost float64, tokens in
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = platform.Command(ctx, "cmd", "/c", hook)
+		cmd = platform.Command(context.Background(), "cmd", "/c", hook)
 	default:
-		cmd = platform.Command(ctx, "bash", "-c", hook)
+		cmd = platform.Command(context.Background(), "bash", "-c", hook)
 	}
 
 	cmd.Env = gitcmd.WithoutHookEnv(append(
@@ -40,7 +43,11 @@ func RunOnFinishHook(hook, sessionID, exitReason string, cost float64, tokens in
 		fmt.Sprintf("RUSH_DURATION_SEC=%.0f", duration.Seconds()),
 	))
 
-	output, err := cmd.CombinedOutput()
+	var combined bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &combined, &combined
+	cmd.WaitDelay = shexec.OutputWaitDelay
+	err := shexec.RunTree(ctx, &combined, cmd, 0, nil)
+	output := combined.Bytes()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "on-finish hook error: %v\n%s\n", err, output)
 		return
