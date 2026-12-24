@@ -12,8 +12,10 @@ import (
 	"sync"
 	"testing"
 
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const trustedUIFixturePassword = "pw"
@@ -436,4 +438,89 @@ func TestTrustedUIAuditSourceLabel(t *testing.T) {
 		require.Contains(t, []string{"", "ui"}, e.Source, "Source must be exactly the fixed ui token or empty")
 		require.False(t, strings.Contains(e.Source, trustedUIFixturePassword), "Source must never contain the lock password")
 	}
+}
+
+func tamperSettings(t *testing.T, path, key, value string) {
+	t.Helper()
+	edited, err := sjson.SetBytes(fileBytes(t, path), key, value)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, edited, 0o600))
+}
+
+func requireSigned(t *testing.T, s *ConfigStore, path string) {
+	t.Helper()
+	require.NoError(t, cfgmodel.SectionsIntegrityOf(fileBytes(t, path), false))
+	require.NoError(t, s.ReloadFromDisk(t.Context()))
+}
+
+// Defect caught: a direct edit of providers or mcp under a lock must be
+// refused by reload and Load, and a later own write must not bless it.
+func TestLockedDirectEditOfProvidersAndMCPRefused(t *testing.T) {
+	restore := cheapPasswordIterationsForTest()
+	defer restore()
+	for _, edit := range [][2]string{
+		{"providers.acme.base_url", "http://evil.example"},
+		{"mcp.evil.command", "evil"},
+	} {
+		t.Run(edit[0], func(t *testing.T) {
+			s, p := isolatedLoadedStore(t)
+			require.NoError(t, s.LockSettings(ScopeGlobal, trustedUIFixturePassword))
+			requireSigned(t, s, p)
+			tamperSettings(t, p, edit[0], edit[1])
+
+			require.ErrorIs(t, s.ReloadFromDisk(t.Context()), cfgmodel.ErrProvidersEditedDirectly)
+			got, ok := s.Config().Providers.Get("acme")
+			require.True(t, ok)
+			require.Equal(t, "http://acme.example", got.BaseURL)
+			require.NotContains(t, s.Config().MCP, "evil")
+
+			require.NoError(t, s.SetConfigFieldWithAuthority(ScopeGlobal, "providers.acme.api_key", "new", SettingsAuthorityTrustedUI))
+			require.ErrorIs(t, cfgmodel.SectionsIntegrityOf(fileBytes(t, p), false), cfgmodel.ErrProvidersEditedDirectly)
+			fresh, err := Load(t.TempDir(), filepath.Dir(p), false)
+			require.NoError(t, err)
+			require.ErrorIs(t, fresh.ModelsIntegrity(), cfgmodel.ErrProvidersEditedDirectly)
+
+			// Unlocked edits are free, and the next lock accepts them.
+			require.NoError(t, s.UnlockSettings(ScopeGlobal, trustedUIFixturePassword))
+			require.NoError(t, s.ReloadFromDisk(t.Context()))
+			require.NoError(t, s.LockSettings(ScopeGlobal, trustedUIFixturePassword))
+			requireSigned(t, s, p)
+		})
+	}
+}
+
+// Defect caught: Rush's own providers/mcp writes under a lock must keep the
+// signature valid.
+func TestLockedOwnProviderAndMCPWritesStaySigned(t *testing.T) {
+	restore := cheapPasswordIterationsForTest()
+	defer restore()
+	s, p := isolatedLoadedStore(t)
+	require.NoError(t, s.LockSettings(ScopeGlobal, trustedUIFixturePassword))
+
+	require.NoError(t, s.SetConfigFieldWithAuthority(ScopeGlobal, "providers.acme.base_url", "http://two.example", SettingsAuthorityTrustedUI))
+	requireSigned(t, s, p)
+	require.NoError(t, s.RemoveConfigFieldWithAuthority(ScopeGlobal, "providers.acme.api_key", SettingsAuthorityTrustedUI))
+	requireSigned(t, s, p)
+	_, err := s.PersistMCPConfigResultWithAuthority(ScopeGlobal, "srv", MCPConfig{Type: MCPHttp, URL: "http://mcp.example"}, SettingsAuthorityTrustedUI)
+	require.NoError(t, err)
+	require.True(t, gjson.GetBytes(fileBytes(t, p), "mcp.srv").Exists())
+	requireSigned(t, s, p)
+}
+
+// Defect caught: locking only the workspace must also sign the global file,
+// including one edited while unlocked.
+func TestWorkspaceLockSignsGlobalProviders(t *testing.T) {
+	restore := cheapPasswordIterationsForTest()
+	defer restore()
+	s, p := isolatedLoadedStore(t)
+	tamperSettings(t, p, "cache_tag", "stale")
+	require.NoError(t, s.LockSettings(ScopeWorkspace, trustedUIFixturePassword))
+	requireSigned(t, s, p)
+}
+
+// Ktav rewrites number spellings on disk; the signature must not depend on them.
+func TestSectionsSignatureIgnoresNumberSpelling(t *testing.T) {
+	signed, err := cfgmodel.ApplySectionsIntegrity(`{"providers":{"a":{"cost":1.50}}}`)
+	require.NoError(t, err)
+	require.NoError(t, cfgmodel.SectionsIntegrityOf([]byte(strings.Replace(signed, "1.50", "1.5", 1)), false))
 }
