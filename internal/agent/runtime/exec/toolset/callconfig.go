@@ -202,7 +202,7 @@ func BuildToolsAgentConfigForCall(h CallPolicyPort, ctx context.Context, cfg *co
 		allowed := make([]string, len(agent.AllowedTools), len(agent.AllowedTools)+len(workerToolNames))
 		copy(allowed, agent.AllowedTools)
 		var disabled []string
-		if cfg.Options != nil {
+		if cfg != nil && cfg.Options != nil {
 			disabled = cfg.Options.DisabledTools
 		}
 		for _, name := range batchinst.WorkerToolNames(workerToolNames) {
