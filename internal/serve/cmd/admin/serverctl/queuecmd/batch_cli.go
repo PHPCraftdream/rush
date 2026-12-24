@@ -42,7 +42,8 @@ rush batch resume <root-id>
 rush batch validate -f spec.json`,
 	}
 	batchRunCmd = &cobra.Command{
-		Use: "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: batchRunLong,
+		Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentRefuse},
+		Use:         "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: batchRunLong,
 	}
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a

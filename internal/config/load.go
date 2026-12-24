@@ -23,6 +23,7 @@ import (
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
+	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
@@ -137,12 +138,15 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 		return nil, fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
 	}
 
+	consent := cfgstore.NewConsentScreen(workingDir)
+	if cfg, err = screenConfig(consent, cfg, configDocuments); err != nil {
+		return nil, err
+	}
+
 	// Data-directory selection (SD-D #1143, WS-3): the ordered resolution
-	// below runs exactly once here, never in setDefaults and never again
-	// on reload (reloadFromDiskLocked seeds the previous DataDirectory, so
-	// setDefaults keeps it). dataDirFromConfig is only meaningful when the
-	// merged config FILES named a directory -- the pre-merge cfg value is
-	// exactly that (setDefaults has not run yet).
+	// below runs only here, never in setDefaults or on reload (which seeds
+	// the previous DataDirectory). The pre-merge cfg value is what the
+	// config FILES named (setDefaults has not run yet).
 	configuredDataDir := ""
 	if cfg.Options != nil {
 		configuredDataDir = cfg.Options.DataDirectory
@@ -225,7 +229,7 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			if !json.Valid(wsData) {
 				return nil, fmt.Errorf("invalid JSON in config file %s", workspacePath)
 			}
-			merged, mergeErr := loadFromBytes(append([][]byte{mustMarshalConfig(cfg)}, wsData))
+			merged, mergeErr := loadFromBytes([][]byte{mustMarshalConfig(cfg), consent.Document(workspaceDiscoveryPath, wsData)})
 			if mergeErr != nil {
 				return nil, fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
 			}
@@ -273,7 +277,7 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 		}
 		return nil, fmt.Errorf("failed to load external MCP config: %w", err)
 	}
-	docread.MergeExternalMCPServersFromDocuments(cfg, configDocuments, externalDocuments)
+	docread.MergeExternalMCPServersFromDocuments(cfg, configDocuments, consent.Documents(externalDocuments))
 	if candidateInputsChanged(workingDir, configPaths, externalPaths, fingerprints) {
 		return nil, errReloadDiskChanged
 	}
@@ -351,7 +355,7 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 				WorkspacePath:       workspacePath,
 				ConfigPaths:         configPaths,
 				ExternalPaths:       externalPaths,
-				Documents:           slices.Concat(configDocuments, externalDocuments),
+				Documents:           consent.Documents(slices.Concat(configDocuments, externalDocuments)),
 			}
 		}
 

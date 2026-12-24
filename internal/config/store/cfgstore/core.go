@@ -124,6 +124,10 @@ type ConfigStore struct {
 	// operator since; guarded by trustMu, nil for stores not built by Load.
 	substAllowed map[string]struct{}
 	trustMu      sync.RWMutex
+	// strict is the consent gate as it was at construction; approved is set
+	// only on a ConsentScreen's store.
+	strict   bool
+	approved map[string]struct{}
 	// systemConfigPathOverride is a white-box test seam for platforms such as
 	// Windows that have no native system config path.
 	systemConfigPathOverride string
@@ -347,6 +351,7 @@ type InitialSnapshot struct {
 // placeholder publish needs no synchronization.
 func NewStore(workingDir, globalDataPath string, dataDirSource DataDirSource, sharedDataDir bool, cliModels func() []catalog.LocalCLIModel, discoveryProviders map[string]bool, seed *InitialSnapshot) *ConfigStore {
 	s := &ConfigStore{
+		strict:             ProjectConsentRequired(),
 		workingDir:         workingDir,
 		globalDataPath:     globalDataPath,
 		dataDirSource:      dataDirSource,

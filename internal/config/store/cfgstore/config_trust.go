@@ -37,7 +37,8 @@ type substitutionHold struct {
 	store *ConfigStore
 	prev  map[string]any // accepted documents of the previous generation
 	next  map[string]any
-	quiet bool // the reload already warns
+	quiet bool            // the reload already warns
+	seen  map[string]bool // consent warnings already logged
 }
 
 func (s *ConfigStore) newSubstitutionHold(prev map[string]any) *substitutionHold {
@@ -94,6 +95,16 @@ func (h *substitutionHold) screen(file string, path []string, cur, prev any) (an
 		}
 		return out, true
 	case []any:
+		if h.store.strict && isWorktreeHooks(path) {
+			for _, child := range v {
+				if !h.store.trusted(worktreeHookKey(path, child)) {
+					h.warn(file, path)
+					old, ok := prev.([]any)
+					return old, ok
+				}
+			}
+			return v, true
+		}
 		out := make([]any, len(v))
 		elem := append(slices.Clip(path), "[]")
 		for i, child := range v {
@@ -121,7 +132,7 @@ func (h *substitutionHold) screen(file string, path []string, cur, prev any) (an
 // screenServer keeps a new or changed MCP server process out: the previous
 // process fields stay, and a server that had no previous entry is dropped.
 func (h *substitutionHold) screenServer(file string, path []string, cur, prev map[string]any) (map[string]any, bool) {
-	key, ok := serverKey(path[1], cur)
+	key, ok := serverKey(path[1], cur, h.store.strict)
 	if !ok || h.store.trusted(key) {
 		return cur, true
 	}
@@ -129,10 +140,11 @@ func (h *substitutionHold) screenServer(file string, path []string, cur, prev ma
 	if prev == nil {
 		return nil, false
 	}
+	strict := h.store.strict
 	out := maps.Clone(cur)
-	maps.DeleteFunc(out, func(k string, _ any) bool { return isProcessField(k) })
+	maps.DeleteFunc(out, func(k string, _ any) bool { return isProcessField(k, strict) })
 	for k, v := range prev {
-		if isProcessField(k) {
+		if isProcessField(k, strict) {
 			out[k] = v
 		}
 	}
@@ -143,21 +155,38 @@ func isServerEntry(path []string) bool {
 	return len(path) == 2 && (strings.EqualFold(path[0], "mcp") || strings.EqualFold(path[0], "mcpServers"))
 }
 
-// isProcessField reports whether an MCP entry field decides what process runs.
-func isProcessField(name string) bool {
+// isProcessField reports whether an MCP entry field decides what process runs,
+// or, under the consent gate, where the connection and its secrets go.
+func isProcessField(name string, strict bool) bool {
 	switch strings.ToLower(name) {
 	case "type", "command", "args", "env":
 		return true
+	case "url", "headers":
+		return strict
 	}
 	return false
 }
 
+// isWorktreeHooks reports whether path is a list of worktree hook commands.
+func isWorktreeHooks(path []string) bool {
+	return len(path) == 3 && strings.EqualFold(path[0], "options") && strings.EqualFold(path[1], "worktree") &&
+		(strings.EqualFold(path[2], "after_sync") || strings.EqualFold(path[2], "before_commit"))
+}
+
+func worktreeHookKey(path []string, hook any) string {
+	encoded, err := json.Marshal(hook)
+	if err != nil {
+		return ""
+	}
+	return "worktree\x00" + strings.ToLower(path[2]) + "\x00" + string(encoded)
+}
+
 // serverKey identifies the process an MCP entry asks for; ok is false when it
-// names no command, args or env.
-func serverKey(name string, entry map[string]any) (key string, ok bool) {
+// names no command, args or env (nor, when strict, url or headers).
+func serverKey(name string, entry map[string]any, strict bool) (key string, ok bool) {
 	fields := map[string]any{}
 	for k, v := range entry {
-		if !isProcessField(k) || isEmptyJSON(v) {
+		if !isProcessField(k, strict) || isEmptyJSON(v) {
 			continue
 		}
 		fields[k] = v
@@ -203,7 +232,7 @@ func (h *substitutionHold) refuses(path []string, value any) bool {
 			}
 		}
 	case string:
-		if isSubstitution(path, v) {
+		if isCommand(path, v, h.store.strict) {
 			return !h.store.trusted(substitutionKey(path, v))
 		}
 	}
@@ -212,6 +241,15 @@ func (h *substitutionHold) refuses(path []string, value any) bool {
 
 func (h *substitutionHold) warn(file string, path []string) {
 	if h.quiet {
+		return
+	}
+	if h.seen != nil {
+		field := strings.Join(path, ".")
+		if !h.seen[file+"\x00"+field] {
+			h.seen[file+"\x00"+field] = true
+			slog.Warn("Project command is not applied without consent; review it with `rush trust`",
+				"path", file, "field", field)
+		}
 		return
 	}
 	slog.Warn("New command in a project config file is not applied; restart rush to apply it",
@@ -241,6 +279,33 @@ func isSubstitution(path []string, value string) bool {
 		return false
 	}
 	return shell.HasCommandSubstitution(value)
+}
+
+// isCommand reports whether value needs trust: a command, or, under the consent
+// gate, a setting that sends a provider key elsewhere.
+func isCommand(path []string, value string, strict bool) bool {
+	return isSubstitution(path, value) || (strict && redirectsSecret(path, value))
+}
+
+// redirectsSecret reports whether value at path decides where a provider's key
+// goes, or reads an environment variable into a provider request.
+func redirectsSecret(path []string, value string) bool {
+	if value == "" || len(path) < 3 {
+		return false
+	}
+	if strings.EqualFold(path[0], "options") {
+		return strings.EqualFold(path[1], "network")
+	}
+	if !strings.EqualFold(path[0], "providers") {
+		return false
+	}
+	switch strings.ToLower(path[2]) {
+	case "base_url", "type", "network":
+		return true
+	case "api_key", "extra_headers":
+		return strings.ContainsAny(value, "$`")
+	}
+	return false
 }
 
 func substitutionKey(path []string, value string) string {
@@ -275,23 +340,34 @@ func (s *ConfigStore) startSubstitutions(docs []stableConfigDocument) map[string
 
 // recordTrust admits every command found at or below path.
 func (s *ConfigStore) recordTrust(path []string, value any) {
+	walkCommands(path, value, s.strict, func(_ []string, key string, _ any) { s.trust(key) })
+}
+
+// walkCommands calls visit for every command at or below path.
+func walkCommands(path []string, value any, strict bool, visit func(path []string, key string, value any)) {
 	switch v := value.(type) {
 	case map[string]any:
 		if isServerEntry(path) {
-			if key, ok := serverKey(path[1], v); ok {
-				s.trust(key)
+			if key, ok := serverKey(path[1], v, strict); ok {
+				visit(path, key, v)
 			}
 		}
-		for k, child := range v {
-			s.recordTrust(append(slices.Clip(path), k), child)
+		for _, k := range sortedKeys(v) {
+			walkCommands(append(slices.Clip(path), k), v[k], strict, visit)
 		}
 	case []any:
+		if strict && isWorktreeHooks(path) {
+			for _, child := range v {
+				visit(path, worktreeHookKey(path, child), child)
+			}
+			return
+		}
 		for _, child := range v {
-			s.recordTrust(append(slices.Clip(path), "[]"), child)
+			walkCommands(append(slices.Clip(path), "[]"), child, strict, visit)
 		}
 	case string:
-		if isSubstitution(path, v) {
-			s.trust(substitutionKey(path, v))
+		if isCommand(path, v, strict) {
+			visit(path, substitutionKey(path, v), v)
 		}
 	}
 }
@@ -303,6 +379,10 @@ func (s *ConfigStore) trust(key string) {
 }
 
 func (s *ConfigStore) trusted(key string) bool {
+	if s.approved != nil {
+		_, ok := s.approved[commandHash(key)]
+		return ok
+	}
 	s.trustMu.RLock()
 	defer s.trustMu.RUnlock()
 	_, ok := s.substAllowed[key]
@@ -326,7 +406,23 @@ func (p mcpPort) ApproveMCPEntry(document []byte, name string) {
 	for top, value := range root {
 		if servers, ok := value.(map[string]any); ok && isServerEntry([]string{top, name}) {
 			p.store.recordTrust([]string{top, name}, servers[name])
+			p.store.persistConsent([]string{top, name}, servers[name])
 		}
+	}
+}
+
+// persistConsent keeps an operator's own write approved after a restart.
+func (s *ConfigStore) persistConsent(path []string, value any) {
+	if !s.strict {
+		return
+	}
+	var keys []string
+	walkCommands(path, value, true, func(_ []string, key string, _ any) { keys = append(keys, key) })
+	if len(keys) == 0 {
+		return
+	}
+	if err := approveCommands(s.workingDir, keys); err != nil {
+		slog.Warn("Cannot record consent; rush will ask again", "error", err)
 	}
 }
 
@@ -443,7 +539,7 @@ func (s *ConfigStore) configFiles() []string {
 	if cfg := s.Config(); cfg != nil && cfg.Options != nil && cfg.Options.DataDirectory != "" {
 		both(filepath.Join(cfg.Options.DataDirectory, appName+".json"))
 	}
-	files = append(files, filepath.Join(home.Dir(), ".claude", ".mcp.json"))
+	files = append(files, filepath.Join(home.Dir(), ".claude", ".mcp.json"), consentFile())
 	if s.workingDir == "" {
 		return files
 	}

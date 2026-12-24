@@ -1916,10 +1916,41 @@ Provider `extra_body` is a non-expanding JSON passthrough; put env-driven
 values in `extra_headers` or the provider's `api_key` / `base_url`, all of
 which do expand.
 
-> **Security note:** the config file (`rush.ktav`, or legacy `rush.json`) is
-> trusted code. Any `$(...)` in it runs at
-> load time with your shell's privileges, before the UI appears. Don't launch
-> Rush in a directory whose config file you haven't reviewed.
+> **Security note:** config files are code. Their `$(...)`, MCP servers and
+> hooks run with your shell's privileges. Global config is trusted; commands
+> from a project's files run only after your consent.
+
+#### Consent for project commands
+
+A project's `rush.ktav` / `rush.json` (and `.rush.*`), the workspace config
+under `.rush/` and `.mcp.json` can ask Rush to run commands: MCP servers (local
+commands and remote URLs), hooks, `$(...)` in `providers`, `mcp` and the
+context and skills paths, and `options.worktree` hooks. Provider settings that
+send a key elsewhere (`base_url`, `type`, `network`, `options.network`) or read
+an environment variable (`$VAR`) need the same consent; picking models of a
+global provider does not. None of them takes effect until you allow it:
+
+- `rush` / `rush web` started on a terminal lists the commands and asks. Answer
+  "no" to start without them.
+- `rush run`, `rush serve`, `rush batch run` and `rush queue run` refuse and
+  name the command to use. So does a worktree hook in `rush worktree commit`
+  and `rush worktree sync`.
+- Other commands start without them and print a warning.
+
+```bash
+rush trust                        # review and allow, on a terminal
+rush trust --yes --cwd ./project  # in scripts, after you reviewed the files
+```
+
+Consent is stored per project in the global data directory
+(`project-consent.json`); linked git worktrees share their main checkout's. A
+new or changed command needs it again. It covers the command as written, not
+the scripts that command starts. Programs that embed Rush through the Go SDK
+are not gated.
+
+A project's `.env` never sets variables that choose configuration locations or
+the network path, or that make `git`, a shell, Node, Python, the dynamic loader
+and similar programs run code; Rush prints the names it ignored.
 
 ```ktav
 mcp: {
