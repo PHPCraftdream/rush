@@ -152,9 +152,6 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 	if err := validateAutoPurgeOptions(cfg.Options); err != nil {
 		return nil, err
 	}
-	if err := cfg.Options.Store.Validate(); err != nil {
-		return nil, err
-	}
 	if err := validateMaxConcurrentRuns(cfg.Options); err != nil {
 		return nil, err
 	}
@@ -241,6 +238,10 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			}
 			loadedPaths = append(loadedPaths, docread.NormalizeReloadPath(workspacePath))
 		}
+	}
+	// After the workspace merge, which may set the layout too.
+	if err := cfg.Options.Store.Validate(); err != nil {
+		return nil, err
 	}
 	if err := validateWorktreePublishOptions(cfg.Options); err != nil {
 		return nil, err
