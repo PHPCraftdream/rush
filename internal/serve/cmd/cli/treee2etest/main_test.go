@@ -130,6 +130,9 @@ func standIn(args []string) {
 		"type": "content_block_delta", "delta": map[string]any{"type": "text_delta", "text": answer},
 	}})
 	fmt.Println(string(line))
+	// Without the final event the answer counts as cut off.
+	done, _ := json.Marshal(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": answer})
+	fmt.Println(string(done))
 }
 
 // callBridge writes and reads a file and runs a shell command.
