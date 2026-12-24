@@ -9,11 +9,11 @@ build: web
 
 # Build only the React app into web/dist/.
 web:
-	cd web && npm install && npm run build
+	cd web && pnpm install --frozen-lockfile && pnpm run build
 
 # Start React dev server (pair with: rush web --port 3030 --no-open).
 web-dev:
-	cd web && npm install && npm run dev
+	cd web && pnpm install --frozen-lockfile && pnpm run dev
 
 clean:
 	rm -rf web/dist web/node_modules rush

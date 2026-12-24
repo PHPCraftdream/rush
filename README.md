@@ -1330,11 +1330,11 @@ rush models use ox hl --reviewer xxs
 ```
 
 Plain `go build`, `go install`, and `go test` consume committed generated
-files only, without refreshing the catalog. Artifact entrypoints
-(`go run build.go`, npm publishing, and GoReleaser) refresh automatically
-before compilation. Local refresh failures warn and keep committed outputs;
-`CI=true` implies strict failure, and release pipelines explicitly refresh
-with `-mode refresh -strict` (not check-only).
+files only, without refreshing the catalog. `go run build.go` and
+GoReleaser refresh automatically before compilation. Local refresh failures
+warn and keep committed outputs; `CI=true` implies strict failure. npm
+publishing does not refresh: it verifies the committed tables against the
+cah version they record (`-mode check -strict -version`) and fails on drift.
 Manual refresh: `go run ./internal/kit/dev/cahsync`; `-strict` makes failures
 fatal, `-check -strict` detects drift without writing, and `-offline` skips
 network and output I/O. Refresh never downgrades below the committed cah version. Successful refresh logs the source version and
