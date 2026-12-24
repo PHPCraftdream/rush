@@ -140,6 +140,63 @@ func NewGen(h Host) *Gen {
 	return &Gen{host: h}
 }
 
+// maxTitlePromptRunes bounds the request text a title is made from: the
+// opening names the task, and the rest is paid input.
+const maxTitlePromptRunes = 4000
+
+func clipTitlePrompt(prompt string) string {
+	runes := 0
+	for i := range prompt {
+		if runes == maxTitlePromptRunes {
+			return prompt[:i]
+		}
+		runes++
+	}
+	return prompt
+}
+
+// charge bills one answered title attempt, usable or not.
+func (g *Gen) charge(ctx context.Context, sessionID string, model agentcall.Model, resp *fantasy.AgentResult) {
+	var openrouterCost *float64
+	for _, step := range resp.Steps {
+		stepCost := usage.OpenrouterCost(step.ProviderMetadata)
+		if stepCost != nil {
+			newCost := *stepCost
+			if openrouterCost != nil {
+				newCost += *openrouterCost
+			}
+			openrouterCost = &newCost
+		}
+	}
+
+	// Google/OpenRouter/Vercel report InputTokens inclusive of cached tokens;
+	// normalize before costing, same as the main turn and the keep-alive replay.
+	usageTotals := provauth.NormalizeProviderUsage(model.Model.Provider(), resp.TotalUsage)
+	modelConfig := model.CatwalkCfg
+	cost := modelConfig.CostPer1MInCached/1e6*float64(usageTotals.CacheCreationTokens) +
+		modelConfig.CostPer1MOutCached/1e6*float64(usageTotals.CacheReadTokens) +
+		modelConfig.CostPer1MIn/1e6*float64(usageTotals.InputTokens) +
+		modelConfig.CostPer1MOut/1e6*float64(usageTotals.OutputTokens)
+
+	// Use override cost if available (e.g., from OpenRouter).
+	if openrouterCost != nil {
+		cost = *openrouterCost
+	}
+	if model.FlatRate {
+		cost = 0
+	}
+	// Heartbeat usage: the model that actually answered (design pt. 4).
+	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usageTotals, cost)
+
+	// Only cost: prompt/completion tokens are the main conversation's context
+	// snapshot, which the running turn overwrites.
+	costCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := g.host.Sessions().IncrementCost(costCtx, sessionID, cost); err != nil {
+		slog.Error("Failed to accrue title generation cost", "error", err)
+	}
+}
+
 // Generate generates a session title based on the initial prompt.
 //
 // It runs detached from the turn that launched it: ctx is the title
@@ -227,7 +284,7 @@ func (g *Gen) Generate(ctx context.Context, sessionID string, userPrompt string,
 	var reasoningBuf strings.Builder
 	streamCall := fantasy.AgentStreamCall{
 		MaxRetries: &agentcall.ProviderMaxRetries,
-		Prompt:     fmt.Sprintf("Generate a concise title for the following content:\n\n%s\n <think>\n\n</think>", userPrompt),
+		Prompt:     fmt.Sprintf("Generate a concise title for the following content:\n\n%s\n <think>\n\n</think>", clipTitlePrompt(userPrompt)),
 		Headers:    provauth.SessionHeaders(sessionID),
 		// A reasoning-only stream (the whole answer as `reasoning_content`, no
 		// text part) never flushes fantasy's ReasoningContent — the openaicompat
@@ -263,7 +320,6 @@ func (g *Gen) Generate(ctx context.Context, sessionID string, userPrompt string,
 
 	var resp *fantasy.AgentResult
 	var err error
-	var model agentcall.Model
 	var title string
 	var success bool
 	for _, attempt := range attempts {
@@ -292,6 +348,7 @@ func (g *Gen) Generate(ctx context.Context, sessionID string, userPrompt string,
 			slog.Error("Title generation returned nil response with " + attempt.name + " model; trying next")
 			continue
 		}
+		g.charge(ctx, sessionID, attempt.model, resp)
 		// A length-truncated response usually still carries a usable title —
 		// only a genuinely empty one (pure reasoning, no text) is a real miss.
 		// Discarding a truncated-but-good title just retries the same tiny
@@ -328,7 +385,6 @@ func (g *Gen) Generate(ctx context.Context, sessionID string, userPrompt string,
 			slog.Debug("Generated title with " + attempt.name + " model")
 		}
 		title = candidate
-		model = attempt.model
 		success = true
 		break
 	}
@@ -339,72 +395,11 @@ func (g *Gen) Generate(ctx context.Context, sessionID string, userPrompt string,
 
 	title = cmp.Or(title, agentcall.DefaultSessionName)
 
-	// Calculate usage and cost.
-	var openrouterCost *float64
-	for _, step := range resp.Steps {
-		stepCost := usage.OpenrouterCost(step.ProviderMetadata)
-		if stepCost != nil {
-			newCost := *stepCost
-			if openrouterCost != nil {
-				newCost += *openrouterCost
-			}
-			openrouterCost = &newCost
-		}
-	}
-
-	// Google/OpenRouter/Vercel report InputTokens inclusive of cached tokens;
-	// normalize before costing, same as the main turn (agent_turn.go) and the
-	// keep-alive replay (recordCacheKeepAliveCost) already do.
-	usageTotals := provauth.NormalizeProviderUsage(model.Model.Provider(), resp.TotalUsage)
-	modelConfig := model.CatwalkCfg
-	cost := modelConfig.CostPer1MInCached/1e6*float64(usageTotals.CacheCreationTokens) +
-		modelConfig.CostPer1MOutCached/1e6*float64(usageTotals.CacheReadTokens) +
-		modelConfig.CostPer1MIn/1e6*float64(usageTotals.InputTokens) +
-		modelConfig.CostPer1MOut/1e6*float64(usageTotals.OutputTokens)
-
-	// Use override cost if available (e.g., from OpenRouter).
-	if openrouterCost != nil {
-		cost = *openrouterCost
-	}
-
-	// Skip cost accumulation
-	if model.FlatRate {
-		cost = 0
-	}
-	// Heartbeat usage: the model that actually answered (design pt. 4).
-	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usageTotals, cost)
-
-	// Rename and cost-accrual are intentionally two separate atomic calls,
-	// not a single combined update. Title generation is a small side LLM
-	// call that runs concurrently with the main turn (see the wg.Go call
-	// site in Run): it must NOT add to prompt_tokens/completion_tokens,
-	// since those columns are a snapshot of the main conversation's current
-	// context-window size (see Service.SetUsage's doc comment) that the
-	// main turn overwrites, not a cumulative counter. If title generation
-	// added to them here, whichever of the two goroutines finishes last
-	// would nondeterministically win: SetUsage's overwrite would erase this
-	// addition, or this addition would land on top of a stale snapshot.
-	// Cost, on the other hand, IS real money spent on a real API call, and
-	// already has a dedicated atomic-additive path (IncrementCost) built
-	// exactly for this class of "charge the session from a concurrent
-	// goroutine" problem — so only cost is added here.
-	//
-	// Rename runs first: a title is the primary purpose of this function,
-	// and the deferred fallback above only fires when titleSaved is still
-	// false, so a Rename failure must leave titleSaved false to trigger the
-	// "Untitled Session" fallback. IncrementCost runs regardless of the
-	// Rename outcome so a title-generation API call is never left unbilled
-	// just because the rename itself failed for an unrelated reason (e.g. a
-	// transient DB error on that specific statement).
 	renameErr := g.host.Sessions().Rename(ctx, sessionID, title)
 	if renameErr != nil {
 		slog.Error("Failed to save session title", "error", renameErr)
 	} else {
 		titleSaved = true
-	}
-
-	if _, err := g.host.Sessions().IncrementCost(ctx, sessionID, cost); err != nil {
-		slog.Error("Failed to accrue title generation cost", "error", err)
 	}
 }
 

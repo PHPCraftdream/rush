@@ -3,6 +3,7 @@ package titlegen
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -266,5 +267,81 @@ func TestStartRefusedWhenRegistryClosesBeforeRegister(t *testing.T) {
 	}
 	if got := h.runWgCalls.Load(); got != 0 {
 		t.Fatalf("RunWg accessor called %d times after ordered refusal, want 0 (no wait-group registration)", got)
+	}
+}
+
+// answerModel answers every request with the same text and usage, and keeps
+// the prompts it was sent.
+type answerModel struct {
+	errModel
+	text    string
+	mu      sync.Mutex
+	prompts []fantasy.Prompt
+}
+
+func (m *answerModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	m.mu.Lock()
+	m.prompts = append(m.prompts, call.Prompt)
+	m.mu.Unlock()
+	return func(yield func(fantasy.StreamPart) bool) {
+		if m.text != "" {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "0"})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: m.text})
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "0"})
+		}
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop, Usage: fantasy.Usage{InputTokens: 1_000_000}})
+	}, nil
+}
+
+type costSessions struct {
+	fakeSessions
+	cost float64
+}
+
+func (c *costSessions) IncrementCost(_ context.Context, _ string, delta float64) (session.Session, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cost += delta
+	return session.Session{}, nil
+}
+
+type costHost struct {
+	fakeHost
+	costs *costSessions
+}
+
+func (h *costHost) Sessions() session.Service { return h.costs }
+
+func priced(m fantasy.LanguageModel) agentcall.Model {
+	model := agentcall.Model{Model: m}
+	model.CatwalkCfg.CostPer1MIn = 1
+	return model
+}
+
+// Break: call g.charge only for the attempt that yields a title.
+func TestGenerateChargesFailedAttempt(t *testing.T) {
+	sess := &costSessions{}
+	g := NewGen(&costHost{fakeHost: fakeHost{reg: NewRegistry(), maxDu: time.Hour}, costs: sess})
+	g.Generate(t.Context(), "sess-1", "hello", Config{FastModel: priced(&answerModel{}), SmartModel: priced(&answerModel{text: "Title"})})
+	if sess.cost != 2 {
+		t.Fatalf("cost = %v, want 2: both answered attempts are paid", sess.cost)
+	}
+}
+
+// Break: put userPrompt into the request unclipped.
+func TestGenerateClipsTheRequest(t *testing.T) {
+	model := &answerModel{text: "Title"}
+	g := NewGen(&costHost{fakeHost: fakeHost{reg: NewRegistry(), maxDu: time.Hour}, costs: &costSessions{}})
+	g.Generate(t.Context(), "sess-1", strings.Repeat("ж", maxTitlePromptRunes)+"TAIL", Config{FastModel: priced(model), SmartModel: priced(model)})
+	var sent strings.Builder
+	for _, msg := range model.prompts[0] {
+		for _, part := range msg.Content {
+			if text, ok := fantasy.AsMessagePart[fantasy.TextPart](part); ok {
+				sent.WriteString(text.Text)
+			}
+		}
+	}
+	if got := strings.Count(sent.String(), "ж"); got != maxTitlePromptRunes || strings.Contains(sent.String(), "TAIL") {
+		t.Fatalf("sent %d request runes, want the first %d only", got, maxTitlePromptRunes)
 	}
 }
