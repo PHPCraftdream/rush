@@ -287,6 +287,73 @@ func (s *Store) RepairSummaries(ctx context.Context, budget time.Duration) error
 	return &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
 }
 
+// Reindex drops every summary and summarizes every resident tree, without a
+// budget. It removes no live writer's mark: such a tree is counted busy and that
+// writer summarizes it. Trees that fail stay unsummarized and are named in an
+// *UnreadableError.
+func (s *Store) Reindex(ctx context.Context) (summarized, busy int, err error) {
+	if !s.Reserving() {
+		return 0, 0, nil
+	}
+	if s.unavailable != nil {
+		return 0, 0, s.unavailable
+	}
+	s.mu.Lock()
+	summarize, closed := s.summarizer, s.closed
+	s.mu.Unlock()
+	switch {
+	case closed:
+		return 0, 0, ErrClosed
+	case summarize == nil: // a read-only Store has none
+		return 0, 0, errors.New("tree store cannot summarize")
+	}
+	if err := s.inRegistry(ctx, func(tx *sql.Tx) error {
+		for _, query := range []string{`DELETE FROM session_summaries`, `DELETE FROM tree_summaries`} {
+			if _, err := tx.ExecContext(ctx, query); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return 0, 0, err
+	}
+	trees, err := s.treeRoots(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	var failed []string
+	var errs []error
+	for _, id := range trees {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		// Our own idle handles go first: their mark is not another writer's.
+		if err := s.evict(ctx, id); err != nil {
+			slog.Warn("Failed to close an idle tree", "tree_id", id, "error", err)
+		}
+		if err := s.repairTree(ctx, id, summarize); err != nil {
+			// A tree deleted meanwhile is not a failure.
+			if _, gone := s.registered(ctx, id); errors.Is(gone, sql.ErrNoRows) {
+				continue
+			}
+			failed, errs = append(failed, id), append(errs, err)
+		}
+	}
+	trusted, open, err := s.Summaries(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, id := range open {
+		if !slices.Contains(failed, id) {
+			busy++
+		}
+	}
+	if len(failed) != 0 {
+		err = &UnreadableError{Sessions: failed, Err: errors.Join(errs...)}
+	}
+	return len(trusted), busy, err
+}
+
 // unsettledTrees are the resident trees another writer marks or nobody has
 // summarized.
 func (s *Store) unsettledTrees(ctx context.Context) ([]string, error) {
@@ -332,7 +399,9 @@ func (s *Store) repairTree(ctx context.Context, treeID string, summarize Summary
 	// Probed before the read: a writer dead now wrote nothing after it.
 	var dead []string
 	for _, writer := range writers {
-		if writer != s.writerID && s.writerDead(writer) {
+		// Under the summary lock a tree this Store does not pool has no handles
+		// of ours, so a mark of ours is stale.
+		if writer == s.writerID && !s.pooled(treeID) || writer != s.writerID && s.writerDead(writer) {
 			dead = append(dead, writer)
 		}
 	}
@@ -357,9 +426,17 @@ func (s *Store) repairTree(ctx context.Context, treeID string, summarize Summary
 		return err
 	}
 	for _, writer := range dead {
-		s.dropWriterFile(ctx, writer)
+		if writer != s.writerID { // ours stays locked until Close
+			s.dropWriterFile(ctx, writer)
+		}
 	}
 	return nil
+}
+
+func (s *Store) pooled(treeID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entries[treeID] != nil
 }
 
 // writerDead reports that no process holds the writer's lock.

@@ -260,7 +260,7 @@ Registry layout notes (verified this pass):
 `internal/serve/cmd/run/finish` | 7 | Run finish handling (envelope, on-finish hooks) | — | serve
 `internal/serve/cmd/run/wtree` | 4 | Worktree run commands | — | serve
 `internal/serve/cmd/sessions` | 1 | Sessions command family facade | sessions commands | serve
-`internal/serve/cmd/sessions/cleanup` | 5 | Sessions cleanup/gc commands | — | serve
+`internal/serve/cmd/sessions/cleanup` | 6 | Sessions cleanup/gc commands | — | serve
 `internal/serve/cmd/sessions/live` | 6 | Sessions live-watch commands (locks, why, tail) | — | serve
 `internal/serve/cmd/sessions/live/locks` | 7 | Session lock listing/reap (`LockStems`, prune) | — | serve
 `internal/serve/cmd/sessions/report/audit` | 7 | Session audit reports | — | serve

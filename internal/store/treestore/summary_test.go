@@ -2,6 +2,7 @@ package treestore
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -295,4 +296,25 @@ func TestWalksDoNotKeepATreeFromSettling(t *testing.T) {
 	walk()
 	require.NoError(t, s.RepairSummaries(ctx, 0))
 	requireTrusted(t, s, "old")
+}
+
+// Fails if repairTree keeps this Store's mark of a tree it holds no handles of
+// (the second Reindex leaves "root" busy), or removes the live writer file.
+func TestReindexRetriesATreeThisStoreFailedToSummarize(t *testing.T) {
+	ctx := context.Background()
+	s := summaryStore(t, newSummarized(t), func(context.Context, Conns) ([]SessionSummary, error) {
+		return nil, errors.New("no summary")
+	})
+	execTree(t, s, "root", `UPDATE sessions SET title = 'new'`)
+	_, _, err := s.Reindex(ctx)
+	require.True(t, IsUnreadable(err), "%v", err)
+
+	s.SetSummarizer(titles)
+	summarized, busy, err := s.Reindex(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, summarized)
+	require.Zero(t, busy)
+	requireTrusted(t, s, "new")
+	require.Zero(t, countRows(t, s, "tree_dirty"))
+	require.FileExists(t, s.writerPath(s.writerID))
 }

@@ -2,11 +2,14 @@ package treee2etest
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 )
@@ -100,6 +103,108 @@ func TestCompactWithTreeSessions(t *testing.T) {
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE id = 'moved' AND summary_message_id != ''`))
 	})
 	f.requireNothingShared(t)
+}
+
+// unsummarized are the trees a reader has to open.
+func (f *fixture) unsummarized(t *testing.T) []string {
+	t.Helper()
+	ctx := context.Background()
+	store := treestore.OpenReadOnly(ctx, f.data)
+	require.NotNil(t, store)
+	defer func() { require.NoError(t, store.Close()) }()
+	_, open, err := store.Summaries(ctx)
+	require.NoError(t, err)
+	return open
+}
+
+// settle starts runs until their maintenance has summarized every tree; a pass
+// has a time budget, so one may not be enough.
+func (f *fixture) settle(t *testing.T) {
+	t.Helper()
+	for i := range 3 {
+		f.run(t, fmt.Sprintf("pass-%d", i), "CALL-plain")
+		if len(f.unsummarized(t)) == 0 {
+			return
+		}
+	}
+	require.Empty(t, f.unsummarized(t))
+}
+
+// registryCount runs a count query on the registry without migrating it.
+func (f *fixture) registryCount(t *testing.T, query string) int {
+	t.Helper()
+	conn, err := migrater.OpenReadDB(filepath.Join(f.data, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close()) }()
+	return counter(t, conn)(query)
+}
+
+// A data directory whose registry has no summary tables, as a build without them
+// left it: a read-only command lists every session and migrates nothing, and the
+// next run summarizes the trees. Fails if Summaries or SummaryOf treat the
+// missing tables as an error or as "no sessions" for a read-only Store, or if
+// neither the walks nor the repair of a run summarizes an old tree.
+func TestRegistryWithoutSummaries(t *testing.T) {
+	f := newFixture(t)
+	f.run(t, "one", "CALL-plain")
+	f.run(t, "two", "CALL-plain")
+
+	ctx := context.Background()
+	conn, err := migrater.OpenWriter(ctx, filepath.Join(f.data, "trees", "tree_registry.db"))
+	require.NoError(t, err)
+	for _, query := range []string{
+		`DROP TABLE tree_dirty`, `DROP TABLE session_summaries`, `DROP TABLE tree_summaries`,
+		`DELETE FROM goose_db_version WHERE version_id = 20261224000001`,
+	} {
+		_, err = conn.ExecContext(ctx, query)
+		require.NoError(t, err, query)
+	}
+	require.NoError(t, conn.Close())
+
+	stdout, stderr := f.output(t, "sessions", "list", "--json")
+	require.NotContains(t, stderr, "the list is incomplete")
+	require.Contains(t, stdout, `"id":"one"`)
+	require.Contains(t, stdout, `"id":"two"`)
+	require.Zero(t, f.registryCount(t, `SELECT COUNT(*) FROM sqlite_master WHERE name = 'tree_summaries'`),
+		"a read-only command migrated the registry")
+
+	f.settle(t)
+	require.Equal(t, 1, f.registryCount(t, `SELECT COUNT(*) FROM session_summaries WHERE session_id = 'one'`))
+	require.Equal(t, 1, f.registryCount(t, `SELECT COUNT(*) FROM session_summaries WHERE session_id = 'two'`))
+}
+
+// reindex reads every tree again, names a broken one and leaves a running
+// writer's mark. Fails if Reindex keeps the old summaries (it succeeds and
+// "broken" stays summarized), drops the marks of live writers, or the command
+// is not registered or swallows the UnreadableError.
+func TestSessionsReindex(t *testing.T) {
+	f := newFixture(t)
+	for _, id := range []string{"ok", "held", "broken"} {
+		f.run(t, id, "CALL-plain")
+	}
+	require.Empty(t, f.unsummarized(t))
+	f.breakTree(t, "broken")
+
+	// This process is the running writer of "held".
+	ctx := context.Background()
+	holder := treestore.OpenForLayout(ctx, f.data, "per_tree")
+	require.NotNil(t, holder)
+	defer func() { require.NoError(t, holder.Close()) }()
+	_, err := holder.Open(ctx, "held")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, holder.Release("held")) }()
+
+	code, stdout, stderr := f.exit(t, "", "sessions", "reindex")
+	require.NotZero(t, code, "stdout: %s\nstderr: %s", stdout, stderr)
+	require.Contains(t, stderr, "summarized 1 session tree(s)")
+	require.Contains(t, stderr, "left 1 session tree(s) to a running rush process")
+	require.Contains(t, stderr, "broken cannot be read")
+	require.ElementsMatch(t, []string{"broken", "held"}, f.unsummarized(t))
+	require.Equal(t, 1, f.registryCount(t, `SELECT COUNT(*) FROM tree_dirty WHERE tree_id = 'held'`))
+
+	stdout, stderr = f.output(t, "sessions", "list", "--json")
+	require.Contains(t, stderr, "the list is incomplete")
+	require.Equal(t, 2, len(strings.Split(strings.TrimSpace(stdout), "\n")), stdout)
 }
 
 // backdate makes the session, its messages and its lock three days old. The
