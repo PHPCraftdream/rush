@@ -2,6 +2,7 @@ package clipstream
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 )
@@ -9,6 +10,7 @@ import (
 // cliFailureEvidence is separate from arbitrary JSON and noisy stderr diagnostics.
 type cliFailureEvidence struct {
 	seen            bool
+	unresolved      bool // codex "error" event not yet followed by turn.completed
 	text            string
 	hard, transient bool
 }
@@ -63,12 +65,28 @@ func cliFailureText(name string, line []byte) (string, bool) {
 	return "", false
 }
 
+// failed: codex also emits "error" for retries it recovers from, so such an
+// event is terminal only when the turn does not complete after it.
+func (e *cliFailureEvidence) failed() bool { return e.seen || e.unresolved }
+
 func (e *cliFailureEvidence) add(name string, line []byte) {
+	var ev struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(line, &ev)
+	if name == "codex" && ev.Type == "turn.completed" && !e.seen {
+		*e = cliFailureEvidence{}
+		return
+	}
 	text, ok := cliFailureText(name, line)
 	if !ok {
 		return
 	}
-	e.seen = true
+	if name == "codex" && ev.Type == "error" {
+		e.unresolved = true
+	} else {
+		e.seen = true
+	}
 	hard, transient := cliLimitText(text)
 	e.transient = e.transient || transient
 	// Classify before bounding, and reserve failure evidence independently of stderr.
@@ -93,4 +111,24 @@ func boundedFailureText(text string) string {
 	}
 	out += "\n...\n" + text[len(text)-1024:]
 	return out
+}
+
+// cliExitError describes a failed exit or an explicit failure event.
+func cliExitError(binary string, waitErr error, stderr string, diagnostics exitDiagnostics, failure cliFailureEvidence) error {
+	var exitErr error
+	if waitErr == nil {
+		exitErr = fmt.Errorf("%s failed: CLI failure event", binary)
+	} else if stderr != "" {
+		exitErr = fmt.Errorf("%s failed: %w\nstderr: %s", binary, waitErr, stderr)
+	} else if merged := strings.TrimSpace(diagnostics.text); merged != "" {
+		// Merged (NoPTY) mode has no separate stderr; the bounded,
+		// sanitized non-JSON output is the only explanation of the exit.
+		exitErr = fmt.Errorf("%s failed: %w\noutput: %s", binary, waitErr, tailString(merged, 1000))
+	} else {
+		exitErr = fmt.Errorf("%s failed: %w", binary, waitErr)
+	}
+	if failure.text != "" {
+		exitErr = fmt.Errorf("%w\nfailure: %s", exitErr, failure.text)
+	}
+	return mapCLIExitError(exitErr, stderr, diagnostics, failure)
 }
