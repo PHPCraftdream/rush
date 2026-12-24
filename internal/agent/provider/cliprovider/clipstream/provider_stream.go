@@ -20,6 +20,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipproc"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
@@ -102,6 +103,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	var err error
 	policy, hasToolPolicy := ToolPolicyFrom(ctx)
 	bridge := invocationToolBridge(ctx)
+	ctx = cliptool.ForRequest(ctx, call.Tools)
 	if !hasToolPolicy {
 		policy = ToolPolicy{}
 	}
@@ -197,6 +199,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		} else {
 			args = append(args, rushMCPToolArgsWithPolicy(bridge, m.mcpProxy, policy)...)
 		}
+		args = followTurn(ctx, args, mcpSrv)
 	}
 
 	// Qwen MCP integration: register rush's MCP server in ~/.qwen/settings.json
@@ -231,8 +234,9 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 					if bridge != nil {
 						allowed = bridge.Tools()
 					} else {
-						allowed, _ = BuiltinBridgeTools()
+						allowed = turnBuiltins(ctx)
 					}
+					allowed = append(allowed, delegationTools(mcpSrv)...)
 					if len(allowed) == 0 {
 						args = append(args, "")
 					}
@@ -305,7 +309,8 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	if limited || policy.Constrained {
 		args = confineToRush(args, restricted)
 	}
-	if nativeAgentsBanned(ctx) && m.spec.Binary == "claude" {
+	// Rush's `agent` replaces claude's own helpers.
+	if (nativeAgentsBanned(ctx) || mcpSrv.Delegates()) && m.spec.Binary == "claude" {
 		args = banNativeAgents(args)
 	}
 	args = guard.Args(banUnbridgedWebFetch(m.spec, args, mcpSrv != nil))
@@ -513,6 +518,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		if m.spec.CodexMCPIntegration && mcpSrv != nil {
 			cmd.Env = append(gitcmd.WithoutHookEnv(os.Environ()), clipspec.CodexMCPTokenEnvVar+"="+mcpSrv.Token())
 		}
+		cmd.Env = qwenToolIdleEnv(cmd.Env, m.spec)
 		// Log command-line diagnostics. In production mode, args are sanitized
 		// to remove sensitive values (prompts, tokens). In diagnostic mode
 		// (RUSH_CLIPROVIDER_LOG_RAW_PROMPT=1), the full args are logged.
