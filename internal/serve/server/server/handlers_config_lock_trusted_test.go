@@ -646,7 +646,7 @@ func TestHandleWSGrantsTrustedSettingsOnlyOnUIListener(t *testing.T) {
 	require.NotEmpty(t, cookies, "POST /auth must set the session cookie")
 	var cookieHeader string
 	for _, ck := range cookies {
-		if ck.Name == cookieName {
+		if strings.HasPrefix(ck.Name, cookieName) {
 			cookieHeader = ck.Name + "=" + ck.Value
 		}
 	}

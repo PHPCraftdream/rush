@@ -182,6 +182,11 @@ func (a *ClientAuth) filter(raw []byte, m *lazyEventMeta) []byte {
 			return nil
 		}
 	}
+	if msgType == wire.EventSkills && !config.APITokenScopeAllows(a.principal.Scopes, "config") {
+		if raw = redactSkillsLocalPaths(raw); raw == nil {
+			return nil
+		}
+	}
 	if a.view.sessionID == "" {
 		return raw
 	}
@@ -239,10 +244,36 @@ func envelopeType(raw []byte) string {
 // the interactive UI (no auth) and config/admin tokens do.
 var configLocalPathKeys = []string{"cwd", "contextPaths", "skillsPaths"}
 
-// redactConfigLocalPaths drops configLocalPathKeys from a config envelope. It
-// fails closed: an envelope it cannot parse is dropped (nil) rather than sent
-// unredacted.
+// redactConfigLocalPaths drops configLocalPathKeys from a config envelope.
 func redactConfigLocalPaths(raw []byte) []byte {
+	return redactPayload(raw, func(fields map[string]json.RawMessage) error {
+		for _, key := range configLocalPathKeys {
+			delete(fields, key)
+		}
+		return nil
+	})
+}
+
+// redactSkillsLocalPaths drops the skills directories and each skill's file path.
+func redactSkillsLocalPaths(raw []byte) []byte {
+	return redactPayload(raw, func(fields map[string]json.RawMessage) error {
+		delete(fields, "paths")
+		var list []map[string]json.RawMessage
+		if err := json.Unmarshal(fields["skills"], &list); err != nil {
+			return err
+		}
+		for _, item := range list {
+			delete(item, "path")
+		}
+		encoded, err := json.Marshal(list)
+		fields["skills"] = encoded
+		return err
+	})
+}
+
+// redactPayload rewrites an envelope's payload object. It fails closed: an
+// envelope it cannot parse is dropped (nil) rather than sent unredacted.
+func redactPayload(raw []byte, redact func(map[string]json.RawMessage) error) []byte {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil
@@ -255,8 +286,8 @@ func redactConfigLocalPaths(raw []byte) []byte {
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return nil
 	}
-	for _, key := range configLocalPathKeys {
-		delete(fields, key)
+	if err := redact(fields); err != nil {
+		return nil
 	}
 	redacted, err := json.Marshal(fields)
 	if err != nil {

@@ -251,7 +251,7 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 
 // ── write ─────────────────────────────────────────────────────────────────────
 
-func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent) {
+func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent, writeScoped bool) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "Write",
 		Description: "Write content to a file, creating or overwriting it.",
@@ -278,6 +278,11 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		})
 		if err != nil || !granted {
 			return toolError("write denied"), nil, nil
+		}
+		if guard, ok := perms.(permission.ConfigWriteGuard); ok {
+			if err := guard.GuardConfigWrite(sessionID, writeScoped, path); err != nil {
+				return toolError(err.Error()), nil, nil
+			}
 		}
 
 		if err := os.WriteFile(path, []byte(input.Content), 0o644); err != nil {

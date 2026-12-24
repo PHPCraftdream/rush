@@ -171,7 +171,8 @@ func TestStartStreamRunPolicyOnCLI(t *testing.T) {
 			if tc.restrict {
 				require.Empty(t, args[toolsAt+1], "no native tool under a restricted run")
 			} else {
-				require.Contains(t, args[toolsAt+1], "WebFetch")
+				require.Contains(t, args[toolsAt+1], "WebSearch")
+				require.NotContains(t, args[toolsAt+1], "WebFetch")
 			}
 		})
 	}
