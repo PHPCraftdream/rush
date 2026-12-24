@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: built with Go 1.27.5 and `golang.org/x/net` 0.64.0, which fix known vulnerabilities; CI now fails on a reachable vulnerability.
+
+- Security: in `ask` mode `printenv`, reads outside the project and global git config now ask; `allow_bash` rules also judge `working_dir`, a pattern can no longer approve a chained command by its start, batch leaves follow the run's restriction, and deny rules cover the CLI bridge's writes and names with trailing dots.
+
+- Security: paths are followed through Windows junctions, so `delete_files`, the file tools, `RUSH_FORBID_WRITES`, `--write-scope` and config-file protection can no longer be walked around; write questions name the real target behind a link; Docker MCP `mcp-add`, `mcp-config-set` and `code-mode` ask for permission; `git_read` no longer runs a repository's diff or textconv programs; network paths are asked about before they are opened; MCP tools with colliding names are dropped; a sub-agent ban also covers `claude`'s own helper tools.
+
 - Security: token clients can no longer read, fork or modify another checkout's sessions; the web UI cookie no longer contains the access token and is named per port; skill file paths are hidden from tokens without the config scope; `RUSH_PROFILE` pprof requires a password printed at start; the SSRF guard covers NAT64, 6to4 and Teredo; the web UI sends CSP headers; a policy WebSocket without a principal is refused; the `claude` CLI no longer gets the built-in WebFetch.
 
 - Security: a config reload no longer starts a new or changed MCP server from a project file (it applies after a restart; servers added in the web UI start at once), a project config can no longer loosen the global `permissions.allowed_tools` or `permissions.run` restriction, the CLI bridge `Write` refuses Rush config files in limited runs, and a settings lock keeps `hooks` and `permissions` on reload.
