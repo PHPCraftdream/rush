@@ -6,6 +6,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 )
 
@@ -15,6 +16,7 @@ import (
 // response to the model and writes nothing; a missing scope is unrestricted.
 type writeScopeTool struct {
 	inner fantasy.AgentTool
+	guard permission.ConfigWriteGuard // nil: no config-file protection
 }
 
 func (t *writeScopeTool) Info() fantasy.ToolInfo {
@@ -37,10 +39,19 @@ func (t *writeScopeTool) RestrictedRunAction() string {
 }
 
 func (t *writeScopeTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-	if opts := agentcall.CallOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
+	opts := agentcall.CallOptionsFrom(ctx)
+	scoped := opts != nil && opts.WriteScope != nil
+	if scoped || t.guard != nil {
 		for _, path := range writeScopePaths(call.Name, call.Input) {
-			if err := opts.WriteScope.CheckPath(path); err != nil {
-				return fantasy.NewTextErrorResponse(err.Error()), nil
+			if scoped {
+				if err := opts.WriteScope.CheckPath(path); err != nil {
+					return fantasy.NewTextErrorResponse(err.Error()), nil
+				}
+			}
+			if t.guard != nil {
+				if err := t.guard.GuardConfigWrite(tools.GetSessionFromContext(ctx), scoped, path); err != nil {
+					return fantasy.NewTextErrorResponse(err.Error()), nil
+				}
 			}
 		}
 	}
@@ -102,17 +113,17 @@ func writesFiles(name string) bool {
 }
 
 // wrapToolsWithWriteScope wraps the file-writing tools with the write-scope
-// check; every other tool keeps its identity. It skips tools that already carry the wrapper anywhere in their stack
+// and config-file checks; every other tool keeps its identity. It skips tools that already carry the wrapper anywhere in their stack
 // (re-decoration of an already-decorated stack must keep the check
 // innermost, not add a second outer copy).
-func wrapToolsWithWriteScope(list []fantasy.AgentTool) []fantasy.AgentTool {
+func wrapToolsWithWriteScope(list []fantasy.AgentTool, guard permission.ConfigWriteGuard) []fantasy.AgentTool {
 	wrapped := make([]fantasy.AgentTool, 0, len(list))
 	for _, tool := range list {
 		if !writesFiles(tool.Info().Name) || writeScopeWrapped(tool) {
 			wrapped = append(wrapped, tool)
 			continue
 		}
-		wrapped = append(wrapped, &writeScopeTool{inner: tool})
+		wrapped = append(wrapped, &writeScopeTool{inner: tool, guard: guard})
 	}
 	return wrapped
 }

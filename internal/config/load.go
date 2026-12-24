@@ -348,6 +348,7 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 				WorkspacePath:       workspacePath,
 				ConfigPaths:         configPaths,
 				ExternalPaths:       externalPaths,
+				Documents:           slices.Concat(configDocuments, externalDocuments),
 			}
 		}
 
