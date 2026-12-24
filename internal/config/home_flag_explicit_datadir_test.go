@@ -13,14 +13,13 @@ import (
 
 // TestLoad_HomeFlag_ExplicitDataDirAtMainRush: shared-from-linked is defined by the DIRECTORY (data dir == <main>/.rush inside a linked worktree), not by which resolution step picked it. An explicit --data-dir or options.data_directory pointing at <main>/.rush makes the process not home and bars a dev build from migrating (WS-1: legacy unbound session rows belong to home processes only).
 //
-// Revert-check: restoring the source-only rule (workspaceHomeFlag.Store(dataDirSource != DataDirSourceShared) in load.go and s.DataDirSource() != DataDirSourceShared in ConfigStore.WorkspaceHome/MayMigrateData) makes the two explicit-at-main subtests fail while the other three still pass.
+// Revert-check: restoring the source-only rule (s.DataDirSource() != DataDirSourceShared in ConfigStore.WorkspaceHome/MayMigrateData) makes the two explicit-at-main subtests fail while the other three still pass.
 func TestLoad_HomeFlag_ExplicitDataDirAtMainRush(t *testing.T) {
 	if _, err := platform.Command(context.Background(), "git", "version").Output(); err != nil {
 		t.Skip("git not available")
 	}
 	allowRedirection(t)
 	isolateAllGlobalConfigPaths(t)
-	t.Cleanup(func() { setDataDirHomeForTest(true) })
 
 	t.Run("flag data dir at the main .rush is not home", func(t *testing.T) {
 		mainRoot, wtRoot := makeMainRepoWithWorktree(t)
@@ -31,8 +30,7 @@ func TestLoad_HomeFlag_ExplicitDataDirAtMainRush(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, DataDirSourceFlag, store.DataDirSource())
 		require.Equal(t, mainData, store.Config().Options.DataDirectory)
-		require.False(t, store.WorkspaceHome())
-		require.False(t, WorkspaceHome(), "process flag must follow the directory, not the source")
+		require.False(t, store.WorkspaceHome(), "the flag must follow the directory, not the source")
 		require.False(t, store.MayMigrateData(), "a dev build on the shared directory must not migrate")
 	})
 
@@ -53,8 +51,7 @@ func TestLoad_HomeFlag_ExplicitDataDirAtMainRush(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, DataDirSourceConfig, store.DataDirSource())
 		require.Equal(t, mainData, store.Config().Options.DataDirectory)
-		require.False(t, store.WorkspaceHome())
-		require.False(t, WorkspaceHome(), "process flag must follow the directory, not the source")
+		require.False(t, store.WorkspaceHome(), "the flag must follow the directory, not the source")
 		require.False(t, store.MayMigrateData(), "a dev build on the shared directory must not migrate")
 	})
 
@@ -65,8 +62,7 @@ func TestLoad_HomeFlag_ExplicitDataDirAtMainRush(t *testing.T) {
 		store, err := Load(wtRoot, other, false)
 		require.NoError(t, err)
 		require.Equal(t, DataDirSourceFlag, store.DataDirSource())
-		require.True(t, store.WorkspaceHome())
-		require.True(t, WorkspaceHome(), "process flag must follow the directory, not the source")
+		require.True(t, store.WorkspaceHome(), "the flag must follow the directory, not the source")
 		require.True(t, store.MayMigrateData())
 	})
 

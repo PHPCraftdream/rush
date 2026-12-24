@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
-	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	"github.com/PHPCraftdream/rush/internal/config/io/slotmigrate"
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
@@ -160,7 +159,6 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 		return nil, err
 	}
 	sharedDataDir := dataDirIsSharedOfLinkedWorktree(workingDir, dataDirResolved, dataDirSource)
-	datadir.SetWorkspaceHome(!sharedDataDir)
 
 	globalDataPath := docread.NormalizeReloadPath(docread.SelectConfigSlot(GlobalConfigData()))
 	workspaceDiscoveryPath := docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))

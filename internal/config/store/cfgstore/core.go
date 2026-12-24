@@ -493,10 +493,11 @@ func (s *ConfigStore) DataDirSource() DataDirSource {
 	return s.dataDirSource
 }
 
-// WorkspaceHome is the store-scoped form of config.WorkspaceHome: the
-// process owns its own data directory unless Load resolved the shared
-// directory of a linked worktree, by redirection or by an explicit
-// flag/config value pointing at it.
+// WorkspaceHome reports whether this store's client owns its own data
+// directory: false only when Load resolved the shared directory of a linked
+// worktree, by redirection or by an explicit flag/config value pointing at it
+// (WS-1: legacy unbound session rows belong to home clients only). Reload
+// never changes it (WS-3).
 func (s *ConfigStore) WorkspaceHome() bool {
 	return !(s.sharedDataDir || s.DataDirSource() == DataDirSourceShared)
 }
