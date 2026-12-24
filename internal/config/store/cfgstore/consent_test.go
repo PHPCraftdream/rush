@@ -106,7 +106,7 @@ func TestProjectCommandsRunOnlyWithConsent(t *testing.T) {
 	require.ErrorContains(t, err, "rush trust")
 	require.ErrorContains(t, err, "project-server")
 
-	require.NoError(t, config.ApproveProjectCommands(p.root, p.pending(t)))
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
 	require.Empty(t, p.pending(t))
 	store = p.load(t)
 	require.FileExists(t, p.marker)
@@ -137,7 +137,7 @@ func TestReloadUnderConsentKeepsNewRemoteServerOut(t *testing.T) {
 // Fails if ApproveMCPEntry in config_trust.go drops the persistConsent call.
 func TestOperatorMCPWriteStaysApproved(t *testing.T) {
 	p := newConsentProject(t)
-	require.NoError(t, config.ApproveProjectCommands(p.root, p.pending(t)))
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
 	store := p.load(t)
 
 	require.NoError(t, store.PersistMCPConfig(config.ScopeWorkspace, "operator",
@@ -185,4 +185,74 @@ func TestProviderRedirectionNeedsConsent(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "https://global.invalid/v1", shared.BaseURL)
 	require.NotContains(t, shared.ExtraHeaders, "X-Secret")
+}
+
+// lockSettings sets the settings lock in the settings file at path.
+func lockSettings(t *testing.T, path, password string) {
+	t.Helper()
+	t.Cleanup(config.SetSettingsPasswordIterationsForTest(1000))
+	config.SetProcessPassword("")
+	t.Cleanup(func() { config.SetProcessPassword("") })
+	doc := map[string]any{}
+	if data, err := os.ReadFile(path); err == nil {
+		require.NoError(t, json.Unmarshal(data, &doc))
+	}
+	doc["sync_rev"] = config.HashPassword(password)
+	writeConsentJSON(t, path, doc)
+}
+
+// Fails if approveCommands in consent.go drops the CheckGrantAllowed call; the
+// data directory case also fails if CheckGrantPassword ignores workspacePath.
+func TestConsentUnderSettingsLockNeedsPassword(t *testing.T) {
+	for _, scope := range []string{"global", "data directory"} {
+		t.Run(scope, func(t *testing.T) {
+			p := newConsentProject(t)
+			lockFile := filepath.Join(filepath.Dir(p.root), "global-data", "rush.json")
+			if scope == "data directory" {
+				p.dataDir = filepath.Join(filepath.Dir(p.root), "state")
+				lockFile = filepath.Join(p.dataDir, "rush.json")
+			}
+			lockSettings(t, lockFile, "pw")
+			pending := p.pending(t)
+
+			err := config.ApproveProjectCommands(p.root, p.dataDir, pending)
+			require.ErrorIs(t, err, config.ErrSettingsLocked)
+			require.ErrorContains(t, err, "--password")
+			config.SetProcessPassword("wrong")
+			require.ErrorIs(t, config.ApproveProjectCommands(p.root, p.dataDir, pending), config.ErrWrongPassword)
+			require.Len(t, p.pending(t), len(pending))
+			require.ErrorContains(t, config.CheckProjectConsent(p.root, p.dataDir, nil), "rush trust --password")
+
+			config.SetProcessPassword("pw")
+			require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, pending))
+			require.Empty(t, p.pending(t))
+		})
+	}
+}
+
+// Fails if approveCommands drops the gate (the web UI half) or if
+// approveMCPFields in store_mcp_transaction.go drops the GuardWrite check (the
+// refused field edit half).
+func TestMCPWritesUnderSettingsLockGrantNothing(t *testing.T) {
+	p := newConsentProject(t)
+	workspace := filepath.Join(p.dataDir, "rush.json")
+	server := func(command string) map[string]any {
+		return map[string]any{"mcp": map[string]any{"ws": map[string]any{"type": "stdio", "command": command}}}
+	}
+	writeConsentJSON(t, workspace, server("first"))
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
+	lockSettings(t, filepath.Join(filepath.Dir(p.root), "global-data", "rush.json"), "pw")
+	store := p.load(t)
+
+	require.Error(t, store.PersistMCPFields(config.ScopeWorkspace, "ws", map[string]any{"command": "edited"}))
+	writeConsentJSON(t, workspace, server("edited"))
+	_, err := store.PollConfigDiskOnce(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "first", store.Config().MCP["ws"].Command)
+
+	// The trusted web UI may write under the lock, but records no consent.
+	_, err = store.PersistMCPConfigResultWithAuthority(config.ScopeWorkspace, "ui",
+		config.MCPConfig{Type: config.MCPStdio, Command: "ui-server"}, config.SettingsAuthorityTrustedUI)
+	require.NoError(t, err)
+	require.Contains(t, pendingFields(p.pending(t)), "mcp.ui")
 }

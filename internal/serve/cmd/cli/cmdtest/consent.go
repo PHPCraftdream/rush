@@ -54,5 +54,5 @@ func TrustProject(args []string) error {
 		// A broken config is the CLI's to report.
 		return nil
 	}
-	return config.ApproveProjectCommands(cwd, pending)
+	return config.ApproveProjectCommands(cwd, dataDir, pending)
 }

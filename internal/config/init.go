@@ -655,9 +655,33 @@ func ListProjectCommands(commands []ProjectCommand) string {
 	return cfgstore.ListProjectCommands(commands)
 }
 
-// ApproveProjectCommands records the operator's consent for commands.
-func ApproveProjectCommands(workingDir string, commands []ProjectCommand) error {
-	return cfgstore.ApproveProjectCommands(workingDir, commands)
+// ApproveProjectCommands records the operator's consent for commands. Under a
+// settings lock it needs the process password.
+func ApproveProjectCommands(workingDir, dataDir string, commands []ProjectCommand) error {
+	workspace, err := projectWorkspaceSettings(workingDir, dataDir)
+	if err != nil {
+		return err
+	}
+	return cfgstore.ApproveProjectCommands(workingDir, workspace, commands)
+}
+
+// CheckProjectGrantAllowed refuses, as ApproveProjectCommands would, when a
+// settings lock is set and the process password does not open it.
+func CheckProjectGrantAllowed(workingDir, dataDir string) error {
+	workspace, err := projectWorkspaceSettings(workingDir, dataDir)
+	if err != nil {
+		return err
+	}
+	_, err = cfgstore.CheckGrantAllowed(workingDir, workspace)
+	return err
+}
+
+func projectWorkspaceSettings(workingDir, dataDir string) (string, error) {
+	resolved, err := ResolveDataDirectory(workingDir, dataDir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolved, appName+".json"), nil
 }
 
 // screenConfig re-merges cfg without the unapproved project commands.
@@ -730,7 +754,12 @@ func CheckProjectConsent(workingDir, dataDir string, match func(ProjectCommand) 
 	if len(pending) == 0 {
 		return nil
 	}
-	return &ProjectConsentError{WorkingDir: workingDir, Commands: pending}
+	workspace, err := projectWorkspaceSettings(workingDir, dataDir)
+	if err != nil {
+		return err
+	}
+	locked, _ := cfgstore.CheckGrantAllowed(workingDir, workspace)
+	return &ProjectConsentError{WorkingDir: workingDir, Commands: pending, Locked: locked}
 }
 
 // ResolveWorktreePublishPolicy resolves the options.worktree.publish

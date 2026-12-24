@@ -561,7 +561,7 @@ func TestWorktreeCommitProjectHookNeedsConsent(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(lane, "generated.txt"))
 	require.Empty(t, wtcGit(t, lane, "diff", "--cached", "--name-only"))
 
-	require.NoError(t, config.ApproveProjectCommands(main, refused.Commands))
+	require.NoError(t, config.ApproveProjectCommands(main, "", refused.Commands))
 	_, _, err = runCommit(t, main, "task-a", "--paths", "a.txt", "-m", "with hook")
 	require.NoError(t, err)
 }

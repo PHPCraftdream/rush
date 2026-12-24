@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/cfgcommit"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	"github.com/PHPCraftdream/rush/internal/config/store/settings"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 )
 
@@ -97,8 +98,22 @@ func approvedCommands(workingDir string) map[string]struct{} {
 	return approved
 }
 
-// approveCommands adds keys to the project's approved set.
-func approveCommands(workingDir string, keys []string) error {
+// CheckGrantAllowed applies the settings lock to granting consent. locked
+// reports that a lock is set.
+func CheckGrantAllowed(workingDir, workspacePath string) (locked bool, err error) {
+	locked, err = settings.CheckGrantPassword(workspacePath, workingDir)
+	if err != nil {
+		err = fmt.Errorf("allowing project commands needs the settings password, pass it with --password <password>: %w", err)
+	}
+	return locked, err
+}
+
+// approveCommands adds keys to the project's approved set. It is the only
+// writer of the consent record.
+func approveCommands(workingDir, workspacePath string, keys []string) error {
+	if _, err := CheckGrantAllowed(workingDir, workspacePath); err != nil {
+		return err
+	}
 	path := consentFile()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -202,25 +217,30 @@ func PendingProjectCommands(workingDir string, docs []docread.StableConfigDocume
 }
 
 // ApproveProjectCommands records the operator's consent for commands.
-func ApproveProjectCommands(workingDir string, commands []ProjectCommand) error {
+func ApproveProjectCommands(workingDir, workspacePath string, commands []ProjectCommand) error {
 	keys := make([]string, len(commands))
 	for i, command := range commands {
 		keys[i] = command.key
 	}
-	return approveCommands(workingDir, keys)
+	return approveCommands(workingDir, workspacePath, keys)
 }
 
 // ProjectConsentError refuses work that needs unapproved project commands.
 type ProjectConsentError struct {
 	WorkingDir string
 	Commands   []ProjectCommand
+	Locked     bool // a settings lock is set
 }
 
 func (e *ProjectConsentError) Error() string {
 	var b strings.Builder
 	b.WriteString("this project's config files ask for commands or provider settings you have not allowed:\n")
 	b.WriteString(ListProjectCommands(e.Commands))
-	fmt.Fprintf(&b, "Review them, then allow them with: rush trust --cwd %q", e.WorkingDir)
+	password := ""
+	if e.Locked {
+		password = "--password <password> "
+	}
+	fmt.Fprintf(&b, "Review them, then allow them with: rush trust %s--cwd %q", password, e.WorkingDir)
 	return b.String()
 }
 

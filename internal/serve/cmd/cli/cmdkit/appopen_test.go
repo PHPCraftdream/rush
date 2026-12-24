@@ -95,3 +95,40 @@ func TestProjectConsentGate(t *testing.T) {
 	require.NoError(t, gate(ConsentAsk, "y\n"))
 	require.NoError(t, gate(ConsentRefuse, ""))
 }
+
+// Fails if ProjectConsentGate asks without checking CheckProjectGrantAllowed:
+// the "y" would then end in an error instead of a start without the commands.
+func TestProjectConsentGateUnderSettingsLock(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"RUSH_GLOBAL_DATA", "RUSH_GLOBAL_CONFIG", "HOME", "USERPROFILE"} {
+		t.Setenv(name, filepath.Join(base, strings.ToLower(name)))
+	}
+	t.Cleanup(config.SetProjectConsentRequired(true))
+	t.Cleanup(config.SetSettingsPasswordIterationsForTest(1000))
+	previous := consentTerminal
+	consentTerminal = func() bool { return true }
+	t.Cleanup(func() { consentTerminal = previous })
+	config.SetProcessPassword("")
+	t.Cleanup(func() { config.SetProcessPassword("") })
+	global := filepath.Join(base, "rush_global_data")
+	project := filepath.Join(base, "project")
+	require.NoError(t, os.MkdirAll(global, 0o700))
+	require.NoError(t, os.MkdirAll(project, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(global, "rush.json"),
+		[]byte(`{"sync_rev":"`+config.HashPassword("pw")+`"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".mcp.json"),
+		[]byte(`{"mcpServers":{"x":{"command":"project-server"}}}`), 0o600))
+
+	var printed bytes.Buffer
+	cmd := &cobra.Command{Annotations: map[string]string{ConsentAnnotation: ConsentAsk}}
+	cmd.SetIn(strings.NewReader("y\n"))
+	cmd.SetErr(&printed)
+	require.NoError(t, ProjectConsentGate(cmd, project))
+	require.Contains(t, printed.String(), "--password")
+	require.Error(t, config.CheckProjectConsent(project, "", nil))
+
+	config.SetProcessPassword("pw")
+	cmd.SetIn(strings.NewReader("y\n"))
+	require.NoError(t, ProjectConsentGate(cmd, project))
+	require.NoError(t, config.CheckProjectConsent(project, "", nil))
+}
