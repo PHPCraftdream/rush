@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: cached input tokens are no longer subtracted twice for `openrouter` and `vercel`, so cost and context size are no longer too low on a cache hit; cancelled and cut steps and every answered title attempt are billed.
+
+- Performance: compaction reuses the turn's cached prefix on providers with an explicit cache, the session list carries turn state on its rows, and compaction, cache diagnostics and batch polling write and encode less.
+
+- Web: the UI survives restarts and dead links without losing messages: a refused cookie brings the login back, a message the server never read is offered for resending, reconnect keeps the newest events, the cached theme no longer overrides the server, `/sitter off` stops the sitter in every tab, and dialogs and rows are keyboard accessible; markdown images are shown as links.
+
 - Fixed: `rush sessions audit` no longer creates `-wal`/`-shm` files next to a cleanly closed store and orders sessions with equal times by id.
 
 - Fixed: two processes upgrading an old queue table at once no longer fail with `database is locked`.
