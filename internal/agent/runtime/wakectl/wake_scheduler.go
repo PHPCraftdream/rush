@@ -135,8 +135,13 @@ func (s *Scheduler) run() {
 		slog.Error("wake scheduler: failed to recover expired leases", "err", err)
 	}
 	close(s.started)
+	claimFailed := false
 	for {
 		sched := s.nextWait()
+		if claimFailed {
+			// The row stays due while the DB refuses writes: do not spin.
+			sched, claimFailed = wakeSchedulerMaxWait, false
+		}
 		timer := s.after(sched)
 		select {
 		case <-s.stopCh:
@@ -144,7 +149,7 @@ func (s *Scheduler) run() {
 		case <-s.wakeCh:
 			continue // recompute
 		case <-timer:
-			s.fireDue()
+			claimFailed = !s.fireDue()
 		}
 	}
 }
@@ -173,15 +178,16 @@ func (s *Scheduler) nextWait() time.Duration {
 
 // fireDue claims and fires every currently due occurrence, then returns;
 // the run loop recomputes NextDue right after (a loop's advanced
-// next_run_at and a once schedule's completion both show up there).
-func (s *Scheduler) fireDue() {
+// next_run_at and a once schedule's completion both show up there). It
+// reports false when the claim itself failed.
+func (s *Scheduler) fireDue() bool {
 	now := s.now()
 	claimed, err := s.store.ClaimDue(context.Background(), s.leaseOwner, now, wakeSchedulerClaimBatch, session.WakeLeaseTTL)
 	if err != nil {
 		// Nothing was lost: unclaimed rows stay due, and a claimed lease
 		// expires (SCHED-2) so the next tick re-claims and re-fires.
 		slog.Error("wake scheduler: claim due failed", "err", err)
-		return
+		return false
 	}
 	for _, row := range claimed {
 		fire, err := s.store.FireOccurrence(context.Background(), row.ID, s.leaseOwner, now)
@@ -209,6 +215,7 @@ func (s *Scheduler) fireDue() {
 			s.wake(s.dispatchCtx, owner)
 		}(row.OwnerSessionID)
 	}
+	return true
 }
 
 func (s *Scheduler) Now() time.Time { return s.now() }

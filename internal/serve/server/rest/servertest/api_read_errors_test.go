@@ -41,6 +41,8 @@ func (s apiReadErrorStore) ListMessages(context.Context, string) ([]message.Mess
 	return []message.Message{}, nil
 }
 
+func (apiReadErrorStore) OwnsSession(session.Session) bool { return true }
+
 func (s apiReadErrorStore) ListModels(context.Context) ([]api.APIModel, error) {
 	if s.failMethod == "ListModels" {
 		return nil, apiReadStoreError()

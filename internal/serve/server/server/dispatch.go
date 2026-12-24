@@ -44,6 +44,9 @@ func handleIncoming(ctx context.Context, s *Server, c *Client, raw []byte) {
 	if status := c.AuthorizeIncoming(msg.ID, msg.Type, msg.Payload); status != 0 {
 		return
 	}
+	if wsapi.RefuseForeignSession(ctx, a, c, msg) {
+		return
+	}
 	if wsapi.Dispatch(ctx, a, c, msg) {
 		return
 	}
@@ -85,7 +88,12 @@ func handleLogClientEvent(a *appPkg.App, c *Client, msg WSMessage) {
 	slog.Debug("client event", "event", p.Event, "details", p.Details)
 }
 
+// handleLogClientError records the built-in UI's errors; a token client must
+// not write arbitrary text into the server log.
 func handleLogClientError(c *Client, msg WSMessage) {
+	if c.HasAuth() {
+		return
+	}
 	var p LogClientErrorPayload
 	if err := json.Unmarshal(msg.Payload, &p); err != nil {
 		return

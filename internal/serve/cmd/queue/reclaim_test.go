@@ -25,7 +25,7 @@ func TestQueueReclaimSkipsTaskWhoseRunIsStillAlive(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = lock.Release() })
 
-	reclaimed, kept, err := q.ReclaimAbandoned(ctx, dataDir)
+	reclaimed, kept, err := q.ReclaimAbandoned(ctx, dataDir, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, reclaimed)
 	require.Equal(t, []string{alive}, kept)
@@ -37,8 +37,33 @@ func TestQueueReclaimSkipsTaskWhoseRunIsStillAlive(t *testing.T) {
 	require.Equal(t, StatusPending, got.Status)
 
 	require.NoError(t, lock.Release())
-	reclaimed, kept, err = q.ReclaimAbandoned(ctx, dataDir)
+	reclaimed, kept, err = q.ReclaimAbandoned(ctx, dataDir, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, reclaimed)
 	require.Empty(t, kept)
+}
+
+// A task that takes its runner down every time must end as failed.
+func TestQueueReclaimGivesUpAfterRepeatedAbandonment(t *testing.T) {
+	q := NewService(setupTestDB(t))
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	id, err := q.Add(ctx, "", "a", "", 0, 0, 0)
+	require.NoError(t, err)
+
+	for range maxReclaims {
+		_, err = q.ClaimPending(ctx, 1)
+		require.NoError(t, err)
+		reclaimed, _, err := q.ReclaimAbandoned(ctx, dataDir, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, reclaimed)
+	}
+	_, err = q.ClaimPending(ctx, 1)
+	require.NoError(t, err)
+	reclaimed, _, err := q.ReclaimAbandoned(ctx, dataDir, nil)
+	require.NoError(t, err)
+	require.Zero(t, reclaimed)
+	got, err := q.Get(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, StatusFailed, got.Status)
 }

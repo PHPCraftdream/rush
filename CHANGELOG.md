@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: token clients can no longer read, fork or modify another checkout's sessions; the web UI cookie no longer contains the access token and is named per port; skill file paths are hidden from tokens without the config scope; `RUSH_PROFILE` pprof requires a password printed at start; the SSRF guard covers NAT64, 6to4 and Teredo; the web UI sends CSP headers; a policy WebSocket without a principal is refused; the `claude` CLI no longer gets the built-in WebFetch.
+
+- Security: a config reload no longer starts a new or changed MCP server from a project file (it applies after a restart; servers added in the web UI start at once), a project config can no longer loosen the global `permissions.allowed_tools` or `permissions.run` restriction, the CLI bridge `Write` refuses Rush config files in limited runs, and a settings lock keeps `hooks` and `permissions` on reload.
+
+- CLI models: retrying or editing a message no longer resumes the deleted branch of the Claude CLI session, and a normal follow-up resumes it. A CLI that fails to start no longer leaves its bridge server, token file or MCP settings entry behind; exit code 0 without the CLI's final event is an error, and a CLI that stays silent for 30s after its final event is stopped.
+
+- Fixed: `rush sessions kill` sends SIGTERM before SIGKILL on Unix, so the agent's commands are stopped too; cancelled commands and abandoned hooks no longer leave survivors; `claude --help` and startup git probes have timeouts; a waiting `rush queue run` says so; a reclaimed queue task continues its session instead of resending the prompt and fails after three reclaims in a row; the wake scheduler no longer spins when the database refuses writes; dead rush MCP entries are removed from gemini and qwen settings.
+
 - Breaking: `rush run` exits 1 when `exit_reason` is `invalid_json` (it exited 0 before), `rush providers test --json` exits 1 on failure, and a child process's exit code (git, a CLI provider) is no longer returned as rush's own. Fixed: printed resume commands include `--role`, `options.store.layout` is validated after the workspace config and on reload, `schema.json` includes `options.store`, help names `rush.ktav`, and `rush lock list` breaks waiter lines correctly.
 
 - Fixed: in `ask` mode, permission requests of sub-agents, including those of `POST /tasks` and `POST /batches`, are listed by `GET /api/v1/permissions` and can be answered; before, the task waited until its timeout. The `permission_request` event is now sent on the session's SSE stream, and requests still pending when a run ends are denied.

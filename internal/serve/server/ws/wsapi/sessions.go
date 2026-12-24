@@ -6,10 +6,13 @@ package wsapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -73,6 +76,28 @@ func foreignSessionRefusal(sess coresession.Session) error {
 		}
 	}
 	return fmt.Errorf("%s: %w", msg, runq.ErrForeignWorkspace)
+}
+
+// RefuseForeignSession refuses an authenticated client's command that targets
+// another checkout's session. The built-in UI (no principal) is unrestricted.
+func RefuseForeignSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) bool {
+	if !c.HasAuth() || a == nil || a.Sessions == nil {
+		return false
+	}
+	var p struct {
+		SessionID string `json:"sessionID"`
+	}
+	// Decodes like the handlers do; a partly decoded ID is still checked.
+	_ = json.Unmarshal(msg.Payload, &p)
+	if p.SessionID == "" {
+		return false
+	}
+	sess, err := a.Sessions.Get(ctx, p.SessionID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && appOwnsSession(a, sess)) {
+		return false
+	}
+	c.Reply(msg.ID, wire.EventError, nil, "session not found")
+	return true
 }
 
 // refuseChildRun replies with the refusal; an unreadable row is left to the run path.
@@ -382,6 +407,9 @@ func handleListSessions(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		sessions = []coresession.Session{}
 	}
 	sessions = hub.FilterSessionsForPinnedClient(sessions, c)
+	if c.HasAuth() {
+		sessions = slices.DeleteFunc(sessions, func(s coresession.Session) bool { return !appOwnsSession(a, s) })
+	}
 	annotateSessionActivity(ctx, a, sessions)
 	c.Reply(msg.ID, wire.EventSessionsList, sessions, "")
 
