@@ -221,6 +221,33 @@ func encodeMCPPowerShellPayload(value string) string {
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
+func TestMCPServerWriteRefusesConfigFileInLimitedRun(t *testing.T) {
+	workingDir := t.TempDir()
+	dbDir := t.TempDir()
+	conn, err := db.Connect(t.Context(), dbDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Release(dbDir)) })
+	perms := permission.NewPermissionService(t.Context(), workingDir, false, nil, db.New(conn),
+		permission.WithConfigFiles(func(path string) bool { return filepath.Base(path) == "rush.json" }))
+	perms.AutoApproveSession("owner-session")
+	allowlist, err := permission.BuildRunAllowlist(permission.RunAllowlistSpec{
+		Restrict:   true,
+		AllowTools: []string{"write:write"},
+	})
+	require.NoError(t, err)
+	manager, ok := perms.(permission.SessionRunAllowlistManager)
+	require.True(t, ok)
+	manager.SetSessionRunAllowlist("owner-session", allowlist)
+
+	client := connectMCPTestClient(t, newMCPTestServer(t, perms, "owner-session", workingDir, nil))
+	allowed := callMCPTool(t, client, "Write", mcpWriteInput{Path: "notes.txt", Content: "ok"})
+	require.False(t, allowed.IsError)
+	refused := callMCPTool(t, client, "Write", mcpWriteInput{Path: "rush.json", Content: "{}"})
+	require.True(t, refused.IsError)
+	require.Contains(t, refused.Content[0].(*mcp.TextContent).Text, "Rush config file")
+	require.NoFileExists(t, filepath.Join(workingDir, "rush.json"))
+}
+
 func TestMCPServerRestrictedSessionAllowlistUsesBashInput(t *testing.T) {
 	workingDir := t.TempDir()
 	path := filepath.Join(workingDir, "read.txt")

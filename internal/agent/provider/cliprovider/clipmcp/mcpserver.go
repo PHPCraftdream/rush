@@ -128,7 +128,7 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 			return nil, err
 		}
 	} else {
-		registerMCPTools(srv, perms, sessions, sessionID, workingDir, toolCh, policy, constrained)
+		registerMCPTools(srv, perms, sessions, sessionID, workingDir, toolCh, policy, constrained, cliptool.WriteScoped(ctx))
 		if mcpProxy != nil && !constrained {
 			registerExternalMCPTools(ctx, srv, perms, sessionID, workingDir, mcpProxy, toolCh)
 		}
@@ -193,7 +193,7 @@ func trackToolCalls(srv *mcp.Server, tracker *clipspec.ToolTracker) {
 
 // registerMCPTools adds Rush native MCP tools. The constrained path includes
 // only the canonical names present in the invocation allowlist.
-func registerMCPTools(srv *mcp.Server, perms permission.Service, sessions session.Service, sessionID string, workingDir string, toolCh chan MCPToolEvent, policy ToolPolicy, constrained bool) {
+func registerMCPTools(srv *mcp.Server, perms permission.Service, sessions session.Service, sessionID string, workingDir string, toolCh chan MCPToolEvent, policy ToolPolicy, constrained, writeScoped bool) {
 	if !constrained || policyHasMCPTool(policy, "bash") {
 		registerBashTool(srv, perms, sessionID, workingDir, toolCh)
 	}
@@ -201,7 +201,7 @@ func registerMCPTools(srv *mcp.Server, perms permission.Service, sessions sessio
 		registerViewTool(srv, perms, sessionID, workingDir, toolCh)
 	}
 	if !constrained || policyHasMCPTool(policy, "write") {
-		registerWriteTool(srv, perms, sessionID, workingDir, toolCh)
+		registerWriteTool(srv, perms, sessionID, workingDir, toolCh, writeScoped)
 	}
 	if !constrained || policyHasMCPTool(policy, "glob") {
 		registerGlobTool(srv, perms, sessionID, workingDir, toolCh)

@@ -285,6 +285,9 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 		return nil, fmt.Errorf("invalid hook configuration: %w", err)
 	}
 
+	if err := applyGlobalFloor(cfg, configDocuments, groups.Global); err != nil {
+		return nil, fmt.Errorf("failed to apply global restrictions: %w", err)
+	}
 	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
 		return nil, fmt.Errorf("invalid permissions.run write scope: %w", err)
 	}

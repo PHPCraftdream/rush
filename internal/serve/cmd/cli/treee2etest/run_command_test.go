@@ -106,6 +106,15 @@ func (f *fixture) configure(t *testing.T, old, replacement string) {
 	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(string(raw), old, replacement, 1)), 0o600))
 }
 
+// allowPrivateFetch sets the global-only option that lets fetch reach loopback.
+func (f *fixture) allowPrivateFetch(t *testing.T) {
+	t.Helper()
+	dir := filepath.Join(filepath.Dir(f.cwd), "global-config")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "rush.json"),
+		[]byte(`{"options":{"allow_private_network_fetch":true}}`), 0o600))
+}
+
 // fetch and download read a local server; agentic_fetch runs a child in the
 // same tree whose private web_fetch works too. Fails if agent_turn.go again
 // refuses any of the four for a tree session.
@@ -116,7 +125,7 @@ func TestNetworkToolsInTreeSession(t *testing.T) {
 		_, _ = io.WriteString(w, "output-of-page")
 	}))
 	t.Cleanup(page.Close)
-	f.configure(t, `"options":{`, `"options":{"allow_private_network_fetch":true,`)
+	f.allowPrivateFetch(t)
 	f.model.tools["get"] = toolCall{"fetch", map[string]any{"url": page.URL, "format": "text"}}
 	f.model.tools["save"] = toolCall{"download", map[string]any{"url": page.URL, "file_path": "page.txt"}}
 	f.model.scripts["agentic"] = []step{func([]string) toolCall {

@@ -12,6 +12,11 @@ when a process password is configured and does not match). OAuth token refresh
 writes and `recent_models.*` writes persist through their own pre-existing
 exemption mechanisms and are unaffected.
 
+While a lock is set, a reload also keeps the previous `hooks` and `permissions`
+blocks: Rush never writes them, so a change on disk is a direct edit. Direct
+edits of `providers` and `mcp` are not detected, and the start-up check covers
+only `models` and custom roles.
+
 Task #57 adds one narrow exception: a write that arrives through the
 web server's UI-authenticated listener can present a per-call
 `SettingsAuthorityTrustedUI` authority (`internal/config/model/settings_authority.go`),
