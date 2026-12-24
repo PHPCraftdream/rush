@@ -1,10 +1,10 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
-import { setupMockWS } from "./helpers";
-import { sendMockWSMessage } from "./helpers";
-import { waitForWSSend } from "./helpers";
-import { makeSession } from "./helpers";
-import { makeMessage } from "./helpers";
-import { fulfillAuthOk } from "./helpers";
+import { setupMockWS } from "../helpers";
+import { sendMockWSMessage } from "../helpers";
+import { waitForWSSend } from "../helpers";
+import { makeSession } from "../helpers";
+import { makeMessage } from "../helpers";
+import { fulfillAuthOk } from "../helpers";
 
 const SESSION = "audit-sess";
 const TITLE = "Audit Session";
