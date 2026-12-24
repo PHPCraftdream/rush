@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
@@ -346,6 +347,8 @@ func TestRun_LinkedProcessRefusesForeignAndLegacyRows(t *testing.T) {
 // `true` fails the linked sub-test; a process-wide last-Load-wins flag fails
 // the main one.
 func TestRun_HomeFlagBelongsToTheAgentsStore(t *testing.T) {
+	// Linked-worktree detection is off under a test binary.
+	t.Cleanup(datadir.SetDataDirRedirectionOverride(1))
 	// Long paths: Windows runners hand out 8.3 temp names, git reports long ones.
 	mainRoot, err := filepath.EvalSymlinks(wsGitRepo(t))
 	require.NoError(t, err)

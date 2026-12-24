@@ -17,7 +17,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -225,6 +227,8 @@ func TestResolveSession_UseLastContinuesLegacyFromGitCheckout(t *testing.T) {
 // process-wide last-Load-wins flag fails the main one.
 func TestNew_HomeFlagBelongsToTheAppsStore(t *testing.T) {
 	ctx := context.Background()
+	// Linked-worktree detection is off under a test binary.
+	t.Cleanup(datadir.SetDataDirRedirectionOverride(1))
 	// Long paths: Windows runners hand out 8.3 temp names, git reports long ones.
 	mainRoot, err := filepath.EvalSymlinks(wsGitRepo(t))
 	require.NoError(t, err)
@@ -248,7 +252,10 @@ func TestNew_HomeFlagBelongsToTheAppsStore(t *testing.T) {
 	newApp := func(store *config.ConfigStore, dataDir string) *App {
 		conn, err := db.Connect(ctx, dataDir)
 		require.NoError(t, err)
-		application, err := New(ctx, conn, store)
+		// Two apps in one process: each needs its own MCP owner.
+		owner, err := mcp.AcquireStandalone()
+		require.NoError(t, err)
+		application, err := New(ctx, conn, store, WithMCPOwner(owner))
 		require.NoError(t, err)
 		t.Cleanup(application.Shutdown)
 		return application
