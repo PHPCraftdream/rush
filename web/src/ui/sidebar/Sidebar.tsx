@@ -2,7 +2,7 @@ import type { KeyboardEvent } from "react";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import { setActiveSession, removeSession } from "../../actions";
-import { ws, wsRequest, sendLoadMessages } from "../../backend";
+import { wsRequest, ownSessions, sendLoadMessages } from "../../backend";
 import type { Session } from "../../domain/types";
 import { configCarburetor } from "../../state/config/config";
 import { sessionsCarburetor } from "../../state/sessions/sessions";
@@ -104,7 +104,7 @@ export class Sidebar extends AntiHookComponent<{}, ISidebarState> {
   /** Asks the server for a new session. */
   @bind
   protected newSession(): void {
-    ws.send("create_session");
+    ownSessions.create();
   }
 
   /**

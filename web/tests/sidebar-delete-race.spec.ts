@@ -8,7 +8,7 @@
  * legitimately change while the delete reply is still in flight — the
  * confirm dialog's full-screen overlay blocks sidebar row clicks for the
  * whole window, but live events are not pointer-driven and still switch it:
- *   - session_created auto-focuses the new session (web/src/app/useWS.ts),
+ *   - session_created of an own request auto-focuses it (web/src/app/useWS.ts),
  *   - hashchange (browser back/forward) re-activates the hashed session,
  *   - sessions_list hash routing re-syncs the active session.
  *
@@ -85,13 +85,14 @@ test("BUG: active session switched away mid-delete survives the delete_session r
   expect((cmd.payload as { sessionID: string }).sessionID).toBe("race-away-x");
   expect(cmd.id).toBeTruthy();
 
-  // Mid-flight: a live session_created auto-switches the active session.
+  // Mid-flight: a new session appears and the hash switches to it.
   // The dialog's overlay blocks clicks, but not this.
   await sendMockWSMessage(page, {
     type: "session_created",
     payload: makeSession({ ID: "race-away-new", Title: "Fresh Switch" }),
   });
   await expect(page.getByTestId("session-title-race-away-new")).toBeVisible({ timeout: 2000 });
+  await page.evaluate(navigateHashTo, "race-away-new");
   expect(await currentHash(page)).toBe("#/race-away-new");
 
   // Load the new active session's transcript so its content is on screen.
@@ -124,6 +125,11 @@ test("BUG: active session switched away mid-delete survives the delete_session r
   expect(await currentHash(page)).toBe("#/race-away-new");
   await expect(page.getByText("fresh transcript intact")).toBeVisible();
 });
+
+/** Browser-side: activates a session through a hash change. */
+function navigateHashTo(id: string) {
+  window.location.hash = `#/${id}`;
+}
 
 /** Browser-side: re-activates the doomed session through a hash change. */
 function navigateHashToRaceOntoX() {
@@ -185,7 +191,7 @@ test("BUG: delete_other_sessions reconciles rows and active " +
   expect((cmd.payload as { keepID: string }).keepID).toBe("race-others-k");
   expect(cmd.id).toBeTruthy();
 
-  // Mid-flight: a live session_created both adds a row and auto-switches
+  // Mid-flight: a live session_created adds a row and the hash switches
   // the active session onto it. The server processed the delete AFTER the
   // create, so the reply confirms the new session deleted too.
   await sendMockWSMessage(page, {
@@ -193,6 +199,7 @@ test("BUG: delete_other_sessions reconciles rows and active " +
     payload: makeSession({ ID: "race-others-z", Title: "Mid-Flight Create" }),
   });
   await expect(page.getByTestId("session-title-race-others-z")).toBeVisible({ timeout: 2000 });
+  await page.evaluate(navigateHashTo, "race-others-z");
 
   await sendMockWSMessage(page, {
     type: "response",
