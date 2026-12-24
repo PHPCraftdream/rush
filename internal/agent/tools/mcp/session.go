@@ -57,6 +57,7 @@ type ClientSession struct {
 	retired       bool
 	retireCtx     context.Context
 	retireCancel  context.CancelFunc
+	calls         atomic.Int32 // leases handed to callers; health probes excluded
 }
 
 // Close cancels the session context and then closes the underlying session.
@@ -764,6 +765,7 @@ func createSessionWithAdmission(ctx context.Context, name string, m config.MCPCo
 	)
 
 	session, err := client.Connect(lifetimeCtx, transport, nil)
+	mcpdial.TrackStdio(transport)
 	stopInitTimer()
 	timeoutErrCause := context.Cause(lifetimeCtx)
 	if err == nil && lifetimeCtx.Err() != nil {
@@ -826,7 +828,7 @@ func keepContextErr(ctx context.Context, err error, cause, timeoutCause error) e
 
 func maybeTimeoutErr(err error, timeout time.Duration, cause, timeoutCause error) error {
 	if cause == timeoutCause {
-		return fmt.Errorf("timed out after %s", timeout)
+		return fmt.Errorf("%w after %s", errTimedOut, timeout)
 	}
 	return err
 }
@@ -841,6 +843,7 @@ func pingWithTimeout(ctx context.Context, session *ClientSession, timeout time.D
 }
 
 func newClientLease(session *ClientSession, ctx context.Context, releaseSession, releaseLease func(), finish func(), o *Owner, name string, cfg *config.ConfigStore, epoch uint64) *clientLease {
+	releaseSession = session.countCall(releaseSession)
 	return &clientLease{
 		session: session,
 		ctx:     ctx,

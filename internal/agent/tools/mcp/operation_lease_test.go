@@ -445,3 +445,172 @@ func newTestStreamableServer(t *testing.T, server *mcp.Server) *httptest.Server 
 	cleanupTestMCPServer(t, server, httpServer)
 	return httpServer
 }
+
+// pingBlockingSession publishes an in-memory server whose ping gets no answer
+// while blockPing reports true. Its "blocked" tool runs until release closes.
+func pingBlockingSession(t *testing.T, name string, blockPing func() bool, started, release chan struct{}) *ClientSession {
+	t.Helper()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := mcp.NewServer(&mcp.Implementation{Name: name}, nil)
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == "ping" && blockPing() {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return next(ctx, method, request)
+		}
+	})
+	mcp.AddTool(server, &mcp.Tool{Name: "blocked"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+		close(started)
+		select {
+		case <-release:
+			return &mcp.CallToolResult{}, nil, nil
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	})
+	mcp.AddTool(server, &mcp.Tool{Name: "quick"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{}, nil, nil
+	})
+	serverSession, err := server.Connect(context.Background(), serverTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = serverSession.Close() })
+	clientSession, err := mcp.NewClient(&mcp.Implementation{Name: "ping-client"}, nil).
+		Connect(context.Background(), clientTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientSession.Close() })
+	return &ClientSession{ClientSession: clientSession}
+}
+
+func TestUnansweredPingKeepsSessionWithRunningCall(t *testing.T) {
+	const name = "busy-ping"
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCall := func() { releaseOnce.Do(func() { close(release) }) }
+	var busy atomic.Bool
+	session := pingBlockingSession(t, name, busy.Load, started, release)
+
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	defer releaseCall()
+	store := config.NewTestStore(&config.Config{MCP: config.MCPs{
+		name: {Type: config.MCPStdio, Command: "unused", Timeout: 1},
+	}})
+	sessions.Set(name, session)
+	states.Set(name, ClientInfo{Name: name, State: StateConnected, Client: session})
+
+	first := make(chan error, 1)
+	go func() {
+		_, callErr := RunTool(context.Background(), store, name, "blocked", "{}")
+		first <- callErr
+	}()
+	select {
+	case <-started:
+	case callErr := <-first:
+		t.Fatalf("first call ended early: %v", callErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first call did not start")
+	}
+	busy.Store(true)
+
+	_, err = RunTool(context.Background(), store, name, "quick", "{}")
+	require.NoError(t, err)
+	current, ok := sessions.Get(name)
+	require.True(t, ok)
+	require.Same(t, session, current)
+
+	releaseCall()
+	select {
+	case callErr := <-first:
+		require.NoError(t, callErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first call did not finish")
+	}
+}
+
+func TestUnansweredPingReplacesSessionThatOnlyProbesPin(t *testing.T) {
+	const name = "idle-ping"
+	session := pingBlockingSession(t, name, func() bool { return true }, make(chan struct{}), make(chan struct{}))
+	httpServer := newTestStreamableServer(t, mcp.NewServer(&mcp.Implementation{Name: "replacement"}, nil))
+	store := isolatedMCPStore(t)
+	require.NoError(t, store.SetConfigField(config.ScopeGlobal, "mcp."+name, config.MCPConfig{
+		Type: config.MCPHttp, URL: httpServer.URL, Timeout: 1,
+	}))
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	sessions.Set(name, session)
+	states.Set(name, ClientInfo{Name: name, State: StateConnected, Client: session})
+	// What a concurrent health probe holds.
+	_, releaseProbe, usable := session.acquireOperation(context.Background())
+	require.True(t, usable)
+	defer releaseProbe()
+
+	lease, err := getOrRenewClient(context.Background(), store, name)
+	require.NoError(t, err)
+	defer lease.close()
+	require.NotSame(t, session, lease.session)
+}
+
+// switchableServer serves MCP over HTTP and answers 503 while down is set.
+func switchableServer(t *testing.T) (url string, down *atomic.Bool, refused *atomic.Int32) {
+	t.Helper()
+	down, refused = new(atomic.Bool), new(atomic.Int32)
+	server := mcp.NewServer(&mcp.Implementation{Name: "switchable"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "quick"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{}, nil, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			refused.Add(1)
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	cleanupTestMCPServer(t, server, httpServer)
+	return httpServer.URL, down, refused
+}
+
+func TestNextCallReconnectsAfterFailedRenewal(t *testing.T) {
+	const name = "reconnect-after-renewal"
+	url, down, _ := switchableServer(t)
+	store := persistedMCPStore(t, name, url, false)
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	require.NoError(t, InitializeSingle(context.Background(), name, store))
+
+	down.Store(true)
+	_, err = RunTool(context.Background(), store, name, "quick", "{}")
+	require.Error(t, err)
+	require.False(t, hasSession(name))
+
+	down.Store(false)
+	_, err = RunTool(context.Background(), store, name, "quick", "{}")
+	require.NoError(t, err)
+}
+
+func TestReconnectAfterFailedStartIsPaced(t *testing.T) {
+	const name = "reconnect-paced"
+	url, down, refused := switchableServer(t)
+	down.Store(true)
+	store := persistedMCPStore(t, name, url, false)
+	owner, err := Acquire()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close(context.Background())) }()
+	require.Error(t, InitializeSingle(context.Background(), name, store))
+
+	before := refused.Load()
+	_, err = RunTool(context.Background(), store, name, "quick", "{}")
+	require.ErrorContains(t, err, "not available")
+	attempted := refused.Load()
+	require.Greater(t, attempted, before, "the first call must try to reconnect")
+
+	_, err = RunTool(context.Background(), store, name, "quick", "{}")
+	require.ErrorContains(t, err, "not available")
+	require.Equal(t, attempted, refused.Load(), "a second attempt must wait for the pause")
+}

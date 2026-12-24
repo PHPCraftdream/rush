@@ -62,6 +62,8 @@ respectively); the rows below reflect the closed state.
 | INV-23 | The global-scope fallback for an unowned in-memory MCP definition is granted only to a registered in-flight Add transaction; every other unwritable-origin definition fails closed. | `resolveMCPMutationScope`, `hasPendingGlobalAddFor` (`mutation.go`); registration via `Owner.markPendingGlobalAdd` (`admission.go`, called from `addServerWithInitializerAndPersistenceForOwner` in `addreplace.go`) | TestBlockedProjectInitializerIsNotPendingGlobalAdd, TestProjectMCPMutationsFailClosed, TestWorkspaceDisableEnableRemovePersistInWorkspaceFile, TestReplaceServerProjectOriginRejectsBeforeCandidateConnection | `95faff44` (restricted fallback to pending adds), `f11d8fed` (origin-scoped mutations) |
 | INV-24 | A published session is retired only when its own effective definition diverges from what it was connected with — unrelated config writes, other servers' mutations, and no-op reloads must not disturb it. | `committedValidLocked`, `mcpConnectionConfigEqual` (`admission.go`); pre-ping committed-session fence in `getOrRenewClientOnceForOwner` (`lease.go`) | TestPublishedHTTPNotificationSurvivesUnrelatedReload, TestGetOrRenewFencesStaleCommittedSessionBeforePing, TestReloadFencesPublishedSessionAfterRelevantMCPChange, TestRenewedSessionNotificationSurvivesConfigMutations, TestMCPAdmissionSurvivesUnrelatedCOWUpdate | `f2914d53c` ("preserve MCP session identity across revisions") |
 | INV-25 | The source bytes a session is admitted from are captured under the server lease and revalidated at the final publication boundary; a no-op reload does not invalidate the candidate, but a semantic change to the definition or its resolved values fails the admission (stale) and the caller retries with a fresh disk snapshot a bounded number of times. | `withMCPAdmissionFinalTurn` (`init.go`); `sourceConfigValidLocked`, `configSnapshotStaleLocked` (`admission.go`); retry limit and retry path in `initClientAdmittedWithRetry`, `retryAdmission` (`init.go`) | TestMCPAdmissionFinalSourceLinearizationRejectsInPlaceChanges, TestMCPAdmissionFinalSourceLinearizationRejectsExpectedAbsentCreation, TestInitializeSlowCandidateSurvivesNoOpReload, TestReplaceAllowsNoOpReloadDuringPreparation, TestInitializeRejectsSemanticResolverChangeAndRetriesFreshCandidate, TestMCPAdmissionFinalTurnValidatesAfterLifecycleAcquisition, TestCreateTransport_PassesLifetimeContextToEveryRuntimeField, TestGetOrRenewClientBoundsCrossStoreChurn | `779802b2` (revisions; introduced CH5-3 over-fencing), `00c9911f5` (no-op vs semantic distinction — CH5-3 closed), `87de26a7` (revalidate all sources), `d2288666` (final source linearization) |
+| INV-26 | A ping that gets no answer while operations are running does not mean the server is dead: the session stays published and the caller goes on unchecked. Concurrent health probes are not operations. A ping that fails any other way, or times out on an idle session, still retires it. | `ClientSession.busyUnanswered`, `ClientSession.countCall` (`tools.go`); `newClientLease` (`session.go`); `getOrRenewClientOnceForOwner`, `currentClientLeaseFor` (`lease.go`) | TestUnansweredPingKeepsSessionWithRunningCall, TestUnansweredPingReplacesSessionThatOnlyProbesPin | audit P1-10 (2026-12-24) |
+| INV-27 | An enabled server left in the error state without a session is reconnected by the next operation, one attempt at a time per name, with a pause after a failed attempt; a canceled caller starts no pause. | `Owner.reconnect` (`tools.go`); `getOrRenewClientForOwner` (`lease.go`) | TestNextCallReconnectsAfterFailedRenewal, TestReconnectAfterFailedStartIsPaced | audit P1-11 (2026-12-24) |
 
 
 ## Classification: S / M / X (stage 1.3)
@@ -86,13 +88,13 @@ at" names the plan §2.3 migration step after which the S-law is unbreakable.
 
 | ID | Class | Structural at (§2.3) | Why |
 |---|---|---|---|
-| INV-01 | M | — | The law binds the caller/admission/init-timeout contexts of a single owner's in-flight initialization (promote handoff session.go:613-642); no owner pair is involved, so the handoff mechanism must stay. |
-| INV-02a | S | 3.8 (`owner`+`lifecycleMu`) | With per-Owner state an old owner's work can only touch its own fields, so "all state belongs to exactly one active Owner" holds by construction and the `owner == o` guards (admission.go:288, owner.go:412-414, owner.go:559) plus the cross-owner filtering rationale become dead. |
-| INV-02b | M | — | An `Owner` still binds its ConfigStore lazily (`rememberConfig` owner.go:422-424; `Acquire()` takes no store) and the implicit owner must still be proven empty before replacement (`canReclaimLocked` owner.go:334-349, `acquire` owner.go:352-372) or an abandoned owner leaks live transports/processes — both ordering laws within one owner's lifetime. |
+| INV-01 | M | — | The law binds the caller/admission/init-timeout contexts of a single owner's in-flight initialization (promote handoff session.go:614-643); no owner pair is involved, so the handoff mechanism must stay. |
+| INV-02a | S | 3.8 (`owner`+`lifecycleMu`) | With per-Owner state an old owner's work can only touch its own fields, so "all state belongs to exactly one active Owner" holds by construction and the `owner == o` guards (admission.go:288, owner.go:413-415, owner.go:560) plus the cross-owner filtering rationale become dead. |
+| INV-02b | M | — | An `Owner` still binds its ConfigStore lazily (`rememberConfig` owner.go:423-425; `Acquire()` takes no store) and the implicit owner must still be proven empty before replacement (`canReclaimLocked` owner.go:335-350, `acquire` owner.go:353-373) or an abandoned owner leaks live transports/processes — both ordering laws within one owner's lifetime. |
 | INV-03a | S | 3.1+3.7 (`stateOwners`, `sessions`) | The `owner == a.owner` and generation legs of validity (admission.go:204-206, admission.go:242-244) exist only so a stale admission cannot reach a shared registry; owner-relative state makes them tautological (deletable at 3.8). |
 | INV-03b | M | — | Epoch invalidation with bump-only-after-durable-write (admission.go:297-302) and cancel-without-bump (admission.go:535-545) is ordering among a single owner's own mutations. |
-| INV-04a | M | — | Joining every admitted init, refresh worker and session close before reset (owner.go:504-577), plus the within-owner closing fence, is resource-lifecycle ordering inside the dying owner; removing it leaks transports/processes even with no second owner. |
-| INV-04b | S | 3.7 (`sessions`) | The expired-deadline fence's stated purpose — old-owner callbacks must not mutate the next owner's registry (owner.go:494-500, `if owner == o` owner.go:559) — becomes unreachable when callbacks cannot address another owner's fields. |
+| INV-04a | M | — | Joining every admitted init, refresh worker and session close before reset (owner.go:505-578), plus the within-owner closing fence, is resource-lifecycle ordering inside the dying owner; removing it leaks transports/processes even with no second owner. |
+| INV-04b | S | 3.7 (`sessions`) | The expired-deadline fence's stated purpose — old-owner callbacks must not mutate the next owner's registry (owner.go:495-501, `if owner == o` owner.go:560) — becomes unreachable when callbacks cannot address another owner's fields. |
 | INV-05 | M | — | Disable/remove of server A racing publish/renew of server B hits the same `committedAdmissions` map of the SAME owner, so the exclusion survives per-Owner state untouched. |
 | INV-06 | M | — | Lease-before-`lifecycleMu` order, no-I/O-under-lock and cancel-outside-lock are lock discipline inside one owner (lease.go:280-296, refresh.go:333-334); the migration neither enforces nor removes them. |
 | INV-07 | M | — | Refcounted lease identity, ABA protection and (untested) sorted multi-lock order are mechanisms of one owner's registry with no cross-owner clause. |
@@ -111,18 +113,20 @@ at" names the plan §2.3 migration step after which the S-law is unbreakable.
 | INV-19 | M | — | Renewal single-flight and operation pinning are exclusion/ordering within one owner's sessions. |
 | INV-20 | M | — | HTTP cancellation fencing is transport-lifetime binding within one admission; owners are irrelevant to it. |
 | INV-21 | M | — | Stdio process-group kill and bounded diagnostics are transport-level laws with no owner dimension at all. |
-| INV-22a | M | — | Lazy barrier creation, reopen per full init, and close-before-initWG-drain (init.go:48-106, owner.go:487) are close-ordering inside one owner. |
-| INV-22b | S | 3.3 (`initDone`) | The barrier channel is already per-owner (`o.initDone`); its cross-rollover leg is carried only by the package mirror (`initDone = o.initDone` owner.go:397/init.go:60, read by `WaitForInit` init.go:257, reset owner.go:563), which dies when `initDone` moves. |
+| INV-22a | M | — | Lazy barrier creation, reopen per full init, and close-before-initWG-drain (init.go:48-106, owner.go:488) are close-ordering inside one owner. |
+| INV-22b | S | 3.3 (`initDone`) | The barrier channel is already per-owner (`o.initDone`); its cross-rollover leg is carried only by the package mirror (`initDone = o.initDone` owner.go:398/init.go:60, read by `WaitForInit` init.go:257, reset owner.go:564), which dies when `initDone` moves. |
 | INV-23 | M | — | Granting the global-scope fallback only to a registered pending Add (`resolveMCPMutationScope` mutation.go:516-535) is an authorization law inside one owner's mutation flow; ownership placement neither enforces nor removes it. |
 | INV-24 | M | — | Retire-on-definition-divergence (`mcpConnectionConfigEqual` admission.go:267-271) judges one owner's published session against its own store; unrelated-write tolerance is within-owner semantics, not cross-owner isolation. |
 | INV-25 | M | — | Source capture under the lease, final-turn revalidation and bounded retry (init.go:696-728, init.go:731-813) order one owner's admission against the store and disk, which the migration does not touch. |
+| INV-26 | M | — | Health-probe verdicts against one owner's own running operations. |
+| INV-27 | M | — | Reconnect single-flight and pacing are per-name ordering within one owner. |
 
 ### Summary
 
 | Class | Count | IDs |
 |---|---|---|
 | S | 5 | INV-02a, INV-03a, INV-04b, INV-15a (pre-existing), INV-22b |
-| M | 25 | 20 whole rows (01, 05-14, 16-21, 23-25) + halves 02b, 03b, 04a, 15b, 22a |
+| M | 27 | 22 whole rows (01, 05-14, 16-21, 23-27) + halves 02b, 03b, 04a, 15b, 22a |
 | X | 0 | — |
 
 X is empty and that is the finding, not an omission: stage 1.2 found zero
@@ -156,18 +160,18 @@ Findings about the plan's assumed structure, for stage 2 to resolve (not
 redesigned here):
 
 - The shared-state set is 12 package globals, not nine: `allTools`
-  (tools.go:39), `allPrompts` (refresh.go:388) and `allResources`
-  (tools.go:476) are consulted by `canReclaimLocked` (owner.go:338-340),
-  cleared by `clearRegistryEntriesLocked` (owner.go:581-632) and read by the exported
+  (tools.go:40), `allPrompts` (refresh.go:388) and `allResources`
+  (tools.go:477) are consulted by `canReclaimLocked` (owner.go:339-341),
+  cleared by `clearRegistryEntriesLocked` (owner.go:582-633) and read by the exported
   getters. No S-law above is fully unbreakable until these three move too.
 - INV-02a's isolation payoff holds only while consumers route through their
   acquired `*Owner`. Under thin wrappers over `currentOwner()`, a second
   ConfigStore in one process (the SDK multi-App case that motivated
   `07a69d8f`) still reaches the current owner's registry through name-only
   getters, so the `IsConfigured` per-store filtering convention
-  (owner.go:779-786) may remain necessary even after the migration.
+  (owner.go:780-787) may remain necessary even after the migration.
 - Step 3.2 (`broker`) carries no S-conversion: the broker is already shut down
-  and recreated at registry reset (owner.go:573), so no invariant depends
+  and recreated at registry reset (owner.go:574), so no invariant depends
   on cross-rollover event continuity.
 
 ## Test → invariant map
@@ -190,11 +194,14 @@ Task #903, stage 1.2. One row per test function in
 
 | Verdict | Count |
 |---|---|
-| INV-NN (one primary per test) | 219 |
+| INV-NN (one primary per test) | 223 |
 | MACHINERY | 10 |
 | VACUOUS | 0 |
-| Real tests | 229 |
+| Real tests | 233 |
 | Helpers named `Test*` (not tests) | 2 |
+
+The table includes 4 tests added 2026-12-24 (INV-26, INV-27); the baseline
+below predates them.
 
 Count vs baseline (230 via `go test -list '.*'` on Windows, see
 `docs/plans/mcp-consolidation-baseline.md`): 230 = 229 real tests + 2 helpers.
@@ -492,6 +499,10 @@ deepest mechanism-coupled oracles: `TestRenewalRetainsLeaseIdentityUntilAfterPub
 | TestMaybeTimeoutErrPreservesNonTimeoutCancellation | state_regression_test.go | INV-01 | unit of the cancellation-vs-owned-timeout classification law |
 | TestSessionCancellationClassification | state_regression_test.go | INV-01 | caller cancel/deadline, admission cancel, owned timeout classified (4 subtests) |
 | TestPingTimeoutClassification | state_regression_test.go | INV-01 | same classification on the ping path (2 subtests) |
+| TestUnansweredPingKeepsSessionWithRunningCall | operation_lease_test.go | INV-26 | unanswered ping beside a running call keeps the session |
+| TestUnansweredPingReplacesSessionThatOnlyProbesPin | operation_lease_test.go | INV-26 | a pinned probe alone does not keep a silent session |
+| TestNextCallReconnectsAfterFailedRenewal | operation_lease_test.go | INV-27 | a failed renewal is followed by a working call |
+| TestReconnectAfterFailedStartIsPaced | operation_lease_test.go | INV-27 | failed start is retried once, then paced |
 
 ## NO-TEST findings — closed by stage 1.4 (task #905)
 

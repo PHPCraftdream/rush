@@ -75,13 +75,9 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			if attachTmpDir != "" {
 				_ = os.RemoveAll(attachTmpDir)
 			}
-			return nil, fmt.Errorf("cliprovider: selected CLI %s cannot enforce this invocation's restricted tool policy", m.spec.ModelID)
-		}
-		if bridge == nil && m.spec.QwenMCPIntegration {
-			if attachTmpDir != "" {
-				_ = os.RemoveAll(attachTmpDir)
-			}
-			return nil, fmt.Errorf("cliprovider: constrained qwen calls require an invocation-pinned tool bridge")
+			return nil, fmt.Errorf("cliprovider: selected CLI %s cannot enforce this invocation's restricted tool policy "+
+				"(reviewer role or a role's tool list): it runs its own shell and file tools outside Rush; "+
+				"select an API or claude CLI model for this role", m.spec.ModelID)
 		}
 		args, err = applyRestrictedToolArgs(args, m.spec, bridge, m.mcpProxy, policy)
 		if err != nil {
@@ -195,15 +191,13 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 
 	if mcpSrv != nil {
 		if policy.Constrained {
-			if m.spec.Binary != "qwen" {
-				args, err = applyRestrictedToolArgs(args, m.spec, bridge, m.mcpProxy, policy)
-				if err != nil {
-					mcpSrv.Stop()
-					if attachTmpDir != "" {
-						_ = os.RemoveAll(attachTmpDir)
-					}
-					return nil, err
+			args, err = applyRestrictedToolArgs(args, m.spec, bridge, m.mcpProxy, policy)
+			if err != nil {
+				mcpSrv.Stop()
+				if attachTmpDir != "" {
+					_ = os.RemoveAll(attachTmpDir)
 				}
+				return nil, err
 			}
 		} else {
 			args = append(args, rushMCPToolArgsWithPolicy(bridge, m.mcpProxy, policy)...)
@@ -239,25 +233,18 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 					qwenMCPName = serverName
 					args = append(args, "--allowed-mcp-server-names", qwenMCPName, "--allowed-tools")
 					var allowed []BridgeTool
-					if policy.Constrained {
-						allowed, mcpSetupErr = policyBridgeTools(policy, bridge, m.mcpProxy)
-					} else if bridge != nil {
+					if bridge != nil {
 						allowed = bridge.Tools()
 					} else {
 						allowed, _ = BuiltinBridgeTools()
 					}
-					if mcpSetupErr != nil {
-						mcpSrv.Stop()
-						mcpSrv = nil
-					} else {
-						if len(allowed) == 0 {
-							args = append(args, "")
-						}
-						for _, tool := range allowed {
-							args = append(args, "mcp__"+qwenMCPName+"__"+tool.WireName)
-						}
-						args = append(args, "--exclude-tools", "todo_write")
+					if len(allowed) == 0 {
+						args = append(args, "")
 					}
+					for _, tool := range allowed {
+						args = append(args, "mcp__"+qwenMCPName+"__"+tool.WireName)
+					}
+					args = append(args, "--exclude-tools", "todo_write")
 				}
 			}
 		}
@@ -322,7 +309,8 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		return nil, fmt.Errorf("cliprovider: configured permission MCP server is unavailable for %s", m.spec.ModelID)
 	}
 
-	if limited {
+	// A capped call must not reach MCP servers from claude's own settings.
+	if limited || policy.Constrained {
 		args = confineToRush(args, restricted)
 	}
 

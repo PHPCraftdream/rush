@@ -41,13 +41,20 @@ func TestRetainedShebangHelper(t *testing.T) {
 
 func retainedShebangReady(t *testing.T) (*BackgroundExecution, int) {
 	t.Helper()
+	return retainedShebangStart(t, "wait")
+}
+
+// retainedShebangStart runs the helper in the background of a script that ends
+// with tail, and returns once the helper reports its pid.
+func retainedShebangStart(t *testing.T, tail string) (*BackgroundExecution, int) {
+	t.Helper()
 	if _, err := shell.LookPathSkippingWSL("bash"); err != nil {
 		t.Skipf("bash unavailable: %v", err)
 	}
 	self, err := os.Executable()
 	require.NoError(t, err)
 	dir := t.TempDir()
-	script := writeScript(t, dir, "retained.sh", "#!/usr/bin/env bash\nRUSH_SHEBANG_RETAINED_HELPER=1 '"+strings.ReplaceAll(self, "\\", "/")+"' -test.run=^TestRetainedShebangHelper$ &\nwait\n")
+	script := writeScript(t, dir, "retained.sh", "#!/usr/bin/env bash\nRUSH_SHEBANG_RETAINED_HELPER=1 '"+strings.ReplaceAll(self, "\\", "/")+"' -test.run=^TestRetainedShebangHelper$ &\n"+tail+"\n")
 	manager := NewBackgroundShellManager()
 	e, err := manager.StartRetainedOwned(context.Background(), "owner", dir, nil, "'"+script+"'", "")
 	require.NoError(t, err)
@@ -110,6 +117,23 @@ func TestRetainedShebangCancellationRegistersAndCompletes(t *testing.T) {
 	// sampling a zombie that is about to disappear.
 	require.Eventually(t, func() bool { return !procinfo.IsProcessAlive(pid) },
 		10*time.Second, 10*time.Millisecond, "SHEBANG_CHILD_SURVIVED_ACK")
+}
+
+// The script is gone and only its child holds the output: stop must reach it.
+func TestRetainedShebangStopAfterScriptExitKillsOutputHolder(t *testing.T) {
+	e, pid := retainedShebangStart(t, "exit 0")
+	// The interpreter's pid is not observable here; give it time to exit.
+	time.Sleep(2 * time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, e.Stop(ctx))
+	select {
+	case <-e.Done():
+	case <-ctx.Done():
+		t.Fatal("stop left the output holder alive")
+	}
+	require.Eventually(t, func() bool { return !procinfo.IsProcessAlive(pid) },
+		10*time.Second, 10*time.Millisecond)
 }
 
 func TestRetainedShebangPhysicalKillError(t *testing.T) {

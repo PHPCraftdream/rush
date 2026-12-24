@@ -78,3 +78,39 @@ func TestMCPToolPreservesErrorEnvelope(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPToolInfoInlinesSchemaRefs(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"user": map[string]any{"$ref": "#/$defs/User", "description": "who"},
+			"tags": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/definitions/Tag"}},
+			"tree": map[string]any{"$ref": "#/$defs/Node"},
+			"gone": map[string]any{"$ref": "#/$defs/Missing"},
+		},
+		"required": []any{"user"},
+		"$defs": map[string]any{
+			"User": map[string]any{"type": "object", "properties": map[string]any{
+				"default": map[string]any{"$ref": "#/definitions/Tag"},
+			}},
+			"Node": map[string]any{"type": "object", "properties": map[string]any{
+				"next": map[string]any{"$ref": "#/$defs/Node"},
+			}},
+		},
+		"definitions": map[string]any{"Tag": map[string]any{"type": "string"}},
+	}
+	info := (&Tool{mcpName: "refs", tool: &mcp.Tool{Name: "call", InputSchema: schema}}).Info()
+
+	encoded, err := json.Marshal(info.Parameters)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"user": {"type": "object", "description": "who", "properties": {"default": {"type": "string"}}},
+		"tags": {"type": "array", "items": {"type": "string"}},
+		"tree": {"type": "object", "properties": {"next": {"type": "object"}}},
+		"gone": {"type": "object"}
+	}`, string(encoded))
+	require.Equal(t, []string{"user"}, info.Required)
+	original, err := json.Marshal(schema["properties"])
+	require.NoError(t, err)
+	require.Contains(t, string(original), "#/$defs/User", "the server schema must not be changed")
+}

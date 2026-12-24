@@ -54,6 +54,8 @@ type storeSnapshot struct {
 	snapshots          map[string]docread.FileSnapshot
 	workspacePath      string // .rush/rush.json (recomputed on every reload)
 	overrides          RuntimeOverrides
+	// projectDocs are the project documents this generation was built from.
+	projectDocs map[string]any
 
 	// generation is a monotonically increasing counter assigned at publish
 	// time (see ConfigStore.publishLocked). It exists so a long-running
@@ -116,6 +118,9 @@ type ConfigStore struct {
 	workingDirOwnerOnce sync.Once
 	workingDirOwner     int
 	workingDirOwnerErr  error
+	// substAllowed holds the project command substitutions present at Load;
+	// written once before the first publish, nil for stores not built by Load.
+	substAllowed map[string]struct{}
 	// systemConfigPathOverride is a white-box test seam for platforms such as
 	// Windows that have no native system config path.
 	systemConfigPathOverride string
@@ -323,6 +328,8 @@ type InitialSnapshot struct {
 	// the caller; publish re-verifies them against initialLoadFingerprints.
 	ConfigPaths   []string
 	ExternalPaths []string
+	// Documents are the parsed config and .mcp.json inputs.
+	Documents []stableConfigDocument
 }
 
 // NewStore constructs a ConfigStore with its construction-time identity —
@@ -422,6 +429,7 @@ func (s *ConfigStore) publishInitialSnapshot(initial *InitialSnapshot) error {
 		trackedConfigPaths:  trackedPaths,
 		snapshots:           snapshots,
 		workspacePath:       initial.WorkspacePath,
+		projectDocs:         s.startSubstitutions(initial.Documents),
 		generation:          1,
 	})
 	return nil

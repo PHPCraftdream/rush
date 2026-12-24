@@ -377,11 +377,15 @@ with a due_at backoff and is skipped by later claims until it is due.`,
 		// and per queue.ReclaimRunning's doc comment that lock is
 		// authoritative proof no other `queue run` is alive right now —
 		// so every 'running' row at this point belongs to a dead
-		// runner, never a live-but-busy one. See that doc comment for
-		// why this does NOT use a lease/heartbeat/PID-liveness
-		// threshold (task #269's lesson: time/PID-based reclaim can
-		// steal from a runner merely busy on one long tool call).
-		if reclaimed, rerr := q.ReclaimRunning(ctx); rerr != nil {
+		// runner, never a live-but-busy one. Its `rush run` may still be
+		// alive, so ReclaimAbandoned also checks the session lock. See
+		// ReclaimRunning for why queue.lock itself needs no lease,
+		// heartbeat or PID-liveness threshold (task #269's lesson).
+		reclaimed, alive, rerr := q.ReclaimAbandoned(ctx, dataDir)
+		for _, id := range alive {
+			fmt.Fprintf(os.Stderr, "task %s: its run is still alive; left running\n", id)
+		}
+		if rerr != nil {
 			return fmt.Errorf("failed to reclaim orphaned running tasks: %w", rerr)
 		} else if reclaimed > 0 {
 			fmt.Fprintf(os.Stderr, "reclaimed %d orphaned running task(s)\n", reclaimed)
@@ -666,17 +670,7 @@ func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (st
 
 // runQueueTaskOutcome executes a single queue task by spawning rush run.
 func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Task) queueTaskOutcome {
-	sessionID := task.SessionID
-	if sessionID == "" {
-		if task.Worktree != "" {
-			// rush run --worktree defaults --session to the worktree slug;
-			// the queue follows by using the slug as the session id and
-			// passing it explicitly via --session.
-			sessionID = task.Worktree
-		} else {
-			sessionID = task.ID
-		}
-	}
+	sessionID := task.RunSessionID()
 
 	// os.Executable() resolves to whatever binary the OS currently has
 	// mapped under the canonical install path. Since deploy.go hot-swaps
@@ -756,7 +750,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 		execCmd := platform.Command(ctx, rushBin, cmdArgs...)
 		execCmd.Dir = cwd
 		execCmd.Stdin = strings.NewReader(prompt)
-		output, execErr = execCmd.Output()
+		output, execErr = queue.RunChild(execCmd)
 	}
 
 	env, ok := decodeRunEnvelope(output)
