@@ -33,7 +33,7 @@
       "properties": {
         "max_depth": {
           "type": "integer",
-          "description": "Maximum depth for the ls tool",
+          "description": "No effect; use tools.ls.max_depth",
           "default": 0,
           "examples": [
             10
@@ -41,7 +41,7 @@
         },
         "max_items": {
           "type": "integer",
-          "description": "Maximum number of items to return for the ls tool",
+          "description": "No effect; use tools.ls.max_items",
           "default": 1000,
           "examples": [
             100
@@ -617,7 +617,7 @@
         },
         "disable_metrics": {
           "type": "boolean",
-          "description": "Disable sending metrics",
+          "description": "Accepted but has no effect: no metrics are sent",
           "default": false
         },
         "initialize_as": {
@@ -638,7 +638,7 @@
         },
         "disable_notifications": {
           "type": "boolean",
-          "description": "Disable desktop notifications",
+          "description": "Accepted but has no effect: no desktop notifications are sent",
           "default": false
         },
         "disabled_skills": {
@@ -1095,7 +1095,7 @@
       "properties": {
         "compact_mode": {
           "type": "boolean",
-          "description": "Enable compact mode for the TUI interface",
+          "description": "Accepted but has no effect (the terminal UI was removed)",
           "default": false
         },
         "diff_mode": {
@@ -1104,7 +1104,7 @@
             "unified",
             "split"
           ],
-          "description": "Diff mode for the TUI interface"
+          "description": "Accepted but has no effect (the terminal UI was removed)"
         },
         "theme": {
           "type": "string",
@@ -1116,11 +1116,11 @@
         },
         "completions": {
           "$ref": "#/$defs/Completions",
-          "description": "Completions UI options"
+          "description": "Accepted but has no effect (ls limits are set by tools.ls)"
         },
         "transparent": {
           "type": "boolean",
-          "description": "Enable transparent background for the TUI interface",
+          "description": "Accepted but has no effect (the terminal UI was removed)",
           "default": false
         }
       },
