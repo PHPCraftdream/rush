@@ -140,6 +140,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		}
 		ctx = cliprovider.WithToolPolicy(ctx, cliprovider.ToolPolicy{Allowed: allowed, Constrained: true})
 	}
+	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
+		ctx = cliprovider.WithWriteScoped(ctx)
+	}
 
 	slog.Info("SessionAgent.Run: starting", "sessionID", call.SessionID, "model", smartModel.ModelCfg.Model, "promptLen", len(systemPrompt))
 

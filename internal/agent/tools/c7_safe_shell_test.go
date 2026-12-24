@@ -44,6 +44,9 @@ func TestBashTool_UnsafeReadOnlyLookalikesRequestPermission(t *testing.T) {
 		"git status --unknown-option",
 		"git diff --unknown-option",
 		"git diff --output=changed.txt",
+		`git grep \-O needle`,
+		"git log {--output=changed.txt,HEAD}",
+		"git diff [-]-output=changed.txt",
 		"kill -TERM 1",
 		"killall agent",
 	}

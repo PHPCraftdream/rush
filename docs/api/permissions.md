@@ -10,6 +10,10 @@ API token permission mode controls tool calls made during API-originated runs. T
 
 The readonly allowlist currently consists of `fs_find`, `fs_grep`, `fs_list`, `fs_read`, `git_read`, `glob`, `grep`, `ls`, `rush_info`, `rush_logs`, `sourcegraph`, and `view`. The action must be empty, `read`, or `list`; other actions are not treated as read-only. The allowlist is implemented in `internal/agent/safety/permission/session_policy.go` and may not coincide with tools called “read-only” in other contexts.
 
+## WebSocket commands
+
+WebSocket has no permission prompts and no readonly policy: agent work started there is auto-approved. A token therefore gets it only when it may auto-approve (mode `auto` with `admin` scope, or a listener with `allow_auto_approve`). For any other token these commands are refused with `forbidden: token permission mode does not allow agent work over WebSocket`: `send_message`, `interrupt_and_send`, `inject_message`, `rerun_message`, `summarize_session`, `initialize_project`, `batch_add`, `batch_answer`, `batch_drain`, `update_todos`, `set_system_prompt`, `update_message_content`, `update_message_thinking`, `update_message_part`. Scope checks still apply. `create_session` and `fork_session` work but never arm auto-approval for such a token. Use the REST API to run with `ask` or `readonly`. The web UI of `rush web` is not affected.
+
 ## Permission broker and REST endpoints
 
 The API permission broker observes requests registered to an active API run, emits permission requests, and applies the decision through the existing permission service. Pending requests are scoped to the owning token, unless the caller has `admin` scope.

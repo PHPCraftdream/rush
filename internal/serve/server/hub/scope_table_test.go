@@ -139,3 +139,25 @@ func isolateAPIGlobals(t *testing.T) {
 	t.Setenv("RUSH_GLOBAL_CONFIG", dir)
 	t.Setenv("RUSH_GLOBAL_DIR", dir)
 }
+
+func TestMayAutoApprove(t *testing.T) {
+	if !(&Client{}).MayAutoApprove() {
+		t.Error("a client without a principal (web UI) must auto-approve")
+	}
+	for _, tc := range []struct {
+		mode, scope   string
+		listener, may bool
+	}{
+		{"", "admin", true, false},
+		{"ask", "admin", true, false},
+		{"readonly", "admin", true, false},
+		{"auto", "admin", false, true},
+		{"auto", "run", false, false},
+		{"auto", "run", true, true},
+	} {
+		c := &Client{auth: NewClientAuth(apiauth.Principal{Permission: tc.mode, Scopes: []string{tc.scope}}, CommandPolicy{AllowAutoApprove: tc.listener})}
+		if got := c.MayAutoApprove(); got != tc.may {
+			t.Errorf("mode %q scope %q listener %t: got %t", tc.mode, tc.scope, tc.listener, got)
+		}
+	}
+}

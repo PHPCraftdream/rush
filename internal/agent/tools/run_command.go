@@ -72,7 +72,7 @@ type RunCommandPermissionsParams struct {
 // RunAllowlistCommand synthesizes a single shell-like command string from
 // program and args so allow_bash patterns (permissions.run) written for the bash tool
 // match run_command calls the same way (e.g. "go test" matches
-// program "go", args ["test", "./..."]). Each argument that is not
+// program "go", args ["test", "./..."]). The program and each argument not
 // already shell-safe is quoted with mvdan.cc/sh/v3/syntax.Quote
 // (LangBash) so metacharacters inside an argument can never make the
 // synthesized string parse as a compound command.
@@ -80,8 +80,8 @@ func (p RunCommandPermissionsParams) RunAllowlistCommand() string {
 	if p.Program == "" {
 		return ""
 	}
-	parts := []string{p.Program}
-	for _, arg := range p.Args {
+	parts := make([]string, 0, len(p.Args)+1)
+	for _, arg := range append([]string{p.Program}, p.Args...) {
 		quoted, err := syntax.Quote(arg, syntax.LangBash)
 		if err != nil {
 			quoted = strconv.Quote(arg)
@@ -168,8 +168,8 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 
 			// A17: same orchestrator-commits rule as the bash tool — git
 			// writes are refused for runs rooted in a linked worktree, keyed
-			// on the resolved exec directory.
-			if agentguard.IsLinkedWorktree(execDir) {
+			// on the trusted run root and the resolved exec directory.
+			if agentguard.IsLinkedWorktree(workingDir) || agentguard.IsLinkedWorktree(execDir) {
 				if gitErr := agentguard.CheckGitWritesArgs(argv); gitErr != nil {
 					return fantasy.NewTextErrorResponse(gitErr.Error()), nil
 				}

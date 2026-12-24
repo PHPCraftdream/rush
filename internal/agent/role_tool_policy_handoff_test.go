@@ -14,6 +14,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -219,4 +220,43 @@ func rolePolicyCallToolNames(call fantasy.Call) []string {
 		}
 	}
 	return names
+}
+
+func TestRunTurnMarksWriteScopedTurnForCLIProviders(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	hbIsolateEnv(t)
+	env := testEnv(t)
+	scope, err := writescope.Compile(t.TempDir(), []string{"src/**"}, nil)
+	require.NoError(t, err)
+
+	for _, scoped := range []bool{true, false} {
+		model := &rolePolicyCaptureModel{provider: "capture", model: "capture-model"}
+		modelRef := Model{
+			Model:      usagepolicy.NewPeakHoursRequestModel(callbeat.WrapLanguageModelForTest(model), func(context.Context) error { return nil }),
+			CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000},
+			ModelCfg:   config.SelectedModel{Provider: "local-cli", Model: "chosen-model"},
+		}
+		agent := testSessionAgent(env, modelRef.Model, modelRef.Model, "scope-test").(*sessionAgent)
+		agent.SetModels(modelRef, modelRef)
+		sess, err := env.sessions.Create(t.Context(), "write scope")
+		require.NoError(t, err)
+		_, err = env.messages.Create(t.Context(), sess.ID, message.CreateMessageParams{
+			Role:  message.User,
+			Parts: []message.ContentPart{message.TextContent{Text: "prior context"}},
+		})
+		require.NoError(t, err)
+		options := &CallOptions{}
+		if scoped {
+			options.WriteScope = scope
+		}
+		ctx := WithCallOptions(t.Context(), options)
+		t.Cleanup(options.BuildScope.Close)
+
+		_, err = agent.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "inspect", CallOptions: options})
+		require.NoError(t, err)
+
+		capturedCtx, _ := model.snapshot()
+		require.NotNil(t, capturedCtx)
+		require.Equal(t, scoped, cliprovider.WriteScoped(capturedCtx))
+	}
 }

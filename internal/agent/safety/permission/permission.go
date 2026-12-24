@@ -491,18 +491,7 @@ func falseOrTool(opts CreatePermissionRequest) bool {
 }
 
 func (s *permissionService) authorizeRestricted(opts CreatePermissionRequest, toolAction bool) (bool, bool) {
-	s.runAllowlistBySessionMu.RLock()
-	sessionEntry, hasSessionGate := s.runAllowlistBySession[opts.SessionID]
-	baseline, hasBaseline := s.runAllowlistBaselineBySession[opts.SessionID]
-	s.runAllowlistBySessionMu.RUnlock()
-
-	gate := s.runAllowlistGate.load()
-	switch {
-	case hasSessionGate:
-		gate = sessionEntry.allowlist
-	case hasBaseline:
-		gate = baseline
-	}
+	gate := s.runGate(opts.SessionID)
 	if !gate.IsRestricted() {
 		return false, true
 	}
@@ -510,6 +499,32 @@ func (s *permissionService) authorizeRestricted(opts CreatePermissionRequest, to
 		return true, gate.toolAllowed(opts.ToolName, opts.Action)
 	}
 	return true, gate.allowsRequest(opts)
+}
+
+// runGate is the restricted-run allowlist that judges sessionID.
+func (s *permissionService) runGate(sessionID string) RunAllowlist {
+	s.runAllowlistBySessionMu.RLock()
+	defer s.runAllowlistBySessionMu.RUnlock()
+	if entry, ok := s.runAllowlistBySession[sessionID]; ok {
+		return entry.allowlist
+	}
+	if baseline, ok := s.runAllowlistBaselineBySession[sessionID]; ok {
+		return baseline
+	}
+	return s.runAllowlistGate.load()
+}
+
+// RunRestricted implements RunRestrictionReporter. It follows Request's
+// precedence: deny gate, then session policy, then the run allowlist.
+func (s *permissionService) RunRestricted(sessionID string) bool {
+	if s.SessionDenied(sessionID) {
+		return true
+	}
+	if policy, ok := s.sessionPolicy(sessionID); ok {
+		return policy.mode != sessionPolicyAuto
+	}
+	gate := s.runGate(sessionID)
+	return gate.IsRestricted()
 }
 
 func (s *permissionService) AutoApproveSession(sessionID string) {

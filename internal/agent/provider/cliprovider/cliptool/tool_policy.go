@@ -31,6 +31,19 @@ func ToolPolicyFrom(ctx context.Context) (ToolPolicy, bool) {
 	return policy, ok
 }
 
+type writeScopedContextKey struct{}
+
+// WithWriteScoped marks an invocation whose file writes are limited to a scope.
+func WithWriteScoped(ctx context.Context) context.Context {
+	return context.WithValue(ctx, writeScopedContextKey{}, true)
+}
+
+// WriteScoped reports the WithWriteScoped mark.
+func WriteScoped(ctx context.Context) bool {
+	scoped, _ := ctx.Value(writeScopedContextKey{}).(bool)
+	return scoped
+}
+
 func toolPolicyAllows(ctx context.Context, name string) bool {
 	policy, ok := ToolPolicyFrom(ctx)
 	return !ok || !policy.Constrained || slices.Contains(policy.Allowed, name)

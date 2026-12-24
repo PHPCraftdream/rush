@@ -13,29 +13,33 @@ import (
 // owns commits in delegated runs; an agent run inside a linked worktree
 // must not reach for them.
 var gitWriteSubcommands = map[string]bool{
-	"add":           true,
-	"am":            true,
-	"apply":         true,
-	"cherry-pick":   true,
-	"checkout":      true,
-	"clean":         true,
-	"commit":        true,
-	"fast-import":   true,
-	"filter-branch": true,
-	"merge":         true,
-	"mv":            true,
-	"pack-refs":     true,
-	"pull":          true,
-	"push":          true,
-	"rebase":        true,
-	"reset":         true,
-	"restore":       true,
-	"replace":       true,
-	"rm":            true,
-	"stash":         true,
-	"update-ref":    true,
-	"symbolic-ref":  true,
-	"worktree":      true,
+	"add":            true,
+	"am":             true,
+	"apply":          true,
+	"cherry-pick":    true,
+	"checkout":       true,
+	"clean":          true,
+	"commit":         true,
+	"fast-import":    true,
+	"filter-branch":  true,
+	"merge":          true,
+	"mv":             true,
+	"pack-refs":      true,
+	"pull":           true,
+	"push":           true,
+	"rebase":         true,
+	"reset":          true,
+	"restore":        true,
+	"replace":        true,
+	"rm":             true,
+	"stash":          true,
+	"update-ref":     true,
+	"symbolic-ref":   true,
+	"worktree":       true,
+	"switch":         true,
+	"update-index":   true,
+	"read-tree":      true,
+	"checkout-index": true,
 }
 
 // gitBranchDeleteFlags are branch subcommand's state-mutating flags. Plain
@@ -69,13 +73,19 @@ func (e *GitWriteError) Error() string {
 // CheckGitWrites inspects a shell command string for git state-mutating
 // invocations and returns *GitWriteError for the first one. Read-only git
 // (status/diff/log/show/rev-parse/ls-files/blame/grep, plain `git branch`,
-// …) passes. Reuses the same segment-splitting, wrapper-stripping and
-// shell-runner recursion as Check, so `git reset --hard` behind `bash -c`
-// or `env` is still caught.
+// …) passes. Two passes, either may refuse: the textual segments (same
+// splitting as Check) and the shell syntax tree.
 func CheckGitWrites(command string) error {
 	if command == "" {
 		return nil
 	}
+	if err := checkGitWritesSegments(command); err != nil {
+		return err
+	}
+	return checkGitWritesSyntax(command)
+}
+
+func checkGitWritesSegments(command string) error {
 	for _, segment := range splitChained(command) {
 		tokens := tokenize(segment)
 		for _, candidate := range shell.CommandCandidatesForPlatform(tokens, true) {
@@ -150,13 +160,18 @@ func checkGitWritesTokens(tokens []string, snippet string) error {
 	return nil
 }
 
+var gitValueOptions = map[string]bool{
+	"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
+	"--namespace": true, "--super-prefix": true, "--config-env": true,
+}
+
 // gitSubcommand finds git's subcommand token, skipping global options that
 // take a value (-C <path>, -c <config>) and valueless flags.
 func gitSubcommand(args []string) string {
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		switch {
-		case tok == "-C" || tok == "-c":
+		case gitValueOptions[tok]:
 			i++
 		case strings.HasPrefix(tok, "-"):
 			// --git-dir=x and friends carry their value inside the token.
@@ -168,6 +183,10 @@ func gitSubcommand(args []string) string {
 }
 
 func gitWriteDecision(sub string, rest []string, segment string) error {
+	if strings.Contains(sub, gitDynamic) ||
+		((sub == "branch" || sub == "tag") && hasDynamicFlag(rest)) {
+		return &GitWriteError{Subcommand: "opaque", Snippet: segment}
+	}
 	if sub == "branch" {
 		for _, tok := range rest {
 			if gitBranchDeleteFlags[tok] {

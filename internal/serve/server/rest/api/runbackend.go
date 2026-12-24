@@ -178,7 +178,7 @@ func (b *AppAPIRunBackend) StartWithSelection(ctx context.Context, runID, sessio
 	if mode != "ask" && mode != "readonly" && mode != "auto" {
 		mode = "invalid"
 	}
-	if (mode == "readonly" || mode == "auto") && policies == nil {
+	if mode != "invalid" && policies == nil {
 		return nil, ErrAPIRunBackendGateUnavailable
 	}
 	if mode == "auto" && !config.APITokenScopeAllows(principal.Scopes, "admin") && !b.allowAutoApprove {
@@ -222,6 +222,7 @@ func (b *AppAPIRunBackend) StartWithSelection(ctx context.Context, runID, sessio
 			return nil, ErrAPIRunBackendGateUnavailable
 		}
 		brokerRegistered = true
+		policies.SetSessionAsk(sessionID, runID)
 	case "readonly":
 		policies.SetSessionReadonly(sessionID, runID)
 	case "auto":
@@ -231,12 +232,12 @@ func (b *AppAPIRunBackend) StartWithSelection(ctx context.Context, runID, sessio
 	}
 	probe.Release()
 
-	gateArmed := mode != "ask"
+	gateArmed := true
 	defer func() {
 		if gateArmed {
 			if mode == "invalid" {
 				manager.ReleaseSessionDeny(sessionID, runID)
-			} else if mode != "ask" {
+			} else {
 				policies.ReleaseSessionPolicy(sessionID, runID)
 			}
 		}
@@ -287,7 +288,7 @@ func (b *AppAPIRunBackend) StartWithSelection(ctx context.Context, runID, sessio
 				}
 				if mode == "invalid" {
 					manager.ReleaseSessionDeny(sessionID, runID)
-				} else if mode != "ask" {
+				} else {
 					policies.ReleaseSessionPolicy(sessionID, runID)
 				}
 				if completionBrokerRegistered {
