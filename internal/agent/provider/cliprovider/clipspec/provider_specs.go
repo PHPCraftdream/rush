@@ -93,6 +93,12 @@ type CLISpec struct {
 	EffortLevels []string
 }
 
+// Confinable reports whether rush can remove the CLI's own tools. Only claude
+// can: qwen's --allowed-tools merely pre-approves.
+func (s CLISpec) Confinable() bool {
+	return s.SupportsRestrictedTools && s.Binary == "claude"
+}
+
 // claudeArgs returns a BuildArgs func for a claude CLI model.
 // extra allows passing additional static flags (e.g. "--effort", "high").
 func claudeArgs(model string, extra ...string) func(bool) []string {

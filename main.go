@@ -12,25 +12,31 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"strings"
 
 	_ "github.com/PHPCraftdream/rush/internal/kit/sys/dns"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
-	_ "github.com/joho/godotenv/autoload"
 )
 
 func main() {
 	stopSignals := cli.InstallProcessStop()
 	defer stopSignals()
 	// Guard against running from inside the source tree. Package init()
-	// functions (godotenv autoload, internal/dns) necessarily run before
-	// main(); cmd dispatch, job-object assignment, and the
-	// pprof listener — runs strictly after this check, because a stale dev
+	// functions (internal/dns) necessarily run before main(); cmd dispatch,
+	// job-object assignment, and the pprof listener — runs strictly after this check, because a stale dev
 	// binary can silently cause incorrect behavior even for --help and
 	// --version.
 	if err := platform.GuardSourceTreeRun(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+
+	// Before anything reads configuration or proxy variables.
+	if skipped := env.LoadDotenv(".env"); len(skipped) > 0 {
+		fmt.Fprintf(os.Stderr, "rush: ignored from .env (set them in the environment instead): %s\n",
+			strings.Join(skipped, ", "))
 	}
 
 	if err := platform.AssignToNewJobObject(); err != nil {

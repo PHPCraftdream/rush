@@ -57,6 +57,20 @@ type streamEvent = clipspec.StreamEvent
 // CL-C facade alias: StreamResult moved to clipstream (design §3.3 S3).
 type StreamResult = clipstream.StreamResult
 
+// CheckFetchModel refuses a CLI model that keeps its own tools: agentic_fetch
+// runs its model auto-approved over untrusted web content.
+func CheckFetchModel(m fantasy.LanguageModel) error {
+	if m.Provider() != ProviderID {
+		return nil
+	}
+	i := slices.IndexFunc(All, func(s CLISpec) bool { return s.ModelID == m.Model() })
+	if i >= 0 && All[i].Confinable() {
+		return nil
+	}
+	return fmt.Errorf("agentic_fetch refused: %s runs its own shell and file tools outside Rush, "+
+		"so it cannot process untrusted web content; select an API or claude CLI model for this role", m.Model())
+}
+
 // ProviderType is the catwalk.Type value used for CLI providers.
 const ProviderType = catalog.LocalCLIProviderType
 

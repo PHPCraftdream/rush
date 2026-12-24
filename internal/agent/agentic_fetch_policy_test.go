@@ -5,16 +5,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 
+	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/config"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -95,6 +103,61 @@ func TestPrivateFetchPolicyBindingOmissionLogging(t *testing.T) {
 			require.NoError(t, resolveErr)
 			require.NotNil(t, resolved, "private fetch registry keeps the pinned view leaf")
 			require.Equal(t, []string{"restricted", "tool"}, policyLeafBaselineStack(resolved))
+		})
+	}
+}
+
+// A CLI model that keeps its own tools never gets the page. "fast role" fails
+// without the CheckFetchModel call in agenticFetchTool; "session worker
+// override" without the CheckModel field it passes to runSubAgent.
+func TestAgenticFetchRefusesUnconfinableCLIModel(t *testing.T) {
+	const modelID = "cli-codex-gpt-5-5"
+	for _, override := range []bool{false, true} {
+		name := "fast role"
+		if override {
+			name = "session worker override"
+		}
+		t.Run(name, func(t *testing.T) {
+			var fetched atomic.Int64
+			page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fetched.Add(1)
+				_, _ = io.WriteString(w, "page")
+			}))
+			t.Cleanup(page.Close)
+			fastSrv := singleTurnSSEServer(nil)
+			t.Cleanup(fastSrv.Close)
+			h := newRound2LiveHarness(t, fastSrv, fastSrv)
+			cfg := h.coord.cfg.Config()
+			cfg.Options.DataDirectory = t.TempDir()
+			cfg.Providers.Set(cliprovider.ProviderID, config.ProviderConfig{
+				ID: cliprovider.ProviderID, Type: cliprovider.ProviderType,
+				Models: []catwalk.Model{{ID: modelID, ContextWindow: 200000, DefaultMaxTokens: 1000}},
+			})
+			sess, err := h.coord.sessions.Create(t.Context(), "parent")
+			require.NoError(t, err)
+			ctx := context.WithValue(t.Context(), tools.SessionIDContextKey, sess.ID)
+			ctx = context.WithValue(ctx, tools.MessageIDContextKey, "msg-unconfinable")
+			if override {
+				require.NoError(t, h.coord.sessions.UpdateWorkerReviewerModels(ctx, sess.ID,
+					&session.ModelSlotUpdate{Provider: cliprovider.ProviderID, Model: modelID}, nil))
+				ctx = WithCallOptions(ctx, &CallOptions{WebTurnOptIn: true})
+			} else {
+				cfg.Models[config.SelectedModelTypeFast] = config.SelectedModel{Provider: cliprovider.ProviderID, Model: modelID}
+			}
+			tool, err := h.coord.agenticFetchTool(ctx, &http.Client{})
+			require.NoError(t, err)
+
+			resp, err := tool.Run(ctx, fantasy.ToolCall{
+				ID: "call-unconfinable", Name: tools.AgenticFetchToolName,
+				Input: `{"prompt":"read","url":"` + page.URL + `"}`,
+			})
+
+			require.NoError(t, err)
+			require.True(t, resp.IsError)
+			require.Contains(t, resp.Content, "agentic_fetch refused: "+modelID)
+			if !override {
+				require.Zero(t, fetched.Load(), "refused before the page is fetched")
+			}
 		})
 	}
 }
