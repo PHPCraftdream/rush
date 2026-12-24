@@ -391,6 +391,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 	}
 
 	summaryPromptText := provauth.BuildSummaryPrompt(currentSession.Todos)
+	var persist summaryPersist
 	var discardRetryContent bool
 	truncateAbandonedContent := func() error {
 		if !discardRetryContent {
@@ -470,6 +471,9 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 				return err
 			}
 			summaryMessage.AppendReasoningContent(text)
+			if !persist.due() {
+				return nil
+			}
 			return c.host.CompactionMessages().Update(ctx, summaryMessage)
 		},
 		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
@@ -490,6 +494,9 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 				return err
 			}
 			summaryMessage.AppendContent(text)
+			if !persist.due() {
+				return nil
+			}
 			return c.host.CompactionMessages().Update(ctx, summaryMessage)
 		},
 	})
@@ -734,4 +741,18 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 		}
 	}
 	return nil
+}
+
+// summaryPersistInterval paces the row rewrites of a streaming summary; the
+// finishing write carries whatever a skipped delta added.
+const summaryPersistInterval = 250 * time.Millisecond
+
+type summaryPersist struct{ last time.Time }
+
+func (p *summaryPersist) due() bool {
+	if !p.last.IsZero() && time.Since(p.last) < summaryPersistInterval {
+		return false
+	}
+	p.last = time.Now()
+	return true
 }

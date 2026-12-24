@@ -592,6 +592,9 @@ func ResumeLocalRoot(ctx context.Context, p BatchCLIParams, target string, caps 
 // batchPausePollInterval paces the pause check: parking notifies no waiter.
 const batchPausePollInterval = 200 * time.Millisecond
 
+// batchControlPollInterval paces the control pump, which reads through the writer.
+const batchControlPollInterval = 200 * time.Millisecond
+
 // waitRootOrPause waits until the root settles (nil result) or every started
 // unfinished leaf waits for a human answer and no other can start without one.
 // A paused root is handed off and its stored result returned. Queued controls
@@ -603,7 +606,7 @@ func waitRootOrPause(ctx context.Context, p BatchCLIParams, owner, root string, 
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := install.WaitCLI(waitCtx, jobbatch.ID(root)); done <- err }()
-	controls := time.NewTicker(20 * time.Millisecond)
+	controls := time.NewTicker(batchControlPollInterval)
 	defer controls.Stop()
 	pause := time.NewTicker(batchPausePollInterval)
 	defer pause.Stop()

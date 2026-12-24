@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -284,4 +285,24 @@ func mustEmbeddedVersions(t *testing.T) []int64 {
 	v, err := embeddedVersions(embeddedMigrationsFS(t, nil))
 	require.NoError(t, err)
 	return v
+}
+
+// Break: log the transaction result at slog.LevelInfo unconditionally.
+func TestRetrySQLiteBusyTransactionQuietOnFirstTrySuccess(t *testing.T) {
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "quiet.db"))
+	var out strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	run := func(body error) {
+		_, err := RetrySQLiteBusyTransaction(t.Context(), SQLiteBusyRetryPolicy{Attempts: 1},
+			func() (*sql.Tx, error) { return conn.BeginTx(t.Context(), nil) },
+			func(*sql.Tx) error { return body })
+		require.ErrorIs(t, err, body)
+	}
+
+	run(nil)
+	require.NotContains(t, out.String(), "SQLite transaction retry result")
+	run(context.Canceled)
+	require.Contains(t, out.String(), "outcome=failed")
 }

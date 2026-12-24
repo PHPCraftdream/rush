@@ -162,13 +162,12 @@ const onHashChange = (): void => {
 /**
  * Keeps busy flags only for sessions that still have queued work (task #726).
  *
- * The server appends an authoritative agent_busy frame for every session to
- * each sessions_list reply (handleListSessions in internal/serve/server/handlers_sessions.go),
- * so the list refresh re-marks sessions that are truly still running. But a
+ * Every sessions_list row carries the server's authoritative busy flag
+ * (handleListSessions), so the refresh re-marks sessions still running. But a
  * disconnect can swallow the final agent_busy=false of a turn that ended while
  * offline; blindly clearing left such a session queued messages with no trigger
- * that would ever flush them. When the replay reports busy=false, the agent_busy
- * handler flushes the queue as a fresh send_message.
+ * that would ever flush them. When a row reports busy=false, the queue is
+ * flushed as a fresh send_message.
  */
 const reconcileBusyAgainstQueue = (): void => {
   const nextBusy = busyCarburetor.getData().busySessions.filter(hasQueuedMessages);
@@ -268,7 +267,7 @@ const onSessionDeleted = (msg: WSMessage): void => {
  * Drops queued messages, busy flags and sub-agent state of sessions the fresh list no longer knows.
  *
  * Offline-deletion reconcile (tasks #726/#727): a session deleted while this tab
- * was disconnected never gets its authoritative agent_busy replay nor the
+ * was disconnected never gets its authoritative busy flag nor the
  * cascade session_deleted pushes, so its queue, busy flag and sub-agent branch
  * would be stranded forever. Sessions.Delete removes sub-sessions with their
  * parent and ListSessions only returns top-level rows, so a parent absent from
@@ -316,6 +315,20 @@ const routeAfterSessionsList = (sessions: readonly Session[]): void => {
 };
 
 /**
+ * Applies the turn state the rows carry; an idle session flushes its queue.
+ *
+ * @param rows - the sessions_list rows
+ */
+const applyTurnStates = (rows: readonly Session[]): void => {
+  for (const row of rows) {
+    if (row.SummarizeQueued !== undefined) busyCarburetor.setSummarizeQueued(row.ID, row.SummarizeQueued);
+    if (row.AgentBusy === undefined) continue;
+    busyCarburetor.setBusy(row.ID, row.AgentBusy);
+    if (!row.AgentBusy) flushQueuedMessagesOnIdle(row.ID, sendQueuedPayload);
+  }
+};
+
+/**
  * The sessions list arrived: guard against stale replies, reconcile, then route.
  *
  * @param msg - the sessions_list frame
@@ -338,6 +351,7 @@ const onSessionsList = (msg: WSMessage): void => {
   }
 
   reapOfflineDeletions(sessions);
+  applyTurnStates(raw);
 
   // Foreign-owned active session: kick a load_messages refresh on every
   // sessions_list poll too. This guarantees we never sit longer than the

@@ -158,6 +158,10 @@ type Session struct {
 	// the web server's session list; the same derivation as `sessions list`'s
 	// "running" promotion (batch live-work reads, App.LiveSessionDrivers).
 	HasLiveOwnWork bool `json:",omitempty"`
+	// AgentBusy and SummarizeQueued are this server's live turn state, set only
+	// on the sessions_list reply; nil elsewhere. Wire-only.
+	AgentBusy       *bool `json:",omitempty"`
+	SummarizeQueued *bool `json:",omitempty"`
 }
 
 // ModelSlotUpdate is an explicit provider/model pair for one session model
