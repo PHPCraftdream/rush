@@ -20,6 +20,7 @@ import (
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openai"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -218,7 +219,17 @@ func (m *publicResponsesModel) StreamObject(ctx context.Context, call fantasy.Ob
 	}, nil
 }
 
+// publicResponsesRejection marks a server rejection: it is already no-replay,
+// and re-wrapping it would hide the server's text.
+type publicResponsesRejection struct{ error }
+
+func (e *publicResponsesRejection) Unwrap() error { return e.error }
+
 func guardPublicResponsesError(attempt *publicResponsesAttempt, err error) error {
+	var rejection *publicResponsesRejection
+	if errors.As(err, &rejection) {
+		return rejection
+	}
 	if err != nil && attempt.sent.Load() {
 		return nettransport.ResponsesWSNoReplay(err)
 	}
@@ -494,7 +505,8 @@ func (b *publicResponsesWSBody) Read(p []byte) (int, error) {
 		}
 		switch event.Type {
 		case "error", "response.failed":
-			return 0, b.conn.Abort(errors.New("responses server rejected exchange"))
+			terminal := b.conn.Abort(errors.New("responses server rejected exchange"))
+			return 0, &publicResponsesRejection{codexprovider.PublicResponsesFailure(terminal, raw, "https://api.openai.com/v1/responses")}
 		case "response.completed":
 			if event.Response.Status != "completed" {
 				return 0, b.conn.Abort(errors.New("invalid Responses completion"))
