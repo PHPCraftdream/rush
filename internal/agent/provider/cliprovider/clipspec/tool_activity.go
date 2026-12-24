@@ -102,6 +102,16 @@ func (t *ToolTracker) endCLI() {
 	}
 }
 
+// Busy reports a tool call still running.
+func (t *ToolTracker) Busy() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.open) > 0
+}
+
 // Close releases everything still open.
 func (t *ToolTracker) Close() {
 	if t == nil {

@@ -2,8 +2,16 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
 	wsproto "github.com/PHPCraftdream/rush/internal/serve/server/wire"
@@ -153,5 +161,58 @@ func TestConfigWireReplyHidesLocalPathsFromReadToken(t *testing.T) {
 		if !bytes.Contains(body, []byte(`"theme":"dark"`)) {
 			t.Errorf("scopes %v: theme missing: %s", tc.scopes, body)
 		}
+	}
+}
+
+func TestSkillsReplyHidesLocalPathsBelowConfigScope(t *testing.T) {
+	snapshot := wsproto.SkillsSnapshot{
+		Skills: []wsproto.SkillInfo{{Name: "review", Path: "/home/me/skills/review/SKILL.md"}},
+		Paths:  []string{"/home/me/skills"},
+	}
+	for _, tc := range []struct {
+		scopes    []string
+		wantPaths bool
+	}{{[]string{"read"}, false}, {[]string{"config"}, true}} {
+		client := &Client{send: make(chan []byte, 1), auth: NewClientAuth(apiauth.Principal{Scopes: tc.scopes}, CommandPolicy{})}
+		client.Reply("1", wsproto.EventSkills, snapshot, "")
+		var body []byte
+		select {
+		case body = <-client.send:
+		default:
+			t.Fatalf("scopes %v: no reply queued", tc.scopes)
+		}
+		if got := bytes.Contains(body, []byte("/home/me/skills")); got != tc.wantPaths {
+			t.Errorf("scopes %v: paths present = %v, want %v\n%s", tc.scopes, got, tc.wantPaths, body)
+		}
+		if !bytes.Contains(body, []byte(`"name":"review"`)) {
+			t.Errorf("scopes %v: skill name missing: %s", tc.scopes, body)
+		}
+	}
+}
+
+// A policy listener whose Auth sets no principal must not hand out the
+// unrestricted (built-in UI) connection.
+func TestGateRefusesPolicyClientWithoutPrincipal(t *testing.T) {
+	ctx := t.Context()
+	h := NewHub()
+	go h.Run(ctx)
+	var workers sync.WaitGroup
+	server := httptest.NewServer(NewGate(GateOptions{
+		Hub: h, Ctx: ctx, Workers: &workers,
+		CheckOrigin: func(*http.Request) bool { return true },
+		OnIncoming:  func(context.Context, *Client, []byte) {},
+	}))
+	t.Cleanup(server.Close)
+
+	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	defer response.Body.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _, err = conn.ReadMessage()
+	if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+		t.Fatalf("read = %v, want a policy-violation close", err)
 	}
 }

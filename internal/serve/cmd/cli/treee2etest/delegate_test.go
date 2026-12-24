@@ -268,7 +268,7 @@ func fetchFixture(t *testing.T, f *fixture, body string) (pageURL, secret string
 		_, _ = io.WriteString(w, body)
 	}))
 	t.Cleanup(page.Close)
-	f.configure(t, `"options":{`, `"options":{"allow_private_network_fetch":true,`)
+	f.allowPrivateFetch(t)
 	secret = filepath.Join(f.cwd, "secret.txt")
 	require.NoError(t, os.WriteFile(secret, []byte("output-of-secret"), 0o600))
 	return page.URL, secret

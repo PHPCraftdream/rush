@@ -287,12 +287,18 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 		return fmt.Errorf("invalid hook configuration on reload: %w", err)
 	}
 
+	globalDocs, projectDocs := s.splitDocuments(configDocuments)
+	if err := cfgmerge.ApplyGlobalFloor(cfg, globalDocs, projectDocs); err != nil {
+		return fmt.Errorf("failed to apply global restrictions on reload: %w", err)
+	}
 	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
 		return fmt.Errorf("invalid permissions.run write scope: %w", err)
 	}
 	if err := cfg.Options.Store.Validate(); err != nil {
 		return err
 	}
+	s.keepLockedPolicy(cfg, prev.config)
+	mcpOff := s.holdEnables(cfg, prev, slices.Concat(configDocuments, externalDocuments))
 
 	// env/resolvers are built fresh from the real process environment on
 	// every reload. The candidate resolver carries ctx so cancellation can
@@ -356,6 +362,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 		workspacePath:       workspacePath,
 		overrides:           prev.overrides,
 		projectDocs:         hold.next,
+		mcpOff:              mcpOff,
 	}
 	stalenessPaths := docread.ConfigAndMCPStalenessPaths(docread.LookupConfigCandidates(s.workingDir), s.workingDir)
 	stalenessPaths = append(stalenessPaths, workspacePath, s.globalDataPath)

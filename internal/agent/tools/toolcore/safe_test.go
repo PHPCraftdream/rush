@@ -2,7 +2,10 @@ package toolcore
 
 // Wrapper commands are excluded because they can execute arbitrary subcommands.
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestSafeCommands_WrapperUtilitiesAreNotSafe(t *testing.T) {
 	dangerous := []string{
@@ -77,6 +80,26 @@ func TestSafeCommands_GitTransportFormsAreNotSafe(t *testing.T) {
 	} {
 		if !IsSafeReadOnlyCommand(command) {
 			t.Errorf("IsSafeReadOnlyCommand(%q) = false, want true", command)
+		}
+	}
+}
+
+func TestSSRFGuardChecksIPv6TransitionAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		address   string
+		forbidden bool
+	}{
+		{"64:ff9b::a9fe:a9fe", true},         // NAT64 of 169.254.169.254
+		{"64:ff9b::808:808", false},          // NAT64 of 8.8.8.8
+		{"64:ff9b:1::808:808", true},         // local-use NAT64
+		{"2002:7f00:1::1", true},             // 6to4 of 127.0.0.1
+		{"2002:808:808::1", false},           // 6to4 of 8.8.8.8
+		{"2001:0:a00:1::f7f7:f7f7", true},    // Teredo server 10.0.0.1
+		{"2001:0:808:808::80ff:fffe", true},  // Teredo client 127.0.0.1
+		{"2001:0:808:808::f7f7:f7f7", false}, // Teredo, both 8.8.8.8
+	} {
+		if got := IsForbiddenSSRFAddress(net.ParseIP(tc.address)); got != tc.forbidden {
+			t.Errorf("IsForbiddenSSRFAddress(%s) = %v, want %v", tc.address, got, tc.forbidden)
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"golang.org/x/sys/windows"
@@ -17,6 +18,10 @@ import (
 // pids with proctrack.TrackProcessTree kill through proctrack.KillProcess,
 // which supplies the pass.
 func KillProcess(pid int) error { return KillProcessWithPass(pid, nil) }
+
+// StopProcess is KillProcess: Windows has no SIGTERM, and Job Objects already
+// take the holder's commands with it.
+func StopProcess(pid int, _ time.Duration) error { return KillProcess(pid) }
 
 // KillProcessWithPass forcibly terminates the process tree rooted at pid,
 // running pass (when non-nil) as the Job Object pass described below.

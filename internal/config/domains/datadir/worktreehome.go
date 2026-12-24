@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
@@ -42,6 +43,17 @@ import (
 // are.
 var worktreeRootCache sync.Map // map[string]string
 
+// gitProbeTimeout bounds the git probes rush runs at startup.
+var gitProbeTimeout = 15 * time.Second
+
+func gitProbe(dir string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitProbeTimeout)
+	defer cancel()
+	cmd := gitcmd.Command(ctx, dir, args...)
+	cmd.WaitDelay = time.Second
+	return cmd.Output()
+}
+
 // worktreeRoot returns the absolute path of the git working tree root for
 // dir, or the empty string if dir is not inside a working tree (bare
 // repositories, missing git binary, plain directories, or any other
@@ -53,7 +65,7 @@ func worktreeRoot(dir string) string {
 	}
 
 	// Rush may be launched from a git hook: its GIT_DIR names another checkout.
-	out, err := gitcmd.Command(context.Background(), dir, "rev-parse", "--show-toplevel").Output()
+	out, err := gitProbe(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) {

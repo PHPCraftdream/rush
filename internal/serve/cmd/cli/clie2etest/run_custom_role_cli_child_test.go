@@ -245,6 +245,8 @@ func TestRunCustomRoleCLIChildHelper(t *testing.T) {
 	require.NoError(t, file.Close())
 	_, err = fmt.Fprintln(os.Stdout, `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"external fake CLI response"}}}`)
 	require.NoError(t, err)
+	_, err = fmt.Fprintln(os.Stdout, `{"type":"result"}`)
+	require.NoError(t, err)
 }
 
 func runRoleChildDiagnosticEvidence(path string) ([]runRoleChildDiagnostic, error) {
