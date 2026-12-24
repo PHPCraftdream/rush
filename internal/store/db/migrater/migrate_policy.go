@@ -134,7 +134,12 @@ func RetrySQLiteBusyTransaction(ctx context.Context, policy SQLiteBusyRetryPolic
 		if err != nil {
 			outcome = "failed"
 		}
-		slog.Info("SQLite transaction retry result", "outcome", outcome, "attempt", attempt, "attempt_count", policy.Attempts)
+		// A first-try success is every ordinary write; only the rest is news.
+		level := slog.LevelInfo
+		if err == nil && attempt == 1 {
+			level = slog.LevelDebug
+		}
+		slog.Log(ctx, level, "SQLite transaction retry result", "outcome", outcome, "attempt", attempt, "attempt_count", policy.Attempts)
 		return attempt, err
 	}
 	return policy.Attempts, errors.New("SQLite transaction retry exhausted")

@@ -351,6 +351,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 	}
 
 	summaryPromptText := deps.BuildSummaryPrompt(currentSession.Todos)
+	var persist summaryPersist
 	var discardRetryContent bool
 	truncateAbandonedContent := func() error {
 		if !discardRetryContent {
@@ -395,6 +396,9 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 				return err
 			}
 			summaryMessage.AppendReasoningContent(text)
+			if !persist.due() {
+				return nil
+			}
 			return deps.Messages().Update(ctx, summaryMessage)
 		},
 		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
@@ -416,6 +420,9 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 				return err
 			}
 			summaryMessage.AppendContent(text)
+			if !persist.due() {
+				return nil
+			}
 			return deps.Messages().Update(ctx, summaryMessage)
 		},
 	})

@@ -61,6 +61,9 @@ export interface Session {
   // provably dead, or a live `rush run` loop drives it between turns. Does
   // not imply that a job exists.
   HasLiveOwnWork?: boolean;
+  // This server's turn state, sent on sessions_list rows only.
+  AgentBusy?: boolean;
+  SummarizeQueued?: boolean;
 }
 
 export type MessageRole = "user" | "assistant" | "tool" | "system";
