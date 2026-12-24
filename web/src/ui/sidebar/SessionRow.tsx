@@ -153,13 +153,16 @@ export class SessionRow extends AntiHookComponent<ISessionRowProps> {
       );
     }
     return (
-      <div
+      // A real button makes the row reachable by keyboard; its click bubbles to the row.
+      <button
+        type="button"
+        aria-current={isActive}
         data-test-id={`session-title-${s.ID}`}
-        className={`font-semibold ${isActive ? "text-accent" : "text-text"}`}
+        className={`text-left min-w-0 break-words font-semibold ${isActive ? "text-accent" : "text-text"}`}
         style={{ fontSize: "var(--chat-font-size)" }}
       >
         {s.Title || "Untitled session"}
-      </div>
+      </button>
     );
   }
 
