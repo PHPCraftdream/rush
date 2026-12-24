@@ -166,6 +166,7 @@ const (
 var (
 	ErrContextResolverUnsupported = envresolve.ErrContextResolverUnsupported
 	ErrModelsEditedDirectly       = cfgmodel.ErrModelsEditedDirectly
+	ErrProvidersEditedDirectly    = cfgmodel.ErrProvidersEditedDirectly
 	ErrNoWorkspaceConfig          = cfgmodel.ErrNoWorkspaceConfig
 )
 
