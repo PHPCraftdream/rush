@@ -55,7 +55,7 @@ func codexReasoningOptions(raw json.RawMessage) bool {
 		var choices []string
 		switch key {
 		case "effort":
-			choices = []string{"none", "minimal", "low", "medium", "high", "xhigh"}
+			choices = wireEfforts
 		case "summary", "generate_summary":
 			choices = []string{"auto", "concise", "detailed"}
 		default:
@@ -254,8 +254,20 @@ func webSocketStreamFailure(conn WebSocketConnection, err error, acceptedOutput 
 	return terminal
 }
 
+// PublicResponsesFailure joins the server's `error` or `response.failed` event
+// of a public Responses WebSocket exchange with its no-replay terminal error.
+func PublicResponsesFailure(terminal error, event []byte, url string) error {
+	var providerErr *fantasy.ProviderError
+	if !errors.As(codexStreamFailure(event), &providerErr) {
+		return terminal
+	}
+	view := nonRetryableProviderView(providerErr)
+	view.Title, view.URL = "Responses error", url
+	return &webSocketProviderFailure{terminal: terminal, provider: view}
+}
+
 // webSocketProviderFailure keeps the no-replay terminal error while exposing a
-// provider verdict made before any output, for limit/context classification.
+// provider verdict for limit/context classification.
 type webSocketProviderFailure struct {
 	terminal error
 	provider *fantasy.ProviderError

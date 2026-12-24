@@ -104,6 +104,7 @@ func TestCodexStreamFailureCertifiesOnlyExactPreOutputContextRejections(t *testi
 		{name: "no preceding event", certified: true, contextSize: true},
 		{name: "created then queued", events: []string{`{"type":"response.created"}`, `{"type":"response.queued"}`}, certified: true, contextSize: true},
 		{name: "supported lifecycle metadata", events: []string{`{"type":"response.in_progress","response":{"reasoning":{"effort":"high","summary":"auto","generate_summary":"concise"},"text":{"format":{"type":"text"},"verbosity":"medium"},"output":[],"usage":null}}`}, certified: true, contextSize: true},
+		{name: "lifecycle echoes max effort", events: []string{`{"type":"response.in_progress","response":{"reasoning":{"effort":"max","summary":"auto"},"output":[],"usage":null}}`}, certified: true, contextSize: true},
 		{name: "nullable lifecycle options", events: []string{`{"type":"response.in_progress","response":{"reasoning":{"effort":null,"summary":null,"generate_summary":null},"text":{"format":{"type":"text"},"verbosity":null},"output":[],"usage":null}}`}, certified: true, contextSize: true},
 		{name: "lifecycle metadata malformed", events: []string{`{"type":"response.in_progress","response":{"reasoning":{"effort":"mystery"},"output":[],"usage":null}}`}, contextSize: true},
 		{name: "lifecycle metadata unknown", events: []string{`{"type":"response.in_progress","response":{"text":{"future_option":"x"},"output":[],"usage":null}}`}, contextSize: true},
