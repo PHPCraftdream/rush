@@ -9,7 +9,7 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
-	"charm.land/fantasy/providers/openrouter"
+	"charm.land/fantasy/providers/google"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,7 +58,7 @@ func (*titleUsageMockModel) Model() string      { return "title-usage-mock" }
 // TestGenerateTitle_NormalizesInclusiveProviderUsageBeforeCosting proves the
 // fix for a real gap found by the 2026-08-26 review: generateTitle used to
 // cost resp.TotalUsage directly, double-counting cached tokens for
-// OpenRouter/Vercel/Google exactly like the main turn did before
+// Google exactly like the main turn did before
 // normalizeProviderUsage existed. With a raw (cache-inclusive) InputTokens of
 // 1000 and CacheReadTokens of 900, the correct (normalized) prompt cost must
 // price only 100 fresh input tokens, not 1000.
@@ -71,7 +71,7 @@ func TestGenerateTitle_NormalizesInclusiveProviderUsageBeforeCosting(t *testing.
 	}
 	model := Model{
 		Model: &titleUsageMockModel{
-			provider: openrouter.Name,
+			provider: google.Name,
 			usage: fantasy.Usage{
 				InputTokens:     1000, // raw, inclusive of the 900 cached
 				CacheReadTokens: 900,
