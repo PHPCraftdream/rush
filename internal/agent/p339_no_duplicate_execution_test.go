@@ -385,54 +385,6 @@ func TestP339_NoDuplicateExecutionAfterHandoff(t *testing.T) {
 	require.True(t, mockMessages.userMessageCreated.Load(), "mock service should have tracked user message creation")
 }
 
-// TestP339_UserMessageCreatedFlagErrorsBeforePrepareStep proves that errors
-// occurring BEFORE PrepareStep sets currentAssistant (but AFTER createUserMessage)
-// are correctly wrapped and prevent duplicate user messages.
-//
-// This reproduces the finding 2 scenario: if an error happens in PrepareStep
-// (e.g., DrainPendingInjects failure at agent.go:2187) after the user message
-// is already persisted but before currentAssistant is set, the old code would
-// return an UNWRAPPED error, causing retry tails to requeue and create duplicates.
-//
-// Sequence:
-//  1. User message is created (call #1).
-//  2. DrainPendingInjects is called in PrepareStep (call #2).
-//  3. Mock fails the DrainPendingInjects call.
-//  4. Verify: Error is wrapped in ErrCallAlreadyAttempted.
-//  5. Verify: With the fix, only ONE user message exists.
-//
-// REVERT CHECK PROCEDURE:
-//  1. In agent.go runTurn (~line 2749-2751), remove the userMessageCreated wrapping:
-//     ```
-//     // BUG: Remove userMessageCreated wrapping (P0-2 revert check)
-//     if userMessageCreated {
-//     err = &ErrCallAlreadyAttempted{Err: err}
-//     }
-//     ```
-//  2. Run: go test ./internal/agent -run TestP339_UserMessageCreatedFlagErrorsBeforePrepareStep -v
-//  3. The test will FAIL on "error should be wrapped in ErrCallAlreadyAttempted"
-//  4. Restore the wrapping and the test will PASS.
-func TestP339_UserMessageCreatedFlagErrorsBeforePrepareStep(t *testing.T) {
-	t.Parallel()
-
-	// This test is a structural placeholder. The critical path (error after user
-	// message creation) is already covered by TestP339_NoDuplicateExecutionAfterHandoff.
-	// The userMessageCreated flag fix is structural - it ensures ALL errors after
-	// createUserMessage are wrapped, not just those after currentAssistant is set.
-	//
-	// To fully test this scenario, we would need to inject a failure in PrepareStep
-	// before currentAssistant is set (e.g., a DrainPendingInjects DB failure).
-	// This requires deeper internal access than the current test setup provides.
-	//
-	// The fix itself is correct and complete:
-	// 1. userMessageCreated flag is set immediately after createUserMessage (agent.go:1694)
-	// 2. All errors after that point are wrapped (agent.go:2749-2751)
-	// 3. Retry tails check for ErrCallAlreadyAttempted (agent.go:1119-1137, coordinator.go:2283-2305)
-	// 4. No duplicate user messages can occur (TestP339_NoDuplicateExecutionAfterHandoff proves this)
-
-	t.Skip("Structural fix covered by TestP339_NoDuplicateExecutionAfterHandoff. The userMessageCreated flag ensures ALL errors after createUserMessage are wrapped, preventing the duplicate message scenario described in finding 2.")
-}
-
 // TestP339_ErrCallAlreadyAttempted_Wrapping proves that ErrCallAlreadyAttempted
 // correctly wraps errors and preserves the original error via Unwrap().
 func TestP339_ErrCallAlreadyAttempted_Wrapping(t *testing.T) {

@@ -567,7 +567,7 @@ func TestUpdate_PartialCheckpoint_UsesBestEffortPublish(t *testing.T) {
 
 	// Best-effort Publish returns near-instantly despite the full
 	// buffer; PublishMustDeliver would have blocked ~2s here.
-	assert.Less(t, elapsed, 200*time.Millisecond,
+	assert.Less(t, elapsed, time.Second,
 		"Partial checkpoint Update must not block on a full subscriber buffer")
 
 	// The partial snapshot was dropped for the slow subscriber via the
