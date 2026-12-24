@@ -206,9 +206,27 @@ func (s *Service) summarize(ctx context.Context, conns treestore.Conns) ([]trees
 	return out, nil
 }
 
-// ReadableSessions drops from ids the tree sessions whose database cannot be
-// read and names them, so a reader of many sessions can go on; sessions is a
-// Service.
+// factWork is the work the activity, question, wake and batch facts can read.
+const factWork = treestore.HasDriver | treestore.HasDebt | treestore.HasLiveBatch | treestore.HasQuestion | treestore.HasWake
+
+// CalmSession returns a tree session without parent from the registry, if its
+// summary can be believed and holds no factWork: those facts of it are empty.
+func CalmSession(ctx context.Context, tree *treestore.Store, id string) (coresession.Session, bool) {
+	summary, ok := tree.SummaryOf(ctx, id)
+	if !ok || summary.Work&factWork != 0 {
+		return coresession.Session{}, false
+	}
+	roots, err := decodeRoots([]treestore.SessionSummary{summary})
+	if err != nil {
+		slog.Warn("Tree summary cannot be decoded", "session_id", id, "error", err)
+		return coresession.Session{}, false
+	}
+	return roots[0].session, true
+}
+
+// ReadableSessions returns the ids whose facts have to be read: not the calm
+// tree sessions (CalmSession), nor those whose database cannot be read, which
+// it names; sessions is a Service.
 func ReadableSessions(ctx context.Context, sessions any, ids []string) ([]string, map[string]bool) {
 	tree := treesOf(sessions)
 	if tree == nil || tree.Unavailable() != nil {
@@ -217,6 +235,9 @@ func ReadableSessions(ctx context.Context, sessions any, ids []string) ([]string
 	readable := make([]string, 0, len(ids))
 	broken := map[string]bool{}
 	for _, id := range ids {
+		if _, calm := CalmSession(ctx, tree, id); calm {
+			continue
+		}
 		if err := readSession(ctx, tree, id); err != nil {
 			slog.Warn("Tree session cannot be read", "session_id", id, "error", err)
 			broken[id] = true
@@ -243,13 +264,17 @@ func readSession(ctx context.Context, tree *treestore.Store, id string) error {
 }
 
 // SessionEndReasonRows reads ended_reason of ids from the databases holding
-// them; sessions is a Service.
+// them, or from the summary of a calm one; sessions is a Service.
 func SessionEndReasonRows(ctx context.Context, sessions any, shared *db.Queries, ids []string) ([]db.ListSessionEndReasonsForIDsRow, error) {
 	rows, err := shared.ListSessionEndReasonsForIDs(ctx, ids)
 	if err != nil || treesOf(sessions) == nil {
 		return rows, err
 	}
 	for _, id := range ids {
+		if session, calm := CalmSession(ctx, treesOf(sessions), id); calm {
+			rows = append(rows, db.ListSessionEndReasonsForIDsRow{ID: id, EndedReason: session.EndedReason})
+			continue
+		}
 		// A nil fallback leaves q nil for a shared session, already read above.
 		q, release, err := BatchQueries(ctx, sessions, id, nil)
 		if err != nil {
