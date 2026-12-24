@@ -452,7 +452,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 		Sessions:               sessions,
 		Messages:               messages,
 		History:                files,
-		Permissions:            permission.NewPermissionService(ctx, store.WorkingDir(), skipPermissionsRequests, allowedTools, q),
+		Permissions:            permission.NewPermissionService(ctx, store.WorkingDir(), skipPermissionsRequests, allowedTools, q, permission.WithConfigFiles(store.IsConfigFile)),
 		FileTracker:            filetracker.Routed(filetracker.NewService(q), treeStore, conn, readConn),
 		BackgroundShellManager: shellbg.NewBackgroundShellManager(),
 
