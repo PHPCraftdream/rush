@@ -218,8 +218,17 @@ func codexStreamFailure(data []byte, safeBeforeOutput ...bool) error {
 	if certifiedBeforeOutput && providerErr.IsContextTooLarge() {
 		return &safeContextRejection{ProviderError: providerErr}
 	}
+	if certifiedBeforeOutput && providerErr.StatusCode != 0 {
+		return &safeRefusal{ProviderError: providerErr}
+	}
 	return providerErr
 }
+
+// safeRefusal is an overload, rate-limit or server error sent before any
+// output: retrying it duplicates nothing.
+type safeRefusal struct{ *fantasy.ProviderError }
+
+func (e *safeRefusal) Unwrap() error { return e.ProviderError }
 
 type safeContextRejection struct{ *fantasy.ProviderError }
 
@@ -236,10 +245,11 @@ func (e *safeContextRejection) CodexContextRejectedBeforeOutput() bool {
 
 // webSocketStreamFailure turns a stream-consumer error into the terminal error
 // for a Codex WebSocket exchange. The request was already sent, so every result
-// except a certified context rejection stays non-replayable.
+// except a certified pre-output rejection or refusal stays non-replayable.
 func webSocketStreamFailure(conn WebSocketConnection, err error, acceptedOutput bool) error {
 	var rejection *safeContextRejection
-	if !acceptedOutput && errors.As(err, &rejection) {
+	var refusal *safeRefusal
+	if !acceptedOutput && (errors.As(err, &rejection) || errors.As(err, &refusal)) {
 		// The server rejected the request before any output: retire the
 		// connection (clearing delta state) but keep the certified error so
 		// the agent can recover with a full frame on a fresh connection.

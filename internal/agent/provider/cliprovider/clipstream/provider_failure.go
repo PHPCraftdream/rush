@@ -12,28 +12,17 @@ import (
 // cliFailureEvidence is separate from arbitrary JSON and noisy stderr diagnostics.
 type cliFailureEvidence struct {
 	seen            bool
-	unresolved      bool // codex "error" event not yet followed by turn.completed
+	unresolved      bool // codex/gemini "error" event not yet followed by a successful end
 	text            string
 	hard, transient bool
 }
 
+// cliFailureName names the CLI's event dialect; "" for an unknown CLI.
 func cliFailureName(spec CLISpec) string {
-	for _, name := range []string{"codex", "claude", "qwen"} {
+	for _, name := range []string{"codex", "claude", "qwen", "gemini"} {
 		if strings.HasPrefix(spec.ModelID, "cli-"+name) || strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(filepath.Base(spec.Binary)), ".exe"), ".cmd") == name {
 			return name
 		}
-	}
-	return ""
-}
-
-// turnEndName is cliFailureName plus gemini; "" for a CLI with no known final event.
-func turnEndName(spec CLISpec) string {
-	if name := cliFailureName(spec); name != "" {
-		return name
-	}
-	base := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(filepath.Base(spec.Binary)), ".exe"), ".cmd")
-	if strings.HasPrefix(spec.ModelID, "cli-gemini") || base == "gemini" {
-		return "gemini"
 	}
 	return ""
 }
@@ -62,11 +51,13 @@ func isTurnEnd(name string, line []byte) bool {
 // cliFailureText accepts only explicit failure channels, never content events.
 func cliFailureText(name string, line []byte) (string, bool) {
 	var ev struct {
-		Type    string          `json:"type"`
-		IsError bool            `json:"is_error"`
-		Result  string          `json:"result"`
-		Message string          `json:"message"`
-		Error   json.RawMessage `json:"error"`
+		Type     string          `json:"type"`
+		IsError  bool            `json:"is_error"`
+		Result   string          `json:"result"`
+		Message  string          `json:"message"`
+		Error    json.RawMessage `json:"error"`
+		Status   string          `json:"status"`
+		Severity string          `json:"severity"`
 	}
 	if json.Unmarshal(line, &ev) != nil {
 		return "", false
@@ -92,6 +83,13 @@ func cliFailureText(name string, line []byte) (string, bool) {
 		case "turn.failed":
 			return errorText(), true
 		}
+	case "gemini":
+		switch {
+		case ev.Type == "error" && ev.Severity == "error":
+			return ev.Message, true
+		case ev.Type == "result" && ev.Status == "error":
+			return errorText(), true
+		}
 	case "claude", "qwen":
 		if ev.Type == "result" && ev.IsError {
 			return strings.TrimSpace(strings.Join([]string{ev.Result, errorText(), ev.Message}, "\n")), true
@@ -100,16 +98,19 @@ func cliFailureText(name string, line []byte) (string, bool) {
 	return "", false
 }
 
-// failed: codex also emits "error" for retries it recovers from, so such an
-// event is terminal only when the turn does not complete after it.
+// failed: codex and gemini also emit "error" for troubles they recover from, so
+// such an event is terminal only when the turn does not complete after it.
 func (e *cliFailureEvidence) failed() bool { return e.seen || e.unresolved }
 
 func (e *cliFailureEvidence) add(name string, line []byte) {
 	var ev struct {
-		Type string `json:"type"`
+		Type   string `json:"type"`
+		Status string `json:"status"`
 	}
 	_ = json.Unmarshal(line, &ev)
-	if name == "codex" && ev.Type == "turn.completed" && !e.seen {
+	completed := name == "codex" && ev.Type == "turn.completed" ||
+		name == "gemini" && ev.Type == "result" && ev.Status != "error"
+	if completed && !e.seen {
 		*e = cliFailureEvidence{}
 		return
 	}
@@ -117,7 +118,7 @@ func (e *cliFailureEvidence) add(name string, line []byte) {
 	if !ok {
 		return
 	}
-	if name == "codex" && ev.Type == "error" {
+	if (name == "codex" || name == "gemini") && ev.Type == "error" {
 		e.unresolved = true
 	} else {
 		e.seen = true
