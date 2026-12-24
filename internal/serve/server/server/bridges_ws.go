@@ -71,12 +71,6 @@ type (
 	SetProviderPeakHoursPayload    = wire.SetProviderPeakHoursPayload
 	MCPServerInfo                  = wire.MCPServerInfo
 	MCPSnapshot                    = wire.MCPSnapshot
-	LSPServerInfo                  = wire.LSPServerInfo
-	LSPSnapshot                    = wire.LSPSnapshot
-	SetLSPDisabledPayload          = wire.SetLSPDisabledPayload
-	AddLSPServerPayload            = wire.AddLSPServerPayload
-	RemoveLSPServerPayload         = wire.RemoveLSPServerPayload
-	UpdateLSPServerPayload         = wire.UpdateLSPServerPayload
 	RemoveRecentModelPayload       = wire.RemoveRecentModelPayload
 	TrackModelUsagePayload         = wire.TrackModelUsagePayload
 	SetProviderKeyPayload          = wire.SetProviderKeyPayload
@@ -146,7 +140,6 @@ const (
 	EventSessionUpdated        = wire.EventSessionUpdated
 	EventSessionDeleted        = wire.EventSessionDeleted
 	EventMCPState              = wire.EventMCPState
-	EventLSPState              = wire.EventLSPState
 	EventAgentBusy             = wire.EventAgentBusy
 	EventSessionsList          = wire.EventSessionsList
 	EventMessagesList          = wire.EventMessagesList
@@ -234,10 +227,6 @@ const (
 	CmdAddMCPServer            = wire.CmdAddMCPServer
 	CmdRemoveMCPServer         = wire.CmdRemoveMCPServer
 	CmdUpdateMCPServer         = wire.CmdUpdateMCPServer
-	CmdSetLSPDisabled          = wire.CmdSetLSPDisabled
-	CmdAddLSPServer            = wire.CmdAddLSPServer
-	CmdRemoveLSPServer         = wire.CmdRemoveLSPServer
-	CmdUpdateLSPServer         = wire.CmdUpdateLSPServer
 	EventCustomRoles           = wire.EventCustomRoles
 	APIRunQueued               = wire.APIRunQueued
 	APIRunRunning              = wire.APIRunRunning

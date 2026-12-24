@@ -98,8 +98,6 @@ var sessionResolutionTable = map[string]sessionResolution{
 	wire.CmdPing:               {"", "read"}, // Liveness only.
 	"log_client_event":         {"", "deny"}, "log_client_error": {"", "deny"},
 	"set_mcp_disabled": {"", "deny"}, "remove_mcp_server": {"", "deny"},
-	"set_lsp_disabled": {"", "deny"}, "add_lsp_server": {"", "deny"},
-	"remove_lsp_server": {"", "deny"}, "update_lsp_server": {"", "deny"},
 	"set_provider_key": {"", "deny"}, "remove_provider_key": {"", "deny"},
 	"add_mcp_server": {"", "deny"}, "update_mcp_server": {"", "deny"},
 	"add_context_path": {"", "deny"}, "initialize_project": {"", "deny"},
