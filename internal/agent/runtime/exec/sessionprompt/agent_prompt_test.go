@@ -6,6 +6,7 @@ package sessionprompt
 
 import (
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,4 +181,42 @@ func TestDropSupersededSupervisionNotices(t *testing.T) {
 	}
 	require.Equal(t, []string{"hello", supersededSupervisionText, "stopped", supersededSupervisionText, "tick 3 paused", "bye"}, texts)
 	require.Equal(t, "tick 1", in[1].Content().Text, "the input slice must not be mutated")
+}
+
+func trimExchange(id string, size int) []fantasy.Message {
+	return []fantasy.Message{
+		{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{
+			fantasy.ToolCallPart{ToolCallID: id, ToolName: "view", Input: "{}"},
+		}},
+		{Role: fantasy.MessageRoleTool, Content: []fantasy.MessagePart{
+			fantasy.ToolResultPart{ToolCallID: id, Output: fantasy.ToolResultOutputContentText{Text: strings.Repeat("x", size)}},
+		}},
+	}
+}
+
+func TestTrimMessagesToWindowKeepsSystemPrompt(t *testing.T) {
+	t.Parallel()
+	system := fantasy.NewSystemMessage("rules")
+	latest := fantasy.NewUserMessage("new task")
+	msgs := []fantasy.Message{system, fantasy.NewUserMessage(strings.Repeat("old ", 200)), latest}
+
+	require.Equal(t, []fantasy.Message{system, latest}, TrimMessagesToWindow(msgs, 50))
+}
+
+func TestTrimMessagesToWindowDropsWholeExchangesOfSinglePrompt(t *testing.T) {
+	t.Parallel()
+	system := fantasy.NewSystemMessage("rules")
+	task := fantasy.NewUserMessage("task")
+	first, second, third := trimExchange("c1", 400), trimExchange("c2", 400), trimExchange("c3", 400)
+	msgs := append([]fantasy.Message{system, task}, first...)
+	msgs = append(append(msgs, second...), third...)
+
+	// 1000 chars: the last two exchanges fit, the first does not.
+	want := append(append([]fantasy.Message{system, task}, second...), third...)
+	require.Equal(t, want, TrimMessagesToWindow(msgs, 250))
+	// The cut falls between a call and its result: the result goes with it.
+	want = append([]fantasy.Message{system, task}, third...)
+	require.Equal(t, want, TrimMessagesToWindow(msgs, 204))
+	// Even the newest exchange is over budget: it stays, older ones go.
+	require.Equal(t, want, TrimMessagesToWindow(msgs, 10))
 }

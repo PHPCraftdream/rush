@@ -704,7 +704,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			toolCh = mcpSrv.ToolCh()
 		}
 
-		var finalUsage fantasy.Usage
+		var usage clipspec.RunUsage
 		var diagnostics exitDiagnostics
 		var failure cliFailureEvidence
 		failureName := cliFailureName(m.spec)
@@ -776,11 +776,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 					}
 				}
 
-				if m.spec.ParseUsageLine != nil {
-					if u, ok := m.spec.ParseUsageLine(line); ok {
-						finalUsage = u
-					}
-				}
+				usage.Observe(m.spec.ParseUsageLine, line)
 
 				var part fantasy.StreamPart
 				if parsePart != nil {
@@ -870,9 +866,10 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 
 		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: textID}) //nolint:errcheck
 		yield(fantasy.StreamPart{                                                  //nolint:errcheck
-			Type:         fantasy.StreamPartTypeFinish,
-			FinishReason: fantasy.FinishReasonStop,
-			Usage:        finalUsage,
+			Type:             fantasy.StreamPartTypeFinish,
+			FinishReason:     fantasy.FinishReasonStop,
+			Usage:            usage.Total,
+			ProviderMetadata: usage.Metadata(),
 		})
 	}
 	return retained, nil

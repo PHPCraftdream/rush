@@ -201,9 +201,10 @@ func DropSupersededSupervisionNotices(msgs []message.Message) []message.Message 
 // model's context.
 const supersededSupervisionText = "[Earlier supervision check-in; superseded by a newer one.]"
 
-// TrimMessagesToWindow returns a suffix of msgs whose estimated token count
-// fits within targetTokens (1 token ≈ 4 characters).  It always starts on a
-// user-role message so the conversation stays well-formed.
+// TrimMessagesToWindow drops the oldest history so the estimated token count
+// fits within targetTokens (1 token ≈ 4 characters). Leading system messages
+// always survive. The kept tail starts on a user message; when none follows the
+// cut, the last user message stays and whole tool exchanges after it are dropped.
 func TrimMessagesToWindow(msgs []fantasy.Message, targetTokens int64) []fantasy.Message {
 	if len(msgs) == 0 || targetTokens <= 0 {
 		return msgs
@@ -211,10 +212,17 @@ func TrimMessagesToWindow(msgs []fantasy.Message, targetTokens int64) []fantasy.
 	const charsPerToken = 4
 	budget := int(targetTokens) * charsPerToken
 
+	head := 0
+	for head < len(msgs) && msgs[head].Role == fantasy.MessageRoleSystem {
+		budget -= EstimateMsgChars(msgs[head])
+		head++
+	}
+	history := msgs[head:]
+
 	var accumulated int
 	cutIdx := 0 // by default keep everything
-	for i := len(msgs) - 1; i >= 0; i-- {
-		accumulated += EstimateMsgChars(msgs[i])
+	for i := len(history) - 1; i >= 0; i-- {
+		accumulated += EstimateMsgChars(history[i])
 		if accumulated >= budget {
 			cutIdx = i + 1
 			break
@@ -223,14 +231,35 @@ func TrimMessagesToWindow(msgs []fantasy.Message, targetTokens int64) []fantasy.
 	if cutIdx == 0 {
 		return msgs // all messages fit
 	}
+	kept := msgs[:head:head]
 	// Advance to the next user-role message to keep the history well-formed.
-	for cutIdx < len(msgs) && msgs[cutIdx].Role != fantasy.MessageRoleUser {
-		cutIdx++
+	for i := cutIdx; i < len(history); i++ {
+		if history[i].Role == fantasy.MessageRoleUser {
+			return append(kept, history[i:]...)
+		}
 	}
-	if cutIdx >= len(msgs) {
+	user := len(history) - 1
+	for user >= 0 && history[user].Role != fantasy.MessageRoleUser {
+		user--
+	}
+	if user < 0 {
 		return msgs // can't trim without losing all context
 	}
-	return msgs[cutIdx:]
+	// Resume at an assistant message, so no result loses its call; the newest
+	// exchange is kept even when it alone exceeds the budget.
+	left := budget - EstimateMsgChars(history[user])
+	size, tail := 0, len(history)
+	for i := len(history) - 1; i > user; i-- {
+		size += EstimateMsgChars(history[i])
+		if history[i].Role != fantasy.MessageRoleAssistant {
+			continue
+		}
+		if tail < len(history) && size >= left {
+			break
+		}
+		tail = i
+	}
+	return append(append(kept, history[user]), history[tail:]...)
 }
 
 // EstimateMsgChars returns a rough character count for a fantasy.Message,
