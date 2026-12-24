@@ -38,7 +38,12 @@ func TestWebAgentHandlersDoNotLogPrompt(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	raw, err := json.Marshal(SendMessagePayload{SessionID: "quiet", Content: "prompt-sentinel"})
+	// Both models come with the message, so no handler reads a session.
+	raw, err := json.Marshal(SendMessagePayload{
+		SessionID: "quiet", Content: "prompt-sentinel",
+		SmartModel: &ModelOverrideWire{Provider: "smart", Model: "smart-model"},
+		FastModel:  &ModelOverrideWire{Provider: "fast", Model: "fast-model"},
+	})
 	require.NoError(t, err)
 	msg := WSMessage{ID: "quiet", Payload: raw}
 	a := &app.App{AgentCoordinator: &effortCaptureCoordinator{}}
