@@ -169,7 +169,8 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 			// git state (the incident: an agent's revert-check ran
 			// `git checkout -- <file>` on shared state). Main-checkout runs
 			// keep today's behavior; read-only git passes everywhere.
-			if agentguard.IsLinkedWorktree(execWorkingDir) {
+			// The model picks working_dir, so it can add the ban, never lift it.
+			if agentguard.IsLinkedWorktree(workingDir) || agentguard.IsLinkedWorktree(execWorkingDir) {
 				if gitErr := agentguard.CheckGitWrites(params.Command); gitErr != nil {
 					return fantasy.NewTextErrorResponse(gitErr.Error()), nil
 				}
