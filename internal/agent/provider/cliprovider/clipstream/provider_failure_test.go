@@ -108,6 +108,24 @@ func TestCLIFailureExitZero(t *testing.T) {
 	}
 }
 
+// Revert-check: provider_stream.go assigns errNoFinalEvent on exit 0.
+func TestCLIFailureNoFinalEvent(t *testing.T) {
+	const text = `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}`
+	for _, name := range []string{"codex", "claude", "qwen", "gemini"} {
+		for _, lines := range []string{"", text} {
+			got, finish := runFailureScript(t, name, lines, "", 0, false)
+			if finish || !errors.Is(got, errNoFinalEvent) {
+				t.Fatalf("%s %q: finish=%v error=%v", name, lines, finish, got)
+			}
+		}
+	}
+	// A wrapped final line still ends the turn.
+	got, finish := runFailureScript(t, "claude", `{"type":"result","result":"cut`, "", 0, false)
+	if got != nil || !finish {
+		t.Fatalf("wrapped result: finish=%v error=%v", finish, got)
+	}
+}
+
 // Revert-check: provider_quota.go:cliLimitText's Transient branch vetoes promotion.
 func TestCLIFailureTransientVeto(t *testing.T) {
 	for _, text := range []string{"quota exceeded per minute", "usage limit overloaded", "quota exceeded requests"} {
@@ -129,7 +147,8 @@ func TestCLIFailureContentExcluded(t *testing.T) {
 {"type":"system","message":"quota exceeded"}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"quota exceeded"}}}
 {"type":"result","is_error":false,"result":"quota exceeded"}
-{"type":"item.completed","item":{"type":"agent_message","text":"usage limit"}}`
+{"type":"item.completed","item":{"type":"agent_message","text":"usage limit"}}
+{"type":"turn.completed"}`
 	for _, name := range []string{"codex", "claude", "qwen", "gemini"} {
 		for _, code := range []int{0, 1} {
 			got, finish := runFailureScript(t, name, lines, "ordinary failure", code, false)

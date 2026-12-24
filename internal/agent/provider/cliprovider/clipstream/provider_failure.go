@@ -1,9 +1,11 @@
 package clipstream
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -22,6 +24,39 @@ func cliFailureName(spec CLISpec) string {
 		}
 	}
 	return ""
+}
+
+// turnEndName is cliFailureName plus gemini; "" for a CLI with no known final event.
+func turnEndName(spec CLISpec) string {
+	if name := cliFailureName(spec); name != "" {
+		return name
+	}
+	base := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(filepath.Base(spec.Binary)), ".exe"), ".cmd")
+	if strings.HasPrefix(spec.ModelID, "cli-gemini") || base == "gemini" {
+		return "gemini"
+	}
+	return ""
+}
+
+// isTurnEnd reports the CLI's final event. A line that does not parse is matched
+// by its start: ConPTY may wrap a long final line.
+func isTurnEnd(name string, line []byte) bool {
+	types := []string{"result"}
+	switch name {
+	case "":
+		return false
+	case "codex":
+		types = []string{"turn.completed", "turn.failed"}
+	}
+	var ev struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(line, &ev) == nil {
+		return slices.Contains(types, ev.Type)
+	}
+	return slices.ContainsFunc(types, func(t string) bool {
+		return bytes.HasPrefix(line, []byte(`{"type":"`+t+`"`))
+	})
 }
 
 // cliFailureText accepts only explicit failure channels, never content events.
