@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- CLI models: cost, token and loop limits now act inside a turn; `claude` uses rush's SSRF-guarded `web_fetch` through the bridge and has no built-in WebFetch without it.
+
+- Fixed: provider streams report gemini errors, cut an oversized output line instead of ending the turn, add up several result events, keep long Codex tool calls, retry refusals that arrive before any output (WebSocket included), and treat a hyper stream without an end event as incomplete.
+
+- Fixed: a failed git, session store or bridge call is no longer read as an empty result: `--scope-revert` needs a proven unborn branch, worktree commands report unreadable stores and failed listings, a CLI sub-agent without its tool bridge fails instead of getting unrestricted tools, `grep` reports launch failures and unreadable entries, and batch resume says when questions could not be listed.
+
 - Fixed: cached input tokens are no longer subtracted twice for `openrouter` and `vercel`, so cost and context size are no longer too low on a cache hit; cancelled and cut steps and every answered title attempt are billed.
 
 - Performance: compaction reuses the turn's cached prefix on providers with an explicit cache, the session list carries turn state on its rows, and compaction, cache diagnostics and batch polling write and encode less.
