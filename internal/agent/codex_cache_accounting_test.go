@@ -137,9 +137,9 @@ func TestCodexCacheAccountingWireToStoredUsage(t *testing.T) {
 	}
 }
 
-// The cache profiles assume these decoders report input with the cache
-// included; a decoder that already subtracts it would be subtracted twice.
-// Break: remove inputIncludesCache from the provider's cache profile.
+// Each decoder reports input either with or without the cached tokens, and the
+// cache profiles must match it: a subtraction too many or too few is billed.
+// Break: set inputIncludesCache on openrouter or vercel, or drop google's.
 func TestInclusiveProviderCacheUsageWireToNormalized(t *testing.T) {
 	openAIShape := "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" +
 		"data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":90}}}\n\n" +
