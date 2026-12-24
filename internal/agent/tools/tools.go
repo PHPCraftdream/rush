@@ -34,13 +34,10 @@ import (
 )
 
 // whitelistDockerTools lists the Docker MCP gateway tools that don't require
-// permission.
+// permission. Tools that add servers, configure them or run code always ask.
 var whitelistDockerTools = []string{
 	"mcp-find",
-	"mcp-add",
 	"mcp-remove",
-	"mcp-config-set",
-	"code-mode",
 }
 
 // dockerExempt requires the server to run the built-in gateway command: any

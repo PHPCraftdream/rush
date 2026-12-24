@@ -500,7 +500,7 @@ func isInSkillsPath(filePath string, skillsPaths []string) bool {
 		return false
 	}
 
-	evalFilePath, err := filepath.EvalSymlinks(absFilePath)
+	evalFilePath, err := fsext.EvalLinks(absFilePath)
 	if err != nil {
 		return false
 	}
@@ -511,7 +511,7 @@ func isInSkillsPath(filePath string, skillsPaths []string) bool {
 			continue
 		}
 
-		evalSkillsPath, err := filepath.EvalSymlinks(absSkillsPath)
+		evalSkillsPath, err := fsext.EvalLinks(absSkillsPath)
 		if err != nil {
 			continue
 		}

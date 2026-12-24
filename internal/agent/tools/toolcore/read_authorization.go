@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -228,7 +229,7 @@ func CanonicalizePath(path string) (string, error) {
 	path = filepath.Clean(path)
 	var suffix []string
 	for {
-		resolved, err := filepath.EvalSymlinks(path)
+		resolved, err := fsext.EvalLinks(path)
 		if err == nil {
 			resolved, err = filepath.Abs(resolved)
 			if err != nil {

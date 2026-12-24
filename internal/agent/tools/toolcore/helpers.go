@@ -198,7 +198,7 @@ func normalizeResolvedForbiddenPath(p string) (string, error) {
 	abs = filepath.Clean(abs)
 	prefix := abs
 	for {
-		resolved, resolveErr := filepath.EvalSymlinks(prefix)
+		resolved, resolveErr := fsext.EvalLinks(prefix)
 		if resolveErr == nil {
 			tail, relErr := filepath.Rel(prefix, abs)
 			if relErr != nil {

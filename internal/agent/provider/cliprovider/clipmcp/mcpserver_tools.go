@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -209,14 +210,20 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 		emitToolStart(toolCh, id, "Read", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
 
-		path := resolvePath(input.Path, workingDir)
+		logical := resolvePath(input.Path, workingDir)
+		// The question names, and the call opens, where links really lead.
+		path := toolcore.WriteTarget(workingDir, logical)
+		asked, shown := input, input.Path
+		if path != logical {
+			asked.Path, shown = path, path
+		}
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,
 			ToolName:    "view",
-			Description: "Read file: " + input.Path,
+			Description: "Read file: " + shown,
 			Action:      "read",
-			Params:      input,
+			Params:      asked,
 			Path:        path,
 		})
 		if err != nil || !granted {
@@ -240,7 +247,7 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 		// Filesystem file is untouched; only THIS read sees the filtered
 		// content. Operator reading via shell or external tools still
 		// sees the original.
-		content = cliptool.FilterBridgeRead(path, content)
+		content = cliptool.FilterBridgeRead(logical, content)
 		if input.StartLine > 0 || input.EndLine > 0 {
 			content = sliceLines(content, input.StartLine, input.EndLine)
 		}
@@ -266,20 +273,33 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		emitToolStart(toolCh, id, "Write", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
 
-		path := resolvePath(input.Path, workingDir)
+		logical := resolvePath(input.Path, workingDir)
+		if err := toolcore.CheckForbiddenWrite(logical); err != nil {
+			return toolError(err.Error()), nil, nil
+		}
+		// The question names, and the call writes, where links really lead.
+		path := toolcore.WriteTarget(workingDir, logical)
+		asked, shown := input, input.Path
+		if path != logical {
+			asked.Path, shown = path, path
+		}
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,
 			ToolName:    "write",
-			Description: "Write file: " + input.Path,
+			Description: "Write file: " + shown,
 			Action:      "write",
-			Params:      input,
+			Params:      asked,
 			Path:        path,
 		})
 		if err != nil || !granted {
 			return toolError("write denied"), nil, nil
 		}
 
+		// After the question: resolving may open a network path.
+		if err := toolcore.CheckForbiddenWriteResolved(path); err != nil {
+			return toolError(err.Error()), nil, nil
+		}
 		if err := os.WriteFile(path, []byte(input.Content), 0o644); err != nil {
 			slog.Debug("cliprovider: MCP Write error", "path", path, "err", err)
 			return toolError(err.Error()), nil, nil

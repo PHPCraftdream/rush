@@ -3,6 +3,7 @@ package fsext
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -69,4 +70,21 @@ func followFirstLink(abs string) (string, bool) {
 		current = next
 	}
 	return abs, false
+}
+
+// EvalLinks is filepath.EvalSymlinks that also follows junctions. A link to
+// another host is returned as written, never opened.
+func EvalLinks(path string) (string, error) {
+	if runtime.GOOS != "windows" {
+		return filepath.EvalSymlinks(path)
+	}
+	base := ""
+	if IsNetworkPath(path) {
+		base = filepath.VolumeName(path) + string(filepath.Separator)
+	}
+	target, network := LinkTarget(base, path)
+	if network {
+		return target, nil
+	}
+	return filepath.EvalSymlinks(target)
 }
