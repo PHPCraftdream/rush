@@ -43,14 +43,21 @@ func InstallProcessStop() func() {
 	activeProcessStop.Store(&processStopAction{stop: stop})
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, cancelSignals...)
+	// Under nohup SIGHUP stays ignored: Notify would re-enable it.
+	if !signal.Ignored(syscall.SIGHUP) {
+		signal.Notify(signals, syscall.SIGHUP)
+	}
 	uninstallConsole := installConsoleProcessStop(stop)
 	done := make(chan struct{})
 	go func() {
 		select {
 		case sig := <-signals:
 			code := 130
-			if sig == syscall.SIGTERM {
+			switch sig {
+			case syscall.SIGTERM:
 				code = 143
+			case syscall.SIGHUP:
+				code = 129
 			}
 			stop(code)
 		case <-done:

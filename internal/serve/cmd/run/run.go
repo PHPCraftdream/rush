@@ -301,7 +301,7 @@ var runCmd = &cobra.Command{
 		var stopDeadline func()
 		ctx, stopDeadline = runfinish.InstallRunDeadline(ctx, timeoutDur,
 			resolveDefaultHardTimeout(os.Getenv("RUSH_RUN_DEFAULT_HARD_TIMEOUT")),
-			runfinish.HardKillGrace, os.Stderr, clijournal.ExitWithAudit)
+			runfinish.HardKillGrace, os.Stderr, runfinish.StopTreesThenExit(clijournal.ExitWithAudit))
 		defer stopDeadline()
 
 		// Fork patch (worktree delegation): --worktree resolves or
