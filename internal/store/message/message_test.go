@@ -4,99 +4,32 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	_ "modernc.org/sqlite"
 
 	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 )
 
 func TestMain(m *testing.M) { testguard.Main(m) }
 
 func newTestMessageDB(t *testing.T) (*sql.DB, *db.Queries) {
 	t.Helper()
-	sqlDB, err := sql.Open("sqlite", ":memory:")
+	// Foreign keys stay off: these tests write messages without session rows.
+	sqlDB, err := dbtest.Open(filepath.Join(t.TempDir(), "message.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { sqlDB.Close() })
-	// Mirror production's SetMaxOpenConns(1) (see internal/db/connect.go):
-	// database/sql's default pool can open a SECOND connection under
-	// concurrent access, and a second connection to ":memory:" is a
-	// distinct, empty database for this driver — not the same in-memory
-	// data. Without pinning to one connection, concurrency tests here would
-	// intermittently see "no such table" from a fresh, unmigrated
-	// connection rather than exercising real contention on shared data.
+	// One connection, as the production writer.
 	sqlDB.SetMaxOpenConns(1)
-
-	// Run migrations
-	_, err = sqlDB.ExecContext(context.Background(), `
-		CREATE TABLE sessions (
-			id TEXT PRIMARY KEY,
-			parent_session_id TEXT,
-			title TEXT NOT NULL,
-			message_count INTEGER NOT NULL DEFAULT 0,
-			prompt_tokens INTEGER NOT NULL DEFAULT 0,
-			completion_tokens INTEGER NOT NULL DEFAULT 0,
-			cost REAL NOT NULL DEFAULT 0.0,
-			updated_at INTEGER NOT NULL,
-			created_at INTEGER NOT NULL,
-			summary_message_id TEXT,
-			todos TEXT,
-			smart_model_provider TEXT,
-			smart_model_id TEXT,
-			smart_model_reasoning_effort TEXT DEFAULT 'medium',
-			fast_model_provider TEXT,
-			fast_model_id TEXT,
-			fast_model_reasoning_effort TEXT DEFAULT 'medium',
-			worker_model_provider TEXT,
-			worker_model_id TEXT,
-			worker_model_reasoning_effort TEXT,
-			reviewer_model_provider TEXT,
-			reviewer_model_id TEXT,
-			reviewer_model_reasoning_effort TEXT,
-			system_prompt TEXT DEFAULT '',
-			yolo_enabled INTEGER NOT NULL DEFAULT 0,
-			origin TEXT DEFAULT '' NOT NULL
-		);
-
-		CREATE TABLE messages (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			role TEXT NOT NULL,
-			parts TEXT NOT NULL DEFAULT '[]',
-			model TEXT,
-			provider TEXT,
-			reasoning_effort TEXT DEFAULT 'medium',
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL,
-			finished_at INTEGER,
-			is_summary_message INTEGER NOT NULL DEFAULT 0,
-			pinned INTEGER NOT NULL DEFAULT 0,
-			hidden INTEGER NOT NULL DEFAULT 0,
-			auto_resumed INTEGER NOT NULL DEFAULT 0,
-			background_job_notice INTEGER NOT NULL DEFAULT 0,
-			input_tokens INTEGER,
-			output_tokens INTEGER,
-			reasoning_tokens INTEGER,
-			cache_creation_tokens INTEGER,
-			cache_read_tokens INTEGER,
-			total_tokens INTEGER,
-			cost_usd REAL,
-			usage_provider TEXT,
-			usage_model TEXT,
-			cache_support TEXT,
-			usage_estimated INTEGER,
-			origin TEXT DEFAULT '' NOT NULL,
-			checkpoint_generation INTEGER NOT NULL DEFAULT 0,
-			notice_kind TEXT NOT NULL DEFAULT ''
-		);
-	`)
-	require.NoError(t, err)
+	require.NoError(t, migrater.Migrate(context.Background(), sqlDB))
 
 	return sqlDB, db.New(sqlDB)
 }

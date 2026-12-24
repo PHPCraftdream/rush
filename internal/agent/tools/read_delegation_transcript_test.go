@@ -2,105 +2,29 @@ package tools
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 
 	"charm.land/fantasy"
-	_ "modernc.org/sqlite"
 
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
 func newTranscriptTestDB(t *testing.T) (session.Service, message.Service) {
 	t.Helper()
-	sqlDB, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { sqlDB.Close() })
-
-	_, err = sqlDB.ExecContext(context.Background(), `
-		CREATE TABLE sessions (
-			id TEXT PRIMARY KEY,
-			parent_session_id TEXT,
-			title TEXT NOT NULL,
-			message_count INTEGER NOT NULL DEFAULT 0,
-			prompt_tokens INTEGER NOT NULL DEFAULT 0,
-			completion_tokens INTEGER NOT NULL DEFAULT 0,
-			cost REAL NOT NULL DEFAULT 0.0,
-			updated_at INTEGER NOT NULL,
-			created_at INTEGER NOT NULL,
-			summary_message_id TEXT,
-			todos TEXT,
-			deleted_todos TEXT NOT NULL DEFAULT '[]',
-			smart_model_provider TEXT,
-			smart_model_id TEXT,
-			smart_model_reasoning_effort TEXT DEFAULT 'medium',
-			fast_model_provider TEXT,
-			fast_model_id TEXT,
-			fast_model_reasoning_effort TEXT DEFAULT 'medium',
-			worker_model_provider TEXT,
-			worker_model_id TEXT,
-			worker_model_reasoning_effort TEXT,
-			reviewer_model_provider TEXT,
-			reviewer_model_id TEXT,
-			reviewer_model_reasoning_effort TEXT,
-			system_prompt TEXT DEFAULT '',
-			yolo_enabled INTEGER NOT NULL DEFAULT 0,
-			cancel_requested INTEGER NOT NULL DEFAULT 0,
-			ended_reason TEXT NOT NULL DEFAULT '',
-			budget_max_cost REAL NOT NULL DEFAULT 0,
-			budget_max_tokens INTEGER NOT NULL DEFAULT 0,
-			budget_timeout_sec INTEGER NOT NULL DEFAULT 0,
-			parent_cost_accounted REAL NOT NULL DEFAULT 0,
-			cost_self REAL NOT NULL DEFAULT 0,
-			cost_base REAL NOT NULL DEFAULT 0,
-			cost_parent_id TEXT NOT NULL DEFAULT '',
-			origin TEXT DEFAULT '' NOT NULL,
-			workspace_root TEXT NOT NULL DEFAULT '',
-			git_branch TEXT NOT NULL DEFAULT ''
-		);
-		CREATE TABLE messages (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			role TEXT NOT NULL,
-			parts TEXT NOT NULL DEFAULT '[]',
-			model TEXT,
-			provider TEXT,
-			reasoning_effort TEXT DEFAULT 'medium',
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL,
-			finished_at INTEGER,
-			is_summary_message INTEGER NOT NULL DEFAULT 0,
-			pinned INTEGER NOT NULL DEFAULT 0,
-			hidden INTEGER NOT NULL DEFAULT 0,
-			auto_resumed INTEGER NOT NULL DEFAULT 0,
-			background_job_notice INTEGER NOT NULL DEFAULT 0,
-			input_tokens INTEGER,
-			output_tokens INTEGER,
-			reasoning_tokens INTEGER,
-			cache_creation_tokens INTEGER,
-			cache_read_tokens INTEGER,
-			total_tokens INTEGER,
-			cost_usd REAL,
-			usage_provider TEXT,
-			usage_model TEXT,
-			cache_support TEXT,
-			usage_estimated INTEGER,
-			origin TEXT DEFAULT '' NOT NULL,
-			checkpoint_generation INTEGER NOT NULL DEFAULT 0,
-			notice_kind TEXT NOT NULL DEFAULT ''
-		);
-		CREATE INDEX idx_messages_session_id ON messages(session_id);
-	`)
-	require.NoError(t, err)
+	sqlDB := dbtest.OpenSingle(t, filepath.Join(t.TempDir(), "transcript.db"))
+	require.NoError(t, migrater.Migrate(context.Background(), sqlDB))
 
 	q := db.New(sqlDB)
 	return session.NewService(q, sqlDB), message.NewService(q)

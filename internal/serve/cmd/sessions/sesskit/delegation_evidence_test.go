@@ -20,14 +20,12 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/stretchr/testify/require"
 )
 
-// evidenceDB builds the minimal Rush read shape the bounded reader touches.
-// The batch indexes mirror the production set, including the historical
-// owner_roots/owner_active indexes that an unhinted held-root query would
-// choose, so the plan tests can detect a lost INDEXED BY. sessions is the
-// primary-key existence target for linked worker children.
+// evidenceDB returns a database with the production migrations applied, so the
+// plan tests see the production index set.
 func evidenceDB(t *testing.T) *sql.DB {
 	t.Helper()
 	return evidenceDBWithDriver(t, "sqlite")
@@ -35,46 +33,18 @@ func evidenceDB(t *testing.T) *sql.DB {
 
 func evidenceDBWithDriver(t *testing.T, driverName string) *sql.DB {
 	t.Helper()
-	conn, err := sql.Open(driverName, ":memory:")
+	// The default rollback journal lets every plan driver open the file.
+	path := filepath.Join(t.TempDir(), "evidence.db")
+	seed, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	require.NoError(t, migrater.Migrate(t.Context(), seed))
+	require.NoError(t, seed.Close())
+
+	conn, err := sql.Open(driverName, path)
 	require.NoError(t, err)
 	conn.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = conn.Close() })
-	_, err = conn.ExecContext(t.Context(), `
-		CREATE TABLE sessions (id TEXT PRIMARY KEY);
-		CREATE TABLE messages (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			role TEXT NOT NULL,
-			parts TEXT NOT NULL DEFAULT '[]',
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL,
-			finished_at INTEGER,
-			is_summary_message INTEGER NOT NULL DEFAULT 0,
-			origin TEXT NOT NULL DEFAULT '',
-			notice_kind TEXT NOT NULL DEFAULT ''
-		);
-		CREATE INDEX idx_messages_session_id_created_at ON messages (session_id, created_at);
-		CREATE INDEX idx_messages_session_freshness ON messages (session_id, max(created_at, updated_at));
-		CREATE INDEX idx_messages_session_assistant_created ON messages (session_id, created_at)
-			WHERE role = 'assistant';
-		CREATE TABLE batch_nodes (
-			node_id TEXT PRIMARY KEY,
-			root_id TEXT NOT NULL,
-			owner_session_id TEXT NOT NULL,
-			parent_id TEXT,
-			ordinal INTEGER NOT NULL,
-			kind TEXT NOT NULL,
-			tool_call_id TEXT,
-			state TEXT NOT NULL,
-			child_session_id TEXT,
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL
-		);
-		CREATE UNIQUE INDEX idx_batch_nodes_live_key ON batch_nodes (owner_session_id, tool_call_id)
-			WHERE node_id = root_id AND state IN ('pending', 'starting', 'running', 'cancelling');
-		CREATE INDEX idx_batch_nodes_owner_roots ON batch_nodes (owner_session_id, created_at, root_id);
-		CREATE INDEX idx_batch_nodes_owner_active ON batch_nodes (owner_session_id);
-		CREATE INDEX idx_batch_nodes_parent ON batch_nodes (root_id, parent_id, ordinal);`)
+	_, err = conn.ExecContext(t.Context(), `PRAGMA foreign_keys = ON`)
 	require.NoError(t, err)
 	return conn
 }
@@ -236,8 +206,8 @@ func newTxTraceDB(t *testing.T) (*sql.DB, *txTraceDriver) {
 	sql.Register(name, trace)
 	conn := evidenceDBWithDriver(t, name)
 	// Allow a second connection so a query that wrongly bypasses the snapshot
-	// is recorded (and fails on the empty second :memory: database) instead of
-	// blocking forever behind the transaction's sole connection.
+	// is recorded instead of blocking forever behind the transaction's sole
+	// connection.
 	conn.SetMaxOpenConns(2)
 	return conn, trace
 }
@@ -269,10 +239,11 @@ func evidenceWalkWithLimits(t *testing.T, conn *sql.DB, rollup, partBytes int) *
 
 func insertRootRow(t *testing.T, conn *sql.DB, owner, rootID, callID, state string) {
 	t.Helper()
+	insertSession(t, conn, owner)
 	_, err := conn.ExecContext(t.Context(), `
 		INSERT INTO batch_nodes
-			(node_id, root_id, owner_session_id, parent_id, ordinal, kind, tool_call_id, state, child_session_id, created_at, updated_at)
-		VALUES (?, ?, ?, NULL, 0, 'batch', ?, ?, NULL, 1, 1)`,
+			(node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind, mode, tool_call_id, input_hash, state, child_session_id, created_at, updated_at)
+		VALUES (?, ?, ?, 'host', NULL, 0, 'batch', 'parallel', ?, 'hash', ?, NULL, 1, 1)`,
 		rootID, rootID, owner, callID, state)
 	require.NoError(t, err)
 }
@@ -298,27 +269,32 @@ func insertNodeRow(t *testing.T, conn *sql.DB, owner, rootID, nodeID, parentID, 
 	if childSession != "" {
 		child = childSession
 	}
-	var call any
+	// A nested batch group carries a mode, a task carries a task kind.
+	var mode, taskKind any
 	if kind == "batch" {
-		// Nested batch nodes are structural: no tool call.
-		call = nil
+		mode = "parallel"
+	} else {
+		taskKind = "test"
 	}
 	_, err := conn.ExecContext(t.Context(), `
 		INSERT INTO batch_nodes
-			(node_id, root_id, owner_session_id, parent_id, ordinal, kind, tool_call_id, state, child_session_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)`,
-		nodeID, rootID, owner, parentID, ordinal, kind, call, state, child)
+			(node_id, root_id, owner_session_id, host_id, parent_id, ordinal, kind, mode, task_kind, state, child_session_id, created_at, updated_at)
+		VALUES (?, ?, ?, 'host', ?, ?, ?, ?, ?, ?, ?, 1, 1)`,
+		nodeID, rootID, owner, parentID, ordinal, kind, mode, taskKind, state, child)
 	require.NoError(t, err)
 }
 
 func insertSession(t *testing.T, conn *sql.DB, id string) {
 	t.Helper()
-	_, err := conn.ExecContext(t.Context(), `INSERT OR IGNORE INTO sessions (id) VALUES (?)`, id)
+	// Every NOT NULL column is set: OR IGNORE would swallow a violation.
+	_, err := conn.ExecContext(t.Context(),
+		`INSERT OR IGNORE INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, 1, 1)`, id, id)
 	require.NoError(t, err)
 }
 
 func insertMessage(t *testing.T, conn *sql.DB, id, sessionID, role string, created, updated int64, parts string) {
 	t.Helper()
+	insertSession(t, conn, sessionID)
 	_, err := conn.ExecContext(t.Context(), `
 		INSERT INTO messages (id, session_id, role, parts, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)`, id, sessionID, role, parts, created, updated)
