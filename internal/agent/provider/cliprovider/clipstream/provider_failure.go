@@ -58,6 +58,7 @@ func cliFailureText(name string, line []byte) (string, bool) {
 		Error    json.RawMessage `json:"error"`
 		Status   string          `json:"status"`
 		Severity string          `json:"severity"`
+		Subtype  string          `json:"subtype"`
 	}
 	if json.Unmarshal(line, &ev) != nil {
 		return "", false
@@ -91,6 +92,10 @@ func cliFailureText(name string, line []byte) (string, bool) {
 			return errorText(), true
 		}
 	case "claude", "qwen":
+		// The spend cap of --max-budget-usd ends the run with its own subtype.
+		if ev.Type == "result" && ev.Subtype == "error_max_budget_usd" {
+			return ev.Subtype + ": the max-cost cap passed to the CLI is spent", true
+		}
 		if ev.Type == "result" && ev.IsError {
 			return strings.TrimSpace(strings.Join([]string{ev.Result, errorText(), ev.Message}, "\n")), true
 		}

@@ -276,6 +276,27 @@ func PublicResponsesFailure(terminal error, event []byte, url string) error {
 	return &webSocketProviderFailure{terminal: terminal, provider: view}
 }
 
+// PublicResponsesRefusal returns the retryable error of an overload, rate-limit
+// or server error event that carries no output; nil for every other event.
+func PublicResponsesRefusal(event []byte, url string) error {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(event, &fields) != nil {
+		return nil
+	}
+	// The public `error` event also carries the HTTP status.
+	delete(fields, "status")
+	shaped, err := json.Marshal(fields)
+	if err != nil {
+		return nil
+	}
+	var refusal *safeRefusal
+	if !errors.As(codexStreamFailure(shaped, true), &refusal) {
+		return nil
+	}
+	refusal.Title, refusal.URL, refusal.ResponseBody = "Responses error", url, append([]byte(nil), event...)
+	return refusal
+}
+
 // webSocketProviderFailure keeps the no-replay terminal error while exposing a
 // provider verdict for limit/context classification.
 type webSocketProviderFailure struct {

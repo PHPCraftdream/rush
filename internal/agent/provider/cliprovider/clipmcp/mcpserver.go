@@ -209,6 +209,10 @@ func registerMCPTools(srv *mcp.Server, perms permission.Service, sessions sessio
 	if !constrained || policyHasMCPTool(policy, "grep") {
 		registerGrepTool(srv, perms, sessionID, workingDir, toolCh)
 	}
+	// A constrained call's list comes from BuiltinBridgeTools, which lacks it.
+	if !constrained && perms != nil {
+		registerWebFetchTool(srv, perms, sessionID, workingDir, toolCh)
+	}
 	if sessions != nil && sessionID != "" && (!constrained || policyHasMCPTool(policy, "todos")) {
 		registerTodosTool(srv, sessions, sessionID)
 	}
@@ -244,7 +248,8 @@ func emitToolEnd(toolCh chan MCPToolEvent, id string) {
 // it blocks nothing under --dangerously-skip-permissions, so --tools limits
 // the CLI's built-in set to the non-MCP names of the same list — without it
 // the native Bash/Write/Edit bypass agentguard and the run policy.
-// TodoWrite is denied so the model uses mcp__rush__todos, which persists to
+// WebFetch is denied in favour of mcp__rush__web_fetch, and TodoWrite so the
+// model uses mcp__rush__todos, which persists to
 // the rush session.
 func rushMCPToolArgs(bridge ToolBridge, proxy ExternalMCPProxy) []string {
 	return rushMCPToolArgsWithPolicy(bridge, proxy, ToolPolicy{})
@@ -270,9 +275,10 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 		"mcp__rush__Glob",
 		"mcp__rush__Grep",
 		"mcp__rush__todos",
+		// Rush's own web_fetch: claude's WebFetch bypasses the SSRF guard.
+		"mcp__rush__web_fetch",
 		// CLI built-ins rush doesn't replicate.
 		"WebSearch",
-		"WebFetch",
 		"Task",
 		"Agent",
 	}
@@ -303,7 +309,7 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 	return []string{
 		"--tools", strings.Join(builtins, ","),
 		"--allowedTools", strings.Join(allowed, ","),
-		"--disallowedTools", "TodoWrite",
+		"--disallowedTools", "TodoWrite,WebFetch",
 	}
 }
 

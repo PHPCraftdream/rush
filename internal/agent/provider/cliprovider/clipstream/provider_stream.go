@@ -39,6 +39,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		return nil, policyErr
 	}
 	ctx, tracker := clipspec.TrackTools(ctx)
+	guard := clipspec.NewTurnGuard(ctx, m.spec)
 
 	binaryPath, resolveErr := resolveLaunchBinary(m.spec.Binary)
 	if resolveErr != nil {
@@ -304,7 +305,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	if limited || policy.Constrained {
 		args = confineToRush(args, restricted)
 	}
-	args = banUnbridgedWebFetch(m.spec, args, mcpSrv != nil)
+	args = guard.Args(banUnbridgedWebFetch(m.spec, args, mcpSrv != nil))
 
 	noPTY := m.spec.NoPTY || testDisablePTY
 	useStdin := usePromptStdin(m.spec, noPTY, prompt)
@@ -413,29 +414,16 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 						"promptLen", len(prompt),
 					)
 				}
-				// go-pty's unixPty.Start() (cmd_unix.go) sets cmd.Stdin/Stdout/
-				// Stderr = pty.slave directly — our own process keeps its own
-				// open handle to the slave end in addition to the child's
-				// inherited copy. Unless we close OUR copy, the master read
-				// NEVER sees EOF, even after the child (and any grandchildren)
-				// exit and close theirs: as long as any open slave fd exists
-				// anywhere, the kernel keeps the master side alive. This is not
-				// a corner case — it is unconditional on this library, and
-				// without this close the scanner blocks forever on every normal
-				// (non-cancelled) exit (confirmed by a CI hang: TestStreamExitError
-				// timed out after 10m with the scanner parked in Read()).
-				//
-				// Closing our slave copy immediately after Start() is the
-				// standard Unix PTY pattern: it lets the master reach genuine
-				// EOF once every *other* holder (the direct child, and any
-				// legitimate grandchild that inherited the tty) has also
-				// closed its copy — which is exactly the natural-EOF signal
-				// the scanner needs, and still respects a grandchild
-				// legitimately holding the tty open (mirrors the pipe branch's
-				// stderr-holding-grandchild protection). Windows ConPTY has no
-				// separate slave fd (UnixPty type assertion fails there), so
-				// this is a no-op on Windows and the existing eager-close
-				// goroutine below remains the correct mechanism there.
+				// go-pty's unixPty.Start() (cmd_unix.go) gives the child the slave
+				// end while our process keeps its own open handle to it. Unless we
+				// close OUR copy, the master read NEVER sees EOF, even after the
+				// child and any grandchildren exit: the kernel keeps the master
+				// alive while any slave fd is open. Without this close the scanner
+				// blocks forever on every normal exit (a CI hang: TestStreamExitError
+				// timed out after 10m in Read()). A grandchild that legitimately
+				// holds the tty still delays EOF, as with stderr in the pipe branch.
+				// Windows ConPTY has no separate slave fd (the UnixPty assertion
+				// fails there): the eager-close goroutine below covers it.
 				if up, ok := p.(gopty.UnixPty); ok {
 					_ = up.Slave().Close()
 				}
@@ -770,6 +758,10 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 				diagnostics.add(line)
 				failure.add(failureName, line)
 				tracker.Line(line)
+				if guard.Line(line) { // a cap or a loop: stop the run here
+					retained.legacyKill()
+					turnEnded, hung, exitGrace = true, true, time.After(cliExitGrace)
+				}
 				turnEnded = turnEnded || isTurnEnd(endName, line)
 
 				// Capture CLI session ID from the system init event for --resume.
@@ -862,15 +854,15 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			return
 		}
 
-		if cliSessionID != "" {
+		if cliSessionID != "" && !guard.Stopped() {
 			m.cliSessions.Set(cliSessionKey, newCLISessionEntry(cliSessionID, call.Prompt, answer.String()))
 		}
 		if yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: textID}) {
 			yield(fantasy.StreamPart{ //nolint:errcheck
 				Type:             fantasy.StreamPartTypeFinish,
 				FinishReason:     fantasy.FinishReasonStop,
-				Usage:            usage.Total,
-				ProviderMetadata: usage.Metadata(),
+				Usage:            guard.Usage(usage.Total),
+				ProviderMetadata: guard.Metadata(usage.Metadata()),
 			})
 		}
 	}
