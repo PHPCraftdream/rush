@@ -19,4 +19,5 @@ func stopTrackedProcessTrees() {
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
 		}
 	}
+	stopCommandGroups()
 }

@@ -14,6 +14,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/machinelock"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +44,18 @@ func runArgvLeafHelper() bool {
 		}
 		fmt.Println("parent-ready")
 		argvHelperHold()
+	case "leave":
+		// Exits at once; the child keeps the output open.
+		self, err := os.Executable()
+		if err != nil {
+			os.Exit(2)
+		}
+		cmd := platform.Command(context.Background(), self, argvHelper, "hold")
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if cmd.Start() != nil {
+			os.Exit(2)
+		}
+		fmt.Printf("leader=%d\n", os.Getpid())
 	case "hold":
 		fmt.Println("child-ready")
 		argvHelperHold()
@@ -508,5 +521,80 @@ func TestRunCommandLeafIdleWatchdogOutputKeepsFlatProgressJobAlive(t *testing.T)
 		require.NotContains(t, r.response.Content, "no output and no CPU")
 	case <-time.After(15 * time.Second):
 		t.Fatal("Stop did not drain")
+	}
+}
+
+// A command that exited while its child holds the output must still be
+// stoppable, both as a retained leaf and on the plain path.
+func TestRunCommandStopAfterLeaderExitKillsOutputHolder(t *testing.T) {
+	for _, retained := range []bool{true, false} {
+		t.Run(fmt.Sprintf("leaf=%t", retained), func(t *testing.T) {
+			tool := newRunCommandToolForTest(t, t.TempDir())
+			ctx, cancel := context.WithCancel(argvContext())
+			defer cancel()
+			var process *ArgvProcess
+			var live LiveOutputBuffer
+			published := make(chan struct{})
+			if retained {
+				ctx = WithArgvLeaf(ctx, &ArgvLeaf{OnStart: func(p *ArgvProcess) {
+					process = p
+					close(published)
+				}})
+			} else {
+				ctx = WithLiveOutputSink(ctx, func(b LiveOutputBuffer) {
+					live = b
+					close(published)
+				})
+			}
+			raw, err := json.Marshal(argvParams(t, "leave"))
+			require.NoError(t, err)
+			result := make(chan error, 1)
+			go func() {
+				_, err := tool.Run(ctx, fantasy.ToolCall{ID: "c1", Name: RunCommandToolName, Input: string(raw)})
+				result <- err
+			}()
+			select {
+			case <-published:
+			case <-time.After(15 * time.Second):
+				t.Fatal("command did not start")
+			}
+			output := func() string {
+				if !retained {
+					return live.String()
+				}
+				readCtx, end := context.WithTimeout(t.Context(), time.Second)
+				defer end()
+				chunk, err := process.ReadOutput(readCtx, 0)
+				if err != nil {
+					return ""
+				}
+				return string(chunk.Data)
+			}
+			leader := 0
+			require.Eventually(t, func() bool {
+				text := output()
+				_, rest, found := strings.Cut(text, "leader=")
+				if found {
+					_, _ = fmt.Sscanf(rest, "%d", &leader)
+				}
+				return leader > 0 && strings.Contains(text, "child-ready")
+			}, 15*time.Second, 20*time.Millisecond)
+			require.Eventually(t, func() bool { return !procinfo.IsProcessAlive(leader) },
+				15*time.Second, 20*time.Millisecond)
+
+			if retained {
+				require.NoError(t, process.Stop(t.Context()))
+			} else {
+				cancel()
+			}
+			select {
+			case err := <-result:
+				if !retained {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("stop left the output holder alive")
+			}
+		})
 	}
 }
