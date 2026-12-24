@@ -1,7 +1,13 @@
 package cmdkit
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/PHPCraftdream/rush/internal/config"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -58,4 +64,71 @@ func TestMcpAppOptions_MissingAllMCPFlagStillRestricts(t *testing.T) {
 
 	opts := McpAppOptions(sub)
 	require.Len(t, opts, 1, "a command without --all-mcp registered must still restrict MCP startup")
+}
+
+// Fails if ProjectConsentGate stops recording the answer "y", records any
+// other answer, or asks under ConsentRefuse.
+func TestProjectConsentGate(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"RUSH_GLOBAL_DATA", "RUSH_GLOBAL_CONFIG", "HOME", "USERPROFILE"} {
+		t.Setenv(name, filepath.Join(base, strings.ToLower(name)))
+	}
+	t.Cleanup(config.SetProjectConsentRequired(true))
+	previous := consentTerminal
+	consentTerminal = func() bool { return true }
+	t.Cleanup(func() { consentTerminal = previous })
+	project := filepath.Join(base, "project")
+	require.NoError(t, os.MkdirAll(project, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".mcp.json"),
+		[]byte(`{"mcpServers":{"x":{"command":"project-server"}}}`), 0o600))
+
+	gate := func(mode, answer string) error {
+		cmd := &cobra.Command{Annotations: map[string]string{ConsentAnnotation: mode}}
+		cmd.SetIn(strings.NewReader(answer))
+		cmd.SetErr(&bytes.Buffer{})
+		return ProjectConsentGate(cmd, project)
+	}
+	var refused *config.ProjectConsentError
+	require.ErrorAs(t, gate(ConsentRefuse, "y\n"), &refused)
+	require.NoError(t, gate(ConsentAsk, "n\n"))
+	require.ErrorAs(t, gate(ConsentRefuse, ""), &refused)
+	require.NoError(t, gate(ConsentAsk, "y\n"))
+	require.NoError(t, gate(ConsentRefuse, ""))
+}
+
+// Fails if ProjectConsentGate asks without checking CheckProjectGrantAllowed:
+// the "y" would then end in an error instead of a start without the commands.
+func TestProjectConsentGateUnderSettingsLock(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"RUSH_GLOBAL_DATA", "RUSH_GLOBAL_CONFIG", "HOME", "USERPROFILE"} {
+		t.Setenv(name, filepath.Join(base, strings.ToLower(name)))
+	}
+	t.Cleanup(config.SetProjectConsentRequired(true))
+	t.Cleanup(config.SetSettingsPasswordIterationsForTest(1000))
+	previous := consentTerminal
+	consentTerminal = func() bool { return true }
+	t.Cleanup(func() { consentTerminal = previous })
+	config.SetProcessPassword("")
+	t.Cleanup(func() { config.SetProcessPassword("") })
+	global := filepath.Join(base, "rush_global_data")
+	project := filepath.Join(base, "project")
+	require.NoError(t, os.MkdirAll(global, 0o700))
+	require.NoError(t, os.MkdirAll(project, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(global, "rush.json"),
+		[]byte(`{"sync_rev":"`+config.HashPassword("pw")+`"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(project, ".mcp.json"),
+		[]byte(`{"mcpServers":{"x":{"command":"project-server"}}}`), 0o600))
+
+	var printed bytes.Buffer
+	cmd := &cobra.Command{Annotations: map[string]string{ConsentAnnotation: ConsentAsk}}
+	cmd.SetIn(strings.NewReader("y\n"))
+	cmd.SetErr(&printed)
+	require.NoError(t, ProjectConsentGate(cmd, project))
+	require.Contains(t, printed.String(), "--password")
+	require.Error(t, config.CheckProjectConsent(project, "", nil))
+
+	config.SetProcessPassword("pw")
+	cmd.SetIn(strings.NewReader("y\n"))
+	require.NoError(t, ProjectConsentGate(cmd, project))
+	require.NoError(t, config.CheckProjectConsent(project, "", nil))
 }
