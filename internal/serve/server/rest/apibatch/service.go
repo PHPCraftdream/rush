@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/serve/server/rest/api"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch/logic"
@@ -70,6 +70,9 @@ type APIBatchService struct {
 	AnswerWaitTick func() <-chan time.Time
 	// AnswerWaitNow, when non-nil, replaces time.Now for the wait cap.
 	AnswerWaitNow func() time.Time
+
+	// brokers are the permission brokers of the listeners sharing this service.
+	brokers []*api.APIPermissionBroker
 
 	Mu       sync.Mutex
 	Locks    map[string]*sync.Mutex
@@ -302,16 +305,14 @@ func (s *APIBatchService) submit(ctx context.Context, principal Principal, spec 
 	if live >= batchMaxRoots(principal) {
 		return apiBatchSubmitResult{}, fmt.Errorf("%w: %d live roots", errBatchOverloaded, live)
 	}
+	// Before the reservation: a refusal here has nothing to give back.
+	if err = s.armPermissions(principal, owner); err != nil {
+		return apiBatchSubmitResult{}, err
+	}
 	parallel := policy.maxParallel()
 	reservation, ok := s.reserve(parallel)
 	if !ok {
 		return apiBatchSubmitResult{}, fmt.Errorf("%w: engine leaf budget", errBatchOverloaded)
-	}
-	if principal.Permission == "auto" {
-		s.app.BatchAutoApproveOwner(owner)
-	} else if policies, ok := s.app.Permissions.(permission.SessionPolicyManager); ok && principal.Permission != "readonly" {
-		// Never released: the service session belongs to this one token.
-		policies.SetSessionAsk(owner, "batch-ask:"+principal.TokenID)
 	}
 	// The served intake carries the answer endpoint, so its roots keep working held questions.
 	root, err := s.app.BatchSubmitRefWithQuestionRoute(ctx, owner, normalized, batchRef(principal.TokenID, key, bodyHash), true)
@@ -812,9 +813,10 @@ func (s *APIBatchService) questionAnswered(question session.BatchAPIHeldQuestion
 // the composer's route builder calls it (design §3 S6). The exact-question
 // routes (list, answer, status) are appended only when the App opted in via
 // app.WithBatchExactQuestions; otherwise the table is the eight batch routes.
-func WiredRoutes(a *appPkg.App) []APIRoute {
+func WiredRoutes(a *appPkg.App, broker *api.APIPermissionBroker) []APIRoute {
 	// One reference per wiring: the listener releases exactly one.
 	service := retainAPIBatchService(a)
+	service.addBroker(broker)
 	routes := service.apiBatchRoutes()
 	if a.BatchExactQuestions() {
 		routes = append(routes, service.exactQuestionRoutes()...)
