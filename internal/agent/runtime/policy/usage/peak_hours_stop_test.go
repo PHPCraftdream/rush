@@ -49,7 +49,7 @@ func TestPeakHoursStoppedFinishText(t *testing.T) {
 func TestPeakHoursGuidance_SchedulingParagraphGatedOnKnownReopenTime(t *testing.T) {
 	knownParagraph := "If an orchestrating agent is driving this session: schedule a resume " +
 		"for RESUME AT above (e.g. CronCreate / a scheduled wakeup) and " +
-		"re-invoke `rush run --session <this session>` then — do not retry " +
+		"re-invoke `rush run --role <this run's role> --session <this session>` then — do not retry " +
 		"immediately, and do not pass --allow-peak-hours unless a human " +
 		"operator explicitly asked for that specific run."
 

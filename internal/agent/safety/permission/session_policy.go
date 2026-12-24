@@ -104,6 +104,13 @@ func (s *permissionService) sessionPolicy(sessionID string) (sessionPolicyEntry,
 	return entry, ok
 }
 
+func (s *permissionService) askOwner(sessionID string) string {
+	if entry, ok := s.sessionPolicy(sessionID); ok && entry.mode == sessionPolicyAsk {
+		return entry.owner
+	}
+	return ""
+}
+
 func actionReadOnly(action string) bool {
 	switch action {
 	case "", "read", "list":

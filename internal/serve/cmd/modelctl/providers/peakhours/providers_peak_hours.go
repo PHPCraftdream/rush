@@ -40,7 +40,7 @@ Two forms are stored under providers.<id>.peak_hours:
           start (inclusive) and end (exclusive) HH:MM clocks; 64 max.
 
 Scopes mirror the rest of the providers command tree: --global (the
-write default) edits the global rush.json, --local edits ./.rush.
+write default) edits the global rush.ktav, --local edits ./.rush.
 Reads show the merged effective view unless a scope flag is given.
 
 While the policy is in an active window, requests to the provider are
@@ -494,8 +494,8 @@ func NewPeakHoursCmd() *cobra.Command {
 			peakHoursRmCmd, peakHoursTzCmd, peakHoursClearCmd, peakHoursPauseCmd,
 			peakHoursResumeCmd,
 		} {
-			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.json). Default when neither --global nor --local is given.")
-			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json).")
+			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.ktav). Default when neither --global nor --local is given.")
+			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav).")
 			c.MarkFlagsMutuallyExclusive("global", "local")
 		}
 

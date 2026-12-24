@@ -64,9 +64,14 @@ func assertNoSchedule(t *testing.T, value any) {
 	}
 }
 
-// Revert-check: npm/GoReleaser refresh precedes compilation.
+// Revert-check: the npm publish checks the recorded catalog version, and
+// GoReleaser refreshes, before compilation.
 func TestPipelineRefreshOrder(t *testing.T) {
 	p := readPipeline(t, ".github/workflows/publish-fork-npm.yml")
+	atoms, err := os.ReadFile(filepath.Join("..", "..", "..", "serve", "cmd", "modelctl", "models", "atoms", "models_cah_gen.go"))
+	require.NoError(t, err)
+	// The publish step extracts the version from exactly this line shape.
+	require.Regexp(t, `(?m)^const cahVersion = "[0-9.]+"\r?$`, string(atoms))
 	refresh, builds, goSetup, nodeSetup := -1, 0, -1, -1
 	for i, step := range p.Jobs["publish"].Steps {
 		if strings.HasPrefix(step.Uses, "actions/setup-go@") {
@@ -76,7 +81,8 @@ func TestPipelineRefreshOrder(t *testing.T) {
 			nodeSetup = i
 		}
 		if strings.Contains(step.Run, "go run ./internal/kit/dev/cahsync") {
-			require.Equal(t, "go run ./internal/kit/dev/cahsync -mode refresh -strict", strings.TrimSpace(step.Run))
+			require.Contains(t, step.Run, `go run ./internal/kit/dev/cahsync -mode check -strict -version "$CAH_VERSION"`)
+			require.Contains(t, step.Run, "internal/serve/cmd/modelctl/models/atoms/models_cah_gen.go")
 			require.Greater(t, i, goSetup)
 			require.Greater(t, i, nodeSetup)
 			require.NotEqual(t, -1, goSetup)

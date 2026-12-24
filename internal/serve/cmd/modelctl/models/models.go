@@ -64,7 +64,7 @@ Superseded model families are hidden from this list and the WebUI picker:
 openai-codex shows gpt-6 and newer (gpt-5.x, o3 and codex-mini are hidden),
 and glm models below 5.3 are hidden for every provider (glm-5.3 and newer
 are shown). Unknown or unparseable model ids are never hidden, and a model
-explicitly configured in rush.json keeps working even while hidden.
+explicitly configured in rush.ktav keeps working even while hidden.
 
 Authenticated model catalogs are cached globally for seven days. Run
 ` + "`rush models cache clear [openai-codex|stepfun|zai|all]`" + ` to clear them

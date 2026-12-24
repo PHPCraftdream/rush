@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Breaking: `rush run` exits 1 when `exit_reason` is `invalid_json` (it exited 0 before), `rush providers test --json` exits 1 on failure, and a child process's exit code (git, a CLI provider) is no longer returned as rush's own. Fixed: printed resume commands include `--role`, `options.store.layout` is validated after the workspace config and on reload, `schema.json` includes `options.store`, help names `rush.ktav`, and `rush lock list` breaks waiter lines correctly.
+
+- Fixed: in `ask` mode, permission requests of sub-agents, including those of `POST /tasks` and `POST /batches`, are listed by `GET /api/v1/permissions` and can be answered; before, the task waited until its timeout. The `permission_request` event is now sent on the session's SSE stream, and requests still pending when a run ends are denied.
+
+- Release: an npm publish requires the tagged commit to be on `main` with a successful `ci-gate`, platform packages ship `THIRD_PARTY_NOTICES.txt`, and publishing checks the model tables against the recorded cc-arch-hands version instead of fetching `latest`.
+
 - Fixed: `grep` without ripgrep returns what it found when it runs out of time.
 
 - Fixed: public OpenAI over WebSocket reports the server's error code and message instead of a generic exchange failure, and Codex API with reasoning effort `max` recovers from a context overflow again.

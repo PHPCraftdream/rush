@@ -46,6 +46,26 @@ func TestCommandErrorHandlerSettingsLockHint(t *testing.T) {
 	require.NotContains(t, got.String(), "remove sync_rev")
 }
 
+// Revert-check: printing "\\n" after a waiter line in newLockListCmd.
+func TestLockListEndsWaiterLinesWithNewline(t *testing.T) {
+	temp := t.TempDir()
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, temp)
+	}
+	waiters := filepath.Join(temp, "rush-locks", "build", "waiters")
+	require.NoError(t, os.MkdirAll(waiters, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(waiters, "1.json"),
+		[]byte(`{"pid":0,"since":"2026-01-02T03:04:05Z","command":"go test"}`), 0o600))
+
+	cmd := newLockListCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{})
+	require.NoError(t, cmd.Execute())
+	require.Contains(t, out.String(), "command=go test\n")
+	require.NotContains(t, out.String(), `\n`)
+}
+
 // Revert-check: commandErrorHandler (installed by Execute) pins plain timeout rendering and default delegation.
 func TestCommandErrorHandlerTimeoutAndDefault(t *testing.T) {
 	var styles fang.Styles

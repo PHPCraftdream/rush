@@ -26,6 +26,21 @@ updates:
           - v2.0.0-beta1
       - dependency-name: mvdan.cc/sh/moreinterp
 
+  # pnpm project. Limit 0: security updates only, no version-update PRs.
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 0
+    labels:
+      - "area: dependencies"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
