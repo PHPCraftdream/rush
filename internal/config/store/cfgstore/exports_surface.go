@@ -577,6 +577,14 @@ func (p credPort) RemoveConfigFieldWithAuthority(scope cfgmodel.Scope, key strin
 	return p.store.RemoveConfigFieldWithAuthority(scope, key, authority)
 }
 
+func (p credPort) SealSections(path string, before []byte, after string) (string, error) {
+	return p.store.settingsStore().SealSections(path, before, after)
+}
+
+// SealUnsignedSections signs documents locked before the providers/mcp
+// signature existed.
+func (s *ConfigStore) SealUnsignedSections() { s.settingsStore().SealUnsignedSections() }
+
 func (p credPort) TryLockDiskWrite() bool                { return p.store.diskWriteMu.TryLock() }
 func (p credPort) UnlockDiskWrite()                      { p.store.diskWriteMu.Unlock() }
 func (p credPort) CommitDiskWrite()                      { p.store.diskWriteGeneration++ }

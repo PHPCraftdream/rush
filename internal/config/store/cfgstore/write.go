@@ -506,6 +506,9 @@ func (s *ConfigStore) setConfigFieldsAuthority(scope Scope, kv map[string]any, a
 				return fmt.Errorf("failed to update model settings signature: %w", err)
 			}
 		}
+		if newValue, err = s.settingsStore().SealSections(target.path, doc.JSONBytes, newValue); err != nil {
+			return err
+		}
 		if err := os.MkdirAll(filepath.Dir(target.path), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory %q: %w", path, err)
 		}
@@ -697,6 +700,9 @@ func (s *ConfigStore) removeConfigFieldAt(ctx context.Context, path, key string,
 			if err != nil {
 				return fmt.Errorf("failed to update model settings signature: %w", err)
 			}
+		}
+		if newValue, err = s.settingsStore().SealSections(target.path, doc.JSONBytes, newValue); err != nil {
+			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(target.path), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory %q: %w", path, err)

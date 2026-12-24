@@ -413,6 +413,9 @@ func (s *Store) setOAuthTokenIfCurrentWithLock(scope cfgmodel.Scope, providerID 
 				return fmt.Errorf("failed to delete stale provider API key: %w", setValueErr)
 			}
 		}
+		if newValue, setValueErr = s.port.SealSections(target.Path, doc.JSONBytes, newValue); setValueErr != nil {
+			return setValueErr
+		}
 		if err := os.MkdirAll(filepath.Dir(target.Path), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory %q: %w", path, err)
 		}

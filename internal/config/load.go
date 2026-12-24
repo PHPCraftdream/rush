@@ -387,6 +387,7 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 	}); err != nil {
 		return nil, err
 	}
+	store.SealUnsignedSections()
 	return store, nil
 }
 
