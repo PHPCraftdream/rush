@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/interp"
 )
@@ -140,9 +141,7 @@ func ProcessGroupExecHandler(killTimeout time.Duration, registerProcess func(int
 		IsolateProcess(&cmd)
 
 		if launcher := RetainedLauncherFrom(ctx); launcher != nil {
-			// afterStart is a Windows-only hook (per-command job object);
-			// Unix process-group isolation needs no post-start work.
-			if handled, err := launcher.Launch(ctx, &cmd, func() error { return KillRetainedProcess(cmd.Process.Pid) }, registerProcess, nil); handled {
+			if handled, err := LaunchRetained(ctx, launcher, &cmd, registerProcess); handled {
 				return RetainedCommandResult(ctx, hc.Stderr, err)
 			}
 		}
@@ -156,6 +155,7 @@ func RunTree(ctx context.Context, stderr io.Writer, cmd *exec.Cmd, killTimeout t
 	IsolateProcess(cmd)
 	err := cmd.Start()
 	if err == nil {
+		defer proctrack.TrackCommandGroup(cmd.Process.Pid)()
 		if registerProcess != nil && cmd.Process != nil {
 			registerProcess(cmd.Process.Pid)
 		}
@@ -180,6 +180,24 @@ func RunTree(ctx context.Context, stderr io.Writer, cmd *exec.Cmd, killTimeout t
 	}
 
 	return exitStatusFromError(ctx, stderr, err)
+}
+
+// CommandGuard keeps one started command's process group known to the CLI stop.
+type CommandGuard struct{ release func() }
+
+// Attach records the group of the started cmd, which must lead its own group.
+func (g *CommandGuard) Attach(cmd *exec.Cmd) {
+	g.release = proctrack.TrackCommandGroup(cmd.Process.Pid)
+}
+
+// Terminate is a no-op: the caller's group kill reaches the whole tree.
+func (g *CommandGuard) Terminate() {}
+
+// Detach forgets the group unless processes are still in it.
+func (g *CommandGuard) Detach() {
+	if g.release != nil {
+		g.release()
+	}
 }
 
 func KillRetainedProcess(pid int) error {

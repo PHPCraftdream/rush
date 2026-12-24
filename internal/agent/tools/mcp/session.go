@@ -764,6 +764,7 @@ func createSessionWithAdmission(ctx context.Context, name string, m config.MCPCo
 	)
 
 	session, err := client.Connect(lifetimeCtx, transport, nil)
+	mcpdial.TrackStdio(transport)
 	stopInitTimer()
 	timeoutErrCause := context.Cause(lifetimeCtx)
 	if err == nil && lifetimeCtx.Err() != nil {

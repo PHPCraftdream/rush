@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 )
 
 // HardKillGrace is how long a `rush run` may take to exit after its deadline
@@ -45,6 +46,14 @@ func InstallRunDeadline(ctx context.Context, timeoutDur, defaultCap, grace time.
 	return ctx, func() {
 		timer.Stop()
 		cancel()
+	}
+}
+
+// StopTreesThenExit makes a forced exit take the run's commands with it.
+func StopTreesThenExit(exit func(int)) func(int) {
+	return func(code int) {
+		proctrack.StopTrackedProcessTrees()
+		exit(code)
 	}
 }
 
