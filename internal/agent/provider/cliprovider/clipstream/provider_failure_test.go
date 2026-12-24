@@ -386,3 +386,59 @@ func TestStreamBansWebFetchWithoutBridge(t *testing.T) {
 		t.Fatalf("claude arguments = %q", args)
 	}
 }
+
+// guardedRun streams output through claude's spec under guard.
+func guardedRun(t *testing.T, guard clipspec.RunGuard, output string, waitErr error) (args []string, finish fantasy.StreamPart) {
+	t.Helper()
+	model := &cliModel{
+		spec: clipspec.ClaudeSpec("cli-claude-sonnet", "Claude", "sonnet", 1), workingDir: t.TempDir(),
+		streamProcess: func(_ bool, a []string) procHandle {
+			args = a
+			return procHandle{
+				stdout: strings.NewReader(output), kill: func() {},
+				wait: func() (string, error) { return "", waitErr },
+			}
+		},
+	}
+	stream, err := model.Stream(clipspec.WithRunGuard(context.Background(), guard), fantasy.Call{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for part := range stream {
+		switch part.Type {
+		case fantasy.StreamPartTypeError:
+			t.Fatalf("stream error: %v", part.Error)
+		case fantasy.StreamPartTypeFinish:
+			finish = part
+		}
+	}
+	return args, finish
+}
+
+// Revert-check: provider_stream.go: drop the guard.Line block (the killed
+// process then fails the stream).
+func TestStreamStopsOverMaxTokens(t *testing.T) {
+	output := `{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":70,"cache_read_input_tokens":20}}}}` + "\n" +
+		`{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":30}}}` + "\n"
+	_, finish := guardedRun(t, clipspec.RunGuard{MaxTokens: 100}, output, errors.New("killed"))
+	if finish.Usage.TotalTokens != 120 {
+		t.Fatalf("finish usage = %+v, want 120 tokens", finish.Usage)
+	}
+}
+
+// Revert-check: provider_stream.go: drop guard.Args.
+func TestStreamPassesBudgetToClaude(t *testing.T) {
+	args, _ := guardedRun(t, clipspec.RunGuard{BudgetUSD: 1.5}, `{"type":"result"}`+"\n", nil)
+	if i := slices.Index(args, "--max-budget-usd"); i < 0 || args[i+1] != "1.5000" {
+		t.Fatalf("claude arguments = %q", args)
+	}
+}
+
+// Revert-check: provider_failure.go: drop the error_max_budget_usd branch.
+func TestStreamBudgetStopFailsTheTurn(t *testing.T) {
+	script := `printf '%s\n' '{"type":"result","subtype":"error_max_budget_usd","is_error":false}'`
+	_, err := shellModel(t, script, false).Generate(context.Background(), fantasy.Call{})
+	if err == nil || !strings.Contains(err.Error(), "error_max_budget_usd") {
+		t.Fatalf("error = %v, want the spent cap", err)
+	}
+}

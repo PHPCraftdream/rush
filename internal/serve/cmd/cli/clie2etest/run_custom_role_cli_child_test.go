@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,6 +22,7 @@ import (
 
 const (
 	runRoleChildEnv         = "RUSH_TEST_ROLE_CLI_CHILD"
+	runRoleChildLoopEnv     = "RUSH_TEST_ROLE_CLI_CHILD_LOOP"
 	runRoleChildFileEnv     = "RUSH_TEST_ROLE_CLI_CHILD_FILE"
 	runRoleChildPrompt      = "test custom role dispatch"
 	runRoleChildSession     = "custom-role-cli-session"
@@ -37,6 +39,7 @@ var (
 	runRoleChildMCPConfigFlag  = flag.String("mcp-config", "", "fake CLI MCP configuration")
 	runRoleChildYoloFlag       = flag.Bool("dangerously-skip-permissions", false, "fake CLI bypass flag")
 	_                          = flag.Bool("strict-mcp-config", false, "fake CLI own-MCP-servers switch")
+	_                          = flag.Float64("max-budget-usd", 0, "fake CLI spend cap")
 )
 
 type runRoleChildEvidence struct {
@@ -78,12 +81,14 @@ func TestRunCustomRoleCLIChildDispatch(t *testing.T) {
 	for _, tc := range []struct {
 		name, role     string
 		child, deleted bool
+		loop           bool // the fake CLI repeats one tool call
 	}{
-		{"exact custom role starts selected CLI child", runRoleChildRoleName, true, false},
-		{"unknown role starts no child", "Unknown Analyst", false, false},
-		{"wrong-case role starts no child", "research analyst", false, false},
-		{"missing configured role starts no child", "Missing Analyst", false, false},
-		{"deleted role starts no child", runRoleChildRoleName, false, true},
+		{"exact custom role starts selected CLI child", runRoleChildRoleName, true, false, false},
+		{"a looping CLI turn is stopped inside the turn", runRoleChildRoleName, true, false, true},
+		{"unknown role starts no child", "Unknown Analyst", false, false, false},
+		{"wrong-case role starts no child", "research analyst", false, false, false},
+		{"missing configured role starts no child", "Missing Analyst", false, false, false},
+		{"deleted role starts no child", runRoleChildRoleName, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := filepath.Join(tempRoot, strings.ReplaceAll(tc.name, " ", "-"))
@@ -166,7 +171,19 @@ func TestRunCustomRoleCLIChildDispatch(t *testing.T) {
 				extra["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
 			}
 			args := []string{"--cwd", cwd, "--data-dir", dataDir, "run", "--role", tc.role, "--json", "--session", runRoleChildSession, "--timeout", "10s", runRoleChildPrompt}
+			if tc.loop {
+				extra[runRoleChildLoopEnv] = "1"
+				args = slices.Insert(args, len(args)-1, "--max-cost", "5")
+			}
 			stdout, stderr, runErr := runCLIProcess(t, cwd, cliE2EChild, args, extra)
+			if tc.loop {
+				// The fake CLI ran: its arguments carry the cap, the session the stop.
+				raw, readErr := os.ReadFile(childFile)
+				require.NoError(t, readErr, "run: %v; stderr: %s", runErr, stderr)
+				require.Contains(t, string(raw), `"--max-budget-usd","5.0000"`)
+				require.Equal(t, 1, countRunCLILoopStops(t, dataDir), "run: %v; stderr: %s", runErr, stderr)
+				return
+			}
 			if !tc.child {
 				require.Error(t, runErr, "stderr: %s", stderr)
 				_, statErr := os.Stat(childFile)
@@ -243,6 +260,13 @@ func TestRunCustomRoleCLIChildHelper(t *testing.T) {
 	_, err = fmt.Fprintln(file, string(encoded))
 	require.NoError(t, err)
 	require.NoError(t, file.Close())
+	if os.Getenv(runRoleChildLoopEnv) == "1" && !strings.Contains(string(prompt), runRoleChildTitlePrompt) {
+		for i := range 10 {
+			_, err = fmt.Fprintf(os.Stdout, `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t%d","name":"Glob","input":{}}]}}`+"\n"+
+				`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t%d","content":"none"}]}}`+"\n", i, i)
+			require.NoError(t, err)
+		}
+	}
 	_, err = fmt.Fprintln(os.Stdout, `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"external fake CLI response"}}}`)
 	require.NoError(t, err)
 	_, err = fmt.Fprintln(os.Stdout, `{"type":"result"}`)
@@ -351,6 +375,17 @@ func runRoleChildPreflightConstructors(modelIDs []string) []runRoleChildConstruc
 		assertions = append(assertions, assertion)
 	}
 	return assertions
+}
+
+// countRunCLILoopStops counts the messages finished by the loop detector.
+func countRunCLILoopStops(t *testing.T, dataDir string) int {
+	t.Helper()
+	conn, err := db.Connect(context.Background(), dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.ReleaseConn(conn)) })
+	var count int
+	require.NoError(t, conn.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM messages WHERE parts LIKE '%Stopped: repeated identical%'`).Scan(&count))
+	return count
 }
 
 func countRunCLISessions(t *testing.T, dataDir string) int {

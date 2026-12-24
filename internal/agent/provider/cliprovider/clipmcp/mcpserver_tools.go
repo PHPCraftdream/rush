@@ -15,9 +15,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	agenttools "github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -246,6 +248,43 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 		}
 		slog.Debug("cliprovider: MCP Read ok", "path", path, "bytes", len(data))
 		return toolText(content), nil, nil
+	})
+}
+
+// ── web_fetch ────────────────────────────────────────────────────────────────
+
+// registerWebFetchTool exposes Rush's SSRF-guarded web_fetch.
+func registerWebFetchTool(srv *mcp.Server, perms permission.Service, sessionID, workingDir string, toolCh chan mcpToolEvent) {
+	fetch := agenttools.NewWebFetchTool("", nil) // large pages go to the temp dir
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        agenttools.WebFetchToolName,
+		Description: "Fetch the content of a URL.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input agenttools.WebFetchParams) (*mcp.CallToolResult, any, error) {
+		id := uuid.New().String()
+		inputJSON, _ := json.Marshal(input)
+		emitToolStart(toolCh, id, agenttools.WebFetchToolName, string(inputJSON))
+		defer emitToolEnd(toolCh, id)
+
+		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
+			SessionID:   sessionID,
+			ToolCallID:  id,
+			ToolName:    agenttools.WebFetchToolName,
+			Description: "Fetch URL: " + input.URL,
+			Action:      "fetch",
+			Path:        workingDir,
+			Params:      input,
+		})
+		if err != nil || !granted {
+			return toolError("fetch denied"), nil, nil
+		}
+		response, err := fetch.Run(ctx, fantasy.ToolCall{ID: id, Name: agenttools.WebFetchToolName, Input: string(inputJSON)})
+		if err != nil {
+			return toolError(err.Error()), nil, nil
+		}
+		if response.IsError {
+			return toolError(response.Content), nil, nil
+		}
+		return toolText(response.Content), nil, nil
 	})
 }
 
