@@ -28,22 +28,17 @@ import (
 // Two failure modes (mutually exclusive):
 //   - failAfterCalls>0: PERMANENTLY fail every call with count > N. Used by
 //     TestReleaseGate_9_DoubleFailureNoDuplicate.
-//   - failOnlyCallNum>0: fail EXACTLY the Nth call, then recover — a
-//     TRANSIENT blip. Used by TestP339_NoDuplicateExecutionAfterHandoff,
-//     because a duplicate user message on retry is only reachable when the
-//     retry turn gets past its own DB preamble: with a permanent failure,
-//     every retry dies at its first List() call, before createUserMessage,
-//     and no duplicate can ever materialize (observed directly during the
-//     p339 revert-check: the retry loop ran 10 turns, each failing at the
-//     preamble List, and the duplicate-count verify stayed vacuously
-//     green). #339's real-world trigger is a transient DB error after the
-//     user message was already persisted — the next attempt then re-runs
-//     createUserMessage unless the error is wrapped in
-//     ErrCallAlreadyAttempted.
+//   - failFirstAssistant: fail the first assistant-message Create, then
+//     recover. Used by TestP339_NoDuplicateExecutionAfterHandoff: a duplicate
+//     user message is only reachable when the retry turn gets past its own DB
+//     preamble, so the failure must be transient; and it is keyed on what is
+//     written, not on a call number, which an extra call would shift onto the
+//     user message itself.
 type mockMessageService struct {
 	inner               message.Service
 	failAfterCalls      int64
-	failOnlyCallNum     int64
+	failFirstAssistant  bool
+	assistantFailed     atomic.Bool
 	callCount           atomic.Int64
 	failWith            error
 	userMessageTracking bool // Track if a user message was created
@@ -54,22 +49,22 @@ func (m *mockMessageService) shouldFail(count int64) bool {
 	if m.failWith == nil {
 		return false
 	}
-	if m.failOnlyCallNum > 0 {
-		return count == m.failOnlyCallNum
-	}
 	return m.failAfterCalls > 0 && count > m.failAfterCalls
 }
 
 func (m *mockMessageService) Create(ctx context.Context, sessionID string, params message.CreateMessageParams) (message.Message, error) {
-	if m.userMessageTracking && params.Role == message.User {
-		m.userMessageCreated.Store(true)
-		// Can't use t.Logf here because we don't have *testing.T
-	}
 	count := m.callCount.Add(1)
 	if m.shouldFail(count) {
 		return message.Message{}, m.failWith
 	}
-	return m.inner.Create(ctx, sessionID, params)
+	if m.failFirstAssistant && params.Role == message.Assistant && m.assistantFailed.CompareAndSwap(false, true) {
+		return message.Message{}, m.failWith
+	}
+	created, err := m.inner.Create(ctx, sessionID, params)
+	if err == nil && m.userMessageTracking && params.Role == message.User {
+		m.userMessageCreated.Store(true)
+	}
+	return created, err
 }
 
 func (m *mockMessageService) CreateTx(ctx context.Context, tx *sql.Tx, sessionID string, params message.CreateMessageParams) (message.Message, error) {
@@ -196,7 +191,7 @@ func (m *mockMessageService) Shutdown() {
 //
 // This test uses a mock message service that fails TRANSIENTLY after user
 // message creation, simulating a DB blip in the error-handling path. The
-// failure must be transient (mockMessageService.failOnlyCallNum) for the
+// failure must be transient (mockMessageService.failFirstAssistant) for the
 // duplicate check below to have teeth: with a PERMANENT failure
 // (failAfterCalls), every pump retry dies at its own preamble List() call —
 // before createUserMessage — so no duplicate user message can ever appear
@@ -205,18 +200,16 @@ func (m *mockMessageService) Shutdown() {
 // #339's real hazard is specifically a TRANSIENT error after the user
 // message was persisted: the retry then succeeds and duplicates it.
 //
-// Sequence (call numbers are the mock's shared counter; observed by
-// instrumenting the mock):
+// Sequence:
 //  1. RestartOrphanedWithRetry([B]) enqueues the call to the durable run queue.
 //  2. Pump leases the entry and runs coordinator.Run → sessionAgent.Run(B).
-//  3. Turn preamble: List (#1, succeeds).
-//  4. createUserMessage for B (#2, succeeds — the "already attempted" point).
-//  5. PrepareStep's assistant-message Create (#3) fails ONCE, transiently.
-//  6. The error is wrapped in ErrCallAlreadyAttempted (agent.go's
+//  3. createUserMessage for B succeeds — the "already attempted" point.
+//  4. PrepareStep's assistant-message Create fails once.
+//  5. The error is wrapped in ErrCallAlreadyAttempted (agent.go's
 //     userMessageCreated wrap) because the user message is already persisted.
-//  7. Pump recognizes ErrCallAlreadyAttempted as terminal and does NOT retry.
-//  8. Verify: row terminally removed (gone from pending AND leased) and
-//     exactly ONE user message with B's content in history.
+//  6. Pump recognizes ErrCallAlreadyAttempted as terminal and does NOT retry.
+//  7. Verify: row terminally removed and exactly ONE user message with B's
+//     content in history.
 //
 // REVERT CHECK PROCEDURE (performed 2026-08-17, on this exact shape):
 //  1. In agent.go runTurn's post-stream error handling, disable the
@@ -229,7 +222,7 @@ func (m *mockMessageService) Shutdown() {
 //     blip was transient), and createUserMessage runs a second time.
 //     Note: reverting the PUMP-side AlreadyAttempted check alone is NOT
 //     enough to redden this test when the mock failure is permanent — see
-//     the failOnlyCallNum rationale above.
+//     the failFirstAssistant rationale above.
 //  4. Restore the wrap and the test will PASS.
 func TestP339_NoDuplicateExecutionAfterHandoff(t *testing.T) {
 	t.Parallel()
@@ -270,17 +263,12 @@ func TestP339_NoDuplicateExecutionAfterHandoff(t *testing.T) {
 
 	env := testEnv(t)
 
-	// Wrap the message service with our mock: fail EXACTLY call #3 — the
-	// PrepareStep assistant-message Create, i.e. right AFTER the user
-	// message for B was persisted — and recover for every later call.
-	// (Call order observed with instrumentation: #1 preamble List, #2
-	// Create:user B, #3 Create:assistant.) Why transient and not
-	// fail-everything-after-2: see the mock's doc comment — a permanent
-	// failure lets every pump retry die at its own preamble List before
-	// createUserMessage, so VERIFY 2 cannot detect the #339 regression.
+	// Wrap the message service with our mock: the PrepareStep assistant-message
+	// Create, i.e. right AFTER the user message for B was persisted, fails once.
+	// Transient, not permanent: see the mock's doc comment.
 	mockMessages := &mockMessageService{
 		inner:               env.messages,
-		failOnlyCallNum:     3,
+		failFirstAssistant:  true,
 		failWith:            fmt.Errorf("simulated transient DB failure after user message creation"),
 		userMessageTracking: true,
 	}
@@ -359,29 +347,11 @@ func TestP339_NoDuplicateExecutionAfterHandoff(t *testing.T) {
 	stopRunQueuePumpForTest(t, pump, env, func() { sessionAgent.CancelAll() })
 	pump.Start()
 
-	// Wait for the pump to terminally remove the queued call.
-	// The sequence is:
-	// 1. createUserMessage for B (call #2, succeeds; sets userMessageCreated)
-	// 2. PrepareStep's assistant-message Create (call #3, fails ONCE —
-	//    failOnlyCallNum=3, transiently)
-	// 3. Error is wrapped in ErrCallAlreadyAttempted (userMessageCreated is
-	//    already true — agent.go's wrap right after agent.Stream returns)
-	// 4. Pump sees ErrCallAlreadyAttempted, does terminal fail (no retry)
-	//
-	// WHY THE PREDICATE MUST CHECK pending-OR-leased, not pending alone:
-	// ListPendingRunQueueEntries only scans status='pending', so a row the
-	// pump has leased and is executing RIGHT NOW also reads as zero pending.
-	// userMessageCreated flips at step 1 of 4, so the old predicate
-	// `len(pending)==0 && userMessageCreated` returned between steps 1 and 2
-	// — with the row leased mid-run — making both verifies below vacuous:
-	// VERIFY 1 "passed" because a leased row is invisible to the pending
-	// query, and VERIFY 2 saw exactly one B message only because any
-	// duplicate-creating retry tail had not run yet. Ack/TerminalFail writes
-	// happen only AFTER the coordinator's Run returns (executeEntrySync's
-	// outcome branches), so "row gone from both states" is the earliest
-	// point that is ordered after every call the run makes. Same fix as
-	// c4c2f17c applied to TestReleaseGate_9_DoubleFailureNoDuplicate; see
-	// entryQueuedAnywhere (p482_run_queue_terminal_probe_test.go).
+	// Wait for the pump to terminally remove the queued call: the user message
+	// is persisted, the assistant Create fails once, the error is wrapped in
+	// ErrCallAlreadyAttempted and the pump fails the row without a retry.
+	// Ack and TerminalFail write only after Run returns, so "row gone" is
+	// ordered after everything the run does; a row merely leased still exists.
 	require.Eventually(t, func() bool {
 		return !entryQueuedAnywhere(t, env, entryID) && mockMessages.userMessageCreated.Load()
 	}, 10*time.Second, 100*time.Millisecond, "pump should process and terminal-fail the queued call")
