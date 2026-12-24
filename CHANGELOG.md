@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: the `agentic_fetch` sub-agent can now read only its own temporary directory; reads elsewhere are refused. Fixed: on a CLI-provider fast model it now has working `web_fetch` and `web_search` tools.
+
+- Breaking: `rush ping --json` and `ping-fast --json` now exit with the same codes as the text output: 1 on an error, 2 on a timeout, 3 on a degraded reply (they always exited 0 before). The JSON result is still written to stdout.
+
+- Fixed: expired batch retention no longer scans the whole `batch_nodes` table for every root while holding the database write lock, which made queue ticks and batch check-ins miss their deadlines.
+
+- Web UI: pressing Enter on the focused Cancel or close button of a confirmation dialog no longer runs the action, and a replayed or foreign `session_created` (reload, reconnect, another tab) no longer switches the active session.
+
 - Security: running a `cli-qwen` or `cli-gemini-*` model no longer replaces a `settings.json` it cannot read as plain JSON (a comment, a trailing comma, a sharing violation) with only rush's MCP entry: the turn fails with the reason and the file stays as it was. A new file is created `0600`, an existing one keeps its mode.
 
 - Security: `rush serve` WebSocket no longer auto-approves tool calls for API tokens that may not auto-approve (`ask`, `readonly`): commands that start or steer agent work are refused, and session create and fork arm nothing. A session-pinned token can no longer act on another session through a case variant or duplicate `sessionID` key.
