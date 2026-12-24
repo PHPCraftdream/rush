@@ -39,7 +39,9 @@ func TrustProject(args []string) error {
 	}
 	present := false
 	for _, path := range []string{
-		filepath.Join(cwd, "rush.json"), filepath.Join(cwd, ".mcp.json"),
+		filepath.Join(cwd, "rush.json"), filepath.Join(cwd, "rush.ktav"),
+		filepath.Join(cwd, ".rush.json"), filepath.Join(cwd, ".rush.ktav"),
+		filepath.Join(cwd, ".mcp.json"),
 		filepath.Join(workspace, "rush.json"), filepath.Join(workspace, "rush.ktav"),
 	} {
 		if _, err := os.Stat(path); err == nil {

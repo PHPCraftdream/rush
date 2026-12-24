@@ -96,7 +96,7 @@ details; the bullets above only highlight the scripting/CI ones):
   limits, lock, login, logs, mcp, migrate, models, omp-del, omp-init,
   opencode-del, opencode-init, ping, ping-fast, projects, providers,
   ps, queue, qwen-del, qwen-init, result, roles, run, schema, serve,
-  sessions, stats, stop, system-prompt, tokens, unlock,
+  sessions, stats, stop, system-prompt, tokens, trust, unlock,
   update-providers, verify, wait, web, whatsnew, worktree.
 
 See the FLAGS section below for every top-level flag (--color-scheme,

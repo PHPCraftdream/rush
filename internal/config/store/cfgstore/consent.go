@@ -175,6 +175,11 @@ func (c *ConsentScreen) Documents(docs []docread.StableConfigDocument) []docread
 	return c.hold.documents(docs)
 }
 
+// Tolerates reports whether err from provider setup is the gate's doing; nil-safe.
+func (c *ConsentScreen) Tolerates(err error) bool {
+	return c != nil && c.hold.toleratesNoProviders(err)
+}
+
 // Document screens one document; nil-safe.
 func (c *ConsentScreen) Document(path string, data []byte) []byte {
 	if c == nil {

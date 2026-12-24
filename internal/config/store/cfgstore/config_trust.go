@@ -7,6 +7,7 @@ package cfgstore
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"maps"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/home"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
@@ -39,6 +41,8 @@ type substitutionHold struct {
 	next  map[string]any
 	quiet bool            // the reload already warns
 	seen  map[string]bool // consent warnings already logged
+	// providersWithheld: a provider setting was refused.
+	providersWithheld bool
 }
 
 func (s *ConfigStore) newSubstitutionHold(prev map[string]any) *substitutionHold {
@@ -240,6 +244,9 @@ func (h *substitutionHold) refuses(path []string, value any) bool {
 }
 
 func (h *substitutionHold) warn(file string, path []string) {
+	if len(path) > 0 && strings.EqualFold(path[0], "providers") {
+		h.providersWithheld = true
+	}
 	if h.quiet {
 		return
 	}
@@ -336,6 +343,12 @@ func (s *ConfigStore) startSubstitutions(docs []stableConfigDocument) map[string
 		}
 	}
 	return accepted
+}
+
+// toleratesNoProviders reports that err only says the consent gate left no
+// provider: the store must still open, so that rush can ask or name rush trust.
+func (h *substitutionHold) toleratesNoProviders(err error) bool {
+	return h.store.strict && h.providersWithheld && errors.Is(err, provresolve.ErrNoProviders)
 }
 
 // recordTrust admits every command found at or below path.
