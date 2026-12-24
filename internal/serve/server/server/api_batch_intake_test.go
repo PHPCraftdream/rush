@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -72,6 +73,12 @@ func TestBatchIntakeTaskRunsToCompletionThroughProductionListener(t *testing.T) 
 	service, err := f.app.Sessions.Get(t.Context(), child.ParentSessionID)
 	require.NoError(t, err)
 	require.Equal(t, message.OriginAPIService, service.Origin)
+
+	// An ask token restricts its service session and the sub-agent under it.
+	reporter, ok := f.app.Permissions.(permission.RunRestrictionReporter)
+	require.True(t, ok)
+	require.True(t, reporter.RunRestricted(service.ID))
+	require.True(t, reporter.RunRestricted(child.ID))
 
 	// Node read.
 	node := f.do(t, token, http.MethodGet, "/batches/"+accepted.RootID+"/nodes/"+leaf.ID, nil)
