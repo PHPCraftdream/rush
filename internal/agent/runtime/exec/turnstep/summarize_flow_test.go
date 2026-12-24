@@ -3,9 +3,12 @@ package turnstep
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
@@ -117,4 +120,18 @@ func TestSilentCompactionLeavesAShortHistoryAlone(t *testing.T) {
 	require.Equal(t, 1, host.compactionSessions)
 	require.Equal(t, 1, host.sessionGets)
 	require.Equal(t, 1, host.messageGets)
+}
+
+// Breaks when RememberPrefix keeps prefixes no cache can serve.
+func TestRememberPrefixDropsExpired(t *testing.T) {
+	t.Parallel()
+
+	budget := &TurnBudget{prefixes: csync.NewMap[string, promptcache.SessionPrefix]()}
+	budget.RememberPrefix("old", promptcache.SessionPrefix{At: time.Now().Add(-2 * prefixMaxAge)})
+	budget.RememberPrefix("new", promptcache.SessionPrefix{At: time.Now()})
+
+	_, ok := budget.prefixes.Get("old")
+	require.False(t, ok)
+	_, ok = budget.prefixes.Get("new")
+	require.True(t, ok)
 }
