@@ -46,21 +46,28 @@ func NewCLIBridge(ctx context.Context, registry *toolwrap.PolicyLeafRegistry, in
 		return nil, err
 	}
 	bridge := &CLIBridge{registry: registry, invoke: invoke, builtin: make(map[string]string)}
+	// Tools with no CLI counterpart go out under their own schema and input.
+	own := func(name string, leaf fantasy.AgentTool) error {
+		// Parameters holds only the properties; MCP needs the whole object schema.
+		info := leaf.Info()
+		inputSchema, err := json.Marshal(map[string]any{"type": "object", "properties": info.Parameters, "required": append([]string{}, info.Required...)})
+		if err != nil {
+			return err
+		}
+		bridge.advertised = append(bridge.advertised, cliprovider.BridgeTool{
+			WireName: name, CanonicalName: name,
+			Description: info.Description, InputSchema: inputSchema,
+		})
+		bridge.builtin[name] = ""
+		return nil
+	}
 	askLeaf, askErr := registry.ResolveForContext(ctx, tools.AskQuestionToolName)
 	route, routed := batchmeta.BatchQuestionRouteFrom(ctx)
 	askAdvertised := askErr == nil && routed && route && toolwrap.RoleToolAllowed(ctx, tools.AskQuestionToolName)
 	if askAdvertised {
-		// Parameters holds only the properties; MCP needs the whole object schema.
-		info := askLeaf.Info()
-		inputSchema, err := json.Marshal(map[string]any{"type": "object", "properties": info.Parameters, "required": append([]string{}, info.Required...)})
-		if err != nil {
+		if err := own(tools.AskQuestionToolName, askLeaf); err != nil {
 			return nil, err
 		}
-		bridge.advertised = append(bridge.advertised, cliprovider.BridgeTool{
-			WireName: tools.AskQuestionToolName, CanonicalName: tools.AskQuestionToolName,
-			Description: info.Description, InputSchema: inputSchema,
-		})
-		bridge.builtin[tools.AskQuestionToolName] = ""
 	}
 	seenWire, seenCanonical := map[string]bool{tools.AskQuestionToolName: askAdvertised}, map[string]bool{tools.AskQuestionToolName: askAdvertised}
 	for _, definition := range definitions {
@@ -74,6 +81,17 @@ func NewCLIBridge(ctx context.Context, registry *toolwrap.PolicyLeafRegistry, in
 		bridge.advertised = append(bridge.advertised, definition)
 		bridge.builtin[definition.CanonicalName] = definition.WireName
 		seenWire[definition.WireName], seenCanonical[definition.CanonicalName] = true, true
+	}
+	// The web tools of agentic_fetch's child.
+	for _, name := range []string{tools.WebFetchToolName, tools.WebSearchToolName} {
+		leaf, err := registry.ResolveForContext(ctx, name)
+		if err != nil || !toolwrap.RoleToolAllowed(ctx, name) {
+			continue
+		}
+		if err := own(name, leaf); err != nil {
+			return nil, err
+		}
+		seenWire[name], seenCanonical[name] = true, true
 	}
 	for _, definition := range external {
 		if !strings.Contains(definition.WireName, "__") || !strings.HasPrefix(definition.CanonicalName, "mcp_") || seenWire[definition.WireName] || seenCanonical[definition.CanonicalName] {
