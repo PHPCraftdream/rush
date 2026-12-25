@@ -87,9 +87,10 @@ type batchMaintenanceLoop struct {
 	cancel  context.CancelFunc
 	cursor  session.BatchRecoveryCursor
 	expiry  string // portable.ExpireHandoffs cursor of the shared store
-	// recoveryTree and expiryTree are the last trees visited by each walk.
+	// The last tree visited by each walk.
 	recoveryTree string
 	expiryTree   string
+	purgeTree    string
 	stop         chan struct{}
 	done         chan struct{}
 }
@@ -131,7 +132,7 @@ func StartBatchMaintenance(p BatchCLIParams) {
 }
 
 // BatchMaintenancePass is ONE bounded recovery pass of the shared store and of
-// the trees, then question upkeep and handoff expiry.
+// the trees, then question upkeep, handoff expiry and retention.
 // Recovery takes a fresh timeout on the loop's cancelable base context, at
 // most the provider's MaxRoots root attempts, probing each distinct host at most once, with the keyset
 // cursor carried across passes. A failed or expired pass leaves the
@@ -192,6 +193,27 @@ func BatchMaintenancePass(p BatchCLIParams) {
 		func(conn *sql.DB) error { return expireAllHandoffs(treeCtx, conn, time.Now().Unix(), limits.MaxRoots) })
 	if err != nil {
 		slog.Debug("app: batch tree handoff expiry finished with errors", "err", err)
+	}
+	purgeRetention(p, loop, passBudget, limits.MaxRoots)
+}
+
+// purgeRetention drops old delivered notices and what dead hosts left behind.
+func purgeRetention(p BatchCLIParams, loop *batchMaintenanceLoop, budget time.Duration, limit int) {
+	hosts := BatchHostStore(p)
+	if hosts == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(loop.baseCtx, budget)
+	defer cancel()
+	cutoff := session.BatchRetentionCutoff(time.Now())
+	if err := hosts.PurgeRetention(ctx, cutoff, limit); err != nil {
+		slog.Debug("app: batch retention finished with errors", "err", err)
+	}
+	var err error
+	loop.purgeTree, err = routed.EachTreeWriterAfter(ctx, cutoverSessions(p), loop.purgeTree,
+		func(conn *sql.DB) error { return hosts.PurgeRetentionRows(ctx, conn, cutoff) })
+	if err != nil {
+		slog.Debug("app: batch tree retention finished with errors", "err", err)
 	}
 }
 
