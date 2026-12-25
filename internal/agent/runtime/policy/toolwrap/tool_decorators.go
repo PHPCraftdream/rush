@@ -302,6 +302,9 @@ func (h *hookedTool) RestrictedRunAction() string {
 }
 
 func (h *hookedTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	if err := checkHookInput(call.Input, h.inner.Info().Parameters); err != nil {
+		return fantasy.NewTextErrorResponse(fmt.Sprintf("Tool call refused: %v. Send each field once, spelled as in the tool schema.", err)), nil
+	}
 	sessionID := tools.GetSessionFromContext(ctx)
 	result, err := h.runner.Run(ctx, hooks.EventPreToolUse, sessionID, call.Name, call.Input)
 	if err != nil {
