@@ -40,8 +40,8 @@ const RESUME_PROMPT = "продолжай";
  *    path so it appears in history.
  *
  * Toggled via the chat input: `/sitter` (default 10 min), `/sitter 5` (5 min),
- * `/sitter off`. State persists via localStorage so a page reload does not drop
- * the sitter (restored on app mount).
+ * `/sitter off`. State persists via localStorage, one key per session, so a page
+ * reload does not drop the sitter (restored on app mount).
  */
 export class SitterRunner {
   private timer: number | undefined;
@@ -121,7 +121,10 @@ export class SitterRunner {
    * @param sessionID - the session; this tab's watched one by default
    */
   public off(sessionID = sitterCarburetor.getData().sitter.sessionID): void {
-    if (sessionID) SitterCarburetor.announceOff(sessionID);
+    if (sessionID) {
+      SitterCarburetor.announceOff(sessionID);
+      SitterCarburetor.clearSaved(sessionID);
+    }
     this.stop();
   }
 
@@ -138,19 +141,14 @@ export class SitterRunner {
    * Re-arms the sitter from localStorage on app mount. Call once near app bootstrap.
    *
    * If the saved session no longer exists on the server, the first tick quietly drops the sitter.
+   *
+   * @param shownID - the session in the URL, or null
    */
-  public restore(): void {
+  public restore(shownID: string | null): void {
     // The same listener is registered once, however often this is called.
     window.addEventListener("storage", this.onStorage);
-    try {
-      const saved = SitterCarburetor.readSaved();
-      if (saved?.sessionID && saved.intervalMin && saved.intervalMin > 0) {
-        this.start(saved.sessionID, saved.intervalMin);
-      }
-    } catch {
-      // Corrupted state: wipe and move on.
-      SitterCarburetor.clearSaved();
-    }
+    const saved = SitterCarburetor.takeSaved(shownID);
+    if (saved) this.start(saved.sessionID, saved.intervalMin);
   }
 
   /**
