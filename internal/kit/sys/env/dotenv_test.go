@@ -25,7 +25,7 @@ func TestLoadDotenv(t *testing.T) {
 		"GOENV", "RUSTC_WRAPPER", "OPENSSL_CONF", "GCONV_PATH",
 		"GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "LD_PRELOAD",
 		"DYLD_INSERT_LIBRARIES", "PYTHONSTARTUP", "npm_config_script_shell",
-		"BASH_FUNC_ls",
+		"BASH_FUNC_ls", "RIPGREP_CONFIG_PATH",
 	}
 	const ordinary, present = "DOTENV_TEST_API_KEY", "DOTENV_TEST_PRESENT"
 	content := ordinary + "=from-file\n" + present + "=from-file\n"
