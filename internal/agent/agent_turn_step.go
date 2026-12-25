@@ -718,7 +718,7 @@ func (ts *turnStream) enforceRunawayCaps(updatedSession session.Session) error {
 		// run loop's stopError/capError run — not the in-memory row value,
 		// which only ever covers this node.
 		budget, budgetErr := ts.a.sessions.SubtreeBudget(ts.ctx, ts.call.SessionID)
-		if budgetErr == nil && budget > ts.call.MaxCost {
+		if budgetErr == nil && (budget > ts.call.MaxCost || drainctl.CLIBudgetSpent(ts.stepHistory)) {
 			slog.Warn(
 				"agent: aborting — max-cost exceeded",
 				"session_id", ts.call.SessionID,

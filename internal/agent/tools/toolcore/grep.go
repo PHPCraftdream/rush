@@ -162,51 +162,6 @@ func newGrepMatch(path string, modTime time.Time, lineNum, charNum int, lineText
 	return grepMatch{path: path, modTime: modTime, lineNum: lineNum, charNum: charNum, lineText: lineText, seq: seq}
 }
 
-const ripgrepStatCacheCapacity = 128
-
-type statCacheEntry struct {
-	path string
-	info os.FileInfo
-}
-
-// boundedStatCache keeps the one-stat-per-active-file optimization without
-// retaining a path for every file in a high-cardinality rg stream.
-type boundedStatCache struct {
-	capacity int
-	entries  map[string]*list.Element
-	lru      *list.List
-}
-
-func newBoundedStatCache(capacity int) *boundedStatCache {
-	return &boundedStatCache{
-		capacity: max(0, capacity),
-		entries:  make(map[string]*list.Element),
-		lru:      list.New(),
-	}
-}
-
-func (c *boundedStatCache) get(path string, stat func(string) (os.FileInfo, error)) (os.FileInfo, error) {
-	if element := c.entries[path]; element != nil {
-		c.lru.MoveToFront(element)
-		return element.Value.(statCacheEntry).info, nil
-	}
-	info, err := stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if c.capacity == 0 {
-		return info, nil
-	}
-	element := c.lru.PushFront(statCacheEntry{path: path, info: info})
-	c.entries[path] = element
-	if c.lru.Len() > c.capacity {
-		oldest := c.lru.Back()
-		delete(c.entries, oldest.Value.(statCacheEntry).path)
-		c.lru.Remove(oldest)
-	}
-	return info, nil
-}
-
 // boundedMatchHeap is a min-heap keyed by eviction priority: the root is the
 // match that should be discarded FIRST when the heap is full — the one with
 // the oldest modTime, and among ties the one inserted latest (largest seq).

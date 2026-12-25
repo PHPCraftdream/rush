@@ -138,6 +138,79 @@ func TestAPIRunBackendReadonlyAndAskRunsRefuseUnconfinableCLI(t *testing.T) {
 	}
 }
 
+// requireBrokerAsks proves a bash call on sessionID waits for runID's recipient.
+func requireBrokerAsks(t *testing.T, perms permission.Service, broker *APIPermissionBroker, sessionID, tokenID, runID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	result := make(chan bool, 1)
+	go func() {
+		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{SessionID: sessionID, ToolCallID: "call", ToolName: "bash", Action: "execute"})
+		result <- granted && err == nil
+	}()
+	for {
+		if pending := broker.Pending(tokenID, false, sessionID); len(pending) == 1 {
+			require.Equal(t, runID, pending[0].RunID)
+			require.NoError(t, broker.Answer(pending[0].ID, tokenID, "deny", false))
+			require.False(t, <-result)
+			return
+		}
+		select {
+		case granted := <-result:
+			t.Fatalf("decided without a question: granted=%v", granted)
+		case <-ctx.Done():
+			t.Fatal("the recipient got no question")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func TestAPIRunBackendAskRunOnWebArmedSessionAsks(t *testing.T) {
+	runReturn := make(chan error, 1)
+	manager := &apiRunBackendGateManager{}
+	app, coordinator := newAPIRunBackendGateApp(t, manager, runReturn)
+	app.Permissions = manager.Service
+	sess, err := app.Sessions.Create(t.Context(), "web then ask")
+	require.NoError(t, err)
+	broker := NewAPIPermissionBroker(app.Permissions, "", nil)
+	require.NoError(t, broker.Start(t.Context()))
+	defer broker.Stop()
+	// What a web turn leaves behind.
+	app.Permissions.AutoApproveSession(sess.ID)
+
+	ctx := WithPrincipal(t.Context(), Principal{TokenID: "token", Scopes: []string{"run"}, Permission: "ask"})
+	done, err := newAPIRunBackendWithPolicy(app, broker, false).Start(ctx, "run-ask", sess.ID, "prompt", "", "")
+	require.NoError(t, err)
+	awaitAPIRunGateEvent(t, coordinator.runStarted)
+	requireBrokerAsks(t, app.Permissions, broker, sess.ID, "token", "run-ask")
+
+	runReturn <- nil
+	awaitAPIRunGateOutcome(t, done)
+}
+
+func TestAPIRunBackendFailedStartKeepsOlderAskPolicy(t *testing.T) {
+	manager := &apiRunBackendGateManager{}
+	app, _ := newAPIRunBackendGateApp(t, manager, nil)
+	app.Permissions = manager.Service
+	broker := NewAPIPermissionBroker(app.Permissions, "", nil)
+	require.NoError(t, broker.Start(t.Context()))
+	defer broker.Stop()
+	policies, ok := app.Permissions.(permission.SessionPolicyManager)
+	require.True(t, ok)
+	// An ended ask run with detached work. The session has no row, so the next
+	// start fails after it armed its own policy.
+	const sessionID = "no-such-session"
+	require.NoError(t, broker.Register("run-old", sessionID, "old-token"))
+	policies.SetSessionAsk(sessionID, "run-old")
+	broker.Linger("run-old")
+	app.Permissions.AutoApproveSession(sessionID)
+
+	ctx := WithPrincipal(t.Context(), Principal{TokenID: "new-token", Scopes: []string{"run"}, Permission: "ask"})
+	_, err := newAPIRunBackendWithPolicy(app, broker, false).Start(ctx, "run-new", sessionID, "prompt", "", "")
+	require.ErrorContains(t, err, "resolve API session agent depth")
+	requireBrokerAsks(t, app.Permissions, broker, sessionID, "old-token", "run-old")
+}
+
 func TestAPIRunBackendEmptyPermissionDefaultsToAskThroughBroker(t *testing.T) {
 	runReturn := make(chan error, 1)
 	manager := &apiRunBackendGateManager{}

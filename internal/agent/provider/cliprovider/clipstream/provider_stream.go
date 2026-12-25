@@ -134,6 +134,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	// Only a request that extends exactly what that session holds resumes it: an
 	// edited, deleted or repeated message starts a fresh one.
 	var cliSessionKey string
+	var resumedCost float64
 	if m.spec.SupportsResume && sessionID != "" && ctx.Value(TitleGenerationContextKey) != true {
 		cliSessionKey = sessionID + ":" + m.spec.ModelID
 		// Taken for this turn: only a completed turn puts a session back.
@@ -141,6 +142,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			if from, ok := resumeFrom(call.Prompt, entry); ok {
 				args = append(args, "--resume", entry.CLISessionID)
 				prompt = resumeText(call.Prompt, from, filePaths)
+				resumedCost = entry.CostUSD
 				slog.Info("cliprovider: resuming CLI session", "rushSession", sessionID, "cliSession", entry.CLISessionID, "resumePromptLen", len(prompt))
 			} else {
 				slog.Info("cliprovider: conversation history changed, starting fresh CLI session", "rushSession", sessionID)
@@ -674,7 +676,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			toolCh = mcpSrv.ToolCh()
 		}
 
-		var usage clipspec.RunUsage
+		usage := clipspec.RunUsage{ResumedCost: resumedCost}
 		var diagnostics exitDiagnostics
 		var failure cliFailureEvidence
 		failureName := cliFailureName(m.spec)
@@ -814,15 +816,10 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		}
 
 		// os.ErrClosed ("read |0: file already closed") is a benign
-		// end-of-stream signal, not a real I/O failure. cmd.Wait() is no
-		// longer started eagerly (it now runs lazily from legacyWait(), only
-		// after the scanner itself reaches scanDone), so this can no longer be
-		// caused by a concurrent Wait() racing the scanner's read. It is kept
-		// as a defensive, platform-agnostic classification: some OS/exec
-		// implementations can still surface a "file already closed" read
-		// error as part of normal teardown once the child has exited. Treat
-		// it like EOF and fall through to the normal legacyWait() path, which
-		// still surfaces a genuine error if the child exited non-zero.
+		// end-of-stream signal: some platforms surface it during normal
+		// teardown once the child has exited. Treat it like EOF and fall
+		// through to legacyWait(), which still surfaces a genuine error if
+		// the child exited non-zero.
 		if !hung && scanErr != nil && !errors.Is(scanErr, io.EOF) && !errors.Is(scanErr, os.ErrClosed) {
 			// PTY master returns EIO (Unix) or similar when child exits.
 			// Treat any scanner error in PTY mode as normal end-of-stream.
@@ -841,11 +838,10 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		if hung {
 			waitErr = nil // our own kill, after the turn had ended
 		}
-		// Fork patch (operator UX): also log stderr content (clipped) and
-		// total lines seen on stdout. The original log said "err=null
-		// stderrLen=0" for the silent-claude-exit bug which gave the
-		// operator nothing actionable. Now they see if anything was
-		// emitted at all and what the stderr tail looked like.
+		if usage.BudgetStop(guard) { // the turn ends; rush's max-cost rule judges it
+			failure, waitErr = cliFailureEvidence{}, nil
+		}
+		// Says whether anything was emitted and what stderr ended with.
 		slog.Info(
 			"cliprovider: process finished",
 			"binary", m.spec.Binary,
@@ -863,8 +859,10 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 			return
 		}
 
-		if cliSessionID != "" && !guard.Stopped() {
-			m.cliSessions.Set(cliSessionKey, newCLISessionEntry(cliSessionID, call.Prompt, answer.String()))
+		if cliSessionID != "" && !guard.Stopped() && !usage.BudgetStop(guard) {
+			entry := newCLISessionEntry(cliSessionID, call.Prompt, answer.String())
+			entry.CostUSD = usage.SessionCost(hung)
+			m.cliSessions.Set(cliSessionKey, entry)
 		}
 		if yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: textID}) {
 			yield(fantasy.StreamPart{ //nolint:errcheck
