@@ -677,6 +677,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		}
 
 		usage := clipspec.RunUsage{ResumedCost: resumedCost}
+		defer usage.ReportFailed(ctx) // a run that ends without a finish part
 		var diagnostics exitDiagnostics
 		var failure cliFailureEvidence
 		failureName := cliFailureName(m.spec)
