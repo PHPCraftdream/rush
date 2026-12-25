@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
@@ -343,7 +344,7 @@ func TestBashTool_QuestionNamesTargetBehindLinkedWorkingDir(t *testing.T) {
 	workingDir, outside := t.TempDir(), t.TempDir()
 	link := filepath.Join(workingDir, "alias")
 	if runtime.GOOS == "windows" {
-		out, err := exec.CommandContext(t.Context(), "cmd", "/c", "mklink", "/J", link, outside).CombinedOutput()
+		out, err := platform.Command(t.Context(), "cmd", "/c", "mklink", "/J", link, outside).CombinedOutput()
 		require.NoError(t, err, string(out))
 	} else {
 		require.NoError(t, os.Symlink(outside, link))
