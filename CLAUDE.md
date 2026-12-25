@@ -343,6 +343,10 @@ queue. These rules follow from that.
   (`agent`, `app`, `config`, `serve/server/server`, `serve/cmd/cli` and its
   end-to-end packages) takes its own job: run together on one Windows runner
   they pass the 30-minute test timeout although no test hangs.
+- **A test never expects a nil dereference.** On some Windows CPUs a
+  hardware fault kills the whole test binary although `recover` catches it,
+  and the traceback is lost (golang/go#81238). Assert a typed error or an
+  explicit `panic`.
 - **Every lane is probed alone, right after its commit.** Do not wait for the
   train, and do not start a lane on top of one whose probe is not green yet.
   A defect found only by reading the code also needs its fix removed in the
