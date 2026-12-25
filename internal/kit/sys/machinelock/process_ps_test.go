@@ -1,6 +1,43 @@
 package machinelock
 
-import "testing"
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// A lock directory created by another user must not break ours.
+func TestAcquireWithForeignLockDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the temp directory is per user on Windows")
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	shared := filepath.Join(tmp, "rush-locks")
+	require.NoError(t, os.Mkdir(shared, 0o755))
+	other := os.Getuid() + 1
+	previous := currentUID
+	currentUID = func() int { return other }
+	t.Cleanup(func() { currentUID = previous })
+
+	h, err := Acquire(context.Background(), "foreign", Record{Command: "x"}, 5*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = h.Release() })
+
+	entries, err := List()
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.DirExists(t, shared+"-"+strconv.Itoa(other))
+	left, err := os.ReadDir(shared)
+	require.NoError(t, err)
+	require.Empty(t, left)
+}
 
 func TestParsePSCPU(t *testing.T) {
 	t.Parallel()

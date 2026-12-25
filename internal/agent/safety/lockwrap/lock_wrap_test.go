@@ -19,7 +19,7 @@ func TestDecision(t *testing.T) {
 		{"go build", "go test ./...", "", false},
 	} {
 		t.Run(tc.pattern, func(t *testing.T) {
-			wrap, name := Decision([]string{tc.pattern}, tc.command, false, false)
+			wrap, name := Decision([]string{tc.pattern}, tc.command, false)
 			require.Equal(t, tc.wrap, wrap)
 			require.Equal(t, tc.name, name)
 		})
@@ -28,14 +28,12 @@ func TestDecision(t *testing.T) {
 
 func TestLockWrapDecisionCompoundAndBackground(t *testing.T) {
 	for _, command := range []string{"go build ./... && echo done", "go build ./... &"} {
-		wrap, name := Decision([]string{"go build"}, command, false, false)
+		wrap, name := Decision([]string{"go build"}, command, false)
 		require.False(t, wrap, command)
 		require.Empty(t, name)
 	}
-	wrap, _ := Decision([]string{"go build"}, "go build ./...", true, false)
+	wrap, _ := Decision([]string{"go build"}, "go build ./...", true)
 	require.False(t, wrap, "explicit background is not wrapped")
-	wrap, _ = Decision([]string{"go build"}, "go build ./...", false, true)
-	require.False(t, wrap, "retained sessions are not wrapped")
 }
 
 func TestRunPermissionsLockWrapJSON(t *testing.T) {
