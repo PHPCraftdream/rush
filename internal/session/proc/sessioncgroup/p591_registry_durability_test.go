@@ -161,8 +161,11 @@ func TestWriteChildGroupFileLocked_NeverObservedTruncated(t *testing.T) {
 				return
 			default:
 			}
+			// Checked before and after the read: the last Unregister clears
+			// the flag between them, and its missing file is not corruption.
 			mustBePresent := fileMustBePresent.Load()
 			data, err := os.ReadFile(path)
+			mustBePresent = mustBePresent && fileMustBePresent.Load()
 			if err != nil {
 				if os.IsNotExist(err) {
 					if mustBePresent {

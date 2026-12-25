@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Revert-check: dropping both IsRegular checks of OpenRegularOSFile opens the
+// FIFO and fails this test.
 func TestOpenRegularFileRejectsUnixFIFOWithoutBlocking(t *testing.T) {
 	t.Parallel()
 
