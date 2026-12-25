@@ -174,6 +174,8 @@ func showLogs(logsFile string, tailLines int) error {
 func printLogLine(lineText string) {
 	var data map[string]any
 	if err := json.Unmarshal([]byte(lineText), &data); err != nil {
+		// A panic trace or other raw output is still part of the log.
+		log.Print(lineText)
 		return
 	}
 	msg := data["msg"]
@@ -191,6 +193,7 @@ func printLogLine(lineText string) {
 		case "source":
 			source, ok := data[k].(map[string]any)
 			if !ok {
+				otherData = append(otherData, k, data[k])
 				continue
 			}
 			sourceFile := fmt.Sprintf("%s:%d", source["file"], int(source["line"].(float64)))

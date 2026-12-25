@@ -351,7 +351,7 @@ func TestMCPShow_FullConfig(t *testing.T) {
 		Type:          config.MCPStdio,
 		Command:       "node",
 		Args:          []string{"server.js", "--verbose"},
-		Env:           map[string]string{"NODE_ENV": "development"},
+		Env:           map[string]string{"NODE_ENV": "development", "TOKEN": "$TOKEN"},
 		Headers:       map[string]string{"Authorization": "Bearer token"},
 		Disabled:      false,
 		DisabledTools: []string{"bad-tool"},
@@ -364,8 +364,9 @@ func TestMCPShow_FullConfig(t *testing.T) {
 	assert.Equal(t, "stdio", item.Type)
 	assert.Equal(t, "node", item.Command)
 	assert.Equal(t, []string{"server.js", "--verbose"}, item.Args)
-	assert.Equal(t, map[string]string{"NODE_ENV": "development"}, item.Env)
-	assert.Equal(t, map[string]string{"Authorization": "Bearer token"}, item.Headers)
+	// Fails if makeMCPListItem copies m.Env or m.Headers unmasked.
+	assert.Equal(t, map[string]string{"NODE_ENV": "****ment", "TOKEN": "$TOKEN"}, item.Env)
+	assert.Equal(t, map[string]string{"Authorization": "****oken"}, item.Headers)
 	assert.False(t, item.Disabled)
 	assert.Equal(t, []string{"bad-tool"}, item.DisabledTools)
 	assert.Equal(t, []string{"good-tool"}, item.EnabledTools)
@@ -621,6 +622,24 @@ func TestParseKVPairs(t *testing.T) {
 			assert.Equal(t, tc.expected, result)
 		})
 	}
+}
+
+func TestMakeMCPListItem_MasksURLAndArgs(t *testing.T) {
+	item := makeMCPListItem("s", config.MCPConfig{
+		URL: "https://user:password1@example.com/a@b?api_key=sk-12345678&ref=$REF#f",
+		Args: []string{
+			"server.js", "--token", "tok-abcdefgh", "--api-key=key-abcdefgh",
+			"DB_PASSWORD=pass-abcdefgh", "Authorization: Bearer abcdefgh",
+			"postgres://bob:pass-wxyz@db:5432/app", `C:\dir\file`, "--verbose",
+		},
+	})
+
+	assert.Equal(t, "https://****:****ord1@example.com/a@b?api_key=****5678&ref=$REF#f", item.URL)
+	assert.Equal(t, []string{
+		"server.js", "--token", "****efgh", "--api-key=****efgh",
+		"DB_PASSWORD=****efgh", "Authorization: ****efgh",
+		"postgres://****:****wxyz@db:5432/app", `C:\dir\file`, "--verbose",
+	}, item.Args)
 }
 
 // TestMCPSet_UpdatesFields verifies that set operations update individual

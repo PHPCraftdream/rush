@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
@@ -295,4 +297,17 @@ func TestLogClientErrorIgnoresTokenClients(t *testing.T) {
 
 	require.NotContains(t, logs.String(), "forged-by-token")
 	require.Contains(t, logs.String(), "from-the-ui")
+}
+
+// Not parallel: swaps slog.Default.
+func TestHandleLogClientError_KeepsCallSite(t *testing.T) {
+	var out bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&out, &slog.HandlerOptions{AddSource: true})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	handleLogClientError(newClient(newHub(), nil), WSMessage{Payload: []byte(`{"message":"boom","source":"app.js:10"}`)})
+
+	require.Contains(t, out.String(), `"client_source":"app.js:10"`)
+	require.Equal(t, 1, strings.Count(out.String(), `"source":`))
 }

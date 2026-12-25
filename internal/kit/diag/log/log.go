@@ -1,15 +1,12 @@
 package log
 
 import (
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/diag/audit"
 	"github.com/charmbracelet/x/term"
@@ -42,7 +39,7 @@ func NewLogger(logFile string, debug bool, ws ...io.Writer) *slog.Logger {
 	// `rush logs prune`, whose truncate is safe for O_APPEND writers.
 	fileWriter := io.Discard
 	if logFile != "" {
-		if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(logFile), 0o700); err != nil {
 			fileWriter = os.Stderr
 		} else if afw, err := openAppend(logFile); err == nil {
 			// The handle intentionally lives for the whole process.
@@ -60,8 +57,9 @@ func NewLogger(logFile string, debug bool, ws ...io.Writer) *slog.Logger {
 	}
 
 	opts := &slog.HandlerOptions{
-		Level:     level,
-		AddSource: true,
+		Level:       level,
+		AddSource:   true,
+		ReplaceAttr: canonicalKey,
 	}
 
 	// Tag every entry with this process's PID and its workspace root.
@@ -113,25 +111,15 @@ func Initialized() bool {
 	return initialized.Load()
 }
 
-func RecoverPanic(name string, cleanup func()) {
-	if r := recover(); r != nil {
-		// Create a timestamped panic log file
-		timestamp := time.Now().Format("20060102-150405")
-		filename := fmt.Sprintf("rush-panic-%s-%s.log", name, timestamp)
-
-		file, err := os.Create(filename)
-		if err == nil {
-			defer file.Close()
-
-			// Write panic information and stack trace
-			fmt.Fprintf(file, "Panic in %s: %v\n\n", name, r)
-			fmt.Fprintf(file, "Time: %s\n\n", time.Now().Format(time.RFC3339))
-			fmt.Fprintf(file, "Stack Trace:\n%s\n", debug.Stack())
-
-			// Execute cleanup function if provided
-			if cleanup != nil {
-				cleanup()
-			}
+// canonicalKey gives one field one name, so a search by it misses no line.
+func canonicalKey(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) == 0 {
+		switch a.Key {
+		case "err":
+			a.Key = "error"
+		case "session", "sessionID":
+			a.Key = "session_id"
 		}
 	}
+	return a
 }

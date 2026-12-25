@@ -46,7 +46,7 @@ Registry layout notes (verified this pass):
 `internal/kit/sys/gitcmd` | 2 | Git child processes of the `rush worktree` commands (hook-env stripping, output capture, exit codes, worktree listing, repository queries) | `Command`, `In`, `Bytes`, `Combined`, `Output`, `ExitCode`, `StripHookEnv`, `WithoutHookEnv`, `ListWorktrees`, `MainCheckoutRoot`, `IsIgnored`, `BranchExists`, `IsAncestor`, `IsDirty` | kit
 `internal/kit/sys/dns` | 1 | Android DNS workaround wiring | internal init hook (`android.go`, no exported API) | kit
 `internal/kit/diag` | 0 | Diagnostics family: logging, audit, version | aggregates sub-packages below | kit
-`internal/kit/diag/log` | 6 | slog-based logging, HTTP logging transport, goroutine dumps | `NewLogger`, `Initialized`, `RecoverPanic`, `NewHTTPClient`, `DumpGoroutines`, `WriteGoroutineDump`, `RetryTransport` | kit
+`internal/kit/diag/log` | 6 | slog-based logging, HTTP logging transport, goroutine dumps | `NewLogger`, `Initialized`, `NewHTTPClient`, `DumpGoroutines`, `WriteGoroutineDump`, `RetryTransport` | kit
 `internal/kit/diag/audit` | 4 | Append-only audit event files | `Write`, `Files`, `Prune`, `SetDirFunc`, `Event` | kit
 `internal/kit/diag/version` | 1 | Build version strings | `FullVersion`, `VersionLine` | kit
 `internal/kit/dev` | 0 | Developer tooling family (codegen, sync, test guard) | aggregates sub-packages below | kit
