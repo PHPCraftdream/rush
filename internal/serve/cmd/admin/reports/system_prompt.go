@@ -33,7 +33,7 @@ rush system-prompt --session "pr-42"
 # Round-trip: dump, edit, write back via "rush run --system-prompt-file"
 rush system-prompt --session "pr-42" > prompt.md
 $EDITOR prompt.md
-rush run --system-prompt-file prompt.md --session "pr-42" "..."
+rush run --role smart --system-prompt-file prompt.md --session "pr-42" "..."
   `,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()

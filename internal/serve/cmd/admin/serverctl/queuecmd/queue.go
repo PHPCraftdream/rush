@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/queue"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/runopts"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/run/wtree"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/spf13/cobra"
 )
 
@@ -152,10 +153,10 @@ var queueAddCmd = &cobra.Command{
 
 		// WS-1 (#1142 step C): stamp the row with THIS checkout's workspace so
 		// its own `queue run` claims it and another checkout's runner does not.
-		// home is the single-source flag (config.WorkspaceHome(); false only for a
+		// home is the store's flag (ConfigStore.WorkspaceHome; false only for a
 		// linked worktree on the shared data directory, SD-D #1143), never a
 		// function of the root.
-		q := queue.NewServiceWithWorkspace(a.DB(), config.WorkspaceRoot(a.Store().WorkingDir()), config.WorkspaceHome())
+		q := queue.NewServiceWithWorkspace(a.DB(), config.WorkspaceRoot(a.Store().WorkingDir()), a.Store().WorkspaceHome())
 		var timeoutSec int64
 		if timeout > 0 {
 			timeoutSec = int64(timeout.Seconds())
@@ -297,9 +298,10 @@ var queueShowCmd = &cobra.Command{
 }
 
 var queueRunCmd = &cobra.Command{
-	Use:   "run",
-	Args:  cobra.NoArgs,
-	Short: "Process pending queue tasks by spawning rush run subprocesses",
+	Use:         "run",
+	Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentRefuse},
+	Args:        cobra.NoArgs,
+	Short:       "Process pending queue tasks by spawning rush run subprocesses",
 	Long: `Acquire an exclusive lock and process pending tasks from the queue.
 
 Each task is executed by spawning a ` + "`rush run`" + ` subprocess with the
@@ -361,13 +363,13 @@ with a due_at backoff and is skipped by later claims until it is due.`,
 		if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 			return err
 		}
-		release, err := acquireSpawnLock(lockPath)
+		release, err := acquireQueueLock(cmd.ErrOrStderr(), lockPath)
 		if err != nil {
 			return fmt.Errorf("queue lock: %w (another runner may be active)", err)
 		}
 		defer release()
 
-		q := queue.NewServiceWithWorkspace(a.DB(), ws, config.WorkspaceHome())
+		q := queue.NewServiceWithWorkspace(a.DB(), ws, a.Store().WorkspaceHome())
 		ctx := cmd.Context()
 
 		// Reclaim tasks orphaned in 'running' by a previous runner that
@@ -377,11 +379,15 @@ with a due_at backoff and is skipped by later claims until it is due.`,
 		// and per queue.ReclaimRunning's doc comment that lock is
 		// authoritative proof no other `queue run` is alive right now —
 		// so every 'running' row at this point belongs to a dead
-		// runner, never a live-but-busy one. See that doc comment for
-		// why this does NOT use a lease/heartbeat/PID-liveness
-		// threshold (task #269's lesson: time/PID-based reclaim can
-		// steal from a runner merely busy on one long tool call).
-		if reclaimed, rerr := q.ReclaimRunning(ctx); rerr != nil {
+		// runner, never a live-but-busy one. Its `rush run` may still be
+		// alive, so ReclaimAbandoned also checks the session lock. See
+		// ReclaimRunning for why queue.lock itself needs no lease,
+		// heartbeat or PID-liveness threshold (task #269's lesson).
+		reclaimed, alive, rerr := q.ReclaimAbandoned(ctx, dataDir, promptStored(a.Messages))
+		for _, id := range alive {
+			fmt.Fprintf(os.Stderr, "task %s: its run is still alive; left running\n", id)
+		}
+		if rerr != nil {
 			return fmt.Errorf("failed to reclaim orphaned running tasks: %w", rerr)
 		} else if reclaimed > 0 {
 			fmt.Fprintf(os.Stderr, "reclaimed %d orphaned running task(s)\n", reclaimed)
@@ -666,17 +672,7 @@ func runQueueTask(ctx context.Context, cwd, dataDir string, task queue.Task) (st
 
 // runQueueTaskOutcome executes a single queue task by spawning rush run.
 func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Task) queueTaskOutcome {
-	sessionID := task.SessionID
-	if sessionID == "" {
-		if task.Worktree != "" {
-			// rush run --worktree defaults --session to the worktree slug;
-			// the queue follows by using the slug as the session id and
-			// passing it explicitly via --session.
-			sessionID = task.Worktree
-		} else {
-			sessionID = task.ID
-		}
-	}
+	sessionID := task.RunSessionID()
 
 	// os.Executable() resolves to whatever binary the OS currently has
 	// mapped under the canonical install path. Since deploy.go hot-swaps
@@ -719,7 +715,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 	cmdArgs = appendRunOptsTaskArgs(cmdArgs, task)
 
 	// A retried task continues the SAME session prompt-less: the claimed task
-	// carries its original WaitReason ("retry"/"quota"), and `rush run
+	// carries its WaitReason ("retry"/"quota"/"resume"), and `rush run
 	// --session <existing>` uses the built-in continuation text.
 	prompt := task.Prompt
 	if task.WaitReason != "" {
@@ -756,7 +752,7 @@ func runQueueTaskOutcome(ctx context.Context, cwd, dataDir string, task queue.Ta
 		execCmd := platform.Command(ctx, rushBin, cmdArgs...)
 		execCmd.Dir = cwd
 		execCmd.Stdin = strings.NewReader(prompt)
-		output, execErr = execCmd.Output()
+		output, execErr = queue.RunChild(execCmd)
 	}
 
 	env, ok := decodeRunEnvelope(output)
@@ -846,4 +842,36 @@ func NewQueueCmd() *cobra.Command {
 		queueCmd.AddCommand(queueAddCmd, queueListCmd, queueShowCmd, queueRunCmd, queueRmCmd, queueClearCmd)
 	})
 	return cmdkit.DeepFreshCmd(queueCmd)
+}
+
+// acquireQueueLock is acquireSpawnLock that says why it is waiting.
+func acquireQueueLock(w io.Writer, path string) (func(), error) {
+	notice := time.AfterFunc(200*time.Millisecond, func() {
+		fmt.Fprintf(w, "another `queue run` holds %s; waiting for it to finish\n", path)
+	})
+	defer notice.Stop()
+	return acquireSpawnLock(path)
+}
+
+// promptStored reports whether the task's session already holds its prompt, so
+// a reclaimed run continues instead of receiving the request twice.
+func promptStored(messages message.Service) func(context.Context, queue.Task) bool {
+	return func(ctx context.Context, task queue.Task) bool {
+		prompt := strings.TrimSpace(task.Prompt)
+		if prompt == "" {
+			return false
+		}
+		stored, err := messages.ListUserMessages(ctx, task.RunSessionID())
+		if err != nil {
+			slog.Warn("queue: cannot read the reclaimed task's session; sending the prompt again", "task", task.ID, "error", err)
+			return false
+		}
+		for _, m := range stored {
+			// The run appends hints to the prompt, hence Contains.
+			if m.CreatedAt >= task.CreatedAt && strings.Contains(m.Content().Text, prompt) {
+				return true
+			}
+		}
+		return false
+	}
 }

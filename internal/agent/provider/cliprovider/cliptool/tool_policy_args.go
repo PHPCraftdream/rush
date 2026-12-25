@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 )
 
@@ -23,7 +24,7 @@ func PolicyBridgeTools(policy ToolPolicy, bridge ToolBridge, proxy ExternalMCPPr
 		}
 		return allowed, nil
 	}
-	if policy.Constrained && proxy != nil && len(proxy.ListTools()) > 0 {
+	if policy.AllowsExternalMCP() && proxy != nil && len(proxy.ListTools()) > 0 {
 		return nil, fmt.Errorf("constrained external MCP tools require an invocation-pinned bridge")
 	}
 	var allowed []BridgeTool
@@ -63,11 +64,6 @@ func ApplyRestrictedToolArgs(args []string, spec clipspec.CLISpec, bridge ToolBr
 		}
 		args = removeCLIFlags(args, "--tools", "--allowedTools", "--allowed-tools", "--disallowedTools")
 		return append(args, "--tools", "", "--allowedTools", strings.Join(allowed, ","), "--disallowedTools", "TodoWrite"), nil
-	case "qwen":
-		// Native qwen commands, including autonomous delegation, are absent
-		// from this explicit MCP-only allowlist. The integration block adds
-		// the exact allowed Rush MCP names below.
-		return args, nil
 	default:
 		return nil, fmt.Errorf("cliprovider: %s has no supported native-tool restriction interface", spec.ModelID)
 	}
@@ -106,6 +102,7 @@ type ExternalMCPTool struct {
 type ExternalMCPProxy interface {
 	// ListTools returns all enabled external MCP tools.
 	ListTools() []ExternalMCPTool
-	// CallTool invokes a tool on the named MCP server and returns the text result.
-	CallTool(ctx context.Context, serverName, toolName, inputJSON string) (string, error)
+	// CallTool invokes a tool on the named MCP server; the response keeps the
+	// error flag and any image or audio.
+	CallTool(ctx context.Context, serverName, toolName, inputJSON string) (fantasy.ToolResponse, error)
 }

@@ -119,11 +119,11 @@ func logJobFallback(pid int, step string, err error) {
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE kills nothing, so terminate is only
 // called from an explicit kill path.
 func (j *commandJob) terminate() {
+	// Held across the call so close cannot free the handle under it.
 	j.mu.Lock()
-	h := j.handle
-	j.mu.Unlock()
-	if h != 0 {
-		_ = windows.TerminateJobObject(h, 1)
+	defer j.mu.Unlock()
+	if j.handle != 0 {
+		_ = windows.TerminateJobObject(j.handle, 1)
 	}
 }
 
@@ -140,3 +140,15 @@ func (j *commandJob) close() {
 		_ = windows.CloseHandle(h)
 	}
 }
+
+// CommandGuard keeps one started command's whole tree reachable through a job.
+type CommandGuard struct{ job commandJob }
+
+// Attach puts the started cmd into the job; on failure only taskkill remains.
+func (g *CommandGuard) Attach(cmd *exec.Cmd) { _ = assignProcessJob(cmd, &g.job) }
+
+// Terminate kills every process in the job.
+func (g *CommandGuard) Terminate() { g.job.terminate() }
+
+// Detach closes the job without killing what still runs in it.
+func (g *CommandGuard) Detach() { g.job.close() }

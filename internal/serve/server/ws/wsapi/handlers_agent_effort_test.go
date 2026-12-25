@@ -1,8 +1,11 @@
 package wsapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
+	"sync"
 	"testing"
 
 	"charm.land/fantasy"
@@ -27,6 +30,50 @@ func (c *effortCaptureCoordinator) InterruptAndSend(_ context.Context, _, _ stri
 	return nil
 }
 func (c *effortCaptureCoordinator) IsSessionBusy(string) bool { return false }
+
+// Not parallel: it swaps the default logger.
+func TestWebAgentHandlersDoNotLogPrompt(t *testing.T) {
+	var logged syncLog
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	// Both models come with the message, so no handler reads a session.
+	raw, err := json.Marshal(SendMessagePayload{
+		SessionID: "quiet", Content: "prompt-sentinel",
+		SmartModel: &ModelOverrideWire{Provider: "smart", Model: "smart-model"},
+		FastModel:  &ModelOverrideWire{Provider: "fast", Model: "fast-model"},
+	})
+	require.NoError(t, err)
+	msg := WSMessage{ID: "quiet", Payload: raw}
+	a := &app.App{AgentCoordinator: &effortCaptureCoordinator{}}
+	handleSendMessage(t.Context(), a, newTestClient(), msg)
+	handleInterruptAndSend(t.Context(), a, newTestClient(), msg)
+	handleInjectMessage(t.Context(), &app.App{}, newTestClient(), msg)
+
+	// Fails if any of the three log lines gets p.Content back.
+	require.NotContains(t, logged.String(), "prompt-sentinel")
+	for _, handler := range []string{"HandleSendMessage", "HandleInterruptAndSend", "HandleInjectMessage"} {
+		require.Contains(t, logged.String(), handler)
+	}
+}
+
+type syncLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *syncLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *syncLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
 
 func TestWebAgentHandlersPassReasoningEffort(t *testing.T) {
 	t.Parallel()

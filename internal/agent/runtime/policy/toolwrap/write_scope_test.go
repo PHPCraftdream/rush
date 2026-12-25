@@ -166,7 +166,7 @@ func TestWriteScopeRefusesOutOfScope(t *testing.T) {
 					require.NoError(t, err)
 					beforeMod = info.ModTime()
 				}
-				wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner})[0]
+				wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner}, nil)[0]
 				resp, err := wrapped.Run(scopeCtx(t, root), fantasy.ToolCall{ID: "c1", Name: name, Input: writeInput(t, name, rel)})
 				require.NoError(t, err)
 				require.True(t, resp.IsError)
@@ -190,7 +190,7 @@ func TestWriteScopeRefusesOutOfScope(t *testing.T) {
 				rel := "outside.txt"
 				info, err := os.Stat(path)
 				require.NoError(t, err)
-				wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner})[0]
+				wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner}, nil)[0]
 				resp, err := wrapped.Run(scopeCtx(t, root), fantasy.ToolCall{ID: "c2", Name: name, Input: writeInput(t, name, rel)})
 				require.NoError(t, err)
 				require.True(t, resp.IsError)
@@ -211,7 +211,7 @@ func TestWriteScopeDenyPath(t *testing.T) {
 			root := inner.root
 			path := prepTarget(t, root, "allowed/secret.txt", false)
 			rel := "allowed/secret.txt"
-			wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner})[0]
+			wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner}, nil)[0]
 			resp, err := wrapped.Run(scopeCtx(t, root), fantasy.ToolCall{ID: "c3", Name: name, Input: writeInput(t, name, rel)})
 			require.NoError(t, err)
 			require.True(t, resp.IsError)
@@ -233,7 +233,7 @@ func TestWriteScopeAllowedAndDecorate(t *testing.T) {
 			path := prepTarget(t, root, "allowed/ok.txt", false)
 			rel := "allowed/ok.txt"
 			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-			wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner})[0]
+			wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner}, nil)[0]
 			_, err := wrapped.Run(scopeCtx(t, root), fantasy.ToolCall{ID: "c4", Name: name, Input: writeInput(t, name, rel)})
 			require.NoError(t, err)
 			require.True(t, *called)
@@ -267,7 +267,7 @@ func TestWriteScopeNoScopeUnrestricted(t *testing.T) {
 			path := filepath.Join(inner.root, "allowed", "ok.txt")
 			rel := "allowed/ok.txt"
 			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-			wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner})[0]
+			wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner}, nil)[0]
 			_, err := wrapped.Run(t.Context(), fantasy.ToolCall{ID: "c6", Name: name, Input: writeInput(t, name, rel)})
 			require.NoError(t, err)
 			require.True(t, *called)
@@ -278,7 +278,7 @@ func TestWriteScopeNoScopeUnrestricted(t *testing.T) {
 			path := filepath.Join(inner.root, "allowed", "ok.txt")
 			rel := "allowed/ok.txt"
 			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-			wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner})[0]
+			wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner}, nil)[0]
 			ctx := agentcall.WithCallOptions(t.Context(), &agentcall.CallOptions{})
 			_, err := wrapped.Run(ctx, fantasy.ToolCall{ID: "c7", Name: name, Input: writeInput(t, name, rel)})
 			require.NoError(t, err)
@@ -307,7 +307,7 @@ func TestWriteScopeInheritsFromParentContext(t *testing.T) {
 
 	path := prepTarget(t, root, "outside.txt", false)
 	rel := "outside.txt"
-	wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner})[0]
+	wrapped := wrapToolsWithWriteScope([]fantasy.AgentTool{inner}, nil)[0]
 	resp, err := wrapped.Run(child, fantasy.ToolCall{ID: "c8", Name: tools.WriteToolName, Input: writeInput(t, tools.WriteToolName, rel)})
 	require.NoError(t, err)
 	require.True(t, resp.IsError)
@@ -340,13 +340,13 @@ func TestWriteScopeBatchLeafRefused(t *testing.T) {
 // must neither add a second scope check nor a second restriction check.
 func TestWriteScopeWrapsOnlyWritersAndOnce(t *testing.T) {
 	t.Parallel()
-	require.False(t, writeScopeWrapped(wrapToolsWithWriteScope([]fantasy.AgentTool{namedTool("view")})[0]))
-	require.False(t, writeScopeWrapped(wrapToolsWithWriteScope([]fantasy.AgentTool{namedTool("agent")})[0]))
+	require.False(t, writeScopeWrapped(wrapToolsWithWriteScope([]fantasy.AgentTool{namedTool("view")}, nil)[0]))
+	require.False(t, writeScopeWrapped(wrapToolsWithWriteScope([]fantasy.AgentTool{namedTool("agent")}, nil)[0]))
 
-	once := wrapToolsWithWriteScope([]fantasy.AgentTool{restrictedTool{AgentTool: namedTool("write")}})
+	once := wrapToolsWithWriteScope([]fantasy.AgentTool{restrictedTool{AgentTool: namedTool("write")}}, nil)
 	require.True(t, writeScopeWrapped(once[0]))
 	require.True(t, restrictedRunWrapped(once[0]), "the restriction below the scope layer stays visible")
-	require.Equal(t, once, wrapToolsWithWriteScope(once))
+	require.Equal(t, once, wrapToolsWithWriteScope(once, nil))
 }
 
 func namedTool(name string) fantasy.AgentTool {

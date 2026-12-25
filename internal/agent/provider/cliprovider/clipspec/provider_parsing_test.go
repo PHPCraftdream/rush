@@ -418,3 +418,10 @@ func TestCodexMCPConfigArgs_NoTokenInArgs(t *testing.T) {
 		t.Errorf("CodexMCPConfigArgs must reference %s as the bearer_token_env_var, got: %v", CodexMCPTokenEnvVar, args)
 	}
 }
+
+// Revert-check: provider_specs.go CodexMCPConfigArgs: drop tool_timeout_sec.
+func TestCodexMCPConfigArgs_RaisesToolTimeout(t *testing.T) {
+	if args := CodexMCPConfigArgs("127.0.0.1:54321"); !contains(args, "mcp_servers.rush.tool_timeout_sec=86400") {
+		t.Errorf("codex MCP args = %v", args)
+	}
+}

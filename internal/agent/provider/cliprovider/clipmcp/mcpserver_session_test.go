@@ -3,14 +3,19 @@ package clipmcp
 import (
 	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	_ "github.com/PHPCraftdream/rush/internal/agent/tools" // installs web_fetch, as in production
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -62,8 +67,8 @@ func (testExternalMCPProxy) ListTools() []ExternalMCPTool {
 	}}
 }
 
-func (testExternalMCPProxy) CallTool(context.Context, string, string, string) (string, error) {
-	return "external result", nil
+func (testExternalMCPProxy) CallTool(context.Context, string, string, string) (fantasy.ToolResponse, error) {
+	return fantasy.NewTextResponse("external result"), nil
 }
 
 func newMCPTestPermissionService(t *testing.T, workingDir string) permission.Service {
@@ -120,6 +125,7 @@ func TestMCPServerPermissionRequestsUseOwningSessionForAllTools(t *testing.T) {
 		{"Write", mcpWriteInput{Path: "written.txt", Content: "nope"}, "write"},
 		{"Glob", mcpGlobInput{Pattern: "*.go"}, "glob"},
 		{"Grep", mcpGrepInput{Pattern: "needle"}, "grep"},
+		{"web_fetch", map[string]any{"url": "http://example.invalid/"}, "web_fetch"},
 		{"external__ping", map[string]any{}, "mcp_external__ping"},
 	}
 	for _, call := range calls {
@@ -219,6 +225,47 @@ func encodeMCPPowerShellPayload(value string) string {
 		raw = append(raw, byte(r), byte(r>>8))
 	}
 	return base64.StdEncoding.EncodeToString(raw)
+}
+
+func TestMCPServerWriteRefusesConfigFileInLimitedRun(t *testing.T) {
+	workingDir := t.TempDir()
+	dbDir := t.TempDir()
+	conn, err := db.Connect(t.Context(), dbDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Release(dbDir)) })
+	perms := permission.NewPermissionService(t.Context(), workingDir, false, nil, db.New(conn),
+		permission.WithConfigFiles(func(path string) bool { return filepath.Base(path) == "rush.json" }))
+	perms.AutoApproveSession("owner-session")
+	allowlist, err := permission.BuildRunAllowlist(permission.RunAllowlistSpec{
+		Restrict:   true,
+		AllowTools: []string{"write:write"},
+	})
+	require.NoError(t, err)
+	manager, ok := perms.(permission.SessionRunAllowlistManager)
+	require.True(t, ok)
+	manager.SetSessionRunAllowlist("owner-session", allowlist)
+
+	client := connectMCPTestClient(t, newMCPTestServer(t, perms, "owner-session", workingDir, nil))
+	allowed := callMCPTool(t, client, "Write", mcpWriteInput{Path: "notes.txt", Content: "ok"})
+	require.False(t, allowed.IsError)
+	refused := callMCPTool(t, client, "Write", mcpWriteInput{Path: "rush.json", Content: "{}"})
+	require.True(t, refused.IsError)
+	require.Contains(t, refused.Content[0].(*mcp.TextContent).Text, "Rush config file")
+	require.NoFileExists(t, filepath.Join(workingDir, "rush.json"))
+}
+
+func TestMCPWriteHonoursForbiddenWrites(t *testing.T) {
+	workingDir := t.TempDir()
+	t.Setenv("RUSH_FORBID_WRITES", filepath.Join(workingDir, "out.json"))
+	perms := newMCPTestPermissionService(t, workingDir)
+	perms.AutoApproveSession("owner-session")
+	client := connectMCPTestClient(t, newMCPTestServer(t, perms, "owner-session", workingDir, nil))
+
+	denied := callMCPTool(t, client, "Write", mcpWriteInput{Path: "out.json", Content: "nope"})
+	require.True(t, denied.IsError)
+	require.NoFileExists(t, filepath.Join(workingDir, "out.json"))
+	allowed := callMCPTool(t, client, "Write", mcpWriteInput{Path: "other.json", Content: "ok"})
+	require.False(t, allowed.IsError)
 }
 
 func TestMCPServerRestrictedSessionAllowlistUsesBashInput(t *testing.T) {
@@ -367,4 +414,21 @@ func TestMCPServerExternalPermissionRequestCarriesSessionID(t *testing.T) {
 	require.Len(t, requests, 1)
 	require.Equal(t, "external-owner", requests[0].SessionID)
 	require.Equal(t, "mcp_external__ping", requests[0].ToolName)
+}
+
+// Revert-check: registerWebFetchTool: pass NewWebFetchTool an unguarded client.
+func TestMCPWebFetchRefusesLoopback(t *testing.T) {
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	t.Cleanup(target.Close)
+	workingDir := t.TempDir()
+	perms := newMCPTestPermissionService(t, workingDir)
+	perms.AutoApproveSession("owner-session")
+	client := connectMCPTestClient(t, newMCPTestServer(t, perms, "owner-session", workingDir, nil))
+
+	result := callMCPTool(t, client, "web_fetch", map[string]any{"url": target.URL})
+
+	require.True(t, result.IsError)
+	require.Contains(t, result.Content[0].(*mcp.TextContent).Text, "Failed to fetch URL")
+	require.Zero(t, hits.Load())
 }

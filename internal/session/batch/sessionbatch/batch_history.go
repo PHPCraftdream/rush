@@ -786,6 +786,9 @@ func (s *BatchStore) BatchPublishQuestionExact(ctx context.Context, owner, node 
 	if err := resume.ValidateAsk(&ask); err != nil {
 		return err
 	}
+	if err := db.PdaBatchEnsure(ctx, s.writer); err != nil {
+		return err
+	}
 	release, admission, err := session.AdmitFinalizationMutation(ctx, s.writer, owner)
 	if release != nil {
 		defer func() { retErr = session.BatchCommitReleaseError(retErr, release()) }()

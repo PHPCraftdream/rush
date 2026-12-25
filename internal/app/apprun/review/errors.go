@@ -230,7 +230,7 @@ func CancelledRunError(runErr error, finalReason, finalErrTitle, finalErrDetails
 	if runErr != nil {
 		errText := runErr.Error()
 		if !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) && errText != "" {
-			return &RunIncompleteError{Reason: "cancelled", Detail: errText}
+			return &RunIncompleteError{Reason: "canceled", Detail: errText}
 		}
 	}
 	// 2. Fallback: check the finish detail from the event-loop (works when
@@ -245,9 +245,9 @@ func CancelledRunError(runErr error, finalReason, finalErrTitle, finalErrDetails
 			}
 			detail += finalErrDetails
 		}
-		return &RunIncompleteError{Reason: "cancelled", Detail: detail}
+		return &RunIncompleteError{Reason: "canceled", Detail: detail}
 	}
-	return &RunIncompleteError{Reason: "cancelled"}
+	return &RunIncompleteError{Reason: "canceled"}
 }
 
 // turnRefusedByOwner reports that a turn never started because another owner

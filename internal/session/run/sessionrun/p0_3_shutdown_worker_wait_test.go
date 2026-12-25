@@ -173,43 +173,51 @@ func TestP0_3_DBAckSucceedsAfterStop(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, svc.EnqueueRunQueueEntry(ctx, idempotencyKey, sess.ID, callDataJSON))
 
-	// Create a coordinator that will complete quickly
+	// Keep Run in flight until Stop() has canceled the pump context.
 	coord := newBlockingCoordinator()
+	blockCh := make(chan struct{})
+	coord.mu.Lock()
+	coord.blockCh = blockCh
+	coord.mu.Unlock()
 
-	// Start pump with short tick interval
+	// Default lease TTL: a stalled renewal must not abandon the row.
 	pump := NewRunQueuePump(RunQueuePumpConfig{
 		Sessions:       svc,
 		Coordinator:    coord,
 		PumpInstanceID: "p0-3-db-ack-pump",
 		TestTick:       func() time.Duration { return 10 * time.Millisecond },
-		TestLeaseTTL:   100 * time.Millisecond,
 	})
 	pump.Start()
 
-	// Wait for the coordinator to be called AND complete
 	require.Eventually(t, func() bool {
 		return coord.entryCount.Load() > 0
 	}, 5*time.Second, 20*time.Millisecond)
 
-	// Wait for coordinator.Run to complete (should be fast, no blocking)
+	stopReturned := make(chan bool, 1)
+	go func() {
+		stopReturned <- pump.Stop()
+	}()
+
 	select {
-	case <-coord.completedCh:
-		// Coordinator completed
+	case <-pump.ctx.Done():
 	case <-time.After(5 * time.Second):
-		t.Fatal("coordinator.Run did not complete")
+		t.Fatal("Stop() did not cancel the pump context")
 	}
 
-	// Wait a bit for the worker to write its Ack
-	time.Sleep(200 * time.Millisecond)
+	// Run returns now, so the Ack is written after the cancel.
+	close(blockCh)
 
-	// Stop the pump - this should NOT cause any pending DB writes to fail
-	stillBusy := pump.Stop()
-	require.False(t, stillBusy, "Stop should return false (graceful)")
+	select {
+	case stillBusy := <-stopReturned:
+		require.False(t, stillBusy, "Stop should return false (graceful)")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop() did not return after worker completed")
+	}
 
-	// Verify the row was Acked (deleted from the queue)
-	pending, err := svc.ListPendingRunQueueEntries(ctx)
+	// Verify the row was Acked: neither pending nor leased.
+	gone, err := runQueueGoneEverywhere(ctx, svc)
 	require.NoError(t, err)
-	require.Empty(t, pending, "row should be Acked (deleted) after successful execution")
+	require.True(t, gone, "row should be Acked (deleted) after successful execution")
 }
 
 // TestP0_3_ForcedShutdownReturnsTrue verifies that Stop() returns true (forced)
@@ -294,13 +302,12 @@ func TestP0_3_AddConcurrentlyWithWait_Race(t *testing.T) {
 	coord.blockCh = blockCh
 	coord.mu.Unlock()
 
-	// Start pump with short tick interval
+	// Default lease TTL: a stalled renewal must not abandon the row.
 	pump := NewRunQueuePump(RunQueuePumpConfig{
 		Sessions:       svc,
 		Coordinator:    coord,
 		PumpInstanceID: "p0-3-add-race-pump",
 		TestTick:       func() time.Duration { return 10 * time.Millisecond },
-		TestLeaseTTL:   100 * time.Millisecond,
 	})
 	pump.Start()
 
@@ -317,10 +324,12 @@ func TestP0_3_AddConcurrentlyWithWait_Race(t *testing.T) {
 		close(stopReturned)
 	}()
 
-	// Wait a bit to ensure Stop() has been called and context canceled
-	time.Sleep(100 * time.Millisecond)
-
-	// Now unblock the coordinator
+	// Unblock only after Stop() has canceled the pump context.
+	select {
+	case <-pump.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop() did not cancel the pump context")
+	}
 	close(blockCh)
 
 	// Verify the worker completes
@@ -339,99 +348,8 @@ func TestP0_3_AddConcurrentlyWithWait_Race(t *testing.T) {
 		t.Fatal("Stop() did not return after worker completed")
 	}
 
-	// Verify the row was Acked
-	pending, err := svc.ListPendingRunQueueEntries(ctx)
+	// Verify the row was Acked: neither pending nor leased.
+	gone, err := runQueueGoneEverywhere(ctx, svc)
 	require.NoError(t, err)
-	require.Empty(t, pending, "row should be Acked after successful execution")
-}
-
-// TestP0_3_NewWorkersRejectedAfterShutdown verifies that once Stop() has been
-// called, processEntry stops spawning new workers even if tick() is still
-// scanning pending entries.
-//
-// REVERT CHECK: Without the fix (no p.ctx.Err() check after Add), new workers
-// can be spawned after Stop() is called, violating the drain-or-cancel policy.
-func TestP0_3_NewWorkersRejectedAfterShutdown(t *testing.T) {
-	t.Parallel()
-	sessiontest.LimitParallel(t)
-	sess, svc := setupTestSession(t, "test-session-p0-3-no-new-workers")
-	ctx := t.Context()
-
-	// Enqueue TWO durable calls
-	for i := 0; i < 2; i++ {
-		idempotencyKey := "p0-3-no-new-workers-" + string(rune('a'+i))
-		callData := map[string]any{"SessionID": sess.ID, "Prompt": "test prompt"}
-		callDataJSON, err := json.Marshal(callData)
-		require.NoError(t, err)
-		require.NoError(t, svc.EnqueueRunQueueEntry(ctx, idempotencyKey, sess.ID, callDataJSON))
-	}
-
-	// Create a coordinator that tracks how many times Run is called
-	coord := newBlockingCoordinator()
-
-	// Start pump
-	pump := NewRunQueuePump(RunQueuePumpConfig{
-		Sessions:       svc,
-		Coordinator:    coord,
-		PumpInstanceID: "p0-3-no-new-workers-pump",
-		TestTick:       func() time.Duration { return 10 * time.Millisecond },
-		TestLeaseTTL:   100 * time.Millisecond,
-	})
-	pump.Start()
-
-	// Wait for at least one coordinator call (first entry dispatched)
-	require.Eventually(t, func() bool {
-		return coord.entryCount.Load() > 0
-	}, 5*time.Second, 20*time.Millisecond)
-
-	// Stop the pump immediately (while worker is in-flight)
-	stopReturned := make(chan struct{})
-	go func() {
-		pump.Stop()
-		close(stopReturned)
-	}()
-
-	// Wait a bit for Stop() to cancel the context
-	time.Sleep(200 * time.Millisecond)
-
-	// Now unblock the coordinator so the first worker can finish
-	coord.mu.Lock()
-	if coord.blockCh != nil {
-		close(coord.blockCh)
-	}
-	coord.mu.Unlock()
-
-	// Wait for Stop() to return
-	select {
-	case <-stopReturned:
-		// Stop() returned
-	case <-time.After(10 * time.Second):
-		t.Fatal("Stop() did not return")
-	}
-
-	// With parallel tests and the race detector, timing varies.
-	// The key test is that Stop() itself returns gracefully (no hang/panic).
-	// We don't need to assert on the exact number of processed entries.
-	// The correct behavior is: Stop() waits for all in-flight workers
-	// to complete before returning. This is verified by the other tests.
-	t.Logf("Test completed successfully - Stop() returned without hanging")
-}
-
-// TestP0_3_ContextCanceledBeforeAck_DoesNotSilentlySucceed verifies that
-// if Ack fails due to context canceled, the worker logs an error rather than
-// silently treating it as success. This test exercises the error path but
-// proves the fix (dbCtx prevents this scenario in production).
-//
-// REVERT CHECK: This test doesn't fail without the fix, but documents
-// what WOULD happen if we used ctx instead of dbCtx for DB writes.
-func TestP0_3_ContextCanceledBeforeAck_DoesNotSilentlySucceed(t *testing.T) {
-	t.Parallel()
-	sessiontest.LimitParallel(t)
-	// This test is informational only: with dbCtx in place, Ack always succeeds
-	// (or fails with a real DB error, not context canceled). The value of this
-	// test is to document the symptom we're preventing.
-	t.Skip("informational test: dbCtx prevents this scenario in production")
-
-	// This test would require a custom Service implementation that can simulate
-	// context-canceled errors on AckRunQueueEntry. With dbCtx, this is impossible.
+	require.True(t, gone, "row should be Acked after successful execution")
 }

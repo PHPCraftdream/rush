@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
@@ -165,7 +166,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 				// prompt appended since (e.g. large tool results).
 				remaining := inputBudget - usedTokens - provauth.UnreportedTailTokens(prepared.Messages, sessionprompt.EstimateMsgChars)
 				threshold := provauth.ContextAutoSummarizeThreshold(cw, inputBudget)
-				if remaining <= threshold {
+				if remaining <= threshold || ts.silentCompactNeeded { // later usage reflects the trimmed prompt
 					targetTokens := min(int64(float64(inputBudget)*contextSlideRatio), inputBudget)
 					prepared.Messages = sessionprompt.TrimMessagesToWindow(prepared.Messages, targetTokens)
 
@@ -223,7 +224,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	ts.cacheDiagnostic = promptcache.PreparedCacheDiagnostic(prepared.Messages, prepared.Tools)
 	ts.cachePreparedAt = time.Now()
 	ts.cachePrepareDuration = ts.cachePreparedAt.Sub(prepareStarted)
-
+	ts.a.rememberPrefix(ts.call, ts.smartModel, prepared)
 	ts.mu.Lock()
 	ts.stepMessages = usagepolicy.CloneFantasyMessages(prepared.Messages)
 	ts.stepTools = append([]fantasy.AgentTool(nil), prepared.Tools...)
@@ -337,7 +338,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 // OnStepFinish to fix it. See turnStream's doc for the ordering rationale.
 func (ts *turnStream) recordStepHistory(stepResult fantasy.StepResult) {
 	ts.stepHistory = append(ts.stepHistory, stepResult)
-	ts.loopDetected, ts.loopDetail = hasRepeatedToolCalls(ts.stepHistory, loopDetectionWindowSize, loopDetectionMaxRepeats)
+	ts.loopDetected, ts.loopDetail = drainctl.StepLoop(ts.stepHistory)
 	ts.recordChainEvidence(stepResult)
 	ts.recordStepProgress(stepResult)
 }
@@ -645,6 +646,7 @@ func (ts *turnStream) applyStepUsage(stepResult fantasy.StepResult) (session.Ses
 		ts.recovery.Spent.Add(provauth.AddStepUsageTokens(0, usage))
 	}
 	costDelta := ts.a.updateSessionUsage(ts.smartModel, &updatedSession, usage, ts.a.openrouterCost(stepResult.ProviderMetadata))
+	cliprovider.ApplyLastRequestContext(&updatedSession.PromptTokens, &updatedSession.CompletionTokens, stepResult.ProviderMetadata)
 	// Heartbeat usage: one add per accounted step, executing model identity (design pt. 4).
 	callbeat.AddHeartbeatUsage(ts.genCtx, ts.smartModel.Model.Provider(), ts.smartModel.Model.Model(), usage, costDelta)
 	if costDelta != 0 {

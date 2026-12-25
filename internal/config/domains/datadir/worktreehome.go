@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
@@ -42,6 +43,17 @@ import (
 // are.
 var worktreeRootCache sync.Map // map[string]string
 
+// gitProbeTimeout bounds the git probes rush runs at startup.
+var gitProbeTimeout = 15 * time.Second
+
+func gitProbe(dir string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitProbeTimeout)
+	defer cancel()
+	cmd := gitcmd.Command(ctx, dir, args...)
+	cmd.WaitDelay = time.Second
+	return cmd.Output()
+}
+
 // worktreeRoot returns the absolute path of the git working tree root for
 // dir, or the empty string if dir is not inside a working tree (bare
 // repositories, missing git binary, plain directories, or any other
@@ -53,7 +65,7 @@ func worktreeRoot(dir string) string {
 	}
 
 	// Rush may be launched from a git hook: its GIT_DIR names another checkout.
-	out, err := gitcmd.Command(context.Background(), dir, "rev-parse", "--show-toplevel").Output()
+	out, err := gitProbe(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) {
@@ -81,7 +93,7 @@ func worktreeRoot(dir string) string {
 // and agent layers bind their session service and their turn guard to the
 // canonical checkout root of their working directory. An empty result means
 // "outside any working tree"; ownership's home/not-home question is a
-// SEPARATE flag -- see WorkspaceHome -- and must never be inferred from this
+// SEPARATE flag -- ConfigStore.WorkspaceHome -- and must never be inferred from this
 // value being empty or not. One shared implementation keeps the callers from
 // drifting into different notions of "the workspace". When git gives no answer
 // (it cannot be launched, or it answers non-zero, e.g. "dubious ownership"),
@@ -113,20 +125,4 @@ func dotGitRoot(dir string) string {
 		}
 		abs = parent
 	}
-}
-
-// WorkspaceHome reports whether this process owns ITS OWN data directory
-// rather than a shared directory handed out to linked worktrees (#1142 step
-// C, WS-1: a legacy unbound session row -- workspace_root empty -- is owned
-// by home processes only). This is deliberately NOT derived from the
-// workspace root: it comes from Load's data-directory resolution (SD-D
-// #1143, datadir.go): shared-from-linked -- source shared, or an explicit
-// --data-dir / options.data_directory resolving to <main>/.rush inside a
-// linked worktree -- is not home; everything else is. Load stores the
-// flag exactly once per process and reload never changes it (WS-3). This
-// function is the SINGLE source of the flag: app wiring passes its value
-// into the session/wake/queue services, and the agent guard and the server
-// read it directly, so no call site recomputes it from the workspace root.
-func WorkspaceHome() bool {
-	return workspaceHomeFlag.Load()
 }

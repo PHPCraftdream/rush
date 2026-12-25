@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"charm.land/fantasy"
 	"github.com/google/uuid"
@@ -27,6 +29,29 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
+
+// gateOnlyHost answers only what a disabled terminal gate asks.
+type gateOnlyHost struct {
+	FinalizationHost
+	owner *Owner
+}
+
+func (h gateOnlyHost) FinalizationOwnerKey() *Owner  { return h.owner }
+func (h gateOnlyHost) FinalizationFlagEnabled() bool { return false }
+
+// Revert-check: caching the gate in a package-level map keyed by the Owner
+// keeps it reachable and fails this test.
+func TestFinalizationTerminalGateDoesNotRetainOwner(t *testing.T) {
+	ref := func() weak.Pointer[Owner] {
+		owner := &Owner{}
+		require.Nil(t, FinalizationTerminalGate(gateOnlyHost{owner: owner}))
+		return weak.Make(owner)
+	}()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return ref.Value() == nil
+	}, 5*time.Second, 10*time.Millisecond)
+}
 
 func TestTurnStallCallTimeoutResolvesDefault(t *testing.T) {
 	require.Equal(t, 30*time.Minute, TurnStallCallTimeout(nil))

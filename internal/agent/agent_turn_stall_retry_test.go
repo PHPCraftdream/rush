@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -552,4 +553,46 @@ func TestRunTurnRunawayToolInput(t *testing.T) {
 		retry := userTexts(fake.prompts[1])
 		require.Contains(t, retry[len(retry)-1], "output token limit")
 	})
+}
+
+// cutStreamModel streams some text and then fails, so no step ever finishes.
+type cutStreamModel struct{ stallRetryToolModel }
+
+func (m *cutStreamModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
+	return func(yield func(fantasy.StreamPart) bool) {
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "0"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "a partial answer that was paid for"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: errors.New("stream cut")})
+	}, nil
+}
+
+// Break: remove the accountAbandonedStep call before handleStreamFailure.
+func TestAbortedStepIsCharged(t *testing.T) {
+	env := testEnv(t)
+	sess, err := env.sessions.Create(t.Context(), "aborted step cost")
+	require.NoError(t, err)
+	smart := Model{Model: &cutStreamModel{}, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 1000, CostPer1MIn: 3, CostPer1MOut: 15}}
+	free := Model{Model: &cutStreamModel{}, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 1000}}
+	a := NewSessionAgent(SessionAgentOptions{
+		SmartModel: smart, FastModel: free, Sessions: env.sessions, Messages: env.messages,
+		DisableAutoSummarize: true,
+	})
+
+	_, err = a.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "answer me", MaxOutputTokens: 100})
+	require.Error(t, err)
+
+	updated, err := env.sessions.Get(t.Context(), sess.ID)
+	require.NoError(t, err)
+	require.Positive(t, updated.OwnCost)
+	messages, err := env.messages.List(t.Context(), sess.ID)
+	require.NoError(t, err)
+	var charged int
+	for _, m := range messages {
+		if m.Usage != nil {
+			charged++
+			require.True(t, m.Usage.Estimated)
+			require.Positive(t, m.Usage.OutputTokens)
+		}
+	}
+	require.Equal(t, 1, charged)
 }

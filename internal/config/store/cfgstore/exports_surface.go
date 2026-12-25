@@ -577,6 +577,14 @@ func (p credPort) RemoveConfigFieldWithAuthority(scope cfgmodel.Scope, key strin
 	return p.store.RemoveConfigFieldWithAuthority(scope, key, authority)
 }
 
+func (p credPort) SealSections(path string, before []byte, after string) (string, error) {
+	return p.store.settingsStore().SealSections(path, before, after)
+}
+
+// SealUnsignedSections signs documents locked before the providers/mcp
+// signature existed.
+func (s *ConfigStore) SealUnsignedSections() { s.settingsStore().SealUnsignedSections() }
+
 func (p credPort) TryLockDiskWrite() bool                { return p.store.diskWriteMu.TryLock() }
 func (p credPort) UnlockDiskWrite()                      { p.store.diskWriteMu.Unlock() }
 func (p credPort) CommitDiskWrite()                      { p.store.diskWriteGeneration++ }
@@ -795,6 +803,9 @@ func (t configWriteTarget) ConfigWriteTargetFields() (path, selectedPath, lockPa
 // ---------------------------------------------------------------------------
 
 func SetDefaultsForTest(c *Config, workingDir, dataDir string) { setDefaults(c, workingDir, dataDir) }
+
+// SetDefaults fills in what the config files left unset.
+func SetDefaults(c *Config, workingDir, dataDir string) { setDefaults(c, workingDir, dataDir) }
 
 func CandidateInputsChangedForTest(workingDir string, configPaths, externalPaths []string, fingerprints map[string]reloadFileFingerprint) bool {
 	return candidateInputsChanged(workingDir, configPaths, externalPaths, fingerprints)

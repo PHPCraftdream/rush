@@ -162,6 +162,46 @@ func TestRunVerifyRound(t *testing.T) {
 	})
 }
 
+// writeVerifyScript writes a shebang script, run as "./verify.sh".
+func writeVerifyScript(t *testing.T, dir, body string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "verify.sh"), []byte("#!/bin/bash\n"+body), 0o755))
+}
+
+func TestRunVerifyRound_ShebangScriptTimeoutKillsChildren(t *testing.T) {
+	cwd := leftoverDir(t)
+	isolateVerifyLockEnv(t)
+	writeVerifyScript(t, cwd, "echo x > started\n(sleep 12; echo x > survived)\necho done\n")
+	start := time.Now()
+	round, err := RunVerifyRound(context.Background(), VerifyConfig{
+		Command: "./verify.sh", PerRound: 3 * time.Second, Lock: uniqueLockName(t),
+	}, cwd, 1)
+	require.NoError(t, err)
+	require.Equal(t, -1, round.RC)
+	require.Contains(t, round.Tail, "timed out")
+	require.Less(t, round.DurationMS, int64(8_000))
+	require.FileExists(t, filepath.Join(cwd, "started"))
+	// Past the child's own deadline: a survivor would have written by now.
+	time.Sleep(time.Until(start.Add(15 * time.Second)))
+	require.NoFileExists(t, filepath.Join(cwd, "survived"))
+}
+
+func TestRunVerifyRound_ShebangScriptLeftoverHoldingOutputPasses(t *testing.T) {
+	cwd := leftoverDir(t)
+	isolateVerifyLockEnv(t)
+	writeVerifyScript(t, cwd, "(sleep 15; echo x > survived) &\necho ok\n")
+	round, err := RunVerifyRound(context.Background(), VerifyConfig{Command: "./verify.sh", Lock: uniqueLockName(t)}, cwd, 1)
+	require.NoError(t, err)
+	require.Equal(t, 0, round.RC, round.Tail)
+	require.Contains(t, round.Tail, "ok")
+	require.Less(t, round.DurationMS, int64(12_000))
+	// The leftover is not killed on normal completion.
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(cwd, "survived"))
+		return err == nil
+	}, 30*time.Second, 200*time.Millisecond)
+}
+
 func TestVerifyRoundSingleJSONShapeUnchanged(t *testing.T) {
 	t.Parallel()
 	b, err := json.Marshal(VerifyRound{Round: 1, RC: 0, Tail: "ok", DurationMS: 5})

@@ -175,6 +175,7 @@ func TestBatchOnlyCommandClassificationIsExplicit(t *testing.T) {
 	allowed := map[string]bool{
 		CmdListSessions: true, CmdLoadMessages: true, CmdGetSessionLiveWork: true, CmdGetSessionWakeSchedules: true,
 		CmdGetSessionBatchWork: true, CmdBatchStatus: true, CmdBatchOutput: true, CmdCancelAgent: true,
+		CmdPing: true, // liveness only
 	}
 	for _, command := range apiauth.SessionResolutionCommands() {
 		status := ResolveBatchOnlyCommand(command)

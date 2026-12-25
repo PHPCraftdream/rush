@@ -19,33 +19,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The sessions/messages half of the Phase-1 fixture schema, reused verbatim so
-// every variant below differs from it in exactly one optional capability —
-// which is what the rules branch on.
-const auditSchemaCore = `
-CREATE TABLE sessions (
-	id TEXT PRIMARY KEY,
-	title TEXT,
-	created_at INTEGER,
-	updated_at INTEGER,
-	message_count INTEGER
-);
-CREATE TABLE messages (
-	id TEXT PRIMARY KEY,
-	session_id TEXT,
-	role TEXT,
-	parts TEXT,
-	created_at INTEGER,
-	updated_at INTEGER,
-	notice_kind TEXT DEFAULT ''
-);
-`
-
 // auditMessageFixture is one messages row a rules test seeds.
 type auditMessageFixture struct {
-	SessionID string
-	Parts     string
-	// NoticeKind is written whenever the schema has the column, '' otherwise.
+	SessionID  string
+	Parts      string
 	NoticeKind string
 	// CreatedAt overrides "now" so a --since test can put a row outside the
 	// window.
@@ -62,10 +39,9 @@ type auditJobFixture struct {
 }
 
 // auditRulesFixture is the whole database one rules test asserts against: the
-// schema variant to create, the messages to insert and the batch roots to
-// seed. A field left empty is the test asserting a rule is silent about it.
+// messages to insert and the batch roots to seed. A field left empty is the
+// test asserting a rule is silent about it.
 type auditRulesFixture struct {
-	Schema   string
 	Messages []auditMessageFixture
 	Jobs     []auditJobFixture
 }
@@ -73,10 +49,6 @@ type auditRulesFixture struct {
 // seedAuditRulesDB writes a fixture database into dataDir and returns its
 // path. Unlike seedAuditFixtureDB it seeds no rows of its own: a rule test has
 // to know the only evidence in the database is the evidence it inserted.
-//
-// What it inserts follows what the schema actually has, discovered through the
-// same PRAGMA table_info the audit itself uses — a fixture that pretended to
-// write a column its schema lacks would fail to seed rather than test the rule.
 func seedAuditRulesDB(t *testing.T, dataDir string, fixture auditRulesFixture) string {
 	t.Helper()
 
@@ -91,18 +63,7 @@ func seedAuditRulesDB(t *testing.T, dataDir string, fixture auditRulesFixture) s
 		}
 	})
 
-	schema := fixture.Schema
-	if schema == "" {
-		schema = auditSchemaFixture
-	}
-	schema += auditBatchProjectionDDL
-	_, err = db.ExecContext(context.Background(), schema)
-	require.NoError(t, err)
-
-	ctx := context.Background()
-	messageColumns, err := auditTableColumns(ctx, db, "messages")
-	require.NoError(t, err)
-	hasNoticeKind := messageColumns["notice_kind"]
+	migrateAuditStore(t, db)
 
 	// A session row per distinct session id in the messages: auditFindings is
 	// handed only the ids the selection produced, so a row belongs to a
@@ -122,15 +83,9 @@ func seedAuditRulesDB(t *testing.T, dataDir string, fixture auditRulesFixture) s
 		// The id only has to be unique and stable, which is what lets a
 		// --since test seed the same logical message at two timestamps.
 		id := fmt.Sprintf("m%d-%s", i, message.SessionID)
-		if hasNoticeKind {
-			_, err = db.ExecContext(context.Background(), `INSERT INTO messages (id, session_id, role, parts, created_at, updated_at, notice_kind)
-				VALUES (?, ?, 'assistant', ?, ?, ?, ?)`,
-				id, message.SessionID, message.Parts, createdAt, createdAt, message.NoticeKind)
-		} else {
-			_, err = db.ExecContext(context.Background(), `INSERT INTO messages (id, session_id, role, parts, created_at, updated_at)
-				VALUES (?, ?, 'assistant', ?, ?, ?)`,
-				id, message.SessionID, message.Parts, createdAt, createdAt)
-		}
+		_, err = db.ExecContext(context.Background(), `INSERT INTO messages (id, session_id, role, parts, created_at, updated_at, notice_kind)
+			VALUES (?, ?, 'assistant', ?, ?, ?, ?)`,
+			id, message.SessionID, message.Parts, createdAt, createdAt, message.NoticeKind)
 		require.NoError(t, err)
 	}
 

@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,12 +25,6 @@ import (
 // inheritance deterministically; mirrors internal/shell/exec_windows_test.go,
 // which pins the same class of bug for background shell commands.
 const helperEnvVar = "RUSH_MCP_TEST_HELPER"
-
-func requireStdioDiagnosticProcessConfig(t *testing.T, cmd *exec.Cmd) {
-	t.Helper()
-	require.NotNil(t, cmd.Cancel)
-	require.Equal(t, 5*time.Second, cmd.WaitDelay)
-}
 
 func TestMain(m *testing.M) {
 	cleanup, err := testguard.Isolate()

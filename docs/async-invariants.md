@@ -19,7 +19,8 @@
 
 The phase-0/phase-4 ASYNC and DUR rows and the historical findings below retain
 old names and old mechanism descriptions; use the current anchors above rather
-than treating those references as live code.
+than treating those references as live code. Most file paths cited below the
+current anchors no longer exist: read them from git history.
 
 Phase 0 (`docs/plans/2026-09-27-async-structured-concurrency.md`, "Фаза 0 —
 законы и сетка") of the async structured-concurrency rewrite. Extended by

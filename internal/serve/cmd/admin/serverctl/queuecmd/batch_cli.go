@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/portable"
@@ -42,7 +45,8 @@ rush batch resume <root-id>
 rush batch validate -f spec.json`,
 	}
 	batchRunCmd = &cobra.Command{
-		Use: "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: batchRunLong,
+		Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentRefuse},
+		Use:         "run", Short: "Run a batch spec in this process and wait for it", Args: cobra.NoArgs, RunE: batchRun, Long: batchRunLong,
 	}
 	batchShowCmd = &cobra.Command{Use: "show <root-id|prefix>", Short: "Show the current node tree for a batch root", Args: cobra.ExactArgs(1), RunE: batchShow, Long: `Show the current node tree for a batch root. This reads a live snapshot;
 an incomplete tree or unknown host status returns an error rather than a
@@ -93,6 +97,22 @@ func batchApp(cmd *cobra.Command, owner bool, opts ...app.Option) (*app.App, err
 		return nil, errors.New("batch add is owner-process-only; use 'rush batch stop' from another process")
 	}
 	return a, nil
+}
+
+// restrictBatchAgents applies permissions.run.restrict to the agent leaves;
+// the leaves the operator wrote run as written.
+func restrictBatchAgents(a *app.App) {
+	spec := apprun.RunAllowlistSpecFromConfig(a.Config().Permissions)
+	if !spec.Restrict {
+		return
+	}
+	allow, err := permission.BuildRunAllowlist(spec)
+	if err != nil {
+		slog.Warn("Restricted-run allowlist has invalid patterns (skipping them)", "err", err)
+	}
+	if setter, ok := a.Permissions.(permission.DelegateRunAllowlistSetter); ok {
+		setter.SetDelegateRunAllowlist(allow)
+	}
 }
 
 type batchRunResult struct {
@@ -189,6 +209,7 @@ func batchRun(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	a.Permissions.AutoApproveSession(sess.ID)
+	restrictBatchAgents(a)
 	ctx, err := agent.WithAgentDepth(cmd.Context(), depth)
 	if err != nil {
 		return err
@@ -672,6 +693,7 @@ type batchResumeResult struct {
 	Leaves         []batchRunLeafResult     `json:"leaves"`
 	Questions      []appbatch.LocalQuestion `json:"questions,omitempty"`
 	UnusedAnswers  []string                 `json:"unused_answers,omitempty"`
+	QuestionsError string                   `json:"questions_error,omitempty"`
 }
 
 // batchResumeError maps the typed appbatch resume refusal onto the command
@@ -719,6 +741,7 @@ func batchResume(cmd *cobra.Command, args []string) error {
 		}
 		clock = fixture.Clock
 	}
+	restrictBatchAgents(a)
 	res, err := a.BatchResumeLocal(cmd.Context(), args[0], caps, clock)
 	if err != nil {
 		return batchResumeError(err)
@@ -739,6 +762,9 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 		Questions:      res.Questions,
 		UnusedAnswers:  res.UnusedAnswers,
 	}
+	if res.QuestionsErr != nil {
+		out.QuestionsError = res.QuestionsErr.Error()
+	}
 	if j, _ := cmd.Flags().GetBool("json"); j {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
 	}
@@ -752,6 +778,11 @@ func renderBatchResume(cmd *cobra.Command, res appbatch.LocalResumeResult) error
 	}
 	for _, line := range batchShowQuestionLines(out.Questions) {
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", line); err != nil {
+			return err
+		}
+	}
+	if out.QuestionsError != "" {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "open questions could not be listed: %s\n", out.QuestionsError); err != nil {
 			return err
 		}
 	}

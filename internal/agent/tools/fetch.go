@@ -21,6 +21,7 @@ import (
 
 	"charm.land/fantasy"
 	md "github.com/JohannesKaufmann/html-to-markdown"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
@@ -98,6 +99,13 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			}
 
 			filePath := filepathext.SmartJoin(workingDir, params.FilePath)
+			// Before the check below resolves, and so opens, a network target.
+			if _, granted, err := toolcore.AuthorizeNetworkPath(ctx, permissions, workingDir, filePath, DownloadToolName, "download", call.ID,
+				DownloadPermissionsParams(params)); err != nil {
+				return fantasy.ToolResponse{}, err
+			} else if !granted {
+				return toolcore.NewPermissionDeniedResponse(), nil
+			}
 			if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
@@ -109,15 +117,20 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for downloading files")
 			}
 
+			shown := toolcore.WriteTarget(workingDir, filePath)
+			asked := DownloadPermissionsParams(params)
+			if shown != filePath {
+				asked.FilePath = shown
+			}
 			p, err := permissions.Request(
 				ctx,
 				permission.CreatePermissionRequest{
 					SessionID:   sessionID,
-					Path:        filePath,
+					Path:        shown,
 					ToolName:    DownloadToolName,
 					Action:      "download",
-					Description: fmt.Sprintf("Download file from URL: %s to %s", params.URL, filePath),
-					Params:      DownloadPermissionsParams(params),
+					Description: fmt.Sprintf("Download file from URL: %s to %s", params.URL, shown),
+					Params:      asked,
 				},
 			)
 			if err != nil {
@@ -755,6 +768,11 @@ func NewWebFetchTool(workingDir string, client *http.Client) fantasy.AgentTool {
 			return fantasy.NewTextResponse(result.String()), nil
 		},
 	)
+}
+
+// The CLI bridge takes web_fetch from here; large pages go to the temp dir.
+func init() {
+	cliptool.SetWebFetch(func() fantasy.AgentTool { return NewWebFetchTool("", nil) })
 }
 
 //go:embed web_search.md.tpl

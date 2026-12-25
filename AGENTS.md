@@ -1,178 +1,33 @@
-# Rush Development Guide
+# Rush
 
-## Project Overview
+Rush is an AI coding agent in Go, built for delegation from orchestrators.
+There is a CLI and a web UI, no terminal UI and no LSP integration.
+Module: `github.com/PHPCraftdream/rush`.
 
-Rush is a terminal-based AI coding agent built in Go, repositioned for
-delegation from orchestrators.
+## Read first
 
-The module path is `github.com/PHPCraftdream/rush`.
+- `CLAUDE.md`: the development rules. It wins over this file.
+- `docs/modules.md`: which package owns what.
+- `docs/mcp-invariants.md`: read before changing `internal/agent/tools/mcp`.
+- `README.md`: user-facing behaviour, hooks included.
 
-## Architecture
+## Layout
 
-```
-main.go                            CLI entry point (cobra via internal/serve/cmd)
-internal/
-  app/app.go                       Top-level wiring: DB, config, agents, LSP, MCP, events
-  cmd/                             CLI commands (root, run, login, models, stats, sessions)
-  config/
-    config.go                      Config struct, context file paths, agent definitions
-    load.go                        rush.json loading and validation
-    provider.go                    Provider configuration and model resolution
-  agent/
-    agent.go                       SessionAgent: runs LLM conversations per session
-    coordinator.go                 Coordinator: manages named agents ("coder", "task")
-    hooked_tool.go                 Decorator that runs PreToolUse hooks before tool execution
-    prompts.go                     Loads Go-template system prompts
-    templates/                     System prompt templates (coder.md.tpl, task.md.tpl, etc.)
-    tools/                         All built-in tools (bash, edit, view, grep, glob, etc.)
-      mcp/                         MCP client integration
-  hooks/                           Hook engine: runs user shell commands on hook events
-    hooks.go                       Decision types, aggregation logic, event constants
-    runner.go                      Parallel hook execution, timeout, dedup
-    input.go                       Stdin payload builder, env vars, stdout parsing (Rush + Claude Code compat)
-  session/session.go               Session CRUD backed by SQLite
-  message/                         Message model and content types
-  db/                              SQLite via sqlc, with migrations
-    sql/                           Raw SQL queries (consumed by sqlc)
-    migrations/                    Schema migrations
-  lsp/                             LSP client manager, auto-discovery, on-demand startup
-  ui/                              Bubble Tea v2 TUI (see internal/ui/AGENTS.md)
-  permission/                      Tool permission checking and allow-lists
-  skills/                          Skill file discovery and loading
-  shell/                           Bash command execution with background job support
-  event/                           Telemetry (PostHog)
-  pubsub/                          Internal pub/sub for cross-component messaging
-  filetracker/                     Tracks files touched per session
-  history/                         Prompt history
-```
+- `main.go`, `internal/serve/cmd/`: the CLI.
+- `internal/serve/server/`, `web/`: the WebSocket server and the web UI.
+- `internal/app/`, `internal/agent/`: wiring and the agent.
+- `internal/config/`, `internal/session/`, `internal/store/`: configuration,
+  sessions, SQLite (sqlc queries in `internal/store/db/sql/`).
+- `sdk/`: the library API.
 
-### Key Dependency Roles
+## Checks
 
-- **`charm.land/fantasy`**: LLM provider abstraction layer. Handles protocol
-  differences between Anthropic, OpenAI, Gemini, etc. Used in `internal/app`
-  and `internal/agent`.
-- **`charm.land/bubbletea/v2`**: TUI framework powering the interactive UI.
-- **`charm.land/lipgloss/v2`**: Terminal styling.
-- **`charm.land/glamour/v2`**: Markdown rendering in the terminal.
-- **`charm.land/catwalk`**: Snapshot/golden-file testing for TUI components.
-- **`sqlc`**: Generates Go code from SQL queries in `internal/store/db/sql/`.
+- Locally run only the formatter (`gofumpt`) and `golangci-lint`.
+- Do not run `go test`, `go build` or `go vet` locally: tests run in GitHub CI.
+- The guards in `.githooks/check_*.sh` limit file and directory sizes.
 
-### Key Patterns
+## Style
 
-- **Config is a Service**: accessed via `config.Service`, not global state.
-- **Tools are self-documenting**: each tool has a `.go` implementation and a
-  `.md` description file in `internal/agent/tools/`.
-- **System prompts are Go templates**: `internal/agent/templates/*.md.tpl`
-  with runtime data injected.
-- **Context files**: Rush reads AGENTS.md, RUSH.md, CLAUDE.md, GEMINI.md
-  (and `.local` variants) from the working directory for project-specific
-  instructions.
-- **Persistence**: SQLite + sqlc. All queries live in `internal/store/db/sql/`,
-  generated code in `internal/store/db/`. Migrations in `internal/store/db/migrations/`.
-- **Pub/sub**: `internal/kit/sync/pubsub` for decoupled communication between agent,
-  UI, and services.
-- **Hooks**: User-defined shell commands in `rush.json` that fire before
-  tool execution. The engine (`internal/agent/tools/hooks/`) is independent of fantasy
-  and agent — it takes inputs, runs commands, returns decisions. The
-  `hookedTool` decorator in `internal/agent/hooked_tool.go` wraps tools at
-  the coordinator level. Hooks run before permission checks. See
-  `HOOKS.md` for the user-facing protocol.
-- **CGO disabled**: builds with `CGO_ENABLED=0` and
-  `GOEXPERIMENT=greenteagc`.
-
-## Build/Test/Lint Commands
-
-- **Build**: `go build .` or `go run .`
-- **Test**: `go test ./...` (run single test:
-  `go test ./internal/llm/prompt -run TestGetContextFromPaths`)
-- **Update Golden Files**: `go test ./... -update` (regenerates `.golden`
-  files when test output changes)
-  - Update specific package:
-    `go test ./internal/tui/components/core -update` (in this case,
-    we're updating "core")
-- **Lint**: `golangci-lint run --fix --path-mode=abs --config=.golangci.yml --timeout=5m`
-- **Format**: `gofumpt -w .`
-- **Modernize**: `go run golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize@latest -fix -test ./...`
-- **Dev**: `RUSH_PROFILE=true go run .`
-
-## Code Style Guidelines
-
-- **Imports**: Use `goimports` formatting, group stdlib, external, internal
-  packages.
-- **Formatting**: Use gofumpt (stricter than gofmt), enabled in
-  golangci-lint.
-- **Naming**: Standard Go conventions — PascalCase for exported, camelCase
-  for unexported.
-- **Types**: Prefer explicit types, use type aliases for clarity (e.g.,
-  `type AgentName string`).
-- **Error handling**: Return errors explicitly, use `fmt.Errorf` for
-  wrapping.
-- **Context**: Always pass `context.Context` as first parameter for
-  operations.
-- **Interfaces**: Define interfaces in consuming packages, keep them small
-  and focused.
-- **Structs**: Use struct embedding for composition, group related fields.
-- **Constants**: Use typed constants with iota for enums, group in const
-  blocks.
-- **Testing**: Use testify's `require` package, parallel tests with
-  `t.Parallel()`, `t.SetEnv()` to set environment variables. Always use
-  `t.Tempdir()` when in need of a temporary directory. This directory does
-  not need to be removed.
-- **JSON tags**: Use snake_case for JSON field names.
-- **File permissions**: Use octal notation (0o755, 0o644) for file
-  permissions.
-- **Log messages**: Log messages must start with a capital letter (e.g.,
-  "Failed to save session" not "failed to save session").
-  - This is enforced by `task lint:log` which runs as part of `task lint`.
-- **Comments**: End comments in periods unless comments are at the end of the
-  line.
-
-## Testing with Mock Providers
-
-When writing tests that involve provider configurations, use the mock
-providers to avoid API calls:
-
-```go
-func TestYourFunction(t *testing.T) {
-    // Enable mock providers for testing
-    originalUseMock := config.UseMockProviders
-    config.UseMockProviders = true
-    defer func() {
-        config.UseMockProviders = originalUseMock
-        config.ResetProviders()
-    }()
-
-    // Reset providers to ensure fresh mock data
-    config.ResetProviders()
-
-    // Your test code here - providers will now return mock data
-    providers := config.Providers()
-    // ... test logic
-}
-```
-
-## Formatting
-
-- ALWAYS format any Go code you write.
-  - First, try `gofumpt -w .`.
-  - If `gofumpt` is not available, use `goimports`.
-  - If `goimports` is not available, use `gofmt`.
-  - You can also use `task fmt` to run `gofumpt -w .` on the entire project,
-    as long as `gofumpt` is on the `PATH`.
-
-## Comments
-
-- Comments that live on their own lines should start with capital letters and
-  end with periods. Wrap comments at 78 columns.
-
-## Committing
-
-- ALWAYS use semantic commits (`fix:`, `feat:`, `chore:`, `refactor:`,
-  `docs:`, `sec:`, etc).
-- Try to keep commits to one line, not including your attribution. Only use
-  multi-line commits when additional context is truly necessary.
-
-## Working on the TUI (UI)
-
-Anytime you need to work on the TUI, read `internal/ui/AGENTS.md` before
-starting work.
+- Comments as short as possible.
+- Log messages start with a capital letter.
+- Semantic commit messages (`fix:`, `feat:`, `docs:`, ...).

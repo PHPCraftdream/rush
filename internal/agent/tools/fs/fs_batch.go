@@ -101,15 +101,32 @@ const (
 )
 
 // requestFSBatchPermissions authorizes every target path before any batch I/O.
+// It rewrites paths in place (params share the slice) to name where links lead.
 func requestFSBatchPermissions(ctx context.Context, permissions permission.Service, sessionID, toolCallID, toolName, action, description string, paths []string, workingDir string, params any) (bool, error) {
-	for _, path := range paths {
+	redirected := make([]bool, len(paths))
+	for i, path := range paths {
+		target := path
+		if action != "delete" {
+			target = toolcore.WriteTarget(workingDir, path)
+		} else if dir := filepath.Dir(path); toolcore.WriteTarget(workingDir, dir) != dir {
+			// A final link is removed as a link: only its parents are followed.
+			target = filepath.Join(toolcore.WriteTarget(workingDir, dir), filepath.Base(path))
+		}
+		redirected[i] = target != path
+		paths[i] = target
+	}
+	for i, path := range paths {
+		question := description
+		if redirected[i] {
+			question += ": " + path
+		}
 		granted, err := permissions.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			Path:        fsext.PathOrPrefix(path, workingDir),
 			ToolCallID:  toolCallID,
 			ToolName:    toolName,
 			Action:      action,
-			Description: description,
+			Description: question,
 			Params:      params,
 		})
 		if err != nil || !granted {
@@ -117,6 +134,21 @@ func requestFSBatchPermissions(ctx context.Context, permissions permission.Servi
 		}
 	}
 	return true, nil
+}
+
+// unscopedNetworkPath reports that raw leads to another host which no scope
+// entry names, judged without opening it.
+func unscopedNetworkPath(scope permission.FolderScope, workingDir, raw string) bool {
+	target, network := fsext.LinkTarget(workingDir, filepathext.SmartJoin(workingDir, raw))
+	if !network {
+		return false
+	}
+	for _, op := range FolderScopeToolOperations() {
+		if scope.Check(target, op) == nil {
+			return false
+		}
+	}
+	return scope.Check(target, permission.FileOpCreate) != nil && scope.Check(target, permission.FileOpOverwrite) != nil
 }
 
 // FSItemResult is one item's outcome inside a batch response, shared by
@@ -313,6 +345,14 @@ func RunFSBatch[I any](ctx context.Context, batch FSBatch[I]) (fantasy.ToolRespo
 		resolver := batch.ResolvePath
 		if resolver == nil {
 			resolver = ResolveScopedPath
+		}
+		if IsOSDisk(disk) && unscopedNetworkPath(batch.Scope, batch.WorkingDir, result.Path) {
+			// Refused unopened: resolving it would contact the host.
+			result.Status = FSStatusDenied
+			result.Error = "network path is outside the folder scope"
+			results[i] = result
+			logFSItemProblem(ctx, batch.Tool, result)
+			continue
 		}
 		abs, err := resolver(ctx, disk, batch.WorkingDir, result.Path)
 		if err != nil {

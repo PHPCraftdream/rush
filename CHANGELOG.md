@@ -10,6 +10,110 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Added the opt-in `options.store.layout: "per_tree"`: each new session tree keeps its data in its own database under `trees/` in the data directory; existing sessions stay in the shared store. It cannot be undone for a data directory: once the first tree holds data, older rush builds can no longer open it. Lists and `rush run --continue` read per-tree summaries from the tree registry; `rush sessions reindex` rebuilds them after a power failure or a manual copy of the data directory. See `docs/session-operations.md`. Stop every rush process using the data directory before the first tree is created: a process already running does not check the barrier again.
 
+- CLI models: a CLI model that orchestrates now has rush's own `agent` tool and only the built-in tools its turn holds; `claude` loses its own `Task` and `Agent` when `agent` is offered, and the CLIs' MCP tool-call limits are raised.
+
+- Config: load and reload build the configuration the same way, so a reload runs the same validations, keeps `--debug` and the walk limits and ignores `options.worktree.publish` from a project file. Under a settings lock a direct edit of `providers` or `mcp` in the user or a project config file no longer applies on reload, only after a restart.
+
+- Removed: the LSP WebSocket commands (`set`, `add`, `remove`, `update`) and the `lsp_state` event, which had no handlers; settings that are accepted but have no effect now say so.
+
+- Breaking (security): commands from project config files (MCP servers, hooks, `$(...)` substitutions, worktree hooks, provider redirections) run only with your consent: `rush trust` lists and allows them, and under a settings lock granting consent needs the password. A project `.env` no longer sets variables that make other programs run code.
+
+- Fixed: detached sub-agent and batch work keeps its API run's permission mode until it ends, so its permission prompts still reach the caller.
+
+- Fixed: the weekly retention of notices and dead hosts runs again, each client reads its own store's home flag, and per-coordinator and per-owner maps no longer leak.
+
+- CLI models: cost, token and loop limits now act inside a turn; `claude` uses rush's SSRF-guarded `web_fetch` through the bridge and has no built-in WebFetch without it.
+
+- Fixed: provider streams report gemini errors, cut an oversized output line instead of ending the turn, add up several result events, keep long Codex tool calls, retry refusals that arrive before any output (WebSocket included), and treat a hyper stream without an end event as incomplete.
+
+- Fixed: a failed git, session store or bridge call is no longer read as an empty result: `--scope-revert` needs a proven unborn branch, worktree commands report unreadable stores and failed listings, a CLI sub-agent without its tool bridge fails instead of getting unrestricted tools, `grep` reports launch failures and unreadable entries, and batch resume says when questions could not be listed.
+
+- Fixed: cached input tokens are no longer subtracted twice for `openrouter` and `vercel`, so cost and context size are no longer too low on a cache hit; cancelled and cut steps and every answered title attempt are billed.
+
+- Performance: compaction reuses the turn's cached prefix on providers with an explicit cache, the session list carries turn state on its rows, and compaction, cache diagnostics and batch polling write and encode less.
+
+- Web: the UI survives restarts and dead links without losing messages: a refused cookie brings the login back, a message the server never read is offered for resending, reconnect keeps the newest events, the cached theme no longer overrides the server, `/sitter off` stops the sitter in every tab, and dialogs and rows are keyboard accessible; markdown images are shown as links.
+
+- Fixed: `rush sessions audit` no longer creates `-wal`/`-shm` files next to a cleanly closed store and orders sessions with equal times by id.
+
+- Fixed: two processes upgrading an old queue table at once no longer fail with `database is locked`.
+
+- Fixed: `permissions.run.lock_wrap` now applies to the commands of agent turns; the wait for the lock counts toward neither the wall nor the idle limit, `batch_stop` cancels it, `batch_output` reports `waiting_for_lock`, and the lock record names the command's process.
+
+- Fixed: races and hangs around locks: publishing a held question no longer deadlocks for 5 s, a cancelled `lock run` keeps the lock while its command lives, two waiters cannot take over one dead holder, database lock waits honour cancel, a stalled console cannot replace `--out`, the learned API mode no longer waits forever, and many waiters for one file lock no longer starve.
+
+- Fixed: on Linux and macOS the npm wrapper forwards signals, a second user gets their own lock directory, and macOS reports process start times, group members and parent names; on Windows a quoted `--on-finish` hook runs.
+
+- Security: secrets and prompts stay out of logs, process lists and URLs: the web server logs only the prompt's size, stdio MCP servers no longer inherit `.env` variables (list them in the server's `env` to pass them), `mcp show`/`list` mask env values, headers, URL credentials and secret arguments, the Google key travels in a header, the debug HTTP log masks OAuth secrets and cookies, the data directory, logs and attachments are private on Unix, and `RUSH_PASSWORD` and `--api-key -` keep secrets off the command line.
+
+- Fixed: quieter logs with one name per field (`error`, `session_id`); `rush logs prune` also removes old hang dumps; a cancelled run reports `canceled`.
+
+- Security: under a settings lock, direct edits of `providers` and `mcp` in the config files are detected and refused; files locked earlier are signed on the next start.
+
+- MCP: CLI models receive an external tool's error flag, images and audio and see only the turn's tools; a reply with only structured content is no longer empty; a failed stdio server start reports its stderr and the command is not run a second time.
+
+- Security: built with Go 1.27.5 and `golang.org/x/net` 0.64.0, which fix known vulnerabilities; CI now fails on a reachable vulnerability.
+
+- Security: in `ask` mode `printenv`, reads outside the project and global git config now ask; `allow_bash` rules also judge `working_dir`, a pattern can no longer approve a chained command by its start, batch leaves follow the run's restriction, and deny rules cover the CLI bridge's writes and names with trailing dots.
+
+- Security: paths are followed through Windows junctions, so `delete_files`, the file tools, `RUSH_FORBID_WRITES`, `--write-scope` and config-file protection can no longer be walked around; write questions name the real target behind a link; Docker MCP `mcp-add`, `mcp-config-set` and `code-mode` ask for permission; `git_read` no longer runs a repository's diff or textconv programs; network paths are asked about before they are opened; MCP tools with colliding names are dropped; a sub-agent ban also covers `claude`'s own helper tools.
+
+- Security: token clients can no longer read, fork or modify another checkout's sessions; the web UI cookie no longer contains the access token and is named per port; skill file paths are hidden from tokens without the config scope; `RUSH_PROFILE` pprof requires a password printed at start; the SSRF guard covers NAT64, 6to4 and Teredo; the web UI sends CSP headers; a policy WebSocket without a principal is refused; the `claude` CLI no longer gets the built-in WebFetch.
+
+- Security: a config reload no longer starts a new or changed MCP server from a project file (it applies after a restart; servers added in the web UI start at once), a project config can no longer loosen the global `permissions.allowed_tools` or `permissions.run` restriction, the CLI bridge `Write` refuses Rush config files in limited runs, and a settings lock keeps `hooks` and `permissions` on reload.
+
+- CLI models: retrying or editing a message no longer resumes the deleted branch of the Claude CLI session, and a normal follow-up resumes it. A CLI that fails to start no longer leaves its bridge server, token file or MCP settings entry behind; exit code 0 without the CLI's final event is an error, and a CLI that stays silent for 30s after its final event is stopped.
+
+- Fixed: `rush sessions kill` sends SIGTERM before SIGKILL on Unix, so the agent's commands are stopped too; cancelled commands and abandoned hooks no longer leave survivors; `claude --help` and startup git probes have timeouts; a waiting `rush queue run` says so; a reclaimed queue task continues its session instead of resending the prompt and fails after three reclaims in a row; the wake scheduler no longer spins when the database refuses writes; dead rush MCP entries are removed from gemini and qwen settings.
+
+- Breaking: `rush run` exits 1 when `exit_reason` is `invalid_json` (it exited 0 before), `rush providers test --json` exits 1 on failure, and a child process's exit code (git, a CLI provider) is no longer returned as rush's own. Fixed: printed resume commands include `--role`, `options.store.layout` is validated after the workspace config and on reload, `schema.json` includes `options.store`, help names `rush.ktav`, and `rush lock list` breaks waiter lines correctly.
+
+- Fixed: in `ask` mode, permission requests of sub-agents, including those of `POST /tasks` and `POST /batches`, are listed by `GET /api/v1/permissions` and can be answered; before, the task waited until its timeout. The `permission_request` event is now sent on the session's SSE stream, and requests still pending when a run ends are denied.
+
+- Release: an npm publish requires the tagged commit to be on `main` with a successful `ci-gate`, platform packages ship `THIRD_PARTY_NOTICES.txt`, and publishing checks the model tables against the recorded cc-arch-hands version instead of fetching `latest`.
+
+- Fixed: `grep` without ripgrep returns what it found when it runs out of time.
+
+- Fixed: public OpenAI over WebSocket reports the server's error code and message instead of a generic exchange failure, and Codex API with reasoning effort `max` recovers from a context overflow again.
+
+- Fixed: `rush sessions why` names the tool that is still running instead of "no open tool calls".
+
+- Fixed: a slow cleanup after a released session lock no longer deletes the next holder's PID and generation files, which `rush sessions kill` needs.
+
+- Security: a config write can no longer become command execution. A config reload does not run `$(...)` substitutions or hook commands that are new or changed in project config files since start (restart rush to apply them), and a run with limited tools may not write Rush config files or `.mcp.json` with the file tools.
+
+- Security: a reviewer-role call on a CLI model is limited to the read-only tools: `codex`, `gemini` and `qwen` are refused before the process starts, and `claude` gets neither shell, write tools nor its own MCP servers. A role's tool list now refuses `cli-qwen` too, whose `--allowed-tools` never removed its own tools. `options.disabled_tools` now applies to the tools added for a worker sub-agent. A capped `claude` call no longer fails just because external MCP servers are configured.
+
+- Fixed: on Windows a job now stops even when the command has exited and a child still holds its output. On Unix Ctrl-C, SIGTERM, SIGHUP and the forced deadline exit end the commands the agent started. Stopping `rush queue run` stops its runs, and a task whose run is still alive is not reclaimed and run again.
+
+- Fixed: MCP tool schemas keep the types referenced through `$defs`/`definitions`. A health check that times out no longer restarts an MCP server while other calls run on it, and a server that failed to reconnect or start is retried on the next call.
+
+- Security: a `.env` file in the current directory can no longer set `RUSH_*`, `CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, proxy, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` or `NODE_TLS_REJECT_UNAUTHORIZED`; rush names the ignored ones on stderr. Breaking if you kept any of them there: set them in the environment.
+
+- Security: `agentic_fetch` refuses a `codex`, `gemini` or `qwen` model (the `fast` role or a web session's worker override), because their own shell and file tools never reach rush.
+
+- Fixed: for local `claude` models the context size now comes from the last request, not the sum over the run, so long turns no longer trigger needless compaction. Window trimming keeps the system prompt, also trims single-prompt runs by whole tool exchanges, and stays on for the rest of the turn.
+
+- Fixed: a long tool call of a CLI-provider model no longer ends the turn as "Stream stalled", and a Codex CLI reconnect notice no longer fails a turn that then completes.
+
+- Fixed: `rush run --on-finish` and `--verify "./script.sh"` no longer hang when a child process keeps the output open. A timeout now kills the whole process tree, and output left open after a normal exit is dropped after 5 seconds.
+
+- Security: the `agentic_fetch` sub-agent can now read only its own temporary directory; reads elsewhere are refused. Fixed: on a CLI-provider fast model it now has working `web_fetch` and `web_search` tools.
+
+- Breaking: `rush ping --json` and `ping-fast --json` now exit with the same codes as the text output: 1 on an error, 2 on a timeout, 3 on a degraded reply (they always exited 0 before). The JSON result is still written to stdout.
+
+- Fixed: expired batch retention no longer scans the whole `batch_nodes` table for every root while holding the database write lock, which made queue ticks and batch check-ins miss their deadlines.
+
+- Web UI: pressing Enter on the focused Cancel or close button of a confirmation dialog no longer runs the action, and a replayed or foreign `session_created` (reload, reconnect, another tab) no longer switches the active session.
+
+- Security: running a `cli-qwen` or `cli-gemini-*` model no longer replaces a `settings.json` it cannot read as plain JSON (a comment, a trailing comma, a sharing violation) with only rush's MCP entry: the turn fails with the reason and the file stays as it was. A new file is created `0600`, an existing one keeps its mode.
+
+- Security: `rush serve` WebSocket no longer auto-approves tool calls for API tokens that may not auto-approve (`ask`, `readonly`): commands that start or steer agent work are refused, and session create and fork arm nothing. A session-pinned token can no longer act on another session through a case variant or duplicate `sessionID` key.
+
+- Security: with `permissions.run.restrict`, a write scope, or an API run with an `ask` or `readonly` token, `codex`, `gemini` and `qwen` CLI models are refused before they start, because their own shell and file tools never reach rush. `claude` CLI models then ignore the MCP servers of their own settings and, except for a write scope alone, run without their built-in tools.
+
+- Security: commands with backslash escapes, brace expansions or character classes are no longer treated as read-only or matched by `allow_bash`; `run_command` quotes the program name before matching; a model-supplied `working_dir` can no longer lift the git-write ban of a linked-worktree run; the ban now sees git inside loops, conditions, groups and after `&`, and also covers `switch`, `update-index`, `read-tree` and `checkout-index`.
+
 - `rush web`: when a sub-agent of a chat session asks a question, the step is stored and frees its execution slot, and the Batches tab offers an answer form (the tab counts the questions). The chat model can still answer it too; the first stored answer wins. A restart ends such a step as interrupted, and an unanswered question fails it after 24 hours. As under `rush serve`, the question must be alone in its step and the sub-agent must have no running work of its own.
 
 - `rush serve` now pauses a REST batch on a sub-agent's question instead of holding its execution slot, and adds `GET /batches/{root}/questions`, `POST .../answer-exact` and its status read. Breaking: the text-only `.../answer` route, now deprecated, answers `428` for a stored question, so answer it on `answer-exact`; it still delivers to a question held in a sub-agent's running turn. `rush api batch answer` takes `--token --sequence --route-revision` and needs them for a stored question; `--json` prints the server's `delivered`. A server restart does not survive such a batch: it ends as interrupted. See `docs/api/batches.md`.

@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,9 +232,53 @@ func TestCLIProviderDelegationInSharedSession(t *testing.T) {
 	require.Contains(t, out, "output-of-clibash")
 }
 
-func cliStandInFixture(t *testing.T) *fixture {
-	t.Helper()
+// An orchestrator on a CLI provider delegates with rush's `agent` tool and gets
+// the child's report. Fails if NewRushMCPServer stops serving
+// cliptool.TurnDelegation, or delegationBridge.Call keeps the await_tasks
+// sentence.
+func TestCLIOrchestratorDelegates(t *testing.T) {
 	f := newFixture(t)
+	installStandIn(t, f)
+	f.configure(t, `"smart":{"provider":"local","model":"chat"}`, `"smart":{"provider":"local-cli","model":"`+standInModel+`"}`)
+	f.model.scripts["kid"] = []step{
+		func([]string) toolCall {
+			return toolCall{"write", map[string]any{"file_path": "kid.txt", "content": "output-of-kidfile"}}
+		},
+		func([]string) toolCall { return toolCall{"view", map[string]any{"file_path": "kid.txt"}} },
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			f.logTree(t, "t")
+		}
+	})
+
+	out := f.run(t, "t", "CALL-standinorch")
+
+	require.Contains(t, out, "noticed output-of-kidfile")
+	f.requireNothingShared(t)
+	f.inTree(t, "t", func(count func(string) int) {
+		require.Equal(t, 1, count(`SELECT COUNT(*) FROM sessions WHERE parent_session_id = 't'`))
+		require.Positive(t, count(`SELECT COUNT(*) FROM batch_nodes WHERE owner_session_id = 't' AND child_session_id != ''`))
+		// The CLI got the "started" reply without the tool it does not have.
+		const reply = `SELECT COUNT(*) FROM messages WHERE session_id = 't' AND role = 'assistant' AND parts LIKE `
+		require.Positive(t, count(reply+`'%started; completions arrive as selected notices.%'`))
+		require.Zero(t, count(reply+`'%Call await_tasks to wait%'`))
+	})
+}
+
+// `--agents single` withholds the tool from a CLI model as from an API one.
+// Fails if the bridge builds its own `agent` tool instead of taking the turn's.
+func TestCLIAgentsSingleHasNoAgentTool(t *testing.T) {
+	f := cliStandInFixture(t)
+
+	out := f.rush(t, "run", "--role", "worker", "--agents", "single", "--json", "--session", "t", "--timeout", "45s", "CALL-standinorch")
+
+	require.Contains(t, out, "output-of-noagent")
+}
+
+// installStandIn puts this binary on PATH as claude.
+func installStandIn(t *testing.T, f *fixture) {
+	t.Helper()
 	dir := t.TempDir()
 	name := "claude"
 	if runtime.GOOS == "windows" {
@@ -245,11 +292,115 @@ func cliStandInFixture(t *testing.T) *fixture {
 	_, err = io.Copy(target, source)
 	require.NoError(t, err)
 	require.NoError(t, target.Close())
-	f.configure(t, `"worker":{"provider":"local","model":"probe"}`, `"worker":{"provider":"local-cli","model":"`+standInModel+`"}`)
 	f.env = append(f.env, standInEnv+"=1", "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func cliStandInFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	installStandIn(t, f)
+	f.configure(t, `"worker":{"provider":"local","model":"probe"}`, `"worker":{"provider":"local-cli","model":"`+standInModel+`"}`)
 	f.model.scripts["cli"] = []step{func([]string) toolCall {
 		return toolCall{"agent", map[string]any{"prompt": "CALL-standin"}}
 	}}
 
 	return f
+}
+
+const outsideReadRefused = "only the tool's own temporary directory is readable"
+
+// fetchFixture has a page on a local server and a secret outside the data
+// directory of agentic_fetch's child.
+func fetchFixture(t *testing.T, f *fixture, body string) (pageURL, secret string) {
+	t.Helper()
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(page.Close)
+	f.allowPrivateFetch(t)
+	secret = filepath.Join(f.cwd, "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("output-of-secret"), 0o600))
+	return page.URL, secret
+}
+
+func (f *fixture) peek(t *testing.T) string {
+	t.Helper()
+	// agentic_fetch is a sub-agent tool: a run has none without the flag.
+	return f.rush(t, "run", "--role", "worker", "--agents", "agent-allow", "--json", "--session", "t", "--timeout", "45s", "CALL-peek")
+}
+
+// agentic_fetch's child reads its own directory and nothing else. Fails if
+// agenticFetchTool hands view, glob or grep c.permissions again.
+func TestAgenticFetchReadsOnlyItsDirectory(t *testing.T) {
+	f := newFixture(t)
+	// Over the size at which the page is saved to a file.
+	pageURL, secret := fetchFixture(t, f, "output-of-page\n"+strings.Repeat("filler\n", 10_000))
+	fetchDir := func(name string) string {
+		found, _ := filepath.Glob(filepath.Join(f.data, "rush-fetch-*", name))
+		if len(found) == 0 {
+			return "missing"
+		}
+		return found[0]
+	}
+	call := func(tool string, input map[string]any) step {
+		return func([]string) toolCall { return toolCall{tool, input} }
+	}
+	var linked atomic.Bool
+	f.model.scripts["peek"] = []step{call("agentic_fetch", map[string]any{"url": pageURL, "prompt": "CALL-inner"})}
+	f.model.scripts["inner"] = []step{
+		func([]string) toolCall {
+			return toolCall{"view", map[string]any{"file_path": fetchDir("page-*.md")}}
+		},
+		call("view", map[string]any{"file_path": secret}),
+		call("view", map[string]any{"file_path": "../../secret.txt"}),
+		call("glob", map[string]any{"pattern": "*.txt", "path": f.cwd}),
+		call("grep", map[string]any{"pattern": "output-of", "path": "../.."}),
+		func([]string) toolCall {
+			// Windows may refuse to make a symlink.
+			linked.Store(os.Symlink(f.cwd, filepath.Join(fetchDir(""), "link")) == nil)
+			return toolCall{"view", map[string]any{"file_path": "link/secret.txt"}}
+		},
+		call("grep", map[string]any{"pattern": "output-of-secret"}),
+		call("glob", map[string]any{"pattern": "link/*.txt"}),
+	}
+
+	f.peek(t)
+
+	results := f.model.results["inner"]
+	require.Len(t, results, 8, "results: %q", results)
+	require.Contains(t, results[0], "output-of-page")
+	for _, i := range []int{1, 2, 3, 4} {
+		require.Contains(t, results[i], outsideReadRefused, "call %d", i)
+	}
+	if linked.Load() {
+		require.Contains(t, results[5], outsideReadRefused)
+	}
+	for i, result := range results[1:] {
+		require.NotContains(t, result, "output-of-secret", "call %d", i+1)
+	}
+	require.NotContains(t, results[7], "secret.txt")
+}
+
+// On a CLI fast model the child works through the MCP bridge with its web
+// tools. Fails without the PrivateFetchIngressTool case in policyLeafExecution
+// (the call enters the batch twice), or without the web tools in NewCLIBridge.
+func TestAgenticFetchOnCLIProvider(t *testing.T) {
+	f := cliStandInFixture(t)
+	cli := `{"provider":"local-cli","model":"` + standInModel + `"}`
+	f.configure(t, `"worker":`+cli, `"worker":{"provider":"local","model":"probe"}`)
+	f.configure(t, `"fast":{"provider":"local","model":"probe"}`, `"fast":`+cli)
+	pageURL, secret := fetchFixture(t, f, "output-of-page")
+	f.model.scripts["peek"] = []step{func([]string) toolCall {
+		return toolCall{"agentic_fetch", map[string]any{
+			"prompt": "CALL-standinfetch PAGE=<" + pageURL + "> SECRET=<" + filepath.ToSlash(secret) + ">",
+		}}
+	}}
+
+	out := f.peek(t)
+
+	for _, want := range []string{"output-of-searchlisted", "output-of-fetchok", "output-of-page", "output-of-readrefused"} {
+		require.Contains(t, out, want)
+	}
+	require.NotContains(t, out, "output-of-secret")
 }

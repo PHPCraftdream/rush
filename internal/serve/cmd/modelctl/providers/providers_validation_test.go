@@ -1,84 +1,58 @@
-// Provider add/disable/unset validation tests: duplicate IDs, unknown
-// and CLI provider types, isCatwalkKnown type recognition, and the
-// preferred-provider warning / --yes guard tests.
+// Provider add validation tests and isCatwalkKnown type recognition.
 package providers
 
 import (
+	"os"
+	"strings"
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
-	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestProvidersDisable_WarnsIfPreferred(t *testing.T) {
-	t.Parallel()
-	models := map[config.SelectedModelType]config.SelectedModel{
-		config.SelectedModelTypeSmart: {Provider: "openai", Model: "gpt-4o"},
-		config.SelectedModelTypeFast:  {Provider: "anthropic", Model: "claude-sonnet"},
-	}
-
-	for modelType, model := range models {
-		provider := model.Provider
-		assert.Equal(t, provider, provider)
-		slotName := "smart"
-		if modelType == config.SelectedModelTypeFast {
-			slotName = "fast"
-		}
-		assert.NotEmpty(t, slotName)
-	}
-}
-
-func TestProvidersAdd_DuplicateID(t *testing.T) {
-	t.Parallel()
-	providers := map[string]bool{
-		"openai": true,
-	}
-	_, exists := providers["openai"]
-	assert.True(t, exists, "duplicate ID should be detected")
-
-	_, exists = providers["new-provider"]
-	assert.False(t, exists, "new ID should not be detected as duplicate")
-}
-
-func TestProvidersAdd_UnknownType(t *testing.T) {
-	t.Parallel()
-	knownTypes := catwalk.KnownProviderTypes()
-	knownTypes = append(knownTypes, "openai-compat")
-
-	unknownType := catwalk.Type("nonexistent")
-	isValid := false
-	for _, t := range knownTypes {
-		if t == unknownType {
-			isValid = true
-			break
-		}
-	}
-	assert.False(t, isValid, "unknown type should not be valid")
-
-	for _, validType := range []catwalk.Type{catwalk.TypeOpenAI, catwalk.TypeAnthropic, "openai-compat"} {
-		found := false
-		for _, t := range knownTypes {
-			if t == validType {
-				found = true
-				break
-			}
-		}
-		assert.True(t, found, "type %s should be valid", validType)
+func TestProvidersAdd_Refusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args string
+		want string
+	}{
+		{"duplicate id", "with-peak --name Other --type openai-compat --api-key $OTHER_KEY --enable=false", "already exists"},
+		{"unknown type", "new-provider --name New --type nonexistent --enable=false", "unsupported provider type"},
+		{"cli type", "new-provider --name New --type cli --enable=false", "CLI providers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, path, _, err := cmdtest.RunProvidersCmdInIsolatedAppFull(t, providersAddCmd, peakFixtureJSON, tc.args, "")
+			require.ErrorContains(t, err, tc.want)
+			data, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			assert.NotContains(t, string(data), "OTHER_KEY")
+			assert.NotContains(t, string(data), "new-provider")
+		})
 	}
 }
 
-func TestProvidersAdd_CLIRejected(t *testing.T) {
+func TestAPIKeyFlagReadsStdin(t *testing.T) {
 	t.Parallel()
-	provType := catwalk.Type("cli")
-	assert.Equal(t, catwalk.Type("cli"), provType, "cli type should be detected and rejected")
-}
+	read := func(flag, stdin string) (string, error) {
+		cmd := &cobra.Command{}
+		cmd.Flags().String("api-key", "", "")
+		require.NoError(t, cmd.Flags().Set("api-key", flag))
+		cmd.SetIn(strings.NewReader(stdin))
+		return apiKeyFlag(cmd)
+	}
 
-func TestProvidersUnset_RequiresYes(t *testing.T) {
-	t.Parallel()
-	confirmed := false
-	confirmed = true
-	assert.True(t, confirmed, "in non-interactive mode, --yes should be required")
+	// Fails if apiKeyFlag returns "-" instead of reading stdin.
+	key, err := read("-", "from-stdin\r\nignored\n")
+	require.NoError(t, err)
+	require.Equal(t, "from-stdin", key)
+	key, err = read("$KEY", "unused")
+	require.NoError(t, err)
+	require.Equal(t, "$KEY", key)
+	_, err = read("-", "")
+	require.Error(t, err)
 }
 
 func TestIsCatwalkKnown(t *testing.T) {

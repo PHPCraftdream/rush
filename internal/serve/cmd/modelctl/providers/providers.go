@@ -24,11 +24,11 @@ var providersCmd = &cobra.Command{
 	Short: "Inspect and edit LLM-provider configuration",
 	Long: `Manage the provider entries rush will use for chat completions.
 
-Provider config lives under "providers.<id>" in rush.json. Two scopes
+Provider config lives under "providers.<id>" in rush.ktav. Two scopes
 exist and rush merges them at load time, workspace overriding global:
 
-  --global   ~/.local/share/rush/rush.json   (or %LocalAppData%\rush on Windows)
-  --local    ./.rush/rush.json               (next to the project)
+  --global   ~/.local/share/rush/rush.ktav   (or %LocalAppData%\rush on Windows)
+  --local    ./.rush/rush.ktav               (next to the project)
 
 If --global / --local is omitted the default is --global for write
 operations and "both" for read operations.
@@ -381,11 +381,11 @@ func NewProvidersCmd() *cobra.Command {
 		providersShowCmd.Flags().Bool("json", false, "Emit a JSON object instead of human-readable lines")
 
 		for _, c := range []*cobra.Command{providersSetCmd, providersUnsetCmd} {
-			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.json). Default when neither --global nor --local is given.")
-			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json).")
+			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.ktav). Default when neither --global nor --local is given.")
+			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav).")
 			c.MarkFlagsMutuallyExclusive("global", "local")
 		}
-		providersSetCmd.Flags().String("api-key", "", "API key for the provider (literal or $VAR — the latter expands at config-load time)")
+		providersSetCmd.Flags().String("api-key", "", "API key for the provider (literal, $VAR — expanded at config-load time, or '-' to read it from stdin)")
 		providersSetCmd.Flags().String("base-url", "", "Base URL for the provider's API")
 		providersSetCmd.Flags().String("type", "", "Provider type: openai|openai-compat|anthropic|gemini|azure|vertexai")
 		providersSetCmd.Flags().String("name", "", "Human-readable display name shown in the WUI")
@@ -394,15 +394,15 @@ func NewProvidersCmd() *cobra.Command {
 		providersSetCmd.Flags().String("peak-hours-message", "", "Custom text shown when a request is refused during the peak-hours window. Empty string clears it. Requires an existing --peak-hours window.")
 
 		for _, c := range []*cobra.Command{providersEnableCmd, providersDisableCmd, providersAddCmd} {
-			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.json). Default when neither --global nor --local is given.")
-			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json).")
+			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.ktav). Default when neither --global nor --local is given.")
+			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav).")
 			c.MarkFlagsMutuallyExclusive("global", "local")
 		}
 
 		providersAddCmd.Flags().String("name", "", "Human-readable name for the provider (required)")
 		providersAddCmd.Flags().String("type", "", "Provider type: openai|openai-compat|anthropic|gemini|azure|vertexai|bedrock|xai|zai|groq|openrouter|synthetic|huggingface|copilot|vercel (required)")
 		providersAddCmd.Flags().String("base-url", "", "Base URL for the provider's API (optional for catwalk-known providers)")
-		providersAddCmd.Flags().String("api-key", "", "API key for the provider (optional, can be set later)")
+		providersAddCmd.Flags().String("api-key", "", "API key for the provider (optional, can be set later; '-' reads it from stdin)")
 		providersAddCmd.Flags().Bool("enable", true, "Enable the provider after creation (default: true)")
 		providersAddCmd.Flags().String("peak-hours", "", "Optional peak-hours window as HH:MM-HH:MM (local time). Provider is refused during this window.")
 		providersAddCmd.Flags().String("peak-hours-message", "", "Optional custom text shown when a request is refused during the peak-hours window. Requires --peak-hours.")

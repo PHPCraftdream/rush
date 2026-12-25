@@ -1,9 +1,12 @@
 package migrater
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -11,6 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -279,9 +283,62 @@ func TestMigrate_NotAllowedRefusesPending(t *testing.T) {
 	require.Len(t, dbVersionSet(t, conn), len(mustEmbeddedVersions(t)))
 }
 
+// Not parallel: swaps slog.Default.
+func TestRetrySQLiteBusyTransaction_LogsOnlyFailures(t *testing.T) {
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "rush.db"))
+	var out bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&out, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	run := func(bodyErr error) error {
+		_, err := RetrySQLiteBusyTransaction(context.Background(), SQLiteBusyRetryPolicy{Attempts: 1},
+			func() (*sql.Tx, error) { return conn.BeginTx(context.Background(), nil) },
+			func(*sql.Tx) error { return bodyErr })
+		return err
+	}
+
+	require.NoError(t, run(nil))
+	require.Empty(t, out.String())
+
+	require.Error(t, run(errors.New("body broke")))
+	require.Contains(t, out.String(), "outcome=failed")
+	require.Contains(t, out.String(), "body broke")
+}
+
 func mustEmbeddedVersions(t *testing.T) []int64 {
 	t.Helper()
 	v, err := embeddedVersions(embeddedMigrationsFS(t, nil))
 	require.NoError(t, err)
 	return v
+}
+
+// Breaks when acquireStoreLock drops the notice, or waits without ctx.
+func TestStoreLockWaitIsAnnouncedAndCancellable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "migrate.lock")
+	held, err := filelock.AcquireFileLock(path)
+	require.NoError(t, err)
+	var release sync.Once
+	unlock := func() { release.Do(func() { require.NoError(t, held.Release()) }) }
+	defer unlock()
+
+	var notice bytes.Buffer
+	previousAfter, previousOut := storeLockNoticeAfter, storeLockNotice
+	storeLockNoticeAfter, storeLockNotice = 50*time.Millisecond, &notice
+	defer func() { storeLockNoticeAfter, storeLockNotice = previousAfter, previousOut }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ApplyLocked(ctx, nil, "", nil, MigrateOptions{MigrationLockPath: path})
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(20 * time.Second):
+		unlock()
+		t.Fatal("the lock wait ignored its context")
+	}
+	require.Contains(t, notice.String(), path)
 }

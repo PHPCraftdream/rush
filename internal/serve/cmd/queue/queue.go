@@ -191,7 +191,7 @@ type Service struct {
 	// tasks to another checkout's runner.
 	workspaceRoot string
 	// home is the explicit "owns its own data directory" flag
-	// (config.WorkspaceHome() in production; false only for a linked worktree on the shared data directory, SD-D #1143) -- it,
+	// (ConfigStore.WorkspaceHome in production; false only for a linked worktree on the shared data directory, SD-D #1143) -- it,
 	// not the workspace root, decides whether legacy '' rows are claimable
 	// here.
 	home bool
@@ -230,8 +230,8 @@ func (s *Service) ensure(ctx context.Context) error {
 
 // queueColumns lists the current column names of queue_tasks (empty when the
 // table does not exist yet).
-func queueColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
-	rows, err := db.QueryContext(ctx, "PRAGMA table_info(queue_tasks)")
+func queueColumns(ctx context.Context, conn *sql.Conn) (map[string]bool, error) {
+	rows, err := conn.QueryContext(ctx, "PRAGMA table_info(queue_tasks)")
 	if err != nil {
 		return nil, err
 	}
@@ -255,13 +255,31 @@ func queueColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
 // creates the active-worktree uniqueness index. If PRAGMA table_info returns
 // no rows (table not created yet), it returns nil and lets the normal
 // queries fail naturally.
-func ensureQueueColumns(ctx context.Context, db *sql.DB) error {
-	existing, err := queueColumns(ctx, db)
+//
+// The upgrade runs under BEGIN IMMEDIATE: a bare ALTER TABLE starts as a read
+// and, when another process writes meanwhile, fails with "database is locked"
+// at once, without waiting busy_timeout.
+func ensureQueueColumns(ctx context.Context, db *sql.DB) (err error) {
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	if len(existing) == 0 {
-		return nil
+	defer conn.Close()
+	if existing, err := queueColumns(ctx, conn); err != nil || len(existing) == 0 {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("queue ensure columns: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+		}
+	}()
+	// Read under the write lock: another process may have upgraded meanwhile.
+	existing, err := queueColumns(ctx, conn)
+	if err != nil {
+		return err
 	}
 
 	type colDef struct{ name, ddl string }
@@ -293,18 +311,17 @@ func ensureQueueColumns(ctx context.Context, db *sql.DB) error {
 		if existing[c.name] {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, c.ddl); err != nil {
-			// A concurrent process added it between our PRAGMA read and this ALTER.
-			if strings.Contains(err.Error(), "duplicate column name") {
-				continue
-			}
+		if _, err := conn.ExecContext(ctx, c.ddl); err != nil {
 			return fmt.Errorf("queue ensure column %s: %w", c.name, err)
 		}
 	}
-	_, err = db.ExecContext(ctx,
+	_, err = conn.ExecContext(ctx,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_worktree_active ON queue_tasks(workspace_root, worktree) WHERE worktree != '' AND status IN ('pending','running')`)
 	if err != nil {
 		return fmt.Errorf("queue ensure worktree index: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("queue ensure columns: %w", err)
 	}
 	return nil
 }
@@ -651,57 +668,6 @@ func (s *Service) UpdateStatusWithSession(ctx context.Context, id, sessionID str
 		sessionID, sessionID, string(status), cost, tokens, exitReason, now, id,
 	)
 	return err
-}
-
-// ReclaimRunning resets every task stuck in 'running' back to 'pending' so a
-// future `queue run` can pick it up again, clearing the run-scoped fields
-// (cost/tokens/exit_reason/started_at/finished_at) left over from the
-// abandoned attempt.
-//
-// Callers MUST call this only while holding the process-exclusive queue.lock
-// OS lock (see acquireSpawnLock in internal/cmd/queue.go) — winning that lock
-// is authoritative proof no other `queue run` is alive, because a live
-// runner keeps the OS lock held for its entire run (flock/LockFileEx
-// auto-releases only on process death, mirroring internal/session/lock.go's
-// SessionLock). Given that invariant, EVERY row still marked 'running' at
-// this point necessarily belongs to a previous runner that died or was
-// killed before it could write a final status; there is no live owner it
-// could ever steal from.
-//
-// This deliberately does NOT use a per-task lease, heartbeat, runner ID, or
-// any mtime/PID-based liveness threshold. Task #269 (see
-// internal/session/lock.go's package doc) found that reclaiming a lock by
-// "PID looks dead" or "mtime looks stale" can steal ownership from a holder
-// that is merely busy on one long tool call (up to ~45 minutes is normal),
-// producing two simultaneous owners. That failure mode requires multiple
-// candidate owners racing a time/liveness guess. The queue has none: only
-// one process can ever hold queue.lock at a time, so there is nothing for a
-// threshold to disambiguate — the OS lock itself is the exact, zero-latency
-// answer "is a previous runner still alive", with no window in which a
-// healthy runner can be mistaken for a dead one.
-//
-// WS-1 (#1142 step C, P1): the UPDATE is ownership-filtered, so this only
-// reclaims rows of THIS service's workspace. A foreign workspace's running
-// row is left exactly as it is: if its runner is alive, that runner holds its
-// own OS lock and will finish the row itself; if it is orphaned, it is the
-// other checkout's backlog to reclaim, not this one's — the same ownership
-// predicate as ClaimPending (and session.Owns).
-func (s *Service) ReclaimRunning(ctx context.Context) (int64, error) {
-	if err := s.ensure(ctx); err != nil {
-		return 0, err
-	}
-	ws, home := s.ownershipArgs()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE queue_tasks
-		    SET status = 'pending', cost = 0, tokens = 0, exit_reason = '',
-		        started_at = NULL, finished_at = NULL, wait_reason = '', due_at = NULL
-		  WHERE status = 'running'`+ownershipFilter,
-		ws, home,
-	)
-	if err != nil {
-		return 0, fmt.Errorf("reclaim running tasks: %w", err)
-	}
-	return res.RowsAffected()
 }
 
 // Remove deletes a task by ID (only if in a terminal state).

@@ -45,6 +45,9 @@ type document struct {
 	Records []entry `json:"records"`
 }
 
+// putLockWait bounds Put's wait for another process; a variable for tests.
+var putLockWait = 5 * time.Second
+
 // Store persists learned API modes in dir.
 type Store struct {
 	dir string
@@ -92,20 +95,20 @@ func (s *Store) Put(providerID, baseURL, modelID string, api API) error {
 	if s == nil || !validLearnedAPI(api) {
 		return os.ErrInvalid
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return err
-	}
-	lockPath := s.path() + ".lock"
-	lock, err := filelock.AcquireFileLockContext(context.Background(), lockPath)
+	// The process-shared lock is taken before s.mu so a stuck neighbour never
+	// stalls Get.
+	ctx, cancel := context.WithTimeout(context.Background(), putLockWait)
+	defer cancel()
+	lock, err := filelock.AcquireFileLockContext(ctx, s.path()+".lock")
 	if err != nil {
 		return err
 	}
 	defer lock.Release()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	// Reload only after acquiring the process-shared lock to preserve other keys.
 	doc := s.read()

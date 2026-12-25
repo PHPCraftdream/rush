@@ -1,10 +1,12 @@
 package clipstream
 
 import (
-	"bufio"
 	"context"
+	"fmt"
 	"io"
+	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -19,14 +21,14 @@ import (
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
-// CLISessionEntry stores a CLI session ID along with a hash of the conversation
-// prefix (all messages except the last), so we can detect edits/deletes that
-// would make the CLI session's history stale. Exported (renamed from the
-// facade's cliSessionEntry) because the facade's cliProvider owns the shared
-// cliSessions map and passes it into NewModel (design §3.3 S3).
+// CLISessionEntry is a CLI session ID with the history that session holds (the
+// last completed request and its answer): it resumes only a request that
+// starts with exactly that. Exported because the facade's cliProvider owns the
+// shared cliSessions map and passes it into NewModel (design §3.3 S3).
 type CLISessionEntry struct {
 	CLISessionID string
-	PrefixHash   uint64
+	Messages     int
+	HistoryHash  uint64
 }
 
 // CLISpec aliases the spec type from clipspec; the stream cluster touches it
@@ -62,6 +64,7 @@ var (
 	applyRestrictedToolArgs = cliptool.ApplyRestrictedToolArgs
 	policyBridgeTools       = cliptool.PolicyBridgeTools
 	invocationToolBridge    = cliptool.InvocationToolBridge
+	nativeAgentsBanned      = cliptool.NativeAgentsBanned
 
 	SessionIDContextKey       = clipspec.SessionIDContextKey
 	TitleGenerationContextKey = clipspec.TitleGenerationContextKey
@@ -188,6 +191,7 @@ func (s *StreamSession) next(ctx context.Context, index int) (scanResult, bool) 
 		s.mu.Lock()
 		if index < len(s.lines) {
 			line := s.lines[index]
+			s.lines[index].raw = nil // one consumer: do not hold the whole turn
 			s.mu.Unlock()
 			return line, true
 		}
@@ -204,22 +208,17 @@ func (s *StreamSession) next(ctx context.Context, index int) (scanResult, bool) 
 func newStreamSession(proc procHandle) *StreamSession {
 	s := &StreamSession{done: make(chan struct{}), notify: make(chan struct{}), stopDone: make(chan struct{}), proc: proc}
 	go func() {
-		scanner := bufio.NewScanner(io.TeeReader(proc.stdout, streamCapture{s}))
-		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		for scanner.Scan() {
-			raw := append([]byte(nil), scanner.Bytes()...)
+		publish := func(line scanResult) {
 			s.mu.Lock()
-			s.lines = append(s.lines, scanResult{raw: raw})
+			s.lines = append(s.lines, line)
 			close(s.notify)
 			s.notify = make(chan struct{})
 			s.mu.Unlock()
 		}
-		s.mu.Lock()
-		s.lines = append(s.lines, scanResult{done: true, err: scanner.Err()})
-		close(s.notify)
-		s.notify = make(chan struct{})
-		s.mu.Unlock()
-		if scanner.Err() != nil && !proc.usingPTY {
+		scanErr := scanLines(io.TeeReader(proc.stdout, streamCapture{s}), maxStreamLine,
+			func(raw []byte) { publish(scanResult{raw: raw}) })
+		publish(scanResult{done: true, err: scanErr})
+		if scanErr != nil && !proc.usingPTY {
 			s.kill()
 			if closer, ok := proc.stdout.(io.Closer); ok {
 				_ = closer.Close()
@@ -234,7 +233,7 @@ func newStreamSession(proc procHandle) *StreamSession {
 			s.appendOutput(proc.stderrRaw())
 			s.mu.Unlock()
 		}
-		s.result = StreamResult{Stderr: stderr, Err: err, ScanErr: scanner.Err()}
+		s.result = StreamResult{Stderr: stderr, Err: err, ScanErr: scanErr}
 		if proc.cleanup != nil {
 			proc.cleanup()
 		}
@@ -292,6 +291,109 @@ type cliModel struct {
 	yoloFn               func() bool
 	perms                permission.Service
 	sessions             session.Service
+}
+
+// checkRunPolicy refuses a limited run on a CLI whose own tools cannot be
+// removed (CLISpec.Confinable): they never reach Rush. restricted: the session's tool calls are restricted
+// (see RunRestrictionReporter); limited: that, or a write scope.
+func (m *cliModel) checkRunPolicy(ctx context.Context) (restricted, limited bool, err error) {
+	sessionID, _ := ctx.Value(SessionIDContextKey).(string)
+	if reporter, ok := m.perms.(permission.RunRestrictionReporter); ok {
+		restricted = reporter.RunRestricted(sessionID)
+	}
+	limited = restricted || cliptool.WriteScoped(ctx)
+	if !limited || m.spec.Confinable() {
+		return restricted, limited, nil
+	}
+	return restricted, limited, fmt.Errorf("cliprovider: %s refused: this run's tools are limited (permissions.run.restrict, "+
+		"a write scope, or an ask or readonly API token) and this CLI runs its own shell and file tools outside Rush; "+
+		"select an API or claude CLI model for this role, or remove the limit", m.spec.ModelID)
+}
+
+// confineToRush drops the MCP servers of claude's own settings and, for a
+// restricted session, its built-in tools (--tools).
+func confineToRush(args []string, restricted bool) []string {
+	if i := slices.Index(args, "--tools"); restricted && i >= 0 && i+1 < len(args) {
+		args[i+1] = ""
+	}
+	return append(args, "--strict-mcp-config")
+}
+
+// followTurn makes claude's pre-approvals match what the server serves: no
+// built-in the turn lacks, and Rush's `agent` when it holds it.
+func followTurn(ctx context.Context, args []string, srv *rushMCPServer) []string {
+	i := slices.Index(args, "--allowedTools")
+	if i < 0 || i+1 >= len(args) {
+		return args
+	}
+	allowed := slices.DeleteFunc(strings.Split(args[i+1], ","), func(name string) bool {
+		wire, ours := strings.CutPrefix(name, "mcp__rush__")
+		return name == "" || ours && !cliptool.TurnServes(ctx, wire)
+	})
+	if srv.Delegates() {
+		allowed = append(allowed, "mcp__rush__"+cliptool.DelegationToolName)
+	}
+	args[i+1] = strings.Join(allowed, ",")
+	return args
+}
+
+// turnBuiltins is qwen's pre-approval list of the fixed bridge tools.
+func turnBuiltins(ctx context.Context) []BridgeTool {
+	builtins, _ := BuiltinBridgeTools()
+	return slices.DeleteFunc(builtins, func(tool BridgeTool) bool { return !cliptool.TurnServes(ctx, tool.WireName) })
+}
+
+// delegationTools is the qwen pre-approval of Rush's `agent` tool.
+func delegationTools(srv *rushMCPServer) []BridgeTool {
+	if !srv.Delegates() {
+		return nil
+	}
+	return []BridgeTool{{WireName: cliptool.DelegationToolName}}
+}
+
+// qwenToolIdleEnv raises qwen's 5-minute idle limit on an MCP call to its
+// one-hour maximum, unless the user set one.
+func qwenToolIdleEnv(env []string, spec CLISpec) []string {
+	const name = "QWEN_CODE_MCP_TOOL_IDLE_TIMEOUT_MS"
+	if _, set := os.LookupEnv(name); set || !spec.QwenMCPIntegration {
+		return env
+	}
+	return append(env, name+"=3600000")
+}
+
+// banNativeAgents removes claude's helper tools (Task, Agent).
+func banNativeAgents(args []string) []string {
+	helpers := []string{"Task", "Agent"}
+	denied := false
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--tools", "--allowedTools":
+			args[i+1] = strings.Join(slices.DeleteFunc(strings.Split(args[i+1], ","), func(name string) bool {
+				return slices.Contains(helpers, name)
+			}), ",")
+		case "--disallowedTools":
+			args[i+1] += "," + strings.Join(helpers, ",")
+			denied = true
+		}
+	}
+	if !denied {
+		args = append(args, "--disallowedTools", strings.Join(helpers, ","))
+	}
+	return args
+}
+
+// banUnbridgedWebFetch: without the Rush bridge nothing else limits claude's
+// built-in tools.
+func banUnbridgedWebFetch(spec CLISpec, args []string, bridged bool) []string {
+	if bridged || cliFailureName(spec) != "claude" {
+		return args
+	}
+	// A second flag of the same name would replace the first value.
+	if i := slices.Index(args, "--disallowedTools"); i >= 0 && i+1 < len(args) {
+		args[i+1] += ",WebFetch"
+		return args
+	}
+	return append(args, "--disallowedTools", "WebFetch")
 }
 
 func (m *cliModel) Provider() string { return providerID }

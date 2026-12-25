@@ -3,6 +3,7 @@ package cliptool
 import (
 	"context"
 	"slices"
+	"strings"
 )
 
 // ToolPolicy is a call-scoped capability ceiling for CLI-backed providers.
@@ -11,6 +12,13 @@ import (
 type ToolPolicy struct {
 	Allowed     []string
 	Constrained bool
+}
+
+// AllowsExternalMCP reports a capped policy that grants an external MCP tool.
+func (p ToolPolicy) AllowsExternalMCP() bool {
+	return p.Constrained && slices.ContainsFunc(p.Allowed, func(name string) bool {
+		return strings.HasPrefix(name, "mcp_")
+	})
 }
 
 type toolPolicyContextKey struct{}
@@ -29,6 +37,33 @@ func ToolPolicyFrom(ctx context.Context) (ToolPolicy, bool) {
 	policy, ok := ctx.Value(toolPolicyContextKey{}).(ToolPolicy)
 	policy.Allowed = slices.Clone(policy.Allowed)
 	return policy, ok
+}
+
+type writeScopedContextKey struct{}
+
+// WithWriteScoped marks an invocation whose file writes are limited to a scope.
+func WithWriteScoped(ctx context.Context) context.Context {
+	return context.WithValue(ctx, writeScopedContextKey{}, true)
+}
+
+// WriteScoped reports the WithWriteScoped mark.
+func WriteScoped(ctx context.Context) bool {
+	scoped, _ := ctx.Value(writeScopedContextKey{}).(bool)
+	return scoped
+}
+
+type noNativeAgentsContextKey struct{}
+
+// WithoutNativeAgents marks an invocation under Rush's sub-agent ban: the CLI
+// must not start helpers of its own.
+func WithoutNativeAgents(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noNativeAgentsContextKey{}, true)
+}
+
+// NativeAgentsBanned reports the WithoutNativeAgents mark.
+func NativeAgentsBanned(ctx context.Context) bool {
+	banned, _ := ctx.Value(noNativeAgentsContextKey{}).(bool)
+	return banned
 }
 
 func toolPolicyAllows(ctx context.Context, name string) bool {

@@ -39,7 +39,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session/run/sessiontest"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
-	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
@@ -113,74 +113,7 @@ func TestP1_4_BoundedWorkerPoolRespectsLimit(t *testing.T) {
 	conn.SetMaxOpenConns(1)
 	conn.SetMaxIdleConns(1)
 
-	// Run migrations
-	_, err = conn.ExecContext(context.Background(), `
-		CREATE TABLE sessions (
-			id TEXT PRIMARY KEY,
-			parent_session_id TEXT,
-			title TEXT NOT NULL,
-			message_count INTEGER NOT NULL DEFAULT 0,
-			prompt_tokens INTEGER NOT NULL DEFAULT 0,
-			completion_tokens INTEGER NOT NULL DEFAULT 0,
-			cost REAL NOT NULL DEFAULT 0.0,
-			updated_at INTEGER NOT NULL,
-			created_at INTEGER NOT NULL,
-			summary_message_id TEXT,
-			todos TEXT,
-			smart_model_provider TEXT,
-			smart_model_id TEXT,
-			smart_model_reasoning_effort TEXT DEFAULT 'medium',
-			fast_model_provider TEXT,
-			fast_model_id TEXT,
-			fast_model_reasoning_effort TEXT DEFAULT 'medium',
-			worker_model_provider TEXT,
-			worker_model_id TEXT,
-			worker_model_reasoning_effort TEXT,
-			reviewer_model_provider TEXT,
-			reviewer_model_id TEXT,
-			reviewer_model_reasoning_effort TEXT,
-			system_prompt TEXT DEFAULT '',
-			yolo_enabled INTEGER NOT NULL DEFAULT 0,
-			deleted_todos TEXT NOT NULL DEFAULT '[]',
-			cancel_requested INTEGER NOT NULL DEFAULT 0,
-			ended_reason TEXT NOT NULL DEFAULT '',
-			budget_max_cost REAL NOT NULL DEFAULT 0,
-			budget_max_tokens INTEGER NOT NULL DEFAULT 0,
-			budget_timeout_sec INTEGER NOT NULL DEFAULT 0,
-			usage_updated_at INTEGER NOT NULL DEFAULT 0,
-			parent_cost_accounted REAL NOT NULL DEFAULT 0,
-			cost_checksum INTEGER NOT NULL DEFAULT 0,
-			origin TEXT DEFAULT '' NOT NULL,
-			cost_self REAL NOT NULL DEFAULT 0,
-			cost_base REAL NOT NULL DEFAULT 0,
-			cost_parent_id TEXT NOT NULL DEFAULT '',
-			workspace_root TEXT NOT NULL DEFAULT '',
-			git_branch TEXT NOT NULL DEFAULT '',
-			FOREIGN KEY (parent_session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-
-		CREATE TABLE session_run_queue (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			call_data TEXT NOT NULL,
-			status TEXT NOT NULL DEFAULT 'pending',
-			leased_by TEXT,
-			leased_at INTEGER,
-			lease_expires_at INTEGER,
-			attempts INTEGER NOT NULL DEFAULT 0,
-			last_error TEXT,
-			terminal_failure INTEGER NOT NULL DEFAULT 0,
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL,
-			FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-
-		CREATE INDEX idx_session_run_queue_status ON session_run_queue(status, created_at);
-		CREATE INDEX idx_session_run_queue_session_id ON session_run_queue(session_id);
-		CREATE INDEX idx_session_run_queue_leased ON session_run_queue(status, lease_expires_at);
-	`)
-	require.NoError(t, err)
-	require.NoError(t, dbtest.ApplyFinalizationFencingSchema(context.Background(), conn))
+	require.NoError(t, migrater.Migrate(context.Background(), conn))
 
 	dbq := db.New(conn)
 	svc := core.NewService(dbq, conn)

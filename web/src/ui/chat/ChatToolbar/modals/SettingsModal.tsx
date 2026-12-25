@@ -1,8 +1,9 @@
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from "react";
+import { dialogProps } from "../../../shared/dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import { addContextPath, removeContextPath, addSkillsPath, removeSkillsPath, setActiveSession } from "../../../../actions";
-import { wsRequest } from "../../../../backend";
+import { wsRequest, sendLoadMessages } from "../../../../backend";
 import { X, Plus, Trash2, RefreshCw, FolderOpen, Loader2 } from "lucide-react";
 import type { SkillInfo, SkillsSnapshot } from "../../../../domain/types";
 import { configCarburetor } from "../../../../state/config/config";
@@ -377,6 +378,7 @@ export class SettingsModal extends AntiHookComponent<ISettingsModalProps, ISetti
       // Navigate to the new session
       if (reply.payload?.sessionID) {
         setActiveSession(reply.payload.sessionID);
+        sendLoadMessages(reply.payload.sessionID);
         this.props.onClose();
       }
     } catch (e) {
@@ -406,6 +408,7 @@ export class SettingsModal extends AntiHookComponent<ISettingsModalProps, ISetti
         data-test-id="settings-modal-overlay"
       >
         <div
+          {...dialogProps("Settings")}
           className="bg-canvas border border-surface rounded-2xl shadow-xl w-full max-w-lg overflow-hidden flex flex-col max-h-[85vh] chat-font"
           onClick={this.stopPropagation}
           data-test-id="settings-modal"

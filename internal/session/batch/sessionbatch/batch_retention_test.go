@@ -181,7 +181,7 @@ func TestPurgeRetentionCandidatesRechecksUnderWriter(t *testing.T) {
 	snap := batchStoreTestReserve(t, a, ctx)
 	_, err := conn.ExecContext(ctx, `UPDATE batch_nodes SET state='completed',updated_at=1 WHERE root_id=?`, snap.Root.RootID)
 	require.NoError(t, err)
-	candidates, err := db.New(conn).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: 50, OnlyRootID: ""})
+	candidates, err := db.New(conn).BatchRetentionRoots(ctx, 50)
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
 	_, err = conn.ExecContext(ctx, `UPDATE batch_nodes SET state='running' WHERE node_id=? AND root_id=?`, snap.Nodes[2].NodeID, snap.Root.RootID)
@@ -226,7 +226,7 @@ func insertBatchEffectOperation(t *testing.T, conn *sql.DB, ctx context.Context,
 // is active (claimed/imported), a delegation join is unreceipted, or an effect
 // operation is not settled to 'recorded'. Resolving the fence releases the
 // root to retention; a legacy root (no fence rows) purges as before. Each
-// scenario is also re-checked under the writer (OnlyRootID set) so the purge
+// scenario is also re-checked under the writer (BatchRetentionRoot) so the purge
 // path keeps a fenced root that entered the candidate list before the fence.
 func TestR9RetentionAdoptJoinEffectFence(t *testing.T) {
 	scenarios := []struct {
@@ -309,7 +309,7 @@ func TestR9RetentionAdoptJoinEffectFence(t *testing.T) {
 	}
 }
 
-// The writer-side purge re-check (BatchRetentionRoots with OnlyRootID set)
+// The writer-side purge re-check (BatchRetentionRoot)
 // must apply the SAME fence terms: a root that entered the candidate list
 // before the fence row was inserted is kept, never deleted.
 func TestR9RetentionFenceRecheckUnderWriter(t *testing.T) {
@@ -340,7 +340,7 @@ func TestR9RetentionFenceRecheckUnderWriter(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a, _, conn, _, ctx := r9Stores(t)
 			snap := seedExpiredFenceRoot(t, a, conn, ctx)
-			candidates, err := db.New(conn).BatchRetentionRoots(ctx, db.BatchRetentionRootsParams{Cutoff: 50, OnlyRootID: ""})
+			candidates, err := db.New(conn).BatchRetentionRoots(ctx, 50)
 			require.NoError(t, err)
 			require.Len(t, candidates, 1, "the unfenced root is a candidate")
 			fence(t, conn, ctx, snap)

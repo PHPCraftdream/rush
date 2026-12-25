@@ -158,6 +158,10 @@ type Session struct {
 	// the web server's session list; the same derivation as `sessions list`'s
 	// "running" promotion (batch live-work reads, App.LiveSessionDrivers).
 	HasLiveOwnWork bool `json:",omitempty"`
+	// AgentBusy and SummarizeQueued are this server's live turn state, set only
+	// on the sessions_list reply; nil elsewhere. Wire-only.
+	AgentBusy       *bool `json:",omitempty"`
+	SummarizeQueued *bool `json:",omitempty"`
 }
 
 // ModelSlotUpdate is an explicit provider/model pair for one session model
@@ -610,7 +614,7 @@ type service struct {
 	// information".
 	workDir string
 	// home is the explicit "this process owns its own data directory" flag
-	// (config.WorkspaceHome() in production; false only for a linked worktree on the shared data directory, SD-D #1143): it —
+	// (ConfigStore.WorkspaceHome in production; false only for a linked worktree on the shared data directory, SD-D #1143): it —
 	// not the workspace root — decides whether the legacy unbound ('') rows
 	// are this process's to drive.
 	home bool
@@ -756,7 +760,7 @@ func NewService(q *db.Queries, conn *sql.DB) Service {
 // invariant WS-1): workspaceRoot is the process's canonical checkout root and
 // workDir the directory the branch of every created session is read from
 // ("" = no branch information). home is the SEPARATE "owns its own data
-// directory" flag (config.WorkspaceHome() in production): it, not the
+// directory" flag (ConfigStore.WorkspaceHome in production): it, not the
 // workspace root, decides whether legacy unbound (”) rows are drivable here.
 // Every session the service creates is filled with workspaceRoot/workDir in
 // createWithOrigin, and every ownership-filtered read is scoped by Owns.

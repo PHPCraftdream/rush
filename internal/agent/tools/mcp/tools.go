@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp/textadmission"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -85,12 +86,16 @@ func (o *Owner) GetServerToolNames(name string) []string {
 
 // RunTool runs an MCP tool with the given input parameters.
 func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string, input string) (ToolResult, error) {
+	return runTool(ctx, currentOwner(), cfg, name, toolName, input)
+}
+
+func runTool(ctx context.Context, o *Owner, cfg *config.ConfigStore, name, toolName, input string) (ToolResult, error) {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(input), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("error parsing parameters: %s", err)
 	}
 
-	lease, err := getOrRenewClient(ctx, cfg, name)
+	lease, err := getOrRenewClientForOwner(o, ctx, cfg, name)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -101,6 +106,16 @@ func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string
 	})
 	if err != nil {
 		return ToolResult{}, err
+	}
+
+	// A structured-only reply becomes text, so admission bounds it too.
+	if len(result.Content) == 0 && result.StructuredContent != nil {
+		data, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			return ToolResult{}, fmt.Errorf("encoding structured content: %w", err)
+		}
+		result.Content = []mcp.Content{&mcp.TextContent{Text: string(data)}}
+		result.StructuredContent = nil
 	}
 
 	if admitted, handled, err := textadmission.AdmitToolText(ctx, result); handled {
@@ -174,83 +189,7 @@ func (o *Owner) RunTool(ctx context.Context, cfg *config.ConfigStore, name, tool
 	if o == nil {
 		return RunTool(ctx, cfg, name, toolName, input)
 	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(input), &args); err != nil {
-		return ToolResult{}, fmt.Errorf("error parsing parameters: %s", err)
-	}
-
-	lease, err := getOrRenewClientForOwner(o, ctx, cfg, name)
-	if err != nil {
-		return ToolResult{}, err
-	}
-	defer lease.close()
-	result, err := lease.session.CallTool(lease.ctx, &mcp.CallToolParams{
-		Name:      toolName,
-		Arguments: args,
-	})
-	if err != nil {
-		return ToolResult{}, err
-	}
-
-	if admitted, handled, err := textadmission.AdmitToolText(ctx, result); handled {
-		return admitted, err
-	}
-	if len(result.Content) == 0 {
-		return ToolResult{Type: "text", Content: "", IsError: result.IsError}, nil
-	}
-
-	var textParts []string
-	var imageData []byte
-	var imageMimeType string
-	var audioData []byte
-	var audioMimeType string
-
-	for _, v := range result.Content {
-		switch content := v.(type) {
-		case *mcp.TextContent:
-			textParts = append(textParts, content.Text)
-		case *mcp.ImageContent:
-			if imageData == nil {
-				imageData = content.Data
-				imageMimeType = content.MIMEType
-			}
-		case *mcp.AudioContent:
-			if audioData == nil {
-				audioData = content.Data
-				audioMimeType = content.MIMEType
-			}
-		default:
-			textParts = append(textParts, fmt.Sprintf("%v", v))
-		}
-	}
-
-	textContent := strings.Join(textParts, "\n")
-
-	if imageData != nil {
-		return ToolResult{
-			IsError:   result.IsError,
-			Type:      "image",
-			Content:   textContent,
-			Data:      ensureRawBytes(imageData),
-			MediaType: imageMimeType,
-		}, nil
-	}
-
-	if audioData != nil {
-		return ToolResult{
-			IsError:   result.IsError,
-			Type:      "media",
-			Content:   textContent,
-			Data:      ensureRawBytes(audioData),
-			MediaType: audioMimeType,
-		}, nil
-	}
-
-	return ToolResult{
-		IsError: result.IsError,
-		Type:    "text",
-		Content: textContent,
-	}, nil
+	return runTool(ctx, o, cfg, name, toolName, input)
 }
 
 // RefreshTools gets the updated list of tools from the MCP and updates the
@@ -741,4 +680,80 @@ func updateResources(name string, resources []*Resource) int {
 	}
 	allResources.Set(name, resources)
 	return len(resources)
+}
+
+var (
+	errNoSession = errors.New("not available")
+	errTimedOut  = errors.New("timed out")
+)
+
+// reconnectPause spaces attempts to restore a server that has no session.
+const reconnectPause = 10 * time.Second
+
+type reconnectAttempt struct {
+	done     chan struct{}
+	finished time.Time
+}
+
+// countCall counts a lease in s.calls until the returned release runs.
+func (s *ClientSession) countCall(release func()) func() {
+	s.calls.Add(1)
+	return func() {
+		s.calls.Add(-1)
+		release()
+	}
+}
+
+// busyUnanswered reports a ping that got no answer while calls are running,
+// which does not mean the server is dead.
+func (s *ClientSession) busyUnanswered(pingErr error) bool {
+	return errors.Is(pingErr, errTimedOut) && s.calls.Load() > 0
+}
+
+// reconnect initializes a failed server that has no session, one attempt at a
+// time per name. It reports whether the caller should look for a session again.
+func (o *Owner) reconnect(ctx context.Context, cfg *config.ConfigStore, name string) bool {
+	if o == nil {
+		return false
+	}
+	lifecycleMu.Lock()
+	attempt := o.reconnects[name]
+	if attempt != nil {
+		select {
+		case <-attempt.done:
+		default:
+			lifecycleMu.Unlock()
+			select {
+			case <-attempt.done:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+	}
+	info, _ := states.Get(name)
+	if info.State != StateError || (attempt != nil && time.Since(attempt.finished) < reconnectPause) {
+		lifecycleMu.Unlock()
+		return false
+	}
+	attempt = &reconnectAttempt{done: make(chan struct{})}
+	if o.reconnects == nil {
+		o.reconnects = make(map[string]*reconnectAttempt)
+	}
+	o.reconnects[name] = attempt
+	lifecycleMu.Unlock()
+
+	err := initializeSingleForOwner(o, ctx, name, cfg)
+
+	lifecycleMu.Lock()
+	// A canceled caller says nothing about the server, so it starts no pause.
+	if ctx.Err() == nil {
+		attempt.finished = time.Now()
+	}
+	close(attempt.done)
+	lifecycleMu.Unlock()
+	if err != nil {
+		slog.Warn("MCP reconnect failed", "name", name, "error", err)
+	}
+	return err == nil
 }

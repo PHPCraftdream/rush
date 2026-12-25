@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"time"
 
@@ -55,6 +56,7 @@ import (
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:          "rush",
+		Annotations:  map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentAsk},
 		Short:        "Run the Rush coding agent with a browser-based UI",
 		SilenceUsage: true,
 		Long: `Rush is an AI coding assistant. Running ` + "`rush`" + ` (or ` + "`rush web`" + `)
@@ -95,7 +97,7 @@ details; the bullets above only highlight the scripting/CI ones):
   limits, lock, login, logs, mcp, migrate, models, omp-del, omp-init,
   opencode-del, opencode-init, ping, ping-fast, projects, providers,
   ps, queue, qwen-del, qwen-init, result, roles, run, schema, serve,
-  sessions, stats, stop, system-prompt, tokens, unlock,
+  sessions, stats, stop, system-prompt, tokens, trust, unlock,
   update-providers, verify, wait, web, whatsnew, worktree.
 
 See the FLAGS section below for every top-level flag (--color-scheme,
@@ -156,7 +158,8 @@ rush claude-init --global
 			return runWebMode(cmd)
 		},
 	}
-	root.PersistentFlags().String("password", "", "Password for protected settings")
+	root.PersistentFlags().String("password", "", "Password for protected settings (or set "+passwordEnv+", which is not visible in the process list)")
+	adoptPasswordEnv(root)
 	// Chain: the journal start record is written first, before the
 	// password check, so denied commands are journalled too.
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
@@ -185,7 +188,7 @@ rush claude-init --global
 	root.PersistentFlags().String("global-dir", "",
 		"Relocate ALL Rush-owned global state under DIR so an experimental build "+
 			"runs side by side with a production install. Fixed layout: DIR/config "+
-			"(rush.json config, Rush-owned skills/commands), DIR/data (data file, "+
+			"(rush.ktav config, Rush-owned skills/commands), DIR/data (data file, "+
 			"oauth journals, provider/model-catalog caches, projects.json, audit "+
 			"logs, heartbeat, bin), DIR/cache. When set, RUSH_GLOBAL_CONFIG, "+
 			"RUSH_GLOBAL_DATA, RUSH_CACHE_DIR and XDG_* are ignored for Rush-owned "+
@@ -218,9 +221,10 @@ rush claude-init --global
 
 	// Build a fresh web command per root construction (fresh-tree contract; former cmd/web.go, design §2.2 row 162).
 	web := &cobra.Command{
-		Use:   "web",
-		Args:  cobra.NoArgs,
-		Short: "Start the Rush web UI (same as running 'rush' with no subcommand)",
+		Use:         "web",
+		Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentAsk},
+		Args:        cobra.NoArgs,
+		Short:       "Start the Rush web UI (same as running 'rush' with no subcommand)",
 		Long: `Start the Rush web UI.
 
 Launches an HTTP server with a React UI and a WebSocket endpoint for
@@ -270,6 +274,7 @@ authenticate — it is never transmitted as part of the URL.
 		settingsctl.NewUnlockCmd(),
 		run.NewRunCmd(),
 		settingsctl.NewDirsCmd(),
+		settingsctl.NewTrustCmd(),
 		reports.NewProjectsCmd(),
 		settingsctl.NewUpdateProvidersCmd(),
 		diag.NewLogsCmd(),
@@ -320,6 +325,21 @@ authenticate — it is never transmitted as part of the URL.
 
 func init() {
 	cmdkit.UseCommandLoadOptions(modelatoms.CommandLoadOptions)
+}
+
+const passwordEnv = "RUSH_PASSWORD"
+
+// adoptPasswordEnv moves RUSH_PASSWORD into the --password flag; an explicit
+// flag still wins. The variable is unset so agent shells and other child
+// processes never inherit it.
+func adoptPasswordEnv(root *cobra.Command) {
+	password, set := os.LookupEnv(passwordEnv)
+	if !set {
+		return
+	}
+	_ = os.Unsetenv(passwordEnv)
+	// Not Set(): the flag stays unchanged for the command journal.
+	_ = root.PersistentFlags().Lookup("password").Value.Set(password)
 }
 
 // settingsPasswordPreRun enforces the --password persistent flag (moved from

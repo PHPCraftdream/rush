@@ -6,10 +6,13 @@ package wsapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -48,7 +51,7 @@ func AppOwnsSession(a *appPkg.App, sess coresession.Session) bool {
 // touches another checkout's session in a shared data directory. A session is
 // owned when its workspace_root equals this process's root, or when it is a
 // legacy unbound row (”) and this process is a home process -- the explicit
-// App.ProcessHome() flag (config.WorkspaceHome(); false only for a linked worktree on the shared data directory, SD-D #1143),
+// App.ProcessHome() flag (ConfigStore.WorkspaceHome; false only for a linked worktree on the shared data directory, SD-D #1143),
 // never a derivation from the root: a git checkout has a non-empty root and
 // still owns its legacy rows today.
 func appOwnsSession(a *appPkg.App, sess coresession.Session) bool {
@@ -73,6 +76,28 @@ func foreignSessionRefusal(sess coresession.Session) error {
 		}
 	}
 	return fmt.Errorf("%s: %w", msg, runq.ErrForeignWorkspace)
+}
+
+// RefuseForeignSession refuses an authenticated client's command that targets
+// another checkout's session. The built-in UI (no principal) is unrestricted.
+func RefuseForeignSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) bool {
+	if !c.HasAuth() || a == nil || a.Sessions == nil {
+		return false
+	}
+	var p struct {
+		SessionID string `json:"sessionID"`
+	}
+	// Decodes like the handlers do; a partly decoded ID is still checked.
+	_ = json.Unmarshal(msg.Payload, &p)
+	if p.SessionID == "" {
+		return false
+	}
+	sess, err := a.Sessions.Get(ctx, p.SessionID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && appOwnsSession(a, sess)) {
+		return false
+	}
+	c.Reply(msg.ID, wire.EventError, nil, "session not found")
+	return true
 }
 
 // refuseChildRun replies with the refusal; an unreadable row is left to the run path.
@@ -129,7 +154,7 @@ func handleCreateSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 		return
 	}
 	// Web sessions never prompt for permissions — arm auto-approve at birth.
-	autoApproveWebSession(a, sess.ID)
+	autoApproveWebSession(a, c, sess.ID)
 
 	// Deliberately do NOT seed the new session's smart/fast model columns
 	// from config here. A session is created with no override
@@ -180,7 +205,7 @@ func handleForkSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 		return
 	}
 	// Web sessions never prompt for permissions — arm auto-approve at birth.
-	autoApproveWebSession(a, fork.ID)
+	autoApproveWebSession(a, c, fork.ID)
 
 	// Broadcast so all tabs see the fork and switch to it
 	c.Hub().Broadcast(wire.EventSessionCreated, fork)
@@ -382,21 +407,20 @@ func handleListSessions(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		sessions = []coresession.Session{}
 	}
 	sessions = hub.FilterSessionsForPinnedClient(sessions, c)
+	if c.HasAuth() {
+		sessions = slices.DeleteFunc(sessions, func(s coresession.Session) bool { return !appOwnsSession(a, s) })
+	}
 	annotateSessionActivity(ctx, a, sessions)
-	c.Reply(msg.ID, wire.EventSessionsList, sessions, "")
-
-	// Correct any stale agent_busy and summarize_queued state in the replay
-	// buffer by sending the server's authoritative state for every session
-	// to this client only (not broadcast — other clients already have accurate
-	// live state).
+	// Turn state rides on the rows: two frames per session overflowed the
+	// client's send buffer and dropped live events with them.
 	if a.AgentCoordinator != nil {
-		for _, s := range sessions {
-			busy := a.AgentCoordinator.IsSessionBusy(s.ID)
-			queued := a.AgentCoordinator.SummarizeQueued(s.ID)
-			c.Reply("", wire.EventAgentBusy, wire.AgentBusyPayload{SessionID: s.ID, Busy: busy}, "")
-			c.Reply("", wire.EventSummarizeQueued, wire.SummarizeQueuedPayload{SessionID: s.ID, Queued: queued}, "")
+		for i := range sessions {
+			busy := a.AgentCoordinator.IsSessionBusy(sessions[i].ID)
+			queued := a.AgentCoordinator.SummarizeQueued(sessions[i].ID)
+			sessions[i].AgentBusy, sessions[i].SummarizeQueued = &busy, &queued
 		}
 	}
+	c.Reply(msg.ID, wire.EventSessionsList, sessions, "")
 }
 
 func handleRenameSession(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) {

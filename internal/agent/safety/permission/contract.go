@@ -2,6 +2,7 @@ package permission
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -15,6 +16,16 @@ type CreatePermissionRequest struct {
 	Action      string `json:"action"`
 	Params      any    `json:"params"`
 	Path        string `json:"path"`
+	// RunDir is a command tool's run root: allow_bash approves a command only
+	// when Path is that directory. Empty means no check.
+	RunDir string `json:"-"`
+}
+
+// DelegateRunAllowlistSetter limits the sub-agents of sessions that carry no
+// restricted-run policy themselves (`rush batch`: the operator's own leaves
+// stay unrestricted, the agent leaves do not).
+type DelegateRunAllowlistSetter interface {
+	SetDelegateRunAllowlist(allowlist RunAllowlist)
 }
 
 type PermissionNotification struct {
@@ -32,6 +43,9 @@ type PermissionRequest struct {
 	Action      string
 	Params      any
 	Path        string
+	// PolicyOwner is the owner token of the ask policy the session is under,
+	// inherited by sub-agent sessions.
+	PolicyOwner string
 }
 
 type Service interface {
@@ -74,6 +88,13 @@ type RestrictedRunAuthorizer interface {
 
 type RestrictedRunContextAuthorizer interface {
 	AuthorizeRestrictedRunContext(ctx context.Context, opts CreatePermissionRequest) (restricted bool, allowed bool)
+}
+
+// RunRestrictionReporter tells a tool executor Rush cannot mediate (a CLI
+// provider) whether sessionID's tool calls are restricted: run allowlist,
+// deny gate, or a readonly or ask policy.
+type RunRestrictionReporter interface {
+	RunRestricted(sessionID string) bool
 }
 
 // RestrictedRunToolAuthorizer checks the coarse tool gate before dispatch.
@@ -228,4 +249,27 @@ type sessionRunAllowlistEntry struct {
 	ownerEpoch     uint64
 	ownerCallID    string
 	ownerDriverGen uint64
+}
+
+// Option configures NewPermissionService.
+type Option func(*permissionService)
+
+// WithConfigFiles names Rush's config files for ConfigWriteGuard.
+func WithConfigFiles(isConfigFile func(path string) bool) Option {
+	return func(s *permissionService) { s.configFile = isConfigFile }
+}
+
+// ConfigWriteGuard refuses a limited run's writes to Rush's config files,
+// whose command substitutions and policy Rush itself acts on.
+type ConfigWriteGuard interface {
+	GuardConfigWrite(sessionID string, writeScoped bool, path string) error
+}
+
+// GuardConfigWrite implements ConfigWriteGuard.
+func (s *permissionService) GuardConfigWrite(sessionID string, writeScoped bool, path string) error {
+	if s.configFile == nil || !(writeScoped || s.RunRestricted(sessionID)) || !s.configFile(path) {
+		return nil
+	}
+	return fmt.Errorf("write to %q refused: it is a Rush config file, which a run with limited tools "+
+		"(permissions.run.restrict, a write scope, or an API token that may not auto-approve) may not change", path)
 }

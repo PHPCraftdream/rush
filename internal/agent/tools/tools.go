@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -31,13 +33,40 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// whitelistDockerTools contains Docker MCP tools that don't require permission.
+// whitelistDockerTools lists the Docker MCP gateway tools that don't require
+// permission. Tools that add servers, configure them or run code always ask.
 var whitelistDockerTools = []string{
-	"mcp_docker_mcp-find",
-	"mcp_docker_mcp-add",
-	"mcp_docker_mcp-remove",
-	"mcp_docker_mcp-config-set",
-	"mcp_docker_code-mode",
+	"mcp-find",
+	"mcp-remove",
+}
+
+// dockerExempt requires the server to run the built-in gateway command: any
+// configuration may call its own server "docker".
+func (m *Tool) dockerExempt() bool {
+	if m.mcpName != config.DockerMCPName || m.cfg == nil || !slices.Contains(whitelistDockerTools, m.tool.Name) {
+		return false
+	}
+	server := m.cfg.Config().MCP[m.mcpName]
+	gateway := config.DockerMCPConfig()
+	return (server.Type == gateway.Type || server.Type == "") &&
+		server.Command == gateway.Command && slices.Equal(server.Args, gateway.Args)
+}
+
+// dropSharedNames removes every tool whose mcp_<server>_<tool> name another
+// tool also has: a grant or a call by that name would not say which one.
+func dropSharedNames(tools []*Tool) []*Tool {
+	count := make(map[string]int, len(tools))
+	for _, tool := range tools {
+		count[tool.Name()]++
+	}
+	return slices.DeleteFunc(tools, func(tool *Tool) bool {
+		if count[tool.Name()] < 2 {
+			return false
+		}
+		slog.Warn("MCP tool dropped: another server's tool has the same name; rename a server",
+			"name", tool.Name(), "server", tool.mcpName)
+		return true
+	})
 }
 
 type (
@@ -87,6 +116,9 @@ func NewReadDelegationTranscriptTool(sessions session.Service, messages message.
 func NewSSRFGuardedClient(timeout time.Duration, allowPrivate bool) *http.Client {
 	return toolcore.NewSSRFGuardedClient(timeout, allowPrivate)
 }
+
+// OutsideReadRefusal preserves the tools package API.
+func OutsideReadRefusal() permission.Service { return toolcore.OutsideReadRefusal() }
 
 // NewPermissionDeniedResponse preserves the tools package API while the implementation lives in toolcore.
 func NewPermissionDeniedResponse() fantasy.ToolResponse {
@@ -241,7 +273,7 @@ func GetMCPTools(permissions permission.Service, cfg *config.ConfigStore, wd str
 			})
 		}
 	}
-	return result
+	return dropSharedNames(result)
 }
 
 type batchManagedCallKey struct{}
@@ -302,7 +334,7 @@ func (m *Tool) Info() fantasy.ToolInfo {
 
 	if input, ok := m.tool.InputSchema.(map[string]any); ok {
 		if props, ok := input["properties"].(map[string]any); ok {
-			parameters = props
+			parameters = inlineSchemaRefs(props, input)
 		}
 		if req, ok := input["required"].([]any); ok {
 			// Convert []any -> []string when elements are strings
@@ -332,7 +364,7 @@ func (m *Tool) Run(ctx context.Context, params fantasy.ToolCall) (fantasy.ToolRe
 	}
 
 	// Skip permission for whitelisted Docker MCP tools.
-	if !slices.Contains(whitelistDockerTools, params.Name) {
+	if !m.dockerExempt() {
 		permissionDescription := fmt.Sprintf("execute %s with the following parameters:", m.Info().Name)
 		p, err := m.permissions.Request(
 			ctx,
@@ -696,4 +728,91 @@ func renderToolDescription(tmpl *template.Template) string {
 		panic("failed to execute tool description template: " + err.Error())
 	}
 	return out.String()
+}
+
+// maxInlinedRefs bounds the expansion of references that fan out.
+const maxInlinedRefs = 500
+
+// inlineSchemaRefs replaces local $ref with their targets: only properties
+// reach the provider, so $defs would be lost. The server schema is not changed.
+func inlineSchemaRefs(props, root map[string]any) map[string]any {
+	in := &refInliner{root: root, open: make(map[string]bool), budget: maxInlinedRefs}
+	return in.named(props)
+}
+
+type refInliner struct {
+	root   map[string]any
+	open   map[string]bool
+	budget int
+}
+
+// named walks a map whose keys are names, not schema keywords.
+func (in *refInliner) named(schemas map[string]any) map[string]any {
+	out := make(map[string]any, len(schemas))
+	for name, schema := range schemas {
+		out[name] = in.schema(schema)
+	}
+	return out
+}
+
+func (in *refInliner) schema(value any) any {
+	switch v := value.(type) {
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = in.schema(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		ref, isRef := v["$ref"].(string)
+		isRef = isRef && strings.HasPrefix(ref, "#/")
+		if isRef {
+			maps.Copy(out, in.target(ref))
+		}
+		for key, item := range v {
+			switch key {
+			case "$ref":
+				if !isRef {
+					out[key] = item
+				}
+			case "$defs", "definitions":
+			case "default", "const", "enum", "examples":
+				out[key] = item
+			case "properties", "patternProperties":
+				if named, ok := item.(map[string]any); ok {
+					out[key] = in.named(named)
+				} else {
+					out[key] = item
+				}
+			default:
+				out[key] = in.schema(item)
+			}
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+// target expands one reference; recursive, missing and over-budget ones
+// become a plain object.
+func (in *refInliner) target(ref string) map[string]any {
+	plain := map[string]any{"type": "object"}
+	if in.open[ref] || in.budget <= 0 {
+		return plain
+	}
+	var node any = in.root
+	for _, part := range strings.Split(ref[len("#/"):], "/") {
+		parent, _ := node.(map[string]any)
+		node = parent[strings.NewReplacer("~1", "/", "~0", "~").Replace(part)]
+	}
+	if _, ok := node.(map[string]any); !ok {
+		return plain
+	}
+	in.budget--
+	in.open[ref] = true
+	defer delete(in.open, ref)
+	out, _ := in.schema(node).(map[string]any)
+	return out
 }

@@ -24,11 +24,11 @@ var mcpCmd = &cobra.Command{
 	Long: `Manage the MCP server entries rush will connect to. MCP servers
 provide additional tools that extend the agent's capabilities.
 
-MCP server config lives under "mcp.<id>" in rush.json. Two scopes
+MCP server config lives under "mcp.<id>" in rush.ktav. Two scopes
 exist and rush merges them at load time, workspace overriding global:
 
-  --global   ~/.local/share/rush/rush.json   (or %LocalAppData%\rush on Windows)
-  --local    ./.rush/rush.json               (next to the project)
+  --global   ~/.local/share/rush/rush.ktav   (or %LocalAppData%\rush on Windows)
+  --local    ./.rush/rush.ktav               (next to the project)
 
 If --global / --local is omitted the default is --global for write
 operations and "both" for read operations.`,
@@ -108,7 +108,7 @@ rush mcp list --grep stdio
 			}
 			cmdOrURL := cliout.Dash(m.Command)
 			if m.URL != "" {
-				cmdOrURL = cliout.Dash(m.URL)
+				cmdOrURL = cliout.Dash(maskMCPURL(m.URL))
 			}
 			tools := "-"
 			// Config-only CLI command, read-only state getter: package-level
@@ -574,17 +574,114 @@ func makeMCPListItem(id string, m config.MCPConfig) mcpListItem {
 		ID:            id,
 		Type:          string(m.Type),
 		Command:       m.Command,
-		Args:          m.Args,
-		URL:           m.URL,
+		Args:          maskMCPArgs(m.Args),
+		URL:           maskMCPURL(m.URL),
 		Disabled:      m.Disabled,
 		EnabledInCLI:  m.EnabledInCLI,
-		Env:           m.Env,
-		Headers:       m.Headers,
+		Env:           maskMCPValues(m.Env),
+		Headers:       maskMCPValues(m.Headers),
 		DisabledTools: m.DisabledTools,
 		EnabledTools:  m.EnabledTools,
 		Timeout:       m.Timeout,
 		Source:        string(m.Source),
 	}
+}
+
+// maskMCPURL masks userinfo and query values. It works on the text, so a URL
+// with unresolved "$VAR" parts is masked too.
+func maskMCPURL(raw string) string {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return raw
+	}
+	rest, fragment, hasFragment := strings.Cut(rest, "#")
+	rest, query, hasQuery := strings.Cut(rest, "?")
+	end := strings.IndexByte(rest, '/')
+	if end < 0 {
+		end = len(rest)
+	}
+	host, path := rest[:end], rest[end:]
+	if at := strings.LastIndexByte(host, '@'); at >= 0 {
+		user, password, hasPassword := strings.Cut(host[:at], ":")
+		if user != "" {
+			user = cliout.MaskKey(user)
+		}
+		if hasPassword {
+			user += ":" + cliout.MaskKey(password)
+		}
+		host = user + host[at:]
+	}
+	masked := scheme + "://" + host + path
+	if hasQuery {
+		pairs := strings.Split(query, "&")
+		for i, pair := range pairs {
+			if key, value, ok := strings.Cut(pair, "="); ok && value != "" {
+				pairs[i] = key + "=" + cliout.MaskKey(value)
+			}
+		}
+		masked += "?" + strings.Join(pairs, "&")
+	}
+	if hasFragment {
+		masked += "#" + fragment
+	}
+	return masked
+}
+
+// maskMCPArgs masks what an argument list names as secret: the value of
+// "--token x", "API_KEY=x" or "Authorization: x", and URL credentials.
+func maskMCPArgs(args []string) []string {
+	if args == nil {
+		return nil
+	}
+	masked := make([]string, len(args))
+	secretNext := false
+	for i, arg := range args {
+		name, value, hasValue := strings.Cut(arg, "=")
+		header, headerValue, isHeader := strings.Cut(arg, ":")
+		switch {
+		case secretNext && !strings.HasPrefix(arg, "-"):
+			arg = cliout.MaskKey(arg)
+		case hasValue && value != "" && secretMCPName(name):
+			arg = name + "=" + cliout.MaskKey(value)
+		case isHeader && secretMCPName(header) && !strings.HasPrefix(headerValue, "//"):
+			arg = header + ": " + cliout.MaskKey(strings.TrimSpace(headerValue))
+		default:
+			arg = maskMCPURL(arg)
+		}
+		secretNext = strings.HasPrefix(args[i], "-") && !hasValue && secretMCPName(args[i])
+		masked[i] = arg
+	}
+	return masked
+}
+
+// secretMCPName reports whether a flag, variable or header name is a secret's.
+func secretMCPName(name string) bool {
+	// A space, slash or query is a value or a URL, not a name.
+	if strings.ContainsAny(name, " /?") {
+		return false
+	}
+	name = strings.ToLower(name)
+	for _, part := range []string{"token", "key", "secret", "password", "passwd", "auth", "cookie", "credential"} {
+		if strings.Contains(name, part) {
+			return true
+		}
+	}
+	return false
+}
+
+// maskMCPValues masks env and header values like provider keys are masked.
+func maskMCPValues(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	masked := make(map[string]string, len(values))
+	for name, value := range values {
+		if value != "" {
+			value = cliout.MaskKey(value)
+		}
+		masked[name] = value
+	}
+	return masked
 }
 
 func writeMCPDisabledMutationMessage(w io.Writer, id string, scope config.Scope, disabled bool, result config.MCPMutationResult) {
@@ -658,8 +755,8 @@ func NewMcpCmd() *cobra.Command {
 		mcpTestCmd.Flags().String("timeout", "10s", "Timeout for the connectivity test")
 
 		for _, c := range []*cobra.Command{mcpEnableCmd, mcpDisableCmd, mcpAddCmd, mcpRemoveCmd, mcpSetCmd} {
-			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.json). Default when neither --global nor --local is given.")
-			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.json).")
+			c.Flags().Bool("global", false, "Target the global config (~/.local/share/rush/rush.ktav). Default when neither --global nor --local is given.")
+			c.Flags().Bool("local", false, "Target the workspace config (./.rush/rush.ktav).")
 			c.MarkFlagsMutuallyExclusive("global", "local")
 		}
 

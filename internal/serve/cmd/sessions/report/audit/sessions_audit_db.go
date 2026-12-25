@@ -13,6 +13,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 )
 
@@ -78,7 +79,22 @@ func auditDataDir(ctx context.Context, dataDir string, args []string, all bool, 
 		return report, fmt.Errorf("stat %s: %w", dbPath, err)
 	}
 
-	db, err := openAuditRO(dbPath)
+	var result auditDBReport
+	err := auditReadStable(dbPath, func(immutable bool) (err error) {
+		result, err = auditReadStore(ctx, report, immutable, args, all, since)
+		return err
+	})
+	return result, err
+}
+
+// auditReadStore opens the store of report and fills the report from it.
+func auditReadStore(ctx context.Context, report auditDBReport, immutable bool, args []string, all bool, since time.Duration) (auditDBReport, error) {
+	dataDir, dbPath := report.DataDir, report.DBPath
+	open := openAuditRO
+	if immutable {
+		open = func(path string) (*sql.DB, error) { return sessobs.OpenImmutable(ctx, path) }
+	}
+	db, err := open(dbPath)
 	if err != nil {
 		return report, fmt.Errorf("open %s read-only: %w", dbPath, err)
 	}
@@ -279,10 +295,10 @@ func auditMatchSessions(ctx context.Context, db *sql.DB, args []string, all bool
 	const query = `SELECT id, title, created_at, updated_at, message_count FROM sessions`
 	if all {
 		return auditQuerySessions(ctx, db,
-			query+auditRecentSessionsFilter(since)+" ORDER BY updated_at DESC", auditSinceParams(since))
+			query+auditRecentSessionsFilter(since)+" ORDER BY updated_at DESC, id", auditSinceParams(since))
 	}
 	return auditQuerySessions(ctx, db,
-		query+" WHERE id = ? OR id LIKE ? || '%' ORDER BY updated_at DESC", []any{args[0], args[0]})
+		query+" WHERE id = ? OR id LIKE ? || '%' ORDER BY updated_at DESC, id", []any{args[0], args[0]})
 }
 
 // auditPickSessions resolves the matches of every database. A single match is

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -35,8 +36,10 @@ type OutFiles struct {
 	prevStderr       *os.File
 	outW, errW       *os.File
 	outDone, errDone chan struct{}
-	// Written only by the respective pump goroutine; read only after
-	// its done channel closes.
+	// mu guards sealed and the fields below: Finish may give up on a pump
+	// that is still running.
+	mu          sync.Mutex
+	sealed      bool // Finish took its snapshot; pumps leave the files alone.
 	outBytes    int64
 	outWriteErr error
 	errWriteErr error
@@ -274,6 +277,7 @@ func (o *OutFiles) Start() error {
 		}
 	}
 
+	o.sealed = false
 	o.errTail = nil
 	if o.errPath != "" || o.outPath != "" {
 		o.errTail = newTailBuffer(outFileEnvelopeTailCapBytes)
@@ -312,11 +316,12 @@ func (o *OutFiles) Start() error {
 	return nil
 }
 
-// pump copies everything read from r into the original stream, the
-// destination file (when non-nil), and the tail buffer (when non-nil),
+// pump copies everything read from r into the destination file (when
+// non-nil), the tail buffer (when non-nil) and the original stream,
 // counting bytes written to dst and recording its first write error.
-// Runs on its own goroutine and is the only writer of the fields its
-// caller passes pointers to.
+// The file goes first: a stalled console must not keep data out of it.
+// Runs on its own goroutine; the fields its caller passes pointers to are
+// written under o.mu.
 func (o *OutFiles) pump(r, orig, dst *os.File, tail *tailBuffer, done chan struct{},
 	counter *int64, firstErr *error,
 ) {
@@ -327,20 +332,24 @@ func (o *OutFiles) pump(r, orig, dst *os.File, tail *tailBuffer, done chan struc
 		n, err := r.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
+			o.mu.Lock()
+			if !o.sealed {
+				if dst != nil {
+					_, werr := dst.Write(chunk)
+					if werr != nil && *firstErr == nil {
+						*firstErr = werr
+					}
+					if werr == nil && counter != nil {
+						*counter += int64(n)
+					}
+				}
+				if tail != nil {
+					tail.Write(chunk)
+				}
+			}
+			o.mu.Unlock()
 			if orig != nil {
 				_, _ = orig.Write(chunk)
-			}
-			if dst != nil {
-				_, werr := dst.Write(chunk)
-				if werr != nil && *firstErr == nil {
-					*firstErr = werr
-				}
-				if werr == nil && counter != nil {
-					*counter += int64(n)
-				}
-			}
-			if tail != nil {
-				tail.Write(chunk)
 			}
 		}
 		if err != nil {
@@ -395,11 +404,19 @@ func (o *OutFiles) Finish(sessionID, reason string, code int, codeKnown bool) {
 			fmt.Fprintf(os.Stderr, "warning: --out/--err mirror pump for %s did not exit within %s\n", pump.name, streamMirrorStopTimeout)
 		}
 	}
-	if o.outWriteErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: writing --out mirror file %s: %v\n", o.outPath, o.outWriteErr)
+	o.mu.Lock()
+	o.sealed = true
+	outBytes, outWriteErr, errWriteErr := o.outBytes, o.outWriteErr, o.errWriteErr
+	tail := ""
+	if o.errTail != nil {
+		tail = string(o.errTail.Bytes())
 	}
-	if o.errWriteErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: writing --err mirror file %s: %v\n", o.errPath, o.errWriteErr)
+	o.mu.Unlock()
+	if outWriteErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: writing --out mirror file %s: %v\n", o.outPath, outWriteErr)
+	}
+	if errWriteErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: writing --err mirror file %s: %v\n", o.errPath, errWriteErr)
 	}
 	if o.outFile != nil {
 		if err := o.outFile.Close(); err != nil {
@@ -414,11 +431,7 @@ func (o *OutFiles) Finish(sessionID, reason string, code int, codeKnown bool) {
 		o.errFile = nil
 	}
 	// Empty stdout: replace the out file with a synthesized envelope.
-	if o.outPath != "" && o.outBytes == 0 {
-		tail := ""
-		if o.errTail != nil {
-			tail = string(o.errTail.Bytes())
-		}
+	if o.outPath != "" && outBytes == 0 {
 		if reason == "" {
 			reason = "no_output"
 		}

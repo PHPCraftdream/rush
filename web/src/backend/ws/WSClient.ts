@@ -1,5 +1,6 @@
 import type { WSMessage } from "../../domain/types";
 import { connectionCarburetor } from "../../state/link/connection";
+import { DeliveryWatch } from "./DeliveryWatch";
 
 type Handler = (msg: WSMessage) => void;
 
@@ -18,6 +19,7 @@ export class WSClient {
   private closed = false;
   /** Frames accepted by sendQueued while the socket was down, waiting for the next connect (FIFO). */
   private outbox: WSMessage[] = [];
+  private delivery = new DeliveryWatch();
 
   /** Opens the socket and keeps reconnecting until disconnect() or disableReconnect(). */
   public connect(): void {
@@ -43,6 +45,7 @@ export class WSClient {
     sock.onmessage = (ev: MessageEvent<string>) => {
       try {
         const msg: WSMessage = JSON.parse(ev.data);
+        this.delivery.observe(msg);
         this.emit(msg.type, msg);
         this.emit("*", msg);
       } catch {
@@ -50,21 +53,43 @@ export class WSClient {
       }
     };
 
-    sock.onclose = () => {
-      if (this.socket !== sock) return; // a superseded socket must not touch client state
-      this.socket = null;
-      this.emit("_disconnected", { type: "_disconnected" });
-      if (!this.closed) {
-        this.reconnectTimer = setTimeout(() => {
-          this.reconnectDelay = Math.min(this.reconnectDelay * 2, 30000);
-          this.dial();
-        }, this.reconnectDelay);
-      }
-    };
+    sock.onclose = () => this.drop(sock);
 
     sock.onerror = () => {
       sock.close();
     };
+  }
+
+  /**
+   * Handles the loss of a socket and schedules the reconnect.
+   *
+   * @param sock - the lost socket
+   */
+  private drop(sock: WebSocket): void {
+    if (this.socket !== sock) return; // a superseded socket must not touch client state
+    this.socket = null;
+    this.delivery.failAll();
+    this.emit("_disconnected", { type: "_disconnected" });
+    if (!this.closed) {
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectDelay = Math.min(this.reconnectDelay * 2, 30000);
+        this.dial();
+      }, this.reconnectDelay);
+    }
+  }
+
+  /**
+   * Gives up on a socket that stopped answering. Closing a dead link can take
+   * long, so the loss is handled without waiting for onclose.
+   *
+   * @param sock - the silent socket
+   */
+  private abandon(sock: WebSocket): void {
+    if (this.socket !== sock) return;
+    sock.onclose = null;
+    sock.onmessage = null;
+    sock.close();
+    this.drop(sock);
   }
 
   /** Closes the socket and cancels any pending reconnect. */
@@ -79,6 +104,7 @@ export class WSClient {
       this.socket.close();
     }
     this.socket = null;
+    this.delivery.failAll();
   }
 
   /**
@@ -113,15 +139,34 @@ export class WSClient {
   public send<T>(type: string, payload?: T, id?: string): boolean {
     const sock = this.socket;
     if (!sock || sock.readyState !== WebSocket.OPEN) return false;
-    const msg: WSMessage<T> = { type, payload, id };
+    const watched = this.delivery.idFor(type, id);
+    const frame = JSON.stringify({ type, payload, id: watched ?? id });
     try {
-      sock.send(JSON.stringify(msg));
-      return true;
+      sock.send(frame);
     } catch {
       // Browsers throw InvalidStateError if the socket closed between the
       // readyState check above and this call; report the frame as not sent
       // so callers can queue it or keep their draft.
       return false;
+    }
+    if (watched) this.confirm(sock, watched, payload as Record<string, unknown>, frame.length);
+    return true;
+  }
+
+  /**
+   * Asks the server to prove it read the frame just written.
+   *
+   * @param sock - the socket it went out on
+   * @param id - the frame id
+   * @param payload - the frame payload
+   * @param size - serialized frame length
+   */
+  private confirm(sock: WebSocket, id: string, payload: Record<string, unknown>, size: number): void {
+    this.delivery.track(id, payload, size, () => this.abandon(sock));
+    try {
+      sock.send(JSON.stringify({ type: "ping", id }));
+    } catch {
+      // The close handler reports the frame as unconfirmed.
     }
   }
 

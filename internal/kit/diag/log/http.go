@@ -192,7 +192,8 @@ func redactURLQuery(rawQuery string) string {
 			continue
 		}
 		switch strings.ToLower(decodedKey) {
-		case "key", "api_key", "token", "access_token", "signature", "sig", "secret", "password":
+		case "key", "api_key", "token", "access_token", "signature", "sig", "secret", "password",
+			"client_secret", "refresh_token", "id_token", "code", "code_verifier":
 			parts[i] = key + "=%5BREDACTED%5D"
 		}
 	}
@@ -252,10 +253,14 @@ func (h *HTTPRoundTripLogger) RoundTrip(req *http.Request) (*http.Response, erro
 		if len(preview) >= maxBodyPreview {
 			truncated = " …(truncated)"
 		}
+		body := redactBodySecrets(prettyBody(preview))
+		if strings.HasPrefix(req.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+			body = redactURLQuery(string(preview))
+		}
 		slog.Debug("HTTP Request",
 			"method", req.Method,
 			"url", redactRequestURL(req.URL),
-			"body", redactBodySecrets(prettyBody(preview))+truncated,
+			"body", body+truncated,
 		)
 	} else if debugEnabled {
 		slog.Debug("HTTP Request", "method", req.Method, "url", redactRequestURL(req.URL))
@@ -550,7 +555,8 @@ func formatHeaders(headers http.Header) map[string][]string {
 		if strings.Contains(lowerKey, "authorization") ||
 			strings.Contains(lowerKey, "api-key") ||
 			strings.Contains(lowerKey, "token") ||
-			strings.Contains(lowerKey, "secret") {
+			strings.Contains(lowerKey, "secret") ||
+			strings.Contains(lowerKey, "cookie") {
 			filtered[key] = []string{"[REDACTED]"}
 		} else {
 			filtered[key] = values

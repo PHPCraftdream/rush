@@ -314,14 +314,15 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener, onReady fun
 		// listeners); the composer's OnIncoming closure keeps the dispatch
 		// switch in package server until S5/L5.
 		ws := hub.NewGate(hub.GateOptions{
-			Hub:         s.hub,
-			Ctx:         runCtx,
-			CheckOrigin: s.checkOrigin,
-			UIAuth:      s.uiAuth,
-			AllowAdmin:  s.policy.AllowAdmin,
-			OnIncoming:  func(ctx context.Context, c *Client, raw []byte) { handleIncoming(ctx, s, c, raw) },
-			BeforeWrite: beforeClientWrite,
-			Workers:     &s.wsWorkers,
+			Hub:              s.hub,
+			Ctx:              runCtx,
+			CheckOrigin:      s.checkOrigin,
+			UIAuth:           s.uiAuth,
+			AllowAdmin:       s.policy.AllowAdmin,
+			AllowAutoApprove: s.policy.AllowAutoApprove,
+			OnIncoming:       func(ctx context.Context, c *Client, raw []byte) { handleIncoming(ctx, s, c, raw) },
+			BeforeWrite:      beforeClientWrite,
+			Workers:          &s.wsWorkers,
 		})
 		if !s.uiAuth {
 			gated := ws
@@ -360,7 +361,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener, onReady fun
 	}
 	if s.policyHasSurface(SurfaceUI) {
 		if s.static != nil {
-			mux.Handle("/", spaHandler(s.static))
+			mux.Handle("/", uiSecurityHeaders(spaHandler(s.static)))
 		} else {
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, "http://localhost:3000"+r.RequestURI, http.StatusTemporaryRedirect)
@@ -524,6 +525,23 @@ func listenerHost(addr net.Addr) string {
 	return host
 }
 
+// uiContentSecurityPolicy allows only the embedded bundle; React and the
+// highlighter need inline styles, attachment previews need data: and blob:.
+const uiContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; " +
+	"form-action 'self'; frame-ancestors 'none'"
+
+func uiSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := w.Header()
+		header.Set("Content-Security-Policy", uiContentSecurityPolicy)
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // spaHandler serves static files and falls back to index.html for any path
 // that doesn't match a real file (needed for client-side routing).
 func spaHandler(fsys fs.FS) http.Handler {
@@ -606,6 +624,11 @@ func newServeAPI(policy ListenerPolicy, app *appPkg.App, store *config.APITokenS
 		}
 	}
 	routes, eventLog, runRegistry := serveAPIRoutes(app, broker, policy.AllowAutoApprove)
+	if broker != nil && eventLog != nil {
+		broker.SetEmitter(func(event apiPermissionEvent) {
+			eventLog.Publish(event.StreamSessionID, event.Type, event.Request)
+		})
+	}
 	public, protected := NewAPIHandlerSplit(routes)
 	limits := policy.Limits
 	rps, burst := limits.RPS, limits.Burst
