@@ -29,6 +29,8 @@ type CLISessionEntry struct {
 	CLISessionID string
 	Messages     int
 	HistoryHash  uint64
+	// CostUSD is the spend the session restores on resume.
+	CostUSD float64
 }
 
 // CLISpec aliases the spec type from clipspec; the stream cluster touches it

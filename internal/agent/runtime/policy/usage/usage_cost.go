@@ -9,6 +9,7 @@ import (
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openrouter"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
@@ -52,7 +53,12 @@ func WarnIfUnpriced(model agentcall.Model, usage fantasy.Usage, overrideCost *fl
 		"provider", provider, "model", id)
 }
 
+// OpenrouterCost is the cost the provider itself reported for a step:
+// OpenRouter's, or a CLI's.
 func OpenrouterCost(metadata fantasy.ProviderMetadata) *float64 {
+	if usd, ok := clipspec.ReportedCostUSD(metadata); ok {
+		return &usd
+	}
 	openrouterMetadata, ok := metadata[openrouter.Name]
 	if !ok {
 		return nil
