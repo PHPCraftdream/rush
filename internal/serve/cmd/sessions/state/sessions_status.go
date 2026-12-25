@@ -203,38 +203,23 @@ func sessionsStatusCmdRun(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	obs, err := sessobs.Open(cmd.Context(), dataDir)
-	if err != nil {
-		return err
-	}
-	defer obs.Close()
-	a := obs.App
-
 	asJSON, err := cmd.Flags().GetBool("json")
 	if err != nil {
 		return err
 	}
-	sess, sessErr := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
-	if sessErr != nil {
-		// Fallback: search the other stores read-only (selected-store output is unchanged).
-		hit, probes, ferr := sessobs.FindSessionInStores(cmd.Context(), cwd, cmd, sessobs.StoreFlag(cmd), args[0])
-		if ferr != nil {
-			return ferr
-		}
-		if hit == nil {
-			return sessobs.NotFoundAcrossStores(args[0], sessErr, probes)
-		}
-		defer hit.Observer.Close()
+	// Nothing is printed inside the read: it may run more than once.
+	var rep sessionStatusReport
+	err = sessobs.ReadSession(cmd.Context(), cwd, cmd, dataDir, args[0], func(label string) {
+		// Selected-store output is unchanged.
 		if asJSON {
-			fmt.Fprintln(os.Stderr, "found in store", hit.Label)
+			fmt.Fprintln(os.Stderr, "found in store", label)
 		} else {
-			fmt.Fprintln(os.Stdout, "found in store", hit.Label)
+			fmt.Fprintln(os.Stdout, "found in store", label)
 		}
-		_ = obs.Close()
-		obs, a, dataDir, sess = hit.Observer, hit.Observer.App, hit.Observer.DataDir, hit.Session
-	}
-
-	rep, err := sessionsStatusSnapshotObserved(cmd.Context(), a, dataDir, sess.ID, time.Now(), obs)
+	}, func(obs *sessobs.Observer, sess coresession.Session) (err error) {
+		rep, err = sessionsStatusSnapshotObserved(cmd.Context(), obs.App, obs.DataDir, sess.ID, time.Now(), obs)
+		return err
+	})
 	if err != nil {
 		return err
 	}

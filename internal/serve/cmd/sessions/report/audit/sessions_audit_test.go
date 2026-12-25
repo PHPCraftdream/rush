@@ -155,7 +155,7 @@ func auditDirNames(t *testing.T, dir string) []string {
 // pass merely left open, and the output must still contain the seeded session
 // (otherwise an empty run would pass vacuously).
 //
-// Revert-check: `immutable := false` in auditReadStable.
+// Revert-check: `immutable := false` in sessobs.ReadStable.
 func TestSessionsAudit_IsStrictlyReadOnly(t *testing.T) {
 	isolateConfigEnvForTests(t)
 
@@ -257,37 +257,6 @@ func seedAuditWALFixtureDB(t *testing.T, dataDir string) string {
 		t.Skipf("could not preserve a pending WAL on %s (%v); the sidecar-blocking mechanism is platform-specific", runtime.GOOS, err)
 	}
 	return dbPath
-}
-
-// TestAuditReadStable_RereadsWhenAWriterArrives: an immutable read ignores the
-// WAL, so one that a writer overlapped is repeated as an ordinary read.
-//
-// Revert-check: `return err` unconditionally after read in auditReadStable.
-func TestAuditReadStable_RereadsWhenAWriterArrives(t *testing.T) {
-	t.Parallel()
-
-	dbPath := seedAuditFixtureDB(t, t.TempDir())
-	var writer *sql.DB
-	t.Cleanup(func() {
-		if writer != nil {
-			_ = writer.Close()
-		}
-	})
-
-	var modes []bool
-	require.NoError(t, auditReadStable(dbPath, func(immutable bool) error {
-		modes = append(modes, immutable)
-		if writer != nil {
-			return nil
-		}
-		var err error
-		if writer, err = sql.Open("sqlite", dbPath); err != nil {
-			return err
-		}
-		_, err = writer.ExecContext(context.Background(), `UPDATE sessions SET title = 'renamed'`)
-		return err
-	}))
-	require.Equal(t, []bool{true, false}, modes)
 }
 
 // TestSessionsAudit_EqualTimesAreOrderedByID: updated_at has one-second

@@ -98,7 +98,8 @@ func sessionsWatchCmdRun(cmd *cobra.Command, args []string) error {
 	// pick (the data-directory resolution below honors --data-dir / a
 	// configured data_directory), opened mode=ro — no writer-init/migrate
 	// lock, no migration, no recovery. A missing/incompatible/locked store
-	// reports unavailable instead of being created.
+	// reports unavailable instead of being created. The long-lived handle
+	// may create -wal and -shm beside a cleanly closed WAL database.
 	dataDir, err := sessobs.ResolveDataDirFrom(cwd, cmd)
 	if err != nil {
 		return err
