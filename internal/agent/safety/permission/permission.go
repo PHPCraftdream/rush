@@ -244,7 +244,13 @@ func (s *permissionService) Deny(permission PermissionRequest) {
 
 func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRequest) (bool, error) {
 	denied := s.SessionDenied(opts.SessionID)
-	active, allowed := s.SessionPolicyDecision(opts.SessionID, opts.ToolName, opts.Action)
+	policy, hasPolicy := s.sessionPolicy(opts.SessionID)
+	active, allowed := policy.decide(hasPolicy, opts.ToolName, opts.Action)
+	// A live ask policy sends the call to its recipient, not to auto-approve.
+	policyOwner := ""
+	if hasPolicy && policy.mode == sessionPolicyAsk {
+		policyOwner = policy.owner
+	}
 
 	// Preserve the legacy no-gate ordering: the pre-gate returns without
 	// publishing the hook-approval notification when both shortcuts apply.
@@ -329,11 +335,13 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 			})
 			return false, nil
 		}
-		s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
-			ToolCallID: opts.ToolCallID,
-			Granted:    true,
-		})
-		return true, nil
+		if policyOwner == "" {
+			s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
+				ToolCallID: opts.ToolCallID,
+				Granted:    true,
+			})
+			return true, nil
+		}
 	}
 
 	dir := opts.Path
@@ -356,7 +364,7 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 		Description: opts.Description,
 		Action:      opts.Action,
 		Params:      opts.Params,
-		PolicyOwner: s.askOwner(opts.SessionID),
+		PolicyOwner: policyOwner,
 	}
 
 	// Fork patch (concurrency): query the persistent-grant table directly
@@ -411,8 +419,9 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 
 // preGateAllows is the shared fast path used by Request and by central
 // dispatch authorization. These grants intentionally precede run.allowlist.
+// The configured allow list holds under an ask policy too; skip does not.
 func (s *permissionService) preGateAllows(opts CreatePermissionRequest) bool {
-	if s.skip.Load() {
+	if s.skip.Load() && !s.asking(opts.SessionID) {
 		return true
 	}
 	commandKey := opts.ToolName + ":" + opts.Action
