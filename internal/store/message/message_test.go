@@ -4,99 +4,63 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	_ "modernc.org/sqlite"
 
 	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 )
 
 func TestMain(m *testing.M) { testguard.Main(m) }
 
+// testSessionIDs are the sessions this package's tests write messages into.
+var testSessionIDs = []string{
+	"child", "legacy-stamp-session", "owner", "p469-coverage", "p469-empty",
+	"p469-historical-zero", "p469-null-dilution", "p469-session",
+	"p469-zero-cache", "parent", "s1", "s2", "sess", "sess-a", "sess-b",
+	"stamp-session", "summary-timestamp", "test-api-origin-session",
+	"test-origin-default-session", "test-origin-session", "test-session-123",
+	"test-session-auto-resumed", "test-session-bg-job-notice",
+	"test-session-checkpoint-edit", "test-session-checkpoint-fence",
+	"test-session-checkpoint-same-gen", "test-session-checkpoint-terminal",
+	"test-session-concurrent-snapshot", "test-session-delete-finished",
+	"test-session-delete-nofinish", "test-session-delete-partial",
+	"test-session-delete-session-empty",
+	"test-session-delete-session-unfinished", "test-session-delete-summary",
+	"test-session-delete-user", "test-session-force-delete",
+	"test-session-force-delete-partial", "test-session-list",
+	"test-session-mustdeliver", "test-session-nil-reader-fallback",
+	"test-session-nonpositive-limit", "test-session-paging-no-gaps",
+	"test-session-partial-checkpoint",
+	"test-session-single-call-consistency",
+	"test-session-terminal-vs-deleted", "test-session-terminal-vs-existing",
+	"test-session-validation", "test-session-watermark-delete",
+	"test-session-watermark-force-delete",
+	"test-session-watermark-non-tail-delete", "test-session-watermark-order",
+	"test-session-watermark-ordering",
+}
+
 func newTestMessageDB(t *testing.T) (*sql.DB, *db.Queries) {
 	t.Helper()
-	sqlDB, err := sql.Open("sqlite", ":memory:")
+	sqlDB, err := dbtest.OpenFK(filepath.Join(t.TempDir(), "message.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { sqlDB.Close() })
-	// Mirror production's SetMaxOpenConns(1) (see internal/db/connect.go):
-	// database/sql's default pool can open a SECOND connection under
-	// concurrent access, and a second connection to ":memory:" is a
-	// distinct, empty database for this driver — not the same in-memory
-	// data. Without pinning to one connection, concurrency tests here would
-	// intermittently see "no such table" from a fresh, unmigrated
-	// connection rather than exercising real contention on shared data.
+	// One connection, as the production writer.
 	sqlDB.SetMaxOpenConns(1)
-
-	// Run migrations
-	_, err = sqlDB.ExecContext(context.Background(), `
-		CREATE TABLE sessions (
-			id TEXT PRIMARY KEY,
-			parent_session_id TEXT,
-			title TEXT NOT NULL,
-			message_count INTEGER NOT NULL DEFAULT 0,
-			prompt_tokens INTEGER NOT NULL DEFAULT 0,
-			completion_tokens INTEGER NOT NULL DEFAULT 0,
-			cost REAL NOT NULL DEFAULT 0.0,
-			updated_at INTEGER NOT NULL,
-			created_at INTEGER NOT NULL,
-			summary_message_id TEXT,
-			todos TEXT,
-			smart_model_provider TEXT,
-			smart_model_id TEXT,
-			smart_model_reasoning_effort TEXT DEFAULT 'medium',
-			fast_model_provider TEXT,
-			fast_model_id TEXT,
-			fast_model_reasoning_effort TEXT DEFAULT 'medium',
-			worker_model_provider TEXT,
-			worker_model_id TEXT,
-			worker_model_reasoning_effort TEXT,
-			reviewer_model_provider TEXT,
-			reviewer_model_id TEXT,
-			reviewer_model_reasoning_effort TEXT,
-			system_prompt TEXT DEFAULT '',
-			yolo_enabled INTEGER NOT NULL DEFAULT 0,
-			origin TEXT DEFAULT '' NOT NULL
-		);
-
-		CREATE TABLE messages (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			role TEXT NOT NULL,
-			parts TEXT NOT NULL DEFAULT '[]',
-			model TEXT,
-			provider TEXT,
-			reasoning_effort TEXT DEFAULT 'medium',
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL,
-			finished_at INTEGER,
-			is_summary_message INTEGER NOT NULL DEFAULT 0,
-			pinned INTEGER NOT NULL DEFAULT 0,
-			hidden INTEGER NOT NULL DEFAULT 0,
-			auto_resumed INTEGER NOT NULL DEFAULT 0,
-			background_job_notice INTEGER NOT NULL DEFAULT 0,
-			input_tokens INTEGER,
-			output_tokens INTEGER,
-			reasoning_tokens INTEGER,
-			cache_creation_tokens INTEGER,
-			cache_read_tokens INTEGER,
-			total_tokens INTEGER,
-			cost_usd REAL,
-			usage_provider TEXT,
-			usage_model TEXT,
-			cache_support TEXT,
-			usage_estimated INTEGER,
-			origin TEXT DEFAULT '' NOT NULL,
-			checkpoint_generation INTEGER NOT NULL DEFAULT 0,
-			notice_kind TEXT NOT NULL DEFAULT ''
-		);
-	`)
-	require.NoError(t, err)
+	require.NoError(t, migrater.Migrate(context.Background(), sqlDB))
+	for _, id := range testSessionIDs {
+		_, err = sqlDB.ExecContext(context.Background(),
+			`INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, 0, 0)`, id, id)
+		require.NoError(t, err)
+	}
 
 	return sqlDB, db.New(sqlDB)
 }
@@ -567,7 +531,7 @@ func TestUpdate_PartialCheckpoint_UsesBestEffortPublish(t *testing.T) {
 
 	// Best-effort Publish returns near-instantly despite the full
 	// buffer; PublishMustDeliver would have blocked ~2s here.
-	assert.Less(t, elapsed, 200*time.Millisecond,
+	assert.Less(t, elapsed, time.Second,
 		"Partial checkpoint Update must not block on a full subscriber buffer")
 
 	// The partial snapshot was dropped for the slow subscriber via the

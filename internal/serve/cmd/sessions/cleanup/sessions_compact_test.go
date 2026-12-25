@@ -201,7 +201,7 @@ func TestSessionsCompactCmdRun_JSONFieldsConsistent(t *testing.T) {
 	require.Greater(t, result.ReclaimedBytes, int64(0))
 	require.Equal(t, result.BeforeBytes-result.AfterBytes, result.ReclaimedBytes,
 		"before - after must equal reclaimed")
-	require.Equal(t, result.BeforeFree, result.BeforeFree, "free field present")
+	require.Less(t, result.AfterFree, result.BeforeFree, "compaction must release freelist bytes")
 	require.Less(t, result.AfterBytes, result.BeforeBytes)
 }
 
