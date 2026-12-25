@@ -264,3 +264,62 @@ func TestMCPWritesUnderSettingsLockGrantNothing(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, pendingFields(p.pending(t)), "mcp.ui")
 }
+
+// Fails if RevokeProjectCommands in consent.go drops the delete call; the
+// other project's half fails if it clears record.Projects instead.
+func TestRevokeWithholdsOnlyThisProject(t *testing.T) {
+	p := newConsentProject(t)
+	other := consentProject{root: filepath.Join(filepath.Dir(p.root), "other")}
+	other.dataDir = filepath.Join(other.root, ".rush")
+	other.writeConfig(t, "echo other")
+
+	removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Zero(t, removed, "nothing was approved")
+
+	all := len(p.pending(t))
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
+	require.NoError(t, config.ApproveProjectCommands(other.root, other.dataDir, other.pending(t)))
+
+	removed, err = config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Equal(t, all, removed)
+	require.Len(t, p.pending(t), all)
+	require.Empty(t, p.load(t).Config().Hooks["PreToolUse"])
+	require.Empty(t, other.pending(t))
+}
+
+// Fails if RevokeProjectCommands drops the CheckGrantPassword call.
+func TestRevokeUnderSettingsLockNeedsPassword(t *testing.T) {
+	p := newConsentProject(t)
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
+	lockSettings(t, filepath.Join(filepath.Dir(p.root), "global-data", "rush.json"), "pw")
+
+	_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.ErrorIs(t, err, config.ErrSettingsLocked)
+	require.ErrorContains(t, err, "--password")
+	config.SetProcessPassword("wrong")
+	_, err = config.RevokeProjectCommands(p.root, p.dataDir)
+	require.ErrorIs(t, err, config.ErrWrongPassword)
+	require.Empty(t, p.pending(t))
+
+	config.SetProcessPassword("pw")
+	removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Positive(t, removed)
+	require.NotEmpty(t, p.pending(t))
+}
+
+// Fails if updateConsentRecord ignores the readConsentRecord error.
+func TestRevokeLeavesDamagedRecordAlone(t *testing.T) {
+	p := newConsentProject(t)
+	record := filepath.Join(filepath.Dir(p.root), "global-data", "project-consent.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(record), 0o700))
+	require.NoError(t, os.WriteFile(record, []byte("{damaged"), 0o600))
+
+	_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.ErrorContains(t, err, "project-consent.json")
+	data, err := os.ReadFile(record)
+	require.NoError(t, err)
+	require.Equal(t, "{damaged", string(data))
+}

@@ -1976,12 +1976,18 @@ global provider does not. None of them takes effect until you allow it:
 ```bash
 rush trust                        # review and allow, on a terminal
 rush trust --yes --cwd ./project  # in scripts, after you reviewed the files
+rush trust --revoke               # take the consent back
 ```
+
+`rush trust --revoke` drops every approval of the current project (and of its
+linked worktrees), not of other projects. A rush process that is already running
+keeps what it loaded; restart it.
 
 While settings are locked (see [Protecting settings](#protecting-settings)),
 allowing needs the settings password: `rush trust --password <password>`, with
 or without `--yes`, and `rush` / `rush web --password <password>` for the
-question they ask. Without it they start without the commands. MCP servers the
+question they ask. Without it they start without the commands. `rush trust
+--revoke` needs the password too. MCP servers the
 web UI adds under a lock run in that process but are not recorded.
 
 Consent is stored per project in the global data directory
