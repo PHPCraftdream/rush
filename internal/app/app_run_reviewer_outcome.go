@@ -443,7 +443,7 @@ func reviewerDiffEvidence(basis *review.ReviewBasis) string {
 	var err error
 	if useBase {
 		diff, err = review.EvidenceGit(context.Background(), basis.WorkingDir, "-c", "core.quotepath=off", "-c", "diff.renames=true", "diff", basis.BaseHead)
-	} else {
+	} else if len(paths) > 0 { // no paths would diff the whole tree
 		args := append([]string{"-c", "core.quotepath=off", "diff", "HEAD", "--"}, paths...)
 		diff, err = review.EvidenceGit(context.Background(), basis.WorkingDir, args...)
 	}
