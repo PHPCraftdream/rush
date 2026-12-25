@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
+
 - Removed: dead coordinator setters, unused SQL queries and the never-initialised telemetry package; the always-empty `x-rush-id` request header is gone.
 
 - Security: a wildcard in place of a symlink's or junction's name no longer lets the CLI bridge's `Glob` list files outside the directory it asked permission for, and the built-in `bash` tool's question names the resolved working directory.
