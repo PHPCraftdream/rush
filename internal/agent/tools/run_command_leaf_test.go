@@ -59,6 +59,9 @@ func runArgvLeafHelper() bool {
 	case "hold":
 		fmt.Println("child-ready")
 		argvHelperHold()
+	case "pid":
+		fmt.Printf("pid=%d\n", os.Getpid())
+		argvHelperHold()
 	case "tick":
 		fmt.Println("tick")
 		ticker := time.NewTicker(200 * time.Millisecond)

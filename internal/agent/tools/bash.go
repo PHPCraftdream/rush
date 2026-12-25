@@ -219,10 +219,10 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 			}
 
 			// Machine-lock matching foreground commands before the detached-shell
-			// path; retained and explicitly background jobs remain unwrapped.
+			// path; leaves lock below, a detached background job never does.
 			if !params.RunInBackground {
 				if _, retained := ctx.Value(shellLeafKey{}).(ShellLeaf); !retained {
-					if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), params.Command, false, false); wrap {
+					if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), params.Command, false); wrap {
 						argv, ok := shell.ParseSimpleCommand(params.Command)
 						if !ok {
 							return fantasy.NewTextErrorResponse("machine lock requires a simple literal command"), nil
@@ -248,6 +248,11 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				return testCommandSpawn(ctx, BashToolName, []string{params.Command})
 			}
 			if leaf, ok := ctx.Value(shellLeafKey{}).(ShellLeaf); ok {
+				release, err := holdLeafLock(&ctx, params.Command)
+				if err != nil {
+					return leafLockFailure(ctx, err)
+				}
+				defer release()
 				params.RunInBackground = false
 				return runBashLeaf(ctx, leaf, bgManager, sessionID, execWorkingDir, params)
 			}
@@ -588,6 +593,63 @@ func applyBackgroundJobLimits(ctx context.Context) context.Context {
 		ctx = shellbg.WithJobIdleQuietPeriod(ctx, l.IdleQuiet)
 	}
 	return ctx
+}
+
+type lockWaitKey struct{}
+
+// WithLockWaitProgress reports a retained leaf starting to wait for a machine
+// lock (its name) and the wait ending ("").
+func WithLockWaitProgress(ctx context.Context, fn func(lock string)) context.Context {
+	return context.WithValue(ctx, lockWaitKey{}, fn)
+}
+
+// holdLeafLock waits for the lock a retained leaf's command needs before its
+// process starts, so wall and idle limits do not count the wait and canceling
+// ctx ends it. A locked command always gets an idle limit, so a frozen holder
+// is stopped. release is non-nil when err is nil.
+func holdLeafLock(ctx *context.Context, command string) (release func(), err error) {
+	wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), command, false)
+	if !wrap {
+		return func() {}, nil
+	}
+	progress, ok := (*ctx).Value(lockWaitKey{}).(func(string))
+	if !ok {
+		progress = func(string) {}
+	}
+	progress(lockName)
+	fmt.Fprintf(os.Stderr, "wrapped by machine lock %s\n", lockName)
+	held, err := lockwrap.Hold(*ctx, lockName, command)
+	progress("")
+	if err != nil {
+		return nil, fmt.Errorf("machine lock %s failed: %w", lockName, err)
+	}
+	release = func() { _ = held.Release() }
+	if err := (*ctx).Err(); err != nil {
+		release()
+		return nil, err
+	}
+	// Best effort: an unwritten retarget leaves this process as the holder.
+	*ctx = shellbg.WithJobProcessStarted(*ctx, func(pid int) { _ = held.Retarget(pid) })
+	limits, ok := BackgroundJobLimitsFrom(*ctx)
+	if !ok {
+		limits.WallTimeout = shellbg.DefaultJobWallTimeout
+	}
+	if limits.IdleQuiet <= 0 {
+		limits.IdleQuiet = lockwrap.IdleLimit
+	}
+	*ctx = WithBackgroundJobLimits(*ctx, limits.WallTimeout, limits.IdleQuiet)
+	return release, nil
+}
+
+// noteLeafProcess reports an argv leaf's process to its lock holder.
+func noteLeafProcess(ctx context.Context, pid int) { shellbg.JobProcessStarted(ctx, pid) }
+
+// leafLockFailure keeps a canceled wait fatal and any other failure model-visible.
+func leafLockFailure(ctx context.Context, err error) (fantasy.ToolResponse, error) {
+	if ctx.Err() != nil {
+		return fantasy.ToolResponse{}, ctx.Err()
+	}
+	return fantasy.NewTextErrorResponse(err.Error()), nil
 }
 
 func runBashLeaf(ctx context.Context, leaf ShellLeaf, manager *shellbg.BackgroundShellManager, sessionID, workingDir string, params BashParams) (fantasy.ToolResponse, error) {

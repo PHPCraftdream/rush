@@ -234,9 +234,8 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			}
 			if leaf == nil {
 				commandString := RunCommandPermissionsParams(params).RunAllowlistCommand()
-				if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), commandString, false, false); wrap {
+				if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), commandString, false); wrap {
 					fmt.Fprintf(os.Stderr, "wrapped by machine lock %s\n", lockName)
-					startTime := time.Now()
 					stdout, stderr, code, lockErr := lockwrap.RunLockedCommand(runCtx, lockName, commandString, execDir, argv)
 					if lockErr != nil {
 						if errors.Is(lockErr, context.DeadlineExceeded) || runCtx.Err() == context.DeadlineExceeded {
@@ -258,6 +257,10 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					metadata := RunCommandResponseMetadata{StartTime: startTime.UnixMilli(), EndTime: time.Now().UnixMilli(), Output: text, Description: params.Description, WorkingDirectory: execDir}
 					return fantasy.WithResponseMetadata(fantasy.NewTextResponse(text), metadata), nil
 				}
+			} else if release, err := holdLeafLock(&ctx, RunCommandPermissionsParams(params).RunAllowlistCommand()); err != nil {
+				return leafLockFailure(ctx, err)
+			} else {
+				defer release()
 			}
 			cmd := platform.Command(commandCtx, params.Program, params.Args...)
 			cmd.Dir = execDir
@@ -266,8 +269,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			buf.onWrite = BackgroundJobOutputFrom(ctx)
 			cmd.Stdout = buf
 			cmd.Stderr = buf
-			// Tree-kill on ctx cancellation (batch_stop, terminate_and_wake
-			// timeout -- task #1023 §3), not just the direct process.
+			// Tree-kill on cancel (batch_stop, task #1023 §3), not only the child.
 			guard := regularopen.ConfigureRunCommandProcess(cmd)
 			execErr := cmd.Start()
 			watchdogReason := ""
@@ -303,11 +305,10 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					}
 				}
 			}
-			endTime := time.Now()
 
 			metadata := RunCommandResponseMetadata{
 				StartTime:        startTime.UnixMilli(),
-				EndTime:          endTime.UnixMilli(),
+				EndTime:          time.Now().UnixMilli(),
 				Output:           truncateOutput(buf.String()),
 				Description:      params.Description,
 				WorkingDirectory: execDir,
@@ -584,6 +585,7 @@ func runArgvLeaf(ctx context.Context, leaf *ArgvLeaf, cmd *exec.Cmd, buf *runCom
 			panic(v)
 		}
 	}()
+	noteLeafProcess(ctx, cmd.Process.Pid)
 	if leaf.OnStart != nil {
 		leaf.OnStart(p)
 	}

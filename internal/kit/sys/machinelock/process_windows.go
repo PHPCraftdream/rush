@@ -17,6 +17,9 @@ import (
 
 const stillActive = 259
 
+// The temp directory is per user on Windows.
+func ownedByOtherUser(string, int) bool { return false }
+
 type windowsProcessValue struct {
 	user   uint64
 	kernel uint64
@@ -296,6 +299,10 @@ func forceStop(cmd *exec.Cmd) {
 		forceStopPID(cmd.Process.Pid)
 	}
 }
+
+// cancelStop kills the tree at once: a graceful taskkill does not end console
+// programs, and ending only the root would hide its descendants from /T.
+func cancelStop(cmd *exec.Cmd, _ time.Duration) { forceStop(cmd) }
 
 // forceStopPID kills the process tree of pid (also used by tests to clean up a holder).
 func forceStopPID(pid int) {

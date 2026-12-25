@@ -320,9 +320,23 @@ func (ArgvFamily) Start(ctx context.Context, env LeafEnv, l jobbatch.Launch, p L
 	e := NewRetainedArgv(cancel, env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID))
 	runCtx = e.WithArgvHandle(runCtx)
 	batchmeta.NoteJobStarted(string(l.ID), time.Now())
+	runCtx = tools.WithLockWaitProgress(runCtx, lockWaitProgress(string(l.ID)))
 	runCtx = tools.WithBackgroundJobOutput(runCtx, func(at time.Time) { batchmeta.NoteJobOutput(string(l.ID), at) })
 	go e.Run(runCtx, leaf, fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}, report)
 	return e, nil
+}
+
+// lockWaitProgress keeps a machine-lock wait out of the leaf's idle time: the
+// node is untracked while it waits and starts afresh with the lock.
+func lockWaitProgress(id string) func(string) {
+	return func(lock string) {
+		if lock != "" {
+			batchmeta.ForgetJobProgress(id)
+			batchmeta.NoteJobLockWait(id, lock)
+			return
+		}
+		batchmeta.NoteJobStarted(id, time.Now())
+	}
 }
 
 func NewRetainedArgv(cancel context.CancelFunc, cache OutputStore, id, root jobbatch.ID) *ArgvExecution {
@@ -372,6 +386,7 @@ func (ShellFamily) Start(ctx context.Context, env LeafEnv, l jobbatch.Launch, p 
 	e := NewRetainedShell(cancel, env.OutputCache, l.ID, batchmeta.OutputRoot(l.ID))
 	runCtx = e.WithShellHandle(runCtx)
 	batchmeta.NoteJobStarted(string(l.ID), time.Now())
+	runCtx = tools.WithLockWaitProgress(runCtx, lockWaitProgress(string(l.ID)))
 	runCtx = shellbg.WithJobOutputProgress(runCtx, func(at time.Time) { batchmeta.NoteJobOutput(string(l.ID), at) })
 	go e.Run(runCtx, leaf, fantasy.ToolCall{ID: p.ToolCallID, Name: p.Tool, Input: string(p.Input)}, report)
 	return e, nil
