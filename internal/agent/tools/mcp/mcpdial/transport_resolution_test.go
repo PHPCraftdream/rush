@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -21,6 +22,43 @@ func shellResolverWithPath(t *testing.T, overrides map[string]string) config.Var
 	m := map[string]string{"PATH": os.Getenv("PATH")}
 	maps.Copy(m, overrides)
 	return config.NewShellVariableResolver(env.NewFromMap(m))
+}
+
+// A stdio server gets a .env variable only when its config names it.
+func TestCreateTransport_StdioWithholdsDotenv(t *testing.T) {
+	const secret, passed = "MCPDIAL_DOTENV_SECRET", "MCPDIAL_DOTENV_PASSED"
+	for _, name := range []string{secret, passed} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Setenv("MCPDIAL_REAL", "kept")
+	path := filepath.Join(t.TempDir(), ".env")
+	require.NoError(t, os.WriteFile(path, []byte(secret+"=s3cr3t\n"+passed+"=listed\n"), 0o600))
+	require.Empty(t, env.LoadDotenv(path))
+
+	tr, err := CreateTransport(t.Context(), config.MCPConfig{
+		Type:    config.MCPStdio,
+		Command: "forgejo-mcp",
+		Env:     map[string]string{passed: "$" + passed},
+	}, config.NewShellVariableResolver(env.New()))
+	require.NoError(t, err)
+	ct, ok := tr.(*mcp.CommandTransport)
+	require.True(t, ok)
+
+	// Fails if cmd.Env goes back to os.Environ().
+	require.NotContains(t, ct.Command.Env, secret+"=s3cr3t")
+	require.Equal(t, 1, countEntries(ct.Command.Env, passed+"=listed"))
+	require.Contains(t, ct.Command.Env, "MCPDIAL_REAL=kept")
+}
+
+func countEntries(environ []string, entry string) int {
+	n := 0
+	for _, e := range environ {
+		if e == entry {
+			n++
+		}
+	}
+	return n
 }
 
 // TestCreateTransport_URLResolution pins that m.URL goes through the

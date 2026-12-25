@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: secrets and prompts stay out of logs, process lists and URLs: the web server logs only the prompt's size, stdio MCP servers no longer inherit `.env` variables (list them in the server's `env` to pass them), `mcp show`/`list` mask env values, headers, URL credentials and secret arguments, the Google key travels in a header, the debug HTTP log masks OAuth secrets and cookies, the data directory, logs and attachments are private on Unix, and `RUSH_PASSWORD` and `--api-key -` keep secrets off the command line.
+
+- Fixed: quieter logs with one name per field (`error`, `session_id`); `rush logs prune` also removes old hang dumps; a cancelled run reports `canceled`.
+
+- Security: under a settings lock, direct edits of `providers` and `mcp` in the config files are detected and refused; files locked earlier are signed on the next start.
+
+- MCP: CLI models receive an external tool's error flag, images and audio and see only the turn's tools; a reply with only structured content is no longer empty; a failed stdio server start reports its stderr and the command is not run a second time.
+
 - Breaking (security): commands from project config files (MCP servers, hooks, `$(...)` substitutions, worktree hooks, provider redirections) run only with your consent: `rush trust` lists and allows them, and under a settings lock granting consent needs the password. A project `.env` no longer sets variables that make other programs run code.
 
 - Fixed: detached sub-agent and batch work keeps its API run's permission mode until it ends, so its permission prompts still reach the caller.

@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config/domains/oauth"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestF8OAuthDiskTokenWinsExpiredMemoryUnderGlobalLock(t *testing.T) {
@@ -46,6 +48,8 @@ func TestF8OAuthRefreshCASPersistsFreshTokenUnderGlobalLock(t *testing.T) {
 	t.Cleanup(func() { SetProcessPassword("") })
 	store, err := Load(t.TempDir(), dataDir, false)
 	require.NoError(t, err)
+	// Load signs a file locked before the providers signature existed.
+	require.True(t, gjson.GetBytes(fileBytes(t, path), "cache_tag").Exists())
 	serialized, err := json.Marshal(store.Config())
 	require.NoError(t, err)
 	require.NotContains(t, string(serialized), "sync_rev")
@@ -67,6 +71,7 @@ func TestF8OAuthRefreshCASPersistsFreshTokenUnderGlobalLock(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(fileBytes(t, path), &disk))
 	require.Equal(t, "fresh-access", disk.Providers["hyper"].OAuth.AccessToken)
+	require.NoError(t, cfgmodel.SectionsIntegrityOf(fileBytes(t, path), false), "the refresh must keep the signature valid")
 	serialized, err = json.Marshal(store.Config())
 
 	require.NoError(t, err)

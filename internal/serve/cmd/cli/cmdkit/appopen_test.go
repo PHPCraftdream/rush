@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -12,6 +13,22 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCreateDotRushDirNarrowsPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits")
+	}
+	for name, want := range map[string]os.FileMode{".rush": 0o700, "named-by-user": 0o755} {
+		dir := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.Mkdir(dir, 0o755))
+		require.NoError(t, os.Chmod(dir, 0o755))
+		require.NoError(t, createDotRushDir(dir))
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		// Fails without the Chmod, or if it drops the ".rush" condition.
+		require.Equal(t, want, info.Mode().Perm(), name)
+	}
+}
 
 // TestMcpAppOptions_InteractiveWebRootGetsNoRestriction pins that a
 // command with no parent — true only for the bare `rush` invocation that

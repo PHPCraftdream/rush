@@ -175,7 +175,7 @@ func TestAttribution(t *testing.T) {
 			assert.Equal(t, float64(os.Getppid()), record["ppid"])
 			assert.NotEmpty(t, record["version"])
 			assert.Equal(t, "rush run", record["command"])
-			assert.Equal(t, "sess-123", record["session"])
+			assert.Equal(t, "sess-123", record["session_id"])
 			assert.Equal(t, dir, record["data_dir"])
 			cwd, _ := os.Getwd()
 			assert.Equal(t, cwd, record["cwd"])

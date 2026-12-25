@@ -68,7 +68,7 @@ var (
 	errSettingsLockKeyReserved = ErrSettingsLocked
 	processSettingsPassword    atomic.Value
 	settingsAuditSink          atomic.Pointer[func(SettingsEvent)]
-	reservedSettingsKeys       = []string{syncRevKey, cfgmodel.CacheRevKey}
+	reservedSettingsKeys       = []string{syncRevKey, cfgmodel.CacheRevKey, cfgmodel.SectionsRevKey}
 )
 
 func ErrSettingsLockKeyReserved() error { return errSettingsLockKeyReserved }

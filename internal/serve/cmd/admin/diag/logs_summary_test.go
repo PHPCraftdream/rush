@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/log/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -471,4 +472,20 @@ func TestSummarizeFiles_IsReadOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, before.Size(), after.Size(), "the log file must never change size")
 	require.Equal(t, before.ModTime(), after.ModTime(), "the log file must not even be touched")
+}
+
+// Not parallel: printLogLine writes through the global charm logger.
+func TestPrintLogLine_KeepsStringSourceAndRawLines(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() {
+		log.SetOutput(os.Stderr)
+		log.SetTimeFunction(func(now time.Time) time.Time { return now })
+	})
+
+	printLogLine(`{"time":"2026-09-04T09:00:56Z","level":"ERROR","msg":"client error","source":"app.js:10"}`)
+	printLogLine("panic: runtime error")
+
+	require.Contains(t, out.String(), "app.js:10")
+	require.Contains(t, out.String(), "panic: runtime error")
 }
