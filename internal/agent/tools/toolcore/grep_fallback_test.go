@@ -79,7 +79,7 @@ func TestFileMatchesCallbackCollectsAll(t *testing.T) {
 
 // TestScanThenWaitPattern_DrainsOnScanErrorInsteadOfHanging is a regression
 // test for a deadlock confirmed by direct reproduction against the exact
-// scan-then-Wait shape searchWithRipgrepCommand uses.
+// scan-then-Wait shape every rg --json reader uses.
 //
 // rg --json emits one JSON object per line, and that line embeds the ENTIRE
 // matched source line. A single matched line long enough to exceed the

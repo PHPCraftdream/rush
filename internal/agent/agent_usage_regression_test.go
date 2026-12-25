@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -87,6 +88,41 @@ func TestApplyStepUsageEnforcesCumulativeTokenCap(t *testing.T) {
 		require.Error(t, err, "two steps total 200 tokens and must exceed the cap")
 		require.Contains(t, err.Error(), "200 tokens exceeds max 150")
 	}
+}
+
+// A CLI's own cost reaches the session, and its spent cap is rush's max-cost
+// abort even while the sum is still under the limit.
+//
+// Revert-check: agent_turn_step.go: drop CLIBudgetSpent from the max-cost condition.
+func TestApplyStepUsageCLICostAndSpentCap(t *testing.T) {
+	env := testEnv(t)
+	sess, err := env.sessions.Create(t.Context(), "cli spend cap")
+	require.NoError(t, err)
+
+	assistant, err := env.messages.Create(t.Context(), sess.ID, message.CreateMessageParams{Role: "assistant"})
+	require.NoError(t, err)
+
+	ts := &turnStream{
+		a:                &sessionAgent{sessions: env.sessions, messages: env.messages, activeRequests: csync.NewMap[string, context.CancelFunc]()},
+		ctx:              t.Context(),
+		genCtx:           t.Context(),
+		call:             SessionAgentCall{SessionID: sess.ID, MaxCost: 5},
+		smartModel:       Model{Model: &mockModel{}},
+		currentAssistant: &assistant,
+	}
+	var run clipspec.RunUsage
+	run.Observe(nil, []byte(`{"type":"result","subtype":"error_max_budget_usd","total_cost_usd":0.2}`))
+	step := fantasy.StepResult{Response: fantasy.Response{ProviderMetadata: run.Metadata()}}
+	ts.stepHistory = []fantasy.StepResult{step}
+
+	_, err = ts.applyStepUsage(step)
+	require.NoError(t, err)
+	spent, err := env.sessions.SubtreeBudget(t.Context(), sess.ID)
+	require.NoError(t, err)
+	require.InDelta(t, 0.2, spent, 1e-9)
+	err = ts.enforceRunawayCaps(sess)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds max")
 }
 
 // RUSH-GUARD-REVIEW defect 2, mutation-kill contract for the coordinator

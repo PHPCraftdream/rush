@@ -90,6 +90,8 @@ type APIPermissionBroker struct {
 	Registrations map[string]apiPermissionRegistration
 	bySession     map[string]string
 	lingering     map[string]bool // ended runs still registered
+	registeredAt  map[string]uint64
+	registerSeq   uint64
 	pending       map[string]*apiPermissionPending
 	decided       map[string]apiPermissionRegistration
 	decidedOrder  []string
@@ -183,6 +185,11 @@ func (b *APIPermissionBroker) Register(runID, sessionID, tokenID string) error {
 	r := apiPermissionRegistration{runID: runID, sessionID: sessionID, tokenID: tokenID}
 	b.Registrations[runID] = r
 	b.bySession[sessionID] = runID
+	if b.registeredAt == nil {
+		b.registeredAt = make(map[string]uint64)
+	}
+	b.registerSeq++
+	b.registeredAt[runID] = b.registerSeq
 	return nil
 }
 
@@ -217,8 +224,10 @@ func (b *APIPermissionBroker) Release(runID string) {
 	}
 	delete(b.Registrations, runID)
 	delete(b.lingering, runID)
+	delete(b.registeredAt, runID)
 	if b.bySession[r.sessionID] == runID {
 		delete(b.bySession, r.sessionID)
+		b.restoreSessionLocked(r.sessionID)
 	}
 	for id, p := range b.pending {
 		if p.public.RunID == runID {
@@ -241,6 +250,19 @@ func (b *APIPermissionBroker) Release(runID string) {
 		}
 	}
 	b.decidedOrder = kept
+}
+
+// restoreSessionLocked hands the session back to its newest remaining run.
+func (b *APIPermissionBroker) restoreSessionLocked(sessionID string) {
+	var latest string
+	for runID, r := range b.Registrations {
+		if r.sessionID == sessionID && (latest == "" || b.registeredAt[runID] > b.registeredAt[latest]) {
+			latest = runID
+		}
+	}
+	if latest != "" {
+		b.bySession[sessionID] = latest
+	}
 }
 
 func (b *APIPermissionBroker) accept(req permission.PermissionRequest) {

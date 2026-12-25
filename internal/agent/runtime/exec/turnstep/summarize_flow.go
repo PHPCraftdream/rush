@@ -368,7 +368,7 @@ func (t *TurnBudget) RunSummarizeBody(u SummarizeUsagePort, ctx context.Context,
 		UpdateSessionUsage: u.UpdateSessionUsage,
 		RecordMessageUsage: u.RecordMessageUsage,
 		CachedPrefix:       t.cachedPrefix,
-	}, ctx, sessionID, opts, smartModel, systemPromptPrefix)
+	}, cliprovider.BudgetStopFails(ctx), sessionID, opts, smartModel, systemPromptPrefix)
 }
 
 type Recovery struct {
@@ -530,7 +530,7 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 			streamCtx = context.WithValue(streamCtx, cliprovider.ReasoningEffortContextKey, "")
 		}
 	}
-	resp, err := agent.Stream(streamCtx, fantasy.AgentStreamCall{
+	resp, err := agent.Stream(cliprovider.BudgetStopFails(streamCtx), fantasy.AgentStreamCall{
 		MaxRetries:      retryCount,
 		MaxOutputTokens: outputLimit,
 		Prompt:          summaryPromptText,

@@ -108,12 +108,10 @@ func CheckGrantAllowed(workingDir, workspacePath string) (locked bool, err error
 	return locked, err
 }
 
-// approveCommands adds keys to the project's approved set. It is the only
-// writer of the consent record.
-func approveCommands(workingDir, workspacePath string, keys []string) error {
-	if _, err := CheckGrantAllowed(workingDir, workspacePath); err != nil {
-		return err
-	}
+// updateConsentRecord rewrites the consent record under its lock, unless
+// change reports false. It is the only writer of the record; an unreadable one
+// is left as it is.
+func updateConsentRecord(change func(*consentRecord) (bool, error)) error {
 	path := consentFile()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -130,21 +128,59 @@ func approveCommands(workingDir, workspacePath string, keys []string) error {
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
+	if write, err := change(&record); err != nil || !write {
+		return err
+	}
+	data, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return err
+	}
+	return cfgcommit.AtomicWriteFile(path, data, 0o600)
+}
+
+// approveCommands adds keys to the project's approved set.
+func approveCommands(workingDir, workspacePath string, keys []string) error {
+	if _, err := CheckGrantAllowed(workingDir, workspacePath); err != nil {
+		return err
+	}
+	return updateConsentRecord(func(record *consentRecord) (bool, error) {
+		addApprovals(record, consentProject(workingDir), keys)
+		return true, nil
+	})
+}
+
+// RevokeProjectCommands drops the project's approvals and returns how many
+// there were. Under a settings lock it needs the password, like granting.
+func RevokeProjectCommands(workingDir, workspacePath string) (removed int, err error) {
+	err = updateConsentRecord(func(record *consentRecord) (bool, error) {
+		project := consentProject(workingDir)
+		count := len(record.Projects[project])
+		if count == 0 {
+			return false, nil
+		}
+		if _, err := settings.CheckGrantPassword(workspacePath, workingDir); err != nil {
+			return false, fmt.Errorf("revoking consent needs the settings password, pass it with --password <password>: %w", err)
+		}
+		delete(record.Projects, project)
+		removed = count
+		return true, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+func addApprovals(record *consentRecord, project string, keys []string) {
 	if record.Projects == nil {
 		record.Projects = map[string][]string{}
 	}
-	project := consentProject(workingDir)
 	hashes := record.Projects[project]
 	for _, key := range keys {
 		hashes = append(hashes, commandHash(key))
 	}
 	slices.Sort(hashes)
 	record.Projects[project] = slices.Compact(hashes)
-	data, err := json.MarshalIndent(record, "", "  ")
-	if err != nil {
-		return err
-	}
-	return cfgcommit.AtomicWriteFile(path, data, 0o600)
 }
 
 // ConsentScreen removes unapproved commands from project documents.

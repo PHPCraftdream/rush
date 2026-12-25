@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/kit/text/ansiext"
+	"github.com/PHPCraftdream/rush/internal/kit/text/secretmask"
 )
 
 func Short(hash string) string {
@@ -39,10 +40,7 @@ func MaskKey(k string) string {
 		// it's obvious where the key comes from.
 		return k
 	}
-	if len(k) <= 4 {
-		return "****"
-	}
-	return strings.Repeat("*", 4) + k[len(k)-4:]
+	return secretmask.Value(k)
 }
 
 func Age(info os.FileInfo) int {

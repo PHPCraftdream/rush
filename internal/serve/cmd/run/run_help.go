@@ -340,6 +340,11 @@ Runaway protection:
                       (supports k/M suffixes: 100k = 100000, 1M = 1000000)
   Both checks fire after each agent step. The session is saved with its
   partial work so you can inspect or fork from it.
+  A CLI model's whole turn is one step. Inside a turn --max-tokens acts only
+  for the claude and qwen CLI models; codex and gemini are checked after it.
+  --max-cost: claude reports its cost (and gets the remaining budget as its
+  own cap); codex, gemini and qwen report none and have no prices, so the
+  limit is not enforced for them (rush warns once).
   Total run deadlines, timeout reporting and the 60s hard backstop are described
   under "Time limits" below.
 

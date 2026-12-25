@@ -10,6 +10,18 @@ API token permission mode controls tool calls made during API-originated runs. T
 
 The readonly allowlist currently consists of `fs_find`, `fs_grep`, `fs_list`, `fs_read`, `git_read`, `glob`, `grep`, `ls`, `rush_info`, `rush_logs`, `sourcegraph`, and `view`. The action must be empty, `read`, or `list`; other actions are not treated as read-only. The allowlist is implemented in `internal/agent/safety/permission/session_policy.go` and may not coincide with tools called “read-only” in other contexts.
 
+## Precedence between live modes
+
+A mode stays live while its run, or the work the run detached, is live. When several runs on one session are live, the strictest mode applies to all of the session's calls, including its sub-agents': `readonly`, then `ask`, then `auto`. A newer `auto` run therefore does not loosen an older `readonly` or `ask` one until that work ends. A run that fails to start leaves the earlier live modes and their permission recipients in place.
+
+While `ask` applies, earlier auto-approval of the session (for example from a web UI turn) and the server's skip-permissions override grant nothing: the call is sent to the ask run's permission requests. This includes calls of a web turn made on the session in that time. Three things still grant without a question:
+
+- an operator's `PreToolUse` hook that allows the call;
+- tools listed in `permissions.allowed_tools`;
+- stored "always allow" rules of the session.
+
+A restricted-run allowlist still denies what it does not list. Tools and commands that never request permission (read-only tools, safe read-only shell commands) run as before.
+
 ## WebSocket commands
 
 WebSocket has no permission prompts and no readonly policy: agent work started there is auto-approved. A token therefore gets it only when it may auto-approve (mode `auto` with `admin` scope, or a listener with `allow_auto_approve`). For any other token these commands are refused with `forbidden: token permission mode does not allow agent work over WebSocket`: `send_message`, `interrupt_and_send`, `inject_message`, `rerun_message`, `summarize_session`, `initialize_project`, `batch_add`, `batch_answer`, `batch_drain`, `update_todos`, `set_system_prompt`, `update_message_content`, `update_message_thinking`, `update_message_part`. Scope checks still apply. `create_session` and `fork_session` work but never arm auto-approval for such a token. Use the REST API to run with `ask` or `readonly`. The web UI of `rush web` is not affected.

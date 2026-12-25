@@ -80,7 +80,7 @@ func auditDataDir(ctx context.Context, dataDir string, args []string, all bool, 
 	}
 
 	var result auditDBReport
-	err := auditReadStable(dbPath, func(immutable bool) (err error) {
+	err := sessobs.ReadStable(dbPath, func(immutable bool) (err error) {
 		result, err = auditReadStore(ctx, report, immutable, args, all, since)
 		return err
 	})

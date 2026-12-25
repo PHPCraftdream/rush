@@ -550,6 +550,16 @@ func CheckProjectGrantAllowed(workingDir, dataDir string) error {
 	return err
 }
 
+// RevokeProjectCommands drops the consent for the project's commands and
+// returns how many approvals there were.
+func RevokeProjectCommands(workingDir, dataDir string) (int, error) {
+	workspace, err := projectWorkspaceSettings(workingDir, dataDir)
+	if err != nil {
+		return 0, err
+	}
+	return cfgstore.RevokeProjectCommands(workingDir, workspace)
+}
+
 func projectWorkspaceSettings(workingDir, dataDir string) (string, error) {
 	resolved, err := ResolveDataDirectory(workingDir, dataDir)
 	if err != nil {

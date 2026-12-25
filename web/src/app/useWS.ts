@@ -34,6 +34,7 @@ import { keepAliveRuntime } from "../backend/keepAlive/keepAliveRuntime";
 import { reloadReconnectTranscript } from "../backend/ws/reconnectTranscript";
 import { checkSession } from "../backend/ws/checkSession";
 import { sitterLoop } from "../backend/sitter/sitterLoop";
+import { SitterCarburetor } from "../state/runtime/SitterCarburetor";
 import type { IUpdateInfo } from "../state/status/NoticesCarburetor";
 import type { ISessionsState } from "../state/sessions/SessionsCarburetor";
 import { batchWorkCarburetor } from "../state/runtime/batchWork";
@@ -254,6 +255,7 @@ const onSessionUpdated = (msg: WSMessage): void => {
 const onSessionDeleted = (msg: WSMessage): void => {
   const id = (msg.payload as { ID: string }).ID;
   removeSession(id);
+  SitterCarburetor.forget(id);
   requestTracker.recordSessionLiveDelete(id);
   if (sessionsCarburetor.getData().activeSessionID === id) {
     setActiveSession(null);
@@ -776,7 +778,7 @@ export function connectWS(): () => void {
   // Re-arm the sitter loop if the operator had it on before reload. First tick
   // happens after the saved interval: no risk of a flurry of resume messages
   // on every reload.
-  sitterLoop.restore();
+  sitterLoop.restore(getIDFromHash());
 
   window.addEventListener("hashchange", onHashChange);
 

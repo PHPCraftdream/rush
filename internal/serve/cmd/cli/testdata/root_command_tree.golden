@@ -626,6 +626,7 @@ tokens revoke|revoke ID
 tokens show|--json||bool|false
 tokens show|show ID
 tokens|tokens
+trust|--revoke||bool|false
 trust|--yes||bool|false
 trust|trust
 unlock|--global||bool|false
