@@ -146,7 +146,7 @@ global root. NEVER copy an OAuth refresh token from the stable instance into the
 
 ## Protecting settings
 
-Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command. Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. The `RUSH_PASSWORD` environment variable does the same without putting the value on the command line; rush removes it from its own environment before it starts any child process, and an explicit `--password` wins over it. For provider keys, `--api-key -` reads the key from standard input. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
+Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command, and granting [consent for project commands](#consent-for-project-commands). Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. The `RUSH_PASSWORD` environment variable does the same without putting the value on the command line; rush removes it from its own environment before it starts any child process, and an explicit `--password` wins over it. For provider keys, `--api-key -` reads the key from standard input. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
 
 When a command reports an unrecognized or legacy settings lock, it names the settings file that holds it: remove the `sync_rev` entry from that file by hand, then run `rush lock` again.
 
@@ -1952,10 +1952,47 @@ Provider `extra_body` is a non-expanding JSON passthrough; put env-driven
 values in `extra_headers` or the provider's `api_key` / `base_url`, all of
 which do expand.
 
-> **Security note:** the config file (`rush.ktav`, or legacy `rush.json`) is
-> trusted code. Any `$(...)` in it runs at
-> load time with your shell's privileges, before the UI appears. Don't launch
-> Rush in a directory whose config file you haven't reviewed.
+> **Security note:** config files are code. Their `$(...)`, MCP servers and
+> hooks run with your shell's privileges. Global config is trusted; commands
+> from a project's files run only after your consent.
+
+#### Consent for project commands
+
+A project's `rush.ktav` / `rush.json` (and `.rush.*`), the workspace config
+under `.rush/` and `.mcp.json` can ask Rush to run commands: MCP servers (local
+commands and remote URLs), hooks, `$(...)` in `providers`, `mcp` and the
+context and skills paths, and `options.worktree` hooks. Provider settings that
+send a key elsewhere (`base_url`, `type`, `network`, `options.network`) or read
+an environment variable (`$VAR`) need the same consent; picking models of a
+global provider does not. None of them takes effect until you allow it:
+
+- `rush` / `rush web` started on a terminal lists the commands and asks. Answer
+  "no" to start without them.
+- `rush run`, `rush serve`, `rush batch run` and `rush queue run` refuse and
+  name the command to use. So does a worktree hook in `rush worktree commit`
+  and `rush worktree sync`.
+- Other commands start without them and print a warning.
+
+```bash
+rush trust                        # review and allow, on a terminal
+rush trust --yes --cwd ./project  # in scripts, after you reviewed the files
+```
+
+While settings are locked (see [Protecting settings](#protecting-settings)),
+allowing needs the settings password: `rush trust --password <password>`, with
+or without `--yes`, and `rush` / `rush web --password <password>` for the
+question they ask. Without it they start without the commands. MCP servers the
+web UI adds under a lock run in that process but are not recorded.
+
+Consent is stored per project in the global data directory
+(`project-consent.json`); linked git worktrees share their main checkout's. A
+new or changed command needs it again. It covers the command as written, not
+the scripts that command starts. Programs that embed Rush through the Go SDK
+are not gated.
+
+A project's `.env` never sets variables that choose configuration locations or
+the network path, or that make `git`, a shell, Node, Python, the dynamic loader
+and similar programs run code; Rush prints the names it ignored.
 
 ```ktav
 mcp: {

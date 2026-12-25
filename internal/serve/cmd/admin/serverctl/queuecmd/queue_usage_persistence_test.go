@@ -372,7 +372,7 @@ func openStore(t *testing.T, env *queueTestEnv) (*sql.DB, *queue.Service) {
 	t.Helper()
 	db, err := sql.Open("sqlite3", storepath.StoreV1Path(env.dataDir))
 	require.NoError(t, err)
-	q := queue.NewServiceWithWorkspace(db, config.WorkspaceRoot(env.projectDir), config.WorkspaceHome())
+	q := queue.NewServiceWithWorkspace(db, config.WorkspaceRoot(env.projectDir), true)
 	return db, q
 }
 

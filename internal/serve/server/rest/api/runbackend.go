@@ -288,12 +288,14 @@ func (b *AppAPIRunBackend) StartWithSelection(ctx context.Context, runID, sessio
 				}
 				if mode == "invalid" {
 					manager.ReleaseSessionDeny(sessionID, runID)
-				} else {
+					return
+				}
+				b.releaseAfterWork(runID, sessionID, func() {
 					policies.ReleaseSessionPolicy(sessionID, runID)
-				}
-				if completionBrokerRegistered {
-					b.broker.Release(runID)
-				}
+					if completionBrokerRegistered {
+						b.broker.Release(runID)
+					}
+				})
 			})
 		}
 		defer cleanup()
@@ -324,12 +326,60 @@ func (b *AppAPIRunBackend) StartWithSelection(ctx context.Context, runID, sessio
 		delete(b.cancels, runID)
 		b.mu.Unlock()
 		// Do not publish completion until run cleanup has released the session
-		// reservation and permission gate; callers may immediately start a rerun.
+		// reservation and permission gate (or marked it lingering); callers may
+		// immediately start a rerun.
 		cleanup()
 		done <- outcome
 		close(done)
 	}()
 	return done, nil
+}
+
+const (
+	apiRunWorkPoll         = 500 * time.Millisecond
+	apiRunWorkReadFailures = 20 // in a row, e.g. after App shutdown
+)
+
+// releaseAfterWork keeps the run's permission policy while work the run
+// detached is live: released earlier, that work's prompts reach nobody.
+func (b *AppAPIRunBackend) releaseAfterWork(runID, sessionID string, release func()) {
+	coordinator := b.app.AgentCoordinator
+	source, ok := coordinator.(interface {
+		CLIActiveWork(context.Context, string) (bool, error)
+	})
+	if !ok {
+		release()
+		return
+	}
+	working := func() (bool, error) {
+		// Busy covers the turn that reacts to a finished job.
+		if coordinator.IsSessionBusy(sessionID) {
+			return true, nil
+		}
+		return source.CLIActiveWork(context.Background(), sessionID)
+	}
+	if active, err := working(); err == nil && !active {
+		release()
+		return
+	}
+	if b.broker != nil {
+		b.broker.Linger(runID)
+	}
+	go func() {
+		defer release()
+		for failures := 0; failures < apiRunWorkReadFailures; {
+			time.Sleep(apiRunWorkPoll)
+			switch active, err := working(); {
+			case err != nil:
+				failures++
+			case !active:
+				return
+			default:
+				failures = 0
+			}
+		}
+		slog.Warn("API run: active work unreadable, releasing its permission policy", "session_id", sessionID, "run_id", runID)
+	}()
 }
 
 func (b *AppAPIRunBackend) Cancel(sessionID, runID string) bool {

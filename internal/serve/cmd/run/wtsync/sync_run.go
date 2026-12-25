@@ -140,6 +140,11 @@ func runWorktreeSync(cmd *cobra.Command, args []string, probe LiveProbe) error {
 	for _, h := range wo.AfterSync {
 		hooks = append(hooks, wthooks.Hook{Cmd: h.Cmd, Paths: h.Paths})
 	}
+	if len(hooks) > 0 {
+		if err := config.CheckProjectConsent(mainRoot, syncDataDirFlag(cmd), config.IsWorktreeHookCommand); err != nil {
+			return err
+		}
+	}
 
 	// Every refusal below happens BEFORE any mutation or fetch. The
 	// merge-in-progress check comes first: during a conflicted merge

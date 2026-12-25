@@ -106,6 +106,9 @@ func InitCommandConfig(cmd *cobra.Command) (*config.ConfigStore, string, bool, e
 	}
 	dataDir, _ := cmd.Flags().GetString("data-dir")
 	debug, _ := cmd.Flags().GetBool("debug")
+	if err := ProjectConsentGate(cmd, cwd); err != nil {
+		return nil, "", false, err
+	}
 	store, err := config.Init(cwd, dataDir, debug, commandLoadOptions(cmd)...)
 	if err != nil {
 		return nil, "", false, err
