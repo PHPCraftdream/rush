@@ -505,8 +505,7 @@ func searchWithRipgrepContext(ctx context.Context, pattern, rootPath, include st
 // tests can run a real rg binary (resolved via exec.LookPath, bypassing
 // the toolcore.GetRg testing guard) through the identical start/parse/drain/wait
 // sequence. Early stops — budget spent or a scan error — drain the pipe
-// before Wait, per os/exec's contract (see searchWithRipgrepCommand in
-// toolcore/safe.go for the deadlock this prevents).
+// before Wait, per os/exec's contract: else rg blocks on a full pipe.
 // RunRipgrepContextSearch consumes and validates a ripgrep JSON context stream.
 func RunRipgrepContextSearch(ctx context.Context, cmd *exec.Cmd, files map[string]*FSGrepFileHits, budget *FSGrepBudget) error {
 	stdout, err := cmd.StdoutPipe()

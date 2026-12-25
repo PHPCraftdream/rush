@@ -189,7 +189,10 @@ func (c *ContextUsage) UnmarshalJSON(data []byte) error {
 // RunUsage collects one CLI run's usage from its output lines.
 type RunUsage struct {
 	Total fantasy.Usage
-	last  ContextUsage
+	// ResumedCost is what the resumed CLI session had already spent.
+	ResumedCost float64
+	last        ContextUsage
+	cost        runCost
 }
 
 type requestUsage struct {
@@ -213,6 +216,7 @@ func (r *RunUsage) Observe(parse func([]byte) (fantasy.Usage, bool), line []byte
 			r.Total.TotalTokens += u.TotalTokens
 		}
 	}
+	r.cost.observe(line)
 	if !bytes.Contains(line, []byte(`"usage"`)) {
 		return
 	}
@@ -251,14 +255,21 @@ func (r *RunUsage) Observe(parse func([]byte) (fantasy.Usage, bool), line []byte
 	}
 }
 
-// Metadata is the finish part's ProviderMetadata; nil when the CLI reported no
-// per-request usage.
+// Metadata is the finish part's ProviderMetadata; nil when the CLI reported
+// neither per-request usage nor money.
 func (r *RunUsage) Metadata() fantasy.ProviderMetadata {
-	if r.last.PromptTokens == 0 {
+	metadata := fantasy.ProviderMetadata{}
+	if r.last.PromptTokens != 0 {
+		last := r.last
+		metadata[contextUsageKey] = &last
+	}
+	if usd := r.cost.turn(r.ResumedCost); usd != nil || r.cost.budgetStop {
+		metadata[reportedCostKey] = &ReportedCost{USD: usd, BudgetStop: r.cost.budgetStop}
+	}
+	if len(metadata) == 0 {
 		return nil
 	}
-	last := r.last
-	return fantasy.ProviderMetadata{contextUsageKey: &last}
+	return metadata
 }
 
 // ApplyLastRequestContext overwrites a session's context snapshot with the last
