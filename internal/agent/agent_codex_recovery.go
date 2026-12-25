@@ -728,31 +728,32 @@ func NewBatchCutoverNodeFacts(store *sessionstate.BatchStore, live *sessionstate
 	return batchlife.NewBatchCutoverNodeFacts(store, live, writer)
 }
 
-// coordinatorBatchCutoverFactsBindings maps a *coordinator onto its
-// explicitly bound fact source (R12-H wiring at install time).
-var coordinatorBatchCutoverFactsBindings sync.Map
-
-// BindCoordinatorBatchCutoverFacts binds one coordinator to the node-backed
-// fact source. R12-H calls this beside BindCoordinatorBatchRuntime, e.g.
-// BindCoordinatorBatchCutoverFacts(c, NewBatchCutoverNodeFacts(store, live,
-// writer)). nil facts is ignored.
+// BindCoordinatorBatchCutoverFacts binds c to the node-backed fact source,
+// kept on the coordinator itself. nil facts is ignored.
 func BindCoordinatorBatchCutoverFacts(c Coordinator, facts BatchCutoverFacts) {
-	if c == nil || facts == nil {
-		return
+	if co, ok := c.(*coordinator); ok && co != nil && facts != nil {
+		co.batchCutoverFacts.Store(&facts)
 	}
-	coordinatorBatchCutoverFactsBindings.Store(c, facts)
 }
 
-// coordinatorBatchCutoverFacts returns the fact source for c: the bound node
-// source, else the conservative unknown source (unwired coordinator: never
-// idle, never "no debt"). There is no flag selector and no ledger adapter:
-// batch node facts are the ONLY fact source.
 func (c *coordinator) BatchFactsBindingKey() any { return c }
 
+// boundBatchCutoverFacts returns the facts bound to the coordinator key names.
+func boundBatchCutoverFacts(key any) (BatchCutoverFacts, bool) {
+	if co, ok := key.(*coordinator); ok && co != nil {
+		if facts := co.batchCutoverFacts.Load(); facts != nil {
+			return *facts, true
+		}
+	}
+	return nil, false
+}
+
+// coordinatorBatchCutoverFacts returns c's bound fact source, else the
+// conservative unknown one (never idle, never "no debt").
 func coordinatorBatchCutoverFacts(c agentcall.CoordinatorBatchFacts) BatchCutoverFacts {
 	if c != nil {
-		if v, ok := coordinatorBatchCutoverFactsBindings.Load(c.BatchFactsBindingKey()); ok {
-			return v.(BatchCutoverFacts)
+		if facts, ok := boundBatchCutoverFacts(c.BatchFactsBindingKey()); ok {
+			return facts
 		}
 	}
 	return unknownBatchCutoverFacts{}

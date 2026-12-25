@@ -207,7 +207,12 @@ func foreignLiveDriverFor(ctx context.Context, hostID string, readQ *db.Queries,
 // lock is needed to delete; a host that is alive, unknown, or this process's
 // own is left alone.
 func (s *HostStore) purgeDeadSessionDrivers(ctx context.Context) error {
-	hosts, err := s.q.ListSessionDriverHostIDs(ctx)
+	return s.purgeDeadSessionDriversIn(ctx, s.q)
+}
+
+// purgeDeadSessionDriversIn is purgeDeadSessionDrivers over q's database.
+func (s *HostStore) purgeDeadSessionDriversIn(ctx context.Context, q *db.Queries) error {
+	hosts, err := q.ListSessionDriverHostIDs(ctx)
 	if err != nil {
 		return fmt.Errorf("list session driver hosts: %w", err)
 	}
@@ -219,7 +224,7 @@ func (s *HostStore) purgeDeadSessionDrivers(ctx context.Context) error {
 		if probeErr != nil || status != HostStatusDead {
 			continue
 		}
-		if _, err := s.q.DeleteSessionDriversForHost(ctx, hostID); err != nil {
+		if _, err := q.DeleteSessionDriversForHost(ctx, hostID); err != nil {
 			slog.Warn("purge dead session drivers: delete failed", "host_id", hostID, "err", err)
 		}
 	}

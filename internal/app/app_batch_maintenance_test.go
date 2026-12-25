@@ -273,3 +273,58 @@ func TestBatchMaintenance_ExpiresUnclaimedHandoff(t *testing.T) {
 	require.Equal(t, "running", state)
 	require.Empty(t, outcome)
 }
+
+// TestBatchMaintenance_PurgesRetention pins the retention call of the pass: an
+// old delivered notice, a dead host's row, file and driver marker and an orphan
+// lock file go; a fresh notice, old unanswered debt and a held file stay.
+//
+// Revert-check: dropping the purgeRetention call from BatchMaintenancePass
+// fails the first count.
+func TestBatchMaintenance_PurgesRetention(t *testing.T) {
+	a, conn, dataDir := newBatchMaintenanceApp(t)
+	ctx := t.Context()
+	ensureBatchMaintenanceOwner(t, a, ctx, "sess-purge")
+	old := time.Now().Add(-session.AsyncDataRetentionAge - time.Hour).Unix()
+	notice := func(text string, updatedAt int64, wake int) {
+		_, err := conn.ExecContext(ctx, `INSERT INTO session_notices
+			(owner, kind, text, wake, delivery, reacted, created_at, updated_at)
+			VALUES ('sess-purge', 'supervision', ?, ?, 'done', 0, ?, ?)`, text, wake, updatedAt, updatedAt)
+		require.NoError(t, err)
+	}
+	notice("old", old, 0)
+	notice("old-debt", old, 1)
+	notice("fresh", time.Now().Unix(), 0)
+
+	lockFile := func(host string) string {
+		path := sessionhosts.HostLockPath(dataDir, host)
+		lk, err := sessionlock.TryAcquireFileLock(path)
+		require.NoError(t, err)
+		require.NoError(t, lk.Release())
+		return path
+	}
+	q := db.New(conn)
+	_, err := q.RegisterAsyncHostRow(ctx, db.RegisterAsyncHostRowParams{ID: "purge-dead", Pid: 1, Label: "test", StartedAt: old})
+	require.NoError(t, err)
+	_, err = q.InsertSessionDriver(ctx, db.InsertSessionDriverParams{SessionID: "sess-purge", HostID: "purge-dead", Pid: 1, ClaimedAt: old})
+	require.NoError(t, err)
+	dead, orphan := lockFile("purge-dead"), lockFile("purge-orphan")
+	heldPath := sessionhosts.HostLockPath(dataDir, "purge-held")
+	held, err := sessionlock.TryAcquireFileLock(heldPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = held.Release() })
+
+	a.startBatchMaintenance()
+	t.Cleanup(a.stopBatchMaintenance)
+
+	count := func(query string) (n int) {
+		require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&n))
+		return n
+	}
+	require.Zero(t, count(`SELECT count(*) FROM session_notices WHERE text = 'old'`))
+	require.Equal(t, 2, count(`SELECT count(*) FROM session_notices WHERE text IN ('old-debt', 'fresh')`))
+	require.Zero(t, count(`SELECT count(*) FROM async_hosts WHERE id = 'purge-dead'`))
+	require.Zero(t, count(`SELECT count(*) FROM session_drivers WHERE host_id = 'purge-dead'`))
+	require.NoFileExists(t, dead)
+	require.NoFileExists(t, orphan)
+	require.FileExists(t, heldPath)
+}

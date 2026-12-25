@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 )
 
 const executeHelperEnv = "RUSH_TEST_EXECUTE_HELPER"
@@ -30,6 +31,9 @@ func TestExecuteHelperProcess(t *testing.T) {
 	}
 	var args []string
 	if err := json.Unmarshal([]byte(os.Getenv(executeHelperEnv+"_ARGS")), &args); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdtest.TrustProject(args); err != nil {
 		t.Fatal(err)
 	}
 	os.Args = append([]string{"rush"}, args...)

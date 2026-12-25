@@ -11,8 +11,10 @@
 package agent
 
 import (
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
@@ -31,6 +33,24 @@ import (
 func newCutoverFactsCoordinator(t *testing.T) *coordinator {
 	t.Helper()
 	return newBatchRuntimeCoordinator()
+}
+
+// TestBatchCutoverFactsDoNotRetainCoordinator: a bound coordinator nobody
+// holds is collected.
+//
+// Revert-check: keeping the facts in a package-level map keyed by the
+// coordinator keeps it reachable and fails this test.
+func TestBatchCutoverFactsDoNotRetainCoordinator(t *testing.T) {
+	ref := func() weak.Pointer[coordinator] {
+		c := newBatchRuntimeCoordinator()
+		BindCoordinatorBatchCutoverFacts(c, unknownBatchCutoverFacts{})
+		require.Equal(t, unknownBatchCutoverFacts{}, coordinatorBatchCutoverFacts(c))
+		return weak.Make(c)
+	}()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return ref.Value() == nil
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 // ---- TestBatchCutoverSelectedDebtON: a settled root's selected debt is
