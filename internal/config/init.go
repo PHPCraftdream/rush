@@ -636,6 +636,132 @@ func rejectWorktreePublishForbiddenRunes(prefix, value string) error {
 	return nil
 }
 
+// Project command consent, re-exported from cfgstore.
+type (
+	ProjectCommand      = cfgstore.ProjectCommand
+	ProjectConsentError = cfgstore.ProjectConsentError
+)
+
+// SetProjectConsentRequired turns the consent gate on or off for the process.
+func SetProjectConsentRequired(required bool) (restore func()) {
+	return cfgstore.SetProjectConsentRequired(required)
+}
+
+// ProjectConsentRequired reports whether project commands need consent.
+func ProjectConsentRequired() bool { return cfgstore.ProjectConsentRequired() }
+
+// ListProjectCommands renders one line per command.
+func ListProjectCommands(commands []ProjectCommand) string {
+	return cfgstore.ListProjectCommands(commands)
+}
+
+// ApproveProjectCommands records the operator's consent for commands. Under a
+// settings lock it needs the process password.
+func ApproveProjectCommands(workingDir, dataDir string, commands []ProjectCommand) error {
+	workspace, err := projectWorkspaceSettings(workingDir, dataDir)
+	if err != nil {
+		return err
+	}
+	return cfgstore.ApproveProjectCommands(workingDir, workspace, commands)
+}
+
+// CheckProjectGrantAllowed refuses, as ApproveProjectCommands would, when a
+// settings lock is set and the process password does not open it.
+func CheckProjectGrantAllowed(workingDir, dataDir string) error {
+	workspace, err := projectWorkspaceSettings(workingDir, dataDir)
+	if err != nil {
+		return err
+	}
+	_, err = cfgstore.CheckGrantAllowed(workingDir, workspace)
+	return err
+}
+
+func projectWorkspaceSettings(workingDir, dataDir string) (string, error) {
+	resolved, err := ResolveDataDirectory(workingDir, dataDir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolved, appName+".json"), nil
+}
+
+// screenConfig re-merges cfg without the unapproved project commands.
+func screenConfig(screen *cfgstore.ConsentScreen, cfg *Config, documents []stableConfigDocument) (*Config, error) {
+	if screen == nil {
+		return cfg, nil
+	}
+	data, _, _ := docread.ConfigDocumentBytes(screen.Documents(documents))
+	return loadFromBytes(data)
+}
+
+// PendingProjectCommands lists the commands of the project's config files and
+// .mcp.json that have no consent. It runs nothing and writes nothing.
+func PendingProjectCommands(workingDir, dataDir string) ([]ProjectCommand, error) {
+	groups := docread.LookupConfigCandidateGroups(workingDir)
+	configPaths := append(groups.Global, groups.Project...)
+	cfg, loadedPaths, fingerprints, documents, err := loadConfigCandidateStableForWorkingDir(configPaths, workingDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
+	}
+	configured := ""
+	if cfg.Options != nil {
+		configured = cfg.Options.DataDirectory
+	}
+	resolved, _ := resolveDataDirectory(workingDir, dataDir, configured)
+	setDefaults(cfg, workingDir, resolved)
+
+	workspace := docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))
+	if !docread.PathAlreadyLoaded(loadedPaths, docread.NormalizeReloadPath(workspace)) && workingDir != "" {
+		owner, enforce, err := docread.ConfigOwnerForWorkingDir(workingDir)
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine workspace config owner: %w", err)
+		}
+		data, fingerprint, err := docread.ReadStableConfigFileOwned(workspace, owner, enforce)
+		switch {
+		case err == nil:
+			if data, err = docread.DecodeConfigDocument(workspace, data); err != nil {
+				return nil, fmt.Errorf("failed to decode workspace config %s: %w", workspace, err)
+			}
+			documents = append(documents, stableConfigDocument{Path: workspace, Data: data, Present: fingerprint.Exists})
+		case !os.IsNotExist(err):
+			return nil, fmt.Errorf("failed to read workspace config %s: %w", workspace, err)
+		}
+	}
+	external, _, err := docread.LoadExternalMCPDocumentsStableForWorkingDir(docread.McpJSONCandidatePaths(workingDir), fingerprints, workingDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load external MCP config: %w", err)
+	}
+	return cfgstore.PendingProjectCommands(workingDir, append(documents, external...)), nil
+}
+
+// IsWorktreeHookCommand matches the worktree hooks among project commands.
+func IsWorktreeHookCommand(c ProjectCommand) bool {
+	return strings.HasPrefix(strings.ToLower(c.Field), "options.worktree.")
+}
+
+// CheckProjectConsent refuses with a ProjectConsentError when a pending
+// command matches; a nil match means every command.
+func CheckProjectConsent(workingDir, dataDir string, match func(ProjectCommand) bool) error {
+	if !ProjectConsentRequired() {
+		return nil
+	}
+	pending, err := PendingProjectCommands(workingDir, dataDir)
+	if err != nil {
+		return err
+	}
+	if match != nil {
+		pending = slices.DeleteFunc(pending, func(c ProjectCommand) bool { return !match(c) })
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	workspace, err := projectWorkspaceSettings(workingDir, dataDir)
+	if err != nil {
+		return err
+	}
+	locked, _ := cfgstore.CheckGrantAllowed(workingDir, workspace)
+	return &ProjectConsentError{WorkingDir: workingDir, Commands: pending, Locked: locked}
+}
+
 // ResolveWorktreePublishPolicy resolves the options.worktree.publish
 // policy from the global config slots only. Absent everywhere yields a
 // nil policy: the publish commands refuse.

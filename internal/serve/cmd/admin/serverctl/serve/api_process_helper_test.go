@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 )
 
 // apiProcessFixture keeps all API CLI global state, the CLI working directory
@@ -72,6 +73,9 @@ func TestAPIProcessHelperProcess(t *testing.T) {
 	}
 	var args []string
 	if err := json.Unmarshal([]byte(os.Getenv(apiProcessArgsEnv)), &args); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdtest.TrustProject(args); err != nil {
 		t.Fatal(err)
 	}
 	os.Args = append([]string{"rush"}, args...)
