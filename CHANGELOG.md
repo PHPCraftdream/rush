@@ -13,6 +13,9 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 - Config: under a settings lock a direct edit of `options.network` no longer applies on reload; `"debug": false` in the workspace settings no longer overrides `--debug`, and project skill paths are no longer listed twice.
 
 - CLI models: a CLI model that orchestrates is told that it cannot answer a held sub-agent question, instead of being advised to call `inject_agent`, which its tool bridge does not serve.
+- Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
+
+- Removed: dead coordinator setters, unused SQL queries and the never-initialised telemetry package; the always-empty `x-rush-id` request header is gone.
 
 - Security: a wildcard in place of a symlink's or junction's name no longer lets the CLI bridge's `Glob` list files outside the directory it asked permission for, and the built-in `bash` tool's question names the resolved working directory.
 
