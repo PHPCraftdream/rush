@@ -270,6 +270,10 @@ Standard input provides the full context as JSON:
 ```
 
 Note that `tool_input` field contains the raw JSON the model sent to the tool.
+When hooks are configured, Rush refuses a call before running them if two keys
+of one object differ only in case (or repeat), or if a key differs only in case
+from a field of the tool schema: the tool would read such input differently
+from your hook.
 
 To parse the stdin JSON in your hook script, read from stdin and use a tool like
 `jq`:
