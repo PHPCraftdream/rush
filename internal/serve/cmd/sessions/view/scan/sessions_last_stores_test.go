@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -67,4 +68,32 @@ func TestSessionsLastFallback_NotFoundNamesStores(t *testing.T) {
 	require.Contains(t, msg, ".rush/agent-dbs/wt-a/.rush")
 	require.Contains(t, msg, "searched stores")
 	require.NotContains(t, msg, mainRoot, "store labels must stay relative")
+}
+
+// Revert-check: `immutable := false` in sessobs.ReadStable.
+func TestSessionsLast_CleanStoresGetNoNewFiles(t *testing.T) {
+	mainRoot, mainData, isoData, _ := crossStoreEnv(t)
+	seedStoreSession(t, mainData, "clean-main", "main", 1000, "")
+	seedStoreSession(t, isoData, "clean-iso", "isolated", 1000, "")
+	cmdtest.CloseStoreCleanly(t, mainData)
+	cmdtest.CloseStoreCleanly(t, isoData)
+	before := cmdtest.FileNames(t, mainRoot)
+
+	for _, id := range []string{"clean-main", "clean-iso"} {
+		_, _, err := runLastCmdE2E(t, mainRoot, mainData, nil, id)
+		require.NoError(t, err)
+		require.Equal(t, before, cmdtest.FileNames(t, mainRoot), "last %s", id)
+	}
+}
+
+// Revert-check: drop the ErrStoreMissing branch in sessobs.ReadSession.
+func TestSessionsLastFallback_SelectedStoreMissing(t *testing.T) {
+	mainRoot, _, isoData, _ := crossStoreEnv(t)
+	seedStoreSession(t, isoData, "sess-iso-last-1", "isolated store row", time.Now().Unix()-120, "")
+	empty := t.TempDir()
+
+	stdout, _, err := runLastCmdE2E(t, mainRoot, empty, nil, "sess-iso-last-1")
+	require.NoError(t, err)
+	require.Contains(t, stdout, "found in store .rush/agent-dbs/wt-a/.rush")
+	require.NoFileExists(t, storepath.ActivePath(empty), "a read must not create the store")
 }
