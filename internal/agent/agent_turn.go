@@ -694,7 +694,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		attemptCtx, attemptCancel := context.WithCancel(genCtx)
 		stall.ArmAttemptCancel(attemptCancel)
 		var streamErr error
-		result, streamErr = agent.Stream(attemptCtx, ts.streamCall(attemptHistory, attemptFiles, maxOutputTokens))
+		result, streamErr = agent.Stream(turnstep.ChargeFailedRuns(attemptCtx, a, a.messages, a.sessions, smartModel, call.SessionID, turnstep.AssistantID(&ts.mu, &ts.currentAssistant)), ts.streamCall(attemptHistory, attemptFiles, maxOutputTokens))
 		select {
 		case stoppedErr := <-stopObserved:
 			streamErr = stoppedErr

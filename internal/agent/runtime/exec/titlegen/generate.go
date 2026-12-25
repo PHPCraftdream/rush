@@ -339,7 +339,13 @@ func (g *Gen) Generate(ctx context.Context, sessionID string, userPrompt string,
 		} else {
 			streamCall.ProviderOptions = nil
 		}
-		resp, err = agent.Stream(ctx, streamCall)
+		// A CLI run that fails is billed too.
+		attemptCtx := cliprovider.WithFailedCost(ctx, func(m fantasy.ProviderMetadata) {
+			g.charge(ctx, sessionID, attempt.model, &fantasy.AgentResult{Steps: []fantasy.StepResult{
+				{Response: fantasy.Response{ProviderMetadata: m}},
+			}})
+		})
+		resp, err = agent.Stream(attemptCtx, streamCall)
 		if err != nil {
 			slog.Error("Error generating title with "+attempt.name+" model; trying next", "err", err)
 			continue
