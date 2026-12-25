@@ -687,3 +687,12 @@ func TestConfigDiskSyncFirstDelayBoundaryDraws(t *testing.T) {
 		})
 	}
 }
+
+// A candidate set other than the discovered one is itself a change.
+// Breaks when candidateInputsChanged stops comparing the config path set.
+func TestCandidateSetDifferenceIsAChange(t *testing.T) {
+	dir := t.TempDir()
+	external := docread.McpJSONCandidatePaths(dir)
+	require.False(t, candidateInputsChanged(dir, docread.LookupConfigCandidates(dir), external, nil))
+	require.True(t, candidateInputsChanged(dir, []string{filepath.Join(dir, "other.json")}, external, nil))
+}
