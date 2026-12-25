@@ -6,10 +6,12 @@ package sessscan
 // prints -- there is no second status machinery here.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -114,152 +116,165 @@ rush sessions list --all-stores
 		if err != nil {
 			return err
 		}
-		obs, err := sessobs.Open(cmd.Context(), dataDir)
-		if err != nil {
+		// Output is buffered: the read may run more than once.
+		var out, warn bytes.Buffer
+		if err := sessobs.Read(cmd.Context(), dataDir, func(obs *sessobs.Observer) error {
+			out.Reset()
+			warn.Reset()
+			return writeSessionList(cmd.Context(), obs, asJSON, &out, &warn)
+		}); err != nil {
 			return err
 		}
-		defer obs.Close()
-		a := obs.App
-
-		sessions, err := a.Sessions.List(cmd.Context())
-		if treestore.IsUnreadable(err) {
-			fmt.Fprintln(cmd.ErrOrStderr(), "warning: the list is incomplete:", err)
-		} else if err != nil {
-			return fmt.Errorf("failed to list sessions: %w", err)
+		if _, err := cmd.ErrOrStderr().Write(warn.Bytes()); err != nil {
+			return err
 		}
+		_, err = os.Stdout.Write(out.Bytes())
+		return err
+	},
+}
 
-		// Filter out internal child sessions (sub-agents, title-generators).
-		visible := sessions[:0]
+// writeSessionList renders the single-store listing of obs.
+func writeSessionList(ctx context.Context, obs *sessobs.Observer, asJSON bool, out, warn io.Writer) error {
+	a, dataDir := obs.App, obs.DataDir
+
+	sessions, err := a.Sessions.List(ctx)
+	if treestore.IsUnreadable(err) {
+		fmt.Fprintln(warn, "warning: the list is incomplete:", err)
+	} else if err != nil {
+		return fmt.Errorf("failed to list sessions: %w", err)
+	}
+
+	// Filter out internal child sessions (sub-agents, title-generators).
+	visible := sessions[:0]
+	for _, s := range sessions {
+		if s.ParentSessionID != "" {
+			continue
+		}
+		visible = append(visible, s)
+	}
+	sessions = visible
+
+	// Order by delegation-subtree activity (#1130): a busy child keeps
+	// its root on top without the child ever writing the parent's
+	// updated_at. A failed activity read degrades to the row's own
+	// timestamp (the unsorted order is still valid output).
+	sesskit.OrderBySubtreeActivity(ctx, a.Sessions, sessions)
+
+	// One classifier for the whole list (R-ACT): every STATUS comes from
+	// App.SessionActivityBatch -- the same verdicts `sessions why` prints --
+	// with no per-session promotion layers. The verdict renders through
+	// the one shared STATUS label (sessionStatusLabel,
+	// sessions_status_label.go): in turn / between turns -> "running"
+	// (live work), delegating -> "delegating", crashed -> "crashed"; an
+	// ended session renders from its recorded ended_reason -- "done" for
+	// the known vocabulary, "paused: provider peak hours" for
+	// peak_hours, anything unknown verbatim (never "done"); idle ->
+	// blank (at rest). A live status with a recorded ended_reason is
+	// annotated "(exit <reason>)" so list surfaces the same exit fact
+	// `sessions status` reports. In-process knowledge (the coordinator's parked-delegation
+	// registry) is deliberately not consulted: a parked delegation keeps
+	// its own live batch root, so another process sees the same
+	// verdict (decision 9).
+	ids := idsOf(sessions)
+	batchFacts := sesskit.BatchRuntimeFacts(ctx, a, dataDir, ids)
+	var statusByID map[string]string
+	var awaitingByID map[string]sessionnotice.ChildQuestion
+	activities, actErr := a.SessionActivityBatch(ctx, ids)
+	if actErr != nil {
+		return fmt.Errorf("failed to classify sessions: %w", actErr)
+	}
+	statusByID, awaitingByID = sesskit.ListStatusesWithAwaiting(ctx, sesskit.SessionQuestionReaderForApp(a), activities, ids)
+	for _, id := range ids {
+		bf := batchFacts[id]
+		st := statusByID[id]
+		st += sesskit.BatchStatusAnnotation(bf)
+		// A held batch question annotates the status with the
+		// same "(awaiting answer)" substate the legacy path used to print.
+		// The fallback also surfaces when the status is empty (at
+		// rest), so a held question never renders as blank/at rest.
+		if bf.HasQuestion {
+			if st == "" {
+				st = "batch question awaiting answer"
+			} else if !strings.Contains(st, "awaiting answer") {
+				st += " (awaiting answer)"
+			}
+		}
+		statusByID[id] = st
+	}
+
+	// Additive delegation-activity annotation on delegating rows only:
+	// the same word status/watch print. Column meanings stay as they
+	// are; a row with no held batch evidence is untouched.
+	nowUnix := time.Now().Unix()
+	delegatingIDs := make([]string, 0)
+	for _, id := range ids {
+		bf := batchFacts[id]
+		if !strings.HasPrefix(statusByID[id], "delegating") || (!bf.Live && len(bf.Roots) == 0) {
+			continue
+		}
+		delegatingIDs = append(delegatingIDs, id)
+	}
+	delegationSuffix := map[string]string{}
+	if len(delegatingIDs) > 0 {
+		evidence := sesskit.ReadDelegationEvidence(ctx, obs, delegatingIDs)
+		for _, id := range delegatingIDs {
+			ev := evidence[id]
+			workers := sesskit.DelegationLiveWorkerIDs(ev)
+			kind, detail := sesskit.DelegationWaitForBatch(activities.ByID[id].Verdict.WaitingOn, batchFacts[id].AwaitingAnswer(), batchFacts[id].Roots)
+			act := sesskit.ReduceDelegationActivity(sesskit.DelegationActivityInput{
+				Evidence:   ev,
+				Now:        nowUnix,
+				Alive:      sesskit.DelegationWorkerLiveness(ctx, a, workers),
+				Pulse:      sesskit.DelegationWorkerPulses(dataDir, workers),
+				WaitKind:   kind,
+				WaitDetail: detail,
+			})
+			delegationSuffix[id] = delegationStatusAnnotation(act)
+		}
+	}
+
+	if asJSON {
+		enc := json.NewEncoder(out)
 		for _, s := range sessions {
-			if s.ParentSessionID != "" {
-				continue
+			item := makeSessionListItem(s, sesskit.SessionBudget(ctx, a.Sessions, s))
+			if st := statusByID[s.ID]; st != "" {
+				item.Status = st
 			}
-			visible = append(visible, s)
-		}
-		sessions = visible
-
-		// Order by delegation-subtree activity (#1130): a busy child keeps
-		// its root on top without the child ever writing the parent's
-		// updated_at. A failed activity read degrades to the row's own
-		// timestamp (the unsorted order is still valid output).
-		sesskit.OrderBySubtreeActivity(cmd.Context(), a.Sessions, sessions)
-
-		// One classifier for the whole list (R-ACT): every STATUS comes from
-		// App.SessionActivityBatch -- the same verdicts `sessions why` prints --
-		// with no per-session promotion layers. The verdict renders through
-		// the one shared STATUS label (sessionStatusLabel,
-		// sessions_status_label.go): in turn / between turns -> "running"
-		// (live work), delegating -> "delegating", crashed -> "crashed"; an
-		// ended session renders from its recorded ended_reason -- "done" for
-		// the known vocabulary, "paused: provider peak hours" for
-		// peak_hours, anything unknown verbatim (never "done"); idle ->
-		// blank (at rest). A live status with a recorded ended_reason is
-		// annotated "(exit <reason>)" so list surfaces the same exit fact
-		// `sessions status` reports. In-process knowledge (the coordinator's parked-delegation
-		// registry) is deliberately not consulted: a parked delegation keeps
-		// its own live batch root, so another process sees the same
-		// verdict (decision 9).
-		ids := idsOf(sessions)
-		batchFacts := sesskit.BatchRuntimeFacts(cmd.Context(), a, dataDir, ids)
-		var statusByID map[string]string
-		var awaitingByID map[string]sessionnotice.ChildQuestion
-		activities, actErr := a.SessionActivityBatch(cmd.Context(), ids)
-		if actErr != nil {
-			return fmt.Errorf("failed to classify sessions: %w", actErr)
-		}
-		statusByID, awaitingByID = sesskit.ListStatusesWithAwaiting(cmd.Context(), sesskit.SessionQuestionReaderForApp(a), activities, ids)
-		for _, id := range ids {
-			bf := batchFacts[id]
-			st := statusByID[id]
-			st += sesskit.BatchStatusAnnotation(bf)
-			// A held batch question annotates the status with the
-			// same "(awaiting answer)" substate the legacy path used to print.
-			// The fallback also surfaces when the status is empty (at
-			// rest), so a held question never renders as blank/at rest.
-			if bf.HasQuestion {
-				if st == "" {
-					st = "batch question awaiting answer"
-				} else if !strings.Contains(st, "awaiting answer") {
-					st += " (awaiting answer)"
-				}
+			if q, ok := awaitingByID[s.ID]; ok {
+				item.AwaitingAnswer = true
+				item.AwaitingChild = q.ChildSessionID
+				item.AwaitingQuestion = q.Question
 			}
-			statusByID[id] = st
-		}
-
-		// Additive delegation-activity annotation on delegating rows only:
-		// the same word status/watch print. Column meanings stay as they
-		// are; a row with no held batch evidence is untouched.
-		nowUnix := time.Now().Unix()
-		delegatingIDs := make([]string, 0)
-		for _, id := range ids {
-			bf := batchFacts[id]
-			if !strings.HasPrefix(statusByID[id], "delegating") || (!bf.Live && len(bf.Roots) == 0) {
-				continue
-			}
-			delegatingIDs = append(delegatingIDs, id)
-		}
-		delegationSuffix := map[string]string{}
-		if len(delegatingIDs) > 0 {
-			evidence := sesskit.ReadDelegationEvidence(cmd.Context(), obs, delegatingIDs)
-			for _, id := range delegatingIDs {
-				ev := evidence[id]
-				workers := sesskit.DelegationLiveWorkerIDs(ev)
-				kind, detail := sesskit.DelegationWaitForBatch(activities.ByID[id].Verdict.WaitingOn, batchFacts[id].AwaitingAnswer(), batchFacts[id].Roots)
-				act := sesskit.ReduceDelegationActivity(sesskit.DelegationActivityInput{
-					Evidence:   ev,
-					Now:        nowUnix,
-					Alive:      sesskit.DelegationWorkerLiveness(cmd.Context(), a, workers),
-					Pulse:      sesskit.DelegationWorkerPulses(dataDir, workers),
-					WaitKind:   kind,
-					WaitDetail: detail,
-				})
-				delegationSuffix[id] = delegationStatusAnnotation(act)
-			}
-		}
-
-		if asJSON {
-			enc := json.NewEncoder(os.Stdout)
-			for _, s := range sessions {
-				item := makeSessionListItem(s, sesskit.SessionBudget(cmd.Context(), a.Sessions, s))
-				if st := statusByID[s.ID]; st != "" {
-					item.Status = st
-				}
-				if q, ok := awaitingByID[s.ID]; ok {
-					item.AwaitingAnswer = true
-					item.AwaitingChild = q.ChildSessionID
-					item.AwaitingQuestion = q.Question
-				}
-				if bf, ok := batchFacts[s.ID]; ok {
-					// A held question with no visible root and a complete read
-					// must still surface, so the answer flag sits outside the
-					// roots/unknown guard (false in the common no-question
-					// case, so the omitempty wire shape is unchanged).
-					item.BatchAwaitingAnswer = bf.AwaitingAnswer()
-					if len(bf.Roots) > 0 || bf.Unknown {
-						item.BatchRoots = len(bf.Roots)
-						item.BatchDebt = bf.Debt
-						if bf.Unknown {
-							item.BatchStatus = "unknown"
-						} else {
-							item.BatchStatus = "live"
-						}
+			if bf, ok := batchFacts[s.ID]; ok {
+				// A held question with no visible root and a complete read
+				// must still surface, so the answer flag sits outside the
+				// roots/unknown guard (false in the common no-question
+				// case, so the omitempty wire shape is unchanged).
+				item.BatchAwaitingAnswer = bf.AwaitingAnswer()
+				if len(bf.Roots) > 0 || bf.Unknown {
+					item.BatchRoots = len(bf.Roots)
+					item.BatchDebt = bf.Debt
+					if bf.Unknown {
+						item.BatchStatus = "unknown"
+					} else {
+						item.BatchStatus = "live"
 					}
 				}
-				if err := enc.Encode(item); err != nil {
-					return err
-				}
 			}
-			return nil
+			if err := enc.Encode(item); err != nil {
+				return err
+			}
 		}
+		return nil
+	}
 
-		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "HASH\tID\tTITLE\tMSGS\tSTATUS\tUPDATED\tTOKENS\tCOST")
-		for _, s := range sessions {
-			cost := sesskit.SessionBudget(cmd.Context(), a.Sessions, s)
-			fmt.Fprint(tw, formatSessionRow(s, statusOrDash(statusByID[s.ID]+delegationSuffix[s.ID]), cost))
-		}
-		return tw.Flush()
-	},
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "HASH\tID\tTITLE\tMSGS\tSTATUS\tUPDATED\tTOKENS\tCOST")
+	for _, s := range sessions {
+		cost := sesskit.SessionBudget(ctx, a.Sessions, s)
+		fmt.Fprint(tw, formatSessionRow(s, statusOrDash(statusByID[s.ID]+delegationSuffix[s.ID]), cost))
+	}
+	return tw.Flush()
 }
 
 var sessionsListFlagsOnce sync.Once
@@ -418,7 +433,7 @@ func makeSessionListItem(s coresession.Session, costUSD float64) sessionListItem
 //
 // One table spans every store the datadir discovery helper names. Every
 // store is opened ONLY through the strictly read-only observer
-// (sessobs.Open: mode=ro + PRAGMA query_only, no writer-init, no lock
+// (sessobs.Read: mode=ro + PRAGMA query_only, no writer-init, no lock
 // acquire, no migration); a store that cannot be read becomes an
 // "unreadable" row and never aborts the command.
 
@@ -549,7 +564,11 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 
 	openCtx, cancel := context.WithTimeout(ctx, crossStoreOpenBudget)
 	defer cancel()
-	obs, err := sessobs.Open(openCtx, cand.Path)
+	var rows []crossStoreRow
+	err := sessobs.Read(openCtx, cand.Path, func(obs *sessobs.Observer) error {
+		rows = crossStoreRowsObserved(ctx, openCtx, obs, storeCell, cand, worktrees, beats, now, since)
+		return nil
+	})
 	if err != nil {
 		if errors.Is(err, sessobs.ErrStoreMissing) {
 			return nil
@@ -560,8 +579,11 @@ func crossStoreRowsForStore(ctx context.Context, mainRoot string, cand datadir.S
 			store: storeCell,
 		}}
 	}
-	defer obs.Close()
+	return rows
+}
 
+// crossStoreRowsObserved builds the rows of one opened store.
+func crossStoreRowsObserved(ctx, openCtx context.Context, obs *sessobs.Observer, storeCell string, cand datadir.StoreCandidate, worktrees []datadir.WorktreeRef, beats map[string]heartbeat.Entry, now time.Time, since time.Duration) []crossStoreRow {
 	// Trees that cannot be read get one row; the other sessions are still listed.
 	var rows []crossStoreRow
 	sessions, err := obs.App.Sessions.List(openCtx)

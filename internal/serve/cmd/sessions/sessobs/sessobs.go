@@ -7,8 +7,10 @@
 // read-services handle that never goes through setupApp or app.New — so no
 // writer-init/migrate lock, no migration, no repair, no recovery sweep, and
 // no global heartbeat scan can ever block or modify the store. A missing,
-// incompatible or locked store is reported as unavailable; nothing is ever
-// created or written.
+// incompatible or locked store is reported as unavailable; no data is ever
+// written. Read (one-shot: list, status) also creates no files beside a
+// cleanly closed shared store; Open (long reads such as watch) may create
+// -wal and -shm beside a WAL database, as does a tree database either way.
 package sessobs
 
 import (
@@ -84,8 +86,8 @@ type Observer struct {
 	tree *treestore.Store // nil unless tree data is switched on
 }
 
-// Close releases the read-only pool. It performs no store cleanup: a
-// strictly read-only observer creates no sidecar files and removes none.
+// Close releases the read-only pool. It performs no store cleanup: sidecar
+// files are left as they are.
 func (o *Observer) Close() error {
 	if o == nil || o.DB == nil {
 		return nil
@@ -119,8 +121,12 @@ func ResolveDataDirFrom(cwd string, cmd *cobra.Command) (string, error) {
 
 // Open opens the selected data directory's active session store strictly
 // read-only. A missing store, a foreign schema, or a store that cannot be
-// read returns a wrapped ErrStoreUnavailable and nothing else is touched.
+// read returns a wrapped ErrStoreUnavailable and no data is touched.
 func Open(ctx context.Context, dataDir string) (*Observer, error) {
+	return open(ctx, dataDir, OpenRO)
+}
+
+func open(ctx context.Context, dataDir string, openDB func(context.Context, string) (*sql.DB, error)) (*Observer, error) {
 	dbPath := storepath.ActivePath(dataDir)
 	if _, err := os.Stat(dbPath); err != nil {
 		if os.IsNotExist(err) {
@@ -130,7 +136,7 @@ func Open(ctx context.Context, dataDir string) (*Observer, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, openBudget)
 	defer cancel()
-	conn, err := OpenRO(ctx, dbPath)
+	conn, err := openDB(ctx, dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
