@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/config"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/stretchr/testify/require"
 )
@@ -175,6 +176,22 @@ func TestSyncUpToDate(t *testing.T) {
 		_, statErr = os.Stat(marker)
 		require.True(t, os.IsNotExist(statErr), "hook ran on an up_to_date sync")
 	})
+}
+
+// Fails if sync_run.go drops the CheckProjectConsent call. Not parallel: the
+// consent gate is process-wide.
+func TestSyncProjectHookNeedsConsent(t *testing.T) {
+	t.Cleanup(config.SetProjectConsentRequired(true))
+	main, lane := syncMainAheadRepo(t)
+	writeSyncProjectConfig(t, main, syncHookConfig(t, map[string]any{
+		"after_sync": []any{syncDebugHook("hook-marker.txt")},
+	}))
+	before := syncFingerprint(t, lane)
+
+	_, _, err := runSync(t, main, "task-a", syncCall{From: "main", FromSet: true})
+	var refused *config.ProjectConsentError
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, before, syncFingerprint(t, lane))
 }
 
 func TestSyncConflictAbortsAndRestores(t *testing.T) {

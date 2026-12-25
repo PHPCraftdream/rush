@@ -70,7 +70,7 @@ type WakeScheduleStore struct {
 
 	// workspaceRoot is the process's canonical checkout root, and workDir
 	// the directory its branch would be read from. home is the SEPARATE
-	// "owns its own data directory" flag (config.WorkspaceHome() in
+	// "owns its own data directory" flag (ConfigStore.WorkspaceHome in
 	// production) -- never derived from the root. None are mutated after
 	// construction.
 	workspaceRoot string

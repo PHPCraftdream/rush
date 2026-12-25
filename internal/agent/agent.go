@@ -245,11 +245,11 @@ type sessionAgent struct {
 	config *config.ConfigStore
 
 	// wsHomeOverride is the WS-1 test seam (#1142 step C): when non-nil it
-	// replaces config.WorkspaceHome() in processWorkspace, so a test can
-	// model a shared-from-linked process (non-empty workspace, home=false)
+	// replaces the ConfigStore's WorkspaceHome in processWorkspace, so a test
+	// can model a shared-from-linked process (non-empty workspace, home=false)
 	// without a config store that would produce one. Production wiring never
-	// sets it; home in production comes from the single source
-	// config.WorkspaceHome() (false only for a linked worktree on the shared data directory, SD-D #1143).
+	// sets it; home in production comes from ConfigStore.WorkspaceHome
+	// (false only for a linked worktree on the shared data directory, SD-D #1143).
 	wsHomeOverride *bool
 
 	// onSessionIdle, when non-nil, fires with a session id every time THIS
