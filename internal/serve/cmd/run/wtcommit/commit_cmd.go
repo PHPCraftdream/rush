@@ -279,6 +279,11 @@ func runWorktreeCommit(cmd *cobra.Command, args []string, liveProbe LiveProbe) e
 	for _, h := range options.BeforeCommit {
 		hooks = append(hooks, wthooks.Hook{Cmd: h.Cmd, Paths: h.Paths})
 	}
+	if len(hooks) > 0 {
+		if err := config.CheckProjectConsent(lane.MainRoot, "", config.IsWorktreeHookCommand); err != nil {
+			return err
+		}
+	}
 
 	// Build the selection and refuse pre-staged paths outside it BEFORE
 	// any staging: this command never resets the index.
