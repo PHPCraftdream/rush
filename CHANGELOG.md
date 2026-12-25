@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- CLI models: a CLI model that orchestrates now has rush's own `agent` tool and only the built-in tools its turn holds; `claude` loses its own `Task` and `Agent` when `agent` is offered, and the CLIs' MCP tool-call limits are raised.
+
+- Config: load and reload build the configuration the same way, so a reload runs the same validations, keeps `--debug` and the walk limits and ignores `options.worktree.publish` from a project file. Under a settings lock a direct edit of `providers` or `mcp` in the user or a project config file no longer applies on reload, only after a restart.
+
+- Removed: the LSP WebSocket commands (`set`, `add`, `remove`, `update`) and the `lsp_state` event, which had no handlers; settings that are accepted but have no effect now say so.
+
 - Breaking (security): commands from project config files (MCP servers, hooks, `$(...)` substitutions, worktree hooks, provider redirections) run only with your consent: `rush trust` lists and allows them, and under a settings lock granting consent needs the password. A project `.env` no longer sets variables that make other programs run code.
 
 - Fixed: detached sub-agent and batch work keeps its API run's permission mode until it ends, so its permission prompts still reach the caller.
