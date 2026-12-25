@@ -62,6 +62,7 @@ func TestExplainSessionStatus_BatchPublishedQuestionNamesChildAndResume(t *testi
 		"the asking child must be named")
 	require.Contains(t, out, "child_session_id=\""+child.ID+"\"",
 		"the inject_agent answer path must name the child session")
+	require.Contains(t, out, "a CLI-model orchestrator has no such tool")
 	require.Contains(t, out, "status: batch live",
 		"the held delegation keeps the verdict live")
 	require.NotContains(t, out, "status: at rest")
