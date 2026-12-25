@@ -8,6 +8,18 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Added: `rush trust --revoke` takes back your consent for the current project's commands, which are then withheld until the next `rush trust`. Under a settings lock it needs the password; a running rush process keeps what it loaded until restart.
+
+- CLI models: the cost `claude` reports for a turn is added to the session, so `--max-cost` accumulates across turns (a resumed CLI session's earlier spend is not charged twice), and `claude` stopping on its own spend cap is now rush's max-cost stop. For `codex`, `gemini` and `qwen` rush warns once that `--max-cost` is not enforced.
+
+- Security: a stdio MCP server's stderr in a connection error no longer shows secrets from the server's `env`, arguments or substituted values.
+
+- Security: the CLI bridge's `Glob`, `Grep` and `Bash` permission questions name the real target behind a symlink or junction that leaves the workspace.
+
+- Fixed: `sessions list` and `sessions status` no longer create `-wal`/`-shm` files beside a cleanly closed session database.
+
+- Web: the sitter is saved per session, so a reload restores a tab's own sitter and turning it off no longer erases another session's.
+
 - CLI models: a CLI model that orchestrates now has rush's own `agent` tool and only the built-in tools its turn holds; `claude` loses its own `Task` and `Agent` when `agent` is offered, and the CLIs' MCP tool-call limits are raised.
 
 - Config: load and reload build the configuration the same way, so a reload runs the same validations, keeps `--debug` and the walk limits and ignores `options.worktree.publish` from a project file. Under a settings lock a direct edit of `providers` or `mcp` in the user or a project config file no longer applies on reload, only after a restart.
