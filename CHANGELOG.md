@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: an API run in `ask` mode is no longer auto-approved on a session the web UI has used, and skip-permissions no longer overrides `ask`. With several live runs on one session the strictest permission mode applies, and a run that fails to start no longer erases an earlier run's mode.
+
 - Added: `rush trust --revoke` takes back your consent for the current project's commands, which are then withheld until the next `rush trust`. Under a settings lock it needs the password; a running rush process keeps what it loaded until restart.
 
 - CLI models: the cost `claude` reports for a turn is added to the session, so `--max-cost` accumulates across turns (a resumed CLI session's earlier spend is not charged twice), and `claude` stopping on its own spend cap is now rush's max-cost stop. For `codex`, `gemini` and `qwen` rush warns once that `--max-cost` is not enforced.
