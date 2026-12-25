@@ -65,21 +65,21 @@ func Args(args []string, mask func(string) string) []string {
 		switch {
 		case secretNext && !strings.HasPrefix(arg, "-"):
 			arg = mask(arg)
-		case hasValue && value != "" && secretName(name):
+		case hasValue && value != "" && SecretName(name):
 			arg = name + "=" + mask(value)
-		case isHeader && secretName(header) && !strings.HasPrefix(headerValue, "//"):
+		case isHeader && SecretName(header) && !strings.HasPrefix(headerValue, "//"):
 			arg = header + ": " + mask(strings.TrimSpace(headerValue))
 		default:
 			arg = URL(arg, mask)
 		}
-		secretNext = strings.HasPrefix(args[i], "-") && !hasValue && secretName(args[i])
+		secretNext = strings.HasPrefix(args[i], "-") && !hasValue && SecretName(args[i])
 		masked[i] = arg
 	}
 	return masked
 }
 
-// secretName reports whether a flag, variable or header name is a secret's.
-func secretName(name string) bool {
+// SecretName reports whether a flag, variable or header name is a secret's.
+func SecretName(name string) bool {
 	// A space, slash or query is a value or a URL, not a name.
 	if strings.ContainsAny(name, " /?") {
 		return false

@@ -108,6 +108,16 @@ func TestStderrCaptureMasks(t *testing.T) {
 		require.Equal(t, "a true 1 debug", capture("a true 1 debug", "", "a", "1", "true", "debug"))
 	})
 
+	t.Run("a plain word is a secret only under a secret's name", func(t *testing.T) {
+		t.Parallel()
+		secrets := stdioSecrets(config.MCPConfig{}, nil, []string{
+			"MODE=production",
+			"ADMIN_PASSWORD=swordfish",
+			"REGION=abc-123-def",
+		})
+		require.ElementsMatch(t, secretSet{"swordfish", "abc-123-def"}, secrets)
+	})
+
 	t.Run("overlapping secrets", func(t *testing.T) {
 		t.Parallel()
 		require.Equal(t, "<****>", capture("<abcdefghij>", "abcdefg", "defghij"))
