@@ -219,8 +219,11 @@ func purgeRetention(p BatchCLIParams, loop *batchMaintenanceLoop, budget time.Du
 		slog.Debug("app: batch retention finished with errors", "err", err)
 	}
 	var err error
+	// Trees the other walks open anyway: an idle tree keeps its delivered
+	// notices until its session goes.
 	loop.purgeTree, err = routed.EachTreeWriterAfter(ctx, cutoverSessions(p), loop.purgeTree,
-		func(conn *sql.DB) error { return hosts.PurgeRetentionRows(ctx, conn, cutoff) })
+		func(conn *sql.DB) error { return hosts.PurgeRetentionRows(ctx, conn, cutoff) },
+		treestore.HasLiveBatch)
 	if err != nil {
 		slog.Debug("app: batch tree retention finished with errors", "err", err)
 	}
