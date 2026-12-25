@@ -45,6 +45,12 @@
   reader packages via the static reader scan below, or select nothing and
   stay tier1.
 
+## Source guards
+
+`[[source_guards]]` in `ci-policy.toml` lists test packages that read Go source
+they do not import: a changed `.go` file under `watch` selects `package`
+directly, without its importers.
+
 ## Static Go reader scan for non-Go changes (`ci_plan/goreader.py`)
 
 For every changed non-Go file that is not inert (in addition to any embed /
@@ -58,8 +64,10 @@ named function with exactly one simple named `string` path parameter may read
 `filepath.Join(<only literals..., filepath.FromSlash(param)>)` via an exact
 `os.ReadFile` or `ioutil.ReadFile`; its package is selected only when a direct
 callsite supplies a literal at the corresponding path argument (e.g.
-`readPipeline(t, ".goreleaser.yml")`). Paths resolve relative to the test
-package directory, and only in-repository relative paths count. The resolved,
+`readPipeline(t, ".goreleaser.yml")`). The same holds for a helper that reads
+its path parameter itself, with a literal or static `filepath.Join` at the
+callsite (e.g. `normalizedDoc(t, filepath.Join("..", "README.md"))`). Paths
+resolve relative to the test package directory, and only in-repository relative paths count. The resolved,
 normalized repo-relative path must exactly match the changed file; basenames
 alone do not match. Comments, and mock string mentions outside a recognized
 read path, do not count. Misses include helper aliases, methods/receivers,

@@ -3,11 +3,13 @@ package history
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/stretchr/testify/require"
-	_ "modernc.org/sqlite"
 )
 
 type recordingDBTX struct {
@@ -26,17 +28,22 @@ func (r *recordingDBTX) QueryRowContext(ctx context.Context, query string, args 
 	return r.DBTX.QueryRowContext(ctx, query, args...)
 }
 
+// newHistoryTestDB returns a migrated database holding the given sessions.
+func newHistoryTestDB(t *testing.T, sessionIDs ...string) *sql.DB {
+	t.Helper()
+	database := dbtest.OpenSingle(t, filepath.Join(t.TempDir(), "history.db"))
+	require.NoError(t, migrater.Migrate(context.Background(), database))
+	for _, id := range sessionIDs {
+		_, err := database.ExecContext(context.Background(),
+			`INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, 1, 1)`, id, id)
+		require.NoError(t, err)
+	}
+	return database
+}
+
 func TestListLatestSessionFilesRanksWithinSessionAndPath(t *testing.T) {
 	ctx := context.Background()
-	database, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, database.Close()) })
-	_, err = database.ExecContext(ctx, `CREATE TABLE files (
-		id TEXT PRIMARY KEY, session_id TEXT NOT NULL, path TEXT NOT NULL,
-		content TEXT NOT NULL, version INTEGER NOT NULL, created_at INTEGER NOT NULL,
-		updated_at INTEGER NOT NULL
-	)`)
-	require.NoError(t, err)
+	database := newHistoryTestDB(t, "requested", "other")
 	for _, file := range []struct {
 		id, sessionID, content string
 		version, createdAt     int64
@@ -59,20 +66,7 @@ func TestListLatestSessionFilesRanksWithinSessionAndPath(t *testing.T) {
 
 func TestCreateVersionUsesNextPathVersion(t *testing.T) {
 	ctx := context.Background()
-	database, err := sql.Open("sqlite", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, database.Close()) })
-	_, err = database.ExecContext(ctx, `CREATE TABLE sessions (id TEXT PRIMARY KEY)`)
-	require.NoError(t, err)
-	_, err = database.ExecContext(ctx, `INSERT INTO sessions VALUES ('prior-session'), ('new-session')`)
-	require.NoError(t, err)
-	_, err = database.ExecContext(ctx, `CREATE TABLE files (
-		id TEXT PRIMARY KEY, session_id TEXT NOT NULL, path TEXT NOT NULL,
-		content TEXT NOT NULL, version INTEGER NOT NULL, created_at INTEGER NOT NULL,
-		updated_at INTEGER NOT NULL, FOREIGN KEY(session_id) REFERENCES sessions(id),
-		UNIQUE(path, session_id, version)
-	)`)
-	require.NoError(t, err)
+	database := newHistoryTestDB(t, "prior-session", "new-session")
 	recorder := &recordingDBTX{DBTX: database}
 	q := db.New(recorder)
 	service := NewService(q, database).(*service)

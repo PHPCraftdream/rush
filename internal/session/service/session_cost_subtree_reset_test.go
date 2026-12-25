@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/dbtest"
+	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	"github.com/stretchr/testify/require"
 	"modernc.org/sqlite"
 )
@@ -61,51 +63,14 @@ func TestResetCostBase_PerformsUpdateBeforePostResetRead(t *testing.T) {
 	ctx := context.Background()
 	recorder := &resetSQLRecorder{}
 	path := filepath.Join(t.TempDir(), "reset-recording.DB")
-	conn := sql.OpenDB(resetRecordingConnector{inner: new(sqlite.Driver), dsn: path, recorder: recorder})
+	seed, err := dbtest.Open(path)
+	require.NoError(t, err)
+	require.NoError(t, migrater.Migrate(ctx, seed))
+	require.NoError(t, seed.Close())
+	conn := sql.OpenDB(resetRecordingConnector{inner: new(sqlite.Driver), dsn: dbtest.DSN(path) + "&_pragma=foreign_keys(ON)", recorder: recorder})
 	t.Cleanup(func() { _ = conn.Close() })
 
-	_, err := conn.ExecContext(ctx, `CREATE TABLE sessions (
-			id TEXT PRIMARY KEY,
-			parent_session_id TEXT,
-			title TEXT NOT NULL,
-			message_count INTEGER NOT NULL DEFAULT 0,
-			prompt_tokens INTEGER NOT NULL DEFAULT 0,
-			completion_tokens INTEGER NOT NULL DEFAULT 0,
-			cost REAL NOT NULL DEFAULT 0,
-			updated_at INTEGER NOT NULL DEFAULT 0,
-			created_at INTEGER NOT NULL DEFAULT 0,
-			summary_message_id TEXT,
-			todos TEXT,
-			smart_model_provider TEXT,
-			smart_model_id TEXT,
-			smart_model_reasoning_effort TEXT DEFAULT 'medium',
-			fast_model_provider TEXT,
-			fast_model_id TEXT,
-			fast_model_reasoning_effort TEXT DEFAULT 'medium',
-			worker_model_provider TEXT,
-			worker_model_id TEXT,
-			worker_model_reasoning_effort TEXT,
-			reviewer_model_provider TEXT,
-			reviewer_model_id TEXT,
-			reviewer_model_reasoning_effort TEXT,
-			system_prompt TEXT DEFAULT '',
-			yolo_enabled INTEGER NOT NULL DEFAULT 0,
-			deleted_todos TEXT NOT NULL DEFAULT '[]',
-			cancel_requested INTEGER NOT NULL DEFAULT 0,
-			ended_reason TEXT NOT NULL DEFAULT '',
-			budget_max_cost REAL NOT NULL DEFAULT 0,
-			budget_max_tokens INTEGER NOT NULL DEFAULT 0,
-			budget_timeout_sec INTEGER NOT NULL DEFAULT 0,
-			parent_cost_accounted REAL NOT NULL DEFAULT 0,
-			origin TEXT DEFAULT '' NOT NULL,
-			cost_self REAL NOT NULL DEFAULT 0,
-			cost_base REAL NOT NULL DEFAULT 0,
-			cost_parent_id TEXT NOT NULL DEFAULT '',
-			workspace_root TEXT NOT NULL DEFAULT '',
-			git_branch TEXT NOT NULL DEFAULT ''
-		)`)
-	require.NoError(t, err)
-	_, err = conn.ExecContext(ctx, `INSERT INTO sessions (id, title, cost_self, cost_parent_id) VALUES ('root', 'root', 1, '')`)
+	_, err = conn.ExecContext(ctx, `INSERT INTO sessions (id, title, created_at, updated_at, cost_self, cost_parent_id) VALUES ('root', 'root', 1, 1, 1, '')`)
 	require.NoError(t, err)
 	recorder.reset()
 

@@ -98,7 +98,7 @@ class JobPlanTests(unittest.TestCase):
     def test_exact_full_leaf_inventory(self):
         p={"mode":"full"}; outputs={k:True for k in ("ubuntu_needed","macos_needed","windows_needed","agent_selected","race_needed","web_changed","security_full","security_actions","security_deps")}
         jobs,not_run=gate.expected_jobs(p,outputs)
-        expected=["plan","checks","web","web-e2e","tests / test-ubuntu","tests / agent-ubuntu","tests / race-ubuntu","tests / test-native (macos-latest)","tests / windows-full-shards / plan-shards",*[f"tests / windows-full-shards / windows-shard ({x})" for x in "ABCD"],"tests / windows-full-shards / windows-agent","tests / windows-full-shards / shards-summary","security / codeql-go","security / codeql-actions","security / govulncheck","security / grype"]
+        expected=["plan","checks","web","web-e2e","tests / test-ubuntu","tests / agent-ubuntu","tests / race-ubuntu (core)","tests / race-ubuntu (app-config)","tests / test-native (macos-latest)","tests / windows-full-shards / plan-shards",*[f"tests / windows-full-shards / windows-shard ({x})" for x in "ABCD"],"tests / windows-full-shards / windows-agent","tests / windows-full-shards / shards-summary","security / codeql-go","security / codeql-actions","security / govulncheck","security / grype"]
         self.assertEqual(jobs,expected); self.assertFalse(any("windows-latest" in x["job"] for x in not_run))
     def test_native_required_prepare_cli_exports_both_lanes(self):
         plan={"schema_version":1,"mode":"tier1","per_os":{"linux":[],"darwin":[],"windows":[]},"race_packages":[],"not_run":[],"native_required":{"required":True},"head":SHA,"base":SHA}

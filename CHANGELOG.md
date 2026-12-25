@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: `rush sessions audit` no longer creates `-wal`/`-shm` files next to a cleanly closed store and orders sessions with equal times by id.
+
+- Fixed: two processes upgrading an old queue table at once no longer fail with `database is locked`.
+
 - Fixed: `permissions.run.lock_wrap` now applies to the commands of agent turns; the wait for the lock counts toward neither the wall nor the idle limit, `batch_stop` cancels it, `batch_output` reports `waiting_for_lock`, and the lock record names the command's process.
 
 - Fixed: races and hangs around locks: publishing a held question no longer deadlocks for 5 s, a cancelled `lock run` keeps the lock while its command lives, two waiters cannot take over one dead holder, database lock waits honour cancel, a stalled console cannot replace `--out`, the learned API mode no longer waits forever, and many waiters for one file lock no longer starve.

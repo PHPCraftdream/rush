@@ -31,6 +31,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/session/run/sessiontest"
 	core "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/require"
 )
 
@@ -146,72 +147,66 @@ func TestP1_1_StopWaitsForMainLoopWithTimeout(t *testing.T) {
 	close(blockCh)
 }
 
-// TestP1_1_TickUsesDeadlineBoundContext verifies that tick() uses a
-// deadline-bound context for DB reads, preventing indefinite hangs even
-// when Stop() is not being called. This is a defense-in-depth check.
+type readDeadline struct {
+	set  bool
+	left time.Duration
+}
+
+// deadlineRecordingService records the deadline of the first read of each scan.
+type deadlineRecordingService struct {
+	core.Service
+	tick, drain chan readDeadline
+}
+
+func recordDeadline(ctx context.Context, ch chan readDeadline) {
+	d, ok := ctx.Deadline()
+	select {
+	case ch <- readDeadline{set: ok, left: time.Until(d)}:
+	default:
+	}
+}
+
+func (s *deadlineRecordingService) ListPendingRunQueueEntries(ctx context.Context) ([]core.RunQueueEntry, error) {
+	recordDeadline(ctx, s.tick)
+	return s.Service.ListPendingRunQueueEntries(ctx)
+}
+
+func (s *deadlineRecordingService) ListPendingOrphanOutboxEntries(ctx context.Context) ([]db.OrphanCallOutbox, error) {
+	recordDeadline(ctx, s.drain)
+	return s.Service.ListPendingOrphanOutboxEntries(ctx)
+}
+
+// TestP1_1_TickUsesDeadlineBoundContext: the tick and orphan-drain reads run
+// under a bounded context even when nobody calls Stop().
 //
-// REVERT CHECK: Without the fix (using p.ctx directly), this test times
-// out because ListPendingRunQueueEntries blocks forever with no deadline.
+// REVERT CHECK: pass p.ctx instead of the 5s context in tick() or
+// drainOrphanOutbox().
 func TestP1_1_TickUsesDeadlineBoundContext(t *testing.T) {
 	t.Parallel()
 	sessiontest.LimitParallel(t)
-	sess, svc := setupTestSession(t, "test-session-p1-1-tick-deadline")
-	ctx := t.Context()
-
-	// Wrap the service to block on reads
-	blockingSvc := &blockingReadsService{Service: svc}
-	blockCh := make(chan struct{})
-
-	// Enqueue a durable call
-	idempotencyKey := "p1-1-tick-deadline-probe"
-	callData := map[string]any{"SessionID": sess.ID, "Prompt": "test prompt"}
-	callDataJSON, err := json.Marshal(callData)
-	require.NoError(t, err)
-	require.NoError(t, blockingSvc.EnqueueRunQueueEntry(ctx, idempotencyKey, sess.ID, callDataJSON))
-
-	// Create a coordinator that completes quickly
-	coord := newBlockingCoordinator()
-
-	// Start pump with short tick interval
-	pump := NewRunQueuePump(RunQueuePumpConfig{
-		Sessions:       blockingSvc,
-		Coordinator:    coord,
-		PumpInstanceID: "p1-1-tick-deadline-pump",
-		TestTick:       func() time.Duration { return 10 * time.Millisecond },
-		TestLeaseTTL:   100 * time.Millisecond,
-	})
-	pump.Start()
-
-	// Wait for at least one tick to complete
-	require.Eventually(t, func() bool {
-		return coord.entryCount.Load() > 0
-	}, 5*time.Second, 10*time.Millisecond, "pump must process the initial pending entry before we arm the block")
-
-	// Now block on the next DB read
-	blockingSvc.mu.Lock()
-	blockingSvc.blockNow = true
-	blockingSvc.blockCh = blockCh
-	blockingSvc.mu.Unlock()
-
-	// Wait for tick() to actually be blocked before relying on the timing
-	// assertions below.
-	require.Eventually(t, func() bool {
-		return blockingSvc.blockedCount.Load() > 0
-	}, 5*time.Second, 10*time.Millisecond, "tick() must have entered the blocked read")
-
-	// The tick() call should eventually fail with context deadline exceeded
-	// (after the 5-second timeout in tick), not hang forever. We verify this
-	// by waiting 6 seconds and checking that we're not deadlocked.
-	select {
-	case <-time.After(6 * time.Second):
-		// If we get here without deadlock, the context timeout worked
-		t.Log("tick() context timeout verified - no deadlock after 6 seconds")
-	case <-time.After(15 * time.Second):
-		t.Fatal("tick() appears to be deadlocked - context timeout not working")
+	_, base := setupTestSession(t, "test-session-p1-1-tick-deadline")
+	svc := &deadlineRecordingService{
+		Service: base,
+		tick:    make(chan readDeadline, 1),
+		drain:   make(chan readDeadline, 1),
 	}
 
-	// Unblock and cleanup
-	close(blockCh)
-	stillBusy := pump.Stop()
-	require.False(t, stillBusy, "Stop should return false (graceful) after unblock")
+	pump := NewRunQueuePump(RunQueuePumpConfig{
+		Sessions:       svc,
+		Coordinator:    newBlockingCoordinator(),
+		PumpInstanceID: "p1-1-tick-deadline-pump",
+		TestTick:       func() time.Duration { return 10 * time.Millisecond },
+	})
+	pump.Start()
+	t.Cleanup(func() { pump.Stop() })
+
+	for name, ch := range map[string]chan readDeadline{"tick": svc.tick, "orphan drain": svc.drain} {
+		select {
+		case got := <-ch:
+			require.True(t, got.set, "%s read must carry a deadline", name)
+			require.LessOrEqual(t, got.left, 5*time.Second, "%s read budget", name)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s read never happened", name)
+		}
+	}
 }

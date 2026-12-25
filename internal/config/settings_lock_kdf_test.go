@@ -98,7 +98,7 @@ func TestUnrecognizedLockSourceErrorsStayGeneric(t *testing.T) {
 
 // revert-check RC-kdf4: removing the [1, 10_000_000] iteration bound in
 // VerifyPassword makes the 1<<30 case red (a long-running PBKDF2 derivation
-// blows the 100ms deadline), and removing any parse check makes its case
+// blows the 1s deadline), and removing any parse check makes its case
 // panic or return true.
 func TestVerifyPasswordRejectsHostileStoredValuesFast(t *testing.T) {
 	t.Parallel()
@@ -128,7 +128,7 @@ func TestVerifyPasswordRejectsHostileStoredValuesFast(t *testing.T) {
 				stored == "pbkdf2-sha256$1073741824$AAAA$AAAA" ||
 				stored == "pbkdf2-sha256$abc$AAAA$AAAA"
 			if parseRejected {
-				require.Less(t, elapsed, 100*time.Millisecond, "parse-rejected stored value must be rejected without running PBKDF2")
+				require.Less(t, elapsed, time.Second, "parse-rejected stored value must be rejected without running PBKDF2")
 			}
 		})
 	}

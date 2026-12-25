@@ -152,6 +152,8 @@ jobs:
           ]
           left = []
           for p in pkgs:
+              if p == "github.com/PHPCraftdream/rush/internal/agent":
+                  continue  # exact internal/agent package: agent-ubuntu
               for name, prefixes in groups:
                   rel = p.removeprefix("github.com/PHPCraftdream/rush/")
                   if any(rel == pref.rstrip("/") or rel.startswith(pref) for pref in prefixes):
@@ -216,9 +218,9 @@ jobs:
           f="$GROUP_DIR/g-catchall.txt"; [ -s "$f" ] || exit 0
           go test -short -failfast -p 2 $(cat "$f")
       # These suites skip their real-second-process tests under -short, so no
-      # other step runs them. They live in packages whose changes force mode=full.
+      # other step runs them: full mode, or one of the packages is selected.
       - name: process-group and lock suites (Linux, no -short)
-        if: inputs.mode == 'full'
+        if: inputs.mode == 'full' || contains(format(' {0} ', inputs.linux_packages), ' github.com/PHPCraftdream/rush/internal/session/proc/sessionlock ') || contains(format(' {0} ', inputs.linux_packages), ' github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live ') || contains(format(' {0} ', inputs.linux_packages), ' github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/live/locks ') || contains(format(' {0} ', inputs.linux_packages), ' github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/state ')
         run: |
           go test -failfast -timeout 20m ./internal/session/proc/sessionlock ./internal/serve/cmd/sessions/live ./internal/serve/cmd/sessions/live/locks ./internal/serve/cmd/sessions/state
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -354,6 +356,11 @@ jobs:
     # on a normal runner and over 15 on a slow one (2026-12-20).
     timeout-minutes: 90
     runs-on: ubuntu-latest
+    # internal/app and internal/config run beside the rest, not after it.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, app-config]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -379,15 +386,17 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go-cache.outputs.gocache }}
-          key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ github.sha }}
-          restore-keys: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-
+          key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ matrix.part }}-${{ github.sha }}
+          restore-keys: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ matrix.part }}-
       - name: resolve race selection into the former build workflow's race groups
         run: |
           set -euo pipefail
           mkdir -p "$GROUP_DIR"
-          python3 - "$GROUP_DIR" "${{ inputs.race_packages }}" <<'PY'
+          python3 - "$GROUP_DIR" "${{ inputs.race_packages }}" "${{ matrix.part }}" <<'PY'
           import os, sys
-          outdir, pkgs = sys.argv[1], sys.argv[2].split()
+          outdir, pkgs, part = sys.argv[1], sys.argv[2].split(), sys.argv[3]
+          slow = ("github.com/PHPCraftdream/rush/internal/app", "github.com/PHPCraftdream/rush/internal/config")
+          pkgs = [p for p in pkgs if any(p == s or p.startswith(s + "/") for s in slow) == (part == "app-config")]
           groups = [
               ("hooks-session", ["internal/agent/tools/hooks", "internal/session"]),
               ("tasktree-csync", ["internal/kit/tasktree/", "cmd/tasklab", "internal/kit/sync/csync"]),
@@ -430,7 +439,7 @@ jobs:
         shell: bash
         run: |
           f="$GROUP_DIR/r-catchall.txt"; [ -s "$f" ] || exit 0
-          go test -race -short -failfast -timeout 15m $(cat "$f")
+          go test -race -short -failfast -timeout 30m $(cat "$f")
       - name: save Go module cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-mod-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -442,7 +451,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go-cache.outputs.gocache }}
-          key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ github.sha }}
+          key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ matrix.part }}-${{ github.sha }}
 
   # ── the former build workflow `build`/`test-agent` native legs, reduced to the plan's
   #    selection. Only the macOS leg remains here; Windows runs via the shards

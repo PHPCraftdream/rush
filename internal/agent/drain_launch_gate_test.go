@@ -267,7 +267,8 @@ func TestReleaseHook_NonChildSession_DoesNotBlockOnDB(t *testing.T) {
 	f.coord.onSessionIdleHook(plain.ID)
 	elapsed := time.Since(start)
 
-	require.Less(t, elapsed, 100*time.Millisecond, "the hook must return at once")
+	// Below recheckDebtCheckBudget: a synchronous read would take all of it.
+	require.Less(t, elapsed, time.Second, "the hook must return at once")
 	// The DB stays held until the off-thread debt read has run into its budget:
 	// it fails and keeps the session for the tick.
 	require.Eventually(t, func() bool {

@@ -35,9 +35,11 @@ Known limits (static analysis, accepted):
   os.ReadFile/ioutil.ReadFile call whose sole argument is filepath.Join of
   literal components followed by filepath.FromSlash(that parameter). Literal
   arguments at direct calls to that function are substituted into the static
-  base. Dynamic arguments, aliases, multiple path parameters, wrappers with
-  other shapes, and non-exact API selectors are missed. String comments or
-  mocks outside this recognized read helper are not evidence.
+  base. The helper may also read the parameter itself (`os.ReadFile(path)`),
+  with a literal or static literal filepath.Join at the callsite. Dynamic
+  arguments, aliases, multiple path parameters, wrappers with other shapes,
+  and non-exact API selectors are missed. String comments or mocks outside
+  this recognized read helper are not evidence.
 - Only the two recognized APIs count; a genuine read through another
   helper (os.Open + io.ReadAll, custom fs helpers) is not detected.
 - Only `*_test.go` files count as reader evidence sources; production
@@ -333,7 +335,10 @@ def _helper_reads(code: str, lits: list[str]) -> list[tuple[str, str, int, list[
             args = _split_args(body[open_paren + 1:close_paren])
             if len(args) != 1:
                 continue
-            join = re.fullmatch(r"filepath\s*\.\s*Join\s*\((.*)\)", args[0], re.S)
+            if args[0] == param.group(1):
+                found.append((match.group(1), param.group(1), path_index, []))
+                break
+            join =re.fullmatch(r"filepath\s*\.\s*Join\s*\((.*)\)", args[0], re.S)
             if not join:
                 continue
             pieces = _split_args(join.group(1))
@@ -389,16 +394,15 @@ def read_targets(src: str, pkg_dir: str) -> set[str]:
             if closing < 0:
                 continue
             args = _split_args(code[opening + 1:closing])
-            if path_index >= len(args) or any(
-                not re.fullmatch(_ARG, arg) for index, arg in enumerate(args)
-                if index == path_index
-            ):
+            if path_index >= len(args):
+                continue
+            value = _static_parts(args[path_index], lits)
+            if value is None:
                 continue
             if any(index != path_index and not re.fullmatch(r"(?:[A-Za-z_]\w*|\*?[A-Za-z_]\w*)", arg)
                    for index, arg in enumerate(args)):
                 continue
-            value = lits[int(_PLACEHOLDER_RE.search(args[path_index]).group(1))]
-            synthetic = [*base, value]
+            synthetic = [*base, *value]
             placeholders = []
             for component in synthetic:
                 lits.append(component)
