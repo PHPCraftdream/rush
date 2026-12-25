@@ -40,6 +40,7 @@ func (stubProxy) CallTool(context.Context, string, string, string) (fantasy.Tool
 func TestRushMCPToolArgsConfineCLIBuiltins(t *testing.T) {
 	args := rushMCPToolArgs(nil, stubProxy{tools: []ExternalMCPTool{{ServerName: "gh", Name: "issues"}}})
 	require.Equal(t, "WebSearch,Task,Agent", flagValue(t, args, "--tools"))
+	require.Contains(t, flagValue(t, args, "--allowedTools"), "mcp__rush__web_fetch")
 	allowed := flagValue(t, args, "--allowedTools")
 	require.Contains(t, allowed, "mcp__rush__Write")
 	require.Contains(t, allowed, "mcp__rush__gh__issues")

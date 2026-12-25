@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/promptcache"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/config"
 	rushlog "github.com/PHPCraftdream/rush/internal/kit/diag/log"
@@ -290,6 +291,9 @@ type SummarizeBodyDeps struct {
 	OpenrouterCost     func(metadata fantasy.ProviderMetadata) *float64
 	UpdateSessionUsage func(model agentcall.Model, sess *coresession.Session, usage fantasy.Usage, overrideCost *float64) float64
 	RecordMessageUsage func(ctx context.Context, sessionID, messageID string, model agentcall.Model, usage fantasy.Usage, costDelta float64, estimated bool)
+	// CachedPrefix returns the last turn's request prefix and history shaped
+	// like a turn's, when the provider's cache can serve them.
+	CachedPrefix func(sessionID string, model agentcall.Model, history []fantasy.Message) (promptcache.SessionPrefix, []fantasy.Message, bool)
 }
 
 // RunSummarizeBody performs the actual summarisation: load messages, snapshot
@@ -351,6 +355,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 	}
 
 	summaryPromptText := deps.BuildSummaryPrompt(currentSession.Todos)
+	var persist summaryPersist
 	var discardRetryContent bool
 	truncateAbandonedContent := func() error {
 		if !discardRetryContent {
@@ -363,7 +368,7 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 		return deps.Messages().Update(ctx, summaryMessage.Clone())
 	}
 
-	resp, err := agent.Stream(ctx, fantasy.AgentStreamCall{
+	call := fantasy.AgentStreamCall{
 		MaxRetries:      &agentcall.ProviderMaxRetries,
 		Prompt:          summaryPromptText,
 		Messages:        aiMsgs,
@@ -395,6 +400,9 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 				return err
 			}
 			summaryMessage.AppendReasoningContent(text)
+			if !persist.due() {
+				return nil
+			}
 			return deps.Messages().Update(ctx, summaryMessage)
 		},
 		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
@@ -416,9 +424,22 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 				return err
 			}
 			summaryMessage.AppendContent(text)
+			if !persist.due() {
+				return nil
+			}
 			return deps.Messages().Update(ctx, summaryMessage)
 		},
-	})
+	}
+	resp, tried, err := streamCachedSummary(deps, ctx, sessionID, smartModel, aiMsgs, summaryPromptText, call)
+	if resp == nil && err == nil {
+		if tried {
+			discardRetryContent = true
+			if err := truncateAbandonedContent(); err != nil {
+				return err
+			}
+		}
+		resp, err = agent.Stream(ctx, call)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			// User cancelled summarize; remove the summary message.

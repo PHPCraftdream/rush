@@ -1,4 +1,5 @@
 import type { MouseEvent } from "react";
+import { dialogProps } from "../shared/dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import { X } from "lucide-react";
 import { configCarburetor } from "../../state/config/config";
@@ -146,6 +147,7 @@ export class ScopedModelsModal extends AntiHookComponent<IScopedModelsModalProps
         data-test-id="scoped-models-modal-overlay"
       >
         <div
+          {...dialogProps("Default models")}
           className="bg-canvas border border-surface rounded-2xl shadow-xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh] chat-font"
           onClick={this.stopPropagation}
           data-test-id="scoped-models-modal"

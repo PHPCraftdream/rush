@@ -1,13 +1,71 @@
 package writescope
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
+
+// realGitEnv turns this test binary into a `git` whose HEAD lookup fails.
+const realGitEnv = "WRITESCOPE_TEST_REAL_GIT"
+
+func TestMain(m *testing.M) {
+	target := os.Getenv(realGitEnv)
+	if target == "" {
+		os.Exit(m.Run())
+	}
+	args := os.Args[1:]
+	if slices.Contains(args, "rev-parse") && slices.Contains(args, "--verify") {
+		os.Exit(128)
+	}
+	cmd := platform.Command(context.Background(), target, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+// A failed HEAD lookup must not read as an empty repository: every tracked
+// file would look added by the run, and a revert would delete it.
+func TestGuardRefusesAFailedHeadLookup(t *testing.T) {
+	root := initRepo(t, t.TempDir())
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	self, err := os.Executable()
+	require.NoError(t, err)
+	binary, err := os.ReadFile(self)
+	require.NoError(t, err)
+	shim := t.TempDir()
+	name := "git"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(shim, name), binary, 0o755))
+	t.Setenv(realGitEnv, realGit)
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	g := newGuard(t, root, "", []string{"src/**"}, nil)
+	_, err = g.Check(t.Context())
+
+	require.ErrorContains(t, err, "rev-parse")
+}
+
+func TestGuardAcceptsAnUnbornHead(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	git(t, root, "init", "--initial-branch=main")
+	g := newGuard(t, root, "", []string{"src/**"}, nil)
+	put(t, root, "src/a.go", "a")
+	require.Empty(t, check(t, g))
+}
 
 func put(t *testing.T, root, rel, content string) {
 	t.Helper()
