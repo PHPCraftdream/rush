@@ -10,8 +10,10 @@ import (
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/pkg/embedded"
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
+	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -358,4 +360,35 @@ func TestCachePathFor(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSanitizeCatalog(t *testing.T) {
+	for _, value := range []string{
+		"", "plain-key", "$KEY", "${KEY}", "${KEY:-https://example.com/v1}",
+		"${KEY-d}", "${KEY:?missing}", "Bearer $KEY", "https://x/${ID}/v1?a=(b)",
+	} {
+		p := []catwalk.Provider{{APIKey: value}}
+		SanitizeCatalog(p)
+		require.Equal(t, value, p[0].APIKey)
+	}
+	for _, value := range []string{
+		"$(id)", "`id`", "a$(id)", "$((1+1))", "${KEY:-$(id)}", "${KEY:-`id`}",
+		"${KEY:-<(id)}", "${A[$(id)]}", `\$(id)`, "$", "${KEY",
+	} {
+		p := []catwalk.Provider{{APIKey: value, DefaultHeaders: map[string]string{"X": value, "Y": "ok"}}}
+		SanitizeCatalog(p)
+		require.Empty(t, p[0].APIKey, value)
+		require.Equal(t, map[string]string{"Y": "ok"}, p[0].DefaultHeaders, value)
+	}
+}
+
+// The rule must not reject anything the bundled catalog really uses.
+func TestSanitizeCatalog_EmbeddedUnchanged(t *testing.T) {
+	providers := append(embedded.GetAll(), catalog.HyperEmbedded())
+	want, err := json.Marshal(providers)
+	require.NoError(t, err)
+	SanitizeCatalog(providers)
+	got, err := json.Marshal(providers)
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(got))
 }
