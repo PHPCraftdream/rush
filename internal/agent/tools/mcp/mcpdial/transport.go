@@ -108,7 +108,7 @@ func CreateTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 				"command", command, "names", withheld)
 		}
 		cmd.Env = append(inherited, envs...)
-		cmd.Stderr = &stderrCapture{}
+		cmd.Stderr = &stderrCapture{secrets: stdioSecrets(m, args, envs)}
 		// Run the child in its own process group and kill the whole group when
 		// the session context is cancelled. A stdio server often spawns its own
 		// children (signal-mcp launches signal-cli); os/exec's default
@@ -341,6 +341,7 @@ type stderrCapture struct {
 	mu        sync.Mutex
 	buf       []byte
 	truncated bool
+	secrets   []string
 }
 
 func (c *stderrCapture) Write(p []byte) (int, error) {
@@ -352,12 +353,13 @@ func (c *stderrCapture) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// String returns the kept output with control bytes replaced.
+// String returns the kept output with secrets masked and control bytes replaced.
 func (c *stderrCapture) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]byte, len(c.buf))
-	for i, b := range c.buf {
+	masked := maskSecrets(string(c.buf), c.secrets, c.truncated)
+	out := make([]byte, len(masked))
+	for i, b := range []byte(masked) {
 		if b == '\t' || b == '\r' || b == '\n' || (b >= 0x20 && b != 0x7f) {
 			out[i] = b
 			continue
