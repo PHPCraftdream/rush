@@ -6,8 +6,9 @@ import "slices"
 type SessionPolicyManager interface {
 	SetSessionReadonly(sessionID, ownerToken string)
 	SetSessionAuto(sessionID, ownerToken string)
-	// SetSessionAsk marks a run whose every tool call is prompted for; it
-	// decides nothing itself.
+	// SetSessionAsk marks a run whose tool calls are prompted for; it decides
+	// nothing itself, and while it is the strictest live policy neither
+	// auto-approve nor skip grants.
 	SetSessionAsk(sessionID, ownerToken string)
 	ReleaseSessionPolicy(sessionID, ownerToken string)
 	SessionPolicyDecision(sessionID, toolName, action string) (active, allowed bool)
@@ -61,9 +62,34 @@ func (s *permissionService) setSessionPolicy(sessionID, ownerToken string, mode 
 	state := &s.sessionDenies
 	state.mu.Lock()
 	state.initLocked()
-	state.policies[sessionID] = sessionPolicyEntry{owner: ownerToken, mode: mode}
+	state.addPolicyLocked(sessionID, sessionPolicyEntry{owner: ownerToken, mode: mode})
 	state.policyRoots[ownerToken] = sessionID
 	state.mu.Unlock()
+}
+
+// addPolicyLocked keeps one entry per owner, newest last.
+func (st *sessionDenyState) addPolicyLocked(sessionID string, entry sessionPolicyEntry) {
+	st.removePolicyLocked(sessionID, entry.owner)
+	st.policies[sessionID] = append(st.policies[sessionID], entry)
+}
+
+func (st *sessionDenyState) removePolicyLocked(sessionID, owner string) {
+	entries, ok := st.policies[sessionID]
+	if !ok {
+		return
+	}
+	entries = slices.DeleteFunc(entries, func(e sessionPolicyEntry) bool { return e.owner == owner })
+	if len(entries) == 0 {
+		delete(st.policies, sessionID)
+		return
+	}
+	st.policies[sessionID] = entries
+}
+
+func (st *sessionDenyState) inheritPoliciesLocked(parentID, childID string) {
+	for _, entry := range st.policies[parentID] {
+		st.addPolicyLocked(childID, entry)
+	}
 }
 
 func (s *permissionService) ReleaseSessionPolicy(sessionID, ownerToken string) {
@@ -73,21 +99,23 @@ func (s *permissionService) ReleaseSessionPolicy(sessionID, ownerToken string) {
 	state := &s.sessionDenies
 	state.mu.Lock()
 	if state.policyRoots[ownerToken] == sessionID {
-		for id, entry := range state.policies {
-			if entry.owner == ownerToken {
-				delete(state.policies, id)
-			}
+		for id := range state.policies {
+			state.removePolicyLocked(id, ownerToken)
 		}
 		delete(state.policyRoots, ownerToken)
-	} else if entry, ok := state.policies[sessionID]; ok && entry.owner == ownerToken {
-		delete(state.policies, sessionID)
+	} else {
+		state.removePolicyLocked(sessionID, ownerToken)
 	}
 	state.mu.Unlock()
 }
 
 func (s *permissionService) SessionPolicyDecision(sessionID, toolName, action string) (active, allowed bool) {
-	entry, active := s.sessionPolicy(sessionID)
-	if !active || entry.mode == sessionPolicyAsk {
+	entry, found := s.sessionPolicy(sessionID)
+	return entry.decide(found, toolName, action)
+}
+
+func (entry sessionPolicyEntry) decide(found bool, toolName, action string) (active, allowed bool) {
+	if !found || entry.mode == sessionPolicyAsk {
 		return false, false
 	}
 	if entry.mode == sessionPolicyAuto {
@@ -96,19 +124,34 @@ func (s *permissionService) SessionPolicyDecision(sessionID, toolName, action st
 	return true, slices.Contains(ReadonlySessionTools, toolName) && actionReadOnly(action)
 }
 
-func (s *permissionService) sessionPolicy(sessionID string) (sessionPolicyEntry, bool) {
+// sessionPolicy returns the strictest live policy (readonly, then ask, then
+// auto); the newest of equals.
+func (s *permissionService) sessionPolicy(sessionID string) (strictest sessionPolicyEntry, found bool) {
 	state := &s.sessionDenies
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	entry, ok := state.policies[sessionID]
-	return entry, ok
+	for _, entry := range state.policies[sessionID] {
+		if !found || entry.mode.strictness() >= strictest.mode.strictness() {
+			strictest, found = entry, true
+		}
+	}
+	return strictest, found
 }
 
-func (s *permissionService) askOwner(sessionID string) string {
-	if entry, ok := s.sessionPolicy(sessionID); ok && entry.mode == sessionPolicyAsk {
-		return entry.owner
+func (m sessionPolicyMode) strictness() int {
+	switch m {
+	case sessionPolicyReadonly:
+		return 3
+	case sessionPolicyAsk:
+		return 2
+	default:
+		return 1
 	}
-	return ""
+}
+
+func (s *permissionService) asking(sessionID string) bool {
+	entry, found := s.sessionPolicy(sessionID)
+	return found && entry.mode == sessionPolicyAsk
 }
 
 func actionReadOnly(action string) bool {
@@ -126,10 +169,7 @@ func (s *permissionService) InheritSessionPolicy(parentID, childID string) {
 	}
 	state := &s.sessionDenies
 	state.mu.Lock()
-	if entry, ok := state.policies[parentID]; ok {
-		state.initLocked()
-		state.policies[childID] = entry
-	}
+	state.inheritPoliciesLocked(parentID, childID)
 	state.mu.Unlock()
 }
 
