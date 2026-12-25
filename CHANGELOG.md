@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: a wildcard in place of a symlink's or junction's name no longer lets the CLI bridge's `Glob` list files outside the directory it asked permission for, and the built-in `bash` tool's question names the resolved working directory.
+
+- CLI models: the cost of a `claude` run that ends in an error is counted, so `--max-cost` no longer undercounts after failed turns, titles and summaries.
+
+- Fixed: `sessions why` and `sessions last` read the session database without writing it: they no longer create or migrate it or leave `-wal`/`-shm` files.
+
+- Web: a sitter tick that comes before the session list has loaded no longer erases the saved sitter.
+
 - Security: an API run in `ask` mode is no longer auto-approved on a session the web UI has used, and skip-permissions no longer overrides `ask`. With several live runs on one session the strictest permission mode applies, and a run that fails to start no longer erases an earlier run's mode.
 
 - Added: `rush trust --revoke` takes back your consent for the current project's commands, which are then withheld until the next `rush trust`. Under a settings lock it needs the password; a running rush process keeps what it loaded until restart.
