@@ -21,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
@@ -422,12 +423,38 @@ func registerGlobTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			return toolError("glob error: " + globErr.Error()), nil, nil
 		}
 		const maxGlobResults = 200
-		if len(matches) > maxGlobResults {
-			matches = matches[:maxGlobResults]
-		}
+		// Whatever the pattern walked through, answer only for the asked directory.
+		matches = matchesWithin(dir, named, matches, maxGlobResults)
 		slog.Debug("cliprovider: MCP Glob ok", "matches", len(matches))
 		return toolText(strings.Join(matches, "\n")), nil, nil
 	})
+}
+
+// matchesWithin keeps up to limit slash-separated matches of dir whose parent
+// directory really lies inside named. A link listed by its own name stays.
+func matchesWithin(dir, named string, matches []string, limit int) []string {
+	root, err := fsext.EvalLinks(named)
+	if err != nil {
+		return nil
+	}
+	within := map[string]bool{}
+	var kept []string
+	for _, match := range matches {
+		parent := filepath.Dir(filepath.FromSlash(match))
+		inside, seen := within[parent]
+		if !seen {
+			target, err := fsext.EvalLinks(filepath.Join(dir, parent))
+			inside = err == nil && writescope.PathWithin(root, target)
+			within[parent] = inside
+		}
+		if !inside {
+			continue
+		}
+		if kept = append(kept, match); len(kept) == limit {
+			break
+		}
+	}
+	return kept
 }
 
 // ── grep ──────────────────────────────────────────────────────────────────────
