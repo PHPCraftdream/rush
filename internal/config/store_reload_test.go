@@ -198,6 +198,40 @@ func TestReloadFromDisk_ContextDeadlineBeforeAdmission(t *testing.T) {
 	require.Equal(t, "http://attempt-1.example", latest.URL)
 }
 
+// TestSetProviderRuntimeConfig_WaitsForPublishLock fails without -race when
+// the runtime update stops taking publishMu.
+func TestSetProviderRuntimeConfig_WaitsForPublishLock(t *testing.T) {
+	dir := t.TempDir()
+	isolateAllGlobalConfigPaths(t)
+	resetProviderState()
+	t.Cleanup(resetProviderState)
+
+	store, err := Load(dir, dir, false)
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	store.PublishMuForTest().Lock()
+	go func() {
+		defer close(done)
+		store.SetProviderRuntimeConfig("runtime-probe", ProviderConfig{ID: "runtime-probe"})
+	}()
+	select {
+	case <-done:
+		store.PublishMuForTest().Unlock()
+		t.Fatal("SetProviderRuntimeConfig published while publishMu was held")
+	case <-time.After(300 * time.Millisecond):
+	}
+	store.PublishMuForTest().Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("SetProviderRuntimeConfig did not finish after publishMu was released")
+	}
+	_, ok := store.Config().Providers.Get("runtime-probe")
+	require.True(t, ok)
+}
+
 // TestProviderUpdates_ConcurrentReloadNoRace runs SetProviderRuntimeConfig
 // and ReloadFromDisk concurrently to verify (via the -race detector) that
 // the publishMu guard prevents any data race between the in-memory provider

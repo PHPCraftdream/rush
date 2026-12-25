@@ -95,7 +95,7 @@ def expected_jobs(plan, outputs):
     else: skipped.append({"job": "tests / test-ubuntu", "reason": "not selected by validated plan"})
     if yes("agent_selected"): jobs.append("tests / agent-ubuntu")
     else: skipped.append({"job": "tests / agent-ubuntu", "reason": "agent not selected"})
-    if yes("race_needed"): jobs.append("tests / race-ubuntu")
+    if yes("race_needed"): jobs += ["tests / race-ubuntu (core)", "tests / race-ubuntu (app-config)"]
     else: skipped.append({"job": "tests / race-ubuntu", "reason": "no race packages selected"})
     if yes("macos_needed"): jobs.append("tests / test-native (macos-latest)")
     else: skipped.append({"job": "tests / test-native (macos-latest)", "reason": "Darwin not selected"})

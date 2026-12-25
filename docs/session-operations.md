@@ -47,7 +47,7 @@ Startup and periodic maintenance perform bounded dead-host recovery. Only a host
 
 ## Session audit
 
-`rush sessions audit` inspects session stores for suspicion patterns (repeated file views, repeated commands, wait-only loops, repeated tool errors, notices) and is read-only: it never writes to the database and creates nothing in the data directory.
+`rush sessions audit` inspects session stores for suspicion patterns (repeated file views, repeated commands, wait-only loops, repeated tool errors, notices) and is read-only: it never writes to the database and creates nothing in the data directory. A cleanly closed database is read with SQLite's `immutable=1` for that, and read again if a writer arrives meanwhile. Two cases may still get `-wal`/`-shm` files: a pending `-wal` left without its `-shm`, and the experimental tree databases.
 
 `--since 24h` is a window over message timestamps: it narrows both which messages the rules count and which sessions `--all` scans. A session whose every message is older than the window is not scanned and not printed, so the session table, the findings and the summary all describe the same window.
 
