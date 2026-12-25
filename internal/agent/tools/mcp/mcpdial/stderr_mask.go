@@ -15,6 +15,10 @@ const minSecretLen = 6
 
 var substitution = regexp.MustCompile(`\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_][A-Za-z0-9_]*`)
 
+// A word like "production": masked only under a secret's name, or it would be
+// cut out of the server's own messages.
+var plainWord = regexp.MustCompile(`^[A-Za-z]+$`)
+
 type secretSet []string
 
 func (s *secretSet) add(v string) {
@@ -64,12 +68,15 @@ func (s *secretSet) addSubstituted(template, resolved string) {
 }
 
 // stdioSecrets lists what a stdio server was given and must not echo: its env
-// values, the arguments named as secret and every substituted value.
+// values (plain words excepted, see plainWord), the arguments named as secret
+// and every substituted value.
 func stdioSecrets(m config.MCPConfig, args, envs []string) []string {
 	var s secretSet
 	for _, entry := range envs {
 		name, value, _ := strings.Cut(entry, "=")
-		s.add(value)
+		if !plainWord.MatchString(value) || secretmask.SecretName(name) {
+			s.add(value)
+		}
 		secretmask.URL(value, s.collect)
 		s.addSubstituted(m.Env[name], value)
 	}
