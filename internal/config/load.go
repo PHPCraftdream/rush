@@ -1,13 +1,10 @@
 package config
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,9 +20,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
 	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
-	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
-	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
-	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 )
 
@@ -119,6 +113,7 @@ func Load(workingDir, dataDir string, debug bool, opts ...LoadOption) (*ConfigSt
 }
 
 func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, cliModels func() []catalog.LocalCLIModel, discoveryProviders map[string]bool) (*ConfigStore, error) {
+	// Checked before the migration too, so that nothing is converted first.
 	if err := docread.CheckAuthoritativeBackupOnly(workingDir); err != nil {
 		return nil, err
 	}
@@ -127,214 +122,57 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 	if err := slotmigrate.KtavMigrateStartupSlots(ktavCtx, workingDir); err != nil {
 		return nil, err
 	}
-	// Read every deterministic candidate, including absent paths. This closes
-	// the create-after-discovery gap for project and workspace configuration.
-	groups := docread.LookupConfigCandidateGroups(workingDir)
-	configPaths := append(groups.Global, groups.Project...)
-
-	cfg, loadedPaths, fingerprints, configDocuments, err := loadConfigCandidateStableForWorkingDir(configPaths, workingDir)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load config from paths %v: %w", configPaths, err)
-	}
 
 	consent := cfgstore.NewConsentScreen(workingDir)
-	if cfg, err = screenConfig(consent, cfg, configDocuments); err != nil {
+	globalDataPath := docread.NormalizeReloadPath(docread.SelectConfigSlot(GlobalConfigData()))
+	var dataDirResolved string
+	var dataDirSource DataDirSource
+	assembled, err := cfgstore.AssembleCandidate(cfgstore.CandidateSpec{
+		WorkingDir:     workingDir,
+		GlobalDataPath: globalDataPath,
+		Debug:          debug,
+		Screen:         consent,
+		// Data-directory selection (SD-D #1143, WS-3) runs only here, never
+		// on reload.
+		DataDirectory: func(configured string) string {
+			dataDirResolved, dataDirSource = resolveDataDirectory(workingDir, dataDir, configured)
+			return dataDirResolved
+		},
+		BeforeWorkspace: func(dataDirectory string) error {
+			if err := slotmigrate.KtavMigrateWorkspaceIfNeeded(ktavCtx, workingDir, dataDirectory); err != nil {
+				return err
+			}
+			// KTAV-4b (plan 4.2): convert legacy OAuth recovery journals
+			// BEFORE any recovery worker starts, under the same startup
+			// deadline. Failures defer and the JSON journal stays active.
+			slotmigrate.KtavMigrateOAuthJournalsAtStartup(ktavCtx, []string{
+				GlobalConfigData(),
+				filepath.Join(dataDirectory, appName+".json"),
+			}, workingDir)
+			return nil
+		},
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	// Data-directory selection (SD-D #1143, WS-3): the ordered resolution
-	// below runs only here, never in setDefaults or on reload (which seeds
-	// the previous DataDirectory). The pre-merge cfg value is what the
-	// config FILES named (setDefaults has not run yet).
-	configuredDataDir := ""
-	if cfg.Options != nil {
-		configuredDataDir = cfg.Options.DataDirectory
-	}
-	dataDirResolved, dataDirSource := resolveDataDirectory(workingDir, dataDir, configuredDataDir)
-	setDefaults(cfg, workingDir, dataDirResolved)
-	if err := validateAutoPurgeOptions(cfg.Options); err != nil {
-		return nil, err
-	}
-	if err := validateMaxConcurrentRuns(cfg.Options); err != nil {
-		return nil, err
-	}
+	cfg, loadedPaths, fingerprints := assembled.Config, assembled.LoadedPaths, assembled.Fingerprints
+	configPaths, externalPaths := assembled.ConfigPaths, assembled.ExternalPaths
+	configDocuments, externalDocuments := assembled.Documents, assembled.External
+	workspacePath, knownProviders := assembled.WorkspacePath, assembled.KnownProviders
 	sharedDataDir := dataDirIsSharedOfLinkedWorktree(workingDir, dataDirResolved, dataDirSource)
 
-	globalDataPath := docread.NormalizeReloadPath(docread.SelectConfigSlot(GlobalConfigData()))
-	workspaceDiscoveryPath := docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))
-	workspacePath := docread.NormalizeReloadPath(workspaceDiscoveryPath)
-	if err := docread.CheckBackupOnlySlot(filepath.Join(cfg.Options.DataDirectory, appName+".json")); err != nil {
-		return nil, err
-	}
-	if err := slotmigrate.KtavMigrateWorkspaceIfNeeded(ktavCtx, workingDir, cfg.Options.DataDirectory); err != nil {
-		return nil, err
-	}
-	if docread.FileExists(docread.KtavSiblingOf(filepath.Join(cfg.Options.DataDirectory, appName+".json"))) {
-		workspaceDiscoveryPath = docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))
-		workspacePath = docread.NormalizeReloadPath(workspaceDiscoveryPath)
-	}
-	// KTAV-4b (plan 4.2): convert legacy OAuth recovery journals for the
-	// slots the recovery workers are about to use, strictly BEFORE any
-	// worker starts (recoverOAuthJournalsAtLoad runs after loadOnce
-	// succeeds), under the same shared startup deadline. Gated on
-	// ktavAutoMigrate; failures defer with a warning and the JSON journal
-	// stays active. Library mode (sdk.ModeLibrary) never reaches Load, so
-	// it never runs any of this.
-	slotmigrate.KtavMigrateOAuthJournalsAtStartup(ktavCtx, []string{
-		GlobalConfigData(),
-		filepath.Join(cfg.Options.DataDirectory, appName+".json"),
-	}, workingDir)
-
-	if debug {
-		cfg.Options.Debug = true
-	}
-
-	// Load workspace config last so it has highest priority.
-	if !docread.PathAlreadyLoaded(loadedPaths, workspacePath) && workingDir != "" {
-		expectedOwner, enforceOwner, ownerErr := docread.ConfigOwnerForWorkingDir(workingDir)
-		if ownerErr != nil {
-			return nil, fmt.Errorf("failed to determine workspace config owner: %w", ownerErr)
-		}
-		wsData, fingerprint, readErr := docread.ReadStableConfigFileOwned(workspaceDiscoveryPath, expectedOwner, enforceOwner)
-		if readErr == nil {
-			var decodeErr error
-			wsData, decodeErr = docread.DecodeConfigDocument(workspaceDiscoveryPath, wsData)
-			if decodeErr != nil {
-				return nil, fmt.Errorf("failed to decode workspace config %s: %w", workspacePath, decodeErr)
-			}
-		}
-		if readErr == nil {
-			fingerprints[workspaceDiscoveryPath] = fingerprint
-			configDocuments = append(configDocuments, docread.StableConfigDocument{
-				Path: workspaceDiscoveryPath, Data: wsData,
-				Fingerprint: fingerprint, Present: fingerprint.Exists,
-				Aliases: []docread.StableConfigAlias{{Path: workspaceDiscoveryPath, Fingerprint: fingerprint}},
-			})
-		} else if !os.IsNotExist(readErr) {
-			return nil, fmt.Errorf("failed to read workspace config %s: %w", workspacePath, readErr)
-		}
-		if readErr != nil {
-			fingerprints[workspaceDiscoveryPath] = fingerprint
-			configDocuments = append(configDocuments, docread.StableConfigDocument{
-				Path:    workspaceDiscoveryPath,
-				Aliases: []docread.StableConfigAlias{{Path: workspaceDiscoveryPath, Fingerprint: fingerprint}},
-			})
-		}
-		if readErr == nil && len(wsData) > 0 {
-			if !json.Valid(wsData) {
-				return nil, fmt.Errorf("invalid JSON in config file %s", workspacePath)
-			}
-			merged, mergeErr := loadFromBytes([][]byte{mustMarshalConfig(cfg), consent.Document(workspaceDiscoveryPath, wsData)})
-			if mergeErr != nil {
-				return nil, fmt.Errorf("failed to merge workspace config %s: %w", workspacePath, mergeErr)
-			}
-			// Preserve defaults that setDefaults already applied.
-			dataDir := cfg.Options.DataDirectory
-			*cfg = *merged
-			setDefaults(cfg, workingDir, dataDir)
-			if err := validateAutoPurgeOptions(cfg.Options); err != nil {
-				return nil, err
-			}
-			if err := validateMaxConcurrentRuns(cfg.Options); err != nil {
-				return nil, err
-			}
-			loadedPaths = append(loadedPaths, docread.NormalizeReloadPath(workspacePath))
-		}
-	}
-	// After the workspace merge, which may set the layout too.
-	if err := cfg.Options.Store.Validate(); err != nil {
-		return nil, err
-	}
-	if err := validateWorktreePublishOptions(cfg.Options); err != nil {
-		return nil, err
-	}
-	if err := rejectNonGlobalWorktreePublish(configDocuments, groups.Global); err != nil {
-		return nil, err
-	}
 	// store is constructed with a placeholder snapshot only because
-	// configureProviders and mergeExternalMCPServers need a *ConfigStore to
-	// call scope-aware helpers (RemoveConfigField, HasConfigField) that
-	// read/write disk paths, not the in-memory config. Its real,
-	// fully-prepared snapshot is published in one shot inside InitialLoad's
-	// build callback below, once every step that can mutate the config has
-	// run to completion.
+	// configureProviders needs a *ConfigStore to call scope-aware helpers
+	// (RemoveConfigField, HasConfigField) that read/write disk paths, not the
+	// in-memory config. Its real snapshot is published in one shot inside
+	// InitialLoad's build callback below.
 	store := NewStore(workingDir, globalDataPath, dataDirSource, sharedDataDir, cliModels, discoveryProviders, &InitialSnapshot{
 		Config:        cfg,
 		MCPRevisions:  initialMCPRevisions(cfg),
 		WorkspacePath: workspacePath,
 		LoadedPaths:   loadedPaths,
+		Debug:         debug,
 	})
-
-	// Load MCP servers from .mcp.json files (Claude Code format) and merge
-	// them into the config. Servers defined in rush.json take precedence;
-	// the disabled state for external servers is read from rush's own config.
-	externalPaths := docread.McpJSONCandidatePaths(workingDir)
-	externalDocuments, _, err := docread.LoadExternalMCPDocumentsStableForWorkingDir(externalPaths, fingerprints, workingDir)
-	if err != nil {
-		if errors.Is(err, errStableReadUnstable) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("failed to load external MCP config: %w", err)
-	}
-	docread.MergeExternalMCPServersFromDocuments(cfg, configDocuments, consent.Documents(externalDocuments))
-	if candidateInputsChanged(workingDir, configPaths, externalPaths, fingerprints) {
-		return nil, errReloadDiskChanged
-	}
-
-	// Validate hooks after all config merging is complete so workspace
-	// hooks also get their matcher regexes compiled.
-	if err := cfg.ValidateHooks(); err != nil {
-		return nil, fmt.Errorf("invalid hook configuration: %w", err)
-	}
-
-	if err := applyGlobalFloor(cfg, configDocuments, groups.Global); err != nil {
-		return nil, fmt.Errorf("failed to apply global restrictions: %w", err)
-	}
-	if err := cfgmodel.ValidateRunWriteScope(cfg.Permissions); err != nil {
-		return nil, fmt.Errorf("invalid permissions.run write scope: %w", err)
-	}
-
-	if cfg.Options != nil && cfg.Options.Worktree != nil {
-		if err := cfg.Options.Worktree.Validate(); err != nil {
-			return nil, err
-		}
-	}
-
-	// The no-repo walk limits must key on the working directory Load was
-	// given, not the process CWD: an SDK host (sdk.Open +
-	// Options.WorkingDir) runs with its process CWD somewhere else
-	// entirely, and the historical process-wide
-	// `git rev-parse --is-inside-work-tree` probe answered that wrong
-	// question once and froze the answer for the whole process lifetime.
-	// worktreeRoot targets workingDir via cmd.Dir and memoizes per
-	// directory (worktreeRootCache), so this keeps the per-directory
-	// caching that motivated the old probe and adds no uncached git
-	// spawn per call.
-	if worktreeRoot(workingDir) == "" {
-		const depth = 2
-		const items = 100
-		// Fork patch (orchestrator UX): gate on cfg.Options.Debug (which
-		// already folds in the --debug flag AND options.debug from the
-		// config file) rather than the raw flag, so config-file debug users
-		// still see the notice. See logStartupNotice.
-		logStartupNotice(cfg.Options.Debug, "No git repository detected in working directory, will limit file walk operations", "depth", depth, "items", items)
-		assignIfNil(&cfg.Tools.Ls.MaxDepth, depth)
-		assignIfNil(&cfg.Tools.Ls.MaxItems, items)
-		assignIfNil(&cfg.Options.TUI.Completions.MaxDepth, depth)
-		assignIfNil(&cfg.Options.TUI.Completions.MaxItems, items)
-	}
-
-	if isAppleTerminal() {
-		// Fork patch (orchestrator UX): see the git-repo notice above.
-		logStartupNotice(cfg.Options.Debug, "Detected Apple Terminal, enabling transparent mode")
-		assignIfNil(&cfg.Options.TUI.Transparent, true)
-	}
-
-	// Load known providers, this loads the config from catwalk
-	knownProviders, err := Providers(cfg)
-	if err != nil {
-		return nil, err
-	}
 
 	env := env.New()
 	// Configure providers
@@ -358,24 +196,9 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 			}
 		}
 
-		if err := provresolve.ConfigureProvidersWithScope(context.Background(), cfg, env, valueResolver, knownProviders, store.RemoveConfigFieldBestEffort, cliModels, discoveryProviders); err != nil && !consent.Tolerates(err) {
-			return fmt.Errorf("failed to configure providers: %w", err)
+		if err := cfgstore.ConfigureCandidate(context.Background(), assembled, env, valueResolver, store.RemoveConfigFieldBestEffort, cliModels, discoveryProviders, consent, nil); err != nil {
+			return err
 		}
-
-		if !cfg.IsConfigured() {
-			slog.Warn("No providers configured")
-			runLoadAfterProviderConfigTestHook(workingDir)
-			if err := publish(publishSnapshot()); err != nil {
-				return err
-			}
-			store.VerifyModelsIntegrityAtLoad()
-			return nil
-		}
-
-		if err := ConfigureSelectedModels(cfg, knownProviders); err != nil {
-			return fmt.Errorf("failed to configure selected models: %w", err)
-		}
-		cfg.SetupAgents()
 
 		// Verify and publish the fully-prepared generation together with the
 		// exact-byte staleness snapshot. publish holds diskWriteMu across the
@@ -545,14 +368,6 @@ func mustMarshalConfig(cfg *Config) []byte {
 	return data
 }
 
-func assignIfNil[T any](ptr **T, val T) {
-	if *ptr == nil {
-		*ptr = &val
-	}
-}
-
-func isAppleTerminal() bool { return os.Getenv("TERM_PROGRAM") == "Apple_Terminal" }
-
 // logStartupNotice emits a non-actionable startup diagnostic at Warn
 // level only when debug mode is enabled. These notices describe an
 // environment-derived default the user cannot act on from a scripted
@@ -569,10 +384,7 @@ func isAppleTerminal() bool { return os.Getenv("TERM_PROGRAM") == "Apple_Termina
 // and scripted paths stay quiet. Real provider/config/auth warnings
 // elsewhere in Load are unaffected.
 func logStartupNotice(debug bool, msg string, args ...any) {
-	if !debug {
-		return
-	}
-	slog.Warn(msg, args...)
+	cfgstore.LogStartupNotice(debug, msg, args...)
 }
 
 func configureProviders(ctx context.Context, cfg *Config, baseEnv env.Env, resolver VariableResolver, knownProviders []catwalk.Provider, dropField func(Scope, string), cliModels func() []catalog.LocalCLIModel) error {
@@ -580,35 +392,12 @@ func configureProviders(ctx context.Context, cfg *Config, baseEnv env.Env, resol
 }
 
 func validateAutoPurgeOptions(options *Options) error {
-	if options == nil {
-		return nil
-	}
-	value := strings.TrimSpace(options.AutoPurgeMaxAge)
-	if value == "" {
-		if options.AutoPurgeMaxAge != "" {
-			return fmt.Errorf("options.auto_purge_max_age: value must not be whitespace-only")
-		}
-		return nil
-	}
-	age, err := parseAutoPurgeDuration(value)
-	if err != nil || age < 24*time.Hour {
-		return fmt.Errorf("options.auto_purge_max_age: invalid duration %q; must be a valid duration of at least 1d (for example 30d)", value)
-	}
-	return nil
+	return cfgmodel.ValidateAutoPurgeOptions(options)
 }
 
 // validateMaxConcurrentRuns checks the numeric run and stream limits.
 func validateMaxConcurrentRuns(options *Options) error {
-	if options == nil {
-		return nil
-	}
-	if err := options.ValidateToolInputLimits(); err != nil {
-		return err
-	}
-	if options.MaxConcurrentRuns < 0 {
-		return fmt.Errorf("options.max_concurrent_runs: must be a non-negative integer (got %d)", options.MaxConcurrentRuns)
-	}
-	return nil
+	return cfgmodel.ValidateRunLimits(options)
 }
 
 const maxConcurrentRunsEnv = "RUSH_MAX_RUNS"
@@ -666,149 +455,13 @@ func GlobalMaxConcurrentRuns() (value int, set bool, err error) {
 }
 
 func ParseAutoPurgeDuration(value string) (time.Duration, error) {
-	return parseAutoPurgeDuration(value)
-}
-
-func parseAutoPurgeDuration(value string) (time.Duration, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0, fmt.Errorf("empty duration")
-	}
-	lower := strings.ToLower(value)
-	index := 0
-	for index < len(lower) && (lower[index] >= '0' && lower[index] <= '9' || lower[index] == '.') {
-		index++
-	}
-	if index > 0 {
-		number, err := strconv.ParseFloat(lower[:index], 64)
-		if err != nil || number <= 0 || math.IsInf(number, 0) || math.IsNaN(number) {
-			return 0, fmt.Errorf("invalid positive duration %q", value)
-		}
-		var unit time.Duration
-		switch lower[index:] {
-		case "s", "sec":
-			unit = time.Second
-		case "min":
-			unit = time.Minute
-		case "h":
-			unit = time.Hour
-		case "d":
-			unit = 24 * time.Hour
-		case "w":
-			unit = 7 * 24 * time.Hour
-		case "m", "mo", "mon":
-			unit = 30 * 24 * time.Hour
-		case "y":
-			unit = 365 * 24 * time.Hour
-		default:
-			unit = 0
-		}
-		if unit > 0 {
-			nanos := number * float64(unit)
-			if nanos < 1 || nanos > float64(math.MaxInt64) {
-				return 0, fmt.Errorf("duration out of range %q", value)
-			}
-			return time.Duration(nanos), nil
-		}
-	}
-	// Preserve compound and sub-second time.ParseDuration forms, while
-	// keeping the established session-age meanings for d/w/month/year.
-	duration, err := time.ParseDuration(lower)
-	if err != nil || duration <= 0 {
-		return 0, fmt.Errorf("invalid positive duration %q", value)
-	}
-	return duration, nil
+	return cfgmodel.ParseAutoPurgeDuration(value)
 }
 
 // Default-value application: setDefaults fills in every option, path, and
 // model-map field that the merged config files left unset.
 func setDefaults(c *Config, workingDir, dataDir string) {
-	if c.Options == nil {
-		c.Options = &Options{}
-	}
-	if c.Options.AutoPurgeMaxAge == "" {
-		c.Options.AutoPurgeMaxAge = "30d"
-	}
-	if c.Options.TUI == nil {
-		c.Options.TUI = &TUIOptions{}
-	}
-	if len(c.Options.GlobalContextPaths) == 0 {
-		rushConfigDir := filepath.Dir(GlobalConfig())
-		c.Options.GlobalContextPaths = []string{
-			filepath.Join(rushConfigDir, "RUSH.md"),
-			filepath.Join(filepath.Dir(rushConfigDir), "AGENTS.md"),
-		}
-	}
-	slices.Sort(c.Options.GlobalContextPaths)
-	c.Options.GlobalContextPaths = slices.Compact(c.Options.GlobalContextPaths)
-
-	if dataDir != "" {
-		c.Options.DataDirectory = dataDir
-	} else if c.Options.DataDirectory == "" {
-		if path, ok := fsext.LookupClosestBounded(workingDir, projectBoundary(workingDir), defaultDataDirectory); ok {
-			c.Options.DataDirectory = path
-		} else {
-			c.Options.DataDirectory = filepath.Join(workingDir, defaultDataDirectory)
-		}
-	}
-	c.Options.DataDirectory = filepath.Clean(filepathext.SmartJoin(workingDir, c.Options.DataDirectory))
-	if c.Providers == nil {
-		c.Providers = csync.NewMap[string, ProviderConfig]()
-	}
-	if c.Models == nil {
-		c.Models = make(map[SelectedModelType]SelectedModel)
-	}
-	if c.RecentModels == nil {
-		c.RecentModels = make(map[SelectedModelType][]SelectedModel)
-	}
-	if c.MCP == nil {
-		c.MCP = make(map[string]MCPConfig)
-	}
-
-	// Add the default context paths if they are not already present
-	c.Options.ContextPaths = append(slices.Clone(defaultContextPaths), c.Options.ContextPaths...)
-	slices.Sort(c.Options.ContextPaths)
-	c.Options.ContextPaths = slices.Compact(c.Options.ContextPaths)
-
-	// Add the prompt-advertised default skills directories if not already
-	// present. These are the prompt-facing lists: other tools' directories
-	// (~/.claude/skills, .claude/skills, .cursor/skills) are excluded, while
-	// command loading still discovers the full set (see load_skills.go).
-	for _, dir := range GlobalPromptSkillsDirs() {
-		if !slices.Contains(c.Options.SkillsPaths, dir) {
-			c.Options.SkillsPaths = append(c.Options.SkillsPaths, dir)
-		}
-	}
-
-	// Project specific skills dirs, prompt-advertised subset.
-	c.Options.SkillsPaths = append(c.Options.SkillsPaths, ProjectPromptSkillsDirs(workingDir)...)
-
-	if str, ok := os.LookupEnv("RUSH_DISABLE_PROVIDER_AUTO_UPDATE"); ok {
-		c.Options.DisableProviderAutoUpdate, _ = strconv.ParseBool(str)
-	}
-
-	if str, ok := os.LookupEnv("RUSH_DISABLE_DEFAULT_PROVIDERS"); ok {
-		c.Options.DisableDefaultProviders, _ = strconv.ParseBool(str)
-	}
-
-	if c.Options.Attribution == nil {
-		c.Options.Attribution = &Attribution{
-			TrailerStyle:  TrailerStyleAssistedBy,
-			GeneratedWith: true,
-		}
-	} else if c.Options.Attribution.TrailerStyle == "" {
-		// Migrate deprecated co_authored_by or apply default
-		if c.Options.Attribution.CoAuthoredBy != nil {
-			if *c.Options.Attribution.CoAuthoredBy {
-				c.Options.Attribution.TrailerStyle = TrailerStyleCoAuthoredBy
-			} else {
-				c.Options.Attribution.TrailerStyle = TrailerStyleNone
-			}
-		} else {
-			c.Options.Attribution.TrailerStyle = TrailerStyleAssistedBy
-		}
-	}
-	c.Options.InitializeAs = cmp.Or(c.Options.InitializeAs, defaultInitializeAs)
+	cfgstore.SetDefaults(c, workingDir, dataDir)
 }
 
 // Config-file discovery and merging: the bounded upward search for

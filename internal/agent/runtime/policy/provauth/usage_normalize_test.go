@@ -17,7 +17,7 @@ import (
 func TestNormalizeProviderUsage_SubtractsCacheReadForInclusiveProviders(t *testing.T) {
 	t.Parallel()
 
-	for _, provider := range []string{openrouter.Name, vercel.Name, google.Name} {
+	for _, provider := range []string{google.Name} {
 		provider := provider
 		t.Run(provider, func(t *testing.T) {
 			t.Parallel()
@@ -38,7 +38,7 @@ func TestNormalizeProviderUsage_SubtractsCacheReadForInclusiveProviders(t *testi
 func TestNormalizeProviderUsage_PassthroughForExclusiveProviders(t *testing.T) {
 	t.Parallel()
 
-	for _, provider := range []string{anthropic.Name, openai.Name, codexprovider.Name, "unknown-provider"} {
+	for _, provider := range []string{anthropic.Name, openai.Name, openrouter.Name, vercel.Name, codexprovider.Name, "unknown-provider"} {
 		provider := provider
 		t.Run(provider, func(t *testing.T) {
 			t.Parallel()
@@ -62,6 +62,6 @@ func TestNormalizeProviderUsage_ClampsWhenCacheReadExceedsInput(t *testing.T) {
 		InputTokens:     100,
 		CacheReadTokens: 900,
 	}
-	got := NormalizeProviderUsage(openrouter.Name, usage)
+	got := NormalizeProviderUsage(google.Name, usage)
 	require.Equal(t, int64(0), got.InputTokens)
 }

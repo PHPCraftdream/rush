@@ -45,7 +45,6 @@ func TestCacheProfileFor(t *testing.T) {
 			provider: vercel.Name,
 			want: cacheProfile{
 				explicitMarkers:    true,
-				inputIncludesCache: true,
 				keepAliveEligible:  true,
 				ttl:                5 * time.Minute,
 				knownCacheReporter: true,
@@ -54,7 +53,6 @@ func TestCacheProfileFor(t *testing.T) {
 		{
 			provider: openrouter.Name,
 			want: cacheProfile{
-				inputIncludesCache: true,
 				knownCacheReporter: true,
 			},
 		},

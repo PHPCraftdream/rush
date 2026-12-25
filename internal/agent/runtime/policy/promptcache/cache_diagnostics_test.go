@@ -347,3 +347,12 @@ func TestLogCacheMiss_NonHistoryRecordByteIdentical(t *testing.T) {
 	want := `{"time":"2000-01-01T00:00:00Z","level":"INFO","msg":"agent: prompt cache miss","session_hash":"s","model":"p/m","prompt_tokens":40000,"cached_tokens":1000,"cause":"model_changed","messages":6,"common_prefix_messages":2}` + "\n"
 	require.Equal(t, want, output.String())
 }
+
+// Break: initialize messageBytes with 0 instead of 2.
+func TestPreparedCacheDiagnosticMessageBytesMatchWholeEncoding(t *testing.T) {
+	for _, messages := range [][]fantasy.Message{nil, {}, missMessages()[:1], missMessages()} {
+		encoded, err := json.Marshal(messages)
+		require.NoError(t, err)
+		require.EqualValues(t, len(encoded)+1, PreparedCacheDiagnostic(messages, nil).MessageBytes)
+	}
+}

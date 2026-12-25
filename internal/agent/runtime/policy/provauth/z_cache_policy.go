@@ -48,17 +48,10 @@ type cacheProfile struct {
 }
 
 // cacheProfiles is keyed by fantasy provider name (e.g. anthropic.Name).
-// Vercel appears with BOTH explicitMarkers and inputIncludesCache set: it is
-// a router whose upstream model is Anthropic-style explicit-cache today, but
-// its wire usage shape is still the raw (cache-inclusive) OpenAI-style count
-// — both facts are independently true and preserved as-is.
-//
-// openai.Name and cliprovider.ProviderID ("local-cli") are listed here ONLY
-// for knownCacheReporter — neither needs explicit markers, inclusive-input
-// correction, or keep-alive (openai's own fantasy hooks already subtract
-// cached tokens from InputTokens; local-cli's CLIs are normalized in
-// cliprovider/usage.go, a separate mechanism, before usage ever reaches this
-// package).
+// Vercel carries explicitMarkers: it routes to Anthropic-style explicit-cache
+// models. Only google needs inputIncludesCache: the other decoders already
+// report InputTokens without the cached tokens (openai, openrouter, vercel,
+// codex), and local-cli is normalized in cliprovider before usage gets here.
 var cacheProfiles = map[string]cacheProfile{
 	anthropic.Name: {
 		explicitMarkers:    true,
@@ -74,13 +67,11 @@ var cacheProfiles = map[string]cacheProfile{
 	},
 	vercel.Name: {
 		explicitMarkers:    true,
-		inputIncludesCache: true,
 		keepAliveEligible:  true,
 		ttl:                5 * time.Minute,
 		knownCacheReporter: true,
 	},
 	openrouter.Name: {
-		inputIncludesCache: true,
 		knownCacheReporter: true,
 	},
 	google.Name: {
@@ -143,19 +134,14 @@ func KnownCacheReporter(provider string) bool {
 }
 
 // NormalizeProviderUsage corrects fantasy.Usage for providers whose
-// InputTokens is the provider's RAW prompt-token count, which already
-// includes cached tokens, unlike anthropic/openai/bedrock where
-// InputTokens is exclusive of the cache (see cliprovider/usage.go for the
-// same convention-mismatch problem on the CLI side).
+// InputTokens is the raw prompt-token count, cached tokens included, unlike
+// the rest, where InputTokens excludes the cache (see cliprovider/usage.go for
+// the same mismatch on the CLI side).
 //
-// Verified against fantasy v0.25.2 source: openrouter and vercel both map
-// InputTokens: usage.PromptTokens (raw, OpenAI-shaped) and CacheReadTokens
-// from prompt_tokens_details.cached_tokens, with CacheCreationTokens never
-// set (language_model_hooks.go in each package). google maps InputTokens
-// from PromptTokenCount (Gemini's inclusive counter) and CacheReadTokens
-// from CachedContentTokenCount, always setting CacheCreationTokens: 0
-// (google.go mapUsage). So for all three, only CacheReadTokens needs
-// subtracting — CacheCreationTokens is never folded into their InputTokens.
+// That is google only: InputTokens is Gemini's inclusive PromptTokenCount and
+// CacheCreationTokens is never set, so only CacheReadTokens is subtracted.
+// openrouter and vercel decoders subtract the cache themselves; the wire test
+// TestInclusiveProviderCacheUsageWireToNormalized fails when a decoder changes.
 // Which providers this applies to is centralized in cacheProfiles:
 // inputIncludesCache.
 func NormalizeProviderUsage(provider string, usage fantasy.Usage) fantasy.Usage {

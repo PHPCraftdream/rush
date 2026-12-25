@@ -3,15 +3,19 @@ package clipmcp
 import (
 	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	_ "github.com/PHPCraftdream/rush/internal/agent/tools" // installs web_fetch, as in production
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -121,6 +125,7 @@ func TestMCPServerPermissionRequestsUseOwningSessionForAllTools(t *testing.T) {
 		{"Write", mcpWriteInput{Path: "written.txt", Content: "nope"}, "write"},
 		{"Glob", mcpGlobInput{Pattern: "*.go"}, "glob"},
 		{"Grep", mcpGrepInput{Pattern: "needle"}, "grep"},
+		{"web_fetch", map[string]any{"url": "http://example.invalid/"}, "web_fetch"},
 		{"external__ping", map[string]any{}, "mcp_external__ping"},
 	}
 	for _, call := range calls {
@@ -409,4 +414,21 @@ func TestMCPServerExternalPermissionRequestCarriesSessionID(t *testing.T) {
 	require.Len(t, requests, 1)
 	require.Equal(t, "external-owner", requests[0].SessionID)
 	require.Equal(t, "mcp_external__ping", requests[0].ToolName)
+}
+
+// Revert-check: registerWebFetchTool: pass NewWebFetchTool an unguarded client.
+func TestMCPWebFetchRefusesLoopback(t *testing.T) {
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	t.Cleanup(target.Close)
+	workingDir := t.TempDir()
+	perms := newMCPTestPermissionService(t, workingDir)
+	perms.AutoApproveSession("owner-session")
+	client := connectMCPTestClient(t, newMCPTestServer(t, perms, "owner-session", workingDir, nil))
+
+	result := callMCPTool(t, client, "web_fetch", map[string]any{"url": target.URL})
+
+	require.True(t, result.IsError)
+	require.Contains(t, result.Content[0].(*mcp.TextContent).Text, "Failed to fetch URL")
+	require.Zero(t, hits.Load())
 }

@@ -224,6 +224,16 @@ A long-lived process. Sessions live in `.rush/rush_store_v1.db`; the UI loads
 the React bundle from inside the binary, and the WebSocket is local-only +
 token-authed.
 
+The login is kept in a cookie named after the port, so two servers on one host
+do not overwrite each other. It holds a session id, not the token, and dies with
+the process. **Remaining risk:** browsers do not separate cookies by port, so any
+other server on the same host receives this cookie when you visit it and could
+use it against the running `rush web`. Do not run it next to local services you
+do not trust, or use a separate browser profile for it.
+
+The UI never loads external images (its Content-Security-Policy forbids them);
+an image in a reply is shown as a link.
+
 ### 2. `rush run` — the orchestration CLI (the main thing)
 
 The canonical pattern an orchestrator should be writing:
@@ -2270,36 +2280,21 @@ git clone https://github.com/anthropics/skills.git _temp
 mv _temp/skills/* . ; rm -r -force _temp
 ```
 
-#### User-Invocable Skills
+#### Hiding a Skill from the Model
 
-Skills can be made invocable as commands from the commands palette (Ctrl+P). Add `user-invocable: true` to the skill's YAML frontmatter:
-
-```yaml
----
-name: my-skill
-description: A skill that can be invoked as a command.
-user-invocable: true
----
-```
-
-User-invocable skills appear in the commands palette with a `user:` or `project:` prefix:
-- Skills from global directories show as `user:skill-name`
-- Skills from project directories show as `project:skill-name`
-
-When invoked, the skill's instructions are loaded into the conversation context.
-
-To prevent the model from auto-triggering a skill (while still allowing user invocation), add `disable-model-invocation: true`:
+Add `disable-model-invocation: true` to the skill's YAML frontmatter to keep it
+out of the model's available skills list:
 
 ```yaml
 ---
 name: my-skill
-description: Only invocable by users, not the model.
-user-invocable: true
+description: Not offered to the model.
 disable-model-invocation: true
 ---
 ```
 
-Skills with `disable-model-invocation` won't appear in the model's available skills list but can still be invoked manually by users.
+The `user-invocable` frontmatter key is still parsed but has no effect: there
+is no command palette that invokes skills.
 
 ### Desktop notifications
 
@@ -2843,9 +2838,9 @@ rush update-providers --help
 ## Metrics
 
 In this fork the telemetry client is never initialized, so **no usage metrics are collected or
-sent**. The device hash survives only as an `x-rush-id` header on Codex
-Responses WebSocket requests. The `disable_metrics` key still exists in the
-config schema but nothing reads it.
+sent**. Requests to the Hyper provider carry an `x-rush-id` header, which is
+empty because no device ID is ever computed. The `disable_metrics` key still
+exists in the config schema but nothing reads it.
 
 ## Q&A
 
