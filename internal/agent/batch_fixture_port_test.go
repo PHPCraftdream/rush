@@ -64,6 +64,15 @@ func init() {
 	coordinatorBatchBindings = &fixtureCoordinatorBatchBindings
 }
 
+// coordinatorBatchCutoverFactsBindings is the tests' unbind of one coordinator.
+var coordinatorBatchCutoverFactsBindings fixtureCutoverFactsBindings
+
+type fixtureCutoverFactsBindings struct{}
+
+func (fixtureCutoverFactsBindings) Delete(c Coordinator) {
+	c.(*coordinator).batchCutoverFacts.Store(nil)
+}
+
 func batchFixtureLiveReader(conn *sql.DB, dataDir string) *session.BatchLiveReader {
 	live := session.NewBatchLiveReader(db.New(conn), dataDir)
 	live.TxStarter = conn

@@ -32,6 +32,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - MCP: CLI models receive an external tool's error flag, images and audio and see only the turn's tools; a reply with only structured content is no longer empty; a failed stdio server start reports its stderr and the command is not run a second time.
 
+- Breaking (security): commands from project config files (MCP servers, hooks, `$(...)` substitutions, worktree hooks, provider redirections) run only with your consent: `rush trust` lists and allows them, and under a settings lock granting consent needs the password. A project `.env` no longer sets variables that make other programs run code.
+
+- Fixed: detached sub-agent and batch work keeps its API run's permission mode until it ends, so its permission prompts still reach the caller.
+
+- Fixed: the weekly retention of notices and dead hosts runs again, each client reads its own store's home flag, and per-coordinator and per-owner maps no longer leak.
+
 - Security: built with Go 1.27.5 and `golang.org/x/net` 0.64.0, which fix known vulnerabilities; CI now fails on a reachable vulnerability.
 
 - Security: in `ask` mode `printenv`, reads outside the project and global git config now ask; `allow_bash` rules also judge `working_dir`, a pattern can no longer approve a chained command by its start, batch leaves follow the run's restriction, and deny rules cover the CLI bridge's writes and names with trailing dots.

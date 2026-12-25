@@ -236,13 +236,12 @@ const batchReadMaxDepth = 16
 
 // Owner is the identity key of the package-level batch registries
 // (batchHostStores, batchNoticeStores, batchMaintenanceLoops). Its pointer
-// identity replaces the old *App key; it carries no state because the
-// registry code reads dataDir and the DB pools from the composition root
-// at the same lazy moments as before. The blank byte is load-bearing: a
-// zero-size struct makes every &Owner{} the same address
-// (runtime.zerobase), so all roots would share one registry key and a
-// later root would adopt an earlier root's HostStore.
-type Owner struct{ _ byte }
+// identity replaces the old *App key; the registry code reads dataDir and
+// the DB pools from the composition root at the same lazy moments as
+// before. The struct must never be zero-size: every &Owner{} would be the
+// same address (runtime.zerobase), so all roots would share one registry
+// key and a later root would adopt an earlier root's HostStore.
+type Owner struct{ finalizationGate finalizationGateEntry }
 
 // Host-identity and session-notice plumbing
 // (package R12-F chunk C): the App's host lifecycle lives in

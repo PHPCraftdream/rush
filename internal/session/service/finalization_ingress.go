@@ -681,7 +681,7 @@ func (s *service) ListAll(ctx context.Context) ([]Session, error) {
 // data directory. A checkout inside git has a non-empty workspace root and is
 // still a home process: home is NOT derivable from the root (it is false only
 // for a linked worktree on the shared data directory, SD-D #1143), and every
-// production caller passes config.WorkspaceHome().
+// production caller passes ConfigStore.WorkspaceHome.
 //
 // procHome is therefore an explicit flag from the app layer, never a
 // re-derivation: a home process (every process but a shared-from-linked one)
@@ -765,7 +765,7 @@ func locateGitDir(dir string) (string, bool) {
 
 // ownsArgs are the (workspace_root, home) parameters every ownership-filtered
 // query takes, computed once per call from the service's wiring. The home
-// flag is the explicit constructor value (config.WorkspaceHome() in
+// flag is the explicit constructor value (ConfigStore.WorkspaceHome in
 // production) -- NEVER a re-derivation from the workspace root, which would
 // refuse every pre-existing legacy row to every git-checkout process.
 func (s *service) ownsArgs() (workspaceRoot string, home int64) {
