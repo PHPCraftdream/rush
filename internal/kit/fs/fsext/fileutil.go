@@ -40,17 +40,22 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return fmt.Errorf("atomic write: create temp: %w", err)
 	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		_ = os.Remove(f.Name())
+		return fmt.Errorf("atomic write: chmod temp: %w", err)
+	}
+	return commitTemp(f, path, data)
+}
+
+// commitTemp writes data to f, fsyncs and renames it over path.
+func commitTemp(f *os.File, path string, data []byte) error {
 	tmp := f.Name()
 	cleanup := func() { _ = os.Remove(tmp) }
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		cleanup()
 		return fmt.Errorf("atomic write: write temp: %w", err)
-	}
-	if err := f.Chmod(perm); err != nil {
-		f.Close()
-		cleanup()
-		return fmt.Errorf("atomic write: chmod temp: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
