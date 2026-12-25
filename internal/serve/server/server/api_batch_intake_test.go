@@ -384,7 +384,6 @@ func TestBatchIntakeDoneLeafWithOutputIsReturned(t *testing.T) {
 	f := newBatchFixture(t, batchTextProvider("ok"))
 	token := f.token(t, "output", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"bash"}, MaxRoots: 2, MaxParallel: 2}})
 	owner := serviceSessionID(token2ID(t, f, token))
-	f.app.BatchAutoApproveOwner(owner)
 	accepted := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[{"tool":"bash","input":{"command":"echo output-present"}}]}`).accepted(t)
 	done := f.waitBatchDone(t, token, accepted.RootID)
 	var leaf apiBatchNode
@@ -423,7 +422,6 @@ func TestBatchIntakeUnavailableFinishedOutputIsLabeledUnavailable(t *testing.T) 
 	f := newBatchFixture(t, batchTextProvider("ok"))
 	token := f.token(t, "unavailable", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"bash"}, MaxRoots: 2, MaxParallel: 2}})
 	owner := serviceSessionID(token2ID(t, f, token))
-	f.app.BatchAutoApproveOwner(owner)
 	accepted := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[{"tool":"bash","input":{"command":"echo output-present"}}]}`).accepted(t)
 	done := f.waitBatchDone(t, token, accepted.RootID)
 	var leaf apiBatchNode
@@ -468,18 +466,13 @@ func TestBatchIntakeUnavailableFinishedOutputIsLabeledUnavailable(t *testing.T) 
 }
 
 // TestBatchIntakeDoneLeafWithEmptyOutputIsAvailable verifies that a successful
-// empty output remains explicitly present in the REST DTO. The test uses an
-// ask token with the same production auto-approve seam used for auto mode,
-// since auto tokens cannot carry batch bindings. It verifies completion and
-// a successful direct empty-output lookup before checking the REST JSON.
+// empty output remains explicitly present in the REST DTO. The command is a
+// read-only one, so an ask token runs it without a question.
 func TestBatchIntakeDoneLeafWithEmptyOutputIsAvailable(t *testing.T) {
 	f := newBatchFixture(t, batchTextProvider("ok"))
 	token := f.token(t, "silent", []string{"read", "run"}, "ask", config.APITokenBinding{Kind: "batch", Batch: &config.APITokenBatchBinding{Tools: []string{"bash"}, MaxRoots: 2, MaxParallel: 2}})
-	// "auto" tokens cannot carry a batch binding (admin-scope conflict), so the
-	// owner is preapproved through the same exported seam the service uses.
 	owner := serviceSessionID(token2ID(t, f, token))
-	f.app.BatchAutoApproveOwner(owner)
-	accepted := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[{"tool":"bash","input":{"command":"true"}}]}`).accepted(t)
+	accepted := f.do(t, token, http.MethodPost, "/batches", `{"mode":"parallel","items":[{"tool":"bash","input":{"command":"echo -n"}}]}`).accepted(t)
 	done := f.waitBatchDone(t, token, accepted.RootID)
 	var leaf apiBatchNode
 	for _, node := range done.Nodes {
@@ -488,7 +481,7 @@ func TestBatchIntakeDoneLeafWithEmptyOutputIsAvailable(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, leaf.ID)
-	require.Equal(t, "completed", leaf.State, "the auto-approved `true` leaf finishes successfully")
+	require.Equal(t, "completed", leaf.State, "the silent leaf finishes successfully")
 	silent, err := f.app.BatchNodeOutput(t.Context(), owner, accepted.RootID, leaf.ID)
 	require.NoError(t, err, "the output lookup for the silent leaf must succeed")
 	require.Empty(t, silent, "the completed leaf's stored output is genuinely empty")
