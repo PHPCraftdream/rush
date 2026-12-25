@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
@@ -65,6 +66,38 @@ func pruneHeartbeatFiles(days int, quiet bool) (int, error) {
 	return removed, nil
 }
 
+// dumpRetention keeps recent hang dumps: they are the evidence of a hang.
+const dumpRetention = 7 * 24 * time.Hour
+
+// pruneDumpFiles removes goroutine dumps older than dumpRetention from the
+// logs directory.
+func pruneDumpFiles(logsDir string, quiet bool) (int, error) {
+	entries, err := os.ReadDir(logsDir)
+	if err != nil && !os.IsNotExist(err) {
+		return 0, fmt.Errorf("prune dump files: %w", err)
+	}
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".txt") || !(strings.HasPrefix(name, "goroutines-") ||
+			strings.HasPrefix(name, "stall-") || strings.HasPrefix(name, "pumpstall-")) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) < dumpRetention {
+			continue
+		}
+		if err := os.Remove(filepath.Join(logsDir, name)); err != nil {
+			return removed, fmt.Errorf("prune dump files: %w", err)
+		}
+		removed++
+	}
+	if !quiet {
+		fmt.Fprintf(os.Stderr, "pruned %d dump file(s)\n", removed)
+	}
+	return removed, nil
+}
+
 // logsPruneJSON is the --json report; every field is additive to the text
 // output, which keeps its existing lines unchanged.
 type logsPruneJSON struct {
@@ -73,6 +106,7 @@ type logsPruneJSON struct {
 	AuditFilesPruned     int   `json:"audit_files_pruned"`
 	HeartbeatFilesPruned int   `json:"heartbeat_files_pruned"`
 	HeartbeatDays        int   `json:"heartbeat_days"`
+	DumpFilesPruned      int   `json:"dump_files_pruned"`
 }
 
 var logsPruneCmd = &cobra.Command{
@@ -97,7 +131,10 @@ It also prunes old heartbeat snapshots from the heartbeat/ directory
 next to the global settings file; --heartbeat-days 0 disables that,
 otherwise only snapshots whose process is gone and whose last beat is
 older than N days are removed (default 7). Live processes are never
-touched, and nothing outside the heartbeat directory is deleted.`,
+touched, and nothing outside the heartbeat directory is deleted.
+
+Goroutine dumps next to rush.log (goroutines-*, stall-*, pumpstall-*.txt)
+older than 7 days are deleted too.`,
 	Example: `
 rush logs prune
 rush logs prune --audit-days 0        # delete every audit journal file
@@ -159,6 +196,10 @@ rush logs path    # check size before/after
 			return err
 		}
 		report.HeartbeatFilesPruned = hbRemoved
+		report.DumpFilesPruned, err = pruneDumpFiles(filepath.Dir(p), asJSON)
+		if err != nil {
+			return err
+		}
 		if asJSON {
 			return json.NewEncoder(os.Stdout).Encode(report)
 		}

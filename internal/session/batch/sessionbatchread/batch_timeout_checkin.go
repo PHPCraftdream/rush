@@ -105,6 +105,12 @@ type BatchTimeoutCheckin struct {
 	// Stop can skip its join (and never block) when Start never ran — the
 	// app runtime may Stop before ever Starting.
 	started atomic.Bool
+
+	// passBudget bounds one pass. overdue and overdueLogged belong to the
+	// ticker goroutine.
+	passBudget    time.Duration
+	overdue       int
+	overdueLogged time.Time
 }
 
 // TreeWalk runs scan on the writer of every tree database, one lease at a
@@ -120,6 +126,7 @@ func NewBatchTimeoutCheckin(sqlDB *sql.DB) *BatchTimeoutCheckin {
 		now:        time.Now,
 		pageSize:   DefaultBatchTimeoutCheckinPageSize,
 		scanBudget: DefaultBatchTimeoutCheckinScanBudget,
+		passBudget: time.Second,
 		stop:       make(chan struct{}),
 		done:       make(chan struct{}),
 	}
@@ -165,23 +172,56 @@ func (s *BatchTimeoutCheckin) Start() {
 				case <-s.stop:
 					return
 				case <-ticker.C:
-					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-					// Per-pass errors are logged, never fatal: the next
-					// tick rescans.
-					if _, err := s.ScanOnce(ctx); err != nil {
-						slog.Error("Batch timeout check-in scan failed", "err", err)
-					}
-					cancel()
-					// The trees have their own budget.
-					ctx, cancel = context.WithTimeout(context.Background(), time.Second)
-					if _, err := s.ScanTreesOnce(ctx); err != nil {
-						slog.Debug("Batch timeout check-in scan of trees finished with errors", "err", err)
-					}
-					cancel()
+					s.tick()
 				}
 			}
 		}()
 	})
+}
+
+// tick runs one pass. Errors are logged, never fatal: the next tick rescans.
+func (s *BatchTimeoutCheckin) tick() {
+	ctx, cancel := context.WithTimeout(context.Background(), s.passBudget)
+	if _, err := s.ScanOnce(ctx); err != nil {
+		s.reportPassError(slog.LevelError, "Batch timeout check-in scan failed", err)
+	}
+	cancel()
+	// The trees have their own budget.
+	ctx, cancel = context.WithTimeout(context.Background(), s.passBudget)
+	defer cancel()
+	if _, err := s.ScanTreesOnce(ctx); err != nil {
+		s.reportPassError(slog.LevelWarn, "Batch timeout check-in scan of trees finished with errors", err)
+	}
+}
+
+// overloadLogInterval spaces the warnings about passes that ran out of time.
+const overloadLogInterval = 5 * time.Minute
+
+// reportPassError logs err at level; a pass that only ran out of time is a
+// temporary overload, warned about once per overloadLogInterval.
+func (s *BatchTimeoutCheckin) reportPassError(level slog.Level, msg string, err error) {
+	if !onlyDeadline(err) {
+		slog.Log(context.Background(), level, msg, "err", err)
+		return
+	}
+	s.overdue++
+	if now := time.Now(); now.Sub(s.overdueLogged) >= overloadLogInterval {
+		slog.Warn("Batch timeout check-in passes ran out of time; the next tick rescans", "passes", s.overdue, "err", err)
+		s.overdue, s.overdueLogged = 0, now
+	}
+}
+
+// onlyDeadline reports whether every error joined into err is a deadline.
+func onlyDeadline(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range joined.Unwrap() {
+			if !onlyDeadline(e) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 // Stop disarms the scanner and waits for the goroutine to finish. It is
@@ -289,6 +329,10 @@ func (s *BatchTimeoutCheckin) scan(ctx context.Context, conn *sql.DB) (int, erro
 		}
 		for _, row := range page {
 			ok, err := s.checkinRow(ctx, conn, now, row)
+			// Out of time: every later row would fail the same way.
+			if err != nil && errors.Is(err, context.DeadlineExceeded) {
+				return committed, fmt.Errorf("batch timeout check-in scan: %w", err)
+			}
 			if err != nil {
 				// One row's failure never aborts the scan: it retries on
 				// the next pass.

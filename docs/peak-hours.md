@@ -216,7 +216,7 @@ window boundary or a pause.
 ## 7. Web UI
 
 The providers modal exposes the same feature to both **built-in and custom
-providers** through one shared editor (`web/src/components/PeakHoursEditor.tsx`):
+providers** through one shared editor (`web/src/ui/providers/PeakHoursEditor.tsx`):
 day chips, start/end inputs per window, timezone, refusal message, and the
 pause/resume controls — pause/resume is exposed for both built-in and custom
 providers. Pausing **without a duration** is
@@ -225,7 +225,7 @@ as in §5); server-side errors (already paused, outside any band, invalid
 duration) **surface in the editor** instead of failing silently.
 
 - The **status line/badge is backend-authoritative**
-  (`web/src/components/PeakHoursStatus.tsx`): everything — `checkedAt`,
+  (`web/src/ui/providers/PeakHoursStatus.tsx`): everything — `checkedAt`,
   `inPeak`, `blocked`, `reopensAt`, `pausedUntil`, `timezone` — comes from the
   server's `get_peak_hours_status` reply. The browser **formats** the
   timestamps but never decides peak state itself; there are no
@@ -275,5 +275,5 @@ policy); `ollama` has one overnight window belonging to its start day
 | CLI command family | `internal/serve/cmd/modelctl/providers/peakhours/` (`providers_peak_hours.go`, `providers_peak_hours_forms.go`, `providers_peak_hours_write.go`) |
 | Refusal paths, `PeakHoursError`, `--allow-peak-hours` | `internal/agent/runtime/policy/usage/quota_peak_hours.go` (plus `--allow-peak-hours` plumbing in `internal/agent/coordinator.go` / `coordinator_run.go` / `batch_model_tools.go`) |
 | WS handlers and wire payloads | `internal/serve/server/ws/wsconfig/peakhours.go`, `internal/serve/server/wire/peakhours.go`, `internal/serve/server/hub/scope.go` |
-| Shared editor / status components | `web/src/components/PeakHoursEditor.tsx`, `web/src/components/PeakHoursStatus.tsx` |
+| Shared editor / status components | `web/src/ui/providers/PeakHoursEditor.tsx`, `web/src/ui/providers/PeakHoursStatus.tsx` |
 | E2E specs (CI-only) | `web/tests/peak-hours-weekly.spec.ts`, `web/tests/providers.spec.ts` |
