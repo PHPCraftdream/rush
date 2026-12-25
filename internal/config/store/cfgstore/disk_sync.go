@@ -725,7 +725,11 @@ func setDefaults(c *cfgmodel.Config, workingDir, dataDir string) {
 	}
 
 	// Project specific skills dirs, prompt-advertised subset.
-	c.Options.SkillsPaths = append(c.Options.SkillsPaths, datadir.ProjectPromptSkillsDirs(workingDir)...)
+	for _, dir := range datadir.ProjectPromptSkillsDirs(workingDir) {
+		if !slices.Contains(c.Options.SkillsPaths, dir) {
+			c.Options.SkillsPaths = append(c.Options.SkillsPaths, dir)
+		}
+	}
 
 	if str, ok := os.LookupEnv("RUSH_DISABLE_PROVIDER_AUTO_UPDATE"); ok {
 		c.Options.DisableProviderAutoUpdate, _ = strconv.ParseBool(str)
