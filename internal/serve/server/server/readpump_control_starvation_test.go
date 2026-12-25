@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,6 +239,7 @@ func TestReadPumpCancelBypassesQueuedWorkFrame(t *testing.T) {
 	// Saturate all workerPoolSize slots with REAL handleSendMessage calls
 	// that block inside blockingCoordinator.Run — these are genuinely in
 	// flight, not simulated.
+	tap := subscribeHub(t, s)
 	for i := 0; i < workerPoolSize; i++ {
 		payload, err := json.Marshal(SendMessagePayload{SessionID: "sat-session", Content: "hold"})
 		require.NoError(t, err)
@@ -253,7 +253,7 @@ func TestReadPumpCancelBypassesQueuedWorkFrame(t *testing.T) {
 	// direct "N goroutines blocked" signal exposed by Coordinator, so we
 	// synchronize via a dedicated counting hook instead of a sleep-based
 	// guess -- see runningCount below.
-	waitForSaturation(t, s, workerPoolSize)
+	waitForSaturation(t, tap, workerPoolSize)
 
 	// Send a 13th ordinary work frame. Under the fix this is queued
 	// non-blockingly (or rejected with overload if the queue is also full —
@@ -319,50 +319,48 @@ func TestReadPumpCancelBypassesQueuedWorkFrame(t *testing.T) {
 	}
 }
 
-// waitForSaturation polls (with a short interval, bounded overall timeout —
-// not a fixed sleep) until workerPoolSize handleSendMessage calls are
-// observed blocked inside blockingCoordinator.Run for Server s's most
-// recently dialed client. Implemented via s.hub's broadcast of
-// EventAgentBusy=true, which handleSendMessage sends synchronously BEFORE
-// calling Run — so counting distinct busy=true broadcasts for the
-// saturating session is a reliable proxy for "this many handleSendMessage
-// goroutines have reached the blocking call", without sleeping a guessed
-// duration.
-func waitForSaturation(t *testing.T, s *Server, n int) {
+// subscribeHub registers a tap client and returns once the hub delivers to it:
+// Register only queues, so an earlier broadcast would pass it by.
+func subscribeHub(t *testing.T, s *Server) *Client {
 	t.Helper()
-
-	var count int32
-	sub := make(chan struct{}, n*2)
-	go func() {
-		// Tap directly into the hub's broadcast channel via a second
-		// registered client, since Hub has no public subscribe-and-count
-		// API. A lightweight fake client with a large send buffer is
-		// sufficient: Run() fans out non-blockingly to c.SendChan().
-	}()
-	_ = sub // placeholder removed below; see inline registration instead.
-
-	tapClient := newClient(s.hub, nil)
-	tapClient.ResizeSendChan(4096)
-	s.hub.Register(tapClient)
-	defer func() {
-		s.hub.Unregister(tapClient)
-	}()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	tap := newClient(s.hub, nil)
+	tap.ResizeSendChan(4096)
+	s.hub.Register(tap)
+	t.Cleanup(func() { s.hub.Unregister(tap) })
+	require.Eventually(t, func() bool {
+		s.hub.Broadcast("tap_probe", nil)
 		select {
-		case raw := <-tapClient.SendChan():
+		case <-tap.SendChan():
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 10*time.Millisecond)
+	return tap
+}
+
+// waitForSaturation waits for n busy=true broadcasts of the saturating session.
+// handleSendMessage sends one before it calls the blocking Run, so n of them
+// mean n slots are occupied. The tap must be subscribed before the sends.
+func waitForSaturation(t *testing.T, tap *Client, n int) {
+	t.Helper()
+	count := 0
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case raw := <-tap.SendChan():
 			var env WSMessage
 			if json.Unmarshal(raw, &env) == nil && env.Type == EventAgentBusy {
 				var p AgentBusyPayload
 				if json.Unmarshal(env.Payload, &p) == nil && p.SessionID == "sat-session" && p.Busy {
-					if atomic.AddInt32(&count, 1) >= int32(n) {
+					count++
+					if count >= n {
 						return
 					}
 				}
 			}
-		case <-time.After(50 * time.Millisecond):
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d saturating handlers to report busy=true (saw %d)", n, count)
 		}
 	}
-	t.Fatalf("timed out waiting for %d saturating handlers to report busy=true (saw %d)", n, atomic.LoadInt32(&count))
 }
