@@ -316,6 +316,42 @@ func TestListFiltersQuarantineByStartKey(t *testing.T) {
 	}
 }
 
+// Not parallel: it replaces the process seams.
+func TestRetargetKeepsLockForEitherProcess(t *testing.T) {
+	isolateLockEnv(t)
+	h, err := Acquire(context.Background(), "retarget-"+uniqueSuffix(t), Record{Command: "leaf"}, time.Second)
+	require.NoError(t, err)
+	self := os.Getpid()
+	const child = 424242
+
+	origAlive, origKey, origCreation := processAliveOf, childStartKey, processCreationOf
+	alive := map[int]bool{}
+	processAliveOf = func(pid int) bool { return alive[pid] }
+	childStartKey = func(int) (string, bool) { return "", false }
+	processCreationOf = func(int) (time.Time, bool) { return time.Time{}, false }
+	t.Cleanup(func() { processAliveOf, childStartKey, processCreationOf = origAlive, origKey, origCreation })
+
+	require.NoError(t, h.Retarget(child-1))
+	require.NoError(t, h.Retarget(child))
+	var r Record
+	require.NoError(t, readJSON(h.path, &r))
+	require.Equal(t, child, r.PID)
+	require.Equal(t, self, r.OwnerPID, "a second retarget must not move the owner")
+
+	for _, tc := range []struct {
+		name         string
+		owner, child bool
+		held         bool
+	}{
+		{name: "owner died, command runs", child: true, held: true},
+		{name: "command exited, owner runs", owner: true, held: true},
+		{name: "both gone"},
+	} {
+		alive[self], alive[child] = tc.owner, tc.child
+		require.Equal(t, tc.held, recordAliveFrom(r), tc.name)
+	}
+}
+
 func TestRecordChildPIDClearsKeyWhenUnreadable(t *testing.T) {
 	isolateLockEnv(t)
 	name := "startkey-child-unreadable-" + uniqueSuffix(t)

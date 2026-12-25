@@ -1,7 +1,9 @@
 package apimode
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 )
 
 func TestPutGetAndReopen(t *testing.T) {
@@ -134,5 +138,43 @@ func TestConcurrentWritesPreserveDistinctKeys(t *testing.T) {
 		if got, ok := store.Get("provider", "https://api.example", string(rune('a'+i))); !ok || got != want {
 			t.Errorf("key %d = %q, %v; want %q", i, got, ok, want)
 		}
+	}
+}
+
+// Breaks when Put takes s.mu before the file lock (Get stalls) or waits for
+// the file lock without a deadline (Put never returns).
+func TestPutBehindAStuckLockHolder(t *testing.T) {
+	previous := putLockWait
+	putLockWait = 2 * time.Second
+	defer func() { putLockWait = previous }()
+
+	store := NewStore(t.TempDir())
+	held, err := filelock.AcquireFileLock(store.path() + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+
+	put := make(chan error, 1)
+	go func() { put <- store.Put("provider", "https://api.example", "model", Messages) }()
+	time.Sleep(200 * time.Millisecond)
+
+	got := make(chan struct{})
+	go func() {
+		defer close(got)
+		store.Get("provider", "https://api.example", "model")
+	}()
+	select {
+	case <-got:
+	case <-time.After(time.Second):
+		t.Fatal("Get waited for another process's lock")
+	}
+	select {
+	case err := <-put:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Put error = %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Put waited without a deadline")
 	}
 }

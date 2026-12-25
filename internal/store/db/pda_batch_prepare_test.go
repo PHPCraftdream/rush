@@ -14,6 +14,7 @@ package db
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -92,7 +93,7 @@ func TestPdaBatchEnsurePreparesOnce(t *testing.T) {
 	pdaBatchStmtsMu.Lock()
 	second := pdaBatchStmtsByDB[writer]
 	pdaBatchStmtsMu.Unlock()
-	require.Same(t, first, second, "Ensure must not re-prepare an open cache")
+	require.Same(t, first.stmts, second.stmts, "Ensure must not re-prepare an open cache")
 	// 19 generated statements plus the three PD11C message statements. The
 	// registered (non-generated) statements are NOT counted here: the db
 	// package registers none, but other packages' init() registrations are a
@@ -100,7 +101,7 @@ func TestPdaBatchEnsurePreparesOnce(t *testing.T) {
 	pdaBatchStmtsMu.Lock()
 	registered := len(pdcRegisteredBatchSQL)
 	pdaBatchStmtsMu.Unlock()
-	require.Len(t, first.all, 22+registered, "the full batch statement set is prepared once")
+	require.Len(t, first.stmts.all, 22+registered, "the full batch statement set is prepared once")
 }
 
 // PD11C (e): registration is idempotent, affects only caches built after it,
@@ -135,4 +136,40 @@ func TestPdbBatchRegisterSQLOrderingAndIdempotence(t *testing.T) {
 	require.NoError(t, q.PdbBatchRawQueryRow(ctx, "SELECT 6*7").Scan(&answer))
 	require.Equal(t, 42, answer)
 	require.NoError(t, tx.Rollback())
+}
+
+// Mutation caught: preparing under pdaBatchStmtsMu, where one writer whose
+// only connection is busy stalls every other writer in the process.
+func TestPdaBatchEnsureBusyWriterDoesNotBlockOthers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	busy, err := Connect(ctx, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ReleaseConn(busy)) })
+	free, err := Connect(ctx, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ReleaseConn(free)) })
+	require.NoError(t, pdaDropBatchStmts(busy))
+	require.NoError(t, pdaDropBatchStmts(free))
+
+	tx, err := busy.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	waits := busy.Stats().WaitCount
+	stalled := make(chan error, 1)
+	go func() { stalled <- PdaBatchEnsure(ctx, busy) }()
+	require.Eventually(t, func() bool { return busy.Stats().WaitCount > waits }, 5*time.Second, 5*time.Millisecond)
+
+	other := make(chan error, 1)
+	go func() { other <- PdaBatchEnsure(ctx, free) }()
+	var otherErr error
+	blocked := false
+	select {
+	case otherErr = <-other:
+	case <-time.After(10 * time.Second):
+		blocked = true
+	}
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, <-stalled)
+	require.False(t, blocked, "a busy writer stalled another writer's cache")
+	require.NoError(t, otherErr)
 }

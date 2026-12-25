@@ -7,10 +7,12 @@ package sessionbatch
 // keep receiving questions of the old one.
 
 import (
+	"fmt"
 	"strconv"
 	"testing"
 
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -114,4 +116,18 @@ func TestBatchPublishQuestion_RefusesRetiredRoot(t *testing.T) {
 		`SELECT count(*) FROM session_notices WHERE owner = ? AND kind = ?`,
 		batchRerunOwner, sessionnotice.NoticeKindChildQuestion).Scan(&count))
 	require.EqualValues(t, 1, count, "only the pre-retirement question exists: the refused publish inserted nothing")
+}
+
+// Breaks when BatchPublishQuestionExact opens its transaction without
+// PdaBatchEnsure: the statement cache is then left for a concurrent caller to
+// prepare while this transaction holds the only connection.
+func TestBatchPublishQuestionExactPreparesBeforeTx(t *testing.T) {
+	fx := newChildResumeFx(t, false)
+	ask := exactQuestionAskFrame(t, fx.conn, fx.ctx, "owner", fx.root, fx.node, "child-q", "call-prepare", fx.token)
+	marker := fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=child-q]\n", fx.node, fx.token)
+	require.NoError(t, db.PdaBatchDrop(fx.conn))
+	require.False(t, db.PdbBatchCacheHasSQL(fx.conn, pdcBatchRootFenceSQL))
+
+	require.NoError(t, fx.a.BatchPublishQuestionExact(fx.ctx, "owner", fx.node, fx.token, marker, marker+"body", ask))
+	require.True(t, db.PdbBatchCacheHasSQL(fx.conn, pdcBatchRootFenceSQL))
 }

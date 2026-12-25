@@ -59,6 +59,21 @@ func WithJobIdleQuietPeriod(ctx context.Context, quiet time.Duration) context.Co
 	return context.WithValue(ctx, jobIdleQuietKey{}, quiet)
 }
 
+type jobProcessStartedKey struct{}
+
+// WithJobProcessStarted installs a callback invoked with the PID of each
+// process a job starts directly.
+func WithJobProcessStarted(ctx context.Context, fn func(pid int)) context.Context {
+	return context.WithValue(ctx, jobProcessStartedKey{}, fn)
+}
+
+// JobProcessStarted invokes the callback ctx carries, if any.
+func JobProcessStarted(ctx context.Context, pid int) {
+	if fn, ok := ctx.Value(jobProcessStartedKey{}).(func(int)); ok {
+		fn(pid)
+	}
+}
+
 type jobOutputProgressKey struct{}
 
 // WithJobOutputProgress installs a per-job callback invoked when the
