@@ -171,9 +171,9 @@ type DiskProvider interface {
 
 	// WriteFile replaces name's entire content. It MUST be crash-atomic
 	// with respect to readers — either the old content or the whole new
-	// content, never a truncated prefix. OSDisk implements it with
-	// fsext.AtomicWriteFile (write-temp + fsync + rename); an in-memory
-	// provider gets this for free.
+	// content, never a truncated prefix. An existing file keeps its mode;
+	// perm is for a new one. OSDisk implements it with
+	// fsext.AtomicRewriteFile; an in-memory provider gets this for free.
 	WriteFile(ctx context.Context, name string, data []byte, perm fs.FileMode) error
 
 	// Remove deletes the single regular file name. The caller has
@@ -394,7 +394,7 @@ func (osDisk) MkdirAll(_ context.Context, dir string, perm fs.FileMode) error {
 }
 
 func (osDisk) WriteFile(_ context.Context, name string, data []byte, perm fs.FileMode) error {
-	return fsext.AtomicWriteFile(name, data, perm)
+	return fsext.AtomicRewriteFile(name, data, perm)
 }
 
 func (osDisk) Remove(_ context.Context, name string) error {

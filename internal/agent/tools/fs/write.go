@@ -243,7 +243,7 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 	if err := toolcore.CheckForbiddenWriteResolved(params.FilePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	err = fsext.AtomicWriteFile(params.FilePath, []byte(currentContent), 0o644)
+	err = fsext.AtomicRewriteFile(params.FilePath, []byte(currentContent), 0o644)
 	if err != nil {
 		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
@@ -554,7 +554,7 @@ func NewWriteTool(
 			if err = toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
-			err = fsext.AtomicWriteFile(filePath, []byte(params.Content), 0o644)
+			err = fsext.AtomicRewriteFile(filePath, []byte(params.Content), 0o644)
 			if err != nil {
 				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error writing file: %w", err)

@@ -227,7 +227,7 @@ func CreateNewFile(edit EditContext, filePath, content string, call fantasy.Tool
 	if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	err = fsext.AtomicWriteFile(filePath, []byte(content), 0o644)
+	err = fsext.AtomicRewriteFile(filePath, []byte(content), 0o644)
 	if err != nil {
 		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)

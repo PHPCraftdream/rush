@@ -7,14 +7,53 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"charm.land/fantasy"
+	"github.com/stretchr/testify/require"
 
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 )
+
+// A short one-line prompt must not reach cmd.exe's command line.
+func TestStreamCmdShimPromptNeverInArgs(t *testing.T) {
+	// TestMain forces pipe mode, which already means stdin.
+	prev := testDisablePTY
+	testDisablePTY = false
+	t.Cleanup(func() { testDisablePTY = prev })
+
+	for _, name := range []string{"cli.cmd", "cli.BAT"} {
+		shim := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.WriteFile(shim, []byte("@exit /b 0\r\n"), 0o755))
+		var args []string
+		m := &cliModel{
+			spec: CLISpec{
+				ModelID: "cli-shim", Binary: shim, PromptFlag: "-p", StdinPrintFlag: "-p",
+				BuildArgs:     func(bool) []string { return nil },
+				NewPartParser: clipspec.ClaudePartParser,
+			},
+			workingDir: t.TempDir(),
+			streamProcess: func(_ bool, a []string) procHandle {
+				args = a
+				return procHandle{
+					stdout: strings.NewReader(`{"type":"result"}` + "\n"), kill: func() {},
+					wait: func() (string, error) { return "", nil },
+				}
+			},
+		}
+		stream, err := m.Stream(t.Context(), fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage(`%PATH%" & whoami`)}})
+		require.NoError(t, err)
+		for range stream {
+		}
+		require.Contains(t, args, "-p", name)
+		require.Equal(t, []string{"-p"}, args[slices.Index(args, "-p"):], name)
+		require.NotContains(t, strings.Join(args, " "), "whoami", name)
+	}
+}
 
 const wslOnlyLaunchMarker = "wsl-only-fixture-ran"
 

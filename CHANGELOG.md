@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: on Windows a CLI provider installed as a `.cmd`/`.bat` shim always gets the prompt on stdin, so `cmd.exe` no longer expands or runs parts of it; MCP tool names and the stored qwen/gemini MCP ID are sanitised before they reach a command line.
+
+- Fixed: editing, writing or downloading over an existing file keeps its permission bits, and new files respect the umask.
+
 - Security: a wildcard in place of a symlink's or junction's name no longer lets the CLI bridge's `Glob` list files outside the directory it asked permission for, and the built-in `bash` tool's question names the resolved working directory.
 
 - CLI models: the cost of a `claude` run that ends in an error is counted, so `--max-cost` no longer undercounts after failed turns, titles and summaries.

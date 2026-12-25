@@ -22,16 +22,11 @@ import (
 )
 
 // ── local copies of the facade's launch-resolution helpers (design §3.4 S4
-// ports ResolveLaunchBinary / EffectiveMaxPromptArgLen, realized per §4.4 as
-// helper copies rather than cross-package calls — clipstream cannot import
-// the facade, and these tests touch them unqualified). Verbatim bodies. ──
+// ports ResolveLaunchBinary, realized per §4.4 as helper copies rather than
+// cross-package calls — clipstream cannot import the facade, and these tests
+// touch them unqualified). ──
 
 const maxPromptArgLen = 30 * 1024
-
-// maxPromptArgLenWindowsCmdShim is the threshold used instead of
-// maxPromptArgLen when, on Windows, the resolved binary is a .cmd/.bat
-// shim (see isWindowsCmdShim) rather than a native .exe.
-const maxPromptArgLenWindowsCmdShim = 4 * 1024
 
 // resolveBinary resolves name (a bare command like "claude" or "bash") to
 // the executable that will actually run, going through the same
@@ -73,20 +68,6 @@ func isWindowsCmdShim(resolvedBinary string) bool {
 	default:
 		return false
 	}
-}
-
-// effectiveMaxPromptArgLen returns the byte threshold above which the
-// prompt is piped via stdin instead of passed as a CLI argument, for the
-// binary resolveBinary(rawBinary) resolves to.
-func effectiveMaxPromptArgLen(rawBinary string) int {
-	resolved := rawBinary
-	if r, err := resolveBinary(rawBinary); err == nil {
-		resolved = r
-	}
-	if isWindowsCmdShim(resolved) {
-		return maxPromptArgLenWindowsCmdShim
-	}
-	return maxPromptArgLen
 }
 
 // saveFileParts extracts FilePart entries from messages, writes them to a temp
@@ -308,7 +289,9 @@ func extractText(msg fantasy.Message) string {
 	return sb.String()
 }
 
-func usePromptStdin(spec CLISpec, noPTY bool, prompt string) bool {
-	return spec.AlwaysStdin || noPTY || len(prompt) > effectiveMaxPromptArgLen(spec.Binary) ||
-		strings.ContainsAny(prompt, "\r\n")
+// A .cmd/.bat shim runs through cmd.exe, which expands %NAME% and splits on
+// & | > inside an argument: its prompt never goes on the command line.
+func usePromptStdin(spec CLISpec, binaryPath string, noPTY bool, prompt string) bool {
+	return spec.AlwaysStdin || noPTY || isWindowsCmdShim(binaryPath) ||
+		len(prompt) > maxPromptArgLen || strings.ContainsAny(prompt, "\r\n")
 }
