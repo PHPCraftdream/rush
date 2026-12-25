@@ -166,14 +166,23 @@ func registerBashTool(srv *mcp.Server, perms permission.Service, sessionID strin
 		emitToolStart(toolCh, id, "Bash", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
 
+		// The question names where links really lead; the command keeps wd.
+		asked, named := input, wd
+		if input.WorkingDir != "" {
+			if abs, err := filepath.Abs(wd); err == nil {
+				if target := writescope.WriteTarget(workingDir, abs); target != abs {
+					asked.WorkingDir, named = target, target
+				}
+			}
+		}
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,
 			ToolName:    "bash",
 			Description: input.Description,
 			Action:      "run",
-			Params:      input,
-			Path:        wd,
+			Params:      asked,
+			Path:        named,
 			RunDir:      workingDir,
 		})
 		if err != nil {
@@ -384,14 +393,23 @@ func registerGlobTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			dir = resolvePath(input.Path, workingDir)
 		}
 
+		// The question names where links really lead, the pattern's literal
+		// prefix included; the search keeps dir.
+		base, _ := doublestar.SplitPattern(input.Pattern)
+		literal := filepath.Join(dir, filepath.FromSlash(base))
+		asked, named, question := input, dir, "Find files: "+input.Pattern
+		if target := writescope.WriteTarget(workingDir, literal); target != literal {
+			asked.Path, named = target, target
+			question += " in " + target
+		}
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,
 			ToolName:    "glob",
-			Description: "Find files: " + input.Pattern,
+			Description: question,
 			Action:      "read",
-			Params:      input,
-			Path:        dir,
+			Params:      asked,
+			Path:        named,
 		})
 		if err != nil || !granted {
 			return toolError("glob denied"), nil, nil
@@ -440,14 +458,20 @@ func registerGrepTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			dir = resolvePath(input.Path, workingDir)
 		}
 
+		// The question names where links really lead; the search keeps dir.
+		asked, named, question := input, dir, "Search: "+input.Pattern
+		if target := writescope.WriteTarget(workingDir, dir); target != dir {
+			asked.Path, named = target, target
+			question += " in " + target
+		}
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,
 			ToolName:    "grep",
-			Description: "Search: " + input.Pattern,
+			Description: question,
 			Action:      "read",
-			Params:      input,
-			Path:        dir,
+			Params:      asked,
+			Path:        named,
 		})
 		if err != nil || !granted {
 			return toolError("grep denied"), nil, nil
