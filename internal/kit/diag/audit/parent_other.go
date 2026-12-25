@@ -1,6 +1,6 @@
-//go:build !windows && !linux
+//go:build !windows && !linux && !darwin
 
 package audit
 
-// parentProcessName has no lookup outside Windows and Linux.
+// parentProcessName has no lookup on this platform.
 func parentProcessName(int) string { return "" }

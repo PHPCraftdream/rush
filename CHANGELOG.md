@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: `permissions.run.lock_wrap` now applies to the commands of agent turns; the wait for the lock counts toward neither the wall nor the idle limit, `batch_stop` cancels it, `batch_output` reports `waiting_for_lock`, and the lock record names the command's process.
+
+- Fixed: races and hangs around locks: publishing a held question no longer deadlocks for 5 s, a cancelled `lock run` keeps the lock while its command lives, two waiters cannot take over one dead holder, database lock waits honour cancel, a stalled console cannot replace `--out`, the learned API mode no longer waits forever, and many waiters for one file lock no longer starve.
+
+- Fixed: on Linux and macOS the npm wrapper forwards signals, a second user gets their own lock directory, and macOS reports process start times, group members and parent names; on Windows a quoted `--on-finish` hook runs.
+
 - Security: secrets and prompts stay out of logs, process lists and URLs: the web server logs only the prompt's size, stdio MCP servers no longer inherit `.env` variables (list them in the server's `env` to pass them), `mcp show`/`list` mask env values, headers, URL credentials and secret arguments, the Google key travels in a header, the debug HTTP log masks OAuth secrets and cookies, the data directory, logs and attachments are private on Unix, and `RUSH_PASSWORD` and `--api-key -` keep secrets off the command line.
 
 - Fixed: quieter logs with one name per field (`error`, `session_id`); `rush logs prune` also removes old hang dumps; a cancelled run reports `canceled`.

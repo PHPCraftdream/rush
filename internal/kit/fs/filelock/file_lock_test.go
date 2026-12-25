@@ -141,3 +141,31 @@ func TestAcquireFileLockContextRetriesOnContentionAndTimesOut(t *testing.T) {
 	assert.GreaterOrEqual(t, elapsed, 100*time.Millisecond,
 		"AcquireFileLockContext returned too quickly — contention error was likely misclassified as fatal instead of retried")
 }
+
+// Breaks when AcquireFileLockContext sleeps the same time in every waiter:
+// they wake together and the last one waits many backoff rounds.
+func TestAcquireFileLockContextServesManyWaiters(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "many.lock")
+	held, err := AcquireFileLock(path)
+	require.NoError(t, err)
+
+	const waiters = 24
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errs := make(chan error, waiters)
+	for range waiters {
+		go func() {
+			lock, err := AcquireFileLockContext(ctx, path)
+			if err == nil {
+				time.Sleep(5 * time.Millisecond)
+				err = lock.Release()
+			}
+			errs <- err
+		}()
+	}
+	require.NoError(t, held.Release())
+	for range waiters {
+		require.NoError(t, <-errs)
+	}
+}

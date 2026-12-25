@@ -480,6 +480,7 @@ func (m *BackgroundShellManager) startWithRetention(ctx context.Context, session
 	processPIDs := &registeredProcessIDs{}
 	registerProcess := func(pid int) {
 		processPIDs.add(pid)
+		JobProcessStarted(ctx, pid)
 		if m.processRegistered != nil {
 			m.processRegistered(pid)
 		}

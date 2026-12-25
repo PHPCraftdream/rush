@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"time"
@@ -146,8 +147,10 @@ func AcquireFileLock(lockPath string) (*FileLock, error) {
 // Polling (rather than running blocking flock in a goroutine + select
 // on ctx) is intentional: a blocking flock that succeeds after ctx
 // cancellation would leak the lock file handle held by an orphan
-// goroutine, defeating the whole timeout. Backoff schedule is
-// 25ms, 50ms, 100ms, 250ms, then capped at 500ms.
+// goroutine, defeating the whole timeout. The backoff doubles from 25ms up
+// to 500ms; each sleep is a random part of its upper half, because waiters
+// with equal sleeps wake together and only one of them gets the lock per
+// round.
 func AcquireFileLockContext(ctx context.Context, lockPath string) (*FileLock, error) {
 	backoff := 25 * time.Millisecond
 	const maxBackoff = 500 * time.Millisecond
@@ -167,7 +170,7 @@ func AcquireFileLockContext(ctx context.Context, lockPath string) (*FileLock, er
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("file lock %s: %w", lockPath, ctx.Err())
-		case <-time.After(backoff):
+		case <-time.After(backoff/2 + rand.N(backoff/2)):
 		}
 		backoff *= 2
 		if backoff > maxBackoff {

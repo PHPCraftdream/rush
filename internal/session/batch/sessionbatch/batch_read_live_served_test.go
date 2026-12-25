@@ -11,6 +11,7 @@ import (
 	"database/sql/driver"
 	"strings"
 	"testing"
+	"time"
 
 	sessionbatchread "github.com/PHPCraftdream/rush/internal/session/batch/sessionbatchread"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
@@ -386,4 +387,26 @@ func TestBatchLiveRootVanishNeverCompletesEmpty(t *testing.T) {
 	require.True(t, res.HasLive(), "incomplete stays conservatively live")
 	require.Equal(t, []string{"begin", "rollback", "begin", "rollback"}, log.txEventsSnapshot())
 	require.Equal(t, 2, batchSQLLogCountContaining(log, batchListNodeReadNeedle), "exactly TWO attempts, then stop: never a third attempt, never a complete-empty scope")
+}
+
+// Breaks when BatchLiveForSessions replays (and so probes hosts) before the
+// read transaction on the single writer connection is rolled back.
+func TestBatchLiveProbesHostsWithoutHoldingTheConnection(t *testing.T) {
+	fx := newChildResumeFx(t, false)
+	reader := sessionbatchread.NewBatchLiveReader(db.New(fx.conn), fx.dir)
+	reader.TxStarter = fx.conn
+	reader.IsOwnHost = func(string) bool { return false }
+	probes := 0
+	var probeErr error
+	reader.ProbeHost = func(string, string) (sessionhosts.HostLockStatus, error) {
+		probes++
+		ctx, cancel := context.WithTimeout(fx.ctx, 2*time.Second)
+		defer cancel()
+		_, probeErr = fx.conn.ExecContext(ctx, "SELECT 1")
+		return sessionhosts.HostStatusAlive, nil
+	}
+	res := reader.BatchLiveForSessions(fx.ctx, []string{"owner"})["owner"]
+	require.NoError(t, res.Err)
+	require.NotZero(t, probes)
+	require.NoError(t, probeErr)
 }

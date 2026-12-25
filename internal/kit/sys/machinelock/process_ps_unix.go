@@ -5,6 +5,7 @@ package machinelock
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -20,6 +21,15 @@ func processAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || err == syscall.EPERM
+}
+
+func ownedByOtherUser(path string, uid int) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) != uid
 }
 
 func configureProcess(cmd *exec.Cmd) {
@@ -139,6 +149,18 @@ func forceStop(cmd *exec.Cmd) {
 	if cmd.Process != nil {
 		forceStopPID(cmd.Process.Pid)
 	}
+}
+
+// cancelStop ends the whole group: SIGTERM, up to grace, then SIGKILL.
+func cancelStop(cmd *exec.Cmd, grace time.Duration) {
+	if cmd.Process == nil {
+		return
+	}
+	gracefulStop(cmd)
+	for deadline := time.Now().Add(grace); syscall.Kill(-cmd.Process.Pid, 0) == nil && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	forceStop(cmd)
 }
 
 // forceStopPID kills the process group of pid (also used by tests to clean up a holder).
