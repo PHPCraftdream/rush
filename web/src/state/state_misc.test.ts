@@ -40,6 +40,20 @@ class MemoryStorage {
   public removeItem(key: string): void {
     this.items.delete(key);
   }
+
+  /** Number of items. */
+  public get length(): number {
+    return this.items.size;
+  }
+
+  /**
+   * The key at a position.
+   *
+   * @param index - position
+   */
+  public key(index: number): string | null {
+    return [...this.items.keys()][index] ?? null;
+  }
 }
 
 /**
@@ -119,16 +133,54 @@ test("signals: collapseAll ticks the counter and every expand request gets a fre
   assert.equal(second?.nonce, (first?.nonce ?? 0) + 1);
 });
 
-test("sitter: a running status is saved to localStorage and a stopped one forgets it", () => {
+test("sitter: each session is saved under its own key and a stop forgets only that one", () => {
   const storage = installStorage();
-  const store = new SitterCarburetor({ sitter: { running: false } });
-  store.setStatus({ running: true, sessionID: "s1", intervalMin: 5, startedAt: 1 });
-  assert.deepEqual(SitterCarburetor.readSaved(), { sessionID: "s1", intervalMin: 5 });
-  store.setStatus({ running: false });
+  const tabA = new SitterCarburetor({ sitter: { running: false } });
+  const tabB = new SitterCarburetor({ sitter: { running: false } });
+  tabA.setStatus({ running: true, sessionID: "s1", intervalMin: 5 });
+  tabB.setStatus({ running: true, sessionID: "s2", intervalMin: 7 });
+  assert.equal(SitterCarburetor.takeSaved("s1")?.intervalMin, 5);
+  assert.equal(SitterCarburetor.takeSaved("s2")?.intervalMin, 7);
+  tabB.setStatus({ running: false });
+  assert.equal(storage.getItem("rushSitter:s2"), null);
+  assert.equal(SitterCarburetor.readSaved("s1")?.intervalMin, 5);
+  // A shown session without a sitter falls back to a saved one.
+  assert.equal(SitterCarburetor.takeSaved("s3")?.sessionID, "s1");
+});
+
+test("sitter: the former single key moves to its session once and never overwrites it", () => {
+  const storage = installStorage();
+  storage.setItem("rushSitter", JSON.stringify({ sessionID: "s1", intervalMin: 3 }));
+  assert.equal(SitterCarburetor.takeSaved(null)?.sessionID, "s1");
   assert.equal(storage.getItem("rushSitter"), null);
-  assert.equal(SitterCarburetor.readSaved(), null);
+  assert.equal(SitterCarburetor.readSaved("s1")?.intervalMin, 3);
+  storage.setItem("rushSitter", JSON.stringify({ sessionID: "s1", intervalMin: 9 }));
+  assert.equal(SitterCarburetor.takeSaved("s1")?.intervalMin, 3);
+  assert.equal(storage.getItem("rushSitter"), null);
+});
+
+test("sitter: damaged entries are removed and leave the others alone", () => {
+  const storage = installStorage();
   storage.setItem("rushSitter", "{not json");
-  assert.throws(SitterCarburetor.readSaved);
-  SitterCarburetor.clearSaved();
-  assert.equal(storage.getItem("rushSitter"), null);
+  storage.setItem("rushSitter:bad", "{not json");
+  storage.setItem("rushSitter:null", "null");
+  storage.setItem("rushSitter:ok", JSON.stringify({ intervalMin: 2, savedAt: Date.now() }));
+  assert.equal(SitterCarburetor.takeSaved("bad")?.sessionID, "ok");
+  assert.deepEqual([...storage.items.keys()], ["rushSitter:ok"]);
+});
+
+test("sitter: keys untouched for over a week are dropped, and a deleted session's at once", () => {
+  const storage = installStorage();
+  const old = Date.now() - 8 * 24 * 60 * 60 * 1000;
+  storage.setItem("rushSitter:gone", JSON.stringify({ intervalMin: 2, savedAt: old }));
+  storage.setItem("rushSitterNudge:gone", String(old));
+  storage.setItem("rushSitterOff:gone", String(old));
+  storage.setItem("rush_last_skill", "review");
+  assert.equal(SitterCarburetor.takeSaved("gone"), null);
+  assert.deepEqual([...storage.items.keys()], ["rush_last_skill"]);
+  storage.setItem("rushSitter:del", JSON.stringify({ intervalMin: 2, savedAt: Date.now() }));
+  SitterCarburetor.claimNudge("del", 1000);
+  SitterCarburetor.announceOff("del");
+  SitterCarburetor.forget("del");
+  assert.deepEqual([...storage.items.keys()], ["rush_last_skill"]);
 });

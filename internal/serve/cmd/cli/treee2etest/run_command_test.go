@@ -186,4 +186,12 @@ func TestExternalMCPToolInTreeSession(t *testing.T) {
 	f.inTree(t, "t", func(count func(string) int) {
 		require.Equal(t, 1, count(`SELECT COUNT(*) FROM messages WHERE role = 'tool' AND parts LIKE '%output-of-mcp%'`))
 	})
+
+	// Fails if trust.go ignores the --revoke flag.
+	f.rush(t, "trust", "--revoke")
+	ctx, cancel = context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	again, stdout, stderr := f.command(t, ctx, "run", "--role", "smart", "--session", "t", "CALL-ping")
+	require.Error(t, again.Run(), "stdout: %s", stdout)
+	require.Contains(t, strings.Join(strings.Fields(stderr.String()), " "), "rush trust")
 }

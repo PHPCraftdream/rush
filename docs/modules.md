@@ -23,6 +23,7 @@ Registry layout notes (verified this pass):
 `internal/kit/text/diff` | 1 | Unified diff generation | `GenerateDiff` | kit
 `internal/kit/text/diffdetect` | 1 | Detect unified-diff content in tool output | `Inspect`, `IsUnifiedDiff`, `Signal` | kit
 `internal/kit/text/ktavcodec` | 1 | KTAV lossless config/text codec (JSON <-> KTAV) | `Tree`, `DecodeKtav`, `EncodeKtav`, `ToJSON`, `ParseJSONLossless`, `ConvertJSONToKtav`, `Equivalent` | kit
+`internal/kit/text/secretmask` | 1 | Mask secrets of an MCP server configuration | `Value`, `URL`, `Args` | kit
 `internal/kit/fs` | 0 | Filesystem family: globbing, paths, locks, home dir | aggregates sub-packages below | kit
 `internal/kit/fs/fsext` | 7 | File utilities, gitignore-aware globbing, atomic writes | `GlobGitignoreAware`, `FastGlobWalker`, `AtomicWriteFile`, `Expand`, `PrettyPath` | kit
 `internal/kit/fs/filepathext` | 1 | Path join/abs helpers tolerant of mixed separators | `SmartJoin`, `SmartIsAbs` | kit

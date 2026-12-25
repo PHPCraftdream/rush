@@ -21,7 +21,7 @@ type SubtreeBudgeter interface {
 // rule: its whole turn is one step, so the between-step checks never run inside
 // it. Always sets a value, so a child turn does not inherit its parent's.
 func WithCLIRunGuard(ctx context.Context, budgets SubtreeBudgeter, call agentcall.SessionAgentCall) context.Context {
-	guard := clipspec.RunGuard{Loop: cliLoop}
+	guard := clipspec.RunGuard{Loop: cliLoop, Notices: agentcall.RateLimitNotifySinkFrom(ctx)}
 	if call.MaxCost > 0 {
 		spent, err := budgets.SubtreeBudget(ctx, call.SessionID)
 		if err != nil {
@@ -43,6 +43,12 @@ func WithCLIRunGuard(ctx context.Context, budgets SubtreeBudgeter, call agentcal
 func cliLoop(steps []fantasy.StepResult) (clipspec.LoopStop, bool) {
 	found, detail := HasRepeatedToolCalls(steps, LoopDetectionWindowSize, LoopDetectionMaxRepeats)
 	return clipspec.LoopStop{ToolName: detail.ToolName, Count: detail.Count, Threshold: detail.Threshold}, found
+}
+
+// CLIBudgetSpent reports that the step just finished ended on the CLI's own
+// spend cap: the max-cost abort applies even if rounding leaves the sum under.
+func CLIBudgetSpent(history []fantasy.StepResult) bool {
+	return len(history) > 0 && clipspec.BudgetStopped(history[len(history)-1].ProviderMetadata)
 }
 
 // StepLoop is the loop verdict for the step just finished: the one a CLI stream
