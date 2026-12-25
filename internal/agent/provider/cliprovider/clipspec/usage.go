@@ -193,6 +193,7 @@ type RunUsage struct {
 	ResumedCost float64
 	last        ContextUsage
 	cost        runCost
+	finished    bool // the finish part carries the cost
 }
 
 type requestUsage struct {
@@ -258,6 +259,7 @@ func (r *RunUsage) Observe(parse func([]byte) (fantasy.Usage, bool), line []byte
 // Metadata is the finish part's ProviderMetadata; nil when the CLI reported
 // neither per-request usage nor money.
 func (r *RunUsage) Metadata() fantasy.ProviderMetadata {
+	r.finished = true
 	metadata := fantasy.ProviderMetadata{}
 	if r.last.PromptTokens != 0 {
 		last := r.last

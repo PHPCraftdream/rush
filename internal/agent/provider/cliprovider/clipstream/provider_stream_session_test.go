@@ -334,6 +334,54 @@ func TestStreamSpentCapFinishesTheTurn(t *testing.T) {
 	}
 }
 
+// A run that ends in an error hands over this turn's cost only, the error is
+// untouched, and a finished run hands over nothing.
+//
+// Revert-check: provider_stream.go: drop `defer usage.ReportFailed(ctx)`; or
+// usage.go Metadata: leave finished unset.
+func TestStreamFailedRunReportsItsCost(t *testing.T) {
+	var output string
+	m := &cliModel{
+		spec: clipspec.ClaudeSpec("cli-claude-sonnet", "Claude", "sonnet", 1), workingDir: t.TempDir(),
+		cliSessions: csync.NewMap[string, CLISessionEntry](),
+		streamProcess: func(bool, []string) procHandle {
+			return procHandle{
+				stdout: strings.NewReader(output), kill: func() {},
+				wait: func() (string, error) { return "", nil },
+			}
+		},
+	}
+	var reported []float64
+	ctx := clipspec.WithFailedCost(context.WithValue(t.Context(), SessionIDContextKey, "failed-cost"),
+		func(metadata fantasy.ProviderMetadata) {
+			usd, _ := clipspec.ReportedCostUSD(metadata)
+			reported = append(reported, usd)
+		})
+
+	output = `{"type":"system","subtype":"init","session_id":"cli-cost","claude_code_version":"2.1.300"}` + "\n" +
+		`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}}` + "\n" +
+		`{"type":"result","total_cost_usd":0.5}` + "\n"
+	prompt := fantasy.Prompt{fantasy.NewUserMessage("one")}
+	if _, err := m.Generate(ctx, fantasy.Call{Prompt: prompt}); err != nil {
+		t.Fatal(err)
+	}
+	if len(reported) != 0 {
+		t.Fatalf("a finished run reported %v", reported)
+	}
+
+	output = `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom","total_cost_usd":0.8}` + "\n"
+	prompt = append(prompt, fantasy.Message{
+		Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.TextPart{Text: "ok"}},
+	}, fantasy.NewUserMessage("two"))
+	_, err := m.Generate(ctx, fantasy.Call{Prompt: prompt})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error = %v, want the CLI's failure", err)
+	}
+	if len(reported) != 1 || math.Abs(reported[0]-0.3) > 1e-9 {
+		t.Fatalf("reported costs = %v, want [0.3]", reported)
+	}
+}
+
 // A summary cut by the cap stays an error.
 //
 // Revert-check: turn_guard.go NewTurnGuard: leave budgetFails unset.
