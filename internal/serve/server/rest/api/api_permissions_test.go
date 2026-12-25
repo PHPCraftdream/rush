@@ -302,6 +302,25 @@ func TestAPIPermissionBrokerAnswerTimeoutRace(t *testing.T) {
 	}
 }
 
+func TestAPIPermissionBrokerReleaseRestoresLingeringRun(t *testing.T) {
+	permissionTestEnv(t)
+	service := newAPIPermissionTestService()
+	broker, cancel := newTestPermissionBroker(t, service, "")
+	defer func() { cancel(); broker.Stop() }()
+	if err := broker.Register("older", "session", "token"); err != nil {
+		t.Fatal(err)
+	}
+	broker.Linger("older")
+	if err := broker.Register("newer", "session", "token"); err != nil {
+		t.Fatal(err)
+	}
+	broker.Release("newer")
+	service.events <- pubsub.Event[permission.PermissionRequest]{Payload: permission.PermissionRequest{ID: "p", SessionID: "session"}}
+	if got := awaitPermission(t, service, broker, "token", "p"); got.RunID != "older" {
+		t.Fatalf("run id = %q, want older", got.RunID)
+	}
+}
+
 func TestAPIPermissionBrokerWorkspacePathFallsBackToBase(t *testing.T) {
 	if got := api.RedactPermissionPath(`C:\workspace\secret.txt`, `C:\workspace`); got != "secret.txt" {
 		t.Fatalf("Windows relative path = %q", got)
