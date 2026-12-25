@@ -39,7 +39,10 @@ func TestFoldRoleModel_ContinueNeverResolvesAChildSession(t *testing.T) {
 	require.NoError(t, s.UpdateWorkerReviewerModels(ctx, root.ID,
 		&session.ModelSlotUpdate{Provider: "root-prov", Model: "root-worker"},
 		&session.ModelSlotUpdate{Provider: "root-prov", Model: "root-reviewer"}))
-	// updated_at has one-second granularity: pin the order explicitly.
+	// updated_at has one-second granularity: pin the order explicitly. The
+	// update trigger would overwrite the pinned values.
+	_, err = conn.ExecContext(ctx, `DROP TRIGGER update_sessions_updated_at`)
+	require.NoError(t, err)
 	_, err = conn.ExecContext(ctx, `UPDATE sessions SET updated_at = 1000 WHERE id = ?`, root.ID)
 	require.NoError(t, err)
 	_, err = conn.ExecContext(ctx, `UPDATE sessions SET updated_at = 2000 WHERE id = ?`, child.ID)

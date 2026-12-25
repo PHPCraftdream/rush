@@ -71,8 +71,10 @@ work, a delegation that never finished, a supervision loop.
 
 Read-only: the database is opened with mode=ro and PRAGMA query_only; no
 migrations, no locks, no writes — the session store file is not modified (not
-even its mtime), and no -wal/-shm/journal sidecar is created or removed. This
-is deliberately NOT the setupApp path, which opens the database read-write and
+even its mtime), and no -wal/-shm/journal sidecar is created or removed. A
+cleanly closed database is opened with immutable=1 for that, and read again if
+a writer arrives meanwhile. Exceptions that may get sidecars: a pending -wal
+left without its -shm, and the experimental tree databases. This is deliberately NOT the setupApp path, which opens the database read-write and
 migrates it: audit resolves the data directory itself, the same lightweight
 way "sessions reap" and "sessions kill" do.
 

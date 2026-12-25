@@ -2006,6 +2006,72 @@ class GoReaderTests(unittest.TestCase):
     # Revert-check: selector.plan end-to-end reader evidence path — covered by
     # SelectionTests.test_go_literal_path_match_selects_owner_and_reverse_deps.
 
+    # Revert-check: dropping the `args[0] == param.group(1)` branch in
+    # goreader._helper_reads fails this.
+    def test_helper_reading_its_parameter_takes_callsite_join(self):
+        src = (
+            'package install\n'
+            'func normalizedDoc(t *testing.T, path string) string {\n'
+            '\tdata, err := os.ReadFile(path)\n'
+            '\treturn string(data)\n'
+            '}\n'
+            'func TestDocs(t *testing.T) {\n'
+            '\t_ = normalizedDoc(t, filepath.Join("..", "..", "docs", "peak-hours.md"))\n'
+            '\t_ = normalizedDoc(t, filepath.Join(t.TempDir(), "scratch.md"))\n'
+            '}\n'
+        )
+        self.assertEqual(
+            goreader.read_targets(src, "internal/install"),
+            {"docs/peak-hours.md"},
+        )
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+class RealRepositoryPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.pol = pol.load_policy(str(ROOT / ".github" / "ci-policy.toml"))
+
+    # Revert-check: removing either root from race_roots fails this.
+    def test_race_roots_cover_app_and_config(self):
+        self.assertIn("internal/app", self.pol.race_roots)
+        self.assertIn("internal/config", self.pol.race_roots)
+
+    # A moved guard or watched file must not silently disarm the guard.
+    def test_source_guard_paths_exist(self):
+        self.assertTrue(self.pol.source_guards)
+        for guard in self.pol.source_guards:
+            self.assertTrue(list((ROOT / guard.package).glob("*_test.go")), guard.package)
+            for watched in guard.watch:
+                self.assertTrue((ROOT / watched).exists(), watched)
+
+    # Revert-check: removing `selected_imports |= set(guard_hits_by_import)`
+    # in selector.plan fails this.
+    def test_source_guard_selected_without_importers(self):
+        platform = MODULE + "/internal/kit/sys/platform"
+        leaf = MODULE + "/internal/leaf"
+        user = MODULE + "/internal/platformuser"
+        objs = [_p(MODULE), _p(platform), _p(leaf), _p(user, imports=[platform])]
+        graphs = {
+            os_name: golist.parse_stream(stream(*objs), os_name)
+            for os_name in golist.TARGET_OSES
+        }
+
+        class R:
+            base = "b"
+            head = "h"
+            merge_base = "b"
+            base_tree_files = ["internal/leaf/leaf.go"]
+            changes = [
+                type("C", (), {"status": "M", "path": "internal/leaf/leaf.go", "old_path": None})()
+            ]
+
+        p = selector.plan(".", R(), graphs, self.pol, reader_index={})
+        self.assertEqual(
+            sorted(e.package for e in p.selected["linux"]), [platform, leaf]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
