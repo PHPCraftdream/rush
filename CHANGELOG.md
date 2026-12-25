@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: `changed_files` lists only the untracked files the run created, changed or removed, one by one, including those inside untracked directories; untouched ones are no longer reported as added.
+
+- Config: under a settings lock a direct edit of `options.network` no longer applies on reload; `"debug": false` in the workspace settings no longer overrides `--debug`, and project skill paths are no longer listed twice.
+
+- CLI models: a CLI model that orchestrates is told that it cannot answer a held sub-agent question, instead of being advised to call `inject_agent`, which its tool bridge does not serve.
+
 - Security: a wildcard in place of a symlink's or junction's name no longer lets the CLI bridge's `Glob` list files outside the directory it asked permission for, and the built-in `bash` tool's question names the resolved working directory.
 
 - CLI models: the cost of a `claude` run that ends in an error is counted, so `--max-cost` no longer undercounts after failed turns, titles and summaries.
