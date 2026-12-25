@@ -56,6 +56,9 @@ type storeSnapshot struct {
 	overrides          RuntimeOverrides
 	// projectDocs are the project documents this generation was built from.
 	projectDocs map[string]any
+	// unsignedSections are the providers/mcp blocks, per file, of the files
+	// Rush does not sign.
+	unsignedSections map[string]map[string]any
 	// mcpOff names the MCP servers last seen disabled.
 	mcpOff map[string]bool
 
@@ -113,6 +116,7 @@ type ConfigStore struct {
 	// source (flag/config) picked it: shared-from-linked is defined by
 	// the directory (SD-D #1143). The zero value stays home.
 	sharedDataDir  bool
+	debug          bool   // --debug, reapplied by reloads
 	globalDataPath string // ~/.local/share/rush/rush.json
 	// modelsIntegrity records the one-time startup check result. Written
 	// once during Load; never recomputed by reload.
@@ -335,6 +339,8 @@ type InitialSnapshot struct {
 	// the caller; publish re-verifies them against initialLoadFingerprints.
 	ConfigPaths   []string
 	ExternalPaths []string
+	// Debug is the --debug flag, kept for reloads; read from the NewStore seed.
+	Debug bool
 	// Documents are the parsed config and .mcp.json inputs.
 	Documents []stableConfigDocument
 }
@@ -363,6 +369,7 @@ func NewStore(workingDir, globalDataPath string, dataDirSource DataDirSource, sh
 	s.mcp = s.mcpStore()
 	s.oauthCred = s.oauthCredStore()
 	if seed != nil {
+		s.debug = seed.Debug
 		s.snap.Store(&storeSnapshot{
 			config:           seed.Config,
 			mcpRevisions:     seed.MCPRevisions,
@@ -438,6 +445,7 @@ func (s *ConfigStore) publishInitialSnapshot(initial *InitialSnapshot) error {
 		snapshots:           snapshots,
 		workspacePath:       initial.WorkspacePath,
 		projectDocs:         s.startSubstitutions(initial.Documents),
+		unsignedSections:    s.startUnsignedSections(initial.Documents, initial.WorkspacePath),
 		generation:          1,
 	})
 	return nil

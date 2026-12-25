@@ -57,7 +57,10 @@ func newLoopHarness(t *testing.T, reply loopReply) *loopHarness {
 	h := &loopHarness{t: t}
 	h.app, h.sessionID, h.dataDir = newLockBusyCLITestApp(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		// A child agent calls the server while its parent does.
+		h.mu.Lock()
 		h.requestCtx = r.Context()
+		h.mu.Unlock()
 		drain := strings.Contains(string(body), loopNoticeMarker)
 		n := int(h.requests.Add(1))
 		if drain {
@@ -69,6 +72,13 @@ func newLoopHarness(t *testing.T, reply loopReply) *loopHarness {
 		reply(h, w, body, drain, n)
 	})
 	return h
+}
+
+// lastRequestContext is the context of the newest provider request.
+func (h *loopHarness) lastRequestContext() context.Context {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.requestCtx
 }
 
 func (h *loopHarness) seedDebt() {
@@ -187,7 +197,7 @@ func TestRunNonInteractive_StopDuringProviderStreamPreservesPartialText(t *testi
 		require.NoError(t, err)
 		w.(http.Flusher).Flush()
 		close(streamStarted)
-		<-h.requestCtx.Done()
+		<-h.lastRequestContext().Done()
 	})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

@@ -60,6 +60,7 @@ var commandScopes = map[string]string{
 	"batch_answer":               "run",    // Answers held batch questions.
 	"cancel_wake_schedule":       "run",    // Cancels scheduled work.
 	"shutdown_server":            "admin",  // Shuts down the service.
+	"ping":                       "read",   // Confirms the frames before it arrived.
 	"set_debug":                  "config", // Changes diagnostic configuration.
 	"remove_context_path":        "admin",  // Removes an exposed filesystem path.
 	"get_skills":                 "read",   // Reads available skills.
@@ -75,10 +76,6 @@ var commandScopes = map[string]string{
 	"log_client_error":           "run",    // Records a client error.
 	"set_mcp_disabled":           "admin",  // Changes executable MCP availability.
 	"remove_mcp_server":          "admin",  // Removes an executable MCP server.
-	"set_lsp_disabled":           "admin",  // Changes executable LSP availability.
-	"add_lsp_server":             "admin",  // Adds an executable LSP server.
-	"remove_lsp_server":          "admin",  // Removes an executable LSP server.
-	"update_lsp_server":          "admin",  // Changes an executable LSP server.
 	"set_provider_key":           "admin",  // Exposes provider credentials.
 	"remove_provider_key":        "admin",  // Removes provider credentials.
 	"add_mcp_server":             "admin",  // Adds an executable MCP server.

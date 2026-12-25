@@ -1,10 +1,10 @@
 package clipstream
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -191,6 +191,7 @@ func (s *StreamSession) next(ctx context.Context, index int) (scanResult, bool) 
 		s.mu.Lock()
 		if index < len(s.lines) {
 			line := s.lines[index]
+			s.lines[index].raw = nil // one consumer: do not hold the whole turn
 			s.mu.Unlock()
 			return line, true
 		}
@@ -207,22 +208,17 @@ func (s *StreamSession) next(ctx context.Context, index int) (scanResult, bool) 
 func newStreamSession(proc procHandle) *StreamSession {
 	s := &StreamSession{done: make(chan struct{}), notify: make(chan struct{}), stopDone: make(chan struct{}), proc: proc}
 	go func() {
-		scanner := bufio.NewScanner(io.TeeReader(proc.stdout, streamCapture{s}))
-		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		for scanner.Scan() {
-			raw := append([]byte(nil), scanner.Bytes()...)
+		publish := func(line scanResult) {
 			s.mu.Lock()
-			s.lines = append(s.lines, scanResult{raw: raw})
+			s.lines = append(s.lines, line)
 			close(s.notify)
 			s.notify = make(chan struct{})
 			s.mu.Unlock()
 		}
-		s.mu.Lock()
-		s.lines = append(s.lines, scanResult{done: true, err: scanner.Err()})
-		close(s.notify)
-		s.notify = make(chan struct{})
-		s.mu.Unlock()
-		if scanner.Err() != nil && !proc.usingPTY {
+		scanErr := scanLines(io.TeeReader(proc.stdout, streamCapture{s}), maxStreamLine,
+			func(raw []byte) { publish(scanResult{raw: raw}) })
+		publish(scanResult{done: true, err: scanErr})
+		if scanErr != nil && !proc.usingPTY {
 			s.kill()
 			if closer, ok := proc.stdout.(io.Closer); ok {
 				_ = closer.Close()
@@ -237,7 +233,7 @@ func newStreamSession(proc procHandle) *StreamSession {
 			s.appendOutput(proc.stderrRaw())
 			s.mu.Unlock()
 		}
-		s.result = StreamResult{Stderr: stderr, Err: err, ScanErr: scanner.Err()}
+		s.result = StreamResult{Stderr: stderr, Err: err, ScanErr: scanErr}
 		if proc.cleanup != nil {
 			proc.cleanup()
 		}
@@ -323,6 +319,48 @@ func confineToRush(args []string, restricted bool) []string {
 	return append(args, "--strict-mcp-config")
 }
 
+// followTurn makes claude's pre-approvals match what the server serves: no
+// built-in the turn lacks, and Rush's `agent` when it holds it.
+func followTurn(ctx context.Context, args []string, srv *rushMCPServer) []string {
+	i := slices.Index(args, "--allowedTools")
+	if i < 0 || i+1 >= len(args) {
+		return args
+	}
+	allowed := slices.DeleteFunc(strings.Split(args[i+1], ","), func(name string) bool {
+		wire, ours := strings.CutPrefix(name, "mcp__rush__")
+		return name == "" || ours && !cliptool.TurnServes(ctx, wire)
+	})
+	if srv.Delegates() {
+		allowed = append(allowed, "mcp__rush__"+cliptool.DelegationToolName)
+	}
+	args[i+1] = strings.Join(allowed, ",")
+	return args
+}
+
+// turnBuiltins is qwen's pre-approval list of the fixed bridge tools.
+func turnBuiltins(ctx context.Context) []BridgeTool {
+	builtins, _ := BuiltinBridgeTools()
+	return slices.DeleteFunc(builtins, func(tool BridgeTool) bool { return !cliptool.TurnServes(ctx, tool.WireName) })
+}
+
+// delegationTools is the qwen pre-approval of Rush's `agent` tool.
+func delegationTools(srv *rushMCPServer) []BridgeTool {
+	if !srv.Delegates() {
+		return nil
+	}
+	return []BridgeTool{{WireName: cliptool.DelegationToolName}}
+}
+
+// qwenToolIdleEnv raises qwen's 5-minute idle limit on an MCP call to its
+// one-hour maximum, unless the user set one.
+func qwenToolIdleEnv(env []string, spec CLISpec) []string {
+	const name = "QWEN_CODE_MCP_TOOL_IDLE_TIMEOUT_MS"
+	if _, set := os.LookupEnv(name); set || !spec.QwenMCPIntegration {
+		return env
+	}
+	return append(env, name+"=3600000")
+}
+
 // banNativeAgents removes claude's helper tools (Task, Agent).
 func banNativeAgents(args []string) []string {
 	helpers := []string{"Task", "Agent"}
@@ -342,6 +380,20 @@ func banNativeAgents(args []string) []string {
 		args = append(args, "--disallowedTools", strings.Join(helpers, ","))
 	}
 	return args
+}
+
+// banUnbridgedWebFetch: without the Rush bridge nothing else limits claude's
+// built-in tools.
+func banUnbridgedWebFetch(spec CLISpec, args []string, bridged bool) []string {
+	if bridged || cliFailureName(spec) != "claude" {
+		return args
+	}
+	// A second flag of the same name would replace the first value.
+	if i := slices.Index(args, "--disallowedTools"); i >= 0 && i+1 < len(args) {
+		args[i+1] += ",WebFetch"
+		return args
+	}
+	return append(args, "--disallowedTools", "WebFetch")
 }
 
 func (m *cliModel) Provider() string { return providerID }

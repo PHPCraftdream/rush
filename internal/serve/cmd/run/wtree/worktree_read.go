@@ -299,42 +299,46 @@ func treeRecordedSessions(ctx context.Context, dataDir string) ([]recordedSessio
 	return found, nil
 }
 
-// sharedRecordedSessions reads strictly read-only. A missing store, or one
-// this build cannot query (an old schema), records nothing. A read that ran
-// out of time is an error: it must not pass for "no session".
+// sharedRecordedSessions reads strictly read-only. A missing store, or an old
+// schema, records nothing. Any other failure is an error: it must not pass
+// for "no session".
 func sharedRecordedSessions(ctx context.Context, dataDir string) ([]recordedSession, error) {
 	dbPath := storepath.ActivePath(dataDir)
-	if _, err := os.Stat(dbPath); err != nil {
+	failed := func(err error) ([]recordedSession, error) {
+		return nil, fmt.Errorf("could not read the sessions of %s: %w", dataDir, err)
+	}
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
+	} else if err != nil {
+		return failed(err)
 	}
 	qctx, cancel := context.WithTimeout(ctx, worktreeSessionReadTimeout)
 	defer cancel()
-	timedOut := func(found []recordedSession) ([]recordedSession, error) {
-		if err := qctx.Err(); err != nil {
-			return nil, fmt.Errorf("could not read the sessions of %s in time: %w", dataDir, err)
-		}
-		return found, nil
-	}
 	conn, err := migrater.OpenReadDB(dbPath)
 	if err != nil {
-		return timedOut(nil)
+		return failed(err)
 	}
 	defer conn.Close()
 	rows, err := conn.QueryContext(qctx, recordedSessionsQuery)
 	if err != nil {
-		return timedOut(nil)
+		// Both drivers report a schema older than the query this way.
+		if msg := err.Error(); qctx.Err() == nil &&
+			(strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column")) {
+			return nil, nil
+		}
+		return failed(errors.Join(qctx.Err(), err))
 	}
 	defer rows.Close()
 	var found []recordedSession
 	for rows.Next() {
 		var s recordedSession
 		if err := rows.Scan(&s.id, &s.root, &s.hostID); err != nil {
-			return timedOut(found)
+			return failed(errors.Join(qctx.Err(), err))
 		}
 		found = append(found, s)
 	}
-	if rows.Err() != nil {
-		return timedOut(found)
+	if err := rows.Err(); err != nil {
+		return failed(errors.Join(qctx.Err(), err))
 	}
 	return found, nil
 }

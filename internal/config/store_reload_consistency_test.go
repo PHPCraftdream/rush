@@ -58,6 +58,49 @@ func TestConfigStoreReloadUnstableDiskStopsAtRetryBudget(t *testing.T) {
 	require.False(t, store.ConfigStaleness().Dirty)
 }
 
+// A reload must end where a fresh Load of the same files ends.
+func TestLoadAndReloadAgree(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		debug   bool
+		doc     string
+		wantErr string
+	}{
+		{name: "debug flag", debug: true, doc: `{}`},
+		{name: "directory without git", doc: `{}`},
+		{name: "plain options", doc: `{"options":{"disabled_tools":["bash"]}}`},
+		{name: "store layout", doc: `{"options":{"store":{"layout":"bogus"}}}`, wantErr: "options.store.layout"},
+		{name: "auto purge age", doc: `{"options":{"auto_purge_max_age":"1h"}}`, wantErr: "auto_purge_max_age"},
+		{name: "max runs", doc: `{"options":{"max_concurrent_runs":-1}}`, wantErr: "max_concurrent_runs"},
+		{name: "tool input limit", doc: `{"options":{"stream_tool_input_max_bytes":-1}}`, wantErr: "stream_tool_input_max_bytes"},
+		{name: "publish policy", doc: `{"options":{"worktree":{"publish":{"remotes":[]}}}}`, wantErr: "publish.remotes"},
+		{name: "project publish", doc: `{"options":{"worktree":{"publish":{"remotes":["origin"],"branch_patterns":["x"]}}}}`, wantErr: "global-only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateAllGlobalConfigPaths(t)
+			t.Setenv("RUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
+			t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+			work := t.TempDir()
+			store, err := Load(work, "", tc.debug)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(work, "rush.json"), []byte(tc.doc), 0o600))
+
+			fresh, freshErr := Load(work, "", tc.debug)
+			reloadErr := store.ReloadFromDisk(t.Context())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, freshErr, tc.wantErr)
+				require.EqualError(t, reloadErr, freshErr.Error())
+				return
+			}
+			require.NoError(t, freshErr)
+			require.NoError(t, reloadErr)
+			require.JSONEq(t, string(mustMarshalConfig(fresh.Config())), string(mustMarshalConfig(store.Config())))
+			require.Equal(t, tc.debug, store.Config().Options.Debug)
+			require.NotNil(t, store.Config().Tools.Ls.MaxDepth, "walk limits outside git")
+		})
+	}
+}
+
 func TestConfigStoreReloadExternalMCPInputsAreConsistent(t *testing.T) {
 	t.Run("content change", func(t *testing.T) {
 		store, root := isolatedMCPConfigStore(t)

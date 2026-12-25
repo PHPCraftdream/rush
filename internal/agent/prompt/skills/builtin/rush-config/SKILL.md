@@ -1,6 +1,6 @@
 ---
 name: rush-config
-description: Use when the user needs help configuring Rush — working with rush.ktav (or legacy rush.json), setting up providers, configuring LSPs, adding MCP servers, managing skills or permissions, or changing Rush behavior.
+description: Use when the user needs help configuring Rush — working with rush.ktav (or legacy rush.json), setting up providers, adding MCP servers, managing skills or permissions, or changing Rush behavior.
 ---
 
 # Rush Configuration
@@ -21,7 +21,6 @@ Rush emits one warning). Priority (highest to lowest):
 models: {}
 providers: {}
 mcp: {}
-lsp: {}
 hooks: {}
 options: {}
 permissions: {}
@@ -60,7 +59,6 @@ api_key: ${CODEBERG_TOKEN:?set CODEBERG_TOKEN}
 | Provider `extra_headers`                            | yes       |
 | Provider `extra_body`                               | **no**    |
 | MCP `command`, `args`, `env`, `headers`, `url`      | yes       |
-| LSP `command`, `args`, `env`                        | yes       |
 | Hook `command`                                      | runs via `sh -c`, not the resolver |
 
 `extra_body` is a JSON passthrough. If you need env-driven values in
@@ -133,29 +131,6 @@ providers: {
 - `extra_body` is a JSON passthrough and is **not** expanded.
 - Additional fields: `disable`, `system_prompt_prefix`, `extra_headers`, `extra_body`, `provider_options`.
 
-## LSP Configuration
-
-```ktav
-lsp: {
-    go: {
-        command: gopls
-        env: {
-            GOPATH: $HOME/go
-        }
-    }
-    typescript: {
-        command: typescript-language-server
-        args: [
-            --stdio
-        ]
-    }
-}
-```
-
-- `command` (required), `args`, `env` cover most setups.
-- `command`, `args`, and `env` values are shell-expanded (see [Shell Expansion](#shell-expansion)).
-- Additional fields: `disabled`, `filetypes`, `root_markers`, `init_options`, `options`, `timeout`.
-
 ## MCP Servers
 
 ```ktav
@@ -225,14 +200,7 @@ options: {
     disabled_skills: [
         rush-config
     ]
-    tui: {
-        compact_mode: false
-        diff_mode: unified
-        transparent: false
-    }
-    auto_lsp: true
     debug: false
-    debug_lsp: false
     attribution: {
         trailer_style: assisted-by
         generated_with: true
@@ -244,40 +212,22 @@ options: {
 > The following skill paths are loaded by default and DO NOT NEED to be added to `skills_paths`:
 > `.agents/skills`, `.rush/skills`, `.claude/skills`, `.cursor/skills`
 
-Other options: `context_paths`, `progress`, `disable_notifications`, `disable_auto_summarize`, `disable_metrics`, `disable_provider_auto_update`, `disable_default_providers`, `data_directory`, `initialize_as`.
+Other options: `context_paths`, `progress`, `disable_auto_summarize`, `disable_provider_auto_update`, `disable_default_providers`, `data_directory`, `initialize_as`.
 
 - Agent finalization for batch agents: `options.finalization.enabled` (default false) — see `docs/agent-finalization.md`.
 
-## User-Invocable Skills
+## Hiding a Skill from the Model
 
-Skills can be made invocable as commands from the commands palette. Add `user-invocable: true` to the skill's YAML frontmatter:
-
-```yaml
----
-name: my-skill
-description: A skill that can be invoked as a command.
-user-invocable: true
----
-```
-
-User-invocable skills appear in the commands palette with a prefix:
-- Skills from global directories: `user:skill-name`
-- Skills from project directories: `project:skill-name`
-
-When invoked, the skill's instructions are loaded into the conversation context.
-
-To prevent the model from auto-triggering a skill (while still allowing user invocation), add `disable-model-invocation: true`:
+Add `disable-model-invocation: true` to the skill's YAML frontmatter to keep it
+out of the model's available skills list:
 
 ```yaml
 ---
 name: my-skill
-description: Only invocable by users, not the model.
-user-invocable: true
+description: Not offered to the model.
 disable-model-invocation: true
 ---
 ```
-
-Skills with `disable-model-invocation` won't appear in the model's available skills list but can still be invoked manually by users.
 
 ## Hooks
 

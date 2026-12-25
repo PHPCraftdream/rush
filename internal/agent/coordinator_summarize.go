@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -847,4 +848,26 @@ func (a *sessionAgent) decideDrainTurn(ctx context.Context, sessionID string, ha
 
 func SetDrainPacingForTest(retryAfter, refusalPause, recheckInterval time.Duration) (restore func()) {
 	return drainctl.DrainPacingForTest(retryAfter, refusalPause, recheckInterval)
+}
+
+// accountAbandonedStep charges the current step if it never finished.
+func (ts *turnStream) accountAbandonedStep() {
+	ts.mu.Lock()
+	if ts.currentAssistant == nil {
+		ts.mu.Unlock()
+		return
+	}
+	step, sent := ts.currentAssistant.Clone(), ts.stepMessages
+	ts.mu.Unlock()
+	tokens := turnstep.AccountAbandonedStep(ts.genCtx, ts.a, ts.a.messages, ts.a.sessions, agentcall.Model(ts.smartModel), sent, step)
+	ts.runTotalTokens += tokens
+	if ts.recovery != nil {
+		ts.recovery.Spent.Add(tokens)
+	}
+}
+
+// discardCutStep charges a cut step before its tool calls are dropped.
+func (ts *turnStream) discardCutStep(hit *retrycls.RunawayToolInputError) {
+	ts.accountAbandonedStep()
+	ts.discardCutToolCalls(hit)
 }

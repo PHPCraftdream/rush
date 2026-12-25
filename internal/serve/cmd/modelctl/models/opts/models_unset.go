@@ -84,9 +84,7 @@ rush models state
 
 		store := a.Store()
 
-		if store.ModelsIntegrity() != nil {
-			modelatoms.WarnModelsEditedDirectly()
-		}
+		modelatoms.WarnModelsEditedDirectly(store.ModelsIntegrity())
 
 		// Snapshot prior values so we can show what was unset.
 		priorAll, _ := store.ReadAllModelsAtScope(scope)

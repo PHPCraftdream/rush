@@ -668,3 +668,64 @@ func TestP312_ManualCompactionHeartbeatStaysAlive(t *testing.T) {
 		t.Fatal("compaction did not finish")
 	}
 }
+
+type countingMessages struct {
+	message.Service
+	updates atomic.Int64
+}
+
+func (c *countingMessages) Update(ctx context.Context, m message.Message) error {
+	c.updates.Add(1)
+	return c.Service.Update(ctx, m)
+}
+
+type chunkedSummaryModel struct{ stallRetryToolModel }
+
+const summaryChunks = 2000
+
+func (m *chunkedSummaryModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
+	return func(yield func(fantasy.StreamPart) bool) {
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "0"})
+		for range summaryChunks {
+			if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "x"}) {
+				return
+			}
+		}
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "0"})
+		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}, nil
+}
+
+// Break: drop the persist.due() check in RunSummarizeBody's OnTextDelta.
+func TestCompactionDoesNotRewriteTheRowPerChunk(t *testing.T) {
+	env := testEnv(t)
+	messages := &countingMessages{Service: env.messages}
+	model := Model{Model: &chunkedSummaryModel{}, CatwalkCfg: catwalk.Model{ContextWindow: 200000, DefaultMaxTokens: 10000}}
+	a := NewSessionAgent(SessionAgentOptions{
+		DataDirectory: t.TempDir(), SmartModel: model, FastModel: model,
+		Sessions: env.sessions, Messages: messages, DisableAutoSummarize: true,
+	})
+	sa := a.(*sessionAgent)
+	sess, err := env.sessions.Create(t.Context(), "compaction writes")
+	require.NoError(t, err)
+	for range 4 {
+		_, err = env.messages.Create(t.Context(), sess.ID, message.CreateMessageParams{
+			Role:  message.User,
+			Parts: []message.ContentPart{message.TextContent{Text: "seed message"}},
+		})
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, a.Summarize(t.Context(), sess.ID, sa.testBuildSummarizeSnapshot()))
+
+	require.Less(t, messages.updates.Load(), int64(summaryChunks/10))
+	list, err := env.messages.List(t.Context(), sess.ID)
+	require.NoError(t, err)
+	var summary string
+	for _, m := range list {
+		if m.IsSummaryMessage {
+			summary = m.Content().Text
+		}
+	}
+	require.Len(t, summary, summaryChunks, "the finishing write must carry the skipped deltas")
+}

@@ -105,7 +105,7 @@ export class Login extends AntiHookComponent<{}, ILoginState> {
             <div className="px-8 py-7">
               <form onSubmit={this.submit} className="flex flex-col gap-4">
                 <div className="flex flex-col gap-1.5">
-                  <label className="text-xs font-semibold text-text-muted uppercase tracking-wider">
+                  <label htmlFor="login-token" className="text-xs font-semibold text-text-muted uppercase tracking-wider">
                     Access token
                   </label>
                   <div className="relative">
@@ -114,6 +114,7 @@ export class Login extends AntiHookComponent<{}, ILoginState> {
                       className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-subtle pointer-events-none"
                     />
                     <input
+                      id="login-token"
                       type="password"
                       placeholder="••••••••••••••••"
                       value={token}

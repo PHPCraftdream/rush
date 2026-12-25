@@ -1,4 +1,5 @@
 import type { MouseEvent } from "react";
+import { dialogProps } from "../shared/dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import { removeCustomProvider, type ConfigScope } from "../../actions";
@@ -163,6 +164,7 @@ export class ProvidersModal extends AntiHookComponent<IProvidersModalProps, IPro
         data-test-id="providers-modal-overlay"
       >
         <div
+          {...dialogProps("Providers")}
           className="bg-canvas border border-surface rounded-2xl shadow-xl w-full max-w-lg overflow-hidden flex flex-col max-h-[80vh] chat-font"
           onClick={this.stopPropagation}
           data-test-id="providers-modal"

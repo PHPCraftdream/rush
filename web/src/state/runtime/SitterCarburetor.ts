@@ -18,6 +18,12 @@ export interface ISitterState {
 /** localStorage key under which a running sitter survives a page reload. */
 const LS_KEY = "rushSitter";
 
+/** localStorage key prefix of the last nudge, shared by the tabs watching a session. */
+const NUDGE_KEY = "rushSitterNudge:";
+
+/** localStorage key prefix of the operator's last "off", heard by the other tabs. */
+const OFF_KEY = "rushSitterOff:";
+
 /**
  * Replaces the status in the draft.
  *
@@ -34,6 +40,39 @@ export class SitterCarburetor extends Carburetor<ISitterState> {
   public static readSaved(): { sessionID?: string; intervalMin?: number } | null {
     const raw = localStorage.getItem(LS_KEY);
     return raw ? (JSON.parse(raw) as { sessionID?: string; intervalMin?: number }) : null;
+  }
+
+  /**
+   * Takes the nudge of this interval, unless another tab already sent one.
+   *
+   * @param sessionID - the watched session
+   * @param windowMs - how long one nudge counts for
+   */
+  public static claimNudge(sessionID: string, windowMs: number): boolean {
+    const key = NUDGE_KEY + sessionID;
+    const last = Number(localStorage.getItem(key));
+    if (Date.now() - last < windowMs) return false;
+    localStorage.setItem(key, String(Date.now()));
+    return true;
+  }
+
+  /**
+   * Tells the other tabs that the operator switched the session's sitter off.
+   *
+   * @param sessionID - the session
+   */
+  public static announceOff(sessionID: string): void {
+    localStorage.setItem(OFF_KEY + sessionID, String(Date.now()));
+  }
+
+  /**
+   * Whether a storage event is another tab's "off" for the session.
+   *
+   * @param event - the storage event
+   * @param sessionID - the session
+   */
+  public static isOff(event: StorageEvent, sessionID: string): boolean {
+    return event.key === OFF_KEY + sessionID && event.newValue !== null;
   }
 
   /** Forgets the saved sitter. */

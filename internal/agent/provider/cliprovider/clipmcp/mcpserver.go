@@ -50,7 +50,12 @@ type RushMCPServer struct {
 	// toolCh receives tool-call notifications from MCP handlers so the
 	// Stream scan loop can emit ToolInputStart/Delta/End stream parts.
 	toolCh chan MCPToolEvent
+	// delegates: the turn's `agent` tool is served.
+	delegates bool
 }
+
+// Delegates reports that the server offers the turn's `agent` tool.
+func (s *RushMCPServer) Delegates() bool { return s != nil && s.delegates }
 
 // Stop shuts down the HTTP server.
 func (s *RushMCPServer) Stop() {
@@ -69,6 +74,8 @@ func (s *RushMCPServer) MCPConfigJSON() ([]byte, error) {
 			"rush": map[string]any{
 				"type": "http",
 				"url":  "http://" + s.addr + "/mcp",
+				// Also lifts claude's 5-minute idle limit on HTTP servers.
+				"timeout": mcpToolTimeoutMS,
 				"headers": map[string]string{
 					"Authorization": "Bearer " + s.token,
 				},
@@ -119,18 +126,25 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 	trackToolCalls(srv, clipspec.ToolTrackerFrom(ctx))
 
 	toolCh := make(chan MCPToolEvent, 32)
+	emitters := cliptool.BridgeEmitters{
+		Start: func(id, name, inputJSON string) { emitToolStart(toolCh, id, name, inputJSON) },
+		End:   func(id string) { emitToolEnd(toolCh, id) },
+	}
+	var delegation ToolBridge
 	if bridge != nil {
-		emitters := cliptool.BridgeEmitters{
-			Start: func(id, name, inputJSON string) { emitToolStart(toolCh, id, name, inputJSON) },
-			End:   func(id string) { emitToolEnd(toolCh, id) },
-		}
 		if err := cliptool.RegisterBridgeTools(ctx, srv, bridge, emitters); err != nil {
 			return nil, err
 		}
 	} else {
-		registerMCPTools(srv, perms, sessions, sessionID, workingDir, toolCh, policy, constrained, cliptool.WriteScoped(ctx))
+		registerMCPTools(ctx, srv, perms, sessions, sessionID, workingDir, toolCh, policy, constrained)
 		if mcpProxy != nil && !constrained {
 			registerExternalMCPTools(ctx, srv, perms, sessionID, workingDir, mcpProxy, toolCh)
+		}
+		// A pinned bridge belongs to a sub-agent, which never delegates.
+		if delegation = cliptool.TurnDelegation(ctx); delegation != nil {
+			if err := cliptool.RegisterBridgeTools(ctx, srv, delegation, emitters); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -176,8 +190,14 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 		token:   token,
 		httpSrv: httpSrv,
 		toolCh:  toolCh,
+
+		delegates: delegation != nil,
 	}, nil
 }
+
+// mcpToolTimeoutMS lets a delegation, a long command or a question to the
+// user outlast the CLI's own MCP limits.
+const mcpToolTimeoutMS = 86_400_000
 
 // trackToolCalls reports every running tool call to the turn watchdog.
 func trackToolCalls(srv *mcp.Server, tracker *clipspec.ToolTracker) {
@@ -191,25 +211,32 @@ func trackToolCalls(srv *mcp.Server, tracker *clipspec.ToolTracker) {
 	})
 }
 
-// registerMCPTools adds Rush native MCP tools. The constrained path includes
-// only the canonical names present in the invocation allowlist.
-func registerMCPTools(srv *mcp.Server, perms permission.Service, sessions session.Service, sessionID string, workingDir string, toolCh chan MCPToolEvent, policy ToolPolicy, constrained, writeScoped bool) {
-	if !constrained || policyHasMCPTool(policy, "bash") {
+// registerMCPTools adds Rush native MCP tools: those the turn grants and, on the
+// constrained path, the invocation allowlist names.
+func registerMCPTools(ctx context.Context, srv *mcp.Server, perms permission.Service, sessions session.Service, sessionID string, workingDir string, toolCh chan MCPToolEvent, policy ToolPolicy, constrained bool) {
+	grants := func(wire, canonical string) bool {
+		return cliptool.TurnServes(ctx, wire) && (!constrained || policyHasMCPTool(policy, canonical))
+	}
+	if grants("Bash", "bash") {
 		registerBashTool(srv, perms, sessionID, workingDir, toolCh)
 	}
-	if !constrained || policyHasMCPTool(policy, "view") {
+	if grants("Read", "view") {
 		registerViewTool(srv, perms, sessionID, workingDir, toolCh)
 	}
-	if !constrained || policyHasMCPTool(policy, "write") {
-		registerWriteTool(srv, perms, sessionID, workingDir, toolCh, writeScoped)
+	if grants("Write", "write") {
+		registerWriteTool(srv, perms, sessionID, workingDir, toolCh, cliptool.WriteScoped(ctx))
 	}
-	if !constrained || policyHasMCPTool(policy, "glob") {
+	if grants("Glob", "glob") {
 		registerGlobTool(srv, perms, sessionID, workingDir, toolCh)
 	}
-	if !constrained || policyHasMCPTool(policy, "grep") {
+	if grants("Grep", "grep") {
 		registerGrepTool(srv, perms, sessionID, workingDir, toolCh)
 	}
-	if sessions != nil && sessionID != "" && (!constrained || policyHasMCPTool(policy, "todos")) {
+	// A constrained call's list comes from BuiltinBridgeTools, which lacks it.
+	if !constrained && perms != nil && cliptool.TurnServes(ctx, webFetchToolName) {
+		registerWebFetchTool(srv, perms, sessionID, workingDir, toolCh)
+	}
+	if sessions != nil && sessionID != "" && grants("todos", "todos") {
 		registerTodosTool(srv, sessions, sessionID)
 	}
 }
@@ -244,7 +271,8 @@ func emitToolEnd(toolCh chan MCPToolEvent, id string) {
 // it blocks nothing under --dangerously-skip-permissions, so --tools limits
 // the CLI's built-in set to the non-MCP names of the same list — without it
 // the native Bash/Write/Edit bypass agentguard and the run policy.
-// TodoWrite is denied so the model uses mcp__rush__todos, which persists to
+// WebFetch is denied in favour of mcp__rush__web_fetch, and TodoWrite so the
+// model uses mcp__rush__todos, which persists to
 // the rush session.
 func rushMCPToolArgs(bridge ToolBridge, proxy ExternalMCPProxy) []string {
 	return rushMCPToolArgsWithPolicy(bridge, proxy, ToolPolicy{})
@@ -270,8 +298,9 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 		"mcp__rush__Glob",
 		"mcp__rush__Grep",
 		"mcp__rush__todos",
-		// CLI built-ins rush doesn't replicate. Not WebFetch: it dials from
-		// this machine past the SSRF guard.
+		// Rush's own web_fetch: claude's WebFetch bypasses the SSRF guard.
+		"mcp__rush__web_fetch",
+		// CLI built-ins rush doesn't replicate.
 		"WebSearch",
 		"Task",
 		"Agent",

@@ -804,6 +804,9 @@ func (t configWriteTarget) ConfigWriteTargetFields() (path, selectedPath, lockPa
 
 func SetDefaultsForTest(c *Config, workingDir, dataDir string) { setDefaults(c, workingDir, dataDir) }
 
+// SetDefaults fills in what the config files left unset.
+func SetDefaults(c *Config, workingDir, dataDir string) { setDefaults(c, workingDir, dataDir) }
+
 func CandidateInputsChangedForTest(workingDir string, configPaths, externalPaths []string, fingerprints map[string]reloadFileFingerprint) bool {
 	return candidateInputsChanged(workingDir, configPaths, externalPaths, fingerprints)
 }

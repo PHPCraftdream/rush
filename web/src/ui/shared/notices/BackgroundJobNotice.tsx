@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import type { Message as Msg } from "../../../domain/types";
 import { MD_REMARK } from "../markdown/mdRemarkPlugins";
 import { MD_REHYPE } from "../markdown/mdRehypePlugins";
+import { MD_COMPONENTS } from "../markdown/mdComponents";
 import { watchCollapseAllSignal } from "../watchCollapseAllSignal";
 import { extractText } from "../../chat/Message/content/extractText";
 
@@ -154,7 +155,9 @@ export class BackgroundJobNotice extends AntiHookComponent<IBackgroundJobNoticeP
               </button>
               {open && (
                 <div className="summary-body md">
-                  <ReactMarkdown remarkPlugins={MD_REMARK} rehypePlugins={MD_REHYPE}>{text}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={MD_REMARK} rehypePlugins={MD_REHYPE} components={MD_COMPONENTS}>
+                    {text}
+                  </ReactMarkdown>
                 </div>
               )}
             </div>

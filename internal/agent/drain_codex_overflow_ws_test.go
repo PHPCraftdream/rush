@@ -303,8 +303,14 @@ func TestCodexWebSocketProviderFailureClassifiesLikeSSE(t *testing.T) {
 			require.Equal(t, tc.hard, clibridge.IsHardQuotaLimit(sseErr), "SSE reference classification")
 			require.Equal(t, clibridge.IsHardQuotaLimit(sseErr), clibridge.IsHardQuotaLimit(wsErr), "WebSocket must classify a hard limit like SSE")
 			require.Equal(t, sseProvider.IsContextTooLarge(), wsProvider.IsContextTooLarge())
-			require.True(t, modelkit.ResponsesWSReplayForbidden(wsErr), "a sent WebSocket request must stay non-replayable")
-			require.Equal(t, classTerminal, classifyProviderError(wsErr))
+			if tc.hard {
+				require.True(t, modelkit.ResponsesWSReplayForbidden(wsErr), "a sent WebSocket request must stay non-replayable")
+				require.Equal(t, classTerminal, classifyProviderError(wsErr))
+			} else {
+				// Refused before any output: retried like over SSE.
+				require.False(t, modelkit.ResponsesWSReplayForbidden(wsErr))
+				require.Equal(t, classifyProviderError(sseErr), classifyProviderError(wsErr))
+			}
 			require.EqualValues(t, 1, peer.requests.Load())
 			require.Zero(t, peer.http.Load())
 		})

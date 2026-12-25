@@ -8,6 +8,7 @@ import { formatActionArgs } from "../../../../domain/text/toolFormat";
 import { TimeBadge } from "../badges/TimeBadge";
 import { MD_REMARK } from "../../../shared/markdown/mdRemarkPlugins";
 import { MD_REHYPE } from "../../../shared/markdown/mdRehypePlugins";
+import { MD_COMPONENTS } from "../../../shared/markdown/mdComponents";
 import { extractText } from "../content/extractText";
 
 /** Props of a sub-agent message. */
@@ -64,7 +65,9 @@ export class SubAgentMessage extends AntiHookComponent<ISubAgentMessageProps> {
         {toolCalls.map(this.renderToolCall)}
         {text && (
           <div className="md text-sm text-text-muted">
-            <ReactMarkdown remarkPlugins={MD_REMARK} rehypePlugins={MD_REHYPE}>{text}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={MD_REMARK} rehypePlugins={MD_REHYPE} components={MD_COMPONENTS}>
+              {text}
+            </ReactMarkdown>
           </div>
         )}
       </div>

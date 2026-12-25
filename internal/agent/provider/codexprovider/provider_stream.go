@@ -47,7 +47,8 @@ func (m *languageModel) stream(ctx context.Context, payload []byte, userAgent st
 		}
 		return
 	}
-	if readErr != nil {
+	// A read error after response.completed does not spoil a whole answer.
+	if readErr != nil && !state.completed {
 		if ctx.Err() != nil {
 			readErr = ctx.Err()
 		} else if errors.Is(readErr, io.ErrUnexpectedEOF) {

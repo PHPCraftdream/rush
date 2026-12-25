@@ -104,3 +104,33 @@ func TestHandleRenameSession_BroadcastCarriesExternalOwnership(t *testing.T) {
 		"the rename broadcast must carry the external-ownership annotation (F-3)")
 	require.Equal(t, foreignPID, updated.OwnedByPID)
 }
+
+// Break: send an agent_busy frame per session after the sessions_list reply.
+func TestHandleListSessions_TurnStateRidesOnTheRows(t *testing.T) {
+	// Cannot use t.Parallel() because newAttachmentsTestApp calls t.Setenv.
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	ctx := t.Context()
+	for range 3 {
+		_, err := a.Sessions.Create(ctx, "row")
+		require.NoError(t, err)
+	}
+	a.AgentCoordinator = &fakeIsSessionBusyCoordinator{isBusy: true}
+	client := newClient(newHub(), nil)
+	client.ResizeSendChan(100)
+
+	handleListSessions(ctx, a, client, WSMessage{ID: "list-1"})
+
+	require.Len(t, client.SendChan(), 1, "one frame however many sessions")
+	var env WSMessage
+	require.NoError(t, json.Unmarshal(<-client.SendChan(), &env))
+	require.Equal(t, EventSessionsList, env.Type)
+	var rows []coresession.Session
+	require.NoError(t, json.Unmarshal(env.Payload, &rows))
+	require.Len(t, rows, 3)
+	for _, row := range rows {
+		require.NotNil(t, row.AgentBusy)
+		require.True(t, *row.AgentBusy)
+		require.NotNil(t, row.SummarizeQueued)
+		require.False(t, *row.SummarizeQueued)
+	}
+}

@@ -140,7 +140,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if toolset.SubAgentsBanned(ctx, agentTools) {
 		ctx = cliprovider.WithoutNativeAgents(ctx)
 	}
-	ctx = cliprovider.WithTurnTools(ctx, agentTools)
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
 		ctx = cliprovider.WithWriteScoped(ctx)
 	}
@@ -158,6 +157,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	agentTools = toolwrap.WithProviderOptionsOnLast(agentTools, a.getCacheControlOptions())
 	fatalTools := &toolwrap.FatalToolCollector{}
 	agentTools = toolwrap.WithFatalToolErrors(agentTools, fatalTools)
+	ctx = cliprovider.WithTurnTools(ctx, agentTools) // the bridge runs these very objects
 
 	agent := fantasy.NewAgent(
 		providerStreamModel{LanguageModel: smartModel.Model, stall: stall},
@@ -388,6 +388,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// Heartbeat attribution: root run entry or inherited sub-agent root (design pt. 1/2).
 	hb := heartbeat.FromContext(ctx)
 	ctx = callbeat.WithHeartbeat(ctx, call.SessionID, heartbeat.PurposeTurn, callbeat.HbTurnRole(call, hb), callbeat.HbTurnSource(ctx, hb))
+	ctx = drainctl.WithCLIRunGuard(ctx, a.sessions, call) // a CLI turn is one step
 	// Compose this turn's activity-notify callback with any ancestor's (see
 	// withActivityNotify) BEFORE deriving genCtx, so every fantasy stream
 	// callback below — via bumpActivity -> notifyActivity(genCtx) — records
@@ -707,6 +708,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		return result, streamErr
 	}
 	reissue := func(retry int) {
+		ts.accountAbandonedStep()
 		slog.Warn("re-issuing a cut provider step", "session_id", call.SessionID, "retry", retry)
 		// A stalled Stream re-enters fantasy from its initial Messages, not
 		// from responseMessages accumulated by earlier completed steps. Reload
@@ -740,7 +742,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		ts.markRetryStale()
 	}
 	err = drainctl.RunStallRetried(stall, func() error {
-		return ts.toolInput.Run(attempt, ts.discardCutToolCalls, func() { reissue(1) })
+		return ts.toolInput.Run(attempt, ts.discardCutStep, func() { reissue(1) })
 	}, reissue)
 	// Defensive: normally OnStepFinish stops the checkpoint ticker (via
 	// stopCheckpoint()) before its own final write. But if agent.Stream
@@ -759,6 +761,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	}
 	err = turnstep.NormalizeTurnError(err)
 	if err != nil {
+		ts.accountAbandonedStep()
 		return ts.handleStreamFailure(result, err, userMessageCreated)
 	}
 

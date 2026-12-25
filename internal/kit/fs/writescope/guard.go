@@ -127,10 +127,11 @@ func (g *Guard) Revert(ctx context.Context, violations []Violation) ([]string, [
 
 func (g *Guard) read(ctx context.Context) (treeState, error) {
 	state := treeState{files: map[string]treeEntry{}}
-	// rev-parse fails on an unborn HEAD; status below reports a broken repository.
-	if head, err := gitRaw(ctx, g.root, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
-		state.head = strings.TrimSpace(head)
+	head, err := headCommit(ctx, g.root)
+	if err != nil {
+		return treeState{}, err
 	}
+	state.head = head
 	out, err := gitRaw(ctx, g.root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
 	if err != nil {
 		return treeState{}, err
@@ -146,6 +147,24 @@ func (g *Guard) read(ctx context.Context) (treeState, error) {
 		state.files[path] = treeEntry{print: g.fingerprint(path) + xySuffix(g, path, xy), added: xy == "??" || strings.Contains(xy, "A")}
 	}
 	return state, nil
+}
+
+// headCommit returns HEAD's commit, "" only for a proven unborn branch: a
+// failed rev-parse alone would turn every tracked file into an added one.
+func headCommit(ctx context.Context, root string) (string, error) {
+	head, err := gitRaw(ctx, root, "rev-parse", "--verify", "--quiet", "HEAD")
+	if err == nil {
+		return strings.TrimSpace(head), nil
+	}
+	ref, refErr := gitRaw(ctx, root, "symbolic-ref", "--quiet", "HEAD")
+	if refErr != nil {
+		return "", err
+	}
+	found, listErr := gitRaw(ctx, root, "for-each-ref", "--format=%(objectname)", strings.TrimSpace(ref))
+	if listErr != nil || found != "" {
+		return "", err
+	}
+	return "", nil
 }
 
 // xySuffix keeps git's own state for a directory (a submodule or a nested

@@ -111,13 +111,18 @@ func PreparedCacheDiagnostic(messages []fantasy.Message, tools []fantasy.AgentTo
 		definitions[i].Options = tool.ProviderOptions()
 	}
 	toolHash, toolBytes := cacheLogicalDigest(definitions)
-	_, messageBytes := cacheLogicalDigest(messages)
 	digests := make([]string, len(messages))
 	kinds := make([]string, len(messages))
 	roles := make([]string, len(messages))
 	descriptors := make([]CacheMessageDescriptor, len(messages))
+	// The size of the whole history as JSON, without encoding it a second time.
+	messageBytes := int64(2)
+	if len(messages) == 0 {
+		_, messageBytes = cacheLogicalDigest(messages)
+	}
 	for i := range messages {
-		digest, _ := cacheLogicalDigest(messages[i])
+		digest, size := cacheLogicalDigest(messages[i])
+		messageBytes += size
 		descriptors[i], kinds[i] = cacheDescribeMessage(messages[i])
 		if len(digest) > 16 {
 			digest = digest[:16]

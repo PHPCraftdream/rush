@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +24,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
-	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
 )
 
@@ -253,7 +251,7 @@ const (
 	maxRipgrepJSONLineBytes = 4 * 1024 * 1024
 	MaxRipgrepJSONLineBytes = maxRipgrepJSONLineBytes
 	// maxFallbackLineBytes bounds the bytes accumulated for a single source
-	// line in the regex fallback scanner (fileMatches). A single pathological
+	// line in the regex fallback scanner (fileMatchesReader). A single pathological
 	// line with no newline — a minified bundle, a base64 blob — would
 	// otherwise be read in full by bufio.Reader.ReadString and force an
 	// unbounded allocation. Lines longer than this are truncated and flagged.
@@ -400,138 +398,12 @@ func NewGrepTool(workingDir string, config config.ToolGrep, permissionServices .
 	)
 }
 
-func SearchFiles(ctx context.Context, pattern, rootPath, include string, limit int) ([]GrepMatch, bool, error) {
-	matches, truncated, err := searchWithRipgrep(ctx, pattern, rootPath, include, limit)
-	if err != nil {
-		var outputErr *RipgrepJSONError
-		if errors.As(err, &outputErr) {
-			return nil, false, err
-		}
-		// If the operation was cancelled or the deadline expired — either the
-		// ripgrep error says so, or the context is already done for any other
-		// reason — do NOT fall back to the much heavier regex tree walk. The
-		// caller has given up, and a full walk would just burn CPU/IO for a
-		// result nobody wants.
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, false, err
-		}
-		matches, err = searchFilesWithRegex(ctx, pattern, rootPath, include)
-		if err != nil {
-			return nil, false, err
-		}
-		// Regex fallback path: sort + truncate as before.
-		sort.SliceStable(matches, func(i, j int) bool {
-			return matches[i].modTime.After(matches[j].modTime)
-		})
-		truncated = len(matches) > limit
-		if truncated {
-			matches = matches[:limit]
-		}
-	}
-	return exportGrepMatches(matches), truncated, nil
-}
-
 func exportGrepMatches(matches []grepMatch) []GrepMatch {
 	out := make([]GrepMatch, len(matches))
 	for i, match := range matches {
 		out[i] = GrepMatch{Path: match.path, ModTime: match.modTime, LineNum: match.lineNum, CharNum: match.charNum, LineText: match.lineText, Seq: match.seq}
 	}
 	return out
-}
-
-func searchFilesWithRegex(ctx context.Context, pattern, rootPath, include string) ([]grepMatch, error) {
-	matches := []grepMatch{}
-
-	// Use cached regex compilation
-	regex, err := searchRegexCache.Get(pattern)
-	if err != nil {
-		return nil, fmt.Errorf("invalid regex pattern: %w", err)
-	}
-
-	var includePattern *regexp.Regexp
-	if include != "" {
-		regexPattern := GlobToRegex(include)
-		includePattern, err = globRegexCache.Get(regexPattern)
-		if err != nil {
-			return nil, fmt.Errorf("invalid include pattern: %w", err)
-		}
-	}
-
-	// Create walker with gitignore and rushignore support
-	walker := fsext.NewFastGlobWalker(rootPath)
-
-	err = filepath.Walk(rootPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil // Skip errors
-		}
-
-		// Honour context cancellation before doing any per-file work.
-		// Returning the context error aborts filepath.Walk and propagates to
-		// the caller instead of grinding through the whole tree.
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		if info.IsDir() {
-			// Check if directory should be skipped
-			if walker.ShouldSkip(path) {
-				return filepath.SkipDir
-			}
-			return nil // Continue into directory
-		}
-
-		// Use walker's shouldSkip method for files
-		if walker.ShouldSkip(path) {
-			return nil
-		}
-
-		// Skip hidden files (starting with a dot) to match ripgrep's default behavior
-		base := filepath.Base(path)
-		if base != "." && strings.HasPrefix(base, ".") {
-			return nil
-		}
-
-		if includePattern != nil && !includePattern.MatchString(path) {
-			return nil
-		}
-
-		if hook, ok := ctx.Value(regexWalkHookKey{}).(func(string)); ok {
-			hook(path)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-		}
-
-		stopWalk := false
-		walkErr := fileMatches(ctx, path, regex, func(lm lineMatch) bool {
-			matches = append(matches, newGrepMatch(path, info.ModTime(), lm.lineNum, lm.charNum, lm.lineText, int64(len(matches)+1)))
-			if len(matches) >= 200 {
-				stopWalk = true
-				return false
-			}
-			return true
-		})
-		if walkErr != nil {
-			// Propagate cancellation so the whole walk aborts immediately;
-			// other read errors just skip the file (previous behaviour).
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return nil // Skip files we can't read.
-		}
-		if stopWalk {
-			return filepath.SkipAll
-		}
-
-		return nil
-	})
-	if err != nil {
-		// filepath.Walk may return a context error returned by the callback
-		// above; surface it directly.
-		return nil, err
-	}
-
-	return matches, nil
 }
 
 // lineMatch is a single matching line within a file: its 1-based line
@@ -543,90 +415,8 @@ type lineMatch struct {
 	lineText string
 }
 
-// fileMatches calls onMatch for every line in filePath that matches pattern.
-// Like ripgrep, it reports one entry per matching line (using the first match
-// on the line for the column) instead of stopping at the first match in the
-// file. If onMatch returns false, scanning stops immediately — the caller can
-// bail out as soon as it has enough matches without reading the entire file.
-// Lines longer than maxFallbackLineBytes are truncated and flagged rather than
-// forcing an unbounded allocation. The context is honoured periodically so a
-// cancelled caller does not wait for a huge file to finish scanning.
-func fileMatches(ctx context.Context, filePath string, pattern *regexp.Regexp, onMatch func(lineMatch) bool) error {
-	if pattern == nil {
-		return nil
-	}
-	// Only search text files.
-	if !IsTextFile(filePath) {
-		return nil
-	}
-
-	file, err := os.Open(filePath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	reader := bufio.NewReader(file)
-	var lineBuf bytes.Buffer
-	lineNum := 0
-	for {
-		truncated, rerr := ReadBoundedLine(ctx, reader, &lineBuf, maxFallbackLineBytes)
-		lineNum++
-
-		// A non-EOF error (e.g. context cancellation surfaced mid-line by
-		// readBoundedLine's in-line cadence, or a real I/O error) means buf
-		// holds a partial, not-fully-read line: matching against it could
-		// report a spurious/truncated hit to onMatch right before the error
-		// is returned. Only io.EOF is a legitimate "line complete" case for a
-		// final line with no trailing '\n' — that one must still be matched.
-		if rerr != nil && rerr != io.EOF {
-			return rerr
-		}
-
-		// If the file ends exactly at a '\n' (the common case), the previous
-		// iteration already consumed and matched that final line; this
-		// iteration's read hits io.EOF immediately with an empty lineBuf —
-		// there is no line N+1. Without this check, a pattern that matches
-		// the empty string (e.g. "a*", "^$", ".*") would fire onMatch for a
-		// phantom line past the real end of file. This is distinct from the
-		// #147 fix above: that one keeps io.EOF matchable for a genuine
-		// final line with NO trailing '\n' (lineBuf non-empty); this one
-		// only short-circuits when EOF arrives with nothing accumulated.
-		if rerr == io.EOF && lineBuf.Len() == 0 {
-			break
-		}
-
-		line := lineBuf.String()
-		line = strings.TrimSuffix(line, "\r")
-		if loc := pattern.FindStringIndex(line); loc != nil {
-			lineText := line
-			if truncated {
-				lineText = line + fallbackTruncateSuffix
-			}
-			if !onMatch(lineMatch{
-				lineNum:  lineNum,
-				charNum:  loc[0] + 1,
-				lineText: lineText,
-			}) {
-				return nil
-			}
-		}
-
-		if rerr == io.EOF {
-			break
-		}
-
-		// Honour cancellation mid-file (e.g. a single huge file). Checking on
-		// every line adds overhead on files with many short lines, so check on
-		// a fixed cadence.
-		if lineNum%1024 == 0 && ctx.Err() != nil {
-			return ctx.Err()
-		}
-	}
-
-	return nil
-}
-
+// fileMatchesFS calls onMatch for each matching line of a text file in fsys,
+// until onMatch returns false.
 func fileMatchesFS(ctx context.Context, fsys fs.FS, path string, pattern *regexp.Regexp, onMatch func(lineMatch) bool) error {
 	if pattern == nil {
 		return nil
@@ -663,9 +453,11 @@ func fileMatchesReader(ctx context.Context, source io.Reader, pattern *regexp.Re
 	for {
 		truncated, rerr := ReadBoundedLine(ctx, reader, &lineBuf, maxFallbackLineBytes)
 		lineNum++
+		// A partial line must not be matched.
 		if rerr != nil && rerr != io.EOF {
 			return rerr
 		}
+		// No phantom line after a trailing newline.
 		if rerr == io.EOF && lineBuf.Len() == 0 {
 			break
 		}
@@ -700,7 +492,7 @@ func fileMatchesReader(ctx context.Context, source io.Reader, pattern *regexp.Re
 //
 // The context is honoured every cancellationCheckBytes so a cancelled caller
 // does not wait for a single pathological line (no newline, many MiB) to be
-// read in full before the per-line cancellation check in fileMatches fires: a
+// read in full before the per-line cancellation check in fileMatchesReader fires: a
 // single line means that check never runs, so without this in-line cadence a
 // huge line would keep this byte loop (and the caller) alive long past the
 // deadline. The maxLen cap bounds memory; this cadence bounds latency.

@@ -6,6 +6,7 @@ package modeluse
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,9 +77,7 @@ rush models show
 		apiStore := apimode.NewStore(filepath.Dir(config.GlobalConfigData()))
 
 		integrityErr := store.ModelsIntegrity()
-		if integrityErr != nil {
-			modelatoms.WarnModelsEditedDirectly()
-		}
+		modelatoms.WarnModelsEditedDirectly(integrityErr)
 
 		globalAll, gerr := store.ReadAllModelsAtScope(config.ScopeGlobal)
 		if gerr != nil {
@@ -171,7 +170,7 @@ rush models show
 				return fmt.Errorf("read custom roles: %w", rolesJSONErr)
 			}
 			payload["roles"] = rolesPayload
-			if integrityErr != nil {
+			if errors.Is(integrityErr, config.ErrModelsEditedDirectly) {
 				payload["edited_directly"] = true
 			}
 			return json.NewEncoder(os.Stdout).Encode(payload)

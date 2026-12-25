@@ -19,6 +19,7 @@ import { ComposerActions } from "./ComposerActions";
 import { ForeignOwnedBanner } from "../banners/ForeignOwnedBanner";
 import { HistoryMenu } from "../menus/HistoryMenu";
 import { OfflineBanner } from "../banners/OfflineBanner";
+import { UnconfirmedBanner } from "../banners/UnconfirmedBanner";
 import { SlashMenu } from "../menus/SlashMenu";
 import { buildSendPayload } from "./buildSendPayload";
 import { filterSkills } from "../menus/filterSkills";
@@ -705,6 +706,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     return (
       <div className="px-5 pt-2 pb-4 bg-canvas shrink-0">
         {offline && <OfflineBanner outboxCount={outboxCount} />}
+        {activeSessionID && <UnconfirmedBanner sessionID={activeSessionID} />}
         {attachmentError && (
           <div role="alert" className="mb-2 text-xs text-red-400">{attachmentError}</div>
         )}

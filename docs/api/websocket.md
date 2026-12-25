@@ -45,20 +45,20 @@ This table reflects every entry in `internal/serve/server/hub/scope.go` (`comman
 | `batch_status` | read | `batch_output` | read |
 | `batch_stop` | run | `batch_add` | run |
 | `batch_drain` | run | `cancel_wake_schedule` | run |
-| `batch_answer` | run | | |
+| `batch_answer` | run | `ping` | read |
 | `shutdown_server` | admin | `set_debug` | config |
 | `remove_context_path` | admin | `get_skills` | read |
 | `add_skills_path` | admin | `remove_skills_path` | admin |
 | `remove_custom_provider` | admin | `set_provider_peak_hours` | admin |
 | `update_todos` | run | `log_client_event` | run |
 | `log_client_error` | run | `set_mcp_disabled` | admin |
-| `remove_mcp_server` | admin | `set_lsp_disabled` | admin |
-| `add_lsp_server` | admin | `remove_lsp_server` | admin |
-| `update_lsp_server` | admin | `set_provider_key` | admin |
+| `remove_mcp_server` | admin | `set_provider_key` | admin |
 | `remove_provider_key` | admin | `add_mcp_server` | admin |
 | `update_mcp_server` | admin | `add_context_path` | admin |
 | `initialize_project` | admin | `add_custom_provider` | admin |
 | `update_custom_provider` | admin | | |
+
+`ping` takes no payload and is answered with a `response` carrying the same id. It is answered as soon as it is read, so the reply shows that the frames sent before it were received.
 
 REST batch Add is available at `POST /batches/{root}/nodes/{node}/add`; it is separate from this WebSocket `batch_add` command. A batch-only token may call the REST route, but its WebSocket `batch_add` is denied (`forbidden: batch-only`). `batch_add` takes `{sessionID, rootID, nodeID, items}`.
 

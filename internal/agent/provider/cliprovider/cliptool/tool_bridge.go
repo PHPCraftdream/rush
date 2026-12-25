@@ -56,6 +56,20 @@ func SetBridgeFallback(f func(ctx context.Context) ToolBridge) {
 	bridgeFallback.Store(&f)
 }
 
+var webFetch atomic.Pointer[func() fantasy.AgentTool]
+
+// SetWebFetch installs rush's guarded web_fetch for the bridge server. The
+// tools package sets it: importing that package from here closes a cycle.
+func SetWebFetch(f func() fantasy.AgentTool) { webFetch.Store(&f) }
+
+// WebFetch returns a new web_fetch tool, or nil when none is installed.
+func WebFetch() fantasy.AgentTool {
+	if f := webFetch.Load(); f != nil {
+		return (*f)()
+	}
+	return nil
+}
+
 func InvocationToolBridge(ctx context.Context) ToolBridge {
 	if bridge, _ := ctx.Value(toolBridgeKey{}).(ToolBridge); bridge != nil {
 		return bridge
@@ -92,6 +106,10 @@ type BridgeEmitters struct {
 }
 
 func RegisterBridgeTools(invocation context.Context, srv *mcp.Server, bridge ToolBridge, emitters BridgeEmitters) error {
+	// A bridge that could not be built fails the server start.
+	if refused, ok := bridge.(interface{ Refusal() error }); ok {
+		return fmt.Errorf("cliprovider: tool bridge refused: %w", refused.Refusal())
+	}
 	tools := bridge.Tools()
 	seen := make(map[string]bool, len(tools))
 	// Validate the whole advertisement before registering any callbacks.
