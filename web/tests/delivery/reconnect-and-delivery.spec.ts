@@ -189,3 +189,27 @@ test("/sitter off in one tab stops the sitter in another", async ({ page }) => {
   await page.clock.fastForward(61_000);
   expect(await page.evaluate(countSent, "send_message")).toBe(0);
 });
+
+/** Browser-side: two sessions armed by two tabs; the other one is the newer. */
+function armTwoSitters(sessionID: string) {
+  localStorage.setItem(`rushSitter:${sessionID}`, JSON.stringify({ intervalMin: 3, savedAt: Date.now() - 1000 }));
+  localStorage.setItem("rushSitter:other-sess", JSON.stringify({ intervalMin: 7, savedAt: Date.now() }));
+}
+
+/** Browser-side: the saved sitter of a session. */
+function savedSitter(sessionID: string) {
+  return localStorage.getItem(`rushSitter:${sessionID}`);
+}
+
+test("a reload restores the sitter of the shown session and off keeps the other", async ({ page }) => {
+  await page.addInitScript(armTwoSitters, SESSION);
+  await page.goto(`/#/${SESSION}`);
+  await listSession(page);
+  const pill = page.getByTestId("header-sitter-pill");
+  await expect(pill).toContainText("Sitter 3m");
+
+  await send(page, "/sitter off");
+  await expect(pill).toHaveCount(0);
+  expect(await page.evaluate(savedSitter, SESSION)).toBeNull();
+  expect(await page.evaluate(savedSitter, "other-sess")).not.toBeNull();
+});
