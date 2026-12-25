@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"sort"
 	"strings"
 	"testing"
@@ -10,6 +11,22 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRootTakesPasswordFromEnvironment(t *testing.T) {
+	t.Setenv(passwordEnv, "from-env")
+	root := NewRootCmd()
+	flag := root.PersistentFlags().Lookup("password")
+
+	// Each fails if NewRootCmd stops calling adoptPasswordEnv or it keeps the
+	// variable.
+	require.Equal(t, "from-env", flag.Value.String())
+	require.False(t, flag.Changed)
+	_, set := os.LookupEnv(passwordEnv)
+	require.False(t, set)
+
+	require.NoError(t, root.ParseFlags([]string{"--password", "from-flag"}))
+	require.Equal(t, "from-flag", flag.Value.String())
+}
 
 func TestRootFreshTreePerConstruction(t *testing.T) {
 	root1 := NewRootCmd()

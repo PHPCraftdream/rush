@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shexec"
 	"golang.org/x/sys/windows"
 )
 
@@ -73,11 +74,15 @@ func IsFatalOSFailure(err error) bool {
 // internal/agent/tools/mcp/process_other.go's configureStdioProcess (its
 // Windows build) -- same orphan-leak shape (a build tool or installer
 // spawning a detached helper), same fix.
-func ConfigureRunCommandProcess(cmd *exec.Cmd) {
+func ConfigureRunCommandProcess(cmd *exec.Cmd) *shexec.CommandGuard {
+	guard := &shexec.CommandGuard{}
 	cmd.Cancel = func() error {
+		// The job also reaches children left by an exited leader.
+		guard.Terminate()
 		if cmd.Process == nil {
 			return nil
 		}
 		return procinfo.KillProcess(cmd.Process.Pid)
 	}
+	return guard
 }

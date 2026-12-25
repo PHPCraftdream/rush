@@ -8,5 +8,6 @@ import { applyTheme } from "./applyTheme";
  */
 export function setTheme(theme: "light" | "dark"): void {
   applyTheme(theme);
-  ws.send("set_theme", { theme });
+  // Held while offline (the login screen has no socket yet).
+  ws.sendQueued("set_theme", { theme });
 }

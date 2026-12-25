@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os/exec"
 	"syscall"
+
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shexec"
 )
 
 // IsFatalOSFailure splits the residual OS errors of the stat/read sites in
@@ -44,7 +46,8 @@ func IsFatalOSFailure(err error) bool {
 // program spawns, not just itself. Mirrors
 // internal/agent/tools/mcp/process_unix.go's configureStdioProcess -- same
 // orphan-leak shape, same fix.
-func ConfigureRunCommandProcess(cmd *exec.Cmd) {
+func ConfigureRunCommandProcess(cmd *exec.Cmd) *shexec.CommandGuard {
+	guard := &shexec.CommandGuard{}
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -62,4 +65,5 @@ func ConfigureRunCommandProcess(cmd *exec.Cmd) {
 		}
 		return err
 	}
+	return guard
 }

@@ -1,6 +1,7 @@
 package modelatoms
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -791,10 +792,15 @@ func validateServiceTier(provider, tier string) error {
 	return nil
 }
 
-// WarnModelsEditedDirectly prints the startup warning shown when the model
-// settings failed their one-time integrity check.
-func WarnModelsEditedDirectly() {
-	fmt.Fprintln(os.Stderr, "warning: the model settings were changed outside the rush models commands")
+// WarnModelsEditedDirectly prints the warning for a failed one-time settings
+// integrity check, naming what was changed; a nil err prints nothing.
+func WarnModelsEditedDirectly(err error) {
+	switch {
+	case errors.Is(err, config.ErrModelsEditedDirectly):
+		fmt.Fprintln(os.Stderr, "warning: the model settings were changed outside the rush models commands")
+	case errors.Is(err, config.ErrProvidersEditedDirectly):
+		fmt.Fprintln(os.Stderr, "warning: the provider or MCP settings were changed outside rush")
+	}
 }
 
 // unsetEffortDefaults maps a provider ID to the terse fact of

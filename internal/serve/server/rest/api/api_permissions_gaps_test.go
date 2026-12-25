@@ -164,3 +164,49 @@ func TestAPIPermissionBrokerDecidedTombstoneIsOwnerScoped(t *testing.T) {
 		t.Fatalf("admin repeat: err = %v, want already decided", err)
 	}
 }
+
+// A lingering run yields its session to the next one and keeps its sub-agents.
+func TestAPIPermissionBrokerLingeringRunYieldsSession(t *testing.T) {
+	permissionTestEnv(t)
+	service := newAPIPermissionTestService()
+	broker, cancel := newTestPermissionBroker(t, service, "")
+	defer func() { cancel(); broker.Stop() }()
+	if err := broker.Register("old", "sess", "token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.Register("new", "sess", "token"); err == nil {
+		t.Fatal("a live run's session was taken over")
+	}
+	broker.Linger("old")
+	if err := broker.Register("new", "sess", "token"); err != nil {
+		t.Fatal(err)
+	}
+	sendPermissionEvent(service, permission.PermissionRequest{ID: "p1", SessionID: "sess$$child", PolicyOwner: "old"})
+	if got := awaitPermission(t, service, broker, "token", "p1"); got.RunID != "old" {
+		t.Fatalf("sub-agent request run = %q, want old", got.RunID)
+	}
+	broker.Release("old")
+	sendPermissionEvent(service, permission.PermissionRequest{ID: "p2", SessionID: "sess", PolicyOwner: "new"})
+	if got := awaitPermission(t, service, broker, "token", "p2"); got.RunID != "new" {
+		t.Fatalf("session request run = %q, want new", got.RunID)
+	}
+}
+
+// A sub-agent may still be waiting when its run ends.
+func TestAPIPermissionBrokerReleaseDeniesOutstandingRequests(t *testing.T) {
+	permissionTestEnv(t)
+	service := newAPIPermissionTestService()
+	broker, cancel := newTestPermissionBroker(t, service, "")
+	defer func() { cancel(); broker.Stop() }()
+	if err := broker.Register("run", "sess", "token"); err != nil {
+		t.Fatal(err)
+	}
+	sendPermissionEvent(service, permission.PermissionRequest{ID: "p1", SessionID: "sess$$child", PolicyOwner: "run"})
+	awaitPermission(t, service, broker, "token", "p1")
+	broker.Release("run")
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.denies != 1 || service.grants != 0 {
+		t.Fatalf("after Release: denies=%d grants=%d, want the pending request denied", service.denies, service.grants)
+	}
+}

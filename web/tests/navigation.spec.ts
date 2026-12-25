@@ -104,17 +104,18 @@ test("invalid hash falls back to most recent session", async ({ page }) => {
 
 // ── Session created auto-select ─────────────────────────────────────────
 
-test("session_created event auto-selects the new session", async ({ page }) => {
+test("session_created for this tab's own request selects the new session", async ({ page }) => {
   await page.goto("/");
   await sendMockWSMessage(page, {
     type: "sessions_list",
     payload: [makeSession({ ID: "old-sess", Title: "Old Session" })],
   });
 
-  // Server creates new session
+  await page.getByTestId("sidebar-new-session").click();
+  await waitForWSSend(page, "create_session");
   await sendMockWSMessage(page, {
     type: "session_created",
-    payload: makeSession({ ID: "new-auto", Title: "New Auto Session" }),
+    payload: makeSession({ ID: "new-auto", Title: "New Session" }),
   });
 
   // Should auto-select (no standalone header exists — see the
@@ -125,6 +126,45 @@ test("session_created event auto-selects the new session", async ({ page }) => {
   // Hash should update
   const url = page.url();
   expect(url).toContain("#/new-auto");
+});
+
+test("a replayed or foreign session_created keeps the active session and its draft", async ({ page }) => {
+  await page.goto("/#/stay-a");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "stay-a", Title: "Stay Here" })],
+  });
+  await expect(page.getByTestId("session-title-stay-a")).toHaveClass(/text-accent/, { timeout: 3000 });
+  await page.getByTestId("chat-input-textarea").fill("draft for A");
+
+  await sendMockWSMessage(page, {
+    type: "session_created",
+    payload: makeSession({ ID: "stay-b", Title: "New Session" }),
+  });
+  await expect(page.getByTestId("session-title-stay-b")).toBeVisible({ timeout: 2000 });
+
+  expect(page.url()).toContain("#/stay-a");
+  await page.getByTestId("chat-input-textarea").press("Enter");
+  const sent = await waitForWSSend(page, "send_message");
+  expect((sent.payload as { sessionID: string }).sessionID).toBe("stay-a");
+});
+
+test("a replayed session_created before sessions_list does not override the hash", async ({ page }) => {
+  await page.goto("/#/reload-a");
+  await sendMockWSMessage(page, {
+    type: "session_created",
+    payload: makeSession({ ID: "reload-b", Title: "New Session" }),
+  });
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [
+      makeSession({ ID: "reload-b", Title: "New Session" }),
+      makeSession({ ID: "reload-a", Title: "Reloaded" }),
+    ],
+  });
+
+  await expect(page.getByTestId("session-title-reload-a")).toHaveClass(/text-accent/, { timeout: 2000 });
+  expect(page.url()).toContain("#/reload-a");
 });
 
 // ── Session deletion clears selection ───────────────────────────────────

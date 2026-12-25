@@ -90,7 +90,8 @@ func gitReadArgv(workingDir string, params GitReadParams) (args []string, clampN
 		return []string{"status", "--porcelain=v1", "--branch"}, "", ""
 
 	case "diff":
-		args = []string{"diff"}
+		// The repository's config must not run its diff or textconv programs.
+		args = []string{"diff", "--no-ext-diff", "--no-textconv"}
 		if params.Staged {
 			args = append(args, "--cached")
 		}
@@ -114,7 +115,7 @@ func gitReadArgv(workingDir string, params GitReadParams) (args []string, clampN
 			clampNotice = fmt.Sprintf("(max_count %d clamped to %d)\n", params.MaxCount, gitLogHardCap)
 			n = gitLogHardCap
 		}
-		args = []string{"log", "-n", fmt.Sprintf("%d", n)}
+		args = []string{"log", "--no-ext-diff", "--no-textconv", "-n", fmt.Sprintf("%d", n)}
 		if params.Patch {
 			args = append(args, "-p")
 		}
@@ -130,7 +131,7 @@ func gitReadArgv(workingDir string, params GitReadParams) (args []string, clampN
 		if params.Ref == "" {
 			return nil, "", "show requires a ref (e.g. HEAD, a branch, or a commit hash)"
 		}
-		args = []string{"show", params.Ref}
+		args = []string{"show", "--no-ext-diff", "--no-textconv", params.Ref}
 		if params.Path != "" {
 			args = append(args, "--", params.Path)
 		}
@@ -140,7 +141,7 @@ func gitReadArgv(workingDir string, params GitReadParams) (args []string, clampN
 		if params.Path == "" {
 			return nil, "", "blame requires a path"
 		}
-		args = []string{"blame"}
+		args = []string{"blame", "--no-textconv"}
 		if params.Ref != "" {
 			args = append(args, params.Ref)
 		}

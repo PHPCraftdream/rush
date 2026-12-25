@@ -44,6 +44,9 @@ func handleIncoming(ctx context.Context, s *Server, c *Client, raw []byte) {
 	if status := c.AuthorizeIncoming(msg.ID, msg.Type, msg.Payload); status != 0 {
 		return
 	}
+	if wsapi.RefuseForeignSession(ctx, a, c, msg) {
+		return
+	}
 	if wsapi.Dispatch(ctx, a, c, msg) {
 		return
 	}
@@ -55,6 +58,9 @@ func handleIncoming(ctx context.Context, s *Server, c *Client, raw []byte) {
 	}
 
 	switch msg.Type {
+	case CmdPing:
+		// Not queued: busy workers must not look like a dead link.
+		c.Reply(msg.ID, EventResponse, nil, "")
 	case CmdLogClientEvent:
 		c.Dispatch("handleLogClientEvent", msg.ID, func() { handleLogClientEvent(a, c, msg) })
 	case CmdLogClientError:
@@ -66,20 +72,6 @@ func handleIncoming(ctx context.Context, s *Server, c *Client, raw []byte) {
 		slog.Debug("ws: unknown command", "type", msg.Type)
 		c.Reply(msg.ID, EventError, nil, "unknown command: "+msg.Type)
 	}
-}
-
-// autoApproveWebSession marks a session for blanket permission auto-approval.
-// In the web UI there is no permission dialog — the agent must never block
-// waiting for a user to grant/deny a tool call. This mirrors the
-// non-interactive `rush run` path (app.RunNonInteractive →
-// Permissions.AutoApproveSession). It is idempotent: re-arming an
-// already-approved session is a no-op. The restricted-run allowlist is NOT
-// armed here (unlike `rush run`), so approval is unconditional.
-func autoApproveWebSession(a *appPkg.App, sessionID string) {
-	if a == nil || a.Permissions == nil || sessionID == "" {
-		return
-	}
-	a.Permissions.AutoApproveSession(sessionID)
 }
 
 func handleLogClientEvent(a *appPkg.App, c *Client, msg WSMessage) {
@@ -99,12 +91,18 @@ func handleLogClientEvent(a *appPkg.App, c *Client, msg WSMessage) {
 	slog.Debug("client event", "event", p.Event, "details", p.Details)
 }
 
+// handleLogClientError records the built-in UI's errors; a token client must
+// not write arbitrary text into the server log.
 func handleLogClientError(c *Client, msg WSMessage) {
+	if c.HasAuth() {
+		return
+	}
 	var p LogClientErrorPayload
 	if err := json.Unmarshal(msg.Payload, &p); err != nil {
 		return
 	}
-	slog.Error("client error", "message", p.Message, "source", p.Source, "stack", p.Stack)
+	// "source" is the handler's own call-site key.
+	slog.Error("client error", "message", p.Message, "client_source", p.Source, "stack", p.Stack)
 }
 
 // WS-triggered graceful shutdown of the whole server process (task #714).

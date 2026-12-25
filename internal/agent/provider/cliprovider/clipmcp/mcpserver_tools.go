@@ -9,15 +9,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/agentguard"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -34,6 +38,9 @@ import (
 func registerExternalMCPTools(ctx context.Context, srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, proxy ExternalMCPProxy, toolCh chan mcpToolEvent) {
 	for _, ext := range proxy.ListTools() {
 		ext := ext // capture
+		if !cliptool.TurnAllowsTool(ctx, "mcp_"+ext.ServerName+"_"+ext.Name) {
+			continue
+		}
 		toolName := ext.ServerName + "__" + ext.Name
 
 		// Build the InputSchema as json.RawMessage from the external tool's schema.
@@ -85,16 +92,14 @@ func registerExternalMCPTools(ctx context.Context, srv *mcp.Server, perms permis
 				}
 			}
 
-			result, err := proxy.CallTool(reqCtx, ext.ServerName, ext.Name, inputJSON)
+			response, err := proxy.CallTool(reqCtx, ext.ServerName, ext.Name, inputJSON)
 			if err != nil {
 				return &mcp.CallToolResult{
 					Content: []mcp.Content{&mcp.TextContent{Text: "error: " + err.Error()}},
 					IsError: true,
 				}, nil
 			}
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{&mcp.TextContent{Text: result}},
-			}, nil
+			return bridgeMCPResult(response)
 		})
 
 		slog.Info("cliprovider: registered external MCP tool", "tool", toolName, "server", ext.ServerName)
@@ -169,6 +174,7 @@ func registerBashTool(srv *mcp.Server, perms permission.Service, sessionID strin
 			Action:      "run",
 			Params:      input,
 			Path:        wd,
+			RunDir:      workingDir,
 		})
 		if err != nil {
 			slog.Debug("cliprovider: MCP Bash permission error", "err", err)
@@ -209,14 +215,20 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 		emitToolStart(toolCh, id, "Read", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
 
-		path := resolvePath(input.Path, workingDir)
+		logical := resolvePath(input.Path, workingDir)
+		// The question names, and the call opens, where links really lead.
+		path := writescope.WriteTarget(workingDir, logical)
+		asked, shown := input, input.Path
+		if path != logical {
+			asked.Path, shown = path, path
+		}
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,
 			ToolName:    "view",
-			Description: "Read file: " + input.Path,
+			Description: "Read file: " + shown,
 			Action:      "read",
-			Params:      input,
+			Params:      asked,
 			Path:        path,
 		})
 		if err != nil || !granted {
@@ -240,7 +252,7 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 		// Filesystem file is untouched; only THIS read sees the filtered
 		// content. Operator reading via shell or external tools still
 		// sees the original.
-		content = cliptool.FilterBridgeRead(path, content)
+		content = cliptool.FilterBridgeRead(logical, content)
 		if input.StartLine > 0 || input.EndLine > 0 {
 			content = sliceLines(content, input.StartLine, input.EndLine)
 		}
@@ -249,9 +261,55 @@ func registerViewTool(srv *mcp.Server, perms permission.Service, sessionID strin
 	})
 }
 
+// ── web_fetch ────────────────────────────────────────────────────────────────
+
+const webFetchToolName = "web_fetch"
+
+type webFetchInput struct {
+	URL string `json:"url" description:"The URL to fetch content from"`
+}
+
+// registerWebFetchTool exposes Rush's SSRF-guarded web_fetch.
+func registerWebFetchTool(srv *mcp.Server, perms permission.Service, sessionID, workingDir string, toolCh chan mcpToolEvent) {
+	fetch := cliptool.WebFetch()
+	if fetch == nil {
+		return
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        webFetchToolName,
+		Description: "Fetch the content of a URL.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input webFetchInput) (*mcp.CallToolResult, any, error) {
+		id := uuid.New().String()
+		inputJSON, _ := json.Marshal(input)
+		emitToolStart(toolCh, id, webFetchToolName, string(inputJSON))
+		defer emitToolEnd(toolCh, id)
+
+		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
+			SessionID:   sessionID,
+			ToolCallID:  id,
+			ToolName:    webFetchToolName,
+			Description: "Fetch URL: " + input.URL,
+			Action:      "fetch",
+			Path:        workingDir,
+			Params:      input,
+		})
+		if err != nil || !granted {
+			return toolError("fetch denied"), nil, nil
+		}
+		response, err := fetch.Run(ctx, fantasy.ToolCall{ID: id, Name: webFetchToolName, Input: string(inputJSON)})
+		if err != nil {
+			return toolError(err.Error()), nil, nil
+		}
+		if response.IsError {
+			return toolError(response.Content), nil, nil
+		}
+		return toolText(response.Content), nil, nil
+	})
+}
+
 // ── write ─────────────────────────────────────────────────────────────────────
 
-func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent) {
+func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent, writeScoped bool) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "Write",
 		Description: "Write content to a file, creating or overwriting it.",
@@ -266,20 +324,38 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		emitToolStart(toolCh, id, "Write", string(inputJSON))
 		defer emitToolEnd(toolCh, id)
 
-		path := resolvePath(input.Path, workingDir)
+		logical := resolvePath(input.Path, workingDir)
+		if err := writescope.CheckForbiddenWriteResolved(logical); err != nil {
+			return toolError(err.Error()), nil, nil
+		}
+		// The question names, and the call writes, where links really lead.
+		path := writescope.WriteTarget(workingDir, logical)
+		asked, shown := input, input.Path
+		if path != logical {
+			asked.Path, shown = path, path
+		}
 		granted, err := perms.Request(ctx, permission.CreatePermissionRequest{
 			SessionID:   sessionID,
 			ToolCallID:  id,
 			ToolName:    "write",
-			Description: "Write file: " + input.Path,
+			Description: "Write file: " + shown,
 			Action:      "write",
-			Params:      input,
+			Params:      asked,
 			Path:        path,
 		})
 		if err != nil || !granted {
 			return toolError("write denied"), nil, nil
 		}
+		if guard, ok := perms.(permission.ConfigWriteGuard); ok {
+			if err := guard.GuardConfigWrite(sessionID, writeScoped, path); err != nil {
+				return toolError(err.Error()), nil, nil
+			}
+		}
 
+		// After the question: resolving may open a network path.
+		if err := writescope.CheckForbiddenWriteResolved(path); err != nil {
+			return toolError(err.Error()), nil, nil
+		}
 		if err := os.WriteFile(path, []byte(input.Content), 0o644); err != nil {
 			slog.Debug("cliprovider: MCP Write error", "path", path, "err", err)
 			return toolError(err.Error()), nil, nil
@@ -382,7 +458,12 @@ func registerGrepTool(srv *mcp.Server, perms permission.Service, sessionID strin
 		var buf bytes.Buffer
 		cmd.Stdout = &buf
 		cmd.Stderr = &buf
-		_ = cmd.Run() // grep exits 1 when no matches — not an error
+		// A non-zero exit is grep's own answer (1: no matches); anything else
+		// means it never gave one.
+		var exit *exec.ExitError
+		if err := cmd.Run(); err != nil && (!errors.As(err, &exit) || ctx.Err() != nil) {
+			return toolError(fmt.Sprintf("grep could not run: %v", err)), nil, nil
+		}
 
 		// Cap total output size to avoid flooding the model context.
 		const maxGrepBytes = 200 * 1024

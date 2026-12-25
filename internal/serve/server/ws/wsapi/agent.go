@@ -154,7 +154,7 @@ func saveAttachmentToDisk(dataDir, fileName string, data []byte) (string, error)
 		return "", errors.New("data directory not configured")
 	}
 	dir := filepath.Join(dataDir, "attachments")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create attachments dir: %w", err)
 	}
 	ts := time.Now().Format("2006-01-02_15-04-05")
@@ -168,7 +168,7 @@ func saveAttachmentToDisk(dataDir, fileName string, data []byte) (string, error)
 	// processes can share this same dataDir/attachments directory.
 	name := ts + "_" + uuid.NewString()[:8] + "_" + filepath.Base(fileName)
 	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return "", fmt.Errorf("write attachment: %w", err)
 	}
 	return path, nil
@@ -189,7 +189,7 @@ func handleSendMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 		return
 	}
 
-	slog.Info("ws: HandleSendMessage", "sessionID", p.SessionID, "content", p.Content, "attachments", len(p.Attachments))
+	slog.Info("ws: HandleSendMessage", "sessionID", p.SessionID, "contentBytes", len(p.Content), "attachments", len(p.Attachments))
 
 	if refuseChildRun(ctx, a, c, msg.ID, p.SessionID) {
 		return
@@ -223,7 +223,7 @@ func handleSendMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 	}
 
 	// A human re-entering the loop re-arms Phase 4 autonomy for this session.
-	autoApproveWebSession(a, p.SessionID)
+	autoApproveWebSession(a, c, p.SessionID)
 	a.AgentCoordinator.ResetAutoResumeCounter(p.SessionID)
 
 	// Priority:
@@ -306,7 +306,7 @@ func handleInterruptAndSend(ctx context.Context, a *appPkg.App, c *hub.Client, m
 		return
 	}
 
-	slog.Info("ws: HandleInterruptAndSend", "sessionID", p.SessionID, "content", p.Content, "attachments", len(p.Attachments))
+	slog.Info("ws: HandleInterruptAndSend", "sessionID", p.SessionID, "contentBytes", len(p.Content), "attachments", len(p.Attachments))
 
 	if refuseChildRun(ctx, a, c, msg.ID, p.SessionID) {
 		return
@@ -318,7 +318,7 @@ func handleInterruptAndSend(ctx context.Context, a *appPkg.App, c *hub.Client, m
 	}
 
 	// A human re-entering the loop re-arms Phase 4 autonomy for this session.
-	autoApproveWebSession(a, p.SessionID)
+	autoApproveWebSession(a, c, p.SessionID)
 	a.AgentCoordinator.ResetAutoResumeCounter(p.SessionID)
 
 	// Same attachments path as handleSendMessage: save to disk, append paths
@@ -389,7 +389,7 @@ func handleInjectMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 		return
 	}
 
-	slog.Info("ws: HandleInjectMessage", "sessionID", p.SessionID, "content", p.Content, "attachments", len(p.Attachments))
+	slog.Info("ws: HandleInjectMessage", "sessionID", p.SessionID, "contentBytes", len(p.Content), "attachments", len(p.Attachments))
 
 	if a.AgentCoordinator == nil {
 		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")
@@ -397,7 +397,7 @@ func handleInjectMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 	}
 
 	// A human re-entering the loop re-arms Phase 4 autonomy for this session.
-	autoApproveWebSession(a, p.SessionID)
+	autoApproveWebSession(a, c, p.SessionID)
 	a.AgentCoordinator.ResetAutoResumeCounter(p.SessionID)
 
 	// Same attachments path as handleSendMessage.
@@ -566,9 +566,10 @@ func handleInitializeProject(ctx context.Context, a *appPkg.App, c *hub.Client, 
 // non-interactive `rush run` path (app.RunNonInteractive →
 // Permissions.AutoApproveSession). It is idempotent: re-arming an
 // already-approved session is a no-op. The restricted-run allowlist is NOT
-// armed here (unlike `rush run`), so approval is unconditional.
-func autoApproveWebSession(a *appPkg.App, sessionID string) {
-	if a == nil || a.Permissions == nil || sessionID == "" {
+// armed here (unlike `rush run`), so approval is unconditional. A token client
+// that may not auto-approve arms nothing.
+func autoApproveWebSession(a *appPkg.App, c *hub.Client, sessionID string) {
+	if a == nil || a.Permissions == nil || sessionID == "" || !c.MayAutoApprove() {
 		return
 	}
 	a.Permissions.AutoApproveSession(sessionID)

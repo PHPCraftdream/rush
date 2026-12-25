@@ -1,5 +1,5 @@
 import type { TReadonly } from "@react-carburetor/core";
-import { ws, requestTracker, sendLoadMessages, sendListSessions } from "../backend";
+import { ws, requestTracker, ownSessions, sendLoadMessages, sendListSessions } from "../backend";
 import {
   applyWakeSchedulesSnapshot,
   flushQueuedMessagesOnIdle,
@@ -32,6 +32,7 @@ import type {
 } from "../domain/types";
 import { keepAliveRuntime } from "../backend/keepAlive/keepAliveRuntime";
 import { reloadReconnectTranscript } from "../backend/ws/reconnectTranscript";
+import { checkSession } from "../backend/ws/checkSession";
 import { sitterLoop } from "../backend/sitter/sitterLoop";
 import type { IUpdateInfo } from "../state/status/NoticesCarburetor";
 import type { ISessionsState } from "../state/sessions/SessionsCarburetor";
@@ -162,13 +163,12 @@ const onHashChange = (): void => {
 /**
  * Keeps busy flags only for sessions that still have queued work (task #726).
  *
- * The server appends an authoritative agent_busy frame for every session to
- * each sessions_list reply (handleListSessions in internal/serve/server/handlers_sessions.go),
- * so the list refresh re-marks sessions that are truly still running. But a
+ * Every sessions_list row carries the server's authoritative busy flag
+ * (handleListSessions), so the refresh re-marks sessions still running. But a
  * disconnect can swallow the final agent_busy=false of a turn that ended while
  * offline; blindly clearing left such a session queued messages with no trigger
- * that would ever flush them. When the replay reports busy=false, the agent_busy
- * handler flushes the queue as a fresh send_message.
+ * that would ever flush them. When a row reports busy=false, the queue is
+ * flushed as a fresh send_message.
  */
 const reconcileBusyAgainstQueue = (): void => {
   const nextBusy = busyCarburetor.getData().busySessions.filter(hasQueuedMessages);
@@ -188,19 +188,14 @@ const onConnected = (): void => {
   }
   sendReconnectHousekeeping("get_config");
   sendReconnectHousekeeping("get_skills");
-  // Sync theme from localStorage to server on every (re)connect
-  // so the server state always matches what the client has saved locally.
-  const localTheme = localStorage.getItem("rush_theme");
-  if (localTheme) {
-    sendReconnectHousekeeping("set_theme", { theme: localTheme });
-  }
   const activeID = sessionsCarburetor.getData().activeSessionID;
-  reloadReconnectTranscript(activeID, sendLoadMessages);
+  reloadReconnectTranscript(activeID, sendLoadMessages, messagesCarburetor.getData().subAgentSessions);
   // Live-work snapshot (task #1059): a reconnect can have missed pushes for
   // whatever session is active, so re-request it fresh, mirroring the
   // OwnedExternal messages_list refresh.
   if (activeID) {
     sendGetSessionLiveWork(activeID);
+    sendGetSessionWakeSchedules(activeID);
     ws.send("get_session_batch_work", { sessionID: activeID });
   }
 };
@@ -214,11 +209,13 @@ const onConnected = (): void => {
  */
 const onDisconnected = (): void => {
   connectionCarburetor.setConnected(false);
+  ownSessions.clear();
+  checkSession();
   if (keepAliveRuntime.isRunning()) keepAliveRuntime.stop();
 };
 
 /**
- * A session was created: add it, then activate it unless it is a sub-agent session.
+ * A session was created: add it; activate it only if this tab asked for it.
  *
  * @param msg - the session_created frame
  */
@@ -232,6 +229,8 @@ const onSessionCreated = (msg: WSMessage): void => {
     sendLoadMessages(s.ID);
     return;
   }
+  // Switching on a foreign or replayed one would move the unsent draft there.
+  if (!ownSessions.claim(s)) return;
   setActiveSession(s.ID);
   sendLoadMessages(s.ID);
 };
@@ -265,7 +264,7 @@ const onSessionDeleted = (msg: WSMessage): void => {
  * Drops queued messages, busy flags and sub-agent state of sessions the fresh list no longer knows.
  *
  * Offline-deletion reconcile (tasks #726/#727): a session deleted while this tab
- * was disconnected never gets its authoritative agent_busy replay nor the
+ * was disconnected never gets its authoritative busy flag nor the
  * cascade session_deleted pushes, so its queue, busy flag and sub-agent branch
  * would be stranded forever. Sessions.Delete removes sub-sessions with their
  * parent and ListSessions only returns top-level rows, so a parent absent from
@@ -313,6 +312,20 @@ const routeAfterSessionsList = (sessions: readonly Session[]): void => {
 };
 
 /**
+ * Applies the turn state the rows carry; an idle session flushes its queue.
+ *
+ * @param rows - the sessions_list rows
+ */
+const applyTurnStates = (rows: readonly Session[]): void => {
+  for (const row of rows) {
+    if (row.SummarizeQueued !== undefined) busyCarburetor.setSummarizeQueued(row.ID, row.SummarizeQueued);
+    if (row.AgentBusy === undefined) continue;
+    busyCarburetor.setBusy(row.ID, row.AgentBusy);
+    if (!row.AgentBusy) flushQueuedMessagesOnIdle(row.ID, sendQueuedPayload);
+  }
+};
+
+/**
  * The sessions list arrived: guard against stale replies, reconcile, then route.
  *
  * @param msg - the sessions_list frame
@@ -335,6 +348,7 @@ const onSessionsList = (msg: WSMessage): void => {
   }
 
   reapOfflineDeletions(sessions);
+  applyTurnStates(raw);
 
   // Foreign-owned active session: kick a load_messages refresh on every
   // sessions_list poll too. This guarantees we never sit longer than the
@@ -350,7 +364,7 @@ const onSessionsList = (msg: WSMessage): void => {
 
   const topLevelSessions = sessions.filter(isTopLevel);
   if (topLevelSessions.length === 0) {
-    ws.send("create_session");
+    ownSessions.create();
     return;
   }
   routeAfterSessionsList(sessions);
@@ -623,6 +637,7 @@ const onBatchWork = (msg: WSMessage): void => {
  * @param msg - the error frame
  */
 const onError = (msg: WSMessage): void => {
+  ownSessions.refuse(msg.id);
   if (isLiveWorkRequestID(msg.id) || isWakeSchedulesGetRequestID(msg.id)) return;
   if (isWakeSchedulesCancelRequestID(msg.id)) {
     wakeCancelCarburetor.setError((msg.error as string) || "Failed to cancel the schedule");

@@ -72,7 +72,7 @@ type RunCommandPermissionsParams struct {
 // RunAllowlistCommand synthesizes a single shell-like command string from
 // program and args so allow_bash patterns (permissions.run) written for the bash tool
 // match run_command calls the same way (e.g. "go test" matches
-// program "go", args ["test", "./..."]). Each argument that is not
+// program "go", args ["test", "./..."]). The program and each argument not
 // already shell-safe is quoted with mvdan.cc/sh/v3/syntax.Quote
 // (LangBash) so metacharacters inside an argument can never make the
 // synthesized string parse as a compound command.
@@ -80,8 +80,8 @@ func (p RunCommandPermissionsParams) RunAllowlistCommand() string {
 	if p.Program == "" {
 		return ""
 	}
-	parts := []string{p.Program}
-	for _, arg := range p.Args {
+	parts := make([]string, 0, len(p.Args)+1)
+	for _, arg := range append([]string{p.Program}, p.Args...) {
 		quoted, err := syntax.Quote(arg, syntax.LangBash)
 		if err != nil {
 			quoted = strconv.Quote(arg)
@@ -161,15 +161,17 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 				if msg := pathInsideWorkingDir(workingDir, params.WorkingDir); msg != "" {
 					return fantasy.NewTextErrorResponse(msg), nil
 				}
-				// Join (validated above) so execDir is absolute — cmd.Dir
-				// is resolved against THIS process's cwd, not workingDir.
-				execDir = filepath.Join(workingDir, params.WorkingDir)
+				// A relative cmd.Dir would resolve against this process's cwd.
+				execDir = params.WorkingDir
+				if !filepath.IsAbs(execDir) {
+					execDir = filepath.Join(workingDir, execDir)
+				}
 			}
 
 			// A17: same orchestrator-commits rule as the bash tool — git
 			// writes are refused for runs rooted in a linked worktree, keyed
-			// on the resolved exec directory.
-			if agentguard.IsLinkedWorktree(execDir) {
+			// on the trusted run root and the resolved exec directory.
+			if agentguard.IsLinkedWorktree(workingDir) || agentguard.IsLinkedWorktree(execDir) {
 				if gitErr := agentguard.CheckGitWritesArgs(argv); gitErr != nil {
 					return fantasy.NewTextErrorResponse(gitErr.Error()), nil
 				}
@@ -199,12 +201,11 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for executing commands")
 			}
 
-			// Every run_command call executes a program — there is no
-			// safe-read-only fast path, so a permission request is ALWAYS
-			// raised.
+			// No safe-read-only fast path: every program asks.
 			p, err := permissions.Request(ctx, permission.CreatePermissionRequest{
 				SessionID:   sessionID,
 				Path:        execDir,
+				RunDir:      workingDir,
 				ToolCallID:  call.ID,
 				ToolName:    RunCommandToolName,
 				Action:      "execute",
@@ -233,9 +234,8 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			}
 			if leaf == nil {
 				commandString := RunCommandPermissionsParams(params).RunAllowlistCommand()
-				if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), commandString, false, false); wrap {
+				if wrap, lockName := lockwrap.Decision(lockwrap.CurrentLockWrapPatterns(), commandString, false); wrap {
 					fmt.Fprintf(os.Stderr, "wrapped by machine lock %s\n", lockName)
-					startTime := time.Now()
 					stdout, stderr, code, lockErr := lockwrap.RunLockedCommand(runCtx, lockName, commandString, execDir, argv)
 					if lockErr != nil {
 						if errors.Is(lockErr, context.DeadlineExceeded) || runCtx.Err() == context.DeadlineExceeded {
@@ -257,6 +257,10 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					metadata := RunCommandResponseMetadata{StartTime: startTime.UnixMilli(), EndTime: time.Now().UnixMilli(), Output: text, Description: params.Description, WorkingDirectory: execDir}
 					return fantasy.WithResponseMetadata(fantasy.NewTextResponse(text), metadata), nil
 				}
+			} else if release, err := holdLeafLock(&ctx, RunCommandPermissionsParams(params).RunAllowlistCommand()); err != nil {
+				return leafLockFailure(ctx, err)
+			} else {
+				defer release()
 			}
 			cmd := platform.Command(commandCtx, params.Program, params.Args...)
 			cmd.Dir = execDir
@@ -265,12 +269,13 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 			buf.onWrite = BackgroundJobOutputFrom(ctx)
 			cmd.Stdout = buf
 			cmd.Stderr = buf
-			// Tree-kill on ctx cancellation (batch_stop, terminate_and_wake
-			// timeout -- task #1023 §3), not just the direct process.
-			regularopen.ConfigureRunCommandProcess(cmd)
+			// Tree-kill on cancel (batch_stop, task #1023 §3), not only the child.
+			guard := regularopen.ConfigureRunCommandProcess(cmd)
 			execErr := cmd.Start()
 			watchdogReason := ""
 			if execErr == nil {
+				guard.Attach(cmd)
+				defer guard.Detach()
 				if leaf == nil {
 					// Registers buf via the context sink WHILE the process
 					// is still running, so the batch output cache can read
@@ -279,7 +284,7 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					if sink := LiveOutputSinkFromContext(ctx); sink != nil {
 						sink(buf)
 					}
-					execErr = cmd.Wait()
+					execErr = guard.Wait(commandCtx, cmd)
 				} else {
 					var wd *argvJobWatchdog
 					if limits, ok := BackgroundJobLimitsFrom(ctx); ok && (limits.WallTimeout > 0 || limits.IdleQuiet > 0) {
@@ -300,11 +305,10 @@ func NewRunCommandTool(permissions permission.Service, workingDir string) fantas
 					}
 				}
 			}
-			endTime := time.Now()
 
 			metadata := RunCommandResponseMetadata{
 				StartTime:        startTime.UnixMilli(),
-				EndTime:          endTime.UnixMilli(),
+				EndTime:          time.Now().UnixMilli(),
 				Output:           truncateOutput(buf.String()),
 				Description:      params.Description,
 				WorkingDirectory: execDir,
@@ -581,6 +585,7 @@ func runArgvLeaf(ctx context.Context, leaf *ArgvLeaf, cmd *exec.Cmd, buf *runCom
 			panic(v)
 		}
 	}()
+	noteLeafProcess(ctx, cmd.Process.Pid)
 	if leaf.OnStart != nil {
 		leaf.OnStart(p)
 	}

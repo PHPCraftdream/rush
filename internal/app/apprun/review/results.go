@@ -359,7 +359,9 @@ func BuildSessionUsageInfo(report message.UsageReport) *SessionUsageInfo {
 // non-empty, OVERRIDES the model's finalReason so the envelope tells
 // the orchestrator "you asked for JSON, it didn't validate" instead of
 // the model's optimistic "stop"/"end_turn".
-func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, err error, canceled bool, toolCounts map[string]int, deltaTokens int64, deltaCost float64, duration time.Duration, finalErrTitle, finalErrDetails string, strippedBytes int, stripErrMsg, stripErrReason string, subAgentOutputs []SubAgentOutput, reductionWarning string) RunResult {
+//
+// resumeRole names the run's role in printed resume commands.
+func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, err error, canceled bool, toolCounts map[string]int, deltaTokens int64, deltaCost float64, duration time.Duration, finalErrTitle, finalErrDetails string, strippedBytes int, stripErrMsg, stripErrReason string, subAgentOutputs []SubAgentOutput, reductionWarning string, resumeRole ...string) RunResult {
 	reason := finalReason
 	unconfirmedCanceledTerminal := canceled && err != nil && reason == string(message.FinishReasonEndTurn)
 	if errors.Is(err, ErrRunQueued) {
@@ -416,7 +418,7 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 		// resume time, instead of an empty string that reads as silent
 		// progress loss.
 		if strings.TrimSpace(finalText) == "" {
-			finalText = peakPauseFinalText(sessionID, peakErr)
+			finalText = peakPauseFinalText(sessionID, peakErr, resumeRole...)
 		}
 	}
 	// Rate-limit give-up (fork-only): a run that ended on a provider
@@ -428,7 +430,7 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 	if errors.As(err, &rateLimitErr) && (reason == "" || reason == "error") {
 		reason = "rate_limited"
 		if strings.TrimSpace(finalText) == "" {
-			finalText = rateLimitPauseFinalText(sessionID, rateLimitErr)
+			finalText = rateLimitPauseFinalText(sessionID, rateLimitErr, resumeRole...)
 		}
 	}
 	var retryAfterSeconds int64
@@ -682,7 +684,7 @@ func synthesiseEmptyFinalSummary(toolCounts map[string]int) string {
 // pause rather than an empty answer. Error stays the authoritative,
 // matchable refusal text ("is in peak hours ("); this is the readable
 // echo of it.
-func peakPauseFinalText(sessionID string, pe *usage.PeakHoursError) string {
+func peakPauseFinalText(sessionID string, pe *usage.PeakHoursError, role ...string) string {
 	var b strings.Builder
 	if pe.Start != "" || pe.End != "" {
 		fmt.Fprintf(&b, "Paused: provider %s refused this turn — peak hours %s–%s", pe.ProviderID, pe.Start, pe.End)
@@ -696,11 +698,7 @@ func peakPauseFinalText(sessionID string, pe *usage.PeakHoursError) string {
 			pe.ReopensAt.Format("2006-01-02 15:04"), pe.ReopensAt.Format(time.RFC3339))
 	}
 	b.WriteString(". Completed work and pending notifications are preserved.")
-	if sessionID != "" {
-		fmt.Fprintf(&b, " Resume with `rush run --session %s` at or after the reopen time", sessionID)
-	} else {
-		b.WriteString(" Resume with `rush run --session <session id>` at or after the reopen time")
-	}
+	fmt.Fprintf(&b, " Resume with `%s` at or after the reopen time", resumeCommand(sessionID, role))
 	b.WriteString("; --allow-peak-hours only if a human operator explicitly asked for this run.")
 	return b.String()
 }
@@ -708,7 +706,7 @@ func peakPauseFinalText(sessionID string, pe *usage.PeakHoursError) string {
 // rateLimitPauseFinalText renders the non-empty final_text when a run stops
 // on an exhausted provider 429 retry budget: the provider, when to retry and
 // the resume command.
-func rateLimitPauseFinalText(sessionID string, re *retrycls.RateLimitExhaustedError) string {
+func rateLimitPauseFinalText(sessionID string, re *retrycls.RateLimitExhaustedError, role ...string) string {
 	provider := re.Provider
 	if provider == "" {
 		provider = "provider"
@@ -723,12 +721,36 @@ func rateLimitPauseFinalText(sessionID string, re *retrycls.RateLimitExhaustedEr
 		b.WriteString("; retry later")
 	}
 	b.WriteString(". Completed work is preserved.")
-	if sessionID != "" {
-		fmt.Fprintf(&b, " Resume with `rush run --session %s`", sessionID)
-	} else {
-		b.WriteString(" Resume with `rush run --session <session id>`")
-	}
+	fmt.Fprintf(&b, " Resume with `%s`", resumeCommand(sessionID, role))
 	return b.String()
+}
+
+// resumeCommand renders the continuation command; --role is mandatory.
+func resumeCommand(sessionID string, role []string) string {
+	if sessionID == "" {
+		sessionID = "<session id>"
+	}
+	name := ""
+	if len(role) > 0 {
+		name = role[0]
+	}
+	return fmt.Sprintf("rush run --role %s --session %s", ShellQuoteRole(name), sessionID)
+}
+
+// ShellQuoteRole quotes an exact role name for the POSIX resume command;
+// an unknown role is rendered as smart.
+func ShellQuoteRole(role string) string {
+	if role == "" {
+		return "smart"
+	}
+	for _, r := range role {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '_' || r == '.' || r == '@' || r == '/' || r == ':' || r == '+' {
+			continue
+		}
+		return "'" + strings.ReplaceAll(role, "'", `'\''`) + "'"
+	}
+	return role
 }
 
 // retryAfterSecondsValue rounds a positive wait up to whole seconds; 0 means
@@ -753,7 +775,7 @@ func retryAfterSecondsValue(d time.Duration) int64 {
 // carried-over rate-limited exit keeps the same contract as a freshly built
 // one. An earlier good final_text is preserved; the note goes into Error (and
 // into FinalText only when FinalText is empty).
-func ApplyExitCarryOver(final *RunResult, err error, lastFailed *RunResult, reason string, runErr error) {
+func ApplyExitCarryOver(final *RunResult, err error, lastFailed *RunResult, reason string, runErr error, resumeRole ...string) {
 	if final == nil || err == nil {
 		return
 	}
@@ -782,7 +804,7 @@ func ApplyExitCarryOver(final *RunResult, err error, lastFailed *RunResult, reas
 	}
 	if rlErr != nil {
 		if strings.TrimSpace(final.FinalText) == "" {
-			final.FinalText = rateLimitPauseFinalText(final.SessionID, rlErr)
+			final.FinalText = rateLimitPauseFinalText(final.SessionID, rlErr, resumeRole...)
 		}
 		note := rateLimitPauseNote(rlErr)
 		if !strings.Contains(final.Error, note) {

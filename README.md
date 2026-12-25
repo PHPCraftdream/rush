@@ -146,7 +146,7 @@ global root. NEVER copy an OAuth refresh token from the stable instance into the
 
 ## Protecting settings
 
-Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command. Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
+Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command, and granting [consent for project commands](#consent-for-project-commands). Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. The `RUSH_PASSWORD` environment variable does the same without putting the value on the command line; rush removes it from its own environment before it starts any child process, and an explicit `--password` wins over it. For provider keys, `--api-key -` reads the key from standard input. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
 
 When a command reports an unrecognized or legacy settings lock, it names the settings file that holds it: remove the `sync_rev` entry from that file by hand, then run `rush lock` again.
 
@@ -179,9 +179,18 @@ re-routed before execution: when the config sets
 through the machine-lock executor instead of the shell — the command is
 parsed into a simple literal argv and executed directly
 (`lockwrap.RunLockedCommand` → `platform.Command`), with no interpreter
-in between. Retained-shell and explicitly backgrounded commands stay
-unwrapped; a command that is not parseable as a simple literal command
-is refused rather than silently unwrapped.
+in between. A command that is not parseable as a simple literal command
+is refused rather than silently unwrapped. A background job detached
+outside a batch task is never wrapped.
+
+`bash` and `run_command` calls of an agent turn run as batch tasks. Every
+matching one takes the lock, `run_in_background: true` included, and then
+runs as usual (`bash` stays in the shell). Waiting for the lock (up to 2 hours) does not count
+toward the task's wall or idle limit, and `batch_stop` cancels it;
+meanwhile `batch_output` names the lock (`waiting_for_lock`). A
+locked task always has an idle limit (10 minutes if it was switched off).
+The lock record names the command's process, so the lock stays held while
+that process runs even if `rush` itself dies.
 
 ## Security — `rush run` permissions
 
@@ -214,6 +223,16 @@ rush web --port 8080 --no-open      # for a remote workstation
 A long-lived process. Sessions live in `.rush/rush_store_v1.db`; the UI loads
 the React bundle from inside the binary, and the WebSocket is local-only +
 token-authed.
+
+The login is kept in a cookie named after the port, so two servers on one host
+do not overwrite each other. It holds a session id, not the token, and dies with
+the process. **Remaining risk:** browsers do not separate cookies by port, so any
+other server on the same host receives this cookie when you visit it and could
+use it against the running `rush web`. Do not run it next to local services you
+do not trust, or use a separate browser profile for it.
+
+The UI never loads external images (its Content-Security-Policy forbids them);
+an image in a reply is shown as a link.
 
 ### 2. `rush run` — the orchestration CLI (the main thing)
 
@@ -271,7 +290,7 @@ jq -r '.error' "$out"         # error.message if non-success
   `max_tokens`), `error`, `canceled`, `timeout`, `stalled`,
   `invalid_json`, `awaiting_answer`, `provider_limit`, `peak_hours`,
   `verify_failed`, `rate_limited`, `incomplete_stream`,
-  `slot_wait_timeout`, `queued` or `stopped`.
+  `slot_wait_timeout`, `scope_violation`, `queued` or `stopped`.
 - **`--format json | json-schema:<f> | @<f> | <any text>`** — appends a
   per-turn output-shape hint to the prompt AND post-validates `final_text`.
   With `json` or `json-schema:`, the envelope is also post-processed:
@@ -280,8 +299,8 @@ jq -r '.error' "$out"         # error.message if non-success
   (e.g. forgot a `]` somewhere), `exit_reason="invalid_json"` is set,
   the original (unstripped) text is preserved in `final_text`, the
   failed strip attempt goes to `assistant_notes`, and `error` carries
-  a `json.SyntaxError` with a byte offset. Wrappers can branch on
-  `exit_reason` instead of trusting the model's optimistic `"stop"`.
+  a `json.SyntaxError` with a byte offset. The process exits 1. Wrappers can
+  branch on `exit_reason` instead of trusting the model's optimistic `"stop"`.
 - **`--agents single | with-agents | agent-allow`** — sub-agent fan-out
   policy. Unset or `single` normally removes `agent` and `agentic_fetch`.
   A configured worker model on a `--role smart` run overrides that ban
@@ -319,8 +338,24 @@ jq -r '.error' "$out"         # error.message if non-success
   agent's own initiative** — only when a human operator has explicitly
   asked, in that specific request, to override peak hours.
 - **`--system-prompt[-file]`** — persists onto the session so follow-up
-  runs inherit it.
+  runs inherit it. `--system-prompt-include <file>` (repeatable) appends a
+  file to that prompt without replacing it.
 - **`--stream`** — streams every token to stdout for live wrappers.
+- **`--err <file>`** — mirrors stderr into a file as it is written.
+- **`--stall-timeout <duration>`** (default `30m`, `0` disables) — aborts a
+  turn that has made no durable progress (tool call or result, step finish,
+  checkpoint) for this long.
+- **`--all-mcp`** — starts every configured, non-disabled MCP server for this
+  run, ignoring `enabled_in_cli`.
+- **`--max-agent-depth <n>`** (default `2`, `0..32`) — remaining agent
+  delegation levels.
+- **`--report-retry <n>`** (default `1`, `0` disables) — fresh turns that
+  compose the report after an empty final answer from a provider stream
+  failure.
+- **`--verify-row <spec>`** (repeatable, instead of `--verify`) and
+  **`--verify-wrap <prefix>`** — verification rows with their own timeout,
+  directory and environment, and a shell prefix for every row command;
+  `rush run --help` gives the row syntax.
 - **`--idle-timeout <duration>`** (default `15m`) — ends the run if the
   agent goes quiet for this long during a turn (no streamed output, no
   tool call/result; a long-running tool call is not "quiet"). Terminal —
@@ -667,6 +702,8 @@ rush lock run go-vet -- go vet ./...
 rush lock run golangci-lint -- golangci-lint run
 ```
 
+The locks live in the temporary directory. They are effectively per user: on Linux a second user gets a separate `rush-locks-<uid>` directory, and macOS and Windows give every user their own temporary directory, so different users do not wait for each other.
+
 Waiters enter a FIFO queue. Rush records the holder (PID, command line, start time, and checkout) and diagnoses a stall from lack of CPU/I/O progress (10-minute default idle period), never elapsed wall time alone. Progress is sampled across the holder's whole process tree (Windows: Toolhelp32 snapshot with a creation-time PID-reuse guard; Unix: `ps` descendants), with CPU and I/O counters aggregated tree-wide. Child exit codes and thread wait reasons remain unimplemented. Before any stuck action, a diagnostic snapshot is stored in the lock record and printed to waiter stderr. Default `--on-stuck=auto` stops a stuck holder: graceful termination first, then force when the command is a known build or test tool (`go`, `cargo`, `golangci-lint`, `npm` and the like, also behind `capm`/`capc`/`env`) or `--force-safe` is given; any other command keeps the graceful-only rule. `--on-stuck=wait` never kills: it marks and warns about the holder about once a minute while the queue waits. `--on-stuck=release` quarantines the stuck holder and lets the next waiter proceed while its tree keeps running. `--on-stuck=stop` requests graceful termination; force requires `--force-safe`. `--timeout` is an upper bound that triggers the same handling, not a kill deadline. If the holder tree is gone, the lock is taken over without killing anything. Command exit codes pass through; `rush lock list` shows holders, waiters, ages, and snapshots.
 
 Options: `--wait` bounds queue waiting (default 120m); `--idle` sets the no-progress diagnostic period (default 10m); `--timeout` adds an optional upper bound (default disabled); `--on-stuck=auto|wait|release|stop` selects handling; `--force-safe` permits force termination after graceful stop fails. Bare numeric durations are minutes (`90` means `90m`).
@@ -918,7 +955,7 @@ Resuming in that case queues a new run behind the held ask. See
 #### Env-vars to know
 
 - **`RUSH_FORBID_WRITES`** — comma-separated paths the `write`/`edit`/
-  `multiedit` tools must NOT touch. **Set this to the stdout-redirect
+  `multiedit`/`download` tools (and the CLI models' `Write`) must NOT touch. **Set this to the stdout-redirect
   target before every `rush run`** — otherwise the model can pick the
   same filename it sees in the prompt and overwrite your envelope
   output. Tool calls to forbidden paths fail visibly to the model;
@@ -1034,8 +1071,10 @@ envelope is byte-identical either way. Without the flag nothing changes.
 | Code | Meaning |
 | --- | --- |
 | 0 | success (including review-fail without the flag, and `pass`/`pass_with_notes` with `--fail-on-review`) |
-| 1 | generic run error (also `rate_limited`, `incomplete_stream`, `verify_failed`, `slot_wait_timeout`, `provider_limit`) |
+| 1 | generic run error (also `rate_limited`, `incomplete_stream`, `verify_failed`, `slot_wait_timeout`, `provider_limit`, `invalid_json`) |
 | 3 | review verdict `"fail"` with `--fail-on-review` (public contract for wrapper scripts; `rush ping` uses its own separate code 3 for "degraded") |
+| 70 | batch runtime fault (a batch record could not be written) |
+| 75 | stop refusal (before run setup) |
 | 124 | timeout hard backstop force-kill |
 
 ### 3. Parallel processes against one `.rush/`
@@ -1166,7 +1205,9 @@ tail-reading `.err` files.
   `retry_count`). A hard quota with an unknown or unparseable reset
   marks that task failed and makes `queue run` exit with an error
   naming the task and its resume command. Any other failure is final;
-  `--stop-on-fail` cancels remaining in-flight work.
+  `--stop-on-fail` cancels remaining in-flight work. Without
+  `--stop-on-fail`, `queue run` exits 0 even when tasks failed: read the
+  outcome from `rush queue list`.
 - **`rush queue list [--status pending|waiting_retry|waiting_quota|running|done|failed|cancelled] [--json]`**
   — prints columns ID / STATE / SESSION / WORKTREE / ATTEMPTS / DUE /
   COST / TOKENS / CREATED (NDJSON with `--json`; `--status` is an exact
@@ -1330,11 +1371,11 @@ rush models use ox hl --reviewer xxs
 ```
 
 Plain `go build`, `go install`, and `go test` consume committed generated
-files only, without refreshing the catalog. Artifact entrypoints
-(`go run build.go`, npm publishing, and GoReleaser) refresh automatically
-before compilation. Local refresh failures warn and keep committed outputs;
-`CI=true` implies strict failure, and release pipelines explicitly refresh
-with `-mode refresh -strict` (not check-only).
+files only, without refreshing the catalog. `go run build.go` and
+GoReleaser refresh automatically before compilation. Local refresh failures
+warn and keep committed outputs; `CI=true` implies strict failure. npm
+publishing does not refresh: it verifies the committed tables against the
+cah version they record (`-mode check -strict -version`) and fails on drift.
 Manual refresh: `go run ./internal/kit/dev/cahsync`; `-strict` makes failures
 fatal, `-check -strict` detects drift without writing, and `-offline` skips
 network and output I/O. Refresh never downgrades below the committed cah version. Successful refresh logs the source version and
@@ -1475,7 +1516,7 @@ and related workflows.
 - **Flexible:** switch LLMs mid-session while preserving context
 - **Session-Based:** maintain multiple work sessions and contexts per project
 - **Extensible:** add capabilities via MCPs (`http`, `stdio`, and `sse`)
-- **Works Everywhere:** first-class support in every terminal on macOS, Linux, Windows (PowerShell and WSL), Android, FreeBSD, OpenBSD, and NetBSD
+- **Platforms:** tested in CI on Linux and Windows. macOS tests are currently switched off; Android and the BSDs are not tested.
 
 ## Installation
 
@@ -1486,7 +1527,7 @@ npm install -g @phpcraftdream/rush
 rush run --role smart "your prompt here"
 ```
 
-Or build from source (requires Go 1.27.4+, matching `go.mod`, plus Node
+Or build from source (requires Go 1.27.5+, matching `go.mod`, plus Node
 and pnpm for the embedded web assets):
 
 ```bash
@@ -1541,6 +1582,19 @@ The quickest way to get started is to grab an API key for your preferred
 provider such as Anthropic, OpenAI, Groq, OpenRouter, or Vercel AI Gateway,
 then set it in the environment (see the table below) or in the provider
 settings of the web UI, and start Rush.
+
+A `.env` file in the current directory is loaded too; a variable already set in
+the environment wins. Because that file belongs to the repository you are in,
+Rush ignores, and names on stderr, the variables in it that choose
+configuration locations or the network path (in any letter case): `RUSH_*`,
+`CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`,
+`APPDATA`, `LOCALAPPDATA`, `*_PROXY`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` and
+`NODE_TLS_REJECT_UNAUTHORIZED`. Set those in your shell or system environment.
+
+Stdio MCP servers are third-party programs, so they do not inherit the variables
+that came from `.env`. To pass one on, name it in the server's `env`, for
+example `"env": {"GITHUB_TOKEN": "$GITHUB_TOKEN"}`. CLI providers, hooks and
+shell commands still get the whole environment.
 
 That said, you can also set environment variables for preferred providers.
 Rows tagged `(catalog)` are supplied by fetched provider-catalog data
@@ -1717,9 +1771,9 @@ handle automatically, then follow its final report for anything it can't.
 > `rush.ktav` — never merely rename a `rush.json` to `rush.ktav` (a `.ktav`
 > file is decoded as Ktav, and JSON bytes under that name are an error with
 > no fallback). If `rush.json` is a symbolic link (a dotfiles-managed
-> repository), migration publishes `rush.ktav` beside the link and removes
-> only the link — the physical target is left untouched and acts as the
-> backup (no `.bak`). See [docs/ktav-config.md](./docs/ktav-config.md).
+> repository), migration publishes `rush.ktav` beside the link and leaves
+> both the link and its target untouched (no
+> `.bak`). See [docs/ktav-config.md](./docs/ktav-config.md).
 
 By default it operates on the current working directory (or `--cwd` if set)
 and always attempts the global/system locations above; `--recursive` walks
@@ -1772,18 +1826,18 @@ Rush runs great with no configuration. That said, if you do need or want to
 customize Rush, configuration can be added either local to the project itself,
 or globally, with the following priority:
 
-1. `rush.ktav` / `.rush.ktav` (Ktav; preferred)
-2. `$HOME/.config/rush/rush.ktav`
+1. `./.rush/rush.ktav` (the workspace config that `--local` writes)
+2. `rush.ktav` / `.rush.ktav` (Ktav; preferred)
+3. `$HOME/.config/rush/rush.ktav`
 
-Items in group 1 are searched by name in the project root, walking up the
-directory tree from `cwd` — a file at `./.rush/rush.ktav` (inside the
-`.rush/` subdirectory) is not discovered; that directory holds ephemeral
-data, not config. At a single directory, the visible `rush.ktav` beats the
+The workspace file `./.rush/rush.ktav` is loaded last and wins. Items in
+group 2 are searched by name in the project root, walking up the directory
+tree from `cwd`. At a single directory, the visible `rush.ktav` beats the
 hidden `.rush.ktav`.
 
 Rush prefers `rush.ktav` per location: when both `rush.ktav` and
-`rush.json` exist in the same place, the Ktav file wins and one warning is
-logged. The legacy JSON spelling (`rush.json` / `.rush.json`, including
+`rush.json` exist in the same place, the Ktav file wins and the JSON one is
+ignored; a warning is logged only while the JSON file is newer. The legacy JSON spelling (`rush.json` / `.rush.json`, including
 `$HOME/.config/rush/rush.json`) is still valid input and is read when no
 Ktav sibling exists — but an invalid `rush.ktav` is an error with no
 fallback to `rush.json`.
@@ -1908,10 +1962,47 @@ Provider `extra_body` is a non-expanding JSON passthrough; put env-driven
 values in `extra_headers` or the provider's `api_key` / `base_url`, all of
 which do expand.
 
-> **Security note:** the config file (`rush.ktav`, or legacy `rush.json`) is
-> trusted code. Any `$(...)` in it runs at
-> load time with your shell's privileges, before the UI appears. Don't launch
-> Rush in a directory whose config file you haven't reviewed.
+> **Security note:** config files are code. Their `$(...)`, MCP servers and
+> hooks run with your shell's privileges. Global config is trusted; commands
+> from a project's files run only after your consent.
+
+#### Consent for project commands
+
+A project's `rush.ktav` / `rush.json` (and `.rush.*`), the workspace config
+under `.rush/` and `.mcp.json` can ask Rush to run commands: MCP servers (local
+commands and remote URLs), hooks, `$(...)` in `providers`, `mcp` and the
+context and skills paths, and `options.worktree` hooks. Provider settings that
+send a key elsewhere (`base_url`, `type`, `network`, `options.network`) or read
+an environment variable (`$VAR`) need the same consent; picking models of a
+global provider does not. None of them takes effect until you allow it:
+
+- `rush` / `rush web` started on a terminal lists the commands and asks. Answer
+  "no" to start without them.
+- `rush run`, `rush serve`, `rush batch run` and `rush queue run` refuse and
+  name the command to use. So does a worktree hook in `rush worktree commit`
+  and `rush worktree sync`.
+- Other commands start without them and print a warning.
+
+```bash
+rush trust                        # review and allow, on a terminal
+rush trust --yes --cwd ./project  # in scripts, after you reviewed the files
+```
+
+While settings are locked (see [Protecting settings](#protecting-settings)),
+allowing needs the settings password: `rush trust --password <password>`, with
+or without `--yes`, and `rush` / `rush web --password <password>` for the
+question they ask. Without it they start without the commands. MCP servers the
+web UI adds under a lock run in that process but are not recorded.
+
+Consent is stored per project in the global data directory
+(`project-consent.json`); linked git worktrees share their main checkout's. A
+new or changed command needs it again. It covers the command as written, not
+the scripts that command starts. Programs that embed Rush through the Go SDK
+are not gated.
+
+A project's `.env` never sets variables that choose configuration locations or
+the network path, or that make `git`, a shell, Node, Python, the dynamic loader
+and similar programs run code; Rush prints the names it ignored.
 
 ```ktav
 mcp: {
@@ -1997,9 +2088,10 @@ in the root of your project or in subdirectories.
 
 ### Allowing Tools
 
-By default, Rush will ask you for permission before running tool calls. If
-you'd like, you can allow tools to be executed without prompting you for
-permissions. Use this with care.
+The web UI has no permission dialog: like `rush run`, it approves every tool
+call of its sessions without asking (an access token may forbid this).
+`allowed_tools` lists the tools that are approved without a prompt wherever a
+session does ask. Use this with care.
 
 ```ktav
 permissions: {
@@ -2013,12 +2105,28 @@ permissions: {
 }
 ```
 
+The global config is a floor: when it sets `allowed_tools`, or
+`run.restrict: true`, a project config cannot extend the allowed lists or turn
+the restriction off. A project may only tighten it.
+
+`options.allow_private_network_fetch` is read from the global config only.
+
+A project file that enables a disabled MCP server while Rush is running takes
+effect after a restart too; enabling it in the web UI works at once.
+
+A command that appears or changes in a project file while Rush is running (a
+`$(...)` substitution, a hook, or an MCP server's `type`, `command`, `args` or
+`env`) is applied only after a restart. A server added in the web UI starts at
+once.
+
 ### Restricting `rush run`
 
 Non-interactive `rush run` invocations auto-approve every permission request
 by default (no human is on the keyboard). The `permissions.run` block flips
 that to deny-by-default so an unattended run can be scoped to a known-safe
-allowlist. Interactive sessions (TUI / web) are never affected.
+allowlist. Web sessions are not limited by it: they keep approving everything.
+In `rush batch run` and `rush batch resume` it limits the `agent` leaves and
+their sub-agents; the other leaves are your own commands and run as written.
 
 Set `permissions.run.restrict` to `true`, then list the non-bash tools
 (`allow_tools`, same `tool` / `tool:action` syntax as `allowed_tools`) and
@@ -2050,10 +2158,15 @@ permissions: {
   `"ls && rm -rf /"`.
 - `exact:cmd` — whole-string equality after trimming whitespace; same
   chaining guard.
-- `glob:pat` — `filepath.Match` against the raw command string. No chaining
-  guard (explicit user wildcard).
-- `regex:pat` — regexp match against the raw command string. No chaining
-  guard (explicit user pattern).
+- `glob:pat` — `*` matches any run of characters (`/` included), `?` one
+  character; the pattern covers the whole command. Same chaining guard.
+- `regex:pat` — regexp match against the command string. A chained command
+  (or one with escapes or brace expansion) is approved only when the match
+  covers all of it, so `regex:^go (test|build)` approves `go test ./...` but
+  not `go test; rm -rf /`.
+
+A command is approved only when it runs in the run's working directory: a
+`working_dir` that points anywhere else, a subfolder included, is denied.
 
 `allow_tools` entries for `"bash"` / `"bash:execute"` are intentionally
 ignored by the run gate — bash is governed solely by `allow_bash`, so an
@@ -2061,6 +2174,17 @@ operator can't accidentally authorise arbitrary shell commands by listing
 the tool name. To bypass the gate for bash wholesale, use the global
 `permissions.allowed_tools` (which is checked before the gate); otherwise
 leave `bash` out of `allowed_tools` and use `run.allow_bash`.
+
+CLI models run their own shell and file tools, which these lists cannot see.
+A restricted run, one with `write_paths` / `write_deny_paths` / `--write-scope`,
+or an API run with an `ask` or `readonly` token therefore refuses `codex`,
+`gemini` and `qwen` models before starting them. `claude` CLI models then skip
+the MCP servers of their own settings, and, except for a write scope alone,
+run without their built-in tools.
+
+`agentic_fetch` runs its helper auto-approved over untrusted web content, so it
+refuses `codex`, `gemini` and `qwen` as the helper's model: the `fast` role, or
+a web session's worker override.
 
 There are no CLI flags for this: the former `rush run` permission flags
 (`--restrict-run`, `--allow-bash`, `--allow-tool`) were removed, so the
@@ -2156,36 +2280,21 @@ git clone https://github.com/anthropics/skills.git _temp
 mv _temp/skills/* . ; rm -r -force _temp
 ```
 
-#### User-Invocable Skills
+#### Hiding a Skill from the Model
 
-Skills can be made invocable as commands from the commands palette (Ctrl+P). Add `user-invocable: true` to the skill's YAML frontmatter:
-
-```yaml
----
-name: my-skill
-description: A skill that can be invoked as a command.
-user-invocable: true
----
-```
-
-User-invocable skills appear in the commands palette with a `user:` or `project:` prefix:
-- Skills from global directories show as `user:skill-name`
-- Skills from project directories show as `project:skill-name`
-
-When invoked, the skill's instructions are loaded into the conversation context.
-
-To prevent the model from auto-triggering a skill (while still allowing user invocation), add `disable-model-invocation: true`:
+Add `disable-model-invocation: true` to the skill's YAML frontmatter to keep it
+out of the model's available skills list:
 
 ```yaml
 ---
 name: my-skill
-description: Only invocable by users, not the model.
-user-invocable: true
+description: Not offered to the model.
 disable-model-invocation: true
 ---
 ```
 
-Skills with `disable-model-invocation` won't appear in the model's available skills list but can still be invoked manually by users.
+The `user-invocable` frontmatter key is still parsed but has no effect: there
+is no command palette that invokes skills.
 
 ### Desktop notifications
 
@@ -2552,6 +2661,17 @@ options: {
 }
 ```
 
+`rush logs prune` empties the log and deletes hang dumps older than 7 days.
+
+Environment variables for diagnosis and limits:
+
+| Variable | Effect |
+|---|---|
+| `RUSH_LOG_HTTP_BODIES=1` | With `--debug`, also logs HTTP request and response bodies (known secret fields are redacted; prompts and file contents are not) |
+| `RUSH_CLIPROVIDER_LOG_RAW_PROMPT=1` | Logs CLI provider arguments unredacted, prompts included |
+| `RUSH_MAX_BACKGROUND_JOBS` | Concurrent background jobs per process (default 50) |
+| `RUSH_BIN_CACHE` | Directory where the npm wrapper caches the binary |
+
 ## Provider Auto-Updates
 
 By default, Rush automatically checks for the latest and greatest list of
@@ -2595,7 +2715,7 @@ rush providers list
 rush providers list --grep zai
 
 # Emit JSON for further processing
-rush providers list --json | jq '.[] | select(.type=="openai")'
+rush providers list --json | jq 'select(.type=="openai")'
 ```
 
 Output shows ID, name, type, status (enabled/disabled), model count, and (masked) API key.
@@ -2632,7 +2752,7 @@ rush providers add local-llm --name "Local LLM" --type openai-compat \
 
 # Add but don't enable
 rush providers add myProvider --name "My Provider" --type openai \
-  --api-key $KEY --no-enable
+  --api-key $KEY --enable=false
 ```
 
 ### Peak-hours refusal window and message
@@ -2670,11 +2790,8 @@ Notes:
 ### Remove a provider
 
 ```bash
-# Remove a provider with confirmation
+# Remove a provider entry (alias of `unset`; no confirmation prompt)
 rush providers remove openai
-
-# Remove without prompting (required in non-interactive mode)
-rush providers remove openai --yes
 ```
 
 ### Update provider models
@@ -2721,9 +2838,9 @@ rush update-providers --help
 ## Metrics
 
 In this fork the telemetry client is never initialized, so **no usage metrics are collected or
-sent**. The device hash survives only as an `x-rush-id` header on Codex
-Responses WebSocket requests. The `disable_metrics` key still exists in the
-config schema but nothing reads it.
+sent**. Requests to the Hyper provider carry an `x-rush-id` header, which is
+empty because no device ID is ever computed. The `disable_metrics` key still
+exists in the config schema but nothing reads it.
 
 ## Q&A
 

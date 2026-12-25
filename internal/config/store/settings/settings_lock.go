@@ -367,6 +367,20 @@ func (s *Store) LockSettings(scope Scope, password string) error {
 	}
 	path = slots.WriteTargetSlot(path)
 	refusedBy := ""
+	// The first lock accepts the other document as it is now: edits made while
+	// unlocked leave its signature stale. Signed before the lock exists, so no
+	// reload sees it unsigned.
+	if !s.AnyLockExists() {
+		stale := func(data []byte) bool { return cfgmodel.SectionsIntegrityOf(data, false) != nil }
+		for _, other := range []string{s.port.GlobalDataPath(), s.workspacePath()} {
+			if sameDocument(other, path) {
+				continue
+			}
+			if err := s.sealDocument(other, stale); err != nil {
+				return err
+			}
+		}
+	}
 	err = s.writeSettingsLockRaw(path, func(data []byte) (string, error) {
 		if err := s.checkExternalSettingsSources(path, data); err != nil {
 			return "", err
@@ -375,7 +389,11 @@ func (s *Store) LockSettings(scope Scope, password string) error {
 		if err != nil {
 			return "", err
 		}
-		return cfgmodel.ApplyModelsIntegrity(string(written))
+		signed, err := cfgmodel.ApplyModelsIntegrity(string(written))
+		if err != nil {
+			return "", err
+		}
+		return cfgmodel.ApplySectionsIntegrity(signed)
 	})
 	s.emitLockEvent(scope, path, err, refusedBy)
 	return err

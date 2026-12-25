@@ -110,6 +110,8 @@ func Execute() {
 	// config/path resolution anywhere in the command tree.
 	cmdkit.ApplyGlobalDir(globalDirFlagFromArgs(os.Args[1:]))
 	journal.JournalExecutionStarted()
+	// Project config commands run only with the operator's consent.
+	config.SetProjectConsentRequired(true)
 	// Every subcommand is registered by now (NewRootCmd has built the tree).
 	root := NewRootCmd()
 	guardUnknownSubcommands(root)
@@ -336,7 +338,7 @@ stuck holders, and waiters. Read-only: it never modifies a lock.`,
 					fmt.Fprintf(cmd.OutOrStdout(), "  QUARANTINED stuck pid=%d checkout=%s command=%s\n%s\n", h.PID, h.Checkout, h.Command, h.Snapshot)
 				}
 				for _, w := range entry.Waiters {
-					fmt.Fprintf(cmd.OutOrStdout(), "  waiter pid=%d age=%s since=%s command=%s\\n", w.PID, time.Since(w.Since).Round(time.Second), w.Since.Format(time.RFC3339), w.Command)
+					fmt.Fprintf(cmd.OutOrStdout(), "  waiter pid=%d age=%s since=%s command=%s\n", w.PID, time.Since(w.Since).Round(time.Second), w.Since.Format(time.RFC3339), w.Command)
 				}
 			}
 			return nil

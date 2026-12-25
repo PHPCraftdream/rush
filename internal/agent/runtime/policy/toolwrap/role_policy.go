@@ -271,6 +271,8 @@ func policyLeafExecution(tool fantasy.AgentTool) (fantasy.AgentTool, []string) {
 	// An armed tool enters the batch authority again: the leaf is what it arms.
 	case *BatchIngressTool:
 		return policyLeafExecution(t.AgentTool)
+	case *PrivateFetchIngressTool:
+		return policyLeafExecution(t.AgentTool)
 	case roleGuardTool:
 		leaf, layers := policyLeafExecution(t.AgentTool)
 		t.AgentTool = leaf
@@ -313,7 +315,8 @@ func policyLeafExecution(tool fantasy.AgentTool) (fantasy.AgentTool, []string) {
 // DecoratePolicyTools preserves hook-before-restricted execution and child
 // hook omission. Permissions, scope and agentguard remain in the same tools.
 func DecoratePolicyTools(tools []fantasy.AgentTool, authorizer permission.RestrictedRunAuthorizer, runner *hooks.Runner, child bool) []fantasy.AgentTool {
-	return wrapToolsWithHooks(wrapToolsWithRestrictedRun(wrapToolsWithWriteScope(tools), authorizer), runner, child)
+	guard, _ := authorizer.(permission.ConfigWriteGuard)
+	return wrapToolsWithHooks(wrapToolsWithRestrictedRun(wrapToolsWithWriteScope(tools, guard), authorizer), runner, child)
 }
 
 func DecorateSessionTools(tools []fantasy.AgentTool, authorizer permission.RestrictedRunAuthorizer) []fantasy.AgentTool {

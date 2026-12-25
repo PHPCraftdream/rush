@@ -287,3 +287,42 @@ func TestOutFilesPumpSurvivesAFailedWrite(t *testing.T) {
 	<-done
 	require.Error(t, o.errWriteErr)
 }
+
+// Breaks when pump writes the original stream before the file: with a stalled
+// console the output never reaches --out and the empty-stdout envelope
+// replaces it. Not parallel: it swaps os.Stdout.
+func TestOutFilesStalledConsoleKeepsOutput(t *testing.T) {
+	console, consoleW, err := os.Pipe()
+	require.NoError(t, err)
+	// Nobody reads the console, so this fills it and holds its write lock.
+	stuffed := make(chan struct{})
+	go func() {
+		defer close(stuffed)
+		_, _ = consoleW.Write(make([]byte, 4<<20))
+	}()
+	previous := os.Stdout
+	os.Stdout = consoleW
+	t.Cleanup(func() {
+		os.Stdout = previous
+		_ = console.Close()
+		<-stuffed
+		_ = consoleW.Close()
+	})
+	time.Sleep(200 * time.Millisecond)
+
+	out := filepath.Join(t.TempDir(), "run.out")
+	o := &OutFiles{outPath: out}
+	require.NoError(t, o.Start())
+	_, err = os.Stdout.WriteString("answer\n")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		b, readErr := os.ReadFile(out)
+		return readErr == nil && string(b) == "answer\n"
+	}, 10*time.Second, 20*time.Millisecond)
+
+	o.Finish("s", "end_turn", 0, true)
+
+	b, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Equal(t, "answer\n", string(b))
+}

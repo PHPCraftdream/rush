@@ -54,6 +54,13 @@ type storeSnapshot struct {
 	snapshots          map[string]docread.FileSnapshot
 	workspacePath      string // .rush/rush.json (recomputed on every reload)
 	overrides          RuntimeOverrides
+	// projectDocs are the project documents this generation was built from.
+	projectDocs map[string]any
+	// unsignedSections are the providers/mcp blocks, per file, of the files
+	// Rush does not sign.
+	unsignedSections map[string]map[string]any
+	// mcpOff names the MCP servers last seen disabled.
+	mcpOff map[string]bool
 
 	// generation is a monotonically increasing counter assigned at publish
 	// time (see ConfigStore.publishLocked). It exists so a long-running
@@ -109,6 +116,7 @@ type ConfigStore struct {
 	// source (flag/config) picked it: shared-from-linked is defined by
 	// the directory (SD-D #1143). The zero value stays home.
 	sharedDataDir  bool
+	debug          bool   // --debug, reapplied by reloads
 	globalDataPath string // ~/.local/share/rush/rush.json
 	// modelsIntegrity records the one-time startup check result. Written
 	// once during Load; never recomputed by reload.
@@ -116,6 +124,14 @@ type ConfigStore struct {
 	workingDirOwnerOnce sync.Once
 	workingDirOwner     int
 	workingDirOwnerErr  error
+	// substAllowed holds the project commands present at Load or written by an
+	// operator since; guarded by trustMu, nil for stores not built by Load.
+	substAllowed map[string]struct{}
+	trustMu      sync.RWMutex
+	// strict is the consent gate as it was at construction; approved is set
+	// only on a ConsentScreen's store.
+	strict   bool
+	approved map[string]struct{}
 	// systemConfigPathOverride is a white-box test seam for platforms such as
 	// Windows that have no native system config path.
 	systemConfigPathOverride string
@@ -323,6 +339,10 @@ type InitialSnapshot struct {
 	// the caller; publish re-verifies them against initialLoadFingerprints.
 	ConfigPaths   []string
 	ExternalPaths []string
+	// Debug is the --debug flag, kept for reloads; read from the NewStore seed.
+	Debug bool
+	// Documents are the parsed config and .mcp.json inputs.
+	Documents []stableConfigDocument
 }
 
 // NewStore constructs a ConfigStore with its construction-time identity —
@@ -337,6 +357,7 @@ type InitialSnapshot struct {
 // placeholder publish needs no synchronization.
 func NewStore(workingDir, globalDataPath string, dataDirSource DataDirSource, sharedDataDir bool, cliModels func() []catalog.LocalCLIModel, discoveryProviders map[string]bool, seed *InitialSnapshot) *ConfigStore {
 	s := &ConfigStore{
+		strict:             ProjectConsentRequired(),
 		workingDir:         workingDir,
 		globalDataPath:     globalDataPath,
 		dataDirSource:      dataDirSource,
@@ -348,6 +369,7 @@ func NewStore(workingDir, globalDataPath string, dataDirSource DataDirSource, sh
 	s.mcp = s.mcpStore()
 	s.oauthCred = s.oauthCredStore()
 	if seed != nil {
+		s.debug = seed.Debug
 		s.snap.Store(&storeSnapshot{
 			config:           seed.Config,
 			mcpRevisions:     seed.MCPRevisions,
@@ -422,6 +444,8 @@ func (s *ConfigStore) publishInitialSnapshot(initial *InitialSnapshot) error {
 		trackedConfigPaths:  trackedPaths,
 		snapshots:           snapshots,
 		workspacePath:       initial.WorkspacePath,
+		projectDocs:         s.startSubstitutions(initial.Documents),
+		unsignedSections:    s.startUnsignedSections(initial.Documents, initial.WorkspacePath),
 		generation:          1,
 	})
 	return nil
@@ -477,10 +501,11 @@ func (s *ConfigStore) DataDirSource() DataDirSource {
 	return s.dataDirSource
 }
 
-// WorkspaceHome is the store-scoped form of config.WorkspaceHome: the
-// process owns its own data directory unless Load resolved the shared
-// directory of a linked worktree, by redirection or by an explicit
-// flag/config value pointing at it.
+// WorkspaceHome reports whether this store's client owns its own data
+// directory: false only when Load resolved the shared directory of a linked
+// worktree, by redirection or by an explicit flag/config value pointing at it
+// (WS-1: legacy unbound session rows belong to home clients only). Reload
+// never changes it (WS-3).
 func (s *ConfigStore) WorkspaceHome() bool {
 	return !(s.sharedDataDir || s.DataDirSource() == DataDirSourceShared)
 }

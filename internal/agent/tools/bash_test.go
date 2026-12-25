@@ -558,7 +558,7 @@ func TestBashToolRoutesLockWrapExitCode(t *testing.T) {
 	sentinel := filepath.Join(checkout, "sentinel")
 
 	pattern := "exact:" + command
-	wrap, lockName := lockwrap.Decision([]string{pattern}, command, false, false)
+	wrap, lockName := lockwrap.Decision([]string{pattern}, command, false)
 	require.True(t, wrap, "pattern must match the command")
 	nameSum := sha256.Sum256([]byte(lockName))
 	expectedName := hex.EncodeToString(nameSum[:])

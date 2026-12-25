@@ -20,12 +20,15 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/callbeat"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/retrycls"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
 	"github.com/PHPCraftdream/rush/internal/session"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
@@ -643,4 +646,57 @@ func UnknownFinish(steps []fantasy.StepResult, provider, model string) (reason m
 	}
 	title, details = retrycls.IncompleteStreamFinishText(provider, model)
 	return message.FinishReasonError, title, details
+}
+
+// AbandonedStepPort is the accounting the host shares with finished steps.
+type AbandonedStepPort interface {
+	UpdateSessionUsage(model agentcall.Model, sess *coresession.Session, u fantasy.Usage, overrideCost *float64) float64
+	RecordMessageUsage(ctx context.Context, sessionID, messageID string, model agentcall.Model, u fantasy.Usage, costDelta float64, estimated bool)
+}
+
+// AccountAbandonedStep charges a step the provider streamed but never finished
+// (cancel, stall, cut tool arguments): no usage arrives, so it is estimated.
+// A step that already has stored usage, or produced no output, is left alone.
+// It returns the tokens charged.
+func AccountAbandonedStep(
+	ctx context.Context, host AbandonedStepPort, messages message.Service, sessions coresession.Service,
+	model agentcall.Model, sent []fantasy.Message, step message.Message,
+) int64 {
+	var content fantasy.ResponseContent
+	if text := step.FullText(); text != "" {
+		content = append(content, fantasy.TextContent{Text: text})
+	}
+	if text := step.FullReasoningText(); text != "" {
+		content = append(content, fantasy.ReasoningContent{Text: text})
+	}
+	for _, call := range step.ToolCalls() {
+		content = append(content, fantasy.ToolCallContent{ToolCallID: call.ID, ToolName: call.Name, Input: call.Input})
+	}
+	if len(content) == 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	stored, err := messages.Get(ctx, step.SessionID, step.ID)
+	if err != nil || stored.Usage != nil {
+		return 0
+	}
+	usage, estimated := usagepolicy.FallbackStepUsage(sent, fantasy.StepResult{Response: fantasy.Response{Content: content}}, provauth.ApproxTokenCount)
+	if !estimated {
+		return 0
+	}
+	snapshot, err := sessions.Get(ctx, step.SessionID)
+	if err != nil {
+		slog.Warn("agent: abandoned step not accounted", "session_id", step.SessionID, "err", err)
+		return 0
+	}
+	cost := host.UpdateSessionUsage(model, &snapshot, usage, nil)
+	callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), usage, cost)
+	if cost != 0 {
+		if _, err := sessions.IncrementCost(ctx, step.SessionID, cost); err != nil {
+			slog.Warn("agent: abandoned step cost not stored", "session_id", step.SessionID, "err", err)
+		}
+	}
+	host.RecordMessageUsage(ctx, step.SessionID, step.ID, model, usage, cost, true)
+	return provauth.AddStepUsageTokens(0, usage)
 }

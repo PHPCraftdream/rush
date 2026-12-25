@@ -258,6 +258,20 @@ func TestModelsIntegrityCmd_ModelsStateWarns(t *testing.T) {
 	assert.NotContains(t, cleanPayload, "edited_directly")
 }
 
+func TestModelsIntegrityCmd_ProvidersOnlyNotReportedAsModels(t *testing.T) {
+	fixture := newModelsCLIFixture(t)
+	seed := `{"providers":{"zai":{"api_key":"test-zai-key"}},"sync_rev":"` + config.HashPassword("pw") + `","cache_tag":"0000"}`
+	require.NoError(t, os.WriteFile(filepath.Join(fixture.globalData, "rush.json"), []byte(seed), 0o600))
+
+	state := runModelsCLI(t, fixture, false, "models", "state", "--json")
+	require.Equal(t, 0, state.ExitCode, state.Stderr)
+	assert.Contains(t, state.Stderr, "warning: the provider or MCP settings were changed outside rush")
+	assert.NotContains(t, state.Stderr, "warning: the model settings were changed")
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(state.Stdout), &payload))
+	assert.NotContains(t, payload, "edited_directly")
+}
+
 func TestModelsIntegrityCmd_ModelsUseRepairs(t *testing.T) {
 	fixture := newModelsCLIFixture(t)
 	globalPath := seedTamperedModelsCLI(t, fixture)

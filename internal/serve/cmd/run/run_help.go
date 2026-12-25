@@ -13,9 +13,8 @@ const runLongHelp = `Run a single prompt in non-interactive mode and exit.
   invoking user has permission. There is no per-tool confirmation. Use
   ` + "`rush run`" + ` only in workspaces you can afford to lose; if you need
   real isolation, wrap the invocation in an OS-level sandbox (Sandboxie
-  Plus, Windows Sandbox, WSL2 + landlock, Docker, etc.). Interactive
-  sessions (TUI / web) keep the normal permission flow — this WARNING
-  applies only to ` + "`rush run`" + `.
+  Plus, Windows Sandbox, WSL2 + landlock, Docker, etc.). The web UI does
+  not ask either: it approves every tool call of its sessions.
 
 == Roles and models ==
 Flags: --role, --model, --fast-model, --effort
@@ -71,7 +70,9 @@ configured (--role <exact name>):
                       read_delegation_transcript and the fs_* read tools; no
                       write, no shell, no sub-agents, no network, no
                       questions), so a reviewer pass can never mutate the
-                      workspace it audits, and it is bounded by a 60-minute
+                      workspace it audits. A reviewer on a CLI model must be a
+                      claude one: codex, gemini and qwen are refused, because
+                      their own shell cannot be turned off. The pass is bounded by a 60-minute
                       hang-guard on top of the run's own --timeout. An error
                       in the review turn does not change the run's outcome:
                       the executor's answer and its exit code are kept. Runs
@@ -80,7 +81,7 @@ configured (--role <exact name>):
                       invocation is never extended. Unconfigure the reviewer
                       to disable the pass.
 worker/reviewer are configured with "rush models use <smart> <fast>
---worker <model> --reviewer <model>" (or the web UI / rush.json's
+--worker <model> --reviewer <model>" (or the web UI / rush.ktav's
 models.worker / models.reviewer directly). The actual model id behind
 each role comes from "rush models show"; --model overrides it for one
 invocation. Append @low, @medium, or @high to --model or --fast-model to
@@ -351,8 +352,8 @@ a --max-cost/--max-tokens exit), "incomplete_stream" (provider stream ended
 without a finish reason and stayed incomplete after its retries),
 "runaway_tool_input" (degenerate tool-call arguments, twice in one turn),
 "timeout" (--timeout or the default 6h cap),
-or "canceled" (Ctrl-C, caller cancellation, "sessions cancel"; an early
-cancel can leave the older spelling "cancelled"). It is empty while a run is in progress
+or "canceled" (Ctrl-C, caller cancellation, "sessions cancel"; sessions
+recorded by older versions may say "cancelled"). It is empty while a run is in progress
 and appears in "sessions show" and "sessions list --json" (ended_reason).
 
 Time limits (usually leave both alone): --timeout bounds the WHOLE run's total
@@ -471,9 +472,17 @@ permissions.run.write_paths, permissions.run.write_deny_paths
                         uncommitted changes before the run started is
                         refused and left untouched.
 
-  Config equivalent (rush.json):
-    "permissions": { "run": { "write_paths": ["crates/server/**"],
-      "write_deny_paths": ["crates/server/gen/**"] } }
+  Config equivalent (rush.ktav; rush.json is ignored once rush.ktav exists):
+    permissions: {
+      run: {
+        write_paths: [
+          crates/server/**
+        ]
+        write_deny_paths: [
+          crates/server/gen/**
+        ]
+      }
+    }
   CLI flags are merged with the config lists.
 
   Layer 1 — file-writing tools refuse BEFORE writing: edit, multiedit,
@@ -549,12 +558,12 @@ set with no prompting. This is fast but irreversible — only run
 "rush run"" in a workspace whose contents you can afford to lose, and
 prefer --cwd /some/sandbox-or-temp-dir for one-shot scripts.
 
-Restricted-run allowlist (scoped permissions, configured in rush.json):
+Restricted-run allowlist (scoped permissions, configured in rush.ktav):
   permissions.run          flip from auto-approve-everything to
                            deny-by-default: only allowlist matches are
                            approved, everything else is denied cleanly.
                            Arm it with permissions.run.restrict=true in
-                           rush.json. There are no CLI flags for this —
+                           rush.ktav. There are no CLI flags for this —
                            per-run permission flags were removed, and
                            further run-permission management is planned
                            through roles, not the command line.
@@ -569,22 +578,33 @@ Restricted-run allowlist (scoped permissions, configured in rush.json):
                                          'git diff HEAD~1' but refuses
                                          'ls && rm -rf /')
                              exact:cmd   whole-string equality
-                             glob:pat    filepath.Match glob
-                             regex:pat   regexp on the command
+                             glob:pat    * any characters, ? one;
+                                         covers the whole command
+                             regex:pat   regexp on the command; a
+                                         chained command must be
+                                         covered whole
+                           A command is approved only in the run's
+                           working directory, not under another
+                           working_dir.
 
-  Config equivalent (rush.json):
-    "permissions": {
-      "run": {
-        "restrict": true,
-        "allow_tools": ["view"],
-        "allow_bash": ["git diff", "glob:ls *"]
+  Config equivalent (rush.ktav):
+    permissions: {
+      run: {
+        restrict: true
+        allow_tools: [
+          view
+        ]
+        allow_bash: [
+          git diff
+          glob:ls *
+        ]
       }
     }
   Precedence: permissions.allowed_tools is a global bypass that still
   wins over both lists (it is checked before the gate). Listing 'bash'
   there approves EVERY bash command; for command-level control, leave
   allowed_tools empty for bash and use run.allow_bash.
-  Restricted mode never affects interactive TUI / web sessions.
+  Restricted mode never limits web sessions: they approve everything.
 
 Peak-hours override:
   --allow-peak-hours  bypass a provider's configured peak_hours refusal for
@@ -599,7 +619,7 @@ Peak-hours override:
                       instruction is violating the operator's intent.
 
 MCP servers: by default only servers with mcp.<id>.enabled_in_cli=true
-in rush.json are started for "rush run"" (and every other non-web CLI
+in rush.ktav are started for "rush run"" (and every other non-web CLI
 subcommand) — most MCP servers add nothing to an unattended agent while
 still paying real startup cost (a stdio server spawns its own child
 process every invocation). Interactive "rush"" (the web UI) is
@@ -610,10 +630,11 @@ unaffected and always starts every non-disabled server.
 
 == Exit codes ==
   0    success (including any reviewer verdict other than "fail")
-  1    run error, usage/input refusal, budget refusal, or a timeout exit
-       (a process still alive 60s past a --timeout deadline is force-killed
-       with 124)
+  1    run error, usage/input refusal, budget refusal, exit_reason
+       invalid_json (--format json not met), or a timeout exit (a process
+       still alive 60s past a --timeout deadline is force-killed with 124)
   3    --fail-on-review and the (last attempt's) reviewer verdict is "fail"
+  70   batch runtime fault (a batch record could not be written)
   75   stop refusal (before run setup)
   124  process force-killed after the --timeout grace period
 `
@@ -722,11 +743,10 @@ rush run --role reviewer --session "pr-42-review" "review this diff"
 rush run --role smart --json --agents with-agents --aggregation concat \
           --session "flat-audit" < /tmp/p.txt > /tmp/audit.json
 
-# Scope an unattended CI run via rush.json (there are no CLI flags for
-# this): "permissions": { "run": { "restrict": true, "allow_tools":
-# ["view"], "allow_bash": ["git diff", "glob:go *"] } } — only view and
-# the listed bash commands are approved; the rest is denied cleanly
-# (no UI to hang on).
+# Scope an unattended CI run via rush.ktav (there are no CLI flags for
+# this): permissions.run with restrict: true plus allow_tools and
+# allow_bash (see "Restricted-run allowlist" above) — only listed tools and
+# bash commands are approved; the rest is denied cleanly (no UI to hang on).
 rush run --role fast --session "ci-123" "summarize the diff"
 
 # Rarely needed: a run has no --timeout deadline by default (--idle-timeout ends

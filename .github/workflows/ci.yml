@@ -205,6 +205,15 @@ jobs:
       - name: self-test file-size-900 guard
         if: runner.os == 'Linux'
         run: bash .githooks/check_file_size_900_selftest.sh
+      - name: self-test pre-push package list
+        if: runner.os == 'Linux'
+        run: bash .githooks/check_list_test_packages.sh
+      - name: self-test pre-push retry flags
+        if: runner.os == 'Linux'
+        run: bash .githooks/check_run_test_segment_retry_flags.sh
+      - name: self-test fast pre-push hook
+        if: runner.os == 'Linux'
+        run: bash .githooks/check_pre_push_fast_selftest.sh
       - name: internal layer direction (ratchet exceptions)
         if: runner.os == 'Linux' && needs.plan.outputs.heavy_allowed == 'true'
         run: bash .githooks/check_layers.sh
@@ -240,6 +249,17 @@ jobs:
       - name: go vet ./...
         if: runner.os == 'Linux' && needs.plan.outputs.heavy_allowed == 'true'
         run: go vet ./...
+      # No macOS runners: compile what the release builds (CGO off).
+      - name: macOS cross-compile and vet (darwin amd64, arm64)
+        if: runner.os == 'Linux' && needs.plan.outputs.heavy_allowed == 'true'
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            GOOS=darwin GOARCH="$arch" go build ./...
+            GOOS=darwin GOARCH="$arch" go vet ./...
+          done
       # the former lint workflow lint matrix, retained on Ubuntu.
       - name: golangci-lint (Ubuntu)
         if: needs.plan.outputs.heavy_allowed == 'true'
@@ -294,6 +314,9 @@ jobs:
       - run: git config --global core.autocrlf input
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
+      - name: self-test run_capped wrapper
+        if: runner.os == 'Windows'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .githooks/run_capped.ps1 -SelfTest
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -352,7 +375,6 @@ jobs:
       windows_needed: ${{ needs.plan.outputs.windows_needed == 'true' }}
       agent_selected: ${{ needs.plan.outputs.agent_selected == 'true' }}
       race_needed: ${{ needs.plan.outputs.race_needed == 'true' }}
-    secrets: inherit
   web:
     needs: plan
     if: (github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci') && needs.plan.outputs.heavy_allowed == 'true' && needs.plan.outputs.web_changed == 'true'
@@ -489,7 +511,6 @@ jobs:
       security_full: ${{ needs.plan.outputs.security_full == 'true' }}
       security_deps: ${{ needs.plan.outputs.security_deps == 'true' }}
       security_actions: ${{ needs.plan.outputs.security_actions == 'true' }}
-    secrets: inherit
   cancel-full-on-unlabel:
     if: github.event_name == 'pull_request' && github.event.action == 'unlabeled' && github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest

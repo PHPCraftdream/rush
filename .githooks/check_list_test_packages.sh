@@ -16,7 +16,8 @@ cleanup() {
 	fi
 }
 trap cleanup EXIT
-if ! mock_dir="$(mktemp -d)"; then
+# pwd turns a drive-letter path into one without a colon, which would split PATH.
+if ! mock_dir="$(mktemp -d)" || ! mock_dir="$(cd "$mock_dir" && pwd)"; then
 	exit 1
 fi
 # A "C:/..." form would split PATH at the colon.

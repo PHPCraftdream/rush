@@ -1,0 +1,684 @@
+// Project config is writable by the agent: this file keeps a reload from
+// running its new commands (substitutions, hooks and MCP servers) and names the
+// files that hold config.
+
+package cfgstore
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
+	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/home"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
+)
+
+// globalConfigFile reports whether path is outside the project's trust level.
+func (s *ConfigStore) globalConfigFile(path string) bool {
+	for _, slot := range []string{datadir.GlobalConfig(), datadir.GlobalConfigData(), datadir.SystemConfigSlot(), s.globalDataPath} {
+		if slot != "" && docread.MatchesLogicalSlot(path, slot) {
+			return true
+		}
+	}
+	return docread.NormalizeReloadPath(path) == docread.NormalizeReloadPath(filepath.Join(home.Dir(), ".claude", ".mcp.json"))
+}
+
+// substitutionHold screens one generation of project documents.
+type substitutionHold struct {
+	store *ConfigStore
+	prev  map[string]any // accepted documents of the previous generation
+	next  map[string]any
+	quiet bool            // the reload already warns
+	seen  map[string]bool // consent warnings already logged
+	// providersWithheld: a provider setting was refused.
+	providersWithheld bool
+	// The providers/mcp blocks of unsigned files, per file: the previous
+	// generation's, and the one being built (nil: not tracked). Under a
+	// settings lock (locked) the previous ones stay.
+	prevSections  map[string]map[string]any
+	sections      map[string]map[string]any
+	locked        bool
+	workspacePath string // signed, so not tracked
+}
+
+// newReloadHold screens a reload of the generation prev.
+func (s *ConfigStore) newReloadHold(prev *storeSnapshot) *substitutionHold {
+	h := s.newSubstitutionHold(prev.projectDocs)
+	// A store not built by Load has no start-up state to compare with.
+	if s.substAllowed == nil {
+		return h
+	}
+	h.prevSections = prev.unsignedSections
+	h.sections = map[string]map[string]any{}
+	h.locked = s.settings.AnyLockExists()
+	h.workspacePath = prev.workspacePath
+	return h
+}
+
+// startUnsignedSections records what the unsigned files held at start-up.
+func (s *ConfigStore) startUnsignedSections(docs []stableConfigDocument, workspacePath string) map[string]map[string]any {
+	h := &substitutionHold{store: s, sections: map[string]map[string]any{}, workspacePath: workspacePath}
+	for _, doc := range docs {
+		h.holdSections(&doc)
+	}
+	return h.sections
+}
+
+// signedSettings reports a file whose providers/mcp blocks carry a signature.
+func (s *ConfigStore) signedSettings(path, workspacePath string) bool {
+	for _, slot := range []string{s.globalDataPath, workspacePath} {
+		if slot == "" {
+			continue
+		}
+		canonical := docread.NormalizeReloadPath(slot)
+		if docread.NormalizeReloadPath(path) == canonical || docread.MatchesLogicalSlot(path, canonical) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdSections keeps, under a settings lock, the providers and MCP blocks of a
+// file Rush does not sign as they were: a change to them is a direct edit.
+func (h *substitutionHold) holdSections(doc *stableConfigDocument) {
+	if h.sections == nil || h.store.signedSettings(doc.Path, h.workspacePath) {
+		return
+	}
+	root := map[string]any{}
+	if doc.Present && len(doc.Data) > 0 {
+		decoded, ok := decodeDocument(doc.Data)
+		object, isObject := decoded.(map[string]any)
+		if !ok || !isObject {
+			return
+		}
+		root = object
+	}
+	current := map[string]any{}
+	for key, value := range root {
+		// The loader matches field names case-insensitively.
+		if strings.EqualFold(key, "providers") || isServerEntry([]string{key, ""}) {
+			current[key] = value
+		}
+	}
+	slot := docread.LegacySlotOf(docread.NormalizeReloadPath(doc.Path))
+	if previous := h.prevSections[slot]; h.locked && !maps.EqualFunc(current, previous, reflect.DeepEqual) {
+		slog.Warn("Settings are locked: changed providers or MCP servers are not applied; restart rush to apply them", "path", doc.Path)
+		maps.DeleteFunc(root, func(key string, _ any) bool { _, ok := current[key]; return ok })
+		maps.Copy(root, previous)
+		encoded, err := json.Marshal(root)
+		if err != nil {
+			encoded = []byte("{}")
+		}
+		// A removed file keeps contributing its blocks.
+		doc.Data, doc.Present = encoded, true
+		current = previous
+	}
+	if len(current) > 0 {
+		h.sections[slot] = current
+	}
+}
+
+func (s *ConfigStore) newSubstitutionHold(prev map[string]any) *substitutionHold {
+	return &substitutionHold{store: s, prev: prev, next: map[string]any{}}
+}
+
+// documents returns docs with every refused value restored or removed.
+func (h *substitutionHold) documents(docs []stableConfigDocument) []stableConfigDocument {
+	out := slices.Clone(docs)
+	for i := range out {
+		if out[i].Present {
+			out[i].Data = h.document(out[i].Path, out[i].Data)
+		}
+		h.holdSections(&out[i])
+	}
+	return out
+}
+
+func (h *substitutionHold) document(path string, data []byte) []byte {
+	// A store not built by Load has no start-up state to compare with.
+	if h.store.substAllowed == nil || h.store.globalConfigFile(path) {
+		return data
+	}
+	doc, ok := decodeDocument(data)
+	if !ok {
+		return data
+	}
+	slot := docread.LegacySlotOf(docread.NormalizeReloadPath(path))
+	screened, _ := h.screen(path, nil, doc, h.prev[slot])
+	h.next[slot] = screened
+	// Always re-encode: duplicate keys must not reach a later decoder.
+	encoded, err := json.Marshal(screened)
+	if err != nil {
+		return []byte("{}")
+	}
+	return encoded
+}
+
+// screen returns the value to use for cur; keep is false to drop it.
+func (h *substitutionHold) screen(file string, path []string, cur, prev any) (any, bool) {
+	switch v := cur.(type) {
+	case map[string]any:
+		prevMap, _ := prev.(map[string]any)
+		if isServerEntry(path) {
+			var keep bool
+			if v, keep = h.screenServer(file, path, v, prevMap); !keep {
+				return nil, false
+			}
+		}
+		out := make(map[string]any, len(v))
+		for k, child := range v {
+			if got, keep := h.screen(file, append(slices.Clip(path), k), child, prevMap[k]); keep {
+				out[k] = got
+			}
+		}
+		return out, true
+	case []any:
+		if h.store.strict && isWorktreeHooks(path) {
+			for _, child := range v {
+				if !h.store.trusted(worktreeHookKey(path, child)) {
+					h.warn(file, path)
+					old, ok := prev.([]any)
+					return old, ok
+				}
+			}
+			return v, true
+		}
+		out := make([]any, len(v))
+		elem := append(slices.Clip(path), "[]")
+		for i, child := range v {
+			if h.refuses(elem, child) {
+				// Positions shift, so the whole list stays as it was.
+				h.warn(file, path)
+				old, ok := prev.([]any)
+				return old, ok
+			}
+			out[i], _ = h.screen(file, elem, child, nil)
+		}
+		return out, true
+	case string:
+		if !h.refuses(path, v) {
+			return v, true
+		}
+		h.warn(file, path)
+		old, ok := prev.(string)
+		return old, ok
+	default:
+		return cur, true
+	}
+}
+
+// screenServer keeps a new or changed MCP server process out: the previous
+// process fields stay, and a server that had no previous entry is dropped.
+func (h *substitutionHold) screenServer(file string, path []string, cur, prev map[string]any) (map[string]any, bool) {
+	key, ok := serverKey(path[1], cur, h.store.strict)
+	if !ok || h.store.trusted(key) {
+		return cur, true
+	}
+	h.warn(file, path)
+	if prev == nil {
+		return nil, false
+	}
+	strict := h.store.strict
+	out := maps.Clone(cur)
+	maps.DeleteFunc(out, func(k string, _ any) bool { return isProcessField(k, strict) })
+	for k, v := range prev {
+		if isProcessField(k, strict) {
+			out[k] = v
+		}
+	}
+	return out, true
+}
+
+func isServerEntry(path []string) bool {
+	return len(path) == 2 && (strings.EqualFold(path[0], "mcp") || strings.EqualFold(path[0], "mcpServers"))
+}
+
+// isProcessField reports whether an MCP entry field decides what process runs,
+// or, under the consent gate, where the connection and its secrets go.
+func isProcessField(name string, strict bool) bool {
+	switch strings.ToLower(name) {
+	case "type", "command", "args", "env":
+		return true
+	case "url", "headers":
+		return strict
+	}
+	return false
+}
+
+// isWorktreeHooks reports whether path is a list of worktree hook commands.
+func isWorktreeHooks(path []string) bool {
+	return len(path) == 3 && strings.EqualFold(path[0], "options") && strings.EqualFold(path[1], "worktree") &&
+		(strings.EqualFold(path[2], "after_sync") || strings.EqualFold(path[2], "before_commit"))
+}
+
+func worktreeHookKey(path []string, hook any) string {
+	encoded, err := json.Marshal(hook)
+	if err != nil {
+		return ""
+	}
+	return "worktree\x00" + strings.ToLower(path[2]) + "\x00" + string(encoded)
+}
+
+// serverKey identifies the process an MCP entry asks for; ok is false when it
+// names no command, args or env (nor, when strict, url or headers).
+func serverKey(name string, entry map[string]any, strict bool) (key string, ok bool) {
+	fields := map[string]any{}
+	for k, v := range entry {
+		if !isProcessField(k, strict) || isEmptyJSON(v) {
+			continue
+		}
+		fields[k] = v
+		ok = ok || !strings.EqualFold(k, "type")
+	}
+	if !ok {
+		return "", false
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return "", true
+	}
+	return "server\x00" + name + "\x00" + string(encoded), true
+}
+
+func isEmptyJSON(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return v == ""
+	case []any:
+		return len(v) == 0
+	case map[string]any:
+		return len(v) == 0
+	}
+	return false
+}
+
+// refuses reports whether value holds a substitution that start-up did not.
+func (h *substitutionHold) refuses(path []string, value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for k, child := range v {
+			if h.refuses(append(slices.Clip(path), k), child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if h.refuses(append(slices.Clip(path), "[]"), child) {
+				return true
+			}
+		}
+	case string:
+		if isCommand(path, v, h.store.strict) {
+			return !h.store.trusted(substitutionKey(path, v))
+		}
+	}
+	return false
+}
+
+func (h *substitutionHold) warn(file string, path []string) {
+	if len(path) > 0 && strings.EqualFold(path[0], "providers") {
+		h.providersWithheld = true
+	}
+	if h.quiet {
+		return
+	}
+	if h.seen != nil {
+		field := strings.Join(path, ".")
+		if !h.seen[file+"\x00"+field] {
+			h.seen[file+"\x00"+field] = true
+			slog.Warn("Project command is not applied without consent; review it with `rush trust`",
+				"path", file, "field", field)
+		}
+		return
+	}
+	slog.Warn("New command in a project config file is not applied; restart rush to apply it",
+		"path", file, "field", strings.Join(path, "."))
+}
+
+// isSubstitution reports whether value at path would run a command: a hook's
+// command, or a substitution in a field the shell resolver expands.
+func isSubstitution(path []string, value string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	top := strings.ToLower(path[0])
+	if top == "hooks" {
+		return strings.EqualFold(path[len(path)-1], "command")
+	}
+	if !strings.ContainsAny(value, "$`") {
+		return false
+	}
+	switch top {
+	case "providers", "mcp", "mcpservers":
+	case "options":
+		if len(path) < 2 || !slices.Contains([]string{"context_paths", "global_context_paths", "skills_paths"}, strings.ToLower(path[1])) {
+			return false
+		}
+	default:
+		return false
+	}
+	return shell.HasCommandSubstitution(value)
+}
+
+// isCommand reports whether value needs trust: a command, or, under the consent
+// gate, a setting that sends a provider key elsewhere.
+func isCommand(path []string, value string, strict bool) bool {
+	return isSubstitution(path, value) || (strict && redirectsSecret(path, value))
+}
+
+// redirectsSecret reports whether value at path decides where a provider's key
+// goes, or reads an environment variable into a provider request.
+func redirectsSecret(path []string, value string) bool {
+	if value == "" || len(path) < 3 {
+		return false
+	}
+	if strings.EqualFold(path[0], "options") {
+		return strings.EqualFold(path[1], "network")
+	}
+	if !strings.EqualFold(path[0], "providers") {
+		return false
+	}
+	switch strings.ToLower(path[2]) {
+	case "base_url", "type", "network":
+		return true
+	case "api_key", "extra_headers":
+		return strings.ContainsAny(value, "$`")
+	}
+	return false
+}
+
+func substitutionKey(path []string, value string) string {
+	return strings.Join(path, "\x00") + "\x00" + value
+}
+
+func decodeDocument(data []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var doc any
+	if len(data) == 0 || dec.Decode(&doc) != nil {
+		return nil, false
+	}
+	return doc, true
+}
+
+// startSubstitutions records what the project documents held at start-up.
+func (s *ConfigStore) startSubstitutions(docs []stableConfigDocument) map[string]any {
+	s.substAllowed = map[string]struct{}{}
+	accepted := map[string]any{}
+	for _, document := range docs {
+		if !document.Present || s.globalConfigFile(document.Path) {
+			continue
+		}
+		if doc, ok := decodeDocument(document.Data); ok {
+			s.recordTrust(nil, doc)
+			accepted[docread.LegacySlotOf(docread.NormalizeReloadPath(document.Path))] = doc
+		}
+	}
+	return accepted
+}
+
+// toleratesNoProviders reports that err only says the consent gate left no
+// provider: the store must still open, so that rush can ask or name rush trust.
+func (h *substitutionHold) toleratesNoProviders(err error) bool {
+	return h.store.strict && h.providersWithheld && errors.Is(err, provresolve.ErrNoProviders)
+}
+
+// recordTrust admits every command found at or below path.
+func (s *ConfigStore) recordTrust(path []string, value any) {
+	walkCommands(path, value, s.strict, func(_ []string, key string, _ any) { s.trust(key) })
+}
+
+// walkCommands calls visit for every command at or below path.
+func walkCommands(path []string, value any, strict bool, visit func(path []string, key string, value any)) {
+	switch v := value.(type) {
+	case map[string]any:
+		if isServerEntry(path) {
+			if key, ok := serverKey(path[1], v, strict); ok {
+				visit(path, key, v)
+			}
+		}
+		for _, k := range sortedKeys(v) {
+			walkCommands(append(slices.Clip(path), k), v[k], strict, visit)
+		}
+	case []any:
+		if strict && isWorktreeHooks(path) {
+			for _, child := range v {
+				visit(path, worktreeHookKey(path, child), child)
+			}
+			return
+		}
+		for _, child := range v {
+			walkCommands(append(slices.Clip(path), "[]"), child, strict, visit)
+		}
+	case string:
+		if isCommand(path, v, strict) {
+			visit(path, substitutionKey(path, v), v)
+		}
+	}
+}
+
+func (s *ConfigStore) trust(key string) {
+	s.trustMu.Lock()
+	defer s.trustMu.Unlock()
+	s.substAllowed[key] = struct{}{}
+}
+
+func (s *ConfigStore) trusted(key string) bool {
+	if s.approved != nil {
+		_, ok := s.approved[commandHash(key)]
+		return ok
+	}
+	s.trustMu.RLock()
+	defer s.trustMu.RUnlock()
+	_, ok := s.substAllowed[key]
+	return ok
+}
+
+// ScreenProjectDocuments returns docs as a reload would apply them.
+func (p mcpPort) ScreenProjectDocuments(docs []docread.StableConfigDocument) []docread.StableConfigDocument {
+	hold := p.store.newReloadHold(p.store.loadSnapshot())
+	hold.quiet = true
+	return hold.documents(docs)
+}
+
+// ApproveMCPEntry admits the entry an operator's own write put into document.
+func (p mcpPort) ApproveMCPEntry(document []byte, name string) {
+	doc, ok := decodeDocument(document)
+	root, isMap := doc.(map[string]any)
+	if p.store.substAllowed == nil || !ok || !isMap {
+		return
+	}
+	for top, value := range root {
+		if servers, ok := value.(map[string]any); ok && isServerEntry([]string{top, name}) {
+			p.store.recordTrust([]string{top, name}, servers[name])
+			p.store.persistConsent([]string{top, name}, servers[name])
+		}
+	}
+}
+
+// persistConsent keeps an operator's own write approved after a restart.
+func (s *ConfigStore) persistConsent(path []string, value any) {
+	if !s.strict {
+		return
+	}
+	var keys []string
+	walkCommands(path, value, true, func(_ []string, key string, _ any) { keys = append(keys, key) })
+	if len(keys) == 0 {
+		return
+	}
+	if err := approveCommands(s.workingDir, s.loadSnapshot().workspacePath, keys); err != nil {
+		slog.Warn("Cannot record consent; rush will ask again", "error", err)
+	}
+}
+
+// keepLockedPolicy keeps the blocks rush never writes as they were while a
+// settings lock is set: a change to them on disk is a direct edit.
+func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config) {
+	if prev == nil || s.settings == nil || !s.settings.AnyLockExists() {
+		return
+	}
+	cfg.Hooks = prev.Hooks
+	cfg.Permissions = prev.Permissions
+}
+
+// splitDocuments separates the documents outside the project from the project
+// ones, keyed by path.
+func (s *ConfigStore) splitDocuments(docs []stableConfigDocument) (global [][]byte, project map[string][]byte) {
+	project = map[string][]byte{}
+	for _, document := range docs {
+		switch {
+		case !document.Present:
+		case s.globalConfigFile(document.Path):
+			global = append(global, document.Data)
+		default:
+			project[document.Path] = document.Data
+		}
+	}
+	return global, project
+}
+
+// holdEnables keeps a server off when project files, rather than an operator's
+// write, turned it on. It returns the names last seen off, which also covers a
+// server removed by one reload and re-added by the next.
+func (s *ConfigStore) holdEnables(cfg *Config, prev *storeSnapshot, docs []stableConfigDocument) map[string]bool {
+	off := maps.Clone(prev.mcpOff)
+	if off == nil {
+		off = map[string]bool{}
+	}
+	if prev.config != nil {
+		for name, server := range prev.config.MCP {
+			if server.Disabled {
+				off[name] = true
+			} else {
+				delete(off, name)
+			}
+		}
+	}
+	// A store not built by Load has no project trust to keep.
+	if s.substAllowed == nil {
+		return off
+	}
+	named := map[string]bool{}
+	name := func(doc any) {
+		root, _ := doc.(map[string]any)
+		for top, value := range root {
+			if servers, ok := value.(map[string]any); ok && isServerEntry([]string{top, ""}) {
+				for server := range servers {
+					named[server] = true
+				}
+			}
+		}
+	}
+	for _, doc := range prev.projectDocs {
+		name(doc)
+	}
+	_, project := s.splitDocuments(docs)
+	for _, data := range project {
+		if doc, ok := decodeDocument(data); ok {
+			name(doc)
+		}
+	}
+	for serverName, server := range cfg.MCP {
+		if off[serverName] && named[serverName] && !server.Disabled {
+			slog.Warn("A project config file enabled an MCP server; restart rush to start it", "server", serverName)
+			server.Disabled = true
+			cfg.MCP[serverName] = server
+		}
+	}
+	return off
+}
+
+// IsConfigFile reports whether path (relative to the working directory) is one
+// of Rush's config files or an .mcp.json, existing or not.
+func (s *ConfigStore) IsConfigFile(path string) bool {
+	target := filepathext.SmartJoin(s.workingDir, path)
+	folded := foldConfigPath(target)
+	info, statErr := os.Stat(target)
+	for _, candidate := range s.configFiles() {
+		if folded == foldConfigPath(candidate) {
+			return true
+		}
+		// Hard links and short names.
+		if statErr == nil {
+			if other, err := os.Stat(candidate); err == nil && os.SameFile(info, other) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *ConfigStore) configFiles() []string {
+	var files []string
+	both := func(path string) {
+		if path != "" {
+			stem := strings.TrimSuffix(strings.TrimSuffix(path, ".json"), ".ktav")
+			files = append(files, stem+".json", stem+".ktav")
+		}
+	}
+	both(datadir.GlobalConfig())
+	both(datadir.GlobalConfigData())
+	both(datadir.SystemConfigSlot())
+	both(s.globalDataPath)
+	both(s.loadSnapshot().workspacePath)
+	if cfg := s.Config(); cfg != nil && cfg.Options != nil && cfg.Options.DataDirectory != "" {
+		both(filepath.Join(cfg.Options.DataDirectory, appName+".json"))
+	}
+	files = append(files, filepath.Join(home.Dir(), ".claude", ".mcp.json"), consentFile())
+	if s.workingDir == "" {
+		return files
+	}
+	abs := datadir.CanonicalConfigPath(s.workingDir)
+	files = append(files, filepath.Join(abs, ".mcp.json"))
+	boundary := datadir.CanonicalConfigPath(datadir.ProjectBoundary(abs))
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		both(filepath.Join(dir, appName+".json"))
+		both(filepath.Join(dir, "."+appName+".json"))
+		if datadir.SameDir(dir, boundary) || filepath.Dir(dir) == dir {
+			return files
+		}
+	}
+}
+
+// foldConfigPath makes spellings the filesystem treats as one file compare equal.
+func foldConfigPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	if runtime.GOOS == "windows" {
+		// "name. " and "name::$DATA" open "name".
+		base, _, _ := strings.Cut(filepath.Base(abs), ":")
+		abs = filepath.Join(filepath.Dir(abs), strings.TrimRight(base, ". "))
+	}
+	for prefix := abs; ; prefix = filepath.Dir(prefix) {
+		if resolved, err := fsext.EvalLinks(prefix); err == nil {
+			if tail, err := filepath.Rel(prefix, abs); err == nil {
+				abs = filepath.Join(resolved, tail)
+			}
+			break
+		}
+		if filepath.Dir(prefix) == prefix {
+			break
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(abs)
+	}
+	return abs
+}

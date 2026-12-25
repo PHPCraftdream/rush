@@ -6,8 +6,8 @@
  * prompt by subscribing to ALL `system_prompt` events and sending
  * `get_system_prompt` with no correlation id. When the active session
  * flipped while the modal was open (the full-screen overlay blocks
- * sidebar clicks, but WS-driven switches — e.g. a broadcast
- * session_created from another client, see web/src/app/useWS.ts — pass straight
+ * sidebar clicks, but non-click switches — e.g. the URL hash, see
+ * web/src/app/useWS.ts — pass straight
  * through), the modal re-fetched for session B and B's fresh unfiltered
  * listener swallowed A's still-in-flight reply. The textarea then showed
  * A's prompt while the modal was contextually "for" B, and Save wrote
@@ -60,6 +60,11 @@ async function openModalForSessionA(page: Page) {
   await expect(page.getByText("System Prompt")).toBeVisible({ timeout: 3000 });
 }
 
+/** Browser-side: activates a session through a hash change. */
+function navigateHashTo(id: string) {
+  window.location.hash = `#/${id}`;
+}
+
 // ── F5: stale cross-session reply ─────────────────────────────────────────────
 
 test("BUG regression: session A's late get_system_prompt reply " +
@@ -72,13 +77,14 @@ test("BUG regression: session A's late get_system_prompt reply " +
   expect(cmdA.id).toBeTruthy();
 
   // Modal still loading (A's reply deliberately withheld). Flip the active
-  // session underneath it the way a broadcast session_created from another
-  // client does — the modal overlay swallows sidebar clicks, but this path
+  // session underneath it through the hash — the modal overlay swallows
+  // sidebar clicks, but this path
   // re-renders the modal with a new sessionID prop.
   await sendMockWSMessage(page, {
     type: "session_created",
     payload: makeSession(SESSION_B),
   });
+  await page.evaluate(navigateHashTo, SESSION_B.ID);
 
   // The modal must re-fetch for B with a NEW correlation id…
   // (waitForWSSend returns the LAST — i.e. most recent — matching frame)

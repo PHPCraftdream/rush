@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shexec"
 )
 
 // abandonGrace is how long runOne waits after ctx cancellation for the
@@ -332,7 +332,8 @@ func hardKillAbandoned(wt *workerTracker, hook config.HookConfig) {
 			return
 		}
 		for _, pid := range pids {
-			if err := procinfo.KillProcess(pid); err != nil {
+			// The pid led its own group, which can outlive it.
+			if err := shexec.KillRetainedProcess(pid); err != nil {
 				slog.Warn(
 					"Hard kill of abandoned hook process failed",
 					"pid", pid,

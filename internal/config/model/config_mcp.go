@@ -228,20 +228,20 @@ type WorktreePublishOptions struct {
 }
 
 type TUIOptions struct {
-	CompactMode bool   `json:"compact_mode,omitempty" jsonschema:"description=Enable compact mode for the TUI interface,default=false"`
-	DiffMode    string `json:"diff_mode,omitempty" jsonschema:"description=Diff mode for the TUI interface,enum=unified,enum=split"`
+	CompactMode bool   `json:"compact_mode,omitempty" jsonschema:"description=Accepted but has no effect (the terminal UI was removed),default=false"`
+	DiffMode    string `json:"diff_mode,omitempty" jsonschema:"description=Accepted but has no effect (the terminal UI was removed),enum=unified,enum=split"`
 	// Theme overrides automatic terminal background detection.
 	// Valid values: "dark", "light", or "" (auto-detect).
 	Theme string `json:"theme,omitempty" jsonschema:"description=Color theme override,enum=dark,enum=light"`
 
-	Completions Completions `json:"completions,omitzero" jsonschema:"description=Completions UI options"`
-	Transparent *bool       `json:"transparent,omitempty" jsonschema:"description=Enable transparent background for the TUI interface,default=false"`
+	Completions Completions `json:"completions,omitzero" jsonschema:"description=Accepted but has no effect (ls limits are set by tools.ls)"`
+	Transparent *bool       `json:"transparent,omitempty" jsonschema:"description=Accepted but has no effect (the terminal UI was removed),default=false"`
 }
 
-// Completions defines options for the completions UI.
+// Completions has no reader; kept so existing configs stay valid.
 type Completions struct {
-	MaxDepth *int `json:"max_depth,omitempty" jsonschema:"description=Maximum depth for the ls tool,default=0,example=10"`
-	MaxItems *int `json:"max_items,omitempty" jsonschema:"description=Maximum number of items to return for the ls tool,default=1000,example=100"`
+	MaxDepth *int `json:"max_depth,omitempty" jsonschema:"description=No effect; use tools.ls.max_depth,default=0,example=10"`
+	MaxItems *int `json:"max_items,omitempty" jsonschema:"description=No effect; use tools.ls.max_items,default=1000,example=100"`
 }
 
 func (c Completions) Limits() (depth, items int) {
@@ -300,8 +300,8 @@ type Permissions struct {
 //     prefix form, so a glob cannot authorise a chained
 //     command either (e.g. "glob:git *").
 //     "regex:pat"  → regexp.MatchString against the raw command string.
-//     No compound guard — the full-control escape hatch for
-//     operators who need to match a compound command.
+//     A compound command is approved only when the match covers
+//     all of it.
 type RunPermissions struct {
 	// Restrict enables the restricted permission model for `rush run`.
 	// When false (the default) `rush run` auto-approves every permission
@@ -317,11 +317,11 @@ type RunPermissions struct {
 
 	// AllowBash lists bash command patterns permitted in restricted run
 	// mode. See the RunPermissions doc comment for the pattern syntax.
-	AllowBash []string `json:"allow_bash,omitempty" jsonschema:"description=Bash command patterns permitted in restricted run mode. Forms: 'cmd args' (word-boundary prefix)\\, 'exact:cmd'\\, 'glob:pat' (only * and ? are special\\, cross-platform)\\, 'regex:pat'. Every form except regex rejects compound commands (chaining\\, backgrounding\\, or substitution)\\, so a permissive pattern cannot smuggle a second command.,example=git diff,example=glob:ls *,example=regex:^go (test|build)"`
+	AllowBash []string `json:"allow_bash,omitempty" jsonschema:"description=Bash command patterns permitted in restricted run mode. Forms: 'cmd args' (word-boundary prefix)\\, 'exact:cmd'\\, 'glob:pat' (only * and ? are special\\, cross-platform)\\, 'regex:pat'. Compound commands (chaining\\, backgrounding\\, or substitution) are rejected\\, except by a regex that matches the whole command.,example=git diff,example=glob:ls *,example=regex:^go (test|build)"`
 
 	// LockWrap opts matching foreground commands into a machine-wide lock.
 	// Background (&) commands and retained sessions are deliberately not wrapped.
-	LockWrap []string `json:"lock_wrap,omitempty" jsonschema:"description=Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies only to foreground commands; background (&) commands and retained sessions are never wrapped.,default=false,example=go build,example=exact:go test ./...,example=glob:go build *"`
+	LockWrap []string `json:"lock_wrap,omitempty" jsonschema:"description=Optional command patterns to run under a machine-wide lock; off by default. Uses the same syntax as allow_bash; non-matching commands are unchanged and compound commands are never wrapped. Applies to foreground commands and to every bash and run_command call an agent turn runs as a batch task (run_in_background included); a background job detached outside a batch task is never wrapped.,default=false,example=go build,example=exact:go test ./...,example=glob:go build *"`
 	// WritePaths lists glob patterns, relative to the run's working
 	// directory (slash-separated; '*' matches within one path segment, '?'
 	// matches one character, '**' as a whole segment matches any number of
@@ -387,10 +387,10 @@ type Options struct {
 	DisableProviderAutoUpdate bool         `json:"disable_provider_auto_update,omitempty" jsonschema:"description=Disable providers auto-update,default=false"`
 	DisableDefaultProviders   bool         `json:"disable_default_providers,omitempty" jsonschema:"description=Ignore all default/embedded providers. When enabled\\, providers must be fully specified in the config file with base_url\\, models\\, and api_key - no merging with defaults occurs,default=false"`
 	Attribution               *Attribution `json:"attribution,omitempty" jsonschema:"description=Attribution settings for generated content"`
-	DisableMetrics            bool         `json:"disable_metrics,omitempty" jsonschema:"description=Disable sending metrics,default=false"`
+	DisableMetrics            bool         `json:"disable_metrics,omitempty" jsonschema:"description=Accepted but has no effect: no metrics are sent,default=false"`
 	InitializeAs              string       `json:"initialize_as,omitempty" jsonschema:"description=Name of the context file to create/update during project initialization,default=AGENTS.md,example=AGENTS.md,example=RUSH.md,example=CLAUDE.md,example=docs/LLMs.md"`
 	Progress                  *bool        `json:"progress,omitempty" jsonschema:"description=Show indeterminate progress updates during long operations,default=true"`
-	DisableNotifications      bool         `json:"disable_notifications,omitempty" jsonschema:"description=Disable desktop notifications,default=false"`
+	DisableNotifications      bool         `json:"disable_notifications,omitempty" jsonschema:"description=Accepted but has no effect: no desktop notifications are sent,default=false"`
 	DisabledSkills            []string     `json:"disabled_skills,omitempty" jsonschema:"description=List of skill names to disable and hide from the agent,example=rush-config"`
 	// AllowPrivateNetworkFetch disables the SSRF guard (see
 	// internal/agent/tools/ssrf_guard.go) on download/fetch/agentic_fetch/
@@ -407,8 +407,8 @@ type Options struct {
 	// Each provider may override any field individually via its own
 	// provider.network block.
 	Network *NetworkConfig `json:"network,omitempty" jsonschema:"description=Global outbound network settings (proxy\\, custom DNS/DoH) for provider HTTP connections; providers may override per field; a provider proxy replaces the global one (proxy: none disables it for that provider)"`
-	// StreamIdleTimeoutSeconds overrides the default 3-minute stream
-	// watchdog timeout (see internal/agent/stream_watchdog.go). The
+	// StreamIdleTimeoutSeconds overrides the default 10-minute stream
+	// watchdog timeout (see internal/agent/runtime/exec/watchdog). The
 	// watchdog cancels the LLM streaming request if the provider stops
 	// sending data for this many seconds — surfaces control as
 	// FinishReasonError("Stream stalled") instead of an indefinite hang.

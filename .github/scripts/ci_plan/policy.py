@@ -18,6 +18,14 @@ class NonGoMapping:
 
 
 @dataclass
+class SourceGuard:
+    """A test package that reads source it does not import."""
+
+    package: str
+    watch: list[str]
+
+
+@dataclass
 class Policy:
     native_required_prefixes: list[str] = field(default_factory=list)
     selector_full_patterns: list[str] = field(default_factory=list)
@@ -29,6 +37,7 @@ class Policy:
     always_run: list[str] = field(default_factory=list)
     native_suffixes: list[str] = field(default_factory=list)
     inert_patterns: list[str] = field(default_factory=list)
+    source_guards: list[SourceGuard] = field(default_factory=list)
 
 
 def load_policy(path: str) -> Policy:
@@ -49,6 +58,13 @@ def load_policy(path: str) -> Policy:
         except KeyError as exc:
             raise PolicyError(f"non_go_mappings entry missing {exc}") from exc
 
+    guards = []
+    for g in raw.get("source_guards", []):
+        try:
+            guards.append(SourceGuard(str(g["package"]), list(g["watch"])))
+        except KeyError as exc:
+            raise PolicyError(f"source_guards entry missing {exc}") from exc
+
     try:
         return Policy(
             native_required_prefixes=list(raw["native_required_prefixes"]),
@@ -66,6 +82,7 @@ def load_policy(path: str) -> Policy:
                 )
             ),
             inert_patterns=list(raw.get("inert_patterns", [])),
+            source_guards=guards,
         )
     except KeyError as exc:
         raise PolicyError(f"policy missing required key {exc}") from exc

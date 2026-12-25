@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
@@ -26,6 +27,7 @@ type APIReadStore interface {
 	GetSession(context.Context, string) (core.Session, error)
 	ListMessages(context.Context, string) ([]message.Message, error)
 	ListModels(context.Context) ([]APIModel, error)
+	OwnsSession(core.Session) bool
 }
 
 type apiAppReadStore struct {
@@ -71,6 +73,10 @@ func (s apiAppReadStore) ListMessages(ctx context.Context, id string) ([]message
 	return s.app.Messages.List(ctx, id)
 }
 
+func (s apiAppReadStore) OwnsSession(item core.Session) bool {
+	return wsapi.AppOwnsSession(s.app, item)
+}
+
 func (s apiAppReadStore) ListModels(context.Context) ([]APIModel, error) {
 	return apiModelsFromApp(s.app), nil
 }
@@ -93,7 +99,7 @@ func APIRoutesWithDeps(deps APIReadStore) []APIRoute {
 }
 
 // APIRoutesWithBroker also returns the event log and run registry the routes share.
-func APIRoutesWithBroker(a *appPkg.App, broker *APIPermissionBroker, allowAutoApprove bool, wiredBatchRoutes func(*appPkg.App) []APIRoute) ([]APIRoute, *APIEventLog, *APIRunRegistry) {
+func APIRoutesWithBroker(a *appPkg.App, broker *APIPermissionBroker, allowAutoApprove bool, wiredBatchRoutes func(*appPkg.App, *APIPermissionBroker) []APIRoute) ([]APIRoute, *APIEventLog, *APIRunRegistry) {
 	log := NewAPIEventLog(nil)
 	registry := NewAPIRunRegistry(nil)
 	routes := APIRoutesWithDeps(apiAppReadStore{app: a})
@@ -102,7 +108,7 @@ func APIRoutesWithBroker(a *appPkg.App, broker *APIPermissionBroker, allowAutoAp
 	permissionRoutes := APIPermissionRoutes(broker)
 	batchRoutes := batchRoutePlaceholders()
 	if a != nil && wiredBatchRoutes != nil {
-		batchRoutes = wiredBatchRoutes(a)
+		batchRoutes = wiredBatchRoutes(a, broker)
 	}
 	// Cut what APIRoutesWithDeps appended, not the wired table: that one is longer
 	// with exact questions, and cutting by it would drop read routes.
@@ -127,6 +133,7 @@ func apiListSessionsHandler(store APIReadStore) http.HandlerFunc {
 		if principal, ok := PrincipalFrom(r.Context()); ok && principal.PinnedSession != "" {
 			sessions = pinnedSessionsOnly(sessions, principal.PinnedSession)
 		}
+		sessions = slices.DeleteFunc(sessions, func(item core.Session) bool { return !store.OwnsSession(item) })
 		sort.Slice(sessions, func(i, j int) bool {
 			if sessions[i].UpdatedAt != sessions[j].UpdatedAt {
 				return sessions[i].UpdatedAt > sessions[j].UpdatedAt
@@ -164,6 +171,10 @@ func apiGetSessionHandler(store APIReadStore) http.HandlerFunc {
 			ApiReadFailure(w, r, err)
 			return
 		}
+		if !store.OwnsSession(item) {
+			ApiNotFound(w, r, "session")
+			return
+		}
 		WriteAPIResponse(w, r, http.StatusOK, wire.APISessionFromModel(item))
 	}
 }
@@ -176,12 +187,17 @@ func apiListMessagesHandler(store APIReadStore) http.HandlerFunc {
 			return
 		}
 		sessionID := r.PathValue("id")
-		if _, err := store.GetSession(r.Context(), sessionID); err != nil {
+		session, err := store.GetSession(r.Context(), sessionID)
+		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				ApiNotFound(w, r, "session")
 				return
 			}
 			ApiReadFailure(w, r, err)
+			return
+		}
+		if !store.OwnsSession(session) {
+			ApiNotFound(w, r, "session")
 			return
 		}
 		items, err := store.ListMessages(r.Context(), sessionID)
@@ -397,7 +413,14 @@ func apiForkSessionHandler(store APIWriteStore) http.HandlerFunc {
 			WriteAPIProblem(w, r, 400, "Bad Request", "invalid request body", "", err)
 			return
 		}
-		item, err := store.ForkSession(r, r.PathValue("id"), title)
+		source, err := store.GetSession(r, r.PathValue("id"))
+		if err == nil && !store.OwnsSession(source) {
+			err = sql.ErrNoRows
+		}
+		var item core.Session
+		if err == nil {
+			item, err = store.ForkSession(r, source.ID, title)
+		}
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				ApiNotFound(w, r, "session")

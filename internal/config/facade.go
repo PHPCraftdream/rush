@@ -166,6 +166,7 @@ const (
 var (
 	ErrContextResolverUnsupported = envresolve.ErrContextResolverUnsupported
 	ErrModelsEditedDirectly       = cfgmodel.ErrModelsEditedDirectly
+	ErrProvidersEditedDirectly    = cfgmodel.ErrProvidersEditedDirectly
 	ErrNoWorkspaceConfig          = cfgmodel.ErrNoWorkspaceConfig
 )
 
@@ -354,8 +355,6 @@ func ProjectSkillsDir(workingDir string) []string { return datadir.ProjectSkills
 
 func SystemConfig() string { return datadir.SystemConfig() }
 
-func WorkspaceHome() bool { return datadir.WorkspaceHome() }
-
 func WorkspaceRoot(dir string) string { return datadir.WorkspaceRoot(dir) }
 
 // Unexported forwarders: staying-root code and tests still call these
@@ -385,8 +384,6 @@ func resolveDataDirectory(workingDir, dataDirFlag, dataDirFromConfig string) (st
 }
 
 func sameDir(a, b string) bool { return datadir.SameDir(a, b) }
-
-func setDataDirHomeForTest(v bool) { datadir.SetDataDirHomeForTest(v) }
 
 func setDataDirRedirectionOverride(v int) func() { return datadir.SetDataDirRedirectionOverride(v) }
 

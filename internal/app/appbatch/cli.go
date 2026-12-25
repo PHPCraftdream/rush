@@ -361,7 +361,7 @@ func BatchWait(p BatchCLIParams, ctx context.Context, owner, root string) (db.Ba
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := p.BatchInstall().WaitCLI(waitCtx, jobbatch.ID(root)); done <- err }()
-	ticker := time.NewTicker(20 * time.Millisecond)
+	ticker := time.NewTicker(batchControlPollInterval)
 	defer ticker.Stop()
 	for {
 		select {

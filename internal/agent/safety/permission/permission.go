@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -109,6 +110,11 @@ type permissionService struct {
 	// allowlist instead, or it is denied cleanly without waiting for a
 	// UI that isn't there. See runallowlist.go.
 	runAllowlistGate runAllowlistGate
+	// delegateGate judges sub-agents of a parent that has no policy itself.
+	delegateGate runAllowlistGate
+
+	// configFile names the files a limited run may not write.
+	configFile func(path string) bool
 
 	// runAllowlistBySession is the per-session restricted-run gate
 	// (R1-1): the process-wide runAllowlistGate above is ONE value for
@@ -330,12 +336,10 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 		return true, nil
 	}
 
-	fileInfo, err := os.Stat(opts.Path)
 	dir := opts.Path
-	if err == nil {
-		if fileInfo.IsDir() {
-			dir = opts.Path
-		} else {
+	// Stat of a network path would open it before the question.
+	if !fsext.IsNetworkPath(opts.Path) {
+		if info, err := os.Stat(opts.Path); err == nil && !info.IsDir() {
 			dir = filepath.Dir(opts.Path)
 		}
 	}
@@ -352,6 +356,7 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 		Description: opts.Description,
 		Action:      opts.Action,
 		Params:      opts.Params,
+		PolicyOwner: s.askOwner(opts.SessionID),
 	}
 
 	// Fork patch (concurrency): query the persistent-grant table directly
@@ -491,18 +496,7 @@ func falseOrTool(opts CreatePermissionRequest) bool {
 }
 
 func (s *permissionService) authorizeRestricted(opts CreatePermissionRequest, toolAction bool) (bool, bool) {
-	s.runAllowlistBySessionMu.RLock()
-	sessionEntry, hasSessionGate := s.runAllowlistBySession[opts.SessionID]
-	baseline, hasBaseline := s.runAllowlistBaselineBySession[opts.SessionID]
-	s.runAllowlistBySessionMu.RUnlock()
-
-	gate := s.runAllowlistGate.load()
-	switch {
-	case hasSessionGate:
-		gate = sessionEntry.allowlist
-	case hasBaseline:
-		gate = baseline
-	}
+	gate := s.runGate(opts.SessionID)
 	if !gate.IsRestricted() {
 		return false, true
 	}
@@ -510,6 +504,32 @@ func (s *permissionService) authorizeRestricted(opts CreatePermissionRequest, to
 		return true, gate.toolAllowed(opts.ToolName, opts.Action)
 	}
 	return true, gate.allowsRequest(opts)
+}
+
+// runGate is the restricted-run allowlist that judges sessionID.
+func (s *permissionService) runGate(sessionID string) RunAllowlist {
+	s.runAllowlistBySessionMu.RLock()
+	defer s.runAllowlistBySessionMu.RUnlock()
+	if entry, ok := s.runAllowlistBySession[sessionID]; ok {
+		return entry.allowlist
+	}
+	if baseline, ok := s.runAllowlistBaselineBySession[sessionID]; ok {
+		return baseline
+	}
+	return s.runAllowlistGate.load()
+}
+
+// RunRestricted implements RunRestrictionReporter. It follows Request's
+// precedence: deny gate, then session policy, then the run allowlist.
+func (s *permissionService) RunRestricted(sessionID string) bool {
+	if s.SessionDenied(sessionID) {
+		return true
+	}
+	if policy, ok := s.sessionPolicy(sessionID); ok {
+		return policy.mode != sessionPolicyAuto
+	}
+	gate := s.runGate(sessionID)
+	return gate.IsRestricted()
 }
 
 func (s *permissionService) AutoApproveSession(sessionID string) {
@@ -676,6 +696,8 @@ func (s *permissionService) InheritSessionRunAllowlist(parentID, childID string)
 		// their parents carry per-call entries, and the entry copy above
 		// already keeps the child under the parent's own declared policy.
 		s.runAllowlistBySession[childID] = sessionRunAllowlistEntry{allowlist: baseline}
+	} else if gate := s.delegateGate.load(); gate.IsRestricted() {
+		s.runAllowlistBySession[childID] = sessionRunAllowlistEntry{allowlist: gate}
 	}
 	s.runAllowlistBySessionMu.Unlock()
 }
@@ -704,6 +726,10 @@ func (s *permissionService) InheritSessionRunAllowlistForGeneration(parentID, ch
 	if baseline, ok := s.runAllowlistBaselineBySession[parentID]; ok {
 		// R4-2's legacy-window half, same as InheritSessionRunAllowlist.
 		s.runAllowlistBySession[childID] = sessionRunAllowlistEntry{allowlist: baseline, ownerDriverGen: generation}
+		return
+	}
+	if gate := s.delegateGate.load(); gate.IsRestricted() {
+		s.runAllowlistBySession[childID] = sessionRunAllowlistEntry{allowlist: gate, ownerDriverGen: generation}
 	}
 }
 
@@ -724,7 +750,7 @@ func (s *permissionService) ClearSessionRunAllowlistForGeneration(childID string
 	}
 }
 
-func NewPermissionService(ctx context.Context, workingDir string, skip bool, allowedTools []string, q *db.Queries) Service {
+func NewPermissionService(ctx context.Context, workingDir string, skip bool, allowedTools []string, q *db.Queries, opts ...Option) Service {
 	svc := &permissionService{
 		Broker:                        pubsub.NewBroker[PermissionRequest](),
 		notificationBroker:            pubsub.NewBroker[PermissionNotification](),
@@ -747,6 +773,9 @@ func NewPermissionService(ctx context.Context, workingDir string, skip bool, all
 	// grants from other processes are immediately visible. See
 	// CHANGELOG.fork.md.
 
+	for _, opt := range opts {
+		opt(svc)
+	}
 	return svc
 }
 

@@ -4,12 +4,14 @@ package shexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"syscall"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/interp"
 )
@@ -17,6 +19,9 @@ import (
 // defaultKillTimeout matches mvdan's DefaultExecHandler default. Extracted
 // so the coupling to upstream is explicit rather than a buried literal.
 const DefaultKillTimeout = 2 * time.Second
+
+// OutputWaitDelay bounds Wait on output held open after the process exited.
+const OutputWaitDelay = 5 * time.Second
 
 // isolateProcess sets SysProcAttr so the child runs in its own session,
 // fully detached from Rush's controlling terminal and process group.
@@ -136,34 +141,70 @@ func ProcessGroupExecHandler(killTimeout time.Duration, registerProcess func(int
 		IsolateProcess(&cmd)
 
 		if launcher := RetainedLauncherFrom(ctx); launcher != nil {
-			// afterStart is a Windows-only hook (per-command job object);
-			// Unix process-group isolation needs no post-start work.
-			if handled, err := launcher.Launch(ctx, &cmd, func() error { return KillRetainedProcess(cmd.Process.Pid) }, registerProcess, nil); handled {
+			if handled, err := LaunchRetained(ctx, launcher, &cmd, registerProcess); handled {
 				return RetainedCommandResult(ctx, hc.Stderr, err)
 			}
 		}
-		err = cmd.Start()
-		if err == nil {
-			if registerProcess != nil && cmd.Process != nil {
-				registerProcess(cmd.Process.Pid)
-			}
-			stopf := context.AfterFunc(ctx, func() {
-				if killTimeout <= 0 {
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-					return
-				}
+		return RunTree(ctx, hc.Stderr, &cmd, killTimeout, registerProcess)
+	}
+}
+
+// RunTree runs cmd in its own session and kills its process group when ctx is
+// done. cmd must not carry a cancel of its own.
+func RunTree(ctx context.Context, stderr io.Writer, cmd *exec.Cmd, killTimeout time.Duration, registerProcess func(int)) error {
+	IsolateProcess(cmd)
+	err := cmd.Start()
+	if err == nil {
+		defer proctrack.TrackCommandGroup(cmd.Process.Pid)()
+		if registerProcess != nil && cmd.Process != nil {
+			registerProcess(cmd.Process.Pid)
+		}
+		killed := make(chan struct{})
+		stopf := context.AfterFunc(ctx, func() {
+			defer close(killed)
+			group := -cmd.Process.Pid
+			if killTimeout > 0 {
 				// Signal the child's process group (negative PID) so
 				// grandchildren also receive it.
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
-				time.Sleep(killTimeout)
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			})
-			defer stopf()
+				_ = syscall.Kill(group, syscall.SIGINT)
+				for deadline := time.Now().Add(killTimeout); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					if errors.Is(syscall.Kill(group, 0), syscall.ESRCH) {
+						return
+					}
+				}
+			}
+			_ = syscall.Kill(group, syscall.SIGKILL)
+		})
 
-			err = cmd.Wait()
+		err = cmd.Wait()
+		// The escalation must finish before rush can exit.
+		if !stopf() {
+			<-killed
 		}
+		// Success with leftover output holders (only under WaitDelay).
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
+	}
 
-		return exitStatusFromError(ctx, hc.Stderr, err)
+	return exitStatusFromError(ctx, stderr, err)
+}
+
+// CommandGuard keeps one started command's process group known to the CLI stop.
+type CommandGuard struct{ release func() }
+
+// Attach records the group of the started cmd, which must lead its own group.
+func (g *CommandGuard) Attach(cmd *exec.Cmd) {
+	g.release = proctrack.TrackCommandGroup(cmd.Process.Pid)
+}
+
+// Terminate is a no-op: the caller's group kill reaches the whole tree.
+func (g *CommandGuard) Terminate() {}
+
+// Detach forgets the group unless processes are still in it.
+func (g *CommandGuard) Detach() {
+	if g.release != nil {
+		g.release()
 	}
 }
 

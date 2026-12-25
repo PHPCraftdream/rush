@@ -515,7 +515,7 @@ func executeRun(env RunEnv, ctx context.Context, req RunRequest) (result *RunRes
 	// handler's): the turn must not run under holdCtx, since the handoff
 	// deliberately retires it.
 	if err := checkHoldCanceled(); err != nil {
-		hookExitReason = "cancelled"
+		hookExitReason = "canceled"
 		return nil, err
 	}
 	if controls.ReviewerConfig {
@@ -794,17 +794,7 @@ func runRoleName(overrides RunOverrides) string {
 
 // shellQuoteRunRole quotes an exact role name for the POSIX resume command.
 func shellQuoteRunRole(role string) string {
-	if role == "" {
-		return "smart"
-	}
-	for _, r := range role {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
-			r == '-' || r == '_' || r == '.' || r == '@' || r == '/' || r == ':' || r == '+' {
-			continue
-		}
-		return "'" + strings.ReplaceAll(role, "'", `'\''`) + "'"
-	}
-	return role
+	return review.ShellQuoteRole(role)
 }
 
 // resolveRunRole freezes a custom role for one logical execution. A caller

@@ -1,6 +1,5 @@
-// End-to-end grep tool tests: identical queries run through BOTH search
-// implementations (regex fallback and ripgrep), covering ignore-file
-// handling and cross-implementation agreement.
+// Grep search tests over a real directory: ignore-file handling and which
+// files are searched.
 
 package toolcore
 
@@ -11,6 +10,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+// searchDir runs the grep tool's search over a directory on disk.
+func searchDir(t *testing.T, pattern, dir string) []GrepMatch {
+	t.Helper()
+	matches, _, _, err := SearchFilesFS(t.Context(), pattern, os.DirFS(dir), ".", dir, dir, "", 100)
+	require.NoError(t, err)
+	return matches
+}
 
 func TestGrepWithIgnoreFiles(t *testing.T) {
 	t.Parallel()
@@ -39,45 +46,25 @@ func TestGrepWithIgnoreFiles(t *testing.T) {
 	rushignoreContent := "node_modules/\n"
 	require.NoError(t, os.WriteFile(filepath.Join(tempDir, ".rushignore"), []byte(rushignoreContent), 0o644))
 
-	// Test both implementations
-	for name, fn := range map[string]func(pattern, path, include string) ([]grepMatch, error){
-		"regex": func(pattern, path, include string) ([]grepMatch, error) {
-			return searchFilesWithRegex(t.Context(), pattern, path, include)
-		},
-		"rg": func(pattern, path, include string) ([]grepMatch, error) {
-			matches, _, err := searchWithRipgrep(t.Context(), pattern, path, include, 100)
-			return matches, err
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	matches := searchDir(t, "hello world", tempDir)
 
-			if name == "rg" && GetRg() == "" {
-				t.Skip("rg is not in $PATH")
-			}
-
-			matches, err := fn("hello world", tempDir, "")
-			require.NoError(t, err)
-
-			// Convert matches to a set of file paths for easier testing
-			foundFiles := make(map[string]bool)
-			for _, match := range matches {
-				foundFiles[filepath.Base(match.path)] = true
-			}
-
-			// Should find file1.txt and file2.txt
-			require.True(t, foundFiles["file1.txt"], "Should find file1.txt")
-			require.True(t, foundFiles["file2.txt"], "Should find file2.txt")
-
-			// Should NOT find ignored files
-			require.False(t, foundFiles["file3.txt"], "Should not find file3.txt (ignored by .gitignore)")
-			require.False(t, foundFiles["lib.js"], "Should not find lib.js (ignored by .rushignore)")
-			require.False(t, foundFiles["secret.key"], "Should not find secret.key (ignored by .gitignore)")
-
-			// Should find exactly 2 matches
-			require.Equal(t, 2, len(matches), "Should find exactly 2 matches")
-		})
+	// Convert matches to a set of file paths for easier testing
+	foundFiles := make(map[string]bool)
+	for _, match := range matches {
+		foundFiles[filepath.Base(match.Path)] = true
 	}
+
+	// Should find file1.txt and file2.txt
+	require.True(t, foundFiles["file1.txt"], "Should find file1.txt")
+	require.True(t, foundFiles["file2.txt"], "Should find file2.txt")
+
+	// Should NOT find ignored files
+	require.False(t, foundFiles["file3.txt"], "Should not find file3.txt (ignored by .gitignore)")
+	require.False(t, foundFiles["lib.js"], "Should not find lib.js (ignored by .rushignore)")
+	require.False(t, foundFiles["secret.key"], "Should not find secret.key (ignored by .gitignore)")
+
+	// Should find exactly 2 matches
+	require.Equal(t, 2, len(matches), "Should find exactly 2 matches")
 }
 
 func TestSearchImplementations(t *testing.T) {
@@ -103,36 +90,17 @@ func TestSearchImplementations(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(tempDir, ".gitignore"), []byte("file4.txt\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(tempDir, ".rushignore"), []byte("file5.txt\n"), 0o644))
 
-	for name, fn := range map[string]func(pattern, path, include string) ([]grepMatch, error){
-		"regex": func(pattern, path, include string) ([]grepMatch, error) {
-			return searchFilesWithRegex(t.Context(), pattern, path, include)
-		},
-		"rg": func(pattern, path, include string) ([]grepMatch, error) {
-			matches, _, err := searchWithRipgrep(t.Context(), pattern, path, include, 100)
-			return matches, err
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	matches := searchDir(t, "hello world", tempDir)
 
-			if name == "rg" && GetRg() == "" {
-				t.Skip("rg is not in $PATH")
-			}
-
-			matches, err := fn("hello world", tempDir, "")
-			require.NoError(t, err)
-
-			require.Equal(t, len(matches), 4)
-			for _, match := range matches {
-				require.NotEmpty(t, match.path)
-				require.NotZero(t, match.lineNum)
-				require.NotEmpty(t, match.lineText)
-				require.NotZero(t, match.modTime)
-				require.NotContains(t, match.path, ".hidden.txt")
-				require.NotContains(t, match.path, "file4.txt")
-				require.NotContains(t, match.path, "file5.txt")
-				require.NotContains(t, match.path, "binary.exe")
-			}
-		})
+	require.Len(t, matches, 4)
+	for _, match := range matches {
+		require.NotEmpty(t, match.Path)
+		require.NotZero(t, match.LineNum)
+		require.NotEmpty(t, match.LineText)
+		require.NotZero(t, match.ModTime)
+		require.NotContains(t, match.Path, ".hidden.txt")
+		require.NotContains(t, match.Path, "file4.txt")
+		require.NotContains(t, match.Path, "file5.txt")
+		require.NotContains(t, match.Path, "binary.exe")
 	}
 }

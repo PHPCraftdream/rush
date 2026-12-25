@@ -60,6 +60,7 @@ var commandScopes = map[string]string{
 	"batch_answer":               "run",    // Answers held batch questions.
 	"cancel_wake_schedule":       "run",    // Cancels scheduled work.
 	"shutdown_server":            "admin",  // Shuts down the service.
+	"ping":                       "read",   // Confirms the frames before it arrived.
 	"set_debug":                  "config", // Changes diagnostic configuration.
 	"remove_context_path":        "admin",  // Removes an exposed filesystem path.
 	"get_skills":                 "read",   // Reads available skills.
@@ -75,10 +76,6 @@ var commandScopes = map[string]string{
 	"log_client_error":           "run",    // Records a client error.
 	"set_mcp_disabled":           "admin",  // Changes executable MCP availability.
 	"remove_mcp_server":          "admin",  // Removes an executable MCP server.
-	"set_lsp_disabled":           "admin",  // Changes executable LSP availability.
-	"add_lsp_server":             "admin",  // Adds an executable LSP server.
-	"remove_lsp_server":          "admin",  // Removes an executable LSP server.
-	"update_lsp_server":          "admin",  // Changes an executable LSP server.
 	"set_provider_key":           "admin",  // Exposes provider credentials.
 	"remove_provider_key":        "admin",  // Removes provider credentials.
 	"add_mcp_server":             "admin",  // Adds an executable MCP server.
@@ -97,7 +94,31 @@ var (
 
 func ScopeFor(cmd string) (string, bool) { s, ok := commandScopes[cmd]; return s, ok }
 
-type CommandPolicy struct{ AllowAdmin bool }
+type CommandPolicy struct{ AllowAdmin, AllowAutoApprove bool }
+
+// agentWorkCommands start an agent or write text the model will read. Over
+// WebSocket they run auto-approved, so they need a token that may auto-approve.
+var agentWorkCommands = map[string]bool{
+	"send_message": true, "interrupt_and_send": true, "inject_message": true,
+	"rerun_message": true, "summarize_session": true, "initialize_project": true,
+	"batch_add": true, "batch_answer": true, "batch_drain": true,
+	"update_todos": true, "set_system_prompt": true, "update_message_content": true,
+	"update_message_thinking": true, "update_message_part": true,
+}
+
+const deniedPermissionMode = "forbidden: token permission mode does not allow agent work over WebSocket"
+
+// MayAutoApprove reports whether this client's commands may arm
+// auto-approval. No principal means the built-in web UI.
+func (c *Client) MayAutoApprove() bool {
+	return c.auth == nil || c.auth.mayAutoApprove()
+}
+
+// mayAutoApprove mirrors the REST run backend's rule for mode "auto".
+func (a *ClientAuth) mayAutoApprove() bool {
+	return a.principal.Permission == "auto" &&
+		(config.APITokenScopeAllows(a.principal.Scopes, "admin") || a.policy.AllowAutoApprove)
+}
 
 func AuthorizeCommand(p apiauth.Principal, cmd string, policy CommandPolicy) error {
 	scope, ok := ScopeFor(cmd)
@@ -158,6 +179,11 @@ func (a *ClientAuth) filter(raw []byte, m *lazyEventMeta) []byte {
 			return nil
 		}
 	}
+	if msgType == wire.EventSkills && !config.APITokenScopeAllows(a.principal.Scopes, "config") {
+		if raw = redactSkillsLocalPaths(raw); raw == nil {
+			return nil
+		}
+	}
 	if a.view.sessionID == "" {
 		return raw
 	}
@@ -215,10 +241,36 @@ func envelopeType(raw []byte) string {
 // the interactive UI (no auth) and config/admin tokens do.
 var configLocalPathKeys = []string{"cwd", "contextPaths", "skillsPaths"}
 
-// redactConfigLocalPaths drops configLocalPathKeys from a config envelope. It
-// fails closed: an envelope it cannot parse is dropped (nil) rather than sent
-// unredacted.
+// redactConfigLocalPaths drops configLocalPathKeys from a config envelope.
 func redactConfigLocalPaths(raw []byte) []byte {
+	return redactPayload(raw, func(fields map[string]json.RawMessage) error {
+		for _, key := range configLocalPathKeys {
+			delete(fields, key)
+		}
+		return nil
+	})
+}
+
+// redactSkillsLocalPaths drops the skills directories and each skill's file path.
+func redactSkillsLocalPaths(raw []byte) []byte {
+	return redactPayload(raw, func(fields map[string]json.RawMessage) error {
+		delete(fields, "paths")
+		var list []map[string]json.RawMessage
+		if err := json.Unmarshal(fields["skills"], &list); err != nil {
+			return err
+		}
+		for _, item := range list {
+			delete(item, "path")
+		}
+		encoded, err := json.Marshal(list)
+		fields["skills"] = encoded
+		return err
+	})
+}
+
+// redactPayload rewrites an envelope's payload object. It fails closed: an
+// envelope it cannot parse is dropped (nil) rather than sent unredacted.
+func redactPayload(raw []byte, redact func(map[string]json.RawMessage) error) []byte {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil
@@ -231,8 +283,8 @@ func redactConfigLocalPaths(raw []byte) []byte {
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return nil
 	}
-	for _, key := range configLocalPathKeys {
-		delete(fields, key)
+	if err := redact(fields); err != nil {
+		return nil
 	}
 	redacted, err := json.Marshal(fields)
 	if err != nil {
@@ -270,6 +322,10 @@ func (c *Client) AuthorizeIncoming(msgID, msgType string, payload json.RawMessag
 	}
 	if err := authorizeWSCommand(*c.auth, msgType); err != nil {
 		c.Reply(msgID, wire.EventError, nil, err.Error())
+		return http.StatusForbidden
+	}
+	if agentWorkCommands[msgType] && !c.MayAutoApprove() {
+		c.Reply(msgID, wire.EventError, nil, deniedPermissionMode)
 		return http.StatusForbidden
 	}
 	return 0

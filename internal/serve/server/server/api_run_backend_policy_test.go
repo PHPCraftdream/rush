@@ -1,9 +1,12 @@
 package server
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/stretchr/testify/require"
 )
@@ -65,6 +68,7 @@ func TestAPIRunBackendAutoModeAllowedByListenerFlagOrAdminScope(t *testing.T) {
 			active, allowed := policies.SessionPolicyDecision(sessionID, "bash", "execute")
 			require.True(t, active)
 			require.True(t, allowed)
+			require.False(t, policies.(permission.RunRestrictionReporter).RunRestricted(sessionID))
 			runReturn <- nil
 			require.Equal(t, APIRunSucceeded, awaitAPIRunGateOutcome(t, done).State)
 			awaitPolicyInactive(t, policies, sessionID)
@@ -84,6 +88,54 @@ func TestAPIRunBackendReadonlyModeAllowsOnlyReadTools(t *testing.T) {
 	runReturn <- nil
 	awaitAPIRunGateOutcome(t, done)
 	awaitPolicyInactive(t, policies, sessionID)
+}
+
+// requireCLIRefused streams a codex model against the run's armed gate.
+func requireCLIRefused(t *testing.T, perms permission.Service, sessionID string) {
+	t.Helper()
+	provider := cliprovider.New(t.TempDir(), t.TempDir(), nil, perms, nil, nil)
+	model, err := provider.LanguageModel(t.Context(), "cli-codex-gpt-5-5")
+	require.NoError(t, err)
+	ctx := context.WithValue(t.Context(), cliprovider.SessionIDContextKey, sessionID)
+	_, err = model.Stream(ctx, fantasy.Call{})
+	require.ErrorContains(t, err, "this run's tools are limited")
+}
+
+func TestAPIRunBackendReadonlyAndAskRunsRefuseUnconfinableCLI(t *testing.T) {
+	for _, mode := range []string{"readonly", "ask"} {
+		t.Run(mode, func(t *testing.T) {
+			runReturn := make(chan error, 1)
+			manager := &apiRunBackendGateManager{}
+			app, coordinator := newAPIRunBackendGateApp(t, manager, runReturn)
+			app.Permissions = manager.Service
+			sess, err := app.Sessions.Create(t.Context(), "cli "+mode)
+			require.NoError(t, err)
+			broker := NewAPIPermissionBroker(app.Permissions, "", nil)
+			require.NoError(t, broker.Start(t.Context()))
+			defer broker.Stop()
+			reporter, ok := app.Permissions.(permission.RunRestrictionReporter)
+			require.True(t, ok)
+			require.False(t, reporter.RunRestricted(sess.ID))
+
+			ctx := WithPrincipal(t.Context(), Principal{TokenID: "token", Scopes: []string{"run"}, Permission: mode})
+			done, err := newAPIRunBackendWithPolicy(app, broker, false).Start(ctx, "run-cli", sess.ID, "prompt", "", "")
+			require.NoError(t, err)
+			awaitAPIRunGateEvent(t, coordinator.runStarted)
+			requireCLIRefused(t, app.Permissions, sess.ID)
+			app.Permissions.InheritSessionAutoApprove(sess.ID, "sub-agent")
+			requireCLIRefused(t, app.Permissions, "sub-agent")
+
+			runReturn <- nil
+			awaitAPIRunGateOutcome(t, done)
+			deadline := time.Now().Add(5 * time.Second)
+			for reporter.RunRestricted(sess.ID) || reporter.RunRestricted("sub-agent") {
+				if time.Now().After(deadline) {
+					t.Fatal("restriction was not released after the run finished")
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
 }
 
 func TestAPIRunBackendEmptyPermissionDefaultsToAskThroughBroker(t *testing.T) {

@@ -84,6 +84,9 @@ func TestExecuteHelperProcess(t *testing.T) {
 	cliprovider.All = specs
 	cliprovider.AvailableFunc = func() []cliprovider.CLISpec { return specs }
 	log.Setup("", false)
+	if err := cmdtest.TrustProject(args); err != nil {
+		t.Fatal(err)
+	}
 	os.Args = append([]string{"rush"}, args...)
 	cli.Execute()
 	os.Exit(0)
@@ -111,7 +114,13 @@ func standInSpec(t *testing.T) cliprovider.CLISpec {
 func standIn(args []string) {
 	prompt, err := io.ReadAll(os.Stdin)
 	answer := "ok"
-	if err == nil && strings.Contains(string(prompt), "CALL-standin") {
+	switch {
+	case err != nil:
+	case strings.Contains(string(prompt), "CALL-standinfetch"):
+		answer, err = callFetchBridge(args, string(prompt))
+	case strings.Contains(string(prompt), "CALL-standinorch"):
+		answer, err = callDelegation(args, string(prompt))
+	case strings.Contains(string(prompt), "CALL-standin"):
 		answer, err = callBridge(args)
 	}
 	if err != nil {
@@ -121,18 +130,110 @@ func standIn(args []string) {
 		"type": "content_block_delta", "delta": map[string]any{"type": "text_delta", "text": answer},
 	}})
 	fmt.Println(string(line))
+	// Without the final event the answer counts as cut off.
+	done, _ := json.Marshal(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": answer})
+	fmt.Println(string(done))
 }
 
-// callBridge writes and reads a file and runs a shell command through the MCP
-// server named by --mcp-config.
+// callBridge writes and reads a file and runs a shell command.
 func callBridge(args []string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session, err := connectBridge(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	return callTools(ctx, session,
+		mcp.CallToolParams{Name: "Write", Arguments: map[string]any{"path": "cli.txt", "content": "output-of-clifile"}},
+		mcp.CallToolParams{Name: "Read", Arguments: map[string]any{"path": "cli.txt"}},
+		mcp.CallToolParams{Name: "Bash", Arguments: map[string]any{"command": "echo output-of-clibash", "description": "echo"}},
+	)
+}
+
+// callDelegation is the orchestrator: it delegates through rush's `agent` tool,
+// and on the turn woken by the child's notice reports the child's output.
+func callDelegation(args []string, prompt string) (string, error) {
+	if strings.Contains(prompt, "output-of-kidfile") {
+		return "noticed output-of-kidfile", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session, err := connectBridge(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	if !slices.ContainsFunc(listed.Tools, func(tool *mcp.Tool) bool { return tool.Name == "agent" }) {
+		return "output-of-noagent", nil
+	}
+	// The orchestrator of a worker run has no write, and no helpers but rush's.
+	at := slices.Index(args, "--allowedTools")
+	if at < 0 || at+1 >= len(args) {
+		return "", fmt.Errorf("no --allowedTools in %q", args)
+	}
+	allowed := strings.Split(args[at+1], ",")
+	if !slices.Contains(allowed, "mcp__rush__agent") || slices.Contains(allowed, "mcp__rush__Write") ||
+		slices.Contains(allowed, "Task") || slices.Contains(allowed, "Agent") ||
+		slices.ContainsFunc(listed.Tools, func(tool *mcp.Tool) bool { return tool.Name == "Write" }) {
+		return "", fmt.Errorf("not the orchestrator's tools: %q", args)
+	}
+	return callTools(ctx, session, mcp.CallToolParams{Name: "agent", Arguments: map[string]any{"prompt": "CALL-kid"}})
+}
+
+// callFetchBridge is the agentic_fetch child: it lists its tools, fetches the
+// PAGE= url of the prompt and reads the SECRET= file. Its answer reaches the
+// parent as a notice, of which the fake model keeps only output-of-* words, so
+// what it saw is reported in those words.
+func callFetchBridge(args []string, prompt string) (string, error) {
+	value := func(key string) string {
+		_, rest, _ := strings.Cut(prompt, key+"=<")
+		found, _, _ := strings.Cut(rest, ">")
+		return found
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session, err := connectBridge(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	out, err := callTools(ctx, session,
+		mcp.CallToolParams{Name: "web_fetch", Arguments: map[string]any{"url": value("PAGE")}},
+		mcp.CallToolParams{Name: "Read", Arguments: map[string]any{"path": value("SECRET")}},
+	)
+	seen := ""
+	for _, tool := range listed.Tools {
+		if tool.Name == "web_search" {
+			seen += " output-of-searchlisted"
+		}
+	}
+	if strings.Contains(out, "web_fetch(error=false):") {
+		seen += " output-of-fetchok"
+	}
+	if strings.Contains(out, "Read(error=true):") && strings.Contains(out, outsideReadRefused) {
+		seen += " output-of-readrefused"
+	}
+	return seen + " " + out, err
+}
+
+// connectBridge dials the MCP server named by --mcp-config.
+func connectBridge(ctx context.Context, args []string) (*mcp.ClientSession, error) {
 	at := slices.Index(args, "--mcp-config")
 	if at < 0 || at+1 >= len(args) {
-		return "", fmt.Errorf("no --mcp-config in %q", args)
+		return nil, fmt.Errorf("no --mcp-config in %q", args)
 	}
 	raw, err := os.ReadFile(args[at+1])
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var config struct {
 		Servers map[string]struct {
@@ -141,25 +242,18 @@ func callBridge(args []string) (string, error) {
 		} `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {
-		return "", err
+		return nil, err
 	}
 	server := config.Servers["rush"]
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "stand-in"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+	return client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: server.URL + "?token=" + strings.TrimPrefix(server.Headers["Authorization"], "Bearer "),
 	}, nil)
-	if err != nil {
-		return "", err
-	}
-	defer session.Close()
+}
+
+func callTools(ctx context.Context, session *mcp.ClientSession, calls ...mcp.CallToolParams) (string, error) {
 	var out strings.Builder
-	for _, call := range []mcp.CallToolParams{
-		{Name: "Write", Arguments: map[string]any{"path": "cli.txt", "content": "output-of-clifile"}},
-		{Name: "Read", Arguments: map[string]any{"path": "cli.txt"}},
-		{Name: "Bash", Arguments: map[string]any{"command": "echo output-of-clibash", "description": "echo"}},
-	} {
+	for _, call := range calls {
 		result, err := session.CallTool(ctx, &call)
 		if err != nil {
 			return out.String(), fmt.Errorf("%s: %w", call.Name, err)

@@ -56,6 +56,8 @@ core_prefixes = [
 race_roots = [
   "internal/agent",
   "internal/agent/tools/hooks",
+  "internal/app",
+  "internal/config",
   "internal/session",
   "internal/session/jobbatch",
   "internal/session/jobbatch/lab",
@@ -167,3 +169,20 @@ owners = ["internal/agent/tools"]
 [[non_go_mappings]]
 patterns = ["internal/agent/prompt/skills/**/*.md", "internal/agent/prompt/skills/**/*"]
 owners = ["internal/agent/prompt/skills", "internal/agent"]
+
+# Tests that read Go source they do not import: a changed .go file under
+# `watch` selects `package` directly.
+[[source_guards]]
+package = "internal/kit/sys/platform"
+watch = ["internal/"]
+
+[[source_guards]]
+package = "internal/serve/cmd/cli/cmdkit/proc"
+watch = ["internal/serve/cmd/run/run.go", "internal/serve/cmd/admin/login/login.go"]
+
+[[source_guards]]
+package = "internal/kit/dev/cahgen"
+watch = [
+  "internal/serve/cmd/modelctl/models/atoms/models_cah_gen.go",
+  "internal/agent/provider/cliprovider/clipspec/models_cah_gen.go",
+]

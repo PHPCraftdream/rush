@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/watchdog"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 )
 
@@ -26,7 +28,7 @@ func TestStreamTitleDoesNotResumeOrClobberCLIIdentity(t *testing.T) {
 		fantasy.NewSystemMessage("title system with multiple lines\nsecond system line"),
 		fantasy.NewUserMessage("Generate a concise title for:\n\nactual request <think>consider it</think>"),
 	}}
-	entry := CLISessionEntry{CLISessionID: "old-cli-session", PrefixHash: hashPromptPrefix(call.Prompt)}
+	entry := newCLISessionEntry("old-cli-session", call.Prompt[:1], "")
 	cache.Set(key, entry)
 	argsFile := filepath.Join(t.TempDir(), "args.txt")
 	argsPath := strings.ReplaceAll(argsFile, "\\", "/")
@@ -69,6 +71,142 @@ func TestStreamTitleDoesNotResumeOrClobberCLIIdentity(t *testing.T) {
 	}
 	if got, ok := cache.Get(key); !ok || got != entry {
 		t.Fatalf("title altered CLI cache: got=%+v ok=%v", got, ok)
+	}
+}
+
+// A CLI session is resumed only by a request that extends what it holds.
+func TestStreamResumesOnlyAnExtendedHistory(t *testing.T) {
+	dir := t.TempDir()
+	seenFile := filepath.Join(dir, "seen.txt")
+	exit := "0"
+	m := &cliModel{
+		spec: CLISpec{
+			ModelID: "cli-claude-resume", Binary: "bash", NoPTY: true, SupportsResume: true,
+			PromptFlag: "-p", StdinPrintFlag: "-p", NewPartParser: clipspec.ClaudePartParser,
+			BuildArgs: func(bool) []string {
+				return []string{"-c", "{ printf '%s\\n' \"$0\" \"$@\"; cat; } > '" + filepath.ToSlash(seenFile) + "'; " +
+					`printf '%s\n' '{"type":"system","subtype":"init","session_id":"cli-one"}' ` +
+					`'{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"first\n\n"}}}' ` +
+					`'{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"second"}}}' ` +
+					`'{"type":"result"}'; exit ` + exit}
+			},
+		},
+		cliSessions: csync.NewMap[string, CLISessionEntry](), workingDir: dir,
+	}
+	ctx := context.WithValue(t.Context(), SessionIDContextKey, "resume-session")
+	run := func(prompt fantasy.Prompt) string {
+		stream, err := m.Stream(ctx, fantasy.Call{Prompt: prompt})
+		if err != nil {
+			t.Fatalf("Stream() error: %v", err)
+		}
+		for part := range stream {
+			if part.Type == fantasy.StreamPartTypeError && exit == "0" {
+				t.Fatalf("stream error: %v", part.Error)
+			}
+		}
+		seen, err := os.ReadFile(seenFile)
+		if err != nil {
+			t.Fatalf("read child input: %v", err)
+		}
+		return string(seen)
+	}
+	// Stored history splits the answer around a tool call.
+	answer := fantasy.Message{Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{
+		fantasy.TextPart{Text: "first"}, fantasy.TextPart{Text: "second"},
+	}}
+	first := fantasy.Prompt{fantasy.NewSystemMessage("system"), fantasy.NewUserMessage("question one")}
+	if seen := run(first); strings.Contains(seen, "--resume") {
+		t.Fatalf("first request resumed: %q", seen)
+	}
+	next := append(append(fantasy.Prompt{}, first...), answer,
+		fantasy.NewUserMessage("todo snapshot"), fantasy.NewUserMessage("question two"))
+	seen := run(next)
+	if !strings.Contains(seen, "--resume\ncli-one\n") || !strings.HasSuffix(seen, "todo snapshot\n\nquestion two") || strings.Contains(seen, "question one") {
+		t.Fatalf("continuation did not resume with the new messages only: %q", seen)
+	}
+	// Rerun: the same message again, its answer deleted.
+	if seen := run(next); strings.Contains(seen, "--resume") {
+		t.Fatalf("repeated request resumed the deleted branch: %q", seen)
+	}
+	exit = "1"
+	run(append(append(fantasy.Prompt{}, next...), answer, fantasy.NewUserMessage("question three")))
+	if _, ok := m.cliSessions.Get("resume-session:cli-claude-resume"); ok {
+		t.Fatal("a failed turn left its CLI session behind")
+	}
+}
+
+// A CLI that stays open after its final event is stopped and the turn succeeds.
+func TestStreamStopsCLIThatStaysOpenAfterResult(t *testing.T) {
+	grace := cliExitGrace
+	cliExitGrace = 500 * time.Millisecond
+	t.Cleanup(func() { cliExitGrace = grace })
+	for _, noPTY := range []bool{false, true} {
+		dir := t.TempDir()
+		t.Cleanup(func() { waitForRemovable(t, dir, 5*time.Second) })
+		m := &cliModel{workingDir: dir, spec: CLISpec{
+			ModelID: "cli-claude-hung", Binary: "bash", NoPTY: noPTY, AlwaysStdin: true,
+			NewPartParser: clipspec.ClaudePartParser,
+			BuildArgs: func(bool) []string {
+				return []string{"-c", `printf '%s\n' '{"type":"result"}'; sleep 60`}
+			},
+		}}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		session, err := m.StartStream(ctx, fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("x")}})
+		if err != nil {
+			t.Fatalf("StartStream() error: %v", err)
+		}
+		var finished bool
+		for part := range session.Stream() {
+			switch part.Type {
+			case fantasy.StreamPartTypeFinish:
+				finished = true
+			case fantasy.StreamPartTypeError:
+				t.Fatalf("noPTY=%v: %v", noPTY, part.Error)
+			}
+		}
+		if !finished {
+			t.Fatalf("noPTY=%v: no finish", noPTY)
+		}
+		select {
+		case <-session.Done():
+		case <-time.After(10 * time.Second):
+			t.Fatalf("noPTY=%v: the CLI process was left running", noPTY)
+		}
+	}
+}
+
+// A tool still running after the result is background work, not a hang.
+func TestStreamKeepsCLIRunningAToolAfterResult(t *testing.T) {
+	grace := cliExitGrace
+	cliExitGrace = 500 * time.Millisecond
+	t.Cleanup(func() { cliExitGrace = grace })
+	dir := t.TempDir()
+	t.Cleanup(func() { waitForRemovable(t, dir, 5*time.Second) })
+	marker := filepath.Join(dir, "survived")
+	script := `printf '%s\n' '{"type":"result"}'; ` +
+		`printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}'; ` +
+		`sleep 3; : > '` + filepath.ToSlash(marker) + `'; ` +
+		`printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}'`
+	m := &cliModel{workingDir: dir, spec: CLISpec{
+		ModelID: "cli-claude-busy", Binary: "bash", NoPTY: true, AlwaysStdin: true,
+		NewPartParser: clipspec.ClaudePartParser,
+		BuildArgs:     func(bool) []string { return []string{"-c", script} },
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	ctx = clipspec.WithToolActivity(ctx, clipspec.ToolActivity{})
+	session, err := m.StartStream(ctx, fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("x")}})
+	if err != nil {
+		t.Fatalf("StartStream() error: %v", err)
+	}
+	for part := range session.Stream() {
+		if part.Type == fantasy.StreamPartTypeError {
+			t.Fatal(part.Error)
+		}
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the CLI was stopped while its tool was running: %v", err)
 	}
 }
 
@@ -611,5 +749,86 @@ func TestClaudeSpecKeepsStdinPrintFlag(t *testing.T) {
 	spec := clipspec.ClaudeSpec("cli-claude-test", "test", "haiku", 1)
 	if spec.StdinPrintFlag != "-p" {
 		t.Fatalf("claude StdinPrintFlag = %q, want -p", spec.StdinPrintFlag)
+	}
+}
+
+// Revert-check: provider_stream.go's tracker.Line(line); without it every case
+// that expects no stall is killed.
+func TestStreamCLIToolsAndWatchdog(t *testing.T) {
+	t.Parallel()
+	shell, err := resolveBinary("bash")
+	if err != nil {
+		t.Skipf("bash not found: %v", err)
+	}
+	const (
+		idle = 4 * time.Second
+		long = "sleep 6"
+		hang = "sleep 60"
+
+		codexStart = `{"type":"item.started","item":{"id":"i1","type":"command_execution"}}`
+		codexEnd   = `{"type":"item.completed","item":{"id":"i1","type":"command_execution"}}`
+		reasoning  = `{"type":"item.completed","item":{"id":"r","type":"reasoning"}}`
+	)
+	for _, tc := range []struct {
+		name    string
+		parser  func() func([]byte) (fantasy.StreamPart, bool)
+		steps   []string
+		stalled bool
+	}{
+		{"codex command", clipspec.CodexPartParser, []string{codexStart, long, codexEnd}, false},
+		{"claude tool", clipspec.ClaudePartParser, []string{
+			`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Task"}]}}`,
+			long,
+			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}`,
+		}, false},
+		{"gemini tool", clipspec.GeminiPartParser, []string{
+			`{"type":"tool_use","tool_name":"run_shell_command","tool_id":"g1"}`,
+			long,
+			`{"type":"tool_result","tool_id":"g1"}`,
+		}, false},
+		{"codex silent events", clipspec.CodexPartParser, []string{reasoning, "sleep 2", reasoning, "sleep 2", reasoning, "sleep 2", reasoning}, false},
+		{"hung", clipspec.CodexPartParser, []string{reasoning, hang}, true},
+		{"hung after tool", clipspec.CodexPartParser, []string{codexStart, codexEnd, hang}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var script strings.Builder
+			for _, step := range tc.steps {
+				if strings.HasPrefix(step, "{") {
+					script.WriteString("printf '%s\\n' '" + step + "'\n")
+				} else {
+					script.WriteString(step + "\n")
+				}
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "fake-cli.sh")
+			if err := os.WriteFile(path, []byte(script.String()), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			m := &cliModel{workingDir: dir, spec: CLISpec{
+				ModelID: "cli-test", Binary: shell, AlwaysStdin: true, NewPartParser: tc.parser,
+				BuildArgs: func(bool) []string { return []string{filepath.ToSlash(path)} },
+			}}
+			ctx, cancel := context.WithCancel(context.Background())
+			wd := watchdog.StartStreamWatchdog(ctx, cancel, idle, 100*time.Millisecond, nil, false, 0, time.Minute, 0, nil)
+			defer func() { <-wd.Done }()
+			defer cancel()
+			stream, err := m.Stream(clipspec.WithToolActivity(ctx, clipspec.ToolActivity{
+				Alive:    wd.Bump,
+				Started:  func(string, string) { wd.ToolStarted() },
+				Finished: wd.ToolFinished,
+			}), fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("test")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var finished bool
+			for part := range stream {
+				wd.Bump()
+				finished = finished || part.Type == fantasy.StreamPartTypeFinish
+			}
+			if wd.Stalled.Load() != tc.stalled || finished == tc.stalled {
+				t.Fatalf("stalled=%v finished=%v, want stalled=%v", wd.Stalled.Load(), finished, tc.stalled)
+			}
+		})
 	}
 }

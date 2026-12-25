@@ -1,9 +1,11 @@
 package providers
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -15,6 +17,23 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/spf13/cobra"
 )
+
+// apiKeyFlag returns --api-key; "-" reads one line from stdin, which keeps the
+// key out of the process list.
+func apiKeyFlag(cmd *cobra.Command) (string, error) {
+	value, _ := cmd.Flags().GetString("api-key")
+	if value != "-" {
+		return value, nil
+	}
+	line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read --api-key from stdin: %w", err)
+	}
+	if line = strings.TrimSpace(line); line == "" {
+		return "", errors.New("--api-key -: stdin is empty")
+	}
+	return line, nil
+}
 
 var providersSetCmd = &cobra.Command{
 	Use:   "set <id>",
@@ -37,6 +56,9 @@ a window — set --peak-hours first.`,
 	Example: `
 # Set api key in global config (default scope)
 rush providers set openai --api-key=$OPENAI_API_KEY
+
+# Read the key from stdin, so it is not visible in the process list
+rush providers set openai --api-key - < key.txt
 
 # Pin a custom base URL just for this workspace
 rush providers set openai --local --base-url=http://localhost:11434/v1
@@ -61,7 +83,10 @@ rush providers set openai --peak-hours 09:00-18:00 --peak-hours-message "Low quo
 		id := args[0]
 		updates := map[string]any{}
 		if cmd.Flags().Changed("api-key") {
-			v, _ := cmd.Flags().GetString("api-key")
+			v, err := apiKeyFlag(cmd)
+			if err != nil {
+				return err
+			}
 			updates["providers."+provpeak.EscapeSJSONPathComponent(id)+".api_key"] = v
 		}
 		if cmd.Flags().Changed("base-url") {
@@ -224,7 +249,10 @@ rush providers add zai --name "Z.AI" --type openai-compat --peak-hours 09:00-18:
 		name, _ := cmd.Flags().GetString("name")
 		typeStr, _ := cmd.Flags().GetString("type")
 		baseURL, _ := cmd.Flags().GetString("base-url")
-		apiKey, _ := cmd.Flags().GetString("api-key")
+		apiKey, err := apiKeyFlag(cmd)
+		if err != nil {
+			return err
+		}
 		enable, _ := cmd.Flags().GetBool("enable")
 
 		var peakHours *config.PeakHoursWindow

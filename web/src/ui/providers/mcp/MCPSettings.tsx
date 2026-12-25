@@ -1,4 +1,5 @@
 import type { MouseEvent } from "react";
+import { dialogProps } from "../../shared/dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import { mcpCarburetor } from "../../../state/config/mcp";
@@ -148,6 +149,7 @@ export class MCPSettings extends AntiHookComponent<IMCPSettingsProps, IMCPSettin
         onClick={onClose}
       >
         <div
+          {...dialogProps("MCP servers")}
           className="bg-canvas border border-surface rounded-2xl shadow-xl w-full max-w-lg overflow-hidden flex flex-col max-h-[80vh] chat-font"
           onClick={this.stopPropagation}
         >

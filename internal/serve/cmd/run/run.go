@@ -32,12 +32,13 @@ import (
 )
 
 var runCmd = &cobra.Command{
-	Aliases: []string{"r"},
-	Use:     "run [prompt...]",
-	Args:    cobra.ArbitraryArgs,
-	Short:   "Run a single non-interactive prompt",
-	Long:    runLongHelp + "\n\nA stop refusal exits with code 75.",
-	Example: runExample,
+	Aliases:     []string{"r"},
+	Use:         "run [prompt...]",
+	Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentRefuse},
+	Args:        cobra.ArbitraryArgs,
+	Short:       "Run a single non-interactive prompt",
+	Long:        runLongHelp + "\n\nA stop refusal exits with code 75.",
+	Example:     runExample,
 	RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 		// FIRST, before any slow boot work (config load, MCP init): if all
 		// three std streams are redirected (detached orchestrator launch),
@@ -271,6 +272,9 @@ var runCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		if err := cmdkit.EarlyProjectConsentGate(cmd); err != nil {
+			return err
+		}
 
 		ctx, cancel := cliproc.CommandSignalContext(context.Background(), cliproc.CancelSignals()...)
 		defer cancel()
@@ -301,7 +305,7 @@ var runCmd = &cobra.Command{
 		var stopDeadline func()
 		ctx, stopDeadline = runfinish.InstallRunDeadline(ctx, timeoutDur,
 			resolveDefaultHardTimeout(os.Getenv("RUSH_RUN_DEFAULT_HARD_TIMEOUT")),
-			runfinish.HardKillGrace, os.Stderr, clijournal.ExitWithAudit)
+			runfinish.HardKillGrace, os.Stderr, runfinish.StopTreesThenExit(clijournal.ExitWithAudit))
 		defer stopDeadline()
 
 		// Fork patch (worktree delegation): --worktree resolves or
@@ -509,14 +513,9 @@ var runCmd = &cobra.Command{
 		if errors.As(runErr, &stoppedErr) {
 			return StopError{Message: stoppedErr.Error()}
 		}
-		// Fork patch: --fail-on-review maps a "fail" reviewer verdict
-		// to a dedicated exit code. Guarded by runErr == nil so a run
-		// that itself failed keeps its own error exit code, and by
-		// res != nil for defensive symmetry with the result contract.
-		if runErr == nil && res != nil {
-			if _, hit := runfinish.ReviewVerdictExitCode(res.ReviewVerdict, failOnReview); hit {
-				return &runfinish.ReviewFailError{Verdict: res.ReviewVerdict, SessionID: res.SessionID}
-			}
+		// A run that itself failed keeps its own error exit code.
+		if runErr == nil {
+			return runfinish.ResultExitError(res, failOnReview)
 		}
 		return runErr
 	},

@@ -57,7 +57,7 @@ between turns or a running job that outlived the killed process.`,
 	Example: `
 # Wipe history, keep system prompt, continue with same id
 rush sessions reset pr-42
-rush run --session pr-42 "try again with the fresh context"
+rush run --role smart --session pr-42 "try again with the fresh context"
 
 # Reset even if a stale lock from a crashed process is in the way
 rush sessions reset pr-42 --force

@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
 )
 
@@ -489,13 +490,17 @@ func isInSkillsPath(filePath string, skillsPaths []string) bool {
 	if len(skillsPaths) == 0 {
 		return false
 	}
+	// EvalSymlinks below would open a network target before the question.
+	if _, network := fsext.LinkTarget("", filePath); network {
+		return false
+	}
 
 	absFilePath, err := filepath.Abs(filePath)
 	if err != nil {
 		return false
 	}
 
-	evalFilePath, err := filepath.EvalSymlinks(absFilePath)
+	evalFilePath, err := fsext.EvalLinks(absFilePath)
 	if err != nil {
 		return false
 	}
@@ -506,7 +511,7 @@ func isInSkillsPath(filePath string, skillsPaths []string) bool {
 			continue
 		}
 
-		evalSkillsPath, err := filepath.EvalSymlinks(absSkillsPath)
+		evalSkillsPath, err := fsext.EvalLinks(absSkillsPath)
 		if err != nil {
 			continue
 		}

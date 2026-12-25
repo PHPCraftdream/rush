@@ -93,6 +93,12 @@ type CLISpec struct {
 	EffortLevels []string
 }
 
+// Confinable reports whether rush can remove the CLI's own tools. Only claude
+// can: qwen's --allowed-tools merely pre-approves.
+func (s CLISpec) Confinable() bool {
+	return s.SupportsRestrictedTools && s.Binary == "claude"
+}
+
 // claudeArgs returns a BuildArgs func for a claude CLI model.
 // extra allows passing additional static flags (e.g. "--effort", "high").
 func claudeArgs(model string, extra ...string) func(bool) []string {
@@ -141,6 +147,8 @@ func CodexMCPConfigArgs(addr string) []string {
 	return []string{
 		"-c", fmt.Sprintf("mcp_servers.rush.url=%q", urlNoToken),
 		"-c", "mcp_servers.rush.bearer_token_env_var=" + CodexMCPTokenEnvVar,
+		// codex's short default cuts long commands and questions to the user.
+		"-c", "mcp_servers.rush.tool_timeout_sec=86400",
 	}
 }
 
@@ -239,12 +247,12 @@ func codexSpec(modelID, modelName, modelArg string, effortLevels []string) CLISp
 // cap, so constrained role calls are rejected rather than widened.
 func geminiSpec(modelID, modelName, modelArg string) CLISpec {
 	if modelID == "cli-qwen" {
-		// Qwen supports per-invocation --allowed-tools with --exclude-tools.
+		// Qwen's --allowed-tools only pre-approves: its own tools stay.
 		return CLISpec{
 			ModelID: modelID, ModelName: modelName, ContextWindow: 1_000_000,
 			Binary: "qwen", BuildArgs: qwenArgs(), NewPartParser: claudePartParser,
 			ParseUsageLine: claudeParseUsageLine, AlwaysStdin: true,
-			QwenMCPIntegration: true, SupportsRestrictedTools: true,
+			QwenMCPIntegration: true,
 		}
 	}
 	return CLISpec{
@@ -312,16 +320,15 @@ var All = append([]CLISpec{
 	geminiSpec("cli-gemini-flash-lite", "Gemini 3.1 Flash-Lite (CLI)", "gemini-3.1-flash-lite"),
 	geminiSpec("cli-gemini-pro", "Gemini 3.1 Pro (CLI)", "gemini-3.1-pro-preview"),
 	{
-		ModelID:                 "cli-qwen",
-		ModelName:               "Qwen 3.5 Plus (CLI)",
-		ContextWindow:           1_000_000,
-		Binary:                  "qwen",
-		BuildArgs:               qwenArgs(),
-		NewPartParser:           claudePartParser,
-		ParseUsageLine:          claudeParseUsageLine,
-		AlwaysStdin:             true,
-		QwenMCPIntegration:      true,
-		SupportsRestrictedTools: true,
+		ModelID:            "cli-qwen",
+		ModelName:          "Qwen 3.5 Plus (CLI)",
+		ContextWindow:      1_000_000,
+		Binary:             "qwen",
+		BuildArgs:          qwenArgs(),
+		NewPartParser:      claudePartParser,
+		ParseUsageLine:     claudeParseUsageLine,
+		AlwaysStdin:        true,
+		QwenMCPIntegration: true,
 	},
 	// OpenAI's `codex` CLI. Context windows and effort levels come from the
 	// model registry embedded in codex.exe itself (codex-cli 0.147.0), which

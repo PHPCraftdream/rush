@@ -323,7 +323,7 @@ func TestSessionWebSocketAddUnknownNeedThroughRealIntake(t *testing.T) {
 	}
 	f := newBatchFixture(t, provider)
 	t.Cleanup(releaseProvider)
-	token := f.token(t, "wsneed", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	token := f.token(t, "wsneed", []string{"admin"}, "auto", config.APITokenBinding{})
 	ctx := clientContext(t)
 	client := f.apiClient(t, token)
 	created, err := client.CreateBatch(ctx, []byte(`{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"hold for Add"}}]}`), "")
@@ -371,7 +371,7 @@ func TestWebSocketBatchAddAuthorIDIsNeverAnAddress(t *testing.T) {
 	}
 	f := newBatchFixture(t, provider)
 	t.Cleanup(releaseProvider)
-	token := f.token(t, "wsaddr", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	token := f.token(t, "wsaddr", []string{"admin"}, "auto", config.APITokenBinding{})
 	ctx := clientContext(t)
 	client := f.apiClient(t, token)
 	first, err := client.CreateBatch(ctx, []byte(`{"mode":"parallel","items":[{"tool":"agent","input":{"prompt":"hold"}}]}`), "")
@@ -767,7 +767,7 @@ func TestSessionWebSocketSequentialAddValidAndCycleThroughRealIntake(t *testing.
 	}
 	f := newBatchFixture(t, provider)
 	t.Cleanup(releaseProvider)
-	token := f.token(t, "wsseq", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	token := f.token(t, "wsseq", []string{"admin"}, "auto", config.APITokenBinding{})
 	ctx := clientContext(t)
 	client := f.apiClient(t, token)
 	created, err := client.CreateBatch(ctx, []byte(`{"mode":"sequential","items":[{"id":"seed","tool":"agent","input":{"prompt":"hold for Add"}}]}`), "")
