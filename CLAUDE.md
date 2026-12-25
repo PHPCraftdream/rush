@@ -339,7 +339,10 @@ queue. These rules follow from that.
   changed non-Go files are tested too, and the probe of a train head also
   compiles the whole tree (`go vet ./...` on linux and windows) and runs the
   web jobs when `web/` changed. On 2026-12-25 two full runs failed on what
-  narrower probes could not see.
+  narrower probes could not see. A heavy package
+  (`agent`, `app`, `config`, `serve/server/server`, `serve/cmd/cli` and its
+  end-to-end packages) takes its own job: run together on one Windows runner
+  they pass the 30-minute test timeout although no test hangs.
 - **Every lane is probed alone, right after its commit.** Do not wait for the
   train, and do not start a lane on top of one whose probe is not green yet.
   A defect found only by reading the code also needs its fix removed in the
