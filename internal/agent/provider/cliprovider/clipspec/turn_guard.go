@@ -6,8 +6,12 @@ package clipspec
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
 	"slices"
 	"strconv"
+	"sync"
 
 	"charm.land/fantasy"
 )
@@ -18,7 +22,12 @@ type RunGuard struct {
 	MaxTokens int64   // > 0: stop once the stream reports more
 	// Loop is the agent's repeated-call rule, fed one finished tool call per step.
 	Loop func([]fantasy.StepResult) (LoopStop, bool)
+	// Notices is the run's diagnostic writer; may be nil.
+	Notices io.Writer
 }
+
+// costUnenforced holds the models already warned about.
+var costUnenforced sync.Map
 
 type runGuardKey struct{}
 
@@ -66,8 +75,10 @@ const loopHistory = 32
 
 // TurnGuard applies a RunGuard to one run. Nil-safe; used by one goroutine.
 type TurnGuard struct {
-	guard  RunGuard
-	claude bool
+	guard       RunGuard
+	claude      bool
+	model       string
+	budgetFails bool
 
 	calls   map[string]fantasy.ToolCallContent
 	steps   []fantasy.StepResult
@@ -83,15 +94,35 @@ func NewTurnGuard(ctx context.Context, spec CLISpec) *TurnGuard {
 	if !ok || ctx.Value(TitleGenerationContextKey) == true {
 		return nil
 	}
-	return &TurnGuard{guard: g, claude: spec.Binary == "claude", calls: map[string]fantasy.ToolCallContent{}}
+	return &TurnGuard{
+		guard: g, claude: spec.Binary == "claude", model: spec.ModelID,
+		budgetFails: ctx.Value(budgetStopFailsKey{}) == true,
+		calls:       map[string]fantasy.ToolCallContent{},
+	}
 }
 
-// Args adds claude's own spend cap; the other CLIs have none.
+// Args adds claude's own spend cap; the other CLIs have none, and report no
+// cost either, so their cap is only warned about.
 func (t *TurnGuard) Args(args []string) []string {
-	if t == nil || !t.claude || t.guard.BudgetUSD <= 0 {
+	if t == nil || t.guard.BudgetUSD <= 0 {
+		return args
+	}
+	if !t.claude {
+		t.warnCostUnenforced()
 		return args
 	}
 	return append(args, "--max-budget-usd", strconv.FormatFloat(t.guard.BudgetUSD, 'f', 4, 64))
+}
+
+// warnCostUnenforced says it once per model per process.
+func (t *TurnGuard) warnCostUnenforced() {
+	if _, seen := costUnenforced.LoadOrStore(t.model, struct{}{}); seen {
+		return
+	}
+	slog.Warn("--max-cost is not enforced for this model: the CLI reports no cost and there is no price for it", "model", t.model)
+	if t.guard.Notices != nil {
+		fmt.Fprintf(t.guard.Notices, "warning: --max-cost is not enforced for %s: the CLI reports no cost and rush has no price for it\n", t.model)
+	}
 }
 
 // Stopped reports that Line asked for the run to be stopped.
