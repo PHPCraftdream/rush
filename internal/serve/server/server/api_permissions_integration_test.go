@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -420,4 +422,82 @@ func TestAPIPermissionsSubAgentRequestReachesCaller(t *testing.T) {
 		t.Fatal("sub-agent tool result was not observed")
 	}
 	awaitAPIPermissionListenerSignal(t, coordinator.cleaned, "coordinator cleanup did not finish")
+}
+
+// A detached sub-agent asks after its run has succeeded: the request must still
+// reach the caller, and the session must accept the next run meanwhile.
+func TestAPIPermissionsDetachedSubAgentAsksAfterRunEnded(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside the workspace\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, err := json.Marshal(map[string]string{"file_path": outside})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runEnded := make(chan struct{})
+	endRun := sync.OnceFunc(func() { close(runEnded) })
+	f := newBatchFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		child := strings.Contains(string(body), "an agent for Rush")
+		first := !strings.Contains(string(body), `"role":"tool"`)
+		switch {
+		case child && first:
+			select {
+			case <-runEnded:
+				_, _ = io.WriteString(w, batchSSEToolCall("call-view", "view", string(args)))
+			case <-r.Context().Done():
+			}
+		case !child && first && strings.Contains(string(body), `"name":"agent"`):
+			_, _ = io.WriteString(w, batchSSEToolCall("call-agent", "agent", `{"prompt":"read the file"}`))
+		default:
+			_, _ = io.WriteString(w, batchSSEText("done"))
+		}
+	})
+	t.Cleanup(endRun)
+	token := f.token(t, "outliving", []string{"read", "run"}, "ask", config.APITokenBinding{})
+	session, err := f.app.Sessions.Create(t.Context(), "outliving sub-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRun := func() string {
+		response := f.do(t, token, http.MethodPost, "/sessions/"+session.ID+"/runs", `{"prompt":"delegate"}`)
+		var run struct {
+			ID string `json:"run_id"`
+		}
+		if response.Status != http.StatusAccepted || json.Unmarshal(response.Body, &run) != nil {
+			t.Fatalf("create run = %d %s", response.Status, response.Body)
+		}
+		return run.ID
+	}
+	runID := startRun()
+	var state struct {
+		State APIRunState `json:"state"`
+	}
+	for deadline := time.Now().Add(30 * time.Second); state.State != APIRunSucceeded; {
+		response := f.do(t, token, http.MethodGet, "/runs/"+runID+"?wait=10", nil)
+		if response.Status != http.StatusOK || json.Unmarshal(response.Body, &state) != nil || time.Now().After(deadline) {
+			t.Fatalf("run = %d %s", response.Status, response.Body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	endRun()
+
+	var pending []APIPermissionRequest
+	for deadline := time.Now().Add(30 * time.Second); len(pending) == 0; {
+		response := f.do(t, token, http.MethodGet, "/permissions", nil)
+		if response.Status != http.StatusOK || json.Unmarshal(response.Body, &pending) != nil || time.Now().After(deadline) {
+			t.Fatalf("the sub-agent's prompt never became visible: %d %s", response.Status, response.Body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pending[0].RunID != runID || pending[0].SessionID == session.ID {
+		t.Fatalf("pending = %+v, want the ended run's sub-agent", pending[0])
+	}
+	startRun()
+	answer := f.do(t, token, http.MethodPost, "/permissions/"+pending[0].ID, `{"decision":"deny"}`)
+	if answer.Status != http.StatusOK {
+		t.Fatalf("answer = %d %s", answer.Status, answer.Body)
+	}
 }

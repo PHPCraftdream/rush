@@ -89,6 +89,7 @@ type APIPermissionBroker struct {
 	healthy       bool
 	Registrations map[string]apiPermissionRegistration
 	bySession     map[string]string
+	lingering     map[string]bool // ended runs still registered
 	pending       map[string]*apiPermissionPending
 	decided       map[string]apiPermissionRegistration
 	decidedOrder  []string
@@ -176,13 +177,27 @@ func (b *APIPermissionBroker) Register(runID, sessionID, tokenID string) error {
 	if b.stopped || !b.started || !b.healthy || b.ctx == nil || b.ctx.Err() != nil {
 		return ErrAPIPermissionUnknown
 	}
-	if prior, ok := b.bySession[sessionID]; ok && prior != runID {
+	if prior, ok := b.bySession[sessionID]; ok && prior != runID && !b.lingering[prior] {
 		return ErrAPIPermissionUnknown
 	}
 	r := apiPermissionRegistration{runID: runID, sessionID: sessionID, tokenID: tokenID}
 	b.Registrations[runID] = r
 	b.bySession[sessionID] = runID
 	return nil
+}
+
+// Linger marks an ended run whose detached work is still live: it keeps its
+// registration, but the next run may take the session over.
+func (b *APIPermissionBroker) Linger(runID string) {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	if _, ok := b.Registrations[runID]; !ok {
+		return
+	}
+	if b.lingering == nil {
+		b.lingering = make(map[string]bool)
+	}
+	b.lingering[runID] = true
 }
 
 // Release ends a run's registration and cancels its outstanding request timers.
@@ -201,7 +216,10 @@ func (b *APIPermissionBroker) Release(runID string) {
 		return
 	}
 	delete(b.Registrations, runID)
-	delete(b.bySession, r.sessionID)
+	delete(b.lingering, runID)
+	if b.bySession[r.sessionID] == runID {
+		delete(b.bySession, r.sessionID)
+	}
 	for id, p := range b.pending {
 		if p.public.RunID == runID {
 			p.state = "expired"

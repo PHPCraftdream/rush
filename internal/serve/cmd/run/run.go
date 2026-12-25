@@ -32,12 +32,13 @@ import (
 )
 
 var runCmd = &cobra.Command{
-	Aliases: []string{"r"},
-	Use:     "run [prompt...]",
-	Args:    cobra.ArbitraryArgs,
-	Short:   "Run a single non-interactive prompt",
-	Long:    runLongHelp + "\n\nA stop refusal exits with code 75.",
-	Example: runExample,
+	Aliases:     []string{"r"},
+	Use:         "run [prompt...]",
+	Annotations: map[string]string{cmdkit.ConsentAnnotation: cmdkit.ConsentRefuse},
+	Args:        cobra.ArbitraryArgs,
+	Short:       "Run a single non-interactive prompt",
+	Long:        runLongHelp + "\n\nA stop refusal exits with code 75.",
+	Example:     runExample,
 	RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 		// FIRST, before any slow boot work (config load, MCP init): if all
 		// three std streams are redirected (detached orchestrator launch),
@@ -269,6 +270,9 @@ var runCmd = &cobra.Command{
 		// creation, so a refusal changes nothing.
 		outFiles, err := wtree.ResolveOutFiles(cmd)
 		if err != nil {
+			return err
+		}
+		if err := cmdkit.EarlyProjectConsentGate(cmd); err != nil {
 			return err
 		}
 

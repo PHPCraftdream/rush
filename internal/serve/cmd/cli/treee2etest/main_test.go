@@ -84,6 +84,9 @@ func TestExecuteHelperProcess(t *testing.T) {
 	cliprovider.All = specs
 	cliprovider.AvailableFunc = func() []cliprovider.CLISpec { return specs }
 	log.Setup("", false)
+	if err := cmdtest.TrustProject(args); err != nil {
+		t.Fatal(err)
+	}
 	os.Args = append([]string{"rush"}, args...)
 	cli.Execute()
 	os.Exit(0)
