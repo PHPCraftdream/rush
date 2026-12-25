@@ -58,6 +58,7 @@ func ReadGitSnapshot(ctx context.Context, dir string) GitSnapshot {
 	if head, headErr := EvidenceGit(ctx, dir, "rev-parse", "--short", "HEAD"); headErr == nil {
 		snap.Head = strings.TrimSpace(head)
 	}
+	snap.Root, snap.Untracked = readUntracked(ctx, dir)
 	return snap
 }
 

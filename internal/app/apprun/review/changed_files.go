@@ -1,6 +1,6 @@
 // The additive `changed_files` envelope fields: what THIS run changed,
 // computed from the same before/after GitSnapshot pair the reviewer evidence
-// uses, so no extra git invocations beyond one "rev-parse --show-toplevel"
+// uses, so no extra git invocations beyond one "rev-parse --show-prefix"
 // path-normalisation probe.
 
 package review
@@ -66,6 +66,9 @@ func (b ChangedFilesBaseline) AttachTo(ctx context.Context, r *RunResult) {
 		r.Warnings = append(r.Warnings, "changed_files omitted: working directory is not inside a git work tree (run-start or run-end snapshot unavailable)")
 		return
 	}
+	if !untrackedKnown(b.Before, after) {
+		r.Warnings = append(r.Warnings, "changed_files may list untracked files this run did not touch: untracked files could not be listed")
+	}
 	files := ChangedFilesBetween(context.WithoutCancel(ctx), b.Before, after, b.Dir)
 	if len(files) > ChangedFilesLimit {
 		r.ChangedFilesTruncated = true
@@ -111,15 +114,21 @@ func ChangedFilesBetween(ctx context.Context, before, after GitSnapshot, working
 		// A rename's old path that carries no status line of its own is the
 		// numstat echo of a rename reported under its new path.
 		if _, isSource := renameSources[path]; isSource {
-			if _, inAfterStatus := after.Status[path]; !inAfterStatus {
+			_, inAfterStatus := after.Status[path]
+			if _, untracked := after.Untracked[path]; !inAfterStatus && !untracked {
 				continue
 			}
 		}
 		xy, inAfter := after.Status[path]
+		// A file inside an untracked directory has no status line of its own.
+		_, untracked := after.Untracked[path]
 		var entry ChangedFile
 		switch {
-		case inAfter && xy == "??":
+		case inAfter && xy == "??", !inAfter && untracked:
 			entry = ChangedFile{Path: path, Status: "added"}
+			if _, existed := before.Untracked[path]; existed {
+				entry.Status = "modified"
+			}
 		case inAfter && strings.ContainsRune(xy, 'R') && after.Renames[path] != "":
 			entry = ChangedFile{Path: path, Status: "renamed", From: after.Renames[path]}
 		case inAfter && strings.ContainsRune(xy, 'D'):
@@ -138,7 +147,8 @@ func ChangedFilesBetween(ctx context.Context, before, after GitSnapshot, working
 				entry = ChangedFile{Path: path, Status: "modified"}
 				break
 			}
-			if _, err := os.Stat(filepath.Join(workingDir, filepath.FromSlash(path))); err == nil {
+			rel := relativeToWorkingDir(prefix, path)
+			if _, err := os.Stat(filepath.Join(workingDir, filepath.FromSlash(rel))); err == nil {
 				entry = ChangedFile{Path: path, Status: "modified"}
 			} else {
 				entry = ChangedFile{Path: path, Status: "deleted"}
