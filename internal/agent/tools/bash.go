@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	stopctl "github.com/PHPCraftdream/rush/internal/kit/fs/stopcontrol"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
@@ -191,6 +192,16 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				Action:      "execute",
 				Description: fmt.Sprintf("Execute command: %s", params.Command),
 				Params:      BashPermissionsParams(params),
+			}
+			// The question names where links really lead; the command keeps its path.
+			if params.WorkingDir != "" {
+				if abs, err := filepath.Abs(execWorkingDir); err == nil {
+					if target := writescope.WriteTarget(workingDir, abs); target != abs {
+						asked := BashPermissionsParams(params)
+						asked.WorkingDir = target
+						permissionRequest.Path, permissionRequest.Params = target, asked
+					}
+				}
 			}
 			if authorizer, ok := permissions.(permission.RestrictedRunContextAuthorizer); ok {
 				restricted, allowed := authorizer.AuthorizeRestrictedRunContext(ctx, permissionRequest)

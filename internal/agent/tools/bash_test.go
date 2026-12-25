@@ -330,12 +330,45 @@ type recordingPermissionService struct {
 	requestCount int
 	allow        bool
 	capturedPath string
+	captured     any
 }
 
 func (m *recordingPermissionService) Request(ctx context.Context, req permission.CreatePermissionRequest) (bool, error) {
 	m.requestCount++
-	m.capturedPath = req.Path
+	m.capturedPath, m.captured = req.Path, req.Params
 	return m.allow, nil
+}
+
+func TestBashTool_QuestionNamesTargetBehindLinkedWorkingDir(t *testing.T) {
+	workingDir, outside := t.TempDir(), t.TempDir()
+	link := filepath.Join(workingDir, "alias")
+	if runtime.GOOS == "windows" {
+		out, err := exec.CommandContext(t.Context(), "cmd", "/c", "mklink", "/J", link, outside).CombinedOutput()
+		require.NoError(t, err, string(out))
+	} else {
+		require.NoError(t, os.Symlink(outside, link))
+	}
+	tool, perms := newBashToolWithRecordingPerms(workingDir, true)
+	ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+
+	resp := runBashTool(t, tool, ctx, BashParams{Command: "echo hi > made.txt", WorkingDir: link})
+
+	require.False(t, resp.IsError, resp.Content)
+	want, err := os.Stat(outside)
+	require.NoError(t, err)
+	got, err := os.Stat(perms.capturedPath)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(want, got), perms.capturedPath)
+	// The unresolved spelling also reaches outside: compare the text too.
+	require.NotEqual(t, link, perms.capturedPath)
+	asked, ok := perms.captured.(BashPermissionsParams)
+	require.True(t, ok)
+	require.Equal(t, perms.capturedPath, asked.WorkingDir)
+	// The command keeps the path it was given.
+	var metadata BashResponseMetadata
+	require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &metadata))
+	require.Equal(t, link, metadata.WorkingDirectory)
+	require.FileExists(t, filepath.Join(outside, "made.txt"))
 }
 
 func (m *recordingPermissionService) Grant(req permission.PermissionRequest) {}
