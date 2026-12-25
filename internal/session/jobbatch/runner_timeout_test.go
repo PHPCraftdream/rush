@@ -453,9 +453,13 @@ func TestRuntimeAdoptedLeafKeepsItsDeadline(t *testing.T) {
 
 func TestRuntimePausedTimeoutRearmsAtAnswerAcceptance(t *testing.T) {
 	reportDone := make(chan struct{}, 4)
+	stopReturned := make(chan struct{}, 4)
 	r, e, c, ctx := runtimeTestNew(t, 1, 64, &runnerRequestHooks{afterMessage: func(m runnerMessage) {
-		if m.kind == runnerCompletion {
+		switch m.kind {
+		case runnerCompletion:
 			reportDone <- struct{}{}
+		case runnerStopReturned:
+			stopReturned <- struct{}{}
 		}
 	}})
 	b := runtimeTestSubmit(t, ctx, r, "answer-timeout", OneItem(TaskSpec{Kind: "controlled", Timeout: 5 * time.Second, PauseTimeoutWhenParked: true}))
@@ -490,6 +494,8 @@ func TestRuntimePausedTimeoutRearmsAtAnswerAcceptance(t *testing.T) {
 	// the already-latched timeout rather than continuing the answer.
 	a.report(Result{State: StateCompleted})
 	runtimeTestReceive(t, ctx, reportDone)
+	// The deadline's Stop call pins the handle until it returns; Y is refused until then.
+	runtimeTestReceive(t, ctx, stopReturned)
 	require.NoError(t, r.DeliverParkEvent(ctx, Event{Type: EventParkAcknowledged, Node: v.ID, Token: v.Token, Seq: 1}))
 	view = runtimeTestView(t, ctx, r, v.ID)
 	require.Equal(t, StateTimedOut, view.State)
