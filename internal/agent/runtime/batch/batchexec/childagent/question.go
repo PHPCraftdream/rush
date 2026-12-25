@@ -86,6 +86,10 @@ func (p coordinatorQuestionPublisher) NextChildQuestionSequence(ctx context.Cont
 	return uint64(sequence), nil
 }
 
+// NoInjectAgentNext ends a held-question text: the CLI bridge serves no
+// inject_agent.
+const NoInjectAgentNext = "With no inject_agent tool (a CLI model) you cannot answer it, and agent(resume_session_id) is refused while it waits: tell the person what is asked and end your turn."
+
 // PublishChildQuestion persists the notice before waking its owner.
 func (p coordinatorQuestionPublisher) PublishChildQuestion(ctx context.Context, n QuestionNotice) error {
 	if p.store == nil {
@@ -102,7 +106,7 @@ func (p coordinatorQuestionPublisher) PublishChildQuestion(ctx context.Context, 
 		asks = []resume.Ask{*n.Ask}
 		guidance = fmt.Sprintf("\nAnswer with inject_agent only if this conversation already settles the answer, taking the exact_* fields from inspect_agent's held_question for child_session_id %q; otherwise tell the person what is asked and end your turn.", n.ChildSessionID)
 	}
-	text := marker + "SUB-AGENT QUESTION: " + n.Question + guidance
+	text := marker + "SUB-AGENT QUESTION: " + n.Question + guidance + " " + NoInjectAgentNext
 	if err := p.store.BatchPublishQuestion(ctx, n.Owner, n.NodeID, int64(n.Token), marker, text, asks...); err != nil {
 		return err
 	}

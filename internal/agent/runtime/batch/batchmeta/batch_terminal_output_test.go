@@ -204,7 +204,7 @@ func TestBatchOutputCacheMetadataOnly(t *testing.T) {
 }
 
 func TestFormatAsyncCompletionChildSessionIDEveryBranch(t *testing.T) {
-	const suffix = "\n\nchild_session_id=child-123 (resume with agent(resume_session_id=child-123); inject_agent addresses a running child)"
+	const suffix = "\n\nchild_session_id=child-123 (resume with agent(resume_session_id=child-123); inject_agent, if you have it, addresses a running child)"
 	for _, tc := range []struct {
 		name       string
 		completion batchdispatch.AsyncCompletion
