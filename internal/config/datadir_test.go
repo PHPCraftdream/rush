@@ -107,7 +107,6 @@ func TestLoad_LinkedWorktree_RedirectsToMainDataDir(t *testing.T) {
 		require.Equal(t, filepath.Join(mainRoot, ".rush"), store.Config().Options.DataDirectory)
 		require.Equal(t, DataDirSourceShared, store.DataDirSource())
 		require.False(t, store.WorkspaceHome())
-		require.False(t, WorkspaceHome(), "WorkspaceHome must follow the source")
 	})
 
 	t.Run("subdirectory of the worktree", func(t *testing.T) {
@@ -126,8 +125,6 @@ func TestLoad_LinkedWorktree_RedirectsToMainDataDir(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, filepath.Join(mainRoot, ".rush"), store.Config().Options.DataDirectory)
 	})
-
-	t.Cleanup(func() { setDataDirHomeForTest(true) })
 }
 
 // TestLoad_LegacyLocalRushDB_Rules: an existing worktree-local rush.db is
@@ -171,7 +168,6 @@ func TestLoad_LegacyLocalRushDB_Rules(t *testing.T) {
 			}
 			store, err := Load(wtRoot, "", false)
 			require.NoError(t, err)
-			t.Cleanup(func() { setDataDirHomeForTest(true) })
 			if tc.old || tc.new {
 				require.Equal(t, local, store.Config().Options.DataDirectory)
 				require.Equal(t, DataDirSourceLegacyLocal, store.DataDirSource())
@@ -196,7 +192,6 @@ func TestLoad_LegacyLocalRushDB_Rules(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, mainData, store.Config().Options.DataDirectory)
 		require.Equal(t, DataDirSourceShared, store.DataDirSource())
-		t.Cleanup(func() { setDataDirHomeForTest(true) })
 	})
 
 	t.Run("skills-only .rush without rush.db does not block shared", func(t *testing.T) {
@@ -207,7 +202,6 @@ func TestLoad_LegacyLocalRushDB_Rules(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, filepath.Join(mainRoot, ".rush"), store.Config().Options.DataDirectory)
 		require.Equal(t, DataDirSourceShared, store.DataDirSource())
-		t.Cleanup(func() { setDataDirHomeForTest(true) })
 	})
 }
 
@@ -370,8 +364,6 @@ func TestLoad_WS3_ReloadAndRescueParity(t *testing.T) {
 	rescued, err := ResolveDataDirectory(wtRoot, "")
 	require.NoError(t, err)
 	require.Equal(t, mainData, rescued, "rescue resolution must match Load")
-
-	t.Cleanup(func() { setDataDirHomeForTest(true) })
 }
 
 // TestLoad_UnderTest_NoRedirectionWithoutSeam: under a test binary the
@@ -408,7 +400,6 @@ func TestLoad_DevBuild_IsolatedInLinkedWorktree(t *testing.T) {
 	}
 	allowRedirection(t)
 	isolateAllGlobalConfigPaths(t)
-	t.Cleanup(func() { setDataDirHomeForTest(true) })
 
 	mainRoot, wtRoot := makeMainRepoWithWorktree(t)
 
@@ -500,19 +491,6 @@ func TestMarkSharedWorkspace_IdempotentAndDeterministic(t *testing.T) {
 	require.False(t, sharedMarkerExists(t.TempDir(), ws), "another data dir has no marker")
 }
 
-// TestWorkspaceHome_FollowsLoadSource: Load flips the process flag for a
-// shared resolution and restores it for a home one; reload never touches
-// it (WS-3).
-//
-// Revert-check: keep WorkspaceHome constant true and this test fails.
-func TestWorkspaceHome_FollowsLoadSource(t *testing.T) {
-	t.Cleanup(func() { setDataDirHomeForTest(true) })
-	setDataDirHomeForTest(false)
-	require.False(t, WorkspaceHome())
-	setDataDirHomeForTest(true)
-	require.True(t, WorkspaceHome())
-}
-
 // TestResolveDataDirectory_LegacyLocalParity: the rescue resolution
 // returns the adopted legacy-local directory, matching Load.
 func TestResolveDataDirectory_LegacyLocalParity(t *testing.T) {
@@ -534,5 +512,4 @@ func TestResolveDataDirectory_LegacyLocalParity(t *testing.T) {
 	store, err := Load(wtRoot, "", false)
 	require.NoError(t, err)
 	require.Equal(t, rescued, store.Config().Options.DataDirectory)
-	t.Cleanup(func() { setDataDirHomeForTest(true) })
 }

@@ -17,7 +17,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -141,10 +143,10 @@ func TestResolveSession_ForeignWorkspaceGoneIsReportedAsSuch(t *testing.T) {
 
 // TestResolveSession_LegacyRowIsRefusedFromLinkedAndDrivenFromHome: the WS-1
 // predicate's legacy half, from all three sides. A row with no binding at all
-// (”) belongs to the owner of the data directory. Today every process owns
-// its data directory (config.WorkspaceHome() == true until SD-D #1143), so a
+// (”) belongs to the owner of the data directory. An ordinary checkout owns
+// its data directory (ConfigStore.WorkspaceHome is true), so a
 // git-checkout process with a NON-EMPTY workspace drives the legacy row too;
-// only the shared-from-linked process SD-D will introduce (home=false)
+// only a shared-from-linked process (home=false)
 // refuses it, because in a shared database it cannot tell that row from one
 // its own checkout's pre-WS-1 binary created.
 //
@@ -215,6 +217,51 @@ func TestResolveSession_UseLastContinuesLegacyFromGitCheckout(t *testing.T) {
 	sess, err := application.resolveSession(ctx, "", true)
 	require.NoError(t, err, "--continue must find the legacy row from its git-checkout owner")
 	require.NotEmpty(t, sess.ID)
+}
+
+// TestNew_HomeFlagBelongsToTheAppsStore: the main checkout's store and a
+// linked worktree's store on the shared data directory live in one process;
+// each App takes the flag of its own store, whatever was loaded last.
+//
+// Revert-check: `home := true` in New fails the linked assertion; a
+// process-wide last-Load-wins flag fails the main one.
+func TestNew_HomeFlagBelongsToTheAppsStore(t *testing.T) {
+	ctx := context.Background()
+	// Linked-worktree detection is off under a test binary.
+	t.Cleanup(datadir.SetDataDirRedirectionOverride(1))
+	// Long paths: Windows runners hand out 8.3 temp names, git reports long ones.
+	mainRoot, err := filepath.EvalSymlinks(wsGitRepo(t))
+	require.NoError(t, err)
+	linked := filepath.Join(t.TempDir(), "linked")
+	for _, args := range [][]string{
+		{"-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "init"},
+		{"worktree", "add", "-q", linked, "-b", "linked"},
+	} {
+		cmd := platform.Command(ctx, "git", args...)
+		cmd.Dir = mainRoot
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "git %v: %s", args, out)
+	}
+	mainData := t.TempDir()
+	sharedData := filepath.Join(mainRoot, ".rush")
+	mainStore, err := config.Init(mainRoot, mainData, false)
+	require.NoError(t, err)
+	linkedStore, err := config.Init(linked, sharedData, false)
+	require.NoError(t, err)
+
+	newApp := func(store *config.ConfigStore, dataDir string) *App {
+		conn, err := db.Connect(ctx, dataDir)
+		require.NoError(t, err)
+		// Two apps in one process: each needs its own MCP owner.
+		owner, err := mcp.AcquireStandalone()
+		require.NoError(t, err)
+		application, err := New(ctx, conn, store, WithMCPOwner(owner))
+		require.NoError(t, err)
+		t.Cleanup(application.Shutdown)
+		return application
+	}
+	require.True(t, newApp(mainStore, mainData).ProcessHome())
+	require.False(t, newApp(linkedStore, sharedData).ProcessHome())
 }
 
 // TestResolveSession_OwnSessionIsDrivenFromItsOwnWorkspace: the symmetric

@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Revert-check: dropping both IsRegular checks of OpenRegularOSFile opens the
+// directory and fails this test.
 func TestOpenRegularFileRejectsWindowsNonregularPath(t *testing.T) {
 	t.Parallel()
 

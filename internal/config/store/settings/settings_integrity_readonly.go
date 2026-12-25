@@ -117,3 +117,35 @@ func CheckProcessPasswordReadOnly(password, globalDataPath, workspacePath, worki
 	}
 	return nil
 }
+
+// CheckGrantPassword refuses a new grant of rights while a settings lock is set
+// unless the process password opens it. locked reports that a lock is set.
+func CheckGrantPassword(workspacePath, workingDir string) (locked bool, err error) {
+	globals, locals, err := collectSettingsSourceHashes([]settingsLockSource{
+		{path: datadir.GlobalConfigData(), global: true},
+		{path: canonicalGlobalDataPath(), global: true},
+		{path: workspacePath},
+		{path: naturalWorkspaceSettingsPath(workingDir)},
+		{path: filepath.Join(workingDir, "rush.json")},
+	})
+	if err != nil {
+		return true, settingsLockReadError(err)
+	}
+	checks := globals
+	if len(checks) == 0 {
+		checks = locals
+	}
+	if len(checks) == 0 {
+		return false, nil
+	}
+	password := processPassword()
+	if password == "" {
+		return true, ErrSettingsLocked
+	}
+	for _, hash := range checks {
+		if !VerifyPassword(password, hash) {
+			return true, ErrWrongPassword
+		}
+	}
+	return true, nil
+}

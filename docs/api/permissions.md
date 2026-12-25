@@ -26,6 +26,7 @@ The `permission_request` event is sent on the SSE stream of the run's session (`
 - `POST /api/v1/permissions/{id}` accepts JSON `{"decision":"allow"}` or `{"decision":"deny"}`. Both routes require `run` scope.
 - `allow_session` is not accepted. An unsupported decision receives 400.
 - A missing request receives 404; a request already decided receives 409. If the broker or principal is unavailable, the handlers return 404 (not 503).
+- Work a run detached (a sub-agent, a detached batch call, a background job) can outlive the run's `succeeded` status. The run's permission mode and registration stay until that work ends, so its requests are still listed under the ended run's `run_id`. The next run on the session is accepted meanwhile.
 - A pending request is denied when the run registration ends, the broker is unavailable/stops, or the five-minute timer expires. The permission service itself has no API timeout; the broker owns this timeout.
 
 ## Workspace and approval safety

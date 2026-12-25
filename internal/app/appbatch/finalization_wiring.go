@@ -120,16 +120,12 @@ func InstallAgentFinalizationWiring(h FinalizationHost) error {
 
 // finalizationGateEntry caches one App's terminal gate behind a sync.Once
 // so repeated subscription wiring shares one gate without re-reading the
-// config or rebuilding the store. Entries are keyed per App because tests
-// assemble many App values in one process; the key is the App's stable
-// appbatch.Owner handle (per-App identity), matching the old *App key.
+// config or rebuilding the store. It is a field of the App's Owner handle, so
+// it is collected with the App.
 type finalizationGateEntry struct {
 	once sync.Once
 	gate coresession.FinalizationTerminalGate
 }
-
-// finalizationGates holds the per-App gate cache entries.
-var finalizationGates sync.Map // *Owner -> *finalizationGateEntry
 
 // FinalizationTerminalGate returns the durable terminal gate used to delay
 // terminal deliveries (CLI final output, WS session events, SSE run events)
@@ -149,8 +145,7 @@ func FinalizationTerminalGate(h FinalizationHost) coresession.FinalizationTermin
 	if key == nil {
 		return nil
 	}
-	entryAny, _ := finalizationGates.LoadOrStore(key, &finalizationGateEntry{})
-	entry := entryAny.(*finalizationGateEntry)
+	entry := &key.finalizationGate
 	entry.once.Do(func() { entry.gate = newFinalizationTerminalGate(h) })
 	return entry.gate
 }

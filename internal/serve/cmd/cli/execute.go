@@ -110,6 +110,8 @@ func Execute() {
 	// config/path resolution anywhere in the command tree.
 	cmdkit.ApplyGlobalDir(globalDirFlagFromArgs(os.Args[1:]))
 	journal.JournalExecutionStarted()
+	// Project config commands run only with the operator's consent.
+	config.SetProjectConsentRequired(true)
 	// Every subcommand is registered by now (NewRootCmd has built the tree).
 	root := NewRootCmd()
 	guardUnknownSubcommands(root)
