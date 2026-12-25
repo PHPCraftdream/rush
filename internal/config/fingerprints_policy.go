@@ -4,14 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"maps"
-	"path/filepath"
 	"reflect"
 	"sort"
 
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/config/store/cfgstore"
-	"github.com/PHPCraftdream/rush/internal/kit/fs/home"
 	"github.com/tidwall/gjson"
 )
 
@@ -65,18 +63,6 @@ type (
 // errReloadDiskChanged aliases the cfgstore sentinel so the root retry loop
 // (errors.Is) recognizes the leaf reload engine's instability error.
 var errReloadDiskChanged = cfgstore.ErrReloadDiskChanged
-
-func candidateInputsChanged(workingDir string, configPaths, externalPaths []string, fingerprints map[string]reloadFileFingerprint) bool {
-	return !docread.SameReloadPathSet(configPaths, docread.LookupConfigCandidates(workingDir)) ||
-		!docread.SameReloadPathSet(externalPaths, docread.McpJSONCandidatePaths(workingDir)) ||
-		docread.ReloadFingerprintsChangedWithOwner(fingerprints, func(path string) (int, bool, error) {
-			globalExternal := filepath.Join(home.Dir(), ".claude", ".mcp.json")
-			if docread.NormalizeReloadPath(path) == docread.NormalizeReloadPath(globalExternal) {
-				return homeConfigOwner(), true, nil
-			}
-			return docread.ConfigOwnerPolicyForPath(path, workingDir)
-		})
-}
 
 func initialMCPRevisions(cfg *Config) map[string]uint64 {
 	result := make(map[string]uint64)
