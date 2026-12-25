@@ -93,7 +93,7 @@ func worktreeRoot(dir string) string {
 // and agent layers bind their session service and their turn guard to the
 // canonical checkout root of their working directory. An empty result means
 // "outside any working tree"; ownership's home/not-home question is a
-// SEPARATE flag -- see WorkspaceHome -- and must never be inferred from this
+// SEPARATE flag -- ConfigStore.WorkspaceHome -- and must never be inferred from this
 // value being empty or not. One shared implementation keeps the callers from
 // drifting into different notions of "the workspace". When git gives no answer
 // (it cannot be launched, or it answers non-zero, e.g. "dubious ownership"),
@@ -125,20 +125,4 @@ func dotGitRoot(dir string) string {
 		}
 		abs = parent
 	}
-}
-
-// WorkspaceHome reports whether this process owns ITS OWN data directory
-// rather than a shared directory handed out to linked worktrees (#1142 step
-// C, WS-1: a legacy unbound session row -- workspace_root empty -- is owned
-// by home processes only). This is deliberately NOT derived from the
-// workspace root: it comes from Load's data-directory resolution (SD-D
-// #1143, datadir.go): shared-from-linked -- source shared, or an explicit
-// --data-dir / options.data_directory resolving to <main>/.rush inside a
-// linked worktree -- is not home; everything else is. Load stores the
-// flag exactly once per process and reload never changes it (WS-3). This
-// function is the SINGLE source of the flag: app wiring passes its value
-// into the session/wake/queue services, and the agent guard and the server
-// read it directly, so no call site recomputes it from the workspace root.
-func WorkspaceHome() bool {
-	return workspaceHomeFlag.Load()
 }

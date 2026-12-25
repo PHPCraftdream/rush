@@ -19,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/admin/serverctl/serve"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 )
 
 const serveTestWait = 45 * time.Second
@@ -140,6 +141,9 @@ func TestExecuteServeAPIProcessHelper(t *testing.T) {
 	serve.InjectStdinInterrupt(t)
 	var args []string
 	if err := json.Unmarshal([]byte(os.Getenv(serveProcessHelperEnv+"_ARGS")), &args); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdtest.TrustProject(args); err != nil {
 		t.Fatal(err)
 	}
 	os.Args = append([]string{"rush"}, args...)

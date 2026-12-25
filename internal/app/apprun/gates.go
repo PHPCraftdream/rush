@@ -360,7 +360,7 @@ func RefuseForeign(sess core.Session) error {
 
 // Owns reports whether this process may drive sess (WS-1, #1142 step C).
 // Legacy unbound (”) rows are drivable exactly when the App is a home
-// process -- the explicit home flag from config.WorkspaceHome(), never a
+// process -- the explicit home flag from ConfigStore.WorkspaceHome, never a
 // derivation from the workspace root (which is non-empty for every git
 // checkout and would otherwise refuse the whole pre-WS-1 history).
 func Owns(sess core.Session, workspaceRoot string, home bool) bool {
