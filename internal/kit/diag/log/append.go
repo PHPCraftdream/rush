@@ -26,7 +26,7 @@ type appendFileWriter struct {
 // openAppend opens (creating if missing) path for append-only writing.
 // The caller owns closing the returned writer.
 func openAppend(path string) (*appendFileWriter, error) {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"time"
 
@@ -157,7 +158,8 @@ rush claude-init --global
 			return runWebMode(cmd)
 		},
 	}
-	root.PersistentFlags().String("password", "", "Password for protected settings")
+	root.PersistentFlags().String("password", "", "Password for protected settings (or set "+passwordEnv+", which is not visible in the process list)")
+	adoptPasswordEnv(root)
 	// Chain: the journal start record is written first, before the
 	// password check, so denied commands are journalled too.
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
@@ -323,6 +325,21 @@ authenticate — it is never transmitted as part of the URL.
 
 func init() {
 	cmdkit.UseCommandLoadOptions(modelatoms.CommandLoadOptions)
+}
+
+const passwordEnv = "RUSH_PASSWORD"
+
+// adoptPasswordEnv moves RUSH_PASSWORD into the --password flag; an explicit
+// flag still wins. The variable is unset so agent shells and other child
+// processes never inherit it.
+func adoptPasswordEnv(root *cobra.Command) {
+	password, set := os.LookupEnv(passwordEnv)
+	if !set {
+		return
+	}
+	_ = os.Unsetenv(passwordEnv)
+	// Not Set(): the flag stays unchanged for the command journal.
+	_ = root.PersistentFlags().Lookup("password").Value.Set(password)
 }
 
 // settingsPasswordPreRun enforces the --password persistent flag (moved from

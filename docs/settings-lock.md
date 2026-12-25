@@ -14,8 +14,50 @@ exemption mechanisms and are unaffected.
 
 While a lock is set, a reload also keeps the previous `hooks` and `permissions`
 blocks: Rush never writes them, so a change on disk is a direct edit. Direct
-edits of `providers` and `mcp` are not detected, and the start-up check covers
-only `models` and custom roles.
+edits of `providers` and `mcp` are detected by their own signature (section 1a).
+
+## 1a. Signatures
+
+The global-data and workspace settings documents carry two signatures. Both are
+reserved keys and are obfuscation, not cryptographic protection.
+
+| Key | Covers | Checked |
+|---|---|---|
+| `cache_rev` | `models`, custom `roles` | always (unsigned is accepted only without a lock) |
+| `cache_tag` | `providers`, `mcp` | only while a lock is set |
+
+`cache_tag` is separate so that hand edits of providers stay free while nothing
+is locked. It ignores number spelling, which Ktav rewrites on disk.
+
+A mismatch under a lock:
+
+- Start-up records `ErrProvidersEditedDirectly`; commands refuse to run.
+  `rush lock` and `rush unlock` still work.
+- Reload is refused as a whole, before any provider value is expanded by the
+  shell, so the previous configuration stays in effect.
+- Later writes by Rush leave the stale signature, so they never accept the edit.
+- Repair: unlock, fix the file, lock again.
+
+Who keeps `cache_tag` valid (`Store.SealSections` signs a write only if a lock
+exists and the previous bytes verify):
+
+| Write path | Where |
+|---|---|
+| Set / remove of a config field (CLI, web UI, API key, `login`, peak hours, context window, Codex headers) | `cfgstore/write.go` |
+| OAuth token refresh, Codex refresh and journal recovery | `oauthcred/store_oauth.go` |
+| MCP add, replace, remove, enable, disable | `mcpstore/store_mcp_transaction_apply.go` |
+| `rush lock` | `settings/settings_lock.go`; the first lock also signs the other document |
+| Load of a file locked before `cache_tag` existed | `Store.SealUnsignedSections`; skipped with a wrong process password |
+| Ktav migration | copies the key as is |
+
+`rush migrate` rewrites only `options`. Model discovery writes its own cache
+files, not the settings documents.
+
+Limits: project files (`rush.json`, `.mcp.json`) and `GlobalConfig()` are not
+signed. A document locked before `cache_tag` existed is signed as it is at the
+next start, so an edit made before that start, including removal of the key, is
+accepted then. A running process refuses a removed key. A Rush build without
+`cache_tag` that writes providers or MCP under a lock leaves the signature stale.
 
 Task #57 adds one narrow exception: a write that arrives through the
 web server's UI-authenticated listener can present a per-call
@@ -29,8 +71,8 @@ unchanged.
 `ConfigStore.guardSettingsWriteForAuthority`
 (`internal/config/store/settings/settings_lock.go`) checks, in order:
 
-1. **Reserved keys (always).** Any write touching `sync_rev` or `cache_rev`
-   (`reservedSettingsKeys`) is refused for every authority.
+1. **Reserved keys (always).** Any write touching `sync_rev`, `cache_rev` or
+   `cache_tag` (`reservedSettingsKeys`) is refused for every authority.
 2. **`recent_models.` exemption (always).** If every key in the write starts
    with `recent_models.`, the write proceeds for every authority.
 3. **Settings-lock veto (guarded only).** Otherwise the write consults the

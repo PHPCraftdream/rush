@@ -84,3 +84,25 @@ func TestNewLoggerCreatesMissingLogDirectory(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &record))
 	require.Equal(t, "process start", record["msg"])
 }
+
+func TestNewLoggerUsesOneNamePerField(t *testing.T) {
+	t.Parallel()
+
+	dir, err := os.MkdirTemp("", "rush-log-keys")
+	require.NoError(t, err)
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	logPath := filepath.Join(dir, "rush.log")
+	NewLogger(logPath, false).With("sessionID", "s1").Info("m", "err", "boom",
+		slog.Group("g", slog.String("err", "nested")))
+
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(data, &record))
+	require.Equal(t, "s1", record["session_id"])
+	require.Equal(t, "boom", record["error"])
+	require.NotContains(t, record, "err")
+	require.NotContains(t, record, "sessionID")
+	require.Equal(t, map[string]any{"err": "nested"}, record["g"])
+}

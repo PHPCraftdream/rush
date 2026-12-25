@@ -82,6 +82,32 @@ func TestLogsPruneAuditDefaultRetention(t *testing.T) {
 	require.Zero(t, info.Size(), "rush.log must still be truncated to zero bytes")
 }
 
+func TestLogsPruneRemovesOldDumps(t *testing.T) {
+	reportLeftovers(t)
+	cmdtest.SeedAuditDir(t)
+	dataDir := t.TempDir()
+	logsDir := filepath.Join(dataDir, "logs")
+	require.NoError(t, os.MkdirAll(logsDir, 0o755))
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	aged := func(name string) string {
+		p := writeAuditFile(t, logsDir, name)
+		require.NoError(t, os.Chtimes(p, old, old))
+		return p
+	}
+	stale := []string{aged("goroutines-1.txt"), aged("stall-ab-1.txt"), aged("pumpstall-1.txt")}
+	kept := []string{aged("notes.txt"), writeAuditFile(t, logsDir, "stall-ab-2.txt")}
+
+	stderr, err := runLogsPrune(t, "--data-dir", dataDir)
+	require.NoError(t, err)
+	require.Contains(t, stderr, "pruned 3 dump file(s)")
+	for _, p := range stale {
+		require.NoFileExists(t, p)
+	}
+	for _, p := range kept {
+		require.FileExists(t, p)
+	}
+}
+
 func TestLogsPruneAuditDaysZeroDeletesAll(t *testing.T) {
 	reportLeftovers(t)
 	dataDir := cmdtest.SeedAuditDir(t)

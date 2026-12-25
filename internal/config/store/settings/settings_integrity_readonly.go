@@ -42,13 +42,13 @@ func lockExistsForPaths(p integrityPaths) bool {
 	return len(globals)+len(locals) > 0
 }
 
-// modelsIntegrityMismatch is the load-time check's two-document loop over
-// plain paths: the global and workspace settings documents are read and
-// verified; an unreadable or undecodable document fails closed; a models
-// block without a valid cache_rev is a mismatch unless no settings source
-// exists at all.
-func modelsIntegrityMismatch(p integrityPaths) bool {
-	mismatch := false
+// integrityError is the load-time check's two-document loop over plain paths:
+// the global and workspace settings documents are read and verified; an
+// unreadable or undecodable document fails closed; a models block without a
+// valid cache_rev is a mismatch unless no settings source exists at all.
+// Under a lock a stale providers/mcp signature is a mismatch too.
+func integrityError(p integrityPaths) error {
+	var sections error
 	for _, path := range []string{p.globalDataPath, p.workspacePath} {
 		if path == "" {
 			continue
@@ -58,34 +58,34 @@ func modelsIntegrityMismatch(p integrityPaths) bool {
 			if os.IsNotExist(err) {
 				continue
 			}
-			mismatch = true
-			break
+			return cfgmodel.ErrModelsEditedDirectly
 		}
 		doc, err := docread.DecodeSettingsDocument(path, data, docread.Fingerprint{})
 		if err != nil {
 			// An undecodable document fails closed: it counts as a
 			// mismatch, never as an absent models field.
-			mismatch = true
-			break
+			return cfgmodel.ErrModelsEditedDirectly
 		}
-		if cfgmodel.ModelsIntegrityOf(doc.JSONBytes, lockExistsForPaths(p)) != nil {
-			mismatch = true
-			break
+		locked := lockExistsForPaths(p)
+		if cfgmodel.ModelsIntegrityOf(doc.JSONBytes, locked) != nil {
+			return cfgmodel.ErrModelsEditedDirectly
+		}
+		if locked && sections == nil {
+			// Unsigned is a pre-signature file; Load signs it.
+			sections = cfgmodel.SectionsIntegrityOf(doc.JSONBytes, true)
 		}
 	}
-	return mismatch
+	return sections
 }
 
 // CheckModelsIntegrityReadOnly re-runs the exact load-time models-integrity
 // check (VerifyModelsIntegrityAtLoad's rule) without constructing a
 // ConfigStore, loading provider catalogs, or configuring models: raw
 // config-file reads only, and it never writes anything. Returns
-// cfgmodel.ErrModelsEditedDirectly on a mismatch, nil otherwise.
+// cfgmodel.ErrModelsEditedDirectly or ErrProvidersEditedDirectly on a
+// mismatch, nil otherwise.
 func CheckModelsIntegrityReadOnly(globalDataPath, workspacePath, workingDir string) error {
-	if modelsIntegrityMismatch(integrityPaths{globalDataPath: globalDataPath, workspacePath: workspacePath, workingDir: workingDir}) {
-		return cfgmodel.ErrModelsEditedDirectly
-	}
-	return nil
+	return integrityError(integrityPaths{globalDataPath: globalDataPath, workspacePath: workspacePath, workingDir: workingDir})
 }
 
 // CheckProcessPasswordReadOnly re-runs CheckProcessPassword's rule over

@@ -146,7 +146,7 @@ global root. NEVER copy an OAuth refresh token from the stable instance into the
 
 ## Protecting settings
 
-Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command, and granting [consent for project commands](#consent-for-project-commands). Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
+Use `rush lock <password>` to protect global settings (non-interactive callers such as agents, pipes, and CI must pass `--yes`), or `rush lock --local <password>` for the current workspace; use the matching `rush unlock` command to remove protection. A local protection applies to that workspace, while a global protection takes priority. `--password <password>` authorizes settings changes for a command, and granting [consent for project commands](#consent-for-project-commands). Do not expose this value to agent sessions: command-line arguments may appear in process listings, shell history, or transcripts. The `RUSH_PASSWORD` environment variable does the same without putting the value on the command line; rush removes it from its own environment before it starts any child process, and an explicit `--password` wins over it. For provider keys, `--api-key -` reads the key from standard input. Models can only be changed with the `rush models` commands; direct edits of the settings file are detected at start-up. `rush web --password <password>` authorizes settings changes from every web client connected to that server for the server's lifetime. A forgotten password cannot be reset by rush; the owner of the machine can only remove the protection by hand from the settings file whose path `rush lock` printed. That is an operator action: agents are told on every refusal to ask the user instead. The stored protection value is a salted PBKDF2-SHA-256 hash of the password (600000 iterations), not the password or an unsalted digest; protection values written by older versions are not recognized — remove the stored value from the settings file by hand and run `rush lock` again.
 
 When a command reports an unrecognized or legacy settings lock, it names the settings file that holds it: remove the `sync_rev` entry from that file by hand, then run `rush lock` again.
 
@@ -271,7 +271,7 @@ jq -r '.error' "$out"         # error.message if non-success
   `max_tokens`), `error`, `canceled`, `timeout`, `stalled`,
   `invalid_json`, `awaiting_answer`, `provider_limit`, `peak_hours`,
   `verify_failed`, `rate_limited`, `incomplete_stream`,
-  `slot_wait_timeout`, `queued` or `stopped`.
+  `slot_wait_timeout`, `scope_violation`, `queued` or `stopped`.
 - **`--format json | json-schema:<f> | @<f> | <any text>`** — appends a
   per-turn output-shape hint to the prompt AND post-validates `final_text`.
   With `json` or `json-schema:`, the envelope is also post-processed:
@@ -319,8 +319,24 @@ jq -r '.error' "$out"         # error.message if non-success
   agent's own initiative** — only when a human operator has explicitly
   asked, in that specific request, to override peak hours.
 - **`--system-prompt[-file]`** — persists onto the session so follow-up
-  runs inherit it.
+  runs inherit it. `--system-prompt-include <file>` (repeatable) appends a
+  file to that prompt without replacing it.
 - **`--stream`** — streams every token to stdout for live wrappers.
+- **`--err <file>`** — mirrors stderr into a file as it is written.
+- **`--stall-timeout <duration>`** (default `30m`, `0` disables) — aborts a
+  turn that has made no durable progress (tool call or result, step finish,
+  checkpoint) for this long.
+- **`--all-mcp`** — starts every configured, non-disabled MCP server for this
+  run, ignoring `enabled_in_cli`.
+- **`--max-agent-depth <n>`** (default `2`, `0..32`) — remaining agent
+  delegation levels.
+- **`--report-retry <n>`** (default `1`, `0` disables) — fresh turns that
+  compose the report after an empty final answer from a provider stream
+  failure.
+- **`--verify-row <spec>`** (repeatable, instead of `--verify`) and
+  **`--verify-wrap <prefix>`** — verification rows with their own timeout,
+  directory and environment, and a shell prefix for every row command;
+  `rush run --help` gives the row syntax.
 - **`--idle-timeout <duration>`** (default `15m`) — ends the run if the
   agent goes quiet for this long during a turn (no streamed output, no
   tool call/result; a long-running tool call is not "quiet"). Terminal —
@@ -1479,7 +1495,7 @@ and related workflows.
 - **Flexible:** switch LLMs mid-session while preserving context
 - **Session-Based:** maintain multiple work sessions and contexts per project
 - **Extensible:** add capabilities via MCPs (`http`, `stdio`, and `sse`)
-- **Works Everywhere:** first-class support in every terminal on macOS, Linux, Windows (PowerShell and WSL), Android, FreeBSD, OpenBSD, and NetBSD
+- **Platforms:** tested in CI on Linux and Windows. macOS tests are currently switched off; Android and the BSDs are not tested.
 
 ## Installation
 
@@ -1553,6 +1569,11 @@ configuration locations or the network path (in any letter case): `RUSH_*`,
 `CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`,
 `APPDATA`, `LOCALAPPDATA`, `*_PROXY`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` and
 `NODE_TLS_REJECT_UNAUTHORIZED`. Set those in your shell or system environment.
+
+Stdio MCP servers are third-party programs, so they do not inherit the variables
+that came from `.env`. To pass one on, name it in the server's `env`, for
+example `"env": {"GITHUB_TOKEN": "$GITHUB_TOKEN"}`. CLI providers, hooks and
+shell commands still get the whole environment.
 
 That said, you can also set environment variables for preferred providers.
 Rows tagged `(catalog)` are supplied by fetched provider-catalog data
@@ -2633,6 +2654,17 @@ options: {
     debug: true
 }
 ```
+
+`rush logs prune` empties the log and deletes hang dumps older than 7 days.
+
+Environment variables for diagnosis and limits:
+
+| Variable | Effect |
+|---|---|
+| `RUSH_LOG_HTTP_BODIES=1` | With `--debug`, also logs HTTP request and response bodies (known secret fields are redacted; prompts and file contents are not) |
+| `RUSH_CLIPROVIDER_LOG_RAW_PROMPT=1` | Logs CLI provider arguments unredacted, prompts included |
+| `RUSH_MAX_BACKGROUND_JOBS` | Concurrent background jobs per process (default 50) |
+| `RUSH_BIN_CACHE` | Directory where the npm wrapper caches the binary |
 
 ## Provider Auto-Updates
 

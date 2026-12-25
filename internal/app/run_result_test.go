@@ -389,7 +389,7 @@ func TestCancelledRunError(t *testing.T) {
 		// sees the updated message because the context died first.
 		err := cancelledRunError(peakErr, "", "", "")
 		require.NotNil(t, err)
-		assert.Equal(t, "cancelled", err.Reason)
+		assert.Equal(t, "canceled", err.Reason)
 		assert.Contains(t, err.Detail, "peak hours")
 		assert.Contains(t, err.Detail, "refusing until 12:00")
 	})
@@ -409,7 +409,7 @@ func TestCancelledRunError(t *testing.T) {
 	t.Run("genuine unrecorded cancel falls back to bare message", func(t *testing.T) {
 		err := cancelledRunError(context.Canceled, "", "", "")
 		assert.Empty(t, err.Detail)
-		assert.Equal(t, "run did not complete cleanly (cancelled)", err.Error())
+		assert.Equal(t, "run did not complete cleanly (canceled)", err.Error())
 	})
 
 	t.Run("non-error finish reason does not leak unrelated finish text", func(t *testing.T) {
