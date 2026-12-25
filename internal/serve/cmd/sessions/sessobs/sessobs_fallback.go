@@ -4,7 +4,7 @@ package sessobs
 // id is not in the selected store, enumerate the same read-only store
 // candidates `sessions list --all-stores` discovers, open each ONLY through
 // the strictly read-only observer (mode=ro + PRAGMA query_only, per-store
-// bounded open), and return the store holding the session. Nothing is ever
+// bounded open, no sidecar files), and return the store holding the session. Nothing is ever
 // created, locked, migrated or written: a store that cannot be opened is
 // skipped and its reason is reported to the caller.
 
@@ -47,6 +47,13 @@ type FallbackHit struct {
 	Label    string
 }
 
+// storeHit is a FallbackHit before anything is left open.
+type storeHit struct {
+	dataDir string
+	session coresession.Session
+	label   string
+}
+
 // StoreFlag reads the repeatable --store overrides a fallback caller may
 // pass; absent flag yields nil.
 func StoreFlag(cmd *cobra.Command) []string {
@@ -62,6 +69,47 @@ func StoreFlag(cmd *cobra.Command) []string {
 // (selected data directory, <main>/.rush/agent-dbs/*/.rush, per-worktree
 // dirs, extras); discovery is read-only stat/ReadDir only.
 func FindSessionInStores(ctx context.Context, cwd string, cmd *cobra.Command, extraStores []string, sessionID string) (*FallbackHit, []StoreProbe, error) {
+	hit, probes, err := locateSession(ctx, cwd, cmd, extraStores, sessionID)
+	if err != nil || hit == nil {
+		return nil, probes, err
+	}
+	obs, err := Open(ctx, hit.dataDir)
+	if err != nil {
+		return nil, probes, err
+	}
+	return &FallbackHit{Observer: obs, Session: hit.session, Label: hit.label}, probes, nil
+}
+
+// ReadSession is Read for one session: read runs on the store holding id, the
+// selected one or else the first other one, whose label found is told first.
+func ReadSession(ctx context.Context, cwd string, cmd *cobra.Command, dataDir, id string, found func(label string), read func(*Observer, coresession.Session) error) error {
+	var resolveErr error
+	err := Read(ctx, dataDir, func(obs *Observer) error {
+		sess, err := cmdkit.ResolveSessionID(ctx, obs.App.Sessions, id)
+		if resolveErr = err; err != nil {
+			return nil
+		}
+		return read(obs, sess)
+	})
+	if err != nil || resolveErr == nil {
+		return err
+	}
+	// Fallback: search the other stores read-only.
+	hit, probes, err := locateSession(ctx, cwd, cmd, StoreFlag(cmd), id)
+	if err != nil {
+		return err
+	}
+	if hit == nil {
+		return NotFoundAcrossStores(id, resolveErr, probes)
+	}
+	found(hit.label)
+	return Read(ctx, hit.dataDir, func(obs *Observer) error {
+		return read(obs, hit.session)
+	})
+}
+
+// locateSession is the search behind FindSessionInStores; it creates no files.
+func locateSession(ctx context.Context, cwd string, cmd *cobra.Command, extraStores []string, sessionID string) (*storeHit, []StoreProbe, error) {
 	selected, err := ResolveDataDirFrom(cwd, cmd)
 	if err != nil {
 		return nil, nil, err
@@ -80,21 +128,23 @@ func FindSessionInStores(ctx context.Context, cwd string, cmd *cobra.Command, ex
 	probes := make([]StoreProbe, 0, len(cands))
 	for _, cand := range cands {
 		openCtx, cancel := context.WithTimeout(ctx, fallbackStoreBudget)
-		obs, openErr := Open(openCtx, cand.Path)
+		var sess coresession.Session
+		var resErr error
+		// openCtx stays live through the resolve: canceling the budget after
+		// the open would cancel the read that decides the hit.
+		openErr := Read(openCtx, cand.Path, func(obs *Observer) error {
+			sess, resErr = cmdkit.ResolveSessionID(openCtx, obs.App.Sessions, sessionID)
+			return nil
+		})
+		cancel()
 		if openErr != nil {
-			cancel()
 			probes = append(probes, StoreProbe{
 				Label:  cand.Label,
 				Reason: foldStorePath(openErr.Error(), cand.Path, cand.Label),
 			})
 			continue
 		}
-		// openCtx stays live through the resolve below: canceling the
-		// budget after Open would cancel the read that decides the hit.
-		sess, resErr := cmdkit.ResolveSessionID(openCtx, obs.App.Sessions, sessionID)
-		cancel()
 		if resErr != nil {
-			_ = obs.Close()
 			// A clean miss (the store simply does not hold the id) is not
 			// a skip reason; an I/O or deadline failure is.
 			reason := ""
@@ -104,7 +154,7 @@ func FindSessionInStores(ctx context.Context, cwd string, cmd *cobra.Command, ex
 			probes = append(probes, StoreProbe{Label: cand.Label, Reason: reason})
 			continue
 		}
-		return &FallbackHit{Observer: obs, Session: sess, Label: cand.Label}, probes, nil
+		return &storeHit{dataDir: cand.Path, session: sess, label: cand.Label}, probes, nil
 	}
 	return nil, probes, nil
 }
@@ -173,15 +223,14 @@ func WorktreeRefsForDiscovery(ctx context.Context, mainRoot string) []datadir.Wo
 			continue
 		}
 		openCtx, cancel := context.WithTimeout(ctx, fallbackStoreBudget)
-		obs, openErr := Open(openCtx, filepath.Join(agentRoot, name, ".rush"))
-		if openErr != nil {
-			cancel()
-			continue
-		}
-		sessions, listErr := obs.App.Sessions.List(openCtx)
+		var sessions []coresession.Session
+		var listErr error
+		openErr := Read(openCtx, filepath.Join(agentRoot, name, ".rush"), func(obs *Observer) error {
+			sessions, listErr = obs.App.Sessions.List(openCtx)
+			return nil
+		})
 		cancel()
-		_ = obs.Close()
-		if listErr != nil && !treestore.IsUnreadable(listErr) {
+		if openErr != nil || (listErr != nil && !treestore.IsUnreadable(listErr)) {
 			continue
 		}
 		for _, s := range sessions {
