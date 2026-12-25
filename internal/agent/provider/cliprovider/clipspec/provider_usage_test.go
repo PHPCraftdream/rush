@@ -149,3 +149,15 @@ func TestGeminiParseUsageLine(t *testing.T) {
 		t.Error("result with zero tokens should be skipped")
 	}
 }
+
+// Revert-check: usage.go Observe: assign the parsed usage to Total instead of
+// adding it.
+func TestRunUsageSumsSeveralResultEvents(t *testing.T) {
+	var usage RunUsage
+	usage.Observe(claudeParseUsageLine, []byte(`{"type":"result","usage":{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":30,"cache_read_input_tokens":40}}`))
+	usage.Observe(claudeParseUsageLine, []byte(`{"type":"result","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}}`))
+	got := usage.Total
+	if got.InputTokens != 11 || got.OutputTokens != 22 || got.CacheCreationTokens != 33 || got.CacheReadTokens != 44 || got.TotalTokens != 110 {
+		t.Fatalf("run total = %+v", got)
+	}
+}

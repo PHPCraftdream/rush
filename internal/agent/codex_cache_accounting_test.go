@@ -10,6 +10,9 @@ import (
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	"charm.land/fantasy/providers/google"
+	"charm.land/fantasy/providers/openrouter"
+	"charm.land/fantasy/providers/vercel"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/provauth"
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -131,5 +134,48 @@ func TestCodexCacheAccountingWireToStoredUsage(t *testing.T) {
 				require.Zero(t, a.updateSessionUsage(flat, &sess, normalized, nil))
 			})
 		}
+	}
+}
+
+// Each decoder reports input either with or without the cached tokens, and the
+// cache profiles must match it: a subtraction too many or too few is billed.
+// Break: set inputIncludesCache on openrouter or vercel, or drop google's.
+func TestInclusiveProviderCacheUsageWireToNormalized(t *testing.T) {
+	openAIShape := "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":90}}}\n\n" +
+		"data: [DONE]\n\n"
+	geminiShape := "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":20,\"totalTokenCount\":120,\"cachedContentTokenCount\":90}}\n\n"
+	for name, tc := range map[string]struct {
+		payload string
+		build   func(*http.Client) (fantasy.Provider, error)
+	}{
+		openrouter.Name: {openAIShape, func(c *http.Client) (fantasy.Provider, error) {
+			return openrouter.New(openrouter.WithAPIKey("fixture-only"), openrouter.WithHTTPClient(c))
+		}},
+		vercel.Name: {openAIShape, func(c *http.Client) (fantasy.Provider, error) {
+			return vercel.New(vercel.WithAPIKey("fixture-only"), vercel.WithHTTPClient(c))
+		}},
+		google.Name: {geminiShape, func(c *http.Client) (fantasy.Provider, error) {
+			return google.New(google.WithBaseURL("https://fixture.invalid"), google.WithGeminiAPIKey("fixture-only"), google.WithHTTPClient(c))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider, err := tc.build(&http.Client{Transport: &codexUsageTransport{payload: tc.payload}})
+			require.NoError(t, err)
+			lm, err := provider.LanguageModel(t.Context(), "cache-fixture")
+			require.NoError(t, err)
+			stream, err := lm.Stream(t.Context(), fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("fixture input")}})
+			require.NoError(t, err)
+			var decoded fantasy.Usage
+			for part := range stream {
+				require.NotEqual(t, fantasy.StreamPartTypeError, part.Type, "%v", part.Error)
+				if part.Type == fantasy.StreamPartTypeFinish {
+					decoded = part.Usage
+				}
+			}
+			normalized := provauth.NormalizeProviderUsage(lm.Provider(), decoded)
+			require.EqualValues(t, 10, normalized.InputTokens, "decoded=%+v", decoded)
+			require.EqualValues(t, 90, normalized.CacheReadTokens, "decoded=%+v", decoded)
+		})
 	}
 }

@@ -72,9 +72,7 @@ rush models state   # see the full picture afterward
 		}
 		defer a.Shutdown()
 
-		if a.Store().ModelsIntegrity() != nil {
-			modelatoms.WarnModelsEditedDirectly()
-		}
+		modelatoms.WarnModelsEditedDirectly(a.Store().ModelsIntegrity())
 
 		cfg := a.Config()
 		current, has := cfg.Models[slot]

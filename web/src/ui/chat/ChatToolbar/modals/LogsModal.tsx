@@ -1,4 +1,5 @@
 import type { MouseEvent } from "react";
+import { dialogProps } from "../../../shared/dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import { X, RefreshCw, Download } from "lucide-react";
 import { wsRequest } from "../../../../backend";
@@ -127,7 +128,11 @@ export class LogsModal extends AntiHookComponent<ILogsModalProps, ILogsModalStat
         className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/40 backdrop-blur-sm"
         onClick={onClose}
       >
-        <div className="bg-canvas border border-surface rounded-2xl shadow-2xl w-[min(800px,90vw)] max-h-[80vh] flex flex-col" onClick={this.stopPropagation}>
+        <div
+          {...dialogProps("Logs")}
+          className="bg-canvas border border-surface rounded-2xl shadow-2xl w-[min(800px,90vw)] max-h-[80vh] flex flex-col"
+          onClick={this.stopPropagation}
+        >
           {/* Header */}
           <div className="flex items-center justify-between p-4 border-b border-surface">
             <div className="flex items-center gap-2">

@@ -8,6 +8,30 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- CLI models: a CLI model that orchestrates now has rush's own `agent` tool and only the built-in tools its turn holds; `claude` loses its own `Task` and `Agent` when `agent` is offered, and the CLIs' MCP tool-call limits are raised.
+
+- Config: load and reload build the configuration the same way, so a reload runs the same validations, keeps `--debug` and the walk limits and ignores `options.worktree.publish` from a project file. Under a settings lock a direct edit of `providers` or `mcp` in the user or a project config file no longer applies on reload, only after a restart.
+
+- Removed: the LSP WebSocket commands (`set`, `add`, `remove`, `update`) and the `lsp_state` event, which had no handlers; settings that are accepted but have no effect now say so.
+
+- Breaking (security): commands from project config files (MCP servers, hooks, `$(...)` substitutions, worktree hooks, provider redirections) run only with your consent: `rush trust` lists and allows them, and under a settings lock granting consent needs the password. A project `.env` no longer sets variables that make other programs run code.
+
+- Fixed: detached sub-agent and batch work keeps its API run's permission mode until it ends, so its permission prompts still reach the caller.
+
+- Fixed: the weekly retention of notices and dead hosts runs again, each client reads its own store's home flag, and per-coordinator and per-owner maps no longer leak.
+
+- CLI models: cost, token and loop limits now act inside a turn; `claude` uses rush's SSRF-guarded `web_fetch` through the bridge and has no built-in WebFetch without it.
+
+- Fixed: provider streams report gemini errors, cut an oversized output line instead of ending the turn, add up several result events, keep long Codex tool calls, retry refusals that arrive before any output (WebSocket included), and treat a hyper stream without an end event as incomplete.
+
+- Fixed: a failed git, session store or bridge call is no longer read as an empty result: `--scope-revert` needs a proven unborn branch, worktree commands report unreadable stores and failed listings, a CLI sub-agent without its tool bridge fails instead of getting unrestricted tools, `grep` reports launch failures and unreadable entries, and batch resume says when questions could not be listed.
+
+- Fixed: cached input tokens are no longer subtracted twice for `openrouter` and `vercel`, so cost and context size are no longer too low on a cache hit; cancelled and cut steps and every answered title attempt are billed.
+
+- Performance: compaction reuses the turn's cached prefix on providers with an explicit cache, the session list carries turn state on its rows, and compaction, cache diagnostics and batch polling write and encode less.
+
+- Web: the UI survives restarts and dead links without losing messages: a refused cookie brings the login back, a message the server never read is offered for resending, reconnect keeps the newest events, the cached theme no longer overrides the server, `/sitter off` stops the sitter in every tab, and dialogs and rows are keyboard accessible; markdown images are shown as links.
+
 - Fixed: `rush sessions audit` no longer creates `-wal`/`-shm` files next to a cleanly closed store and orders sessions with equal times by id.
 
 - Fixed: two processes upgrading an old queue table at once no longer fail with `database is locked`.
@@ -25,12 +49,6 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 - Security: under a settings lock, direct edits of `providers` and `mcp` in the config files are detected and refused; files locked earlier are signed on the next start.
 
 - MCP: CLI models receive an external tool's error flag, images and audio and see only the turn's tools; a reply with only structured content is no longer empty; a failed stdio server start reports its stderr and the command is not run a second time.
-
-- Breaking (security): commands from project config files (MCP servers, hooks, `$(...)` substitutions, worktree hooks, provider redirections) run only with your consent: `rush trust` lists and allows them, and under a settings lock granting consent needs the password. A project `.env` no longer sets variables that make other programs run code.
-
-- Fixed: detached sub-agent and batch work keeps its API run's permission mode until it ends, so its permission prompts still reach the caller.
-
-- Fixed: the weekly retention of notices and dead hosts runs again, each client reads its own store's home flag, and per-coordinator and per-owner maps no longer leak.
 
 - Security: built with Go 1.27.5 and `golang.org/x/net` 0.64.0, which fix known vulnerabilities; CI now fails on a reachable vulnerability.
 

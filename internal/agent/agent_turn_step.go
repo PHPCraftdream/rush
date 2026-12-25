@@ -224,7 +224,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	ts.cacheDiagnostic = promptcache.PreparedCacheDiagnostic(prepared.Messages, prepared.Tools)
 	ts.cachePreparedAt = time.Now()
 	ts.cachePrepareDuration = ts.cachePreparedAt.Sub(prepareStarted)
-
+	ts.a.rememberPrefix(ts.call, ts.smartModel, prepared)
 	ts.mu.Lock()
 	ts.stepMessages = usagepolicy.CloneFantasyMessages(prepared.Messages)
 	ts.stepTools = append([]fantasy.AgentTool(nil), prepared.Tools...)
@@ -338,7 +338,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 // OnStepFinish to fix it. See turnStream's doc for the ordering rationale.
 func (ts *turnStream) recordStepHistory(stepResult fantasy.StepResult) {
 	ts.stepHistory = append(ts.stepHistory, stepResult)
-	ts.loopDetected, ts.loopDetail = hasRepeatedToolCalls(ts.stepHistory, loopDetectionWindowSize, loopDetectionMaxRepeats)
+	ts.loopDetected, ts.loopDetail = drainctl.StepLoop(ts.stepHistory)
 	ts.recordChainEvidence(stepResult)
 	ts.recordStepProgress(stepResult)
 }

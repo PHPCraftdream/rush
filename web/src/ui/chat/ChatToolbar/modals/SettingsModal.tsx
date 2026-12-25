@@ -1,4 +1,5 @@
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from "react";
+import { dialogProps } from "../../../shared/dialogFocus";
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import { addContextPath, removeContextPath, addSkillsPath, removeSkillsPath, setActiveSession } from "../../../../actions";
@@ -407,6 +408,7 @@ export class SettingsModal extends AntiHookComponent<ISettingsModalProps, ISetti
         data-test-id="settings-modal-overlay"
       >
         <div
+          {...dialogProps("Settings")}
           className="bg-canvas border border-surface rounded-2xl shadow-xl w-full max-w-lg overflow-hidden flex flex-col max-h-[85vh] chat-font"
           onClick={this.stopPropagation}
           data-test-id="settings-modal"

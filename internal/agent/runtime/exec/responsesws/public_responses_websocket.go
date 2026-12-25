@@ -219,7 +219,7 @@ func (m *publicResponsesModel) StreamObject(ctx context.Context, call fantasy.Ob
 	}, nil
 }
 
-// publicResponsesRejection marks a server rejection: it is already no-replay,
+// publicResponsesRejection marks a server rejection: its replay verdict is set,
 // and re-wrapping it would hide the server's text.
 type publicResponsesRejection struct{ error }
 
@@ -459,6 +459,7 @@ type publicResponsesWSBody struct {
 	first     []byte // event already read by Do, consumed before the wire
 	hasFirst  bool
 	terminal  bool
+	output    bool // an event past the lifecycle ones arrived
 	completed bool
 	resolved  bool
 	managed   atomic.Bool
@@ -504,7 +505,18 @@ func (b *publicResponsesWSBody) Read(p []byte) (int, error) {
 			return 0, b.conn.Abort(errors.New("invalid Responses event"))
 		}
 		switch event.Type {
+		case "response.created", "response.in_progress", "response.queued", "error", "response.failed":
+		default:
+			b.output = true
+		}
+		switch event.Type {
 		case "error", "response.failed":
+			if !b.output { // a refusal before any output is safe to send again
+				if refusal := codexprovider.PublicResponsesRefusal(raw, "https://api.openai.com/v1/responses"); refusal != nil {
+					_ = b.conn.Close()
+					return 0, &publicResponsesRejection{refusal}
+				}
+			}
 			terminal := b.conn.Abort(errors.New("responses server rejected exchange"))
 			return 0, &publicResponsesRejection{codexprovider.PublicResponsesFailure(terminal, raw, "https://api.openai.com/v1/responses")}
 		case "response.completed":

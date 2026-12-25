@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -44,6 +45,90 @@ type substitutionHold struct {
 	seen  map[string]bool // consent warnings already logged
 	// providersWithheld: a provider setting was refused.
 	providersWithheld bool
+	// The providers/mcp blocks of unsigned files, per file: the previous
+	// generation's, and the one being built (nil: not tracked). Under a
+	// settings lock (locked) the previous ones stay.
+	prevSections  map[string]map[string]any
+	sections      map[string]map[string]any
+	locked        bool
+	workspacePath string // signed, so not tracked
+}
+
+// newReloadHold screens a reload of the generation prev.
+func (s *ConfigStore) newReloadHold(prev *storeSnapshot) *substitutionHold {
+	h := s.newSubstitutionHold(prev.projectDocs)
+	// A store not built by Load has no start-up state to compare with.
+	if s.substAllowed == nil {
+		return h
+	}
+	h.prevSections = prev.unsignedSections
+	h.sections = map[string]map[string]any{}
+	h.locked = s.settings.AnyLockExists()
+	h.workspacePath = prev.workspacePath
+	return h
+}
+
+// startUnsignedSections records what the unsigned files held at start-up.
+func (s *ConfigStore) startUnsignedSections(docs []stableConfigDocument, workspacePath string) map[string]map[string]any {
+	h := &substitutionHold{store: s, sections: map[string]map[string]any{}, workspacePath: workspacePath}
+	for _, doc := range docs {
+		h.holdSections(&doc)
+	}
+	return h.sections
+}
+
+// signedSettings reports a file whose providers/mcp blocks carry a signature.
+func (s *ConfigStore) signedSettings(path, workspacePath string) bool {
+	for _, slot := range []string{s.globalDataPath, workspacePath} {
+		if slot == "" {
+			continue
+		}
+		canonical := docread.NormalizeReloadPath(slot)
+		if docread.NormalizeReloadPath(path) == canonical || docread.MatchesLogicalSlot(path, canonical) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdSections keeps, under a settings lock, the providers and MCP blocks of a
+// file Rush does not sign as they were: a change to them is a direct edit.
+func (h *substitutionHold) holdSections(doc *stableConfigDocument) {
+	if h.sections == nil || h.store.signedSettings(doc.Path, h.workspacePath) {
+		return
+	}
+	root := map[string]any{}
+	if doc.Present && len(doc.Data) > 0 {
+		decoded, ok := decodeDocument(doc.Data)
+		object, isObject := decoded.(map[string]any)
+		if !ok || !isObject {
+			return
+		}
+		root = object
+	}
+	current := map[string]any{}
+	for key, value := range root {
+		// The loader matches field names case-insensitively.
+		if strings.EqualFold(key, "providers") || isServerEntry([]string{key, ""}) {
+			current[key] = value
+		}
+	}
+	slot := docread.LegacySlotOf(docread.NormalizeReloadPath(doc.Path))
+	if previous := h.prevSections[slot]; h.locked && !maps.EqualFunc(current, previous, reflect.DeepEqual) {
+		slog.Warn("Settings are locked: changed providers or MCP servers are not applied; restart rush to apply them", "path", doc.Path)
+		maps.DeleteFunc(root, func(key string, _ any) bool { _, ok := current[key]; return ok })
+		maps.Copy(root, previous)
+		encoded, err := json.Marshal(root)
+		if err != nil {
+			encoded = []byte("{}")
+		}
+		// A removed file keeps contributing its blocks.
+		doc.Data, doc.Present = encoded, true
+		current = previous
+	}
+	if len(current) > 0 {
+		h.sections[slot] = current
+	}
 }
 
 func (s *ConfigStore) newSubstitutionHold(prev map[string]any) *substitutionHold {
@@ -57,6 +142,7 @@ func (h *substitutionHold) documents(docs []stableConfigDocument) []stableConfig
 		if out[i].Present {
 			out[i].Data = h.document(out[i].Path, out[i].Data)
 		}
+		h.holdSections(&out[i])
 	}
 	return out
 }
@@ -405,7 +491,7 @@ func (s *ConfigStore) trusted(key string) bool {
 
 // ScreenProjectDocuments returns docs as a reload would apply them.
 func (p mcpPort) ScreenProjectDocuments(docs []docread.StableConfigDocument) []docread.StableConfigDocument {
-	hold := p.store.newSubstitutionHold(p.store.loadSnapshot().projectDocs)
+	hold := p.store.newReloadHold(p.store.loadSnapshot())
 	hold.quiet = true
 	return hold.documents(docs)
 }
