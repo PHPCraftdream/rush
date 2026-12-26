@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: write scopes for a per-call virtual disk are compiled without touching the host file system, and the host git-tree guard is skipped for such runs.
+
+- Security: checking whether a write targets a config file no longer follows a link to another host before the write is authorized, and a config file linked to such a place stays protected under its own name.
+
 - Security: File tools protect sensitive files and enforce scope across equivalent path spellings. Git inspections disable repository hooks and file monitors.
 
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.

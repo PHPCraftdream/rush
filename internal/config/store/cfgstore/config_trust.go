@@ -624,19 +624,29 @@ func (s *ConfigStore) holdEnables(cfg *Config, prev *storeSnapshot, docs []stabl
 func (s *ConfigStore) IsConfigFile(path string) bool {
 	target := filepathext.SmartJoin(s.workingDir, path)
 	folded := foldConfigPath(target)
-	info, statErr := os.Stat(target)
+	info, statErr := s.statLocal(target)
 	for _, candidate := range s.configFiles() {
 		if folded == foldConfigPath(candidate) {
 			return true
 		}
 		// Hard links and short names.
 		if statErr == nil {
-			if other, err := os.Stat(candidate); err == nil && os.SameFile(info, other) {
+			if other, err := s.statLocal(candidate); err == nil && os.SameFile(info, other) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// statLocal is os.Stat that never opens another host: the guard runs before the
+// write is authorized.
+func (s *ConfigStore) statLocal(path string) (os.FileInfo, error) {
+	stat := os.Stat
+	if s.statFile != nil {
+		stat = s.statFile
+	}
+	return fsext.StatLocal(stat, path)
 }
 
 func (s *ConfigStore) configFiles() []string {
