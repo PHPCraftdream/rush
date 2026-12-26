@@ -21,6 +21,15 @@ import (
 
 // linkToDir makes link lead to the directory target: a junction on Windows,
 // which needs no privilege, a symlink elsewhere.
+// longTempDir spells the temp directory as the tools resolve it: a Windows
+// runner's TEMP is an 8.3 alias, macOS reaches it through a link.
+func longTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	return dir
+}
+
 func linkToDir(t *testing.T, target, link string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -42,7 +51,7 @@ func (s *recordingDenyService) Request(_ context.Context, req permission.CreateP
 }
 
 func TestDeleteFilesRefusesFileBehindLinkedDirectory(t *testing.T) {
-	workspace, outside := t.TempDir(), t.TempDir()
+	workspace, outside := longTempDir(t), longTempDir(t)
 	linkToDir(t, outside, filepath.Join(workspace, "alias"))
 	keep := filepath.Join(outside, "keep.txt")
 	require.NoError(t, os.WriteFile(keep, []byte("keep"), 0o644))
@@ -57,7 +66,7 @@ func TestDeleteFilesRefusesFileBehindLinkedDirectory(t *testing.T) {
 }
 
 func TestFSWriteQuestionNamesTargetBehindLinkedDirectory(t *testing.T) {
-	workspace, outside := t.TempDir(), t.TempDir()
+	workspace, outside := longTempDir(t), longTempDir(t)
 	linkToDir(t, outside, filepath.Join(workspace, "alias"))
 
 	perms := &recordingDenyService{}
@@ -77,7 +86,7 @@ func TestFSWriteQuestionNamesTargetBehindLinkedDirectory(t *testing.T) {
 }
 
 func TestGlobToolOmitsFilesBehindLinksLeavingTheWorkspace(t *testing.T) {
-	workspace, outside := t.TempDir(), t.TempDir()
+	workspace, outside := longTempDir(t), longTempDir(t)
 	linkToDir(t, outside, filepath.Join(workspace, "alias"))
 	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("s"), 0o644))
 	require.NoError(t, os.Mkdir(filepath.Join(workspace, "b"), 0o755))
@@ -106,7 +115,7 @@ func TestFSListDoesNotOpenUnscopedNetworkPath(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("UNC paths exist on Windows only")
 	}
-	workspace := t.TempDir()
+	workspace := longTempDir(t)
 	tool := NewFSListTool(permission.FolderScope{}, workspace, config.ToolLs{}, nil)
 	raw, err := json.Marshal(FSListParams{Items: []FSListItem{{Path: `\\rush-test.invalid\share`}}})
 	require.NoError(t, err)
@@ -118,7 +127,7 @@ func TestFSListDoesNotOpenUnscopedNetworkPath(t *testing.T) {
 }
 
 func TestSkillsPathDoesNotFollowLinkOutOfSkillsDirectory(t *testing.T) {
-	skillsDir, outside := t.TempDir(), t.TempDir()
+	skillsDir, outside := longTempDir(t), longTempDir(t)
 	linkToDir(t, outside, filepath.Join(skillsDir, "alias"))
 	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("s"), 0o644))
 
@@ -136,7 +145,7 @@ func linkToFile(t *testing.T, target, link string) {
 
 func TestResolveWriteDestinationFollowsLinks(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := longTempDir(t)
 	real := filepath.Join(dir, "real.txt")
 	require.NoError(t, os.WriteFile(real, []byte("x"), 0o644))
 
@@ -160,7 +169,7 @@ func TestResolveWriteDestinationFollowsLinks(t *testing.T) {
 
 func TestResolveWriteDestinationRefusesLinkCycle(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := longTempDir(t)
 	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 	linkToFile(t, b, a)
 	linkToFile(t, a, b)
@@ -170,7 +179,7 @@ func TestResolveWriteDestinationRefusesLinkCycle(t *testing.T) {
 
 func TestResolveWriteDestinationFollowsLinkedDirectory(t *testing.T) {
 	t.Parallel()
-	workspace, outside := t.TempDir(), t.TempDir()
+	workspace, outside := longTempDir(t), longTempDir(t)
 	linkToDir(t, outside, filepath.Join(workspace, "alias"))
 	require.NoError(t, os.WriteFile(filepath.Join(outside, "f.txt"), []byte("x"), 0o644))
 	got, err := resolveWriteDestination(filepath.Join(workspace, "alias", "f.txt"))
@@ -180,7 +189,7 @@ func TestResolveWriteDestinationFollowsLinkedDirectory(t *testing.T) {
 
 func TestOSDiskWriteFileReplacesTargetNotLink(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := longTempDir(t)
 	target, link := filepath.Join(dir, "target.txt"), filepath.Join(dir, "link.txt")
 	require.NoError(t, os.WriteFile(target, []byte("old"), 0o644))
 	linkToFile(t, target, link)
@@ -194,7 +203,7 @@ func TestOSDiskWriteFileReplacesTargetNotLink(t *testing.T) {
 }
 
 func TestOSDiskWriteFileRefusesForbiddenDestination(t *testing.T) {
-	dir := t.TempDir()
+	dir := longTempDir(t)
 	target, link := filepath.Join(dir, "target.txt"), filepath.Join(dir, "link.txt")
 	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o644))
 	linkToFile(t, target, link)
@@ -240,7 +249,7 @@ func fsWriteRun(t *testing.T, tool fantasy.AgentTool, items []FSWriteItem) (fant
 // runner must resolve the actual OS destination, authorize IT, and refuse
 // the item — creating nothing anywhere and leaving unrelated files alone.
 func TestFSWriteDeniesCreateThroughDanglingLinkIntoDeniedScope(t *testing.T) {
-	workspace := t.TempDir()
+	workspace := longTempDir(t)
 	require.NoError(t, os.Mkdir(filepath.Join(workspace, "restricted"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, "keep.txt"), []byte("keep"), 0o644))
 	linkToFile(t, filepath.Join("restricted", "new.txt"), filepath.Join(workspace, "escape"))
@@ -269,7 +278,7 @@ func TestFSWriteDeniesCreateThroughDanglingLinkIntoDeniedScope(t *testing.T) {
 // unrelated file.
 func TestResolveWriteDestinationRelativeLinkThroughAlias(t *testing.T) {
 	t.Parallel()
-	workspace := t.TempDir()
+	workspace := longTempDir(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "real", "sub"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, "x"), []byte("keep"), 0o644))
 	linkToDir(t, filepath.Join(workspace, "real", "sub"), filepath.Join(workspace, "alias"))
@@ -295,7 +304,7 @@ func TestResolveWriteDestinationRelativeLinkThroughAlias(t *testing.T) {
 // the scope still creates the file at the link's target, keeps the link a
 // link, and leaves unrelated files untouched.
 func TestFSWriteCreatesThroughDanglingLinkInsideScope(t *testing.T) {
-	workspace := t.TempDir()
+	workspace := longTempDir(t)
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, "other.txt"), []byte("keep"), 0o644))
 	linkToFile(t, "new.txt", filepath.Join(workspace, "alias"))
 
