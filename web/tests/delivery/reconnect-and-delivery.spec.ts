@@ -43,6 +43,16 @@ function countSent(type: string) {
   return sent.filter((m) => m.type === type).length;
 }
 
+/** Browser-side: sent frames of the given type. */
+function sentOfType(type: string) {
+  const sent = (window as unknown as { __wsSent: Array<{ type: string; payload?: unknown }> }).__wsSent;
+  const found: Array<{ type: string; payload?: unknown }> = [];
+  for (const frame of sent) {
+    if (frame.type === type) found.push(frame);
+  }
+  return found;
+}
+
 /** Browser-side: drops the mock socket through its onclose path. */
 function closeMockSocket() {
   const mock = (window as unknown as Record<string, unknown>)["__mockWS"] as { close: () => void };
@@ -80,10 +90,10 @@ test("a null ping response keeps text available when the send is refused", async
   await sendMockWSMessage(page, { type: "error", id: sent.id, payload: { sessionID: SESSION }, error: "failed to save attachment: note.txt" });
   await expect(page.getByTestId("unconfirmed-message")).toContainText("refused words");
   await expect(page.locator(".chat-error-banner")).toContainText("failed to save attachment: note.txt");
-  const original = await page.evaluate(() => (window as unknown as { __wsSent: Array<{ type: string; payload?: unknown }> }).__wsSent.filter((m) => m.type === "send_message")[0]);
+  const original = (await page.evaluate(sentOfType, "send_message"))[0];
   await page.getByRole("button", { name: "Send again" }).click();
   await expect.poll(() => page.evaluate(countSent, "send_message")).toBe(2);
-  const retried = await page.evaluate(() => (window as unknown as { __wsSent: Array<{ type: string; payload?: unknown }> }).__wsSent.filter((m) => m.type === "send_message")[1]);
+  const retried = (await page.evaluate(sentOfType, "send_message"))[1];
   expect(retried.payload).toEqual(original.payload);
 });
   /** A legacy acknowledgement or null ping proves reachability, not completion. */
@@ -106,7 +116,7 @@ test("accepted and null ping do not time out a long turn; refusal retains attach
   await expect(page.getByTestId("unconfirmed-message")).toContainText("long turn");
   await page.getByRole("button", { name: "Send again" }).click();
   await expect.poll(() => page.evaluate(countSent, "send_message")).toBe(2);
-  const frames = await page.evaluate(() => (window as unknown as { __wsSent: Array<{ type: string; payload?: unknown }> }).__wsSent.filter((m) => m.type === "send_message"));
+  const frames = await page.evaluate(sentOfType, "send_message");
   expect(frames[1].payload).toEqual(frames[0].payload);
 });
 
@@ -128,7 +138,13 @@ function fulfillUnauthorized(route: Route) {
 
 test("errors remain associated with their session across switching and can be dismissed", async ({ page }) => {
   await page.goto("/");
-  await sendMockWSMessage(page, { type: "sessions_list", payload: [makeSession({ ID: SESSION, Title: TITLE }), makeSession({ ID: "other-sess", Title: "Other Session" })] });
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [
+      makeSession({ ID: SESSION, Title: TITLE }),
+      makeSession({ ID: "other-sess", Title: "Other Session" }),
+    ],
+  });
   await page.getByText(TITLE).first().click();
   await expect(page.getByTestId("chat-input-textarea")).toBeEnabled();
   await sendMockWSMessage(page, { type: "error", error: "first session error", payload: { sessionID: SESSION } });

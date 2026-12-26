@@ -26,6 +26,7 @@ import { filterSkills } from "../menus/filterSkills";
 import { fitTextarea } from "./fitTextarea";
 import { foldQueuedDraft } from "./foldQueuedDraft";
 import { readFileAsBase64 } from "../attachments/readFileAsBase64";
+import type { PendingAttachment } from "../attachments/PendingAttachment";
 import { slashQueryOf } from "../menus/slashQueryOf";
 import { toWireAttachments } from "../attachments/toWireAttachments";
 import {
@@ -44,6 +45,11 @@ import {
   stepHistoryNewer,
   stepSlashUp,
 } from "./chatInputState";
+
+/** Returns the attachment from a successful file read, or no value for a failure. */
+function successfulAttachment(result: PromiseSettledResult<PendingAttachment>): PendingAttachment[] {
+  return result.status === "fulfilled" ? [result.value] : [];
+}
 
 /**
  * The composer: draft, attachments, slash-command menu, prompt history and the send family.
@@ -609,7 +615,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     }
     this.setState({ attachmentError: "" });
     const reads = await Promise.allSettled(files.map(readFileAsBase64));
-    const successful = reads.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    const successful = reads.flatMap(successfulAttachment);
     if (successful.length !== files.length) {
       const failedNames = reads.flatMap((result, index) => result.status === "rejected" ? [files[index].name] : []);
       this.setState({ attachmentError: `Could not read ${failedNames.join(", ")}` });

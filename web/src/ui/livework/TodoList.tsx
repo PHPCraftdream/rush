@@ -6,6 +6,13 @@ import { updateTodos } from "../../actions";
 
 // ── Status symbol ─────────────────────────────────────────────────────────────
 
+/**
+ * Ignores a rejected todo update, keeping the shared handlers terse.
+ */
+function ignoreUpdate(): void {
+  // Intentionally empty.
+}
+
 /** Shared inline style of the status glyphs. */
 const SYMBOL_STYLE = { fontSize: "var(--chat-font-size)", lineHeight: 1 };
 
@@ -186,7 +193,7 @@ class TodoRow extends AntiHookComponent<ITodoRowProps, ITodoRowState> {
   protected cycleStatus(): void {
     if (!this.props.updatePending) {
       const { todo, index, onChange } = this.props;
-      void onChange(index, { ...todo, status: nextStatus(todo.status) }).catch(() => undefined);
+      void onChange(index, { ...todo, status: nextStatus(todo.status) }).catch(ignoreUpdate);
     }
   }
 
@@ -473,7 +480,9 @@ export class TodoList extends AntiHookComponent<ITodoListProps, ITodoListState> 
    */
   @bind
   protected deleteTodo(i: number): void {
-    if (!this.updatePending) void this.replaceTodos(this.props.todos.filter((_, idx) => idx !== i)).catch(() => undefined);
+    if (!this.updatePending) {
+      void this.replaceTodos(this.props.todos.filter((_, idx) => idx !== i)).catch(ignoreUpdate);
+    }
   }
 
   /**
@@ -490,7 +499,7 @@ export class TodoList extends AntiHookComponent<ITodoListProps, ITodoListState> 
     if (j < 0 || j >= todos.length) return;
     const next = [...todos];
     [next[i], next[j]] = [next[j], next[i]];
-    void this.replaceTodos(next).catch(() => undefined);
+    void this.replaceTodos(next).catch(ignoreUpdate);
   }
 
   /**
@@ -513,7 +522,9 @@ export class TodoList extends AntiHookComponent<ITodoListProps, ITodoListState> 
   /** Drops every completed todo. */
   @bind
   protected clearCompleted(): void {
-    if (!this.updatePending) void this.replaceTodos(this.props.todos.filter(isOpen)).catch(() => undefined);
+    if (!this.updatePending) {
+      void this.replaceTodos(this.props.todos.filter(isOpen)).catch(ignoreUpdate);
+    }
   }
 
   /** Opens the new-task row, expanding the panel. */
@@ -626,7 +637,9 @@ export class TodoList extends AntiHookComponent<ITodoListProps, ITodoListState> 
               <p className="text-text-muted px-2 py-1" style={{ fontSize: "var(--chat-font-size)" }}>No tasks yet.</p>
             )}
             {todos.map(this.renderRow)}
-            {addingNew && <AddTaskRow onAdd={this.addTask} onCancel={this.cancelAdding} updatePending={updatePending} />}
+            {addingNew && (
+              <AddTaskRow onAdd={this.addTask} onCancel={this.cancelAdding} updatePending={updatePending} />
+            )}
           </div>
         )}
       </fieldset>

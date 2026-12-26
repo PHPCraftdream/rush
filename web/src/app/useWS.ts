@@ -33,7 +33,7 @@ import type {
 import { keepAliveRuntime } from "../backend/keepAlive/keepAliveRuntime";
 import { reloadReconnectTranscript } from "../backend/ws/reconnectTranscript";
 import { checkSession } from "../backend/ws/checkSession";
-import { sessionForWSRequest } from "../backend/ws/requests/wsRequest";
+import { sessionForWSRequest } from "../backend/ws/requests/sessionForWSRequest";
 import { sitterLoop } from "../backend/sitter/sitterLoop";
 import { SitterCarburetor } from "../state/runtime/SitterCarburetor";
 import type { IUpdateInfo } from "../state/status/NoticesCarburetor";
@@ -644,7 +644,10 @@ const onError = (msg: WSMessage): void => {
   }
   const requestSessionID = sessionForWSRequest(msg.id);
   if (!payload?.sessionID && !requestSessionID && msg.id?.startsWith("session-request-")) return;
-  noticesCarburetor.setAgentError((msg.error as string) || "Unknown error", payload?.sessionID ?? requestSessionID ?? "");
+  noticesCarburetor.setAgentError(
+    (msg.error as string) || "Unknown error",
+    payload?.sessionID ?? requestSessionID ?? "",
+  );
 };
 
 /**

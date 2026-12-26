@@ -230,12 +230,20 @@ export class Chat extends AntiHookComponent<{}, IChatState> {
   protected acceptConfirm(): void {
     const { confirm } = this.state;
     if (!confirm) return;
-    void runConfirmAction(confirm.action).then(() => {
-      this.setState({ confirm: null, confirmError: null, confirmBusy: false });
-    }).catch((error: unknown) => {
-      this.setState({ confirmError: error instanceof Error ? error.message : "Request refused", confirmBusy: false });
-    });
+    void runConfirmAction(confirm.action).then(this.acceptConfirmDone).catch(this.acceptConfirmFailed);
     this.setState({ confirmBusy: true, confirmError: null });
+  }
+
+  /** Marks the pending confirmation as done when its action succeeds. */
+  @bind
+  protected acceptConfirmDone(): void {
+    this.setState({ confirm: null, confirmError: null, confirmBusy: false });
+  }
+
+  /** Shows the error of a failed confirmation action. */
+  @bind
+  protected acceptConfirmFailed(error: unknown): void {
+    this.setState({ confirmError: error instanceof Error ? error.message : "Request refused", confirmBusy: false });
   }
 
   /** Closes the dialog without acting. */
