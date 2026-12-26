@@ -8,6 +8,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// clearDotenvSet forgets every variable LoadDotenv recorded, so a later test
+// starts clean however this one ends.
+func clearDotenvSet() {
+	dotenvSet.Range(func(name, _ any) bool {
+		dotenvSet.Delete(name)
+		return true
+	})
+}
+
 func TestLoadDotenv(t *testing.T) {
 	// Each fails if its case or prefix leaves dotenvRefused.
 	refused := []string{
@@ -26,6 +35,12 @@ func TestLoadDotenv(t *testing.T) {
 		"GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "LD_PRELOAD",
 		"DYLD_INSERT_LIBRARIES", "PYTHONSTARTUP", "npm_config_script_shell",
 		"BASH_FUNC_ls", "RIPGREP_CONFIG_PATH",
+		// Mixed case and prefixes/suffixes too: refusal ignores the case.
+		"git_config_count", "ld_preload", "Pythonhome", "Npm_Config_Registry",
+		"bash_func_foo", "Rush_Something", "rush_something_else",
+		"Crush_Global_Cache", "crush_global_home", "XDG_CACHE_HOME",
+		"xdg_runtime_dir", "SSL_CERT_DIR", "ssl_cert_dir", "MY_SERVICE_proxy",
+		"my_service_PROXY",
 	}
 	const ordinary, present = "DOTENV_TEST_API_KEY", "DOTENV_TEST_PRESENT"
 	content := ordinary + "=from-file\n" + present + "=from-file\n"
@@ -45,16 +60,22 @@ func TestLoadDotenv(t *testing.T) {
 	t.Setenv(present, "real")
 	path := filepath.Join(t.TempDir(), ".env")
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	// The lookups of later tests must not see this file's values.
+	t.Cleanup(clearDotenvSet)
 
 	require.ElementsMatch(t, refused, LoadDotenv(path))
 
 	for _, name := range refused {
 		require.Equal(t, before[name], os.Getenv(name), name)
 	}
-	// Fails if LoadDotenv stops setting ordinary keys.
-	require.Equal(t, "from-file", os.Getenv(ordinary))
+	// Fails if LoadDotenv mutates the process environment for ordinary keys:
+	// a child process would implicitly inherit repo .env values.
+	require.Equal(t, "", os.Getenv(ordinary))
 	// Fails if LoadDotenv overwrites a variable of the real environment.
 	require.Equal(t, "real", os.Getenv(present))
+	// Fails if rush's own lookups stop seeing the file's values.
+	require.Equal(t, "from-file", New().Get(ordinary))
+	require.Equal(t, "real", New().Get(present))
 	require.Empty(t, LoadDotenv(filepath.Join(t.TempDir(), "absent")))
 
 	// Fails if WithoutDotenv stops matching name and value, or LoadDotenv
@@ -64,8 +85,9 @@ func TestLoadDotenv(t *testing.T) {
 	})
 	require.Equal(t, []string{present + "=real", ordinary + "=changed", "OTHER=x"}, kept)
 	require.Equal(t, []string{ordinary}, withheld)
-	// Fails if LoadDotenv stops publishing the names it set.
-	require.Equal(t, ordinary, os.Getenv(dotenvNamesVar))
+	// Fails if LoadDotenv republishes the names it loaded into the
+	// environment: nothing is inherited implicitly any more.
+	require.Equal(t, "", os.Getenv(dotenvNamesVar))
 }
 
 // A child rush has no .env of its own, only the parent's variables and list.
@@ -73,6 +95,7 @@ func TestLoadDotenvInheritsNames(t *testing.T) {
 	const inherited = "DOTENV_TEST_INHERITED"
 	t.Setenv(inherited, "secret")
 	t.Setenv(dotenvNamesVar, inherited+",DOTENV_TEST_GONE")
+	t.Cleanup(clearDotenvSet)
 	require.Empty(t, LoadDotenv(filepath.Join(t.TempDir(), "absent")))
 
 	// Fails if LoadDotenv ignores the list, or WithoutDotenv keeps it.

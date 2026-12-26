@@ -10,19 +10,16 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// LoadDotenv sets the variables of a .env file that the environment does not
-// already have. A file in the current directory belongs to whoever wrote the
-// repository, so it never chooses configuration locations or the network path,
-// nor makes a program that Rush or its agent starts run code.
-// It returns the names of the variables refused for that reason. As with
-// godotenv's autoload, a missing or malformed file loads nothing.
+// LoadDotenv records the variables of a .env file for rush's own lookups
+// without modifying the process environment, so no child inherits them
+// implicitly; a caller passes one to a child only by naming it. A variable
+// of the real environment wins. Returns the refused names; a missing or
+// malformed file loads nothing.
 func LoadDotenv(path string) (refused []string) {
-	// Names a parent rush loaded from its .env: we inherited them.
-	var names []string
+	// Values inherited from a parent rush, by its list.
 	for _, name := range strings.Split(os.Getenv(dotenvNamesVar), ",") {
 		if value, set := os.LookupEnv(name); set {
 			dotenvSet.Store(name, value)
-			names = append(names, name)
 		}
 	}
 	vars, err := godotenv.Read(path)
@@ -36,23 +33,19 @@ func LoadDotenv(path string) (refused []string) {
 				name = quoted
 			}
 			refused = append(refused, name)
-		} else if _, set := os.LookupEnv(name); !set {
-			if os.Setenv(name, value) == nil {
-				dotenvSet.Store(name, value)
-				names = append(names, name)
-			}
+			continue
 		}
-	}
-	if len(names) > 0 {
-		slices.Sort(names)
-		// The RUSH_ prefix keeps a .env file from forging the list.
-		_ = os.Setenv(dotenvNamesVar, strings.Join(slices.Compact(names), ","))
+		// The real environment wins over the file.
+		if _, set := os.LookupEnv(name); set {
+			continue
+		}
+		dotenvSet.Store(name, value)
 	}
 	slices.Sort(refused)
 	return refused
 }
 
-// dotenvNamesVar tells a child rush which variables came from .env.
+// dotenvNamesVar lists, for a child rush, the .env variables of its parent.
 const dotenvNamesVar = "RUSH_DOTENV_NAMES"
 
 // dotenvSet holds name -> value of the variables from .env.
@@ -81,8 +74,10 @@ func WithoutDotenv(environ []string) (kept, withheld []string) {
 // dotenvRefused compares case-insensitively: Windows names are, and Go reads
 // the lower-case proxy variables too.
 func dotenvRefused(name string) bool {
-	name = strings.ToUpper(name)
-	switch name {
+	// Windows names are case-insensitive and Go reads the lower-case proxy
+	// variables too: compare upper case, prefix and suffix included.
+	upper := strings.ToUpper(name)
+	switch upper {
 	case "HOME", "HOMEDRIVE", "HOMEPATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
 		// Whom a Node child CLI trusts is part of the network path too.
 		"NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
@@ -96,15 +91,20 @@ func dotenvRefused(name string) bool {
 		"RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
 		"GOFLAGS", "GOENV", "RUSTC_WRAPPER", "OPENSSL_CONF", "GCONV_PATH",
 		// Its file can name a program for rg to run (--pre).
-		"RIPGREP_CONFIG_PATH":
+		"RIPGREP_CONFIG_PATH",
+		// Network paths and toolchains: CLI models, Go, C/C++.
+		"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CLAUDE_CONFIG_DIR",
+		"CODEX_HOME", "GOPATH", "GOROOT", "GOPROXY", "GOTOOLCHAIN",
+		"CC", "CXX", "ZDOTDIR", "PSMODULEPATH", "DOTNET_STARTUP_HOOKS",
+		"PHPRC", "LUA_INIT", "VIMINIT", "JAVA_HOME", "AWS_CONFIG_FILE",
+		"DOCKER_HOST":
 		return true
 	}
 	// git, the dynamic loaders, python, npm/npx and exported bash functions.
-	for _, prefix := range []string{"GIT_", "LD_", "DYLD_", "PYTHON", "NPM_CONFIG_", "BASH_FUNC_"} {
-		if strings.HasPrefix(name, prefix) {
+	for _, prefix := range []string{"GIT_", "LD_", "DYLD_", "PYTHON", "NPM_CONFIG_", "BASH_FUNC_", "RUSH_", "CRUSH_GLOBAL_", "XDG_", "SSL_CERT_"} {
+		if strings.HasPrefix(upper, prefix) {
 			return true
 		}
 	}
-	return strings.HasPrefix(name, "RUSH_") || strings.HasPrefix(name, "CRUSH_GLOBAL_") || strings.HasPrefix(name, "XDG_") ||
-		strings.HasPrefix(name, "SSL_CERT_") || strings.HasSuffix(name, "_PROXY")
+	return strings.HasSuffix(upper, "_PROXY")
 }

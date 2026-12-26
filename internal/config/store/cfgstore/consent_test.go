@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/config"
@@ -386,4 +387,75 @@ func TestFoldedWorktreeHookNeedsConsent(t *testing.T) {
 	})
 	err := config.CheckProjectConsent(p.root, p.dataDir, config.IsWorktreeHookCommand)
 	require.ErrorContains(t, err, "before_commit")
+}
+
+// Display only, no lock logic: what rush trust shows for two unapproved MCP
+// servers — nonsecret literals visible, secrets and URL credentials masked.
+func TestConsentDisplayShowsEnvValuesAndMasksSecrets(t *testing.T) {
+	p := newConsentProject(t)
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"mcp": map[string]any{
+			"runner": map[string]any{
+				"type": "stdio", "command": "run",
+				"args": []any{"--token", "hushhushsecret", "--mode", "fast"},
+				"env": map[string]any{
+					"API_KEY":      "supersecretvalue",
+					"API_KEY_REF":  "$VAULT_KEY",
+					"DSN":          "postgres://alice:hush456@db.invalid/app",
+					"MIXED_SECRET": "pre$fix",
+					"NODE_OPTIONS": "--require ./x.js",
+					"PATH":         "./bin",
+					"SHORT_TOKEN":  "ab",
+					"SUBST":        "`cat keyfile`",
+					"WITH_DOLLAR":  "literal $ 100",
+				},
+			},
+			"remote": map[string]any{
+				"type":    "http",
+				"url":     "https://alice:sesame123@example.invalid/mcp?token=q9w8e7",
+				"headers": map[string]any{"Authorization": "Bearer tok-abcdef", "X-Home": "$HOME", "X-Mode": "fast"},
+			},
+		},
+	})
+	text := config.ListProjectCommands(p.pending(t))
+	// All nonsecret literals shown ($ included, DSN credentials masked);
+	// secret values fully masked even with $ or a substitution inside, pure
+	// refs and substitutions visible unexpanded.
+	require.Contains(t, text, "env={API_KEY=****, API_KEY_REF=$VAULT_KEY, DSN=postgres://****:****@db.invalid/app, MIXED_SECRET=****, NODE_OPTIONS=--require ./x.js, PATH=./bin, SHORT_TOKEN=****, SUBST=`cat keyfile`, WITH_DOLLAR=literal $ 100}")
+	require.NotContains(t, text, "supersecretvalue")
+	require.Contains(t, text, `args=["--token" "****" "--mode" "fast"]`)
+	require.NotContains(t, text, "hushhushsecret")
+	require.Contains(t, text, "url=https://****:****@example.invalid/mcp?token=****")
+	require.NotContains(t, text, "sesame123")
+	require.Contains(t, text, "headers={Authorization=****, X-Home=$HOME, X-Mode=fast}")
+	require.NotContains(t, text, "tok-abcdef")
+	require.NotContains(t, text, "hush456")
+}
+
+// Display only: nested MCP env, header and arg values that mix literal
+// secrets with command substitutions show the substitution as written and
+// never the secret literal, in any listed row.
+func TestConsentNestedSubstitutionsMaskSecrets(t *testing.T) {
+	p := newConsentProject(t)
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"mcp": map[string]any{"nested": map[string]any{
+			"type":    "stdio",
+			"command": "server",
+			"env":     map[string]any{"API_TOKEN": "env-private$(echo envcmd)"},
+			"headers": map[string]any{"Authorization": "header-private$(echo headcmd)"},
+			"args":    []any{"--token", "arg-private$(echo argcmd)"},
+		}},
+	})
+
+	text := config.ListProjectCommands(p.pending(t))
+	require.Contains(t, text, "env={API_TOKEN=$(echo envcmd)}")
+	require.Contains(t, text, "headers={Authorization=$(echo headcmd)}")
+	require.Contains(t, text, `args=["--token" "$(echo argcmd)"]`)
+	for _, secret := range []string{"env-private", "header-private", "arg-private"} {
+		for _, row := range strings.Split(text, "\n") {
+			require.NotContains(t, row, secret)
+		}
+	}
 }

@@ -2,6 +2,7 @@ package env
 
 import (
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -12,13 +13,33 @@ type Env interface {
 
 type osEnv struct{}
 
-// Get implements Env.
+// Get implements Env. A variable of the real environment wins; otherwise
+// a value loaded from a repository .env file (LoadDotenv) is returned.
+// File values never enter the process environment, so no child inherits
+// them implicitly.
 func (o *osEnv) Get(key string) string {
-	return os.Getenv(key)
+	if value, set := os.LookupEnv(key); set {
+		return value
+	}
+	if value, ok := dotenvSet.Load(key); ok {
+		return value.(string)
+	}
+	return ""
 }
 
 func (o *osEnv) Env() []string {
-	return os.Environ()
+	environ := os.Environ()
+	var extra []string
+	dotenvSet.Range(func(name, value any) bool {
+		n := name.(string)
+		if _, set := os.LookupEnv(n); set {
+			return true
+		}
+		extra = append(extra, n+"="+value.(string))
+		return true
+	})
+	slices.Sort(extra)
+	return append(environ, extra...)
 }
 
 func New() Env {
