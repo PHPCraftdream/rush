@@ -291,6 +291,7 @@ var configTestHooks struct {
 	sync.Mutex
 	beforeOpen            func(string)
 	afterStableRead       func(string)
+	afterStableClose      func(string)
 	beforeCommitCheck     func()
 	afterCommitRename     func() error
 	afterCommitRenamePath func(string) error
@@ -360,6 +361,7 @@ func init() {
 		return cfghooks.Hooks{
 			BeforeOpen:            configTestHooks.beforeOpen,
 			AfterStableRead:       configTestHooks.afterStableRead,
+			AfterStableClose:      configTestHooks.afterStableClose,
 			BeforeCommitCheck:     configTestHooks.beforeCommitCheck,
 			AfterCommitRename:     configTestHooks.afterCommitRename,
 			AfterCommitRenamePath: configTestHooks.afterCommitRenamePath,
