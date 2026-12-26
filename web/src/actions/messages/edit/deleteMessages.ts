@@ -1,4 +1,4 @@
-import { ws } from "../../../backend/ws/client";
+import { wsRequest } from "../../../backend";
 import { messagesCarburetor } from "../../../state/transcript/messages";
 
 /**
@@ -6,7 +6,7 @@ import { messagesCarburetor } from "../../../state/transcript/messages";
  *
  * @param messageIDs - message ids
  */
-export function deleteMessages(messageIDs: readonly string[]): void {
+export async function deleteMessages(messageIDs: readonly string[]): Promise<void> {
   const bySession = new Map<string, string[]>();
   for (const id of messageIDs) {
     const sessionID = messagesCarburetor.sessionIDOf(id);
@@ -15,5 +15,7 @@ export function deleteMessages(messageIDs: readonly string[]): void {
     if (ids) ids.push(id);
     else bySession.set(sessionID, [id]);
   }
-  for (const [sessionID, ids] of bySession) ws.send("delete_messages", { sessionID, messageIDs: ids });
+  await Promise.all([...bySession].map(([sessionID, ids]) =>
+    wsRequest("delete_messages", { sessionID, messageIDs: ids }),
+  ));
 }

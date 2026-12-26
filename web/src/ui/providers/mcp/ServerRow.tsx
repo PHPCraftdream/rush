@@ -34,19 +34,27 @@ const renderTool = (tool: string) => (
 /** Props of one server row. */
 interface IServerRowProps {
   info: TReadonly<MCPServerInfo>;
-  onRemove: (name: string) => void;
+  onRemove: (name: string) => Promise<void>;
 }
 
 /** Local state of one server row. */
 interface IServerRowState {
   confirmRemove: boolean;
+  removeBusy: boolean;
+  removeError: string | null;
   expanded: boolean;
   editing: boolean;
 }
 
 /** One MCP server: status, tools, enable toggle, edit and remove. */
 export class ServerRow extends AntiHookComponent<IServerRowProps, IServerRowState> {
-  public state: IServerRowState = { confirmRemove: false, expanded: false, editing: false };
+  public state: IServerRowState = {
+    confirmRemove: false,
+    removeBusy: false,
+    removeError: null,
+    expanded: false,
+    editing: false,
+  };
 
   /** Flips the server's disabled flag. */
   @bind
@@ -76,20 +84,24 @@ export class ServerRow extends AntiHookComponent<IServerRowProps, IServerRowStat
   /** Asks for remove confirmation. */
   @bind
   protected askRemove(): void {
-    this.setState({ confirmRemove: true });
+    this.setState({ confirmRemove: true, removeError: null });
   }
 
   /** Dismisses the remove confirmation. */
   @bind
   protected cancelRemove(): void {
-    this.setState({ confirmRemove: false });
+    this.setState({ confirmRemove: false, removeBusy: false, removeError: null });
   }
 
   /** Confirms removal. */
   @bind
   protected confirmRemove(): void {
-    this.props.onRemove(this.props.info.name);
-    this.setState({ confirmRemove: false });
+    this.setState({ removeBusy: true, removeError: null });
+    void this.props.onRemove(this.props.info.name).then(() => {
+      this.setState({ confirmRemove: false, removeBusy: false, removeError: null });
+    }).catch((error: unknown) => {
+      this.setState({ removeBusy: false, removeError: error instanceof Error ? error.message : "Request refused" });
+    });
   }
 
   /**
@@ -108,13 +120,16 @@ export class ServerRow extends AntiHookComponent<IServerRowProps, IServerRowStat
       return (
         <div className="flex items-center gap-1 ml-1">
           <span className="text-xs text-text-subtle">Remove?</span>
+          {this.state.removeError && <span role="alert" className="text-xs text-red">{this.state.removeError}</span>}
           <button
             onClick={this.confirmRemove}
-            className="px-2 py-0.5 text-xs font-medium bg-red-fill text-white/90 rounded hover:opacity-90 transition-opacity"
+            disabled={this.state.removeBusy}
+            className="px-2 py-0.5 text-xs font-medium bg-red-fill text-white/90 rounded hover:opacity-90 transition-opacity disabled:opacity-40"
           >Yes</button>
           <button
             onClick={this.cancelRemove}
-            className="px-2 py-0.5 text-xs text-text-subtle hover:text-text transition-colors rounded"
+            disabled={this.state.removeBusy}
+            className="px-2 py-0.5 text-xs text-text-subtle hover:text-text transition-colors rounded disabled:opacity-40"
           >No</button>
         </div>
       );

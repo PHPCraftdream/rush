@@ -283,3 +283,74 @@ test("session_updated event with new todos updates the displayed list", async ({
   await expect(page.getByTestId("todo-content").first()).toHaveText("New task A", { timeout: 3000 });
   await expect(page.getByTestId("todo-list")).toContainText("1/2");
 });
+
+test("status change while add replacement is pending is refused and next change includes added task", async ({ page }) => {
+  await setup(page, [{ content: "Existing", status: "pending" }]);
+  await page.getByTestId("todo-add-btn").click();
+  const input = page.getByPlaceholder("New task…");
+  await input.fill("Added while held");
+  await input.press("Enter");
+  const addRequest = await waitForWSSend(page, "update_todos");
+  expect((addRequest.payload as { todos: Array<{ content: string }> }).todos.map((todo) => todo.content)).toEqual(["Existing", "Added while held"]);
+
+  const status = page.getByTestId("todo-status-btn").first();
+  await expect(status).toBeDisabled();
+  await status.evaluate((button) => (button as HTMLButtonElement).click());
+  expect(await page.evaluate(sentFramesOfType, "update_todos")).toHaveLength(1);
+  await sendMockWSMessage(page, { type: "response", id: addRequest.id, payload: { status: "ok" } });
+
+  await expect(page.getByTestId("todo-content").nth(1)).toHaveText("Added while held");
+  await page.getByTestId("todo-status-btn").first().click();
+  const statusRequest = await waitForWSSend(page, "update_todos");
+  const todos = (statusRequest.payload as { todos: Array<{ content: string; status: string }> }).todos;
+  expect(todos.map((todo) => todo.content)).toEqual(["Existing", "Added while held"]);
+  expect(todos[0].status).toBe("in_progress");
+  await sendMockWSMessage(page, { type: "response", id: statusRequest.id, payload: { status: "ok" } });
+});
+test("edit rejection preserves draft and shows correlated error", async ({ page }) => {
+  await setup(page, [{ content: "Original", status: "pending" }]);
+  await page.getByTestId("todo-row").hover();
+  await page.getByTestId("todo-edit").click();
+  const input = page.getByTestId("todo-edit-input");
+  await input.fill("Kept draft");
+  await input.press("Enter");
+  const request = await waitForWSSend(page, "update_todos");
+  await sendMockWSMessage(page, { type: "error", id: request.id, error: "Todo rejected" });
+  await expect(input).toHaveValue("Kept draft");
+  await expect(page.getByTestId("todo-edit-error")).toHaveText("Todo rejected");
+});
+
+
+test("add rejection preserves draft and shows correlated error", async ({ page }) => {
+  await setup(page, []);
+  await page.getByTestId("todo-add-btn").click();
+  const input = page.getByPlaceholder("New task…");
+  await input.fill("Kept new task");
+  await input.press("Enter");
+  const request = await waitForWSSend(page, "update_todos");
+  await sendMockWSMessage(page, { type: "error", id: request.id, error: "Todo rejected" });
+  await expect(input).toHaveValue("Kept new task");
+  await expect(page.getByTestId("todo-add-error")).toHaveText("Todo rejected");
+});
+
+test("a refused add does not follow the operator into another session", async ({ page }) => {
+  await setupMockWS(page);
+  await page.route("/auth/check", fulfillAuthOk);
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "td-a", Title: "Todo A" }), makeSession({ ID: "td-b", Title: "Todo B" })],
+  });
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig() });
+  await page.getByText("Todo A").first().click();
+  await page.getByTestId("todo-add-btn").click();
+  const input = page.getByPlaceholder("New task…");
+  await input.fill("Only for A");
+  await input.press("Enter");
+  const request = await waitForWSSend(page, "update_todos");
+  await page.getByText("Todo B").first().click();
+  await expect(page).toHaveURL(/#\/td-b$/);
+  await sendMockWSMessage(page, { type: "error", id: request.id, error: "Todo rejected" });
+  await expect(page.getByTestId("todo-add-error")).toHaveCount(0);
+  await expect(page.getByPlaceholder("New task…")).toHaveCount(0);
+});

@@ -33,14 +33,15 @@ import type {
 import { keepAliveRuntime } from "../backend/keepAlive/keepAliveRuntime";
 import { reloadReconnectTranscript } from "../backend/ws/reconnectTranscript";
 import { checkSession } from "../backend/ws/checkSession";
+import { sessionForWSRequest } from "../backend/ws/requests/wsRequest";
 import { sitterLoop } from "../backend/sitter/sitterLoop";
 import { SitterCarburetor } from "../state/runtime/SitterCarburetor";
 import type { IUpdateInfo } from "../state/status/NoticesCarburetor";
 import type { ISessionsState } from "../state/sessions/SessionsCarburetor";
 import { batchWorkCarburetor } from "../state/runtime/batchWork";
 import { busyCarburetor } from "../state/status/busy";
-import { configCarburetor } from "../state/config/config";
 import { connectionCarburetor } from "../state/link/connection";
+import { configCarburetor } from "../state/config/config";
 import { liveWorkCarburetor } from "../state/live/liveWork";
 import { mcpCarburetor } from "../state/config/mcp";
 import { messagesCarburetor } from "../state/transcript/messages";
@@ -97,11 +98,6 @@ const recentKeyOf = (m: { Provider: string; Model: string }): string => `${m.Pro
  * @param payload - the send_message payload
  */
 const sendQueuedPayload = (payload: Record<string, unknown>): boolean => ws.sendQueued("send_message", payload);
-
-/** Hides the agent error banner after its display time. */
-const clearAgentError = (): void => {
-  noticesCarburetor.clearAgentError();
-};
 
 /**
  * Registers one frame handler.
@@ -639,14 +635,16 @@ const onBatchWork = (msg: WSMessage): void => {
  * @param msg - the error frame
  */
 const onError = (msg: WSMessage): void => {
+  const payload = msg.payload as { sessionID?: string } | undefined;
   ownSessions.refuse(msg.id);
   if (isLiveWorkRequestID(msg.id) || isWakeSchedulesGetRequestID(msg.id)) return;
   if (isWakeSchedulesCancelRequestID(msg.id)) {
     wakeCancelCarburetor.setError((msg.error as string) || "Failed to cancel the schedule");
     return;
   }
-  noticesCarburetor.setAgentError((msg.error as string) || "Unknown error");
-  setTimeout(clearAgentError, 8000);
+  const requestSessionID = sessionForWSRequest(msg.id);
+  if (!payload?.sessionID && !requestSessionID && msg.id?.startsWith("session-request-")) return;
+  noticesCarburetor.setAgentError((msg.error as string) || "Unknown error", payload?.sessionID ?? requestSessionID ?? "");
 };
 
 /**

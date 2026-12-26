@@ -265,11 +265,11 @@ test("clicking Save commits edit and sends update_message_content", async ({ pag
   });
   await setupWithMessage(page, msg);
 
-  const msgRow = page.getByText("Before save").locator("xpath=ancestor::div[contains(@class,'msg-row')]");
+  const msgRow = page.locator(".msg-row").first();
   await msgRow.hover();
   await msgRow.getByTitle("Edit").click();
 
-  const textarea = page.locator("textarea").first();
+  const textarea = msgRow.locator("textarea");
   await textarea.fill("After save");
   // msgRow locator is stale after fill (text changed), find Save button directly
   await page.locator("button").filter({ hasText: /^Save$/ }).click();
@@ -279,6 +279,58 @@ test("clicking Save commits edit and sends update_message_content", async ({ pag
   expect(payload.messageID).toBe("sv-1");
   expect((cmd.payload as { sessionID: string }).sessionID).toBe("edit-sess");
   expect(payload.content).toBe("After save");
+  await sendMockWSMessage(page, { type: "response", id: cmd.id, payload: { status: "ok" } });
+  await expect(page.locator(".msg-row textarea")).toBeHidden();
+});
+
+test("refused edit keeps draft and shows error", async ({ page }) => {
+  await setupWithMessage(page, makeMessage({ ID: "refuse-1", Role: "user", Parts: [{ type: "text", Text: "Before refusal" }] }));
+  const row = page.locator(".msg-row").first();
+  await row.hover(); await row.getByTitle("Edit").click();
+  const textarea = row.locator("textarea");
+  await textarea.fill("Keep this draft");
+  await row.locator("button", { hasText: /^Save$/ }).click();
+  const cmd = await waitForWSSend(page, "update_message_content");
+  await sendMockWSMessage(page, { type: "error", id: cmd.id, error: "edit refused" });
+  await expect(row.getByRole("alert")).toHaveText("edit refused");
+  await expect(textarea).toHaveValue("Keep this draft");
+
+  await row.locator("button", { hasText: /^Save$/ }).click();
+  const retry = await waitForWSSend(page, "update_message_content");
+  expect(retry.id).not.toBe(cmd.id);
+  expect(retry.payload).toMatchObject({ messageID: "refuse-1", content: "Keep this draft", sessionID: "edit-sess" });
+  await sendMockWSMessage(page, { type: "response", id: retry.id, payload: { status: "ok" } });
+  await expect(row.locator("textarea")).toBeHidden();
+});
+
+test("offline edit keeps draft and shows error", async ({ page }) => {
+  await setupWithMessage(page, makeMessage({ ID: "offline-1", Role: "user", Parts: [{ type: "text", Text: "Before offline" }] }));
+  const row = page.locator(".msg-row").first();
+  await row.hover(); await row.getByTitle("Edit").click();
+  const textarea = row.locator("textarea");
+  await textarea.fill("Offline draft");
+  await page.evaluate(() => {
+    const socket = (window as unknown as { __mockWS: WebSocket }).__mockWS;
+    socket.onclose = null;
+    socket.close();
+  });
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(row.getByRole("alert")).toBeVisible();
+  await expect(textarea).toHaveValue("Offline draft");
+});
+
+test("Ctrl+Enter during IME composition does not submit edit", async ({ page }) => {
+  await setupWithMessage(page, makeMessage({ ID: "ime-1", Role: "user", Parts: [{ type: "text", Text: "Before IME" }] }));
+  const row = page.locator(".msg-row").first();
+  await row.hover(); await row.getByTitle("Edit").click();
+  const textarea = row.locator("textarea");
+  await textarea.fill("IME draft");
+  await textarea.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, isComposing: true }));
+  });
+  await expect.poll(() => page.evaluate(hasSentOfType, "update_message_content")).toBe(false);
+  await expect(textarea).toHaveValue("IME draft");
 });
 
 test("Ctrl+Enter commits edit for assistant message", async ({ page }) => {
@@ -307,6 +359,7 @@ test("Ctrl+Enter commits edit for assistant message", async ({ page }) => {
   expect(payload.messageID).toBe("ce-1");
   expect((cmd.payload as { sessionID: string }).sessionID).toBe("edit-sess");
   expect(payload.content).toBe("After ctrl-enter");
+  await sendMockWSMessage(page, { type: "response", id: cmd.id, payload: { status: "ok" } });
 });
 
 /** Browser-side: true when the page has sent a frame of the given type. */
@@ -335,4 +388,48 @@ test("unchanged content does not send WS command", async ({ page }) => {
   // Verify no update_message_content was sent
   const sent = await page.evaluate(hasSentOfType, "update_message_content");
   expect(sent).toBe(false);
+});
+
+test("refused summary edit keeps draft and shows error", async ({ page }) => {
+  await setupWithMessage(page, makeMessage({
+    ID: "refuse-summary-1",
+    Role: "assistant",
+    IsSummaryMessage: true,
+    Parts: [
+      { type: "text", Text: "Summary before refusal" },
+      { type: "finish", Reason: "end_turn", Message: "", Details: "" },
+    ],
+  }));
+  await page.locator(".summary-toggle").click();
+  await page.getByTitle("Edit summary").click();
+  const card = page.locator(".summary-card");
+  const textarea = card.locator("textarea");
+  await textarea.fill("Retained summary draft");
+  await card.locator("button", { hasText: /^Save$/ }).click();
+  const cmd = await waitForWSSend(page, "update_message_content");
+  await sendMockWSMessage(page, { type: "error", id: cmd.id, error: "summary edit refused" });
+  await expect(card.getByRole("alert")).toHaveText("summary edit refused");
+  await expect(textarea).toHaveValue("Retained summary draft");
+});
+
+test("refused intermediate assistant part edit keeps draft and shows error", async ({ page }) => {
+  await setupWithMessage(page, makeMessage({
+    ID: "refuse-intermediate-1",
+    Role: "assistant",
+    Parts: [
+      { type: "text", Text: "Intermediate narrative before refusal" },
+      { type: "tool_call", ID: "refuse-tool-1", Name: "lookup", Input: "{}", Finished: true },
+      { type: "finish", Reason: "end_turn", Message: "", Details: "" },
+    ],
+  }));
+  const row = page.locator(".msg-row").first();
+  await row.hover();
+  await row.getByTitle("Edit").click();
+  const textarea = row.locator("textarea");
+  await textarea.fill("Retained intermediate draft");
+  await row.locator("button", { hasText: /^Save$/ }).click();
+  const cmd = await waitForWSSend(page, "update_message_part");
+  await sendMockWSMessage(page, { type: "error", id: cmd.id, error: "part edit refused" });
+  await expect(row.getByRole("alert")).toHaveText("part edit refused");
+  await expect(textarea).toHaveValue("Retained intermediate draft");
 });
