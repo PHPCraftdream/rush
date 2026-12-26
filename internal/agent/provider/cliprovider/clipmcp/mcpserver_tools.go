@@ -370,7 +370,7 @@ func registerWebFetchTool(srv *mcp.Server, perms permission.Service, sessionID, 
 
 // ── write ─────────────────────────────────────────────────────────────────────
 
-func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent, writeScoped bool) {
+func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID string, workingDir string, toolCh chan mcpToolEvent, writeScoped bool, protected []string) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "Write",
 		Description: "Write content to a file, creating or overwriting it.",
@@ -407,8 +407,9 @@ func registerWriteTool(srv *mcp.Server, perms permission.Service, sessionID stri
 		if err != nil || !granted {
 			return toolError("write denied"), nil, nil
 		}
-		if guard, ok := perms.(permission.ConfigWriteGuard); ok {
-			if err := guard.GuardConfigWrite(sessionID, writeScoped, path); err != nil {
+		// The request's context does not carry the turn's protected paths.
+		if guard, ok := perms.(permission.ContextConfigWriteGuard); ok {
+			if err := guard.GuardConfigWriteContext(permission.WithProtectedPaths(ctx, protected), sessionID, writeScoped, path, id); err != nil {
 				return toolError(err.Error()), nil, nil
 			}
 		}

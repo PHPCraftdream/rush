@@ -320,6 +320,15 @@ func DecoratePolicyTools(tools []fantasy.AgentTool, authorizer permission.Restri
 	return wrapToolsWithHooks(wrapToolsWithRestrictedRun(wrapToolsWithWriteScope(tools, guard, paths...), authorizer), runner, child)
 }
 
+// WithStoreProtectedPaths puts the configured protected paths on a turn, for
+// the CLI bridge's own Write tool.
+func WithStoreProtectedPaths(ctx context.Context, store *config.ConfigStore) context.Context {
+	if store == nil {
+		return ctx
+	}
+	return permission.WithProtectedPaths(ctx, ProtectedPaths(store.Config(), store))
+}
+
 // ProtectedPaths returns the expanded context and skills paths configured for protection.
 func ProtectedPaths(cfg *config.Config, store *config.ConfigStore) []string {
 	if cfg == nil || cfg.Options == nil {
