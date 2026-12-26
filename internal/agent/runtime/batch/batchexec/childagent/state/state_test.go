@@ -54,9 +54,9 @@ func TestContextIdentityAndValueSnapshots(t *testing.T) {
 	if got, ok := BridgeInvocationFrom(invalid); ok || got != (BridgeInvocation{}) {
 		t.Fatalf("empty registry returned invocation=%+v valid=%v", got, ok)
 	}
-	require.Panics(t, func() {
-		_, _ = BridgeInvocationFrom(nil) //nolint:staticcheck // the nil-context lookup order is under test: Value must be read before the ctx == nil guard.
-	}, "nil context interface must panic on Value before reaching the ctx == nil guard")
+	got, ok = BridgeInvocationFrom(nil) //nolint:staticcheck // a nil context is the case under test.
+	require.False(t, ok)
+	require.Equal(t, BridgeInvocation{}, got)
 }
 
 func TestReactionFactsReadLateValues(t *testing.T) {
