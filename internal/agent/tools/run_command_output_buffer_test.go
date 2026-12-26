@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -66,4 +68,17 @@ func TestRunCommandOutputBuffer_DropsOldestBytesOnceOverCap(t *testing.T) {
 	// returning garbage.
 	data, _ := buf.Read(0)
 	require.Equal(t, "23456789AB", data)
+}
+
+// TestLockTimeoutResponseTruncates pins the truncation behavior of
+// lockTimeoutResponse: an oversized captured output is passed through
+// truncateOutput before being embedded in the error text, so the response
+// stays under the display limit instead of echoing the full payload.
+func TestLockTimeoutResponseTruncates(t *testing.T) {
+	t.Parallel()
+	payload := strings.Repeat("x", 100000)
+	resp := lockTimeoutResponse(context.DeadlineExceeded, "prog", 1, payload, "end")
+	require.True(t, resp.IsError)
+	require.True(t, strings.HasSuffix(resp.Content, truncateOutput(payload+"end")))
+	require.Less(t, len(resp.Content), 40000)
 }

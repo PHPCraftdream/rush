@@ -6,7 +6,10 @@ package review
 import (
 	"context"
 	"io"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 )
@@ -19,7 +22,7 @@ func ReadGitSnapshot(ctx context.Context, dir string) GitSnapshot {
 	if strings.TrimSpace(dir) == "" {
 		return GitSnapshot{}
 	}
-	out, err := EvidenceGit(ctx, dir, "-c", "core.quotepath=off", "status", "--porcelain=v1", "--branch")
+	out, err := EvidenceGit(ctx, dir, "-c", "core.quotepath=off", "status", "--porcelain=v1", "--branch", "--untracked-files=all")
 	if err != nil {
 		return GitSnapshot{}
 	}
@@ -126,7 +129,7 @@ func evidenceStatusEntry(line string) (path, xy string, ok bool) {
 	if rest == "" {
 		return "", "", false
 	}
-	return rest, xy, true
+	return UnquoteGitPath(rest), xy, true
 }
 
 // evidenceStatusRename reports whether one porcelain status line is a
@@ -145,7 +148,7 @@ func evidenceStatusRename(line string) (from string, ok bool) {
 	if from == "" {
 		return "", false
 	}
-	return from, true
+	return UnquoteGitPath(from), true
 }
 
 // evidenceNumstatEntry splits one `git diff --numstat` line
@@ -160,5 +163,118 @@ func evidenceNumstatEntry(line string) (path, entry string, ok bool) {
 	if path == "" {
 		return "", "", false
 	}
-	return path, parts[0] + "\t" + parts[1], true
+	// Quoting wraps the whole path field, including a rename's
+	// `"old" => "new"` pseudo-path, so one unquote of the joined field covers
+	// every numstat shape.
+	return UnquoteGitPath(path), parts[0] + "\t" + parts[1], true
 }
+
+// UnquoteGitPath decodes git's C-style quoted path ("\"a \\\"b\\\" c.txt\"")
+// with strconv.Unquote. Only double-quoted strings are unquoted — git quotes
+// paths only in this C-quoted form, so a literal path that merely starts with
+// a backtick or single quote must pass through untouched.
+func UnquoteGitPath(p string) string {
+	if !strings.HasPrefix(p, `"`) || !strings.HasSuffix(p, `"`) {
+		return p
+	}
+	if unquoted, err := strconv.Unquote(p); err == nil {
+		return unquoted
+	}
+	return p
+}
+
+// UntrackedDuringRun lists the paths the run added as untracked files: status
+// "??" now that was not already "??" before it started. Sorted.
+func UntrackedDuringRun(before, after GitSnapshot) []string {
+	var out []string
+	for path, xy := range after.Status {
+		if was, known := before.Status[path]; xy == "??" && !(known && was == "??") {
+			out = append(out, path)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// BoundedUntrackedDiff renders no-index hunks for the shown untracked paths,
+// stopping once the section itself reaches runeCap (at most runeCap+1 runes).
+// Status paths are relative to the repository root, so the root is resolved
+// once (rev-parse --show-toplevel) and each diff runs from that root, so the
+// root-relative path is passed as-is; with no matching paths nothing is
+// invoked at all.
+func BoundedUntrackedDiff(ctx context.Context, dir string, untracked, shown []string, runeCap int) string {
+	var targets []string
+	for _, p := range untracked {
+		if slices.Contains(shown, p) {
+			targets = append(targets, p)
+		}
+	}
+	if len(targets) == 0 {
+		return ""
+	}
+	base := dir
+	if root, err := EvidenceGit(ctx, dir, "rev-parse", "--show-toplevel"); err == nil {
+		if trimmed := strings.TrimRight(root, "\r\n"); trimmed != "" {
+			base = trimmed
+		}
+	}
+	var b strings.Builder
+	for _, p := range targets {
+		// The no-index diff runs with cwd = repository root, so the
+		// root-relative status path can be passed as-is; absolute paths
+		// would leak into the diff header.
+		b.WriteString(EvidenceGitUntrackedDiff(ctx, base, p))
+		if utf8.RuneCountInString(b.String()) > runeCap {
+			break
+		}
+	}
+	out := b.String()
+	if runes := []rune(out); len(runes) > runeCap+1 {
+		return string(runes[:runeCap+1])
+	}
+	return out
+}
+
+// EvidenceGitUntrackedDiff returns `git diff --no-index` output for one
+// untracked path, so the reviewer's diff block can show a file that is not in
+// HEAD yet. The null device stands in for the nonexistent "before" blob.
+// The capture is capped by limitedWriter, which discards the overflow mid-run.
+func EvidenceGitUntrackedDiff(ctx context.Context, dir, path string) string {
+	runCtx, cancel := context.WithTimeout(ctx, reviewEvidenceGitTimeout)
+	defer cancel()
+	// Git for Windows understands the literal "/dev/null"; os.DevNull ("NUL")
+	// would break the no-index comparison there.
+	cmd := gitcmd.Command(runCtx, dir, "-c", "core.quotepath=off", "diff", "--no-index", "--", "/dev/null", path)
+	cmd.Env = evidenceGitEnv(cmd.Env)
+	var out limitedWriter
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	_ = cmd.Run()
+	return out.String()
+}
+
+// noIndexRuneCap bounds one untracked-diff capture; overflow is discarded.
+const noIndexRuneCap = 100001
+
+// limitedWriter keeps the first noIndexRuneCap runes of what it receives and
+// silently discards the rest, so a huge untracked file cannot flood memory.
+type limitedWriter struct {
+	buf  []rune
+	done bool
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if l.done {
+		return len(p), nil
+	}
+	for _, r := range string(p) {
+		if len(l.buf) >= noIndexRuneCap {
+			l.done = true
+			return len(p), nil
+		}
+		l.buf = append(l.buf, r)
+	}
+	return len(p), nil
+}
+
+func (l *limitedWriter) String() string { return string(l.buf) }
