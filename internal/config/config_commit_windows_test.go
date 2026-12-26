@@ -24,6 +24,24 @@ func renameWithNativeLegacyInfo(fd uintptr, buffer *byte, length uint32) error {
 	)
 }
 
+// A reader that shares delete, as rush's own readers do, must not block a
+// settings write.
+func TestWindowsCommitReplacesConfigHeldOpenByReader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rush.json")
+	data := []byte(`{"new":true}`)
+	require.NoError(t, os.WriteFile(path, []byte(`{"old":true}`), 0o600))
+	_, expected, err := readStableConfigFile(path)
+	require.NoError(t, err)
+
+	reader, err := openStableConfigFile(path)
+	require.NoError(t, err)
+	defer reader.Close()
+
+	_, err = commitConfigFile(path, path, data, 0o600, expected, -1, false)
+	require.NoError(t, err)
+	require.Equal(t, data, mustReadFile(t, path))
+}
+
 func TestWindowsCommitHandleRenameRetriesTransientAccessDenied(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "rush.json")

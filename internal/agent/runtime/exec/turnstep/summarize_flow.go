@@ -530,6 +530,8 @@ func (c *Recovery) RunSummarizeSilentForRecovery(ctx context.Context, sessionID 
 			streamCtx = context.WithValue(streamCtx, cliprovider.ReasoningEffortContextKey, "")
 		}
 	}
+	streamCtx = ChargeFailedRuns(streamCtx, c.host, c.host.CompactionMessages(), c.host.CompactionSessions(), smartModel, sessionID,
+		func() string { return summaryMessage.ID })
 	resp, err := agent.Stream(cliprovider.BudgetStopFails(streamCtx), fantasy.AgentStreamCall{
 		MaxRetries:      retryCount,
 		MaxOutputTokens: outputLimit,

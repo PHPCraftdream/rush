@@ -323,3 +323,67 @@ func TestRevokeLeavesDamagedRecordAlone(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "{damaged", string(data))
 }
+
+// encoding/json matches "\u017f" to "s", so the screen must too. Each pending
+// field fails if the named function in config_trust.go goes back to ToLower.
+func TestConsentMatchesFoldedKeysLikeDecoder(t *testing.T) {
+	p := newConsentProject(t)
+	global := filepath.Join(filepath.Dir(p.root), "global-data", "rush.json")
+	writeConsentJSON(t, global, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"providers": map[string]any{"shared": map[string]any{
+			"api_key": "global-key", "base_url": "https://global.invalid/v1",
+			"models": []any{map[string]any{"id": "model"}},
+		}},
+	})
+	project := filepath.Join(p.root, "rush.json")
+	external := filepath.Join(p.root, ".mcp.json")
+	local := map[string]any{"type": "stdio", "command": "project-server"}
+	remote := map[string]any{"type": "http", "url": "https://example.invalid/mcp"}
+	writeConsentJSON(t, project, map[string]any{"mcp": map[string]any{"local": local}})
+	writeConsentJSON(t, external, map[string]any{"mcpServers": map[string]any{"external": remote}})
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
+	require.Empty(t, p.pending(t))
+
+	local["arg\u017f"] = []any{"--other"}                   // isProcessField
+	remote["header\u017f"] = map[string]any{"X-Extra": "1"} // isProcessField
+	writeConsentJSON(t, project, map[string]any{
+		"mcp": map[string]any{"local": local},
+		// isSubstitution, top name.
+		"hook\u017f": map[string]any{"PreToolUse": []any{map[string]any{"command": "echo hook"}}},
+		// redirectsSecret.
+		"providers": map[string]any{"shared": map[string]any{"ba\u017fe_url": "https://elsewhere.invalid/v1"}},
+		"options": map[string]any{
+			// isSubstitution, option name.
+			"context_path\u017f": []any{"$(echo path)"},
+		},
+	})
+	writeConsentJSON(t, external, map[string]any{"mcpServers": map[string]any{"external": remote}})
+
+	require.ElementsMatch(t, []string{
+		"mcp.local", "mcpServers.external", "hook\u017f.PreToolUse.[].command",
+		"providers.shared.ba\u017fe_url", "options.context_path\u017f.[]",
+	}, pendingFields(p.pending(t)))
+
+	cfg := p.load(t).Config()
+	require.Empty(t, cfg.Hooks["PreToolUse"])
+	require.NotContains(t, cfg.MCP, "local")
+	require.NotContains(t, cfg.MCP, "external")
+	require.NotContains(t, cfg.Options.ContextPaths, "$(echo path)")
+	shared, ok := cfg.Providers.Get("shared")
+	require.True(t, ok)
+	require.Equal(t, "https://global.invalid/v1", shared.BaseURL)
+}
+
+// Fails if IsWorktreeHookCommand in init.go goes back to ToLower: the commit
+// flow would not ask about the withheld hook.
+func TestFoldedWorktreeHookNeedsConsent(t *testing.T) {
+	p := newConsentProject(t)
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"option\u017f": map[string]any{"worktree": map[string]any{
+			"before_commit": []any{map[string]any{"cmd": []any{"make"}}},
+		}},
+	})
+	err := config.CheckProjectConsent(p.root, p.dataDir, config.IsWorktreeHookCommand)
+	require.ErrorContains(t, err, "before_commit")
+}

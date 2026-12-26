@@ -318,7 +318,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 	args = guard.Args(banUnbridgedWebFetch(m.spec, args, mcpSrv != nil))
 
 	noPTY := m.spec.NoPTY || testDisablePTY
-	useStdin := usePromptStdin(m.spec, noPTY, prompt)
+	useStdin := usePromptStdin(m.spec, binaryPath, noPTY, prompt)
 	if m.spec.PromptFlag != "" && !useStdin {
 		args = append(args, m.spec.PromptFlag, prompt)
 	}
@@ -677,6 +677,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		}
 
 		usage := clipspec.RunUsage{ResumedCost: resumedCost}
+		defer usage.ReportFailed(ctx) // a run that ends without a finish part
 		var diagnostics exitDiagnostics
 		var failure cliFailureEvidence
 		failureName := cliFailureName(m.spec)

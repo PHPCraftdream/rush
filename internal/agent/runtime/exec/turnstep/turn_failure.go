@@ -15,6 +15,7 @@ import (
 
 	"charm.land/fantasy"
 
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/hyper"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
@@ -699,4 +700,62 @@ func AccountAbandonedStep(
 	}
 	host.RecordMessageUsage(ctx, step.SessionID, step.ID, model, usage, cost, true)
 	return provauth.AddStepUsageTokens(0, usage)
+}
+
+// ChargeFailedRuns makes a CLI run that ends in an error charge the cost it
+// reported, like a finished step. The stored message usage also stops
+// AccountAbandonedStep from estimating the same step again.
+func ChargeFailedRuns(
+	ctx context.Context, host AbandonedStepPort, messages message.Service, sessions coresession.Service,
+	model agentcall.Model, sessionID string, messageID func() string,
+) context.Context {
+	return cliprovider.WithFailedCost(ctx, func(metadata fantasy.ProviderMetadata) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		snapshot, err := sessions.Get(ctx, sessionID)
+		if err != nil {
+			slog.Warn("agent: failed CLI run not accounted", "session_id", sessionID, "err", err)
+			return
+		}
+		cost := host.UpdateSessionUsage(model, &snapshot, fantasy.Usage{}, usagepolicy.OpenrouterCost(metadata))
+		if cost == 0 {
+			return
+		}
+		callbeat.AddHeartbeatUsage(ctx, model.Model.Provider(), model.Model.Model(), fantasy.Usage{}, cost)
+		if _, err := sessions.IncrementCost(ctx, sessionID, cost); err != nil {
+			slog.Warn("agent: failed CLI run cost not stored", "session_id", sessionID, "err", err)
+		}
+		id := messageID()
+		if id == "" {
+			return
+		}
+		// A retry reuses the message: add to what an earlier attempt left.
+		if stored, err := messages.Get(ctx, sessionID, id); err == nil && stored.Usage != nil {
+			cost += stored.Usage.CostUSD
+		}
+		host.RecordMessageUsage(ctx, sessionID, id, model, fantasy.Usage{}, cost, false)
+	})
+}
+
+// summaryDepsPort is the summarise body's accounting as an AbandonedStepPort.
+type summaryDepsPort struct{ deps SummarizeBodyDeps }
+
+func (p summaryDepsPort) UpdateSessionUsage(model agentcall.Model, sess *coresession.Session, u fantasy.Usage, overrideCost *float64) float64 {
+	return p.deps.UpdateSessionUsage(model, sess, u, overrideCost)
+}
+
+func (p summaryDepsPort) RecordMessageUsage(ctx context.Context, sessionID, messageID string, model agentcall.Model, u fantasy.Usage, costDelta float64, estimated bool) {
+	p.deps.RecordMessageUsage(ctx, sessionID, messageID, model, u, costDelta, estimated)
+}
+
+// AssistantID reads the turn's current assistant message under its lock.
+func AssistantID(mu *sync.Mutex, assistant **message.Message) func() string {
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		if *assistant == nil {
+			return ""
+		}
+		return (*assistant).ID
+	}
 }

@@ -10,6 +10,7 @@ package sessobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -91,6 +92,10 @@ func ReadSession(ctx context.Context, cwd string, cmd *cobra.Command, dataDir, i
 		}
 		return read(obs, sess)
 	})
+	// A selected directory without a store is a miss, not a failure.
+	if errors.Is(err, ErrStoreMissing) {
+		resolveErr, err = ErrStoreMissing, nil
+	}
 	if err != nil || resolveErr == nil {
 		return err
 	}

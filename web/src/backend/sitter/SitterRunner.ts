@@ -50,6 +50,8 @@ export class SitterRunner {
   private tick = (): void => {
     const s = sitterCarburetor.getData().sitter;
     if (!s.running || !s.sessionID) return;
+    // No list yet (server unreachable): nothing is known about the session.
+    if (!sessionsCarburetor.getData().listLoaded) return;
     const sess = sessionsCarburetor.findSession(s.sessionID);
     if (!sess) {
       // session vanished (deleted in another tab): stop quietly.
@@ -140,7 +142,7 @@ export class SitterRunner {
   /**
    * Re-arms the sitter from localStorage on app mount. Call once near app bootstrap.
    *
-   * If the saved session no longer exists on the server, the first tick quietly drops the sitter.
+   * If the saved session no longer exists on the server, the first tick after the list loads quietly drops the sitter.
    *
    * @param shownID - the session in the URL, or null
    */

@@ -19,17 +19,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/PHPCraftdream/rush/internal/app"
-	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	sessstate "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/state"
 	"github.com/PHPCraftdream/rush/internal/session"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionfacts "github.com/PHPCraftdream/rush/internal/session/state/sessionfacts"
-	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,21 +103,10 @@ func TestSessionsActivity_OneTableEveryCommand(t *testing.T) {
 		want := table[id]
 		// list cell: exercise the private list route itself.
 		require.Equal(t, want.status, listStatus(acts.ByID[id].Verdict), id)
-		// why first line: execute the real command with a config-backed App,
-		// because NewSessionsWhyCmd reads Config() and shuts its App down.
-		whyCmd := sessstate.NewSessionsWhyCmd(func(cmd *cobra.Command) (*app.App, error) {
-			conn, err := db.Connect(cmd.Context(), dataDir)
-			if err != nil {
-				return nil, err
-			}
-			cfg := config.NewTestStore(&config.Config{Options: &config.Options{DataDirectory: dataDir}})
-			whyApp, err := app.New(cmd.Context(), conn, cfg, app.SkipAgentSetup())
-			if err != nil {
-				_ = db.ReleaseConn(conn)
-				return nil, err
-			}
-			return whyApp, nil
-		})
+		// why first line: execute the real command on the same store.
+		whyCmd := sessstate.NewSessionsWhyCmd()
+		whyCmd.Flags().String("data-dir", dataDir, "")
+		whyCmd.Flags().String("cwd", "", "")
 		whyCmd.SetContext(ctx)
 		whyCmd.SetArgs([]string{id})
 		var whyErr error

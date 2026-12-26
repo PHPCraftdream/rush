@@ -288,7 +288,7 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 		for _, tool := range tools {
 			allowed = append(allowed, "mcp__rush__"+tool.WireName)
 		}
-		return []string{"--tools", "", "--allowedTools", strings.Join(allowed, ","), "--disallowedTools", "TodoWrite"}
+		return []string{"--tools", "", "--allowedTools", cliptool.ToolListArg(allowed), "--disallowedTools", "TodoWrite"}
 	}
 	allowed := []string{
 		// Rush MCP bridge tools (go through rush's permission system).
@@ -331,7 +331,7 @@ func RushMCPToolArgsWithPolicy(bridge ToolBridge, proxy ExternalMCPProxy, policy
 	}
 	return []string{
 		"--tools", strings.Join(builtins, ","),
-		"--allowedTools", strings.Join(allowed, ","),
+		"--allowedTools", cliptool.ToolListArg(allowed),
 		"--disallowedTools", "TodoWrite,WebFetch",
 	}
 }

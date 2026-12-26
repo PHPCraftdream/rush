@@ -150,6 +150,16 @@ func TestRunWithOptionsAfterAcquireErrorReleasesLock(t *testing.T) {
 	require.NoError(t, h.Release())
 }
 
+// A spent wait budget still takes a free lock: it bounds waiting, not the
+// setup before the first attempt.
+func TestRunWithOptionsTakesFreeLockOnSpentWait(t *testing.T) {
+	isolateLockEnv(t)
+	code, err := RunWithOptions(t.Context(), "spent-wait", Record{}, Options{Wait: time.Nanosecond},
+		[]string{"git", "--version"}, os.Stdout, os.Stderr)
+	require.NoError(t, err)
+	require.Zero(t, code)
+}
+
 func TestRunExitCode(t *testing.T) {
 	isolateLockEnv(t)
 	var argv []string

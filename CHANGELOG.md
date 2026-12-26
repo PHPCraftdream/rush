@@ -8,6 +8,32 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
+
+- Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
+
+- Security: a `PreToolUse` deny hook could be bypassed with a repeated or differently cased JSON key; such tool input is now refused.
+
+- Removed: dead coordinator setters, unused SQL queries and the never-initialised telemetry package; the always-empty `x-rush-id` request header is gone.
+
+- Security: the project consent screen matches config key names the way the JSON decoder does, so a spelling such as `hookſ` or `argſ` no longer runs a project's commands without `rush trust`.
+
+- Security: the built-in search runs `rg` with `--no-config`, and a repository `.env` can no longer set `RIPGREP_CONFIG_PATH`, which could make `rg` start a program.
+
+- Security: on Windows a CLI provider installed as a `.cmd`/`.bat` shim always gets the prompt on stdin, so `cmd.exe` no longer expands or runs parts of it; MCP tool names and the stored qwen/gemini MCP ID are sanitised before they reach a command line.
+
+- Fixed: editing, writing or downloading over an existing file keeps its permission bits, and new files respect the umask.
+
+- Security: values from the downloaded provider catalog can no longer run shell commands; only environment variable references are expanded. Values in your own configuration keep full shell expansion.
+
+- Security: a wildcard in place of a symlink's or junction's name no longer lets the CLI bridge's `Glob` list files outside the directory it asked permission for, and the built-in `bash` tool's question names the resolved working directory.
+
+- CLI models: the cost of a `claude` run that ends in an error is counted, so `--max-cost` no longer undercounts after failed turns, titles and summaries.
+
+- Fixed: `sessions why` and `sessions last` read the session database without writing it: they no longer create or migrate it or leave `-wal`/`-shm` files.
+
+- Web: a sitter tick that comes before the session list has loaded no longer erases the saved sitter.
+
 - Security: an API run in `ask` mode is no longer auto-approved on a session the web UI has used, and skip-permissions no longer overrides `ask`. With several live runs on one session the strictest permission mode applies, and a run that fails to start no longer erases an earlier run's mode.
 
 - Added: `rush trust --revoke` takes back your consent for the current project's commands, which are then withheld until the next `rush trust`. Under a settings lock it needs the password; a running rush process keeps what it loaded until restart.
