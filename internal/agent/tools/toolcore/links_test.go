@@ -37,6 +37,17 @@ func TestForbiddenWriteHoldsThroughLinkedDirectory(t *testing.T) {
 	require.ErrorContains(t, err, "forbidden by")
 }
 
+func TestIsSafeReadOnlyInFollowsJunctionOutOfRoot(t *testing.T) {
+	t.Parallel()
+
+	workspace, outside := t.TempDir(), t.TempDir()
+	linkToDir(t, outside, filepath.Join(workspace, "alias"))
+
+	require.False(t, IsSafeReadOnlyIn("git status "+filepath.Join(workspace, "alias", "x"), workspace, workspace),
+		"a read through a junction leaving the root needs a permission")
+	require.True(t, IsSafeReadOnlyIn("git status "+filepath.Join(workspace, "real", "x"), workspace, workspace))
+}
+
 func TestCanonicalizePathFollowsLinkedDirectory(t *testing.T) {
 	t.Parallel()
 
