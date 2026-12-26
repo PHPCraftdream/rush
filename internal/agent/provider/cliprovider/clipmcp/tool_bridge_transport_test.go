@@ -3,6 +3,12 @@ package clipmcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -86,4 +92,50 @@ func TestToolBridgeCallIsReportedToTheWatchdog(t *testing.T) {
 	callMCPTool(t, client, "Bash", map[string]any{"command": "x"})
 	require.Equal(t, int32(1), during.Load())
 	require.Zero(t, running.Load())
+}
+
+// bridgeBodyLimit must cap every POST (declared or chunked) at the exact
+// boundary; NewRushMCPServer wires it around the whole auth handler.
+//
+// Mutation: delete the MaxBytesReader line in bridgeBodyLimit — oversized
+// and chunked cases then report "ok" instead of MaxBytesError.
+func TestBridgeBodyLimitTransportCap(t *testing.T) {
+	const capBytes = 64
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.ReadAll(r.Body)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("too-large %d", tooLarge.Limit), http.StatusRequestEntityTooLarge)
+			return
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, "ok")
+	})
+	server := httptest.NewServer(bridgeBodyLimit(capBytes, next))
+	t.Cleanup(server.Close)
+
+	post := func(body string, declared bool) string {
+		t.Helper()
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, strings.NewReader(body))
+		require.NoError(t, err)
+		if declared {
+			request.ContentLength = int64(len(body))
+		} else {
+			request.ContentLength = -1 // transport frames the body as chunked
+		}
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		got, err := io.ReadAll(response.Body)
+		require.NoError(t, err)
+		return string(got)
+	}
+
+	require.Equal(t, "ok", post(strings.Repeat("A", capBytes-1), true), "below the cap passes")
+	require.Equal(t, "ok", post(strings.Repeat("A", capBytes), true), "exactly at the cap passes")
+	require.Contains(t, post(strings.Repeat("A", capBytes+1), true), "too-large 64", "one byte over the cap hits MaxBytesError")
+	require.Contains(t, post(strings.Repeat("A", capBytes+1), false), "too-large 64", "oversized chunked body hits MaxBytesError")
 }
