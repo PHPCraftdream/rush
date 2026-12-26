@@ -761,7 +761,7 @@ func (p *Component) FinishToolAssembly(ctx context.Context, filteredTools []fant
 	// restricted-run gate at this assembly boundary as well as at the agent
 	// boundary. This keeps every actual dispatch path fail-closed. Hooks are
 	// applied outside this wrapper below so PreToolUse runs first.
-	filteredTools = toolwrap.DecoratePolicyTools(filteredTools, toolwrap.RestrictedRunAuthorizer(p.host.Permissions()), hookRunner, isSubAgent)
+	filteredTools = toolwrap.DecoratePolicyTools(filteredTools, toolwrap.RestrictedRunAuthorizer(p.host.Permissions()), hookRunner, isSubAgent, toolwrap.ProtectedPaths(cfg, p.host.ConfigStore())...)
 	filteredTools = toolwrap.FilterRoleContractTools(ctx, filteredTools)
 	// The outer role guard must run before hooks and every other policy layer.
 	return toolwrap.NewPolicyToolBuild(filteredTools), nil

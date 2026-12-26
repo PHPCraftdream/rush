@@ -125,11 +125,21 @@ func (s *Scope) Restricted() bool {
 // CheckPath checks one path, relative to root or absolute. A nil error
 // means the path is allowed.
 func (s *Scope) CheckPath(path string) error {
+	return s.checkPath(path, false)
+}
+
+// CheckVirtualPath checks a path using lexical scope rules only, without
+// resolving or inspecting host filesystem paths.
+func (s *Scope) CheckVirtualPath(path string) error {
+	return s.checkPath(path, true)
+}
+
+func (s *Scope) checkPath(path string, virtual bool) error {
 	if s == nil {
 		return nil
 	}
 
-	display, refused, reason := s.resolve(path)
+	display, refused, reason := s.resolve(path, virtual)
 	if refused {
 		return &DeniedError{
 			Path:    display,
@@ -144,10 +154,12 @@ func (s *Scope) CheckPath(path string) error {
 	// path.
 	realRel := display
 
-	if joined := filepath.Join(s.root, filepath.FromSlash(display)); joined != "" {
-		if real, escapeReason := s.realPath(joined); escapeReason == "" && real != "" {
-			if rel, err := filepath.Rel(s.evalRoot, real); err == nil {
-				realRel = toSlashRel(rel)
+	if !virtual {
+		if joined := filepath.Join(s.root, filepath.FromSlash(display)); joined != "" {
+			if real, escapeReason := s.realPath(joined); escapeReason == "" && real != "" {
+				if rel, err := filepath.Rel(s.evalRoot, real); err == nil {
+					realRel = toSlashRel(rel)
+				}
 			}
 		}
 	}
@@ -266,7 +278,7 @@ func (s *Scope) matchAllow(display string) bool {
 // resolve maps an input path to a display path inside-or-outside root.
 // It returns the display path, whether the path is refused (outside or
 // escaping), and the refusal reason.
-func (s *Scope) resolve(input string) (display string, refused bool, reason string) {
+func (s *Scope) resolve(input string, virtual bool) (display string, refused bool, reason string) {
 	cleaned := filepath.Clean(input)
 
 	// Display path: relative to root when inside, else the cleaned path
@@ -303,8 +315,10 @@ func (s *Scope) resolve(input string) (display string, refused bool, reason stri
 			return toSlash(cleaned), true, "path is outside the worktree"
 		}
 
-		if _, escapeReason := s.realPath(joined); escapeReason != "" {
-			return toSlash(lexRel), true, escapeReason
+		if !virtual {
+			if _, escapeReason := s.realPath(joined); escapeReason != "" {
+				return toSlash(lexRel), true, escapeReason
+			}
 		}
 
 		return toSlash(lexRel), false, ""

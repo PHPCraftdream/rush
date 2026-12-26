@@ -76,7 +76,7 @@ func NewFSDeleteTool(scope permission.FolderScope, permissions permission.Servic
 
 			// Every target path is authorized before any batch work, so a denial
 			// ends the turn before the runner touches the filesystem.
-			p, err := requestFSBatchPermissions(ctx, permissions, sessionID, call.ID, FSDeleteToolName, "delete", fmt.Sprintf("delete %d files", len(params.Items)), joinedPaths, workingDir, FSDeletePermissionsParams{Paths: joinedPaths})
+			p, err := requestFSBatchPermissions(ctx, disk, permissions, sessionID, call.ID, FSDeleteToolName, "delete", fmt.Sprintf("delete %d files", len(params.Items)), joinedPaths, workingDir, FSDeletePermissionsParams{Paths: joinedPaths})
 			if err != nil {
 				return fantasy.ToolResponse{}, err
 			}
@@ -109,11 +109,18 @@ func NewFSDeleteTool(scope permission.FolderScope, permissions permission.Servic
 // link itself, so its target must not affect containment.
 func FSDeleteResolvePath(ctx context.Context, disk DiskProvider, workingDir, raw string) (string, error) {
 	joined := filepath.Clean(filepathext.SmartJoin(workingDir, raw))
+	if err := checkDiskWrite(disk, joined, false); err != nil {
+		return "", err
+	}
 	parent, err := ResolveScopedPath(ctx, disk, workingDir, filepath.Dir(joined))
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(parent, filepath.Base(joined)), nil
+	resolved := filepath.Join(parent, filepath.Base(joined))
+	if err := checkDiskWrite(disk, resolved, false); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 // fsDeletePreflight grants delete unconditionally: existence and type are

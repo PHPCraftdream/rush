@@ -77,7 +77,7 @@ func NewFSWriteTool(scope permission.FolderScope, permissions permission.Service
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("items[%d]: path is required", i)), nil
 				}
 				joined := filepathext.SmartJoin(workingDir, item.Path)
-				if err := toolcore.CheckForbiddenWrite(joined); err != nil {
+				if err := checkDiskWrite(disk, joined, false); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 				joinedPaths[i] = joined
@@ -86,7 +86,7 @@ func NewFSWriteTool(scope permission.FolderScope, permissions permission.Service
 			// One whole-call gate, multiedit's precedent: every target path is
 			// authorized before any batch work, so a denial ends the turn
 			// before the runner touches the filesystem.
-			p, err := requestFSBatchPermissions(ctx, permissions, sessionID, call.ID, FSWriteToolName, "write", fmt.Sprintf("write %d files", len(params.Items)), joinedPaths, workingDir, FSWritePermissionsParams{Paths: joinedPaths})
+			p, err := requestFSBatchPermissions(ctx, disk, permissions, sessionID, call.ID, FSWriteToolName, "write", fmt.Sprintf("write %d files", len(params.Items)), joinedPaths, workingDir, FSWritePermissionsParams{Paths: joinedPaths})
 			if err != nil {
 				return fantasy.ToolResponse{}, err
 			}
@@ -390,7 +390,7 @@ func NewFSWriteLinesTool(scope permission.FolderScope, permissions permission.Se
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("items[%d]: path is required", i)), nil
 				}
 				joined := filepathext.SmartJoin(workingDir, item.Path)
-				if err := toolcore.CheckForbiddenWrite(joined); err != nil {
+				if err := checkDiskWrite(disk, joined, false); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 				joinedPaths[i] = joined
@@ -398,7 +398,7 @@ func NewFSWriteLinesTool(scope permission.FolderScope, permissions permission.Se
 
 			// Every target path is authorized before any batch work, so a denial
 			// ends the turn before the runner touches the filesystem.
-			p, err := requestFSBatchPermissions(ctx, permissions, sessionID, call.ID, FSWriteLinesToolName, "write", fmt.Sprintf("write lines in %d files", len(params.Items)), joinedPaths, workingDir, FSWriteLinesPermissionsParams{Paths: joinedPaths})
+			p, err := requestFSBatchPermissions(ctx, disk, permissions, sessionID, call.ID, FSWriteLinesToolName, "write", fmt.Sprintf("write lines in %d files", len(params.Items)), joinedPaths, workingDir, FSWriteLinesPermissionsParams{Paths: joinedPaths})
 			if err != nil {
 				return fantasy.ToolResponse{}, err
 			}
