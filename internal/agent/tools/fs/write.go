@@ -3,6 +3,7 @@ package fs
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -136,15 +137,19 @@ func validateEdits(edits []MultiEditOperation) error {
 	return nil
 }
 
-// applyEditsToContent applies edits sequentially to currentContent, tracking
-// any failures. startIndex is the 0-based index of edits[0] within the
-// original params.Edits slice, used to report accurate failure indices when
-// only a sub-slice of edits is passed in (e.g. file-creation mode skips the
-// first edit, which was already consumed to seed the content).
-func applyEditsToContent(currentContent string, edits []MultiEditOperation, startIndex int) (string, []FailedEdit) {
+// applyEditsToRaw applies edits sequentially to raw, the current raw
+// (ending-bearing) content: each op is matched against the LF-
+// normalized view and spliced back with exact provenance, so untouched
+// endings stay byte-exact per op. startIndex is the 0-based index of
+// edits[0] within the original params.Edits slice, used to report
+// accurate failure indices when only a sub-slice of edits is passed in
+// (e.g. file-creation mode skips the first edit, which was already
+// consumed to seed the content).
+func applyEditsToRaw(raw string, edits []MultiEditOperation, startIndex int) (string, []FailedEdit) {
 	var failedEdits []FailedEdit
+	current := raw
 	for i, edit := range edits {
-		newContent, err := ApplyEditToContent(currentContent, edit)
+		newRaw, err := ApplyEditToRaw(current, edit)
 		if err != nil {
 			failedEdits = append(failedEdits, FailedEdit{
 				Index: startIndex + i + 1,
@@ -153,9 +158,9 @@ func applyEditsToContent(currentContent string, edits []MultiEditOperation, star
 			})
 			continue
 		}
-		currentContent = newContent
+		current = newRaw
 	}
-	return currentContent, failedEdits
+	return current, failedEdits
 }
 
 // ProcessMultiEditWithCreation applies edits to a newly created file.
@@ -191,9 +196,10 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 			params.FilePath, err)), nil
 	}
 
-	// Start with the content from the first edit, then apply the remaining
-	// edits, tracking failures.
-	currentContent, failedEdits := applyEditsToContent(firstEdit.NewString, params.Edits[1:], 1)
+	// Start with the seed content from the first edit and apply the
+	// remaining edits per op in the raw domain, so the seed's own line
+	// endings are normalized only for matching and restored exactly.
+	currentContent, failedEdits := applyEditsToRaw(firstEdit.NewString, params.Edits[1:], 1)
 
 	// Get session and message IDs
 	sessionID := toolcore.GetSessionFromContext(edit.Ctx)
@@ -241,11 +247,19 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 		return resp, nil
 	}
 
-	// Write the file
+	// Write the file. Resolve the real destination first: if the path is a
+	// link, the rename must land on its target, not replace the link.
 	if err := toolcore.CheckForbiddenWriteResolved(params.FilePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	err = fsext.AtomicRewriteFile(params.FilePath, []byte(currentContent), 0o644)
+	writePath, resolveErr := resolveWriteDestination(params.FilePath)
+	if resolveErr != nil {
+		return fantasy.NewTextErrorResponse(resolveErr.Error()), nil
+	}
+	if err := toolcore.CheckForbiddenWriteResolved(writePath); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
+	}
+	err = fsext.AtomicRewriteFile(writePath, []byte(currentContent), 0o644)
 	if err != nil {
 		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
@@ -290,7 +304,7 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 
 // ProcessMultiEditExistingFile applies edits to an existing file.
 func ProcessMultiEditExistingFile(edit EditContext, params MultiEditParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-	sessionID, oldContent, isCrlf, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, params.FilePath, "session ID is required for editing a file")
+	sessionID, oldContent, raw, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, params.FilePath, "session ID is required for editing a file")
 	if err != nil {
 		return fantasy.ToolResponse{}, err
 	}
@@ -298,10 +312,10 @@ func ProcessMultiEditExistingFile(edit EditContext, params MultiEditParams, call
 		return resp, nil
 	}
 
-	currentContent, failedEdits := applyEditsToContent(oldContent, params.Edits, 0)
+	currentContent, failedEdits := applyEditsToRaw(raw, params.Edits, 0)
 
-	// Check if content actually changed
-	if oldContent == currentContent {
+	// Check if content actually changed (normalized view)
+	if toLF(currentContent) == oldContent {
 		metadata := struct {
 			MultiEditResponseMetadata
 			*EditEffectMetadata
@@ -323,7 +337,7 @@ func ProcessMultiEditExistingFile(edit EditContext, params MultiEditParams, call
 	}
 
 	// Generate diff and check permissions
-	_, additions, removals := diff.GenerateDiff(oldContent, currentContent, strings.TrimPrefix(params.FilePath, edit.WorkingDir))
+	_, additions, removals := diff.GenerateDiff(oldContent, toLF(currentContent), strings.TrimPrefix(params.FilePath, edit.WorkingDir))
 
 	editsApplied := len(params.Edits) - len(failedEdits)
 	shown := toolcore.WriteTarget(edit.WorkingDir, params.FilePath)
@@ -363,9 +377,6 @@ func ProcessMultiEditExistingFile(edit EditContext, params MultiEditParams, call
 	}
 
 	writeContent := currentContent
-	if isCrlf {
-		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
-	}
 
 	if resp, err := commitFileChange(edit, sessionID, params.FilePath, oldContent, writeContent); err != nil {
 		return fantasy.ToolResponse{}, err
@@ -393,7 +404,9 @@ func ProcessMultiEditExistingFile(edit EditContext, params MultiEditParams, call
 	), nil
 }
 
-// ApplyEditToContent applies one edit operation to in-memory content.
+// ApplyEditToContent applies one edit operation to LF-normalized
+// content, returning normalized content (matching is ending-blind;
+// callers that write files use ApplyEditToRaw instead).
 func ApplyEditToContent(content string, edit MultiEditOperation) (string, error) {
 	if edit.OldString == "" && edit.NewString == "" {
 		return content, nil
@@ -403,7 +416,38 @@ func ApplyEditToContent(content string, edit MultiEditOperation) (string, error)
 		return "", fmt.Errorf("old_string cannot be empty for content replacement")
 	}
 
-	return FindAndReplace(content, edit.OldString, edit.NewString, edit.ReplaceAll)
+	return FindAndReplace(content, toLF(edit.OldString), toLF(edit.NewString), edit.ReplaceAll)
+}
+
+// replaceEOLInRaw applies one LF-normalized op to raw, ending-bearing
+// content via fsext.ReplaceEOL, mapping its sentinel errors to the
+// edit tool's user-facing errors.
+func replaceEOLInRaw(raw, old, new string, replaceAll bool) (string, error) {
+	out, err := fsext.ReplaceEOL(raw, old, new, replaceAll)
+	switch {
+	case errors.Is(err, fsext.ErrOldStringNotFound):
+		return "", errEditOldStringNotFound
+	case errors.Is(err, fsext.ErrMultipleMatches):
+		return "", errEditMultipleMatches
+	}
+	return out, err
+}
+
+// ApplyEditToRaw applies one edit operation to raw, ending-bearing
+// content and returns raw content: the op is matched against the LF
+// view and spliced back with exact provenance, preserving every byte
+// outside the matched span and restoring the file's local endings
+// inside it.
+func ApplyEditToRaw(raw string, edit MultiEditOperation) (string, error) {
+	if edit.OldString == "" && edit.NewString == "" {
+		return raw, nil
+	}
+
+	if edit.OldString == "" {
+		return "", fmt.Errorf("old_string cannot be empty for content replacement")
+	}
+
+	return replaceEOLInRaw(raw, toLF(edit.OldString), toLF(edit.NewString), edit.ReplaceAll)
 }
 
 // Fork patch (concurrency): the file write at the bottom of NewWriteTool
@@ -556,10 +600,19 @@ func NewWriteTool(
 					filePath, err)), nil
 			}
 
-			if err = toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
+			// Resolve the real destination first: if the path is a link,
+			// the rename must land on its target, not replace the link.
+			if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
-			err = fsext.AtomicRewriteFile(filePath, []byte(params.Content), 0o644)
+			writePath, resolveErr := resolveWriteDestination(filePath)
+			if resolveErr != nil {
+				return fantasy.NewTextErrorResponse(resolveErr.Error()), nil
+			}
+			if err = toolcore.CheckForbiddenWriteResolved(writePath); err != nil {
+				return fantasy.NewTextErrorResponse(err.Error()), nil
+			}
+			err = fsext.AtomicRewriteFile(writePath, []byte(params.Content), 0o644)
 			if err != nil {
 				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error writing file: %w", err)
@@ -619,6 +672,114 @@ const (
 	// old size (a 75% reduction trips the guard).
 	writeShrinkRatio = 4
 )
+
+// maxWriteDestinationHops bounds the LINK follows in resolveWriteDestination;
+// ordinary path components are unbounded.
+const maxWriteDestinationHops = 40
+
+// splitAfterVolume splits s into the components after its volume prefix
+// ("" on Unix), dropping the leading separator.
+func splitAfterVolume(s string) []string {
+	vol := filepath.VolumeName(s)
+	return strings.Split(strings.TrimPrefix(s[len(vol):], string(filepath.Separator)), string(filepath.Separator))
+}
+
+// resolveWriteDestination resolves the real file an atomic write must land on.
+// A path through a link resolves to the link's target, even when the target
+// does not exist yet (dangling link), so the rename cannot replace the link.
+// On failure it returns an error instead of a path: renaming over the caller's
+// path would silently replace a link with a regular file. A relative link
+// target is joined against the RESOLVED directory that physically contains
+// the link (kernel semantics: alias -> real/sub, then real/sub/link -> ../x
+// lands on real/x, never workspace/x), and internal ".." of a target stay
+// components until they are processed physically, one step at a time. The
+// caller must run toolcore.CheckForbiddenWriteResolved on the result.
+func resolveWriteDestination(path string) (string, error) {
+	abs, absErr := filepath.Abs(filepath.Clean(path))
+	if absErr != nil {
+		return "", fmt.Errorf("cannot resolve write destination %q: %w", path, absErr)
+	}
+	path = abs
+	if resolved, err := fsext.EvalLinks(path); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	// Some element is missing (or a chain could not be evaluated): follow
+	// links element by element. physical is the longest prefix whose every
+	// element has been resolved to its real location; remaining holds the
+	// components not yet examined.
+	sep := string(filepath.Separator)
+	remaining := splitAfterVolume(path)
+	physical := filepath.VolumeName(path) + sep
+	links := 0
+	for len(remaining) > 0 {
+		if remaining[0] == ".." {
+			// Process ".." physically: the parent of the resolved prefix.
+			physical = filepath.Dir(physical)
+			remaining = remaining[1:]
+			continue
+		}
+		next := filepath.Join(physical, remaining[0])
+		info, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// Refuse when a ".." still follows a missing component: the
+				// kernel would fail the path, and Clean here would cancel
+				// the miss lexically.
+				dots := false
+				for _, r := range remaining[1:] {
+					if r == ".." {
+						dots = true
+						break
+					}
+				}
+				if !dots {
+					// Nothing left to examine is a link or "..": the path
+					// itself is the destination.
+					// Scope rules compare names: expand Windows 8.3
+					// aliases in the part that exists.
+					if long, err := filepath.EvalSymlinks(physical); err == nil {
+						physical = long
+					}
+					return filepath.Clean(
+						filepath.Join(append([]string{physical}, remaining...)...)), nil
+				}
+			}
+			break
+		}
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+			if !info.IsDir() && len(remaining) > 1 {
+				break
+			}
+			physical = next
+			remaining = remaining[1:]
+			continue
+		}
+		links++
+		if links > maxWriteDestinationHops {
+			break
+		}
+		link, err := os.Readlink(next)
+		if err != nil {
+			break
+		}
+		link = filepath.FromSlash(link)
+		if !filepath.IsAbs(link) && strings.HasPrefix(link, sep) {
+			// Windows drive-relative (\x): root on the current volume.
+			link = filepath.VolumeName(physical) + link
+		}
+		if !filepath.IsAbs(link) {
+			// Relative to the RESOLVED parent of the link. Concatenate
+			// WITHOUT Clean so internal ".." stay components until each is
+			// processed physically.
+			link = physical + sep + link
+		}
+		// An absolute target restarts resolution from its own volume root,
+		// never from the prefix reached through the link.
+		remaining = append(splitAfterVolume(link), remaining[1:]...)
+		physical = filepath.VolumeName(link) + sep
+	}
+	return "", fmt.Errorf("cannot resolve write destination %q; refusing to write so the rename cannot replace a symbolic link", path)
+}
 
 func WriteWouldShrinkFile(oldBytes, newBytes int) bool {
 	return oldBytes >= writeShrinkMinOldBytes && newBytes*writeShrinkRatio < oldBytes
