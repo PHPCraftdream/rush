@@ -13,15 +13,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNormalizeForbiddenPathUnicodeAliases(t *testing.T) {
+	root := t.TempDir()
+	for _, pair := range [][2]string{
+		{"Report.txt", "report.TXT"},
+		{"Caf\u00e9.txt", "Cafe\u0301.TXT"},
+	} {
+		t.Setenv(ForbiddenWritesEnv, filepath.Join(root, pair[0]))
+		for _, check := range []func(string) error{
+			CheckForbiddenWrite,
+			CheckForbiddenWriteResolved,
+		} {
+			require.Error(t, check(filepath.Join(root, pair[1])))
+			require.NoError(t, check(filepath.Join(root, "ordinary-sibling.txt")))
+		}
+	}
+}
+
 func TestEscapeRefusals(t *testing.T) {
 	t.Parallel()
 
 	newScope := func(t *testing.T) *Scope {
 		t.Helper()
-
 		s, err := Compile(t.TempDir(), []string{"**"}, nil)
 		require.NoError(t, err)
-
 		return s
 	}
 
@@ -111,6 +126,26 @@ func TestEscapeRefusals(t *testing.T) {
 
 		require.NoError(t, s.CheckPath("alias/file.txt"))
 	})
+}
+
+func TestCheckVirtualPath(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	s, err := Compile(root, []string{"**"}, []string{"blocked/**"})
+	require.NoError(t, err)
+
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "target.txt"), []byte("x"), 0o600))
+	link := filepath.Join(root, "ordinary.txt")
+	if err := os.Symlink(filepath.Join(outside, "target.txt"), link); err != nil {
+		t.Skip("os.Symlink unavailable:", err)
+	}
+
+	require.NoError(t, s.CheckVirtualPath("ordinary.txt"))
+	require.Error(t, s.CheckPath("ordinary.txt"))
+	require.Error(t, s.CheckVirtualPath("../escape"))
+	require.Error(t, s.CheckVirtualPath("blocked/file.txt"))
 }
 
 func TestCaseSensitivity(t *testing.T) {

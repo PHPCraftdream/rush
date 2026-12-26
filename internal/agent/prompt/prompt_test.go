@@ -6,12 +6,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy/providers/openai"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
 
@@ -441,13 +443,31 @@ func TestInitializePrompt_UsesInitializeTemplate(t *testing.T) {
 	require.Contains(t, got, "Analyze this codebase and create/update **"+store.Config().Options.InitializeAs+"**")
 }
 
-// Fails if getGitStatus stops stripping a calling hook's git variables. The
-// branch is asserted: it needs no `head`, unlike the status lines.
+// Fails if getGitStatus stops stripping a calling hook's git variables, and
+// confirms status works with a configured external fsmonitor without running it.
 func TestGitStatusIgnoresGitHookEnv(t *testing.T) {
 	dir, other := t.TempDir(), t.TempDir()
 	for repo, branch := range map[string]string{dir: "mine-branch", other: "theirs-branch"} {
 		_, err := gitcmd.In(context.Background(), repo, "init", "-q", "-b", branch)
 		require.NoError(t, err)
+	}
+	tracked := filepath.Join(dir, "tracked.txt")
+	require.NoError(t, os.WriteFile(tracked, []byte("tracked\n"), 0o600))
+	_, err := gitcmd.In(context.Background(), dir, "add", "tracked.txt")
+	require.NoError(t, err)
+
+	marker := filepath.Join(dir, "fsmonitor-ran")
+	monitor := filepath.Join(dir, "monitor")
+	require.NoError(t, os.WriteFile(monitor, []byte(`#!/bin/sh
+ touch fsmonitor-ran
+`), 0o755))
+	_, err = gitcmd.In(context.Background(), dir, "config", "core.fsmonitor", "./monitor")
+	require.NoError(t, err)
+	_, err = gitcmd.In(context.Background(), dir, "config", "core.fsmonitorHookVersion", "1")
+	require.NoError(t, err)
+	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte(`status
+`), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
 	t.Setenv("GIT_WORK_TREE", other)
@@ -456,4 +476,43 @@ func TestGitStatusIgnoresGitHookEnv(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Contains(t, got, "Current branch: mine-branch")
+	require.Contains(t, got, "?? untracked.txt")
+	require.NoFileExists(t, marker)
+
+	cmd := platform.Command(t.Context(), "git", "status", "--short")
+	cmd.Dir = dir
+	cmd.Env = gitcmd.WithoutHookEnv(os.Environ())
+	_, err = cmd.CombinedOutput()
+	require.NoError(t, err)
+	require.FileExists(t, marker)
+}
+
+func TestPromptStatusDoesNotModifyIndex(t *testing.T) {
+	t.Setenv("GIT_OPTIONAL_LOCKS", "1")
+	dir := t.TempDir()
+	_, err := gitcmd.In(t.Context(), dir, "init", "-q")
+	require.NoError(t, err)
+	tracked := filepath.Join(dir, "tracked.txt")
+	require.NoError(t, os.WriteFile(tracked, []byte("tracked\\n"), 0o600))
+	_, err = gitcmd.In(t.Context(), dir, "add", "tracked.txt")
+	require.NoError(t, err)
+	past := time.Now().Add(-24 * time.Hour)
+	require.NoError(t, os.Chtimes(tracked, past, past))
+
+	indexPath := filepath.Join(dir, ".git", "index")
+	beforeBytes, err := os.ReadFile(indexPath)
+	require.NoError(t, err)
+	beforeStat, err := os.Stat(indexPath)
+	require.NoError(t, err)
+
+	status, err := getGitStatus(t.Context(), dir)
+	require.NoError(t, err)
+	require.Contains(t, status, "Status:")
+
+	afterBytes, err := os.ReadFile(indexPath)
+	require.NoError(t, err)
+	require.Equal(t, beforeBytes, afterBytes, "index bytes changed")
+	afterStat, err := os.Stat(indexPath)
+	require.NoError(t, err)
+	require.True(t, beforeStat.ModTime().Equal(afterStat.ModTime()), "git status must not touch the index (mtime changed)")
 }

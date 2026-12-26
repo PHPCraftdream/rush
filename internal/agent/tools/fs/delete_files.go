@@ -277,12 +277,33 @@ func resolveOneDeleteTarget(ctx context.Context, workingDir, dataDir, rootResolv
 		if !recursive {
 			return nil, refuse("not_empty", "directory not empty; pass recursive=true to remove it"), nil
 		}
+		if refusal := preflightProtectedDescendants(ctx, workingDir, abs); refusal != "" {
+			return nil, refuse("protected", refusal), nil
+		}
 		return &deleteFilesTarget{Raw: raw, Abs: abs, Rel: filepath.ToSlash(rel), Kind: "dir_recursive"}, nil, nil
 	case mode.IsRegular():
 		return &deleteFilesTarget{Raw: raw, Abs: abs, Rel: filepath.ToSlash(rel), Kind: "file"}, nil, nil
 	default:
 		return nil, refuse("unsupported", ""), nil
 	}
+}
+
+// preflightProtectedDescendants checks every descendant that RemoveAll would
+// remove. Symlink entries are checked as entries and never traversed.
+func preflightProtectedDescendants(ctx context.Context, workingDir, root string) string {
+	err := filepath.WalkDir(root, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil || path == root {
+			return err
+		}
+		if deny, ask := permission.ProtectedWrite("", path); deny || ask || permission.MatchesProtectedPaths(ctx, workingDir, path) {
+			return fmt.Errorf("protected path %q", path)
+		}
+		return nil
+	})
+	if err != nil {
+		return err.Error()
+	}
+	return ""
 }
 
 // deletePathSame compares two cleaned absolute paths, case-insensitively

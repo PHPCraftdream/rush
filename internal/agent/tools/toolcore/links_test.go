@@ -6,10 +6,13 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
 
 // linkToDir makes a junction on Windows, a symlink elsewhere.
 func linkToDir(t *testing.T, target, link string) {
