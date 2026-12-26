@@ -73,3 +73,18 @@ func TestDeleteRecursiveRefusesConfiguredDescendantsUnderShortName(t *testing.T)
 	require.Len(t, refusals, 1)
 	require.Equal(t, "protected", refusals[0].Reason)
 }
+
+// A write destination takes the long name whether the file exists or not, so
+// scope rules compare one spelling.
+func TestResolveWriteDestinationExpandsShortNames(t *testing.T) {
+	dir := filepath.Join(longTempDir(t), "a-rather-long-directory-name")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "old.txt"), []byte("x"), 0o644))
+	short := shortSpelling(t, dir)
+
+	for _, name := range []string{"old.txt", "new.txt"} {
+		got, err := resolveWriteDestination(filepath.Join(short, name))
+		require.NoError(t, err, name)
+		require.Equal(t, filepath.Join(dir, name), got, name)
+	}
+}

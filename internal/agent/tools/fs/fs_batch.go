@@ -162,6 +162,16 @@ func requestFSBatchPermissions(ctx context.Context, disk DiskProvider, permissio
 	return true, nil
 }
 
+// fsWriteFileOps is the closed set of FileOps whose execution writes file
+// content through DiskProvider.WriteFile. Delete is deliberately absent: a
+// final link is removed as a link, never followed.
+var fsWriteFileOps = map[permission.FileOp]struct{}{
+	permission.FileOpCreate:     {},
+	permission.FileOpOverwrite:  {},
+	permission.FileOpWriteLines: {},
+	permission.FileOpReplace:    {},
+}
+
 // unscopedNetworkPath reports that raw leads to another host which no scope
 // entry names, judged without opening it.
 func unscopedNetworkPath(scope permission.FolderScope, workingDir, raw string) bool {
@@ -412,6 +422,43 @@ func RunFSBatch[I any](ctx context.Context, batch FSBatch[I]) (fantasy.ToolRespo
 			results[i] = result
 			logFSItemProblem(ctx, batch.Tool, result)
 			continue
+		}
+
+		// The scope check above judged ResolveScopedPath's output: an
+		// existing file's fully-resolved path, or — for a create on a
+		// missing final element — the LINK PATH ITSELF when that final
+		// element is a dangling symlink (ResolveScopedPath resolves only
+		// the longest EXISTING prefix). The real disk's WriteFile follows
+		// that dangling link, so the write would land on its TARGET, which
+		// nothing has authorized. Resolve the actual OS destination here,
+		// authorize it against the scope BEFORE any execution, and schedule
+		// the group under the destination so the write cannot re-follow an
+		// unapproved link. Injected disks have no link concept and keep the
+		// path resolved for them.
+		if _, writes := fsWriteFileOps[op]; writes && IsOSDisk(disk) {
+			dest, destErr := resolveWriteDestination(abs)
+			if destErr != nil {
+				result.Status = FSStatusDenied
+				result.Error = destErr.Error()
+				results[i] = result
+				logFSItemProblem(ctx, batch.Tool, result)
+				continue
+			}
+			if dest = filepath.Clean(dest); dest != abs {
+				if err := batch.Scope.Check(dest, op); err != nil {
+					result.Status = FSStatusDenied
+					var denied *permission.ScopeDeniedError
+					if errors.As(err, &denied) {
+						result.Error = denied.Reason
+					} else {
+						result.Error = err.Error()
+					}
+					results[i] = result
+					logFSItemProblem(ctx, batch.Tool, result)
+					continue
+				}
+				abs = dest
+			}
 		}
 
 		// Scheduled for execution. Skipped is what remains if the

@@ -35,6 +35,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - CLI: `rush run` ignores an open, zero-byte stdin pipe after 3 seconds when args or `--prompt-file` provide a prompt, warning on stderr and in envelope warnings; without a prompt it exits 1. After input starts, it reads through EOF within `--timeout` or the default total cap. Loop-detector warnings are non-fatal. Session fork prints its ID; watch succeeds regardless of failure, `rush wait` reports status, kill refuses ambiguous lock names, and sessions list shows ended-session errors.
 
+- Fixed: File edits preserve symbolic links and mixed line endings. Reads through Windows junctions outside the workspace now require permission.
+
 - Security: File tools protect sensitive files and enforce scope across equivalent path spellings. Git inspections disable repository hooks and file monitors.
 
 - Hooks: `PreToolUse` now covers CLI bridge tools, including external MCP calls; hook denials block dispatch, ambiguous JSON fields are refused before hooks, and CLI `Read`/`Grep`/`Glob` output is bounded.
