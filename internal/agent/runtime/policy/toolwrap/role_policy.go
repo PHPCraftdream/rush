@@ -13,6 +13,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/hooks"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/home"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
@@ -314,9 +315,30 @@ func policyLeafExecution(tool fantasy.AgentTool) (fantasy.AgentTool, []string) {
 
 // DecoratePolicyTools preserves hook-before-restricted execution and child
 // hook omission. Permissions, scope and agentguard remain in the same tools.
-func DecoratePolicyTools(tools []fantasy.AgentTool, authorizer permission.RestrictedRunAuthorizer, runner *hooks.Runner, child bool) []fantasy.AgentTool {
+func DecoratePolicyTools(tools []fantasy.AgentTool, authorizer permission.RestrictedRunAuthorizer, runner *hooks.Runner, child bool, paths ...string) []fantasy.AgentTool {
 	guard, _ := authorizer.(permission.ConfigWriteGuard)
-	return wrapToolsWithHooks(wrapToolsWithRestrictedRun(wrapToolsWithWriteScope(tools, guard), authorizer), runner, child)
+	return wrapToolsWithHooks(wrapToolsWithRestrictedRun(wrapToolsWithWriteScope(tools, guard, paths...), authorizer), runner, child)
+}
+
+// ProtectedPaths returns the expanded context and skills paths configured for protection.
+func ProtectedPaths(cfg *config.Config, store *config.ConfigStore) []string {
+	if cfg == nil || cfg.Options == nil {
+		return nil
+	}
+	paths := make([]string, 0, len(cfg.Options.ContextPaths)+len(cfg.Options.GlobalContextPaths)+len(cfg.Options.SkillsPaths))
+	paths = append(paths, cfg.Options.ContextPaths...)
+	paths = append(paths, cfg.Options.GlobalContextPaths...)
+	paths = append(paths, cfg.Options.SkillsPaths...)
+	for i, path := range paths {
+		path = home.Long(path)
+		if strings.HasPrefix(path, "$") && store != nil {
+			if expanded, err := store.Resolver().ResolveValue(path); err == nil {
+				path = expanded
+			}
+		}
+		paths[i] = path
+	}
+	return paths
 }
 
 func DecorateSessionTools(tools []fantasy.AgentTool, authorizer permission.RestrictedRunAuthorizer) []fantasy.AgentTool {

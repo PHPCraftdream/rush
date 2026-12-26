@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 )
 
 // This file implements the shared batch runner for the scoped fs_* tool
@@ -102,9 +103,33 @@ const (
 
 // requestFSBatchPermissions authorizes every target path before any batch I/O.
 // It rewrites paths in place (params share the slice) to name where links lead.
-func requestFSBatchPermissions(ctx context.Context, permissions permission.Service, sessionID, toolCallID, toolName, action, description string, paths []string, workingDir string, params any) (bool, error) {
+func checkDiskWrite(disk DiskProvider, path string, resolved bool) error {
+	if err := RejectRealDiskUnderLibraryVirtualRoot(DiskOrOS(disk), path); err != nil {
+		return err
+	}
+	if IsCustomDiskProvider(disk) {
+		if deny, _ := permission.LexicalProtectedWrite(path); deny {
+			return fmt.Errorf("write to %q refused: protected path", path)
+		}
+		return writescope.CheckForbiddenWrite(path)
+	}
+	if resolved {
+		return toolcore.CheckForbiddenWriteResolved(path)
+	}
+	return toolcore.CheckForbiddenWrite(path)
+}
+
+// requestFSBatchPermissions authorizes every target path before any batch I/O.
+// It rewrites paths in place (params share the slice) to name where links lead.
+func requestFSBatchPermissions(ctx context.Context, disk DiskProvider, permissions permission.Service, sessionID, toolCallID, toolName, action, description string, paths []string, workingDir string, params any) (bool, error) {
 	redirected := make([]bool, len(paths))
 	for i, path := range paths {
+		if IsCustomDiskProvider(disk) {
+			continue
+		}
+		if err := RejectRealDiskUnderLibraryVirtualRoot(DiskOrOS(disk), path); err != nil {
+			return false, err
+		}
 		target := path
 		if action != "delete" {
 			target = toolcore.WriteTarget(workingDir, path)
@@ -128,6 +153,7 @@ func requestFSBatchPermissions(ctx context.Context, permissions permission.Servi
 			Action:      action,
 			Description: question,
 			Params:      params,
+			VirtualPath: IsCustomDiskProvider(disk),
 		})
 		if err != nil || !granted {
 			return granted, err

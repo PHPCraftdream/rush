@@ -4,10 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // WriteTarget is the path a write question must name: where filePath really
@@ -134,16 +135,17 @@ func normalizeForbiddenPath(p string) string {
 		abs = p
 	}
 	abs = filepath.Clean(abs)
-	if runtime.GOOS != "windows" {
-		return abs
-	}
-	// Trailing dots and spaces of a name are dropped, as in write_deny_paths.
-	volume := filepath.VolumeName(abs)
-	segs := strings.Split(abs[len(volume):], `\`)
-	for i, seg := range segs {
-		if name := strings.TrimRight(seg, ". "); name != "" {
-			segs[i] = name
+	// Canonical composition and Unicode case folding apply on every
+	// platform. Trailing dots/spaces are Windows aliases.
+	if filepath.Separator == '\\' {
+		volume := filepath.VolumeName(abs)
+		segs := strings.Split(abs[len(volume):], `\`)
+		for i, seg := range segs {
+			if name := strings.TrimRight(seg, ". "); name != "" {
+				segs[i] = name
+			}
 		}
+		abs = volume + strings.Join(segs, `\`)
 	}
-	return strings.ToLower(volume + strings.Join(segs, `\`))
+	return cases.Fold().String(norm.NFC.String(abs))
 }

@@ -301,7 +301,7 @@ func FindAndReplace(content, old, new string, replaceAll bool) (string, error) {
 // rename) instead of os.WriteFile so a kill -9 / OOM mid-write cannot leave
 // the user's file half-truncated. See CHANGELOG.fork.md (Section 4.I).
 func commitFileChange(edit EditContext, sessionID, filePath, oldContent, newContent string) (fantasy.ToolResponse, error) {
-	if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
+	if err := checkDiskWrite(edit.Disk, filePath, true); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 	if err := DiskOrOS(edit.Disk).WriteFile(edit.Ctx, filePath, []byte(newContent), 0o644); err != nil {
@@ -653,7 +653,7 @@ func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Servi
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("items[%d]: path is required", i)), nil
 				}
 				joined := filepathext.SmartJoin(workingDir, item.Path)
-				if err := toolcore.CheckForbiddenWrite(joined); err != nil {
+				if err := checkDiskWrite(disk, joined, false); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 				joinedPaths[i] = joined
@@ -661,7 +661,7 @@ func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Servi
 
 			// Every target path is authorized before any batch work, so a denial
 			// ends the turn before the runner touches the filesystem.
-			p, err := requestFSBatchPermissions(ctx, permissions, sessionID, call.ID, FSReplaceToolName, "write", fmt.Sprintf("replace content in %d files", len(params.Items)), joinedPaths, workingDir, FSReplacePermissionsParams{Paths: joinedPaths})
+			p, err := requestFSBatchPermissions(ctx, disk, permissions, sessionID, call.ID, FSReplaceToolName, "write", fmt.Sprintf("replace content in %d files", len(params.Items)), joinedPaths, workingDir, FSReplacePermissionsParams{Paths: joinedPaths})
 			if err != nil {
 				return fantasy.ToolResponse{}, err
 			}

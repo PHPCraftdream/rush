@@ -114,11 +114,26 @@ func WriteTarget(workingDir, filePath string) string {
 	return writescope.WriteTarget(workingDir, filePath)
 }
 
+func CheckProtectedWrite(path string) error {
+	if deny, _ := permission.ProtectedWrite("", path); deny {
+		return fmt.Errorf("write to %q refused: protected path", path)
+	}
+	return nil
+}
+
 // CheckForbiddenWrite: see writescope.CheckForbiddenWrite.
-func CheckForbiddenWrite(path string) error { return writescope.CheckForbiddenWrite(path) }
+func CheckForbiddenWrite(path string) error {
+	if err := CheckProtectedWrite(path); err != nil {
+		return err
+	}
+	return writescope.CheckForbiddenWrite(path)
+}
 
 // CheckForbiddenWriteResolved: see writescope.CheckForbiddenWriteResolved.
 func CheckForbiddenWriteResolved(path string) error {
+	if err := CheckProtectedWrite(path); err != nil {
+		return err
+	}
 	return writescope.CheckForbiddenWriteResolved(path)
 }
 

@@ -15,8 +15,9 @@ import (
 // the call context's write scope. On denial the tool returns a typed error
 // response to the model and writes nothing; a missing scope is unrestricted.
 type writeScopeTool struct {
-	inner fantasy.AgentTool
-	guard permission.ConfigWriteGuard // nil: no config-file protection
+	inner          fantasy.AgentTool
+	guard          permission.ConfigWriteGuard // nil: no config-file protection
+	protectedPaths []string
 }
 
 func (t *writeScopeTool) Info() fantasy.ToolInfo {
@@ -39,17 +40,33 @@ func (t *writeScopeTool) RestrictedRunAction() string {
 }
 
 func (t *writeScopeTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	if len(t.protectedPaths) > 0 {
+		ctx = permission.WithProtectedPaths(ctx, t.protectedPaths)
+	}
 	opts := agentcall.CallOptionsFrom(ctx)
+	virtual := opts != nil && tools.IsCustomDiskProvider(opts.DiskProvider) && (call.Name == tools.FSWriteToolName || call.Name == tools.FSReplaceToolName || call.Name == tools.FSWriteLinesToolName || call.Name == tools.FSDeleteToolName)
+	if virtual {
+		ctx = permission.WithVirtualDisk(ctx)
+	}
 	scoped := opts != nil && opts.WriteScope != nil
+	guardScoped := scoped || (opts != nil && opts.FolderScope != nil)
 	if scoped || t.guard != nil {
 		for _, path := range writeScopePaths(call.Name, call.Input) {
 			if scoped {
-				if err := opts.WriteScope.CheckPath(path); err != nil {
+				check := opts.WriteScope.CheckPath
+				if virtual {
+					check = opts.WriteScope.CheckVirtualPath
+				}
+				if err := check(path); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 			}
 			if t.guard != nil {
-				if err := t.guard.GuardConfigWrite(tools.GetSessionFromContext(ctx), scoped, path); err != nil {
+				if contextual, ok := t.guard.(permission.ContextConfigWriteGuard); ok {
+					if err := contextual.GuardConfigWriteContext(ctx, tools.GetSessionFromContext(ctx), guardScoped, path, call.ID); err != nil {
+						return fantasy.NewTextErrorResponse(err.Error()), nil
+					}
+				} else if err := t.guard.GuardConfigWrite(tools.GetSessionFromContext(ctx), guardScoped, path); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 			}
@@ -116,14 +133,14 @@ func writesFiles(name string) bool {
 // and config-file checks; every other tool keeps its identity. It skips tools that already carry the wrapper anywhere in their stack
 // (re-decoration of an already-decorated stack must keep the check
 // innermost, not add a second outer copy).
-func wrapToolsWithWriteScope(list []fantasy.AgentTool, guard permission.ConfigWriteGuard) []fantasy.AgentTool {
+func wrapToolsWithWriteScope(list []fantasy.AgentTool, guard permission.ConfigWriteGuard, paths ...string) []fantasy.AgentTool {
 	wrapped := make([]fantasy.AgentTool, 0, len(list))
 	for _, tool := range list {
 		if !writesFiles(tool.Info().Name) || writeScopeWrapped(tool) {
 			wrapped = append(wrapped, tool)
 			continue
 		}
-		wrapped = append(wrapped, &writeScopeTool{inner: tool, guard: guard})
+		wrapped = append(wrapped, &writeScopeTool{inner: tool, guard: guard, protectedPaths: append([]string(nil), paths...)})
 	}
 	return wrapped
 }

@@ -178,8 +178,10 @@ func ProcessMultiEditWithCreation(edit EditContext, params MultiEditParams, call
 			params.FilePath, err)), nil
 	}
 
-	// Create parent directories
 	dir := filepath.Dir(params.FilePath)
+	if err := toolcore.CheckProtectedWrite(dir); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to create parent directories: %w", err)
@@ -542,6 +544,9 @@ func NewWriteTool(
 				return resp, nil
 			}
 
+			if err := toolcore.CheckProtectedWrite(dir); err != nil {
+				return fantasy.NewTextErrorResponse(err.Error()), nil
+			}
 			if err = os.MkdirAll(dir, 0o755); err != nil {
 				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("error creating directory: %w", err)
