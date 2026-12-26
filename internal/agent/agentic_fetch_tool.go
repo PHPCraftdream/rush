@@ -639,7 +639,7 @@ func (c *coordinator) AwaitTasks(ctx context.Context, sessionID, mode string, ma
 	var create func() (string, error)
 	if maxWaitSeconds > 0 {
 		create = func() (string, error) {
-			view, err := c.ScheduleWakeOnceDelay(ctx, sessionID, int64(maxWaitSeconds),
+			view, err := c.wakeWorker().ScheduleAwaitTasksDelay(ctx, sessionID, int64(maxWaitSeconds),
 				fmt.Sprintf(sessionwake.AwaitTasksMaxWaitPrefix+" %d task(s) may still be running: %s",
 					len(waiting), batchlife.AwaitTaskSummary(waiting)))
 			return view.ScheduleID, err

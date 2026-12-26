@@ -55,20 +55,22 @@ func TestAwaitTasksMaxWaitSweepSelective(t *testing.T) {
 	now := fx.now()
 	type scenario struct {
 		owner, message, state string
+		internal              bool
 		kind                  sessionwake.WakeKind
 	}
 	cases := []scenario{
-		{"owner", sessionwake.AwaitTasksMaxWaitPrefix + " old", "active", sessionwake.WakeKindOnce},
-		{"other", sessionwake.AwaitTasksMaxWaitPrefix + " foreign", "active", sessionwake.WakeKindOnce},
-		{"owner", "model-owned timer", "active", sessionwake.WakeKindOnce},
-		{"owner", "x" + sessionwake.AwaitTasksMaxWaitPrefix, "active", sessionwake.WakeKindOnce},
-		{"owner", sessionwake.AwaitTasksMaxWaitPrefix, "active", sessionwake.WakeKindLoop},
-		{"owner", sessionwake.AwaitTasksMaxWaitPrefix, "done", sessionwake.WakeKindOnce},
-		{"owner", sessionwake.AwaitTasksMaxWaitPrefix, "cancelled", sessionwake.WakeKindOnce},
+		{"owner", sessionwake.AwaitTasksMaxWaitPrefix + " old", "active", true, sessionwake.WakeKindOnce},
+		{"other", sessionwake.AwaitTasksMaxWaitPrefix + " foreign", "active", false, sessionwake.WakeKindOnce},
+		{"owner", "model-owned timer", "active", false, sessionwake.WakeKindOnce},
+		{"owner", "x" + sessionwake.AwaitTasksMaxWaitPrefix, "active", false, sessionwake.WakeKindOnce},
+		{"owner", sessionwake.AwaitTasksMaxWaitPrefix, "active", false, sessionwake.WakeKindLoop},
+		{"owner", sessionwake.AwaitTasksMaxWaitPrefix, "done", true, sessionwake.WakeKindOnce},
+		{"owner", sessionwake.AwaitTasksMaxWaitPrefix, "cancelled", true, sessionwake.WakeKindOnce},
+		{"owner", sessionwake.AwaitTasksMaxWaitPrefix + " legacy", "active", false, sessionwake.WakeKindOnce},
 	}
 	ids := make([]string, 0, len(cases))
 	for _, tc := range cases {
-		p := sessionwake.CreateWakeScheduleParams{Owner: tc.owner, Kind: tc.kind, Message: tc.message, RunAt: now.Add(time.Hour)}
+		p := sessionwake.CreateWakeScheduleParams{Owner: tc.owner, Kind: tc.kind, Message: tc.message, RunAt: now.Add(time.Hour), AwaitTasks: tc.internal}
 		if tc.kind == sessionwake.WakeKindLoop {
 			p.Every = 300 * time.Second
 		}

@@ -7,9 +7,12 @@
 package wakectl
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,6 +21,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/session"
 	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 )
@@ -615,4 +619,106 @@ func TestWakeScheduler_OverdueOnceImmediateArmOnStart(t *testing.T) {
 
 func newWakeScheduler(store *sessionwake.WakeScheduleStore, leaseOwner string, wake func(context.Context, string)) *Scheduler {
 	return buildScheduler(store, leaseOwner, wake, time.Now, time.After)
+}
+
+// TestTreeClaimBackoffRecovery: a routed tree whose database refuses the
+// claim write must back the worker off to the idle cap without losing the
+// schedule, and the first successful tick after the refusal is removed must
+// fire the occurrence and clear the claim-failure latch.
+func TestTreeClaimBackoffRecovery(t *testing.T) {
+	t.Setenv(treestore.SwitchEnv, "1")
+	// Capture the scheduler's slog output: the claim-failure latch is
+	// observable only through the single latched log line.
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+	fx := newSchedFx(t)
+	tree := treestore.OpenForLayout(fx.ctx, t.TempDir(), "per_tree")
+	require.NotNil(t, tree)
+	t.Cleanup(func() { _ = tree.Close() })
+	require.NoError(t, tree.ReserveTreeRoot(fx.ctx, "owner"))
+	conns, release, err := tree.Lease(fx.ctx, "owner")
+	require.NoError(t, err)
+	_, err = conns.Write.ExecContext(fx.ctx,
+		`INSERT INTO sessions(id, title, updated_at, created_at) VALUES('owner', 't', 0, 0)`)
+	require.NoError(t, err)
+	_, err = conns.Write.ExecContext(fx.ctx, `CREATE TRIGGER fail_claim
+		BEFORE UPDATE OF lease_owner ON wake_schedules
+		WHEN NEW.lease_owner IS NOT NULL
+		BEGIN SELECT RAISE(ABORT, 'blocked'); END`)
+	require.NoError(t, err)
+	release()
+
+	// A second, healthy tree with a loop schedule proves the worker keeps
+	// serving other trees while the failing tree is backed off.
+	require.NoError(t, tree.ReserveTreeRoot(fx.ctx, "healthy"))
+	conns, release, err = tree.Lease(fx.ctx, "healthy")
+	require.NoError(t, err)
+	_, err = conns.Write.ExecContext(fx.ctx,
+		`INSERT INTO sessions(id, title, updated_at, created_at) VALUES('healthy', 't', 0, 0)`)
+	require.NoError(t, err)
+	release()
+
+	fx.store.Routed(tree)
+	_, err = fx.store.CreateSchedule(fx.ctx, fx.createOnce("owner", time.Minute), fx.now())
+	require.NoError(t, err)
+	p := fx.createOnce("healthy", 70*time.Second)
+	until := fx.now().Add(80 * time.Second)
+	p.Kind, p.Every, p.Until = sessionwake.WakeKindLoop, 300*time.Second, &until
+	_, err = fx.store.CreateSchedule(fx.ctx, p, fx.now())
+	require.NoError(t, err)
+	fx.start("worker")
+	fx.fire(time.Minute)
+
+	// The healthy loop fires first (due at 70s, past the 60s mark): the
+	// worker arms at 10s to reach it, then at 50s for the capped recompute.
+	require.Equal(t, 10*time.Second, <-fx.armed)
+	fx.fire(10 * time.Second)
+	require.Equal(t, 50*time.Second, <-fx.armed)
+	select {
+	case id := <-fx.woken:
+		require.Equal(t, "healthy", id)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the healthy tree's loop occurrence never fired")
+	}
+	fx.fire(50 * time.Second)
+	require.Equal(t, wakeSchedulerMaxWait, <-fx.armed)
+	// The latch suppresses repeats: exactly one log line across two failures.
+	require.Equal(t, 1, strings.Count(logBuf.String(), "wake scheduler: claim due failed"),
+		"two refused ticks must log the claim failure exactly once")
+
+	// Recover: drop the refusal, then the next capped tick claims and fires.
+	conns, release, err = tree.Lease(fx.ctx, "owner")
+	require.NoError(t, err)
+	_, err = conns.Write.ExecContext(fx.ctx, `DROP TRIGGER fail_claim`)
+	require.NoError(t, err)
+	release()
+
+	fx.fire(wakeSchedulerMaxWait)
+	require.Equal(t, wakeSchedulerMaxWait, <-fx.armed)
+	select {
+	case owner := <-fx.woken:
+		require.Equal(t, "owner", owner)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the recovered claim never fired the occurrence")
+	}
+
+	// Fail again: re-create the refusal trigger and a fresh owner schedule;
+	// the latch was cleared by the successful claim, so the new failure logs
+	// a second line.
+	conns, release, err = tree.Lease(fx.ctx, "owner")
+	require.NoError(t, err)
+	_, err = conns.Write.ExecContext(fx.ctx, `CREATE TRIGGER fail_claim
+		BEFORE UPDATE OF lease_owner ON wake_schedules
+		WHEN NEW.lease_owner IS NOT NULL
+		BEGIN SELECT RAISE(ABORT, 'blocked'); END`)
+	require.NoError(t, err)
+	release()
+	_, err = fx.store.CreateSchedule(fx.ctx, fx.createOnce("owner", time.Minute), fx.now())
+	require.NoError(t, err)
+	fx.fire(time.Minute)
+	require.Equal(t, wakeSchedulerMaxWait, <-fx.armed)
+	require.Equal(t, 2, strings.Count(logBuf.String(), "wake scheduler: claim due failed"),
+		"a fresh failure after recovery must log again")
 }
