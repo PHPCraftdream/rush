@@ -311,7 +311,7 @@ func registerMCPTools(ctx context.Context, srv *mcp.Server, perms permission.Ser
 		registerViewTool(srv, perms, sessionID, workingDir, toolCh)
 	}
 	if grants("Write", "write") {
-		registerWriteTool(srv, perms, sessionID, workingDir, toolCh, cliptool.WriteScoped(ctx))
+		registerWriteTool(srv, perms, sessionID, workingDir, toolCh, cliptool.WriteScoped(ctx), permission.ProtectedPathsFrom(ctx))
 	}
 	if grants("Glob", "glob") {
 		registerGlobTool(srv, perms, sessionID, workingDir, toolCh)

@@ -143,6 +143,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
 		ctx = cliprovider.WithWriteScoped(ctx)
 	}
+	ctx = toolwrap.WithStoreProtectedPaths(ctx, a.config)
 
 	slog.Info("SessionAgent.Run: starting", "sessionID", call.SessionID, "model", smartModel.ModelCfg.Model, "promptLen", len(systemPrompt))
 

@@ -36,6 +36,12 @@ func WithProtectedPaths(ctx context.Context, paths []string) context.Context {
 	return context.WithValue(ctx, protectedPathsContextKey{}, append([]string(nil), paths...))
 }
 
+// ProtectedPathsFrom returns the paths WithProtectedPaths put on ctx.
+func ProtectedPathsFrom(ctx context.Context) []string {
+	paths, _ := ctx.Value(protectedPathsContextKey{}).([]string)
+	return paths
+}
+
 func foldProtectedPath(path string) string {
 	return norm.NFC.String(strings.ToLower(filepath.Clean(path)))
 }
