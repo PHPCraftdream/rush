@@ -21,8 +21,9 @@ func TestReadBridgeFileRejectsOversizedUnrangedFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Repeat("x", maxBridgeReadBytes+1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readBridgeFile(path, path, 0, 0); err == nil {
-		t.Fatal("expected oversized rejection")
+	// "file exceeds" is the refusal before the whole file is in memory.
+	if _, err := readBridgeFile(path, path, 0, 0); err == nil || !strings.Contains(err.Error(), "file exceeds") {
+		t.Fatalf("expected oversized rejection, got %v", err)
 	}
 }
 
