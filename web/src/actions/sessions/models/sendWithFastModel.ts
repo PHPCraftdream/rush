@@ -12,7 +12,7 @@ import { sessionsCarburetor } from "../../../state/sessions/sessions";
  * @param content - message text
  * @param attachments - attachments riding on the frame
  */
-export function sendWithFastModel(sessionID: string, content: string, attachments?: WireAttachment[]): void {
+export function sendWithFastModel(sessionID: string, content: string, attachments?: WireAttachment[]): boolean {
   const config = configCarburetor.getData().config;
   const sess = sessionsCarburetor.findSession(sessionID);
   let fastModel: { provider: string; model: string } | undefined;
@@ -28,5 +28,5 @@ export function sendWithFastModel(sessionID: string, content: string, attachment
   if (attachments && attachments.length > 0) {
     payload.attachments = attachments;
   }
-  ws.send("send_message", payload);
+  return ws.send("send_message", payload);
 }

@@ -131,8 +131,11 @@ test("fast-send during a disconnect keeps the draft instead of dropping it", asy
   await goOffline(page);
   await page.locator('button[title="Send with lightweight model"]').click();
 
-  // Nothing sent, nothing cleared: the draft stays editable.
+  // Nothing sent, nothing cleared: the draft stays editable and reports why.
   await expect(page.getByTestId("chat-input-textarea")).toHaveValue("fast draft");
+  await expect(
+    page.getByText("Cannot quick-send while offline. Your draft is still here.", { exact: true }),
+  ).toBeVisible();
   expect(await framesOfType(page, "send_message")).toHaveLength(0);
 
   // Even after the socket comes back the frame must not appear from nowhere.

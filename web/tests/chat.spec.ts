@@ -225,6 +225,41 @@ test("tool_result part renders result content", async ({ page }) => {
   await expect(page.getByText("total 42")).toBeVisible({ timeout: 2000 });
 });
 
+test("markdown links allow safe schemes and render unsafe URLs as text", async ({ page }) => {
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "links-1", Title: "Links Session" })],
+  });
+  await expect(page.getByText("Links Session").first()).toBeVisible({ timeout: 3000 });
+  await page.getByText("Links Session").first().click();
+  await expect(page.getByTestId("chat-input-textarea")).toBeEnabled({ timeout: 2000 });
+  await sendMockWSMessage(page, {
+    type: "messages_list",
+    payload: [
+      makeMessage({
+        ID: "links-m1",
+        SessionID: "links-1",
+        Role: "assistant",
+        Parts: [{ type: "text", Text: "[web](https://example.com) [mail](mailto:test@example.com) [readme](README.md) ![unsafe](README.md)" }],
+      }),
+    ],
+  });
+
+  const webLink = page.getByRole("link", { name: "web" });
+  await expect(webLink).toHaveAttribute("href", "https://example.com");
+  await expect(webLink).toHaveAttribute("target", "_blank");
+  await expect(webLink).toHaveAttribute("rel", "noopener noreferrer");
+  const mailLink = page.getByRole("link", { name: "mail" });
+  await expect(mailLink).toHaveAttribute("href", "mailto:test@example.com");
+  await expect(mailLink).toHaveAttribute("target", "_blank");
+  await expect(mailLink).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(page.getByRole("link", { name: "readme" })).toHaveCount(0);
+  await expect(page.getByText("readme", { exact: true })).toBeVisible();
+  await expect(page.getByText("[Image: unsafe]", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /\[Image: unsafe\]/ })).toHaveCount(0);
+});
+
 // ── Busy state ─────────────────────────────────────────────────────────────
 
 test("typing indicator appears when session is busy", async ({ page }) => {

@@ -4,6 +4,7 @@ export interface MockWSMessage {
   type: string;
   payload?: unknown;
   id?: string;
+  error?: string;
 }
 
 /**
