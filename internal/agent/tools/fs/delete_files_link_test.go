@@ -75,6 +75,32 @@ func TestFSWriteQuestionNamesTargetBehindLinkedDirectory(t *testing.T) {
 	require.Contains(t, perms.requests[0].Description, asked.Paths[0])
 }
 
+func TestGlobToolOmitsFilesBehindLinksLeavingTheWorkspace(t *testing.T) {
+	workspace, outside := t.TempDir(), t.TempDir()
+	linkToDir(t, outside, filepath.Join(workspace, "alias"))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("s"), 0o644))
+	require.NoError(t, os.Mkdir(filepath.Join(workspace, "b"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "b", "own.txt"), []byte("o"), 0o644))
+	tool := NewGlobTool(workspace)
+
+	glob := func(pattern string) string {
+		raw, err := json.Marshal(GlobParams{Pattern: pattern})
+		require.NoError(t, err)
+		resp, err := tool.Run(deleteFilesCtx(), fantasy.ToolCall{ID: "g1", Name: GlobToolName, Input: string(raw)})
+		require.NoError(t, err)
+		return resp.Content
+	}
+
+	for _, pattern := range []string{"alias/*", "*/secret.txt"} {
+		require.NotContains(t, glob(pattern), "secret.txt", pattern)
+	}
+	for _, pattern := range []string{"{alias,b}/*", "**/*.txt"} {
+		text := glob(pattern)
+		require.Contains(t, text, "own.txt", pattern)
+		require.NotContains(t, text, "secret", pattern)
+	}
+}
+
 func TestFSListDoesNotOpenUnscopedNetworkPath(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("UNC paths exist on Windows only")

@@ -24,7 +24,13 @@ func compareExpectation(expected Expectation, result protocol.ToolResult, snapsh
 	}
 	if expected.ProblemCode != "" {
 		if result.Details.Problem == nil || result.Details.Problem.Code != expected.ProblemCode {
-			return fmt.Errorf("problem_code: want %s, got %v", expected.ProblemCode, result.Details.Problem)
+			// Not %v on a nil *Problem: fmt recovers that fault, and a recovered
+			// fault kills the process on some Windows CPUs (golang/go#81238).
+			got := "<nil>"
+			if result.Details.Problem != nil {
+				got = result.Details.Problem.Error()
+			}
+			return fmt.Errorf("problem_code: want %s, got %s", expected.ProblemCode, got)
 		}
 	}
 	if expected.ReceiptRevision != nil {

@@ -56,11 +56,9 @@ func TestCallResultRecorderNilSafety(t *testing.T) {
 	})
 }
 
-// Resolve deliberately keeps the production body unchanged (r.mu deref), so
-// a nil receiver panics; the nil-safety contract covers every other method.
-func TestCallResultRecorderNilResolvePanics(t *testing.T) {
+func TestCallResultRecorderNilResolve(t *testing.T) {
 	var r *CallResultRecorder
-	require.Panics(t, func() { r.Resolve() })
+	require.Empty(t, r.Resolve())
 }
 
 func TestCallResultRecorderRecordConfirmed(t *testing.T) {

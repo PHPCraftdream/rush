@@ -94,7 +94,9 @@ func dotenvRefused(name string) bool {
 		// Code or modules loaded by an interpreter or library at start.
 		"NODE_OPTIONS", "NODE_PATH", "PERL5OPT", "PERL5LIB", "PERL5DB", "PERLLIB",
 		"RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
-		"GOFLAGS", "GOENV", "RUSTC_WRAPPER", "OPENSSL_CONF", "GCONV_PATH":
+		"GOFLAGS", "GOENV", "RUSTC_WRAPPER", "OPENSSL_CONF", "GCONV_PATH",
+		// Its file can name a program for rg to run (--pre).
+		"RIPGREP_CONFIG_PATH":
 		return true
 	}
 	// git, the dynamic loaders, python, npm/npx and exported bash functions.

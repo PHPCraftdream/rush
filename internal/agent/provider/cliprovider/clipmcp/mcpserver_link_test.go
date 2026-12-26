@@ -95,6 +95,31 @@ func TestMCPSearchAndBashQuestionsNameTargetBehindLinkedDirectory(t *testing.T) 
 	}
 }
 
+func TestMCPGlobOmitsFilesBehindLinksLeavingTheSearchDirectory(t *testing.T) {
+	workingDir, outside := linkOutside(t)
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("s"), 0o600))
+	require.NoError(t, os.Mkdir(filepath.Join(workingDir, "b"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(workingDir, "b", "own.txt"), []byte("o"), 0o600))
+	perms := newMCPTestPermissionService(t, workingDir)
+	perms.AutoApproveSession("owner-session")
+	client := connectMCPTestClient(t, newMCPTestServer(t, perms, "owner-session", workingDir, nil))
+	glob := func(input mcpGlobInput) string {
+		result := callMCPTool(t, client, "Glob", input)
+		require.False(t, result.IsError)
+		return result.Content[0].(*mcp.TextContent).Text
+	}
+
+	require.NotContains(t, glob(mcpGlobInput{Pattern: "*/secret.txt"}), "secret")
+	for _, pattern := range []string{"{alias,b}/*", "**/*.txt"} {
+		text := glob(mcpGlobInput{Pattern: pattern})
+		require.Contains(t, text, "b/own.txt", pattern)
+		require.NotContains(t, text, "secret", pattern)
+	}
+	// A question that names the target answers for it.
+	require.Contains(t, glob(mcpGlobInput{Pattern: "alias/*"}), "alias/secret.txt")
+	require.Contains(t, glob(mcpGlobInput{Pattern: "*", Path: "alias"}), "secret.txt")
+}
+
 func TestMCPGrepSearchesThePathItWasGiven(t *testing.T) {
 	workingDir, outside := linkOutside(t)
 	// A subdirectory: BSD grep -r may not follow a link that is its argument.

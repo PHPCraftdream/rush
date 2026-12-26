@@ -63,10 +63,25 @@ func ApplyRestrictedToolArgs(args []string, spec clipspec.CLISpec, bridge ToolBr
 			allowed = append(allowed, "mcp__rush__"+tool.WireName)
 		}
 		args = removeCLIFlags(args, "--tools", "--allowedTools", "--allowed-tools", "--disallowedTools")
-		return append(args, "--tools", "", "--allowedTools", strings.Join(allowed, ","), "--disallowedTools", "TodoWrite"), nil
+		return append(args, "--tools", "", "--allowedTools", ToolListArg(allowed), "--disallowedTools", "TodoWrite"), nil
 	default:
 		return nil, fmt.Errorf("cliprovider: %s has no supported native-tool restriction interface", spec.ModelID)
 	}
+}
+
+// ToolListArg joins tool names into one CLI argument. Names come from MCP
+// servers and may reach cmd.exe, so anything but [A-Za-z0-9_.-] becomes "_".
+func ToolListArg(names []string) string {
+	safe := make([]string, len(names))
+	for i, name := range names {
+		safe[i] = strings.Map(func(r rune) rune {
+			if r == '_' || r == '-' || r == '.' || '0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' {
+				return r
+			}
+			return '_'
+		}, name)
+	}
+	return strings.Join(safe, ",")
 }
 
 func removeCLIFlags(args []string, flags ...string) []string {

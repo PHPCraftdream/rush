@@ -42,7 +42,7 @@ func TestSessionsWhyCmdRun_HonorsConfiguredDataDir(t *testing.T) {
 	// (the pre-fix hardcoded guess) can never accidentally coincide with it.
 	configuredDataDir := filepath.Join(tmp, "elsewhere-data")
 
-	cmd := NewSessionsWhyCmd(cmdkit.SetupApp)
+	cmd := NewSessionsWhyCmd()
 	ensureRootFlagStandIns(cmd, configuredDataDir)
 	if f := cmd.Flags().Lookup("cwd"); f == nil {
 		cmd.Flags().StringP("cwd", "c", "", "")
@@ -78,8 +78,7 @@ func TestSessionsWhyCmdRun_HonorsConfiguredDataDir(t *testing.T) {
 	_, wrongStatErr := os.Stat(wrongPath)
 	require.True(t, os.IsNotExist(wrongStatErr))
 
-	// SessionsWhyCmd.RunE creates its own full App. Release the seed App's
-	// process-wide MCP owner before invoking the command.
+	// Release the seed App before invoking the command.
 	built.Shutdown()
 
 	out := cmdtest.CaptureStdout(t, func() {
