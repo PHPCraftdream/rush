@@ -74,7 +74,11 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 			// and overriding the isolated per-session store.
 			require.Contains(t, wrush, "is incompatible with `--cwd` (the worktree defines the working directory; `--data-dir` is not refused — an explicit `--data-dir` overrides `--isolated-store`'s per-session store)")
 			require.Contains(t, wcrush, "`wrush.md` file in this same directory")
-			return readTemplateFixture(t, filepath.Join(dir, "rush.md"))
+			body := readTemplateFixture(t, filepath.Join(dir, "rush.md"))
+			require.Contains(t, body, "## Questions and safe resume")
+			require.Contains(t, body, "If Rush reports `exit_reason: \"awaiting_answer\"`")
+			require.Contains(t, body, "rush run --role <original-role> --session <id> \"<answer>\"")
+			return body
 		}},
 		{name: "codex", taskPlaceholder: "$ARGUMENTS", body: func(t *testing.T, root string) string {
 			require.NoError(t, targets.InstallCodexSkills(root))
@@ -82,7 +86,6 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 				body := readTemplateFixture(t, filepath.Join(root, name, "SKILL.md"))
 				if name == "rush" {
 					require.Contains(t, body, "CI-only verification is requested")
-					require.Contains(t, body, "A held child question remains answerable via `inject_agent`")
 				}
 				if name == "wrush" {
 					require.Contains(t, body, "sibling `../rush/SKILL.md` file")
@@ -172,7 +175,6 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 				"never infer physical process exit from `sessions why` saying `crashed`",
 				"A top-level run can exit while other independent batch roots remain",
 				"relevant owned/related batch work is terminal",
-				"A held child question remains answerable via `inject_agent`",
 				"`end_turn` ends an assistant turn, not necessarily the task",
 				"`between_turns` means a run loop is still waiting/continuing",
 				"`unknown` means the read did not establish state",
@@ -180,9 +182,6 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 				"CI-only verification is requested",
 				"Otherwise run only checks the caller authorized",
 				"original supported role (`--role` is required)",
-				"agent(resume_session_id=",
-				"inspect_agent` reports `awaiting_answer` and `held_question` identity",
-				"inject_agent(child_session_id=",
 				"default six-hour (6 h) TOTAL wall-clock cap",
 				"including active work and all waits",
 				"progress does not reset this cap",
@@ -232,6 +231,9 @@ func TestInstalledRushTemplatesPreserveLivenessAndCallerPolicyContract(t *testin
 			require.Equal(t, 1, strings.Count(body, "## Task"))
 			require.NotContains(t, body, "`crashed` means process gone")
 			require.NotContains(t, body, "Confirm process termination with `why` or `show")
+			for _, absent := range []string{"await_tasks", "inspect_agent", "inject_agent", "agent(resume_session_id="} {
+				require.NotContains(t, body, absent)
+			}
 		})
 	}
 }

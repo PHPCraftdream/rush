@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- CLI models: the installed `/rush` guidance and the prompt of a CLI model no longer advise Rush-internal tools those models do not have.
+
 - Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
 
 - Changed: with settings protection active, a locked reload now defers direct user/project edits to the entire options block (e.g. `disabled_tools`, `disable_auto_summarize`) until restart, alongside providers and MCP servers; behavior without a lock is unchanged.
