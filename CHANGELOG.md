@@ -16,6 +16,9 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 - Config: under a settings lock a direct edit of `options.network` no longer applies on reload; `"debug": false` in the workspace settings no longer overrides `--debug`, and project skill paths are no longer listed twice.
 
 - CLI models: a CLI model that orchestrates is told that it cannot answer a held sub-agent question, instead of being advised to call `inject_agent`, which its tool bridge does not serve.
+
+- Security: npm releases now require completed CI checks, build without shared caches, verify pnpm integrity and publish in a separate job.
+
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
 
 - Security: a `PreToolUse` deny hook could be bypassed with a repeated or differently cased JSON key; such tool input is now refused.
