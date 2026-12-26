@@ -229,6 +229,7 @@ func Providers(cfg *cfgmodel.Config) ([]catwalk.Provider, error) {
 		if !customProvidersOnly {
 			providerList = withCodexProvider(providerList)
 		}
+		SanitizeCatalog(providerList)
 		providerErr = errors.Join(catwalkErr, hyperErr)
 	})
 	return providerList, providerErr
