@@ -29,6 +29,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Hooks: `PreToolUse` now covers CLI bridge tools, including external MCP calls; hook denials block dispatch, ambiguous JSON fields are refused before hooks, and CLI `Read`/`Grep`/`Glob` output is bounded.
 
+- Fixed: Links in chat replies no longer replace the app. Failed sends and edits keep your work, readable files survive a mixed batch, and session errors stay visible until dismissed. Enter no longer submits during IME composition.
+
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
 
 - Security: a `PreToolUse` deny hook could be bypassed with a repeated or differently cased JSON key; such tool input is now refused.

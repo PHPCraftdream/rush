@@ -1,28 +1,21 @@
-import { ws } from "../../../backend/ws/client";
+import { wsRequest } from "../../../backend/ws/requests/wsRequest";
 import { sessionsCarburetor } from "../../../state/sessions/sessions";
 import { logClientEvent } from "../../../backend/telemetry/logClientEvent";
 import type { Todo } from "../../../domain/types";
 
-/**
- * The telemetry view of a todo: content and status only.
- *
- * @param t - the todo
- */
 const todoSummary = (t: Todo): { content: string; status: string } => ({ content: t.content, status: t.status });
 
-/**
- * Updates a session todos optimistically and sends them to the server.
- *
- * @param sessionID - session id
- * @param todos - the new todo list
- */
-export function updateTodos(sessionID: string, todos: Todo[]): void {
-  // Optimistic local update
-  sessionsCarburetor.patchSession(sessionID, { Todos: todos });
-  logClientEvent("update_todos", {
-    sessionID,
-    count: todos.length,
-    todos: todos.map(todoSummary),
-  });
-  ws.send("update_todos", { sessionID, todos });
+const replacementsInFlight = new Set<string>();
+
+/** Sends a correlated todo update; callers decide when optimistic UI may close. */
+export async function updateTodos(sessionID: string, todos: Todo[]): Promise<void> {
+  if (replacementsInFlight.has(sessionID)) throw new Error("A task update is already in progress.");
+  replacementsInFlight.add(sessionID);
+  try {
+    logClientEvent("update_todos", { sessionID, count: todos.length, todos: todos.map(todoSummary) });
+    await wsRequest("update_todos", { sessionID, todos });
+    sessionsCarburetor.patchSession(sessionID, { Todos: todos });
+  } finally {
+    replacementsInFlight.delete(sessionID);
+  }
 }
