@@ -115,6 +115,9 @@ func SessionMCPName(projectName, sessionID string) string {
 	return projectName + "-" + hex.EncodeToString(sum[:])
 }
 
+// The stored ID comes from the project and becomes a CLI argument.
+var mcpIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 // QwenMCPID returns a stable MCP server name for the given workingDir.
 // If <workingDir>/.rush/ already exists, the ID is stored there in qwen-mcp-id.
 // Otherwise a temp file keyed by workingDir is used so we never create .rush/
@@ -146,7 +149,7 @@ func QwenMCPID(workingDir string) (string, error) {
 	}
 	defer lock.Release()
 	if data, err := os.ReadFile(idFile); err == nil {
-		if id := strings.TrimSpace(string(data)); id != "" {
+		if id := strings.TrimSpace(string(data)); mcpIDPattern.MatchString(id) {
 			return id, nil
 		}
 	}
@@ -290,7 +293,7 @@ func GeminiMCPID(workingDir string) (string, error) {
 	}
 	defer lock.Release()
 	if data, err := os.ReadFile(idFile); err == nil {
-		if id := strings.TrimSpace(string(data)); id != "" {
+		if id := strings.TrimSpace(string(data)); mcpIDPattern.MatchString(id) {
 			return id, nil
 		}
 	}

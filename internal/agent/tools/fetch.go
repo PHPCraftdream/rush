@@ -26,6 +26,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools/regularopen"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/text/stringext"
 	"github.com/PuerkitoBio/goquery"
 	"golang.org/x/net/html"
@@ -199,10 +200,10 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 			// filePath — a network failure or ctx-cancel mid-copy must
 			// never leave a truncated file at filePath for a later
 			// view/edit to read as valid content. Mirrors
-			// fsext.AtomicWriteFile's pattern, but streaming (via io.Copy
+			// fsext.AtomicRewriteFile, but streaming (via io.Copy
 			// from a size-limited reader) since downloads can be large
 			// enough that buffering the whole body first would be wasteful.
-			tmpFile, err := os.CreateTemp(filepath.Dir(filePath), filepath.Base(filePath)+".*.tmp")
+			tmpFile, err := fsext.CreateRewriteTemp(filePath, 0o644)
 			if err != nil {
 				if regularopen.IsFatalOSFailure(err) {
 					return fantasy.ToolResponse{}, fmt.Errorf("failed to create output file: %w", err)
@@ -233,21 +234,6 @@ func NewDownloadTool(permissions permission.Service, workingDir string, client *
 				tmpFile.Close()
 				cleanupTmp()
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("download exceeds the %d byte limit", MaxDownloadBytes)), nil
-			}
-			// os.CreateTemp creates the file 0600; match fsext.AtomicWriteFile's
-			// convention (chmod before rename) so a downloaded file ends up with
-			// the same permissive-by-default mode os.Create used to give it,
-			// instead of silently becoming unreadable by other local users/
-			// processes (found by an independent @oh review of this fix).
-			if err := tmpFile.Chmod(0o644); err != nil {
-				tmpFile.Close()
-				cleanupTmp()
-				if regularopen.IsFatalOSFailure(err) {
-					return fantasy.ToolResponse{}, fmt.Errorf("failed to set output file permissions: %w", err)
-				}
-				return fantasy.NewTextErrorResponse(fmt.Sprintf(
-					"Could not set permissions on the temporary file for %s: %v. The temporary file was cleaned up and nothing was saved. Retry the download or use a different path.",
-					filePath, err)), nil
 			}
 			if err := tmpFile.Sync(); err != nil {
 				tmpFile.Close()

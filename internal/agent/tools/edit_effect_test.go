@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -14,6 +15,37 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/history"
 	"github.com/stretchr/testify/require"
 )
+
+func TestEditAndWriteKeepFileMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix permission bits")
+	}
+	t.Setenv("RUSH_GLOBAL_DATA", t.TempDir())
+	t.Setenv("RUSH_GLOBAL_CONFIG", t.TempDir())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "deploy.sh")
+	require.NoError(t, os.WriteFile(path, []byte("echo one\n"), 0o600))
+	require.NoError(t, os.Chmod(path, 0o750))
+	tracker := &mockEditFileTracker{lastRead: time.Now().Add(time.Minute)}
+	ctx := context.WithValue(t.Context(), SessionIDContextKey, "keep-mode")
+	run := func(tool fantasy.AgentTool, name string, params any, want string) {
+		input, err := json.Marshal(params)
+		require.NoError(t, err)
+		response, err := tool.Run(ctx, fantasy.ToolCall{ID: name, Name: name, Input: string(input)})
+		require.NoError(t, err)
+		require.False(t, response.IsError, response.Content)
+		content, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want, string(content))
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o750), info.Mode().Perm())
+	}
+	run(NewEditTool(&mockPermissionService{}, &mockHistoryService{}, tracker, dir), EditToolName,
+		EditParams{FilePath: path, OldString: "one", NewString: "two"}, "echo two\n")
+	run(NewWriteTool(&mockPermissionService{}, &mockHistoryService{}, tracker, dir), WriteToolName,
+		WriteParams{FilePath: path, Content: "echo three\n"}, "echo three\n")
+}
 
 func TestEditNoWriteProofPrecedesPermissionsAndHistory(t *testing.T) {
 	t.Setenv("RUSH_GLOBAL_DATA", t.TempDir())
