@@ -789,3 +789,92 @@ func TestReviewerDiffEvidenceUsesBaseCommit(t *testing.T) {
 		assert.LessOrEqual(t, strings.Count(strings.SplitN(evidence, "\n", 2)[0], ",")+1, reviewerDiffPathLimit)
 	})
 }
+
+// Item: untracked files belong in the reviewer's diff block, bounded by the
+// same path and rune caps as the tracked diff. Parameterized over a committed
+// repo root, a committed subdirectory (status paths are root-relative, the
+// capture runs from the subdirectory) and an unborn HEAD whose failed tracked
+// diff must not swallow the untracked hunks. Real repositories, no sleeps.
+func TestReviewerDiffEvidence_IncludesUntrackedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name, subdir string
+		unborn       bool
+	}{
+		{name: "committed root"},
+		{name: "committed subdir", subdir: "nested/deep"},
+		{name: "unborn root", unborn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			git := func(args ...string) string {
+				t.Helper()
+				out, err := review.EvidenceGit(context.Background(), dir, args...)
+				require.NoError(t, err, "git %v: %s", args, out)
+				return out
+			}
+			git("init", "--initial-branch=main")
+			git("config", "user.email", "probe@example.com")
+			git("config", "user.name", "probe")
+			baseHead := ""
+			if !tc.unborn {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("base\n"), 0o644))
+				git("add", ".")
+				git("commit", "-m", "base")
+				baseHead = strings.TrimSpace(git("rev-parse", "HEAD"))
+			}
+			work := dir
+			if tc.subdir != "" {
+				work = filepath.Join(dir, tc.subdir)
+				require.NoError(t, os.MkdirAll(work, 0o755))
+			}
+			basis := &review.ReviewBasis{WorkingDir: work, Before: review.ReadGitSnapshot(context.Background(), work), BaseHead: baseHead}
+			require.NoError(t, os.WriteFile(filepath.Join(work, "fresh_untracked.txt"), []byte("brand new untracked hunk\n"), 0o644))
+
+			evidence := reviewerDiffEvidence(basis)
+			assert.Contains(t, evidence, "fresh_untracked.txt")
+			assert.Contains(t, evidence, "brand new untracked hunk")
+			assert.Contains(t, reviewerChangedPathSummary(basis), "fresh_untracked.txt")
+		})
+	}
+}
+
+// The path cap bounds the untracked list as well: hunks are generated only
+// for the shown paths, so an over-cap untracked file's content is absent.
+func TestReviewerDiffEvidence_UntrackedRespectsPathBound(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := review.EvidenceGit(context.Background(), dir, args...)
+		require.NoError(t, err, "git %v: %s", args, out)
+		return out
+	}
+	git("init", "--initial-branch=main")
+	git("config", "user.email", "probe@example.com")
+	git("config", "user.name", "probe")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("base\n"), 0o644))
+	git("add", ".")
+	git("commit", "-m", "base")
+	basis := &review.ReviewBasis{
+		WorkingDir: dir,
+		Before:     review.ReadGitSnapshot(context.Background(), dir),
+		BaseHead:   strings.TrimSpace(git("rev-parse", "HEAD")),
+	}
+	total := reviewerDiffPathLimit + 5
+	for i := 0; i < total; i++ {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("new-%03d.txt", i)), []byte("fresh\n"), 0o644))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("new-%03d.txt", total-1)), []byte("last file body\n"), 0o644))
+
+	evidence := reviewerDiffEvidence(basis)
+	assert.Contains(t, evidence, "... and 5 more paths omitted")
+	assert.NotContains(t, evidence, "last file body", "an omitted untracked path must not leak its hunk")
+}
+
+// Quoted paths in `diff --git` headers are unquoted, in the C-quoted form git
+// emits for non-ASCII names and the plain form.
+func TestReviewerDiffHeaderPaths_Unquoted(t *testing.T) {
+	quoted := "diff --git \"a/caf\\303\\251 name.txt\" \"b/new name with space.txt\"\nindex 0000000..1111111\n"
+	assert.Equal(t, []string{"café name.txt", "new name with space.txt"}, reviewerDiffHeaderPaths(quoted))
+	plain := "diff --git a/old.txt b/new.txt\n"
+	assert.Equal(t, []string{"new.txt", "old.txt"}, reviewerDiffHeaderPaths(plain))
+}
