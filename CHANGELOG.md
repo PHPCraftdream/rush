@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
+
 - Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
 
 
