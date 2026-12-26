@@ -204,3 +204,35 @@ func (hookFixtureTool) Run(context.Context, fantasy.ToolCall) (fantasy.ToolRespo
 }
 func (hookFixtureTool) ProviderOptions() fantasy.ProviderOptions   { return nil }
 func (hookFixtureTool) SetProviderOptions(fantasy.ProviderOptions) {}
+
+type namedFixtureTool string
+
+func (n namedFixtureTool) Info() fantasy.ToolInfo { return fantasy.ToolInfo{Name: string(n)} }
+
+func (namedFixtureTool) Run(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+	return fantasy.NewTextResponse("ran"), nil
+}
+
+func (namedFixtureTool) ProviderOptions() fantasy.ProviderOptions   { return nil }
+func (namedFixtureTool) SetProviderOptions(fantasy.ProviderOptions) {}
+
+// Hooks match "fetch" only when the turn holds it; a turn with web_fetch alone
+// keeps that name.
+func TestCLIBridgeWebFetchKeepsItsNameWithoutFetch(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{Hooks: map[string][]config.HookConfig{hooks.EventPreToolUse: {{Command: `printf '{"decision":"deny","reason":"blocked-%s"}' "$RUSH_TOOL_NAME"`}}}}
+	require.NoError(t, cfg.ValidateHooks())
+	runner := hooks.NewRunner(cfg.Hooks[hooks.EventPreToolUse], root, root)
+	wrapped := toolwrap.WrapToolsWithHooks([]fantasy.AgentTool{hookFixtureTool{}}, runner, false)
+	ctx := toolwrap.WithBridgeHooks(t.Context(), wrapped, "hook-session", func() {}, &toolwrap.FatalToolCollector{})
+	ctx = cliptool.WithTurnTools(ctx, []fantasy.AgentTool{namedFixtureTool("web_fetch")})
+	srv, err := newRushMCPServer(ctx, nil, hookSessions{}, "hook-session", root, "hook-token", testExternalMCPProxy{})
+	require.NoError(t, err)
+	t.Cleanup(srv.Stop)
+	client := connectMCPTestClient(t, srv)
+
+	result := callMCPTool(t, client, "web_fetch", map[string]any{"url": "http://example.invalid/"})
+
+	require.True(t, result.IsError)
+	require.Contains(t, firstMCPText(t, result), "blocked-web_fetch")
+}
