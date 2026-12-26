@@ -50,7 +50,9 @@ func requestedRoleCoordinator(t *testing.T) (*coordinator, string) {
 	return coord, parent.ID
 }
 
-func TestAgentToolEmptyRoleUsesConfiguredWorker(t *testing.T) {
+// workerOnlyAgentTool is the real agent tool over a config with no reviewer slot.
+func workerOnlyAgentTool(t *testing.T, messageID string) (fantasy.AgentTool, context.Context, session.Service, *tailFakeRecordingProvider) {
+	t.Helper()
 	env := testEnv(t)
 	isolateAllGlobalConfigPaths(t)
 	fake := &tailFakeRecordingProvider{}
@@ -86,13 +88,32 @@ func TestAgentToolEmptyRoleUsesConfiguredWorker(t *testing.T) {
 		filetracker: *env.filetracker, prompt: coderPrompt,
 		modelCache: csync.NewMap[string, cachedModelPair](),
 	}
-	parent, err := env.sessions.Create(t.Context(), "empty-role parent")
+	parent, err := env.sessions.Create(t.Context(), "agent-tool parent")
 	require.NoError(t, err)
 	tool, err := coord.agentTool(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, coord.readyWg.Wait())
 	ctx := context.WithValue(t.Context(), agenttools.SessionIDContextKey, parent.ID)
-	ctx = context.WithValue(ctx, agenttools.MessageIDContextKey, "empty-role-msg")
+	ctx = context.WithValue(ctx, agenttools.MessageIDContextKey, messageID)
+	return tool, ctx, env.sessions, fake
+}
+
+func TestAgentToolUnconfiguredRoleIsAToolError(t *testing.T) {
+	tool, ctx, sessions, fake := workerOnlyAgentTool(t, "unconfigured-role-msg")
+
+	resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "unconfigured-role", Input: `{"prompt":"p","role":"reviewer"}`})
+
+	require.NoError(t, err, "a role the model chose must not fail the run")
+	require.True(t, resp.IsError)
+	require.Contains(t, resp.Content, "reviewer")
+	require.Contains(t, resp.Content, `omit "role"`)
+	require.Empty(t, fake.recorded(), "no model may be asked")
+	_, err = sessions.Get(t.Context(), sessions.CreateAgentToolSessionID("unconfigured-role-msg", "unconfigured-role"))
+	require.Error(t, err, "no child session may be created")
+}
+
+func TestAgentToolEmptyRoleUsesConfiguredWorker(t *testing.T) {
+	tool, ctx, sessions, fake := workerOnlyAgentTool(t, "empty-role-msg")
 	workerRequests := func() (n int) {
 		for _, body := range fake.recorded() {
 			if strings.Contains(body, `"model":"worker-model"`) {
@@ -108,7 +129,7 @@ func TestAgentToolEmptyRoleUsesConfiguredWorker(t *testing.T) {
 	launched := workerRequests()
 	require.Positive(t, launched, "an empty role must keep the configured worker")
 
-	childID := env.sessions.CreateAgentToolSessionID("empty-role-msg", "empty-role-launch")
+	childID := sessions.CreateAgentToolSessionID("empty-role-msg", "empty-role-launch")
 	input := fmt.Sprintf(`{"prompt":"again","role":null,"resume_session_id":%q}`, childID)
 	resp, err = tool.Run(ctx, fantasy.ToolCall{ID: "empty-role-resume", Input: input})
 	require.NoError(t, err)
