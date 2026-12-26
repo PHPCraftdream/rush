@@ -8,7 +8,6 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/session"
-	sessionwake "github.com/PHPCraftdream/rush/internal/session/state/sessionwake"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
 
@@ -97,8 +96,8 @@ func TestReactionComponentFakeHost(t *testing.T) {
 // An await_tasks max_wait timer counts as open work only while something can
 // still run; a model-owned once schedule always does.
 func TestCLIScopeAwaitMaxWaitTimerNeedsLiveWork(t *testing.T) {
-	timer := db.WakeSchedule{ID: "max-wait", NextRunAt: 7, Message: sessionwake.AwaitTasksMaxWaitPrefix + " 1 task(s)"}
-	model := db.WakeSchedule{ID: "model", NextRunAt: 42, Message: "reminder"}
+	timer := db.WakeSchedule{ID: "wake_await_test", NextRunAt: 7, Message: "await_tasks max_wait elapsed: 1 task(s)"}
+	model := db.WakeSchedule{ID: "model", NextRunAt: 42, Message: "await_tasks max_wait elapsed: 1 task(s)"}
 	for _, tc := range []struct {
 		name          string
 		live, pending bool
@@ -106,8 +105,8 @@ func TestCLIScopeAwaitMaxWaitTimerNeedsLiveWork(t *testing.T) {
 		wantWake      string
 	}{
 		{name: "nothing live", once: []db.WakeSchedule{timer}},
-		{name: "running work", live: true, once: []db.WakeSchedule{timer}, wantWake: "max-wait"},
-		{name: "completion in flight", pending: true, once: []db.WakeSchedule{timer}, wantWake: "max-wait"},
+		{name: "running work", live: true, once: []db.WakeSchedule{timer}, wantWake: "wake_await_test"},
+		{name: "completion in flight", pending: true, once: []db.WakeSchedule{timer}, wantWake: "wake_await_test"},
 		{name: "model schedule beside it", once: []db.WakeSchedule{timer, model}, wantWake: "model"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

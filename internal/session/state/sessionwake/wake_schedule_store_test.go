@@ -317,6 +317,41 @@ func TestWakeScheduleStore_LoopUntilFinishes(t *testing.T) {
 	require.Equal(t, "done", got.State)
 }
 
+// until_at expiry: a fire attempt after now has passed until finishes the
+// loop silently, with no wake notice.
+func TestWakeScheduleStore_LoopPastUntilFinishesSilently(t *testing.T) {
+	t.Parallel()
+	f := newWakeFx(t)
+	start := f.base.Add(time.Minute)
+	until := start.Add(600 * time.Second)
+	row := f.create(sessionwake.WakeKindLoop, start, func(p *sessionwake.CreateWakeScheduleParams) { p.Until = &until })
+
+	claimed, err := f.wake.ClaimDue(f.ctx, "worker-1", start, 10, sessionwake.WakeLeaseTTL)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	fire, err := f.wake.FireOccurrence(f.ctx, row.ID, "worker-1", start)
+	require.NoError(t, err)
+	require.True(t, fire.Fired)
+	require.False(t, fire.Done)
+	require.NotNil(t, fire.NextRun)
+	require.Equal(t, 1, f.noticeCount(), "the in-horizon occurrence fires with a notice")
+
+	expired := until.Add(time.Second)
+	claimed, err = f.wake.ClaimDue(f.ctx, "worker-1", expired, 10, sessionwake.WakeLeaseTTL)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	fire, err = f.wake.FireOccurrence(f.ctx, row.ID, "worker-1", expired)
+	require.NoError(t, err)
+	require.False(t, fire.Fired)
+	require.True(t, fire.Done)
+	require.Nil(t, fire.NextRun)
+	require.Equal(t, 1, f.noticeCount(), "the expired occurrence enqueues no notice")
+
+	got, err := f.get(row.ID)
+	require.NoError(t, err)
+	require.Equal(t, "done", got.State)
+}
+
 // SCHED-3: a long downtime skips the missed intervals -- exactly one
 // immediate firing, and the next deadline is the first grid boundary after
 // now, computed from the scheduled time.
