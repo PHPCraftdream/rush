@@ -668,9 +668,10 @@ func buildReviewerPassTurn(env RunEnv, ctx context.Context, primary *agent.CallO
 }
 
 // reviewerCallOptions is the review turn's CallOptions: every field of the
-// caller's primary options carries over except ModelRole and DisableSubAgents,
-// overridden on purpose (TestReviewerCallOptionsCarryEveryPrimaryField keeps a
-// future field from being forgotten).
+// caller's primary options carries over except ModelRole, DisableSubAgents and
+// AutomaticReviewerPass, overridden on purpose
+// (TestReviewerCallOptionsCarryEveryPrimaryField keeps a future field from
+// being forgotten).
 func reviewerCallOptions(primary *agent.CallOptions) *agent.CallOptions {
 	opts := &agent.CallOptions{
 		ModelRole:                   config.SelectedModelTypeReviewer,
@@ -712,7 +713,8 @@ func reviewerCallOptions(primary *agent.CallOptions) *agent.CallOptions {
 		// R12-H2b §2.4: a reviewer follow-up keeps the invocation's
 		// trusted binding identity (and its requirement envelope) so its
 		// work never falls back to OS disk.
-		Requirement: primary.Requirement,
+		Requirement:           primary.Requirement,
+		AutomaticReviewerPass: true,
 	}
 	opts.BorrowDiskBindingFrom(primary)
 	// R12-H2a round 2: the review turn owns its OWN build-resource scope

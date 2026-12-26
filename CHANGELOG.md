@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Changed: a direct `--role reviewer` run on API-backed (native provider) models can now ask the operator a question (`ask_question`); the automatic reviewer pass still cannot. CLI-model bridges are out of scope and unchanged.
+
 - Fixed: the `agent` tool works with a custom role; a role that cannot be resolved is reported to the model instead of ending the run.
 
 - Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
