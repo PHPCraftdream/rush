@@ -133,6 +133,9 @@ func (r *CallResultRecorder) RecordConfirmed(id string) {
 // completion is itself a happens-before edge, so no additional
 // synchronization beyond the mutex is required.
 func (r *CallResultRecorder) Resolve() string {
+	if r == nil {
+		return ""
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.id

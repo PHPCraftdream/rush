@@ -171,7 +171,17 @@ for (const otherTab of [false, true]) {
   });
 }
 
-test("/sitter off in one tab stops the sitter in another", async ({ page }) => {
+test("a tick before the session list keeps the sitter", async ({ page }) => {
+  await page.addInitScript(armSitter, SESSION);
+  await page.goto("/");
+  await page.clock.fastForward(61_000);
+  expect(await page.evaluate(savedSitter, SESSION)).not.toBeNull();
+  await listSession(page, { Todos: [{ content: "x", status: "pending" }] });
+  await page.clock.fastForward(61_000);
+  await expect.poll(() => page.evaluate(countSent, "send_message")).toBe(1);
+});
+
+test("/sitter off in one tab stops the sitter in another",async ({ page }) => {
   await page.addInitScript(armSitter, SESSION);
   await page.goto("/");
   await listSession(page, { Todos: [{ content: "x", status: "pending" }] });

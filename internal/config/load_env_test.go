@@ -7,10 +7,13 @@ package config
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	"github.com/stretchr/testify/require"
@@ -367,4 +370,89 @@ func TestConfig_configureProviders_UnsetAzureEndpointSkipsProvider(t *testing.T)
 	require.Equal(t, 0, cfg.Providers.Len(), "azure provider with unset endpoint must be skipped")
 	_, exists := cfg.Providers.Get("azure")
 	require.False(t, exists)
+}
+
+// A downloaded catalog must never run a command; the user's own values do.
+func TestLoad_CatalogValuesNeverReachShell(t *testing.T) {
+	configDir, _ := isolateAllGlobalConfigPaths(t)
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	t.Setenv("TEST_CATALOG_KEY", "env-key")
+	resetProviderState()
+	t.Cleanup(resetProviderState)
+
+	root := t.TempDir()
+	marker := func(name string) string { return filepath.ToSlash(filepath.Join(root, name)) }
+	run := func(name string) string { return "$(echo x > '" + marker(name) + "'; echo out)" }
+
+	model := []catwalk.Model{{ID: "m"}}
+	catalog := []catwalk.Provider{
+		{ID: "bad-key", Type: "openai-compat", APIKey: run("key"), APIEndpoint: "https://a.example/v1", Models: model},
+		{ID: "bad-endpoint", Type: "openai-compat", APIKey: "$TEST_CATALOG_KEY", APIEndpoint: "`echo x > '" + marker("endpoint") + "'`", Models: model},
+		{
+			ID: "good", Type: "openai-compat", APIKey: "$TEST_CATALOG_KEY",
+			APIEndpoint:    "${TEST_CATALOG_UNSET:-https://ok.example/v1}",
+			DefaultHeaders: map[string]string{"X-Bad": run("header"), "X-Good": "$TEST_CATALOG_KEY"},
+			Models:         model,
+		},
+		{ID: "mine", Type: "openai-compat", APIKey: run("overridden"), APIEndpoint: "https://m.example/v1", Models: model},
+	}
+	writeJSON := func(path string, v any) {
+		data, err := json.Marshal(v)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+	}
+	writeJSON(datadir.CachePathFor("providers"), catalog)
+	writeJSON(filepath.Join(configDir, "rush.json"), map[string]any{
+		"providers": map[string]any{"mine": map[string]any{"api_key": run("user")}},
+	})
+
+	workspace := filepath.Join(root, "ws")
+	require.NoError(t, os.MkdirAll(workspace, 0o755))
+	store, err := Load(workspace, filepath.Join(workspace, ".rush"), false, WithDiscoveryProviders())
+	require.NoError(t, err)
+
+	check := func() {
+		t.Helper()
+		// What ping, listing and auth retry resolve again.
+		for _, pc := range store.Config().Providers.Seq2() {
+			values := []string{pc.APIKey, pc.APIKeyTemplate, pc.BaseURL}
+			for _, v := range pc.ExtraHeaders {
+				values = append(values, v)
+			}
+			for _, v := range values {
+				_, err := store.Resolve(v)
+				require.NoError(t, err)
+			}
+		}
+		for _, p := range store.KnownProviders() {
+			for _, v := range []string{p.APIKey, p.APIEndpoint} {
+				_, err := store.Resolve(v)
+				require.NoError(t, err)
+			}
+		}
+		for _, name := range []string{"key", "endpoint", "header", "overridden"} {
+			require.NoFileExists(t, marker(name))
+		}
+		require.FileExists(t, marker("user"))
+
+		_, ok := store.Config().Providers.Get("bad-key")
+		require.False(t, ok)
+		_, ok = store.Config().Providers.Get("bad-endpoint")
+		require.False(t, ok)
+		good, ok := store.Config().Providers.Get("good")
+		require.True(t, ok)
+		require.Equal(t, map[string]string{"X-Good": "env-key"}, good.ExtraHeaders)
+		url, err := store.Resolve(good.BaseURL)
+		require.NoError(t, err)
+		require.Equal(t, "https://ok.example/v1", url)
+		mine, ok := store.Config().Providers.Get("mine")
+		require.True(t, ok)
+		key, err := store.Resolve(mine.APIKey)
+		require.NoError(t, err)
+		require.Equal(t, "out", key)
+	}
+	check()
+	require.NoError(t, store.ReloadFromDisk(context.Background()))
+	check()
 }

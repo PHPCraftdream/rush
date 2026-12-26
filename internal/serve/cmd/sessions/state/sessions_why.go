@@ -1,6 +1,7 @@
 package sessstate
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	sessbatch "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/report/batch"
 	sessobs "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/spf13/cobra"
 )
 
@@ -77,58 +79,41 @@ rush sessions why pr-42
 # Same, by hash prefix
 rush sessions why 8a3f0c
   `,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		return sessionsWhyCmdRun(cmd, args, cmdkit.SetupApp)
-	},
+	RunE: sessionsWhyCmdRun,
 }
 
-func NewSessionsWhyCmd(setup func(*cobra.Command) (*app.App, error)) *cobra.Command {
+func NewSessionsWhyCmd() *cobra.Command {
 	cmd := cmdkit.DeepFreshCmd(sessionsWhyCmd)
 	cmd.Flags().StringSlice("store", nil, "Additional store data directory to search when the id is not in the selected store (repeatable)")
-	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return sessionsWhyCmdRun(cmd, args, setup)
-	}
 	return cmd
 }
 
-func sessionsWhyCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Command) (*app.App, error)) error {
-	a, err := setup(cmd)
+func sessionsWhyCmdRun(cmd *cobra.Command, args []string) error {
+	cwd, err := cmdkit.ResolveCwd(cmd)
 	if err != nil {
 		return err
 	}
-	defer a.Shutdown()
-
-	sess, sessErr := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
-	dataDir := a.Config().Options.DataDirectory
-	if sessErr != nil {
-		// Fallback: search the other known stores read-only before giving
-		// up (found-in-selected-store behavior is untouched).
-		cwd, cwdErr := cmdkit.ResolveCwd(cmd)
-		if cwdErr != nil {
-			return cwdErr
-		}
-		hit, probes, ferr := sessobs.FindSessionInStores(cmd.Context(), cwd, cmd, sessobs.StoreFlag(cmd), args[0])
-		if ferr != nil {
-			return ferr
-		}
-		if hit == nil {
-			return sessobs.NotFoundAcrossStores(args[0], sessErr, probes)
-		}
-		defer hit.Observer.Close()
-		fmt.Fprintln(os.Stdout, "found in store", hit.Label)
-		a, sess, dataDir = hit.Observer.App, hit.Session, hit.Observer.DataDir
+	if err := cmdkit.CheckObserverGatesAt(cwd, cmd); err != nil {
+		return err
 	}
-
-	// explainSessionStatus's second-to-last string parameter is the root
-	// whose "<root>/.rush/locks" subtree holds the session's lock file —
-	// historically named cwd because setupApp's --data-dir-aware
-	// resolution wasn't wired through here. Pass the already-resolved data
-	// directory instead of the raw --cwd value so `sessions why` honors
-	// --data-dir / a configured data_directory like `sessions list` /
-	// `sessions locks` / `sessions watch` do (task #233 — same
-	// cwd-hardcoding bug class as #219/#224/#231). In the cross-store
-	// fallback above, dataDir is the found store's own data directory.
-	return explainSessionStatus(cmd.Context(), a, dataDir, sess.ID, os.Stdout)
+	dataDir, err := sessobs.ResolveDataDirFrom(cwd, cmd)
+	if err != nil {
+		return err
+	}
+	// Nothing is printed inside the read: it may run more than once.
+	var out bytes.Buffer
+	err = sessobs.ReadSession(cmd.Context(), cwd, cmd, dataDir, args[0], func(label string) {
+		fmt.Fprintln(os.Stdout, "found in store", label)
+	}, func(obs *sessobs.Observer, sess coresession.Session) error {
+		out.Reset()
+		// obs.DataDir holds the session's lock files.
+		return explainSessionStatus(cmd.Context(), obs.App, obs.DataDir, sess.ID, &out)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(out.Bytes())
+	return err
 }
 
 // explainSessionStatus writes a terse, plain-text explanation of why the

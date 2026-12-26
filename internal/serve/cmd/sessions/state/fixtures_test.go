@@ -49,7 +49,7 @@ func TestMain(m *testing.M) {
 	rushlog.Setup("", false)
 	_ = NewSessionsStatusCmd()
 	_ = NewSessionsCacheCmd(cmdkit.SetupApp)
-	_ = NewSessionsWhyCmd(cmdkit.SetupApp)
+	_ = NewSessionsWhyCmd()
 	cmdtest.Main(m)
 }
 
