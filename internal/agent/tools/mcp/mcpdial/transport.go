@@ -108,7 +108,7 @@ func CreateTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 				"command", command, "names", withheld)
 		}
 		cmd.Env = append(inherited, envs...)
-		cmd.Stderr = &stderrCapture{secrets: stdioSecrets(m, args, envs)}
+		cmd.Stderr = &stderrCapture{secrets: stdioSecrets(m, command, args, envs)}
 		// Run the child in its own process group and kill the whole group when
 		// the session context is cancelled. A stdio server often spawns its own
 		// children (signal-mcp launches signal-cli); os/exec's default

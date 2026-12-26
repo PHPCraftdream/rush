@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Changed: Child processes no longer inherit repository `.env` values (an empty inheritance allow list, including CLI provider models, the shell, `rg`/`git`, hooks and MCP servers), and provider catalog downloads are opt-in via `RUSH_PROVIDER_NETWORK_UPDATE=1`. Rush pins built-in provider connection settings. Rush shows nonsecret MCP settings in `rush trust`, and masks secrets in MCP diagnostics.
+
 - Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
 
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
