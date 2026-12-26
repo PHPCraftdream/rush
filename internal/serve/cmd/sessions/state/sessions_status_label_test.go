@@ -46,16 +46,17 @@ func TestEndedStatusLabel_UnknownReasonVerbatim(t *testing.T) {
 	require.Equal(t, "someone_else_reason", endedStatusLabel("someone_else_reason"))
 }
 
-// TestEndedStatusLabel_KnownReasonsDone: the known exit_reason vocabulary
-// keeps the historical whole-column "done" rendering -- no list regression.
+// TestEndedStatusLabel_KnownReasonsDone: known successful terminal reasons
+// retain the historical whole-column "done" rendering; failures remain errors.
 //
 // Revert-check: dropping a known reason from the set (it starts rendering
 // verbatim) or rendering known reasons with a label fails.
 func TestEndedStatusLabel_KnownReasonsDone(t *testing.T) {
 	t.Parallel()
+	require.Equal(t, "error", endedStatusLabel("error"), "session failure must not be presented as done")
 	for _, reason := range []string{
 		"awaiting_answer", "batch_fault", "canceled", "done", "end_turn",
-		"error", "incomplete_stream", "max_cost", "max_tokens", "queued",
+		"incomplete_stream", "max_cost", "max_tokens", "queued",
 		"stalled", "stop", "timeout", "tool_use", "unknown",
 	} {
 		require.Equal(t, "done", endedStatusLabel(reason), reason)

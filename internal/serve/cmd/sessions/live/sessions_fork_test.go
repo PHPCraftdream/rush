@@ -1,6 +1,7 @@
 package sesslive
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"testing"
@@ -14,6 +15,14 @@ import (
 	modelatoms "github.com/PHPCraftdream/rush/internal/serve/cmd/modelctl/models/atoms"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
+
+func TestSessionsForkWritesNewIDToStdout(t *testing.T) {
+	cmd := NewSessionsForkCmd(nil)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	writeForkResult(cmd, "source-id", "new-id", 2)
+	require.Equal(t, "new-id\n", out.String())
+}
 
 func TestMain(m *testing.M) {
 	cmdkit.UseCommandLoadOptions(modelatoms.CommandLoadOptions)

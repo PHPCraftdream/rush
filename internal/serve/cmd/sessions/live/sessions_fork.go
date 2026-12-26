@@ -20,6 +20,7 @@ var sessionsForkCmd = &cobra.Command{
 session's first N messages (inclusive). Useful for branching a conversation
 from a particular point without modifying the original.
 
+The new session's ID is printed to stdout; fork details are printed to stderr.
 The new session is a top-level session (no parent) unless --child is set.`,
 	Args: cobra.ExactArgs(1),
 	Example: `
@@ -87,8 +88,13 @@ func sessionsForkCmdRun(cmd *cobra.Command, args []string, setup func(*cobra.Com
 		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "forked session %s -> %s (copied %d messages)\n", source.ID, fork.ID, msgCount)
+	writeForkResult(cmd, source.ID, fork.ID, msgCount)
 	return nil
+}
+
+func writeForkResult(cmd *cobra.Command, sourceID, forkID string, msgCount int) {
+	fmt.Fprintln(cmd.OutOrStdout(), forkID)
+	fmt.Fprintf(os.Stderr, "forked session %s -> %s (copied %d messages)\n", sourceID, forkID, msgCount)
 }
 
 // forkOptions carries the CLI-specific fork knobs (--at / --session / --title

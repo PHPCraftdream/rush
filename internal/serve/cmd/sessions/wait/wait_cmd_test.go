@@ -372,7 +372,7 @@ func TestWaitCmd_FlagsAndHelp(t *testing.T) {
 	for _, want := range []string{
 		"--any", "--all", "--timeout", "--json", "--store",
 		"124", "0", "1", "array", "NDJSON",
-		"read-only", "rush result", "--reconstruct",
+		"read-only", "rush result", "--reconstruct", `shared status word: "done", "error"`,
 	} {
 		require.Contains(t, long, want, "Long help must document %s", want)
 	}
