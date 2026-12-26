@@ -236,6 +236,11 @@ type CallOptions struct {
 	// borrow the pointer; it is immutable after construction. nil for
 	// ordinary calls.
 	Requirement *session.SessionExecutionRequirement
+
+	// AutomaticReviewerPass is internal transient metadata: only the
+	// automatic reviewer follow-up's call sets it, never a direct
+	// `--role reviewer` invocation. In-process only, never serialized.
+	AutomaticReviewerPass bool `json:"-"`
 }
 
 // WebModelPolicy reports whether this call explicitly opted into web-turn

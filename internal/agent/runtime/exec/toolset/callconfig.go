@@ -125,8 +125,10 @@ var noRealWorkspaceScopedFSTools = map[string]struct{}{
 	tools.FSWriteLinesToolName: {}, tools.FSDeleteToolName: {},
 }
 
-// reviewerReadOnlyToolNames: the only tools a reviewer-role top-level call may hold.
-// (moved from internal/agent/coordinator_tools.go)
+// reviewerReadOnlyToolNames: the strict read-only table shared by the
+// reviewer-role policies here (CLIToolCeiling, ApplyCallReviewerReadOnly) and
+// external consumers. ask_question is not a member; ApplyCallReviewerReadOnly
+// admits it separately unless the call is an automatic reviewer pass.
 var reviewerReadOnlyToolNames = []string{
 	tools.ViewToolName, tools.GrepToolName, tools.GlobToolName, tools.LSToolName,
 	tools.GitReadToolName, tools.ReadDelegationTranscriptToolName,
@@ -372,9 +374,10 @@ func ApplyNoRealWorkspaceToolFloor(h CallPolicyPort, cfg *config.Config, agent c
 	return agent
 }
 
-// ApplyCallReviewerReadOnly narrows a reviewer-role top-level call to the
-// read-only tool names in reviewerReadOnlyToolNames (the table moved into
-// this package). The gate is the per-call CallOptions role, exactly like
+// ApplyCallReviewerReadOnly narrows a reviewer-role top-level call to
+// reviewerReadOnlyToolNames plus ask_question (a reviewer may ask its
+// operator) unless opts.AutomaticReviewerPass makes it silent. The gate is
+// the per-call CallOptions role, exactly like
 // ApplyCallDisableSubAgents: a context without CallOptions, a
 // non-reviewer role, or a sub-agent changes nothing.
 //
@@ -391,9 +394,10 @@ func ApplyCallReviewerReadOnly(h CallPolicyPort, ctx context.Context, agent conf
 	if opts == nil || opts.ModelRole != config.SelectedModelTypeReviewer || isSubAgent {
 		return agent
 	}
-	allowed := make([]string, 0, len(reviewerReadOnlyToolNames))
+	allowed := make([]string, 0, len(reviewerReadOnlyToolNames)+1)
 	for _, name := range agent.AllowedTools {
-		if slices.Contains(reviewerReadOnlyToolNames, name) {
+		if slices.Contains(reviewerReadOnlyToolNames, name) ||
+			(name == tools.AskQuestionToolName && !opts.AutomaticReviewerPass) {
 			allowed = append(allowed, name)
 		}
 	}
