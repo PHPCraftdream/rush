@@ -195,7 +195,6 @@ func todoFixture(t *testing.T, model fantasy.LanguageModel) (SessionAgent, fakeE
 	t.Helper()
 	env := testEnv(t)
 	sa := testSessionAgent(env, model, model, "you are a probe").(*sessionAgent)
-	sa.SetTimeoutOptions(false, time.Hour)
 	sa.streamWatchdogTick = time.Hour
 	ctx := context.Background()
 	sess, err := env.sessions.Create(ctx, "todo snapshot probe")
@@ -208,6 +207,10 @@ func todoFixture(t *testing.T, model fantasy.LanguageModel) (SessionAgent, fakeE
 	sess, err = env.sessions.Get(ctx, sess.ID)
 	require.NoError(t, err)
 	return sa, env, sess, ctx
+}
+
+func todoCallOptions() *CallOptions {
+	return &CallOptions{TimeoutOptionsSet: true, TimeoutHardCap: time.Hour}
 }
 
 // snapshotRows lists the persisted todo_snapshot rows for a session.
@@ -281,7 +284,7 @@ func TestTodoSnapshotPersistsAtTurnStart(t *testing.T) {
 	agent := sa.(*sessionAgent)
 	require.NoError(t, agent.sessions.SetTodos(ctx, sess.ID, todoA, nil))
 
-	_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go", MaxOutputTokens: 100})
+	_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 	require.NoError(t, err)
 
 	rows := snapshotRows(t, ctx, sa, sess.ID)
@@ -322,9 +325,9 @@ func TestTodoSnapshotExactPrefixTables(t *testing.T) {
 	t.Run("never-used empty list writes NOTHING", func(t *testing.T) {
 		model := &todoSnapshotModel{}
 		sa, _, sess, ctx := todoFixture(t, model)
-		_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go1", MaxOutputTokens: 100})
+		_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go1", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 		require.NoError(t, err)
-		_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go2", MaxOutputTokens: 100})
+		_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go2", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 		require.NoError(t, err)
 		require.Empty(t, snapshotRows(t, ctx, sa, sess.ID), "a never-used EMPTY list persists no snapshot row")
 		require.Equal(t, []string{
@@ -339,9 +342,9 @@ func TestTodoSnapshotExactPrefixTables(t *testing.T) {
 		model := &todoSnapshotModel{}
 		sa, _, sess, ctx := todoFixture(t, model)
 		require.NoError(t, sa.(*sessionAgent).sessions.SetTodos(ctx, sess.ID, todoA, nil))
-		_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go1", MaxOutputTokens: 100})
+		_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go1", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 		require.NoError(t, err)
-		_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go2", MaxOutputTokens: 100})
+		_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go2", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 		require.NoError(t, err)
 		require.Len(t, snapshotRows(t, ctx, sa, sess.ID), 1, "unchanged: no second snapshot row")
 		snap := "user|" + snapshotText(t, todoA)
@@ -365,10 +368,10 @@ func TestTodoSnapshotExactPrefixTables(t *testing.T) {
 		model := &todoSnapshotModel{}
 		sa, env, sess, ctx := todoFixture(t, model)
 		require.NoError(t, env.sessions.SetTodos(ctx, sess.ID, todoA, nil))
-		_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go1", MaxOutputTokens: 100})
+		_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go1", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 		require.NoError(t, err)
 		require.NoError(t, env.sessions.SetTodos(ctx, sess.ID, todoB, nil))
-		_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go2", MaxOutputTokens: 100})
+		_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go2", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 		require.NoError(t, err)
 		rows := snapshotRows(t, ctx, sa, sess.ID)
 		require.Len(t, rows, 2)
@@ -387,10 +390,10 @@ func TestTodoSnapshotExactPrefixTables(t *testing.T) {
 		model := &todoSnapshotModel{}
 		sa, env, sess, ctx := todoFixture(t, model)
 		require.NoError(t, env.sessions.SetTodos(ctx, sess.ID, todoA, nil))
-		_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go1", MaxOutputTokens: 100})
+		_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go1", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 		require.NoError(t, err)
 		require.NoError(t, env.sessions.SetTodos(ctx, sess.ID, nil, nil))
-		_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go2", MaxOutputTokens: 100})
+		_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go2", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 		require.NoError(t, err)
 		rows := snapshotRows(t, ctx, sa, sess.ID)
 		require.Len(t, rows, 2, "nonempty -> empty is a change: persist")
@@ -420,7 +423,7 @@ func TestTodoSnapshotCompactionRepersists(t *testing.T) {
 	todos := []coresession.Todo{{Status: "pending", Content: "stable task"}}
 	require.NoError(t, env.sessions.SetTodos(ctx, sess.ID, todos, nil))
 
-	_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "before summary", MaxOutputTokens: 100})
+	_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "before summary", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 	require.NoError(t, err)
 	require.Len(t, snapshotRows(t, ctx, agent, sess.ID), 1)
 
@@ -439,7 +442,7 @@ func TestTodoSnapshotCompactionRepersists(t *testing.T) {
 	_, err = env.conn.ExecContext(ctx, `UPDATE sessions SET summary_message_id = ? WHERE id = ?`, summaryID, sess.ID)
 	require.NoError(t, err)
 
-	_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "after summary", MaxOutputTokens: 100})
+	_, err = sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "after summary", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 	require.NoError(t, err)
 	require.Len(t, snapshotRows(t, ctx, agent, sess.ID), 2, "post-compaction the unchanged list is re-persisted exactly once")
 }
@@ -540,7 +543,6 @@ func TestTodoSnapshotStallRetryUsesPersistedPrompt(t *testing.T) {
 	t.Cleanup(drainctl.StallWaitDumps)
 	model := &todoStallModel{todoSnapshotModel: todoSnapshotModel{}, second: make(chan struct{}), third: make(chan struct{})}
 	sa := testSessionAgent(env, model, model, "you are a probe").(*sessionAgent)
-	sa.SetTimeoutOptions(false, time.Hour)
 	sa.streamWatchdogTick = time.Hour
 	ctx := context.Background()
 	sess, err := env.sessions.Create(ctx, "New Session")
@@ -552,7 +554,7 @@ func TestTodoSnapshotStallRetryUsesPersistedPrompt(t *testing.T) {
 	setNow(t0)
 	done := make(chan error, 1)
 	go func() {
-		_, runErr := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "the real prompt", MaxOutputTokens: 100, CallOptions: &CallOptions{TurnStallTimeout: time.Second}})
+		_, runErr := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "the real prompt", MaxOutputTokens: 100, CallOptions: &CallOptions{TurnStallTimeout: time.Second, TimeoutOptionsSet: true, TimeoutHardCap: time.Hour}})
 		done <- runErr
 	}()
 	<-model.second
@@ -594,7 +596,7 @@ func TestTodoSnapshotForkKeepsVerbatim(t *testing.T) {
 	sa, env, sess, ctx := todoFixture(t, model)
 	agent := sa.(*sessionAgent)
 	require.NoError(t, env.sessions.SetTodos(ctx, sess.ID, todoA, nil))
-	_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go", MaxOutputTokens: 100})
+	_, err := sa.Run(ctx, SessionAgentCall{SessionID: sess.ID, Prompt: "go", MaxOutputTokens: 100, CallOptions: todoCallOptions()})
 	require.NoError(t, err)
 	rows := snapshotRows(t, ctx, sa, sess.ID)
 	require.Len(t, rows, 1)

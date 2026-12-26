@@ -284,7 +284,6 @@ func newMultiStepRLFixture(t *testing.T, providerErr *fantasy.ProviderError, nam
 	})
 	model := &multiStepRateLimitModel{err: providerErr}
 	sa := testSessionAgent(env, model, model, "test system prompt", tool).(*sessionAgent)
-	sa.SetTimeoutOptions(false, time.Hour)
 	sa.streamWatchdogTick = time.Hour
 
 	coord := &coordinator{
@@ -313,7 +312,7 @@ func newMultiStepRLFixture(t *testing.T, providerErr *fantasy.ProviderError, nam
 // coordinator's rate-limit wait and retry the turn, not end the run.
 func TestRunInternal_MultiStepRateLimitAfterToolRetries(t *testing.T) {
 	f := newMultiStepRLFixture(t, rateLimit429Err(), "multi-step-rl", time.Second)
-	res, err := f.coord.runInternal(sessionprompt.WithDrainCall(t.Context()), f.sessID, "", f.pinned)
+	res, err := f.coord.runInternal(rlHardCapCallCtx(sessionprompt.WithDrainCall(t.Context())), f.sessID, "", f.pinned)
 	require.NoError(t, err, "a later-step 429 after tools ran must be waited out, not end the run")
 	require.NotNil(t, res)
 	require.Equal(t, 1, *f.toolCalls, "the completed tool must not run twice on the rate-limit retry")
@@ -342,7 +341,7 @@ func TestRunInternal_MultiStepRateLimitAfterToolRetries(t *testing.T) {
 // on the same later step must still fail fast, with no rate-limit wait.
 func TestRunInternal_MultiStepQuotaLimitFailsFast(t *testing.T) {
 	f := newMultiStepRLFixture(t, quotaLimitProviderErr, "multi-step-quota", time.Second)
-	res, err := f.coord.runInternal(sessionprompt.WithDrainCall(t.Context()), f.sessID, "", f.pinned)
+	res, err := f.coord.runInternal(rlHardCapCallCtx(sessionprompt.WithDrainCall(t.Context())), f.sessID, "", f.pinned)
 	require.Error(t, err, "a quota-wall 429 must fail fast")
 	var pe *fantasy.ProviderError
 	require.ErrorAs(t, err, &pe)
@@ -361,7 +360,7 @@ func TestRunInternal_MultiStepExplicitZeroRetriesFailsFast(t *testing.T) {
 	opts := f.coord.cfg.Config().Options
 	require.NotNil(t, opts)
 	opts.StreamStallRetries = &zero
-	res, err := f.coord.runInternal(sessionprompt.WithDrainCall(t.Context()), f.sessID, "", f.pinned)
+	res, err := f.coord.runInternal(rlHardCapCallCtx(sessionprompt.WithDrainCall(t.Context())), f.sessID, "", f.pinned)
 	require.Error(t, err)
 	require.Nil(t, res)
 	require.Equal(t, 2, f.model.requestCount(), "explicit zero retries: no wait and no retry")
@@ -372,7 +371,7 @@ func TestRunInternal_MultiStepExplicitZeroRetriesFailsFast(t *testing.T) {
 // still bounds the later-step wait; exhaustion surfaces the original 429.
 func TestRunInternal_MultiStepRateLimitBudgetExhausted(t *testing.T) {
 	f := newMultiStepRLFixture(t, rateLimit429Err(), "multi-step-budget", 0)
-	res, err := f.coord.runInternal(sessionprompt.WithDrainCall(t.Context()), f.sessID, "", f.pinned)
+	res, err := f.coord.runInternal(rlHardCapCallCtx(sessionprompt.WithDrainCall(t.Context())), f.sessID, "", f.pinned)
 	require.Error(t, err)
 	var pe *fantasy.ProviderError
 	require.ErrorAs(t, err, &pe)
@@ -395,7 +394,7 @@ func TestRunInternal_MultiStepRateLimitWaitContextCanceled(t *testing.T) {
 		require.Equal(t, 1, attempt)
 		cancel()
 	})
-	_, err := f.coord.runInternal(sessionprompt.WithDrainCall(ctx), f.sessID, "", f.pinned)
+	_, err := f.coord.runInternal(rlHardCapCallCtx(sessionprompt.WithDrainCall(ctx)), f.sessID, "", f.pinned)
 	require.Equal(t, 1, waits, "the rate-limit wait must be reached")
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 2, f.model.requestCount())

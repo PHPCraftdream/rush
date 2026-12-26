@@ -96,8 +96,7 @@ func TestSessionAgent_HandleWatchdogFire_StoresCauseAndDispatchesDumpAsync(t *te
 		},
 	}
 	a := &sessionAgent{
-		smartModel:     csync.NewValue(smartModel),
-		timeoutHardCap: 5 * time.Second,
+		smartModel: csync.NewValue(smartModel),
 	}
 
 	var watchdogCauseVal atomic.Int32
@@ -233,7 +232,6 @@ func TestSessionAgent_HandleWatchdogFire_UsesPassedSmartModelSnapshot(t *testing
 				Model:    "current-model",
 			},
 		}),
-		timeoutHardCap: 5 * time.Second,
 	}
 
 	// The SNAPSHOT runTurn would pass in — taken once at turn start. Simulate

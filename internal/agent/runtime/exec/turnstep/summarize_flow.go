@@ -36,7 +36,7 @@ var errSummarizeQueued = errors.New("summarize queued")
 
 // TurnBudgetPort carries the admission/lifecycle seams the summarize flow
 // needs from the host agent: run admission, mailbox ownership, and the
-// stream-watchdog timeout configuration.
+// stream-watchdog timeout configuration (idle timeout / watchdog tick).
 //
 // The summarize flow deliberately takes two separate port interfaces instead
 // of an aggregate host: TurnBudgetPort for admission/lifecycle and
@@ -49,8 +49,6 @@ type TurnBudgetPort interface {
 	AbandonOwnershipWithHandoff(sessionID string, epoch uint64)
 	EffectiveStreamWatchdogTick() time.Duration
 	StreamIdleTimeoutCfg() time.Duration
-	TimeoutHardCapCfg() time.Duration
-	TimeoutExtendsOnProgressCfg() bool
 	DataDirCfg() string
 	LockOptionsCfg() []sessionlock.LockOption
 }
@@ -278,8 +276,6 @@ func (t *TurnBudget) RunSummarize(h TurnBudgetPort, u SummarizeUsagePort, ctx co
 
 		IdleTimeout:        idleTimeout,
 		WatchdogTick:       h.EffectiveStreamWatchdogTick(),
-		ExtendsOnProgress:  h.TimeoutExtendsOnProgressCfg,
-		HardCap:            h.TimeoutHardCapCfg,
 		NotifyActivity:     provauth.NotifyActivity,
 		WithWatchdogBump:   provauth.WithWatchdogBump,
 		WithActivityNotify: provauth.WithActivityNotify,

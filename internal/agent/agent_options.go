@@ -78,16 +78,6 @@ type SessionAgentOptions struct {
 	// 0 (default) disables mid-stream checkpointing entirely.
 	// Fork patch: batch 8 — see CHANGELOG.fork.md section 6.
 	CheckpointInterval time.Duration
-	// TimeoutExtendsOnProgress, when true, makes the stream watchdog
-	// reset its deadline every time streaming progress occurs. This
-	// prevents killing healthy long compositions. Default: false.
-	// Fork patch: batch 8.
-	TimeoutExtendsOnProgress bool
-	// TimeoutHardCap is the maximum wall-clock time the watchdog will
-	// allow even with continuous progress. Default: 0 (no cap, but
-	// callers typically set 4x the idle timeout when extending).
-	// Fork patch: batch 8.
-	TimeoutHardCap time.Duration
 	// ToolMaxDuration bounds the watchdog's tool-pause (never-freeze
 	// backstop). Past it the watchdog fires with a "tool timeout" reason
 	// so the turn ends instead of hanging on a stuck tool. 0 = use the
@@ -158,15 +148,8 @@ func (a *sessionAgent) effectiveStopToolGrace() time.Duration {
 }
 
 // Effective timeout and duration resolution: these helpers fold the agent's
-// configured overrides (SessionAgentOptions fields, SetTimeoutOptions) onto
+// configured overrides (SessionAgentOptions fields) onto
 // the package-level defaults, one resolved value per Run()/runTurn() call.
-// SetTimeoutOptions configures the stream watchdog deadline extension.
-// Fork patch: batch 8.
-func (a *sessionAgent) SetTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-	a.timeoutExtendsOnProgress = extendsOnProgress
-	a.timeoutHardCap = hardCap
-}
-
 // effectiveToolMaxDuration resolves the stream watchdog's never-freeze
 // backstop (the max wall-clock a single tool may run while the watchdog is
 // paused between OnToolCall/OnToolResult) for THIS Run() call. One value
@@ -264,20 +247,20 @@ func (a *sessionAgent) effectiveStreamWatchdogTick() time.Duration {
 // watchdogTimeoutPolicyForCall resolves the stream watchdog's
 // (extendsOnProgress, hardCap) policy for one call: the call's own values
 // when it carries a TimeoutOptionsSet CallOptions (even all-zero — a
-// deliberate policy, R3-6), otherwise the sessionAgent's shared
-// SetTimeoutOptions fields for legacy callers.
+// deliberate policy, R3-6), otherwise the zero policy (no extension, no
+// cap): per-call CallOptions is the only way to configure the watchdog
+// policy.
 func (a *sessionAgent) watchdogTimeoutPolicyForCall(call *CallOptions) (extendsOnProgress bool, hardCap time.Duration) {
 	if call != nil && call.TimeoutOptionsSet {
 		return call.TimeoutExtendsOnProgress, call.TimeoutHardCap
 	}
-	return a.timeoutExtendsOnProgress, a.timeoutHardCap
+	return false, 0
 }
 
 // effectiveIdleTimeoutForCall resolves the per-turn stream watchdog's
 // idle-stall threshold: the call's own override when positive, otherwise
 // the sessionAgent's shared streamIdleTimeout, otherwise
-// streamIdleTimeoutDefault. Mirrors watchdogTimeoutPolicyForCall's
-// call-wins-over-shared-state precedence.
+// streamIdleTimeoutDefault.
 func (a *sessionAgent) effectiveIdleTimeoutForCall(call *CallOptions) time.Duration {
 	if call != nil && call.IdleTimeout > 0 {
 		return call.IdleTimeout
