@@ -3,8 +3,10 @@ package clipmcp
 import (
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -167,8 +169,19 @@ func TestWalkMCPGlobPreservesCancellation(t *testing.T) {
 	}
 }
 
+// tickedFS answers Stat only after the clock has moved: Windows clocks are
+// coarse, and a walk this small can otherwise end within its starting tick.
+type tickedFS struct{ fstest.MapFS }
+
+func (f tickedFS) Stat(name string) (fs.FileInfo, error) {
+	for from := time.Now(); !time.Now().After(from); {
+		runtime.Gosched()
+	}
+	return f.MapFS.Stat(name)
+}
+
 func TestWalkMCPGlobReportsEntryAndTimeoutLimits(t *testing.T) {
-	fsys := fstest.MapFS{"a.txt": &fstest.MapFile{}, "b.txt": &fstest.MapFile{}}
+	fsys := tickedFS{fstest.MapFS{"a.txt": &fstest.MapFile{}, "b.txt": &fstest.MapFile{}}}
 	for _, limits := range []fsext.BoundedWalkLimits{{MaxEntries: 1}, {Timeout: time.Nanosecond}} {
 		err := walkMCPGlob(context.Background(), fsys, "missing*.txt", t.TempDir(), t.TempDir(), 200, func(string) error { t.Fatal("unexpected match"); return nil }, limits)
 		if err == nil {
