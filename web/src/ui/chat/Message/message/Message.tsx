@@ -19,6 +19,7 @@ import { UserHoverActions } from "../controls/UserHoverActions";
 import { extractText } from "../content/extractText";
 import { isTerminallyFinished } from "../states/isTerminallyFinished";
 import { isAsyncCompletionNotice } from "../../../../domain/asyncJob/isAsyncCompletionNotice";
+import { editDrafts } from "../../../shared/edit/editDrafts";
 
 // ── Message ───────────────────────────────────────────────────────────────────
 
@@ -55,7 +56,14 @@ const isActionablePart = (p: ContentPart): boolean =>
 
 /** A chat message row: role-specific content, selection checkbox and hover actions. */
 export class Message extends AntiHookComponent<MessageProps, IMessageState> {
-  public state: IMessageState = { editing: false, forking: false, hovered: false, contextMenu: null };
+  public state: IMessageState = {
+    editing: editDrafts.get(
+      editDrafts.key(this.props.message.SessionID, this.props.message.ID, "content"),
+    ) !== undefined,
+    forking: false,
+    hovered: false,
+    contextMenu: null,
+  };
 
   /**
    * Whether the message is safe to edit/delete/select: user, or terminally finished.

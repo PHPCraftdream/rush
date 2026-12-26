@@ -41,6 +41,7 @@ export const Part = memo(function Part({
           done={thinkingDone}
           model={model}
           effort={effort}
+          sessionID={sessionID}
         />
       );
     case "tool_call": {
