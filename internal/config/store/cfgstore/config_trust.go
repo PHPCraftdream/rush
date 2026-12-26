@@ -92,8 +92,9 @@ func (s *ConfigStore) signedSettings(path, workspacePath string) bool {
 	return false
 }
 
-// holdSections keeps, under a settings lock, the providers and MCP blocks of a
-// file Rush does not sign as they were: a change to them is a direct edit.
+// holdSections keeps, under a settings lock, the providers, options and MCP
+// blocks of a file Rush does not sign as they were: a change to them is a direct
+// edit.
 func (h *substitutionHold) holdSections(doc *stableConfigDocument) {
 	if h.sections == nil || h.store.signedSettings(doc.Path, h.workspacePath) {
 		return
@@ -110,13 +111,13 @@ func (h *substitutionHold) holdSections(doc *stableConfigDocument) {
 	current := map[string]any{}
 	for key, value := range root {
 		// The loader matches field names case-insensitively.
-		if strings.EqualFold(key, "providers") || isServerEntry([]string{key, ""}) {
+		if strings.EqualFold(key, "providers") || strings.EqualFold(key, "options") || isServerEntry([]string{key, ""}) {
 			current[key] = value
 		}
 	}
 	slot := docread.LegacySlotOf(docread.NormalizeReloadPath(doc.Path))
 	if previous := h.prevSections[slot]; h.locked && !maps.EqualFunc(current, previous, reflect.DeepEqual) {
-		slog.Warn("Settings are locked: changed providers or MCP servers are not applied; restart rush to apply them", "path", doc.Path)
+		slog.Warn("Settings are locked: changed providers, options or MCP servers are not applied; restart rush to apply them", "path", doc.Path)
 		maps.DeleteFunc(root, func(key string, _ any) bool { _, ok := current[key]; return ok })
 		maps.Copy(root, previous)
 		encoded, err := json.Marshal(root)

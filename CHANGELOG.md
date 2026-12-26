@@ -10,6 +10,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
 
+- Changed: with settings protection active, a locked reload now defers direct user/project edits to the entire options block (e.g. `disabled_tools`, `disable_auto_summarize`) until restart, alongside providers and MCP servers; behavior without a lock is unchanged.
+
 - Changed: Child processes no longer inherit repository `.env` values (an empty inheritance allow list, including CLI provider models, the shell, `rg`/`git`, hooks and MCP servers), and provider catalog downloads are opt-in via `RUSH_PROVIDER_NETWORK_UPDATE=1`. Rush pins built-in provider connection settings. Rush shows nonsecret MCP settings in `rush trust`, and masks secrets in MCP diagnostics.
 
 - Fixed: final answers no longer wait for other sessions’ CLI streams. Wake scheduling retries failed tree writes with a pause, skips expired loops, and preserves reminders that look like `await_tasks` messages.
