@@ -2,11 +2,15 @@ package batchcore
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
+	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
 type attachFunc func(context.Context, AttachProbe) (jobbatch.ID, bool, error)
@@ -60,5 +64,19 @@ func TestIngressAttachedRootSettlesBeforeReturning(t *testing.T) {
 	}
 	if n := core.InFlightCalls(); n != 0 {
 		t.Fatalf("in-flight calls after settling = %d", n)
+	}
+}
+
+// A role the model made up is its input error, never the run's failure.
+func TestOneItemSpecReportsAnUnresolvedRoleAsToolInput(t *testing.T) {
+	refused := errors.New("role refused")
+	input := json.RawMessage(`{"prompt":"p","role":"worker real"}`)
+
+	_, err := OneItemSpec(fantasy.ToolCall{ID: "c", Name: "agent"}, input, 1, time.Minute, time.Minute,
+		func(string) (*session.RoleContract, error) { return nil, refused }, nil, nil)
+
+	var inputErr ToolInputError
+	if !errors.As(err, &inputErr) || !errors.Is(err, refused) {
+		t.Fatalf("got %v, want a tool input error wrapping the refusal", err)
 	}
 }
