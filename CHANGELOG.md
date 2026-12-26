@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Web: assistant thinking, intermediate text and summary edit drafts now reopen with their text and save status after remounts.
+
 - Fixed: Links in chat replies no longer replace the app. Failed sends and edits keep your work, readable files survive a mixed batch, and session errors stay visible until dismissed. Enter no longer submits during IME composition.
 
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
