@@ -145,6 +145,9 @@ test("second thinking row in a burst addresses the real part", async ({ page }) 
   // The update_message_part command must use the REAL partIndex (0 in message b2)
   const cmd = await waitForWSSend(page, "update_message_part");
   expect(cmd.payload).toEqual({ sessionID: "pidx-sess", messageID: "b2", partIndex: 0, content: "EDITED REASONING" });
+  await sendMockWSMessage(page, { type: "error", id: cmd.id, error: "Part refused" });
+  await expect(page.getByTestId("action-row").locator("textarea")).toHaveValue("EDITED REASONING");
+  await expect(row.getByRole("alert")).toHaveText("Part refused");
 });
 
 // ── Test C: Thinking row flushed by a narrating text ───────────────────────

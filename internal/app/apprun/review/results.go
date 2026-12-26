@@ -492,6 +492,9 @@ func BuildRunResult(sessionID, finalText, assistantNotes, finalReason string, er
 	if agent.IsInTurnGuardStop(finalErrTitle) {
 		warnings = append(warnings, "turn stopped by the in-turn progress guard: "+finalErrDetails)
 	}
+	if strings.HasPrefix(finalErrTitle, "Stopped: repeated identical `") {
+		warnings = append(warnings, finalErrTitle+": "+finalErrDetails)
+	}
 	errMsg := ""
 	switch {
 	case isAwaitingAnswer:

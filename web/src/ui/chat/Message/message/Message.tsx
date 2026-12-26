@@ -156,10 +156,9 @@ export class Message extends AntiHookComponent<MessageProps, IMessageState> {
    * @param text - the edited text
    */
   @bind
-  protected handleSaveEdit(text: string): void {
+  protected async handleSaveEdit(text: string): Promise<void> {
     const { message } = this.props;
-    if (text && text !== extractText(message.Parts)) updateMessageContent(message.ID, text);
-    this.setState({ editing: false });
+    if (text && text !== extractText(message.Parts)) await updateMessageContent(message.ID, text);
   }
 
   /**

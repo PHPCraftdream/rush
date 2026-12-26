@@ -1,4 +1,4 @@
-import { ws } from "../../../backend/ws/client";
+import { wsRequest } from "../../../backend";
 import { messagesCarburetor } from "../../../state/transcript/messages";
 
 /**
@@ -6,8 +6,8 @@ import { messagesCarburetor } from "../../../state/transcript/messages";
  *
  * @param messageID - message id
  */
-export function deleteMessage(messageID: string): void {
+export async function deleteMessage(messageID: string): Promise<void> {
   const sessionID = messagesCarburetor.sessionIDOf(messageID);
   if (!sessionID) return;
-  ws.send("delete_message", { sessionID, messageID });
+  await wsRequest("delete_message", { sessionID, messageID });
 }

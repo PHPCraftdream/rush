@@ -298,7 +298,7 @@ func HeldQuestionHintText(routes []BatchHeldQuestionRoute) string {
 	}
 	r := routes[0]
 	return fmt.Sprintf(
-		"A held batch question still awaits your answer: inject_agent(child_session_id=%q, message=\"<answer>\") releases the held ask at batch node %s (token %d, depth %d, sequence %d); resuming queues a new run behind it.",
+		"A held batch question still awaits your answer: inject_agent(child_session_id=%q, message=\"<answer>\") releases the held ask at batch node %s (token %d, depth %d, sequence %d); resuming queues a new run behind it. "+childagent.NoInjectAgentNext,
 		r.ChildSessionID, r.NodeID, r.Token, r.Depth, r.Sequence)
 }
 

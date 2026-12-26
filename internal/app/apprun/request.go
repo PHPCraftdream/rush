@@ -223,6 +223,9 @@ type RunOverrides struct {
 	// slot before starting (0 = no wait). The CLI run gate sets it; the run
 	// loop copies it into the envelope's additive slot_wait_ms field.
 	SlotWaitMs int64
+	// StdinWarning is an optional warning about stdin handling, included in
+	// the final run envelope when nonempty.
+	StdinWarning string
 }
 
 // OwnModel is the run's own model flag; on a fast run FastModel stands in

@@ -43,6 +43,16 @@ function countSent(type: string) {
   return sent.filter((m) => m.type === type).length;
 }
 
+/** Browser-side: sent frames of the given type. */
+function sentOfType(type: string) {
+  const sent = (window as unknown as { __wsSent: Array<{ type: string; payload?: unknown }> }).__wsSent;
+  const found: Array<{ type: string; payload?: unknown }> = [];
+  for (const frame of sent) {
+    if (frame.type === type) found.push(frame);
+  }
+  return found;
+}
+
 /** Browser-side: drops the mock socket through its onclose path. */
 function closeMockSocket() {
   const mock = (window as unknown as Record<string, unknown>)["__mockWS"] as { close: () => void };
@@ -56,7 +66,7 @@ test("an unanswered send is offered back and can be sent again", async ({ page }
   const ping = await waitForWSSend(page, "ping");
   expect(ping.id).toBe(sent.id);
 
-  await page.clock.fastForward(16_000);
+  await page.clock.fastForward(15_100);
   await expect(page.getByTestId("unconfirmed-message")).toContainText("lost words");
   // Never resent without the operator.
   expect(await page.evaluate(countSent, "send_message")).toBe(1);
@@ -68,12 +78,56 @@ test("an unanswered send is offered back and can be sent again", async ({ page }
   await expect(page.getByTestId("unconfirmed-message")).toHaveCount(0);
 });
 
-test("an answered ping confirms the send", async ({ page }) => {
+test("a null ping response keeps text available when the send is refused", async ({ page }) => {
   await openSession(page);
-  await send(page, "arrived");
-  const ping = await waitForWSSend(page, "ping");
-  await sendMockWSMessage(page, { type: "response", id: ping.id });
-  await page.clock.fastForward(16_000);
+  const fileInput = page.locator('input[type="file"]');
+  await fileInput.setInputFiles({ name: "note.txt", mimeType: "text/plain", buffer: Buffer.from("note") });
+  await expect(page.getByText("note.txt")).toBeVisible();
+  await send(page, "refused words");
+  const sent = await waitForWSSend(page, "send_message");
+  await waitForWSSend(page, "ping");
+  await sendMockWSMessage(page, { type: "response", id: sent.id, payload: null });
+  await sendMockWSMessage(page, { type: "error", id: sent.id, payload: { sessionID: SESSION }, error: "failed to save attachment: note.txt" });
+  await expect(page.getByTestId("unconfirmed-message")).toContainText("refused words");
+  await expect(page.locator(".chat-error-banner")).toContainText("failed to save attachment: note.txt");
+  const original = (await page.evaluate(sentOfType, "send_message"))[0];
+  await page.getByRole("button", { name: "Send again" }).click();
+  await expect.poll(() => page.evaluate(countSent, "send_message")).toBe(2);
+  const retried = (await page.evaluate(sentOfType, "send_message"))[1];
+  expect(retried.payload).toEqual(original.payload);
+});
+  /** A legacy acknowledgement or null ping proves reachability, not completion. */
+test("accepted and null ping do not time out a long turn; refusal retains attachments for retry", async ({ page }) => {
+  await openSession(page);
+  const fileInput = page.locator('input[type="file"]');
+  await fileInput.setInputFiles({ name: "note.txt", mimeType: "text/plain", buffer: Buffer.from("note") });
+  await expect(page.getByText("note.txt")).toBeVisible();
+  await send(page, "long turn");
+  const sent = await waitForWSSend(page, "send_message");
+  expect(sent.payload).toMatchObject({ attachments: [{ fileName: "note.txt", data: "bm90ZQ==" }] });
+  await waitForWSSend(page, "ping");
+  await sendMockWSMessage(page, { type: "response", id: sent.id, payload: { status: "accepted" } });
+  await page.clock.fastForward(15_100);
+  await expect(page.getByTestId("unconfirmed-message")).toHaveCount(0);
+  await sendMockWSMessage(page, { type: "response", id: sent.id, payload: null });
+  await page.clock.fastForward(15_100);
+  await expect(page.getByTestId("unconfirmed-message")).toHaveCount(0);
+  await sendMockWSMessage(page, { type: "error", id: sent.id, error: "refused" });
+  await expect(page.getByTestId("unconfirmed-message")).toContainText("long turn");
+  await page.getByRole("button", { name: "Send again" }).click();
+  await expect.poll(() => page.evaluate(countSent, "send_message")).toBe(2);
+  const frames = await page.evaluate(sentOfType, "send_message");
+  expect(frames[1].payload).toEqual(frames[0].payload);
+});
+
+test("completed acknowledgement after ping prevents disconnect recovery", async ({ page }) => {
+  await openSession(page);
+  await send(page, "done");
+  const sent = await waitForWSSend(page, "send_message");
+  await waitForWSSend(page, "ping");
+  await sendMockWSMessage(page, { type: "response", id: sent.id, payload: null });
+  await sendMockWSMessage(page, { type: "response", id: sent.id, payload: { status: "completed" } });
+  await page.evaluate(closeMockSocket);
   await expect(page.getByTestId("unconfirmed-message")).toHaveCount(0);
 });
 
@@ -82,7 +136,30 @@ function fulfillUnauthorized(route: Route) {
   return route.fulfill({ status: 401 });
 }
 
-test("a refused cookie after a lost link brings the login screen back", async ({ page }) => {
+test("errors remain associated with their session across switching and can be dismissed", async ({ page }) => {
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [
+      makeSession({ ID: SESSION, Title: TITLE }),
+      makeSession({ ID: "other-sess", Title: "Other Session" }),
+    ],
+  });
+  await page.getByText(TITLE).first().click();
+  await expect(page.getByTestId("chat-input-textarea")).toBeEnabled();
+  await sendMockWSMessage(page, { type: "error", error: "first session error", payload: { sessionID: SESSION } });
+  await expect(page.locator(".chat-error-banner")).toContainText("first session error");
+  await page.getByText("Other Session").first().click();
+  await expect(page.locator(".chat-error-banner")).toHaveCount(0);
+  await sendMockWSMessage(page, { type: "error", error: "other session error", payload: { sessionID: "other-sess" } });
+  await expect(page.locator(".chat-error-banner")).toContainText("other session error");
+  await page.getByText(TITLE).first().click();
+  await expect(page.locator(".chat-error-banner")).toContainText("first session error");
+  await page.clock.fastForward(15_100);
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.locator(".chat-error-banner")).toHaveCount(0);
+});
+test("a rejected auth check prompts for login", async ({ page }) => {
   await openSession(page);
   await page.route("/auth/check", fulfillUnauthorized);
   await page.evaluate(closeMockSocket);

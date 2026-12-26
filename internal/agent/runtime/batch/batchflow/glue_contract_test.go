@@ -15,6 +15,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/subagents"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
@@ -347,10 +348,12 @@ func TestHeldQuestionRefusals(t *testing.T) {
 	t.Run("the resume refusal", func(t *testing.T) {
 		require.Empty(t, component(nil, nil).BatchHeldQuestionResumeRefusal(ctx, "owner", "child-1"))
 		require.Contains(t, component([]batchlife.BatchHeldQuestionRoute{route}, nil).BatchHeldQuestionResumeRefusal(ctx, "owner", "child-1"), "HELD batch question")
+		require.Contains(t, component([]batchlife.BatchHeldQuestionRoute{route}, nil).BatchHeldQuestionResumeRefusal(ctx, "owner", "child-1"), childagent.NoInjectAgentNext)
 		require.Empty(t, component([]batchlife.BatchHeldQuestionRoute{route}, nil).BatchHeldQuestionResumeRefusal(ctx, "owner", "another-child"),
 			"a hold on a different child does not refuse this resume")
 		require.Contains(t, component(nil, errors.New("unreadable")).BatchHeldQuestionResumeRefusal(ctx, "owner", "child-1"), "held-question state is unavailable",
 			"an unreadable read does not prove the absence of a hold")
+		require.Contains(t, component(nil, errors.New("unreadable")).BatchHeldQuestionResumeRefusal(ctx, "owner", "child-1"), childagent.NoInjectAgentNext)
 	})
 	t.Run("the resume hint", func(t *testing.T) {
 		require.Empty(t, component(nil, nil).BatchHeldQuestionResumeHint(ctx, "owner"))

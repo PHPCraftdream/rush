@@ -98,10 +98,9 @@ export class IntermediateAssistantMessage extends AntiHookComponent<
    * @param newText - the edited text
    */
   @bind
-  protected handleSave(newText: string): void {
+  protected async handleSave(newText: string): Promise<void> {
     const { messageID, partIndex, text } = this.props;
-    if (newText && newText !== text) updateMessagePart(messageID, partIndex, newText);
-    this.setState({ editing: false });
+    if (newText && newText !== text) await updateMessagePart(messageID, partIndex, newText);
   }
 
   /** Deletes the part and closes the confirmation. */

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -99,6 +100,33 @@ func TestLoadAndReloadAgree(t *testing.T) {
 			require.NotNil(t, store.Config().Tools.Ls.MaxDepth, "walk limits outside git")
 		})
 	}
+}
+
+// The --debug flag beats the workspace file, and merging that file must not
+// append the project skill directories twice.
+func TestWorkspaceMergeKeepsDebugFlagAndUniqueSkillPaths(t *testing.T) {
+	isolateAllGlobalConfigPaths(t)
+	t.Setenv("RUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	work := t.TempDir()
+	workspace := filepath.Join(work, ".rush", "rush.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(workspace), 0o700))
+	require.NoError(t, os.WriteFile(workspace, []byte(`{"options":{"debug":false}}`), 0o600))
+
+	store, err := Load(work, "", true)
+	require.NoError(t, err)
+	check := func() {
+		t.Helper()
+		options := store.Config().Options
+		require.True(t, options.Debug)
+		require.Contains(t, options.SkillsPaths, filepath.Join(work, ".agents", "skills"))
+		unique := slices.Clone(options.SkillsPaths)
+		slices.Sort(unique)
+		require.Len(t, options.SkillsPaths, len(slices.Compact(unique)))
+	}
+	check()
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	check()
 }
 
 func TestConfigStoreReloadExternalMCPInputsAreConsistent(t *testing.T) {

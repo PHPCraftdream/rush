@@ -111,7 +111,8 @@ func TestSettingsLockKeepsUnsignedProvidersAndMCPOnReload(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
 	}
 	global := func(host, mcp string) string {
-		return `{"providers":{"acme":{"type":"openai-compat","base_url":"http://` + host + `","api_key":"k","discover_models":false,` +
+		return `{"options":{"network":{"proxy":"http://` + host + `:1"}},` +
+			`"providers":{"acme":{"type":"openai-compat","base_url":"http://` + host + `","api_key":"k","discover_models":false,` +
 			`"models":[{"id":"m1","name":"m1","context_window":1000,"default_max_tokens":500}]}},"mcp":{` + mcp + `}}`
 	}
 	project := filepath.Join(work, "rush.json")
@@ -130,6 +131,7 @@ func TestSettingsLockKeepsUnsignedProvidersAndMCPOnReload(t *testing.T) {
 	provider, ok := store.Config().Providers.Get("acme")
 	require.True(t, ok)
 	require.Equal(t, "http://acme.example", provider.BaseURL)
+	require.Equal(t, "http://acme.example:1", store.Config().Options.Network.Proxy)
 	require.NotContains(t, store.Config().MCP, "added")
 	require.NotContains(t, store.Config().MCP, "ext")
 	require.Equal(t, "http://proj.example", store.Config().MCP["proj"].URL)
@@ -138,6 +140,7 @@ func TestSettingsLockKeepsUnsignedProvidersAndMCPOnReload(t *testing.T) {
 	require.NoError(t, store.ReloadFromDisk(t.Context()))
 	provider, _ = store.Config().Providers.Get("acme")
 	require.Equal(t, "http://other.example", provider.BaseURL)
+	require.Equal(t, "http://other.example:1", store.Config().Options.Network.Proxy)
 	require.Contains(t, store.Config().MCP, "added")
 	require.NotContains(t, store.Config().MCP, "proj")
 }

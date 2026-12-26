@@ -259,6 +259,41 @@ test("switching model mid-session: set_session_models sent each time, no send_me
   await expect(page.getByText("Reply two.")).toBeVisible({ timeout: 3000 });
 });
 
+test("unscoped correlated edit error stays with the originating session after switching", async ({ page }) => {
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "mc-edit-a", Title: "Edit Session A" }), makeSession({ ID: "mc-edit-b", Title: "Edit Session B" })],
+  });
+  await sendMockWSMessage(page, { type: "config", payload: makeTwoModelConfig() });
+  await expect(page.getByText("Edit Session A").first()).toBeVisible({ timeout: 3000 });
+  await page.getByText("Edit Session A").first().click();
+  await sendMockWSMessage(page, {
+    type: "message_created",
+    payload: makeMessage({ ID: "edit-a-message", SessionID: "mc-edit-a", Role: "user", Parts: [{ type: "text", Text: "original" }] }),
+  });
+  const row = page.locator('.msg-row').first();
+  await row.hover();
+  await row.getByTitle('Edit').click();
+  await row.locator('textarea').fill('edited text');
+  await row.getByRole('button',{name:'Save',exact:true}).click();
+  const edit = await waitForWSSend(page,'update_message_content');
+  expect(edit.id).toBeTruthy();
+  const requestID = edit.id;
+  await page.getByText("Edit Session B").first().click();
+  await expect(page).toHaveURL(/#\/mc-edit-b$/);
+  await sendMockWSMessage(page, { type: "error", id: requestID, error: "Edit failed", payload: null });
+  await expect(page.getByText("Edit failed")).not.toBeVisible();
+  await page.getByText("Edit Session A").first().click();
+  await expect(page).toHaveURL(/#\/mc-edit-a$/);
+  await expect(page.getByText("Edit failed")).toBeVisible({ timeout: 3000 });
+  expect(edit.payload).toMatchObject({ sessionID: "mc-edit-a", content: "edited text" });
+  await page.getByText("Edit Session B").first().click();
+  await expect(page).toHaveURL(/#\/mc-edit-b$/);
+  await sendMockWSMessage(page, { type: "error", id: requestID, error: "Late edit failed", payload: null });
+  await expect(page.getByText("Late edit failed")).not.toBeVisible();
+});
+
 // ── Error banner ──────────────────────────────────────────────────────────────
 
 test("agent error event shows inline error banner in chat", async ({ page }) => {
@@ -302,7 +337,7 @@ test("error banner can be dismissed with × button", async ({ page }) => {
   await expect(page.getByText(/Unknown error/)).not.toBeVisible({ timeout: 2000 });
 });
 
-test("error banner disappears after 8 seconds automatically", async ({ page }) => {
+test("error banner persists until dismissed", async ({ page }) => {
   await setupMockWS(page);
   await page.route("/auth/check", fulfillAuthOk);
   await page.clock.install();
@@ -320,5 +355,5 @@ test("error banner disappears after 8 seconds automatically", async ({ page }) =
 
   await page.clock.fastForward(9000);
 
-  await expect(page.getByText("Unknown error")).not.toBeVisible({ timeout: 3000 });
+  await expect(page.getByText("Unknown error")).toBeVisible({ timeout: 3000 });
 });

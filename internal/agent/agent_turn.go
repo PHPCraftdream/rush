@@ -143,15 +143,12 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
 		ctx = cliprovider.WithWriteScoped(ctx)
 	}
+	ctx = toolwrap.WithStoreProtectedPaths(ctx, a.config)
 
 	slog.Info("SessionAgent.Run: starting", "sessionID", call.SessionID, "model", smartModel.ModelCfg.Model, "promptLen", len(systemPrompt))
 
 	systemPrompt = promptcache.WithTurnMCPInstructions(systemPrompt, call.RecoveryContinuation, a.config, maps.All(mcp.GetStates()))
-	// Add Anthropic caching to the last tool. Via a per-turn wrapper, NOT
-	// SetProviderOptions on the shared tool object: a.tools' ELEMENTS are one
-	// set of pointers shared by every concurrent turn on this agent, and two
-	// turns marking "their" last tool wrote the same field (a real -race
-	// finding). See toolwrap.WithProviderOptionsOnLast.
+	// Add per-turn caching options via wrapper, not shared tool mutation.
 	recoveryTools := append([]fantasy.AgentTool{}, agentTools...)
 	agentTools = toolwrap.WithStopGate(agentTools, stopChecker, a.effectiveStopToolGrace())
 	agentTools = toolwrap.WithProviderOptionsOnLast(agentTools, a.getCacheControlOptions())
@@ -399,6 +396,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	ctx = withActivityNotify(ctx, lk)
 
 	genCtx, cancel := context.WithCancel(ctx)
+	genCtx = toolwrap.WithBridgeHooks(genCtx, agentTools, call.SessionID, cancel, fatalTools)
 	watchCtx := genCtx // Capture the immutable generation context before later local reassignment.
 	var toolFlights turnstep.ToolFlightCount
 	stopObserved := make(chan error, 1)

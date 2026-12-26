@@ -157,11 +157,10 @@ export class ActionRow extends AntiHookComponent<IActionRowProps, IActionRowStat
    * @param text - the edited text
    */
   @bind
-  protected saveThinking(text: string): void {
+  protected async saveThinking(text: string): Promise<void> {
     const { item } = this.props;
     if (item.kind !== "thinking") return;
-    updateMessagePart(item.messageID ?? "", item.partIndex ?? -1, text);
-    this.setState({ editingThinking: false });
+    if (text && text !== item.text) await updateMessagePart(item.messageID ?? "", item.partIndex ?? -1, text);
   }
 
   /** Leaves thinking edit mode without saving. */

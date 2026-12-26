@@ -78,6 +78,10 @@ type WakeScheduleStore struct {
 	home          bool
 
 	route *route // nil: shared only
+
+	// treeID is set on per-tree copies made by visit, so a tree callback
+	// can key scheduler-local retry state by tree.
+	treeID string
 }
 
 // NewWakeScheduleStore wires the store onto an already-migrated DB handle.
@@ -106,13 +110,14 @@ func (s *WakeScheduleStore) ownsArgs() (workspaceRoot string, home int64) {
 // scheduled firing (UTC). For a loop, Every must be set; MaxRuns == 0 means
 // unbounded (Until still applies); Until == nil means unbounded.
 type CreateWakeScheduleParams struct {
-	Owner   string
-	Kind    WakeKind
-	Message string
-	RunAt   time.Time
-	Every   time.Duration
-	MaxRuns int
-	Until   *time.Time
+	Owner      string
+	Kind       WakeKind
+	Message    string
+	RunAt      time.Time
+	Every      time.Duration
+	MaxRuns    int
+	Until      *time.Time
+	AwaitTasks bool
 }
 
 // Validate enforces the contract limits; the schedule's own clock is the
@@ -185,8 +190,14 @@ func (s *WakeScheduleStore) insertSchedule(ctx context.Context, p CreateWakeSche
 	}
 
 	ts := now.Unix()
+	var id string
+	if p.AwaitTasks {
+		id = wakeAwaitTasksIDPrefix + uuid.NewString()
+	} else {
+		id = "wake_" + uuid.NewString()
+	}
 	row, err := q.InsertWakeSchedule(ctx, db.InsertWakeScheduleParams{
-		ID:             "wake_" + uuid.NewString(),
+		ID:             id,
 		OwnerSessionID: p.Owner,
 		Kind:           string(p.Kind),
 		Message:        p.Message,
@@ -288,12 +299,24 @@ func (s *WakeScheduleStore) cancelAll(ctx context.Context, owner string, now tim
 	return n, nil
 }
 
+// ClaimRetries is scheduler-local per-tree retry state: tree id -> the
+// earliest time that tree may be visited again. Never stored in the DB.
+type ClaimRetries map[string]time.Time
+
 // ClaimDue atomically leases up to limit due active schedules to leaseOwner
 // until now+leaseTTL and returns the claimed rows. The read, the per-row
 // lease CAS and the commit are one transaction (the writer connection holds
 // the write lock from BEGIN), so concurrent callers get disjoint sets
 // (SCHED-2); a row whose lease expired is claimable again.
 func (s *WakeScheduleStore) ClaimDue(ctx context.Context, leaseOwner string, now time.Time, limit int, leaseTTL time.Duration) ([]db.WakeSchedule, error) {
+	return s.ClaimDueWithRetry(ctx, leaseOwner, now, limit, leaseTTL, nil, 0)
+}
+
+// ClaimDueWithRetry is ClaimDue with scheduler-local per-tree retry: a tree
+// whose claim fails is skipped until retries[treeID], set to now+delay after
+// the attempted claim; a successful claim clears it. retries == nil (or
+// delay == 0) disables the gate.
+func (s *WakeScheduleStore) ClaimDueWithRetry(ctx context.Context, leaseOwner string, now time.Time, limit int, leaseTTL time.Duration, retries ClaimRetries, delay time.Duration) ([]db.WakeSchedule, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -302,17 +325,23 @@ func (s *WakeScheduleStore) ClaimDue(ctx context.Context, leaseOwner string, now
 		return nil, err
 	}
 	s.eachTree(ctx, func(ctx context.Context, t *WakeScheduleStore) error {
-		if len(claimed) >= limit {
+		if len(claimed) >= limit || now.Before(retries[t.treeID]) {
 			return nil
 		}
-		part, err := t.claimDue(ctx, leaseOwner, now, limit-len(claimed), leaseTTL)
+		part, treeErr := t.claimDue(ctx, leaseOwner, now, limit-len(claimed), leaseTTL)
+		if treeErr != nil && retries != nil {
+			retries[t.treeID] = now.Add(delay)
+		} else {
+			delete(retries, t.treeID)
+		}
 		for _, row := range part {
 			s.route.rows.Store(row.ID, row.OwnerSessionID)
 		}
 		claimed = append(claimed, part...)
-		return err
+		err = errors.Join(err, treeErr)
+		return nil
 	})
-	return claimed, nil
+	return claimed, err
 }
 
 func (s *WakeScheduleStore) claimDue(ctx context.Context, leaseOwner string, now time.Time, limit int, leaseTTL time.Duration) ([]db.WakeSchedule, error) {
@@ -395,12 +424,25 @@ func (s *WakeScheduleStore) recoverLeases(ctx context.Context, now time.Time) (i
 // ClaimDue, so a foreign workspace's due schedule can never move this
 // process's timer (that would wake it to an empty claim, forever).
 func (s *WakeScheduleStore) NextDue(ctx context.Context) (*time.Time, error) {
+	return s.NextDueWithRetry(ctx, nil)
+}
+
+// NextDueWithRetry is NextDue with scheduler-local per-tree retry: a tree's
+// due moment never lands before its retry gate, so the timer does not spin on
+// a tree that keeps failing.
+func (s *WakeScheduleStore) NextDueWithRetry(ctx context.Context, retries ClaimRetries) (*time.Time, error) {
 	next, err := s.nextDue(ctx)
 	if err != nil {
 		return nil, err
 	}
 	s.eachTree(ctx, func(ctx context.Context, t *WakeScheduleStore) error {
 		due, err := t.nextDue(ctx)
+		if due != nil && retries != nil {
+			if at, ok := retries[t.treeID]; ok && due.Before(at) {
+				clamped := at
+				due = &clamped
+			}
+		}
 		if due != nil && (next == nil || due.Before(*next)) {
 			next = due
 		}

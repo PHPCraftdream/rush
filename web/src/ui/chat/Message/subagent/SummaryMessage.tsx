@@ -73,10 +73,9 @@ export class SummaryMessage extends AntiHookComponent<ISummaryMessageProps, ISum
    * @param newText - the edited text
    */
   @bind
-  protected handleSave(newText: string): void {
+  protected async handleSave(newText: string): Promise<void> {
     const { message } = this.props;
-    if (newText && newText !== extractText(message.Parts)) updateMessageContent(message.ID, newText);
-    this.setState({ editing: false });
+    if (newText && newText !== extractText(message.Parts)) await updateMessageContent(message.ID, newText);
   }
 
   /** Renders the card header and the summary body. */
