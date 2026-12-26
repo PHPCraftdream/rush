@@ -550,6 +550,12 @@ func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config) {
 	}
 	cfg.Hooks = prev.Hooks
 	cfg.Permissions = prev.Permissions
+	if cfg.Options != nil && prev.Options != nil {
+		if !reflect.DeepEqual(cfg.Options.Network, prev.Options.Network) {
+			slog.Warn("Settings are locked: changed network settings are not applied; restart rush to apply them")
+		}
+		cfg.Options.Network = prev.Options.Network
+	}
 }
 
 // splitDocuments separates the documents outside the project from the project

@@ -90,11 +90,12 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 			return nil, err
 		}
 	}
-	if spec.Debug {
-		cfg.Options.Debug = true
-	}
 	if err := c.mergeWorkspace(spec); err != nil {
 		return nil, err
+	}
+	// After every file: the flag wins.
+	if spec.Debug {
+		cfg.Options.Debug = true
 	}
 	if spec.AfterWorkspace != nil {
 		if err := spec.AfterWorkspace(c); err != nil {
