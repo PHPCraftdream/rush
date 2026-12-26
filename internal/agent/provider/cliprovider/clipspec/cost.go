@@ -62,6 +62,23 @@ func BudgetStopFails(ctx context.Context) context.Context {
 	return context.WithValue(ctx, budgetStopFailsKey{}, true)
 }
 
+type failedCostKey struct{}
+
+// WithFailedCost receives the metadata of a run that reported money but ends
+// without a finish part.
+func WithFailedCost(ctx context.Context, sink func(fantasy.ProviderMetadata)) context.Context {
+	return context.WithValue(ctx, failedCostKey{}, sink)
+}
+
+// ReportFailed hands that run's cost to the sink; a no-op once Metadata has
+// built the finish part.
+func (r *RunUsage) ReportFailed(ctx context.Context) {
+	sink, ok := ctx.Value(failedCostKey{}).(func(fantasy.ProviderMetadata))
+	if ok && !r.finished && r.cost.turn(r.ResumedCost) != nil {
+		sink(r.Metadata())
+	}
+}
+
 // runCost collects claude's cost figures from one run's output lines.
 type runCost struct {
 	total      float64 // latest running total

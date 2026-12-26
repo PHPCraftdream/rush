@@ -101,15 +101,20 @@ func GetRgCmd(ctx context.Context, globPattern string) *exec.Cmd {
 	if name == "" {
 		return nil
 	}
-	args := []string{"--files", "--null"}
+	return BuildRgFilesCmd(ctx, name, globPattern)
+}
+
+// BuildRgFilesCmd assembles one rg file-listing invocation. --no-config keeps
+// RIPGREP_CONFIG_PATH from adding options such as --pre.
+func BuildRgFilesCmd(ctx context.Context, rgPath, globPattern string) *exec.Cmd {
+	args := []string{"--no-config", "--files", "--null"}
 	if globPattern != "" {
 		if !filepath.IsAbs(globPattern) && !strings.HasPrefix(globPattern, "/") {
 			globPattern = "/" + globPattern
 		}
 		args = append(args, "--glob", globPattern)
 	}
-	cmd := platform.Command(ctx, name, args...)
-	return cmd
+	return platform.Command(ctx, rgPath, args...)
 }
 
 func GetRgSearchCmd(ctx context.Context, pattern, path, include string, contextLines int) *exec.Cmd {
@@ -128,7 +133,8 @@ func GetRgSearchCmd(ctx context.Context, pattern, path, include string, contextL
 // messages alongside "match" messages.
 func BuildRgSearchCmd(ctx context.Context, rgPath, pattern, path, include string, contextLines int) *exec.Cmd {
 	// Use -n to show line numbers, -0 for null separation to handle Windows paths
-	args := []string{"--json", "-H", "-n", "-0", "-e", pattern}
+	// --no-config: see BuildRgFilesCmd.
+	args := []string{"--no-config", "--json", "-H", "-n", "-0", "-e", pattern}
 	if contextLines > 0 {
 		args = append(args, "-C", strconv.Itoa(contextLines))
 	}

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
@@ -249,13 +250,28 @@ func isServerEntry(path []string) bool {
 // isProcessField reports whether an MCP entry field decides what process runs,
 // or, under the consent gate, where the connection and its secrets go.
 func isProcessField(name string, strict bool) bool {
-	switch strings.ToLower(name) {
+	switch foldKey(name) {
 	case "type", "command", "args", "env":
 		return true
 	case "url", "headers":
 		return strict
 	}
 	return false
+}
+
+// foldKey maps name to the lower-case ASCII spelling encoding/json matches it
+// with (strings.EqualFold): U+017F is s, U+212A is k.
+func foldKey(name string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+		if 'A' <= least && least <= 'Z' {
+			return least + 'a' - 'A'
+		}
+		return least
+	}, name)
 }
 
 // isWorktreeHooks reports whether path is a list of worktree hook commands.
@@ -356,7 +372,7 @@ func isSubstitution(path []string, value string) bool {
 	if len(path) == 0 {
 		return false
 	}
-	top := strings.ToLower(path[0])
+	top := foldKey(path[0])
 	if top == "hooks" {
 		return strings.EqualFold(path[len(path)-1], "command")
 	}
@@ -366,7 +382,7 @@ func isSubstitution(path []string, value string) bool {
 	switch top {
 	case "providers", "mcp", "mcpservers":
 	case "options":
-		if len(path) < 2 || !slices.Contains([]string{"context_paths", "global_context_paths", "skills_paths"}, strings.ToLower(path[1])) {
+		if len(path) < 2 || !slices.Contains([]string{"context_paths", "global_context_paths", "skills_paths"}, foldKey(path[1])) {
 			return false
 		}
 	default:
@@ -393,7 +409,7 @@ func redirectsSecret(path []string, value string) bool {
 	if !strings.EqualFold(path[0], "providers") {
 		return false
 	}
-	switch strings.ToLower(path[2]) {
+	switch foldKey(path[2]) {
 	case "base_url", "type", "network":
 		return true
 	case "api_key", "extra_headers":

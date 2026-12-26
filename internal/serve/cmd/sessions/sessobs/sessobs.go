@@ -8,7 +8,7 @@
 // writer-init/migrate lock, no migration, no repair, no recovery sweep, and
 // no global heartbeat scan can ever block or modify the store. A missing,
 // incompatible or locked store is reported as unavailable; no data is ever
-// written. Read (one-shot: list, status) also creates no files beside a
+// written. Read (one-shot: list, status, why, last) also creates no files beside a
 // cleanly closed shared store; Open (long reads such as watch) may create
 // -wal and -shm beside a WAL database, as does a tree database either way.
 package sessobs

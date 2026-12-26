@@ -354,6 +354,9 @@ func RunSummarizeBody(deps SummarizeBodyDeps, ctx context.Context, sessionID str
 		return err
 	}
 
+	ctx = ChargeFailedRuns(ctx, summaryDepsPort{deps}, deps.Messages(), deps.Sessions(), smartModel, sessionID,
+		func() string { return summaryMessage.ID })
+
 	summaryPromptText := deps.BuildSummaryPrompt(currentSession.Todos)
 	var persist summaryPersist
 	var discardRetryContent bool

@@ -310,9 +310,9 @@ func RunWithOptions(ctx context.Context, name string, record Record, options Opt
 	// checkout is carried separately only to the child process cwd.
 	requestedCheckout := record.Checkout
 	record.Checkout, _ = os.Getwd()
-	waitCtx, cancel := context.WithTimeout(ctx, options.Wait)
-	h, err := Acquire(waitCtx, name, record, options.Wait)
-	cancel()
+	// Acquire bounds the wait itself, after its first attempt. A deadline on
+	// ctx would count the setup too and give up on a free lock on a slow disk.
+	h, err := Acquire(ctx, name, record, options.Wait)
 	if err != nil {
 		return 1, err
 	}

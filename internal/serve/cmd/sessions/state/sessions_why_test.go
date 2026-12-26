@@ -12,7 +12,6 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/procinfo"
-	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdtest"
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
@@ -437,7 +436,7 @@ func TestExplainSessionStatus_StatFailureIsFailOpenInTurn(t *testing.T) {
 // both streams AND the RunE error.
 func runWhyCmdE2E(t *testing.T, cwd, dataDir string, args ...string) (string, string, error) {
 	t.Helper()
-	cmd := NewSessionsWhyCmd(cmdkit.SetupApp)
+	cmd := NewSessionsWhyCmd()
 	ensureRootFlagStandIns(cmd, dataDir)
 	if f := cmd.Flags().Lookup("cwd"); f == nil {
 		cmd.Flags().StringP("cwd", "c", "", "")
@@ -477,4 +476,22 @@ func TestSessionsWhyFallback_NotFoundNamesStores(t *testing.T) {
 	require.Contains(t, msg, ".rush/agent-dbs/wt-a/.rush")
 	require.Contains(t, msg, "searched stores")
 	require.NotContains(t, msg, mainRoot, "store labels must stay relative")
+}
+
+// Revert-check: `immutable := false` in sessobs.ReadStable.
+func TestSessionsWhy_CleanStoresGetNoNewFiles(t *testing.T) {
+	mainRoot, mainData, isoData := fallbackStoresEnv(t)
+	seedStoreSessionRow(t, mainData, "sess-selected-1", "selected store row")
+	seedStoreSessionRow(t, isoData, "sess-iso-why-1", "isolated store row")
+	cmdtest.CloseStoreCleanly(t, mainData)
+	cmdtest.CloseStoreCleanly(t, isoData)
+	// isoData lives under mainData, so one listing covers both.
+	before := cmdtest.FileNames(t, mainData)
+
+	for _, id := range []string{"sess-selected-1", "sess-iso-why-1"} {
+		stdout, _, err := runWhyCmdE2E(t, mainRoot, mainData, id)
+		require.NoError(t, err)
+		require.Contains(t, stdout, "status:")
+		require.Equal(t, before, cmdtest.FileNames(t, mainData), "why %s", id)
+	}
 }
