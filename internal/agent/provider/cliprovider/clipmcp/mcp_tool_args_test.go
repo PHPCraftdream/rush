@@ -2,6 +2,8 @@ package clipmcp
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"charm.land/fantasy"
@@ -32,6 +34,27 @@ type stubProxy struct{ tools []ExternalMCPTool }
 func (p stubProxy) ListTools() []ExternalMCPTool { return p.tools }
 func (stubProxy) CallTool(context.Context, string, string, string) (fantasy.ToolResponse, error) {
 	return fantasy.ToolResponse{}, nil
+}
+
+// An MCP server picks its tool names; none may carry cmd.exe syntax.
+func TestRushMCPToolArgsNeutraliseToolNames(t *testing.T) {
+	args := rushMCPToolArgs(nil, stubProxy{tools: []ExternalMCPTool{{ServerName: "gh", Name: `a"&calc %X%`}}})
+	require.Contains(t, flagValue(t, args, "--allowedTools"), "mcp__rush__gh__a__calc__X_")
+}
+
+// A project-supplied ID that is not a plain name is replaced.
+func TestMCPIDRejectsShellSyntax(t *testing.T) {
+	for file, read := range map[string]func(string) (string, error){
+		"qwen-mcp-id": QwenMCPID, "gemini-mcp-id": GeminiMCPID,
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".rush", file)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("a&calc"), 0o600))
+		id, err := read(dir)
+		require.NoError(t, err)
+		require.Regexp(t, `^rush-[0-9a-f]{8}$`, id)
+	}
 }
 
 // Under --dangerously-skip-permissions, --allowedTools blocks nothing: the

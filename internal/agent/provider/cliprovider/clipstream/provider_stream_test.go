@@ -212,10 +212,10 @@ func TestStreamKeepsCLIRunningAToolAfterResult(t *testing.T) {
 
 func TestPromptStdinSelectionForMultilinePrompt(t *testing.T) {
 	spec := CLISpec{Binary: "claude"}
-	if !usePromptStdin(spec, false, "<system>\nsystem</system>\n\nUser: ping") {
+	if !usePromptStdin(spec, "claude", false, "<system>\nsystem</system>\n\nUser: ping") {
 		t.Fatal("multiline prompt must use stdin even when PTY is available")
 	}
-	if usePromptStdin(spec, false, "User: ping") {
+	if usePromptStdin(spec, "claude", false, "User: ping") {
 		t.Fatal("single-line short prompt should remain eligible for argv")
 	}
 }
