@@ -122,7 +122,7 @@ func TestEditFlowApplyEditToRawUniformCRLFFile(t *testing.T) {
 // CRLF for matching, apply the remaining op, and restore the seed's
 // own endings in the file it actually creates.
 func TestProcessMultiEditWithCreationRestoresSeedEndings(t *testing.T) {
-	dir := t.TempDir()
+	dir := longTempDir(t)
 	path := filepath.Join(dir, "created.txt")
 
 	editCtx := EditContext{
@@ -176,7 +176,7 @@ func TestFSWriteLinesDeleteDuplicateLinesIndependently(t *testing.T) {
 		{"second", 2, "same\r\ntail\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := longTempDir(t)
 			path := filepath.Join(dir, "dups.txt")
 			require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
 
@@ -213,7 +213,7 @@ func TestFSWriteLinesDeleteDuplicateLinesIndependently(t *testing.T) {
 // Deleting both duplicates in one batch (non-overlapping ranges) keeps
 // the tail's LF and emits no stray endings.
 func TestFSWriteLinesDeleteBothDuplicatesOneWrite(t *testing.T) {
-	dir := t.TempDir()
+	dir := longTempDir(t)
 	path := filepath.Join(dir, "dups.txt")
 	require.NoError(t, os.WriteFile(path, []byte("same\r\nsame\ntail\n"), 0o600))
 
@@ -250,7 +250,7 @@ func TestFSWriteLinesDeleteBothDuplicatesOneWrite(t *testing.T) {
 // Deleting one duplicate and inserting it again elsewhere changes only line
 // endings; it must still reach the disk.
 func TestFSWriteLinesWritesAnEndingOnlyChange(t *testing.T) {
-	dir := t.TempDir()
+	dir := longTempDir(t)
 	path := filepath.Join(dir, "endings.txt")
 	require.NoError(t, os.WriteFile(path, []byte("same\r\nsame\ntail\n"), 0o600))
 	scope, err := permission.BuildFolderScope(permission.FolderScopeSpec{
