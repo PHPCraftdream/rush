@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: `lock_wrap` captured output is now bounded, including on a timed-out wait, so a runaway command can no longer flood the result.
+
+- Fixed: oversized MCP tool text and media are saved to artifacts instead of being inlined into the conversation.
+
+- Fixed: git paths with quoted spaces or non-ASCII characters are decoded in `changed_files` and the reviewer diff block, and files the run left untracked now appear in the reviewer diff, still bounded by the path and size caps.
+
 - Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
 
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
