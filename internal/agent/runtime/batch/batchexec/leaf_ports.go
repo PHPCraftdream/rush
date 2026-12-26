@@ -47,6 +47,16 @@ type ExecutionOwnerKey struct {
 	BindingID string
 	// RegistryID names the construction this owner needs.
 	RegistryID string
+	// Root is the owning batch root of the launch (batchmeta.OutputRoot of
+	// the node id); the host adapter prefers that root's ledger owner at
+	// acquire and falls back to Session.
+	Root jobbatch.ID
+	// Session is the leaf payload's validated owning session (admission
+	// OwnerPayloads proves it equals the submit/add owner). It keeps the
+	// execution owner attributable even when the launch starts before the
+	// root lease registration or the root has no capability owner at all
+	// (owner-only CLI roots, imported/continuation roots).
+	Session string
 }
 
 // LeafPorts carries the host (package agent) capabilities the leaf

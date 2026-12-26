@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: final answers no longer wait for batch executions from other sessions.
+
 - Fixed: final answers no longer wait for other sessions’ CLI streams. Wake scheduling retries failed tree writes with a pause, skips expired loops, and preserves reminders that look like `await_tasks` messages.
 
 - Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.

@@ -20,21 +20,16 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 	sessionfacade "github.com/PHPCraftdream/rush/internal/session"
-	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
-// fakeHoldSource implements BatchRootHoldSource over canned keys, lease
-// ledger entries and per-root owners.
+// fakeHoldSource implements BatchRootHoldSource over canned owner keys, each
+// carrying its owning session.
 type fakeHoldSource struct {
-	keys            []BatchRootHoldOwnerKey
-	leaseRoots      map[jobbatch.ID]struct{}
-	owners          map[jobbatch.ID]string
-	ownerKeysCalls  int
-	leaseRootsCalls int
-	ownerForRootIDs []jobbatch.ID
+	keys           []BatchRootHoldOwnerKey
+	ownerKeysCalls int
 }
 
 func (f *fakeHoldSource) OwnerKeys(kinds ...BatchRootHoldOwnerKind) []BatchRootHoldOwnerKey {
@@ -51,26 +46,12 @@ func (f *fakeHoldSource) OwnerKeys(kinds ...BatchRootHoldOwnerKind) []BatchRootH
 	return out
 }
 
-func (f *fakeHoldSource) LeaseRoots() map[jobbatch.ID]struct{} {
-	f.leaseRootsCalls++
-	return f.leaseRoots
-}
-
-func (f *fakeHoldSource) OwnerForRoot(root jobbatch.ID) string {
-	f.ownerForRootIDs = append(f.ownerForRootIDs, root)
-	return f.owners[root]
-}
-
 func TestFinalizationBatchRootHoldsCountsOnlyOwnedRoots(t *testing.T) {
-	source := &fakeHoldSource{
-		keys: []BatchRootHoldOwnerKey{
-			{Kind: BatchRootHoldOwnerRoot, Instance: "root-1"},
-			{Kind: BatchRootHoldOwnerRoot, Instance: "root-2"},
-			{Kind: BatchRootHoldOwnerRoot, Instance: "root-3"},
-		},
-		leaseRoots: map[jobbatch.ID]struct{}{"root-1": {}, "root-2": {}, "root-3": {}},
-		owners:     map[jobbatch.ID]string{"root-1": "s1", "root-2": "s2", "root-3": "s1"},
-	}
+	source := &fakeHoldSource{keys: []BatchRootHoldOwnerKey{
+		{Kind: BatchRootHoldOwnerRoot, Instance: "root-1", Session: "s1"},
+		{Kind: BatchRootHoldOwnerRoot, Instance: "root-2", Session: "s2"},
+		{Kind: BatchRootHoldOwnerRoot, Instance: "root-3", Session: "s1"},
+	}}
 	count, err := NewFinalizationBatchRootHoldsProviderFromSource(source)(context.Background(), "s1")
 	if err != nil {
 		t.Fatalf("count: %v", err)
@@ -78,30 +59,27 @@ func TestFinalizationBatchRootHoldsCountsOnlyOwnedRoots(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("s1 owns root-1 and root-3: got %d, want 2", count)
 	}
-	if source.ownerKeysCalls != 1 || source.leaseRootsCalls != 1 || len(source.ownerForRootIDs) != 3 {
-		t.Fatalf("port calls = (keys %d, ledger %d, owners %v), want (1, 1, 3 reads)",
-			source.ownerKeysCalls, source.leaseRootsCalls, source.ownerForRootIDs)
+	if source.ownerKeysCalls != 1 {
+		t.Fatalf("one snapshot answers: got %d", source.ownerKeysCalls)
 	}
 }
 
-func TestFinalizationBatchRootHoldsConservativeExecutionOverCount(t *testing.T) {
-	source := &fakeHoldSource{
-		keys: []BatchRootHoldOwnerKey{
-			{Kind: BatchRootHoldOwnerExecution, Instance: "exec-other-owner"},
-		},
-		leaseRoots: map[jobbatch.ID]struct{}{},
-		owners:     map[jobbatch.ID]string{},
+func TestFinalizationBatchRootHoldsAttributesExecutionsBySession(t *testing.T) {
+	attributed := &fakeHoldSource{keys: []BatchRootHoldOwnerKey{
+		{Kind: BatchRootHoldOwnerExecution, Instance: "exec-s2", Session: "s2"}, {Kind: BatchRootHoldOwnerExecution, Instance: "exec-s1", Session: "s1"},
+	}}
+	for _, owner := range []string{"s1", "s2"} {
+		count, err := NewFinalizationBatchRootHoldsProviderFromSource(attributed)(context.Background(), owner)
+		if err != nil || count != 1 {
+			t.Fatalf("%s must count only its own execution: got (%d, %v)", owner, count, err)
+		}
 	}
-	// One live execution of ANY owner counts as a hold of the queried owner.
-	count, err := NewFinalizationBatchRootHoldsProviderFromSource(source)(context.Background(), "s1")
-	if err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("execution hold must over-count: got %d, want 1", count)
-	}
-	if source.ownerKeysCalls != 1 || source.leaseRootsCalls != 1 || len(source.ownerForRootIDs) != 0 {
-		t.Fatalf("execution over-count must not attribute roots: %+v", source)
+	unattributed := &fakeHoldSource{keys: []BatchRootHoldOwnerKey{
+		{Kind: BatchRootHoldOwnerExecution, Instance: "exec-s1"},
+	}}
+	count, err := NewFinalizationBatchRootHoldsProviderFromSource(unattributed)(context.Background(), "s1")
+	if count != 0 || !errors.Is(err, FinalizationHoldsUnattributableError()) {
+		t.Fatalf("unattributed execution: got (%d, %v), want (0, unattributable)", count, err)
 	}
 }
 
@@ -115,12 +93,12 @@ func TestFinalizationBatchRootHoldsEmptyObservationsAreZero(t *testing.T) {
 	}
 	// An empty owner deterministically means zero owned holds, even live.
 	live := &fakeHoldSource{keys: []BatchRootHoldOwnerKey{
-		{Kind: BatchRootHoldOwnerRoot, Instance: "root-1"},
-	}, leaseRoots: map[jobbatch.ID]struct{}{"root-1": {}}, owners: map[jobbatch.ID]string{"root-1": "s1"}}
+		{Kind: BatchRootHoldOwnerRoot, Instance: "root-1", Session: "s1"},
+	}}
 	if count, err := NewFinalizationBatchRootHoldsProviderFromSource(live)(context.Background(), ""); err != nil || count != 0 {
 		t.Fatalf("empty owner session: got (%d, %v), want (0, nil)", count, err)
 	}
-	if live.ownerKeysCalls != 0 || live.leaseRootsCalls != 0 || len(live.ownerForRootIDs) != 0 {
+	if live.ownerKeysCalls != 0 {
 		t.Fatalf("empty owner must not observe the registries: %+v", live)
 	}
 }
@@ -176,37 +154,11 @@ func TestFinalizationTrackedProcessHoldsProviderContract(t *testing.T) {
 	}
 }
 
-func TestFinalizationBatchRootHoldsFailClosedOnMissingLedger(t *testing.T) {
-	// A live root-kind owner unknown to the lease ledger is uncomputable.
-	orphan := &fakeHoldSource{
-		keys:       []BatchRootHoldOwnerKey{{Kind: BatchRootHoldOwnerRoot, Instance: "root-x"}},
-		leaseRoots: map[jobbatch.ID]struct{}{},
-		owners:     map[jobbatch.ID]string{},
-	}
+func TestFinalizationBatchRootHoldsFailClosedOnUnattributedRoot(t *testing.T) {
+	orphan := &fakeHoldSource{keys: []BatchRootHoldOwnerKey{{Kind: BatchRootHoldOwnerRoot, Instance: "root-x"}}}
 	count, err := NewFinalizationBatchRootHoldsProviderFromSource(orphan)(context.Background(), "s1")
-	if count != 0 || err == nil {
-		t.Fatalf("root outside the ledger: got (%d, %v), want (0, error)", count, err)
-	}
-	if !errors.Is(err, FinalizationHoldsUnattributableError()) {
-		t.Fatalf("error must be unattributable sentinel: %v", err)
-	}
-	if orphan.ownerKeysCalls != 1 || orphan.leaseRootsCalls != 1 || len(orphan.ownerForRootIDs) != 0 {
-		t.Fatalf("orphan must stop before attribution: %+v", orphan)
-	}
-	forgetful := &fakeHoldSource{
-		keys:       []BatchRootHoldOwnerKey{{Kind: BatchRootHoldOwnerRoot, Instance: "root-y"}},
-		leaseRoots: map[jobbatch.ID]struct{}{"root-y": {}},
-		owners:     map[jobbatch.ID]string{},
-	}
-	count, err = NewFinalizationBatchRootHoldsProviderFromSource(forgetful)(context.Background(), "s1")
-	if count != 0 || err == nil {
-		t.Fatalf("owner not recorded: got (%d, %v), want (0, error)", count, err)
-	}
-	if !errors.Is(err, FinalizationHoldsUnattributableError()) {
-		t.Fatalf("error must be unattributable sentinel: %v", err)
-	}
-	if forgetful.ownerKeysCalls != 1 || forgetful.leaseRootsCalls != 1 || len(forgetful.ownerForRootIDs) != 1 {
-		t.Fatalf("forgetful ledger must reach the owner read once: %+v", forgetful)
+	if count != 0 || !errors.Is(err, FinalizationHoldsUnattributableError()) {
+		t.Fatalf("root with no session: got (%d, %v), want (0, unattributable)", count, err)
 	}
 }
 
@@ -218,7 +170,7 @@ func TestFinalizationBatchRootHoldsHonoursCancelledContext(t *testing.T) {
 	if count != 0 || err == nil {
 		t.Fatalf("cancelled ctx: got (%d, %v), want (0, error)", count, err)
 	}
-	if cancelled.ownerKeysCalls != 0 || cancelled.leaseRootsCalls != 0 || len(cancelled.ownerForRootIDs) != 0 {
+	if cancelled.ownerKeysCalls != 0 {
 		t.Fatalf("cancelled ctx must not observe the registries: %+v", cancelled)
 	}
 }
