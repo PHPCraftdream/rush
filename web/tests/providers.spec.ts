@@ -76,7 +76,8 @@ test("MCP server removal stays confirmed until correlated request succeeds", asy
   });
   await openMoreMenu(page);
   await page.getByTestId("header-mcp-button").click();
-  await expect(page.getByText("local-tools", { exact: true })).toBeVisible({ timeout: 3000 });
+  const listed = page.getByLabel("MCP servers").getByText("local-tools", { exact: true });
+  await expect(listed).toBeVisible({ timeout: 3000 });
   await page.getByTitle("Remove server").click();
   await page.getByRole("button", { name: "Yes", exact: true }).click();
   const request = await waitForWSSend(page, "remove_mcp_server");
