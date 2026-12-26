@@ -16,18 +16,44 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
     def test_publish_loop_skips_existing_packages_and_fails_closed(self):
         workflow = (ROOT / ".github/workflows/publish-fork-npm.yml").read_text()
         publish = workflow.split('- name: Publish to npm', 1)[1]
-        self.assertIn('for d in staging/rush-* staging/rush; do', publish)
+        self.assertIn('for pkg in $PACKAGES; do', publish)
         self.assertIn('PACKAGE="${PACKAGE_NAME}@${VERSION}"', publish)
         self.assertIn('npm view "$PACKAGE" version --json', publish)
         self.assertIn('Skipping already-published ${PACKAGE}', publish)
         self.assertIn('continue', publish)
-        self.assertIn('npm publish "./$d" $FLAGS', publish)
+        self.assertIn('npm publish "./dist/$pkg.tgz" --ignore-scripts $FLAGS', publish)
         self.assertIn('DRY_RUN: ${{ github.event_name != \'push\' }}', publish)
         self.assertIn('Dry-run packaging already-published ${PACKAGE}', publish)
         self.assertIn('FLAGS="$FLAGS --dry-run"', publish)
         self.assertRegex(publish, r'E404\|404 Not Found\|is not in this registry')
         self.assertIn('not a not-found response', publish)
         self.assertNotIn('already exists in the npm registry', publish)
+
+    def test_publisher_is_isolated_from_build_job(self):
+        workflow = (ROOT / ".github/workflows/publish-fork-npm.yml").read_text()
+        build, publisher = workflow.split("\n  publish-npm:\n", 1)
+        self.assertIn("  publish:\n", build)
+        self.assertNotIn("secrets.NPM_TOKEN", build)
+        self.assertIn("package-manager-cache: false", build)
+        go_step = build.split("uses: actions/setup-go@", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("\n          cache: false", go_step)
+        self.assertNotIn("actions/cache", workflow)
+        self.assertIn("npm pack --ignore-scripts", build)
+        self.assertIn("upload-artifact", build)
+
+        self.assertIn("needs: publish", publisher)
+        self.assertIn("download-artifact", publisher)
+        publish_step = publisher.split("- name: Publish to npm", 1)[1]
+        integrity = publisher.split("- name: Publish to npm", 1)[0]
+        self.assertIn("cmp - SHA256SUMS", integrity)
+        self.assertIn('has("publishConfig")', integrity)
+        self.assertNotIn("actions/checkout", publisher)
+        self.assertNotIn("setup-go", publisher)
+        self.assertNotIn("pnpm", publisher)
+        self.assertNotIn("go build", publisher)
+        self.assertEqual(workflow.count("secrets.NPM_TOKEN"), 1)
+        step_head = publish_step.split("run:", 1)[0]
+        self.assertIn("github.event_name == 'push'", step_head)
 
     def test_prerelease_with_build_metadata_does_not_use_latest(self):
         workflow = (ROOT / ".github/workflows/publish-fork-npm.yml").read_text()

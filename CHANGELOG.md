@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: npm releases now require completed CI checks, build without shared caches, verify pnpm integrity and publish in a separate job.
+
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
 
 - Security: a `PreToolUse` deny hook could be bypassed with a repeated or differently cased JSON key; such tool input is now refused.

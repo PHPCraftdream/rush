@@ -128,10 +128,12 @@ jobs:
           key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-test-ubuntu-${{ github.sha }}
           restore-keys: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-test-ubuntu-
       - name: resolve plan selection into the former build workflow's named groups
+        env:
+          LINUX_PACKAGES: ${{ inputs.linux_packages }}
         run: |
           set -euo pipefail
           mkdir -p "$GROUP_DIR"
-          python3 - "$GROUP_DIR" "${{ inputs.linux_packages }}" <<'PY'
+          python3 - "$GROUP_DIR" "$LINUX_PACKAGES" <<'PY'
           import os, sys
           outdir, pkgs = sys.argv[1], sys.argv[2].split()
           groups = [
@@ -389,10 +391,12 @@ jobs:
           key: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ matrix.part }}-${{ github.sha }}
           restore-keys: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-race-ubuntu-${{ matrix.part }}-
       - name: resolve race selection into the former build workflow's race groups
+        env:
+          RACE_PACKAGES: ${{ inputs.race_packages }}
         run: |
           set -euo pipefail
           mkdir -p "$GROUP_DIR"
-          python3 - "$GROUP_DIR" "${{ inputs.race_packages }}" "${{ matrix.part }}" <<'PY'
+          python3 - "$GROUP_DIR" "$RACE_PACKAGES" "${{ matrix.part }}" <<'PY'
           import os, sys
           outdir, pkgs, part = sys.argv[1], sys.argv[2].split(), sys.argv[3]
           slow = ("github.com/PHPCraftdream/rush/internal/app", "github.com/PHPCraftdream/rush/internal/config")
@@ -496,10 +500,12 @@ jobs:
           restore-keys: go-build-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ runner.arch }}-test-native-
       - name: resolve plan selection into the former build workflow's named groups
         shell: bash
+        env:
+          DARWIN_PACKAGES: ${{ inputs.darwin_packages }}
         run: |
           set -euo pipefail
           mkdir -p "$GROUP_DIR"
-          pkgs="${{ inputs.darwin_packages }}"
+          pkgs="$DARWIN_PACKAGES"
           python3 - "$GROUP_DIR" "$pkgs" <<'PY'
           import os, sys
           outdir, pkgs = sys.argv[1], sys.argv[2].split()
