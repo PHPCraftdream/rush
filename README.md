@@ -964,7 +964,10 @@ Resuming in that case queues a new run behind the held ask. See
   always refresh). Caches the Catwalk/Hyper provider catalog locally
   so `rush models show` and similar read-only commands skip the
   ~3-second HTTP round-trip when the on-disk cache is fresher than
-  the TTL.
+  the TTL. The network fetch itself only happens when you opt in
+  with `RUSH_PROVIDER_NETWORK_UPDATE=1` (see [Provider
+  Auto-Updates](#provider-auto-updates)); otherwise Rush serves the
+  embedded release catalog or the on-disk cache.
 - **`RUSH_COLOR_SCHEME`** — `light` \| `dark` \| `auto` (default
   `auto`). Forces the CLI help/error color palette onto a light or
   dark background, working around unreliable terminal light/dark
@@ -1583,18 +1586,25 @@ provider such as Anthropic, OpenAI, Groq, OpenRouter, or Vercel AI Gateway,
 then set it in the environment (see the table below) or in the provider
 settings of the web UI, and start Rush.
 
-A `.env` file in the current directory is loaded too; a variable already set in
-the environment wins. Because that file belongs to the repository you are in,
-Rush ignores, and names on stderr, the variables in it that choose
-configuration locations or the network path (in any letter case): `RUSH_*`,
-`CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`,
-`APPDATA`, `LOCALAPPDATA`, `*_PROXY`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` and
-`NODE_TLS_REJECT_UNAUTHORIZED`. Set those in your shell or system environment.
+A `.env` file in the current directory is loaded, but only for Rush's own
+lookups: configuration, provider credentials and `$VAR` expansion in resolved
+config values. The values never enter Rush's process environment, and no child
+process inherits them: the inheritance allow list for `.env` values is empty. This includes CLI provider models, hooks, the agent's
+shell and its tools, `rg`/`git`, and MCP servers. Variables already set in your
+shell or system environment keep flowing to children as before; Rush does not
+withhold those. To hand a `.env` value to a child, name it explicitly: in a
+config `$VAR` reference (shell-style expansion in `command`, `args`, `env`,
+`headers`, `url`, provider settings), or in an MCP server's `env` mapping,
+for example `"env": {"GITHUB_TOKEN": "$GITHUB_TOKEN"}`.
 
-Stdio MCP servers are third-party programs, so they do not inherit the variables
-that came from `.env`. To pass one on, name it in the server's `env`, for
-example `"env": {"GITHUB_TOKEN": "$GITHUB_TOKEN"}`. CLI providers, hooks and
-shell commands still get the whole environment.
+Because that file belongs to the repository you are in, Rush refuses, and
+names on stderr, the variables in it that choose configuration locations or
+the network path, or that make programs run code: `RUSH_*`, `CRUSH_GLOBAL_*`,
+`XDG_*`, `*_PROXY`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS`,
+`NODE_TLS_REJECT_UNAUTHORIZED`, `RIPGREP_CONFIG_PATH`, `GIT_*`, `PATH`, shell
+start-up and interpreter hook variables (`BASH_ENV`, `NODE_OPTIONS`,
+`PYTHON*`, and similar), and more. Set those in your shell or system
+environment.
 
 That said, you can also set environment variables for preferred providers.
 Rows tagged `(catalog)` are supplied by fetched provider-catalog data
@@ -2008,7 +2018,11 @@ are not gated.
 
 A project's `.env` never sets variables that choose configuration locations or
 the network path, or that make `git`, a shell, Node, Python, the dynamic loader
-and similar programs run code; Rush prints the names it ignored.
+and similar programs run code; Rush prints the names it refused. Its other
+values are also not passed to child processes (CLI provider models, hooks, the
+shell, `rg`/`git`, MCP servers): they reach a child only through an explicit
+`$VAR` reference or an MCP server's `env` mapping. Variables from your shell
+or system environment are unaffected.
 
 ```ktav
 mcp: {
@@ -2680,16 +2694,23 @@ Environment variables for diagnosis and limits:
 
 ## Provider Auto-Updates
 
-By default, Rush automatically checks for the latest and greatest list of
+Rush can fetch the latest list of
 providers and models from [Catwalk](https://github.com/charmbracelet/catwalk),
-the open source Rush provider database. This means that when new providers and
-models are available, or when model metadata changes, Rush automatically
-updates your local configuration.
+the open source Rush provider database, and model metadata from Hyper. This
+download is **off by default**: without opting in, Rush serves the providers
+bundled at its release (or the on-disk cache left by a previous opt-in run).
+To let Rush check Catwalk and Hyper at start-up, set
+`RUSH_PROVIDER_NETWORK_UPDATE=1` in your real shell or system environment
+(a repository `.env` cannot enable it). Any configured disable switch still
+wins: with `disable_provider_auto_update` set (see below), no network fetch
+happens even with the environment opt-in. Providers built into the release
+keep their release endpoints and credential variable names regardless of what
+downloaded catalog data says.
 
 ### Disabling automatic provider updates
 
 For those with restricted internet access, or those who prefer to work in
-air-gapped environments, this might not be want you want, and this feature can
+air-gapped environments, this might not be what you want, and this feature can
 be disabled.
 
 To disable automatic provider updates, set `disable_provider_auto_update` into
