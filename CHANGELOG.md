@@ -21,6 +21,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Security: npm releases now require completed CI checks, build without shared caches, verify pnpm integrity and publish in a separate job.
 
+- CLI: `rush run` ignores an open, zero-byte stdin pipe after 3 seconds when args or `--prompt-file` provide a prompt, warning on stderr and in envelope warnings; without a prompt it exits 1. After input starts, it reads through EOF within `--timeout` or the default total cap. Loop-detector warnings are non-fatal. Session fork prints its ID; watch succeeds regardless of failure, `rush wait` reports status, kill refuses ambiguous lock names, and sessions list shows ended-session errors.
+
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
 
 - Security: a `PreToolUse` deny hook could be bypassed with a repeated or differently cased JSON key; such tool input is now refused.
