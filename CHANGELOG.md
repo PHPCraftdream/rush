@@ -12,6 +12,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Changed: Child processes no longer inherit repository `.env` values (an empty inheritance allow list, including CLI provider models, the shell, `rg`/`git`, hooks and MCP servers), and provider catalog downloads are opt-in via `RUSH_PROVIDER_NETWORK_UPDATE=1`. Rush pins built-in provider connection settings. Rush shows nonsecret MCP settings in `rush trust`, and masks secrets in MCP diagnostics.
 
+- Fixed: final answers no longer wait for other sessions’ CLI streams. Wake scheduling retries failed tree writes with a pause, skips expired loops, and preserves reminders that look like `await_tasks` messages.
+
 - Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
 
 

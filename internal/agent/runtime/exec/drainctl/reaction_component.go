@@ -20,7 +20,6 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
@@ -410,7 +409,7 @@ func (w *ReactionComponent) CLIScope(ctx context.Context, sessionID string) (CLI
 	// other wake=0 settlements, a deferred debt), so it holds nothing alone.
 	if !workOpen && !pending {
 		once = slices.DeleteFunc(once, func(row db.WakeSchedule) bool {
-			return strings.HasPrefix(row.Message, sessionwake.AwaitTasksMaxWaitPrefix)
+			return sessionwake.IsAwaitTasksTimer(row.ID)
 		})
 	}
 	for _, row := range once {
