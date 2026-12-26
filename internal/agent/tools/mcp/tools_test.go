@@ -228,8 +228,16 @@ func TestConvertStructuredTextStreamsCompanion(t *testing.T) {
 	require.Contains(t, res.Content, "hello")
 	require.Contains(t, streamed.String(), "[admitted isError=false]")
 	require.Contains(t, streamed.String(), `"answer":42`, "structured companion not streamed")
-	require.Less(t, len(res.Content), 400_000)
 	require.Contains(t, res.Content, `"answer":42`)
+
+	// The model gets what admission returns, never the raw payload beside it.
+	bounded := textadmission.WithTextAdmission(context.Background(), func(_ context.Context, render func(io.Writer) error, _ bool) (string, error) {
+		return "[bounded]", render(io.Discard)
+	})
+	res, err = convertToolResult(bounded, result)
+	require.NoError(t, err)
+	require.Contains(t, res.Content, "[bounded]")
+	require.Less(t, len(res.Content), 1000)
 }
 
 // Regression: mixed media results keep small media and stream the companion
