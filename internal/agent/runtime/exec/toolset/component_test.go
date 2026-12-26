@@ -80,10 +80,10 @@ func (a *fakeSessionAgent) ReleaseExclusive(sessionID string, epoch uint64, canc
 func (a *fakeSessionAgent) RunWithReservedOwnership(ctx context.Context, call agentcall.SessionAgentCall, epoch uint64, cancel context.CancelFunc, onHandoff func()) (*fantasy.AgentResult, error) {
 	return nil, nil
 }
-func (a *fakeSessionAgent) SetModels(smart agentcall.Model, fast agentcall.Model)           {}
-func (a *fakeSessionAgent) SetTools(toolsSet []fantasy.AgentTool)                           { a.toolsSet = toolsSet }
-func (a *fakeSessionAgent) SetTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {}
-func (a *fakeSessionAgent) Model() agentcall.Model                                          { return agentcall.Model{} }
+func (a *fakeSessionAgent) SetModels(smart agentcall.Model, fast agentcall.Model) {}
+func (a *fakeSessionAgent) SetTools(toolsSet []fantasy.AgentTool)                 { a.toolsSet = toolsSet }
+
+func (a *fakeSessionAgent) Model() agentcall.Model { return agentcall.Model{} }
 
 // fakeComponentHost implements the full toolset.Host over inert fakes.
 type fakeComponentHost struct {

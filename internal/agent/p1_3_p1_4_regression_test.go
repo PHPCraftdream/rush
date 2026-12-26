@@ -310,9 +310,6 @@ func (m *modelCallSpyAgent) RunSessionAgentCall(ctx context.Context, call Sessio
 
 func (m *modelCallSpyAgent) SetSystemPromptPrefix(prefix string) {}
 
-func (m *modelCallSpyAgent) SetTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-}
-
 func (m *modelCallSpyAgent) SystemPrompt() string {
 	return ""
 }
