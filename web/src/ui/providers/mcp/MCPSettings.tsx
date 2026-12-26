@@ -4,7 +4,7 @@ import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import { mcpCarburetor } from "../../../state/config/mcp";
 import type { IMcpState } from "../../../state/config/McpCarburetor";
-import { ws, wsRequest } from "../../../backend";
+import { wsRequest } from "../../../backend";
 import { X, Plus } from "lucide-react";
 import type { MCPServerInfo } from "../../../domain/types";
 import { MCPForm } from "./MCPForm";
@@ -112,8 +112,8 @@ export class MCPSettings extends AntiHookComponent<IMCPSettingsProps, IMCPSettin
    * @param name - the server name
    */
   @bind
-  protected removeServer(name: string): void {
-    ws.send("remove_mcp_server", { name });
+  protected removeServer(name: string): Promise<void> {
+    return wsRequest("remove_mcp_server", { name }).then(() => undefined);
   }
 
   /**

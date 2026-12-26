@@ -73,6 +73,36 @@ function attachmentsOf(msg: { payload?: unknown }): { fileName: string; mimeType
 
 // ── Idle path (control — was already correct) ──────────────────────────────
 
+test("file picker retains readable attachments when another file read fails", async ({ page }) => {
+  await openSession(page, "att-partial", "Attach Partial");
+  await page.evaluate(() => {
+    const original = FileReader.prototype.readAsArrayBuffer;
+    FileReader.prototype.readAsArrayBuffer = function (blob: Blob) {
+      if ((blob as File).name === "bad.png") {
+        this.dispatchEvent(new ProgressEvent("error"));
+        return;
+      }
+      return original.call(this, blob);
+    };
+  });
+  await page.locator('input[type="file"]').setInputFiles([
+    { name: "good.png", mimeType: "image/png", buffer: Buffer.from("good") },
+    { name: "bad.png", mimeType: "image/png", buffer: Buffer.from("bad") },
+  ]);
+  await expect(page.getByText("good.png")).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("bad.png");
+  await expect(page.locator('input[type="file"]')).toHaveValue("");
+});
+
+test("Enter while IME composition is active does not send", async ({ page }) => {
+  await openSession(page, "att-ime", "Attach IME");
+  const textarea = page.getByTestId("chat-input-textarea");
+  await textarea.fill("composing text");
+  await textarea.dispatchEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, isComposing: true });
+  expect(await page.evaluate(() => (((window as unknown) as Record<string, unknown>)["__wsSent"] as { type: string }[]).filter((frame) => frame.type === "send_message").length)).toBe(0);
+  await expect(textarea).toHaveValue("composing text");
+});
+
 test("idle send carries attachments in the send_message frame (control)", async ({ page }) => {
   await openSession(page, "att-idle", "Attach Idle");
   await dropFile(page, "screenshot.png", "hello");

@@ -13,7 +13,7 @@ export interface IUpdateInfo {
 /** Transient banners: "update available" and the last agent error. */
 export interface INoticesState {
   updateAvailable: IUpdateInfo | null;
-  agentError: string | null;
+  agentErrors: Record<string, string>;
 }
 
 /**
@@ -32,8 +32,9 @@ const writeUpdateAvailable = (draft: INoticesState, info: IUpdateInfo | null): v
  * @param draft - state to change
  * @param message - the error text, or null to dismiss
  */
-const writeAgentError = (draft: INoticesState, message: string | null): void => {
-  draft.agentError = message;
+const writeAgentError = (draft: INoticesState, sessionID: string, message: string | null): void => {
+  if (message === null) delete draft.agentErrors[sessionID];
+  else draft.agentErrors[sessionID] = message;
 };
 
 /** Holds the banners shown over the chat: update notice and agent error. */
@@ -52,12 +53,12 @@ export class NoticesCarburetor extends Carburetor<INoticesState> {
    *
    * @param message - the error text
    */
-  public setAgentError(message: string): void {
-    this.update(writeAgentError, message);
+  public setAgentError(message: string, sessionID = ""): void {
+    this.update(writeAgentError, sessionID, message);
   }
 
-  /** Dismisses the agent error banner. */
-  public clearAgentError(): void {
-    this.update(writeAgentError, null);
+  /** Dismisses one session's error. */
+  public clearAgentError(sessionID = ""): void {
+    this.update(writeAgentError, sessionID, null);
   }
 }

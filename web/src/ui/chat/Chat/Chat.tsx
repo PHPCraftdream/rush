@@ -45,6 +45,8 @@ interface IChatConfirm {
 /** Local state of the chat pane. */
 interface IChatState {
   confirm: IChatConfirm | null;
+  confirmError: string | null;
+  confirmBusy: boolean;
 }
 
 /**
@@ -89,21 +91,19 @@ const messageID = (m: { ID: string }): string => m.ID;
  *
  * @param action - what the operator accepted
  */
-const runConfirmAction = (action: ConfirmAction): void => {
+const runConfirmAction = (action: ConfirmAction): Promise<void> => {
   if (action.type === "deleteOne") {
-    deleteMessage(action.id);
-    clearSelection();
+    return deleteMessage(action.id).then(clearSelection);
   } else if (action.type === "deleteMany") {
-    deleteMessages(action.ids);
-    clearSelection();
-  } else {
-    rerunFromMessage(action.id);
+    return deleteMessages(action.ids).then(clearSelection);
   }
+  rerunFromMessage(action.id);
+  return Promise.resolve();
 };
 
 /** The chat pane: transcript, queue, selection bar, live-work panel, toolbar and composer. */
 export class Chat extends AntiHookComponent<{}, IChatState> {
-  public state: IChatState = { confirm: null };
+  public state: IChatState = { confirm: null, confirmError: null, confirmBusy: false };
 
   // Detached, structurally shared views: children get plain snapshots that keep their identity while unchanged.
   private readonly messagesView = this.connectSelection(messagesCarburetor, selectMessages);
@@ -229,21 +229,28 @@ export class Chat extends AntiHookComponent<{}, IChatState> {
   @bind
   protected acceptConfirm(): void {
     const { confirm } = this.state;
-    if (confirm) runConfirmAction(confirm.action);
-    this.setState({ confirm: null });
+    if (!confirm) return;
+    void runConfirmAction(confirm.action).then(() => {
+      this.setState({ confirm: null, confirmError: null, confirmBusy: false });
+    }).catch((error: unknown) => {
+      this.setState({ confirmError: error instanceof Error ? error.message : "Request refused", confirmBusy: false });
+    });
+    this.setState({ confirmBusy: true, confirmError: null });
   }
 
   /** Closes the dialog without acting. */
   @bind
   protected closeConfirm(): void {
-    this.setState({ confirm: null });
+    this.setState({ confirm: null, confirmError: null, confirmBusy: false });
   }
 
   /** Renders the pane. */
   public render() {
     const { confirm } = this.state;
     const { activeSessionID } = this.useCarburetor(sessionsCarburetor);
-    const { agentError } = this.useCarburetor(noticesCarburetor);
+    const { agentErrors } = this.useCarburetor(noticesCarburetor);
+    const shownAgentError = agentErrors[activeSessionID ?? ""] ?? agentErrors[""] ?? null;
+    const errorSessionID = agentErrors[activeSessionID ?? ""] ? (activeSessionID ?? "") : "";
     const { busySessions } = this.useCarburetor(busyCarburetor);
     const selectedIDs = new Set(this.useCarburetor(selectionCarburetor).selectedMessageIDs);
     const jobCompletions = this.useComputed(asyncJobCompletions);
@@ -257,10 +264,10 @@ export class Chat extends AntiHookComponent<{}, IChatState> {
 
     return (
       <div className="flex-1 flex flex-col overflow-hidden relative bg-canvas">
-        <ChatScroller sessionID={activeSessionID} messages={messages} isBusy={isBusy} agentError={agentError}>
+        <ChatScroller sessionID={activeSessionID} messages={messages} isBusy={isBusy} agentError={shownAgentError}>
           {!activeSessionID ? (
             <EmptyState noSession />
-          ) : messages.length === 0 && !agentError ? (
+          ) : messages.length === 0 && !shownAgentError ? (
             <EmptyState noSession={false} />
           ) : (
             <TranscriptList
@@ -276,7 +283,7 @@ export class Chat extends AntiHookComponent<{}, IChatState> {
               onSelectBelow={this.handleSelectBelow}
             />
           )}
-          {agentError && <AgentErrorBanner message={agentError} />}
+          {shownAgentError && <AgentErrorBanner message={shownAgentError} sessionID={errorSessionID} />}
           {isBusy && <BusyIndicator sessionID={activeSessionID} />}
         </ChatScroller>
 
@@ -302,6 +309,8 @@ export class Chat extends AntiHookComponent<{}, IChatState> {
             variant={confirm.variant}
             onConfirm={this.acceptConfirm}
             onCancel={this.closeConfirm}
+            error={this.state.confirmError}
+            busy={this.state.confirmBusy}
           />
         )}
       </div>

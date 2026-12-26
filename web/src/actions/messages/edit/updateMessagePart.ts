@@ -1,4 +1,4 @@
-import { ws } from "../../../backend/ws/client";
+import { wsRequest } from "../../../backend";
 import { messagesCarburetor } from "../../../state/transcript/messages";
 
 /**
@@ -8,8 +8,8 @@ import { messagesCarburetor } from "../../../state/transcript/messages";
  * @param partIndex - part index
  * @param content - the new content
  */
-export function updateMessagePart(messageID: string, partIndex: number, content: string): void {
+export async function updateMessagePart(messageID: string, partIndex: number, content: string): Promise<void> {
   const sessionID = messagesCarburetor.sessionIDOf(messageID);
-  if (!sessionID) return;
-  ws.send("update_message_part", { sessionID, messageID, partIndex, content });
+  if (!sessionID) throw new Error("Unable to save: message session is unavailable");
+  await wsRequest("update_message_part", { sessionID, messageID, partIndex, content });
 }

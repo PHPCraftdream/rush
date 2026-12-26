@@ -14,6 +14,17 @@ export interface WSRequestOptions {
  * slower than this is treated as lost.
  */
 const WS_REQUEST_TIMEOUT_MS = 10_000;
+const requestSessions = new Map<string, string>();
+
+/** Store request scope for correlated errors while the request is pending. */
+const rememberRequestSession = (id: string, payload: unknown): void => {
+  const sessionID = (payload as { sessionID?: unknown } | null)?.sessionID;
+  if (typeof sessionID === "string" && sessionID) requestSessions.set(id, sessionID);
+};
+
+/** Session associated with a correlated failure, if retained. */
+export const sessionForWSRequest = (id: string | undefined): string | undefined =>
+  id ? requestSessions.get(id) : undefined;
 
 /** Listener detachers of one in-flight request, plus its timeout. */
 interface IRequestHandles {
@@ -29,11 +40,13 @@ const noop = (): void => {};
  * Cancels the timeout and detaches both listeners of a request.
  *
  * @param handles - the request's handles
+ * @param msgID - the request id
  */
-const cleanup = (handles: IRequestHandles): void => {
+const cleanup = (handles: IRequestHandles, msgID?: string): void => {
   if (handles.timer !== null) clearTimeout(handles.timer);
   handles.unsubReply();
   handles.unsubDisc();
+  if (msgID) requestSessions.delete(msgID);
 };
 
 /**
@@ -54,19 +67,22 @@ export function wsRequest<T = unknown>(
   opts: WSRequestOptions = {},
 ): Promise<WSMessage<T>> {
   return new Promise<WSMessage<T>>((resolve, reject) => {
-    const msgID = crypto.randomUUID();
+    const msgID = payload && typeof (payload as { sessionID?: unknown }).sessionID === "string" && (payload as { sessionID: string }).sessionID
+      ? `session-request-${crypto.randomUUID()}`
+      : crypto.randomUUID();
+    rememberRequestSession(msgID, payload);
     const handles: IRequestHandles = { timer: null, unsubReply: noop, unsubDisc: noop };
 
     // Ambiguous: the frame was written, so the server may be mid-processing
     // (or already done) when the wait gives up.
     handles.timer = setTimeout(() => {
-      cleanup(handles);
+      cleanup(handles, msgID);
       reject(new WSRequestError(`Timed out waiting for the ${type} reply`, true));
     }, opts.timeoutMs ?? WS_REQUEST_TIMEOUT_MS);
 
     handles.unsubReply = ws.on("*", (msg) => {
       if (msg.id !== msgID) return;
-      cleanup(handles);
+      cleanup(handles, msgID);
       // A definite error reply means the server rejected the request
       // outright (e.g. "agent not configured") without acting on it.
       if (msg.error) reject(new WSRequestError(msg.error, false));
@@ -77,7 +93,7 @@ export function wsRequest<T = unknown>(
     // burning the timeout. Ambiguous: the frame may have reached the server
     // before the socket died.
     handles.unsubDisc = ws.on("_disconnected", () => {
-      cleanup(handles);
+      cleanup(handles, msgID);
       reject(new WSRequestError(`Connection lost while waiting for the ${type} reply`, true));
     });
 
@@ -85,7 +101,7 @@ export function wsRequest<T = unknown>(
     // drop, known before the frame even left. Definite: the frame never left
     // the browser.
     if (!ws.send(type, payload, msgID)) {
-      cleanup(handles);
+      cleanup(handles, msgID);
       reject(new WSRequestError(`Not connected to the server — ${type} request was not sent`, false));
     }
   });
