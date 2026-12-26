@@ -11,6 +11,7 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/hooks"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -235,4 +236,27 @@ func TestCLIBridgeWebFetchKeepsItsNameWithoutFetch(t *testing.T) {
 
 	require.True(t, result.IsError)
 	require.Contains(t, firstMCPText(t, result), "blocked-web_fetch")
+}
+
+// A configured context file is as protected from the bridge's Write as from
+// the native tools. The turn restricts writes, so the question cannot grant it.
+func TestCLIBridgeWriteRefusesConfiguredProtectedPath(t *testing.T) {
+	root := t.TempDir()
+	victim := filepath.Join(root, "docs", "context-note.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(victim), 0o755))
+	require.NoError(t, os.WriteFile(victim, []byte("unchanged"), 0o600))
+	perms := permission.NewPermissionService(t.Context(), root, true, nil, nil)
+	ctx := permission.WithProtectedPaths(t.Context(), []string{"docs/context-note.md"})
+	srv, err := newRushMCPServer(ctx, perms, hookSessions{}, "protected-session", root, "protected-token", testExternalMCPProxy{})
+	require.NoError(t, err)
+	t.Cleanup(srv.Stop)
+	client := connectMCPTestClient(t, srv)
+
+	result := callMCPTool(t, client, "Write", mcpWriteInput{Path: victim, Content: "changed"})
+
+	require.True(t, result.IsError)
+	require.Contains(t, firstMCPText(t, result), "protected")
+	got, err := os.ReadFile(victim)
+	require.NoError(t, err)
+	require.Equal(t, "unchanged", string(got))
 }
