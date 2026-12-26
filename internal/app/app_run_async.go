@@ -245,6 +245,9 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		reviewBasis:          captureReviewBasis(env, ctx, overrides.ModelRole, prompt, started),
 		changedFiles:         review.CaptureChangedFilesBaseline(ctx, env.Config.WorkingDir(), nil),
 	}
+	if overrides.StdinWarning != "" {
+		l.tot.extraWarnings = append(l.tot.extraWarnings, overrides.StdinWarning)
+	}
 	// Doc sec.3.4: this loop IS the external driver for its session -- claimed
 	// (durably, so no other process starts a reaction turn for it) as soon as
 	// the session id resolves, released on every exit on a context detached

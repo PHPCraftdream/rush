@@ -78,7 +78,7 @@ JSON OUTPUT. --json emits ONE JSON array on stdout (never NDJSON, one
 line, one element per finished session, in argument order). Each
 element is an object with exactly these keys:
   session_id   the resolved session id
-  state        the shared status word: "done", "crashed", "driver died",
+  state        the shared status word: "done", "error", "crashed", "driver died",
                "paused: provider peak hours", "at rest", or a recorded
                ended_reason verbatim when this binary does not know it
   exit_reason  the envelope's exit_reason field ("unknown" for a

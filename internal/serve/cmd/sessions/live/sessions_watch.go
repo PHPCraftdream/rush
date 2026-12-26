@@ -58,8 +58,11 @@ that batch work finished.
 A terminal assistant finish such as end_turn finishes a turn, not
 necessarily the session or a batch task. Watch is a session monitor; its
 summary reports the reason watch used to stop monitoring and does not
-independently confirm termination of every related process or task. Use
-"rush batch show <root-id>" to inspect a batch tree.
+independently confirm termination of every related process or task. Watch
+exits successfully (exit code 0) even when the session ends with a failure;
+use "rush wait <session-id> --json" and inspect each exit_reason. The wait
+exit code reports whether the wait condition was met, not session success.
+Use "rush batch show <root-id>" to inspect a batch tree.
 
 On exit a summary block is printed: id, title, end reason, duration,
 tokens (prompt + completion) and cost (with budget if one was set).
