@@ -150,6 +150,8 @@ Use `rush lock <password>` to protect global settings (non-interactive callers s
 
 When a command reports an unrecognized or legacy settings lock, it names the settings file that holds it: remove the `sync_rev` entry from that file by hand, then run `rush lock` again.
 
+While settings are locked, a reload of the settings file defers direct user/project edits to the entire options block — not just providers and MCP servers — until the next restart. This includes keys such as `disabled_tools` and `disable_auto_summarize`: edit them with the lock removed, or restart rush to pick them up. Without a lock, changes apply as before.
+
 ## <a id="execution-model"></a>Execution model for shell commands
 
 Hooks and the agent's shell tool execute through Rush's built-in

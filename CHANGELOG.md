@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Changed: with settings protection active, a locked reload now defers direct user/project edits to the entire options block (e.g. `disabled_tools`, `disable_auto_summarize`) until restart, alongside providers and MCP servers; behavior without a lock is unchanged.
+
 - Changed: Child processes no longer inherit repository `.env` values (an empty inheritance allow list, including CLI provider models, the shell, `rg`/`git`, hooks and MCP servers), and provider catalog downloads are opt-in via `RUSH_PROVIDER_NETWORK_UPDATE=1`. Rush pins built-in provider connection settings. Rush shows nonsecret MCP settings in `rush trust`, and masks secrets in MCP diagnostics.
 
 - Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
