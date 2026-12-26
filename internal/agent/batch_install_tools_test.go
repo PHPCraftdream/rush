@@ -19,6 +19,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
+	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -544,4 +545,20 @@ func TestBatchInstallWireRootSeams(t *testing.T) {
 	require.Equal(t, installwire.ErrIngressDeps, err)
 	_, err = NewBatchWorkIngressWithDiskBindings(nil, NewBatchLeafRegistryStore(), nil)
 	require.Equal(t, installwire.ErrIngressDeps, err)
+}
+
+// A custom role of a direct `agent` call needs the config snapshot of the
+// build: without it the call ended the whole run.
+func TestBatchWorkToolBuildCarriesRoleConfig(t *testing.T) {
+	bind := &batchCoordinatorBinding{ingress: &fakeBatchIngress{}, diskBindings: NewDiskProviderRegistry()}
+	cfg := &config.Config{}
+
+	built, err := newBatchWorkToolBuildForContext(WithParentRoleConfigSnapshot(context.Background(), cfg),
+		bind, batchTestTools("agent"), newBuildResourceScope(), false)
+
+	require.NoError(t, err)
+	require.Len(t, built.Tools, 1)
+	armed, ok := built.Tools[0].(*toolwrap.BatchIngressTool)
+	require.True(t, ok)
+	require.Same(t, cfg, armed.Inv.(batchInvocationSpec).inv.roleConfig)
 }

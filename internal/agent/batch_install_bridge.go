@@ -265,7 +265,13 @@ func newBatchWorkToolBuildForContext(ctx context.Context, bind *batchCoordinator
 		NoWindow: func() bool { return inlineWindowDisabledFor(bind) },
 		Arm: func(tool fantasy.AgentTool, leaves *toolwrap.PolicyLeafRegistry, role *session.RoleContract, template installwire.WorkToolTemplate, deferred bool) fantasy.AgentTool {
 			wall, idle := bind.coord.resolveBackgroundJobTimeouts(ctx)
+			// A custom role of a direct `agent` call resolves against this.
+			roleCfg, ok := parentRoleConfigFrom(ctx)
+			if !ok && bind.coord != nil && bind.coord.cfg != nil {
+				roleCfg, _ = bind.coord.cfg.Snapshot()
+			}
 			inv := BatchInvocation{
+				roleConfig:                      roleCfg,
 				RegistryID:                      template.RegistryID,
 				Origin:                          "coordinator",
 				Delivery:                        batchDeliveryChoice{Mode: batchDeliverySync},
