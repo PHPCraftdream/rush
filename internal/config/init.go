@@ -610,7 +610,9 @@ func PendingProjectCommands(workingDir, dataDir string) ([]ProjectCommand, error
 
 // IsWorktreeHookCommand matches the worktree hooks among project commands.
 func IsWorktreeHookCommand(c ProjectCommand) bool {
-	return strings.HasPrefix(strings.ToLower(c.Field), "options.worktree.")
+	// EqualFold, as encoding/json matches field names.
+	parts := strings.SplitN(c.Field, ".", 3)
+	return len(parts) == 3 && strings.EqualFold(parts[0], "options") && strings.EqualFold(parts[1], "worktree")
 }
 
 // CheckProjectConsent refuses with a ProjectConsentError when a pending
