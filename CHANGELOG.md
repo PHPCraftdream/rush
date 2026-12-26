@@ -10,6 +10,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
 
+- Security: a `PreToolUse` deny hook could be bypassed with a repeated or differently cased JSON key; such tool input is now refused.
+
 - Removed: dead coordinator setters, unused SQL queries and the never-initialised telemetry package; the always-empty `x-rush-id` request header is gone.
 
 - Security: the project consent screen matches config key names the way the JSON decoder does, so a spelling such as `hookſ` or `argſ` no longer runs a project's commands without `rush trust`.
