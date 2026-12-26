@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -222,4 +223,85 @@ func TestIsGitIgnored(t *testing.T) {
 
 	_, err = IsIgnored(ctx, t.TempDir(), filepath.Join(root, "x"))
 	require.Error(t, err)
+}
+
+func TestCommandArgvFSMonitorAndHooks(t *testing.T) {
+	for _, args := range [][]string{
+		{"status"},
+		{"diff"},
+		{"log"},
+		{"show", "HEAD"},
+		{"blame", "README.md"},
+		{"rev-parse", "--show-toplevel"},
+		{"worktree", "list"},
+		{"add", "."},
+		{"commit", "-m", "message"},
+		{"merge", "branch"},
+		{"push"},
+		{"worktree", "add", "../other"},
+	} {
+		cmd := Command(t.Context(), ".", args...)
+		joined := strings.Join(cmd.Args, " ")
+		require.Contains(t, joined, "core.fsmonitor=false", "%v", args)
+		inspection := args[0] == "status" || args[0] == "diff" || args[0] == "log" || args[0] == "show" || args[0] == "blame" || args[0] == "rev-parse" || (args[0] == "worktree" && args[1] == "list")
+		if inspection {
+			require.Contains(t, joined, "core.hooksPath", "%v", args)
+		} else {
+			require.NotContains(t, joined, "core.hooksPath", "%v", args)
+		}
+	}
+}
+
+func TestStatusDisablesConfiguredFSMonitorHelper(t *testing.T) {
+	root := testRepo(t, "main")
+	testGit(t, root, "config", "core.fsmonitor", "./monitor")
+	marker := filepath.Join(root, "monitor-ran")
+	monitor := "#!/bin/sh\ntouch monitor-ran\n"
+	require.NoError(t, os.WriteFile(filepath.Join(root, "monitor"), []byte(monitor), 0o755))
+	testGit(t, root, "status", "--short")
+	require.NoFileExists(t, marker)
+	testGit(t, root, "-c", "core.fsmonitor=./monitor", "status", "--short")
+	require.NoFileExists(t, marker)
+	unguarded := platform.Command(t.Context(), "git", "status", "--short")
+	unguarded.Dir = root
+	require.NoError(t, unguarded.Run())
+	require.FileExists(t, marker)
+}
+
+func TestStripHookEnvGuardsDirectGitCommands(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		cmd     *exec.Cmd
+		guarded bool
+	}{
+		{"git status", platform.Command(ctx, "git", "status"), true},
+		{"git.exe push", platform.Command(ctx, "git.exe", "push"), true},
+		{"gh status", platform.Command(ctx, "gh", "status"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			StripHookEnv(tc.cmd)
+			args := tc.cmd.Args
+			if tc.guarded {
+				require.Contains(t, args, "--no-pager")
+				require.Contains(t, args, "core.fsmonitor=false")
+				if strings.HasSuffix(strings.ToLower(tc.name), "status") {
+					require.Contains(t, args, "core.hooksPath=/dev/null")
+				} else {
+					require.NotContains(t, args, "core.hooksPath=/dev/null")
+				}
+			} else {
+				require.NotContains(t, args, "--no-pager")
+				require.NotContains(t, args, "core.fsmonitor=false")
+				require.NotContains(t, args, "core.hooksPath=/dev/null")
+			}
+		})
+	}
+
+	diff := platform.Command(ctx, "git", "-c", "core.quotepath=off", "diff")
+	StripHookEnv(diff)
+	require.Contains(t, diff.Args, "core.quotepath=off")
+	require.Contains(t, diff.Args, "core.hooksPath=/dev/null")
+	require.Contains(t, diff.Args, "--no-ext-diff")
+	require.Contains(t, diff.Args, "--no-textconv")
 }

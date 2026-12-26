@@ -1,6 +1,9 @@
 package permission
 
 import (
+	"context"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -230,14 +233,12 @@ func TestRunGate_CanBeDisarmed(t *testing.T) {
 	armed, _ := BuildRunAllowlist(RunAllowlistSpec{Restrict: true})
 	svc.SetRunAllowlist(armed)
 
-	// First deny to confirm armed.
 	got, _ := svc.Request(t.Context(), CreatePermissionRequest{
 		SessionID: "run-session", ToolName: "bash", Action: "execute", Path: "/tmp",
 		Params: fakeBashParams{Command: "rm -rf /"},
 	})
 	require.False(t, got)
 
-	// Disarm => legacy auto-approve restored.
 	inert, _ := BuildRunAllowlist(RunAllowlistSpec{Restrict: false})
 	svc.SetRunAllowlist(inert)
 	got, err := svc.Request(t.Context(), CreatePermissionRequest{
@@ -246,4 +247,149 @@ func TestRunGate_CanBeDisarmed(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, got, "disarmed gate restores auto-approve")
+}
+
+func TestGuardConfigWriteSkipsConfigCallbackForNetworkPath(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("UNC paths are Windows-specific")
+	}
+
+	calls := 0
+	svc := NewPermissionService(t.Context(), t.TempDir(), false, nil, nil, WithConfigFiles(func(path string) bool {
+		calls++
+		return filepath.Base(path) == "config.toml"
+	}))
+	guard := svc.(ContextConfigWriteGuard)
+
+	err := guard.GuardConfigWriteContext(t.Context(), "sid", true, `\\server\share\config.toml`, "call")
+	require.NoError(t, err)
+	assert.Zero(t, calls, "network paths must not reach the config-file callback")
+
+	err = guard.GuardConfigWriteContext(t.Context(), "sid", true, "config.toml", "call")
+	require.Error(t, err)
+	assert.Equal(t, 1, calls, "ordinary local config paths remain classified")
+
+	err = guard.GuardConfigWriteContext(t.Context(), "sid", true, `\\server\share\rush.ktav`, "call")
+	require.Error(t, err)
+	assert.Equal(t, 1, calls, "protected network config basenames must be denied without callback")
+}
+
+func TestGuardConfigWriteProtectedPaths(t *testing.T) {
+	root := t.TempDir()
+	svc := NewPermissionService(t.Context(), root, false, nil, nil)
+	guard := svc.(ContextConfigWriteGuard)
+
+	paths := []string{
+		".git",
+		filepath.Join(".git", "config"),
+		filepath.Join(".git", "nested", "config"),
+		"api-tokens.json",
+		"api-tokens.ktav",
+		"api-tokens.state",
+		filepath.Join(".rush", "state", "session.json"),
+	}
+	for _, path := range paths {
+		t.Run(filepath.ToSlash(path), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			err := guard.GuardConfigWriteContext(ctx, "sid", false, path, "call")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "refused")
+			assert.NotErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
+func TestGuardConfigWriteAskedPathsNeverAutoApproveOrScope(t *testing.T) {
+	root := t.TempDir()
+	svc := NewPermissionService(t.Context(), root, false, nil, nil)
+	guard := svc.(ContextConfigWriteGuard)
+	svc.AutoApproveSession("sid")
+	paths := []string{
+		filepath.Join(".claude", "settings.json"),
+		filepath.Join(".githooks", "pre-commit"),
+		filepath.Join(".agents", "skills", "sample", "SKILL.md"),
+		"AGENTS.md",
+		"CLAUDE.md",
+	}
+	for _, path := range paths {
+		t.Run("auto/"+filepath.ToSlash(path), func(t *testing.T) {
+			err := guard.GuardConfigWriteContext(t.Context(), "sid", false, path, "call")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "refused")
+		})
+		t.Run("scoped/"+filepath.ToSlash(path), func(t *testing.T) {
+			err := guard.GuardConfigWriteContext(t.Context(), "manual", true, path, "call")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "refused")
+		})
+	}
+}
+
+func TestGuardConfigWriteOrdinaryInternalFileAllowed(t *testing.T) {
+	root := t.TempDir()
+	svc := NewPermissionService(t.Context(), root, false, nil, nil)
+	guard := svc.(ContextConfigWriteGuard)
+	err := guard.GuardConfigWriteContext(t.Context(), "sid", false, filepath.Join("internal", "agent", "prompt", "skills", "code.go"), "call")
+	require.NoError(t, err)
+}
+
+func TestGuardConfigWriteRequiresFreshInteractiveApproval(t *testing.T) {
+	root := t.TempDir()
+	svc := NewPermissionService(t.Context(), root, false, nil, nil)
+	guard := svc.(ContextConfigWriteGuard)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	requests := svc.Subscribe(ctx)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- guard.GuardConfigWriteContext(ctx, "sid", false, "AGENTS.md", "call")
+	}()
+
+	var request PermissionRequest
+	select {
+	case ev := <-requests:
+		request = ev.Payload
+	case <-ctx.Done():
+		t.Fatalf("fresh permission request was not published: %v", ctx.Err())
+	}
+	require.Equal(t, "write", request.ToolName)
+	require.Equal(t, "write", request.Action)
+	require.Equal(t, "AGENTS.md", request.Path)
+	svc.Grant(request)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatalf("guard did not finish after approval: %v", ctx.Err())
+	}
+}
+
+func TestGuardConfigWriteFreshInteractiveDenial(t *testing.T) {
+	root := t.TempDir()
+	svc := NewPermissionService(t.Context(), root, false, nil, nil)
+	guard := svc.(ContextConfigWriteGuard)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	requests := svc.Subscribe(ctx)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- guard.GuardConfigWriteContext(ctx, "sid", false, "CLAUDE.md", "call")
+	}()
+
+	select {
+	case ev := <-requests:
+		svc.Deny(ev.Payload)
+	case <-ctx.Done():
+		t.Fatalf("fresh permission request was not published: %v", ctx.Err())
+	}
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refused")
+	case <-ctx.Done():
+		t.Fatalf("guard did not finish after denial: %v", ctx.Err())
+	}
 }

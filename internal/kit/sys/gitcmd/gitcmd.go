@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
@@ -17,6 +18,17 @@ import (
 var hookEnvVars = map[string]bool{
 	"GIT_DIR": true, "GIT_WORK_TREE": true,
 	"GIT_COMMON_DIR": true, "GIT_INDEX_FILE": true,
+}
+
+var commandFlags = []string{"--no-pager", "-c", "core.fsmonitor=false"}
+
+var inspectionCommands = map[string]bool{
+	"status": true, "diff": true, "log": true, "show": true, "blame": true,
+	"rev-parse": true, "ls-files": true, "show-ref": true,
+	"cat-file": true, "check-ignore": true, "rev-list": true, "merge-base": true,
+	"ls-tree": true, "for-each-ref": true, "describe": true, "diff-tree": true,
+	"symbolic-ref": true,
+	"shortlog":     true, "grep": true, "diff-index": true, "ls-remote": true,
 }
 
 // WithoutHookEnv returns env without the git variables hooks export.
@@ -31,11 +43,80 @@ func WithoutHookEnv(env []string) []string {
 	return filtered
 }
 
+func commandIndex(args []string) int {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-c" || arg == "-C" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+func guardedArgs(args []string) []string {
+	index := commandIndex(args)
+	if index < 0 {
+		return append(append([]string{}, args...), commandFlags...)
+	}
+	out := append([]string{}, args[:index]...)
+	out = append(out, commandFlags...)
+	if inspectionCommands[args[index]] {
+		out = append(out, "-c", "core.hooksPath=/dev/null")
+	}
+	if args[index] == "worktree" && len(args) > index+1 && args[index+1] == "list" {
+		out = append(out, "-c", "core.hooksPath=/dev/null")
+	}
+	if args[index] == "stash" && len(args) > index+1 && args[index+1] == "list" {
+		out = append(out, "-c", "core.hooksPath=/dev/null")
+	}
+	if args[index] == "remote" && (len(args) == index+1 || (len(args) > index+2 && args[index+1] == "get-url")) {
+		out = append(out, "-c", "core.hooksPath=/dev/null")
+	}
+	if args[index] == "branch" && safeBranchInspection(args[index+1:]) {
+		out = append(out, "-c", "core.hooksPath=/dev/null")
+	}
+	out = append(out, args[index])
+	switch args[index] {
+	case "diff", "log", "show":
+		out = append(out, "--no-ext-diff", "--no-textconv")
+	case "blame":
+		out = append(out, "--no-textconv")
+	}
+	return append(out, args[index+1:]...)
+}
+
+func safeBranchInspection(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	for _, arg := range args {
+		if arg == "--show-current" || arg == "--list" || arg == "-l" ||
+			arg == "-a" || arg == "-r" || arg == "-v" || arg == "-vv" ||
+			arg == "--all" || arg == "--contains" || strings.HasPrefix(arg, "--format=") ||
+			arg == "--format" {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // StripHookEnv gives cmd the process environment without the hook
 // variables: rush is often launched from a git hook, and a stale GIT_DIR
 // would redirect the call to another repository.
 func StripHookEnv(cmd *exec.Cmd) {
 	cmd.Env = WithoutHookEnv(os.Environ())
+	if len(cmd.Args) > 0 {
+		base := filepath.Base(cmd.Args[0])
+		if strings.EqualFold(base, "git") || strings.EqualFold(base, "git.exe") {
+			cmd.Args = append([]string{cmd.Args[0]}, guardedArgs(cmd.Args[1:])...)
+		}
+	}
 }
 
 // Command builds `git <args>` rooted in dir with the hook variables stripped.

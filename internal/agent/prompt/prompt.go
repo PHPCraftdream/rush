@@ -15,7 +15,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/prompt/skills"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
-	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 )
 
 // OrchestratorRuleMarker is the literal heading of rule 7, the block
@@ -294,56 +293,49 @@ func isGitRepo(dir string) bool {
 }
 
 func getGitStatus(ctx context.Context, dir string) (string, error) {
-	sh := shell.NewShell(&shell.Options{
-		WorkingDir: dir,
-		// A calling git hook must not redirect the status to its repository.
-		Env: gitcmd.WithoutHookEnv(os.Environ()),
-	})
-	branch, err := getGitBranch(ctx, sh)
+	branch, err := getGitBranch(ctx, dir)
 	if err != nil {
 		return "", err
 	}
-	status, err := getGitStatusSummary(ctx, sh)
+	status, err := getGitStatusSummary(ctx, dir)
 	if err != nil {
 		return "", err
 	}
-	commits, err := getGitRecentCommits(ctx, sh)
+	commits, err := getGitRecentCommits(ctx, dir)
 	if err != nil {
 		return "", err
 	}
 	return branch + status + commits, nil
 }
 
-func getGitBranch(ctx context.Context, sh *shell.Shell) (string, error) {
-	out, _, err := sh.Exec(ctx, "git branch --show-current 2>/dev/null")
-	if err != nil {
-		return "", nil
-	}
-	out = strings.TrimSpace(out)
-	if out == "" {
+func getGitBranch(ctx context.Context, dir string) (string, error) {
+	out, err := gitcmd.In(ctx, dir, "branch", "--show-current")
+	if err != nil || out == "" {
 		return "", nil
 	}
 	return fmt.Sprintf("Current branch: %s\n", out), nil
 }
 
-func getGitStatusSummary(ctx context.Context, sh *shell.Shell) (string, error) {
-	out, _, err := sh.Exec(ctx, "git status --short 2>/dev/null | head -20")
+func getGitStatusSummary(ctx context.Context, dir string) (string, error) {
+	out, err := gitcmd.In(ctx, dir, "--no-optional-locks", "status", "--short")
 	if err != nil {
 		return "", nil
 	}
-	out = strings.TrimSpace(out)
+	lines := strings.Split(out, "\n")
+	if len(lines) > 20 {
+		out = strings.Join(lines[:20], "\n")
+	}
 	if out == "" {
 		return "Status: clean\n", nil
 	}
 	return fmt.Sprintf("Status:\n%s\n", out), nil
 }
 
-func getGitRecentCommits(ctx context.Context, sh *shell.Shell) (string, error) {
-	out, _, err := sh.Exec(ctx, "git log --oneline -n 3 2>/dev/null")
+func getGitRecentCommits(ctx context.Context, dir string) (string, error) {
+	out, err := gitcmd.In(ctx, dir, "log", "--oneline", "-n", "3")
 	if err != nil || out == "" {
 		return "", nil
 	}
-	out = strings.TrimSpace(out)
 	return fmt.Sprintf("Recent commits:\n%s\n", out), nil
 }
 

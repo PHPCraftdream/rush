@@ -624,7 +624,7 @@ func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filt
 		allowedControls = toolwrap.FilterRoleToolNames(ctx, allowed)
 	}
 	filteredTools = modelcontrol.WithoutPlaceholders(filteredTools)
-	filteredTools = toolwrap.DecoratePolicyTools(filteredTools, toolwrap.RestrictedRunAuthorizer(h.coordinator.permissions), hookRunner, isSubAgent)
+	filteredTools = toolwrap.DecoratePolicyTools(filteredTools, toolwrap.RestrictedRunAuthorizer(h.coordinator.permissions), hookRunner, isSubAgent, toolwrap.ProtectedPaths(cfg, h.ConfigStore())...)
 	filteredTools = toolwrap.FilterRoleContractTools(ctx, filteredTools)
 	buildCtx := ctx
 	if current := toolwrap.RoleContractFromContext(ctx); current != nil {

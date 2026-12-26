@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/unicode/norm"
 )
 
 // allOps enumerates every known operation, for deny-everything
@@ -158,6 +159,48 @@ func TestFolderScope_WindowsCaseInsensitive(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, scopeUpper.Check(strings.ToUpper(filepath.Join(src, "a.go")), FileOpRead))
+}
+
+func TestFolderScope_UnicodeAliasesDoNotFallBack(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	deeper := filepath.Join(root, "Caf\u00e9")
+	parent := FolderScopeEntry{Dir: root, Ops: []FileOp{FileOpRead}}
+	child := FolderScopeEntry{Dir: deeper}
+	scope, err := BuildFolderScope(FolderScopeSpec{Entries: []FolderScopeEntry{parent, child}})
+	require.NoError(t, err)
+
+	// NFC/NFD and case aliases of the deeper directory must not fall
+	// through and inherit the parent grant; the exact child spelling is
+	// still governed by its carve-out.
+	for _, alias := range []string{
+		filepath.Join(root, "CAF\u00c9", "file.txt"),
+		filepath.Join(root, "Cafe\u0301", "file.txt"),
+	} {
+		requireScopeDenied(t, scope.Check(alias, FileOpRead), alias, FileOpRead)
+	}
+	requireScopeDenied(t, scope.Check(filepath.Join(deeper, "file.txt"), FileOpRead), filepath.Join(deeper, "file.txt"), FileOpRead)
+}
+
+func TestFolderScope_UnicodeDepthBeatsByteLength(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	// The parent spelling is NFD and deliberately long in bytes; the
+	// child path is NFC-equivalent at the first component and one level deeper.
+	parentName := "Cafe\u0301" + strings.Repeat("e\u0301", 12)
+	composedParent := norm.NFC.String(parentName)
+	parent := filepath.Join(root, parentName)
+	child := filepath.Join(root, composedParent, "secret")
+	childSpelled := filepath.Join(parent, "secret", "file.txt")
+	parentTarget := filepath.Join(parent, "ordinary.txt")
+	scope, err := BuildFolderScope(FolderScopeSpec{Entries: []FolderScopeEntry{
+		{Dir: parent, Ops: []FileOp{FileOpRead}},
+		{Dir: child},
+	}})
+	require.NoError(t, err)
+	assert.Greater(t, len(parent), len(child), "regression premise: parent is longer in bytes")
+	requireScopeDenied(t, scope.Check(childSpelled, FileOpRead), childSpelled, FileOpRead)
+	require.NoError(t, scope.Check(parentTarget, FileOpRead))
 }
 
 func TestFolderScope_ZeroValueDeniesEverything(t *testing.T) {
