@@ -793,9 +793,10 @@ func withPolicyWriteScope(ctx context.Context, policy *batchLeafPolicyContext) c
 	}
 	scope, err := writescope.CompileSpec(policy.WriteScope)
 	if err != nil {
-		// A scope that cannot be rebuilt must not turn into "unrestricted".
+		// A scope that cannot be rebuilt must not turn into "unrestricted";
+		// a virtual policy scope keeps the fallback lexical.
 		slog.Error("Batch leaf write scope is unreadable; refusing every write", "error", err)
-		scope, _ = writescope.Compile(".", nil, []string{"**"})
+		scope, _ = writescope.CompileFailClosed(policy.WriteScope.Virtual)
 	}
 	var opts *CallOptions
 	if existing := callOptionsFrom(ctx); existing != nil {
