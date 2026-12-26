@@ -1,6 +1,7 @@
 import type { WSMessage } from "../../../domain/types";
 import { ws } from "../client";
 import { WSRequestError } from "./WSRequestError";
+import { requestSessions } from "./requestSessions";
 
 /** Options of a correlated request. */
 export interface WSRequestOptions {
@@ -14,17 +15,11 @@ export interface WSRequestOptions {
  * slower than this is treated as lost.
  */
 const WS_REQUEST_TIMEOUT_MS = 10_000;
-const requestSessions = new Map<string, string>();
-
 /** Store request scope for correlated errors while the request is pending. */
 const rememberRequestSession = (id: string, payload: unknown): void => {
   const sessionID = (payload as { sessionID?: unknown } | null)?.sessionID;
   if (typeof sessionID === "string" && sessionID) requestSessions.set(id, sessionID);
 };
-
-/** Session associated with a correlated failure, if retained. */
-export const sessionForWSRequest = (id: string | undefined): string | undefined =>
-  id ? requestSessions.get(id) : undefined;
 
 /** Listener detachers of one in-flight request, plus its timeout. */
 interface IRequestHandles {
@@ -67,9 +62,12 @@ export function wsRequest<T = unknown>(
   opts: WSRequestOptions = {},
 ): Promise<WSMessage<T>> {
   return new Promise<WSMessage<T>>((resolve, reject) => {
-    const msgID = payload && typeof (payload as { sessionID?: unknown }).sessionID === "string" && (payload as { sessionID: string }).sessionID
-      ? `session-request-${crypto.randomUUID()}`
-      : crypto.randomUUID();
+    const msgID =
+      payload &&
+      typeof (payload as { sessionID?: unknown }).sessionID === "string" &&
+      (payload as { sessionID: string }).sessionID
+        ? `session-request-${crypto.randomUUID()}`
+        : crypto.randomUUID();
     rememberRequestSession(msgID, payload);
     const handles: IRequestHandles = { timer: null, unsubReply: noop, unsubDisc: noop };
 

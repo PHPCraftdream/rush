@@ -15,6 +15,7 @@ const dismissAgentError = (sessionID: string): void => {
 
 /** Red banner under the transcript showing the last agent error. */
 export class AgentErrorBanner extends AntiHookComponent<IAgentErrorBannerProps> {
+  /** Dismisses the banner for the current session. */
   @bind
   protected dismiss(): void {
     dismissAgentError(this.props.sessionID);

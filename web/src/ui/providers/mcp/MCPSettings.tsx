@@ -112,8 +112,8 @@ export class MCPSettings extends AntiHookComponent<IMCPSettingsProps, IMCPSettin
    * @param name - the server name
    */
   @bind
-  protected removeServer(name: string): Promise<void> {
-    return wsRequest("remove_mcp_server", { name }).then(() => undefined);
+  protected async removeServer(name: string): Promise<void> {
+    await wsRequest("remove_mcp_server", { name });
   }
 
   /**

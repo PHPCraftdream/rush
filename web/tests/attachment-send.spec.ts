@@ -94,12 +94,22 @@ test("file picker retains readable attachments when another file read fails", as
   await expect(page.locator('input[type="file"]')).toHaveValue("");
 });
 
+/** Browser-side: how many send_message frames were sent. */
+function countSentSendMessage() {
+  const sent = (window as unknown as Record<string, unknown>)["__wsSent"] as { type: string }[];
+  let count = 0;
+  for (const frame of sent) {
+    if (frame.type === "send_message") count += 1;
+  }
+  return count;
+}
+
 test("Enter while IME composition is active does not send", async ({ page }) => {
   await openSession(page, "att-ime", "Attach IME");
   const textarea = page.getByTestId("chat-input-textarea");
   await textarea.fill("composing text");
   await textarea.dispatchEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, isComposing: true });
-  expect(await page.evaluate(() => (((window as unknown) as Record<string, unknown>)["__wsSent"] as { type: string }[]).filter((frame) => frame.type === "send_message").length)).toBe(0);
+  expect(await page.evaluate(countSentSendMessage)).toBe(0);
   await expect(textarea).toHaveValue("composing text");
 });
 

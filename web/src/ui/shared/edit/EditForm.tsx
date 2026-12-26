@@ -104,7 +104,13 @@ export class EditForm extends AntiHookComponent<IEditFormProps, IEditFormState> 
         {this.state.error && <div role="alert" className="text-xs text-error">{this.state.error}</div>}
         <div className="flex gap-2">
           <button onClick={onCancel} className="btn-ghost-sm" disabled={this.state.saving}>Cancel</button>
-          <button onClick={this.commit} className="px-3 py-1 text-xs btn-primary" disabled={this.state.saving}>Save</button>
+          <button
+            onClick={this.commit}
+            className="px-3 py-1 text-xs btn-primary"
+            disabled={this.state.saving}
+          >
+            Save
+          </button>
         </div>
       </div>
     );

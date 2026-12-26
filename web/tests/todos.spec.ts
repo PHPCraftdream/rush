@@ -23,6 +23,15 @@ import { fulfillAuthOk } from "./helpers";
 const TODO_PENDING    = { content: "Write tests", status: "pending" };
 const TODO_IN_PROG    = { content: "Fix bug", status: "in_progress" };
 const TODO_DONE       = { content: "Deploy", status: "completed" };
+/** Returns a todo's content when mapping a todo list. */
+function todoContent(todo: { content: string }): string {
+  return todo.content;
+}
+
+/** Clicks a disabled todo status button inside the browser page. */
+function clickTodoStatusButton(button: Element): void {
+  (button as HTMLButtonElement).click();
+}
 
 /** Opens a session carrying the given todos. */
 async function setup(
@@ -284,18 +293,23 @@ test("session_updated event with new todos updates the displayed list", async ({
   await expect(page.getByTestId("todo-list")).toContainText("1/2");
 });
 
-test("status change while add replacement is pending is refused and next change includes added task", async ({ page }) => {
+test(
+  "status change while add replacement is pending is refused and next change includes added task",
+  async ({ page }) => {
   await setup(page, [{ content: "Existing", status: "pending" }]);
   await page.getByTestId("todo-add-btn").click();
   const input = page.getByPlaceholder("New task…");
   await input.fill("Added while held");
   await input.press("Enter");
   const addRequest = await waitForWSSend(page, "update_todos");
-  expect((addRequest.payload as { todos: Array<{ content: string }> }).todos.map((todo) => todo.content)).toEqual(["Existing", "Added while held"]);
+  expect((addRequest.payload as { todos: Array<{ content: string }> }).todos.map(todoContent)).toEqual([
+    "Existing",
+    "Added while held",
+  ]);
 
   const status = page.getByTestId("todo-status-btn").first();
   await expect(status).toBeDisabled();
-  await status.evaluate((button) => (button as HTMLButtonElement).click());
+  await status.evaluate(clickTodoStatusButton);
   expect(await page.evaluate(sentFramesOfType, "update_todos")).toHaveLength(1);
   await sendMockWSMessage(page, { type: "response", id: addRequest.id, payload: { status: "ok" } });
 
@@ -303,7 +317,7 @@ test("status change while add replacement is pending is refused and next change 
   await page.getByTestId("todo-status-btn").first().click();
   const statusRequest = await waitForWSSend(page, "update_todos");
   const todos = (statusRequest.payload as { todos: Array<{ content: string; status: string }> }).todos;
-  expect(todos.map((todo) => todo.content)).toEqual(["Existing", "Added while held"]);
+  expect(todos.map(todoContent)).toEqual(["Existing", "Added while held"]);
   expect(todos[0].status).toBe("in_progress");
   await sendMockWSMessage(page, { type: "response", id: statusRequest.id, payload: { status: "ok" } });
 });

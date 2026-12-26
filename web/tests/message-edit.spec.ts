@@ -309,26 +309,23 @@ test("offline edit keeps draft and shows error", async ({ page }) => {
   await row.hover(); await row.getByTitle("Edit").click();
   const textarea = row.locator("textarea");
   await textarea.fill("Offline draft");
-  await page.evaluate(() => {
-    const socket = (window as unknown as { __mockWS: WebSocket }).__mockWS;
-    socket.onclose = null;
-    socket.close();
-  });
+  await page.evaluate(closeMockSocketWithoutHandler);
   await page.getByRole("button", { name: "Save" }).click();
   await expect(row.getByRole("alert")).toBeVisible();
   await expect(textarea).toHaveValue("Offline draft");
 });
 
 test("Ctrl+Enter during IME composition does not submit edit", async ({ page }) => {
-  await setupWithMessage(page, makeMessage({ ID: "ime-1", Role: "user", Parts: [{ type: "text", Text: "Before IME" }] }));
+  await setupWithMessage(page, makeMessage({
+    ID: "ime-1",
+    Role: "user",
+    Parts: [{ type: "text", Text: "Before IME" }],
+  }));
   const row = page.locator(".msg-row").first();
   await row.hover(); await row.getByTitle("Edit").click();
   const textarea = row.locator("textarea");
   await textarea.fill("IME draft");
-  await textarea.evaluate((el) => {
-    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, isComposing: true }));
-  });
+  await textarea.evaluate(dispatchComposingCtrlEnter);
   await expect.poll(() => page.evaluate(hasSentOfType, "update_message_content")).toBe(false);
   await expect(textarea).toHaveValue("IME draft");
 });
@@ -361,6 +358,24 @@ test("Ctrl+Enter commits edit for assistant message", async ({ page }) => {
   expect(payload.content).toBe("After ctrl-enter");
   await sendMockWSMessage(page, { type: "response", id: cmd.id, payload: { status: "ok" } });
 });
+
+/** Browser-side: closes the mock socket without triggering its close handler. */
+function closeMockSocketWithoutHandler(): void {
+  const socket = (window as unknown as { __mockWS: WebSocket }).__mockWS;
+  socket.onclose = null;
+  socket.close();
+}
+
+/** Browser-side: dispatches composition start and a composing Ctrl+Enter key. */
+function dispatchComposingCtrlEnter(el: Element): void {
+  el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  el.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter",
+    ctrlKey: true,
+    bubbles: true,
+    isComposing: true,
+  }));
+}
 
 /** Browser-side: true when the page has sent a frame of the given type. */
 function hasSentOfType(type: string) {

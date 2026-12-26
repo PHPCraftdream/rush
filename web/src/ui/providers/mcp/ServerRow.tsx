@@ -97,11 +97,19 @@ export class ServerRow extends AntiHookComponent<IServerRowProps, IServerRowStat
   @bind
   protected confirmRemove(): void {
     this.setState({ removeBusy: true, removeError: null });
-    void this.props.onRemove(this.props.info.name).then(() => {
-      this.setState({ confirmRemove: false, removeBusy: false, removeError: null });
-    }).catch((error: unknown) => {
-      this.setState({ removeBusy: false, removeError: error instanceof Error ? error.message : "Request refused" });
-    });
+    void this.props.onRemove(this.props.info.name).then(this.confirmRemoveDone).catch(this.confirmRemoveFailed);
+  }
+
+  /** Dismisses the remove confirmation when removal succeeds. */
+  @bind
+  protected confirmRemoveDone(): void {
+    this.setState({ confirmRemove: false, removeBusy: false, removeError: null });
+  }
+
+  /** Shows the error of a failed removal. */
+  @bind
+  protected confirmRemoveFailed(error: unknown): void {
+    this.setState({ removeBusy: false, removeError: error instanceof Error ? error.message : "Request refused" });
   }
 
   /**

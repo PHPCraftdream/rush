@@ -15,7 +15,14 @@ export async function deleteMessages(messageIDs: readonly string[]): Promise<voi
     if (ids) ids.push(id);
     else bySession.set(sessionID, [id]);
   }
-  await Promise.all([...bySession].map(([sessionID, ids]) =>
-    wsRequest("delete_messages", { sessionID, messageIDs: ids }),
-  ));
+  await Promise.all([...bySession].map(deleteBySession));
+}
+
+/**
+ * Deletes one session's messages, as the map callback of deleteMessages.
+ *
+ * @param entry - the owning session id and its message ids
+ */
+async function deleteBySession([sessionID, ids]: readonly [string, string[]]): Promise<void> {
+  await wsRequest("delete_messages", { sessionID, messageIDs: ids });
 }
