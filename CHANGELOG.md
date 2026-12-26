@@ -27,6 +27,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Security: File tools protect sensitive files and enforce scope across equivalent path spellings. Git inspections disable repository hooks and file monitors.
 
+- Hooks: `PreToolUse` now covers CLI bridge tools, including external MCP calls; hook denials block dispatch, ambiguous JSON fields are refused before hooks, and CLI `Read`/`Grep`/`Glob` output is bounded.
+
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
 
 - Security: a `PreToolUse` deny hook could be bypassed with a repeated or differently cased JSON key; such tool input is now refused.
