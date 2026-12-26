@@ -279,3 +279,55 @@ func TestLandChecksForALiveRunAgainBeforeCleanup(t *testing.T) {
 	require.ErrorContains(t, err, "has a live run: session late")
 	require.DirExists(t, f.lane)
 }
+
+// runProcess capture tests: the child is this same test binary re-run
+// with an env switch, so no direct os/exec is involved.
+
+func TestRunProcessChildStdoutFlood(t *testing.T) {
+	if os.Getenv("WTLAND_CHILD_STDOUT_FLOOD") == "" {
+		t.Skip("child only: floods stdout when re-spawned")
+	}
+	line := strings.Repeat("x", 4096)
+	for i := 0; i < 1024; i++ {
+		fmt.Println(line)
+	}
+	os.Exit(0) // suppress test harness PASS output
+}
+
+func TestRunProcessChildStderrFlood(t *testing.T) {
+	if os.Getenv("WTLAND_CHILD_STDERR_FLOOD") == "" {
+		t.Skip("child only: floods stderr when re-spawned")
+	}
+	line := strings.Repeat("y", 1024)
+	for i := 0; i < 256; i++ {
+		fmt.Fprintln(os.Stderr, line)
+	}
+	os.Exit(0) // suppress test harness PASS output
+}
+
+// A child exceeding the 1 MiB stdout cap must fail with empty stdout
+// and an explicit error even though its exit code is 0, so truncated
+// output never reaches JSON consumers.
+func TestRunProcessStdoutOverflowFailsWithEmptyStdout(t *testing.T) {
+	t.Setenv("WTLAND_CHILD_STDOUT_FLOOD", "1")
+	stdout, stderr, code, startErr := runProcess(t.Context(), t.TempDir(),
+		os.Args[0], "-test.run=^TestRunProcessChildStdoutFlood$")
+	require.Error(t, startErr)
+	require.Contains(t, startErr.Error(), "stdout exceeded the 1 MiB capture cap")
+	require.Empty(t, stdout)
+	require.Zero(t, code)
+	require.Empty(t, stderr)
+}
+
+// stderr is capped at 64 KiB but stays useful: the retained prefix is
+// non-empty and the call still succeeds with exit code 0.
+func TestRunProcessStderrKeepsPrefixUnderCap(t *testing.T) {
+	t.Setenv("WTLAND_CHILD_STDERR_FLOOD", "1")
+	stdout, stderr, code, startErr := runProcess(t.Context(), t.TempDir(),
+		os.Args[0], "-test.run=^TestRunProcessChildStderrFlood$")
+	require.NoError(t, startErr)
+	require.Zero(t, code)
+	require.Empty(t, stdout)
+	require.Len(t, stderr, 64<<10)
+	require.True(t, strings.HasPrefix(stderr, strings.Repeat("y", 100)))
+}

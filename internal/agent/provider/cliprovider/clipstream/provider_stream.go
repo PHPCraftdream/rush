@@ -559,7 +559,7 @@ func (m *cliModel) StartStream(ctx context.Context, call fantasy.Call) (*StreamS
 		// (not os.Pipe) because Go's exec package handles Windows handle
 		// inheritance correctly for those.
 		var reader io.Reader
-		var stderrBuf bytes.Buffer
+		stderrBuf := newStderrCapture() // capped; plain bytes.Buffer grew without bound
 		var drained func()
 		if m.spec.NoPTY {
 			stdoutPipe, pipeErr := cmd.StdoutPipe()
