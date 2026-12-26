@@ -67,7 +67,8 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	}
 	c.LoadedPaths, c.Fingerprints, c.Documents = loadedPaths, fingerprints, documents
 
-	screened, _, _ := docread.ConfigDocumentBytes(spec.Screen.Documents(documents))
+	screenedDocs := spec.Screen.Documents(documents)
+	screened, _, _ := docread.ConfigDocumentBytes(screenedDocs)
 	cfg, err := loadFromBytes(screened)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config from paths %v: %w", c.ConfigPaths, err)
@@ -132,7 +133,8 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	if err := cfg.ValidateHooks(); err != nil {
 		return nil, fmt.Errorf("invalid hook configuration: %w", err)
 	}
-	global, project := trust.splitDocuments(c.Documents)
+	// Screened: a settings lock holds the options the floor is read from.
+	global, project := trust.splitDocuments(screenedDocs)
 	if err := cfgmerge.ApplyGlobalFloor(cfg, global, project); err != nil {
 		return nil, fmt.Errorf("failed to apply global restrictions: %w", err)
 	}
