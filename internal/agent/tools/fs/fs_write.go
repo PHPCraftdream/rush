@@ -19,7 +19,6 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
-	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/text/diff"
 	"github.com/PHPCraftdream/rush/internal/store/filetracker"
 	"github.com/PHPCraftdream/rush/internal/store/history"
@@ -147,6 +146,27 @@ func FSWriteExecuteGroup(ctx context.Context, scope permission.FolderScope, file
 	}
 
 	outcomes := make([]FSItemOutcome, len(group.Items))
+
+	// The runner authorized the resolved OS destination of group.Path
+	// before scheduling this group. The real disk's WriteFile re-resolves
+	// links just before the rename; that resolution must land on the
+	// authorized path itself — anything else was never checked. Injected
+	// disks have no link concept and are written to the authorized path as
+	// is.
+	if IsOSDisk(disk) {
+		dest, destErr := resolveWriteDestination(group.Path)
+		if destErr != nil || filepath.Clean(dest) != filepath.Clean(group.Path) {
+			reason := "write destination of " + group.Path +
+				" no longer matches the authorized path; refusing to write"
+			if destErr != nil {
+				reason = destErr.Error()
+			}
+			for i := range outcomes {
+				outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: reason}
+			}
+			return outcomes, nil
+		}
+	}
 
 	info, statErr := disk.Stat(ctx, group.Path)
 	exists := statErr == nil
@@ -526,7 +546,8 @@ func FSWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 		}
 		return outcomes, nil
 	}
-	oldContent, isCrlf := fsext.ToUnixLineEndings(string(content))
+	raw := string(content)
+	oldContent := toLF(raw)
 
 	// A file "a\nb\n" splits on "\n" into ["a", "b", ""]: the trailing
 	// empty element is the position after the final newline and counts
@@ -535,6 +556,18 @@ func FSWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 	// trailing empty element, i.e. after the last real line.
 	lines := strings.Split(oldContent, "\n")
 	n := len(lines)
+
+	// endStyles[k] records whether the boundary after lines[k]
+	// (k in [0, n-2]) was CRLF in raw. raw's newlines correspond
+	// one-to-one with the normalized boundaries.
+	endStyles := make([]bool, n-1)
+	k := 0
+	for j := 0; j < len(raw); j++ {
+		if raw[j] == '\n' {
+			endStyles[k] = j > 0 && raw[j-1] == '\r'
+			k++
+		}
+	}
 
 	// Pass 1: file-length bounds (structural bounds already failed in
 	// preflight). Survivors are collected with their batch indexes.
@@ -611,27 +644,31 @@ func FSWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 	})
 
 	work := append([]string(nil), lines...)
+	workEnd := append([]bool(nil), endStyles...)
 	for _, r := range applied {
 		item := group.Items[r.itemIndex].Item
 		var insertLines []string
 		if item.Content != "" {
-			insertLines = strings.Split(item.Content, "\n")
+			insertLines = strings.Split(toLF(item.Content), "\n")
 		}
 		before := strings.Join(work, "\n")
 		newWork := append([]string(nil), work[:r.start-1]...)
 		newWork = append(newWork, insertLines...)
 		newWork = append(newWork, work[r.end:]...)
-		work = newWork
-		after := strings.Join(work, "\n")
+		newEnd := spliceLineEndings(workEnd, r.start-1, r.end, len(insertLines))
+		after := strings.Join(newWork, "\n")
 		if after == before {
 			// Covers empty-content zero-length ranges and identical
-			// rewrites alike.
+			// rewrites alike; the line list and its endings stay
+			// untouched.
 			outcomes[r.itemIndex] = FSItemOutcome{
 				Status: FSStatusFailed,
 				Error:  "no changes made",
 			}
 			continue
 		}
+		work = newWork
+		workEnd = newEnd
 		diffText, additions, removals := diff.GenerateDiff(
 			before, after, strings.TrimPrefix(group.Path, workingDir))
 		outcomes[r.itemIndex] = FSItemOutcome{
@@ -642,17 +679,27 @@ func FSWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 		}
 	}
 
-	finalContent := strings.Join(work, "\n")
+	// Splice the normalized final content with its parallel ending
+	// styles: every boundary keeps the exact style recorded from raw,
+	// including all untouched lines.
+	var writeBuilder strings.Builder
+	for i, line := range work {
+		if i > 0 {
+			if workEnd[i-1] {
+				writeBuilder.WriteString("\r\n")
+			} else {
+				writeBuilder.WriteString("\n")
+			}
+		}
+		writeBuilder.WriteString(line)
+	}
+	writeContent := writeBuilder.String()
 
 	// Nothing changed: every item already failed, so the disk must
 	// stay untouched and no write is issued.
-	if finalContent == oldContent {
+	// Raw bytes, not the normalized view: an edit may change endings only.
+	if writeContent == raw {
 		return outcomes, nil
-	}
-
-	writeContent := finalContent
-	if isCrlf {
-		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
 	}
 
 	editCtx := EditContext{
@@ -680,6 +727,57 @@ func FSWriteLinesExecuteGroup(ctx context.Context, scope permission.FolderScope,
 		}
 	}
 	return outcomes, nil
+}
+
+// spliceLineEndings returns the boundary styles (one per line except
+// the last) after replacing original lines [start, end) (0-based, end
+// exclusive) with k new lines. Prefix boundaries keep their own style;
+// pure insertions take the preceding style (or the first at top);
+// replacement boundaries map to the same removed index, clamped to the
+// last removed; the suffix reads the shifted source index. Sources are
+// clamped to [0, len-1] (LF when empty).
+func spliceLineEndings(endStyles []bool, start, end, k int) []bool {
+	shift := k - (end - start)
+	n := len(endStyles) + shift
+	if n <= 0 {
+		return nil
+	}
+	if len(endStyles) == 0 {
+		return make([]bool, n)
+	}
+	clamp := func(src, lo, hi int) int {
+		if src < lo {
+			src = lo
+		}
+		if src > hi {
+			src = hi
+		}
+		return src
+	}
+	last := len(endStyles) - 1
+	out := make([]bool, n)
+	for i := range out {
+		src := i
+		switch {
+		case i < start-1:
+			// Kept prefix keeps its own original style.
+		case i <= start+k-1:
+			if end > start {
+				// Replacement maps to the same removed
+				// boundary, clamped to the last removed.
+				src = clamp(i, start-1, min(end-1, last))
+			} else {
+				// Pure insertion: preceding style, or the
+				// first style when inserting at the top.
+				src = clamp(start-1, 0, last)
+			}
+		default:
+			// Suffix: shifted source index.
+			src = clamp(i-shift, 0, last)
+		}
+		out[i] = endStyles[src]
+	}
+	return out
 }
 
 // fsWriteLinesRangesOverlap reports whether two 1-based inclusive line
