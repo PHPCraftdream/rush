@@ -9,6 +9,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -33,6 +34,22 @@ import (
 )
 
 const loopNoticeMarker = "LOOP-OWED-NOTICE"
+
+func TestRunNonInteractiveStdinWarning(t *testing.T) {
+	h := newLoopHarness(t, func(_ *loopHarness, w http.ResponseWriter, _ []byte, _ bool, _ int) {
+		loopText(w, "stdin-warning", "success", 3, 2)
+	})
+
+	warning := "stdin is unavailable"
+	result, output, err := h.run(loopCtx(t), RunOverrides{StdinWarning: warning})
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, "success", result.FinalText)
+	var envelope RunResult
+	require.NoError(t, json.Unmarshal([]byte(output), &envelope))
+	require.Contains(t, envelope.Warnings, warning)
+}
 
 // loopHarness wraps one App whose provider counts first-turn and Drain
 // requests (a Drain request is one whose newest user message is the seeded

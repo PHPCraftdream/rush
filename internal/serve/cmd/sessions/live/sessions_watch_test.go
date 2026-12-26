@@ -25,6 +25,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSessionsWatchDocumentsExitStatus(t *testing.T) {
+	cmd := NewSessionsWatchCmd()
+	assert.Contains(t, cmd.Long, "exits successfully (exit code 0)")
+	assert.Contains(t, cmd.Long, "rush wait <session-id>")
+	assert.Contains(t, cmd.Long, "exit_reason")
+}
+
 // TestWatchInterrupted_CancelledContextExits proves the Ctrl+C exit contract
 // at the loop-decision level without needing to send a real OS signal: fang
 // wraps the command context with signal.NotifyContext(os.Interrupt), so a

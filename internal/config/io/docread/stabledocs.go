@@ -165,6 +165,16 @@ func ReadStableConfigFileOwned(path string, expectedOwner int, enforceOwner bool
 			if statErr != nil {
 				return nil, Fingerprint{}, false, statErr
 			}
+			// Take everything the handle can answer, then release the file: the
+			// path walks below are slow on a starved machine, and an open config
+			// keeps other programs from replacing it.
+			pathMatches, identityErr := fileid.ConfigFilePathIdentityMatches(path, file, info)
+			identity := fileid.FileIdentityOfOpened(file, finalInfo)
+			nlink := fileid.FileNlinkOfOpened(file, finalInfo)
+			_ = file.Close()
+			if hook := cfghooks.Snapshot().AfterStableClose; hook != nil {
+				hook(path)
+			}
 			afterDiscovery := ConfigDiscoveryFingerprint(path)
 			if beforeDiscovery != afterDiscovery {
 				return nil, Fingerprint{}, true, nil
@@ -173,7 +183,6 @@ func ReadStableConfigFileOwned(path string, expectedOwner int, enforceOwner bool
 			if beforeParentIdentity != afterParentIdentity {
 				return nil, Fingerprint{}, true, nil
 			}
-			pathMatches, identityErr := fileid.ConfigFilePathIdentityMatches(path, file, info)
 			if identityErr != nil {
 				if os.IsNotExist(identityErr) && attempt+1 < stableReadMaxAttempts {
 					return nil, Fingerprint{}, true, nil
@@ -183,8 +192,6 @@ func ReadStableConfigFileOwned(path string, expectedOwner int, enforceOwner bool
 			if !pathMatches {
 				return nil, Fingerprint{}, true, nil
 			}
-			identity := fileid.FileIdentityOfOpened(file, finalInfo)
-			nlink := fileid.FileNlinkOfOpened(file, finalInfo)
 			return second, Fingerprint{
 				Exists: true, Size: int64(len(second)), ModTime: finalInfo.ModTime().UnixNano(),
 				Digest: sha256.Sum256(second), Owner: owner, Nlink: nlink,

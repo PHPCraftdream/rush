@@ -204,11 +204,12 @@ func handleSendMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 		// Save to <data dir>/attachments/ with timestamped name.
 		savedPath, saveErr := saveAttachmentToDisk(attachmentsDataDir(a), att.FileName, att.Data)
 		if saveErr != nil {
-			slog.Warn("ws: failed to save attachment to disk", "err", saveErr)
-		} else {
-			p.Content += "\n[Attached file: " + savedPath + "]"
-			slog.Info("ws: attachment saved", "path", savedPath)
+			slog.Warn("ws: failed to save attachment to disk", "fileName", att.FileName, "err", saveErr)
+			c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "failed to save attachment: "+att.FileName)
+			return
 		}
+		p.Content += "\n[Attached file: " + savedPath + "]"
+		slog.Info("ws: attachment saved", "path", savedPath)
 
 		attachments = append(attachments, message.Attachment{
 			FileName: att.FileName,
@@ -218,7 +219,7 @@ func handleSendMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 	}
 
 	if a.AgentCoordinator == nil {
-		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "agent not configured")
 		return
 	}
 
@@ -283,7 +284,9 @@ func handleSendMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 
 	if err != nil {
 		slog.Error("ws: agent run error", "err", err)
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, err.Error())
+	} else if msg.ID != "" {
+		c.Reply(msg.ID, wire.EventResponse, map[string]string{"status": "completed"}, "")
 	}
 
 	// P2-1 fix: summarizeQueue is now drained by abandonOwnershipWithHandoff
@@ -313,7 +316,7 @@ func handleInterruptAndSend(ctx context.Context, a *appPkg.App, c *hub.Client, m
 	}
 
 	if a.AgentCoordinator == nil {
-		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "agent not configured")
 		return
 	}
 
@@ -328,10 +331,11 @@ func handleInterruptAndSend(ctx context.Context, a *appPkg.App, c *hub.Client, m
 	for _, att := range p.Attachments {
 		savedPath, saveErr := saveAttachmentToDisk(attachmentsDataDir(a), att.FileName, att.Data)
 		if saveErr != nil {
-			slog.Warn("ws: failed to save attachment to disk", "err", saveErr)
-		} else {
-			p.Content += "\n[Attached file: " + savedPath + "]"
+			slog.Warn("ws: failed to save attachment to disk", "fileName", att.FileName, "err", saveErr)
+			c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "failed to save attachment: "+att.FileName)
+			return
 		}
+		p.Content += "\n[Attached file: " + savedPath + "]"
 		attachments = append(attachments, message.Attachment{
 			FileName: att.FileName,
 			MimeType: att.MimeType,
@@ -367,7 +371,7 @@ func handleInterruptAndSend(ctx context.Context, a *appPkg.App, c *hub.Client, m
 
 	if err := a.AgentCoordinator.InterruptAndSend(agentCtx, p.SessionID, p.Content, smartOverride, fastOverride, attachments...); err != nil {
 		slog.Error("ws: interrupt-and-send failed", "err", err)
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, err.Error())
 		return
 	}
 	// Don't toggle EventAgentBusy here: the running handleSendMessage
@@ -392,7 +396,7 @@ func handleInjectMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 	slog.Info("ws: HandleInjectMessage", "sessionID", p.SessionID, "contentBytes", len(p.Content), "attachments", len(p.Attachments))
 
 	if a.AgentCoordinator == nil {
-		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "agent not configured")
 		return
 	}
 
@@ -405,10 +409,11 @@ func handleInjectMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 	for _, att := range p.Attachments {
 		savedPath, saveErr := saveAttachmentToDisk(attachmentsDataDir(a), att.FileName, att.Data)
 		if saveErr != nil {
-			slog.Warn("ws: failed to save attachment to disk", "err", saveErr)
-		} else {
-			p.Content += "\n[Attached file: " + savedPath + "]"
+			slog.Warn("ws: failed to save attachment to disk", "fileName", att.FileName, "err", saveErr)
+			c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "failed to save attachment: "+att.FileName)
+			return
 		}
+		p.Content += "\n[Attached file: " + savedPath + "]"
 		attachments = append(attachments, message.Attachment{
 			FileName: att.FileName,
 			MimeType: att.MimeType,
@@ -419,7 +424,7 @@ func handleInjectMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 	agentCtx := agent.WithCallOptions(sessionprompt.WithCallOrigin(context.WithoutCancel(ctx), message.OriginWeb), &agent.CallOptions{WebTurnOptIn: true})
 	if _, err := a.AgentCoordinator.InjectMessage(agentCtx, p.SessionID, p.Content, attachments...); err != nil {
 		slog.Error("ws: inject-message failed", "err", err)
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, err.Error())
 		return
 	}
 	c.Reply(msg.ID, wire.EventResponse, map[string]string{"status": "injected"}, "")
@@ -454,7 +459,7 @@ func handleSummarizeSession(ctx context.Context, a *appPkg.App, c *hub.Client, m
 		return
 	}
 	if a.AgentCoordinator == nil {
-		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "agent not configured")
 		return
 	}
 	agentCtx := context.WithoutCancel(ctx)
@@ -476,7 +481,7 @@ func handleSummarizeSession(ctx context.Context, a *appPkg.App, c *hub.Client, m
 	}
 	if err != nil {
 		slog.Error("ws: summarize error", "err", err)
-		c.Reply(msg.ID, wire.EventError, nil, err.Error())
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, err.Error())
 		return
 	}
 	c.Reply(msg.ID, wire.EventResponse, map[string]string{"status": "ok"}, "")
@@ -489,7 +494,7 @@ func handleCancelQueuedSummarize(a *appPkg.App, c *hub.Client, msg wire.WSMessag
 		return
 	}
 	if a.AgentCoordinator == nil {
-		c.Reply(msg.ID, wire.EventError, nil, "agent not configured")
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "agent not configured")
 		return
 	}
 	a.AgentCoordinator.CancelQueuedSummarize(p.SessionID)

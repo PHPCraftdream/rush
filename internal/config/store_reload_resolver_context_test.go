@@ -369,3 +369,35 @@ func TestLockedReloadKeepsHooksAndPermissions(t *testing.T) {
 	require.NotNil(t, store.Config().Permissions.Run)
 	require.True(t, store.Config().Permissions.Run.Restrict)
 }
+
+func TestLockedReloadKeepsDisableAutoSummarize(t *testing.T) {
+	root, dataDir, _, write := loadTrustProject(t)
+	project := filepath.Join(root, "rush.json")
+	write(project, map[string]any{
+		"options": map[string]any{"disable_auto_summarize": true},
+	})
+	store, err := Load(root, dataDir, false)
+	require.NoError(t, err)
+	require.True(t, store.Config().Options.DisableAutoSummarize)
+	require.NoError(t, store.LockSettings(ScopeWorkspace, "pw"))
+
+	write(project, map[string]any{})
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	require.True(t, store.Config().Options.DisableAutoSummarize)
+}
+
+func TestLockedReloadKeepsPrivateNetworkFetch(t *testing.T) {
+	root, dataDir, _, write := loadTrustProject(t)
+	allow := func(v bool) map[string]any {
+		return map[string]any{"options": map[string]any{"allow_private_network_fetch": v}}
+	}
+	write(GlobalConfig(), allow(false))
+	store, err := Load(root, dataDir, false)
+	require.NoError(t, err)
+	require.False(t, store.Config().Options.AllowPrivateNetworkFetch)
+	require.NoError(t, store.LockSettings(ScopeWorkspace, "pw"))
+
+	write(GlobalConfig(), allow(true))
+	require.NoError(t, store.ReloadFromDisk(t.Context()))
+	require.False(t, store.Config().Options.AllowPrivateNetworkFetch)
+}

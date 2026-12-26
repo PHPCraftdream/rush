@@ -68,6 +68,26 @@ async function openProvidersModal(page: Parameters<typeof sendMockWSMessage>[0])
   await expect(page.getByTestId("providers-modal")).toBeVisible({ timeout: 3000 });
 }
 
+test("MCP server removal stays confirmed until correlated request succeeds", async ({ page }) => {
+  await primeSession(page);
+  await sendMockWSMessage(page, {
+    type: "mcp_state",
+    payload: { servers: [{ name: "local-tools", tools: [], disabled: false }] },
+  });
+  await openMoreMenu(page);
+  await page.getByTestId("header-mcp-button").click();
+  const listed = page.getByLabel("MCP servers").getByText("local-tools", { exact: true });
+  await expect(listed).toBeVisible({ timeout: 3000 });
+  await page.getByTitle("Remove server").click();
+  await page.getByRole("button", { name: "Yes", exact: true }).click();
+  const request = await waitForWSSend(page, "remove_mcp_server");
+  expect((request.payload as { name: string }).name).toBe("local-tools");
+  expect(request.id).toBeTruthy();
+  await expect(page.getByText("Remove?")).toBeVisible();
+  await sendMockWSMessage(page, { type: "response", id: request.id, payload: { status: "ok" } });
+  await expect(page.getByText("Remove?")).not.toBeVisible();
+});
+
 // ── Open / close ─────────────────────────────────────────────────────────────
 
 test("Providers modal closes on Escape", async ({ page }) => {

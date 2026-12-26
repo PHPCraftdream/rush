@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,8 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
 	"github.com/PHPCraftdream/rush/internal/config/store/settings"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
+	"github.com/PHPCraftdream/rush/internal/kit/text/secretmask"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 var consentRequired atomic.Bool
@@ -243,10 +246,14 @@ func PendingProjectCommands(workingDir string, docs []docread.StableConfigDocume
 				return
 			}
 			seen[key] = true
+			text := describeCommand(value)
+			if raw, ok := value.(string); ok && len(path) > 2 && isServerEntry(path[:2]) {
+				text = consentValue(raw)
+			}
 			pending = append(pending, ProjectCommand{
 				File:  document.Path,
 				Field: printable(strings.Join(path, ".")),
-				Text:  printable(describeCommand(value)),
+				Text:  printable(text),
 				key:   key,
 			})
 		})
@@ -294,7 +301,44 @@ func ListProjectCommands(commands []ProjectCommand) string {
 	return b.String()
 }
 
-// describeCommand shows literal env and header values by name only.
+// consentValue masks a secret-named literal completely, showing only a pure
+// reference ($NAME or ${NAME}) or command substitutions inside it as written,
+// never expanded.
+func consentValue(v string) string {
+	if consentRef(v) {
+		return v
+	}
+	parts := []string{}
+	parser := syntax.NewParser()
+	word, err := parser.Document(strings.NewReader(v))
+	if err == nil && word != nil {
+		syntax.Walk(word, func(node syntax.Node) bool {
+			if cmd, ok := node.(*syntax.CmdSubst); ok {
+				start, end := int(cmd.Pos().Offset()), int(cmd.End().Offset())
+				if start >= 0 && end >= start && end <= len(v) {
+					parts = append(parts, v[start:end])
+				}
+			}
+			return true
+		})
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " ")
+	}
+	return "****"
+}
+
+var consentRefPattern = regexp.MustCompile(`^\$(?:[a-zA-Z_][a-zA-Z_0-9]*|\{[a-zA-Z_][a-zA-Z_0-9]*\})$`)
+
+// consentRef reports whether v is only a variable reference ($NAME, ${NAME}).
+func consentRef(v string) bool {
+	return consentRefPattern.MatchString(v)
+}
+
+// describeCommand shows what a command entry runs or connects to: all
+// nonsecret env and header literals (URL credentials masked), secret-named
+// values masked unless a pure reference or substitution, URLs with
+// credentials masked and argument lists with named secret args masked.
 func describeCommand(value any) string {
 	switch v := value.(type) {
 	case string:
@@ -304,12 +348,19 @@ func describeCommand(value any) string {
 		for _, name := range sortedKeys(v) {
 			switch field := v[name].(type) {
 			case string:
+				if strings.EqualFold(name, "url") {
+					field = secretmask.URL(field, consentValue)
+				}
 				if (isProcessField(name, true) && !strings.EqualFold(name, "type")) || strings.EqualFold(name, "cmd") {
 					parts = append(parts, strings.ToLower(name)+"="+field)
 				}
 			case []any:
 				if strings.EqualFold(name, "args") || strings.EqualFold(name, "cmd") {
-					parts = append(parts, fmt.Sprintf("%s=%q", strings.ToLower(name), field))
+					args := make([]string, len(field))
+					for i, arg := range field {
+						args[i], _ = arg.(string)
+					}
+					parts = append(parts, fmt.Sprintf("%s=%q", strings.ToLower(name), secretmask.Args(args, consentValue)))
 				}
 			case map[string]any:
 				if !isProcessField(name, true) {
@@ -317,8 +368,15 @@ func describeCommand(value any) string {
 				}
 				var entries []string
 				for _, key := range sortedKeys(field) {
-					if text, ok := field[key].(string); ok && strings.ContainsAny(text, "$`") {
-						key += "=" + text
+					if text, ok := field[key].(string); ok {
+						if !secretmask.SecretName(key) || consentRef(text) {
+							if strings.Contains(text, "://") {
+								text = secretmask.URL(text, consentValue)
+							}
+							key += "=" + text
+						} else {
+							key += "=" + consentValue(text)
+						}
 					}
 					entries = append(entries, key)
 				}

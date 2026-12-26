@@ -117,10 +117,9 @@ export class ThinkingPart extends AntiHookComponent<IThinkingPartProps, IThinkin
    * @param text - the edited text
    */
   @bind
-  protected handleSave(text: string): void {
+  protected async handleSave(text: string): Promise<void> {
     const { thinking, messageID, partIndex } = this.props;
-    if (text && text !== thinking) updateMessageThinking(messageID, text, partIndex);
-    this.setState({ editing: false });
+    if (text && text !== thinking) await updateMessageThinking(messageID, text, partIndex);
   }
 
   /** Deletes the part and closes the confirmation. */

@@ -10,7 +10,7 @@ import { extractText } from "./extractText";
 interface IUserContentProps {
   message: Msg;
   editing: boolean;
-  onSaveEdit: (text: string) => void;
+  onSaveEdit: (text: string) => Promise<void>;
   onCancelEdit: () => void;
 }
 

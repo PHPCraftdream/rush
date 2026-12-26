@@ -1,5 +1,4 @@
 import { messagesCarburetor } from "../../../state/transcript/messages";
-import { noticesCarburetor } from "../../../state/status/notices";
 import { sessionsCarburetor } from "../../../state/sessions/sessions";
 
 /**
@@ -13,7 +12,6 @@ import { sessionsCarburetor } from "../../../state/sessions/sessions";
 export function setActiveSession(id: string | null): void {
   sessionsCarburetor.setActiveSessionID(id);
   messagesCarburetor.setMessages([]);
-  noticesCarburetor.clearAgentError();
   if (id) {
     window.location.hash = `#/${id}`;
   } else {

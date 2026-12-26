@@ -27,6 +27,7 @@ func TestMCPStderrLeakHelper(t *testing.T) {
 		password, _ := dsn.User.Password()
 		_, _ = os.Stderr.WriteString("url password " + password + "\n")
 	}
+	_, _ = os.Stderr.WriteString("binary " + os.Args[0] + "\n")
 	_, _ = os.Stderr.WriteString("args " + strings.Join(os.Args[1:], " ") + "\n")
 	_, _ = os.Stderr.WriteString("MCPDIAG end\n")
 	os.Exit(1)
@@ -70,6 +71,9 @@ func TestMaybeStdioErrMasksConfigSecrets(t *testing.T) {
 	require.Contains(t, got, "MCPDIAG end")
 	require.Contains(t, got, "env **** ****")
 	require.Contains(t, got, "--dir=prefix-****")
+	// The substituted command (the resolved binary path) is masked too.
+	require.Contains(t, got, "binary ****")
+	require.NotContains(t, got, os.Args[0])
 	for _, secret := range []string{
 		"literal-env-secret",
 		"resolved-env-secret",
@@ -108,9 +112,17 @@ func TestStderrCaptureMasks(t *testing.T) {
 		require.Equal(t, "a true 1 debug", capture("a true 1 debug", "", "a", "1", "true", "debug"))
 	})
 
+	t.Run("diagnostic helper env is not a secret", func(t *testing.T) {
+		t.Parallel()
+		require.Empty(t, stdioSecrets(config.MCPConfig{}, "", nil, []string{
+			stderrLeakHelperEnv + "=leak",
+			"MODE=production",
+		}))
+	})
+
 	t.Run("a plain word is a secret only under a secret's name", func(t *testing.T) {
 		t.Parallel()
-		secrets := stdioSecrets(config.MCPConfig{}, nil, []string{
+		secrets := stdioSecrets(config.MCPConfig{}, "", nil, []string{
 			"MODE=production",
 			"ADMIN_PASSWORD=swordfish",
 			"REGION=abc-123-def",
@@ -126,5 +138,73 @@ func TestStderrCaptureMasks(t *testing.T) {
 	t.Run("multiline secret with CRLF", func(t *testing.T) {
 		t.Parallel()
 		require.Equal(t, "****\r\n****", capture("line-one\r\nline-two", "line-one\nline-two"))
+	})
+
+	t.Run("short value under a secret name is masked", func(t *testing.T) {
+		t.Parallel()
+		secrets := stdioSecrets(config.MCPConfig{}, "", nil, []string{"API_TOKEN=ab1"})
+		require.Equal(t, []string{"ab1"}, secrets)
+		c := &stderrCapture{secrets: secrets}
+		_, err := c.Write([]byte("got ab1 here"))
+		require.NoError(t, err)
+		require.Equal(t, "got **** here", c.String())
+	})
+
+	t.Run("even one and two byte named values are masked", func(t *testing.T) {
+		t.Parallel()
+		args := []string{"--token", "x1"}
+		secrets := stdioSecrets(config.MCPConfig{Args: args}, "", args, []string{
+			"API_KEY=z",
+			"DSN=redis://:pw@host",
+		})
+		for _, s := range []string{"z", "x1", "pw"} {
+			require.Contains(t, secrets, s)
+		}
+	})
+
+	t.Run("a short substitution is masked, a short unnamed literal is not", func(t *testing.T) {
+		t.Parallel()
+		secrets := stdioSecrets(config.MCPConfig{Command: "$BIN"}, "xy", nil, []string{"A=1"})
+		require.Equal(t, []string{"xy"}, secrets)
+		require.Equal(t, "run **** ok", maskSecrets("run xy ok", secrets, false))
+	})
+
+	t.Run("backtick substitutions in command, env and arg are masked", func(t *testing.T) {
+		t.Parallel()
+		require.Contains(t, substitution.FindAllString("--dir=prefix-`echo xy`", -1), "`echo xy`")
+		args := []string{"--dir=prefix-`echo xy`"}
+		secrets := stdioSecrets(config.MCPConfig{
+			Command: "`echo mode`",
+			Args:    args,
+			Env:     map[string]string{"MODE": "`echo uv`"},
+		}, "mode", []string{"--dir=prefix-xy"}, []string{"MODE=uv"})
+		// The resolved command, the ordinary MODE value and the substituted
+		// arg core are each masked, even "uv" on its own.
+		require.Contains(t, secrets, "mode")
+		require.Contains(t, secrets, "uv")
+		require.Contains(t, secrets, "xy")
+		require.Equal(t, "run **** with --dir=prefix-**** ok",
+			maskSecrets("run mode with --dir=prefix-xy ok", secrets, false))
+		// An unresolved template resolves to itself; nothing is added.
+		var s secretSet
+		s.addSubstituted("`echo xy`", "`echo xy`")
+		require.Empty(t, s)
+	})
+
+	t.Run("a one-character unnamed value is still not masked", func(t *testing.T) {
+		t.Parallel()
+		secrets := stdioSecrets(config.MCPConfig{}, "", nil, []string{"FLAG=x"})
+		require.Empty(t, secrets)
+	})
+
+	t.Run("substituted command is a secret", func(t *testing.T) {
+		t.Parallel()
+		var s secretSet
+		s.addSubstituted("$LEAK_CMD", "/opt/tools/leaked-cmd-9")
+		require.Contains(t, s, "/opt/tools/leaked-cmd-9")
+		// The literal template without substitutions adds nothing.
+		var plain secretSet
+		plain.addSubstituted("npx", "npx")
+		require.Empty(t, plain)
 	})
 }

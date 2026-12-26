@@ -13,8 +13,10 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
-	sessioncgroup "github.com/PHPCraftdream/rush/internal/session/proc/sessioncgroup"
-	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
+	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
+	"github.com/PHPCraftdream/rush/internal/session/proc/sessioncgroup"
+	"github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/spf13/cobra"
 )
 
@@ -80,6 +82,10 @@ this command ever ran -- this command:
      still matches what was recorded) immediately before signalling it;
      only then
   3. killpg's what is left.
+
+Hash-prefix session IDs are accepted when they uniquely identify a session.
+If multiple sessions map to the same lock filename, the command refuses
+rather than risk killing or removing the wrong session's lock.
 
 The report tells you which of four things happened, because they must
 not be read as the same outcome:
@@ -165,6 +171,9 @@ func sessionsKillCmdRunWithBatchNote(cmd *cobra.Command, args []string, purgeQue
 		return errKillProvidersNotWired
 	}
 	id := args[0]
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("session ID is empty")
+	}
 	keepLock, _ := cmd.Flags().GetBool("keep-lock")
 	wait, _ := cmd.Flags().GetDuration("wait")
 	if wait <= 0 {
@@ -196,7 +205,30 @@ func sessionsKillCmdRunWithBatchNote(cmd *cobra.Command, args []string, purgeQue
 		return fmt.Errorf("failed to resolve data directory: %w", err)
 	}
 
-	lockPath := filepath.Join(dataDir, "locks", "session-"+SanitiseSessionIDForFilename(id)+".lock")
+	var rows []coresession.Session
+	lockPath := sessionlock.SessionLockPath(dataDir, id)
+	_, statErr := os.Stat(lockPath)
+	needsResolve := !lockNamedExactly(lockPath) || sessionlock.SanitiseSessionID(id) != id || strings.Contains(id, "_")
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return fmt.Errorf("stat lock: %w", statErr)
+	}
+	if needsResolve {
+		obs, err := sessobs.Open(cmd.Context(), dataDir)
+		if err != nil {
+			return err
+		}
+		var listErr error
+		rows, listErr = obs.App.Sessions.ListAll(cmd.Context())
+		_ = obs.Close()
+		id, err = resolveKillID(id, rows, listErr)
+		if err != nil {
+			return err
+		}
+		lockPath = sessionlock.SessionLockPath(dataDir, id)
+		if err := ensureUniqueSanitisedLockID(id, rows); err != nil {
+			return err
+		}
+	}
 
 	// Rescue не должен бесконечно ждать чтения batch metadata.
 	batchNote := readBoundedBatchKillNote(cmd.Context(), dataDir, id, readBatchNote)
@@ -304,6 +336,85 @@ func sessionsKillCmdRunWithBatchNote(cmd *cobra.Command, args []string, purgeQue
 		return fmt.Errorf("remove lock %s: %w (the process may still hold the handle — retry in a moment)", lockPath, err)
 	}
 	fmt.Fprintf(os.Stderr, "removed lock %s\n", lockPath)
+	return nil
+}
+
+func resolveKillID(id string, rows []coresession.Session, listErr error) (string, error) {
+	if listErr != nil {
+		return "", fmt.Errorf("list sessions: %w", listErr)
+	}
+	if strings.TrimSpace(id) == "" {
+		return "", fmt.Errorf("session ID is empty")
+	}
+
+	exact := 0
+	exactID := ""
+	for _, row := range rows {
+		if row.ID == id {
+			exact++
+			exactID = row.ID
+		}
+	}
+	if exact > 1 {
+		return "", fmt.Errorf("session ID %q is ambiguous: duplicate exact IDs", id)
+	}
+	if exact == 1 {
+		if exactID == "" {
+			return "", fmt.Errorf("resolved session ID is empty")
+		}
+		return exactID, nil
+	}
+
+	var match string
+	count := 0
+	for _, row := range rows {
+		if strings.HasPrefix(coresession.HashID(row.ID), id) {
+			count++
+			match = row.ID
+		}
+	}
+	if count == 0 {
+		return "", fmt.Errorf("session ID %q not found", id)
+	}
+	if count > 1 {
+		return "", fmt.Errorf("session ID %q is ambiguous", id)
+	}
+	if match == "" {
+		return "", fmt.Errorf("resolved session ID is empty")
+	}
+	return match, nil
+}
+
+// lockNamedExactly reports a lock file whose name matches byte for byte: a
+// case-insensitive volume would also find another session's lock.
+func lockNamedExactly(lockPath string) bool {
+	entries, err := os.ReadDir(filepath.Dir(lockPath))
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Name() == filepath.Base(lockPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureUniqueSanitisedLockID(id string, rows []coresession.Session) error {
+	base := sessionlock.SanitiseSessionID(id)
+	count := 0
+	for _, row := range rows {
+		candidate := sessionlock.SanitiseSessionID(row.ID)
+		if candidate == base {
+			count++
+		}
+		if strings.EqualFold(candidate, base) && candidate != base {
+			return fmt.Errorf("session lock basename %q is ambiguous", base)
+		}
+	}
+	if count != 1 {
+		return fmt.Errorf("session lock basename %q is ambiguous", base)
+	}
 	return nil
 }
 

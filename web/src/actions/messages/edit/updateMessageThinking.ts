@@ -1,4 +1,4 @@
-import { ws } from "../../../backend/ws/client";
+import { wsRequest } from "../../../backend";
 import { messagesCarburetor } from "../../../state/transcript/messages";
 
 /**
@@ -8,8 +8,8 @@ import { messagesCarburetor } from "../../../state/transcript/messages";
  * @param thinking - the new thinking text
  * @param partIndex - which thinking part; omitted means the first
  */
-export function updateMessageThinking(messageID: string, thinking: string, partIndex?: number): void {
+export async function updateMessageThinking(messageID: string, thinking: string, partIndex?: number): Promise<void> {
   const sessionID = messagesCarburetor.sessionIDOf(messageID);
-  if (!sessionID) return;
-  ws.send("update_message_thinking", { sessionID, messageID, thinking, partIndex });
+  if (!sessionID) throw new Error("Unable to save: message session is unavailable");
+  await wsRequest("update_message_thinking", { sessionID, messageID, thinking, partIndex });
 }
