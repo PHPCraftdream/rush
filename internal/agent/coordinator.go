@@ -28,6 +28,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
 	"github.com/PHPCraftdream/rush/internal/session"
@@ -808,4 +809,33 @@ func withoutCallOptions(ctx context.Context) context.Context {
 // from the context's CallOptions. "" means no role override.
 func callModelRole(ctx context.Context) config.SelectedModelType {
 	return modelkit.CallModelRole(ctx)
+}
+
+// coordinatorCLIAudience resolves the caller session's actual model provider
+// from durable evidence at a resume/await render site (P1 "lost CLI
+// audience at the detached boundary"): the ASSISTANT row associated with
+// the caller's AgentMessageID. The row exists both before and after the
+// batch runner boundary, so a direct scoped Get(ctx, owner, message-id)
+// answers the question with no marker, no payload field and no global.
+// The owned read already verifies the session; the row must also be an
+// assistant row. A missing row, store or identity is simply not CLI
+// (false); a known non-native row is authoritative, never overridden by
+// any fallback. The provider is never inferred from the entry origin, a
+// child model or a global selection.
+func coordinatorCLIAudience(ctx context.Context, c *coordinator, owner string) bool {
+	messageID := tools.GetMessageFromContext(ctx)
+	if c == nil || c.messages == nil || owner == "" || messageID == "" {
+		return false
+	}
+	m, err := c.messages.Get(ctx, owner, messageID)
+	return err == nil && m.Role == message.Assistant && m.Provider == catalog.LocalCLIProviderID
+}
+
+// BatchCLIAudience is the optional BatchCutoverGlueRuntimeHost capability
+// the batchflow render sites consult (see
+// BatchCutoverGlueComponent.cliAudience): the durable assistant-row lookup
+// above, so the CLI held-question wording survives the detached boundary
+// and later resumed steps without any bridge/step context marker.
+func (h coordinatorBatchGlueHost) BatchCLIAudience(ctx context.Context, owner string) bool {
+	return coordinatorCLIAudience(ctx, h.coordinator, owner)
 }
