@@ -17,8 +17,10 @@ package cfgstore_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -395,4 +397,247 @@ func TestResolveModelContextWindowGatesAfterRevokeOnlyWithCache(t *testing.T) {
 	_, _, _, err = store.ResolveModelContextWindow("custom", "model")
 	require.NoError(t, err)
 	require.NoFileExists(t, p.marker)
+}
+
+// baselineReloadFixture installs the known offline global baseline: one
+// provider, one hook, one MCP server and a literal project network proxy —
+// nothing that touches the network or the shell.
+func baselineReloadFixture(t *testing.T) (consentProject, string) {
+	t.Helper()
+	p := newConsentProject(t)
+	globalPath := filepath.Join(filepath.Dir(p.root), "global-data", "rush.json")
+	writeConsentJSON(t, globalPath, map[string]any{
+		"options": map[string]any{
+			"disable_default_providers": true,
+			"network":                   map[string]any{"proxy": "http://127.0.0.1:1"},
+		},
+		"providers": map[string]any{"globalp": map[string]any{
+			"type":     catwalk.TypeOpenAICompat,
+			"api_key":  "global-key",
+			"base_url": "https://global.invalid/v1",
+			"models":   []any{map[string]any{"id": "gm"}},
+		}},
+		"hooks": map[string]any{"PreToolUse": []any{map[string]any{"command": "echo global"}}},
+		"mcp":   map[string]any{"mine": map[string]any{"type": "stdio", "command": "global-server"}},
+	})
+	return p, globalPath
+}
+
+// The reload path must purge the broken project document and the rotated
+// global values from the published generation for the global-only fallback:
+// a failed strict reload publishes the saved global baseline, whether the
+// settings lock makes the consent change a hard refusal (locked case) or the
+// candidate merely fails to assemble (unlocked case). Mutation oracle: remove
+// the global-only fallback publish call after the failed reload and the
+// approved project blocks stay in the published cfg.
+func TestLockedReloadPublishesGlobalBaselineAfterRevoke(t *testing.T) {
+	for name, locked := range map[string]bool{"locked": true, "unlocked": false} {
+		t.Run(name, func(t *testing.T) {
+			p, globalPath := baselineReloadFixture(t)
+			// The consent gate itself is process-global and ON for both
+			// cases; "locked" adds only the settings lock, which is what
+			// turns a consent change into a hard ErrConsentEpochChanged
+			// refusal (see newConsentReloadHold).
+			restoreConsent := config.SetProjectConsentRequired(true)
+			t.Cleanup(restoreConsent)
+			pending := p.pending(t)
+			require.NotEmpty(t, pending)
+			require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, pending))
+
+			if locked {
+				lockSettings(t, globalPath, "pw")
+				config.SetProcessPassword("pw")
+			}
+
+			// Positive control: the approved Load publishes the project blocks
+			// alongside the global ones.
+			store := p.load(t)
+			_, ok := store.Config().Providers.Get("custom")
+			require.True(t, ok, "positive control: the approved project provider is published")
+			require.Len(t, store.Config().Hooks["PreToolUse"], 2, "positive control: the project and global hooks are both published")
+			require.Contains(t, store.Config().MCP, "local", "positive control: the approved project MCP server is published")
+
+			removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+			require.NoError(t, err)
+			require.NotEmpty(t, removed)
+
+			// Break the project document and rotate the global values AFTER the
+			// revoke, preserving the settings lock field via the existing JSON
+			// helper pair (read, decode, writeConsentJSON).
+			if locked {
+				// Malformed bytes: the lock refusal fires before any
+				// candidate work, so the document is never decoded.
+				require.NoError(t, os.WriteFile(filepath.Join(p.root, "rush.json"), []byte("{damaged"), 0o600))
+			} else {
+				// Syntactically valid JSON with an invalid typed field:
+				// the unlocked reload reaches candidate assembly, which
+				// fails on the non-bool disable_default_providers and
+				// lists the project rush.json path among the refused
+				// config paths.
+				require.NoError(t, os.WriteFile(filepath.Join(p.root, "rush.json"),
+					[]byte(`{"options":{"disable_default_providers":"not-a-bool"}}`), 0o600))
+			}
+			data, err := os.ReadFile(globalPath)
+			require.NoError(t, err)
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal(data, &doc))
+			doc["options"].(map[string]any)["network"] = map[string]any{"proxy": "http://127.0.0.1:9"}
+			doc["providers"] = map[string]any{"globalp": map[string]any{
+				"type":     catwalk.TypeOpenAICompat,
+				"api_key":  "rotated-key",
+				"base_url": "https://rotated.invalid/v1",
+				"models":   []any{map[string]any{"id": "gm"}},
+			}}
+			doc["hooks"] = map[string]any{"PreToolUse": []any{map[string]any{"command": "echo rotated"}}}
+			writeConsentJSON(t, globalPath, doc)
+
+			before := store.Generation()
+			err = store.ReloadFromDisk(context.Background())
+			require.Error(t, err)
+			if locked {
+				// A settings lock turns the consent change into a hard
+				// refusal before any candidate work.
+				require.ErrorIs(t, err, cfgstore.ErrConsentEpochChanged)
+			} else {
+				// Unlocked, the refusal comes from the candidate assembly,
+				// whose error lists the refused config paths — the broken
+				// project document's rush.json path among them.
+				require.ErrorContains(t, err, "rush.json")
+			}
+			require.Equal(t, before+1, store.Generation(), "the failed reload must publish a global-only fallback")
+
+			// The broken project document and the rotated global values must
+			// be purged from the published generation.
+			cfg := store.Config()
+			globalp, ok := cfg.Providers.Get("globalp")
+			require.True(t, ok)
+			require.Equal(t, "global-key", globalp.APIKey, "the fallback keeps the original global provider key")
+			require.Equal(t, "https://global.invalid/v1", globalp.BaseURL)
+			require.NotNil(t, cfg.Options.Network)
+			require.Equal(t, "http://127.0.0.1:1", cfg.Options.Network.Proxy, "the fallback keeps the original proxy")
+			require.Len(t, cfg.Hooks["PreToolUse"], 1)
+			require.Equal(t, "echo global", cfg.Hooks["PreToolUse"][0].Command, "the fallback keeps the original global hook")
+			_, ok = cfg.Providers.Get("custom")
+			require.False(t, ok, "the old project provider must not be in the kept generation")
+			require.NotContains(t, cfg.MCP, "local")
+			require.NotContains(t, cfg.MCP, "external")
+			// The original global gates are preserved: global-only values
+			// need no admission and the revoked project network is gone.
+			require.Nil(t, cfg.ProviderAdmission("globalp"))
+			require.Nil(t, cfg.ProviderAdmission(""))
+		})
+	}
+}
+
+// countMarkerLines counts the sentinel's appends: each expansion appends one
+// "ran" line to the marker file.
+func countMarkerLines(t *testing.T, marker string) int {
+	t.Helper()
+	data, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	return strings.Count(string(data), "ran")
+}
+
+// The global substitution pipeline must run exactly once per phase: the
+// initial load expands every global sentinel once and a healthy reload
+// expands them once more — never twice. Mutation oracle: re-adding an eager
+// PrepareGlobalBaseline call on the load or healthy-reload path expands the
+// global sentinel twice per phase and the count assertions fail.
+func TestGlobalSubstitutionRunsOncePerLoadAndReload(t *testing.T) {
+	p := newConsentProject(t)
+	marker := filepath.Join(filepath.Dir(p.root), "expanded")
+	global := filepath.Join(filepath.Dir(p.root), "global-data", "rush.json")
+	writeConsentJSON(t, global, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"providers": map[string]any{"globalp": map[string]any{
+			"type": catwalk.TypeOpenAICompat,
+			// A shell sentinel APPENDING an observable line: a double
+			// expansion doubles the marker's line count.
+			"api_key":  "$(echo ran >> '" + filepath.ToSlash(marker) + "'; echo key)",
+			"base_url": "https://example.invalid/v1",
+			"models":   []any{map[string]any{"id": "gm"}},
+		}},
+	})
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{"options": map[string]any{"disable_default_providers": true}})
+	writeConsentJSON(t, filepath.Join(p.root, ".mcp.json"), map[string]any{"mcpServers": map[string]any{}})
+	// The only command in the workspace is the global provider's sentinel,
+	// which is global-origin and needs no consent: nothing is pending.
+	require.Empty(t, p.pending(t))
+	store := p.load(t)
+	require.Equal(t, 1, countMarkerLines(t, marker),
+		"the load must expand the global sentinel exactly once")
+	globalp, ok := store.Config().Providers.Get("globalp")
+	require.True(t, ok, "positive control: the global provider is published")
+	require.True(t, strings.HasPrefix(globalp.APIKey, "key"), "the sentinel resolved to its output")
+
+	require.NoError(t, store.ReloadFromDisk(context.Background()))
+	require.Equal(t, 2, countMarkerLines(t, marker),
+		"a healthy reload must expand the global sentinel exactly once more, not twice")
+}
+
+// AutoReload must behave like ReloadFromDisk's deferred fallback: after a
+// failed auto reload (consent revoked, project document broken), the
+// deferred global-baseline publish runs and the pre-revoke global values —
+// not the rotated ones — are what is published. Mutation oracle: replacing
+// the deferred s.fallbackToGlobalBaseline() in runReloadLocked (reload.go)
+// with nothing lets autoReload keep the revoked generation and the
+// assertions fail.
+func TestFailedAutoReloadFallsBackToGlobalBaseline(t *testing.T) {
+	p, globalPath := baselineReloadFixture(t)
+	restoreConsent := config.SetProjectConsentRequired(true)
+	t.Cleanup(restoreConsent)
+	pending := p.pending(t)
+	require.NotEmpty(t, pending)
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, pending))
+
+	// Positive control: the approved Load publishes the project blocks
+	// alongside the global ones.
+	store := p.load(t)
+	_, ok := store.Config().Providers.Get("custom")
+	require.True(t, ok, "positive control: the approved project provider is published")
+	require.Len(t, store.Config().Hooks["PreToolUse"], 2, "positive control: the project and global hooks are both published")
+	require.Contains(t, store.Config().MCP, "local", "positive control: the approved project MCP server is published")
+
+	removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, removed)
+
+	// Break the project document and rotate the global values AFTER the
+	// revoke, so the fallback must publish the ORIGINAL saved global bytes,
+	// never a fresh read of the rotated document.
+	require.NoError(t, os.WriteFile(filepath.Join(p.root, "rush.json"),
+		[]byte(`{"options":{"disable_default_providers":"not-a-bool"}}`), 0o600))
+	data, err := os.ReadFile(globalPath)
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(data, &doc))
+	doc["options"].(map[string]any)["network"] = map[string]any{"proxy": "http://127.0.0.1:9"}
+	doc["providers"] = map[string]any{"globalp": map[string]any{
+		"type":     catwalk.TypeOpenAICompat,
+		"api_key":  "rotated-key",
+		"base_url": "https://rotated.invalid/v1",
+		"models":   []any{map[string]any{"id": "gm"}},
+	}}
+	doc["hooks"] = map[string]any{"PreToolUse": []any{map[string]any{"command": "echo rotated"}}}
+	writeConsentJSON(t, globalPath, doc)
+
+	before := store.Generation()
+	err = store.AutoReload(context.Background())
+	require.Error(t, err, "the revoked, broken auto reload must fail")
+	require.Equal(t, before+1, store.Generation(),
+		"the failed auto reload must publish a global-only fallback generation")
+
+	cfg := store.Config()
+	globalp, ok := cfg.Providers.Get("globalp")
+	require.True(t, ok)
+	require.Equal(t, "global-key", globalp.APIKey, "the fallback keeps the original global provider key")
+	require.Equal(t, "https://global.invalid/v1", globalp.BaseURL)
+	require.NotNil(t, cfg.Options.Network)
+	require.Equal(t, "http://127.0.0.1:1", cfg.Options.Network.Proxy, "the fallback keeps the original proxy")
+	require.Len(t, cfg.Hooks["PreToolUse"], 1)
+	require.Equal(t, "echo global", cfg.Hooks["PreToolUse"][0].Command, "the fallback keeps the original global hook")
+	_, ok = cfg.Providers.Get("custom")
+	require.False(t, ok, "the old project provider must not be in the kept generation")
+	require.NotContains(t, cfg.MCP, "local")
+	require.NotContains(t, cfg.MCP, "external")
 }

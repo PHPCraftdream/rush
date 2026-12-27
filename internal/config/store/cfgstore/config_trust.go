@@ -169,9 +169,9 @@ func sameArtefact(prev, a *consentArtefact) bool {
 // existing semantics: the previous accepted documents (operator-approved UI
 // admissions and prior approved project docs) and, under a settings lock, the
 // carried unsigned blocks. When it changed, a locked store refuses the reload
-// outright rather than re-stamping the carried merged locked state (the
-// previous generation, with its global hooks and provider endpoints, stays
-// published); an unlocked store switches the hold to the captured grants
+// outright rather than re-stamping the carried merged locked state (it
+// refuses to build or read new configuration, and the failed reload may
+// publish the saved global-only baseline); an unlocked store switches the hold to the captured grants
 // alone, dropping the previous documents and unsigned carry so a revoked
 // grant cannot come back through the raw previous generation, while the
 // global-config exemption and the consent diagnostics still apply.
@@ -191,7 +191,7 @@ func (s *ConfigStore) newConsentReloadHold(prev *storeSnapshot, a *consentArtefa
 	// A consent record this generation was not built from, or none at all:
 	// nothing the previous generation admitted may survive.
 	if s.settings != nil && s.settings.AnyLockExists() {
-		slog.Warn("Project consent changed while settings are locked; keeping the previous configuration; restart rush and review it with `rush trust`",
+		slog.Warn("Project consent changed while settings are locked; refusing to build or read new configuration; the reload may publish the saved global-only baseline; restart rush and review it with `rush trust`",
 			"project", consentProjectName(prev.consent, a))
 		return nil, ErrConsentEpochChanged
 	}
