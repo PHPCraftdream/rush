@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Changed: a direct `--role reviewer` run on API-backed (native provider) models can now ask the operator a question (`ask_question`); the automatic reviewer pass still cannot. CLI-model bridges are out of scope and unchanged.
+
 - Fixed: `rush ps` gives heartbeat and settings reads a shared one-second budget per refresh. It keeps rows already read and reports omissions in text and JSON under one shared 3-second frame deadline, and the row cap applies only after visibility and model-filter eligibility, so eligible entries are preferred over hidden ones. Command journaling is best-effort if the audit log is slow.
 
 - Fixed: the CLI tool bridge accepts requests up to its 16 MiB cap; the MCP library cut them at 4 MiB.

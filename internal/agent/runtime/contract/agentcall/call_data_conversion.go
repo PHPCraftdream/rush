@@ -104,6 +104,7 @@ func toSessionCallOptionsSpec(o *CallOptions) *session.CallOptionsSpec {
 		MaxAgentDepth:            o.MaxAgentDepth,
 		AgentDepthSet:            o.AgentDepthSet,
 		RoleContract:             CloneRoleContractForCall(o.RoleContract),
+		AutomaticReviewerPass:    o.AutomaticReviewerPass,
 	}
 }
 
@@ -158,6 +159,7 @@ func fromSessionCallOptionsSpec(spec *session.CallOptionsSpec) (*CallOptions, er
 		MaxAgentDepth:            spec.MaxAgentDepth,
 		AgentDepthSet:            spec.AgentDepthSet,
 		RoleContract:             CloneRoleContractForCall(spec.RoleContract),
+		AutomaticReviewerPass:    spec.AutomaticReviewerPass,
 	}, nil
 }
 
