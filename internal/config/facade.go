@@ -791,6 +791,8 @@ var (
 	ErrMCPCommitUncertain  = cfgstore.ErrMCPCommitUncertain
 	ErrMCPMutationStale    = cfgstore.ErrMCPMutationStale
 	ErrMCPHardLinkTopology = cfgstore.ErrMCPHardLinkTopology
+	// Launch-admission denial (cfgmodel; terminal, distinct from stale).
+	ErrMCPLaunchDenied = cfgmodel.ErrMCPLaunchDenied
 )
 
 // This file holds only rule-18 identity state, root-target converters, and

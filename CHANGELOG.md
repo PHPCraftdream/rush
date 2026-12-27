@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: project MCP launches recheck project consent at launch time against the captured config, including mutations that would reveal a hidden `.mcp.json`, so a consent rejection takes effect before any substitutions or launch without waiting for a reload; global MCP servers are unaffected. Existing sessions are not killed.
+
 - Fixed: a CLI driver claim now promptly replays the wakes that were held for another session, instead of leaving them parked until the first heartbeat tick.
 
 - Fixed: a stopped sub-agent delegation is reported as cancelled, retaining its partial output, instead of appearing to have completed.
