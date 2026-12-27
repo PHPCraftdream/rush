@@ -44,6 +44,16 @@ func (h *hbProvider) LanguageModel(ctx context.Context, modelID string) (fantasy
 // the model actually used. Catalog/listing calls are not recorded.
 type hbLanguageModel struct{ inner fantasy.LanguageModel }
 
+// PinnedConsentAdmission forwards the wrapped model's captured gate.
+func (m *hbLanguageModel) PinnedConsentAdmission() func(context.Context) error {
+	if g, ok := m.inner.(interface {
+		PinnedConsentAdmission() func(context.Context) error
+	}); ok {
+		return g.PinnedConsentAdmission()
+	}
+	return nil
+}
+
 func (m *hbLanguageModel) identity() (string, string) { return m.inner.Provider(), m.inner.Model() }
 
 func (m *hbLanguageModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {

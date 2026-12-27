@@ -3,6 +3,7 @@
 package cfgstore
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -632,4 +633,161 @@ func printable(s string) string {
 		return strconv.QuoteToGraphic(s)
 	}
 	return s
+}
+
+// ConsentWatchInterval is the production poll interval of the project consent
+// watcher the app owns. ConsentWatchMinInterval bounds every interval from
+// below so a misconfigured caller cannot spin.
+const (
+	ConsentWatchInterval    = 10 * time.Second
+	ConsentWatchMinInterval = time.Second
+)
+
+// ConsentWatcher owns a periodic advisory consent check. Use-time admission
+// remains the guarantee; Stop cancels and joins the worker.
+type ConsentWatcher struct {
+	store    *ConfigStore
+	onRevoke func()
+	baseline *consentArtefact // immutable startup capture for the edge API
+	observed *consentArtefact // latest successful read; owned by the poll loop
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopWait time.Duration // zero means consentStopWait
+}
+
+// consentStopWait bounds Stop behind a stuck ledger read or action.
+const consentStopWait = 10 * time.Second
+
+// StartConsentWatcher reports observed revoke-shaped ledger transitions.
+// It returns nil without captured consent. Its first poll uses the startup
+// artefact, not a newer snapshot published by reload. Skipped transitions
+// cannot always be inferred from the final ledger; callers retiring live
+// effects should use StartConsentReconciliation instead.
+func StartConsentWatcher(store *ConfigStore, interval time.Duration, onRevoke func()) *ConsentWatcher {
+	if store == nil {
+		return nil
+	}
+	baseline := store.loadSnapshot().consent
+	if baseline == nil {
+		return nil
+	}
+	w := &ConsentWatcher{store: store, baseline: baseline, onRevoke: onRevoke}
+	return w.startPeriodic(interval, func(ctx context.Context) { w.poll(ctx) })
+}
+
+// StartConsentReconciliation runs reconcile on every tick, even when the
+// ledger has not changed. The callback should check the admissions pinned
+// to live effects, so missed edges and unsuccessful cleanup can be retried.
+// It runs serially with a context canceled by Stop, which waits for it to
+// return. It must not call Stop itself. A store without captured consent or
+// a nil callback does not start a worker. An optional non-nil tick channel
+// replaces the periodic timer for this worker only.
+func (s *ConfigStore) StartConsentReconciliation(interval time.Duration, reconcile func(context.Context), ticks ...<-chan time.Time) *ConsentWatcher {
+	if s == nil || s.loadSnapshot().consent == nil || reconcile == nil {
+		return nil
+	}
+	if len(ticks) != 0 && ticks[0] != nil {
+		return (&ConsentWatcher{}).startLoop(ticks[0], func() {}, reconcile)
+	}
+	return (&ConsentWatcher{}).startPeriodic(interval, reconcile)
+}
+
+func (w *ConsentWatcher) startPeriodic(interval time.Duration, check func(context.Context)) *ConsentWatcher {
+	ticker := time.NewTicker(max(interval, ConsentWatchMinInterval))
+	return w.startLoop(ticker.C, ticker.Stop, check)
+}
+
+// startLoop accepts ticks independently of their source; tests drive the
+// same worker with a manual channel and no wall-clock ticker.
+func (w *ConsentWatcher) startLoop(ticks <-chan time.Time, stopTicks func(), check func(context.Context)) *ConsentWatcher {
+	ctx, cancel := context.WithCancel(context.Background())
+	w.cancel = cancel
+	w.done = make(chan struct{})
+	go func() {
+		defer close(w.done)
+		defer stopTicks()
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-ticks:
+				if !ok || ctx.Err() != nil {
+					return
+				}
+				check(ctx)
+			}
+		}
+	}()
+	return w
+}
+
+// Stop cancels the poll loop and waits, for a bounded time, for the goroutine
+// (and any running action inside poll) to exit; an abandoned action sees the
+// canceled context. Safe to call repeatedly and on a nil watcher.
+func (w *ConsentWatcher) Stop() {
+	if w == nil {
+		return
+	}
+	w.cancel()
+	limit := time.NewTimer(cmp.Or(w.stopWait, consentStopWait))
+	defer limit.Stop()
+	select {
+	case <-w.done:
+	case <-limit.C:
+		slog.Warn("The project consent watcher did not stop in time")
+	}
+}
+
+// poll re-reads the live record under the consent file lock, compares it to
+// the last successful observation (or the startup artefact on the first
+// poll), and reports revoke-shaped transitions. Only the loop calls poll
+// in production; tests can drive an unstarted watcher directly.
+func (w *ConsentWatcher) poll(ctx context.Context) bool {
+	baseline := w.baseline
+	// The same bounded cross-process lock publish holds, derived from the
+	// poll context so Stop interrupts a wedged acquire. The lock is
+	// released by the closure's defer, before any comparison or action.
+	live, err := func() (*consentArtefact, error) {
+		lockCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		lock, err := filelock.AcquireFileLockContext(lockCtx, baseline.path+".lock")
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = lock.Release() }()
+		return readConsentArtefactAt(baseline.path, baseline.project)
+	}()
+	if err != nil {
+		slog.Debug("Cannot read the project consent record for watching", "path", baseline.path, "error", err)
+		return false
+	}
+	prev := w.observed
+	if prev == nil {
+		prev = baseline
+	}
+	w.observed = live
+	if ctx.Err() != nil || sameArtefact(prev, live) || consentGrantGrew(prev, live) {
+		return false
+	}
+	if w.onRevoke != nil {
+		w.onRevoke()
+	}
+	return true
+}
+
+// consentGrantGrew reports whether live is a well-formed grant over prev:
+// the epoch moved forward AND prev's grants are a strict subset of live's
+// (every hash kept, at least one added). Only a strict grant revokes
+// nothing; every other change is revoke-shaped.
+func consentGrantGrew(prev, live *consentArtefact) bool {
+	if prev == nil || live == nil || live.epoch <= prev.epoch || len(live.grants) <= len(prev.grants) {
+		return false
+	}
+	for hash := range prev.grants {
+		if _, ok := live.grants[hash]; !ok {
+			return false
+		}
+	}
+	return true
 }

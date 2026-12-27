@@ -23,6 +23,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/interrupt"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	toolwrap "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/toolwrap"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
@@ -852,4 +853,20 @@ func coordinatorHeldAnswerSinkFor(c *coordinator) BatchHeldAnswerSink {
 		}
 	}
 	return nil
+}
+
+// consentGated publishes the model's streams for the revoke sweep.
+func (a *sessionAgent) consentGated(sessionID string, m Model) Model {
+	m.Model = a.getMailbox(sessionID).ConsentModel(m.Model, modelkit.PinnedConsentAdmission(m.Model))
+	return m
+}
+
+// DrainLiveTurns cancels the live streams whose consent admission now denies.
+func (a *sessionAgent) DrainLiveTurns(ctx context.Context) {
+	for _, mb := range a.mailboxes.Seq2() {
+		if ctx.Err() != nil {
+			return
+		}
+		mb.CancelRevokedStream(ctx)
+	}
 }

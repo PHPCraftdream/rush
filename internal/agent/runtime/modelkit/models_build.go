@@ -322,6 +322,40 @@ func (p *modelsComponent) ClearModelCache() {
 	}
 }
 
+// DropConsentStaleCache evicts pairs with a denied pinned admission in either
+// role. The cache fences gated publications without rotating the global epoch.
+func (p *modelsComponent) DropConsentStaleCache() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p.DropConsentStaleCacheContext(ctx)
+}
+
+// DropConsentStaleCacheContext preserves entries left unchecked by cancellation.
+func (p *modelsComponent) DropConsentStaleCacheContext(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	mu := p.host.modelCacheMu()
+	mu.Lock()
+	cache := p.host.modelCache()
+	mu.Unlock()
+
+	// Legacy Reset-only fixtures cannot enumerate their model values.
+	if bounded, ok := cache.(*BoundedModelPairCache); ok && bounded != nil {
+		stale := func(model fantasy.LanguageModel) bool {
+			admit := PinnedConsentAdmission(model)
+			if ctx.Err() != nil || admit == nil {
+				return false
+			}
+			err := admit(ctx)
+			return err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+		}
+		bounded.RetainWhere(func(pair CachedModelPair) bool {
+			return !stale(pair.Smart.Model) && !stale(pair.Fast.Model)
+		})
+	}
+}
+
 // pinCallTools builds the per-call coder toolset (R3-1) from the caller's
 // already-pinned cfg snapshot and THIS call's context, then drains any
 // agent-build tasks registered on the ready gate. buildTools reads the

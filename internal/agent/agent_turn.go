@@ -156,13 +156,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	agentTools = toolwrap.WithFatalToolErrors(agentTools, fatalTools)
 	ctx = cliprovider.WithTurnTools(ctx, agentTools) // the bridge runs these very objects
 
-	agent := fantasy.NewAgent(
-		providerStreamModel{LanguageModel: smartModel.Model, stall: stall},
-		fantasy.WithSystemPrompt(systemPrompt),
-		fantasy.WithTools(agentTools...),
-		fantasy.WithUserAgent(userAgent),
-	)
-
 	// Bounded: see sessionPreambleMaxDurationDefault doc. No watchdog is
 	// running yet at this point in Run(), so an unbounded ctx here can hang
 	// the turn forever with zero diagnostics if the single DB writer
@@ -438,7 +431,14 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// beginGeneration(runCancel) only for the brief preamble window this
 	// call closes; from here until the turn returns, THIS is the live
 	// cancel an interrupt must hit.
-	genID := a.getMailbox(call.SessionID).BeginGeneration(cancel)
+	mb := a.getMailbox(call.SessionID)
+	genID := mb.BeginGeneration(cancel)
+	agent := fantasy.NewAgent(
+		providerStreamModel{LanguageModel: a.consentGated(call.SessionID, smartModel).Model, stall: stall},
+		fantasy.WithSystemPrompt(systemPrompt),
+		fantasy.WithTools(agentTools...),
+		fantasy.WithUserAgent(userAgent),
+	)
 
 	// Launches the title-generation goroutine; joined later via
 	// titlegen.Joiner once the stream watchdog exists. See

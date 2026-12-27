@@ -444,7 +444,7 @@ func (a *sessionAgent) cancelQueuedSummarize(sessionID string) {
 }
 
 func (a *sessionAgent) runSummarizeBody(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix string) error {
-	return a.turnBudget.RunSummarizeBody(a, ctx, sessionID, opts, smartModel, systemPromptPrefix)
+	return a.turnBudget.RunSummarizeBody(a, ctx, sessionID, opts, a.consentGated(sessionID, smartModel), systemPromptPrefix)
 }
 
 func (a *sessionAgent) PreparePrompt(msgs []message.Message, todos []session.Todo, targetFamily string, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.FilePart) {
@@ -483,11 +483,11 @@ func (a *sessionAgent) CheckRecoverySummaryCost(ctx context.Context, sessionID s
 // mistook the summary sorting after the retained tail (which hid it from the
 // reader) for a design flaw; the summary belongs before the verbatim tail.
 func (a *sessionAgent) runSummarizeSilent(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix string) error {
-	return turnstep.NewRecovery(a).RunSummarizeSilent(ctx, sessionID, opts, smartModel, systemPromptPrefix)
+	return turnstep.NewRecovery(a).RunSummarizeSilent(ctx, sessionID, opts, a.consentGated(sessionID, smartModel), systemPromptPrefix)
 }
 
 func (a *sessionAgent) runSummarizeSilentForRecovery(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, smartModel Model, systemPromptPrefix, retainUserID string, maxOutputTokens int64, state *agentcall.CodexRecoveryState) error {
-	return turnstep.NewRecovery(a).RunSummarizeSilentForRecovery(ctx, sessionID, opts, smartModel, systemPromptPrefix, retainUserID, maxOutputTokens, state)
+	return turnstep.NewRecovery(a).RunSummarizeSilentForRecovery(ctx, sessionID, opts, a.consentGated(sessionID, smartModel), systemPromptPrefix, retainUserID, maxOutputTokens, state)
 }
 
 // SetBatchDriverClaimer wires the driver-marker store onto a coordinator

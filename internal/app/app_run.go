@@ -855,3 +855,21 @@ func flushLoopExit(output io.Writer, mode RunMode, final *RunResult, lastBuffere
 	}
 	return nil
 }
+
+// startConsentWatcher periodically reconciles the admissions pinned to live
+// effects on a strict store. Use-time admission, not polling, enforces consent.
+// New starts it only on success, and releaseResources stops and joins it.
+func (app *App) startConsentWatcher(store *config.ConfigStore, ticks <-chan time.Time) {
+	ctrl, _ := app.AgentCoordinator.(agent.ConsentRevokeController)
+	owner := app.mcpOwner
+	app.consentWatch = store.StartConsentReconciliation(config.ConsentWatchInterval, func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if ctrl != nil {
+			ctrl.RevokeConsentEffects(ctx)
+		}
+		if owner != nil && ctx.Err() == nil {
+			owner.RetireDeniedConsentServers(ctx)
+		}
+	}, ticks)
+}

@@ -1,9 +1,13 @@
 package ping
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"charm.land/fantasy"
@@ -50,4 +54,54 @@ func TestPingProviderSendsOpenCodeSessionHeader(t *testing.T) {
 	for _, s := range sessions {
 		require.Equal(t, modelkit.OpenCodeProcessSessionID(), s)
 	}
+}
+
+// Reusing a model must not reuse the authority to dispatch it.
+func TestPingRechecksConsentOnReusedModel(t *testing.T) {
+	t.Setenv("RUSH_GLOBAL_DATA", t.TempDir())
+	t.Setenv("RUSH_GLOBAL_CONFIG", t.TempDir())
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+	t.Cleanup(config.SetProjectConsentRequired(true))
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	root, dataDir := t.TempDir(), t.TempDir()
+	doc := fmt.Sprintf(`{"disable_default_providers":true,"providers":{"proj":{
+		"id":"proj","type":"openai-compat","base_url":%q,"api_key":"k","discover_models":false,
+		"models":[{"id":"ping-model","context_window":200000,"default_max_tokens":1000}]
+	}}}`, server.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "rush.json"), []byte(doc), 0o600))
+	pending, err := config.PendingProjectCommands(root, dataDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, pending)
+	require.NoError(t, config.ApproveProjectCommands(root, dataDir, pending))
+	store, err := config.Load(root, dataDir, false)
+	require.NoError(t, err)
+	cfg := store.Config()
+	pc, ok := cfg.Providers.Get("proj")
+	require.True(t, ok)
+	require.NotNil(t, cfg.ProviderAdmission(pc.ID))
+	ctx := t.Context()
+	selected := &config.SelectedModel{Provider: pc.ID, Model: "ping-model"}
+	p, err := buildPingProvider(ctx, store, cfg, pc, selected, root)
+	require.NoError(t, err)
+	lm, err := p.LanguageModel(ctx, selected.Model)
+	require.NoError(t, err)
+	call := fantasy.Call{Prompt: fantasy.Prompt{fantasy.NewUserMessage("ping")}}
+	_, err = lm.Generate(ctx, call)
+	require.Error(t, err, "the fixture rejects the approved request at the server")
+	before := requests.Load()
+	require.Positive(t, before)
+
+	removed, err := config.RevokeProjectCommands(root, dataDir)
+	require.NoError(t, err)
+	require.Positive(t, removed)
+	_, err = lm.Stream(ctx, call)
+	require.True(t, modelkit.IsProviderAdmissionDenied(err), "reused model must deny before dispatch: %v", err)
+	_, err = buildPingProvider(ctx, store, cfg, pc, selected, root)
+	require.True(t, modelkit.IsProviderAdmissionDenied(err), "rebuild must also deny: %v", err)
+	require.Equal(t, before, requests.Load())
 }
