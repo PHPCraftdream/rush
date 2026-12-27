@@ -301,6 +301,7 @@ func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, bas
 	reviewerOverrides.FastModel = ""
 	reviewerOverrides.OnFinishHook = ""
 	reviewerOverrides.DisableSubAgents = true
+	reviewerOverrides.AutomaticReviewerPass = true
 	reviewerOverrides.AggregationMode = ""
 	reviewerOverrides.NoSupervision = true
 	reviewerOverrides.SupervisionInterval = 0
