@@ -25,8 +25,12 @@ consent in the global data directory; a new or changed command needs it again.
 Linked git worktrees share the consent of their main checkout. Global config
 needs no consent.
 
+--revoke takes the consent for this project back, without a prompt: its
+commands are withheld again until the next rush trust. Other projects keep
+theirs. A rush process that is already running keeps what it loaded; restart it.
+
 While a settings lock is set (rush lock), allowing needs the settings password
-in --password, with or without --yes.
+in --password, with or without --yes, and so does --revoke.
 
 Consent covers the command as written, not the scripts it starts.`,
 		Example: `
@@ -38,6 +42,9 @@ rush trust --yes --cwd ./project
 
 # While settings are locked
 rush trust --password <password>
+
+# Take the consent back
+rush trust --revoke
 `,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -46,11 +53,23 @@ rush trust --password <password>
 				return err
 			}
 			dataDir, _ := cmd.Flags().GetString("data-dir")
+			out := cmd.OutOrStdout()
+			if revoke, _ := cmd.Flags().GetBool("revoke"); revoke {
+				removed, err := config.RevokeProjectCommands(cwd, dataDir)
+				if err != nil {
+					return fmt.Errorf("revoke consent: %w", err)
+				}
+				if removed == 0 {
+					fmt.Fprintln(out, "Nothing to revoke: this project has no consent.")
+					return nil
+				}
+				fmt.Fprintf(out, "Revoked %d approval(s).\n", removed)
+				return nil
+			}
 			pending, err := config.PendingProjectCommands(cwd, dataDir)
 			if err != nil {
 				return err
 			}
-			out := cmd.OutOrStdout()
 			if len(pending) == 0 {
 				fmt.Fprintln(out, "Nothing to allow: no project command is waiting for consent.")
 				return nil
@@ -79,5 +98,7 @@ rush trust --password <password>
 		},
 	}
 	cmd.Flags().Bool("yes", false, "Allow without a prompt")
+	cmd.Flags().Bool("revoke", false, "Take back the consent for this project")
+	cmd.MarkFlagsMutuallyExclusive("yes", "revoke")
 	return cmd
 }

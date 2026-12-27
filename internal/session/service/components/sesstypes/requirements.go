@@ -41,6 +41,9 @@ type CallOptionsSpec struct {
 	MaxAgentDepth            int           `json:"max_agent_depth,omitempty"`
 	AgentDepthSet            bool          `json:"agent_depth_set,omitempty"`
 	RoleContract             *RoleContract `json:"role_contract,omitempty"`
+	// AutomaticReviewerPass keeps the automatic review turn silent. No
+	// version bump: a binary that drops it never offers that turn a question.
+	AutomaticReviewerPass bool `json:"automatic_reviewer_pass,omitempty"`
 }
 
 // SessionExecutionRequirement is the durable execution requirement of one session.

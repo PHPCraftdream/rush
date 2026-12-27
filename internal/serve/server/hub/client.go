@@ -37,6 +37,19 @@ const (
 	// docs for why the reader must never be the backpressure point (#612).
 	maxConcurrentHandlersPerConn = 12
 
+	// ingressWorkByteBudget bounds the total WIRE bytes of frames whose
+	// decoded handlers are retained by one connection — queued (pending) plus
+	// actively running. Without it a client could hold up to
+	// (workerPoolSize+workQueueDepth)*maxMessageSize of decoded payloads in
+	// memory. Single frames above it are rejected outright; smaller ones
+	// accumulate until release.
+	ingressWorkByteBudget = 64 * 1024 * 1024 // 64 MiB
+
+	// controlIngressByteBudget is DispatchControl's own byte budget, separate
+	// from ingressWorkByteBudget so a flood of work frames can never starve
+	// cancels. At least maxMessageSize, so any single frame is admissible.
+	controlIngressByteBudget = maxMessageSize
+
 	// maxConcurrentControlHandlersPerConn bounds control-plane dispatches (see
 	// dispatchControl) — currently CmdCancelAgent, CmdInterruptAndSend, and
 	// CmdShutdownServer. These never call into AgentCoordinator.Run: they look
@@ -84,6 +97,13 @@ const (
 	// normal events, (2) bounds the byte-budget eviction loop. Live fan-out to
 	// already-connected clients is unaffected.
 	replayMaxEventSize = 1024 * 1024 // 1 MiB per event
+
+	// outboundByteBudget bounds the WIRE bytes a single client may have
+	// queued-and-unsent (charged in trySend, released once writePump has
+	// attempted the write). Without it a slow client accumulates up to
+	// sendBufSize * len(envelope) of outbound buffers. Outbound only —
+	// ingress accounting (ingressWorkByteBudget) is untouched.
+	outboundByteBudget = 64 << 20 // 64 MiB
 )
 
 // workItem is one queued work-shaped dispatch waiting for a free worker.
@@ -116,6 +136,11 @@ type Client struct {
 	sendMu     sync.RWMutex
 	sendClosed bool
 
+	// sendBytes is the outbound byte charge (see outboundByteBudget), guarded
+	// by sendMu; trySend takes the write lock to admit, writePump releases
+	// after each write attempt.
+	sendBytes int
+
 	// workQueue is the bounded queue work-shaped dispatches (see dispatch)
 	// are handed to. A fixed pool of workerPoolSize worker goroutines (see
 	// startWorkers) drains it, so at most workerPoolSize handleX calls run
@@ -145,6 +170,17 @@ type Client struct {
 	workers     sync.WaitGroup
 	ackMu       sync.Mutex
 	ackWaiters  map[*byte]chan struct{}
+	// chargeMu guards the ingress byte-charge accounting below.
+	chargeMu sync.Mutex
+	// pendingCharge is the wire-byte size of the frame readPump just read;
+	// the next Dispatch or DispatchControl consumes it at admission.
+	pendingCharge int
+	// workBytes is the retained charge of admitted work items (pending plus
+	// active), released when each item's fn returns.
+	workBytes int
+	// controlBytes is the analogous retained charge for control-plane
+	// dispatches, against its own budget.
+	controlBytes int
 }
 
 // newClient constructs a Client with its per-connection handler queue/
@@ -182,6 +218,62 @@ func (c *Client) startWorkers() {
 	})
 }
 
+// chargeIngress records len(raw) of the frame just read off the wire; the
+// next Dispatch or DispatchControl consumes it as that frame's charge.
+func (c *Client) chargeIngress(n int) {
+	c.chargeMu.Lock()
+	c.pendingCharge = n
+	c.chargeMu.Unlock()
+}
+
+// resetIngressCharge clears an unconsumed pending charge — readPump calls it
+// after the synchronous onIncoming callback returns, so a frame whose handler
+// dispatched nothing cannot leak its charge into the next frame's admission.
+func (c *Client) resetIngressCharge() {
+	c.chargeMu.Lock()
+	c.pendingCharge = 0
+	c.chargeMu.Unlock()
+}
+
+// takeIngressCharge consumes and returns pendingCharge.
+func (c *Client) takeIngressCharge() int {
+	c.chargeMu.Lock()
+	n := c.pendingCharge
+	c.pendingCharge = 0
+	c.chargeMu.Unlock()
+	return n
+}
+
+// workByteCharge returns the currently retained wire-byte charge (pending +
+// active work items) for deterministic tests.
+func (c *Client) workByteCharge() int {
+	c.chargeMu.Lock()
+	defer c.chargeMu.Unlock()
+	return c.workBytes
+}
+
+// releaseWorkBytes returns a completed work item's charge to its budget.
+func (c *Client) releaseWorkBytes(n int) {
+	c.chargeMu.Lock()
+	c.workBytes -= n
+	c.chargeMu.Unlock()
+}
+
+// releaseControlBytes returns a completed control dispatch's charge.
+func (c *Client) releaseControlBytes(n int) {
+	c.chargeMu.Lock()
+	c.controlBytes -= n
+	c.chargeMu.Unlock()
+}
+
+// controlByteCharge returns the currently retained control-plane charge for
+// deterministic tests.
+func (c *Client) controlByteCharge() int {
+	c.chargeMu.Lock()
+	defer c.chargeMu.Unlock()
+	return c.controlBytes
+}
+
 // dispatch hands fn to the connection's bounded work queue, subject to two
 // protections:
 //
@@ -200,6 +292,11 @@ func (c *Client) startWorkers() {
 //     sent right behind the frame that filled the cap could never even be
 //     read off the socket, let alone dispatched via the separate
 //     control-plane path.
+//   - Byte charge: on admission Dispatch consumes the pending ingress charge
+//     (chargeIngress, wired from readPump) and adds it to c.workBytes —
+//     pending plus active work bytes. Frames that would exceed
+//     ingressWorkByteBudget are rejected with an overload reply without
+//     consuming a queue slot.
 //   - Panic isolation: recovers any panic inside fn, logs it (with a stack
 //     trace) instead of propagating it. Without this, a nil-deref or
 //     out-of-range index triggered by an unexpected payload in ANY handler
@@ -210,9 +307,24 @@ func (c *Client) startWorkers() {
 // function name) used only for logging. msgID is the originating message's
 // correlation ID, used only to shape the overload reply.
 func (c *Client) Dispatch(name, msgID string, fn func()) {
+	size := c.takeIngressCharge()
+	c.chargeMu.Lock()
+	retained := c.workBytes
+	if retained+size > ingressWorkByteBudget {
+		c.chargeMu.Unlock()
+		slog.Warn("ws: ingress work byte budget exceeded, rejecting", "handler", name, "charge", size, "retained", retained)
+		c.Reply(msgID, wire.EventError, nil, "server busy, please retry")
+		return
+	}
+	c.workBytes += size
+	c.chargeMu.Unlock()
 	select {
-	case c.workQueue <- workItem{name: name, fn: fn}:
+	case c.workQueue <- workItem{name: name, fn: func() {
+		defer c.releaseWorkBytes(size)
+		fn()
+	}}:
 	default:
+		c.releaseWorkBytes(size)
 		slog.Warn("ws: work queue full, rejecting", "handler", name)
 		c.Reply(msgID, wire.EventError, nil, "server busy, please retry")
 	}
@@ -223,6 +335,13 @@ func (c *Client) Dispatch(name, msgID string, fn func()) {
 // runs fn in a new goroutine gated by controlSem (a separate, generously-sized
 // semaphore) instead of the work queue, and provides the SAME panic-recovery
 // safety net as dispatch.
+//
+// The control gate (controlSem) stays fully independent of the work queue;
+// its inbound byte accounting uses controlBytes/controlIngressByteBudget —
+// an independent budget so a flood of work frames can never starve a cancel.
+// The frame's pending ingress charge is consumed here exactly once (either
+// Dispatch or DispatchControl runs per frame, never both) and held until fn
+// returns.
 //
 // Why this needs to exist at all: handleIncoming (handlers.go) calls dispatch
 // synchronously from readPump's read loop (server.go). If a cancel/interrupt
@@ -242,14 +361,26 @@ func (c *Client) Dispatch(name, msgID string, fn func()) {
 // worst case against a buggy/malicious client flooding control-plane
 // frames, consistent with never spawning unbounded goroutines.
 func (c *Client) DispatchControl(name, msgID string, fn func()) {
+	size := c.takeIngressCharge()
+	c.chargeMu.Lock()
+	retained := c.controlBytes
+	if retained+size > controlIngressByteBudget {
+		c.chargeMu.Unlock()
+		slog.Warn("ws: control ingress byte budget exceeded, rejecting", "handler", name, "charge", size, "retained", retained)
+		c.Reply(msgID, wire.EventError, nil, "server busy, please retry")
+		return
+	}
+	c.controlBytes += size
+	c.chargeMu.Unlock()
 	select {
 	case c.controlSem <- struct{}{}:
 		c.workers.Add(1)
 		go func() {
 			defer c.workers.Done()
-			runRecovered(name, func() { <-c.controlSem }, fn)
+			runRecovered(name, func() { <-c.controlSem; c.releaseControlBytes(size) }, fn)
 		}()
 	default:
+		c.releaseControlBytes(size)
 		slog.Warn("ws: control queue full, rejecting", "handler", name)
 		c.Reply(msgID, wire.EventError, nil, "server busy, please retry")
 	}
@@ -381,18 +512,33 @@ func (c *Client) closeSend() {
 }
 
 // trySend queues env without blocking and reports whether it was queued.
+// Takes the write lock so the outbound byte charge can be checked atomically:
+// an envelope that would push sendBytes past outboundByteBudget is refused
+// like a full buffer (slow-client backpressure is still the channel bound).
 func (c *Client) trySend(env []byte) bool {
-	c.sendMu.RLock()
-	defer c.sendMu.RUnlock()
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	if c.sendClosed {
+		return false
+	}
+	if len(env) > outboundByteBudget-c.sendBytes {
 		return false
 	}
 	select {
 	case c.send <- env:
+		c.sendBytes += len(env) // charge only successful sends, while held
 		return true
 	default:
 		return false
 	}
+}
+
+// releaseOutboundBytes returns n charged outbound bytes to the budget once
+// writePump has attempted the write (success or error).
+func (c *Client) releaseOutboundBytes(n int) {
+	c.sendMu.Lock()
+	c.sendBytes -= n
+	c.sendMu.Unlock()
 }
 
 // replyAndWait queues a reply and waits until the write pump confirms it reached the socket.
@@ -454,8 +600,12 @@ func (c *Client) writePump() {
 				_ = c.conn.WriteMessage(websocket.CloseMessage, []byte{})
 				return
 			}
-			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-				slog.Debug("ws: write error", "err", err)
+			writeErr := c.conn.WriteMessage(websocket.TextMessage, msg)
+			// Release the outbound charge before advancing, on both the
+			// success and the error path — the bytes are no longer queued.
+			c.releaseOutboundBytes(len(msg))
+			if writeErr != nil {
+				slog.Debug("ws: write error", "err", writeErr)
 				return
 			}
 			c.ackMu.Lock()

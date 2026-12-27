@@ -613,3 +613,39 @@ type WakeSchedule struct {
 	CreatedAt      int64          `json:"created_at"`
 	UpdatedAt      int64          `json:"updated_at"`
 }
+
+type WebQueueBlob struct {
+	ID              string         `json:"id"`
+	SessionID       string         `json:"session_id"`
+	Sha256          string         `json:"sha256"`
+	Bytes           []byte         `json:"bytes"`
+	DeclaredSize    int64          `json:"declared_size"`
+	State           string         `json:"state"`
+	CommittedItemID sql.NullString `json:"committed_item_id"`
+}
+
+type WebQueueItem struct {
+	ID               string         `json:"id"`
+	SessionID        string         `json:"session_id"`
+	ClientOpID       string         `json:"client_op_id"`
+	Seq              int64          `json:"seq"`
+	Revision         int64          `json:"revision"`
+	State            string         `json:"state"`
+	PayloadJson      string         `json:"payload_json"`
+	OpDigest         string         `json:"op_digest"`
+	ExecutionID      sql.NullString `json:"execution_id"`
+	AttemptFence     sql.NullInt64  `json:"attempt_fence"`
+	CreatedAt        int64          `json:"created_at"`
+	UpdatedAt        int64          `json:"updated_at"`
+	LastError        sql.NullString `json:"last_error"`
+	ExecutionOutcome sql.NullString `json:"execution_outcome"`
+}
+
+type WebQueueOp struct {
+	SessionID  string `json:"session_id"`
+	ClientOpID string `json:"client_op_id"`
+	ItemID     string `json:"item_id"`
+	Outcome    string `json:"outcome"`
+	OpDigest   string `json:"op_digest"`
+	SettledAt  int64  `json:"settled_at"`
+}

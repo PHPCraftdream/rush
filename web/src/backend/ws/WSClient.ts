@@ -1,6 +1,7 @@
 import type { WSMessage } from "../../domain/types";
 import { connectionCarburetor } from "../../state/link/connection";
 import { DeliveryWatch } from "./DeliveryWatch";
+import { correlateSession } from "./requests/correlateSession";
 
 type Handler = (msg: WSMessage) => void;
 
@@ -140,7 +141,7 @@ export class WSClient {
     const sock = this.socket;
     if (!sock || sock.readyState !== WebSocket.OPEN) return false;
     const watched = this.delivery.idFor(type, id);
-    const frame = JSON.stringify({ type, payload, id: watched ?? id });
+    const frame = JSON.stringify({ type, payload, id: correlateSession(watched ?? id, payload) });
     try {
       sock.send(frame);
     } catch {

@@ -3,6 +3,9 @@ package clipmcp
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -86,4 +89,91 @@ func TestToolBridgeCallIsReportedToTheWatchdog(t *testing.T) {
 	callMCPTool(t, client, "Bash", map[string]any{"command": "x"})
 	require.Equal(t, int32(1), during.Load())
 	require.Zero(t, running.Load())
+}
+
+// rejectOversizedToolArguments must reject any tool call whose encoded
+// arguments exceed maxToolArgumentsBytes before the bridge is invoked.
+//
+// Mutation: delete rejectOversizedToolArguments(srv) in mcpserver.go — the
+// oversized call then succeeds and calls becomes 2.
+func TestToolBridgeRejectsOversizedArguments(t *testing.T) {
+	var calls atomic.Int32
+	bridge := testToolBridge{tools: []BridgeTool{bridgeTestTool()}, call: func(context.Context, fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		calls.Add(1)
+		return fantasy.NewTextResponse("ok"), nil
+	}}
+	client := connectMCPTestClient(t, newBridgeTestServer(t, t.Context(), bridge))
+	require.False(t, callMCPTool(t, client, "Bash", map[string]any{"command": "x"}).IsError)
+	require.True(t, callMCPTool(t, client, "Bash", map[string]any{"command": strings.Repeat("x", maxToolArgumentsBytes)}).IsError)
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// A body between the SDK's 4 MiB default and the bridge's cap is accepted.
+func TestBridgeAcceptsBodyAboveSDKDefault(t *testing.T) {
+	srv, err := newRushMCPServer(WithToolBridge(t.Context(), nil), nil, bridgeSchemaSessions{}, "session", t.TempDir(), "test-token", nil)
+	require.NoError(t, err)
+	t.Cleanup(srv.Stop)
+
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"bridge-cap-probe","version":"0.0.1"}}}`
+	body := initialize + strings.Repeat(" ", 5<<20)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.mcpURL(), strings.NewReader(body))
+	require.NoError(t, err)
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	_, err = io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, response.StatusCode)
+}
+
+// bridgeBodyLimit must cap every POST (declared or chunked) at the exact
+// boundary; NewRushMCPServer wires it around the whole auth handler.
+//
+// Mutation: delete the MaxBytesReader line in bridgeBodyLimit — oversized
+// and chunked cases then return 200 instead of 413.
+func TestBridgeBodyLimitTransportCap(t *testing.T) {
+	// The SDK caps bodies at 4 MiB by itself: only a lower bound shows that
+	// this server's own wrapper is wired in.
+	previous := maxBridgeBodyBytes
+	maxBridgeBodyBytes = 64 << 10
+	t.Cleanup(func() { maxBridgeBodyBytes = previous })
+	limit := int(maxBridgeBodyBytes)
+
+	srv, err := newRushMCPServer(WithToolBridge(t.Context(), nil), nil, bridgeSchemaSessions{}, "session", t.TempDir(), "test-token", nil)
+	require.NoError(t, err)
+	t.Cleanup(srv.Stop)
+
+	initialize := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"bridge-cap-probe","version":"0.0.1"}}}`)
+	padded := func(total int) string {
+		body := make([]byte, 0, total)
+		body = append(body, initialize...)
+		body = append(body, []byte(strings.Repeat(" ", total-len(initialize)))...)
+		return string(body)
+	}
+	post := func(body string, declared bool) int {
+		t.Helper()
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.mcpURL(), strings.NewReader(body))
+		require.NoError(t, err)
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("Content-Type", "application/json")
+		if declared {
+			request.ContentLength = int64(len(body))
+		} else {
+			request.ContentLength = -1 // transport frames the body as chunked
+		}
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		_, err = io.Copy(io.Discard, response.Body)
+		require.NoError(t, err)
+		return response.StatusCode
+	}
+
+	require.Equal(t, http.StatusOK, post(padded(limit), true), "initialize at the exact cap passes (declared)")
+	require.Equal(t, http.StatusOK, post(padded(limit), false), "initialize at the exact cap passes (chunked)")
+	require.Equal(t, http.StatusRequestEntityTooLarge, post(padded(limit+1), true), "one byte over the cap is rejected (declared)")
+	require.Equal(t, http.StatusRequestEntityTooLarge, post(padded(limit+1), false), "one byte over the cap is rejected (chunked)")
 }

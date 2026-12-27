@@ -37,6 +37,8 @@ var eventClasses = map[string]eventClass{
 	wire.EventSummarizeQueued: eventSession, wire.EventScopedModels: eventNeverPinned,
 	wire.EventSessionLiveWork: eventSession, wire.EventSessionWakeSchedules: eventSession,
 	wire.EventSessionBatchWork: eventSession, wire.EventBatchControlResult: eventSession,
+	wire.EventQueueState: eventSession, wire.EventQueueReceipt: eventSession,
+	wire.EventQueueExecution: eventSession, wire.EventQueueHint: eventSession,
 }
 
 type eventMetadata struct {

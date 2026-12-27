@@ -151,7 +151,9 @@ func (s *WakeScheduleStore) visit(ctx context.Context, treeID string, f func(con
 		return false, err
 	}
 	defer release()
-	if err := f(ctx, s.onHandles(conns.Write)); err != nil {
+	t := s.onHandles(conns.Write)
+	t.treeID = treeID
+	if err := f(ctx, t); err != nil {
 		return false, err
 	}
 	return hasActive(ctx, conns)

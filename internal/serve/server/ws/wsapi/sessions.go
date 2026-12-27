@@ -113,7 +113,7 @@ func refuseChildRun(ctx context.Context, a *appPkg.App, c *hub.Client, msgID, se
 	if refusal == nil {
 		return false
 	}
-	c.Reply(msgID, wire.EventError, nil, refusal.Error())
+	c.Reply(msgID, wire.EventError, map[string]string{"sessionID": sessionID}, refusal.Error())
 	return true
 }
 

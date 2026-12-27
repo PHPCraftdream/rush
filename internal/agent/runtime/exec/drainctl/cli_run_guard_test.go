@@ -1,9 +1,12 @@
 package drainctl
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
@@ -23,6 +26,23 @@ func claudeGuard(call agentcall.SessionAgentCall) *clipspec.TurnGuard {
 func TestCLIRunGuardPassesRemainingBudget(t *testing.T) {
 	require.Equal(t, []string{"--max-budget-usd", "1.5000"}, claudeGuard(agentcall.SessionAgentCall{MaxCost: 2}).Args(nil))
 	require.Empty(t, claudeGuard(agentcall.SessionAgentCall{}).Args(nil))
+}
+
+// A CLI that reports no cost gets one warning per model on the run's own
+// diagnostic writer.
+//
+// Revert-check: WithCLIRunGuard: leave Notices unset; turn_guard.go: drop the
+// LoadOrStore return (two lines).
+func TestCLIRunGuardWarnsOnceThatMaxCostIsNotEnforced(t *testing.T) {
+	var notices bytes.Buffer
+	ctx := agentcall.WithRateLimitNotifySink(context.Background(), &notices)
+	ctx = WithCLIRunGuard(ctx, spentBudget(0), agentcall.SessionAgentCall{MaxCost: 1})
+	// The warning is remembered per process, so the model id is unique.
+	spec := clipspec.CLISpec{Binary: "codex", ModelID: fmt.Sprintf("cli-codex-%d", time.Now().UnixNano())}
+	for range 2 {
+		require.Empty(t, clipspec.NewTurnGuard(ctx, spec).Args(nil))
+	}
+	require.Equal(t, 1, strings.Count(notices.String(), "--max-cost is not enforced for "+spec.ModelID))
 }
 
 // Revert-check: turn_guard.go add: never call guard.Loop.

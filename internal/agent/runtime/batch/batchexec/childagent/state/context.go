@@ -84,8 +84,11 @@ func BatchToolTailContinuationFor(ctx context.Context, childSessionID string) bo
 }
 
 func BridgeInvocationFrom(ctx context.Context) (BridgeInvocation, bool) {
+	if ctx == nil {
+		return BridgeInvocation{}, false
+	}
 	inv, _ := ctx.Value(BridgeInvocationKey{}).(BridgeInvocation)
-	if ctx == nil || inv.RegistryID == "" {
+	if inv.RegistryID == "" {
 		return BridgeInvocation{}, false
 	}
 	return inv, true

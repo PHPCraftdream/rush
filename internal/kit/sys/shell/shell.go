@@ -25,6 +25,7 @@ import (
 	"mvdan.cc/sh/v3/interp"
 	"mvdan.cc/sh/v3/syntax"
 
+	envkit "github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shpolicy"
 )
@@ -540,10 +541,16 @@ func ExpandValue(ctx context.Context, value string, env []string) (string, error
 				stream: "stderr",
 				state:  limits,
 			}
+			// $(...) runs programs: it gets the environment minus every
+			// .env variable (empty allow list). The $VAR expansion of the
+			// surrounding value still sees them above — explicit mappings
+			// like an MCP server's "env" entry resolve from .env — but no
+			// child process of the substitution inherits them.
+			substEnv := envkit.Child(env)
 			runnerOpts := []interp.RunnerOption{
 				interp.StdIO(nil, stdout, stderr),
 				interp.Interactive(false),
-				interp.Env(expand.ListEnviron(env...)),
+				interp.Env(expand.ListEnviron(substEnv...)),
 				interp.Dir(s.cwd),
 				// Nested in-process runner: its children share the
 				// parent's ctx-driven kill, and the parent Run's pid

@@ -62,6 +62,8 @@ type (
 
 var (
 	WithToolActivity = clipspec.WithToolActivity
+	BudgetStopFails  = clipspec.BudgetStopFails
+	WithFailedCost   = clipspec.WithFailedCost
 	TrackTools       = clipspec.TrackTools
 )
 

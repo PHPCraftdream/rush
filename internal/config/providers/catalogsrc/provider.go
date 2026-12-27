@@ -154,8 +154,10 @@ var (
 // and whether or not auto update is enabled.
 //
 // It will:
-// 1. if auto update is disabled, it'll return the embedded providers at the
-// time of release.
+// 1. unless the process opted in via RUSH_PROVIDER_NETWORK_UPDATE=1, the
+// syncers are offline: they serve the on-disk cache (including one filled
+// by rush update-providers) or the embedded release catalog, never the
+// network. disable_provider_auto_update stays a hard off that wins.
 // 2. load the cached providers
 // 3. try to get the fresh list of providers, and return either this new list,
 // the cached list, or the embedded list if all others fail.
@@ -163,8 +165,9 @@ func Providers(cfg *cfgmodel.Config) ([]catwalk.Provider, error) {
 	providerOnce.Do(func() {
 		var wg sync.WaitGroup
 		providers := csync.NewSlice[catwalk.Provider]()
-		autoupdate := !cfg.Options.DisableProviderAutoUpdate
-		customProvidersOnly := cfg.Options.DisableDefaultProviders
+		opts := cfg.Options
+		autoupdate := providerNetworkUpdate() && (opts == nil || !opts.DisableProviderAutoUpdate)
+		customProvidersOnly := opts != nil && opts.DisableDefaultProviders
 
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
@@ -195,7 +198,7 @@ func Providers(cfg *cfgmodel.Config) ([]catwalk.Provider, error) {
 			items, err := catwalkSyncer.Get(ctx)
 			if err != nil {
 				catwalkURL := fmt.Sprintf("%s/v2/providers", cmp.Or(os.Getenv("CATWALK_URL"), defaultCatwalkURL))
-				catwalkErr = fmt.Errorf("Rush was unable to fetch an updated list of providers from %s. Consider setting RUSH_DISABLE_PROVIDER_AUTO_UPDATE=1 to use the embedded providers bundled at the time of this Rush release. You can also update providers manually. For more info see rush update-providers --help.\n\nCause: %w", catwalkURL, err) //nolint:staticcheck
+				catwalkErr = fmt.Errorf("Rush was unable to fetch an updated list of providers from %s. Unset RUSH_PROVIDER_NETWORK_UPDATE to use the embedded providers bundled at the time of this Rush release. You can also update providers manually. For more info see rush update-providers --help.\n\nCause: %w", catwalkURL, err) //nolint:staticcheck
 				return
 			}
 			providers.Append(items...)
@@ -229,6 +232,10 @@ func Providers(cfg *cfgmodel.Config) ([]catwalk.Provider, error) {
 		if !customProvidersOnly {
 			providerList = withCodexProvider(providerList)
 		}
+		// Built-in trust: on every path (embedded, downloaded, cached)
+		// a built-in provider keeps its release endpoint and key env name.
+		PinBuiltIns(providerList)
+		SanitizeCatalog(providerList)
 		providerErr = errors.Join(catwalkErr, hyperErr)
 	})
 	return providerList, providerErr

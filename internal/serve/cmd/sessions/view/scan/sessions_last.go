@@ -4,15 +4,20 @@ package sessscan
 // session, with the sub-agent activity pulse note.
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/app"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sesskit"
 	sessobs "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	sessview "github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/view"
+	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/spf13/cobra"
 )
 
@@ -66,42 +71,40 @@ func sessionsLastCmdRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid format: %s (must be text or ndjson)", format)
 	}
 
-	a, err := cmdkit.SetupApp(cmd)
+	cwd, err := cmdkit.ResolveCwd(cmd)
 	if err != nil {
 		return err
 	}
-	defer a.Shutdown()
-
-	// Fix (pre-existing): resolveSessionID returned the full session but
-	// the next call passed args[0] (which may be a short hash). On a
-	// short-hash invocation that meant Messages.List got the hash, no
-	// match, empty output. Use the resolved ID.
-	sess, sessErr := cmdkit.ResolveSessionID(cmd.Context(), a.Sessions, args[0])
-	if sessErr != nil {
-		// Fallback: search the other known stores read-only before giving
-		// up (found-in-selected-store behavior is untouched and its output
-		// stays byte-identical).
-		cwd, cwdErr := cmdkit.ResolveCwd(cmd)
-		if cwdErr != nil {
-			return cwdErr
-		}
-		hit, probes, ferr := sessobs.FindSessionInStores(cmd.Context(), cwd, cmd, sessobs.StoreFlag(cmd), args[0])
-		if ferr != nil {
-			return ferr
-		}
-		if hit == nil {
-			return sessobs.NotFoundAcrossStores(args[0], sessErr, probes)
-		}
-		defer hit.Observer.Close()
-		out := os.Stdout
-		if format == "ndjson" {
-			out = os.Stderr
-		}
-		fmt.Fprintln(out, "found in store", hit.Label)
-		a, sess = hit.Observer.App, hit.Session
+	if err := cmdkit.CheckObserverGatesAt(cwd, cmd); err != nil {
+		return err
 	}
+	dataDir, err := sessobs.ResolveDataDirFrom(cwd, cmd)
+	if err != nil {
+		return err
+	}
+	// Nothing is printed inside the read: it may run more than once.
+	var out bytes.Buffer
+	err = sessobs.ReadSession(cmd.Context(), cwd, cmd, dataDir, args[0], func(label string) {
+		stream := os.Stdout
+		if format == "ndjson" {
+			stream = os.Stderr
+		}
+		fmt.Fprintln(stream, "found in store", label)
+	}, func(obs *sessobs.Observer, sess coresession.Session) error {
+		out.Reset()
+		return writeSessionTail(cmd.Context(), &out, obs.App, sess, n, format, withSubagents)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(out.Bytes())
+	return err
+}
 
-	messages, err := a.Messages.List(cmd.Context(), sess.ID)
+// writeSessionTail renders the last n messages of sess to w.
+func writeSessionTail(ctx context.Context, w io.Writer, a *app.App, sess coresession.Session, n int, format string, withSubagents bool) error {
+	// sess.ID, not the argument, which may be a short hash.
+	messages, err := a.Messages.List(ctx, sess.ID)
 	if err != nil {
 		return fmt.Errorf("failed to list messages: %w", err)
 	}
@@ -119,7 +122,7 @@ func sessionsLastCmdRun(cmd *cobra.Command, args []string) error {
 	// last one in the window. That's the signal finishReasonLabel uses to
 	// tell a transient, auto-retried error from a terminal one.
 	for i, msg := range messages {
-		sessview.PrintMessageWithTime(os.Stdout, msg, format, now, callCtx, i < len(messages)-1)
+		sessview.PrintMessageWithTime(w, msg, format, now, callCtx, i < len(messages)-1)
 	}
 
 	// Opt-in (--with-subagents): after the parent's own stream, render each
@@ -127,7 +130,7 @@ func sessionsLastCmdRun(cmd *cobra.Command, args []string) error {
 	// Default-hidden — without the flag we print only the parent rows (plus
 	// the one-line pulse note below), never a child's message content inline.
 	if withSubagents {
-		sessview.PrintSubAgentTranscripts(cmd.Context(), os.Stdout, a, sess.ID, format, now)
+		sessview.PrintSubAgentTranscripts(ctx, w, a, sess.ID, format, now)
 	}
 
 	// Sub-agent pulse: `last` shows only the TOP-LEVEL session's rows, so an
@@ -137,8 +140,8 @@ func sessionsLastCmdRun(cmd *cobra.Command, args []string) error {
 	// delegation is actively running. Text format only — ndjson consumers
 	// get the structured signal from `sessions locks --json` / `show --json`.
 	if format == "text" {
-		if note := sesskit.SubAgentActivityNote(cmd.Context(), a, sess.ID, sess.UpdatedAt, now); note != "" {
-			fmt.Fprintf(os.Stdout, "[%s]\n\n", note)
+		if note := sesskit.SubAgentActivityNote(ctx, a, sess.ID, sess.UpdatedAt, now); note != "" {
+			fmt.Fprintf(w, "[%s]\n\n", note)
 		}
 	}
 	return nil

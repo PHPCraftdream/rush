@@ -36,7 +36,7 @@ type Guard func(ctx context.Context, l jobbatch.Launch, report func(jobbatch.Res
 type Executor[E, P any] struct {
 	env                E
 	Family             func(string) (LeafFamily[E, P], bool)
-	Prepare            func(context.Context, E, json.RawMessage) (P, func(), error)
+	Prepare            func(context.Context, E, jobbatch.Launch, json.RawMessage) (P, func(), error)
 	DecorateExecution  func(jobbatch.Execution) jobbatch.Execution
 	WithLease          func(jobbatch.Execution, func()) jobbatch.Execution
 	StartError         func(string, error) error
@@ -55,7 +55,7 @@ type LeafFamily[E, P any] func(context.Context, E, jobbatch.Launch, P, func(jobb
 func NewExecutor[E, P any](
 	env E,
 	family func(string) (LeafFamily[E, P], bool),
-	prepare func(context.Context, E, json.RawMessage) (P, func(), error),
+	prepare func(context.Context, E, jobbatch.Launch, json.RawMessage) (P, func(), error),
 	withLease func(jobbatch.Execution, func()) jobbatch.Execution,
 	startError func(string, error) error,
 	bindingUnavailable error,
@@ -78,7 +78,7 @@ func (e Executor[E, P]) Start(ctx context.Context, l jobbatch.Launch, report fun
 		if !ok {
 			return nil, e.StartError(CodeUnknownKind, errors.New("no family for kind"))
 		}
-		payload, release, err := e.Prepare(ctx, e.env, l.Task.Payload)
+		payload, release, err := e.Prepare(ctx, e.env, l, l.Task.Payload)
 		if err != nil {
 			return nil, err
 		}

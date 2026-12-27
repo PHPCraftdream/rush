@@ -301,6 +301,7 @@ func runFreshReviewerPhase(env RunEnv, ctx context.Context, parentID string, bas
 	reviewerOverrides.FastModel = ""
 	reviewerOverrides.OnFinishHook = ""
 	reviewerOverrides.DisableSubAgents = true
+	reviewerOverrides.AutomaticReviewerPass = true
 	reviewerOverrides.AggregationMode = ""
 	reviewerOverrides.NoSupervision = true
 	reviewerOverrides.SupervisionInterval = 0
@@ -437,15 +438,20 @@ func reviewerDiffEvidence(basis *review.ReviewBasis) string {
 	if !basis.Before.OK || !after.OK {
 		return "changed-file/diff evidence unavailable: before/after snapshot unavailable"
 	}
-	paths, useBase := reviewerDiffPaths(basis, after)
+	paths, untracked, useBase := reviewerDiffPaths(basis, after)
 	fallback := !useBase
 	var diff string
 	var err error
 	if useBase {
 		diff, err = review.EvidenceGit(context.Background(), basis.WorkingDir, "-c", "core.quotepath=off", "-c", "diff.renames=true", "diff", basis.BaseHead)
-	} else {
+	} else if len(paths) > 0 { // no paths would diff the whole tree
 		args := append([]string{"-c", "core.quotepath=off", "diff", "HEAD", "--"}, paths...)
 		diff, err = review.EvidenceGit(context.Background(), basis.WorkingDir, args...)
+	}
+	if err != nil {
+		// A failing tracked diff (an unborn HEAD is the usual cause) must not
+		// swallow the untracked hunks: they are still rendered below.
+		diff = ""
 	}
 	shown, omitted := boundedReviewerDiffPaths(paths)
 	var b strings.Builder
@@ -457,10 +463,9 @@ func reviewerDiffEvidence(basis *review.ReviewBasis) string {
 		fmt.Fprintf(&b, "[reviewer diff cut: %s]\n", reviewerDiffFallbackCut)
 	}
 	if err != nil {
-		fmt.Fprintf(&b, "diff contents unavailable: %v", err)
-		return b.String()
+		fmt.Fprintf(&b, "diff contents unavailable: %v\n", err)
 	}
-	boundedDiff, truncated := truncateReviewerDiff(diff)
+	boundedDiff, truncated := truncateReviewerDiff(diff + review.BoundedUntrackedDiff(context.Background(), basis.WorkingDir, untracked, shown, reviewerDiffRuneLimit))
 	b.WriteString(boundedDiff)
 	if truncated {
 		b.WriteString("\n[reviewer diff cut: diff contents truncated at size cap]")
@@ -468,7 +473,15 @@ func reviewerDiffEvidence(basis *review.ReviewBasis) string {
 	return b.String()
 }
 
-func reviewerDiffPaths(basis *review.ReviewBasis, after review.GitSnapshot) ([]string, bool) {
+func reviewerDiffPaths(basis *review.ReviewBasis, after review.GitSnapshot) (paths, untracked []string, useBase bool) {
+	untracked = review.UntrackedDuringRun(basis.Before, after)
+	paths, useBase = reviewerBaseDiffPaths(basis, after)
+	paths = append(slices.Clip(paths), untracked...)
+	slices.Sort(paths)
+	return slices.Compact(paths), untracked, useBase
+}
+
+func reviewerBaseDiffPaths(basis *review.ReviewBasis, after review.GitSnapshot) ([]string, bool) {
 	fallback := review.ChangedDuringRun(basis.Before, after)
 	if basis.BaseHead == "" {
 		return fallback, false
@@ -487,26 +500,26 @@ func reviewerDiffPaths(basis *review.ReviewBasis, after review.GitSnapshot) ([]s
 }
 
 func reviewerDiffHeaderPaths(diff string) []string {
-	seen := make(map[string]struct{})
 	var paths []string
 	for _, line := range strings.Split(diff, "\n") {
-		if !strings.HasPrefix(line, "diff --git a/") {
+		if quoted, ok := strings.CutPrefix(line, `diff --git "`); ok {
+			left, right, pair := strings.Cut(quoted, `" "`)
+			if !pair {
+				continue
+			}
+			paths = append(paths,
+				strings.TrimPrefix(review.UnquoteGitPath(`"`+left+`"`), "a/"),
+				strings.TrimPrefix(review.UnquoteGitPath(`"`+strings.TrimSuffix(right, `"`)+`"`), "b/"))
 			continue
 		}
-		rest := strings.TrimPrefix(line, "diff --git a/")
-		sep := strings.LastIndex(rest, " b/")
-		if sep < 0 {
-			continue
-		}
-		for _, path := range []string{rest[:sep], rest[sep+3:]} {
-			if _, ok := seen[path]; !ok {
-				seen[path] = struct{}{}
-				paths = append(paths, path)
+		if rest, ok := strings.CutPrefix(line, "diff --git a/"); ok {
+			if sep := strings.LastIndex(rest, " b/"); sep >= 0 {
+				paths = append(paths, rest[:sep], rest[sep+3:])
 			}
 		}
 	}
 	slices.Sort(paths)
-	return paths
+	return slices.Compact(paths)
 }
 
 func boundedReviewerDiffPaths(paths []string) ([]string, int) {
@@ -532,7 +545,7 @@ func reviewerChangedPathSummary(basis *review.ReviewBasis) string {
 	if !after.OK {
 		return "changed paths unavailable: after snapshot unavailable"
 	}
-	paths, useBase := reviewerDiffPaths(basis, after)
+	paths, _, useBase := reviewerDiffPaths(basis, after)
 	shown, omitted := boundedReviewerDiffPaths(paths)
 	var b strings.Builder
 	fmt.Fprintf(&b, "changed paths: %s\n[diff details omitted; paths retained]", strings.Join(shown, ", "))

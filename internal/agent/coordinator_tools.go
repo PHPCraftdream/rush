@@ -96,8 +96,7 @@ var orchestratorStrippedToolNames = toolset.OrchestratorStrippedToolNames()
 //
 // R3-1: the gate is now the PER-CALL predicate workerSubAgentActiveForCall,
 // so an explicit --role fast/worker/reviewer call's tool set agrees with
-// the prompt/model chosen for the SAME call instead of with the shared
-// activeModelRole field.
+// the prompt/model chosen for the SAME call.
 func (c *coordinator) buildToolsAgentConfigForCall(ctx context.Context, cfg *config.Config, agent config.Agent, isSubAgent bool) config.Agent {
 	return toolset.NewComponent(newToolsComponent(c)).BuildToolsAgentConfigForCall(ctx, cfg, agent, isSubAgent)
 }
@@ -625,7 +624,7 @@ func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filt
 		allowedControls = toolwrap.FilterRoleToolNames(ctx, allowed)
 	}
 	filteredTools = modelcontrol.WithoutPlaceholders(filteredTools)
-	filteredTools = toolwrap.DecoratePolicyTools(filteredTools, toolwrap.RestrictedRunAuthorizer(h.coordinator.permissions), hookRunner, isSubAgent)
+	filteredTools = toolwrap.DecoratePolicyTools(filteredTools, toolwrap.RestrictedRunAuthorizer(h.coordinator.permissions), hookRunner, isSubAgent, toolwrap.ProtectedPaths(cfg, h.ConfigStore())...)
 	filteredTools = toolwrap.FilterRoleContractTools(ctx, filteredTools)
 	buildCtx := ctx
 	if current := toolwrap.RoleContractFromContext(ctx); current != nil {
@@ -676,7 +675,7 @@ func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filt
 			if !batchWorkTarget(name) {
 				continue
 			}
-			inv := BatchInvocation{Origin: "coordinator", Delivery: batchFamilyDelivery(name), BackgroundEscape: batchEscapeNever, WaiterRank: 0, BackgroundJobDefaultTimeout: wall, BackgroundJobDefaultIdleTimeout: idle, BackgroundJobDefaultsSet: true, Policy: batchLeafPolicyContext{RestrictedToolset: fingerprint, RoleContract: agentcall.CloneRoleContractForCall(roleContract)}}
+			inv := BatchInvocation{Origin: "coordinator", Delivery: batchFamilyDelivery(name), BackgroundEscape: batchEscapeNever, WaiterRank: 0, BackgroundJobDefaultTimeout: wall, BackgroundJobDefaultIdleTimeout: idle, BackgroundJobDefaultsSet: true, roleConfig: cfg, Policy: batchLeafPolicyContext{RestrictedToolset: fingerprint, RoleContract: agentcall.CloneRoleContractForCall(roleContract)}}
 			if name == tools.BashToolName {
 				if inlineWindowDisabledFor(bind) {
 					inv.Delivery = batchDeliveryChoice{Mode: batchDeliveryDetached}
@@ -689,7 +688,7 @@ func (h coordinatorToolsHost) FinishBatchBoundAssembly(ctx context.Context, filt
 		}
 	} else {
 		var err error
-		built, err = newBatchWorkToolBuildForContext(buildCtx, bind, filteredTools, scope, false)
+		built, err = newBatchWorkToolBuildForContext(WithParentRoleConfigSnapshot(buildCtx, cfg), bind, filteredTools, scope, false)
 		if err != nil {
 			return failBuildScope(err)
 		}

@@ -68,6 +68,10 @@ type GitSnapshot struct {
 	// Renames maps each porcelain rename entry's new path to its old path,
 	// so a rename can be reported as a move rather than add+delete.
 	Renames map[string]string // new path -> old path (porcelain rename entries)
+	// Root is the repository top; Untracked holds every untracked file below
+	// it. A nil Untracked means unknown.
+	Root      string
+	Untracked map[string]UntrackedPrint
 }
 
 // ReviewBasis is what the first turn records for the reviewer pass: when the
@@ -208,6 +212,13 @@ func statusColumns(before, after GitSnapshot, path string) string {
 	if xy, ok := after.Status[path]; ok {
 		return xy
 	}
+	// A file inside an untracked directory has no status line of its own.
+	if _, ok := after.Untracked[path]; ok {
+		return "??"
+	}
+	if _, existed := before.Untracked[path]; existed {
+		return "  "
+	}
 	if _, existed := before.Status[path]; existed {
 		return "  " // was listed, is now clean
 	}
@@ -225,8 +236,9 @@ func numstatColumns(before, after GitSnapshot, path string) string {
 }
 
 // ChangedDuringRun is the set of paths whose status line OR numstat line moved
-// between the two snapshots, plus paths that appear only after the run. Sorted
-// so the block is reproducible.
+// between the two snapshots, plus paths that appear only after the run.
+// Untracked files are compared by fingerprint; only when a snapshot could not
+// list them is every "??" line reported. Sorted so the block is reproducible.
 func ChangedDuringRun(before, after GitSnapshot) []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -237,7 +249,14 @@ func ChangedDuringRun(before, after GitSnapshot) []string {
 		seen[path] = struct{}{}
 		out = append(out, path)
 	}
+	known := untrackedKnown(before, after)
+	if known {
+		changedUntracked(before, after, add)
+	}
 	for path, xy := range after.Status {
+		if known && xy == "??" {
+			continue
+		}
 		if was, ok := before.Status[path]; !ok || was != xy || xy == "??" {
 			add(path)
 		}
@@ -249,7 +268,10 @@ func ChangedDuringRun(before, after GitSnapshot) []string {
 	}
 	// Also reported: a path the run CLEANED or deleted, whose line is gone
 	// from `after` entirely — "it changed", not "it did not change".
-	for path := range before.Status {
+	for path, xy := range before.Status {
+		if known && xy == "??" {
+			continue
+		}
 		if _, still := after.Status[path]; !still {
 			add(path)
 		}

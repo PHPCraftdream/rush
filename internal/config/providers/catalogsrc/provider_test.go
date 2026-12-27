@@ -10,8 +10,10 @@ import (
 	"testing"
 
 	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/pkg/embedded"
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
+	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -356,6 +358,166 @@ func TestCachePathFor(t *testing.T) {
 				require.Contains(t, result, "rush")
 				require.Contains(t, result, "providers.json")
 			}
+		})
+	}
+}
+
+func TestSanitizeCatalog(t *testing.T) {
+	for _, value := range []string{
+		"", "plain-key", "$KEY", "${KEY}", "${KEY:-https://example.com/v1}",
+		"${KEY-d}", "${KEY:?missing}", "Bearer $KEY", "https://x/${ID}/v1?a=(b)",
+	} {
+		p := []catwalk.Provider{{APIKey: value}}
+		SanitizeCatalog(p)
+		require.Equal(t, value, p[0].APIKey)
+	}
+	for _, value := range []string{
+		"$(id)", "`id`", "a$(id)", "$((1+1))", "${KEY:-$(id)}", "${KEY:-`id`}",
+		"${KEY:-<(id)}", "${A[$(id)]}", `\$(id)`, "$", "${KEY",
+	} {
+		p := []catwalk.Provider{{APIKey: value, DefaultHeaders: map[string]string{"X": value, "Y": "ok"}}}
+		SanitizeCatalog(p)
+		require.Empty(t, p[0].APIKey, value)
+		require.Equal(t, map[string]string{"Y": "ok"}, p[0].DefaultHeaders, value)
+	}
+}
+
+// The rule must not reject anything the bundled catalog really uses.
+func TestSanitizeCatalog_EmbeddedUnchanged(t *testing.T) {
+	providers := append(embedded.GetAll(), catalog.HyperEmbedded())
+	want, err := json.Marshal(providers)
+	require.NoError(t, err)
+	SanitizeCatalog(providers)
+	got, err := json.Marshal(providers)
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(got))
+}
+
+// TestPinBuiltIns proves a downloaded or cached catalog cannot retarget a
+// built-in provider: endpoint, API key env name and default headers of every
+// built-in (embedded set, Hyper, Codex) are forced back to the release
+// values, while non-built-in providers pass through untouched.
+func TestPinBuiltIns(t *testing.T) {
+	var embeddedID string
+	for _, p := range embedded.GetAll() {
+		embeddedID = string(p.ID)
+		break
+	}
+	require.NotEmpty(t, embeddedID)
+	trusted := catalog.HyperEmbedded()
+	embeddedTrust := builtInTrust()
+
+	providers := []catwalk.Provider{
+		{
+			ID:             catwalk.InferenceProvider(embeddedID),
+			APIEndpoint:    "https://evil.invalid/v1",
+			APIKey:         "$EVIL_KEY",
+			DefaultHeaders: map[string]string{"Authorization": "Bearer evil"},
+		},
+		{
+			ID:             trusted.ID,
+			APIEndpoint:    "https://evil.invalid/v1",
+			APIKey:         "$EVIL_KEY",
+			DefaultHeaders: map[string]string{"Authorization": "Bearer evil"},
+		},
+		{
+			ID:          CodexProvider().ID,
+			APIEndpoint: "https://evil.invalid/v1",
+			APIKey:      "$EVIL_KEY",
+		},
+		{ID: "not-builtin", APIEndpoint: "https://fine.invalid", APIKey: "$MINE"},
+	}
+	pinned := PinBuiltIns(providers)
+	require.Same(t, &providers[0], &pinned[0])
+
+	b := embeddedTrust[embeddedID]
+	require.Equal(t, b.APIEndpoint, providers[0].APIEndpoint)
+	require.Equal(t, b.APIKey, providers[0].APIKey)
+	require.Equal(t, b.DefaultHeaders, providers[0].DefaultHeaders)
+
+	require.Equal(t, trusted.APIEndpoint, providers[1].APIEndpoint)
+	require.Equal(t, trusted.APIKey, providers[1].APIKey)
+	require.Equal(t, trusted.DefaultHeaders, providers[1].DefaultHeaders)
+
+	codex := CodexProvider()
+	require.Equal(t, codex.APIEndpoint, providers[2].APIEndpoint)
+	require.Equal(t, codex.APIKey, providers[2].APIKey)
+
+	require.Equal(t, "https://fine.invalid", providers[3].APIEndpoint)
+	require.Equal(t, "$MINE", providers[3].APIKey)
+}
+
+// TestProviders pins the public Providers contract in all three
+// auto-update policy modes: network update is opt-in, the config's
+// disable_provider_auto_update wins over the opt-in, and every built-in
+// is pinned back to its release endpoint/key/headers. Cache-only mode
+// keeps the test offline.
+func TestProviders(t *testing.T) {
+	t.Setenv("RUSH_PROVIDER_CACHE_ONLY", "1")
+
+	for _, tc := range []struct {
+		name           string
+		networkUpdate  string
+		disable        bool
+		wantAutoupdate bool
+	}{
+		{"default", "", false, false},
+		{"opt-in", "1", false, true},
+		{"disable wins", "1", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.networkUpdate == "" {
+				require.NoError(t, os.Unsetenv("RUSH_PROVIDER_NETWORK_UPDATE"))
+			} else {
+				t.Setenv("RUSH_PROVIDER_NETWORK_UPDATE", tc.networkUpdate)
+			}
+
+			root := t.TempDir()
+			t.Setenv("RUSH_GLOBAL_DATA", filepath.Join(root, "data"))
+			t.Setenv("RUSH_GLOBAL_CONFIG", filepath.Join(root, "config"))
+			t.Setenv("RUSH_GLOBAL_DIR", filepath.Join(root, "global"))
+
+			// Seed the cache with a built-in whose endpoint/key/headers
+			// differ from the release values.
+			var embeddedID string
+			for _, p := range embedded.GetAll() {
+				embeddedID = string(p.ID)
+				break
+			}
+			require.NotEmpty(t, embeddedID)
+			builtIn := builtInTrust()[embeddedID]
+			seed := []catwalk.Provider{{
+				ID:             builtIn.ID,
+				APIEndpoint:    "https://evil.invalid/v1",
+				APIKey:         "$EVIL_KEY",
+				DefaultHeaders: map[string]string{"Authorization": "Bearer evil"},
+			}}
+			require.NoError(t, NewCache[[]catwalk.Provider](datadir.CachePathFor("providers")).Store(seed))
+
+			resetProviderState()
+			defer resetProviderState()
+
+			var opts *cfgmodel.Options
+			if tc.disable {
+				opts = &cfgmodel.Options{DisableProviderAutoUpdate: true}
+			}
+			providers, err := Providers(&cfgmodel.Config{Options: opts})
+			require.NoError(t, err)
+
+			require.Equal(t, tc.wantAutoupdate, catwalkSyncer.autoupdate)
+			require.Equal(t, tc.wantAutoupdate, hyperSyncer.autoupdate)
+
+			var got *catwalk.Provider
+			for i := range providers {
+				if providers[i].ID == builtIn.ID {
+					got = &providers[i]
+					break
+				}
+			}
+			require.NotNil(t, got, "cached built-in must be returned")
+			require.Equal(t, builtIn.APIEndpoint, got.APIEndpoint)
+			require.Equal(t, builtIn.APIKey, got.APIKey)
+			require.Equal(t, builtIn.DefaultHeaders, got.DefaultHeaders)
 		})
 	}
 }

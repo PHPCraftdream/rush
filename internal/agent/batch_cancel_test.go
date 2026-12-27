@@ -133,8 +133,10 @@ func TestBatchCancelStopErrorReported(t *testing.T) {
 // A nil runner fails closed with a typed outcome rather than panicking.
 func TestBatchCancelNilRunner(t *testing.T) {
 	t.Parallel()
-	require.Panics(t, func() { batchmeta.CancelCall(context.Background(), nil, "root-1") },
-		"nil runner is a programming error; R11F wires the handle")
+	out := batchmeta.CancelCall(context.Background(), nil, "root-1")
+	require.ErrorContains(t, out.Err, "no runner")
+	require.False(t, out.Submitted)
+	require.False(t, out.Settled)
 }
 
 var errStopRefused = errors.New("engine refused")

@@ -39,7 +39,7 @@ func TestExecutorLeaseHandoff(t *testing.T) {
 						return tc.execution, tc.err
 					}, true
 				},
-				Prepare: func(context.Context, struct{}, json.RawMessage) (int, func(), error) {
+				Prepare: func(context.Context, struct{}, jobbatch.Launch, json.RawMessage) (int, func(), error) {
 					events = append(events, "prepare")
 					return 42, func() { events = append(events, "release") }, nil
 				},

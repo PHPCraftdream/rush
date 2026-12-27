@@ -13,6 +13,7 @@ import (
 
 	mcpmanager "github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/text/secretmask"
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit"
 	cliout "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/out"
 	"github.com/spf13/cobra"
@@ -108,7 +109,7 @@ rush mcp list --grep stdio
 			}
 			cmdOrURL := cliout.Dash(m.Command)
 			if m.URL != "" {
-				cmdOrURL = cliout.Dash(maskMCPURL(m.URL))
+				cmdOrURL = cliout.Dash(secretmask.URL(m.URL, cliout.MaskKey))
 			}
 			tools := "-"
 			// Config-only CLI command, read-only state getter: package-level
@@ -574,8 +575,8 @@ func makeMCPListItem(id string, m config.MCPConfig) mcpListItem {
 		ID:            id,
 		Type:          string(m.Type),
 		Command:       m.Command,
-		Args:          maskMCPArgs(m.Args),
-		URL:           maskMCPURL(m.URL),
+		Args:          secretmask.Args(m.Args, cliout.MaskKey),
+		URL:           secretmask.URL(m.URL, cliout.MaskKey),
 		Disabled:      m.Disabled,
 		EnabledInCLI:  m.EnabledInCLI,
 		Env:           maskMCPValues(m.Env),
@@ -585,88 +586,6 @@ func makeMCPListItem(id string, m config.MCPConfig) mcpListItem {
 		Timeout:       m.Timeout,
 		Source:        string(m.Source),
 	}
-}
-
-// maskMCPURL masks userinfo and query values. It works on the text, so a URL
-// with unresolved "$VAR" parts is masked too.
-func maskMCPURL(raw string) string {
-	scheme, rest, ok := strings.Cut(raw, "://")
-	if !ok {
-		return raw
-	}
-	rest, fragment, hasFragment := strings.Cut(rest, "#")
-	rest, query, hasQuery := strings.Cut(rest, "?")
-	end := strings.IndexByte(rest, '/')
-	if end < 0 {
-		end = len(rest)
-	}
-	host, path := rest[:end], rest[end:]
-	if at := strings.LastIndexByte(host, '@'); at >= 0 {
-		user, password, hasPassword := strings.Cut(host[:at], ":")
-		if user != "" {
-			user = cliout.MaskKey(user)
-		}
-		if hasPassword {
-			user += ":" + cliout.MaskKey(password)
-		}
-		host = user + host[at:]
-	}
-	masked := scheme + "://" + host + path
-	if hasQuery {
-		pairs := strings.Split(query, "&")
-		for i, pair := range pairs {
-			if key, value, ok := strings.Cut(pair, "="); ok && value != "" {
-				pairs[i] = key + "=" + cliout.MaskKey(value)
-			}
-		}
-		masked += "?" + strings.Join(pairs, "&")
-	}
-	if hasFragment {
-		masked += "#" + fragment
-	}
-	return masked
-}
-
-// maskMCPArgs masks what an argument list names as secret: the value of
-// "--token x", "API_KEY=x" or "Authorization: x", and URL credentials.
-func maskMCPArgs(args []string) []string {
-	if args == nil {
-		return nil
-	}
-	masked := make([]string, len(args))
-	secretNext := false
-	for i, arg := range args {
-		name, value, hasValue := strings.Cut(arg, "=")
-		header, headerValue, isHeader := strings.Cut(arg, ":")
-		switch {
-		case secretNext && !strings.HasPrefix(arg, "-"):
-			arg = cliout.MaskKey(arg)
-		case hasValue && value != "" && secretMCPName(name):
-			arg = name + "=" + cliout.MaskKey(value)
-		case isHeader && secretMCPName(header) && !strings.HasPrefix(headerValue, "//"):
-			arg = header + ": " + cliout.MaskKey(strings.TrimSpace(headerValue))
-		default:
-			arg = maskMCPURL(arg)
-		}
-		secretNext = strings.HasPrefix(args[i], "-") && !hasValue && secretMCPName(args[i])
-		masked[i] = arg
-	}
-	return masked
-}
-
-// secretMCPName reports whether a flag, variable or header name is a secret's.
-func secretMCPName(name string) bool {
-	// A space, slash or query is a value or a URL, not a name.
-	if strings.ContainsAny(name, " /?") {
-		return false
-	}
-	name = strings.ToLower(name)
-	for _, part := range []string{"token", "key", "secret", "password", "passwd", "auth", "cookie", "credential"} {
-		if strings.Contains(name, part) {
-			return true
-		}
-	}
-	return false
 }
 
 // maskMCPValues masks env and header values like provider keys are masked.

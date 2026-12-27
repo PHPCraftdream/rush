@@ -1,15 +1,18 @@
 package hub
 
 import (
+	"encoding/json"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/wire"
 )
 
 func TestScopeTableExhaustive(t *testing.T) {
@@ -124,6 +127,104 @@ func TestAuthorizeCommandAdminPolicy(t *testing.T) {
 	}
 	if !errors.Is(AuthorizeCommand(apiauth.Principal{Scopes: []string{"read"}}, "unknown", CommandPolicy{AllowAdmin: true}), ErrCommandUnmapped) {
 		t.Fatal("unmapped command did not return ErrCommandUnmapped")
+	}
+}
+
+func TestQueueAuthorizationMatrix(t *testing.T) {
+	isolateAPIGlobals(t)
+	payload := json.RawMessage(`{"sessionID":"s1"}`)
+	reads := []string{wire.CmdQueueSnapshot, wire.CmdQueueStatus}
+	work := []string{wire.CmdQueueEnqueue, wire.CmdQueueEdit, wire.CmdQueueRemove, wire.CmdQueueSend, wire.CmdQueueRetry}
+	newClient := func(p apiauth.Principal, policy CommandPolicy) *Client {
+		return &Client{send: make(chan []byte, 8), auth: NewClientAuth(p, policy)}
+	}
+	check := func(t *testing.T, c *Client, cmd string, want int) {
+		t.Helper()
+		if got := c.AuthorizeIncoming("id-1", cmd, payload); got != want {
+			t.Errorf("%s: status=%d, want %d", cmd, got, want)
+		}
+		drain(c.send)
+	}
+	t.Run("read token", func(t *testing.T) {
+		c := newClient(apiauth.Principal{Scopes: []string{"read"}, Permission: "auto"}, CommandPolicy{AllowAutoApprove: true})
+		for _, cmd := range reads {
+			check(t, c, cmd, 0)
+		}
+		for _, cmd := range work {
+			check(t, c, cmd, http.StatusForbidden)
+		}
+	})
+	t.Run("matching pinned run auto plus allow", func(t *testing.T) {
+		c := newClient(
+			apiauth.Principal{Scopes: []string{"run"}, Permission: "auto", PinnedSession: "s1"},
+			CommandPolicy{AllowAutoApprove: true},
+		)
+		for _, cmd := range append(append([]string(nil), reads...), work...) {
+			check(t, c, cmd, 0)
+		}
+	})
+	t.Run("foreign pin", func(t *testing.T) {
+		c := newClient(
+			apiauth.Principal{Scopes: []string{"run"}, Permission: "auto", PinnedSession: "other"},
+			CommandPolicy{AllowAutoApprove: true},
+		)
+		for _, cmd := range append(append([]string(nil), reads...), work...) {
+			check(t, c, cmd, http.StatusNotFound)
+		}
+	})
+	t.Run("batch-only run auto plus allow", func(t *testing.T) {
+		c := newClient(
+			apiauth.Principal{Scopes: []string{"run"}, Permission: "auto", BatchOnly: true},
+			CommandPolicy{AllowAutoApprove: true},
+		)
+		for _, cmd := range reads {
+			check(t, c, cmd, 0)
+		}
+		for _, cmd := range work {
+			check(t, c, cmd, http.StatusForbidden)
+		}
+	})
+	t.Run("run ask plus allow", func(t *testing.T) {
+		c := newClient(
+			apiauth.Principal{Scopes: []string{"run"}, Permission: "ask"},
+			CommandPolicy{AllowAutoApprove: true},
+		)
+		for _, cmd := range reads {
+			check(t, c, cmd, 0)
+		}
+		for _, cmd := range work {
+			check(t, c, cmd, http.StatusForbidden)
+		}
+	})
+	t.Run("run auto without allow", func(t *testing.T) {
+		c := newClient(
+			apiauth.Principal{Scopes: []string{"run"}, Permission: "auto"},
+			CommandPolicy{},
+		)
+		for _, cmd := range reads {
+			check(t, c, cmd, 0)
+		}
+		for _, cmd := range work {
+			check(t, c, cmd, http.StatusForbidden)
+		}
+	})
+}
+
+func drain(ch chan []byte) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func TestQueueEventsAreSessionScoped(t *testing.T) {
+	for _, evt := range []string{wire.EventQueueState, wire.EventQueueReceipt, wire.EventQueueExecution, wire.EventQueueHint} {
+		if eventClasses[evt] != eventSession {
+			t.Errorf("eventClasses[%q] = %v, want eventSession", evt, eventClasses[evt])
+		}
 	}
 }
 

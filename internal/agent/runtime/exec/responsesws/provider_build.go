@@ -32,7 +32,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/config/providers/discover"
-	"github.com/PHPCraftdream/rush/internal/kit/sync/event"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
@@ -115,6 +114,14 @@ func NewProviderBuildComponent(deps ProviderDeps) *ProviderBuildComponent {
 // (callbeat and usage import this package's sibling provauth, so the wrap
 // cannot live here).
 func (b *ProviderBuildComponent) BuildProviderWithValuesInner(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool, apiKey, baseURL string, allowAmbientAuth bool) (provider fantasy.Provider, err error) {
+	// Consent admission BEFORE any build effect (plan A.2-5/A.4-4). Here
+	// rather than in the agent entries so every caller of this ONLY
+	// construction surface is covered, literal builds included: an empty
+	// providerCfg.ID reaches the config API as-is (it owns what empty
+	// means — network-only project input; no tenant ID is invented).
+	if err := AdmitProviderBuild(cfg, providerCfg); err != nil {
+		return nil, err
+	}
 	// An OpenCode model on chat-completions gets the one-shot Responses retry
 	// (opencode_retry.go) around whatever the build below returns.
 	var armRetry func(fantasy.Provider) fantasy.Provider
@@ -191,7 +198,6 @@ func (b *ProviderBuildComponent) BuildProviderWithValuesInner(cfg *config.Config
 		switch providerCfg.ID {
 		case hyper.Name:
 			baseURL = hyper.BaseURL() + "/v1"
-			headers["x-rush-id"] = event.GetID()
 		case string(catwalk.InferenceProviderZAI):
 			extraBody := maps.Clone(providerCfg.ExtraBody)
 			if extraBody == nil {

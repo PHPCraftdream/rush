@@ -77,6 +77,8 @@ func EndedStatusLabel(reason string) string {
 	switch reason {
 	case "":
 		return ""
+	case "error":
+		return "error"
 	case EndedReasonPeakHours:
 		return "paused: provider peak hours"
 	}

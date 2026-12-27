@@ -143,15 +143,12 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if opts := callOptionsFrom(ctx); opts != nil && opts.WriteScope != nil {
 		ctx = cliprovider.WithWriteScoped(ctx)
 	}
+	ctx = toolwrap.WithStoreProtectedPaths(ctx, a.config)
 
 	slog.Info("SessionAgent.Run: starting", "sessionID", call.SessionID, "model", smartModel.ModelCfg.Model, "promptLen", len(systemPrompt))
 
 	systemPrompt = promptcache.WithTurnMCPInstructions(systemPrompt, call.RecoveryContinuation, a.config, maps.All(mcp.GetStates()))
-	// Add Anthropic caching to the last tool. Via a per-turn wrapper, NOT
-	// SetProviderOptions on the shared tool object: a.tools' ELEMENTS are one
-	// set of pointers shared by every concurrent turn on this agent, and two
-	// turns marking "their" last tool wrote the same field (a real -race
-	// finding). See toolwrap.WithProviderOptionsOnLast.
+	// Add per-turn caching options via wrapper, not shared tool mutation.
 	recoveryTools := append([]fantasy.AgentTool{}, agentTools...)
 	agentTools = toolwrap.WithStopGate(agentTools, stopChecker, a.effectiveStopToolGrace())
 	agentTools = toolwrap.WithProviderOptionsOnLast(agentTools, a.getCacheControlOptions())
@@ -399,6 +396,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	ctx = withActivityNotify(ctx, lk)
 
 	genCtx, cancel := context.WithCancel(ctx)
+	genCtx = toolwrap.WithBridgeHooks(genCtx, agentTools, call.SessionID, cancel, fatalTools)
 	watchCtx := genCtx // Capture the immutable generation context before later local reassignment.
 	var toolFlights turnstep.ToolFlightCount
 	stopObserved := make(chan error, 1)
@@ -465,17 +463,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	idleTimeout := a.effectiveIdleTimeoutForCall(call.CallOptions)
 	toolMaxDuration := a.effectiveToolMaxDuration()
 	toolCleanupGrace := a.effectiveToolCleanupGrace()
-	// R1-1: resolve the watchdog's deadline-extension policy per call.
-	// The sessionAgent's shared timeoutExtendsOnProgress/timeoutHardCap
-	// fields are written by SetTimeoutOptions — previously per-run from
-	// ExecuteRun, so two overlapping runs raced: one run's
-	// --timeout-extends-on-progress/--timeout-hard-cap could land in the
-	// other's watchdog. A call carrying CallOptions uses its own values;
-	// everyone else keeps the shared fields exactly as before.
-	// R3-6: presence (TimeoutOptionsSet), not zero-ness, decides — the
-	// old (extends || hardCap > 0) heuristic made a deliberate "no
-	// extension, no cap" CallOptions fall through to the shared fields,
-	// possibly another run's.
 	timeoutExtends, timeoutHardCap := a.watchdogTimeoutPolicyForCall(call.CallOptions)
 	var watchdogCauseVal atomic.Int32 // stores watchdog.Cause
 	wd := watchdog.StartStreamWatchdog(
@@ -694,7 +681,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		attemptCtx, attemptCancel := context.WithCancel(genCtx)
 		stall.ArmAttemptCancel(attemptCancel)
 		var streamErr error
-		result, streamErr = agent.Stream(attemptCtx, ts.streamCall(attemptHistory, attemptFiles, maxOutputTokens))
+		result, streamErr = agent.Stream(turnstep.ChargeFailedRuns(attemptCtx, a, a.messages, a.sessions, smartModel, call.SessionID, turnstep.AssistantID(&ts.mu, &ts.currentAssistant)), ts.streamCall(attemptHistory, attemptFiles, maxOutputTokens))
 		select {
 		case stoppedErr := <-stopObserved:
 			streamErr = stoppedErr

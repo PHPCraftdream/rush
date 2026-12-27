@@ -142,7 +142,8 @@ func OneItemSpec(call fantasy.ToolCall, input json.RawMessage, depth int, defaul
 			var err error
 			fields.SelectedRoleContract, err = resolveRole(string(selected.Role))
 			if err != nil {
-				return jobbatch.Spec{}, err
+				// The model chose the role: it gets the error, the run goes on.
+				return jobbatch.Spec{}, ToolInputError{fmt.Errorf("agent role %q: %w", selected.Role, err)}
 			}
 		}
 	}

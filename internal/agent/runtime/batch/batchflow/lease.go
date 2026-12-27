@@ -34,7 +34,7 @@ type batchRootIdentity struct{ binding, registry, owner string }
 type BatchRootLeaseStore struct {
 	mu           sync.Mutex
 	entries      map[jobbatch.ID]batchRootIdentity
-	acquireOwner func(binding, registry, instance string) error
+	acquireOwner func(binding, registry, instance, owner string) error
 	releaseOwner func(binding, registry, instance string)
 	unavailable  error
 }
@@ -43,7 +43,7 @@ type BatchRootLeaseStore struct {
 // callbacks; unavailable is the host's ErrDiskProviderUnavailable identity.
 func NewBatchRootLeaseStore(
 	unavailable error,
-	acquireOwner func(binding, registry, instance string) error,
+	acquireOwner func(binding, registry, instance, owner string) error,
 	releaseOwner func(binding, registry, instance string),
 ) *BatchRootLeaseStore {
 	return &BatchRootLeaseStore{
@@ -81,7 +81,7 @@ func (s *BatchRootLeaseStore) Acquire(root jobbatch.ID, owner, binding, registry
 	if registry == "" {
 		return s.unavailable
 	}
-	if err := s.acquireOwner(binding, registry, string(root)); err != nil {
+	if err := s.acquireOwner(binding, registry, string(root), owner); err != nil {
 		return err
 	}
 	s.mu.Lock()

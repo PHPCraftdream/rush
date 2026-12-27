@@ -45,26 +45,17 @@ func (s *hyperSync) Get(ctx context.Context) (catwalk.Provider, error) {
 
 	var throwErr error
 	s.once.Do(func() {
-		if !s.autoupdate {
-			slog.Info("Using embedded Hyper provider")
-			s.result = catalog.HyperEmbedded()
-			return
-		}
-
 		cached, etag, cachedErr := s.cache.Get()
 		if cached.ID == "" || cachedErr != nil {
 			// if cached file is empty, default to embedded provider
 			cached = catalog.HyperEmbedded()
 		}
 
-		// Fork patch (orchestrator UX): cache-only mode short-circuits
-		// here: serve whatever the on-disk cache had (or embedded
-		// fallback populated above) without ever calling the network
-		// client or rewriting the cache. Driven by
-		// RUSH_PROVIDER_CACHE_ONLY, set by `rush models list` so a
-		// read-only listing has no network/disk side effects.
-		if providerCacheOnly() {
-			slog.Debug("Hyper provider cache-only mode, skipping fetch", "cached_id", cached.ID)
+		// Offline mode: see catwalk.go's mirror of this block — the
+		// on-disk cache is served without network access or cache writes
+		// whenever network update is off or cache-only mode is set.
+		if !s.autoupdate || providerCacheOnly() {
+			slog.Debug("Hyper provider offline mode, skipping fetch", "cached_id", cached.ID)
 			s.result = cached
 			return
 		}

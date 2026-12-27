@@ -150,6 +150,8 @@ Use `rush lock <password>` to protect global settings (non-interactive callers s
 
 When a command reports an unrecognized or legacy settings lock, it names the settings file that holds it: remove the `sync_rev` entry from that file by hand, then run `rush lock` again.
 
+While settings are locked, a reload of the settings file defers direct user/project edits to the entire options block — not just providers and MCP servers — until the next restart. This includes keys such as `disabled_tools` and `disable_auto_summarize`: edit them with the lock removed, or restart rush to pick them up. Without a lock, changes apply as before.
+
 ## <a id="execution-model"></a>Execution model for shell commands
 
 Hooks and the agent's shell tool execute through Rush's built-in
@@ -244,11 +246,13 @@ RUSH_FORBID_WRITES="$out" \
   rush run --role smart --session "audit-A" \
             --json --format json \
             < /tmp/audit-A.prompt > "$out" 2>"$out.err"
-jq -r '.exit_reason' "$out"   # "end_turn" on success, "invalid_json" if model broke contract, "error" otherwise
+jq -r '.exit_reason' "$out"   # inspect the finish or stop reason, even on a nonzero exit
 jq -r '.final_text'   "$out"  # the raw JSON the model produced (validated)
 jq -r '.assistant_notes' "$out" # any prose preamble that was stripped
-jq -r '.error' "$out"         # error.message if non-success
+jq -r '.error'         "$out"  # the question/error text (including awaiting_answer guidance)
 ```
+
+For a non-terminal pipe that remains open without producing any bytes for 3 seconds, `rush run` ignores the pipe and warns on stderr and in the JSON envelope's `warnings` when positional args or `--prompt-file` provide a prompt; without a prompt it exits 1. Once at least one byte arrives, stdin is read through EOF, bounded by `--timeout` or the default total run cap.
 
 #### Flags
 
@@ -831,8 +835,7 @@ native replacements and how stale names behave in `AllowedTools`,
 - `sub_agent_outputs[]` — present only with `--aggregation attach`.
   Each entry is `{session_id, title, final_text, char_count}` for one
   sub-session the parent's `agent` tool dispatched during this run.
-- `warnings[]` — non-fatal observations. Includes `final_text appears
-  truncated` when the run errored mid-composition (so the operator
+- `warnings[]` — non-fatal observations. A loop-detector warning means the task may still be unfinished; it is not proof of completion or failure. Includes `final_text appears truncated` when the run errored mid-composition (so the operator
   sees the model was about to continue); `final_text is empty after N
   sub-agent fan-out call(s)` when the model dispatched sub-agents but
   never composed a top-level reply; and `reduction-loss: final_text
@@ -895,7 +898,7 @@ native replacements and how stale names behave in `AllowedTools`,
   provider's Finish part had no message (some providers emit a bare
   error finish), a fallback names the most likely causes (provider
   HTTP error, stream stall, OOM, context overflow). One `exit_reason`
-  value is a **deliberate stop, not a failure**: `"awaiting_answer"`,
+  value is an **intentional pause**: `"awaiting_answer"`,
   set when the model called `ask_question` — see below.
 - `recovered_partial` — present when the session had an orphaned
   partial assistant message from a previous interrupted run (detected
@@ -913,7 +916,7 @@ native replacements and how stale names behave in `AllowedTools`,
 
 #### Pausing mid-turn: `ask_question` and orchestrator mode
 
-Because `rush run` has no synchronous way to block mid-turn for an answer, calling `ask_question` can force-finish the turn only when no live own jobs or delegations would be orphaned; otherwise the tool returns a hint and the run continues. When it exits with `exit_reason: "awaiting_answer"`, that is an intentional continuation point, not a failure: resume the same session with the original role and checkout, as shown below.
+Because `rush run` cannot synchronously block for an answer, `ask_question` pauses only when there are no live jobs or delegations owned by the current run that would be orphaned. In that case, it exits 1 with `exit_reason: "awaiting_answer"`. If the run has live owned jobs or delegations, the tool returns a hint and the run continues instead of pausing. Inspect the JSON envelope’s `.error` for the question and resume command, then resume the same session with the same role and checkout.
 
 ```bash
 rush run --json --role smart --session "deploy-1" "deploy the release" > out.json
@@ -921,8 +924,7 @@ jq -r '.exit_reason' out.json   # "awaiting_answer"
 jq -r '.error'       out.json   # question + suggested options + resume command
 ```
 
-- `exit_reason: "awaiting_answer"` is **not a failure** — treat it like
-  a normal continuation point, not something to retry.
+- `exit_reason: "awaiting_answer"` means the intentional pause exited 1 — inspect the envelope and resume the same session with the same role.
 - The question, suggested options, and the exact resume command live in
   `.error` (not `.final_text`).
 - Resume with the role preserved, e.g. `rush run --role smart --session <id> "<your answer>"` — **not**
@@ -964,7 +966,10 @@ Resuming in that case queues a new run behind the held ask. See
   always refresh). Caches the Catwalk/Hyper provider catalog locally
   so `rush models show` and similar read-only commands skip the
   ~3-second HTTP round-trip when the on-disk cache is fresher than
-  the TTL.
+  the TTL. The network fetch itself only happens when you opt in
+  with `RUSH_PROVIDER_NETWORK_UPDATE=1` (see [Provider
+  Auto-Updates](#provider-auto-updates)); otherwise Rush serves the
+  embedded release catalog or the on-disk cache.
 - **`RUSH_COLOR_SCHEME`** — `light` \| `dark` \| `auto` (default
   `auto`). Forces the CLI help/error color palette onto a light or
   dark background, working around unreliable terminal light/dark
@@ -1071,7 +1076,7 @@ envelope is byte-identical either way. Without the flag nothing changes.
 | Code | Meaning |
 | --- | --- |
 | 0 | success (including review-fail without the flag, and `pass`/`pass_with_notes` with `--fail-on-review`) |
-| 1 | generic run error (also `rate_limited`, `incomplete_stream`, `verify_failed`, `slot_wait_timeout`, `provider_limit`, `invalid_json`) |
+| 1 | generic run error, including `awaiting_answer` (a continuation point: resume the same session and role), `peak_hours`, `queued`, `canceled`, `stalled`, `max_tokens`, `rate_limited`, `incomplete_stream`, `verify_failed`, `slot_wait_timeout`, `provider_limit`, `invalid_json` |
 | 3 | review verdict `"fail"` with `--fail-on-review` (public contract for wrapper scripts; `rush ping` uses its own separate code 3 for "degraded") |
 | 70 | batch runtime fault (a batch record could not be written) |
 | 75 | stop refusal (before run setup) |
@@ -1110,6 +1115,8 @@ See [`CHANGELOG.fork.md`](./CHANGELOG.fork.md) Section 4.I for the full
 parallel-process audit and the trade-offs we explicitly kept (e.g. N
 processes still spawn N stdio children of every configured MCP server
 — use HTTP/SSE-transport MCPs in parallel runs).
+
+`rush sessions fork <id>` prints the new session ID to stdout (details to stderr), so a wrapper can capture it. `rush sessions watch <id>` is a monitor and exits 0 even if the session fails; use `rush wait <session-id> --json` and inspect each result's `exit_reason` to determine the session outcome. Wait's exit code reports whether the wait condition was met, not whether the session succeeded. `rush sessions kill <short-hash>` accepts the short hash shown by `sessions list`; unknown or ambiguous IDs exit nonzero. `rush sessions list` shows an error for sessions whose `ended_reason` is `error`.
 
 #### Injecting a message into a running session from another process
 
@@ -1583,18 +1590,25 @@ provider such as Anthropic, OpenAI, Groq, OpenRouter, or Vercel AI Gateway,
 then set it in the environment (see the table below) or in the provider
 settings of the web UI, and start Rush.
 
-A `.env` file in the current directory is loaded too; a variable already set in
-the environment wins. Because that file belongs to the repository you are in,
-Rush ignores, and names on stderr, the variables in it that choose
-configuration locations or the network path (in any letter case): `RUSH_*`,
-`CRUSH_GLOBAL_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`,
-`APPDATA`, `LOCALAPPDATA`, `*_PROXY`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS` and
-`NODE_TLS_REJECT_UNAUTHORIZED`. Set those in your shell or system environment.
+A `.env` file in the current directory is loaded, but only for Rush's own
+lookups: configuration, provider credentials and `$VAR` expansion in resolved
+config values. The values never enter Rush's process environment, and no child
+process inherits them: the inheritance allow list for `.env` values is empty. This includes CLI provider models, hooks, the agent's
+shell and its tools, `rg`/`git`, and MCP servers. Variables already set in your
+shell or system environment keep flowing to children as before; Rush does not
+withhold those. To hand a `.env` value to a child, name it explicitly: in a
+config `$VAR` reference (shell-style expansion in `command`, `args`, `env`,
+`headers`, `url`, provider settings), or in an MCP server's `env` mapping,
+for example `"env": {"GITHUB_TOKEN": "$GITHUB_TOKEN"}`.
 
-Stdio MCP servers are third-party programs, so they do not inherit the variables
-that came from `.env`. To pass one on, name it in the server's `env`, for
-example `"env": {"GITHUB_TOKEN": "$GITHUB_TOKEN"}`. CLI providers, hooks and
-shell commands still get the whole environment.
+Because that file belongs to the repository you are in, Rush refuses, and
+names on stderr, the variables in it that choose configuration locations or
+the network path, or that make programs run code: `RUSH_*`, `CRUSH_GLOBAL_*`,
+`XDG_*`, `*_PROXY`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS`,
+`NODE_TLS_REJECT_UNAUTHORIZED`, `RIPGREP_CONFIG_PATH`, `GIT_*`, `PATH`, shell
+start-up and interpreter hook variables (`BASH_ENV`, `NODE_OPTIONS`,
+`PYTHON*`, and similar), and more. Set those in your shell or system
+environment.
 
 That said, you can also set environment variables for preferred providers.
 Rows tagged `(catalog)` are supplied by fetched provider-catalog data
@@ -1986,12 +2000,18 @@ global provider does not. None of them takes effect until you allow it:
 ```bash
 rush trust                        # review and allow, on a terminal
 rush trust --yes --cwd ./project  # in scripts, after you reviewed the files
+rush trust --revoke               # take the consent back
 ```
+
+`rush trust --revoke` drops every approval of the current project (and of its
+linked worktrees), not of other projects. A rush process that is already running
+keeps what it loaded; restart it.
 
 While settings are locked (see [Protecting settings](#protecting-settings)),
 allowing needs the settings password: `rush trust --password <password>`, with
 or without `--yes`, and `rush` / `rush web --password <password>` for the
-question they ask. Without it they start without the commands. MCP servers the
+question they ask. Without it they start without the commands. `rush trust
+--revoke` needs the password too. MCP servers the
 web UI adds under a lock run in that process but are not recorded.
 
 Consent is stored per project in the global data directory
@@ -2002,7 +2022,11 @@ are not gated.
 
 A project's `.env` never sets variables that choose configuration locations or
 the network path, or that make `git`, a shell, Node, Python, the dynamic loader
-and similar programs run code; Rush prints the names it ignored.
+and similar programs run code; Rush prints the names it refused. Its other
+values are also not passed to child processes (CLI provider models, hooks, the
+shell, `rg`/`git`, MCP servers): they reach a child only through an explicit
+`$VAR` reference or an MCP server's `env` mapping. Variables from your shell
+or system environment are unaffected.
 
 ```ktav
 mcp: {
@@ -2674,16 +2698,23 @@ Environment variables for diagnosis and limits:
 
 ## Provider Auto-Updates
 
-By default, Rush automatically checks for the latest and greatest list of
+Rush can fetch the latest list of
 providers and models from [Catwalk](https://github.com/charmbracelet/catwalk),
-the open source Rush provider database. This means that when new providers and
-models are available, or when model metadata changes, Rush automatically
-updates your local configuration.
+the open source Rush provider database, and model metadata from Hyper. This
+download is **off by default**: without opting in, Rush serves the providers
+bundled at its release (or the on-disk cache left by a previous opt-in run).
+To let Rush check Catwalk and Hyper at start-up, set
+`RUSH_PROVIDER_NETWORK_UPDATE=1` in your real shell or system environment
+(a repository `.env` cannot enable it). Any configured disable switch still
+wins: with `disable_provider_auto_update` set (see below), no network fetch
+happens even with the environment opt-in. Providers built into the release
+keep their release endpoints and credential variable names regardless of what
+downloaded catalog data says.
 
 ### Disabling automatic provider updates
 
 For those with restricted internet access, or those who prefer to work in
-air-gapped environments, this might not be want you want, and this feature can
+air-gapped environments, this might not be what you want, and this feature can
 be disabled.
 
 To disable automatic provider updates, set `disable_provider_auto_update` into
@@ -2837,10 +2868,9 @@ rush update-providers --help
 
 ## Metrics
 
-In this fork the telemetry client is never initialized, so **no usage metrics are collected or
-sent**. Requests to the Hyper provider carry an `x-rush-id` header, which is
-empty because no device ID is ever computed. The `disable_metrics` key still
-exists in the config schema but nothing reads it.
+There is no telemetry client, so **no usage metrics are collected or sent**.
+The `disable_metrics` key still exists in the config schema but nothing reads
+it.
 
 ## Q&A
 

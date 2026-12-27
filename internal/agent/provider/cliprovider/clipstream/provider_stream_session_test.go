@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/clipspec"
+	"github.com/PHPCraftdream/rush/internal/kit/sync/csync"
 )
 
 func TestStreamOutputRetentionIsBounded(t *testing.T) {
@@ -32,6 +36,145 @@ func TestStreamOutputRetentionIsBounded(t *testing.T) {
 	if len(again) != maxRetainedOutputBytes || string(again) != want {
 		t.Fatalf("retained output changed on writes after truncation: length=%d", len(again))
 	}
+}
+
+// ── Regression for P3-6: the pipe branch's cmd.Stderr was a plain
+// bytes.Buffer, so a runaway CLI's stderr grew the resident capture without
+// bound for the whole stream. stderrCapture must cap it while keeping recent
+// diagnostics. ──
+//
+// These tests exercise the REAL StartStream spawn path (no streamProcess
+// stub): the child is THIS TEST BINARY re-executed in helper mode via
+// -test.run (the fastExitHelperEnv pattern proves a test-binary child
+// survives TestMain/testguard), flooding stderr and exiting. The spec has
+// NoPTY=false while testDisablePTY is forced true, which — per
+// provider_stream.go (`noPTY := m.spec.NoPTY || testDisablePTY`, then the
+// `if m.spec.NoPTY {...} else { cmd.Stderr = &stderrBuf ... }` split) — is
+// exactly the combination that selects the pipe branch with the attached
+// stderrCapture. AlwaysStdin=true routes the prompt over stdin (per
+// usePromptStdin: AlwaysStdin short-circuits to useStdin), so PromptFlag
+// stays unset and no prompt argument pollutes the child's argv.
+//
+// Mutation that makes both tests fail: in provider_stream.go's pipe branch,
+// delete `cmd.Stderr = &stderrBuf`. stderrCapture then never sees a byte:
+// result.Stderr is empty, so BOTH the truncation-marker assertion and the
+// final-stderr-suffix assertion fail.
+const (
+	stderrHelperEnv       = "RUSH_TEST_STDERR_CAPTURE_PAYLOAD"
+	stderrHelperTestName  = "TestStderrReexecStderrHelper"
+	stderrHelperFinalTail = "FINAL-STDERR-TAIL-9f3a"
+)
+
+// stderrFloodReexec runs one real StartStream against a re-executed child of
+// THIS test binary that writes payload to stderr and exits 0. It returns the
+// stderr the production procHandle.wait surfaced (TrimSpace'd, like the
+// legacy path). Shared harness for the two stderrCapture scenarios.
+func stderrFloodReexec(t *testing.T, payload string) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate test binary: %v", err)
+	}
+	tmpDir := t.TempDir()
+	payloadPath := filepath.Join(tmpDir, "stderr-payload")
+	if err := os.WriteFile(payloadPath, []byte(payload), 0o644); err != nil {
+		t.Fatalf("write stderr payload: %v", err)
+	}
+	// The child inherits the parent's environment (cmd.Env stays nil), which
+	// is how it learns it should run in helper mode and which file to dump.
+	t.Setenv(stderrHelperEnv, payloadPath)
+
+	// Force the pipe branch via testDisablePTY (provider_kill_test.go: setting
+	// spec.NoPTY instead would select the merged StderrPipe branch, not the
+	// cmd.Stderr = &stderrBuf branch under test), with spec.NoPTY left false.
+	prevDisablePTY := testDisablePTY
+	testDisablePTY = true
+	t.Cleanup(func() { testDisablePTY = prevDisablePTY })
+
+	m := &cliModel{spec: CLISpec{
+		ModelID: "test-stderr-capture", ModelName: "Test Stderr Capture",
+		Binary: self, AlwaysStdin: true,
+		BuildArgs: func(bool) []string {
+			return []string{"-test.run=^" + stderrHelperTestName + "$"}
+		},
+	}, workingDir: tmpDir}
+
+	sessCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, err := m.StartStream(sessCtx, fantasy.Call{})
+	if err != nil {
+		t.Fatalf("StartStream() error: %v", err)
+	}
+	// Drain before Wait: an unconsumed stream leaks the iterStarted waiter and
+	// skips visibleCleanup (provider_stream.go's iterStarted goroutine and
+	// stream func's deferred visibleCleanup). Full consumption lets the child
+	// finish and the deferred cleanup run.
+	for range s.Stream() {
+	}
+	awaitRetained(t, s.Done(), "stderr helper child exit")
+	result, err := s.Wait(sessCtx)
+	if err != nil {
+		t.Fatalf("Wait() error: %v", err)
+	}
+	if result.Err != nil {
+		t.Fatalf("child exited with error: %v", result.Err)
+	}
+	return result.Stderr
+}
+
+// payload larger than the whole budget written in one child Write: exec's
+// copy loop may split it across multiple stderrCapture.Write calls, so this
+// is the same total-overflow assertion as the flood test, at exactly one
+// oversized write per copy.
+func TestStderrCaptureRealStreamIsBounded(t *testing.T) {
+	payload := strings.Repeat("x", 4096*200) + "\n" + stderrHelperFinalTail // ~800 KiB vs a 256 KiB budget
+	stderr := stderrFloodReexec(t, payload)
+	if len(stderr) > maxStderrCaptureBytes {
+		t.Fatalf("capture exceeded budget: %d bytes", len(stderr))
+	}
+	if !strings.Contains(stderr, "bytes of stderr truncated") {
+		t.Fatalf("truncation marker missing from captured stderr (%d bytes)", len(stderr))
+	}
+	if !strings.HasSuffix(stderr, stderrHelperFinalTail) {
+		t.Fatalf("most recent stderr line was dropped by truncation: tail %q", stderr[max(0, len(stderr)-64):])
+	}
+}
+
+// total stderr exceeds the whole budget: after exec's copy loop delivers the
+// child's (possibly split) writes, at most maxStderrCaptureBytes is retained,
+// the truncation marker is present, and the newest tail is intact. The real
+// spawn path cannot pin a single stderrCapture.Write call, so this test only
+// establishes total overflow from one child write.
+func TestStderrCaptureRealStreamLargeFirstWrite(t *testing.T) {
+	payload := strings.Repeat("x", maxStderrCaptureBytes) + stderrHelperFinalTail
+	stderr := stderrFloodReexec(t, payload)
+	if len(stderr) > maxStderrCaptureBytes {
+		t.Fatalf("capture exceeded budget: %d bytes", len(stderr))
+	}
+	if !strings.Contains(stderr, "bytes of stderr truncated") {
+		t.Fatalf("truncation marker missing after large first write (%d bytes)", len(stderr))
+	}
+	if !strings.HasSuffix(stderr, stderrHelperFinalTail) {
+		t.Fatalf("tail of a large first write was dropped: tail %q", stderr[max(0, len(stderr)-64):])
+	}
+}
+
+// stderrFloodReexec's child: re-executed copy of this test binary writing the
+// payload file to stderr, then exiting before the framework logs anything.
+func TestStderrReexecStderrHelper(t *testing.T) {
+	path := os.Getenv(stderrHelperEnv)
+	if path == "" {
+		t.Skip("stderr helper mode not requested")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "stderr helper:", err)
+		os.Exit(1)
+	}
+	if _, err := os.Stderr.Write(data); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0) // exit before the test framework logs a PASS line to stderr
 }
 
 func TestRetainedStreamLifetime(t *testing.T) {
@@ -243,5 +386,157 @@ func awaitRetained(t *testing.T, done <-chan struct{}, assertion string) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal(assertion)
+	}
+}
+
+// costTurns runs a two-turn conversation: the second request resumes the CLI
+// session of the first. It returns each turn's reported cost.
+func costTurns(t *testing.T, version string, first, second []float64) (float64, float64) {
+	t.Helper()
+	var totals []float64
+	m := &cliModel{
+		spec: CLISpec{
+			ModelID: "cli-claude-cost", Binary: "bash", NoPTY: true, SupportsResume: true,
+			PromptFlag: "-p", StdinPrintFlag: "-p", NewPartParser: clipspec.ClaudePartParser,
+			BuildArgs: func(bool) []string {
+				script := "cat >/dev/null; printf '%s\\n' " +
+					`'{"type":"system","subtype":"init","session_id":"cli-cost","claude_code_version":"` + version + `"}' ` +
+					`'{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}}'`
+				for _, total := range totals {
+					script += fmt.Sprintf(` '{"type":"result","total_cost_usd":%g}'`, total)
+				}
+				return []string{"-c", script}
+			},
+		},
+		cliSessions: csync.NewMap[string, CLISessionEntry](), workingDir: t.TempDir(),
+	}
+	ctx := context.WithValue(t.Context(), SessionIDContextKey, "cost-session")
+	run := func(prompt fantasy.Prompt, results []float64) float64 {
+		totals = results
+		stream, err := m.Stream(ctx, fantasy.Call{Prompt: prompt})
+		if err != nil {
+			t.Fatalf("Stream() error: %v", err)
+		}
+		cost := math.NaN()
+		for part := range stream {
+			switch part.Type {
+			case fantasy.StreamPartTypeError:
+				t.Fatalf("stream error: %v", part.Error)
+			case fantasy.StreamPartTypeFinish:
+				if usd, ok := clipspec.ReportedCostUSD(part.ProviderMetadata); ok {
+					cost = usd
+				}
+			}
+		}
+		return cost
+	}
+	prompt := fantasy.Prompt{fantasy.NewUserMessage("one")}
+	a := run(prompt, first)
+	prompt = append(prompt, fantasy.Message{
+		Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.TextPart{Text: "ok"}},
+	}, fantasy.NewUserMessage("two"))
+	return a, run(prompt, second)
+}
+
+// claude repeats a running total: several results are not summed, and a
+// resumed session's earlier spend is not charged again.
+//
+// Revert-check: cost.go: sum the totals in observe; or provider_stream.go: drop
+// `resumedCost = entry.CostUSD`.
+func TestStreamChargesResumedCostOnce(t *testing.T) {
+	first, second := costTurns(t, "2.1.300", []float64{0.4, 0.5}, []float64{0.8})
+	if math.Abs(first-0.5) > 1e-9 || math.Abs(second-0.3) > 1e-9 {
+		t.Fatalf("turn costs = %v, %v, want 0.5 and 0.3", first, second)
+	}
+}
+
+// Before 2.1.277 a resumed claude counts from zero.
+//
+// Revert-check: cost.go restores: always return true.
+func TestStreamKeepsWholeCostOfOldCLIAfterResume(t *testing.T) {
+	_, second := costTurns(t, "2.1.200", []float64{0.5}, []float64{0.8})
+	if math.Abs(second-0.8) > 1e-9 {
+		t.Fatalf("second turn cost = %v, want 0.8", second)
+	}
+}
+
+const spentCapResult = `{"type":"result","subtype":"error_max_budget_usd","is_error":true,"total_cost_usd":1.6}` + "\n"
+
+// claude's own cap ends the turn normally, with its cost, though it exits
+// non-zero.
+//
+// Revert-check: provider_stream.go: drop the usage.BudgetStop block.
+func TestStreamSpentCapFinishesTheTurn(t *testing.T) {
+	_, finish := guardedRun(t, clipspec.RunGuard{BudgetUSD: 1.5}, spentCapResult, errors.New("exit status 1"))
+	usd, ok := clipspec.ReportedCostUSD(finish.ProviderMetadata)
+	if !ok || usd != 1.6 || !clipspec.BudgetStopped(finish.ProviderMetadata) {
+		t.Fatalf("finish metadata = %+v", finish.ProviderMetadata)
+	}
+}
+
+// A run that ends in an error hands over this turn's cost only, the error is
+// untouched, and a finished run hands over nothing.
+//
+// Revert-check: provider_stream.go: drop `defer usage.ReportFailed(ctx)`; or
+// usage.go Metadata: leave finished unset.
+func TestStreamFailedRunReportsItsCost(t *testing.T) {
+	var output string
+	m := &cliModel{
+		spec: clipspec.ClaudeSpec("cli-claude-sonnet", "Claude", "sonnet", 1), workingDir: t.TempDir(),
+		cliSessions: csync.NewMap[string, CLISessionEntry](),
+		streamProcess: func(bool, []string) procHandle {
+			return procHandle{
+				stdout: strings.NewReader(output), kill: func() {},
+				wait: func() (string, error) { return "", nil },
+			}
+		},
+	}
+	var reported []float64
+	ctx := clipspec.WithFailedCost(context.WithValue(t.Context(), SessionIDContextKey, "failed-cost"),
+		func(metadata fantasy.ProviderMetadata) {
+			usd, _ := clipspec.ReportedCostUSD(metadata)
+			reported = append(reported, usd)
+		})
+
+	output = `{"type":"system","subtype":"init","session_id":"cli-cost","claude_code_version":"2.1.300"}` + "\n" +
+		`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}}` + "\n" +
+		`{"type":"result","total_cost_usd":0.5}` + "\n"
+	prompt := fantasy.Prompt{fantasy.NewUserMessage("one")}
+	if _, err := m.Generate(ctx, fantasy.Call{Prompt: prompt}); err != nil {
+		t.Fatal(err)
+	}
+	if len(reported) != 0 {
+		t.Fatalf("a finished run reported %v", reported)
+	}
+
+	output = `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom","total_cost_usd":0.8}` + "\n"
+	prompt = append(prompt, fantasy.Message{
+		Role: fantasy.MessageRoleAssistant, Content: []fantasy.MessagePart{fantasy.TextPart{Text: "ok"}},
+	}, fantasy.NewUserMessage("two"))
+	_, err := m.Generate(ctx, fantasy.Call{Prompt: prompt})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error = %v, want the CLI's failure", err)
+	}
+	if len(reported) != 1 || math.Abs(reported[0]-0.3) > 1e-9 {
+		t.Fatalf("reported costs = %v, want [0.3]", reported)
+	}
+}
+
+// A summary cut by the cap stays an error.
+//
+// Revert-check: turn_guard.go NewTurnGuard: leave budgetFails unset.
+func TestStreamSpentCapFailsASummary(t *testing.T) {
+	model := &cliModel{
+		spec: clipspec.ClaudeSpec("cli-claude-sonnet", "Claude", "sonnet", 1), workingDir: t.TempDir(),
+		streamProcess: func(bool, []string) procHandle {
+			return procHandle{
+				stdout: strings.NewReader(spentCapResult), kill: func() {},
+				wait: func() (string, error) { return "", nil },
+			}
+		},
+	}
+	ctx := clipspec.BudgetStopFails(clipspec.WithRunGuard(t.Context(), clipspec.RunGuard{BudgetUSD: 1.5}))
+	if _, err := model.Generate(ctx, fantasy.Call{}); err == nil {
+		t.Fatal("a spent cap must fail the summary")
 	}
 }

@@ -15,6 +15,7 @@ import { MD_COMPONENTS } from "../../../shared/markdown/mdComponents";
 import { watchCollapseAllSignal } from "../../../shared/watchCollapseAllSignal";
 import { extractText } from "../content/extractText";
 import { isTerminallyFinished } from "../states/isTerminallyFinished";
+import { editDrafts } from "../../../shared/edit/editDrafts";
 
 /** Props of the summary card. */
 interface ISummaryMessageProps {
@@ -29,7 +30,17 @@ interface ISummaryMessageState {
 
 /** Context-condensation card: collapsed spoiler with an optional edit form. */
 export class SummaryMessage extends AntiHookComponent<ISummaryMessageProps, ISummaryMessageState> {
-  public state: ISummaryMessageState = { editing: false, open: false };
+  public state: ISummaryMessageState = (() => {
+    const draft = editDrafts.get(this.draftKey());
+    const editing = Boolean(draft);
+    return { editing, open: editing };
+  })();
+
+  /** Builds the stable draft key for this summary. */
+  private draftKey(): string {
+    const { message } = this.props;
+    return editDrafts.key(message.SessionID, message.ID, "summary");
+  }
 
   /** Subscribes to the global "Collapse all" signal. */
   protected useEffects(): void {
@@ -73,10 +84,9 @@ export class SummaryMessage extends AntiHookComponent<ISummaryMessageProps, ISum
    * @param newText - the edited text
    */
   @bind
-  protected handleSave(newText: string): void {
+  protected async handleSave(newText: string): Promise<void> {
     const { message } = this.props;
-    if (newText && newText !== extractText(message.Parts)) updateMessageContent(message.ID, newText);
-    this.setState({ editing: false });
+    if (newText && newText !== extractText(message.Parts)) await updateMessageContent(message.ID, newText);
   }
 
   /** Renders the card header and the summary body. */
@@ -120,6 +130,7 @@ export class SummaryMessage extends AntiHookComponent<ISummaryMessageProps, ISum
                   className="field-textarea"
                   onSave={this.handleSave}
                   onCancel={this.cancelEditing}
+                  draftKey={this.draftKey()}
                 />
               </div>
             ) : text ? (

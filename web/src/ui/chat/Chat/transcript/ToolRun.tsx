@@ -11,6 +11,7 @@ interface IToolRunProps {
   firstMsgID: string;
   isLive: boolean;
   isCurrent: boolean;
+  sessionID: string;
 }
 
 /**
@@ -51,7 +52,7 @@ const toGroupItem = (bp: BurstPart, idx: number) => ({
 export class ToolRun extends AntiHookComponent<IToolRunProps> {
   /** Renders the run; ToolActivityGroup pairs call and result by ToolCallID itself. */
   public render() {
-    const { parts, firstMsgID, isLive, isCurrent } = this.props;
+    const { parts, firstMsgID, isLive, isCurrent, sessionID } = this.props;
     const { messages } = this.useCarburetor(messagesCarburetor);
     const startedAt = firstMsgID ? findCreatedAt(messages, firstMsgID) : undefined;
     return (
@@ -63,7 +64,13 @@ export class ToolRun extends AntiHookComponent<IToolRunProps> {
         title={`${parts.length} tool parts grouped across messages`}
       >
         <div className="w-full min-w-0">
-          <ToolActivityGroup items={parts.map(toGroupItem)} live={isLive} isCurrent={isCurrent} startedAt={startedAt} />
+          <ToolActivityGroup
+            items={parts.map(toGroupItem)}
+            live={isLive}
+            isCurrent={isCurrent}
+            startedAt={startedAt}
+            sessionID={sessionID}
+          />
         </div>
       </div>
     );

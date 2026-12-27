@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider/cliptool"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
@@ -255,6 +256,115 @@ func WrapToolsWithErrorLogging(list []fantasy.AgentTool) []fantasy.AgentTool {
 	return wrapToolsWithErrorLogging(list)
 }
 
+func WithBridgeHooks(ctx context.Context, list []fantasy.AgentTool, sessionID string, cancel context.CancelFunc, fatalTools *FatalToolCollector) context.Context {
+	for _, tool := range list {
+		runner := HookRunner(tool)
+		if runner == nil {
+			continue
+		}
+		ctx = cliptool.WithTurnHalt(ctx, func(reason string) {
+			fatalTools.Record(fmt.Errorf("turn halted by hook: %s", reason))
+			cancel()
+		})
+		return cliptool.WithPreToolUse(ctx, func(hookCtx context.Context, call fantasy.ToolCall, parameters map[string]any) (context.Context, fantasy.ToolCall, fantasy.ToolResponse, bool) {
+			if err := ctx.Err(); err != nil {
+				return hookCtx, call, fantasy.NewTextErrorResponse(err.Error()), true
+			}
+			hookCtx = context.WithValue(hookCtx, tools.SessionIDContextKey, sessionID)
+			if err := checkHookInput(call.Input, parameters); err != nil {
+				return hookCtx, call, fantasy.NewTextErrorResponse(fmt.Sprintf("Tool call refused: %v. Send each field once, spelled as in the tool schema.", err)), true
+			}
+			nativeInput, err := cliptool.BridgeWireToNative(call.Name, call.Input)
+			if err != nil {
+				return hookCtx, call, fantasy.NewTextErrorResponse(fmt.Sprintf("Tool call refused: %v", err)), true
+			}
+			nativeCall := call
+			nativeCall.Input = nativeInput
+			hookCtx, nativeCall, response, result, stopped := RunPreToolUse(hookCtx, runner, nativeCall, nil)
+			if !stopped {
+				response.Content = result.Context
+				if nativeCall.Input != nativeInput {
+					wireInput, err := cliptool.BridgeNativeToWire(call.Name, nativeCall.Input)
+					if err != nil {
+						return hookCtx, call, fantasy.NewTextErrorResponse(fmt.Sprintf("Tool call refused: %v", err)), true
+					}
+					call.Input = wireInput
+				}
+			}
+			if stopped && response.StopTurn {
+				fatalTools.Record(fmt.Errorf("turn halted by hook: %s", result.Reason))
+				cancel()
+			}
+			return hookCtx, call, response, stopped
+		})
+	}
+	return ctx
+}
+
+func HookRunner(tool fantasy.AgentTool) *hooks.Runner {
+	for tool != nil {
+		switch wrapped := tool.(type) {
+		case *hookedTool:
+			return wrapped.runner
+		case *loggedTool:
+			tool = wrapped.inner
+		case *fatalToolTool:
+			tool = wrapped.inner
+		case *providerOptionsTool:
+			tool = wrapped.inner
+		case stopGatedTool:
+			tool = wrapped.inner
+		case *writeScopeTool:
+			tool = wrapped.inner
+		case roleGuardTool:
+			tool = wrapped.AgentTool
+		case *roleGuardTool:
+			tool = wrapped.AgentTool
+		case restrictedTool:
+			tool = wrapped.AgentTool
+		case *restrictedTool:
+			tool = wrapped.AgentTool
+		case *PrivateFetchIngressTool:
+			tool = wrapped.AgentTool
+		case *BatchIngressTool:
+			tool = wrapped.AgentTool
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func RunPreToolUse(ctx context.Context, runner *hooks.Runner, call fantasy.ToolCall, parameters map[string]any) (context.Context, fantasy.ToolCall, fantasy.ToolResponse, hooks.AggregateResult, bool) {
+	if runner == nil {
+		return ctx, call, fantasy.ToolResponse{}, hooks.AggregateResult{}, false
+	}
+	if err := checkHookInput(call.Input, parameters); err != nil {
+		return ctx, call, fantasy.NewTextErrorResponse(fmt.Sprintf("Tool call refused: %v. Send each field once, spelled as in the tool schema.", err)), hooks.AggregateResult{}, true
+	}
+	result, err := runner.Run(ctx, hooks.EventPreToolUse, tools.GetSessionFromContext(ctx), call.Name, call.Input)
+	if err != nil {
+		slog.Warn("Hook execution error, proceeding with tool call", "tool", call.Name, "error", err)
+	}
+	if result.Decision == hooks.DecisionDeny || result.Halt {
+		reason := fmt.Sprintf("Tool call blocked by hook. Reason: %s", result.Reason)
+		if result.Halt {
+			reason = fmt.Sprintf("Turn halted by hook. Reason: %s", result.Reason)
+		}
+		resp := fantasy.NewTextErrorResponse(reason)
+		resp.StopTurn = result.Halt
+		resp.Metadata = hookMetadataJSON(result)
+		return ctx, call, resp, result, true
+	}
+	if result.UpdatedInput != "" {
+		call.Input = result.UpdatedInput
+	}
+	if result.Decision == hooks.DecisionAllow {
+		ctx = permission.WithHookApproval(ctx, call.ID)
+	}
+	return ctx, call, fantasy.ToolResponse{}, result, false
+}
+
 // hookedTool wraps a fantasy.AgentTool to run PreToolUse hooks before
 // delegating to the inner tool.
 type hookedTool struct {
@@ -302,49 +412,20 @@ func (h *hookedTool) RestrictedRunAction() string {
 }
 
 func (h *hookedTool) Run(ctx context.Context, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-	sessionID := tools.GetSessionFromContext(ctx)
-	result, err := h.runner.Run(ctx, hooks.EventPreToolUse, sessionID, call.Name, call.Input)
-	if err != nil {
-		slog.Warn("Hook execution error, proceeding with tool call",
-			"tool", call.Name, "error", err)
-	}
-
-	if result.Decision == hooks.DecisionDeny || result.Halt {
-		reason := fmt.Sprintf("Tool call blocked by hook. Reason: %s", result.Reason)
-		if result.Halt {
-			reason = fmt.Sprintf("Turn halted by hook. Reason: %s", result.Reason)
-		}
-		resp := fantasy.NewTextErrorResponse(reason)
-		// Halt ends the whole turn; a plain deny only blocks this tool
-		// call so the model can see the error and try something else.
-		resp.StopTurn = result.Halt
-		resp.Metadata = hookMetadataJSON(result)
+	ctx, call, resp, result, stopped := RunPreToolUse(ctx, h.runner, call, h.inner.Info().Parameters)
+	if stopped {
 		return resp, nil
 	}
-
-	if result.UpdatedInput != "" {
-		call.Input = result.UpdatedInput
-	}
-
-	// An explicit allow from a hook pre-approves the permission prompt for
-	// this tool call. Deny is already handled above; silence falls through
-	// to the normal permission flow.
-	if result.Decision == hooks.DecisionAllow {
-		ctx = permission.WithHookApproval(ctx, call.ID)
-	}
-
 	resp, err := h.inner.Run(ctx, call)
 	if err != nil {
 		return resp, err
 	}
-
 	if result.Context != "" {
 		if resp.Content != "" {
 			resp.Content += "\n"
 		}
 		resp.Content += result.Context
 	}
-
 	resp.Metadata = mergeHookMetadata(resp.Metadata, result)
 	return resp, nil
 }

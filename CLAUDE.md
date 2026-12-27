@@ -334,6 +334,19 @@ queue. These rules follow from that.
   and dispatch the full run when it is green. Measured on 2026-12-23: 7 of the
   last 10 full runs failed after 59 to 114 minutes each, and in all 5 pairs
   the probe gave the same verdict in 20 to 38 minutes.
+- **A probe covers what the full run would catch.** Packages under the
+  `race_roots` of `.github/ci-policy.toml` run with `-race`, packages above
+  changed non-Go files are tested too, and the probe of a train head also
+  compiles the whole tree (`go vet ./...` on linux and windows) and runs the
+  web jobs when `web/` changed. On 2026-12-25 two full runs failed on what
+  narrower probes could not see. A heavy package
+  (`agent`, `app`, `config`, `serve/server/server`, `serve/cmd/cli` and its
+  end-to-end packages) takes its own job: run together on one Windows runner
+  they pass the 30-minute test timeout although no test hangs.
+- **A test never expects a nil dereference.** On some Windows CPUs a
+  hardware fault kills the whole test binary although `recover` catches it,
+  and the traceback is lost (golang/go#81238). Assert a typed error or an
+  explicit `panic`.
 - **Every lane is probed alone, right after its commit.** Do not wait for the
   train, and do not start a lane on top of one whose probe is not green yet.
   A defect found only by reading the code also needs its fix removed in the

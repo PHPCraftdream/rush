@@ -194,6 +194,9 @@ test("confirming batch delete sends delete_messages with all IDs", async ({ page
   const ids = (cmd.payload as { messageIDs: string[] }).messageIDs;
   expect(ids).toContain("b-m1");
   expect(ids).toContain("b-m2");
+  await sendMockWSMessage(page, { type: "error", id: cmd.id, error: "Delete refused" });
+  await expect(page.getByTestId("confirm-dialog-error")).toHaveText("Delete refused");
+  await expect(page.getByText("2 selected", { exact: true })).toBeVisible();
 });
 
 test("a finished assistant answer can be selected and deleted on its own", async ({ page }) => {

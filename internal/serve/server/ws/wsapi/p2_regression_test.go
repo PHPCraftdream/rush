@@ -3,6 +3,9 @@ package wsapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,7 +13,6 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
-	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 )
@@ -21,18 +23,19 @@ import (
 type fakeIsSessionBusyCoordinator struct {
 	isBusy       bool // Controls what IsSessionBusy returns.
 	runCalled    bool
+	runErr       error
 	summarizeErr error
 }
 
 // Implement the agent.Coordinator interface methods we need.
 func (f *fakeIsSessionBusyCoordinator) Run(ctx context.Context, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
 	f.runCalled = true
-	return nil, nil
+	return nil, f.runErr
 }
 
 func (f *fakeIsSessionBusyCoordinator) RunWithOverrides(ctx context.Context, sessionID string, prompt string, smart, fast *agent.ModelOverride, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
 	f.runCalled = true
-	return nil, nil
+	return nil, f.runErr
 }
 
 func (f *fakeIsSessionBusyCoordinator) IsSessionBusy(sessionID string) bool {
@@ -55,10 +58,12 @@ func (f *fakeIsSessionBusyCoordinator) ClearQueue(sessionID string) {
 }
 
 func (f *fakeIsSessionBusyCoordinator) InterruptAndSend(ctx context.Context, sessionID string, prompt string, smart, fast *agent.ModelOverride, attachments ...message.Attachment) error {
+	f.runCalled = true
 	return nil
 }
 
 func (f *fakeIsSessionBusyCoordinator) InjectMessage(ctx context.Context, sessionID string, prompt string, attachments ...message.Attachment) (message.Message, error) {
+	f.runCalled = true
 	return message.Message{}, nil
 }
 
@@ -102,10 +107,6 @@ func (f *fakeIsSessionBusyCoordinator) UpdateModels(ctx context.Context) error {
 	return nil
 }
 
-func (f *fakeIsSessionBusyCoordinator) GetSystemPrompt() string {
-	return ""
-}
-
 func (f *fakeIsSessionBusyCoordinator) BuildSystemPrompt(ctx context.Context) (string, error) {
 	return "", nil
 }
@@ -117,15 +118,6 @@ func (f *fakeIsSessionBusyCoordinator) BuildSystemPromptForSession(ctx context.C
 func (f *fakeIsSessionBusyCoordinator) UpdateSessionSystemPrompt(ctx context.Context, sessionID, prompt string) error {
 	return nil
 }
-
-func (f *fakeIsSessionBusyCoordinator) SetAgentTimeoutOptions(extendsOnProgress bool, hardCap time.Duration) {
-}
-
-func (f *fakeIsSessionBusyCoordinator) SetRunLimits(maxCost float64, maxTokens int64) {}
-
-func (f *fakeIsSessionBusyCoordinator) SetActiveModelRole(role config.SelectedModelType) {}
-
-func (f *fakeIsSessionBusyCoordinator) SetAllowPeakHours(allow bool) {}
 
 func (f *fakeIsSessionBusyCoordinator) SetPersistentMode(persistent bool) {}
 
@@ -380,4 +372,108 @@ func TestP2_2_ConcurrentSend_BroadcastsBusyFalseWhenActuallyIdle(t *testing.T) {
 
 	// Without the fix, the first check fails because busy=false is broadcast
 	// unconditionally regardless of IsSessionBusy.
+}
+
+func TestP2InitializeProjectCoordinatorMissingHasNoSessionPayload(t *testing.T) {
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	a.AgentCoordinator = nil
+	client := newTestClient()
+	handleInitializeProject(t.Context(), a, client, WSMessage{ID: "init", Payload: []byte(`{}`)})
+	var reply WSMessage
+	select {
+	case raw := <-client.SendChan():
+		require.NoError(t, json.Unmarshal(raw, &reply))
+	default:
+		t.Fatal("missing refusal")
+	}
+	require.Equal(t, EventError, reply.Type)
+	require.Equal(t, "init", reply.ID)
+	require.JSONEq(t, `null`, string(reply.Payload))
+	require.Equal(t, "agent not configured", reply.Error)
+}
+
+func TestSendRepliesAfterCoordinatorResult(t *testing.T) {
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	sess, err := a.Sessions.Create(t.Context(), "p2-send-result")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		err       error
+		overrides bool
+		wantType  string
+	}{
+		{name: "run error", err: errors.New("run failed"), wantType: EventError},
+		{name: "run success", wantType: EventResponse},
+		{name: "override error", err: errors.New("override failed"), overrides: true, wantType: EventError},
+		{name: "override success", overrides: true, wantType: EventResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord := &fakeIsSessionBusyCoordinator{runErr: tc.err}
+			a.AgentCoordinator = coord
+			payload := map[string]any{"sessionID": sess.ID, "content": "test"}
+			if tc.overrides {
+				payload["smartModel"] = map[string]string{"provider": "p", "model": "m"}
+			}
+			raw, marshalErr := json.Marshal(payload)
+			require.NoError(t, marshalErr)
+			client := newTestClient()
+			handleSendMessage(t.Context(), a, client, WSMessage{ID: "correlated", Payload: raw})
+			var replies []WSMessage
+			for {
+				select {
+				case b := <-client.SendChan():
+					var got WSMessage
+					require.NoError(t, json.Unmarshal(b, &got))
+					if got.ID == "correlated" {
+						replies = append(replies, got)
+					}
+				default:
+					goto drained
+				}
+			}
+		drained:
+			require.Len(t, replies, 1)
+			require.Equal(t, tc.wantType, replies[0].Type)
+			if tc.err == nil {
+				require.JSONEq(t, `{"status":"completed"}`, string(replies[0].Payload))
+			} else {
+				require.EqualError(t, errors.New(replies[0].Error), tc.err.Error())
+			}
+		})
+	}
+}
+
+func TestAttachmentSaveFailureRefusesAllSendHandlers(t *testing.T) {
+	a := newAttachmentsTestApp(t, t.TempDir(), t.TempDir())
+	coord := &fakeIsSessionBusyCoordinator{}
+	a.AgentCoordinator = coord
+	sess, err := a.Sessions.Create(t.Context(), "attachment")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(attachmentsDataDir(a), "attachments"), []byte("occupied"), 0o600))
+	payload, err := json.Marshal(map[string]any{"sessionID": sess.ID, "attachments": []map[string]any{{"fileName": "document.txt", "data": []byte("test")}}})
+	require.NoError(t, err)
+	for _, name := range []string{"send", "interrupt", "inject"} {
+		c := newTestClient()
+		msg := WSMessage{ID: name, Payload: payload}
+		switch name {
+		case "send":
+			handleSendMessage(t.Context(), a, c, msg)
+		case "interrupt":
+			handleInterruptAndSend(t.Context(), a, c, msg)
+		case "inject":
+			handleInjectMessage(t.Context(), a, c, msg)
+		}
+		require.False(t, coord.runCalled, name)
+		select {
+		case raw := <-c.SendChan():
+			var reply WSMessage
+			require.NoError(t, json.Unmarshal(raw, &reply))
+			require.Equal(t, name, reply.ID)
+			require.Equal(t, EventError, reply.Type)
+			require.Contains(t, reply.Error, "document.txt")
+			require.JSONEq(t, `{"sessionID":"`+sess.ID+`"}`, string(reply.Payload))
+		default:
+			t.Fatalf("missing %s refusal", name)
+		}
+	}
 }

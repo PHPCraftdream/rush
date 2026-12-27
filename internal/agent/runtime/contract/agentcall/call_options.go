@@ -77,11 +77,7 @@ type CallOptions struct {
 
 	// ModelRole is the named model slot driving this run (smart, fast,
 	// worker, reviewer). Read by workerSubAgentActiveForCall to decide
-	// worker-slot preference for sub-agent builds, replacing the
-	// coordinator-wide activeModelRole field whose read used to race
-	// concurrent SetActiveModelRole calls — including inside buildAgent's
-	// async readyWg goroutines, where the shared field could be rewritten
-	// between registration and the actual read.
+	// worker-slot preference for sub-agent builds.
 	ModelRole config.SelectedModelType
 
 	// RoleContract is the immutable custom-role snapshot selected for this
@@ -91,8 +87,9 @@ type CallOptions struct {
 	RoleContract *session.RoleContract
 
 	// TimeoutExtendsOnProgress/TimeoutHardCap are this run's stream
-	// watchdog policy (batch 8). Read per turn from the call instead of
-	// the sessionAgent's shared fields written by SetTimeoutOptions.
+	// watchdog policy (batch 8). Read per turn from the call: when
+	// TimeoutOptionsSet is set below they are the authoritative policy,
+	// even when both are zero.
 	TimeoutExtendsOnProgress bool
 	TimeoutHardCap           time.Duration
 
@@ -118,12 +115,11 @@ type CallOptions struct {
 	// indistinguishable from "unset": a non-nil CallOptions with both
 	// fields zero could mean "no extension, no cap, on purpose" or
 	// "caller never configured timeouts", and the turn loop could not
-	// tell them apart — it fell back to the SHARED SetTimeoutOptions
-	// fields, so a call asking for no watchdog policy could execute
-	// under another run's. When the bit is set, the two fields are
-	// authoritative even when both are zero; when it is clear (and for
-	// a nil CallOptions) the legacy shared fields apply, exactly as
-	// before. ExecuteRun derives the bit from its overrides because
+	// tell them apart — with the bit clear the watchdog gets the zero
+	// policy (no extension, no cap) unconditionally. When the bit is set,
+	// the two fields are authoritative even when both are zero; when it is
+	// clear (and for a nil CallOptions) the zero policy applies.
+	// ExecuteRun derives the bit from its overrides because
 	// RunOverrides' zero values mean "no override" and cannot express a
 	// deliberate zero; constructors that need that (in-process callers,
 	// tests) set it explicitly.
@@ -136,14 +132,13 @@ type CallOptions struct {
 	TurnStallTimeout time.Duration
 
 	// MaxCost/MaxTokens abort this run when the session exceeds them
-	// (batch 30). Threaded onto SessionAgentCall exactly like the legacy
-	// SetRunLimits path does, but sourced per call.
+	// (batch 30). Threaded onto SessionAgentCall.
 	MaxCost   float64
 	MaxTokens int64
 
 	// AllowPeakHours bypasses this provider's peak_hours refusal for this
 	// one run (the --allow-peak-hours flag). Consumed by runInternal
-	// before checkPeakHours; the shared one-shot flag is untouched.
+	// before checkPeakHours.
 	AllowPeakHours bool
 
 	// DisableSubAgents strips the delegation tools (agent, agentic_fetch)
@@ -241,6 +236,11 @@ type CallOptions struct {
 	// borrow the pointer; it is immutable after construction. nil for
 	// ordinary calls.
 	Requirement *session.SessionExecutionRequirement
+
+	// AutomaticReviewerPass is internal transient metadata: only the
+	// automatic reviewer follow-up's call sets it, never a direct
+	// `--role reviewer` invocation. It is persisted through CallOptionsSpec.
+	AutomaticReviewerPass bool `json:"-"`
 }
 
 // WebModelPolicy reports whether this call explicitly opted into web-turn

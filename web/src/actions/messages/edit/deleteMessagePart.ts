@@ -1,5 +1,8 @@
-import { ws } from "../../../backend/ws/client";
+import { wsRequest } from "../../../backend/ws/requests/wsRequest";
 import { messagesCarburetor } from "../../../state/transcript/messages";
+
+/** Ignores a delete refusal; the message-part action is best-effort. */
+function ignoreDeletePartFailure(): void {}
 
 /**
  * Deletes one part of a message.
@@ -10,5 +13,5 @@ import { messagesCarburetor } from "../../../state/transcript/messages";
 export function deleteMessagePart(messageID: string, partIndex: number): void {
   const sessionID = messagesCarburetor.sessionIDOf(messageID);
   if (!sessionID) return;
-  ws.send("delete_message_part", { sessionID, messageID, partIndex });
+  void wsRequest("delete_message_part", { sessionID, messageID, partIndex }).catch(ignoreDeletePartFailure);
 }

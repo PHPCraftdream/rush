@@ -63,6 +63,7 @@ const crashLogMarker = "rush: fatal panic, exiting"
 func recoverAndLogPanic() {
 	if r := recover(); r != nil {
 		journal.JournalEndForPanic()
+		journal.FinishPSJournal(journal.PSJournalFlushBudget)
 		slog.Error(crashLogMarker,
 			"panic", r,
 			"stack", string(debug.Stack()))
@@ -104,24 +105,47 @@ func commandErrorHandler(w io.Writer, styles fang.Styles, err error) {
 	fang.DefaultErrorHandler(w, styles, err)
 }
 
+// Execute builds the single command tree and dispatches it. Kept as a
+// wrapper for any historical references; main.go builds the tree itself so
+// startup classification can reuse the same root.
 func Execute() {
+	ExecuteWithRoot(NewRootCmd())
+}
+
+// ExecuteWithRoot dispatches an already-constructed root. It must be called
+// exactly once per process with the one NewRootCmd tree, so that password
+// adoption (NewRootCmd) and the ps classification below share the same
+// command tree instead of building a second one.
+func ExecuteWithRoot(root *cobra.Command) {
 	defer recoverAndLogPanic()
+	psResolved := isResolvedPSInvocation(root)
+	if psResolved {
+		journal.BeginPSJournal()
+	}
 	// Apply --global-dir first, before fang.Execute and hence before any
 	// config/path resolution anywhere in the command tree.
-	cmdkit.ApplyGlobalDir(globalDirFlagFromArgs(os.Args[1:]))
+	if psResolved {
+		cmdkit.ApplyGlobalDirWithoutCreate(globalDirFlagFromArgs(os.Args[1:]))
+	} else {
+		cmdkit.ApplyGlobalDir(globalDirFlagFromArgs(os.Args[1:]))
+	}
 	journal.JournalExecutionStarted()
 	// Project config commands run only with the operator's consent.
 	config.SetProjectConsentRequired(true)
 	// Every subcommand is registered by now (NewRootCmd has built the tree).
-	root := NewRootCmd()
 	guardUnknownSubcommands(root)
+
+	handler := commandErrorHandler
+	if psResolved {
+		handler = boundedErrorHandler
+	}
 
 	options := []fang.Option{
 		// Fork patch: show the fork's own release-line version (not
 		// upstream's) plus build provenance. See version.VersionLine.
 		fang.WithVersion(version.VersionLine()),
 		fang.WithNotifySignal(proc.CommandSignals(os.Interrupt)...),
-		fang.WithErrorHandler(commandErrorHandler),
+		fang.WithErrorHandler(handler),
 	}
 
 	// Resolve --color-scheme / RUSH_COLOR_SCHEME. fang builds its help/error
@@ -157,8 +181,36 @@ func Execute() {
 		}
 	}
 	journal.FinalizeCommandJournalWithCode(os.Args[1:], err, code)
+	journal.FinishPSJournal(journal.PSJournalFlushBudget)
 	if err != nil {
 		journal.ExitWithAudit(code)
+	}
+}
+
+// IsPSInvocation reports, read-only, whether the raw arguments resolve on
+// the given already-built root to the exact `rush ps` diagnostic: only that
+// command's incidental startup I/O is bounded; siblings keep historical
+// behaviour. Runs no PreRun, adopts no password, mutates nothing.
+func IsPSInvocation(root *cobra.Command) bool {
+	return isResolvedPSInvocation(root)
+}
+
+// psErrorReportBudget bounds a ps invocation's error rendering so a full
+// or wedged stderr cannot hang the diagnostic. Siblings keep the direct
+// reporter.
+const psErrorReportBudget = 250 * time.Millisecond
+
+// boundedErrorHandler renders a command error under psErrorReportBudget;
+// on expiry it gives up without waiting on stderr.
+func boundedErrorHandler(w io.Writer, styles fang.Styles, err error) {
+	done := make(chan struct{})
+	go func() {
+		commandErrorHandler(w, styles, err)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(psErrorReportBudget):
 	}
 }
 

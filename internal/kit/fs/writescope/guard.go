@@ -240,7 +240,12 @@ func (g *Guard) printOf(state treeState, path string) string {
 }
 
 func (g *Guard) fingerprint(rel string) string {
-	full := filepath.Join(g.root, filepath.FromSlash(rel))
+	return FileFingerprint(filepath.Join(g.root, filepath.FromSlash(rel)), hashLimit)
+}
+
+// FileFingerprint identifies the file at full: mode, size and content hash, or
+// modification time instead of the hash when it is larger than hashMax.
+func FileFingerprint(full string, hashMax int64) string {
 	info, err := os.Lstat(full)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -254,7 +259,7 @@ func (g *Guard) fingerprint(rel string) string {
 		return "dir:"
 	}
 	stat := fmt.Sprintf("%o:%d:", info.Mode().Perm()&0o111, info.Size())
-	if info.Size() > hashLimit || !info.Mode().IsRegular() {
+	if info.Size() > hashMax || !info.Mode().IsRegular() {
 		return stat + strconv.FormatInt(info.ModTime().UnixNano(), 10)
 	}
 	file, err := os.Open(full)

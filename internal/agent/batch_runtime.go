@@ -425,11 +425,11 @@ func newBatchRootLeaseStore(caps *diskCapabilityManager) *batchRootLeaseStore {
 		ErrDiskProviderUnavailable,
 		// A nil manager returns the bare sentinel, as the historic acquire
 		// did before ever calling the manager.
-		func(binding, registry, instance string) error {
+		func(binding, registry, instance, owner string) error {
 			if s.caps == nil {
 				return ErrDiskProviderUnavailable
 			}
-			return s.caps.acquire(rootOwnerKey(binding, registry, instance))
+			return s.caps.acquireWithSession(rootOwnerKey(binding, registry, instance), owner, "")
 		},
 		// A nil manager is a no-op, as the historic release was.
 		func(binding, registry, instance string) {
@@ -678,15 +678,13 @@ func recoverBatchScopeDeadCandidates(ctx context.Context, c agentcall.Coordinato
 	c.RecoverBatchScopeDeadCandidates(ctx, owner)
 }
 
-// newFinalizationPhysicalHoldsFacts is the single assembly point W1 wires:
-// it builds the composite physical-holds facts reader over the in-process
-// providers of one installed batch runtime and folds in the host facts
-// reader via the Sum combinator. The sources are exactly three: batch
-// roots (ledger-attributed through the root lease store), tracked process
-// trees (process-level conservative over-count), and host facts (the
-// session-package transaction reader). A nil install or a nil host facts
-// reader fails closed with an error instead of panicking or silently
-// reading zero.
+// newFinalizationPhysicalHoldsFacts is the single assembly point W1 wires: it
+// builds the composite physical-holds facts reader over one installed batch
+// runtime's providers, folding in the host facts reader via the Sum
+// combinator. The process-level tracked tree provider is deliberately not
+// wired because its hold was process-global, not owner-scoped: any live CLI
+// stream of ANY session deferred every owner's seal. A nil install or a nil
+// host facts reader fails closed with an error.
 func newFinalizationPhysicalHoldsFacts(install *BatchInstall, hostFacts session.FinalizationPhysicalHoldsFacts) (session.FinalizationPhysicalHoldsFacts, error) {
 	if install == nil {
 		return nil, fmt.Errorf("%w: batch install is nil",
@@ -698,7 +696,6 @@ func newFinalizationPhysicalHoldsFacts(install *BatchInstall, hostFacts session.
 	}
 	composite := session.NewFinalizationPhysicalHoldsFactsFromProviders(
 		NewFinalizationBatchRootHoldsProviderForInstall(install),
-		NewFinalizationTrackedProcessHoldsProvider(),
 	)
 	return session.NewFinalizationPhysicalHoldsFactsSum(composite, hostFacts), nil
 }

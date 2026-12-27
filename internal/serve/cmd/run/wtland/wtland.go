@@ -4,7 +4,6 @@
 package wtland
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/gitcmd"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/proctrack"
 )
 
 // publishPolicyKey is the config key that enables publishing; only the
@@ -349,8 +349,11 @@ func (s *auditSink) close() {
 }
 
 // runProcess runs program with args in dir, capturing stdout and
-// stderr separately. On a non-zero exit the exit code is returned with
-// a nil error; only a failure to start the process yields startErr.
+// stderr separately. stdout is capped at 1 MiB and stderr at 64 KiB;
+// a stdout overflow fails the call with empty stdout even on exit 0,
+// so truncated output never reaches JSON consumers. On a non-zero
+// exit the exit code is returned with a nil error; only a failure to
+// start the process yields startErr.
 func runProcess(
 	ctx context.Context, dir, program string, args ...string,
 ) (stdout, stderr string, code int, startErr error) {
@@ -359,12 +362,17 @@ func runProcess(
 	if program == "git" || program == "gh" {
 		gitcmd.StripHookEnv(cmd)
 	}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	outBuf := proctrack.NewBoundedBuffer(1 << 20)
+	errBuf := proctrack.NewBoundedBuffer(64 << 10)
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 	err := cmd.Run()
-	stdout = outBuf.String()
-	stderr = errBuf.String()
+	if outBuf.Overflowed() {
+		return "", string(errBuf.Bytes()), 0, fmt.Errorf(
+			"%s: stdout exceeded the 1 MiB capture cap", program)
+	}
+	stdout = string(outBuf.Bytes())
+	stderr = string(errBuf.Bytes())
 	if err == nil {
 		return stdout, stderr, 0, nil
 	}

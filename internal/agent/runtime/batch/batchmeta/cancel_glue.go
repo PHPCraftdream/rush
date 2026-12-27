@@ -2,6 +2,7 @@ package batchmeta
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
@@ -11,6 +12,8 @@ import (
 // caller's (possibly cancelled) context so the engine always receives the
 // request; a Stop acknowledgement never settles, so no result is awaited.
 var batchCancelControlTimeout = 30 * time.Second
+
+var errNoCancelRunner = errors.New("batch cancel: no runner to submit the stop to")
 
 // CancelOutcome is the caller's prompt cancellation result. Settled is
 // ALWAYS false: a Stop acknowledgement is not a completion and never settles
@@ -38,6 +41,11 @@ func CancelCall(caller context.Context, runner interface {
 	// Deliberately NOT the caller's ctx: a cancelled caller must still
 	// deliver the Stop request (mutation target: returning caller directly
 	// makes the submission fail exactly when it is needed most).
+	if runner == nil {
+		// Never leave this to a nil dereference: on some Windows CPUs a
+		// hardware fault kills the process past recover (golang/go#81238).
+		return CancelOutcome{Err: errNoCancelRunner}
+	}
 	ctl := context.WithoutCancel(caller)
 	ctl, cancel := context.WithTimeout(ctl, batchCancelControlTimeout)
 	defer cancel()

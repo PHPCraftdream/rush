@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell"
 )
 
@@ -69,15 +70,16 @@ func insideRoot(root, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// resolveExisting resolves the longest prefix of path that resolves. Any error
-// walks up: "HEAD:file" is an invalid name on Windows, not a missing one.
+// resolveExisting resolves the longest prefix of path that resolves, following
+// junctions too (filepath.EvalSymlinks leaves Windows junctions unresolved). Any
+// error walks up: "HEAD:file" is an invalid name on Windows, not a missing one.
 func resolveExisting(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return path
 	}
 	for prefix := abs; ; prefix = filepath.Dir(prefix) {
-		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+		if resolved, err := fsext.EvalLinks(prefix); err == nil {
 			return filepath.Join(resolved, strings.TrimPrefix(abs, prefix))
 		}
 		if filepath.Dir(prefix) == prefix {

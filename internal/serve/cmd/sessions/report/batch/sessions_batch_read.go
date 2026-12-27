@@ -67,7 +67,7 @@ func renderBatchQuestionNote(f batchSessionFacts, out io.Writer) {
 		return
 	}
 	fmt.Fprintf(out, "  waiting for your answer: child %s asked: %s\n", f.QuestionChildID, f.QuestionText)
-	fmt.Fprintf(out, "  answer: the orchestrating agent must call `inject_agent` with child_session_id=%q and its answer as message.\n", f.QuestionChildID)
+	fmt.Fprintf(out, "  answer: the orchestrating agent must call `inject_agent` with child_session_id=%q and its answer as message; a CLI-model orchestrator has no such tool and cannot answer it.\n", f.QuestionChildID)
 }
 
 // renderBatchRootsForWhy renders the `sessions why` batch section from

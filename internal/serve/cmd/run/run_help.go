@@ -97,6 +97,8 @@ the config default — same precedence as the smart/fast per-session pin.
 == Prompt input ==
 Flags: positional args, stdin, --prompt-file, --session for stable ids, --findings-from
 
+For an open stdin pipe, no bytes for 3 seconds: if positional args or --prompt-file provide a prompt, ignore the pipe and warn on stderr and in the JSON envelope warnings; without a prompt, exit 1. After the first byte, read through EOF, bounded by --timeout or the default total run cap.
+
 Prompt sources (combined in this order: --prompt-file files, then stdin/args):
   - --prompt-file <file>: repeatable. Files are concatenated IN ORDER,
                          separated by one blank line, then the
@@ -254,7 +256,11 @@ Output modes (mutually exclusive --stream / --json):
   - --json:          a single JSON object on stdout when the run ends —
                      {session_id, exit_reason, final_text, review,
                      review_verdict, assistant_notes, tool_calls, usage,
-                     duration_ms, error}. "review" carries the auto
+                     duration_ms, error, warnings, stripped_bytes,
+                     retry_after_seconds}. Warnings are non-fatal and may
+                     include a loop-detector warning; task may be unfinished.
+                     stripped_bytes counts bytes removed from final_text by
+                     JSON post-processing. "review" carries the auto
                      reviewer pass's verdict (empty when none ran) and
                      "review_verdict" its parsed first line —
                      pass/pass_with_notes/fail/unverified/unparsed/error;
@@ -340,6 +346,11 @@ Runaway protection:
                       (supports k/M suffixes: 100k = 100000, 1M = 1000000)
   Both checks fire after each agent step. The session is saved with its
   partial work so you can inspect or fork from it.
+  A CLI model's whole turn is one step. Inside a turn --max-tokens acts only
+  for the claude and qwen CLI models; codex and gemini are checked after it.
+  --max-cost: claude reports its cost (and gets the remaining budget as its
+  own cap); codex, gemini and qwen report none and have no prices, so the
+  limit is not enforced for them (rush warns once).
   Total run deadlines, timeout reporting and the 60s hard backstop are described
   under "Time limits" below.
 
@@ -633,6 +644,8 @@ unaffected and always starts every non-disabled server.
   1    run error, usage/input refusal, budget refusal, exit_reason
        invalid_json (--format json not met), or a timeout exit (a process
        still alive 60s past a --timeout deadline is force-killed with 124)
+       awaiting_answer, peak_hours, queued, stalled, canceled, and
+       max_tokens exit 1. For awaiting_answer, resume the same session with the same role.
   3    --fail-on-review and the (last attempt's) reviewer verdict is "fail"
   70   batch runtime fault (a batch record could not be written)
   75   stop refusal (before run setup)

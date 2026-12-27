@@ -1,16 +1,94 @@
 package tools
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"charm.land/fantasy"
+	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFileToolsRejectProtectedTargets(t *testing.T) {
+	t.Setenv(toolcore.ForbiddenWritesEnv, "")
+	root := t.TempDir()
+	for _, target := range []string{
+		filepath.Join(root, ".git"),
+		filepath.Join(root, "nested", ".git", "config"),
+		filepath.Join(root, "api-tokens.ktav"),
+	} {
+		require.Error(t, toolcore.CheckForbiddenWrite(target), "%q", target)
+		require.Error(t, toolcore.CheckForbiddenWriteResolved(target), "%q", target)
+	}
+	ordinarySibling := filepath.Join(root, "ordinary.txt")
+	require.NoError(t, toolcore.CheckForbiddenWrite(ordinarySibling))
+	require.NoError(t, toolcore.CheckForbiddenWriteResolved(ordinarySibling))
+}
+
+func TestActualWriteToolsRejectProtectedTargets(t *testing.T) {
+	for _, protected := range []string{".git/config", "api-tokens.ktav"} {
+		for _, kind := range []string{"write", "edit", "multiedit", "fs_write", "fs_replace", "fs_write_lines", "fs_delete", "download"} {
+			t.Run(kind+"/"+filepath.Base(filepath.Dir(protected))+filepath.Base(protected), func(t *testing.T) {
+				root := t.TempDir()
+				target := filepath.Join(root, filepath.FromSlash(protected))
+				if protected == ".git/config" {
+					require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
+				}
+				require.NoError(t, os.WriteFile(target, []byte("original"), 0o644))
+				t.Setenv(toolcore.ForbiddenWritesEnv, "")
+				ctx := context.WithValue(context.Background(), SessionIDContextKey, "test-session")
+				fsScope := fsWriteTestScope(t, root, permission.FolderScopeEntry{Dir: ".", Ops: []permission.FileOp{permission.FileOpCreate, permission.FileOpOverwrite, permission.FileOpReplace, permission.FileOpWriteLines, permission.FileOpDelete}})
+				var tool fantasy.AgentTool
+				var params any
+				switch kind {
+				case "write":
+					tool = NewWriteTool(&mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, root)
+					params = WriteParams{FilePath: protected, Content: "changed"}
+				case "edit":
+					tool = NewEditTool(&mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, root)
+					params = EditParams{FilePath: protected, OldString: "original", NewString: "changed"}
+				case "multiedit":
+					tool = NewMultiEditTool(&mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, root)
+					params = MultiEditParams{FilePath: protected, Edits: []MultiEditOperation{{OldString: "original", NewString: "changed"}}}
+				case "fs_write":
+					tool = NewFSWriteTool(fsScope, &mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, root, OSDisk())
+					params = FSWriteParams{Items: []FSWriteItem{{Path: protected, Content: "changed"}}}
+				case "fs_replace":
+					tool = NewFSReplaceTool(fsScope, &mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, root, OSDisk())
+					params = FSReplaceParams{Items: []FSReplaceItem{{Path: protected, OldString: "original", NewString: "changed"}}}
+				case "fs_write_lines":
+					tool = NewFSWriteLinesTool(fsScope, &mockPermissionService{}, &mockHistoryService{}, mockFileTrackerService{}, root, OSDisk())
+					params = FSWriteLinesParams{Items: []FSWriteLinesItem{{Path: protected, StartLine: 1, EndLine: 1, Content: "changed"}}}
+				case "fs_delete":
+					tool = NewFSDeleteTool(fsScope, &mockPermissionService{}, root, OSDisk())
+					params = FSDeleteParams{Items: []FSDeleteItem{{Path: protected}}}
+				case "download":
+					tool = NewDownloadTool(&mockPermissionService{}, root, http.DefaultClient)
+					params = DownloadParams{URL: "http://example.invalid/file", FilePath: protected}
+				}
+				input, err := json.Marshal(params)
+				require.NoError(t, err)
+				resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "protected", Name: tool.Info().Name, Input: string(input)})
+				require.NoError(t, err)
+				if kind != "fs_delete" {
+					require.True(t, resp.IsError, resp.Content)
+				}
+				require.Contains(t, resp.Content, "protected path")
+				got, err := os.ReadFile(target)
+				require.NoError(t, err)
+				require.Equal(t, "original", string(got))
+			})
+		}
+	}
+}
 
 func TestCheckForbiddenWriteResolvedBlocksSymlinkedTarget(t *testing.T) {
 	if runtime.GOOS == "windows" {

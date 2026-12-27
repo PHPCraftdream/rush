@@ -110,3 +110,24 @@ func TestExpireAdoptionRowsAreHistoryAndCascadeWithTree(t *testing.T) {
 	require.Zero(t, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM batch_adoptions WHERE root_id='adopt-node-old'"), "adoption rows cascade away with the tree")
 	require.Zero(t, expireTreeCount(t, ctx, a, "SELECT COUNT(*) FROM batch_adopt_park_cursors WHERE root_id='adopt-node-old'"), "park cursor rows cascade away with the tree")
 }
+
+// A queued web message keeps its session until it is settled.
+func TestExpireWebQueueItemBlocksUntilSettled(t *testing.T) {
+	a, ctx := expireTestApp(t, "expire-web-queue")
+	old := time.Now().Add(-60 * 24 * time.Hour).Unix()
+	_, err := a.DB().ExecContext(ctx, "INSERT INTO sessions(id,title,created_at,updated_at) VALUES('queued','old',?,?)", old, old)
+	require.NoError(t, err)
+	_, err = a.DB().ExecContext(ctx, `INSERT INTO web_queue_items(id,session_id,client_op_id,seq,state,payload_json,op_digest,created_at,updated_at)
+		VALUES('item','queued','op',1,'pending','{}','d',?,?)`, old, old)
+	require.NoError(t, err)
+
+	count, err := countSessionWorkReferences(ctx, a.DB(), "queued")
+	require.NoError(t, err)
+	require.Positive(t, count, "a pending queued message is unfinished work")
+
+	_, err = a.DB().ExecContext(ctx, "UPDATE web_queue_items SET state='done' WHERE id='item'")
+	require.NoError(t, err)
+	count, err = countSessionWorkReferences(ctx, a.DB(), "queued")
+	require.NoError(t, err)
+	require.Zero(t, count)
+}

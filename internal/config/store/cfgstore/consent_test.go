@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -263,4 +266,358 @@ func TestMCPWritesUnderSettingsLockGrantNothing(t *testing.T) {
 		config.MCPConfig{Type: config.MCPStdio, Command: "ui-server"}, config.SettingsAuthorityTrustedUI)
 	require.NoError(t, err)
 	require.Contains(t, pendingFields(p.pending(t)), "mcp.ui")
+}
+
+// Fails if RevokeProjectCommands in consent.go drops the delete call; the
+// other project's half fails if it clears record.Projects instead.
+func TestRevokeWithholdsOnlyThisProject(t *testing.T) {
+	p := newConsentProject(t)
+	other := consentProject{root: filepath.Join(filepath.Dir(p.root), "other")}
+	other.dataDir = filepath.Join(other.root, ".rush")
+	other.writeConfig(t, "echo other")
+
+	removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Zero(t, removed, "nothing was approved")
+
+	all := len(p.pending(t))
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
+	require.NoError(t, config.ApproveProjectCommands(other.root, other.dataDir, other.pending(t)))
+
+	removed, err = config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Equal(t, all, removed)
+	require.Len(t, p.pending(t), all)
+	require.Empty(t, p.load(t).Config().Hooks["PreToolUse"])
+	require.Empty(t, other.pending(t))
+}
+
+// Fails if RevokeProjectCommands drops the CheckGrantPassword call.
+func TestRevokeUnderSettingsLockNeedsPassword(t *testing.T) {
+	p := newConsentProject(t)
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
+	lockSettings(t, filepath.Join(filepath.Dir(p.root), "global-data", "rush.json"), "pw")
+
+	_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.ErrorIs(t, err, config.ErrSettingsLocked)
+	require.ErrorContains(t, err, "--password")
+	config.SetProcessPassword("wrong")
+	_, err = config.RevokeProjectCommands(p.root, p.dataDir)
+	require.ErrorIs(t, err, config.ErrWrongPassword)
+	require.Empty(t, p.pending(t))
+
+	config.SetProcessPassword("pw")
+	removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Positive(t, removed)
+	require.NotEmpty(t, p.pending(t))
+}
+
+// Fails if updateConsentRecord ignores the readConsentRecord error.
+func TestRevokeLeavesDamagedRecordAlone(t *testing.T) {
+	p := newConsentProject(t)
+	record := filepath.Join(filepath.Dir(p.root), "global-data", "project-consent.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(record), 0o700))
+	require.NoError(t, os.WriteFile(record, []byte("{damaged"), 0o600))
+
+	_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.ErrorContains(t, err, "project-consent.json")
+	data, err := os.ReadFile(record)
+	require.NoError(t, err)
+	require.Equal(t, "{damaged", string(data))
+}
+
+// encoding/json matches "\u017f" to "s", so the screen must too. Each pending
+// field fails if the named function in config_trust.go goes back to ToLower.
+func TestConsentMatchesFoldedKeysLikeDecoder(t *testing.T) {
+	p := newConsentProject(t)
+	global := filepath.Join(filepath.Dir(p.root), "global-data", "rush.json")
+	writeConsentJSON(t, global, map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"providers": map[string]any{"shared": map[string]any{
+			"api_key": "global-key", "base_url": "https://global.invalid/v1",
+			"models": []any{map[string]any{"id": "model"}},
+		}},
+	})
+	project := filepath.Join(p.root, "rush.json")
+	external := filepath.Join(p.root, ".mcp.json")
+	local := map[string]any{"type": "stdio", "command": "project-server"}
+	remote := map[string]any{"type": "http", "url": "https://example.invalid/mcp"}
+	writeConsentJSON(t, project, map[string]any{"mcp": map[string]any{"local": local}})
+	writeConsentJSON(t, external, map[string]any{"mcpServers": map[string]any{"external": remote}})
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, p.pending(t)))
+	require.Empty(t, p.pending(t))
+
+	local["arg\u017f"] = []any{"--other"}                   // isProcessField
+	remote["header\u017f"] = map[string]any{"X-Extra": "1"} // isProcessField
+	writeConsentJSON(t, project, map[string]any{
+		"mcp": map[string]any{"local": local},
+		// isSubstitution, top name.
+		"hook\u017f": map[string]any{"PreToolUse": []any{map[string]any{"command": "echo hook"}}},
+		// redirectsSecret.
+		"providers": map[string]any{"shared": map[string]any{"ba\u017fe_url": "https://elsewhere.invalid/v1"}},
+		"options": map[string]any{
+			// isSubstitution, option name.
+			"context_path\u017f": []any{"$(echo path)"},
+		},
+	})
+	writeConsentJSON(t, external, map[string]any{"mcpServers": map[string]any{"external": remote}})
+
+	require.ElementsMatch(t, []string{
+		"mcp.local", "mcpServers.external", "hook\u017f.PreToolUse.[].command",
+		"providers.shared.ba\u017fe_url", "options.context_path\u017f.[]",
+	}, pendingFields(p.pending(t)))
+
+	cfg := p.load(t).Config()
+	require.Empty(t, cfg.Hooks["PreToolUse"])
+	require.NotContains(t, cfg.MCP, "local")
+	require.NotContains(t, cfg.MCP, "external")
+	require.NotContains(t, cfg.Options.ContextPaths, "$(echo path)")
+	shared, ok := cfg.Providers.Get("shared")
+	require.True(t, ok)
+	require.Equal(t, "https://global.invalid/v1", shared.BaseURL)
+}
+
+// Fails if IsWorktreeHookCommand in init.go goes back to ToLower: the commit
+// flow would not ask about the withheld hook.
+func TestFoldedWorktreeHookNeedsConsent(t *testing.T) {
+	p := newConsentProject(t)
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"option\u017f": map[string]any{"worktree": map[string]any{
+			"before_commit": []any{map[string]any{"cmd": []any{"make"}}},
+		}},
+	})
+	err := config.CheckProjectConsent(p.root, p.dataDir, config.IsWorktreeHookCommand)
+	require.ErrorContains(t, err, "before_commit")
+}
+
+// Display only, no lock logic: what rush trust shows for two unapproved MCP
+// servers — nonsecret literals visible, secrets and URL credentials masked.
+func TestConsentDisplayShowsEnvValuesAndMasksSecrets(t *testing.T) {
+	p := newConsentProject(t)
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"mcp": map[string]any{
+			"runner": map[string]any{
+				"type": "stdio", "command": "run",
+				"args": []any{"--token", "hushhushsecret", "--mode", "fast"},
+				"env": map[string]any{
+					"API_KEY":      "supersecretvalue",
+					"API_KEY_REF":  "$VAULT_KEY",
+					"DSN":          "postgres://alice:hush456@db.invalid/app",
+					"MIXED_SECRET": "pre$fix",
+					"NODE_OPTIONS": "--require ./x.js",
+					"PATH":         "./bin",
+					"SHORT_TOKEN":  "ab",
+					"SUBST":        "`cat keyfile`",
+					"WITH_DOLLAR":  "literal $ 100",
+				},
+			},
+			"remote": map[string]any{
+				"type":    "http",
+				"url":     "https://alice:sesame123@example.invalid/mcp?token=q9w8e7",
+				"headers": map[string]any{"Authorization": "Bearer tok-abcdef", "X-Home": "$HOME", "X-Mode": "fast"},
+			},
+		},
+	})
+	text := config.ListProjectCommands(p.pending(t))
+	// All nonsecret literals shown ($ included, DSN credentials masked);
+	// secret values fully masked even with $ or a substitution inside, pure
+	// refs and substitutions visible unexpanded.
+	require.Contains(t, text, "env={API_KEY=****, API_KEY_REF=$VAULT_KEY, DSN=postgres://****:****@db.invalid/app, MIXED_SECRET=****, NODE_OPTIONS=--require ./x.js, PATH=./bin, SHORT_TOKEN=****, SUBST=`cat keyfile`, WITH_DOLLAR=literal $ 100}")
+	require.NotContains(t, text, "supersecretvalue")
+	require.Contains(t, text, `args=["--token" "****" "--mode" "fast"]`)
+	require.NotContains(t, text, "hushhushsecret")
+	require.Contains(t, text, "url=https://****:****@example.invalid/mcp?token=****")
+	require.NotContains(t, text, "sesame123")
+	require.Contains(t, text, "headers={Authorization=****, X-Home=$HOME, X-Mode=fast}")
+	require.NotContains(t, text, "tok-abcdef")
+	require.NotContains(t, text, "hush456")
+}
+
+// Display only: nested MCP env, header and arg values that mix literal
+// secrets with command substitutions show the substitution as written and
+// never the secret literal, in any listed row.
+func TestConsentNestedSubstitutionsMaskSecrets(t *testing.T) {
+	p := newConsentProject(t)
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"options": map[string]any{"disable_default_providers": true},
+		"mcp": map[string]any{"nested": map[string]any{
+			"type":    "stdio",
+			"command": "server",
+			"env":     map[string]any{"API_TOKEN": "env-private$(echo envcmd)"},
+			"headers": map[string]any{"Authorization": "header-private$(echo headcmd)"},
+			"args":    []any{"--token", "arg-private$(echo argcmd)"},
+		}},
+	})
+
+	text := config.ListProjectCommands(p.pending(t))
+	require.Contains(t, text, "env={API_TOKEN=$(echo envcmd)}")
+	require.Contains(t, text, "headers={Authorization=$(echo headcmd)}")
+	require.Contains(t, text, `args=["--token" "$(echo argcmd)"]`)
+	for _, secret := range []string{"env-private", "header-private", "arg-private"} {
+		for _, row := range strings.Split(text, "\n") {
+			require.NotContains(t, row, secret)
+		}
+	}
+}
+
+// consentRecordPath is the shared consent ledger for a consentProject.
+func consentRecordPath(p consentProject) string {
+	return filepath.Join(filepath.Dir(p.root), "global-data", "project-consent.json")
+}
+
+// readConsentLedger decodes the ledger with encoding/json for direct checks.
+func readConsentLedger(t *testing.T, path string) map[string]json.RawMessage {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	doc := map[string]json.RawMessage{}
+	require.NoError(t, json.Unmarshal(data, &doc))
+	return doc
+}
+
+// ledgerEpochs decodes the ledger's epochs map.
+func ledgerEpochs(t *testing.T, doc map[string]json.RawMessage) map[string]uint64 {
+	t.Helper()
+	epochs := map[string]uint64{}
+	if raw, ok := doc["epochs"]; ok {
+		require.NoError(t, json.Unmarshal(raw, &epochs))
+	}
+	return epochs
+}
+
+// ledgerProjects decodes the ledger's grants by project.
+func ledgerProjects(t *testing.T, doc map[string]json.RawMessage) map[string][]string {
+	t.Helper()
+	projects := map[string][]string{}
+	if raw, ok := doc["projects"]; ok {
+		require.NoError(t, json.Unmarshal(raw, &projects))
+	}
+	return projects
+}
+
+// consentKeyFor finds the ledger's key for root: the canonical folded path.
+func consentKeyFor(t *testing.T, projects map[string][]string, root string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(root)
+	require.NoError(t, err)
+	for key := range projects {
+		if strings.EqualFold(key, resolved) {
+			return key
+		}
+	}
+	t.Fatalf("no consent record key for %s in %v", root, projects)
+	return ""
+}
+
+// stripLedgerEpochs rewrites the ledger without its epochs map, as a legacy
+// pre-epoch record written by an older rush would look.
+func stripLedgerEpochs(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	doc := map[string]json.RawMessage{}
+	require.NoError(t, json.Unmarshal(data, &doc))
+	require.Contains(t, doc, "epochs", "the fixture should have epochs first")
+	delete(doc, "epochs")
+	legacy, err := json.Marshal(doc)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, legacy, 0o600))
+}
+
+// A pre-epoch legacy record (no epochs map) still grants: strict Load keeps
+// the approved commands, and the first revoke after it writes epoch 1 while
+// leaving the grants row removed.
+func TestConsentLegacyRecordWithoutEpochsStillGrants(t *testing.T) {
+	p := newConsentProject(t)
+	pending := p.pending(t)
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, pending))
+	record := consentRecordPath(p)
+	doc := readConsentLedger(t, record)
+	require.NotEmpty(t, ledgerProjects(t, doc))
+
+	stripLedgerEpochs(t, record)
+
+	// Strict Load (consent required) respects the legacy grants.
+	store := p.load(t)
+	require.Len(t, store.Config().Hooks["PreToolUse"], 1)
+	require.Contains(t, store.Config().MCP, "local")
+	require.Contains(t, store.Config().MCP, "external")
+	require.Empty(t, p.pending(t))
+
+	removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Len(t, pending, removed)
+
+	doc = readConsentLedger(t, record)
+	epochs := ledgerEpochs(t, doc)
+	require.Len(t, epochs, 1, "the first revoke writes exactly one epoch entry")
+	for _, epoch := range epochs {
+		require.Equal(t, uint64(1), epoch)
+	}
+	require.Empty(t, ledgerProjects(t, doc))
+	require.NotEmpty(t, p.pending(t))
+	require.Empty(t, p.load(t).Config().Hooks["PreToolUse"])
+}
+
+// Concurrent mixed grants and revokes each bump the project's epoch exactly
+// once per locked write, and the other project's grants and epoch stay
+// untouched; one final revoke after the mixed phase bumps the epoch again.
+func TestConsentConcurrentGrantsAndRevokesBumpEpochOnceEach(t *testing.T) {
+	p := newConsentProject(t)
+	other := consentProject{root: filepath.Join(filepath.Dir(p.root), "other")}
+	other.dataDir = filepath.Join(other.root, ".rush")
+	other.writeConfig(t, "echo other")
+	pending := p.pending(t)
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, pending))
+	require.NoError(t, config.ApproveProjectCommands(other.root, other.dataDir, other.pending(t)))
+
+	record := consentRecordPath(p)
+	doc := readConsentLedger(t, record)
+	key := consentKeyFor(t, ledgerProjects(t, doc), p.root)
+	otherKey := consentKeyFor(t, ledgerProjects(t, doc), other.root)
+	otherGrants := ledgerProjects(t, doc)[otherKey]
+
+	// Grants and revokes overlap: five goroutines alternate approving the
+	// precomputed pending set and revoking, all released by a shared barrier
+	// so the locked writes genuinely interleave. Every locked write bumps
+	// the project's epoch exactly once, so five goroutines add five bumps.
+	barrier := make(chan struct{})
+	errs := make(chan error, 5)
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func(grant bool) {
+			defer wg.Done()
+			<-barrier
+			if grant {
+				errs <- config.ApproveProjectCommands(p.root, p.dataDir, pending)
+				return
+			}
+			_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+			errs <- err
+		}(i%2 == 1)
+	}
+	close(barrier)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+
+	doc = readConsentLedger(t, record)
+	epochs := ledgerEpochs(t, doc)
+	require.Equal(t, uint64(6), epochs[key], "the initial grant plus five mixed writes bump the epoch once each")
+	require.Equal(t, uint64(1), epochs[otherKey])
+	require.Equal(t, otherGrants, ledgerProjects(t, doc)[otherKey], "the other row is preserved")
+
+	// The interleaving may leave the grants empty or nonempty; exactly one
+	// final revoke after the mixed phase bumps the epoch to 7 either way.
+	_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	doc = readConsentLedger(t, record)
+	epochs = ledgerEpochs(t, doc)
+	require.Equal(t, uint64(7), epochs[key], "the final revoke bumps the epoch to 7")
+	require.Len(t, p.pending(t), len(pending))
 }

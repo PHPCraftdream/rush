@@ -234,7 +234,7 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		return nil, scopeErr
 	}
 	l := &cliLoop{
-		scope: writescope.NewGuard(ctx, writeScope, env.Config.Config().Options.DataDirectory),
+		scope: apprun.NewGuardFor(ctx, writeScope, env.Config.Config().Options.DataDirectory),
 		env:   env,
 		host:  newLoopHost(env), source: source, ctx: ctx, output: output, mode: mode,
 		hideSpinner: hideSpinner, overrides: overrides, turnOverrides: turnOverrides,
@@ -244,6 +244,9 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		verifyEligible:       strings.TrimSpace(prompt) != "",
 		reviewBasis:          captureReviewBasis(env, ctx, overrides.ModelRole, prompt, started),
 		changedFiles:         review.CaptureChangedFilesBaseline(ctx, env.Config.WorkingDir(), nil),
+	}
+	if overrides.StdinWarning != "" {
+		l.tot.extraWarnings = append(l.tot.extraWarnings, overrides.StdinWarning)
 	}
 	// Doc sec.3.4: this loop IS the external driver for its session -- claimed
 	// (durably, so no other process starts a reaction turn for it) as soon as

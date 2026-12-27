@@ -34,12 +34,13 @@ func buildReviewerToolNames(t *testing.T, coord *coordinator, agentCfg config.Ag
 
 // reviewerLeakedToolNames is everything a reviewer-role call must NOT hold:
 // the write family, the command/exec tools, the delegation and network tools,
-// MCP, and the fs_* write side.
+// MCP, and the fs_* write side. ask_question is exempt (ApplyCallReviewerReadOnly
+// allows it on a direct reviewer call).
 var reviewerLeakedToolNames = []string{
 	tools.BashToolName, tools.RunCommandToolName,
 	tools.EditToolName, tools.MultiEditToolName, tools.WriteToolName,
 	tools.DownloadToolName, tools.FetchToolName,
-	tools.TodosToolName, tools.AskQuestionToolName,
+	tools.TodosToolName,
 	modelkit.AgentToolName, "job_output", "job_kill", // deleted legacy controls must stay absent
 	tools.FSWriteToolName, tools.FSReplaceToolName, tools.FSWriteLinesToolName, tools.FSDeleteToolName,
 	tools.InspectAgentToolName, tools.InjectAgentToolName, tools.StopAgentToolName,
