@@ -6,10 +6,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
@@ -84,8 +87,17 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	c.LoadedPaths, c.Fingerprints, c.Documents = loadedPaths, fingerprints, documents
 
 	screenedDocs := spec.Screen.Documents(documents)
+	// Tag the per-entry PreToolUse consent provenance into EPHEMERAL copies
+	// of the screened documents BEFORE the real merge: true in project-tier
+	// documents, explicitly false in global ones, so provenance rides the
+	// authoritative merge stages and wire ordering. Candidate.Screened
+	// Documents stays clean (untagged); a tagging error fails the candidate.
+	tagged := slices.Clone(screenedDocs)
+	if err := tagHookConsentDocuments(tagged, spec.WorkingDir, spec.GlobalDataPath); err != nil {
+		return nil, err
+	}
 	c.ScreenedDocuments = screenedDocs
-	screened, _, _ := docread.ConfigDocumentBytes(screenedDocs)
+	screened, _, _ := docread.ConfigDocumentBytes(tagged)
 	cfg, err := loadFromBytes(screened)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config from paths %v: %w", c.ConfigPaths, err)
@@ -111,6 +123,7 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	if err := c.mergeWorkspace(spec); err != nil {
 		return nil, err
 	}
+	c.pinMCPLaunchAdmissions(spec.Screen.LaunchAdmission())
 	// After every file: the flag wins.
 	if spec.Debug {
 		cfg.Options.Debug = true
@@ -133,12 +146,21 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	}
 
 	// .mcp.json servers (Claude Code format); rush config takes precedence.
+	admission := spec.Screen.LaunchAdmission()
+	mcpTrust := &ConfigStore{workingDir: spec.WorkingDir, globalDataPath: spec.GlobalDataPath}
 	c.ExternalPaths = docread.McpJSONCandidatePaths(spec.WorkingDir)
 	c.External, _, err = docread.LoadExternalMCPDocumentsStableForWorkingDir(c.ExternalPaths, c.Fingerprints, spec.WorkingDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load external MCP config: %w", err)
 	}
-	docread.MergeExternalMCPServersFromDocuments(cfg, c.Documents, spec.Screen.Documents(c.External))
+	docread.MergeExternalMCPServersFromDocuments(cfg, c.Documents, spec.Screen.Documents(c.External), func(documentPath, name string) {
+		// Exact precedence: only the actually assigned (winning) external
+		// entry is bound; global external files stay exempt.
+		if mcpTrust.globalConfigFile(documentPath) {
+			return
+		}
+		cfg.MCP[name] = cfg.MCP[name].WithLaunchAdmission(admission)
+	})
 	if spec.AfterExternal != nil {
 		spec.AfterExternal()
 	}
@@ -151,6 +173,11 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	if err := cfg.ValidateHooks(); err != nil {
 		return nil, fmt.Errorf("invalid hook configuration: %w", err)
 	}
+	// Pin the per-entry use-time consent admission right after the hooks are
+	// normalized and BEFORE a locked reload's keepLockedPolicy may overwrite
+	// Hooks with the previous generation (whose entries keep their own
+	// pinned admission funcs, so provenance carries with the carry).
+	pinHookConsentAdmission(cfg, spec.Screen.HookAdmission())
 	// Screened: a settings lock holds the options the floor is read from.
 	global, project := trust.splitDocuments(screenedDocs)
 	if err := cfgmerge.ApplyGlobalFloor(cfg, global, project); err != nil {
@@ -175,6 +202,9 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 // mergeWorkspace folds the workspace config in with the highest priority.
 func (c *Candidate) mergeWorkspace(spec CandidateSpec) error {
 	cfg := c.Config
+	// The tagged workspace bytes the workspace merge consumes; clean bytes
+	// stay on c.WorkspaceDocument.
+	var workspaceMergeInput []byte
 	discovery := docread.NormalizeDiscoveryPath(docread.WorkspaceConfigPath(cfg.Options.DataDirectory))
 	c.WorkspacePath = docread.NormalizeReloadPath(discovery)
 	if docread.PathAlreadyLoaded(c.LoadedPaths, c.WorkspacePath) || spec.WorkingDir == "" {
@@ -190,10 +220,18 @@ func (c *Candidate) mergeWorkspace(spec CandidateSpec) error {
 		if data, err = docread.DecodeConfigDocument(discovery, data); err != nil {
 			return fmt.Errorf("failed to decode workspace config %s: %w", c.WorkspacePath, err)
 		}
+		// A present but empty or whitespace-only workspace config carries no
+		// configuration: normalize the decoded content to nil so it behaves
+		// exactly like an empty file (the merge below is skipped) while the
+		// fingerprint and the document registration keep the raw identity.
+		if blankConfigBytes(data) {
+			data = nil
+		}
 		// Provenance follows the bytes the candidate actually APPLIES (the
 		// consent-screened ones, screened once here); the raw bytes stay on
 		// c.Documents for the integrity checks, which must always see the
-		// real file.
+		// real file. The workspace merge consumes an EPHEMERAL tagged copy;
+		// Candidate.WorkspaceDocument stays clean (untagged).
 		c.WorkspaceDocument = spec.Screen.Document(discovery, data)
 	case !os.IsNotExist(readErr):
 		return fmt.Errorf("failed to read workspace config %s: %w", c.WorkspacePath, readErr)
@@ -210,10 +248,22 @@ func (c *Candidate) mergeWorkspace(spec CandidateSpec) error {
 	if readErr != nil || len(data) == 0 {
 		return nil
 	}
+	// Guard prior to the tag decoder: a blank workspace config has no
+	// members to tag. The tag runs BEFORE the json.Valid gate so that, if
+	// the len arm above is mutated away, the tagger's EOF error is the
+	// oracle proving a blank workspace config never reaches the merge
+	// untagged.
+	if !blankConfigBytes(c.WorkspaceDocument) {
+		taggedWorkspace, tagErr := tagHookConsentEntryMarkers(c.WorkspaceDocument, true)
+		if tagErr != nil {
+			return fmt.Errorf("tag the workspace hook consent provenance: %w", tagErr)
+		}
+		workspaceMergeInput = taggedWorkspace
+	}
 	if !json.Valid(data) {
 		return fmt.Errorf("invalid JSON in config file %s", c.WorkspacePath)
 	}
-	merged, err := loadFromBytes([][]byte{mustMarshalConfig(cfg), c.WorkspaceDocument})
+	merged, err := loadFromBytes([][]byte{mustMarshalConfig(cfg), workspaceMergeInput})
 	if err != nil {
 		return fmt.Errorf("failed to merge workspace config %s: %w", c.WorkspacePath, err)
 	}
@@ -233,6 +283,39 @@ func validateLimits(options *cfgmodel.Options) error {
 		return err
 	}
 	return cfgmodel.ValidateRunLimits(options)
+}
+
+// pinMCPLaunchAdmissions pins the screen's captured launch admission onto
+// exactly the cfg.MCP entries the project-tier documents the candidate
+// actually applied define: the consent-screened rush documents plus the
+// merged workspace config (participating only when actually merged, judged
+// by the workspace path's global classification). Disabled-only overlays
+// and JSON null do not authorize a launch. A nil admission pins nothing.
+func (c *Candidate) pinMCPLaunchAdmissions(admission cfgmodel.MCPLaunchAdmission) {
+	if admission == nil || c.Config == nil || len(c.Config.MCP) == 0 {
+		return
+	}
+	trust := &ConfigStore{workingDir: c.WorkingDir, globalDataPath: c.GlobalDataPath}
+	defined := map[string]struct{}{}
+	for _, document := range c.ScreenedDocuments {
+		if !document.Present || len(document.Data) == 0 || trust.globalConfigFile(document.Path) {
+			continue
+		}
+		for _, name := range docread.MCPLaunchEntries(document.Data) {
+			defined[name] = struct{}{}
+		}
+	}
+	if len(c.WorkspaceDocument) > 0 && !trust.globalConfigFile(c.WorkspacePath) {
+		for _, name := range docread.MCPLaunchEntries(c.WorkspaceDocument) {
+			defined[name] = struct{}{}
+		}
+	}
+	for name := range c.Config.MCP {
+		if _, ok := defined[name]; !ok {
+			continue
+		}
+		c.Config.MCP[name] = c.Config.MCP[name].WithLaunchAdmission(admission)
+	}
 }
 
 // projectScopedProviders derives the project-tier provenance of the merged
@@ -349,6 +432,230 @@ func projectScopedFields(c *Candidate) map[string]map[string]bool {
 	return fields
 }
 
+// pinHookConsentAdmission assigns the pinned use-time consent admission to
+// exactly the PreToolUse entries the tagged REAL merge marked project-tier
+// (per concrete entry, never by tuple or command text, so a genuine global
+// entry with an identical tuple stays exempt) and strips the ephemeral
+// marker from every entry before publication. A nil admission (non-strict
+// or non-consent-gated candidate) pins nothing and only strips.
+func pinHookConsentAdmission(cfg *cfgmodel.Config, admission func(context.Context) error) {
+	for event, entries := range cfg.Hooks {
+		gate := admission != nil && cfgmodel.NormalizeHookEvent(event) == "PreToolUse"
+		for i := range entries {
+			if gate && entries[i].ConsentProvenance {
+				entries[i].SetHookConsentAdmission(admission)
+			}
+			entries[i].ConsentProvenance = false
+		}
+	}
+}
+
+// hookConsentMarker is the EPHEMERAL JSON member the store injects into
+// every PreToolUse hook entry of ephemeral merge inputs (true for project
+// tiers, explicitly false for global ones) so per-entry provenance rides
+// the authoritative merge stages and wire ordering. pinHookConsentAdmission
+// removes it from the typed entries before publication.
+const hookConsentMarker = "__rush_consent_project"
+
+// blankConfigBytes reports whether decoded document content carries no
+// configuration at all: the bytes are empty or whitespace-only. A present
+// blank config file must load like an empty one; its fingerprint still
+// records the raw file so staleness tracking keeps seeing it.
+func blankConfigBytes(data []byte) bool {
+	return len(bytes.TrimSpace(data)) == 0
+}
+
+// tagHookConsentDocuments tags every present document in place (the slice
+// must be an ephemeral clone); a transformation error fails the candidate —
+// an untagged supported project hook must never reach the merge.
+func tagHookConsentDocuments(docs []stableConfigDocument, workingDir, globalDataPath string) error {
+	trust := &ConfigStore{workingDir: workingDir, globalDataPath: globalDataPath}
+	for i := range docs {
+		// Guard prior to the tag decoder: a blank document has no members
+		// to tag and must not fail the candidate (the raw fingerprint and
+		// registration are untouched).
+		if !docs[i].Present || blankConfigBytes(docs[i].Data) {
+			continue
+		}
+		tagged, err := tagHookConsentEntryMarkers(docs[i].Data, !trust.globalConfigFile(docs[i].Path))
+		if err != nil {
+			return fmt.Errorf("tag the hook consent provenance of %s: %w", docs[i].Path, err)
+		}
+		docs[i].Data = tagged
+	}
+	return nil
+}
+
+// tagHookConsentEntryMarkers rewrites EVERY case-equivalent hooks member of
+// one document, preserving the document's member order and each event's
+// element order via raw spans. Hooks/event values that are JSON null pass
+// through exactly (valid config); null/malformed ENTRY objects pass through
+// for ValidateHooks to report. Every valid PreToolUse entry object has all
+// its case-fold marker ALIASES dropped (encoding/json falls back to
+// case-insensitive member matching, so "__RUSH_CONSENT_PROJECT" would
+// otherwise decode into the typed field and spoof provenance) and the
+// authoritative marker appended. A non-null non-array event value is an
+// error: it fails the candidate instead of silently untagging.
+func tagHookConsentEntryMarkers(data []byte, project bool) ([]byte, error) {
+	return rewriteJSONObjectMembers(data, func(name string, value json.RawMessage) (json.RawMessage, bool, error) {
+		if !strings.EqualFold(name, "hooks") {
+			return value, true, nil
+		}
+		if isJSONNull(value) {
+			return value, true, nil
+		}
+		taggedEvents, err := rewriteJSONObjectMembers(value, func(event string, elements json.RawMessage) (json.RawMessage, bool, error) {
+			if cfgmodel.NormalizeHookEvent(event) != "PreToolUse" {
+				return elements, true, nil
+			}
+			if isJSONNull(elements) {
+				return elements, true, nil
+			}
+			rewritten, err := rewriteJSONArrayElements(elements, func(entry json.RawMessage) (json.RawMessage, bool, error) {
+				if isJSONNull(entry) {
+					return entry, true, nil
+				}
+				entry, err := rewriteJSONObjectMembers(entry, func(field string, fieldValue json.RawMessage) (json.RawMessage, bool, error) {
+					if strings.EqualFold(field, hookConsentMarker) {
+						return nil, false, nil
+					}
+					return fieldValue, true, nil
+				})
+				if err != nil {
+					return nil, false, err
+				}
+				taggedEntry, err := appendJSONMember(entry, hookConsentMarker, project)
+				return taggedEntry, err == nil, err
+			})
+			return rewritten, err == nil, err
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		return taggedEvents, true, nil
+	})
+}
+
+// isJSONNull reports whether raw is exactly JSON null.
+func isJSONNull(raw json.RawMessage) bool {
+	return string(bytes.TrimSpace(raw)) == "null"
+}
+
+// appendJSONMember appends one member to a raw JSON object's last byte '}'.
+func appendJSONMember(object []byte, name string, value any) ([]byte, error) {
+	var out bytes.Buffer
+	out.Write(object[:len(object)-1])
+	if !bytes.Equal(bytes.TrimSpace(object), []byte("{}")) {
+		out.WriteByte(',')
+	}
+	key, err := json.Marshal(name)
+	if err != nil {
+		return nil, err
+	}
+	memberValue, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	out.Write(key)
+	out.WriteByte(':')
+	out.Write(memberValue)
+	out.WriteByte('}')
+	return out.Bytes(), nil
+}
+
+// errHookConsentShape marks a value the tagger needed as object/array but
+// found otherwise; it fails the candidate instead of silently untagging.
+var errHookConsentShape = errors.New("unexpected JSON shape while tagging hook consent provenance")
+
+// rewriteJSONObjectMembers walks a raw JSON object with json.Decoder
+// tokens + raw spans, emitting kept members in their original order with
+// each value passed through rewrite; keep false omits the member entirely.
+func rewriteJSONObjectMembers(data []byte, rewrite func(name string, value json.RawMessage) (json.RawMessage, bool, error)) ([]byte, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if tok, err := decoder.Token(); err != nil {
+		return nil, err
+	} else if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, fmt.Errorf("%w: want an object", errHookConsentShape)
+	}
+	var out bytes.Buffer
+	out.WriteByte('{')
+	emitted := false
+	for decoder.More() {
+		keyTok, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		name, _ := keyTok.(string)
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		rewritten, keep, err := rewrite(name, value)
+		if err != nil {
+			return nil, err
+		}
+		if !keep {
+			continue
+		}
+		if emitted {
+			out.WriteByte(',')
+		}
+		emitted = true
+		key, err := json.Marshal(name)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(key)
+		out.WriteByte(':')
+		out.Write(rewritten)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	out.WriteByte('}')
+	return out.Bytes(), nil
+}
+
+// rewriteJSONArrayElements walks a raw JSON array with json.Decoder tokens
+// + raw spans, emitting the elements in their original order with each
+// element passed through rewrite.
+func rewriteJSONArrayElements(data []byte, rewrite func(json.RawMessage) (json.RawMessage, bool, error)) ([]byte, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if tok, err := decoder.Token(); err != nil {
+		return nil, err
+	} else if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return nil, fmt.Errorf("%w: want an array", errHookConsentShape)
+	}
+	var out bytes.Buffer
+	out.WriteByte('[')
+	first := true
+	for decoder.More() {
+		var element json.RawMessage
+		if err := decoder.Decode(&element); err != nil {
+			return nil, err
+		}
+		rewritten, keep, err := rewrite(element)
+		if err != nil {
+			return nil, err
+		}
+		if !keep {
+			continue
+		}
+		if !first {
+			out.WriteByte(',')
+		}
+		first = false
+		out.Write(rewritten)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	out.WriteByte(']')
+	return out.Bytes(), nil
+}
+
 // rejectNonGlobalWorktreePublish refuses options.worktree.publish in any
 // non-global document: the key is global-only.
 func (s *ConfigStore) rejectNonGlobalWorktreePublish(documents []stableConfigDocument) error {
@@ -440,4 +747,94 @@ func ConfigureCandidate(
 	}
 	cfg.SetupAgents()
 	return nil
+}
+
+// PrepareGlobalBaseline lazily builds the healthy strict-config global
+// standby generation from the standby inputs captured while the store was
+// healthy (see globalBaselineInputs): a Config assembled from ONLY the
+// captured global documents (project origin can never taint it), with the
+// same floors, environment defaults and hook validation a full candidate
+// goes through. It re-reads nothing from disk: the captured bytes are the
+// input. previousLocked, when set, carries the previous generation's locked
+// policy sections conservatively.
+func PrepareGlobalBaseline(ctx context.Context, inputs *globalBaselineInputs) (*Config, error) {
+	if inputs == nil {
+		return nil, fmt.Errorf("no global standby inputs captured")
+	}
+	global, _, _ := docread.ConfigDocumentBytes(inputs.documents)
+
+	cfg, err := loadFromBytes(global)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load global standby config: %w", err)
+	}
+	// Empty data dir, never the merged project data directory: the standby
+	// is global-tier and owns no workspace.
+	setDefaults(cfg, inputs.workingDir, "")
+
+	// Only global external (.mcp.json) documents merge in; the rush side is
+	// the same global-only document list, so no project origin can leak.
+	docread.MergeExternalMCPServersFromDocuments(cfg, inputs.documents, inputs.external)
+
+	if err := cfg.ValidateHooks(); err != nil {
+		return nil, fmt.Errorf("invalid hook configuration: %w", err)
+	}
+	if err := cfgmerge.ApplyGlobalFloor(cfg, global, nil); err != nil {
+		return nil, fmt.Errorf("failed to apply global restrictions: %w", err)
+	}
+	applyEnvironmentDefaults(cfg, inputs.workingDir)
+
+	if inputs.previousLocked != nil {
+		cfg.Hooks = inputs.previousLocked.Hooks
+		cfg.Permissions = inputs.previousLocked.Permissions
+		cfg.Options.Network = inputs.previousLocked.Options.Network
+	}
+
+	// Configure with a NEW candidate carrying only Config and the same known
+	// providers (no catalog re-init): a fresh real resolver with ctx, an
+	// empty discovery scope, an unconditional no-op dropField
+	// and no admission screen — global origin needs none.
+	standby := &Candidate{Config: cfg, KnownProviders: inputs.knownProviders}
+	resolver := NewShellVariableResolver(inputs.env, WithContext(ctx))
+	err = ConfigureCandidate(ctx, standby, inputs.env, resolver, func(Scope, string) {}, inputs.cliModels, map[string]bool{}, nil, nil)
+	if err != nil && !errors.Is(err, provresolve.ErrNoProviders) {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// globalBaselineInputs are the standby inputs captured while the store was
+// healthy: already-read global document bytes, the candidate's known
+// providers, the environment and the previously accepted locked sections.
+// Building from them never re-reads a config file.
+type globalBaselineInputs struct {
+	documents, external []stableConfigDocument
+	knownProviders      []catwalk.Provider
+	cliModels           func() []catalog.LocalCLIModel
+	env                 env.Env
+	workingDir          string
+	previousLocked      *Config
+}
+
+// initialGlobalBaselineInputs captures the initial load's global-only inputs.
+func (s *ConfigStore) initialGlobalBaselineInputs(initial *InitialSnapshot) *globalBaselineInputs {
+	if !s.strict || initial == nil {
+		return nil
+	}
+	return s.captureGlobalBaselineInputs(initial.Documents, nil, initial.KnownProviders, env.New(), nil)
+}
+
+// captureGlobalBaselineInputs filters docs and external to global files only.
+func (s *ConfigStore) captureGlobalBaselineInputs(docs, external []stableConfigDocument, knownProviders []catwalk.Provider, baseEnv env.Env, previousLocked *Config) *globalBaselineInputs {
+	var globalDocs, globalExternal []stableConfigDocument
+	for _, document := range docs {
+		if document.Present && s.globalConfigFile(document.Path) {
+			globalDocs = append(globalDocs, document)
+		}
+	}
+	for _, document := range external {
+		if document.Present && s.globalConfigFile(document.Path) {
+			globalExternal = append(globalExternal, document)
+		}
+	}
+	return &globalBaselineInputs{documents: globalDocs, external: globalExternal, knownProviders: knownProviders, cliModels: s.cliModels, env: baseEnv, workingDir: s.workingDir, previousLocked: previousLocked}
 }

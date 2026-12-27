@@ -219,7 +219,17 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 	// held here would conflict with our own acquire.
 	// holdExternalSilenceProof's doc spells out the fail-closed rules
 	// (contention, unresolvable data directory, probe error).
-	probe, refuse, why := holdExternalSilenceProof(a, sessionID)
+	// The old wrapper's nil-Store refusal is retained verbatim; cfg is
+	// captured only after the guard so a.Config is never dereferenced on a
+	// nil Store, and the truncation transaction below runs the durable
+	// session-driver guard over the SAME resolved data directory this OS
+	// session probe used (DriverDataDir in RerunTruncateParams).
+	if a == nil || a.Store() == nil {
+		c.Reply(msg.ID, wire.EventError, nil, "cannot verify external session ownership (no config store) — please retry")
+		return
+	}
+	cfg := a.Config()
+	probe, refuse, why := holdExternalSilenceProofFromConfig(cfg, sessionID)
 	if refuse {
 		slog.Warn("ws: rerun: refusing: "+why,
 			"sessionID", sessionID, "messageID", p.MessageID)
@@ -322,6 +332,9 @@ func handleRerunMessage(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 	// SAME transaction shape commits over batch_nodes; the Voided set carries exact root incarnations.
 	batchTrunc, truncErr := batchRerunReconcile(deleteCtx, write, message.OnHandles(a.Messages, write, write), session.RerunTruncateParams{
 		Owner: sessionID, TargetID: targetMsg.ID, TailIDs: tailIDs,
+		// The in-transaction admission guard: no live (or unknown) foreign
+		// session driver may hold the session while history is truncated.
+		DriverDataDir: cfg.Options.DataDirectory,
 	})
 	// The replacement turn leases per operation; do not pin the tree across it.
 	releaseDB()

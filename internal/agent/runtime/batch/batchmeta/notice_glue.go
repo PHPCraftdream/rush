@@ -54,9 +54,11 @@ func FormatAsyncCompletion(completion batchdispatch.AsyncCompletion) string {
 func BuildBatchNoticeMessageParams(row sessionbatch.BatchNoticeRow) message.CreateMessageParams {
 	// H4 W2: a recovered node (State interrupted / OutcomeCode host_lost)
 	// is an interruption, not a finished job and not a stop: FormatAsync
-	// Completion checks Stopped BEFORE Interrupted, so a Cause=="stop" node recovered to interrupted/host_lost must
-	// not keep Stopped. Cancelled is kept as-is: State "interrupted" never
-	// equals "cancelled", so a recovered node can never read as Cancelled.
+	// Completion checks Stopped BEFORE Interrupted, so a Cause=="stop" node
+	// recovered to interrupted/host_lost must not keep Stopped. Cancelled
+	// also covers an executor-reported cancellation (State "cancelled" with
+	// CauseNone); a Cause=="stop" row keeps the batch_stop wording via
+	// Stopped, checked first.
 	recovered := row.State == "interrupted" || row.OutcomeCode == "host_lost"
 	completion := batchdispatch.AsyncCompletion{
 		ToolCallID:     row.ToolCallID,
@@ -66,7 +68,7 @@ func BuildBatchNoticeMessageParams(row sessionbatch.BatchNoticeRow) message.Crea
 		IsError:        row.State == "failed" || row.OutcomeCode == "failed",
 		TimedOut:       row.State == "timed_out",
 		Stopped:        row.Cause == "stop" && !recovered,
-		Cancelled:      row.Cause == "stop" && row.State == "cancelled",
+		Cancelled:      row.State == "cancelled" && !recovered,
 	}
 	// The structured state and the retained summary are kept; no cause or
 	// executor envelope is invented.

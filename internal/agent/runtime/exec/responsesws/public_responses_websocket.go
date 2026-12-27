@@ -22,6 +22,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/codexprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/modelkit"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/policy/transportnote"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
@@ -36,6 +37,12 @@ type PublicResponsesPolicy struct {
 	Headers   map[string]string
 	Client    *http.Client
 	Revision  uint64
+	// Admit is the pinned use-time consent admission (resolved from the
+	// exact snapshot that produced this policy). Nettransport runs it at
+	// dial and at every established write; a denial is terminal for the
+	// attempt: no HTTP fallback, no retry, and the denied transport closes
+	// before its lease release evicts it from the pool.
+	Admit func(context.Context) error
 }
 
 type publicResponsesClient struct {
@@ -57,6 +64,18 @@ type (
 		resolved  bool
 		stream    bool
 		overrides map[string]bool
+		// Consent denial latch: the first typed admission denial observed
+		// anywhere in the attempt (dial gate, write gate, chain prefetch or
+		// stream body). The public SDK may retry generic Do errors internally,
+		// so the denial also cancels the attempt request context — a retried
+		// Do fails its latch check (and its canceled context) instead of
+		// dispatching the bridge again. cancel is immutable after setup and
+		// invoked through the idempotent denialCancel flag, so resolve and a
+		// concurrent denial never race on it.
+		denyMu       sync.Mutex
+		denied       error
+		cancel       context.CancelFunc
+		denialCancel atomic.Bool
 	}
 )
 
@@ -112,9 +131,50 @@ func (a *publicResponsesAttempt) resolve(accepted bool) {
 		}
 		body.resolve(accepted)
 	}
+	// Release the derived request context (no-op for HTTP-only attempts
+	// without one). cancel fires the context AfterFunc asynchronously, so
+	// resolve never re-enters under a.mu; cancelForDenial is idempotent.
+	if a.cancel != nil {
+		a.cancel()
+	}
 }
 
 func (a *publicResponsesAttempt) close() { a.resolve(false) }
+
+// latchDenial records the first typed consent denial of the attempt.
+func (a *publicResponsesAttempt) latchDenial(err error) {
+	if a == nil || err == nil {
+		return
+	}
+	a.denyMu.Lock()
+	if a.denied == nil {
+		a.denied = err
+	}
+	a.denyMu.Unlock()
+}
+
+func (a *publicResponsesAttempt) latchedDenial() error {
+	if a == nil {
+		return nil
+	}
+	a.denyMu.Lock()
+	defer a.denyMu.Unlock()
+	return a.denied
+}
+
+// cancelForDenial cancels the attempt request context so the public SDK's
+// internal retry of a generic Do error never re-dispatches the bridge.
+// Idempotent; a.cancel is never reassigned after attemptContext setup.
+func (a *publicResponsesAttempt) cancelForDenial() {
+	if a == nil || a.cancel == nil || !a.denialCancel.CompareAndSwap(false, true) {
+		return
+	}
+	a.cancel()
+}
+
+// publicResponsesProtocol identifies the public OpenAI WebSocket entries
+// this bridge owns in the shared manager.
+const publicResponsesProtocol = "public-openai-responses"
 
 func NewPublicResponsesProvider(baseURL, apiKey string, headers map[string]string, manager *nettransport.ResponsesWSManager, endpoint string, current func(context.Context) (PublicResponsesPolicy, error), valid func(PublicResponsesPolicy) bool) (fantasy.Provider, error) {
 	bridge := &publicResponsesClient{manager: manager, originalHeaders: headers, endpoint: endpoint, current: current, valid: valid}
@@ -145,8 +205,18 @@ func (p *publicResponsesProvider) LanguageModel(ctx context.Context, id string) 
 
 type publicResponsesModel struct{ fantasy.LanguageModel }
 
+// attemptContext derives a cancelable request context for the attempt: a
+// consent denial cancels it, which both stops the public SDK's internal Do
+// retry and lets canceled-context reads win over generic bridge errors.
+func attemptContext(ctx context.Context, attempt *publicResponsesAttempt) context.Context {
+	ctx, cancel := context.WithCancel(ctx)
+	attempt.cancel = cancel
+	return context.WithValue(ctx, publicResponsesAttemptKey{}, attempt)
+}
+
 func (m *publicResponsesModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
 	attempt := newPublicResponsesAttempt(call.Headers, call.UserAgent, false)
+	// HTTP-only path: no derived request context, no cancel lifecycle.
 	return m.LanguageModel.Generate(context.WithValue(ctx, publicResponsesAttemptKey{}, attempt), call)
 }
 
@@ -157,7 +227,7 @@ func (m *publicResponsesModel) GenerateObject(ctx context.Context, call fantasy.
 
 func (m *publicResponsesModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
 	attempt := newPublicResponsesAttempt(call.Headers, call.UserAgent, true)
-	stream, err := m.LanguageModel.Stream(context.WithValue(ctx, publicResponsesAttemptKey{}, attempt), call)
+	stream, err := m.LanguageModel.Stream(attemptContext(ctx, attempt), call)
 	if err != nil {
 		attempt.close()
 		return nil, guardPublicResponsesError(attempt, err)
@@ -183,13 +253,20 @@ func (m *publicResponsesModel) Stream(ctx context.Context, call fantasy.Call) (f
 				return
 			}
 		}
+		// The SDK may terminate the iterator without yielding an error part
+		// after the reader latched a consent denial; surface it once here —
+		// an error part already yielded returned above, so no double-yield.
+		if denial := attempt.latchedDenial(); denial != nil {
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: denial})
+			return
+		}
 		accepted = finished
 	}, nil
 }
 
 func (m *publicResponsesModel) StreamObject(ctx context.Context, call fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
 	attempt := newPublicResponsesAttempt(call.Headers, call.UserAgent, true)
-	stream, err := m.LanguageModel.StreamObject(context.WithValue(ctx, publicResponsesAttemptKey{}, attempt), call)
+	stream, err := m.LanguageModel.StreamObject(attemptContext(ctx, attempt), call)
 	if err != nil {
 		attempt.close()
 		return nil, guardPublicResponsesError(attempt, err)
@@ -215,6 +292,11 @@ func (m *publicResponsesModel) StreamObject(ctx context.Context, call fantasy.Ob
 				return
 			}
 		}
+		// Same clean-EOF denial surfacing as the stream wrapper.
+		if denial := attempt.latchedDenial(); denial != nil {
+			yield(fantasy.ObjectStreamPart{Type: fantasy.ObjectStreamPartTypeError, Error: denial})
+			return
+		}
 		accepted = finished
 	}, nil
 }
@@ -225,7 +307,40 @@ type publicResponsesRejection struct{ error }
 
 func (e *publicResponsesRejection) Unwrap() error { return e.error }
 
+// publicResponsesAdmissionDenied reports the typed consent denial: the
+// terminal *modelkit.ProviderAdmissionError as returned raw by the dial
+// gate and (unwrapped from fail) by SendRaw/ReceiveRaw write-gate denials.
+func publicResponsesAdmissionDenied(err error) (*modelkit.ProviderAdmissionError, bool) {
+	if err == nil {
+		return nil, false
+	}
+	var denial *modelkit.ProviderAdmissionError
+	if errors.As(err, &denial) {
+		return denial, true
+	}
+	return nil, false
+}
+
+// denyAttempt latches the typed denial, cancels the attempt request context
+// (stopping the public SDK's internal Do retry) and returns it as the
+// terminal error. It never falls back.
+func denyAttempt(attempt *publicResponsesAttempt, denial *modelkit.ProviderAdmissionError) error {
+	attempt.latchDenial(denial)
+	attempt.cancelForDenial()
+	return denial
+}
+
 func guardPublicResponsesError(attempt *publicResponsesAttempt, err error) error {
+	// A consent denial is terminal wherever it surfaced: latch the typed
+	// denial (so a later SDK-converted error still classifies) and return
+	// it unwrapped, before any replay/no-replay masking.
+	if denial, ok := publicResponsesAdmissionDenied(err); ok {
+		attempt.latchDenial(denial)
+		return denial
+	}
+	if denial := attempt.latchedDenial(); denial != nil {
+		return denial
+	}
 	var rejection *publicResponsesRejection
 	if errors.As(err, &rejection) {
 		return rejection
@@ -238,15 +353,42 @@ func guardPublicResponsesError(attempt *publicResponsesAttempt, err error) error
 
 func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, error) {
 	conversation, _ := original.Context().Value(cliprovider.SessionIDContextKey).(string)
+	// A previously latched consent denial is terminal: refuse any further
+	// bridge dispatch for this attempt (the public SDK's internal retry of
+	// the canceled request lands here).
+	attempt, _ := original.Context().Value(publicResponsesAttemptKey{}).(*publicResponsesAttempt)
+	if denial := attempt.latchedDenial(); denial != nil {
+		attempt.cancelForDenial()
+		return nil, denial
+	}
 	policy, err := c.current(original.Context())
 	if err != nil {
-		c.manager.InvalidateConversation(conversation)
+		c.manager.InvalidateConversationProtocol(conversation, publicResponsesProtocol)
 		return nil, err
 	}
-	attempt, _ := original.Context().Value(publicResponsesAttemptKey{}).(*publicResponsesAttempt)
 	request := original.Clone(original.Context())
 	request.Header = c.requestHeaders(original.Header, policy, attempt)
+	// wsEligible turns true only after full WS eligibility is verified and
+	// the frame is ready, just before open(); fallbacks before that point
+	// (policy_http, title, ineligible, frame_too_large) keep the existing
+	// pure-HTTP behavior.
+	wsEligible := false
 	fallback := func(reason string) (*http.Response, error) {
+		// A WS-eligible request revalidates the USED policy's consent gate
+		// before any HTTP fallback (non-typed Acquire errors, post-acquire
+		// mismatch): a more recent snapshot must not restamp this request's
+		// gate, and a revoked verdict is terminal — no HTTP fallback.
+		if wsEligible && policy.Admit != nil {
+			if admitErr := policy.Admit(original.Context()); admitErr != nil {
+				if denial, denied := publicResponsesAdmissionDenied(admitErr); denied {
+					// Terminal denial: retire this provider's pooled connections
+					// for the conversation (busy or idle) so none survives under
+					// a denied policy, without touching other protocols.
+					c.manager.InvalidateConversationProtocol(conversation, publicResponsesProtocol)
+					return nil, denyAttempt(attempt, denial)
+				}
+			}
+		}
 		logPublicResponsesFallback(original.Context(), conversation, reason, attempt)
 		if c.manager.Closed() {
 			return nil, errors.New("responses websocket: owner closed")
@@ -256,7 +398,7 @@ func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, erro
 		}
 		latest, err := c.current(request.Context())
 		if err != nil {
-			c.manager.InvalidateConversation(conversation)
+			c.manager.InvalidateConversationProtocol(conversation, publicResponsesProtocol)
 			return nil, err
 		}
 		request.Header = c.requestHeaders(original.Header, latest, attempt)
@@ -266,7 +408,7 @@ func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, erro
 		return latest.Client.Do(request)
 	}
 	if policy.Transport == config.ResponsesTransportHTTP {
-		c.manager.InvalidateConversation(conversation)
+		c.manager.InvalidateConversationProtocol(conversation, publicResponsesProtocol)
 		return fallback("policy_http")
 	}
 	if attempt == nil || !attempt.stream || conversation == "" || request.Context().Value(cliprovider.TitleGenerationContextKey) == true || request.Method != http.MethodPost || request.URL.Scheme != "https" || request.URL.Host != "api.openai.com" || request.URL.Path != "/v1/responses" || request.URL.RawQuery != "" {
@@ -306,16 +448,23 @@ func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, erro
 	}
 	revision := sha256.Sum256([]byte(auth))
 	owner := hex.EncodeToString(revision[:])
+	// WS eligibility verified and frame ready: later fallbacks (acquire
+	// failures, post-acquire mismatch) revalidate the pinned gate.
+	wsEligible = true
 	// open leases a connection and sends the frame. Chain recovery runs it a
 	// second time, on a fresh connection, so its first frame is a full one.
 	open := func() (*nettransport.ResponsesWSLease, *nettransport.ResponsesWSConn, string, error) {
 		lease, err := c.manager.Acquire(request.Context(), nettransport.ResponsesWSOptions{
-			Protocol: "public-openai-responses", Endpoint: endpoint, ReadPolicy: nettransport.ResponsesWSReadRequestContext,
+			Protocol: publicResponsesProtocol, Endpoint: endpoint, ReadPolicy: nettransport.ResponsesWSReadRequestContext,
 			AuthHeaders: http.Header{"Authorization": []string{auth}}, Headers: headers, Network: policy.Network,
-			StillCurrent: func() bool { return c.valid == nil || c.valid(policy) },
-			Owner:        nettransport.ResponsesWSOwner{AccountID: owner, AuthRevision: owner + ":" + strconv.FormatUint(policy.Revision, 10), ConversationID: conversation},
+			StillCurrent: func() bool { return c.valid == nil || c.valid(policy) }, Admit: policy.Admit,
+			Owner: nettransport.ResponsesWSOwner{AccountID: owner, AuthRevision: owner + ":" + strconv.FormatUint(policy.Revision, 10), ConversationID: conversation},
 		}, nettransport.ResponsesWSPlannedMaxAge)
 		if err != nil {
+			if denial, denied := publicResponsesAdmissionDenied(err); denied {
+				c.manager.InvalidateConversationProtocol(conversation, publicResponsesProtocol)
+				return nil, nil, "", denyAttempt(attempt, denial)
+			}
 			slog.Debug("responses transport: websocket unavailable, using http", "provider", "openai", "reason", "acquire_failed", "error", err.Error())
 			return nil, nil, "acquire_failed", nil
 		}
@@ -333,6 +482,12 @@ func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, erro
 		}
 		if err = conn.SendRaw(request.Context(), frame); err != nil {
 			lease.Release()
+			// A consent denial at the write gate is terminal: no fallback, no
+			// retry — the low-level deny already closed the connection and the
+			// release evicts it from the pool.
+			if denial, denied := publicResponsesAdmissionDenied(err); denied {
+				return nil, nil, "", denyAttempt(attempt, denial)
+			}
 			var send *nettransport.ResponsesWSError
 			if errors.As(err, &send) && send.RetrySafe() {
 				return nil, nil, "send_not_sent", nil
@@ -360,6 +515,9 @@ func (c *publicResponsesClient) Do(original *http.Request) (*http.Response, erro
 		hasFirst = true
 		if err != nil {
 			lease.Release()
+			if denial, denied := publicResponsesAdmissionDenied(err); denied {
+				return nil, denyAttempt(attempt, denial)
+			}
 			if ctxErr := request.Context().Err(); ctxErr != nil {
 				return nil, nettransport.ResponsesWSNoReplay(ctxErr)
 			}
@@ -489,6 +647,13 @@ func (b *publicResponsesWSBody) Read(p []byte) (int, error) {
 			var err error
 			raw, err = b.conn.ReceiveRaw(b.ctx)
 			if err != nil {
+				// A consent denial surfacing on the established wire (write
+				// gate on pongs/control frames) is terminal: latch it before
+				// any context-canceled masking. denyAttempt is async-safe.
+				if denial, denied := publicResponsesAdmissionDenied(err); denied {
+					attempt, _ := b.ctx.Value(publicResponsesAttemptKey{}).(*publicResponsesAttempt)
+					return 0, denyAttempt(attempt, denial)
+				}
 				if ctxErr := b.ctx.Err(); ctxErr != nil {
 					return 0, nettransport.ResponsesWSNoReplay(ctxErr)
 				}
