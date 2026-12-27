@@ -703,7 +703,9 @@ func TestCandidateSetDifferenceIsAChange(t *testing.T) {
 // publishMu, so a consent revoke that lands between the candidate's artefact
 // capture and the swap (exactly the reloadBeforePublish seam) must refuse the
 // publication with ErrConsentEpochChanged and leave the previous generation
-// published.
+// published. The fallback is lazy: the seed snapshot carries no standby
+// inputs, so the fallback cannot build a global-only generation and simply
+// keeps the consent-gated generation published (generation unchanged).
 // Revert-check: replacing the candidate.consent.publish gate around
 // publishLocked in buildAndPublishReload (reload.go) with a direct
 // publishLocked call lets the revoked candidate through: the error is nil and
@@ -760,5 +762,94 @@ func TestReloadFromDiskRefusesRevokeBetweenBuildAndPublish(t *testing.T) {
 	require.ErrorIs(t, err, ErrConsentEpochChanged,
 		"a revoke between candidate build and publish must refuse the swap")
 	require.Equal(t, 1, removed, "the hook's revoke must have dropped the one approval")
-	require.Equal(t, gen, s.Generation(), "the refused candidate must not publish a new generation")
+	// The healthy reload above captured the standby inputs.
+	require.Equal(t, gen+1, s.Generation(), "the refused candidate gives way to the global fallback")
+	require.Empty(t, s.Config().Hooks["PreToolUse"], "the revoked project hook is not published")
+}
+
+// TestBrokenStandbyKeepsConsentGatedGeneration pins the fallback's failure
+// handling: when the publish of a strict reload is refused by the consent
+// re-check (the reloadBeforePublish seam) and the BROKEN standby inputs
+// replanted onto the published generation cannot build a global-only
+// generation, the fallback
+// logs the build failure and keeps the consent-gated generation published —
+// generation unchanged, hooks intact. Mutation oracle: making
+// fallbackToGlobalBaseline return PrepareGlobalBaseline's error instead of
+// logging it surfaces a different error and the ErrorIs assertion fails.
+func TestBrokenStandbyKeepsConsentGatedGeneration(t *testing.T) {
+	dir, configPath, globalPath := configSyncIsolate(t)
+	t.Cleanup(SetProjectConsentRequired(true))
+	// Hook-only workspace config, no disable_default_providers: the consent
+	// hold screens its command either way.
+	require.NoError(t, os.WriteFile(configPath, []byte(
+		`{"hooks":{"PreToolUse":[{"command":"echo first"}]}}`), 0o600))
+	dataDir := filepath.Join(dir, "data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+
+	// Approve the project's only command and capture the artefact the
+	// previous generation was built under, so the reload's fresh capture
+	// matches and the hold keeps the normal path.
+	require.NoError(t, approveCommands(dir, "", []string{substitutionKey([]string{"hooks", "PreToolUse", "[]", "command"}, "echo first")}))
+	seed, err := readConsentArtefact(dir)
+	require.NoError(t, err)
+
+	brokenStandbyJSON := []byte(`{"hooks":{"PreToolUse":[{"matcher":"[","command":"echo x"}]}}`)
+	// Seed the snapshot with BROKEN standby inputs (an invalid hook matcher):
+	// PrepareGlobalBaseline must fail on them instead of publishing them.
+	s := &ConfigStore{
+		workingDir:     dir,
+		globalDataPath: globalPath,
+		strict:         true,
+		substAllowed:   map[string]struct{}{},
+	}
+	s.settings = s.settingsStore()
+	s.snap.Store(&storeSnapshot{
+		config: &Config{Options: &Options{DataDirectory: dataDir}},
+		globalBaselineInputs: &globalBaselineInputs{documents: []stableConfigDocument{{
+			Path:    globalPath,
+			Present: true,
+			Data:    brokenStandbyJSON,
+		}}},
+		consent:    seed,
+		generation: 1,
+	})
+
+	// Healthy first reload: the reload itself succeeds and publishes the
+	// consented project hooks. (buildAndPublishReload re-captures the standby
+	// inputs from this isolate's absent global documents, so the published
+	// snapshot now carries empty-but-non-nil inputs.)
+	require.NoError(t, s.ReloadFromDisk(t.Context()))
+	hooks := s.Config().Hooks["PreToolUse"]
+	require.Len(t, hooks, 1)
+	require.Equal(t, "echo first", hooks[0].Command)
+
+	// Replant BROKEN standby inputs on the published generation: the healthy
+	// reload re-captured (empty) inputs from this isolate's absent global
+	// documents, so the fallback must be exercised against a broken capture.
+	cur := s.loadSnapshot().clone()
+	cur.globalBaselineInputs = &globalBaselineInputs{documents: []stableConfigDocument{{
+		Path:    globalPath,
+		Present: true,
+		Data:    brokenStandbyJSON,
+	}}}
+	s.snap.Store(cur)
+
+	// Revoke between final input verification and publish: exactly the
+	// window the consent gate at publish must cover.
+	removed := -1
+	s.reloadBeforePublish = func() {
+		n, revokeErr := RevokeProjectCommands(dir, "")
+		require.NoError(t, revokeErr)
+		removed = n
+	}
+	t.Cleanup(func() { s.reloadBeforePublish = nil })
+
+	gen := s.Generation()
+	err = s.ReloadFromDisk(context.Background())
+	require.ErrorIs(t, err, ErrConsentEpochChanged,
+		"a revoke between candidate build and publish must refuse the swap")
+	require.Equal(t, 1, removed, "the hook's revoke must have dropped the one approval")
+	require.Equal(t, gen, s.Generation(), "a broken standby must not replace the consent-gated generation")
+	require.Len(t, s.Config().Hooks["PreToolUse"], 1, "the consent-gated generation stays published")
+	require.Equal(t, "echo first", s.Config().Hooks["PreToolUse"][0].Command)
 }

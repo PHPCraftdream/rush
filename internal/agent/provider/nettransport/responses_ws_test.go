@@ -17,9 +17,17 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
+
+// errResponsesWSAdmissionDeniedTest is the caller-owned consent denial these
+// tests expect to be returned verbatim from the dial gate and from every
+// established outbound write.
+var errResponsesWSAdmissionDeniedTest = errors.New("consent denied by test gate")
 
 func responsesWSTestOptions(rawURL string) ResponsesWSOptions {
 	return ResponsesWSOptions{
@@ -480,4 +488,237 @@ func (p *responsesWSTestProxy) handle(client net.Conn) {
 		_ = upstream.Close()
 	}()
 	_, _ = io.Copy(client, upstream)
+}
+
+// TestResponsesWSAdmitDeniesDialThenPermitsIndependentAttempt verifies the
+// pre-dial consent gate: a denial is returned as-is before any dial, and an
+// independent later attempt with a permitting gate reaches the endpoint.
+func TestResponsesWSAdmitDeniesDialThenPermitsIndependentAttempt(t *testing.T) {
+	var permit atomic.Bool
+	var admissions, handshakes, frames atomic.Int32
+	server := responsesWSTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		handshakes.Add(1)
+		conn := responsesWSUpgrade(t, w, r)
+		if conn == nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			frames.Add(1)
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed"}`)); err != nil {
+				return
+			}
+		}
+	})
+	options := responsesWSTestOptions(server.URL)
+	options.Admit = func(context.Context) error {
+		admissions.Add(1)
+		if !permit.Load() {
+			return errResponsesWSAdmissionDeniedTest
+		}
+		return nil
+	}
+
+	_, err := DialResponsesWebSocket(t.Context(), options)
+	require.ErrorIs(t, err, errResponsesWSAdmissionDeniedTest)
+	require.Same(t, err, errResponsesWSAdmissionDeniedTest, "denial must be returned raw, never wrapped")
+	require.EqualValues(t, 1, admissions.Load())
+	require.Zero(t, handshakes.Load(), "denied attempt must not dial")
+	require.Zero(t, frames.Load(), "denied attempt must not write a frame")
+
+	permit.Store(true)
+	conn, err := DialResponsesWebSocket(t.Context(), options)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.BeginExchange())
+	require.NoError(t, conn.SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = conn.ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, conn.MarkCompleted())
+	require.EqualValues(t, 3, admissions.Load()) // denied dial, allowed dial, allowed frame write
+	require.EqualValues(t, 1, handshakes.Load())
+	require.EqualValues(t, 1, frames.Load())
+}
+
+// responsesWSAdmitMarkerKey tags the SendRaw operation context so the gate can
+// prove it runs with the current exchange's context, not the dialing one.
+type responsesWSAdmitMarkerKey struct{}
+
+// TestResponsesWSManagerReuseRunsCurrentLeaseAdmitAndRetiresOnDenial verifies
+// that a pooled connection's established writes run the current lease's Admit
+// callback (not the dialing one) with the current operation context, that a
+// revoked consent denies the write without the frame reaching the wire, that
+// the original denial is returned raw, and that the connection is retired.
+func TestResponsesWSManagerReuseRunsCurrentLeaseAdmitAndRetiresOnDenial(t *testing.T) {
+	m, options, handshakes, requests := responsesWSManagerFixture(t, 1)
+	var permit atomic.Bool
+	permit.Store(true)
+	gateEvents := make(chan string, 16)
+	newGate := func(tag string) func(context.Context) error {
+		return func(ctx context.Context) error {
+			marker, _ := ctx.Value(responsesWSAdmitMarkerKey{}).(string)
+			gateEvents <- tag + ":" + marker
+			if !permit.Load() {
+				return errResponsesWSAdmissionDeniedTest
+			}
+			return nil
+		}
+	}
+	options.Admit = newGate("dial")
+
+	first, err := m.Acquire(t.Context(), options, 0)
+	require.NoError(t, err)
+	pooled := first.Conn()
+	require.NoError(t, pooled.BeginExchange())
+	require.NoError(t, pooled.SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = pooled.ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, pooled.MarkCompleted())
+	first.Release()
+	require.True(t, pooled.Reusable(), "completed exchange must be pooled for reuse")
+	require.EqualValues(t, 1, handshakes.Load())
+	require.EqualValues(t, 1, requests.Load())
+
+	// A distinct closure for the reused lease: if the write still ran the
+	// dialing callback, the "reuse:second-send" event below could not appear.
+	reused := options
+	reused.Admit = newGate("reuse")
+	second, err := m.Acquire(t.Context(), reused, 0)
+	require.NoError(t, err)
+	require.Same(t, pooled, second.Conn())
+
+	permit.Store(false)
+	require.NoError(t, second.Conn().BeginExchange())
+	sendCtx := context.WithValue(t.Context(), responsesWSAdmitMarkerKey{}, "second-send")
+	err = second.Conn().SendRaw(sendCtx, []byte(`{"type":"response.create"}`))
+	require.Same(t, err, errResponsesWSAdmissionDeniedTest, "denial must be returned raw from SendRaw, never wrapped")
+	require.EqualValues(t, 1, requests.Load(), "denied write must not reach the wire")
+	require.False(t, second.Conn().Reusable(), "denied connection must be retired")
+	second.Release()
+
+	// A later attempt with consent restored dials a fresh connection.
+	permit.Store(true)
+	third, err := m.Acquire(t.Context(), reused, 0)
+	require.NoError(t, err)
+	require.NotSame(t, pooled, third.Conn())
+	require.NoError(t, third.Conn().BeginExchange())
+	require.NoError(t, third.Conn().SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+	_, err = third.Conn().ReceiveRaw(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, third.Conn().MarkCompleted())
+	third.Release()
+	require.EqualValues(t, 2, handshakes.Load())
+	require.EqualValues(t, 2, requests.Load())
+
+	close(gateEvents)
+	var events []string
+	for event := range gateEvents {
+		events = append(events, event)
+	}
+	require.Equal(t, []string{
+		"dial:",             // dial admission of the first attempt
+		"dial:",             // first established write, dialing lease callback
+		"reuse:second-send", // second write: current lease callback, current operation context
+		"reuse:",            // dial admission of the fresh attempt
+		"reuse:",            // established write on the fresh connection
+	}, events)
+}
+
+// TestResponsesWSReceiveControlWritesDeniedByConsent verifies that Gorilla
+// control responses emitted inside ReadMessage (pong for a server ping, the
+// close echo for a server close) run the consent gate: after revocation the
+// control write is denied, no control frame is echoed to the server, the same
+// denial is returned raw from ReceiveRaw (even if Gorilla swallows the denied
+// pong error and returns a buffered text message), and the connection is
+// retired.
+func TestResponsesWSReceiveControlWritesDeniedByConsent(t *testing.T) {
+	cases := []struct {
+		name    string
+		control int
+		payload []byte
+	}{
+		{name: "ping", control: websocket.PingMessage, payload: []byte("consent-ping")},
+		{name: "close", control: websocket.CloseMessage, payload: websocket.FormatCloseMessage(websocket.CloseNormalClosure, "consent-close")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			echo := make(chan int, 4)
+			handlerExited := make(chan struct{})
+			server := responsesWSTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				defer close(handlerExited)
+				conn := responsesWSUpgrade(t, w, r)
+				if conn == nil {
+					return
+				}
+				defer conn.Close()
+				// Record the control frames the client actually echoes back; the
+				// custom close handler returning nil also stops Gorilla's own
+				// automatic close echo, so only a real client close can appear.
+				conn.SetPongHandler(func(string) error {
+					echo <- websocket.PongMessage
+					return nil
+				})
+				conn.SetCloseHandler(func(int, string) error {
+					echo <- websocket.CloseMessage
+					return nil
+				})
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+				if err := conn.WriteControl(tc.control, tc.payload, time.Now().Add(time.Second)); err != nil {
+					return
+				}
+				if tc.control == websocket.PingMessage {
+					// A valid text after the ping: even when Gorilla swallows the
+					// denied pong write and returns this buffered message instead,
+					// the client must still report the denial, not the message.
+					if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed"}`)); err != nil {
+						return
+					}
+				}
+				for {
+					if _, _, err := conn.ReadMessage(); err != nil {
+						return
+					}
+				}
+			})
+			var permit atomic.Bool
+			permit.Store(true)
+			options := responsesWSTestOptions(server.URL)
+			options.IOTimeout = 2 * time.Second
+			options.Admit = func(context.Context) error {
+				if !permit.Load() {
+					return errResponsesWSAdmissionDeniedTest
+				}
+				return nil
+			}
+			conn, err := DialResponsesWebSocket(t.Context(), options)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			require.NoError(t, conn.BeginExchange())
+			require.NoError(t, conn.SendRaw(t.Context(), []byte(`{"type":"response.create"}`)))
+			permit.Store(false)
+			_, err = conn.ReceiveRaw(t.Context())
+			require.Same(t, err, errResponsesWSAdmissionDeniedTest, "same denial must be returned raw from ReceiveRaw")
+			require.False(t, conn.Reusable(), "denied control write must retire the connection")
+			// The handler exits once the denied write tears down the wire; after
+			// that, no further client frame could arrive, so the barrier makes
+			// the no-echo assertion deterministic.
+			select {
+			case <-handlerExited:
+			case <-time.After(2 * time.Second):
+				t.Fatal("server handler did not observe the denied teardown")
+			}
+			// The denial must have stopped the pong (ping case) or the close
+			// echo (close case) from ever being written.
+			select {
+			case messageType := <-echo:
+				t.Fatalf("consent-denied connection wrote a control frame (type %d)", messageType)
+			default:
+			}
+		})
+	}
 }

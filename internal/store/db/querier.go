@@ -150,12 +150,20 @@ type Querier interface {
 	// Acquire write ownership before evaluating retention; no history is deleted.
 	BatchRetentionWriter(ctx context.Context) error
 	BumpBatchResumeAttemptQuestionSeq(ctx context.Context, arg BumpBatchResumeAttemptQuestionSeqParams) error
+	// Retry CAS on the failed/uncertain source item: only serializes retries
+	// (the source keeps its state; the new item carries no old execution
+	// identity, plan 3.1).
+	BumpWebQueueItemRetryCAS(ctx context.Context, arg BumpWebQueueItemRetryCASParams) (int64, error)
 	// `sessions reset` (R8A-3 sibling): no active schedule may survive a wiped
 	// history. Done/cancelled rows are history and stay.
 	CancelAllWakeSchedulesForOwner(ctx context.Context, arg CancelAllWakeSchedulesForOwnerParams) (int64, error)
 	// Owner-checked, idempotent CAS: only an active row moves to cancelled. A
 	// done/cancelled row is a no-op (SCHED-5); a foreign owner never matches.
 	CancelWakeSchedule(ctx context.Context, arg CancelWakeScheduleParams) (int64, error)
+	// Session existence for the typed not-found answer (plan 4.5): after the
+	// delete cascade every queue read or mutation is refused not_found instead
+	// of reading as an empty queue.
+	CheckWebQueueSession(ctx context.Context, id string) (int64, error)
 	// Per-row CAS half of the atomic claim: 0 rows means another leader won
 	// this row between the read and the write; the caller skips it.
 	ClaimWakeScheduleLease(ctx context.Context, arg ClaimWakeScheduleLeaseParams) (int64, error)
@@ -172,6 +180,17 @@ type Querier interface {
 	// session_notices half of ClearReactedFailedForOwner (A1) -- see that
 	// query's doc for the full rationale.
 	ClearSessionNoticesReactedFailedForOwner(ctx context.Context, arg ClearSessionNoticesReactedFailedForOwnerParams) (int64, error)
+	// Reference-aware committed-blob collection (plan 4.2): a committed blob
+	// is collected only when its owning item was removed (canceled) and no
+	// protection set is every state except canceled: pending through failed
+	// and uncertain are live or retryable, and a done row is its own retained
+	// receipt. Other canceled rows are removed history like the owner. The
+	// quoted-hex probe is safe: descriptor sha256 values
+	// are the only 64-hex quoted strings the payload writer produces.
+	CollectWebQueueBlobsOfRemovedItems(ctx context.Context, sessionID string) (int64, error)
+	// Admission commits the referenced staged blob to its item; a blob
+	// already committed (same sha256 reused) is left untouched.
+	CommitWebQueueBlob(ctx context.Context, arg CommitWebQueueBlobParams) (int64, error)
 	// once: the occurrence fired -> done. Keyed by the lease so a stale fire
 	// (lease lost or recovered) is a no-op; the row can never fire twice
 	// (SCHED-1).
@@ -204,6 +223,16 @@ type Querier interface {
 	// computed over a fraction of it.
 	CountMessagesMissingUsageInRange(ctx context.Context, arg CountMessagesMissingUsageInRangeParams) (int64, error)
 	CountOpenBatchQuestionsForOwner(ctx context.Context, ownerSessionID string) (int64, error)
+	// Deletion credits: one granted per removed pending item (plan 1.1).
+	CountWebQueueCanceledItems(ctx context.Context, sessionID string) (int64, error)
+	// Receipts that created no item: edits and removes (enqueue and retry
+	// each create exactly one item keyed by the same client_op_id).
+	CountWebQueueEditRemoveUsage(ctx context.Context, sessionID string) (int64, error)
+	// Lifetime accepted mutations: only accepted changes persist receipts
+	// (plan 1.1), so the receipt count is the accepted-mutation count.
+	CountWebQueueMutationReceipts(ctx context.Context, sessionID string) (int64, error)
+	CountWebQueuePendingItems(ctx context.Context, sessionID string) (int64, error)
+	CountWebQueueStagedBytes(ctx context.Context, sessionID string) (int64, error)
 	CreateBatchAdoptParkCursorIfAbsent(ctx context.Context, arg CreateBatchAdoptParkCursorIfAbsentParams) (int64, error)
 	// ADOPT-A (#293, first increment): dormant adoption metadata queries.
 	// Additive only; no legacy writer installs these rows yet (increment B
@@ -267,6 +296,9 @@ type Querier interface {
 	DeleteBatchRunnerCheckpointIfIdle(ctx context.Context, arg DeleteBatchRunnerCheckpointIfIdleParams) error
 	// Same-incarnation parent/root FKs cascade descendants and controls.
 	DeleteBatchSubtree(ctx context.Context, arg DeleteBatchSubtreeParams) (int64, error)
+	// Staged expiry: blob ids embed the staging time (wqb + unix millis), so
+	// the cutoff is a plain string compare; committed rows never match.
+	DeleteExpiredStagedWebQueueBlobs(ctx context.Context, arg DeleteExpiredStagedWebQueueBlobsParams) (int64, error)
 	DeleteFile(ctx context.Context, id string) error
 	DeleteMessage(ctx context.Context, id string) error
 	// task #595 (P1-1 of the 2026-08-19 static follow-up review): plain
@@ -468,6 +500,9 @@ type Querier interface {
 	GetUsageByHour(ctx context.Context) ([]GetUsageByHourRow, error)
 	GetUsageByModel(ctx context.Context) ([]GetUsageByModelRow, error)
 	GetWakeSchedule(ctx context.Context, id string) (WakeSchedule, error)
+	GetWebQueueBlob(ctx context.Context, arg GetWebQueueBlobParams) (WebQueueBlob, error)
+	GetWebQueueItem(ctx context.Context, arg GetWebQueueItemParams) (WebQueueItem, error)
+	GetWebQueueOpReceipt(ctx context.Context, arg GetWebQueueOpReceiptParams) (WebQueueOp, error)
 	// Report whether ANY row for this session is still outstanding, in EITHER
 	// status ('pending' or 'leased') -- not just 'pending'. Used by
 	// DrainSessionNow's terminal check (task #610): a row leased by a
@@ -517,6 +552,18 @@ type Querier interface {
 	// a lease write so two concurrent schedulers can never double-fire an
 	// occurrence (SCHED-1/SCHED-2).
 	InsertWakeSchedule(ctx context.Context, arg InsertWakeScheduleParams) (WakeSchedule, error)
+	// Staging: deduped on (session_id, sha256); a replayed stage settles on
+	// the existing row.
+	InsertWebQueueBlob(ctx context.Context, arg InsertWebQueueBlobParams) (WebQueueBlob, error)
+	// Durable data layer of the web server queue (branch 3 of
+	// docs/plans/2026-12-26-web-server-queue-plan.md). Every statement runs on
+	// the database handle of its session: the shared store or a per-tree
+	// database. Tables live in 20261227000001_web_queue.sql; this file adds
+	// no schema.
+	// Admission and retry insert: idempotent on (session_id, client_op_id) --
+	// a replay that lost the race gets no row and settles from the receipt.
+	InsertWebQueueItem(ctx context.Context, arg InsertWebQueueItemParams) (WebQueueItem, error)
+	InsertWebQueueOpReceipt(ctx context.Context, arg InsertWebQueueOpReceiptParams) error
 	// Claim a specific entry by ID (call after GetOldestPendingRunQueueEntryForSession in a transaction).
 	// Does not increment attempts: leasing only claims the row for execution.
 	// NackRunQueueEntry and CleanupExpiredLeases are the only sites that count
@@ -717,6 +764,13 @@ type Querier interface {
 	// deterministic newest-first total order.
 	ListUserMessagesBySession(ctx context.Context, sessionID string) ([]Message, error)
 	ListWakeSchedulesForOwner(ctx context.Context, ownerSessionID string) ([]WakeSchedule, error)
+	// One actionable (non-done) snapshot page at a stable revision, oldest
+	// first; the caller pins (epoch, revision) across pages (plan 4.5).
+	ListWebQueueActionablePage(ctx context.Context, arg ListWebQueueActionablePageParams) ([]WebQueueItem, error)
+	// One done-history snapshot page, newest first (plan 4.5).
+	ListWebQueueDonePage(ctx context.Context, arg ListWebQueueDonePageParams) ([]WebQueueItem, error)
+	// Snapshot summary: row counts by state.
+	ListWebQueueStateCounts(ctx context.Context, sessionID string) ([]ListWebQueueStateCountsRow, error)
 	MarkBatchEffectOperationUnknown(ctx context.Context, arg MarkBatchEffectOperationUnknownParams) (int64, error)
 	// Same reaction rule as MarkAsyncJobsReactedForOwner, for the notices table.
 	MarkSessionNoticesReactedForOwner(ctx context.Context, arg MarkSessionNoticesReactedForOwnerParams) (int64, error)
@@ -752,6 +806,7 @@ type Querier interface {
 	// must not make an active schedule vanish from the timer, and must not send
 	// a linked process to a due moment it can never claim either.
 	NextDueWakeScheduleAt(ctx context.Context, arg NextDueWakeScheduleAtParams) (interface{}, error)
+	NextWebQueueItemSeq(ctx context.Context, sessionID string) (int64, error)
 	// Projects the loop's accepted view, not a competing terminal-state decision.
 	// COALESCE preserves envelope, reference and child-session facts written by
 	// earlier events; the caller passes NULL to keep the current value.
@@ -831,6 +886,11 @@ type Querier interface {
 	// same still-the-row-the-snapshot-saw guard. reacted_failed distinguishes this
 	// from MarkSessionNoticesReactedForOwner's ordinary, real-step reaction.
 	SettleSessionNoticeReactedFailedForSnapshotRow(ctx context.Context, arg SettleSessionNoticeReactedFailedForSnapshotRowParams) (int64, error)
+	// Consistent-snapshot identity: max_seq is the snapshot epoch (changes
+	// only on admission), sum_revision the monotonic per-session revision
+	// (every item mutation bumps exactly one row's revision; rows are never
+	// deleted before the session cascade).
+	SnapshotVersion(ctx context.Context, sessionID string) (SnapshotVersionRow, error)
 	// task #777 (P1 release blocker): recoverSessionInterruptedTurn used to
 	// read the candidate message (Get), re-check IsFinished() in Go, check the
 	// liveness lock, then call the plain message.Update, which rewrites the
@@ -986,6 +1046,15 @@ type Querier interface {
 	// overwrites it.
 	UpdateSessionWorkerReviewerModels(ctx context.Context, arg UpdateSessionWorkerReviewerModelsParams) error
 	UpdateSessionWorkerReviewerReasoningEffort(ctx context.Context, arg UpdateSessionWorkerReviewerReasoningEffortParams) error
+	// Edit CAS: only a pending row at the expected revision changes (freeze
+	// rule, plan 3.3). 0 rows means frozen, stale revision or not found.
+	UpdateWebQueueItemEditCAS(ctx context.Context, arg UpdateWebQueueItemEditCASParams) (int64, error)
+	// Remove CAS: a pending, failed or uncertain row may be removed (plan 3.3:
+	// failed and uncertain stay actionable; done is terminal). The row is
+	// retained as canceled history (plan 1.1); its blobs are collected by the
+	// reference-aware sweeper (plan 4.2). 0 rows means frozen, not removable,
+	// stale revision or not found.
+	UpdateWebQueueItemRemoveCAS(ctx context.Context, arg UpdateWebQueueItemRemoveCASParams) (int64, error)
 	UpsertBatchResumeAttempt(ctx context.Context, arg UpsertBatchResumeAttemptParams) error
 	// A pulled notice whose "task still running" condition failed (doc sec.3.4:
 	// supervision notice is debt only while the scope still has a running row;

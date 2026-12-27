@@ -511,6 +511,18 @@ func (s *Store) EvaluateMCPFiles(files *LockedFiles) (Evaluation, error) {
 	if cfg.MCP == nil {
 		cfg.MCP = make(MCPs)
 	}
+	gate := s.port
+	for _, i := range inputDocs {
+		admission := gate.MCPLaunchAdmission(screened[i].Path)
+		if admission == nil {
+			continue
+		}
+		for _, name := range docread.MCPLaunchEntries(screened[i].Data) {
+			if base, ok := cfg.MCP[name]; ok {
+				cfg.MCP[name] = base.WithLaunchAdmission(admission)
+			}
+		}
+	}
 	// Keep Rush-defined names separate from the effective origins map. The
 	// latter is populated with external origins below, so using it as the
 	// precedence set would make the global external document shadow the
@@ -548,6 +560,9 @@ func (s *Store) EvaluateMCPFiles(files *LockedFiles) (Evaluation, error) {
 				continue
 			}
 			ext.Disabled = externalOverlayValue(rushDocuments, name, ext.Disabled)
+			if admission := gate.MCPLaunchAdmission(path); admission != nil {
+				ext = ext.WithLaunchAdmission(admission)
+			}
 			cfg.MCP[name] = ext
 			origin := MCPOrigin{Kind: MCPOriginExternal, Path: docread.NormalizeReloadPath(path), Scope: ScopeGlobal, Writable: false}
 			if current, ok := origins[name]; !ok || mcpOriginPriority(origin) >= mcpOriginPriority(current) {

@@ -91,7 +91,12 @@ func (s *ConfigStore) reloadFromDiskUnlocked(ctx context.Context) error {
 // build. The pending flag closes the small hand-off window where a disk
 // writer finishes after the candidate was published but before reloadMu is
 // released.
-func (s *ConfigStore) runReloadLocked(ctx context.Context) error {
+func (s *ConfigStore) runReloadLocked(ctx context.Context) (reloadErr error) {
+	defer func() {
+		if reloadErr != nil {
+			s.fallbackToGlobalBaseline()
+		}
+	}()
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, slotmigrate.KtavMigrationBudget())
@@ -165,6 +170,64 @@ func (s *ConfigStore) releaseReloadLock() {
 	s.reloadPendingMu.Unlock()
 }
 
+// fallbackToGlobalBaseline builds and publishes the global standby after a
+// failed strict reload: the failed candidate never replaced the published
+// config, so the store falls back to the consent-gated global-only
+// generation. Building runs shell substitutions, so it happens OUTSIDE
+// publishMu; the artefact and generation are re-checked under the lock
+// before publishing.
+func (s *ConfigStore) fallbackToGlobalBaseline() {
+	s.publishMu.Lock()
+	cur := s.loadSnapshot()
+	if !s.strict || cur.globalBaselineInputs == nil || (cur.globalBaseline != nil && cur.config == cur.globalBaseline) {
+		s.publishMu.Unlock()
+		return
+	}
+	live, err := readConsentArtefact(s.workingDir)
+	if err == nil && sameArtefact(cur.consent, live) {
+		s.publishMu.Unlock()
+		return
+	}
+	generation, inputs := cur.generation, cur.globalBaselineInputs
+	s.publishMu.Unlock()
+
+	// Bounded like a reload: a hanging substitution must not keep reloadMu.
+	ctx, cancel := context.WithTimeout(context.Background(), slotmigrate.KtavMigrationBudget())
+	defer cancel()
+	baseline, err := PrepareGlobalBaseline(ctx, inputs)
+	if err != nil {
+		// Keep the failed generation published: its use-time consent gates
+		// (ProviderAdmission, hook admission, expansion admission) already
+		// deny every project-derived effect, and the next reload retries.
+		slog.Warn("Cannot build the global fallback config; keeping the consent-gated generation", "error", err)
+		return
+	}
+
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	cur = s.loadSnapshot()
+	if cur.generation != generation {
+		return // a newer publication won; nothing to fall back from
+	}
+	if live, err := readConsentArtefact(s.workingDir); err == nil && sameArtefact(cur.consent, live) {
+		return
+	}
+	next := cur.clone()
+	next.config = baseline
+	next.globalBaseline = baseline
+	next.projectDocs = nil
+	next.unsignedSections = maps.Clone(cur.unsignedSections)
+	maps.DeleteFunc(next.unsignedSections, func(path string, _ map[string]any) bool {
+		return !s.globalConfigFile(path)
+	})
+	next.mcpOff = nil
+	next.mcpInputs = nil
+	next.mcpRevisions = mcpRevisionDiff(cur.mcpRevisions, cur.config, next.config, cur.mcpInputs, next.mcpInputs)
+	next.resolverRevision++
+	next.resolverDynamic = configHasDynamicMCPResolution(next.config)
+	s.publishLocked(next)
+}
+
 // buildAndPublishReload is reloadFromDiskUnlocked's body, factored out so
 // autoReload can call it directly after its own TryLock(reloadMu) without
 // double-locking reloadMu (sync.Mutex is not reentrant).
@@ -203,6 +266,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	// published cfg, exactly like the Load path; a non-strict screen never
 	// gates (AdmissionCheck/ProviderAdmission return nil).
 	screen := &ConsentScreen{hold: hold, artefact: consent, strict: s.strict}
+	var baselineInputs *globalBaselineInputs
 	assembled, err := AssembleCandidate(CandidateSpec{
 		WorkingDir:     s.workingDir,
 		GlobalDataPath: s.globalDataPath,
@@ -260,6 +324,17 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	candidateResolver := NewShellVariableResolver(baseEnv, candidateResolverOpts...)
 	runtimeResolver := NewShellVariableResolver(baseEnv)
 
+	// Capture the standby inputs for the lazy global fallback only while the
+	// consent epoch is unchanged: on a revoke the previous generation's
+	// locked sections were admitted under consent that no longer holds.
+	if s.strict {
+		var previousLocked *Config
+		if prev.globalBaseline != nil && s.settings != nil && s.settings.AnyLockExists() {
+			previousLocked = prev.globalBaseline
+		}
+		baselineInputs = s.captureGlobalBaselineInputs(assembled.ScreenedDocuments, assembled.External, assembled.KnownProviders, baseEnv, previousLocked)
+	}
+
 	// The expensive step (shell substitutions, discovery) runs under
 	// reloadMu but NOT publishMu. A candidate that would silently drop a
 	// live custom provider is refused here; the initial Load only skips it.
@@ -268,25 +343,25 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	}); err != nil {
 		return err
 	}
-
 	// Every fallible step has succeeded. Build the candidate snapshot from
 	// what this build started with (prev) — see the rebase step below for
 	// why this is safe even if a concurrent writer published a newer
 	// generation while the above ran unlocked.
 	candidate := &storeSnapshot{
-		config:              cfg,
-		resolver:            runtimeResolver,
-		resolverFingerprint: resolverInputFingerprint(baseEnv.Env()),
-		resolverDynamic:     configHasDynamicMCPResolution(cfg),
-		mcpInputs:           mcpInputFingerprints(configDocuments, externalDocuments),
-		knownProviders:      providers,
-		loadedPaths:         loadedPaths,
-		workspacePath:       workspacePath,
-		overrides:           prev.overrides,
-		projectDocs:         hold.next,
-		unsignedSections:    hold.sections,
-		mcpOff:              mcpOff,
-		consent:             consent,
+		config:               cfg,
+		resolver:             runtimeResolver,
+		resolverFingerprint:  resolverInputFingerprint(baseEnv.Env()),
+		resolverDynamic:      configHasDynamicMCPResolution(cfg),
+		mcpInputs:            mcpInputFingerprints(configDocuments, externalDocuments),
+		knownProviders:       providers,
+		loadedPaths:          loadedPaths,
+		workspacePath:        workspacePath,
+		overrides:            prev.overrides,
+		projectDocs:          hold.next,
+		unsignedSections:     hold.sections,
+		mcpOff:               mcpOff,
+		consent:              consent,
+		globalBaselineInputs: baselineInputs,
 	}
 	stalenessPaths := docread.ConfigAndMCPStalenessPaths(docread.LookupConfigCandidates(s.workingDir), s.workingDir)
 	stalenessPaths = append(stalenessPaths, workspacePath, s.globalDataPath)

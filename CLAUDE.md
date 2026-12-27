@@ -381,9 +381,9 @@ queue. These rules follow from that.
   end-to-end test through the public entry, written first and failing.
   LOCAL-Q looked ready to switch on and needed six more fixes because every
   earlier step was tested with a substitute.
-- **Lanes are written by `sm` sub-agents** (the operator's latest decision
-  of 2026-12-22; it replaces `rush run` lanes), one worktree each. They write code and tests, name for each
-  test the one-line change that must break it, and commit nothing; the
+- **Who writes the lanes is agreed with the operator in the session**, not
+  set here. Whoever writes them works in one worktree per lane, writes code and tests, names for each
+  test the one-line change that must break it, and commits nothing; the
   orchestrator reads the diff, runs lint and commits. Open decisions in a
   lane's report go into the plan or a task before the lane is accepted.
 - **The task list shows real execution.** `in_progress` means somebody works

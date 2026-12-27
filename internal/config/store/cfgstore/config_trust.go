@@ -20,6 +20,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	cfgmodel "github.com/PHPCraftdream/rush/internal/config/model"
 	"github.com/PHPCraftdream/rush/internal/config/providers/provresolve"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
@@ -168,9 +169,9 @@ func sameArtefact(prev, a *consentArtefact) bool {
 // existing semantics: the previous accepted documents (operator-approved UI
 // admissions and prior approved project docs) and, under a settings lock, the
 // carried unsigned blocks. When it changed, a locked store refuses the reload
-// outright rather than re-stamping the carried merged locked state (the
-// previous generation, with its global hooks and provider endpoints, stays
-// published); an unlocked store switches the hold to the captured grants
+// outright rather than re-stamping the carried merged locked state (it
+// refuses to build or read new configuration, and the failed reload may
+// publish the saved global-only baseline); an unlocked store switches the hold to the captured grants
 // alone, dropping the previous documents and unsigned carry so a revoked
 // grant cannot come back through the raw previous generation, while the
 // global-config exemption and the consent diagnostics still apply.
@@ -190,7 +191,7 @@ func (s *ConfigStore) newConsentReloadHold(prev *storeSnapshot, a *consentArtefa
 	// A consent record this generation was not built from, or none at all:
 	// nothing the previous generation admitted may survive.
 	if s.settings != nil && s.settings.AnyLockExists() {
-		slog.Warn("Project consent changed while settings are locked; keeping the previous configuration; restart rush and review it with `rush trust`",
+		slog.Warn("Project consent changed while settings are locked; refusing to build or read new configuration; the reload may publish the saved global-only baseline; restart rush and review it with `rush trust`",
 			"project", consentProjectName(prev.consent, a))
 		return nil, ErrConsentEpochChanged
 	}
@@ -591,9 +592,32 @@ func (s *ConfigStore) trusted(key string) bool {
 
 // ScreenProjectDocuments returns docs as a reload would apply them.
 func (p mcpPort) ScreenProjectDocuments(docs []docread.StableConfigDocument) []docread.StableConfigDocument {
-	hold := p.store.newReloadHold(p.store.loadSnapshot())
+	snap := p.store.loadSnapshot()
+	hold := p.store.newReloadHold(snap)
+	// Bind the hold to the snapshot's captured durable grants without a live
+	// reread, so bootstrap start-up admissions (substAllowed) cannot restore a
+	// grant the consent record revoked after a reload. A strict store built by
+	// Load with no consent artefact at all screens against empty grants; a
+	// direct test store without trust sets keeps the plain hold.
+	if p.store.strict && p.store.substAllowed != nil {
+		if snap.consent != nil {
+			hold.approved = snap.consent.grants
+		} else {
+			hold.approved = map[string]struct{}{}
+		}
+	}
 	hold.quiet = true
 	return hold.documents(docs)
+}
+
+// MCPLaunchAdmission returns the consent admission that governs MCP launches:
+// nil for non-strict stores and for global files, the captured consent
+// artefact otherwise.
+func (p mcpPort) MCPLaunchAdmission(path string) cfgmodel.MCPLaunchAdmission {
+	if !p.store.strict || p.store.globalConfigFile(path) {
+		return nil
+	}
+	return p.store.loadSnapshot().consent
 }
 
 // ApproveMCPEntry admits the entry an operator's own write put into document.
@@ -644,6 +668,9 @@ func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config, allowCarry bool) (carr
 	if !allowCarry {
 		return nil, ErrConsentEpochChanged
 	}
+	// The carried hook entries keep their own pinned consent admission funcs
+	// (HookConfig.consentAdmission travels with the value), so provenance
+	// carries with the carry automatically.
 	cfg.Hooks = prev.Hooks
 	cfg.Permissions = prev.Permissions
 	if cfg.Options != nil && prev.Options != nil {

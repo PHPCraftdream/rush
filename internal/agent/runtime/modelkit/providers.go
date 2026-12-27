@@ -507,6 +507,12 @@ func (e *ProviderAdmissionError) Error() string {
 
 func (e *ProviderAdmissionError) Unwrap() error { return e.Err }
 
+// AdmissionTerminal marks a consent admission denial as terminal. It exists
+// so providers that cannot import modelkit (dependency cycle, codexprovider)
+// can discover the marker structurally via errors.As; it carries no data and
+// must stay data-free.
+func (e *ProviderAdmissionError) AdmissionTerminal() bool { return true }
+
 // ProviderAdmissionFromConfig resolves the admission gate for providerID
 // from the SAME pinned cfg snapshot the caller built the provider from
 // (F6) and wraps every denial in the terminal *ProviderAdmissionError.

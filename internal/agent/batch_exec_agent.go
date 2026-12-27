@@ -406,9 +406,9 @@ func (e *batchAgentExecution) watch(ctx context.Context, turn childagent.Turn, r
 	if !state.WaitForClosure(ctx, turn.Done(), e.scope.state, e.deps.Poll, e.snapshotExecutionRequest, read) {
 		return
 	}
-	// Package S (jb/psc): settle with the child's refreshed final outcome
-	// for this delegation, never the captured initial (pre-reaction)
-	// answer.
+	// Package S (jb/psc): settle with the child's refreshed final outcome for this
+	// delegation, never the captured initial answer; a typed cancelled refresh
+	// settles cancelled.
 	res := pscRefreshedTurnResult(e.deps.ChildFacts, e.snapshotExecutionRequest(), turn.Result(), turn.Err())
 	e.finish(state.ScopeResult(res.Response, res.Declared, turn.Err(), e.scope.stop()), report)
 }
@@ -484,12 +484,14 @@ func (e *batchAgentExecution) Dispose(ctx context.Context) error {
 	return e.lifecycle.Dispose(ctx, &e.mu, e.finished, e.driverDone, e.watcherDone, e.pctHandoff)
 }
 
-// pscRefreshedTurnResult uses the child's final outcome at confirmed closure.
+// pscRefreshedTurnResult uses the child's final outcome at confirmed closure; a typed cancelled
+// refresh settles cancelled even if the response says otherwise (partial text retained).
 func pscRefreshedTurnResult(facts state.BatchChildReactionFacts, req batchAgentRunRequest, res childagent.TurnResult, turnErr error) childagent.TurnResult {
-	if response, ok := state.RefreshTurnResponse(facts, req, res.Response, turnErr); ok {
-		return childagent.TurnResult{Response: response}
+	response, declared, ok := state.RefreshTurnResponse(facts, req, res.Response, turnErr)
+	if !ok {
+		return res
 	}
-	return res
+	return childagent.TurnResult{Response: response, Declared: declared}
 }
 
 // pctClaimCapturedHandoffViaIngress defers callIngress registry resolution
