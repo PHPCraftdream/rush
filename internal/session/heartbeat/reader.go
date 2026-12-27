@@ -2,7 +2,9 @@
 package heartbeat
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,6 +68,121 @@ func ReadAll() ([]Entry, error) {
 		out = append(out, en)
 	}
 	return out, nil
+}
+
+const psScanListBatch = 64
+
+const psScanByteCap = 256 * 1024
+
+// ScanForPS incrementally scans dir for ps-style snapshot rows, calling
+// visit synchronously per valid entry and skip per malformed/oversized
+// file. Single goroutine; callbacks never run after ScanForPS returns.
+// Missing dir is empty; ctx cancellation stops between list/read/decode/
+// probe steps and returns ctx.Err().
+func ScanForPS(ctx context.Context, dir string, visit func(Entry), skip func()) error {
+	if dir == "" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer d.Close()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		names, err := d.ReadDir(psScanListBatch)
+		for _, de := range names {
+			if strings.HasPrefix(de.Name(), ".") || !strings.HasSuffix(de.Name(), ".json") {
+				continue
+			}
+			if de.Type()&os.ModeType != 0 {
+				skip()
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			en, ok := psReadEntry(ctx, filepath.Join(dir, de.Name()))
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !ok {
+				skip()
+				continue
+			}
+			en.File = de.Name()
+			en.BeatAgeSec = int64(now().Sub(parseTime(en.LastBeat)).Seconds())
+			switch en.StoredState {
+			case "stopped":
+				en.Alive = false
+				en.State = "stopped"
+			default:
+				var stale bool
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				en.Alive, stale = processStatus(en.PID, en.ProcStart)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				switch {
+				case stale:
+					en.State = "stale"
+				case en.LastRequestAt != "" && now().Sub(parseTime(en.LastRequestAt)) <= 30*time.Second:
+					en.State = "running"
+				default:
+					en.State = "idle"
+				}
+			}
+			visit(en)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+func psReadEntry(ctx context.Context, path string) (en Entry, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Entry{}, false
+	}
+	defer f.Close()
+	if fi, ferr := f.Stat(); ferr != nil || fi.Mode()&os.ModeType != 0 {
+		return Entry{}, false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, psScanByteCap+1))
+	if err != nil || len(b) > psScanByteCap {
+		return Entry{}, false
+	}
+	if err := ctx.Err(); err != nil {
+		return Entry{}, false
+	}
+	if err := json.Unmarshal(b, &en); err != nil {
+		return Entry{}, false
+	}
+	if en.PID <= 0 {
+		return Entry{}, false
+	}
+	for _, m := range en.Models {
+		if m == nil {
+			return Entry{}, false
+		}
+	}
+	for _, a := range en.Agents {
+		if a == nil {
+			return Entry{}, false
+		}
+	}
+	return en, true
 }
 
 func parseTime(s string) time.Time {

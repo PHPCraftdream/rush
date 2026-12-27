@@ -219,7 +219,12 @@ func (g *gate) readPump(ctx context.Context, c *Client) {
 			}
 			return
 		}
+		// The frame's wire-byte size is charged for ingress; the Dispatch or
+		// DispatchControl it triggers consumes it, and resetIngressCharge
+		// clears anything left if the handler dispatched nothing.
+		c.chargeIngress(len(raw))
 		g.onIncoming(ctx, c, raw)
+		c.resetIngressCharge()
 	}
 }
 

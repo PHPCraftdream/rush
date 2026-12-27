@@ -265,7 +265,13 @@ func newBatchWorkToolBuildForContext(ctx context.Context, bind *batchCoordinator
 		NoWindow: func() bool { return inlineWindowDisabledFor(bind) },
 		Arm: func(tool fantasy.AgentTool, leaves *toolwrap.PolicyLeafRegistry, role *session.RoleContract, template installwire.WorkToolTemplate, deferred bool) fantasy.AgentTool {
 			wall, idle := bind.coord.resolveBackgroundJobTimeouts(ctx)
+			// A custom role of a direct `agent` call resolves against this.
+			roleCfg, ok := parentRoleConfigFrom(ctx)
+			if !ok && bind.coord != nil && bind.coord.cfg != nil {
+				roleCfg, _ = bind.coord.cfg.Snapshot()
+			}
 			inv := BatchInvocation{
+				roleConfig:                      roleCfg,
 				RegistryID:                      template.RegistryID,
 				Origin:                          "coordinator",
 				Delivery:                        batchDeliveryChoice{Mode: batchDeliverySync},
@@ -328,8 +334,6 @@ func (a *sessionAgent) EffectiveStreamWatchdogTick() time.Duration {
 }
 
 func (a *sessionAgent) StreamIdleTimeoutCfg() time.Duration      { return a.streamIdleTimeoutCfg() }
-func (a *sessionAgent) TimeoutHardCapCfg() time.Duration         { return a.timeoutHardCapCfg() }
-func (a *sessionAgent) TimeoutExtendsOnProgressCfg() bool        { return a.timeoutExtendsOnProgressCfg() }
 func (a *sessionAgent) DataDirCfg() string                       { return a.dataDirCfg() }
 func (a *sessionAgent) LockOptionsCfg() []sessionlock.LockOption { return a.lockOptionsCfg() }
 
@@ -368,8 +372,6 @@ func (a *sessionAgent) CacheKeepAlivePeakHours() callbeat.CacheKeepAlivePeakHour
 }
 
 func (a *sessionAgent) streamIdleTimeoutCfg() time.Duration      { return a.streamIdleTimeout }
-func (a *sessionAgent) timeoutHardCapCfg() time.Duration         { return a.timeoutHardCap }
-func (a *sessionAgent) timeoutExtendsOnProgressCfg() bool        { return a.timeoutExtendsOnProgress }
 func (a *sessionAgent) dataDirCfg() string                       { return a.dataDir }
 func (a *sessionAgent) lockOptionsCfg() []sessionlock.LockOption { return a.lockOptions }
 

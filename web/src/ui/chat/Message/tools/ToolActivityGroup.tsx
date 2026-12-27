@@ -46,6 +46,7 @@ interface IToolActivityGroupProps {
   startedAt?: number;
   model?: string;
   effort?: string;
+  sessionID?: string;
 }
 
 /**
@@ -258,6 +259,7 @@ export class ToolActivityGroup extends AntiHookComponent<IToolActivityGroupProps
         // falls back to group-level props (single-message path via AssistantContent).
         model={a.model || model}
         effort={a.effort || effort}
+        sessionID={this.props.sessionID}
       />
     );
   }
@@ -299,6 +301,7 @@ export class ToolActivityGroup extends AntiHookComponent<IToolActivityGroupProps
           // falls back to group-level props (single-message path via AssistantContent).
           model={actions[0].model || model}
           effort={actions[0].effort || effort}
+          sessionID={this.props.sessionID}
         />
       );
     }

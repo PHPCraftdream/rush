@@ -18,6 +18,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/io/fsx/fileid"
 )
 
+// fileRenameInformationEx is the NT information class x/sys does not declare.
+const fileRenameInformationEx = 65
+
 type WindowsFileRenameInfo struct {
 	Flags          uint32
 	RootDirectory  windows.Handle
@@ -87,6 +90,28 @@ func RenameConfigTempHandle(source *os.File, sourcePath string, parent *os.File,
 				return errors.Join(err, retryErr)
 			}
 			continue
+		}
+		// SetFileInformationByHandle refuses a RootDirectory. Only the POSIX
+		// rename replaces a file another process holds open, and the legacy
+		// classes below are not it, so ask ntdll for it first.
+		if replace && !hasSetFileInformationHook() {
+			if retryErr := verifyWindowsRenameRetryState(source, sourcePath, parent, destination, replace, expected, expectedOwner, enforceOwner, discoveryPath); retryErr != nil {
+				return errors.Join(err, retryErr)
+			}
+			var status windows.IO_STATUS_BLOCK
+			err = windows.NtSetInformationFile(windows.Handle(source.Fd()), &status, &buffer[0], uint32(len(buffer)), fileRenameInformationEx)
+			if err == nil {
+				return nil
+			}
+			if !isUnsupportedNTRenameError(err) {
+				if !errors.Is(err, windows.STATUS_ACCESS_DENIED) || attempt+1 >= windowsRenameRetryAttempts {
+					return err
+				}
+				if retryErr := waitAndVerifyWindowsRenameRetry(source, sourcePath, parent, destination, replace, expected, expectedOwner, enforceOwner, discoveryPath, attempt); retryErr != nil {
+					return errors.Join(err, retryErr)
+				}
+				continue
+			}
 		}
 		legacyBuffer := append([]byte(nil), buffer...)
 		legacyInfo := (*WindowsFileRenameInfo)(unsafe.Pointer(&legacyBuffer[0]))
@@ -213,6 +238,12 @@ func verifyWindowsRenameRetryState(source *os.File, sourcePath string, parent *o
 
 func isUnsupportedRenameError(err error) bool {
 	return err == windows.ERROR_INVALID_PARAMETER || err == windows.ERROR_INVALID_FUNCTION || err == windows.ERROR_NOT_SUPPORTED
+}
+
+// isUnsupportedNTRenameError reports a system or file system without the
+// POSIX rename class.
+func isUnsupportedNTRenameError(err error) bool {
+	return errors.Is(err, windows.STATUS_INVALID_PARAMETER) || errors.Is(err, windows.STATUS_INVALID_INFO_CLASS) || errors.Is(err, windows.STATUS_NOT_SUPPORTED)
 }
 
 func hasSetFileInformationHook() bool {

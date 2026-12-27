@@ -11,7 +11,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	sessionfacade "github.com/PHPCraftdream/rush/internal/session"
-	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 )
 
@@ -24,19 +23,20 @@ func (f *unfilteredHoldSource) OwnerKeys(...BatchRootHoldOwnerKind) []BatchRootH
 }
 
 // TestFinalizationBatchRootHoldsEmptyOwnerIgnoresLiveExecutions: an empty
-// owner means zero owned holds even while a live execution key would
-// over-count a named owner.
+// owner means zero owned holds without observing any registry; a named
+// owner counts an execution attributed to it.
 // Revert: drop the empty-owner guard in the batch-root provider -> the live
 // execution counts for "" too -> count 1 fails.
 func TestFinalizationBatchRootHoldsEmptyOwnerIgnoresLiveExecutions(t *testing.T) {
 	source := &fakeHoldSource{
-		keys:       []BatchRootHoldOwnerKey{{Kind: BatchRootHoldOwnerExecution, Instance: "exec-1"}},
-		leaseRoots: map[jobbatch.ID]struct{}{},
-		owners:     map[jobbatch.ID]string{},
+		keys: []BatchRootHoldOwnerKey{{Kind: BatchRootHoldOwnerExecution, Instance: "exec-1", Session: "s1"}},
 	}
 	provider := NewFinalizationBatchRootHoldsProviderFromSource(source)
 	if count, err := provider(context.Background(), ""); err != nil || count != 0 {
 		t.Fatalf("empty owner: got (%d, %v), want (0, nil)", count, err)
+	}
+	if source.ownerKeysCalls != 0 {
+		t.Fatalf("empty owner must not observe the owner keys: %+v", source)
 	}
 	if count, err := provider(context.Background(), "s1"); err != nil || count != 1 {
 		t.Fatalf("named owner: got (%d, %v), want the execution counted once", count, err)
@@ -45,39 +45,20 @@ func TestFinalizationBatchRootHoldsEmptyOwnerIgnoresLiveExecutions(t *testing.T)
 
 // TestFinalizationBatchRootHoldsIgnoresOtherOwnerKinds: only root and
 // execution owners are hold sources; any other kind a source hands back is
-// skipped, never attributed through the lease ledger.
-// Revert: drop the kind filter -> the "call" owner is looked up in the empty
-// ledger and the count fails closed with an error.
+// skipped.
+// Revert: drop the kind filter -> the "call" owner has no session and the count
+// fails closed with an error.
 func TestFinalizationBatchRootHoldsIgnoresOtherOwnerKinds(t *testing.T) {
 	source := &unfilteredHoldSource{fakeHoldSource{
 		keys: []BatchRootHoldOwnerKey{
 			{Kind: "call", Instance: "call-1"},
 			{Kind: "construction", Instance: "build-1"},
-			{Kind: BatchRootHoldOwnerRoot, Instance: "root-1"},
+			{Kind: BatchRootHoldOwnerRoot, Instance: "root-1", Session: "s1"},
 		},
-		leaseRoots: map[jobbatch.ID]struct{}{"root-1": {}},
-		owners:     map[jobbatch.ID]string{"root-1": "s1"},
 	}}
 	count, err := NewFinalizationBatchRootHoldsProviderFromSource(source)(context.Background(), "s1")
 	if err != nil || count != 1 {
 		t.Fatalf("got (%d, %v), want only the root counted", count, err)
-	}
-}
-
-// TestFinalizationBatchRootHoldsRootMissingFromTheLedgerFailsEvenWithAnOwner:
-// a root owner that the lease ledger does not know is unattributable even when
-// the ownership registry names a session for it.
-// Revert: skip the lease ledger membership check -> the registry owner
-// attributes the root and the count succeeds.
-func TestFinalizationBatchRootHoldsRootMissingFromTheLedgerFailsEvenWithAnOwner(t *testing.T) {
-	source := &fakeHoldSource{
-		keys:       []BatchRootHoldOwnerKey{{Kind: BatchRootHoldOwnerRoot, Instance: "root-x"}},
-		leaseRoots: map[jobbatch.ID]struct{}{},
-		owners:     map[jobbatch.ID]string{"root-x": "s1"},
-	}
-	count, err := NewFinalizationBatchRootHoldsProviderFromSource(source)(context.Background(), "s1")
-	if count != 0 || !errors.Is(err, FinalizationHoldsUnattributableError()) {
-		t.Fatalf("got (%d, %v), want (0, unattributable)", count, err)
 	}
 }
 

@@ -5,6 +5,8 @@ import type { Session } from "../../domain/types";
 export interface ISessionsState {
   sessions: Session[];
   activeSessionID: string | null;
+  /** Set once a sessions_list arrived: only then does a missing row mean a missing session. */
+  listLoaded?: boolean;
 }
 
 /** Live session pushes that were applied while a sessions_list request was in flight. */
@@ -21,6 +23,17 @@ export interface ISessionsLiveDelta {
  */
 const writeSessions = (draft: ISessionsState, sessions: Session[]): void => {
   draft.sessions = sessions;
+};
+
+/**
+ * Replaces the list with one the server sent.
+ *
+ * @param draft - state to change
+ * @param sessions - the server's list
+ */
+const writeList = (draft: ISessionsState, sessions: Session[]): void => {
+  draft.sessions = sessions;
+  draft.listLoaded = true;
 };
 
 /**
@@ -76,7 +89,7 @@ export class SessionsCarburetor extends Carburetor<ISessionsState> {
    * @param sessions - the new list
    */
   public setSessions(sessions: Session[]): void {
-    this.update(writeSessions, sessions);
+    this.update(writeList, sessions);
   }
 
   /**
@@ -91,7 +104,7 @@ export class SessionsCarburetor extends Carburetor<ISessionsState> {
    */
   public applySnapshot(sessions: readonly Session[], live: ISessionsLiveDelta): Session[] {
     const next = replayLiveDelta(sessions, live);
-    this.update(writeSessions, next);
+    this.update(writeList, next);
     return next;
   }
 

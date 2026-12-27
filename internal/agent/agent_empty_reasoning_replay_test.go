@@ -237,7 +237,6 @@ func TestRunTurnStallRetryKeepsEmptyReasoningToolCall(t *testing.T) {
 		return fantasy.NewTextResponse("side-effect-result"), nil
 	})
 	sa := testSessionAgent(env, model, model, "test", tool).(*sessionAgent)
-	sa.SetTimeoutOptions(false, time.Hour)
 	sa.streamWatchdogTick = time.Hour
 	session, err := env.sessions.Create(t.Context(), "Existing Session")
 	require.NoError(t, err)
@@ -251,7 +250,7 @@ func TestRunTurnStallRetryKeepsEmptyReasoningToolCall(t *testing.T) {
 	go func() {
 		_, runErr := sa.Run(t.Context(), SessionAgentCall{
 			SessionID: session.ID, Prompt: "run it", MaxOutputTokens: 100,
-			CallOptions: &CallOptions{TurnStallTimeout: time.Second},
+			CallOptions: &CallOptions{TurnStallTimeout: time.Second, TimeoutOptionsSet: true, TimeoutHardCap: time.Hour},
 		})
 		done <- runErr
 	}()

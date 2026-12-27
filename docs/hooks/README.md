@@ -197,7 +197,19 @@ stuff, and so on.
 > Event names are case insensitive and snake-caseable, so `PreToolUse`,
 > `pretooluse`, `PRETOOLUSE`, `pre_tool_use`, and `PRE_TOOL_USE` all work.
 
-**Scope**: `PreToolUse` only fires on the **top-level agent's** tool calls.
+**Scope**: `PreToolUse` only fires on top-level agent calls. In a CLI provider's
+MCP HTTP bridge, it applies to `Bash`, `Read` (hook name `view`), `Write`, `Glob`, `Grep`,
+`web_fetch`, `todos`, and external tools (hook names `mcp_<server>_<tool>`).
+There is no `Edit` tool in this bridge. Hooks receive canonical tool names and
+native JSON inputs: `Read` and `Write` use `file_path` (also exposed as
+`RUSH_TOOL_INPUT_FILE_PATH`); `Read` additionally uses `offset` and `limit`;
+`Grep` uses `include` for its file glob filter. A deny blocks execution,
+including external MCP dispatch. Input with repeated keys or keys whose spelling
+differs only by case from another key or a schema field is refused before hooks
+run. Sub-agents are not recursively hooked; native CLI-owned actions outside
+Rush's MCP bridge are outside this hook boundary. A halt response cancels
+ongoing generation. Configured hook context is appended to the model context.
+
 Sub-agents (the `agent` task tool, `agentic_fetch`, etc.) run without hook
 interception so a single delegated turn doesn't trigger your hook N times. The
 outer sub-agent tool call itself _is_ hooked, so policy like "never let the
@@ -270,6 +282,10 @@ Standard input provides the full context as JSON:
 ```
 
 Note that `tool_input` field contains the raw JSON the model sent to the tool.
+When hooks are configured, Rush refuses a call before running them if two keys
+of one object differ only in case (or repeat), or if a key differs only in case
+from a field of the tool schema: the tool would read such input differently
+from your hook.
 
 To parse the stdin JSON in your hook script, read from stdin and use a tool like
 `jq`:
@@ -349,16 +365,14 @@ normal permission flow. Use `"allow"` when you want to auto-approve; omit it
 when you only want to inject context or rewrite input without also vouching
 for the call.
 
-`updated_input` is a shallow-merge patch. Keys you include overwrite matching
-keys in `tool_input`; keys you don't include are preserved. If the model called
+For CLI bridge tools, hook input uses Rush's native names: `view` and `write` use `file_path` (not wire `path`); `view` uses `offset` (0-based) and `limit` (count), corresponding to 1-based inclusive wire `start_line`/`end_line`; `grep` uses `include` (wire `glob`). Hook context is appended to successful tool results shown to the model.
+
 `bash` with `{"command": "npm test", "timeout": 60000}` and your hook returns
 `{"updated_input": {"command": "bun test"}}`, the tool runs with
 `{"command": "bun test", "timeout": 60000}` — the timeout isn't dropped. The
 merge is shallow: nested objects are replaced wholesale, not deep-merged.
 
-`halt: true` stops the turn entirely. The agent doesn't get to respond further;
-the user takes over. The exit-code shorthand is `exit 49` with stderr as the
-reason.
+`halt: true` stops the turn, blocks the current tool call, and cancels generation; subsequent bridge calls fail closed. The halt reason is recorded and shown to the model and user.
 
 `context` accepts either a string or an array of strings. Use the string form
 for a single observation; use the array form when a hook produces multiple

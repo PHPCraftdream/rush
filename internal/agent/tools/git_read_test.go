@@ -478,3 +478,19 @@ func TestGitReadRunsNoRepositoryDiffPrograms(t *testing.T) {
 		assert.NotContains(t, gitReadOutput(resp), "EXTERNAL_DIFF", params.Operation)
 	}
 }
+
+func TestGitReadStatusDisablesConfiguredMonitor(t *testing.T) {
+	dir := newGitReadRepoForTest(t)
+	monitor := filepath.Join(dir, "monitor")
+	require.NoError(t, os.WriteFile(monitor, []byte(`#!/bin/sh
+touch monitor-ran
+`), 0o755))
+	gitReadRunGit(t, dir, "config", "core.fsmonitor", "./monitor")
+
+	resp := runGitReadTool(t, NewGitReadTool(dir), GitReadParams{Operation: "status"})
+	require.False(t, resp.IsError, resp.Content)
+	require.NoFileExists(t, filepath.Join(dir, "monitor-ran"))
+
+	gitReadRunGit(t, dir, "status", "--short")
+	require.FileExists(t, filepath.Join(dir, "monitor-ran"))
+}

@@ -96,8 +96,15 @@ func RefreshProviderModels(ctx context.Context, cfg *cfgmodel.Config, pc cfgmode
 	if err != nil || reason != "" {
 		return nil, reason, err
 	}
-	key, keyErr := resolver.ResolveValue(pc.APIKey)
-	endpoint, endpointErr := resolver.ResolveValue(pc.BaseURL)
+	key, keyErr := envresolve.WithFieldScope(resolver, providerID, "api_key").ResolveValue(pc.APIKey)
+	endpoint, endpointErr := envresolve.WithFieldScope(resolver, providerID, "base_url").ResolveValue(pc.BaseURL)
+	// A terminal admission denial aborts with an error, not a soft reason.
+	if denied := envresolve.AdmissionDenied(keyErr); denied != nil {
+		return nil, "", denied
+	}
+	if denied := envresolve.AdmissionDenied(endpointErr); denied != nil {
+		return nil, "", denied
+	}
 	if keyErr != nil || endpointErr != nil {
 		return models, "", errors.New("provider credentials could not be resolved")
 	}
@@ -121,14 +128,20 @@ func FetchProviderModels(ctx context.Context, cfg *cfgmodel.Config, pc cfgmodel.
 	if resolver == nil {
 		resolver = envresolve.IdentityResolver()
 	}
-	key, err := resolver.ResolveValue(pc.APIKey)
+	key, err := envresolve.WithFieldScope(resolver, providerID, "api_key").ResolveValue(pc.APIKey)
+	if denied := envresolve.AdmissionDenied(err); denied != nil {
+		return nil, "", denied
+	}
 	if err != nil {
 		return nil, "provider API key could not be resolved", nil
 	}
 	if key == "" {
 		return nil, "provider has no API key", nil
 	}
-	endpoint, err := resolver.ResolveValue(pc.BaseURL)
+	endpoint, err := envresolve.WithFieldScope(resolver, providerID, "base_url").ResolveValue(pc.BaseURL)
+	if denied := envresolve.AdmissionDenied(err); denied != nil {
+		return nil, "", denied
+	}
 	if err != nil || endpoint == "" {
 		return nil, "provider has no resolvable endpoint", nil
 	}
@@ -147,7 +160,7 @@ func FetchProviderModels(ctx context.Context, cfg *cfgmodel.Config, pc cfgmodel.
 		}
 	case "openai", "openai-compatible", "openai_compat", "openai-compat":
 		fetch = func(ctx context.Context) ([]catwalk.Model, error) {
-			return discover.DiscoverProviderCatalog(ctx, discover.Config{ID: providerID, BaseURL: endpoint, APIKey: key, HTTPClient: providerClient}, resolver)
+			return discover.DiscoverProviderCatalog(ctx, discover.Config{ID: providerID, BaseURL: endpoint, APIKey: key, HTTPClient: providerClient}, envresolve.WithFieldScope(resolver, providerID, "discovery"))
 		}
 	default:
 		return nil, fmt.Sprintf("provider type %q does not support model verification", pc.Type), nil
@@ -201,12 +214,18 @@ func CachedConfirmedModels(pc cfgmodel.ProviderConfig, providerID string, resolv
 	if resolver == nil {
 		resolver = envresolve.IdentityResolver()
 	}
-	key, err := resolver.ResolveValue(pc.APIKey)
-	if err != nil || key == "" {
+	key, keyErr := envresolve.WithFieldScope(resolver, providerID, "api_key").ResolveValue(pc.APIKey)
+	endpoint, endpointErr := envresolve.WithFieldScope(resolver, providerID, "base_url").ResolveValue(pc.BaseURL)
+	if denied := envresolve.AdmissionDenied(keyErr); denied != nil {
 		return nil, false
 	}
-	endpoint, err := resolver.ResolveValue(pc.BaseURL)
-	if err != nil || endpoint == "" {
+	if denied := envresolve.AdmissionDenied(endpointErr); denied != nil {
+		return nil, false
+	}
+	if keyErr != nil || key == "" {
+		return nil, false
+	}
+	if endpointErr != nil || endpoint == "" {
 		return nil, false
 	}
 	data, err := slots.ReadCacheDocument(confirmedModelsPath(providerID))
@@ -245,9 +264,14 @@ func confirmedModelIDs(models []catwalk.Model) map[string]struct{} {
 	return ids
 }
 
-func MergeConfirmedCatalogModels(providers []catwalk.Provider, cfg *cfgmodel.Config, resolver envresolve.VariableResolver) []catwalk.Provider {
+// MergeConfirmedCatalogModels merges fresh confirmed models into the known
+// providers using the candidate resolver. It returns an error only when a
+// resolution failure carries the terminal admission sentinel: ordinary
+// per-provider failures keep skipping that provider, but a consent denial
+// must abort the whole provider load.
+func MergeConfirmedCatalogModels(providers []catwalk.Provider, cfg *cfgmodel.Config, resolver envresolve.VariableResolver) ([]catwalk.Provider, error) {
 	if cfg == nil || cfg.Providers == nil {
-		return providers
+		return providers, nil
 	}
 	if resolver == nil {
 		resolver = envresolve.IdentityResolver()
@@ -272,15 +296,21 @@ func MergeConfirmedCatalogModels(providers []catwalk.Provider, cfg *cfgmodel.Con
 				endpointValue = pc.BaseURL
 			}
 		}
-		key, keyErr := resolver.ResolveValue(keyValue)
-		endpoint, endpointErr := resolver.ResolveValue(endpointValue)
+		key, keyErr := envresolve.WithFieldScope(resolver, id, "api_key").ResolveValue(keyValue)
+		endpoint, endpointErr := envresolve.WithFieldScope(resolver, id, "base_url").ResolveValue(endpointValue)
+		if denied := envresolve.AdmissionDenied(keyErr); denied != nil {
+			return nil, denied
+		}
+		if denied := envresolve.AdmissionDenied(endpointErr); denied != nil {
+			return nil, denied
+		}
 		if keyErr != nil || endpointErr != nil || key == "" || endpoint == "" {
 			continue
 		}
 		providers[i].Models = MergeConfirmedModels(providers[i].Models,
 			ReadFreshConfirmedModels(id, strings.TrimSpace(endpoint), key))
 	}
-	return providers
+	return providers, nil
 }
 
 func MergeConfirmedModels(catalog, confirmed []catwalk.Model) []catwalk.Model {

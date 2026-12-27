@@ -10,10 +10,8 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
-
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
-
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 
 	"charm.land/fantasy"
@@ -136,6 +134,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	// use their own separate PrepareStep closures (agent_compaction.go) and
 	// never reach this method at all, so they never pull.
 	for _, msg := range ts.a.pullPendingNoticesForStep(callContext, ts.call.SessionID) {
+		msg = sessionprompt.RewriteChildQuestionForLocalCLI(msg, ts.smartModel.Model.Provider())
 		stepSplices = append(stepSplices, msg.ToAIMessage()...)
 	}
 
@@ -718,7 +717,7 @@ func (ts *turnStream) enforceRunawayCaps(updatedSession session.Session) error {
 		// run loop's stopError/capError run — not the in-memory row value,
 		// which only ever covers this node.
 		budget, budgetErr := ts.a.sessions.SubtreeBudget(ts.ctx, ts.call.SessionID)
-		if budgetErr == nil && budget > ts.call.MaxCost {
+		if budgetErr == nil && (budget > ts.call.MaxCost || drainctl.CLIBudgetSpent(ts.stepHistory)) {
 			slog.Warn(
 				"agent: aborting — max-cost exceeded",
 				"session_id", ts.call.SessionID,

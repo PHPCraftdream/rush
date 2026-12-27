@@ -8,6 +8,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchadapter/subagents"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchcore"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/childagent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchlife"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchmeta"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
@@ -305,12 +306,42 @@ func (g *BatchCutoverGlueComponent) BatchRerunStopVoided(ctx context.Context, se
 	}
 }
 
+// heldQuestionCLIEndTurn is the fixed CLI-audience instruction sentence.
+const heldQuestionCLIEndTurn = "Tell the person what the sub-agent asked and end your turn."
+
+// heldQuestionCLIQuestion quotes routes[0].Question when known; "" otherwise.
+func heldQuestionCLIQuestion(routes []batchlife.BatchHeldQuestionRoute) string {
+	if len(routes) > 0 && routes[0].Question != "" {
+		return fmt.Sprintf("held question: %q", routes[0].Question)
+	}
+	return ""
+}
+
+// cliAudience reports the caller's CLI audience through the OPTIONAL
+// runtime-host capability BatchCLIAudience(ctx, owner); a host without it
+// keeps the native wording (false). The capability is the durable
+// assistant-row lookup, so no context marker or payload field is needed.
+func (g *BatchCutoverGlueComponent) cliAudience(ctx context.Context, owner string) bool {
+	if src, ok := g.runtimeHost.(interface {
+		BatchCLIAudience(ctx context.Context, owner string) bool
+	}); ok {
+		return src.BatchCLIAudience(ctx, owner)
+	}
+	return false
+}
+
 // HeldQuestionAwaitRefusal is the moved heldQuestionAwaitRefusal gate body:
 // a non-empty route set (or an unreadable read) refuses the await before any
 // sleep/timer is armed. A coordinator whose facts lack the
-// batchlife.BatchHeldQuestionSource capability never gates.
+// batchlife.BatchHeldQuestionSource capability never gates. The CLI-audience
+// wording is served when the runtime host carries the optional
+// BatchCLIAudience capability (durable assistant-row lookup); otherwise the
+// native inject_agent hint is kept.
 func (g *BatchCutoverGlueComponent) HeldQuestionAwaitRefusal(ctx context.Context, owner string) error {
 	if err := batchlife.RefuseDurableQuestionAction(ctx, g.runtimeHost.CutoverFacts(), owner, batchlife.DurableQuestionScopeOwner); err != nil {
+		if g.cliAudience(ctx, owner) {
+			return fmt.Errorf("%w: a durable child batch question awaits an answer; %s", batchlife.ErrBatchAwaitHeldQuestion, heldQuestionCLIEndTurn)
+		}
 		return fmt.Errorf("%w: %w; end your turn: the completion arrives as a notice", batchlife.ErrBatchAwaitHeldQuestion, err)
 	}
 	src, ok := g.runtimeHost.CutoverFacts().(batchlife.BatchHeldQuestionSource)
@@ -319,10 +350,19 @@ func (g *BatchCutoverGlueComponent) HeldQuestionAwaitRefusal(ctx context.Context
 	}
 	routes, err := src.ActionableHeldQuestions(ctx, owner)
 	if err != nil {
+		if g.cliAudience(ctx, owner) {
+			return fmt.Errorf("%w: the held-question read is unavailable; %s", batchlife.ErrBatchAwaitHeldQuestion, heldQuestionCLIEndTurn)
+		}
 		return batchlife.HeldQuestionAwaitError(routes)
 	}
 	if len(routes) == 0 {
 		return nil
+	}
+	if g.cliAudience(ctx, owner) {
+		if q := heldQuestionCLIQuestion(routes); q != "" {
+			return fmt.Errorf("%w: %s; %s", batchlife.ErrBatchAwaitHeldQuestion, q, heldQuestionCLIEndTurn)
+		}
+		return fmt.Errorf("%w: %s", batchlife.ErrBatchAwaitHeldQuestion, heldQuestionCLIEndTurn)
 	}
 	return batchlife.HeldQuestionAwaitError(routes)
 }
@@ -333,6 +373,9 @@ func (g *BatchCutoverGlueComponent) HeldQuestionAwaitRefusal(ctx context.Context
 // left unchanged ("" refusal).
 func (g *BatchCutoverGlueComponent) BatchHeldQuestionResumeRefusal(ctx context.Context, owner, child string) string {
 	if err := batchlife.RefuseDurableQuestionAction(ctx, g.runtimeHost.CutoverFacts(), child, batchlife.DurableQuestionScopeChild); err != nil {
+		if g.cliAudience(ctx, owner) {
+			return fmt.Sprintf("resume_session_id %q cannot be resumed: a durable child batch question awaits an answer; %s", child, heldQuestionCLIEndTurn)
+		}
 		return fmt.Sprintf("resume_session_id %q cannot be resumed: %v", child, err)
 	}
 	src, ok := g.runtimeHost.CutoverFacts().(batchlife.BatchHeldQuestionSource)
@@ -341,7 +384,10 @@ func (g *BatchCutoverGlueComponent) BatchHeldQuestionResumeRefusal(ctx context.C
 	}
 	routes, err := src.ActionableHeldQuestions(ctx, owner)
 	if err != nil {
-		return fmt.Sprintf("resume_session_id %q cannot be resumed while held-question state is unavailable; inspect_agent or inject_agent must address the existing child, not create another delegation", child)
+		if g.cliAudience(ctx, owner) {
+			return fmt.Sprintf("resume_session_id %q cannot be resumed: the held-question read is unavailable; %s", child, heldQuestionCLIEndTurn)
+		}
+		return fmt.Sprintf("resume_session_id %q cannot be resumed while held-question state is unavailable; inspect_agent or inject_agent must address the existing child, not create another delegation. %s", child, childagent.NoInjectAgentNext)
 	}
 	if len(routes) == 0 {
 		return ""
@@ -354,6 +400,12 @@ func (g *BatchCutoverGlueComponent) BatchHeldQuestionResumeRefusal(ctx context.C
 	}
 	if len(childRoutes) == 0 {
 		return ""
+	}
+	if g.cliAudience(ctx, owner) {
+		if q := heldQuestionCLIQuestion(childRoutes); q != "" {
+			return fmt.Sprintf("resume_session_id %q would queue a NEW run behind this child's HELD batch question: %s; %s", child, q, heldQuestionCLIEndTurn)
+		}
+		return fmt.Sprintf("resume_session_id %q would queue a NEW run behind this child's HELD batch question; %s", child, heldQuestionCLIEndTurn)
 	}
 	return fmt.Sprintf(
 		"resume_session_id %q would queue a NEW run behind this child's HELD batch question; the held ask wakes only on inject_agent, so the queued run could not start. Answer the held question instead: %s",
@@ -371,6 +423,12 @@ func (g *BatchCutoverGlueComponent) BatchHeldQuestionResumeHint(ctx context.Cont
 	routes, err := src.ActionableHeldQuestions(ctx, owner)
 	if err != nil || len(routes) == 0 {
 		return ""
+	}
+	if g.cliAudience(ctx, owner) {
+		if q := heldQuestionCLIQuestion(routes); q != "" {
+			return "\n" + q + "; " + heldQuestionCLIEndTurn
+		}
+		return "\n" + heldQuestionCLIEndTurn
 	}
 	return "\n" + batchlife.HeldQuestionHintText(routes)
 }

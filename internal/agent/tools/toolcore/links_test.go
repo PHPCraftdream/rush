@@ -6,10 +6,13 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) { testguard.Main(m) }
 
 // linkToDir makes a junction on Windows, a symlink elsewhere.
 func linkToDir(t *testing.T, target, link string) {
@@ -32,6 +35,17 @@ func TestForbiddenWriteHoldsThroughLinkedDirectory(t *testing.T) {
 	err := CheckForbiddenWriteResolved(filepath.Join(workspace, "alias", "new.txt"))
 
 	require.ErrorContains(t, err, "forbidden by")
+}
+
+func TestIsSafeReadOnlyInFollowsJunctionOutOfRoot(t *testing.T) {
+	t.Parallel()
+
+	workspace, outside := t.TempDir(), t.TempDir()
+	linkToDir(t, outside, filepath.Join(workspace, "alias"))
+
+	require.False(t, IsSafeReadOnlyIn("git status "+filepath.ToSlash(filepath.Join(workspace, "alias", "x")), workspace, workspace),
+		"a read through a junction leaving the root needs a permission")
+	require.True(t, IsSafeReadOnlyIn("git status "+filepath.ToSlash(filepath.Join(workspace, "real", "x")), workspace, workspace))
 }
 
 func TestCanonicalizePathFollowsLinkedDirectory(t *testing.T) {

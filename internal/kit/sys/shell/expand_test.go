@@ -3,9 +3,11 @@ package shell
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	envkit "github.com/PHPCraftdream/rush/internal/kit/sys/env"
 	"github.com/stretchr/testify/require"
 )
 
@@ -424,4 +426,34 @@ func TestSanitizeStderr(t *testing.T) {
 		got := sanitizeStderr([]byte(strings.Repeat("x", maxInnerStderrBytes*2)))
 		require.Len(t, got, maxInnerStderrBytes)
 	})
+}
+
+// A $(...) substitution runs programs: the resolver overlay carries repo
+// .env values for $VAR expansion, but those values must not leak into the
+// substitution's own children — only explicitly named variables do.
+func TestExpandValueCmdSubstWithholdsDotenv(t *testing.T) {
+	const adopted, mine = "DOTENV_SHELL_ADOPTED", "DOTENV_SHELL_MINE"
+	t.Setenv(mine, "yes")
+	path := filepath.Join(t.TempDir(), ".env")
+	require.NoError(t, os.WriteFile(path, []byte(adopted+"=from-file\n"), 0o600))
+	require.Empty(t, envkit.LoadDotenv(path))
+	env := envkit.New().Env()
+	require.Contains(t, env, adopted+"=from-file")
+
+	ctx := context.Background()
+
+	// $VAR expansion still sees the file: the lookup overlay works.
+	got, err := ExpandValue(ctx, "${"+adopted+"}", env)
+	require.NoError(t, err)
+	require.Equal(t, "from-file", got)
+
+	// ...but a child of $(...) inherits none of it.
+	got, err = ExpandValue(ctx, "$(echo ${"+adopted+"})", env)
+	require.NoError(t, err)
+	require.Equal(t, "", got)
+
+	// Variables of the real environment are not withheld.
+	got, err = ExpandValue(ctx, "$(echo ${"+mine+"})", env)
+	require.NoError(t, err)
+	require.Equal(t, "yes", got)
 }

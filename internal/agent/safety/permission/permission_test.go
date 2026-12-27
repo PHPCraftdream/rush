@@ -2,17 +2,26 @@ package permission
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
+	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// newTestService creates a permission service backed by a real temp-dir
+func TestMain(m *testing.M) {
+	testguard.Main(m)
+}
+
 // SQLite DB. Fork patch (concurrency): the in-memory grant cache was
 // removed and persistent-grant lookup now goes through the DB on every
 // Request, so tests need a non-nil *db.Queries to exercise the
@@ -655,4 +664,89 @@ func TestGrantPersistent_ConcurrentDifferentSessions_NoCrossContamination(t *tes
 	}
 	wg.Wait()
 	assert.False(t, resultB, "session-B's path must not have been persisted by session-A's GrantPersistent")
+}
+
+func TestProtectedWriteGlobalDataAndConfig(t *testing.T) {
+	root := t.TempDir()
+	dataDir := t.TempDir()
+	configDir := t.TempDir()
+	require.NotEqual(t, dataDir, configDir)
+	t.Setenv("RUSH_GLOBAL_DATA", dataDir)
+	t.Setenv("RUSH_GLOBAL_CONFIG", configDir)
+
+	for _, path := range []string{
+		filepath.Join(dataDir, "arbitrary-data-file"),
+		filepath.Join(configDir, "arbitrary-config-file"),
+	} {
+		deny, ask := ProtectedWrite(root, path)
+		assert.True(t, deny, "write to global directory child must be denied: %s", path)
+		assert.False(t, ask, "denied writes must not ask: %s", path)
+	}
+
+	apiTokens := filepath.Join(dataDir, "api-tokens.ktav")
+	require.NoError(t, os.WriteFile(apiTokens, []byte("secret"), 0o600))
+	alias := filepath.Join(root, "api-tokens-alias")
+	if err := os.Link(apiTokens, alias); err != nil {
+		t.Skipf("hard links unsupported: %v", err)
+	}
+	deny, ask := ProtectedWrite(root, alias)
+	assert.True(t, deny, "hard-link alias to global API tokens must be denied")
+	assert.False(t, ask, "denied hard-link writes must not ask")
+
+	gitDir := filepath.Join(root, ".git")
+	require.NoError(t, os.MkdirAll(gitDir, 0o700))
+	gitLink := filepath.Join(root, "git-link")
+	if err := os.Symlink(gitDir, gitLink); err != nil {
+		t.Skipf("directory symlinks unsupported: %v", err)
+	}
+	deny, ask = ProtectedWrite(root, filepath.Join(gitLink, "missing-leaf"))
+	assert.True(t, deny, "symlink into .git missing leaf must be denied")
+	assert.False(t, ask, "denied .git symlink writes must not ask")
+}
+
+// uncLink makes link point at another host without opening it: os.Symlink
+// would stat the target.
+func uncLink(t *testing.T, link, file string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		t.Skip("UNC paths are Windows-specific")
+	}
+	target := `\\rush-test.invalid\share\` + file
+	if out, err := platform.Command(t.Context(), "cmd", "/c", "mklink", link, target).CombinedOutput(); err != nil {
+		t.Skipf("skipping: symlink creation unavailable: %s", out)
+	}
+}
+
+func TestProtectedWriteNeverOpensNetworkLinkedGlobalConfig(t *testing.T) {
+	t.Setenv("RUSH_GLOBAL_DATA", t.TempDir())
+	t.Setenv("RUSH_GLOBAL_CONFIG", t.TempDir())
+	link := datadir.GlobalConfig()
+	require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o700))
+	uncLink(t, link, "rush.json")
+	root := t.TempDir()
+	notes := filepath.Join(root, "notes.txt")
+	require.NoError(t, os.WriteFile(notes, []byte("x"), 0o600))
+	var opened []string
+	statFile = func(path string) (os.FileInfo, error) {
+		opened = append(opened, path)
+		return os.Stat(path)
+	}
+	t.Cleanup(func() { statFile = os.Stat })
+
+	ProtectedWrite(root, "notes.txt")
+
+	require.Contains(t, opened, notes)
+	require.NotContains(t, opened, link)
+}
+
+// A config file linked to a differently named file on another host is still
+// the config file under its own name.
+func TestGuardConfigWriteKeepsTheNameOfANetworkLinkedConfig(t *testing.T) {
+	root := t.TempDir()
+	uncLink(t, filepath.Join(root, ".mcp.json"), "settings.txt")
+	svc := NewPermissionService(t.Context(), root, false, nil, nil, WithConfigFiles(func(string) bool { return false }))
+
+	err := svc.(ContextConfigWriteGuard).GuardConfigWriteContext(t.Context(), "sid", true, ".mcp.json", "call")
+
+	require.ErrorContains(t, err, "protected Rush config file")
 }

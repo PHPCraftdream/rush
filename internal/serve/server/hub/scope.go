@@ -84,6 +84,13 @@ var commandScopes = map[string]string{
 	"initialize_project":         "admin",  // Initializes workspace state.
 	"add_custom_provider":        "admin",  // Adds provider configuration.
 	"update_custom_provider":     "admin",  // Changes provider configuration.
+	wire.CmdQueueSnapshot:        "read",
+	wire.CmdQueueStatus:          "read",
+	wire.CmdQueueEnqueue:         "run",
+	wire.CmdQueueEdit:            "run",
+	wire.CmdQueueRemove:          "run",
+	wire.CmdQueueSend:            "run",
+	wire.CmdQueueRetry:           "run",
 }
 
 var (
@@ -104,6 +111,8 @@ var agentWorkCommands = map[string]bool{
 	"batch_add": true, "batch_answer": true, "batch_drain": true,
 	"update_todos": true, "set_system_prompt": true, "update_message_content": true,
 	"update_message_thinking": true, "update_message_part": true,
+	wire.CmdQueueEnqueue: true, wire.CmdQueueEdit: true, wire.CmdQueueRemove: true,
+	wire.CmdQueueSend: true, wire.CmdQueueRetry: true,
 }
 
 const deniedPermissionMode = "forbidden: token permission mode does not allow agent work over WebSocket"

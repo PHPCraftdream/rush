@@ -164,6 +164,9 @@ test("edit click on a collapsed card auto-expands and shows the edit form", asyn
   // partIndex addresses the exact reasoning part (the only part of this message -> 0).
   const sent = { sessionID: "tca-sess", messageID: "tca-4", thinking: "Edited reasoning", partIndex: 0 };
   expect(cmd.payload).toEqual(sent);
+  await sendMockWSMessage(page, { type: "error", id: cmd.id, error: "Thinking refused" });
+  await expect(textarea).toHaveValue("Edited reasoning");
+  await expect(page.getByTestId("thinking-card").getByRole("alert")).toHaveText("Thinking refused");
 });
 
 test("control: delete and edit still work from an already-expanded card", async ({ page }) => {

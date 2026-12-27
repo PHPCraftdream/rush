@@ -8,6 +8,121 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: a `git` call without a subcommand, such as a worktree hook running `git --version`, no longer fails.
+
+- Fixed: approved project provider shells and ordinary provider requests recheck project consent against the captured config, so a consent rejection takes effect without waiting for a reload.
+
+- Security: project-command approvals now have a per-project revision; startup/reload refuses to publish a config built against approvals that changed or cannot be verified.
+
+- Changed: a direct `--role reviewer` run on API-backed (native provider) models can now ask the operator a question (`ask_question`); the automatic reviewer pass still cannot. CLI-model bridges are out of scope and unchanged.
+
+- Fixed: `rush ps` gives heartbeat and settings reads a shared one-second budget per refresh. It keeps rows already read and reports omissions in text and JSON under one shared 3-second frame deadline, and the row cap applies only after visibility and model-filter eligibility, so eligible entries are preferred over hidden ones. Command journaling is best-effort if the audit log is slow.
+
+- Fixed: the CLI tool bridge accepts requests up to its 16 MiB cap; the MCP library cut them at 4 MiB.
+
+- Added: schema and protocol groundwork for the planned durable web run queue (additive `web_queue_*` tables, wire command/event constants, and auth classification entries). The queue remains inactive — no queries, handlers, or behavior change in this step.
+
+- Fixed: Rush retains a short size-and-checksum summary of local CLI tool arguments and results larger than 256 KiB instead of keeping the full values for loop detection. Size alone never stops or retries the turn.
+
+- CLI models: the installed `/rush` guidance and the prompt of a CLI model no longer advise Rush-internal tools those models do not have.
+
+- Fixed: canceling a tree's last wake schedule retires its pending retry, so a later failure is logged as a new failure instead of being silently coalesced.
+
+- Web: Warn before reloading or closing a tab with queued messages or offline sends.
+
+- Web: The queue drawer warns that queued messages live only in this tab when the connection drops or a queued send fails.
+
+- Security: write scopes for a per-call virtual disk are compiled without touching the host file system, and the host git-tree guard is skipped for such runs.
+
+- Security: checking whether a write targets a config file no longer follows a link to another host before the write is authorized, and a config file linked to such a place stays protected under its own name.
+
+- Web: assistant thinking, intermediate text and summary edit drafts now reopen with their text and save status after remounts.
+
+- Fixed: final answers no longer wait for batch executions from other sessions.
+
+- Fixed: the `agent` tool works with a custom role; a role that cannot be resolved is reported to the model instead of ending the run.
+
+- Fixed: asking the `agent` tool for a built-in role that has no model slot (for example `reviewer`) returns a tool error instead of ending the run.
+
+- Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
+
+- Changed: with settings protection active, a locked reload now defers direct user/project edits to the entire options block (e.g. `disabled_tools`, `disable_auto_summarize`) until restart, alongside providers and MCP servers; behavior without a lock is unchanged.
+
+- Changed: Child processes no longer inherit repository `.env` values (an empty inheritance allow list, including CLI provider models, the shell, `rg`/`git`, hooks and MCP servers), and provider catalog downloads are opt-in via `RUSH_PROVIDER_NETWORK_UPDATE=1`. Rush pins built-in provider connection settings. Rush shows nonsecret MCP settings in `rush trust`, and masks secrets in MCP diagnostics.
+
+- Fixed: rush queue list bounds JSON prompts to 200-byte previews, marks truncated prompts, and reports when more than 100 matching tasks exist.
+
+- Fixed: final answers no longer wait for other sessions’ CLI streams. Wake scheduling retries failed tree writes with a pause, skips expired loops, and preserves reminders that look like `await_tasks` messages.
+
+- Fixed: `lock_wrap` captured output is now bounded, including on a timed-out wait, so a runaway command can no longer flood the result.
+
+- Changed: the CLI tool bridge bounds request bodies before decoding, WebSocket queues are capped, and subprocess output capture is bounded.
+
+- Fixed: oversized MCP tool text and media are saved to artifacts instead of being inlined into the conversation.
+
+- Fixed: git paths with quoted spaces or non-ASCII characters are decoded in `changed_files` and the reviewer diff block, and files the run left untracked now appear in the reviewer diff, still bounded by the path and size caps.
+
+- Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
+
+
+- Fixed: `changed_files` lists only the untracked files the run created, changed or removed, one by one, including those inside untracked directories; untouched ones are no longer reported as added.
+
+- Config: under a settings lock a direct edit of `options.network` no longer applies on reload; `"debug": false` in the workspace settings no longer overrides `--debug`, and project skill paths are no longer listed twice.
+
+- CLI models: held sub-agent question notices tell CLI models to relay the question to the person and end their turn; models with the answer tool retain existing guidance.
+
+- Security: npm releases now require completed CI checks, build without shared caches, verify pnpm integrity and publish in a separate job.
+
+- CLI: `rush run` ignores an open, zero-byte stdin pipe after 3 seconds when args or `--prompt-file` provide a prompt, warning on stderr and in envelope warnings; without a prompt it exits 1. After input starts, it reads through EOF within `--timeout` or the default total cap. Loop-detector warnings are non-fatal. Session fork prints its ID; watch succeeds regardless of failure, `rush wait` reports status, kill refuses ambiguous lock names, and sessions list shows ended-session errors.
+
+- Fixed: File edits preserve symbolic links and mixed line endings. Reads through Windows junctions outside the workspace now require permission.
+
+- Security: File tools protect sensitive files and enforce scope across equivalent path spellings. Git inspections disable repository hooks and file monitors.
+
+- CLI bridge: tool calls handled by the local CLI bridge (not CLI-native tools) now cap each call's arguments at a fixed 256 KiB.
+
+- Hooks: `PreToolUse` now covers CLI bridge tools, including external MCP calls; hook denials block dispatch, ambiguous JSON fields are refused before hooks, and CLI `Read`/`Grep`/`Glob` output is bounded.
+
+- Fixed: Links in chat replies no longer replace the app. Failed sends and edits keep your work, readable files survive a mixed batch, and session errors stay visible until dismissed. Enter no longer submits during IME composition.
+
+- Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
+
+- Security: a `PreToolUse` deny hook could be bypassed with a repeated or differently cased JSON key; such tool input is now refused.
+
+- Removed: dead coordinator setters, unused SQL queries and the never-initialised telemetry package; the always-empty `x-rush-id` request header is gone.
+
+- Security: the project consent screen matches config key names the way the JSON decoder does, so a spelling such as `hookſ` or `argſ` no longer runs a project's commands without `rush trust`.
+
+- Security: the built-in search runs `rg` with `--no-config`, and a repository `.env` can no longer set `RIPGREP_CONFIG_PATH`, which could make `rg` start a program.
+
+- Security: on Windows a CLI provider installed as a `.cmd`/`.bat` shim always gets the prompt on stdin, so `cmd.exe` no longer expands or runs parts of it; MCP tool names and the stored qwen/gemini MCP ID are sanitised before they reach a command line.
+
+- Fixed: editing, writing or downloading over an existing file keeps its permission bits, and new files respect the umask.
+
+- Security: values from the downloaded provider catalog can no longer run shell commands; only environment variable references are expanded. Values in your own configuration keep full shell expansion.
+
+- Security: a wildcard in place of a symlink's or junction's name no longer lets the CLI bridge's `Glob` list files outside the directory it asked permission for, and the built-in `bash` tool's question names the resolved working directory.
+
+- CLI models: the cost of a `claude` run that ends in an error is counted, so `--max-cost` no longer undercounts after failed turns, titles and summaries.
+
+- Fixed: `sessions why` and `sessions last` read the session database without writing it: they no longer create or migrate it or leave `-wal`/`-shm` files.
+
+- Web: a sitter tick that comes before the session list has loaded no longer erases the saved sitter.
+
+- Security: an API run in `ask` mode is no longer auto-approved on a session the web UI has used, and skip-permissions no longer overrides `ask`. With several live runs on one session the strictest permission mode applies, and a run that fails to start no longer erases an earlier run's mode.
+
+- Added: `rush trust --revoke` takes back your consent for the current project's commands, which are then withheld until the next `rush trust`. Under a settings lock it needs the password; a running rush process keeps what it loaded until restart.
+
+- CLI models: the cost `claude` reports for a turn is added to the session, so `--max-cost` accumulates across turns (a resumed CLI session's earlier spend is not charged twice), and `claude` stopping on its own spend cap is now rush's max-cost stop. For `codex`, `gemini` and `qwen` rush warns once that `--max-cost` is not enforced.
+
+- Security: a stdio MCP server's stderr in a connection error no longer shows secrets from the server's `env`, arguments or substituted values.
+
+- Security: the CLI bridge's `Glob`, `Grep` and `Bash` permission questions name the real target behind a symlink or junction that leaves the workspace.
+
+- Fixed: `sessions list` and `sessions status` no longer create `-wal`/`-shm` files beside a cleanly closed session database.
+
+- Web: the sitter is saved per session, so a reload restores a tab's own sitter and turning it off no longer erases another session's.
+
 - Added the opt-in `options.store.layout: "per_tree"`: each new session tree keeps its data in its own database under `trees/` in the data directory; existing sessions stay in the shared store. It cannot be undone for a data directory: once the first tree holds data, older rush builds can no longer open it. Lists and `rush run --continue` read per-tree summaries from the tree registry; `rush sessions reindex` rebuilds them after a power failure or a manual copy of the data directory. See `docs/session-operations.md`. Stop every rush process using the data directory before the first tree is created: a process already running does not check the barrier again.
 
 - CLI models: a CLI model that orchestrates now has rush's own `agent` tool and only the built-in tools its turn holds; `claude` loses its own `Task` and `Agent` when `agent` is offered, and the CLIs' MCP tool-call limits are raised.

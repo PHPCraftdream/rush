@@ -9,6 +9,7 @@ import { CopyButton } from "../controls/CopyButton";
 import { EditForm } from "../../../shared/edit/EditForm";
 import { EffortBadge } from "../badges/EffortBadge";
 import { watchCollapseAllSignal } from "../../../shared/watchCollapseAllSignal";
+import { editDrafts } from "../../../shared/edit/editDrafts";
 
 /** Props of the thinking card. */
 interface IThinkingPartProps {
@@ -18,6 +19,7 @@ interface IThinkingPartProps {
   done: boolean;
   model?: string;
   effort?: string;
+  sessionID?: string;
 }
 
 /** Local state of the thinking card: owns its own edit/delete state. */
@@ -32,7 +34,16 @@ interface IThinkingPartState {
 
 /** Collapsible reasoning card; streaming reasoning renders fully with no toggle. */
 export class ThinkingPart extends AntiHookComponent<IThinkingPartProps, IThinkingPartState> {
-  public state: IThinkingPartState = { editing: false, confirmDelete: false, open: false };
+  public state: IThinkingPartState = (() => {
+    const draft = editDrafts.get(this.draftKey());
+    const editing = Boolean(draft);
+    return { editing, confirmDelete: false, open: editing };
+  })();
+
+  /** Builds the stable draft key for this message part. */
+  private draftKey(): string {
+    return editDrafts.partKey(this.props.sessionID ?? "", this.props.messageID, this.props.thinking);
+  }
 
   /** Subscribes to the global "Collapse all" signal. */
   protected useEffects(): void {
@@ -117,10 +128,9 @@ export class ThinkingPart extends AntiHookComponent<IThinkingPartProps, IThinkin
    * @param text - the edited text
    */
   @bind
-  protected handleSave(text: string): void {
+  protected async handleSave(text: string): Promise<void> {
     const { thinking, messageID, partIndex } = this.props;
-    if (text && text !== thinking) updateMessageThinking(messageID, text, partIndex);
-    this.setState({ editing: false });
+    if (text && text !== thinking) await updateMessageThinking(messageID, text, partIndex);
   }
 
   /** Deletes the part and closes the confirmation. */
@@ -212,6 +222,7 @@ export class ThinkingPart extends AntiHookComponent<IThinkingPartProps, IThinkin
               className="w-full bg-base-subtle border border-accent/40 text-text-muted rounded-lg px-4 py-3 text-[14px] font-mono leading-relaxed resize-none outline-none focus:border-accent"
               onSave={this.handleSave}
               onCancel={this.closeEdit}
+              draftKey={this.draftKey()}
             />
           </div>
         ) : open ? (

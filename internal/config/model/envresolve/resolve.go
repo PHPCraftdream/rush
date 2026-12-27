@@ -115,6 +115,97 @@ type Expander func(ctx context.Context, value string, env []string) (string, err
 // ShellResolverOption customizes shell variable resolver construction.
 type ShellResolverOption func(*shellVariableResolver)
 
+// ErrAdmissionDenied marks an error produced by an admission check
+// (WithAdmissionCheck) as terminal for the whole resolution flow: callers
+// that otherwise tolerate per-value resolution failures (optional
+// model-catalog lookups, per-provider skip paths) must propagate it instead
+// of swallowing it. Admission check authors wrap their concrete denial —
+// e.g. a ProjectConsentError — with this sentinel so errors.Is finds both.
+var ErrAdmissionDenied = errors.New("admission denied before shell expansion")
+
+// AdmissionCheck runs immediately before each shell expansion of a scoped
+// view (WithFieldScope) built on a resolver carrying this check. scope names
+// the originating config field (provider id + field key); scope.Provider ==
+// "" (plain, unscoped resolution) is never gated — global/unattributed
+// expansions stay exempt. A non-nil return aborts that expansion; wrapping
+// the error with ErrAdmissionDenied marks it terminal for tolerant callers
+// (see AdmissionDenied). The check must be short and never cached: it is the
+// use-time consent gate, evaluated fresh on every expansion.
+type AdmissionCheck func(ctx context.Context, scope FieldScope) error
+
+// FieldScope identifies the originating config field of one expansion.
+// Provider "" means unscoped: the expansion is not gated.
+type FieldScope struct {
+	Provider string
+	Field    string
+}
+
+// WithFieldScope returns a cheap per-field view of resolver that tags each
+// expansion with providerID/field for the admission gate. The view shares
+// the concrete resolver's env, expander, bound context and admission option —
+// it is not a replacement resolver, and rebasing the BASE resolver (e.g. for
+// a RUSH_ env overlay) keeps the gate; views are rebuilt from the rebased
+// base at each call site. Non-shell resolvers are returned unchanged.
+func WithFieldScope(resolver VariableResolver, providerID, field string) VariableResolver {
+	r, ok := resolver.(*shellVariableResolver)
+	if !ok || r == nil {
+		return resolver
+	}
+	return scopedResolver{r: r, scope: FieldScope{Provider: providerID, Field: field}}
+}
+
+type scopedResolver struct {
+	r     *shellVariableResolver
+	scope FieldScope
+}
+
+func (s scopedResolver) ResolveValue(value string) (string, error) {
+	return s.r.resolveValue(s.r.ctx, s.scope, value)
+}
+
+func (s scopedResolver) ResolveValueContext(ctx context.Context, value string) (string, error) {
+	if ctx == nil {
+		ctx = s.r.ctx
+	}
+	return s.r.resolveValue(ctx, s.scope, value)
+}
+
+// WithAdmissionCheck installs check as the expansion-time admission gate of
+// the resolver. The option is carried by RebaseShellResolverEnv together with
+// the expander and the base context, so a RUSH_ env rebasing cannot produce an
+// unguarded resolver. A nil check installs nothing.
+func WithAdmissionCheck(check AdmissionCheck) ShellResolverOption {
+	return func(r *shellVariableResolver) {
+		if check != nil {
+			r.admission = check
+		}
+	}
+}
+
+// ShellResolverAdmission returns the admission check configured on resolver
+// and whether resolver is this package's shell resolver at all: ok is false
+// for any other implementation (including nil), and the caller must not
+// assume preservation for those — a RUSH_ env rebasing cannot inspect a
+// foreign resolver, so the rebase fallback fails closed on them instead of
+// building an unguarded one.
+func ShellResolverAdmission(resolver VariableResolver) (AdmissionCheck, bool) {
+	r, ok := resolver.(*shellVariableResolver)
+	if !ok || r == nil {
+		return nil, false
+	}
+	return r.admission, true
+}
+
+// AdmissionDenied reports err when it carries ErrAdmissionDenied, so callers
+// that swallow ordinary resolution errors can still propagate a terminal
+// admission denial (fail closed).
+func AdmissionDenied(err error) error {
+	if err != nil && errors.Is(err, ErrAdmissionDenied) {
+		return err
+	}
+	return nil
+}
+
 // WithExpander overrides the expansion function used by the resolver.
 // Primarily intended for tests; production callers should not need this.
 func WithExpander(e Expander) ShellResolverOption {
@@ -146,9 +237,10 @@ func WithContext(ctx context.Context) ShellResolverOption {
 }
 
 type shellVariableResolver struct {
-	env    env.Env
-	expand Expander
-	ctx    context.Context
+	env       env.Env
+	expand    Expander
+	ctx       context.Context
+	admission AdmissionCheck
 }
 
 // NewShellVariableResolver returns a VariableResolver that delegates to
@@ -184,7 +276,7 @@ func NewShellVariableResolver(e env.Env, opts ...ShellResolverOption) VariableRe
 // strict mode is available via shell.NoUnset for callers that want the
 // old nounset-on behaviour back.
 func (r *shellVariableResolver) ResolveValue(value string) (string, error) {
-	return r.resolveValue(r.ctx, value)
+	return r.resolveValue(r.ctx, FieldScope{}, value)
 }
 
 // ResolveValueContext resolves one value using the caller's operation
@@ -193,10 +285,10 @@ func (r *shellVariableResolver) ResolveValueContext(ctx context.Context, value s
 	if ctx == nil {
 		ctx = r.ctx
 	}
-	return r.resolveValue(ctx, value)
+	return r.resolveValue(ctx, FieldScope{}, value)
 }
 
-func (r *shellVariableResolver) resolveValue(base context.Context, value string) (string, error) {
+func (r *shellVariableResolver) resolveValue(base context.Context, scope FieldScope, value string) (string, error) {
 	// Preserve the historical backward-compat contract: a lone "$" is a
 	// malformed config value, not a legal literal. The underlying shell
 	// parser would accept it as a literal; we reject it here so existing
@@ -210,6 +302,19 @@ func (r *shellVariableResolver) resolveValue(base context.Context, value string)
 	}
 	ctx, cancel := context.WithTimeout(base, resolveTimeout)
 	defer cancel()
+
+	// Use-time admission runs here — immediately before each expansion and
+	// never as a one-time pre-configure hook — for every scoped resolution
+	// with no content predicate: the template grammar decides what launches
+	// a shell (command substitution has more spellings than a single "$"
+	// scan can enumerate), so gating the resolution itself is bypass-proof.
+	// Unscoped resolutions (scope.Provider == "") are never gated. The
+	// denial is terminal: tolerant callers detect it via AdmissionDenied.
+	if r.admission != nil && scope.Provider != "" {
+		if err := r.admission(ctx, scope); err != nil {
+			return "", sanitizeResolveError(value, fmt.Errorf("%w: %w", ErrAdmissionDenied, err))
+		}
+	}
 
 	out, err := r.expand(ctx, value, r.env.Env())
 	if err != nil {
@@ -291,11 +396,13 @@ func scrubErrorMessage(s string) string {
 // the expander override and bound base context of resolver when resolver is
 // this package's shell resolver; it returns nil for any other resolver
 // implementation. load_providers.go uses it to swap the env overlay on an
-// existing resolver without reaching into the unexported concrete type.
+// existing resolver without reaching into the unexported concrete type. The
+// admission check (WithAdmissionCheck) travels with the expander and the
+// context: a rebased resolver must never lose its consent gate.
 func RebaseShellResolverEnv(resolver VariableResolver, e env.Env) VariableResolver {
 	r, ok := resolver.(*shellVariableResolver)
 	if !ok {
 		return nil
 	}
-	return NewShellVariableResolver(e, WithExpander(r.expand), WithContext(r.ctx))
+	return NewShellVariableResolver(e, WithExpander(r.expand), WithContext(r.ctx), WithAdmissionCheck(r.admission))
 }

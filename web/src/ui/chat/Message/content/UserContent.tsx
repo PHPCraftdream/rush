@@ -3,6 +3,7 @@
 import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { Message as Msg, ContentPart } from "../../../../domain/types";
 import { EditForm } from "../../../shared/edit/EditForm";
+import { editDrafts } from "../../../shared/edit/editDrafts";
 import { Part } from "../message/Part";
 import { extractText } from "./extractText";
 
@@ -10,7 +11,7 @@ import { extractText } from "./extractText";
 interface IUserContentProps {
   message: Msg;
   editing: boolean;
-  onSaveEdit: (text: string) => void;
+  onSaveEdit: (text: string) => Promise<void>;
   onCancelEdit: () => void;
 }
 
@@ -50,6 +51,7 @@ export class UserContent extends AntiHookComponent<IUserContentProps> {
           className="msg-bubble-user-edit text-[18px] min-w-[300px]"
           onSave={onSaveEdit}
           onCancel={onCancelEdit}
+          draftKey={editDrafts.key(message.SessionID, message.ID, "content")}
         />
       );
     }

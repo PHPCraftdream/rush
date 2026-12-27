@@ -438,16 +438,10 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 	// R1-1 (P0): build this run's IMMUTABLE per-call execution context
 	// and attach it to the run's context. Everything below that used to
 	// pin per-invocation settings onto SHARED coordinator/permission
-	// state — SetActiveModelRole, SetAgentTimeoutOptions, SetRunLimits,
-	// SetAllowPeakHours, the published-config DisableSubAgents
-	// mutation, and the process-wide SetRunAllowlist — now travels in
-	// this one value instead. On one *App (web server, sdk.Client) two
-	// overlapping runs each carry their own policy: previously they
-	// raced for every one of those shared fields, and a run could
-	// execute under another run's role, caps, bypass, allowlist or
-	// stripped toolset. The coordinator's Set* methods remain the
-	// fallback path for legacy (non-ExecuteRun) callers and are
-	// deliberately untouched.
+	// state (role, timeouts, caps, peak-hours bypass, the published-config
+	// DisableSubAgents mutation, the process-wide SetRunAllowlist) travels
+	// in this one value instead. On one *App (web server, sdk.Client) two
+	// overlapping runs each carry their own policy.
 	//
 	// Attached before session resolution on purpose: the coordinator's
 	// per-call toolset build (resolveSessionModels -> buildTools) reads
@@ -486,6 +480,8 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		MaxTokens:         overrides.MaxTokens,
 		AllowPeakHours:    overrides.AllowPeakHours,
 		DisableSubAgents:  overrides.DisableSubAgents,
+		// Set only for the fresh-session review turn rush starts itself.
+		AutomaticReviewerPass: overrides.AutomaticReviewerPass,
 		// Supervision (design doc §7): per-run opt-out/retune, `rush run
 		// --no-supervision`/`--supervision-interval`. Zero-value overrides
 		// (false/0) mean "no override", identically to every other field
@@ -674,9 +670,10 @@ func buildReviewerPassTurn(env RunEnv, ctx context.Context, primary *agent.CallO
 }
 
 // reviewerCallOptions is the review turn's CallOptions: every field of the
-// caller's primary options carries over except ModelRole and DisableSubAgents,
-// overridden on purpose (TestReviewerCallOptionsCarryEveryPrimaryField keeps a
-// future field from being forgotten).
+// caller's primary options carries over except ModelRole, DisableSubAgents and
+// AutomaticReviewerPass, overridden on purpose
+// (TestReviewerCallOptionsCarryEveryPrimaryField keeps a future field from
+// being forgotten).
 func reviewerCallOptions(primary *agent.CallOptions) *agent.CallOptions {
 	opts := &agent.CallOptions{
 		ModelRole:                   config.SelectedModelTypeReviewer,
@@ -718,7 +715,8 @@ func reviewerCallOptions(primary *agent.CallOptions) *agent.CallOptions {
 		// R12-H2b §2.4: a reviewer follow-up keeps the invocation's
 		// trusted binding identity (and its requirement envelope) so its
 		// work never falls back to OS disk.
-		Requirement: primary.Requirement,
+		Requirement:           primary.Requirement,
+		AutomaticReviewerPass: true,
 	}
 	opts.BorrowDiskBindingFrom(primary)
 	// R12-H2a round 2: the review turn owns its OWN build-resource scope

@@ -304,3 +304,49 @@ func TestCatwalkSync_GetCacheOnlyFallsBackToEmbedded(t *testing.T) {
 	_, statErr := os.Stat(path)
 	require.True(t, os.IsNotExist(statErr), "cache file must not be created in cache-only mode")
 }
+
+// TestProviderNetworkUpdatePolicy pins the RUSH_PROVIDER_NETWORK_UPDATE
+// contract: unset or unparseable is off, "1"/"true" is on, "0"/"false"
+// is off. Network update is opt-in only.
+func TestProviderNetworkUpdatePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		val  string
+		want bool
+	}{{"", false}, {"0", false}, {"false", false}, {"no", false}, {"garbage", false}, {"1", true}, {"true", true}} {
+		if tc.val == "" {
+			require.NoError(t, os.Unsetenv("RUSH_PROVIDER_NETWORK_UPDATE"))
+		} else {
+			t.Setenv("RUSH_PROVIDER_NETWORK_UPDATE", tc.val)
+		}
+		require.Equal(t, tc.want, providerNetworkUpdate(), tc.val)
+	}
+}
+
+// TestCatwalkSync_GetOfflineServesCache proves the offline default
+// (network update off, no opt-in) still serves a manually downloaded
+// cache from disk without calling the network client or rewriting it.
+func TestCatwalkSync_GetOfflineServesCache(t *testing.T) {
+	path := t.TempDir() + "/providers.json"
+	cached := []catwalk.Provider{{Name: "Cached Provider", ID: "cached"}}
+	data, err := json.Marshal(cached)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+
+	infoBefore, err := os.Stat(path)
+	require.NoError(t, err)
+
+	syncer := &catwalkSync{}
+	client := &mockCatwalkClient{providers: []catwalk.Provider{{Name: "should-not-be-fetched"}}}
+	syncer.Init(client, path, false)
+
+	providers, err := syncer.Get(t.Context())
+	require.NoError(t, err)
+	require.Len(t, providers, 1)
+	require.Equal(t, "Cached Provider", providers[0].Name, "offline mode must serve the on-disk cache")
+	require.Equal(t, 0, client.callCount, "network client must not be called offline")
+
+	infoAfter, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, infoBefore.ModTime(), infoAfter.ModTime(), "cache file must not be rewritten offline")
+	require.Equal(t, infoBefore.Size(), infoAfter.Size(), "cache file size must not change offline")
+}

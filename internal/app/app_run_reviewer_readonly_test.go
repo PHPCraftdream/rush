@@ -48,6 +48,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -98,6 +99,37 @@ func TestReviewerPass_WireOffersOnlyReadTools(t *testing.T) {
 		assert.Contains(t, reviewerSet, "view")
 	}
 	assert.Contains(t, sets[0], "bash", "control: the primary smart turn keeps bash")
+	assert.Contains(t, sets[0], "ask_question", "control: the primary smart turn offers ask_question")
+}
+
+func TestReviewerPass_DirectReviewerRoleWireKeepsAskQuestion(t *testing.T) {
+	h := newReviewerPassAppOpts(t, reviewerPassAppOpts{withReviewer: true})
+	sess := createModelOverrideSession(t, h.app, "reviewer-direct-question")
+
+	overrides := RunOverrides{
+		ModelRole:  config.SelectedModelTypeReviewer,
+		SmartModel: "openaicompat/" + reviewerPassReviewerModel,
+	}
+	result, err := runReviewerPassExecuteRun(t, h, sess.ID, overrides)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	models := h.requestedModels()
+	require.Equal(t, []string{reviewerPassReviewerModel}, models,
+		"the run must resolve the configured reviewer model")
+
+	sets := h.requestedToolSets()
+	require.Len(t, sets, 1)
+	assert.Contains(t, sets[0], "ask_question",
+		"the direct reviewer call must be offered ask_question")
+	// batch_run and batch_add only reach the tools listed here.
+	allowed := map[string]bool{"ask_question": true, "batch_run": true, "batch_add": true}
+	for _, name := range agent.ReviewerReadOnlyToolNames() {
+		allowed[name] = true
+	}
+	for _, name := range sets[0] {
+		assert.True(t, allowed[name], "direct reviewer call must stay read-only apart from ask_question, got %q", name)
+	}
 }
 
 // TestReviewerPass_ReadToolRunsWriteDoesNot (T5) is the behavioural proof.

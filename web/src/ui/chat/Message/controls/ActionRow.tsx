@@ -18,6 +18,7 @@ import { ToolCallBlock } from "../tools/ToolCallBlock";
 import { ToolResultBlock } from "../tools/ToolResultBlock";
 import { watchExpandToolCallSignal } from "../../../shared/watchExpandToolCallSignal";
 import { isPendingJob } from "../../../../domain/text/asyncJobMetadata";
+import { editDrafts } from "../../../shared/edit/editDrafts";
 
 /** A tool call row: the call and/or its paired result. */
 export interface ToolActionItem {
@@ -57,6 +58,7 @@ interface IActionRowProps {
   suppressAutoCurrent: boolean;
   model?: string;
   effort?: string;
+  sessionID?: string;
 }
 
 /** Local state of an accordion row. */
@@ -81,7 +83,16 @@ const toolCallIDOf = (item: ActionItem): string | undefined =>
 
 /** One accordion row: a tool call/result pair, or a thinking part. */
 export class ActionRow extends AntiHookComponent<IActionRowProps, IActionRowState> {
-  public state: IActionRowState = { override: undefined, editingThinking: false, confirmDeleteThinking: false };
+  public state: IActionRowState = (() => {
+    const item = this.props.item;
+    const draft = item.kind === "thinking" ? editDrafts.get(this.draftKey(item)) : undefined;
+    return { override: draft ? true : undefined, editingThinking: Boolean(draft), confirmDeleteThinking: false };
+  })();
+
+  /** Builds the stable draft key for this thinking row. */
+  private draftKey(item: ThinkingActionItem): string {
+    return editDrafts.partKey(this.props.sessionID ?? "", item.messageID ?? "", item.text);
+  }
 
   /** Subscribes to jump-to-tool-call requests (task #1059) for this row's tool call. */
   protected useEffects(): void {
@@ -157,11 +168,10 @@ export class ActionRow extends AntiHookComponent<IActionRowProps, IActionRowStat
    * @param text - the edited text
    */
   @bind
-  protected saveThinking(text: string): void {
+  protected async saveThinking(text: string): Promise<void> {
     const { item } = this.props;
     if (item.kind !== "thinking") return;
-    updateMessagePart(item.messageID ?? "", item.partIndex ?? -1, text);
-    this.setState({ editingThinking: false });
+    if (text && text !== item.text) await updateMessagePart(item.messageID ?? "", item.partIndex ?? -1, text);
   }
 
   /** Leaves thinking edit mode without saving. */
@@ -248,6 +258,7 @@ export class ActionRow extends AntiHookComponent<IActionRowProps, IActionRowStat
                   className="w-full bg-base-subtle border border-accent/40 text-text-muted rounded-lg px-4 py-3 text-[14px] font-mono leading-relaxed resize-none outline-none focus:border-accent"
                   onSave={this.saveThinking}
                   onCancel={this.cancelEditThinking}
+                  draftKey={this.draftKey(item)}
                 />
               </div>
             ) : (

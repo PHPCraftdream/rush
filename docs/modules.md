@@ -23,6 +23,7 @@ Registry layout notes (verified this pass):
 `internal/kit/text/diff` | 1 | Unified diff generation | `GenerateDiff` | kit
 `internal/kit/text/diffdetect` | 1 | Detect unified-diff content in tool output | `Inspect`, `IsUnifiedDiff`, `Signal` | kit
 `internal/kit/text/ktavcodec` | 1 | KTAV lossless config/text codec (JSON <-> KTAV) | `Tree`, `DecodeKtav`, `EncodeKtav`, `ToJSON`, `ParseJSONLossless`, `ConvertJSONToKtav`, `Equivalent` | kit
+`internal/kit/text/secretmask` | 1 | Mask secrets of an MCP server configuration | `Value`, `URL`, `Args` | kit
 `internal/kit/fs` | 0 | Filesystem family: globbing, paths, locks, home dir | aggregates sub-packages below | kit
 `internal/kit/fs/fsext` | 7 | File utilities, gitignore-aware globbing, atomic writes | `GlobGitignoreAware`, `FastGlobWalker`, `AtomicWriteFile`, `Expand`, `PrettyPath` | kit
 `internal/kit/fs/filepathext` | 1 | Path join/abs helpers tolerant of mixed separators | `SmartJoin`, `SmartIsAbs` | kit
@@ -32,7 +33,6 @@ Registry layout notes (verified this pass):
 `internal/kit/sync` | 0 | Concurrency primitives family | aggregates sub-packages below | kit
 `internal/kit/sync/csync` | 6 | Generic concurrent collections (map/slice/queue/value) | `Map`, `Slice`, `LazySlice`, `KeyedQueue`, `Value`, `VersionedMap` + `New*` constructors | kit
 `internal/kit/sync/pubsub` | 2 | Generic typed pub/sub broker | `NewBroker`, `Broker`, `Subscriber`, `Payload` | kit
-`internal/kit/sync/event` | 4 | App lifecycle/telemetry event bus | `AppExited`, `AppInitialized`, `SessionCreated`, `PromptSent`, `PromptResponded`, `SessionDeleted` etc. | kit
 `internal/kit/sys` | 0 | OS/system integration family | aggregates sub-packages below | kit
 `internal/kit/sys/machinelock` | 7 | Cross-process single-instance machine lock with idle/progress liveness and per-platform process-tree sampling (Windows counters; Linux procfs `process_proc_linux.go`; macOS/Unix `ps` sampling `process_ps_*.go`, PR #599 split of the old `process_unix.go`) | `Acquire`, `Release`, `RunWithOptions`, `Options`, `ProcessAlive`, `ProcessTreeCPU`, `ProcessTreeCPUSample`, `Record`, `List`, `ForgetProcessTree` | kit
 `internal/kit/sys/platform` | 6 | Platform process launching (window hiding, job objects, source-tree guard) | `Command`, `HideConsoleWindow`, `AssignToNewJobObject`, `GuardSourceTreeRun`, `IsInSourceTree` | kit

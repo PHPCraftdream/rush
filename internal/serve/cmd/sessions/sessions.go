@@ -56,7 +56,7 @@ var (
 	sessionsListCmd   = sessscan.NewSessionsListCmd()
 	sessionsShowCmd   = sessview.NewSessionsShowCmd(cmdkit.SetupApp)
 	sessionsStatusCmd = sessstate.NewSessionsStatusCmd()
-	sessionsWhyCmd    = sessstate.NewSessionsWhyCmd(cmdkit.SetupApp)
+	sessionsWhyCmd    = sessstate.NewSessionsWhyCmd()
 	sessionsGcCmd     = sessclean.NewSessionsGcCmd(cmdkit.SetupApp)
 	sessionsCancelCmd = sesslive.NewSessionsCancelCmd()
 	sessionsJobsCmd   = sessscan.NewSessionsJobsCmd()

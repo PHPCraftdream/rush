@@ -4,11 +4,9 @@ package agent
 // (P1, atomic fail-fast session reservation).
 //
 // R1-1: ExecuteRun used to pin per-invocation settings onto SHARED
-// coordinator state (SetActiveModelRole/SetRunLimits/SetAllowPeakHours/
-// SetTimeoutOptions) and the shared runAllowlistGate; two overlapping
-// runs raced for every one of those fields. The per-call CallOptions
-// carried in the run's context must win over — and leave untouched — the
-// shared state, including under concurrent runs.
+// coordinator state and the shared runAllowlistGate; two overlapping runs
+// raced for every one of those fields. The per-call CallOptions carried in
+// the run's context govern that run only, including under concurrent runs.
 //
 // R1-4: mailbox.Submit is the single atomic check-and-set that grants
 // session ownership. A call with FailIfSessionBusy that loses the race
@@ -96,11 +94,10 @@ func newCallOptionsTestCoordinator(t *testing.T) (*coordinator, *callCaptureAgen
 	return coord, capture
 }
 
-// TestRunInternal_PerCallOptions_honorsOptionsAndLeavesSharedState pins
-// the precedence rules: a context-carrying run reads its policy from
-// CallOptions and never consumes the shared Set*-state; a context-less
-// run keeps the legacy read-and-reset behavior.
-func TestRunInternal_PerCallOptions_honorsOptionsAndLeavesSharedState(t *testing.T) {
+// TestRunInternal_PerCallOptions_GovernOnlyTheirRun pins the precedence
+// rules: a run reads its caps and bypass from its own CallOptions, and
+// nothing carries over to a later run.
+func TestRunInternal_PerCallOptions_GovernOnlyTheirRun(t *testing.T) {
 	coord, capture := newCallOptionsTestCoordinator(t)
 
 	sessA, err := coord.sessions.Create(t.Context(), "per-call-a")
@@ -127,63 +124,54 @@ func TestRunInternal_PerCallOptions_honorsOptionsAndLeavesSharedState(t *testing
 		snap := capture.snapshot()
 		require.Len(t, snap, 1)
 		call := snap[0]
-		assert.Equal(t, 1.5, call.MaxCost, "caps must come from CallOptions, not shared state")
+		assert.Equal(t, 1.5, call.MaxCost, "caps must come from CallOptions")
 		assert.Equal(t, int64(111), call.MaxTokens)
 		assert.True(t, call.FailIfSessionBusy, "fail-fast flag must travel onto the call")
 		require.NotNil(t, call.CallOptions)
 		assert.True(t, call.CallOptions.AllowPeakHours)
 	})
 
-	t.Run("per-call no-bypass refuses while shared flag stays untouched", func(t *testing.T) {
+	t.Run("per-call no-bypass refuses", func(t *testing.T) {
 		capture.reset()
-		// Arm the shared St: a per-call run must neither read nor
-		// consume it (the pre-fix code reset allowPeakHours on every read).
-		coord.SetAllowPeakHours(true)
-		coord.SetRunLimits(9, 9)
-
 		ctx := WithCallOptions(t.Context(), &CallOptions{AllowPeakHours: false})
 		_, err := coord.runInternal(ctx, sessB.ID, "B", pinnedB)
 		require.Error(t, err, "CallOptions{AllowPeakHours:false} must refuse inside the window")
 		assert.ErrorIs(t, err, errProviderPeakHours)
 		assert.Empty(t, capture.snapshot(), "agent must not be reached when the per-call gate refuses")
-
-		coord.runLimitsMu.Lock()
-		sharedPeak, sharedCost, sharedTokens := coord.allowPeakHours, coord.maxCost, coord.maxTokens
-		coord.runLimitsMu.Unlock()
-		assert.True(t, sharedPeak, "shared one-shot flag must NOT be consumed by a per-call run")
-		assert.Equal(t, 9.0, sharedCost, "shared caps must NOT be read into a per-call run")
-		assert.Equal(t, int64(9), sharedTokens)
 	})
 
-	t.Run("context-less run keeps the legacy shared read-and-reset path", func(t *testing.T) {
+	t.Run("bypass and caps do not carry over to the next run", func(t *testing.T) {
 		capture.reset()
-		coord.SetRunLimits(4.5, 44)
-		coord.SetAllowPeakHours(true)
+		ctx := WithCallOptions(t.Context(), &CallOptions{AllowPeakHours: true, MaxCost: 4.5, MaxTokens: 44})
 
-		res, err := coord.runInternal(t.Context(), sessB.ID, "legacy", pinnedB)
-		require.NoError(t, err, "legacy SetAllowPeakHours bypass must keep working")
+		res, err := coord.runInternal(ctx, sessB.ID, "capped", pinnedB)
+		require.NoError(t, err)
 		require.NotNil(t, res)
 
 		snap := capture.snapshot()
 		require.Len(t, snap, 1)
 		assert.Equal(t, 4.5, snap[0].MaxCost)
 		assert.Equal(t, int64(44), snap[0].MaxTokens)
-		assert.Nil(t, snap[0].CallOptions, "legacy runs carry no per-call options")
 
-		// One-shot semantics of the legacy path are preserved: consumed.
-		coord.runLimitsMu.Lock()
-		sharedPeak, sharedCost := coord.allowPeakHours, coord.maxCost
-		coord.runLimitsMu.Unlock()
-		assert.False(t, sharedPeak, "legacy bypass is one-shot")
-		assert.Zero(t, sharedCost, "legacy caps reset after use")
+		capture.reset()
+		_, err = coord.runInternal(t.Context(), sessB.ID, "plain", pinnedB)
+		require.ErrorIs(t, err, errProviderPeakHours, "the bypass is per call")
+		assert.Empty(t, capture.snapshot())
+
+		ctx = WithCallOptions(t.Context(), &CallOptions{AllowPeakHours: true})
+		_, err = coord.runInternal(ctx, sessB.ID, "uncapped", pinnedB)
+		require.NoError(t, err)
+		snap = capture.snapshot()
+		require.Len(t, snap, 1)
+		assert.Zero(t, snap[0].MaxCost, "caps are per call")
+		assert.Zero(t, snap[0].MaxTokens)
 	})
 }
 
 // TestRunInternal_PerCallOptions_ConcurrentIsolated hammers the actual
 // race shape: two simultaneous runInternal calls on ONE coordinator with
 // opposite per-call policies. Each call must be served exclusively by its
-// own options — under -race this also proves the shared Set*-state is no
-// longer part of the per-call read path.
+// own options.
 func TestRunInternal_PerCallOptions_ConcurrentIsolated(t *testing.T) {
 	coord, capture := newCallOptionsTestCoordinator(t)
 
@@ -252,8 +240,7 @@ func TestRunInternal_PerCallOptions_ConcurrentIsolated(t *testing.T) {
 }
 
 // TestWorkerSubAgentActiveForCall_ContextRoleWins pins the per-call model
-// role: a CallOptions-carrying context decides, the shared
-// activeModelRole field is only the fallback for context-less callers.
+// role: the CallOptions role decides; no role means smart.
 func TestWorkerSubAgentActiveForCall_ContextRoleWins(t *testing.T) {
 	env := testEnv(t)
 	coord := newRoleModelTestCoordinator(t, env, true) // worker configured
@@ -262,22 +249,18 @@ func TestWorkerSubAgentActiveForCall_ContextRoleWins(t *testing.T) {
 	ctxSmart := WithCallOptions(t.Context(), &CallOptions{ModelRole: config.SelectedModelTypeSmart})
 	ctxFast := WithCallOptions(t.Context(), &CallOptions{ModelRole: config.SelectedModelTypeFast})
 
-	// Shared field says "fast"; the per-call context says "smart" and must win.
-	coord.SetActiveModelRole(config.SelectedModelTypeFast)
 	assert.True(t, coord.workerSubAgentActiveForCall(ctxSmart, cfg),
-		"per-call smart role must prefer the Worker slot even while the shared field says fast")
+		"per-call smart role must prefer the Worker slot")
 	assert.False(t, coord.workerSubAgentActiveForCall(ctxFast, cfg))
 
-	// Flipping the shared field must not leak into a context-carrying call.
-	coord.SetActiveModelRole(config.SelectedModelTypeReviewer)
-	assert.True(t, coord.workerSubAgentActiveForCall(ctxSmart, cfg),
-		"shared activeModelRole writes must not affect a per-call run")
+	ctxReviewer := WithCallOptions(t.Context(), &CallOptions{ModelRole: config.SelectedModelTypeReviewer})
+	ctxWorker := WithCallOptions(t.Context(), &CallOptions{ModelRole: config.SelectedModelTypeWorker})
+	assert.False(t, coord.workerSubAgentActiveForCall(ctxReviewer, cfg))
+	assert.False(t, coord.workerSubAgentActiveForCall(ctxWorker, cfg))
 
-	// Context-less callers keep the shared-field fallback semantics.
-	coord.SetActiveModelRole(config.SelectedModelTypeSmart)
+	// No options, or options without a role, mean smart.
 	assert.True(t, coord.workerSubAgentActiveForCall(context.Background(), cfg))
-	coord.SetActiveModelRole(config.SelectedModelTypeWorker)
-	assert.False(t, coord.workerSubAgentActiveForCall(context.Background(), cfg))
+	assert.True(t, coord.workerSubAgentActiveForCall(WithCallOptions(t.Context(), &CallOptions{}), cfg))
 }
 
 // TestMailboxSubmit_FailFastNeverQueues pins the R1-4 atomicity contract
@@ -339,20 +322,18 @@ func TestRunWithCallOptions_ContextRoundTrip(t *testing.T) {
 // R3-6 regression test: the turn loop used to decide via an
 // (o.TimeoutExtendsOnProgress || o.TimeoutHardCap > 0) heuristic, so a
 // non-nil CallOptions with BOTH timeout fields zero — a deliberate "no
-// extension, no cap" policy — was indistinguishable from "unset" and fell
-// back to the sessionAgent's shared SetTimeoutOptions fields, potentially
-// another run's. Presence (TimeoutOptionsSet), not zero-ness, must decide.
+// extension, no cap" policy — was indistinguishable from "unset". Presence
+// (TimeoutOptionsSet), not zero-ness, must decide. There are no shared
+// sessionAgent timeout fields anymore, so the fallback for an unmarked
+// CallOptions is simply false/zero.
 func TestWatchdogTimeoutPolicyForCall_DeliberateZeroIsNotInheritance(t *testing.T) {
 	env := testEnv(t)
 	sa := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
-	// A DIFFERENT run's policy on the shared fields, deliberately
-	// non-zero so any fallback onto it is visible in the resolved values.
-	sa.SetTimeoutOptions(true, 30*time.Minute)
 
-	t.Run("deliberate zero does not inherit the shared policy", func(t *testing.T) {
+	t.Run("deliberate zero resolves to the false/zero policy", func(t *testing.T) {
 		extends, hardCap := sa.watchdogTimeoutPolicyForCall(&CallOptions{TimeoutOptionsSet: true})
-		assert.False(t, extends, "deliberate all-zero CallOptions must NOT inherit the shared extends flag")
-		assert.Zero(t, hardCap, "deliberate all-zero CallOptions must NOT inherit the shared hard cap")
+		assert.False(t, extends, "deliberate all-zero CallOptions is a real no-extension, no-cap policy")
+		assert.Zero(t, hardCap)
 	})
 
 	t.Run("explicit per-call values win", func(t *testing.T) {
@@ -365,30 +346,38 @@ func TestWatchdogTimeoutPolicyForCall_DeliberateZeroIsNotInheritance(t *testing.
 		assert.Equal(t, 5*time.Minute, hardCap)
 	})
 
-	t.Run("CallOptions without the bit inherits the shared policy", func(t *testing.T) {
-		extends, hardCap := sa.watchdogTimeoutPolicyForCall(&CallOptions{})
-		assert.True(t, extends, "timeout fields present but not marked set keep the legacy shared fallback")
-		assert.Equal(t, 30*time.Minute, hardCap)
+	t.Run("clear bit with nonzero fields still falls back", func(t *testing.T) {
+		// The TimeoutOptionsSet gate alone decides: nonzero values behind a
+		// cleared bit are ignored, not sniffed by zero-ness.
+		extends, hardCap := sa.watchdogTimeoutPolicyForCall(&CallOptions{
+			TimeoutOptionsSet:        false,
+			TimeoutExtendsOnProgress: true,
+			TimeoutHardCap:           5 * time.Minute,
+		})
+		assert.False(t, extends, "nonzero fields behind a cleared TimeoutOptionsSet bit must be ignored")
+		assert.Zero(t, hardCap, "nonzero fields behind a cleared TimeoutOptionsSet bit must be ignored")
 	})
 
-	t.Run("nil CallOptions inherits the shared policy", func(t *testing.T) {
+	t.Run("CallOptions without the bit falls back to false/zero", func(t *testing.T) {
+		extends, hardCap := sa.watchdogTimeoutPolicyForCall(&CallOptions{})
+		assert.False(t, extends, "unmarked CallOptions resolves the false/zero fallback")
+		assert.Zero(t, hardCap)
+	})
+
+	t.Run("nil CallOptions falls back to false/zero", func(t *testing.T) {
 		extends, hardCap := sa.watchdogTimeoutPolicyForCall(nil)
-		assert.True(t, extends, "legacy callers keep the shared SetTimeoutOptions fallback")
-		assert.Equal(t, 30*time.Minute, hardCap)
+		assert.False(t, extends, "legacy callers without CallOptions resolve the false/zero fallback")
+		assert.Zero(t, hardCap)
 	})
 }
 
 // TestWatchdogTimeoutPolicyForCall_ConcurrentCallsAreIsolated hammers the
 // race shape R3-6 closed: simultaneous calls with opposite timeout
-// policies resolve each from its OWN CallOptions while the shared fields
-// hold a third, non-zero policy — the deliberate-zero call must never
-// observe it. The shared fields are armed once up front and never
-// rewritten during the test (SetTimeoutOptions is unsynchronized legacy
-// state; the per-call READ path is what is under test here).
+// policies resolve each from its OWN CallOptions — the deliberate-zero
+// call must never observe the explicit call's values.
 func TestWatchdogTimeoutPolicyForCall_ConcurrentCallsAreIsolated(t *testing.T) {
 	env := testEnv(t)
 	sa := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
-	sa.SetTimeoutOptions(true, 30*time.Minute)
 
 	deliberateZero := &CallOptions{TimeoutOptionsSet: true}
 	explicit := &CallOptions{
@@ -404,8 +393,8 @@ func TestWatchdogTimeoutPolicyForCall_ConcurrentCallsAreIsolated(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			extends, hardCap := sa.watchdogTimeoutPolicyForCall(deliberateZero)
-			assert.False(t, extends, "deliberate-zero call must not inherit the shared extends flag")
-			assert.Zero(t, hardCap, "deliberate-zero call must not inherit the shared hard cap")
+			assert.False(t, extends, "deliberate-zero call must resolve false, not the explicit call's extends flag")
+			assert.Zero(t, hardCap, "deliberate-zero call must resolve zero, not the explicit call's hard cap")
 		}()
 		go func() {
 			defer wg.Done()

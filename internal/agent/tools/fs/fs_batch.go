@@ -16,6 +16,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 )
 
 // This file implements the shared batch runner for the scoped fs_* tool
@@ -102,9 +103,33 @@ const (
 
 // requestFSBatchPermissions authorizes every target path before any batch I/O.
 // It rewrites paths in place (params share the slice) to name where links lead.
-func requestFSBatchPermissions(ctx context.Context, permissions permission.Service, sessionID, toolCallID, toolName, action, description string, paths []string, workingDir string, params any) (bool, error) {
+func checkDiskWrite(disk DiskProvider, path string, resolved bool) error {
+	if err := RejectRealDiskUnderLibraryVirtualRoot(DiskOrOS(disk), path); err != nil {
+		return err
+	}
+	if IsCustomDiskProvider(disk) {
+		if deny, _ := permission.LexicalProtectedWrite(path); deny {
+			return fmt.Errorf("write to %q refused: protected path", path)
+		}
+		return writescope.CheckForbiddenWrite(path)
+	}
+	if resolved {
+		return toolcore.CheckForbiddenWriteResolved(path)
+	}
+	return toolcore.CheckForbiddenWrite(path)
+}
+
+// requestFSBatchPermissions authorizes every target path before any batch I/O.
+// It rewrites paths in place (params share the slice) to name where links lead.
+func requestFSBatchPermissions(ctx context.Context, disk DiskProvider, permissions permission.Service, sessionID, toolCallID, toolName, action, description string, paths []string, workingDir string, params any) (bool, error) {
 	redirected := make([]bool, len(paths))
 	for i, path := range paths {
+		if IsCustomDiskProvider(disk) {
+			continue
+		}
+		if err := RejectRealDiskUnderLibraryVirtualRoot(DiskOrOS(disk), path); err != nil {
+			return false, err
+		}
 		target := path
 		if action != "delete" {
 			target = toolcore.WriteTarget(workingDir, path)
@@ -128,12 +153,23 @@ func requestFSBatchPermissions(ctx context.Context, permissions permission.Servi
 			Action:      action,
 			Description: question,
 			Params:      params,
+			VirtualPath: IsCustomDiskProvider(disk),
 		})
 		if err != nil || !granted {
 			return granted, err
 		}
 	}
 	return true, nil
+}
+
+// fsWriteFileOps is the closed set of FileOps whose execution writes file
+// content through DiskProvider.WriteFile. Delete is deliberately absent: a
+// final link is removed as a link, never followed.
+var fsWriteFileOps = map[permission.FileOp]struct{}{
+	permission.FileOpCreate:     {},
+	permission.FileOpOverwrite:  {},
+	permission.FileOpWriteLines: {},
+	permission.FileOpReplace:    {},
 }
 
 // unscopedNetworkPath reports that raw leads to another host which no scope
@@ -386,6 +422,43 @@ func RunFSBatch[I any](ctx context.Context, batch FSBatch[I]) (fantasy.ToolRespo
 			results[i] = result
 			logFSItemProblem(ctx, batch.Tool, result)
 			continue
+		}
+
+		// The scope check above judged ResolveScopedPath's output: an
+		// existing file's fully-resolved path, or — for a create on a
+		// missing final element — the LINK PATH ITSELF when that final
+		// element is a dangling symlink (ResolveScopedPath resolves only
+		// the longest EXISTING prefix). The real disk's WriteFile follows
+		// that dangling link, so the write would land on its TARGET, which
+		// nothing has authorized. Resolve the actual OS destination here,
+		// authorize it against the scope BEFORE any execution, and schedule
+		// the group under the destination so the write cannot re-follow an
+		// unapproved link. Injected disks have no link concept and keep the
+		// path resolved for them.
+		if _, writes := fsWriteFileOps[op]; writes && IsOSDisk(disk) {
+			dest, destErr := resolveWriteDestination(abs)
+			if destErr != nil {
+				result.Status = FSStatusDenied
+				result.Error = destErr.Error()
+				results[i] = result
+				logFSItemProblem(ctx, batch.Tool, result)
+				continue
+			}
+			if dest = filepath.Clean(dest); dest != abs {
+				if err := batch.Scope.Check(dest, op); err != nil {
+					result.Status = FSStatusDenied
+					var denied *permission.ScopeDeniedError
+					if errors.As(err, &denied) {
+						result.Error = denied.Reason
+					} else {
+						result.Error = err.Error()
+					}
+					results[i] = result
+					logFSItemProblem(ctx, batch.Tool, result)
+					continue
+				}
+				abs = dest
+			}
 		}
 
 		// Scheduled for execution. Skipped is what remains if the

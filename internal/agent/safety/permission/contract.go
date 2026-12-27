@@ -3,9 +3,14 @@ package permission
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 
+	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/google/uuid"
 )
 
 type CreatePermissionRequest struct {
@@ -16,6 +21,7 @@ type CreatePermissionRequest struct {
 	Action      string `json:"action"`
 	Params      any    `json:"params"`
 	Path        string `json:"path"`
+	VirtualPath bool   `json:"-"`
 	// RunDir is a command tool's run root: allow_bash approves a command only
 	// when Path is that directory. Empty means no check.
 	RunDir string `json:"-"`
@@ -259,17 +265,94 @@ func WithConfigFiles(isConfigFile func(path string) bool) Option {
 	return func(s *permissionService) { s.configFile = isConfigFile }
 }
 
-// ConfigWriteGuard refuses a limited run's writes to Rush's config files,
-// whose command substitutions and policy Rush itself acts on.
+// ConfigWriteGuard refuses writes to protected Rush files and can use call
+// context to distinguish a real operator approval from cached or automated grants.
 type ConfigWriteGuard interface {
 	GuardConfigWrite(sessionID string, writeScoped bool, path string) error
 }
 
-// GuardConfigWrite implements ConfigWriteGuard.
+type ContextConfigWriteGuard interface {
+	GuardConfigWriteContext(ctx context.Context, sessionID string, writeScoped bool, path, toolCallID string) error
+}
+
+// GuardConfigWrite preserves the legacy no-context contract.
 func (s *permissionService) GuardConfigWrite(sessionID string, writeScoped bool, path string) error {
-	if s.configFile == nil || !(writeScoped || s.RunRestricted(sessionID)) || !s.configFile(path) {
+	return s.guardConfigWrite(context.Background(), sessionID, writeScoped, path, "", false)
+}
+
+func (s *permissionService) GuardConfigWriteContext(ctx context.Context, sessionID string, writeScoped bool, path, toolCallID string) error {
+	return s.guardConfigWrite(ctx, sessionID, writeScoped, path, toolCallID, true)
+}
+
+// isConfigName reports whether the last element of path names a config file.
+func isConfigName(path string) bool {
+	switch strings.ToLower(filepath.Base(path)) {
+	case "rush.json", "rush.ktav", ".rush.json", ".rush.ktav", ".mcp.json":
+		return true
+	}
+	return false
+}
+
+func (s *permissionService) guardConfigWrite(ctx context.Context, sessionID string, writeScoped bool, path, toolCallID string, contextual bool) error {
+	if isVirtualDisk(ctx) {
+		target := filepathext.SmartJoin(s.workingDir, path)
+		deny, ask := LexicalProtectedWrite(target)
+		if deny || ask || MatchesProtectedPaths(ctx, s.workingDir, path) {
+			return fmt.Errorf("write to %q refused: protected path", path)
+		}
 		return nil
 	}
-	return fmt.Errorf("write to %q refused: it is a Rush config file, which a run with limited tools "+
-		"(permissions.run.restrict, a write scope, or an API token that may not auto-approve) may not change", path)
+	deny, ask := ProtectedWrite(s.workingDir, path)
+	ask = ask || MatchesProtectedPaths(ctx, s.workingDir, path)
+	target, network := fsext.LinkTarget("", filepathext.SmartJoin(s.workingDir, path))
+	isConfig := false
+	if network {
+		// The spelling counts too: a config file linked to another host stays
+		// the config file here.
+		isConfig = isConfigName(target) || isConfigName(path)
+	} else if s.configFile != nil {
+		isConfig = s.configFile(path)
+	}
+	if deny {
+		return fmt.Errorf("write to %q refused: protected Rush config file", path)
+	}
+	if !ask && !isConfig {
+		return nil
+	}
+	if writeScoped || s.RunRestricted(sessionID) {
+		return fmt.Errorf("write to %q refused: it is a protected Rush config file, which a run with limited tools may not change", path)
+	}
+	// Protected paths require a fresh interactive request; cached and automated grants cannot authorize them.
+	if s.SkipRequests() {
+		return fmt.Errorf("write to %q refused: protected Rush config file writes require separate operator approval", path)
+	}
+	if active, allowed := s.SessionPolicyDecision(sessionID, "write", "write"); active {
+		if !allowed {
+			return fmt.Errorf("write to %q refused by session policy: Rush config file", path)
+		}
+		return fmt.Errorf("write to %q refused: protected Rush config file writes require separate operator approval", path)
+	}
+	s.autoApproveSessionsMu.RLock()
+	auto := s.autoApproveSessions[sessionID]
+	s.autoApproveSessionsMu.RUnlock()
+	if auto {
+		return fmt.Errorf("write to %q refused: protected Rush config file writes require separate operator approval", path)
+	}
+	if !contextual && isConfig && !ask {
+		return nil
+	}
+	if !contextual || ctx == nil {
+		return fmt.Errorf("write to %q refused: protected Rush config file writes require separate operator approval", path)
+	}
+	approved, err := s.prompt(ctx, PermissionRequest{
+		ID: uuid.New().String(), SessionID: sessionID, ToolCallID: toolCallID,
+		ToolName: "write", Action: "write", Description: "Write to a protected file", Path: path,
+	})
+	if err != nil {
+		return err
+	}
+	if !approved {
+		return fmt.Errorf("write to %q refused: operator approval was not granted", path)
+	}
+	return nil
 }

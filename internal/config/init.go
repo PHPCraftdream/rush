@@ -291,6 +291,7 @@ var configTestHooks struct {
 	sync.Mutex
 	beforeOpen            func(string)
 	afterStableRead       func(string)
+	afterStableClose      func(string)
 	beforeCommitCheck     func()
 	afterCommitRename     func() error
 	afterCommitRenamePath func(string) error
@@ -360,6 +361,7 @@ func init() {
 		return cfghooks.Hooks{
 			BeforeOpen:            configTestHooks.beforeOpen,
 			AfterStableRead:       configTestHooks.afterStableRead,
+			AfterStableClose:      configTestHooks.afterStableClose,
 			BeforeCommitCheck:     configTestHooks.beforeCommitCheck,
 			AfterCommitRename:     configTestHooks.afterCommitRename,
 			AfterCommitRenamePath: configTestHooks.afterCommitRenamePath,
@@ -550,6 +552,16 @@ func CheckProjectGrantAllowed(workingDir, dataDir string) error {
 	return err
 }
 
+// RevokeProjectCommands drops the consent for the project's commands and
+// returns how many approvals there were.
+func RevokeProjectCommands(workingDir, dataDir string) (int, error) {
+	workspace, err := projectWorkspaceSettings(workingDir, dataDir)
+	if err != nil {
+		return 0, err
+	}
+	return cfgstore.RevokeProjectCommands(workingDir, workspace)
+}
+
 func projectWorkspaceSettings(workingDir, dataDir string) (string, error) {
 	resolved, err := ResolveDataDirectory(workingDir, dataDir)
 	if err != nil {
@@ -600,7 +612,9 @@ func PendingProjectCommands(workingDir, dataDir string) ([]ProjectCommand, error
 
 // IsWorktreeHookCommand matches the worktree hooks among project commands.
 func IsWorktreeHookCommand(c ProjectCommand) bool {
-	return strings.HasPrefix(strings.ToLower(c.Field), "options.worktree.")
+	// EqualFold, as encoding/json matches field names.
+	parts := strings.SplitN(c.Field, ".", 3)
+	return len(parts) == 3 && strings.EqualFold(parts[0], "options") && strings.EqualFold(parts[1], "worktree")
 }
 
 // CheckProjectConsent refuses with a ProjectConsentError when a pending

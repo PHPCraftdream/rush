@@ -40,7 +40,7 @@ func FormatAsyncCompletion(completion batchdispatch.AsyncCompletion) string {
 			completion.ToolCallID, completion.ToolName, status, content)
 	}
 	if completion.ChildSessionID != "" {
-		formatted += fmt.Sprintf("\n\nchild_session_id=%s (resume with agent(resume_session_id=%s); inject_agent addresses a running child)", completion.ChildSessionID, completion.ChildSessionID)
+		formatted += fmt.Sprintf("\n\nchild_session_id=%s (resume with agent(resume_session_id=%s); inject_agent, if you have it, addresses a running child)", completion.ChildSessionID, completion.ChildSessionID)
 	}
 	return formatted
 }

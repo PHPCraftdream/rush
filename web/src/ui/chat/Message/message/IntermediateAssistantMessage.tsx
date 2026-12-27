@@ -8,6 +8,7 @@ import { ConfirmDialog } from "../../../shared/ConfirmDialog";
 import { ForkSessionModal } from "./ForkSessionModal";
 import { CopyButton } from "../controls/CopyButton";
 import { EditForm } from "../../../shared/edit/EditForm";
+import { editDrafts } from "../../../shared/edit/editDrafts";
 import { TextBlock } from "../../../shared/markdown/TextBlock";
 
 /** Props of the intermediate assistant message. */
@@ -37,12 +38,15 @@ export class IntermediateAssistantMessage extends AntiHookComponent<
   IIntermediateAssistantMessageProps,
   IIntermediateAssistantMessageState
 > {
-  public state: IIntermediateAssistantMessageState = {
-    editing: false,
-    confirmDelete: false,
-    forking: false,
-    hovered: false,
-  };
+  public state: IIntermediateAssistantMessageState = (() => {
+    const draft = editDrafts.get(this.draftKey());
+    return { editing: Boolean(draft), confirmDelete: false, forking: false, hovered: false };
+  })();
+
+  /** Builds the stable draft key for this text part. */
+  private draftKey(): string {
+    return editDrafts.partKey(this.props.sessionID, this.props.messageID, this.props.text);
+  }
 
   /** Marks the row hovered. */
   @bind
@@ -98,10 +102,9 @@ export class IntermediateAssistantMessage extends AntiHookComponent<
    * @param newText - the edited text
    */
   @bind
-  protected handleSave(newText: string): void {
+  protected async handleSave(newText: string): Promise<void> {
     const { messageID, partIndex, text } = this.props;
-    if (newText && newText !== text) updateMessagePart(messageID, partIndex, newText);
-    this.setState({ editing: false });
+    if (newText && newText !== text) await updateMessagePart(messageID, partIndex, newText);
   }
 
   /** Deletes the part and closes the confirmation. */
@@ -134,6 +137,7 @@ export class IntermediateAssistantMessage extends AntiHookComponent<
                 className="field-textarea text-[16px]"
                 onSave={this.handleSave}
                 onCancel={this.closeEdit}
+                draftKey={this.draftKey()}
               />
             ) : (
               <div className="text-text leading-relaxed" style={{ fontSize: "var(--chat-font-size)" }}>

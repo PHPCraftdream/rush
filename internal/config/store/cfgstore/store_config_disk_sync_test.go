@@ -11,6 +11,7 @@
 // TestConfigDiskSyncOnModelsChangedEffortOnlyFires -> dropping ReasoningEffort, Think, MaxTokens, Temperature, or ProviderOptions from configDiskModelProfile (store_config_disk_sync.go); each has its own single-field step that then does not fire.
 // TestConfigDiskSyncStopBeforeStartIsTerminal -> dropping the configSyncStopped terminal-stop state (store_config_disk_sync.go, store.go).
 // TestReloadRejectsUnsignedModelsEdit -> removing the reloadModelsIntegrityMismatch block in buildAndPublishReload (store_reload.go).
+// TestReloadFromDiskRefusesRevokeBetweenBuildAndPublish -> replacing candidate.consent.publish around publishLocked with a direct publishLocked call in buildAndPublishReload (reload.go): the revoked-epoch candidate publishes, ReloadFromDisk returns nil and the generation increments.
 package cfgstore
 
 import (
@@ -686,4 +687,78 @@ func TestConfigDiskSyncFirstDelayBoundaryDraws(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A candidate set other than the discovered one is itself a change.
+// Breaks when candidateInputsChanged stops comparing the config path set.
+func TestCandidateSetDifferenceIsAChange(t *testing.T) {
+	dir := t.TempDir()
+	external := docread.McpJSONCandidatePaths(dir)
+	require.False(t, candidateInputsChanged(dir, docread.LookupConfigCandidates(dir), external, nil))
+	require.True(t, candidateInputsChanged(dir, []string{filepath.Join(dir, "other.json")}, external, nil))
+}
+
+// TestReloadFromDiskRefusesRevokeBetweenBuildAndPublish pins the consent
+// re-check at publish: a strict reload builds its candidate without holding
+// publishMu, so a consent revoke that lands between the candidate's artefact
+// capture and the swap (exactly the reloadBeforePublish seam) must refuse the
+// publication with ErrConsentEpochChanged and leave the previous generation
+// published.
+// Revert-check: replacing the candidate.consent.publish gate around
+// publishLocked in buildAndPublishReload (reload.go) with a direct
+// publishLocked call lets the revoked candidate through: the error is nil and
+// the generation increments.
+func TestReloadFromDiskRefusesRevokeBetweenBuildAndPublish(t *testing.T) {
+	dir, configPath, globalPath := configSyncIsolate(t)
+	t.Cleanup(SetProjectConsentRequired(true))
+	// Hook-only workspace config, no disable_default_providers: the consent
+	// hold screens its command either way.
+	require.NoError(t, os.WriteFile(configPath, []byte(
+		`{"hooks":{"PreToolUse":[{"command":"echo first"}]}}`), 0o600))
+	dataDir := filepath.Join(dir, "data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+
+	// Approve the project's only command and capture the artefact the
+	// previous generation was built under, so the reload's fresh capture
+	// matches and the hold keeps the normal path.
+	require.NoError(t, approveCommands(dir, "", []string{substitutionKey([]string{"hooks", "PreToolUse", "[]", "command"}, "echo first")}))
+	seed, err := readConsentArtefact(dir)
+	require.NoError(t, err)
+
+	s := &ConfigStore{
+		workingDir:     dir,
+		globalDataPath: globalPath,
+		strict:         true,
+		// Non-nil: a store not built by Load would skip the consent hold's
+		// start-up comparisons entirely.
+		substAllowed: map[string]struct{}{},
+	}
+	s.settings = s.settingsStore()
+	s.snap.Store(&storeSnapshot{
+		config:     &Config{Options: &Options{DataDirectory: dataDir}},
+		consent:    seed,
+		generation: 1,
+	})
+
+	require.NoError(t, s.ReloadFromDisk(t.Context()))
+	hooks := s.Config().Hooks["PreToolUse"]
+	require.Len(t, hooks, 1)
+	require.Equal(t, "echo first", hooks[0].Command)
+
+	// Revoke between final input verification and publish: exactly the
+	// window the consent gate at publish must cover.
+	removed := -1
+	s.reloadBeforePublish = func() {
+		n, revokeErr := RevokeProjectCommands(dir, "")
+		require.NoError(t, revokeErr)
+		removed = n
+	}
+	t.Cleanup(func() { s.reloadBeforePublish = nil })
+
+	gen := s.Generation()
+	err = s.ReloadFromDisk(context.Background())
+	require.ErrorIs(t, err, ErrConsentEpochChanged,
+		"a revoke between candidate build and publish must refuse the swap")
+	require.Equal(t, 1, removed, "the hook's revoke must have dropped the one approval")
+	require.Equal(t, gen, s.Generation(), "the refused candidate must not publish a new generation")
 }

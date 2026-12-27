@@ -308,6 +308,7 @@ func TestExpireWorkReferenceClassificationIsExhaustive(t *testing.T) {
 		"session_notices":                          "delivery='pending' OR (wake=1 AND reacted=0 AND delivery!='void') OR reacted_failed=1",
 		"batch_nodes":                              "state IN ('pending','starting','running','cancelling') OR notice_pending>0 OR notice_active>0 OR (notice_selected=1 AND delivery='pending') OR (notice_selected=1 AND wake=1 AND reacted=0 AND delivery!='void') OR reacted_failed=1 OR control_state='pending' OR control_pending=1",
 		"session_drivers":                          "1=1",
+		"web_queue_items":                          "state IN ('pending','leased','executing','uncertain')",
 	}
 	for table, refs := range tables {
 		require.NotEmpty(t, refs, "discovered session-reference table %s must list reference columns", table)

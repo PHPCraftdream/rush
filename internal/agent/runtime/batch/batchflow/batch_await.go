@@ -100,6 +100,11 @@ type BatchAwaitParams struct {
 	// DurableQuestionCheck is evaluated before every level evaluation, including
 	// the initial evaluation and the deadline/hint/poll paths.
 	DurableQuestionCheck func(context.Context) error
+	// CLIAudience is the resolved caller-audience bool (durable
+	// assistant-row lookup at the worker driver): true serves the CLI
+	// end-turn wording on the held-question refusals, false the native
+	// inject_agent hint.
+	CLIAudience bool
 }
 
 // batchAwaitTarget is one captured root with its per-capture notify mode.
@@ -173,6 +178,9 @@ func BatchAwaitWorker(ctx context.Context, p BatchAwaitParams) (BatchAwaitResult
 	evaluate := func() ([]BatchAwaitUnit, []BatchAwaitUnit, error) {
 		if p.DurableQuestionCheck != nil {
 			if err := p.DurableQuestionCheck(ctx); err != nil {
+				if p.CLIAudience {
+					return nil, nil, fmt.Errorf("%w: a held child batch question awaits an answer; tell the person about the pending question and end your turn", batchlife.ErrBatchAwaitHeldQuestion)
+				}
 				return nil, nil, fmt.Errorf("%w: %w", batchlife.ErrBatchAwaitHeldQuestion, err)
 			}
 		}
@@ -193,6 +201,17 @@ func BatchAwaitWorker(ctx context.Context, p BatchAwaitParams) (BatchAwaitResult
 		}
 		routes, herr := p.HeldQuestions(ctx)
 		if herr != nil || len(routes) > 0 {
+			if p.CLIAudience {
+				detail := "the held-question read is unavailable"
+				if herr == nil && len(routes) > 0 && routes[0].NodeID != "" {
+					if q := routes[0].Question; q != "" {
+						detail = fmt.Sprintf("held question: %q", q)
+					} else {
+						detail = "a held child batch question awaits an answer"
+					}
+				}
+				return fin, rem, fmt.Errorf("%w: %s; tell the person about the pending question and end your turn", batchlife.ErrBatchAwaitHeldQuestion, detail)
+			}
 			return fin, rem, batchlife.HeldQuestionAwaitError(routes)
 		}
 		return fin, rem, idle

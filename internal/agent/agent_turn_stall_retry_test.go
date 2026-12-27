@@ -92,7 +92,6 @@ func TestRunTurnStallRetryKeepsCompletedToolResult(t *testing.T) {
 		return fantasy.NewTextResponse("side-effect-result"), nil
 	})
 	sa := testSessionAgent(env, model, model, "test", tool).(*sessionAgent)
-	sa.SetTimeoutOptions(false, time.Hour)
 	sa.streamWatchdogTick = time.Hour
 	session, err := env.sessions.Create(t.Context(), "New Session")
 	require.NoError(t, err)
@@ -104,7 +103,7 @@ func TestRunTurnStallRetryKeepsCompletedToolResult(t *testing.T) {
 	setNow(t0)
 	done := make(chan error, 1)
 	go func() {
-		_, runErr := sa.Run(t.Context(), SessionAgentCall{SessionID: session.ID, Prompt: "run it", MaxOutputTokens: 100, CallOptions: &CallOptions{TurnStallTimeout: time.Second}})
+		_, runErr := sa.Run(t.Context(), SessionAgentCall{SessionID: session.ID, Prompt: "run it", MaxOutputTokens: 100, CallOptions: &CallOptions{TurnStallTimeout: time.Second, TimeoutOptionsSet: true, TimeoutHardCap: time.Hour}})
 		done <- runErr
 	}()
 	<-model.second

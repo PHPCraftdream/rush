@@ -24,23 +24,18 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/writescope"
 	batchsession "github.com/PHPCraftdream/rush/internal/session"
-	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/google/uuid"
 )
 
 // Process-bound disk provider bindings (R12-H2 §3.2/§3.3): an app/client-
-// owned IMMUTABLE mapping of opaque binding IDs onto the caller-supplied
-// tools.DiskProvider objects pinned to pending/accepted batch work. The
-// mapping is absorbed into the App-owned capability manager
-// (disk_provider_capability.go): registration mints a binding with an
-// EMPTY owner set; only owner keys retain it, and it is deleted when its
-// owner set becomes empty. Binding IDs are minted here and never derived
-// from provider contents; providers are never compared (valid provider
-// values need not be comparable). Only the opaque ID travels in durable
-// invocation metadata — never a pointer, credential or provider state.
-// Lookup fails closed with ErrDiskProviderUnavailable; a missing binding
-// never falls back to OS disk.
+// owned IMMUTABLE mapping of opaque binding IDs onto caller-supplied
+// tools.DiskProvider objects, absorbed into the App-owned capability
+// manager. Registration mints a binding with an EMPTY owner set; only
+// owner keys retain it and it dies when its owner set empties. Binding IDs
+// are minted here, never derived from provider contents, and only the
+// opaque ID travels in durable metadata. Lookup fails closed with
+// ErrDiskProviderUnavailable; a missing binding never falls back to OS disk.
 type diskBindingID string
 
 // providerStreamModel stamps each live provider stream, per fantasy step.
@@ -57,8 +52,7 @@ func (m providerStreamModel) Stream(ctx context.Context, call fantasy.Call) (fan
 
 // diskBindingEntry is one immutable registration: opaque ID, borrowed
 // provider (Rush NEVER closes it), App/host/Runner generation marker, and
-// the owner keys that retain it. There is no reference counter — the
-// owners map IS the retention state, and the binding dies when it empties.
+// the owner keys that retain it — the owners map IS the retention state.
 type diskBindingEntry struct {
 	id           diskBindingID
 	provider     tools.DiskProvider
@@ -128,12 +122,10 @@ func (m *diskCapabilityManager) RegisterForOwner(owner string, provider tools.Di
 }
 
 // EnsureUsableDiskProvider reports whether a caller-supplied DiskProvider
-// override is safe to touch. A nil interface, the canonical OS disk, or a
-// genuinely usable custom provider is accepted; a TYPED-NIL custom provider
-// (a non-nil interface holding a nil concrete value, e.g. (*myDisk)(nil))
-// is rejected: it passes tools.HasDiskProvider but panics on any method call,
-// so it must fail fast BEFORE any disk-touching work (folder-scope
-// canonicalization, provider traffic).
+// override is safe to touch. A TYPED-NIL custom provider (a non-nil
+// interface holding a nil concrete value) passes tools.HasDiskProvider but
+// panics on any method call, so it must fail fast BEFORE any disk-touching
+// work.
 func EnsureUsableDiskProvider(provider tools.DiskProvider) error {
 	if !tools.HasDiskProvider(provider) || tools.IsOSDisk(provider) {
 		return nil
@@ -228,15 +220,11 @@ func bindExistingCallDiskBinding(caps *DiskProviderRegistry, bindingID, instance
 
 // One App-owned capability manager (R12-H2 §1): the SINGLE authority that
 // owns every provider binding, every pinned construction record and every
-// owner that retains them. There are no separate provider/registry/root
-// reference counters — exactly ONE set of typed owner keys, where a key is
-// (kind, unique-instance-id, optional binding id, optional registry id).
+// owner that retains them, through exactly ONE set of typed owner keys.
 // Repeated acquisition of the SAME key is idempotent; independent
 // acquisitions require independent instance IDs; Release removes exactly
-// that key. Deletion decisions happen under the manager lock: a
-// construction record is deleted when no owner names its registry, a
-// binding is deleted when its owner set is empty. Any diagnostic count is
-// derived from the set, never stored.
+// that key. Deletion decisions happen under the manager lock (pruneLocked);
+// any diagnostic count is derived from the set, never stored.
 // diskOwnerKind is the typed kind of one owner key.
 type diskOwnerKind string
 
@@ -266,6 +254,8 @@ type diskOwnerKey struct {
 	// registryID names the construction this owner needs (construction,
 	// root and execution owners); empty for call owners.
 	registryID string
+	// session is snapshot-only attribution, never part of stored key identity.
+	session string
 }
 
 // diskCapabilityManager is the App-owned owner-set authority. Construct
@@ -276,6 +266,9 @@ type diskCapabilityManager struct {
 	bindings      map[string]*diskBindingEntry
 	constructions map[string]*diskConstructionRecord
 	owners        map[diskOwnerKey]struct{}
+	// sessions records the owning session of attributed owner keys; the
+	// stored key identity itself never contains it.
+	sessions map[diskOwnerKey]string
 	// dropRegistry deletes one registry identity from the leaf-registry
 	// identity index when its construction record dies. It is NOT an
 	// ownership counter — only an identity lookup hook.
@@ -303,6 +296,7 @@ func newDiskCapabilityManager() *diskCapabilityManager {
 		bindings:      make(map[string]*diskBindingEntry),
 		constructions: make(map[string]*diskConstructionRecord),
 		owners:        make(map[diskOwnerKey]struct{}),
+		sessions:      make(map[diskOwnerKey]string),
 	}
 }
 
@@ -317,34 +311,45 @@ func (m *diskCapabilityManager) setRegistryDrop(drop func(registryID string)) {
 	m.dropRegistry = drop
 }
 
-// acquire is idempotent for the SAME key. A key naming a binding or a
+// acquire is idempotent for the SAME key; a key naming a binding or
 // construction fails closed when that capability no longer exists.
 func (m *diskCapabilityManager) acquire(key diskOwnerKey) error {
+	return m.acquireWithSession(key, "", "")
+}
+
+// acquireWithSession is acquire with session attribution: a recorded root
+// owner session wins, else the explicit session covers pre-registration
+// and owner-only roots.
+func (m *diskCapabilityManager) acquireWithSession(key diskOwnerKey, session, root string) error {
 	if m == nil {
 		return fmt.Errorf("%w: nil capability manager", ErrDiskProviderUnavailable)
 	}
 	if key.instance == "" {
 		return fmt.Errorf("%w: owner key needs a unique instance id", ErrDiskProviderUnavailable)
 	}
+	stored := key
+	stored.session = ""
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if key.bindingID != "" {
-		if _, ok := m.bindings[key.bindingID]; !ok {
-			return fmt.Errorf("%w: binding %q", ErrDiskProviderUnavailable, key.bindingID)
-		}
+	ownerSession := session
+	if inherited := m.sessions[rootOwnerKey(key.bindingID, key.registryID, root)]; root != "" && inherited != "" {
+		ownerSession = inherited
 	}
-	if key.registryID != "" && key.kind != diskOwnerConstruction {
-		// Root/execution owners name a construction that must exist.
+	if _, ok := m.bindings[key.bindingID]; key.bindingID != "" && !ok {
+		return fmt.Errorf("%w: binding %q", ErrDiskProviderUnavailable, key.bindingID)
+	}
+	if key.registryID != "" || key.kind == diskOwnerConstruction {
 		if _, ok := m.constructions[key.registryID]; !ok {
 			return fmt.Errorf("%w: construction %q", ErrDiskProviderUnavailable, key.registryID)
 		}
 	}
-	if key.kind == diskOwnerConstruction {
-		if _, ok := m.constructions[key.registryID]; !ok {
-			return fmt.Errorf("%w: construction %q", ErrDiskProviderUnavailable, key.registryID)
+	m.owners[stored] = struct{}{}
+	if ownerSession != "" {
+		if m.sessions == nil {
+			m.sessions = make(map[diskOwnerKey]string)
 		}
+		m.sessions[stored] = ownerSession
 	}
-	m.owners[key] = struct{}{}
 	return nil
 }
 
@@ -372,27 +377,28 @@ func (m *diskCapabilityManager) acquireConstruction(bindingID, registryID string
 	return nil
 }
 
-// release removes exactly the given key and then prunes, under the same
-// lock: construction records no owner names are deleted (and dropped from
-// the identity index); bindings whose owner set is empty are deleted.
+// release removes exactly the given key (with its session attribution) and
+// then prunes, under the same lock: construction records no owner names are
+// deleted (and dropped from the identity index); bindings whose owner set
+// is empty are deleted.
 func (m *diskCapabilityManager) release(key diskOwnerKey) {
 	if m == nil || key.kind == "" || key.instance == "" {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.owners, key)
+	stored := key
+	stored.session = ""
+	delete(m.owners, stored)
+	delete(m.sessions, stored)
 	m.pruneLocked()
 }
 
 // releaseResidualConstructions drops every Construction owner key (graceful
-// shutdown: the calls are gone; an unused toolset must not outlive them).
-// Root/execution owner KEYS are never touched. Deleting the Construction
-// keys even when root/execution owners still name the same registry is
-// CORRECT: pruneLocked deletes a construction RECORD only when NO owner
-// names its registry, so a registry still named by live root/execution work
-// keeps its record (and its identity-index entry) — only the scope-open
-// Construction pins are dropped.
+// shutdown). Root/execution owner KEYS are never touched, and deleting the
+// Construction keys even when root/execution owners still name the same
+// registry is CORRECT: pruneLocked deletes a construction RECORD only when
+// NO owner names its registry.
 func (m *diskCapabilityManager) releaseResidualConstructions() {
 	if m == nil {
 		return
@@ -407,12 +413,10 @@ func (m *diskCapabilityManager) releaseResidualConstructions() {
 	m.pruneLocked()
 }
 
-// releaseResidualContinuations drops every Continuation owner key (graceful
-// shutdown: durable rows are picked up by the next process against ITS OWN
-// store, so an in-process Continuation owner must not pin the binding
-// forever). Call/Construction/Root/Execution owner KEYS are never touched:
-// pruneLocked deletes a binding only when its owner set is empty, so a
-// binding still retained by live call or execution work survives.
+// releaseResidualContinuations drops every Continuation owner key (durable
+// rows are picked up by the next process against ITS OWN store). Other
+// owner KEYS are never touched: pruneLocked deletes a binding only when its
+// owner set is empty.
 func (m *diskCapabilityManager) releaseResidualContinuations() {
 	if m == nil {
 		return
@@ -547,21 +551,17 @@ func HoldDurableContinuationOwnerForTest(caps *DiskProviderRegistry, bindingID, 
 	return diskport.HoldDurableContinuationOwnerForTest(continuationOwners(caps), bindingID, rowKey)
 }
 
-// guardTurnDiskFence is the ordinary-turn fence check (R12-H2b §2.4
-// "Ordinary/idle rebuilt calls"): run before provider-sensitive tool
-// resolution. A session with a persisted fence must not run a turn that
-// cannot name a live binding; an explicit SDK run establishing a new
-// epoch passes (its own binding supersedes), and an explicit canonical
-// OS provider (sdk.OSDiskProvider()) is the same new-epoch operator
+// guardTurnDiskFence is the ordinary-turn fence check (R12-H2b §2.4): run
+// before provider-sensitive tool resolution. A session with a persisted
+// fence must not run a turn that cannot name a live binding; an explicit
+// SDK run establishing a new epoch passes (its own binding supersedes),
+// and an explicit canonical OS provider is the same new-epoch operator
 // choice with no binding to name — it also passes. Returns nil for
 // unfenced sessions.
 func (c *coordinator) guardTurnDiskFence(ctx context.Context, sessionID string, opts *CallOptions) error {
-	// An EXPLICIT canonical OS provider on the call options is a
-	// deliberate operator choice (sdk.OSDiskProvider()), never a silent
-	// fallback: it starts a NEW execution epoch for the session and its
-	// run supersedes the stored fence at admission (internal/app
-	// ExecuteRun). It must pass without consulting a stale fence that may
-	// name a binding this process no longer holds.
+	// An EXPLICIT canonical OS provider on the call options is a deliberate
+	// operator choice, never a silent fallback: it starts a NEW execution
+	// epoch and must pass without consulting a stale fence.
 	if opts != nil && batchlife.ExecutionProviderIntentFrom(ctx, sessionID) == batchlife.ExecutionProviderOS && opts.DiskBindingID == "" && tools.IsOSDisk(opts.DiskProvider) {
 		return nil
 	}
@@ -707,21 +707,11 @@ func diskOwnerKeysOfKind(m *diskCapabilityManager, kinds ...diskOwnerKind) []dis
 	keys := make([]diskOwnerKey, 0, len(m.owners))
 	for key := range m.owners {
 		if _, ok := selected[key.kind]; ok {
+			key.session = m.sessions[key]
 			keys = append(keys, key)
 		}
 	}
 	return keys
-}
-
-// batchRootLeaseRoots snapshots the lease ledger's root ids under one lock
-// acquisition — delegated to the lease's Roots read (batchflow port via
-// batchRootLeaseStore.roots), one independent observation beside the caps
-// owners snapshot in the caller.
-func batchRootLeaseRoots(s *batchRootLeaseStore) map[jobbatch.ID]struct{} {
-	if s == nil {
-		return nil
-	}
-	return s.Roots()
 }
 
 // NewFinalizationBatchRootHoldsProvider counts the batch-root physical holds
@@ -768,7 +758,8 @@ func leafHostPorts() batchexec.LeafPorts {
 			if !ok || m == nil {
 				return ErrDiskProviderUnavailable
 			}
-			return m.acquire(diskOwnerKey{kind: diskOwnerExecution, instance: key.Instance, bindingID: key.BindingID, registryID: key.RegistryID})
+			// Root's ledger owner when present; else the validated leaf session.
+			return m.acquireWithSession(diskOwnerKey{kind: diskOwnerExecution, instance: key.Instance, bindingID: key.BindingID, registryID: key.RegistryID}, key.Session, string(key.Root))
 		},
 		ReleaseExecutionOwner: func(reg batchexec.DiskBindingRegistry, key batchexec.ExecutionOwnerKey) {
 			if m, ok := reg.(*DiskProviderRegistry); ok && m != nil {
@@ -793,9 +784,10 @@ func withPolicyWriteScope(ctx context.Context, policy *batchLeafPolicyContext) c
 	}
 	scope, err := writescope.CompileSpec(policy.WriteScope)
 	if err != nil {
-		// A scope that cannot be rebuilt must not turn into "unrestricted".
+		// A scope that cannot be rebuilt must not turn into "unrestricted";
+		// a virtual policy scope keeps the fallback lexical.
 		slog.Error("Batch leaf write scope is unreadable; refusing every write", "error", err)
-		scope, _ = writescope.Compile(".", nil, []string{"**"})
+		scope, _ = writescope.CompileFailClosed(policy.WriteScope.Virtual)
 	}
 	var opts *CallOptions
 	if existing := callOptionsFrom(ctx); existing != nil {

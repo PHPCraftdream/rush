@@ -3,6 +3,7 @@
 package provresolve
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -148,25 +149,62 @@ func ReadContextDiscovery(providerID, endpoint, identity string) ContextDiscover
 	return ContextDiscovery{Windows: windows, FetchedAt: entry.FetchedAt}
 }
 
-func providerContextDiscovery(resolver envresolve.VariableResolver, providerID string, pc cfgmodel.ProviderConfig) ContextDiscovery {
+// providerContextDiscovery reads the confirmed-models context layer. A
+// terminal admission denial is returned, not swallowed into an empty
+// discovery. admission is an optional use-time consent gate (e.g.
+// (*cfgmodel.Config).ProviderAdmission(providerID) from the runtime caller);
+// when nil the field-scoped resolver is the only guard, which is correct for
+// candidate builds that already resolve through a consent-aware resolver.
+// The gate is checked immediately BEFORE each ResolveValue (key, then base
+// URL), after the cheap cache-existence probe, so a revoked consent never
+// expands anything — the check runs even when the template is a bare $VAR,
+// without depending on the resolver being this package's concrete shell
+// resolver (a non-concrete wrapper would otherwise strip the gate).
+func providerContextDiscovery(resolver envresolve.VariableResolver, providerID string, pc cfgmodel.ProviderConfig, admission func(context.Context) error) (ContextDiscovery, error) {
 	if resolver == nil {
-		return ContextDiscovery{}
+		return ContextDiscovery{}, nil
 	}
 	// No cache entry, nothing to read: skip resolving key commands again.
 	if !slots.CacheDocumentExists(datadir.CachePathFor("confirmed-models-" + providerID)) {
-		return ContextDiscovery{}
+		return ContextDiscovery{}, nil
 	}
-	key, keyErr := resolver.ResolveValue(pc.APIKey)
-	endpoint, endpointErr := resolver.ResolveValue(pc.BaseURL)
+	// The exported lookup is not context-based; admission gates are short,
+	// lock-protected consent reads, so a background context suffices. Every
+	// non-nil gate error is a denial: return it directly — the gate decides
+	// consent, and no caller of this helper can resolve without its verdict.
+	ctx := context.Background()
+	if admission != nil {
+		if err := admission(ctx); err != nil {
+			return ContextDiscovery{}, err
+		}
+	}
+	key, keyErr := scoped(resolver, providerID, "api_key", pc.APIKey)
+	if denied := envresolve.AdmissionDenied(keyErr); denied != nil {
+		return ContextDiscovery{}, denied
+	}
+	if admission != nil {
+		if err := admission(ctx); err != nil {
+			return ContextDiscovery{}, err
+		}
+	}
+	endpoint, endpointErr := scoped(resolver, providerID, "base_url", pc.BaseURL)
+	if denied := envresolve.AdmissionDenied(endpointErr); denied != nil {
+		return ContextDiscovery{}, denied
+	}
 	if keyErr != nil || endpointErr != nil || key == "" || strings.TrimSpace(endpoint) == "" {
-		return ContextDiscovery{}
+		return ContextDiscovery{}, nil
 	}
-	return ReadContextDiscovery(providerID, strings.TrimSpace(endpoint), key)
+	return ReadContextDiscovery(providerID, strings.TrimSpace(endpoint), key), nil
 }
 
 // ResolveModelContextWindow resolves one model's effective window using the
 // same precedence as config load: overrides, provider discovery, catalog.
-func ResolveModelContextWindow(cfg *cfgmodel.Config, resolver envresolve.VariableResolver, providerID, modelID string, globalOverrides, localOverrides map[string]int64) (int64, string, time.Time) {
+//
+// The fourth return carries a terminal admission denial: when the provider's
+// use-time consent gate ((*cfgmodel.Config).ProviderAdmission) or the scoped
+// resolver denies a resolution, callers must propagate the error instead of
+// applying a context window resolved without admission.
+func ResolveModelContextWindow(cfg *cfgmodel.Config, resolver envresolve.VariableResolver, providerID, modelID string, globalOverrides, localOverrides map[string]int64) (int64, string, time.Time, error) {
 	providerType := ""
 	pc, configured := cfgmodel.ProviderConfig{}, false
 	if cfg != nil && cfg.Providers != nil {
@@ -183,7 +221,16 @@ func ResolveModelContextWindow(cfg *cfgmodel.Config, resolver envresolve.Variabl
 	}
 	discovery := ContextDiscovery{}
 	if configured {
-		discovery = providerContextDiscovery(resolver, providerID, pc)
+		// The use-time consent gate travels with the provider's provenance
+		// metadata (cfg.ProviderAdmission), not with the resolver: a runtime
+		// caller may pass a non-concrete resolver wrapper that the scoped
+		// view cannot gate. A denial propagates; it is never folded into an
+		// empty discovery that would silently default the window.
+		found, err := providerContextDiscovery(resolver, providerID, pc, cfg.ProviderAdmission(providerID))
+		if err != nil {
+			return 0, "", time.Time{}, err
+		}
+		discovery = found
 	}
 	key := cfgmodel.ModelContextWindowKey(providerID, modelID)
 	discoveredWindow := discovery.Windows[modelID]
@@ -192,5 +239,5 @@ func ResolveModelContextWindow(cfg *cfgmodel.Config, resolver envresolve.Variabl
 	if discoveredWindow > 0 {
 		fetchedAt = discovery.FetchedAt
 	}
-	return window, source, fetchedAt
+	return window, source, fetchedAt, nil
 }

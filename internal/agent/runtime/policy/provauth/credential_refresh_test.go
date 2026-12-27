@@ -545,3 +545,21 @@ func TestRefreshAfterUnauthorized(t *testing.T) {
 		}
 	})
 }
+
+// A revoked consent stops the 401 refresh before the key template runs again.
+func TestRefreshApiKeyTemplateRefusesRevokedConsent(t *testing.T) {
+	revoked := errors.New("consent revoked")
+	cfg := &config.Config{Providers: csync.NewMap[string, config.ProviderConfig]()}
+	cfg.SetProviderConsentGate(func(context.Context, string) error { return revoked }, map[string]bool{"p": true})
+	host := &stubRefreshHost{snapshot: cfg, resolvedKey: "new", swapOK: true}
+
+	err := NewCredentialRefreshComponent(host).RefreshApiKeyTemplate(t.Context(),
+		config.ProviderConfig{ID: "p", APIKeyTemplate: "$(print-key)"})
+
+	if !errors.Is(err, revoked) {
+		t.Fatalf("got %v, want the consent refusal", err)
+	}
+	if host.apiKeySwaps != 0 || host.updated != 0 {
+		t.Fatalf("the refused refresh changed the key: swaps=%d updates=%d", host.apiKeySwaps, host.updated)
+	}
+}

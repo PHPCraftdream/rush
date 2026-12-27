@@ -27,6 +27,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/serve/cmd/sessions/sessobs"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/db/storepath"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -610,4 +611,43 @@ func TestSessionsStatusFallback_ConfiguredDataDirectoryDiscovered(t *testing.T) 
 	require.Contains(t, msg, "configured-store",
 		"the fallback must search the configured data directory as the selected store:\n%s", msg)
 	require.NotContains(t, msg, mainRoot, "no absolute store path may leak")
+}
+
+// The selected store and the fallback search both leave a cleanly closed
+// store as it was.
+//
+// Revert-check: `immutable := false` in sessobs.ReadStable.
+func TestSessionsStatus_CleanStoresGetNoNewFiles(t *testing.T) {
+	mainRoot, mainData, isoData := fallbackStoresEnv(t)
+	seedStoreSessionRow(t, mainData, "sess-selected-1", "selected store row")
+	seedStoreSessionRow(t, isoData, "sess-iso-fallback-1", "isolated store row")
+	cmdtest.CloseStoreCleanly(t, mainData)
+	cmdtest.CloseStoreCleanly(t, isoData)
+	// isoData lives under mainData, so one listing covers both.
+	before := cmdtest.FileNames(t, mainData)
+
+	for _, id := range []string{"sess-selected-1", "sess-iso-fallback-1"} {
+		stdout, _, err := runStatusCmdE2E(t, mainRoot, mainData, nil, id)
+		require.NoError(t, err)
+		require.Contains(t, stdout, id)
+		require.Equal(t, before, cmdtest.FileNames(t, mainData), "status %s", id)
+	}
+}
+
+// Revert-check: `return s.wal` as the body of storeStamp.immutableOnly.
+func TestSessionsStatus_LiveWALShowsNewestRow(t *testing.T) {
+	mainRoot, mainData, _ := fallbackStoresEnv(t)
+	ctx := context.Background()
+	conn, err := db.Connect(ctx, mainData)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Release(mainData) })
+	_, err = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	require.NoError(t, err)
+	_, err = coresession.NewService(db.New(conn), conn).CreateWithID(ctx, "only-in-wal", "newest")
+	require.NoError(t, err)
+	require.FileExists(t, storepath.ActivePath(mainData)+"-wal")
+
+	stdout, _, err := runStatusCmdE2E(t, mainRoot, mainData, nil, "only-in-wal")
+	require.NoError(t, err)
+	require.Contains(t, stdout, "only-in-wal")
 }

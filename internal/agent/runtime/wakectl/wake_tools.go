@@ -61,6 +61,17 @@ func (scheduler *Scheduler) RequireScheduler() (*Scheduler, error) {
 }
 
 func (scheduler *Scheduler) ScheduleWakeOnceDelay(ctx context.Context, sessionID string, delaySeconds int64, message string) (tools.WakeScheduleView, error) {
+	return scheduler.scheduleWakeOnceDelay(ctx, sessionID, delaySeconds, message, false)
+}
+
+// ScheduleAwaitTasksDelay is ScheduleWakeOnceDelay for the await_tasks
+// max-wait timer; the schedule is flagged AwaitTasks so downstream
+// bookkeeping can tell it apart from a model-issued wakein.
+func (scheduler *Scheduler) ScheduleAwaitTasksDelay(ctx context.Context, sessionID string, delaySeconds int64, message string) (tools.WakeScheduleView, error) {
+	return scheduler.scheduleWakeOnceDelay(ctx, sessionID, delaySeconds, message, true)
+}
+
+func (scheduler *Scheduler) scheduleWakeOnceDelay(ctx context.Context, sessionID string, delaySeconds int64, message string, awaitTasks bool) (tools.WakeScheduleView, error) {
 	_, err := scheduler.RequireScheduler()
 	if err != nil {
 		return tools.WakeScheduleView{}, err
@@ -72,7 +83,7 @@ func (scheduler *Scheduler) ScheduleWakeOnceDelay(ctx context.Context, sessionID
 		return tools.WakeScheduleView{}, err
 	}
 	now := scheduler.now()
-	row, err := scheduler.store.CreateSchedule(ctx, sessionwake.CreateWakeScheduleParams{Owner: sessionID, Kind: sessionwake.WakeKindOnce, Message: message, RunAt: now.Add(time.Duration(delaySeconds) * time.Second)}, now)
+	row, err := scheduler.store.CreateSchedule(ctx, sessionwake.CreateWakeScheduleParams{Owner: sessionID, Kind: sessionwake.WakeKindOnce, Message: message, RunAt: now.Add(time.Duration(delaySeconds) * time.Second), AwaitTasks: awaitTasks}, now)
 	if err != nil {
 		return tools.WakeScheduleView{}, wrapWakeCreateError(err)
 	}

@@ -53,15 +53,20 @@ type Scheduler struct {
 	// duration; production uses time.After.
 	after func(d time.Duration) <-chan time.Time
 
-	wakeCh         chan struct{} // buffered 1: "recompute the nearest due time"
-	stopCh         chan struct{}
-	done           chan struct{} // closed after the run goroutine actually returns
-	started        chan struct{} // closed after the startup lease recovery ran
-	dispatchCtx    context.Context
-	dispatchCancel context.CancelFunc
-	dispatchWG     sync.WaitGroup // wake deliveries dispatched by the run goroutine
-	startOnce      sync.Once
-	stopOnce       sync.Once
+	wakeCh chan struct{} // buffered 1: "recompute the nearest due time"
+	// Per-tree retry deadlines, owned by the scheduler loop.
+	retries sessionwake.ClaimRetries
+	// claimFailedLogged suppresses a repeated claim-failure error log: the
+	// failure persists until the DB recovers and each tick would repeat it.
+	claimFailedLogged bool
+	stopCh            chan struct{}
+	done              chan struct{} // closed after the run goroutine actually returns
+	started           chan struct{} // closed after the startup lease recovery ran
+	dispatchCtx       context.Context
+	dispatchCancel    context.CancelFunc
+	dispatchWG        sync.WaitGroup // wake deliveries dispatched by the run goroutine
+	startOnce         sync.Once
+	stopOnce          sync.Once
 }
 
 func NewScheduler(store *sessionwake.WakeScheduleStore, sink SessionWakeDispatcher, now func() time.Time, after func(time.Duration) <-chan time.Time) *Scheduler {
@@ -81,6 +86,7 @@ func buildScheduler(store *sessionwake.WakeScheduleStore, leaseOwner string, wak
 		now:            now,
 		after:          after,
 		wakeCh:         make(chan struct{}, 1),
+		retries:        make(sessionwake.ClaimRetries),
 		stopCh:         make(chan struct{}),
 		done:           make(chan struct{}),
 		started:        make(chan struct{}),
@@ -154,12 +160,23 @@ func (s *Scheduler) run() {
 	}
 }
 
+// nextDueWithRetry reads the earliest due occurrence with the trust-retry
+// path, refreshing the successful-retry latch.
+func (s *Scheduler) nextDueWithRetry() (*time.Time, error) {
+	hadRetries := len(s.retries) != 0
+	next, err := s.store.NextDueWithRetry(context.Background(), s.retries)
+	if err == nil && len(s.retries) == 0 && hadRetries {
+		s.claimFailedLogged = false
+	}
+	return next, err
+}
+
 // nextWait returns how long the timer should sleep: until the earliest due
 // schedule, capped at wakeSchedulerMaxWait so cross-process changes are
 // seen even without a Notify.
 func (s *Scheduler) nextWait() time.Duration {
 	d := wakeSchedulerMaxWait
-	next, err := s.store.NextDue(context.Background())
+	next, err := s.nextDueWithRetry()
 	if err != nil {
 		// A read error must not spin: wait out the full cap and retry.
 		slog.Error("wake scheduler: failed to read next due time", "err", err)
@@ -179,16 +196,19 @@ func (s *Scheduler) nextWait() time.Duration {
 // fireDue claims and fires every currently due occurrence, then returns;
 // the run loop recomputes NextDue right after (a loop's advanced
 // next_run_at and a once schedule's completion both show up there). It
-// reports false when the claim itself failed.
+// reports false only for a shared database claim failure.
 func (s *Scheduler) fireDue() bool {
-	now := s.now()
-	claimed, err := s.store.ClaimDue(context.Background(), s.leaseOwner, now, wakeSchedulerClaimBatch, session.WakeLeaseTTL)
-	if err != nil {
-		// Nothing was lost: unclaimed rows stay due, and a claimed lease
-		// expires (SCHED-2) so the next tick re-claims and re-fires.
-		slog.Error("wake scheduler: claim due failed", "err", err)
-		return false
+	if len(s.retries) != 0 {
+		_, _ = s.nextDueWithRetry() // reset the latch on a successful read
 	}
+	now := s.now()
+	claimed, err := s.store.ClaimDueWithRetry(context.Background(), s.leaseOwner, now, wakeSchedulerClaimBatch, session.WakeLeaseTTL, s.retries, wakeSchedulerMaxWait)
+	if err != nil && !s.claimFailedLogged {
+		// Claim errors persist until the DB recovers; log once and stay
+		// quiet until the next success.
+		slog.Error("wake scheduler: claim due failed", "err", err)
+	}
+	s.claimFailedLogged = err != nil || len(s.retries) != 0
 	for _, row := range claimed {
 		fire, err := s.store.FireOccurrence(context.Background(), row.ID, s.leaseOwner, now)
 		if err != nil {
@@ -215,7 +235,11 @@ func (s *Scheduler) fireDue() bool {
 			s.wake(s.dispatchCtx, owner)
 		}(row.OwnerSessionID)
 	}
-	return true
+	// It reports false only when the claim itself failed as a shared
+	// failure: a shared failure returns a nil slice, while per-row tree
+	// errors always come back with a nonnil shared result, so retryable
+	// per-row errors do not count as a claim failure here.
+	return err == nil || claimed != nil
 }
 
 func (s *Scheduler) Now() time.Time { return s.now() }

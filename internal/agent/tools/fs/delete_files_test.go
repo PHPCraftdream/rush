@@ -16,9 +16,14 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
+	"github.com/PHPCraftdream/rush/internal/kit/dev/testguard"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) {
+	testguard.Main(m)
+}
 
 // deleteFilesDenyService refuses every permission request so the whole-call
 // gate in NewDeleteFilesTool takes its denial branch.
@@ -215,6 +220,21 @@ func TestDeleteFilesWorktreeGitPointerFileRefused(t *testing.T) {
 	require.FileExists(t, filepath.Join(dir, "wt", ".git"))
 }
 
+func TestDeleteFilesRecursiveAncestorWithNestedGitRefused(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "ancestor", "nested", ".git")
+	require.NoError(t, os.MkdirAll(nested, 0o755))
+	marker := filepath.Join(nested, "config")
+	require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o644))
+
+	tool := NewDeleteFilesTool(&deleteFilesAllowService{}, dir, "")
+	resp, err := deleteFilesRun(t, tool, DeleteFilesParams{Paths: []string{"ancestor"}, Recursive: true})
+	require.NoError(t, err)
+	require.True(t, resp.IsError)
+	require.Contains(t, resp.Content, "protected")
+	require.FileExists(t, marker)
+}
+
 func TestDeleteFilesProtectedPathRefused(t *testing.T) {
 	dir := t.TempDir()
 	prot := filepath.Join(dir, "prot.txt")
@@ -368,6 +388,31 @@ func TestDeleteFilesNestedGitInteriorRefused(t *testing.T) {
 		require.FileExists(t, filepath.Join(nested, "config"), p)
 		require.Empty(t, deleteFilesMeta(t, resp).DeletedFiles, p)
 	}
+}
+
+// TestDeleteRecursiveRefusesConfiguredDescendants pins that configured
+// protected descendants reject recursive ancestor targets.
+func TestDeleteRecursiveRefusesConfiguredDescendants(t *testing.T) {
+	dir := t.TempDir()
+	ctx := permission.WithProtectedPaths(deleteFilesCtx(), []string{"docs/context-note.md", "extras/my-skills"})
+	for _, path := range []string{"docs/context-note.md", "extras/my-skills/ordinary.txt", "unrelated/ordinary.txt"} {
+		full := filepath.Join(dir, filepath.FromSlash(path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+		require.NoError(t, os.WriteFile(full, []byte("keep"), 0o644))
+	}
+
+	targets, refusals, err := resolveDeleteTargets(ctx, dir, "", []string{"docs", "extras"}, true)
+	require.NoError(t, err)
+	require.Empty(t, targets)
+	require.Len(t, refusals, 2)
+	require.Equal(t, "protected", refusals[0].Reason)
+	require.Equal(t, "protected", refusals[1].Reason)
+
+	targets, refusals, err = resolveDeleteTargets(ctx, dir, "", []string{"unrelated"}, true)
+	require.NoError(t, err)
+	require.Empty(t, refusals)
+	require.Len(t, targets, 1)
+	require.Equal(t, "unrelated", targets[0].Rel)
 }
 
 // TestDeleteFilesDataDirInsideTargetRefused pins that a recursive delete of a

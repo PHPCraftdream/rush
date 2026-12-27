@@ -7,9 +7,11 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/PHPCraftdream/rush/internal/agent/tools/libraryroot"
+	"github.com/PHPCraftdream/rush/internal/agent/tools/toolcore"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 )
 
@@ -171,9 +173,9 @@ type DiskProvider interface {
 
 	// WriteFile replaces name's entire content. It MUST be crash-atomic
 	// with respect to readers — either the old content or the whole new
-	// content, never a truncated prefix. OSDisk implements it with
-	// fsext.AtomicWriteFile (write-temp + fsync + rename); an in-memory
-	// provider gets this for free.
+	// content, never a truncated prefix. An existing file keeps its mode;
+	// perm is for a new one. OSDisk implements it with
+	// fsext.AtomicRewriteFile; an in-memory provider gets this for free.
 	WriteFile(ctx context.Context, name string, data []byte, perm fs.FileMode) error
 
 	// Remove deletes the single regular file name. The caller has
@@ -394,11 +396,42 @@ func (osDisk) MkdirAll(_ context.Context, dir string, perm fs.FileMode) error {
 }
 
 func (osDisk) WriteFile(_ context.Context, name string, data []byte, perm fs.FileMode) error {
-	return fsext.AtomicWriteFile(name, data, perm)
+	// A link must not be replaced by the rename inside AtomicRewriteFile:
+	// write to the real destination, even when that is a dangling link's
+	// target, and run the forbidden-write check on the actual destination.
+	dest, err := resolveWriteDestination(name)
+	if err != nil {
+		return err
+	}
+	if err := toolcore.CheckForbiddenWriteResolved(dest); err != nil {
+		return err
+	}
+	return fsext.AtomicRewriteFile(dest, data, perm)
 }
 
 func (osDisk) Remove(_ context.Context, name string) error {
 	return os.Remove(name)
+}
+
+// WriteFileApprovedOS commits newContent to an already-approved path for
+// scoped OS writes. The caller approved this exact path after resolving
+// links, so no link is re-followed here: the write proceeds directly on
+// the approved path only while it still resolves to itself. If a link
+// now sits at the path, its target was never approved and the write is
+// refused (fail closed).
+func WriteFileApprovedOS(_ context.Context, approved string, data []byte, perm fs.FileMode) error {
+	approved = filepath.Clean(approved)
+	resolved, err := resolveWriteDestination(approved)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(resolved) != approved {
+		return fmt.Errorf("refusing write: %s now resolves through a link to %s, which was not approved", approved, resolved)
+	}
+	if err := toolcore.CheckForbiddenWriteResolved(approved); err != nil {
+		return err
+	}
+	return fsext.AtomicRewriteFile(approved, data, perm)
 }
 
 func (osDisk) List(_ context.Context, req ListRequest) (ListResult, error) {

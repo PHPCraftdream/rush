@@ -45,7 +45,22 @@ var (
 	ConfigDiskSyncInterval        = &configDiskSyncInterval
 	CodexRefreshLockWait          = &codexRefreshLockWait
 	ConfigDiskSyncAfterTick       = &configDiskSyncAfterTick
+	// ConsentAdmitHook exposes the expansion-time admission barrier seam
+	// (consentAdmitTestHook): a deterministic barrier before the admission
+	// decision but outside the removable check, used by the sentinel
+	// regression.
+	ConsentAdmitHook = &consentAdmitTestHook
 )
+
+// ProjectScopedProviders lists the provider ids — plus "" for project-tier
+// options.network — that carry project-tier provenance in the candidate.
+func ProjectScopedProviders(c *Candidate) map[string]bool { return projectScopedProviders(c) }
+
+// ProjectScopedFields lists the per-provider FIELD provenance (api_key,
+// base_url, header.<k>) of the candidate's project-tier documents; fields a
+// project document does not name on a mixed id are global-inherited and
+// exempt from the expansion gate.
+func ProjectScopedFields(c *Candidate) map[string]map[string]bool { return projectScopedFields(c) }
 
 // Identity-preserving error exports.
 var (
@@ -806,10 +821,6 @@ func SetDefaultsForTest(c *Config, workingDir, dataDir string) { setDefaults(c, 
 
 // SetDefaults fills in what the config files left unset.
 func SetDefaults(c *Config, workingDir, dataDir string) { setDefaults(c, workingDir, dataDir) }
-
-func CandidateInputsChangedForTest(workingDir string, configPaths, externalPaths []string, fingerprints map[string]reloadFileFingerprint) bool {
-	return candidateInputsChanged(workingDir, configPaths, externalPaths, fingerprints)
-}
 
 func InitialMCPRevisionsForTest(cfg *Config) map[string]uint64 { return initialMCPRevisions(cfg) }
 
