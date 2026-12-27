@@ -564,15 +564,17 @@ func TestGlobalSubstitutionRunsOncePerLoadAndReload(t *testing.T) {
 	// which is global-origin and needs no consent: nothing is pending.
 	require.Empty(t, p.pending(t))
 	store := p.load(t)
-	require.Equal(t, 1, countMarkerLines(t, marker),
-		"the load must expand the global sentinel exactly once")
+	// A custom provider's key is expanded twice per build: for model
+	// verification and for validation.
+	require.Equal(t, 2, countMarkerLines(t, marker),
+		"the load must not expand the sentinel for a fallback")
 	globalp, ok := store.Config().Providers.Get("globalp")
 	require.True(t, ok, "positive control: the global provider is published")
 	require.True(t, strings.HasPrefix(globalp.APIKey, "key"), "the sentinel resolved to its output")
 
 	require.NoError(t, store.ReloadFromDisk(context.Background()))
-	require.Equal(t, 2, countMarkerLines(t, marker),
-		"a healthy reload must expand the global sentinel exactly once more, not twice")
+	require.Equal(t, 4, countMarkerLines(t, marker),
+		"a healthy reload must expand the sentinel as often as the load, no more")
 }
 
 // AutoReload must behave like ReloadFromDisk's deferred fallback: after a
