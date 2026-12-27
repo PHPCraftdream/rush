@@ -306,6 +306,21 @@ type HookConfig struct {
 	Command string `json:"command" jsonschema:"required,description=Shell command to execute when the hook fires"`
 	// Timeout in seconds. Default 30.
 	Timeout int `json:"timeout,omitempty" jsonschema:"description=Timeout in seconds for the hook command,default=30"`
+
+	// ConsentProvenance is an EPHEMERAL merge tag the config store injects
+	// (project tiers true, globals stripped false) so per-entry provenance
+	// rides the authoritative merge stages; it strips it after ValidateHooks
+	// and pins the per-entry admission instead, so it never reaches a
+	// published Config, persistence or a file. Exported so the typed
+	// round-trip through the workspace merge preserves it; hidden from the
+	// generated schema like RecentModels.
+	ConsentProvenance bool `json:"__rush_consent_project,omitempty" jsonschema:"-"`
+
+	// consentAdmission is the pinned use-time consent admission of THIS
+	// entry (attached per concrete entry; an identical global twin is
+	// exempt). Unexported and func-typed: never JSON round-tripped, and a
+	// locked carry travels with the entry that owns it.
+	consentAdmission func(ctx context.Context) error
 }
 
 // DisplayName returns the hook name for display purposes. It returns Name

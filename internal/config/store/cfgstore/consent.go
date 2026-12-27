@@ -416,6 +416,21 @@ func (c *ConsentScreen) ProviderAdmission() func(ctx context.Context, providerID
 	}
 }
 
+// HookAdmission returns the pinned use-time admission gate of the captured
+// artefact for PreToolUse hook commands — the gate hooks.Runner re-checks at
+// the actual firing (plan A.2-5 hooks). Every call re-reads the consent
+// record fresh under its file lock and compares epoch AND grants to the
+// captured artefact, independent of config reload; any difference and every
+// lock or read failure denies (fail closed). Nil when there is nothing to
+// gate: a nil or non-strict screen or no captured artefact — a project hook
+// could not have survived screening without one. nil-safe.
+func (c *ConsentScreen) HookAdmission() func(ctx context.Context) error {
+	if c == nil || !c.strict || c.artefact == nil {
+		return nil
+	}
+	return c.artefact.admit
+}
+
 // PendingProjectCommands lists the commands in docs that have no consent.
 func PendingProjectCommands(workingDir string, docs []docread.StableConfigDocument) []ProjectCommand {
 	approved := approvedCommands(workingDir)

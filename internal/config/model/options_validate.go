@@ -1,6 +1,7 @@
 package cfgmodel
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"path"
@@ -9,6 +10,27 @@ import (
 	"time"
 	"unicode"
 )
+
+// HookConsentGate returns the pinned use-time project consent admission of
+// this hook entry, or nil when the entry carries no project-tier provenance
+// (a global hook, including an identical-tuple twin, and every entry of a
+// non-consent-gated candidate). hooks.Runner calls it at the actual firing;
+// the pinned closure re-reads the consent record fresh under its file lock
+// and fails closed (ErrConsentEpochChanged family). nil-safe.
+func (h HookConfig) HookConsentGate() func(context.Context) error {
+	return h.consentAdmission
+}
+
+// SetHookConsentAdmission attaches the pinned use-time admission to this
+// entry. Called by the config store while building a consent-gated
+// candidate (the store cannot touch the unexported field directly); never
+// re-stamped after publication.
+func (h *HookConfig) SetHookConsentAdmission(admission func(context.Context) error) {
+	h.consentAdmission = admission
+}
+
+// NormalizeHookEvent folds a hook event key onto its canonical name.
+func NormalizeHookEvent(name string) string { return normalizeHookEvent(name) }
 
 // ValidateAutoPurgeOptions checks options.auto_purge_max_age.
 func ValidateAutoPurgeOptions(options *Options) error {
