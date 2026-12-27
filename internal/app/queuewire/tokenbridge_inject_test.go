@@ -98,9 +98,9 @@ func TestInjectDrainConsumesFencedIntentIntoTheRealStore(t *testing.T) {
 // token is NOT the issued one (the generation advanced between queue_send
 // and the PrepareStep) is skipped by the drain — never spliced — and stays
 // leased for the release/reconciliation path (plan 2.3b step 3). Mutation —
-// in inject.go ConsumeInject change the fence compare to
-// `payload.Inject.TargetToken != ""` (compiles) — every intent with any
-// token consumes, so this test's still-leased assertion fails.
+// in inject.go ConsumeInject replace the fence condition with `if false {`
+// (compiles) — every intent consumes, so this test's still-leased assertion
+// fails.
 func TestInjectDrainSkipsFencedIntentLeavesItForRelease(t *testing.T) {
 	const sessionID = "sess-inject"
 	conn, exec, store := injectStoreFixture(t, sessionID)

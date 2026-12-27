@@ -295,7 +295,7 @@ func TestInjectExpireRestoresRefsAndKeepsDraftRecoverable(t *testing.T) {
 	require.Equal(t, 0, transcriptRowCount(t, conn, sessionID))
 	// The released ref is ordinary pending work again: the dispatcher's
 	// ready prefix promotes it (payload text in the promoted aggregate).
-	require.Equal(t, 1, pendingCount(t, conn, sessionID))
+	require.Equal(t, int64(1), pendingCount(t, conn, sessionID))
 }
 
 // TestInjectDraftOnlyIntentHoldsItsSlot.
