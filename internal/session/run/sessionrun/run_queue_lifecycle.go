@@ -31,6 +31,22 @@ func (p *RunQueuePump) Start() {
 	slog.Info("run_queue_pump: started", "instance_id", p.cfg.PumpInstanceID)
 }
 
+// Kick requests one coalesced extra scan of the durable queue: the buffered
+// channel collapses a burst of admission kicks (branch 5 WS handlers) into a
+// single ScanHook run plus pending-entries scan on the pump's own loop —
+// there is no second goroutine, ticker or scheduler. Inert before Start and
+// after Stop (a buffered send nobody receives is simply dropped) and inert
+// without a ScanHook.
+func (p *RunQueuePump) Kick() {
+	if p.cfg.ScanHook == nil {
+		return
+	}
+	select {
+	case p.queueKick <- struct{}{}:
+	default:
+	}
+}
+
 // Stop gracefully shuts down the pump goroutine.
 // Waits for all in-flight executeEntry workers to finish with a 5-second grace period.
 // Returns true if shutdown was forced (workers still running after grace period),
@@ -153,17 +169,38 @@ func (p *RunQueuePump) run() {
 		}
 	}()
 
-	// Initial tick on startup to recover any orphaned work
+	// Initial tick: the scan hook runs INSIDE tick(), after the expired-
+	// lease cleanup and BEFORE the pending scan/admission, so a stale web
+	// row can never be re-leased ahead of its runtime reconcile (branch 5).
 	p.tick()
 
 	for {
 		select {
 		case <-p.ctx.Done():
 			return
+		case <-p.queueKick:
+			// Coalesced admission kick (branch 5): one extra tick per burst;
+			// the hook runs inside the tick at the ordered position.
+			p.tick()
 		case <-ticker.C():
 			p.tick()
 		}
 	}
+}
+
+// runScanHook runs cfg.ScanHook INSIDE the tick — after the expired-lease
+// cleanup (step 1) and before the pending-entries scan/admission (step 2) —
+// reusing the tick's deadline-bound context (5s budget, P1-1): a wedged
+// hook can never outlive the pump's own shutdown deadline, and an expired
+// web row's lease is already recovered before the hook's runtime reconcile
+// sees it. Failure handling belongs to the hook (the dispatcher logs and
+// skips); the pump only bounds it. DrainSessionNow — the one alternative
+// scanner that can lease a web row — invokes it before its own lease loop.
+func (p *RunQueuePump) runScanHook(ctx context.Context) {
+	if p.cfg.ScanHook == nil {
+		return
+	}
+	p.cfg.ScanHook(ctx)
 }
 
 // RecoverExpiredLeases returns rows with a lapsed lease to 'pending',
@@ -206,6 +243,13 @@ func (p *RunQueuePump) tick() {
 		}
 	}
 	p.busyBackoffMu.Unlock()
+
+	// Step 1.9: the dispatcher's piggyback (branch 5): runtime reconcile +
+	// promotion run AFTER the expired-lease cleanup and BEFORE the pending
+	// scan/admission, so a stale web row can never be re-leased ahead of
+	// its pre-marker unfreeze or uncertain settle. Reuses this tick's
+	// deadline-bound context.
+	p.runScanHook(ctx)
 
 	// Step 2: Scan for pending entries (and now-recovered stale leases)
 	pending, err := p.cfg.Sessions.ListPendingRunQueueEntries(ctx)
