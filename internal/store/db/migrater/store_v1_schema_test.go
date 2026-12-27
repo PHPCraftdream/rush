@@ -299,6 +299,9 @@ func TestStoreV1FixtureMatchesEmbeddedSchemaMinusOmittedObjects(t *testing.T) {
 		omitted[name] = true
 	}
 	omitted["batch_local_question_profiles"] = true
+	omitted["web_queue_items"] = true
+	omitted["web_queue_ops"] = true
+	omitted["web_queue_blobs"] = true
 	// The ROUTE migration is an additive extension to question and decision records.
 	for _, table := range []string{
 		"batch_effect_operations", "batch_effect_decisions", "batch_effect_steps", "batch_delegation_joins",
@@ -390,4 +393,39 @@ func TestBatchLogicMigrationPreservesLegacyRowsAndLeavesNewTablesEmpty(t *testin
 	require.ElementsMatch(t,
 		[]string{"root_id", "owner_session_id", "sequence", "node_id", "ordinal"},
 		tableColumns(t, conn, "batch_logic_add_delta"))
+}
+
+func TestWebQueueMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	conn, err := OpenDB(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	conn.SetMaxOpenConns(1)
+	ctx := t.Context()
+	fsys, err := ActiveFS()
+	require.NoError(t, err)
+	provider, err := newMigrationProvider(conn, fsys)
+	require.NoError(t, err)
+	_, err = provider.UpTo(ctx, 20261227000001)
+	require.NoError(t, err)
+	objects := sqliteObjects(t, conn, nil)
+	for _, key := range []string{
+		"table:web_queue_items", "table:web_queue_ops", "table:web_queue_blobs",
+	} {
+		require.Contains(t, objects, key, key)
+	}
+	result, err := provider.Down(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, result.Source)
+	require.Equal(t, int64(20261227000001), result.Source.Version)
+	objects = sqliteObjects(t, conn, nil)
+	for _, key := range []string{
+		"table:web_queue_items", "table:web_queue_ops", "table:web_queue_blobs",
+	} {
+		require.NotContains(t, objects, key, key)
+	}
+	require.Contains(t, objects, "table:sessions")
+	for _, name := range queryNames(t, conn, `SELECT name FROM sqlite_master WHERE tbl_name LIKE 'web_queue_%'`) {
+		t.Errorf("web queue object survived Down: %s", name)
+	}
 }
