@@ -365,7 +365,9 @@ type codexWSConsentHost struct {
 }
 
 func (h codexWSConsentHost) ResponsesWSManager() *nettransport.ResponsesWSManager { return h.manager }
-func (h codexWSConsentHost) ResponsesWSSnapshot() (*config.Config, uint64)        { return h.snapshot() }
+
+func (h codexWSConsentHost) ResponsesWSSnapshot() (*config.Config, uint64) { return h.snapshot() }
+
 func (h codexWSConsentHost) ResponsesWSResolveHTTPClient(*config.Config, config.ProviderConfig) (*http.Client, error) {
 	return h.client, nil
 }
