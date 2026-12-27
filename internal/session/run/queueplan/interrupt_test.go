@@ -423,7 +423,7 @@ func TestCrossProcessReconcileDeadlineAndClaim(t *testing.T) {
 	claim, settled, err := b.ClaimInterrupt(t.Context(), other, sessionID, "op-int")
 	require.NoError(t, err)
 	require.NotNil(t, claim, "a fresh accepted intent is claimable")
-	require.Nil(t, settled)
+	require.Empty(t, settled.Receipt.Outcome, "a claimable intent is not settled")
 	clk.now = clk.now.Add(6 * time.Second)
 	n, err = e.ReconcileIntents(t.Context(), sessionID)
 	require.NoError(t, err)
@@ -475,7 +475,6 @@ func TestDelayedSenderNeverSignalsAfterReconcileWins(t *testing.T) {
 	claim, settled, err := b.ClaimInterrupt(t.Context(), conn, sessionID, "op-int")
 	require.NoError(t, err)
 	require.Nil(t, claim, "a reconciled intent is not claimable — the sender must not signal")
-	require.NotNil(t, settled)
 	require.Equal(t, OutcomeUncertain, settled.Receipt.Outcome)
 }
 
