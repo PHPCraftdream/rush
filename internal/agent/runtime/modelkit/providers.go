@@ -1,6 +1,7 @@
 package modelkit
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -376,8 +377,15 @@ func IsUnauthorized(err error) bool {
 // ResolveProviderHTTPClient builds the *http.Client this provider's
 // outbound connections should use, composing the resolved proxy/DNS/DoH
 // network config with the existing Options.Debug request/response
-// logging. Returns nil when NEITHER is configured, so callers fall back
-// to the provider SDK's own default client unchanged.
+// logging, and installs the provider consent admission gate (plan
+// A.2-5/A.4-4) at the terminal RoundTrip so every DISTINCT attempt —
+// initial request, explicit SDK retry, redirect hop, keep-alive reuse —
+// is freshly admitted (stdlib transport-internal replay inside one
+// RoundTrip is not separately admitted). Returns nil when NEITHER network policy NOR an
+// admission gate applies, so callers fall back to the provider SDK's
+// own default client unchanged (byte-identical to the pre-gate
+// behavior). The config-package WS live-policy path and the OAuth token
+// sources both resolve through here, so their clients are gated too.
 //
 // cfg MUST be the SAME pinned *config.Config snapshot the caller used to
 // resolve providerCfg (F6): this used to read the global network defaults
@@ -387,6 +395,14 @@ func IsUnauthorized(err error) bool {
 // mixed pairing that then persisted for the rest of the call. Threading
 // the caller's snapshot down makes both reads one atomic read.
 func ResolveProviderHTTPClient(cfg *config.Config, providerCfg config.ProviderConfig) (*http.Client, error) {
+	return ResolveProviderHTTPClientWithAdmission(cfg, providerCfg, ProviderAdmissionFromConfig(cfg, providerCfg.ID))
+}
+
+// ResolveProviderHTTPClientWithAdmission is ResolveProviderHTTPClient
+// with the admission gate injected (tests and callers that hold the
+// gate out-of-band). admit nil + no debug + no network config preserves
+// today's nil return exactly.
+func ResolveProviderHTTPClientWithAdmission(cfg *config.Config, providerCfg config.ProviderConfig, admit func(context.Context) error) (*http.Client, error) {
 	resolved := nettransport.ResolveNetworkConfig(cfg.Options.Network, providerCfg.Network)
 	networkClient, err := nettransport.BuildHTTPClient(resolved)
 	if err != nil {
@@ -396,12 +412,16 @@ func ResolveProviderHTTPClient(cfg *config.Config, providerCfg config.ProviderCo
 		// the original error so errors.Is/As classification is intact.
 		return nil, fmt.Errorf("provider %q: build network client: %w", providerCfg.ID, redactNetworkError(err))
 	}
-	if !cfg.Options.Debug {
+	if admit == nil && !cfg.Options.Debug {
 		return networkClient, nil
 	}
 	base := http.RoundTripper(http.DefaultTransport)
 	if networkClient != nil {
 		base = networkClient.Transport
+	}
+	base = nettransport.NewAdmissionRoundTripper(base, admit)
+	if !cfg.Options.Debug {
+		return &http.Client{Transport: base}, nil
 	}
 	return log.NewHTTPClientWithTransport(base), nil
 }
@@ -468,4 +488,54 @@ func redactNetworkError(err error) error {
 func ResponsesWSReplayForbidden(err error) bool {
 	var guard interface{ NoReplay() bool }
 	return errors.As(err, &guard) && guard.NoReplay()
+}
+
+// ProviderAdmissionError is the TERMINAL error returned when a consent
+// admission gate denies a provider request. Terminal: the turn-failure
+// path (turnstep) renders it as a finish part; it must never be retried,
+// merged into an unauthorized-refresh flow, or restamped with fresher
+// config state. Unwrap reaches the config-side cause (typically a
+// ProjectConsentError).
+type ProviderAdmissionError struct {
+	ProviderID string
+	Err        error
+}
+
+func (e *ProviderAdmissionError) Error() string {
+	return fmt.Sprintf("provider %q blocked: project consent admission denied: %v", e.ProviderID, e.Err)
+}
+
+func (e *ProviderAdmissionError) Unwrap() error { return e.Err }
+
+// ProviderAdmissionFromConfig resolves the admission gate for providerID
+// from the SAME pinned cfg snapshot the caller built the provider from
+// (F6) and wraps every denial in the terminal *ProviderAdmissionError.
+// Nil means "nothing to enforce" (callers treat that as allow with zero
+// behavior change). The EMPTY providerID is passed through to the config
+// API untouched: a custom literal-credential build
+// (buildProviderWithLiteralCredentials clears providerCfg.ID) still
+// inherits the project-scoped options.network, so the config side owns
+// what empty means (network-only) — the agent seam never invents or
+// restamps an identity here.
+func ProviderAdmissionFromConfig(cfg *config.Config, providerID string) func(context.Context) error {
+	if cfg == nil {
+		return nil
+	}
+	admit := cfg.ProviderAdmission(providerID)
+	if admit == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if err := admit(ctx); err != nil {
+			return &ProviderAdmissionError{ProviderID: providerID, Err: err}
+		}
+		return nil
+	}
+}
+
+// IsProviderAdmissionDenied reports whether err is a consent admission
+// denial (terminal classification helper).
+func IsProviderAdmissionDenied(err error) bool {
+	var admission *ProviderAdmissionError
+	return errors.As(err, &admission)
 }

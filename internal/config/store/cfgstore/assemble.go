@@ -49,6 +49,22 @@ type Candidate struct {
 	Documents      []docread.StableConfigDocument
 	External       []docread.StableConfigDocument
 	KnownProviders []catwalk.Provider
+	// WorkingDir and GlobalDataPath mirror the spec; projectScopedProviders
+	// uses them to classify documents by trust level.
+	WorkingDir     string
+	GlobalDataPath string
+	// ScreenedDocuments are the documents the candidate actually applied
+	// (after the consent screen, including any carry-forward sections);
+	// WorkspaceDocument is the decoded workspace config, also project-tier.
+	// projectScopedProviders reads project-tier provenance from these.
+	ScreenedDocuments []docread.StableConfigDocument
+	WorkspaceDocument []byte
+	// CarriedProjectNetwork: the locked-policy carry replaced the candidate's
+	// options.network with the previous generation's value, whose provenance
+	// is the previous generation's, not the candidate documents'. Tri-state:
+	// nil means no carry fired (documents govern); non-nil is the carried
+	// value's provenance.
+	CarriedProjectNetwork *bool
 }
 
 // AssembleCandidate reads, merges and validates every config input.
@@ -59,7 +75,7 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	// Every deterministic candidate, absent paths included: this closes the
 	// create-after-discovery gap.
 	groups := docread.LookupConfigCandidateGroups(spec.WorkingDir)
-	c := &Candidate{ConfigPaths: append(groups.Global, groups.Project...)}
+	c := &Candidate{ConfigPaths: append(groups.Global, groups.Project...), WorkingDir: spec.WorkingDir, GlobalDataPath: spec.GlobalDataPath}
 
 	_, loadedPaths, fingerprints, documents, err := loadConfigCandidateStableForWorkingDir(c.ConfigPaths, spec.WorkingDir)
 	if err != nil {
@@ -68,6 +84,7 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	c.LoadedPaths, c.Fingerprints, c.Documents = loadedPaths, fingerprints, documents
 
 	screenedDocs := spec.Screen.Documents(documents)
+	c.ScreenedDocuments = screenedDocs
 	screened, _, _ := docread.ConfigDocumentBytes(screenedDocs)
 	cfg, err := loadFromBytes(screened)
 	if err != nil {
@@ -173,6 +190,11 @@ func (c *Candidate) mergeWorkspace(spec CandidateSpec) error {
 		if data, err = docread.DecodeConfigDocument(discovery, data); err != nil {
 			return fmt.Errorf("failed to decode workspace config %s: %w", c.WorkspacePath, err)
 		}
+		// Provenance follows the bytes the candidate actually APPLIES (the
+		// consent-screened ones, screened once here); the raw bytes stay on
+		// c.Documents for the integrity checks, which must always see the
+		// real file.
+		c.WorkspaceDocument = spec.Screen.Document(discovery, data)
 	case !os.IsNotExist(readErr):
 		return fmt.Errorf("failed to read workspace config %s: %w", c.WorkspacePath, readErr)
 	}
@@ -191,7 +213,7 @@ func (c *Candidate) mergeWorkspace(spec CandidateSpec) error {
 	if !json.Valid(data) {
 		return fmt.Errorf("invalid JSON in config file %s", c.WorkspacePath)
 	}
-	merged, err := loadFromBytes([][]byte{mustMarshalConfig(cfg), spec.Screen.Document(discovery, data)})
+	merged, err := loadFromBytes([][]byte{mustMarshalConfig(cfg), c.WorkspaceDocument})
 	if err != nil {
 		return fmt.Errorf("failed to merge workspace config %s: %w", c.WorkspacePath, err)
 	}
@@ -211,6 +233,120 @@ func validateLimits(options *cfgmodel.Options) error {
 		return err
 	}
 	return cfgmodel.ValidateRunLimits(options)
+}
+
+// projectScopedProviders derives the project-tier provenance of the merged
+// candidate from the documents it actually applied: the consent-screened
+// documents (which include any carry-forward sections) plus the workspace
+// config. Classification is structural, per encoding/json member semantics
+// (case-insensitive member matching, never a comparison of resolved or raw
+// field values):
+//
+//   - a provider id under any non-global document's providers object tags
+//     that whole merged provider entry;
+//   - the candidate's options.network tags "" (the empty provider id the
+//     dispatch side consumes), but ONLY when the locked-policy carry did not
+//     replace it: a carried network keeps the previous generation's
+//     provenance (Candidate.CarriedProjectNetwork), so a carried global
+//     proxy is never denied and a carried project network is never laundered;
+//   - a project-tier options.responses_transport (never carried) tags every
+//     configured provider id.
+func projectScopedProviders(c *Candidate) map[string]bool {
+	trust := &ConfigStore{workingDir: c.WorkingDir, globalDataPath: c.GlobalDataPath}
+	scoped := map[string]bool{}
+	if c.CarriedProjectNetwork != nil && *c.CarriedProjectNetwork {
+		scoped[""] = true
+	}
+	tagProviders := func() {
+		if c.Config == nil || c.Config.Providers == nil {
+			return
+		}
+		for id := range c.Config.Providers.Seq2() {
+			scoped[id] = true
+		}
+	}
+	docs := candidateProjectDocs(c, trust)
+	for _, data := range docs {
+		var probe struct {
+			Providers map[string]json.RawMessage `json:"providers"`
+			Options   struct {
+				Network            json.RawMessage `json:"network"`
+				ResponsesTransport string          `json:"responses_transport"`
+			} `json:"options"`
+		}
+		if err := json.Unmarshal(data, &probe); err != nil {
+			continue
+		}
+		for id := range probe.Providers {
+			scoped[id] = true
+		}
+		if (c.CarriedProjectNetwork == nil) && len(probe.Options.Network) > 0 && string(probe.Options.Network) != "null" {
+			scoped[""] = true
+		}
+		if probe.Options.ResponsesTransport != "" {
+			tagProviders()
+		}
+	}
+	return scoped
+}
+
+// candidateProjectDocs collects the non-global documents the candidate
+// actually applied (consent-screened, carry-forward included) plus the
+// workspace config — project-tier by construction (it lives under the
+// project's data directory).
+func candidateProjectDocs(c *Candidate, trust *ConfigStore) [][]byte {
+	docs := make([][]byte, 0, len(c.ScreenedDocuments)+1)
+	for _, document := range c.ScreenedDocuments {
+		if !document.Present || trust.globalConfigFile(document.Path) {
+			continue
+		}
+		docs = append(docs, document.Data)
+	}
+	if len(c.WorkspaceDocument) > 0 {
+		docs = append(docs, c.WorkspaceDocument)
+	}
+	return docs
+}
+
+// projectScopedFields derives per-provider FIELD provenance from the same
+// project-tier documents: which fields of a mixed id (present in global AND
+// project documents) actually came from a project document. Direct fields
+// are exact — api_key, base_url, each extra_headers key as "header.<k>" — so
+// a project doc that only sets base_url never gates an inherited global
+// api_key. Discover/composed values have no doc-level field and stay on the
+// provider-level wildcard.
+func projectScopedFields(c *Candidate) map[string]map[string]bool {
+	trust := &ConfigStore{workingDir: c.WorkingDir, globalDataPath: c.GlobalDataPath}
+	fields := map[string]map[string]bool{}
+	for _, data := range candidateProjectDocs(c, trust) {
+		var probe struct {
+			Providers map[string]struct {
+				APIKey       *json.RawMessage           `json:"api_key"`
+				BaseURL      *json.RawMessage           `json:"base_url"`
+				ExtraHeaders map[string]json.RawMessage `json:"extra_headers"`
+			} `json:"providers"`
+		}
+		if json.Unmarshal(data, &probe) != nil {
+			continue
+		}
+		for id, entry := range probe.Providers {
+			set := fields[id]
+			if set == nil {
+				set = map[string]bool{}
+				fields[id] = set
+			}
+			if entry.APIKey != nil {
+				set["api_key"] = true
+			}
+			if entry.BaseURL != nil {
+				set["base_url"] = true
+			}
+			for k := range entry.ExtraHeaders {
+				set["header."+k] = true
+			}
+		}
+	}
+	return fields
 }
 
 // rejectNonGlobalWorktreePublish refuses options.worktree.publish in any
@@ -286,6 +422,10 @@ func ConfigureCandidate(
 	if err := provresolve.ConfigureProvidersWithScope(ctx, cfg, baseEnv, resolver, c.KnownProviders, dropField, cliModels, discoveryProviders); err != nil && !screen.Tolerates(err) {
 		return fmt.Errorf("failed to configure providers: %w", err)
 	}
+	// Pin the use-time consent admission to the candidate: the gate closes
+	// over the artefact captured BEFORE assembly and is never re-stamped, so
+	// a published Config exposes exactly what its build was consented for.
+	cfg.SetProviderConsentGate(screen.ProviderAdmission(), projectScopedProviders(c))
 	if admit != nil {
 		if err := admit(); err != nil {
 			return fmt.Errorf("failed to configure providers: %w", err)

@@ -349,3 +349,57 @@ func (c *transportCache) sharedTransport(rs resolved) *http.Transport {
 func (c *transportCache) cacheTransport(rs resolved, main *http.Transport, resolver []*http.Transport) {
 	c.put(transportCacheKey(rs), main, resolver)
 }
+
+// ---- Provider consent admission at the terminal HTTP boundary
+// (plan A.2-5/A.2-6/A.4-4). The admission authority lives in the config
+// package ((*config.Config).ProviderAdmission); this package only
+// enforces it at send time. Gating here covers each DISTINCT RoundTrip
+// call: the initial request, each SDK/explicit retry, each redirect
+// hop, and each attempt reusing an already-open keep-alive connection
+// — configured-client path included (cached transports share the inner
+// transport, never the gate). Residual NOT covered: stdlib
+// net/http.Transport's internal replay (shouldRetryRequest, e.g. after
+// an idle-connection reset) re-runs INSIDE the delegated RoundTrip
+// without a new outer call; a nil gate means "nothing to enforce" and
+// preserves today's behavior byte-identically.
+
+// NewAdmissionRoundTripper wraps base so every distinct terminal HTTP
+// attempt is admitted immediately before send. base nil means
+// http.DefaultTransport (wrapped, never mutated). admit nil returns
+// base itself — no wrapper, no behavior change.
+func NewAdmissionRoundTripper(base http.RoundTripper, admit func(context.Context) error) http.RoundTripper {
+	if admit == nil {
+		if base == nil {
+			return http.DefaultTransport
+		}
+		return base
+	}
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return admissionRoundTripper{base: base, admit: admit}
+}
+
+// admissionRoundTripper is the per-attempt consent boundary. It reads
+// only req.Context() and never mutates the request (RoundTrip contract).
+type admissionRoundTripper struct {
+	base  http.RoundTripper
+	admit func(context.Context) error
+}
+
+func (a admissionRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Per attempt: net/http re-calls RoundTrip for every explicit SDK
+	// retry and redirect hop and for each request on a reused
+	// connection — each is a fresh upstream send and must be freshly
+	// admitted. Removal oracle: deleting this call makes mid-call
+	// revoke tests see a second upstream request.
+	if err := a.admit(req.Context()); err != nil {
+		// RoundTripper contract: the transport took ownership of
+		// req.Body only on success, so a denial must close it here.
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	return a.base.RoundTrip(req)
+}

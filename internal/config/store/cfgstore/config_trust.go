@@ -53,6 +53,11 @@ type substitutionHold struct {
 	sections      map[string]map[string]any
 	locked        bool
 	workspacePath string // signed, so not tracked
+	// approved, when non-nil, replaces the store's trust sets for this hold:
+	// only these durable consent grants (command hashes) apply. A strict full
+	// reload with a changed consent artefact sets it so start-up admissions
+	// (substAllowed) can never restore a revoked grant.
+	approved map[string]struct{}
 }
 
 // newReloadHold screens a reload of the generation prev.
@@ -137,6 +142,84 @@ func (s *ConfigStore) newSubstitutionHold(prev map[string]any) *substitutionHold
 	return &substitutionHold{store: s, prev: prev, next: map[string]any{}}
 }
 
+// trusted reports whether the command identified by key applies to this hold:
+// a strict consent hold consults only the captured durable grants (approved),
+// everything else falls back to the store's trust sets.
+func (h *substitutionHold) trusted(key string) bool {
+	if h.approved != nil {
+		_, ok := h.approved[commandHash(key)]
+		return ok
+	}
+	return h.store.trusted(key)
+}
+
+// sameArtefact reports whether a carries the same consent as prev: the same
+// record identity and epoch, and the exact same grant set.
+func sameArtefact(prev, a *consentArtefact) bool {
+	if prev == nil || a == nil {
+		return prev == nil && a == nil
+	}
+	return prev.epoch == a.epoch && prev.project == a.project && prev.path == a.path && maps.Equal(prev.grants, a.grants)
+}
+
+// newConsentReloadHold screens a strict full reload against the consent
+// artefact a freshly captured from the durable record, compared with the one
+// prev was built under. When the artefact is unchanged, the hold keeps the
+// existing semantics: the previous accepted documents (operator-approved UI
+// admissions and prior approved project docs) and, under a settings lock, the
+// carried unsigned blocks. When it changed, a locked store refuses the reload
+// outright rather than re-stamping the carried merged locked state (the
+// previous generation, with its global hooks and provider endpoints, stays
+// published); an unlocked store switches the hold to the captured grants
+// alone, dropping the previous documents and unsigned carry so a revoked
+// grant cannot come back through the raw previous generation, while the
+// global-config exemption and the consent diagnostics still apply.
+func (s *ConfigStore) newConsentReloadHold(prev *storeSnapshot, a *consentArtefact) (*substitutionHold, error) {
+	if sameArtefact(prev.consent, a) {
+		h := s.newReloadHold(prev)
+		// The hold still consults only the captured durable grants, never
+		// the store's start-up admissions: after one reload under a new
+		// epoch, substAllowed may hold grants the record no longer carries.
+		// Only prev's accepted documents provide the fallback, and they
+		// were screened under this same artefact.
+		if a != nil {
+			h.approved = a.grants
+		}
+		return h, nil
+	}
+	// A consent record this generation was not built from, or none at all:
+	// nothing the previous generation admitted may survive.
+	if s.settings != nil && s.settings.AnyLockExists() {
+		slog.Warn("Project consent changed while settings are locked; keeping the previous configuration; restart rush and review it with `rush trust`",
+			"project", consentProjectName(prev.consent, a))
+		return nil, ErrConsentEpochChanged
+	}
+	slog.Warn("Project consent changed: previously approved project commands are not applied; review them with `rush trust`",
+		"project", consentProjectName(prev.consent, a))
+	h := s.newSubstitutionHold(map[string]any{})
+	h.sections = map[string]map[string]any{}
+	h.seen = map[string]bool{}
+	h.workspacePath = prev.workspacePath
+	if a != nil {
+		h.approved = a.grants
+	} else {
+		h.approved = map[string]struct{}{}
+	}
+	return h, nil
+}
+
+// consentProjectName names the project the changed consent belongs to, for
+// diagnostics; prev's project when a carries none.
+func consentProjectName(prev, a *consentArtefact) string {
+	if a != nil && a.project != "" {
+		return a.project
+	}
+	if prev != nil {
+		return prev.project
+	}
+	return ""
+}
+
 // documents returns docs with every refused value restored or removed.
 func (h *substitutionHold) documents(docs []stableConfigDocument) []stableConfigDocument {
 	out := slices.Clone(docs)
@@ -190,7 +273,7 @@ func (h *substitutionHold) screen(file string, path []string, cur, prev any) (an
 	case []any:
 		if h.store.strict && isWorktreeHooks(path) {
 			for _, child := range v {
-				if !h.store.trusted(worktreeHookKey(path, child)) {
+				if !h.trusted(worktreeHookKey(path, child)) {
 					h.warn(file, path)
 					old, ok := prev.([]any)
 					return old, ok
@@ -226,7 +309,7 @@ func (h *substitutionHold) screen(file string, path []string, cur, prev any) (an
 // process fields stay, and a server that had no previous entry is dropped.
 func (h *substitutionHold) screenServer(file string, path []string, cur, prev map[string]any) (map[string]any, bool) {
 	key, ok := serverKey(path[1], cur, h.store.strict)
-	if !ok || h.store.trusted(key) {
+	if !ok || h.trusted(key) {
 		return cur, true
 	}
 	h.warn(file, path)
@@ -341,7 +424,7 @@ func (h *substitutionHold) refuses(path []string, value any) bool {
 		}
 	case string:
 		if isCommand(path, v, h.store.strict) {
-			return !h.store.trusted(substitutionKey(path, v))
+			return !h.trusted(substitutionKey(path, v))
 		}
 	}
 	return false
@@ -545,9 +628,21 @@ func (s *ConfigStore) persistConsent(path []string, value any) {
 
 // keepLockedPolicy keeps the blocks rush never writes as they were while a
 // settings lock is set: a change to them on disk is a direct edit.
-func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config) {
+//
+// allowCarry gates the carry itself. A strict full reload screens the consent
+// record (newConsentReloadHold) before assembly; this function re-checks the
+// settings lock separately, so a lock that appeared in between would otherwise
+// stamp the previous generation's merged hooks, permissions and network onto a
+// candidate built under a fresh consent epoch. With allowCarry false, carrying
+// under a live settings lock is refused with ErrConsentEpochChanged instead.
+// The only caller (reload.go) passes allowCarry exactly when its own consent
+// comparison shows the candidate was built under the same artefact prev was.
+func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config, allowCarry bool) (carriedProjectNetwork *bool, err error) {
 	if prev == nil || s.settings == nil || !s.settings.AnyLockExists() {
-		return
+		return nil, nil
+	}
+	if !allowCarry {
+		return nil, ErrConsentEpochChanged
 	}
 	cfg.Hooks = prev.Hooks
 	cfg.Permissions = prev.Permissions
@@ -556,7 +651,14 @@ func (s *ConfigStore) keepLockedPolicy(cfg, prev *Config) {
 			slog.Warn("Settings are locked: changed network settings are not applied; restart rush to apply them")
 		}
 		cfg.Options.Network = prev.Options.Network
+		// Tri-state: nil would mean "no carry", so the carried value's
+		// provenance — the previous generation's, an exact scoped metadata
+		// claim — is returned as a non-nil bool. A carried global network
+		// (false) is never misread as a rejected new project network.
+		carried := prev.ProjectNetworkScoped()
+		return &carried, nil
 	}
+	return nil, nil
 }
 
 // splitDocuments separates the documents outside the project from the project
