@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Added: schema and protocol groundwork for the planned durable web run queue (additive `web_queue_*` tables, wire command/event constants, and auth classification entries). The queue remains inactive — no queries, handlers, or behavior change in this step.
+
 - Fixed: the `agent` tool works with a custom role; a role that cannot be resolved is reported to the model instead of ending the run.
 
 - Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.

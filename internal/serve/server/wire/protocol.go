@@ -133,6 +133,23 @@ const (
 	CmdPing = "ping"
 )
 
+const (
+	CmdQueueSnapshot = "queue_snapshot"
+	CmdQueueStatus   = "queue_status"
+	CmdQueueEnqueue  = "queue_enqueue"
+	CmdQueueEdit     = "queue_edit"
+	CmdQueueRemove   = "queue_remove"
+	CmdQueueSend     = "queue_send"
+	CmdQueueRetry    = "queue_retry"
+)
+
+const (
+	EventQueueState     = "queue_state"
+	EventQueueReceipt   = "queue_receipt"
+	EventQueueExecution = "queue_execution"
+	EventQueueHint      = "queue_hint"
+)
+
 // Payload structs for inbound commands.
 
 // Inbound payload structs — json tags use camelCase to match the JS client.

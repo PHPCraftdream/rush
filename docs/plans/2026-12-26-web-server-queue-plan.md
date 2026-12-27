@@ -108,10 +108,10 @@ Five vertical increments (§5), each independently shippable.
   `cancel_agent`, … — [TODAY]
   `internal/serve/server/ws/wsapi/dispatch.go:11-24`.
 - Real gate order: authorization (`Client.AuthorizeIncoming`,
-  `internal/serve/server/hub/scope.go:307-331`) → `RefuseForeignSession` → `wsapi.Dispatch` → …
+  `internal/serve/server/hub/scope.go:Client.AuthorizeIncoming`) → `RefuseForeignSession` → `wsapi.Dispatch` → …
   → `CmdPing` answered inline (never queued; a busy worker must not look
   like a dead link) — [TODAY]
-  `internal/serve/server/server/dispatch.go:39-63`.
+  `internal/serve/server/server/dispatch.go:44-63`.
 - `handleSendMessage` [TODAY `internal/serve/server/ws/wsapi/agent.go:185-303`]: refuses child runs
   :192-194; hard attachment-save errors :206-209; model overrides payload >
   DB session > defaults; `context.WithoutCancel` decoupling + pre-run busy
@@ -204,7 +204,7 @@ Five vertical increments (§5), each independently shippable.
   1. **UI listener** (`uiAuth`) — cookie/token verified by `Auth.Middleware`
      before the upgrade; the connection gets **no principal**
      (`c.auth == nil`) and `AuthorizeIncoming` returns 0 immediately for it
-     [TODAY `internal/serve/server/hub/scope.go:312-314`]; it alone carries
+     [TODAY `internal/serve/server/hub/scope.go:Client.AuthorizeIncoming`]; it alone carries
      `trustedSettingsWrite` [TODAY `internal/serve/server/hub/gate.go:111-117`]. The server sends
      **no** Hello frame on this listener.
   2. **Token (non-UI) listener** — bearer-token auth; the server sends the
@@ -218,17 +218,18 @@ Five vertical increments (§5), each independently shippable.
      client hello.
 - Authorization pipeline per frame (token listener): pinned-session
   visibility (`ResolvePinnedCommand`, field match ⇒ 404, deny class ⇒ 403)
-  [TODAY `internal/serve/server/apiauth/resolution.go:109-125`] → batch-only → scope check
+  [TODAY `internal/serve/server/apiauth/resolution.go:ResolvePinnedCommand`] → batch-only → scope check
   (`AuthorizeCommand` against `commandScopes`, admin policy) →
   `agentWorkCommands` permission-mode gate (`MayAutoApprove`: principal
   mode `auto` + admin scope or listener `AllowAutoApprove`) — [TODAY
-  `internal/serve/server/hub/scope.go:99-135,307-331`; `internal/serve/server/apiauth/resolution.go:68-104`].
+  `internal/serve/server/hub/scope.go:Client.AuthorizeIncoming`].
   **Two independent tables**: the *class* table
   (`sessionResolutionTable`, `work | read | deny` — governs pinned/batch
-  visibility) and the *scope* table (`commandScopes`, `run | read | admin` —
+  visibility) and the *scope* table (`commandScopes`, `run | read | config | admin` —
   governs API-token scopes). They are separate axes and a new command must
   be added to both, plus to `agentWorkCommands` if it can start agent work
-  [TODAY `internal/serve/server/hub/scope.go:15-25,100-108`].
+  [TODAY `internal/serve/server/hub/scope.go:commandScopes`;
+  `internal/serve/server/hub/scope.go:agentWorkCommands`].
 - Foreign-session gate: `RefuseForeignSession` refuses a session the
   process does not own (`appOwnsSession`); the built-in UI (no principal)
   is **exempt** — [TODAY
@@ -358,9 +359,9 @@ gate:
   (`queue_snapshot`, `queue_status`) as `read`, the five mutations
   (`queue_enqueue`, `queue_edit`, `queue_remove`, `queue_send`,
   `queue_retry`) as `work` [PROPOSED additions beside TODAY
-  `internal/serve/server/apiauth/resolution.go:68-73`];
+  `internal/serve/server/apiauth/resolution.go:sessionResolutionTable`];
 - scope table (`commandScopes`): reads ⇒ `read` scope; mutations ⇒ `run`
-  scope [PROPOSED additions beside TODAY `internal/serve/server/hub/scope.go:15-25`] — the class
+  scope [PROPOSED additions beside TODAY `internal/serve/server/hub/scope.go:commandScopes`] — the class
   and scope axes stay independent (§0.5), so a token with read-scope can
   snapshot but never mutate, exactly mirroring `list_sessions`/`load_messages`
   vs `send_message` today;
@@ -368,17 +369,18 @@ gate:
   `queue_send`, `queue_retry` (they can start agent work / write text the
   model will read) — so the existing permission-mode gate
   (`MayAutoApprove`, listener `AllowAutoApprove`) applies unchanged
-  [PROPOSED additions to TODAY `internal/serve/server/hub/scope.go:100-108`]. **No queue
+  [PROPOSED additions to TODAY `internal/serve/server/hub/scope.go:agentWorkCommands`]. **No queue
   auto-dispatch, admission, edit, retry or active-control path bypasses
   this**: WS-originated queue frames traverse the unchanged
-  `AuthorizeIncoming` chain [TODAY `internal/serve/server/hub/scope.go:307-331`], and
+  `AuthorizeIncoming` chain [TODAY `internal/serve/server/hub/scope.go:Client.AuthorizeIncoming`], and
   server-originated dispatch (the queue dispatcher promoting accepted
   items) is not a protocol frame at all — it acts only on work that was
   already authorized at admission time (§2.2, §4.6).
 - new events `queue_state`, `queue_receipt`, `queue_execution`,
   `queue_hint` are session-scoped in `eventClasses` [PROPOSED additions to
   TODAY `internal/serve/server/hub/pin.go:24-40`]. No global unfiltered broadcast, ever. All v1
-  frames traverse the real gate [TODAY `server/dispatch.go:39-63`].
+  frames traverse the real gate [TODAY
+  `internal/serve/server/server/dispatch.go:44-63`].
 
 ### 2.0 Listeners and handshake [PROPOSED — resolves finding 3]
 
@@ -417,17 +419,27 @@ replacement for either.
 3. **Pinned-token rules**: pinned tokens may call `queue_snapshot`/
    `queue_status` **only when the payload session equals the pin**
    (`ResolvePinnedCommand` field-match ⇒ 404 otherwise, [TODAY
-   `internal/serve/server/apiauth/resolution.go:117-121`]); pinned tokens may **never**
+   `internal/serve/server/apiauth/resolution.go:ResolvePinnedCommand`]); pinned tokens may **never**
    mutate — reads stay read-only for pinned principals by the class
-   table, and this plan additionally requires a **proposed pre-handler
+   table. This plan additionally requires a **proposed pre-handler
    rule**: a pinned principal's `queue_*` mutation is refused with 403
    before the handler runs, even though plain `work` commands are
    normally allowed against the pinned session [PROPOSED hardening;
    precedent: batch-only refusal shape, TODAY
-   `internal/serve/server/hub/scope.go:316-321`]. Rationale: queued mutations are durable
+   `internal/serve/server/hub/scope.go:Client.AuthorizeIncoming`]. Rationale: queued mutations are durable
    cross-connection state, unlike the one-shot legacy sends the `work`
-   class was sized for. Batch-only and permission-mode gates apply as
-   for any other command.
+   class was sized for. **Enforcement timing**: this extra pinned-
+   mutating-command refusal is deliberately **deferred to branch 4
+   (wire activation)** — branch 2 only adds the classification entries
+   so frames resolve through the unchanged authorization gates, with no
+   handlers; until branch 4, a matching-session pinned `work`-class
+   `queue_*` frame (if one could even be dispatched) would proceed
+   exactly as a legacy `work` command does today. The batch-only and
+   permission-mode gates themselves are **not** deferred: they already
+   run inside `AuthorizeIncoming` before dispatch [TODAY
+   `internal/serve/server/hub/scope.go:Client.AuthorizeIncoming`], so the moment the
+   class entries land (branch 2) they apply to any `queue_*` frame
+   fully, without live dispatch.
 4. **Foreign sessions**: `RefuseForeignSession` runs before dispatch for
    every queue frame exactly as for legacy commands [TODAY
    `internal/serve/server/ws/wsapi/sessions.go:81-100`]; the UI is exempt, token clients are refused with
@@ -467,15 +479,17 @@ Server → client events:
 There are **no synthesized per-item delta events**; the server maintains a
 small **monotonic per-session `queueRevision`** served only on that
 session's authorized connections [TODAY
-`internal/serve/server/apiauth/resolution.go:109-125`] attached to `queue_receipt`,
+`internal/serve/server/apiauth/resolution.go:ResolvePinnedCommand`] attached to `queue_receipt`,
 `queue_execution` and the lightweight `queue_hint`. Clients subscribe
 implicitly by having an authorized session open; a hint with an unseen
 revision ⇒ `queue_snapshot` (epoch check ⇒ full list); on reconnect,
 `queue_status` by op IDs then snapshot; a **periodic recovery snapshot**
 (low frequency, e.g. 60 s or on reconnect) bounds drift from lost hints.
 Read vs work classes per §2 opening; both tables updated [PROPOSED
-additions to TODAY `internal/serve/server/apiauth/resolution.go:68-73`], so pinned views may read
-but not mutate (and per §2.0.3, not even work-mutate).
+additions to TODAY `internal/serve/server/apiauth/resolution.go:sessionResolutionTable`;
+`internal/serve/server/hub/scope.go:commandScopes`], so pinned views are
+read-only; at activation, the §2.0.3 pre-handler rule, not the read/work
+classification, refuses `queue_*` mutations with 403.
 
 Concrete correlated examples [PROPOSED]: (0) handshake: client sends
 `queue_snapshot{sessionID, queueProtocol: 1}` ⇒ server replies
@@ -1263,7 +1277,7 @@ only; handlers/pump never hand-invoked.
 | > 20 MiB frame / budget | 4,5 | transport disconnect; smaller app quota (19 MiB [TODAY `web/src/domain/attachmentLimit/MAX_ATTACHMENT_PAYLOAD_BYTES.ts:2`]) gets typed rejection |
 | restart: attachment-only / mixed-text+attachment bytes check | 2,5 | committed blobs re-materialize byte-identical (sha256 dedupe, order preserved, §4.2); joined prompt suffix intact |
 | dispatch while busy | 2+ | zero provider starts |
-| pinned-token / cross-session ops | 2+ | 404/403 per table [TODAY `internal/serve/server/apiauth/resolution.go:109-125`] |
+| pinned-token / cross-session ops | 2+ | 404/403 per table [TODAY `internal/serve/server/apiauth/resolution.go:ResolvePinnedCommand`] |
 | provider crash mid-turn | 2+ | receipts `uncertain`; explicit retry only |
 | transient provider error, web execution | 2+ | single settle, zero coordinator retries [TODAY `internal/agent/coordinator_run.go:492-515,527-586`]; legacy call in same run still retries |
 | transient provider error, legacy execution | 2+ | unchanged retry/continuation behavior |
@@ -1370,18 +1384,32 @@ Each item is one branch, shippable in order; tests are future CI
      (not yet existing) `web/src/ui/chat/Chat/queue/queueBanner.test.ts`;
      mutation oracle = real legacy idle flush.
    - Depends on: nothing.
-2. **Branch `queue-schema-and-auth`** (server, no behavior yet)
+2. **Branch `queue-schema-and-auth`** (server, schema + classification
+   only — no behavior, no queries, no handlers)
    - Files: **new** `internal/store/db/migrater/migrations/<ts>_web_queue.sql`
-     (tables §1.1); **new** `internal/store/db/sql/web_queue.sql` (queries);
-     edits: `internal/serve/server/apiauth/resolution.go` (class table),
+     (tables §1.1); **exact hand-added struct/type additions to**
+     `internal/store/db/models.go` mirroring the new tables (written to
+     match what **sqlc v1.30.0** would generate from the new tables —
+     sqlc can emit models from schema alone, no queries needed — but
+     the generator is **not run locally on this branch**; the
+     hand-written structs are kept exactly matched to it); edits
+     (classification entries only):
+     `internal/serve/server/apiauth/resolution.go` (class table),
      `internal/serve/server/hub/scope.go` (`commandScopes`,
      `agentWorkCommands`), `internal/serve/server/hub/pin.go`
      (`eventClasses`), `internal/serve/server/wire/protocol.go` (wire
-    command/event constants).
-   - Work: additive migration + auth-table entries so frames are at least
-     classified; no handlers wired.
-   - Tests (CI): migration up/down; auth matrix unit tests (read vs run
-     scope, pinned, batch-only, permission mode).
+     command/event constants). The query file
+     `internal/store/db/sql/web_queue.sql` is **created on branch 3**,
+     which already lists it; branch 2 adds no queries.
+   - Work: additive migration + auth-table entries so frames are at
+     least classified; no queries, no handlers wired, no behavior
+     change — matching-session frames (if any) would still pass through
+     the unchanged authorization gates, and the §2.0.3 pinned-mutation
+     refusal is explicitly **deferred to branch 4** (wire activation).
+   - Tests (CI): migration up/down; auth matrix unit tests exercising
+     `AuthorizeIncoming` directly — read vs run scope, pinned
+     field-match 404, batch-only refusal, permission-mode gate — with
+     no live dispatch needed.
    - Depends on: nothing (parallel with 1).
 3. **Branch `queue-store-admission`** (depends on 2)
    - Files: **new** `internal/store/db/sql/web_queue.sql` queries wired into
@@ -1403,7 +1431,10 @@ Each item is one branch, shippable in order; tests are future CI
      promotion + pump-scan hook only) + coordinator retry-gate hook
      (`internal/agent/coordinator_run.go` call site).
    - Work: real WS gate **before opt-in**: probe/`queue_state` handshake
-     must work against the live gate; the **wire probe stays disabled
+     must work against the live gate; **add the §2.0.3 pre-handler
+     denial** — a pinned principal's `queue_*` mutation is refused 403
+     before the handler runs (matching-session `work`-class pinned
+     frames were until now merely classified); the **wire probe stays disabled
     until branch 5's real execution path lands** — opt-in happens only
     once both the wire and execution paths work end to end;
      `queue_snapshot`/`enqueue`/`edit`/`remove`/`status`/`retry`/
