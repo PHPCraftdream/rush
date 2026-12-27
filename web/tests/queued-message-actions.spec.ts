@@ -85,6 +85,9 @@ async function framesOfType(page: Page, type: string) {
 
 // ── Visibility: buttons only show while the session is busy ────────────────
 
+const TAB_ONLY_WARNING =
+  "Queued messages live only in this tab and are lost if you reload or close it.";
+
 test("send-now / interrupt-and-send buttons only show while the session is busy", async ({ page }) => {
   await openSession(page, "vis-1", "Visibility Session");
   await setBusy(page, "vis-1", true);
@@ -225,7 +228,7 @@ test("a failed send-now restores the message to its original queue position with
   // and "three"), not appended at the end.
   await expect(page.getByText("Queue · 3")).toBeVisible();
   await expect(page.getByTestId("queued-message-error")).toContainText("session busy elsewhere");
-  await expect(page.getByText("Queued messages live only in this tab and are lost if you reload or close it.", { exact: true })).toBeVisible();
+  await expect(page.getByText(TAB_ONLY_WARNING, { exact: true })).toBeVisible();
   const bubbles = page.locator(".group\\/qi");
   await expect(bubbles).toHaveCount(3);
   await expect(bubbles.nth(0)).toContainText("one");
@@ -269,7 +272,7 @@ test("the queue warns while offline and flushes once when the agent goes idle af
   await setBusy(page, "banner-1", true);
   await queueMessage(page, "held until idle");
 
-  const warning = page.getByText("Queued messages live only in this tab and are lost if you reload or close it.", { exact: true });
+  const warning = page.getByText(TAB_ONLY_WARNING, { exact: true });
   await expect(page.getByText("Queue · 1")).toBeVisible();
   await expect(warning).toBeHidden();
 
