@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: the web "rerun from this message" action refuses while a separate `rush run` still drives the session, also between its turns; nothing is deleted then. A marker left by a crashed run does not block it.
+
 - Security: public OpenAI Responses and Codex WebSocket dials and writes (including pooled connections) recheck project consent, and a denial terminates the exchange without retry or HTTP fallback.
 
 - Fixed: project PreToolUse hooks recheck project consent at fire time against the captured config, so a consent rejection takes effect without waiting for a reload; global hooks are unaffected.
