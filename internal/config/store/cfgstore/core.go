@@ -61,6 +61,9 @@ type storeSnapshot struct {
 	unsignedSections map[string]map[string]any
 	// mcpOff names the MCP servers last seen disabled.
 	mcpOff map[string]bool
+	// consent is the artefact captured at load; the initial publish
+	// re-verifies its epoch and grants against the ledger first.
+	consent *consentArtefact
 
 	// generation is a monotonically increasing counter assigned at publish
 	// time (see ConfigStore.publishLocked). It exists so a long-running
@@ -343,6 +346,10 @@ type InitialSnapshot struct {
 	Debug bool
 	// Documents are the parsed config and .mcp.json inputs.
 	Documents []stableConfigDocument
+	// Consent screens the documents; its artefact gates the initial
+	// publication against a consent-record epoch change. Nil when consent
+	// is not required.
+	Consent *ConsentScreen
 }
 
 // NewStore constructs a ConfigStore with its construction-time identity —
@@ -424,6 +431,15 @@ func (s *ConfigStore) InitialLoad(fingerprints map[string]docread.Fingerprint, b
 func (s *ConfigStore) publishInitialSnapshot(initial *InitialSnapshot) error {
 	s.diskWriteMu.Lock()
 	defer s.diskWriteMu.Unlock()
+	// publishMu is already held (InitialLoad), so publishMu → diskWriteMu →
+	// the consent ledger lock preserves the store's global lock order.
+	var artefact *consentArtefact
+	if initial.Consent != nil {
+		if initial.Consent.captureErr != nil {
+			return fmt.Errorf("read the project consent record: %w: %w", initial.Consent.captureErr, ErrConsentEpochChanged)
+		}
+		artefact = initial.Consent.artefact
+	}
 	if candidateInputsChanged(s.workingDir, initial.ConfigPaths, initial.ExternalPaths, s.initialLoadFingerprints) {
 		return errReloadDiskChanged
 	}
@@ -431,7 +447,7 @@ func (s *ConfigStore) publishInitialSnapshot(initial *InitialSnapshot) error {
 	stalenessPaths := docread.ConfigAndMCPStalenessPaths(append(configCandidateGroups.Global, configCandidateGroups.Project...), s.workingDir)
 	stalenessPaths = append(stalenessPaths, initial.WorkspacePath, s.globalDataPath)
 	trackedPaths, snapshots := docread.ReloadStalenessState(stalenessPaths, s.initialLoadFingerprints)
-	s.snap.Store(&storeSnapshot{
+	next := &storeSnapshot{
 		config:              initial.Config,
 		resolver:            initial.Resolver,
 		mcpRevisions:        initial.MCPRevisions,
@@ -446,9 +462,15 @@ func (s *ConfigStore) publishInitialSnapshot(initial *InitialSnapshot) error {
 		workspacePath:       initial.WorkspacePath,
 		projectDocs:         s.startSubstitutions(initial.Documents),
 		unsignedSections:    s.startUnsignedSections(initial.Documents, initial.WorkspacePath),
+		consent:             artefact,
 		generation:          1,
+	}
+	// The snapshot is fully prepared above; only snap.Store runs under the
+	// artefact's ledger lock (held through the callback).
+	return artefact.publish(context.Background(), func() error {
+		s.snap.Store(next)
+		return nil
 	})
-	return nil
 }
 
 // Config returns the pure-data config struct (read-only after load).

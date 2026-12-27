@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,9 +50,12 @@ type ProjectCommand struct {
 	key   string
 }
 
-// consentRecord holds the approved command hashes by project.
+// consentRecord holds the approved command hashes and the consent epoch by
+// project. The epoch is bumped on every locked write; publishers compare it to
+// detect a record that changed under them.
 type consentRecord struct {
 	Projects map[string][]string `json:"projects"`
+	Epochs   map[string]uint64   `json:"epochs,omitempty"`
 }
 
 func consentFile() string {
@@ -74,9 +78,22 @@ func commandHash(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func readConsentRecord() (consentRecord, error) {
+// consentArtefact is what a publisher reads to gate an operation: the consent
+// record path, the canonical project, its epoch and its approved hashes.
+type consentArtefact struct {
+	path    string
+	project string
+	epoch   uint64
+	grants  map[string]struct{}
+}
+
+// ErrConsentEpochChanged reports that the consent record changed between a
+// read and a publish attempt, so the operation must be re-consented.
+var ErrConsentEpochChanged = errors.New("project consent record changed, review and allow the commands again")
+
+func readConsentRecord(path string) (consentRecord, error) {
 	record := consentRecord{}
-	data, err := os.ReadFile(consentFile())
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return record, nil
 	}
@@ -87,15 +104,65 @@ func readConsentRecord() (consentRecord, error) {
 	return record, err
 }
 
+// readConsentArtefactAt reads the consent record and returns the artefact for
+// project: the record's approved hashes for that single project.
+func readConsentArtefactAt(path, project string) (*consentArtefact, error) {
+	record, err := readConsentRecord(path)
+	if err != nil {
+		return nil, err
+	}
+	grants := map[string]struct{}{}
+	for _, hash := range record.Projects[project] {
+		grants[hash] = struct{}{}
+	}
+	return &consentArtefact{
+		path:    path,
+		project: project,
+		epoch:   record.Epochs[project],
+		grants:  grants,
+	}, nil
+}
+
+// readConsentArtefact reads the consent record and returns the artefact for
+// the working directory's canonical project.
+func readConsentArtefact(workingDir string) (*consentArtefact, error) {
+	return readConsentArtefactAt(consentFile(), consentProject(workingDir))
+}
+
+// publish runs fn only if the consent record still matches this artefact: the
+// same bounded lock as the writer, held through fn, then an epoch and grants
+// comparison. It returns ErrConsentEpochChanged on lock or read failure or on
+// a mismatch. A nil artefact just calls fn.
+func (a *consentArtefact) publish(ctx context.Context, fn func() error) error {
+	if a == nil {
+		return fn()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	lock, err := filelock.AcquireFileLockContext(ctx, a.path+".lock")
+	if err != nil {
+		return fmt.Errorf("lock the project consent record: %w: %w", err, ErrConsentEpochChanged)
+	}
+	defer func() { _ = lock.Release() }()
+	current, err := readConsentArtefactAt(a.path, a.project)
+	if err != nil {
+		return fmt.Errorf("read %s: %w: %w", a.path, err, ErrConsentEpochChanged)
+	}
+	if current.epoch != a.epoch || !maps.Equal(current.grants, a.grants) {
+		return ErrConsentEpochChanged
+	}
+	return fn()
+}
+
 // approvedCommands fails closed: an unreadable record approves nothing.
 func approvedCommands(workingDir string) map[string]struct{} {
 	approved := map[string]struct{}{}
-	record, err := readConsentRecord()
+	artefact, err := readConsentArtefact(workingDir)
 	if err != nil {
 		slog.Warn("Cannot read the project consent record", "path", consentFile(), "error", err)
 		return approved
 	}
-	for _, hash := range record.Projects[consentProject(workingDir)] {
+	for hash := range artefact.grants {
 		approved[hash] = struct{}{}
 	}
 	return approved
@@ -112,9 +179,10 @@ func CheckGrantAllowed(workingDir, workspacePath string) (locked bool, err error
 }
 
 // updateConsentRecord rewrites the consent record under its lock, unless
-// change reports false. It is the only writer of the record; an unreadable one
-// is left as it is.
-func updateConsentRecord(change func(*consentRecord) (bool, error)) error {
+// change reports false. project is the canonical project whose epoch is bumped
+// once per write, with overflow protection, inside the same locked write. It
+// is the only writer of the record; an unreadable one is left as it is.
+func updateConsentRecord(project string, change func(*consentRecord) (bool, error)) error {
 	path := consentFile()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -127,13 +195,21 @@ func updateConsentRecord(change func(*consentRecord) (bool, error)) error {
 	}
 	defer func() { _ = lock.Release() }()
 
-	record, err := readConsentRecord()
+	record, err := readConsentRecord(path)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
 	if write, err := change(&record); err != nil || !write {
 		return err
 	}
+	next := record.Epochs[project] + 1
+	if next == 0 {
+		return fmt.Errorf("consent epoch for project %s overflowed, refusing to write %s", project, path)
+	}
+	if record.Epochs == nil {
+		record.Epochs = map[string]uint64{}
+	}
+	record.Epochs[project] = next
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return err
@@ -146,26 +222,24 @@ func approveCommands(workingDir, workspacePath string, keys []string) error {
 	if _, err := CheckGrantAllowed(workingDir, workspacePath); err != nil {
 		return err
 	}
-	return updateConsentRecord(func(record *consentRecord) (bool, error) {
-		addApprovals(record, consentProject(workingDir), keys)
+	project := consentProject(workingDir)
+	return updateConsentRecord(project, func(record *consentRecord) (bool, error) {
+		addApprovals(record, project, keys)
 		return true, nil
 	})
 }
 
 // RevokeProjectCommands drops the project's approvals and returns how many
-// there were. Under a settings lock it needs the password, like granting.
+// there were. Under a settings lock it needs the password, like granting, and
+// it bumps the project's epoch even when nothing was approved.
 func RevokeProjectCommands(workingDir, workspacePath string) (removed int, err error) {
-	err = updateConsentRecord(func(record *consentRecord) (bool, error) {
-		project := consentProject(workingDir)
-		count := len(record.Projects[project])
-		if count == 0 {
-			return false, nil
-		}
+	project := consentProject(workingDir)
+	err = updateConsentRecord(project, func(record *consentRecord) (bool, error) {
 		if _, err := settings.CheckGrantPassword(workspacePath, workingDir); err != nil {
 			return false, fmt.Errorf("revoking consent needs the settings password, pass it with --password <password>: %w", err)
 		}
+		removed = len(record.Projects[project])
 		delete(record.Projects, project)
-		removed = count
 		return true, nil
 	})
 	if err != nil {
@@ -187,23 +261,39 @@ func addApprovals(record *consentRecord, project string, keys []string) {
 }
 
 // ConsentScreen removes unapproved commands from project documents.
-type ConsentScreen struct{ hold *substitutionHold }
+type ConsentScreen struct {
+	hold       *substitutionHold
+	artefact   *consentArtefact
+	captureErr error
+}
 
 // NewConsentScreen returns nil when consent is not required.
 func NewConsentScreen(workingDir string) *ConsentScreen {
 	if !ProjectConsentRequired() {
 		return nil
 	}
+	// Capture the artefact once; on read failure approve nothing but keep
+	// screening.
+	artefact, captureErr := readConsentArtefact(workingDir)
+	if captureErr != nil {
+		slog.Warn("Cannot read the project consent record", "path", consentFile(), "error", captureErr)
+	}
+	approved := map[string]struct{}{}
+	if artefact != nil {
+		for hash := range artefact.grants {
+			approved[hash] = struct{}{}
+		}
+	}
 	store := &ConfigStore{
 		workingDir: workingDir,
 		strict:     true,
-		approved:   approvedCommands(workingDir),
+		approved:   approved,
 		// Non-nil: the hold screens only stores that have a trust set.
 		substAllowed: map[string]struct{}{},
 	}
 	hold := store.newSubstitutionHold(nil)
 	hold.seen = map[string]bool{}
-	return &ConsentScreen{hold: hold}
+	return &ConsentScreen{hold: hold, artefact: artefact, captureErr: captureErr}
 }
 
 // Documents returns docs without the unapproved commands; nil-safe.

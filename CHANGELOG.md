@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: project-command approvals now have a per-project revision; startup/reload refuses to publish a config built against approvals that changed or cannot be verified.
+
 - Fixed: the `agent` tool works with a custom role; a role that cannot be resolved is reported to the model instead of ending the run.
 
 - Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
