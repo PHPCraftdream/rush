@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: a `git` call without a subcommand, such as a worktree hook running `git --version`, no longer fails.
+
 - Fixed: the `agent` tool works with a custom role; a role that cannot be resolved is reported to the model instead of ending the run.
 
 - Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
