@@ -231,6 +231,10 @@ type coordinator struct {
 	// (waitRecheckWakes).
 	recheckWakeInFlight map[string]struct{}
 	recheckWakes        sync.WaitGroup
+	// recheckCtx holds the ticker goroutine's context, published inside
+	// StartRecheckTicker under recheckOnce; the claim-time replay copies it
+	// so its detached wakes die with the ticker, not the claim's caller.
+	recheckCtx atomic.Pointer[context.Context]
 
 	// modelCache caches resolved (smart, fast) Model pairs keyed by their
 	// combined provider+model+reasoning_effort tuple. Used by
@@ -637,6 +641,17 @@ func (c *coordinator) refreshSubAgentCompletion(childSessionID string, completio
 			// recorded as an error finish, and letting the text win would
 			// deliver "failed" without the question.
 			completion.Content = subAgentQuestionWithPreamble(text, question)
+			completion.IsError = false
+			return completion
+		}
+		if fp := msg.FinishPart(); fp != nil && fp.Reason == message.FinishReasonCanceled {
+			// The child's turn was cancelled by a stop: carry the typed
+			// Cancelled so the parent's notice reads cancelled, never
+			// finished/failed. The retained output is this latest cancelled
+			// turn: its partial text, or empty when it wrote none (no stale
+			// captured content, no no-final-text placeholder).
+			completion.Content = tools.TruncateOutput(text)
+			completion.Cancelled = true
 			completion.IsError = false
 			return completion
 		}

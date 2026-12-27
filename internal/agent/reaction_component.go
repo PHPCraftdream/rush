@@ -558,9 +558,6 @@ var errAwaitSuperseded = errors.New("await_tasks was stopped or superseded; rech
 // ForeignWorkspace fact is stamped into the snapshot. Callers with no leg
 // error in hand (every launch site, every existing test) pass none and get
 // exactly the pre-#1142 snapshot.
-// ForeignWorkspace fact is stamped into the snapshot. Callers with no leg
-// error in hand (every launch site, every existing test) pass none and get
-// exactly the pre-#1142 snapshot.
 //
 // The DB half is the batch node read (readTurnFactsBatch over the bound
 // BatchCutoverFacts); the in-process half reads the rehomed coordinator
@@ -602,11 +599,15 @@ func (c *coordinator) reactionChainHasClaim(sessionID, claim string) bool {
 }
 
 // ReactionDebtSource implementations moved to reaction_component.go (the
-// drainComponent host pattern); this file keeps the thin coordinator
-// delegates.
+// drainComponent host pattern); this file keeps the thin delegates.
 
 func (c *coordinator) ClaimExternalDriver(ctx context.Context, sessionID string) error {
-	return newReactionComponent(c).ClaimExternalDriver(ctx, sessionID)
+	if err := newReactionComponent(c).ClaimExternalDriver(ctx, sessionID); err != nil {
+		return err
+	}
+	// Claim-time handoff: replay only the wakes the awaiting hold parked.
+	c.replayParkedWakesAfterClaim()
+	return nil
 }
 
 func (c *coordinator) ReleaseExternalDriver(ctx context.Context, sessionID string) {
