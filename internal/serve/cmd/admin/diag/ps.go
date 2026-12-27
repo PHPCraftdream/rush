@@ -3,17 +3,20 @@
 package diag
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/signal"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cliproc "github.com/PHPCraftdream/rush/internal/serve/cmd/cli/cmdkit/proc"
@@ -29,6 +32,31 @@ const (
 	// psClearScreen is a plain ANSI home+clear (no TUI dependency).
 	psClearScreen = "\x1b[H\x1b[2J\x1b[3J"
 )
+
+var psRefreshTimeout = time.Second
+
+// psFrameBudget is the shared end-to-end deadline for one refresh: source
+// collection within psRefreshTimeout, then the off-caller render under the
+// render cutoff (never past the deadline minus psWriteReserve), then the
+// write against this same absolute deadline.
+var psFrameBudget = 3 * time.Second
+
+var psWriteTimeout = 2 * time.Second
+
+// psWriteReserve is the output time kept back from the shared frame
+// deadline before the render cutoff.
+var psWriteReserve = 250 * time.Millisecond
+
+// psRenderTimeout bounds one frame render; on expiry a bounded partial
+// fallback (text, or a valid JSON document for --json) is emitted instead.
+var psRenderTimeout = 750 * time.Millisecond
+
+const psMaxRows = 256
+
+// psBuildFunc is a variable so a test can hold frame construction.
+var psBuildFunc = psBuildFrame
+
+var psScanFunc = heartbeat.ScanForPS
 
 var psCmd = &cobra.Command{
 	Use:   "ps",
@@ -80,49 +108,432 @@ func psRunE(cmd *cobra.Command, _ []string) error {
 	if watch && asJSON {
 		return errors.New("--watch cannot be combined with --json")
 	}
-	// ReadAll resolves the directory through the package dir func; ps wires
-	// it to the global location itself because it never runs the app setup
-	// that would normally do so.
-	heartbeat.SetDirFunc(psHeartbeatDir)
-	load := func() ([]psRow, int, psSlots, error) {
-		entries, err := heartbeat.ReadAll()
-		if err != nil {
-			return nil, 0, psSlots{}, err
-		}
-		now := time.Now()
-		slots := readPsSlots()
-		visible, hidden := filterPsRows(buildPsRows(entries, slots, now), now, showAll, modelFilter)
-		sortPsRows(visible)
-		return visible, hidden, slots, nil
-	}
-	if asJSON {
-		rows, _, slots, err := load()
-		if err != nil {
-			return fmt.Errorf("read heartbeat snapshots: %w", err)
-		}
-		return psWriteJSON(rows, slots)
-	}
-	frame := func() (string, error) {
-		rows, hidden, slots, err := load()
-		if err != nil {
-			return "", err
-		}
-		return psFrameText(rows, hidden, slots, time.Now()), nil
+	ctx := cmd.Context()
+	w := cmd.OutOrStdout()
+	hb := newPsSource(psScanSource(showAll, modelFilter))
+	sl := newPsSource(psSlotsSource())
+	r := newPsRenderer()
+	refresh := func(clear bool) error {
+		return psRefresh(ctx, w, hb, sl, showAll, modelFilter, asJSON, clear, r)
 	}
 	if !watch {
-		out, err := frame()
-		if err != nil {
-			return fmt.Errorf("read heartbeat snapshots: %w", err)
-		}
-		fmt.Print(out)
-		return nil
+		return refresh(false)
 	}
-	return psWatchFrames(cmd.Context(), frame)
+	return psWatchFrames(ctx, func() error { return refresh(true) })
 }
 
-// psWatchFrames clears and reprints one frame every psWatchInterval until
-// Ctrl+C or the command context is done.
-func psWatchFrames(ctx context.Context, frame func() (string, error)) error {
+// psRefresh runs one bounded end-to-end refresh against a single absolute
+// deadline: source collection within psRefreshTimeout, then a build+render
+// closure off the caller under the render cutoff (never past the deadline
+// minus psWriteReserve), then the write against the same deadline. An
+// overrun or gate-busy render falls back to a short valid frame that
+// reports what it held back; no stage resets the clock.
+func psRefresh(ctx context.Context, w io.Writer, hb, sl *psSource, showAll bool, modelFilter string, asJSON bool, clear bool, r *psRenderer) error {
+	fctx, cancel := context.WithTimeout(ctx, psFrameBudget)
+	defer cancel()
+	deadline, _ := fctx.Deadline()
+	hbOut, slOut := psLoadSources(fctx, hb, sl)
+	if fctx.Err() != nil {
+		return fctx.Err()
+	}
+	out, err := r.render(fctx, hbOut, slOut, showAll, modelFilter, asJSON, deadline)
+	if err != nil {
+		return err
+	}
+	if clear {
+		out = psClearScreen + out
+	}
+	return psWriteOut(fctx, w, out)
+}
+
+// psLoadSources collects the heartbeat and slot results under one bounded
+// wait window: a stalled source degrades to a warning and skip reason
+// while a healthy one contributes normally. Slots are a single bounded
+// read, so they are awaited first and cannot be starved by a slow scan.
+func psLoadSources(ctx context.Context, hb, sl *psSource) (hbOut, slOut psSourceOut) {
+	refreshCtx, cancel := context.WithTimeout(ctx, psRefreshTimeout)
+	defer cancel()
+	hbA, slA := hb.start(refreshCtx), sl.start(refreshCtx)
+	hbOK, slOK := hbA != nil, slA != nil
+	if slA != nil {
+		slOut, slOK = slA.await(refreshCtx)
+	}
+	if hbA != nil {
+		hbOut, hbOK = hbA.await(refreshCtx)
+	}
+	if !hbOK && hbOut.err == nil {
+		if hbA == nil {
+			hbOut.err = errors.New("previous heartbeat scan still running")
+		} else {
+			hbOut.err = fmt.Errorf("heartbeat scan did not complete within %s", psRefreshTimeout)
+		}
+	}
+	if !slOK && slOut.err == nil {
+		if slA == nil {
+			slOut.err = errors.New("previous slot lookup still running")
+		} else {
+			slOut.err = fmt.Errorf("slot lookup did not complete within %s", psRefreshTimeout)
+		}
+	}
+	return hbOut, slOut
+}
+
+// psLoadFrame is the test seam over psLoadSources: raw source results plus
+// the synchronous frame build.
+func psLoadFrame(ctx context.Context, hb, sl *psSource, showAll bool, modelFilter string) psFrame {
+	hbOut, slOut := psLoadSources(ctx, hb, sl)
+	return psBuildFrame(hbOut, slOut, showAll, modelFilter)
+}
+
+type psSourceOut struct {
+	entries    []heartbeat.Entry
+	slots      psSlots
+	skipped    int
+	hidden     int
+	rowCapOver int
+	err        error
+}
+
+type psAttempt struct {
+	prefix atomic.Pointer[psSourceOut]
+	done   chan struct{}
+	out    psSourceOut
+}
+
+func (a *psAttempt) publish(o psSourceOut) { a.prefix.Store(&o) }
+
+func (a *psAttempt) await(ctx context.Context) (psSourceOut, bool) {
+	select {
+	case <-a.done:
+		return a.out, true
+	default:
+	}
+	select {
+	case <-a.done:
+		return a.out, true
+	case <-ctx.Done():
+		return *a.prefix.Load(), false
+	}
+}
+
+type psSource struct {
+	mu      sync.Mutex
+	attempt *psAttempt
+	run     func(ctx context.Context, publish func(psSourceOut))
+}
+
+func newPsSource(run func(ctx context.Context, publish func(psSourceOut))) *psSource {
+	return &psSource{run: run}
+}
+
+func (s *psSource) start(ctx context.Context) *psAttempt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attempt != nil {
+		return nil
+	}
+	a := &psAttempt{done: make(chan struct{})}
+	a.prefix.Store(&psSourceOut{})
+	s.attempt = a
+	go func() {
+		s.run(ctx, a.publish)
+		a.out = *a.prefix.Load()
+		s.mu.Lock()
+		s.attempt = nil
+		s.mu.Unlock()
+		close(a.done)
+	}()
+	return a
+}
+
+// psScanSource retains only eligible rows (the default live/recent window
+// unless --all, narrowed by --model) before the row cap, preferring live
+// rows and recent activity. The cap drops eligible entries (rowCapOver)
+// separately from hidden stopped/stale ones (hidden); every published set
+// is a valid top-K prefix.
+func psScanSource(showAll bool, modelFilter string) func(ctx context.Context, set func(psSourceOut)) {
+	return func(ctx context.Context, set func(psSourceOut)) {
+		now := time.Now()
+		sub := strings.ToLower(strings.TrimSpace(modelFilter))
+		out := psSourceOut{entries: []heartbeat.Entry{}}
+		set(out)
+		err := psScanFunc(ctx, psHeartbeatDir(), func(e heartbeat.Entry) {
+			if !showAll && !psRowVisibleByDefault(psRowState(e, now), e, now) {
+				out.hidden++
+			} else if sub == "" || psRowMatchesModel(e, sub) {
+				if len(out.entries) < psMaxRows {
+					out.entries = append(out.entries, e)
+				} else if w := psWorstEntry(out.entries, now); !psEntryWorse(e, out.entries[w], now) {
+					// Clone before the in-place replace so every
+					// already-published prefix stays immutable: the
+					// render side may still be reading the old slice.
+					cloned := make([]heartbeat.Entry, len(out.entries))
+					copy(cloned, out.entries)
+					cloned[w] = e
+					out.entries = cloned
+					out.rowCapOver++
+				} else {
+					out.rowCapOver++
+				}
+			}
+			set(out)
+		}, func() {
+			out.skipped++
+			set(out)
+		})
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			out.err = fmt.Errorf("timed out after %s (partial rows retained)", psRefreshTimeout)
+		case errors.Is(err, context.Canceled):
+			out.err = errors.New("cancelled (partial rows retained)")
+		case err != nil:
+			out.err = err
+		}
+		set(out)
+	}
+}
+
+func psSlotsSource() func(ctx context.Context, set func(psSourceOut)) {
+	return func(ctx context.Context, set func(psSourceOut)) {
+		slots, err := psSlotsFunc()
+		set(psSourceOut{slots: slots, err: err})
+	}
+}
+
+type psFrame struct {
+	rows      []psRow
+	hidden    int
+	slots     psSlots
+	warnings  []string
+	skips     []psJSONSkip
+	hbPartial bool
+	at        time.Time
+}
+
+func psBuildFrame(hb, sl psSourceOut, showAll bool, modelFilter string) psFrame {
+	now := time.Now()
+	slots := sl.slots
+	visible, hidden := filterPsRows(buildPsRows(hb.entries, slots, now), now, showAll, modelFilter)
+	hidden += hb.hidden
+	sortPsRows(visible)
+	return psFrame{
+		rows:      visible,
+		hidden:    hidden,
+		slots:     slots,
+		warnings:  psCollectWarnings(hb, sl),
+		skips:     psCollectSkips(hb, sl),
+		hbPartial: hb.err != nil || hb.skipped > 0 || hb.rowCapOver > 0,
+		at:        now,
+	}
+}
+
+func psCollectWarnings(hb, sl psSourceOut) []string {
+	var w []string
+	if hb.err != nil {
+		w = append(w, fmt.Sprintf("heartbeat incomplete: %v; showing %d entries read so far", hb.err, len(hb.entries)))
+	}
+	if sl.err != nil {
+		w = append(w, fmt.Sprintf("slots unavailable: %v; STALE-MODEL detection disabled", sl.err))
+	}
+	if hb.skipped > 0 {
+		w = append(w, fmt.Sprintf("heartbeat: %d snapshot file(s) skipped: unreadable, oversized, or malformed", hb.skipped))
+	}
+	if hb.rowCapOver > 0 {
+		w = append(w, fmt.Sprintf("heartbeat: row cap %d reached: %d eligible entries omitted", psMaxRows, hb.rowCapOver))
+	}
+	return w
+}
+
+func psCollectSkips(hb, sl psSourceOut) []psJSONSkip {
+	var out []psJSONSkip
+	if hb.err != nil {
+		out = append(out, psJSONSkip{Source: "heartbeat", Reason: hb.err.Error()})
+	}
+	if hb.skipped > 0 {
+		out = append(out, psJSONSkip{
+			Source: "heartbeat",
+			Reason: fmt.Sprintf("%d snapshot file(s) skipped: unreadable, oversized, or malformed", hb.skipped),
+		})
+	}
+	if hb.rowCapOver > 0 {
+		out = append(out, psJSONSkip{
+			Source: "heartbeat",
+			Reason: fmt.Sprintf("row cap %d reached: %d eligible entries omitted", psMaxRows, hb.rowCapOver),
+		})
+	}
+	if sl.err != nil {
+		out = append(out, psJSONSkip{Source: "slots", Reason: sl.err.Error()})
+	}
+	return out
+}
+
+// psRenderFunc is the frame render; the indirection is the seam deadline
+// tests stub to hold a render past psRenderTimeout.
+var psRenderFunc = psRenderFrame
+
+// psRenderFrame renders one built frame to its final text or JSON form.
+func psRenderFrame(f psFrame, asJSON bool) (string, error) {
+	if asJSON {
+		var b bytes.Buffer
+		if err := psEncodeJSON(&b, f.rows, f.slots, f.skips); err != nil {
+			return "", err
+		}
+		return b.String(), nil
+	}
+	return psFrameFullText(f), nil
+}
+
+// psRenderer is the per-invocation single-flight gate: at most one render
+// goroutine is in flight per refresh, and a stalled render never
+// accumulates workers across watch refreshes — later refreshes fall back
+// immediately until it finishes.
+type psRenderer struct {
+	mu      sync.Mutex
+	pending chan struct{}
+}
+
+func newPsRenderer() *psRenderer { return &psRenderer{} }
+
+type psRenderResult struct {
+	out string
+	err error
+}
+
+// render builds the frame and formats it off the caller under the render
+// cutoff: min(now+psRenderTimeout, deadline-psWriteReserve), or the frame
+// context's cancellation, whichever comes first. A cutoff already past
+// (budget <= 0) falls back immediately without starting a goroutine — the
+// clock is never reset — and so does a gate-busy call.
+func (r *psRenderer) render(ctx context.Context, hb, sl psSourceOut, showAll bool, modelFilter string, asJSON bool, deadline time.Time) (string, error) {
+	buildFrame := psBuildFunc
+	build := func() psFrame { return buildFrame(hb, sl, showAll, modelFilter) }
+	cutoff := deadline.Add(-psWriteReserve)
+	if lim := time.Now().Add(psRenderTimeout); lim.Before(cutoff) {
+		cutoff = lim
+	}
+	budget := time.Until(cutoff)
+	r.mu.Lock()
+	busy := r.pending != nil
+	done := make(chan struct{})
+	if !busy && budget > 0 {
+		r.pending = done
+	}
+	r.mu.Unlock()
+	if busy || budget <= 0 {
+		return r.fallback(hb, sl, asJSON)
+	}
+	render := psRenderFunc
+	res := make(chan psRenderResult, 1)
+	go func() {
+		out, err := render(build(), asJSON)
+		r.mu.Lock()
+		if r.pending == done {
+			r.pending = nil
+		}
+		r.mu.Unlock()
+		close(done)
+		res <- psRenderResult{out: out, err: err}
+	}()
+	t := time.NewTimer(budget)
+	defer t.Stop()
+	select {
+	case rr := <-res:
+		return rr.out, rr.err
+	case <-ctx.Done():
+		return r.fallback(hb, sl, asJSON)
+	case <-t.C:
+		return r.fallback(hb, sl, asJSON)
+	}
+}
+
+// fallback never builds rows: it reports the held-back volume from the raw
+// source results plus warnings and skip reasons only, so an overrun render
+// costs no unbounded work on the caller.
+func (r *psRenderer) fallback(hb, sl psSourceOut, asJSON bool) (string, error) {
+	f := psFrame{
+		hidden:    len(hb.entries),
+		slots:     sl.slots,
+		warnings:  psCollectWarnings(hb, sl),
+		skips:     psCollectSkips(hb, sl),
+		hbPartial: hb.err != nil || hb.skipped > 0 || hb.rowCapOver > 0,
+	}
+	if asJSON {
+		return psRenderFallbackJSON(f)
+	}
+	return psRenderFallbackText(f), nil
+}
+
+// psRenderFallbackText is the bounded text fallback for a stalled render:
+// the held-back row volume plus the frame's warnings, capped.
+func psRenderFallbackText(f psFrame) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "render did not finish within %s; %d row(s) held back\n", psRenderTimeout, f.hidden)
+	const psMaxFallbackWarnings = 4
+	for i, warn := range f.warnings {
+		if i == psMaxFallbackWarnings {
+			fmt.Fprintf(&b, "note: %d more warning(s) omitted\n", len(f.warnings)-i)
+			break
+		}
+		b.WriteString("note: " + warn + "\n")
+	}
+	return b.String()
+}
+
+// psRenderFallbackJSON is the valid-JSON partial fallback for a stalled
+// render: slots and skip reasons survive, and the omission is reported as
+// a "render" skip so the document never lies about completeness.
+func psRenderFallbackJSON(f psFrame) (string, error) {
+	var b bytes.Buffer
+	doc := psJSONDoc{
+		SlotsKnown: f.slots.known,
+		Entries:    []psJSONEntry{},
+		Summary:    []psJSONSummary{},
+		Skipped: append(f.skips, psJSONSkip{
+			Source: "render",
+			Reason: fmt.Sprintf("render did not finish within %s; %d row(s) omitted", psRenderTimeout, f.hidden),
+		}),
+	}
+	if f.slots.known {
+		doc.Slots = psJSONSlots(f.slots)
+	}
+	enc := json.NewEncoder(&b)
+	enc.SetIndent("", "  ")
+	err := enc.Encode(doc)
+	return b.String(), err
+}
+
+// psWriteOut writes one rendered frame: the final bounded stage of a
+// refresh. The caller supplies the shared absolute frame deadline via the
+// context; psWriteTimeout remains only as a hard backstop.
+func psWriteOut(ctx context.Context, w io.Writer, s string) error {
+	if s == "" {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := fmt.Fprint(w, s)
+		done <- err
+	}()
+	t := time.NewTimer(psWriteTimeout)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return fmt.Errorf("stdout write did not finish within %s; output sink appears blocked", psWriteTimeout)
+	}
+}
+
+// psWatchFrames re-runs the bounded end-to-end refresh every
+// psWatchInterval until Ctrl+C or the command context is done. The refresh
+// owns its own deadline and write; only signal and ticker handling live
+// here.
+func psWatchFrames(ctx context.Context, refresh func() error) error {
 	sig := make(chan os.Signal, 1)
 	if !cliproc.ProcessStopInstalled() {
 		signal.Notify(sig, os.Interrupt)
@@ -131,12 +542,12 @@ func psWatchFrames(ctx context.Context, frame func() (string, error)) error {
 	ticker := time.NewTicker(psWatchInterval)
 	defer ticker.Stop()
 	for {
-		out, err := frame()
-		if err != nil {
+		if err := refresh(); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			return err
 		}
-		fmt.Print(psClearScreen)
-		fmt.Print(out)
 		select {
 		case <-sig:
 			return nil
@@ -258,11 +669,11 @@ func filterPsRows(rows []psRow, now time.Time, showAll bool, modelSubstr string)
 	sub := strings.ToLower(strings.TrimSpace(modelSubstr))
 	visible = []psRow{}
 	for _, r := range rows {
-		if !showAll && !psRowVisibleByDefault(r, now) {
+		if !showAll && !psRowVisibleByDefault(r.state, r.entry, now) {
 			hidden++
 			continue
 		}
-		if sub != "" && !psRowMatchesModel(r, sub) {
+		if sub != "" && !psRowMatchesModel(r.entry, sub) {
 			continue
 		}
 		visible = append(visible, r)
@@ -271,24 +682,52 @@ func filterPsRows(rows []psRow, now time.Time, showAll bool, modelSubstr string)
 }
 
 // psRowVisibleByDefault reports whether a row shows without --all.
-func psRowVisibleByDefault(r psRow, now time.Time) bool {
-	switch r.state {
+func psRowVisibleByDefault(state string, e heartbeat.Entry, now time.Time) bool {
+	switch state {
 	case "running", "idle":
 		return true
 	case "stopped":
-		t := psParseTime(r.entry.LastBeat)
+		t := psParseTime(e.LastBeat)
 		if t.IsZero() {
-			t = psParseTime(r.entry.StartedAt)
+			t = psParseTime(e.StartedAt)
 		}
 		return !t.IsZero() && now.Sub(t) <= psStoppedShowWindow
 	}
 	return false
 }
 
+// psWorstEntry returns the index of the least-retention-worthy entry.
+func psWorstEntry(entries []heartbeat.Entry, now time.Time) int {
+	w := 0
+	for i := 1; i < len(entries); i++ {
+		if psEntryWorse(entries[i], entries[w], now) {
+			w = i
+		}
+	}
+	return w
+}
+
+// psEntryWorse reports whether a is evicted before b: non-live first, then
+// older activity, session then PID as the deterministic tiebreak.
+func psEntryWorse(a, b heartbeat.Entry, now time.Time) bool {
+	aLive := psRowState(a, now) == "running" || psRowState(a, now) == "idle"
+	bLive := psRowState(b, now) == "running" || psRowState(b, now) == "idle"
+	if aLive != bLive {
+		return !aLive
+	}
+	if c := psRowLastActive(a).Compare(psRowLastActive(b)); c != 0 {
+		return c < 0
+	}
+	if c := strings.Compare(a.Session, b.Session); c != 0 {
+		return c < 0
+	}
+	return a.PID < b.PID
+}
+
 // psRowMatchesModel reports whether any of the row's model keys contains
 // the lowercased substring.
-func psRowMatchesModel(r psRow, sub string) bool {
-	for key := range r.entry.Models {
+func psRowMatchesModel(e heartbeat.Entry, sub string) bool {
+	for key := range e.Models {
 		if strings.Contains(strings.ToLower(key), sub) {
 			return true
 		}
@@ -307,211 +746,6 @@ func sortPsRows(rows []psRow) {
 		}
 		return cmp.Compare(a.entry.PID, b.entry.PID)
 	})
-}
-
-// Stable --json shapes: only what the snapshot already holds, plus the
-// derived state, beat age, and stale-model findings.
-type psJSONDoc struct {
-	SlotsKnown bool                    `json:"slots_known"`
-	Slots      map[string]*psSlotModel `json:"slots"`
-	Entries    []psJSONEntry           `json:"entries"`
-	Summary    []psJSONSummary         `json:"summary"`
-}
-
-type psJSONEntry struct {
-	PID           int               `json:"pid"`
-	PPID          int               `json:"ppid"`
-	Parent        string            `json:"parent"`
-	State         string            `json:"state"`
-	Session       string            `json:"session"`
-	LaunchDir     string            `json:"launch_dir"`
-	Workspace     string            `json:"workspace"`
-	StartedAt     string            `json:"started_at"`
-	LastBeat      string            `json:"last_beat"`
-	LastRequestAt string            `json:"last_request_at"`
-	BeatAgeSec    int64             `json:"beat_age_sec"`
-	SlotsAtStart  map[string]string `json:"slots_at_start,omitempty"`
-	Totals        psJSONUsage       `json:"totals"`
-	Models        []psJSONModel     `json:"models"`
-	Agents        []psJSONAgent     `json:"agents"`
-	StaleModels   []psStaleModel    `json:"stale_models"`
-}
-
-type psJSONUsage struct {
-	Requests   int64   `json:"requests"`
-	Errors     int64   `json:"errors"`
-	LimitHits  int64   `json:"limit_hits"`
-	Input      int64   `json:"input"`
-	Output     int64   `json:"output"`
-	CacheRead  int64   `json:"cache_read"`
-	CacheWrite int64   `json:"cache_write"`
-	CostUSD    float64 `json:"cost_usd"`
-}
-
-type psJSONModel struct {
-	Provider   string             `json:"provider"`
-	Model      string             `json:"model"`
-	Requests   int64              `json:"requests"`
-	Errors     int64              `json:"errors"`
-	LimitHits  int64              `json:"limit_hits"`
-	Input      int64              `json:"input"`
-	Output     int64              `json:"output"`
-	CacheRead  int64              `json:"cache_read"`
-	CacheWrite int64              `json:"cache_write"`
-	CostUSD    float64            `json:"cost_usd"`
-	FirstAt    string             `json:"first_at"`
-	LastAt     string             `json:"last_at"`
-	LastError  string             `json:"last_error,omitempty"`
-	Roles      []string           `json:"roles,omitempty"`
-	Sources    []string           `json:"sources,omitempty"`
-	Purposes   map[string]psUsage `json:"purposes"`
-}
-
-type psJSONAgent struct {
-	ID       string `json:"id"`
-	Model    string `json:"model"`
-	Role     string `json:"role"`
-	Requests int64  `json:"requests"`
-	LastAt   string `json:"last_at"`
-}
-
-// psUsage is the stable shape of a usage/counter bucket.
-type psUsage struct {
-	Requests int64   `json:"requests"`
-	Input    int64   `json:"input"`
-	Output   int64   `json:"output"`
-	CostUSD  float64 `json:"cost_usd"`
-}
-
-type psJSONSummary struct {
-	Model     string  `json:"model"`
-	Live      int     `json:"live"`
-	Entries   int     `json:"entries"`
-	Requests  int64   `json:"requests"`
-	Errors    int64   `json:"errors"`
-	LimitHits int64   `json:"limit_hits"`
-	Input     int64   `json:"input"`
-	Output    int64   `json:"output"`
-	CostUSD   float64 `json:"cost_usd"`
-	LastAt    string  `json:"last_at"`
-}
-
-// psWriteJSON emits the stable machine-readable report on stdout.
-func psWriteJSON(rows []psRow, slots psSlots) error {
-	doc := psJSONDoc{SlotsKnown: slots.known, Entries: []psJSONEntry{}, Summary: []psJSONSummary{}}
-	if slots.known {
-		doc.Slots = map[string]*psSlotModel{}
-		for _, name := range psSlotNames {
-			if m, ok := slots.bySlot[name]; ok {
-				v := m
-				doc.Slots[name] = &v
-			} else {
-				doc.Slots[name] = nil
-			}
-		}
-	}
-	for _, r := range rows {
-		doc.Entries = append(doc.Entries, psJSONEntryFromRow(r))
-	}
-	for _, s := range psSummaryRows(rows) {
-		doc.Summary = append(doc.Summary, psJSONSummary{
-			Model:     s.Model,
-			Live:      s.Live,
-			Entries:   s.Entries,
-			Requests:  s.Requests,
-			Errors:    s.Errors,
-			LimitHits: s.LimitHits,
-			Input:     s.Input,
-			Output:    s.Output,
-			CostUSD:   s.CostUSD,
-			LastAt:    psFormatRFC3339(s.LastAt),
-		})
-	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(doc)
-}
-
-// psFormatRFC3339 renders a time as UTC RFC3339, or "" when zero.
-func psFormatRFC3339(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.UTC().Format(time.RFC3339)
-}
-
-// psJSONEntryFromRow converts one derived row into its stable JSON shape.
-// Field access on the snapshot's unexported member types happens inline so
-// the types never need naming here.
-func psJSONEntryFromRow(r psRow) psJSONEntry {
-	e := r.entry
-	out := psJSONEntry{
-		PID:           e.PID,
-		PPID:          e.PPID,
-		Parent:        e.Parent,
-		State:         r.state,
-		Session:       e.Session,
-		LaunchDir:     e.LaunchCwd,
-		Workspace:     e.Workspace,
-		StartedAt:     e.StartedAt,
-		LastBeat:      e.LastBeat,
-		LastRequestAt: e.LastRequestAt,
-		BeatAgeSec:    r.beatAgeSec,
-		SlotsAtStart:  e.SlotsAtStart,
-		Totals:        psJSONUsage{},
-		Models:        []psJSONModel{},
-		Agents:        []psJSONAgent{},
-		StaleModels:   r.stale,
-	}
-	if t := e.Totals; t != nil {
-		out.Totals = psJSONUsage{
-			Requests:   t.Requests,
-			Errors:     t.Errors,
-			LimitHits:  t.LimitHits,
-			Input:      t.Input,
-			Output:     t.Output,
-			CacheRead:  t.CacheRead,
-			CacheWrite: t.CacheWrite,
-			CostUSD:    t.CostUSD,
-		}
-	}
-	for _, key := range psModelKeysByRecency(e) {
-		m := e.Models[key]
-		purposes := map[string]psUsage{}
-		for name, p := range m.ByPurpose {
-			if p == nil || p.Requests <= 0 {
-				continue
-			}
-			purposes[name] = psUsage{Requests: p.Requests, Input: p.Input, Output: p.Output, CostUSD: p.CostUSD}
-		}
-		out.Models = append(out.Models, psJSONModel{
-			Provider:   m.Provider,
-			Model:      m.Model,
-			Requests:   m.Requests,
-			Errors:     m.Errors,
-			LimitHits:  m.LimitHits,
-			Input:      m.Input,
-			Output:     m.Output,
-			CacheRead:  m.CacheRead,
-			CacheWrite: m.CacheWrite,
-			CostUSD:    m.CostUSD,
-			FirstAt:    m.FirstAt,
-			LastAt:     m.LastAt,
-			LastError:  m.LastError,
-			Roles:      m.Roles,
-			Sources:    m.Sources,
-			Purposes:   purposes,
-		})
-	}
-	for _, a := range e.Agents {
-		if a == nil {
-			continue
-		}
-		out.Agents = append(out.Agents, psJSONAgent{
-			ID: a.ID, Model: a.Model, Role: a.Role, Requests: a.Requests, LastAt: a.LastAt,
-		})
-	}
-	return out
 }
 
 // NewPsCmd returns a fresh ps command from the registered template.
