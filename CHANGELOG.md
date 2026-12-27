@@ -10,6 +10,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 - Web: Warn before reloading or closing a tab with queued messages or offline sends.
 
+- Web: The queue drawer warns that queued messages live only in this tab when the connection drops or a queued send fails.
+
 - Web: assistant thinking, intermediate text and summary edit drafts now reopen with their text and save status after remounts.
 
 - Fixed: Links in chat replies no longer replace the app. Failed sends and edits keep your work, readable files survive a mixed batch, and session errors stay visible until dismissed. Enter no longer submits during IME composition.

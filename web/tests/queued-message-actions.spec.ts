@@ -225,6 +225,7 @@ test("a failed send-now restores the message to its original queue position with
   // and "three"), not appended at the end.
   await expect(page.getByText("Queue · 3")).toBeVisible();
   await expect(page.getByTestId("queued-message-error")).toContainText("session busy elsewhere");
+  await expect(page.getByText("Queued messages live only in this tab and are lost if you reload or close it.", { exact: true })).toBeVisible();
   const bubbles = page.locator(".group\\/qi");
   await expect(bubbles).toHaveCount(3);
   await expect(bubbles.nth(0)).toContainText("one");
@@ -261,6 +262,35 @@ function closeMockSocket() {
   if (!mock) throw new Error("mock WS not created yet");
   mock.close();
 }
+
+test("the queue warns while offline and flushes once when the agent goes idle after reconnect", async ({ page }) => {
+  await page.clock.install();
+  await openSession(page, "banner-1", "Queue Banner Session");
+  await setBusy(page, "banner-1", true);
+  await queueMessage(page, "held until idle");
+
+  const warning = page.getByText("Queued messages live only in this tab and are lost if you reload or close it.", { exact: true });
+  await expect(page.getByText("Queue · 1")).toBeVisible();
+  await expect(warning).toBeHidden();
+
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(new Date(now + 1000));
+  await page.evaluate(closeMockSocket);
+  await page.clock.runFor(50);
+  await expect(warning).toBeVisible();
+  expect(await framesOfType(page, "send_message")).toHaveLength(0);
+
+  await page.clock.resume();
+  await expect(warning).toBeHidden();
+  await expect(page.getByText("Queue · 1")).toBeVisible();
+  expect(await framesOfType(page, "send_message")).toHaveLength(0);
+
+  await setBusy(page, "banner-1", false);
+  const flushed = await waitForWSSend(page, "send_message");
+  expect(payloadOf(flushed).content).toBe("held until idle");
+  await expect(page.getByText("Queue · 1")).toBeHidden();
+  expect(await framesOfType(page, "send_message")).toHaveLength(1);
+});
 
 // ── An already-dead socket fails immediately and restores the message ──────
 
