@@ -2,7 +2,11 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -208,4 +212,63 @@ func TestWebExecutionInterruptedSettlesCanceled(t *testing.T) {
 		t.Fatal("Run did not return")
 	}
 	require.Empty(t, settled, "the execution settles once")
+}
+
+// TestWebExecutionCompactionContinuationSettlesOnce: an auto-summarize in the
+// middle of a web execution continues it without writing the marker again and
+// settles it once, after the continuation.
+//
+// MUTATION: keeping call.WebExecutionBegin after it succeeded runs it a second
+// time in the continuation.
+func TestWebExecutionCompactionContinuationSettlesOnce(t *testing.T) {
+	var mainCalls, summaryCalls, continuationCalls atomic.Int64
+	summary := summarizeSSEServer(5, 2, &summaryCalls)
+	t.Cleanup(summary.Close)
+	continuation := summarizeSSEServer(5, 2, &continuationCalls)
+	t.Cleanup(continuation.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case isSummaryPromptRequest(r):
+			summary.Config.Handler.ServeHTTP(w, r)
+		case mainCalls.Add(1) == 1:
+			// A pending tool call and a full context in the same step.
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, chunk := range []string{
+				`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"probe_tool","arguments":"{}"}}]},"finish_reason":null}]}`,
+				`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"probe","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":600,"completion_tokens":200,"total_tokens":800}}`,
+				`[DONE]`,
+			} {
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+			}
+		default:
+			continuation.Config.Handler.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	model := Model{Model: languageModelFromServer(t, srv), CatwalkCfg: catwalk.Model{ContextWindow: 1000, DefaultMaxTokens: 200}}
+	env := testEnv(t)
+	sess, err := env.sessions.Create(t.Context(), "web compaction continuation")
+	require.NoError(t, err)
+	sa := NewSessionAgent(SessionAgentOptions{
+		SmartModel: model, FastModel: model, SystemPrompt: "you are a probe",
+		Sessions: env.sessions, Messages: env.messages, Tools: []fantasy.AgentTool{},
+		DataDirectory: t.TempDir(),
+	})
+
+	var begins atomic.Int64
+	settled := make(chan error, 4)
+	call := webExecutionCall(sess.ID, env.messages, settled)
+	call.MaxOutputTokens = 200
+	call.BackgroundJobNotice = true // no title request in the call sequence
+	begin := call.WebExecutionBegin
+	call.WebExecutionBegin = func(ctx context.Context, c SessionAgentCall) (string, error) {
+		begins.Add(1)
+		return begin(ctx, c)
+	}
+	_, err = sa.Run(t.Context(), call)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), continuationCalls.Load(), "positive control: the continuation ran")
+	require.Equal(t, int64(1), begins.Load(), "the marker is written once")
+	require.Len(t, settled, 1)
+	require.NoError(t, <-settled)
 }
