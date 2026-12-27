@@ -111,6 +111,9 @@ func (m *ResponsesWSManager) Acquire(ctx context.Context, options ResponsesWSOpt
 		}
 		e.busy = true
 		m.mu.Unlock()
+		// Reinstall the current lease's callback under conn.opMu, outside the
+		// pool lock; the gate itself runs later at each outbound write.
+		e.conn.setWriteGate(options.Admit)
 		return &ResponsesWSLease{manager: m, key: key, entry: e}, nil
 	}
 	// A credential or network change retires the previous conversation connection.
@@ -127,7 +130,13 @@ func (m *ResponsesWSManager) Acquire(ctx context.Context, options ResponsesWSOpt
 		var oldestKey [32]byte
 		var oldest *responsesWSEntry
 		for k, e := range m.entries {
-			if !e.busy && (oldest == nil || e.used.Before(oldest.used)) {
+			// A gated Acquire denies at its dial-time admission gate; evicting an
+			// unrelated protocol's idle entry before that gate would make the
+			// denial itself disrupt foreign pool reuse. Skip other-protocol
+			// candidates when a gate is present: if no admissible candidate
+			// remains, capacity is reported and the caller's fallback recheck
+			// surfaces the denial. Ungated Acquires keep the global LRU.
+			if !e.busy && (options.Admit == nil || e.protocol == options.Protocol) && (oldest == nil || e.used.Before(oldest.used)) {
 				oldestKey, oldest = k, e
 			}
 		}
@@ -243,6 +252,20 @@ func (m *ResponsesWSManager) InvalidateConversation(id string) {
 	}
 }
 
+// InvalidateConversationProtocol retires only the entries of one protocol
+// for a conversation, busy or idle. A terminal denial in one provider must
+// not retire an unrelated connection another protocol holds for the same
+// conversation.
+func (m *ResponsesWSManager) InvalidateConversationProtocol(id, protocol string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, e := range m.entries {
+		if e.conversation == id && e.protocol == protocol {
+			m.removeLocked(key, e)
+		}
+	}
+}
+
 func (m *ResponsesWSManager) removeLocked(key [32]byte, e *responsesWSEntry) {
 	delete(m.entries, key)
 	if e.cancel != nil {
@@ -257,6 +280,92 @@ func (m *ResponsesWSManager) removeLocked(key [32]byte, e *responsesWSEntry) {
 		_ = e.conn.Close()
 		m.occupancy--
 	}
+}
+
+// setWriteGate installs the lease's consent callback on the guarded
+// connection; conn.opMu serializes it with SendRaw/ReceiveRaw.
+func (c *ResponsesWSConn) setWriteGate(gate func(context.Context) error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if c.guarded != nil {
+		c.guarded.setWriteGate(gate)
+	}
+}
+
+// armWriteGate binds the current operation context to the gate; only
+// SendRaw/ReceiveRaw call it while holding conn.opMu.
+func (c *ResponsesWSConn) armWriteGate(ctx context.Context) {
+	if c.guarded != nil {
+		c.guarded.armWriteGate(ctx)
+	}
+}
+
+func (c *ResponsesWSConn) disarmWriteGate() {
+	if c.guarded != nil {
+		c.guarded.disarmWriteGate()
+	}
+}
+
+// writeDenial peeks at a consent denial recorded during the current
+// operation without clearing it, even when Gorilla replaced the underlying
+// write error or reported success. Only disarmWriteGate clears the latch,
+// so cleanup writes (for example a TLS close alert) keep failing denied.
+func (c *ResponsesWSConn) writeDenial() error {
+	if c.guarded == nil {
+		return nil
+	}
+	return c.guarded.peekDenial()
+}
+
+func (c *responsesWSCancelConn) setWriteGate(gate func(context.Context) error) {
+	c.mu.Lock()
+	c.gate = gate
+	c.gateCtx = nil
+	c.mu.Unlock()
+}
+
+func (c *responsesWSCancelConn) armWriteGate(ctx context.Context) {
+	c.mu.Lock()
+	c.gateCtx = ctx
+	c.mu.Unlock()
+}
+
+func (c *responsesWSCancelConn) disarmWriteGate() {
+	c.mu.Lock()
+	c.gateCtx = nil
+	c.denied = nil
+	c.mu.Unlock()
+}
+
+func (c *responsesWSCancelConn) peekDenial() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.denied
+}
+
+// Write guards every outbound byte after the handshake; Gorilla funnels all
+// writes (message frames, pongs, close frames, protocol-error frames emitted
+// inside ReadMessage) through this net.Conn. Under TLS each record write
+// lands here separately, so the gate is per record, possibly finer than a
+// frame. Once denied, every further write of the operation fails with the
+// latched denial without re-running admission.
+func (c *responsesWSCancelConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	gate, gateCtx, denied := c.gate, c.gateCtx, c.denied
+	c.mu.Unlock()
+	if denied != nil {
+		return 0, denied
+	}
+	if gate != nil && gateCtx != nil {
+		if err := gate(gateCtx); err != nil {
+			c.mu.Lock()
+			c.denied = err
+			c.mu.Unlock()
+			_ = c.closeUnderlying()
+			return 0, err
+		}
+	}
+	return c.Conn.Write(p)
 }
 
 func (m *ResponsesWSManager) maintain() {
