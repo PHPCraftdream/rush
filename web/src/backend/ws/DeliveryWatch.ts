@@ -10,6 +10,13 @@ const CONFIRM_MS = 15000;
 /** Assumed worst upload rate: a large attachment needs longer to arrive. */
 const BYTES_PER_MS = 50;
 
+/**
+ * Session a pending frame acted on.
+ *
+ * @param entry - the pending record
+ */
+const sessionOfPending = (entry: IPending): string => String(entry.payload.sessionID ?? "");
+
 /** A written frame awaiting confirmation. */
 interface IPending {
   payload: Record<string, unknown>;
@@ -83,6 +90,14 @@ export class DeliveryWatch {
   /** The link dropped: nothing still pending can be confirmed any more. */
   public failAll(): void {
     this.pending.forEach((entry, id) => this.fail(id, entry));
+  }
+
+  /**
+   * Sessions of the frames still awaiting settlement (plan §5.4 tracked
+   * legacy: in-flight work). A frame without a session payload counts as "".
+   */
+  public pendingSessionIDs(): string[] {
+    return [...this.pending.values()].map(sessionOfPending);
   }
 
   /**

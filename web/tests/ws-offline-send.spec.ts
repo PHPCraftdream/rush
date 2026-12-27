@@ -4,6 +4,8 @@ import { sendMockWSMessage } from "./helpers";
 import { waitForWSSend } from "./helpers";
 import { makeSession } from "./helpers";
 import { fulfillAuthOk } from "./helpers";
+import { createQueueBackend, attachQueueV1Mock } from "./helpers";
+import type { QueueBackend } from "./helpers";
 
 // Regression coverage for review F4 (P1): a send landing while the /ws
 // socket is down used to vanish silently — ws.send() no-opped and
@@ -183,4 +185,223 @@ test("offline sends flush in FIFO order", async ({ page }) => {
   await waitForWSSend(page, "send_message", 15_000);
   const frames = await framesOfType(page, "send_message");
   expect(frames.map(contentOf)).toEqual(["first offline", "second offline"]);
+});
+
+// ── §5.4 v1 cutover: exactly-once and the legacy drain gate ──────────────
+//
+// Failing-first anchors for the §5.4 cutover, run against the opt-in
+// Node-side queue mock (helpers/ws/queue-backend.ts). The file-level
+// beforeEach already installed the base mock + auth route, so openV1 only
+// attaches the queue backend -- no double setup. Every mutation oracle
+// names a PRODUCTION TS line (the mock never runs Go). The mock's seams
+// (dropNextReceipt, holdProbes, gates) are released in afterEach.
+
+let queueBackend: QueueBackend | undefined;
+
+test.afterEach(() => {
+  queueBackend?.reset();
+  queueBackend = undefined;
+});
+
+/**
+ * Opens the app on a page wired to the shared queue backend and waits for
+ * the negotiated empty snapshot (Queue · 0) unless probes are held.
+ */
+async function openV1(page: Page, backend: QueueBackend, id: string, title: string, negotiated = true) {
+  await attachQueueV1Mock(page, backend);
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: id, Title: title })],
+  });
+  await expect(page.getByText(title).first()).toBeVisible({ timeout: 5000 });
+  await page.getByText(title).first().click();
+  await expect(page.getByTestId("chat-input-textarea")).toBeEnabled({ timeout: 5000 });
+  if (negotiated) {
+    // The empty server drawer proves the probe was answered.
+    await expect(page.getByText("Queue · 0")).toBeVisible({ timeout: 5000 });
+  }
+}
+
+/**
+ * Poll oracle for backend admission: the item count for one session.
+ * Module-level so the polled closure isn't rebuilt per call.
+ */
+function backendItemCount(backend: QueueBackend, sessionID: string) {
+  return () => backend.items(sessionID).length;
+}
+
+// Mutation (one production TS line, must fail this test): in QueueClient
+// connect() (web/src/state/queue/client/queueClient.ts) delete the queue_status
+// send over the outstanding op ids -- the lost-ack op never settles and the
+// drawer's pending marker never clears.
+test("§5.4 reconnect after a lost ack settles the op once", async ({ page }) => {
+  queueBackend = createQueueBackend();
+  await openV1(page, queueBackend, "eo-1", "Exactly Once");
+
+  // Deterministic seam: swallow the queue_receipt -- the server accepts but
+  // the client never learns (the lost-ack window), so the op stays pending.
+  queueBackend.dropNextReceipt = true;
+  await page.getByTestId("chat-input-textarea").fill("ack never arrived");
+  await page.getByTestId("chat-input-send-button").click();
+  const first = await waitForWSSend(page, "queue_enqueue", 5_000);
+  const opID = payloadOf(first).clientOpId;
+  expect(typeof opID).toBe("string");
+
+  // The op is admitted exactly once and its pending marker is visible.
+  await expect
+    .poll(backendItemCount(queueBackend, "eo-1"), { timeout: 5_000 })
+    .toBe(1);
+  await expect(page.getByTestId("queue-pending")).toBeVisible({ timeout: 5_000 });
+
+  // Close the socket directly (no narrow offline-indicator window): the
+  // outstanding op must settle by queue_status on reconnect, not by a
+  // second enqueue.
+  await page.evaluate(closeMockSocket);
+  const st = await waitForWSSend(page, "queue_status", 15_000);
+  expect(payloadOf(st).clientOpIds).toEqual([opID]);
+
+  // Exactly-once: the stored receipt replays, the pending marker clears,
+  // the drawer shows ONE row, and the op never went out a second time.
+  await expect(page.getByTestId("queue-pending")).toBeHidden({ timeout: 5_000 });
+  expect(await framesOfType(page, "queue_enqueue")).toHaveLength(1);
+  expect(queueBackend.items("eo-1")).toHaveLength(1);
+  await expect(page.getByText("Queue · 1")).toBeVisible({ timeout: 5_000 });
+});
+
+// Mutation (one production TS line, must fail this test): in web/src/state/
+// queue/serverQueue.ts delete the blocked callback wiring
+// "(sessionID) => hasTrackedLegacyWork(sessionID)" -- the client would cut
+// over (and mutate the server queue) while legacy work is still pending.
+test("§5.4 cutover is refused while legacy work is pending", async ({ page }) => {
+  queueBackend = createQueueBackend();
+
+  // Deterministic probe-gate seam: hold the first snapshot so the tab is
+  // NOT negotiated yet -- the composer send below takes the legacy path.
+  queueBackend.holdProbes = true;
+  await openV1(page, queueBackend, "cut-drain", "Cut Drain", false);
+
+  // Pending legacy work: a tab-local queued row on a busy session.
+  await setBusy(page, "cut-drain", true);
+  await page.getByTestId("chat-input-textarea").fill("legacy pending");
+  await page.getByTestId("chat-input-send-button").click();
+  await expect(page.getByText("Queue · 1")).toBeVisible();
+
+  // Release the snapshot: the client negotiates and cutover becomes
+  // possible -- but the tracked legacy row must block it.
+  queueBackend.releaseProbes();
+  await waitForWSSend(page, "queue_snapshot", 5_000);
+  await expect(page.getByTestId("queue-blocked-banner")).toContainText(
+    "Resolve queued/unconfirmed messages to switch",
+    { timeout: 5_000 },
+  );
+
+  // While blocked the legacy idle flush is the ONLY drain: the turn ends,
+  // the legacy row leaves as a plain send_message -- never a queue op.
+  await setBusy(page, "cut-drain", false);
+  const flushed = await waitForWSSend(page, "send_message", 5_000);
+  expect(payloadOf(flushed).content).toBe("legacy pending");
+  expect(await framesOfType(page, "queue_enqueue")).toHaveLength(0);
+  expect(await framesOfType(page, "queue_send")).toHaveLength(0);
+
+  // Confirm the legacy send: the tracked set empties and the cutover gate
+  // opens (the banner clears with no parked/unconfirmed work left).
+  await sendMockWSMessage(page, { type: "response", id: flushed.id, payload: { status: "queued" } });
+  // The banner refreshes on the 5s blocked poll; allow two refresh periods.
+  await expect(page.getByTestId("queue-blocked-banner")).toBeHidden({ timeout: 12_000 });
+  // The legacy drain left nothing behind: the negotiated drawer settles at
+  // the empty server queue.
+  await expect(page.getByText("Queue · 0")).toBeVisible({ timeout: 12_000 });
+  await expect
+    .poll(backendItemCount(queueBackend, "cut-drain"), { timeout: 5_000 })
+    .toBe(0);
+});
+
+// ── §5.4 the lost-ack window: no replay before the explicit status release ──
+//
+// On reconnect the client asks queue_status with reportMissing for every
+// outstanding op and NOTHING replays until the status receipts answer: an
+// accepted receipt settles the op (no replay ever), a missing one is the
+// explicit release that replays it with its exact stored payload and op id.
+// The holdStatuses seam keeps those receipts undelivered while the snapshot
+// lands, proving the old snapshot-barrier replay is really gone.
+
+// Mutation (one production TS line, must fail this test): in QueueClient's
+// onState probe branch (web/src/state/queue/client/queueClient.ts) replay the
+// session's still-outstanding sent ops right after the handshake (restoring
+// the removed snapshot-barrier replay) -- the op would go out a second time
+// before the held status settles it.
+test("§5.4 a lost-ack op does not replay while its status reply is held, then settles once", async ({ page }) => {
+  queueBackend = createQueueBackend();
+  await openV1(page, queueBackend, "la-1", "Lost Ack Hold");
+
+  // Hold statuses BEFORE sending: a periodic status recovery must never
+  // settle this op mid-test.
+  queueBackend.holdStatuses = true;
+  // The server accepts but the client never learns (the lost-ack window).
+  queueBackend.dropNextReceipt = true;
+  await page.getByTestId("chat-input-textarea").fill("accepted, ack lost");
+  await page.getByTestId("chat-input-send-button").click();
+  await waitForWSSend(page, "queue_enqueue", 5_000);
+  await expect
+    .poll(backendItemCount(queueBackend, "la-1"), { timeout: 5_000 })
+    .toBe(1);
+
+  // Take the socket down: the reconnect's status receipts stay held.
+  await page.evaluate(closeMockSocket);
+  const status = await waitForWSSend(page, "queue_status", 15_000);
+  expect(payloadOf(status).reportMissing).toBe(true);
+
+  // The snapshot lands (the drawer renders) while the status is still held:
+  // the outstanding op must NOT replay on the handshake or the snapshot.
+  await expect(page.getByText("Queue · 1")).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByTestId("queue-pending")).toBeVisible();
+  expect(await framesOfType(page, "queue_enqueue")).toHaveLength(1);
+
+  // Explicit release: the stored accepted receipt settles the op once.
+  queueBackend.releaseStatuses();
+  await expect(page.getByTestId("queue-pending")).toBeHidden({ timeout: 5_000 });
+  await expect(page.getByText("Queue · 1")).toBeVisible({ timeout: 5_000 });
+  expect(await framesOfType(page, "queue_enqueue")).toHaveLength(1);
+  expect(queueBackend.items("la-1")).toHaveLength(1);
+});
+
+// Mutation (one production TS line, must fail this test): in QueueClient's
+// connect() (web/src/state/queue/client/queueClient.ts) drop the `reportMissing:
+// true` flag from the queue_status payload -- the server stays silent about
+// an op it never saw and that op is never released for replay.
+test("§5.4 an op the server never saw replays only when its status reports missing", async ({ page }) => {
+  queueBackend = createQueueBackend();
+  await openV1(page, queueBackend, "miss-1", "Missing Release");
+
+  // The frame is written but the server never receives it: the op is
+  // outstanding client-side and unknown server-side. Statuses are held
+  // BEFORE sending so no periodic recovery can settle this op mid-test.
+  queueBackend.holdStatuses = true;
+  queueBackend.dropNextMutation = true;
+  await page.getByTestId("chat-input-textarea").fill("never arrived");
+  await page.getByTestId("chat-input-send-button").click();
+  const first = await waitForWSSend(page, "queue_enqueue", 5_000);
+  const opID = payloadOf(first).clientOpId as string;
+  await expect
+    .poll(backendItemCount(queueBackend, "miss-1"), { timeout: 5_000 })
+    .toBe(0);
+
+  // Reconnect with the status replies still held: the snapshot lands, no
+  // replay.
+  await page.evaluate(closeMockSocket);
+  await waitForWSSend(page, "queue_status", 15_000);
+  await expect(page.getByText("Queue · 0")).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByTestId("queue-pending")).toBeVisible();
+  expect(await framesOfType(page, "queue_enqueue")).toHaveLength(1);
+
+  // Explicit release: the missing receipt is the replay's release, and the
+  // replay carries the SAME op id (the receipt spine settles it).
+  queueBackend.releaseStatuses();
+  await expect(page.getByText("Queue · 1")).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByTestId("queue-pending")).toBeHidden({ timeout: 5_000 });
+  const enqueues = await framesOfType(page, "queue_enqueue");
+  expect(enqueues).toHaveLength(2);
+  expect(payloadOf(enqueues[1]).clientOpId).toBe(opID);
+  expect(queueBackend.items("miss-1")).toHaveLength(1);
 });

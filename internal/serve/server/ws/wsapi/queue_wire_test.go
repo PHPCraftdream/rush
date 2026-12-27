@@ -378,6 +378,58 @@ func TestQueueWireHandshakeOverLiveGate(t *testing.T) {
 	expectSilence(t, conn, "q4", wire.EventQueueReceipt, 600*time.Millisecond)
 }
 
+// TestQueueWireStatusMissingReceipts: reportMissing answers EVERY requested
+// clientOpId of one queue_status request — the known op's real receipt and a
+// correlated "missing" receipt for the absent id — each carrying its own
+// clientOpId (never relying on reply order). Default (flag omitted) keeps the
+// plan-3.1 silence about unknown ids.
+//
+// MUTATION: deleting the reportMissing branch in handleQueueStatus (keeping
+// the default silence) leaves op-absent unanswered and fails the assertions
+// below.
+func TestQueueWireStatusMissingReceipts(t *testing.T) {
+	f := newQueueWireFixture(t)
+	tok := f.token(t, "full", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
+	conn := dialQueueWire(t, f, tok)
+
+	// Handshake first (plan 2.0), mirroring the handshake test's setup.
+	sendFrame(t, conn, "s-1", wire.CmdQueueSnapshot, map[string]any{"sessionID": f.sessionID, "queueProtocol": 1})
+	payloadOf(t, waitFor(t, conn, "s-1", wire.EventQueueState), &queueStatePayload{})
+
+	sendFrame(t, conn, "s0", wire.CmdQueueEnqueue, map[string]any{"sessionID": f.sessionID, "clientOpId": "op-known", "content": "x"})
+	var r0 queueReceiptPayload
+	payloadOf(t, waitFor(t, conn, "s0", wire.EventQueueReceipt), &r0)
+	require.Equal(t, "accepted", r0.Outcome)
+
+	// Known + missing in the SAME request, missing id FIRST (so any
+	// positional-by-request-order answer fails), reportMissing set: two receipts.
+	sendFrame(t, conn, "s1", wire.CmdQueueStatus, map[string]any{
+		"sessionID": f.sessionID, "clientOpIds": []string{"op-absent", "op-known"}, "reportMissing": true,
+	})
+	byOp := map[string]queueReceiptPayload{}
+	for len(byOp) < 2 {
+		var r queueReceiptPayload
+		payloadOf(t, waitFor(t, conn, "s1", wire.EventQueueReceipt), &r)
+		byOp[r.ClientOpID] = r
+	}
+	known := byOp["op-known"]
+	require.Equal(t, "accepted", known.Outcome)
+	require.Equal(t, r0.ItemID, known.ItemID)
+	missing := byOp["op-absent"]
+	require.Equal(t, "missing", missing.Outcome)
+	require.Empty(t, missing.ItemID)
+	require.Equal(t, 1, missing.QueueProtocol)
+
+	// Default omission: no reportMissing, an unknown id stays silent.
+	sendFrame(t, conn, "s2", wire.CmdQueueStatus, map[string]any{
+		"sessionID": f.sessionID, "clientOpIds": []string{"op-known", "op-absent"},
+	})
+	var r2 queueReceiptPayload
+	payloadOf(t, waitFor(t, conn, "s2", wire.EventQueueReceipt), &r2)
+	require.Equal(t, "op-known", r2.ClientOpID)
+	expectSilence(t, conn, "s2", wire.EventQueueReceipt, 600*time.Millisecond)
+}
+
 // TestQueueWireMutationWithoutHandshakeStaysLegacy proves a mutating frame on
 // an un-negotiated connection is refused before admission and nothing lands
 // in the queue tables.

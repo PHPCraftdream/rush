@@ -10,6 +10,8 @@ interface IComposerActionsProps {
   historyOpen: boolean;
   /** True when there is no session or no prompt to recall. */
   historyDisabled: boolean;
+  /** True when a server-owned session has no served active target: folds stay off. */
+  foldDisabled?: boolean;
   fileInputRef: RefObject<HTMLInputElement | null>;
   onFileChange: (e: ChangeEvent<HTMLInputElement>) => void;
   onToggleHistory: () => void;
@@ -36,7 +38,7 @@ const ACTION_TAIL = "text-sm disabled:opacity-30 active:scale-95 transition-all 
 export class ComposerActions extends AntiHookComponent<IComposerActionsProps> {
   /** Renders the file input and the buttons that apply to the current state. */
   public render() {
-    const { hasSession, agentBusy, canSend, historyOpen, historyDisabled } = this.props;
+    const { hasSession, agentBusy, canSend, historyOpen, historyDisabled, foldDisabled } = this.props;
     return (
       <div className="flex items-center gap-2 shrink-0">
         <input
@@ -79,9 +81,12 @@ export class ComposerActions extends AntiHookComponent<IComposerActionsProps> {
         {agentBusy && (
           <button
             onClick={this.props.onInterrupt}
-            disabled={!canSend}
+            disabled={!canSend || foldDisabled}
             data-test-id="chat-input-interrupt-button"
             title={
+              (foldDisabled
+                ? "No served turn target yet — unavailable. "
+                : "") +
               "Cancel the current turn and submit this message immediately. " +
               "The partial assistant reply stays in history."
             }
@@ -94,9 +99,12 @@ export class ComposerActions extends AntiHookComponent<IComposerActionsProps> {
         {agentBusy && (
           <button
             onClick={this.props.onInject}
-            disabled={!canSend}
+            disabled={!canSend || foldDisabled}
             data-test-id="chat-input-inject-button"
             title={
+              (foldDisabled
+                ? "No served turn target yet — unavailable. "
+                : "") +
               "Inject this message into the running turn without cancelling. " +
               "The agent sees it in the next provider request inside the same Run()."
             }

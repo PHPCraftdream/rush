@@ -5,5 +5,7 @@ export * from "./factories/make-session";
 export * from "./ws/clear-ws-sent";
 export * from "./ws/fulfill-auth-ok";
 export * from "./ws/mock-ws";
+export * from "./ws/queue-backend";
 export * from "./ws/send-mock-ws-message";
 export * from "./ws/wait-for-ws-send";
+export * from "./ws/setup-queue-v1-mock";
