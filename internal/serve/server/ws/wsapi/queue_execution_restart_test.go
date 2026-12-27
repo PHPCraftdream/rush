@@ -30,14 +30,9 @@ package wsapi_test
 // production wiring (queuewire.Wire) end to end. Cross-process gates:
 // the provider SSE fake lives in the PARENT process (the helper's
 // rush.json base_url points at it) and holds the turn request open across
-// the kill; the pre-marker gate is the shared SQLite writer lock — the
-// parent holds BEGIN IMMEDIATE on ONE dedicated pooled *sql.Conn so the
-// helper's marker transaction cannot commit between the observed state
-// (read on that same held conn) and the kill (busy_timeout 30s,
-// internal/store/db/migrater/migrate_policy.go, keeps the helper's blocked
-// writes pending, not errored). All other parent observation runs on a
-// DEDICATED reader handle (db.ConnectRead, WAL reader pool) so no single
-// pooled writer connection can deadlock against the held lock.
+// the kill; the pre-marker gate is a test seam in the helper that holds the
+// executor before its marker transaction. The parent observes on a
+// dedicated reader handle (db.ConnectRead, WAL reader pool).
 //
 // The in-memory no-repeat gate (queueplan.MarkWebExecution) is per
 // process; a kill wipes it, which is exactly what the post-marker case
@@ -50,7 +45,6 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -322,6 +316,10 @@ func TestQueueWebExecutionKillHelper(t *testing.T) {
 	if os.Getenv(queueKillHelperModeEnv) == "" {
 		t.Skip("executor subprocess: only run by the queue kill/restart tests")
 	}
+	if os.Getenv(queueKillHelperModeEnv) == "pre" {
+		// Hold the executor between its pump lease and the marker.
+		t.Cleanup(queueplan.SetBeforeMarkerSeamForTest(func() { select {} }))
+	}
 	f := newQueueExecutionRestartFixture(t,
 		os.Getenv("RUSH_WQ_WORKSPACE"), os.Getenv("RUSH_WQ_PROVIDER_URL"), nil)
 	tok := f.token(t, "kill-helper", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
@@ -494,76 +492,10 @@ func queueKillAssertSingleExecution(t *testing.T, reader *sql.DB, sessionID, exe
 	require.Equal(t, assistantRows, assistants)
 }
 
-// queueKillWriterLock owns ONE dedicated pooled writer *sql.Conn held open
-// inside BEGIN IMMEDIATE. All gated reads run on this same conn (a
-// connection sees its own transaction), so no other pooled writer
-// connection is needed while the lock is held; release() rolls back and
-// closes exactly once.
-type queueKillWriterLock struct {
-	mu   sync.Mutex
-	conn *sql.Conn
-}
-
-func (l *queueKillWriterLock) release() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.conn == nil {
-		return
-	}
-	_, _ = l.conn.ExecContext(context.Background(), "ROLLBACK")
-	_ = l.conn.Close()
-	l.conn = nil
-}
-
-// holdForPreMarkerLeased takes the shared database's single writer (BEGIN
-// IMMEDIATE, _txlock=immediate pool) and cycles it so the helper's queued
-// promotion CAS commits while the marker transaction never can: between
-// any two lock windows the only pending writer is the promotion
-// (BeginExecution's marker sits behind the executor's own rebuild +
-// materialization work). It returns only when — read ON THE HELD CONN —
-// the item is leased AND the pump row is genuinely live-leased
-// (status 'leased', unexpired), the executor-side ownership proof of plan
-// §2.2, not merely the item-side state.
-func (l *queueKillWriterLock) holdForPreMarkerLeased(t *testing.T, writer *sql.DB, sessionID string) bool {
-	t.Helper()
-	c, err := writer.Conn(t.Context())
-	if err != nil {
-		return false
-	}
-	l.conn = c
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		if _, err := c.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
-			return false
-		}
-		var state, pumpStatus string
-		var expiry sql.NullInt64
-		itemErr := c.QueryRowContext(t.Context(),
-			`SELECT state FROM web_queue_items WHERE session_id = ?`, sessionID).Scan(&state)
-		pumpErr := c.QueryRowContext(t.Context(),
-			`SELECT status, lease_expires_at FROM session_run_queue WHERE session_id = ?`, sessionID).
-			Scan(&pumpStatus, &expiry)
-		if itemErr == nil && pumpErr == nil && state == "leased" &&
-			pumpStatus == "leased" && expiry.Valid && expiry.Int64 > time.Now().Unix() {
-			return true // keep the writer lock held until release()
-		}
-		_, _ = c.ExecContext(t.Context(), "ROLLBACK")
-		// A missing pump row (sql.ErrNoRows) just means the promotion has
-		// not committed yet — keep cycling; only real errors or the
-		// deadline give up.
-		if (itemErr != nil && !errors.Is(itemErr, sql.ErrNoRows)) ||
-			(pumpErr != nil && !errors.Is(pumpErr, sql.ErrNoRows)) ||
-			time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
 // TestQueueWebExecutionSubprocessKillPreMarkerRetries: the executor
 // subprocess is SIGKILLed while its pump row is LIVE-LEASED and the
-// possibly-started marker is NOT committed (the parent's SQLite writer
-// lock guarantees the marker cannot commit between observation and kill).
+// possibly-started marker is NOT committed (the helper holds before the
+// marker transaction through queueplan.SetBeforeMarkerSeamForTest).
 // The ONE restart app boots INSIDE the still-live lease (its runtime
 // reconcile must leave the group untouched), the lease expires, and the
 // SAME app's ScanHook per-session reconcile unfreezes the group — items
@@ -582,46 +514,36 @@ func TestQueueWebExecutionSubprocessKillPreMarkerRetries(t *testing.T) {
 	prov := newQueueRestartProvider(false) // unreleased: a race-lost marker would hang visibly
 	srv := httptest.NewServer(prov.handler())
 	t.Cleanup(srv.Close)
+	t.Cleanup(prov.releaseNow) // LIFO: a failed test must not leave the handler held.
 	dataDir := queueRestartWorkspace(t, srv.URL)
 
 	cmd := startQueueKillHelper(t, "pre", dataDir, srv.URL)
-	writer, err := db.Connect(t.Context(), dataDir)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Release(dataDir) })
 	reader, err := db.ConnectRead(t.Context(), dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Release(dataDir) })
 
-	// Wait for the helper's enqueue to commit (pending row), then gate the
-	// leased window under the shared writer lock.
+	// The helper holds before the marker, so the leased window stays open.
 	deadline := time.Now().Add(30 * time.Second)
 	var obs queueKillObs
 	for {
 		var ok bool
 		obs, ok = queueKillObserve(t, reader)
-		if ok && obs.state == "pending" {
+		if ok && obs.state == "leased" && pumpLeaseLive(obs) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("executor never committed the enqueued pending row: %+v ok=%v", obs, ok)
+			t.Fatalf("executor never reached the leased pre-marker window: %+v ok=%v", obs, ok)
 		}
-		time.Sleep(2 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	var lock queueKillWriterLock
-	require.True(t, lock.holdForPreMarkerLeased(t, writer, obs.sessionID),
-		"could not hold the shared writer lock across the live-leased pre-marker window")
-	obs, ok := queueKillObserve(t, reader)
-	require.True(t, ok)
 	oldExecID := obs.execID
 	require.Equal(t, int32(0), prov.count(), "a pre-marker executor must not have reached the provider")
 	require.Equal(t, 0, obs.userRows, "no possibly-started marker/transcript row may exist pre-marker")
 	require.True(t, pumpLeaseLive(obs), "the kill must land while the PUMP ROW lease is live, not merely the item state")
 
-	// Kill, then release the writer lock IMMEDIATELY (no defer past the
-	// restart) and ungate the provider.
+	// Kill, then ungate the provider.
 	require.NoError(t, cmd.Process.Kill())
 	_, _ = cmd.Process.Wait()
-	lock.release()
 	prov.releaseNow()
 
 	// The ONE restart boots INSIDE the still-live lease: its runtime
@@ -668,6 +590,7 @@ func TestQueueWebExecutionSubprocessKillPostMarkerSettlesUncertain(t *testing.T)
 	prov := newQueueRestartProvider(false)
 	srv := httptest.NewServer(prov.handler())
 	t.Cleanup(srv.Close)
+	t.Cleanup(prov.releaseNow) // LIFO: a failed test must not leave the handler held.
 	dataDir := queueRestartWorkspace(t, srv.URL)
 
 	cmd := startQueueKillHelper(t, "post", dataDir, srv.URL)
