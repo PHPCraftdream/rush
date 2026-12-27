@@ -10,6 +10,7 @@ import { EditForm } from "../../../shared/edit/EditForm";
 import { FinishErrorBlock } from "../../../shared/notices/FinishErrorBlock";
 import { groupPartsIntoBlocks } from "./blocks";
 import { extractText } from "./extractText";
+import { editDrafts } from "../../../shared/edit/editDrafts";
 
 /** Props of the assistant-message content area. */
 interface IAssistantContentProps {
@@ -57,6 +58,7 @@ export class AssistantContent extends AntiHookComponent<IAssistantContentProps> 
           className="field-textarea text-[16px]"
           onSave={onSaveEdit}
           onCancel={onCancelEdit}
+          draftKey={editDrafts.key(message.SessionID, message.ID, "content")}
         />
       );
     }

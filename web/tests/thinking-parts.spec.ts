@@ -18,6 +18,8 @@ import { sendMockWSMessage } from "./helpers";
 import { makeSession } from "./helpers";
 import { makeMessage } from "./helpers";
 import { fulfillAuthOk } from "./helpers";
+import { waitForWSSend } from "./helpers";
+import { makeConfig } from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   await setupMockWS(page);
@@ -217,4 +219,80 @@ test("finish part renders nothing visible", async ({ page }) => {
   await expect(page.getByText("Answer before finish")).toBeVisible({ timeout: 2000 });
   // Finish part should not add any visible content
   await expect(page.getByText("end_turn")).not.toBeVisible();
+});
+
+// ── Edit drafts across a session switch ─────────────────────────────────
+
+/** Sends the original thinking fixture after opening session A. */
+async function restoreDraftMessage(page: import("@playwright/test").Page) {
+  await sendMockWSMessage(page, {
+    type: "message_created",
+    payload: makeMessage({
+      ID: "draft-message",
+      SessionID: "draft-a",
+      Role: "assistant",
+      Parts: [
+        { type: "thinking", Thinking: "Original thought" },
+        { type: "text", Text: "Answer" },
+        { type: "finish", Reason: "end_turn", Message: "", Details: "" },
+      ],
+    }),
+  });
+}
+
+test("thinking edit refusal restores inline to its session without an unrelated banner", async ({ page }) => {
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "draft-a", Title: "Draft A" }), makeSession({ ID: "draft-b", Title: "Draft B" })],
+  });
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig() });
+  await page.getByText("Draft A").first().click();
+  await restoreDraftMessage(page);
+
+  const card = page.getByTestId("thinking-card");
+  await card.hover();
+  await card.getByTitle("Edit thinking").click();
+  const input = card.locator("textarea");
+  await input.fill("Retained thought");
+  await card.getByRole("button", { name: "Save", exact: true }).click();
+  const request = await waitForWSSend(page, "update_message_thinking");
+  expect(request.payload).toMatchObject({
+    sessionID: "draft-a", messageID: "draft-message", thinking: "Retained thought",
+  });
+
+  await page.getByText("Draft B").first().click();
+  await expect(page).toHaveURL(/#\/draft-b$/);
+  await expect(page.locator('.msg-row').first()).toHaveCount(0);
+  await expect(page.locator(".chat-error-banner")).toHaveCount(0);
+  await sendMockWSMessage(page, { type: "error", id: request.id, error: "Thinking refused", payload: null });
+  await expect(page.locator(".chat-error-banner")).toHaveCount(0);
+
+  await page.getByText("Draft A").first().click();
+  await expect(page).toHaveURL(/#\/draft-a$/);
+  await restoreDraftMessage(page);
+  const restored = page.getByTestId("thinking-card");
+  await expect(restored.locator("textarea")).toHaveValue("Retained thought");
+  await expect(restored.getByRole("alert")).toHaveText("Thinking refused");
+  await expect(page.locator(".chat-error-banner")).toHaveText(/Thinking refused/);
+});
+
+test("a failed load of another session shows no banner over the open one", async ({ page }) => {
+  await page.goto("/");
+  await sendMockWSMessage(page, {
+    type: "sessions_list",
+    payload: [makeSession({ ID: "draft-a", Title: "Draft A" }), makeSession({ ID: "draft-b", Title: "Draft B" })],
+  });
+  await sendMockWSMessage(page, { type: "config", payload: makeConfig() });
+  await page.getByText("Draft A").first().click();
+  const load = await waitForWSSend(page, "load_messages");
+  expect(load.payload).toMatchObject({ sessionID: "draft-a" });
+  await page.getByText("Draft B").first().click();
+  await expect(page).toHaveURL(/#\/draft-b$/);
+  await sendMockWSMessage(page, { type: "error", id: load.id, error: "Load refused", payload: null });
+  // Frames are handled in order: once the rename shows, the error has been handled.
+  const renamed = makeSession({ ID: "draft-b", Title: "Draft B2" });
+  await sendMockWSMessage(page, { type: "session_updated", payload: renamed });
+  await expect(page.getByText("Draft B2").first()).toBeVisible();
+  await expect(page.locator(".chat-error-banner")).toHaveCount(0);
 });
