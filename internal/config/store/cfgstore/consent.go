@@ -646,10 +646,6 @@ const (
 // ConsentWatcher owns a periodic advisory consent check. Use-time admission
 // remains the guarantee; Stop cancels and joins the worker.
 type ConsentWatcher struct {
-	store    *ConfigStore
-	onRevoke func()
-	baseline *consentArtefact // immutable startup capture for the edge API
-	observed *consentArtefact // latest successful read; owned by the poll loop
 	cancel   context.CancelFunc
 	done     chan struct{}
 	stopWait time.Duration // zero means consentStopWait
@@ -657,23 +653,6 @@ type ConsentWatcher struct {
 
 // consentStopWait bounds Stop behind a stuck ledger read or action.
 const consentStopWait = 10 * time.Second
-
-// StartConsentWatcher reports observed revoke-shaped ledger transitions.
-// It returns nil without captured consent. Its first poll uses the startup
-// artefact, not a newer snapshot published by reload. Skipped transitions
-// cannot always be inferred from the final ledger; callers retiring live
-// effects should use StartConsentReconciliation instead.
-func StartConsentWatcher(store *ConfigStore, interval time.Duration, onRevoke func()) *ConsentWatcher {
-	if store == nil {
-		return nil
-	}
-	baseline := store.loadSnapshot().consent
-	if baseline == nil {
-		return nil
-	}
-	w := &ConsentWatcher{store: store, baseline: baseline, onRevoke: onRevoke}
-	return w.startPeriodic(interval, func(ctx context.Context) { w.poll(ctx) })
-}
 
 // StartConsentReconciliation runs reconcile on every tick, even when the
 // ledger has not changed. The callback should check the admissions pinned
@@ -737,57 +716,4 @@ func (w *ConsentWatcher) Stop() {
 	case <-limit.C:
 		slog.Warn("The project consent watcher did not stop in time")
 	}
-}
-
-// poll re-reads the live record under the consent file lock, compares it to
-// the last successful observation (or the startup artefact on the first
-// poll), and reports revoke-shaped transitions. Only the loop calls poll
-// in production; tests can drive an unstarted watcher directly.
-func (w *ConsentWatcher) poll(ctx context.Context) bool {
-	baseline := w.baseline
-	// The same bounded cross-process lock publish holds, derived from the
-	// poll context so Stop interrupts a wedged acquire. The lock is
-	// released by the closure's defer, before any comparison or action.
-	live, err := func() (*consentArtefact, error) {
-		lockCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		lock, err := filelock.AcquireFileLockContext(lockCtx, baseline.path+".lock")
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = lock.Release() }()
-		return readConsentArtefactAt(baseline.path, baseline.project)
-	}()
-	if err != nil {
-		slog.Debug("Cannot read the project consent record for watching", "path", baseline.path, "error", err)
-		return false
-	}
-	prev := w.observed
-	if prev == nil {
-		prev = baseline
-	}
-	w.observed = live
-	if ctx.Err() != nil || sameArtefact(prev, live) || consentGrantGrew(prev, live) {
-		return false
-	}
-	if w.onRevoke != nil {
-		w.onRevoke()
-	}
-	return true
-}
-
-// consentGrantGrew reports whether live is a well-formed grant over prev:
-// the epoch moved forward AND prev's grants are a strict subset of live's
-// (every hash kept, at least one added). Only a strict grant revokes
-// nothing; every other change is revoke-shaped.
-func consentGrantGrew(prev, live *consentArtefact) bool {
-	if prev == nil || live == nil || live.epoch <= prev.epoch || len(live.grants) <= len(prev.grants) {
-		return false
-	}
-	for hash := range prev.grants {
-		if _, ok := live.grants[hash]; !ok {
-			return false
-		}
-	}
-	return true
 }
