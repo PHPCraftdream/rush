@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: public OpenAI Responses and Codex WebSocket dials and writes (including pooled connections) recheck project consent, and a denial terminates the exchange without retry or HTTP fallback.
+
 - Fixed: project PreToolUse hooks recheck project consent at fire time against the captured config, so a consent rejection takes effect without waiting for a reload; global hooks are unaffected.
 
 - Fixed: a `git` call without a subcommand, such as a worktree hook running `git --version`, no longer fails.
