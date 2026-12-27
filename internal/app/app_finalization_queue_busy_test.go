@@ -8,6 +8,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/queuewire"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/db"
@@ -59,7 +60,7 @@ func TestFinalizationQueueBusyAppMappingRetainsConsumedFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sessions.EnqueueRunQueueEntry(trusted, "queued", "owner", raw))
 	probe := &finalizationBusyCoordinator{store: sessions.(coresession.AgentFinalizationQueueService)}
-	adapter := &coordinatorAdapterImpl{app: &App{AgentCoordinator: probe}}
+	adapter := queuewire.NewAdapter(func() agent.Coordinator { return probe }, runMarkedFinalizationQueue, nil)
 	pump := runq.NewRunQueuePump(runq.RunQueuePumpConfig{Sessions: sessions, Coordinator: adapter, PumpInstanceID: "pump"})
 	defer pump.Stop()
 	result, err := pump.DrainSessionNow(ctx, "owner")

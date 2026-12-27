@@ -371,6 +371,11 @@ type Querier interface {
 	// row's contents; the caller (session.EnqueueRunQueueEntry) treats that
 	// specifically as "already enqueued", not as a failure.
 	EnqueueRunQueueEntry(ctx context.Context, arg EnqueueRunQueueEntryParams) (SessionRunQueue, error)
+	// Known pre-marker terminal failure (plan 3.1: attachment materialization
+	// failure settles the items failed without a possibly-started marker),
+	// guarded on the attempt fence: 0 rows means a racing unfreeze or another
+	// owner moved the rows first and this caller changes nothing.
+	FailWebQueueExecutionPreMarker(ctx context.Context, arg FailWebQueueExecutionPreMarkerParams) (int64, error)
 	// loop: max_runs reached or until_at crossed -> done instead of advancing.
 	// Same lease-keyed CAS as CompleteOnceWakeSchedule.
 	FinishLoopWakeSchedule(ctx context.Context, arg FinishLoopWakeScheduleParams) (int64, error)
@@ -564,6 +569,10 @@ type Querier interface {
 	// a replay that lost the race gets no row and settles from the receipt.
 	InsertWebQueueItem(ctx context.Context, arg InsertWebQueueItemParams) (WebQueueItem, error)
 	InsertWebQueueOpReceipt(ctx context.Context, arg InsertWebQueueOpReceiptParams) error
+	// Post-restart web-execution recognition: a pump row id equals the
+	// execution id of its items, so one probe row proves the row is a web
+	// execution (plan 2.2: web-marked rows only).
+	KnownWebQueueExecution(ctx context.Context, arg KnownWebQueueExecutionParams) ([]string, error)
 	// Claim a specific entry by ID (call after GetOldestPendingRunQueueEntryForSession in a transaction).
 	// Does not increment attempts: leasing only claims the row for execution.
 	// NackRunQueueEntry and CleanupExpiredLeases are the only sites that count
@@ -769,11 +778,27 @@ type Querier interface {
 	ListWebQueueActionablePage(ctx context.Context, arg ListWebQueueActionablePageParams) ([]WebQueueItem, error)
 	// One done-history snapshot page, newest first (plan 4.5).
 	ListWebQueueDonePage(ctx context.Context, arg ListWebQueueDonePageParams) ([]WebQueueItem, error)
+	// The frozen item set of one execution, dispatch order (plan 4.4).
+	ListWebQueueExecutionItems(ctx context.Context, arg ListWebQueueExecutionItemsParams) ([]WebQueueItem, error)
 	// Snapshot summary: row counts by state.
 	ListWebQueueStateCounts(ctx context.Context, sessionID string) ([]ListWebQueueStateCountsRow, error)
+	// Restart reconciliation input (plan 3.2): every leased (promoted, phase P)
+	// or executing (post-marker, phase E) row of one database.
+	ListWebQueueUnfinishedItems(ctx context.Context) ([]WebQueueItem, error)
+	// Owned-session reconciliation scan (plan 3.2): candidates per database;
+	// the caller filters by the workspace ownership predicate (plan 2.2/4.6).
+	ListWebQueueUnfinishedSessions(ctx context.Context) ([]string, error)
 	MarkBatchEffectOperationUnknown(ctx context.Context, arg MarkBatchEffectOperationUnknownParams) (int64, error)
 	// Same reaction rule as MarkAsyncJobsReactedForOwner, for the notices table.
 	MarkSessionNoticesReactedForOwner(ctx context.Context, arg MarkSessionNoticesReactedForOwnerParams) (int64, error)
+	// Phase E execution queries (branch 5 of
+	// docs/plans/2026-12-26-web-server-queue-plan.md). Same handle rule as
+	// web_queue.sql: every statement runs on the database handle of its
+	// session. Tables live in 20261227000001_web_queue.sql.
+	// Phase E possibly-started marker (plan 2.2): the whole execution flips
+	// leased -> executing guarded on the attempt fence. 0 rows means the lease
+	// was superseded (execution must not start; plan 3.1 fresh identity rule).
+	MarkWebQueueExecutionStarted(ctx context.Context, arg MarkWebQueueExecutionStartedParams) (int64, error)
 	// Returns the row id of an enabled "always allow" rule that matches the
 	// given (sessionID, toolName, action, path) tuple, or sql.ErrNoRows.
 	// session_id is empty for global rules; we accept either empty or the
@@ -891,6 +916,10 @@ type Querier interface {
 	// same still-the-row-the-snapshot-saw guard. reacted_failed distinguishes this
 	// from MarkSessionNoticesReactedForOwner's ordinary, real-step reaction.
 	SettleSessionNoticeReactedFailedForSnapshotRow(ctx context.Context, arg SettleSessionNoticeReactedFailedForSnapshotRowParams) (int64, error)
+	// Persisted execution_outcome (plan 2.2/3.2): independent of the generic
+	// pump ack -- the pump row may already be gone. Only rows past the marker
+	// (executing) settle; a leased row stays retryable under the pump.
+	SettleWebQueueExecution(ctx context.Context, arg SettleWebQueueExecutionParams) (int64, error)
 	// Consistent-snapshot identity: max_seq is the snapshot epoch (changes
 	// only on admission), sum_revision the monotonic per-session revision
 	// (every item mutation bumps exactly one row's revision; rows are never
@@ -974,6 +1003,10 @@ type Querier interface {
 	// Scoped to the current lease owner, same as AckRunQueueEntry.
 	TerminalFailRunQueueEntry(ctx context.Context, arg TerminalFailRunQueueEntryParams) (string, error)
 	TransitionBatchQuestion(ctx context.Context, arg TransitionBatchQuestionParams) (int64, error)
+	// Pre-marker unfreeze (plan 3.3): lease expiry / executor crash before
+	// Phase E invalidates the stale lease and its fence together; rows return
+	// to pending, the old execution id retires, receipts are preserved.
+	UnfreezeWebQueueExecution(ctx context.Context, arg UnfreezeWebQueueExecutionParams) (int64, error)
 	UpdateBatchEffectDecisionRoute(ctx context.Context, arg UpdateBatchEffectDecisionRouteParams) (int64, error)
 	UpdateBatchQuestionRevision(ctx context.Context, arg UpdateBatchQuestionRevisionParams) (int64, error)
 	// Rootless lifecycle checkpoint for one (host, incarnation). Lower or equal
@@ -1060,6 +1093,13 @@ type Querier interface {
 	// reference-aware sweeper (plan 4.2). 0 rows means frozen, not removable,
 	// stale revision or not found.
 	UpdateWebQueueItemRemoveCAS(ctx context.Context, arg UpdateWebQueueItemRemoveCASParams) (int64, error)
+	// Durable receipt update (plan 1.1/2.2): a settled execution's accepted
+	// receipts project the terminal outcome (failed/uncertain) so a replayed
+	// op or a queue_status read settles from the durable receipt, never from
+	// a stale accepted row. Only accepted receipts move: a canceled receipt
+	// is removed history and is never rewritten. A done execution keeps its
+	// accepted receipts (the caller passes no outcome for done).
+	UpdateWebQueueOpsOutcomeForExecution(ctx context.Context, arg UpdateWebQueueOpsOutcomeForExecutionParams) (int64, error)
 	UpsertBatchResumeAttempt(ctx context.Context, arg UpsertBatchResumeAttemptParams) error
 	// A pulled notice whose "task still running" condition failed (doc sec.3.4:
 	// supervision notice is debt only while the scope still has a running row;

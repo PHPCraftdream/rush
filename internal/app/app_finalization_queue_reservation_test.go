@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/queuewire"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/stretchr/testify/require"
@@ -49,7 +51,7 @@ func TestFinalizationQueueBusyThenIdleAcceptsOneRealAppTurn(t *testing.T) {
 			application.AgentCoordinator.ReleaseExclusive(owner, epoch, holdCancel)
 		}
 	}()
-	adapter := &coordinatorAdapterImpl{app: application}
+	adapter := queuewire.NewAdapter(func() agent.Coordinator { return application.AgentCoordinator }, runMarkedFinalizationQueue, nil)
 	busy := runq.NewRunQueuePump(runq.RunQueuePumpConfig{Sessions: application.Sessions, Coordinator: adapter, PumpInstanceID: "busy-pump"})
 	defer busy.Stop()
 	result, err := busy.DrainSessionNow(ctx, owner)

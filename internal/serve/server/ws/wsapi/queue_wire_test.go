@@ -26,9 +26,9 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config"
 	server "github.com/PHPCraftdream/rush/internal/serve/server/server"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
-	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
 	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
 	"github.com/PHPCraftdream/rush/internal/store/db"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -45,8 +45,25 @@ type queueWireFixture struct {
 // newQueueWireFixture builds the production listener over a real App, isolated
 // from the host's real global config. Mirrors newBatchFixtureWith
 // (server/api_batch_fixture_test.go) and newAttachmentsTestApp
-// (wsapi/fixture_test.go).
-func newQueueWireFixture(t *testing.T) *queueWireFixture {
+// (wsapi/fixture_test.go). Default (no opts) the App is fully wired, so
+// App.QueueWired is true and the production gate serves the queue; pass
+// appPkg.SkipAgentSetup for the flag-off fixture: no queuewire wiring ever
+// installs and the gate refuses every frame.
+func newQueueWireFixture(t *testing.T, opts ...appPkg.Option) *queueWireFixture {
+	return newQueueWireFixtureLayout(t, "", opts...)
+}
+
+// newPerTreeQueueWireFixture is newQueueWireFixture under the per_tree store
+// layout with the treestore switch on (the run-path precedent,
+// app_run_quota_held_question_test.go): the app's sessions service then
+// reserves each new root session as a TREE-RESIDENT tree root, so the fixture
+// session exercises the queue gate's per-tree refusal for real.
+func newPerTreeQueueWireFixture(t *testing.T, opts ...appPkg.Option) *queueWireFixture {
+	t.Setenv(treestore.SwitchEnv, "1")
+	return newQueueWireFixtureLayout(t, "per_tree", opts...)
+}
+
+func newQueueWireFixtureLayout(t *testing.T, layout string, opts ...appPkg.Option) *queueWireFixture {
 	t.Helper()
 	isolate := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", isolate)
@@ -74,6 +91,9 @@ func newQueueWireFixture(t *testing.T) *queueWireFixture {
 	dataDir := t.TempDir()
 	cfg, err := config.Init(dataDir, dataDir, false, config.WithCLIModels(cliprovider.AvailableCLIModels))
 	require.NoError(t, err)
+	if layout != "" {
+		cfg.Config().Options.Store.Layout = layout
+	}
 	cfg.SetupAgents()
 	resolvedDataDir := cfg.Config().Options.DataDirectory
 	require.NotEmpty(t, resolvedDataDir)
@@ -89,8 +109,13 @@ func newQueueWireFixture(t *testing.T) *queueWireFixture {
 	// Forced shutdown pins host handles; LIFO must release them after
 	// Shutdown and before DB/TempDir cleanup.
 	t.Cleanup(func() { sessionhosts.ReleaseRetainedHostLocksForTest() })
-	app, err := appPkg.New(t.Context(), conn, cfg)
+	app, err := appPkg.New(t.Context(), conn, cfg, opts...)
 	require.NoError(t, err)
+	if len(opts) == 0 {
+		require.True(t, app.QueueWired(), "the positive fixture's app must be actually wired")
+	} else {
+		require.False(t, app.QueueWired(), "the SkipAgentSetup fixture must stay unwired")
+	}
 	t.Cleanup(app.Shutdown)
 	original := app.AgentCoordinator
 	// Retain startup ownership even when a test replaces the coordinator.
@@ -295,8 +320,6 @@ func queueWireCounts(t *testing.T, f *queueWireFixture) (items, ops int) {
 // TestQueueWireHandshakeOverLiveGate drives the plan-2.0 handshake, enqueue,
 // hint, sticky snapshot, and status through the live gate.
 func TestQueueWireHandshakeOverLiveGate(t *testing.T) {
-	queueplan.SetWireEnabled(true)
-	t.Cleanup(func() { queueplan.SetWireEnabled(false) })
 	f := newQueueWireFixture(t)
 	tok := f.token(t, "full", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
 	conn := dialQueueWire(t, f, tok)
@@ -358,8 +381,6 @@ func TestQueueWireHandshakeOverLiveGate(t *testing.T) {
 // an un-negotiated connection is refused before admission and nothing lands
 // in the queue tables.
 func TestQueueWireMutationWithoutHandshakeStaysLegacy(t *testing.T) {
-	queueplan.SetWireEnabled(true)
-	t.Cleanup(func() { queueplan.SetWireEnabled(false) })
 	f := newQueueWireFixture(t)
 	tok := f.token(t, "full", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
 	conn := dialQueueWire(t, f, tok)
@@ -381,8 +402,6 @@ func TestQueueWireMutationWithoutHandshakeStaysLegacy(t *testing.T) {
 // TestQueueWireAuthMatrix walks the pinned / scope / permission-mode /
 // foreign-session rules over the live gate (plan 2.0.3).
 func TestQueueWireAuthMatrix(t *testing.T) {
-	queueplan.SetWireEnabled(true)
-	t.Cleanup(func() { queueplan.SetWireEnabled(false) })
 	f := newQueueWireFixture(t)
 	other, err := f.app.Sessions.Create(t.Context(), "other")
 	require.NoError(t, err)
@@ -455,8 +474,6 @@ func TestQueueWireAuthMatrix(t *testing.T) {
 // MUTATION: dropping the budget raise in queuePage answers the second
 // connection's probe with the snapshot-too-large error.
 func TestQueueWireLargeItemStaysReachable(t *testing.T) {
-	queueplan.SetWireEnabled(true)
-	t.Cleanup(func() { queueplan.SetWireEnabled(false) })
 	f := newQueueWireFixture(t)
 	tok := f.token(t, "full", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
 	first := dialQueueWire(t, f, tok)
@@ -503,12 +520,12 @@ func TestQueueWireOversizedFrameIsRefused(t *testing.T) {
 }
 
 // TestQueueWireFlagOffRefusesAdmission proves the shipped-off flag refuses
-// every queue frame before admission (branch 4 ships the flag off; this also
-// guards test-order leaks: a previous test that failed to restore the flag
-// fails loudly here).
+// every queue frame before admission: the fixture's SkipAgentSetup App never
+// installs the queuewire wiring (wiredQueue stays nil), so the production
+// per-app gate (App.QueueWired) is closed with no global or env override.
 func TestQueueWireFlagOffRefusesAdmission(t *testing.T) {
-	require.False(t, queueplan.WireEnabled())
-	f := newQueueWireFixture(t)
+	f := newQueueWireFixture(t, appPkg.SkipAgentSetup())
+	require.False(t, f.app.QueueWired(), "the SkipAgentSetup fixture must be actually unwired")
 	tok := f.token(t, "full", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
 	conn := dialQueueWire(t, f, tok)
 
@@ -517,6 +534,52 @@ func TestQueueWireFlagOffRefusesAdmission(t *testing.T) {
 
 	sendFrame(t, conn, "o2", wire.CmdQueueEnqueue, map[string]any{"sessionID": f.sessionID, "clientOpId": "op-off", "content": "x"})
 	require.Equal(t, "queue wire disabled", errorText(t, waitFor(t, conn, "o2", wire.EventError)))
+
+	// DB proof: nothing was admitted.
+	items, ops := queueWireCounts(t, f)
+	require.Zero(t, items)
+	require.Zero(t, ops)
+}
+
+// TestQueueWirePerTreeSessionRefusedTyped drives the per-tree refusal over
+// REAL sockets against an ACTUAL per-tree fixture: under the per_tree store
+// layout the app's routed sessions service reserves every new root session
+// as a tree-resident tree root (routed.Create -> ReserveTreeRoot), so the
+// fixture session's rows really live in its own tree database. The frame
+// passes the pre-handler workspace authorization (hub AuthorizeIncoming
+// scope/pin/permission, then RefuseForeignSession -- the session is owned)
+// and is then refused by the per-app gate with the machine-readable
+// queue_per_tree_unsupported reason in the event payload, before any
+// admission.
+func TestQueueWirePerTreeSessionRefusedTyped(t *testing.T) {
+	f := newPerTreeQueueWireFixture(t)
+	// Independent residency proof: the app worker's own registry says the
+	// fixture session is tree-resident (not just the accessor under test).
+	trees, ok := f.app.Sessions.(interface{ Trees() *treestore.Store })
+	require.True(t, ok, "the routed sessions service must expose its tree registry")
+	require.NotNil(t, trees.Trees())
+	resident, err := trees.Trees().TreeResident(t.Context(), f.sessionID)
+	require.NoError(t, err)
+	require.True(t, resident, "the per-tree fixture session must be tree-resident")
+
+	tok := f.token(t, "full", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
+	conn := dialQueueWire(t, f, tok)
+
+	for _, frame := range []struct {
+		id, cmd string
+	}{
+		{"pt1", wire.CmdQueueSnapshot},
+		{"pt2", wire.CmdQueueEnqueue},
+	} {
+		sendFrame(t, conn, frame.id, frame.cmd, map[string]any{
+			"sessionID": f.sessionID, "clientOpId": "op-" + frame.id, "content": "x", "queueProtocol": 1,
+		})
+		msg := waitFor(t, conn, frame.id, wire.EventError)
+		var p map[string]any
+		payloadOf(t, msg, &p)
+		require.Equal(t, "queue_per_tree_unsupported", p["reason"],
+			"payload %s: the refusal must carry the machine-readable per-tree reason", msg.Payload)
+	}
 
 	// DB proof: nothing was admitted.
 	items, ops := queueWireCounts(t, f)

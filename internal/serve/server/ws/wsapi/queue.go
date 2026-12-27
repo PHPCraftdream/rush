@@ -1,7 +1,7 @@
 // The queue wire (branch 4 of docs/plans/2026-12-26-web-server-queue-plan.md):
-// v1 protocol commands over the live gate. Everything is gated by
-// queueplan.WireEnabled() -- the server-side flag that ships off until branch 5
-// lands real execution -- and mutating commands additionally by the
+// v1 protocol commands over the live gate. Everything is gated per app by
+// App.QueueWired (branch 5's wiring gate: reconcile-before-enabling) -- there
+// is no global or env override -- and mutating commands additionally by the
 // per-connection handshake of plan 2.0.
 package wsapi
 
@@ -144,12 +144,30 @@ func queueHandles(ctx context.Context, a *appPkg.App, sessionID string, read boo
 	return a.BatchOwnerDB(ctx, sessionID, read)
 }
 
-// queueGate refuses every queue frame while the wire flag is off and
-// mutating frames on a connection that has not completed the plan-2.0
-// handshake. It returns true when the frame was answered.
-func queueGate(c *hub.Client, msg wire.WSMessage, sessionID string, mutate bool) bool {
-	if !queueplan.WireEnabled() {
+// queueGate refuses queue frames on an App that cannot serve them (branch 5
+// per-app gate, plan §5.2): the frame is served iff the App is WIRED
+// (App.QueueWired -- the reconcile-before-enabling result). A session whose
+// rows are tree-resident under the per_tree layout (App.QueueSessionTreeResident,
+// the same routed.TreeResident seam the app worker's batch paths use) is
+// refused with the machine-readable queue_per_tree_unsupported reason in the
+// event payload: the wire serves the shared store only. The pre-handler workspace
+// authorization (hub AuthorizeIncoming, then RefuseForeignSession) has
+// already run before any queue handler -- and therefore before this gate --
+// executes. A wired App keeps READS available so
+// already-admitted work stays accessible while it drains, and mutations
+// are refused exactly like the rollback window wants; an unwired App is
+// refused outright. Mutating frames additionally require the per-connection
+// plan-2.0 handshake. It returns true when the frame was answered.
+func queueGate(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, sessionID string, mutate bool) bool {
+	if a == nil || !a.QueueWired() {
 		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": sessionID}, "queue wire disabled")
+		return true
+	}
+	if a.QueueSessionTreeResident(ctx, sessionID) {
+		c.Reply(msg.ID, wire.EventError, map[string]string{
+			"sessionID": sessionID,
+			"reason":    "queue_per_tree_unsupported",
+		}, "queue wire: per-tree session not supported")
 		return true
 	}
 	if mutate && !c.QueueNegotiated() {
@@ -269,14 +287,16 @@ func queueRefusalReply(ctx context.Context, c *hub.Client, msg wire.WSMessage, s
 }
 
 // queueMutationReply answers an accepted mutation with its receipt and a
-// fresh hint (plan 2.1, 3.4).
-func queueMutationReply(ctx context.Context, c *hub.Client, msg wire.WSMessage, sessionID, clientOpID, itemID string, h *sql.DB) {
+// fresh hint (plan 2.1, 3.4). The receipt carries the store's settled
+// outcome and the item's last error, never a hardcoded accepted.
+func queueMutationReply(ctx context.Context, c *hub.Client, msg wire.WSMessage, sessionID string, res queueplan.Result, h *sql.DB) {
 	revision := queueRevision(ctx, h, sessionID)
 	c.Reply(msg.ID, wire.EventQueueReceipt, queueReceiptPayload{
 		SessionID:     sessionID,
-		ClientOpID:    clientOpID,
-		ItemID:        itemID,
-		Outcome:       string(queueplan.OutcomeAccepted),
+		ClientOpID:    res.Receipt.ClientOpID,
+		ItemID:        res.Receipt.ItemID,
+		Outcome:       string(res.Receipt.Outcome),
+		Error:         res.Item.LastError,
 		QueueRevision: revision,
 		QueueProtocol: queueProtocolV1,
 	}, "")
@@ -304,7 +324,7 @@ func handleQueueSnapshot(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload: sessionID required")
 		return
 	}
-	if queueGate(c, msg, p.SessionID, false) {
+	if queueGate(ctx, a, c, msg, p.SessionID, false) {
 		return
 	}
 	isProbe := p.QueueProtocol != 0
@@ -388,7 +408,7 @@ func handleQueueStatus(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload: sessionID required")
 		return
 	}
-	if queueGate(c, msg, p.SessionID, false) {
+	if queueGate(ctx, a, c, msg, p.SessionID, false) {
 		return
 	}
 	h, release, err := queueHandles(ctx, a, p.SessionID, true)
@@ -433,7 +453,7 @@ func handleQueueEnqueue(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload: clientOpId required")
 		return
 	}
-	if queueGate(c, msg, p.SessionID, true) {
+	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
 	h, release, err := queueHandles(ctx, a, p.SessionID, false)
@@ -449,6 +469,7 @@ func handleQueueEnqueue(ctx context.Context, a *appPkg.App, c *hub.Client, msg w
 		Attachments: queueWireAttachments(p.Attachments),
 	})
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+	queueKickOnAccept(a, err)
 }
 
 // queueMutateResult answers a mutation spine result: refusal receipt, error,
@@ -462,7 +483,7 @@ func queueMutateResult(ctx context.Context, c *hub.Client, msg wire.WSMessage, s
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
 	}
-	queueMutationReply(ctx, c, msg, sessionID, clientOpID, res.Item.ID, h)
+	queueMutationReply(ctx, c, msg, sessionID, res, h)
 }
 
 func handleQueueEdit(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) {
@@ -478,7 +499,7 @@ func handleQueueEdit(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload: itemId required")
 		return
 	}
-	if queueGate(c, msg, p.SessionID, true) {
+	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
 	h, release, err := queueHandles(ctx, a, p.SessionID, false)
@@ -510,7 +531,7 @@ func handleQueueRemove(ctx context.Context, a *appPkg.App, c *hub.Client, msg wi
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload: itemId required")
 		return
 	}
-	if queueGate(c, msg, p.SessionID, true) {
+	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
 	h, release, err := queueHandles(ctx, a, p.SessionID, false)
@@ -541,7 +562,7 @@ func handleQueueRetry(ctx context.Context, a *appPkg.App, c *hub.Client, msg wir
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload: itemId required")
 		return
 	}
-	if queueGate(c, msg, p.SessionID, true) {
+	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
 	h, release, err := queueHandles(ctx, a, p.SessionID, false)
@@ -557,6 +578,7 @@ func handleQueueRetry(ctx context.Context, a *appPkg.App, c *hub.Client, msg wir
 		ExpectRevision: p.ExpectRevision,
 	})
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+	queueKickOnAccept(a, err)
 }
 
 func handleQueueSend(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage) {
@@ -572,7 +594,7 @@ func handleQueueSend(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 		c.Reply(msg.ID, wire.EventError, nil, "invalid payload: clientOpId required")
 		return
 	}
-	if queueGate(c, msg, p.SessionID, true) {
+	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
 	if p.Mode != "idle" {
@@ -604,4 +626,17 @@ func handleQueueSend(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 	}
 	res, err := queueStore().Send(ctx, h, op)
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+	queueKickOnAccept(a, err)
+}
+
+// queueKickOnAccept fires the plan-2.2 admission kick after a COMMITTED
+// mutation that can create dispatchable work (enqueue/send/retry): the
+// wiring App's coalesced scan runs on the pump's own loop instead of
+// waiting out the cadence. Refusals write no receipt and mutate no row, so
+// they never kick. Edit/remove only reshape pending work and are covered
+// by the periodic scan.
+func queueKickOnAccept(a *appPkg.App, err error) {
+	if err == nil {
+		a.QueueKick()
+	}
 }
