@@ -18,6 +18,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/permission"
 	"github.com/PHPCraftdream/rush/internal/agent/tools/mcp"
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
+	"github.com/PHPCraftdream/rush/internal/app/queuewire"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/kit/sys/shell/shellbg"
@@ -33,74 +34,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/PHPCraftdream/rush/internal/store/treestore"
 )
-
-// coordinatorAdapterImpl wraps agent.Coordinator to satisfy runq.Coordinator,
-// avoiding an import cycle (session → agent → session).
-//
-// Reads app.AgentCoordinator lazily, on every Run() call, rather than
-// capturing it once at construction time.
-//
-// History (P0-1, found in the final @oh review of tasks #337-349): this
-// adapter used to be constructed with the run queue pump BEFORE
-// InitCoderAgent assigned app.AgentCoordinator, so an eager-capture struct
-// permanently captured nil, silently disabling the pump for the entire
-// process lifetime. The PRIMARY fix was reordering App.New so the pump is
-// now only constructed and started AFTER InitCoderAgent succeeds (see the
-// pump construction site near the end of New) — by the time this adapter
-// is built, app.AgentCoordinator is already correctly assigned, so an
-// eager capture would work correctly too.
-//
-// The lazy read here is kept anyway as defense-in-depth, not as the
-// primary fix — verified directly: reverting ONLY this adapter to eager
-// capture (while keeping the corrected pump-start ordering) does NOT
-// reproduce the original bug. It costs nothing and removes any future
-// ordering hazard if App.New's construction sequence changes again,
-// without depending on that ordering being preserved by every future
-// edit.
-type coordinatorAdapterImpl struct {
-	app *App
-}
-
-func (a *coordinatorAdapterImpl) Run(ctx context.Context, callData coresession.SessionAgentCallData) (*any, error) {
-	coord := a.app.AgentCoordinator
-	if coord == nil {
-		return nil, fmt.Errorf("app: coordinator not ready yet")
-	}
-	if handled, result, err := runMarkedFinalizationQueue(ctx, coord, callData); handled {
-		return result, err
-	}
-
-	// Convert coresession.SessionAgentCallData to agent.SessionAgentCall
-	// This requires rebuilding the full Model from the serialized ModelCfg,
-	// which only the coordinator can do (it has access to provider configs
-	// and catwalk registry). Delegate to coordinator.RebuildSessionAgentCall.
-	// The pump stamps the leased row's durable id onto the context
-	// (R12-H2b §2.4) so the rebuild can release the row-keyed Continuation
-	// holder; callers outside the pump pass "".
-	call, err := coord.RebuildSessionAgentCall(ctx, runq.RunQueueRowIDFrom(ctx), callData)
-	if err != nil {
-		return nil, fmt.Errorf("failed to rebuild session agent call: %w", err)
-	}
-
-	result, err := coord.RunSessionAgentCall(ctx, call)
-	if result == nil && err == nil {
-		// The session was already owned by a live, in-process turn: the
-		// call was appended to that owner's mailbox queue rather than
-		// executed by this call (agent.sessionAgent.Run returns (nil, nil)
-		// for this case — see tryReserveSession). Report this distinctly
-		// so the pump does not treat it as an ordinary success (which
-		// would Ack/delete a durable row for work that has not actually
-		// run) — see coresession.ErrCallQueuedNotExecuted's doc for the full
-		// rationale, found by the third @oh review pass over #337-349.
-		return nil, coresession.ErrCallQueuedNotExecuted
-	}
-	// Return as any - we only care about error handling, not the result
-	var anyResult any
-	if result != nil {
-		anyResult = result
-	}
-	return &anyResult, err
-}
 
 type App struct {
 	Sessions               coresession.Service
@@ -164,6 +97,9 @@ type App struct {
 	// RunQueuePump is the background pump for durable orphaned/detached calls (task #340).
 	// It scans session_run_queue periodically and executes pending work.
 	RunQueuePump *runq.RunQueuePump
+
+	// Branch 5 web queue wiring (queuewire): nil unwired; see QueueWired.
+	wiredQueue *queuewire.Wired
 
 	config *config.ConfigStore
 
@@ -697,12 +633,7 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	app.startConfigDiskSync()
 
 	if dataDir != "" {
-		app.RunQueuePump = runq.NewRunQueuePump(runq.RunQueuePumpConfig{
-			Sessions:    app.Sessions,
-			Coordinator: &coordinatorAdapterImpl{app: app},
-		})
-		app.RunQueuePump.Start()
-		slog.Info("app: started run queue pump", "data_dir", dataDir)
+		app.wireQueueExecution(dataDir)
 	}
 	app.startConsentWatcher(store, o.consentTicks)
 	return app, nil
@@ -877,4 +808,61 @@ func NewStoreObserver(conn *sql.DB, dataDir string) *App {
 	a.dataDir = dataDir
 	a.wakeScheduleStore = sessionwake.NewWakeScheduleStore(conn)
 	return a
+}
+
+// QueueWired reports whether the branch-5 web queue execution path is
+// wired (queue plan): dispatcher scan hook on the pump, plan-3.2
+// reconciliation succeeded before enabling, web rows fail closed into
+// Phase E. Nil unwired; a wired app keeps reads and drain after opt-in is
+// withdrawn (plan §5.2 rollback).
+func (app *App) QueueWired() bool {
+	return app != nil && app.wiredQueue != nil && app.wiredQueue.GateOpen()
+}
+
+// QueueKick requests the coalesced plan-2.2 admission kick (one extra
+// dispatcher scan on the pump's own loop). Inert unwired.
+func (app *App) QueueKick() {
+	if app != nil {
+		app.wiredQueue.Kick()
+	}
+}
+
+// queueDispatchHandles resolves a session's own writer handle (shared store
+// or per-tree database) for dispatcher promotions and the Phase E boundary.
+func (app *App) queueDispatchHandles(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
+	return app.BatchOwnerDB(ctx, sessionID, false)
+}
+
+// QueueSessionTreeResident reports whether sessionID's queue rows live in
+// its per-tree database — the supported routing accessor
+// (routed.Service.TreeResident over the sessions service, the same
+// anonymous-interface seam routed.RequireShared uses). False when the
+// session is in the shared store or the service is not tree-routed.
+func (app *App) QueueSessionTreeResident(ctx context.Context, sessionID string) bool {
+	t, ok := app.Sessions.(interface {
+		TreeResident(context.Context, string) (bool, error)
+	})
+	if !ok {
+		return false
+	}
+	resident, err := t.TreeResident(ctx, sessionID)
+	return err == nil && resident
+}
+
+// startConsentWatcher periodically reconciles the admissions pinned to live
+// effects on a strict store. Use-time admission, not polling, enforces consent.
+// New starts it only on success, and releaseResources stops and joins it.
+func (app *App) startConsentWatcher(store *config.ConfigStore, ticks <-chan time.Time) {
+	ctrl, _ := app.AgentCoordinator.(agent.ConsentRevokeController)
+	owner := app.mcpOwner
+	app.consentWatch = store.StartConsentReconciliation(config.ConsentWatchInterval, func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if ctrl != nil {
+			ctrl.RevokeConsentEffects(ctx)
+		}
+		if owner != nil && ctx.Err() == nil {
+			owner.RetireDeniedConsentServers(ctx)
+		}
+	}, ticks)
 }

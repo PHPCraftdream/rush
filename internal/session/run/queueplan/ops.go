@@ -6,12 +6,37 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/PHPCraftdream/rush/internal/store/db"
 )
+
+// ItemRef is one queue_send item reference (plan 2.1).
+type ItemRef struct {
+	ItemID         string
+	ExpectRevision int64
+}
+
+// Draft is the queue_send draft (plan 2.1).
+type Draft struct {
+	Content     string
+	Attachments []Attachment
+}
+
+// Send is a queue_send(mode: idle) request (plan 2.1, 4.3): the atomic
+// combined mutation that CAS-validates the referenced pending items and
+// folds them plus the draft into one new pending aggregate item.
+type Send struct {
+	SessionID   string
+	ClientOpID  string
+	Mode        string
+	TargetToken string
+	Refs        []ItemRef
+	Draft       Draft
+}
 
 // settle replays a stored receipt into a Result: the receipt always
 // outlives its item, so a missing item is an invariant violation.
@@ -88,6 +113,23 @@ func classifyRemove(row db.WebQueueItem, expectRevision int64) error {
 func classifyRetry(row db.WebQueueItem, expectRevision int64) error {
 	if row.State != StateFailed && row.State != StateUncertain {
 		return refuse(RefusalConflict, ReasonNotRetryable, row.ID, row.Revision)
+	}
+	if row.Revision != expectRevision {
+		return refuse(RefusalConflict, ReasonRevisionMismatch, row.ID, row.Revision)
+	}
+	return nil
+}
+
+// classifyFoldRef names the refusal for a queue_send reference (plan 3.3,
+// 4.3): only a pending row folds into an aggregate; leased/executing are
+// frozen, failed/uncertain/canceled rows leave the queue only via retry or
+// remove.
+func classifyFoldRef(row db.WebQueueItem, expectRevision int64) error {
+	if row.State != StatePending {
+		if row.State == StateLeased || row.State == StateExecuting {
+			return refuse(RefusalConflict, ReasonFrozen, row.ID, row.Revision)
+		}
+		return refuse(RefusalConflict, ReasonNotFoldable, row.ID, row.Revision)
 	}
 	if row.Revision != expectRevision {
 		return refuse(RefusalConflict, ReasonRevisionMismatch, row.ID, row.Revision)
@@ -610,4 +652,200 @@ func (s *Store) Receipts(ctx context.Context, h *sql.DB, sessionID string, clien
 		return nil, fmt.Errorf("commit: %w", err)
 	}
 	return out, nil
+}
+
+// Send folds the referenced pending items and the draft into one new
+// pending aggregate item in a single transaction (plan 2.1, 4.3, 4.4): the
+// fold is eligible rows only (every ref must be pending at its expected
+// revision), the aggregate inherits the refs' payload text in reference
+// order followed by the draft, and the refs are retained as canceled
+// history (the same terminal row shape queue_remove leaves). The aggregate
+// is ordinary pending work: the dispatcher's ready prefix promotes it.
+func (s *Store) Send(ctx context.Context, h *sql.DB, op Send) (Result, error) {
+	if op.SessionID == "" {
+		return Result{}, errors.New("queue send: empty session id")
+	}
+	if op.ClientOpID == "" {
+		return Result{}, errors.New("queue send: empty client op id")
+	}
+	if len(op.Refs) == 0 && op.Draft.Content == "" && len(op.Draft.Attachments) == 0 {
+		return Result{}, refuse(RefusalInvalid, ReasonEmptySend, "", 0)
+	}
+	// Verified sha256s are pure functions of the request: digest before tx (sec.3.1).
+	atts, err := verifyAttachments(op.Draft.Attachments)
+	if err != nil {
+		return Result{}, err
+	}
+	digestFields := []string{op.Mode, op.TargetToken}
+	for _, ref := range op.Refs {
+		digestFields = append(digestFields, ref.ItemID, strconv.FormatInt(ref.ExpectRevision, 10))
+	}
+	digestFields = append(digestFields, op.Draft.Content)
+	digestFields = append(digestFields, attachmentDigestFields(atts)...)
+	digest := digestOp(OpSend, digestFields...)
+
+	tx, q, row, replay, err := s.beginMutate(ctx, h, op.SessionID, op.ClientOpID)
+	if err != nil {
+		return Result{}, err
+	}
+	if replay {
+		if row.OpDigest != digest {
+			return settleReplay(tx, Result{}, refuse(RefusalOpMismatch, ReasonDigestMismatch, row.ItemID, 0))
+		}
+		res, err := s.settle(ctx, q, row)
+		return settleReplay(tx, res, err)
+	}
+	fail := func(err error) (Result, error) {
+		_ = tx.Rollback() //nolint:errcheck
+		return Result{}, err
+	}
+
+	// Classify every ref before any write: eligible rows only (plan 4.3).
+	for _, ref := range op.Refs {
+		itemRow, err := q.GetWebQueueItem(ctx, db.GetWebQueueItemParams{SessionID: op.SessionID, ID: ref.ItemID})
+		if isNoRows(err) {
+			return fail(refuse(RefusalNotFound, "", ref.ItemID, 0))
+		}
+		if err != nil {
+			return fail(err)
+		}
+		if err := classifyFoldRef(itemRow, ref.ExpectRevision); err != nil {
+			return fail(err)
+		}
+	}
+
+	// Lifetime cap on accepted mutations (sec.1.1).
+	receipts, err := q.CountWebQueueMutationReceipts(ctx, op.SessionID)
+	if err != nil {
+		return fail(err)
+	}
+	if receipts >= s.quota.LifetimeMutations {
+		return fail(refuse(RefusalQuota, ReasonLifetimeCap, "", 0))
+	}
+	// Pending cap only when the fold does not free slots (sec.4.1).
+	if len(op.Refs) == 0 {
+		pending, err := q.CountWebQueuePendingItems(ctx, op.SessionID)
+		if err != nil {
+			return fail(err)
+		}
+		if pending >= s.quota.PendingItems {
+			return fail(refuse(RefusalQuota, ReasonPendingCap, "", 0))
+		}
+	}
+
+	// Aggregate payload: refs first, draft last (first-in order, plan 4.4).
+	contents := []string{}
+	descriptors := []AttachmentDescriptor{}
+	for _, ref := range op.Refs {
+		itemRow, err := q.GetWebQueueItem(ctx, db.GetWebQueueItemParams{SessionID: op.SessionID, ID: ref.ItemID})
+		if err != nil {
+			return fail(err)
+		}
+		payload, err := unmarshalPayload(itemRow.PayloadJson)
+		if err != nil {
+			return fail(err)
+		}
+		contents = append(contents, payload.Content)
+		descriptors = append(descriptors, payload.Attachments...)
+	}
+	for _, att := range atts {
+		d, err := s.stageBlobInTx(ctx, q, op.SessionID, att)
+		if err != nil {
+			return fail(err)
+		}
+		descriptors = append(descriptors, d)
+	}
+	// The combined item obeys the per-item attachment cap (sec.4.1).
+	if len(descriptors) > s.quota.MaxAttachments {
+		return fail(refuse(RefusalQuota, ReasonAttachmentCap, "", 0))
+	}
+	if op.Draft.Content != "" {
+		contents = append(contents, op.Draft.Content)
+	}
+	payloadJSON, err := marshalPayload(Payload{Content: strings.Join(contents, "\n\n"), Attachments: descriptors})
+	if err != nil {
+		return fail(err)
+	}
+	seq, err := q.NextWebQueueItemSeq(ctx, op.SessionID)
+	if err != nil {
+		return fail(err)
+	}
+	id := "wq_" + uuid.NewString()
+	now := s.now()
+	if _, err := q.InsertWebQueueItem(ctx, db.InsertWebQueueItemParams{
+		ID:          id,
+		SessionID:   op.SessionID,
+		ClientOpID:  op.ClientOpID,
+		Seq:         seq,
+		PayloadJson: payloadJSON,
+		OpDigest:    digest,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		if !isNoRows(err) {
+			return fail(err)
+		}
+		// Defensive duplicate op id: re-read and settle.
+		row, err := resolveReceipt(ctx, q, op.SessionID, op.ClientOpID)
+		if err != nil {
+			return fail(fmt.Errorf("replay after insert conflict: %w", err))
+		}
+		res, err := s.settle(ctx, q, row)
+		return settleReplay(tx, res, err)
+	}
+	// Commit the draft's staged blobs to the aggregate (sec.4.2); the refs'
+	// blobs are already committed.
+	for _, att := range atts {
+		if _, err := q.CommitWebQueueBlob(ctx, db.CommitWebQueueBlobParams{
+			CommittedItemID: sql.NullString{String: id, Valid: true},
+			SessionID:       op.SessionID,
+			Sha256:          att.SHA256,
+		}); err != nil {
+			return fail(err)
+		}
+	}
+	// Fold the refs into canceled history at their expected revisions.
+	for _, ref := range op.Refs {
+		n, err := q.UpdateWebQueueItemRemoveCAS(ctx, db.UpdateWebQueueItemRemoveCASParams{
+			UpdatedAt: now,
+			SessionID: op.SessionID,
+			ID:        ref.ItemID,
+			Revision:  ref.ExpectRevision,
+		})
+		if err != nil {
+			return fail(err)
+		}
+		if n == 0 {
+			// Name the refusal from the row the CAS actually saw (sec.3.3).
+			itemRow, err := q.GetWebQueueItem(ctx, db.GetWebQueueItemParams{SessionID: op.SessionID, ID: ref.ItemID})
+			if isNoRows(err) {
+				return fail(refuse(RefusalNotFound, "", ref.ItemID, 0))
+			}
+			if err != nil {
+				return fail(err)
+			}
+			if err := classifyFoldRef(itemRow, ref.ExpectRevision); err != nil {
+				return fail(err)
+			}
+			return fail(errors.New("queue send: CAS lost without state change"))
+		}
+	}
+	if err := q.InsertWebQueueOpReceipt(ctx, db.InsertWebQueueOpReceiptParams{
+		SessionID:  op.SessionID,
+		ClientOpID: op.ClientOpID,
+		ItemID:     id,
+		Outcome:    string(OutcomeAccepted),
+		OpDigest:   digest,
+		SettledAt:  now,
+	}); err != nil {
+		return fail(err)
+	}
+	res, err := s.readResult(ctx, q, op.SessionID, id, op.ClientOpID, OutcomeAccepted, digest, now)
+	if err != nil {
+		return fail(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Result{}, fmt.Errorf("commit: %w", err)
+	}
+	return res, nil
 }

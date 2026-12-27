@@ -20,6 +20,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/app/appbatch"
 	"github.com/PHPCraftdream/rush/internal/app/apprun"
 	"github.com/PHPCraftdream/rush/internal/app/apprun/review"
+	"github.com/PHPCraftdream/rush/internal/app/queuewire"
 	"github.com/PHPCraftdream/rush/internal/config"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/charmbracelet/x/ansi"
@@ -856,20 +857,24 @@ func flushLoopExit(output io.Writer, mode RunMode, final *RunResult, lastBuffere
 	return nil
 }
 
-// startConsentWatcher periodically reconciles the admissions pinned to live
-// effects on a strict store. Use-time admission, not polling, enforces consent.
-// New starts it only on success, and releaseResources stops and joins it.
-func (app *App) startConsentWatcher(store *config.ConfigStore, ticks <-chan time.Time) {
-	ctrl, _ := app.AgentCoordinator.(agent.ConsentRevokeController)
-	owner := app.mcpOwner
-	app.consentWatch = store.StartConsentReconciliation(config.ConsentWatchInterval, func(ctx context.Context) {
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		if ctrl != nil {
-			ctrl.RevokeConsentEffects(ctx)
-		}
-		if owner != nil && ctx.Err() == nil {
-			owner.RetireDeniedConsentServers(ctx)
-		}
-	}, ticks)
+// wireQueueExecution builds the branch-5 web queue wiring and starts the
+// run-queue pump (moved out of app.New, which must not grow). Substantive
+// wiring stays in the queuewire subpackage: reconcile-first (§3.2), the
+// dispatcher scoped to shared-store sessions of the owned workspace, the
+// Phase E adapter boundary, all returned as the pump's own scan hook.
+func (app *App) wireQueueExecution(dataDir string) {
+	app.wiredQueue = queuewire.Wire(queuewire.Params{
+		Sessions:      app.Sessions,
+		Coord:         func() agent.Coordinator { return app.AgentCoordinator },
+		Finalize:      runMarkedFinalizationQueue,
+		WorkspaceRoot: app.workspaceRoot,
+		Home:          app.home,
+		Handles:       app.queueDispatchHandles,
+		Messages:      app.Messages,
+		DataDir:       func() string { return app.dataDir },
+		TreeResident:  app.QueueSessionTreeResident,
+	})
+	app.RunQueuePump = app.wiredQueue.Pump
+	app.RunQueuePump.Start()
+	slog.Info("app: started run queue pump", "data_dir", dataDir)
 }
