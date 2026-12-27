@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,145 @@ func TestStreamOutputRetentionIsBounded(t *testing.T) {
 	if len(again) != maxRetainedOutputBytes || string(again) != want {
 		t.Fatalf("retained output changed on writes after truncation: length=%d", len(again))
 	}
+}
+
+// ── Regression for P3-6: the pipe branch's cmd.Stderr was a plain
+// bytes.Buffer, so a runaway CLI's stderr grew the resident capture without
+// bound for the whole stream. stderrCapture must cap it while keeping recent
+// diagnostics. ──
+//
+// These tests exercise the REAL StartStream spawn path (no streamProcess
+// stub): the child is THIS TEST BINARY re-executed in helper mode via
+// -test.run (the fastExitHelperEnv pattern proves a test-binary child
+// survives TestMain/testguard), flooding stderr and exiting. The spec has
+// NoPTY=false while testDisablePTY is forced true, which — per
+// provider_stream.go (`noPTY := m.spec.NoPTY || testDisablePTY`, then the
+// `if m.spec.NoPTY {...} else { cmd.Stderr = &stderrBuf ... }` split) — is
+// exactly the combination that selects the pipe branch with the attached
+// stderrCapture. AlwaysStdin=true routes the prompt over stdin (per
+// usePromptStdin: AlwaysStdin short-circuits to useStdin), so PromptFlag
+// stays unset and no prompt argument pollutes the child's argv.
+//
+// Mutation that makes both tests fail: in provider_stream.go's pipe branch,
+// delete `cmd.Stderr = &stderrBuf`. stderrCapture then never sees a byte:
+// result.Stderr is empty, so BOTH the truncation-marker assertion and the
+// final-stderr-suffix assertion fail.
+const (
+	stderrHelperEnv       = "RUSH_TEST_STDERR_CAPTURE_PAYLOAD"
+	stderrHelperTestName  = "TestStderrReexecStderrHelper"
+	stderrHelperFinalTail = "FINAL-STDERR-TAIL-9f3a"
+)
+
+// stderrFloodReexec runs one real StartStream against a re-executed child of
+// THIS test binary that writes payload to stderr and exits 0. It returns the
+// stderr the production procHandle.wait surfaced (TrimSpace'd, like the
+// legacy path). Shared harness for the two stderrCapture scenarios.
+func stderrFloodReexec(t *testing.T, payload string) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate test binary: %v", err)
+	}
+	tmpDir := t.TempDir()
+	payloadPath := filepath.Join(tmpDir, "stderr-payload")
+	if err := os.WriteFile(payloadPath, []byte(payload), 0o644); err != nil {
+		t.Fatalf("write stderr payload: %v", err)
+	}
+	// The child inherits the parent's environment (cmd.Env stays nil), which
+	// is how it learns it should run in helper mode and which file to dump.
+	t.Setenv(stderrHelperEnv, payloadPath)
+
+	// Force the pipe branch via testDisablePTY (provider_kill_test.go: setting
+	// spec.NoPTY instead would select the merged StderrPipe branch, not the
+	// cmd.Stderr = &stderrBuf branch under test), with spec.NoPTY left false.
+	prevDisablePTY := testDisablePTY
+	testDisablePTY = true
+	t.Cleanup(func() { testDisablePTY = prevDisablePTY })
+
+	m := &cliModel{spec: CLISpec{
+		ModelID: "test-stderr-capture", ModelName: "Test Stderr Capture",
+		Binary: self, AlwaysStdin: true,
+		BuildArgs: func(bool) []string {
+			return []string{"-test.run=^" + stderrHelperTestName + "$"}
+		},
+	}, workingDir: tmpDir}
+
+	sessCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, err := m.StartStream(sessCtx, fantasy.Call{})
+	if err != nil {
+		t.Fatalf("StartStream() error: %v", err)
+	}
+	// Drain before Wait: an unconsumed stream leaks the iterStarted waiter and
+	// skips visibleCleanup (provider_stream.go's iterStarted goroutine and
+	// stream func's deferred visibleCleanup). Full consumption lets the child
+	// finish and the deferred cleanup run.
+	for range s.Stream() {
+	}
+	awaitRetained(t, s.Done(), "stderr helper child exit")
+	result, err := s.Wait(sessCtx)
+	if err != nil {
+		t.Fatalf("Wait() error: %v", err)
+	}
+	if result.Err != nil {
+		t.Fatalf("child exited with error: %v", result.Err)
+	}
+	return result.Stderr
+}
+
+// payload larger than the whole budget written in one child Write: exec's
+// copy loop may split it across multiple stderrCapture.Write calls, so this
+// is the same total-overflow assertion as the flood test, at exactly one
+// oversized write per copy.
+func TestStderrCaptureRealStreamIsBounded(t *testing.T) {
+	payload := strings.Repeat("x", 4096*200) + "\n" + stderrHelperFinalTail // ~800 KiB vs a 256 KiB budget
+	stderr := stderrFloodReexec(t, payload)
+	if len(stderr) > maxStderrCaptureBytes {
+		t.Fatalf("capture exceeded budget: %d bytes", len(stderr))
+	}
+	if !strings.Contains(stderr, "bytes of stderr truncated") {
+		t.Fatalf("truncation marker missing from captured stderr (%d bytes)", len(stderr))
+	}
+	if !strings.HasSuffix(stderr, stderrHelperFinalTail) {
+		t.Fatalf("most recent stderr line was dropped by truncation: tail %q", stderr[max(0, len(stderr)-64):])
+	}
+}
+
+// total stderr exceeds the whole budget: after exec's copy loop delivers the
+// child's (possibly split) writes, at most maxStderrCaptureBytes is retained,
+// the truncation marker is present, and the newest tail is intact. The real
+// spawn path cannot pin a single stderrCapture.Write call, so this test only
+// establishes total overflow from one child write.
+func TestStderrCaptureRealStreamLargeFirstWrite(t *testing.T) {
+	payload := strings.Repeat("x", maxStderrCaptureBytes) + stderrHelperFinalTail
+	stderr := stderrFloodReexec(t, payload)
+	if len(stderr) > maxStderrCaptureBytes {
+		t.Fatalf("capture exceeded budget: %d bytes", len(stderr))
+	}
+	if !strings.Contains(stderr, "bytes of stderr truncated") {
+		t.Fatalf("truncation marker missing after large first write (%d bytes)", len(stderr))
+	}
+	if !strings.HasSuffix(stderr, stderrHelperFinalTail) {
+		t.Fatalf("tail of a large first write was dropped: tail %q", stderr[max(0, len(stderr)-64):])
+	}
+}
+
+// stderrFloodReexec's child: re-executed copy of this test binary writing the
+// payload file to stderr, then exiting before the framework logs anything.
+func TestStderrReexecStderrHelper(t *testing.T) {
+	path := os.Getenv(stderrHelperEnv)
+	if path == "" {
+		t.Skip("stderr helper mode not requested")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "stderr helper:", err)
+		os.Exit(1)
+	}
+	if _, err := os.Stderr.Write(data); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0) // exit before the test framework logs a PASS line to stderr
 }
 
 func TestRetainedStreamLifetime(t *testing.T) {

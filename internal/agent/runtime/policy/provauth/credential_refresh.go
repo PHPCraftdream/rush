@@ -278,6 +278,15 @@ func (c *CredentialRefreshComponent) RefreshOAuth2Token(ctx context.Context, pro
 // RefreshApiKeyTemplate re-resolves the API key from its `$` template and
 // swaps the runtime key so the retry picks it up.
 func (c *CredentialRefreshComponent) RefreshApiKeyTemplate(ctx context.Context, providerCfg config.ProviderConfig) error {
+	// The template may come from the project: it needs consent again before
+	// the shell runs it.
+	if cfg, _ := c.host.Snapshot(); cfg != nil {
+		if admit := cfg.ProviderAdmission(providerCfg.ID); admit != nil {
+			if err := admit(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	newAPIKey, err := c.host.ResolveCredential(providerCfg.APIKeyTemplate)
 	if err != nil {
 		slog.Error("Failed to re-resolve API key after 401 error", "provider", providerCfg.ID, "error", err)

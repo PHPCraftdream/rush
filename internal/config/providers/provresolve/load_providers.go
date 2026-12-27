@@ -27,6 +27,13 @@ import (
 
 var DiscoverZAIEffortDocs = discover.DiscoverZAIEffortDocs
 
+// scoped resolves value as field of providerID through a per-field view of
+// resolver; the view shares the concrete resolver (its admission option
+// survives rebasing) instead of replacing it with a wrapper.
+func scoped(resolver envresolve.VariableResolver, providerID, field, value string) (string, error) {
+	return envresolve.WithFieldScope(resolver, providerID, field).ResolveValue(value)
+}
+
 // ErrNoProviders means the defaults are disabled and no custom provider is left.
 var ErrNoProviders = errors.New("default providers are disabled and there are no custom providers are configured")
 
@@ -36,6 +43,12 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 	// an earlier run's.
 	cfg.ResetEndpointDroppedProviders()
 	knownProviderNames := make(map[string]bool)
+	// An empty key is not a provider id, and the resolver reads it as "no
+	// provider", which consent admission does not gate.
+	if _, ok := cfg.Providers.Get(""); ok {
+		slog.Warn("Skipping a provider with an empty id")
+		cfg.Providers.Del("")
+	}
 
 	// Overlay RUSH_X -> X explicitly for both env.Get lookups below and
 	// the resolver, rather than mutating the process environment (see
@@ -46,12 +59,25 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 	env := env.NewOverlay(baseEnv, overlay)
 	if len(overlay) > 0 {
 		if rebased := envresolve.RebaseShellResolverEnv(resolver, env); rebased != nil {
-			// Preserve the caller's expander override (tests) and bound
-			// ctx (see resolve.go's WithContext) — only the env changes
-			// here, not the resolver's other behaviour.
+			// Preserve the caller's expander override (tests), the bound ctx
+			// and the consent admission check (WithAdmissionCheck) — only the
+			// env changes here, not the resolver's other behaviour.
 			resolver = rebased
 		} else {
-			resolver = envresolve.NewShellVariableResolver(env, envresolve.WithContext(ctx))
+			// Fail closed when preservation cannot be established: a
+			// non-concrete resolver cannot be inspected for its admission
+			// check, so rebasing would produce an unguarded resolver. A
+			// concrete shell resolver without an admission check is the
+			// historical unguarded baseline and keeps its (absent) gate.
+			admission, ok := envresolve.ShellResolverAdmission(resolver)
+			if resolver != nil && !ok {
+				return fmt.Errorf("RUSH_ env overlay rebasing refused: variable resolver does not carry the consent admission gate: %w", envresolve.ErrAdmissionDenied)
+			}
+			opts := []envresolve.ShellResolverOption{envresolve.WithContext(ctx)}
+			if admission != nil {
+				opts = append(opts, envresolve.WithAdmissionCheck(admission))
+			}
+			resolver = envresolve.NewShellVariableResolver(env, opts...)
 		}
 	}
 
@@ -65,7 +91,12 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 		}
 	}
 	knownProviders = catalogsrc.MergeSupplementalCatalogModels(knownProviders)
-	knownProviders = catalogsrc.MergeConfirmedCatalogModels(knownProviders, cfg, resolver)
+	// A terminal admission denial (consent revoked since capture) aborts the
+	// whole provider load even though this is an optional catalog merge.
+	knownProviders, err := catalogsrc.MergeConfirmedCatalogModels(knownProviders, cfg, resolver)
+	if err != nil {
+		return err
+	}
 
 	// Model metadata the user configured explicitly (ContextWindow > 0 /
 	// DefaultMaxTokens > 0 in rush.json). The facts overlay never touches
@@ -155,8 +186,16 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 				p.Models = models
 			}
 		}
-		key, keyErr := resolver.ResolveValue(p.APIKey)
-		endpoint, endpointErr := resolver.ResolveValue(p.APIEndpoint)
+		key, keyErr := scoped(resolver, string(p.ID), "api_key", p.APIKey)
+		endpoint, endpointErr := scoped(resolver, string(p.ID), "base_url", p.APIEndpoint)
+		// A terminal admission denial aborts the load even where the values
+		// only feed an optional model-cache lookup: never swallow consent.
+		if denied := envresolve.AdmissionDenied(keyErr); denied != nil {
+			return denied
+		}
+		if denied := envresolve.AdmissionDenied(endpointErr); denied != nil {
+			return denied
+		}
 		if keyErr == nil && endpointErr == nil && key != "" && endpoint != "" {
 			p.Models = catalogsrc.MergeConfirmedModels(p.Models, catalogsrc.ReadFreshConfirmedModels(string(p.ID), strings.TrimSpace(endpoint), key))
 		}
@@ -174,7 +213,7 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 		// (unset bare $VAR under lenient nounset, $(echo), or literal
 		// "") is dropped from the outgoing request.
 		for k, v := range headers {
-			resolved, err := resolver.ResolveValue(v)
+			resolved, err := scoped(resolver, string(p.ID), "header."+k, v)
 			if err != nil {
 				return fmt.Errorf("resolving provider %s header %q: %w", p.ID, k, err)
 			}
@@ -277,7 +316,10 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 			prepared.ExtraParams["project"] = project
 			prepared.ExtraParams["location"] = location
 		case catwalk.InferenceProviderAzure:
-			endpoint, err := resolver.ResolveValue(p.APIEndpoint)
+			endpoint, err := scoped(resolver, string(p.ID), "base_url", p.APIEndpoint)
+			if denied := envresolve.AdmissionDenied(err); denied != nil {
+				return denied
+			}
 			if err != nil || endpoint == "" {
 				if configExists {
 					slog.Warn("Skipping Azure provider due to missing API endpoint", "provider", p.ID, "error", err)
@@ -300,7 +342,10 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 				prepared.APIKey = apiKey
 				prepared.APIKeyTemplate = apiKey
 			} else {
-				v, err := resolver.ResolveValue(p.APIKey)
+				v, err := scoped(resolver, string(p.ID), "api_key", p.APIKey)
+				if denied := envresolve.AdmissionDenied(err); denied != nil {
+					return denied
+				}
 				if v == "" || err != nil {
 					if configExists {
 						slog.Warn("Skipping Hyper provider due to missing API key", "provider", p.ID)
@@ -319,7 +364,10 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 			// variable. It's only consulted when the primary resolves
 			// CLEANLY to empty, so ZAI_API_KEY always wins. Both names
 			// honour the RUSH_ prefix via the overlay built above.
-			v, err := resolver.ResolveValue(p.APIKey)
+			v, err := scoped(resolver, string(p.ID), "api_key", p.APIKey)
+			if denied := envresolve.AdmissionDenied(err); denied != nil {
+				return denied
+			}
 			switch {
 			case err != nil:
 				// An explicitly configured api_key (e.g. a "$(...)" command)
@@ -351,7 +399,10 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 
 		default:
 			// if the provider api or endpoint are missing we skip them
-			v, err := resolver.ResolveValue(p.APIKey)
+			v, err := scoped(resolver, string(p.ID), "api_key", p.APIKey)
+			if denied := envresolve.AdmissionDenied(err); denied != nil {
+				return denied
+			}
 			if v == "" || err != nil {
 				if configExists {
 					slog.Warn("Skipping provider due to missing API key", "provider", p.ID)
@@ -363,8 +414,14 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 		if (p.ID == catwalk.InferenceProvider("stepfun") || p.ID == catwalk.InferenceProviderZAI) &&
 			!prepared.Disable && (config.AutoDiscoverModels == nil || *config.AutoDiscoverModels) &&
 			discoveryEnabled(discoveryScope, prepared.ID) {
-			key, keyErr := resolver.ResolveValue(prepared.APIKey)
-			endpoint, endpointErr := resolver.ResolveValue(prepared.BaseURL)
+			key, keyErr := scoped(resolver, string(prepared.ID), "api_key", prepared.APIKey)
+			endpoint, endpointErr := scoped(resolver, string(prepared.ID), "base_url", prepared.BaseURL)
+			if denied := envresolve.AdmissionDenied(keyErr); denied != nil {
+				return denied
+			}
+			if denied := envresolve.AdmissionDenied(endpointErr); denied != nil {
+				return denied
+			}
 			if keyErr == nil && endpointErr == nil && key != "" && endpoint != "" {
 				discoverCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				providerClient, discoverErr := cfg.ProviderHTTPClient(prepared)
@@ -372,13 +429,20 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 				if discoverErr == nil {
 					live, discoverErr = catalogsrc.CachedProviderModels(discoverCtx, prepared.ID, endpoint, key,
 						func(ctx context.Context) ([]catwalk.Model, error) {
+							// Nested discovery resolves through the same
+							// per-provider scoped view; a denial propagates.
 							return discover.DiscoverProviderCatalog(ctx, discover.Config{
 								ID: prepared.ID, BaseURL: endpoint, APIKey: key, ExtraHeaders: prepared.ExtraHeaders,
 								HTTPClient: providerClient,
-							}, resolver)
+							}, envresolve.WithFieldScope(resolver, string(prepared.ID), "discovery"))
 						})
 				}
 				cancel()
+				// A terminal admission denial aborts the load instead of
+				// being logged as a per-provider warning.
+				if denied := envresolve.AdmissionDenied(discoverErr); denied != nil {
+					return denied
+				}
 				if discoverErr != nil {
 					slog.Warn("Provider model discovery failed; retaining configured catalog",
 						"provider", prepared.ID, "error", discoverErr)
@@ -501,11 +565,25 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 			HTTPClient:     providerClient,
 		}
 		providerType := cmp.Or(pc.Type, catwalk.TypeOpenAICompat)
+		// Nested discovery adapters resolve provider-derived fields through a
+		// per-provider scoped view, so their expansions stay gated. The
+		// provenance key is the MAP key id (the identity the consent
+		// provenance metadata and cfgstore scoping are stamped with), never
+		// the display id from pc.ID: an alias in pc.ID must not launder the
+		// expansion out of the provider's project-tier gate.
+		discoveryResolver := envresolve.WithFieldScope(resolver, id, "discovery")
 		discoverWg.Go(func() {
-			models, err := discover.DiscoverModels(discoverCtx, dcfg, resolver)
+			models, err := discover.DiscoverModels(discoverCtx, dcfg, discoveryResolver)
 			if err == nil && len(models) > 0 {
 				if enricher := discover.GetEnricher(string(providerType)); enricher != nil {
-					models, _ = enricher.EnrichModels(discoverCtx, dcfg, resolver, models)
+					// The enrichment error is otherwise ignored, but a
+					// terminal admission denial must reach discoveryResults
+					// and abort the load.
+					enriched, enrichErr := enricher.EnrichModels(discoverCtx, dcfg, discoveryResolver, models)
+					models = enriched
+					if denied := envresolve.AdmissionDenied(enrichErr); denied != nil {
+						err = denied
+					}
 				}
 			}
 			discoverMu.Lock()
@@ -515,6 +593,13 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 	}
 	discoverWg.Wait()
 	discoverCancel()
+	// A terminal admission denial inside any discovery goroutine aborts the
+	// whole provider load instead of being logged as a per-provider warning.
+	for _, result := range discoveryResults {
+		if denied := envresolve.AdmissionDenied(result.err); denied != nil {
+			return denied
+		}
+	}
 
 	// validate the custom providers
 	for id, providerConfig := range cfg.Providers.Seq2() {
@@ -528,8 +613,14 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 		// default to OpenAI if not set
 		providerConfig.Type = cmp.Or(providerConfig.Type, catwalk.TypeOpenAICompat)
 		if catalogsrc.SupportsModelVerification(string(providerConfig.Type)) {
-			key, keyErr := resolver.ResolveValue(providerConfig.APIKey)
-			endpoint, endpointErr := resolver.ResolveValue(providerConfig.BaseURL)
+			key, keyErr := scoped(resolver, id, "api_key", providerConfig.APIKey)
+			endpoint, endpointErr := scoped(resolver, id, "base_url", providerConfig.BaseURL)
+			if denied := envresolve.AdmissionDenied(keyErr); denied != nil {
+				return denied
+			}
+			if denied := envresolve.AdmissionDenied(endpointErr); denied != nil {
+				return denied
+			}
 			if keyErr == nil && endpointErr == nil && key != "" && endpoint != "" {
 				confirmed := catalogsrc.ReadFreshConfirmedModels(id, strings.TrimSpace(endpoint), key)
 				seen := make(map[string]struct{}, len(providerConfig.Models)+len(confirmed))
@@ -598,11 +689,17 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 			cfg.Providers.Del(id)
 			continue
 		}
-		apiKey, err := resolver.ResolveValue(providerConfig.APIKey)
+		apiKey, err := scoped(resolver, id, "api_key", providerConfig.APIKey)
+		if denied := envresolve.AdmissionDenied(err); denied != nil {
+			return denied
+		}
 		if apiKey == "" || err != nil {
 			slog.Warn("Provider is missing API key, this might be OK for local providers", "provider", id)
 		}
-		baseURL, err := resolver.ResolveValue(providerConfig.BaseURL)
+		baseURL, err := scoped(resolver, id, "base_url", providerConfig.BaseURL)
+		if denied := envresolve.AdmissionDenied(err); denied != nil {
+			return denied
+		}
 		if baseURL == "" || err != nil {
 			slog.Warn("Skipping custom provider due to missing API endpoint", "provider", id, "error", err)
 			cfg.NoteEndpointDroppedProvider(id)
@@ -613,7 +710,7 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 		// Custom-provider headers share the MCP error contract; see
 		// the known-provider loop above.
 		for k, v := range providerConfig.ExtraHeaders {
-			resolved, err := resolver.ResolveValue(v)
+			resolved, err := scoped(resolver, id, "header."+k, v)
 			if err != nil {
 				return fmt.Errorf("resolving provider %s header %q: %w", id, k, err)
 			}
@@ -639,7 +736,10 @@ func ConfigureProvidersWithScope(ctx context.Context, cfg *cfgmodel.Config, base
 	// explicit context_windows layers are resolved right after it.
 	for id, pc := range cfg.Providers.Seq2() {
 		pc.Models = discover.ApplyModelFacts(id, pc.Models, userSet[id])
-		discovery := providerContextDiscovery(resolver, id, pc)
+		discovery, discoveryErr := providerContextDiscovery(resolver, id, pc, nil)
+		if denied := envresolve.AdmissionDenied(discoveryErr); denied != nil {
+			return denied
+		}
 		pc.Models = cfgmodel.ApplyContextWindowLayers(id, string(pc.Type), pc.Models, discovery.Windows, cfg.ContextWindows)
 		cfg.Providers.Set(id, pc)
 	}

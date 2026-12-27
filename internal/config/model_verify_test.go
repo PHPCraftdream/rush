@@ -38,7 +38,8 @@ func TestVerifyProviderModelCachesWholeRoster(t *testing.T) {
 	require.True(t, fresh)
 	require.Len(t, models, 3)
 	require.EqualValues(t, 100, models[0].ContextWindow)
-	loaded := catalogsrc.MergeConfirmedCatalogModels([]catwalk.Provider{{ID: "custom", Models: []catwalk.Model{{ID: "existing"}}}}, cfg, IdentityResolver())
+	loaded, err := catalogsrc.MergeConfirmedCatalogModels([]catwalk.Provider{{ID: "custom", Models: []catwalk.Model{{ID: "existing"}}}}, cfg, IdentityResolver())
+	require.NoError(t, err)
 	require.Len(t, loaded[0].Models, 4)
 	require.Equal(t, "model-a", loaded[0].Models[1].ID)
 	pc.APIKey = "other"

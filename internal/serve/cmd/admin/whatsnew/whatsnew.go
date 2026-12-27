@@ -337,9 +337,17 @@ func Register(root *cobra.Command) {
 				return err
 			}
 		}
+		// The resolved `rush ps` diagnostic skips the notice; siblings keep it.
+		if noticeSkippedForCommand(cmd) {
+			return nil
+		}
 		MaybeNotice(cmd)
 		return nil
 	}
+}
+
+func noticeSkippedForCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.CommandPath() == "rush ps"
 }
 
 // MaybeNotice prints the one-time update notice on stderr when the stored

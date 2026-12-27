@@ -64,12 +64,10 @@ func TestFinalizationBatchRootHoldsProviderCountsExactlyByRegistryFacts(t *testi
 }
 
 // TestFinalizationBatchRootHoldsProviderFailsClosedOnRootOutsideLeaseLedger
-// proves a root-kind capability owner that no lease ledger entry backs fails
-// the provider closed.
+// proves a root-kind capability owner that no lease acquired, so with no
+// session, fails the provider closed.
 //
-// Revert-check: counting bare capability owners without the ledger
-// cross-check would count holds the ledger never accepted, and silently
-// skipping them would miss real holds; the refusal keeps both loud.
+// Revert-check: silently skipping it would miss a real hold.
 func TestFinalizationBatchRootHoldsProviderFailsClosedOnRootOutsideLeaseLedger(t *testing.T) {
 	caps := NewDiskProviderRegistry()
 	store, _, releaseConstruction := newRootLeaseTestManager(t, caps, "holds-root-reg")
@@ -134,35 +132,47 @@ func TestFinalizationBatchRootHoldsProviderFailsClosedOnUnattributedRoot(t *test
 	require.Equal(t, 0, n)
 }
 
-// TestFinalizationBatchRootHoldsProviderCountsLiveExecutionConservatively
-// proves a live execution-kind owner (held until physical disposal, no
-// session attribution) is counted CONSERVATIVELY for the queried owner —
-// one live execution of any owner yields a count of 1, not an error — and
-// drops back to zero once the execution owner releases.
+// TestFinalizationBatchRootHoldsProviderAttributesExecutionsBySession proves
+// an execution owner whose attribution names session A counts exactly for A
+// and never for B, drops back to zero once the execution owner releases, and
+// that a live execution-kind owner with NO attribution fails the provider
+// closed instead of over-counting.
 //
-// Revert-check: a provider that ignores execution owners misses the one
-// accepted execution held until physical disposal and could seal under it;
-// one that refuses instead of over-counting would deadlock every seal for
-// the lifetime of any unrelated live execution.
-func TestFinalizationBatchRootHoldsProviderCountsLiveExecutionConservatively(t *testing.T) {
+// Revert-check: the old conservative over-count made one live execution of
+// ANY owner a hold of the queried owner; a provider that resurrects that
+// over-count (or silently skips an unattributed execution) either deadlocks
+// every other session's seal or seals under a hold it never attributed.
+func TestFinalizationBatchRootHoldsProviderAttributesExecutionsBySession(t *testing.T) {
 	caps := NewDiskProviderRegistry()
 	binding := registerTestBinding(t, caps, "holds-root")
 	store, _, releaseConstruction := newRootLeaseTestManager(t, caps, "holds-root-reg")
 	defer releaseConstruction()
 	execKey := diskOwnerKey{
-		kind: diskOwnerExecution, instance: "holds-exec-1",
+		kind: diskOwnerExecution, instance: "holds-exec-a",
 		bindingID: binding, registryID: "holds-root-reg",
 	}
-	require.NoError(t, caps.acquire(execKey))
+	require.NoError(t, caps.acquireWithSession(execKey, "A", ""))
 
 	provider := NewFinalizationBatchRootHoldsProvider(store, caps)
 	n, err := provider(t.Context(), "A")
 	require.NoError(t, err)
-	require.Equal(t, 1, n) // Conservative over-count for any owner.
+	require.Equal(t, 1, n)
+	n, err = provider(t.Context(), "B")
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
 
 	caps.release(execKey)
 	n, err = provider(t.Context(), "A")
 	require.NoError(t, err)
+	require.Equal(t, 0, n)
+
+	// A raw execution owner with no attribution: fail closed, never a zero.
+	require.NoError(t, caps.acquire(diskOwnerKey{
+		kind: diskOwnerExecution, instance: "holds-exec-ghost",
+		registryID: "holds-root-reg",
+	}))
+	n, err = provider(t.Context(), "A")
+	require.ErrorIs(t, err, ErrFinalizationHoldsUnattributable)
 	require.Equal(t, 0, n)
 }
 
@@ -231,4 +241,27 @@ func TestFinalizationTrackedProcessHoldsProviderFailsClosed(t *testing.T) {
 	n, err = provider(ctx, "owner")
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 0, n)
+}
+
+// TestFinalizationBatchRootHoldsProviderSurvivesASettlingRoot: a root whose
+// lease entry is already forgotten while its owner is still in the snapshot
+// counts for its own session and fails no other.
+//
+// Revert-check: attributing roots through a second read of the lease ledger
+// turns this into ErrFinalizationHoldsUnattributable for B.
+func TestFinalizationBatchRootHoldsProviderSurvivesASettlingRoot(t *testing.T) {
+	caps := NewDiskProviderRegistry()
+	store, _, releaseConstruction := newRootLeaseTestManager(t, caps, "holds-root-reg")
+	defer releaseConstruction()
+	require.NoError(t, caps.acquireWithSession(diskOwnerKey{
+		kind: diskOwnerRoot, instance: "holds-settling", registryID: "holds-root-reg",
+	}, "A", ""))
+
+	provider := NewFinalizationBatchRootHoldsProvider(store, caps)
+	n, err := provider(t.Context(), "B")
+	require.NoError(t, err)
+	require.Zero(t, n)
+	n, err = provider(t.Context(), "A")
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
 }

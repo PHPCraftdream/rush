@@ -9,6 +9,7 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/PHPCraftdream/rush/internal/serve/server/apiauth"
+	"github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -175,7 +176,8 @@ func TestBatchOnlyCommandClassificationIsExplicit(t *testing.T) {
 	allowed := map[string]bool{
 		CmdListSessions: true, CmdLoadMessages: true, CmdGetSessionLiveWork: true, CmdGetSessionWakeSchedules: true,
 		CmdGetSessionBatchWork: true, CmdBatchStatus: true, CmdBatchOutput: true, CmdCancelAgent: true,
-		CmdPing: true, // liveness only
+		CmdPing:               true, // liveness only
+		wire.CmdQueueSnapshot: true, wire.CmdQueueStatus: true,
 	}
 	for _, command := range apiauth.SessionResolutionCommands() {
 		status := ResolveBatchOnlyCommand(command)

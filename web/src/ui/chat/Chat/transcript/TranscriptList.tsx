@@ -55,6 +55,7 @@ export class TranscriptList extends AntiHookComponent<ITranscriptListProps> {
           firstMsgID={item.firstMsgID}
           isLive={isBusy}
           isCurrent={ri === all.length - 1}
+          sessionID={sessionID}
         />
       );
     }

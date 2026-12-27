@@ -104,7 +104,7 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 			// agent tool keeps refusing an empty prompt.
 			tailContinuation := state.BatchToolTailContinuationFor(childCtx, params.ResumeSessionID)
 			handoff := toolwrap.HandoffFrom(childCtx)
-			return c.runSubAgent(childCtx, subAgentParams{
+			response, err := c.runSubAgent(childCtx, subAgentParams{
 				Agent:                     agent,
 				SessionID:                 sessionID,
 				AgentMessageID:            agentMessageID,
@@ -120,6 +120,10 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 				SlotModel:  true,
 				PctHandoff: handoff,
 			})
+			if params.Role != "" && errors.Is(err, ErrAgentRoleUnconfigured) { // model's choice: the run goes on
+				return fantasy.NewTextErrorResponse(fmt.Sprintf("%v; omit \"role\" to use the default model", err)), nil
+			}
+			return response, err
 		},
 	)
 	if childScope != nil {

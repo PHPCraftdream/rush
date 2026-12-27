@@ -425,11 +425,11 @@ func newBatchRootLeaseStore(caps *diskCapabilityManager) *batchRootLeaseStore {
 		ErrDiskProviderUnavailable,
 		// A nil manager returns the bare sentinel, as the historic acquire
 		// did before ever calling the manager.
-		func(binding, registry, instance string) error {
+		func(binding, registry, instance, owner string) error {
 			if s.caps == nil {
 				return ErrDiskProviderUnavailable
 			}
-			return s.caps.acquire(rootOwnerKey(binding, registry, instance))
+			return s.caps.acquireWithSession(rootOwnerKey(binding, registry, instance), owner, "")
 		},
 		// A nil manager is a no-op, as the historic release was.
 		func(binding, registry, instance string) {

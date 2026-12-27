@@ -303,6 +303,9 @@ var sessionRefClasses = map[string]sessionRefClass{
 	"session_notices":        {"WORK", "delivery='pending' OR (wake=1 AND reacted=0 AND delivery!='void') OR reacted_failed=1"},
 	"batch_nodes":            {"WORK", "state IN ('pending','starting','running','cancelling') OR notice_pending>0 OR notice_active>0 OR (notice_selected=1 AND delivery='pending') OR (notice_selected=1 AND wake=1 AND reacted=0 AND delivery!='void') OR reacted_failed=1 OR control_state='pending' OR control_pending=1"},
 	"session_drivers":        {"WORK", "1=1"},
+	// The web queue: an item not yet settled is unsent operator input.
+	"web_queue_items": {"WORK", "state IN ('pending','leased','executing','uncertain')"},
+	"web_queue_ops":   {"HISTORY", ""}, "web_queue_blobs": {"HISTORY", ""},
 }
 
 var sessionReferenceColumns = map[string]bool{"session_id": true, "owner_session_id": true, "child_session_id": true, "parent_session_id": true, "owner": true}

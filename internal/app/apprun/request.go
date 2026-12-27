@@ -67,6 +67,9 @@ type RunOverrides struct {
 	// (markdown fence + prose preamble removal); the unstripped
 	// original is preserved in RunResult.AssistantNotes.
 	DisableSubAgents bool
+	// AutomaticReviewerPass marks the review turn rush starts by itself,
+	// which must not ask the operator anything.
+	AutomaticReviewerPass bool
 	// MaxAgentDepth narrows this invocation's delegation budget; nil uses default 2.
 	MaxAgentDepth   *int
 	StripJSONFences bool

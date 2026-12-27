@@ -279,6 +279,7 @@ test("unscoped correlated edit error stays with the originating session after sw
   await row.getByRole('button',{name:'Save',exact:true}).click();
   const edit = await waitForWSSend(page,'update_message_content');
   expect(edit.id).toBeTruthy();
+  expect(edit.payload).toMatchObject({ sessionID: "mc-edit-a", content: "edited text" });
   const requestID = edit.id;
   await page.getByText("Edit Session B").first().click();
   await expect(page).toHaveURL(/#\/mc-edit-b$/);
@@ -286,12 +287,17 @@ test("unscoped correlated edit error stays with the originating session after sw
   await expect(page.getByText("Edit failed")).not.toBeVisible();
   await page.getByText("Edit Session A").first().click();
   await expect(page).toHaveURL(/#\/mc-edit-a$/);
-  await expect(page.getByText("Edit failed")).toBeVisible({ timeout: 3000 });
-  expect(edit.payload).toMatchObject({ sessionID: "mc-edit-a", content: "edited text" });
+  await sendMockWSMessage(page, {
+    type: "message_created",
+    payload: makeMessage({ ID: "edit-a-message", SessionID: "mc-edit-a", Role: "user", Parts: [{ type: "text", Text: "original" }] }),
+  });
+  await expect(page.locator('.msg-row').first().locator('textarea')).toHaveValue('edited text');
+  await expect(page.locator('.msg-row').first().getByRole("alert")).toHaveText("Edit failed");
+  await expect(page.locator(".chat-error-banner")).toHaveText(/Edit failed/);
   await page.getByText("Edit Session B").first().click();
   await expect(page).toHaveURL(/#\/mc-edit-b$/);
   await sendMockWSMessage(page, { type: "error", id: requestID, error: "Late edit failed", payload: null });
-  await expect(page.getByText("Late edit failed")).not.toBeVisible();
+  await expect(page.locator(".chat-error-banner")).toHaveCount(0);
 });
 
 // ── Error banner ──────────────────────────────────────────────────────────────

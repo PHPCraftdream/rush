@@ -334,8 +334,6 @@ func (a *sessionAgent) EffectiveStreamWatchdogTick() time.Duration {
 }
 
 func (a *sessionAgent) StreamIdleTimeoutCfg() time.Duration      { return a.streamIdleTimeoutCfg() }
-func (a *sessionAgent) TimeoutHardCapCfg() time.Duration         { return a.timeoutHardCapCfg() }
-func (a *sessionAgent) TimeoutExtendsOnProgressCfg() bool        { return a.timeoutExtendsOnProgressCfg() }
 func (a *sessionAgent) DataDirCfg() string                       { return a.dataDirCfg() }
 func (a *sessionAgent) LockOptionsCfg() []sessionlock.LockOption { return a.lockOptionsCfg() }
 
@@ -374,8 +372,6 @@ func (a *sessionAgent) CacheKeepAlivePeakHours() callbeat.CacheKeepAlivePeakHour
 }
 
 func (a *sessionAgent) streamIdleTimeoutCfg() time.Duration      { return a.streamIdleTimeout }
-func (a *sessionAgent) timeoutHardCapCfg() time.Duration         { return a.timeoutHardCap }
-func (a *sessionAgent) timeoutExtendsOnProgressCfg() bool        { return a.timeoutExtendsOnProgress }
 func (a *sessionAgent) dataDirCfg() string                       { return a.dataDir }
 func (a *sessionAgent) lockOptionsCfg() []sessionlock.LockOption { return a.lockOptions }
 

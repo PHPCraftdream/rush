@@ -674,7 +674,7 @@ func (c *coordinator) awaitTasksForBatchWorker(ctx context.Context, sessionID, m
 	}
 	questionHook := false
 	return bground.BatchWorkerAwait(ctx, sessionID, mode, maxWaitSeconds, bground.BatchWorkerAwaitDeps{
-		Live:  bind.live,
+		Live: bind.live, CLIAudience: coordinatorCLIAudience(ctx, c, sessionID),
 		Hints: func() (<-chan struct{}, func()) { return c.driverHints.Subscribe(sessionID) },
 		// Reaction-independent held-question gate: an unanswered child
 		// question (even one marked reacted by the owner's reaction flow)

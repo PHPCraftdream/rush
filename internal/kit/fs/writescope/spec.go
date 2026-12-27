@@ -12,6 +12,10 @@ type Spec struct {
 	Root  string   `json:"root,omitempty"`
 	Allow []string `json:"allow,omitempty"`
 	Deny  []string `json:"deny,omitempty"`
+	// Virtual marks a lexically compiled scope (CompileVirtual): the
+	// root is a virtual-filesystem prefix and must never touch the host
+	// filesystem on rebuild.
+	Virtual bool `json:"virtual,omitempty"`
 }
 
 // Spec returns the serializable form of s, or nil for a nil scope.
@@ -19,7 +23,7 @@ func (s *Scope) Spec() *Spec {
 	if s == nil {
 		return nil
 	}
-	return &Spec{Root: s.root, Allow: slices.Clone(s.allowRaw), Deny: slices.Clone(s.denyRaw)}
+	return &Spec{Root: s.root, Allow: slices.Clone(s.allowRaw), Deny: slices.Clone(s.denyRaw), Virtual: s.virtual}
 }
 
 // CompileSpec compiles a serialized Spec. A nil spec yields (nil, nil).
@@ -29,6 +33,9 @@ func CompileSpec(spec *Spec) (*Scope, error) {
 	}
 	if strings.TrimSpace(spec.Root) == "" {
 		return nil, fmt.Errorf("write scope spec: root is empty")
+	}
+	if spec.Virtual {
+		return CompileVirtual(spec.Root, spec.Allow, spec.Deny)
 	}
 	return Compile(spec.Root, spec.Allow, spec.Deny)
 }

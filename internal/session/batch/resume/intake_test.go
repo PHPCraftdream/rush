@@ -192,10 +192,9 @@ func TestResumeIntakeShapes(t *testing.T) {
 		entries, err := fs.ReadDir(active, ".")
 		require.NoError(t, err)
 		const mode4 = "20261217000001_batch_resume_roots.sql"
-		const localq = "20261217000002_batch_local_question_profiles.sql"
 		subset := t.TempDir()
 		for _, e := range entries {
-			if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == mode4 || e.Name() == localq {
+			if !strings.HasSuffix(e.Name(), ".sql") || e.Name() >= mode4 {
 				continue
 			}
 			b, err := fs.ReadFile(active, e.Name())
@@ -220,7 +219,7 @@ func TestResumeIntakeShapes(t *testing.T) {
 		defer func() { require.NoError(t, db.ReleaseConn(pooled)) }()
 		require.NoError(t, pooled.QueryRowContext(ctx,
 			`SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
-		require.EqualValues(t, 20261217000002, version)
+		require.EqualValues(t, 20261227000001, version)
 		after := intakeTableSchemas(t, pooled)
 		_, ok := after["batch_resume_roots"]
 		require.True(t, ok, "batch_resume_roots must exist after the upgrade")
@@ -441,7 +440,7 @@ func TestResumeIntakeProfileSchemaLifecycle(t *testing.T) {
 		const localq = "20261217000002_batch_local_question_profiles.sql"
 		subset := t.TempDir()
 		for _, e := range entries {
-			if !strings.HasSuffix(e.Name(), ".sql") || e.Name() == localq {
+			if !strings.HasSuffix(e.Name(), ".sql") || e.Name() >= localq {
 				continue
 			}
 			b, err := fs.ReadFile(active, e.Name())
@@ -466,7 +465,7 @@ func TestResumeIntakeProfileSchemaLifecycle(t *testing.T) {
 		defer func() { require.NoError(t, db.ReleaseConn(pooled)) }()
 		require.NoError(t, pooled.QueryRowContext(ctx,
 			`SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
-		require.EqualValues(t, 20261217000002, version)
+		require.EqualValues(t, 20261227000001, version)
 		var rows int
 		require.NoError(t, pooled.QueryRowContext(ctx, "SELECT count(*) FROM batch_local_question_profiles").Scan(&rows))
 		require.Zero(t, rows, "the added table starts empty: no backfill on the MODE-4 store")
