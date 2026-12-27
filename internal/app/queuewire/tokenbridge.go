@@ -33,12 +33,18 @@
 package queuewire
 
 import (
+	"context"
+	"errors"
 	"log/slog"
+	"strings"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	mailbox "github.com/PHPCraftdream/rush/internal/agent/runtime/exec/mailbox"
+	"github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 )
 
 // agentTokenInspector reads the live generation triple from the agent that
@@ -102,6 +108,10 @@ func (w *Wired) observeTransitions(sessionID string) {
 // exact CAS. Idle or released: no token — honest absence.
 func (w *Wired) ActiveTarget(sessionID string) (string, bool) {
 	w.observeTransitions(sessionID)
+	// Branch 7: the authorized contact also arms the PrepareStep inject
+	// drain (idempotent) — a v1 client that negotiated via this snapshot
+	// can immediately inject against the served token.
+	w.InstallInjectDrain(sessionID)
 	target, _, ok := w.tokens.Issued(sessionID)
 	if !ok {
 		return "", false
@@ -109,26 +119,29 @@ func (w *Wired) ActiveTarget(sessionID string) (string, bool) {
 	return target.String(), true
 }
 
-// InterruptIfCurrent validates the presented wire token by exact
-// reconstruction against the ISSUED state (read atomically: target and
-// pointer together) and, only on a full match, fires the live generation's
-// cancel (outside any mailbox lock — the intent transaction has already
-// committed when this runs). No Replacement is ever recorded.
-func (w *Wired) InterruptIfCurrent(sessionID, targetToken string) (InterruptOutcome, error) {
+// targetForSendIfCurrent is the exact-reconstruction validation walk (plan
+// 2.3a) shared by the interrupt cancel (InterruptIfCurrent, below) and the
+// branch-7 inject fence (InjectIfCurrent): the presented wire token must be
+// THIS session's ISSUED token (target and pointer read atomically), the
+// live mailbox triple must still match it, and the originally issued
+// pointer must still be the mailbox's live pointer. ok=false is the typed
+// stale/invalid answer; on a mailbox release the invalidation is
+// conditional so a newer published binding survives.
+func (w *Wired) targetForSendIfCurrent(sessionID, targetToken string) (queueplan.ActiveTarget, mailbox.ActiveCallToken, bool) {
 	presented, ok := queueplan.ParseActiveTarget(targetToken)
 	if !ok {
-		return InterruptStale, nil
+		return queueplan.ActiveTarget{}, mailbox.ActiveCallToken{}, false
 	}
 	// Session-bound handle, read atomically with its pointer: only a token
-	// ISSUED FOR THIS SESSION may drive an interrupt (plan 2.3a: tokens are
-	// served only inside this session's authorized snapshot/reply). The
-	// rotating instance sequence makes another session's token with a
-	// coincidentally equal epoch/generation, and a pre-rotation token,
-	// both fail here.
+	// ISSUED FOR THIS SESSION may drive an active-mode send (plan 2.3a:
+	// tokens are served only inside this session's authorized snapshot/
+	// reply). The rotating instance sequence makes another session's token
+	// with a coincidentally equal epoch/generation, and a pre-rotation
+	// token, both fail here.
 	issuedTarget, issuedAny, known := w.tokens.Issued(sessionID)
 	issuedCall, isCall := issuedAny.(*agentcall.SessionAgentCall)
 	if !known || !isCall || issuedTarget != presented {
-		return InterruptStale, nil
+		return queueplan.ActiveTarget{}, mailbox.ActiveCallToken{}, false
 	}
 	_, token, owned, published := w.mailboxState(sessionID)
 	live := queueplan.ActiveTarget{BootID: issuedTarget.BootID, Epoch: token.Epoch, Generation: token.Generation}
@@ -139,7 +152,7 @@ func (w *Wired) InterruptIfCurrent(sessionID, targetToken string) (InterruptOutc
 			// newer binding published meanwhile survives.
 			w.tokens.InvalidateIf(sessionID, issuedTarget)
 		}
-		return InterruptStale, nil
+		return queueplan.ActiveTarget{}, mailbox.ActiveCallToken{}, false
 	}
 	// The originally issued pointer must still be the mailbox's live
 	// pointer: a re-armed call under an unchanged generation id rotated the
@@ -147,6 +160,19 @@ func (w *Wired) InterruptIfCurrent(sessionID, targetToken string) (InterruptOutc
 	// implied reach.
 	if issuedCall != token.Call {
 		w.tokens.InvalidateIf(sessionID, issuedTarget)
+		return queueplan.ActiveTarget{}, mailbox.ActiveCallToken{}, false
+	}
+	return issuedTarget, token, true
+}
+
+// InterruptIfCurrent validates the presented wire token by exact
+// reconstruction against the ISSUED state (read atomically: target and
+// pointer together) and, only on a full match, fires the live generation's
+// cancel (outside any mailbox lock — the intent transaction has already
+// committed when this runs). No Replacement is ever recorded.
+func (w *Wired) InterruptIfCurrent(sessionID, targetToken string) (InterruptOutcome, error) {
+	issuedTarget, token, ok := w.targetForSendIfCurrent(sessionID, targetToken)
+	if !ok {
 		return InterruptStale, nil
 	}
 	agent := w.agentFor(sessionID)
@@ -229,5 +255,85 @@ func agentForFromCoordinator(coord func() agent.Coordinator) func(sessionID stri
 			return nil
 		}
 		return forAgent.AgentFor(sessionID)
+	}
+}
+
+// agentInjectDrainInstaller is the plan-2.3b consumer seam on the owning agent.
+type agentInjectDrainInstaller interface {
+	InstallWebInjectDrain(sessionID string, drain mailbox.WebInjectDrain)
+}
+
+// InstallInjectDrain arms the session's inject drain on the owning agent; it
+// is idempotent. No resolvable agent means no drain, and an accepted intent
+// is then released by the reconciliation.
+func (w *Wired) InstallInjectDrain(sessionID string) {
+	if w == nil || w.tokens == nil {
+		return
+	}
+	if installer, ok := w.agentFor(sessionID).(agentInjectDrainInstaller); ok {
+		installer.InstallWebInjectDrain(sessionID, w.drainWebInjects)
+	}
+}
+
+// InjectIfCurrent validates the presented token for queue_send{mode: inject}:
+// no cancel and no invalidation, the consumer's drain does the consume.
+func (w *Wired) InjectIfCurrent(sessionID, targetToken string) (InterruptOutcome, error) {
+	if _, _, ok := w.targetForSendIfCurrent(sessionID, targetToken); !ok {
+		return InterruptStale, nil
+	}
+	return InterruptConfirmed, nil
+}
+
+// drainWebInjects consumes the accepted intents of the preparing generation.
+// A fenced or already-taken intent is skipped, never spliced into this turn.
+func (w *Wired) drainWebInjects(ctx context.Context, sessionID string, genID uint64) ([]message.Message, []func() error) {
+	if w == nil || w.executor == nil || w.tokens == nil {
+		return nil, nil
+	}
+	target, _, known := w.tokens.Issued(sessionID)
+	if !known || target.Generation != genID {
+		return nil, nil
+	}
+	rows, err := w.executor.PendingInjectIntents(ctx, sessionID)
+	if err != nil {
+		slog.Warn("Web queue inject drain: intent listing failed", "session_id", sessionID, "error", err)
+		return nil, nil
+	}
+	live := func(token string) bool {
+		_, _, ok := w.targetForSendIfCurrent(sessionID, token)
+		return ok
+	}
+	var msgs []message.Message
+	var confirms []func() error
+	for _, row := range rows {
+		msg, err := w.executor.ConsumeInject(ctx, sessionID, row.ID, target, live)
+		switch {
+		case err == nil:
+			id := row.ID
+			msgs = append(msgs, msg)
+			confirms = append(confirms, func() error {
+				confirmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				return w.executor.ConfirmInject(confirmCtx, sessionID, id)
+			})
+		case errors.Is(err, queueplan.ErrWebInjectFenced), errors.Is(err, queueplan.ErrWebInjectIntentGone):
+		default:
+			slog.Warn("Web queue inject drain: consume failed", "session_id", sessionID, "intent", row.ID, "error", err)
+		}
+	}
+	return msgs, confirms
+}
+
+// injectLive answers the reconciliation whether an intent's generation can
+// still consume or confirm it. A token of another boot is that process's to
+// decide for as long as some process holds the session.
+func (w *Wired) injectLive(sessionID string) func(string) bool {
+	return func(token string) bool {
+		target, ok := queueplan.ParseActiveTarget(token)
+		if ok && w.tokens != nil && !strings.HasPrefix(target.BootID, w.tokens.BootID()+".") {
+			return sessionlock.InspectSessionLock(w.dataDir(), sessionID, 20*time.Second).Live
+		}
+		_, _, current := w.targetForSendIfCurrent(sessionID, token)
+		return current
 	}
 }

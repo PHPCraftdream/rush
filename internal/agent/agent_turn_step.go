@@ -81,7 +81,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	// step N is initialPrompt + step responses, which does NOT carry
 	// forward whatever a PREVIOUS step's PrepareStep spliced in.
 	var stepSplices []fantasy.Message
-	for _, inj := range ts.a.drainDueInjects(ts.call.SessionID, ts.genID, ts.historyIDs) {
+	for _, inj := range append(ts.a.drainDueInjects(ts.call.SessionID, ts.genID, ts.historyIDs), ts.a.getMailbox(ts.call.SessionID).DrainWebInjects(callContext, ts.call.SessionID, ts.genID)...) {
 		stepSplices = append(stepSplices, inj.ToAIMessage()...)
 	}
 
@@ -187,7 +187,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	}
 
 	prepared.Messages = ts.a.workaroundProviderMediaLimitations(prepared.Messages, ts.smartModel)
-
+	ts.a.getMailbox(ts.call.SessionID).KeepSentWebInjects(prepared.Messages)
 	// In-turn progress guard (§2.2 of the in-turn plan). This runs AFTER both
 	// coverage resets above — the snapshot must reflect the coverage the
 	// model will actually see in this step's prompt — and AFTER
@@ -316,6 +316,7 @@ func (ts *turnStream) onStepFinish(stepResult fantasy.StepResult) error {
 	// reaction turn repeats without bound).
 	ts.stall.SetPhase("internal", "persist", "")
 	persistErr := ts.persistStepFinish()
+	ts.a.getMailbox(ts.call.SessionID).ConfirmWebInjects() // the step was answered
 	if err := ts.enforceRunawayCaps(updatedSession); err != nil {
 		if persistErr != nil {
 			slog.Warn("agent: step finish not persisted before a cap abort", "session_id", ts.call.SessionID, "err", persistErr)
