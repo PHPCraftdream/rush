@@ -15,12 +15,6 @@ export interface WSRequestOptions {
  * slower than this is treated as lost.
  */
 const WS_REQUEST_TIMEOUT_MS = 10_000;
-/** Store request scope for correlated errors while the request is pending. */
-const rememberRequestSession = (id: string, payload: unknown): void => {
-  const sessionID = (payload as { sessionID?: unknown } | null)?.sessionID;
-  if (typeof sessionID === "string" && sessionID) requestSessions.set(id, sessionID);
-};
-
 /** Listener detachers of one in-flight request, plus its timeout. */
 interface IRequestHandles {
   timer: ReturnType<typeof setTimeout> | null;
@@ -68,7 +62,6 @@ export function wsRequest<T = unknown>(
       (payload as { sessionID: string }).sessionID
         ? `session-request-${crypto.randomUUID()}`
         : crypto.randomUUID();
-    rememberRequestSession(msgID, payload);
     const handles: IRequestHandles = { timer: null, unsubReply: noop, unsubDisc: noop };
 
     // Ambiguous: the frame was written, so the server may be mid-processing

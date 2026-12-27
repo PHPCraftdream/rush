@@ -33,7 +33,7 @@ import type {
 import { keepAliveRuntime } from "../backend/keepAlive/keepAliveRuntime";
 import { reloadReconnectTranscript } from "../backend/ws/reconnectTranscript";
 import { checkSession } from "../backend/ws/checkSession";
-import { sessionForWSRequest } from "../backend/ws/requests/sessionForWSRequest";
+import { errorSessionForWSRequest } from "../backend/ws/requests/errorSessionForWSRequest";
 import { sitterLoop } from "../backend/sitter/sitterLoop";
 import { SitterCarburetor } from "../state/runtime/SitterCarburetor";
 import type { IUpdateInfo } from "../state/status/NoticesCarburetor";
@@ -642,12 +642,9 @@ const onError = (msg: WSMessage): void => {
     wakeCancelCarburetor.setError((msg.error as string) || "Failed to cancel the schedule");
     return;
   }
-  const requestSessionID = sessionForWSRequest(msg.id);
-  if (!payload?.sessionID && !requestSessionID && msg.id?.startsWith("session-request-")) return;
-  noticesCarburetor.setAgentError(
-    (msg.error as string) || "Unknown error",
-    payload?.sessionID ?? requestSessionID ?? "",
-  );
+  const errorSessionID = errorSessionForWSRequest(msg.id, payload?.sessionID);
+  if (errorSessionID === undefined) return;
+  noticesCarburetor.setAgentError((msg.error as string) || "Unknown error", errorSessionID);
 };
 
 /**

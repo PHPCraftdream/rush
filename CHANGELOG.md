@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Web: assistant thinking, intermediate text and summary edit drafts now reopen with their text and save status after remounts.
+
 - Fixed: final answers no longer wait for batch executions from other sessions.
 
 - Fixed: the `agent` tool works with a custom role; a role that cannot be resolved is reported to the model instead of ending the run.
