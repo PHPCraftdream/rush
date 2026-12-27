@@ -196,7 +196,7 @@ var queueListCmd = &cobra.Command{
 	Use:   "list",
 	Args:  cobra.NoArgs,
 	Short: "List queue tasks",
-	Long:  `List queue tasks, optionally filtered by --status (pending, waiting_retry, waiting_quota, running, done, failed, cancelled; exact match); --json prints one JSON object per task.`,
+	Long:  `List queue tasks, optionally filtered by --status (pending, waiting_retry, waiting_quota, running, done, failed, cancelled; exact match); --json prints one JSON object per task; prompts are preview-truncated to 200 bytes and a notice is printed when more matching tasks exist.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		status, _ := cmd.Flags().GetString("status")
 		asJSON, _ := cmd.Flags().GetBool("json")
@@ -208,11 +208,13 @@ var queueListCmd = &cobra.Command{
 		defer a.Shutdown()
 
 		q := queue.NewService(a.DB())
-		tasks, err := q.List(cmd.Context(), queue.TaskStatus(status))
+		tasks, more, err := q.ListPreview(cmd.Context(), queue.TaskStatus(status))
 		if err != nil {
 			return err
 		}
-
+		if more {
+			fmt.Fprintln(os.Stderr, "note: preview listing; more matching tasks exist (narrow with --status)")
+		}
 		if asJSON {
 			enc := json.NewEncoder(os.Stdout)
 			for _, t := range tasks {
@@ -220,7 +222,6 @@ var queueListCmd = &cobra.Command{
 			}
 			return nil
 		}
-
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "ID\tSTATE\tSESSION\tWORKTREE\tATTEMPTS\tDUE\tCOST\tTOKENS\tCREATED")
 		for _, t := range tasks {
