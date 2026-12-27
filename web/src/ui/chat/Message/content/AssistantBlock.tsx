@@ -84,6 +84,7 @@ export class AssistantBlock extends AntiHookComponent<IAssistantBlockProps> {
             isCurrent={isLive && isLast}
             model={message.Model}
             effort={message.ReasoningEffort}
+            sessionID={message.SessionID}
           />
         ) : (
           block.items.map(this.renderItem)

@@ -10,6 +10,13 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/fs/fsext"
 )
 
+// hostAbs and hostEvalLinks are the host root-resolution probes used by
+// compile; variables so tests can prove virtual compiles never call them.
+var (
+	hostAbs       = filepath.Abs
+	hostEvalLinks = fsext.EvalLinks
+)
+
 // Scope is a compiled write scope. It is immutable after Compile and
 // safe for concurrent use. A nil or zero-value scope allows nothing to
 // be decided on its own; use Compile to build one.
@@ -23,6 +30,10 @@ type Scope struct {
 	// rootUnresolved marks a volume EvalSymlinks cannot handle; paths on it
 	// are compared lexically.
 	rootUnresolved bool
+
+	// virtual marks a lexically compiled scope (CompileVirtual): no host
+	// filesystem access at compile or check time.
+	virtual bool
 
 	// allow holds compiled allow pattern segment lists.
 	allow [][]string
@@ -38,6 +49,13 @@ type Scope struct {
 // Compile validates and compiles the scope. root is the worktree root
 // (absolute or relative; must be non-empty).
 func Compile(root string, allow, deny []string) (*Scope, error) {
+	return compile(root, allow, deny, false)
+}
+
+// compile is the shared body of Compile and CompileVirtual. A virtual
+// compile resolves the root lexically only: no filepath.Abs and no
+// symlink evaluation, so no host filesystem access happens at all.
+func compile(root string, allow, deny []string, virtual bool) (*Scope, error) {
 	if err := ValidateGlobs(allow, "allow"); err != nil {
 		return nil, err
 	}
@@ -50,23 +68,36 @@ func Compile(root string, allow, deny []string) (*Scope, error) {
 		return nil, fmt.Errorf("root must be non-empty")
 	}
 
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return nil, fmt.Errorf("resolve root: %w", err)
+	abs := root
+
+	if virtual {
+		abs = toSlashRel(abs)
+	} else {
+		var err error
+		abs, err = hostAbs(root)
+		if err != nil {
+			return nil, fmt.Errorf("resolve root: %w", err)
+		}
+
+		abs = filepath.Clean(abs)
 	}
 
-	abs = filepath.Clean(abs)
-
 	evalRoot := abs
-	resolved, evalErr := fsext.EvalLinks(abs)
-	if evalErr == nil {
-		evalRoot = filepath.Clean(resolved)
+	var evalErr error
+
+	if !virtual {
+		var resolved string
+		resolved, evalErr = hostEvalLinks(abs)
+		if evalErr == nil {
+			evalRoot = filepath.Clean(resolved)
+		}
 	}
 
 	scope := &Scope{
 		root:           abs,
 		evalRoot:       evalRoot,
 		rootUnresolved: evalErr != nil,
+		virtual:        virtual,
 		allowRaw:       make([]string, 0, len(allow)),
 		denyRaw:        make([]string, 0, len(deny)),
 	}
@@ -94,6 +125,22 @@ func Compile(root string, allow, deny []string) (*Scope, error) {
 	return scope, nil
 }
 
+// CompileVirtual compiles a scope for a virtual filesystem root without
+// touching the host filesystem: no filepath.Abs, no symlink resolution.
+// The root is treated as a lexical prefix; all checks stay lexical.
+func CompileVirtual(root string, allow, deny []string) (*Scope, error) {
+	return compile(root, allow, deny, true)
+}
+
+// CompileFailClosed is the deny-everything fallback scope; a virtual
+// fallback stays lexical so no host filesystem is touched.
+func CompileFailClosed(virtual bool) (*Scope, error) {
+	if virtual {
+		return CompileVirtual(".", nil, []string{"**"})
+	}
+	return Compile(".", nil, []string{"**"})
+}
+
 // normalizeForDisplay normalizes a pattern for error display without
 // failing.
 func normalizeForDisplay(pattern string) string {
@@ -111,6 +158,12 @@ func normalizeForDisplay(pattern string) string {
 	}
 
 	return p
+}
+
+// IsVirtual reports whether the scope was compiled lexically for a
+// virtual filesystem root (CompileVirtual).
+func (s *Scope) IsVirtual() bool {
+	return s != nil && s.virtual
 }
 
 // Restricted reports whether any allow or deny glob is configured.

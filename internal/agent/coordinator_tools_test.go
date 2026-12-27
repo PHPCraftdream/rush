@@ -560,11 +560,6 @@ func TestBuildTools_CoderHasAskQuestion_AllRoles(t *testing.T) {
 			for _, tool := range built {
 				names = append(names, tool.Info().Name)
 			}
-			if role == config.SelectedModelTypeReviewer {
-				// A reviewer call is read-only (ApplyCallReviewerReadOnly).
-				assert.NotContains(t, names, tools.AskQuestionToolName)
-				return
-			}
 			assert.Contains(t, names, tools.AskQuestionToolName,
 				"buildTools must return ask_question for the top-level coder agent under active role %q", role)
 		})

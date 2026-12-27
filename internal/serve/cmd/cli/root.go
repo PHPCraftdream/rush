@@ -163,12 +163,17 @@ rush claude-init --global
 	// Chain: the journal start record is written first, before the
 	// password check, so denied commands are journalled too.
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		psResolved := isResolvedPsCommand(cmd)
 		// Apply --global-dir before journaling: the audit log lives under
 		// GlobalConfigData and must already be relocated. (Execute() applies
 		// it earlier from raw os.Args too; this re-applies the parsed value
 		// so the flag is effective even when only cobra sees it.)
 		if v, err := cmd.Flags().GetString("global-dir"); err == nil {
-			cmdkit.ApplyGlobalDir(v)
+			if psResolved {
+				cmdkit.ApplyGlobalDirWithoutCreate(v)
+			} else {
+				cmdkit.ApplyGlobalDir(v)
+			}
 		}
 		journal.JournalCommandStart(cmd, args)
 		if err := settingsPasswordPreRun(cmd, args); err != nil {
@@ -351,11 +356,53 @@ func settingsPasswordPreRun(cmd *cobra.Command, _ []string) error {
 	if password == "" {
 		return nil
 	}
+	if isResolvedPsCommand(cmd) {
+		return boundedPasswordPreRun(cmd, password, psPasswordCheckBudget)
+	}
 	if err := config.CheckPasswordAgainstDisk(password); err != nil {
 		_ = audit.Write(audit.Event{"kind": "command_denied", "cmd": cmd.CommandPath(), "reason": "wrong password"})
 		return err
 	}
 	return nil
+}
+
+var psPasswordCheckBudget = 750 * time.Millisecond
+
+var psPasswordCheckFn = config.CheckPasswordAgainstDisk
+
+var psDenialAuditFn = func(ev audit.Event) error { journal.JournalWrite(ev); return nil }
+
+// boundedPasswordPreRun keeps a completed check's exact error and denial
+// semantics; a check that misses the budget fails closed (the invocation is
+// denied, never allowed to proceed unverified).
+func boundedPasswordPreRun(cmd *cobra.Command, password string, budget time.Duration) error {
+	type result struct{ err error }
+	ch := make(chan result, 1)
+	check := psPasswordCheckFn
+	go func() { ch <- result{check(password)} }()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			_ = psDenialAuditFn(audit.Event{"kind": "command_denied", "cmd": cmd.CommandPath(), "reason": "wrong password"})
+			return r.err
+		}
+		return nil
+	case <-time.After(budget):
+		_ = psDenialAuditFn(audit.Event{"kind": "command_denied", "cmd": cmd.CommandPath(), "reason": "password check timed out; denied fail-closed"})
+		return fmt.Errorf("rush ps: settings password check did not finish within %s; denied (fail closed)", budget)
+	}
+}
+
+func isResolvedPsCommand(cmd *cobra.Command) bool {
+	return cmd != nil && cmd.CommandPath() == "rush ps"
+}
+
+func isResolvedPSInvocation(root *cobra.Command) bool {
+	if root == nil {
+		return false
+	}
+	cmd, _, err := root.Find(os.Args[1:])
+	return err == nil && isResolvedPsCommand(cmd)
 }
 
 // webAppFactory is a test seam.

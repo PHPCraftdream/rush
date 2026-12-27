@@ -1,4 +1,4 @@
-import { requestSessions } from "./requestSessions";
+import { requestSessions } from "./requestSessions.ts";
 
 /**
  * Session associated with a correlated failure, if retained.

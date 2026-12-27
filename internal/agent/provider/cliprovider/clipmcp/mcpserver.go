@@ -163,18 +163,22 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 		}
 	}
 
+	rejectOversizedToolArguments(srv)
+
 	rawHandler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return srv },
 		&mcp.StreamableHTTPOptions{
 			// Stateless mode: each POST creates a temporary session.
 			// Simple and sufficient for single-agent CLI use.
 			Stateless: true,
+			// The SDK's own default is 4 MiB, below the cap this bridge means.
+			MaxRequestBodyBytes: maxBridgeBodyBytes,
 		},
 	)
 
 	// Auth middleware: accept token via Authorization header or ?token= query param.
 	bearer := "Bearer " + token
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := bridgeBodyLimit(maxBridgeBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != bearer && r.URL.Query().Get("token") != token {
 			slog.Debug("cliprovider: MCP request rejected — bad token",
 				"remote", r.RemoteAddr, "path", r.URL.Path)
@@ -183,7 +187,7 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 		}
 		slog.Debug("cliprovider: MCP request", "method", r.Method, "path", r.URL.Path)
 		rawHandler.ServeHTTP(w, r)
-	})
+	}))
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -208,6 +212,25 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 
 		delegates: delegation != nil,
 	}, nil
+}
+
+// maxBridgeBodyBytes is the hard transport cap on any authenticated bridge
+// HTTP POST body, enforced before the MCP SDK decoder. It is deliberately
+// separate from (and far above) the configurable post-decode per-step limits.
+// A variable so the wiring test can set it below the SDK's own limit.
+var maxBridgeBodyBytes int64 = 16 << 20
+
+// bridgeBodyLimit wraps next so each POST body is capped at limit via
+// http.MaxBytesReader before decoding; chunked bodies are enforced the same
+// way (the reader counts bytes as they are read). Production wiring: every
+// authenticated bridge request passes through it (see NewRushMCPServer).
+func bridgeBodyLimit(limit int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // mcpToolTimeoutMS lets a delegation, a long command or a question to the
@@ -292,6 +315,24 @@ func trackToolCalls(srv *mcp.Server, tracker *clipspec.ToolTracker) {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if call, ok := req.(*mcp.CallToolRequest); ok {
 				defer tracker.Call(call.Params.Name)()
+			}
+			return next(ctx, method, req)
+		}
+	})
+}
+
+// maxToolArgumentsBytes caps the encoded arguments of any tool call before it
+// reaches the CLI bridge or tool handlers.
+const maxToolArgumentsBytes = 256 << 10
+
+// rejectOversizedToolArguments mounts receiving middleware that rejects any
+// *mcp.CallToolRequest whose encoded arguments exceed maxToolArgumentsBytes.
+func rejectOversizedToolArguments(srv *mcp.Server) {
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			call, ok := req.(*mcp.CallToolRequest)
+			if ok && call.Params != nil && len(call.Params.Arguments) > maxToolArgumentsBytes {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "Tool arguments exceed the 256 KiB CLI bridge limit; split the input into smaller calls."}}, IsError: true}, nil
 			}
 			return next(ctx, method, req)
 		}

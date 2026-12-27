@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/batch/batchexec/batchdispatch"
 	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	"github.com/stretchr/testify/require"
@@ -149,6 +150,62 @@ func TestBatchExecutionOwnerIsRetainedUntilDispose(t *testing.T) {
 	require.ErrorIs(t, err, ErrDiskProviderUnavailable) // The wrapper is the sole releaser.
 }
 
+// TestBatchExecutionOwnerAttributesThroughDispose proves the production
+// shape end to end: session A's launch root lives in the lease ledger, the
+// execution owner attributes through it via the host adapter ports, the
+// provider counts the execution for A and never for B, the physical Dispose
+// (the sole releaser) drops both owner and attribution, and an execution
+// owner with no recorded attribution fails the provider closed.
+//
+// Revert-check: the pre-attribution conservative over-count made every live
+// execution a hold of the queried owner, so B's seal deferred until A's
+// disposal completed.
+func TestBatchExecutionOwnerAttributesThroughDispose(t *testing.T) {
+	caps := NewDiskProviderRegistry()
+	binding := registerTestBinding(t, caps, "exec-attr")
+	store, _, releaseConstruction := newRootLeaseTestManager(t, caps, "exec-attr-reg")
+	defer releaseConstruction()
+	root := jobbatch.ID("root-exec-attr")
+	require.NoError(t, store.acquire(root, "A", binding, "exec-attr-reg"))
+	ports := leafHostPorts()
+	execKey := batchexec.ExecutionOwnerKey{
+		Instance: "exec-attr-1", BindingID: binding,
+		RegistryID: "exec-attr-reg", Root: root,
+	}
+	require.NoError(t, ports.AcquireExecutionOwner(caps, execKey))
+	store.Release(root, binding, "exec-attr-reg")
+
+	provider := NewFinalizationBatchRootHoldsProvider(store, caps)
+	n, err := provider(t.Context(), "A")
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	n, err = provider(t.Context(), "B")
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+
+	var once bool
+	wrapped := batchexec.WithBindingLease(testBatchLeaseExecution{}, func() {
+		if once {
+			return
+		}
+		once = true
+		ports.ReleaseExecutionOwner(caps, execKey)
+	})
+	require.NoError(t, wrapped.(jobbatch.Disposer).Dispose(context.Background()))
+	n, err = provider(t.Context(), "A")
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+
+	// A live execution owner acquired raw (no attribution) must fail closed.
+	require.NoError(t, caps.acquire(diskOwnerKey{
+		kind: diskOwnerExecution, instance: "exec-attr-ghost",
+		registryID: "exec-attr-reg",
+	}))
+	n, err = provider(t.Context(), "A")
+	require.ErrorIs(t, err, ErrFinalizationHoldsUnattributable)
+	require.Equal(t, 0, n)
+}
+
 type testBatchLeaseExecution struct{}
 
 func (testBatchLeaseExecution) Stop(context.Context) error    { return nil }
@@ -257,3 +314,108 @@ var (
 	_ tools.DiskProvider = (*bindingTestNilProvider)(nil)
 	_ io.ReadCloser      = io.NopCloser(nil)
 )
+
+// holdsLeaseFamily stands in for the agent leaf family: Start captures the
+// report callback and signals started; the returned execution's Dispose is
+// gated on the release channel so the test can observe the execution owner
+// while the runner is mid-disposal.
+type holdsLeaseFamily struct {
+	started chan struct{}         // buffered 1, sent from Start
+	entered chan struct{}         // buffered 1, sent when Dispose is reached
+	release chan struct{}         // closed by the test to unblock Dispose
+	report  func(jobbatch.Result) // captured at Start
+}
+
+func (f *holdsLeaseFamily) Start(_ context.Context, _ batchLeafEnv, _ jobbatch.Launch, _ batchLeafPayload, report func(jobbatch.Result)) (jobbatch.Execution, error) {
+	f.report = report
+	f.started <- struct{}{}
+	return holdsLeaseExecution{f: f}, nil
+}
+
+type holdsLeaseExecution struct{ f *holdsLeaseFamily }
+
+func (e holdsLeaseExecution) Stop(context.Context) error { return nil }
+func (e holdsLeaseExecution) Dispose(context.Context) error {
+	select {
+	case e.f.entered <- struct{}{}:
+	default:
+	}
+	<-e.f.release
+	return nil
+}
+
+// TestCLIExecutionSessionHolds proves the production CLI path end to end:
+// a SubmitCLI root's leaf start acquires an execution owner attributable to
+// the submitting session, the holds provider counts exactly it while the
+// physical Dispose is still pending, and only a completed disposal drops
+// the count to zero.
+//
+// Revert-check: an execution owner released before physical disposal (or
+// attributed to anything other than the CLI session owner) either seals
+// finalization under a dead hold or zeroes a live one.
+func TestCLIExecutionSessionHolds(t *testing.T) {
+	store, conn, ctx := newTestBatchStore(t)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	deps := installTestDeps(t, store, conn, "ok")
+	pinTestConstruction(t, deps.DiskBindings, "reg-1")
+	family := &holdsLeaseFamily{
+		started: make(chan struct{}, 1),
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	deps.Executor = newBatchExecutor(
+		batchLeafEnv{DiskBindings: deps.DiskBindings},
+		map[string]batchLeafFamily{batchdispatch.KindGeneric: family})
+	install := installRunnerForTest(t, ctx, deps)
+	// Registered after runner cleanup so a failed assertion unblocks Dispose
+	// before Runner.Close waits for execution cleanup.
+	t.Cleanup(func() {
+		select {
+		case <-family.release:
+		default:
+			close(family.release)
+		}
+	})
+	batch, err := install.SubmitCLI(ctx, "owner", jobbatch.Spec{Batch: &jobbatch.BatchSpec{
+		Mode: jobbatch.ModeParallel, Notify: jobbatch.NotifyAll,
+		Items: []jobbatch.Spec{installOneItemSpec(t, "x")},
+	}})
+	require.NoError(t, err)
+	provider := NewFinalizationBatchRootHoldsProviderForInstall(install)
+
+	select {
+	case <-family.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	n, err := provider(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	n, err = provider(ctx, "other")
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+
+	family.report(jobbatch.Result{State: jobbatch.StateCompleted})
+	_, err = batch.Wait(ctx)
+	require.NoError(t, err)
+
+	// Release retires the root; Dispose remains gated until Close.
+	released := make(chan error, 1)
+	go func() { released <- install.Runner.Release(ctx, batch.ID()) }()
+	select {
+	case <-family.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	n, err = provider(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.NoError(t, <-released)
+
+	close(family.release)
+	require.NoError(t, install.Runner.Close(ctx))
+	n, err = provider(ctx, "owner")
+	require.NoError(t, err)
+	require.Zero(t, n)
+}

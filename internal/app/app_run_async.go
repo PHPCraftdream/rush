@@ -234,7 +234,7 @@ func runNonInteractiveWithAsyncResults(env RunEnv, ctx context.Context, output i
 		return nil, scopeErr
 	}
 	l := &cliLoop{
-		scope: writescope.NewGuard(ctx, writeScope, env.Config.Config().Options.DataDirectory),
+		scope: apprun.NewGuardFor(ctx, writeScope, env.Config.Config().Options.DataDirectory),
 		env:   env,
 		host:  newLoopHost(env), source: source, ctx: ctx, output: output, mode: mode,
 		hideSpinner: hideSpinner, overrides: overrides, turnOverrides: turnOverrides,

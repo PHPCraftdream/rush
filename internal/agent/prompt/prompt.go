@@ -83,6 +83,7 @@ type PromptDat struct {
 	// When false — every legacy caller — the rendered prompt is
 	// byte-identical to before this field existed.
 	FolderScoped bool
+	CLIModel     bool
 }
 
 type ContextFile struct {
@@ -244,6 +245,7 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 		AvailSkillXML:   availSkillXML,
 		WorkerAvailable: workerActive,
 		FolderScoped:    folderScopedFrom(ctx),
+		CLIModel:        promptUsesCLIModel(cfg, provider, model),
 	}
 	if workerActive {
 		if workerModelCfg, ok := cfg.Models[config.SelectedModelTypeWorker]; ok {
@@ -263,6 +265,14 @@ func (p *Prompt) promptData(ctx context.Context, provider, model string, store *
 	data.ContextFiles = dedupeContextFiles(flattenContextFiles(contextFiles))
 	data.GlobalContextFiles = dedupeContextFiles(flattenContextFiles(globalContextFiles))
 	return data, nil
+}
+
+func promptUsesCLIModel(cfg *config.Config, providerID, modelID string) bool {
+	if cfg.Providers == nil {
+		return false
+	}
+	provider, ok := cfg.Providers.Get(providerID)
+	return ok && config.IsLocalCLIProvider(provider.ID, string(provider.Type)) && cfg.GetModel(providerID, modelID) != nil
 }
 
 // formatTokenCount renders a token count the way a model expects to read it

@@ -117,7 +117,11 @@ func (s *ConfigStore) ResolveModelContextWindow(providerID, modelID string) (int
 	if err != nil {
 		return 0, "", time.Time{}, fmt.Errorf("read local scope: %w", err)
 	}
-	cfg := s.Config()
+	// One pinned snapshot: cfg, resolver, loadedPaths and workspacePath all
+	// come from the same immutable generation, so a concurrent reload can
+	// never mix a new resolver with an old cfg (or vice versa).
+	sn := s.loadSnapshot()
+	cfg := sn.config
 	key := cfgmodel.ModelContextWindowKey(providerID, modelID)
 	if local[key] <= 0 && cfg != nil {
 		// The display resolves from the same files the loader merged
@@ -126,11 +130,11 @@ func (s *ConfigStore) ResolveModelContextWindow(providerID, modelID string) (int
 		// folded into `local` above; the global path is not a project
 		// override. The loader reads THREE global slots (system, home config,
 		// home data); none of them is a project file.
-		notProject := map[string]bool{datadir.CanonicalConfigPath(s.loadSnapshot().workspacePath): true}
+		notProject := map[string]bool{datadir.CanonicalConfigPath(sn.workspacePath): true}
 		for _, slot := range []string{datadir.SystemConfigSlot(), datadir.GlobalConfig(), datadir.GlobalConfigData()} {
 			notProject[datadir.CanonicalConfigPath(slots.ActiveConfigFileName(slot))] = true
 		}
-		for _, path := range s.LoadedPaths() {
+		for _, path := range sn.loadedPaths {
 			if notProject[datadir.CanonicalConfigPath(path)] {
 				continue
 			}
@@ -146,8 +150,11 @@ func (s *ConfigStore) ResolveModelContextWindow(providerID, modelID string) (int
 			}
 		}
 	}
-	window, source, fetchedAt := provresolve.ResolveModelContextWindow(cfg, s.Resolver(), providerID, modelID, global, local)
-	return window, source, fetchedAt, nil
+	// The lower helper reads the pinned cfg's use-time consent gate: it
+	// re-admits before each actual expansion (only after the cache-exists
+	// check, so a cache miss costs no admission) and surfaces a terminal
+	// denial as this method's error return.
+	return provresolve.ResolveModelContextWindow(cfg, sn.resolver, providerID, modelID, global, local)
 }
 
 // UpdatePreferredModel updates the preferred model for the given type and

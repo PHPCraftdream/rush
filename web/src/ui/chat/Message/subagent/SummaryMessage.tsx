@@ -15,6 +15,7 @@ import { MD_COMPONENTS } from "../../../shared/markdown/mdComponents";
 import { watchCollapseAllSignal } from "../../../shared/watchCollapseAllSignal";
 import { extractText } from "../content/extractText";
 import { isTerminallyFinished } from "../states/isTerminallyFinished";
+import { editDrafts } from "../../../shared/edit/editDrafts";
 
 /** Props of the summary card. */
 interface ISummaryMessageProps {
@@ -29,7 +30,17 @@ interface ISummaryMessageState {
 
 /** Context-condensation card: collapsed spoiler with an optional edit form. */
 export class SummaryMessage extends AntiHookComponent<ISummaryMessageProps, ISummaryMessageState> {
-  public state: ISummaryMessageState = { editing: false, open: false };
+  public state: ISummaryMessageState = (() => {
+    const draft = editDrafts.get(this.draftKey());
+    const editing = Boolean(draft);
+    return { editing, open: editing };
+  })();
+
+  /** Builds the stable draft key for this summary. */
+  private draftKey(): string {
+    const { message } = this.props;
+    return editDrafts.key(message.SessionID, message.ID, "summary");
+  }
 
   /** Subscribes to the global "Collapse all" signal. */
   protected useEffects(): void {
@@ -119,6 +130,7 @@ export class SummaryMessage extends AntiHookComponent<ISummaryMessageProps, ISum
                   className="field-textarea"
                   onSave={this.handleSave}
                   onCancel={this.cancelEditing}
+                  draftKey={this.draftKey()}
                 />
               </div>
             ) : text ? (

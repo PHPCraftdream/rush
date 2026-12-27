@@ -3,8 +3,13 @@ package queue
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/kit/sys/platform"
 	"github.com/PHPCraftdream/rush/internal/store/db/migrater"
 	_ "github.com/ncruces/go-sqlite3/driver"
 	"github.com/stretchr/testify/assert"
@@ -199,4 +204,62 @@ func TestQueue_ReclaimRunning_DoesNotTouchPendingDoneOrFailed(t *testing.T) {
 	failed, err := q.Get(ctx, failedID)
 	require.NoError(t, err)
 	assert.Equal(t, StatusFailed, failed.Status)
+}
+
+// queueChildHelperEnv gates the in-process child helpers below so they only
+// act when re-executed by the real RunChild tests (test binary as child).
+const queueChildHelperEnv = "QUEUE_CHILD_HELPER"
+
+// TestRunChildHelperOversized prints a valid JSON envelope followed by
+// padding that ends one byte past MaxChildStdoutBytes, proving the cap
+// rejects even a decodable prefix.
+func TestRunChildHelperOversized(t *testing.T) {
+	if os.Getenv(queueChildHelperEnv) == "" {
+		t.Skip("helper process only")
+	}
+	_, _ = os.Stdout.WriteString(`{"ok":true}` + strings.Repeat(" ", MaxChildStdoutBytes) + "x")
+	os.Exit(0)
+}
+
+// TestRunChildHelperFailing exits non-zero after printing diagnostics, so the
+// test can check the original exit error and captured stderr survive.
+func TestRunChildHelperFailing(t *testing.T) {
+	if os.Getenv(queueChildHelperEnv) == "" {
+		t.Skip("helper process only")
+	}
+	_, _ = os.Stderr.WriteString("boom diagnostic" + strings.Repeat("x", maxChildStderrBytes))
+	os.Exit(3)
+}
+
+// TestRunChild_OversizedStdoutHardFailsBeforeParse is the P3-8 regression
+// test: an overflowing child must return ErrChildStdoutLimit with nil data
+// even though the retained prefix `\"ok\":true` plus padding would itself
+// decode, so the runner never decodes a truncated envelope as a real one.
+func TestRunChild_OversizedStdoutHardFailsBeforeParse(t *testing.T) {
+	cmd := platform.Command(t.Context(), os.Args[0], "-test.run=^TestRunChildHelperOversized$")
+	cmd.Env = append(os.Environ(), queueChildHelperEnv+"=1")
+
+	data, err := RunChild(cmd)
+	require.Error(t, err)
+	assert.Nil(t, data, "oversized stdout must yield nil data, never a partial buffer")
+	assert.ErrorIs(t, err, ErrChildStdoutLimit)
+	assert.Contains(t, err.Error(), "dropped", "the error must say how much was dropped")
+}
+
+// TestRunChild_PreservesExitErrorAndStderr guards the second half of P3-8:
+// a failing child still surfaces its *exec.ExitError with the captured
+// stderr attached, exactly like cmd.Output() did before the bounded capture.
+func TestRunChild_PreservesExitErrorAndStderr(t *testing.T) {
+	cmd := platform.Command(t.Context(), os.Args[0], "-test.run=^TestRunChildHelperFailing$")
+	cmd.Env = append(os.Environ(), queueChildHelperEnv+"=1")
+
+	data, err := RunChild(cmd)
+	require.Error(t, err)
+	assert.Nil(t, data)
+
+	var exitErr *exec.ExitError
+	require.True(t, errors.As(err, &exitErr), "the original exit error must be returned unwrapped")
+	assert.Equal(t, 3, exitErr.ExitCode())
+	assert.Len(t, exitErr.Stderr, maxChildStderrBytes)
+	assert.Equal(t, "boom diagnostic", string(exitErr.Stderr[:len("boom diagnostic")]))
 }

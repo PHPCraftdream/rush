@@ -406,11 +406,6 @@ type SessionAgent interface {
 	TakeSummarizeQueue(sessionID string) (*SummarizeSnapshot, bool)
 	// CancelQueuedSummarize removes a pending summarise from the queue.
 	CancelQueuedSummarize(sessionID string)
-	// SetTimeoutOptions configures the stream watchdog's deadline extension
-	// behaviour for the next and subsequent Run() calls. Called from
-	// RunNonInteractive when --timeout-extends-on-progress is set.
-	// Fork patch: batch 8.
-	SetTimeoutOptions(extendsOnProgress bool, hardCap time.Duration)
 	Model() Model
 }
 

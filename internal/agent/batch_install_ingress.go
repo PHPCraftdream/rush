@@ -33,7 +33,6 @@ import (
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session"
 	"github.com/PHPCraftdream/rush/internal/session/batch/sessionbatch"
-	"github.com/PHPCraftdream/rush/internal/session/jobbatch"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
 	sessionnotice "github.com/PHPCraftdream/rush/internal/session/state/sessionnotice"
 	"github.com/PHPCraftdream/rush/internal/store/message"
@@ -833,17 +832,10 @@ func (a batchRootHoldSourceAdapter) OwnerKeys(kinds ...finalize.BatchRootHoldOwn
 		out[i] = finalize.BatchRootHoldOwnerKey{
 			Kind:     finalize.BatchRootHoldOwnerKind(key.kind),
 			Instance: key.instance,
+			Session:  key.session,
 		}
 	}
 	return out
-}
-
-func (a batchRootHoldSourceAdapter) LeaseRoots() map[jobbatch.ID]struct{} {
-	return batchRootLeaseRoots(a.leases)
-}
-
-func (a batchRootHoldSourceAdapter) OwnerForRoot(root jobbatch.ID) string {
-	return a.leases.OwnerForRoot(root)
 }
 
 // NewFinalizationBatchRootHoldsProviderForInstall wires the provider to one

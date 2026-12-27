@@ -72,6 +72,20 @@ func ApplyGlobalDir(flagValue string) {
 	config.EnsureGlobalDirTree()
 }
 
+// ApplyGlobalDirWithoutCreate applies the --global-dir override (env) but
+// skips the eager layout creation; used only for the resolved `rush ps`
+// diagnostic, whose reads tolerate a missing directory.
+func ApplyGlobalDirWithoutCreate(flagValue string) {
+	if flagValue == "" {
+		return
+	}
+	abs, err := filepath.Abs(flagValue)
+	if err != nil {
+		abs = filepath.Clean(flagValue)
+	}
+	os.Setenv(config.GlobalDirEnv, abs)
+}
+
 // mcpAppOptions decides whether app.New should restrict MCP startup to
 
 // intermediate group command as its parent. That single distinction is

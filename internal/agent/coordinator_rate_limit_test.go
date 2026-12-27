@@ -51,6 +51,10 @@ func rateLimit429Err() *fantasy.ProviderError {
 	}
 }
 
+func rlHardCapCallCtx(ctx context.Context) context.Context {
+	return WithCallOptions(ctx, &CallOptions{TimeoutOptionsSet: true, TimeoutHardCap: time.Hour})
+}
+
 // rateLimitLoopRun wires the standard retry-loop harness (testEnv, config
 // init, mock agent) with a default-config coordinator whose n-th mock call
 // (0-based) is handled by fn. It returns the runInternal outcome plus the
@@ -486,7 +490,6 @@ func newFirstStepRLFixture(t *testing.T, err *fantasy.ProviderError, failCount i
 	}
 	model := &firstStepRateLimitModel{err: err, failCount: failCount}
 	sa := testSessionAgent(env, model, model, "test system prompt").(*sessionAgent)
-	sa.SetTimeoutOptions(false, time.Hour)
 	sa.streamWatchdogTick = time.Hour
 	coord := &coordinator{
 		cfg: cfg, sessions: env.sessions, messages: env.messages,
@@ -514,7 +517,7 @@ func TestRunInternal_FirstStepRateLimitRetryAfterSuccess(t *testing.T) {
 	t.Cleanup(restoreJitter)
 	f := newFirstStepRLFixture(t, pe, 1, "first-step-retry-after", 10*time.Millisecond, 5*time.Second, time.Minute, nil)
 	start := time.Now()
-	res, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+	res, err := f.coord.runInternal(rlHardCapCallCtx(t.Context()), f.sessID, "do the thing", f.pinned)
 	elapsed := time.Since(start)
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -548,7 +551,7 @@ func TestRunInternal_RateLimitWaitSpreadByJitterSource(t *testing.T) {
 			require.Equal(t, 1, attempt)
 			wait = time.Until(until)
 		})
-		_, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+		_, err := f.coord.runInternal(rlHardCapCallCtx(t.Context()), f.sessID, "do the thing", f.pinned)
 		require.NoError(t, err)
 		require.Equal(t, 2, f.model.requestCount())
 		return wait
@@ -567,7 +570,7 @@ func TestRunInternal_RateLimitBudgetExhaustedTypedError(t *testing.T) {
 	t.Cleanup(restoreJitter)
 	pe := rateLimit429Err()
 	f := newFirstStepRLFixture(t, pe, 1, "budget-typed", 80*time.Millisecond, 5*time.Second, 0, nil)
-	_, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+	_, err := f.coord.runInternal(rlHardCapCallCtx(t.Context()), f.sessID, "do the thing", f.pinned)
 	require.Error(t, err)
 	var rl *retrycls.RateLimitExhaustedError
 	require.ErrorAs(t, err, &rl)
@@ -590,7 +593,7 @@ func TestRunInternal_RateLimitBudgetExhaustedRetryAfter(t *testing.T) {
 		ResponseHeaders: map[string]string{"Retry-After": "45"},
 	}
 	f := newFirstStepRLFixture(t, pe, 1, "budget-typed-ra", 10*time.Millisecond, 5*time.Minute, 0, nil)
-	_, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+	_, err := f.coord.runInternal(rlHardCapCallCtx(t.Context()), f.sessID, "do the thing", f.pinned)
 	var rl *retrycls.RateLimitExhaustedError
 	require.ErrorAs(t, err, &rl)
 	require.Equal(t, 45*time.Second, rl.RetryAfter, "the provider Retry-After is reported exactly")
@@ -610,7 +613,7 @@ func TestRunInternal_RateLimitRetriesOffTypedError(t *testing.T) {
 			zero := 0
 			cfg.Options.StreamStallRetries = &zero
 		})
-	_, err := f.coord.runInternal(t.Context(), f.sessID, "do the thing", f.pinned)
+	_, err := f.coord.runInternal(rlHardCapCallCtx(t.Context()), f.sessID, "do the thing", f.pinned)
 	require.Error(t, err)
 	var rl *retrycls.RateLimitExhaustedError
 	require.ErrorAs(t, err, &rl)

@@ -10,10 +10,8 @@ import (
 
 	"github.com/PHPCraftdream/rush/internal/agent/provider/cliprovider"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/drainctl"
-
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/sessionprompt"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/exec/turnstep"
-
 	usagepolicy "github.com/PHPCraftdream/rush/internal/agent/runtime/policy/usage"
 
 	"charm.land/fantasy"
@@ -136,6 +134,7 @@ func (ts *turnStream) prepareStep(callContext context.Context, options fantasy.P
 	// use their own separate PrepareStep closures (agent_compaction.go) and
 	// never reach this method at all, so they never pull.
 	for _, msg := range ts.a.pullPendingNoticesForStep(callContext, ts.call.SessionID) {
+		msg = sessionprompt.RewriteChildQuestionForLocalCLI(msg, ts.smartModel.Model.Provider())
 		stepSplices = append(stepSplices, msg.ToAIMessage()...)
 	}
 

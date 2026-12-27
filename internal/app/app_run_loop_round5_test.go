@@ -74,17 +74,19 @@ func fillCallOptions(t *testing.T) *agent.CallOptions {
 }
 
 // R5C-1: the reviewer's CallOptions carry every field of the caller's, except
-// the two overridden on purpose. Before the fix SupervisionDisabled and
+// the three overridden on purpose. Before the fix SupervisionDisabled and
 // SupervisionInterval were dropped, so the reviewer's jobs (waited on since
 // R4C-1) armed supervision the operator had turned off.
 //
-// Revert-check: dropping the two Supervision* copies fails on those fields.
+// Revert-check: dropping the two Supervision* copies fails on those fields;
+// dropping the AutomaticReviewerPass marker fails on its assert below.
 func TestReviewerCallOptionsCarryEveryPrimaryField(t *testing.T) {
-	overridden := map[string]bool{"ModelRole": true, "DisableSubAgents": true}
+	overridden := map[string]bool{"ModelRole": true, "DisableSubAgents": true, "AutomaticReviewerPass": true}
 	primary := fillCallOptions(t)
 	// Distinct from the values the reviewer forces, so a copy is visible.
 	primary.ModelRole = config.SelectedModelTypeSmart
 	primary.DisableSubAgents = false
+	primary.AutomaticReviewerPass = false
 	primary.FolderScope = &permission.FolderScope{}
 	// R12-H2b §2.4: the durable requirement envelope must ride along with
 	// the binding identity — a reviewer follow-up without it would lose
@@ -110,6 +112,7 @@ func TestReviewerCallOptionsCarryEveryPrimaryField(t *testing.T) {
 	}
 	require.Equal(t, config.SelectedModelTypeReviewer, got.ModelRole)
 	require.True(t, got.DisableSubAgents)
+	require.True(t, got.AutomaticReviewerPass)
 	// R12-H2b §2.4: the reviewer follow-up carries the invocation's
 	// requirement envelope (same pointer: trusted state, not a rebuild).
 	require.Same(t, primary.Requirement, got.Requirement)

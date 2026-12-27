@@ -483,6 +483,137 @@ func warmUpWorkerPool(t *testing.T, c *Client) {
 	}
 }
 
+// bareIngressClient returns a manual Client with no workers started and
+// deterministic small buffers: charge accounting is synchronous, so tests
+// below pop queued items themselves instead of racing a worker pool.
+func bareIngressClient() *Client {
+	return &Client{
+		send:       make(chan []byte, 4),
+		workQueue:  make(chan workItem, 4),
+		controlSem: make(chan struct{}, 4),
+	}
+}
+
+// TestIngressWorkByteChargeBudgetRoundTrip verifies the work lane's byte
+// charge deterministically: a dispatch charged exactly ingressWorkByteBudget
+// is admitted and retains its charge while the item is still queued; any
+// further charge is rejected with an overload reply and retains nothing;
+// running the item's fn releases the charge synchronously and the freed
+// budget admits a 1-byte frame again. No sleeps, no Eventually: admission
+// and release both happen inside Dispatch and workItem.fn.
+func TestIngressWorkByteChargeBudgetRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	c := bareIngressClient()
+
+	c.chargeIngress(ingressWorkByteBudget)
+	c.Dispatch("chargeHolder", "charge-holder-id", func() {})
+	var item workItem
+	select {
+	case item = <-c.workQueue:
+	default:
+		t.Fatal("a dispatch charged exactly ingressWorkByteBudget must be admitted")
+	}
+	require.Equal(t, ingressWorkByteBudget, c.workByteCharge(),
+		"the admitted item's charge must be retained while it is pending")
+
+	// One more byte would exceed the budget: rejected synchronously.
+	c.chargeIngress(1)
+	c.Dispatch("overBudget", "over-budget-id", func() {})
+	select {
+	case <-c.workQueue:
+		t.Fatal("a frame over the work byte budget must not be enqueued")
+	default:
+	}
+	var reply wire.WSMessage
+	var raw []byte
+	select {
+	case raw = <-c.send:
+	default:
+		t.Fatal("the over-budget work dispatch must reply synchronously")
+	}
+	require.NoError(t, json.Unmarshal(raw, &reply))
+	require.Equal(t, wire.EventError, reply.Type)
+	require.Equal(t, "over-budget-id", reply.ID)
+	require.Equal(t, ingressWorkByteBudget, c.workByteCharge(),
+		"a rejected frame must not retain any byte charge")
+
+	// Running fn releases the charge synchronously (deferred in the item).
+	item.fn()
+	require.Equal(t, 0, c.workByteCharge(),
+		"the charge must be released exactly when fn returns")
+
+	c.chargeIngress(1)
+	c.Dispatch("reAdmitted", "re-admitted-id", func() {})
+	select {
+	case it := <-c.workQueue:
+		it.fn()
+	default:
+		t.Fatal("a 1-byte dispatch must be admitted once the budget is freed")
+	}
+}
+
+// TestIngressControlByteChargeBudgetRoundTrip verifies the control lane
+// deterministically: a control dispatch charged exactly
+// controlIngressByteBudget is admitted and retains its charge while its fn
+// runs; any further control charge is rejected synchronously with an
+// overload reply (admission accounting is synchronous, so no started
+// signal is needed); and an exhausted control budget leaves the work
+// budget untouched.
+func TestIngressControlByteChargeBudgetRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	c := bareIngressClient()
+
+	release := make(chan struct{})
+	var finish sync.Once
+	stop := func() {
+		finish.Do(func() {
+			close(release)
+			c.workers.Wait()
+		})
+	}
+	t.Cleanup(stop)
+
+	c.chargeIngress(controlIngressByteBudget)
+	c.DispatchControl("budgetHolder", "budget-holder-id", func() {
+		<-release
+	})
+	require.Equal(t, controlIngressByteBudget, c.controlByteCharge(),
+		"the admitted control dispatch must retain its charge while active")
+	require.Equal(t, 0, c.workByteCharge(),
+		"control charges must never land in the work lane's budget")
+
+	// One more byte would exceed the control budget: rejected synchronously.
+	c.chargeIngress(1)
+	c.DispatchControl("overBudget", "over-budget-id", func() {})
+	var reply wire.WSMessage
+	var raw []byte
+	select {
+	case raw = <-c.send:
+	default:
+		t.Fatal("the over-budget control dispatch must reply synchronously")
+	}
+	require.NoError(t, json.Unmarshal(raw, &reply))
+	require.Equal(t, wire.EventError, reply.Type)
+	require.Equal(t, "over-budget-id", reply.ID)
+	require.Equal(t, controlIngressByteBudget, c.controlByteCharge(),
+		"a rejected control dispatch must not retain any byte charge")
+
+	// Work admission is untouched by the exhausted control budget.
+	c.chargeIngress(1)
+	c.Dispatch("workAfterControlFlood", "work-id", func() {})
+	select {
+	case item := <-c.workQueue:
+		item.fn()
+	default:
+		t.Fatal("an exhausted control budget must not affect work admission")
+	}
+	stop()
+	require.Zero(t, c.controlByteCharge(),
+		"the control charge must be released once fn returns")
+}
+
 // waitWithTimeout fails the test instead of hanging forever if wg never
 // completes (e.g. a regression reintroduces a deadlock in dispatch).
 func waitWithTimeout(t *testing.T, wg *sync.WaitGroup, timeout time.Duration) {

@@ -615,10 +615,20 @@ func (c *coordinator) currentProviderConfig(providerID string) (config.ProviderC
 // heartbeat + peak-hours wrap happens exactly once (in
 // buildProviderWithValuesAndAuth).
 func (c *coordinator) buildProvider(cfg *config.Config, providerCfg config.ProviderConfig, model config.SelectedModel, isSubAgent bool) (fantasy.Provider, error) {
+	// Per-value admission immediately before each c.cfg.Resolve expansion
+	// (plan A.2-5/A.4-4). The admission uses the caller's pinned cfg
+	// snapshot; c.cfg.Resolve is the live resolver, so the check sits
+	// directly in front of it, per value.
+	if err := responsesws.AdmitProviderBuild(cfg, providerCfg); err != nil {
+		return nil, err
+	}
 	if providerCfg.ID == "openai-codex" {
 		return c.buildProviderWithValues(cfg, providerCfg, model, isSubAgent, "", "")
 	}
 	apiKey, _ := c.cfg.Resolve(providerCfg.APIKey)
+	if err := responsesws.AdmitProviderBuild(cfg, providerCfg); err != nil {
+		return nil, err
+	}
 	baseURL, _ := c.cfg.Resolve(providerCfg.BaseURL)
 	return c.buildProviderWithValues(cfg, providerCfg, model, isSubAgent, apiKey, baseURL)
 }
@@ -652,6 +662,7 @@ func (c *coordinator) buildProviderWithValuesAndAuth(cfg *config.Config, provide
 	if err != nil {
 		return nil, err
 	}
+	p = responsesws.AdmitAndWrapProvider(p, cfg, providerCfg) // per-request Generate/Stream re-admission
 	return c.withPeakHoursRequestGate(callbeat.NewHeartbeatProvider(p), providerCfg), nil
 }
 

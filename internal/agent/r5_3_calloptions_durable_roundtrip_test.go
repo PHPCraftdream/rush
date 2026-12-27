@@ -135,17 +135,59 @@ func TestRebuildSessionAgentCall_RestoresFullCallOptions(t *testing.T) {
 		"a rebuilt call's non-default ModelRole (fast) must survive and be read back, not silently reset to unset/smart")
 
 	// --- Downstream effect #3: the watchdog must read the DELIBERATE
-	// all-zero timeout policy, not fall back to the sessionAgent's shared
-	// SetTimeoutOptions fields (R3-6) -- the shared fields are armed with a
-	// visibly different policy so a silent revert to them would flip this
-	// assertion.
+	// all-zero timeout policy. The shared timeout fields no longer exist,
+	// so there is nothing to inherit: the resolver must return
+	// exactly the rebuilt call's false/zero policy through the explicit
+	// TimeoutOptionsSet gate.
 	sa := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
-	sa.SetTimeoutOptions(true, 30*time.Minute)
 	extends, hardCap := sa.watchdogTimeoutPolicyForCall(rebuilt.CallOptions)
 	assert.False(t, extends,
-		"the rebuilt call's deliberate all-zero timeout policy must survive, not inherit the shared extends flag")
+		"the rebuilt call's deliberate all-zero timeout policy must survive the rebuild")
 	assert.Zero(t, hardCap,
-		"the rebuilt call's deliberate all-zero timeout policy must survive, not inherit the shared hard cap")
+		"the rebuilt call's deliberate all-zero timeout policy must survive the rebuild")
+}
+
+// TestRebuildSessionAgentCall_NonzeroTimeoutPolicyRoundTrip pins the other
+// side of the resolver gate: a call that carries an explicit NON-zero
+// timeout policy (extends-on-progress + a real hard cap) must survive the
+// JSON boundary and the rebuild, and the resolver must return those exact
+// values — the nonzero path must not be collapsed into the all-zero case.
+func TestRebuildSessionAgentCall_NonzeroTimeoutPolicyRoundTrip(t *testing.T) {
+	env := testEnv(t)
+	coord := newToolPinningCoordinator(t, env, false)
+
+	originalCall := SessionAgentCall{
+		SessionID: newRebuildFixtureSession(t, coord, "r5-3-nonzero-timeout-probe"),
+		Prompt:    "hello",
+		CallOptions: &CallOptions{
+			TimeoutOptionsSet:        true,
+			TimeoutExtendsOnProgress: true,
+			TimeoutHardCap:           20 * time.Minute,
+		},
+	}
+
+	callData := ToSessionAgentCallData(originalCall)
+	raw, err := json.Marshal(callData)
+	require.NoError(t, err)
+	var decoded session.SessionAgentCallData
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+
+	require.NotNil(t, decoded.CallOptionsSpec)
+	assert.True(t, decoded.CallOptionsSpec.TimeoutOptionsSet)
+	assert.True(t, decoded.CallOptionsSpec.TimeoutExtendsOnProgress)
+	assert.Equal(t, 20*time.Minute, decoded.CallOptionsSpec.TimeoutHardCap)
+
+	rebuilt, err := coord.RebuildSessionAgentCall(t.Context(), "", decoded)
+	require.NoError(t, err)
+	require.NotNil(t, rebuilt.CallOptions)
+	assert.True(t, rebuilt.CallOptions.TimeoutOptionsSet)
+	assert.True(t, rebuilt.CallOptions.TimeoutExtendsOnProgress)
+	assert.Equal(t, 20*time.Minute, rebuilt.CallOptions.TimeoutHardCap)
+
+	sa := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
+	extends, hardCap := sa.watchdogTimeoutPolicyForCall(rebuilt.CallOptions)
+	assert.True(t, extends, "the rebuilt call's explicit extends flag must drive the resolver")
+	assert.Equal(t, 20*time.Minute, hardCap, "the rebuilt call's explicit hard cap must drive the resolver")
 }
 
 // TestRebuildSessionAgentCall_CallOptionsSpecAloneWithoutFolderScope pins

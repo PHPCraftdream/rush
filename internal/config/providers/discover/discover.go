@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
+	envresolve "github.com/PHPCraftdream/rush/internal/config/model/envresolve"
 )
 
 // httpClient is shared across all discovery and enrichment calls. It
@@ -42,8 +43,14 @@ func stripV1Suffix(baseURL string) string {
 // key, and extra headers via the provided Resolver. The path is joined
 // to the base URL with proper slash handling.
 func doRequest(ctx context.Context, client *http.Client, method, baseURL, path, apiKey string, extraHeaders map[string]string, resolver Resolver, body any) (*http.Response, error) {
-	resolvedBase, _ := resolver.ResolveValue(baseURL)
-	resolvedKey, _ := resolver.ResolveValue(apiKey)
+	resolvedBase, err := resolver.ResolveValue(baseURL)
+	if envresolve.AdmissionDenied(err) != nil {
+		return nil, err
+	}
+	resolvedKey, err := resolver.ResolveValue(apiKey)
+	if envresolve.AdmissionDenied(err) != nil {
+		return nil, err
+	}
 
 	url := strings.TrimRight(resolvedBase, "/") + "/" + strings.TrimLeft(path, "/")
 
@@ -57,7 +64,6 @@ func doRequest(ctx context.Context, client *http.Client, method, baseURL, path, 
 	}
 
 	var req *http.Request
-	var err error
 	if reqBody != nil {
 		req, err = http.NewRequestWithContext(ctx, method, url, reqBody)
 	} else {
@@ -75,6 +81,9 @@ func doRequest(ctx context.Context, client *http.Client, method, baseURL, path, 
 	}
 	for k, v := range extraHeaders {
 		resolved, err := resolver.ResolveValue(v)
+		if envresolve.AdmissionDenied(err) != nil {
+			return nil, err
+		}
 		if err != nil || resolved == "" {
 			continue
 		}
