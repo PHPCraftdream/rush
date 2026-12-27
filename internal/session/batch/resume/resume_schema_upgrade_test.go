@@ -310,9 +310,8 @@ func TestRouteMigrationUpgradeAndRepeatOpen(t *testing.T) {
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
 	var version int64
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
-	// ADOPT-A (#293) extends the enumeration: the newest applied migration
-	// is the additive adoption side-table install.
-	require.EqualValues(t, 20261217000002, version)
+	// The newest applied migration.
+	require.EqualValues(t, 20261227000001, version)
 	for _, table := range []string{"batch_questions", "batch_answers", "batch_question_routes", "batch_effect_decisions"} {
 		var count int64
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))
@@ -747,7 +746,7 @@ func TestAdoptSchemaUpgradePreservesAndFks(t *testing.T) {
 	require.NoError(t, err, "the pool open must migrate the ROUTE store forward to ADOPT")
 	var version int64
 	require.NoError(t, pooled.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
-	require.EqualValues(t, 20261217000002, version, "the newest applied migration is the additive LOCAL-Q profile install")
+	require.EqualValues(t, 20261227000001, version, "the newest applied migration")
 	require.Equal(t, before, dumpRows(t, pooled, []string{"sessions", "messages", "batch_nodes"}),
 		"preexisting rows must be byte-identical across the ADOPT upgrade")
 	foreignKeysEnabled(t, pooled)
@@ -844,7 +843,7 @@ func TestAdoptSchemaFreshEmpty(t *testing.T) {
 	defer func() { require.NoError(t, db.ReleaseConn(conn)) }()
 	var version int64
 	require.NoError(t, conn.QueryRowContext(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied=1`).Scan(&version))
-	require.EqualValues(t, 20261217000002, version, "fresh stores must be at the newest (LOCAL-Q) version")
+	require.EqualValues(t, 20261227000001, version, "fresh stores must be at the newest version")
 	for _, table := range []string{"batch_adoptions", "batch_adopt_park_cursors"} {
 		var count int64
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count))
