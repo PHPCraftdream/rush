@@ -122,6 +122,8 @@ func TestSettingsPasswordPreRunBoundedForPs(t *testing.T) {
 	root := NewRootCmd()
 	ps, _, err := root.Find([]string{"ps"})
 	require.NoError(t, err)
+	// The root's persistent flags reach the subcommand only once merged.
+	ps.InheritedFlags()
 	require.NoError(t, ps.Flags().Set("password", "pw"))
 
 	origCheck, origAudit, origBudget := psPasswordCheckFn, psDenialAuditFn, psPasswordCheckBudget
