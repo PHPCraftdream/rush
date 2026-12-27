@@ -580,7 +580,7 @@ func TestDispatcherCompetingPromotion(t *testing.T) {
 // identity), and the next promotion allocates a fresh execution id and
 // fence over the same accepted items with exactly one pump row.
 //
-// MUTATION: in dispatcher.go Promote change `fence := d.clock().UnixNano()`
+// MUTATION: in dispatcher.go Promote change `fence := d.nextFence()`
 // to `fence := int64(0)` -- every promotion allocates the same degenerate
 // fence, so the restarted execution never supersedes the stale lease
 // (sec.3.3) and this test fails on fence inequality.
