@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Added: schema and protocol groundwork for the planned durable web run queue (additive `web_queue_*` tables, wire command/event constants, and auth classification entries). The queue remains inactive — no queries, handlers, or behavior change in this step.
+
 - Fixed: Rush retains a short size-and-checksum summary of local CLI tool arguments and results larger than 256 KiB instead of keeping the full values for loop detection. Size alone never stops or retries the turn.
 
 - CLI models: the installed `/rush` guidance and the prompt of a CLI model no longer advise Rush-internal tools those models do not have.
