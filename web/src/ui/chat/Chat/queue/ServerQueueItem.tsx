@@ -5,7 +5,7 @@ import type { TReadonly } from "@react-carburetor/core";
 import { Lock, Pencil, Send, Trash2, Zap, PlusCircle } from "lucide-react";
 import { serverQueue } from "../../../../state/queue/live";
 import { busyCarburetor } from "../../../../state/status/busy";
-import type { QueueItem, QueueView } from "../../../../state/queue/queueClient";
+import type { QueueItem, QueueView } from "../../../../state/queue/client/queueClient";
 
 /** Props of one server-owned queued row. */
 interface IServerQueueItemProps {

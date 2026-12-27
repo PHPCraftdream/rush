@@ -1,4 +1,4 @@
-import { QUEUE_ROLLBACK } from "./rollback.ts";
+import { QUEUE_ROLLBACK } from "../rollback.ts";
 import { failOp } from "./failOp.ts";
 import { applyReceipt } from "./settle.ts";
 import type { Draft, Op } from "./settle.ts";

@@ -108,7 +108,7 @@ test("send-now / interrupt-and-send buttons only show while the session is busy"
 });
 
 // Mutation (one production TS line, must fail this test): in QueueClient's
-// queue_state handler (web/src/state/queue/queueClient.ts) delete the
+// queue_state handler (web/src/state/queue/client/queueClient.ts) delete the
 // snapshot items assignment (`state.items = ...`) -- after a reload the
 // drawer would come back empty instead of rendering the server's rows.
 test("§5.4 reloading the tab restores its queued row from the server snapshot", async ({ page }) => {
@@ -143,7 +143,7 @@ test("§5.4 reloading the tab restores its queued row from the server snapshot",
 });
 
 // Mutation (one production TS line, must fail this test): in QueueClient's
-// queue_state handler (web/src/state/queue/queueClient.ts) delete the
+// queue_state handler (web/src/state/queue/client/queueClient.ts) delete the
 // snapshot items assignment (`state.items = ...`) -- tab B would never
 // learn about tab A's enqueue and its drawer would stay empty.
 test("§5.4 two tabs share one server queue", async ({ page }) => {
@@ -666,7 +666,7 @@ test("§5.4 composer fold buttons disable without a served token and fold with o
 });
 
 // Mutation (one production TS line, must fail this test): in snapshots.ts
-// (web/src/state/queue/snapshots.ts) delete the canceled-items filter from
+// (web/src/state/queue/client/snapshots.ts) delete the canceled-items filter from
 // the page builder -- the backend keeps canceled rows IN items, so they
 // would reappear in the drawer after every refresh.
 test("§5.4 a removed row leaves the queue and hides as canceled history", async ({ page }) => {
@@ -691,7 +691,7 @@ test("§5.4 a removed row leaves the queue and hides as canceled history", async
 });
 
 // Mutation (one production TS line, must fail this test): in QueueClient's
-// fold (web/src/state/queue/queueClient.ts) send the combined op with an
+// fold (web/src/state/queue/client/queueClient.ts) send the combined op with an
 // empty itemRefs list -- the folded rows would never be consumed and would
 // stay in the queue beside the promoted draft.
 test("§5.4 an accepted interrupt fold folds its rows and the draft into one aggregate", async ({ page }) => {
@@ -810,7 +810,7 @@ test("§5.4 a frozen row locks its controls behind the freeze line", async ({ pa
 });
 
 // Mutation (one production TS line, must fail this test): in QueueClient's
-// onReceipt (web/src/state/queue/queueClient.ts) treat the "expired" outcome
+// onReceipt (web/src/state/queue/client/queueClient.ts) treat the "expired" outcome
 // as settled -- the release-restored inject would never surface its expired
 // refusal nor the recoverable draft intent.
 test("§5.4 an accepted composer inject reserves refs and intent, then expiry restores both", async ({ page }) => {

@@ -4,7 +4,7 @@
  * transcript shape; the base64 conversion happens only at the send edge.
  */
 
-import type { WireAttachment } from "../transcript/QueueCarburetor.ts";
+import type { WireAttachment } from "../../transcript/QueueCarburetor.ts";
 
 export type { WireAttachment };
 
