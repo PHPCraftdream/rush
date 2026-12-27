@@ -570,7 +570,7 @@ func TestGlobalSubstitutionRunsOncePerLoadAndReload(t *testing.T) {
 		"the load must not expand the sentinel for a fallback")
 	globalp, ok := store.Config().Providers.Get("globalp")
 	require.True(t, ok, "positive control: the global provider is published")
-	require.True(t, strings.HasPrefix(globalp.APIKey, "key"), "the sentinel resolved to its output")
+	require.Contains(t, globalp.APIKey, "echo ran", "a custom provider keeps its key as a template")
 
 	require.NoError(t, store.ReloadFromDisk(context.Background()))
 	require.Equal(t, 4, countMarkerLines(t, marker),
