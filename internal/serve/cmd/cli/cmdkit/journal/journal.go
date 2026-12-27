@@ -5,10 +5,12 @@
 package clijournal
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -127,10 +129,105 @@ func ensureAuditDirFunc() {
 
 // journalWrite installs the audit resolver and appends one record; every
 // writer goes through it so paths that skip the pre-run still journal.
+// While a ps journal run is active (standalone `rush ps` dispatched by
+// Execute) the record is handed to that invocation's ordered background
+// worker instead of being written on the caller's goroutine.
 func journalWrite(ev audit.Event) {
+	if r := psJournalRun.Load(); r != nil {
+		r.send(ev)
+		return
+	}
+	writeDirect(ev)
+}
+
+// writeDirect installs the audit resolver and appends the record on the
+// caller's goroutine (the historical behaviour).
+func writeDirect(ev audit.Event) {
 	ensureAuditDirFunc()
 	_ = audit.Write(ev)
 }
+
+// psJournalRun holds one invocation-local bounded journal run: a capacity-3
+// ordered queue drained by a single worker goroutine that exits when the
+// queue is closed.
+var psJournalRun atomic.Pointer[psJournalBoundedRun]
+
+type psJournalBoundedRun struct {
+	sendMu sync.Mutex
+	events chan audit.Event
+	done   chan struct{}
+	write  func(audit.Event)
+	closed bool
+}
+
+func (r *psJournalBoundedRun) send(ev audit.Event) {
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
+	if r.closed {
+		return
+	}
+	select {
+	case r.events <- ev:
+	default:
+	}
+}
+
+func (r *psJournalBoundedRun) closeRun() {
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
+	if r.closed {
+		return
+	}
+	r.closed = true
+	close(r.events)
+}
+
+// BeginPSJournal starts one bounded journal run.
+func BeginPSJournal() { beginPSJournal(writeDirect) }
+
+func beginPSJournal(write func(audit.Event)) {
+	r := &psJournalBoundedRun{events: make(chan audit.Event, 3), done: make(chan struct{}), write: write}
+	psJournalRun.Store(r)
+	go func() {
+		for ev := range r.events {
+			r.write(ev)
+		}
+		close(r.done)
+	}()
+}
+
+// FinishPSJournal closes the queue exactly once after the final event and
+// waits up to budget for the worker to drain. After a timeout it never
+// retries blocking I/O; the lost audit record only costs a bounded stderr
+// warning. Returns whether the drain was observed; a nil run returns true.
+func FinishPSJournal(budget time.Duration) bool {
+	r := psJournalRun.Swap(nil)
+	if r == nil {
+		return true
+	}
+	r.closeRun()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-r.done:
+		return true
+	case <-timer.C:
+		warned := make(chan struct{})
+		go func() {
+			defer close(warned)
+			fmt.Fprintln(os.Stderr, "rush ps: command journal flush timed out; audit end record skipped")
+		}()
+		select {
+		case <-warned:
+		case <-time.After(200 * time.Millisecond):
+		}
+		return false
+	}
+}
+
+// PSJournalFlushBudget bounds the exit-path wait for the bounded journal's
+// drain.
+const PSJournalFlushBudget = 750 * time.Millisecond
 
 // journalExecutionStarted marks Execute's entry time for fallback records.
 func JournalExecutionStarted() {
@@ -229,7 +326,10 @@ func JournalEndForPanic() {
 }
 
 // exitWithAudit is the single wrapper for explicit exits in the command
-// tree: it flushes the pending end record once, then exits.
+// tree: it flushes the pending end record once, then exits. Under an
+// active ps journal run the record is enqueued (non-blocking); the run is
+// always finished by Execute itself, so this path never re-blocks on the
+// audit sink and never flushes twice.
 func ExitWithAudit(code int) {
 	commandJournal.mu.Lock()
 	if !commandJournal.endWritten && !commandJournal.suppressed {
@@ -244,8 +344,9 @@ func ExitWithAudit(code int) {
 	exitFunc(code)
 }
 
-// journalWriteEndLocked writes the end record; callers hold the mutex.
-func journalWriteEndLocked(code int, errText string) {
+// journalEndEvent builds the command_end record; callers decide whether to
+// write it directly or enqueue it.
+func journalEndEvent(code int, errText string) audit.Event {
 	dur := int64(0)
 	if !commandJournal.startedAt.IsZero() {
 		dur = time.Since(commandJournal.startedAt).Milliseconds()
@@ -254,7 +355,12 @@ func journalWriteEndLocked(code int, errText string) {
 	if errText != "" {
 		ev["err"] = errText
 	}
-	journalWrite(ev)
+	return ev
+}
+
+// journalWriteEndLocked writes the end record; callers hold the mutex.
+func journalWriteEndLocked(code int, errText string) {
+	journalWrite(journalEndEvent(code, errText))
 	commandJournal.endWritten = true
 }
 
@@ -414,3 +520,7 @@ func ClassifyJournalFallback(rawArgs []string, runErr error) (path, kind, fixedE
 // JournalErrText is the error's first line, truncated to 200 runes (exported
 // wrapper; lane K1).
 func JournalErrText(err error) string { return journalErrText(err) }
+
+// JournalWrite routes one audit record through the journal writer (bounded
+// background queue under the ps-bounded mode, direct write otherwise).
+func JournalWrite(ev audit.Event) { journalWrite(ev) }

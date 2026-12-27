@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: `rush ps` gives heartbeat and settings reads a shared one-second budget per refresh. It keeps rows already read and reports omissions in text and JSON under one shared 3-second frame deadline, and the row cap applies only after visibility and model-filter eligibility, so eligible entries are preferred over hidden ones. Command journaling is best-effort if the audit log is slow.
+
 - Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
 
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
