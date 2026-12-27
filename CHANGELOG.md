@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: when a reload fails after the project consent record changed, Rush now publishes a global-only fallback built from standby inputs captured while the config was healthy: the revoked project's providers, hooks and MCP servers are dropped, no damaged or edited file is re-read, and every global command substitution still runs exactly as often as before.
+
 - Fixed: project MCP launches recheck project consent at launch time against the captured config, including mutations that would reveal a hidden `.mcp.json`, so a consent rejection takes effect before any substitutions or launch without waiting for a reload; global MCP servers are unaffected. Existing sessions are not killed.
 
 - Fixed: a CLI driver claim now promptly replays the wakes that were held for another session, instead of leaving them parked until the first heartbeat tick.
