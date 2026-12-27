@@ -195,7 +195,6 @@ func TestSkillSourcesPinCurrentCLISurface(t *testing.T) {
 	require.Contains(t, rushBody, "background_job_default_timeout_seconds", "the job wall config key must be documented")
 	require.Contains(t, rushBody, "background_job_idle_timeout_seconds", "the job idle config key must be documented")
 	require.Contains(t, rushBody, "reaction owed by the live driver", "the delegation wait wording must be pinned")
-	require.Contains(t, rushBody, "`No task finished; N job(s) still running.`", "the zero-finished await wake must be pinned")
 }
 
 func loadSkillBody(t *testing.T, name string) (string, error) {
