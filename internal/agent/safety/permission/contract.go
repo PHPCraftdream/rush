@@ -284,6 +284,15 @@ func (s *permissionService) GuardConfigWriteContext(ctx context.Context, session
 	return s.guardConfigWrite(ctx, sessionID, writeScoped, path, toolCallID, true)
 }
 
+// isConfigName reports whether the last element of path names a config file.
+func isConfigName(path string) bool {
+	switch strings.ToLower(filepath.Base(path)) {
+	case "rush.json", "rush.ktav", ".rush.json", ".rush.ktav", ".mcp.json":
+		return true
+	}
+	return false
+}
+
 func (s *permissionService) guardConfigWrite(ctx context.Context, sessionID string, writeScoped bool, path, toolCallID string, contextual bool) error {
 	if isVirtualDisk(ctx) {
 		target := filepathext.SmartJoin(s.workingDir, path)
@@ -298,10 +307,9 @@ func (s *permissionService) guardConfigWrite(ctx context.Context, sessionID stri
 	target, network := fsext.LinkTarget("", filepathext.SmartJoin(s.workingDir, path))
 	isConfig := false
 	if network {
-		switch strings.ToLower(filepath.Base(target)) {
-		case "rush.json", "rush.ktav", ".rush.json", ".rush.ktav", ".mcp.json":
-			isConfig = true
-		}
+		// The spelling counts too: a config file linked to another host stays
+		// the config file here.
+		isConfig = isConfigName(target) || isConfigName(path)
 	} else if s.configFile != nil {
 		isConfig = s.configFile(path)
 	}

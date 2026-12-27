@@ -217,15 +217,15 @@ func pathWithin(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// statFile is a test seam.
+var statFile = os.Stat
+
 func sameFilePath(a, b string) bool {
-	if fsext.IsNetworkPath(a) || fsext.IsNetworkPath(b) {
-		return false
-	}
-	ai, err := os.Stat(a)
+	ai, err := fsext.StatLocal(statFile, a)
 	if err != nil {
 		return false
 	}
-	bi, err := os.Stat(b)
+	bi, err := fsext.StatLocal(statFile, b)
 	return err == nil && os.SameFile(ai, bi)
 }
 

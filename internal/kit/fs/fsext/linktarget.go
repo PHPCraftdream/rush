@@ -21,6 +21,15 @@ func IsNetworkPath(path string) bool {
 	return !prefixed || strings.HasPrefix(strings.ToUpper(rest), `UNC`)
 }
 
+// StatLocal calls stat on path unless a link leads it to another host: opening
+// that would reach the network, so it reads as missing.
+func StatLocal(stat func(string) (os.FileInfo, error), path string) (os.FileInfo, error) {
+	if _, network := LinkTarget("", path); network {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: os.ErrNotExist}
+	}
+	return stat(path)
+}
+
 // LinkTarget follows every symlink and junction of path, the last element
 // included. A network target outside base is returned with network=true and is
 // never opened.

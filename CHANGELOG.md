@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: write scopes for a per-call virtual disk are compiled without touching the host file system, and the host git-tree guard is skipped for such runs.
+
+- Security: checking whether a write targets a config file no longer follows a link to another host before the write is authorized, and a config file linked to such a place stays protected under its own name.
+
 - Web: assistant thinking, intermediate text and summary edit drafts now reopen with their text and save status after remounts.
 
 - Fixed: final answers no longer wait for batch executions from other sessions.

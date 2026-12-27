@@ -699,5 +699,20 @@ func ResolveWriteScope(perms *config.Permissions, overrides RunOverrides, root s
 	if len(allow) == 0 && len(deny) == 0 {
 		return nil, nil
 	}
+	if tools.IsCustomDiskProvider(overrides.DiskProvider) {
+		// A per-call virtual disk: compile lexically so the scope never
+		// touches the host filesystem for a virtual root.
+		return writescope.CompileVirtual(root, allow, deny)
+	}
 	return writescope.Compile(root, allow, deny)
+}
+
+// NewGuardFor snapshots the host worktree unless the scope is virtual: a
+// lexical-only virtual scope never touches the host filesystem, so the
+// git-tree guard must not run for it.
+func NewGuardFor(ctx context.Context, scope *writescope.Scope, skipDir string) *writescope.Guard {
+	if scope != nil && scope.IsVirtual() {
+		return nil
+	}
+	return writescope.NewGuard(ctx, scope, skipDir)
 }

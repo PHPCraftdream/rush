@@ -6,6 +6,7 @@ package apprun
 import (
 	"testing"
 
+	"github.com/PHPCraftdream/rush/internal/agent/tools"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
@@ -75,4 +76,21 @@ func TestResolveWriteScope(t *testing.T) {
 	_, err = ResolveWriteScope(nil, RunOverrides{WriteDeny: []string{"a**b"}}, root)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "--write-deny")
+}
+
+// A per-call disk provider gets a lexical scope and no host git guard.
+func TestResolveWriteScopeForCustomDiskStaysOffTheHost(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	provider := struct{ tools.DiskProvider }{DiskProvider: tools.OSDisk()}
+
+	virtual, err := ResolveWriteScope(nil, RunOverrides{DiskProvider: provider, WriteScope: []string{"**"}}, root)
+	require.NoError(t, err)
+	require.True(t, virtual.IsVirtual())
+	require.Nil(t, NewGuardFor(t.Context(), virtual, ""))
+
+	host, err := ResolveWriteScope(nil, RunOverrides{WriteScope: []string{"**"}}, root)
+	require.NoError(t, err)
+	require.False(t, host.IsVirtual())
+	require.NotNil(t, NewGuardFor(t.Context(), host, ""))
 }

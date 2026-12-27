@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -135,6 +136,8 @@ type ConfigStore struct {
 	// systemConfigPathOverride is a white-box test seam for platforms such as
 	// Windows that have no native system config path.
 	systemConfigPathOverride string
+	// statFile is a test seam for the config-file guard; nil means os.Stat.
+	statFile func(string) (os.FileInfo, error)
 	// cliModels supplies the locally-available CLI model descriptors that
 	// configureProviders synthesizes the built-in local-cli provider from.
 	// It is the seam that keeps config free of imports on the agent
