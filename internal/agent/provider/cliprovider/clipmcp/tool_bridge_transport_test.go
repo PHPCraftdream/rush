@@ -108,6 +108,27 @@ func TestToolBridgeRejectsOversizedArguments(t *testing.T) {
 	require.Equal(t, int32(1), calls.Load())
 }
 
+// A body between the SDK's 4 MiB default and the bridge's cap is accepted.
+func TestBridgeAcceptsBodyAboveSDKDefault(t *testing.T) {
+	srv, err := newRushMCPServer(WithToolBridge(t.Context(), nil), nil, bridgeSchemaSessions{}, "session", t.TempDir(), "test-token", nil)
+	require.NoError(t, err)
+	t.Cleanup(srv.Stop)
+
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"bridge-cap-probe","version":"0.0.1"}}}`
+	body := initialize + strings.Repeat(" ", 5<<20)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.mcpURL(), strings.NewReader(body))
+	require.NoError(t, err)
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	_, err = io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, response.StatusCode)
+}
+
 // bridgeBodyLimit must cap every POST (declared or chunked) at the exact
 // boundary; NewRushMCPServer wires it around the whole auth handler.
 //
