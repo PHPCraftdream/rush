@@ -434,7 +434,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	mb := a.getMailbox(call.SessionID)
 	genID := mb.BeginGeneration(cancel)
 	agent := fantasy.NewAgent(
-		providerStreamModel{LanguageModel: a.consentGated(call.SessionID, smartModel).Model, stall: stall},
+		providerStreamModel{LanguageModel: a.ConsentGated(call.SessionID, smartModel).Model, stall: stall},
 		fantasy.WithSystemPrompt(systemPrompt),
 		fantasy.WithTools(agentTools...),
 		fantasy.WithUserAgent(userAgent),
