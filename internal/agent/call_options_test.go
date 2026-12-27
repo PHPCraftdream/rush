@@ -322,20 +322,18 @@ func TestRunWithCallOptions_ContextRoundTrip(t *testing.T) {
 // R3-6 regression test: the turn loop used to decide via an
 // (o.TimeoutExtendsOnProgress || o.TimeoutHardCap > 0) heuristic, so a
 // non-nil CallOptions with BOTH timeout fields zero — a deliberate "no
-// extension, no cap" policy — was indistinguishable from "unset" and fell
-// back to the sessionAgent's shared SetTimeoutOptions fields, potentially
-// another run's. Presence (TimeoutOptionsSet), not zero-ness, must decide.
+// extension, no cap" policy — was indistinguishable from "unset". Presence
+// (TimeoutOptionsSet), not zero-ness, must decide. There are no shared
+// sessionAgent timeout fields anymore, so the fallback for an unmarked
+// CallOptions is simply false/zero.
 func TestWatchdogTimeoutPolicyForCall_DeliberateZeroIsNotInheritance(t *testing.T) {
 	env := testEnv(t)
 	sa := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
-	// A DIFFERENT run's policy on the shared fields, deliberately
-	// non-zero so any fallback onto it is visible in the resolved values.
-	sa.SetTimeoutOptions(true, 30*time.Minute)
 
-	t.Run("deliberate zero does not inherit the shared policy", func(t *testing.T) {
+	t.Run("deliberate zero resolves to the false/zero policy", func(t *testing.T) {
 		extends, hardCap := sa.watchdogTimeoutPolicyForCall(&CallOptions{TimeoutOptionsSet: true})
-		assert.False(t, extends, "deliberate all-zero CallOptions must NOT inherit the shared extends flag")
-		assert.Zero(t, hardCap, "deliberate all-zero CallOptions must NOT inherit the shared hard cap")
+		assert.False(t, extends, "deliberate all-zero CallOptions is a real no-extension, no-cap policy")
+		assert.Zero(t, hardCap)
 	})
 
 	t.Run("explicit per-call values win", func(t *testing.T) {
@@ -348,30 +346,38 @@ func TestWatchdogTimeoutPolicyForCall_DeliberateZeroIsNotInheritance(t *testing.
 		assert.Equal(t, 5*time.Minute, hardCap)
 	})
 
-	t.Run("CallOptions without the bit inherits the shared policy", func(t *testing.T) {
-		extends, hardCap := sa.watchdogTimeoutPolicyForCall(&CallOptions{})
-		assert.True(t, extends, "timeout fields present but not marked set keep the legacy shared fallback")
-		assert.Equal(t, 30*time.Minute, hardCap)
+	t.Run("clear bit with nonzero fields still falls back", func(t *testing.T) {
+		// The TimeoutOptionsSet gate alone decides: nonzero values behind a
+		// cleared bit are ignored, not sniffed by zero-ness.
+		extends, hardCap := sa.watchdogTimeoutPolicyForCall(&CallOptions{
+			TimeoutOptionsSet:        false,
+			TimeoutExtendsOnProgress: true,
+			TimeoutHardCap:           5 * time.Minute,
+		})
+		assert.False(t, extends, "nonzero fields behind a cleared TimeoutOptionsSet bit must be ignored")
+		assert.Zero(t, hardCap, "nonzero fields behind a cleared TimeoutOptionsSet bit must be ignored")
 	})
 
-	t.Run("nil CallOptions inherits the shared policy", func(t *testing.T) {
+	t.Run("CallOptions without the bit falls back to false/zero", func(t *testing.T) {
+		extends, hardCap := sa.watchdogTimeoutPolicyForCall(&CallOptions{})
+		assert.False(t, extends, "unmarked CallOptions resolves the false/zero fallback")
+		assert.Zero(t, hardCap)
+	})
+
+	t.Run("nil CallOptions falls back to false/zero", func(t *testing.T) {
 		extends, hardCap := sa.watchdogTimeoutPolicyForCall(nil)
-		assert.True(t, extends, "legacy callers keep the shared SetTimeoutOptions fallback")
-		assert.Equal(t, 30*time.Minute, hardCap)
+		assert.False(t, extends, "legacy callers without CallOptions resolve the false/zero fallback")
+		assert.Zero(t, hardCap)
 	})
 }
 
 // TestWatchdogTimeoutPolicyForCall_ConcurrentCallsAreIsolated hammers the
 // race shape R3-6 closed: simultaneous calls with opposite timeout
-// policies resolve each from its OWN CallOptions while the shared fields
-// hold a third, non-zero policy — the deliberate-zero call must never
-// observe it. The shared fields are armed once up front and never
-// rewritten during the test (SetTimeoutOptions is unsynchronized legacy
-// state; the per-call READ path is what is under test here).
+// policies resolve each from its OWN CallOptions — the deliberate-zero
+// call must never observe the explicit call's values.
 func TestWatchdogTimeoutPolicyForCall_ConcurrentCallsAreIsolated(t *testing.T) {
 	env := testEnv(t)
 	sa := testSessionAgent(env, nil, nil, "test prompt").(*sessionAgent)
-	sa.SetTimeoutOptions(true, 30*time.Minute)
 
 	deliberateZero := &CallOptions{TimeoutOptionsSet: true}
 	explicit := &CallOptions{
@@ -387,8 +393,8 @@ func TestWatchdogTimeoutPolicyForCall_ConcurrentCallsAreIsolated(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			extends, hardCap := sa.watchdogTimeoutPolicyForCall(deliberateZero)
-			assert.False(t, extends, "deliberate-zero call must not inherit the shared extends flag")
-			assert.Zero(t, hardCap, "deliberate-zero call must not inherit the shared hard cap")
+			assert.False(t, extends, "deliberate-zero call must resolve false, not the explicit call's extends flag")
+			assert.Zero(t, hardCap, "deliberate-zero call must resolve zero, not the explicit call's hard cap")
 		}()
 		go func() {
 			defer wg.Done()

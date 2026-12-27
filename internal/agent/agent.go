@@ -387,14 +387,6 @@ type sessionAgent struct {
 	// in-memory streaming Parts to DB mid-step, bounding text loss on
 	// SIGTERM. Fork patch: batch 8.
 	checkpointInterval time.Duration
-	// timeoutExtendsOnProgress, when true, makes the stream watchdog
-	// extend its deadline every time streaming progress occurs.
-	// Fork patch: batch 8.
-	timeoutExtendsOnProgress bool
-	// timeoutHardCap is the maximum wall-clock time the watchdog will
-	// allow, even with continuous progress. 0 = no cap.
-	// Fork patch: batch 8.
-	timeoutHardCap time.Duration
 	// toolMaxDuration bounds the watchdog's tool-pause (never-freeze
 	// backstop). Past it the watchdog fires with a distinct "tool timeout"
 	// reason so the agent turn ends instead of hanging on a stuck tool.
@@ -535,8 +527,6 @@ func NewSessionAgent(
 		stopToolGrace:              opts.StopToolGrace,
 		lockOptions:                opts.LockOptions,
 		checkpointInterval:         opts.CheckpointInterval,
-		timeoutExtendsOnProgress:   opts.TimeoutExtendsOnProgress,
-		timeoutHardCap:             opts.TimeoutHardCap,
 		toolMaxDuration:            opts.ToolMaxDuration,
 		toolCleanupGrace:           opts.ToolCleanupGrace,
 		runAllowlists:              opts.RunAllowlists,
