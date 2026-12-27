@@ -4,6 +4,9 @@ import type { QueuedMessage } from "../../../../actions";
 import { connectionCarburetor } from "../../../../state/link/connection";
 import { QueuedMessageItem } from "./QueuedMessageItem";
 
+/** A queued message whose send failed. */
+const hasFailed = (item: TReadonly<QueuedMessage>) => item.failureState !== undefined;
+
 /** Props of the queue section. */
 interface IQueueSectionProps {
   items: TReadonly<QueuedMessage[]>;
@@ -38,7 +41,7 @@ export class QueueSection extends AntiHookComponent<IQueueSectionProps> {
   public render() {
     const { connected } = this.useCarburetor(connectionCarburetor);
     const showTabWarning =
-      !connected || this.props.items.some((item) => item.failureState !== undefined);
+      !connected || this.props.items.some(hasFailed);
     return (
       <div className="shrink-0 border-t border-surface bg-canvas">
         <div className="flex items-center gap-2 px-5 py-1.5">
