@@ -272,3 +272,27 @@ func TestWebExecutionCompactionContinuationSettlesOnce(t *testing.T) {
 	require.Len(t, settled, 1)
 	require.NoError(t, <-settled)
 }
+
+// TestInterruptAndCancelIfCurrentNeedsALiveCancel: a matching token confirms
+// only when a generation cancel was found and invoked.
+//
+// MUTATION: dropping `|| cancelFn == nil` confirms the unarmed generation.
+func TestInterruptAndCancelIfCurrentNeedsALiveCancel(t *testing.T) {
+	a := NewSessionAgent(SessionAgentOptions{}).(*sessionAgent)
+	call := SessionAgentCall{SessionID: "s1"}
+	replace := SessionAgentCall{SessionID: "s1", FromDurableQueue: true}
+	mb := a.getMailbox("s1")
+	owner, _ := mb.Submit(call, nil)
+	require.True(t, owner)
+
+	_, unarmed, owned, published := mb.CurrentCallStateWithToken()
+	require.True(t, owned && published)
+	require.False(t, a.InterruptAndCancelIfCurrent("s1", replace, unarmed), "nothing to cancel yet")
+
+	cancelled := false
+	mb.BeginGeneration(func() { cancelled = true })
+	mb.SetCurrentCall(call)
+	_, armed, _, _ := mb.CurrentCallStateWithToken()
+	require.True(t, a.InterruptAndCancelIfCurrent("s1", replace, armed))
+	require.True(t, cancelled)
+}
