@@ -371,16 +371,14 @@ func TestInjectConsumedButUnconfirmedSettlesUncertain(t *testing.T) {
 	require.Equal(t, "uncertain", interruptReceipt(t, conn, sessionID, "op-inj"))
 }
 
-// TestInjectDispatcherNeverPromotesIntentHold.
-// MUTATION: in inject.go injectSendMirror change the intent insert's state
-// by reusing web_queue.sql's ordinary InsertWebQueueItem (pending) instead
-// of intentReserveInsert — the intent becomes dispatchable work, the
-// dispatcher promotes it into a pump row, and the zero-pump-rows assertion
-// fails.
+// TestInjectDispatcherNeverPromotesIntentHold. The inject is draft-only: a
+// reserved ref ahead of the intent would stop the ready prefix by itself and
+// hide a runnable intent.
+// MUTATION: in priority_intent.go intentReserveInsert change `'leased'` to
+// `'pending'` - the dispatcher promotes the intent into a pump row.
 func TestInjectDispatcherNeverPromotesIntentHold(t *testing.T) {
 	s, _, dispatcher, conn, sessionID, _ := injectFixture(t)
-	itemID, revision := interruptSeedItem(t, s, conn, sessionID, "op-item", "queued work")
-	injectSend(t, s, conn, sessionID, "op-inj", []ItemRef{{ItemID: itemID, ExpectRevision: revision}}, "draft")
+	injectSend(t, s, conn, sessionID, "op-inj", nil, "draft")
 
 	_, promoted, err := dispatcher.Promote(t.Context(), sessionID)
 	require.NoError(t, err)
