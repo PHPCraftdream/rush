@@ -1,9 +1,11 @@
 package modelkit
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/config"
 )
@@ -53,15 +55,18 @@ func NewModelPairCacheKey(generation uint64, smart, fast config.SelectedModel) M
 type boundedModelPairCacheEntry struct {
 	pair     CachedModelPair
 	lastUsed uint64
+	version  uint64
 }
 
 // BoundedModelPairCache is an LRU cache. Its mutex only protects cache data;
 // model construction remains outside it so unrelated misses do not serialize.
 type BoundedModelPairCache struct {
-	mu       sync.Mutex
-	capacity int
-	clock    uint64
-	entries  map[ModelPairCacheKey]boundedModelPairCacheEntry
+	mu              sync.Mutex
+	capacity        int
+	clock           uint64
+	consentRevision uint64
+	consentSweeps   uint64
+	entries         map[ModelPairCacheKey]boundedModelPairCacheEntry
 }
 
 func NewBoundedModelPairCache(capacity int) *BoundedModelPairCache {
@@ -89,6 +94,10 @@ func (c *BoundedModelPairCache) Set(key ModelPairCacheKey, pair CachedModelPair)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.setLocked(key, pair)
+}
+
+func (c *BoundedModelPairCache) setLocked(key ModelPairCacheKey, pair CachedModelPair) {
 	c.clock++
 	if c.capacity <= 0 {
 		return
@@ -104,13 +113,80 @@ func (c *BoundedModelPairCache) Set(key ModelPairCacheKey, pair CachedModelPair)
 		}
 		delete(c.entries, oldestKey)
 	}
-	c.entries[key] = boundedModelPairCacheEntry{pair: pair, lastUsed: c.clock}
+	c.entries[key] = boundedModelPairCacheEntry{pair: pair, lastUsed: c.clock, version: c.clock}
+}
+
+// ConsentPublication checks only gated pairs, outside both cache locks. The
+// returned closure must be called under the coordinator's cache epoch lock.
+func (c *BoundedModelPairCache) ConsentPublication(ctx context.Context, key ModelPairCacheKey, pair CachedModelPair) func() {
+	smart, fast := PinnedConsentAdmission(pair.Smart.Model), PinnedConsentAdmission(pair.Fast.Model)
+	if smart == nil && fast == nil {
+		return func() { c.Set(key, pair) }
+	}
+	c.mu.Lock()
+	revision := c.consentRevision
+	c.mu.Unlock()
+	for _, admit := range []func(context.Context) error{smart, fast} {
+		if ctx.Err() != nil || (admit != nil && admit(ctx) != nil) {
+			return func() {}
+		}
+	}
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if ctx.Err() == nil && revision%2 == 0 && c.consentRevision == revision {
+			c.setLocked(key, pair)
+		}
+	}
 }
 
 func (c *BoundedModelPairCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = make(map[ModelPairCacheKey]boundedModelPairCacheEntry, c.capacity)
+}
+
+// PinnedConsentAdmission returns the actual model's captured gate, if any.
+func PinnedConsentAdmission(model fantasy.LanguageModel) func(context.Context) error {
+	if g, ok := model.(interface {
+		PinnedConsentAdmission() func(context.Context) error
+	}); ok {
+		return g.PinnedConsentAdmission()
+	}
+	return nil
+}
+
+// RetainWhere checks cached values without holding the cache lock across
+// admission I/O. Gated publications racing a sweep are fenced; global ones
+// can still publish, and a replacement is not removed.
+func (c *BoundedModelPairCache) RetainWhere(keep func(CachedModelPair) bool) {
+	c.mu.Lock()
+	if c.consentSweeps == 0 {
+		c.consentRevision++
+	}
+	c.consentSweeps++
+	snapshot := make(map[ModelPairCacheKey]boundedModelPairCacheEntry, len(c.entries))
+	for key, entry := range c.entries {
+		snapshot[key] = entry
+	}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.consentSweeps--
+		if c.consentSweeps == 0 {
+			c.consentRevision++
+		}
+		c.mu.Unlock()
+	}()
+	for key, entry := range snapshot {
+		if !keep(entry.pair) {
+			c.mu.Lock()
+			if current, ok := c.entries[key]; ok && current.version == entry.version {
+				delete(c.entries, key)
+			}
+			c.mu.Unlock()
+		}
+	}
 }
 
 func (c *BoundedModelPairCache) Len() int {

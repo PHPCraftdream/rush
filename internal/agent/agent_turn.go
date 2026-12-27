@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -156,13 +157,6 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	agentTools = toolwrap.WithFatalToolErrors(agentTools, fatalTools)
 	ctx = cliprovider.WithTurnTools(ctx, agentTools) // the bridge runs these very objects
 
-	agent := fantasy.NewAgent(
-		providerStreamModel{LanguageModel: smartModel.Model, stall: stall},
-		fantasy.WithSystemPrompt(systemPrompt),
-		fantasy.WithTools(agentTools...),
-		fantasy.WithUserAgent(userAgent),
-	)
-
 	// Bounded: see sessionPreambleMaxDurationDefault doc. No watchdog is
 	// running yet at this point in Run(), so an unbounded ctx here can hang
 	// the turn forever with zero diagnostics if the single DB writer
@@ -299,54 +293,30 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 		return nil, SessionAgentCall{}, false, fmt.Errorf("failed to get session messages: %w", err)
 	}
 
-	// Decide whether this turn owes the session a title. Exactly once per
-	// session: the persisted title IS the guard, so a session that already
-	// carries a real one never generates again (that is what makes the
-	// second, third, … user message a no-op here, and what stops a resumed
-	// or continued session from re-titling itself).
-	//
-	// len(msgs) == 0 is the "first user message of a NEW session" signal,
-	// and it is OR'd rather than AND'd with the title test on purpose: a
-	// brand-new session is born with a PLACEHOLDER name, not an empty one
-	// (the web's "New Session", `rush run`'s prompt truncation, the session
-	// id). Those are exactly the sessions that still need a generated
-	// title, so the first message must fire even though the column is
-	// non-empty.
-	//
-	// The two remaining clauses are the documented self-heal: title
-	// generation is best-effort, and a transient provider blip (z.ai
-	// overload, a token-limit truncation) on turn 1 used to doom the
-	// session to "Untitled Session" forever when it only ever fired at
-	// len(msgs)==0. Retrying while the title is still empty/default lets
-	// the next message recover it; it stops the moment a real title lands.
-	//
-	// Notice and auto-resume turns never owe a title: their prompt is a
-	// system-authored completion notice, not the user's first message, and
-	// titling a session off a notice would name it after the background
-	// job rather than the conversation. Both flags travel on the call (not
-	// the context) so they survive the mailbox and durable-queue handoffs.
+	// A title-generation failure on turn 1 (provider error, overload,
+	// token-limit truncation) used to doom the session to "Untitled Session"
+	// forever when it only fired at len(msgs)==0; retrying while the title is
+	// still empty/default lets the next message recover it, and it stops the
+	// moment a real title lands. Notice and auto-resume turns never owe a
+	// title (their prompt is a system-authored completion notice; titling off
+	// it would name the session after the background job). Both flags travel
+	// on the call (not the context) so they survive mailbox and durable-queue
+	// handoffs.
 	autoResumed, backgroundJobNotice := call.AutoResumed, call.BackgroundJobNotice
 	needsTitle := (len(msgs) == 0 ||
 		currentSession.Title == "" ||
 		currentSession.Title == DefaultSessionName) &&
 		!autoResumed && !backgroundJobNotice
 
-	// Add the user message to the session. Skip creation when the call
-	// references a message that already exists in the DB (interrupt-inject
-	// path: `rush sessions inject --interrupt` created the row before
-	// signalling this process). Creating it again would duplicate it in
-	// history — the referenced message is already the newest user message.
-	//
-	// Track user message creation status for task #339: errors AFTER this
-	// point (whether or not currentAssistant is set) should be wrapped in
-	// ErrCallAlreadyAttempted to prevent duplicate execution on retry.
-	// If call.ExistingMessageID is set, the user message already exists,
-	// so we're already in the "attempted" state.
-	// Phase-4 step 3 (doc sec.3.4's "empty prompt" rule): a Drain call that
-	// reaches here (call.IsDrain && anyWake, checked above) has an empty
-	// Prompt by construction (drainctl.NewDrainCall) -- it must NEVER get a
-	// createUserMessage call, which would persist an empty user-role row.
-	// Its reaction is purely to the notice(s) the turn-start pull already
+	// Skip creation when the call references an existing user row
+	// (interrupt-inject: `rush sessions inject --interrupt` created the row
+	// before signalling this process; a second row would duplicate history —
+	// the referenced row is already the newest user message). Task #339:
+	// errors AFTER this point wrap in ErrCallAlreadyAttempted to prevent
+	// duplicate execution on retry; an existing ExistingMessageID is already
+	// the "attempted" state. Phase-4 sec.3.4: a Drain call here has an empty
+	// Prompt by construction and must NEVER get a createUserMessage call —
+	// its reaction is purely the notice(s) the turn-start pull already
 	// spliced into msgs/history above.
 	userMessageCreated := call.ExistingMessageID != ""
 	if call.ExistingMessageID != "" && call.Recovery != nil {
@@ -356,8 +326,17 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	if call.RecoveryContinuation || call.BatchToolTailContinuation {
 		skipUserMessage = true
 	}
-	if call.ExistingMessageID == "" && !skipUserMessage {
-		createdMsg, err := a.createUserMessage(preambleCtx, call)
+	if call.ExistingMessageID == "" && !skipUserMessage { // branch 5: WebExecutionBegin = marker+row in ONE tx; error aborts pre-provider
+		createdMsg, err := message.Message{}, error(nil)
+		if call.WebExecutionBegin != nil {
+			id, werr := call.WebExecutionBegin(preambleCtx, call)
+			createdMsg, err = message.Message{ID: id}, werr
+			if werr == nil {
+				call.WebExecutionBegin = nil // the marker exists: continuations copy the call
+			}
+		} else {
+			createdMsg, err = a.createUserMessage(preambleCtx, call)
+		}
 		if err != nil {
 			preambleCancel()
 			if errors.Is(err, context.Canceled) {
@@ -367,14 +346,28 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 			}
 			return nil, SessionAgentCall{}, false, err
 		}
-		userMessageCreated = true
-		if call.Recovery != nil {
+		if userMessageCreated = true; call.Recovery != nil {
 			call.Recovery.MarkUser(createdMsg.ID)
 		}
 		if call.OnUserMessageCreated != nil {
 			call.OnUserMessageCreated(createdMsg.ID)
 		}
 	}
+	var failed error // the stream error, which a cancel handoff does not return
+	defer func() {   // branch 5: settle a marked web execution once, in its last turn
+		if call.WebExecutionDone == nil || call.WebExecutionBegin != nil {
+			return
+		}
+		if p := recover(); p != nil {
+			defer func() { panic(p) }()
+			call.WebExecutionDone(context.WithoutCancel(ctx), fmt.Errorf("turn panic: %v", p))
+			return
+		}
+		if hasNext && next.WebExecutionDone != nil && next.WebExecutionBegin == nil {
+			return // this execution continues in the next turn
+		}
+		call.WebExecutionDone(context.WithoutCancel(ctx), cmp.Or(resErr, failed))
+	}()
 	preambleCancel()
 
 	// Add the session to the context.
@@ -438,7 +431,14 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	// beginGeneration(runCancel) only for the brief preamble window this
 	// call closes; from here until the turn returns, THIS is the live
 	// cancel an interrupt must hit.
-	genID := a.getMailbox(call.SessionID).BeginGeneration(cancel)
+	mb := a.getMailbox(call.SessionID)
+	genID := mb.BeginGeneration(cancel)
+	agent := fantasy.NewAgent(
+		providerStreamModel{LanguageModel: a.ConsentGated(call.SessionID, smartModel).Model, stall: stall},
+		fantasy.WithSystemPrompt(systemPrompt),
+		fantasy.WithTools(agentTools...),
+		fantasy.WithUserAgent(userAgent),
+	)
 
 	// Launches the title-generation goroutine; joined later via
 	// titlegen.Joiner once the stream watchdog exists. See
@@ -627,6 +627,9 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	})
 
 	ts.toolInput = turnstep.NewToolInputGuard(a.config, smartModel.ModelCfg)
+	if call.WebExecutionDone != nil {
+		ts.toolInput.ForbidReissue()
+	}
 
 	// The peak-hours gate is pre-flight only (task #56): a window opening
 	// mid-turn never aborts a running stream.
@@ -749,6 +752,7 @@ func (a *sessionAgent) runTurn(ctx context.Context, call SessionAgentCall, lk *s
 	err = turnstep.NormalizeTurnError(err)
 	if err != nil {
 		ts.accountAbandonedStep()
+		failed = err
 		return ts.handleStreamFailure(result, err, userMessageCreated)
 	}
 

@@ -48,6 +48,15 @@ UPDATE web_queue_items
 SET revision = revision + 1, updated_at = ?
 WHERE session_id = ? AND id = ? AND revision = ? AND state IN ('failed', 'uncertain');
 
+-- name: PromoteWebQueueItemCAS :execrows
+-- Phase P freeze CAS (plan 2.2): one pending row joins the frozen prefix
+-- only at its expected revision. 0 rows aborts the whole prefix; the
+-- revision bump is what moves the session's queue revision so clients
+-- resnapshot and see the frozen state.
+UPDATE web_queue_items
+SET state = 'leased', execution_id = ?, attempt_fence = ?, revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND id = ? AND state = 'pending' AND revision = ?;
+
 -- name: SnapshotVersion :one
 -- Consistent-snapshot identity: max_seq is the snapshot epoch (changes
 -- only on admission), sum_revision the monotonic per-session revision

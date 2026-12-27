@@ -854,3 +854,24 @@ func coordinatorCLIAudience(ctx context.Context, c *coordinator, owner string) b
 func (h coordinatorBatchGlueHost) BatchCLIAudience(ctx context.Context, owner string) bool {
 	return coordinatorCLIAudience(ctx, h.coordinator, owner)
 }
+
+// ConsentRevokeController is the optional capability the App's consent watcher
+// uses after another process revokes the project's consent.
+type ConsentRevokeController interface {
+	// RevokeConsentEffects cancels stale consent-gated streams without latching
+	// shutdown and evicts stale provider pairs; global-only ones are left alone.
+	RevokeConsentEffects(context.Context)
+}
+
+var _ ConsentRevokeController = (*coordinator)(nil)
+
+// RevokeConsentEffects drains the current agent and every delegated driver,
+// then drops the stale cached pairs.
+func (c *coordinator) RevokeConsentEffects(ctx context.Context) {
+	for _, agent := range append([]SessionAgent{c.currentAgent}, c.DriverAgents()...) {
+		if drainer, ok := agent.(interface{ DrainLiveTurns(context.Context) }); ok && ctx.Err() == nil {
+			drainer.DrainLiveTurns(ctx)
+		}
+	}
+	newModelsComponent(c).inner.DropConsentStaleCacheContext(ctx)
+}

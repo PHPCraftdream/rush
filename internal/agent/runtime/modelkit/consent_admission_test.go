@@ -22,7 +22,9 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent/provider/nettransport"
+	"github.com/PHPCraftdream/rush/internal/agent/runtime/contract/agentcall"
 	"github.com/PHPCraftdream/rush/internal/config"
 	"github.com/stretchr/testify/require"
 )
@@ -323,4 +325,81 @@ func TestResolveProviderHTTPClientConfiguredTransportRedirectReusesConnection(t 
 	require.True(t, conns[1].Reused, "the redirect hop must reuse the keep-alive connection")
 	require.NotNil(t, conns[0].Conn)
 	require.Same(t, conns[0].Conn, conns[1].Conn, "both hops of the SAME client.Do ride the identical socket")
+}
+
+// Only the model state port is used by DropConsentStaleCache.
+type consentCacheHost struct {
+	Host
+	state ModelState
+}
+
+func (h consentCacheHost) ModelState() ModelState { return h.state }
+
+type consentCacheModel struct {
+	fantasy.LanguageModel
+	admit func(context.Context) error
+}
+
+func (m consentCacheModel) PinnedConsentAdmission() func(context.Context) error { return m.admit }
+
+// REVERT-CHECKS: classification by key or gate presence loses the global or
+// still-admitted entries. Ignoring the fast model leaves the stale entry.
+func TestDropConsentStaleCacheUsesPinnedModelValues(t *testing.T) {
+	cache := NewBoundedModelPairCache(8)
+	proj := config.SelectedModel{Provider: "proj", Model: "m"}
+	glob := config.SelectedModel{Provider: "glob", Model: "g"}
+	staleKey := NewModelPairCacheKey(1, glob, glob)
+	globalKey := NewModelPairCacheKey(1, proj, glob)
+	admittedKey := NewModelPairCacheKey(2, proj, glob)
+	var revoked atomic.Bool
+	stale := agentcall.Model{Model: consentCacheModel{admit: func(context.Context) error {
+		if revoked.Load() {
+			return &config.ProjectConsentError{WorkingDir: "stale-cache"}
+		}
+		return nil
+	}}}
+	admitted := agentcall.Model{Model: consentCacheModel{admit: func(context.Context) error { return nil }}}
+	cache.Set(staleKey, CachedModelPair{Fast: stale})
+	cache.Set(globalKey, CachedModelPair{})
+	cache.Set(admittedKey, CachedModelPair{Smart: admitted})
+
+	var mu sync.Mutex
+	var epoch uint64 = 1
+	var pairCache ModelPairCache = cache
+	host := consentCacheHost{state: ModelState{CacheMu: &mu, Epoch: &epoch, Cache: &pairCache}}
+	before := *host.ModelState().Epoch
+	ctx, cancel := context.WithCancel(t.Context())
+	cancelledKey := NewModelPairCacheKey(3, proj, glob)
+	cache.Set(cancelledKey, CachedModelPair{Smart: agentcall.Model{Model: consentCacheModel{admit: func(ctx context.Context) error {
+		cancel()
+		return ctx.Err()
+	}}}})
+	NewModelsComponent(host).DropConsentStaleCacheContext(ctx)
+	_, cancelledOK := cache.Get(cancelledKey)
+	require.True(t, cancelledOK, "a cancelled admission read is not a stale verdict")
+	revoked.Store(true)
+	NewModelsComponent(host).DropConsentStaleCache()
+	_, staleOK := cache.Get(staleKey)
+	_, globalOK := cache.Get(globalKey)
+	_, admittedOK := cache.Get(admittedKey)
+	require.False(t, staleOK, "stale pinned admission must evict the pair")
+	require.True(t, globalOK, "global-only pair must stay cached")
+	require.True(t, admittedOK, "still-admitted project pair must stay cached")
+	require.Equal(t, before, *host.ModelState().Epoch, "consent eviction must not fence global builds")
+}
+
+func TestConsentSweepFencesOnlyGatedPublications(t *testing.T) {
+	cache := NewBoundedModelPairCache(4)
+	projectKey := ModelPairCacheKey{generation: 1}
+	globalKey := ModelPairCacheKey{generation: 2}
+	gatedPair := CachedModelPair{Smart: agentcall.Model{Model: consentCacheModel{admit: func(context.Context) error { return nil }}}}
+	publishProject := cache.ConsentPublication(t.Context(), projectKey, gatedPair)
+	publishGlobal := cache.ConsentPublication(t.Context(), globalKey, CachedModelPair{})
+	cache.RetainWhere(func(CachedModelPair) bool { return true })
+	publishProject()
+	publishGlobal()
+	_, projectOK := cache.Get(projectKey)
+	_, globalOK := cache.Get(globalKey)
+	require.False(t, projectOK, "a gated publication must not cross a sweep")
+	require.True(t, globalOK, "a global publication can cross the same sweep")
 }

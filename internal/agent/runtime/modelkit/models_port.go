@@ -68,7 +68,7 @@ type ModelState struct {
 // (legacy-key handling and locking stay in the root implementation).
 type CacheOps interface {
 	GetCachedModelPair(key ModelPairCacheKey) (CachedModelPair, bool, uint64)
-	SetCachedModelPairIfCurrent(key ModelPairCacheKey, pair CachedModelPair, epoch uint64)
+	SetCachedModelPairIfCurrent(ctx context.Context, key ModelPairCacheKey, pair CachedModelPair, epoch uint64)
 	BuildCachedModelPair(ctx context.Context, cfg *config.Config, smartCfg, fastCfg config.SelectedModel) (Model, Model, error)
 }
 
@@ -257,8 +257,8 @@ func (h modelsHost) buildCachedModelPair(ctx context.Context, cfg *config.Config
 	return h.port.CacheOps().BuildCachedModelPair(ctx, cfg, smartCfg, fastCfg)
 }
 
-func (h modelsHost) setCachedModelPairIfCurrent(key ModelPairCacheKey, pair CachedModelPair, epoch uint64) {
-	h.port.CacheOps().SetCachedModelPairIfCurrent(key, pair, epoch)
+func (h modelsHost) setCachedModelPairIfCurrent(ctx context.Context, key ModelPairCacheKey, pair CachedModelPair, epoch uint64) {
+	h.port.CacheOps().SetCachedModelPairIfCurrent(ctx, key, pair, epoch)
 }
 
 func (h modelsHost) buildCredentialModel(ctx context.Context, cfg *config.Config, creds *CredentialSet, choice ModelChoice) (Model, config.ProviderConfig, error) {

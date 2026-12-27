@@ -15,6 +15,14 @@ import (
 func (p *RunQueuePump) DrainSessionNow(ctx context.Context, sessionID string) (DrainResult, error) {
 	ledger := newRowLedger()
 
+	// Branch 5: DrainSessionNow is the one alternative scanner that can
+	// lease a web row (the ordinary admission drain leases only rows
+	// enqueued by ordinary callers), so the dispatcher's piggyback —
+	// runtime reconcile then promotion — runs here too, before this loop
+	// can lease a possibly-stale web row. Failure handling belongs to the
+	// hook (logged and skipped, never fatal to the drain).
+	p.runScanHook(ctx)
+
 	// lastRowID names the run-queue row (by ID) that the ledger's most
 	// recent LOCAL failure describes, so the 'nothing pending' branch below
 	// can re-check that SPECIFIC row's current state before handing the

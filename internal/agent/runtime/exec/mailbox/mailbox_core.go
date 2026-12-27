@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"charm.land/fantasy"
@@ -116,6 +117,13 @@ type Generation struct {
 	Cancel context.CancelFunc
 }
 
+// ConsentRequest identifies one stream and its captured admission check.
+type ConsentRequest struct {
+	Generation uint64
+	Admit      func(context.Context) error
+	Cancel     context.CancelFunc
+}
+
 // pendingInject is one message queued via mailbox.Inject, stamped with the
 // generation id that was current at Submit time so DrainInjects (design §5)
 // can decide which turns are responsible for splicing it into
@@ -144,6 +152,10 @@ type Mailbox struct {
 	// current is the active generation's id+cancel, or the zero value when
 	// state != MbOwned. Interrupt/Cancel target THIS, never dispatcherCancel.
 	Current Generation
+
+	// ActiveConsentRequest is the actual in-flight turn stream, not a selected
+	// model slot. Read and replace it only under Mu.
+	ActiveConsentRequest *ConsentRequest
 
 	// CurrentCall is the immutable call being executed by the active
 	// generation. It is retained only for in-process control paths that must
@@ -307,6 +319,7 @@ func (mb *Mailbox) BeginGeneration(cancel context.CancelFunc) (genID uint64) {
 	mb.Mu.Lock()
 	defer mb.Mu.Unlock()
 	mb.Current.ID++
+	mb.ActiveConsentRequest = nil
 	mb.Current.Cancel = cancel
 	return mb.Current.ID
 }
@@ -403,6 +416,7 @@ func (mb *Mailbox) BeginCompact(cancel context.CancelFunc) (Epoch uint64, ok boo
 	mb.Epoch++
 	mb.DispatcherCancel = cancel
 	mb.Current.ID++
+	mb.ActiveConsentRequest = nil
 	mb.Current.Cancel = cancel
 	return mb.Epoch, true
 }
@@ -444,4 +458,74 @@ func (mb *Mailbox) RebindDispatcher(Epoch uint64, cancel context.CancelFunc) boo
 	mb.DispatcherCancel = cancel
 	mb.Current.Cancel = cancel
 	return true
+}
+
+// ConsentModel publishes each stream of a consent-gated model, while it is
+// consumed, on the generation current now, so a revoke sweep can cancel the
+// turn or compaction that runs it. A nil admit leaves the model as it is.
+func (mb *Mailbox) ConsentModel(model fantasy.LanguageModel, admit func(context.Context) error) fantasy.LanguageModel {
+	if admit == nil {
+		return model
+	}
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	return &consentModel{LanguageModel: model, mb: mb, generation: mb.Current.ID, admit: admit}
+}
+
+type consentModel struct {
+	fantasy.LanguageModel
+	mb         *Mailbox
+	generation uint64
+	admit      func(context.Context) error
+}
+
+func (m *consentModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	untrack := m.mb.trackConsent(m.generation, m.admit)
+	stream, err := m.LanguageModel.Stream(ctx, call)
+	if err != nil || stream == nil {
+		untrack()
+		return stream, err
+	}
+	return func(yield func(fantasy.StreamPart) bool) {
+		defer untrack()
+		stream(yield)
+	}, nil
+}
+
+// trackConsent publishes one stream of generation; a late request never
+// attaches to a replacement turn.
+func (mb *Mailbox) trackConsent(generation uint64, admit func(context.Context) error) func() {
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	req := &ConsentRequest{Generation: generation, Admit: admit, Cancel: mb.Current.Cancel}
+	if mb.Current.ID == generation && req.Cancel != nil {
+		mb.ActiveConsentRequest = req
+	}
+	return func() {
+		mb.Mu.Lock()
+		defer mb.Mu.Unlock()
+		if mb.ActiveConsentRequest == req {
+			mb.ActiveConsentRequest = nil
+		}
+	}
+}
+
+// CancelRevokedStream cancels the tracked stream's generation when its captured
+// admission now denies. It never cancels the dispatcher.
+func (mb *Mailbox) CancelRevokedStream(ctx context.Context) {
+	mb.Mu.Lock()
+	req := mb.ActiveConsentRequest
+	mb.Mu.Unlock()
+	if req == nil {
+		return
+	}
+	err := req.Admit(ctx) // outside Mu: it reads the consent record.
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	if ctx.Err() == nil && mb.ActiveConsentRequest == req && mb.Current.ID == req.Generation && mb.Current.Cancel != nil {
+		req.Cancel()
+	}
 }

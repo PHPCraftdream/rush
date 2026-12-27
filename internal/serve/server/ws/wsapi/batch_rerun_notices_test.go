@@ -9,10 +9,13 @@ package wsapi
 // coordinator (p630's cancellableHoldCoordinator).
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/PHPCraftdream/rush/internal/session"
+	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -77,4 +80,130 @@ VALUES (?, ?, ?, 1, 'done', ?, ?, NULL, ?, ?, ?) RETURNING id`,
 	require.NoError(t, f.a.DB().QueryRowContext(ctx,
 		`SELECT delivery FROM session_notices WHERE id = ?`, wfID).Scan(&delivery))
 	require.Equal(t, "void", delivery, "a wake_failed marker of the deleted branch is voided, not re-pended")
+}
+
+// The agent.Coordinator contract carries BatchRerunStopVoided; these test
+// doubles never reach the post-rerun stop, so the method is a no-op.
+
+func (*attachmentsLifecycleCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*blockingCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*cancellableHoldCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*compactingErrorCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*compactingSuccessCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*concurrentWriterFailureCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*earlyReturnCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*effortCaptureCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*fakeAlwaysBusyCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*fakeIsSessionBusyCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*handoffOnlyErrorCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*mailboxLikeCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*mockAgentCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*orderedHoldCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*postHandoffPanicCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+func (*promptThenErrorCoordinator) BatchRerunStopVoided(context.Context, string, []session.BatchRerunVoidedNode) {
+}
+
+// TestHandleRerunMessage_PromptRecreatedDespiteEarlierIdenticalPrompt
+// reproduces the review's exact scenario: history [U1 "continue", A1,
+// U2 "continue", A2], rerun U2, the replacement turn fails before
+// createUserMessage. An earlier identical "continue" must NOT suppress
+// the recreate.
+//
+// Revert-check: restore the text-scan promptExists condition and this
+// test fails with 1 user message instead of 2.
+func TestHandleRerunMessage_PromptRecreatedDespiteEarlierIdenticalPrompt(t *testing.T) {
+	// Cannot use t.Parallel() because newAttachmentsTestApp calls t.Setenv.
+	workingDir := t.TempDir()
+	dataDir := t.TempDir()
+	a := newAttachmentsTestApp(t, workingDir, dataDir)
+	sess, err := a.Sessions.Create(t.Context(), "test-644-prompt-collision")
+	require.NoError(t, err)
+	sessionID := sess.ID
+	ctx := t.Context()
+
+	for _, m := range []message.CreateMessageParams{
+		{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "continue"}}},
+		{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "first reply"}}},
+		{Role: message.User, Parts: []message.ContentPart{message.TextContent{Text: "continue"}}},
+		{Role: message.Assistant, Parts: []message.ContentPart{message.TextContent{Text: "second reply"}}},
+	} {
+		created, err := a.Messages.Create(ctx, sessionID, m)
+		require.NoError(t, err)
+		if m.Role == message.Assistant {
+			created.AddFinish(message.FinishReasonEndTurn, "", "")
+			require.NoError(t, a.Messages.Update(ctx, created))
+		}
+	}
+
+	msgs, err := a.Messages.List(ctx, sessionID)
+	require.NoError(t, err)
+	require.Len(t, msgs, 4)
+	targetID := msgs[2].ID // U2, the second "continue"
+
+	a.AgentCoordinator = &earlyReturnCoordinator{}
+
+	hub := newHub()
+	client := newClient(hub, nil)
+	client.ResizeSendChan(10)
+	payload, err := json.Marshal(RerunMessagePayload{SessionID: msgs[2].SessionID, MessageID: targetID})
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleRerunMessage(ctx, a, client, WSMessage{ID: "req-1", Type: CmdRerunMessage, Payload: payload})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("rerun handler never returned — something blocked unboundedly")
+	}
+
+	env := decodeReply(t, client)
+	require.Equal(t, EventError, env.Type)
+	require.Contains(t, env.Error, "model resolution failed")
+
+	msgs, err = a.Messages.List(ctx, sessionID)
+	require.NoError(t, err)
+	count := 0
+	for _, m := range msgs {
+		if m.Role == message.User && m.Content().Text == "continue" {
+			count++
+		}
+	}
+	require.Equal(t, 2, count,
+		"the rerun target's prompt must be recreated even when an earlier identical prompt survives the tail delete")
+	require.Len(t, msgs, 3,
+		"final transcript must be [U1, A1, recreated U] — A2 and the original U2 deleted")
 }

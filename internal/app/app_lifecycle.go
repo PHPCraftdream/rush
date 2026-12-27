@@ -388,6 +388,11 @@ func (app *App) cancelAgentsBeforeRelease(drained <-chan struct{}) bool {
 // path, where live writers' DB and in-memory handles are deliberately
 // LEFT OPEN (see the policy comment below).
 func (app *App) releaseResources(stillBusy bool) ShutdownResult {
+	// Stop the consent watcher first: Stop joins the poll loop and any
+	// running revoke action, so the release phase never races it.
+	if app.consentWatch != nil {
+		app.consentWatch.Stop()
+	}
 	var result ShutdownResult
 
 	// Stop the run queue pump (task #340 P0-3). This must complete before DB

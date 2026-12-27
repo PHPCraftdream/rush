@@ -2413,3 +2413,73 @@ invopop/jsonschema's discovery after pointer stripping. The method is instead
 promoted from a lock-free embedded `mapSchema` receiver, preserving value-type
 discovery and concurrent-map JSON representation. Retain the map-value schema
 regression when resolving upstream changes; a pointer-only alias fails it.
+
+### Web server-side queue: branch 5 execution wiring (2026-12-27)
+
+Branch 5 of `docs/plans/2026-12-26-web-server-queue-plan.md` wires real
+execution onto the branch-4 wire. Divergences to preserve on merges:
+
+- `internal/app/queuewire` (NEW package): the app-side wiring lives beside
+  `app.New` (which must not grow) — `queuewire.Wire` runs the plan-3.2
+  startup reconciliation BEFORE the wire capability is gated on, builds the
+  dispatcher with workspace scoping (`coresession.Owns` over the app's
+  workspace root/home flag, §2.2/§4.6) and valid `SessionAgentCallData`
+  call data (web origin, `WebTurnOptIn`, execution id as logical call id),
+  and returns the pump UNSTARTED with the dispatcher's scan hook installed.
+  There is deliberately no second ticker or scheduler and no package-level
+  mutable state: promotion piggybacks on the real pump's scan via the new
+  `RunQueuePumpConfig.ScanHook`, and admission kicks coalesce through
+  `RunQueuePump.Kick` (buffered channel, one extra scan per burst).
+- The pump coordinator adapter (`coordinatorAdapterImpl`) moved from
+  `app.go` into `queuewire.Adapter` (`NewAdapter(lazyCoord, finalize,
+  wired)`); construction semantics unchanged, including the P0-1 lazy
+  `AgentCoordinator` read. `app.go` only passes closures into
+  `queuewire.Params`.
+- Phase E in the adapter: a pump row whose id carries the `wqe_` web prefix
+  is a promoted web execution — the adapter materializes attachments and
+  rewrites the call's prompt/attachments BEFORE `RunSessionAgentCall` (so
+  the provider sees the real content), arms the RAM web-execution marker,
+  and `WebExecutionBegin` inserts the deterministic joined user row plus
+  the possibly-started marker in one transaction at the owned pre-provider
+  boundary (`queueplan.Executor.BeginExecution`; fence resolved from the
+  promoted items, CAS against the live lease owner). The outcome settles
+  via `call.WebExecutionDone` — fired exactly once per marked execution by
+  the turn (agent_turn.go), so a superseded/queued continuation never
+  double-reports — through `Executor.SettleExecution`, independent of the
+  generic pump ack:
+  `done` on success, `uncertain` for canceled/deadline turn endings
+  (settled on a bounded `context.WithoutCancel` so persistence survives the
+  dead turn context), `failed` otherwise; queued-not-executed, lease loss,
+  already-started rerun attempts and foreign-workspace refusals never
+  settle. Unwired apps FAIL CLOSED on web-prefixed rows.
+- Startup reconciliation gates the capability: when the plan-3.2 pass
+  cannot complete (failed session scan or any failed per-session
+  `Executor.Reconcile`), `Wired.gateOpen` stays closed — `App.QueueWired`
+  is false, so nothing new is admitted against unverified queue state,
+  while the pump/dispatcher still drain already-admitted items.
+- Runtime reconcile precedes EVERY promotion: the pump scan hook runs
+  `Executor.Reconcile` per owned session immediately before
+  `Dispatcher.Promote` and skips the promotion on error (a failed pass
+  retries on the next scan); the hook runs AFTER the pump's own expiry
+  cleanup, and the tick loop order is cleanup/scan then hook.
+- Per-app gate (replaces the branch-4 global flag and the interim env
+  opt-in as the production gate): the WS queue gate serves frames iff
+  `App.QueueWired` (execution path wired AND the startup/runtime
+  reconciliation has not failed). The dispatcher no longer gates on the
+  wire flag; `queueplan.SetWireEnabled` remains as the explicit test-only
+  override. Admission (enqueue/send/retry) fires the coalesced kick after
+  a committed mutation. §5.2 rollback lever today: unwire the app (the
+  flag/env do not gate; a dedicated deploy flag is a documented open
+  point).
+- Shared-store scoping: the scan hook filters tree-resident sessions out
+  of runtime reconciliation and promotion, and the Phase E adapter FAILS
+  CLOSED on an old durable web row whose session is tree-resident (this
+  wiring only admits shared-store sessions). `App.QueueSessionTreeResident(ctx,
+  sessionID)` reports residency via the supported routing accessor
+  (routed.Service.TreeResident seam); `app.New`'s pump wiring block moved
+  to `app_run.go` (`wireQueueExecution`) under the app.go size ratchet,
+  with the substantive wiring still in the queuewire subpackage.
+- `internal/app/app.go` must stay at or under its 878-line size: the
+  adapter and the queue wiring live in `internal/app/queuewire`; the
+  accessors are split between `app_accessors.go` (gate) and
+  `app_bridge.go` (kick + handle routing).
