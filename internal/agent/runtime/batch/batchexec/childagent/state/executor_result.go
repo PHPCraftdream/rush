@@ -64,10 +64,13 @@ const PSCRefreshTimeout = 5 * time.Second
 // facts wired): nothing to refresh. A refreshed failed initial keeps
 // failing: the facts' marker-aware refresh (refreshSubAgentCompletion)
 // checks reaction-failure markers FIRST, so a permanently failed reaction
-// settlement delivers its failure, never a stale success.
-func RefreshTurnResponse[P, I any](facts BatchChildReactionFacts, req RunRequest[P, I], response fantasy.ToolResponse, turnErr error) (fantasy.ToolResponse, bool) {
+// settlement delivers its failure, never a stale success. A typed cancelled
+// refresh (the child's newest finished assistant message ended on
+// FinishReasonCanceled) carries a cancelled declared outcome that overrides
+// the response's own error flag, with the partial text retained.
+func RefreshTurnResponse[P, I any](facts BatchChildReactionFacts, req RunRequest[P, I], response fantasy.ToolResponse, turnErr error) (fantasy.ToolResponse, jobbatch.Outcome, bool) {
 	if facts == nil || req.ChildSessionID == "" || req.NoChildSelected || turnErr != nil {
-		return response, false
+		return response, jobbatch.Outcome{}, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), PSCRefreshTimeout)
 	defer cancel()
@@ -76,10 +79,15 @@ func RefreshTurnResponse[P, I any](facts BatchChildReactionFacts, req RunRequest
 		Content: response.Content, IsError: response.IsError,
 	})
 	if !ok {
-		return response, false
+		return response, jobbatch.Outcome{}, false
 	}
 	// A refreshed outcome replaces the captured response entirely; the
 	// initial turn's task_outcome declaration is not carried over — the
 	// child's final turn supersedes it.
-	return fantasy.ToolResponse{Content: refreshed.Content, IsError: refreshed.IsError}, true
+	refreshedResponse := fantasy.ToolResponse{Content: refreshed.Content, IsError: refreshed.IsError}
+	if !refreshed.Cancelled {
+		return refreshedResponse, jobbatch.Outcome{}, true
+	}
+	refreshedResponse.IsError = false
+	return refreshedResponse, jobbatch.Outcome{State: jobbatch.StateCancelled, Summary: refreshed.Content}, true
 }
