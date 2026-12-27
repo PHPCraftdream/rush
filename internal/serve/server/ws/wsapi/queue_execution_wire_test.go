@@ -506,18 +506,22 @@ func TestQueueWireLegacyBusyMailboxHoldsWebQueueCount(t *testing.T) {
 				return
 			}
 			calls.Add(1)
+			// The web turn's history carries the legacy prompt: match it first.
 			switch {
+			case strings.Contains(string(body), "web after legacy"):
+				webSeen.Add(1)
 			case strings.Contains(string(body), "legacy hold please"):
 				legacySeen.Add(1)
 				legacyHitOnce.Do(func() { close(legacyHit) })
 				<-legacyRelease // cross-request gate: the legacy turn hangs here
-			case strings.Contains(string(body), "web after legacy"):
-				webSeen.Add(1)
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, queueExecSSEText("queued reply"))
 		}
 	})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(legacyRelease) }) }
+	t.Cleanup(release) // LIFO: a failed test must not leave the provider held.
 	tok := f.token(t, "exec5", []string{"read", "run", "admin"}, "auto", config.APITokenBinding{})
 	legacyConn := dialQueueWire(t, f, tok)
 	webConn := dialQueueWire(t, f, tok)
@@ -564,7 +568,7 @@ func TestQueueWireLegacyBusyMailboxHoldsWebQueueCount(t *testing.T) {
 
 	// Release: the legacy turn completes, the mailbox frees, and the web
 	// execution runs exactly once to done.
-	close(legacyRelease)
+	release()
 	settleDeadline := time.Now().Add(45 * time.Second)
 	for {
 		var settled int
