@@ -155,11 +155,17 @@ func signalStarted(ch chan struct{}) {
 	}
 }
 
-const stdioMCPHelperEnv = "RUSH_MCP_STDIO_HELPER"
+const (
+	stdioMCPHelperEnv    = "RUSH_MCP_STDIO_HELPER"
+	stdioLaunchMarkerEnv = "RUSH_MCP_STDIO_LAUNCH_MARKER"
+)
 
 func TestMCPStdioHelper(t *testing.T) {
 	if os.Getenv(stdioMCPHelperEnv) != "1" {
 		return
+	}
+	if p := os.Getenv(stdioLaunchMarkerEnv); p != "" {
+		require.NoError(t, os.WriteFile(p, nil, 0o600))
 	}
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "stdio-test-server"}, nil)
