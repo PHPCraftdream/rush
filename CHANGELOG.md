@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: when a reload fails after the project consent record changed, Rush now publishes a global-only fallback built from standby inputs captured while the config was healthy: the revoked project's providers, hooks and MCP servers are dropped, no damaged or edited file is re-read, and every global command substitution still runs exactly as often as before.
+
 - Fixed: project PreToolUse hooks recheck project consent at fire time against the captured config, so a consent rejection takes effect without waiting for a reload; global hooks are unaffected.
 
 - Fixed: approved project provider shells and ordinary provider requests recheck project consent against the captured config, so a consent rejection takes effect without waiting for a reload.

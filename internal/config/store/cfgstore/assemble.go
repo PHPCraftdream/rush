@@ -705,3 +705,93 @@ func ConfigureCandidate(
 	cfg.SetupAgents()
 	return nil
 }
+
+// PrepareGlobalBaseline lazily builds the healthy strict-config global
+// standby generation from the standby inputs captured while the store was
+// healthy (see globalBaselineInputs): a Config assembled from ONLY the
+// captured global documents (project origin can never taint it), with the
+// same floors, environment defaults and hook validation a full candidate
+// goes through. It re-reads nothing from disk: the captured bytes are the
+// input. previousLocked, when set, carries the previous generation's locked
+// policy sections conservatively.
+func PrepareGlobalBaseline(ctx context.Context, inputs *globalBaselineInputs) (*Config, error) {
+	if inputs == nil {
+		return nil, fmt.Errorf("no global standby inputs captured")
+	}
+	global, _, _ := docread.ConfigDocumentBytes(inputs.documents)
+
+	cfg, err := loadFromBytes(global)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load global standby config: %w", err)
+	}
+	// Empty data dir, never the merged project data directory: the standby
+	// is global-tier and owns no workspace.
+	setDefaults(cfg, inputs.workingDir, "")
+
+	// Only global external (.mcp.json) documents merge in; the rush side is
+	// the same global-only document list, so no project origin can leak.
+	docread.MergeExternalMCPServersFromDocuments(cfg, inputs.documents, inputs.external)
+
+	if err := cfg.ValidateHooks(); err != nil {
+		return nil, fmt.Errorf("invalid hook configuration: %w", err)
+	}
+	if err := cfgmerge.ApplyGlobalFloor(cfg, global, nil); err != nil {
+		return nil, fmt.Errorf("failed to apply global restrictions: %w", err)
+	}
+	applyEnvironmentDefaults(cfg, inputs.workingDir)
+
+	if inputs.previousLocked != nil {
+		cfg.Hooks = inputs.previousLocked.Hooks
+		cfg.Permissions = inputs.previousLocked.Permissions
+		cfg.Options.Network = inputs.previousLocked.Options.Network
+	}
+
+	// Configure with a NEW candidate carrying only Config and the same known
+	// providers (no catalog re-init): a fresh real resolver with ctx, an
+	// empty discovery scope, an unconditional no-op dropField
+	// and no admission screen — global origin needs none.
+	standby := &Candidate{Config: cfg, KnownProviders: inputs.knownProviders}
+	resolver := NewShellVariableResolver(inputs.env, WithContext(ctx))
+	err = ConfigureCandidate(ctx, standby, inputs.env, resolver, func(Scope, string) {}, inputs.cliModels, map[string]bool{}, nil, nil)
+	if err != nil && !errors.Is(err, provresolve.ErrNoProviders) {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// globalBaselineInputs are the standby inputs captured while the store was
+// healthy: already-read global document bytes, the candidate's known
+// providers, the environment and the previously accepted locked sections.
+// Building from them never re-reads a config file.
+type globalBaselineInputs struct {
+	documents, external []stableConfigDocument
+	knownProviders      []catwalk.Provider
+	cliModels           func() []catalog.LocalCLIModel
+	env                 env.Env
+	workingDir          string
+	previousLocked      *Config
+}
+
+// initialGlobalBaselineInputs captures the initial load's global-only inputs.
+func (s *ConfigStore) initialGlobalBaselineInputs(initial *InitialSnapshot) *globalBaselineInputs {
+	if !s.strict || initial == nil {
+		return nil
+	}
+	return s.captureGlobalBaselineInputs(initial.Documents, nil, initial.KnownProviders, env.New(), nil)
+}
+
+// captureGlobalBaselineInputs filters docs and external to global files only.
+func (s *ConfigStore) captureGlobalBaselineInputs(docs, external []stableConfigDocument, knownProviders []catwalk.Provider, baseEnv env.Env, previousLocked *Config) *globalBaselineInputs {
+	var globalDocs, globalExternal []stableConfigDocument
+	for _, document := range docs {
+		if document.Present && s.globalConfigFile(document.Path) {
+			globalDocs = append(globalDocs, document)
+		}
+	}
+	for _, document := range external {
+		if document.Present && s.globalConfigFile(document.Path) {
+			globalExternal = append(globalExternal, document)
+		}
+	}
+	return &globalBaselineInputs{documents: globalDocs, external: globalExternal, knownProviders: knownProviders, cliModels: s.cliModels, env: baseEnv, workingDir: s.workingDir, previousLocked: previousLocked}
+}

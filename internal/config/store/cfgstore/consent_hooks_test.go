@@ -58,6 +58,65 @@ func hooksFixtureProject(t *testing.T) consentProject {
 	return p
 }
 
+// Under a settings lock a runtime revoke with ZERO durable grants still
+// bumps the epoch and fences a live ephemeral admission pinned by the REAL
+// production Load (plan A.4-6): the project doc contributes only the
+// non-command "name" field of a global custom provider, so the published
+// Config pins ProviderAdmission on it with zero pending commands and zero
+// durable grants. No or wrong password leaves the record untouched so the
+// pinned gate still passes; the correct password returns zero removed yet
+// denies the gate. Mutation oracle: returning `removed > 0` from the
+// RevokeProjectCommands callback instead of always true makes the epoch
+// skip the zero-count write and this test fails.
+func TestRevokeZeroGrantsUnderLockFencesLiveEphemeralAdmission(t *testing.T) {
+	p := newConsentProject(t)
+	// newConsentProject seeds .mcp.json with a pending external MCP server;
+	// this test needs ZERO pending commands, so replace it with empty
+	// explicit servers (writeConsentJSON overwrites the whole document).
+	writeConsentJSON(t, filepath.Join(p.root, ".mcp.json"), map[string]any{
+		"mcpServers": map[string]any{},
+	})
+	// Healthy offline global custom provider, literal credentials: nothing
+	// pending; the project doc adds only the display "name" — enough for
+	// projectScopedProviders to tag "shared", not enough for consent.
+	writeConsentJSON(t, filepath.Join(filepath.Dir(p.root), "global-data", "rush.json"), map[string]any{
+		"providers": map[string]any{"shared": map[string]any{
+			"type":     "openai",
+			"api_key":  "literal-key",
+			"base_url": "https://example.invalid/v1",
+			"models":   []any{map[string]any{"id": "model", "name": "Model"}},
+		}},
+	})
+	writeConsentJSON(t, filepath.Join(p.root, "rush.json"), map[string]any{
+		"providers": map[string]any{"shared": map[string]any{"name": "Renamed by project"}},
+	})
+	require.Empty(t, p.pending(t), "a non-command provider field must ask for no consent")
+	lockSettings(t, filepath.Join(filepath.Dir(p.root), "global-data", "rush.json"), "pw")
+
+	store := p.load(t)
+	gate := store.Config().ProviderAdmission("shared")
+	require.NotNil(t, gate, "the production Load must pin the ephemeral admission on the project-touched provider")
+	require.NoError(t, gate(context.Background()), "positive control: the empty admitted artefact passes before any revoke")
+
+	_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.ErrorIs(t, err, config.ErrSettingsLocked)
+	require.NoError(t, gate(context.Background()), "denied revoke with no password must not fence")
+
+	config.SetProcessPassword("wrong")
+	_, err = config.RevokeProjectCommands(p.root, p.dataDir)
+	require.ErrorIs(t, err, config.ErrWrongPassword)
+	require.NoError(t, gate(context.Background()), "denied revoke with a wrong password must not fence")
+
+	config.SetProcessPassword("pw")
+	removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Zero(t, removed, "nothing was approved")
+	require.ErrorIs(t, gate(context.Background()), cfgstore.ErrConsentEpochChanged,
+		"the zero-grant revoke must fence the live ephemeral admission")
+	require.NotEmpty(t, ledgerEpochs(t, readConsentLedger(t, consentRecordPath(p))),
+		"the zero-grant revoke must still bump the epoch")
+}
+
 // The real Load pins the admission per entry: of the two EXACT-twin
 // entries (identical name/matcher/command/timeout) exactly the project one
 // is gated and the global twin stays exempt, as does the unrelated global
