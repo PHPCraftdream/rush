@@ -50,6 +50,10 @@ func TestWindowsStableReadReleasesFileBeforePathChecks(t *testing.T) {
 	replacement := filepath.Join(root, "next.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"old":true}`), 0o600))
 	require.NoError(t, os.WriteFile(replacement, []byte(`{"new":1234}`), 0o600))
+	// Same size and same time: only the file identity tells the two apart.
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, os.Chtimes(replacement, info.ModTime(), info.ModTime()))
 	var once sync.Once
 	var renameErr error
 	configTestHooks.Lock()
