@@ -871,3 +871,8 @@ func (a batchStopPort) RuntimeRunner() (batchcore.RunnerHandle, string) {
 	r, host, _ := batchRerunRuntime(a.c)
 	return r, host
 }
+
+// InstallWebInjectDrain arms sessionID's web-queue inject drain (plan 2.3b).
+func (a *sessionAgent) InstallWebInjectDrain(sessionID string, drain mailboxpkg.WebInjectDrain) {
+	a.getMailbox(sessionID).SetWebInjectDrain(drain)
+}

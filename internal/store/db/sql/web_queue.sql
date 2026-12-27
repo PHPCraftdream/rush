@@ -90,14 +90,17 @@ WHERE session_id = ?
 GROUP BY state;
 
 -- name: CountWebQueuePendingItems :one
--- Occupied pending slots (plan 4.1): pending rows, rows an interrupt holds
--- reserved (fence 0, they return on expiry), and a draft-only intent, which
--- becomes pending on confirm.
+-- Occupied pending slots (plan 4.1): pending rows, rows an interrupt or
+-- inject holds reserved (fence 0, they return on expiry), and a draft-only
+-- intent (interrupt or inject marker), which counts once: an interrupt
+-- intent becomes pending on confirm, an inject intent is consumed by the
+-- live turn (its slot frees on consume, conservatively held until then).
 SELECT COUNT(*) FROM web_queue_items AS i
 WHERE i.session_id = ? AND (i.state = 'pending'
     OR (i.state = 'leased' AND i.attempt_fence = 0)
     OR (i.state = 'leased' AND i.execution_id IS NULL
-        AND json_extract(i.payload_json, '$.webQueueInterrupt') IS NOT NULL
+        AND (json_extract(i.payload_json, '$.webQueueInterrupt') IS NOT NULL
+            OR json_extract(i.payload_json, '$.webQueueInject') IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM web_queue_items AS r
             WHERE r.session_id = i.session_id AND r.execution_id = i.id
                 AND r.state = 'leased')));
@@ -304,3 +307,104 @@ WHERE session_id = ? AND state = 'pending'
   AND json_extract(payload_json, '$.webQueuePriority') = 1
 ORDER BY seq ASC
 LIMIT 1;
+
+-- ---- Branch 7 (plan 2.3b): durable inject intents --------------------------
+-- The inject intent row IS the reserved aggregate web_queue_items row,
+-- inserted directly into the nonrunnable 'leased' hold (exactly the
+-- interrupt intent shape, but with the webQueueInject payload marker). The
+-- referenced items are reserved in the SAME transaction via the same
+-- pending -> leased freeze CAS as Phase P (plan 2.2), their reservation
+-- identity being the intent row's id with attempt_fence 0. There is NO
+-- signal: the real consumer's PrepareStep for the exact generation token
+-- transactionally consumes the intent (guarded write below) and folds the
+-- reserved refs; every non-consumed release restores the refs and drops the
+-- reservation (plan 2.3b step 1/3).
+
+-- name: ListWebQueuePendingInjectIntents :many
+-- Unconsumed inject intents of one session, oldest first: the drain reads
+-- them per PrepareStep; the exact-generation fence is decided by the caller
+-- against the issued token, never here.
+SELECT * FROM web_queue_items
+WHERE session_id = ? AND state = 'leased' AND execution_id IS NULL
+  AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInject') IS NOT NULL
+ORDER BY seq ASC;
+
+-- name: ConsumeWebQueueInjectIntent :execrows
+-- The fenced consume (plan 2.3b step 2): the intent takes the
+-- possibly-started EXECUTING marker in the same transaction as the
+-- transcript row insert. The payload (and its webQueueInject marker) is
+-- left UNTOUCHED here: the executing intent is still ambiguous (the model
+-- may or may not have been sent the spliced message), and reconciliation
+-- needs the marker's token to classify it (plan 2.3b step 3/4). Only
+-- ConfirmInject -- after the message was actually sent -- settles it done
+-- and strips the marker. 0 rows = the intent was already consumed or
+-- released: never consume twice.
+UPDATE web_queue_items
+SET state = 'executing', execution_outcome = 'executing',
+    revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND id = ?
+  AND state = 'leased' AND execution_id IS NULL AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInject') IS NOT NULL;
+
+-- name: ConfirmWebQueueInjectIntent :execrows
+-- The post-send confirmation (plan 2.3b step 2 tail): the executing inject
+-- intent settles done WITH its execution outcome and its payload rewritten
+-- WITHOUT the intent marker (history hygiene). 0 rows = the intent is not
+-- an executing inject intent anymore (already confirmed, or reconciled
+-- uncertain): never settle dispatch twice.
+UPDATE web_queue_items
+SET state = 'done', execution_outcome = 'done', payload_json = ?,
+    revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND id = ?
+  AND state = 'executing' AND execution_outcome = 'executing'
+  AND execution_id IS NULL AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInject') IS NOT NULL;
+
+-- name: ReleaseWebQueueInjectIntent :execrows
+-- A non-consumed release (plan 2.3b step 1/3: expired, generation gone):
+-- the intent leaves the hold as canceled history carrying the typed reason;
+-- the draft text and attachment descriptors stay in its payload, so the
+-- retained draft stays recoverable. 0 rows = already consumed or released.
+UPDATE web_queue_items
+SET state = 'canceled', last_error = ?, payload_json = ?, revision = revision + 1,
+    updated_at = ?
+WHERE session_id = ? AND id = ?
+  AND state = 'leased' AND execution_id IS NULL AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInject') IS NOT NULL;
+
+-- name: ListWebQueueInjectIntents :many
+-- Candidates for the inject reconciliation (plan 2.3b step 3/4): every
+-- unconsumed inject intent -- leased (never consumed) or executing
+-- (consumed, awaiting its post-send confirmation). There is NO deadline:
+-- liveness is decided per intent by the caller's RAM token predicate
+-- (live func), never by a clock. The read is advisory; the guarded write
+-- decides.
+SELECT * FROM web_queue_items
+WHERE session_id = ? AND execution_id IS NULL AND attempt_fence IS NULL
+  AND state IN ('leased', 'executing')
+  AND json_extract(payload_json, '$.webQueueInject') IS NOT NULL
+ORDER BY seq ASC;
+
+-- name: UncertainWebQueueInjectIntent :execrows
+-- The executing-intent abandonment (plan 2.3b step 4): the token is no
+-- longer live, so the post-send confirmation can never arrive -- the send
+-- outcome is unknown: the intent settles UNCERTAIN with the marker
+-- stripped (draft text and attachment descriptors retained for
+-- queue_retry), it never auto-replays. 0 rows = a racing confirm or a
+-- live drain already moved it.
+UPDATE web_queue_items
+SET state = 'uncertain', execution_outcome = 'uncertain', last_error = ?,
+    payload_json = ?, revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND id = ?
+  AND state = 'executing' AND execution_outcome = 'executing'
+  AND execution_id IS NULL AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInject') IS NOT NULL;
+
+-- name: SetWebQueueOpsOutcomeForInjectItem :execrows
+-- Receipt projection for ONE inject intent by id (plan 1.1): accepted moves
+-- to its consumed (dispatched) or released (expired) outcome. Only accepted
+-- receipts move -- a settled receipt is never rewritten.
+UPDATE web_queue_ops
+SET outcome = ?, settled_at = ?
+WHERE session_id = ? AND item_id = ? AND outcome = 'accepted';

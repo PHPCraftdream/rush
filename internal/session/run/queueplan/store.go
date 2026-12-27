@@ -138,6 +138,12 @@ type Payload struct {
 	// serialized token is the plan-2.3a opaque wire triple -- never the
 	// RAM Call pointer.
 	Interrupt *InterruptIntent `json:"webQueueInterrupt,omitempty"`
+	// Inject is the plan-2.3b inject intent marker while the inject intent
+	// sits in its nonrunnable reserved hold (branch 7); nil elsewhere (the
+	// marker leaves the payload at the fenced consume, so the retained
+	// history row reads as an ordinary fold). The serialized token is the
+	// plan-2.3a opaque wire triple -- never the RAM Call pointer.
+	Inject *InjectIntent `json:"webQueueInject,omitempty"`
 	// Priority marks a CONFIRMED intent (the marker swap at confirmation,
 	// branch 6): durable, survives restarts, and makes the item the
 	// dispatcher's oldest-priority-first admission (plan 2.3b step 4).
