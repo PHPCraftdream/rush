@@ -285,6 +285,7 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 	var providerErr *fantasy.ProviderError
 	var peakErr *usagepolicy.PeakHoursError
 	var awaitingErr *agentcall.AwaitingAnswerError
+	var admissionErr *modelkit.ProviderAdmissionError
 	const defaultTitle = "Provider Error"
 	// None of the branches below perform I/O — they only decide which
 	// AddFinish to record based on err/isWatchdogStall/etc. — so the
@@ -369,6 +370,13 @@ func (f *TurnFailureHandler) HandleStreamFailure(
 		// <terse text>" that drops the resume-time guidance entirely.
 		peakMsg, peakDetails := usagepolicy.PeakHoursStoppedFinishText(err)
 		(*f.Assistant).AddFinish(message.FinishReasonError, peakMsg, peakDetails)
+	} else if errors.As(err, &admissionErr) {
+		// Consent admission denial is TERMINAL (plan A.2-5/A.4-4): it
+		// must not be retried, unauthorized-refreshed, or merged into a
+		// provider-error classification — render its own finish part so
+		// the transcript names the revoked consent instead of a bare
+		// "Provider Error".
+		(*f.Assistant).AddFinish(message.FinishReasonError, "Stopped: provider consent revoked", admissionErr.Error())
 	} else if errors.As(err, &awaitingErr) {
 		// Same rationale as the peakErr branch above: without this,
 		// the generic `else` below would overwrite the question/options/

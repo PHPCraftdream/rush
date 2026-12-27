@@ -24,6 +24,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/config/domains/datadir"
 	"github.com/PHPCraftdream/rush/internal/config/io/cfgcommit"
 	"github.com/PHPCraftdream/rush/internal/config/io/docread"
+	envresolve "github.com/PHPCraftdream/rush/internal/config/model/envresolve"
 	"github.com/PHPCraftdream/rush/internal/config/store/settings"
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filelock"
 	"github.com/PHPCraftdream/rush/internal/kit/text/secretmask"
@@ -154,6 +155,25 @@ func (a *consentArtefact) publish(ctx context.Context, fn func() error) error {
 	return fn()
 }
 
+// consentAdmitTestHook, when set, runs at the top of every expansion-time
+// admission decision (the screen's admission closure, immediately before the
+// artefact comparison — OUTSIDE the removable check), so removing the
+// comparison still leaves the barrier firing while the sentinel expands.
+// Test seam only; production callers never set it.
+var consentAdmitTestHook func()
+
+// admit re-admits the captured artefact against the live record: the same
+// bounded cross-process lock and epoch+grants comparison as publish, with a
+// no-op callback, so an admission is serialized against the revoker exactly
+// like a commit. It never merges a stale artefact with a current epoch and
+// never re-stamps: any difference, and every lock or read failure, denies.
+func (a *consentArtefact) admit(ctx context.Context) error {
+	if a == nil {
+		return fmt.Errorf("no project consent record: %w", ErrConsentEpochChanged)
+	}
+	return a.publish(ctx, func() error { return nil })
+}
+
 // approvedCommands fails closed: an unreadable record approves nothing.
 func approvedCommands(workingDir string) map[string]struct{} {
 	approved := map[string]struct{}{}
@@ -260,11 +280,14 @@ func addApprovals(record *consentRecord, project string, keys []string) {
 	record.Projects[project] = slices.Compact(hashes)
 }
 
-// ConsentScreen removes unapproved commands from project documents.
+// ConsentScreen removes unapproved commands from project documents. strict
+// marks a screen that captured a consent artefact (startup screening and
+// strict reload holds); non-strict reload screens never gate expansions.
 type ConsentScreen struct {
 	hold       *substitutionHold
 	artefact   *consentArtefact
 	captureErr error
+	strict     bool
 }
 
 // NewConsentScreen returns nil when consent is not required.
@@ -293,7 +316,7 @@ func NewConsentScreen(workingDir string) *ConsentScreen {
 	}
 	hold := store.newSubstitutionHold(nil)
 	hold.seen = map[string]bool{}
-	return &ConsentScreen{hold: hold, artefact: artefact, captureErr: captureErr}
+	return &ConsentScreen{hold: hold, artefact: artefact, captureErr: captureErr, strict: true}
 }
 
 // Documents returns docs without the unapproved commands; nil-safe.
@@ -315,6 +338,82 @@ func (c *ConsentScreen) Document(path string, data []byte) []byte {
 		return data
 	}
 	return c.hold.document(path, data)
+}
+
+// AdmissionCheck returns the field-origin-aware expansion admission gate.
+// projectScoped carries the provider-level tags (provider ids with project
+// provenance, "" for project-tier options.network); projectFields carries
+// the per-provider FIELD tags (api_key/base_url/header.<k>) — a mixed id's
+// field that its project documents do not name is a global-inherited value
+// and stays exempt; only discover/composed values ("discovery") keep the
+// provider-level wildcard. Unscoped resolutions and global-only providers
+// are always exempt, whatever the consent epoch does. Gated scopes re-read
+// the consent record fresh under its file lock on every call and deny on any
+// difference, lock or read failure (fail closed), including a failed
+// capture; there is no zero-grant shortcut. Nil when the screen is nil or
+// non-strict. nil-safe.
+func (c *ConsentScreen) AdmissionCheck(projectScoped map[string]bool, projectFields map[string]map[string]bool) envresolve.AdmissionCheck {
+	if c == nil || !c.strict {
+		return nil
+	}
+	return func(ctx context.Context, scope envresolve.FieldScope) error {
+		if scope.Provider == "" {
+			if !projectScoped[""] {
+				return nil
+			}
+		} else {
+			if !projectScoped[scope.Provider] {
+				return nil
+			}
+			if set := projectFields[scope.Provider]; len(set) > 0 && !set[scope.Field] && scope.Field != "discovery" {
+				return nil
+			}
+		}
+		if c.artefact == nil {
+			if c.captureErr != nil {
+				return fmt.Errorf("read the project consent record: %w: %w", c.captureErr, ErrConsentEpochChanged)
+			}
+			return fmt.Errorf("no project consent record: %w", ErrConsentEpochChanged)
+		}
+		// Test seam: fires BEFORE the removable artefact comparison inside
+		// admit, so the A.4 oracle mutation (admit's publish call → nil)
+		// still barriers here and the zero-sentinel assertion then fails on
+		// the expansion itself.
+		if consentAdmitTestHook != nil {
+			consentAdmitTestHook()
+		}
+		return c.artefact.admit(ctx)
+	}
+}
+
+// ConsentResolverOption returns the shell-resolver option that installs the
+// screen's field-scoped admission check. The option travels through
+// RebaseShellResolverEnv (RUSH_ overlays) together with the expander and the
+// bound context; the per-field views (WithFieldScope) are rebuilt from the
+// rebased base at each call site, so a rebased resolver is never unguarded.
+// A nil or non-strict screen yields a no-op option.
+func ConsentResolverOption(screen *ConsentScreen, projectScoped map[string]bool, projectFields map[string]map[string]bool) envresolve.ShellResolverOption {
+	return envresolve.WithAdmissionCheck(screen.AdmissionCheck(projectScoped, projectFields))
+}
+
+// ProviderAdmission returns the pinned per-provider use-time admission gate
+// of the captured artefact, tagged terminal for tolerant callers via
+// envresolve.ErrAdmissionDenied. providerID may be "": the request worker
+// consumes that form for project-tier options.network. The concrete denial is
+// the consent error (ErrConsentEpochChanged / ProjectConsentError family) —
+// never a bare string comparison of resolver output, and never re-stamped
+// against the current snapshot. Nil when there is nothing to gate: a nil or
+// non-strict screen, or no captured artefact. nil-safe.
+func (c *ConsentScreen) ProviderAdmission() func(ctx context.Context, providerID string) error {
+	if c == nil || !c.strict {
+		return nil
+	}
+	return func(ctx context.Context, providerID string) error {
+		if err := c.artefact.admit(ctx); err != nil {
+			return fmt.Errorf("%w: provider %s: %w", envresolve.ErrAdmissionDenied, providerID, err)
+		}
+		return nil
+	}
 }
 
 // PendingProjectCommands lists the commands in docs that have no consent.

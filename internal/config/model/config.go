@@ -365,6 +365,26 @@ type Config struct {
 
 	Agents map[string]Agent `json:"-"`
 
+	// providerConsentGate is the pinned per-provider use-time consent
+	// admission of the candidate that produced this Config. It is installed
+	// only by the config store on strict, consent-gated candidates
+	// (SetProviderConsentGate) and closes over the consent artefact captured
+	// BEFORE assembly: every call re-reads the consent record under its file
+	// lock and compares it to that captured artefact — the gate is never
+	// re-stamped against the current snapshot. Unexported and func-typed, so
+	// it never round-trips through JSON.
+	providerConsentGate func(ctx context.Context, providerID string) error
+
+	// providerConsentProjects lists the provider ids that carry a
+	// project-tier contribution in the merged candidate: any provider key
+	// present in a non-global config document tags the whole merged provider
+	// object. The empty id "" means the candidate's options.network is
+	// project-tier (its proxy/DNS settings cascade into every provider
+	// client); ResponsesTransport provenance is per provider, never "".
+	// Only these providers (or the network) are gated; global-only providers
+	// keep working regardless of project consent (the global exemption).
+	providerConsentProjects map[string]bool
+
 	// endpointDroppedProviders records the custom-provider ids that the most
 	// recent configureProviders run dropped because their base_url was
 	// missing or resolved to empty (see NoteEndpointDroppedProvider below).
@@ -372,6 +392,91 @@ type Config struct {
 	// candidate that would silently drop a live provider; the initial Load
 	// keeps its historical warn-and-skip behaviour and ignores it.
 	endpointDroppedProviders map[string]struct{}
+}
+
+// SetProviderConsentGate installs the pinned use-time consent admission for
+// project-tier providers. Called only by the config store while building a
+// strict, consent-gated candidate; admission closes over the consent artefact
+// captured before assembly and is never re-stamped. A nil admission or a nil
+// projectScoped set clears the gate (non-strict stores, global-only
+// candidates).
+func (c *Config) SetProviderConsentGate(admission func(ctx context.Context, providerID string) error, projectScoped map[string]bool) {
+	if c == nil {
+		return
+	}
+	c.providerConsentGate = admission
+	c.providerConsentProjects = projectScoped
+}
+
+// ProviderAdmission returns the use-time consent admission gate for
+// providerID, or nil when there is nothing to gate: no strict consent store,
+// no captured gate, or a provider with no project-tier contribution (the
+// global exemption). A provider whose effective network includes any field
+// of project-tier options.network that it does not itself override (per
+// nettransport.ResolveNetworkConfig's independent field merge, honoring the
+// proxy "none" opt-out; ambiguous DNS denies conservatively) is tainted and
+// gated even when the id itself is global-only. The empty id "" gates the
+// project network itself. The returned gate is pinned to the artefact
+// captured when this Config's candidate was built; each call re-reads the
+// consent record fresh under its file lock and compares epoch AND grants
+// against that captured artefact. A denial wraps
+// envresolve.ErrAdmissionDenied and the concrete consent error
+// (ErrConsentEpochChanged / ProjectConsentError family), so callers can
+// treat it as terminal via errors.Is.
+func (c *Config) ProviderAdmission(providerID string) func(context.Context) error {
+	if c == nil || c.providerConsentGate == nil {
+		return nil
+	}
+	gate := func(ctx context.Context) error { return c.providerConsentGate(ctx, providerID) }
+	if providerID != "" && c.providerConsentProjects[""] {
+		if pc, ok := c.Providers.Get(providerID); ok && c.providerInheritsProjectNetwork(pc) {
+			return gate
+		}
+	}
+	if !c.providerConsentProjects[providerID] {
+		return nil
+	}
+	return gate
+}
+
+// providerInheritsProjectNetwork reports — field-independently, matching
+// nettransport.ResolveNetworkConfig's per-field merge — whether pc's
+// effective network includes a field of the project-tier options.network
+// that pc does not itself override. Proxy honors "none" (an explicit
+// provider proxy, none included, overrides); an unset provider DNS/DoH
+// field under a set project field denies conservatively (ambiguous DNS
+// precedence).
+func (c *Config) providerInheritsProjectNetwork(pc ProviderConfig) bool {
+	var project *NetworkConfig
+	if c.Options != nil {
+		project = c.Options.Network
+	}
+	if project == nil {
+		return false
+	}
+	if pc.Network == nil {
+		return true
+	}
+	if project.Proxy != "" && pc.Network.Proxy == "" {
+		return true
+	}
+	if project.DNSServer != "" && pc.Network.DNSServer == "" {
+		return true
+	}
+	if project.DoHURL != "" && pc.Network.DoHURL == "" {
+		return true
+	}
+	return false
+}
+
+// ProjectNetworkScoped reports — as an exact metadata claim, never a value
+// comparison — whether this Config carries project-tier options.network
+// provenance (the "" tag set by SetProviderConsentGate). The locked-reload
+// carry of options.network uses it to stamp the carried value with the
+// previous generation's provenance instead of laundering it through the
+// candidate documents.
+func (c *Config) ProjectNetworkScoped() bool {
+	return c != nil && c.providerConsentProjects[""]
 }
 
 // NoteEndpointDroppedProvider records that provider configuration dropped

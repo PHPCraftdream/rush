@@ -1,6 +1,7 @@
 package modelkit
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -376,8 +377,15 @@ func IsUnauthorized(err error) bool {
 // ResolveProviderHTTPClient builds the *http.Client this provider's
 // outbound connections should use, composing the resolved proxy/DNS/DoH
 // network config with the existing Options.Debug request/response
-// logging. Returns nil when NEITHER is configured, so callers fall back
-// to the provider SDK's own default client unchanged.
+// logging, and installs the provider consent admission gate (plan
+// A.2-5/A.4-4) at the terminal RoundTrip so every DISTINCT attempt —
+// initial request, explicit SDK retry, redirect hop, keep-alive reuse —
+// is freshly admitted (stdlib transport-internal replay inside one
+// RoundTrip is not separately admitted). Returns nil when NEITHER network policy NOR an
+// admission gate applies, so callers fall back to the provider SDK's
+// own default client unchanged (byte-identical to the pre-gate
+// behavior). The config-package WS live-policy path and the OAuth token
+// sources both resolve through here, so their clients are gated too.
 //
 // cfg MUST be the SAME pinned *config.Config snapshot the caller used to
 // resolve providerCfg (F6): this used to read the global network defaults
@@ -387,6 +395,14 @@ func IsUnauthorized(err error) bool {
 // mixed pairing that then persisted for the rest of the call. Threading
 // the caller's snapshot down makes both reads one atomic read.
 func ResolveProviderHTTPClient(cfg *config.Config, providerCfg config.ProviderConfig) (*http.Client, error) {
+	return ResolveProviderHTTPClientWithAdmission(cfg, providerCfg, ProviderAdmissionFromConfig(cfg, providerCfg.ID))
+}
+
+// ResolveProviderHTTPClientWithAdmission is ResolveProviderHTTPClient
+// with the admission gate injected (tests and callers that hold the
+// gate out-of-band). admit nil + no debug + no network config preserves
+// today's nil return exactly.
+func ResolveProviderHTTPClientWithAdmission(cfg *config.Config, providerCfg config.ProviderConfig, admit func(context.Context) error) (*http.Client, error) {
 	resolved := nettransport.ResolveNetworkConfig(cfg.Options.Network, providerCfg.Network)
 	networkClient, err := nettransport.BuildHTTPClient(resolved)
 	if err != nil {
@@ -396,12 +412,16 @@ func ResolveProviderHTTPClient(cfg *config.Config, providerCfg config.ProviderCo
 		// the original error so errors.Is/As classification is intact.
 		return nil, fmt.Errorf("provider %q: build network client: %w", providerCfg.ID, redactNetworkError(err))
 	}
-	if !cfg.Options.Debug {
+	if admit == nil && !cfg.Options.Debug {
 		return networkClient, nil
 	}
 	base := http.RoundTripper(http.DefaultTransport)
 	if networkClient != nil {
 		base = networkClient.Transport
+	}
+	base = nettransport.NewAdmissionRoundTripper(base, admit)
+	if !cfg.Options.Debug {
+		return &http.Client{Transport: base}, nil
 	}
 	return log.NewHTTPClientWithTransport(base), nil
 }

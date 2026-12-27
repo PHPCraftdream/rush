@@ -105,6 +105,10 @@ func (m *openCodeRetryModel) Generate(ctx context.Context, call fantasy.Call) (*
 			if retried, rerr := alt.Generate(ctx, call); rerr == nil {
 				m.learn(alt)
 				return retried, nil
+			} else if modelkit.IsProviderAdmissionDenied(rerr) {
+				// Terminal denial from the retry attempt propagates; it
+				// must not be masked by the original 400.
+				return nil, rerr
 			} else {
 				slog.Debug("OpenCode Responses retry failed; returning the original error", "provider", m.retry.providerID, "model", m.retry.modelID, "error", rerr)
 			}
@@ -121,7 +125,12 @@ func (m *openCodeRetryModel) Stream(ctx context.Context, call fantasy.Call) (fan
 	if err != nil {
 		// Nothing was returned, so nothing was delivered: still retryable.
 		if sr == nil && shouldRetryOpenCode(err, call.Prompt) {
-			if alt, ok := m.tryAlternate(ctx, call); ok {
+			alt, altErr := m.tryAlternate(ctx, call)
+			if altErr != nil {
+				// Terminal denial from the retry attempt propagates.
+				return nil, altErr
+			}
+			if alt != nil {
 				return alt, nil
 			}
 		}
@@ -144,7 +153,12 @@ func (m *openCodeRetryModel) peek(ctx context.Context, call fantasy.Call, sr fan
 			return
 		}
 		if first.Type == fantasy.StreamPartTypeError && shouldRetryOpenCode(first.Error, call.Prompt) {
-			if alt, ok := m.tryAlternate(ctx, call); ok {
+			alt, altErr := m.tryAlternate(ctx, call)
+			if altErr != nil {
+				// Terminal denial from the retry attempt replaces the
+				// original 400 as the stream's error part.
+				first = fantasy.StreamPart{Type: fantasy.StreamPartTypeError, Error: altErr}
+			} else if alt != nil {
 				alt(yield)
 				return
 			}
@@ -155,29 +169,53 @@ func (m *openCodeRetryModel) peek(ctx context.Context, call fantasy.Call, sr fan
 
 // tryAlternate starts the Responses stream and keeps it only when its FIRST
 // part is not an error; only then is the Responses model learned.
-func (m *openCodeRetryModel) tryAlternate(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, bool) {
+// tryAlternate returns (nil, nil) when the retry failed benignly (caller
+// relays the original response) and (nil, err) when the retry attempt hit
+// a TERMINAL error (a consent admission denial) that must replace the
+// original 400.
+func (m *openCodeRetryModel) tryAlternate(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
 	alt, err := m.alternateModel(ctx)
 	if err != nil {
+		if modelkit.IsProviderAdmissionDenied(err) {
+			return nil, err
+		}
+		// Non-consent alternate failure stays benign: the caller relays
+		// the original response/error.
 		slog.Debug("OpenCode Responses retry failed", "provider", m.retry.providerID, "model", m.retry.modelID, "error", err)
-		return nil, false
+		return nil, nil
 	}
 	asr, err := alt.Stream(ctx, call)
-	if err != nil || asr == nil {
+	if err != nil {
+		if modelkit.IsProviderAdmissionDenied(err) {
+			return nil, err
+		}
 		slog.Debug("OpenCode Responses retry failed", "provider", m.retry.providerID, "model", m.retry.modelID, "error", err)
-		return nil, false
+		return nil, nil
+	}
+	if asr == nil {
+		slog.Debug("OpenCode Responses retry failed", "provider", m.retry.providerID, "model", m.retry.modelID)
+		return nil, nil
 	}
 	next, stop := iter.Pull(iter.Seq[fantasy.StreamPart](asr))
 	first, ok := next()
-	if !ok || first.Type == fantasy.StreamPartTypeError {
+	if !ok {
 		stop()
 		slog.Debug("OpenCode Responses retry failed", "provider", m.retry.providerID, "model", m.retry.modelID)
-		return nil, false
+		return nil, nil
+	}
+	if first.Type == fantasy.StreamPartTypeError {
+		stop()
+		if modelkit.IsProviderAdmissionDenied(first.Error) {
+			return nil, first.Error
+		}
+		slog.Debug("OpenCode Responses retry failed", "provider", m.retry.providerID, "model", m.retry.modelID)
+		return nil, nil
 	}
 	m.learn(alt)
 	return func(yield func(fantasy.StreamPart) bool) {
 		defer stop()
 		relay(first, next, yield)
-	}, true
+	}, nil
 }
 
 func relay(first fantasy.StreamPart, next func() (fantasy.StreamPart, bool), yield func(fantasy.StreamPart) bool) {
@@ -220,6 +258,11 @@ func (m *openCodeRetryModel) learn(alt fantasy.LanguageModel) {
 // shouldRetryOpenCode is the trigger: HTTP 400, the signature in the response
 // BODY (never in headers), and a prompt that really carries a tool result.
 func shouldRetryOpenCode(err error, prompt fantasy.Prompt) bool {
+	// Consent admission denial is terminal: never retried on the
+	// alternate provider; the original error propagates unchanged.
+	if modelkit.IsProviderAdmissionDenied(err) {
+		return false
+	}
 	var providerErr *fantasy.ProviderError
 	if !errors.As(err, &providerErr) || providerErr.StatusCode != http.StatusBadRequest {
 		return false
