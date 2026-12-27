@@ -1,0 +1,275 @@
+package queueplan
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PHPCraftdream/rush/internal/store/db"
+)
+
+// wireEnabled ships OFF for branch 4: no client can opt in until branch 5
+// lands real execution, so nothing is admitted today and nothing is
+// promoted today -- the off state also guarantees no accepted item is left
+// that nothing will ever execute. Branch 5 flips it on.
+var wireEnabled atomic.Bool
+
+// WireEnabled reports whether the queue wire and dispatcher are activated.
+func WireEnabled() bool { return wireEnabled.Load() }
+
+// SetWireEnabled activates or deactivates the queue wire and dispatcher.
+func SetWireEnabled(on bool) { wireEnabled.Store(on) }
+
+// webExecutions records promoted web executions for the coordinator's
+// no-repeat gate (plan 2.2). RAM only, boot-scoped.
+var webExecutions sync.Map // execution id -> struct{}{}
+
+// MarkWebExecution records a promoted web execution for the coordinator's
+// no-repeat gate (plan 2.2). RAM only, boot-scoped.
+func MarkWebExecution(executionID string) {
+	webExecutions.Store(executionID, struct{}{})
+}
+
+// IsWebExecution reports whether rowID is a pump row this process promoted
+// from a web queue execution.
+func IsWebExecution(rowID string) bool {
+	_, ok := webExecutions.Load(rowID)
+	return ok
+}
+
+const (
+	executionIDPrefix = "wqe_"
+	promotionScanRows = 256
+)
+
+// Dispatcher promotes ready prefixes of web_queue_items into durable pump
+// rows (plan 2.2 Phase P). It is server-internal: it acts only on work
+// already authorized at admission and never issues WS frames.
+type Dispatcher struct {
+	store    *Store
+	handles  HandlesFunc
+	callData CallDataFunc
+	eachDB   EachDBFunc
+	clock    func() time.Time
+}
+
+// HandlesFunc resolves a session's own writer handle (shared store or
+// per-tree database). Call release once done.
+type HandlesFunc func(ctx context.Context, sessionID string) (*sql.DB, func(), error)
+
+// CallDataFunc authors the pump row's call_data for one execution: the
+// joined prompt text of the frozen prefix. Branch 5's execution layer owns
+// attachment materialization; Phase P persists text only.
+type CallDataFunc func(executionID, sessionID, joined string) (string, error)
+
+// EachDBFunc yields the shared store writer and then every readable tree
+// writer, one at a time.
+type EachDBFunc func(ctx context.Context, f func(h *sql.DB) error) error
+
+// NewDispatcher builds a Dispatcher. Nil callData falls back to the plain
+// joined text; nil clock falls back to time.Now.
+func NewDispatcher(store *Store, handles HandlesFunc, callData CallDataFunc, eachDB EachDBFunc) *Dispatcher {
+	return &Dispatcher{store: store, handles: handles, callData: callData, eachDB: eachDB, clock: time.Now}
+}
+
+// Promotion is one committed Phase P freeze.
+type Promotion struct {
+	SessionID    string
+	ExecutionID  string
+	AttemptFence int64
+	ItemIDs      []string
+	Joined       string
+}
+
+// Promote freezes the ready prefix of one session into one execution
+// (plan 2.2 Phase P): all-or-nothing pending->leased CAS across the prefix,
+// a fresh execution id and attempt fence allocated once in this
+// transaction, and the pump row inserted with the execution id as its
+// idempotency key. No transcript row and no possibly-started marker here.
+// promoted=false means nothing was eligible. A mid-CAS conflict aborts the
+// whole transaction and returns the refusal; the next scan recomputes the
+// prefix from committed state.
+func (d *Dispatcher) Promote(ctx context.Context, sessionID string) (Promotion, bool, error) {
+	// Belt-and-braces: the hook gates too, but Promote itself must stay
+	// inert while the wire is off.
+	if !WireEnabled() {
+		return Promotion{}, false, nil
+	}
+	h, release, err := d.handles(ctx, sessionID)
+	if err != nil {
+		return Promotion{}, false, fmt.Errorf("queue dispatch handles: %w", err)
+	}
+	defer release()
+
+	tx, err := h.BeginTx(ctx, nil)
+	if err != nil {
+		return Promotion{}, false, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	q := db.New(tx)
+
+	// Ready prefix: pending rows in seq order; a leased/executing row stops
+	// the scan -- the prefix shortens at that item and the rest stay pending
+	// (plan 2.2); failed/uncertain/canceled rows are skipped, eligible rows
+	// only (plan 4.3/8). The scan pages through every actionable row, so a
+	// backlog of terminal rows never strands a pending item behind it.
+	var prefix []db.WebQueueItem
+	after := int64(0)
+	for {
+		rows, err := q.ListWebQueueActionablePage(ctx, db.ListWebQueueActionablePageParams{
+			SessionID: sessionID,
+			AfterSeq:  after,
+			RowLimit:  promotionScanRows,
+		})
+		if err != nil {
+			return Promotion{}, false, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+		stopped := false
+	page:
+		for _, row := range rows {
+			switch row.State {
+			case StatePending:
+				prefix = append(prefix, row)
+			case StateLeased, StateExecuting:
+				stopped = true
+				break page
+			}
+		}
+		if stopped || len(rows) < promotionScanRows {
+			break
+		}
+		after = rows[len(rows)-1].Seq
+	}
+	if len(prefix) == 0 {
+		return Promotion{}, false, nil
+	}
+
+	executionID := executionIDPrefix + uuid.NewString()
+	fence := d.clock().UnixNano()
+	now := d.clock().Unix()
+
+	// Join the payload text; callData is built BEFORE any write so a
+	// callData error aborts before the CAS loop.
+	contents := make([]string, 0, len(prefix))
+	for _, item := range prefix {
+		payload, err := unmarshalPayload(item.PayloadJson)
+		if err != nil {
+			return Promotion{}, false, fmt.Errorf("queue item %s: %w", item.ID, err)
+		}
+		contents = append(contents, payload.Content)
+	}
+	joined := strings.Join(contents, "\n\n")
+	callData := joined
+	if d.callData != nil {
+		callData, err = d.callData(executionID, sessionID, joined)
+		if err != nil {
+			return Promotion{}, false, fmt.Errorf("queue dispatch call data: %w", err)
+		}
+	}
+
+	ids := make([]string, 0, len(prefix))
+	for _, item := range prefix {
+		n, err := q.PromoteWebQueueItemCAS(ctx, db.PromoteWebQueueItemCASParams{
+			ExecutionID:  sql.NullString{String: executionID, Valid: true},
+			AttemptFence: sql.NullInt64{Int64: fence, Valid: true},
+			UpdatedAt:    now,
+			SessionID:    sessionID,
+			ID:           item.ID,
+			Revision:     item.Revision,
+		})
+		if err != nil {
+			return Promotion{}, false, err
+		}
+		if n == 0 {
+			// The plan's abort-and-rescan: the next pass recomputes the
+			// prefix from committed state.
+			return Promotion{}, false, refuse(RefusalConflict, ReasonRevisionMismatch, item.ID, item.Revision)
+		}
+		ids = append(ids, item.ID)
+	}
+
+	// The legacy pump already scans every pending session_run_queue row,
+	// which is exactly why the whole dispatcher is flag-gated off until
+	// branch 5's execution layer owns web rows.
+	if _, err := q.EnqueueRunQueueEntry(ctx, db.EnqueueRunQueueEntryParams{
+		ID:        executionID,
+		SessionID: sessionID,
+		CallData:  callData,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		if isNoRows(err) {
+			return Promotion{}, false, fmt.Errorf("queue dispatch: pump row already exists: %w", err)
+		}
+		return Promotion{}, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Promotion{}, false, fmt.Errorf("commit: %w", err)
+	}
+	MarkWebExecution(executionID)
+	return Promotion{
+		SessionID:    sessionID,
+		ExecutionID:  executionID,
+		AttemptFence: fence,
+		ItemIDs:      ids,
+		Joined:       joined,
+	}, true, nil
+}
+
+// PumpScanHook is the dispatcher's piggyback on the run-queue pump's
+// periodic scan (plan 2.2, decision 6 in section 7): one pass over the
+// shared store and every readable tree, promoting each session's ready
+// prefix. Failures are logged and skipped, never fatal.
+func (d *Dispatcher) PumpScanHook(ctx context.Context) {
+	if !WireEnabled() {
+		return
+	}
+	if d.handles == nil || d.eachDB == nil {
+		slog.Debug("Web queue dispatcher is not wired")
+		return
+	}
+	_ = d.eachDB(ctx, func(h *sql.DB) error {
+		sessions, err := distinctPendingWebQueueSessions(ctx, h)
+		if err != nil {
+			slog.Warn("Web queue session scan failed", "error", err)
+			return nil
+		}
+		for _, id := range sessions {
+			if _, _, err := d.Promote(ctx, id); err != nil {
+				slog.Warn("Web queue promotion failed", "session_id", id, "error", err)
+			}
+		}
+		return nil
+	})
+}
+
+// distinctPendingWebQueueSessions lists the sessions with pending items in
+// one database.
+func distinctPendingWebQueueSessions(ctx context.Context, h *sql.DB) ([]string, error) {
+	// Raw SQL: the generated query file is frozen.
+	rows, err := h.QueryContext(ctx, `SELECT DISTINCT session_id FROM web_queue_items WHERE state = 'pending'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

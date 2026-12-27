@@ -556,6 +556,40 @@ func (q *Queries) NextWebQueueItemSeq(ctx context.Context, sessionID string) (in
 	return column_1, err
 }
 
+const promoteWebQueueItemCAS = `-- name: PromoteWebQueueItemCAS :execrows
+UPDATE web_queue_items
+SET state = 'leased', execution_id = ?, attempt_fence = ?, revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND id = ? AND state = 'pending' AND revision = ?
+`
+
+type PromoteWebQueueItemCASParams struct {
+	ExecutionID  sql.NullString `json:"execution_id"`
+	AttemptFence sql.NullInt64  `json:"attempt_fence"`
+	UpdatedAt    int64          `json:"updated_at"`
+	SessionID    string         `json:"session_id"`
+	ID           string         `json:"id"`
+	Revision     int64          `json:"revision"`
+}
+
+// Phase P freeze CAS (plan 2.2): one pending row joins the frozen prefix
+// only at its expected revision. 0 rows aborts the whole prefix; the
+// revision bump is what moves the session's queue revision so clients
+// resnapshot and see the frozen state.
+func (q *Queries) PromoteWebQueueItemCAS(ctx context.Context, arg PromoteWebQueueItemCASParams) (int64, error) {
+	result, err := q.exec(ctx, q.promoteWebQueueItemCASStmt, promoteWebQueueItemCAS,
+		arg.ExecutionID,
+		arg.AttemptFence,
+		arg.UpdatedAt,
+		arg.SessionID,
+		arg.ID,
+		arg.Revision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const snapshotVersion = `-- name: SnapshotVersion :one
 SELECT CAST(COALESCE(MAX(seq), 0) AS INTEGER) AS max_seq,
        CAST(COALESCE(SUM(revision), 0) AS INTEGER) AS sum_revision

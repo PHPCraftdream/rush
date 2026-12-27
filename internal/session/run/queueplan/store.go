@@ -23,6 +23,7 @@ const (
 	OpEdit    OpKind = "queue_edit"
 	OpRemove  OpKind = "queue_remove"
 	OpRetry   OpKind = "queue_retry"
+	OpSend    OpKind = "queue_send"
 )
 
 // Item states (web_queue_items.state vocabulary).
@@ -78,6 +79,8 @@ const (
 	ReasonNotEditable      = "not_editable"      // row is past the pending-edit line (sec.3.3)
 	ReasonNotRemovable     = "not_removable"     // row is done or already canceled (sec.3.3)
 	ReasonSessionNotFound  = "session_not_found" // the session row is gone (sec.4.5)
+	ReasonEmptySend        = "empty_send"        // send with no refs and no draft (plan 4.3)
+	ReasonNotFoldable      = "not_foldable"      // send ref is failed/uncertain/canceled (plan 3.3)
 )
 
 // Refusal is a typed, non-persisted answer for a refused queue operation

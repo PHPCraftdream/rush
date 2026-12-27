@@ -811,6 +811,11 @@ type Querier interface {
 	// COALESCE preserves envelope, reference and child-session facts written by
 	// earlier events; the caller passes NULL to keep the current value.
 	ProjectBatchNode(ctx context.Context, arg ProjectBatchNodeParams) (int64, error)
+	// Phase P freeze CAS (plan 2.2): one pending row joins the frozen prefix
+	// only at its expected revision. 0 rows aborts the whole prefix; the
+	// revision bump is what moves the session's queue revision so clients
+	// resnapshot and see the frozen state.
+	PromoteWebQueueItemCAS(ctx context.Context, arg PromoteWebQueueItemCASParams) (int64, error)
 	// The pull UPDATE...RETURNING (doc sec.3.3), same shape as
 	// PullPendingAsyncJobNotice: one transaction per notice, caller INSERTs the
 	// history message and stores notice_message_id in the same tx. 0 rows

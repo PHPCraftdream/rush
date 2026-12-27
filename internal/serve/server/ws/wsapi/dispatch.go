@@ -85,6 +85,27 @@ func Dispatch(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMess
 	case wire.CmdUpdateTodos:
 		c.Dispatch("handleUpdateTodos", msg.ID, func() { handleUpdateTodos(ctx, a, c, msg) })
 		return true
+	case wire.CmdQueueSnapshot:
+		c.Dispatch("handleQueueSnapshot", msg.ID, func() { handleQueueSnapshot(ctx, a, c, msg) })
+		return true
+	case wire.CmdQueueStatus:
+		c.Dispatch("handleQueueStatus", msg.ID, func() { handleQueueStatus(ctx, a, c, msg) })
+		return true
+	case wire.CmdQueueEnqueue:
+		c.Dispatch("handleQueueEnqueue", msg.ID, func() { handleQueueEnqueue(ctx, a, c, msg) })
+		return true
+	case wire.CmdQueueEdit:
+		c.Dispatch("handleQueueEdit", msg.ID, func() { handleQueueEdit(ctx, a, c, msg) })
+		return true
+	case wire.CmdQueueRemove:
+		c.Dispatch("handleQueueRemove", msg.ID, func() { handleQueueRemove(ctx, a, c, msg) })
+		return true
+	case wire.CmdQueueSend:
+		c.Dispatch("handleQueueSend", msg.ID, func() { handleQueueSend(ctx, a, c, msg) })
+		return true
+	case wire.CmdQueueRetry:
+		c.Dispatch("handleQueueRetry", msg.ID, func() { handleQueueRetry(ctx, a, c, msg) })
+		return true
 	default:
 		return false
 	}

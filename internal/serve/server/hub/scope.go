@@ -115,6 +115,14 @@ var agentWorkCommands = map[string]bool{
 	wire.CmdQueueSend: true, wire.CmdQueueRetry: true,
 }
 
+// queueMutationCommands are the queue wire's durable mutations (plan 2.0.3):
+// a pinned principal may read the queue but never mutate it. Unlike the
+// one-shot work commands, queue mutations are durable cross-connection state.
+var queueMutationCommands = map[string]bool{
+	wire.CmdQueueEnqueue: true, wire.CmdQueueEdit: true, wire.CmdQueueRemove: true,
+	wire.CmdQueueSend: true, wire.CmdQueueRetry: true,
+}
+
 const deniedPermissionMode = "forbidden: token permission mode does not allow agent work over WebSocket"
 
 // MayAutoApprove reports whether this client's commands may arm
@@ -324,6 +332,10 @@ func (c *Client) AuthorizeIncoming(msgID, msgType string, payload json.RawMessag
 			c.Reply(msgID, wire.EventError, nil, "forbidden: pinned-token")
 		}
 		return status
+	}
+	if c.auth.principal.PinnedSession != "" && queueMutationCommands[msgType] {
+		c.Reply(msgID, wire.EventError, nil, "forbidden: pinned-token")
+		return http.StatusForbidden
 	}
 	if c.auth.principal.BatchOnly && apiauth.ResolveBatchOnlyCommand(msgType) != 0 {
 		c.Reply(msgID, wire.EventError, nil, "forbidden: batch-only")

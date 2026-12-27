@@ -684,6 +684,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.projectBatchNodeStmt, err = db.PrepareContext(ctx, projectBatchNode); err != nil {
 		return nil, fmt.Errorf("error preparing query ProjectBatchNode: %w", err)
 	}
+	if q.promoteWebQueueItemCASStmt, err = db.PrepareContext(ctx, promoteWebQueueItemCAS); err != nil {
+		return nil, fmt.Errorf("error preparing query PromoteWebQueueItemCAS: %w", err)
+	}
 	if q.pullPendingSessionNoticeStmt, err = db.PrepareContext(ctx, pullPendingSessionNotice); err != nil {
 		return nil, fmt.Errorf("error preparing query PullPendingSessionNotice: %w", err)
 	}
@@ -1945,6 +1948,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing projectBatchNodeStmt: %w", cerr)
 		}
 	}
+	if q.promoteWebQueueItemCASStmt != nil {
+		if cerr := q.promoteWebQueueItemCASStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing promoteWebQueueItemCASStmt: %w", cerr)
+		}
+	}
 	if q.pullPendingSessionNoticeStmt != nil {
 		if cerr := q.pullPendingSessionNoticeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing pullPendingSessionNoticeStmt: %w", cerr)
@@ -2464,6 +2472,7 @@ type Queries struct {
 	nextDueWakeScheduleAtStmt                            *sql.Stmt
 	nextWebQueueItemSeqStmt                              *sql.Stmt
 	projectBatchNodeStmt                                 *sql.Stmt
+	promoteWebQueueItemCASStmt                           *sql.Stmt
 	pullPendingSessionNoticeStmt                         *sql.Stmt
 	purgeSessionNoticesOlderThanStmt                     *sql.Stmt
 	reconcileBatchEffectOperationStmt                    *sql.Stmt
@@ -2742,6 +2751,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		nextDueWakeScheduleAtStmt:                            q.nextDueWakeScheduleAtStmt,
 		nextWebQueueItemSeqStmt:                              q.nextWebQueueItemSeqStmt,
 		projectBatchNodeStmt:                                 q.projectBatchNodeStmt,
+		promoteWebQueueItemCASStmt:                           q.promoteWebQueueItemCASStmt,
 		pullPendingSessionNoticeStmt:                         q.pullPendingSessionNoticeStmt,
 		purgeSessionNoticesOlderThanStmt:                     q.purgeSessionNoticesOlderThanStmt,
 		reconcileBatchEffectOperationStmt:                    q.reconcileBatchEffectOperationStmt,
