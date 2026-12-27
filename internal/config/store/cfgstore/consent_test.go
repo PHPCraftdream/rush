@@ -5,9 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/PHPCraftdream/rush/internal/config"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -458,4 +460,164 @@ func TestConsentNestedSubstitutionsMaskSecrets(t *testing.T) {
 			require.NotContains(t, row, secret)
 		}
 	}
+}
+
+// consentRecordPath is the shared consent ledger for a consentProject.
+func consentRecordPath(p consentProject) string {
+	return filepath.Join(filepath.Dir(p.root), "global-data", "project-consent.json")
+}
+
+// readConsentLedger decodes the ledger with encoding/json for direct checks.
+func readConsentLedger(t *testing.T, path string) map[string]json.RawMessage {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	doc := map[string]json.RawMessage{}
+	require.NoError(t, json.Unmarshal(data, &doc))
+	return doc
+}
+
+// ledgerEpochs decodes the ledger's epochs map.
+func ledgerEpochs(t *testing.T, doc map[string]json.RawMessage) map[string]uint64 {
+	t.Helper()
+	epochs := map[string]uint64{}
+	if raw, ok := doc["epochs"]; ok {
+		require.NoError(t, json.Unmarshal(raw, &epochs))
+	}
+	return epochs
+}
+
+// ledgerProjects decodes the ledger's grants by project.
+func ledgerProjects(t *testing.T, doc map[string]json.RawMessage) map[string][]string {
+	t.Helper()
+	projects := map[string][]string{}
+	if raw, ok := doc["projects"]; ok {
+		require.NoError(t, json.Unmarshal(raw, &projects))
+	}
+	return projects
+}
+
+// consentKeyFor finds the ledger's key for root: the canonical folded path.
+func consentKeyFor(t *testing.T, projects map[string][]string, root string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(root)
+	require.NoError(t, err)
+	for key := range projects {
+		if strings.EqualFold(key, resolved) {
+			return key
+		}
+	}
+	t.Fatalf("no consent record key for %s in %v", root, projects)
+	return ""
+}
+
+// stripLedgerEpochs rewrites the ledger without its epochs map, as a legacy
+// pre-epoch record written by an older rush would look.
+func stripLedgerEpochs(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	doc := map[string]json.RawMessage{}
+	require.NoError(t, json.Unmarshal(data, &doc))
+	require.Contains(t, doc, "epochs", "the fixture should have epochs first")
+	delete(doc, "epochs")
+	legacy, err := json.Marshal(doc)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, legacy, 0o600))
+}
+
+// A pre-epoch legacy record (no epochs map) still grants: strict Load keeps
+// the approved commands, and the first revoke after it writes epoch 1 while
+// leaving the grants row removed.
+func TestConsentLegacyRecordWithoutEpochsStillGrants(t *testing.T) {
+	p := newConsentProject(t)
+	pending := p.pending(t)
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, pending))
+	record := consentRecordPath(p)
+	doc := readConsentLedger(t, record)
+	require.NotEmpty(t, ledgerProjects(t, doc))
+
+	stripLedgerEpochs(t, record)
+
+	// Strict Load (consent required) respects the legacy grants.
+	store := p.load(t)
+	require.Len(t, store.Config().Hooks["PreToolUse"], 1)
+	require.Contains(t, store.Config().MCP, "local")
+	require.Contains(t, store.Config().MCP, "external")
+	require.Empty(t, p.pending(t))
+
+	removed, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	require.Len(t, pending, removed)
+
+	doc = readConsentLedger(t, record)
+	epochs := ledgerEpochs(t, doc)
+	require.Len(t, epochs, 1, "the first revoke writes exactly one epoch entry")
+	for _, epoch := range epochs {
+		require.Equal(t, uint64(1), epoch)
+	}
+	require.Empty(t, ledgerProjects(t, doc))
+	require.NotEmpty(t, p.pending(t))
+	require.Empty(t, p.load(t).Config().Hooks["PreToolUse"])
+}
+
+// Concurrent mixed grants and revokes each bump the project's epoch exactly
+// once per locked write, and the other project's grants and epoch stay
+// untouched; one final revoke after the mixed phase bumps the epoch again.
+func TestConsentConcurrentGrantsAndRevokesBumpEpochOnceEach(t *testing.T) {
+	p := newConsentProject(t)
+	other := consentProject{root: filepath.Join(filepath.Dir(p.root), "other")}
+	other.dataDir = filepath.Join(other.root, ".rush")
+	other.writeConfig(t, "echo other")
+	pending := p.pending(t)
+	require.NoError(t, config.ApproveProjectCommands(p.root, p.dataDir, pending))
+	require.NoError(t, config.ApproveProjectCommands(other.root, other.dataDir, other.pending(t)))
+
+	record := consentRecordPath(p)
+	doc := readConsentLedger(t, record)
+	key := consentKeyFor(t, ledgerProjects(t, doc), p.root)
+	otherKey := consentKeyFor(t, ledgerProjects(t, doc), other.root)
+	otherGrants := ledgerProjects(t, doc)[otherKey]
+
+	// Grants and revokes overlap: five goroutines alternate approving the
+	// precomputed pending set and revoking, all released by a shared barrier
+	// so the locked writes genuinely interleave. Every locked write bumps
+	// the project's epoch exactly once, so five goroutines add five bumps.
+	barrier := make(chan struct{})
+	errs := make(chan error, 5)
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func(grant bool) {
+			defer wg.Done()
+			<-barrier
+			if grant {
+				errs <- config.ApproveProjectCommands(p.root, p.dataDir, pending)
+				return
+			}
+			_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+			errs <- err
+		}(i%2 == 1)
+	}
+	close(barrier)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+
+	doc = readConsentLedger(t, record)
+	epochs := ledgerEpochs(t, doc)
+	require.Equal(t, uint64(6), epochs[key], "the initial grant plus five mixed writes bump the epoch once each")
+	require.Equal(t, uint64(1), epochs[otherKey])
+	require.Equal(t, otherGrants, ledgerProjects(t, doc)[otherKey], "the other row is preserved")
+
+	// The interleaving may leave the grants empty or nonempty; exactly one
+	// final revoke after the mixed phase bumps the epoch to 7 either way.
+	_, err := config.RevokeProjectCommands(p.root, p.dataDir)
+	require.NoError(t, err)
+	doc = readConsentLedger(t, record)
+	epochs = ledgerEpochs(t, doc)
+	require.Equal(t, uint64(7), epochs[key], "the final revoke bumps the epoch to 7")
+	require.Len(t, p.pending(t), len(pending))
 }

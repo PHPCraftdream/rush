@@ -178,8 +178,27 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	if prev.config != nil && prev.config.Options != nil {
 		dataDir = prev.config.Options.DataDirectory
 	}
-	hold := s.newReloadHold(prev)
-	screen := &ConsentScreen{hold: hold}
+	// Consent capture (strict stores only) runs before assembly so a broken
+	// or changed consent record fails the reload before any candidate work.
+	// The artefact is carried on the candidate and re-verified under its own
+	// file lock around the actual publish below; there is no generic retry
+	// of consent drift — the operator must re-consent.
+	var consent *consentArtefact
+	var hold *substitutionHold
+	if s.strict {
+		artefact, err := readConsentArtefact(s.workingDir)
+		if err != nil {
+			return fmt.Errorf("read the project consent record: %w: %w", err, ErrConsentEpochChanged)
+		}
+		consent = artefact
+		hold, err = s.newConsentReloadHold(prev, artefact)
+		if err != nil {
+			return err
+		}
+	} else {
+		hold = s.newReloadHold(prev)
+	}
+	screen := &ConsentScreen{hold: hold, artefact: consent}
 	assembled, err := AssembleCandidate(CandidateSpec{
 		WorkingDir:     s.workingDir,
 		GlobalDataPath: s.globalDataPath,
@@ -215,7 +234,9 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 	configPaths, externalPaths := assembled.ConfigPaths, assembled.ExternalPaths
 	configDocuments, externalDocuments := assembled.Documents, assembled.External
 	loadedPaths, workspacePath := assembled.LoadedPaths, assembled.WorkspacePath
-	s.keepLockedPolicy(cfg, prev.config)
+	if err := s.keepLockedPolicy(cfg, prev.config, !s.strict || sameArtefact(prev.consent, consent)); err != nil {
+		return err
+	}
 	mcpOff := s.holdEnables(cfg, prev, slices.Concat(configDocuments, externalDocuments))
 
 	// env/resolvers are built fresh from the real process environment on
@@ -256,6 +277,7 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 		projectDocs:         hold.next,
 		unsignedSections:    hold.sections,
 		mcpOff:              mcpOff,
+		consent:             consent,
 	}
 	stalenessPaths := docread.ConfigAndMCPStalenessPaths(docread.LookupConfigCandidates(s.workingDir), s.workingDir)
 	stalenessPaths = append(stalenessPaths, workspacePath, s.globalDataPath)
@@ -293,8 +315,15 @@ func (s *ConfigStore) buildAndPublishReload(ctx context.Context, expectedUncerta
 			candidate.resolverRevision = cur.resolverRevision
 		}
 		s.overlayPendingOAuthLocked(candidate)
-		s.publishLocked(candidate)
-		return nil
+		// publishLocked stays the only mutated step inside the consent gate:
+		// the artefact's bounded record lock is held through it and the epoch
+		// is re-checked first, so a consent change between capture and now
+		// refuses the swap with ErrConsentEpochChanged. Calculations above
+		// stay outside the gate.
+		return candidate.consent.publish(ctx, func() error {
+			s.publishLocked(candidate)
+			return nil
+		})
 	}(); publishErr != nil {
 		return publishErr
 	}

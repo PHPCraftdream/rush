@@ -193,6 +193,7 @@ func loadOnce(ktavCtx context.Context, workingDir, dataDir string, debug bool, c
 				ConfigPaths:         configPaths,
 				ExternalPaths:       externalPaths,
 				Documents:           consent.Documents(slices.Concat(configDocuments, externalDocuments)),
+				Consent:             consent,
 			}
 		}
 
