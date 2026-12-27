@@ -491,6 +491,7 @@ type questionInstall struct {
 	sessions    coresession.Service
 	messages    message.Service
 	install     *BatchInstall
+	registries  *BatchLeafRegistryStore
 	leaf        *questionProviderLeaf
 	fake        *lifecycleFakeDisk
 	bindingID   string
@@ -609,7 +610,7 @@ func newQuestionInstallWithQuestionResolver(t *testing.T, resolver state.Questio
 	BindRuntimeIngress(install.Runtime, ingress)
 	return &questionInstall{
 		t: t, store: store, conn: conn, sessions: sessions, messages: messages,
-		install: install, leaf: leaf,
+		install: install, registries: registries, leaf: leaf,
 		fake: fake, bindingID: bindingID, registryID: registryID,
 		fingerprint: fingerprint, realDir: realDir,
 		path1: path1, path2: path2, releaseConstruction: releaseConstruction,
