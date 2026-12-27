@@ -117,6 +117,10 @@ func newQueueWireFixtureLayout(t *testing.T, layout string, opts ...appPkg.Optio
 		require.False(t, app.QueueWired(), "the SkipAgentSetup fixture must stay unwired")
 	}
 	t.Cleanup(app.Shutdown)
+	// Wire tests read admitted rows as admission left them: nothing executes them.
+	if app.RunQueuePump != nil {
+		app.RunQueuePump.Stop()
+	}
 	original := app.AgentCoordinator
 	// Retain startup ownership even when a test replaces the coordinator.
 	t.Cleanup(func() {
