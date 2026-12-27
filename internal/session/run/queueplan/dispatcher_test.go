@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -103,4 +104,11 @@ func TestDispatcherStopsAtFrozenHead(t *testing.T) {
 	_, promoted, err = d.Promote(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.False(t, promoted, "nothing may promote past the frozen head")
+}
+
+// MUTATION: returning the bare clock reading from nextFence repeats the fence.
+func TestDispatcherFenceAdvancesOnACoarseClock(t *testing.T) {
+	d := &Dispatcher{clock: func() time.Time { return time.Unix(0, 7) }}
+	first := d.nextFence()
+	require.Greater(t, d.nextFence(), first)
 }
