@@ -142,6 +142,9 @@ func (mb *Mailbox) HardStop() (dispatcherCancel, gencancel context.CancelFunc) {
 	mb.Mu.Lock()
 	defer mb.Mu.Unlock()
 	mb.Stopped = true
+	// Process shutdown (plan 2.3a invalidation): a hard-stopped mailbox
+	// serves no live token ever again.
+	mb.fireTokenHook(nil, false)
 	return mb.DispatcherCancel, mb.Current.Cancel
 }
 
