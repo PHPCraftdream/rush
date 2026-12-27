@@ -160,12 +160,23 @@ func (s *Scheduler) run() {
 	}
 }
 
+// nextDueWithRetry reads the earliest due occurrence with the trust-retry
+// path, refreshing the successful-retry latch.
+func (s *Scheduler) nextDueWithRetry() (*time.Time, error) {
+	hadRetries := len(s.retries) != 0
+	next, err := s.store.NextDueWithRetry(context.Background(), s.retries)
+	if err == nil && len(s.retries) == 0 && hadRetries {
+		s.claimFailedLogged = false
+	}
+	return next, err
+}
+
 // nextWait returns how long the timer should sleep: until the earliest due
 // schedule, capped at wakeSchedulerMaxWait so cross-process changes are
 // seen even without a Notify.
 func (s *Scheduler) nextWait() time.Duration {
 	d := wakeSchedulerMaxWait
-	next, err := s.store.NextDueWithRetry(context.Background(), s.retries)
+	next, err := s.nextDueWithRetry()
 	if err != nil {
 		// A read error must not spin: wait out the full cap and retry.
 		slog.Error("wake scheduler: failed to read next due time", "err", err)
@@ -187,6 +198,9 @@ func (s *Scheduler) nextWait() time.Duration {
 // next_run_at and a once schedule's completion both show up there). It
 // reports false only for a shared database claim failure.
 func (s *Scheduler) fireDue() bool {
+	if len(s.retries) != 0 {
+		_, _ = s.nextDueWithRetry() // reset the latch on a successful read
+	}
 	now := s.now()
 	claimed, err := s.store.ClaimDueWithRetry(context.Background(), s.leaseOwner, now, wakeSchedulerClaimBatch, session.WakeLeaseTTL, s.retries, wakeSchedulerMaxWait)
 	if err != nil && !s.claimFailedLogged {
