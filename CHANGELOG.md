@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: approved project provider shells and ordinary provider requests recheck project consent against the captured config, so a consent rejection takes effect without waiting for a reload.
+
+- Security: project-command approvals now have a per-project revision; startup/reload refuses to publish a config built against approvals that changed or cannot be verified.
+
 - Changed: a direct `--role reviewer` run on API-backed (native provider) models can now ask the operator a question (`ask_question`); the automatic reviewer pass still cannot. CLI-model bridges are out of scope and unchanged.
 
 - Fixed: `rush ps` gives heartbeat and settings reads a shared one-second budget per refresh. It keeps rows already read and reports omissions in text and JSON under one shared 3-second frame deadline, and the row cap applies only after visibility and model-filter eligibility, so eligible entries are preferred over hidden ones. Command journaling is best-effort if the audit log is slow.
