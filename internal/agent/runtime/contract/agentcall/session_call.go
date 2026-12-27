@@ -85,6 +85,37 @@ type SessionAgentCall struct {
 	// keep working now that not every field is a plain value type.
 	OnUserMessageCreated func(messageID string) `json:"-"`
 
+	// WebExecutionBegin, when non-nil, REPLACES createUserMessage for this
+	// call: it is the web queue's Phase E boundary (branch 5 of
+	// docs/plans/2026-12-26-web-server-queue-plan.md). The executor has
+	// already materialized call.Prompt/call.Attachments (joined text with
+	// the legacy "[Attached file: path]" suffixes); the callback inserts
+	// the deterministic joined user transcript row AND the possibly-started
+	// marker in one transaction and returns the row's id. ExistingMessageID
+	// is deliberately NOT set: the row is created mid-turn, after this
+	// turn's history snapshot, so the ExistingMessageID history splice
+	// never applies and the provider-bound prompt stays exactly the
+	// materialized call.Prompt — downstream this is indistinguishable from
+	// a normal createUserMessage turn except that no second row is created
+	// and the id is deterministic. OnUserMessageCreated and
+	// Recovery.MarkUser fire with the returned id exactly as with a created
+	// row. A returned error aborts the turn BEFORE the provider; the
+	// sentinel errors (queueplan.ErrWebExecutionLeaseLost,
+	// ErrWebExecutionAlreadyStarted) name the two abort causes. json:"-":
+	// in-process callback, never durable-queue-persisted.
+	WebExecutionBegin func(ctx context.Context, call SessionAgentCall) (string, error) `json:"-"`
+
+	// WebExecutionDone, when non-nil (web queue Phase E, branch 5), is fired
+	// EXACTLY ONCE per marked execution — only after WebExecutionBegin
+	// succeeded (the possibly-started marker exists) — from runTurn's named
+	// result error: nil for done, the turn's error for failed/uncertain
+	// classification. The ctx passed is context.WithoutCancel(runTurn's):
+	// the callback writes the persisted outcome on its own handle and must
+	// survive this turn's cancellation; a superseded/queued continuation
+	// (another queued turn taking over) still fires this turn's own final
+	// outcome exactly once. json:"-": in-process callback.
+	WebExecutionDone func(ctx context.Context, turnErr error) `json:"-"`
+
 	// OnAssistantMessageCreated, if non-nil, is invoked once for EVERY
 	// assistant message row the turn creates (PrepareStep runs once per
 	// step, so a multi-step tool loop fires it once per step; the LAST

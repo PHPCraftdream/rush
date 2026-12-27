@@ -3,6 +3,7 @@
 package cfgstore
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -632,4 +633,87 @@ func printable(s string) string {
 		return strconv.QuoteToGraphic(s)
 	}
 	return s
+}
+
+// ConsentWatchInterval is the production poll interval of the project consent
+// watcher the app owns. ConsentWatchMinInterval bounds every interval from
+// below so a misconfigured caller cannot spin.
+const (
+	ConsentWatchInterval    = 10 * time.Second
+	ConsentWatchMinInterval = time.Second
+)
+
+// ConsentWatcher owns a periodic advisory consent check. Use-time admission
+// remains the guarantee; Stop cancels and joins the worker.
+type ConsentWatcher struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopWait time.Duration // zero means consentStopWait
+}
+
+// consentStopWait bounds Stop behind a stuck ledger read or action.
+const consentStopWait = 10 * time.Second
+
+// StartConsentReconciliation runs reconcile on every tick, even when the
+// ledger has not changed. The callback should check the admissions pinned
+// to live effects, so missed edges and unsuccessful cleanup can be retried.
+// It runs serially with a context canceled by Stop, which waits for it to
+// return. It must not call Stop itself. A store without captured consent or
+// a nil callback does not start a worker. An optional non-nil tick channel
+// replaces the periodic timer for this worker only.
+func (s *ConfigStore) StartConsentReconciliation(interval time.Duration, reconcile func(context.Context), ticks ...<-chan time.Time) *ConsentWatcher {
+	if s == nil || s.loadSnapshot().consent == nil || reconcile == nil {
+		return nil
+	}
+	if len(ticks) != 0 && ticks[0] != nil {
+		return (&ConsentWatcher{}).startLoop(ticks[0], func() {}, reconcile)
+	}
+	return (&ConsentWatcher{}).startPeriodic(interval, reconcile)
+}
+
+func (w *ConsentWatcher) startPeriodic(interval time.Duration, check func(context.Context)) *ConsentWatcher {
+	ticker := time.NewTicker(max(interval, ConsentWatchMinInterval))
+	return w.startLoop(ticker.C, ticker.Stop, check)
+}
+
+// startLoop accepts ticks independently of their source; tests drive the
+// same worker with a manual channel and no wall-clock ticker.
+func (w *ConsentWatcher) startLoop(ticks <-chan time.Time, stopTicks func(), check func(context.Context)) *ConsentWatcher {
+	ctx, cancel := context.WithCancel(context.Background())
+	w.cancel = cancel
+	w.done = make(chan struct{})
+	go func() {
+		defer close(w.done)
+		defer stopTicks()
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-ticks:
+				if !ok || ctx.Err() != nil {
+					return
+				}
+				check(ctx)
+			}
+		}
+	}()
+	return w
+}
+
+// Stop cancels the poll loop and waits, for a bounded time, for the goroutine
+// (and any running action inside poll) to exit; an abandoned action sees the
+// canceled context. Safe to call repeatedly and on a nil watcher.
+func (w *ConsentWatcher) Stop() {
+	if w == nil {
+		return
+	}
+	w.cancel()
+	limit := time.NewTimer(cmp.Or(w.stopWait, consentStopWait))
+	defer limit.Stop()
+	select {
+	case <-w.done:
+	case <-limit.C:
+		slog.Warn("The project consent watcher did not stop in time")
+	}
 }

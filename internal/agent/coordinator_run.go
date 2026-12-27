@@ -26,6 +26,7 @@ import (
 	"github.com/PHPCraftdream/rush/internal/agent/safety/notify"
 	"github.com/PHPCraftdream/rush/internal/kit/sync/pubsub"
 	"github.com/PHPCraftdream/rush/internal/session/heartbeat"
+	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/google/uuid"
@@ -531,6 +532,15 @@ func (c *coordinator) runInternal(ctx context.Context, sessionID string, prompt 
 		if maxRetries < 0 {
 			maxRetries = 0
 		}
+	}
+	// Web-execution no-repeat gate (plan 2.2): a promoted web-queue
+	// execution settles once -- done, failed or uncertain -- and any
+	// further attempt is an explicit user queue_retry with a fresh
+	// execution identity. Both retry shapes are off: no resend, no
+	// continuation stamp, no rate-limit re-issue. The gate keys on the
+	// web-execution marker only; ordinary durable rows are unchanged.
+	if queueplan.IsWebExecution(runq.RunQueueRowIDFrom(ctx)) {
+		maxRetries = 0
 	}
 	drainRetries := 0
 	if agentCall.IsDrain {

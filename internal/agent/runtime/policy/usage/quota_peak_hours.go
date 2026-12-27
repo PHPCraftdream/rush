@@ -233,6 +233,16 @@ type peakHoursRequestModel struct {
 	check func(context.Context) error
 }
 
+// PinnedConsentAdmission forwards the wrapped model's captured gate.
+func (m *peakHoursRequestModel) PinnedConsentAdmission() func(context.Context) error {
+	if g, ok := m.LanguageModel.(interface {
+		PinnedConsentAdmission() func(context.Context) error
+	}); ok {
+		return g.PinnedConsentAdmission()
+	}
+	return nil
+}
+
 func (m *peakHoursRequestModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
 	if err := m.check(ctx); err != nil {
 		return nil, err

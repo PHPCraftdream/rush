@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PHPCraftdream/rush/internal/agent"
+	"github.com/PHPCraftdream/rush/internal/app/queuewire"
 	runq "github.com/PHPCraftdream/rush/internal/session/run/sessionrun"
 	"github.com/stretchr/testify/require"
 )
@@ -49,7 +51,7 @@ func TestExecuteRun_WaitsForLocalPumpTurnInsteadOfQueueing(t *testing.T) {
 		"the startup pump must stop gracefully before the replacement takes over")
 	application.RunQueuePump = runq.NewRunQueuePump(runq.RunQueuePumpConfig{
 		Sessions:    application.Sessions,
-		Coordinator: &coordinatorAdapterImpl{app: application},
+		Coordinator: queuewire.NewAdapter(func() agent.Coordinator { return application.AgentCoordinator }, runMarkedFinalizationQueue, nil),
 		TestTick:    func() time.Duration { return 10 * time.Millisecond },
 	})
 	application.RunQueuePump.Start()

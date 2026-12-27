@@ -3,10 +3,13 @@ package mcp
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/PHPCraftdream/rush/internal/config"
 )
@@ -792,4 +795,75 @@ func commitOutcomeNeedsRuntimeFence(outcome *config.CommitOutcome) bool {
 
 func commitOutcomeIsReconciled(outcome *config.CommitOutcome) bool {
 	return outcome != nil && !outcome.MaybeCommitted && outcome.Committed && outcome.Reconciled
+}
+
+// RetireDeniedConsentServers returns the names of running servers whose own
+// launch gate now denies and whose sessions were detached. It never consults
+// current config. Call periodically with a fresh context: a skipped session
+// remains eligible on the next pass, even without a new consent event.
+func (o *Owner) RetireDeniedConsentServers(ctx context.Context) []string {
+	if o == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	running := maps.Collect(sessions.Seq2())
+	var retired []string
+	for _, name := range slices.Sorted(maps.Keys(running)) {
+		if ctx.Err() != nil {
+			break
+		}
+		checked := running[name]
+		gate := checked.launchAdmission
+		if gate == nil {
+			continue
+		}
+		// INV-06: consent-record I/O runs outside lifecycleMu and server leases.
+		admissionCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		denied := gate.AuthorizeMCPLaunch(admissionCtx) != nil
+		cancel()
+		if !denied {
+			continue
+		}
+		leaseCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		lease := serverLeaseFor(name)
+		locked := lease.lockContext(leaseCtx, true)
+		cancel()
+		if !locked {
+			continue
+		}
+		lifecycleMu.Lock()
+		session, ok := sessions.Get(name)
+		if owner != o && !o.standalone || o.closing || ctx.Err() != nil || !ok || session != checked {
+			lifecycleMu.Unlock()
+			lease.Unlock()
+			continue
+		}
+		session.closeStateMu.Lock()
+		foreign := session.owner != o && (session.owner != nil || o.standalone)
+		session.closeStateMu.Unlock()
+		if foreign { // INV-02: never detach another owner's session.
+			lifecycleMu.Unlock()
+			lease.Unlock()
+			continue
+		}
+		// Detach without creating an admission or init reference. A candidate
+		// registered under this name carries its own admission (a denied one
+		// fails its launch check or is retired on the next pass), so its context
+		// and epoch stay; with none, the epoch fences the detached session.
+		if len(o.serverCancels[name]) == 0 {
+			o.serverEpochs[name]++
+		}
+		detached := detachSessionLifecycleLocked(name)
+		clearAdvertised(name)
+		setState(name, StateDisabled, nil, nil, Counts{})
+		lifecycleMu.Unlock()
+		lease.Unlock()
+		retireMCPClient(name, detached)
+		publishStateEvent(name, StateDisabled, nil, Counts{})
+		slog.Info("Stopped MCP server after consent revocation", "name", name)
+		retired = append(retired, name)
+	}
+	return retired
 }
