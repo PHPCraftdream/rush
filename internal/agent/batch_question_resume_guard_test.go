@@ -442,7 +442,12 @@ func TestCLIBridgeDetachedDelegationHeldQuestion(t *testing.T) {
 	require.NoError(t, err)
 	tl.addf("question published: node=%s token=%d", node, token)
 
-	coord, _ := newControlCoordinator(t)
+	coord, controlEnv := newControlCoordinator(t)
+	// What the agent tool needs to build: the task agent and its tool services.
+	coord.cfg.SetupAgents()
+	coord.permissions = controlEnv.permissions
+	coord.history = controlEnv.history
+	coord.filetracker = *controlEnv.filetracker
 	coord.sessions = env.sessions
 	coord.messages = env.messages
 	bindBatchNodeFacts(t, coord, env.conn, t.TempDir())
@@ -478,6 +483,7 @@ func TestCLIBridgeDetachedDelegationHeldQuestion(t *testing.T) {
 	require.NotNil(t, bind, "the coordinator carries the batch binding the CLI turn arms through")
 	rawAgent, aerr := coord.agentTool(ctx)
 	require.NoError(t, aerr, "the real agent tool builds from the live coordinator")
+	require.NoError(t, coord.readyWg.Wait())
 	scope := newBuildResourceScope()
 	built, berr := newBatchWorkToolBuild(bind, []fantasy.AgentTool{rawAgent}, scope, true)
 	require.NoError(t, berr, "the shared toolset build arms through the ingress")
