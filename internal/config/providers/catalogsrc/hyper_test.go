@@ -286,3 +286,31 @@ func TestHyperSync_GetCacheOnlyFallsBackToEmbedded(t *testing.T) {
 	_, statErr := os.Stat(path)
 	require.True(t, os.IsNotExist(statErr), "cache file must not be created in cache-only mode")
 }
+
+// TestHyperSync_GetOfflineServesCache proves the offline default (network
+// update off, no opt-in) still serves a manually downloaded Hyper cache
+// from disk without calling the network client or rewriting it.
+func TestHyperSync_GetOfflineServesCache(t *testing.T) {
+	path := t.TempDir() + "/hyper.json"
+	cached := catwalk.Provider{Name: "Cached Hyper", ID: "hyper"}
+	data, err := json.Marshal(cached)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+
+	infoBefore, err := os.Stat(path)
+	require.NoError(t, err)
+
+	syncer := &hyperSync{}
+	client := &mockHyperClient{provider: catwalk.Provider{Name: "should-not-be-fetched"}}
+	syncer.Init(client, path, false)
+
+	provider, err := syncer.Get(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "Cached Hyper", provider.Name, "offline mode must serve the on-disk cache")
+	require.Equal(t, 0, client.callCount, "network client must not be called offline")
+
+	infoAfter, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, infoBefore.ModTime(), infoAfter.ModTime(), "cache file must not be rewritten offline")
+	require.Equal(t, infoBefore.Size(), infoAfter.Size(), "cache file size must not change offline")
+}

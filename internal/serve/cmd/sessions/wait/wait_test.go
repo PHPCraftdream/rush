@@ -75,6 +75,12 @@ func TestWaitDonePredicateAndStateWord(t *testing.T) {
 		require.Equal(t, "done", o.State)
 		require.Equal(t, "(done)", o.Detail)
 	})
+	t.Run("ErrorReasonIsDoneAndError", func(t *testing.T) {
+		t.Parallel()
+		o := waitObservationFromReads(ended(sessionfacts.ActivityEnded, "error"), true, terminal)
+		require.True(t, o.Done)
+		require.Equal(t, "error", o.State)
+	})
 	t.Run("PeakHoursIsDoneAndPaused", func(t *testing.T) {
 		t.Parallel()
 		act := ended(sessionfacts.ActivityEnded, "peak_hours")

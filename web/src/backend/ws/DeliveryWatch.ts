@@ -13,7 +13,7 @@ const BYTES_PER_MS = 50;
 /** A written frame awaiting confirmation. */
 interface IPending {
   payload: Record<string, unknown>;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /**
@@ -62,8 +62,22 @@ export class DeliveryWatch {
   public observe(msg: WSMessage): void {
     const entry = msg.id ? this.pending.get(msg.id) : undefined;
     if (!msg.id || !entry) return;
-    if (msg.type === "error") this.fail(msg.id, entry);
-    else if (msg.type === "response") this.settle(msg.id, entry);
+    if (msg.type === "error") {
+      if (msg.payload && typeof msg.payload === "object") {
+        const payload = msg.payload as Record<string, unknown>;
+        msg.payload = payload.sessionID === undefined ? { ...payload, sessionID: entry.payload.sessionID } : payload;
+      } else {
+        msg.payload = { sessionID: entry.payload.sessionID };
+      }
+      this.fail(msg.id, entry);
+    } else if (msg.type === "response") {
+      const status = (msg.payload as { status?: string } | undefined)?.status;
+      if (status === "completed" || status === "queued" || status === "injected") {
+        this.settle(msg.id, entry);
+      } else {
+        clearTimeout(entry.timer);
+      }
+    }
   }
 
   /** The link dropped: nothing still pending can be confirmed any more. */

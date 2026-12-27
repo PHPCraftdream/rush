@@ -183,7 +183,7 @@ func TestBatchQuestionThroughRealClaudeMCPChild(t *testing.T) {
 	node, token, ok := parseBatchQuestionMarker(notice)
 	require.True(t, ok, "question notice carries the exact durable batch identity: %q", notice)
 	require.Equal(t, fmt.Sprintf("[batch-question node=%s token=%d sequence=1 depth=1 child=%s]\nSUB-AGENT QUESTION: Can I proceed?"+
-		"\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation.", node, token, batchQuestionMarkerChild(notice)), notice,
+		"\nAnswer with inject_agent for this existing batch node; do not resume the delegation as a new generation. "+childagent.NoInjectAgentNext, node, token, batchQuestionMarkerChild(notice)), notice,
 		"the batch question marker and question text must be exact")
 	var childRegistries []string
 	for id := range round2ConstructionRegistryIDs(inv.install.DiskBindings) {

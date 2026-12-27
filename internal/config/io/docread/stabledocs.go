@@ -165,6 +165,16 @@ func ReadStableConfigFileOwned(path string, expectedOwner int, enforceOwner bool
 			if statErr != nil {
 				return nil, Fingerprint{}, false, statErr
 			}
+			// Take everything the handle can answer, then release the file: the
+			// path walks below are slow on a starved machine, and an open config
+			// keeps other programs from replacing it.
+			pathMatches, identityErr := fileid.ConfigFilePathIdentityMatches(path, file, info)
+			identity := fileid.FileIdentityOfOpened(file, finalInfo)
+			nlink := fileid.FileNlinkOfOpened(file, finalInfo)
+			_ = file.Close()
+			if hook := cfghooks.Snapshot().AfterStableClose; hook != nil {
+				hook(path)
+			}
 			afterDiscovery := ConfigDiscoveryFingerprint(path)
 			if beforeDiscovery != afterDiscovery {
 				return nil, Fingerprint{}, true, nil
@@ -173,7 +183,11 @@ func ReadStableConfigFileOwned(path string, expectedOwner int, enforceOwner bool
 			if beforeParentIdentity != afterParentIdentity {
 				return nil, Fingerprint{}, true, nil
 			}
-			pathMatches, identityErr := fileid.ConfigFilePathIdentityMatches(path, file, info)
+			// The walks ran with the file closed, and Windows discovery data
+			// carries no file identity: ask the path again.
+			if identityErr == nil && pathMatches {
+				pathMatches, identityErr = pathStillNames(path, identity)
+			}
 			if identityErr != nil {
 				if os.IsNotExist(identityErr) && attempt+1 < stableReadMaxAttempts {
 					return nil, Fingerprint{}, true, nil
@@ -183,8 +197,6 @@ func ReadStableConfigFileOwned(path string, expectedOwner int, enforceOwner bool
 			if !pathMatches {
 				return nil, Fingerprint{}, true, nil
 			}
-			identity := fileid.FileIdentityOfOpened(file, finalInfo)
-			nlink := fileid.FileNlinkOfOpened(file, finalInfo)
 			return second, Fingerprint{
 				Exists: true, Size: int64(len(second)), ModTime: finalInfo.ModTime().UnixNano(),
 				Digest: sha256.Sum256(second), Owner: owner, Nlink: nlink,
@@ -203,6 +215,21 @@ func ReadStableConfigFileOwned(path string, expectedOwner int, enforceOwner bool
 		return data, fingerprint, nil
 	}
 	return nil, Fingerprint{}, fileid.ErrStableReadUnstable()
+}
+
+// pathStillNames reports whether path still leads to the file identity was
+// taken from, holding it open only for that question.
+func pathStillNames(path string, identity fileid.FileIdentity) (bool, error) {
+	file, err := fileid.OpenStableConfigFile(path)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	return fileid.FileIdentityOfOpened(file, info) == identity, nil
 }
 
 // ReadStableConfigFile returns bytes that were observed identically by two

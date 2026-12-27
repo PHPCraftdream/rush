@@ -77,7 +77,7 @@ func TestRunLoop_AwaitTasksMaxWaitRestart_OrphanScheduleCancelled(t *testing.T) 
 	defer cancel()
 	now := time.Now()
 	row, err := h.app.WakeScheduleStore().CreateSchedule(ctx, sessionwake.CreateWakeScheduleParams{
-		Owner: h.sessionID, Kind: sessionwake.WakeKindOnce,
+		Owner: h.sessionID, Kind: sessionwake.WakeKindOnce, AwaitTasks: true,
 		Message: "await_tasks max_wait elapsed: 1 task(s) may still be running: agent/deleg-old",
 		RunAt:   now.Add(2 * time.Hour),
 	}, now)
@@ -137,8 +137,9 @@ func TestRunLoop_AwaitTasksMaxWaitStartSessionResolution(t *testing.T) {
 			})
 			now := time.Now()
 			row, err := h.app.WakeScheduleStore().CreateSchedule(t.Context(), sessionwake.CreateWakeScheduleParams{
-				Owner: h.sessionID, Kind: sessionwake.WakeKindOnce, Message: sessionwake.AwaitTasksMaxWaitPrefix + " old",
-				RunAt: now.Add(2 * time.Hour),
+				Owner: h.sessionID, Kind: sessionwake.WakeKindOnce, AwaitTasks: true,
+				Message: sessionwake.AwaitTasksMaxWaitPrefix + " old",
+				RunAt:   now.Add(2 * time.Hour),
 			}, now)
 			require.NoError(t, err)
 			want := "active"

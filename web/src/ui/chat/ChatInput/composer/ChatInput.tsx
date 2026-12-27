@@ -26,6 +26,7 @@ import { filterSkills } from "../menus/filterSkills";
 import { fitTextarea } from "./fitTextarea";
 import { foldQueuedDraft } from "./foldQueuedDraft";
 import { readFileAsBase64 } from "../attachments/readFileAsBase64";
+import type { PendingAttachment } from "../attachments/PendingAttachment";
 import { slashQueryOf } from "../menus/slashQueryOf";
 import { toWireAttachments } from "../attachments/toWireAttachments";
 import {
@@ -44,6 +45,11 @@ import {
   stepHistoryNewer,
   stepSlashUp,
 } from "./chatInputState";
+
+/** Returns the attachment from a successful file read, or no value for a failure. */
+function successfulAttachment(result: PromiseSettledResult<PendingAttachment>): PendingAttachment[] {
+  return result.status === "fulfilled" ? [result.value] : [];
+}
 
 /**
  * The composer: draft, attachments, slash-command menu, prompt history and the send family.
@@ -281,8 +287,10 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
     // sendWithFastModel fire-and-forgets its frame internally (store.ts), so
     // guard here: with the socket down, keep the draft rather than let it
     // vanish into a no-op send.
-    if (!ws.isOpen()) return;
-    sendWithFastModel(sessionID, msg, toWireAttachments(attachments));
+    if (!sendWithFastModel(sessionID, msg, toWireAttachments(attachments))) {
+      this.setState({ attachmentError: "Cannot quick-send while offline. Your draft is still here." });
+      return;
+    }
     this.resetDraft();
   }
 
@@ -567,6 +575,7 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
    */
   @bind
   protected onKey(e: KeyboardEvent<HTMLTextAreaElement>): void {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (this.state.historyOpen && this.handleHistoryMenuKey(e)) return;
     const filtered = filterSkills(skillsCarburetor.getData().skills, slashQueryOf(this.state.text));
     if (this.state.slashOpen && filtered.length > 0 && this.handleSlashMenuKey(e, filtered)) return;
@@ -605,8 +614,15 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
       return;
     }
     this.setState({ attachmentError: "" });
-    const reads = await Promise.all(files.map(readFileAsBase64));
-    this.setState((s) => ({ attachments: [...s.attachments, ...reads] }));
+    const reads = await Promise.allSettled(files.map(readFileAsBase64));
+    const successful = reads.flatMap(successfulAttachment);
+    if (successful.length !== files.length) {
+      const failedNames = reads.flatMap((result, index) => result.status === "rejected" ? [files[index].name] : []);
+      this.setState({ attachmentError: `Could not read ${failedNames.join(", ")}` });
+    }
+    if (successful.length > 0) {
+      this.setState((s) => ({ attachments: [...s.attachments, ...successful] }));
+    }
   }
 
   /**
@@ -617,8 +633,11 @@ export class ChatInput extends AntiHookComponent<{}, IChatInputState> {
   @bind
   protected async onFileChange(e: ChangeEvent<HTMLInputElement>): Promise<void> {
     const files = Array.from(e.target.files ?? []);
-    await this.appendAttachments(files);
-    if (this.fileInputRef.current) this.fileInputRef.current.value = "";
+    try {
+      await this.appendAttachments(files);
+    } finally {
+      if (this.fileInputRef.current) this.fileInputRef.current.value = "";
+    }
   }
 
   /** Opens the file dialog. */

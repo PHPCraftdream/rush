@@ -8,7 +8,44 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Fixed: a `git` call without a subcommand, such as a worktree hook running `git --version`, no longer fails.
+
+- Fixed: the `agent` tool works with a custom role; a role that cannot be resolved is reported to the model instead of ending the run.
+
+- Changed: reading a config file now closes it as soon as its bytes are read, so it stays open far shorter on a busy machine.
+
+- Changed: with settings protection active, a locked reload now defers direct user/project edits to the entire options block (e.g. `disabled_tools`, `disable_auto_summarize`) until restart, alongside providers and MCP servers; behavior without a lock is unchanged.
+
+- Changed: Child processes no longer inherit repository `.env` values (an empty inheritance allow list, including CLI provider models, the shell, `rg`/`git`, hooks and MCP servers), and provider catalog downloads are opt-in via `RUSH_PROVIDER_NETWORK_UPDATE=1`. Rush pins built-in provider connection settings. Rush shows nonsecret MCP settings in `rush trust`, and masks secrets in MCP diagnostics.
+
+- Fixed: final answers no longer wait for other sessions’ CLI streams. Wake scheduling retries failed tree writes with a pause, skips expired loops, and preserves reminders that look like `await_tasks` messages.
+
+- Fixed: `lock_wrap` captured output is now bounded, including on a timed-out wait, so a runaway command can no longer flood the result.
+
+- Fixed: oversized MCP tool text and media are saved to artifacts instead of being inlined into the conversation.
+
+- Fixed: git paths with quoted spaces or non-ASCII characters are decoded in `changed_files` and the reviewer diff block, and files the run left untracked now appear in the reviewer diff, still bounded by the path and size caps.
+
 - Fixed: on Windows, saving settings no longer fails with `Access Denied` while another rush process holds the config file open.
+
+
+- Fixed: `changed_files` lists only the untracked files the run created, changed or removed, one by one, including those inside untracked directories; untouched ones are no longer reported as added.
+
+- Config: under a settings lock a direct edit of `options.network` no longer applies on reload; `"debug": false` in the workspace settings no longer overrides `--debug`, and project skill paths are no longer listed twice.
+
+- CLI models: a CLI model that orchestrates is told that it cannot answer a held sub-agent question, instead of being advised to call `inject_agent`, which its tool bridge does not serve.
+
+- Security: npm releases now require completed CI checks, build without shared caches, verify pnpm integrity and publish in a separate job.
+
+- CLI: `rush run` ignores an open, zero-byte stdin pipe after 3 seconds when args or `--prompt-file` provide a prompt, warning on stderr and in envelope warnings; without a prompt it exits 1. After input starts, it reads through EOF within `--timeout` or the default total cap. Loop-detector warnings are non-fatal. Session fork prints its ID; watch succeeds regardless of failure, `rush wait` reports status, kill refuses ambiguous lock names, and sessions list shows ended-session errors.
+
+- Fixed: File edits preserve symbolic links and mixed line endings. Reads through Windows junctions outside the workspace now require permission.
+
+- Security: File tools protect sensitive files and enforce scope across equivalent path spellings. Git inspections disable repository hooks and file monitors.
+
+- Hooks: `PreToolUse` now covers CLI bridge tools, including external MCP calls; hook denials block dispatch, ambiguous JSON fields are refused before hooks, and CLI `Read`/`Grep`/`Glob` output is bounded.
+
+- Fixed: Links in chat replies no longer replace the app. Failed sends and edits keep your work, readable files survive a mixed batch, and session errors stay visible until dismissed. Enter no longer submits during IME composition.
 
 - Fixed: `rush lock run` with a short `--wait` no longer gives up on a free lock when preparing the attempt takes longer than the wait.
 

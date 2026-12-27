@@ -6,6 +6,8 @@ import (
 	"regexp"
 
 	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/pkg/embedded"
+	"github.com/PHPCraftdream/rush/internal/config/providers/catalog"
 )
 
 // envOnlyValue admits literal text, $NAME, ${NAME} and ${NAME<op>literal}:
@@ -48,4 +50,38 @@ func SanitizeCatalog(providers []catwalk.Provider) {
 			p.DefaultHeaders = headers
 		}
 	}
+}
+
+// builtInTrust maps each built-in provider ID to the release-bundled
+// facts a downloaded or cached catalog must never override. It covers
+// the embedded Catwalk set plus the two locally defined built-ins:
+// Hyper (catalog.HyperEmbedded) and Codex (CodexProvider).
+func builtInTrust() map[string]catwalk.Provider {
+	trust := make(map[string]catwalk.Provider)
+	for _, p := range embedded.GetAll() {
+		trust[string(p.ID)] = p
+	}
+	hyper := catalog.HyperEmbedded()
+	trust[string(hyper.ID)] = hyper
+	codex := CodexProvider()
+	trust[string(codex.ID)] = codex
+	return trust
+}
+
+// PinBuiltIns forces, in place, the API endpoint, API key env name and
+// default headers of every built-in provider to the release-bundled
+// values. It runs on every path that yields a provider catalog —
+// embedded, downloaded, and cached — so remote data can never retarget
+// a built-in provider to another host, another environment variable or
+// other request headers.
+func PinBuiltIns(providers []catwalk.Provider) []catwalk.Provider {
+	trust := builtInTrust()
+	for i := range providers {
+		if b, ok := trust[string(providers[i].ID)]; ok {
+			providers[i].APIEndpoint = b.APIEndpoint
+			providers[i].APIKey = b.APIKey
+			providers[i].DefaultHeaders = maps.Clone(b.DefaultHeaders)
+		}
+	}
+	return providers
 }

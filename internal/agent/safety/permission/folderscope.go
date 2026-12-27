@@ -45,6 +45,8 @@ import (
 	"strings"
 
 	"github.com/PHPCraftdream/rush/internal/kit/fs/filepathext"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // FileOp is one filesystem operation a folder scope can grant.
@@ -123,8 +125,8 @@ type compiledScopeEntry struct {
 // shared value because nothing mutates after BuildFolderScope returns.
 // The zero value denies every operation on every path.
 type FolderScope struct {
-	// entries is sorted by descending Dir length so the FIRST entry
-	// whose dir contains the path is the longest (deepest) match.
+	// entries is sorted by descending component depth so the FIRST entry
+	// whose dir contains the path is the deepest match.
 	entries []compiledScopeEntry
 	// granted is the union of all entries' operations, for the coarse
 	// "does any scope grant this" decision. Carve-outs contribute
@@ -215,13 +217,13 @@ func BuildFolderScope(spec FolderScopeSpec) (FolderScope, error) {
 		out.entries = append(out.entries, compiledScopeEntry{dir: dir, ops: ops})
 	}
 
-	// Longest Dir first: when entries nest, the deeper dir is always
-	// the longer string, so a stable sort by length makes the first
-	// match the deepest match. Equal-length entries cannot both contain
-	// the same path, so their relative order only matters for duplicate
-	// dirs, where spec order (first entry wins) is the documented tie.
+	// Deepest Dir first: component depth, not byte length, determines
+	// nesting. Unicode-equivalent spellings can have different byte
+	// lengths, so a decomposed parent may be longer than a composed child.
+	// Equal-depth entries cannot strictly contain one another; preserving
+	// spec order keeps duplicate dirs' first-entry-wins behavior stable.
 	slices.SortStableFunc(out.entries, func(a, b compiledScopeEntry) int {
-		return cmp.Compare(len(b.dir), len(a.dir))
+		return cmp.Compare(pathComponentDepth(b.dir), pathComponentDepth(a.dir))
 	})
 	return out, nil
 }
@@ -240,13 +242,9 @@ func (s FolderScope) Grants(op FileOp) bool {
 // allowed; any denial is a *ScopeDeniedError (match with errors.As)
 // whose Reason says which rule denied the path.
 //
-// Matching picks the entry with the longest Dir containing the path — a
-// path matches exactly ONE entry, never a union of overlapping ones, so
-// an entry granting nothing under a permissive parent is a real
-// exclusion. Containment is the codebase-standard predicate
-// (filepath.Rel succeeds and the result does not start with ".."):
-// a Rel error (e.g. cross-volume on Windows) and an escaping result
-// both deny.
+// Matching picks the deepest entry containing the path — a path matches
+// exactly ONE entry, never a union of overlapping ones, so an entry
+// granting nothing under a permissive parent is a real exclusion.
 func (s FolderScope) Check(absResolvedPath string, op FileOp) error {
 	entry, ok := s.match(absResolvedPath)
 	if !ok {
@@ -273,7 +271,23 @@ func (s FolderScope) Check(absResolvedPath string, op FileOp) error {
 	}
 }
 
-// match returns the longest entry whose dir contains path, or false
+// pathComponentDepth counts non-empty path components after cleaning.
+// filepath.Clean keeps platform-specific separators and volume syntax
+// intact, while component counting is independent of Unicode byte length.
+func pathComponentDepth(path string) int {
+	clean := filepath.Clean(path)
+	depth := 0
+	for _, component := range strings.FieldsFunc(clean, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if component != "" {
+			depth++
+		}
+	}
+	return depth
+}
+
+// match returns the deepest entry whose dir contains path, or false
 // when no entry does. An empty path never matches; the input is cleaned
 // so a path spelled with traversal still compares as what it denotes. A
 // Rel of "." means the path IS the entry dir and matches it. The
@@ -287,13 +301,18 @@ func (s FolderScope) match(path string) (compiledScopeEntry, bool) {
 	target := filepath.Clean(path)
 	for _, entry := range s.entries {
 		rel, err := filepath.Rel(entry.dir, target)
-		if err != nil {
-			// Different volumes (Windows drive letters, UNC vs drive)
-			// cannot be related: this entry cannot contain the path.
-			continue
-		}
-		if !strings.HasPrefix(rel, "..") {
+		if err == nil && !strings.HasPrefix(rel, "..") {
 			return entry, true
+		}
+
+		// filepath.Rel can regard case or Unicode-normalization aliases as
+		// equivalent on some platforms. Never let such an alias fall back
+		// to a containing parent grant. Compare normalized, case-folded
+		// paths with an explicit component boundary.
+		foldedDir := cases.Fold().String(norm.NFC.String(filepath.Clean(entry.dir)))
+		foldedTarget := cases.Fold().String(norm.NFC.String(target))
+		if foldedDir == foldedTarget || strings.HasPrefix(foldedTarget, foldedDir+string(filepath.Separator)) {
+			return compiledScopeEntry{}, false
 		}
 	}
 	return compiledScopeEntry{}, false

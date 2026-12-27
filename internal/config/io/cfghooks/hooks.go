@@ -12,6 +12,7 @@ import (
 type Hooks struct {
 	BeforeOpen            func(string)
 	AfterStableRead       func(string)
+	AfterStableClose      func(string)
 	BeforeCommitCheck     func()
 	AfterCommitRename     func() error
 	AfterCommitRenamePath func(string) error

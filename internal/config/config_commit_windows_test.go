@@ -42,6 +42,38 @@ func TestWindowsCommitReplacesConfigHeldOpenByReader(t *testing.T) {
 	require.Equal(t, data, mustReadFile(t, path))
 }
 
+// A stable read releases the file before it walks the path: a legacy replace,
+// which needs the file closed, succeeds at that point.
+func TestWindowsStableReadReleasesFileBeforePathChecks(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "rush.json")
+	replacement := filepath.Join(root, "next.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"old":true}`), 0o600))
+	require.NoError(t, os.WriteFile(replacement, []byte(`{"new":1234}`), 0o600))
+	// Same size and same time: only the file identity tells the two apart.
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, os.Chtimes(replacement, info.ModTime(), info.ModTime()))
+	var once sync.Once
+	var renameErr error
+	configTestHooks.Lock()
+	previous := configTestHooks.afterStableClose
+	configTestHooks.afterStableClose = func(string) {
+		once.Do(func() { renameErr = os.Rename(replacement, path) })
+	}
+	configTestHooks.Unlock()
+	t.Cleanup(func() {
+		configTestHooks.Lock()
+		configTestHooks.afterStableClose = previous
+		configTestHooks.Unlock()
+	})
+
+	data, _, err := readStableConfigFile(path)
+	require.NoError(t, renameErr)
+	require.NoError(t, err)
+	require.Equal(t, `{"new":1234}`, string(data))
+}
+
 func TestWindowsCommitHandleRenameRetriesTransientAccessDenied(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "rush.json")

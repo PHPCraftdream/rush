@@ -227,7 +227,16 @@ func CreateNewFile(edit EditContext, filePath, content string, call fantasy.Tool
 	if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	err = fsext.AtomicRewriteFile(filePath, []byte(content), 0o644)
+	// Resolve the real destination first: if the path is a link, the rename
+	// must land on its target, not replace the link.
+	writePath, resolveErr := resolveWriteDestination(filePath)
+	if resolveErr != nil {
+		return fantasy.NewTextErrorResponse(resolveErr.Error()), nil
+	}
+	if err := toolcore.CheckForbiddenWriteResolved(writePath); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
+	}
+	err = fsext.AtomicRewriteFile(writePath, []byte(content), 0o644)
 	if err != nil {
 		if regularopen.IsFatalOSFailure(err) {
 			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
@@ -301,16 +310,27 @@ func FindAndReplace(content, old, new string, replaceAll bool) (string, error) {
 // rename) instead of os.WriteFile so a kill -9 / OOM mid-write cannot leave
 // the user's file half-truncated. See CHANGELOG.fork.md (Section 4.I).
 func commitFileChange(edit EditContext, sessionID, filePath, oldContent, newContent string) (fantasy.ToolResponse, error) {
-	if err := toolcore.CheckForbiddenWriteResolved(filePath); err != nil {
+	if err := checkDiskWrite(edit.Disk, filePath, true); err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
-	if err := DiskOrOS(edit.Disk).WriteFile(edit.Ctx, filePath, []byte(newContent), 0o644); err != nil {
-		if regularopen.IsFatalOSFailure(err) {
-			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", err)
+	// Scoped OS commit: the path was approved after link resolution, so
+	// never re-follow a link here (WriteFileApprovedOS writes directly on
+	// the approved path, refusing if a link now sits at it). Legacy and
+	// injected disks keep the resolving WriteFile; custom disks get the
+	// path as is and never touch the host FS.
+	var writeErr error
+	if edit.Disk != nil && IsOSDisk(edit.Disk) {
+		writeErr = WriteFileApprovedOS(edit.Ctx, filePath, []byte(newContent), 0o644)
+	} else {
+		writeErr = DiskOrOS(edit.Disk).WriteFile(edit.Ctx, filePath, []byte(newContent), 0o644)
+	}
+	if writeErr != nil {
+		if regularopen.IsFatalOSFailure(writeErr) {
+			return fantasy.ToolResponse{}, fmt.Errorf("failed to write file: %w", writeErr)
 		}
 		return fantasy.NewTextErrorResponse(fmt.Sprintf(
 			"Cannot write %s: %v. The OS refused the final write or rename — the file or a directory along its path is read-only, the target is a directory, or another process holds it. Nothing was changed and the temporary file was cleaned up. Try a different path, or fix the permissions and retry.",
-			filePath, err)), nil
+			filePath, writeErr)), nil
 	}
 
 	file, err := edit.Files.GetByPathAndSession(edit.Ctx, filePath, sessionID)
@@ -341,27 +361,30 @@ func commitFileChange(edit EditContext, sessionID, filePath, oldContent, newCont
 // newer than the last recorded read. In orchestrator mode external
 // modifications are normal (other tools, CI regenerators), so instead of
 // bailing we warn and refresh the tracker so the edit proceeds.
-func loadExistingFile(edit EditContext, filePath, sessionError string) (sessionID, oldContent string, isCrlf bool, resp fantasy.ToolResponse, err error) {
-	sessionID, oldContent, isCrlf, _, resp, err = loadExistingFileWithReadRefresh(edit, filePath, sessionError)
-	return sessionID, oldContent, isCrlf, resp, err
+func loadExistingFile(edit EditContext, filePath, sessionError string) (sessionID, oldContent, raw string, resp fantasy.ToolResponse, err error) {
+	sessionID, oldContent, raw, _, resp, err = loadExistingFileWithReadRefresh(edit, filePath, sessionError)
+	return sessionID, oldContent, raw, resp, err
 }
 
-func loadExistingFileWithReadRefresh(edit EditContext, filePath, sessionError string) (sessionID, oldContent string, isCrlf, readRefreshed bool, resp fantasy.ToolResponse, err error) {
+// loadExistingFileWithReadRefresh returns raw (the file's untouched
+// bytes as a string) alongside oldContent, its LF-normalized form; raw
+// drives provenance-aware ending splicing at write time.
+func loadExistingFileWithReadRefresh(edit EditContext, filePath, sessionError string) (sessionID, oldContent, raw string, readRefreshed bool, resp fantasy.ToolResponse, err error) {
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", "", false, false, fantasy.NewTextErrorResponse(fmt.Sprintf("file not found: %s", filePath)), nil
+			return "", "", "", false, fantasy.NewTextErrorResponse(fmt.Sprintf("file not found: %s", filePath)), nil
 		}
 		if regularopen.IsFatalOSFailure(err) {
-			return "", "", false, false, fantasy.ToolResponse{}, fmt.Errorf("failed to access file: %w", err)
+			return "", "", "", false, fantasy.ToolResponse{}, fmt.Errorf("failed to access file: %w", err)
 		}
-		return "", "", false, false, fantasy.NewTextErrorResponse(fmt.Sprintf(
+		return "", "", "", false, fantasy.NewTextErrorResponse(fmt.Sprintf(
 			"Cannot access %s: %v. The OS rejected this path — common causes are no permission somewhere along the path, a path component that is a file rather than a directory, or a name too long for the filesystem. Nothing was read or modified. Try a different path or a corrected form of this one.",
 			filePath, err)), nil
 	}
 
 	if fileInfo.IsDir() {
-		return "", "", false, false, fantasy.NewTextErrorResponse(fmt.Sprintf("path is a directory, not a file: %s", filePath)), nil
+		return "", "", "", false, fantasy.NewTextErrorResponse(fmt.Sprintf("path is a directory, not a file: %s", filePath)), nil
 	}
 
 	// Size guard first: os.ReadFile allocates the entire file size up
@@ -369,17 +392,17 @@ func loadExistingFileWithReadRefresh(edit EditContext, filePath, sessionError st
 	// oversized file and a process-wide fatal OOM. The stat is already in
 	// hand, so this costs one comparison.
 	if resp, tooLarge := CheckEditFileSize(filePath, fileInfo.Size()); tooLarge {
-		return "", "", false, false, resp, nil
+		return "", "", "", false, resp, nil
 	}
 
 	sessionID = toolcore.GetSessionFromContext(edit.Ctx)
 	if sessionID == "" {
-		return "", "", false, false, fantasy.ToolResponse{}, fmt.Errorf("%s", sessionError)
+		return "", "", "", false, fantasy.ToolResponse{}, fmt.Errorf("%s", sessionError)
 	}
 
 	lastRead := edit.Filetracker.LastReadTime(edit.Ctx, sessionID, filePath)
 	if lastRead.IsZero() {
-		return "", "", false, false, fantasy.NewTextErrorResponse("you must read the file before editing it. Use the View tool first"), nil
+		return "", "", "", false, fantasy.NewTextErrorResponse("you must read the file before editing it. Use the View tool first"), nil
 	}
 
 	modTime := fileInfo.ModTime().Truncate(time.Second)
@@ -392,20 +415,29 @@ func loadExistingFileWithReadRefresh(edit EditContext, filePath, sessionError st
 	content, err := os.ReadFile(filePath)
 	if err != nil {
 		if regularopen.IsFatalOSFailure(err) {
-			return "", "", false, false, fantasy.ToolResponse{}, fmt.Errorf("failed to read file: %w", err)
+			return "", "", "", false, fantasy.ToolResponse{}, fmt.Errorf("failed to read file: %w", err)
 		}
-		return "", "", false, false, fantasy.NewTextErrorResponse(fmt.Sprintf(
+		return "", "", "", false, fantasy.NewTextErrorResponse(fmt.Sprintf(
 			"Cannot read %s: %v. The file was found but could not be read — it may have been locked by another process, or the storage failed mid-read. Nothing was modified. Try the edit again or on a different file.",
 			filePath, err)), nil
 	}
 
-	oldContent, isCrlf = fsext.ToUnixLineEndings(string(content))
-	return sessionID, oldContent, isCrlf, readRefreshed, fantasy.ToolResponse{}, nil
+	raw = string(content)
+	oldContent = toLF(raw)
+	return sessionID, oldContent, raw, readRefreshed, fantasy.ToolResponse{}, nil
+}
+
+// toLF normalizes a model-supplied edit string to LF line endings so
+// matching and splicing happen in the normalized domain; raw splicing
+// restores the file's own endings when the result is written back.
+func toLF(s string) string {
+	normalized, _ := fsext.ToUnixLineEndings(s)
+	return normalized
 }
 
 // DeleteContent removes matching content through the legacy edit flow.
 func DeleteContent(edit EditContext, filePath, oldString string, replaceAll bool, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-	sessionID, oldContent, isCrlf, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, filePath, "session ID is required for deleting content")
+	sessionID, oldContent, raw, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, filePath, "session ID is required for deleting content")
 	if err != nil {
 		return fantasy.ToolResponse{}, err
 	}
@@ -413,10 +445,11 @@ func DeleteContent(edit EditContext, filePath, oldString string, replaceAll bool
 		return resp, nil
 	}
 
-	newContent, err := FindAndReplace(oldContent, oldString, "", replaceAll)
+	writeContent, err := replaceEOLInRaw(raw, toLF(oldString), "", replaceAll)
 	if err != nil {
 		return editReplacementErrorResponse(err, readRefreshed), nil
 	}
+	newContent := toLF(writeContent)
 
 	_, additions, removals := diff.GenerateDiff(
 		oldContent,
@@ -455,11 +488,6 @@ func DeleteContent(edit EditContext, filePath, oldString string, replaceAll bool
 		return resp, nil
 	}
 
-	writeContent := newContent
-	if isCrlf {
-		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
-	}
-
 	if resp, err := commitFileChange(edit, sessionID, filePath, oldContent, writeContent); err != nil {
 		return fantasy.ToolResponse{}, err
 	} else if resp.IsError {
@@ -479,7 +507,7 @@ func DeleteContent(edit EditContext, filePath, oldString string, replaceAll bool
 
 // ReplaceContent replaces matching content through the legacy edit flow.
 func ReplaceContent(edit EditContext, filePath, oldString, newString string, replaceAll bool, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-	sessionID, oldContent, isCrlf, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, filePath, "session ID is required for editing a file")
+	sessionID, oldContent, raw, readRefreshed, resp, err := loadExistingFileWithReadRefresh(edit, filePath, "session ID is required for editing a file")
 	if err != nil {
 		return fantasy.ToolResponse{}, err
 	}
@@ -487,10 +515,11 @@ func ReplaceContent(edit EditContext, filePath, oldString, newString string, rep
 		return resp, nil
 	}
 
-	result, err := FindAndReplace(oldContent, oldString, newString, replaceAll)
+	writeContent, err := replaceEOLInRaw(raw, toLF(oldString), toLF(newString), replaceAll)
 	if err != nil {
 		return editReplacementErrorResponse(err, readRefreshed), nil
 	}
+	result := toLF(writeContent)
 	if result == oldContent {
 		const text = "new content is the same as old content. No changes made."
 		if readRefreshed {
@@ -534,11 +563,6 @@ func ReplaceContent(edit EditContext, filePath, oldString, newString string, rep
 			Removals:   removals,
 		})
 		return resp, nil
-	}
-
-	writeContent := result
-	if isCrlf {
-		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
 	}
 
 	if resp, err := commitFileChange(edit, sessionID, filePath, oldContent, writeContent); err != nil {
@@ -653,7 +677,7 @@ func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Servi
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("items[%d]: path is required", i)), nil
 				}
 				joined := filepathext.SmartJoin(workingDir, item.Path)
-				if err := toolcore.CheckForbiddenWrite(joined); err != nil {
+				if err := checkDiskWrite(disk, joined, false); err != nil {
 					return fantasy.NewTextErrorResponse(err.Error()), nil
 				}
 				joinedPaths[i] = joined
@@ -661,7 +685,7 @@ func NewFSReplaceTool(scope permission.FolderScope, permissions permission.Servi
 
 			// Every target path is authorized before any batch work, so a denial
 			// ends the turn before the runner touches the filesystem.
-			p, err := requestFSBatchPermissions(ctx, permissions, sessionID, call.ID, FSReplaceToolName, "write", fmt.Sprintf("replace content in %d files", len(params.Items)), joinedPaths, workingDir, FSReplacePermissionsParams{Paths: joinedPaths})
+			p, err := requestFSBatchPermissions(ctx, disk, permissions, sessionID, call.ID, FSReplaceToolName, "write", fmt.Sprintf("replace content in %d files", len(params.Items)), joinedPaths, workingDir, FSReplacePermissionsParams{Paths: joinedPaths})
 			if err != nil {
 				return fantasy.ToolResponse{}, err
 			}
@@ -783,9 +807,10 @@ func FSReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 		}
 		return outcomes, nil
 	}
-	oldContent, isCrlf := fsext.ToUnixLineEndings(string(content))
+	raw := string(content)
+	oldContent := toLF(raw)
 
-	current := oldContent
+	current := raw
 	for i, member := range group.Items {
 		if member.Item.OldString == "" {
 			outcomes[i] = FSItemOutcome{
@@ -794,12 +819,14 @@ func FSReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 			}
 			continue
 		}
-		newContent, err := FindAndReplace(current, member.Item.OldString, member.Item.NewString, member.Item.ReplaceAll)
+		before := toLF(current)
+		newRaw, err := replaceEOLInRaw(current, toLF(member.Item.OldString), toLF(member.Item.NewString), member.Item.ReplaceAll)
 		if err != nil {
 			outcomes[i] = FSItemOutcome{Status: FSStatusFailed, Error: err.Error()}
 			continue
 		}
-		if newContent == current {
+		after := toLF(newRaw)
+		if after == before {
 			outcomes[i] = FSItemOutcome{
 				Status: FSStatusFailed,
 				Error:  "new content is the same as old content. No changes made.",
@@ -807,26 +834,23 @@ func FSReplaceExecuteGroup(ctx context.Context, scope permission.FolderScope, fi
 			continue
 		}
 		diffText, additions, removals := diff.GenerateDiff(
-			current, newContent, strings.TrimPrefix(group.Path, workingDir))
+			before, after, strings.TrimPrefix(group.Path, workingDir))
 		outcomes[i] = FSItemOutcome{
 			Status:    FSStatusOK,
 			Additions: additions,
 			Removals:  removals,
 			Diff:      capFSDiff(diffText),
 		}
-		current = newContent
+		current = newRaw
 	}
 
 	// Nothing changed: every item already failed, so the disk must
 	// stay untouched and no write is issued.
-	if current == oldContent {
+	if toLF(current) == oldContent {
 		return outcomes, nil
 	}
 
 	writeContent := current
-	if isCrlf {
-		writeContent, _ = fsext.ToWindowsLineEndings(writeContent)
-	}
 
 	editCtx := EditContext{
 		Ctx:         ctx,
