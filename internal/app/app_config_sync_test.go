@@ -490,6 +490,14 @@ func TestConsentWatcherRevokeDrainsTurnStopsServerKeepsGlobalsAlive(t *testing.T
 		return globalMCPServer
 	}, nil))
 	t.Cleanup(globalMCP.Close)
+	// The server side of a client session outlives the client's close: end it
+	// before the leak check.
+	t.Cleanup(func() {
+		for session := range globalMCPServer.Sessions() {
+			_ = session.Close()
+		}
+		globalMCP.CloseClientConnections()
+	})
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	projectRoot, dataDir := t.TempDir(), t.TempDir()

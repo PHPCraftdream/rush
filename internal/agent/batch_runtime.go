@@ -855,8 +855,8 @@ func coordinatorHeldAnswerSinkFor(c *coordinator) BatchHeldAnswerSink {
 	return nil
 }
 
-// consentGated publishes the model's streams for the revoke sweep.
-func (a *sessionAgent) consentGated(sessionID string, m Model) Model {
+// ConsentGated publishes the model's streams for the revoke sweep.
+func (a *sessionAgent) ConsentGated(sessionID string, m Model) Model {
 	m.Model = a.getMailbox(sessionID).ConsentModel(m.Model, modelkit.PinnedConsentAdmission(m.Model))
 	return m
 }
