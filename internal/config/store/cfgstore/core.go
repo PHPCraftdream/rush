@@ -61,10 +61,12 @@ type storeSnapshot struct {
 	unsignedSections map[string]map[string]any
 	// mcpOff names the MCP servers last seen disabled.
 	mcpOff map[string]bool
-	// consent is the artefact captured at load; the initial publish
-	// re-verifies its epoch and grants against the ledger first.
+	// consent is the artefact captured at load; the initial publish re-verifies its epoch and grants against the ledger first.
 	consent *consentArtefact
-
+	// globalBaseline is the fallback config a failed strict reload published;
+	// globalBaselineInputs are the standby inputs it is built from.
+	globalBaseline       *Config
+	globalBaselineInputs *globalBaselineInputs
 	// generation is a monotonically increasing counter assigned at publish
 	// time (see ConfigStore.publishLocked). It exists so a long-running
 	// candidate build in reloadFromDiskUnlocked (which runs WITHOUT
@@ -346,9 +348,7 @@ type InitialSnapshot struct {
 	Debug bool
 	// Documents are the parsed config and .mcp.json inputs.
 	Documents []stableConfigDocument
-	// Consent screens the documents; its artefact gates the initial
-	// publication against a consent-record epoch change. Nil when consent
-	// is not required.
+	// Consent screens the documents; nil when consent is not required.
 	Consent *ConsentScreen
 }
 
@@ -448,25 +448,25 @@ func (s *ConfigStore) publishInitialSnapshot(initial *InitialSnapshot) error {
 	stalenessPaths = append(stalenessPaths, initial.WorkspacePath, s.globalDataPath)
 	trackedPaths, snapshots := docread.ReloadStalenessState(stalenessPaths, s.initialLoadFingerprints)
 	next := &storeSnapshot{
-		config:              initial.Config,
-		resolver:            initial.Resolver,
-		mcpRevisions:        initial.MCPRevisions,
-		mcpInputs:           initial.MCPInputs,
-		resolverRevision:    1,
-		resolverFingerprint: initial.ResolverFingerprint,
-		resolverDynamic:     initial.ResolverDynamic,
-		knownProviders:      initial.KnownProviders,
-		loadedPaths:         initial.LoadedPaths,
-		trackedConfigPaths:  trackedPaths,
-		snapshots:           snapshots,
-		workspacePath:       initial.WorkspacePath,
-		projectDocs:         s.startSubstitutions(initial.Documents),
-		unsignedSections:    s.startUnsignedSections(initial.Documents, initial.WorkspacePath),
-		consent:             artefact,
-		generation:          1,
+		config:               initial.Config,
+		resolver:             initial.Resolver,
+		mcpRevisions:         initial.MCPRevisions,
+		mcpInputs:            initial.MCPInputs,
+		resolverRevision:     1,
+		resolverFingerprint:  initial.ResolverFingerprint,
+		resolverDynamic:      initial.ResolverDynamic,
+		knownProviders:       initial.KnownProviders,
+		loadedPaths:          initial.LoadedPaths,
+		trackedConfigPaths:   trackedPaths,
+		snapshots:            snapshots,
+		workspacePath:        initial.WorkspacePath,
+		projectDocs:          s.startSubstitutions(initial.Documents),
+		unsignedSections:     s.startUnsignedSections(initial.Documents, initial.WorkspacePath),
+		consent:              artefact,
+		globalBaselineInputs: s.initialGlobalBaselineInputs(initial),
+		generation:           1,
 	}
-	// The snapshot is fully prepared above; only snap.Store runs under the
-	// artefact's ledger lock (held through the callback).
+	// Only snap.Store runs under the artefact's ledger lock (held through the callback).
 	return artefact.publish(context.Background(), func() error {
 		s.snap.Store(next)
 		return nil
