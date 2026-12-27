@@ -78,7 +78,13 @@ type Wired struct {
 	treeResident  func(ctx context.Context, sessionID string) bool
 	executor      *queueplan.Executor
 	dispatcher    *queueplan.Dispatcher
-	kick          func()
+	// tokens is the branch-6 plan-2.3a RAM token registry (boot-scoped,
+	// rebuilt empty on every boot; boot id = the pump instance id).
+	tokens *queueplan.TokenRegistry
+	// agentFor resolves the SessionAgent owning one session's mailbox
+	// (branch-6 bridge; derived from the app's lazy coordinator read).
+	agentFor func(sessionID string) agentcall.SessionAgent
+	kick     func()
 	// reconciled turns true only after the plan-3.2 startup pass has run;
 	// the scan hook refuses to promote before it (reconcile precedes any
 	// runtime promotion). gateOpen carries its result.
@@ -111,6 +117,8 @@ func Wire(p Params) *Wired {
 	}
 	store := queueplan.NewStore(queueplan.DefaultQuota())
 	instance := "pump-" + uuid.NewString()
+	w.tokens = queueplan.NewTokenRegistry(instance)
+	w.agentFor = agentForFromCoordinator(p.Coord)
 	w.executor = queueplan.NewExecutor(store, p.Handles, p.Messages, p.DataDir,
 		queueplan.WithPumpInstance(instance))
 	w.dispatcher = queueplan.NewDispatcher(store, p.Handles, w.callData, nil,
@@ -249,6 +257,17 @@ func (w *Wired) ScanHook(ctx context.Context) {
 			slog.Warn("Web queue runtime reconcile failed", "session_id", sess.ID, "error", err)
 			continue
 		}
+		// Branch 6 crash reconciliation (plan 2.3b step 3): durable and
+		// cross-process safe — the guarded deadline claim inside
+		// ReconcileIntents only ever wins against an ABANDONED intent, so
+		// a live sender in any process is never raced. A failure skips
+		// only this session's promotion; the next scan retries it.
+		if n, ierr := w.executor.ReconcileIntents(ctx, sess.ID); ierr != nil {
+			slog.Warn("Web queue intent reconcile failed", "session_id", sess.ID, "error", ierr)
+			continue
+		} else if n > 0 {
+			slog.Info("Web queue interrupt intents reconciled", "session_id", sess.ID, "uncertain", n)
+		}
 		if _, _, err := w.dispatcher.Promote(ctx, sess.ID); err != nil {
 			slog.Warn("Web queue promotion failed", "session_id", sess.ID, "error", err)
 		}
@@ -304,6 +323,16 @@ func (w *Wired) reconcile(ctx context.Context) bool {
 			slog.Warn("Web queue reconcile failed", "session_id", sess.ID, "error", err)
 			ok = false
 			continue
+		}
+		// Branch 6: the startup pass owns the signal-window reconciliation
+		// too — an unverified intent backlog keeps the gate closed (the
+		// plan-3.2 reconcile-before-enabling rule).
+		if n, ierr := w.executor.ReconcileIntents(ctx, sess.ID); ierr != nil {
+			slog.Warn("Web queue intent reconcile failed", "session_id", sess.ID, "error", ierr)
+			ok = false
+			continue
+		} else if n > 0 {
+			slog.Info("Web queue interrupt intents reconciled", "session_id", sess.ID, "uncertain", n)
 		}
 		if rec.Unfrozen+rec.Settled+rec.Uncertain > 0 {
 			slog.Info("Web queue startup reconciliation", "session_id", sess.ID,

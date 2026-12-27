@@ -13,6 +13,7 @@ import (
 	"log/slog"
 
 	appPkg "github.com/PHPCraftdream/rush/internal/app"
+	"github.com/PHPCraftdream/rush/internal/app/queuewire"
 	hub "github.com/PHPCraftdream/rush/internal/serve/server/hub"
 	wire "github.com/PHPCraftdream/rush/internal/serve/server/wire"
 	"github.com/PHPCraftdream/rush/internal/session/run/queueplan"
@@ -28,8 +29,9 @@ type queueCapabilities struct {
 }
 
 func queueCapabilitiesV1() queueCapabilities {
-	// capActive (inject/interrupt, plan 2.3) ships with branch 6.
-	return queueCapabilities{CapNormal: true, CapActive: false}
+	// capActive ships with branch 6 (plan 5.3: targeted interrupt; inject
+	// is branch 7 and still refused below).
+	return queueCapabilities{CapNormal: true, CapActive: true}
 }
 
 // queueWireAttachment is one attachment on the wire. Data rides JSON as a
@@ -69,6 +71,11 @@ type queueStatePayload struct {
 	DoneItems     []queueItemWire   `json:"doneItems"`
 	DoneHasMore   bool              `json:"doneHasMore"`
 	DonePageToken string            `json:"donePageToken,omitempty"`
+	// ActiveTarget is the plan-2.3a opaque wire token of the session's
+	// live generation, served ONLY inside this authorized reply (never
+	// broadcast, never in queue_hint, never logged). Empty when the
+	// session is idle — honest absence, no guessing.
+	ActiveTarget string `json:"activeTarget,omitempty"`
 }
 
 // queueSnapshotRequest is the queue_snapshot request.
@@ -393,6 +400,9 @@ func handleQueueSnapshot(ctx context.Context, a *appPkg.App, c *hub.Client, msg 
 	if !done.Restart {
 		payload.DonePageToken = queuePageToken(done.Next)
 	}
+	if bridge := a.QueueActiveBridge(); bridge != nil {
+		payload.ActiveTarget, _ = bridge.ActiveTarget(p.SessionID)
+	}
 	// The reply below is the plan-2.0 confirmation; negotiation is sticky
 	// per connection.
 	c.MarkQueueNegotiated()
@@ -597,36 +607,121 @@ func handleQueueSend(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire
 	if queueGate(ctx, a, c, msg, p.SessionID, true) {
 		return
 	}
-	if p.Mode != "idle" {
-		// capActive is false in v1: active modes (inject/interrupt) are
-		// refused exactly as plan 2.1 requires; branch 6 relaxes this.
+	if p.Mode != "idle" && p.Mode != "interrupt" {
+		// capActive covers interrupt (branch 6); inject is branch 7 and is
+		// refused exactly as plan 2.1 requires.
 		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "queue send: mode "+p.Mode+" requires active-control capability (not negotiated)")
 		return
 	}
+	// A missing interrupt targetToken is the STORE's typed invalid refusal
+	// (invalid{target_token_required}) via the receipt spine below — never
+	// a bare EventError here.
 	h, release, err := queueHandles(ctx, a, p.SessionID, false)
 	if err != nil {
 		c.Reply(msg.ID, wire.EventError, nil, err.Error())
 		return
 	}
 	defer release()
-	op := queueplan.Send{
+	if p.Mode == "interrupt" {
+		queueSendInterrupt(ctx, a, c, msg, p, h)
+		return
+	}
+	res, err := queueStore().Send(ctx, h, queueplan.Send{
 		SessionID:   p.SessionID,
 		ClientOpID:  p.ClientOpID,
 		Mode:        p.Mode,
 		TargetToken: p.TargetToken,
-	}
-	for _, ref := range p.ItemRefs {
-		op.Refs = append(op.Refs, queueplan.ItemRef{ItemID: ref.ItemID, ExpectRevision: ref.ExpectRevision})
-	}
-	if p.Draft != nil {
-		op.Draft = queueplan.Draft{
-			Content:     p.Draft.Content,
-			Attachments: queueWireAttachments(p.Draft.Attachments),
-		}
-	}
-	res, err := queueStore().Send(ctx, h, op)
+		Refs:        queueSendRefs(p),
+		Draft:       queueSendDraft(p),
+	})
 	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
 	queueKickOnAccept(a, err)
+}
+
+// queueSendInterrupt is the plan-2.3b interrupt spine, cross-process safe
+// with NO local gate: (1) the store commits the reservation + durable
+// nonrunnable intent in its own transaction (a missing target token is
+// the store's typed invalid refusal, never an EventError); (2) a FRESH
+// intent only is CLAIMED — a guarded write inside a held writer
+// transaction that re-arms the reservation deadline BEFORE the executor
+// signal — and the writer stays held through signal and settlement, so a
+// reconciler in any process can never win the row mid-window, while a
+// delayed sender whose claim lost settles from its receipt and never
+// signals; (3) only a confirmed cancel makes the intent runnable
+// (receipt dispatched, refs canceled) and kicks the dispatcher; a stale
+// token expires it (receipt expired{generation_gone}, items kept). The
+// signal callback itself does no DB IO — nothing under the mailbox lock.
+func queueSendInterrupt(ctx context.Context, a *appPkg.App, c *hub.Client, msg wire.WSMessage, p queueSendRequest, h *sql.DB) {
+	bridge := a.QueueActiveBridge()
+	if bridge == nil {
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, "queue send: active control unavailable")
+		return
+	}
+	res, err := queueStore().Interrupt(ctx, h, queueplan.Send{
+		SessionID:   p.SessionID,
+		ClientOpID:  p.ClientOpID,
+		Mode:        p.Mode,
+		TargetToken: p.TargetToken,
+		Refs:        queueSendRefs(p),
+		Draft:       queueSendDraft(p),
+	})
+	if err != nil {
+		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+		return
+	}
+	if !res.Fresh {
+		// Replay: the receipt is the settled answer — never re-signal.
+		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, nil)
+		return
+	}
+	claim, settled, err := queueStore().ClaimInterrupt(ctx, h, p.SessionID, p.ClientOpID)
+	if err != nil {
+		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+		return
+	}
+	if claim == nil {
+		// The claim lost (reconciled/expired elsewhere): settle, no signal.
+		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, settled, nil)
+		return
+	}
+	outcome, xerr := bridge.InterruptIfCurrent(p.SessionID, p.TargetToken)
+	if xerr != nil {
+		claim.Abort()
+		c.Reply(msg.ID, wire.EventError, map[string]string{"sessionID": p.SessionID}, xerr.Error())
+		return
+	}
+	if outcome == queuewire.InterruptConfirmed {
+		res, err = claim.Confirm(ctx)
+		queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+		queueKickOnAccept(a, err)
+		return
+	}
+	// Deterministically stale before the signal: typed expired — the
+	// reservation is released, items kept, no transcript row; the item's
+	// last error (generation_gone) rides the wire receipt. No kick: the
+	// release restores pending work the periodic scan already covers.
+	res, err = claim.Expire(ctx)
+	queueMutateResult(ctx, c, msg, p.SessionID, p.ClientOpID, h, res, err)
+}
+
+// queueSendRefs maps the wire item refs onto the store request.
+func queueSendRefs(p queueSendRequest) []queueplan.ItemRef {
+	refs := make([]queueplan.ItemRef, 0, len(p.ItemRefs))
+	for _, ref := range p.ItemRefs {
+		refs = append(refs, queueplan.ItemRef{ItemID: ref.ItemID, ExpectRevision: ref.ExpectRevision})
+	}
+	return refs
+}
+
+// queueSendDraft maps the wire draft onto the store request.
+func queueSendDraft(p queueSendRequest) queueplan.Draft {
+	if p.Draft == nil {
+		return queueplan.Draft{}
+	}
+	return queueplan.Draft{
+		Content:     p.Draft.Content,
+		Attachments: queueWireAttachments(p.Draft.Attachments),
+	}
 }
 
 // queueKickOnAccept fires the plan-2.2 admission kick after a COMMITTED

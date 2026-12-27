@@ -10,6 +10,47 @@ import (
 	"database/sql"
 )
 
+const abandonWebQueueInterruptIntent = `-- name: AbandonWebQueueInterruptIntent :execrows
+UPDATE web_queue_items
+SET state = 'uncertain', execution_outcome = 'uncertain', last_error = ?,
+    payload_json = ?, revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND id = ?
+  AND state = 'leased' AND execution_id IS NULL AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInterrupt') IS NOT NULL
+  AND updated_at <= ?6
+`
+
+type AbandonWebQueueInterruptIntentParams struct {
+	LastError   sql.NullString `json:"last_error"`
+	PayloadJson string         `json:"payload_json"`
+	UpdatedAt   int64          `json:"updated_at"`
+	SessionID   string         `json:"session_id"`
+	ID          string         `json:"id"`
+	Deadline    int64          `json:"deadline"`
+}
+
+// The reconciler's claim (plan 2.3b step 3): a guarded write that wins
+// ONLY against an expired, unconfirmed, unpromoted intent (exact marker
+// field, NULL execution identity, deadline passed). The aggregate becomes
+// a retryable UNCERTAIN item -- the interrupt marker is stripped from its
+// payload (queue_retry copies payload_json verbatim) while the draft text
+// and attachment descriptors stay, keeping their committed blobs alive
+// through GC. 0 rows = a live sender claimed/confirmed/expired first.
+func (q *Queries) AbandonWebQueueInterruptIntent(ctx context.Context, arg AbandonWebQueueInterruptIntentParams) (int64, error) {
+	result, err := q.exec(ctx, q.abandonWebQueueInterruptIntentStmt, abandonWebQueueInterruptIntent,
+		arg.LastError,
+		arg.PayloadJson,
+		arg.UpdatedAt,
+		arg.SessionID,
+		arg.ID,
+		arg.Deadline,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const bumpWebQueueItemRetryCAS = `-- name: BumpWebQueueItemRetryCAS :execrows
 UPDATE web_queue_items
 SET revision = revision + 1, updated_at = ?
@@ -39,6 +80,35 @@ func (q *Queries) BumpWebQueueItemRetryCAS(ctx context.Context, arg BumpWebQueue
 	return result.RowsAffected()
 }
 
+const cancelWebQueueInterruptIntent = `-- name: CancelWebQueueInterruptIntent :execrows
+UPDATE web_queue_items
+SET state = 'canceled', last_error = ?, revision = revision + 1,
+    updated_at = ?
+WHERE session_id = ? AND id = ? AND state = 'leased'
+`
+
+type CancelWebQueueInterruptIntentParams struct {
+	LastError sql.NullString `json:"last_error"`
+	UpdatedAt int64          `json:"updated_at"`
+	SessionID string         `json:"session_id"`
+	ID        string         `json:"id"`
+}
+
+// Expired / reconciled intent: it never auto-runs (plan 2.3b step 3), so
+// it leaves the hold as canceled history carrying the typed reason.
+func (q *Queries) CancelWebQueueInterruptIntent(ctx context.Context, arg CancelWebQueueInterruptIntentParams) (int64, error) {
+	result, err := q.exec(ctx, q.cancelWebQueueInterruptIntentStmt, cancelWebQueueInterruptIntent,
+		arg.LastError,
+		arg.UpdatedAt,
+		arg.SessionID,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const checkWebQueueSession = `-- name: CheckWebQueueSession :one
 SELECT 1 FROM sessions
 WHERE id = ?
@@ -52,6 +122,33 @@ func (q *Queries) CheckWebQueueSession(ctx context.Context, id string) (int64, e
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const claimWebQueueInterruptIntent = `-- name: ClaimWebQueueInterruptIntent :execrows
+UPDATE web_queue_items
+SET updated_at = ?
+WHERE session_id = ? AND id = ?
+  AND state = 'leased' AND execution_id IS NULL AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInterrupt') IS NOT NULL
+`
+
+type ClaimWebQueueInterruptIntentParams struct {
+	UpdatedAt int64  `json:"updated_at"`
+	SessionID string `json:"session_id"`
+	ID        string `json:"id"`
+}
+
+// The sender's claim BEFORE its cancel callback (plan 2.3b step 2): one
+// guarded write re-arms the reservation deadline and bumps the revision,
+// so a concurrent cross-process reconciler (whose claim predicate reads
+// the same row under the single writer) can neither claim nor abandon the
+// intent while the signal settles. 0 rows = the intent is already gone.
+func (q *Queries) ClaimWebQueueInterruptIntent(ctx context.Context, arg ClaimWebQueueInterruptIntentParams) (int64, error) {
+	result, err := q.exec(ctx, q.claimWebQueueInterruptIntentStmt, claimWebQueueInterruptIntent, arg.UpdatedAt, arg.SessionID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const collectWebQueueBlobsOfRemovedItems = `-- name: CollectWebQueueBlobsOfRemovedItems :execrows
@@ -106,6 +203,49 @@ func (q *Queries) CommitWebQueueBlob(ctx context.Context, arg CommitWebQueueBlob
 	return result.RowsAffected()
 }
 
+const confirmWebQueueInterruptIntent = `-- name: ConfirmWebQueueInterruptIntent :execrows
+
+UPDATE web_queue_items
+SET state = 'pending', payload_json = ?, revision = revision + 1,
+    updated_at = ?
+WHERE session_id = ? AND id = ? AND state = 'leased'
+`
+
+type ConfirmWebQueueInterruptIntentParams struct {
+	PayloadJson string `json:"payload_json"`
+	UpdatedAt   int64  `json:"updated_at"`
+	SessionID   string `json:"session_id"`
+	ID          string `json:"id"`
+}
+
+// ---- Branch 6 (plan 2.3b): durable priority interrupt intents -------------
+// The intent row IS the aggregate web_queue_items row: it is inserted
+// directly into the nonrunnable 'leased' hold (no dispatcher ever promotes
+// a leased row), carrying the plan-2.3a opaque target token in a dedicated
+// payload marker (webQueueInterrupt). The referenced items are reserved in
+// the SAME transaction via the same pending -> leased freeze CAS as Phase P
+// (plan 2.2), their reservation identity being the intent row's id with
+// attempt_fence 0 -- a reservation, never a promoted execution (no pump
+// row is ever written for it). Only a CONFIRMED exact-token cancel makes
+// the intent runnable; every other path releases or settles without ever
+// auto-running it (plan 2.3b step 3).
+// Only a confirmed exact-token cancel runs the priority job (plan 2.3b
+// step 2): the intent leaves the nonrunnable hold as ordinary pending
+// work (the dispatcher's next admission), its payload rewritten WITHOUT
+// the intent marker so the promoted content is exactly the user's fold.
+func (q *Queries) ConfirmWebQueueInterruptIntent(ctx context.Context, arg ConfirmWebQueueInterruptIntentParams) (int64, error) {
+	result, err := q.exec(ctx, q.confirmWebQueueInterruptIntentStmt, confirmWebQueueInterruptIntent,
+		arg.PayloadJson,
+		arg.UpdatedAt,
+		arg.SessionID,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const countWebQueueCanceledItems = `-- name: CountWebQueueCanceledItems :one
 SELECT COUNT(*) FROM web_queue_items
 WHERE session_id = ? AND state = 'canceled'
@@ -153,10 +293,19 @@ func (q *Queries) CountWebQueueMutationReceipts(ctx context.Context, sessionID s
 }
 
 const countWebQueuePendingItems = `-- name: CountWebQueuePendingItems :one
-SELECT COUNT(*) FROM web_queue_items
-WHERE session_id = ? AND state = 'pending'
+SELECT COUNT(*) FROM web_queue_items AS i
+WHERE i.session_id = ? AND (i.state = 'pending'
+    OR (i.state = 'leased' AND i.attempt_fence = 0)
+    OR (i.state = 'leased' AND i.execution_id IS NULL
+        AND json_extract(i.payload_json, '$.webQueueInterrupt') IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM web_queue_items AS r
+            WHERE r.session_id = i.session_id AND r.execution_id = i.id
+                AND r.state = 'leased')))
 `
 
+// Occupied pending slots (plan 4.1): pending rows, rows an interrupt holds
+// reserved (fence 0, they return on expiry), and a draft-only intent, which
+// becomes pending on confirm.
 func (q *Queries) CountWebQueuePendingItems(ctx context.Context, sessionID string) (int64, error) {
 	row := q.queryRow(ctx, q.countWebQueuePendingItemsStmt, countWebQueuePendingItems, sessionID)
 	var count int64
@@ -191,6 +340,73 @@ type DeleteExpiredStagedWebQueueBlobsParams struct {
 // the cutoff is a plain string compare; committed rows never match.
 func (q *Queries) DeleteExpiredStagedWebQueueBlobs(ctx context.Context, arg DeleteExpiredStagedWebQueueBlobsParams) (int64, error) {
 	result, err := q.exec(ctx, q.deleteExpiredStagedWebQueueBlobsStmt, deleteExpiredStagedWebQueueBlobs, arg.SessionID, arg.ExpiryCutoff)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const failWebQueueReservedItems = `-- name: FailWebQueueReservedItems :execrows
+UPDATE web_queue_items
+SET state = 'uncertain', execution_outcome = 'uncertain', last_error = ?,
+    execution_id = NULL, attempt_fence = NULL, revision = revision + 1,
+    updated_at = ?
+WHERE session_id = ? AND execution_id = ? AND attempt_fence = ?
+  AND state = 'leased'
+`
+
+type FailWebQueueReservedItemsParams struct {
+	LastError    sql.NullString `json:"last_error"`
+	UpdatedAt    int64          `json:"updated_at"`
+	SessionID    string         `json:"session_id"`
+	ExecutionID  sql.NullString `json:"execution_id"`
+	AttemptFence sql.NullInt64  `json:"attempt_fence"`
+}
+
+// Signal-window crash reconciliation (plan 2.3b step 3): the cancel
+// outcome is unknown, so the reserved items settle uncertain -- never
+// auto-run, never auto-retried; only queue_retry (a fresh identity) may
+// act on them.
+func (q *Queries) FailWebQueueReservedItems(ctx context.Context, arg FailWebQueueReservedItemsParams) (int64, error) {
+	result, err := q.exec(ctx, q.failWebQueueReservedItemsStmt, failWebQueueReservedItems,
+		arg.LastError,
+		arg.UpdatedAt,
+		arg.SessionID,
+		arg.ExecutionID,
+		arg.AttemptFence,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const foldWebQueueReservedItems = `-- name: FoldWebQueueReservedItems :execrows
+UPDATE web_queue_items
+SET state = 'canceled', execution_id = NULL, attempt_fence = NULL,
+    revision = revision + 1, updated_at = ?
+WHERE session_id = ? AND execution_id = ? AND attempt_fence = ?
+  AND state = 'leased'
+`
+
+type FoldWebQueueReservedItemsParams struct {
+	UpdatedAt    int64          `json:"updated_at"`
+	SessionID    string         `json:"session_id"`
+	ExecutionID  sql.NullString `json:"execution_id"`
+	AttemptFence sql.NullInt64  `json:"attempt_fence"`
+}
+
+// Confirmed cancel: the reserved refs take the DECLARED canceled state
+// (plan 1.1 -- no new state is introduced) and their reservation identity
+// retires with the confirmation (plan 3.1: a stale reservation can never
+// re-enter a later execution).
+func (q *Queries) FoldWebQueueReservedItems(ctx context.Context, arg FoldWebQueueReservedItemsParams) (int64, error) {
+	result, err := q.exec(ctx, q.foldWebQueueReservedItemsStmt, foldWebQueueReservedItems,
+		arg.UpdatedAt,
+		arg.SessionID,
+		arg.ExecutionID,
+		arg.AttemptFence,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -402,6 +618,63 @@ func (q *Queries) InsertWebQueueOpReceipt(ctx context.Context, arg InsertWebQueu
 	return err
 }
 
+const listWebQueueAbandonedIntents = `-- name: ListWebQueueAbandonedIntents :many
+SELECT id, session_id, client_op_id, seq, revision, state, payload_json, op_digest, execution_id, attempt_fence, created_at, updated_at, last_error, execution_outcome FROM web_queue_items
+WHERE session_id = ? AND state = 'leased' AND execution_id IS NULL
+  AND attempt_fence IS NULL
+  AND json_extract(payload_json, '$.webQueueInterrupt') IS NOT NULL
+  AND updated_at <= ?2
+`
+
+type ListWebQueueAbandonedIntentsParams struct {
+	SessionID string `json:"session_id"`
+	Deadline  int64  `json:"deadline"`
+}
+
+// Candidates for the signal-window reconciliation (plan 2.3b step 3):
+// leased intent rows whose reservation deadline (their untouched
+// updated_at, armed at insert and re-armed by every live claim) has
+// passed -- i.e. intents no live sender can still be signaling. The read
+// is advisory; the reconciliation claim itself is the guarded
+// AbandonWebQueueInterruptIntent write inside its own transaction.
+func (q *Queries) ListWebQueueAbandonedIntents(ctx context.Context, arg ListWebQueueAbandonedIntentsParams) ([]WebQueueItem, error) {
+	rows, err := q.query(ctx, q.listWebQueueAbandonedIntentsStmt, listWebQueueAbandonedIntents, arg.SessionID, arg.Deadline)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WebQueueItem{}
+	for rows.Next() {
+		var i WebQueueItem
+		if err := rows.Scan(
+			&i.ID,
+			&i.SessionID,
+			&i.ClientOpID,
+			&i.Seq,
+			&i.Revision,
+			&i.State,
+			&i.PayloadJson,
+			&i.OpDigest,
+			&i.ExecutionID,
+			&i.AttemptFence,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.LastError,
+			&i.ExecutionOutcome,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWebQueueActionablePage = `-- name: ListWebQueueActionablePage :many
 SELECT id, session_id, client_op_id, seq, revision, state, payload_json, op_digest, execution_id, attempt_fence, created_at, updated_at, last_error, execution_outcome FROM web_queue_items
 WHERE session_id = ? AND state != 'done' AND seq > ?2
@@ -471,6 +744,56 @@ type ListWebQueueDonePageParams struct {
 // One done-history snapshot page, newest first (plan 4.5).
 func (q *Queries) ListWebQueueDonePage(ctx context.Context, arg ListWebQueueDonePageParams) ([]WebQueueItem, error) {
 	rows, err := q.query(ctx, q.listWebQueueDonePageStmt, listWebQueueDonePage, arg.SessionID, arg.BeforeSeq, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WebQueueItem{}
+	for rows.Next() {
+		var i WebQueueItem
+		if err := rows.Scan(
+			&i.ID,
+			&i.SessionID,
+			&i.ClientOpID,
+			&i.Seq,
+			&i.Revision,
+			&i.State,
+			&i.PayloadJson,
+			&i.OpDigest,
+			&i.ExecutionID,
+			&i.AttemptFence,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.LastError,
+			&i.ExecutionOutcome,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWebQueuePriorityItem = `-- name: ListWebQueuePriorityItem :many
+SELECT id, session_id, client_op_id, seq, revision, state, payload_json, op_digest, execution_id, attempt_fence, created_at, updated_at, last_error, execution_outcome FROM web_queue_items
+WHERE session_id = ? AND state = 'pending'
+  AND json_extract(payload_json, '$.webQueuePriority') = 1
+ORDER BY seq ASC
+LIMIT 1
+`
+
+// Branch 6 (plan 2.3b step 4): the oldest CONFIRMED priority intent --
+// marked durably in its payload (exact JSON field, never a substring
+// of user content) so the priority survives restarts -- is admitted
+// ALONE, ahead of any normal pending prefix.
+func (q *Queries) ListWebQueuePriorityItem(ctx context.Context, sessionID string) ([]WebQueueItem, error) {
+	rows, err := q.query(ctx, q.listWebQueuePriorityItemStmt, listWebQueuePriorityItem, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -583,6 +906,36 @@ func (q *Queries) PromoteWebQueueItemCAS(ctx context.Context, arg PromoteWebQueu
 		arg.SessionID,
 		arg.ID,
 		arg.Revision,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWebQueueOpsOutcomeForItem = `-- name: SetWebQueueOpsOutcomeForItem :execrows
+UPDATE web_queue_ops
+SET outcome = ?, settled_at = ?
+WHERE session_id = ? AND item_id = ? AND outcome = 'accepted'
+`
+
+type SetWebQueueOpsOutcomeForItemParams struct {
+	Outcome   string `json:"outcome"`
+	SettledAt int64  `json:"settled_at"`
+	SessionID string `json:"session_id"`
+	ItemID    string `json:"item_id"`
+}
+
+// Receipt projection by item (plan 1.1): an interrupt receipt settles
+// from accepted to its confirmed (dispatched) / expired / uncertain
+// outcome. Only accepted receipts move -- a settled receipt is never
+// rewritten.
+func (q *Queries) SetWebQueueOpsOutcomeForItem(ctx context.Context, arg SetWebQueueOpsOutcomeForItemParams) (int64, error) {
+	result, err := q.exec(ctx, q.setWebQueueOpsOutcomeForItemStmt, setWebQueueOpsOutcomeForItem,
+		arg.Outcome,
+		arg.SettledAt,
+		arg.SessionID,
+		arg.ItemID,
 	)
 	if err != nil {
 		return 0, err
