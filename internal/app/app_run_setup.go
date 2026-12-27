@@ -480,6 +480,8 @@ func prepareExecuteRun(env RunEnv, ctx context.Context, req RunRequest) (_ conte
 		MaxTokens:         overrides.MaxTokens,
 		AllowPeakHours:    overrides.AllowPeakHours,
 		DisableSubAgents:  overrides.DisableSubAgents,
+		// Set only for the fresh-session review turn rush starts itself.
+		AutomaticReviewerPass: overrides.AutomaticReviewerPass,
 		// Supervision (design doc §7): per-run opt-out/retune, `rush run
 		// --no-supervision`/`--supervision-interval`. Zero-value overrides
 		// (false/0) mean "no override", identically to every other field
