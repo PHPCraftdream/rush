@@ -366,6 +366,8 @@ be un-spawned; the gate is at dispatch.
 
 ## Item B (#824) — authoritative consent ledger in OS-backed credential storage
 
+**Declined by the operator on 2026-12-27; not to be built. Kept for the record.**
+
 ### B.1 Current behavior (verified anchors)
 
 - Plaintext `project-consent.json` (`consent.go:54-56`) written 0600 by
