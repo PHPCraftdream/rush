@@ -763,8 +763,22 @@ func createSessionWithAdmission(ctx context.Context, name string, m config.MCPCo
 			},
 		},
 	)
-
-	session, err := client.Connect(lifetimeCtx, transport, nil)
+	// Launch admission immediately before the process starts / the SDK
+	// connects: for stdio the child spawns inside Connect, so the gate is
+	// the last check before any side effect. Consulted fresh per attempt
+	// (the paced reconnect path re-runs it on every retry); a typed
+	// denial is terminal for this attempt, never stale-retried.
+	var session *mcp.ClientSession
+	err = m.AuthorizeLaunch(lifetimeCtx)
+	if err == nil {
+		session, err = client.Connect(lifetimeCtx, transport, nil)
+	}
+	if denial := mcpdial.LaunchDenial(transport); denial != nil {
+		if session != nil {
+			_ = session.Close()
+		}
+		err = denial
+	}
 	mcpdial.TrackStdio(transport)
 	stopInitTimer()
 	timeoutErrCause := context.Cause(lifetimeCtx)

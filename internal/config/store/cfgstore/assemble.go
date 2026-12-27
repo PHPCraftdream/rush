@@ -123,6 +123,7 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	if err := c.mergeWorkspace(spec); err != nil {
 		return nil, err
 	}
+	c.pinMCPLaunchAdmissions(spec.Screen.LaunchAdmission())
 	// After every file: the flag wins.
 	if spec.Debug {
 		cfg.Options.Debug = true
@@ -145,12 +146,21 @@ func AssembleCandidate(spec CandidateSpec) (*Candidate, error) {
 	}
 
 	// .mcp.json servers (Claude Code format); rush config takes precedence.
+	admission := spec.Screen.LaunchAdmission()
+	mcpTrust := &ConfigStore{workingDir: spec.WorkingDir, globalDataPath: spec.GlobalDataPath}
 	c.ExternalPaths = docread.McpJSONCandidatePaths(spec.WorkingDir)
 	c.External, _, err = docread.LoadExternalMCPDocumentsStableForWorkingDir(c.ExternalPaths, c.Fingerprints, spec.WorkingDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load external MCP config: %w", err)
 	}
-	docread.MergeExternalMCPServersFromDocuments(cfg, c.Documents, spec.Screen.Documents(c.External))
+	docread.MergeExternalMCPServersFromDocuments(cfg, c.Documents, spec.Screen.Documents(c.External), func(documentPath, name string) {
+		// Exact precedence: only the actually assigned (winning) external
+		// entry is bound; global external files stay exempt.
+		if mcpTrust.globalConfigFile(documentPath) {
+			return
+		}
+		cfg.MCP[name] = cfg.MCP[name].WithLaunchAdmission(admission)
+	})
 	if spec.AfterExternal != nil {
 		spec.AfterExternal()
 	}
@@ -273,6 +283,39 @@ func validateLimits(options *cfgmodel.Options) error {
 		return err
 	}
 	return cfgmodel.ValidateRunLimits(options)
+}
+
+// pinMCPLaunchAdmissions pins the screen's captured launch admission onto
+// exactly the cfg.MCP entries the project-tier documents the candidate
+// actually applied define: the consent-screened rush documents plus the
+// merged workspace config (participating only when actually merged, judged
+// by the workspace path's global classification). Disabled-only overlays
+// and JSON null do not authorize a launch. A nil admission pins nothing.
+func (c *Candidate) pinMCPLaunchAdmissions(admission cfgmodel.MCPLaunchAdmission) {
+	if admission == nil || c.Config == nil || len(c.Config.MCP) == 0 {
+		return
+	}
+	trust := &ConfigStore{workingDir: c.WorkingDir, globalDataPath: c.GlobalDataPath}
+	defined := map[string]struct{}{}
+	for _, document := range c.ScreenedDocuments {
+		if !document.Present || len(document.Data) == 0 || trust.globalConfigFile(document.Path) {
+			continue
+		}
+		for _, name := range docread.MCPLaunchEntries(document.Data) {
+			defined[name] = struct{}{}
+		}
+	}
+	if len(c.WorkspaceDocument) > 0 && !trust.globalConfigFile(c.WorkspacePath) {
+		for _, name := range docread.MCPLaunchEntries(c.WorkspaceDocument) {
+			defined[name] = struct{}{}
+		}
+	}
+	for name := range c.Config.MCP {
+		if _, ok := defined[name]; !ok {
+			continue
+		}
+		c.Config.MCP[name] = c.Config.MCP[name].WithLaunchAdmission(admission)
+	}
 }
 
 // projectScopedProviders derives the project-tier provenance of the merged
