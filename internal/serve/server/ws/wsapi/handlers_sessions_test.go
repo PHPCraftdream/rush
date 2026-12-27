@@ -32,7 +32,6 @@ import (
 
 	sessionlock "github.com/PHPCraftdream/rush/internal/session/proc/sessionlock"
 	coresession "github.com/PHPCraftdream/rush/internal/session/service"
-	session "github.com/PHPCraftdream/rush/internal/session/service"
 	"github.com/PHPCraftdream/rush/internal/store/message"
 	"github.com/stretchr/testify/require"
 )
@@ -161,7 +160,7 @@ func TestHandleListSessions_LiveRunDriverAnnotation(t *testing.T) {
 	client.ResizeSendChan(100)
 	hub.Register(client)
 
-	list := func() []session.Session {
+	list := func() []coresession.Session {
 		handleListSessions(ctx, a, client, WSMessage{ID: "req", Type: CmdListSessions})
 		replies := drainSessionsListReplies(t, client)
 		require.NotEmpty(t, replies, "handleListSessions must reply with a sessions_list event")
