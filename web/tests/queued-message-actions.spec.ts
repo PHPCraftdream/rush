@@ -85,6 +85,8 @@ async function framesOfType(page: Page, type: string) {
 
 // ── Visibility: buttons only show while the session is busy ────────────────
 
+const readPageTime = () => Date.now();
+
 const TAB_ONLY_WARNING =
   "Queued messages live only in this tab and are lost if you reload or close it.";
 
@@ -276,7 +278,7 @@ test("the queue warns while offline and flushes once when the agent goes idle af
   await expect(page.getByText("Queue · 1")).toBeVisible();
   await expect(warning).toBeHidden();
 
-  const now = await page.evaluate(() => Date.now());
+  const now = await page.evaluate(readPageTime);
   await page.clock.pauseAt(new Date(now + 1000));
   await page.evaluate(closeMockSocket);
   await page.clock.runFor(50);
