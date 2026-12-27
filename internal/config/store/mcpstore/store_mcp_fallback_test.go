@@ -87,6 +87,8 @@ func (p *fallbackTestPort) ScreenProjectDocuments(docs []docread.StableConfigDoc
 	return docs
 }
 
+func (p *fallbackTestPort) MCPLaunchAdmission(string) cfgmodel.MCPLaunchAdmission { return nil }
+
 func (p *fallbackTestPort) ApproveMCPEntry([]byte, string) { p.unexpected("ApproveMCPEntry") }
 
 func newFallbackLockedFiles() *LockedFiles {

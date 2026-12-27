@@ -677,6 +677,9 @@ type Port interface {
 	CommitDiskWrite()
 	// ScreenProjectDocuments returns docs as a reload would apply them.
 	ScreenProjectDocuments(docs []docread.StableConfigDocument) []docread.StableConfigDocument
+	// MCPLaunchAdmission returns the consent admission governing MCP launches
+	// resolved from the given document path (nil when none applies).
+	MCPLaunchAdmission(path string) cfgmodel.MCPLaunchAdmission
 	// ApproveMCPEntry admits the entry an operator's own write put into document.
 	ApproveMCPEntry(document []byte, name string)
 }

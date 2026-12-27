@@ -135,7 +135,26 @@ revoke, migration) bumps the project epoch inside the same locked rewrite
      (`internal/agent/runtime/exec/toolset/component.go:561`) — the
      runner carries the project tier + admitted artefact and re-admits at
      fire time; MCP launch/substitution re-launch (`screenServer`,
-     config_trust.go:224-242); transport proxy: the merge
+     config_trust.go:224-242) — **no MCP consent gate ships anywhere in
+     this branch: not at launch-time substitutions, not at Connect, not
+     funnel-only.** Why MCP is intentionally deferred: its mutation
+     paths are copy-on-write publication, not a `Load`/reload —
+     `internal/config/store/mcpstore/store_mcp_transaction.go:787-788`
+     reassigns a same-name/old-name definition independently of any
+     reload (the replace fallback `cfg.MCP[result.OldName] =
+     cloneMCPConfig(result.FallbackConfig)`), which can reveal a
+     previously shadowed project `.mcp.json` entry (shadowing there is
+     merge precedence across tiers, not `screenServer`'s prev/cur diff),
+     and the startup/retire fallback path
+     `internal/agent/tools/mcp/mutation_fallback.go`
+     (`startFallbackAfterRetirement` :14, fallback assignment :44-45,
+     serving `:198`) re-launches from that same captured config.
+     Future work (design gap to close per A.4): pin the effective
+     launch provenance and the consent artefact to the exact mutation
+     snapshot (revision, not name map) taken when the mutation was
+     prepared, and gate both each launch-time substitution and the
+     final `client.Connect` (`internal/agent/tools/mcp/session.go:767`)
+     on the shared funnel, preserving global servers and lifecycle; transport proxy: the merge
      (`internal/agent/provider/nettransport/config.go:43`) is pure, so the
      gate sits at the callers of the provider-bound client factory
      (`client.go:240-246`), not inside it (the config package cannot
@@ -365,6 +384,8 @@ be un-spawned; the gate is at dispatch.
 ---
 
 ## Item B (#824) — authoritative consent ledger in OS-backed credential storage
+
+**Declined by the operator on 2026-12-27; not to be built. Kept for the record.**
 
 ### B.1 Current behavior (verified anchors)
 

@@ -8,6 +8,20 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Security: when a reload fails after the project consent record changed, Rush now publishes a global-only fallback built from standby inputs captured while the config was healthy: the revoked project's providers, hooks and MCP servers are dropped, no damaged or edited file is re-read, and every global command substitution still runs exactly as often as before.
+
+- Fixed: project MCP launches recheck project consent at launch time against the captured config, including mutations that would reveal a hidden `.mcp.json`, so a consent rejection takes effect before any substitutions or launch without waiting for a reload; global MCP servers are unaffected. Existing sessions are not killed.
+
+- Fixed: a CLI driver claim now promptly replays the wakes that were held for another session, instead of leaving them parked until the first heartbeat tick.
+
+- Fixed: a stopped sub-agent delegation is reported as cancelled, retaining its partial output, instead of appearing to have completed.
+
+- Fixed: the web "rerun from this message" action refuses while a separate `rush run` still drives the session, also between its turns; nothing is deleted then. A marker left by a crashed run does not block it.
+
+- Security: public OpenAI Responses and Codex WebSocket dials and writes (including pooled connections) recheck project consent, and a denial terminates the exchange without retry or HTTP fallback.
+
+- Fixed: project PreToolUse hooks recheck project consent at fire time against the captured config, so a consent rejection takes effect without waiting for a reload; global hooks are unaffected.
+
 - Fixed: a `git` call without a subcommand, such as a worktree hook running `git --version`, no longer fails.
 
 - Fixed: approved project provider shells and ordinary provider requests recheck project consent against the captured config, so a consent rejection takes effect without waiting for a reload.

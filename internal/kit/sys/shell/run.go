@@ -133,6 +133,28 @@ func execHandlerOption(blockFuncs []BlockFunc, registerProcess func(int)) interp
 	return interp.ExecHandler(handler)
 }
 
+// gatedExternalExecHandlerOption returns an interp.RunnerOption installing
+// the standard Rush handler chain with one addition: before an external
+// process launch reaches the process-group base handler, gate is consulted
+// and a denial aborts that command (and the substitution). Builtins and
+// in-process dispatch above the base are untouched — callers admit the
+// whole substitution at its entry instead. This is the MCP launch path's
+// nested-$(...) fence; no other consumer may install it.
+func gatedExternalExecHandlerOption(blockFuncs []BlockFunc, gate LaunchGate) interp.RunnerOption {
+	base := shexec.ProcessGroupExecHandler(shexec.DefaultKillTimeout, nil)
+	handler := base
+	for _, mw := range slices.Backward(standardHandlers(blockFuncs, nil)) {
+		handler = mw(handler)
+	}
+	gated := func(ctx context.Context, args []string) error {
+		if err := gate(ctx); err != nil {
+			return err
+		}
+		return handler(ctx, args)
+	}
+	return interp.ExecHandler(gated)
+}
+
 // nonInteractiveEnvVars are forced on every shell execution to prevent
 // commands from hanging on a nonexistent TTY. These are always applied
 // regardless of the caller's environment because Rush shells are never

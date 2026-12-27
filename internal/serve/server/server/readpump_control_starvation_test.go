@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,7 +15,11 @@ import (
 	"charm.land/fantasy"
 	"github.com/PHPCraftdream/rush/internal/agent"
 	session "github.com/PHPCraftdream/rush/internal/session/service"
+	"github.com/PHPCraftdream/rush/internal/session/service/routed"
+	sessionhosts "github.com/PHPCraftdream/rush/internal/session/state/sessionhosts"
+	"github.com/PHPCraftdream/rush/internal/store/db"
 	"github.com/PHPCraftdream/rush/internal/store/message"
+	"github.com/PHPCraftdream/rush/internal/store/treestore"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -355,5 +362,214 @@ func waitForSaturation(t *testing.T, tap *Client, n int) {
 		case <-deadline:
 			t.Fatalf("timed out waiting for %d saturating handlers to report busy=true (saw %d)", n, count)
 		}
+	}
+}
+
+// rerunIdleCoordinator is a blockingCoordinator that reports IDLE and accepts
+// reservations, so a rerun frame can walk the full handleRerunMessage path
+// (cancel -> idle poll -> ReserveExclusive -> external session probe ->
+// truncation transaction -> handoff). The blockingCoordinator is embedded by
+// POINTER (it contains a sync.Mutex; copying the value would copy it), and
+// its Run-family bodies are never reached except through the overrides below.
+type rerunIdleCoordinator struct {
+	*blockingCoordinator
+
+	mu      sync.Mutex
+	started []string
+}
+
+func newRerunIdleCoordinator() *rerunIdleCoordinator {
+	release := make(chan struct{})
+	close(release)
+	return &rerunIdleCoordinator{blockingCoordinator: newBlockingCoordinator(release)}
+}
+
+func (f *rerunIdleCoordinator) IsSessionBusy(sessionID string) bool { return false }
+
+func (f *rerunIdleCoordinator) ReserveExclusive(ctx context.Context, sessionID string) (holdCtx context.Context, epoch uint64, cancel context.CancelFunc, ok bool) {
+	return ctx, 1, func() {}, true
+}
+
+func (f *rerunIdleCoordinator) RunWithReservedOwnership(ctx context.Context, sessionID, prompt string, epoch uint64, cancel context.CancelFunc, onHandoff func(), smart, fast *agent.ModelOverride, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
+	onHandoff()
+	f.mu.Lock()
+	f.started = append(f.started, sessionID)
+	f.mu.Unlock()
+	return nil, nil
+}
+
+func (f *rerunIdleCoordinator) startedSessions() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.started...)
+}
+
+// readReplyFrame drains the real socket until a server->client frame with the
+// given request ID arrives (unrelated broadcasts interleave freely). The read
+// deadline — set BEFORE every ReadMessage, since a wall-clock loop cannot
+// bound a blocked read — gives the same bounded patience replyByID uses on
+// the in-process client channel.
+func readReplyFrame(t *testing.T, conn *websocket.Conn, id string) WSMessage {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		require.NoError(t, conn.SetReadDeadline(deadline), "SetReadDeadline failed on the client-side connection")
+		_, raw, err := conn.ReadMessage()
+		require.NoError(t, err, "socket closed while waiting for the reply frame")
+		var env WSMessage
+		require.NoError(t, json.Unmarshal(raw, &env))
+		if env.ID == id {
+			return env
+		}
+	}
+}
+
+// TestWSFrameRerunDriverGuard_TwoPhases is the PUBLIC-surface two-phase
+// acceptance of the durable driver guard, replayed over a REAL /ws socket in
+// BOTH healthy store layouts (shared default and per-tree routing): the rerun
+// frame goes through the production
+// upgrade->hello->register->readPump->dispatch->wsapi path via
+// dialTestWS/sendWS, and the guard lives in the truncation transaction
+// (RerunTruncateParams.DriverDataDir ->
+// sessionhosts.AssertNoLiveSessionDriverInTx), so refusal and retry success are
+// observable in the frame stream exactly as a browser tab sees them.
+//
+// Phase 1: a second real sessionhosts.HostStore — a foreign `rush run` CLI
+// with its own host identity, a REAL OS host lock file under the SAME
+// resolved data directory the production liveness probe reads, and the
+// DURABLE session_drivers marker claimed through the routed writer (the
+// route lease released per call, exactly the production SessionHandles
+// contract) — holds the marker with NO turn and NO session lock (the
+// idle-CLI window). The rerun frame must come back as EventError containing
+// "already driven by another", with the target and tail intact and no turn
+// handed off.
+//
+// Phase 2: after SimulateCrashForTest the marker row remains; the retried
+// frame must come back as EventResponse with the tail truncated, the kept
+// pre-target history intact, and the replacement turn started.
+//
+// Revert-checks (each mutant is caught by a DIFFERENT phase):
+//
+//   - Unwired (no DriverDataDir passed, the transaction guard never runs):
+//     Phase 1 fails — the frame comes back EventResponse and the target and
+//     tail are destroyed while a live CLI still drives the session.
+//   - Overly strict mutant (AssertNoLiveSessionDriverInTx refuses ANY driver
+//     row regardless of host liveness — e.g. dropping the HostStatusDead
+//     escape): Phase 2 fails — the crashed CLI's marker row is asserted to
+//     remain, so the mutant refuses the retry and the EventResponse
+//     assertion goes red (the positive acceptance alone necessarily
+//     passes pre-fix, which is exactly why the Phase-1 live refusal is
+//     required as its pair).
+func TestWSFrameRerunDriverGuard_TwoPhases(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		perTree bool
+	}{
+		{"shared", false},
+		{"per_tree", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Cannot use t.Parallel(): newAttachmentsTestApp calls t.Setenv.
+			workingDir := t.TempDir()
+			if tc.perTree {
+				require.NoError(t, os.WriteFile(filepath.Join(workingDir, "rush.json"),
+					[]byte(`{"options":{"store":{"layout":"per_tree"}}}`), 0o600))
+				t.Setenv(treestore.SwitchEnv, "1")
+			}
+			a := newAttachmentsTestApp(t, workingDir, t.TempDir())
+			ctx := t.Context()
+
+			sess, err := a.Sessions.Create(ctx, "ws rerun driver guard")
+			require.NoError(t, err)
+			create := func(role message.MessageRole, text string) message.Message {
+				m, createErr := a.Messages.Create(ctx, sess.ID, message.CreateMessageParams{
+					Role:  role,
+					Parts: []message.ContentPart{message.TextContent{Text: text}},
+				})
+				require.NoError(t, createErr)
+				return m
+			}
+			kept := create(message.User, "kept history")
+			target := create(message.User, "rerun me")
+			tail := create(message.Assistant, "old reply")
+
+			// Layout precondition, asserted on the REAL service: a per-tree
+			// session is a tree resident (RequireShared refuses with
+			// ErrNotRouted), a shared-layout one is not.
+			if tc.perTree {
+				require.ErrorIs(t, routed.RequireShared(ctx, a.Sessions, sess.ID), treestore.ErrNotRouted,
+					"precondition: a per-tree session")
+			} else {
+				require.NoError(t, routed.RequireShared(ctx, a.Sessions, sess.ID),
+					"precondition: a shared-layout session")
+			}
+
+			// The foreign idle CLI: its own host identity with a REAL OS host
+			// lock file under the App's resolved data directory (the same
+			// directory the production liveness probe reads — required for
+			// Phase 2's dead-host admission), claiming the durable marker
+			// through the routed writer, route lease released per call.
+			foreign := sessionhosts.NewHostStore(a.DB(), a.DataDirectory(), os.Getpid()+4242, "ws-guard-foreign-cli")
+			t.Cleanup(func() { _ = foreign.Close(context.Background()) })
+			foreign.RouteSessions(func(ctx context.Context, sessionID string) (*sql.DB, func(), error) {
+				w, _, release, routeErr := routed.SessionHandles(ctx, a.Sessions, sessionID, a.DB(), a.DB())
+				return w, release, routeErr
+			})
+			require.NoError(t, foreign.ClaimSessionDriver(ctx, sess.ID))
+			foreignHostID := foreign.HostID()
+			require.NotEmpty(t, foreignHostID)
+			// Explicit physical host-lock precondition: the claimed marker's
+			// liveness rests on a real OS lock file, not a timestamp.
+			_, statErr := os.Stat(sessionhosts.HostLockPath(a.DataDirectory(), foreignHostID))
+			require.NoError(t, statErr, "the foreign CLI's host lock file must exist on disk")
+
+			coord := newRerunIdleCoordinator()
+			a.AgentCoordinator = coord
+
+			s := &Server{app: a, hub: newHub()}
+			go s.hub.Run(ctx)
+
+			conn, _ := dialTestWS(t, s)
+
+			// Phase 1 over the real socket: refused while the CLI is live.
+			payload, err := json.Marshal(RerunMessagePayload{SessionID: sess.ID, MessageID: target.ID})
+			require.NoError(t, err)
+			sendWS(t, conn, WSMessage{ID: "rerun-guard-1", Type: CmdRerunMessage, Payload: payload})
+			reply := readReplyFrame(t, conn, "rerun-guard-1")
+			require.Equal(t, EventError, reply.Type,
+				"a live foreign CLI driver must refuse the rerun frame (got: %s)", reply.Error)
+			require.Contains(t, reply.Error, "already driven by another",
+				"the refusal carries ErrSessionDrivenElsewhere's text")
+			require.Empty(t, coord.startedSessions(),
+				"no replacement turn may start while the CLI drives the session")
+			_, getErr := a.Messages.Get(ctx, sess.ID, target.ID)
+			require.NoError(t, getErr, "the target must survive a refused rerun")
+			_, getErr = a.Messages.Get(ctx, sess.ID, tail.ID)
+			require.NoError(t, getErr, "the tail must survive a refused rerun")
+
+			// Phase 2 over the real socket: the CLI crashes; the durable
+			// marker row remains (read back through the SAME routed writer
+			// the guard uses) and the retry succeeds.
+			require.NoError(t, foreign.SimulateCrashForTest())
+			w, _, release, handleErr := routed.SessionHandles(ctx, a.Sessions, sess.ID, a.DB(), a.DB())
+			require.NoError(t, handleErr)
+			row, err := db.New(w).GetSessionDriver(ctx, sess.ID)
+			// The routed lease is released immediately after the read, BEFORE
+			// the assertions: a fatal require must not leak it.
+			release()
+			require.NoError(t, err, "the crashed CLI's durable marker row must remain")
+			require.Equal(t, foreignHostID, row.HostID)
+
+			sendWS(t, conn, WSMessage{ID: "rerun-guard-2", Type: CmdRerunMessage, Payload: payload})
+			reply = readReplyFrame(t, conn, "rerun-guard-2")
+			require.Equal(t, EventResponse, reply.Type,
+				"the dead foreign CLI's marker lets the retry succeed (got: %s)", reply.Error)
+			left, err := a.Messages.List(ctx, sess.ID)
+			require.NoError(t, err)
+			require.Len(t, left, 1, "target and tail are truncated, earlier history kept")
+			require.Equal(t, kept.ID, left[0].ID)
+			require.Equal(t, []string{sess.ID}, coord.startedSessions(),
+				"the replacement turn is handed off after the retry succeeds")
+		})
 	}
 }

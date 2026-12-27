@@ -734,8 +734,7 @@ func (c *coordinator) deliverBatchHeldAnswer(ctx context.Context, callerSessionI
 
 // The wake cluster (wakeSession / drain build errors / the wake-schedule
 // lifetime filters) lives in runtime/wakectl as wakeComponent over the
-// WakeHost port; this file keeps the thin coordinator delegates and the
-// concrete port adapter.
+// WakeHost port; this file keeps the thin delegates and the port adapter.
 
 func (c *coordinator) wakeSession(ctx context.Context, sessionID string, fact bool) error {
 	return wakectl.NewWakeComponent(coordinatorWakeHost{coordinator: c}).WakeSession(ctx, sessionID, fact)
@@ -754,14 +753,22 @@ func StartWakeWorker(c Coordinator, store *sessionwake.WakeScheduleStore, awaitD
 	}
 }
 
-// wakeHasDriver reports that a wake of sessionID must launch nothing here. A
-// held wake goes to the recheck set; its notice is already durable.
+// wakeHasDriver reports that a wake of sessionID must launch nothing here.
+// A held wake is parked inside DriverHints; the claim's take-held returns it.
 func (c *coordinator) wakeHasDriver(sessionID string) bool {
-	if c.driverHints.AwaitingDriver() {
-		c.addToRecheckSet(sessionID)
-		return true
+	return c.driverHints.HoldOrIsExternal(sessionID)
+}
+
+// replayParkedWakesAfterClaim launches the wakes the awaiting hold parked.
+func (c *coordinator) replayParkedWakesAfterClaim() {
+	for _, sessionID := range c.driverHints.TakeHeldWakes() {
+		if c.driverHints.IsExternalDriver(sessionID) {
+			continue
+		}
+		if !c.launchRecheckWake(c.recheckContext(), sessionID) {
+			c.addToRecheckSet(sessionID)
+		}
 	}
-	return c.driverHints.IsExternalDriver(sessionID)
 }
 
 func (c *coordinator) handleDrainBuildError(sessionID string, buildErr error) error {

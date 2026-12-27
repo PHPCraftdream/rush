@@ -113,7 +113,6 @@ type Runner struct {
 	projectDir string
 }
 
-// NewRunner creates a Runner from the given hook configs. Each hook's
 // Matcher is compiled here so the Runner is self-sufficient; callers do
 // not have to pre-compile matchers on the config, and reloads or merges
 // that rebuild HookConfig values can't silently strip compiled state.
@@ -140,11 +139,12 @@ func NewRunner(hooks []config.HookConfig, cwd, projectDir string) *Runner {
 		}
 		compiled = append(compiled, ch)
 	}
-	return &Runner{
+	r := &Runner{
 		hooks:      compiled,
 		cwd:        cwd,
 		projectDir: projectDir,
 	}
+	return r
 }
 
 // Hooks returns the hook configs the runner was created with, in config
@@ -167,10 +167,37 @@ func (r *Runner) Run(ctx context.Context, eventName, sessionID, toolName, toolIn
 		return AggregateResult{Decision: DecisionNone}, nil
 	}
 
-	// Deduplicate by command string.
-	seen := make(map[string]bool, len(matching))
-	var deduped []config.HookConfig
+	// Use-time project consent (plan A.2-5 hooks): each matched entry is
+	// re-admitted fresh at the actual firing through its OWN pinned consent
+	// admission (HookConfig.HookConsentGate), captured when this Config's
+	// candidate was built — independent of reload, so a revoke denies the
+	// next firing even while the loaded snapshot still carries the hook.
+	// The filter runs BEFORE the command dedup below, so a denied project
+	// entry's skip can never hide a trusted global entry under dedup (the
+	// dedup `seen` set is built only from surviving entries). A denial is
+	// operator-visible, fail closed and non-blocking: the entry is skipped
+	// exactly like a wedged hook, the run and the turn continue.
+	admitted := make([]config.HookConfig, 0, len(matching))
 	for _, h := range matching {
+		if gate := h.HookConsentGate(); gate != nil {
+			if err := gate(ctx); err != nil {
+				slog.Warn(
+					"Project hook is not applied without consent; review it with `rush trust`",
+					"event", eventName,
+					"tool", toolName,
+					"command", h.Command,
+					"error", err,
+				)
+				continue
+			}
+		}
+		admitted = append(admitted, h)
+	}
+
+	// Deduplicate by command string.
+	seen := make(map[string]bool, len(admitted))
+	var deduped []config.HookConfig
+	for _, h := range admitted {
 		if seen[h.Command] {
 			continue
 		}
