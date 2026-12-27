@@ -2,7 +2,7 @@ import { AntiHookComponent, bind } from "@react-carburetor/core";
 import type { TReadonly } from "@react-carburetor/core";
 import { RotateCcw, X } from "lucide-react";
 import { queueSignal, serverQueue } from "../../../../state/queue/live";
-import type { QueueView, WireAttachment } from "../../../../state/queue/queueClient";
+import type { QueueView, WireAttachment } from "../../../../state/queue/client/queueClient";
 import { ServerQueueItem } from "./ServerQueueItem";
 
 /** Props of the server-owned queue section. */

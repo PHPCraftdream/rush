@@ -232,7 +232,7 @@ function backendItemCount(backend: QueueBackend, sessionID: string) {
 }
 
 // Mutation (one production TS line, must fail this test): in QueueClient
-// connect() (web/src/state/queue/queueClient.ts) delete the queue_status
+// connect() (web/src/state/queue/client/queueClient.ts) delete the queue_status
 // send over the outstanding op ids -- the lost-ack op never settles and the
 // drawer's pending marker never clears.
 test("§5.4 reconnect after a lost ack settles the op once", async ({ page }) => {
@@ -327,7 +327,7 @@ test("§5.4 cutover is refused while legacy work is pending", async ({ page }) =
 // lands, proving the old snapshot-barrier replay is really gone.
 
 // Mutation (one production TS line, must fail this test): in QueueClient's
-// onState probe branch (web/src/state/queue/queueClient.ts) replay the
+// onState probe branch (web/src/state/queue/client/queueClient.ts) replay the
 // session's still-outstanding sent ops right after the handshake (restoring
 // the removed snapshot-barrier replay) -- the op would go out a second time
 // before the held status settles it.
@@ -367,7 +367,7 @@ test("§5.4 a lost-ack op does not replay while its status reply is held, then s
 });
 
 // Mutation (one production TS line, must fail this test): in QueueClient's
-// connect() (web/src/state/queue/queueClient.ts) drop the `reportMissing:
+// connect() (web/src/state/queue/client/queueClient.ts) drop the `reportMissing:
 // true` flag from the queue_status payload -- the server stays silent about
 // an op it never saw and that op is never released for replay.
 test("§5.4 an op the server never saw replays only when its status reports missing", async ({ page }) => {

@@ -1,4 +1,4 @@
-import { QueueClient } from "./queueClient";
+import { QueueClient } from "./client/queueClient";
 import { ws } from "../../backend";
 import { queueSignal } from "./queueSignal";
 import { hasTrackedLegacyWork } from "./trackedLegacy";
