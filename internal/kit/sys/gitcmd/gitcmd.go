@@ -61,7 +61,9 @@ func commandIndex(args []string) int {
 func guardedArgs(args []string) []string {
 	index := commandIndex(args)
 	if index < 0 {
-		return append(append([]string{}, args...), commandFlags...)
+		// Without a command the flags go first: after `--version` git reads
+		// them as that option's arguments and fails.
+		return append(append([]string{}, commandFlags...), args...)
 	}
 	out := append([]string{}, args[:index]...)
 	out = append(out, commandFlags...)

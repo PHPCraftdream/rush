@@ -252,6 +252,13 @@ func TestCommandArgvFSMonitorAndHooks(t *testing.T) {
 	}
 }
 
+// A git call without a command, such as a hook's `git --version`, still runs.
+func TestCommandWithoutSubcommandStillRuns(t *testing.T) {
+	out, err := In(t.Context(), t.TempDir(), "--version")
+	require.NoError(t, err)
+	require.Contains(t, out, "git version")
+}
+
 func TestStatusDisablesConfiguredFSMonitorHelper(t *testing.T) {
 	root := testRepo(t, "main")
 	testGit(t, root, "config", "core.fsmonitor", "./monitor")
