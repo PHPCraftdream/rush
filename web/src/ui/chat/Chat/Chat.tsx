@@ -9,6 +9,7 @@ import type { IMessagesState } from "../../../state/transcript/MessagesCarbureto
 import { noticesCarburetor } from "../../../state/status/notices";
 import { queueCarburetor } from "../../../state/transcript/queue";
 import type { IQueueState } from "../../../state/transcript/QueueCarburetor";
+import { queueSignal, serverQueue } from "../../../state/queue/live";
 import { selectionCarburetor } from "../../../state/transcript/selection";
 import { sessionsCarburetor } from "../../../state/sessions/sessions";
 import type { ISessionsState } from "../../../state/sessions/SessionsCarburetor";
@@ -21,6 +22,7 @@ import { BusyIndicator } from "./transcript/BusyIndicator";
 import { ChatScroller } from "./transcript/ChatScroller";
 import { EmptyState } from "./transcript/EmptyState";
 import { QueueSection } from "./queue/QueueSection";
+import { ServerQueueSection } from "./queue/ServerQueueSection";
 import { SelectionToolbar } from "./selection/SelectionToolbar";
 import { TranscriptList } from "./transcript/TranscriptList";
 import { buildRenderItems } from "./transcript/buildRenderItems";
@@ -254,6 +256,8 @@ export class Chat extends AntiHookComponent<{}, IChatState> {
 
   /** Renders the pane. */
   public render() {
+    // Subscribes to the queue signal so the server-owned drawer swaps in as soon as the session is owned.
+    void this.useCarburetor(queueSignal).version;
     const { confirm } = this.state;
     const { activeSessionID } = this.useCarburetor(sessionsCarburetor);
     const { agentErrors } = this.useCarburetor(noticesCarburetor);
@@ -295,8 +299,13 @@ export class Chat extends AntiHookComponent<{}, IChatState> {
           {isBusy && <BusyIndicator sessionID={activeSessionID} />}
         </ChatScroller>
 
-        {queuedItems.length > 0 && activeSessionID && (
-          <QueueSection items={queuedItems} sessionID={activeSessionID} sessionBusy={isBusy} />
+        {/* Server-owned sessions read the drawer from the server queue view; everyone else keeps the tab-local one. */}
+        {activeSessionID && serverQueue.owns(activeSessionID) ? (
+          <ServerQueueSection sessionID={activeSessionID} />
+        ) : (
+          queuedItems.length > 0 && activeSessionID && (
+            <QueueSection items={queuedItems} sessionID={activeSessionID} sessionBusy={isBusy} />
+          )
         )}
 
         {selectedIDs.size > 0 && (
