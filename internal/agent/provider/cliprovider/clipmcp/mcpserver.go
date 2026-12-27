@@ -163,6 +163,8 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 		}
 	}
 
+	rejectOversizedToolArguments(srv)
+
 	rawHandler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return srv },
 		&mcp.StreamableHTTPOptions{
@@ -213,7 +215,8 @@ func NewRushMCPServer(ctx context.Context, perms permission.Service, sessions se
 // maxBridgeBodyBytes is the hard transport cap on any authenticated bridge
 // HTTP POST body, enforced before the MCP SDK decoder. It is deliberately
 // separate from (and far above) the configurable post-decode per-step limits.
-const maxBridgeBodyBytes = 16 << 20
+// A variable so the wiring test can set it below the SDK's own limit.
+var maxBridgeBodyBytes int64 = 16 << 20
 
 // bridgeBodyLimit wraps next so each POST body is capped at limit via
 // http.MaxBytesReader before decoding; chunked bodies are enforced the same
@@ -310,6 +313,24 @@ func trackToolCalls(srv *mcp.Server, tracker *clipspec.ToolTracker) {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if call, ok := req.(*mcp.CallToolRequest); ok {
 				defer tracker.Call(call.Params.Name)()
+			}
+			return next(ctx, method, req)
+		}
+	})
+}
+
+// maxToolArgumentsBytes caps the encoded arguments of any tool call before it
+// reaches the CLI bridge or tool handlers.
+const maxToolArgumentsBytes = 256 << 10
+
+// rejectOversizedToolArguments mounts receiving middleware that rejects any
+// *mcp.CallToolRequest whose encoded arguments exceed maxToolArgumentsBytes.
+func rejectOversizedToolArguments(srv *mcp.Server) {
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			call, ok := req.(*mcp.CallToolRequest)
+			if ok && call.Params != nil && len(call.Params.Arguments) > maxToolArgumentsBytes {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "Tool arguments exceed the 256 KiB CLI bridge limit; split the input into smaller calls."}}, IsError: true}, nil
 			}
 			return next(ctx, method, req)
 		}

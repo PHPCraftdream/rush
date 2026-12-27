@@ -5,6 +5,8 @@ package clipspec
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -72,6 +74,24 @@ func StreamLoop(metadata fantasy.ProviderMetadata) (LoopStop, bool) {
 
 // loopHistory is how many finished calls are kept; not less than the rule's window.
 const loopHistory = 32
+
+// clipBound caps one retained tool argument or result. The loop rule needs
+// only a signature; a single CLI line can be arbitrarily large, so the guard
+// keeps the SHA-256 checksum of the whole payload instead of the payload.
+const clipBound = 256 << 10
+
+// clip returns s, or a fixed short summary naming the full length and the
+// SHA-256 checksum of the whole string. The loop rule hashes the retained
+// text, so the digest keeps distinct oversized calls distinct: they must not
+// turn into false repeats. The summary is itself under the bound, so clipping
+// is idempotent — the `start` prefix is not clipped again in `add`.
+func clip(s string) string {
+	if len(s) <= clipBound {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	return fmt.Sprintf("[clipped: %d bytes; sha256 %s]", len(s), hex.EncodeToString(sum[:]))
+}
 
 // TurnGuard applies a RunGuard to one run. Nil-safe; used by one goroutine.
 type TurnGuard struct {
@@ -268,7 +288,7 @@ func (t *TurnGuard) observeBlocks(message json.RawMessage) {
 }
 
 func (t *TurnGuard) start(id, name, input string) {
-	t.calls[id] = fantasy.ToolCallContent{ToolCallID: id, ToolName: name, Input: input}
+	t.calls[id] = fantasy.ToolCallContent{ToolCallID: id, ToolName: name, Input: clip(input)}
 }
 
 func (t *TurnGuard) finish(id, output string) {
@@ -281,6 +301,8 @@ func (t *TurnGuard) finish(id, output string) {
 }
 
 func (t *TurnGuard) add(call fantasy.ToolCallContent, output string) {
+	call.Input = clip(call.Input)
+	output = clip(output)
 	if t.guard.Loop == nil {
 		return
 	}

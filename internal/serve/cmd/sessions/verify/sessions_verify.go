@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 
@@ -158,17 +159,29 @@ func (t *tailBuf) Bytes() []byte {
 	return append([]byte(nil), t.b...)
 }
 
+// fixTurnCommand is THE subprocess/capture seam for one fix turn: it
+// builds the child command for an existing executable's path (production
+// passes the current rush binary; tests pass the test binary's path) and
+// attaches the SAME shared bounded tail writer to BOTH stdout and stderr,
+// returning the command and that writer so the caller can read the tail
+// after the child exits. Production and tests delegate to this one
+// capture; no test ever re-creates a test-side buffer.
+func fixTurnCommand(ctx context.Context, exe, dir string, argv []string) (*exec.Cmd, *tailBuf) {
+	c := platform.Command(ctx, exe, argv...)
+	c.Dir = dir
+	var out tailBuf
+	c.Stdout = &out
+	c.Stderr = &out
+	return c, &out
+}
+
 // spawnFixTurn runs one fix turn on the session via a `rush run` child.
 func spawnFixTurn(ctx context.Context, sessionID, worktree, dataDir, prompt string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("fix turn: locate rush executable: %w", err)
 	}
-	c := platform.Command(ctx, exe, buildFixTurnArgs(sessionID, worktree, dataDir, prompt)...)
-	c.Dir = worktree
-	var out tailBuf
-	c.Stdout = &out
-	c.Stderr = &out
+	c, out := fixTurnCommand(ctx, exe, worktree, buildFixTurnArgs(sessionID, worktree, dataDir, prompt))
 	if err := c.Run(); err != nil {
 		return fmt.Errorf("fix turn (rush run) failed: %w; output tail:\n%s", err, apprun.VerifyTail(out.Bytes()))
 	}

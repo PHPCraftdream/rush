@@ -8,9 +8,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -92,6 +94,10 @@ type Task struct {
 	UntilReviewPass      bool
 	MaxAttempts          sql.NullInt64
 	SystemPromptIncludes string
+
+	// PromptTruncated is true when Prompt was cut to its first 200 bytes by
+	// a preview listing (ListPreview); omitted on full reads.
+	PromptTruncated bool `json:",omitempty"`
 }
 
 // deriveState maps (status, wait_reason) to the public State value: a pending
@@ -110,10 +116,13 @@ func deriveState(status TaskStatus, waitReason string) string {
 }
 
 // scanTask scans one row of taskColumns into t, setting Status and the
-// derived State. Shared by List, Get, and ClaimPendingAt.
-func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
+// derived State. Shared by List, Get, and ClaimPendingAt. Any extra dests
+// scan additional projected columns appended after taskColumns (preview's
+// prompt-length signal).
+func scanTask(scanner interface{ Scan(dest ...any) error }, extra ...any) (Task, error) {
 	var t Task
-	if err := scanner.Scan(&t.ID, &t.SessionID, &t.Prompt, &t.Role,
+	dests := append([]any{
+		&t.ID, &t.SessionID, &t.Prompt, &t.Role,
 		&t.MaxCost, &t.MaxTokens, &t.TimeoutSec, &t.Status,
 		&t.Cost, &t.Tokens, &t.ExitReason,
 		&t.CreatedAt, &t.StartedAt, &t.FinishedAt, &t.WorkspaceRoot,
@@ -123,7 +132,8 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (Task, error) {
 		&t.VerifyCommands, &t.VerifyRows, &t.VerifyWrap,
 		&t.WriteScope, &t.WriteDeny, &t.ScopeRevert,
 		&t.UntilReviewPass, &t.MaxAttempts, &t.SystemPromptIncludes,
-	); err != nil {
+	}, extra...)
+	if err := scanner.Scan(dests...); err != nil {
 		return Task{}, err
 	}
 	t.State = deriveState(t.Status, t.WaitReason)
@@ -532,10 +542,49 @@ func (s *Service) AddTask(ctx context.Context, t Task) (string, error) {
 // the web session list shows every workspace's sessions. A runner must NOT
 // use it to pick work; ClaimPending is the ownership-scoped path.
 func (s *Service) List(ctx context.Context, status TaskStatus) ([]Task, error) {
+	tasks, _, err := s.list(ctx, status, false)
+	return tasks, err
+}
+
+// ListPreview is List with the prompt column projected to its first 200
+// bytes (PromptTruncated set when the stored prompt was longer), capped at
+// 100 tasks. The second return value reports whether more than 100 tasks
+// matched (the rows beyond the cap were dropped, not returned).
+func (s *Service) ListPreview(ctx context.Context, status TaskStatus) ([]Task, bool, error) {
+	return s.list(ctx, status, true)
+}
+
+// previewPromptBytes is the byte cap applied to the prompt column by preview
+// listings.
+const previewPromptBytes = 200
+
+// previewColumns is taskColumns with prompt replaced by a byte-safe 200-byte
+// prefix projection: the cut happens on the raw BLOB (embedded NUL bytes
+// survive) and is cast back to TEXT; length(CAST(prompt AS BLOB)) is the
+// cut signal appended by list.
+var previewColumns = strings.Replace(taskColumns, ", prompt,",
+	", CAST(substr(CAST(prompt AS BLOB), 1, "+strconv.Itoa(previewPromptBytes)+") AS TEXT),", 1)
+
+// trimPartialUTF8Tail drops trailing bytes forming an incomplete UTF-8
+// sequence (a byte-level prompt cut can split a multi-byte rune).
+func trimPartialUTF8Tail(s string) string {
+	for len(s) > 0 {
+		if r, size := utf8.DecodeLastRuneInString(s); r != utf8.RuneError || size != 1 {
+			return s
+		}
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+func (s *Service) list(ctx context.Context, status TaskStatus, preview bool) ([]Task, bool, error) {
 	if err := s.ensure(ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	query := "SELECT " + taskColumns + " FROM queue_tasks"
+	if preview {
+		query = "SELECT " + previewColumns + ", length(CAST(prompt AS BLOB)) FROM queue_tasks"
+	}
 	var args []any
 	switch status {
 	case "":
@@ -548,23 +597,45 @@ func (s *Service) List(ctx context.Context, status TaskStatus) ([]Task, error) {
 		query += " WHERE status = ?"
 		args = append(args, string(status))
 	}
-	query += " ORDER BY created_at ASC"
+	if preview {
+		// One extra row beyond the cap is the "more exist" signal.
+		query += " ORDER BY created_at ASC, id ASC LIMIT 101"
+	} else {
+		query += " ORDER BY created_at ASC"
+	}
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
 	var tasks []Task
 	for rows.Next() {
-		t, err := scanTask(rows)
+		var t Task
+		var err error
+		var promptLen int64
+		if preview {
+			t, err = scanTask(rows, &promptLen)
+		} else {
+			t, err = scanTask(rows)
+		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
+		}
+		if preview && promptLen > previewPromptBytes {
+			t.PromptTruncated = true
+			t.Prompt = trimPartialUTF8Tail(t.Prompt)
 		}
 		tasks = append(tasks, t)
 	}
-	return tasks, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if preview && len(tasks) > 100 {
+		return tasks[:100], true, nil
+	}
+	return tasks, false, nil
 }
 
 // Get returns a single task by ID. No ownership filter: an operator (or the
