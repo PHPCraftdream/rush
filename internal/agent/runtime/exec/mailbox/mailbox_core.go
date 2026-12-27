@@ -133,6 +133,17 @@ type PendingInject struct {
 	AfterGenID uint64
 }
 
+// TokenTransitionFunc observes, under mb.Mu, every token-relevant
+// ownership transition of this mailbox (branch 6, web queue plan 2.3a):
+// idle→owned (Submit), every generation advance (BeginGeneration), every
+// active-call publication/replacement (SetCurrentCall), and every release
+// of the active call (ClearCurrentCall, BeginRelease, HardStop). call is
+// the live published call pointer at the transition (nil when nothing is
+// live); the hook must never call back into the mailbox (the sink only
+// touches its own RAM registry) — no mailbox semantics change, pure
+// observation.
+type TokenTransitionFunc func(epoch, generation uint64, call *agentcall.SessionAgentCall, live bool)
+
 // mailbox holds all per-session ownership/queueing state behind one mutex,
 // ultimately replacing activeRequests, messageQueue, and the former
 // sessionStartMu reservation gate for a single session id (injectQueue and
@@ -178,6 +189,12 @@ type Mailbox struct {
 	// call at the moment Submit() enqueues it into submitted (Package L
 	// round 2). Set only by sessionAgent.getMailbox; nil for directly
 	// constructed mailboxes (tests), which keeps them retention-free.
+
+	// tokenHook, when non-nil, is fired under Mu at every token transition
+	// (see TokenTransitionFunc). Set via SetTokenHook (sessionowner's
+	// GetMailbox stamps one per session); read at fire time, so installing
+	// it on an already-running mailbox still catches future transitions.
+	tokenHook      TokenTransitionFunc
 	ArmQueuedBuild func(*agentcall.SessionAgentCall)
 
 	// Injects holds messages already persisted to the DB, waiting to be
@@ -310,6 +327,34 @@ type Mailbox struct {
 // ActiveCallToken identifies the exact published call and generation observed
 // under mb.Mu. The call pointer is an identity fence in addition to the
 // monotonic ownership and generation counters.
+// SetTokenHook installs the plan-2.3a transition observer (see
+// TokenTransitionFunc) and publishes the mailbox's CURRENT state
+// synchronously under mb.Mu: installation is itself the first publication
+// (live or not), so no caller-side read ever needs to top up the sink
+// outside the mailbox lock. One hook per mailbox; a later call replaces it.
+func (mb *Mailbox) SetTokenHook(hook TokenTransitionFunc) {
+	mb.Mu.Lock()
+	defer mb.Mu.Unlock()
+	mb.tokenHook = hook
+	mb.fireTokenHook(mb.CurrentCall, mb.State == MbOwned && !mb.Stopped && mb.CurrentCall != nil)
+}
+
+// fireTokenHook runs the installed hook (caller must hold mb.Mu). A
+// hard-stopped mailbox reports non-live forever (no republish after a
+// process shutdown), and an UNARMED generation — Current.Cancel nil, e.g.
+// the Submit-before-BeginGeneration window or the inter-turn drain — never
+// publishes live: no unarmed token is ever served (plan 2.3a/2.3b P1).
+func (mb *Mailbox) fireTokenHook(call *agentcall.SessionAgentCall, live bool) {
+	if mb.tokenHook == nil {
+		return
+	}
+	if mb.Stopped || mb.Current.Cancel == nil {
+		mb.tokenHook(mb.Epoch, mb.Current.ID, nil, false)
+		return
+	}
+	mb.tokenHook(mb.Epoch, mb.Current.ID, call, live)
+}
+
 // BeginGeneration implements design §5: called by Run's loop before each
 // turn (replacing today's activeRequests.Set(call.SessionID, cancel)
 // re-arm). It bumps the per-session generation counter and records cancel
@@ -321,6 +366,9 @@ func (mb *Mailbox) BeginGeneration(cancel context.CancelFunc) (genID uint64) {
 	mb.Current.ID++
 	mb.ActiveConsentRequest = nil
 	mb.Current.Cancel = cancel
+	// Generation advance (plan 2.3a invalidation): the previously issued
+	// token for the old generation id goes stale the instant this fires.
+	mb.fireTokenHook(mb.CurrentCall, mb.CurrentCall != nil)
 	return mb.Current.ID
 }
 
@@ -328,6 +376,9 @@ func (mb *Mailbox) SetCurrentCall(call agentcall.SessionAgentCall) {
 	mb.Mu.Lock()
 	copy := call
 	mb.CurrentCall = &copy
+	// Call publication/pointer replacement (plan 2.3a): the issued wire
+	// scope rotates on every pointer change.
+	mb.fireTokenHook(mb.CurrentCall, true)
 	mb.Mu.Unlock()
 }
 
@@ -335,6 +386,8 @@ func (mb *Mailbox) ClearCurrentCall(Epoch uint64) {
 	mb.Mu.Lock()
 	if mb.Epoch == Epoch {
 		mb.CurrentCall = nil
+		// Mailbox release of the active call (plan 2.3a invalidation).
+		mb.fireTokenHook(nil, false)
 	}
 	mb.Mu.Unlock()
 }

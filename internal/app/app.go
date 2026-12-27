@@ -619,17 +619,13 @@ func New(ctx context.Context, conn *sql.DB, store *config.ConfigStore, opts ...O
 	// going to get a chance to run anyway.
 
 	// D6 (docs/plans/2026-10-15-role-models-hot-reload.md): start the OAuth
-	// disk-sync poller and its journal workers under the App-owned lifecycle.
-	// Starting here, right after InitCoderAgent, covers rush (web), rush run,
-	// and SDK application mode; SkipAgentSetup Apps return above and stay
-	// without it. releaseResources stops and joins the poller before the
-	// parallel cleanupFuncs batch.
+	// disk-sync poller and its journal workers under the App-owned lifecycle;
+	// releaseResources stops and joins it before the parallel cleanupFuncs
+	// batch.
 	app.config.StartOAuthDiskSync()
 
 	// Package B (docs/plans/2026-10-15-role-models-hot-reload.md §3.4): start
-	// the config disk-sync poller under the same App-owned lifecycle. Same
-	// placement rules as the OAuth poller above; releaseResources stops and
-	// joins it before the parallel cleanupFuncs batch.
+	// the config disk-sync poller under the same App-owned lifecycle.
 	app.startConfigDiskSync()
 
 	if dataDir != "" {
@@ -825,6 +821,16 @@ func (app *App) QueueKick() {
 	if app != nil {
 		app.wiredQueue.Kick()
 	}
+}
+
+// QueueActiveBridge is the branch-6 active-control surface (queue plan
+// 2.3a/2.3b): activeTarget serve + exact-token interrupt cancel; nil
+// unwired — it aims a cancel only at this process's live generation.
+func (app *App) QueueActiveBridge() *queuewire.Wired {
+	if app == nil || app.wiredQueue == nil {
+		return nil
+	}
+	return app.wiredQueue
 }
 
 // queueDispatchHandles resolves a session's own writer handle (shared store

@@ -69,6 +69,13 @@ type ExecutorOption func(*Executor)
 // session lock). Production wiring always sets it.
 func WithPumpInstance(id string) ExecutorOption { return func(e *Executor) { e.pumpInstance = id } }
 
+// WithClock overrides the executor's clock (the branch-6 intent
+// reconciliation reads it for the durable reservation deadline; tests
+// inject a deterministic clock, never sleeps).
+func WithClock(clock func() time.Time) ExecutorOption {
+	return func(e *Executor) { e.clock = clock }
+}
+
 // NewExecutor builds an Executor. Nil dataDir falls back to "" (then
 // materialization fails typed, never silently). Nil clock falls back to
 // time.Now.
@@ -454,6 +461,12 @@ func (e *Executor) Reconcile(ctx context.Context, sessionID string) (Reconciliat
 		}
 		executionID := row.ExecutionID.String
 		fence := row.AttemptFence.Int64
+		if row.AttemptFence.Valid && fence == interruptIntentFence {
+			// Branch-6 reservation fence (plan 2.3b): fence 0 marks
+			// interrupt-reserved refs; only ReconcileIntents may move them
+			// — a generic unfreeze here would release a live reservation.
+			continue
+		}
 		switch row.State {
 		case StateLeased:
 			seen[executionID] = true
