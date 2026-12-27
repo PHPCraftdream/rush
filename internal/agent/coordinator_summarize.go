@@ -243,6 +243,8 @@ func (c *coordinator) StartRecheckTicker() {
 	c.recheckOnce.Do(func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		c.recheckStop = cancel
+		ctxv := ctx
+		c.recheckCtx.Store(&ctxv)
 		done := make(chan struct{})
 		c.recheckDone = done
 		go func() {
@@ -259,6 +261,15 @@ func (c *coordinator) StartRecheckTicker() {
 			}
 		}()
 	})
+}
+
+// recheckContext copies the ticker-owned context StartRecheckTicker
+// published; Background when the ticker was never started.
+func (c *coordinator) recheckContext() context.Context {
+	if p := c.recheckCtx.Load(); p != nil {
+		return *p
+	}
+	return context.Background()
 }
 
 // StopRecheckTicker stops the 60s pass started by StartRecheckTicker, if

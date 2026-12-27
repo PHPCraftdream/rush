@@ -19,7 +19,8 @@ type DriverHints struct {
 	seq      map[string]uint64
 	waiters  map[string]map[chan struct{}]struct{}
 	external map[string]bool
-	awaiting bool // no wake launches until the first claim
+	held     map[string]struct{} // wakes parked while awaiting was on
+	awaiting bool                // no wake launches until the first claim
 }
 
 func NewDriverHints() *DriverHints {
@@ -27,6 +28,7 @@ func NewDriverHints() *DriverHints {
 		seq:      make(map[string]uint64),
 		waiters:  make(map[string]map[chan struct{}]struct{}),
 		external: make(map[string]bool),
+		held:     make(map[string]struct{}),
 	}
 }
 
@@ -107,14 +109,40 @@ func (h *DriverHints) AwaitDriver() {
 	h.mu.Unlock()
 }
 
-// AwaitingDriver reports whether that hold is on.
-func (h *DriverHints) AwaitingDriver() bool {
-	if h == nil {
+// HoldOrIsExternal, under the one mutex, records sessionID as an awaiting
+// wake while the hold is on (true: launch nothing here) and otherwise answers
+// the external-driver mirror.
+func (h *DriverHints) HoldOrIsExternal(sessionID string) bool {
+	if h == nil || sessionID == "" {
 		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.awaiting
+	if h.awaiting {
+		if h.held == nil {
+			h.held = make(map[string]struct{})
+		}
+		h.held[sessionID] = struct{}{}
+		return true
+	}
+	return h.external[sessionID]
+}
+
+// TakeHeldWakes returns only the wake ids the awaiting hold parked (only
+// ClaimExternalDriver ends the hold); atomically with the hold's own
+// admission check.
+func (h *DriverHints) TakeHeldWakes() []string {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []string
+	for id := range h.held {
+		out = append(out, id)
+	}
+	h.held = nil
+	return out
 }
 
 func (h *DriverHints) ClaimExternalDriver(owner string) {
